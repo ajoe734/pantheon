@@ -20,6 +20,8 @@ from unittest.mock import MagicMock, call, patch
 
 import pytest
 
+from services.deployment.auth import AuthError, TenantBoundaryError, authenticate_tenant
+
 # ---------------------------------------------------------------------------
 # Isolate the worker module from any live service
 # ---------------------------------------------------------------------------
@@ -36,10 +38,12 @@ def _load_worker():
 @pytest.fixture()
 def worker(monkeypatch):
     module = _load_worker()
-    monkeypatch.setenv(
-        "PANTHEON_DEPLOYMENT_SERVICE_TOKEN",
-        "deployment-consumer-test:service,deployment_consumer",
-    )
+    monkeypatch.setenv("PANTHEON_DEPLOYMENT_AUTH_MODE", "strict")
+    monkeypatch.setenv("PANTHEON_DEPLOYMENT_JWT_SECRET", "fixture-deployment")
+    monkeypatch.setenv("PANTHEON_DEPLOYMENT_JWT_ISSUER", "deployment-fixture")
+    monkeypatch.setenv("PANTHEON_DEPLOYMENT_JWT_AUDIENCE", "deployment")
+    monkeypatch.setenv("PANTHEON_RUNTIME_MANAGER_JWT_SECRET", "unrelated-runtime")
+    monkeypatch.setenv("PANTHEON_RUNTIME_MANAGER_ROLES", "admin")
     monkeypatch.setenv("PANTHEON_DEPLOYMENT_TENANT_ID", "tenant-deployment-test")
     module._CLAIM_TOKENS.clear()
     with patch.object(
@@ -2901,31 +2905,57 @@ class TestMain:
 # ---------------------------------------------------------------------------
 
 
+def _verify_consumer(authorization, tenant):
+    identity = authenticate_tenant(
+        authorization=authorization, tenant_id=tenant, service_prefix="DEPLOYMENT",
+    )
+    assert identity.roles == {"deployment_consumer"}
+    assert identity.actor_id == "deployment-outbox-consumer"
+    assert identity.auth.claims["tenant_id"] == tenant
+    return identity.auth.claims
+
+
 class TestAuthorityHeaderContract:
-    def test_deployment_headers_require_token_and_tenant(self, worker, monkeypatch):
-        monkeypatch.delenv("PANTHEON_DEPLOYMENT_SERVICE_TOKEN", raising=False)
-        monkeypatch.setenv("PANTHEON_DEPLOYMENT_TENANT_ID", "tenant-test")
-        with pytest.raises(RuntimeError, match="PANTHEON_DEPLOYMENT_SERVICE_TOKEN is required"):
+    def test_deployment_headers_require_signing_and_tenant(self, worker, monkeypatch):
+        monkeypatch.setenv("PANTHEON_DEPLOYMENT_SERVICE_TOKEN", "legacy:service")
+        for prefix in ("DEPLOYMENT", "BFF", "RUNTIME"):
+            monkeypatch.delenv(f"PANTHEON_{prefix}_JWT_SECRET", raising=False)
+        with pytest.raises(RuntimeError, match="JWT signing"):
             worker._deployment_headers()
 
-        monkeypatch.setenv("PANTHEON_DEPLOYMENT_SERVICE_TOKEN", "token-test")
+        monkeypatch.setenv("PANTHEON_DEPLOYMENT_JWT_SECRET", "fixture-deployment")
         monkeypatch.delenv("PANTHEON_DEPLOYMENT_TENANT_ID", raising=False)
         with pytest.raises(RuntimeError, match="PANTHEON_DEPLOYMENT_TENANT_ID is required"):
             worker._deployment_headers()
 
-    def test_deployment_headers_bearer_format_and_content_type(self, worker, monkeypatch):
-        monkeypatch.setenv("PANTHEON_DEPLOYMENT_SERVICE_TOKEN", "raw-token")
+    def test_deployment_headers_refresh_and_content_type(self, worker, monkeypatch):
+        monkeypatch.setenv("PANTHEON_DEPLOYMENT_SERVICE_TOKEN", "Bearer legacy:service")
         monkeypatch.setenv("PANTHEON_DEPLOYMENT_TENANT_ID", "tenant-alpha")
+        monkeypatch.setattr(time, "time", lambda: 1000)
         headers = worker._deployment_headers(json_body=True)
-        assert headers["Authorization"] == "Bearer raw-token"
+        claims = _verify_consumer(headers["Authorization"], "tenant-alpha")
+        assert claims["exp"] == 1120
         assert headers["X-Tenant-Id"] == "tenant-alpha"
         assert headers["Content-Type"] == "application/json"
         assert headers["Accept"] == "application/json"
+        with pytest.raises(TenantBoundaryError):
+            _verify_consumer(headers["Authorization"], "other")
 
-        monkeypatch.setenv("PANTHEON_DEPLOYMENT_SERVICE_TOKEN", "Bearer already-bearer")
+        monkeypatch.setattr(time, "time", lambda: 1119)
         headers_get = worker._deployment_headers(json_body=False)
-        assert headers_get["Authorization"] == "Bearer already-bearer"
         assert "Content-Type" not in headers_get
+        monkeypatch.setattr(time, "time", lambda: 1120)
+        assert _verify_consumer(headers_get["Authorization"], "tenant-alpha")["iat"] == 1119
+        with pytest.raises(AuthError, match="expired"):
+            _verify_consumer(headers["Authorization"], "tenant-alpha")
+
+    @pytest.mark.parametrize("field", ["ISSUER", "AUDIENCE", "SECRET"])
+    def test_rejects_wrong_deployment_config(self, worker, monkeypatch, field):
+        headers = worker._deployment_headers()
+        monkeypatch.setenv(f"PANTHEON_DEPLOYMENT_JWT_{field}", "different")
+        with pytest.raises(AuthError) as error:
+            _verify_consumer(headers["Authorization"], headers["X-Tenant-Id"])
+        assert error.value.status_code == 401
 
     def test_all_owner_mutation_and_get_calls_carry_credentials(self, worker, monkeypatch):
         monkeypatch.setenv("PANTHEON_DEPLOYMENT_SERVICE_TOKEN", "test-svc-token")
@@ -3010,7 +3040,7 @@ class TestAuthorityHeaderContract:
 
         assert len(captured_requests) == 13
         for req in captured_requests:
-            assert req.headers.get("Authorization") == "Bearer test-svc-token"
+            _verify_consumer(req.headers.get("Authorization"), "test-tenant-id")
             assert req.headers.get("X-tenant-id") == "test-tenant-id"
 
     def test_fetch_authority_json_authenticates_deployment_urls(self, worker, monkeypatch):
@@ -3032,7 +3062,7 @@ class TestAuthorityHeaderContract:
             res_gov = worker._fetch_authority_json("http://governance:8091/api/approvals/app-1", 5.0)
 
         assert res_dep == {"plan_id": "plan-1"}
-        assert captured[0].headers.get("Authorization") == "Bearer sec-token"
+        _verify_consumer(captured[0].headers.get("Authorization"), "tenant-x")
         assert captured[0].headers.get("X-tenant-id") == "tenant-x"
         assert "Authorization" not in captured[1].headers
         assert "X-tenant-id" not in captured[1].headers

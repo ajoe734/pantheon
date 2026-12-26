@@ -17,7 +17,7 @@ Env vars:
   OPENCLAW_LIVE_HUMAN_APPROVAL_TOKEN    — required approval secret (no default)
   OPENCLAW_RUNTIME_MANAGER_URL          — runtime-manager base URL
   PANTHEON_RUNTIME_MANAGER_URL          — fallback runtime-manager URL
-  PANTHEON_RUNTIME_MANAGER_TOKEN        — bearer token for runtime-manager calls
+  PANTHEON_RUNTIME_JWT_* — signing settings for runtime-manager requests
   OPENCLAW_LIVE_GATE_AUDIT_PATH         — override audit log path
 """
 from __future__ import annotations
@@ -30,6 +30,8 @@ import urllib.parse
 import uuid
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple
+
+from services.runtime_auth import resolve_runtime_manager_auth
 
 
 def _utc_now_iso() -> str:
@@ -156,13 +158,11 @@ class LiveGateAdapter:
                 os.getenv("OPENCLAW_RUNTIME_MANAGER_URL", "")
                 or os.getenv("PANTHEON_RUNTIME_MANAGER_URL", "")
             )
-        if runtime_manager_token is None:
-            runtime_manager_token = os.getenv("PANTHEON_RUNTIME_MANAGER_TOKEN", "runtime-control-internal")
         if human_approval_token is None:
             human_approval_token = os.getenv("OPENCLAW_LIVE_HUMAN_APPROVAL_TOKEN", "")
         self._enabled = enabled
         self._runtime_manager_url = (runtime_manager_url or "").rstrip("/")
-        self._runtime_manager_token = (runtime_manager_token or "").strip()
+        self._runtime_manager_token = runtime_manager_token  # explicit test override only
         self._human_approval_token = (human_approval_token or "").strip()
         self._binding_resolver = binding_resolver
         self._safe_mode_resolver = safe_mode_resolver
@@ -525,14 +525,27 @@ class LiveGateAdapter:
             )
         return self._call_runtime_manager_active_binding(capital_pool_id)
 
+    def _runtime_headers(self) -> Dict[str, str]:
+        auth = resolve_runtime_manager_auth(token=self._runtime_manager_token, env={
+            **os.environ,
+            "PANTHEON_RUNTIME_MANAGER_TOKEN": "",
+            "PANTHEON_RUNTIME_MANAGER_TOKEN_FILE": "",
+            "PANTHEON_RUNTIME_MANAGER_ACTOR_ID": "openclaw-live-gate",
+            "PANTHEON_RUNTIME_MANAGER_ROLES": "operator",
+        })
+        if self._runtime_manager_token is None and (
+            auth.source != "jwt_mint" or not auth.tenant_id
+            or auth.tenant_id == "*" or "," in auth.tenant_id
+        ):
+            raise ValueError("Runtime JWT signing configuration and tenant are required")
+        return {"Accept": "application/json", **auth.headers()}
+
     def _call_runtime_manager_active_binding(self, capital_pool_id: str) -> Optional[Dict[str, Any]]:
         try:
             import httpx
 
             encoded_pool_id = urllib.parse.quote(capital_pool_id, safe="")
-            headers = {"Accept": "application/json"}
-            if self._runtime_manager_token:
-                headers["Authorization"] = f"Bearer {self._runtime_manager_token}"
+            headers = self._runtime_headers()
             with httpx.Client(timeout=5) as client:
                 response = client.get(
                     f"{self._runtime_manager_url}/api/runtimes/{encoded_pool_id}/active",
@@ -603,9 +616,7 @@ class LiveGateAdapter:
             import httpx
 
             encoded_pool_id = urllib.parse.quote(capital_pool_id, safe="")
-            headers = {"Accept": "application/json"}
-            if self._runtime_manager_token:
-                headers["Authorization"] = f"Bearer {self._runtime_manager_token}"
+            headers = self._runtime_headers()
             with httpx.Client(timeout=5) as client:
                 response = client.get(
                     f"{self._runtime_manager_url}/api/kill-switch/{encoded_pool_id}/safe-mode",
