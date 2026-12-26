@@ -3,7 +3,7 @@
   "owner": "Antigravity",
   "reviewer": "Codex",
   "delivery_state": "in_review_candidate",
-  "base_sha": "ae3af9c76ce9b1299476693ed0346c5335370f0d",
+  "base_sha": "025c7f0f7f32b5713723bc3e8d655bf80ace4f6c",
   "host_install_performed": false,
   "systemd_modified": false,
   "dispatcher_restarted": false,
@@ -22,6 +22,8 @@
   },
   "changes_summary": {
     "fix_commit_sha": "97e2aaed4bbbd710aa92eb2d72a0bbc2f830813d",
+    "verified_prefix_fix_commit_sha": "15be0010dd49ffd29124369525c8f2b48e54d0db",
+    "dev_merge_commit_sha": "e17b1de29b",
     "bounded_worker_wait": {
       "limit_seconds": 900,
       "rationale": "5 x 180s timer ticks lets short reviews/tasks complete organically while capping starvation at ~15-18m instead of hours (2026-12-26 #9366/#9370).",
@@ -30,7 +32,7 @@
       "drain_owner": "active / scripts/sync-dev-root.sh -> scripts/promote_supervisor_runtime.py::qualify_and_drain_incumbent_writers",
       "custom_termination_calls": 0
     },
-    "multi_fix_batching": "candidates() collects maximal contiguous eligible dispatch merges and stops before any mixed/native/other-control commit (fails closed if first commit is ineligible). verify_commits() checks every commit before and after integration_clone() and verifies live hashes for the union of changed ENTRYPOINTS.",
+    "multi_fix_batching": "candidates() collects maximal contiguous path-eligible dispatch merges and stops before any mixed/native/other-control commit (fails closed if first commit is ineligible). verified_prefix() in plan() then verifies those commits in first-parent order and truncates before the first Hold (e.g. a later delivery:tooling merge touching only dispatch/support paths), never skipping a failing commit and holding immediately if the first commit fails. promote() still runs strict verify_commits() before and after integration_clone() and checks live hashes for the union of changed ENTRYPOINTS.",
     "vn_branch_matching": "task_branch_matches() mirrors .orchestrator/common.py::task_branch_matches (exact base or -v[0-9]+). resolve_archived_task_id() resolves exact archive then base archive for -vN. archived(), checks(), and canonical_review_gate_ci.py enforce exact equality to the single bound branch across all bindings.",
     "preserved_guards": [
       "operator pause files (both rollout and supervisor)",
@@ -44,7 +46,8 @@
   "reproduction_and_regression": {
     "baseline_starvation_repro": "On Commit #1 (670ee7062e7a280c48527aa9fa2fe5a8b72dd676), guards(busy) raised Hold('waiting for native workers to finish') with signature ('runtime',) and no wait limit or timeout path.",
     "baseline_vn_repro": "On Commit #1 (670ee7062e7a280c48527aa9fa2fe5a8b72dd676), archived() on task/DISPATCH-T-v2 raised Hold('review identity drift').",
-    "fixed_behavior": "After 900s elapsed in wait.json for the same incumbent SHA, guards()/ready() return mode='native_drain' and --schedule/--promote delegate drain to sync-dev-root.sh; task/<TASK>-v2 and -v10 pass archived(), checks(), and verify_change() while cross-binding drift, other task IDs, malformed suffixes, and unapproved heads remain rejected."
+    "pr_9384_reopen_repro": "On 7af504ba79191b4fd1d68ce193b6f5c83eac0da5, Codex simulated a valid #9370-style fix followed by a non-canonical #9355-style tooling merge (both touching only dispatch/support): busy waits of 901s, 1800s, and 86400s entered native_drain then failed verify_commits() with 'not a canonical task merge' (0 clones/switches).",
+    "fixed_behavior": "After 900s elapsed in wait.json for the same incumbent SHA, guards()/ready() return mode='native_drain' and --schedule/--promote delegate drain to sync-dev-root.sh. plan() runs verified_prefix() so busy waits at 901s, 1800s, and 86400s schedule and promote only the verified prefix before a trailing ineligible merge, then hold with 'not a canonical task merge' on the next cycle without skipping it; staging revocation of the selected target aborts before native_switch(). task/<TASK>-v2 and -v10 pass archived(), checks(), and verify_change() while cross-binding drift, other task IDs, malformed suffixes, and unapproved heads remain rejected."
   },
   "manifest_sync_required": true,
   "runtime_budget": {
@@ -55,8 +58,8 @@
       "pattern": "~/.local/state/pantheon-native-rollout/wait.json",
       "cadence": "At most once per 180s timer tick while busy workers wait for an eligible candidate under --schedule (never written on dry-run).",
       "count_at_hosted_scale": "Development host only: 1 file (~240 bytes typical, < 1 KiB max). Zero product-host files.",
-      "growth_per_day": "0 bytes/day retained (atomic temp-replace overwrite of fixed 5-key object).",
-      "cap": "1 file, fixed 5-key JSON payload (at, from, first_candidate, target, limit_seconds).",
+      "growth_per_day": "0 bytes/day retained (atomic temp-replace overwrite of fixed 6-key object).",
+      "cap": "1 file, fixed 6-key JSON payload (at, from, first_candidate, target, started_at, limit_seconds).",
       "cleanup": "Unlinked when workers become idle, when --schedule finds no eligible candidate, or after verified promotion.",
       "bound_proof": {
         "file": "scripts/native_rollout/rollout.py",
@@ -68,17 +71,23 @@
     "standalone_unittest": {
       "command": "/usr/bin/python3 -B -m unittest discover -s scripts/native_rollout -p 'test_*.py' -v",
       "exit_code": 0,
-      "summary": "Ran 22 tests in 0.954s - OK"
+      "summary": "Ran 25 tests in 2.299s - OK"
     },
     "pytest_sweep": {
       "command": "$PANTHEON_PY -m pytest -q -p no:cacheprovider -rfE --tb=short scripts/native_rollout/test_rollout.py",
       "exit_code": 0,
-      "summary": "22 passed, 64 subtests passed in 2.28s"
+      "summary": "25 passed, 67 subtests passed in 2.57s"
+    },
+    "native_drain_rollback_sanity": {
+      "command": ".venv-pantheon/bin/python3 -m pytest -q -p no:cacheprovider -rfE --tb=short scripts/native_rollout/test_rollout.py scripts/test_promote_supervisor_runtime.py -k \"test_rollout or test_replace_quiesces_incumbent_before_draining_its_writers or test_replace_restarts_untouched_incumbent_when_post_stop_drain_fails or test_qualify_and_drain_incumbent_writers_fails_closed_on_active_reservations or test_drain_does_not_signal_terminal_or_completed_worker_pids or test_failed_candidate_health_stops_before_rollback_and_restores_fence\"",
+      "exit_code": 0,
+      "summary": "31 passed, 99 deselected, 67 subtests passed in 7.15s"
     },
     "tested_blobs": {
-      "scripts/native_rollout/rollout.py": "4f0c68373b75b0175287754642d61fb1ec3942a1",
-      "scripts/native_rollout/test_rollout.py": "b64d7c7053bda48c394d36af3bf8768ef3d25020",
-      "docs/operations/native-rollout.md": "3e9eb61e79b028bfc230c5697a3baf1161723f0e"
+      "scripts/native_rollout/rollout.py": "37764939a5995764682c8894dd8d9782e0555163",
+      "scripts/native_rollout/test_rollout.py": "684d7823661e3ca5d3d485d8a9c9cea7342a2f63",
+      "docs/operations/native-rollout.md": "e7cbebe91a66adb5ace7e9fbaa9a775b9c3ec49f",
+      "docs/operations/problem-register.md": "aa85b96c1205f11aa9a19f42c28a9950bef9829c"
     }
   },
   "residual_findings": [
