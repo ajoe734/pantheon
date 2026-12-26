@@ -5,10 +5,11 @@ the stored history is replayed on demand instead of waiting for new days.
 
 * ``--market-data-root`` (holds ``normalized/`` and ``daily_bars/``): for every trade date the rows expected from the
   ``normalized/tw_price_daily`` run files (the rules of ``scripts/backfill_daily_bars.py`` and
-  ``DailyBarsStore.extract_rows``) are compared by key with the rows the committed manifest names.
+  ``DailyBarsStore.extract_rows``) are compared by ``(market, symbol, trade_date)`` with the rows the committed manifest
+  names; the manifest date, the partition path of every file and the date and market of every row must agree.
 * ``--journal`` (+ ``--sqlite``, default ``<journal>.current.sqlite3``): the last 60 daily closes of every symbol in
-  the journal are compared with the SQLite ``snapshot_current`` record, and both files are checked against the byte
-  limits of design SD_MARKET_DATA_ONE_WRITE_PER_DAY section 6.
+  the journal are compared with the SQLite ``snapshot_current`` record, and the journal, the database and its WAL are
+  each checked against the byte limits of design SD_MARKET_DATA_ONE_WRITE_PER_DAY section 6.
 
 Nothing is written below the source paths and no service is called. SQLite is never opened in place (opening a WAL
 database can create or recover its side files): the database and WAL are copied to a temporary directory that is
@@ -47,8 +48,9 @@ SAMPLE_LIMIT = 20  # keys listed per finding; the counts are always complete
 CLOSE_WINDOW = 60
 READ_ATTEMPTS = 3
 BAR_FIELDS = ("open", "high", "low", "close", "volume", "adjusted", *NEW_COLUMNS)
-# The file/live ratio says nothing about a nearly empty database (schema pages dominate).
-FILE_RATIO_MIN_LIVE_BYTES = 1024 * 1024
+# As in snapshot_current_stats(): the database/live ratio only counts for a database file above this size (schema
+# pages dominate a small one). The WAL has its own limit.
+FILE_RATIO_MIN_DB_BYTES = 8 * 1024 * 1024
 # Hard limits fail the check; budgets only warn.
 LIMITS: Mapping[str, float] = {
     "record_bytes": snapshot_state.SNAPSHOT_RECORD_ALARM_BYTES,
@@ -91,11 +93,17 @@ class _Findings:
 
 # -- daily bars ----------------------------------------------------------------------------------
 
-def _stored_rows(store: DailyBarsStore, manifest: Mapping[str, Any]) -> tuple[list[dict[str, Any]], list[str]]:
-    """Every stored row (duplicates kept) of the files one manifest names, and what is wrong with those files."""
+def _stored_rows(
+    store: DailyBarsStore, day: str, manifest: Mapping[str, Any],
+) -> tuple[list[dict[str, Any]], list[str], list[str]]:
+    """Every stored row (duplicates kept) of the files one manifest names, what is wrong with those files, and where
+    the manifest, a file path or a row disagrees with the date (or market) of its partition."""
     _, pq = _require_pyarrow()
     rows: list[dict[str, Any]] = []
     problems: list[str] = []
+    misplaced: list[str] = []
+    if manifest.get("trade_date") != day:
+        misplaced.append(f"manifest trade_date {manifest.get('trade_date')}")
     for entry in manifest.get("files", ()):
         path = store.bars_dir / entry["path"]
         if not path.is_file() or path.stat().st_size != int(entry["bytes"]):
@@ -104,8 +112,15 @@ def _stored_rows(store: DailyBarsStore, manifest: Mapping[str, Any]) -> tuple[li
         if entry.get("sha256") and file_sha256(path) != entry["sha256"]:
             problems.append(f"{entry['path']}: different sha256")
             continue
-        rows.extend(pq.ParquetFile(path).read().to_pylist())
-    return rows, problems
+        held = pq.ParquetFile(path).read().to_pylist()
+        parts = Path(entry["path"]).parts
+        if len(parts) != 3 or parts[1] != f"date={day}":
+            misplaced.append(f"{entry['path']}: file outside date={day}")
+        wrong = sum(1 for r in held if r.get("trade_date") != day or parts[0] != f"market={r.get('market')}")
+        if wrong:
+            misplaced.append(f"{entry['path']}: {wrong} rows of another date or market")
+        rows.extend(held)
+    return rows, problems, misplaced
 
 
 def check_daily_bars(
@@ -137,22 +152,48 @@ def check_daily_bars(
     totals_out = Counter({"expected_rows": 0, "stored_rows": 0, "duplicate_normalized_rows": 0,
                           "resolved_volume_conflicts": 0, "v1_days": 0})
     rejected_total: Counter[str] = Counter()
+    seen: set[tuple[str, str, str]] = set()  # stored keys of all days: a key belongs to exactly one place
+
+    def read_stored(day: str, manifest: Mapping[str, Any]) -> tuple[dict[tuple[str, str, str], Mapping[str, Any]], int]:
+        raw, problems, misplaced = _stored_rows(store, day, manifest)
+        for problem in problems:
+            findings.add("unreadable_files", f"{day} {problem}")
+        for problem in misplaced:
+            findings.add("partition_date_mismatch", f"{day} {problem}")
+        if len(raw) != manifest.get("row_count"):
+            findings.add("manifest_row_count_mismatch", f"{day} {len(raw)} != {manifest.get('row_count')}")
+        stored: dict[tuple[str, str, str], Mapping[str, Any]] = {}
+        for row in raw:
+            key = (row["market"], row["symbol"], row["trade_date"])
+            if key in seen:
+                findings.add("duplicate_daily_bars_keys", f"{key[2]} {key[0]}:{key[1]} (read in date={day})")
+            seen.add(key)
+            stored[key] = row
+        return stored, len(raw)
+
+    def close_day(day: str, before: Counter[str]) -> None:
+        delta = findings.counts - before
+        if delta:
+            days[day] = dict(sorted(delta.items()))
+
     for day in dates:
-        if day not in plans:  # run files were cleaned up: nothing to compare the stored day with
+        before = Counter(findings.counts)
+        if day not in plans:  # run files were cleaned up: no values to compare, but the partition must still agree
             unverifiable.append(day)
+            read_stored(day, store.read_manifest(day))
+            close_day(day, before)
             continue
         collected = collect_day(day, plans[day].files, listing)
         rows, rejected, _ = store.extract_rows(
             collected["records"], ingest_run_id=f"replay-{day}", default_market="TW")
         rejected_total.update(rejected)
         conflicting = {s for s, kind in collected["conflicts"].items() if kind == "price"}
-        expected = {(r["market"], r["symbol"]): r for r in rows if r["symbol"] not in conflicting}
-        before = Counter(findings.counts)
+        expected = {(r["market"], r["symbol"], r["trade_date"]): r for r in rows if r["symbol"] not in conflicting}
         for symbol in sorted(conflicting):
             findings.add("conflicting_normalized_keys", f"{day} {symbol}")
 
         manifest = store.read_manifest(day)
-        stored: dict[tuple[str, str], Mapping[str, Any]] = {}
+        stored: dict[tuple[str, str, str], Mapping[str, Any]] = {}
         fields = BAR_FIELDS
         stored_count = 0
         if manifest is None:
@@ -161,23 +202,13 @@ def check_daily_bars(
             if manifest.get("schema_version") == "daily_bars_manifest.v1":
                 totals_out["v1_days"] += 1
                 fields = tuple(f for f in BAR_FIELDS if f not in NEW_COLUMNS)
-            raw, problems = _stored_rows(store, manifest)
-            stored_count = len(raw)
-            for problem in problems:
-                findings.add("unreadable_files", f"{day} {problem}")
-            if stored_count != manifest.get("row_count"):
-                findings.add("manifest_row_count_mismatch", f"{day} {stored_count} != {manifest.get('row_count')}")
-            for row in raw:
-                key = (row["market"], row["symbol"])
-                if key in stored:
-                    findings.add("duplicate_daily_bars_keys", f"{day} {key[0]}:{key[1]}")
-                stored[key] = row
+            stored, stored_count = read_stored(day, manifest)
 
-        for key in sorted(expected.keys() - stored.keys()):
-            findings.add("missing_in_daily_bars", f"{day} {key[0]}:{key[1]}")
-        for key in sorted(stored.keys() - expected.keys()):
-            if key[1] not in conflicting:
-                findings.add("extra_in_daily_bars", f"{day} {key[0]}:{key[1]}")
+        for market, symbol, trade_date in sorted(expected.keys() - stored.keys()):
+            findings.add("missing_in_daily_bars", f"{trade_date} {market}:{symbol}")
+        for market, symbol, trade_date in sorted(stored.keys() - expected.keys()):
+            if symbol not in conflicting or trade_date != day:
+                findings.add("extra_in_daily_bars", f"{trade_date} {market}:{symbol} (read in date={day})")
         for key in sorted(expected.keys() & stored.keys()):
             differing = [f for f in fields if expected[key].get(f) != stored[key].get(f)]
             if differing:
@@ -187,9 +218,7 @@ def check_daily_bars(
         totals_out["stored_rows"] += stored_count
         totals_out["duplicate_normalized_rows"] += collected["duplicates"]
         totals_out["resolved_volume_conflicts"] += sum(1 for k in collected["conflicts"].values() if k == "volume")
-        delta = findings.counts - before
-        if delta:
-            days[day] = dict(sorted(delta.items()))
+        close_day(day, before)
 
     compared = len(dates) - len(unverifiable)
     if findings.counts:
@@ -320,8 +349,8 @@ def check_snapshot(
     measured: dict[str, float | None] = {
         "record_bytes": max(record_sizes, default=0),
         "live_bytes": live,
-        "file_to_live_ratio": round((sizes["database"] + sizes["wal"]) / live, 3)
-        if live >= FILE_RATIO_MIN_LIVE_BYTES else None,
+        "file_to_live_ratio": sizes["database"] / live
+        if live and sizes["database"] > FILE_RATIO_MIN_DB_BYTES else None,
         "wal_bytes": sizes["wal"],
         "journal_bytes": sizes["journal"],
     }

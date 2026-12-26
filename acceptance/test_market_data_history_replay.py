@@ -136,6 +136,38 @@ def test_daily_bars_duplicate_stored_key_and_damaged_file(tmp_path: Path) -> Non
     assert report["findings"]["missing_in_daily_bars"] == 2
 
 
+def _swap_files(root: Path, into: str, source: str) -> None:
+    """The manifest of ``into`` keeps its date but names the files of ``source`` (same prices on both days)."""
+    directory = root / "daily_bars" / "_manifest"
+    manifest = json.loads((directory / f"date={into}.json").read_text())
+    other = json.loads((directory / f"date={source}.json").read_text())
+    manifest["files"] = other["files"]
+    (directory / f"date={into}.json").write_text(json.dumps(manifest))
+
+
+def test_daily_bars_manifest_naming_another_dates_files_fails(tmp_path: Path, capsys) -> None:
+    root = build_market_root(tmp_path / "store")
+    _swap_files(root, DAYS[0], DAYS[1])
+
+    code = replay.main(["--market-data-root", str(root)])
+
+    report = json.loads(capsys.readouterr().out)["daily_bars"]
+    assert (code, report["status"]) == (1, replay.FAILED)
+    assert report["findings"] == {"duplicate_daily_bars_keys": 2, "extra_in_daily_bars": 2,
+                                  "missing_in_daily_bars": 2, "partition_date_mismatch": 2}
+    assert report["samples"]["missing_in_daily_bars"] == [f"{DAYS[0]} TW:{s}" for s in SYMBOLS]
+
+
+def test_daily_bars_wrong_date_is_seen_without_run_files_and_outside_the_window(tmp_path: Path) -> None:
+    root = build_market_root(tmp_path / "store")
+    _swap_files(root, DAYS[0], DAYS[1])
+    (root / "normalized" / "tw_price_daily" / f"date={DAYS[0]}" / "run.jsonl").unlink()
+
+    for report in (replay.check_daily_bars(root), replay.check_daily_bars(root, end=DAYS[0])):
+        assert report["status"] == replay.FAILED
+        assert report["findings"]["partition_date_mismatch"] == 2
+
+
 def test_daily_bars_without_run_files_is_not_a_pass(tmp_path: Path) -> None:
     root = tmp_path / "store"
     _publish(root, [_row(SYMBOLS[0], DAYS[0])])
@@ -199,6 +231,61 @@ def test_snapshot_over_a_byte_limit_fails(tmp_path: Path, name: str) -> None:
     assert report["status"] == replay.FAILED
     assert list(report["over_limit"]) == [name]
     assert report["findings"] == {}
+
+
+def _pad_database(database: Path) -> None:
+    """A large file with almost no live record bytes: free pages left by a dropped table."""
+    with closing(sqlite3.connect(database, isolation_level=None)) as conn:
+        conn.execute("CREATE TABLE padding(body BLOB)")
+        conn.execute("INSERT INTO padding VALUES (zeroblob(9437184))")
+        conn.execute("DROP TABLE padding")
+
+
+def test_large_database_with_few_live_bytes_fails_like_the_production_alarm(tmp_path: Path) -> None:
+    journal, database = build_snapshot(tmp_path)
+    _pad_database(database)
+    store = LatestMarketSnapshotStore(journal, store_mode="dual")
+    alarms = store.snapshot_current_stats()["budget_alarms"]
+    store._backend.close()
+    assert alarms == ["snapshot_file_over_1_3x_live"]
+
+    report = replay.check_snapshot(journal)
+
+    assert report["status"] == replay.FAILED
+    assert list(report["over_limit"]) == ["file_to_live_ratio"]
+    assert report["findings"] == {}
+
+
+@pytest.mark.parametrize("database_bytes, live, failed", [
+    (8 * 1024 * 1024, 1024, False),  # not above the size threshold
+    (13_000_000, 10_000_000, False),  # exactly 1.3x
+    (13_000_001, 10_000_000, True),  # compared unrounded
+])
+def test_database_ratio_thresholds(tmp_path: Path, monkeypatch, database_bytes, live, failed) -> None:
+    rows = [("2330.TWSE", "other", "", b"x" * live, "")]
+    sizes = {"journal": 0, "database": database_bytes, "wal": 0}
+    monkeypatch.setattr(replay, "_read_snapshot_sources", lambda *paths: ({}, rows, sizes))
+
+    report = replay.check_snapshot(tmp_path / "j", limits={**replay.LIMITS, "record_bytes": 10**9})
+
+    assert ("file_to_live_ratio" in report["over_limit"]) is failed
+
+
+def test_wal_is_bounded_on_its_own_and_not_added_to_the_database(tmp_path: Path) -> None:
+    journal, database = build_snapshot(tmp_path)
+    with closing(sqlite3.connect(database, isolation_level=None)) as writer:
+        writer.execute("PRAGMA wal_autocheckpoint=0")
+        writer.execute("CREATE TABLE padding(body BLOB)")
+        writer.execute("INSERT INTO padding VALUES (zeroblob(9437184))")
+
+        report = replay.check_snapshot(journal)
+        assert report["status"] == replay.PASSED, report  # a large WAL is not a large database
+        assert report["bytes"]["wal_bytes"] > 8 * 1024 * 1024
+        assert report["bytes"]["file_to_live_ratio"] is None
+
+        bounded = replay.check_snapshot(journal, limits={**replay.LIMITS, "wal_bytes": 8 * 1024 * 1024})
+        assert bounded["status"] == replay.FAILED
+        assert list(bounded["over_limit"]) == ["wal_bytes"]
 
 
 def test_missing_database_is_inconclusive_and_not_created(tmp_path: Path, capsys) -> None:
