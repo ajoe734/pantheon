@@ -1573,8 +1573,8 @@ def _memory_auth(client: TestClient) -> dict:
     return {"Authorization": f"Bearer {token}"}
 
 
-def _risk_auth(roles=("operator", "risk"), actor="p-risk", tenant="tenant-1") -> dict:
-    token = encode_jwt_hs256({"sub": actor, "roles": list(roles), "tenant_id": tenant, "exp": 4102444800}, secret=_reflection_tests.JWT_SECRET)
+def _risk_auth(roles=("operator", "risk"), actor="p-risk", tenant="tenant-1", secret=_reflection_tests.JWT_SECRET) -> dict:
+    token = encode_jwt_hs256({"sub": actor, "roles": list(roles), "tenant_id": tenant, "exp": 4102444800}, secret=secret)
     return {"Authorization": f"Bearer {token}"}
 
 
@@ -2148,3 +2148,36 @@ def test_cycle_identity_reads_approvals_only_with_the_read_role_and_cannot_decid
     decide = post("decide", ("persona-svc", "approval_reader"),
                   json={"action": "reject", "operator_id": "persona-service", "reason": "x"})
     assert decide.status_code == 403 and _state(cid) == "endorsed"
+
+
+@pytest.mark.parametrize("scenario", ["journal_down", "no_review", "valid"])
+def test_four_existing_human_endorsements(rows, client, monkeypatch, scenario):
+    """Synthetic rows only. No new decisions or risk turns during either cycle."""
+    originals = {}
+    for index in range(4):
+        cid = f"fixture-lesson-{index}"
+        rows.endorse((cid, "fixture-trader", "legacy paper observation", "2099-01-01T00:00:00Z"))
+        originals[cid] = main._candidate_store().get(cid)
+        if scenario == "valid":
+            _record_review(client, cid, tenant=_ROW_TENANT, secret=JWT_SECRET)
+
+    if scenario == "journal_down":
+        def down(*_args):
+            raise RuntimeError("journal unavailable")
+        monkeypatch.setattr(main, "_read_journal_episode", down)
+
+    results = rows.govern("fixture-trader")["results"]
+    assert {r["lesson_candidate_id"] for r in results} == set(originals)
+    if scenario != "valid":
+        reason = "http_503:supporting_episodes_unavailable" if scenario == "journal_down" else "risk_review"
+        assert all(r["status"] == "merge_waiting" and reason in r["reason"] for r in results), results
+        for cid, original in originals.items():
+            assert main._candidate_store().get(cid) == original
+            assert _entry(cid) is None
+        return
+    assert all(r["status"] == "merged" for r in results), results
+    assert rows.govern("fixture-trader")["results"] == []
+    assert len(main._persona_store().list(persona_id="fixture-trader")) == 4
+    for cid, original in originals.items():
+        assert _state(cid) == "merged"
+        assert _entry(cid).content["structured_payload"]["receipt"] == original["receipt"]
