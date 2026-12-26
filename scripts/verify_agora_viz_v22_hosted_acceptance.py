@@ -11,7 +11,7 @@ identity directly, (2) checks the repository storage manifest registers the Libr
 writers, and (3) fail-closed validates a structured evidence document: per-area results
 bound to the exact FE/BFF/Registry/plugin identities, measured writer budgets and the
 retirement ledger.  Merged, deployed and accepted are reported as three separate states;
-only ``accepted`` requires every area to pass.  Merge/doc publication is never acceptance.
+Only the exact pair can be accepted. Descendants can pass the live probe independently.  Merge/doc publication is never acceptance.
 """
 from __future__ import annotations
 
@@ -37,6 +37,9 @@ R2_TASK_ID = "AGORA-VIZ-R2-LIVE-PROBE-UPGRADE-20261209"
 PROGRAM_EVIDENCE_TASK_ID = "AGORA-VIZ-R2-PROGRAM-HOSTED-ACCEPTANCE-20261208"
 DEFAULT_EVIDENCE = REPO_ROOT / "docs" / "deployment" / "evidence" / PROGRAM_EVIDENCE_TASK_ID / "evidence.json"
 STORAGE_MANIFEST = REPO_ROOT / "docs" / "operations" / "storage-manifest.json"
+REPOSITORIES = {"frontend_sha": "execute-plans", "backend_sha": "pantheon"}
+LIVE_ASSERTIONS = ("identity_parity", "csp_baseline", "lazy_bundle", "agora_routes_fail_closed",
+                   "storage_manifest_library_writer")
 SHA40 = re.compile(r"^[0-9a-f]{40}$")
 ARTIFACT_DIGEST = re.compile(r"^sha256:[0-9a-f]{64}$")
 SKIP_EXIT = 77
@@ -158,6 +161,33 @@ def make_git_ancestry(be_repo: Path = REPO_ROOT, fe_repo: "Path | None" = None) 
 _git_ancestry = make_git_ancestry()
 
 
+def state_ancestry(local: Ancestry, raw: RawFetch) -> Ancestry:
+    """The served-source checkout may be shallow and lacks execute-plans. Compare public, fixed repos only."""
+    def resolve(tested: str, live: str, key: str) -> bool | None:
+        known = local(tested, live, key)
+        if known is not None:
+            return known
+        url = f"https://api.github.com/repos/ajoe734/{REPOSITORIES[key]}/compare/{tested}...{live}"
+        try:
+            # Page two omits the changed-file list. Only the comparison metadata is needed.
+            status, _, body = raw(url + "?per_page=1&page=2")
+            if status != 200:
+                return None
+            result = json.loads(body)
+            if (result["url"] != url or result["base_commit"]["sha"] != tested):
+                return None
+            if result["status"] in ("behind", "diverged"):
+                return False
+            if (result["status"] == "ahead" and result["merge_base_commit"]["sha"] == tested
+                    and type(result["ahead_by"]) is int and result["ahead_by"] > 0
+                    and type(result["behind_by"]) is int and result["behind_by"] == 0):
+                return True
+        except (OSError, ValueError, KeyError, TypeError):
+            pass
+        return None
+    return resolve
+
+
 def _now() -> datetime:
     return datetime.now(timezone.utc)
 
@@ -235,7 +265,23 @@ def plugin_identities(raw: Any, conflicts: list[str] | None = None) -> list[dict
 PLUGIN_MANIFEST_VERSION = "plugin_build_manifest.v2"
 
 
-def parse_plugin_manifest(document: Any) -> list[dict[str, Any]]:
+def _pinned_digest(artifact: Mapping[str, Any], pins: list[dict[str, Any]]) -> str:
+    """Scripts-only state probes can replay a validated graph, never approve a new graph.
+
+    Match the BFF's canonicalize_artifact_manifest encoding against the committed whole-graph pin.
+    The proof generator still requires the BFF schema and semantic validator.
+    """
+    canonical = json.dumps(artifact, sort_keys=True, separators=(",", ":"), ensure_ascii=False, allow_nan=False)
+    digest = "sha256:" + hashlib.sha256(canonical.encode()).hexdigest()
+    if not isinstance(artifact, Mapping) or {
+        "plugin_id": artifact.get("plugin_id"), "plugin_version": artifact.get("plugin_version"),
+        "artifact_digest": digest,
+    } not in pins:
+        raise ValueError("plugin graph does not match an approved artifact")
+    return digest
+
+
+def parse_plugin_manifest(document: Any, *, approved_pins: list[dict[str, Any]] | None = None) -> list[dict[str, Any]]:
     """One identity row per artifact of the FE build manifest; malformed or ambiguous ones raise.
 
     Each artifact is a ``PluginArtifactManifestV1``; its digest is the BFF's canonical one over the whole
@@ -245,16 +291,17 @@ def parse_plugin_manifest(document: Any) -> list[dict[str, Any]]:
     artifacts = document.get("artifacts")
     if not isinstance(artifacts, list) or not artifacts:
         raise ValueError("artifacts must be a non-empty list")
-    # Imported on use: release probes extract scripts/ without services/, and only this path needs it.
-    bff_root = str(REPO_ROOT / "services" / "control-plane" / "bff")
-    if bff_root not in sys.path:
-        sys.path.append(bff_root)
-    from agora.widget_runtime_records import compute_artifact_digest
+    if approved_pins is None:
+        bff_root = str(REPO_ROOT / "services" / "control-plane" / "bff")
+        if bff_root not in sys.path:
+            sys.path.append(bff_root)
+        from agora.widget_runtime_records import compute_artifact_digest
 
     rows: list[dict[str, Any]] = []
     for index, artifact in enumerate(artifacts):
         try:
-            digest = compute_artifact_digest(artifact)
+            digest = (compute_artifact_digest(artifact) if approved_pins is None
+                      else _pinned_digest(artifact, approved_pins))
         except ValueError as exc:
             raise ValueError(f"artifacts[{index}] {exc}") from exc
         rows.append({"plugin_id": artifact["plugin_id"], "plugin_version": artifact["plugin_version"],
@@ -267,7 +314,8 @@ def parse_plugin_manifest(document: Any) -> list[dict[str, Any]]:
 
 
 def observe_deployment(fe_url: str, bff_url: str, fetch: Fetch, *, manifest: Mapping[str, Any] | None = None,
-                       version: Mapping[str, Any] | None = None) -> dict[str, Any]:
+                       version: Mapping[str, Any] | None = None,
+                       approved_pins: list[dict[str, Any]] | None = None) -> dict[str, Any]:
     """Direct read-only observation of the deployed pair (pre-fetched documents are reused, not refetched).
 
     Facts come only from the two served documents.  Where both publish the same fact and disagree, the
@@ -307,13 +355,15 @@ def observe_deployment(fe_url: str, bff_url: str, fetch: Fetch, *, manifest: Map
             endpoint = declared.rstrip("/")
         else:
             conflicts.append("deployment.json bff.baseUrl does not match the observed BFF endpoint")
-    pair_id = one_claim(conflicts, "pair_id", (manifest, "pairId"), (version, "pair_id"))
+    pair = manifest.get("pair")
+    pair_id = one_claim(conflicts, "pair_id", (manifest, "pairId"), (version, "pair_id"),
+                        (pair if isinstance(pair, Mapping) else {}, "pairId"))
     profile = one_claim(conflicts, "profile", (manifest, "profile"), (manifest, "deploymentProfile"),
                         (version, "profile"))
     plugins = m_plug or v_plug
     if not plugins:  # no inline identities: the served FE build manifest is the remaining existing source
         try:
-            plugins = parse_plugin_manifest(fetch(f"{fe_url.rstrip('/')}/plugin-manifest.json"))
+            plugins = parse_plugin_manifest(fetch(f"{fe_url.rstrip('/')}/plugin-manifest.json"), approved_pins=approved_pins)
         except (ImportError, OSError, ValueError, urllib.error.URLError, json.JSONDecodeError, KeyError) as exc:
             conflicts.append(f"/plugin-manifest.json rejected: {exc}")
     return {
@@ -337,29 +387,26 @@ def sorted_items(row: Mapping[str, Any]) -> list[tuple[str, Any]]:
 
 
 def pair_anchor(pair: Mapping[str, Any], observed: Mapping[str, Any], ancestry: Ancestry) -> dict[str, Any]:
-    """Inclusion diagnostics only: is the tested revision the hosted revision or its git ancestor?
-
-    Ancestry never grants acceptance; ``exact`` (tested == hosted for both repos) is what acceptance requires."""
-    out: dict[str, Any] = {}
-    for key in ("frontend_sha", "backend_sha"):
-        tested, live = str(pair.get(key) or ""), str(observed.get(key) or "")
-        out[key] = ancestry(tested, live, key) if SHA40.fullmatch(tested) and SHA40.fullmatch(live) else False
-    out["exact"] = (pair.get("frontend_sha") == observed.get("frontend_sha")
-                    and pair.get("backend_sha") == observed.get("backend_sha"))
+    """Resolve each changed revision once. Unknown history is never proof."""
+    out: dict[str, Any] = {"exact": True}
+    for key in REPOSITORIES:
+        tested, live = pair.get(key), observed.get(key)
+        valid = all(isinstance(x, str) and SHA40.fullmatch(x) for x in (tested, live))
+        exact = valid and tested == live
+        out[key] = exact or (valid and ancestry(tested, live, key))
+        out["exact"] &= exact
     return out
 
 
-def identity_problems(pair: Mapping[str, Any], observed: Mapping[str, Any], ancestry: Ancestry) -> list[str]:
-    """Every way the served identities differ from the expected pair; empty only for an exact same-pair match."""
+def identity_problems(pair: Mapping[str, Any], observed: Mapping[str, Any], ancestry: Ancestry,
+                      *, anchor: Mapping[str, Any] | None = None) -> list[str]:
+    """Allow a proven successor only for the served read. Recorded and runner reads stay exact."""
     problems: list[str] = []
-    anchor = pair_anchor(pair, observed, ancestry)
+    anchor = anchor if anchor is not None else pair_anchor(pair, observed, ancestry)
     for key, label in (("frontend_sha", "FE"), ("backend_sha", "BFF")):
-        tested, live = pair.get(key), observed.get(key)
-        if tested != live:
-            diag = {True: "an ancestor of the hosted revision", False: "not an ancestor of the hosted revision",
-                    None: "ancestry unknown (commit not in the local git history)"}[anchor[key]]
-            problems.append(f"hosted {label} {key} {live!r} is not the tested {tested!r} ({diag}); "
-                            "descendants and ancestors are not the accepted pair")
+        if anchor[key] is not True:
+            diag = "ancestry unknown" if anchor[key] is None else "invalid SHA or not an ancestor"
+            problems.append(f"hosted {label} {key} {observed.get(key)!r} differs from {pair.get(key)!r} ({diag})")
     if observed.get("bff_version_sha") != observed.get("backend_sha"):
         problems.append("hosted /deployment.json bffCommit differs from /bff/version source_commit_sha")
     expected_rel, live_rel = pair.get("registry_release"), observed.get("registry_release")
@@ -367,7 +414,9 @@ def identity_problems(pair: Mapping[str, Any], observed: Mapping[str, Any], ance
         problems.append("no Registry release observed on the served pair")
     elif live_rel != expected_rel:
         problems.append(f"hosted Registry release {live_rel!r} differs from evidence exact_pair.registry_release {expected_rel!r}")
-    problems.extend(str(c) for c in observed.get("identity_conflicts") or [])
+    conflicts = observed.get("identity_conflicts")
+    if conflicts:
+        problems.append(f"identity conflicts: {conflicts}")
     seen = plugin_identities(observed.get("plugin_artifacts"), problems)
     want = plugin_identities(pair.get("plugin_artifacts"), problems)
     if not seen:
@@ -381,7 +430,7 @@ def identity_problems(pair: Mapping[str, Any], observed: Mapping[str, Any], ance
 
 
 def check_identity(rep: Report, evidence: Mapping[str, Any], observed: Mapping[str, Any],
-                   ancestry: Ancestry = _git_ancestry) -> None:
+                   ancestry: Ancestry = _git_ancestry, *, anchor: Mapping[str, Any] | None = None) -> None:
     pair = evidence.get("exact_pair")
     if not isinstance(pair, Mapping):
         rep.fail("delivery_truth", "evidence.exact_pair missing")
@@ -394,13 +443,14 @@ def check_identity(rep: Report, evidence: Mapping[str, Any], observed: Mapping[s
     plugins = pair.get("plugin_artifacts")
     if not isinstance(plugins, list) or not plugins:  # row contents are judged by identity_problems
         rep.fail("delivery_truth", "exact_pair.plugin_artifacts needs >=1 {plugin_id, plugin_version, artifact_digest}")
-    for problem in identity_problems(pair, observed, ancestry):
+    anchor = anchor if anchor is not None else pair_anchor(pair, observed, ancestry)
+    for problem in identity_problems(pair, observed, ancestry, anchor=anchor):
         rep.fail("delivery_truth", problem)
     record = evidence.get("observed_identity")
     if not isinstance(record, Mapping):
         rep.fail("delivery_truth", "evidence.observed_identity record missing")
         return
-    for problem in identity_problems(pair, record, ancestry):
+    for problem in identity_problems(pair, record, lambda *_: False):
         rep.fail("delivery_truth", f"recorded observation: {problem}")
     drift = record.get("drift")
     if drift not in (None, []):  # recorded repeat-read drift is contradictory evidence whatever the summary flags say
@@ -408,31 +458,33 @@ def check_identity(rep: Report, evidence: Mapping[str, Any], observed: Mapping[s
         rep.fail("delivery_truth", f"recorded observation carries {len(rows)} drifted repeat read(s); "
                                    "served identities were not stable across reads")
         for row in rows:
-            for problem in identity_problems(pair, row, ancestry) if isinstance(row, Mapping) else ["malformed drift entry"]:
+            for problem in identity_problems(pair, row, lambda *_: False) if isinstance(row, Mapping) else ["malformed drift entry"]:
                 rep.fail("delivery_truth", f"recorded drift: {problem}")
     for key in OBSERVED_PROVENANCE:
+        if key == "pair_id" and not anchor["exact"]:
+            # Each release publishes its own pair ID. Preserve presence and reject blank values.
+            if all(isinstance(doc.get(key), str) and doc[key].strip() for doc in (record, observed)):
+                continue
         if type(record.get(key)) is not type(observed.get(key)) or record.get(key) != observed.get(key):
             rep.fail("delivery_truth", f"recorded observation {key} {record.get(key)!r} "
                                        f"differs from served {observed.get(key)!r}")
 
 
 def delivery_states(evidence: Mapping[str, Any], observed: Mapping[str, Any], area_failed: bool,
-                    ancestry: Ancestry = _git_ancestry) -> dict[str, str]:
-    """Merged / deployed / accepted are separate; none implies another.
-
-    ``deployed`` = the served FE/BFF are exactly the tested pair; ``accepted`` additionally needs the Registry
-    release and plugin identities to match and every proof area to pass."""
+                    ancestry: Ancestry = _git_ancestry, *, anchor: Mapping[str, Any] | None = None) -> dict[str, str]:
+    """Merged refers to the evidenced PRs. Deployed includes verified successors. Acceptance stays exact."""
     merged = evidence.get("merged") if isinstance(evidence.get("merged"), Mapping) else {}
     prs = merged.get("pull_requests")
     merged_ok = isinstance(prs, list) and bool(prs) and all(
         isinstance(p, Mapping) and p.get("merged") is True and SHA40.fullmatch(str(p.get("merge_commit") or ""))
         for p in prs)
     pair = evidence.get("exact_pair") if isinstance(evidence.get("exact_pair"), Mapping) else {}
-    anchor = pair_anchor(pair, observed, ancestry) if pair else {}
-    deployed_ok = bool(pair) and anchor.get("exact") is True \
-        and bool(SHA40.fullmatch(str(observed.get("backend_sha") or ""))) \
-        and observed.get("bff_version_sha") == observed.get("backend_sha")
-    identity_ok = deployed_ok and not identity_problems(pair, observed, ancestry)
+    anchor = anchor if anchor is not None else pair_anchor(pair, observed, ancestry)
+    deployed_ok = (all(anchor[key] is True for key in REPOSITORIES)
+                   and observed.get("bff_version_sha") == observed.get("backend_sha")
+                   and observed.get("deployment_state") in ("accepted", "functional-accepted", "deployed")
+                   and not observed.get("identity_conflicts"))
+    identity_ok = deployed_ok and anchor["exact"] and not identity_problems(pair, observed, ancestry, anchor=anchor)
     return {
         "merged": "yes" if merged_ok else "no",
         "deployed": "yes" if deployed_ok else "no",
@@ -443,7 +495,8 @@ def delivery_states(evidence: Mapping[str, Any], observed: Mapping[str, Any], ar
 # --------------------------------------------------------------------------- per-area evidence
 
 def _area_entry(rep: Report, evidence: Mapping[str, Any], area: str) -> Mapping[str, Any] | None:
-    entry = (evidence.get("areas") or {}).get(area)
+    areas = evidence.get("areas")
+    entry = areas.get(area) if isinstance(areas, Mapping) else None
     if not isinstance(entry, Mapping):
         rep.fail(area, "no evidence entry")
         return None
@@ -604,7 +657,7 @@ def check_retirement(rep: Report, evidence: Mapping[str, Any]) -> None:
         if not isinstance(item, Mapping):
             rep.fail(area, f"{row}: no ledger row")
             continue
-        if item.get("disposition") not in RETIREMENT_CLOSED:
+        if not isinstance(item.get("disposition"), str) or item["disposition"] not in RETIREMENT_CLOSED:
             rep.fail(area, f"{row}: disposition={item.get('disposition')!r}; retirement is not complete")
         if not SHA40.fullmatch(str(item.get("evidence_commit") or "")) or not str(item.get("owner_task") or "").strip() \
                 or not item.get("caller_trace"):
@@ -730,28 +783,33 @@ def verify(evidence: Mapping[str, Any], observed: Mapping[str, Any], *, manifest
     rep = Report()
     if evidence.get("schema_version") != EVIDENCE_SCHEMA:
         rep.fail("delivery_truth", f"evidence schema_version must be {EVIDENCE_SCHEMA}")
-    check_identity(rep, evidence, observed, ancestry)
+    if evidence.get("status") not in (None, "accepted", "passed") or evidence.get("unproven_keys"):
+        rep.fail("delivery_truth", "evidence is held, failed or contains unproven keys")
+    pair = evidence.get("exact_pair")
+    pair = pair if isinstance(pair, Mapping) else {}
+    anchor = pair_anchor(pair, observed, ancestry)
+    check_identity(rep, evidence, observed, ancestry, anchor=anchor)
     check_areas(rep, evidence)
     check_writer_budget(rep, evidence)
     check_storage_manifest(rep, evidence, manifest_path)
     check_retirement(rep, evidence)
     for area in AREAS:
         rep.areas.setdefault(area, {"status": "failed", "problems": ["not evaluated"]})
-    live_failed = [f"live:{k}: {m}" for k, v in (live or {}).items() for m in v.get("problems", [])]
-    rep.problems.extend(live_failed)
-    failed = bool(rep.problems)
-    states = delivery_states(evidence, observed, failed, ancestry)
+    # Offline exact-pair replays remain available to the proof runner. Reuse needs all live assertions.
+    if live is not None or not anchor["exact"]:
+        rep.problems.extend(live_problems(live))
+    states = delivery_states(evidence, observed, bool(rep.problems), ancestry, anchor=anchor)
     if states["merged"] != "yes":
         rep.fail("delivery_truth", "evidence.merged lacks merged pull_requests with 40-hex merge_commit")
-        failed = True
-    # Single formal success contract: "accepted" only when nothing failed AND delivery_states.accepted == "yes".
-    # A clean problem list with a non-accepted state is a contradiction and stays failed.
-    if not failed and states.get("accepted") != "yes":
-        rep.fail("delivery_truth", f"delivery_states.accepted={states.get('accepted')!r} contradicts a clean verification")
-        failed = True
+    expected_acceptance = "yes" if anchor["exact"] else "no"
+    if not rep.problems and (states["deployed"] != "yes" or states["accepted"] != expected_acceptance):
+        rep.fail("delivery_truth", "delivery states contradict the verified pair")
     return {
         "schema_version": SCHEMA, "task_id": TASK_ID, "verified_at": _now().isoformat().replace("+00:00", "Z"),
-        "overall_status": "failed" if failed else "accepted",
+        "overall_status": "failed" if rep.problems else ("accepted" if anchor["exact"] else "live_passed"),
+        "evidence_pair": {k: pair.get(k) for k in REPOSITORIES},
+        "observed_pair": {k: observed.get(k) for k in REPOSITORIES},
+        "pair_anchor": anchor,
         "delivery_states": states,
         "observed": dict(observed),
         "live_assertions": dict(live or {}),
@@ -767,23 +825,14 @@ def is_accepted(report: Mapping[str, Any]) -> bool:
             and isinstance(states, Mapping) and states.get("accepted") == "yes")
 
 
-def _other_release_pair(evidence: Mapping[str, Any], observed: Mapping[str, Any]
-                        ) -> "tuple[dict[str, str], dict[str, Any]] | None":
-    """(evidence pair, observed pair) when a well-formed document names another FE or BFF revision, else None.
-
-    Malformed documents, a wrong schema and an identical pair return None so verify() judges them (exit 1)."""
-    if evidence.get("schema_version") != EVIDENCE_SCHEMA:
-        return None
-    pair = evidence.get("exact_pair")
-    if not isinstance(pair, Mapping):
-        return None
-    tested = {k: pair.get(k) for k in ("frontend_sha", "backend_sha")}
-    if not all(isinstance(x, str) and SHA40.fullmatch(x) for x in tested.values()):
-        return None
-    live = {k: observed.get(k) for k in ("frontend_sha", "backend_sha")}
-    if tested == live:
-        return None
-    return {k: str(x) for k, x in tested.items()}, live
+def live_problems(live: Mapping[str, Any] | None) -> list[str]:
+    results = live if isinstance(live, Mapping) else {}
+    problems = []
+    for name in sorted(set(LIVE_ASSERTIONS).union(results)):
+        row = results.get(name)
+        if not isinstance(row, Mapping) or row.get("status") != "passed" or row.get("problems") != []:
+            problems.append(f"live:{name}: {row!r}")
+    return problems
 
 
 def main(argv: list[str] | None = None, *, fetch: Fetch = _fetch_json, raw: RawFetch = _fetch_raw,
@@ -797,6 +846,8 @@ def main(argv: list[str] | None = None, *, fetch: Fetch = _fetch_json, raw: RawF
                         help="local checkout of the frontend repo (ajoe734/execute-plans) for FE ancestry")
     parser.add_argument("--storage-manifest", type=Path, default=STORAGE_MANIFEST)
     parser.add_argument("--json", action="store_true")
+    parser.add_argument("--state-probe", action="store_true",
+                        help="use committed plugin pins and public GitHub history in the scripts-only state stage")
     args = parser.parse_args(argv)
     if not args.fe_url or not args.bff_url:
         print("--fe-url and --bff-url are required", file=sys.stderr)
@@ -805,16 +856,6 @@ def main(argv: list[str] | None = None, *, fetch: Fetch = _fetch_json, raw: RawF
         if not url.startswith("https://"):
             print(f"refusing non-https origin: {url}", file=sys.stderr)
             return 2
-    try:
-        manifest = fetch(f"{args.fe_url.rstrip('/')}/deployment.json")
-        version = fetch(f"{args.bff_url.rstrip('/')}/bff/version")
-        observed = observe_deployment(args.fe_url, args.bff_url, fetch, manifest=manifest, version=version)
-        live = live_checks(args.fe_url, args.bff_url, fetch, raw, args.storage_manifest,
-                           manifest=manifest, version=version)
-    except (OSError, json.JSONDecodeError, urllib.error.URLError, TimeoutError) as exc:
-        print(f"cannot observe: {exc}", file=sys.stderr)
-        return 1
-    live_problems = [f"{k}: {m}" for k, v in live.items() for m in v["problems"]]
     pending_reason = None
     held_status = "pending"
     evidence: Any = None
@@ -829,27 +870,47 @@ def main(argv: list[str] | None = None, *, fetch: Fetch = _fetch_json, raw: RawF
         if isinstance(evidence, Mapping) and evidence.get("status") in ("pending", "blocked"):
             held_status = evidence["status"]  # branch on status alone; a missing reason never grants acceptance
             pending_reason = evidence.get("reason") or f"evidence {held_status}"
+    pins = None
+    if args.state_probe and args.evidence == DEFAULT_EVIDENCE and isinstance(evidence, Mapping):
+        pair = evidence.get("exact_pair")
+        pins = plugin_identities(pair.get("plugin_artifacts")) if isinstance(pair, Mapping) else []
+    try:
+        manifest = fetch(f"{args.fe_url.rstrip('/')}/deployment.json")
+        version = fetch(f"{args.bff_url.rstrip('/')}/bff/version")
+        observed = observe_deployment(args.fe_url, args.bff_url, fetch, manifest=manifest, version=version,
+                                      approved_pins=pins)
+        live = live_checks(args.fe_url, args.bff_url, fetch, raw, args.storage_manifest,
+                           manifest=manifest, version=version)
+    except (OSError, json.JSONDecodeError, urllib.error.URLError, TimeoutError) as exc:
+        print(f"cannot observe: {exc}", file=sys.stderr)
+        return 1
+    if args.state_probe:
+        for key in REPOSITORIES:
+            expected = os.environ.get(f"ACCEPTANCE_{key.upper()}")
+            if expected is not None and observed.get(key) != expected:
+                live["identity_parity"]["status"] = "failed"
+                live["identity_parity"]["problems"].append(f"{key} differs from the state stage pair")
     if pending_reason is not None:
+        problems = live_problems(live)
         # Live assertions still ran: a hosted regression is a hard failure; absent evidence only withholds acceptance.
-        print(json.dumps({"overall_status": "failed" if live_problems else held_status, "reason": pending_reason,
-                          "live_assertions": live, "problems": live_problems,
+        print(json.dumps({"overall_status": "failed" if problems else held_status, "reason": pending_reason,
+                          "live_assertions": live, "problems": problems,
                           "delivery_states": {"merged": "unknown", "deployed": "unknown", "accepted": "no"}}))
-        return 1 if live_problems or held_status == "blocked" else SKIP_EXIT
+        return 1 if problems or held_status == "blocked" else SKIP_EXIT
     if not isinstance(evidence, Mapping):
         print("evidence must be a JSON object", file=sys.stderr)
         return 1
-    other = _other_release_pair(evidence, observed)
-    if other is not None and not live_problems:
-        # Well-formed evidence proves another release: this release is unverified, not failed. Never accepted.
-        print(json.dumps({"overall_status": "pending", "reason": "evidence_for_other_release",
-                          "evidence_pair": other[0], "observed_pair": other[1],
-                          "live_assertions": live, "problems": [],
-                          "delivery_states": {"merged": "unknown", "deployed": "unknown", "accepted": "no"}}))
-        return SKIP_EXIT
+    resolver = make_git_ancestry(REPO_ROOT, args.fe_repo)
+    if args.state_probe:
+        resolver = state_ancestry(resolver, raw)
     report = verify(evidence, observed, manifest_path=args.storage_manifest, live=live,
-                    ancestry=ancestry or make_git_ancestry(REPO_ROOT, args.fe_repo))
-    print(json.dumps(report, indent=2, sort_keys=True))
-    return 0 if is_accepted(report) else 1
+                    ancestry=ancestry or resolver)
+    if args.state_probe:
+        # The state verdict keeps only the last 2000 characters of each probe.
+        print(json.dumps({k: val for k, val in report.items() if k not in ("observed", "areas")}))
+    else:
+        print(json.dumps(report, indent=2, sort_keys=True))
+    return 0 if is_accepted(report) or report["overall_status"] == "live_passed" else 1
 
 
 if __name__ == "__main__":
