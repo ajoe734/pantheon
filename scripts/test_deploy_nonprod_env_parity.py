@@ -105,8 +105,8 @@ def _read_recorded_events(events_file: Path) -> list[dict[str, Any]]:
 
 
 def _build_test_env(tmp_path: Path, bin_dir: Path) -> dict[str, str]:
-    env = dict(os.environ)
-    env["PATH"] = f"{bin_dir}:{env.get('PATH', '')}"
+    # The stubs record their environment. Never inherit runner credentials.
+    env = {"PATH": f"{bin_dir}:{os.environ['PATH']}", "HOME": str(tmp_path)}
     env["PANTHEON_DEPLOY_SHA"] = "a" * 40
     env["PANTHEON_DEV_PPL_ALLOC_009_DEV_PROOF_ENABLED"] = "false"
     env["DEV_CANDIDATE_RECEIPT_ACKED"] = "true"
@@ -817,6 +817,93 @@ def _compose_service_block(name: str) -> str:
     text = (REPO_ROOT / "docker-compose.yml").read_text(encoding="utf-8")
     body = text.split(f"\n  {name}:\n", 1)[1]
     return re.split(r"\n  [a-z0-9_-]+:\n", body, maxsplit=1)[0]
+
+
+READ_GRANTS = {
+    "EVOLUTION_READ_AUTH_TOKEN": "secrets",
+    "PANTHEON_POSTMORTEMS_JWT_SECRET": "secrets",
+    "PANTHEON_POSTMORTEMS_JWT_ISSUER": "vars",
+    "PANTHEON_POSTMORTEMS_JWT_AUDIENCE": "vars",
+    "POSTMORTEMS_DEFAULT_TENANT_ID": "vars",
+}
+
+
+def test_read_grants_use_dedicated_dev_inputs_and_preserve_compose_defaults() -> None:
+    import yaml
+
+    workflow_text = (REPO_ROOT / ".github/workflows/nonprod-deploy.yml").read_text()
+    workflow = yaml.safe_load(workflow_text)
+    deploy = _read_deploy_script()
+    expected = {
+        ("deploy-dev", "deploy"),
+        ("deploy-dev", "deploy_compensation"),
+        ("coordinate-dev-release", "final_artifact_verify"),
+        ("coordinate-dev-release", "compensation"),
+    }
+    for name, context in READ_GRANTS.items():
+        mapped = set()
+        for job_id, job in workflow["jobs"].items():
+            for step in job["steps"]:
+                assert name not in step.get("run", "")
+                if name in step.get("env", {}):
+                    assert job["environment"] == "dev"
+                    assert step["env"][name] == "${{ " + context + "." + name + " }}"
+                    mapped.add((job_id, step["id"]))
+        assert mapped == expected, name
+        # Also guard diagnostics outside the executable transport harness.
+        assert [line.strip() for line in deploy.splitlines() if name in line] == [
+            f'command_prefix+=" {name}=$(shell_quote "${{{name}:-}}")"',
+            f'{name}="${{{name}:-}}" \\',
+        ]
+        service = "evolution" if name == "EVOLUTION_READ_AUTH_TOKEN" else "postmortems"
+        assert f"{name}: ${{{name}:-}}" in _compose_service_block(service)
+
+    assert "POSTMORTEMS_READ_AUTH: ${POSTMORTEMS_READ_AUTH:-legacy_anonymous}" in _compose_service_block("postmortems")
+    assert "POSTMORTEMS_READ_AUTH" not in deploy + workflow_text
+
+
+@pytest.mark.parametrize("configured", [True, False])
+def test_read_grants_cross_ssh_prefix_and_compose_without_log_or_fallback(
+    tmp_path: Path, configured: bool
+) -> None:
+    bin_dir, events_file = _setup_stub_bin(tmp_path)
+    env = _build_test_env(tmp_path, bin_dir)
+    env.update(DEPLOY_ENV="dev", EVOLUTION_AUTH_TOKEN="writer-only", DEV_BFF_JWT_SECRET="bff-only")
+    grants = {name: f"fixture-{i} '$ with spaces" for i, name in enumerate(READ_GRANTS)}
+    if configured:
+        env.update(grants)
+
+    # Run only the real prefix builder, stopping before any SSH or payload.
+    # Clear the runner inputs before replaying its shell-quoted assignments.
+    # Keep them unexported so the Compose wrapper must forward each one.
+    source = _read_deploy_script()
+    prefix = source[source.index("ssh_bash() {"):source.index("  run_remote_payload() {")]
+    payload = f"""
+set -eo pipefail
+{_extract_function(source, "info")}
+{_extract_function(source, "shell_quote")}
+{prefix}
+  unset {" ".join(READ_GRANTS)}
+  eval "${{command_prefix% bash -s}}"
+}}
+ssh_bash fixture zone dir root
+set -u
+validate_dev_candidate_override() {{ return 0; }}
+{_extract_function(source, "memory_llm_bridge_env")}
+{_extract_function(source, "with_dev_bff_runtime_env")}
+{_extract_function(source, "run_dev_candidate_compose")}
+with_dev_bff_runtime_env "$PANTHEON_DEPLOY_SHA" false run_dev_candidate_compose up -d
+"""
+    result = subprocess.run(["bash", "-s"], input=payload, env=env, text=True, capture_output=True, timeout=15)
+    assert result.returncode == 0
+    events = _read_recorded_events(events_file)
+    assert [e["command"] for e in events] == ["docker_compose"]
+    for name, value in grants.items():
+        assert events[0]["env"][name] == (value if configured else ""), name
+        marker = value.split()[0]
+        assert marker not in result.stdout + result.stderr
+        assert marker not in " ".join(events[0]["argv"])
+    assert "POSTMORTEMS_READ_AUTH" not in events[0]["env"]
 
 
 def test_model_chain_variable_reaches_every_service_that_computes_routing() -> None:
