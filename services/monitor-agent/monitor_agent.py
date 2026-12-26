@@ -14,7 +14,9 @@ import time
 import urllib.request
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any, Callable, Mapping
+
+from services.runtime_auth import resolve_runtime_manager_auth
 
 MAX_PER_RUN = 5
 MAX_PER_HOUR = 20
@@ -69,14 +71,22 @@ def _http(url: str, *, data: Any = None, headers: dict[str, str] | None = None, 
         return parsed
 
 
-def source_headers(env: Callable[[str, str], str]) -> dict[str, dict[str, str]]:
-    """Read-only credentials per protected source (same contracts the reconciler uses)."""
-    tenant = env("PANTHEON_TENANT_ID", "default")
+def source_headers(env: Mapping[str, str]) -> dict[str, dict[str, str]]:
+    """Mint for this snapshot only. Telemetry has a separate service principal."""
+    auth = resolve_runtime_manager_auth(env={
+        **env,
+        "PANTHEON_RUNTIME_MANAGER_TOKEN": "",
+        "PANTHEON_RUNTIME_MANAGER_TOKEN_FILE": "",
+        "PANTHEON_RUNTIME_MANAGER_ACTOR_ID": "monitor-agent",
+        "PANTHEON_RUNTIME_MANAGER_ROLES": "operator",
+    })
+    if (auth.source != "jwt_mint" or not auth.tenant_id):
+        raise ValueError("Runtime JWT signing configuration and tenant are required")
     return {
-        "runtime_status": {"Authorization": f"Bearer {env('PANTHEON_RUNTIME_MANAGER_TOKEN', '')}"},
+        "runtime_status": auth.headers(),
         "performance": {
-            "Authorization": f"Bearer {env('PANTHEON_TELEMETRY_SERVICE_TOKEN', '')}",
-            "X-Tenant-Id": tenant,
+            "Authorization": f"Bearer {env.get('PANTHEON_TELEMETRY_SERVICE_TOKEN', '')}",
+            "X-Tenant-Id": env.get("PANTHEON_TENANT_ID") or "default",
         },
     }
 
@@ -215,6 +225,8 @@ def run_once(
 ) -> dict[str, Any]:
     """One run. Returns a record; a degraded run creates no incident."""
     try:
+        if headers is None:
+            headers = source_headers(os.environ)
         snapshot = collect_snapshot(sources, fetch, headers)
         open_incidents = fetch(f"{incidents_url}/api/incidents?open_only=true")
         ref = snapshot_ref(snapshot)
@@ -266,7 +278,6 @@ def main() -> None:
             adapter_url=env("PANTHEON_OPENCLAW_GATEWAY_ADAPTER_URL", "http://openclaw-gateway-adapter:8104"),
             adapter_token=env("PANTHEON_OPENCLAW_ADAPTER_SERVICE_TOKEN", ""),
             limiter=limiter,
-            headers=source_headers(lambda k, d: env(k) or d),
         )
         print(json.dumps({"ts": datetime.now(timezone.utc).isoformat(), **record}), flush=True)
         if env("MONITOR_AGENT_ONCE"):

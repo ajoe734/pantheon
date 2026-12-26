@@ -34,7 +34,7 @@ def _fetch(findings, *, fail=None, agent_fail=False, posts=None, statuses=None):
 def _run(tmp_path, fetch, now=lambda: 1000.0):
     return ma.run_once(
         sources=SOURCES, incidents_url="http://inc", adapter_url="http://ad", adapter_token="t",
-        limiter=ma.RateLimiter(tmp_path / "s.json"), fetch=fetch, now=now,
+        limiter=ma.RateLimiter(tmp_path / "s.json"), fetch=fetch, now=now, headers={},
     )
 
 
@@ -141,7 +141,18 @@ def test_source_credentials_pass_real_route_auth_contracts(monkeypatch):
     # Telemetry validates against its own service token/tenants (compose defaults).
     monkeypatch.setenv("PANTHEON_TELEMETRY_SERVICE_TOKEN", _compose_env("PANTHEON_TELEMETRY_SERVICE_TOKEN"))
     monkeypatch.setenv("PANTHEON_TELEMETRY_SERVICE_TENANTS", _compose_env("PANTHEON_TENANT_ID"))
-    headers = ma.source_headers(_compose_env)
+    env = {
+        "PANTHEON_RUNTIME_AUTH_MODE": "strict",
+        "PANTHEON_RUNTIME_JWT_SECRET": "monitor-fixture",
+        "PANTHEON_RUNTIME_JWT_ISSUER": "monitor-tests",
+        "PANTHEON_RUNTIME_JWT_AUDIENCE": "runtime",
+        "PANTHEON_RUNTIME_MANAGER_TOKEN": "stale:admin",
+        "PANTHEON_TELEMETRY_SERVICE_TOKEN": _compose_env("PANTHEON_TELEMETRY_SERVICE_TOKEN"),
+        "PANTHEON_TENANT_ID": _compose_env("PANTHEON_TENANT_ID"),
+    }
+    for key, value in env.items():
+        monkeypatch.setenv(key, value)
+    headers = ma.source_headers(env)
     client = app.test_client()
     assert client.get("/rt").status_code == 401  # unauthenticated is really rejected
     assert client.get("/rt", headers=headers["runtime_status"]).status_code == 200

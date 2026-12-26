@@ -8,6 +8,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
+from services.deployment.auth import AuthError, authenticate_tenant
 from services.governance.test_approval_authority import approval_snapshot, SnapshotApprovalReader
 
 from services.registry.strategy_artifact import (
@@ -481,6 +482,11 @@ def test_deployment_authority_read_sends_service_token_and_tenant(monkeypatch):
         captured["timeout"] = timeout
         return Response()
 
+    monkeypatch.setenv("PANTHEON_DEPLOYMENT_AUTH_MODE", "strict")
+    monkeypatch.setenv("PANTHEON_DEPLOYMENT_JWT_SECRET", "plan-fixture")
+    monkeypatch.setenv("PANTHEON_DEPLOYMENT_JWT_ISSUER", "plan-issuer")
+    monkeypatch.setenv("PANTHEON_DEPLOYMENT_JWT_AUDIENCE", "plan-api")
+    monkeypatch.setenv("PANTHEON_RUNTIME_JWT_AUDIENCE", "runtime-api")
     monkeypatch.setenv("PANTHEON_DEPLOYMENT_SERVICE_TOKEN", "runtime:service")
     monkeypatch.setenv("PANTHEON_DEPLOYMENT_TENANT_ID", "tenant-runtime")
     monkeypatch.setattr(authority, "build_opener", lambda *_: SimpleNamespace(open=read))
@@ -494,7 +500,17 @@ def test_deployment_authority_read_sends_service_token_and_tenant(monkeypatch):
 
     assert result == {"plan_id": "plan-authenticated"}
     assert captured["timeout"] == 2.0
-    assert captured["request"].get_header("Authorization") == "Bearer runtime:service"
+    credentials = dict(
+        authorization=captured["request"].get_header("Authorization"),
+        tenant_id="tenant-runtime", service_prefix="DEPLOYMENT",
+    )
+    identity = authenticate_tenant(**credentials)
+    assert identity.actor_id == "runtime-manager"
+    assert identity.roles == {"service"}
+    assert identity.auth.claims["tenant_id"] == "tenant-runtime"
+    with pytest.raises(AuthError) as forbidden:
+        authenticate_tenant(**credentials, required_roles=["deployment_consumer"])
+    assert forbidden.value.status_code == 403
     assert captured["request"].get_header("X-tenant-id") == "tenant-runtime"
 
 
@@ -505,7 +521,7 @@ def test_deployment_authority_auth_configuration_fails_closed_when_partial(monke
 
     with pytest.raises(
         authority.DeployAuthorityUnavailableError,
-        match="token and tenant must be configured together",
+        match="PANTHEON_DEPLOYMENT_TENANT_ID is required",
     ):
         authority._deployment_request_headers()
 
