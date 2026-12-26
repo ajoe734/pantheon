@@ -4,7 +4,7 @@
   "owner": "Codex",
   "reviewer": "Antigravity",
   "scope": "Source and isolated HTTP verification only. No hosted operations, BFF edits or deployment changes.",
-  "base": "025c7f0f7f32b5713723bc3e8d655bf80ace4f6c",
+  "base": "93227ad2b57a1ab9e32d46c002065675db9101b3",
   "implementation_commit": "65db10c677cc2049c2f78dff2835fe64b2ec00f8",
   "problem_register": "WP2.1/WP2.3 Cross-page Management truth contradictions",
   "hosted_verification": "not run",
@@ -31,9 +31,9 @@
   "validation": [
     {
       "command": "python -m pytest -q scripts/test_probe_management_cross_page_invariants.py scripts/test_dev_acceptance_stage.py -k 'test_probe_management_cross_page_invariants or cross_page or cli_exit_code or cli_internal_crawl or viewer_login or owner_capture' --tb=short --durations=6",
-      "passed": 114,
+      "passed": 115,
       "deselected": 504,
-      "seconds": 59.1,
+      "seconds": 63.61,
       "exit": 0,
       "note": "Includes 201-row radar with page-local counts, changing summaries, duplicate IDs, cursor cycle and page cap, disjoint incident reads, direct and wrapped login timeouts, wrapped GET errors, missing/null token, warning-only detail, shared viewer and post-switch failure without rollback."
     },
@@ -41,7 +41,25 @@
       "command": "python -m pytest -q scripts/test_acceptance_workflows_truthful.py -k 'acceptance_stage_runs_existing_crawl or pre_switch_gate' --tb=short",
       "passed": 2,
       "deselected": 22,
-      "seconds": 1.52,
+      "seconds": 1.75,
+      "exit": 0
+    },
+    {
+      "test_commit": "0fb49e09ca5ea24f649030646b8013d8134a09d0",
+      "reason": "PR #9387 job 160724449486 rejected two elapsed-time assertions. Probe and acceptance stage runtime code unchanged since 0675c2ad1b.",
+      "coverage": "Simulated 12 s login timeout and 8 s remaining after a 4 s login. An HTTP barrier requires all ten GETs to arrive before any can finish. Per-reader clocks distinguish 5 s from 5.01 s and 5.1 s. Stage checks the warning without a real sleep. Separate CLI runs below measure elapsed time.",
+      "commands": [
+        "python3 -m pytest -q scripts/test_ci_test_inventory.py",
+        "python3 scripts/ci_test_inventory.py check",
+        "python3 -m pytest -q scripts/test_check_test_wall_clock.py",
+        "python3 scripts/check_test_wall_clock.py check"
+      ],
+      "results": [
+        "29 passed",
+        "test inventory ok",
+        "24 passed",
+        "test wall-clock check: ok"
+      ],
       "exit": 0
     },
     {
@@ -53,7 +71,7 @@
   "offline_timing_method": "Standalone Python CLI against test_probe_management_cross_page_invariants.serve(paged_risk(), delays={'risk_next': seconds}) with fixture ENV and loopback ACCEPTANCE_BFF_URL. Wall clock includes process startup and viewer login. Both radar GETs observed in each run. The fixture supplies the pending exposure currency. The expected timeout returns CLI exit 1 while the stage records failures with exit 0.",
   "offline_timings": {
     "normal": {
-      "elapsed_seconds": 2.184,
+      "elapsed_seconds": 1.4374,
       "risk_second_page_delay_seconds": 0,
       "cli_exit": 0,
       "report": {
@@ -61,22 +79,22 @@
         "failures": [],
         "warnings": [],
         "seconds": {
-          "login": 0.3518,
-          "cockpit": 0.4074,
-          "fleet": 0.3462,
-          "pulse": 1.0143,
-          "ranking": 0.6259,
-          "exposure": 0.8505,
-          "strategies": 0.4961,
-          "personas": 0.975,
-          "incidents_open": 0.969,
-          "incidents_investigating": 0.2229,
-          "risk": 0.8032
+          "login": 0.1402,
+          "cockpit": 0.4901,
+          "fleet": 0.5433,
+          "pulse": 0.2216,
+          "ranking": 0.5231,
+          "exposure": 0.3556,
+          "strategies": 0.497,
+          "personas": 0.5146,
+          "incidents_open": 0.5162,
+          "incidents_investigating": 0.3849,
+          "risk": 0.6123
         }
       }
     },
     "slow": {
-      "elapsed_seconds": 7.7788,
+      "elapsed_seconds": 6.4177,
       "risk_second_page_delay_seconds": 5.2,
       "cli_exit": 0,
       "report": {
@@ -86,22 +104,22 @@
           "risk"
         ],
         "seconds": {
-          "login": 0.2359,
-          "cockpit": 0.4625,
-          "fleet": 0.5828,
-          "pulse": 0.6564,
-          "ranking": 1.0667,
-          "exposure": 0.6907,
-          "strategies": 0.7752,
-          "personas": 0.8084,
-          "incidents_open": 0.7665,
-          "incidents_investigating": 0.9676,
-          "risk": 6.3924
+          "login": 0.1603,
+          "cockpit": 0.3809,
+          "fleet": 0.4108,
+          "pulse": 0.386,
+          "ranking": 0.5082,
+          "exposure": 0.5278,
+          "strategies": 0.4298,
+          "personas": 0.3476,
+          "incidents_open": 0.4396,
+          "incidents_investigating": 0.3557,
+          "risk": 5.6904
         }
       }
     },
     "deadline": {
-      "elapsed_seconds": 12.9994,
+      "elapsed_seconds": 12.276,
       "risk_second_page_delay_seconds": 16,
       "cli_exit": 1,
       "report": {
@@ -114,17 +132,17 @@
           "risk"
         ],
         "seconds": {
-          "login": 0.6608,
-          "cockpit": 0.9983,
-          "fleet": 0.7709,
-          "pulse": 0.7402,
-          "ranking": 0.7096,
-          "exposure": 0.8351,
-          "strategies": 0.6951,
-          "personas": 1.0718,
-          "incidents_open": 1.0284,
-          "incidents_investigating": 0.7827,
-          "risk": 11.2304
+          "login": 0.0771,
+          "cockpit": 0.2572,
+          "fleet": 0.188,
+          "pulse": 0.229,
+          "ranking": 0.2533,
+          "exposure": 0.2484,
+          "strategies": 0.1742,
+          "personas": 0.1837,
+          "incidents_open": 0.1259,
+          "incidents_investigating": 0.2145,
+          "risk": 11.9005
         }
       }
     }
