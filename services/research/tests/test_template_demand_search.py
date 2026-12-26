@@ -2928,3 +2928,53 @@ def test_template_search_memory_guard_baseline_unchanged_after_regime_fit_in_sam
     assert data['child_peak_rss_bytes'] and data['child_peak_rss_bytes'] > 0
     assert data['forbidden'] == [], data['forbidden']
     assert abs(data['service_rss_after'] - data['service_rss_before']) <= 32 * 1024**2, data
+
+
+def _refused_then_resent(tmp_path, families_first, *, passing=("momentum",)):
+    """One match through the real search and registrar, sent first with ``families_first``."""
+    from services.research.tests import test_template_match_receipts as receipts
+
+    gate = receipts.FamilyGate(passing=passing)
+    search, store, demand, _ = receipts.build(tmp_path, gate=gate, templates=(receipts.MOMENTUM,))
+
+    def run(families):
+        receipts.request_matches(store, demand, (receipts.M_A, "seed-1", families))
+        return search.run(demand)["discovery"]["template_search"]["match_evaluations"][receipts.M_A]
+
+    return run, run(families_first), search, gate
+
+
+@pytest.mark.parametrize("families_first,reason", [
+    ([], "match_without_family"),
+    (["alpha", "carry"], "no_registered_template_for_families:alpha,carry"),
+])
+def test_reopened_refusal_never_borrows_an_attempt_that_was_not_made_for_the_match(
+        tmp_path, families_first, reason):
+    run, first, search, _ = _refused_then_resent(tmp_path, families_first)
+    assert (first["status"], first["reason"]) == ("no_eligible_template", reason)
+    # The template was already evaluated unbound in the first run, so this match has nothing left to evaluate.
+    assert run(["momentum"])["reason"] == "no_unbound_evaluation_for_families:momentum"
+    assert not search.registrar.calls[1:]
+
+
+@pytest.mark.parametrize("passing,status,registrations", [(("momentum",), "registered", 1), ((), "gate_rejected", 0)])
+def test_newly_supplied_family_reaches_the_gate_and_registrar_and_the_outcome_is_final(
+        tmp_path, passing, status, registrations):
+    from services.research.tests import test_template_match_receipts as receipts
+
+    gate = receipts.FamilyGate(passing=passing)
+    search, store, demand, _ = receipts.build(tmp_path, gate=gate, templates=())
+    receipts.request_matches(store, demand, (receipts.M_A, "seed-1", []))
+    first = search.run(demand)["discovery"]["template_search"]["match_evaluations"][receipts.M_A]
+    assert first["reason"] == "match_without_family"
+
+    loader = search.context_loader
+    search.context_loader = lambda d: {**loader(d), "templates": entries(receipts.MOMENTUM)}
+    receipts.request_matches(store, demand, (receipts.M_A, "seed-1", ["momentum"]))
+    second = search.run(demand)["discovery"]["template_search"]["match_evaluations"][receipts.M_A]
+    assert second["status"] == status
+    assert len(search.registrar.calls) == registrations and len(gate.families) == 1
+
+    receipts.request_matches(store, demand, (receipts.M_A, "seed-1", ["volume"]))
+    third = search.run(demand)["discovery"]["template_search"]["match_evaluations"][receipts.M_A]
+    assert third == second and len(gate.families) == 1  # a real evaluation is never reopened

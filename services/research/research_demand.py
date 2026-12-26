@@ -104,6 +104,28 @@ def project_demand(row: Mapping[str, Any], *, now: datetime) -> tuple[dict[str, 
     return projected, changed
 
 
+def _reopen_refused_matches(discovery: dict[str, Any], requests: Any) -> None:
+    """Forget a ``no_eligible_template`` outcome once the same match arrives with different families.
+
+    That refusal spent no family trial and judged only the families it was given. ``registered`` and
+    ``gate_rejected`` outcomes come from real evaluations and stay final.
+    """
+    search = discovery.get("template_search")
+    evaluations = search.get("match_evaluations") if isinstance(search, Mapping) else None
+    if not evaluations or not isinstance(requests, list):
+        return
+    kept = dict(evaluations)
+    for request in requests:
+        if not isinstance(request, Mapping):
+            continue
+        outcome = kept.get(request.get("match_id"))
+        families = {str(f).lower() for f in request.get("families") or [] if f}
+        if (families and isinstance(outcome, Mapping) and outcome.get("status") == "no_eligible_template"
+                and families != set(outcome.get("families") or [])):
+            del kept[request["match_id"]]
+    discovery["template_search"] = {**search, "match_evaluations": kept}
+
+
 class ResearchDemandStore:
     """Tenant-partitioned JSON document store with a cross-process lock."""
 
@@ -292,6 +314,7 @@ class ResearchDemandStore:
                         continue  # an executed receipt is authoritative: never repeated, never overwritten
                     # a failed attempt stays in the history; a later outcome (success or failure) becomes current
                     actions[index[key]] = {**action, "attempts": history + [attempt]}
+                _reopen_refused_matches(known, record.get("match_requests"))
                 row["discovery"] = {
                     **known,
                     "actions": actions,

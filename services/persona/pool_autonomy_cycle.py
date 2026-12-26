@@ -461,18 +461,23 @@ class PoolAutonomyCycle:
         for m in matches:
             if (m.get("recommended_action") or {}).get("type") != "create_research_ticket" or not m.get("match_id"):
                 continue
-            meta = m.get("metadata")
-            raw_families = meta.get("declared_strategy_families") if isinstance(meta, Mapping) else None
-            if isinstance(raw_families, str):
-                items: Any = (raw_families,)
-            elif isinstance(raw_families, (list, tuple, set)):
-                items = raw_families
-            else:
-                items = ()
-            families = sorted({item.strip().lower() for item in items if isinstance(item, str) and item.strip()})
+            meta = m.get("metadata") if isinstance(m.get("metadata"), Mapping) else {}
+            families: set[str] = set()
+            # Declared families win; catalog-named feature hints only fill in for a record that declares none.
+            for key in ("declared_strategy_families", "hinted_strategy_families"):
+                items = meta.get(key)
+                if isinstance(items, str):
+                    items = (items,)
+                elif not isinstance(items, (list, tuple, set)):
+                    items = ()
+                families = {item.strip().lower() for item in items if isinstance(item, str) and item.strip()}
+                if families:
+                    break
+            # The template catalog files mean-reversion signals under "reversal".
+            families = {"reversal" if family == "mean_reversion" else family for family in families}
             out.append({"match_id": m["match_id"], "matched_object_type": m.get("matched_object_type"),
                         "matched_object_id": m.get("matched_object_id"), "score": m.get("score"),
-                        "families": families[:8]})
+                        "families": sorted(families)[:8]})
             if len(out) >= cls.MATCH_REQUEST_LIMIT:
                 break
         return out
