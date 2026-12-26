@@ -107,7 +107,21 @@ is fixed to the pinned Dev instance, `pantheon-postgres-1`, local Unix socket,
 database `pantheon` and read-only transactions. No DSN, arbitrary host, file
 or source snapshot can be supplied.
 
-1. Review the schema-only SQL on a protected workstation before authorizing its
+1. Read the GitHub `staging` Environment image before exporting the schema.
+   The builder defaults to
+   `postgres:16@sha256:cf78e76683b9ca8c5733cbbdce6c9262b45b6767934dd0a95e671f9a0fc20685`
+   (Debian/glibc). Both `STAGING_POSTGRES_IMAGE` and `--postgres-image`, when
+   supplied, must match this exact pin. Neither overrides the other. Stop if
+   the variable is missing, empty or different. Bootstrap falls back to Alpine
+   when the variable is absent or empty. Restoring a physical PostgreSQL data
+   directory across musl and glibc risks a collation mismatch.
+
+   ```bash
+   STAGING_POSTGRES_IMAGE=$(gh api repos/ajoe734/pantheon/environments/staging/variables/STAGING_POSTGRES_IMAGE --jq '.value')
+   export STAGING_POSTGRES_IMAGE
+   ```
+
+   Review the schema-only SQL on a protected workstation before authorizing its
    SHA-256. The following read-only export uses the builder's identity checks
    and normalizes the random pg_dump restrict key. Inspect for executable code,
    foreign references, sensitive defaults and credentials. Reject unsafe SQL.
@@ -124,13 +138,13 @@ or source snapshot can be supplied.
    Use the exact `STAGING_POSTGRES_PASSWORD_GSM_NAME` and Postgres image from
    the GitHub `staging` Environment. The allowed secret names are
    `pantheon-stg-postgres-password` and `pantheon-staging-postgres-password`.
-   Use bootstrap's default pinned Postgres 16 Alpine image. Stop on configuration
-   drift. Postgres reads the isolated password from VM tmpfs at initialization.
+   Postgres reads the isolated password from VM tmpfs at initialization.
    The disk contains the PostgreSQL authentication verifier. Refresh the seed
    after any rotation. No raw password goes into the snapshot or command line.
 
    ```bash
    python3 "$builder" --live --snapshot-name "$name" --retention-days 7 \
+     --postgres-image "${STAGING_POSTGRES_IMAGE:?}" \
      --schema-sha256 "${REVIEWED_SCHEMA_SHA256:?}" \
      --password-secret "${STAGING_POSTGRES_PASSWORD_GSM_NAME:?}"
    gcloud compute snapshots describe "$name" --project=pantheon-stg-20260902 \
