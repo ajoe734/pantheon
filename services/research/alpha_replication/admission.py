@@ -9,9 +9,9 @@ from __future__ import annotations
 
 import fcntl
 import hashlib
-import re
 import json
 import os
+import re
 import threading
 import uuid
 from contextlib import contextmanager
@@ -712,6 +712,7 @@ def _check_stamps(admission, *rows):
 def _passing_backtest(gate, candidate, task_id, backtest_id, record):
     """Check the serialized ReplicationResponse without re-evaluating or charging a trial."""
     from services.research.replication.gate_config import AdmissionRules, GateConfig
+    from services.research.replication.mechanism_tests import MECHANISM_CONTRADICTED
     from services.research.rebaseline_next_open import SYNTHETIC_DATASET_IDS, SYNTHETIC_SOURCE_REFS
 
     _identity(gate, candidate_id=candidate, admission_status="admitted", replication_status="passed")
@@ -719,6 +720,7 @@ def _passing_backtest(gate, candidate, task_id, backtest_id, record):
     _require_proof(gate.get("passed", True) is True)
     metadata = gate["metadata"]
     _identity(metadata, source_task_id=task_id, passed_all_required=True)
+    _require_proof(metadata["mechanism_status"] != MECHANISM_CONTRADICTED)
     results = gate["results"]
     by_id = {r["criterion_id"]: r for r in results}
     config = GateConfig()
@@ -729,10 +731,14 @@ def _passing_backtest(gate, candidate, task_id, backtest_id, record):
                    and all(type(r["passed"]) is bool for r in results)
                    and by_id["mechanism_stage"]["passed"] is True
                    and AdmissionRules.evaluate_admission(required, optional)[0])
+    _identity(metadata, mechanism=by_id["mechanism_stage"]["details"])
+    _identity(metadata["mechanism"], mechanism_status=metadata["mechanism_status"])
     details = by_id["real_backtest_validation"]["details"]
     _identity(details, status="passed", failed_checks=[], backtest_run_id=backtest_id,
               artifact_ref=f"vectorbt://backtest-runs/{backtest_id}")
-    _require_proof(metadata["backtest_summary"] == details)
+    _require_proof(_canonical_card_json(metadata["backtest_summary"]) == _canonical_card_json(details))
+    _identity(details["history_check"], sufficient=True)
+    _identity(details["transaction_costs"], applied_on_every_fill=True)
     checks = details["checks"]
     _require_proof(set(checks) == {
         "sharpe_values_finite", "oos_sharpe_positive_after_costs",
@@ -751,15 +757,16 @@ def _passing_backtest(gate, candidate, task_id, backtest_id, record):
 
 
 def _experiment_pass(adm, queue, tasks, runs, loops, backtests, registry):
-    from services.registry.strategy_artifact import strategy_artifact_checksum
+    from services.research.experiment_orchestrator.authority import (
+        ResearchAuthorityError, _reject_exploratory_or_mutation_metadata,
+    )
     from services.research.alpha_replication.revalidation_worker import (
         DEFAULT_BACKEND_ID, DEFAULT_BACKEND_SELECTION_POLICY_ID, DEFAULT_RUNTIME_ENV,
-        DEFAULT_TASK_TYPE, SAFE_DISPATCH_MODES, _lifted_value, _short_hash,
+        DEFAULT_TASK_TYPE, SAFE_DISPATCH_MODES, _short_hash,
     )
     from services.research.experiments.models import (
         ExperimentRun, ExperimentTask, validate_experiment_run_against_task,
     )
-    from services.research.rebaseline_next_open import is_synthetic_or_fixture_dataset
 
     tenant, spec_id = adm["tenant_id"], adm["strategy_spec_id"]
     approval, checksum = adm["approval_decision_id"], adm["checksum"]
@@ -791,6 +798,13 @@ def _experiment_pass(adm, queue, tasks, runs, loops, backtests, registry):
     run = ExperimentRun.from_dict(params["experiment_run"])
     _require_proof(not validate_experiment_run_against_task(run, task))
     meta = run.metadata
+    try:
+        _reject_exploratory_or_mutation_metadata(task.metadata, label="ExperimentTask")
+        _reject_exploratory_or_mutation_metadata(meta, label="ExperimentRun")
+    except ResearchAuthorityError as exc:
+        raise ValueError("invalid experiment metadata") from exc
+    for field in ("persona_id", "sponsor_persona_id", "research_demand", "pool_member"):
+        _require_proof(task.metadata.get(field) == meta.get(field))
     gate = meta["replication_gate"]
     bt = f"bt-{run_id}"
     record = backtests[bt]
@@ -825,7 +839,11 @@ def _experiment_pass(adm, queue, tasks, runs, loops, backtests, registry):
               replay_count=replay, idempotency_key=run_key, backtest_run_id=bt, **review)
     _require_proof(meta["configured_mode"] in SAFE_DISPATCH_MODES)
     details = _passing_backtest(gate, run_id, task_id, bt, record)
-    _identity(meta, backtest_summary=details)
+    _check_stamps(adm, details)
+    _identity(meta, backtest_summary=details, mechanism_status=gate["metadata"]["mechanism_status"])
+    _identity(meta["promotion_gate_entry"]["evaluation_summary"], backtest_run_id=bt,
+              out_of_sample_sharpe_ratio=details["out_of_sample_sharpe_ratio"],
+              max_drawdown=details["out_of_sample_max_drawdown"], round_trips=details["out_of_sample_round_trips"])
     draft = meta["promotion_gate_entry"]
     _identity(draft, checksum=checksum, strategy_id=adm["strategy_id"], replication_success=True)
     _identity(draft["replication_proof"], gate_run_id=gate["gate_run_id"], admission_status="admitted",
@@ -834,19 +852,36 @@ def _experiment_pass(adm, queue, tasks, runs, loops, backtests, registry):
     _identity(meta["promotion_request"], candidate_id=run_id, gate_run_id=gate["gate_run_id"],
               replication_proof=draft["replication_proof"], lineage=draft["lineage"])
 
+    _verify_experiment_spec(adm, task, meta, record, registry("strategy-specs", spec_id))
+
+
+def _verify_experiment_spec(adm, task, meta, record, entry):
+    from services.registry.strategy_artifact import strategy_artifact_checksum
+    from services.research.alpha_replication.revalidation_worker import _is_card_spec, _lifted_value, _short_hash
+    from services.research.rebaseline_next_open import is_synthetic_or_fixture_dataset
+
+    tenant, spec_id = adm["tenant_id"], adm["strategy_spec_id"]
+    approval, checksum = adm["approval_decision_id"], adm["checksum"]
     # Registry hashes the supplied JSON, not a normalized StrategySpec model.
-    entry = registry("strategy-specs", spec_id)
-    _identity(entry, registry_id=spec_id, artifact_type="strategy_spec", artifact_state="approved",
+    _identity(entry, registry_id=spec_id, owner_tenant=tenant, artifact_type="strategy_spec", artifact_state="approved",
               strategy_id=adm["strategy_id"], version=adm["spec_version"], checksum=checksum,
               approval_decision_id=approval, approver=adm["approver"], approved_at=adm["approved_at"])
     _identity(entry["metadata"], tenant_id=tenant)
     spec = entry["metadata"]["strategy_spec"]
     _identity(spec, strategy_id=adm["strategy_id"])
-    _check_stamps(adm, entry, entry["metadata"], spec, spec.get("metadata", {}), details)
+    _check_stamps(adm, entry, entry["metadata"], spec, spec.get("metadata", {}))
     _require_proof("sha256:" + hashlib.sha256(_canonical_card_json(spec).encode()).hexdigest() == checksum)
     artifact = _lifted_value(spec, "strategy_artifact")
     dataset = _lifted_value(spec, "backtest_dataset")
+    _require_proof(not spec.get("skip_backtest") and "backtest_evaluation" not in spec)
+    task_parts = [tenant, spec_id]
+    if _is_card_spec(spec):
+        task_parts.append(task.dataset_version_id)
+        verify_card_artifact_identity(entry, artifact)
+    _require_proof(task.task_id == "etask-alpha-" + _short_hash(*task_parts)
+                   and task.idempotency_key == "alpha-task:" + ":".join(task_parts))
     _identity(artifact, strategy_id=adm["strategy_id"])
+    _check_stamps(adm, dataset, artifact)
     _identity(record, dataset_id=task.dataset_version_id, artifact_checksum=strategy_artifact_checksum(artifact))
     _require_proof(_lifted_value(spec, "strategy_artifact_checksum") in (None, record["artifact_checksum"]))
     if dataset.get("records"):
@@ -900,7 +935,10 @@ def _template_pass(adm, queue, template, owners, backtests, registry):
               strategy_artifact=artifact)
     _identity(entry["evaluation_summary"], persona_id=persona, demand_ref=demand_id,
               template_id=receipt["template_id"], family_id=receipt["family_id"])
+    _require_proof((entry.get("approved_at") or entry["updated_at"]) == adm["approved_at"]
+                   and entry.get("approver") in (None, adm["approver"]))
     proof = entry["replication_proof"]
+    _check_stamps(adm, entry, entry["metadata"], proof, proof["owner_verified_binding"])
     _identity(proof, replication_results=gate["results"],
               **{k: v for k, v in gate.items() if k != "results"})
     _identity(proof["owner_verified_binding"], evaluation_digest=record["evaluation_digest"],
@@ -945,6 +983,7 @@ class AlphaGateReadback:
             _identity(queue, **pins, status="completed", lifecycle_state="approved",
                       last_revalidation_status="completed")
             _check_stamps(admission, admission, queue)
+            _require_proof(not queue.get("rejection_reason") and not queue.get("deferred_reason"))
             backtests = self._snapshot("backtest_runs")
             if template:
                 _template_pass(admission, queue, template, self._snapshot("backtest_run_owners"),

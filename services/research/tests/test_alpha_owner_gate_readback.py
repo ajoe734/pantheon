@@ -1,6 +1,6 @@
 """Read fresh Alpha owner evidence through Research, the board and the export check."""
 import json
-from pathlib import Path
+from unittest.mock import patch
 from urllib.parse import urlsplit
 
 from fastapi import FastAPI
@@ -85,14 +85,14 @@ def produce_experiment(tmp_path, monkeypatch, *, reject=False):
     queue, worker = _worker(env.data_dir, authority)
     payload = _queue_payload()
     spec = _strategy_spec()
-    dataset = _recorded_dataset()
+    dataset = dict(_recorded_dataset(), strategy_id=spec["strategy_id"])
     spec["market_scope"].update(symbols=["2330"], venues=["TWSE"])
     spec["data_dependencies"][0]["ref"] = dataset["dataset_id"]
     spec["strategy_artifact"] = vectorbt_adapter.build_canonical_tw_strategy_artifact(
         strategy_id=spec["strategy_id"], symbols=["2330"])
     spec["backtest_dataset"] = dataset
     payload["checksum"] = _strategy_spec_checksum(spec)
-    entry = _registry_entry(payload, spec)
+    entry = dict(_registry_entry(payload, spec), owner_tenant=TENANT)
     monkeypatch.setattr(worker, "_fetch_strategy_spec_entry", lambda _: entry)
     monkeypatch.setattr(env.research, "_retrain_call", lambda **kw: {"entry": entry})
 
@@ -120,3 +120,149 @@ def test_worker_authority_to_board_and_export(tmp_path, monkeypatch, reject):
     env = produce_experiment(tmp_path, monkeypatch, reject=reject)
     row, = check_alpha(env.research_client, env.registry_headers(TENANT), passes=int(not reject))
     assert row["queue_status"] == ("rejected" if reject else "completed")
+
+
+def test_wrong_identity_or_incomplete_proof_cannot_be_replayed(tmp_path, monkeypatch):
+    env = produce_experiment(tmp_path, monkeypatch)
+    module = env.research
+    headers = env.registry_headers(TENANT)
+    runs, tasks = module.store.run_snapshot(), module.store.task_snapshot()
+    monkeypatch.setattr(module.store, "run_snapshot", lambda: runs)
+    monkeypatch.setattr(module.store, "task_snapshot", lambda: tasks)
+    queue, = module.alpha_replication_queue.list_all()
+    monkeypatch.setattr(module.alpha_replication_queue, "list_all", lambda: [queue])
+    run, = runs.values()
+    task, = tasks.values()
+    constraints = task["constraints"]
+    params = run["parameters"]
+    inner = params["experiment_run"]
+    meta = inner["metadata"]
+    gate = meta["replication_gate"]
+    details = next(r for r in gate["results"] if r["criterion_id"] == "real_backtest_validation")
+    registry = module._retrain_call()["entry"]
+
+    def refused(label):
+        response = env.research_client.get(ENTRIES, headers=headers)
+        assert response.status_code == 200 and response.headers["X-Total-Count"] == "1"
+        assert "replication_gate" not in response.json()[0], label
+
+    for row, key, bad in (
+        (queue, "checksum", "different"), (queue, "admission_id", "foreign"),
+        (queue, "approval_decision_id", "other"), (queue, "replay_count", 1),
+        (queue, "authority_run_ids", [run["run_id"], "stale"]),
+        (queue, "experiment_run_ids", [run["run_id"]]),
+        (task, "tenantId", "other"), (task, "task_id", "moved"),
+        (constraints, "tenant_id", "other"), (constraints, "strategy_spec_checksum", "other"),
+        (constraints["experiment_task"], "strategy_spec_id", "other"),
+        (constraints["experiment_task"]["metadata"], "approver", "other"),
+        (run, "tenant_id", "other"), (run, "created_by", "operator"),
+        (run, "task_id", "other"), (run, "run_id", "other"), (run, "status", "failed"),
+        (params, "record_type", "Manual"), (params, "producer_backend", "stub"),
+        (params, "tenant_id", "other"), (params, "approval_decision_id", "other"),
+        (inner, "backend_id", "manual"), (inner, "run_id", "other"),
+        (inner, "task_id", "other"), (inner, "tenant_id", "other"),
+        (inner, "strategy_spec_id", "other"), (inner, "dataset_version_id", "other"),
+        (meta, "strategy_spec_checksum", "other"), (meta, "dispatch_mode", "manual"),
+        (meta, "exploratory_only", True), (meta, "synthetic_data", True), (meta, "replay_count", 1),
+        (meta, "backtest_run_id", "other"), (meta, "replication_gate", {"passed": True}),
+        (gate, "candidate_id", run["run_id"]), (gate["metadata"], "source_task_id", task["task_id"]),
+        (gate, "admission_status", "rejected"), (gate, "replication_status", "failed"),
+        (gate, "results", gate["results"] + [details]), (details, "passed", 1),
+        (details["details"], "failed_checks", ["insufficient_history"]),
+        (details["details"], "checks", {"made_up": True}),
+        (registry, "registry_id", "sibling"), (registry, "owner_tenant", "other"),
+        (registry["metadata"]["strategy_spec"], "skip_backtest", True),
+    ):
+        with monkeypatch.context() as change:
+            change.setitem(row, key, bad)
+            refused(key)
+    check_alpha(env.research_client, headers, passes=1)
+    path = env.data_dir / "backtest_runs.json"
+    original = path.read_text()
+    for key, bad in (("status", "failed"), ("artifact_checksum", "other"), ("evaluation_digest", ""),
+                     ("dataset_id", "other"), ("source_dataset_refs", ["fixture:daily"])):
+        records = json.loads(original)
+        records[meta["backtest_run_id"]][key] = bad
+        path.write_text(json.dumps(records))
+        refused(key)
+    path.write_text(original)
+    (env.data_dir / "alpha_revalidation_loop_records.json").write_text("{}")
+    check_alpha(env.research_client, headers, passes=0, documents=1)
+
+
+def test_legacy_completed_documents_have_no_market_proof(tmp_path, monkeypatch):
+    """Four admissions, nine scoped authority records with admitted/passed document checks."""
+    env = produce_experiment(tmp_path, monkeypatch)
+    module = env.research
+    authority, = module.store.list_runs()
+    meta = authority["parameters"]["experiment_run"]["metadata"]
+    gate = meta["replication_gate"]
+    gate["results"] = [r for r in gate["results"] if r["criterion_id"] not in
+                       ("mechanism_stage", "real_backtest_validation")]
+    assert len(gate["results"]) == 8
+    gate["metadata"].pop("backtest_summary")
+    for key in ("backtest_run_id", "backtest_summary", "promotion_request", "promotion_gate_entry"):
+        meta.pop(key)
+    module.store.put_run(authority)
+    for i in range(8):
+        rid = f"rrun-legacy-{i}"
+        module.store.put_run(dict(authority, run_id=rid, id=rid))
+    queue, = module.alpha_replication_queue.list_all()
+    entries = [queue]
+    for i in range(3):
+        payload = _queue_payload(strategy_spec_id=f"spec-{i}")
+        module.alpha_replication_admission_store.create_admission(payload)
+        entries.append(dict(queue, **payload, authority_run_ids=[f"rrun-legacy-{i}"],
+                            experiment_run_ids=[f"erun-legacy-{i}"]))
+    module.alpha_replication_queue._rewrite_durable(entries)
+    monkeypatch.setattr(module, "_retrain_call", lambda **kw: pytest.fail("legacy rows need no Registry read"))
+    with patch.object(module.store, "task_snapshot", wraps=module.store.task_snapshot) as tasks, \
+            patch.object(module.store, "run_snapshot", wraps=module.store.run_snapshot) as runs:
+        response = env.research_client.get(ENTRIES, headers=env.registry_headers(TENANT))
+        assert response.status_code == 200 and response.headers["X-Total-Count"] == "4"
+        tasks.assert_called_once_with()
+        runs.assert_called_once_with()
+    check_alpha(env.research_client, env.registry_headers(TENANT), passes=0, documents=4)
+
+
+def check_template_provenance(env, headers, demand, monkeypatch):
+    """Keep the real approval, altering one read at a time, without touching pool decisions."""
+    module = env.research
+    tenant = headers["X-Tenant-Id"]
+    check_alpha(env.research_client, headers, passes=1)
+    attempts = demand["discovery"]["template_search"]["attempts"]
+    artifact_id, = attempts
+    receipt = attempts[artifact_id]
+    reg = receipt["registration"]
+    view = env.registry_client.get(f"/api/registry/strategy-artifacts/{artifact_id}",
+                                   headers=env.registry_headers(tenant)).json()
+    entry = view["entry"]
+    queue, = module.alpha_replication_queue.list_all()
+    with monkeypatch.context() as scoped:
+        scoped.setattr(module.research_demand_store, "list", lambda _: [demand])
+        scoped.setattr(module.alpha_replication_queue, "list_all", lambda: [queue])
+        scoped.setattr(module, "_retrain_call", lambda **kw: view)
+        for row, key, value in (
+            (reg, "baseline_key", "other"), (reg, "tenant_id", "foreign"),
+            (reg, "approval_decision_id", "other"), (reg, "admission_id", "other"),
+            (reg, "backtest_run_id", "other"), (reg, "paper_only", 1),
+            (receipt, "persona_id", "sibling"), (receipt, "gate", {"passed": True}),
+            (receipt["gate"], "candidate_id", "other"),
+            (receipt["gate"]["metadata"], "source_task_id", "other"),
+            (queue, "experiment_task_id", "other"), (queue, "authority_run_ids", ["other"]),
+            (entry, "registry_id", "other"), (entry, "artifact_state", "retired"),
+            (entry, "owner_tenant", "other"), (entry, "producer_run_id", "other"),
+            (entry["replication_proof"]["owner_verified_binding"], "producer_verified", False),
+            (entry["replication_proof"]["owner_verified_binding"], "evaluation_digest", "sha256:other"),
+            (entry["evaluation_summary"], "fill_convention", "legacy"),
+        ):
+            with monkeypatch.context() as change:
+                change.setitem(row, key, value)
+                response = env.research_client.get(ENTRIES, headers=headers)
+                assert response.status_code == 200 and response.headers["X-Total-Count"] == "1"
+                assert "replication_gate" not in response.json()[0], key
+        scoped.setattr(module.alpha_replication_queue, "list_all", lambda: [])
+        row, = check_alpha(env.research_client, headers, passes=0)
+        assert row["queue_status"] is None
+        scoped.setattr(module.alpha_replication_admission_store, "tenant_snapshot", lambda _: (set(), []))
+        check_alpha(env.research_client, headers, passes=0, documents=1)

@@ -750,8 +750,8 @@ def test_open_demand_reconcile_template_search_gate_registration_and_pool_cycle_
     assert attempt_receipt["status"] == "admitted"
     assert attempt_receipt["registration"]["status"] == "approved"
     assert attempt_receipt["registration"]["demand_ref"] == demand_id
-    from services.research.tests.test_alpha_owner_gate_readback import check_alpha
-    check_alpha(env.research_client, research_headers, passes=1)
+    from services.research.tests.test_alpha_owner_gate_readback import check_template_provenance
+    check_template_provenance(env, research_headers, demand_row, monkeypatch)
     # default-screened template candidate counts as one family trial (#8483), charged once
     assert attempt_receipt["family_trial_count"] == 1
 
