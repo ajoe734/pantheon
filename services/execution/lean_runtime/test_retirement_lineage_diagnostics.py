@@ -148,3 +148,26 @@ def test_retained_execution_cannot_contradict_legacy_settlement(change):
     assert result["exit_code"] == 1
     assert result["failures"] == ["original_outcome_conflict:" + DID]
     worker.assert_not_called()
+
+
+@pytest.mark.parametrize("change", [
+    {"released_at": SINCE}, {"released_at": "invalid"},
+    {"decision_origin": {"binding_id": "rb-old", "replacement_binding_id": "rb-new"}},
+])
+def test_explicit_same_destination_cannot_hide_contradictory_release(change):
+    report, _, records, _, worker = _case()
+    _original_settlement(records, DID, "BUY")
+    marker = records[DID + psp.ENQUEUED_RECORD_SUFFIX]
+    marker.update(released_to_binding_id="rb-old", released_at="2026-12-02T08:01:00Z", decision_origin=None)
+    assert report()["decisions"] == []
+    marker.update(change)
+    assert report()["failures"] == ["release_lineage:" + DID]
+    worker.assert_not_called()
+
+
+def test_unmarked_price_alone_does_not_establish_a_pre_retirement_execution():
+    report, _, records, _, worker = _case()
+    _original_settlement(records, DID, "BUY")
+    del records[DID + psp.ENQUEUED_RECORD_SUFFIX]
+    assert report()["waiting"] == ["release_pending:" + DID]
+    worker.assert_not_called()

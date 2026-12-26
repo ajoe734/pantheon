@@ -4086,7 +4086,7 @@ def _same_retirement_outcome(recent, retained):
 
 
 def _retirement_history(signal_ids):
-    """Read every retained outcome for the released signals; the source fails closed."""
+    """Read every retained outcome for the scoped signals. The source fails closed."""
     import asyncio
     from services.trade_journey.hosted_lifecycle_probe import AsyncpgTelemetrySource
 
@@ -4276,6 +4276,25 @@ _RETIREMENT_FIELDS = {"retired_binding_id", "retired_at", "replacement_binding_i
                       "target_open_before_retirement", "release_binding"}
 
 
+def _self_release(binding, did, settled, marker):
+    """An explicit source destination can also carry a same-binding pause origin."""
+    bid = binding["binding_id"]
+    if (marker.get("released_to_binding_id") != bid or marker.get("decision_id") != did
+            or settled.get("decision_id", did) != did or settled.get("binding_id", bid) != bid
+            or (settled.get("decision_out") or {}).get("binding_id", bid) != bid):
+        return False
+    origin = marker.get("decision_origin")
+    if origin is not None and (not isinstance(origin, Mapping) or origin.get("binding_id") != bid
+                               or origin.get("replacement_binding_id") != bid or origin.get("retired_at") is not None):
+        return False
+    try:
+        return ("released_at" not in marker
+                or parse_ts(settled["fill"]["price_observed_at"]) <= parse_ts(marker["released_at"])
+                < parse_ts(binding["retired_at"]))
+    except (KeyError, TypeError, ValueError):
+        return False
+
+
 def _original_settlement(binding, did, pending, settled, marker, journey):
     """The pre-cutover writer marked only the decision and enqueue count.
 
@@ -4356,6 +4375,7 @@ def _hold_noop(event, metadata, qty):
             and metadata.get("decision_status", "no_order") == "no_order"
             and all(part.get("action", "hold_signal_noop") == "hold_signal_noop" for part in (event, metrics))
             and not any(part.get("submitted_to_broker") is True for part in (event, metadata, metrics))
+            and metrics.get("fill_quantity", 0) == 0 and metrics.get("quantity", 0) == 0
             and not metadata.get("resized_at_submission")
             and (qty is None or (type(qty) in (int, float) and qty == 0)))
 
@@ -4406,16 +4426,13 @@ def retirement_acceptance_report(bindings, store_for, runtime_for, *, now, since
                 pre = parse_ts(pending["plan"]["execution_target_bar_start"]) < parse_ts(binding["retired_at"])
                 marker = store.get_decision_record(did + ENQUEUED_RECORD_SUFFIX)
                 if settled and not _RETIREMENT_FIELDS.intersection(settled):
-                    # Preserve unmarked terminal records and explicit self-releases.
-                    # A missing destination alone says nothing about the scope.
-                    if marker is None:
+                    # Unmarked expiries and explicit self-releases are outside
+                    # the replacement proof. A settled price alone is not.
+                    if marker is None and settled.get("status") == STATUS_EXPIRED:
                         continue
-                    if marker.get("released_to_binding_id") == bid and marker.get("decision_id") == did:
-                        origin = marker.get("decision_origin")
-                        if (origin is None or (isinstance(origin, Mapping) and origin.get("binding_id") == bid
-                                               and origin.get("replacement_binding_id") == bid
-                                               and origin.get("retired_at") is None)):
-                            continue
+                    if (marker is not None and pre and settled.get("status") == STATUS_SETTLED
+                            and _self_release(binding, did, settled, marker)):
+                        continue
                 row = {"decision_id": did, "retired_binding_id": bid,
                        "target_open_before_retirement": pre, "outcome": (settled or {}).get("status"),
                        "reason": (settled or {}).get("reason")}
@@ -4596,7 +4613,8 @@ def retirement_acceptance_report(bindings, store_for, runtime_for, *, now, since
         if action == "HOLD":
             # A genuine HOLD is observable, but never proves a trade, resize
             # or submission-time no-trade. Only a trading decision can do so.
-            if not _hold_noop(event, metadata, qty):
+            if (not _hold_noop(event, metadata, qty)
+                    or parse_ts(event["created_at"]) < parse_ts(binding["retired_at"]).replace(microsecond=0)):
                 failures.append("runtime_outcome:" + did)
             else:
                 row["intentional_hold"] = True

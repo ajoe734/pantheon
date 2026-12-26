@@ -535,6 +535,7 @@ def test_hold_noop_requires_original_hold_and_never_proves_execution(action, qua
     {"metadata": {"order_status": "submitted"}},
     {"metrics": {"submitted_to_broker": True}},
     {"metrics": {"action": "SELL"}},
+    {"metrics": {"fill_quantity": 1}},
     {"created_at": SINCE}, {"binding_id": "rb-old"}, {"decision_id": "other"},
     {"event_type": "order_rejection"}, {"quantity": 1}, {"quantity": False},
 ])
