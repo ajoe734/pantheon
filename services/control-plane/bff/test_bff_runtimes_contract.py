@@ -14,6 +14,7 @@ from fastapi.responses import JSONResponse
 from fastapi.testclient import TestClient
 
 from services.control_plane.bff.auth import policy as auth_policy
+from services.control_plane.bff.core.owner_reads import OwnerReadContextMiddleware
 from services.control_plane.bff.models import ErrorCode
 from services.control_plane.bff.runtime.router import create_runtime_router
 from services.control_plane.bff.ports import (
@@ -299,6 +300,7 @@ def _real_port_runtime_bff(
         },
     )
     app = FastAPI()
+    app.add_middleware(OwnerReadContextMiddleware)
 
     @app.exception_handler(HTTPException)
     async def _http_exception_handler(request: Any, exc: HTTPException) -> JSONResponse:
@@ -517,6 +519,7 @@ def test_rt03_and_bff_detail_select_unique_current_binding_across_permutations(
         detail = client.get("/bff/runtimes/rt-envelope-001", headers=headers)
         by_historical_rt02 = client.get("/api/v1/runtime-bindings/rb-retired-v1", headers=headers)
         by_historical_bff = client.get("/bff/runtimes/rb-retired-v1", headers=headers)
+        resolution = ports.resolve_current_runtime_binding("rt-envelope-001", tenant_id="tenant-a")
         direct = ports.get_runtime_binding_by_runtime_id("rt-envelope-001")
 
     assert rt01.status_code == 200, rt01.text
@@ -532,7 +535,10 @@ def test_rt03_and_bff_detail_select_unique_current_binding_across_permutations(
     assert detail_data["binding_id"] == expected_id
     assert detail_data["status"] == current_status
     assert detail_data["artifact_version"] == expected_ver
-    assert direct is not None and direct["binding_id"] == expected_id
+    assert resolution.status == "found"
+    assert resolution.binding is not None and resolution.binding["binding_id"] == expected_id
+    # Legacy first-match port method remains unchanged for command/incident callers.
+    assert direct is not None and direct["binding_id"] == ordered[0]["binding_id"]
 
     # Historical lookups by binding_id remain available.
     assert by_historical_rt02.status_code == 200, by_historical_rt02.text
@@ -588,7 +594,8 @@ def test_all_retired_or_failed_returns_404_never_first_retired_row(monkeypatch: 
     assert detail.status_code == 404, detail.text
     assert detail.json()["error"]["code"] == "RESOURCE_NOT_FOUND"
     assert detail.json()["error"]["details"]["precondition_failed"] == "no_current_runtime_binding"
-    assert direct is None
+    # Legacy first-match port method remains unchanged for command/incident callers.
+    assert direct is not None and direct["binding_id"] == "rt-all-retired"
     assert resolution.status == "no_current_binding"
     assert resolution.historical_count == 3
 
@@ -600,7 +607,7 @@ def test_all_retired_or_failed_returns_404_never_first_retired_row(monkeypatch: 
 
 
 @pytest.mark.parametrize("statuses", [("active", "active"), ("active", "paused")])
-def test_multiple_current_bindings_return_409_conflict_and_port_returns_none(
+def test_multiple_current_bindings_return_409_conflict_and_preserve_legacy_port(
     monkeypatch: pytest.MonkeyPatch,
     statuses: tuple[str, str],
 ) -> None:
@@ -647,8 +654,9 @@ def test_multiple_current_bindings_return_409_conflict_and_port_returns_none(
         assert "rb-cur-1" in body["details"]["reason"]
         assert "rb-cur-2" in body["details"]["reason"]
 
-    # Command/incident callers using the Optional[Dict] method never get a first-row guess or exception.
-    assert direct is None
+    # Legacy first-match port method remains unchanged for command/incident callers;
+    # the dedicated read-only resolver reports explicit conflict.
+    assert direct is not None and direct["binding_id"] == "rb-retired-0"
     assert resolution.status == "conflict"
     assert resolution.current_binding_ids == ("rb-cur-1", "rb-cur-2")
 
@@ -661,14 +669,19 @@ def test_unknown_runtime_id_returns_404(monkeypatch: pytest.MonkeyPatch) -> None
     with _real_port_runtime_bff(lambda: _make_history_records(retired_count=1)) as (client, ports):
         assert client.get("/api/v1/runtimes/rt-unknown/status", headers=headers).status_code == 404
         assert client.get("/bff/runtimes/rt-unknown", headers=headers).status_code == 404
+        drift = client.get("/api/v1/operator/paper-live-drift/rt-unknown", headers=headers)
+        assert drift.status_code == 404, drift.text
+        assert drift.json()["error"]["code"] == "RESOURCE_NOT_FOUND"
         assert client.get("/api/v1/runtime-bindings/rb-unknown", headers=headers).status_code == 404
         assert ports.get_runtime_binding_by_runtime_id("rt-unknown") is None
 
 
 @pytest.mark.parametrize("mode", ["unconfigured", "raising"])
+@pytest.mark.parametrize("drift_mode", ["none_provider", "returns_none"])
 def test_unavailable_source_returns_503_never_404_or_empty(
     monkeypatch: pytest.MonkeyPatch,
     mode: str,
+    drift_mode: str,
 ) -> None:
     monkeypatch.setenv("PANTHEON_BFF_AUTH_STUB", "true")
     monkeypatch.setenv("PANTHEON_BFF_AUTH_MODE", "permissive")
@@ -678,14 +691,16 @@ def test_unavailable_source_returns_503_never_404_or_empty(
         raise RuntimeError("runtime-manager unreachable")
 
     provider = None if mode == "unconfigured" else _boom
-    with _real_port_runtime_bff(provider) as (client, ports):
+    drift_reader = None if drift_mode == "none_provider" else (lambda _bid, _rid: None)
+    with _real_port_runtime_bff(provider, drift_reader=drift_reader) as (client, ports):
         rt03 = client.get("/api/v1/runtimes/rt-envelope-001/status", headers=headers)
         detail = client.get("/bff/runtimes/rt-envelope-001", headers=headers)
         rt02 = client.get("/api/v1/runtime-bindings/rb-any", headers=headers)
+        drift = client.get("/api/v1/operator/paper-live-drift/rt-envelope-001", headers=headers)
         resolution = ports.resolve_current_runtime_binding("rt-envelope-001", tenant_id="tenant-a")
         direct = ports.get_runtime_binding_by_runtime_id("rt-envelope-001")
 
-    for resp in (rt03, detail, rt02):
+    for resp in (rt03, detail, rt02, drift):
         assert resp.status_code == 503, resp.text
         assert resp.json()["error"]["code"] == "DEPENDENCY_UNAVAILABLE"
     assert resolution.status == "unavailable"
@@ -820,4 +835,205 @@ def test_drift_route_and_read_surface_port_use_current_binding(
     payload = resp.json()
     assert payload["plan_ref"]["plan_id"] == "plan-v4"
     assert payload["artifact_ref"] == {"artifact_id": "artifact-v4", "artifact_version": "1.3.0"}
-    assert seen_binding_ids == ["rb-current-v4", "rb-current-v4"]
+    assert seen_binding_ids == ["rb-current-v4"]
+
+
+def test_command_preconditions_and_execution_params_preserve_legacy_port_contract(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from services.control_plane.bff.command_adapters.preconditions import (
+        enforce_ops_console_preconditions,
+    )
+    from services.control_plane.bff.command_adapters.service import (
+        _resolve_execution_params_for_record,
+    )
+
+    monkeypatch.setenv("PANTHEON_BFF_AUTH_STUB", "true")
+    monkeypatch.setenv("PANTHEON_BFF_AUTH_MODE", "permissive")
+    identity = auth_policy.extract_identity("Bearer op-a:operator:tenant-a")
+
+    def _make_ports(records: list[dict[str, Any]]) -> ReadSurfacePorts:
+        runtime_port = RuntimePort(runtime_bindings_provider=lambda: records)
+        return ReadSurfacePorts(persona_capital_runtime=PersonaCapitalRuntimeDomainPort(runtime_port=runtime_port))
+
+    def _record(cmd_type: str, runtime_id: str) -> dict[str, Any]:
+        return {
+            "type": cmd_type,
+            "target": {"id": runtime_id, "type": "Runtime"},
+            "params": {"runtime_id": runtime_id},
+            "audit": {"operator_id": "op-a", "reason": "regression check"},
+        }
+
+    # Case 1: 4 retired + 1 active
+    four_retired = _make_history_records(runtime_id="rt-cmd-mixed", retired_count=4, tenant_id="tenant-a")
+    mixed_ports = _make_ports(four_retired)
+    mixed_params: dict[str, Any] = {"entity_type": "Runtime", "entity_id": "rt-cmd-mixed", "runtime_id": "rt-cmd-mixed"}
+    enforce_ops_console_preconditions(
+        mixed_params,
+        identity,
+        read_surface=mixed_ports,
+        bff_error_fn=auth_policy.bff_error,
+    )
+    assert mixed_params["runtime_binding_id"] == "rb-current-v5"
+    assert mixed_params["tenant_id"] == "tenant-a"
+    mixed_rollback = _resolve_execution_params_for_record(_record("HardRollback", "rt-cmd-mixed"), read_store=mixed_ports)
+    mixed_risk_off = _resolve_execution_params_for_record(_record("IssueRiskOff", "rt-cmd-mixed"), read_store=mixed_ports)
+    assert mixed_rollback["target_id"] == "rb-retired-v1"
+    assert mixed_risk_off["scope_id"] == "pool-001"
+
+    # Case 2: All retired
+    all_retired = [
+        {
+            "binding_id": f"rb-retired-v{i}",
+            "runtime_binding_id": f"rb-retired-v{i}",
+            "runtime_id": "rt-cmd-retired",
+            "capital_pool_id": "pool-001",
+            "status": "retired",
+            "retired_at": f"2026-12-0{i}T02:00:00Z",
+            "deployment_mode": "paper",
+            "metadata": {"tenant_id": "tenant-a"},
+        }
+        for i in range(1, 4)
+    ]
+    retired_ports = _make_ports(all_retired)
+    retired_params: dict[str, Any] = {"entity_type": "Runtime", "entity_id": "rt-cmd-retired", "runtime_id": "rt-cmd-retired"}
+    enforce_ops_console_preconditions(
+        retired_params,
+        identity,
+        read_surface=retired_ports,
+        bff_error_fn=auth_policy.bff_error,
+    )
+    assert retired_params["runtime_binding_id"] == "rb-retired-v1"
+    assert retired_params["tenant_id"] == "tenant-a"
+    retired_rollback = _resolve_execution_params_for_record(_record("HardRollback", "rt-cmd-retired"), read_store=retired_ports)
+    retired_risk_off = _resolve_execution_params_for_record(_record("IssueRiskOff", "rt-cmd-retired"), read_store=retired_ports)
+    assert retired_rollback["target_id"] == "rb-retired-v1"
+    assert retired_risk_off["scope_id"] == "pool-001"
+
+    # Case 3: Dual active
+    dual_active = [
+        {
+            "binding_id": "rb-cur-1",
+            "runtime_binding_id": "rb-cur-1",
+            "runtime_id": "rt-cmd-dual",
+            "capital_pool_id": "pool-001",
+            "status": "active",
+            "deployment_mode": "paper",
+            "metadata": {"tenant_id": "tenant-a"},
+        },
+        {
+            "binding_id": "rb-cur-2",
+            "runtime_binding_id": "rb-cur-2",
+            "runtime_id": "rt-cmd-dual",
+            "capital_pool_id": "pool-001",
+            "status": "active",
+            "deployment_mode": "paper",
+            "metadata": {"tenant_id": "tenant-a"},
+        },
+    ]
+    dual_ports = _make_ports(dual_active)
+    dual_params: dict[str, Any] = {"entity_type": "Runtime", "entity_id": "rt-cmd-dual", "runtime_id": "rt-cmd-dual"}
+    enforce_ops_console_preconditions(
+        dual_params,
+        identity,
+        read_surface=dual_ports,
+        bff_error_fn=auth_policy.bff_error,
+    )
+    assert dual_params["runtime_binding_id"] == "rb-cur-1"
+    assert dual_params["tenant_id"] == "tenant-a"
+    dual_rollback = _resolve_execution_params_for_record(_record("HardRollback", "rt-cmd-dual"), read_store=dual_ports)
+    dual_risk_off = _resolve_execution_params_for_record(_record("IssueRiskOff", "rt-cmd-dual"), read_store=dual_ports)
+    assert dual_rollback["target_id"] == "rb-cur-1"
+    assert dual_risk_off["scope_id"] == "pool-001"
+
+
+def test_drift_route_preserves_tenant_scope_with_owner_read_context_middleware(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("PANTHEON_BFF_AUTH_STUB", "true")
+    monkeypatch.setenv("PANTHEON_BFF_AUTH_MODE", "permissive")
+    seen_binding_ids: list[str | None] = []
+
+    def _drift_reader(binding_id: str | None, runtime_id: str | None) -> dict[str, Any] | None:
+        seen_binding_ids.append(binding_id)
+        return {
+            "runtime_id": runtime_id,
+            "plan_id": "plan-v4",
+            "artifact_id": "artifact-v4",
+            "artifact_version": "1.3.0",
+            "threshold_evaluation": {"overall_status": "ok", "summary": "ok", "breached_metric_ids": []},
+            "drift_groups": [],
+            "evidence_refs": [],
+            "recommended_actions": [],
+        }
+
+    records = (
+        _make_history_records(runtime_id="rt-shared", retired_count=3, current_status="active", tenant_id="tenant-a")
+        + [
+            {
+                "binding_id": "rb-b-active",
+                "runtime_binding_id": "rb-b-active",
+                "runtime_id": "rt-shared",
+                "status": "active",
+                "deployment_mode": "paper",
+                "metadata": {"tenant_id": "tenant-b"},
+            },
+            {
+                "binding_id": "rb-a-retired",
+                "runtime_binding_id": "rb-a-retired",
+                "runtime_id": "rt-cross",
+                "status": "retired",
+                "retired_at": "2026-12-01T00:00:00Z",
+                "deployment_mode": "paper",
+                "metadata": {"tenant_id": "tenant-a"},
+            },
+            {
+                "binding_id": "rb-b-cross-active",
+                "runtime_binding_id": "rb-b-cross-active",
+                "runtime_id": "rt-cross",
+                "status": "active",
+                "deployment_mode": "paper",
+                "metadata": {"tenant_id": "tenant-b"},
+            },
+            {
+                "binding_id": "rb-b-only",
+                "runtime_binding_id": "rb-b-only",
+                "runtime_id": "rt-b-only",
+                "status": "active",
+                "deployment_mode": "paper",
+                "metadata": {"tenant_id": "tenant-b"},
+            },
+        ]
+    )
+    # No X-Tenant-Id header: OwnerReadContextMiddleware sets selected_tenant=None.
+    headers_a = {"Authorization": "Bearer op-a:operator:tenant-a"}
+
+    with _real_port_runtime_bff(lambda: records, drift_reader=_drift_reader) as (client, ports):
+        # Case 1: same runtime_id active in both tenants
+        rt03 = client.get("/api/v1/runtimes/rt-shared/status", headers=headers_a)
+        drift_shared = client.get("/api/v1/operator/paper-live-drift/rt-shared", headers=headers_a)
+        assert rt03.status_code == 200, rt03.text
+        assert rt03.json()["data"]["binding_id"] == "rb-current-v4"
+        assert drift_shared.status_code == 200, drift_shared.text
+        assert drift_shared.json()["plan_ref"]["plan_id"] == "plan-v4"
+        assert seen_binding_ids == ["rb-current-v4"]
+
+        # Direct ReadSurfacePorts call with tenant_id also selects tenant-a binding.
+        seen_binding_ids.clear()
+        direct_report = ports.get_paper_live_drift_report("rt-shared", tenant_id="tenant-a")
+        assert direct_report is not None
+        assert seen_binding_ids == ["rb-current-v4"]
+
+        # Case 2: tenant-a retired only, tenant-b active -> 404 without calling drift reader
+        seen_binding_ids.clear()
+        drift_cross = client.get("/api/v1/operator/paper-live-drift/rt-cross", headers=headers_a)
+        assert drift_cross.status_code == 404, drift_cross.text
+        assert drift_cross.json()["error"]["details"]["precondition_failed"] == "no_current_runtime_binding"
+        assert seen_binding_ids == []
+
+        # Case 3: tenant-b only -> 404 without calling drift reader
+        seen_binding_ids.clear()
+        drift_b_only = client.get("/api/v1/operator/paper-live-drift/rt-b-only", headers=headers_a)
+        assert drift_b_only.status_code == 404, drift_b_only.text
+        assert drift_b_only.json()["error"]["code"] == "RESOURCE_NOT_FOUND"
+        assert seen_binding_ids == []

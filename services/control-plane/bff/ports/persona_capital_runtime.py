@@ -812,9 +812,12 @@ class RuntimePort:
         )
 
     def get_runtime_binding_by_runtime_id(self, runtime_id: Optional[str]) -> Optional[Dict[str, Any]]:
-        resolution = self.resolve_current_runtime_binding(runtime_id)
-        if resolution.status == "found":
-            return resolution.binding
+        clean_id = str(runtime_id or "").strip()
+        if not clean_id:
+            return None
+        for record in self.list_runtime_bindings():
+            if str(record.get("runtime_id") or "").strip() == clean_id:
+                return record
         return None
 
 

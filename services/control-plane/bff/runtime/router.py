@@ -441,11 +441,50 @@ def create_runtime_router(
             )
         return resolution
 
+    def _binding_identity_for_drift(binding: Optional[Mapping[str, Any]]) -> Optional[str]:
+        if not isinstance(binding, Mapping):
+            return None
+        value = str(
+            binding.get("binding_id")
+            or binding.get("runtime_binding_id")
+            or binding.get("id")
+            or ""
+        ).strip()
+        return value or None
+
+    def _read_paper_live_drift_report(
+        runtime_id: str,
+        *,
+        binding_id: Optional[str] = None,
+        resolve_binding: bool = False,
+        tenant_id: Optional[str] = None,
+        allowed_tenants: Optional[tuple[str, ...]] = None,
+    ) -> Optional[Dict[str, Any]]:
+        reader = read_store.get_paper_live_drift_report
+        candidate_kwargs: Dict[str, Any] = {
+            "binding_id": binding_id,
+            "resolve_binding": resolve_binding,
+            "tenant_id": tenant_id,
+            "allowed_tenants": allowed_tenants,
+        }
+        try:
+            params = inspect.signature(reader).parameters
+        except (TypeError, ValueError):
+            params = {}
+        accepts_var_kw = any(p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values())
+        forwarded = (
+            candidate_kwargs
+            if accepts_var_kw
+            else {k: v for k, v in candidate_kwargs.items() if k in params}
+        )
+        return reader(runtime_id, **forwarded)
+
     def _build_operator_paper_live_drift_payload(
         runtime_id: str,
         snapshot_at: str,
         *,
         runtime_binding: Any = _UNSET,
+        report: Any = _UNSET,
         tenant_id: Optional[str] = None,
         allowed_tenants: Optional[tuple[str, ...]] = None,
     ) -> Dict[str, Any]:
@@ -458,7 +497,14 @@ def create_runtime_router(
             if resolution.status == "conflict":
                 _raise_runtime_current_binding_conflict(runtime_id, resolution.current_binding_ids)
             runtime_binding = resolution.binding if resolution.status == "found" else None
-        report = read_store.get_paper_live_drift_report(runtime_id)
+        if report is _UNSET:
+            report = _read_paper_live_drift_report(
+                runtime_id,
+                binding_id=_binding_identity_for_drift(runtime_binding),
+                resolve_binding=False,
+                tenant_id=tenant_id,
+                allowed_tenants=allowed_tenants,
+            )
         plan_id = None
         artifact_id = None
         artifact_version = None
@@ -1160,17 +1206,46 @@ def create_runtime_router(
         _require_read_role(identity)
         tenant_id, allowed_tenants = _resolve_read_tenant_scope(identity, x_tenant_id)
 
+        snapshot_at = utc_now()
+        runtime_surface = _dataset_surface_status("runtime_bindings", snapshot_at=snapshot_at)
         clean_id = runtime_id.strip()
         resolution = _resolve_current_runtime_binding_for_request(
             clean_id,
+            surface=runtime_surface,
             tenant_id=tenant_id,
             allowed_tenants=allowed_tenants,
         )
         if resolution.status == "conflict":
             _raise_runtime_current_binding_conflict(clean_id, resolution.current_binding_ids)
+        if resolution.status == "no_current_binding":
+            raise _bff_error(
+                404,
+                ErrorCode.RESOURCE_NOT_FOUND,
+                "Runtime has no current binding",
+                f"Runtime {runtime_id} has only historical/terminal bindings",
+                precondition_failed="no_current_runtime_binding",
+            )
         runtime_binding = resolution.binding if resolution.status == "found" else None
-        report = read_store.get_paper_live_drift_report(runtime_id)
+        if runtime_binding is not None:
+            report = _read_paper_live_drift_report(
+                runtime_id,
+                binding_id=_binding_identity_for_drift(runtime_binding),
+                resolve_binding=False,
+                tenant_id=tenant_id,
+                allowed_tenants=allowed_tenants,
+            )
+        elif not (tenant_id or allowed_tenants) and resolution.status != "unavailable":
+            report = _read_paper_live_drift_report(
+                runtime_id,
+                binding_id=None,
+                resolve_binding=False,
+            )
+        else:
+            report = None
         if runtime_binding is None and report is None:
+            if resolution.status == "unavailable":
+                _raise_runtime_read_surface_unavailable(runtime_surface, resolution.error, label="Runtime")
+            _raise_if_read_surface_unavailable(runtime_surface, label="Runtime")
             raise _bff_error(
                 404,
                 ErrorCode.RESOURCE_NOT_FOUND,
@@ -1178,11 +1253,11 @@ def create_runtime_router(
                 f"Runtime {runtime_id} does not exist",
             )
 
-        snapshot_at = utc_now()
         return _build_operator_paper_live_drift_payload(
             runtime_id,
             snapshot_at,
             runtime_binding=runtime_binding,
+            report=report,
             tenant_id=tenant_id,
             allowed_tenants=allowed_tenants,
         )

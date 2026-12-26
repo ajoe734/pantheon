@@ -1567,20 +1567,41 @@ class ReadSurfacePorts:
                 return session
         return None
 
-    def get_paper_live_drift_report(self, runtime_id: Optional[str]) -> Optional[Dict[str, Any]]:
+    def get_paper_live_drift_report(
+        self,
+        runtime_id: Optional[str],
+        *,
+        binding_id: Optional[str] = None,
+        tenant_id: Optional[str] = None,
+        allowed_tenants: Optional[Sequence[str]] = None,
+        resolve_binding: bool = True,
+    ) -> Optional[Dict[str, Any]]:
         if not runtime_id:
             return None
         rid_str = str(runtime_id).strip()
         if self.reconciliation_drift_reads is not None:
-            binding_id = None
-            try:
-                resolution = self.resolve_current_runtime_binding(rid_str)
-                if resolution.status == "found" and isinstance(resolution.binding, dict):
-                    binding_id = resolution.binding.get("binding_id") or resolution.binding.get("id")
-            except Exception:
-                pass
+            resolved_binding_id = str(binding_id or "").strip() or None
+            if resolved_binding_id is None and resolve_binding:
+                try:
+                    resolution = self.resolve_current_runtime_binding(
+                        rid_str,
+                        tenant_id=tenant_id,
+                        allowed_tenants=allowed_tenants,
+                    )
+                    if resolution.status == "found" and isinstance(resolution.binding, dict):
+                        resolved_binding_id = (
+                            str(
+                                resolution.binding.get("binding_id")
+                                or resolution.binding.get("runtime_binding_id")
+                                or resolution.binding.get("id")
+                                or ""
+                            ).strip()
+                            or None
+                        )
+                except Exception:
+                    pass
             return self.reconciliation_drift_reads.get_paper_live_drift_report(
-                binding_id=binding_id,
+                binding_id=resolved_binding_id,
                 runtime_id=rid_str,
             )
         return None
