@@ -557,3 +557,62 @@ def test_shared_readonly_market_nested_records_unchanged_after_screened_and_whol
     assert sc.get("control_backtest_run_id")
     assert json.dumps(dict(market), sort_keys=True) == before_market
     assert json.dumps(market["symbols"], sort_keys=True) == before_symbols
+
+
+def test_real_gate_numeric_receipt_parity_between_plain_and_readonly_market(tmp_path):
+    """Same fixed demand/dataset/template on plain dict vs _SharedReadOnlyMarket matches real gate receipts."""
+    import re
+    from services.research import template_demand_search as tds
+    from services.research.alpha_replication import admission
+    from services.research.alpha_replication.shared_stores import SharedBacktestRunStore, SharedReplicationGate
+    from services.research.replication.gate_config import GateConfig
+
+    ds = attested_view(history_days=120)
+    plain_market = ds["candidate_pool_market"]
+    tpl_entry = entries("qlib_alpha158:KMID")[0]["entry"]
+    tpl = tpl_entry["metadata"]["alpha_template"]
+    demand = {"demand_id": "rd-real-gate-parity", "tenant_id": "tenant-a", "persona_id": "persona-parity"}
+    usable, _ = tds.usable_symbols(tpl, sorted(plain_market["symbols"]), ds)
+    source_ref = "registry:" + tpl_entry["registry_id"]
+    fixed_ts = "2026-12-03T10:00:00Z"
+    dynamic_keys = {"gate_run_id", "backtest_run_id", "run_id", "timestamp", "evaluated_at", "duration_ms"}
+
+    def _strip(obj):
+        if isinstance(obj, dict):
+            return {
+                k: (re.sub(r"vbt-real-[0-9a-f]{12}|gate-[0-9a-f-]+", "<run_id>", v) if k in ("evidence", "uri", "artifact_ref") and isinstance(v, str) else _strip(v))
+                for k, v in obj.items()
+                if k not in dynamic_keys
+            }
+        if isinstance(obj, list):
+            return [_strip(x) for x in obj]
+        return obj
+
+    def _run(tag, market_obj):
+        run_dir = tmp_path / tag
+        run_dir.mkdir()
+        gate = SharedReplicationGate(
+            config=GateConfig(min_pit_history_days=120, min_pit_history_bars=60),
+            trial_counter_path=run_dir / "trials.json",
+            backtest_run_store=SharedBacktestRunStore(run_dir / "runs.json"),
+        )
+        artifact = tds.compile_template(tpl, universe=usable, demand=demand, source_ref=source_ref, dataset=ds)
+        resp = admission.evaluate_template_candidate(
+            gate=gate,
+            artifact=artifact,
+            dataset={**ds, "candidate_pool_market": market_obj},
+            demand=demand,
+            family_id="template:qlib_alpha158:kbar",
+            source_ref=source_ref,
+            timestamp=fixed_ts,
+        )
+        return artifact["artifact_id"], resp.admission_status.value, resp.passed, gate.get_family_total_trial_count(
+            "template:qlib_alpha158:kbar"), resp.to_dict()
+
+    plain_aid, plain_status, plain_passed, plain_trials, plain_dict = _run("plain", plain_market)
+    ro_aid, ro_status, ro_passed, ro_trials, ro_dict = _run("readonly", tds._SharedReadOnlyMarket(plain_market))
+    assert ro_aid == plain_aid
+    assert ro_status == plain_status
+    assert ro_passed == plain_passed
+    assert ro_trials == plain_trials == 1
+    assert _strip(ro_dict) == _strip(plain_dict)

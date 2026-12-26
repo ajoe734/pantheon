@@ -1,93 +1,136 @@
 {
-  "branch_base_commit": "fa8b631b7d23b920c9625b9120f10a1486fe9096",
-  "changes_summary": {
-    "explicit_exclusions": "Updated only line 2680 of services/research/tests/test_template_demand_search.py under the governed artifact_contract revision (2026-12-26T19:02:25Z), preserving PR #9374 tail tests (lines 2931-3076) verbatim. Did not modify docs/operations/storage-manifest.json, vectorbt_adapter.py, PR #9374 code/tests, Registry type-read files, or cron/workflow schedules.",
-    "production_changes": [
-      "Added _SharedReadOnlyMarket(dict): read-only dict subclass whose __copy__/__deepcopy__ return self (eliminating 7x simultaneous candidate_pool_market deep copies per evaluation without editing vectorbt_adapter.py and enabling O(1) identity reuse in candidate_pool._reuse_state) and whose mutators raise TypeError.",
-      "Reused existing revalidation_worker.release_free_memory() once after setup/survivorship preflight and before the evaluation loop (no duplicate _trim_free_memory helper), keeping between-trial release_free_memory() calls intact.",
-      "Deduplicated repeated event_time and available_time strings in market_from_dataset while still returning a plain mutable dict.",
-      "Wrapped market in _SharedReadOnlyMarket only inside gate_dataset (leaving dataset unchanged for exact compile_template artifact_id parity); dropped context after unpacking; compacted previous to (status, match_ids, registration) after the pending-registration retry loop; released capturing_gate.last_evaluation/evaluations/proofs and per-trial local refs after each evaluation."
-    ],
-    "scoped_files": ["services/research/template_demand_search.py", "services/research/tests/test_template_search_process.py", "services/research/tests/test_template_demand_search.py", "docs/deployment/evidence/TEMPLATE-SEARCH-RESOURCE-BOUNDS-FOLLOWUP-20261226/evidence.json"],
-    "unchanged_bounds_and_contracts": {
-      "DEFAULT_MEMORY_LIMIT_BYTES": 1073741824,
-      "EVALUATION_MEMORY_INCREMENT_BYTES": 469762048,
-      "MAX_EVALUATION_SYMBOL_DAYS": 31200,
-      "RUN_BUDGET": 10,
-      "RUN_TIME_BUDGET_SECONDS": 600.0,
-      "SEARCH_COLD_BYTES": 671088640,
-      "as_of_data_boundaries": "unchanged",
-      "cgroup_memory_limit_bytes": 1610612736,
-      "child_timeout_seconds": 1200,
-      "guard_fraction": "90% ((rss + increment) * 10 > mem_limit * 9)",
-      "per_family_accounting": "unchanged",
-      "rejection_criteria": "unchanged"
-    },
-    "wip_review_disposition": "DEC26_RESOURCE_WIP_REVIEW: (1) Removed duplicate _trim_free_memory helper and reused revalidation_worker.release_free_memory() for setup and between-trial cleanup; test_template_search_process.py asserts ['release', 'guard', 'release', 'guard']; authorized artifact_contract revision (2026-12-26T19:02:25Z) updated only services/research/tests/test_template_demand_search.py:2680 to ['release', 'guard'] * 4 while retaining before-each-evaluation guard and mid-loop refusal assertions and preserving PR #9374 tail tests verbatim on the rebased head. (2) Verified nested symbol/bar records unchanged before/after real screened and whole-boundary control evaluations."
-  },
-  "delivery_state": "ready_for_independent_review",
-  "origin_dev_at_evidence_time": "fa8b631b7d23b920c9625b9120f10a1486fe9096",
-  "owner": "Antigravity2",
-  "post_deploy_hosted_verification": {
-    "policy": "No natural-event waiting gate (operator decision 2026-12-20).",
-    "steps": [
-      "Verify every expected steady service is running healthy at the deployed exact version (not /bff/version alone).",
-      "Read-only Discovery & Research readback confirming prior rrun-20261225-115 failure record is retained intact and no extra trial registrations/writes occurred.",
-      "Execute scripts/probe_template_search_timing.py on the next deterministic hosted search day (uncontended window) and confirm median <= 60s and max <= 150s with zero market_evaluation_over_memory refusal under the unchanged 1.5 GiB cap."
-    ]
-  },
-  "problem_attribution": {
-    "child_rss_breakdown_60x487": {
-      "base_python_and_main_imports_mib": 74.4,
-      "load_settled_market_dataset_trimmed_mib": 116.5,
-      "load_settled_market_dataset_untrimmed_excess_mib": 51.2,
-      "not_viable_alternatives": [
-        "Per-trial subprocess rejected because cold Numba MCJIT compilation adds ~35-45 s per trial, breaching the 60 s median timing probe.",
-        "Persistent disk Numba cache rejected under AC 3 (zero new writers/caches).",
-        "Removing Numba CPUCodeLibrary modules rejected because LLVM ExecutionEngine retains 341 ModuleRef objects and remove_module causes MCJIT segfaults (only 0.4 MiB saved).",
-        "MALLOC_ARENA_MAX=2 saved only 1.8 MiB (171.8 -> 170.0 MiB); not worth launcher env changes."
-      ],
-      "numba_mcjit_first_eval_mib": 234.0,
-      "releasable_excess": [
-        "7x simultaneous copy.deepcopy(candidate_pool_market) per evaluation in vectorbt_adapter.py:480 (prepare, 2x) and :2402 (_slice_prepared_dataset, 5x for IS/OOS/WF folds) inflating cgroup peak by +140 MiB and creeping child RSS across evaluations.",
-        "Missing pre-eval-1 heap trim after setup/survivorship preflight left +51.2 MiB of pyarrow/dataset setup arenas unfreed before vectorbt/LLVM allocated on top.",
-        "Per-trial local references (artifact, response, receipt, capturing_gate.last_evaluation/evaluations/proofs) remained live during release_free_memory() on the next iteration; full prior gate payloads remained in previous after the retry loop; context wrapper stayed bound; market_from_dataset duplicated ~59k identical event_time/available_time strings."
-      ],
-      "vectorbt_import_mib": 189.0
-    },
-    "hosted_memory_refusal_20261225": {
-      "demand_id": "rd-c5d1213ec240f1a19c65",
-      "evaluated_before_refusal": ["qlib_alpha158:BETA10"],
-      "guard_90pct_mib": 1382.4,
-      "limit_mib": 1536.0,
-      "over_guard_mb": 31.0,
-      "over_guard_mib": 29.5,
-      "prior_9229_assumed_service_mib": 180.0,
-      "reason": "market_evaluation_over_memory:1010708480+469762048:1610612736",
+  "ac1_paper_process_refusal_ab_replay": {
+    "base_refusal": {
+      "actual_parent_rss_before_mib": 278.0,
+      "attempts": [{"artifact_id": "template-demand-6e5b5e0c6375d83f0529cc7b", "backtest_run_id": "vbt-real-b5add8d65ea1", "failed_checks": ["oos_sharpe_exceeds_deflated_threshold", "oos_sharpe_beats_buy_and_hold", "oos_max_drawdown_within_mandate", "walk_forward_consistent_across_folds"], "n": 1, "oos_drawdown": 0.344825, "oos_return": 0.067653, "oos_sharpe": 0.34359, "round_trips": 458, "status": "rejected", "template_id": "qlib_alpha158:BETA10"}],
+      "backtest_run_count": 1,
+      "cg_limit_b": 1610612736,
+      "cg_peak_mib": 876.95,
+      "cpu_busy_pct_range": "35.0..100.0%",
+      "demand_id": "rd-a2e5f631974abc0c86b4",
+      "elapsed_s": 96.693,
+      "label": "base_refusal",
+      "loadavg_sample": "7.68 9.29 12.71 9/1000 9",
+      "max_child_rss_mib": 752.76,
+      "post_eval_rss_trace": [{"cg_cur_mib": 876.7, "child_mib": 752.76, "parent_mib": 279.02, "stage": "eval_1_peak_observed", "sum_mib": 1031.78, "t_s": 86.418}, {"after_eval": 1, "cg_cur_mib": 784.67, "child_mib": 660.49, "parent_mib": 279.5, "sum_bytes": 985649152, "sum_mib": 939.99, "t_s": 96.218}],
+      "reason": "market_evaluation_over_memory:997527552+469762048:1610612736",
       "refused_template_id": "qlib_alpha158:BETA20",
-      "rss_tsv_peaks": {"peak_cgroup_mib": 1445.8, "peak_cgroup_ts_utc": "10:06:28", "peak_service_mib": 257.1, "peak_service_ts_utc": "10:04:21", "peak_sum_mib": 1147.4, "peak_sum_ts_utc": "10:06:28"},
-      "run_id": "rrun-20261225-115",
-      "source_evidence": "~/claude-evidence/inventory/b1-search-child-process-20261215/hosted_acceptance_20261225/",
-      "sum_mib": 963.9,
-      "warm_reserve_mib": 448.0
+      "repo_sha": "23404231c29063341d7aad8a5795fa4107bd16fb",
+      "survivorship": {"end_day": "2026-11-12", "evidence_digest": "4ee89f65405115326589118dfb815af3ddd33e66e4eeb13acccf44047ebf66c2", "includes_delisted": true, "includes_suspended": true, "read": {"cgroup_memory_peak_bytes": 481607680, "elapsed_seconds": 0.4737231480248738, "slot_busy": false, "timeout_seconds": 90.0}, "screened_sessions_digest": "839fe94e9c6d7a8bc7c41cb887411ae3707a2902c16ab42998a32a5a1da93786", "window": {"first": "2024-11-11", "last": "2026-11-12", "sessions": 487}},
+      "target_parent_rss_mib": 278,
+      "templates_attempted": 1,
+      "trials_data": {"template:qlib_alpha158:momentum": 1}
     },
-    "hosted_timing_probe_20261225": {
-      "attribution": "Root deploy 51768161378 + daily storage measurement overlapped the 10:10-10:40Z discovery window (host idle CPU dropped to 1.4-8%, loadavg 43 on 12 cores at 10:30Z). Also rrun-20261225-116 timed out reading template registry (start_to_gate=186.898s), which has its own owner task. Prior isolated 2026-12-23 acceptance for #9164 stands.",
-      "gate_count": 14,
-      "max_gate_seconds": 198.5,
-      "max_limit_seconds": 150.0,
-      "median_gate_seconds": 82.9685,
-      "median_limit_seconds": 60.0,
-      "wp1_4_collision_note": "Recorded as residual finding under WP1.4; zero schedule or workflow edits made in this PR."
+    "disclaimer": "Disposable-container replay (rc3-ac1-repro:local, --rm --network none --cpus=2 --memory=1536m --memory-swap=1536m) via unmodified services.research.template_search_process.launch, loopback HTTP owner endpoints, real /proc/<pid>/statm RSS, real SharedReplicationGate, and immutable 60x487 store mounted :ro (zero mocked RSS/gate/survivorship flags).",
+    "fixed_inputs": {"fixed_as_of": "2026-11-13T10:00:00+00:00", "fixed_utc_now": "2026-12-26T10:00:00Z", "initial_trial_store": "empty per run", "templates_order": ["qlib_alpha158:BETA10", "qlib_alpha158:BETA20", "qlib_alpha158:BETA30", "qlib_alpha158:BETA5"]},
+    "margin_vs_native_run_115": "Native run 115 (60x517 on working:bed18d9b3a25) exceeded the 90% resident threshold (934.4 MiB = 1382.4 MiB 90% cap - 448.0 MiB warm reserve) by 29.5 MiB (963.9 MiB). In the 60x487 disposable-container A/B replay at 278 MiB (pinned hostname ac1-replay-fixed), origin/dev@23404231c2 refused BETA20 after 1 trial (997527552+469762048:1610612736, cg_peak 876.95 MiB, max_child 752.76 MiB, eval-1 persist 731.52 MiB, post-trim min 660.49 MiB / sum 939.99 MiB) while HEAD@1faab3d56a (identical template_demand_search.py to final HEAD) completed 4/4 trials (cg_peak 799.36 MiB [-77.59 MiB], max_child 665.81 MiB [-86.95 MiB], eval-1 persist 656.05 MiB [-75.47 MiB], post-trim min 641.86 MiB / sum 921.25 MiB [-18.74 MiB], eval-2..4 post-trim child 557.67..561.05 MiB / sum 836.51..842.61 MiB). At 240 MiB (unpinned hostnames), origin/dev refused BETA30 after eval 2 (981671936+469762048:1610612736) while HEAD completed 4/4 (cg_peak 876.71->758.74 [-117.97 MiB], max_child 751.65->666.18 [-85.47 MiB], eval-1 persist 728.71->655.27 [-73.44 MiB], post-trim eval-1 669.55->640.99 [-28.56 MiB], eval-2 665.25->646.06 [-19.19 MiB]).",
+    "patch_insufficient": {
+      "actual_parent_rss_before_mib": 310.0,
+      "attempts": [{"artifact_id": "template-demand-6e5b5e0c6375d83f0529cc7b", "backtest_run_id": "vbt-real-41dbe4fd274a", "failed_checks": ["oos_sharpe_exceeds_deflated_threshold", "oos_sharpe_beats_buy_and_hold", "oos_max_drawdown_within_mandate", "walk_forward_consistent_across_folds"], "n": 1, "oos_drawdown": 0.344825, "oos_return": 0.067653, "oos_sharpe": 0.34359, "round_trips": 458, "status": "rejected", "template_id": "qlib_alpha158:BETA10"}],
+      "backtest_run_count": 1,
+      "cg_limit_b": 1610612736,
+      "cg_peak_mib": 986.45,
+      "cpu_busy_pct_range": "25.2..90.2%",
+      "demand_id": "rd-a2e5f631974abc0c86b4",
+      "elapsed_s": 95.993,
+      "label": "patch_insufficient",
+      "loadavg_sample": "9.00 9.37 11.52 7/1030 9",
+      "max_child_rss_mib": 647.62,
+      "post_eval_rss_trace": [{"cg_cur_mib": 986.2, "child_mib": 647.62, "parent_mib": 310.92, "stage": "eval_1_peak_observed", "sum_mib": 958.54, "t_s": 93.902}, {"after_eval": 1, "cg_cur_mib": 962.3, "child_mib": 623.91, "parent_mib": 311.39, "sum_bytes": 980738048, "sum_mib": 935.3, "t_s": 95.652}],
+      "reason": "market_evaluation_over_memory:990490624+469762048:1610612736",
+      "refused_template_id": "qlib_alpha158:BETA20",
+      "repo_sha": "1faab3d56a99edfb11a70b6737f764dc49735cb8",
+      "survivorship": {"end_day": "2026-11-12", "evidence_digest": "4ee89f65405115326589118dfb815af3ddd33e66e4eeb13acccf44047ebf66c2", "includes_delisted": true, "includes_suspended": true, "read": {"cgroup_memory_peak_bytes": 568741888, "elapsed_seconds": 0.5557543880131561, "slot_busy": false, "timeout_seconds": 90.0}, "screened_sessions_digest": "839fe94e9c6d7a8bc7c41cb887411ae3707a2902c16ab42998a32a5a1da93786", "window": {"first": "2024-11-11", "last": "2026-11-12", "sessions": 487}},
+      "target_parent_rss_mib": 310,
+      "templates_attempted": 1,
+      "trials_data": {"template:qlib_alpha158:momentum": 1}
+    },
+    "patch_refusal": {
+      "actual_parent_rss_before_mib": 278.0,
+      "attempts": [
+        {"artifact_id": "template-demand-6e5b5e0c6375d83f0529cc7b", "backtest_run_id": "vbt-real-50c809bc25c3", "failed_checks": ["oos_sharpe_exceeds_deflated_threshold", "oos_sharpe_beats_buy_and_hold", "oos_max_drawdown_within_mandate", "walk_forward_consistent_across_folds"], "n": 1, "oos_drawdown": 0.344825, "oos_return": 0.067653, "oos_sharpe": 0.34359, "round_trips": 458, "status": "rejected", "template_id": "qlib_alpha158:BETA10"},
+        {"artifact_id": "template-demand-537ceb4ead4798b6763380b1", "backtest_run_id": "vbt-real-ae93645cfc22", "failed_checks": ["oos_sharpe_exceeds_deflated_threshold", "oos_sharpe_beats_buy_and_hold", "oos_max_drawdown_within_mandate", "walk_forward_consistent_across_folds"], "n": 2, "oos_drawdown": 0.348377, "oos_return": 0.076999, "oos_sharpe": 0.397646, "round_trips": 223, "status": "rejected", "template_id": "qlib_alpha158:BETA20"},
+        {"artifact_id": "template-demand-53a4ef51466fc6b08769752b", "backtest_run_id": "vbt-real-bd3bb0247ad7", "failed_checks": ["oos_sharpe_exceeds_deflated_threshold", "oos_sharpe_beats_buy_and_hold", "oos_max_drawdown_within_mandate", "walk_forward_consistent_across_folds"], "n": 3, "oos_drawdown": 0.351302, "oos_return": 0.076153, "oos_sharpe": 0.391788, "round_trips": 158, "status": "rejected", "template_id": "qlib_alpha158:BETA30"},
+        {"artifact_id": "template-demand-cf669be7b4c27daae61a9cae", "backtest_run_id": "vbt-real-20aebfb7df41", "failed_checks": ["oos_sharpe_exceeds_deflated_threshold", "oos_sharpe_beats_buy_and_hold", "oos_max_drawdown_within_mandate", "walk_forward_consistent_across_folds"], "n": 4, "oos_drawdown": 0.341232, "oos_return": 0.034306, "oos_sharpe": 0.249161, "round_trips": 860, "status": "rejected", "template_id": "qlib_alpha158:BETA5"}
+      ],
+      "backtest_run_count": 4,
+      "cg_limit_b": 1610612736,
+      "cg_peak_mib": 799.36,
+      "cpu_busy_pct_range": "32.8..100.0%",
+      "demand_id": "rd-a2e5f631974abc0c86b4",
+      "elapsed_s": 307.323,
+      "label": "patch_refusal",
+      "loadavg_sample": "8.20 8.99 12.25 11/989 9",
+      "max_child_rss_mib": 665.81,
+      "post_eval_rss_trace": [
+        {"cg_cur_mib": 780.4, "child_mib": 656.05, "parent_mib": 279.02, "stage": "eval_1_peak_observed", "sum_mib": 935.07, "t_s": 144.743},
+        {"after_eval": 1, "cg_cur_mib": 766.49, "child_mib": 641.86, "parent_mib": 279.39, "sum_bytes": 966004736, "sum_mib": 921.25, "t_s": 145.688},
+        {"after_eval": 2, "cg_cur_mib": 768.25, "child_mib": 557.67, "parent_mib": 278.84, "sum_bytes": 877146112, "sum_mib": 836.51, "t_s": 228.397},
+        {"after_eval": 3, "cg_cur_mib": 771.91, "child_mib": 561.05, "parent_mib": 280.1, "sum_bytes": 882008064, "sum_mib": 841.15, "t_s": 271.956},
+        {"after_eval": 4, "cg_cur_mib": 774.4, "child_mib": 558.84, "parent_mib": 283.77, "sum_bytes": 883535872, "sum_mib": 842.61, "t_s": 306.46}
+      ],
+      "reason": "search_completed",
+      "refused_template_id": null,
+      "repo_sha": "1faab3d56a99edfb11a70b6737f764dc49735cb8",
+      "survivorship": {"end_day": "2026-11-12", "evidence_digest": "4ee89f65405115326589118dfb815af3ddd33e66e4eeb13acccf44047ebf66c2", "includes_delisted": true, "includes_suspended": true, "read": {"cgroup_memory_peak_bytes": 479072256, "elapsed_seconds": 0.5461600749986246, "slot_busy": false, "timeout_seconds": 90.0}, "screened_sessions_digest": "839fe94e9c6d7a8bc7c41cb887411ae3707a2902c16ab42998a32a5a1da93786", "window": {"first": "2024-11-11", "last": "2026-11-12", "sessions": 487}},
+      "target_parent_rss_mib": 278,
+      "templates_attempted": 4,
+      "trials_data": {"template:qlib_alpha158:momentum": 4}
+    },
+    "store_provenance": {
+      "corporate_actions": "services/research/tests/fixtures/price_adjustment/recorded_tw_events.json (3 actions: 0050, 00631L, 6669) persisted via persist_verified_actions.",
+      "dataset_id": "gmd-2026-11-12-34fa6097e78d185886a2981420f27a449b409551",
+      "documented_closed_weekdays": "Six documented TWSE/TPEx closed weekdays from deploy/collector/README.md:850 (2025-01-23, 2025-01-24, 2026-02-12, 2026-02-13, 2026-07-10, 2026-10-23) recorded as governed tw_market_status_capture no_data observations for both venues.",
+      "holidays_and_suspensions": "Ingested from deploy/collector/tests/fixtures/tw_suspension_holidays/ (2024..2026) via real CollectorRunner + MarketDataStorageWriter.",
+      "price_export": "twse_daily_2y_20241111_20261113/twse_daily_2y.json.gz (60 TWSE symbols x 487 sessions, 2024-11-11..2026-11-12)",
+      "status_captures": "tw_market_status_capture status_known=True per venue/session; attest_daily_bars_window returned includes_delisted=True, includes_suspended=True, 0 gaps.",
+      "survivorship_evidence_digest": "4ee89f65405115326589118dfb815af3ddd33e66e4eeb13acccf44047ebf66c2",
+      "window": "60 symbols x 487 sessions (2024-11-11..2026-11-12)"
     }
   },
-  "reproduction_and_benchmark": {
-    "ab_prior_task_281_4_templates": {
-      "baseline": "qlib_alpha158:BETA10/20/30 completed, BETA5 refused with market_evaluation_over_memory:986812416+469762048:1610612736; guard_child_mib 242.8 -> 658.0 -> 687.8 -> 701.1; cg_peak_mib 879.4.",
-      "patched": "All 4 templates completed (search_completed); guard_child_mib 191.6 -> 641.2 -> 647.7 -> 648.1; cg_peak_mib 766.8 (-112.6 MiB overall peak, -140.9 MiB eval-1 peak).",
-      "store_note": "60x487 twse_daily_2y + recorded_tw_events (without 6 closed-day status captures)"
+  "ac1_real_gate_numeric_parity": {
+    "240mib_ab_summary": {
+      "baseline": {"cg_peak_mib": 876.71, "elapsed_s": 131.866, "max_child_rss_mib": 751.65, "reason": "market_evaluation_over_memory:981671936+469762048:1610612736", "refused_template_id": "qlib_alpha158:BETA30", "repo_sha": "23404231c29063341d7aad8a5795fa4107bd16fb", "templates_attempted": 2},
+      "note": "Unpinned container hostnames produced different working:<hostname> store_version_id (and thus derived artifact_id), while reuse_key and 100% of real numeric gate metrics matched.",
+      "patched": {"cg_peak_mib": 758.74, "elapsed_s": 203.746, "max_child_rss_mib": 666.18, "reason": "search_completed", "refused_template_id": null, "repo_sha": "1faab3d56a99edfb11a70b6737f764dc49735cb8", "templates_attempted": 4},
+      "reuse_key_match_beta10_beta20": true
     },
-    "environment": "Disposable containers rc3-ac1-repro:local (exact hosted research image: Python 3.11, numpy 2.4.6, pandas 3.0.6, vectorbt 1.1.1, numba 0.68.1, llvmlite 0.50.0, pyarrow 26.0.1), --rm --network none --cpus=2 --memory=1536m --memory-swap=1536m, launched via scripts/disposable_container.py. Store mounted :ro.",
+    "hostname_pin": "--hostname ac1-replay-fixed (fixes governed_market_dataset.read_store_version_id working:<hostname> across containers)",
+    "refusal_pair": {
+      "additional_patched_outcomes": {
+        "qlib_alpha158:BETA20": {"artifact_id": "template-demand-537ceb4ead4798b6763380b1", "failed_checks": ["oos_sharpe_exceeds_deflated_threshold", "oos_sharpe_beats_buy_and_hold", "oos_max_drawdown_within_mandate", "walk_forward_consistent_across_folds"], "family_trial_count": 2, "oos_drawdown": 0.348377, "oos_return": 0.076999, "oos_sharpe": 0.397646, "round_trips": 223, "status": "failed"},
+        "qlib_alpha158:BETA30": {"artifact_id": "template-demand-53a4ef51466fc6b08769752b", "failed_checks": ["oos_sharpe_exceeds_deflated_threshold", "oos_sharpe_beats_buy_and_hold", "oos_max_drawdown_within_mandate", "walk_forward_consistent_across_folds"], "family_trial_count": 3, "oos_drawdown": 0.351302, "oos_return": 0.076153, "oos_sharpe": 0.391788, "round_trips": 158, "status": "failed"},
+        "qlib_alpha158:BETA5": {"artifact_id": "template-demand-cf669be7b4c27daae61a9cae", "failed_checks": ["oos_sharpe_exceeds_deflated_threshold", "oos_sharpe_beats_buy_and_hold", "oos_max_drawdown_within_mandate", "walk_forward_consistent_across_folds"], "family_trial_count": 4, "oos_drawdown": 0.341232, "oos_return": 0.034306, "oos_sharpe": 0.249161, "round_trips": 860, "status": "failed"}
+      },
+      "all_overlapping_match": true,
+      "baseline_sha": "23404231c29063341d7aad8a5795fa4107bd16fb",
+      "demand_id": "rd-a2e5f631974abc0c86b4",
+      "demand_id_match": true,
+      "excluded_dynamic_fields": ["artifact_ref (run_id token)", "backtest_run_id", "cgroup_memory_peak_bytes", "duration_ms", "elapsed_seconds", "evaluated_at", "evidence (run_id token)", "gate_run_id", "run_at", "run_id", "search_id", "timestamp"],
+      "overlapping": {
+        "qlib_alpha158:BETA10": {
+          "artifact_id": "template-demand-6e5b5e0c6375d83f0529cc7b",
+          "artifact_id_match": true,
+          "deflated_sharpe_threshold": 0.5,
+          "failed_checks": ["oos_sharpe_exceeds_deflated_threshold", "oos_sharpe_beats_buy_and_hold", "oos_max_drawdown_within_mandate", "walk_forward_consistent_across_folds"],
+          "failed_criteria": ["real_backtest_validation"],
+          "family_trial_count": 1,
+          "oos_drawdown": 0.344825,
+          "oos_return": 0.067653,
+          "oos_sharpe": 0.34359,
+          "reuse_key": "4b2d5424f944577bcac1e730816426e1152a9a646f989eba74463b4c45e3690d",
+          "round_trips": 458,
+          "stable_diffs": {},
+          "stable_match": true,
+          "stable_sha256": "f7ff9e1d2eb115685302c7a2124d064f1d57f1ce89fd6f44b016a34664ef7d6c",
+          "status": "failed"
+        }
+      },
+      "patched_sha": "1faab3d56a99edfb11a70b6737f764dc49735cb8"
+    }
+  },
+  "ac2_multi_eval_and_timing_probe": {
+    "cpu_contention_note": "Shared dev host loadavg reached 13.9-36.3 during benchmark runs; cold eval #1 reached 202.4s (patched alpha101:#23) and 218.7s (origin/dev BETA10 in baseline_257) under 95-97% host CPU busy, while patched_qlib_6 passed probe_template_search_timing.py (exit 0, median 52.024s, max 131.671s) even at 98-99.9% CPU busy (loadavg 31.0-36.3), baseline Run A completed BETA10 in 108.8s (probe exit 0, median 58.1035s, max 116.153s), and all warm patched evals completed in 46.6-52.7s gate wall time (48.1-54.3s probe span).",
     "screened_control_immutability": {
       "admission_status": "rejected",
       "artifact_id": "template-demand-c4ebc04b9f34544415a41905",
@@ -113,187 +156,73 @@
       "template_id": "qlib_alpha158:BETA10",
       "total_bars": 29213
     },
-    "step5_analysis": {
-      "all_parity_match": true,
-      "baseline_257_refusal": {
-        "cg_anon_end_mib": 790.88,
-        "cg_peak_mib": 830.28,
-        "evaluations": [
-          {"admitted": false, "artifact_id": "template-demand-ba256862493aa23d8919becb", "cg_anon_mib": 783.7, "cg_file_mib": 2.01, "cg_peak_mib": 830.28, "child_rss_mib": 687.55, "gate_elapsed_s": 218.65, "loadavg": "27.36 21.34 18.49 28/958 63", "n": 1, "parent_rss_mib": 257.0, "source_ref": "registry:reg-alpha-template-qlib-alpha158-beta10-d70019d1", "status": "rejected", "sys_cpu_busy_pct": 96.62},
-          {"admitted": false, "artifact_id": "template-demand-e068c5d04923da4bd3c42ca8", "cg_anon_mib": 785.62, "cg_file_mib": 2.25, "cg_peak_mib": 830.28, "child_rss_mib": 689.47, "gate_elapsed_s": 45.084, "loadavg": "21.48 20.75 18.43 17/875 73", "n": 2, "parent_rss_mib": 257.0, "source_ref": "registry:reg-alpha-template-qlib-alpha158-beta20-d7be7432", "status": "rejected", "sys_cpu_busy_pct": 84.14},
-          {"admitted": false, "artifact_id": "template-demand-2232f0820ef77b2cb52b5ea9", "cg_anon_mib": 791.49, "cg_file_mib": 2.3, "cg_peak_mib": 830.28, "child_rss_mib": 695.34, "gate_elapsed_s": 47.577, "loadavg": "15.71 19.34 18.08 4/907 73", "n": 3, "parent_rss_mib": 257.0, "source_ref": "registry:reg-alpha-template-qlib-alpha158-beta30-47097257", "status": "rejected", "sys_cpu_busy_pct": 80.27},
-          {"admitted": false, "artifact_id": "template-demand-e387a1c72c78e377b35cd34c", "cg_anon_mib": 795.46, "cg_file_mib": 2.35, "cg_peak_mib": 830.28, "child_rss_mib": 698.73, "gate_elapsed_s": 51.432, "loadavg": "21.38 20.14 18.41 16/1147 73", "n": 4, "parent_rss_mib": 257.0, "source_ref": "registry:reg-alpha-template-qlib-alpha158-beta5-b9ad9634", "status": "rejected", "sys_cpu_busy_pct": 94.25}
-        ],
-        "guards": [
-          {"cg_current_mib": 407.09, "child_rss_mib": 212.54, "guard_n": 1, "parent_rss_mib": 257.0, "sum_rss_mib": 469.55},
-          {"cg_current_mib": 747.77, "child_rss_mib": 644.2, "guard_n": 2, "parent_rss_mib": 257.0, "sum_rss_mib": 901.21},
-          {"cg_current_mib": 770.18, "child_rss_mib": 666.46, "guard_n": 3, "parent_rss_mib": 257.0, "sum_rss_mib": 923.47},
-          {"cg_current_mib": 779.57, "child_rss_mib": 675.84, "guard_n": 4, "parent_rss_mib": 257.0, "sum_rss_mib": 932.84}
-        ],
-        "reason": "search_completed",
-        "refused_template_id": null,
-        "templates_attempted": 4,
-        "trials_data": {"template:qlib_alpha158:momentum": 4}
-      },
-      "baseline_summary": {
-        "cg_anon_end_mib": 772.7,
-        "cg_peak_mib": 978.81,
-        "evaluations": [
-          {"admitted": false, "artifact_id": "template-demand-b1af81be62be8626782a9b44", "cg_anon_mib": 763.85, "cg_file_mib": 179.9, "cg_peak_mib": 978.81, "child_rss_mib": 686.96, "gate_elapsed_s": 108.831, "loadavg": "23.36 16.42 14.95 10/1213 55", "n": 1, "parent_rss_mib": 240.0, "source_ref": "registry:reg-alpha-template-qlib-alpha158-beta10-d70019d1", "status": "rejected", "sys_cpu_busy_pct": 83.84},
-          {"admitted": false, "artifact_id": "template-demand-6756246a3eeb79d908ea6a84", "cg_anon_mib": 767.27, "cg_file_mib": 179.95, "cg_peak_mib": 978.81, "child_rss_mib": 690.38, "gate_elapsed_s": 55.101, "loadavg": "22.20 17.20 15.29 18/1293 55", "n": 2, "parent_rss_mib": 240.0, "source_ref": "registry:reg-alpha-template-qlib-alpha158-beta20-d7be7432", "status": "rejected", "sys_cpu_busy_pct": 97.92},
-          {"admitted": false, "artifact_id": "template-demand-00fb22997257471d764001a6", "cg_anon_mib": 776.99, "cg_file_mib": 179.99, "cg_peak_mib": 978.81, "child_rss_mib": 699.15, "gate_elapsed_s": 58.513, "loadavg": "18.56 17.12 15.39 26/1511 55", "n": 3, "parent_rss_mib": 240.0, "source_ref": "registry:reg-alpha-template-qlib-alpha158-beta30-47097257", "status": "rejected", "sys_cpu_busy_pct": 98.68},
-          {"admitted": false, "artifact_id": "template-demand-6dfb17ad49e3a22c8c0b6f52", "cg_anon_mib": 777.7, "cg_file_mib": 180.04, "cg_peak_mib": 978.81, "child_rss_mib": 700.81, "gate_elapsed_s": 49.572, "loadavg": "15.83 16.63 15.32 16/1593 55", "n": 4, "parent_rss_mib": 240.0, "source_ref": "registry:reg-alpha-template-qlib-alpha158-beta5-b9ad9634", "status": "rejected", "sys_cpu_busy_pct": 89.59}
-        ],
-        "guards": [
-          {"cg_current_mib": 396.38, "child_rss_mib": 211.09, "guard_n": 1, "parent_rss_mib": 240.0, "sum_rss_mib": 451.09},
-          {"cg_current_mib": 911.4, "child_rss_mib": 643.65, "guard_n": 2, "parent_rss_mib": 240.0, "sum_rss_mib": 883.66},
-          {"cg_current_mib": 938.93, "child_rss_mib": 671.02, "guard_n": 3, "parent_rss_mib": 240.0, "sum_rss_mib": 911.02},
-          {"cg_current_mib": 946.66, "child_rss_mib": 679.0, "guard_n": 4, "parent_rss_mib": 240.0, "sum_rss_mib": 919.01}
-        ],
-        "owner_timings": {"load_settled_market_dataset_s": 5.758, "market_from_dataset_s": 0.739, "survivorship_flags": {"delisted_gaps": [], "includes_delisted": true, "includes_suspended": true, "suspended_gaps": []}, "survivorship_read": {"cgroup_memory_peak_bytes": 418222080, "elapsed_seconds": 0.40123129001585767, "slot_busy": false, "timeout_seconds": 90.0}, "template_registry_build_s": 0.09},
-        "reason": "search_completed",
-        "refused_template_id": null,
-        "templates_attempted": 4,
-        "trials_data": {"template:qlib_alpha158:momentum": 4}
-      },
-      "parity_note": "store.open() assigns a fresh demand_id per container run (hashed into artifact_id); exact artifact_id parity on a fixed demand_id is asserted by test_per_trial_cleanup_preserves_candidate_receipt_parity_and_bounds.",
-      "parity_vs_patched_multi": {
-        "qlib_alpha158:BETA10": {"admitted": false, "baseline_artifact_id": "template-demand-b1af81be62be8626782a9b44", "family_trial_count": 1, "match": true, "mismatches": {}, "patched_artifact_id": "template-demand-701615072b17a1ba9cbb580e", "reuse_key": "a3c6cdceeab9e29cc69f315bf3e988963751a6020238679abb58a457bba62603", "status": "rejected"},
-        "qlib_alpha158:BETA20": {"admitted": false, "baseline_artifact_id": "template-demand-6756246a3eeb79d908ea6a84", "family_trial_count": 2, "match": true, "mismatches": {}, "patched_artifact_id": "template-demand-d7a9d5190b9c6dbd396140ff", "reuse_key": "d92bb0f642e8c2b45bca5091cf9096fd9e1c9900c646d418d241f9c72cf6d6cd", "status": "rejected"},
-        "qlib_alpha158:BETA30": {"admitted": false, "baseline_artifact_id": "template-demand-00fb22997257471d764001a6", "family_trial_count": 3, "match": true, "mismatches": {}, "patched_artifact_id": "template-demand-b9cb7bf9688ee0897cbd0c86", "reuse_key": "6bfa390752637f611b1ceda85500e061a1949827c7ed908e27cb3c4691803f3d", "status": "rejected"},
-        "qlib_alpha158:BETA5": {"admitted": false, "baseline_artifact_id": "template-demand-6dfb17ad49e3a22c8c0b6f52", "family_trial_count": 4, "match": true, "mismatches": {}, "patched_artifact_id": "template-demand-425709dcf8c8ee065ba4452f", "reuse_key": "6e5a26fa06a033d463df46ffaeb122239ea39c67d1d96adeb341858a41d3e6b2", "status": "rejected"}
-      },
-      "parity_vs_patched_qlib_6": {
-        "qlib_alpha158:BETA10": {"admitted": false, "baseline_artifact_id": "template-demand-b1af81be62be8626782a9b44", "family_trial_count": 1, "match": true, "mismatches": {}, "patched_artifact_id": "template-demand-9c065cfab738a662a0253b96", "reuse_key": "a3c6cdceeab9e29cc69f315bf3e988963751a6020238679abb58a457bba62603", "status": "rejected"},
-        "qlib_alpha158:BETA20": {"admitted": false, "baseline_artifact_id": "template-demand-6756246a3eeb79d908ea6a84", "family_trial_count": 2, "match": true, "mismatches": {}, "patched_artifact_id": "template-demand-0921d851c0fe350ee2c7ad15", "reuse_key": "d92bb0f642e8c2b45bca5091cf9096fd9e1c9900c646d418d241f9c72cf6d6cd", "status": "rejected"},
-        "qlib_alpha158:BETA30": {"admitted": false, "baseline_artifact_id": "template-demand-00fb22997257471d764001a6", "family_trial_count": 3, "match": true, "mismatches": {}, "patched_artifact_id": "template-demand-29053f30702bd63ebde98d7b", "reuse_key": "6bfa390752637f611b1ceda85500e061a1949827c7ed908e27cb3c4691803f3d", "status": "rejected"},
-        "qlib_alpha158:BETA5": {"admitted": false, "baseline_artifact_id": "template-demand-6dfb17ad49e3a22c8c0b6f52", "family_trial_count": 4, "match": true, "mismatches": {}, "patched_artifact_id": "template-demand-563fe893f2c562adea39eab9", "reuse_key": "6e5a26fa06a033d463df46ffaeb122239ea39c67d1d96adeb341858a41d3e6b2", "status": "rejected"}
-      },
-      "patched_insufficient_summary": {"cg_anon_end_mib": 773.93, "cg_peak_mib": 905.04, "evaluations": [{"admitted": false, "artifact_id": "template-demand-07a3022afa7ae44425085a3c", "cg_anon_mib": 792.34, "cg_file_mib": 101.9, "cg_peak_mib": 905.04, "child_rss_mib": 632.14, "gate_elapsed_s": 93.564, "loadavg": "13.93 16.36 16.56 24/1179 56", "n": 1, "parent_rss_mib": 320.0, "source_ref": "registry:reg-alpha-template-qlib-alpha158-beta10-d70019d1", "status": "rejected", "sys_cpu_busy_pct": 75.88}], "guards": [{"cg_current_mib": 470.86, "child_rss_mib": 177.35, "guard_n": 1, "parent_rss_mib": 320.0, "sum_rss_mib": 497.35}, {"cg_current_mib": 890.39, "child_rss_mib": 617.49, "guard_n": 2, "parent_rss_mib": 320.0, "sum_rss_mib": 937.5}], "reason": "market_evaluation_over_memory:983035904+469762048:1610612736", "refused_template_id": "qlib_alpha158:BETA20", "templates_attempted": 1, "trials_data": {"template:qlib_alpha158:momentum": 1}},
-      "patched_multi_summary": {
-        "cg_anon_end_mib": 719.36,
+    "timing_and_load_summary": {
+      "loaded_8_evaluation_run": {
+        "cg_limit_mib": 1536.0,
         "cg_peak_mib": 753.55,
-        "evaluations": [
-          {"admitted": false, "artifact_id": "template-demand-0a7421c95b149f9f40700517", "cg_anon_mib": 712.16, "cg_file_mib": 7.96, "cg_peak_mib": 733.12, "child_rss_mib": 634.92, "gate_elapsed_s": 202.358, "loadavg": "26.99 20.37 16.95 7/1245 79", "n": 1, "parent_rss_mib": 239.93, "source_ref": "registry:reg-alpha-template-alpha101--23-211b9b5d", "status": "rejected", "sys_cpu_busy_pct": 95.34},
-          {"admitted": false, "artifact_id": "template-demand-1caace3641aa982fc05b32d1", "cg_anon_mib": 721.76, "cg_file_mib": 8.02, "cg_peak_mib": 753.55, "child_rss_mib": 644.52, "gate_elapsed_s": 50.04, "loadavg": "23.27 20.40 17.14 21/1349 79", "n": 2, "parent_rss_mib": 239.93, "source_ref": "registry:reg-alpha-template-alpha101--26-c2e642fb", "status": "rejected", "sys_cpu_busy_pct": 90.25},
-          {"admitted": false, "artifact_id": "template-demand-701615072b17a1ba9cbb580e", "cg_anon_mib": 722.54, "cg_file_mib": 8.07, "cg_peak_mib": 753.55, "child_rss_mib": 645.32, "gate_elapsed_s": 48.895, "loadavg": "21.09 20.23 17.25 18/1459 79", "n": 3, "parent_rss_mib": 239.93, "source_ref": "registry:reg-alpha-template-qlib-alpha158-beta10-d70019d1", "status": "rejected", "sys_cpu_busy_pct": 96.15},
-          {"admitted": false, "artifact_id": "template-demand-d7a9d5190b9c6dbd396140ff", "cg_anon_mib": 722.91, "cg_file_mib": 8.12, "cg_peak_mib": 753.55, "child_rss_mib": 645.67, "gate_elapsed_s": 48.5, "loadavg": "19.12 19.83 17.27 20/1260 79", "n": 4, "parent_rss_mib": 239.93, "source_ref": "registry:reg-alpha-template-qlib-alpha158-beta20-d7be7432", "status": "rejected", "sys_cpu_busy_pct": 94.4},
-          {"admitted": false, "artifact_id": "template-demand-b9cb7bf9688ee0897cbd0c86", "cg_anon_mib": 722.69, "cg_file_mib": 8.16, "cg_peak_mib": 753.55, "child_rss_mib": 645.45, "gate_elapsed_s": 52.103, "loadavg": "17.06 19.24 17.23 13/1312 79", "n": 5, "parent_rss_mib": 239.93, "source_ref": "registry:reg-alpha-template-qlib-alpha158-beta30-47097257", "status": "rejected", "sys_cpu_busy_pct": 94.73},
-          {"admitted": false, "artifact_id": "template-demand-425709dcf8c8ee065ba4452f", "cg_anon_mib": 722.77, "cg_file_mib": 8.21, "cg_peak_mib": 753.55, "child_rss_mib": 645.53, "gate_elapsed_s": 46.608, "loadavg": "15.21 18.44 17.05 17/1075 79", "n": 6, "parent_rss_mib": 239.93, "source_ref": "registry:reg-alpha-template-qlib-alpha158-beta5-b9ad9634", "status": "rejected", "sys_cpu_busy_pct": 92.06},
-          {"admitted": false, "artifact_id": "template-demand-5ba364a19f19f34b94dcd3b6", "cg_anon_mib": 722.84, "cg_file_mib": 8.26, "cg_peak_mib": 753.55, "child_rss_mib": 645.8, "gate_elapsed_s": 49.359, "loadavg": "17.34 18.51 17.14 18/1184 79", "n": 7, "parent_rss_mib": 239.93, "source_ref": "registry:reg-alpha-template-qlib-alpha158-klen-81c73c2a", "status": "rejected", "sys_cpu_busy_pct": 97.44},
-          {"admitted": false, "artifact_id": "template-demand-b1b8029f882e10702bee60c6", "cg_anon_mib": 723.31, "cg_file_mib": 8.3, "cg_peak_mib": 753.55, "child_rss_mib": 646.08, "gate_elapsed_s": 52.739, "loadavg": "17.56 18.37 17.18 14/1410 79", "n": 8, "parent_rss_mib": 239.93, "source_ref": "registry:reg-alpha-template-qlib-alpha158-kmid-3d76c1fa", "status": "rejected", "sys_cpu_busy_pct": 98.42}
-        ],
-        "guards": [
-          {"cg_current_mib": 348.32, "child_rss_mib": 176.59, "guard_n": 1, "parent_rss_mib": 240.0, "sum_rss_mib": 416.59},
-          {"cg_current_mib": 717.55, "child_rss_mib": 620.95, "guard_n": 2, "parent_rss_mib": 239.93, "sum_rss_mib": 860.88},
-          {"cg_current_mib": 719.33, "child_rss_mib": 623.64, "guard_n": 3, "parent_rss_mib": 239.93, "sum_rss_mib": 863.57},
-          {"cg_current_mib": 724.28, "child_rss_mib": 628.6, "guard_n": 4, "parent_rss_mib": 239.93, "sum_rss_mib": 868.54},
-          {"cg_current_mib": 723.84, "child_rss_mib": 628.14, "guard_n": 5, "parent_rss_mib": 239.93, "sum_rss_mib": 868.07},
-          {"cg_current_mib": 725.01, "child_rss_mib": 629.07, "guard_n": 6, "parent_rss_mib": 239.93, "sum_rss_mib": 869.0},
-          {"cg_current_mib": 725.41, "child_rss_mib": 629.28, "guard_n": 7, "parent_rss_mib": 239.93, "sum_rss_mib": 869.21},
-          {"cg_current_mib": 725.64, "child_rss_mib": 629.39, "guard_n": 8, "parent_rss_mib": 239.93, "sum_rss_mib": 869.33}
-        ],
-        "owner_timings": {"load_settled_market_dataset_s": 5.587, "market_from_dataset_s": 0.658, "survivorship_flags": {"delisted_gaps": [], "includes_delisted": true, "includes_suspended": true, "suspended_gaps": []}, "survivorship_read": {"cgroup_memory_peak_bytes": 400891904, "elapsed_seconds": 0.4313259600021411, "slot_busy": false, "timeout_seconds": 90.0}, "template_registry_build_s": 0.099},
+        "loadavg_1m_range": "15.21..26.99",
+        "max_gate_seconds": 209.741,
+        "max_miss_attribution": "Cold eval #1 (alpha101:#23) wall 202.358s / probe 209.741s under shared-host CPU contention (loadavg 26.99 20.37 16.95, sys_cpu_busy_pct 95.34%); warm evals 2..8 and median remained well within 60s/150s targets. Approved paper limits and original criteria retained unchanged.",
+        "median_gate_seconds": 51.196,
+        "probe_exit": 1,
         "reason": "search_completed",
-        "refused_template_id": null,
+        "run": "patched_multi",
+        "sys_cpu_busy_pct_range": "90.25..98.42%",
         "templates_attempted": 8,
-        "trials_data": {"template:alpha101:reversal": 1, "template:alpha101:volume": 1, "template:qlib_alpha158:kbar": 2, "template:qlib_alpha158:momentum": 4}
+        "warm_eval_probe_seconds_range": "48.064..54.295",
+        "warm_eval_wall_seconds_range": "46.608..52.739"
       },
-      "patched_qlib_6_summary": {
-        "cg_anon_end_mib": 715.52,
-        "cg_peak_mib": 848.9,
-        "evaluations": [
-          {"admitted": false, "artifact_id": "template-demand-9c065cfab738a662a0253b96", "cg_anon_mib": 709.78, "cg_file_mib": 103.75, "cg_peak_mib": 823.87, "child_rss_mib": 630.28, "gate_elapsed_s": 121.813, "loadavg": "33.26 24.81 20.37 30/1436 53", "n": 1, "parent_rss_mib": 240.0, "source_ref": "registry:reg-alpha-template-qlib-alpha158-beta10-d70019d1", "status": "rejected", "sys_cpu_busy_pct": 99.72},
-          {"admitted": false, "artifact_id": "template-demand-0921d851c0fe350ee2c7ad15", "cg_anon_mib": 717.95, "cg_file_mib": 103.79, "cg_peak_mib": 845.04, "child_rss_mib": 635.86, "gate_elapsed_s": 51.267, "loadavg": "31.01 25.50 20.86 27/1218 53", "n": 2, "parent_rss_mib": 239.97, "source_ref": "registry:reg-alpha-template-qlib-alpha158-beta20-d7be7432", "status": "rejected", "sys_cpu_busy_pct": 99.76},
-          {"admitted": false, "artifact_id": "template-demand-29053f30702bd63ebde98d7b", "cg_anon_mib": 718.3, "cg_file_mib": 103.84, "cg_peak_mib": 848.9, "child_rss_mib": 636.22, "gate_elapsed_s": 51.929, "loadavg": "36.26 27.75 21.87 16/1333 53", "n": 3, "parent_rss_mib": 239.97, "source_ref": "registry:reg-alpha-template-qlib-alpha158-beta30-47097257", "status": "rejected", "sys_cpu_busy_pct": 99.89},
-          {"admitted": false, "artifact_id": "template-demand-563fe893f2c562adea39eab9", "cg_anon_mib": 718.4, "cg_file_mib": 103.89, "cg_peak_mib": 848.9, "child_rss_mib": 636.26, "gate_elapsed_s": 49.44, "loadavg": "34.92 28.76 22.53 27/1269 53", "n": 4, "parent_rss_mib": 239.97, "source_ref": "registry:reg-alpha-template-qlib-alpha158-beta5-b9ad9634", "status": "rejected", "sys_cpu_busy_pct": 99.59},
-          {"admitted": false, "artifact_id": "template-demand-fc2e9c59732d1b053dd8cc68", "cg_anon_mib": 718.96, "cg_file_mib": 103.94, "cg_peak_mib": 848.9, "child_rss_mib": 637.03, "gate_elapsed_s": 49.374, "loadavg": "33.97 29.33 23.07 39/1349 53", "n": 5, "parent_rss_mib": 239.97, "source_ref": "registry:reg-alpha-template-qlib-alpha158-klen-81c73c2a", "status": "rejected", "sys_cpu_busy_pct": 98.03},
-          {"admitted": false, "artifact_id": "template-demand-9daea9700decfd456d133564", "cg_anon_mib": 719.46, "cg_file_mib": 103.98, "cg_peak_mib": 848.9, "child_rss_mib": 637.32, "gate_elapsed_s": 49.215, "loadavg": "34.61 30.27 23.72 28/1394 53", "n": 6, "parent_rss_mib": 239.97, "source_ref": "registry:reg-alpha-template-qlib-alpha158-kmid-3d76c1fa", "status": "rejected", "sys_cpu_busy_pct": 99.81}
-        ],
-        "guards": [
-          {"cg_current_mib": 389.48, "child_rss_mib": 175.72, "guard_n": 1, "parent_rss_mib": 240.0, "sum_rss_mib": 415.72},
-          {"cg_current_mib": 809.32, "child_rss_mib": 615.73, "guard_n": 2, "parent_rss_mib": 240.0, "sum_rss_mib": 855.73},
-          {"cg_current_mib": 813.35, "child_rss_mib": 617.19, "guard_n": 3, "parent_rss_mib": 239.97, "sum_rss_mib": 857.16},
-          {"cg_current_mib": 813.1, "child_rss_mib": 616.95, "guard_n": 4, "parent_rss_mib": 239.97, "sum_rss_mib": 856.93},
-          {"cg_current_mib": 814.9, "child_rss_mib": 618.2, "guard_n": 5, "parent_rss_mib": 239.97, "sum_rss_mib": 858.17},
-          {"cg_current_mib": 816.72, "child_rss_mib": 620.37, "guard_n": 6, "parent_rss_mib": 239.97, "sum_rss_mib": 860.34}
-        ],
-        "owner_timings": {"load_settled_market_dataset_s": 7.254, "market_from_dataset_s": 1.327, "survivorship_flags": {"delisted_gaps": [], "includes_delisted": true, "includes_suspended": true, "suspended_gaps": []}, "survivorship_read": {"cgroup_memory_peak_bytes": 444727296, "elapsed_seconds": 1.0174340340017807, "slot_busy": false, "timeout_seconds": 90.0}, "template_registry_build_s": 0.101},
-        "reason": "search_completed",
-        "refused_template_id": null,
-        "templates_attempted": 6,
-        "trials_data": {"template:qlib_alpha158:kbar": 2, "template:qlib_alpha158:momentum": 4}
-      },
-      "timing_probe_baseline": {"exit": 0, "report": {"day": "2026-12-26", "errors": [], "gate_count": 4, "max_gate_seconds": 116.153, "median_gate_seconds": 58.1035, "runs": [{"evaluations": 4, "gate": [116.153, 56.227, 59.98, 50.969], "gate_to_done": 0.126, "reason": "search_completed", "run_id": "rrun-step5-baseline", "start_to_gate": 0.001}]}},
-      "timing_probe_patched_multi": {"exit": 1, "report": {"day": "2026-12-26", "errors": [{"max": 209.741, "max_over": 150.0}], "gate_count": 8, "max_gate_seconds": 209.741, "median_gate_seconds": 51.196, "runs": [{"evaluations": 8, "gate": [209.741, 51.518, 50.421, 49.892, 53.556, 48.064, 50.874, 54.295], "gate_to_done": 0.199, "reason": "search_completed", "run_id": "rrun-step5-patched_multi", "start_to_gate": 0.0}]}},
-      "timing_probe_patched_qlib_6": {"exit": 0, "report": {"day": "2026-12-26", "errors": [], "gate_count": 6, "max_gate_seconds": 131.671, "median_gate_seconds": 52.024, "runs": [{"evaluations": 6, "gate": [131.671, 52.911, 53.355, 50.979, 51.137, 50.783], "gate_to_done": 0.308, "reason": "search_completed", "run_id": "rrun-step5-patched_qlib_6", "start_to_gate": 0.001}]}},
-      "timing_and_load_summary": {
-        "targets": {
-          "median_gate_seconds_max": 60.0,
-          "max_gate_seconds_max": 150.0,
-          "paper_limits_and_criteria_retained": true
-        },
-        "passing_6_evaluation_run": {
-          "run": "patched_qlib_6",
-          "templates_attempted": 6,
-          "reason": "search_completed",
-          "probe_exit": 0,
-          "median_gate_seconds": 52.024,
-          "max_gate_seconds": 131.671,
-          "warm_eval_wall_seconds_range": "49.215..51.929",
-          "warm_eval_probe_seconds_range": "50.783..53.355",
-          "cg_peak_mib": 848.9,
-          "cg_limit_mib": 1536.0,
-          "loadavg_1m_range": "31.01..36.26",
-          "sys_cpu_busy_pct_range": "98.03..99.89%"
-        },
-        "loaded_8_evaluation_run": {
-          "run": "patched_multi",
-          "templates_attempted": 8,
-          "reason": "search_completed",
-          "probe_exit": 1,
-          "median_gate_seconds": 51.196,
-          "max_gate_seconds": 209.741,
-          "max_miss_attribution": "Cold eval #1 (alpha101:#23) wall 202.358s / probe 209.741s under shared-host CPU contention (loadavg 26.99 20.37 16.95, sys_cpu_busy_pct 95.34%); warm evals 2..8 and median remained well within 60s/150s targets. Approved paper limits and original criteria retained unchanged.",
-          "warm_eval_wall_seconds_range": "46.608..52.739",
-          "warm_eval_probe_seconds_range": "48.064..54.295",
-          "cg_peak_mib": 753.55,
-          "cg_limit_mib": 1536.0,
-          "loadavg_1m_range": "15.21..26.99",
-          "sys_cpu_busy_pct_range": "90.25..98.42%"
-        }
-      }
+      "passing_6_evaluation_run": {"cg_limit_mib": 1536.0, "cg_peak_mib": 848.9, "loadavg_1m_range": "31.01..36.26", "max_gate_seconds": 131.671, "median_gate_seconds": 52.024, "probe_exit": 0, "reason": "search_completed", "run": "patched_qlib_6", "sys_cpu_busy_pct_range": "98.03..99.89%", "templates_attempted": 6, "warm_eval_probe_seconds_range": "50.783..53.355", "warm_eval_wall_seconds_range": "49.215..51.929"},
+      "targets": {"max_gate_seconds_max": 150.0, "median_gate_seconds_max": 60.0, "paper_limits_and_criteria_retained": true}
     },
-    "store_provenance": {
-      "corporate_actions": "services/research/tests/fixtures/price_adjustment/recorded_tw_events.json (3 actions: 0050, 00631L, 6669) persisted via persist_verified_actions.",
-      "cpu_contention_note": "Shared dev host loadavg reached 13.9-36.3 during benchmark runs; cold eval #1 reached 202.4s (patched alpha101:#23) and 218.7s (origin/dev BETA10 in baseline_257) under 95-97% host CPU busy, while patched_qlib_6 passed probe_template_search_timing.py (exit 0, median 52.024s, max 131.671s) even at 98-99.9% CPU busy (loadavg 31.0-36.3), baseline Run A completed BETA10 in 108.8s (probe exit 0, median 58.1035s, max 116.153s), and all warm patched evals completed in 46.6-52.7s gate wall time (48.1-54.3s probe span).",
-      "documented_closed_weekdays": "Six documented TWSE/TPEx closed weekdays from deploy/collector/README.md:850 (2025-01-23, 2025-01-24, 2026-02-12, 2026-02-13, 2026-07-10, 2026-10-23) recorded as governed tw_market_status_capture no_data observations for both venues.",
-      "fixture_disclaimer": "Disposable replay store; never claimed as live hosted data or natural hosted acceptance.",
-      "holidays_and_suspensions": "Ingested from deploy/collector/tests/fixtures/tw_suspension_holidays/ (2024..2026) via real CollectorRunner + MarketDataStorageWriter.",
-      "natural_attestation": "attest_daily_bars_window returned includes_delisted=True, includes_suspended=True, delisted_gaps=[], suspended_gaps=[] (evidence_digest dd2d3152b2d20a47c9d769e850e680328c2517eefbbc5374d1332e681f672a1e). Zero faked market flags or monkeypatched attestation fields.",
-      "owner_timings_note": "market_from_dataset_s includes bar assembly, survivorship_read (reported separately), and _corporate_action_halts read.",
-      "per_day_capture_provenance": "Real _capture provenance for TWSE (MI_INDEX) on the 60 traded rows plus 1 TPEx (dailyQuotes) not_traded marker row (close=None) per day.",
-      "price_export": "twse_daily_2y_20241111_20261113/twse_daily_2y.json.gz (60 TWSE symbols x 487 sessions, 2024-11-11..2026-11-12)"
-    }
+    "timing_probe_patched_multi": {"exit": 1, "report": {"day": "2026-12-26", "errors": [{"max": 209.741, "max_over": 150.0}], "gate_count": 8, "max_gate_seconds": 209.741, "median_gate_seconds": 51.196, "runs": [{"evaluations": 8, "gate": [209.741, 51.518, 50.421, 49.892, 53.556, 48.064, 50.874, 54.295], "gate_to_done": 0.199, "reason": "search_completed", "run_id": "rrun-step5-patched_multi", "start_to_gate": 0.0}]}},
+    "timing_probe_patched_qlib_6": {"exit": 0, "report": {"day": "2026-12-26", "errors": [], "gate_count": 6, "max_gate_seconds": 131.671, "median_gate_seconds": 52.024, "runs": [{"evaluations": 6, "gate": [131.671, 52.911, 53.355, 50.979, 51.137, 50.783], "gate_to_done": 0.308, "reason": "search_completed", "run_id": "rrun-step5-patched_qlib_6", "start_to_gate": 0.001}]}}
   },
-  "residual_findings": [
-    {"register_class": "WP1.4 / deployment-vs-discovery schedule collision", "summary": "On 2026-12-25, Root deploy 51768161378 and daily storage measurement overlapped the 10:10-10:40Z Discovery search window (host idle CPU dropped to 1.4-8%), inflating gate timings (median 82.9685s, max 198.5s) and causing Registry read timeout on rrun-20261225-116 (186.898s). No schedule/workflow changes were made in this task per AC 2."}
-  ],
+  "branch_base_commit": "69e42a56e699f8a764cac33bd283de07c9f5077f",
+  "changes_summary": {
+    "explicit_exclusions": "Updated only line 2680 of services/research/tests/test_template_demand_search.py under the governed artifact_contract revision (2026-12-26T19:02:25Z), preserving PR #9374 tail tests (lines 2931-3076) verbatim. Did not modify docs/operations/storage-manifest.json, vectorbt_adapter.py, PR #9374 code/tests, Registry type-read files, or cron/workflow schedules.",
+    "production_changes": [
+      "Added _SharedReadOnlyMarket(dict): read-only dict subclass whose __copy__/__deepcopy__ return self (eliminating 7x simultaneous candidate_pool_market deep copies per evaluation without editing vectorbt_adapter.py and enabling O(1) identity reuse in candidate_pool._reuse_state) and whose mutators raise TypeError.",
+      "Reused existing revalidation_worker.release_free_memory() once after setup/survivorship preflight and before the evaluation loop (no duplicate _trim_free_memory helper), keeping between-trial release_free_memory() calls intact.",
+      "Deduplicated repeated event_time and available_time strings in market_from_dataset while still returning a plain mutable dict.",
+      "Wrapped market in _SharedReadOnlyMarket only inside gate_dataset (leaving dataset unchanged for exact compile_template artifact_id parity); dropped context after unpacking; compacted previous to (status, match_ids, registration) after the pending-registration retry loop; released capturing_gate.last_evaluation/evaluations/proofs and per-trial local refs after each evaluation."
+    ],
+    "scoped_files": ["services/research/template_demand_search.py", "services/research/tests/test_template_search_process.py", "services/research/tests/test_template_demand_search.py", "docs/deployment/evidence/TEMPLATE-SEARCH-RESOURCE-BOUNDS-FOLLOWUP-20261226/evidence.json"],
+    "wip_review_disposition": "DEC26_RESOURCE_WIP_REVIEW: (1) Removed duplicate _trim_free_memory helper and reused revalidation_worker.release_free_memory() for setup and between-trial cleanup; test_template_search_process.py asserts ['release', 'guard', 'release', 'guard']; authorized artifact_contract revision (2026-12-26T19:02:25Z) updated only services/research/tests/test_template_demand_search.py:2680 to ['release', 'guard'] * 4 while retaining before-each-evaluation guard and mid-loop refusal assertions and preserving PR #9374 tail tests verbatim on the rebased head. (2) Verified nested symbol/bar records unchanged before/after real screened and whole-boundary control evaluations."
+  },
+  "delivery_state": "ready_for_independent_review",
+  "evaluated_head_commit": "937ad229e81f58060d1d072a1181f4c406bc84c5",
+  "native_hosted_baseline_20261225": {
+    "boundary": "60 in-scope symbols, 517 sessions (2024-11-11..2026-12-24)",
+    "completed_candidate": {"artifact_id": "template-demand-95c590f023176d7ef51f3a72", "backtest_run_id": "vbt-real-4fb287cc1ef5", "family_trial_count": 1, "oos_drawdown": 0.432415, "oos_return": -0.202084, "oos_sharpe": -0.511869, "round_trips": 509, "status": "rejected", "template_id": "qlib_alpha158:BETA10"},
+    "dataset_id": "gmd-2026-12-24-9b584175100d00967cdc64ab829986cdc1445be9",
+    "demand_id": "rd-c5d1213ec240f1a19c65",
+    "disclaimer": "Persisted native hosted Dev readback (2026-12-26T19:52Z); strictly distinct from disposable-container replays below.",
+    "hosted_timing_probe": {"attribution": "Root deploy 51768161378 + daily storage measurement overlapped the 10:10-10:40Z discovery window (host idle CPU dropped to 1.4-8%, loadavg 43 on 12 cores at 10:30Z). Also rrun-20261225-116 timed out reading template registry (start_to_gate=186.898s), which has its own owner task. Prior isolated 2026-12-23 acceptance for #9164 stands.", "gate_count": 14, "max_gate_seconds": 198.5, "max_limit_seconds": 150.0, "median_gate_seconds": 82.9685, "median_limit_seconds": 60.0, "wp1_4_collision_note": "Recorded as residual finding under WP1.4; zero schedule or workflow edits made in this PR."},
+    "refused_next": {"guard_90pct_mib": 1382.4, "limit_bytes": 1610612736, "over_guard_mib": 29.5, "reason": "market_evaluation_over_memory:1010708480+469762048:1610612736", "resident_bytes": 1010708480, "rss_tsv_peaks": {"peak_cgroup_mib": 1445.8, "peak_cgroup_ts_utc": "10:06:28", "peak_service_mib": 257.1, "peak_service_ts_utc": "10:04:21", "peak_sum_mib": 1147.4, "peak_sum_ts_utc": "10:06:28"}, "template_id": "qlib_alpha158:BETA20", "warm_reserve_bytes": 469762048},
+    "run_id": "rrun-20261225-115",
+    "store_version": "working:bed18d9b3a25"
+  },
+  "owner": "Antigravity2",
+  "post_deploy_hosted_verification": {"policy": "No natural-event waiting gate (operator decision 2026-12-20).", "steps": ["Verify every expected steady service is running healthy at the deployed exact version (not /bff/version alone).", "Read-only Discovery & Research readback confirming prior rrun-20261225-115 failure record is retained intact and no extra trial registrations/writes occurred.", "Execute scripts/probe_template_search_timing.py on the next deterministic hosted search day (uncontended window) and confirm median <= 60s and max <= 150s with zero market_evaluation_over_memory refusal under the unchanged 1.5 GiB cap."]},
+  "replay_commits_note": "AC1 replay containers evaluated origin/dev@23404231c29063341d7aad8a5795fa4107bd16fb vs HEAD@1faab3d56a99edfb11a70b6737f764dc49735cb8; subsequent origin/dev sync touched only unrelated paths (template_demand_search.py unchanged).",
+  "residual_findings": [{"register_class": "WP1.4 / deployment-vs-discovery schedule collision", "summary": "On 2026-12-25, Root deploy 51768161378 and daily storage measurement overlapped the 10:10-10:40Z Discovery search window (host idle CPU dropped to 1.4-8%), inflating gate timings (median 82.9685s, max 198.5s) and causing Registry read timeout on rrun-20261225-116 (186.898s). No schedule/workflow changes were made in this task per AC 2."}],
   "reviewer": "Codex",
-  "root_cause_class": "RC2 / Discovery W3 \u2014 follow-through of #8969/#9164/#9229/#9258",
-  "runtime_budget": {
-    "manifest_sync_required": false,
-    "new_queues_or_caches": 0,
-    "new_schedulers_or_recurring_jobs": 0,
-    "new_writers": 0,
-    "notes": "Zero new writer, queue, cache, scheduler, recurring job, or unrelated configuration added. Existing per-demand/run receipt persistence, size, growth per day, caps, and cleanup are unchanged."
-  },
+  "root_cause_class": "RC2 / Discovery W3 — follow-through of #8969/#9164/#9229/#9258",
+  "runtime_budget": {"manifest_sync_required": false, "new_queues_or_caches": 0, "new_schedulers_or_recurring_jobs": 0, "new_writers": 0, "notes": "Zero new writer, queue, cache, scheduler, recurring job, or unrelated configuration added. Existing per-demand/run receipt persistence, size, growth per day, caps, and cleanup are unchanged."},
   "target_repo": "pantheon",
   "task_id": "TEMPLATE-SEARCH-RESOURCE-BOUNDS-FOLLOWUP-20261226",
-  "validation": [
-    {"command": ".venv-pantheon/bin/python3 -m pytest -q services/research/tests/test_template_search_process.py", "exit": 0, "summary": "14 passed, 149 warnings in 69.73s on rebased origin/dev fa8b631b7d23b920c9625b9120f10a1486fe9096"},
-    {"command": ".venv-pantheon/bin/python3 -m pytest -q services/research/tests/test_template_demand_search.py", "exit": 0, "summary": "126 passed, 809 warnings in 495.83s on rebased origin/dev fa8b631b7d23b920c9625b9120f10a1486fe9096 (includes updated line 2680 test_memory_guard_is_read_before_each_evaluation_and_stops_a_later_one asserting ['release', 'guard'] * 4 plus all 5 PR #9374 tail tests verbatim)"},
-    {"command": ".venv-pantheon/bin/python3 -m pytest -q services/research/tests/test_template_match_receipts.py services/research/tests/test_template_pass_governance_wiring.py services/research/tests/test_template_search_same_day_reuse.py scripts/test_probe_template_search_timing.py", "exit": 0, "summary": "63 passed, 413 warnings in 82.79s on rebased origin/dev fa8b631b7d23b920c9625b9120f10a1486fe9096"},
-    {"command": "disposable-container 1.5 GiB replays (rc3-ac1-repro:local, --cpus=2 --memory=1536m --memory-swap=1536m)", "exit": 0, "summary": "patched_qlib_6: 6/6 search_completed cg_peak=848.9MiB probe exit 0 (med 52.024s max 131.671s, loadavg 31.01..36.26); patched_multi: 8/8 search_completed cg_peak=753.55MiB probe exit 1 (med 51.196s, cold eval #1 max 209.741s under 95.34% CPU busy); patched_insufficient: hard-stopped on eval #2 (983035904+469762048:1610612736); screened+control immutability: 0/60 symbols mutated across 29213 bars (cg_peak=557.52MiB)"}
-  ]
+  "unchanged_bounds_and_contracts": {"DEFAULT_MEMORY_LIMIT_BYTES": 1073741824, "EVALUATION_MEMORY_INCREMENT_BYTES": 469762048, "MAX_EVALUATION_SYMBOL_DAYS": 31200, "RUN_BUDGET": 10, "RUN_TIME_BUDGET_SECONDS": 600.0, "SEARCH_COLD_BYTES": 671088640, "as_of_data_boundaries": "unchanged", "cgroup_memory_limit_bytes": 1610612736, "child_timeout_seconds": 1200, "guard_fraction": "90% ((rss + increment) * 10 > mem_limit * 9)", "per_family_accounting": "unchanged", "rejection_criteria": "unchanged"},
+  "validation": {
+    "ac1_replays": {
+      "ab_240mib_unpinned": "run_base_240_v3 refused BETA30 after 2 trials (981671936+469762048:1610612736) vs run_patch_240_v3 search_completed 4/4 (BETA10 & BETA20 reuse_key and numeric metrics match)",
+      "patch_insufficient_310mib": "refused BETA20 after 1 trial (990490624+469762048:1610612736)",
+      "refusal_ab_278mib_pinned_hostname": "base_refusal (origin/dev@23404231c2) refused BETA20 after 1 trial (997527552+469762048:1610612736) vs patch_refusal (HEAD@1faab3d56a) search_completed 4/4 (exact BETA10 artifact_id template-demand-6e5b5e0c6375d83f0529cc7b and stable_sha256 f7ff9e1d2eb115685302c7a2124d064f1d57f1ce89fd6f44b016a34664ef7d6c match, stable_diffs={})"
+    },
+    "ac2_timing_probes": {"loaded_8_eval": "median 51.196s, max 209.741s (cold eval #1 under host CPU contention, tracked under WP1.4)", "passing_6_eval": "median 52.024s, max 131.671s, exit 0"},
+    "pytest_sibling_and_probe": ".venv-pantheon/bin/python3 -m pytest -q services/research/tests/test_template_match_receipts.py services/research/tests/test_template_pass_governance_wiring.py services/research/tests/test_template_search_same_day_reuse.py scripts/test_probe_template_search_timing.py -> 63 passed, 413 warnings in 85.05s",
+    "pytest_template_demand_search": ".venv-pantheon/bin/python3 -m pytest -q services/research/tests/test_template_demand_search.py -> 126 passed, 809 warnings in 585.82s",
+    "pytest_template_search_process": ".venv-pantheon/bin/python3 -m pytest -q services/research/tests/test_template_search_process.py -> 15 passed, 173 warnings in 72.31s (includes test_real_gate_numeric_receipt_parity_between_plain_and_readonly_market)",
+    "pytest_total_passed": 204
+  }
 }
