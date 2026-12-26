@@ -563,15 +563,15 @@ def runtime_binding_matches_tenant(
     is explicitly allowed.
     """
     clean_tenant = str(tenant_id or "").strip()
-    allowed = [str(t).strip() for t in (allowed_tenants or ()) if str(t).strip()]
-    if not clean_tenant and not allowed:
+    if not clean_tenant and allowed_tenants is None:
         return True
     rec_tenant = runtime_binding_tenant_id(record)
     if clean_tenant:
         return bool(rec_tenant) and rec_tenant == clean_tenant
+    allowed = [str(t).strip() for t in (allowed_tenants or ()) if str(t).strip()]
     if "*" in allowed:
         return True
-    return bool(rec_tenant) and rec_tenant in allowed
+    return bool(allowed) and bool(rec_tenant) and rec_tenant in allowed
 
 
 class RuntimeBindingConflictError(RuntimeError):
@@ -801,7 +801,7 @@ class RuntimePort:
         items = [self._normalize_runtime_binding(r) for r in raw if self._runtime_id(r)]
         effective_tenant = (
             str(tenant_id or "").strip()
-            or (None if allowed_tenants else str(selected_tenant.get() or "").strip() or None)
+            or (None if allowed_tenants is not None else str(selected_tenant.get() or "").strip() or None)
         )
         return select_current_runtime_binding(
             items,

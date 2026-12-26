@@ -404,7 +404,7 @@ class ReadSurfacePorts:
         clean_id = str(runtime_id or "").strip()
         effective_tenant = (
             str(tenant_id or "").strip()
-            or (None if allowed_tenants else str(selected_tenant.get() or "").strip() or None)
+            or (None if allowed_tenants is not None else str(selected_tenant.get() or "").strip() or None)
         )
         if "get_runtime_binding_by_runtime_id" in self.__dict__ and "list_runtime_bindings" not in self.__dict__:
             try:
@@ -1604,7 +1604,7 @@ class ReadSurfacePorts:
                     )
                 elif resolution.status == "not_found" and (
                     str(tenant_id or "").strip()
-                    or allowed_tenants
+                    or allowed_tenants is not None
                     or str(selected_tenant.get() or "").strip()
                 ):
                     return None

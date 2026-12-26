@@ -1306,3 +1306,548 @@ def test_direct_get_paper_live_drift_report_never_returns_retired_on_non_found_r
     assert explicit_report is not None
     assert explicit_report["binding_id"] == "rb-retired-v1"
     assert explicit_report["plan_id"] == "plan-retired-v1"
+
+
+def _tenant_matrix_records() -> list[dict[str, Any]]:
+    return (
+        _make_history_records(runtime_id="rt-shared", retired_count=4, tenant_id="tenant-a")
+        + [
+            {
+                "binding_id": "rb-only-a",
+                "runtime_binding_id": "rb-only-a",
+                "runtime_id": "rt-only-a",
+                "status": "active",
+                "deployment_mode": "paper",
+                "metadata": {"tenant_id": "tenant-a"},
+            },
+            {
+                "binding_id": "rb-a-retired",
+                "runtime_binding_id": "rb-a-retired",
+                "runtime_id": "rt-a-retired",
+                "status": "retired",
+                "retired_at": "2026-12-01T00:00:00Z",
+                "deployment_mode": "paper",
+                "metadata": {"tenant_id": "tenant-a"},
+            },
+            {
+                "binding_id": "rb-b-retired-cross",
+                "runtime_binding_id": "rb-b-retired-cross",
+                "runtime_id": "rt-a-retired",
+                "status": "active",
+                "deployment_mode": "paper",
+                "metadata": {"tenant_id": "tenant-b"},
+            },
+            {
+                "binding_id": "rb-b-active",
+                "runtime_binding_id": "rb-b-active",
+                "runtime_id": "rt-shared",
+                "status": "active",
+                "deployment_mode": "paper",
+                "metadata": {"tenant_id": "tenant-b"},
+            },
+            {
+                "binding_id": "rb-b-only",
+                "runtime_binding_id": "rb-b-only",
+                "runtime_id": "rt-b-only",
+                "status": "active",
+                "deployment_mode": "paper",
+                "metadata": {"tenant_id": "tenant-b"},
+            },
+            {
+                "binding_id": "rb-c-active",
+                "runtime_binding_id": "rb-c-active",
+                "runtime_id": "rt-shared",
+                "status": "active",
+                "deployment_mode": "paper",
+                "metadata": {"tenant_id": "tenant-c"},
+            },
+            {
+                "binding_id": "rb-c-only",
+                "runtime_binding_id": "rb-c-only",
+                "runtime_id": "rt-c-only",
+                "status": "active",
+                "deployment_mode": "paper",
+                "metadata": {"tenant_id": "tenant-c"},
+            },
+        ]
+    )
+
+
+def _binding_tagged_drift_reader(
+    calls: list[tuple[str | None, str | None]],
+) -> Callable[[str | None, str | None], dict[str, Any] | None]:
+    def _reader(binding_id: str | None, runtime_id: str | None) -> dict[str, Any] | None:
+        calls.append((binding_id, runtime_id))
+        return {
+            "runtime_id": runtime_id,
+            "binding_id": binding_id,
+            "plan_id": f"plan-for-{binding_id}",
+            "artifact_id": f"artifact-for-{binding_id}",
+            "artifact_version": "1.0.0",
+            "threshold_evaluation": {"overall_status": "ok", "summary": "ok", "breached_metric_ids": []},
+            "drift_groups": [],
+            "evidence_refs": [],
+            "recommended_actions": [],
+        }
+
+    return _reader
+
+
+_ALL_SEVEN_READ_PATHS = (
+    "/api/v1/runtime-bindings",
+    "/bff/runtimes",
+    "/api/v1/runtime-bindings/rb-retired-v1",
+    "/bff/runtimes/rb-retired-v1",
+    "/api/v1/runtimes/rt-shared/status",
+    "/bff/runtimes/rt-shared",
+    "/api/v1/operator/paper-live-drift/rt-shared",
+)
+
+_TENANT_A_BINDING_IDS = {
+    "rb-retired-v1",
+    "rb-retired-v2",
+    "rb-retired-v3",
+    "rb-retired-v4",
+    "rb-current-v5",
+    "rb-only-a",
+    "rb-a-retired",
+}
+_TENANT_B_BINDING_IDS = {"rb-b-retired-cross", "rb-b-active", "rb-b-only"}
+_TENANT_C_BINDING_IDS = {"rb-c-active", "rb-c-only"}
+
+
+def _clear_default_tenant_env(monkeypatch: pytest.MonkeyPatch) -> None:
+    for env_key in ("PANTHEON_BFF_TENANT_ID", "PANTHEON_BFF_DEFAULT_TENANT_ID", "PANTHEON_TENANT_ID"):
+        monkeypatch.delenv(env_key, raising=False)
+
+
+def _assert_forbidden_tenant_scope(
+    client: TestClient,
+    paths: tuple[str, ...],
+    headers: dict[str, str],
+    provider_calls: list[int],
+    drift_calls: list[tuple[str | None, str | None]],
+) -> None:
+    before_provider = len(provider_calls)
+    before_drift = len(drift_calls)
+    for path in paths:
+        resp = client.get(path, headers=headers)
+        assert resp.status_code == 403, f"{path} {headers}: {resp.text}"
+        err = resp.json()["error"]
+        assert err["code"] == "FORBIDDEN"
+        assert err["details"]["precondition_failed"] == "tenant_scope"
+    assert len(provider_calls) == before_provider
+    assert len(drift_calls) == before_drift
+
+
+@pytest.mark.parametrize("token_kind", ["structured", "jwt"])
+@pytest.mark.parametrize("x_tenant", [None, "tenant-a", "*"])
+def test_strict_identity_without_tenant_claims_denies_before_source_access(
+    monkeypatch: pytest.MonkeyPatch,
+    token_kind: str,
+    x_tenant: str | None,
+) -> None:
+    from services.control_plane.bff.models import OperatorIdentity
+
+    _clear_default_tenant_env(monkeypatch)
+    monkeypatch.setenv("PANTHEON_BFF_AUTH_STUB", "true")
+    monkeypatch.setenv("PANTHEON_BFF_AUTH_MODE", "permissive")
+    identity = OperatorIdentity(
+        operator_id="viewer-empty",
+        roles=["viewer"],
+        claims={"sub": "viewer-empty", "roles": ["viewer"]},
+        token_kind=token_kind,
+    )
+    policy = auth_policy.bff_me_tenant_payload(identity)
+    assert policy["scope"] == "none" and policy["allowed_ids"] == []
+
+    provider_calls: list[int] = []
+    drift_calls: list[tuple[str | None, str | None]] = []
+    records = _tenant_matrix_records()
+
+    def _provider() -> list[dict[str, Any]]:
+        provider_calls.append(1)
+        return records
+
+    headers = {"Authorization": "Bearer strict-viewer"}
+    if x_tenant is not None:
+        headers["X-Tenant-Id"] = x_tenant
+
+    paths = _ALL_SEVEN_READ_PATHS + ("/api/v1/runtimes/rt-only-a/status", "/bff/runtimes/rt-only-a")
+    with _real_port_runtime_bff(
+        _provider,
+        drift_reader=_binding_tagged_drift_reader(drift_calls),
+        extract_identity=lambda _a: identity,
+    ) as (client, _ports):
+        _assert_forbidden_tenant_scope(client, paths, headers, provider_calls, drift_calls)
+
+    # Even when the backing provider is unconfigured or raises, strict tenantless gets 403, not 503.
+    def _boom() -> list[dict[str, Any]]:
+        provider_calls.append(1)
+        raise RuntimeError("down")
+
+    for bad_provider in (None, _boom):
+        with _real_port_runtime_bff(
+            bad_provider,
+            drift_reader=_binding_tagged_drift_reader(drift_calls),
+            extract_identity=lambda _a: identity,
+        ) as (client, _ports):
+            _assert_forbidden_tenant_scope(client, _ALL_SEVEN_READ_PATHS, headers, provider_calls, drift_calls)
+
+
+@pytest.mark.parametrize(
+    "claims",
+    [
+        {"sub": "v", "roles": ["viewer"], "tenant_id": "tenant-a"},
+        {"sub": "v", "roles": ["viewer"], "org_id": "tenant-a"},
+        {"sub": "v", "roles": ["viewer"], "organization": {"id": "tenant-a"}},
+        {"sub": "v", "roles": ["viewer"], "organization_id": "tenant-a"},
+        {"sub": "v", "roles": ["viewer"], "tenant": {"id": "tenant-a"}},
+        {"sub": "v", "roles": ["viewer"], "allowed_tenants": ["tenant-a"]},
+        {"sub": "v", "roles": ["viewer"], "allowed_tenants": "tenant-a"},
+    ],
+)
+def test_headerless_single_tenant_strict_viewer_matrix(
+    monkeypatch: pytest.MonkeyPatch,
+    claims: dict[str, Any],
+) -> None:
+    from services.control_plane.bff.models import OperatorIdentity
+
+    _clear_default_tenant_env(monkeypatch)
+    monkeypatch.setenv("PANTHEON_BFF_AUTH_STUB", "true")
+    monkeypatch.setenv("PANTHEON_BFF_AUTH_MODE", "permissive")
+    identity = OperatorIdentity(operator_id="v", roles=["viewer"], claims=claims, token_kind="structured")
+    assert auth_policy.bff_me_tenant_payload(identity)["id"] == "tenant-a"
+
+    provider_calls: list[int] = []
+    drift_calls: list[tuple[str | None, str | None]] = []
+    records = _tenant_matrix_records()
+
+    def _provider() -> list[dict[str, Any]]:
+        provider_calls.append(1)
+        return records
+
+    hdr = {"Authorization": "Bearer structured-viewer"}
+    with _real_port_runtime_bff(
+        _provider,
+        drift_reader=_binding_tagged_drift_reader(drift_calls),
+        extract_identity=lambda _a: identity,
+    ) as (client, _ports):
+        rt01 = client.get("/api/v1/runtime-bindings", headers=hdr)
+        bff_list = client.get("/bff/runtimes", headers=hdr)
+        assert rt01.status_code == 200 and {r["binding_id"] for r in rt01.json()["data"]} == _TENANT_A_BINDING_IDS
+        assert bff_list.status_code == 200 and {r["binding_id"] for r in bff_list.json()["items"]} == _TENANT_A_BINDING_IDS
+
+        rt03 = client.get("/api/v1/runtimes/rt-shared/status", headers=hdr)
+        detail = client.get("/bff/runtimes/rt-shared", headers=hdr)
+        drift = client.get("/api/v1/operator/paper-live-drift/rt-shared", headers=hdr)
+        assert rt03.status_code == 200 and rt03.json()["data"]["binding_id"] == "rb-current-v5"
+        assert detail.status_code == 200 and detail.json()["data"]["binding_id"] == "rb-current-v5"
+        assert drift.status_code == 200 and drift.json()["plan_ref"]["plan_id"] == "plan-for-rb-current-v5"
+        assert drift_calls == [("rb-current-v5", "rt-shared")]
+
+        assert client.get("/api/v1/runtime-bindings/rb-retired-v1", headers=hdr).status_code == 200
+        assert client.get("/bff/runtimes/rb-retired-v1", headers=hdr).status_code == 200
+        assert client.get("/api/v1/runtime-bindings/rb-b-active", headers=hdr).status_code == 404
+        assert client.get("/bff/runtimes/rb-b-active", headers=hdr).status_code == 404
+
+        for bad_tenant in ("tenant-b", "*"):
+            _assert_forbidden_tenant_scope(
+                client,
+                _ALL_SEVEN_READ_PATHS,
+                {**hdr, "X-Tenant-Id": bad_tenant},
+                provider_calls,
+                drift_calls,
+            )
+
+
+@pytest.mark.parametrize(
+    "claims",
+    [
+        {"sub": "v", "roles": ["viewer"], "tenant_id": "tenant-a", "allowed_tenants": ["tenant-a", "tenant-b"]},
+        {"sub": "v", "roles": ["viewer"], "org_id": "tenant-a", "allowed_tenants": ["tenant-b"]},
+        {"sub": "v", "roles": ["viewer"], "tenant_id": "tenant-a", "allowed_tenants": "tenant-a tenant-b"},
+    ],
+)
+def test_headerless_multi_tenant_with_primary_scopes_only_primary_and_allows_switch(
+    monkeypatch: pytest.MonkeyPatch,
+    claims: dict[str, Any],
+) -> None:
+    from services.control_plane.bff.models import OperatorIdentity
+
+    _clear_default_tenant_env(monkeypatch)
+    monkeypatch.setenv("PANTHEON_BFF_AUTH_STUB", "true")
+    monkeypatch.setenv("PANTHEON_BFF_AUTH_MODE", "permissive")
+    identity = OperatorIdentity(operator_id="v", roles=["viewer"], claims=claims, token_kind="structured")
+    policy = auth_policy.bff_me_tenant_payload(identity)
+    assert policy["id"] == "tenant-a" and policy["scope"] == "tenant"
+
+    provider_calls: list[int] = []
+    drift_calls: list[tuple[str | None, str | None]] = []
+    records = _tenant_matrix_records()
+
+    def _provider() -> list[dict[str, Any]]:
+        provider_calls.append(1)
+        return records
+
+    hdr = {"Authorization": "Bearer structured-viewer"}
+    hdr_b = {**hdr, "X-Tenant-Id": "tenant-b"}
+    with _real_port_runtime_bff(
+        _provider,
+        drift_reader=_binding_tagged_drift_reader(drift_calls),
+        extract_identity=lambda _a: identity,
+    ) as (client, _ports):
+        # Headerless -> primary tenant-a only (no false 409 on rt-shared).
+        assert {r["binding_id"] for r in client.get("/api/v1/runtime-bindings", headers=hdr).json()["data"]} == _TENANT_A_BINDING_IDS
+        assert {r["binding_id"] for r in client.get("/bff/runtimes", headers=hdr).json()["items"]} == _TENANT_A_BINDING_IDS
+        rt03 = client.get("/api/v1/runtimes/rt-shared/status", headers=hdr)
+        detail = client.get("/bff/runtimes/rt-shared", headers=hdr)
+        drift = client.get("/api/v1/operator/paper-live-drift/rt-shared", headers=hdr)
+        assert rt03.status_code == 200 and rt03.json()["data"]["binding_id"] == "rb-current-v5"
+        assert detail.status_code == 200 and detail.json()["data"]["binding_id"] == "rb-current-v5"
+        assert drift.status_code == 200 and drift.json()["plan_ref"]["plan_id"] == "plan-for-rb-current-v5"
+        assert client.get("/api/v1/runtime-bindings/rb-retired-v1", headers=hdr).status_code == 200
+        assert client.get("/bff/runtimes/rb-retired-v1", headers=hdr).status_code == 200
+        assert client.get("/api/v1/runtime-bindings/rb-b-active", headers=hdr).status_code == 404
+        assert client.get("/bff/runtimes/rb-b-active", headers=hdr).status_code == 404
+        # Tenant-a retired only on rt-a-retired -> 404 without calling drift reader.
+        drift_before = len(drift_calls)
+        retired_drift = client.get("/api/v1/operator/paper-live-drift/rt-a-retired", headers=hdr)
+        assert retired_drift.status_code == 404
+        assert retired_drift.json()["error"]["details"]["precondition_failed"] == "no_current_runtime_binding"
+        assert len(drift_calls) == drift_before
+
+        # Explicit switch to allowed tenant-b.
+        assert {r["binding_id"] for r in client.get("/api/v1/runtime-bindings", headers=hdr_b).json()["data"]} == _TENANT_B_BINDING_IDS
+        assert {r["binding_id"] for r in client.get("/bff/runtimes", headers=hdr_b).json()["items"]} == _TENANT_B_BINDING_IDS
+        assert client.get("/api/v1/runtimes/rt-shared/status", headers=hdr_b).json()["data"]["binding_id"] == "rb-b-active"
+        assert client.get("/bff/runtimes/rt-shared", headers=hdr_b).json()["data"]["binding_id"] == "rb-b-active"
+        drift_b = client.get("/api/v1/operator/paper-live-drift/rt-shared", headers=hdr_b)
+        assert drift_b.status_code == 200 and drift_b.json()["plan_ref"]["plan_id"] == "plan-for-rb-b-active"
+        assert client.get("/api/v1/runtime-bindings/rb-b-active", headers=hdr_b).status_code == 200
+        assert client.get("/bff/runtimes/rb-b-active", headers=hdr_b).status_code == 200
+        assert client.get("/api/v1/runtime-bindings/rb-retired-v1", headers=hdr_b).status_code == 404
+        assert client.get("/bff/runtimes/rb-retired-v1", headers=hdr_b).status_code == 404
+
+        for bad_tenant in ("tenant-c", "*"):
+            _assert_forbidden_tenant_scope(
+                client,
+                _ALL_SEVEN_READ_PATHS,
+                {**hdr, "X-Tenant-Id": bad_tenant},
+                provider_calls,
+                drift_calls,
+            )
+
+
+@pytest.mark.parametrize(
+    "claims",
+    [
+        {"sub": "v", "roles": ["viewer"], "allowed_tenants": ["tenant-a", "tenant-b"]},
+        {"sub": "v", "roles": ["viewer"], "allowed_tenants": "tenant-a tenant-b"},
+    ],
+)
+def test_headerless_multi_tenant_without_primary_bounds_allowed_set(
+    monkeypatch: pytest.MonkeyPatch,
+    claims: dict[str, Any],
+) -> None:
+    from services.control_plane.bff.models import OperatorIdentity
+
+    _clear_default_tenant_env(monkeypatch)
+    monkeypatch.setenv("PANTHEON_BFF_AUTH_STUB", "true")
+    monkeypatch.setenv("PANTHEON_BFF_AUTH_MODE", "permissive")
+    identity = OperatorIdentity(operator_id="v", roles=["viewer"], claims=claims, token_kind="structured")
+    policy = auth_policy.bff_me_tenant_payload(identity)
+    assert policy["id"] is None and set(policy["allowed_ids"]) == {"tenant-a", "tenant-b"}
+
+    provider_calls: list[int] = []
+    drift_calls: list[tuple[str | None, str | None]] = []
+    records = _tenant_matrix_records()
+
+    def _provider() -> list[dict[str, Any]]:
+        provider_calls.append(1)
+        return records
+
+    hdr = {"Authorization": "Bearer structured-viewer"}
+    hdr_a = {**hdr, "X-Tenant-Id": "tenant-a"}
+    allowed_ab = _TENANT_A_BINDING_IDS | _TENANT_B_BINDING_IDS
+    with _real_port_runtime_bff(
+        _provider,
+        drift_reader=_binding_tagged_drift_reader(drift_calls),
+        extract_identity=lambda _a: identity,
+    ) as (client, _ports):
+        assert {r["binding_id"] for r in client.get("/api/v1/runtime-bindings", headers=hdr).json()["data"]} == allowed_ab
+        assert {r["binding_id"] for r in client.get("/bff/runtimes", headers=hdr).json()["items"]} == allowed_ab
+        assert client.get("/api/v1/runtime-bindings/rb-retired-v1", headers=hdr).status_code == 200
+        assert client.get("/bff/runtimes/rb-b-active", headers=hdr).status_code == 200
+        assert client.get("/api/v1/runtime-bindings/rb-c-active", headers=hdr).status_code == 404
+        assert client.get("/bff/runtimes/rb-c-active", headers=hdr).status_code == 404
+
+        for path in (
+            "/api/v1/runtimes/rt-shared/status",
+            "/bff/runtimes/rt-shared",
+            "/api/v1/operator/paper-live-drift/rt-shared",
+        ):
+            conflict = client.get(path, headers=hdr)
+            assert conflict.status_code == 409, conflict.text
+            assert conflict.json()["error"]["details"]["precondition_failed"] == "multiple_current_runtime_bindings"
+        assert drift_calls == []
+
+        assert client.get("/api/v1/runtimes/rt-only-a/status", headers=hdr).json()["data"]["binding_id"] == "rb-only-a"
+        assert client.get("/api/v1/operator/paper-live-drift/rt-c-only", headers=hdr).status_code == 404
+        assert drift_calls == []
+
+        # Explicit switch to tenant-a resolves rt-shared cleanly.
+        assert client.get("/api/v1/runtimes/rt-shared/status", headers=hdr_a).json()["data"]["binding_id"] == "rb-current-v5"
+        assert client.get("/bff/runtimes/rt-shared", headers=hdr_a).json()["data"]["binding_id"] == "rb-current-v5"
+        assert client.get("/api/v1/operator/paper-live-drift/rt-shared", headers=hdr_a).json()["plan_ref"]["plan_id"] == "plan-for-rb-current-v5"
+
+        for bad_tenant in ("tenant-c", "*"):
+            _assert_forbidden_tenant_scope(
+                client,
+                _ALL_SEVEN_READ_PATHS,
+                {**hdr, "X-Tenant-Id": bad_tenant},
+                provider_calls,
+                drift_calls,
+            )
+
+
+def test_wildcard_strict_viewer_and_permissive_stub_contracts(monkeypatch: pytest.MonkeyPatch) -> None:
+    from services.control_plane.bff.models import OperatorIdentity
+
+    _clear_default_tenant_env(monkeypatch)
+    monkeypatch.setenv("PANTHEON_BFF_AUTH_STUB", "true")
+    monkeypatch.setenv("PANTHEON_BFF_AUTH_MODE", "permissive")
+    records = _tenant_matrix_records()
+    all_ids = _TENANT_A_BINDING_IDS | _TENANT_B_BINDING_IDS | _TENANT_C_BINDING_IDS
+    drift_calls: list[tuple[str | None, str | None]] = []
+
+    # 1. Wildcard without primary tenant.
+    wild_no_primary = OperatorIdentity(
+        operator_id="w1", roles=["viewer"], claims={"sub": "w1", "roles": ["viewer"], "allowed_tenants": ["*"]}, token_kind="structured"
+    )
+    assert auth_policy.bff_me_tenant_payload(wild_no_primary)["id"] is None
+    assert auth_policy.bff_me_tenant_payload(wild_no_primary)["scope"] == "global"
+    hdr = {"Authorization": "Bearer structured-wild"}
+    with _real_port_runtime_bff(
+        lambda: records,
+        drift_reader=_binding_tagged_drift_reader(drift_calls),
+        extract_identity=lambda _a: wild_no_primary,
+    ) as (client, _ports):
+        assert {r["binding_id"] for r in client.get("/api/v1/runtime-bindings", headers=hdr).json()["data"]} == all_ids
+        assert client.get("/api/v1/runtimes/rt-shared/status", headers=hdr).status_code == 409
+        assert client.get("/api/v1/runtimes/rt-only-a/status", headers=hdr).json()["data"]["binding_id"] == "rb-only-a"
+        assert client.get("/api/v1/runtimes/rt-shared/status", headers={**hdr, "X-Tenant-Id": "tenant-a"}).json()["data"]["binding_id"] == "rb-current-v5"
+        assert {r["binding_id"] for r in client.get("/api/v1/runtime-bindings", headers={**hdr, "X-Tenant-Id": "*"}).json()["data"]} == all_ids
+        assert client.get("/api/v1/runtimes/rt-only-a/status", headers={**hdr, "X-Tenant-Id": "*"}).json()["data"]["binding_id"] == "rb-only-a"
+
+    # 2. Wildcard with primary tenant-a.
+    wild_primary = OperatorIdentity(
+        operator_id="w2",
+        roles=["viewer"],
+        claims={"sub": "w2", "roles": ["viewer"], "tenant_id": "tenant-a", "allowed_tenants": ["*"]},
+        token_kind="structured",
+    )
+    assert auth_policy.bff_me_tenant_payload(wild_primary)["id"] == "tenant-a"
+    with _real_port_runtime_bff(
+        lambda: records,
+        drift_reader=_binding_tagged_drift_reader(drift_calls),
+        extract_identity=lambda _a: wild_primary,
+    ) as (client, _ports):
+        assert {r["binding_id"] for r in client.get("/api/v1/runtime-bindings", headers=hdr).json()["data"]} == _TENANT_A_BINDING_IDS
+        assert client.get("/api/v1/runtimes/rt-shared/status", headers=hdr).json()["data"]["binding_id"] == "rb-current-v5"
+        assert client.get("/api/v1/runtimes/rt-shared/status", headers={**hdr, "X-Tenant-Id": "tenant-b"}).json()["data"]["binding_id"] == "rb-b-active"
+        assert client.get("/api/v1/runtimes/rt-only-a/status", headers={**hdr, "X-Tenant-Id": "*"}).json()["data"]["binding_id"] == "rb-only-a"
+
+    # 3. Authorized strict viewer still receives 503 when source is unconfigured or raising.
+    def _boom() -> list[dict[str, Any]]:
+        raise RuntimeError("runtime-manager down")
+
+    for bad_provider in (None, _boom):
+        with _real_port_runtime_bff(
+            bad_provider,
+            drift_reader=_binding_tagged_drift_reader(drift_calls),
+            extract_identity=lambda _a: wild_primary,
+        ) as (client, _ports):
+            for path in (
+                "/api/v1/runtimes/rt-shared/status",
+                "/bff/runtimes/rt-shared",
+                "/api/v1/runtime-bindings/rb-retired-v1",
+                "/api/v1/operator/paper-live-drift/rt-shared",
+            ):
+                resp = client.get(path, headers=hdr)
+                assert resp.status_code == 503, f"{path}: {resp.text}"
+                assert resp.json()["error"]["code"] == "DEPENDENCY_UNAVAILABLE"
+
+    # 4. Permissive multi-tenant and wildcard stub tokens preserve legacy contracts.
+    stub_multi = {"Authorization": "Bearer op-a:operator:tenant-a,tenant-b"}
+    stub_wild = {"Authorization": "Bearer op-a:operator:*"}
+    with _real_port_runtime_bff(
+        lambda: records,
+        drift_reader=_binding_tagged_drift_reader(drift_calls),
+    ) as (client, _ports):
+        assert {r["binding_id"] for r in client.get("/api/v1/runtime-bindings", headers=stub_multi).json()["data"]} == (
+            _TENANT_A_BINDING_IDS | _TENANT_B_BINDING_IDS
+        )
+        assert client.get("/api/v1/runtimes/rt-shared/status", headers={**stub_multi, "X-Tenant-Id": "tenant-a"}).json()["data"]["binding_id"] == "rb-current-v5"
+        assert {r["binding_id"] for r in client.get("/api/v1/runtime-bindings", headers=stub_wild).json()["data"]} == all_ids
+        assert client.get("/api/v1/runtimes/rt-shared/status", headers={**stub_wild, "X-Tenant-Id": "tenant-a"}).json()["data"]["binding_id"] == "rb-current-v5"
+        assert client.get("/api/v1/runtimes/rt-only-a/status", headers={**stub_wild, "X-Tenant-Id": "*"}).json()["data"]["binding_id"] == "rb-only-a"
+
+
+def test_direct_ports_fail_closed_on_empty_allowed_tenants_and_cross_tenant_drift() -> None:
+    from services.control_plane.bff.ports.reconciliation_drift_reads import (
+        ReconciliationDriftReadsPort,
+    )
+
+    records = _tenant_matrix_records()
+    calls: list[tuple[str | None, str | None]] = []
+    drift_records = [
+        {
+            "id": "rec-a-v5",
+            "runtime_id": "rt-shared",
+            "binding_id": "rb-current-v5",
+            "deployment_stage": "live",
+            "generated_at": "2026-12-05T01:00:00Z",
+            "plan_id": "plan-for-rb-current-v5",
+            "delta_summary": {"baseline_metrics": {"sharpe": 1.2}, "observed_metrics": {"sharpe": 1.1}},
+        },
+        {
+            "id": "rec-b",
+            "runtime_id": "rt-shared",
+            "binding_id": "rb-b-active",
+            "deployment_stage": "live",
+            "generated_at": "2026-12-05T01:00:00Z",
+            "plan_id": "plan-for-rb-b-active",
+            "delta_summary": {"baseline_metrics": {"sharpe": 1.0}, "observed_metrics": {"sharpe": 0.9}},
+        },
+    ]
+
+    def _provider(*, binding_id: str | None = None, runtime_id: str | None = None) -> list[dict[str, Any]]:
+        calls.append((binding_id, runtime_id))
+        return [
+            r
+            for r in drift_records
+            if (binding_id is None or r.get("binding_id") == binding_id)
+            and (runtime_id is None or r.get("runtime_id") == runtime_id)
+        ]
+
+    ports = ReadSurfacePorts(
+        persona_capital_runtime=PersonaCapitalRuntimeDomainPort(
+            runtime_port=RuntimePort(runtime_bindings_provider=lambda: records)
+        ),
+        reconciliation_drift_reads=ReconciliationDriftReadsPort(
+            records_provider=_provider, default_tenant_id="tenant-a"
+        ),
+    )
+
+    assert ports.resolve_current_runtime_binding("rt-shared", allowed_tenants=()).status == "not_found"
+    assert ports.get_paper_live_drift_report("rt-shared", allowed_tenants=()) is None
+    assert calls == []
+
+    report_a = ports.get_paper_live_drift_report("rt-shared", tenant_id="tenant-a")
+    assert report_a is not None and report_a["binding_id"] == "rb-current-v5"
+    assert calls == [("rb-current-v5", "rt-shared")]
+
+    calls.clear()
+    assert ports.get_paper_live_drift_report("rt-shared") is None
+    assert calls == []

@@ -29,11 +29,15 @@ from ..tools_integrations.capability_catalog import persona_directory
 try:
     from ..auth.policy import (
         TENANT_ALLOWED_CLAIM_PATHS,
+        bff_auth_mode,
+        bff_me_tenant_payload,
         identity_claim_strings,
     )
 except (ImportError, ValueError):
     from services.control_plane.bff.auth.policy import (
         TENANT_ALLOWED_CLAIM_PATHS,
+        bff_auth_mode,
+        bff_me_tenant_payload,
         identity_claim_strings,
     )
 
@@ -115,6 +119,12 @@ def create_runtime_router(
         from services.control_plane.bff.capital.router import _resolve_tenant as _capital_resolve_tenant
     _dep_tenant = service.dependency('_resolve_tenant')
     _resolve_tenant = _capital_resolve_tenant if str(type(_dep_tenant).__name__) == '_MissingRuntimeDependency' else _dep_tenant
+    _dep_me_tenant = service.dependency('_bff_me_tenant_payload')
+    _me_tenant_payload = (
+        bff_me_tenant_payload
+        if str(type(_dep_me_tenant).__name__) == '_MissingRuntimeDependency'
+        else _dep_me_tenant
+    )
     _snapshot_meta = service.dependency('_snapshot_meta')
     _sort_key = service.dependency('_sort_key')
     _split_csv_query = service.dependency('_split_csv_query')
@@ -258,53 +268,70 @@ def create_runtime_router(
                 target_ref["href"] = _post_incident_review_href(target_id)
         return normalized
 
-    def _caller_read_allowed_tenants(identity: Any) -> tuple[List[str], bool]:
+    def _policy_identity(identity: Any) -> Any:
         if isinstance(identity, Mapping) and not isinstance(identity, dict):
-            claim_source: Any = dict(identity)
-        elif (
-            hasattr(identity, "claims")
-            and isinstance(getattr(identity, "claims"), Mapping)
-            and not isinstance(getattr(identity, "claims"), dict)
-        ):
-            claim_source = dict(getattr(identity, "claims"))
-        else:
-            claim_source = identity
-        deduped = identity_claim_strings(claim_source, TENANT_ALLOWED_CLAIM_PATHS)
-        return [t for t in deduped if t and t != "*"], ("*" in deduped)
+            return dict(identity)
+        claims = getattr(identity, "claims", None)
+        if isinstance(claims, Mapping) and not isinstance(claims, dict):
+            if hasattr(identity, "model_copy"):
+                return identity.model_copy(update={"claims": dict(claims)})
+            return type(
+                "_PolicyIdentityProxy",
+                (),
+                {
+                    "claims": dict(claims),
+                    "token_kind": getattr(identity, "token_kind", ""),
+                },
+            )()
+        return identity
 
     def _resolve_read_tenant_scope(
         identity: Any,
         x_tenant_id: Optional[str] = None,
     ) -> tuple[Optional[str], Optional[tuple[str, ...]]]:
-        concrete, has_wildcard = _caller_read_allowed_tenants(identity)
+        policy_ident = _policy_identity(identity)
         requested = str(x_tenant_id or "").strip() or str(selected_tenant.get() or "").strip() or None
-        is_strict_identity = getattr(identity, "token_kind", "") in ("jwt", "structured", "cookie")
-        if requested:
+        is_strict = (
+            getattr(policy_ident, "token_kind", "") in ("jwt", "structured", "cookie")
+            or bff_auth_mode() == "strict"
+        )
+        claim_allowed = identity_claim_strings(policy_ident, TENANT_ALLOWED_CLAIM_PATHS)
+
+        # Preserve legacy permissive stub contract when stub identity has no tenant claims.
+        if not is_strict and not claim_allowed:
+            if not requested:
+                return None, None
             if requested == "*":
-                if has_wildcard or (not concrete and not is_strict_identity):
-                    return None, None
-                raise _bff_error(
-                    403,
-                    ErrorCode.FORBIDDEN,
-                    "Tenant access denied",
-                    "Wildcard tenant is outside the caller scope",
-                    precondition_failed="tenant_scope",
-                )
-            if not has_wildcard and (concrete or is_strict_identity) and requested not in concrete:
-                raise _bff_error(
-                    403,
-                    ErrorCode.FORBIDDEN,
-                    "Tenant access denied",
-                    f"Tenant {requested!r} is outside the caller scope",
-                    precondition_failed="tenant_scope",
-                    details_extra={"tenantId": requested, "allowedTenantIds": concrete},
-                )
+                return None, ("*",)
             return requested, None
-        if not has_wildcard and len(concrete) == 1:
-            return concrete[0], None
-        if not has_wildcard and len(concrete) > 1:
-            return None, tuple(concrete)
-        return None, None
+
+        payload = _me_tenant_payload(policy_ident, requested_tenant=requested)
+        allowed_ids = [str(t).strip() for t in (payload.get("allowed_ids") or ()) if str(t).strip()]
+        has_wildcard = payload.get("scope") == "global" or "*" in allowed_ids
+        concrete = tuple(t for t in allowed_ids if t != "*")
+        effective = str(payload.get("id") or "").strip() or None
+
+        if not has_wildcard and not concrete:
+            raise _bff_error(
+                403,
+                ErrorCode.FORBIDDEN,
+                "Tenant access denied",
+                "Caller has no authorized tenant scope",
+                precondition_failed="tenant_scope",
+                suggestion="Authenticate with an identity that includes at least one authorized tenant claim",
+                details_extra={"allowedTenantIds": []},
+            )
+
+        if effective == "*":
+            return None, ("*",)
+
+        if effective and (effective in allowed_ids or (has_wildcard and (requested or is_strict))):
+            return effective, None
+
+        if has_wildcard:
+            return None, ("*",)
+
+        return None, concrete
 
     def _raise_runtime_read_surface_unavailable(
         surface: Dict[str, Any],
@@ -837,7 +864,7 @@ def create_runtime_router(
             deployment_mode=deployment_mode,
             version=version,
         )
-        if tenant_id or allowed_tenants:
+        if tenant_id or allowed_tenants is not None:
             bindings = [
                 b for b in bindings
                 if isinstance(b, Mapping)
@@ -954,7 +981,7 @@ def create_runtime_router(
         except Exception as exc:
             _raise_runtime_read_surface_unavailable(runtime_binding_surface, str(exc), label="Runtime binding")
             runtime_binding = None
-        if runtime_binding and (tenant_id or allowed_tenants):
+        if runtime_binding and (tenant_id or allowed_tenants is not None):
             if not runtime_binding_matches_tenant(
                 runtime_binding,
                 tenant_id=tenant_id,
@@ -1217,7 +1244,7 @@ def create_runtime_router(
                 tenant_id=tenant_id,
                 allowed_tenants=allowed_tenants,
             )
-        elif not (tenant_id or allowed_tenants) and resolution.status != "unavailable":
+        elif not (tenant_id or allowed_tenants is not None) and resolution.status != "unavailable":
             report = _read_paper_live_drift_report(
                 runtime_id,
                 binding_id=None,
@@ -1466,7 +1493,7 @@ def create_runtime_router(
 
         snapshot_at = utc_now()
         bindings = read_store.list_runtime_bindings()
-        if tenant_id or allowed_tenants:
+        if tenant_id or allowed_tenants is not None:
             bindings = [
                 b for b in bindings
                 if isinstance(b, Mapping)
@@ -1570,7 +1597,7 @@ def create_runtime_router(
             except Exception as exc:
                 _raise_runtime_read_surface_unavailable(surface, str(exc), label="Runtime")
                 binding = None
-            if binding and (tenant_id or allowed_tenants):
+            if binding and (tenant_id or allowed_tenants is not None):
                 if not runtime_binding_matches_tenant(
                     binding,
                     tenant_id=tenant_id,
