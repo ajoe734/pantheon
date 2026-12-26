@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from datetime import date, datetime, timezone
+from datetime import date, datetime
 
 import pytest
 
@@ -11,7 +11,6 @@ from services.source_ingestion.chip_publication_schedule import (
     FULL_MARKET_CHIP_CONNECTORS,
     TAIPEI_TZ,
     evaluate_chip_row_coverage,
-    governed_chip_session_day,
     resolve_chip_row_session,
 )
 from services.source_ingestion.configured import PROVIDER_OWNED_ADAPTER_MAX_RECORDS
@@ -20,7 +19,7 @@ from services.source_ingestion.connector_definitions import (
     TW_OFFICIAL_CHIP_FULL_MARKET_MAX_RECORDS,
     get_connector_definition,
 )
-from services.source_ingestion.connectors import SourceEvidenceError
+from services.source_ingestion.connectors import SourceEvidenceError, taiwan_official
 from services.source_ingestion.connectors.taiwan_official import TaiwanOfficialMarketDatasetAdapter
 from services.source_ingestion.provider_adapters import execute_provider_owned_adapter
 from services.source_ingestion.persona_source_reconciler import chip_profile_provider
@@ -82,17 +81,36 @@ def test_twse_margin_rows_without_date_get_published_session_not_fetch_date() ->
     assert records[0].metadata["date"] == "2026-11-19"
 
 
-def test_run_date_is_not_used_as_row_session_for_full_market_profiles() -> None:
+@pytest.mark.parametrize(
+    ("fetched_at", "session"),
+    [
+        ("2026-12-25T12:00:00+08:00", "2026-12-24"),  # weekday market holiday
+        ("2026-12-27T12:00:00+08:00", "2026-12-24"),  # weekend after the holiday
+        ("2026-12-29T05:39:59+08:00", "2026-12-24"),  # just before MI_MARGN publishes 12/28
+        ("2026-12-29T05:40:00+08:00", "2026-12-28"),  # publication time
+    ],
+)
+def test_run_date_is_not_used_as_row_session_for_full_market_profiles(
+    monkeypatch: pytest.MonkeyPatch, fetched_at: str, session: str
+) -> None:
     adapter = _adapter(TWSE_MARGIN)
     direct = adapter.records_from_payload(
         "tw_margin_short_balance", "TWSE", _margin_rows(1), trade_date="2026-11-19", fetch_time=FETCH_1850, trace_id="t"
     )
     assert direct[0].metadata["date"] == "2026-11-18"
+    now = datetime.fromisoformat(fetched_at)
+
+    class PinnedClock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return now.astimezone(tz)
+
+    monkeypatch.setattr(taiwan_official, "datetime", PinnedClock)
     request = {
         "dataset": "tw_margin_short_balance",
         "venues": ["TWSE"],
         "payload": _margin_rows(2),
-        "run_date": "2026-11-19",  # fetch date: must not become the session
+        "run_date": now.date().isoformat(),  # fetch date: must not become the session
     }
     connector = adapter.connector()
     fetch = {
@@ -103,10 +121,7 @@ def test_run_date_is_not_used_as_row_session_for_full_market_profiles() -> None:
     }
     records = execute_provider_owned_adapter(connector=connector, fetch=fetch, trace_id="t")
     assert len(records) == 2
-    expected = resolve_chip_row_session(
-        TWSE_MARGIN, "", datetime.now(timezone.utc), is_session_day=governed_chip_session_day
-    ).isoformat()
-    assert {r.metadata["date"] for r in records} == {expected}
+    assert {r.metadata["date"] for r in records} == {session}
 
 
 def test_provider_supplied_date_is_kept() -> None:
