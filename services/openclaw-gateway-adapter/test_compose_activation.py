@@ -63,7 +63,11 @@ def test_compose_wires_openclaw_gateway_adapter_without_broker_activation() -> N
     assert adapter["profiles"] == ["management-ai", "openclaw", "root"]
     assert adapter["environment"]["OPENCLAW_BROKER_SIDECAR_URL"] == "http://broker:8102"
     assert adapter["environment"]["OPENCLAW_RUNTIME_MANAGER_URL"] == "http://runtime-manager:8081"
-    assert adapter["environment"]["PANTHEON_RUNTIME_MANAGER_TOKEN"] == "runtime-control-internal"
+    assert "PANTHEON_RUNTIME_MANAGER_TOKEN" not in adapter["environment"]
+    assert "PANTHEON_RUNTIME_MANAGER_TENANT_ID" in adapter["environment"]
+    for field in ("SECRET", "ISSUER", "AUDIENCE"):
+        key = f"PANTHEON_RUNTIME_JWT_{field}"
+        assert adapter["environment"][key] == services["runtime-manager"]["environment"][key]
     assert adapter["environment"]["PANTHEON_ASSISTANT_CODEX_WORKSPACE"] == (
         "${PANTHEON_ASSISTANT_CODEX_WORKSPACE:-/workspace}"
     )
