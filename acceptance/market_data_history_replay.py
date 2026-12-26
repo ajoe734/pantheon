@@ -1,0 +1,396 @@
+"""Read-only historical replay parity for daily bars and the market snapshot (MARKET-DATA-HISTORY-REPLAY-CHECK-20261226).
+
+Separates the functional check of MARKET-DATA-ONE-WRITE-HOSTED-ACCEPTANCE-20261117 from the long background soak:
+the stored history is replayed on demand instead of waiting for new days.
+
+* ``--market-data-root`` (holds ``normalized/`` and ``daily_bars/``): for every trade date the rows expected from the
+  ``normalized/tw_price_daily`` run files (the rules of ``scripts/backfill_daily_bars.py`` and
+  ``DailyBarsStore.extract_rows``) are compared by key with the rows the committed manifest names.
+* ``--journal`` (+ ``--sqlite``, default ``<journal>.current.sqlite3``): the last 60 daily closes of every symbol in
+  the journal are compared with the SQLite ``snapshot_current`` record, and both files are checked against the byte
+  limits of design SD_MARKET_DATA_ONE_WRITE_PER_DAY section 6.
+
+Nothing is written below the source paths and no service is called. SQLite is never opened in place (opening a WAL
+database can create or recover its side files): the database and WAL are copied to a temporary directory that is
+removed afterwards. No store writer lock is taken; a source that changes while it is read is retried and then
+reported as inconclusive. The report goes to stdout only.
+
+Exit 0 passed, 1 failed, 2 inconclusive (nothing to compare, unreadable input, source kept changing) or bad usage.
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import shutil
+import sqlite3
+import sys
+import tempfile
+from collections import Counter
+from contextlib import closing
+from pathlib import Path
+from typing import Any, Iterator, Mapping, Sequence
+
+from scripts.backfill_daily_bars import collect_day, index_run_files
+from services.source_ingestion import requirement_state as snapshot_state
+from services.source_ingestion.daily_bars_store import (
+    NEW_COLUMNS,
+    DailyBarsStore,
+    _require_pyarrow,
+    file_sha256,
+)
+from services.source_ingestion.security_listing import ListingState
+
+SCHEMA_VERSION = "market_data_history_replay.v1"
+PASSED, FAILED, INCONCLUSIVE = "passed", "failed", "inconclusive"
+EXIT_CODES = {PASSED: 0, FAILED: 1, INCONCLUSIVE: 2}
+SAMPLE_LIMIT = 20  # keys listed per finding; the counts are always complete
+CLOSE_WINDOW = 60
+READ_ATTEMPTS = 3
+BAR_FIELDS = ("open", "high", "low", "close", "volume", "adjusted", *NEW_COLUMNS)
+# The file/live ratio says nothing about a nearly empty database (schema pages dominate).
+FILE_RATIO_MIN_LIVE_BYTES = 1024 * 1024
+# Hard limits fail the check; budgets only warn.
+LIMITS: Mapping[str, float] = {
+    "record_bytes": snapshot_state.SNAPSHOT_RECORD_ALARM_BYTES,
+    "live_bytes": snapshot_state.SNAPSHOT_LIVE_CEILING_BYTES,
+    "file_to_live_ratio": snapshot_state.SNAPSHOT_FILE_ALARM_RATIO,
+    "wal_bytes": snapshot_state.SNAPSHOT_WAL_BUDGET_BYTES,
+    "journal_bytes": snapshot_state.MARKET_SNAPSHOT_CAPTURE_BOUND_BYTES,
+}
+BUDGETS: Mapping[str, float] = {
+    "record_bytes": snapshot_state.SNAPSHOT_RECORD_BUDGET_BYTES,
+    "live_bytes": snapshot_state.SNAPSHOT_LIVE_BUDGET_BYTES,
+    "file_to_live_ratio": snapshot_state.SNAPSHOT_FILE_BUDGET_RATIO,
+}
+
+
+class SourceChanged(RuntimeError):
+    """The source files changed during every read attempt."""
+
+
+class _EverySymbolListed:
+    """Without a listing state nothing is treated as an expired warrant: every normalized symbol is expected."""
+
+    ordinary_share_registry: Mapping[str, Any] = {}
+
+    def is_listed(self, symbol: str) -> bool:
+        return True
+
+
+class _Findings:
+    def __init__(self) -> None:
+        self.counts: Counter[str] = Counter()
+        self.samples: dict[str, list[str]] = {}
+
+    def add(self, kind: str, key: str) -> None:
+        self.counts[kind] += 1
+        held = self.samples.setdefault(kind, [])
+        if len(held) < SAMPLE_LIMIT:
+            held.append(key)
+
+
+# -- daily bars ----------------------------------------------------------------------------------
+
+def _stored_rows(store: DailyBarsStore, manifest: Mapping[str, Any]) -> tuple[list[dict[str, Any]], list[str]]:
+    """Every stored row (duplicates kept) of the files one manifest names, and what is wrong with those files."""
+    _, pq = _require_pyarrow()
+    rows: list[dict[str, Any]] = []
+    problems: list[str] = []
+    for entry in manifest.get("files", ()):
+        path = store.bars_dir / entry["path"]
+        if not path.is_file() or path.stat().st_size != int(entry["bytes"]):
+            problems.append(f"{entry['path']}: missing or different size")
+            continue
+        if entry.get("sha256") and file_sha256(path) != entry["sha256"]:
+            problems.append(f"{entry['path']}: different sha256")
+            continue
+        rows.extend(pq.ParquetFile(path).read().to_pylist())
+    return rows, problems
+
+
+def check_daily_bars(
+    root: str | Path,
+    *,
+    listing_state: str | Path | None = None,
+    start: str | None = None,
+    end: str | None = None,
+    last_days: int | None = None,
+) -> dict[str, Any]:
+    root = Path(root)
+    if listing_state is None:
+        listing: Any = _EverySymbolListed()
+    else:
+        if not Path(listing_state).is_file():
+            raise FileNotFoundError(f"listing state not found: {listing_state}")
+        listing = ListingState.load(listing_state)
+    # The no-op fault hook turns off the constructor's keyed-store repair, which writes.
+    store = DailyBarsStore(root, fault=lambda step: None)
+    plans, totals = index_run_files(root)
+    stored_dates = set(store.read_manifest_dates())
+    dates = sorted(d for d in set(plans) | stored_dates if (not start or d >= start) and (not end or d <= end))
+    if last_days is not None:
+        dates = dates[-last_days:]
+
+    findings = _Findings()
+    days: dict[str, Any] = {}
+    unverifiable: list[str] = []
+    totals_out = Counter({"expected_rows": 0, "stored_rows": 0, "duplicate_normalized_rows": 0,
+                          "resolved_volume_conflicts": 0, "v1_days": 0})
+    rejected_total: Counter[str] = Counter()
+    for day in dates:
+        if day not in plans:  # run files were cleaned up: nothing to compare the stored day with
+            unverifiable.append(day)
+            continue
+        collected = collect_day(day, plans[day].files, listing)
+        rows, rejected, _ = store.extract_rows(
+            collected["records"], ingest_run_id=f"replay-{day}", default_market="TW")
+        rejected_total.update(rejected)
+        conflicting = {s for s, kind in collected["conflicts"].items() if kind == "price"}
+        expected = {(r["market"], r["symbol"]): r for r in rows if r["symbol"] not in conflicting}
+        before = Counter(findings.counts)
+        for symbol in sorted(conflicting):
+            findings.add("conflicting_normalized_keys", f"{day} {symbol}")
+
+        manifest = store.read_manifest(day)
+        stored: dict[tuple[str, str], Mapping[str, Any]] = {}
+        fields = BAR_FIELDS
+        stored_count = 0
+        if manifest is None:
+            findings.add("missing_days", day)
+        else:
+            if manifest.get("schema_version") == "daily_bars_manifest.v1":
+                totals_out["v1_days"] += 1
+                fields = tuple(f for f in BAR_FIELDS if f not in NEW_COLUMNS)
+            raw, problems = _stored_rows(store, manifest)
+            stored_count = len(raw)
+            for problem in problems:
+                findings.add("unreadable_files", f"{day} {problem}")
+            if stored_count != manifest.get("row_count"):
+                findings.add("manifest_row_count_mismatch", f"{day} {stored_count} != {manifest.get('row_count')}")
+            for row in raw:
+                key = (row["market"], row["symbol"])
+                if key in stored:
+                    findings.add("duplicate_daily_bars_keys", f"{day} {key[0]}:{key[1]}")
+                stored[key] = row
+
+        for key in sorted(expected.keys() - stored.keys()):
+            findings.add("missing_in_daily_bars", f"{day} {key[0]}:{key[1]}")
+        for key in sorted(stored.keys() - expected.keys()):
+            if key[1] not in conflicting:
+                findings.add("extra_in_daily_bars", f"{day} {key[0]}:{key[1]}")
+        for key in sorted(expected.keys() & stored.keys()):
+            differing = [f for f in fields if expected[key].get(f) != stored[key].get(f)]
+            if differing:
+                findings.add("different_rows", f"{day} {key[0]}:{key[1]} {','.join(differing)}")
+
+        totals_out["expected_rows"] += len(expected)
+        totals_out["stored_rows"] += stored_count
+        totals_out["duplicate_normalized_rows"] += collected["duplicates"]
+        totals_out["resolved_volume_conflicts"] += sum(1 for k in collected["conflicts"].values() if k == "volume")
+        delta = findings.counts - before
+        if delta:
+            days[day] = dict(sorted(delta.items()))
+
+    compared = len(dates) - len(unverifiable)
+    if findings.counts:
+        status = FAILED
+    elif not compared or not totals_out["expected_rows"] or totals["rows_without_trade_date"] \
+            or totals["rows_without_symbol"]:
+        status = INCONCLUSIVE
+    else:
+        status = PASSED
+    return {
+        "status": status,
+        "listing_state_used": listing_state is not None,
+        "normalized_files": totals["files"],
+        "normalized_rows": totals["rows"],
+        "normalized_rows_without_trade_date": totals["rows_without_trade_date"],
+        "normalized_rows_without_symbol": totals["rows_without_symbol"],
+        "compared_days": compared,
+        "first_date": dates[0] if dates else None,
+        "last_date": dates[-1] if dates else None,
+        "unverifiable_days_without_run_files": len(unverifiable),
+        "unverifiable_days_sample": unverifiable[:SAMPLE_LIMIT],
+        **totals_out,
+        "rejected_normalized_rows": dict(sorted(rejected_total.items())),
+        "findings": dict(sorted(findings.counts.items())),
+        "samples": dict(sorted(findings.samples.items())),
+        "days_with_findings": days,
+    }
+
+
+# -- market snapshot -----------------------------------------------------------------------------
+
+def _signature(path: Path) -> tuple[int, int, int] | None:
+    try:
+        stat = path.stat()
+    except FileNotFoundError:
+        return None
+    return stat.st_ino, stat.st_size, stat.st_mtime_ns
+
+
+def _journal_lines(path: Path) -> Iterator[str]:
+    with path.open("rb") as handle:
+        for line in handle:
+            if line.endswith(b"\n"):  # a partial tail is an append in progress
+                yield line[:-1].decode("utf-8")
+
+
+def _read_snapshot_sources(journal: Path, database: Path) -> tuple[dict, list[tuple], dict[str, int]]:
+    """One consistent view: (journal latest per key, SQLite rows, file sizes)."""
+    wal = Path(f"{database}-wal")
+    paths = (journal, database, wal)
+    for _attempt in range(READ_ATTEMPTS):
+        before = [_signature(p) for p in paths]
+        for path, signature in zip(paths[:2], before):
+            if signature is None:
+                raise FileNotFoundError(f"snapshot source not found: {path}")
+        try:
+            published = snapshot_state._market_snapshots_from_lines(_journal_lines(journal), path=journal)
+            with tempfile.TemporaryDirectory(prefix="history-replay-") as scratch:
+                copy = Path(scratch) / "current.sqlite3"
+                shutil.copyfile(database, copy)
+                if before[2] is not None:
+                    shutil.copyfile(wal, f"{copy}-wal")
+                with closing(sqlite3.connect(copy)) as conn:
+                    rows = conn.execute(
+                        "SELECT symbol, dataset, digest, record, observed_at FROM snapshot_current"
+                    ).fetchall()
+        except Exception:
+            if [_signature(p) for p in paths] == before:
+                raise  # the source did not move: it really is unreadable
+            continue
+        if [_signature(p) for p in paths] == before:
+            sizes = {name: (s[1] if s else 0) for name, s in zip(("journal", "database", "wal"), before)}
+            return published, rows, sizes
+    raise SourceChanged(f"snapshot sources changed during {READ_ATTEMPTS} reads; replay a copy or retry when idle")
+
+
+def _closes(snapshot: Any) -> list[tuple[str, float]]:
+    return [(p.event_time, p.close) for p in snapshot.points][-CLOSE_WINDOW:]
+
+
+def check_snapshot(
+    journal: str | Path,
+    database: str | Path | None = None,
+    *,
+    limits: Mapping[str, float] = LIMITS,
+) -> dict[str, Any]:
+    journal = Path(journal)
+    database = Path(database) if database is not None else Path(f"{journal}.current.sqlite3")
+    published, rows, sizes = _read_snapshot_sources(journal, database)
+    daily = snapshot_state.DAILY_SNAPSHOT_DATASET
+    findings = _Findings()
+
+    journal_records = {symbol: snap for (symbol, dataset), snap in published.items() if dataset == daily}
+    stored: dict[str, Any] = {}
+    for symbol, dataset, digest, record, observed_at in rows:
+        if dataset != daily:
+            continue
+        try:
+            stored[symbol] = snapshot_state._snapshot_from_row(
+                (symbol, dataset), (digest, bytes(record), observed_at))
+        except snapshot_state.MarketSnapshotStateError as exc:
+            findings.add("unreadable_sqlite_records", f"{symbol}: {exc}")
+
+    unreadable = {symbol for symbol, dataset, *_ in rows if dataset == daily} - stored.keys()
+    for symbol in sorted(journal_records.keys() - stored.keys() - unreadable):
+        findings.add("missing_in_sqlite", symbol)
+    for symbol in sorted(stored.keys() - journal_records.keys()):
+        findings.add("extra_in_sqlite", symbol)
+    compared_closes = 0
+    for symbol in sorted(journal_records.keys() & stored.keys()):
+        left, right = _closes(journal_records[symbol]), _closes(stored[symbol])
+        compared_closes += len(left)
+        if left != right:
+            lost, added = set(left) - set(right), set(right) - set(left)
+            findings.add("different_close_windows",
+                         f"{symbol}: {len(lost)} only in journal, {len(added)} only in sqlite")
+    for side, records in (("journal", journal_records), ("sqlite", stored)):
+        for symbol, snap in sorted(records.items()):
+            trade_days = [snapshot_state._taipei_trade_date(p.event_time) for p in snap.points]
+            if len(set(trade_days)) != len(trade_days):
+                findings.add("duplicate_trade_dates", f"{side} {symbol}")
+            if len(snap.points) > CLOSE_WINDOW:
+                findings.add("windows_over_60_closes", f"{side} {symbol}: {len(snap.points)}")
+
+    # Byte bounds cover every stored dataset, not only the daily one.
+    record_sizes = [len(row[3]) for row in rows]
+    live = sum(record_sizes)
+    measured: dict[str, float | None] = {
+        "record_bytes": max(record_sizes, default=0),
+        "live_bytes": live,
+        "file_to_live_ratio": round((sizes["database"] + sizes["wal"]) / live, 3)
+        if live >= FILE_RATIO_MIN_LIVE_BYTES else None,
+        "wal_bytes": sizes["wal"],
+        "journal_bytes": sizes["journal"],
+    }
+    over = {k: {"measured": v, "limit": limits[k]} for k, v in measured.items() if v is not None and v > limits[k]}
+    over_budget = {k: {"measured": v, "budget": BUDGETS[k]} for k, v in measured.items()
+                   if k in BUDGETS and v is not None and v > BUDGETS[k]}
+
+    if findings.counts or over:
+        status = FAILED
+    elif not compared_closes:
+        status = INCONCLUSIVE
+    else:
+        status = PASSED
+    return {
+        "status": status,
+        "journal_daily_symbols": len(journal_records),
+        "sqlite_daily_symbols": len(stored),
+        "compared_closes": compared_closes,
+        "close_window": CLOSE_WINDOW,
+        "findings": dict(sorted(findings.counts.items())),
+        "samples": dict(sorted(findings.samples.items())),
+        "bytes": {**measured, "database_bytes": sizes["database"]},
+        "over_limit": over,
+        "over_budget_warning": over_budget,
+    }
+
+
+# -- CLI -----------------------------------------------------------------------------------------
+
+def _positive(text: str) -> int:
+    value = int(text)
+    if value < 1:
+        raise argparse.ArgumentTypeError("must be at least 1")
+    return value
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    ap.add_argument("--market-data-root", help="directory holding normalized/ and daily_bars/")
+    ap.add_argument("--listing-state", help="listing state file: expired warrants are not expected (as in backfill)")
+    ap.add_argument("--from", dest="start", help="first trade date (YYYY-MM-DD)")
+    ap.add_argument("--to", dest="end", help="last trade date (YYYY-MM-DD)")
+    ap.add_argument("--last-days", type=_positive, help="only the newest N trade dates")
+    ap.add_argument("--journal", help="market snapshot journal (JSONL)")
+    ap.add_argument("--sqlite", help="snapshot_current database (default: <journal>.current.sqlite3)")
+    args = ap.parse_args(argv)
+    if not args.market_data_root and not args.journal:
+        ap.error("give --market-data-root, --journal, or both")
+    if args.sqlite and not args.journal:
+        ap.error("--sqlite needs --journal")
+
+    checks = []
+    if args.market_data_root:
+        checks.append(("daily_bars", lambda: check_daily_bars(
+            args.market_data_root, listing_state=args.listing_state,
+            start=args.start, end=args.end, last_days=args.last_days)))
+    if args.journal:
+        checks.append(("snapshot_current", lambda: check_snapshot(args.journal, args.sqlite)))
+    report: dict[str, Any] = {"schema_version": SCHEMA_VERSION}
+    for name, run in checks:
+        try:
+            report[name] = run()
+        except Exception as exc:  # noqa: BLE001 - an unreadable source is never a pass
+            report[name] = {"status": INCONCLUSIVE, "error": f"{type(exc).__name__}: {exc}"[:300]}
+    statuses = [report[name]["status"] for name, _ in checks]
+    report["status"] = next(s for s in (FAILED, INCONCLUSIVE, PASSED) if s in statuses)
+    print(json.dumps(report, ensure_ascii=False, indent=2))
+    return EXIT_CODES[report["status"]]
+
+
+if __name__ == "__main__":
+    sys.exit(main())
