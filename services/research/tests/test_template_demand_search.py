@@ -2928,3 +2928,92 @@ def test_template_search_memory_guard_baseline_unchanged_after_regime_fit_in_sam
     assert data['child_peak_rss_bytes'] and data['child_peak_rss_bytes'] > 0
     assert data['forbidden'] == [], data['forbidden']
     assert abs(data['service_rss_after'] - data['service_rss_before']) <= 32 * 1024**2, data
+
+
+def _refused_then_resent(tmp_path, families_first, *, passing=("momentum",)):
+    """One match through the real search and registrar, sent first with ``families_first``."""
+    from services.research.tests import test_template_match_receipts as receipts
+
+    gate = receipts.FamilyGate(passing=passing)
+    search, store, demand, _ = receipts.build(tmp_path, gate=gate, templates=(receipts.MOMENTUM,))
+
+    def run(families):
+        receipts.request_matches(store, demand, (receipts.M_A, "seed-1", families))
+        return search.run(demand)["discovery"]["template_search"]["match_evaluations"][receipts.M_A]
+
+    return run, run(families_first), search, gate
+
+
+@pytest.mark.parametrize("families_first,reason", [
+    ([], "match_without_family"),
+    (["alpha", "carry"], "no_registered_template_for_families:alpha,carry"),
+])
+def test_reopened_refusal_never_borrows_an_attempt_that_was_not_made_for_the_match(
+        tmp_path, families_first, reason):
+    run, first, search, _ = _refused_then_resent(tmp_path, families_first)
+    assert (first["status"], first["reason"]) == ("no_eligible_template", reason)
+    # The template was already evaluated unbound in the first run, so this match has nothing left to evaluate.
+    assert run(["momentum"])["reason"] == "no_unbound_evaluation_for_families:momentum"
+    assert not search.registrar.calls[1:]
+
+
+@pytest.mark.parametrize("passing,status,registrations", [(("momentum",), "registered", 1), ((), "gate_rejected", 0)])
+def test_newly_supplied_family_reaches_the_gate_and_registrar_and_the_outcome_is_final(
+        tmp_path, passing, status, registrations):
+    from services.research.tests import test_template_match_receipts as receipts
+
+    gate = receipts.FamilyGate(passing=passing)
+    # The first run can only evaluate a volume template, so momentum is still unspent when its family arrives.
+    search, store, demand, _ = receipts.build(tmp_path, gate=gate, templates=(receipts.VOLUME,))
+    receipts.request_matches(store, demand, (receipts.M_A, "seed-1", []))
+    first = search.run(demand)["discovery"]["template_search"]["match_evaluations"][receipts.M_A]
+    assert first["reason"] == "match_without_family"
+
+    loader = search.context_loader
+    search.context_loader = lambda d: {**loader(d), "templates": entries(receipts.MOMENTUM)}
+    receipts.request_matches(store, demand, (receipts.M_A, "seed-1", ["momentum"]))
+    second = search.run(demand)["discovery"]["template_search"]["match_evaluations"][receipts.M_A]
+    assert second["status"] == status
+    assert len(search.registrar.calls) == registrations and len(gate.families) == 2
+
+    receipts.request_matches(store, demand, (receipts.M_A, "seed-1", ["volume"]))
+    third = search.run(demand)["discovery"]["template_search"]["match_evaluations"][receipts.M_A]
+    assert third == second and len(gate.families) == 2  # a real evaluation is never reopened
+
+
+@pytest.mark.parametrize("persona_id", [
+    "persona-2448c7053e33ea48da47", "persona-6507750312870d03a241", "persona-ee7112a829d38b9135ac"])
+@pytest.mark.parametrize("hints,status,reason", [
+    (["momentum"], "registered", None),
+    (["trading volume spikes"], "no_eligible_template", "match_without_family"),
+])
+def test_scored_seed_match_keeps_its_family_through_search_and_registrar(tmp_path, persona_id, hints, status, reason):
+    """Real scorer -> match request -> demand store -> template search -> registrar call, for one seed."""
+    from services.control_plane.persona.persona_strategy_discovery import discover_for_demand
+    from services.persona.pool_autonomy_cycle import PoolAutonomyCycle
+    from services.research.tests import test_template_match_receipts as receipts
+
+    persona = {"persona_id": persona_id, "name": persona_id, "mandate": "TWSE equity", "strategy_family": "pairs",
+               "lifecycle_state": "research_only", "status": "active", "created_at": "2026-06-10T00:00:00Z",
+               "metadata": {"market_scope": ["TWSE"], "asset_classes": ["equity"], "holding_periods": ["swing"],
+                            "allowed_research_backends": ["qlib"], "allowed_source_scopes": ["open"],
+                            "data_availability_scope": ["ohlcv"]}}
+    seed = {"seed_id": "seed-1", "hypothesis": "TWSE equity momentum news", "asset_class": ["equity"],
+            "market_scope": ["TWSE"], "required_data": ["ohlcv"], "feature_hints": hints, "confidence": .6,
+            "holding_period": "swing", "backend_hint": "qlib", "metadata": {"source_license_scope": "open"}}
+    found = discover_for_demand(persona, {"tried_families": [], "short_measure": "no_live_members"},
+                                strategy_seeds=[seed], strategy_specs=[], max_matches=8)
+    requests = PoolAutonomyCycle._match_requests(found["matches"])
+    assert [r["matched_object_id"] for r in requests] == ["seed-1"]
+
+    search, store, demand, _ = receipts.build(tmp_path, gate=receipts.FamilyGate(passing=("momentum",)),
+                                              templates=(receipts.MOMENTUM,))
+    store.record_discovery("tenant-a", demand["demand_id"],
+                           {"run_at": "2026-12-26T00:00:00Z", "actions": [], "match_requests": requests})
+    row = search.run(demand)["discovery"]["template_search"]
+    outcome = row["match_evaluations"][requests[0]["match_id"]]
+    assert (outcome["status"], outcome.get("reason")) == (status, reason)
+    assert outcome["families"] == (["momentum"] if status == "registered" else [])
+    if status == "registered":
+        assert search.registrar.calls == outcome["registered"]
+        assert row["attempts"][outcome["registered"][0]]["match_ids"] == [requests[0]["match_id"]]

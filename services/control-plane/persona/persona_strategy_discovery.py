@@ -121,6 +121,9 @@ _ALIASES = {
     "moderate": "medium",
 }
 
+# Time-series families of the built-in alpha template catalog (a test pins the two together).
+TEMPLATE_FAMILIES = frozenset({"kbar", "momentum", "reversal", "volatility", "volume"})
+
 
 @dataclass(frozen=True)
 class PersonaStrategyProfile:
@@ -250,6 +253,7 @@ class StrategyCandidate:
     execution_mode_hint: str | None = None
     metadata: Mapping[str, Any] = field(default_factory=dict)
     declared_strategy_families: tuple[str, ...] = field(default_factory=tuple)
+    hinted_strategy_families: tuple[str, ...] = field(default_factory=tuple)
 
 
 @dataclass(frozen=True)
@@ -740,6 +744,7 @@ class PersonaStrategyDiscoveryService:
                 "candidate_execution_mode_hint": candidate.execution_mode_hint,
                 "negative_memory_match": candidate.metadata.get("negative_memory_match"),
                 "declared_strategy_families": list(candidate.declared_strategy_families),
+                "hinted_strategy_families": list(candidate.hinted_strategy_families),
             },
         )
 
@@ -837,6 +842,7 @@ def _candidate_from_seed(seed: StrategySpecSeed | Mapping[str, Any]) -> Strategy
         execution_mode_hint=_optional_text(metadata.get("execution_mode_hint")),
         metadata=metadata,
         declared_strategy_families=declared_families,
+        hinted_strategy_families=_hinted_template_families(raw.get("feature_hints")),
     )
 
 
@@ -948,6 +954,7 @@ def _candidate_from_strategy_spec(spec: Mapping[str, Any]) -> StrategyCandidate:
         execution_mode_hint=_optional_text(execution_profile.get("execution_mode_hint")),
         metadata=metadata,
         declared_strategy_families=declared_families,
+        hinted_strategy_families=_hinted_template_families(metadata.get("feature_hints")),
     )
 
 
@@ -1309,6 +1316,15 @@ def _declared_families(values: Any) -> tuple[str, ...]:
         if normalized:
             tokens.append(normalized)
     return _unique_strings(tokens)
+
+
+def _hinted_template_families(hints: Any) -> tuple[str, ...]:
+    """Feature hint tags that exactly name a catalog family, for records that declare no family.
+
+    Each tag is matched whole. Titles, hypotheses and words inside a tag are never read.
+    """
+    tokens = ("reversal" if t == "mean_reversion" else t for t in _declared_families(hints))
+    return _unique_strings([token for token in tokens if token in TEMPLATE_FAMILIES])
 
 
 def _stable_tokens(values: Any) -> tuple[str, ...]:

@@ -672,12 +672,12 @@ def test_match_requests_seed_declared_family_not_crowded_out_by_text_words(tmp_p
     assert reqs[0]["families"] == ["momentum"]
 
 
-def test_match_requests_without_declared_family_stays_empty_for_spec_and_seed(tmp_path):
+def test_match_requests_without_declared_family_use_only_exact_catalog_hints(tmp_path):
     undeclared_seed = seed(
         "seed-undeclared",
         required=("ohlcv",),
         hypothesis="Alpha beta momentum carry delta equity factor gamma persists.",
-        feature_hints=["momentum", "alpha"],
+        feature_hints=["momentum", "Momentum", "alpha", "trading volume spikes"],
         confidence=0.45,
         market_scope=["NYSE"],
         asset_class=["futures"],
@@ -710,8 +710,8 @@ def test_match_requests_without_declared_family_stays_empty_for_spec_and_seed(tm
     reqs = last["match_requests"]
     assert len(reqs) == 2
     assert {r["matched_object_id"] for r in reqs} == {"seed-undeclared", "spec-undeclared"}
-    for req in reqs:
-        assert req["families"] == []
+    families = {r["matched_object_id"]: r["families"] for r in reqs}
+    assert families == {"seed-undeclared": ["momentum"], "spec-undeclared": []}
 
 
 def test_match_requests_declared_family_preserved_when_family_score_is_zero(tmp_path):
