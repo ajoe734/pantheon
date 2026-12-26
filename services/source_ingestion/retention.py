@@ -43,6 +43,7 @@ from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Callable, Iterable, Mapping
 
+from .connectors import collector_bundle as components_store
 from .daily_bars_store import KEYED_DATASETS, DailyBarsStore, KeyedDatasetStore
 from .pin_source import PinSource, PinSourceUnavailable
 from .security_listing import ListingState, bare_symbol
@@ -63,41 +64,10 @@ ORDINARY_CODE_RE = re.compile(r"^\d{4}$")
 
 STORES = ("daily_bars", "lineage", "snapshot_current", "keyed", "volume_components")
 
-# Volume components (intraday reconciliation inputs). Kept as long as the 1-minute bars they judge
-# (intraday_store.RETENTION_DAYS). The caps are enforced by the collector connector before it stores rows.
-VOLUME_COMPONENTS_DATASET = "tw_price_daily_volume_components"
-VOLUME_COMPONENTS_BUNDLE_GLOB = "raw/*/tw_price_daily/date=*/bundle-volume-components-*"
+# Volume components (intraday reconciliation inputs) are kept as long as the 1-minute bars they judge
+# (intraday_store.RETENTION_DAYS). Their layout and caps belong to the connector that writes them.
 VOLUME_COMPONENTS_RETENTION_DAYS = 730
-VOLUME_COMPONENTS_MAX_BYTES = 4 * 1024 * 1024 * 1024
-VOLUME_COMPONENTS_MAX_RUN_FILES = 5000
-VOLUME_COMPONENTS_MAX_BUNDLES = 1500
-VOLUME_COMPONENTS_BUNDLE_RESERVE_BYTES = 16 * 1024 * 1024  # room one more bundle must find
-_PRUNING_PREFIX = ".pruning-"
 _COMPONENT_DAY_RE = re.compile(r"(\d{4}-\d{2}-\d{2})")
-
-
-def _component_partitions(root: Path) -> list[Path]:
-    return sorted([*root.glob(f"raw/*/{VOLUME_COMPONENTS_DATASET}/date=*"),
-                   *root.glob(f"normalized/{VOLUME_COMPONENTS_DATASET}/date=*")])
-
-
-def _tree_size(path: Path) -> int:
-    return sum(os.lstat(os.path.join(d, n)).st_size for d, _, names in os.walk(path) for n in names)
-
-
-def volume_components_usage(root: str | Path) -> dict[str, Any]:
-    """Every stored copy under the market data root: run files, cached bundles (empty receipts included)."""
-    root = Path(root)
-    partitions = _component_partitions(root)
-    bundles = list(root.glob(VOLUME_COMPONENTS_BUNDLE_GLOB))
-    leftovers = [*root.glob(f"raw/*/{VOLUME_COMPONENTS_DATASET}/{_PRUNING_PREFIX}*"),
-                 *root.glob(f"normalized/{VOLUME_COMPONENTS_DATASET}/{_PRUNING_PREFIX}*"),
-                 *root.glob(f"raw/*/tw_price_daily/date=*/{_PRUNING_PREFIX}bundle-volume-components-*")]
-    total = sum(_tree_size(p) for p in (*partitions, *bundles, *leftovers))
-    run_files = sum(1 for p in partitions for f in p.iterdir() if f.is_file())
-    full = (total + VOLUME_COMPONENTS_BUNDLE_RESERVE_BYTES > VOLUME_COMPONENTS_MAX_BYTES
-            or run_files + 2 > VOLUME_COMPONENTS_MAX_RUN_FILES or len(bundles) >= VOLUME_COMPONENTS_MAX_BUNDLES)
-    return {"total_bytes": total, "run_files": run_files, "bundles": len(bundles), "capacity_full": full}
 
 
 def _taipei_today() -> str:
@@ -508,7 +478,8 @@ class RetentionSweeper:
 
     def _plan_components(self, out: dict[str, Any], today: str, pin_dates: frozenset[str],
                          pin_runs: frozenset[str]) -> list[Path]:
-        out.update(volume_components_usage(self.keyed_root), max_bytes=VOLUME_COMPONENTS_MAX_BYTES)
+        out.update(components_store.volume_components_usage(self.keyed_root),
+                   max_bytes=components_store.VOLUME_COMPONENTS_MAX_BYTES)
         if self.intraday_root is None or not (self.intraday_root / "normalized" / "tw_price_1m").is_dir():
             out["blocked"] = "protection_unavailable: the 1-minute store (INTRADAY_STORE_ROOT) cannot be read"
             return []
@@ -516,7 +487,7 @@ class RetentionSweeper:
         root = self.keyed_root
         doomed: list[Path] = []
         kept = 0
-        partitions = _component_partitions(root)
+        partitions = components_store.volume_component_partitions(root)
         for part in partitions:
             day = part.name.removeprefix("date=")
             if not (_COMPONENT_DAY_RE.fullmatch(day) and day < cutoff):
@@ -528,7 +499,7 @@ class RetentionSweeper:
                 kept += 1
                 continue
             doomed.append(part)
-        bundles = sorted(root.glob(VOLUME_COMPONENTS_BUNDLE_GLOB), key=lambda p: (p.parent.name, p.name))
+        bundles = components_store.volume_component_bundles(root)
         sealed = [b for b in bundles if (b / "persisted_boundary.json").is_file()]
         newest = sealed[-1] if sealed else None  # the consumer still proves its cursor with it
         for bundle in bundles:
@@ -544,7 +515,7 @@ class RetentionSweeper:
             doomed.append(bundle)
         items = len(partitions) + len(bundles)
         out.update(cutoff=cutoff, kept_past_retention=kept, would_delete_partitions=len(doomed),
-                   would_delete_bytes=sum(_tree_size(p) for p in doomed),
+                   would_delete_bytes=sum(components_store.tree_size(p) for p in doomed),
                    delete_share=(len(doomed) / items) if items else 0.0)
         return doomed
 
@@ -553,21 +524,18 @@ class RetentionSweeper:
             return
         root = self.keyed_root
         # Finish removals that were interrupted after their rename below.
-        for pattern in (f"raw/*/{VOLUME_COMPONENTS_DATASET}/{_PRUNING_PREFIX}*",
-                        f"normalized/{VOLUME_COMPONENTS_DATASET}/{_PRUNING_PREFIX}*",
-                        f"raw/*/tw_price_daily/date=*/{_PRUNING_PREFIX}bundle-volume-components-*"):
-            for leftover in root.glob(pattern):
-                shutil.rmtree(leftover)
+        for leftover in components_store.volume_component_leftovers(root):
+            shutil.rmtree(leftover)
         for path in doomed:
-            size = _tree_size(path)
-            renamed = path.with_name(_PRUNING_PREFIX + path.name)
+            size = components_store.tree_size(path)
+            renamed = path.with_name(components_store.VOLUME_COMPONENTS_PRUNING_PREFIX + path.name)
             path.rename(renamed)
             shutil.rmtree(renamed)
             out["deleted_partitions"] += 1
             out["deleted_bytes"] += size
             if path.name.startswith("bundle-") and not any(path.parent.iterdir()):
                 path.parent.rmdir()
-        out.update(volume_components_usage(root))
+        out.update(components_store.volume_components_usage(root))
 
     # ----- report ------------------------------------------------------------------------------------
     def _fill_plan_report(self, stores: dict[str, Any], bars: dict[str, Any] | None, snap: dict[str, Any] | None,

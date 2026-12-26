@@ -1,0 +1,327 @@
+"""Scheduled volume components: once per trading day, refusals, recovery, caps and index cleanup
+(INTRADAY-CLOSE-CAPTURE-ODD-LOT-BASIS-20261225-DEV-6). Offline transport, fixed clock, temporary storage.
+"""
+
+from __future__ import annotations
+
+import json
+import shutil
+import threading
+import time
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+
+import pytest
+
+from collector_stack import cli, runner as runner_module
+from collector_stack.bundle import BundleWriter, pack_bundles, prune_bundles, verify_bundle_directory
+from collector_stack.config import CollectorConfigError
+from collector_stack.fetchers import FixtureTransport
+from collector_stack.runner import (
+    VOLUME_COMPONENTS_STATE_KEY as KEY,
+    VolumeComponentsBusyError,
+    VolumeComponentsCapacityError,
+    capture_volume_components,
+    load_volume_component_symbols,
+)
+
+from test_intraday_volume_components import CATEGORIES, DAY, SOURCE, component_url, report_payload
+from test_intraday_volume_components_run import SYMBOLS, bundle_dirs, make_runner, run, transport_with
+
+RUN_ID = f"volume-components-{DAY}"
+OK = {"captured", "already_captured"}
+
+
+@pytest.fixture(autouse=True)
+def _no_sleep(monkeypatch):
+    monkeypatch.setattr(time, "sleep", lambda _seconds: None)
+
+
+def at(clock: str, day: str = DAY) -> datetime:
+    """A Taipei wall clock time."""
+    return datetime.fromisoformat(f"{day}T{clock}:00+08:00").astimezone(timezone.utc)
+
+
+def list_symbols(host: Path, text: str = "2330.TWSE,0050.TWSE") -> None:
+    (host / "state").mkdir(parents=True, exist_ok=True)
+    (host / "state" / "volume-component-symbols.txt").write_text(text, encoding="utf-8")
+
+
+def setup(tmp_path: Path, hasher, transport=None, symbols: str | None = "2330.TWSE,0050.TWSE"):
+    host = tmp_path / "host"
+    if symbols is not None:
+        list_symbols(host, symbols)
+    transport = transport or transport_with()
+    return host, transport, make_runner(host, transport, hasher)
+
+
+def capture(runner, clock: str, day: str = DAY) -> str:
+    return capture_volume_components(runner, now=at(clock, day)).sources.get(KEY, "")
+
+
+def status(host: Path) -> dict:
+    return json.loads((host / "status.json").read_text())["close_capture"][KEY]
+
+
+def index(host: Path) -> list[str]:
+    return [e["run_id"] for e in json.loads((host / "bundles" / "index.json").read_text())["bundles"]]
+
+
+def test_one_successful_publish_per_day_across_ticks_and_restarts(tmp_path, test_hasher):
+    host, transport, runner = setup(tmp_path, test_hasher)
+    assert capture(runner, "18:00") == "captured"
+    assert [c["url"] for c in transport.calls] == [component_url(c) for c in CATEGORIES]
+    (bundle,) = bundle_dirs(host)
+    assert bundle.name == RUN_ID and index(host) == [RUN_ID]
+
+    again = make_runner(host, transport, test_hasher)  # a restarted process
+    assert [capture(again, clock) for clock in ("18:20", "23:00")] == ["already_captured"] * 2
+    assert len(transport.calls) == 4 and bundle_dirs(host) == [bundle]
+    assert status(host)["state"] == "captured"
+
+
+@pytest.mark.parametrize("clock, day, state", [
+    ("17:59", DAY, "outside_window"),  # block trading runs to 17:00
+    ("23:05", DAY, "outside_window"),
+    ("18:00", "2026-12-26", "not_trading_day"),  # Saturday
+    ("18:00", "2026-12-25", "not_trading_day"),  # exchange holiday
+])
+def test_outside_the_window_and_on_closed_days_nothing_happens(tmp_path, test_hasher, clock, day, state):
+    host, transport, runner = setup(tmp_path, test_hasher)
+    result = capture_volume_components(runner, now=at(clock, day))
+    assert (result.state, result.sources, result.retry_needed) == (state, {}, False)
+    assert transport.calls == [] and not (host / "status.json").exists()
+
+
+@pytest.mark.parametrize("text, outcome", [
+    (None, "not_configured"),
+    ("  \n", "not_configured"),
+    ("2330,not-a-code", "failed:invalid_symbol_list"),
+    ("2330 " * 4000, "failed:invalid_symbol_list"),  # over the file size cap
+])
+def test_without_a_usable_list_nothing_is_requested(tmp_path, test_hasher, text, outcome):
+    host, transport, runner = setup(tmp_path, test_hasher, symbols=text)
+    assert capture(runner, "18:00") == outcome
+    assert transport.calls == [] and bundle_dirs(host) == []
+    assert status(host)["attempt_count"] == 0
+
+
+def test_the_list_is_deduplicated_and_capped_at_200(tmp_path, test_hasher):
+    codes = [str(1000 + n) for n in range(250)]
+    list_symbols(tmp_path, ",".join(["2330.TWSE", "2330", *codes]))
+    symbols, problem = load_volume_component_symbols(tmp_path)
+    assert problem is None and symbols == ["2330", *codes[:199]]
+
+    transport = transport_with()
+    runner = make_runner(tmp_path / "host", transport, test_hasher)
+    with pytest.raises(CollectorConfigError, match="at most 200"):
+        run(runner, codes[:201])
+    assert transport.calls == []
+
+
+@pytest.mark.parametrize("http_status, headers", [(403, {}), (429, {"Retry-After": "259200"})])
+def test_a_refusal_is_not_retried_that_day_and_leaves_price_state_alone(tmp_path, test_hasher, http_status, headers):
+    transport = transport_with()
+    transport.register(component_url("intraday_odd"), "denied", http_status=http_status, headers=headers)
+    host, _, runner = setup(tmp_path, test_hasher, transport)
+    before = runner.state_store.get_source_state(SOURCE).to_dict()
+
+    assert capture(runner, "18:00") == "gave_up"
+    assert [capture(runner, clock) for clock in ("18:20", "23:00")] == ["gave_up"] * 2
+    assert len(transport.calls) == 1 and bundle_dirs(host) == []
+    assert runner.state_store.get_source_state(SOURCE).to_dict() == before
+    assert SOURCE not in json.loads((host / "status.json").read_text()).get("sources", {})
+
+    blocked = runner.state_store.get_source_state(KEY, now=at("23:00"))
+    if http_status == 429:  # paused until the provider's Retry-After, manual runs included
+        assert blocked.paused and blocked.retry_at.startswith("2026-12-25T10:00")
+        assert capture(runner, "18:00", "2026-12-23") == "failed:SourcePausedError"
+        with pytest.raises(runner_module.SourcePausedError):
+            run(runner)
+        assert len(transport.calls) == 1
+    else:  # one refusal does not pause; the two day case is below
+        assert not blocked.paused
+
+
+def test_two_days_of_refusals_pause_the_components_only(tmp_path, test_hasher):
+    transport = transport_with()
+    for day in (DAY, "2026-12-23"):
+        transport.register(component_url("intraday_odd", day), "denied", http_status=403)
+    host, _, runner = setup(tmp_path, test_hasher, transport)
+    assert capture(runner, "18:00") == capture(runner, "18:00", "2026-12-23") == "gave_up"
+    assert capture(runner, "18:00", "2026-12-24") == "failed:SourcePausedError"
+    assert len(transport.calls) == 2
+    assert not runner.state_store.get_source_state(SOURCE).paused
+
+
+def test_partial_failure_publishes_nothing_and_a_later_tick_succeeds(tmp_path, test_hasher):
+    stale = {c: report_payload(c) for c in CATEGORIES}
+    stale["block"]["date"] = "20261221"  # the last report is not published yet
+    host, transport, runner = setup(tmp_path, test_hasher, transport_with(stale))
+    assert capture(runner, "18:00") == "failed:TwseVolumeComponentParseError"
+    assert bundle_dirs(host) == [] and status(host)["state"] == "retrying"
+    assert capture(runner, "18:05") == "retry:cooldown"  # same 20 minute slot
+    assert len(transport.calls) == 4
+
+    transport.register(component_url("block"), json.dumps(report_payload("block"), ensure_ascii=False))
+    assert capture(runner, "18:20") == "captured"
+    assert len(bundle_dirs(host)) == 1 and status(host)["attempt_count"] == 2
+
+
+def test_requests_stop_at_the_daily_attempt_cap(tmp_path, test_hasher):
+    host, transport, runner = setup(tmp_path, test_hasher, symbols="9999")  # reports hold no listed row
+    clocks = [f"{hour}:{minute}" for hour in (18, 19, 20) for minute in ("00", "20", "40")]
+    outcomes = [capture(runner, clock) for clock in clocks]
+    assert outcomes[:6] == ["failed:VolumeComponentsEmptyError"] * 6
+    assert outcomes[6:] == ["gave_up"] * 3
+    assert len(transport.calls) == 24 and bundle_dirs(host) == []
+
+
+@pytest.mark.parametrize("stop_at", ["index", "manifest"])
+def test_an_interrupted_publish_is_finished_after_restart(tmp_path, test_hasher, monkeypatch, stop_at):
+    host, transport, runner = setup(tmp_path, test_hasher)
+
+    class Killed(BaseException):
+        pass
+
+    def die(*_args, **_kwargs):
+        raise Killed
+
+    with monkeypatch.context() as patch:
+        if stop_at == "index":
+            patch.setattr(BundleWriter, "_update_index", die)
+        else:
+            patch.setattr("collector_stack.bundle._atomic_write_json", die)
+        with pytest.raises(Killed):
+            capture(runner, "18:00")
+
+    again = make_runner(host, transport, test_hasher)
+    assert capture(again, "18:20") == "captured"
+    (bundle,) = bundle_dirs(host)
+    verify_bundle_directory(bundle)
+    assert index(host) == [RUN_ID]
+    # A published bundle is reused without a request; an unpublished directory is fetched again.
+    assert len(transport.calls) == (4 if stop_at == "index" else 8)
+
+
+def test_a_damaged_published_bundle_is_reported_and_kept(tmp_path, test_hasher):
+    host, transport, runner = setup(tmp_path, test_hasher)
+    assert capture(runner, "18:00") == "captured"
+    (bundle,) = bundle_dirs(host)
+    next((bundle / "raw").iterdir()).write_bytes(b"tampered")
+    (host / "state" / "same-day-close" / "volume-components.json").unlink()
+
+    assert capture(runner, "18:20") == "failed:BundleIntegrityError"
+    assert bundle.is_dir() and len(transport.calls) == 4
+
+
+def test_concurrent_runs_publish_once(tmp_path, test_hasher):
+    started, release = threading.Event(), threading.Event()
+    transport = transport_with()
+    first_url = component_url("intraday_odd")
+    response = transport._routes[first_url]
+
+    def slow(_url):
+        started.set()
+        assert release.wait(10)
+        return response
+
+    transport.register(first_url, slow)
+    host, _, runner = setup(tmp_path, test_hasher, transport)
+    results: list[str] = []
+    thread = threading.Thread(target=lambda: results.append(capture(runner, "18:00")))
+    thread.start()
+    assert started.wait(10)
+    other = make_runner(host, transport_with(), test_hasher)
+    assert capture(other, "18:00") == "retry:busy"
+    with pytest.raises(VolumeComponentsBusyError):
+        run(other)
+    release.set()
+    thread.join(10)
+    assert results == ["captured"] and len(bundle_dirs(host)) == 1
+
+
+def test_price_and_components_publishes_do_not_overwrite_each_others_index_entries(tmp_path, test_hasher):
+    host = tmp_path / "host"
+    writers = [make_runner(host, FixtureTransport(), test_hasher) for _ in range(4)]
+
+    def publish(number: int):
+        for n in range(15):
+            writers[number].bundle_writer._update_index(
+                source_id=SOURCE, date_str=DAY, run_id=f"run-{number}-{n}", finished_at=f"{DAY}T10:00:00Z",
+                status="complete", bundle_sha256="0" * 64)
+
+    (host / "bundles").mkdir(parents=True)
+    threads = [threading.Thread(target=publish, args=(n,)) for n in range(4)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+    assert len(index(host)) == 60
+
+
+@pytest.mark.parametrize("limit, value", [
+    ("VOLUME_COMPONENTS_MAX_BUNDLES", 1),
+    ("VOLUME_COMPONENTS_MAX_BYTES", 1),
+])
+def test_a_full_store_refuses_before_any_request_and_deletes_nothing(tmp_path, test_hasher, monkeypatch,
+                                                                     limit, value):
+    host, transport, runner = setup(tmp_path, test_hasher)
+    assert capture(runner, "18:00") == "captured"
+    kept = sorted(p for p in (host / "bundles").rglob("*") if p.is_file())
+    monkeypatch.setattr(runner_module, limit, value)
+
+    assert capture(runner, "18:00", "2026-12-23") == "failed:VolumeComponentsCapacityError"
+    assert len(transport.calls) == 4
+    assert [p for p in kept if p.name != "index.json" and not p.exists()] == []
+
+
+@pytest.mark.parametrize("limit", ["VOLUME_COMPONENTS_MAX_BYTES", "VOLUME_COMPONENTS_MAX_BYTES_PER_DATE"])
+def test_an_oversized_bundle_is_not_written(tmp_path, test_hasher, monkeypatch, limit):
+    monkeypatch.setattr(runner_module, limit, 1000)
+    host, _, runner = setup(tmp_path, test_hasher)
+    with pytest.raises(VolumeComponentsCapacityError, match="incoming="):
+        run(runner, SYMBOLS)
+    assert bundle_dirs(host) == []
+
+
+def test_prune_keeps_unpacked_and_unexpired_bundles_and_drops_only_their_index_entries(tmp_path, test_hasher):
+    host, _, runner = setup(tmp_path, test_hasher)
+    assert capture(runner, "18:00") == "captured"
+    (bundle,) = bundle_dirs(host)
+    runner.bundle_writer._update_index(source_id=SOURCE, date_str="2000-01-01", run_id="close-old",
+                                       finished_at="2000-01-01T00:00:00Z", status="complete",
+                                       bundle_sha256="0" * 64)
+
+    def prune(days: int):
+        return prune_bundles(host, archive_sources=(SOURCE,), now=at("18:00") + timedelta(days=days))
+
+    assert prune(800).unpacked_retained == [bundle] and bundle.is_dir()  # never sealed: kept
+    pack_bundles(host, sources=(SOURCE,), min_age_days=30, max_bundles=5, max_seconds=60,
+                 now=at("18:00") + timedelta(days=31))
+    assert prune(729).removed == [] and index(host) == ["close-old", RUN_ID]
+    assert prune(731).removed == [bundle]
+    assert index(host) == ["close-old"]  # entries of other runs are untouched
+
+
+def test_prune_finishes_the_index_after_an_interruption(tmp_path, test_hasher):
+    host, _, runner = setup(tmp_path, test_hasher)
+    assert capture(runner, "18:00") == "captured"
+    shutil.rmtree(bundle_dirs(host)[0])  # removed, then stopped before the index step
+    prune_bundles(host, archive_sources=(SOURCE,), now=at("18:00"))
+    assert index(host) == []
+
+
+def test_capture_close_cli_runs_the_same_step(tmp_path, monkeypatch, capsys):
+    salt = tmp_path / "salt"
+    salt.write_bytes(b"host-local-test-salt-9f8e7d6c5b4a3210-never-committed")
+    host = tmp_path / "host"
+    list_symbols(host)
+    transport = transport_with()
+    monkeypatch.setattr(runner_module, "LiveScraplingTransport", lambda: transport)
+    cli.main(["--root-dir", str(host), "--salt-file", str(salt), "capture-close",
+              "--now", at("18:00").isoformat()])
+    report = json.loads(capsys.readouterr().out)
+    assert report["volume_components"]["sources"] == {KEY: "captured"}
+    assert [c["url"] for c in transport.calls][-4:] == [component_url(c) for c in CATEGORIES]
+    assert [p.name for p in bundle_dirs(host) if p.name.startswith("volume-")] == [RUN_ID]

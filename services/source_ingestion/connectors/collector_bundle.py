@@ -462,6 +462,12 @@ _VOLUME_COMPONENT_REPORTS = {  # category: (report, path, unit, selectType)
 }
 # The list the 1-minute capture runs on (scripts/finmind_kbar_1m_run.py); only its symbols are stored.
 VOLUME_COMPONENT_SYMBOLS_ENV = "SOURCE_INGEST_ACTIVE_PAPER_SYMBOLS"
+# Stored copies of the volume components under the market data root, and their hard caps.
+VOLUME_COMPONENTS_MAX_BYTES = 4 * 1024 * 1024 * 1024
+VOLUME_COMPONENTS_MAX_RUN_FILES = 5000
+VOLUME_COMPONENTS_MAX_BUNDLES = 1500
+VOLUME_COMPONENTS_BUNDLE_RESERVE_BYTES = 16 * 1024 * 1024  # room one more bundle must find
+VOLUME_COMPONENTS_PRUNING_PREFIX = ".pruning-"
 CORPORATE_ACTION_RAW_CACHE_MAX_BYTES = 128 * 1024 * 1024
 CORPORATE_ACTION_RAW_CACHE_MAX_BUNDLES = 120
 CORPORATE_ACTION_RAW_CACHE_RETENTION_DAYS = 90
@@ -549,6 +555,42 @@ def _intraday_symbol_codes() -> tuple[str, ...]:
     """Bare codes of the 1-minute capture list, capped like the capture itself; empty = unavailable."""
     symbols = dict.fromkeys(s.strip() for s in os.environ.get(VOLUME_COMPONENT_SYMBOLS_ENV, "").split(",") if s.strip())
     return _held_codes(list(symbols)[:INTRADAY_MINUTE_MAX_SYMBOLS_PER_SESSION])
+
+
+def volume_component_partitions(root: Path) -> list[Path]:
+    """Raw and normalized ``date=`` directories of the stored components."""
+    return sorted([*root.glob(f"raw/*/{VOLUME_COMPONENT_DATASET}/date=*"),
+                   *root.glob(f"normalized/{VOLUME_COMPONENT_DATASET}/date=*")])
+
+
+def volume_component_bundles(root: Path) -> list[Path]:
+    """Cached component bundles, oldest first."""
+    return sorted(root.glob(f"raw/*/tw_price_daily/date=*/bundle-{VOLUME_COMPONENT_RUN_PREFIX}*"),
+                  key=lambda p: (p.parent.name, p.name))
+
+
+def volume_component_leftovers(root: Path) -> list[Path]:
+    """Directories a stopped retention run renamed and did not finish removing."""
+    prefix = VOLUME_COMPONENTS_PRUNING_PREFIX
+    return [*root.glob(f"raw/*/{VOLUME_COMPONENT_DATASET}/{prefix}*"),
+            *root.glob(f"normalized/{VOLUME_COMPONENT_DATASET}/{prefix}*"),
+            *root.glob(f"raw/*/tw_price_daily/date=*/{prefix}bundle-{VOLUME_COMPONENT_RUN_PREFIX}*")]
+
+
+def tree_size(path: Path) -> int:
+    return sum(os.lstat(os.path.join(d, n)).st_size for d, _, names in os.walk(path) for n in names)
+
+
+def volume_components_usage(root: str | Path) -> dict[str, Any]:
+    """Every stored copy under the market data root: run files and cached bundles."""
+    root = Path(root)
+    partitions = volume_component_partitions(root)
+    bundles = volume_component_bundles(root)
+    total = sum(tree_size(p) for p in (*partitions, *bundles, *volume_component_leftovers(root)))
+    run_files = sum(1 for p in partitions for f in p.iterdir() if f.is_file())
+    full = (total + VOLUME_COMPONENTS_BUNDLE_RESERVE_BYTES > VOLUME_COMPONENTS_MAX_BYTES
+            or run_files + 2 > VOLUME_COMPONENTS_MAX_RUN_FILES or len(bundles) >= VOLUME_COMPONENTS_MAX_BUNDLES)
+    return {"total_bytes": total, "run_files": run_files, "bundles": len(bundles), "capacity_full": full}
 
 
 def _bundle_trade_date(entry: Mapping[str, Any], items: Sequence[Mapping[str, Any]] = ()) -> str:
@@ -3699,8 +3741,6 @@ class CollectorBundleAdapter:
                         stored.add(row.get("item_content_sha256"))
         kept = tuple(row for row in rows if sha(row) not in stored)
         if kept:
-            from ..retention import volume_components_usage
-
             usage = volume_components_usage(self._raw_root())
             if usage["capacity_full"]:
                 # Nothing is deleted and nothing more is stored; price bundles behind this one still flow.
