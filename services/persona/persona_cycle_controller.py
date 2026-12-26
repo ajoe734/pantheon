@@ -4103,16 +4103,16 @@ class CycleOwners:
                             reason = self._evidence_failure_reason(exc)
                             row["return_feedback_unavailable"] = reason
                             row["source_unavailable"] = reason
-                        if row.get("return_feedback_unavailable"):
-                            reason = row["return_feedback_unavailable"]
-                            out["unavailable"].append({"lane": lane, "ticket_id": tid, "reason": reason})
-                            out["status"] = "partial"
                     if raw.get("reviewer_id") or action.get("reviewer_id"):
                         row["reviewer_id"] = raw.get("reviewer_id") or action["reviewer_id"]
                     if action.get("required_data"):
                         row["required_data"] = list(action["required_data"])
                     if lane == "runnable":
                         self._runnable_sources(persona, raw, row, source_cases, out)
+                        if row.get("return_feedback_unavailable"):
+                            reason = row["return_feedback_unavailable"]
+                            out["unavailable"].append({"lane": lane, "ticket_id": tid, "reason": reason})
+                            out["status"] = "partial"
                     if len(json.dumps({**out, lane: out[lane] + [row]}, ensure_ascii=False).encode()) > MEETING_ACTION_ENVELOPE_BYTES:
                         raise ValueError("action_envelope_budget_exceeded")
                     out[lane].append(row)
