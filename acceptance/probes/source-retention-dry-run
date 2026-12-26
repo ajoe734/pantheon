@@ -1,0 +1,11 @@
+#!/usr/bin/env python3
+# acceptance-owner: SOURCE-RETENTION-PINS-WIRED-20261224
+# acceptance-compose-service: source-ingest-scheduler
+"""Read-only state probe: latest retention dry run and snapshot dual-write readback (acceptance/retention_dry_run.py)."""
+import sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+from acceptance.retention_dry_run import main  # noqa: E402
+
+raise SystemExit(main())
