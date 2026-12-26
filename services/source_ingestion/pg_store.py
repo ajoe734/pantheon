@@ -32,6 +32,7 @@ from services.knowledge.evidence import (
 from services.knowledge.evidence.repository import _UNSCOPED, _Unscoped, _capture_datetime, evidence_item_in_capture_window, evidence_item_linked_entity_types
 from services.knowledge.evidence.models import EVIDENCE_LIST_OMITTED_METADATA_KEYS, EvidenceValidationError, strip_list_heavy_metadata
 from services.source_ingestion.connectors.base import SourceRecord, SourceRecordStatus, SourceType
+from services.source_ingestion.tw_close_reconcile import COLLECTOR_PRICE_HISTORY_SOURCE_IDS
 
 _PG_IDENTIFIER_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 
@@ -131,6 +132,109 @@ _OBJECT_ID_EXPR = (
     "END)"
 )
 _SOURCE_CONNECTOR_EXPR = "payload->>'connector_id'"
+# The metadata keys ``SourceIngestionRuntime._source_record_rank_key`` reads, so a key added to that rule must be
+# added here and to the rank expressions below.
+_SOURCE_RANK_METADATA_KEYS = (
+    "source_ingest_run_id", "ingest_run_id", "dataset", "symbol", "available_time", "date", "trade_date", "event_time",
+)
+_SOURCE_RANK_NORMALIZED_ROW_KEYS = ("dataset", "symbol", "available_time", "date", "trade_date")
+
+# The rank rule as SQL, so each connector's winner is an index seek instead of a read of every row
+# (SOURCE-INGEST-COLD-START-WARMUP-RESIDUAL-20261225).  ``source_evidence_rank_key_v1`` returns one text whose
+# COLLATE "C" (code point) order is the rank order: connector, [accepted run | symbol,] is_price, session, available,
+# created_at, source_id, joined by \\x01.  It returns NULL for a row SQL cannot rank exactly (anything but stripped
+# strings); those rows come from their own index and are ranked by the Python rule itself.  It reads the payload
+# once per call, so an index build does not decompress it once per field.
+# The body is baked into the indexes: change it only together with the ``_v1`` suffix of the function and indexes.
+# The source_id a ``record_id`` stands for (inverse of ``_scoped_record_id``), from the column alone.  Plain string
+# functions: a regular expression here costs seconds over a hosted-size table.
+_SCOPE_LENGTH = "SPLIT_PART(SUBSTR(record_id, 3), ':', 1)"
+_RECORD_ID_SOURCE_ID = (
+    f"(CASE WHEN LEFT(record_id, 1) <> '@' THEN record_id "
+    f"WHEN SUBSTR(record_id, 2, 1) = 't' AND LENGTH({_SCOPE_LENGTH}) BETWEEN 1 AND 6 "
+    f"AND TRANSLATE({_SCOPE_LENGTH}, '0123456789', '') = '' "
+    f"THEN SUBSTR(record_id, STRPOS(record_id, ':') + NULLIF({_SCOPE_LENGTH}, '')::int + 2) "
+    "ELSE SUBSTR(record_id, 2) END)"
+)
+_RANK_KEY_FUNCTION = "source_evidence_rank_key_v1"
+_RANK_HISTORY_IDS = ", ".join(f"'{cid}'" for cid in sorted(COLLECTOR_PRICE_HISTORY_SOURCE_IDS))
+
+
+def _rank_key_body() -> str:
+    checked = ", ".join(
+        ["doc->'created_at'"]
+        + [f"meta->'{key}'" for key in _SOURCE_RANK_METADATA_KEYS]
+        + [f"norm->'{key}'" for key in _SOURCE_RANK_NORMALIZED_ROW_KEYS]
+    )
+
+    def first(*paths: str) -> str:
+        return "COALESCE(" + ", ".join(f"NULLIF({path}, '')" for path in paths) + ", '')"
+
+    return f"""
+DECLARE
+    doc jsonb := stored || '{{}}'::jsonb;
+    meta jsonb := doc->'metadata';
+    norm jsonb := meta->'normalized_row';
+    sid text := doc->>'source_id';
+    cid text := doc->>'connector_id';
+    run text := {first("meta->>'source_ingest_run_id'", "meta->>'ingest_run_id'")};
+    dataset text := {first("meta->>'dataset'", "norm->>'dataset'")};
+    symbol text := {first("meta->>'symbol'", "norm->>'symbol'")};
+    available text := {first("meta->>'available_time'", "meta->>'date'", "norm->>'available_time'", "norm->>'date'")};
+    created text := COALESCE(doc->>'created_at', '');
+    session text := '';
+    is_price text;
+    field jsonb;
+BEGIN
+    IF COALESCE(jsonb_typeof(doc->'source_id'), '') <> 'string'
+       OR COALESCE(jsonb_typeof(doc->'connector_id'), '') <> 'string'
+       OR sid <> BTRIM(sid, {_PY_STRIP_CHARS_SQL}) OR cid <> BTRIM(cid, {_PY_STRIP_CHARS_SQL})
+       OR {_RECORD_ID_SOURCE_ID} IS DISTINCT FROM sid
+       OR symbol ~ '[^\\x01-\\x7f]' THEN
+        RETURN NULL;
+    END IF;
+    FOREACH field IN ARRAY ARRAY[{checked}] LOOP
+        IF jsonb_typeof(field) NOT IN ('null', 'string') THEN
+            RETURN NULL;
+        END IF;
+    END LOOP;
+    symbol := UPPER(BTRIM(symbol, {_PY_STRIP_CHARS_SQL}) COLLATE "C");
+    IF cid IN ({_RANK_HISTORY_IDS}) THEN
+        session := LEFT(COALESCE(NULLIF(meta->>'trade_date', ''), NULLIF(norm->>'trade_date', ''),
+                                 LEFT(COALESCE(meta->>'event_time', ''), 10)), 10);
+    END IF;
+    is_price := CASE WHEN dataset = 'tw_price_daily' OR RIGHT(dataset, 12) = '_price_daily' THEN '1' ELSE '0' END;
+    -- The separators must sort below every character, and a btree entry has a size limit.
+    IF (cid || run || symbol || session || available || created || sid) ~ '[\\x01\\x02]'
+       OR OCTET_LENGTH(cid || run || symbol || session || available || created || sid) > 1500 THEN
+        RETURN NULL;
+    END IF;
+    RETURN concat_ws(chr(1), cid, CASE part WHEN 'run' THEN run WHEN 'symbol' THEN symbol END,
+                     is_price, session, available, created, sid);
+END
+"""
+
+
+def _rank_key(function: str, part: str) -> str:
+    return f"({function}(record_id, payload, '{part}') COLLATE \"C\")"
+
+
+def _rank_index_specs(function: str) -> tuple[tuple[str, str], ...]:
+    """Ordered rank keys for the winner per connector, per accepted run and per symbol; and the unrankable rows."""
+    ordered = tuple(
+        (name, f"({_rank_key(function, part)}) WHERE record_type = 'source_record'")
+        for name, part in (
+            ("source_evidence_rank_v1_idx", ""),
+            ("source_evidence_rank_run_v1_idx", "run"),
+            ("source_evidence_rank_symbol_v1_idx", "symbol"),
+        )
+    )
+    return ordered + ((
+        "source_evidence_rank_irregular_v1_idx",
+        f"(append_id) WHERE record_type = 'source_record' AND {_rank_key(function, '')} IS NULL",
+    ),)
+
+
 _DEDUPE_FIELDS_BY_RECORD_TYPE: Dict[str, str] = {
     "source_record": "source_dedupe_key",
     "evidence_item": "evidence_dedupe_key",
@@ -168,15 +272,6 @@ _CONCURRENT_LOOKUP_INDEX_SPECS: tuple[tuple[str, str], ...] = (
         "WHERE record_type = 'source_record'",
     ),
 )
-# The metadata keys ``SourceIngestionRuntime._source_record_rank_key`` reads; the latest-record scan transfers only
-# these, so a key added to that rule must be added here.
-_SOURCE_RANK_METADATA_KEYS = (
-    "source_ingest_run_id", "ingest_run_id", "dataset", "symbol", "available_time", "date", "trade_date", "event_time",
-)
-_SOURCE_RANK_NORMALIZED_ROW_KEYS = ("dataset", "symbol", "available_time", "date", "trade_date")
-_SOURCE_RANK_SCAN_PAGE = 1000
-
-
 def _jsonb_pick(source: str, keys: tuple[str, ...]) -> str:
     return "jsonb_build_object(" + ", ".join(f"'{key}', {source}->'{key}'" for key in keys) + ")"
 
@@ -374,6 +469,7 @@ class PostgresSourceEvidenceRepository(InMemoryEvidenceRepository):
         self.startup_facts: Dict[str, Any] = {}
         # What the schema bootstrap did (ddl_skipped, ddl_attempts, ...); merged into the construction stage facts.
         self._bootstrap_facts: Dict[str, Any] = {}
+        self.irregular_source_record_count: int | None = None
         # Lazy mode only, never filled at construction.  ``_lazy_inprocess_scope`` (keyed by record type, tenant and
         # id, as the replay keyed records) holds this process's writes whose key or tenant is not round-trip exact
         # through JSON/jsonb (float, object/array, ...): the replay indexed those by ``str()`` of the in-process value,
@@ -744,7 +840,13 @@ class PostgresSourceEvidenceRepository(InMemoryEvidenceRepository):
         pg_index.indisready first; if an index exists but is not valid/ready,
         drop it with DROP INDEX CONCURRENTLY IF EXISTS and rebuild it.
         """
-        index_names = tuple(name for name, _ in _CONCURRENT_LOOKUP_INDEX_SPECS)
+        function = self._rank_key_function()
+        conn.execute(
+            f"CREATE OR REPLACE FUNCTION {function}(record_id TEXT, stored JSONB, part TEXT) RETURNS TEXT "
+            f"LANGUAGE plpgsql IMMUTABLE PARALLEL SAFE AS $rank${_rank_key_body()}$rank$"
+        )
+        index_specs = _CONCURRENT_LOOKUP_INDEX_SPECS + _rank_index_specs(function)
+        index_names = tuple(name for name, _ in index_specs)
         rows = conn.execute(
             """
             SELECT c.relname, i.indisvalid, i.indisready
@@ -769,7 +871,7 @@ class PostgresSourceEvidenceRepository(InMemoryEvidenceRepository):
             if isinstance(name, str) and isinstance(valid, bool) and isinstance(ready, bool):
                 index_states[name] = (valid, ready)
 
-        for index_name, index_expr in _CONCURRENT_LOOKUP_INDEX_SPECS:
+        for index_name, index_expr in index_specs:
             qualified_index = (
                 _quote_pg(f"{self.schema}.{index_name}")
                 if self.schema
@@ -813,6 +915,9 @@ class PostgresSourceEvidenceRepository(InMemoryEvidenceRepository):
             conn.execute(
                 f"CREATE INDEX CONCURRENTLY IF NOT EXISTS {index_name} ON {self.table} {index_expr}"
             )
+
+    def _rank_key_function(self) -> str:
+        return _quote_pg(f"{self.schema or 'public'}.{_RANK_KEY_FUNCTION}")
 
     def _stored_size_facts(self) -> Dict[str, Any]:
         """Planner row estimate and on-disk bytes: catalogue reads whose cost does not grow with the table."""
@@ -1377,36 +1482,84 @@ class PostgresSourceEvidenceRepository(InMemoryEvidenceRepository):
         count, append_ids, versions = rows[0]
         return int(count), int(append_ids), int(versions)
 
-    def iter_source_record_rank_rows(
-        self, page_size: int = _SOURCE_RANK_SCAN_PAGE
-    ) -> Iterator[tuple[str, str, str, Any, Dict[str, Any]]]:
-        """``(record_id, source_id, connector_id, created_at, rank metadata)``, one row per bare source_id.
+    def latest_source_record_candidates(
+        self, latest_run_by_connector: Mapping[str, str], active_symbols: Iterable[str]
+    ) -> tuple[list[tuple[str, str, str, Any, Dict[str, Any]]], int]:
+        """``(record_id, source_id, connector_id, created_at, rank metadata)`` rows that contain every connector's
+        winner, and the number of distinct source_ids.
 
-        Keyset pages over ``source_evidence_object_id_lookup_idx``; only one page is held.  As in the full list
-        keyed by source_id, the last appended row of a source_id shared between tenants is the one that counts.
+        Per connector at most one row overall, one in the accepted run, and one per active symbol; plus every
+        irregular row.  A connector's winner is the top row of the filter matching its own run and symbol flags, so
+        it is always among them.  As in the full list keyed by source_id, only the last appended row of a source_id
+        counts.
         """
         metadata = "payload->'metadata'"
         row_object = f"{metadata}->'normalized_row'"
         projection = (
+            f"record_id, payload->>'source_id', payload->>'connector_id', payload->>'created_at', "
             f"{_jsonb_pick(metadata, _SOURCE_RANK_METADATA_KEYS)} || jsonb_build_object('normalized_row', "
             f"{_jsonb_pick(row_object, _SOURCE_RANK_NORMALIZED_ROW_KEYS)})"
         )
-        cursor = ""
-        while True:
-            rows = self._query_rows(
-                f"SELECT DISTINCT ON ({_OBJECT_ID_EXPR}) record_id, {_OBJECT_ID_EXPR}, "
-                f"{_SOURCE_CONNECTOR_EXPR}, payload->>'created_at', {projection} "
-                f"FROM {self.table} WHERE record_type = 'source_record' AND {_OBJECT_ID_EXPR} > %s "
-                f"ORDER BY {_OBJECT_ID_EXPR}, append_id DESC LIMIT %s",
-                (cursor, page_size),
+        function = self._rank_key_function()
+        key, run_key, symbol_key = (_rank_key(function, part) for part in ("", "run", "symbol"))
+        # A scalar subquery stays a per-row index probe; NOT EXISTS could be planned as a join over the whole table.
+        current = (
+            f"o.append_id >= (SELECT n.append_id FROM {self.table} n WHERE n.record_type = 'source_record' "
+            f"AND {_OBJECT_ID_EXPR} = o.payload->>'source_id' ORDER BY n.append_id DESC LIMIT 1)"
+        )
+
+        def top(column: str, prefix: str, extra: str = "TRUE") -> str:
+            """The highest current row whose key starts with ``prefix``."""
+            return (
+                f"CROSS JOIN LATERAL (SELECT o.append_id FROM {self.table} o WHERE o.record_type = 'source_record' "
+                f"AND {column} >= {prefix} || chr(1) AND {column} < {prefix} || chr(2) AND {extra} AND {current} "
+                f"ORDER BY {column} DESC LIMIT 1) t"
             )
-            for record_id, source_id, connector_id, created_at, rank_metadata in rows:
-                if isinstance(rank_metadata, str):
-                    rank_metadata = json.loads(rank_metadata)
-                yield record_id, source_id, connector_id, created_at, rank_metadata
-            if len(rows) < page_size:
-                return
-            cursor = rows[-1][1]
+
+        def next_connector(after: str) -> str:
+            return (
+                f"SELECT split_part({key}, chr(1), 1) FROM {self.table} "
+                f"WHERE record_type = 'source_record' AND {key} >= {after} ORDER BY {key} LIMIT 1"
+            )
+
+        runs = [(str(cid), str(run)) for cid, run in latest_run_by_connector.items() if run]
+        symbols = sorted(active_symbols)
+        accepted = "c.cid || chr(1) || r.run"
+        # The connector list is a skip scan of the rank index: one seek per connector.
+        sql = (
+            f"WITH RECURSIVE c(cid) AS (({next_connector(chr(39) * 2)}) "
+            f"UNION ALL SELECT ({next_connector('c.cid || chr(2)')}) FROM c WHERE c.cid IS NOT NULL), "
+            "r(cid, run) AS (SELECT * FROM unnest(%s::text[], %s::text[])), "
+            "s(symbol) AS (SELECT unnest(%s::text[])), "
+            "top(append_id) AS ("
+            f"SELECT t.append_id FROM c {top(key, 'c.cid')} "
+            f"UNION SELECT t.append_id FROM c JOIN r USING (cid) {top(run_key, accepted)} "
+            f"UNION SELECT t.append_id FROM c CROSS JOIN s {top(symbol_key, 'c.cid || chr(1) || s.symbol')} "
+            # Accepted run and active symbol together: read through the run index, since a run is small.
+            f"UNION SELECT t.append_id FROM c JOIN r USING (cid) "
+            f"{top(run_key, accepted, f'split_part({symbol_key}, chr(1), 2) IN (SELECT symbol FROM s)')}"
+            f") SELECT {projection} FROM {self.table} WHERE append_id = ANY(ARRAY(SELECT append_id FROM top))"
+        )
+        candidates = self._query_rows(sql, ([cid for cid, _ in runs], [run for _, run in runs], symbols))
+        irregular = self._query_rows(
+            f"SELECT {projection}, {current} FROM {self.table} o "
+            f"WHERE o.record_type = 'source_record' AND {key} IS NULL",
+            (),
+        )
+        self.irregular_source_record_count = len(irregular)
+        # Regular rows carry their source_id in record_id (an index-only read); irregular ones bring their own.
+        count = self._query_rows(
+            f"SELECT COUNT(*) FROM (SELECT {_RECORD_ID_SOURCE_ID} FROM {self.table} "
+            "WHERE record_type = 'source_record' AND record_id <> ALL(%s::text[]) "
+            "UNION SELECT unnest(%s::text[])) AS ids",
+            ([row[0] for row in irregular], [row[1] for row in irregular if row[1]]),
+        )[0][0]
+        rows = [tuple(row) for row in candidates] + [tuple(row[:5]) for row in irregular if row[5] and row[1]]
+        return [
+            (record_id, source_id, connector_id, created_at,
+             json.loads(rank) if isinstance(rank, str) else rank)
+            for record_id, source_id, connector_id, created_at, rank in sorted(rows, key=lambda row: row[1])
+        ], int(count)
 
     def get_source_records_by_record_id(self, record_ids: Sequence[str]) -> Dict[str, SourceRecord]:
         """Full records for stored ``record_id`` values (unique index); a row that is gone is an error."""
