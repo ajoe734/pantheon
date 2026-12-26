@@ -5,10 +5,8 @@
   "reviewer": "Codex2",
   "target_repo": "pantheon",
   "base_branch": "dev",
-  "base_dev_sha": "550db790ce",
-  "problem_register_classes": [
-    "R1"
-  ],
+  "base_dev_sha": "3dd3884dc9247546a0d3aa09bba9d6f703902ef8",
+  "problem_register_classes": ["R1"],
   "delivery_states": {
     "merged": false,
     "deployed": false,
@@ -17,7 +15,8 @@
   "root_cause": {
     "hosted_observation": "2026-12-26T21:40Z on hosted dev FE de1ea94c0b / BFF f393f43e81: GET research-worker-gateway-compute-svc:8103/api/research-worker-gateway/capabilities returned statsmodels_mcp_enabled=true, statsmodels_real_backend_enabled=true, statsmodels_invocable=false, invocable_tools=[], reason=sandbox_isolation_unavailable (rlimit_isolation=true, statsmodels 0.15.0 installed, unshare user/net namespace denied).",
     "verified_host_mechanism": "On Ubuntu 24.04.4 LTS (kernel 7.0.0-1021-gcp, kernel.unprivileged_userns_clone=1, kernel.apparmor_restrict_unprivileged_userns=1, user.max_user_namespaces=2147483647) with Docker Engine 29.7.2 (containerd 2.3.4, runc 1.4.3, SecurityOptions=[apparmor, seccomp profile=builtin, cgroupns]), AppArmor docker-default (enforce) permits unshare(CLONE_NEWUSER|CLONE_NEWNET). Only Docker's built-in default seccomp profile (moby/profiles@seccomp/v0.2.3) blocks unshare without CAP_SYS_ADMIN.",
-    "secondary_finding_fixed_in_scope": "Inside services/research/Dockerfile (no USER directive, container uid=0), sandbox.py previously invoked unshare --user --map-current-user --net directly as root, mapping outer uid=0 to inner uid=0 with CapEff=000001ffffffffff (including CAP_DAC_OVERRIDE), which bypassed chmod 0400/0500 read-only input staging (input_write='WRITABLE_UNEXPECTEDLY'). Fixed in services/research-worker-gateway/sandbox.py by dropping root (os.geteuid()==0) worker children to 65534:65534 (nobody:nogroup) in preexec_fn (setgroups([]), setgid(65534), setuid(65534)) before execing unshare, using group-scoped 0750/0550/0440 read-only staging (0:65534) and 0700 tmp (65534:65534). Non-root callers keep 0700/0500/0400 unchanged. Preserves hosted /data/research-worker-gateway volume ownership without setting container-level user:."
+    "secondary_finding_fixed_in_scope": "Inside services/research/Dockerfile (uid=0), sandbox.py previously mapped outer uid=0 to inner uid=0 with CapEff=000001ffffffffff (CAP_DAC_OVERRIDE), bypassing chmod 0400/0500 read-only input staging. Fixed in sandbox.py by dropping root (os.geteuid()==0) worker children to 65534:65534 (nobody:nogroup) in preexec_fn before unshare, using 0750/0550/0440 read-only staging (0:65534) and 0700 tmp (65534:65534). Non-root callers keep 0700/0500/0400 unchanged.",
+    "pr9411_review_finding_fixed": "Codex2 reopened PR #9411 @ abbbe4d9f1 because research-worker-gateway-compute-svc mounted only its own data volume without the governed market store required by _default_governed_verifier (snapshot_manifest_digest + verify_series_bound_to_owner_bars), and prior positive container evidence stubbed _governed_verifier. Fixed by mounting existing source-ingest-data:/data/source-ingest:ro with GOVERNED_MARKET_STORE_ROOT on research-worker-gateway-compute-svc only, adding compose regression and unstubbed verifier unit tests, and re-running all disposable-container cases with verifier_stubbed=false."
   },
   "seccomp_provenance": {
     "profile_path": "services/research-worker-gateway/seccomp-compute-sandbox.json",
@@ -32,51 +31,74 @@
     "upstream_baseline_sha256": "536529b665dd0972c37bfb569f5d4ac8a53592e7b00752bc39ff063ca9864c74",
     "upstream_baseline_bytes": 13470,
     "upstream_baseline_rule_count": 33,
-    "docker_engine_pin": "moby/moby@6a43e3d5afddf4111da0f864bbc7cae5d7e95001 (Docker Engine 29.7.2 go.mod requires github.com/moby/profiles/seccomp v0.2.3)",
+    "docker_engine_pin": "moby/moby@6a43e3d5afddf4111da0f864bbc7cae5d7e95001 (Docker Engine 29.7.2 requires github.com/moby/profiles/seccomp v0.2.3)",
     "license": "Apache-2.0",
     "added_rule_count": 1,
     "added_rule": {
-      "names": [
-        "unshare"
-      ],
+      "names": ["unshare"],
       "action": "SCMP_ACT_ALLOW",
-      "args": [
-        {
-          "index": 0,
-          "value": 1342177280,
-          "op": "SCMP_CMP_EQ"
-        }
-      ],
+      "args": [{"index": 0, "value": 1342177280, "op": "SCMP_CMP_EQ"}],
       "flag_meaning": "CLONE_NEWUSER (0x10000000) | CLONE_NEWNET (0x40000000) == 0x50000000 (1342177280)"
     },
     "other_syscalls_flags_caps_modified": false,
     "byte_exact_baseline_verified_by": "scripts/test_persona_tool_mcp_runtime_compose_contract.py::PersonaToolMcpRuntimeCompose::test_compute_worker_seccomp_profile_is_minimal_traceable_diff_from_moby_default"
   },
+  "governed_market_store_wiring": {
+    "service_modified": "research-worker-gateway-compute-svc",
+    "environment_added": {
+      "GOVERNED_MARKET_STORE_ROOT": "${GOVERNED_MARKET_STORE_ROOT:-/data/source-ingest/market_data_store}"
+    },
+    "volumes_added": ["source-ingest-data:/data/source-ingest:ro"],
+    "tokens_or_new_volumes_added": false,
+    "source_ingest_controller_token_env_present": false,
+    "authorized_source_rationale": "Matches all 7 existing read-only compose consumers (research-orchestrator-svc, persona, search-svc, training-session-svc, registry, paper-fleet-reconciler, paper-signal-producer). volume.subpath=market_data_store was evaluated and rejected because Docker Engine fails container creation (lstat market_data_store: no such file or directory) on fresh empty volumes before source-ingest populates the directory; mounting the volume :ro starts cleanly and fails closed (503 governed_dataset_unverifiable) until populated.",
+    "child_isolation_proof": {
+      "source_ingest_write": "denied:30 (EROFS)",
+      "controller_token_read_0600_sentinel": "denied:13 (EACCES)",
+      "governed_market_store_root_in_child_env": false,
+      "outbound_network_egress": "blocked:101 (ENETUNREACH)"
+    }
+  },
   "compose_deploy_path_check": {
     "service_modified": "research-worker-gateway-compute-svc",
-    "security_opt": [
-      "seccomp=./services/research-worker-gateway/seccomp-compute-sandbox.json"
-    ],
+    "security_opt": ["seccomp=./services/research-worker-gateway/seccomp-compute-sandbox.json"],
+    "governed_market_store_root": "${GOVERNED_MARKET_STORE_ROOT:-/data/source-ingest/market_data_store}",
+    "source_ingest_mount": "source-ingest-data:/data/source-ingest:ro",
     "other_services_modified": [],
     "privileged": false,
     "cap_add": [],
     "unconfined_used": false,
     "compose_config_quiet": "docker compose -f docker-compose.yml config --quiet -> exit 0",
-    "foreign_cwd_no_interpolate_json": "(cd /tmp && docker compose -p pantheon -f \"$(pwd)/docker-compose.yml\" config --no-interpolate --no-env-resolution --format json) -> exit 0, compute security_opt preserved, stock gateway and orchestrator have no security_opt",
-    "relative_path_run_check": "docker compose -f ... run --rm tested with both repo cwd and /tmp cwd using both ':' and '=' separators (rc=0, unshare -Urn succeeds, unshare -U denied)",
-    "deploy_script_path": "scripts/deploy_nonprod_vm.sh executes docker compose -p pantheon -f docker-compose.yml from clean git worktree dev-root where services/research-worker-gateway/seccomp-compute-sandbox.json is tracked"
+    "foreign_cwd_no_interpolate_json": "(cd /tmp && docker compose -p pantheon -f \"$OLDPWD/docker-compose.yml\" config --no-interpolate --no-env-resolution --format json) -> exit 0; compute has security_opt, GOVERNED_MARKET_STORE_ROOT, and read-only source-ingest-data:/data/source-ingest; stock research-worker-gateway-svc has none of them; research-orchestrator-svc has no security_opt",
+    "deploy_script_path": "scripts/deploy_nonprod_vm.sh runs docker compose -p pantheon -f docker-compose.yml from clean git worktree dev-root where seccomp-compute-sandbox.json is tracked"
   },
   "container_verification": {
     "launcher": "scripts/disposable_container.py (--rm, bounded foreground)",
     "image": "rc3-ac1-test:local (services/research/Dockerfile; Python 3.11.18, statsmodels 0.15.0, numpy 2.4.6, pandas 3.0.6, util-linux 2.41.5)",
+    "verifier_stubbed": false,
+    "snapshot_fixture": {
+      "kind": "real 120-trading-day 2-symbol DailyBarsStore (2330.TW, 2317.TW) ending 2026-11-24 with persist_verified_actions([]) and mode-0600 controller_token sentinel",
+      "snapshot_id": "gmd-2026-11-24-103b4bd484112f9760ee1b76b7cdff5d604843c6",
+      "dataset_manifest_digest": "sha256:7eb94501e7c2b22fd6861983242baabc7ab55e1f878982e2ddc94ae7e6233026",
+      "as_of": "2026-11-25T12:00:00Z",
+      "analysis_paths": ["cointegration", "var_vecm", "markov_switching"],
+      "seed": 42
+    },
     "limits": {
       "docker_memory": "1536m",
       "RESEARCH_WORKER_GATEWAY_MAX_ACTIVE_JOBS": 1,
       "RESEARCH_WORKER_GATEWAY_SANDBOX_MEMORY_MB": 1024
     },
-    "negative_case_a_default_seccomp": {
+    "reproducible_commands": {
+      "staging_note": "Host worktree files carry mode 0600 (private umask). Copy services/research-worker-gateway/*.py into $STAGE/gw with mode 0644, generate the 120-day DailyBarsStore into $STAGE/source-ingest/market_data_store (dirs 0755, files 0644) plus mode-0600 $STAGE/source-ingest/controller_token, write snapshot args JSON to $STAGE/args.json, and mount $STAGE/verify_cases.py at /stage/verify_cases.py (read-only).",
+      "case_a": "python3 scripts/disposable_container.py rwg-iso-case-a 1 --rm --memory 1536m -e RESEARCH_WORKER_GATEWAY_STATSMODELS_MCP_ENABLED=true -e PANTHEON_STATSMODELS_BACKEND=real -e RESEARCH_WORKER_GATEWAY_AUTH_TOKEN=rwg-disposable-token -e RESEARCH_WORKER_GATEWAY_MAX_ACTIVE_JOBS=1 -e RESEARCH_WORKER_GATEWAY_SANDBOX_MEMORY_MB=1024 -e RESEARCH_WORKER_GATEWAY_DATA_DIR=/tmp/rwg-data -e GOVERNED_MARKET_STORE_ROOT=/data/source-ingest/market_data_store -e PYTHONPATH=/workspace:/workspace/services/research-worker-gateway -v \"$STAGE/gw:/workspace/services/research-worker-gateway:ro\" -v \"$STAGE/source-ingest:/data/source-ingest:ro\" -v \"$STAGE:/stage:ro\" rc3-ac1-test:local python /stage/verify_cases.py A",
+      "case_b": "python3 scripts/disposable_container.py rwg-iso-case-b 1 --rm --memory 1536m --security-opt \"seccomp=$PWD/services/research-worker-gateway/seccomp-compute-sandbox.json\" -e RESEARCH_WORKER_GATEWAY_STATSMODELS_MCP_ENABLED=true -e PANTHEON_STATSMODELS_BACKEND=real -e RESEARCH_WORKER_GATEWAY_AUTH_TOKEN=rwg-disposable-token -e RESEARCH_WORKER_GATEWAY_MAX_ACTIVE_JOBS=1 -e RESEARCH_WORKER_GATEWAY_SANDBOX_MEMORY_MB=1024 -e RESEARCH_WORKER_GATEWAY_DATA_DIR=/tmp/rwg-data -e GOVERNED_MARKET_STORE_ROOT=/data/source-ingest/market_data_store -e PYTHONPATH=/workspace:/workspace/services/research-worker-gateway -v \"$STAGE/gw:/workspace/services/research-worker-gateway:ro\" -v \"$STAGE:/stage:ro\" rc3-ac1-test:local python /stage/verify_cases.py B",
+      "case_b2": "python3 scripts/disposable_container.py rwg-iso-case-b2 1 --rm --memory 1536m --security-opt \"seccomp=$PWD/services/research-worker-gateway/seccomp-compute-sandbox.json\" -e RESEARCH_WORKER_GATEWAY_STATSMODELS_MCP_ENABLED=false -e PANTHEON_STATSMODELS_BACKEND=real -e RESEARCH_WORKER_GATEWAY_AUTH_TOKEN=rwg-disposable-token -e RESEARCH_WORKER_GATEWAY_MAX_ACTIVE_JOBS=1 -e RESEARCH_WORKER_GATEWAY_SANDBOX_MEMORY_MB=1024 -e RESEARCH_WORKER_GATEWAY_DATA_DIR=/tmp/rwg-data -e GOVERNED_MARKET_STORE_ROOT=/data/source-ingest/market_data_store -e PYTHONPATH=/workspace:/workspace/services/research-worker-gateway -v \"$STAGE/gw:/workspace/services/research-worker-gateway:ro\" -v \"$STAGE/source-ingest:/data/source-ingest:ro\" -v \"$STAGE:/stage:ro\" rc3-ac1-test:local python /stage/verify_cases.py B2",
+      "case_c": "python3 scripts/disposable_container.py rwg-iso-case-c 1 --rm --memory 1536m --security-opt \"seccomp=$PWD/services/research-worker-gateway/seccomp-compute-sandbox.json\" -e RESEARCH_WORKER_GATEWAY_STATSMODELS_MCP_ENABLED=true -e PANTHEON_STATSMODELS_BACKEND=real -e RESEARCH_WORKER_GATEWAY_AUTH_TOKEN=rwg-disposable-token -e RESEARCH_WORKER_GATEWAY_MAX_ACTIVE_JOBS=1 -e RESEARCH_WORKER_GATEWAY_SANDBOX_MEMORY_MB=1024 -e RESEARCH_WORKER_GATEWAY_DATA_DIR=/tmp/rwg-data -e GOVERNED_MARKET_STORE_ROOT=/data/source-ingest/market_data_store -e PYTHONPATH=/workspace:/workspace/services/research-worker-gateway -v \"$STAGE/gw:/workspace/services/research-worker-gateway:ro\" -v \"$STAGE/source-ingest:/data/source-ingest:ro\" -v \"$STAGE:/stage:ro\" rc3-ac1-test:local python /stage/verify_cases.py C"
+    },
+    "case_a_default_seccomp_with_ro_store": {
       "passed": true,
-      "security_profile": "docker default (no custom seccomp)",
+      "verifier_stubbed": false,
       "sandbox_isolation": {
         "available": false,
         "network_isolation": "unavailable",
@@ -91,12 +113,14 @@
         "invocable_tools": [],
         "reason": "sandbox_isolation_unavailable"
       },
-      "checks": "tools/list=[], tools/call quant_research_run_diagnostics -> 503 sandbox_isolation_unavailable, jobs_created=0, qlib -> activation_deferred, stub -> stub_worker_forbidden, missing auth -> 401, wrong auth -> 403",
-      "cgroup_memory_peak_bytes": 64389120
+      "tools_list": [],
+      "checks": "statsmodels_call=503 sandbox_isolation_unavailable, jobs_created=0, qlib=activation_deferred, stub=stub_worker_forbidden, missing_auth=401, wrong_auth=403",
+      "cgroup_memory_peak_bytes": 77910016,
+      "cgroup_memory_peak_mib": 74.3
     },
-    "negative_case_b_mcp_disabled_with_seccomp": {
+    "case_b_narrow_seccomp_without_store": {
       "passed": true,
-      "security_profile": "seccomp-compute-sandbox.json",
+      "verifier_stubbed": false,
       "sandbox_isolation": {
         "available": true,
         "network_isolation": "linux_unshare_unprivileged_user_netns",
@@ -105,18 +129,29 @@
         "reason": "ok"
       },
       "mcp_facade": {
-        "statsmodels_mcp_enabled": false,
-        "statsmodels_real_backend_enabled": false,
-        "statsmodels_invocable": false,
-        "invocable_tools": [],
-        "reason": "research_worker_connector_disabled"
+        "statsmodels_mcp_enabled": true,
+        "statsmodels_real_backend_enabled": true,
+        "statsmodels_invocable": true,
+        "invocable_tools": ["quant_research_run_diagnostics"],
+        "reason": "ok"
       },
-      "checks": "tools/list=[]"
+      "tools_list": ["quant_research_run_diagnostics"],
+      "checks": "statsmodels_call=503 governed_dataset_unverifiable, jobs_created=0",
+      "cgroup_memory_peak_bytes": 66318336,
+      "cgroup_memory_peak_mib": 63.25
     },
-    "positive_case_c_narrow_seccomp_and_root_privilege_drop": {
+    "case_b2_narrow_seccomp_mcp_disabled": {
       "passed": true,
-      "staging_note": "Host worktree files carry mode 0600 (private worker umask); gateway *.py files were staged read-only with mode 0644 matching the built Docker image layout (/workspace/services/research-worker-gateway) while leaving the rest of the image /workspace untouched.",
-      "governed_verifier_note": "First verified unstubbed _default_governed_verifier fails closed with governed_dataset_unverifiable when no market store is mounted; then stubbed only the _governed_verifier snapshot-digest seam (matching conftest.py) so real isolated statsmodels 0.15.0 execution ran end-to-end over live HTTP POST /mcp.",
+      "verifier_stubbed": false,
+      "sandbox_isolation": {"available": true, "network_isolation": "linux_unshare_unprivileged_user_netns", "rlimit_isolation": true, "reason": "ok"},
+      "mcp_facade": {"statsmodels_mcp_enabled": false, "statsmodels_real_backend_enabled": true, "statsmodels_invocable": false, "invocable_tools": [], "reason": "research_worker_connector_disabled"},
+      "tools_list": [],
+      "cgroup_memory_peak_bytes": 46338048,
+      "cgroup_memory_peak_mib": 44.19
+    },
+    "case_c_narrow_seccomp_with_ro_store_unstubbed": {
+      "passed": true,
+      "verifier_stubbed": false,
       "container_proc_posture": {
         "apparmor": "docker-default (enforce)",
         "Seccomp": "2",
@@ -125,17 +160,17 @@
         "cap_sys_admin_bit": 0
       },
       "negative_unshare_flags_denied": {
-        "user_only": "rc=1 unshare: unshare failed: Operation not permitted",
-        "net_only": "rc=1 unshare: unshare failed: Operation not permitted",
-        "user_mount": "rc=1 unshare: unshare failed: Operation not permitted",
-        "user_net_mount": "rc=1 unshare: unshare failed: Operation not permitted",
-        "user_net_pid": "rc=1 unshare: unshare failed: Operation not permitted",
-        "user_net_uts": "rc=1 unshare: unshare failed: Operation not permitted",
-        "user_net_ipc": "rc=1 unshare: unshare failed: Operation not permitted",
-        "user_net_cgroup": "rc=1 unshare: unshare failed: Operation not permitted"
+        "user_only": "rc=1 Operation not permitted",
+        "net_only": "rc=1 Operation not permitted",
+        "user_mount": "rc=1 Operation not permitted",
+        "user_net_mount": "rc=1 Operation not permitted",
+        "user_net_pid": "rc=1 Operation not permitted",
+        "user_net_uts": "rc=1 Operation not permitted",
+        "user_net_ipc": "rc=1 Operation not permitted",
+        "user_net_cgroup": "rc=1 Operation not permitted"
       },
       "inner_userns_checks": [
-        "mount -t tmpfs tmpfs /mnt -> rc=32 permission denied",
+        "mount -t tmpfs tmpfs /mnt -> rc=32 must be superuser to use mount",
         "unshare --mount true -> rc=1 Operation not permitted",
         "unshare --user true -> rc=1 Operation not permitted"
       ],
@@ -145,55 +180,43 @@
         "gid": 65534,
         "cap_eff": "0000000000000000",
         "input_read_ok": true,
-        "input_write": "readonly_ok",
-        "input_chmod": "readonly_ok",
+        "input_write": "readonly_ok:13",
+        "input_chmod": "readonly_ok:1",
+        "source_ingest_write": "denied:30",
+        "controller_token_read": "denied:13",
         "public_egress_1_1_1_1_80": "blocked:101",
         "metadata_egress_169_254_169_254_80": "blocked:101",
         "leaked_secrets": [],
-        "rlimits": {
-          "RLIMIT_AS": [1073741824, 1073741824],
-          "RLIMIT_CPU": [30, 30],
-          "RLIMIT_FSIZE": [10485760, 10485760],
-          "RLIMIT_NOFILE": [256, 256]
-        },
+        "rlimits": {"RLIMIT_AS": [1073741824, 1073741824], "RLIMIT_CPU": [30, 30], "RLIMIT_FSIZE": [10485760, 10485760], "RLIMIT_NOFILE": [256, 256]},
         "timeout_outcome": "timeout",
         "output_cap_outcome": "output_limit_exceeded",
         "workspace_cleaned": true
       },
+      "probe": {"passed": true, "read_only": true, "reason": null},
       "mcp_and_statsmodels_checks": {
-        "probe_passed": true,
-        "probe_read_only": true,
-        "missing_governance_decision_id": "host_context_required",
-        "unstubbed_governed_verifier_reason": "governed_dataset_unverifiable",
-        "qlib_deferred_refusal": "activation_deferred",
-        "stub_refusal": "stub_worker_forbidden",
-        "versions": {
-          "numpy": "2.4.6",
-          "pandas": "3.0.6",
-          "python": "3.11.18",
-          "statsmodels": "0.15.0"
+        "versions": {"numpy": "2.4.6", "pandas": "3.0.6", "python": "3.11.18", "statsmodels": "0.15.0"},
+        "result_keys": ["cointegration", "markov_switching", "var_vecm"],
+        "result_digest": "sha256:15e060df92f322c37051d113e1e1ffd33877ee322a42b705c6c36f323acf5da2",
+        "reproducible": {"reproducible": true, "exact_result_digest_match": true, "abs_tol": 1e-9, "rel_tol": 1e-7, "max_abs_diff": 0.0, "mismatches": []},
+        "duration_ms_a": 9336,
+        "duration_ms_b": 7284,
+        "owner_readback_status": 200,
+        "cross_tenant_readback_status": 403,
+        "unscoped_readback_status": 403,
+        "negatives": {
+          "wrong_digest": [403, "governed_dataset_mismatch"],
+          "tampered_price_series": [403, "governed_series_mismatch"],
+          "unbound_factor_series": [403, "governed_series_unbound"],
+          "missing_governance_decision_id": [403, "host_context_required"],
+          "qlib_deferred": [403, "activation_deferred"],
+          "stub_forbidden": [403, "stub_worker_forbidden"],
+          "missing_auth": 401,
+          "wrong_auth": 403
         },
-        "result_keys": [
-          "cointegration",
-          "markov_switching",
-          "var_vecm"
-        ],
-        "result_digest": "sha256:d5a3b9326a4fcd7956a0ebd461caec1a0b6cbb31a56d23bf7bb6796151b31c54",
-        "owner_readback_status_and_cross_tenant_403": true,
-        "unscoped_get_403": true,
-        "reproducible": {
-          "reproducible": true,
-          "exact_result_digest_match": true,
-          "abs_tol": 1e-9,
-          "rel_tol": 1e-7,
-          "max_abs_diff": 0.0,
-          "mismatches": []
-        },
-        "duration_ms_a": 11234,
-        "duration_ms_b": 6034
+        "total_persisted_jobs": 2
       },
-      "cgroup_memory_peak_bytes": 366104576,
-      "cgroup_memory_peak_mib": 349.14,
+      "cgroup_memory_peak_bytes": 408813568,
+      "cgroup_memory_peak_mib": 389.88,
       "container_limit_mib": 1536
     }
   },
@@ -201,12 +224,12 @@
     "python_interpreter": "provisioned .venv-pantheon via scripts/dev/provision_python_distribution.py",
     "commands": [
       {
-        "command": "$PANTHEON_PY -m pytest -q scripts/test_persona_tool_mcp_runtime_compose_contract.py scripts/test_compose_memory_limits.py services/research-worker-gateway/tests/test_research_worker_gateway_mcp_sandbox.py services/research-worker-gateway/tests/test_research_worker_gateway_r2_authority.py services/research-worker-gateway/tests/test_research_worker_gateway_compose_activation.py services/research-worker-gateway/tests/test_research_worker_gateway_rejection_policy.py services/research-worker-gateway/tests/test_research_worker_gateway_gate_dispatch.py services/research-worker-gateway/tests/test_research_worker_gateway_http_service.py",
-        "result": "63 passed, 1 warning in 37.16s"
+        "command": ".venv-pantheon/bin/python3 -m pytest -q scripts/test_persona_tool_mcp_runtime_compose_contract.py scripts/test_compose_memory_limits.py scripts/test_paper_runtime_topology_contract.py services/source_ingestion/test_compose_activation.py services/research-worker-gateway/tests/test_research_worker_gateway_mcp_sandbox.py services/research-worker-gateway/tests/test_research_worker_gateway_r2_authority.py services/research-worker-gateway/tests/test_research_worker_gateway_compose_activation.py services/research-worker-gateway/tests/test_research_worker_gateway_rejection_policy.py services/research-worker-gateway/tests/test_research_worker_gateway_gate_dispatch.py services/research-worker-gateway/tests/test_research_worker_gateway_http_service.py",
+        "result": "79 passed, 1 warning"
       },
       {
-        "command": "$PANTHEON_PY -m pytest -q scripts/test_dev_release_artifacts.py -k restore_up_deadline_reads_the_repository_compose",
-        "result": "1 passed, 252 deselected in 19.76s"
+        "command": ".venv-pantheon/bin/python3 -m pytest -q scripts/test_dev_release_artifacts.py -k restore_up_deadline_reads_the_repository_compose",
+        "result": "1 passed, 252 deselected in 28.52s"
       }
     ]
   },
@@ -215,6 +238,7 @@
     "new_services": 0,
     "new_emitters": 0,
     "new_persistent_writers": 0,
+    "new_volumes": 0,
     "manifest_sync_required": false,
     "existing_compute_limits_unchanged": {
       "mem_limit": "1536m",
@@ -224,10 +248,11 @@
       "statsmodels_mcp_enabled_default": "false"
     }
   },
-  "rollback_plan": "Revert this task PR commit (or deploy the previous commit); research-worker-gateway-compute-svc immediately returns to Docker's default seccomp profile (fail-closed sandbox_isolation_unavailable). No host sysctl, AppArmor profile, volume schema, or external service state requires unwinding.",
+  "rollback_plan": "Revert this task PR commit (or deploy the previous commit); research-worker-gateway-compute-svc immediately returns to Docker's default seccomp profile (fail-closed sandbox_isolation_unavailable) and removes the read-only source-ingest-data mount. No host sysctl, AppArmor profile, volume schema, or external service state requires unwinding.",
   "open_risks_and_hosted_acceptance": [
     "No hosted dev state was modified by this task. Coordinator runs read-only GET /api/research-worker-gateway/capabilities and probe_research_worker_mcp against hosted research-worker-gateway-compute-svc:8103 after the normal deploy path serves this commit.",
-    "If hosted dev VM runs a different kernel/AppArmor/LSM policy that additionally restricts unprivileged user namespaces beyond Docker's default seccomp profile, the service will remain fail-closed (sandbox_isolation_unavailable) and that host policy prerequisite must be resolved by the environment owner rather than relaxing container/host security.",
-    "Docker Engine upgrades that update moby/profiles/seccomp past v0.2.3 should periodically refresh the pinned baseline in seccomp-compute-sandbox.json while keeping only the single unshare(0x50000000) SCMP_CMP_EQ rule."
+    "source-ingest-data:/data/source-ingest:ro shares the volume root with mode-0600 root:root controller_token (same as 7 existing read-only compose services). Sandboxed worker children drop to 65534:65534 and cannot read it (verified denied:13 EACCES) or write the :ro mount (verified denied:30 EROFS); separating controller_token onto a dedicated volume is a platform/source-ingest concern outside this compute-only task.",
+    "If hosted dev VM runs a different kernel/AppArmor/LSM policy that restricts unprivileged user namespaces beyond Docker's default seccomp profile, the service remains fail-closed (sandbox_isolation_unavailable) and requires environment-owner resolution rather than relaxing security.",
+    "Docker Engine upgrades that update moby/profiles/seccomp past v0.2.3 should refresh the pinned baseline in seccomp-compute-sandbox.json while keeping only the single unshare(0x50000000) SCMP_CMP_EQ rule."
   ]
 }

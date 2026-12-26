@@ -57,6 +57,16 @@ from sandbox import (  # noqa: E402
     probe_sandbox_isolation,
 )
 
+try:
+    from services.research import governed_market_dataset as _gmd_mod
+
+    _REAL_SNAPSHOT_MANIFEST_DIGEST = _gmd_mod.snapshot_manifest_digest
+    _REAL_VERIFY_SERIES_BOUND_TO_OWNER_BARS = _gmd_mod.verify_series_bound_to_owner_bars
+except Exception:  # pragma: no cover - optional pyarrow absent
+    _gmd_mod = None
+    _REAL_SNAPSHOT_MANIFEST_DIGEST = None
+    _REAL_VERIFY_SERIES_BOUND_TO_OWNER_BARS = None
+
 
 def _load_gateway_module(
     *,
@@ -1375,3 +1385,296 @@ def test_worker_store_update_job_prunes_when_running_jobs_turn_terminal(tmp_path
     job_ids = {job["job_id"] for job in gateway_store.list_jobs()}
     assert len(job_ids) == 2 and job_ids == {"j2", "j3"}
     assert {o["output_id"] for o in gateway_store.list_outputs()} == {"o2", "o3"}
+
+
+def _build_real_governed_store_and_args(
+    store_root: Path,
+    *,
+    days: int = 120,
+    end: str = "2026-11-24",
+    seed: int = 42,
+) -> tuple[str, str, Dict[str, Any]]:
+    import random
+    from datetime import date, datetime, timedelta, timezone
+
+    from services.source_ingestion import daily_bars_store as dbs
+    from services.source_ingestion.corporate_action_reader import persist_verified_actions
+    from services.source_ingestion.daily_bars_store import DailyBarsStore
+
+    assert _gmd_mod is not None and _REAL_SNAPSHOT_MANIFEST_DIGEST is not None
+
+    trade_days: list[str] = []
+    cursor = date.fromisoformat(end)
+    while len(trade_days) < days:
+        if cursor.weekday() < 5:
+            trade_days.append(cursor.isoformat())
+        cursor -= timedelta(days=1)
+    trade_days.sort()
+
+    rng = random.Random(7)
+    x = 100.0
+    closes_2330: list[float] = []
+    closes_2317: list[float] = []
+    for idx in range(days):
+        x = max(20.0, x + rng.gauss(0.15, 0.8))
+        noise = math.sin(idx * 0.3) * 0.25 + rng.gauss(0.0, 0.15)
+        y = 1.8 * x + 12.0 + noise
+        closes_2330.append(round(x, 6))
+        closes_2317.append(round(y, 6))
+
+    store = DailyBarsStore(store_root)
+    for idx, day in enumerate(trade_days):
+        avail = datetime.fromisoformat(day + "T11:00:00+00:00")
+        rows = []
+        for sym, close_val in (("2330.TW", closes_2330[idx]), ("2317.TW", closes_2317[idx])):
+            ohlcv = {
+                "open": close_val,
+                "high": round(close_val + 1.0, 6),
+                "low": round(close_val - 1.0, 6),
+                "close": close_val,
+                "volume": 1000.0,
+                "adjusted": False,
+                "traded_value": 9_000_000.0,
+                "available_time": avail,
+                "trading_status": "traded",
+            }
+            content_hash = dbs._sha({k: (v.isoformat() if isinstance(v, datetime) else v) for k, v in ohlcv.items()})
+            rows.append(
+                {
+                    "market": "TW",
+                    "symbol": sym,
+                    "trade_date": day,
+                    **ohlcv,
+                    "source_id": "s",
+                    "ingest_run_id": f"r-{day}",
+                    "lineage_ref": "r",
+                    "content_hash": content_hash,
+                }
+            )
+        store.write_day(day, rows, ingest_run_id=f"r-{day}")
+    persist_verified_actions(store_root, [])
+
+    now_dt = datetime(2026, 11, 25, 6, 0, tzinfo=timezone.utc)
+    boundary = _gmd_mod.build_market_boundary(store_root, now=now_dt)
+    digest = _REAL_SNAPSHOT_MANIFEST_DIGEST(boundary.snapshot_id, root=store_root)
+    assert digest is not None
+
+    returns_2330 = [0.0] + [closes_2330[i] / closes_2330[i - 1] - 1.0 for i in range(1, len(closes_2330))]
+    args: Dict[str, Any] = {
+        "worker": "statsmodels",
+        "analysis_paths": ["cointegration", "var_vecm", "markov_switching"],
+        "source_dataset_ref": f"daily_bars:{boundary.snapshot_id}",
+        "dataset_manifest_digest": digest,
+        "snapshot_id": boundary.snapshot_id,
+        "as_of": "2026-11-25T12:00:00Z",
+        "price_series": {"2330.TW": closes_2330, "2317.TW": closes_2317},
+        "factor_series": {"2330_RET": returns_2330},
+        "seed": seed,
+        "purpose": "Unstubbed governed verifier check against real DailyBarsStore snapshot.",
+    }
+    return boundary.snapshot_id, digest, args
+
+
+def test_unstubbed_governed_verifier_fails_closed_without_market_store(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    pytest.importorskip("pyarrow")
+    assert _gmd_mod is not None
+    assert _REAL_SNAPSHOT_MANIFEST_DIGEST is not None and _REAL_SNAPSHOT_MANIFEST_DIGEST.__name__ == "snapshot_manifest_digest"
+    assert (
+        _REAL_VERIFY_SERIES_BOUND_TO_OWNER_BARS is not None
+        and _REAL_VERIFY_SERIES_BOUND_TO_OWNER_BARS.__name__ == "verify_series_bound_to_owner_bars"
+    )
+    monkeypatch.setattr(_gmd_mod, "snapshot_manifest_digest", _REAL_SNAPSHOT_MANIFEST_DIGEST)
+    monkeypatch.setattr(_gmd_mod, "verify_series_bound_to_owner_bars", _REAL_VERIFY_SERIES_BOUND_TO_OWNER_BARS)
+
+    _snapshot_id, _digest, args = _build_real_governed_store_and_args(tmp_path / "seed_store")
+    missing_store = tmp_path / "missing_store"
+    module, env = _load_gateway_module(
+        data_dir=str(tmp_path / "rwg-missing-store"),
+        statsmodels_mcp_enabled="true",
+        statsmodels_backend="real",
+        extra_env={"GOVERNED_MARKET_STORE_ROOT": str(missing_store)},
+    )
+    assert module._governed_verifier is module._default_governed_verifier
+
+    import contextlib
+
+    from sandbox import IsolationProbeResult
+
+    fake_probe = IsolationProbeResult(
+        available=True,
+        network_isolation="linux_unshare_unprivileged_user_netns",
+        rlimit_isolation=True,
+        unshare_path="/usr/bin/unshare",
+        reason="ok",
+    )
+    probe_ctx = (
+        mock.patch.object(module, "probe_sandbox_isolation", return_value=fake_probe)
+        if not probe_sandbox_isolation().available
+        else contextlib.nullcontext()
+    )
+    with mock.patch.dict("os.environ", env), probe_ctx:
+        client = TestClient(module.app)
+        listed = client.post("/mcp", json={"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {}}).json()[
+            "result"
+        ]["tools"]
+        assert [t["name"] for t in listed] == [TOOL_QUANT_DIAGNOSTICS]
+
+        resp = client.post(
+            "/mcp",
+            headers=_host_headers(),
+            json={
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "tools/call",
+                "params": {"name": TOOL_QUANT_DIAGNOSTICS, "arguments": args},
+            },
+        ).json()["result"]
+        assert resp["isError"] is True
+        assert resp["structuredContent"]["status_code"] == 503
+        assert resp["structuredContent"]["reason"] == "governed_dataset_unverifiable"
+        assert module.store.list_jobs() == []
+
+
+def test_unstubbed_governed_verifier_real_store_positive_and_negative_suite(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    pytest.importorskip("pyarrow")
+    pytest.importorskip("statsmodels.tsa.stattools")
+    probe = probe_sandbox_isolation()
+    if not probe.available:
+        pytest.skip(f"kernel unshare -rn isolation unavailable in this runner: {probe.reason}")
+
+    assert _gmd_mod is not None
+    assert _REAL_SNAPSHOT_MANIFEST_DIGEST is not None and _REAL_SNAPSHOT_MANIFEST_DIGEST.__name__ == "snapshot_manifest_digest"
+    assert (
+        _REAL_VERIFY_SERIES_BOUND_TO_OWNER_BARS is not None
+        and _REAL_VERIFY_SERIES_BOUND_TO_OWNER_BARS.__name__ == "verify_series_bound_to_owner_bars"
+    )
+    monkeypatch.setattr(_gmd_mod, "snapshot_manifest_digest", _REAL_SNAPSHOT_MANIFEST_DIGEST)
+    monkeypatch.setattr(_gmd_mod, "verify_series_bound_to_owner_bars", _REAL_VERIFY_SERIES_BOUND_TO_OWNER_BARS)
+
+    store_root = tmp_path / "market_data_store"
+    _snapshot_id, digest, args = _build_real_governed_store_and_args(store_root)
+    module, env = _load_gateway_module(
+        data_dir=str(tmp_path / "rwg-real-store"),
+        statsmodels_mcp_enabled="true",
+        statsmodels_backend="real",
+        extra_env={"GOVERNED_MARKET_STORE_ROOT": str(store_root)},
+    )
+    assert module._governed_verifier is module._default_governed_verifier
+
+    with mock.patch.dict("os.environ", env):
+        client = TestClient(module.app)
+
+        # Positive: real unstubbed manifest digest + owner-bar series binding + isolated statsmodels 0.15.0.
+        pos = client.post(
+            "/mcp",
+            headers=_host_headers(tenant_id="tenant-alpha", persona_id="persona-alpha", run_ref="run-real-1"),
+            json={
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/call",
+                "params": {"name": TOOL_QUANT_DIAGNOSTICS, "arguments": args},
+            },
+        ).json()["result"]
+        assert pos["isError"] is False, pos
+        rec = pos["structuredContent"]
+        assert rec["status"] == "completed"
+        assert rec["real_backend"] is True
+        assert rec["stub"] is False
+        assert rec["workspace_cleaned"] is True
+        assert rec["versions"].get("statsmodels")
+        assert {"cointegration", "var_vecm", "markov_switching"}.issubset(rec["results_summary"].keys())
+
+        assert client.get(rec["readback_path"], headers={"X-Pantheon-Tenant-Id": "tenant-alpha"}).status_code == 200
+        assert client.get(rec["readback_path"], headers={"X-Pantheon-Tenant-Id": "tenant-beta"}).status_code == 403
+        assert client.get(rec["readback_path"]).status_code == 403
+        assert len(module.store.list_jobs()) == 1
+
+        # Negative 1: wrong manifest digest.
+        bad_digest_args = {**args, "dataset_manifest_digest": "sha256:" + ("0" if digest[-1] != "0" else "1") * 64}
+        neg_digest = client.post(
+            "/mcp",
+            headers=_host_headers(),
+            json={
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "tools/call",
+                "params": {"name": TOOL_QUANT_DIAGNOSTICS, "arguments": bad_digest_args},
+            },
+        ).json()["result"]
+        assert neg_digest["isError"] is True
+        assert neg_digest["structuredContent"]["status_code"] == 403
+        assert neg_digest["structuredContent"]["reason"] == "governed_dataset_mismatch"
+
+        # Negative 2: tampered price_series value with valid snapshot_id and digest.
+        tampered_2330 = list(args["price_series"]["2330.TW"])
+        tampered_2330[-1] = round(tampered_2330[-1] + 5.0, 6)
+        bad_price_args = {**args, "price_series": {**args["price_series"], "2330.TW": tampered_2330}}
+        neg_price = client.post(
+            "/mcp",
+            headers=_host_headers(),
+            json={
+                "jsonrpc": "2.0",
+                "id": 3,
+                "method": "tools/call",
+                "params": {"name": TOOL_QUANT_DIAGNOSTICS, "arguments": bad_price_args},
+            },
+        ).json()["result"]
+        assert neg_price["isError"] is True
+        assert neg_price["structuredContent"]["status_code"] == 403
+        assert neg_price["structuredContent"]["reason"] == "governed_series_mismatch"
+
+        # Negative 3: unbound factor_series.
+        bad_factor_args = {**args, "factor_series": {"2330_RET": [0.05] * len(args["factor_series"]["2330_RET"])}}
+        neg_factor = client.post(
+            "/mcp",
+            headers=_host_headers(),
+            json={
+                "jsonrpc": "2.0",
+                "id": 4,
+                "method": "tools/call",
+                "params": {"name": TOOL_QUANT_DIAGNOSTICS, "arguments": bad_factor_args},
+            },
+        ).json()["result"]
+        assert neg_factor["isError"] is True
+        assert neg_factor["structuredContent"]["status_code"] == 403
+        assert neg_factor["structuredContent"]["reason"] == "governed_series_unbound"
+
+        # Negative 4: missing governance decision header.
+        neg_headers = _host_headers()
+        neg_headers.pop("X-Pantheon-Governance-Decision-Id")
+        neg_dec = client.post(
+            "/mcp",
+            headers=neg_headers,
+            json={
+                "jsonrpc": "2.0",
+                "id": 5,
+                "method": "tools/call",
+                "params": {"name": TOOL_QUANT_DIAGNOSTICS, "arguments": args},
+            },
+        ).json()["result"]
+        assert neg_dec["isError"] is True
+        assert neg_dec["structuredContent"]["status_code"] == 403
+        assert neg_dec["structuredContent"]["reason"] == "host_context_required"
+
+        # Negative 5: deferred qlib.
+        neg_qlib = client.post(
+            "/mcp",
+            headers=_host_headers(),
+            json={
+                "jsonrpc": "2.0",
+                "id": 6,
+                "method": "tools/call",
+                "params": {"name": "qlib", "arguments": {}},
+            },
+        ).json()["result"]
+        assert neg_qlib["isError"] is True
+        assert neg_qlib["structuredContent"]["status_code"] == 403
+        assert neg_qlib["structuredContent"]["reason"] == "activation_deferred"
+
+        assert len(module.store.list_jobs()) == 1

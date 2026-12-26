@@ -32,7 +32,9 @@ _Loader.add_multi_constructor("!", lambda loader, suffix, node: loader.construct
 class PersonaToolMcpRuntimeCompose(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        cls.services = yaml.load((ROOT / "docker-compose.yml").read_text(), Loader=_Loader)["services"]
+        compose = yaml.load((ROOT / "docker-compose.yml").read_text(), Loader=_Loader)
+        cls.services = compose["services"]
+        cls.volumes = compose.get("volumes") or {}
 
     def test_activation_flags_default_off_on_adapter_and_gateway(self):
         for name in ("openclaw-gateway-adapter", "openclaw-gateway"):
@@ -120,6 +122,27 @@ class PersonaToolMcpRuntimeCompose(unittest.TestCase):
             hashlib.sha256(baseline_bytes).hexdigest(),
             MOBY_SECCOMP_V023_DEFAULT_SHA256,
         )
+
+    def test_compute_worker_mounts_governed_market_store_read_only(self):
+        from services.research.governed_market_dataset import DEFAULT_STORE_ROOT
+
+        expected_root = f"${{GOVERNED_MARKET_STORE_ROOT:-{DEFAULT_STORE_ROOT}}}"
+        svc = self.services["research-worker-gateway-compute-svc"]
+        env = svc["environment"]
+        orch_env = self.services["research-orchestrator-svc"]["environment"]
+        self.assertEqual(env.get("GOVERNED_MARKET_STORE_ROOT"), expected_root)
+        self.assertEqual(orch_env.get("GOVERNED_MARKET_STORE_ROOT"), expected_root)
+        self.assertIn("source-ingest-data:/data/source-ingest:ro", svc["volumes"])
+        source_mounts = [v for v in svc["volumes"] if "source-ingest-data" in str(v)]
+        self.assertTrue(source_mounts)
+        for mount in source_mounts:
+            self.assertTrue(str(mount).endswith(":ro"), f"compute mount must be read-only: {mount}")
+        self.assertIn("source-ingest-data", self.volumes)
+        self.assertNotIn("SOURCE_INGEST_CONTROLLER_TOKEN", env)
+        self.assertNotIn("SOURCE_INGEST_CONTROLLER_TOKEN_FILE", env)
+        stock = self.services["research-worker-gateway-svc"]
+        self.assertNotIn("GOVERNED_MARKET_STORE_ROOT", stock["environment"])
+        self.assertFalse(any("source-ingest-data" in str(v) for v in stock["volumes"]))
 
 
 if __name__ == "__main__":
