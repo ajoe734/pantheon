@@ -3,7 +3,7 @@
   "development_for": "INTRADAY-CLOSE-CAPTURE-ODD-LOT-BASIS-20261225",
   "owner": "Claude",
   "reviewer": "Antigravity2",
-  "outcome": "partial: connector health fixed; the four report paths stay refused pending an operator decision on the TWSE terms",
+  "outcome": "partial: connector health fix implemented; the four report paths are not released by Human/Ops decision (b) of 2026-12-26T06:05:51Z; odd-lot reconciliation is not solved",
   "fetch_policy": {
     "changed": false,
     "read_at": "2026-12-25, public GETs",
@@ -17,37 +17,44 @@
       "the terms_ref in the committed policy, https://www.twse.com.tw/zh/usage.html, now redirects to page-not-found",
       "the terms except website data TWSE licensed to the government open data platform; whether these reports are there was not checked",
       "openapi.twse.com.tw/v1/swagger.json lists TWT53U and BFT41U, and BFIAUU only as day, month and year statistics (_d/_m/_y); no summary for intraday odd-lot (TWTC7U) was found. Fields and date selection were not checked"
-    ],
-    "decision_needed": "either the operator extends the O-1 collector-host decision to TWTC7U, TWT53U, BFT41U and BFIAUU (or records TWSE consent), or the paths stay refused",
-    "if_approved": [
-      "add https://www.twse.com.tw/rwd/zh/afterTrading/TWTC7U, .../TWT53U, .../BFT41U and https://www.twse.com.tw/rwd/zh/block/BFIAUU to base_urls of collector-tw-twse-price-history; matching is by prefix",
-      "changing the policy changes policy_hash, and collector_stack/state.py lifts an existing auto-pause when the hash differs"
     ]
   },
   "health_fix": {
     "where": "services/source_ingestion/connectors/collector_bundle.py: observed_from_collector_status and _pull_ordered",
-    "behaviour": "when the newest consumed bundle is a volume-components run, run id and finished time are compared with the newest price bundle's verified manifest, which status.json names; the cursor is still compared with the newest consumed bundle. Status paused or failed, run or time mismatch, a short cursor, a rejected price bundle in the same pull and a missing price bundle still degrade",
-    "not_covered": "a price bundle rejected in an earlier pull and followed by a components bundle is not re-checked against its persisted boundary",
-    "tests": "services/source_ingestion/tests/test_intraday_volume_bounds.py; before the fix 6 of the new cases failed. No existing assertion was rewritten",
-    "test_note": "the test helper BundleWriter.write_bundle writes status.json, unlike the runner's components run, so the new tests write the price status afterwards"
+    "behaviour": "when the newest consumed bundle is a volume-components run, run id and finished time are compared with the newest price bundle's verified manifest, which status.json names, only if that bundle's rows pass the existing session-time rule, whether it was pulled now or earlier; the cursor is still compared with the newest consumed bundle. Status paused or failed, run or time mismatch, a short cursor, a price bundle that fails the session-time rule and a missing price bundle still degrade",
+    "tests": "services/source_ingestion/tests/test_intraday_volume_bounds.py. No existing assertion was rewritten",
+    "test_note": "the test helper BundleWriter.write_bundle writes status.json, unlike the runner's components run, so the new tests write the price status afterwards",
+    "earlier_pull_case": "c13a04d86f reported healthy when a price bundle quarantined in an earlier pull was followed by a components bundle; reproduced by a two-pull regression in cursor order (cadence 0), then fixed in dae61db155. At cadence 1800 a pre-close newest session raises MarketTimeEvidenceError on every pull, before and after the components bundle (checked with a temporary probe, not committed), so no healthy report is produced"
   },
   "runtime_budget": {
-    "cadence": "no timer or schedule added; nothing is fetched while the policy refuses the paths. If approved: manual, 4 requests per trading day, at least 5 s apart, one connection",
-    "size_per_fetch": "331,738 bytes of report responses for 2026-12-22 (DEV-2 measurement, full market)",
-    "growth_per_day": "zero now. From the DEV-4 offline estimate, at 200 symbols: about 1.8 MB on the collector host and 6.7 MB in Pantheon per trading day, about 1.6 GB per 244 trading days",
+    "cadence": "no timer or schedule added; nothing is fetched while the policy refuses the paths",
+    "size_per_fetch": "zero now; for reference 331,738 bytes of report responses for 2026-12-22 (DEV-2 measurement, full market)",
+    "growth_per_day": "zero now. The DEV-4 offline estimate, were the paths ever released, at 200 symbols: about 1.8 MB on the collector host and 6.7 MB in Pantheon per trading day, about 1.6 GB per 244 trading days",
     "cap": "at most 4 rows per requested symbol and date; each response refused above 8 MiB; Pantheon copies have no byte cap or retention",
     "cleanup": "collector host: existing prune for this archive source. Pantheon: none"
   },
   "manifest_sync_required": true,
   "proposed_manifest_entries": "unchanged from docs/deployment/evidence/INTRADAY-CLOSE-CAPTURE-ODD-LOT-BASIS-20261225-DEV-4/evidence.json; not registered; no retention cap yet",
   "verification": {
-    "commit": "c13a04d86f",
+    "commit": "dae61db155 (includes the origin/dev merge a0fa935992)",
     "passed": [
-      "pytest -n 8 over services/source_ingestion/tests files referencing collector_bundle, source_management_commands or collector_stack: 1903 passed, 7 skipped",
-      "pytest -n 8 deploy/collector/tests: 625 passed, 9 skipped"
+      "test_intraday_volume_bounds.py: 26 passed",
+      "pytest -n 8 over services/source_ingestion/tests files referencing collector_bundle, source_management_commands or collector_stack: 1906 passed, 7 skipped",
+      "pytest -n 8 deploy/collector/tests: 626 passed, 8 skipped"
     ],
+    "environment": "temporary venv; docling from the collector requirements was not installed",
     "hosted": "not run; collector not installed; no host contacted",
-    "independent_review_and_ci": "not done"
+    "independent_review_and_ci": "not done at the time of writing"
   },
-  "resume_at": "parent task INTRADAY-CLOSE-CAPTURE-ODD-LOT-BASIS-20261225"
+  "resume_at": "parent task INTRADAY-CLOSE-CAPTURE-ODD-LOT-BASIS-20261225",
+  "decision": {
+    "by": "Human/Ops",
+    "at": "2026-12-26T06:05:51Z",
+    "choice": "(b): O-1 is not extended to TWTC7U, TWT53U, BFT41U or BFIAUU and no TWSE fetching is added, by the policy or any other way",
+    "acceptance_not_executed": {
+      "1": "the committed policy still refuses the four paths",
+      "2": "no path was added; fetch-policy.json is unchanged and no new refusal test was written"
+    },
+    "still_open": "the odd-lot volume basis reconciliation stays with the parent task and is not complete"
+  }
 }
