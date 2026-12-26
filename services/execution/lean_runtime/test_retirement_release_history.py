@@ -506,3 +506,65 @@ def test_mixed_original_settlements_hold_releases_and_unproven_sales():
         [f"release_admission_unknown:decision-{i}" for i in (4, 5)]
         + [f"{gap}:decision-{i}" for i in (6, 7)
            for gap in ("release_time_missing", "runtime_outcome_not_retained", "runtime_quantity_not_retained")])
+
+
+@pytest.mark.parametrize("action", ["BUY", "SELL", "HOLD", None])
+@pytest.mark.parametrize("quantity", [0, None])
+def test_hold_noop_requires_original_hold_and_never_proves_execution(action, quantity):
+    report, _, records, event, _ = _case()
+    records[DID + psp.PENDING_RECORD_SUFFIX]["decision_out"]["action"] = action
+    event.update(_hold_order())
+    if quantity is None:
+        event.pop("quantity")
+    result = report()
+    row, = result["decisions"]
+    assert result["waiting"] == (["runtime_quantity_not_retained:" + DID] if quantity is None else [])
+    assert "quantity" not in row and "no_trade_reason" not in row
+    if action == "HOLD":
+        assert result["exit_code"] == 77 and not result["failures"]
+        assert row["intentional_hold"] and row.get("observed_quantity") == quantity
+    else:
+        assert result["exit_code"] == 1 and result["failures"] == ["runtime_outcome:" + DID]
+        assert "intentional_hold" not in row
+
+
+@pytest.mark.parametrize("change", [
+    {"event_type": "paper_fill_simulated", "quantity": 10},
+    {"metadata": {"resized_quantity": 0, "resized_at_submission": True}},
+    {"metadata": {"noop_reason": "position_already_closed"}},
+    {"metadata": {"order_status": "submitted"}},
+    {"metrics": {"submitted_to_broker": True}},
+    {"metrics": {"action": "SELL"}},
+    {"created_at": SINCE}, {"binding_id": "rb-old"}, {"decision_id": "other"},
+    {"event_type": "order_rejection"}, {"quantity": 1}, {"quantity": False},
+])
+def test_original_hold_cannot_mask_conflicting_outcome(change):
+    report, _, records, event, _ = _case()
+    records[DID + psp.PENDING_RECORD_SUFFIX]["decision_out"]["action"] = "HOLD"
+    event.update(_hold_order())
+    for key, value in change.items():
+        if isinstance(value, dict):
+            event[key].update(value)
+        else:
+            event[key] = value
+    result = report()
+    assert result["exit_code"] == 1 and result["failures"]
+    assert "intentional_hold" not in result["decisions"][0]
+
+
+@pytest.mark.parametrize("original", [True, False])
+def test_duplicate_outcome_still_fails_for_original_settlement_and_hold(original):
+    bindings, stores, runtime = _retirement_inputs(events=[])
+    records = stores["rb-old"].records
+    event = _hold_order()
+    if original:
+        _original_settlement(records, DID, "HOLD")
+        event.update(binding_id="rb-old", created_at="2026-12-02T08:01:00Z")
+    else:
+        records[DID + psp.PENDING_RECORD_SUFFIX]["decision_out"]["action"] = "HOLD"
+    result = psp.retirement_acceptance_report(
+        bindings, stores.__getitem__, lambda *_: runtime, now=psp.parse_ts(LATER), since=psp.parse_ts(SINCE),
+        history=lambda _: {SID: [event, dict(event, event_id="different")]},
+    )
+    failure = "original_outcome_conflict" if original else "runtime_outcome"
+    assert result["exit_code"] == 1 and result["failures"] == [failure + ":" + DID]

@@ -4291,22 +4291,30 @@ def _original_settlement(binding, did, pending, settled, marker, journey):
         target = parse_ts(pending["plan"]["execution_target_bar_start"])
         fill = settled["fill"]
         observed = parse_ts(fill["price_observed_at"])
+        retired = parse_ts(binding["retired_at"])
+        if (marker["decision_id"] != did or type(marker["enqueued"]) is not int or marker["enqueued"] < 0
+                or not isinstance(sid, str) or not sid or not journey["journey_id"]
+                or journey["binding"]["binding_id"] != bid or frozen["binding_id"] != bid
+                or journey["binding"]["artifact_version"] != binding["artifact_version"]
+                or settled.get("reason") or "expired_at" in settled):
+            return False
+        # settle() copies the parked decision. Any conflicting projection or
+        # replacement context rules out the original-only writer.
+        if any(settled[k] != pending[k] for k in ("decision_out", "plan") if k in settled):
+            return False
         expected = {"binding_id": bid, "decision_id": did, "signal_id": sid,
                     "artifact_version": binding["artifact_version"], "journey_id": journey["journey_id"]}
-        parts = (pending, out, settled, frozen, journey, journey["binding"],
-                 journey.get("metadata") or {}, out.get("metadata") or {}, frozen.get("metadata") or {})
-        return (set(marker) == {"decision_id", "enqueued"} and marker["decision_id"] == did
-                and type(marker["enqueued"]) is int and marker["enqueued"] in (0, 1)
-                and isinstance(sid, str) and sid and journey["journey_id"]
-                and journey["binding"]["binding_id"] == frozen["binding_id"] == bid
-                and journey["binding"]["artifact_version"] == binding["artifact_version"]
-                and frozen.get("action") == out["action"]
-                and not any(part.get(k, v) != v for part in parts for k, v in expected.items())
-                and not any(_RETIREMENT_FIELDS.intersection(part) or part.get("decision_origin")
-                            or "released_at" in part or "released_to_binding_id" in part for part in parts)
-                and parse_ts(fill["bar_start"]) == target
-                and parked < target <= observed < parse_ts(binding["retired_at"])
-                and observed <= parse_ts(pending["plan"]["expires_at"]))
+        for part in (pending, out, settled, frozen, journey, journey["binding"],
+                     journey.get("metadata") or {}, out.get("metadata") or {}, frozen.get("metadata") or {}):
+            if (_RETIREMENT_FIELDS.intersection(part) or "decision_origin" in part
+                    or "released_at" in part or "released_to_binding_id" in part
+                    or any(part.get(k, v) != v for k, v in expected.items())):
+                return False
+        return (parse_ts(fill["bar_start"]) == target
+                and parse_ts(pending["plan"]["decision_time"]) == parked
+                and parked < target <= observed < retired
+                and observed <= parse_ts(pending["plan"]["expires_at"])
+                and ("settled_at" not in settled or observed <= parse_ts(settled["settled_at"]) < retired))
     except (AttributeError, KeyError, TypeError, ValueError):
         return False
 
@@ -4319,20 +4327,23 @@ def _original_outcome(binding, row, settled, events):
         return "not_retained"
     event = originals[0]
     meta = event.get("metadata") or {}
-    expected = {"binding_id": binding["binding_id"], "decision_id": row["decision_id"],
-                "signal_id": row["signal_id"], "journey_id": row["journey_id"],
-                "runtime_id": binding["runtime_id"], "capital_pool_id": binding["capital_pool_id"],
-                "artifact_version": binding["artifact_version"], "execution_mode": "paper"}
     try:
+        tenant, persona, runtime, pool = _retirement_scope(binding)
+        expected = {"binding_id": binding["binding_id"], "decision_id": row["decision_id"],
+                    "signal_id": row["signal_id"], "journey_id": row["journey_id"],
+                    "runtime_id": runtime, "capital_pool_id": pool, "tenant_id": tenant, "persona_id": persona,
+                    "artifact_version": binding["artifact_version"], "execution_mode": "paper"}
         created = parse_ts(event["created_at"])
         observed = parse_ts(settled["fill"]["price_observed_at"])
         if (len(originals) != 1 or not event.get("event_id") or event["event_id"] in duplicate_ids
                 or event.get("binding_id") != binding["binding_id"]
                 or event.get("decision_id") != row["decision_id"]
                 or any(part.get(k, v) != v for part in (event, meta) for k, v in expected.items())
+                or (event.get("authority_refs") or {}).get("persona_id", persona) != persona
+                or (meta.get("correlation_envelope") or {}).get("journey_id", row["journey_id"]) != row["journey_id"]
                 or not observed.replace(microsecond=0) <= created < parse_ts(binding["retired_at"])):
             return "conflict"
-    except (KeyError, ValueError):
+    except (AttributeError, KeyError, TypeError, ValueError):
         return "conflict"
     row["event_id"] = event["event_id"]
     return event["event_type"]
@@ -4395,12 +4406,16 @@ def retirement_acceptance_report(bindings, store_for, runtime_for, *, now, since
                 pre = parse_ts(pending["plan"]["execution_target_bar_start"]) < parse_ts(binding["retired_at"])
                 marker = store.get_decision_record(did + ENQUEUED_RECORD_SUFFIX)
                 if settled and not _RETIREMENT_FIELDS.intersection(settled):
-                    # No enqueue, or an explicit same-binding enqueue. A legacy
-                    # two-field marker needs independent evidence below.
-                    if marker is None or (marker.get("released_to_binding_id") == bid
-                                          and marker.get("decision_id") == did
-                                          and not (marker.get("decision_origin") or {}).get("retired_at")):
+                    # Preserve unmarked terminal records and explicit self-releases.
+                    # A missing destination alone says nothing about the scope.
+                    if marker is None:
                         continue
+                    if marker.get("released_to_binding_id") == bid and marker.get("decision_id") == did:
+                        origin = marker.get("decision_origin")
+                        if (origin is None or (isinstance(origin, Mapping) and origin.get("binding_id") == bid
+                                               and origin.get("replacement_binding_id") == bid
+                                               and origin.get("retired_at") is None)):
+                            continue
                 row = {"decision_id": did, "retired_binding_id": bid,
                        "target_open_before_retirement": pre, "outcome": (settled or {}).get("status"),
                        "reason": (settled or {}).get("reason")}
@@ -4522,7 +4537,7 @@ def retirement_acceptance_report(bindings, store_for, runtime_for, *, now, since
         if not recent and not historical:
             if worker_issue in (None, "release_worker_missing"):
                 waiting.append("runtime_outcome_not_retained:" + did)
-                if not released:
+                if history is not None:
                     waiting.append("runtime_quantity_not_retained:" + did)
             continue
         if (len(recent) > 1 or len(historical) > 1
@@ -4574,7 +4589,8 @@ def retirement_acceptance_report(bindings, store_for, runtime_for, *, now, since
             failures.append("runtime_outcome:" + did)
             continue
         action = pending["decision_out"].get("action")
-        if (settled.get("decision_out") or {}).get("action", action) != action:
+        if (pending.get("action", action) != action
+                or (settled.get("decision_out") or {}).get("action", action) != action):
             failures.append("runtime_outcome:" + did)
             continue
         if action == "HOLD":
@@ -4587,7 +4603,9 @@ def retirement_acceptance_report(bindings, store_for, runtime_for, *, now, since
                 if qty is not None:
                     row["observed_quantity"] = qty
             continue
-        if metadata.get("noop_reason") == "hold_signal":
+        if (metadata.get("noop_reason") == "hold_signal"
+                or event.get("action") == "hold_signal_noop"
+                or (event.get("metrics") or {}).get("action") == "hold_signal_noop"):
             failures.append("runtime_outcome:" + did)
             continue
         if qty is None:

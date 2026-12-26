@@ -4,7 +4,9 @@ import json
 import pytest
 
 from services.execution.lean_runtime import paper_signal_producer as psp
-from services.execution.lean_runtime.test_retirement_release_history import DID, LATER, RELEASE, _case
+from services.execution.lean_runtime.test_retirement_release_history import (
+    DID, LATER, RELEASE, SINCE, _case, _original_settlement,
+)
 
 
 @pytest.mark.parametrize("target,changes,reason", [
@@ -88,4 +90,61 @@ def test_report_distinguishes_missing_field_from_absent_binding(missing, reason)
     assert result["failures"] == ["release_lineage:" + DID]
     assert result["waiting"] == []
     assert result["decisions"][0]["release_lineage_reason"] == reason
+    worker.assert_not_called()
+
+
+@pytest.mark.parametrize("target,changes", [
+    ("marker", {"decision_id": "other"}),
+    ("marker", {"released_to_binding_id": None}),
+    ("marker", {"enqueued": True}),
+    ("marker", {"decision_origin": {"binding_id": "rb-old", "replacement_binding_id": "rb-new"}}),
+    ("marker", {"released_at": RELEASE}),
+    ("settled", {"retired_binding_id": "rb-old"}),
+    ("settled", {"retired_at": SINCE}),
+    ("settled", {"replacement_binding_id": "rb-new"}),
+    ("settled", {"target_open_before_retirement": True}),
+    ("settled", {"release_binding": {"binding_id": "rb-new"}}),
+    ("settled", {"settled_at": SINCE}),
+    ("settled", {"decision_id": "other"}),
+    ("frozen", {"binding_id": "rb-new"}),
+    ("frozen", {"signal_id": "other"}),
+    ("pending", {"binding_id": "rb-new"}),
+    ("journey", {"parked_at": None}),
+    ("journey", {"parked_at": SINCE}),
+    ("journey", {"metadata": {"decision_id": "other"}}),
+    ("binding", {"binding_id": "rb-new"}),
+    ("binding", {"artifact_version": "other"}),
+    ("fill", {"price_observed_at": None}),
+    ("fill", {"price_observed_at": SINCE}),
+    ("fill", {"bar_start": LATER}),
+])
+def test_legacy_shape_requires_agreeing_park_and_settlement_without_release_evidence(target, changes):
+    report, _, records, _, worker = _case()
+    _original_settlement(records, DID, "BUY")
+    settled = records[DID + psp.SETTLEMENT_RECORD_SUFFIX]
+    journey = records[DID + psp.DECISION_JOURNEY_SUFFIX]
+    parts = {"marker": records[DID + psp.ENQUEUED_RECORD_SUFFIX], "settled": settled,
+             "journey": journey, "binding": journey["binding"], "fill": settled["fill"],
+             "pending": records[DID + psp.PENDING_RECORD_SUFFIX], "frozen": settled["decision_out"]}
+    parts[target].update(changes)
+    result = report()
+    assert result["exit_code"] == 1
+    assert result["failures"] == ["release_lineage:" + DID]
+    assert result["decisions"][0]["release_lineage_reason"] == "missing_destination"
+    worker.assert_not_called()
+
+
+@pytest.mark.parametrize("change", [
+    {"created_at": SINCE}, {"created_at": "2026-12-02T07:59:59Z"}, {"created_at": None},
+    {"binding_id": "rb-new"}, {"runtime_id": "other"}, {"decision_id": "other"},
+    {"tenant_id": "other"}, {"journey_id": "other"}, {"metadata": {"decision_id": "other"}},
+])
+def test_retained_execution_cannot_contradict_legacy_settlement(change):
+    report, _, records, event, worker = _case()
+    _original_settlement(records, DID, "BUY")
+    event.update(binding_id="rb-old", created_at="2026-12-02T08:01:00Z")
+    event.update(change)
+    result = report()
+    assert result["exit_code"] == 1
+    assert result["failures"] == ["original_outcome_conflict:" + DID]
     worker.assert_not_called()
