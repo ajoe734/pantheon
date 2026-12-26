@@ -1,0 +1,55 @@
+{
+  "schema_version": "pantheon.task_evidence.v1",
+  "task_id": "FINMIND-GATE-SCHEDULE-UNDER-CALLER-TIMEOUT-20261225-DEV-2",
+  "original_task_id": "FINMIND-GATE-SCHEDULE-UNDER-CALLER-TIMEOUT-20261225",
+  "owner": "Claude",
+  "reviewer": "Antigravity",
+  "collected_at": "2026-12-26T06:47:25Z",
+  "hosted_acceptance": "not_proven",
+  "hosted_writes": false,
+  "triggered_or_deployed": false,
+  "manifest_sync_required": false,
+  "caller_timeout_unchanged": true,
+  "delivered": {
+    "entry": "acceptance/finmind_schedule.py",
+    "tests": "acceptance/test_finmind_schedule.py",
+    "command": "python3 -m acceptance.finmind_schedule --run-id <RUN> [--attempt <N>] --container-log <LOG> --container-inspect <INSPECT> --plan <PLAN> --watermark <MONTHLY_WM> --watermark <QUARTERLY_WM> [--harness <REPORT>]",
+    "exit_codes": {"0": "pass", "1": "fail", "2": "undeterminable"}
+  },
+  "native_binding": {
+    "run_and_attempt": "GitHub run attempt record; tw-refresh-outcome artifact created inside that attempt window",
+    "same_refresh": "call_id of the three profile outcome files and steady-restore-check.json starts with the run id",
+    "call_timing": "stderr event active_universe_schedule (services/source_ingestion/routers/catalog_controller.py) with its docker log timestamp inside the run window",
+    "service_image": "docker inspect Image, Created and label org.opencontainers.image.revision; revision must contain 9721fff70d9df07ea7d6091510b38d584038a08c",
+    "caller_timeout": "scripts/deploy_nonprod_vm.sh request_json timeout=30.0 at the workflow head_sha",
+    "memory": "steady-restore-check.json bounded_runtime.memory_peak_bytes, memory_limit_bytes, oom_killed",
+    "gate_coverage": "POST /api/source-ingest/active-universe/plan connector_updates[].gate_coverage, computed at read time",
+    "rotation_cursor": "GET /api/source-ingest/watermarks/{connector_id}; updated_at inside the run window"
+  },
+  "timing_scope": {
+    "inside_handler_total_ms": "connector config reads and enqueue_frontier replay (within enqueue_ms), lock wait, watermarks, fanout",
+    "outside_offline_harness": "connector config reads and enqueue_frontier replay are not timed by scripts/measure_active_universe_schedule.py, so its figures are reported as measurement only",
+    "not_observed_anywhere": "client wall time, threadpool queueing, request parsing, response serialization. The tool judges the 20 s bound on handler total_ms; a completed outcome only bounds the client call by its 30 s timeout."
+  },
+  "reads_after_2026_12_25T14_15_29Z": [
+    {"run_id": 51800961337, "slot": "0 7 * * 1-5", "fundamentals": "excluded by the slot"},
+    {"run_id": 51805817087, "slot": "0 8 * * 1-5", "fundamentals": "excluded by the slot"},
+    {"run_id": 51820806813, "slot": "30 10 * * 1-5", "fundamentals": "no artifact; run failed with exit 75"},
+    {"run_id": 51832460243, "slot": "30 12 * * 1-5", "head_sha": "9618cef57a408bb518f7bebb5dd034cf40ccba43", "fundamentals": "three profiles skipped, reason weekend", "tool_verdict": "undeterminable"},
+    {"run_id": 51864458333, "slot": "manual dispatch", "fundamentals": "three profiles skipped, reason weekend", "tool_verdict": "undeterminable"},
+    {"run_id": 51870530754, "slot": "manual dispatch", "fundamentals": "three profiles skipped, reason weekend", "tool_verdict": "undeterminable"}
+  ],
+  "missing_for_hosted_acceptance": [
+    "A trading-day refresh in which all three profiles report status=completed",
+    "source-ingest log followed during that refresh: no existing workflow output keeps the per-phase event, and the steady restore recreates the container",
+    "docker inspect of the same container",
+    "gate_coverage and rotation cursor read on hosted for monthly revenue and quarterly statements",
+    "bounded runtime memory record of that refresh"
+  ],
+  "resume": "Coordinator, on the original task FINMIND-GATE-SCHEDULE-UNDER-CALLER-TIMEOUT-20261225 (hosted track): during the next refresh that runs the fundamentals profiles, take LOG and INSPECT, then read PLAN and the two watermarks and run the command above from latest dev after merge.",
+  "verification": {
+    "offline_tests": "pytest acceptance/test_finmind_schedule.py with --confcutdir=acceptance in a temporary venv: 27 passed",
+    "live_entry": "run against 51832460243, 51864458333 and 51870530754 with GitHub inputs only: exit 2 / undeterminable",
+    "test_inventory": "python3 scripts/ci_test_inventory.py check: ok"
+  }
+}
