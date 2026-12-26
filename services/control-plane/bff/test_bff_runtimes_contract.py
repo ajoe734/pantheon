@@ -6,8 +6,9 @@ import sys
 import tempfile
 from contextlib import contextmanager
 from pathlib import Path
-from typing import Any, Iterator
+from typing import Any, Callable, Iterator
 
+import pytest
 from fastapi import FastAPI, HTTPException
 from fastapi.responses import JSONResponse
 from fastapi.testclient import TestClient
@@ -15,7 +16,12 @@ from fastapi.testclient import TestClient
 from services.control_plane.bff.auth import policy as auth_policy
 from services.control_plane.bff.models import ErrorCode
 from services.control_plane.bff.runtime.router import create_runtime_router
-from services.control_plane.bff.ports import ReadSurfacePorts
+from services.control_plane.bff.ports import (
+    PersonaCapitalRuntimeDomainPort,
+    ReadSurfacePorts,
+    RuntimePort,
+    create_in_memory_read_surface_ports,
+)
 
 
 HEADERS = {"Authorization": "Bearer rt-003-operator:operator"}
@@ -97,14 +103,10 @@ class RuntimesTestReadPorts(ReadSurfacePorts):
                 if str(r.get("id") or "").strip() == target
                 or str(r.get("binding_id") or "").strip() == target
                 or str(r.get("runtime_binding_id") or "").strip() == target
-                or str(r.get("runtime_id") or "").strip() == target
             ),
             None,
         )
         return self._project(record) if record else None
-
-    def get_runtime_binding_by_runtime_id(self, runtime_id: str | None) -> dict[str, Any] | None:
-        return self.get_runtime_binding(runtime_id)
 
 
 @contextmanager
@@ -118,6 +120,23 @@ def _isolated_runtime_bff(
 
     def _dataset_surface_status(dataset: str, *, snapshot_at: str | None = None, **kwargs: Any) -> dict[str, Any]:
         return store.dataset_surface_status(dataset, snapshot_at=snapshot_at or _utc_now(), **kwargs)
+
+    def _read_surface_meta(
+        dataset: str,
+        surface_key: str,
+        *,
+        snapshot_at: str | None = None,
+        surface: dict[str, Any] | None = None,
+        total: int | None = None,
+        **kwargs: Any,
+    ) -> dict[str, Any]:
+        meta: dict[str, Any] = {
+            "snapshot_at": snapshot_at or _utc_now(),
+            "surfaces": {surface_key: surface or _dataset_surface_status(dataset, snapshot_at=snapshot_at)},
+        }
+        if total is not None:
+            meta["total"] = total
+        return meta
 
     def _snapshot_meta(snapshot_at: str) -> dict[str, Any]:
         return {"snapshot_at": snapshot_at}
@@ -143,6 +162,7 @@ def _isolated_runtime_bff(
             "_require_read_role": auth_policy.require_read_role,
             "utc_now": _utc_now,
             "_dataset_surface_status": _dataset_surface_status,
+            "_read_surface_meta": _read_surface_meta,
             "_snapshot_meta": _snapshot_meta,
             "_page_slice": _page_slice,
             "_meta_staleness": lambda: None,
@@ -158,6 +178,135 @@ def _isolated_runtime_bff(
 
     app.include_router(router)
     yield TestClient(app, raise_server_exceptions=False)
+
+
+@contextmanager
+def _real_port_runtime_bff(
+    runtime_bindings_provider: Callable[[], list[dict[str, Any]]] | None,
+    *,
+    drift_reader: Callable[[str | None, str | None], dict[str, Any] | None] | None = None,
+) -> Iterator[tuple[TestClient, ReadSurfacePorts]]:
+    runtime_port = (
+        RuntimePort(runtime_bindings_provider=runtime_bindings_provider)
+        if runtime_bindings_provider is not None
+        else RuntimePort()
+    )
+    pcr = PersonaCapitalRuntimeDomainPort(runtime_port=runtime_port)
+    drift_port = None
+    if drift_reader is not None:
+        class _DriftPort:
+            def get_surface_status(self) -> str:
+                return "service"
+
+            def get_paper_live_drift_report(self, *, binding_id: str | None = None, runtime_id: str | None = None) -> dict[str, Any] | None:
+                return drift_reader(binding_id, runtime_id)
+
+        drift_port = _DriftPort()
+
+    ports = ReadSurfacePorts(
+        persona_capital_runtime=pcr,
+        reconciliation_drift_reads=drift_port,
+    )
+
+    def _utc_now() -> str:
+        return "2026-12-26T19:00:00Z"
+
+    def _dataset_surface_status(
+        dataset: str,
+        *,
+        snapshot_at: str | None = None,
+        has_data: bool | None = None,
+        missing_message: str | None = None,
+        **kwargs: Any,
+    ) -> dict[str, Any]:
+        src = ports.dataset_source(dataset)
+        status = "unavailable" if src in ("missing", "unavailable") or has_data is False else "ok"
+        res = {
+            "status": status,
+            "source": src,
+            "snapshot_at": snapshot_at or _utc_now(),
+        }
+        if missing_message and has_data is False:
+            res["message"] = missing_message
+        return res
+
+    def _read_surface_meta(
+        dataset: str,
+        surface_key: str,
+        *,
+        snapshot_at: str | None = None,
+        surface: dict[str, Any] | None = None,
+        total: int | None = None,
+        **kwargs: Any,
+    ) -> dict[str, Any]:
+        meta: dict[str, Any] = {
+            "snapshot_at": snapshot_at or _utc_now(),
+            "surfaces": {surface_key: surface or _dataset_surface_status(dataset, snapshot_at=snapshot_at)},
+        }
+        if total is not None:
+            meta["total"] = total
+        return meta
+
+    def _aggregate_group_surface(
+        key: str,
+        surfaces: list[dict[str, Any]],
+        *,
+        snapshot_at: str | None = None,
+        unavailable_message: str | None = None,
+        degraded_message: str | None = None,
+    ) -> dict[str, Any]:
+        statuses = [s.get("status", "ok") for s in surfaces]
+        if all(s == "ok" for s in statuses):
+            return {"status": "ok", "source": "bff_composed"}
+        if all(s == "unavailable" for s in statuses):
+            return {"status": "unavailable", "source": "bff_composed", "message": unavailable_message}
+        return {"status": "degraded", "source": "bff_composed", "message": degraded_message}
+
+    def _raise_if_read_surface_unavailable(surface: dict[str, Any], *, label: str) -> None:
+        if surface.get("status") == "unavailable":
+            raise auth_policy.bff_error(
+                503,
+                ErrorCode.DEPENDENCY_UNAVAILABLE,
+                f"{label} read surface unavailable",
+                str(surface.get("message") or surface.get("note") or f"{label} downstream read source is unavailable."),
+                precondition_failed="read_surface_unavailable",
+                suggestion="Verify the owning service URL and health before retrying this read.",
+            )
+
+    router = create_runtime_router(
+        read_surface=ports,
+        dependencies={
+            "_extract_identity": auth_policy.extract_identity,
+            "_require_read_role": auth_policy.require_read_role,
+            "utc_now": _utc_now,
+            "_dataset_surface_status": _dataset_surface_status,
+            "_read_surface_meta": _read_surface_meta,
+            "_aggregate_group_surface": _aggregate_group_surface,
+            "_snapshot_meta": lambda s: {"snapshot_at": s},
+            "_page_slice": lambda items, tok, size: (items[:size], None),
+            "_meta_staleness": lambda: None,
+            "_bff_error": auth_policy.bff_error,
+            "_raise_if_read_surface_unavailable": _raise_if_read_surface_unavailable,
+            "_alert_target_ref": lambda surface_id, label, href, target_id=None: {
+                "surface_id": surface_id,
+                "label": label,
+                "href": href,
+                **({"target_id": target_id} if target_id else {}),
+            },
+            "_deployment_review_href": lambda p: f"/operator/deployment-review?plan={p}",
+            "_incident_detail_href": lambda i: f"/operator/incidents/{i}",
+            "_GOVERNANCE_APPROVAL_QUEUE_ROUTE": "/governance-approval-queue",
+        },
+    )
+    app = FastAPI()
+
+    @app.exception_handler(HTTPException)
+    async def _http_exception_handler(request: Any, exc: HTTPException) -> JSONResponse:
+        content = exc.detail if isinstance(exc.detail, (dict, list)) else {"detail": exc.detail}
+        return JSONResponse(status_code=exc.status_code, content=content)
+
+    app.include_router(router)
+    yield TestClient(app, raise_server_exceptions=False), ports
 
 
 def _runtime_records() -> list[dict[str, Any]]:
@@ -282,3 +431,393 @@ def test_bff_runtimes_list_and_detail_carry_display_names_resolved_by_bff() -> N
     assert detail.json()["data"]["persona_display_name"] == "RT Persona"
     # one directory read per request for each of the two requests
     assert names.persona_reads <= 2 and names.strategy_reads <= 2
+
+
+def _make_history_records(
+    *,
+    runtime_id: str = "rt-envelope-001",
+    retired_count: int = 4,
+    current_status: str = "active",
+    tenant_id: str = "tenant-a",
+) -> list[dict[str, Any]]:
+    records: list[dict[str, Any]] = []
+    for i in range(1, retired_count + 1):
+        records.append(
+            {
+                "binding_id": f"rb-retired-v{i}",
+                "runtime_binding_id": f"rb-retired-v{i}",
+                "runtime_id": runtime_id,
+                "capital_pool_id": "pool-001",
+                "artifact_id": f"artifact-v{i}",
+                "artifact_version": f"1.{i - 1}.0",
+                "deployment_mode": "paper",
+                "deployment_stage": "paper",
+                "status": "retired",
+                "effective_at": f"2026-12-0{i}T01:00:00Z",
+                "retired_at": f"2026-12-0{i}T02:00:00Z",
+                "plan_id": f"plan-v{i}",
+                "metadata": {"tenant_id": tenant_id},
+            }
+        )
+    v = retired_count + 1
+    records.append(
+        {
+            "binding_id": f"rb-current-v{v}",
+            "runtime_binding_id": f"rb-current-v{v}",
+            "runtime_id": runtime_id,
+            "capital_pool_id": "pool-001",
+            "artifact_id": f"artifact-v{v}",
+            "artifact_version": f"1.{v - 1}.0",
+            "deployment_mode": "paper",
+            "deployment_stage": "paper",
+            "status": current_status,
+            "effective_at": f"2026-12-0{v}T01:00:00Z",
+            "plan_id": f"plan-v{v}",
+            "metadata": {"tenant_id": tenant_id},
+        }
+    )
+    return records
+
+
+def _order_variant(records: list[dict[str, Any]], order: str) -> list[dict[str, Any]]:
+    if order == "forward":
+        return list(records)
+    if order == "reverse":
+        return list(reversed(records))
+    if order == "interleaved":
+        mid = len(records) // 2
+        current = records[-1]
+        retired = records[:-1]
+        return retired[:mid] + [current] + retired[mid:]
+    raise ValueError(order)
+
+
+@pytest.mark.parametrize("retired_count", [3, 4])
+@pytest.mark.parametrize("order", ["forward", "reverse", "interleaved"])
+@pytest.mark.parametrize("current_status", ["active", "paused", "pending_pause"])
+def test_rt03_and_bff_detail_select_unique_current_binding_across_permutations(
+    monkeypatch: pytest.MonkeyPatch,
+    retired_count: int,
+    order: str,
+    current_status: str,
+) -> None:
+    monkeypatch.setenv("PANTHEON_BFF_AUTH_STUB", "true")
+    monkeypatch.setenv("PANTHEON_BFF_AUTH_MODE", "permissive")
+    expected_id = f"rb-current-v{retired_count + 1}"
+    expected_ver = f"1.{retired_count}.0"
+    ordered = _order_variant(
+        _make_history_records(retired_count=retired_count, current_status=current_status),
+        order,
+    )
+    headers = {"Authorization": "Bearer op-a:operator:tenant-a"}
+
+    with _real_port_runtime_bff(lambda: ordered) as (client, ports):
+        rt01 = client.get("/api/v1/runtime-bindings?deployment_mode=paper", headers=headers)
+        rt03 = client.get("/api/v1/runtimes/rt-envelope-001/status", headers=headers)
+        detail = client.get("/bff/runtimes/rt-envelope-001", headers=headers)
+        by_historical_rt02 = client.get("/api/v1/runtime-bindings/rb-retired-v1", headers=headers)
+        by_historical_bff = client.get("/bff/runtimes/rb-retired-v1", headers=headers)
+        direct = ports.get_runtime_binding_by_runtime_id("rt-envelope-001")
+
+    assert rt01.status_code == 200, rt01.text
+    assert len(rt01.json()["data"]) == retired_count + 1
+
+    assert rt03.status_code == 200, rt03.text
+    assert detail.status_code == 200, detail.text
+    rt03_data = rt03.json()["data"]
+    detail_data = detail.json()["data"]
+    assert rt03_data["binding_id"] == expected_id
+    assert rt03_data["status"] == current_status
+    assert rt03_data["artifact_version"] == expected_ver
+    assert detail_data["binding_id"] == expected_id
+    assert detail_data["status"] == current_status
+    assert detail_data["artifact_version"] == expected_ver
+    assert direct is not None and direct["binding_id"] == expected_id
+
+    # Historical lookups by binding_id remain available.
+    assert by_historical_rt02.status_code == 200, by_historical_rt02.text
+    assert by_historical_rt02.json()["data"]["binding_id"] == "rb-retired-v1"
+    assert by_historical_rt02.json()["data"]["status"] == "retired"
+    assert by_historical_bff.status_code == 200, by_historical_bff.text
+    assert by_historical_bff.json()["data"]["binding_id"] == "rb-retired-v1"
+    assert by_historical_bff.json()["data"]["status"] == "retired"
+
+
+def test_all_retired_or_failed_returns_404_never_first_retired_row(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("PANTHEON_BFF_AUTH_STUB", "true")
+    monkeypatch.setenv("PANTHEON_BFF_AUTH_MODE", "permissive")
+    records = [
+        {
+            "binding_id": "rt-all-retired",  # even when binding_id == runtime_id
+            "runtime_id": "rt-all-retired",
+            "status": "retired",
+            "retired_at": "2026-12-01T02:00:00Z",
+            "deployment_mode": "paper",
+            "metadata": {"tenant_id": "tenant-a"},
+        },
+        {
+            "binding_id": "rb-failed-v2",
+            "runtime_id": "rt-all-retired",
+            "status": "failed",
+            "retired_at": "2026-12-02T02:00:00Z",
+            "deployment_mode": "paper",
+            "metadata": {"tenant_id": "tenant-a"},
+        },
+        {
+            "binding_id": "rb-ended-v3",
+            "runtime_id": "rt-all-retired",
+            "status": "active",
+            "retired_at": "2026-12-03T02:00:00Z",
+            "deployment_mode": "paper",
+            "metadata": {"tenant_id": "tenant-a"},
+        },
+    ]
+    headers = {"Authorization": "Bearer op-a:operator:tenant-a"}
+
+    with _real_port_runtime_bff(lambda: records) as (client, ports):
+        rt03 = client.get("/api/v1/runtimes/rt-all-retired/status", headers=headers)
+        detail = client.get("/bff/runtimes/rt-all-retired", headers=headers)
+        hist_rt02 = client.get("/api/v1/runtime-bindings/rb-failed-v2", headers=headers)
+        hist_bff = client.get("/bff/runtimes/rb-failed-v2", headers=headers)
+        direct = ports.get_runtime_binding_by_runtime_id("rt-all-retired")
+        resolution = ports.resolve_current_runtime_binding("rt-all-retired", tenant_id="tenant-a")
+
+    assert rt03.status_code == 404, rt03.text
+    assert rt03.json()["error"]["code"] == "RESOURCE_NOT_FOUND"
+    assert rt03.json()["error"]["details"]["precondition_failed"] == "no_current_runtime_binding"
+    assert detail.status_code == 404, detail.text
+    assert detail.json()["error"]["code"] == "RESOURCE_NOT_FOUND"
+    assert detail.json()["error"]["details"]["precondition_failed"] == "no_current_runtime_binding"
+    assert direct is None
+    assert resolution.status == "no_current_binding"
+    assert resolution.historical_count == 3
+
+    # Historical binding_id lookup remains intact even when no current binding exists.
+    assert hist_rt02.status_code == 200, hist_rt02.text
+    assert hist_rt02.json()["data"]["binding_id"] == "rb-failed-v2"
+    assert hist_bff.status_code == 200, hist_bff.text
+    assert hist_bff.json()["data"]["binding_id"] == "rb-failed-v2"
+
+
+@pytest.mark.parametrize("statuses", [("active", "active"), ("active", "paused")])
+def test_multiple_current_bindings_return_409_conflict_and_port_returns_none(
+    monkeypatch: pytest.MonkeyPatch,
+    statuses: tuple[str, str],
+) -> None:
+    monkeypatch.setenv("PANTHEON_BFF_AUTH_STUB", "true")
+    monkeypatch.setenv("PANTHEON_BFF_AUTH_MODE", "permissive")
+    records = [
+        {
+            "binding_id": "rb-retired-0",
+            "runtime_id": "rt-conflict",
+            "status": "retired",
+            "retired_at": "2026-12-01T00:00:00Z",
+            "deployment_mode": "paper",
+            "metadata": {"tenant_id": "tenant-a"},
+        },
+        {
+            "binding_id": "rb-cur-1",
+            "runtime_id": "rt-conflict",
+            "status": statuses[0],
+            "deployment_mode": "paper",
+            "metadata": {"tenant_id": "tenant-a"},
+        },
+        {
+            "binding_id": "rb-cur-2",
+            "runtime_id": "rt-conflict",
+            "status": statuses[1],
+            "deployment_mode": "paper",
+            "metadata": {"tenant_id": "tenant-a"},
+        },
+    ]
+    headers = {"Authorization": "Bearer op-a:operator:tenant-a"}
+
+    with _real_port_runtime_bff(lambda: records) as (client, ports):
+        rt03 = client.get("/api/v1/runtimes/rt-conflict/status", headers=headers)
+        detail = client.get("/bff/runtimes/rt-conflict", headers=headers)
+        drift = client.get("/api/v1/operator/paper-live-drift/rt-conflict", headers=headers)
+        direct = ports.get_runtime_binding_by_runtime_id("rt-conflict")
+        resolution = ports.resolve_current_runtime_binding("rt-conflict", tenant_id="tenant-a")
+
+    for resp in (rt03, detail, drift):
+        assert resp.status_code == 409, resp.text
+        body = resp.json()["error"]
+        assert body["code"] == "RESOURCE_CONFLICT"
+        assert body["details"]["precondition_failed"] == "multiple_current_runtime_bindings"
+        assert "rb-cur-1" in body["details"]["reason"]
+        assert "rb-cur-2" in body["details"]["reason"]
+
+    # Command/incident callers using the Optional[Dict] method never get a first-row guess or exception.
+    assert direct is None
+    assert resolution.status == "conflict"
+    assert resolution.current_binding_ids == ("rb-cur-1", "rb-cur-2")
+
+
+def test_unknown_runtime_id_returns_404(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("PANTHEON_BFF_AUTH_STUB", "true")
+    monkeypatch.setenv("PANTHEON_BFF_AUTH_MODE", "permissive")
+    headers = {"Authorization": "Bearer op-a:operator:tenant-a"}
+
+    with _real_port_runtime_bff(lambda: _make_history_records(retired_count=1)) as (client, ports):
+        assert client.get("/api/v1/runtimes/rt-unknown/status", headers=headers).status_code == 404
+        assert client.get("/bff/runtimes/rt-unknown", headers=headers).status_code == 404
+        assert client.get("/api/v1/runtime-bindings/rb-unknown", headers=headers).status_code == 404
+        assert ports.get_runtime_binding_by_runtime_id("rt-unknown") is None
+
+
+@pytest.mark.parametrize("mode", ["unconfigured", "raising"])
+def test_unavailable_source_returns_503_never_404_or_empty(
+    monkeypatch: pytest.MonkeyPatch,
+    mode: str,
+) -> None:
+    monkeypatch.setenv("PANTHEON_BFF_AUTH_STUB", "true")
+    monkeypatch.setenv("PANTHEON_BFF_AUTH_MODE", "permissive")
+    headers = {"Authorization": "Bearer op-a:operator:tenant-a"}
+
+    def _boom() -> list[dict[str, Any]]:
+        raise RuntimeError("runtime-manager unreachable")
+
+    provider = None if mode == "unconfigured" else _boom
+    with _real_port_runtime_bff(provider) as (client, ports):
+        rt03 = client.get("/api/v1/runtimes/rt-envelope-001/status", headers=headers)
+        detail = client.get("/bff/runtimes/rt-envelope-001", headers=headers)
+        rt02 = client.get("/api/v1/runtime-bindings/rb-any", headers=headers)
+        resolution = ports.resolve_current_runtime_binding("rt-envelope-001", tenant_id="tenant-a")
+        direct = ports.get_runtime_binding_by_runtime_id("rt-envelope-001")
+
+    for resp in (rt03, detail, rt02):
+        assert resp.status_code == 503, resp.text
+        assert resp.json()["error"]["code"] == "DEPENDENCY_UNAVAILABLE"
+    assert resolution.status == "unavailable"
+    assert resolution.source == ("missing" if mode == "unconfigured" else "unavailable")
+    assert direct is None
+
+
+def test_cross_tenant_isolation_and_same_runtime_id_across_tenants(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("PANTHEON_BFF_AUTH_STUB", "true")
+    monkeypatch.setenv("PANTHEON_BFF_AUTH_MODE", "permissive")
+    records = _make_history_records(runtime_id="rt-shared", retired_count=2, tenant_id="tenant-a") + [
+        {
+            "binding_id": "rb-tenant-b-active",
+            "runtime_binding_id": "rb-tenant-b-active",
+            "runtime_id": "rt-shared",
+            "status": "active",
+            "deployment_mode": "paper",
+            "metadata": {"tenant_id": "tenant-b"},
+        },
+        {
+            "binding_id": "rb-tenant-b-only",
+            "runtime_binding_id": "rb-tenant-b-only",
+            "runtime_id": "rt-b-only",
+            "status": "active",
+            "deployment_mode": "paper",
+            "metadata": {"tenant_id": "tenant-b"},
+        },
+    ]
+    headers_a = {"Authorization": "Bearer op-a:operator:tenant-a"}
+
+    with _real_port_runtime_bff(lambda: records) as (client, _ports):
+        # Same runtime_id active in both tenants resolves cleanly for tenant-a (no false 409).
+        rt03_a = client.get("/api/v1/runtimes/rt-shared/status", headers=headers_a)
+        detail_a = client.get("/bff/runtimes/rt-shared", headers=headers_a)
+        assert rt03_a.status_code == 200, rt03_a.text
+        assert rt03_a.json()["data"]["binding_id"] == "rb-current-v3"
+        assert detail_a.status_code == 200, detail_a.text
+        assert detail_a.json()["data"]["binding_id"] == "rb-current-v3"
+
+        # Tenant B's runtime and binding IDs are hidden from Tenant A.
+        assert client.get("/api/v1/runtimes/rt-b-only/status", headers=headers_a).status_code == 404
+        assert client.get("/bff/runtimes/rt-b-only", headers=headers_a).status_code == 404
+        assert client.get("/api/v1/runtime-bindings/rb-tenant-b-active", headers=headers_a).status_code == 404
+        assert client.get("/bff/runtimes/rb-tenant-b-active", headers=headers_a).status_code == 404
+
+        rt01_a = client.get("/api/v1/runtime-bindings", headers=headers_a)
+        assert rt01_a.status_code == 200, rt01_a.text
+        assert {r["binding_id"] for r in rt01_a.json()["data"]} == {
+            "rb-retired-v1",
+            "rb-retired-v2",
+            "rb-current-v3",
+        }
+
+        bff_list_a = client.get("/bff/runtimes", headers=headers_a)
+        assert bff_list_a.status_code == 200, bff_list_a.text
+        assert {r["binding_id"] for r in bff_list_a.json()["items"]} == {
+            "rb-retired-v1",
+            "rb-retired-v2",
+            "rb-current-v3",
+        }
+
+        # Spoofed X-Tenant-Id outside caller scope is rejected with 403.
+        spoofed = client.get(
+            "/api/v1/runtimes/rt-shared/status",
+            headers={**headers_a, "X-Tenant-Id": "tenant-b"},
+        )
+        assert spoofed.status_code == 403, spoofed.text
+        assert spoofed.json()["error"]["code"] == "FORBIDDEN"
+
+
+def test_tenant_a_retired_only_never_returns_tenant_b_active(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("PANTHEON_BFF_AUTH_STUB", "true")
+    monkeypatch.setenv("PANTHEON_BFF_AUTH_MODE", "permissive")
+    records = [
+        {
+            "binding_id": "rb-a-retired",
+            "runtime_id": "rt-cross",
+            "status": "retired",
+            "retired_at": "2026-12-01T00:00:00Z",
+            "deployment_mode": "paper",
+            "metadata": {"tenant_id": "tenant-a"},
+        },
+        {
+            "binding_id": "rb-b-active",
+            "runtime_id": "rt-cross",
+            "status": "active",
+            "deployment_mode": "paper",
+            "metadata": {"tenant_id": "tenant-b"},
+        },
+    ]
+    headers_a = {"Authorization": "Bearer op-a:operator:tenant-a"}
+    with _real_port_runtime_bff(lambda: records) as (client, _ports):
+        rt03 = client.get("/api/v1/runtimes/rt-cross/status", headers=headers_a)
+        detail = client.get("/bff/runtimes/rt-cross", headers=headers_a)
+
+    assert rt03.status_code == 404, rt03.text
+    assert rt03.json()["error"]["details"]["precondition_failed"] == "no_current_runtime_binding"
+    assert detail.status_code == 404, detail.text
+    assert detail.json()["error"]["details"]["precondition_failed"] == "no_current_runtime_binding"
+
+
+def test_drift_route_and_read_surface_port_use_current_binding(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("PANTHEON_BFF_AUTH_STUB", "true")
+    monkeypatch.setenv("PANTHEON_BFF_AUTH_MODE", "permissive")
+    seen_binding_ids: list[str | None] = []
+    records = _make_history_records(retired_count=3, current_status="active", tenant_id="tenant-a")
+
+    def _drift_reader(binding_id: str | None, runtime_id: str | None) -> dict[str, Any] | None:
+        seen_binding_ids.append(binding_id)
+        return {
+            "runtime_id": runtime_id,
+            "plan_id": "plan-v4",
+            "artifact_id": "artifact-v4",
+            "artifact_version": "1.3.0",
+            "threshold_evaluation": {"overall_status": "ok", "summary": "ok", "breached_metric_ids": []},
+            "drift_groups": [],
+            "evidence_refs": [],
+            "recommended_actions": [],
+        }
+
+    headers = {"Authorization": "Bearer op-a:operator:tenant-a"}
+    with _real_port_runtime_bff(lambda: records, drift_reader=_drift_reader) as (client, _ports):
+        resp = client.get("/api/v1/operator/paper-live-drift/rt-envelope-001", headers=headers)
+
+    assert resp.status_code == 200, resp.text
+    payload = resp.json()
+    assert payload["plan_ref"]["plan_id"] == "plan-v4"
+    assert payload["artifact_ref"] == {"artifact_id": "artifact-v4", "artifact_version": "1.3.0"}
+    assert seen_binding_ids == ["rb-current-v4", "rb-current-v4"]

@@ -22,9 +22,24 @@ except (ImportError, ValueError):
         from models import CommandType, ErrorCode, ObjectType
 
 from .service import RuntimeRouterService
-from ..core.owner_reads import request_read_scope
+from ..core.owner_reads import request_read_scope, selected_tenant
 from ..personas.fleet_classification import classify_runtime_list_scope
 from ..tools_integrations.capability_catalog import persona_directory
+
+try:
+    from ..ports.persona_capital_runtime import (
+        CurrentRuntimeBindingResolution,
+        runtime_binding_matches_tenant,
+        select_current_runtime_binding,
+    )
+except (ImportError, ValueError):
+    from services.control_plane.bff.ports.persona_capital_runtime import (
+        CurrentRuntimeBindingResolution,
+        runtime_binding_matches_tenant,
+        select_current_runtime_binding,
+    )
+
+_UNSET = object()
 
 
 def _accepts_idempotency_key(owner_call: Optional[Callable[..., Any]]) -> bool:
@@ -232,11 +247,217 @@ def create_runtime_router(
                 target_ref["href"] = _post_incident_review_href(target_id)
         return normalized
 
+    def _claim_values_to_strings(value: Any) -> List[str]:
+        if value is None:
+            return []
+        if isinstance(value, str):
+            return [part.strip() for part in value.split(",") if part.strip()]
+        if isinstance(value, Mapping):
+            for key in ("id", "tenant_id", "tenantId", "value", "name"):
+                if value.get(key):
+                    cleaned = str(value[key]).strip()
+                    return [cleaned] if cleaned else []
+            return []
+        if isinstance(value, (list, tuple, set)):
+            out: List[str] = []
+            for item in value:
+                out.extend(_claim_values_to_strings(item))
+            return out
+        cleaned = str(value).strip()
+        return [cleaned] if cleaned else []
+
+    def _caller_read_allowed_tenants(identity: Any) -> tuple[List[str], bool]:
+        claims: Mapping[str, Any]
+        if isinstance(identity, Mapping):
+            claims = identity
+        elif hasattr(identity, "claims") and isinstance(getattr(identity, "claims"), Mapping):
+            claims = getattr(identity, "claims")
+        else:
+            return [], False
+        raw: List[str] = []
+        for key in (
+            "allowed_tenants",
+            "allowedTenants",
+            "tenant_ids",
+            "tenantIds",
+            "tenants",
+            "tenant_id",
+            "tenantId",
+            "tenant",
+            "tid",
+        ):
+            if key in claims:
+                raw.extend(_claim_values_to_strings(claims.get(key)))
+        deduped = list(dict.fromkeys(raw))
+        return [t for t in deduped if t and t != "*"], ("*" in deduped)
+
+    def _resolve_read_tenant_scope(
+        identity: Any,
+        x_tenant_id: Optional[str] = None,
+    ) -> tuple[Optional[str], Optional[tuple[str, ...]]]:
+        concrete, has_wildcard = _caller_read_allowed_tenants(identity)
+        requested = str(x_tenant_id or "").strip() or str(selected_tenant.get() or "").strip() or None
+        if requested:
+            if requested == "*":
+                if has_wildcard or not concrete:
+                    return None, None
+                raise _bff_error(
+                    403,
+                    ErrorCode.FORBIDDEN,
+                    "Tenant access denied",
+                    "Wildcard tenant is outside the caller scope",
+                    precondition_failed="tenant_scope",
+                )
+            if concrete and not has_wildcard and requested not in concrete:
+                raise _bff_error(
+                    403,
+                    ErrorCode.FORBIDDEN,
+                    "Tenant access denied",
+                    f"Tenant {requested!r} is outside the caller scope",
+                    precondition_failed="tenant_scope",
+                )
+            return requested, None
+        if not has_wildcard and len(concrete) == 1:
+            return concrete[0], None
+        if not has_wildcard and len(concrete) > 1:
+            return None, tuple(concrete)
+        return None, None
+
+    def _raise_runtime_read_surface_unavailable(
+        surface: Dict[str, Any],
+        error: Optional[str] = None,
+        *,
+        label: str = "Runtime",
+    ) -> None:
+        if surface.get("status") == "unavailable":
+            _raise_if_read_surface_unavailable(surface, label=label)
+        raise _bff_error(
+            503,
+            ErrorCode.DEPENDENCY_UNAVAILABLE,
+            f"{label} read surface unavailable",
+            str(
+                error
+                or surface.get("message")
+                or surface.get("note")
+                or f"{label} downstream read source is unavailable."
+            ),
+            precondition_failed="read_surface_unavailable",
+            suggestion="Verify the owning service URL and health before retrying this read.",
+        )
+
+    def _raise_runtime_current_binding_conflict(
+        runtime_id: str,
+        binding_ids: tuple[str, ...],
+    ) -> None:
+        joined = ", ".join(binding_ids) if binding_ids else "unknown"
+        raise _bff_error(
+            409,
+            ErrorCode.RESOURCE_CONFLICT,
+            "Ambiguous current runtime binding",
+            f"Runtime {runtime_id} has {len(binding_ids)} current bindings ({joined})",
+            precondition_failed="multiple_current_runtime_bindings",
+            suggestion="Retire duplicate runtime bindings in Runtime Manager so only one current binding remains.",
+        )
+
+    def _resolve_current_runtime_binding_for_request(
+        runtime_id: str,
+        *,
+        surface: Optional[Dict[str, Any]] = None,
+        tenant_id: Optional[str] = None,
+        allowed_tenants: Optional[tuple[str, ...]] = None,
+    ) -> CurrentRuntimeBindingResolution:
+        clean_id = str(runtime_id or "").strip()
+        if hasattr(read_store, "resolve_current_runtime_binding"):
+            try:
+                resolution = read_store.resolve_current_runtime_binding(
+                    clean_id,
+                    tenant_id=tenant_id,
+                    allowed_tenants=allowed_tenants,
+                )
+            except Exception as exc:
+                resolution = CurrentRuntimeBindingResolution(
+                    runtime_id=clean_id,
+                    status="unavailable",
+                    source="unavailable",
+                    error=str(exc),
+                )
+        elif hasattr(read_store, "list_runtime_bindings"):
+            if surface and surface.get("status") == "unavailable":
+                resolution = CurrentRuntimeBindingResolution(
+                    runtime_id=clean_id,
+                    status="unavailable",
+                    source=str(surface.get("source") or "unavailable"),
+                    error=surface.get("message") or surface.get("note"),
+                )
+            else:
+                try:
+                    records = read_store.list_runtime_bindings()
+                except Exception as exc:
+                    resolution = CurrentRuntimeBindingResolution(
+                        runtime_id=clean_id,
+                        status="unavailable",
+                        source="unavailable",
+                        error=str(exc),
+                    )
+                else:
+                    resolution = select_current_runtime_binding(
+                        records or [],
+                        clean_id,
+                        tenant_id=tenant_id,
+                        allowed_tenants=allowed_tenants,
+                        source=str((surface or {}).get("source") or "store"),
+                    )
+        else:
+            try:
+                record = read_store.get_runtime_binding_by_runtime_id(clean_id)
+            except Exception as exc:
+                resolution = CurrentRuntimeBindingResolution(
+                    runtime_id=clean_id,
+                    status="unavailable",
+                    source="unavailable",
+                    error=str(exc),
+                )
+            else:
+                if isinstance(record, Mapping):
+                    resolution = select_current_runtime_binding(
+                        [record],
+                        clean_id,
+                        tenant_id=tenant_id,
+                        allowed_tenants=allowed_tenants,
+                        source=str((surface or {}).get("source") or "store"),
+                    )
+                else:
+                    resolution = CurrentRuntimeBindingResolution(
+                        runtime_id=clean_id,
+                        status="not_found",
+                        source=str((surface or {}).get("source") or "store"),
+                    )
+        if surface and surface.get("status") == "unavailable" and resolution.status in ("not_found", "unavailable"):
+            return CurrentRuntimeBindingResolution(
+                runtime_id=clean_id,
+                status="unavailable",
+                source=str(surface.get("source") or resolution.source),
+                error=resolution.error or surface.get("message") or surface.get("note"),
+            )
+        return resolution
+
     def _build_operator_paper_live_drift_payload(
         runtime_id: str,
         snapshot_at: str,
+        *,
+        runtime_binding: Any = _UNSET,
+        tenant_id: Optional[str] = None,
+        allowed_tenants: Optional[tuple[str, ...]] = None,
     ) -> Dict[str, Any]:
-        runtime_binding = read_store.get_runtime_binding_by_runtime_id(runtime_id)
+        if runtime_binding is _UNSET:
+            resolution = _resolve_current_runtime_binding_for_request(
+                runtime_id,
+                tenant_id=tenant_id,
+                allowed_tenants=allowed_tenants,
+            )
+            if resolution.status == "conflict":
+                _raise_runtime_current_binding_conflict(runtime_id, resolution.current_binding_ids)
+            runtime_binding = resolution.binding if resolution.status == "found" else None
         report = read_store.get_paper_live_drift_report(runtime_id)
         plan_id = None
         artifact_id = None
@@ -576,15 +797,23 @@ def create_runtime_router(
         deployment_mode: Optional[str] = None,
         version: Optional[str] = None,
         authorization: Optional[str] = Header(default=None),
+        x_tenant_id: Optional[str] = Header(default=None, alias="X-Tenant-Id"),
     ):
         """RT-01: Runtime binding list."""
         identity = _extract_identity(authorization)
         _require_read_role(identity)
+        tenant_id, allowed_tenants = _resolve_read_tenant_scope(identity, x_tenant_id)
 
         bindings = read_store.list_runtime_bindings(
             deployment_mode=deployment_mode,
             version=version,
         )
+        if tenant_id or allowed_tenants:
+            bindings = [
+                b for b in bindings
+                if isinstance(b, Mapping)
+                and runtime_binding_matches_tenant(b, tenant_id=tenant_id, allowed_tenants=allowed_tenants)
+            ]
         snapshot_at = utc_now()
         return {
             "data": bindings,
@@ -598,16 +827,37 @@ def create_runtime_router(
 
     @router.get("/api/v1/runtimes/{runtime_id}/status")
     def get_runtime_status(
-        runtime_id: str, authorization: Optional[str] = Header(default=None),
+        runtime_id: str,
+        authorization: Optional[str] = Header(default=None),
+        x_tenant_id: Optional[str] = Header(default=None, alias="X-Tenant-Id"),
     ):
         """RT-03: Runtime status detail."""
         identity = _extract_identity(authorization)
         _require_read_role(identity)
+        tenant_id, allowed_tenants = _resolve_read_tenant_scope(identity, x_tenant_id)
 
         snapshot_at = utc_now()
         runtime_surface = _dataset_surface_status("runtime_bindings", snapshot_at=snapshot_at)
-        runtime_binding = read_store.get_runtime_binding_by_runtime_id(runtime_id)
-        if not runtime_binding:
+        clean_id = runtime_id.strip()
+        resolution = _resolve_current_runtime_binding_for_request(
+            clean_id,
+            surface=runtime_surface,
+            tenant_id=tenant_id,
+            allowed_tenants=allowed_tenants,
+        )
+        if resolution.status == "conflict":
+            _raise_runtime_current_binding_conflict(clean_id, resolution.current_binding_ids)
+        if resolution.status == "unavailable":
+            _raise_runtime_read_surface_unavailable(runtime_surface, resolution.error, label="Runtime")
+        if resolution.status == "no_current_binding":
+            raise _bff_error(
+                404,
+                ErrorCode.RESOURCE_NOT_FOUND,
+                "Runtime has no current binding",
+                f"Runtime {runtime_id} has only historical/terminal bindings",
+                precondition_failed="no_current_runtime_binding",
+            )
+        if resolution.status != "found" or not resolution.binding:
             _raise_if_read_surface_unavailable(runtime_surface, label="Runtime")
             raise _bff_error(
                 404,
@@ -617,7 +867,7 @@ def create_runtime_router(
             )
 
         return {
-            "data": runtime_binding,
+            "data": resolution.binding,
             "meta": _read_surface_meta(
                 "runtime_bindings",
                 "runtime_status",
@@ -659,13 +909,29 @@ def create_runtime_router(
         }
 
     @router.get("/api/v1/runtime-bindings/{binding_id}")
-    def get_runtime_binding(binding_id: str, authorization: Optional[str] = Header(default=None)):
+    def get_runtime_binding(
+        binding_id: str,
+        authorization: Optional[str] = Header(default=None),
+        x_tenant_id: Optional[str] = Header(default=None, alias="X-Tenant-Id"),
+    ):
         identity = _extract_identity(authorization)
         _require_read_role(identity)
+        tenant_id, allowed_tenants = _resolve_read_tenant_scope(identity, x_tenant_id)
 
         snapshot_at = utc_now()
         runtime_binding_surface = _dataset_surface_status("runtime_bindings", snapshot_at=snapshot_at)
-        runtime_binding = read_store.get_runtime_binding(binding_id)
+        try:
+            runtime_binding = read_store.get_runtime_binding(binding_id)
+        except Exception as exc:
+            _raise_runtime_read_surface_unavailable(runtime_binding_surface, str(exc), label="Runtime binding")
+            runtime_binding = None
+        if runtime_binding and (tenant_id or allowed_tenants):
+            if not runtime_binding_matches_tenant(
+                runtime_binding,
+                tenant_id=tenant_id,
+                allowed_tenants=allowed_tenants,
+            ):
+                runtime_binding = None
         if not runtime_binding:
             _raise_if_read_surface_unavailable(runtime_binding_surface, label="Runtime binding")
             raise _bff_error(
@@ -888,11 +1154,21 @@ def create_runtime_router(
     def get_operator_paper_live_drift(
         runtime_id: str,
         authorization: Optional[str] = Header(default=None),
+        x_tenant_id: Optional[str] = Header(default=None, alias="X-Tenant-Id"),
     ):
         identity = _extract_identity(authorization)
         _require_read_role(identity)
+        tenant_id, allowed_tenants = _resolve_read_tenant_scope(identity, x_tenant_id)
 
-        runtime_binding = read_store.get_runtime_binding_by_runtime_id(runtime_id)
+        clean_id = runtime_id.strip()
+        resolution = _resolve_current_runtime_binding_for_request(
+            clean_id,
+            tenant_id=tenant_id,
+            allowed_tenants=allowed_tenants,
+        )
+        if resolution.status == "conflict":
+            _raise_runtime_current_binding_conflict(clean_id, resolution.current_binding_ids)
+        runtime_binding = resolution.binding if resolution.status == "found" else None
         report = read_store.get_paper_live_drift_report(runtime_id)
         if runtime_binding is None and report is None:
             raise _bff_error(
@@ -903,7 +1179,13 @@ def create_runtime_router(
             )
 
         snapshot_at = utc_now()
-        return _build_operator_paper_live_drift_payload(runtime_id, snapshot_at)
+        return _build_operator_paper_live_drift_payload(
+            runtime_id,
+            snapshot_at,
+            runtime_binding=runtime_binding,
+            tenant_id=tenant_id,
+            allowed_tenants=allowed_tenants,
+        )
 
     @router.get("/bff/runtimes/{runtime_id}/ooda")
     def bff_list_runtime_ooda_packets(
@@ -1117,13 +1399,21 @@ def create_runtime_router(
         page_token: Optional[str] = None,
         page_size: int = Query(default=20, ge=1, le=200),
         authorization: Optional[str] = Header(default=None),
+        x_tenant_id: Optional[str] = Header(default=None, alias="X-Tenant-Id"),
     ):
         """BFF: list runtime bindings (execute-plans compatibility surface)."""
         identity = _extract_identity(authorization)
         _require_read_role(identity)
+        tenant_id, allowed_tenants = _resolve_read_tenant_scope(identity, x_tenant_id)
 
         snapshot_at = utc_now()
         bindings = read_store.list_runtime_bindings()
+        if tenant_id or allowed_tenants:
+            bindings = [
+                b for b in bindings
+                if isinstance(b, Mapping)
+                and runtime_binding_matches_tenant(b, tenant_id=tenant_id, allowed_tenants=allowed_tenants)
+            ]
         personas, directory_ok = persona_directory(read_store)
         personas_by_id = {str(p.get("persona_id") or p.get("id") or ""): p for p in personas}
         bindings = [
@@ -1185,18 +1475,50 @@ def create_runtime_router(
     def bff_get_runtime(
         runtime_id: str,
         authorization: Optional[str] = Header(default=None),
+        x_tenant_id: Optional[str] = Header(default=None, alias="X-Tenant-Id"),
     ):
         """BFF: get a runtime binding detail by runtime_id."""
         identity = _extract_identity(authorization)
         _require_read_role(identity)
+        tenant_id, allowed_tenants = _resolve_read_tenant_scope(identity, x_tenant_id)
 
         snapshot_at = utc_now()
         surface = _dataset_surface_status("runtime_bindings", snapshot_at=snapshot_at)
         clean_id = runtime_id.strip()
-        binding = read_store.get_runtime_binding_by_runtime_id(clean_id)
+        resolution = _resolve_current_runtime_binding_for_request(
+            clean_id,
+            surface=surface,
+            tenant_id=tenant_id,
+            allowed_tenants=allowed_tenants,
+        )
+        if resolution.status == "conflict":
+            _raise_runtime_current_binding_conflict(clean_id, resolution.current_binding_ids)
+        if resolution.status == "unavailable":
+            _raise_runtime_read_surface_unavailable(surface, resolution.error, label="Runtime")
+        if resolution.status == "no_current_binding":
+            raise _bff_error(
+                404,
+                ErrorCode.RESOURCE_NOT_FOUND,
+                "Runtime has no current binding",
+                f"Runtime {runtime_id} has only historical/terminal bindings",
+                precondition_failed="no_current_runtime_binding",
+            )
+
+        binding = resolution.binding if resolution.status == "found" else None
         if not binding:
-            # fall back to binding_id lookup
-            binding = read_store.get_runtime_binding(clean_id)
+            # Historical binding_id lookup only when no runtime_id matched.
+            try:
+                binding = read_store.get_runtime_binding(clean_id)
+            except Exception as exc:
+                _raise_runtime_read_surface_unavailable(surface, str(exc), label="Runtime")
+                binding = None
+            if binding and (tenant_id or allowed_tenants):
+                if not runtime_binding_matches_tenant(
+                    binding,
+                    tenant_id=tenant_id,
+                    allowed_tenants=allowed_tenants,
+                ):
+                    binding = None
         if not binding:
             _raise_if_read_surface_unavailable(surface, label="Runtime")
             raise _bff_error(
