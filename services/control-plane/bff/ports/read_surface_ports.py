@@ -86,8 +86,10 @@ from services.control_plane.bff.ports.persona_capital_runtime import (
     RuntimePort,
     create_in_memory_persona_capital_runtime_port,
     create_persona_capital_runtime_port,
+    resolve_runtime_read_tenant_scope,
     runtime_binding_matches_tenant,
     runtime_binding_tenant_id,
+    scoped_authorized_owner_read_tenant,
     select_current_runtime_binding,
 )
 from services.control_plane.bff.ports.ooda_management import (
@@ -410,74 +412,81 @@ class ReadSurfacePorts:
         allowed_tenants: Optional[Sequence[str]] = None,
     ) -> CurrentRuntimeBindingResolution:
         clean_id = str(runtime_id or "").strip()
-        effective_tenant = (
-            str(tenant_id or "").strip()
-            or (None if allowed_tenants is not None else str(selected_tenant.get() or "").strip() or None)
-        )
-        if "get_runtime_binding_by_runtime_id" in self.__dict__ and "list_runtime_bindings" not in self.__dict__:
-            try:
-                record = self.get_runtime_binding_by_runtime_id(clean_id)
-            except Exception as exc:
-                return CurrentRuntimeBindingResolution(
-                    runtime_id=clean_id,
-                    status="unavailable",
-                    source="unavailable",
-                    error=str(exc),
-                )
-            if isinstance(record, Mapping):
-                return select_current_runtime_binding(
-                    [record],
-                    clean_id,
-                    tenant_id=effective_tenant,
-                    allowed_tenants=allowed_tenants,
-                    source="override",
-                )
-            return CurrentRuntimeBindingResolution(
-                runtime_id=clean_id,
-                status="not_found",
-                source="override",
-            )
-        if (
-            (type(self) is not ReadSurfacePorts and type(self).list_runtime_bindings is not ReadSurfacePorts.list_runtime_bindings)
-            or "list_runtime_bindings" in self.__dict__
-        ):
-            try:
-                src = str(self.dataset_source("runtime_bindings") or "missing")
-            except Exception as exc:
-                return CurrentRuntimeBindingResolution(
-                    runtime_id=clean_id,
-                    status="unavailable",
-                    source="unavailable",
-                    error=str(exc),
-                )
-            if src in ("missing", "unavailable"):
-                return CurrentRuntimeBindingResolution(
-                    runtime_id=clean_id,
-                    status="unavailable",
-                    source=src,
-                    error="Runtime binding store is unavailable or unconfigured.",
-                )
-            try:
-                records = self.list_runtime_bindings()
-            except Exception as exc:
-                return CurrentRuntimeBindingResolution(
-                    runtime_id=clean_id,
-                    status="unavailable",
-                    source="unavailable",
-                    error=str(exc),
-                )
-            return select_current_runtime_binding(
-                records or [],
-                clean_id,
-                tenant_id=effective_tenant,
-                allowed_tenants=allowed_tenants,
-                source=src,
-            )
-        return self.persona_capital_runtime.resolve_current_runtime_binding(
-            runtime_id,
+        is_valid, effective_tenant, owner_tenant, _scope_active = resolve_runtime_read_tenant_scope(
             tenant_id=tenant_id,
             allowed_tenants=allowed_tenants,
         )
+        if not is_valid:
+            return CurrentRuntimeBindingResolution(
+                runtime_id=clean_id,
+                status="not_found",
+                source="scope_rejected",
+            )
+        with scoped_authorized_owner_read_tenant(owner_tenant):
+            if "get_runtime_binding_by_runtime_id" in self.__dict__ and "list_runtime_bindings" not in self.__dict__:
+                try:
+                    record = self.get_runtime_binding_by_runtime_id(clean_id)
+                except Exception as exc:
+                    return CurrentRuntimeBindingResolution(
+                        runtime_id=clean_id,
+                        status="unavailable",
+                        source="unavailable",
+                        error=str(exc),
+                    )
+                if isinstance(record, Mapping):
+                    return select_current_runtime_binding(
+                        [record],
+                        clean_id,
+                        tenant_id=effective_tenant,
+                        allowed_tenants=allowed_tenants,
+                        source="override",
+                    )
+                return CurrentRuntimeBindingResolution(
+                    runtime_id=clean_id,
+                    status="not_found",
+                    source="override",
+                )
+            if (
+                (type(self) is not ReadSurfacePorts and type(self).list_runtime_bindings is not ReadSurfacePorts.list_runtime_bindings)
+                or "list_runtime_bindings" in self.__dict__
+            ):
+                try:
+                    src = str(self.dataset_source("runtime_bindings") or "missing")
+                except Exception as exc:
+                    return CurrentRuntimeBindingResolution(
+                        runtime_id=clean_id,
+                        status="unavailable",
+                        source="unavailable",
+                        error=str(exc),
+                    )
+                if src in ("missing", "unavailable"):
+                    return CurrentRuntimeBindingResolution(
+                        runtime_id=clean_id,
+                        status="unavailable",
+                        source=src,
+                        error="Runtime binding store is unavailable or unconfigured.",
+                    )
+                try:
+                    records = self.list_runtime_bindings()
+                except Exception as exc:
+                    return CurrentRuntimeBindingResolution(
+                        runtime_id=clean_id,
+                        status="unavailable",
+                        source="unavailable",
+                        error=str(exc),
+                    )
+                return select_current_runtime_binding(
+                    records or [],
+                    clean_id,
+                    tenant_id=effective_tenant,
+                    allowed_tenants=allowed_tenants,
+                    source=src,
+                )
+            return self.persona_capital_runtime.resolve_current_runtime_binding(
+                runtime_id,
+                tenant_id=tenant_id,
+                allowed_tenants=allowed_tenants,
+            )
 
     def get_runtime_binding_by_runtime_id(self, runtime_id: Optional[str]) -> Optional[Dict[str, Any]]:
         return self.persona_capital_runtime.get_runtime_binding_by_runtime_id(runtime_id)
@@ -1642,24 +1651,17 @@ class ReadSurfacePorts:
         if not runtime_id:
             return None
         rid_str = str(runtime_id).strip()
-        if self.reconciliation_drift_reads is not None:
-            clean_tenant = str(tenant_id or "").strip() or None
-            ctx_tenant = str(selected_tenant.get() or "").strip() or None
-            effective_tenant = clean_tenant or (None if allowed_tenants is not None else ctx_tenant)
-            scope_active = bool(effective_tenant) or (allowed_tenants is not None)
+        if self.reconciliation_drift_reads is None:
+            return None
 
-            if allowed_tenants is not None:
-                normalized_allowed = [str(t).strip() for t in allowed_tenants if str(t).strip()]
-                if not normalized_allowed:
-                    return None
-                if effective_tenant:
-                    if effective_tenant == "*":
-                        return None
-                    if "*" not in normalized_allowed and effective_tenant not in normalized_allowed:
-                        return None
-            elif effective_tenant == "*":
-                return None
+        is_valid, effective_tenant, owner_tenant, scope_active = resolve_runtime_read_tenant_scope(
+            tenant_id=tenant_id,
+            allowed_tenants=allowed_tenants,
+        )
+        if not is_valid:
+            return None
 
+        with scoped_authorized_owner_read_tenant(owner_tenant):
             resolved_binding_id = str(binding_id or "").strip() or None
             binding_verified_in_scope = False
             if resolved_binding_id is not None:
@@ -1718,17 +1720,10 @@ class ReadSurfacePorts:
                 ):
                     return None
 
-            tenant_token = None
-            if authorization.get() and effective_tenant and selected_tenant.get() != effective_tenant:
-                tenant_token = selected_tenant.set(effective_tenant)
-            try:
-                report = self.reconciliation_drift_reads.get_paper_live_drift_report(
-                    binding_id=resolved_binding_id,
-                    runtime_id=rid_str,
-                )
-            finally:
-                if tenant_token is not None:
-                    selected_tenant.reset(tenant_token)
+            report = self.reconciliation_drift_reads.get_paper_live_drift_report(
+                binding_id=resolved_binding_id,
+                runtime_id=rid_str,
+            )
 
             if isinstance(report, Mapping):
                 if resolved_binding_id:
@@ -1754,7 +1749,6 @@ class ReadSurfacePorts:
                     elif not binding_verified_in_scope:
                         return None
             return report
-        return None
 
     def get_latest_run(
         self,

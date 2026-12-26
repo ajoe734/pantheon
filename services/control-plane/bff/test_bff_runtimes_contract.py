@@ -2333,3 +2333,262 @@ def test_direct_drift_port_enforces_scope_for_explicit_historical_and_unresolved
     ports_a, _calls_a = _make_ports("a")
     rep_a = ports_a.get_paper_live_drift_report("r", binding_id="past-a", tenant_id="a")
     assert rep_a is not None and rep_a["binding_id"] == "past-a" and rep_a["tenant_id"] == "a"
+
+
+def test_direct_ports_sync_authorized_owner_read_tenant_before_first_read(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import urllib.error
+    import urllib.request
+    from services.control_plane.bff.core import owner_reads
+    from services.control_plane.bff.ports.reconciliation_drift_reads import (
+        ReconciliationDriftReadsPort,
+    )
+    from services.runtime_auth_inbound import encode_jwt_hs256
+
+    secret = "test-direct-port-tenant-sync-secret"
+    _clear_default_tenant_env(monkeypatch)
+    monkeypatch.setenv("PANTHEON_BFF_AUTH_MODE", "strict")
+    monkeypatch.setenv("PANTHEON_BFF_JWT_SECRET", secret)
+    monkeypatch.setenv("PANTHEON_BFF_AUTH_STUB", "false")
+
+    bindings_by_tenant: dict[str, list[dict[str, Any]]] = {
+        t: [
+            {
+                "binding_id": f"retired-{t}",
+                "runtime_binding_id": f"retired-{t}",
+                "runtime_id": "r",
+                "status": "retired",
+                "retired_at": "2026-12-01T00:00:00Z",
+                "deployment_mode": "live",
+                "metadata": {"tenant_id": t},
+            },
+            {
+                "binding_id": f"active-{t}",
+                "runtime_binding_id": f"active-{t}",
+                "runtime_id": "r",
+                "status": "active",
+                "deployment_mode": "live",
+                "metadata": {"tenant_id": t},
+            },
+        ]
+        for t in ("a", "b")
+    }
+    drift_records = [
+        {
+            "id": f"d-{kind}-{t}",
+            "tenant_id": t,
+            "runtime_id": "r",
+            "binding_id": f"{kind}-{t}",
+            "deployment_stage": "live",
+            "generated_at": "2026-12-05T00:00:00Z",
+            "plan_id": f"plan-{kind}-{t}",
+        }
+        for t in ("a", "b")
+        for kind in ("active", "retired")
+    ]
+
+    rm_calls: list[tuple[str, str | None]] = []
+    drift_calls: list[tuple[str | None, str | None, str | None]] = []
+    fail_rm = {"enabled": False}
+    drift_exc: dict[str, Exception | None] = {"value": None}
+
+    class _FakeResp:
+        def __init__(self, body: Any) -> None:
+            self.status = 200
+            self._raw = json.dumps(body).encode("utf-8")
+
+        def read(self) -> bytes:
+            return self._raw
+
+        def __enter__(self) -> "_FakeResp":
+            return self
+
+        def __exit__(self, *args: Any) -> None:
+            return None
+
+    def _fake_urlopen(req: urllib.request.Request, timeout: float | None = None) -> _FakeResp:
+        req_tenant = req.headers.get("X-tenant-id") or req.headers.get("X-Tenant-Id")
+        assert req_tenant != "*", "literal '*' must never be forwarded to Runtime Manager"
+        rm_calls.append((req.full_url, req_tenant))
+        if fail_rm["enabled"]:
+            raise urllib.error.URLError("down")
+        return _FakeResp({"bindings": bindings_by_tenant.get(req_tenant or "", [])})
+
+    monkeypatch.setattr(urllib.request, "urlopen", _fake_urlopen)
+
+    def _records_provider(
+        *, binding_id: str | None = None, runtime_id: str | None = None, tenant_id: str | None = None
+    ) -> list[dict[str, Any]]:
+        drift_calls.append((binding_id, runtime_id, tenant_id))
+        if drift_exc["value"] is not None:
+            raise drift_exc["value"]
+        return [
+            r
+            for r in drift_records
+            if (tenant_id is None or r.get("tenant_id") == tenant_id)
+            and (binding_id is None or r.get("binding_id") == binding_id)
+            and (runtime_id is None or r.get("runtime_id") == runtime_id)
+        ]
+
+    rt_port = RuntimePort(
+        runtime_bindings_provider=lambda: owner_reads.read_records(
+            lambda p: f"http://runtime-manager{p}",
+            "/api/runtime-bindings",
+            "bindings",
+        )
+    )
+    ports = ReadSurfacePorts(
+        persona_capital_runtime=PersonaCapitalRuntimeDomainPort(runtime_port=rt_port),
+        reconciliation_drift_reads=ReconciliationDriftReadsPort(
+            records_provider=_records_provider,
+            default_tenant_id="a",
+        ),
+    )
+
+    token = encode_jwt_hs256(
+        {"sub": "u-direct", "roles": ["viewer"], "tenant_id": "a", "allowed_tenants": ["a", "b"]},
+        secret=secret,
+    )
+    auth_tok = owner_reads.authorization.set(f"Bearer {token}")
+    try:
+        for initial_selected in (None, "a", "b"):
+            sel_tok = owner_reads.selected_tenant.set(initial_selected)
+            try:
+                # 1. Current binding drift report (no binding_id).
+                rm_calls.clear()
+                drift_calls.clear()
+                rep = ports.get_paper_live_drift_report("r", tenant_id="b", allowed_tenants=("a", "b"))
+                assert rep is not None and rep["binding_id"] == "active-b" and rep["tenant_id"] == "b"
+                assert rm_calls and all(t == "b" for _u, t in rm_calls)
+                assert drift_calls == [("active-b", "r", "b")]
+                assert owner_reads.selected_tenant.get() == initial_selected
+
+                # 2. Explicit historical binding drift report.
+                rm_calls.clear()
+                drift_calls.clear()
+                rep = ports.get_paper_live_drift_report(
+                    "r", binding_id="retired-b", tenant_id="b", allowed_tenants=("a", "b")
+                )
+                assert rep is not None and rep["binding_id"] == "retired-b" and rep["tenant_id"] == "b"
+                assert rm_calls and all(t == "b" for _u, t in rm_calls)
+                assert drift_calls == [("retired-b", "r", "b")]
+                assert owner_reads.selected_tenant.get() == initial_selected
+
+                # 3. Explicit historical binding drift report with resolve_binding=False.
+                rm_calls.clear()
+                drift_calls.clear()
+                rep = ports.get_paper_live_drift_report(
+                    "r",
+                    binding_id="retired-b",
+                    tenant_id="b",
+                    allowed_tenants=("a", "b"),
+                    resolve_binding=False,
+                )
+                assert rep is not None and rep["binding_id"] == "retired-b" and rep["tenant_id"] == "b"
+                assert rm_calls and all(t == "b" for _u, t in rm_calls)
+                assert drift_calls == [("retired-b", "r", "b")]
+                assert owner_reads.selected_tenant.get() == initial_selected
+
+                # 4. Direct resolve_current_runtime_binding on ReadSurfacePorts and RuntimePort.
+                for resolver in (ports.resolve_current_runtime_binding, rt_port.resolve_current_runtime_binding):
+                    rm_calls.clear()
+                    res = resolver("r", tenant_id="b", allowed_tenants=("a", "b"))
+                    assert res.status == "found" and res.binding is not None
+                    assert res.binding["binding_id"] == "active-b"
+                    assert rm_calls and all(t == "b" for _u, t in rm_calls)
+                    assert owner_reads.selected_tenant.get() == initial_selected
+
+                # 5. Single-concrete allowed_tenants=("b",) without explicit tenant_id.
+                rm_calls.clear()
+                drift_calls.clear()
+                rep = ports.get_paper_live_drift_report("r", allowed_tenants=("b",))
+                assert rep is not None and rep["binding_id"] == "active-b" and rep["tenant_id"] == "b"
+                assert rm_calls and all(t == "b" for _u, t in rm_calls)
+                assert drift_calls == [("active-b", "r", "b")]
+                assert owner_reads.selected_tenant.get() == initial_selected
+
+                rm_calls.clear()
+                drift_calls.clear()
+                rep = ports.get_paper_live_drift_report("r", binding_id="retired-b", allowed_tenants=("b",))
+                assert rep is not None and rep["binding_id"] == "retired-b" and rep["tenant_id"] == "b"
+                assert rm_calls and all(t == "b" for _u, t in rm_calls)
+                assert drift_calls == [("retired-b", "r", "b")]
+                assert owner_reads.selected_tenant.get() == initial_selected
+            finally:
+                owner_reads.selected_tenant.reset(sel_tok)
+
+        # Unauthorized, disjoint, empty, wildcard, and JWT-rejected scopes.
+        for initial_selected in (None, "a"):
+            sel_tok = owner_reads.selected_tenant.set(initial_selected)
+            try:
+                for bad_scope in (
+                    {"tenant_id": "b", "allowed_tenants": ("a",)},
+                    {"tenant_id": "b", "allowed_tenants": ()},
+                    {"tenant_id": "*", "allowed_tenants": ("*",)},
+                ):
+                    rm_calls.clear()
+                    drift_calls.clear()
+                    assert ports.get_paper_live_drift_report("r", **bad_scope) is None, bad_scope
+                    assert ports.resolve_current_runtime_binding("r", **bad_scope).status == "not_found", bad_scope
+                    assert rt_port.resolve_current_runtime_binding("r", **bad_scope).status == "not_found", bad_scope
+                    assert rm_calls == [] and drift_calls == [], bad_scope
+                    assert owner_reads.selected_tenant.get() == initial_selected
+
+                # Tenant 'c' passes caller-supplied allowed_tenants but is rejected by JWT bound_tenant.
+                c_scope = {"tenant_id": "c", "allowed_tenants": ("a", "b", "c")}
+                rm_calls.clear()
+                drift_calls.clear()
+                assert ports.get_paper_live_drift_report("r", **c_scope) is None
+                assert ports.get_paper_live_drift_report("r", binding_id="retired-b", **c_scope) is None
+                assert rm_calls == [] and drift_calls == []
+                assert owner_reads.selected_tenant.get() == initial_selected
+
+                with pytest.raises(HTTPException) as exc_info:
+                    ports.get_paper_live_drift_report("r", resolve_binding=False, **c_scope)
+                assert exc_info.value.status_code == 403
+                assert rm_calls == [] and drift_calls == []
+                assert owner_reads.selected_tenant.get() == initial_selected
+
+                # Early return: foreign binding ID under tenant b.
+                rm_calls.clear()
+                drift_calls.clear()
+                assert (
+                    ports.get_paper_live_drift_report(
+                        "r", binding_id="retired-a", tenant_id="b", allowed_tenants=("a", "b")
+                    )
+                    is None
+                )
+                assert rm_calls and all(t == "b" for _u, t in rm_calls)
+                assert drift_calls == []
+                assert owner_reads.selected_tenant.get() == initial_selected
+
+                # Early return: Runtime Manager transport failure.
+                rm_calls.clear()
+                drift_calls.clear()
+                fail_rm["enabled"] = True
+                try:
+                    assert (
+                        ports.get_paper_live_drift_report("r", tenant_id="b", allowed_tenants=("a", "b"))
+                        is None
+                    )
+                finally:
+                    fail_rm["enabled"] = False
+                assert drift_calls == []
+                assert owner_reads.selected_tenant.get() == initial_selected
+
+                # Exception propagation from drift provider restores selected_tenant.
+                rm_calls.clear()
+                drift_calls.clear()
+                drift_exc["value"] = HTTPException(status_code=403, detail="denied")
+                try:
+                    with pytest.raises(HTTPException) as exc_info:
+                        ports.get_paper_live_drift_report("r", tenant_id="b", allowed_tenants=("a", "b"))
+                    assert exc_info.value.status_code == 403
+                finally:
+                    drift_exc["value"] = None
+                assert owner_reads.selected_tenant.get() == initial_selected
+            finally:
+                owner_reads.selected_tenant.reset(sel_tok)
+    finally:
+        owner_reads.authorization.reset(auth_tok)
