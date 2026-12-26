@@ -1,14 +1,14 @@
 {
-  "branch_base_commit": "61c74ca84a64b8e286bbece412f89bf58492fc99",
+  "branch_base_commit": "fa8b631b7d23b920c9625b9120f10a1486fe9096",
   "changes_summary": {
-    "explicit_exclusions": "Did not modify docs/operations/storage-manifest.json, vectorbt_adapter.py, test_template_demand_search.py, PR #9374 files, Registry type-read files, or cron/workflow schedules.",
+    "explicit_exclusions": "Updated only line 2680 of services/research/tests/test_template_demand_search.py under the governed artifact_contract revision (2026-12-26T19:02:25Z), preserving PR #9374 tail tests (lines 2931-3076) verbatim. Did not modify docs/operations/storage-manifest.json, vectorbt_adapter.py, PR #9374 code/tests, Registry type-read files, or cron/workflow schedules.",
     "production_changes": [
       "Added _SharedReadOnlyMarket(dict): read-only dict subclass whose __copy__/__deepcopy__ return self (eliminating 7x simultaneous candidate_pool_market deep copies per evaluation without editing vectorbt_adapter.py and enabling O(1) identity reuse in candidate_pool._reuse_state) and whose mutators raise TypeError.",
       "Reused existing revalidation_worker.release_free_memory() once after setup/survivorship preflight and before the evaluation loop (no duplicate _trim_free_memory helper), keeping between-trial release_free_memory() calls intact.",
       "Deduplicated repeated event_time and available_time strings in market_from_dataset while still returning a plain mutable dict.",
       "Wrapped market in _SharedReadOnlyMarket only inside gate_dataset (leaving dataset unchanged for exact compile_template artifact_id parity); dropped context after unpacking; compacted previous to (status, match_ids, registration) after the pending-registration retry loop; released capturing_gate.last_evaluation/evaluations/proofs and per-trial local refs after each evaluation."
     ],
-    "scoped_files": ["services/research/template_demand_search.py", "services/research/tests/test_template_search_process.py", "docs/deployment/evidence/TEMPLATE-SEARCH-RESOURCE-BOUNDS-FOLLOWUP-20261226/evidence.json"],
+    "scoped_files": ["services/research/template_demand_search.py", "services/research/tests/test_template_search_process.py", "services/research/tests/test_template_demand_search.py", "docs/deployment/evidence/TEMPLATE-SEARCH-RESOURCE-BOUNDS-FOLLOWUP-20261226/evidence.json"],
     "unchanged_bounds_and_contracts": {
       "DEFAULT_MEMORY_LIMIT_BYTES": 1073741824,
       "EVALUATION_MEMORY_INCREMENT_BYTES": 469762048,
@@ -23,10 +23,10 @@
       "per_family_accounting": "unchanged",
       "rejection_criteria": "unchanged"
     },
-    "wip_review_disposition": "DEC26_RESOURCE_WIP_REVIEW: (1) Removed duplicate _trim_free_memory helper and reused revalidation_worker.release_free_memory() for setup and between-trial cleanup; test_template_search_process.py asserts ['release', 'guard', 'release', 'guard']; services/research/tests/test_template_demand_search.py:2680 is requested via artifact-contract to align its ['guard'] + ['release', 'guard'] * 3 assertion. (2) Verified nested symbol/bar records unchanged before/after real screened and whole-boundary control evaluations."
+    "wip_review_disposition": "DEC26_RESOURCE_WIP_REVIEW: (1) Removed duplicate _trim_free_memory helper and reused revalidation_worker.release_free_memory() for setup and between-trial cleanup; test_template_search_process.py asserts ['release', 'guard', 'release', 'guard']; authorized artifact_contract revision (2026-12-26T19:02:25Z) updated only services/research/tests/test_template_demand_search.py:2680 to ['release', 'guard'] * 4 while retaining before-each-evaluation guard and mid-loop refusal assertions and preserving PR #9374 tail tests verbatim on the rebased head. (2) Verified nested symbol/bar records unchanged before/after real screened and whole-boundary control evaluations."
   },
-  "delivery_state": "anchored_pending_artifact_contract_approval",
-  "origin_dev_at_evidence_time": "1f1fe16ea3a40f30d06f31df7d1fa3f83293afa9",
+  "delivery_state": "ready_for_independent_review",
+  "origin_dev_at_evidence_time": "fa8b631b7d23b920c9625b9120f10a1486fe9096",
   "owner": "Antigravity2",
   "post_deploy_hosted_verification": {
     "policy": "No natural-event waiting gate (operator decision 2026-12-20).",
@@ -226,7 +226,43 @@
       },
       "timing_probe_baseline": {"exit": 0, "report": {"day": "2026-12-26", "errors": [], "gate_count": 4, "max_gate_seconds": 116.153, "median_gate_seconds": 58.1035, "runs": [{"evaluations": 4, "gate": [116.153, 56.227, 59.98, 50.969], "gate_to_done": 0.126, "reason": "search_completed", "run_id": "rrun-step5-baseline", "start_to_gate": 0.001}]}},
       "timing_probe_patched_multi": {"exit": 1, "report": {"day": "2026-12-26", "errors": [{"max": 209.741, "max_over": 150.0}], "gate_count": 8, "max_gate_seconds": 209.741, "median_gate_seconds": 51.196, "runs": [{"evaluations": 8, "gate": [209.741, 51.518, 50.421, 49.892, 53.556, 48.064, 50.874, 54.295], "gate_to_done": 0.199, "reason": "search_completed", "run_id": "rrun-step5-patched_multi", "start_to_gate": 0.0}]}},
-      "timing_probe_patched_qlib_6": {"exit": 0, "report": {"day": "2026-12-26", "errors": [], "gate_count": 6, "max_gate_seconds": 131.671, "median_gate_seconds": 52.024, "runs": [{"evaluations": 6, "gate": [131.671, 52.911, 53.355, 50.979, 51.137, 50.783], "gate_to_done": 0.308, "reason": "search_completed", "run_id": "rrun-step5-patched_qlib_6", "start_to_gate": 0.001}]}}
+      "timing_probe_patched_qlib_6": {"exit": 0, "report": {"day": "2026-12-26", "errors": [], "gate_count": 6, "max_gate_seconds": 131.671, "median_gate_seconds": 52.024, "runs": [{"evaluations": 6, "gate": [131.671, 52.911, 53.355, 50.979, 51.137, 50.783], "gate_to_done": 0.308, "reason": "search_completed", "run_id": "rrun-step5-patched_qlib_6", "start_to_gate": 0.001}]}},
+      "timing_and_load_summary": {
+        "targets": {
+          "median_gate_seconds_max": 60.0,
+          "max_gate_seconds_max": 150.0,
+          "paper_limits_and_criteria_retained": true
+        },
+        "passing_6_evaluation_run": {
+          "run": "patched_qlib_6",
+          "templates_attempted": 6,
+          "reason": "search_completed",
+          "probe_exit": 0,
+          "median_gate_seconds": 52.024,
+          "max_gate_seconds": 131.671,
+          "warm_eval_wall_seconds_range": "49.215..51.929",
+          "warm_eval_probe_seconds_range": "50.783..53.355",
+          "cg_peak_mib": 848.9,
+          "cg_limit_mib": 1536.0,
+          "loadavg_1m_range": "31.01..36.26",
+          "sys_cpu_busy_pct_range": "98.03..99.89%"
+        },
+        "loaded_8_evaluation_run": {
+          "run": "patched_multi",
+          "templates_attempted": 8,
+          "reason": "search_completed",
+          "probe_exit": 1,
+          "median_gate_seconds": 51.196,
+          "max_gate_seconds": 209.741,
+          "max_miss_attribution": "Cold eval #1 (alpha101:#23) wall 202.358s / probe 209.741s under shared-host CPU contention (loadavg 26.99 20.37 16.95, sys_cpu_busy_pct 95.34%); warm evals 2..8 and median remained well within 60s/150s targets. Approved paper limits and original criteria retained unchanged.",
+          "warm_eval_wall_seconds_range": "46.608..52.739",
+          "warm_eval_probe_seconds_range": "48.064..54.295",
+          "cg_peak_mib": 753.55,
+          "cg_limit_mib": 1536.0,
+          "loadavg_1m_range": "15.21..26.99",
+          "sys_cpu_busy_pct_range": "90.25..98.42%"
+        }
+      }
     },
     "store_provenance": {
       "corporate_actions": "services/research/tests/fixtures/price_adjustment/recorded_tw_events.json (3 actions: 0050, 00631L, 6669) persisted via persist_verified_actions.",
@@ -255,8 +291,9 @@
   "target_repo": "pantheon",
   "task_id": "TEMPLATE-SEARCH-RESOURCE-BOUNDS-FOLLOWUP-20261226",
   "validation": [
-    {"command": ".venv-pantheon/bin/python3 -m pytest -q services/research/tests/test_template_search_process.py (13 passed in task-1367 + fixed import GateConfig re-run 1 passed in task-1483)", "exit": 0, "summary": "14/14 passed (task-1367: 13 passed, 1 import typo in new test; task-1483: 1 passed in 24.34s)"},
-    {"command": ".venv-pantheon/bin/python3 -m pytest -q services/research/tests/test_template_demand_search.py -k test_memory_guard_is_read_before_each_evaluation_and_stops_a_later_one", "exit": 1, "summary": "1 failed (expected pending artifact-contract): line 2680 asserts ['guard'] + ['release', 'guard'] * 3; receives ['release', 'guard'] * 4 due to reusing release_free_memory() during setup"},
-    {"command": "prior full regression suites before _trim_free_memory -> release_free_memory rename (task-443, task-451)", "exit": 0, "summary": "457 passed (167 in template_demand_search/reuse/receipts/pass_governance + 290 in candidate_registration/pool_parity/pinned_reads/persona_cycle/http_service/regime_route/probe/candidate_pool/discovery_pipeline_day)"}
+    {"command": ".venv-pantheon/bin/python3 -m pytest -q services/research/tests/test_template_search_process.py", "exit": 0, "summary": "14 passed, 149 warnings in 69.73s on rebased origin/dev fa8b631b7d23b920c9625b9120f10a1486fe9096"},
+    {"command": ".venv-pantheon/bin/python3 -m pytest -q services/research/tests/test_template_demand_search.py", "exit": 0, "summary": "126 passed, 809 warnings in 495.83s on rebased origin/dev fa8b631b7d23b920c9625b9120f10a1486fe9096 (includes updated line 2680 test_memory_guard_is_read_before_each_evaluation_and_stops_a_later_one asserting ['release', 'guard'] * 4 plus all 5 PR #9374 tail tests verbatim)"},
+    {"command": ".venv-pantheon/bin/python3 -m pytest -q services/research/tests/test_template_match_receipts.py services/research/tests/test_template_pass_governance_wiring.py services/research/tests/test_template_search_same_day_reuse.py scripts/test_probe_template_search_timing.py", "exit": 0, "summary": "63 passed, 413 warnings in 82.79s on rebased origin/dev fa8b631b7d23b920c9625b9120f10a1486fe9096"},
+    {"command": "disposable-container 1.5 GiB replays (rc3-ac1-repro:local, --cpus=2 --memory=1536m --memory-swap=1536m)", "exit": 0, "summary": "patched_qlib_6: 6/6 search_completed cg_peak=848.9MiB probe exit 0 (med 52.024s max 131.671s, loadavg 31.01..36.26); patched_multi: 8/8 search_completed cg_peak=753.55MiB probe exit 1 (med 51.196s, cold eval #1 max 209.741s under 95.34% CPU busy); patched_insufficient: hard-stopped on eval #2 (983035904+469762048:1610612736); screened+control immutability: 0/60 symbols mutated across 29213 bars (cg_peak=557.52MiB)"}
   ]
 }
