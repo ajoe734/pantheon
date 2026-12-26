@@ -18515,6 +18515,8 @@ def run_once(
             int(ready_dispatch_settings(config).get("max_dispatches_per_tick", 4) or 0),
         )
         queued_health_refresh_demand: list[dict[str, str]] = []
+        probed_health_keys: set[tuple[Any, Any]] = set()
+        launched_count = 0
         # This cache is intentionally scoped to one supervisor cycle.  It
         # provides one exact remote base per repository without creating a
         # second persisted source of truth alongside worker leases.
@@ -18548,8 +18550,77 @@ def run_once(
                     )
                 )
                 process_changed = delivery_changed or process_changed
+                if delivery_outcome.get("launched", False):
+                    launched_count += 1
                 if not delivery_changed or not delivery_outcome.get("launched", False):
                     break
+            # When queued work hit expired delivery_health evidence, refresh
+            # and retry launch immediately before slow maintenance so a long
+            # maintenance pass cannot starve healthy lanes past the TTL.
+            if queued_health_refresh_demand:
+                immediate_health_snapshot = _safe_phase(
+                    "load_immediate_health_runtime_snapshot",
+                    load_runtime_state_snapshot,
+                    config,
+                    quiet=quiet,
+                )
+                if not isinstance(immediate_health_snapshot, dict):
+                    immediate_health_snapshot = {}
+                immediate_health_observations = probe_demanded_delivery_health(
+                    config,
+                    queued_health_refresh_demand,
+                    quiet=quiet,
+                    state=immediate_health_snapshot,
+                )
+                immediate_health_changed = bool(
+                    _safe_phase(
+                        "apply_immediate_delivery_health_observations",
+                        commit_delivery_health_observations,
+                        config,
+                        immediate_health_observations,
+                    )
+                )
+                changed = immediate_health_changed or changed
+                probed_health_keys.update(
+                    (item.get("scope"), item.get("id"))
+                    for item in queued_health_refresh_demand
+                    if isinstance(item, Mapping)
+                )
+                if (
+                    immediate_health_observations
+                    and launched_count < max_delivery_launches
+                ):
+                    for _retry_index in range(max_delivery_launches - launched_count):
+                        delivery_outcome = {}
+                        delivery_changed = bool(
+                            _safe_phase(
+                                "process_queue_after_health_refresh_reserved",
+                                _run_reserved_runtime_phase,
+                                config,
+                                "process_queue",
+                                lambda state: (
+                                    False
+                                    if watchdog_safe_mode_active(state)
+                                    else process_queue(
+                                        config,
+                                        state,
+                                        delivery_outcome=delivery_outcome,
+                                        health_refresh_demand=[],
+                                        worker_base_snapshots=worker_base_snapshots,
+                                    )
+                                ),
+                                quiet=quiet,
+                                critical=True,
+                            )
+                        )
+                        process_changed = delivery_changed or process_changed
+                        if delivery_outcome.get("launched", False):
+                            launched_count += 1
+                        if (
+                            not delivery_changed
+                            or not delivery_outcome.get("launched", False)
+                        ):
+                            break
         finally:
             _DEFERRED_RECOVERY_PROJECTION_SYNC.reset(recovery_sync_token)
             if delivery_recovery_sync.get("pending"):
@@ -18598,12 +18669,6 @@ def run_once(
             THIS_DIR.parent,
             quiet=quiet,
         )
-        delivery_health_observations = probe_demanded_delivery_health(
-            config,
-            [*queued_health_refresh_demand, *dispatch_plan.get("health_refresh_targets", [])],
-            quiet=quiet,
-            state=maintenance_runtime_snapshot,
-        )
         task_state_projection_snapshot = _safe_phase(
             "prefetch_task_state_projection",
             prefetch_task_state_projection,
@@ -18611,27 +18676,6 @@ def run_once(
             maintenance_runtime_snapshot,
             quiet=quiet,
         )
-        # Delivery health is read-only evidence about a provider endpoint: it
-        # takes part in no worker or queue transition, so it must not be
-        # discarded by one.  Committing it in the maintenance phase meant every
-        # rejected transition there -- a queue record the guard could not prove,
-        # a worker whose exact completion event had not landed yet -- also threw
-        # away that cycle's probe results.  Evidence expires after
-        # delivery_health.evidence_ttl_seconds, so a sustained discard rate
-        # expires every lane and the dispatcher then refuses every lane for
-        # HEALTH_REFRESH_REQUIRED, with no worker left to change the state that
-        # would end it.  Commit the observations in their own short transaction
-        # first; the topology reconcile below still runs afterwards and still
-        # sees them, because that phase reloads runtime state.
-        health_changed = bool(
-            _safe_phase(
-                "apply_delivery_health_observations",
-                commit_delivery_health_observations,
-                config,
-                delivery_health_observations,
-            )
-        )
-        changed = health_changed or changed
         maintenance_changed = bool(
             _safe_phase(
                 "apply_post_dispatch_maintenance",
@@ -18641,7 +18685,8 @@ def run_once(
                 lambda state: apply_post_dispatch_maintenance(
                     config,
                     state,
-                    # Already committed above in its own transaction.
+                    # Delivery health is committed in its own short transaction
+                    # outside maintenance so rejected transitions cannot drop it.
                     delivery_health_observations=(),
                     task_state_projection_snapshot=task_state_projection_snapshot,
                     assistant_dev_bridge_snapshot=bridge_snapshot,
@@ -18651,6 +18696,41 @@ def run_once(
             )
         )
         changed = maintenance_changed or changed
+        # Probe any remaining plan-driven targets after slow maintenance so
+        # their evidence TTL starts fresh for the next cycle rather than
+        # expiring during projection prefetch or maintenance.
+        remaining_health_targets = [
+            target
+            for target in dispatch_plan.get("health_refresh_targets", [])
+            if not (
+                isinstance(target, Mapping)
+                and (target.get("scope"), target.get("id")) in probed_health_keys
+            )
+        ]
+        if remaining_health_targets:
+            post_maintenance_health_snapshot = _safe_phase(
+                "load_post_maintenance_health_runtime_snapshot",
+                load_runtime_state_snapshot,
+                config,
+                quiet=quiet,
+            )
+            if not isinstance(post_maintenance_health_snapshot, dict):
+                post_maintenance_health_snapshot = {}
+            delivery_health_observations = probe_demanded_delivery_health(
+                config,
+                remaining_health_targets,
+                quiet=quiet,
+                state=post_maintenance_health_snapshot,
+            )
+            health_changed = bool(
+                _safe_phase(
+                    "apply_delivery_health_observations",
+                    commit_delivery_health_observations,
+                    config,
+                    delivery_health_observations,
+                )
+            )
+            changed = health_changed or changed
         prune_changed = bool(
             _safe_phase(
                 "prune_worktrees_reserved",

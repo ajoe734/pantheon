@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime, timezone
 import hashlib
 import inspect
 import os
@@ -72,6 +73,8 @@ _DATA_SOURCES_SUMMARY_CACHE = ReadSnapshots(
 )
 _DEGRADED_HEALTH_RE = re.compile(r"degrad|fail|unavail|error|stale|unhealthy|down|offline", re.IGNORECASE)
 _SOURCE_OBSERVATION_UNAVAILABLE_REASON = "source_observation_unavailable"
+# Marker the Source owner writes into observed.reasons for an unoffered Collector source.
+_COLLECTOR_OFFERING_MARKER = "source:collector_offering"
 
 
 def clear_data_sources_summary_cache() -> None:
@@ -260,6 +263,104 @@ def _extract_collector_pause_reasons(observed: Mapping[str, Any]) -> List[str]:
     return found
 
 
+def _project_collector_offering(observed: Mapping[str, Any]) -> Dict[str, Any]:
+    """Collector offering state as recorded by the Source owner in the observed snapshot.
+
+    ``offered`` stays ``None`` when the owner recorded no offering verdict.
+    """
+    last_run = observed.get("last_run")
+    last_run = last_run if isinstance(last_run, Mapping) else {}
+    reasons = [r for r in observed.get("reasons") or [] if isinstance(r, str) and r]
+    offered = last_run.get("collector_offered")
+    if not isinstance(offered, bool):
+        offered = False if _COLLECTOR_OFFERING_MARKER in reasons else None
+    reason = last_run.get("paused_reason") or last_run.get("offering_reason")
+    if not reason and offered is False:
+        reason = _unoffered_reason_label(observed)
+    return {
+        "offered": offered,
+        "reason": str(reason) if reason else None,
+        "collector_status": str(last_run.get("collector_status") or "") or None,
+    }
+
+
+def _unoffered_reason_label(observed: Mapping[str, Any]) -> str:
+    """The owner's primary ``collector_*`` reason for a source that is not offered."""
+    for entry in observed.get("reasons") or []:
+        if isinstance(entry, str) and entry.startswith("collector_"):
+            return entry
+    last_run = observed.get("last_run")
+    last_run = last_run if isinstance(last_run, Mapping) else {}
+    host_reason = last_run.get("paused_reason") or last_run.get("offering_reason")
+    return f"collector_not_offered:{host_reason}" if host_reason else "collector_not_offered"
+
+
+def _parse_timestamp(value: Any) -> Optional[datetime]:
+    """Parse an ISO timestamp or ``<iso>#<suffix>`` collector cursor as UTC."""
+    if not isinstance(value, str):
+        return None
+    try:
+        parsed = datetime.fromisoformat(value.split("#", 1)[0].strip().replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    return parsed if parsed.tzinfo else parsed.replace(tzinfo=timezone.utc)
+
+
+def _project_record_freshness(observed: Mapping[str, Any], as_of: str) -> Any:
+    """Owner freshness plus record/ingestion times and an age measured from the newest of them.
+
+    The owner's ``age_seconds`` is measured from the source timestamp and frozen at write time,
+    so it overstates the age once later records have been ingested.  ``status`` and ``stale``
+    remain the owner's verdict.  Without any usable timestamp the owner mapping is unchanged.
+    """
+    freshness = observed.get("freshness")
+    now = _parse_timestamp(as_of)
+    if not isinstance(freshness, Mapping) or now is None:
+        return freshness
+    last_run = observed.get("last_run")
+    last_run = last_run if isinstance(last_run, Mapping) else {}
+
+    def _latest(*values: Any) -> Optional[Tuple[datetime, str]]:
+        found = [(parsed, str(value)) for value in values if (parsed := _parse_timestamp(value)) and parsed <= now]
+        return max(found) if found else None
+
+    record = _latest(*(freshness.get(key) for key in ("last_record_at", "source_timestamp", "cursor", "watermark")))
+    completed_at = last_run.get("completed_at")
+    success_at = freshness.get("last_success_at")
+    run_completed = str(last_run.get("status") or "").lower() == "completed"
+    # A run that delivered no rows is not an ingestion of records.
+    if run_completed and last_run.get("row_count") == 0:
+        if _parse_timestamp(success_at) == _parse_timestamp(completed_at):
+            success_at = None
+        completed_at = None
+    ingested = _latest(
+        freshness.get("last_ingested_at"), success_at, completed_at if run_completed else None
+    )
+
+    if not (record or ingested):
+        return freshness
+
+    result = dict(freshness)
+    result["last_record_at"] = record[1].split("#", 1)[0] if record else None
+    result["last_ingested_at"] = ingested[1] if ingested else None
+    newest = max(entry[0] for entry in (record, ingested) if entry)
+    result["age_seconds"] = int((now - newest).total_seconds())
+    return result
+
+
+def _readable_dataset_names(datasets: Any) -> List[Any]:
+    """Dataset entries as readable names; an entry without a name is kept as supplied."""
+    names: List[Any] = []
+    for entry in [datasets] if isinstance(datasets, (str, Mapping)) else datasets or []:
+        if isinstance(entry, Mapping):
+            entry = next(
+                (entry[key] for key in ("name", "dataset_id", "dataset", "id") if entry.get(key)),
+                entry,
+            )
+        names.append(entry)
+    return names
+
+
 def _project_source_health(
     desired: Mapping[str, Any],
     observed: Mapping[str, Any],
@@ -280,6 +381,7 @@ def _project_source_health(
         base["freshness"] = None
         base["last_run"] = None
         base["dlq_unresolved_count"] = None
+        base["collector_offering"] = _project_collector_offering({})
         return base
 
     collector_pause_reasons = _extract_collector_pause_reasons(observed)
@@ -291,7 +393,33 @@ def _project_source_health(
             if reason not in merged:
                 merged.append(reason)
         base["pause_reasons"] = merged
+
+    offering = _project_collector_offering(observed)
+    base["collector_offering"] = offering
+    # An unoffered source never reads as healthy; ``paused`` keeps its lifecycle/pause meaning.
+    if offering["offered"] is False and str(base.get("health_state") or "unknown").lower() in {"healthy", "ok", "unknown"}:
+        base["health_state"] = "degraded"
     return base
+
+
+def _project_source_views(
+    desired: Mapping[str, Any],
+    observed: Mapping[str, Any],
+    *,
+    observation_unavailable: bool,
+    as_of: str,
+) -> Tuple[Dict[str, Any], Dict[str, Any]]:
+    """``(lineage health, observed DTO)`` shared by the full list and the detail route."""
+    health = _project_source_health(desired, observed, observation_unavailable=observation_unavailable)
+    observed_view = {**observed, "collector_offering": health["collector_offering"]}
+    if not observation_unavailable:
+        if isinstance(observed.get("freshness"), Mapping):
+            freshness = _project_record_freshness(observed, as_of)
+            health["freshness"] = freshness
+            observed_view["freshness"] = freshness
+        if health["collector_offering"]["offered"] is False:
+            observed_view["health_state"] = health["health_state"]
+    return health, observed_view
 
 
 def _extract_freshness_label(raw: Any) -> Optional[str]:
@@ -1059,6 +1187,12 @@ def create_datasources_router(
                     allowed_actions = _apply_commands_disabled_to_actions(
                         calculate_source_allowed_actions(defn, inst, desired, observed)
                     )
+                health, observed_view = _project_source_views(
+                    desired,
+                    observed,
+                    observation_unavailable=observation_unavailable,
+                    as_of=snapshot_at,
+                )
                 dto = {
                     "schema_version": "management_data_source.v2",
                     "source_instance_id": inst_id,
@@ -1068,17 +1202,13 @@ def create_datasources_router(
                     "definition": defn,
                     "instance": inst,
                     "desired": desired,
-                    "observed": observed,
+                    "observed": observed_view,
                     "allowed_actions": allowed_actions,
                     "allowedActions": allowed_actions,
                     "lineage_summary": {
-                        "datasets": inst.get("datasets") or [],
+                        "datasets": _readable_dataset_names(inst.get("datasets")),
                         "markets": inst.get("markets") or [],
-                        "health": _project_source_health(
-                            desired,
-                            observed,
-                            observation_unavailable=observation_unavailable,
-                        ),
+                        "health": health,
                         "attribution": discovery_projection.attribution_block(
                             inst.get("provider"), defn.get("provider"), inst.get("datasets")
                         ),
@@ -1411,15 +1541,18 @@ def create_datasources_router(
             detail_status = "ok"
             detail_reason = None
 
+        health, observed_view = _project_source_views(
+            desired,
+            observed,
+            observation_unavailable=observation_unavailable,
+            as_of=snapshot_at,
+        )
+
         lineage_summary = redact_sensitive_values({
-            "datasets": instance.get("datasets") or [],
+            "datasets": _readable_dataset_names(instance.get("datasets")),
             "markets": instance.get("markets") or [],
             "universe_policy_ref": desired.get("universe_policy_ref") or instance.get("universe_policy_ref"),
-            "health": _project_source_health(
-                desired,
-                observed,
-                observation_unavailable=observation_unavailable,
-            ),
+            "health": health,
             "attribution": discovery_projection.attribution_block(
                 instance.get("provider"), defn.get("provider"), instance.get("datasets")
             ),
@@ -1430,7 +1563,7 @@ def create_datasources_router(
             "definition": redact_sensitive_values(defn),
             "instance": redact_sensitive_values(instance),
             "desired": redact_sensitive_values(desired),
-            "observed": redact_sensitive_values(observed),
+            "observed": redact_sensitive_values(observed_view),
             "allowed_actions": allowed_actions,
             "allowedActions": allowed_actions,
             "lineage_summary": lineage_summary,
