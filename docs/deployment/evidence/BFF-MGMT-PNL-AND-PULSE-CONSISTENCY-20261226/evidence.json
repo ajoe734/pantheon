@@ -1,6 +1,6 @@
 {
   "task_id": "BFF-MGMT-PNL-AND-PULSE-CONSISTENCY-20261226",
-  "state": "awaiting_artifact_scope",
+  "state": "ready_for_review",
   "source_commit": null,
   "manifest_sync_required": false,
   "new_persistent_writers": 0,
@@ -13,12 +13,13 @@
     "The snapshot freshness test now expects one TWD subtotal for books whose windows differ.",
     "The raw-ledger P&L oracle (acceptance/trading_pulse_facts.py::pnl_groups) uses the same ledger subtotal scope as Pulse: all-cash books merge across windows, open books by Taipei mark day.",
     "Any identifier filter on exposure recomputes the summary from the matched pools, so pool-less ledger entries drop out.",
-    "A pool holding more than one currency reports no P&L sum and no currency."
+    "A pool holding more than one currency reports no P&L sum and no currency.",
+    "The oracle takes a flat-book cash value only from the reconciled fill-ledger sample at pnl_at (authorized binding, same runtime; the later duplicate wins); otherwise the raw owner fields decide."
   ],
   "verification": {
     "python": "3.12",
     "scoped_suites": {
-      "tested_tree": "working tree of this anchor commit",
+      "tested_tree": "working tree of the commit that records this result, before the dev refresh",
       "files": [
         "test_bff_pm12_portfolio_book_contract.py",
         "tests/test_bff_b3_trading_pulse.py",
@@ -40,13 +41,11 @@
       "tests/test_bff_auth_facade.py::test_persona_fleet_owner_reads_allow_auth_and_portfolio_while_pending_and_batch_strategy_specs"
     ],
     "acceptance_oracle": {
-      "file": "acceptance/test_trading_pulse_operator.py",
-      "result": "165 passed"
-    },
-    "pending_outside_artifacts": {
-      "file": "scripts/test_run_dev_trading_pulse_readonly_qa.py",
-      "result": "4 failed",
-      "cause": "These cases assert the previous exact-interval grouping: one window-start case and three root_47182018543 cases now yield one subtotal."
+      "files": [
+        "acceptance/test_trading_pulse_operator.py",
+        "scripts/test_run_dev_trading_pulse_readonly_qa.py"
+      ],
+      "result": "293 passed"
     }
   },
   "hosted_baseline_before_fix": {

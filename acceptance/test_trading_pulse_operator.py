@@ -1357,3 +1357,31 @@ def test_open_books_group_by_taipei_mark_day_and_keep_scope_separation():
         _book("p8", 128.0, "2026-11-11T00:00:00Z", "2026-12-24T05:30:00Z", definition="net_ledger_pnl"),
     ])
     assert sorted(g["value"] for g in groups) == [4.0, 11.0, 16.0, 32.0, 64.0, 128.0]
+
+
+def test_only_the_reconciling_ledger_sample_supplies_cash_for_the_open_book_day():
+    start, early, late = "2026-11-10T07:01:46Z", "2026-12-23T05:30:00Z", "2026-12-24T05:30:00Z"
+
+    def sample(book, cash, **patch):
+        raw = book["raw"]
+        return {"status": "known", "binding_id": book["binding_id"], "runtime_id": raw["runtime_id"],
+                "as_of": raw["pnl_at"], "valuation_method": "fill_cash_ledger_mark_to_market",
+                "initial_cash": 100000.0, "pnl": raw["pnl"], "equity": 100000.0 + raw["pnl"],
+                "cash": cash, **patch}
+
+    other = _book("p1", 1.0, start, early, cash=50000.0)
+    open_book = _book("p2", 2.0, start, late, cash=50000.0)
+    # Each decoy claims an all-cash book; none is the reconciling ledger sample.
+    other["raw"]["quarter_equity_observations"] = [
+        sample(other, 100001.0, valuation_method="net_ledger_pnl"),
+        sample(other, 100001.0, binding_id="foreign"),
+        sample(other, 100009.0, pnl=9.0, equity=100009.0),
+        sample(other, 50000.0),
+        sample(other, 100001.0, equity=1.0),
+    ]
+    assert sorted(g["value"] for g in pnl_groups([other, open_book])) == [1.0, 2.0]
+    # With no reconciling sample the raw owner fields decide.
+    other["raw"].update(cash=100001.0, quarter_equity_observations=[
+        sample(other, 50000.0, valuation_method="net_ledger_pnl")])
+    group, = pnl_groups([other, open_book])
+    assert group["value"] == 3.0

@@ -341,13 +341,21 @@ def _flat_book(raw, binding_id):
 
     lineage = raw.get("paper_account_lineage_binding_ids")
     owned = {binding_id, *(lineage if isinstance(lineage, list) and binding_id in lineage else [])}
-    end = _time(raw.get("pnl_at"))
-    obs = next((o for o in raw.get("quarter_equity_observations") or []
-                if isinstance(o, dict) and o.get("status") == "known" and o.get("binding_id") in owned
-                and o.get("runtime_id", raw.get("runtime_id")) == raw.get("runtime_id")
-                and _time(o.get("as_of")) == end), {})
-    initial, pnl = first(obs.get("initial_cash"), raw.get("initial_cash")), number(raw.get("pnl"))
-    equity = first(obs.get("equity"), raw.get("portfolio_value"), raw.get("equity"),
+    end, pnl = _time(raw.get("pnl_at")), number(raw.get("pnl"))
+    obs = {}
+    for sample in raw.get("quarter_equity_observations") or []:
+        if not (isinstance(sample, dict) and sample.get("status") == "known" and sample.get("binding_id") in owned
+                and sample.get("runtime_id", raw.get("runtime_id")) == raw.get("runtime_id")
+                and sample.get("valuation_method") == _LEDGER_DEFINITION and _time(sample.get("as_of")) == end):
+            continue
+        capital, observed = number(sample.get("initial_cash")), number(sample.get("pnl"))
+        equity = first(sample.get("equity"), sample.get("portfolio_value"))
+        if (None not in (pnl, capital, observed, equity) and capital > 0
+                and math.isclose(observed, pnl, rel_tol=1e-9, abs_tol=1e-6)
+                and math.isclose(equity, capital + pnl, rel_tol=1e-9, abs_tol=1e-6)):
+            obs = sample  # a later sample at the same instant wins, as in the owner read
+    initial = first(obs.get("initial_cash"), raw.get("initial_cash"))
+    equity = first(obs.get("equity"), obs.get("portfolio_value"), raw.get("portfolio_value"), raw.get("equity"),
                    initial + pnl if initial is not None and pnl is not None else None)
     cash = number(obs.get("cash"))
     if cash is None and number(raw.get("ledger_cash")) is not None:
