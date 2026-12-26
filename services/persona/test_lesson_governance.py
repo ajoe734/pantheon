@@ -957,3 +957,39 @@ def test_recovery_refuses_a_different_partial_write(governance_service, memory_s
     with pytest.raises(TradeLessonCandidateError, match="different content"):
         governance_service.merge_to_memory(cid, memory_store, episodes=episodes)
     assert governance_service.store.get(cid) == before
+
+
+def test_unreadable_risk_store_cannot_authorize_a_merge(governance_service, memory_store, endorsed_paper, tmp_path):
+    original, episodes = endorsed_paper
+    cid = original["lesson_candidate_id"]
+    (tmp_path / "reviews.json").write_text("{", encoding="utf-8")
+    with pytest.raises(TradeLessonCandidateError, match="risk_review_unavailable"):
+        governance_service.merge_to_memory(cid, memory_store, episodes=episodes)
+    assert governance_service.store.get(cid) == original
+    assert memory_store.get("pmem-lesson-" + cid) is None
+
+
+def test_concurrent_replays_share_one_write(endorsed_paper, tmp_json_path, tmp_path, monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+
+    original, episodes = endorsed_paper
+    cid = original["lesson_candidate_id"]
+    writes = []
+    create = PersonaMemoryStore.create
+
+    def record(store, entry):
+        writes.append(entry.memory_id)
+        return create(store, entry)
+
+    monkeypatch.setattr(PersonaMemoryStore, "create", record)
+
+    def merge(_):
+        service = LessonGovernanceService(TradeLessonCandidateStore(tmp_json_path), RiskReviewStore(tmp_path / "reviews.json"))
+        return service.merge_to_memory(
+            cid, lambda: PersonaMemoryStore(tmp_path / "memory.json"), expected_candidate=original, episodes=episodes,
+        )
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        first, second = pool.map(merge, range(2))
+    assert first == second and first["review_state"] == "merged"
+    assert writes == ["pmem-lesson-" + cid]

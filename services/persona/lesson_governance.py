@@ -1070,18 +1070,25 @@ class TradeLessonCandidateStore:
             return deepcopy(candidate)
 
     @contextmanager
-    def locked(self):
+    def locked(self, *, shared: bool = False):
         """Serialize candidate transitions across the per-request store instances."""
         with self._lock:
             if not self._path:
                 yield
                 return
-            with self._path.with_name(f".{self._path.name}.lock").open("a") as lock:
+            lock_path = self._path.with_name(f".{self._path.name}.lock")
+            fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
+            try:
                 if fcntl is not None:
-                    fcntl.flock(lock, fcntl.LOCK_EX)
+                    fcntl.flock(fd, fcntl.LOCK_SH if shared else fcntl.LOCK_EX)
                 if self._path.exists():
                     self._load(self._path)
+                else:
+                    self._candidates.clear()
+                    self._idempotency.clear()
                 yield
+            finally:
+                os.close(fd)
 
     def peek_idempotency(
         self, idempotency_key: Optional[str], content: Optional[Dict[str, Any]] = None
@@ -1090,21 +1097,13 @@ class TradeLessonCandidateStore:
         clean_key = idempotency_key.strip() if idempotency_key and idempotency_key.strip() else None
         if not clean_key:
             return None
-        with self._lock:
-            fd = os.open(self._path.with_name(f".{self._path.name}.lock"), os.O_CREAT | os.O_RDWR, 0o600) if self._path else None
-            try:
-                if fd is not None and fcntl is not None: fcntl.flock(fd, fcntl.LOCK_SH)
-                if self._path and self._path.exists(): self._load(self._path)
-                prior = self._idempotency.get(clean_key)
-                if prior is None:
-                    return None
-                if prior.get("content") == content:
-                    return deepcopy(prior["response"])
-                raise TradeLessonCandidateError("IDEMPOTENCY_CONFLICT: different request")
-            finally:
-                if fd is not None:
-                    if fcntl is not None: fcntl.flock(fd, fcntl.LOCK_UN)
-                    os.close(fd)
+        with self.locked(shared=True):
+            prior = self._idempotency.get(clean_key)
+            if prior is None:
+                return None
+            if prior.get("content") == content:
+                return deepcopy(prior["response"])
+            raise TradeLessonCandidateError("IDEMPOTENCY_CONFLICT: different request")
 
     def transition_with_idempotency(
         self,
@@ -1172,6 +1171,8 @@ class TradeLessonCandidateStore:
     def _load(self, path: Path) -> None:
         text = path.read_text(encoding="utf-8")
         if not text.strip():
+            self._candidates.clear()
+            self._idempotency.clear()
             return
         data = json.loads(text)
         if isinstance(data, dict):
@@ -1201,7 +1202,10 @@ class LessonGovernanceService:
         self.store = store
         self.risk_reviews = risk_reviews
 
-    def _paper_review(self, candidate, *, operator_id, review_id=None, approver=None):
+    def _paper_review(
+        self, candidate: Mapping[str, Any], *, operator_id: str,
+        review_id: Optional[str] = None, approver: Optional[str] = None,
+    ) -> Dict[str, Any]:
         if self.risk_reviews is None:
             raise TradeLessonCandidateError("risk_review_missing: no risk review store.")
         return self.risk_reviews.require_approval(
@@ -1324,7 +1328,11 @@ class LessonGovernanceService:
             if not candidate or candidate.get("lesson_candidate_id") != lesson_candidate_id:
                 raise TradeLessonCandidateError(f"Candidate not found: {lesson_candidate_id}")
             if expected_candidate is not None and candidate != expected_candidate:
-                raise TradeLessonCandidateError("Candidate changed during merge verification.")
+                # Another request may have finished this very endorsement while
+                # the owner was reading evidence. Only its state and time may differ.
+                replay = {**expected_candidate, "review_state": "merged", "updated_at": candidate["updated_at"]}
+                if candidate != replay or expected_candidate.get("review_state") != "endorsed":
+                    raise TradeLessonCandidateError("Candidate changed during merge verification.")
             if candidate["review_state"] not in {"endorsed", "merged"}:
                 raise TradeLessonCandidateError("Cannot merge candidate. Must be 'endorsed' first.")
             if is_expired(candidate):
@@ -1336,30 +1344,37 @@ class LessonGovernanceService:
             receipt = candidate.get("receipt") or {}
             audit_id = receipt.get("audit_receipt_id", "").strip()
             decided = _parse_aware_timestamp(receipt.get("decided_at"))
-            if (not all(str(candidate.get(k) or "").strip() for k in
-                        ("tenant_id", "persona_id", "lesson_candidate_id", "reflection_id", "reflection_version"))
-                    or receipt.get("action") != "endorse" or not receipt.get("operator_id", "").strip()
-                    or not receipt.get("reason", "").strip() or not decided or decided > datetime.now(timezone.utc)
-                    or not audit_id or audit_id.lower() in FORBIDDEN_APPROVAL_PLACEHOLDERS):
+            identity = ("tenant_id", "persona_id", "lesson_candidate_id", "reflection_id", "reflection_version")
+            if (
+                not all(candidate.get(key, "").strip() for key in identity)
+                or receipt.get("action") != "endorse" or not receipt.get("operator_id", "").strip()
+                or not receipt.get("reason", "").strip() or not decided or decided > datetime.now(timezone.utc)
+                or not audit_id or audit_id != receipt["audit_receipt_id"]
+                or audit_id.lower() in FORBIDDEN_APPROVAL_PLACEHOLDERS
+            ):
                 raise TradeLessonCandidateError("Invalid original endorsement receipt or candidate identity.")
 
             tags = []
             if env == "paper":
                 support = episodes or []
                 ids = set(candidate["trade_episode_ids"])
-                if (not ids or any(not i.strip() for i in ids)
-                        or {ep.get("trade_episode_id") for ep in support} != ids
-                        or any(ep.get("tenant_id") != candidate["tenant_id"]
-                               or ep.get("persona_id") != candidate["persona_id"] for ep in support)):
+                if (
+                    not ids or any(not i.strip() for i in ids) or len(support) != len(ids)
+                    or {ep.get("trade_episode_id") for ep in support} != ids
+                    or any(ep.get("tenant_id") != candidate["tenant_id"]
+                           or ep.get("persona_id") != candidate["persona_id"] for ep in support)
+                ):
                     raise TradeLessonCandidateError("Missing or mismatched supporting episodes.")
                 errors = check_evaluation_gates(candidate, support, governance_approval=governance_approval)
                 if errors:
                     raise TradeLessonCandidateError(f"Merge blocked by evaluation gates: {errors}")
                 # The paper shortcut stores the review id. A sensitive lesson stores
                 # the Governance decision id and needs a separate version-bound review.
-                self._paper_review(candidate, operator_id=receipt["operator_id"],
-                                   review_id=None if requires_governance_approval(candidate) else audit_id,
-                                   approver=(governance_approval or {}).get("actor_id"))
+                self._paper_review(
+                    candidate, operator_id=receipt["operator_id"],
+                    review_id=None if requires_governance_approval(candidate) else audit_id,
+                    approver=(governance_approval or {}).get("actor_id"),
+                )
                 tags = episode_context_tags(candidate, support)
             else:
                 errors = governance_approval_errors(candidate, governance_approval, expected_decision_id=audit_id)
@@ -1511,8 +1526,11 @@ class RiskReviewStore:
         review_id: Optional[str] = None, approver: Optional[str] = None,
     ) -> Dict[str, Any]:
         """Use the latest verdict, never an older approval superseded by a rejection."""
-        with self._lock:
-            records = self._read()
+        try:
+            with self._lock:
+                records = self._read()
+        except (OSError, ValueError) as exc:
+            raise TradeLessonCandidateError("risk_review_unavailable: cannot read risk evidence.") from exc
         if not isinstance(records, dict):
             raise TradeLessonCandidateError("risk_review_invalid: unreadable review records.")
         matching = []
