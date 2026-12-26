@@ -357,7 +357,7 @@ _POLICY_NULL_KEYS = ("gross_limit", "drawdown_limit")
 _INTERNAL_TRANSIENT_KEYS = (
     "policy_unavailable", "previous_digest", "revision", "digest",
     "_observed_at", "_backfilled", "_policy_observed_at", "_policy_direct", "_policy_absent",
-    "_runtime_binding_id",
+    "_policy_failed_at", "_runtime_binding_id",
 )
 
 
@@ -405,10 +405,12 @@ def _write_policy_meta(
     policy_observed_at: Any,
     policy_direct: Optional[bool],
     policy_absent: bool,
+    policy_failed_at: Any = None,
 ) -> None:
     target.pop("_policy_observed_at", None)
     target.pop("_policy_direct", None)
     target.pop("_policy_absent", None)
+    target.pop("_policy_failed_at", None)
     if _policy_resolved(target):
         if policy_observed_at is not None:
             target["_policy_observed_at"] = policy_observed_at
@@ -418,6 +420,11 @@ def _write_policy_meta(
             target["_policy_direct"] = bool(policy_direct)
     elif policy_absent:
         target["_policy_absent"] = True
+    elif _policy_unavailable(target):
+        if policy_failed_at is not None:
+            target["_policy_failed_at"] = policy_failed_at
+        elif target.get("_observed_at") is not None or target.get("valuation_as_of") is not None:
+            target["_policy_failed_at"] = None
 
 
 def _newer_unavailable(existing: Any, incoming: Any) -> Optional[dict[str, Any]]:
@@ -501,6 +508,7 @@ def upsert(
     policy_observed_at: Any = _UNSET,
     policy_direct: Optional[bool] = None,
     policy_absent: bool = False,
+    policy_failed_at: Any = _UNSET,
     existing_policy_resolved_day: Optional[str] = None,
     runtime_binding_id: Optional[str] = None,
     retired_binding_ids: Optional[Sequence[Any]] = None,
@@ -578,11 +586,22 @@ def upsert(
         eff_policy_direct = False
         eff_policy_absent = False
 
+    if not new_resolved and not policy_absent and _policy_unavailable(base_stored):
+        if policy_failed_at is not _UNSET:
+            eff_policy_failed_at: Any = policy_failed_at
+        elif "_policy_failed_at" in base_stored:
+            eff_policy_failed_at = base_stored.get("_policy_failed_at")
+        else:
+            eff_policy_failed_at = observed_at or base_stored.get("valuation_as_of")
+    else:
+        eff_policy_failed_at = None
+
     _write_policy_meta(
         base_stored,
         policy_observed_at=eff_policy_at,
         policy_direct=eff_policy_direct,
         policy_absent=eff_policy_absent,
+        policy_failed_at=eff_policy_failed_at,
     )
 
     new_digest = _digest(base_stored)
@@ -639,6 +658,7 @@ def upsert(
                     policy_observed_at=eff_policy_at,
                     policy_direct=eff_policy_direct,
                     policy_absent=eff_policy_absent,
+                    policy_failed_at=eff_policy_failed_at,
                 )
                 newer = base_stored.get("policy_unavailable")
                 kept = updated.get("policy_unavailable")
@@ -664,7 +684,7 @@ def upsert(
             incoming_meas_older = True
         else:
             incoming_meas_older = new_key < old_key or (
-                new_key == old_key and _ts_is_older(base_stored.get("_observed_at"), row.get("_observed_at"))
+                new_key == old_key and not _ts_replaces(base_stored.get("_observed_at"), row.get("_observed_at"))
             )
         meas_src = row if incoming_meas_older else base_stored
         win_rank = old_rank if incoming_meas_older else rank
@@ -677,11 +697,14 @@ def upsert(
         new_prov = _row_policy_provenance(base_stored, resolved_day=existing_policy_resolved_day)
         old_p_at = _row_policy_observed_at(row)
         new_p_at = eff_policy_at
+        old_fail_at = _row_policy_failed_at(row)
+        new_fail_at = eff_policy_failed_at
 
         policy_src: Mapping[str, Any]
         win_policy_at: Any = None
         win_policy_direct: Optional[bool] = False
         win_policy_absent = False
+        win_policy_failed_at: Any = None
         merged_unavail: Optional[dict[str, Any]] = None
 
         if cross_binding:
@@ -690,6 +713,11 @@ def upsert(
             win_policy_direct = _prov_direct_flag(win_prov)
             win_policy_at = old_p_at if meas_src is row else new_p_at
             win_policy_absent = win_prov == _PROV_ABSENT
+            win_policy_failed_at = (
+                (old_fail_at if old_prov == _PROV_FAILED else None)
+                if meas_src is row
+                else (new_fail_at if new_prov == _PROV_FAILED else None)
+            )
             kept_unavail = meas_src.get("policy_unavailable")
             merged_unavail = dict(kept_unavail) if isinstance(kept_unavail, Mapping) else None
         elif old_prov == _PROV_DIRECT and new_prov == _PROV_DIRECT:
@@ -717,7 +745,6 @@ def upsert(
             win_policy_at = old_p_at
             win_policy_direct = True
             if new_prov == _PROV_FAILED:
-                new_fail_at = base_stored.get("_observed_at") or base_stored.get("valuation_as_of")
                 if win_policy_at is None or _ts_is_older(win_policy_at, new_fail_at):
                     merged_unavail = _newer_unavailable(
                         row.get("policy_unavailable"),
@@ -742,7 +769,6 @@ def upsert(
             win_policy_at = new_p_at
             win_policy_direct = True
             if old_prov == _PROV_FAILED:
-                old_fail_at = row.get("_observed_at") or row.get("valuation_as_of")
                 if new_p_at is None or _ts_is_older(new_p_at, old_fail_at):
                     merged_unavail = _newer_unavailable(
                         {"reason": row["policy_ref"]["unavailable_reason"],
@@ -763,15 +789,19 @@ def upsert(
                 ):
                     merged_unavail = None
         elif old_prov == _PROV_FAILED and new_prov == _PROV_FAILED:
-            old_fail_at = row.get("_observed_at") or row.get("valuation_as_of")
-            new_fail_at = base_stored.get("_observed_at") or base_stored.get("valuation_as_of")
-            policy_src = base_stored if _ts_is_older(old_fail_at, new_fail_at) else row
+            incoming_fail_wins = _ts_is_older(old_fail_at, new_fail_at) or (
+                old_fail_at is None and new_fail_at is not None
+            )
+            policy_src = base_stored if incoming_fail_wins else row
+            win_policy_failed_at = new_fail_at if incoming_fail_wins else old_fail_at
             win_policy_absent = False
         elif old_prov == _PROV_FAILED:
             policy_src = row
+            win_policy_failed_at = old_fail_at
             win_policy_absent = False
         elif new_prov == _PROV_FAILED:
             policy_src = base_stored
+            win_policy_failed_at = new_fail_at
             win_policy_absent = False
         elif old_prov == _PROV_LEGACY_UNKNOWN:
             if new_prov == _PROV_ABSENT and old_rank < 2 and win_rank >= 2:
@@ -874,6 +904,7 @@ def upsert(
             policy_observed_at=win_policy_at,
             policy_direct=win_policy_direct,
             policy_absent=win_policy_absent,
+            policy_failed_at=win_policy_failed_at,
         )
 
         merged_digest = _digest(merged)
@@ -882,7 +913,8 @@ def upsert(
             updated["_rank"] = merged["_rank"]
             for key in (
                 "_observed_at", "_backfilled", "_policy_observed_at",
-                "_policy_direct", "_policy_absent", "_runtime_binding_id",
+                "_policy_direct", "_policy_absent", "_policy_failed_at",
+                "_runtime_binding_id",
             ):
                 if key in merged:
                     updated[key] = merged[key]
@@ -949,6 +981,7 @@ POLICY_RESOLVED_DAY_KEY = "_pool_risk_policy_resolved_day"  # Taipei date of the
 POLICY_RESOLVED_AT_KEY = "_pool_risk_policy_resolved_at"    # timestamp of the latest resolved read in POLICY_KEY
 POLICY_HISTORY_KEY = "_pool_risk_policy_history"            # bounded per-day direct policy & failure provenance
 ACCOUNT_KEY = "_pool_risk_account_facts"       # last account facts (initial_cash, cash, fill_count)
+ACCOUNT_OBSERVED_AT_KEY = "_pool_risk_account_observed_at"  # timestamp of the latest account facts in ACCOUNT_KEY
 LAST_WRITE_KEY = "_pool_risk_snapshot_last_write"
 _POLICY_FACT_KEYS = (
     "risk_policy_id", "risk_policy_version", "risk_policy_digest",
@@ -1049,11 +1082,19 @@ def _row_policy_observed_at(row: Mapping[str, Any]) -> Any:
     return row.get("_observed_at")
 
 
+def _row_policy_failed_at(row: Mapping[str, Any]) -> Any:
+    if "_policy_failed_at" in row:
+        return row.get("_policy_failed_at")
+    return row.get("_observed_at") or row.get("valuation_as_of")
+
+
 def _reset_stale_policy_meta_if_cleared(current: dict[str, Any]) -> None:
     if POLICY_KEY not in current:
         current.pop(POLICY_RESOLVED_DAY_KEY, None)
         current.pop(POLICY_RESOLVED_AT_KEY, None)
         current.pop(POLICY_HISTORY_KEY, None)
+    if ACCOUNT_KEY not in current:
+        current.pop(ACCOUNT_OBSERVED_AT_KEY, None)
 
 
 def _record_policy_history(current: dict[str, Any], raw: Mapping[str, Any], basis: str, observed_at: Any) -> None:
@@ -1204,7 +1245,7 @@ def _day_failure_from_history(
                     found,
                     {
                         "reason": row["policy_ref"]["unavailable_reason"],
-                        "observed_at": row.get("_observed_at") or row.get("valuation_as_of"),
+                        "observed_at": _row_policy_failed_at(row),
                     },
                 )
     return found
@@ -1413,6 +1454,7 @@ def _apply_policy_to_row(
     policy_observed_at: Any,
     policy_direct: Optional[bool],
     policy_absent: bool,
+    policy_failed_at: Any = None,
     strip_unavailable: bool = False,
 ) -> dict[str, Any]:
     ref, gross_limit, dd_limit, dd_warn, policy_nulls, unavail = _extract_policy_fields(policy_facts)
@@ -1420,7 +1462,7 @@ def _apply_policy_to_row(
         k: v
         for k, v in row.items()
         if k not in ("policy_unavailable", "previous_digest", "revision", "digest",
-                     "_policy_observed_at", "_policy_direct", "_policy_absent")
+                     "_policy_observed_at", "_policy_direct", "_policy_absent", "_policy_failed_at")
     }
     updated["policy_ref"] = ref
     updated["gross_limit"] = gross_limit
@@ -1434,6 +1476,7 @@ def _apply_policy_to_row(
         policy_observed_at=policy_observed_at,
         policy_direct=policy_direct,
         policy_absent=policy_absent,
+        policy_failed_at=policy_failed_at,
     )
     if _policy_resolved(updated) and not strip_unavailable and unavail is not None:
         updated["policy_unavailable"] = unavail
@@ -1507,6 +1550,7 @@ def _reconcile_policy_rows(
                     policy_observed_at=None,
                     policy_direct=False,
                     policy_absent=False,
+                    policy_failed_at=day_u.get("observed_at"),
                 )
             else:
                 continue
@@ -1521,7 +1565,7 @@ def _reconcile_policy_rows(
                     if row_prov == _PROV_FAILED:
                         continue
             row_day = date.fromisoformat(row_as_of)
-            t_pol, _, t_at, t_direct, t_absent = _idle_policy_facts(
+            t_pol, t_unavail_at, t_at, t_direct, t_absent = _idle_policy_facts(
                 current,
                 row_day,
                 rows=rows,
@@ -1552,6 +1596,7 @@ def _reconcile_policy_rows(
                 policy_observed_at=t_at,
                 policy_direct=t_direct,
                 policy_absent=t_absent,
+                policy_failed_at=t_unavail_at if not t_absent else None,
                 strip_unavailable=is_backfilled,
             )
         else:
@@ -1572,7 +1617,7 @@ def _reconcile_policy_rows(
             rows[index] = updated
             reconciled.append((row_as_of, "replaced"))
         elif any((k in updated) != (k in row) or updated.get(k) != row.get(k)
-                 for k in ("_policy_observed_at", "_policy_direct", "_policy_absent")):
+                 for k in ("_policy_observed_at", "_policy_direct", "_policy_absent", "_policy_failed_at")):
             for keep_key in ("digest", "previous_digest", "revision"):
                 if keep_key in row:
                     updated[keep_key] = row[keep_key]
@@ -1606,6 +1651,7 @@ def _apply_event(current, event, *, observation, metadata) -> None:
     policy_event_resolved = False
     pnl_row_day: Optional[date] = None
 
+    event_account: Optional[dict[str, Any]] = None
     if event_type in ("runtime_state_snapshot", "heartbeat"):
         raw_account = metadata.get("account_facts")
         if isinstance(raw_account, Mapping):
@@ -1618,30 +1664,58 @@ def _apply_event(current, event, *, observation, metadata) -> None:
                 else None
             )
             if init_cash is not None and init_cash > 0 and cash is not None and fc is not None:
-                event_day = _taipei_date(event.get("created_at"))
+                event_at = event.get("created_at")
+                event_day = _taipei_date(event_at)
                 event_day_iso = event_day.isoformat() if event_day else None
+                event_account = {
+                    "initial_cash": init_cash,
+                    "cash": cash,
+                    "fill_count": fc,
+                }
+                if event_day_iso:
+                    event_account["as_of"] = event_day_iso
                 prev_acc = current.get(ACCOUNT_KEY)
                 prev_fc = prev_acc.get("fill_count") if isinstance(prev_acc, Mapping) else None
-                if prev_fc is None or fc >= prev_fc:
+                prev_at = current.get(ACCOUNT_OBSERVED_AT_KEY)
+                prev_as_of = prev_acc.get("as_of") if isinstance(prev_acc, Mapping) else None
+                if prev_fc is None or fc > prev_fc:
+                    current[ACCOUNT_KEY] = dict(event_account)
+                    if event_at:
+                        current[ACCOUNT_OBSERVED_AT_KEY] = event_at
+                    else:
+                        current.pop(ACCOUNT_OBSERVED_AT_KEY, None)
+                elif fc == prev_fc:
                     if (
                         isinstance(prev_acc, Mapping)
-                        and prev_fc == fc
                         and prev_acc.get("initial_cash") == init_cash
                         and prev_acc.get("cash") == cash
                     ):
-                        prev_as_of = prev_acc.get("as_of")
                         candidates = [d for d in (prev_as_of, event_day_iso) if isinstance(d, str) and d]
-                        as_of = min(candidates) if candidates else None
+                        new_acc: dict[str, Any] = {
+                            "initial_cash": init_cash,
+                            "cash": cash,
+                            "fill_count": fc,
+                        }
+                        if candidates:
+                            new_acc["as_of"] = min(candidates)
+                        current[ACCOUNT_KEY] = new_acc
+                        newer_acc_at = _newer_ts(prev_at, event_at)
+                        if newer_acc_at:
+                            current[ACCOUNT_OBSERVED_AT_KEY] = newer_acc_at
                     else:
-                        as_of = event_day_iso
-                    new_acc: dict[str, Any] = {
-                        "initial_cash": init_cash,
-                        "cash": cash,
-                        "fill_count": fc,
-                    }
-                    if as_of:
-                        new_acc["as_of"] = as_of
-                    current[ACCOUNT_KEY] = new_acc
+                        if prev_at is not None:
+                            incoming_acc_newer = _ts_replaces(event_at, prev_at)
+                        else:
+                            incoming_acc_newer = (
+                                event_day_iso is not None
+                                and (not isinstance(prev_as_of, str) or not prev_as_of or event_day_iso >= prev_as_of)
+                            ) or (event_day_iso is None and not prev_as_of)
+                        if incoming_acc_newer:
+                            current[ACCOUNT_KEY] = dict(event_account)
+                            if event_at:
+                                current[ACCOUNT_OBSERVED_AT_KEY] = event_at
+                            else:
+                                current.pop(ACCOUNT_OBSERVED_AT_KEY, None)
         raw_policy = metadata.get("risk_policy_facts")
         if isinstance(raw_policy, Mapping) and (
             raw_policy.get("risk_policy_digest") or raw_policy.get("unavailable_reason")
@@ -1687,6 +1761,7 @@ def _apply_event(current, event, *, observation, metadata) -> None:
                 policy_observed_at=event.get("created_at") if resolved_base else None,
                 policy_direct=resolved_base,
                 policy_absent=not same_day_policy,
+                policy_failed_at=event.get("created_at") if (same_day_policy and not resolved_base) else None,
                 existing_policy_resolved_day=prior_resolved_day,
                 runtime_binding_id=runtime_binding_id,
                 retired_binding_ids=retired_binding_ids,
@@ -1767,7 +1842,11 @@ def _apply_event(current, event, *, observation, metadata) -> None:
                     if (account and isinstance(account.get("as_of"), str) and account["as_of"])
                     else None
                 )
-                usable_acc = account if (account is not None and (acc_day is None or acc_day <= day)) else None
+                usable_acc = (
+                    event_account
+                    if event_account is not None
+                    else (account if (account is not None and (acc_day is None or acc_day <= day)) else None)
+                )
                 if usable_val is not None or usable_acc is not None:
                     cand: dict[str, Any] = dict(usable_val or {})
                     if usable_acc is not None:
@@ -1832,6 +1911,7 @@ def _apply_event(current, event, *, observation, metadata) -> None:
                             policy_observed_at=None,
                             policy_direct=False,
                             policy_absent=back_policy_absent,
+                            policy_failed_at=None,
                             existing_policy_resolved_day=prior_resolved_day,
                             runtime_binding_id=runtime_binding_id,
                             retired_binding_ids=retired_binding_ids,
@@ -1858,19 +1938,19 @@ def _apply_event(current, event, *, observation, metadata) -> None:
                                  "owner_valuation_missing")
                 rank = 0
         if base is not None:
-            idle_obs_at = (
-                idle_unavail_at
-                if rank == 1 and idle_unavail_at is not None and _policy_unavailable(base)
-                else event.get("created_at")
-            )
             rows, outcome = upsert(
                 rows,
                 base,
                 rank=rank,
-                observed_at=idle_obs_at,
+                observed_at=event.get("created_at"),
                 policy_observed_at=idle_policy_at if rank == 1 else None,
                 policy_direct=idle_policy_direct if rank == 1 else False,
                 policy_absent=idle_policy_absent if rank == 1 else True,
+                policy_failed_at=(
+                    idle_unavail_at
+                    if (rank == 1 and _policy_unavailable(base) and not idle_policy_absent)
+                    else None
+                ),
                 existing_policy_resolved_day=prior_resolved_day,
                 runtime_binding_id=runtime_binding_id,
                 retired_binding_ids=retired_binding_ids,

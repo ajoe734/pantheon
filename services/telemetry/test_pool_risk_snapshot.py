@@ -3043,3 +3043,299 @@ def test_legacy_rank2_missing_policy_direct_not_inferred_direct_on_failure_and_p
     assert merged_rows[0]["drawdown_limit"] is None
     assert merged_rows[0]["policy_ref"] == {"unavailable_reason": "risk_policy_facts_missing"}
     assert merged_rows[0].get("_policy_absent") is True
+
+
+def _plain_hb(day: date, *, created: str, event_id: str, binding: str = "rtb-paper-001"):
+    hb = _event("heartbeat", created_at=created)
+    hb.update(runtime_id="rt-3252fa75", binding_id=binding, event_id=event_id)
+    hb.setdefault("metadata", {}).pop("risk_policy_facts", None)
+    hb["metadata"].pop("account_facts", None)
+    return hb
+
+
+def _idle_err_snapshot(day: date, *, created: str, event_id: str, cash: float = 100000.0, fill_count: int = 0):
+    snap = _idle_state_snapshot(
+        day,
+        created=created,
+        cash=cash,
+        initial_cash=100000.0,
+        fill_count=fill_count,
+        limit=0.15,
+        risk_off=None,
+        digest="2" * 64,
+    )
+    snap["event_id"] = event_id
+    snap["metadata"]["risk_policy_facts"] = {"unavailable_reason": "RiskPolicyError"}
+    return snap
+
+
+def test_r8_dec4_independent_failure_measurement_and_resolution_timestamps(tmp_path):
+    """Codex PR #9365 R8 finding (1): keep failure, measurement, and resolution timestamps independent."""
+    days = _trading_days_nov27_dec24()
+    dec4 = date(2026, 12, 4)
+    dec28 = date(2026, 12, 28)
+    dec4_idx = days.index(dec4)
+    assert dec4_idx == 5
+    base_events = [
+        (
+            _v2_idle_snapshot(d, created=f"{d.isoformat()}T06:00:00Z", event_id=f"rss-{d}", fill_count=0)
+            if i < 6
+            else _v3_idle_snapshot(d, created=f"{d.isoformat()}T06:00:00Z", event_id=f"rss-{d}", fill_count=0)
+        )
+        for i, d in enumerate(days)
+        if d != dec4
+    ]
+    res_ev = _v2_idle_snapshot(dec4, created="2026-12-04T06:00:00Z", event_id="rss-dec4-v2-0600", fill_count=0)
+    hb_ev = _plain_hb(dec4, created="2026-12-04T06:30:00Z", event_id="hb-dec4-0630")
+    next_hb = _plain_hb(dec28, created="2026-12-28T06:00:00Z", event_id="hb-dec28-0600")
+    obs_sig = lambda served: [
+        (o["date"], o["drawdown"], o["drawdown_limit"], o["gross_limit"])
+        for o in served["pool_observations"]
+    ]
+
+    # 1. Pre-resolution E(05:45Z) and E(01:00Z) across all 6 permutations + disk reopen + next heartbeat.
+    for err_time in ("05:45:00Z", "01:00:00Z"):
+        err_ev = _idle_err_snapshot(
+            dec4, created=f"2026-12-04T{err_time}", event_id=f"err-dec4-{err_time[:5].replace(':', '')}", fill_count=0
+        )
+        ref_obs = None
+        for idx, perm in enumerate(itertools.permutations([err_ev, res_ev, hb_ev])):
+            store_path = tmp_path / f"r8_f1_{err_time[:2]}_{idx}.json"
+            store = RuntimeSummaryProjectionStore(path=str(store_path))
+            for ev in base_events:
+                store.project_event(copy.deepcopy(ev))
+            for ev in perm:
+                store.project_event(copy.deepcopy(ev))
+            reopened = RuntimeSummaryProjectionStore(path=str(store_path))
+            raw_re = next(iter(reopened._summaries.values()))
+            raw_dec4 = next(r for r in raw_re[prs.ROWS_KEY] if r["as_of"] == dec4.isoformat())
+            assert "_policy_failed_at" not in raw_dec4, (err_time, [e["event_id"] for e in perm])
+            served = reopened.get("rt-3252fa75")
+            by_day = {r["as_of"]: r for r in served["pool_risk_snapshots"]}
+            dec4_row = by_day[dec4.isoformat()]
+            label = (err_time, [e["event_id"] for e in perm])
+            assert dec4_row["policy_ref"]["risk_policy_version"] == "2.0", label
+            assert dec4_row["drawdown_limit"] is None, label
+            assert dec4_row["gross_limit"] == 0.15, label
+            assert "policy_unavailable" not in dec4_row, label
+            health, verdict = _eval_served_verdict(served, days[-1])
+            assert health["gross_utilisation"]["status"] == "known", label
+            assert health["drawdown_utilisation"]["status"] == "unknown", label
+            assert verdict["status"] == "pending", (label, verdict)
+            assert verdict["pending"] == ["pool_health_drawdown_limit_pending:rows=14/20"], (label, verdict)
+            assert verdict["failures"] == [], (label, verdict)
+            if ref_obs is None:
+                ref_obs = obs_sig(served)
+            else:
+                assert obs_sig(served) == ref_obs, label
+            reopened.project_event(copy.deepcopy(next_hb))
+            served_next = reopened.get("rt-3252fa75")
+            by_day_next = {r["as_of"]: r for r in served_next["pool_risk_snapshots"]}
+            assert by_day_next[dec28.isoformat()]["drawdown_limit"] == 0.05, label
+            assert _eval_served_verdict(served_next, dec28)[1]["status"] == "pending", label
+
+    # 2. Mid-sequence disk reopen specifically for H, E, R ordering.
+    mid_path = tmp_path / "r8_f1_mid_HER.json"
+    err_0545 = _idle_err_snapshot(dec4, created="2026-12-04T05:45:00Z", event_id="err-dec4-0545", fill_count=0)
+    s_mid = RuntimeSummaryProjectionStore(path=str(mid_path))
+    for ev in base_events:
+        s_mid.project_event(copy.deepcopy(ev))
+    s_mid.project_event(copy.deepcopy(hb_ev))
+    s_mid.project_event(copy.deepcopy(err_0545))
+    s_mid_re = RuntimeSummaryProjectionStore(path=str(mid_path))
+    raw_mid = s_mid_re.project_event(copy.deepcopy(res_ev))
+    raw_mid_dec4 = next(r for r in raw_mid[prs.ROWS_KEY] if r["as_of"] == dec4.isoformat())
+    assert "_policy_failed_at" not in raw_mid_dec4
+    served_mid = s_mid_re.get("rt-3252fa75")
+    assert "policy_unavailable" not in {r["as_of"]: r for r in served_mid["pool_risk_snapshots"]}[dec4.isoformat()]
+    assert _eval_served_verdict(served_mid, days[-1])[1]["status"] == "pending"
+    assert _eval_served_verdict(served_mid, days[-1])[1]["pending"] == ["pool_health_drawdown_limit_pending:rows=14/20"]
+
+    # 3. Genuine later failure (06:15Z and 06:45Z > 06:00Z) retains exact failure timestamp (not 06:30Z).
+    for late_time in ("06:15:00Z", "06:45:00Z"):
+        err_late = _idle_err_snapshot(
+            dec4, created=f"2026-12-04T{late_time}", event_id=f"err-dec4-{late_time[:5].replace(':', '')}", fill_count=0
+        )
+        for idx, perm in enumerate(itertools.permutations([err_late, res_ev, hb_ev])):
+            store = RuntimeSummaryProjectionStore(path=str(tmp_path / f"r8_f1_late_{late_time[:2]}_{idx}.json"))
+            for ev in base_events:
+                store.project_event(copy.deepcopy(ev))
+            for ev in perm:
+                store.project_event(copy.deepcopy(ev))
+            served = store.get("rt-3252fa75")
+            dec4_row = {r["as_of"]: r for r in served["pool_risk_snapshots"]}[dec4.isoformat()]
+            label = (late_time, [e["event_id"] for e in perm])
+            assert dec4_row["policy_ref"]["risk_policy_version"] == "2.0", label
+            assert dec4_row["policy_unavailable"] == {
+                "reason": "RiskPolicyError",
+                "observed_at": f"2026-12-04T{late_time}",
+            }, label
+            assert _eval_served_verdict(served, days[-1])[1]["status"] == "failed", label
+
+    # 4. Missing-limit refusal (E + H without R) keeps exact _policy_failed_at separate from _observed_at.
+    for order_name, pair in (("E_then_H", (err_0545, hb_ev)), ("H_then_E", (hb_ev, err_0545))):
+        p = tmp_path / f"r8_f1_refusal_{order_name}.json"
+        store = RuntimeSummaryProjectionStore(path=str(p))
+        for ev in base_events:
+            store.project_event(copy.deepcopy(ev))
+        for ev in pair:
+            store.project_event(copy.deepcopy(ev))
+        reopened = RuntimeSummaryProjectionStore(path=str(p))
+        raw_dec4 = next(
+            r for r in next(iter(reopened._summaries.values()))[prs.ROWS_KEY] if r["as_of"] == dec4.isoformat()
+        )
+        assert raw_dec4["_policy_failed_at"] == "2026-12-04T05:45:00Z", order_name
+        assert raw_dec4["_observed_at"] == "2026-12-04T06:30:00Z", order_name
+        served = reopened.get("rt-3252fa75")
+        dec4_row = {r["as_of"]: r for r in served["pool_risk_snapshots"]}[dec4.isoformat()]
+        assert dec4_row["drawdown_limit"] is None and dec4_row["gross_limit"] is None, order_name
+        assert dec4_row["policy_ref"] == {"unavailable_reason": "RiskPolicyError"}, order_name
+        assert "policy_unavailable" not in dec4_row, order_name
+        assert _eval_served_verdict(served, days[-1])[1]["status"] == "failed", order_name
+
+
+def test_r8_dec24_equal_fill_heartbeat_preserves_cash_and_independent_timestamps(tmp_path):
+    """Codex PR #9365 R8 finding (2A): E,H,R converges on H cash=99500/drawdown=0.005 without timestamp aliasing."""
+    days = _trading_days_nov27_dec24()
+    prior_days, dec24 = days[:-1], days[-1]
+    dec28 = date(2026, 12, 28)
+    prior_events = [
+        _v3_idle_snapshot(d, created=f"{d.isoformat()}T06:00:00Z", event_id=f"rss-{d}", cash=100000.0, fill_count=1)
+        for d in prior_days
+    ]
+    err_ev = _idle_err_snapshot(dec24, created="2026-12-24T05:45:00Z", event_id="err-dec24-0545", cash=100000.0, fill_count=1)
+    res_ev = _v3_idle_snapshot(dec24, created="2026-12-24T06:00:00Z", event_id="rss-dec24-v3-0600", cash=100000.0, fill_count=1)
+    hb_ev = _flat_binding_heartbeat(
+        dec24, created="2026-12-24T06:30:00Z", event_id="hb-dec24-0630", binding="rtb-paper-001",
+        cash=99500.0, fill_count=1,
+    )
+    hb_ev["metadata"]["account_facts"]["initial_cash"] = 100000.0
+    next_hb = _plain_hb(dec28, created="2026-12-28T06:00:00Z", event_id="hb-dec28-0600")
+
+    # 1. All 6 permutations + disk reopen + next trading day plain heartbeat.
+    for idx, perm in enumerate(itertools.permutations([err_ev, res_ev, hb_ev])):
+        p = tmp_path / f"r8_f2a_{idx}.json"
+        store = RuntimeSummaryProjectionStore(path=str(p))
+        for ev in prior_events:
+            store.project_event(copy.deepcopy(ev))
+        for ev in perm:
+            store.project_event(copy.deepcopy(ev))
+        reopened = RuntimeSummaryProjectionStore(path=str(p))
+        raw = next(iter(reopened._summaries.values()))
+        label = [e["event_id"] for e in perm]
+        assert raw[prs.ACCOUNT_KEY]["cash"] == 99500.0, label
+        assert raw[prs.ACCOUNT_KEY]["initial_cash"] == 100000.0, label
+        assert raw[prs.ACCOUNT_OBSERVED_AT_KEY] == "2026-12-24T06:30:00Z", label
+        served = reopened.get("rt-3252fa75")
+        dec24_row = served["pool_risk_snapshots"][-1]
+        assert dec24_row["as_of"] == dec24.isoformat(), label
+        assert dec24_row["cash"] == 99500.0, label
+        assert dec24_row["equity"] == 99500.0, label
+        assert dec24_row["drawdown_pct"] == pytest.approx(0.005), label
+        assert dec24_row["drawdown_limit"] == 0.05, label
+        assert dec24_row["drawdown_utilisation"] == pytest.approx(0.1), label
+        assert "policy_unavailable" not in dec24_row, label
+        health, verdict = _eval_served_verdict(served, dec24)
+        assert health["drawdown_utilisation"]["status"] == "known", label
+        assert health["drawdown_utilisation"]["value"] == pytest.approx(0.005), label
+        assert verdict["status"] == "passed", (label, verdict)
+
+        reopened.project_event(copy.deepcopy(next_hb))
+        served_next = reopened.get("rt-3252fa75")
+        dec28_row = served_next["pool_risk_snapshots"][-1]
+        assert dec28_row["as_of"] == dec28.isoformat(), label
+        assert dec28_row["cash"] == 99500.0, label
+        assert dec28_row["drawdown_pct"] == pytest.approx(0.005), label
+        assert dec28_row["drawdown_limit"] == 0.05, label
+        assert _eval_served_verdict(served_next, dec28)[1]["status"] == "passed", label
+
+    # 2. Genuine mid-sequence later failure (06:15Z between R=06:00Z and H=06:30Z) preserves H cash and exact error time.
+    err_mid = _idle_err_snapshot(dec24, created="2026-12-24T06:15:00Z", event_id="err-dec24-0615", cash=100000.0, fill_count=1)
+    for idx, perm in enumerate(itertools.permutations([res_ev, err_mid, hb_ev])):
+        store = RuntimeSummaryProjectionStore(path=str(tmp_path / f"r8_f2a_mid_{idx}.json"))
+        for ev in prior_events:
+            store.project_event(copy.deepcopy(ev))
+        for ev in perm:
+            store.project_event(copy.deepcopy(ev))
+        served = store.get("rt-3252fa75")
+        dec24_row = served["pool_risk_snapshots"][-1]
+        label = [e["event_id"] for e in perm]
+        assert dec24_row["cash"] == 99500.0, label
+        assert dec24_row["drawdown_pct"] == pytest.approx(0.005), label
+        assert dec24_row["drawdown_limit"] == 0.05, label
+        assert dec24_row["policy_unavailable"] == {
+            "reason": "RiskPolicyError",
+            "observed_at": "2026-12-24T06:15:00Z",
+        }, label
+
+    # 3. Missing-limit refusal (E + H without R) preserves H cash=99500 while refusing limits.
+    for order_name, pair in (("E_then_H", (err_ev, hb_ev)), ("H_then_E", (hb_ev, err_ev))):
+        p = tmp_path / f"r8_f2a_refusal_{order_name}.json"
+        store = RuntimeSummaryProjectionStore(path=str(p))
+        for ev in prior_events:
+            store.project_event(copy.deepcopy(ev))
+        for ev in pair:
+            store.project_event(copy.deepcopy(ev))
+        reopened = RuntimeSummaryProjectionStore(path=str(p))
+        served = reopened.get("rt-3252fa75")
+        dec24_row = served["pool_risk_snapshots"][-1]
+        assert dec24_row["cash"] == 99500.0, order_name
+        assert dec24_row["drawdown_pct"] == pytest.approx(0.005), order_name
+        assert dec24_row["drawdown_limit"] is None, order_name
+        assert dec24_row["policy_ref"] == {"unavailable_reason": "RiskPolicyError"}, order_name
+        assert _eval_served_verdict(served, dec24)[1]["status"] == "failed", order_name
+
+
+def test_r8_dec4_equal_fill_account_facts_do_not_regress_across_permutations(tmp_path):
+    """Codex PR #9365 R8 finding (2B): delayed equal-fill events never regress ACCOUNT_KEY cash."""
+    days = _trading_days_nov27_dec24()
+    prior_days = [d for d in days if d < date(2026, 12, 4)]
+    dec4, dec7 = date(2026, 12, 4), date(2026, 12, 7)
+    prior_events = [
+        _v2_idle_snapshot(d, created=f"{d.isoformat()}T06:00:00Z", event_id=f"rss-{d}", cash=100000.0, fill_count=1)
+        for d in prior_days
+    ]
+    err_ev = _idle_err_snapshot(dec4, created="2026-12-04T05:45:00Z", event_id="err-dec4-0545", cash=100000.0, fill_count=1)
+    res_ev = _v2_idle_snapshot(dec4, created="2026-12-04T06:00:00Z", event_id="rss-dec4-v2-0600", cash=100000.0, fill_count=1)
+    hb_ev = _flat_binding_heartbeat(
+        dec4, created="2026-12-04T06:30:00Z", event_id="hb-dec4-0630", binding="rtb-paper-001",
+        cash=99500.0, fill_count=1,
+    )
+    hb_ev["metadata"]["account_facts"]["initial_cash"] = 100000.0
+    dec7_hb = _plain_hb(dec7, created="2026-12-07T06:00:00Z", event_id="hb-dec7-0600")
+
+    for idx, perm in enumerate(itertools.permutations([err_ev, res_ev, hb_ev])):
+        p = tmp_path / f"r8_f2b_{idx}.json"
+        store = RuntimeSummaryProjectionStore(path=str(p))
+        for ev in prior_events:
+            store.project_event(copy.deepcopy(ev))
+        for ev in perm:
+            store.project_event(copy.deepcopy(ev))
+        reopened = RuntimeSummaryProjectionStore(path=str(p))
+        raw = next(iter(reopened._summaries.values()))
+        label = [e["event_id"] for e in perm]
+        assert raw[prs.ACCOUNT_KEY]["cash"] == 99500.0, label
+        assert raw[prs.ACCOUNT_KEY]["initial_cash"] == 100000.0, label
+        assert raw[prs.ACCOUNT_OBSERVED_AT_KEY] == "2026-12-04T06:30:00Z", label
+        served_dec4 = reopened.get("rt-3252fa75")
+        dec4_row = {r["as_of"]: r for r in served_dec4["pool_risk_snapshots"]}[dec4.isoformat()]
+        assert dec4_row["cash"] == 99500.0, label
+        assert dec4_row["drawdown_pct"] == pytest.approx(0.005), label
+        assert dec4_row["policy_ref"]["risk_policy_version"] == "2.0", label
+        assert "policy_unavailable" not in dec4_row, label
+
+        reopened.project_event(copy.deepcopy(dec7_hb))
+        served_dec7 = reopened.get("rt-3252fa75")
+        dec7_row = {r["as_of"]: r for r in served_dec7["pool_risk_snapshots"]}[dec7.isoformat()]
+        assert dec7_row["cash"] == 99500.0, label
+        assert dec7_row["equity"] == 99500.0, label
+        assert dec7_row["drawdown_pct"] == pytest.approx(0.005), label
+
+    # Rollover helper clears ACCOUNT_OBSERVED_AT_KEY when ACCOUNT_KEY is cleared.
+    rollover_current = {
+        prs.ACCOUNT_KEY: {"initial_cash": 100000.0, "cash": 99500.0, "fill_count": 1, "as_of": "2026-12-04"},
+        prs.ACCOUNT_OBSERVED_AT_KEY: "2026-12-04T06:30:00Z",
+    }
+    rollover_current.pop(prs.ACCOUNT_KEY)
+    prs._reset_stale_policy_meta_if_cleared(rollover_current)
+    assert prs.ACCOUNT_OBSERVED_AT_KEY not in rollover_current
