@@ -8,7 +8,6 @@ total row is the sum of the excerpt, not the report's own total.
 from __future__ import annotations
 
 import copy
-import dataclasses
 import hashlib
 import json
 
@@ -64,11 +63,8 @@ def component_url(category: str, day: str = DAY) -> str:
     return spiders.TWSE_VOLUME_COMPONENT_REPORTS[category][1].format(yyyymmdd=day.replace("-", ""))
 
 
-def make_spider(payloads: dict, *, allow_reports: bool = True):
+def make_spider(payloads: dict):
     policy = load_collector_config(DEFAULT_POLICY_PATH, env={}).get_source(SOURCE)
-    if allow_reports:  # stands in for the fetch-policy change that is not part of this task
-        policy = dataclasses.replace(policy, base_urls=(*policy.base_urls, *(
-            component_url(c).split("?")[0] for c in CATEGORIES)))
     transport = FixtureTransport()
     for category, payload in payloads.items():
         transport.register(component_url(category), json.dumps(payload, ensure_ascii=False))
@@ -112,13 +108,38 @@ def test_four_reports_yield_one_item_per_symbol_category_with_source_proof():
     assert len({i.item_id for i in items}) == len(items)
 
 
-def test_current_fetch_policy_refuses_the_reports_and_daily_collect_does_not_request_them():
-    spider, transport, _ = make_spider({c: report_payload(c) for c in CATEGORIES}, allow_reports=False)
-    with pytest.raises(CollectorConfigError, match="outside allowed base_urls"):
-        spider.collect_volume_components(dates=(DAY,), fetched_at=FETCHED)
+def test_committed_policy_limits_component_requests():
+    config = load_collector_config(DEFAULT_POLICY_PATH, env={})
+    policy = config.get_source(SOURCE)
+    assert policy.enabled and policy.respect_robots and policy.robots_decision == "allowed"
+    assert policy.max_connections == 1 and policy.min_interval_seconds == 5.0
+    assert config.auto_pause_consecutive_blocks == 2
+    # validate_target_url matches prefixes. The query delimiter fixes the exact report path.
+    assert policy.base_urls == (
+        "https://www.twse.com.tw/rwd/zh/afterTrading/MI_INDEX",
+        "https://www.twse.com.tw/rwd/zh/afterTrading/TWTC7U?",
+        "https://www.twse.com.tw/rwd/zh/afterTrading/TWT53U?",
+        "https://www.twse.com.tw/rwd/zh/afterTrading/BFT41U?",
+        "https://www.twse.com.tw/rwd/zh/block/BFIAUU?",
+    )
+
+
+@pytest.mark.parametrize("category", CATEGORIES)
+def test_only_exact_report_paths_on_the_allowed_host_can_be_requested(category):
+    spider, transport, _ = make_spider({})
+    url = component_url(category)
+    for other in (url.replace("www.twse.com.tw", "other.example"),
+                  url.replace("?", "/extra?"), url.replace("?", "extra?"),
+                  "https://www.twse.com.tw/rwd/zh/afterTrading/STOCK_DAY"):
+        with pytest.raises(CollectorConfigError, match="outside allowed base_urls"):
+            spider.fetcher.fetch(other)
+    with pytest.raises(CollectorConfigError, match="MI_INDEX"):
+        spider.collect(urls=[url], fetched_at=FETCHED)
     assert transport.calls == []
 
-    spider, transport, _ = make_spider({}, allow_reports=False)
+
+def test_daily_collect_only_requests_mi_index():
+    spider, transport, _ = make_spider({})
     transport.register(spider.build_date_url(DAY), json.dumps({"stat": "OK", "date": "20261222", "tables": []}))
     assert spider.collect(dates=(DAY,), fetched_at=FETCHED) == []
     assert [c["url"] for c in transport.calls] == [spider.build_date_url(DAY)]
