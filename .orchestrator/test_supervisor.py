@@ -10701,6 +10701,90 @@ class DurableWorkerRecoveryTests(unittest.TestCase):
         self.assertNotIn(orphan_pending, receipts)
         self.assertNotIn(orphan_reassigned, receipts)
 
+    def _runtime_with_receipts(self, settled: int) -> dict[str, object]:
+        state = self._state()
+        receipts = state.setdefault(supervisor.WORKER_RECOVERY_RECEIPTS_KEY, {})
+        statuses = ("materialized", "reassigned", "held")
+        for index in range(settled):
+            receipts[f"settled-{index:04d}"] = {
+                "receipt_id": f"settled-{index:04d}",
+                "status": statuses[index % 3],
+                "detected_at": f"2026-10-01T{index // 3600:02d}:{index // 60 % 60:02d}:{index % 60:02d}Z",
+            }
+        return state
+
+    def test_runtime_receipts_keep_references_and_newest_within_limit(self) -> None:
+        limit = supervisor.MAX_WORKER_RECOVERY_RECEIPTS
+        state = self._runtime_with_receipts(limit * 3)
+        receipts = state[supervisor.WORKER_RECOVERY_RECEIPTS_KEY]
+        old = {"status": "materialized", "detected_at": "2026-09-01T00:00:00Z"}
+        referenced = ("by-task", "by-record", "by-intent", "by-worker", "by-lost", "by-lease")
+        receipts.update({name: dict(old) for name in referenced})
+        receipts["unsettled"] = {**old, "status": "pending"}
+        receipts["unknown"] = {**old, "status": "new-status"}
+        state["queue"]["events"] = {
+            "one": {"status": "completed", "recovery_receipt_id": "by-record"},
+            "two": {"status": "pending", "intent": {"recovery_receipt_id": "by-intent"}},
+        }
+        state["workers"] = {
+            "one": {"recovery_receipt_id": "by-worker"},
+            "two": {"lost_lease_receipt_id": "by-lost"},
+        }
+        state["worker_worktrees"] = {"leases": {"T": {"recovery_receipt_id": "by-lease"}}}
+        status = {
+            "tasks": [{"id": "T", supervisor.WORKER_RECOVERY_TASK_KEY: {"receipt_id": "by-task"}}]
+        }
+
+        removed = supervisor.prune_runtime_worker_recovery_receipts(state, status)
+
+        self.assertEqual(removed, limit * 2 + 8)
+        self.assertEqual(len(receipts), limit)
+        self.assertLessEqual({*referenced, "unsettled", "unknown"}, set(receipts))
+        kept = sorted(name for name in receipts if name.startswith("settled-"))
+        self.assertEqual(kept[0], f"settled-{limit * 2 + 8:04d}")
+        self.assertEqual(kept[-1], f"settled-{limit * 3 - 1:04d}")
+        self.assertEqual(supervisor.prune_runtime_worker_recovery_receipts(state, status), 0)
+
+    def test_runtime_receipt_limit_commits_once_and_is_not_undone_by_reconcile(self) -> None:
+        limit = supervisor.MAX_WORKER_RECOVERY_RECEIPTS
+        state = self._runtime_with_receipts(limit + 5)
+        state["version"] = 2
+        # The oldest receipt is still the current one of a live task.
+        current = state[supervisor.WORKER_RECOVERY_RECEIPTS_KEY]["settled-0000"]
+        current["task_id"] = self.task["id"]
+        self.task[supervisor.WORKER_RECOVERY_TASK_KEY] = {
+            "receipt_id": "settled-0000",
+            "status": current["status"],
+        }
+        self.status[supervisor.WORKER_RECOVERY_RECEIPTS_KEY] = {"settled-0000": dict(current)}
+        supervisor.write_status(self.config, self.status, source="test-receipt-limit")
+        supervisor.save_runtime_state(self.config, state)
+
+        snapshot = supervisor.load_runtime_state_snapshot(self.config)
+        self.assertTrue(supervisor.prune_runtime_recovery_receipts(self.config, snapshot))
+
+        pruned = supervisor.load_runtime_state(self.config)
+        receipts = pruned[supervisor.WORKER_RECOVERY_RECEIPTS_KEY]
+        self.assertEqual(len(receipts), limit)
+        self.assertIn("settled-0000", receipts)
+        self.assertNotIn("settled-0001", receipts)
+        self.assertEqual(pruned["supervisor"].get("runtime_phase_reservations"), {})
+        supervisor.reconcile_pending_worker_recoveries(self.config, pruned)
+        self.assertEqual(len(pruned[supervisor.WORKER_RECOVERY_RECEIPTS_KEY]), limit)
+        with mock.patch.object(supervisor, "_run_reserved_runtime_phase") as phase:
+            self.assertFalse(supervisor.prune_runtime_recovery_receipts(self.config, pruned))
+        phase.assert_not_called()
+
+    def test_runtime_receipt_limit_runs_outside_rejectable_maintenance(self) -> None:
+        source = inspect.getsource(supervisor.run_once)
+        self.assertLess(
+            source.index('"process_queue_after_health_refresh_reserved"'),
+            source.index('"prune_runtime_recovery_receipts"'),
+        )
+        self.assertNotIn(
+            "prune_runtime", inspect.getsource(supervisor.apply_post_dispatch_maintenance)
+        )
+
     def test_same_task_can_record_a_second_lost_generation_with_lineage(self) -> None:
         self.config["worker_reassignment"]["owner_fallbacks"]["Codex2"] = ["Codex"]
         state = self._state()
