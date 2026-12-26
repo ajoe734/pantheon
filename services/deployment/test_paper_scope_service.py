@@ -65,7 +65,6 @@ def test_dev_tenant_reaches_real_outbox_claim_and_runtime_plan_read(client, monk
     test_client, governance_dir = client
     monkeypatch.setenv("PANTHEON_ENV", "dev")
     monkeypatch.setenv("PANTHEON_DEPLOYMENT_OUTBOX_LEASE_REQUIRED", "true")
-    monkeypatch.setenv("PANTHEON_DEPLOYMENT_SERVICE_TOKEN", "isolated-consumer:deployment_consumer,service")
     # These are isolated owner fixtures, never hosted approvals or credentials.
     approval_path = governance_dir / "approval_decisions.json"
     approval = approval_snapshot(
@@ -88,6 +87,11 @@ def test_dev_tenant_reaches_real_outbox_claim_and_runtime_plan_read(client, monk
     event_id = dispatched.json()["deployment_saga"]["outbox_event"]["event"]["event_id"]
     claim_body = {"consumer_name": "isolated-consumer", "lease_seconds": 60, "limit": 1}
 
+    # Only the worker and plan reader exercise strict auth after fixture setup.
+    monkeypatch.setenv("PANTHEON_DEPLOYMENT_AUTH_MODE", "strict")
+    monkeypatch.setenv("PANTHEON_DEPLOYMENT_JWT_SECRET", "isolated-paper-scope-fixture")
+    monkeypatch.setenv("PANTHEON_DEPLOYMENT_JWT_ISSUER", "isolated-issuer")
+    monkeypatch.setenv("PANTHEON_DEPLOYMENT_JWT_AUDIENCE", "isolated-deployment")
     monkeypatch.setenv("PANTHEON_DEPLOYMENT_TENANT_ID", "default")
     invisible = test_client.post("/api/deployment/outbox/claim", json=claim_body, headers=_deployment_headers())
     assert invisible.status_code == 200 and invisible.json() == []

@@ -1107,3 +1107,63 @@ def test_committed_identity_accepts_recorded_no_trade_row(monkeypatch):
     assert identity is not None
     assert identity["event_id"] == event["event_id"]
     assert identity["event_type"] == "paper_order_simulated"
+
+
+def test_stimulus_and_smoke_runtime_requests_use_fresh_strict_jwts():
+    import os
+    from unittest.mock import patch
+    from scripts.smoke_honest_stack import _runtime_headers
+    from services.runtime_auth_inbound import AuthError, validate_request_auth
+
+    env = {
+        "PANTHEON_RUNTIME_AUTH_MODE": "strict",
+        "PANTHEON_RUNTIME_JWT_SECRET": "runtime-fixture",
+        "PANTHEON_RUNTIME_JWT_ISSUER": "fixture",
+        "PANTHEON_RUNTIME_JWT_AUDIENCE": "runtime",
+        "PANTHEON_RUNTIME_MANAGER_TOKEN": "legacy:admin",
+        "PANTHEON_DEPLOYMENT_JWT_AUDIENCE": "deployment",
+        "PANTHEON_TENANT_ID": "tenant-a",
+    }
+    captured = []
+
+    def get(url, *, headers, timeout):
+        assert url.endswith("/api/runtime-fleet/desired-state?stage=paper")
+        assert headers["X-Tenant-Id"] == "tenant-a"
+        captured.append(headers["Authorization"])
+        return {"bindings": []}
+
+    def verify(header, **overrides):
+        return validate_request_auth(
+            authorization=header, required_roles=["operator"], env={**env, **overrides},
+        )
+
+    with patch.dict(os.environ, env, clear=True):
+        for now in (1000, 1119):
+            with patch("time.time", return_value=now):
+                stimulus.fetch_active_paper_bindings("http://runtime.test", None, http_get_json=get)
+                captured.append(_runtime_headers()["Authorization"])
+                for header, actor in zip(captured[-2:], ("hosted-lifecycle-stimulus", "smoke-operator")):
+                    ctx = verify(header)
+                    assert ctx.actor_id == actor and ctx.roles == {"operator"}
+                    assert ctx.claims["tenant_id"] == "tenant-a"
+                    assert ctx.claims["iat"] == now and ctx.claims["exp"] == now + 120
+        with patch("time.time", return_value=1120):
+            for header in captured[:2]:
+                with pytest.raises(AuthError, match="expired"):
+                    verify(header)
+            for header in captured[2:]:
+                verify(header)
+                for key in ("ISSUER", "AUDIENCE", "SECRET"):
+                    with pytest.raises(AuthError) as failure:
+                        verify(header, **{f"PANTHEON_RUNTIME_JWT_{key}": "wrong"})
+                    assert failure.value.status_code == 401
+            with pytest.raises(AuthError) as unsigned:
+                verify("Bearer legacy:operator")
+            assert unsigned.value.status_code == 401
+        del os.environ["PANTHEON_RUNTIME_JWT_SECRET"]
+        with pytest.raises(ValueError, match="JWT signing"):
+            _runtime_headers()
+        with pytest.raises(stimulus.StimulusError) as missing:
+            stimulus.fetch_active_paper_bindings("http://runtime.test", None, http_get_json=get)
+        assert "legacy" not in str(missing.value)
+        assert len(captured) == 4

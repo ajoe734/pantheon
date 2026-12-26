@@ -34,7 +34,7 @@ def _fetch(findings, *, fail=None, agent_fail=False, posts=None, statuses=None):
 def _run(tmp_path, fetch, now=lambda: 1000.0):
     return ma.run_once(
         sources=SOURCES, incidents_url="http://inc", adapter_url="http://ad", adapter_token="t",
-        limiter=ma.RateLimiter(tmp_path / "s.json"), fetch=fetch, now=now,
+        limiter=ma.RateLimiter(tmp_path / "s.json"), fetch=fetch, now=now, headers={},
     )
 
 
@@ -141,7 +141,18 @@ def test_source_credentials_pass_real_route_auth_contracts(monkeypatch):
     # Telemetry validates against its own service token/tenants (compose defaults).
     monkeypatch.setenv("PANTHEON_TELEMETRY_SERVICE_TOKEN", _compose_env("PANTHEON_TELEMETRY_SERVICE_TOKEN"))
     monkeypatch.setenv("PANTHEON_TELEMETRY_SERVICE_TENANTS", _compose_env("PANTHEON_TENANT_ID"))
-    headers = ma.source_headers(_compose_env)
+    env = {
+        "PANTHEON_RUNTIME_AUTH_MODE": "strict",
+        "PANTHEON_RUNTIME_JWT_SECRET": "monitor-fixture",
+        "PANTHEON_RUNTIME_JWT_ISSUER": "monitor-tests",
+        "PANTHEON_RUNTIME_JWT_AUDIENCE": "runtime",
+        "PANTHEON_RUNTIME_MANAGER_TOKEN": "stale:admin",
+        "PANTHEON_TELEMETRY_SERVICE_TOKEN": _compose_env("PANTHEON_TELEMETRY_SERVICE_TOKEN"),
+        "PANTHEON_TENANT_ID": _compose_env("PANTHEON_TENANT_ID"),
+    }
+    for key, value in env.items():
+        monkeypatch.setenv(key, value)
+    headers = ma.source_headers(env)
     client = app.test_client()
     assert client.get("/rt").status_code == 401  # unauthenticated is really rejected
     assert client.get("/rt", headers=headers["runtime_status"]).status_code == 200
@@ -314,3 +325,70 @@ def test_run_once_reports_degraded_and_opens_no_incident_when_open_incidents_omi
     assert posts == []
 
 
+
+def test_monitor_image_can_mint_without_installed_packages(tmp_path):
+    """Exercise the Dockerfile COPY set without the checkout or site-packages."""
+    import shutil
+    import subprocess
+
+    root = Path(__file__).resolve().parents[2]
+    for line in Path(__file__).with_name("Dockerfile").read_text().splitlines():
+        if line.startswith("COPY "):
+            _, *sources, target = line.split()
+            destination = tmp_path / Path(target).relative_to("/workspace")
+            if target.endswith("/"):
+                destination.mkdir(exist_ok=True)
+            for source in sources:
+                shutil.copy(root / source, destination)
+    subprocess.run(
+        [sys.executable, "-E", "-S", "-c", """
+from monitor_agent import source_headers
+from services.runtime_auth_inbound import validate_request_auth
+env = {
+    "PANTHEON_RUNTIME_AUTH_MODE": "strict",
+    "PANTHEON_RUNTIME_JWT_SECRET": "monitor-fixture",
+    "PANTHEON_TENANT_ID": "tenant-a",
+}
+header = source_headers(env)["runtime_status"]["Authorization"]
+ctx = validate_request_auth(authorization=header, env=env, required_roles=["operator"])
+assert ctx.actor_id == "monitor-agent" and ctx.roles == {"operator"}
+assert ctx.claims["tenant_id"] == "tenant-a"
+"""],
+        cwd=tmp_path, check=True, timeout=15,
+    )
+
+
+def test_monitor_refreshes_on_each_tick_and_degrades_before_fetch_on_invalid_tenant(tmp_path):
+    import os
+    from unittest.mock import patch
+    from services.runtime_auth_inbound import validate_request_auth
+
+    fetch, posts = _fetch([])
+    seen = []
+
+    def read(url, **kwargs):
+        if url == SOURCES["runtime_status"]:
+            ctx = validate_request_auth(authorization=kwargs["headers"]["Authorization"])
+            seen.append(ctx.claims["iat"])
+        return fetch(url, **kwargs)
+
+    def tick():
+        return ma.run_once(
+            sources=SOURCES, incidents_url="http://inc", adapter_url="http://ad",
+            adapter_token="t", limiter=ma.RateLimiter(tmp_path / "state.json"), fetch=read,
+        )
+
+    with patch.dict(os.environ, {
+        "PANTHEON_RUNTIME_AUTH_MODE": "strict",
+        "PANTHEON_RUNTIME_JWT_SECRET": "monitor-tick-fixture",
+        "PANTHEON_TENANT_ID": "tenant-a",
+    }, clear=True):
+        for now in (1000, 1119, 1900):
+            with patch("time.time", return_value=now):
+                assert tick()["status"] == "ok"
+        for tenant in ("*", "a,b", ""):
+            os.environ["PANTHEON_TENANT_ID"] = tenant
+            record = tick()
+            assert record["status"] == "degraded"
+            assert "monitor-tick-fixture" not in str(record)
+        assert seen == [1000, 1119, 1900] and not posts

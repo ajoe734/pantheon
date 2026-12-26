@@ -10,7 +10,14 @@ import urllib.parse
 import urllib.request
 from datetime import datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
 from threading import Thread
+
+# Dockerfile.smoke runs this file directly from /workspace/scripts.
+if __package__ in (None, ""):
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+from services.runtime_auth import resolve_runtime_manager_auth
 
 
 GOVERNANCE_URL = os.getenv("GOVERNANCE_URL", "http://127.0.0.1:8082")
@@ -45,7 +52,22 @@ SOURCE_INGEST_EXTERNAL_FEED_HOST = os.getenv("SOURCE_INGEST_EXTERNAL_FEED_HOST",
 
 OPERATOR_TOKEN = "Bearer smoke-operator:operator"
 APPROVER_TOKEN = "Bearer smoke-approver:approver"
-RUNTIME_TOKEN = "Bearer runtime-control-internal"
+
+
+def _runtime_headers() -> dict[str, str]:
+    auth = resolve_runtime_manager_auth(env={
+        **os.environ,
+        "PANTHEON_RUNTIME_MANAGER_TOKEN": "",
+        "PANTHEON_RUNTIME_MANAGER_TOKEN_FILE": "",
+        "PANTHEON_RUNTIME_MANAGER_ACTOR_ID": "smoke-operator",
+        "PANTHEON_RUNTIME_MANAGER_ROLES": "operator",
+    })
+    if (
+        auth.source != "jwt_mint" or not auth.tenant_id
+        or auth.tenant_id == "*" or "," in auth.tenant_id
+    ):
+        raise ValueError("Runtime JWT signing configuration and tenant are required")
+    return auth.headers()
 
 
 def _source_write_headers(tenant_id: str = "tenant-dev") -> dict[str, str]:
@@ -270,7 +292,7 @@ def main() -> int:
         "POST",
         f"{RUNTIME_MANAGER_URL}/api/runtimes/deploy",
         body=deploy_body,
-        headers={"Authorization": RUNTIME_TOKEN},
+        headers=_runtime_headers(),
     )
     if status != 201 or not binding or "binding_id" not in binding:
         raise RuntimeError(f"runtime deploy failed: {status} {binding}")

@@ -25,6 +25,8 @@ from urllib.parse import quote, urlencode
 from urllib.request import Request, build_opener
 
 from services.capital.risk_policy import resolve_pool_risk_policy_binding
+from services.deployment.auth import service_auth_env
+from services.runtime_auth import resolve_runtime_manager_auth
 from services.registry.strategy_artifact import (
     StrategyArtifactValidationError,
     strategy_artifact_checksum,
@@ -130,24 +132,24 @@ def _fetch_json(
     return payload
 
 
-def _deployment_request_headers() -> dict[str, str]:
-    token = (
-        os.getenv("PANTHEON_DEPLOYMENT_SERVICE_TOKEN")
-        or os.getenv("PANTHEON_DEPLOYMENT_AUTH_TOKEN")
-        or ""
-    ).strip()
+def deployment_auth_headers(*, actor_id: str, role: str) -> dict[str, str]:
+    """Use Deployment's verifier settings, isolated from runtime-manager credentials."""
     tenant_id = os.getenv("PANTHEON_DEPLOYMENT_TENANT_ID", "").strip()
-    if bool(token) != bool(tenant_id):
-        raise DeployAuthorityUnavailableError(
-            "deployment authority token and tenant must be configured together"
-        )
-    if not token:
-        return {}
-    authorization = token if token.lower().startswith("bearer ") else f"Bearer {token}"
-    return {
-        "Authorization": authorization,
-        "X-Tenant-Id": tenant_id,
-    }
+    if not tenant_id or tenant_id == "*" or "," in tenant_id:
+        raise DeployAuthorityUnavailableError("A single PANTHEON_DEPLOYMENT_TENANT_ID is required")
+    auth = resolve_runtime_manager_auth(env={
+        **service_auth_env("DEPLOYMENT"),
+        "PANTHEON_RUNTIME_MANAGER_ACTOR_ID": actor_id,
+        "PANTHEON_RUNTIME_MANAGER_ROLES": role,
+        "PANTHEON_RUNTIME_MANAGER_TENANT_ID": tenant_id,
+    })
+    if auth.source != "jwt_mint" or auth.tenant_id != tenant_id:
+        raise DeployAuthorityUnavailableError("Deployment JWT signing configuration is required")
+    return {**auth.headers(), "X-Tenant-Id": tenant_id}
+
+
+def _deployment_request_headers() -> dict[str, str]:
+    return deployment_auth_headers(actor_id="runtime-manager", role="service")
 
 
 def _capital_request_headers(tenant_id: str | None = None) -> dict[str, str]:
@@ -655,5 +657,6 @@ def verify_deploy_authorities(
 __all__ = [
     "DeployAuthorityError",
     "DeployAuthorityUnavailableError",
+    "deployment_auth_headers",
     "verify_deploy_authorities",
 ]

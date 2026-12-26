@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import os
 import sys
+import tempfile
 import unittest
 from pathlib import Path
 from unittest.mock import patch
@@ -27,8 +28,8 @@ from paper_broker_adapter import (
     PaperBrokerAuditLog,
 )
 
-_TMP = Path("/tmp/pantheon-test-paper-broker-adapter")
-_TMP.mkdir(parents=True, exist_ok=True)
+_AUDIT_DIR = tempfile.TemporaryDirectory(prefix="paper-broker-tests-")
+_TMP = Path(_AUDIT_DIR.name)
 
 
 def _audit(name: str) -> PaperBrokerAuditLog:
@@ -421,6 +422,37 @@ class TestPaperBrokerAuditLog(unittest.TestCase):
             log.record({"event": f"e{i}"})
         entries = log.read(limit=3)
         self.assertEqual(len(entries), 3)
+
+
+def test_paper_binding_needs_runtime_signing_and_refreshes_without_restart():
+    import pytest
+    from services.runtime_auth_inbound import validate_request_auth
+
+    env = {
+        "PANTHEON_RUNTIME_AUTH_MODE": "strict",
+        "PANTHEON_RUNTIME_MANAGER_TOKEN": "legacy:admin",
+        "PANTHEON_RUNTIME_MANAGER_ROLES": "admin",
+        "PANTHEON_TENANT_ID": "tenant-paper",
+    }
+    with patch.dict(os.environ, env, clear=True), patch("httpx.Client") as client:
+        adapter = PaperBrokerAdapter(runtime_manager_url="http://runtime.test")
+        with pytest.raises(PaperBrokerAdapterError, match="JWT signing"):
+            adapter._resolve_active_binding("pool")
+        client.assert_not_called()
+        os.environ["PANTHEON_RUNTIME_JWT_SECRET"] = "paper-fixture"
+        get = client.return_value.__enter__.return_value.get
+        get.return_value.status_code = 200
+        get.return_value.json.return_value = _active_binding()
+        for now in (1000, 1119, 1240):
+            with patch("time.time", return_value=now):
+                assert adapter._resolve_active_binding("pool") == _active_binding()
+                ctx = validate_request_auth(
+                    authorization=get.call_args.kwargs["headers"]["Authorization"],
+                    required_roles=["operator"],
+                )
+                assert ctx.roles == {"operator"}
+                assert ctx.claims["tenant_id"] == "tenant-paper"
+                assert ctx.claims["iat"] == now
 
 
 if __name__ == "__main__":
