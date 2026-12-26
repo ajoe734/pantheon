@@ -1,0 +1,139 @@
+{
+  "schema_version": "pantheon.task_evidence.v1",
+  "task_id": "FINMIND-GATE-PENDING-PAGE-20261226",
+  "owner": "Antigravity2",
+  "reviewer": "Claude",
+  "review_independence": "Antigravity2 (Antigravity family) -> Claude (Claude family)",
+  "target_repo": "pantheon",
+  "base_branch": "dev",
+  "base_commit": "64ed7ad1d2c2fb4ca537b9d0133e9b969a84099e",
+  "anchor_commits": [
+    "fab348103a97c67d526641249e3fea1d591de9e7",
+    "8bacdecc9b1bc17e316d08f33fc4fcd24d4d787d",
+    "a074c1808755004b17c4e1e0d7ec156e9f1b2265"
+  ],
+  "local_offline_only": true,
+  "hosted_writes": false,
+  "new_schedulers_jobs_or_writers": false,
+  "manifest_sync_required": false,
+  "problem_register_class": "RC2",
+  "changed_files": [
+    "scripts/deploy_nonprod_vm.sh",
+    "scripts/test_dev_tw_market_refresh.py",
+    "services/source_ingestion/routers/catalog_controller.py",
+    "services/source_ingestion/tests/test_finmind_fundamentals_gate_coverage.py",
+    "docs/deployment/evidence/FINMIND-GATE-PENDING-PAGE-20261226/evidence.json"
+  ],
+  "untouched_paths": [
+    "scripts/tw_refresh_outcome_summary.py",
+    "docs/operations/storage-manifest.json",
+    ".github/workflows/dev-tw-market-refresh.yml"
+  ],
+  "root_cause": {
+    "incident_refs": [
+      "GitHub run 51394798593 job 158798506185 (2026-12-23T17:33:54Z enqueued tw-finmind-monthly-revenue, 17:34:27Z actual_readback: 1 unresolved frontier item)",
+      "GitHub runs 51416085151, 51463906693, 51472735846 (monthly revenue reported already_fresh while 12/23 queued item 9ca2b2173 remained attempts=0)"
+    ],
+    "defects": [
+      "POST /api/source-ingest/active-universe/schedule could enqueue a second FinMind gate fundamental frontier page behind an existing due/retry/running page instead of returning pending_frontier_exists.",
+      "check_taiwan_refresh_preflight in scripts/deploy_nonprod_vm.sh returned noop/already_fresh without checking frontier_backlog_by_connector, masking due pending gate pages.",
+      "Running or backoff-retry frontier items could be masked if checked after due queued items, and unfiltered /api/source-ingest/frontier scanned done/failed history.",
+      "A two-tick drain-then-reenqueue inside a single run violated the single-tick/single-page budget, and returning collecting on monthly revenue fails unmodified scripts/tw_refresh_outcome_summary.py:evaluate() because the collecting exception applies only to tw-finmind-broker-daily-report."
+    ]
+  },
+  "fix_summary": {
+    "catalog_controller": "services/source_ingestion/routers/catalog_controller.py adds _find_blocking_finmind_gate_frontier for FINMIND_GATE_FUNDAMENTAL_CONNECTOR_DATASETS: preserves exact-match idempotent dedup, skips future-dated/not-yet-due queued items, returns oldest runnable/active item (running, retry, or due queued), and emits enqueue_status='pending_frontier_exists' with pending_frontier metadata instead of stacking a second page.",
+    "preflight": "scripts/deploy_nonprod_vm.sh check_taiwan_refresh_preflight queries GET /api/source-ingest/frontier?status=queued|retry|running (excluding done/failed history), fails closed on lookup errors or contradiction (backlog>0 with no runnable/future item), checks blocked_unresolved_ids before due_pending_ids so running/backoff/invalid items are never masked, proceeds with reason='pending_frontier_page' (including session_date and source_id) for due pending pages, and leaves weekend/holiday/other connectors unchanged.",
+    "prepare": "scripts/deploy_nonprod_vm.sh prepare_bounded_source_refresh_dataset accepts pending_frontier_exists only for tw-finmind-monthly-revenue and tw-finmind-quarterly-statements with runnable queued/retry status, due available_at, and valid non-future run_date (rejects missing/invalid/future run_date). Exports BOUNDED_REFRESH_PENDING_FRONTIER_ID and (when existing_run_date < run_date) BOUNDED_REFRESH_PENDING_OLDER_SESSION=true and BOUNDED_REFRESH_PENDING_RUN_DATE.",
+    "single_tick_execution": "scripts/deploy_nonprod_vm.sh execute_bounded_source_refresh runs strictly 1 source-ingest-scheduler tick and 1 source-ingest-agora-projector run (second scheduler block removed). Forwards BOUNDED_REFRESH_PREFLIGHT_REASON, BOUNDED_REFRESH_PREFLIGHT_SESSION_DATE, and BOUNDED_REFRESH_PREFLIGHT_SOURCE_ID to readback. Only permits status in {'not_yet_published', 'completed'} (never 'collecting') when forwarding BOUNDED_REFRESH_READBACK_OUTCOME_JSON.",
+    "readback_verdict": "scripts/deploy_nonprod_vm.sh verify_bounded_source_refresh_readback validates receipt.frontier_id (when present), pending_run_date < expected_session, run_session == pending_run_date, and record_date in expected_finmind_fundamental_period_ends(dataset, pending_run_date), and checks post-run frontier_backlog_by_connector strictly (missing/bool/non-int fails closed). Same-session pending drains also fail closed unless remaining backlog == 0."
+  },
+  "outcome_summary_contract": {
+    "summary_script_modified": false,
+    "ok_connector_statuses_unchanged": ["completed", "noop", "skipped", "not_yet_published"],
+    "collecting_added_to_pass_list": false,
+    "collecting_exception_line": "scripts/tw_refresh_outcome_summary.py:842 (tw-finmind-broker-daily-report only)",
+    "case_a_verified_complete": {
+      "conditions": [
+        "preflight_reason == 'pending_frontier_page'",
+        "preflight_session_date == expected_session",
+        "preflight_source_id is non-empty",
+        "drained record_date is in both pending_period_ends and current expected_period_ends",
+        "post-run frontier_backlog_by_connector is a dict and remaining_frontier_backlog == 0"
+      ],
+      "outcome_status": "completed",
+      "outcome_reason": "older_pending_page_drained_current_period_already_fresh",
+      "evaluate_result": "passes with 0 failures (ok='yes')"
+    },
+    "case_b_unverified_or_incomplete_remains_failed": {
+      "conditions": [
+        "preflight_reason != 'pending_frontier_page' (e.g. closed_session_missing)",
+        "preflight_session_date != expected_session or missing preflight_source_id",
+        "drained record_date is from a prior statutory period not in current expected_period_ends",
+        "post-run frontier_backlog_by_connector missing/invalid or remaining_frontier_backlog != 0",
+        "readback as_of_date != pending_run_date"
+      ],
+      "outcome_status": "failed",
+      "diagnostic_fields_preserved": [
+        "pending_page_drained",
+        "current_period_already_fresh",
+        "remaining_frontier_backlog",
+        "drained_frontier_id",
+        "drained_run_date",
+        "expected_session",
+        "preflight_reason",
+        "preflight_session_date",
+        "preflight_source_id"
+      ],
+      "evaluate_result": "fails closed (ok='no', connector named in failures)"
+    }
+  },
+  "runtime_budget": {
+    "cadence": "Existing .github/workflows/dev-tw-market-refresh.yml afternoon crons ('30 10 * * 1-5', '30 12 * * 1-5') and manual workflow_dispatch (REFRESH_SLOT not in morning crons or broker_window). Strictly 1 scheduler tick / 1 page per run.",
+    "count_at_hosted_scale": "Reuses existing crawl_frontier_item queue, SourceWatermark JSONL cursor (2 connector entries), ingest receipts, and normalized/raw FinMind dataset writers. No new scheduler, toggle, queue, writer, or provider.",
+    "size_and_caps": "Unchanged FINMIND_FUNDAMENTALS_MAX_RECORDS=500 fail-closed cap and existing rotation page sizes (tw_monthly_revenue: backfill=8, maintenance=24; tw_financial_statement: backfill=20, maintenance=30). deploy_nonprod_vm.sh transport size=497013 / 524288 B (left=27275 B).",
+    "growth_per_day": "0 extra writers; reduces frontier churn by preventing duplicate page stacking behind pending items.",
+    "cleanup": "Existing JsonlIngestScheduleStore compaction (scripts/migrate_ingest_receipts.py) and raw 2555-day retention metadata unchanged.",
+    "manifest_sync_required": false
+  },
+  "verification": {
+    "status": "passed",
+    "runs": [
+      {"command": "bash -n scripts/deploy_nonprod_vm.sh && python3 -m py_compile services/source_ingestion/routers/catalog_controller.py scripts/test_dev_tw_market_refresh.py services/source_ingestion/tests/test_finmind_fundamentals_gate_coverage.py", "exit_code": 0, "summary": "ok (post-compaction)"},
+      {"command": "PYTHONPATH=. pytest -q -s scripts/test_deploy_script_size_bounds.py", "exit_code": 0, "summary": "6 passed in 5.82s (post-compaction; transport=497013/524288 left=27275, restore memory_llm_bridge_env left=23311)"},
+      {"command": "PYTHONPATH=. pytest -q services/source_ingestion/tests/test_finmind_fundamentals_gate_coverage.py services/source_ingestion/tests/test_active_universe.py", "exit_code": 0, "summary": "59 passed, 3 warnings in 384.06s"},
+      {"command": "PYTHONPATH=. pytest -q scripts/test_dev_tw_market_refresh_workflow.py", "exit_code": 0, "summary": "108 passed in 441.97s"},
+      {"command": "python3 scripts/check_test_wall_clock.py check && python3 scripts/ci_test_inventory.py check", "exit_code": 0, "summary": "test wall-clock check: ok; test inventory ok"},
+      {"command": "PYTHONPATH=. pytest -q scripts/test_dev_tw_market_refresh.py -k \"finmind_gate or finmind_prepare or drains_pending_page\"", "exit_code": 0, "summary": "29 passed, 268 deselected in 250.58s (post-compaction Batch B; pre-compaction 29 passed in 331.95s)"},
+      {"command": "PYTHONPATH=. pytest -q scripts/test_deploy_nonprod_vm.py -k \"finmind_fundamentals or finmind_preflight or finmind_readback or finmind_prepare\"", "exit_code": 0, "summary": "21 passed, 344 deselected in 158.75s (post-compaction Batch C)"}
+    ]
+  },
+  "coordinator_hosted_verification": {
+    "delivery_state": "open_pr_pending_independent_review_then_coordinator_hosted_readback",
+    "when": "After deploy to hosted dev on a normal trading day (post-18:00 Taipei)",
+    "probes": [
+      "GET /api/source-ingest/frontier?status=queued|retry|running (verify 12/23 item 9ca2b2173 drains without stacking a duplicate page)",
+      "GET /api/source-ingest/controller/readback (verify frontier_backlog_by_connector['tw-finmind-monthly-revenue'] converges to 0)",
+      "GET /api/source-ingest/watermarks/tw-finmind-monthly-revenue (verify structured v1 cursor advances after drained page)",
+      "Check dev-tw-market-refresh.yml outcome JSON and summary table (verify Case A passes only when current period verified fresh and backlog == 0; Case B remains failed)",
+      "Run read-only scripts/probe_gate_market_fundamentals.py to measure actual hosted coverage and Research 44-card / 55-symbol readiness"
+    ]
+  },
+  "residual_findings": [
+    {
+      "category": "hosted_data_completeness_unverified",
+      "location": "scripts/probe_gate_market_fundamentals.py",
+      "disposition": "This task is local/offline only; actual hosted draining of 9ca2b2173, monthly-revenue cursor advancement, and Research 44-card / 55-symbol coverage remain for coordinator readback on a normal trading day after deploy."
+    },
+    {
+      "category": "pre_existing_storage_manifest_sync_obligation",
+      "location": "docs/operations/storage-manifest.json",
+      "disposition": "No new writer added here (manifest_sync_required=false). Pre-existing manifest_sync_required=true from FINMIND-FUNDAMENTALS-GATE-COVERAGE-20261222 remains tracked for serialized manifest sync."
+    },
+    {
+      "category": "multi_page_backlog_convergence",
+      "location": "scripts/deploy_nonprod_vm.sh",
+      "disposition": "Strictly 1 tick / 1 page per run means if remaining_frontier_backlog > 0 after draining one older page (or if a prior statutory period page drains), the run remains failed (Case B) and requires subsequent trading-day runs to converge without relaxing caps."
+    }
+  ]
+}
