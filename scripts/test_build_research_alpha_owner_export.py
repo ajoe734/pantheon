@@ -497,7 +497,7 @@ def test_collect_reads_fails_closed(raw, fault):
 # ``psycopg.connect`` is the only seam: the ledger store, the Persona HTTP owner port, the directory
 # snapshot and the CLI itself all run for real, in the isolated interpreter the hosted command uses.
 _CLI_WITH_LEDGER = """
-import runpy, sys
+import os, runpy, sys
 script = sys.argv.pop(1)
 import psycopg
 def row(pid, tenant):
@@ -513,6 +513,8 @@ def connect(dsn):
     db = _SQLDouble([row("ledger-only", "tenant-a"), row("ledger-foreign", "other")])
     conn = db.connect(dsn)
     cursor = conn.cursor()
+    if os.environ.get("TEST_MISSING_REVISION"):
+        cursor.fetchone = lambda: None
     execute = cursor.execute
     def read_only(sql, params=()):
         if sql == "SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY":
@@ -535,7 +537,7 @@ runpy.run_path(script, run_name="__main__")
 
 @pytest.fixture
 def owners(raw):
-    """Loopback Research and Persona owners. ``faults`` maps a path to a status or a replacement body."""
+    """Loopback Research and Persona owners with injectable statuses and count headers."""
     fetch, seen = _scoped_fetch(raw)
     faults, tenants = {}, []
 
@@ -551,6 +553,10 @@ def owners(raw):
                 status, headers, body = fetch("https://research.internal" + path,
                                               self.headers["Authorization"].removeprefix("Bearer "),
                                               self.headers["X-Tenant-Id"])
+                if "wrong_total" in faults:
+                    headers["X-Total-Count"] = str(len(body) + 1)
+                if "wrong_tenant" in faults and path == builder.SOURCES["entries"]:
+                    body[0] = dict(body[0], tenant_id="private-other")
             status = faults.get(path, status)
             data = json.dumps(body).encode()
             self.send_response(status)
@@ -597,7 +603,7 @@ def test_collect_cli_reads_the_real_persona_directory(owners, raw, tmp_path, joi
     assert [path for path, *_ in seen] == [builder.SOURCES[n] for n in ("tasks", "runs", "entries")]
     assert {(token, tenant) for _, token, tenant in seen} == {("read-token", "tenant-a")}
     assert set(tenants) == {"tenant-a"}
-    assert "private" not in result.stdout and "read-token" not in result.stdout + result.stderr
+    assert all(value not in result.stdout + result.stderr for value in ("private", "read-token", "ledger-foreign"))
     assert not list(tmp_path.iterdir())
 
 
@@ -606,10 +612,14 @@ def test_collect_cli_reads_the_real_persona_directory(owners, raw, tmp_path, joi
     ("persona_unconfigured", "persona_directory_unavailable.PersonaWriteOwnerUnavailable"),
     ("ledger_down", "persona_directory_unavailable.HTTPException|persona_directory_unavailable.OperationalError"),
     ("ledger_in_memory", "persona_directory_not_durable"),
+    ("missing_revision", "persona_directory_unavailable.HTTPException"),
+    ("wrong_image", "image_revision"),
+    ("wrong_total", "tasks.total_header"),
+    ("wrong_tenant", "entries.tenant"),
     ("research_denied", "owner_read_http_403"),
 ])
 def test_collect_cli_names_the_failure_and_prints_no_export(owners, tmp_path, fault, reason):
-    url, faults, _, _ = owners
+    url, faults, seen, tenants = owners
     env = {}
     if fault == "persona_down":
         faults["/api/personas"] = 503
@@ -617,12 +627,21 @@ def test_collect_cli_names_the_failure_and_prints_no_export(owners, tmp_path, fa
         env["PANTHEON_PERSONA_API_URL"] = ""
     elif fault == "ledger_in_memory":
         env["PANTHEON_PERSONA_PROVISIONING_STORE_BACKEND"] = "memory"
+    elif fault == "missing_revision":
+        env["TEST_MISSING_REVISION"] = "1"
+    elif fault == "wrong_image":
+        env["GIT_SHA"] = "c" * 40
+    elif fault in ("wrong_total", "wrong_tenant"):
+        faults[fault] = True
     elif fault == "research_denied":
         faults[builder.SOURCES["runs"]] = 403
     result = _collect_cli(url, tmp_path, ledger=not fault.startswith("ledger"), **env)
     assert result.returncode == 1 and not result.stdout
     assert result.stderr.strip().splitlines()[-1] in {"invalid owner capture: " + r for r in reason.split("|")}
-    assert "Traceback" not in result.stderr and "read-token" not in result.stderr
+    assert all(value not in result.stderr for value in ("Traceback", "read-token", "private", "ledger-only"))
+    if fault == "wrong_image":
+        assert not seen and not tenants
+    assert not list(tmp_path.iterdir())
 
 
 def _hosted_legacy_parent_raw(snapshot):
