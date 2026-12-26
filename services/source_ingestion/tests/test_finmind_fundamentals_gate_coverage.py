@@ -2860,3 +2860,91 @@ def test_pending_page_future_failed_retry_and_coexisting_connectors(
     assert [f["frontier_id"] for f in mix_body["pending_frontier"]] == [retry_item.frontier_id]
     assert [e["connector_id"] for e in mix_body["enqueued"]] == [QUARTERLY]
     clear_finmind_gate_universe_cache(wait_seconds=5.0)
+
+
+def test_real_get_frontier_route_status_filter_matches_preflight_contract(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    settled_universe_fixture: dict[str, Any],
+) -> None:
+    """Verify real GET /api/source-ingest/frontier?status=... matches preflight's active-status filter."""
+    store_root = settled_universe_fixture["store_root"]
+    rt, client = _setup_runtime(tmp_path / "real_frontier_route", monkeypatch, store_root)
+    other_cid = "tw-official-twse-margin-balances"
+
+    queued_item = rt.store.enqueue_frontier(
+        connector_id=MONTHLY,
+        trace_id="q1",
+        trigger_type="active_universe_scheduled",
+        available_at="2026-12-23T01:00:00Z",
+        job_parameters={"connector_id": MONTHLY, "dataset": "tw_monthly_revenue", "run_date": "2026-12-23", "symbols": ["2330.TW"]},
+    )
+    retry_item = rt.store.enqueue_frontier(
+        connector_id=QUARTERLY,
+        trace_id="r1",
+        trigger_type="active_universe_scheduled",
+        max_attempts=3,
+        available_at="2026-12-23T01:00:00Z",
+        job_parameters={"connector_id": QUARTERLY, "dataset": "tw_financial_statement", "run_date": "2026-12-23", "symbols": ["2330.TW"]},
+    )
+    rt.store.claim_frontier(retry_item.frontier_id, now="2026-12-23T02:00:00Z")
+    rt.store.fail_frontier(retry_item.frontier_id, error="transient", backoff_seconds=300)
+
+    running_item = rt.store.enqueue_frontier(
+        connector_id=other_cid,
+        trace_id="run1",
+        trigger_type="active_universe_scheduled",
+        available_at="2026-12-23T01:00:00Z",
+        job_parameters={"connector_id": other_cid, "dataset": "tw_margin_short_balance", "run_date": "2026-12-23"},
+    )
+    rt.store.claim_frontier(running_item.frontier_id, now="2026-12-23T02:00:00Z")
+
+    done_item = rt.store.enqueue_frontier(
+        connector_id=MONTHLY,
+        trace_id="d1",
+        trigger_type="active_universe_scheduled",
+        available_at="2026-12-22T01:00:00Z",
+        job_parameters={"connector_id": MONTHLY, "dataset": "tw_monthly_revenue", "run_date": "2026-12-22", "symbols": ["2330.TW"]},
+    )
+    rt.store.claim_frontier(done_item.frontier_id, now="2026-12-22T02:00:00Z")
+    rt.store.complete_frontier(done_item.frontier_id, ingest_run_id="done-run-1")
+
+    failed_item = rt.store.enqueue_frontier(
+        connector_id=MONTHLY,
+        trace_id="f1",
+        trigger_type="active_universe_scheduled",
+        max_attempts=1,
+        available_at="2026-12-21T01:00:00Z",
+        job_parameters={"connector_id": MONTHLY, "dataset": "tw_monthly_revenue", "run_date": "2026-12-21", "symbols": ["2330.TW"]},
+    )
+    rt.store.claim_frontier(failed_item.frontier_id, now="2026-12-21T02:00:00Z")
+    rt.store.fail_frontier(failed_item.frontier_id, error="hard failure", backoff_seconds=0)
+
+    r_q = client.get("/api/source-ingest/frontier?status=queued")
+    assert r_q.status_code == 200, r_q.text
+    q_rows = r_q.json()["frontier"]
+    assert [row["frontier_id"] for row in q_rows] == [queued_item.frontier_id]
+    for required_key in ("frontier_id", "connector_id", "status", "available_at", "attempts", "last_error", "job_parameters"):
+        assert required_key in q_rows[0]
+    assert q_rows[0]["job_parameters"]["dataset"] == "tw_monthly_revenue"
+    assert q_rows[0]["job_parameters"]["run_date"] == "2026-12-23"
+
+    r_r = client.get("/api/source-ingest/frontier?status=retry")
+    assert r_r.status_code == 200, r_r.text
+    assert [row["frontier_id"] for row in r_r.json()["frontier"]] == [retry_item.frontier_id]
+
+    r_run = client.get("/api/source-ingest/frontier?status=running")
+    assert r_run.status_code == 200, r_run.text
+    assert [row["frontier_id"] for row in r_run.json()["frontier"]] == [running_item.frontier_id]
+
+    active_ids = {
+        row["frontier_id"]
+        for resp in (r_q, r_r, r_run)
+        for row in resp.json()["frontier"]
+    }
+    assert done_item.frontier_id not in active_ids
+    assert failed_item.frontier_id not in active_ids
+
+    r_bad = client.get("/api/source-ingest/frontier?status=bogus")
+    assert r_bad.status_code == 422
+    clear_finmind_gate_universe_cache(wait_seconds=5.0)

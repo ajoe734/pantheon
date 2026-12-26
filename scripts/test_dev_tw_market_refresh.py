@@ -1132,11 +1132,24 @@ def _run_preflight_script(
         assert 3 <= timeout <= 10  # Bounded per call; the preflight retries a warming-up source-ingest.
         assert request.get_method() == "GET"
         if seen_paths is not None:
-            seen_paths.append(parsed.path)
+            seen_paths.append(f"{parsed.path}?{parsed.query}" if parsed.query else parsed.path)
         if parsed.path.endswith("/snapshots/latest"):
             status, payload = (404, {}) if snapshot_json is None and http_status == 200 else (http_status, snapshot_json)
         elif parsed.path == "/api/source-ingest/frontier":
-            status, payload = frontier_http_status, frontier if frontier is not None else {"frontier": []}
+            if frontier_http_status != 200:
+                status, payload = frontier_http_status, frontier if frontier is not None else {"frontier": []}
+            else:
+                qs = urllib.parse.parse_qs(parsed.query)
+                all_items = list((frontier or {}).get("frontier") or [])
+                if "status" in qs:
+                    wanted_status = qs["status"][0]
+                    if wanted_status not in {"queued", "running", "done", "failed", "retry"}:
+                        status, payload = 422, {"detail": "invalid status"}
+                    else:
+                        status = 200
+                        payload = {"frontier": [it for it in all_items if isinstance(it, dict) and it.get("status") == wanted_status]}
+                else:
+                    status, payload = 200, {"frontier": all_items}
         else:
             assert parsed.path == "/api/source-ingest/controller/readback"
             assert urllib.parse.parse_qs(parsed.query) == {"connector_id": [connector], "dataset": [dataset]}
@@ -6217,7 +6230,8 @@ def test_finmind_gate_preflight_does_not_mask_due_pending_page_as_already_fresh(
         "last_error": None,
         "job_parameters": {"connector_id": cid, "dataset": ds, "run_date": "2026-12-23", "symbols": ["2330.TW"]},
     }
-    # Fresh + due queued page -> proceed (never masked as already_fresh).
+    # Fresh + due queued page -> proceed (never masked as already_fresh) using filtered /frontier?status=...
+    seen_due_paths: list[str] = []
     proceed = _run_preflight_script(
         False,
         now_dt,
@@ -6225,9 +6239,15 @@ def test_finmind_gate_preflight_does_not_mask_due_pending_page_as_already_fresh(
         profile=(cid, ds),
         readback=_finmind_gate_fresh_readback(cid, ds, "2026-12-23", period_end, backlog={cid: 1}),
         frontier={"frontier": [due_item]},
+        seen_paths=seen_due_paths,
     )
     assert (proceed["status"], proceed["reason"]) == ("proceed", "pending_frontier_page"), proceed
     assert proceed["pending_frontier_ids"] == ["fr-9ca2b2173"]
+    assert [p for p in seen_due_paths if p.startswith("/api/source-ingest/frontier")] == [
+        "/api/source-ingest/frontier?status=queued",
+        "/api/source-ingest/frontier?status=retry",
+        "/api/source-ingest/frontier?status=running",
+    ]
 
     # Fresh + no backlog -> noop/already_fresh without calling /frontier.
     seen_paths: list[str] = []
@@ -6240,7 +6260,7 @@ def test_finmind_gate_preflight_does_not_mask_due_pending_page_as_already_fresh(
         seen_paths=seen_paths,
     )
     assert (noop["status"], noop["reason"]) == ("noop", "already_fresh"), noop
-    assert "/api/source-ingest/frontier" not in seen_paths
+    assert not any(p.startswith("/api/source-ingest/frontier") for p in seen_paths)
 
     # Market closed (weekend & holiday) with due pending page -> skipped.
     weekend = _run_preflight_script(
@@ -6387,6 +6407,38 @@ def test_finmind_gate_preflight_handles_future_failed_retry_running_and_contradi
     )
     assert (running["status"], running["reason"]) == ("error", "unresolved_frontier_not_runnable")
 
+    # Due queued item coexisting with a running item -> running is never masked; fails closed.
+    mixed_running = _run_preflight_script(
+        False,
+        now_dt,
+        None,
+        profile=(cid, ds),
+        readback=_finmind_gate_fresh_readback(cid, ds, "2026-12-23", period_end, backlog={cid: 2}),
+        frontier={
+            "frontier": [
+                {
+                    "frontier_id": "fr-queued-due",
+                    "connector_id": cid,
+                    "status": "queued",
+                    "attempts": 0,
+                    "available_at": "2026-12-23T10:00:00Z",
+                    "last_error": None,
+                    "job_parameters": {"connector_id": cid, "dataset": ds, "run_date": "2026-12-23"},
+                },
+                {
+                    "frontier_id": "fr-running-too",
+                    "connector_id": cid,
+                    "status": "running",
+                    "attempts": 1,
+                    "available_at": "2026-12-23T10:00:00Z",
+                    "job_parameters": {"connector_id": cid, "dataset": ds, "run_date": "2026-12-23"},
+                },
+            ]
+        },
+    )
+    assert (mixed_running["status"], mixed_running["reason"]) == ("error", "unresolved_frontier_not_runnable")
+    assert mixed_running["unresolved_frontier_ids"] == ["fr-running-too"]
+
     # Frontier lookup HTTP 503 -> fails closed.
     lookup_err = _run_preflight_script(
         False,
@@ -6475,6 +6527,7 @@ def test_finmind_gate_preflight_coexisting_connector_backlog_isolated() -> None:
         ("retry", "2026-12-23", "2026-12-23T13:00:00Z", 1, None),
         ("running", "2026-12-23", "2026-12-23T10:00:00Z", 1, None),
         ("queued", "2026-12-24", "2026-12-23T10:00:00Z", 1, None),
+        ("queued", "", "2026-12-23T10:00:00Z", 1, None),
     ],
 )
 def test_finmind_prepare_handles_pending_frontier_exists_safely(
@@ -6564,16 +6617,38 @@ def test_finmind_prepare_handles_pending_frontier_exists_safely(
         assert proc.returncode != 0, f"expected failure, got stdout={proc.stdout}"
 
 
-@pytest.mark.parametrize("case", ["older_session", "same_session"])
-def test_execute_bounded_refresh_drains_older_pending_page_then_runs_current_session(
-    tmp_path: Path, case: str
+@pytest.mark.parametrize(
+    ("cid", "ds"),
+    [
+        ("tw-finmind-monthly-revenue", "tw_monthly_revenue"),
+        ("tw-finmind-quarterly-statements", "tw_financial_statement"),
+    ],
+)
+@pytest.mark.parametrize(
+    "case",
+    [
+        "older_session_already_fresh_backlog_zero",
+        "older_session_current_not_fresh",
+        "older_session_already_fresh_backlog_remaining",
+        "older_session_already_fresh_prior_period",
+        "older_session_already_fresh_backlog_missing",
+        "older_session_preflight_missing_source_id",
+        "older_session_wrong_readback_session",
+        "same_session",
+        "same_session_backlog_remaining",
+    ],
+)
+def test_execute_bounded_refresh_drains_pending_page_within_single_tick_cap(
+    tmp_path: Path, cid: str, ds: str, case: str
 ) -> None:
+    from scripts import tw_refresh_outcome_summary
     from services.source_ingestion.chip_publication_schedule import expected_finmind_fundamental_period_ends
+    from services.source_ingestion.connector_definitions import TW_CHIP_REFRESH_PROFILES
     from services.source_ingestion.connectors.finmind_taiwan import latest_published_broker_session
     from services.source_ingestion.connectors.taiwan_official import governed_taiwan_calendar_evidence
 
-    cid, ds = "tw-finmind-monthly-revenue", "tw_monthly_revenue"
-    schema_hash = "tw_monthly_revenue.v1"
+    assert "collecting" not in tw_refresh_outcome_summary.OK_CONNECTOR_STATUSES
+    schema_hash = TW_CHIP_REFRESH_PROFILES[cid]["schema_hash"]
     now_utc = datetime.now(timezone.utc)
 
     def _is_sess(day):
@@ -6581,11 +6656,43 @@ def test_execute_bounded_refresh_drains_older_pending_page_then_runs_current_ses
         return day.weekday() < 5 and not (ev and day.isoformat() in (ev.get("holidays") or {}))
 
     expected_session = latest_published_broker_session(now_utc, is_session_day=_is_sess)
-    period_end = expected_finmind_fundamental_period_ends(ds, expected_session)[0].isoformat()
-    older_session = (expected_session - timedelta(days=5)).isoformat()
-    existing_run_date = older_session if case == "older_session" else expected_session.isoformat()
-    run_id = "run-finmind-drain-final"
+    current_period_ends = tuple(d.isoformat() for d in expected_finmind_fundamental_period_ends(ds, expected_session))
+    period_end = current_period_ends[0]
+    if case == "older_session_already_fresh_prior_period":
+        probe_day = expected_session - timedelta(days=5)
+        current_set = set(current_period_ends)
+        while {d.isoformat() for d in expected_finmind_fundamental_period_ends(ds, probe_day)} & current_set:
+            probe_day -= timedelta(days=7)
+        older_day = probe_day
+    else:
+        older_day = expected_session - timedelta(days=1)
+        # Keep the drained period end overlapping current_period_ends unless testing prior period.
+        for delta in range(1, 15):
+            cand = expected_session - timedelta(days=delta)
+            if expected_finmind_fundamental_period_ends(ds, cand)[0].isoformat() in current_period_ends:
+                older_day = cand
+                break
+    older_session = older_day.isoformat()
+    older_period_end = expected_finmind_fundamental_period_ends(ds, older_day)[0].isoformat()
+    is_older = case.startswith("older_session")
+    existing_run_date = older_session if is_older else expected_session.isoformat()
+    readback_as_of = (
+        (older_day - timedelta(days=2)).isoformat()
+        if case == "older_session_wrong_readback_session"
+        else existing_run_date
+    )
+    readback_period_end = older_period_end if is_older else period_end
+    run_id = "run-finmind-drain-single"
     finished_at = (now_utc + timedelta(minutes=5)).replace(microsecond=0).isoformat().replace("+00:00", "Z")
+    preflight_obs = f"{expected_session.isoformat()}T10:00:00Z"
+
+    post_backlog_map: dict[str, int] | None
+    if case == "older_session_already_fresh_backlog_missing":
+        post_backlog_map = None
+    elif case in ("older_session_already_fresh_backlog_remaining", "same_session_backlog_remaining"):
+        post_backlog_map = {cid: 1}
+    else:
+        post_backlog_map = {cid: 0}
 
     initial_state = {
         "image_id": "sha256:" + "a" * 64,
@@ -6595,12 +6702,57 @@ def test_execute_bounded_refresh_drains_older_pending_page_then_runs_current_ses
             "PANTHEON_EXTERNAL_EGRESS_ALLOWED_HOSTS=",
             "PORT=8097",
         ],
+        "readback_connectors": [
+            {
+                "connector_id": cid,
+                "freshness": {
+                    "last_success_at": preflight_obs,
+                    "latest_receipt": {"ingest_run_id": "ingest-fresh-pre", "finished_at": preflight_obs},
+                    "source_timestamp_status": "valid",
+                    "status": "fresh",
+                },
+                "latest_source_record": {
+                    "source_id": f"finmind:{ds}:TWSE:2330:pre",
+                    "status": "normalized",
+                    "metadata": {
+                        "dataset": ds,
+                        "schema_hash": schema_hash,
+                        "venue": "TWSE",
+                        "date": period_end,
+                        "as_of_date": expected_session.isoformat(),
+                    },
+                    "provenance": {
+                        "dataset": ds,
+                        "schema_hash": schema_hash,
+                        "source_ingest_run_id": "ingest-fresh-pre",
+                    },
+                },
+            }
+        ],
+        "frontier_backlog_by_connector": {cid: 1},
+        "frontier": [
+            {
+                "frontier_id": "fr-pending-1",
+                "connector_id": cid,
+                "status": "queued",
+                "attempts": 0,
+                "available_at": f"{existing_run_date}T10:00:00Z",
+                "last_error": None,
+                "job_parameters": {
+                    "connector_id": cid,
+                    "dataset": ds,
+                    "run_date": existing_run_date,
+                    "symbols": ["2330.TW"],
+                },
+            }
+        ],
         "post_run_receipts": [
             {
                 "connector_id": cid,
+                "frontier_id": "fr-pending-1",
                 "status": "completed",
                 "typed_failure": None,
-                "source_timestamp": f"{expected_session.isoformat()}T10:00:00Z",
+                "source_timestamp": f"{readback_as_of}T10:00:00Z",
                 "source_timestamp_status": "valid",
                 "created_at": finished_at,
                 "finished_at": finished_at,
@@ -6623,8 +6775,8 @@ def test_execute_bounded_refresh_drains_older_pending_page_then_runs_current_ses
                         "dataset": ds,
                         "schema_hash": schema_hash,
                         "venue": "TWSE",
-                        "date": period_end,
-                        "as_of_date": expected_session.isoformat(),
+                        "date": readback_period_end,
+                        "as_of_date": readback_as_of,
                     },
                     "provenance": {
                         "dataset": ds,
@@ -6634,11 +6786,45 @@ def test_execute_bounded_refresh_drains_older_pending_page_then_runs_current_ses
                 },
             }
         ],
+        "post_run_frontier_backlog_by_connector": post_backlog_map,
     }
     bin_dir, state_file, events_file, output_file, _old_port = _setup_refresh_stub_docker(tmp_path, initial_state)
     sched_calls = {"n": 0}
 
     class DrainMockHandler(_MockSourceIngestHandler):
+        def do_GET(self):
+            parsed = urllib.parse.urlparse(self.path)
+            if parsed.path == "/api/source-ingest/frontier":
+                state = json.loads(state_file.read_text(encoding="utf-8"))
+                qs = urllib.parse.parse_qs(parsed.query)
+                items = list(state.get("frontier") or [])
+                if "status" in qs:
+                    wanted = qs["status"][0]
+                    items = [it for it in items if isinstance(it, dict) and it.get("status") == wanted]
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.end_headers()
+                self.wfile.write(json.dumps({"frontier": items}).encode("utf-8"))
+                return
+            if parsed.path == "/api/source-ingest/controller/readback":
+                state = json.loads(state_file.read_text(encoding="utf-8"))
+                post_run = bool(state.get("receipts"))
+                if post_run:
+                    payload = {"connectors": state.get("post_run_readback_connectors") or []}
+                    if state.get("post_run_frontier_backlog_by_connector") is not None:
+                        payload["frontier_backlog_by_connector"] = state["post_run_frontier_backlog_by_connector"]
+                else:
+                    payload = {
+                        "connectors": state.get("readback_connectors") or [],
+                        "frontier_backlog_by_connector": state.get("frontier_backlog_by_connector") or {},
+                    }
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.end_headers()
+                self.wfile.write(json.dumps(payload).encode("utf-8"))
+                return
+            super().do_GET()
+
         def do_POST(self):
             if self.path == "/api/source-ingest/active-universe/schedule":
                 content_len = int(self.headers.get("Content-Length", 0))
@@ -6647,42 +6833,24 @@ def test_execute_bounded_refresh_drains_older_pending_page_then_runs_current_ses
                 state = json.loads(state_file.read_text(encoding="utf-8"))
                 state.setdefault("active_universe_schedules", []).append(body)
                 state_file.write_text(json.dumps(state), encoding="utf-8")
-                if sched_calls["n"] == 1:
-                    payload = {
-                        "enqueue_status": "pending_frontier_exists",
-                        "enqueued": [],
-                        "pending_frontier": [
-                            {
-                                "frontier_id": "fr-pending-1",
+                payload = {
+                    "enqueue_status": "pending_frontier_exists",
+                    "enqueued": [],
+                    "pending_frontier": [
+                        {
+                            "frontier_id": "fr-pending-1",
+                            "connector_id": cid,
+                            "status": "queued",
+                            "available_at": f"{existing_run_date}T10:00:00Z",
+                            "job_parameters": {
                                 "connector_id": cid,
-                                "status": "queued",
-                                "available_at": f"{existing_run_date}T10:00:00Z",
-                                "job_parameters": {
-                                    "connector_id": cid,
-                                    "dataset": ds,
-                                    "run_date": existing_run_date,
-                                    "symbols": ["2330.TW"],
-                                },
-                            }
-                        ],
-                    }
-                else:
-                    payload = {
-                        "enqueue_status": "enqueued",
-                        "enqueued": [
-                            {
-                                "frontier_id": "fr-cur-2",
-                                "connector_id": cid,
-                                "job_parameters": {
-                                    "connector_id": cid,
-                                    "dataset": ds,
-                                    "run_date": expected_session.isoformat(),
-                                    "symbols": ["2330.TW"],
-                                },
-                            }
-                        ],
-                        "pending_frontier": [],
-                    }
+                                "dataset": ds,
+                                "run_date": existing_run_date,
+                                "symbols": ["2330.TW"],
+                            },
+                        }
+                    ],
+                }
                 self.send_response(200)
                 self.send_header("Content-Type", "application/json")
                 self.end_headers()
@@ -6690,6 +6858,35 @@ def test_execute_bounded_refresh_drains_older_pending_page_then_runs_current_ses
                 return
             super().do_POST()
 
+    if case == "older_session_current_not_fresh":
+        preflight_stub = {
+            "status": "proceed",
+            "reason": "closed_session_missing",
+            "session_date": expected_session.isoformat(),
+            "source_id": f"finmind:{ds}:TWSE:2330:pre",
+        }
+    elif case == "older_session_preflight_missing_source_id":
+        preflight_stub = {
+            "status": "proceed",
+            "reason": "pending_frontier_page",
+            "session_date": expected_session.isoformat(),
+        }
+    else:
+        preflight_stub = {
+            "status": "proceed",
+            "reason": "pending_frontier_page",
+            "session_date": expected_session.isoformat(),
+            "source_id": f"finmind:{ds}:TWSE:2330:pre",
+        }
+
+    script_path = _deploy_script_with_readback(tmp_path)
+    script_path.write_text(
+        script_path.read_text(encoding="utf-8").replace(
+            '  preflight_output=\'{"status": "proceed"}\'',
+            f"  preflight_output='{json.dumps(preflight_stub)}'",
+        ),
+        encoding="utf-8",
+    )
     server = HTTPServer(("127.0.0.1", 0), DrainMockHandler)
     server.state_file = state_file
     server.events_file = events_file
@@ -6709,7 +6906,7 @@ def test_execute_bounded_refresh_drains_older_pending_page_then_runs_current_ses
         proc = subprocess.run(
             [
                 "bash",
-                str(_deploy_script_with_readback(tmp_path)),
+                str(script_path),
                 "--refresh-only",
                 "--connector-id",
                 cid,
@@ -6728,16 +6925,68 @@ def test_execute_bounded_refresh_drains_older_pending_page_then_runs_current_ses
     finally:
         server.shutdown()
 
-    assert proc.returncode == 0, f"stdout:\n{proc.stdout}\nstderr:\n{proc.stderr}"
-    outcome = json.loads(output_file.read_text(encoding="utf-8"))
-    assert outcome["status"] == "completed", outcome
     events = [json.loads(line) for line in events_file.read_text(encoding="utf-8").splitlines() if line]
     sched_runs = [e for e in events if e.get("event") == "compose_run" and "source-ingest-scheduler" in e.get("args", [])]
     proj_runs = [e for e in events if e.get("event") == "compose_run" and "source-ingest-agora-projector" in e.get("args", [])]
+    assert sched_calls["n"] == 1
+    assert len(sched_runs) == 1
     assert len(proj_runs) == 1
-    if case == "older_session":
-        assert sched_calls["n"] == 2
-        assert len(sched_runs) == 2
+
+    outcome = json.loads(output_file.read_text(encoding="utf-8"))
+    outcomes_dir = tmp_path / "summary_outcomes"
+    outcomes_dir.mkdir(exist_ok=True)
+    for prof_cid in ("tw-finmind-monthly-revenue", "tw-finmind-quarterly-statements", "tw-finmind-valuation"):
+        target = outcomes_dir / f"{prof_cid}-refresh-outcome.json"
+        if prof_cid == cid:
+            target.write_text(json.dumps(outcome), encoding="utf-8")
+        else:
+            target.write_text(json.dumps({"connector_id": prof_cid, "status": "completed", "reason": "refreshed"}), encoding="utf-8")
+    (outcomes_dir / "steady-restore-check.json").write_text(
+        json.dumps({"status": "healthy", "reason": ""}), encoding="utf-8"
+    )
+    rows, failures = tw_refresh_outcome_summary.evaluate(
+        {
+            "finmind_fundamentals_refresh": "success" if proc.returncode == 0 else "failed",
+            "steady_check": "success",
+        },
+        outcomes_dir,
+    )
+    conn_row = next(r for r in rows if r["kind"] == "connector" and r["name"] == cid)
+
+    if case == "older_session_already_fresh_backlog_zero":
+        assert proc.returncode == 0, f"stdout:\n{proc.stdout}\nstderr:\n{proc.stderr}"
+        assert outcome["status"] == "completed", outcome
+        assert outcome["reason"] == "older_pending_page_drained_current_period_already_fresh", outcome
+        assert outcome["drained_run_date"] == older_session, outcome
+        assert outcome["expected_session"] == expected_session.isoformat(), outcome
+        assert outcome["current_period_already_fresh"] is True, outcome
+        assert outcome["pending_page_drained"] is True, outcome
+        assert outcome["remaining_frontier_backlog"] == 0, outcome
+        assert conn_row["status"] == "completed" and conn_row["ok"] == "yes", conn_row
+        assert failures == [], failures
+    elif case == "same_session":
+        assert proc.returncode == 0, f"stdout:\n{proc.stdout}\nstderr:\n{proc.stderr}"
+        assert outcome["status"] == "completed", outcome
+        assert outcome["reason"] == "refreshed", outcome
+        assert conn_row["status"] == "completed" and conn_row["ok"] == "yes", conn_row
+        assert failures == [], failures
     else:
-        assert sched_calls["n"] == 1
-        assert len(sched_runs) == 1
+        assert proc.returncode != 0, f"case={case} unexpectedly succeeded: {outcome}"
+        assert outcome["status"] == "failed", outcome
+        assert conn_row["status"] == "failed" and conn_row["ok"] == "no", conn_row
+        assert any(cid in f for f in failures), failures
+        if case == "older_session_current_not_fresh":
+            assert outcome["pending_page_drained"] is True, outcome
+            assert outcome["current_period_already_fresh"] is False, outcome
+        elif case == "older_session_already_fresh_backlog_remaining":
+            assert outcome["pending_page_drained"] is True, outcome
+            assert outcome["remaining_frontier_backlog"] == 1, outcome
+        elif case == "older_session_already_fresh_prior_period":
+            assert outcome["pending_page_drained"] is True, outcome
+            assert outcome["current_period_already_fresh"] is False, outcome
+        elif case == "older_session_already_fresh_backlog_missing":
+            assert outcome["pending_page_drained"] is True, outcome
+            assert outcome["remaining_frontier_backlog"] is None, outcome
+        elif case == "older_session_preflight_missing_source_id":
+            assert outcome["pending_page_drained"] is True, outcome
+            assert outcome["current_period_already_fresh"] is False, outcome
