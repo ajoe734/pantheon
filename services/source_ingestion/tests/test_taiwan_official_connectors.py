@@ -2609,7 +2609,16 @@ def test_recorded_chip_profiles_dispatch_existing_adapters_and_store_raw_values(
     from services.source_ingestion.persona_source_reconciler import chip_profile_provider
     from services.source_ingestion.provider_adapters import execute_provider_owned_adapter
     from services.source_ingestion.market_data_storage import MarketDataStorageWriter
+    from datetime import datetime as _dt
+    from services.source_ingestion.connectors import taiwan_official as tw
 
+    # One second before MI_MARGN publishes the 12/28 session: a second clock read could cross the boundary.
+    class PinnedClock(_dt):
+        @classmethod
+        def now(cls, tz=None):
+            return _dt.fromisoformat('2026-12-29T05:39:59+08:00').astimezone(tz)
+
+    monkeypatch.setattr(tw, 'datetime', PinnedClock)
     evidence = json.loads((Path(__file__).parents[3] / 'docs/deployment/evidence/REGIME-DATA-TW-CHIP-SCHEDULE-20261114/evidence.json').read_text())
     monkeypatch.delenv('SOURCE_INGEST_ACTIVE_PAPER_SYMBOLS', raising=False)
     monkeypatch.delenv('SOURCE_INGEST_TW_HISTORY_SYMBOLS', raising=False)
@@ -2633,12 +2642,8 @@ def test_recorded_chip_profiles_dispatch_existing_adapters_and_store_raw_values(
         if venue == 'TWSE':
             # TW-OFFICIAL-CHIP-FULL-MARKET-AND-SESSION-DATE-20261120: a date-less MI_MARGN row takes the session
             # of the shared published-session rule at fetch time (never empty, never the fetch date).
-            from datetime import datetime as _dt, timezone as _tz
-            from services.source_ingestion.chip_publication_schedule import governed_chip_session_day, resolve_chip_row_session
-            session = resolve_chip_row_session(
-                cid, '', _dt.now(_tz.utc), is_session_day=governed_chip_session_day
-            ).isoformat()
-            assert all(r.metadata['date'] == session for r in records)
+            # 12/24 is the last published session: 12/25 is a holiday, 12/26-27 a weekend.
+            assert all(r.metadata['date'] == '2026-12-24' for r in records)
         result = SimpleNamespace(records=records, run=SimpleNamespace(ingest_run_id=f'chip-{index}'))
         # Use the existing persistence contract; no fixture-generated market observations.
         manifest = writer.write_run(connector=adapter.connector(), result=result)
