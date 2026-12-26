@@ -10,13 +10,19 @@ Read-only, through the BFF with the viewer credential the acceptance stage alrea
   the first 200 packets in BFF order, including the personas' daily pool-cycle packets
   (``pool_autonomy``: orient short measures, open demands, candidate_count and scoped registration receipts; decide; act discovery
   and publication);
+* ``GET /bff/personas/{id}`` at most once per relevant short persona when the
+  cycle packets show ``search_only`` or multiple open demands, to read the
+  viewer-authenticated, tenant-scoped ``meta.surfaces.open_demands``
+  (``status == "ok"``, ``source == "research_owner"``) and
+  ``data.strategyPool.openDemands[].discovery.template_search`` evidence;
 * ``GET /bff/personas/{id}/strategy-pool/publish-history`` per short persona;
 * ``GET /api/v1/runtime-bindings`` once;
 * ``GET /api/v1/evolution-decisions/{decision_id}`` once per queued operator decision.
 
-Besides the shared reads, at most 3 reads per short persona cover publication history
-and both admission and publication decisions. Global search health is judged by the
-``discovery-pipeline`` probe and is not judged again here.
+Besides the shared reads, at most 4 reads per relevant short persona cover the
+persona detail owner read, publication history, and both admission and publication
+decisions. Global search health is judged by the ``discovery-pipeline`` probe and
+is not judged again here.
 
 Per short persona (latest pool-cycle packet has short_measures or no live member) one verdict per
 stage, in chain order: demand_open, search_attempted, registered, candidate_visible, consultation,
@@ -50,8 +56,14 @@ PACKET_WINDOW = 200
 PACKET_PAGE_SIZE = 20
 PACKETS = f"/bff/ooda/packets?page_size={PACKET_PAGE_SIZE}"
 BINDINGS = "/api/v1/runtime-bindings"
+PERSONA_DETAIL = "/bff/personas/{persona_id}"
 PUBLISH_HISTORY = "/bff/personas/{persona_id}/strategy-pool/publish-history"
 DECISION = "/api/v1/evolution-decisions/{decision_id}"
+SNAPSHOT_MAX_AGE = timedelta(hours=24)
+CLOCK_SKEW = timedelta(minutes=5)
+ID_RE = re.compile(r"[\w.-]{1,128}")
+DAY_RE = re.compile(r"\d{4}-\d{2}-\d{2}")
+TAIL_LIMIT = 2000
 
 STAGES = ("demand_open", "search_attempted", "registered", "candidate_visible",
           "consultation", "operator_decision", "admitted", "published", "running")
@@ -209,7 +221,9 @@ def _episode(cycles: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
 
 
 def judge_persona(persona_id: str, cycles: List[Dict[str, Any]], history: Any, bindings: Any,
-                  fetch_decision: Optional[Callable[[str], Any]] = None) -> Dict[str, Any]:
+                  fetch_decision: Optional[Callable[[str], Any]] = None,
+                  fetch_detail: Optional[Callable[[str], Any]] = None,
+                  now: Optional[datetime] = None) -> Dict[str, Any]:
     """Judge one short persona. ``history``/``bindings`` are parsed bodies or a ReadFailed."""
     latest = cycles[-1]
     pool = latest["pool"]
@@ -248,6 +262,31 @@ def judge_persona(persona_id: str, cycles: List[Dict[str, Any]], history: Any, b
 
     count = _orient(latest).get("candidate_count")
     registration = _registered(run, demand, searches, age)
+    has_registration_trace = _orient(latest).get("registration_trace") is not None
+    latest_open_demands = [str(d) for d in _list(_orient(latest).get("open_demands"))]
+    base_code, base_over = _base_reg_info(registration)
+    need_detail = bool(searches) and fetch_detail is not None and (
+        (base_code == "search_only" and (has_registration_trace or base_over or len(latest_open_demands) > 1))
+        or (len(latest_open_demands) > 1 and not base_code.startswith("unreadable:"))
+    )
+    if need_detail:
+        try:
+            raw_detail: Any = fetch_detail(persona_id)
+        except ReadFailed as exc:
+            raw_detail = exc
+        status, open_demands = _parse_open_demands(
+            raw_detail, tenant_id=latest.get("tenant_id"), persona_id=persona_id, latest=latest, now=now)
+        if status != "ok":
+            keep = {k: registration["values"][k] for k in ("demand_id", "attempts", "action")
+                    if k in registration["values"]}
+            registration = _stage("registered", "failed", status, f"persona-detail:{persona_id}", **keep)
+        else:
+            registration = _apply_owner_evidence(
+                registration, open_demands, latest_open_demands, demand=demand,
+                base_code=base_code, base_over=base_over,
+                base_span=registration["values"].get("weekday_cycles", age),
+                tenant_id=latest["tenant_id"], persona_id=persona_id, latest=latest, now=now,
+            )
     stages["registered"] = registration
     visible = registration["values"].get("visible_refs", [])
     if type(count) is not int or count < len(visible):
@@ -259,16 +298,28 @@ def judge_persona(persona_id: str, cycles: List[Dict[str, Any]], history: Any, b
         keys = [_head(e.get("reason")) for e in searches]
         span = _span([e["_cycle"] for e in searches], keys)
         over = _stalled(span, SAME_OUTCOME_BUDGET_CYCLES)
-        if registration["status"] == "passed":
-            reason = "registered_not_visible"
-        elif count:
-            reason = "candidate_not_linked"
+        owner_ev = _dict(registration["values"].get("owner_evidence"))
+        if not count and registration["status"] == "pending" and registration["reason"].startswith("evaluation_rejected:"):
+            eval_span = owner_ev.get("eval_outcome_span")
+            eval_span = eval_span if isinstance(eval_span, int) and not isinstance(eval_span, bool) else span
+            stages["candidate_visible"] = _stage(
+                "candidate_visible", "pending", "candidate_count_0", ref,
+                candidate_count=count, outcome=registration["reason"], weekday_cycles=eval_span,
+                budget=SAME_OUTCOME_BUDGET_CYCLES)
         else:
-            reason = "no_candidate" if over else "candidate_count_0"
-        stages["candidate_visible"] = _stage(
-            "candidate_visible", "failed" if over else "pending", "stalled:" + reason if over else reason, ref,
-            candidate_count=count, outcome=keys[-1] if keys else None, weekday_cycles=span,
-            budget=SAME_OUTCOME_BUDGET_CYCLES)
+            if registration["status"] == "passed":
+                reason = "registered_not_visible"
+                outcome = keys[-1] if keys else None
+            elif count:
+                reason = "candidate_not_linked"
+                outcome = keys[-1] if keys else None
+            else:
+                reason = "no_candidate" if over else "candidate_count_0"
+                outcome = registration["reason"] if owner_ev else (keys[-1] if keys else None)
+            stages["candidate_visible"] = _stage(
+                "candidate_visible", "failed" if over else "pending", "stalled:" + reason if over else reason, ref,
+                candidate_count=count, outcome=outcome, weekday_cycles=span,
+                budget=SAME_OUTCOME_BUDGET_CYCLES)
 
     stages["consultation"] = _consultation(episode, latest, stages["candidate_visible"])
     stages["operator_decision"] = _operator(latest, stages["consultation"], fetch_decision)
@@ -362,6 +413,513 @@ def _registered(run, demand, searches, age) -> Dict[str, Any]:
     return _stage("registered", "failed" if over else "pending",
                   "stalled:" + code if over and not code.startswith("unreadable:") else code, ref,
                   weekday_cycles=span, budget=SAME_OUTCOME_BUDGET_CYCLES, **evidence)
+
+
+def _base_reg_info(registration: Mapping[str, Any]) -> tuple[str, bool]:
+    reason = str(registration.get("reason") or "")
+    if registration.get("status") == "passed":
+        return "approved", False
+    if reason == "search_only":
+        return "search_only", False
+    if reason == "stalled:search_only":
+        return "search_only", True
+    if reason.startswith("unreadable:"):
+        return reason, False
+    return reason.removeprefix("stalled:"), registration.get("status") == "failed"
+
+
+def _parse_day(value: Any) -> Optional[date]:
+    if not isinstance(value, str) or not DAY_RE.fullmatch(value):
+        return None
+    try:
+        return date.fromisoformat(value)
+    except ValueError:
+        return None
+
+
+def _parse_open_demands(detail: Any, *, tenant_id: Any, persona_id: str, latest: Mapping[str, Any],
+                        now: Optional[datetime]) -> tuple[str, Optional[Dict[str, Dict[str, Any]]]]:
+    """Validate viewer-authenticated persona detail envelope and open_demands owner scope."""
+    if isinstance(detail, ReadFailed):
+        return f"unreadable:persona_detail:{detail}", None
+    if not isinstance(detail, dict):
+        return "unreadable:persona_detail_payload_invalid", None
+    problem = _surface_problem(detail, "open_demands")
+    if problem:
+        return f"unreadable:{problem}", None
+    meta = _dict(detail.get("meta"))
+    surface = _dict(_dict(meta.get("surfaces")).get("open_demands"))
+    if surface.get("source") != "research_owner":
+        return "unreadable:open_demands_source_unverified", None
+    snapshot_raw = surface.get("snapshot_at") or meta.get("snapshot_at")
+    if not snapshot_raw:
+        return "unreadable:open_demands_snapshot_missing", None
+    snapshot_at = _parse_time(snapshot_raw)
+    if snapshot_at is None:
+        return "unreadable:open_demands_snapshot_invalid", None
+    if now is not None:
+        if snapshot_at > now + CLOCK_SKEW:
+            return "unreadable:open_demands_snapshot_future", None
+        if (now - snapshot_at) > SNAPSHOT_MAX_AGE:
+            return "unreadable:open_demands_snapshot_stale", None
+    if snapshot_at < latest["at"] - CLOCK_SKEW:
+        return "unreadable:open_demands_snapshot_stale", None
+    data = detail.get("data")
+    if not isinstance(data, dict) or not isinstance(tenant_id, str) or not tenant_id:
+        return "unreadable:open_demands_identity_mismatch", None
+    pid_values = [data.get(k) for k in ("id", "persona_id") if data.get(k) is not None]
+    if not pid_values or any(v != persona_id for v in pid_values):
+        return "unreadable:open_demands_identity_mismatch", None
+    tid_values = [data.get(k) for k in ("tenantId", "tenant_id") if data.get(k) is not None]
+    if any(v != tenant_id for v in tid_values):
+        return "unreadable:open_demands_identity_mismatch", None
+    rows = _dict(data.get("strategyPool")).get("openDemands")
+    if not isinstance(rows, list):
+        return "unreadable:open_demands_payload_invalid", None
+    parsed: Dict[str, Dict[str, Any]] = {}
+    for row in rows:
+        if not isinstance(row, dict):
+            return "unreadable:open_demands_payload_invalid", None
+        did = row.get("demand_id")
+        if not isinstance(did, str) or not ID_RE.fullmatch(did) or did in parsed:
+            return "unreadable:open_demands_scope_mismatch", None
+        if (row.get("tenant_id") != tenant_id or row.get("persona_id") != persona_id
+                or row.get("status") != "open"):
+            return "unreadable:open_demands_scope_mismatch", None
+        if _parse_time(row.get("created_at")) is None or _parse_time(row.get("expires_at")) is None:
+            return "unreadable:open_demand_dates_invalid", None
+        parsed[did] = row
+    return "ok", parsed
+
+
+def _typed_search_reason(raw: Any, *, has_search: bool) -> str:
+    if not has_search:
+        return "no_template_search"
+    text = str(raw or "").strip()
+    if not text:
+        return "reason_not_recorded"
+    if text in ("run_time_budget_exhausted", "run_budget_exhausted", "search_completed"):
+        return text
+    for prefix in ("market_evaluation_over_memory", "market_evaluation_over_limit"):
+        if text == prefix or text.startswith(prefix + ":"):
+            return prefix
+    if text.startswith("template_search_unavailable:"):
+        rest = text.split(":", 1)[1].strip()
+        for prefix in ("market_evaluation_over_memory", "market_evaluation_over_limit",
+                       "survivorship_unattested", "survivorship_read_timeout",
+                       "survivorship_slot_busy", "template_integrity_mismatch"):
+            if rest == prefix or rest.startswith(prefix + ":"):
+                return f"template_search_unavailable:{prefix}"
+        low = rest.lower()
+        has_timeout = "timeout" in low or "timed out" in low or "http 504" in low or "http 408" in low
+        if "registry" in low and has_timeout:
+            return "template_search_unavailable:registry_timeout"
+        if "registry" in low:
+            return "template_search_unavailable:registry_unavailable"
+        if has_timeout:
+            return "template_search_unavailable:timeout"
+        return f"template_search_unavailable:{_head(rest)}"
+    return _head(text)
+
+
+def _classify_gate_rejection(attempt: Mapping[str, Any], gate: Mapping[str, Any]) -> tuple[str, bool, List[str]]:
+    """Return ``(reason_code, is_numerical_backtest_rejection, failed_checks)``."""
+    results = gate.get("results")
+    if not isinstance(results, list) or not results:
+        return "gate_results_missing", False, []
+    rbv = next((r for r in results if isinstance(r, dict) and r.get("criterion_id") == "real_backtest_validation"), None)
+    if attempt.get("status") == "rejected" and rbv is not None and rbv.get("passed") is False:
+        details = _dict(rbv.get("details"))
+        if details.get("status") == "screen_dropped" and details.get("backtest_run_id"):
+            return "real_backtest_validation:screen_dropped", True, ["screen_dropped"]
+        failed_checks = [str(c) for c in _list(details.get("failed_checks")) if isinstance(c, str) and c][:6]
+        if failed_checks and (details.get("backtest_run_id") or isinstance(details.get("checks"), dict)):
+            return "real_backtest_validation", True, failed_checks
+        if details.get("reason"):
+            return f"real_backtest_validation:{_head(details.get('reason'))}", False, []
+        if details.get("status") and details.get("status") != "failed":
+            return f"real_backtest_validation:{_head(details.get('status'))}", False, []
+        return "real_backtest_validation:unverified", False, []
+    for row in results:
+        if isinstance(row, dict) and row.get("passed") is False and row.get("criterion_id"):
+            return _head(row["criterion_id"]), False, []
+    if attempt.get("status") == "insufficient_history" or gate.get("replication_status") == "insufficient_history":
+        return "insufficient_history", False, []
+    return _head(attempt.get("status") or gate.get("summary") or "gate_rejected"), False, []
+
+
+def _top_reason(counts: Mapping[str, int]) -> str:
+    if not counts:
+        return "unspecified"
+    return sorted(counts.items(), key=lambda kv: (-kv[1], kv[0]))[0][0]
+
+
+def _summarize_demand(row: Mapping[str, Any], *, tenant_id: str, persona_id: str,
+                      latest_day: date, ref_day: date, ref_time: datetime,
+                      now: Optional[datetime], primary: bool, primary_span: int,
+                      trace_approved: bool = False) -> tuple[Optional[str], Dict[str, Any]]:
+    """Summarize verified paper gate receipts for one open demand without copying foreign fields."""
+    did = row["demand_id"]
+    created_at = _parse_time(row["created_at"])
+    expires_at = _parse_time(row["expires_at"])
+    assert created_at is not None and expires_at is not None
+    is_expired = expires_at <= ref_time
+    ts_raw = _dict(row.get("discovery")).get("template_search")
+    has_search = isinstance(ts_raw, dict)
+    ts = ts_raw if has_search else {}
+    attempts_raw = ts.get("attempts")
+    if attempts_raw is not None and not isinstance(attempts_raw, dict):
+        return "unreadable:open_demands_payload_invalid", {}
+    attempts = attempts_raw if isinstance(attempts_raw, dict) else {}
+    search_reason = _typed_search_reason(ts.get("reason"), has_search=has_search)
+    excluded_by_reason = {
+        str(k): v for k, v in _dict(ts.get("excluded_by_reason")).items()
+        if isinstance(k, str) and isinstance(v, int) and not isinstance(v, bool) and v >= 0
+    }
+
+    # Fail closed before processing any attempt if cross-scope data appears anywhere in attempts.
+    for attempt in attempts.values():
+        if not isinstance(attempt, dict):
+            continue
+        if attempt.get("tenant_id") not in (None, tenant_id) or attempt.get("persona_id") not in (None, persona_id):
+            return "unreadable:open_demands_attempt_scope_mismatch", {}
+
+    reused_total = 0
+    reused_latest = 0
+    unverified_attempts = 0
+    duplicate_attempts = 0
+    verified_fresh: List[tuple[date, datetime, str, Dict[str, Any], Dict[str, Any], bool]] = []
+
+    for aid, attempt in attempts.items():
+        if not isinstance(attempt, dict):
+            unverified_attempts += 1
+            continue
+        if "reused_from" in attempt:
+            reused_total += 1
+            rday = _parse_day(attempt.get("attempt_day"))
+            if rday == latest_day:
+                reused_latest += 1
+            continue
+        if not isinstance(aid, str) or not ID_RE.fullmatch(aid):
+            unverified_attempts += 1
+            continue
+        if (attempt.get("tenant_id") != tenant_id or attempt.get("persona_id") != persona_id
+                or attempt.get("demand_ref") != did or attempt.get("paper_only") is not True):
+            unverified_attempts += 1
+            continue
+        template_id = attempt.get("template_id")
+        family_id = attempt.get("family_id")
+        dataset_id = attempt.get("dataset_id")
+        if (not isinstance(template_id, str) or not template_id.strip()
+                or not isinstance(family_id, str) or not family_id.strip()
+                or not isinstance(dataset_id, str) or not dataset_id.strip()):
+            unverified_attempts += 1
+            continue
+        if attempt.get("compacted") is True or not isinstance(attempt.get("gate"), dict):
+            unverified_attempts += 1
+            continue
+        gate = attempt["gate"]
+        gate_run_id = gate.get("gate_run_id")
+        results = gate.get("results")
+        if (not isinstance(gate_run_id, str) or not gate_run_id.strip()
+                or gate.get("candidate_id") != aid
+                or gate.get("admission_status") != attempt.get("status")
+                or not isinstance(results, list) or not results):
+            unverified_attempts += 1
+            continue
+        gate_ts = _parse_time(gate.get("timestamp"))
+        if gate_ts is None:
+            unverified_attempts += 1
+            continue
+        if "attempt_day" in attempt and attempt["attempt_day"] is not None:
+            attempt_day = _parse_day(attempt["attempt_day"])
+            if attempt_day is None or abs((gate_ts.date() - attempt_day).days) > 1:
+                unverified_attempts += 1
+                continue
+            used_legacy_date = False
+        else:
+            attempt_day = gate_ts.date()
+            used_legacy_date = True
+        if attempt_day > ref_day or (now is not None and (attempt_day > now.date() or gate_ts > now + CLOCK_SKEW)):
+            unverified_attempts += 1
+            continue
+        if gate_ts < created_at - CLOCK_SKEW or attempt_day < created_at.date():
+            unverified_attempts += 1
+            continue
+        verified_fresh.append((attempt_day, gate_ts, aid, attempt, gate, used_legacy_date))
+
+    verified_fresh.sort(key=lambda item: (item[0], item[1], item[2]))
+    seen_templates = set()
+    seen_gate_runs = set()
+    fresh_total = 0
+    fresh_latest = 0
+    fresh_window = 0
+    legacy_undated_attempt_day = 0
+    non_numerical_total = 0
+    admitted_unregistered = 0
+    admitted_approved_missing_trace = False
+    first_admitted_day: Optional[date] = None
+    registration_error: Optional[str] = None
+    rejected_by_reason: Dict[str, int] = {}
+    qualifying_days: List[date] = []
+    non_numerical_days: List[date] = []
+    last_qualifying_evidence: Optional[Dict[str, Any]] = None
+    last_non_numerical_evidence: Optional[Dict[str, Any]] = None
+
+    for attempt_day, _gate_ts, aid, attempt, gate, used_legacy_date in verified_fresh:
+        tid = attempt["template_id"].strip()
+        gid = gate["gate_run_id"].strip()
+        if tid in seen_templates or gid in seen_gate_runs:
+            duplicate_attempts += 1
+            continue
+        seen_templates.add(tid)
+        seen_gate_runs.add(gid)
+        if attempt.get("status") == "admitted":
+            if _dict(attempt.get("registration")).get("status") == "approved":
+                if not trace_approved:
+                    admitted_approved_missing_trace = True
+            else:
+                admitted_unregistered += 1
+                if first_admitted_day is None or attempt_day < first_admitted_day:
+                    first_admitted_day = attempt_day
+                if attempt.get("registration_error"):
+                    registration_error = _head(attempt.get("registration_error"))
+            continue
+        reason_code, is_numerical, failed_checks = _classify_gate_rejection(attempt, gate)
+        if reason_code in ("real_backtest_validation:unverified", "gate_results_missing"):
+            unverified_attempts += 1
+            continue
+        rejected_by_reason[reason_code] = rejected_by_reason.get(reason_code, 0) + 1
+        compact = {
+            "attempt_id": aid,
+            "template_id": tid,
+            "family_id": attempt["family_id"].strip(),
+            "dataset_id": attempt["dataset_id"].strip(),
+            "gate_run_id": gid,
+            "day": str(attempt_day),
+            "status": str(attempt.get("status") or ""),
+            "reason": reason_code,
+            "failed_checks": failed_checks,
+        }
+        if is_numerical:
+            fresh_total += 1
+            if attempt_day == latest_day:
+                fresh_latest += 1
+            if weekday_cycles(attempt_day, ref_day) <= SAME_OUTCOME_BUDGET_CYCLES:
+                fresh_window += 1
+            if used_legacy_date:
+                legacy_undated_attempt_day += 1
+            qualifying_days.append(attempt_day)
+            last_qualifying_evidence = compact
+        else:
+            non_numerical_total += 1
+            non_numerical_days.append(attempt_day)
+            last_non_numerical_evidence = compact
+
+    first_qualifying_day = min(qualifying_days) if qualifying_days else None
+    last_qualifying_day = max(qualifying_days) if qualifying_days else None
+    eval_outcome_span = weekday_cycles(first_qualifying_day, ref_day) if first_qualifying_day else None
+    since_last_eval = weekday_cycles(last_qualifying_day, ref_day) if last_qualifying_day else None
+    demand_age = weekday_cycles(created_at.date(), ref_day)
+    span_for_demand = primary_span if primary else demand_age
+    exhausted = (search_reason == "search_completed" and not admitted_unregistered and not trace_approved
+                 and (fresh_total > 0 or non_numerical_total > 0 or reused_total > 0 or bool(excluded_by_reason)))
+
+    if trace_approved:
+        state = "registered"
+    elif admitted_approved_missing_trace:
+        state = "unreadable_readback"
+    elif is_expired:
+        state = "stalled_expired"
+    elif admitted_unregistered > 0:
+        admit_span = weekday_cycles(first_admitted_day, ref_day) if first_admitted_day else 0
+        state = "stalled_admitted_unregistered" if _stalled(admit_span, SAME_OUTCOME_BUDGET_CYCLES) else "admitted_unregistered"
+    elif exhausted:
+        state = "stalled_exhausted"
+    elif fresh_total > 0:
+        assert since_last_eval is not None and eval_outcome_span is not None
+        if _stalled(since_last_eval, SAME_OUTCOME_BUDGET_CYCLES):
+            state = "stalled_no_new_evaluations"
+        elif _stalled(eval_outcome_span, SAME_OUTCOME_BUDGET_CYCLES):
+            state = "stalled_evaluation_rejected"
+        else:
+            state = "active_evaluation"
+    elif search_reason.startswith("template_search_unavailable:"):
+        state = "stalled_search_unavailable" if _stalled(span_for_demand, SAME_OUTCOME_BUDGET_CYCLES) else "search_unavailable"
+    elif non_numerical_total > 0:
+        nn_span = max(weekday_cycles(min(non_numerical_days), ref_day), span_for_demand)
+        state = "stalled_gate_rejected" if _stalled(nn_span, SAME_OUTCOME_BUDGET_CYCLES) else "gate_rejected"
+    else:
+        state = "stalled_search_only" if _stalled(span_for_demand, SAME_OUTCOME_BUDGET_CYCLES) else "search_only"
+
+    summary = {
+        "demand_id": did,
+        "primary": primary,
+        "state": state,
+        "expired": is_expired,
+        "demand_age_weekday_cycles": demand_age,
+        "search_reason": search_reason,
+        "excluded_by_reason": excluded_by_reason,
+        "fresh_total": fresh_total,
+        "fresh_latest": fresh_latest,
+        "fresh_window": fresh_window,
+        "reused_total": reused_total,
+        "reused_latest": reused_latest,
+        "non_numerical_total": non_numerical_total,
+        "admitted_unregistered": admitted_unregistered,
+        "unverified_attempts": unverified_attempts,
+        "duplicate_attempts": duplicate_attempts,
+        "legacy_undated_attempt_day": legacy_undated_attempt_day,
+        "registration_error": registration_error,
+        "rejected_by_reason": rejected_by_reason,
+        "top_rejection_reason": _top_reason(rejected_by_reason) if rejected_by_reason else None,
+        "first_qualifying_day": str(first_qualifying_day) if first_qualifying_day else None,
+        "last_qualifying_day": str(last_qualifying_day) if last_qualifying_day else None,
+        "eval_outcome_span": eval_outcome_span,
+        "since_last_eval": since_last_eval,
+        "last_qualifying_evidence": last_qualifying_evidence,
+        "last_evidence": last_qualifying_evidence or last_non_numerical_evidence,
+        "span_weekday_cycles": span_for_demand,
+        "search_run_at": str(ts.get("run_at")) if ts.get("run_at") else None,
+    }
+    return None, summary
+
+
+def _apply_owner_evidence(registration: Dict[str, Any], open_demands: Dict[str, Dict[str, Any]],
+                          latest_open_demands: List[str], *, demand: str, base_code: str, base_over: bool,
+                          base_span: int, tenant_id: str, persona_id: str, latest: Mapping[str, Any],
+                          now: Optional[datetime]) -> Dict[str, Any]:
+    """Refine ``registered`` using scoped Research owner evidence without suppressing stalls."""
+    ref = f"persona-detail:{persona_id}"
+    latest_day = latest["day"]
+    ref_day = latest_day
+    ref_time = now if now is not None else latest["at"]
+    keep = {k: registration["values"][k] for k in ("demand_id", "attempts", "action", "visible_refs")
+            if k in registration["values"]}
+    ordered_secondary: List[str] = []
+    for sid in latest_open_demands:
+        if sid != demand and sid not in ordered_secondary:
+            ordered_secondary.append(sid)
+    for sid in sorted(open_demands):
+        if sid != demand and sid not in ordered_secondary:
+            ordered_secondary.append(sid)
+
+    all_summaries: List[Dict[str, Any]] = []
+    primary_summary: Optional[Dict[str, Any]] = None
+    missing_primary = demand not in open_demands
+    missing_secondary = False
+    sec_unreadable_reason: Optional[str] = None
+    sec_stalled: Optional[Dict[str, Any]] = None
+
+    if not missing_primary:
+        err, summary = _summarize_demand(
+            open_demands[demand], tenant_id=tenant_id, persona_id=persona_id,
+            latest_day=latest_day, ref_day=ref_day, ref_time=ref_time, now=now,
+            primary=True, primary_span=base_span, trace_approved=(base_code == "approved"),
+        )
+        if err:
+            return _stage("registered", "failed", err, ref, **keep)
+        primary_summary = summary
+        all_summaries.append(summary)
+
+    for sid in ordered_secondary:
+        if sid not in open_demands:
+            missing_secondary = True
+            all_summaries.append({
+                "demand_id": sid, "primary": False, "state": "open_demand_missing",
+                "search_reason": "open_demand_missing", "fresh_latest": 0, "fresh_total": 0,
+                "reused_latest": 0, "reused_total": 0, "rejected_by_reason": {}, "last_evidence": None,
+            })
+            continue
+        sec_trace_code, _ = _registration_result(latest, sid)
+        err, summary = _summarize_demand(
+            open_demands[sid], tenant_id=tenant_id, persona_id=persona_id,
+            latest_day=latest_day, ref_day=ref_day, ref_time=ref_time, now=now,
+            primary=False, primary_span=0, trace_approved=(sec_trace_code == "approved"),
+        )
+        if err:
+            return _stage("registered", "failed", err, ref, **keep)
+        all_summaries.append(summary)
+        if sec_trace_code.startswith("unreadable:") and sec_unreadable_reason is None:
+            sec_unreadable_reason = sec_trace_code
+        elif summary["state"] == "unreadable_readback" and sec_unreadable_reason is None:
+            sec_unreadable_reason = "unreadable:registration_readback"
+        elif summary["state"].startswith("stalled_") and sec_stalled is None:
+            sec_stalled = summary
+
+    extra = {**keep, "open_demands": all_summaries}
+    if primary_summary is not None:
+        extra["owner_evidence"] = primary_summary
+
+    cycle_stale = now is not None and (
+        latest_day > now.date() or weekday_cycles(latest_day, now.date()) > SEARCH_BUDGET_CYCLES
+    )
+    if cycle_stale:
+        return _stage("registered", "failed", "stalled:stale_cycle", ref,
+                      weekday_cycles=weekday_cycles(latest_day, now.date()) if now and latest_day <= now.date() else 0,
+                      budget=SEARCH_BUDGET_CYCLES, **extra)
+    if missing_primary:
+        return _stage("registered", "failed", "unreadable:open_demand_missing", ref, **extra)
+    assert primary_summary is not None
+
+    if base_code != "search_only":
+        # Preserve primary non-search_only verdict unless a secondary demand failed.
+        if sec_unreadable_reason:
+            return _stage("registered", "failed", sec_unreadable_reason, ref, **extra)
+        if missing_secondary:
+            return _stage("registered", "failed", "unreadable:open_demand_missing", ref, **extra)
+        if sec_stalled is not None and registration["status"] in ("pending", "passed"):
+            return _stage(
+                "registered", "failed",
+                f"stalled:secondary_demand:{sec_stalled['demand_id']}:{sec_stalled['state'].removeprefix('stalled_')}",
+                ref, **extra)
+        return _stage("registered", registration["status"], registration["reason"],
+                      registration["evidence_ref"],
+                      **{k: v for k, v in registration["values"].items() if k not in keep}, **extra)
+
+    state = primary_summary["state"]
+    top = primary_summary.get("top_rejection_reason") or "unspecified"
+    span = primary_summary["span_weekday_cycles"]
+    if state == "unreadable_readback":
+        status, reason = "failed", "unreadable:registration_readback"
+    elif state == "stalled_expired":
+        status, reason = "failed", "stalled:demand_expired"
+    elif state == "stalled_admitted_unregistered":
+        status, reason = "failed", "stalled:admitted_without_registration"
+    elif state == "admitted_unregistered":
+        status, reason = "pending", "admitted_without_registration"
+    elif state == "stalled_exhausted":
+        status, reason = "failed", "stalled:template_search_exhausted"
+    elif state == "stalled_no_new_evaluations":
+        status, reason, span = "failed", "stalled:no_new_evaluations", primary_summary["since_last_eval"]
+    elif state == "stalled_evaluation_rejected":
+        status, reason, span = "failed", f"stalled:evaluation_rejected:{top}", primary_summary["eval_outcome_span"]
+    elif state == "active_evaluation":
+        status, reason, span = "pending", f"evaluation_rejected:{top}", primary_summary["eval_outcome_span"]
+    elif state == "stalled_search_unavailable":
+        status, reason = "failed", f"stalled:{primary_summary['search_reason']}"
+    elif state == "search_unavailable":
+        status, reason = "pending", primary_summary["search_reason"]
+    elif state == "stalled_gate_rejected":
+        status, reason = "failed", f"stalled:gate_rejected:{top}"
+    elif state == "gate_rejected":
+        status, reason = "pending", f"gate_rejected:{top}"
+    elif state == "stalled_search_only":
+        status, reason = "failed", "stalled:search_only"
+    else:
+        status, reason = "pending", "search_only"
+
+    if status == "pending":
+        if sec_unreadable_reason:
+            status, reason = "failed", sec_unreadable_reason
+        elif missing_secondary:
+            status, reason = "failed", "unreadable:open_demand_missing"
+        elif sec_stalled is not None:
+            status = "failed"
+            reason = f"stalled:secondary_demand:{sec_stalled['demand_id']}:{sec_stalled['state'].removeprefix('stalled_')}"
+
+    return _stage("registered", status, reason, ref,
+                  weekday_cycles=span, budget=SAME_OUTCOME_BUDGET_CYCLES, **extra)
 
 
 def _consultation(episode, latest, candidate_stage) -> Dict[str, Any]:
@@ -571,8 +1129,35 @@ def _running(member, bindings, published) -> Dict[str, Any]:
     return _stage("running", "failed", "stalled:published_envelope_has_no_runtime_binding", ref, envelope_artifact_id=envelope)
 
 
+def _demand_progress_label(stages: Mapping[str, Mapping[str, Any]]) -> str:
+    reg = _dict(stages.get("registered"))
+    reason = str(reg.get("reason") or "")
+    if reg.get("status") == "passed":
+        return "registered"
+    if reason.startswith("evaluation_rejected:"):
+        return "active_evaluation_rejected"
+    if reason.startswith("stalled:evaluation_rejected:"):
+        return "stalled_evaluation_rejected"
+    if reason == "stalled:no_new_evaluations":
+        return "stalled_no_new_evaluations"
+    if reason == "stalled:template_search_exhausted":
+        return "stalled_exhausted"
+    if reason == "stalled:demand_expired":
+        return "stalled_expired"
+    if reason == "stalled:stale_cycle":
+        return "stalled_stale_cycle"
+    if reason in ("admitted_without_registration", "stalled:admitted_without_registration"):
+        return reason
+    if reason.startswith("unreadable:"):
+        return "unreadable"
+    if reason.startswith("stalled:"):
+        return reason.removeprefix("stalled:")
+    return reason or "unknown"
+
+
 def _finish(persona_id: str, latest: Mapping[str, Any], stages: Dict[str, Dict[str, Any]]) -> Dict[str, Any]:
     ordered = [stages.get(n) or _stage(n, "pending", "not_reached", latest["ref"]) for n in STAGES]
+    stage_map = {s["stage"]: s for s in ordered}
     failed = [s for s in ordered if s["status"] == "failed"]
     if failed:
         verdict = "failed"
@@ -585,11 +1170,18 @@ def _finish(persona_id: str, latest: Mapping[str, Any], stages: Dict[str, Dict[s
             "first_stalled_stage": first["stage"] if first and verdict == "failed" else None,
             "first_stalled_reason": first["reason"] if first and verdict == "failed" else None,
             "evidence_ref": first["evidence_ref"] if first and verdict == "failed" else latest["ref"],
-            "short_measures": _list(_orient(latest).get("short_measures"))}
+            "short_measures": _list(_orient(latest).get("short_measures")),
+            "operational_status": {
+                "demand_progress": _demand_progress_label(stage_map),
+                "registration": stage_map["registered"]["status"],
+                "candidate_visibility": stage_map["candidate_visible"]["status"],
+                "final_membership": stage_map["running"]["status"],
+            }}
 
 
 def judge(packets: Any, fetch_history: Callable[[str], Any], bindings: Any, now: datetime,
-          fetch_decision: Optional[Callable[[str], Any]] = None) -> Dict[str, Any]:
+          fetch_decision: Optional[Callable[[str], Any]] = None,
+          fetch_detail: Optional[Callable[[str], Any]] = None) -> Dict[str, Any]:
     def failed(reason: str) -> Dict[str, Any]:
         return {"owner": OWNER, "judged_at": _iso(now), "verdict": "failed", "failed_personas": ["*"],
                 "reason": reason, "personas": []}
@@ -619,7 +1211,8 @@ def judge(packets: Any, fetch_history: Callable[[str], Any], bindings: Any, now:
             history: Any = fetch_history(pid)
         except ReadFailed as exc:
             history = exc
-        judged.append(judge_persona(pid, cycles, history, bindings, fetch_decision))
+        judged.append(judge_persona(pid, cycles, history, bindings, fetch_decision,
+                                    fetch_detail=fetch_detail, now=now))
     failed_ids = [p["persona_id"] for p in judged if p["verdict"] == "failed"]
     verdict = "failed" if failed_ids else ("pending" if any(p["verdict"] == "pending" for p in judged) else "passed")
     return {"owner": OWNER, "judged_at": _iso(now), "verdict": verdict, "failed_personas": failed_ids,
@@ -695,9 +1288,11 @@ def _read_packets(fetch_page: Callable[[str, float], Any]) -> Dict[str, Any]:
 
 
 def check(fetch: Callable[[str], Any], now: Optional[datetime] = None, *,
-          fetch_page: Optional[Callable[[str, float], Any]] = None) -> Dict[str, Any]:
+          fetch_page: Optional[Callable[[str, float], Any]] = None,
+          fetch_detail: Optional[Callable[[str], Any]] = None) -> Dict[str, Any]:
     from urllib.parse import quote
     moment = now or datetime.now(timezone.utc)
+    detail_cache: Dict[str, Any] = {}
 
     def history(persona_id: str) -> Any:
         return fetch(PUBLISH_HISTORY.format(persona_id=quote(persona_id, safe="")))
@@ -705,17 +1300,43 @@ def check(fetch: Callable[[str], Any], now: Optional[datetime] = None, *,
     def decision(decision_id: str) -> Any:
         return fetch(DECISION.format(decision_id=quote(decision_id, safe="")))
 
+    def detail(persona_id: str) -> Any:
+        if persona_id not in detail_cache:
+            try:
+                if fetch_detail is not None:
+                    detail_cache[persona_id] = fetch_detail(persona_id)
+                else:
+                    detail_cache[persona_id] = fetch(PERSONA_DETAIL.format(persona_id=quote(persona_id, safe="")))
+            except ReadFailed as exc:
+                detail_cache[persona_id] = exc
+        return detail_cache[persona_id]
+
     try:
         packets = _read_packets(fetch_page or (lambda path, timeout: fetch(path)))
     except ReadFailed as exc:
-        return judge(exc, history, None, moment, decision)
+        return judge(exc, history, None, moment, decision, fetch_detail=detail)
     if _surface_problem(packets, "ooda_packets"):
-        return judge(packets, history, None, moment, decision)
+        return judge(packets, history, None, moment, decision, fetch_detail=detail)
     try:
         bindings = fetch(BINDINGS)
     except ReadFailed as exc:
         bindings = exc
-    return judge(packets, history, bindings, moment, decision)
+    return judge(packets, history, bindings, moment, decision, fetch_detail=detail)
+
+
+def _render_demand_line(persona_id: str, demand: Mapping[str, Any]) -> str:
+    rej_map = _dict(demand.get("rejected_by_reason"))
+    rej_items = sorted(rej_map.items(), key=lambda kv: (-int(kv[1]), str(kv[0])))[:2]
+    rej_text = ",".join(f"{k}:{v}" for k, v in rej_items) if rej_items else "-"
+    last = _dict(demand.get("last_evidence"))
+    last_text = f"{last.get('day')}:{last.get('template_id')}" if last.get("day") and last.get("template_id") else "-"
+    line = (
+        f"DEMAND {persona_id} {demand.get('demand_id')} state={demand.get('state')} "
+        f"fresh={demand.get('fresh_latest', 0)}/{demand.get('fresh_total', 0)} "
+        f"reused={demand.get('reused_latest', 0)}/{demand.get('reused_total', 0)} "
+        f"search={demand.get('search_reason')} rej={rej_text} last={last_text}"
+    )
+    return line[:260]
 
 
 def render(report: Dict[str, Any]) -> str:
@@ -727,10 +1348,13 @@ def render(report: Dict[str, Any]) -> str:
         if pub.get("status") not in (None, "", "unchanged"):
             lines.append(f"INFO {persona['persona_id']} publication={pub.get('status')} reason={pub.get('reason')}")
     # State Probes stores only the final 2000 characters. Group all failures
-    # after the verbose stages so one persona cannot displace the others.
+    # and compact open-demand evidence after the verbose stages so one persona
+    # cannot displace the others.
+    stalled_lines = []
+    demand_lines = []
     for persona in report.get("personas", []):
+        reg = next(s["values"] for s in persona["stages"] if s["stage"] == "registered")
         if persona["verdict"] == "failed":
-            reg = next(s["values"] for s in persona["stages"] if s["stage"] == "registered")
             attempts = reg.get("attempts", [])
             detail = ""
             if reg.get("demand_id"):
@@ -739,11 +1363,26 @@ def render(report: Dict[str, Any]) -> str:
                     detail += f" attempts={len(attempts)}"
                 elif reg.get("action"):
                     detail += f" action={reg['action']['action']} match={reg['action']['match_id']}"
-            lines.append(f"STALLED {persona['persona_id']} at {persona['first_stalled_stage']} "
-                         f"reason={persona['first_stalled_reason'][:120]} ref={persona['evidence_ref']}{detail}")
+            stalled_lines.append(f"STALLED {persona['persona_id']} at {persona['first_stalled_stage']} "
+                                 f"reason={persona['first_stalled_reason'][:120]} ref={persona['evidence_ref']}{detail}")
+        for demand in _list(reg.get("open_demands")):
+            if isinstance(demand, dict):
+                demand_lines.append(_render_demand_line(persona["persona_id"], demand))
+    footer_lines = []
     if report.get("reason"):
-        lines.append(f"FAILED {report['reason']}")
-    lines.append(f"VERDICT {report['verdict']} failed={','.join(report['failed_personas']) or '-'}")
+        footer_lines.append(f"FAILED {report['reason']}")
+    footer_lines.append(f"VERDICT {report['verdict']} failed={','.join(report['failed_personas']) or '-'}")
+    tail_budget = TAIL_LIMIT - 40
+    reserved = sum(len(line) + 1 for line in stalled_lines + footer_lines)
+    kept_demands = []
+    for line in demand_lines:
+        if reserved + len(line) + 1 > tail_budget:
+            break
+        kept_demands.append(line)
+        reserved += len(line) + 1
+    lines.extend(stalled_lines)
+    lines.extend(kept_demands)
+    lines.extend(footer_lines)
     return "\n".join(lines)
 
 

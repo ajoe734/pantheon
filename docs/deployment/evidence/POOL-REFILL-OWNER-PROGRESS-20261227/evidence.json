@@ -1,0 +1,125 @@
+{
+  "task_id": "POOL-REFILL-OWNER-PROGRESS-20261227",
+  "problem_register": "RC2 WP2.1 docs/operations/problem-register.md lines 1498/1501",
+  "continuation_of": [
+    "PROBE-PERSONA-POOL-REFILL-CHAIN-20261209",
+    "POOL-REFILL-MATCH-REGISTRATION-20261222"
+  ],
+  "probe": "acceptance/probes/persona-pool-refill",
+  "implementation": "acceptance/persona_pool_refill_day.py",
+  "tests": "acceptance/test_persona_pool_refill_day.py",
+  "scope": "Offline source verification and unit/E2E regression testing for independent review. No new routes, no production logic/gate/budget/schedule/exit-code/probe-list changes, no hosted writes, and no hosted retest.",
+  "incident": {
+    "hosted_revision": "f393f43e81",
+    "state_probes_run": "51986167710",
+    "symptom": "Probe reported identical stalled:search_only / stalled:no_candidate for all open demands because repeated discovery.reason=None and registration_trace intentionally excludes rejects.",
+    "primary_open_demands": [
+      {
+        "demand_id": "rd-c5d1213ec240f1a19c65",
+        "hosted_2026_12_25": "1 fresh gate evaluation rejected for real_backtest_validation, 0 reused, market_evaluation_over_memory, legacy row without attempt_day present"
+      },
+      {
+        "demand_id": "rd-4ce801eb63a859cb49ec",
+        "hosted_2026_12_25": "8 fresh gate evaluations rejected for real_backtest_validation, 1 reused, run_time_budget_exhausted, legacy row without attempt_day present"
+      },
+      {
+        "demand_id": "rd-274954370399a74a80d6",
+        "hosted_2026_12_25": "5 fresh gate evaluations rejected for real_backtest_validation, 9 reused, run_time_budget_exhausted"
+      }
+    ],
+    "secondary_open_demand": {
+      "demand_id": "rd-49da96dd116b34d280f6",
+      "hosted_2026_12_25": "0 attempts, template_search_unavailable registry timeout"
+    }
+  },
+  "owner_read_contract": {
+    "endpoint": "GET /bff/personas/{persona_id}",
+    "auth": "Existing viewer Bearer token forwarded from ACCEPTANCE_VIEWER_CLIENT_ID / ACCEPTANCE_VIEWER_CLIENT_SECRET; read-only GET",
+    "trigger": "At most once per relevant short persona when cycle packets show search_only (with registration_trace, past budget, or multi-demand) or multiple open demands; skipped for already-registered single-demand personas and unreadable/failed single-demand personas.",
+    "required_envelope_checks": [
+      "meta.surfaces.open_demands.status == 'ok'",
+      "meta.surfaces.open_demands.source == 'research_owner'",
+      "meta.surfaces.open_demands.snapshot_at present, parseable, within 24h of now, not future (>5m skew), and not older than latest packet timestamp (-5m skew)",
+      "Top-level data persona id matches requested persona_id; optional tenantId/tenant_id matches packet tenant_id",
+      "data.strategyPool.openDemands is a list with unique valid demand_ids, matching tenant_id/persona_id/status=='open', valid created_at/expires_at",
+      "Any attempt entry with foreign tenant_id or persona_id fails closed with unreadable:open_demands_attempt_scope_mismatch without leaking foreign identifiers",
+      "Malformed attempts field (present and non-dict) fails closed with unreadable:open_demands_payload_invalid"
+    ],
+    "qualifying_fresh_receipt_rules": [
+      "Non-reused ('reused_from' absent), valid attempt_id, matching tenant_id/persona_id/demand_ref, paper_only is True",
+      "Non-empty template_id, family_id, dataset_id; not compacted; valid gate dict with gate_run_id, candidate_id == attempt_id, admission_status == status, non-empty results list, parseable gate.timestamp",
+      "attempt_day consistent with gate.timestamp (+/-1 day); legacy rows without attempt_day fall back to gate.timestamp UTC date and are counted in legacy_undated_attempt_day",
+      "Rejects future receipts (relative to cycle day and wall clock +5m skew) and pre-demand receipts (before created_at)",
+      "Deduplicated by template_id and gate_run_id (earliest legitimate receipt wins)",
+      "Numerical real_backtest_validation rejection requires passed=False with backtest_run_id or checks dict plus non-empty failed_checks (or screen_dropped with backtest_run_id); unverified failed real_backtest_validation without evidence counts as unverified_attempts and never manufactures pending progress",
+      "Non-numerical gate rejections (e.g. schema_validity, insufficient_history) use max(min_day_span, span_for_demand) so they never reset an already-stalled demand"
+    ],
+    "budget_and_non_suppression": {
+      "SEARCH_BUDGET_CYCLES": 2,
+      "CONSULTATION_BUDGET_CYCLES": 2,
+      "SAME_OUTCOME_BUDGET_CYCLES": 3,
+      "no_reset_rule": "Active fresh numerical rejections are pending only when both since_last_eval <= 3 and eval_outcome_span (first qualifying evaluation day to cycle day) <= 3 weekday cycles; daily rejections past cycle 3 fail with stalled:evaluation_rejected:<reason>.",
+      "hard_failures_preserved": [
+        "stalled:stale_cycle",
+        "stalled:demand_expired",
+        "stalled:template_search_exhausted",
+        "stalled:no_new_evaluations",
+        "stalled:evaluation_rejected:<reason>",
+        "stalled:admitted_without_registration",
+        "unreadable:registration_readback",
+        "stalled:secondary_demand:<demand_id>:<reason>",
+        "stalled:search_only",
+        "consultation dead letters and publication failures"
+      ],
+      "visibility_rule": "Failed gate evaluations never mark registered or candidate_visible as passed; candidate_count > 0 without approved registration_trace still reports candidate_not_linked."
+    },
+    "operational_status_fields": [
+      "demand_progress",
+      "registration",
+      "candidate_visibility",
+      "final_membership"
+    ],
+    "bounded_tail_rendering": "render() emits STALLED lines, compact DEMAND lines (counts, typed search reason including memory/time/registry, top rejection reasons, last evidence; <=260 chars/line), and VERDICT line inside a 1960-char reservation so STALLED and VERDICT remain visible in the 2000-char State Probes tail."
+  },
+  "fixtures_and_scenarios": {
+    "test_hosted_dev_f393f43e81_multi_persona_mixed_legacy_and_new_diagnosis": "3 personas modeling rd-c5d1213ec240f1a19c65 (1 fresh + legacy, memory guard), rd-4ce801eb63a859cb49ec (8 fresh + 1 reused + legacy, time budget), rd-274954370399a74a80d6 (5 fresh + 9 reused, time budget, within 3-cycle window) plus secondary rd-49da96dd116b34d280f6 (0 attempts, registry timeout). Verifies stalled vs pending, operational_status separation, and all 4 demands in 2000-char tail.",
+    "test_active_evaluation_never_resets_budget_past_three_weekday_cycles": "Mon 2026-12-21 -> Thu 2026-12-24 (span=3) pending; Fri 2026-12-25 (span=4) failed even with new fresh rejection.",
+    "test_secondary_demand_failure_is_not_suppressed_by_primary_active_or_approved": "Primary active evaluation cannot hide secondary stalled registry timeout; primary approved registration cannot hide secondary expired open demand.",
+    "test_unverified_or_non_progress_attempts_never_manufacture_progress": "14 parametrized negative cases covering reused-only, duplicate template_id, duplicate gate_run_id, stale eval, future attempt_day, re-dated stale gate_ts, pre-demand receipt, unrelated demand_ref, paper_only=False, compacted attempt, missing gate_run_id, unverified real_backtest_validation missing checks, non-numerical criterion on stalled demand, and undated row missing gate timestamp.",
+    "test_detail_envelope_scope_and_freshness_fail_closed_without_leak": "12 parametrized envelope/scope/freshness failure cases verifying unreadable:* verdicts with zero foreign-identifier leakage.",
+    "test_expired_exhausted_stale_cycle_admitted_unregistered_and_dead_letter_stay_failed": "Covers expired demand with fresh rejections, search_completed exhaustion, stale OODA cycle (>2 weekdays), admitted unregistered past budget, approved missing from trace, dead-lettered consultation with active rejections, and non-zero candidate_count with failed gates.",
+    "test_detail_transport_is_bounded_readonly_and_respects_byte_limit": "Exercises probe.main()/check() with offline urlopen mock: viewer Bearer GET-only, 1 detail GET for relevant persona, 0 for already-registered single-demand persona, MAX_RESPONSE_BYTES+1 overflow -> unreadable:persona_detail:response_too_large, HTTP 503 -> unreadable:persona_detail:http_503 redacted.",
+    "test_real_persona_pool_views_port_open_demands_shape_parity": "Exercises real PersonaPoolViewsPort.read() output envelope against probe judgment.",
+    "test_render_tail_preserves_all_stalled_and_verdict_under_many_demands": "6 personas x 2 demands verifies all STALLED and VERDICT lines remain inside final 2000 characters."
+  },
+  "runtime_budget": {
+    "cadence": "Existing Dev State Probes schedule (unchanged).",
+    "requests_per_run": "Existing OODA pagination (<=10 GETs, 30s shared deadline), runtime-bindings (1 GET), publish-history (1 GET per short persona), evolution-decisions (<=1 per queued decision), plus at most 1 GET /bff/personas/{persona_id} per relevant short persona (10-18s hosted latency each, 30s timeout, 8 MiB response limit + 1 overflow byte).",
+    "persistent_writers": "None (0 new writers, 0 bytes/day growth).",
+    "manifest_sync_required": false
+  },
+  "limitations": [
+    "Live GET /bff/personas/{persona_id} returns currently open demands only; closed/expired-and-removed demands are not reconstructed by this endpoint.",
+    "Legacy attempt rows without attempt_day rely on gate.timestamp UTC date (flagged via legacy_undated_attempt_day).",
+    "GET /bff/personas/{persona_id} also reads sibling persona pool views on the BFF, accounting for the observed 10-18s latency per relevant short persona.",
+    "Served-imports sandbox only bundles stdlib + acceptance.discovery_pipeline_day + hypothesis_card.py; acceptance/persona_pool_refill_day.py adds no services.* imports.",
+    "No hosted dev credential or live hosted retest was executed in this worker; hosted acceptance runs after deploy via the existing State Probes workflow."
+  ],
+  "validation": [
+    {
+      "command": "$PANTHEON_PY -m pytest -p no:cacheprovider -q acceptance/test_persona_pool_refill_day.py scripts/test_dev_acceptance_served_imports.py",
+      "exit_code": 0,
+      "passed": 127,
+      "warnings": 89,
+      "duration": "161.43s"
+    },
+    {
+      "command": "$PANTHEON_PY -m pytest -p no:cacheprovider -q acceptance/test_discovery_pipeline_day.py scripts/test_dev_acceptance_stage.py services/control-plane/bff/tests/test_persona_pool_views.py",
+      "exit_code": 0,
+      "passed": 682,
+      "warnings": 3,
+      "duration": "544.18s"
+    }
+  ],
+  "residual_findings": []
+}

@@ -599,8 +599,9 @@ class _RefillConsultationOwner:
         return published
 
 
-def _paginated_probe_check(packets_list, history_by_persona, bindings_rows, now):
+def _paginated_probe_check(packets_list, history_by_persona, bindings_rows, now, *, demands_by_persona=None):
     """Run probe.check through the real ControlLoopsService page_size=20 pagination."""
+    from urllib.parse import unquote
     from services.control_plane.bff.control_loops.service import ControlLoopsService
 
     class _PacketStore:
@@ -625,8 +626,18 @@ def _paginated_probe_check(packets_list, history_by_persona, bindings_rows, now)
         if path == probe.BINDINGS:
             return bindings_body(bindings_rows)
         if path.startswith("/bff/personas/") and path.endswith("/strategy-pool/publish-history"):
-            pid = path.split("/")[3]
+            pid = unquote(path.split("/")[3])
             return {"data": history_by_persona.get(pid, {"published": {}})}
+        if path.startswith("/bff/personas/") and demands_by_persona is not None:
+            pid = unquote(path.split("/")[3])
+            snap = now.isoformat().replace("+00:00", "Z")
+            return {
+                "data": {"id": pid, "tenantId": _E2E_TENANT,
+                         "strategyPool": {"openDemands": demands_by_persona.get(pid, [])}},
+                "meta": {"snapshot_at": snap, "surfaces": {
+                    "open_demands": {"status": "ok", "source": "research_owner",
+                                     "reason": None, "snapshot_at": snap}}},
+            }
         raise AssertionError(f"unexpected path: {path}")
 
     return probe.check(fetch, now)
@@ -1155,13 +1166,20 @@ def test_e2e_persona_6507_search_only_stall_and_retry_idempotency(tmp_path, monk
     assert world.tickets.get_research_ticket(ticket_id)["status"] == "closed"
 
     # Days 1..5 (2026-12-15 -> 2026-12-18, span=3 <= 3): pending inside budget.
-    pending_report = _paginated_probe_check(packets[:5], {}, [], datetime(2026, 12, 18, 12, 0, tzinfo=timezone.utc))
+    open_demands = {pid: world.research_env.research.research_demand_store.list(_E2E_TENANT, pid, "open")}
+    pending_report = _paginated_probe_check(
+        packets[:5], {}, [], datetime(2026, 12, 18, 12, 0, tzinfo=timezone.utc),
+        demands_by_persona=open_demands,
+    )
     assert pending_report["verdict"] == "pending"
     assert stage(pending_report, pid, "registered")["reason"] == "search_only"
     assert stage(pending_report, pid, "candidate_visible")["reason"] == "candidate_count_0"
 
     # Days 1..6 (2026-12-15 -> 2026-12-21, span=4 > 3): stalled:search_only with demand, action and match in tail.
-    stalled_report = _paginated_probe_check(packets, {}, [], datetime(2026, 12, 21, 12, 0, tzinfo=timezone.utc))
+    stalled_report = _paginated_probe_check(
+        packets, {}, [], datetime(2026, 12, 21, 12, 0, tzinfo=timezone.utc),
+        demands_by_persona=open_demands,
+    )
     assert stalled_report["verdict"] == "failed" and stalled_report["failed_personas"] == [pid]
     assert stage(stalled_report, pid, "registered")["reason"] == "stalled:search_only"
     assert stage(stalled_report, pid, "candidate_visible")["reason"] == "stalled:no_candidate"
@@ -1217,3 +1235,520 @@ def test_e2e_unqualified_candidates_stop_at_registered_admitted_or_running(tmp_p
     assert stage(run(cycles, history, bindings_body([paused])), "p1", "running")["reason"] == "binding_present_status_paused"
     missing_report = run(cycles, history, bindings_body([]))
     assert stage(missing_report, "p1", "running")["reason"] == "stalled:published_envelope_has_no_runtime_binding"
+
+
+# ---------------------------------------------------------------------------
+# Owner evaluation progress diagnosis tests (POOL-REFILL-OWNER-PROGRESS-20261227).
+# ---------------------------------------------------------------------------
+
+HOSTED_NOW = datetime(2026, 12, 26, 12, 0, tzinfo=timezone.utc)
+
+
+def _traced_packet(pid, day, *, demands=("rd-1",), tenant="t1", count=0, publication=None):
+    pk = packet(pid, day, demands=demands, count=count,
+                discovery=[{"demand_id": d, "matched": 0, "reason": None, "actions": []} for d in demands],
+                publication=publication)
+    pk["tenant_id"] = tenant
+    pk["pool_autonomy"]["orient"]["registration_trace"] = {
+        "tenant_id": tenant, "demands": {d: [] for d in demands},
+    }
+    return pk
+
+
+def _fresh_attempt(aid, tid, did, pid="p1", *, day="2026-12-25", gate_ts=None, tenant="t1",
+                   family="template:qlib_alpha158:beta", dataset="gmd-2026-12-24-abc",
+                   gate_run_id=None, status="rejected", failed_checks=("oos_sharpe_positive_after_costs",),
+                   paper_only=True, include_attempt_day=True, backtest_run_id=None, checks=None,
+                   registration=None, registration_error=None, criterion_id="real_backtest_validation",
+                   rbv_status="failed", rbv_reason=None):
+    ts = gate_ts or f"{day}T10:15:00Z"
+    details = {"status": rbv_status}
+    if backtest_run_id is not False:
+        details["backtest_run_id"] = backtest_run_id or f"bt-{aid}"
+    if checks is not False:
+        details["checks"] = checks if checks is not None else {"oos_sharpe_positive_after_costs": False}
+    if failed_checks is not None:
+        details["failed_checks"] = list(failed_checks)
+    if rbv_reason is not None:
+        details["reason"] = rbv_reason
+    row = {
+        "template_id": tid, "family_id": family, "dataset_id": dataset,
+        "demand_ref": did, "persona_id": pid, "tenant_id": tenant, "paper_only": paper_only,
+        "status": status,
+        "gate": {
+            "gate_run_id": f"gate-{aid}" if gate_run_id is None else gate_run_id,
+            "candidate_id": aid,
+            "admission_status": status,
+            "replication_status": "failed" if status == "rejected" else status,
+            "timestamp": ts,
+            "summary": "Real backtest failed admission conditions",
+            "results": [{"criterion_id": criterion_id, "passed": status == "admitted", "details": details}],
+        },
+    }
+    if include_attempt_day:
+        row["attempt_day"] = day
+    if registration is not None:
+        row["registration"] = registration
+    if registration_error is not None:
+        row["registration_error"] = registration_error
+    return row
+
+
+def _reused_attempt(aid, tid, did, pid="p1", *, day="2026-12-25", tenant="t1", source_did="rd-src"):
+    return {
+        "template_id": tid, "family_id": "template:qlib_alpha158:beta",
+        "dataset_id": "gmd-2026-12-24-abc", "demand_ref": did,
+        "attempt_day": day, "persona_id": pid, "tenant_id": tenant,
+        "reused_from": {"demand_id": source_did, "attempt_id": "src-" + aid, "gate_run_id": "gate-src-" + aid},
+        "status": "rejected", "summary": "Real backtest failed admission conditions",
+    }
+
+
+def _demand_record(did, pid="p1", *, tenant="t1", created_at="2026-12-08T10:00:00Z",
+                   expires_at="2027-01-07T10:00:00Z", status="open",
+                   search_reason=None, attempts=None, excluded_by_reason=None, has_search=True):
+    row = {
+        "schema_version": "research_demand.v1", "demand_id": did, "tenant_id": tenant,
+        "persona_id": pid, "short_measure": "no_live_members", "status": status,
+        "created_at": created_at, "expires_at": expires_at,
+    }
+    if has_search:
+        row["discovery"] = {"template_search": {
+            "run_at": "2026-12-25T10:20:00Z",
+            "reason": search_reason,
+            "attempts": attempts if attempts is not None else {},
+            "excluded_by_reason": excluded_by_reason or {},
+        }}
+    return row
+
+
+def _detail_body(pid, demands, *, tenant="t1", snapshot_at=None, surface=None, data_overrides=None):
+    snap = snapshot_at or HOSTED_NOW.isoformat().replace("+00:00", "Z")
+    surf = surface if surface is not None else {
+        "status": "ok", "source": "research_owner", "reason": None, "snapshot_at": snap,
+    }
+    data = {"id": pid, "tenantId": tenant, "strategyPool": {"openDemands": demands}}
+    if data_overrides:
+        data.update(data_overrides)
+    return {"data": data, "meta": {"snapshot_at": snap, "surfaces": {"open_demands": surf}}}
+
+
+def _run_with_details(packets, details, *, now=HOSTED_NOW, bindings=None, history=None):
+    def detail_fn(pid):
+        val = details[pid]
+        if isinstance(val, Exception):
+            raise val
+        return val
+    return probe.judge(
+        body(packets),
+        lambda pid: history if history is not None else {"data": {"published": {}}},
+        bindings if bindings is not None else bindings_body([]),
+        now,
+        lambda did: {"decision_id": did, "status": "queued"},
+        fetch_detail=detail_fn,
+    )
+
+
+def test_hosted_dev_f393f43e81_multi_persona_mixed_legacy_and_new_diagnosis():
+    # Models State Probes 51986167710 on f393f43e81 (2026-12-25 cycle):
+    # - p-a / rd-c5d1213ec240f1a19c65: 1 fresh rejected (memory guard) + 0 reused + old legacy row without attempt_day
+    # - p-b / rd-4ce801eb63a859cb49ec: 8 fresh rejected (time budget) + 1 reused + old legacy row without attempt_day
+    # - p-c / rd-274954370399a74a80d6: 5 fresh rejected (time budget) + 9 reused (fresh started 2026-12-25, inside budget)
+    #   plus secondary demand rd-49da96dd116b34d280f6: 0 attempts + registry timeout (created 2026-12-24, inside budget)
+    d_a, d_b, d_c, d_c2 = (
+        "rd-c5d1213ec240f1a19c65", "rd-4ce801eb63a859cb49ec",
+        "rd-274954370399a74a80d6", "rd-49da96dd116b34d280f6",
+    )
+    packets = [
+        _traced_packet("p-a", d, demands=(d_a,)) for d in ("2026-12-18", "2026-12-24", "2026-12-25")
+    ] + [
+        _traced_packet("p-b", d, demands=(d_b,)) for d in ("2026-12-18", "2026-12-24", "2026-12-25")
+    ] + [
+        _traced_packet("p-c", d, demands=(d_c, d_c2) if d == "2026-12-25" else (d_c,))
+        for d in ("2026-12-18", "2026-12-24", "2026-12-25")
+    ]
+    att_a = {
+        "a-leg": _fresh_attempt("a-leg", "alpha101:#12", d_a, "p-a", day="2026-12-18", include_attempt_day=False),
+        "a-new": _fresh_attempt("a-new", "qlib_alpha158:BETA10", d_a, "p-a", day="2026-12-25"),
+    }
+    att_b = {
+        "b-leg": _fresh_attempt("b-leg", "alpha101:#1", d_b, "p-b", day="2026-12-18", include_attempt_day=False),
+        "b-r0": _reused_attempt("b-r0", "qlib_alpha158:BETA10", d_b, "p-b", day="2026-12-25", source_did=d_a),
+        **{f"b-n{i}": _fresh_attempt(f"b-n{i}", f"qlib_alpha158:B{i}", d_b, "p-b", day="2026-12-25") for i in range(8)},
+    }
+    att_c = {
+        **{f"c-n{i}": _fresh_attempt(f"c-n{i}", f"qlib_alpha158:C{i}", d_c, "p-c", day="2026-12-25") for i in range(5)},
+        **{f"c-r{i}": _reused_attempt(f"c-r{i}", f"qlib_alpha158:R{i}", d_c, "p-c", day="2026-12-25", source_did=d_b)
+           for i in range(9)},
+    }
+    details = {
+        "p-a": _detail_body("p-a", [_demand_record(
+            d_a, "p-a", search_reason="template_search_unavailable:market_evaluation_over_memory:1010708480+469762048:1610612736",
+            attempts=att_a)]),
+        "p-b": _detail_body("p-b", [_demand_record(
+            d_b, "p-b", search_reason="run_time_budget_exhausted", attempts=att_b)]),
+        "p-c": _detail_body("p-c", [
+            _demand_record(d_c, "p-c", search_reason="run_time_budget_exhausted", attempts=att_c),
+            _demand_record(d_c2, "p-c", created_at="2026-12-24T10:10:32Z",
+                           search_reason="template_search_unavailable:_RetrainFailure:registry request failed: timed out",
+                           attempts={}),
+        ]),
+    }
+    report = _run_with_details(packets, details)
+    assert report["verdict"] == "failed"
+    assert set(report["failed_personas"]) == {"p-a", "p-b"}
+
+    # p-a and p-b: old legacy primary rows push eval_outcome_span past 3 cycles -> failed evaluation_rejected (not search_only)
+    reg_a = stage(report, "p-a", "registered")
+    assert reg_a["status"] == "failed" and reg_a["reason"] == "stalled:evaluation_rejected:real_backtest_validation"
+    ev_a = reg_a["values"]["owner_evidence"]
+    assert (ev_a["fresh_latest"], ev_a["fresh_total"], ev_a["reused_latest"], ev_a["legacy_undated_attempt_day"]) == (1, 2, 0, 1)
+    assert ev_a["search_reason"] == "template_search_unavailable:market_evaluation_over_memory"
+    assert ev_a["last_evidence"]["template_id"] == "qlib_alpha158:BETA10"
+
+    reg_b = stage(report, "p-b", "registered")
+    assert reg_b["status"] == "failed" and reg_b["reason"] == "stalled:evaluation_rejected:real_backtest_validation"
+    ev_b = reg_b["values"]["owner_evidence"]
+    assert (ev_b["fresh_latest"], ev_b["fresh_total"], ev_b["reused_latest"], ev_b["legacy_undated_attempt_day"]) == (8, 9, 1, 1)
+    assert ev_b["search_reason"] == "run_time_budget_exhausted"
+
+    # p-c: active fresh evaluations inside 3-cycle window -> pending, NEVER registered/visible/running passed
+    p_c = next(p for p in report["personas"] if p["persona_id"] == "p-c")
+    assert p_c["verdict"] == "pending"
+    reg_c = stage(report, "p-c", "registered")
+    assert reg_c["status"] == "pending" and reg_c["reason"] == "evaluation_rejected:real_backtest_validation"
+    assert stage(report, "p-c", "candidate_visible")["status"] == "pending"
+    assert stage(report, "p-c", "running")["status"] == "pending"
+    assert p_c["operational_status"] == {
+        "demand_progress": "active_evaluation_rejected",
+        "registration": "pending",
+        "candidate_visibility": "pending",
+        "final_membership": "pending",
+    }
+    ev_c, ev_c2 = reg_c["values"]["open_demands"]
+    assert (ev_c["fresh_latest"], ev_c["fresh_total"], ev_c["reused_latest"], ev_c["reused_total"]) == (5, 5, 9, 9)
+    assert (ev_c2["demand_id"], ev_c2["fresh_total"], ev_c2["search_reason"]) == (
+        d_c2, 0, "template_search_unavailable:registry_timeout",
+    )
+
+    # All 4 open demands (with memory/time/registry reasons), STALLED lines, and VERDICT appear in 2000-char tail
+    tail = probe.render(report)[-2000:]
+    assert "STALLED p-a at registered reason=stalled:evaluation_rejected:real_backtest_validation" in tail
+    assert "STALLED p-b at registered reason=stalled:evaluation_rejected:real_backtest_validation" in tail
+    for did, reason in (
+        (d_a, "market_evaluation_over_memory"),
+        (d_b, "run_time_budget_exhausted"),
+        (d_c, "run_time_budget_exhausted"),
+        (d_c2, "registry_timeout"),
+    ):
+        assert did in tail and reason in tail, (did, reason, tail)
+    assert "VERDICT failed failed=p-a,p-b" in tail
+
+
+def test_active_evaluation_never_resets_budget_past_three_weekday_cycles():
+    # Fresh daily rejections Mon 12-21 -> Thu 12-24 (span=3, pending); Fri 12-25 (span=4, failed even with new rejection!)
+    days = ["2026-12-21", "2026-12-22", "2026-12-23", "2026-12-24", "2026-12-25"]
+    packets = [_traced_packet("p1", d) for d in days]
+    atts = {f"a-{i}": _fresh_attempt(f"a-{i}", f"qlib_alpha158:T{i}", "rd-1", "p1", day=d)
+            for i, d in enumerate(days)}
+    r_pending = _run_with_details(
+        packets[:4],
+        {"p1": _detail_body("p1", [_demand_record("rd-1", "p1", search_reason="run_time_budget_exhausted",
+                                                  attempts={k: v for k, v in atts.items() if v["attempt_day"] <= "2026-12-24"})],
+                            snapshot_at="2026-12-24T12:00:00Z")},
+        now=datetime(2026, 12, 24, 12, 0, tzinfo=timezone.utc),
+    )
+    assert r_pending["verdict"] == "pending"
+    assert stage(r_pending, "p1", "registered")["reason"] == "evaluation_rejected:real_backtest_validation"
+
+    r_failed = _run_with_details(
+        packets,
+        {"p1": _detail_body("p1", [_demand_record("rd-1", "p1", search_reason="run_time_budget_exhausted", attempts=atts)])},
+        now=HOSTED_NOW,
+    )
+    assert r_failed["verdict"] == "failed"
+    assert stage(r_failed, "p1", "registered")["reason"] == "stalled:evaluation_rejected:real_backtest_validation"
+    assert stage(r_failed, "p1", "registered")["values"]["owner_evidence"]["eval_outcome_span"] == 4
+
+
+def test_secondary_demand_failure_is_not_suppressed_by_primary_active_or_approved():
+    # Primary active pending evaluation cannot hide secondary stalled registry timeout
+    packets = [_traced_packet("p1", "2026-12-25", demands=("rd-1", "rd-2"))]
+    details = {"p1": _detail_body("p1", [
+        _demand_record("rd-1", "p1", search_reason="run_time_budget_exhausted",
+                       attempts={"a1": _fresh_attempt("a1", "t:1", "rd-1", "p1", day="2026-12-25")}),
+        _demand_record("rd-2", "p1", created_at="2026-12-15T10:00:00Z",
+                       search_reason="template_search_unavailable:_RetrainFailure:registry timed out", attempts={}),
+    ])}
+    report = _run_with_details(packets, details)
+    assert report["verdict"] == "failed"
+    assert stage(report, "p1", "registered")["reason"] == "stalled:secondary_demand:rd-2:search_unavailable"
+    assert "rd-2" in probe.render(report)[-2000:] and "registry_timeout" in probe.render(report)[-2000:]
+
+    # Primary approved registration cannot hide secondary expired open demand
+    app_packets, app_history = candidate_cycles()
+    app_packets[-1]["pool_autonomy"]["orient"]["open_demands"] = ["rd-1", "rd-2"]
+    app_packets[-1]["pool_autonomy"]["orient"]["registration_trace"]["demands"]["rd-2"] = []
+    app_details = {"p1": _detail_body("p1", [
+        _demand_record("rd-1", "p1", attempts={}),
+        _demand_record("rd-2", "p1", created_at="2026-11-20T10:00:00Z", expires_at="2026-12-20T10:00:00Z", attempts={}),
+    ], snapshot_at="2026-12-09T12:00:00Z")}
+    # Force expiry relative to NOW=2026-12-09
+    app_details["p1"]["data"]["strategyPool"]["openDemands"][1]["expires_at"] = "2026-12-08T10:00:00Z"
+    app_report = _run_with_details(app_packets, app_details, now=NOW, history=app_history)
+    assert app_report["verdict"] == "failed"
+    assert stage(app_report, "p1", "registered")["reason"] == "stalled:secondary_demand:rd-2:expired"
+
+
+@pytest.mark.parametrize("case,attempts,expected_reason", [
+    ("reused_only", {"r1": _reused_attempt("r1", "t:1", "rd-1", day="2026-12-25")}, "stalled:search_only"),
+    ("duplicate_template_old", {
+        "a1": _fresh_attempt("a1", "t:1", "rd-1", day="2026-12-18"),
+        "a2": _fresh_attempt("a2", "t:1", "rd-1", day="2026-12-25"),
+    }, "stalled:no_new_evaluations"),
+    ("duplicate_gate_run_id", {
+        "a1": _fresh_attempt("a1", "t:1", "rd-1", day="2026-12-18", gate_run_id="same-gate"),
+        "a2": _fresh_attempt("a2", "t:2", "rd-1", day="2026-12-25", gate_run_id="same-gate"),
+    }, "stalled:no_new_evaluations"),
+    ("stale_eval_no_new", {
+        "a1": _fresh_attempt("a1", "t:1", "rd-1", day="2026-12-18"),
+    }, "stalled:no_new_evaluations"),
+    ("future_attempt_day", {
+        "a1": _fresh_attempt("a1", "t:1", "rd-1", day="2026-12-29"),
+    }, "stalled:search_only"),
+    ("redated_stale_gate_ts", {
+        "a1": _fresh_attempt("a1", "t:1", "rd-1", day="2026-12-25", gate_ts="2026-12-15T10:00:00Z"),
+    }, "stalled:search_only"),
+    ("pre_demand_receipt", {
+        "a1": _fresh_attempt("a1", "t:1", "rd-1", day="2026-12-07", gate_ts="2026-12-07T10:00:00Z"),
+    }, "stalled:search_only"),
+    ("unrelated_demand_ref", {
+        "a1": _fresh_attempt("a1", "t:1", "rd-other", day="2026-12-25"),
+    }, "stalled:search_only"),
+    ("not_paper_only", {
+        "a1": _fresh_attempt("a1", "t:1", "rd-1", day="2026-12-25", paper_only=False),
+    }, "stalled:search_only"),
+    ("compacted_without_gate", {
+        "a1": {"template_id": "t:1", "family_id": "f", "dataset_id": "d", "demand_ref": "rd-1",
+               "persona_id": "p1", "tenant_id": "t1", "paper_only": True, "compacted": True,
+               "status": "rejected", "attempt_day": "2026-12-25"},
+    }, "stalled:search_only"),
+    ("missing_gate_run_id", {
+        "a1": _fresh_attempt("a1", "t:1", "rd-1", day="2026-12-25", gate_run_id=""),
+    }, "stalled:search_only"),
+    ("unverified_rbv_missing_checks", {
+        "a1": _fresh_attempt("a1", "t:1", "rd-1", day="2026-12-25", backtest_run_id=False, checks=False, failed_checks=[]),
+    }, "stalled:search_only"),
+    ("non_numerical_criterion", {
+        "a1": _fresh_attempt("a1", "t:1", "rd-1", day="2026-12-25", criterion_id="schema_validity"),
+    }, "stalled:gate_rejected:schema_validity"),
+    ("undated_missing_gate_ts", {
+        "a1": {**_fresh_attempt("a1", "t:1", "rd-1", day="2026-12-25", include_attempt_day=False),
+               "gate": {"gate_run_id": "g1", "candidate_id": "a1", "admission_status": "rejected",
+                        "results": [{"criterion_id": "real_backtest_validation", "passed": False,
+                                     "details": {"backtest_run_id": "bt-1", "failed_checks": ["oos"]}}]}},
+    }, "stalled:search_only"),
+])
+def test_unverified_or_non_progress_attempts_never_manufacture_progress(case, attempts, expected_reason):
+    packets = [_traced_packet("p1", d) for d in ("2026-12-18", "2026-12-25")]
+    details = {"p1": _detail_body("p1", [_demand_record("rd-1", "p1", search_reason="run_time_budget_exhausted",
+                                                        attempts=attempts)])}
+    report = _run_with_details(packets, details)
+    reg = stage(report, "p1", "registered")
+    assert reg["reason"] == expected_reason, (case, reg)
+    assert reg["status"] == "failed" and report["verdict"] == "failed"
+    assert stage(report, "p1", "candidate_visible")["status"] != "passed"
+
+
+@pytest.mark.parametrize("bad_detail,expected_reason", [
+    (ReadFailed("http_503"), "unreadable:persona_detail:http_503"),
+    (ReadFailed("response_too_large"), "unreadable:persona_detail:response_too_large"),
+    (_detail_body("p1", [], surface={"status": "unavailable", "source": "research_owner", "reason": "owner_down",
+                                     "snapshot_at": HOSTED_NOW.isoformat().replace("+00:00", "Z")}),
+     "unreadable:open_demands_unavailable:owner_down"),
+    (_detail_body("p1", [], surface={"status": "ok", "source": "cache", "snapshot_at": HOSTED_NOW.isoformat().replace("+00:00", "Z")}),
+     "unreadable:open_demands_source_unverified"),
+    (_detail_body("p1", [], snapshot_at="2026-12-28T12:00:00Z"), "unreadable:open_demands_snapshot_future"),
+    (_detail_body("p1", [], snapshot_at="2026-12-20T12:00:00Z"), "unreadable:open_demands_snapshot_stale"),
+    (_detail_body("p1", [_demand_record("rd-1", "p1")], data_overrides={"id": "foreign-p"}),
+     "unreadable:open_demands_identity_mismatch"),
+    (_detail_body("p1", [_demand_record("rd-1", "p1")], data_overrides={"tenantId": "foreign-t"}),
+     "unreadable:open_demands_identity_mismatch"),
+    (_detail_body("p1", [_demand_record("rd-1", "foreign-p")]), "unreadable:open_demands_scope_mismatch"),
+    (_detail_body("p1", [_demand_record("rd-1", "p1", tenant="foreign-t")]), "unreadable:open_demands_scope_mismatch"),
+    (_detail_body("p1", [_demand_record("rd-1", "p1", attempts={
+        "a1": _fresh_attempt("a1", "t:1", "rd-1", "p1", tenant="foreign-t")})]),
+     "unreadable:open_demands_attempt_scope_mismatch"),
+    (_detail_body("p1", []), "unreadable:open_demand_missing"),
+])
+def test_detail_envelope_scope_and_freshness_fail_closed_without_leak(bad_detail, expected_reason):
+    packets = [_traced_packet("p1", "2026-12-25")]
+    report = _run_with_details(packets, {"p1": bad_detail})
+    reg = stage(report, "p1", "registered")
+    assert reg["status"] == "failed" and reg["reason"] == expected_reason
+    assert "foreign-" not in json.dumps(report)
+
+
+def test_expired_exhausted_stale_cycle_admitted_unregistered_and_dead_letter_stay_failed():
+    # 1. Expired open demand even with today's fresh rejections
+    p_exp = _run_with_details(
+        [_traced_packet("p1", "2026-12-25")],
+        {"p1": _detail_body("p1", [_demand_record("rd-1", "p1", expires_at="2026-12-25T10:00:00Z",
+                                                  search_reason="run_time_budget_exhausted",
+                                                  attempts={"a1": _fresh_attempt("a1", "t:1", "rd-1", day="2026-12-25")})])},
+    )
+    assert stage(p_exp, "p1", "registered")["reason"] == "stalled:demand_expired"
+
+    # 2. Exhausted template search (search_completed with attempts)
+    p_exh = _run_with_details(
+        [_traced_packet("p1", "2026-12-25")],
+        {"p1": _detail_body("p1", [_demand_record("rd-1", "p1", search_reason="search_completed",
+                                                  attempts={"a1": _fresh_attempt("a1", "t:1", "rd-1", day="2026-12-25")})])},
+    )
+    assert stage(p_exh, "p1", "registered")["reason"] == "stalled:template_search_exhausted"
+
+    # 3. Stale OODA cycle (> 2 weekday cycles before now)
+    p_stale = _run_with_details(
+        [_traced_packet("p1", "2026-12-21")],
+        {"p1": _detail_body("p1", [_demand_record("rd-1", "p1", search_reason="run_time_budget_exhausted",
+                                                  attempts={"a1": _fresh_attempt("a1", "t:1", "rd-1", day="2026-12-21")})],
+                            snapshot_at="2026-12-26T12:00:00Z")},
+        now=HOSTED_NOW,
+    )
+    assert stage(p_stale, "p1", "registered")["reason"] == "stalled:stale_cycle"
+
+    # 4. Admitted without registration past budget & approved missing from trace
+    p_adm = _run_with_details(
+        [_traced_packet("p1", "2026-12-25")],
+        {"p1": _detail_body("p1", [_demand_record("rd-1", "p1", attempts={
+            "a1": _fresh_attempt("a1", "t:1", "rd-1", day="2026-12-18", status="admitted",
+                                 registration_error="TimeoutError:registry")})])},
+    )
+    assert stage(p_adm, "p1", "registered")["reason"] == "stalled:admitted_without_registration"
+    p_adm_missing = _run_with_details(
+        [_traced_packet("p1", "2026-12-25")],
+        {"p1": _detail_body("p1", [_demand_record("rd-1", "p1", attempts={
+            "a1": _fresh_attempt("a1", "t:1", "rd-1", day="2026-12-25", status="admitted",
+                                 registration={"status": "approved"})})])},
+    )
+    assert stage(p_adm_missing, "p1", "registered")["reason"] == "unreadable:registration_readback"
+
+    # 5. Dead-lettered consultation stays failed even with active fresh rejections inside budget
+    p_dead = _run_with_details(
+        [_traced_packet("p1", "2026-12-25", publication=DEAD)],
+        {"p1": _detail_body("p1", [_demand_record("rd-1", "p1", search_reason="run_time_budget_exhausted",
+                                                  attempts={"a1": _fresh_attempt("a1", "t:1", "rd-1", day="2026-12-25")})])},
+    )
+    assert p_dead["verdict"] == "failed"
+    assert stage(p_dead, "p1", "registered")["status"] == "pending"
+    assert stage(p_dead, "p1", "consultation")["status"] == "failed"
+
+    # 6. Non-zero candidate_count with only failed gate rejections never marks candidate_visible passed
+    p_cnt = _run_with_details(
+        [_traced_packet("p1", "2026-12-25", count=1)],
+        {"p1": _detail_body("p1", [_demand_record("rd-1", "p1", search_reason="run_time_budget_exhausted",
+                                                  attempts={"a1": _fresh_attempt("a1", "t:1", "rd-1", day="2026-12-25")})])},
+    )
+    assert stage(p_cnt, "p1", "candidate_visible")["status"] != "passed"
+    assert stage(p_cnt, "p1", "candidate_visible")["reason"] == "candidate_not_linked"
+
+
+def test_detail_transport_is_bounded_readonly_and_respects_byte_limit(monkeypatch):
+    monkeypatch.setenv("ACCEPTANCE_BFF_URL", "https://offline.invalid")
+    monkeypatch.setenv("ACCEPTANCE_VIEWER_CLIENT_ID", "viewer")
+    monkeypatch.setenv("ACCEPTANCE_VIEWER_CLIENT_SECRET", "secret")
+    calls = []
+    app_packets, app_history = candidate_cycles("p-ok")
+    active_packets = [_traced_packet("p-eval", "2026-12-25", demands=("rd-e",))]
+    all_packets = app_packets + active_packets
+    responses = {
+        "/bff/auth/dev-login": {"access_token": "tok"},
+        probe.PACKETS: body(all_packets),
+        probe.BINDINGS: bindings_body([]),
+        probe.PUBLISH_HISTORY.format(persona_id="p-ok"): app_history,
+        probe.PUBLISH_HISTORY.format(persona_id="p-eval"): {"data": {"published": {}}},
+        probe.PERSONA_DETAIL.format(persona_id="p-eval"): _detail_body(
+            "p-eval", [_demand_record("rd-e", "p-eval", search_reason="run_time_budget_exhausted",
+                                      attempts={"a1": _fresh_attempt("a1", "t:1", "rd-e", "p-eval", day="2026-12-25")})],
+        ),
+    }
+
+    def offline(req, timeout):
+        selector = req.selector
+        calls.append((req.get_method(), selector, req.get_header("Authorization")))
+        assert 0 < timeout <= probe.REQUEST_TIMEOUT_SECONDS
+        return io.BytesIO(json.dumps(responses[selector]).encode())
+
+    monkeypatch.setattr(urllib.request, "urlopen", offline)
+    code = probe.main(now=HOSTED_NOW)
+    assert code == 1  # p-ok missing runtime binding fails, p-eval pending
+    assert all(m == "GET" and auth == "Bearer tok" for m, p, auth in calls if p != "/bff/auth/dev-login")
+    detail_calls = [p for _, p, _ in calls if p.startswith("/bff/personas/") and "publish-history" not in p]
+    assert detail_calls == ["/bff/personas/p-eval"]  # 1 GET for relevant persona, 0 for already-registered single-demand
+
+    # Overflow byte limit on persona detail fails closed with unreadable:persona_detail:response_too_large
+    def overflow(req, timeout):
+        if req.selector == "/bff/personas/p-eval":
+            return io.BytesIO(b"x" * (probe.MAX_RESPONSE_BYTES + 1))
+        return io.BytesIO(json.dumps(responses[req.selector]).encode())
+
+    monkeypatch.setattr(urllib.request, "urlopen", overflow)
+    report = probe.check(lambda path: probe._request(urllib.request.Request("https://offline.invalid" + path)), HOSTED_NOW)
+    assert stage(report, "p-eval", "registered")["reason"] == "unreadable:persona_detail:response_too_large"
+
+    # HTTP 503 on persona detail fails closed with redacted unreadable:persona_detail:http_503
+    def unavailable(req, timeout):
+        if req.selector == "/bff/personas/p-eval":
+            raise urllib.error.HTTPError(req.full_url, 503, "secret detail", {}, None)
+        return io.BytesIO(json.dumps(responses[req.selector]).encode())
+
+    monkeypatch.setattr(urllib.request, "urlopen", unavailable)
+    report_503 = probe.check(lambda path: probe._request(urllib.request.Request("https://offline.invalid" + path)), HOSTED_NOW)
+    assert stage(report_503, "p-eval", "registered")["reason"] == "unreadable:persona_detail:http_503"
+    assert "secret detail" not in json.dumps(report_503)
+
+
+def test_real_persona_pool_views_port_open_demands_shape_parity(monkeypatch):
+    from services.control_plane.bff.ports import persona_pool as pool_port
+
+    demand = _demand_record("rd-1", "p1", search_reason="run_time_budget_exhausted",
+                            attempts={"a1": _fresh_attempt("a1", "qlib_alpha158:BETA10", "rd-1", "p1", day="2026-12-25")})
+    monkeypatch.setenv("PANTHEON_PERSONA_API_URL", "http://persona-owner")
+    monkeypatch.setenv("PANTHEON_RESEARCH_ORCHESTRATOR_API_URL", "http://research-owner")
+
+    def http(url, method="GET", **kwargs):
+        if "persona-demands" in url:
+            return {"demands": [demand], "count": 1}
+        raise urllib.error.HTTPError(url, 503, "not needed", None, io.BytesIO(b""))
+
+    monkeypatch.setattr(pool_port, "http_request_json", http)
+
+    class _ReadStore:
+        ooda_management = type("O", (), {"ooda": type("P", (), {"get_surface_status": lambda self: {"status": "unavailable"}})()})()
+
+    snap = HOSTED_NOW.isoformat().replace("+00:00", "Z")
+    pool_data, surfaces = pool_port.PersonaPoolViewsPort(read_store=_ReadStore(), authorization="Bearer tok").read(
+        "p1", "t1", snapshot_at=snap,
+    )
+    detail = {"data": {"id": "p1", "tenantId": "t1", "strategyPool": pool_data},
+              "meta": {"snapshot_at": snap, "surfaces": surfaces}}
+    report = _run_with_details([_traced_packet("p1", "2026-12-25")], {"p1": detail})
+    reg = stage(report, "p1", "registered")
+    assert reg["status"] == "pending" and reg["reason"] == "evaluation_rejected:real_backtest_validation"
+    assert reg["values"]["owner_evidence"]["fresh_latest"] == 1
+    assert reg["values"]["owner_evidence"]["search_reason"] == "run_time_budget_exhausted"
+
+
+def test_render_tail_preserves_all_stalled_and_verdict_under_many_demands():
+    packets = [_traced_packet(f"p-{i}", "2026-12-25", demands=(f"rd-{i}-a", f"rd-{i}-b")) for i in range(6)]
+    details = {
+        f"p-{i}": _detail_body(f"p-{i}", [
+            _demand_record(f"rd-{i}-a", f"p-{i}", expires_at="2026-12-20T00:00:00Z", attempts={}),
+            _demand_record(f"rd-{i}-b", f"p-{i}", expires_at="2026-12-20T00:00:00Z", attempts={}),
+        ])
+        for i in range(6)
+    }
+    tail = probe.render(_run_with_details(packets, details))[-2000:]
+    for i in range(6):
+        assert f"STALLED p-{i} at registered" in tail
+    assert "VERDICT failed failed=" in tail
