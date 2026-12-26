@@ -1,0 +1,44 @@
+{
+  "task_id": "STAGING-SEED-BUILDER-POSTGRES-IMAGE-PIN-20261226",
+  "owner": "Codex",
+  "reviewer": "Claude",
+  "register_class": "RC1",
+  "tested_source_commit": "91a70728ea736a5b6f66c3465f80da7d270bd4b0",
+  "image_check": {
+    "read_only_command": "gh api repos/ajoe734/pantheon/environments/staging/variables/STAGING_POSTGRES_IMAGE --jq '.value'",
+    "observed_utc_date": "2026-12-26",
+    "value": "postgres:16@sha256:cf78e76683b9ca8c5733cbbdce6c9262b45b6767934dd0a95e671f9a0fc20685",
+    "command_with_observed_value_exported": "python3 -c 'from scripts.deploy.staging_build_sanitized_seed import check_environment; check_environment()'",
+    "before": "f393f43e8122830e827b88e06913344cfa84309a raised SanitizationError (conflicting deployment identity), exit 1",
+    "after_exit": 0
+  },
+  "environment": "Python 3.12.3 and PostgreSQL 16.16, unprivileged private Unix socket. Simulated cloud and Docker commands, real local PostgreSQL SQL round trip and pre-start collector. No live build, deployment, secret access or GitHub Environment changes.",
+  "local_validation": [
+    {
+      "command": "python3 -m pytest -q tests/deployment/test_staging_sanitized_seed_builder.py --tb=short -rs",
+      "exit": 0,
+      "passed": 70,
+      "skipped": 0,
+      "coverage": "Default, CLI, environment and matching pair use the same literal pin for pull and initdb. Empty, unpinned, different digest, wrong major, wrong repository and prior Alpine references fail before cloud access. A valid CLI pin cannot mask environment drift."
+    },
+    {
+      "command": "python3 -m pytest -q tests/deployment/test_staging_sanitized_seed_builder.py tests/deployment/test_staging_release.py::StagingSanitizeAndGateTests tests/deployment/test_staging_release.py::ReleaseManifestContractTests --tb=short -rs",
+      "exit": 0,
+      "passed": 85,
+      "subtests_passed": 13,
+      "skipped": 0
+    },
+    {"command": "python3 scripts/ci_test_inventory.py check", "exit": 0},
+    {"command": "python3 scripts/check_test_wall_clock.py check", "exit": 0}
+  ],
+  "runtime_budget": {
+    "new_recurring_jobs": 0,
+    "new_persistent_runtime_writers": 0,
+    "incremental_retained_resources_per_day": 0,
+    "scope": "Only the approved image reference changes. Existing manual cadence, disk and snapshot caps, retention and cleanup are unchanged."
+  },
+  "manifest_sync_required": false,
+  "residual_findings": [
+    "RC1 deployment configuration still falls back to PostgreSQL 16 Alpine in deploy/staging/bootstrap.sh if the GitHub variable is removed or empty. The runbook requires reading and checking the variable before seed creation. Bootstrap and workflow changes are outside this delivery."
+  ]
+}
