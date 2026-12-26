@@ -2478,3 +2478,473 @@ finally:
     assert isinstance(ev_q["fanout_rules_ms"][0]["elapsed_ms"], (int, float))
     assert ev_q["fanout_rules_ms"][0]["elapsed_ms"] >= 0.0
     assert ev_q["fanout_rules_ms"][0]["job_count"] == 1
+
+
+# ---------------------------------------------------------------------------
+# 7. FINMIND-GATE-PENDING-PAGE-20261226: pending page reuse & drain safety
+# ---------------------------------------------------------------------------
+
+
+def _attach_terminal_readback_identity(
+    actual: dict[str, Any],
+    *,
+    connector_id: str,
+    dataset: str,
+    now_dt: datetime,
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    conn_rb = next(c for c in actual["connectors"] if c["connector_id"] == connector_id)
+    deployment = {
+        "identity_complete": True,
+        "git_sha": "a" * 40,
+        "image_digest": "sha256:" + "b" * 64,
+        "build_time": "2026-12-22T00:00:00Z",
+        "deployment_id": "dep-1",
+        "runtime_instance_id": "inst-1",
+    }
+    actual["controller_state"] = {
+        "controller_id": "ctrl-test",
+        "sequence_no": 1,
+        "deployment": deployment,
+    }
+    actual["requirement_snapshot"] = {"desired_state_sha256": "abc123", "authoritative": True}
+    actual["captured_at"] = now_dt.replace(microsecond=0).isoformat().replace("+00:00", "Z")
+    conn_rb["desired_state"] = {
+        "dataset": dataset,
+        "cadence": "daily",
+        "source_class": "live_pull",
+        "policy_gates": [],
+        "policy_gate_results": {},
+    }
+    return conn_rb, deployment
+
+
+@pytest.mark.parametrize(
+    ("connector_id", "dataset"),
+    [(MONTHLY, "tw_monthly_revenue"), (QUARTERLY, "tw_financial_statement")],
+)
+def test_same_session_pending_page_not_stacked_and_advances_cursor_in_one_tick(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    settled_universe_fixture: dict[str, Any],
+    connector_id: str,
+    dataset: str,
+) -> None:
+    store_root = settled_universe_fixture["store_root"]
+    clear_finmind_gate_universe_cache()
+    rt, client = _setup_runtime(tmp_path, monkeypatch, store_root)
+    headers = {"Authorization": f"Bearer {rt.controller_token}"}
+
+    # Plan a real rotation/backfill page (simulating the 12/23 queued item).
+    plan_payload = _deploy_schedule_payload(connector_id, dataset, ACTIVE_INPUT, RUN_DATE)
+    plan_payload["enqueue"] = False
+    planned_resp = client.post("/api/source-ingest/active-universe/schedule", json=plan_payload, headers=headers)
+    assert planned_resp.status_code == 200, planned_resp.text
+    page1_job = planned_resp.json()["jobs"][0]
+    page1_keys = list(page1_job["symbol_history_starts"].keys())
+    assert page1_keys
+    assert page1_job["gate_coverage"]["mode"] == "backfill"
+    assert page1_job["gate_coverage"]["max_records"] == 500
+
+    # Enqueue that single due queued item (attempts=0, available_at in past, unstructured/None watermark).
+    pending_item = rt.store.enqueue_frontier(
+        connector_id=connector_id,
+        trace_id=f"active-universe-{connector_id}-{RUN_DATE}",
+        trigger_type="active_universe_scheduled",
+        max_attempts=2,
+        available_at="2026-12-22T01:00:00Z",
+        job_parameters=page1_job,
+    )
+    assert rt.store.get_watermark(connector_id) is None
+
+    # A subsequent schedule call with differing job_parameters must NOT stack a second page.
+    diff_active = ("2330.TW", "2317.TWSE", "0050.TWSE", "2454.TWSE")
+    r_dup = client.post(
+        "/api/source-ingest/active-universe/schedule",
+        json=_deploy_schedule_payload(connector_id, dataset, diff_active, RUN_DATE),
+        headers=headers,
+    )
+    assert r_dup.status_code == 200, r_dup.text
+    dup_body = r_dup.json()
+    assert dup_body["enqueue_status"] == "pending_frontier_exists"
+    assert dup_body["enqueued"] == []
+    assert dup_body["summary"]["enqueued_count"] == 0
+    assert dup_body["summary"]["pending_frontier_count"] == 1
+    assert [f["frontier_id"] for f in dup_body["pending_frontier"]] == [pending_item.frontier_id]
+    assert [f.frontier_id for f in rt.store.list_frontier(status="queued")] == [pending_item.frontier_id]
+
+    # Single bounded tick (max_concurrency=1) consumes the pending page and advances the cursor.
+    with patch.object(FinMindLiveFetcher, "fetch_dataset", _fake_finmind_fetch()):
+        sched = rt.run_scheduled_connectors(
+            RunScheduledRequest(
+                max_concurrency=1,
+                force_connector_ids=[connector_id],
+                exclusive_connector_ids=[connector_id],
+            )
+        )
+    assert sched["summary"]["total_ran"] == 1
+    assert sched["summary"]["total_failed"] == 0
+    assert rt.store.get_frontier(pending_item.frontier_id).status == "done"
+
+    cursor = parse_finmind_fundamental_cursor(rt.store.get_watermark(connector_id).value)
+    for rot_sym in page1_keys:
+        assert canonical_tw_fundamental_symbol(rot_sym) in cursor["backfilled"]
+
+    rb = client.get("/api/source-ingest/controller/readback")
+    assert rb.status_code == 200
+    actual = rb.json()
+    assert actual["frontier_backlog"] == 0
+    assert actual["frontier_backlog_by_connector"] == {}
+    _conn_rb, deployment = _attach_terminal_readback_identity(
+        actual, connector_id=connector_id, dataset=dataset, now_dt=RUN_NOW
+    )
+    _validate_terminal_readback(
+        reconcile=_reconcile_for_connector(connector_id, dataset),
+        schedule=sched,
+        actual=actual,
+        expected_controller_id="ctrl-test",
+        expected_sequence_no=1,
+        expected_deployment=deployment,
+        expected_exclusive_connector_ids=[connector_id],
+        now=RUN_NOW,
+    )
+
+    # Next schedule moves cleanly to disjoint Page 2 (no duplicate or skipped page).
+    r_next = client.post(
+        "/api/source-ingest/active-universe/schedule",
+        json=_deploy_schedule_payload(connector_id, dataset, ACTIVE_INPUT, "2026-12-23"),
+        headers=headers,
+    )
+    assert r_next.status_code == 200, r_next.text
+    next_body = r_next.json()
+    assert next_body["enqueue_status"] == "enqueued"
+    assert len(next_body["enqueued"]) == 1
+    page2_keys = list((next_body["jobs"][0].get("symbol_history_starts") or {}).keys())
+    assert set(page1_keys).isdisjoint(set(page2_keys))
+    clear_finmind_gate_universe_cache(wait_seconds=5.0)
+
+
+@pytest.mark.parametrize(
+    ("connector_id", "dataset"),
+    [(MONTHLY, "tw_monthly_revenue"), (QUARTERLY, "tw_financial_statement")],
+)
+def test_older_session_pending_page_drains_first_then_schedules_disjoint_current_page(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    settled_universe_fixture: dict[str, Any],
+    connector_id: str,
+    dataset: str,
+) -> None:
+    store_root = settled_universe_fixture["store_root"]
+    clear_finmind_gate_universe_cache()
+    rt, client = _setup_runtime(tmp_path, monkeypatch, store_root)
+    headers = {"Authorization": f"Bearer {rt.controller_token}"}
+
+    older_day = "2026-12-22"
+    current_day = "2026-12-23"
+    # Seed a due pending Page 1 from the older trading day (like 12/23 stranded on 12/26+).
+    plan_old = _deploy_schedule_payload(connector_id, dataset, ACTIVE_INPUT, older_day)
+    plan_old["enqueue"] = False
+    r_old = client.post("/api/source-ingest/active-universe/schedule", json=plan_old, headers=headers)
+    assert r_old.status_code == 200, r_old.text
+    old_job = r_old.json()["jobs"][0]
+    page1_keys = list(old_job["symbol_history_starts"].keys())
+    assert page1_keys
+    old_item = rt.store.enqueue_frontier(
+        connector_id=connector_id,
+        trace_id=f"active-universe-{connector_id}-{older_day}",
+        trigger_type="active_universe_scheduled",
+        max_attempts=2,
+        available_at="2026-12-22T01:00:00Z",
+        job_parameters=old_job,
+    )
+
+    # First schedule for current_day defers enqueue until the older page drains.
+    r_defer = client.post(
+        "/api/source-ingest/active-universe/schedule",
+        json=_deploy_schedule_payload(connector_id, dataset, ACTIVE_INPUT, current_day),
+        headers=headers,
+    )
+    assert r_defer.status_code == 200, r_defer.text
+    defer_body = r_defer.json()
+    assert defer_body["enqueue_status"] == "pending_frontier_exists"
+    assert defer_body["enqueued"] == []
+    assert [f["frontier_id"] for f in defer_body["pending_frontier"]] == [old_item.frontier_id]
+    skip_entry = next(s for s in defer_body["skipped"] if s.get("reason") == "pending-frontier-exists")
+    assert skip_entry["existing_run_date"] == older_day
+    assert len(rt.store.list_frontier(status="queued")) == 1
+
+    # Tick 1 drains the older-day page and advances the cursor.
+    with patch.object(FinMindLiveFetcher, "fetch_dataset", _fake_finmind_fetch()):
+        sched1 = rt.run_scheduled_connectors(
+            RunScheduledRequest(
+                max_concurrency=1,
+                force_connector_ids=[connector_id],
+                exclusive_connector_ids=[connector_id],
+            )
+        )
+    assert sched1["summary"]["total_ran"] == 1
+    assert sched1["summary"]["total_failed"] == 0
+    assert rt.store.get_frontier(old_item.frontier_id).status == "done"
+    rb1 = client.get("/api/source-ingest/controller/readback").json()
+    assert rb1["frontier_backlog"] == 0
+    _attach_terminal_readback_identity(rb1, connector_id=connector_id, dataset=dataset, now_dt=RUN_NOW)
+    _validate_terminal_readback(
+        reconcile=_reconcile_for_connector(connector_id, dataset),
+        schedule=sched1,
+        actual=rb1,
+        expected_controller_id="ctrl-test",
+        expected_sequence_no=1,
+        expected_deployment=rb1["controller_state"]["deployment"],
+        expected_exclusive_connector_ids=[connector_id],
+        now=RUN_NOW,
+    )
+
+    # Second schedule for current_day now plans disjoint Page 2 against the advanced cursor.
+    r_cur = client.post(
+        "/api/source-ingest/active-universe/schedule",
+        json=_deploy_schedule_payload(connector_id, dataset, ACTIVE_INPUT, current_day),
+        headers=headers,
+    )
+    assert r_cur.status_code == 200, r_cur.text
+    cur_body = r_cur.json()
+    assert cur_body["enqueue_status"] == "enqueued"
+    assert len(cur_body["enqueued"]) == 1
+    cur_job = cur_body["jobs"][0]
+    page2_keys = list((cur_job.get("symbol_history_starts") or {}).keys())
+    assert set(page1_keys).isdisjoint(set(page2_keys))
+    assert cur_job["gate_coverage"]["worst_case_rows"] <= 500
+
+    # Tick 2 drains current_day Page 2 so latest_source_record.as_of_date == current_day.
+    with patch.object(FinMindLiveFetcher, "fetch_dataset", _fake_finmind_fetch()):
+        sched2 = rt.run_scheduled_connectors(
+            RunScheduledRequest(
+                max_concurrency=1,
+                force_connector_ids=[connector_id],
+                exclusive_connector_ids=[connector_id],
+            )
+        )
+    assert sched2["summary"]["total_ran"] == 1
+    assert sched2["summary"]["total_failed"] == 0
+    rb2 = client.get("/api/source-ingest/controller/readback").json()
+    assert rb2["frontier_backlog"] == 0
+    conn_rb2, deployment2 = _attach_terminal_readback_identity(
+        rb2, connector_id=connector_id, dataset=dataset, now_dt=RUN_NOW
+    )
+    assert conn_rb2["latest_source_record"]["metadata"]["as_of_date"][:10] == current_day
+    _validate_terminal_readback(
+        reconcile=_reconcile_for_connector(connector_id, dataset),
+        schedule=sched2,
+        actual=rb2,
+        expected_controller_id="ctrl-test",
+        expected_sequence_no=1,
+        expected_deployment=deployment2,
+        expected_exclusive_connector_ids=[connector_id],
+        now=RUN_NOW,
+    )
+    clear_finmind_gate_universe_cache(wait_seconds=5.0)
+
+
+def test_pending_page_future_failed_retry_and_coexisting_connectors(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    settled_universe_fixture: dict[str, Any],
+) -> None:
+    store_root = settled_universe_fixture["store_root"]
+    clear_finmind_gate_universe_cache()
+    rt, client = _setup_runtime(tmp_path, monkeypatch, store_root)
+    headers = {"Authorization": f"Bearer {rt.controller_token}"}
+
+    # 1. Future available_at page is NOT reused as runnable pending work.
+    future_avail = (datetime.now(timezone.utc) + timedelta(days=2)).replace(microsecond=0).isoformat().replace("+00:00", "Z")
+    f_future_time = rt.store.enqueue_frontier(
+        connector_id=MONTHLY,
+        trace_id="future-time",
+        trigger_type="active_universe_scheduled",
+        max_attempts=2,
+        available_at=future_avail,
+        job_parameters={"connector_id": MONTHLY, "dataset": "tw_monthly_revenue", "symbols": ["2330.TW"], "run_date": RUN_DATE},
+    )
+    r_ft = client.post(
+        "/api/source-ingest/active-universe/schedule",
+        json=_deploy_schedule_payload(MONTHLY, "tw_monthly_revenue", ACTIVE_INPUT, RUN_DATE),
+        headers=headers,
+    )
+    assert r_ft.status_code == 200, r_ft.text
+    assert r_ft.json()["enqueue_status"] == "enqueued"
+    assert len(r_ft.json()["enqueued"]) == 1
+    assert r_ft.json()["enqueued"][0]["frontier_id"] != f_future_time.frontier_id
+
+    # Clean up via separate runtime for future run_date test.
+    rt2, client2 = _setup_runtime(tmp_path / "future_rd", monkeypatch, store_root)
+    headers2 = {"Authorization": f"Bearer {rt2.controller_token}"}
+    f_future_rd = rt2.store.enqueue_frontier(
+        connector_id=MONTHLY,
+        trace_id="future-rd",
+        trigger_type="active_universe_scheduled",
+        max_attempts=2,
+        available_at="2026-12-22T01:00:00Z",
+        job_parameters={"connector_id": MONTHLY, "dataset": "tw_monthly_revenue", "symbols": ["2330.TW"], "run_date": "2099-01-01"},
+    )
+    r_frd = client2.post(
+        "/api/source-ingest/active-universe/schedule",
+        json=_deploy_schedule_payload(MONTHLY, "tw_monthly_revenue", ACTIVE_INPUT, RUN_DATE),
+        headers=headers2,
+    )
+    assert r_frd.status_code == 200, r_frd.text
+    assert r_frd.json()["enqueue_status"] == "enqueued"
+    assert r_frd.json()["enqueued"][0]["frontier_id"] != f_future_rd.frontier_id
+
+    # 2. Failed page is NOT reused or dropped; failing active execution never advances cursor.
+    rt3, client3 = _setup_runtime(tmp_path / "failed_page", monkeypatch, store_root)
+    headers3 = {"Authorization": f"Bearer {rt3.controller_token}"}
+    failed_item = rt3.store.enqueue_frontier(
+        connector_id=MONTHLY,
+        trace_id="old-failed",
+        trigger_type="active_universe_scheduled",
+        max_attempts=1,
+        available_at="2026-12-22T01:00:00Z",
+        job_parameters={"connector_id": MONTHLY, "dataset": "tw_monthly_revenue", "symbols": ["2330.TW"], "run_date": RUN_DATE},
+    )
+    rt3.store.claim_frontier(failed_item.frontier_id, now="2026-12-22T02:00:00Z")
+    rt3.store.fail_frontier(failed_item.frontier_id, error="simulated prior failure", backoff_seconds=1)
+    assert rt3.store.get_frontier(failed_item.frontier_id).status == "failed"
+    r_after_fail = client3.post(
+        "/api/source-ingest/active-universe/schedule",
+        json=_deploy_schedule_payload(MONTHLY, "tw_monthly_revenue", ACTIVE_INPUT, RUN_DATE),
+        headers=headers3,
+    )
+    assert r_after_fail.status_code == 200, r_after_fail.text
+    assert r_after_fail.json()["enqueue_status"] == "enqueued"
+    # Failed item stays intact in the store.
+    assert rt3.store.get_frontier(failed_item.frontier_id).status == "failed"
+    with patch.object(FinMindLiveFetcher, "fetch_dataset", _fake_finmind_fetch(always_fail=True)):
+        s_fail = rt3.run_scheduled_connectors(
+            RunScheduledRequest(max_concurrency=1, force_connector_ids=[MONTHLY], exclusive_connector_ids=[MONTHLY])
+        )
+    assert s_fail["summary"]["total_failed"] == 1
+    assert rt3.store.get_watermark(MONTHLY) is None
+
+    # 3. Retry page blocks stacking a duplicate; coexisting QUARTERLY is still enqueued in same request.
+    rt4, client4 = _setup_runtime(tmp_path / "retry_and_coexist", monkeypatch, store_root)
+    headers4 = {"Authorization": f"Bearer {rt4.controller_token}"}
+    retry_item = rt4.store.enqueue_frontier(
+        connector_id=MONTHLY,
+        trace_id="old-retry",
+        trigger_type="active_universe_scheduled",
+        max_attempts=3,
+        available_at="2026-12-22T01:00:00Z",
+        job_parameters={"connector_id": MONTHLY, "dataset": "tw_monthly_revenue", "symbols": ["2330.TW"], "run_date": RUN_DATE},
+    )
+    rt4.store.claim_frontier(retry_item.frontier_id, now="2026-12-22T02:00:00Z")
+    rt4.store.fail_frontier(retry_item.frontier_id, error="transient error", backoff_seconds=1)
+    assert rt4.store.get_frontier(retry_item.frontier_id).status == "retry"
+    r_mix = client4.post(
+        "/api/source-ingest/active-universe/schedule",
+        json={
+            "members": [
+                {"symbol": sym, "tier": "core_universe", "market": "TW", "reason": "paper_active"}
+                for sym in ACTIVE_INPUT
+            ],
+            "rules": [
+                next(r for r in DEFAULT_SOURCE_UPDATE_RULES if r.connector_id == MONTHLY).to_dict(),
+                next(r for r in DEFAULT_SOURCE_UPDATE_RULES if r.connector_id == QUARTERLY).to_dict(),
+            ],
+            "run_date": RUN_DATE,
+            "enqueue": True,
+        },
+        headers=headers4,
+    )
+    assert r_mix.status_code == 200, r_mix.text
+    mix_body = r_mix.json()
+    assert mix_body["enqueue_status"] == "enqueued"
+    assert [f["frontier_id"] for f in mix_body["pending_frontier"]] == [retry_item.frontier_id]
+    assert [e["connector_id"] for e in mix_body["enqueued"]] == [QUARTERLY]
+    clear_finmind_gate_universe_cache(wait_seconds=5.0)
+
+
+def test_real_get_frontier_route_status_filter_matches_preflight_contract(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    settled_universe_fixture: dict[str, Any],
+) -> None:
+    """Verify real GET /api/source-ingest/frontier?status=... matches preflight's active-status filter."""
+    store_root = settled_universe_fixture["store_root"]
+    rt, client = _setup_runtime(tmp_path / "real_frontier_route", monkeypatch, store_root)
+    other_cid = "tw-official-twse-margin-balances"
+
+    queued_item = rt.store.enqueue_frontier(
+        connector_id=MONTHLY,
+        trace_id="q1",
+        trigger_type="active_universe_scheduled",
+        available_at="2026-12-23T01:00:00Z",
+        job_parameters={"connector_id": MONTHLY, "dataset": "tw_monthly_revenue", "run_date": "2026-12-23", "symbols": ["2330.TW"]},
+    )
+    retry_item = rt.store.enqueue_frontier(
+        connector_id=QUARTERLY,
+        trace_id="r1",
+        trigger_type="active_universe_scheduled",
+        max_attempts=3,
+        available_at="2026-12-23T01:00:00Z",
+        job_parameters={"connector_id": QUARTERLY, "dataset": "tw_financial_statement", "run_date": "2026-12-23", "symbols": ["2330.TW"]},
+    )
+    rt.store.claim_frontier(retry_item.frontier_id, now="2026-12-23T02:00:00Z")
+    rt.store.fail_frontier(retry_item.frontier_id, error="transient", backoff_seconds=300)
+
+    running_item = rt.store.enqueue_frontier(
+        connector_id=other_cid,
+        trace_id="run1",
+        trigger_type="active_universe_scheduled",
+        available_at="2026-12-23T01:00:00Z",
+        job_parameters={"connector_id": other_cid, "dataset": "tw_margin_short_balance", "run_date": "2026-12-23"},
+    )
+    rt.store.claim_frontier(running_item.frontier_id, now="2026-12-23T02:00:00Z")
+
+    done_item = rt.store.enqueue_frontier(
+        connector_id=MONTHLY,
+        trace_id="d1",
+        trigger_type="active_universe_scheduled",
+        available_at="2026-12-22T01:00:00Z",
+        job_parameters={"connector_id": MONTHLY, "dataset": "tw_monthly_revenue", "run_date": "2026-12-22", "symbols": ["2330.TW"]},
+    )
+    rt.store.claim_frontier(done_item.frontier_id, now="2026-12-22T02:00:00Z")
+    rt.store.complete_frontier(done_item.frontier_id, ingest_run_id="done-run-1")
+
+    failed_item = rt.store.enqueue_frontier(
+        connector_id=MONTHLY,
+        trace_id="f1",
+        trigger_type="active_universe_scheduled",
+        max_attempts=1,
+        available_at="2026-12-21T01:00:00Z",
+        job_parameters={"connector_id": MONTHLY, "dataset": "tw_monthly_revenue", "run_date": "2026-12-21", "symbols": ["2330.TW"]},
+    )
+    rt.store.claim_frontier(failed_item.frontier_id, now="2026-12-21T02:00:00Z")
+    rt.store.fail_frontier(failed_item.frontier_id, error="hard failure", backoff_seconds=0)
+
+    r_q = client.get("/api/source-ingest/frontier?status=queued")
+    assert r_q.status_code == 200, r_q.text
+    q_rows = r_q.json()["frontier"]
+    assert [row["frontier_id"] for row in q_rows] == [queued_item.frontier_id]
+    for required_key in ("frontier_id", "connector_id", "status", "available_at", "attempts", "last_error", "job_parameters"):
+        assert required_key in q_rows[0]
+    assert q_rows[0]["job_parameters"]["dataset"] == "tw_monthly_revenue"
+    assert q_rows[0]["job_parameters"]["run_date"] == "2026-12-23"
+
+    r_r = client.get("/api/source-ingest/frontier?status=retry")
+    assert r_r.status_code == 200, r_r.text
+    assert [row["frontier_id"] for row in r_r.json()["frontier"]] == [retry_item.frontier_id]
+
+    r_run = client.get("/api/source-ingest/frontier?status=running")
+    assert r_run.status_code == 200, r_run.text
+    assert [row["frontier_id"] for row in r_run.json()["frontier"]] == [running_item.frontier_id]
+
+    active_ids = {
+        row["frontier_id"]
+        for resp in (r_q, r_r, r_run)
+        for row in resp.json()["frontier"]
+    }
+    assert done_item.frontier_id not in active_ids
+    assert failed_item.frontier_id not in active_ids
+
+    r_bad = client.get("/api/source-ingest/frontier?status=bogus")
+    assert r_bad.status_code == 422
+    clear_finmind_gate_universe_cache(wait_seconds=5.0)
