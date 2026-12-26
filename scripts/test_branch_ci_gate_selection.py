@@ -428,7 +428,7 @@ def _evaluate_job_event_if(
         cleaned = cleaned[3:-2].strip()
     if cleaned == "always()":
         return True
-    results = {"trailers": "success", "generated-files": "success"}
+    results = {"prepare-merge": "success", "trailers": "success", "generated-files": "success"}
     if needs_results:
         results.update(needs_results)
     py_expr = cleaned
@@ -589,8 +589,12 @@ class BranchCiRunnerBudgetAndRequiredChecksTests(unittest.TestCase):
             ["hotfix/**", "dev", "publish/**", "master"],
         )
         self.assertEqual(
+            self.branch_ci["concurrency"]["group"],
+            "branch-ci-${{ github.workflow }}-${{ github.event_name == 'workflow_dispatch' && inputs.pr_number != '' && format('pr-{0}-{1}', inputs.pr_number, inputs.expected_head_sha) || format('{0}-{1}', github.event_name, github.ref) }}",
+        )
+        self.assertEqual(
             self.branch_ci["concurrency"]["cancel-in-progress"],
-            "${{ !(github.event_name == 'push' && github.ref == 'refs/heads/dev') }}",
+            "${{ !(github.event_name == 'push' && github.ref == 'refs/heads/dev') && !(github.event_name == 'workflow_dispatch' && inputs.pr_number != '') }}",
         )
 
     def test_contract_fails_when_required_check_name_disappears(self) -> None:

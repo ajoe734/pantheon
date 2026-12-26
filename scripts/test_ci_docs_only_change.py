@@ -251,12 +251,14 @@ def branch_jobs() -> dict:
 
 def test_every_branch_ci_job_is_classified(branch_jobs):
     assert set(branch_jobs) == (REQUIRED_UNGUARDED | TEST_JOBS_AFTER_GATES | TEST_JOBS_WITHOUT_GATES
-                                | {"docs-only", "service-suites", "smoke"})
+                                | {"prepare-merge", "docs-only", "service-suites", "smoke"})
 
 
 def test_required_trailer_and_mirror_checks_always_run(branch_jobs):
+    pin = branch_jobs["prepare-merge"]
+    assert "if" not in pin and "needs" not in pin
     for job in REQUIRED_UNGUARDED:
-        assert "if" not in branch_jobs[job] and "needs" not in branch_jobs[job]
+        assert "if" not in branch_jobs[job] and branch_jobs[job]["needs"] == ["prepare-merge"]
 
 
 def test_classifier_job_runs_only_for_pull_requests(branch_jobs):
@@ -271,16 +273,19 @@ def test_classifier_job_runs_only_for_pull_requests(branch_jobs):
 @pytest.mark.parametrize("job", sorted(TEST_JOBS_AFTER_GATES | TEST_JOBS_WITHOUT_GATES))
 def test_test_jobs_skip_only_on_a_docs_only_answer(branch_jobs, job):
     spec = branch_jobs[job]
+    assert "prepare-merge" in spec["needs"]
     assert "docs-only" in spec["needs"]
     gates = sorted(REQUIRED_UNGUARDED) if job in TEST_JOBS_AFTER_GATES else []
-    assert sorted(n for n in spec["needs"] if n != "docs-only") == gates
-    passed = {"trailers": "success", "generated-files": "success"}
+    assert sorted(n for n in spec["needs"] if n not in {"prepare-merge", "docs-only"}) == gates
+    passed = {"prepare-merge": "success", "trailers": "success", "generated-files": "success"}
     for classifier in ("success", "skipped", "failure"):
         results = dict(passed, **{"docs-only": classifier})
         # an empty output (push, skipped or failed classifier) runs the job
         assert evaluate(spec["if"], results, "") is True
         assert evaluate(spec["if"], results, "false") is True
     assert evaluate(spec["if"], dict(passed, **{"docs-only": "success"}), "true") is False
+    # Failed prepare-merge blocks downstream test jobs so mismatched trees never run.
+    assert evaluate(spec["if"], dict(passed, **{"prepare-merge": "failure", "docs-only": "success"}), "false") is False
     for gate in gates:  # unchanged: a failed gate still skips the tests
         assert evaluate(spec["if"], dict(passed, **{gate: "failure", "docs-only": "success"}),
                         "false") is False
@@ -304,7 +309,7 @@ def test_smoke_starts_on_every_pull_request_so_the_reader_guard_runs(branch_jobs
     from scripts.test_auto_deploy_dev_pair import _reader_guard_placement_errors
 
     smoke = branch_jobs["smoke"]
-    assert "if" not in smoke and smoke["needs"] == ["trailers", "generated-files"]
+    assert "if" not in smoke and smoke["needs"] == ["prepare-merge", "trailers", "generated-files"]
     assert _reader_guard_placement_errors(load_workflow(BRANCH_CI)) == []
 
 
@@ -381,7 +386,7 @@ def test_dev_pull_requests_run_the_same_jobs_as_dev_pushes(branch_jobs, job):
     """CI-DEV-PR-SAME-JOB-SET-20261212: the condition reads no event or base branch."""
     condition = branch_jobs[job]["if"]
     assert "github." not in condition
-    passed = {"trailers": "success", "generated-files": "success", "docs-only": "success"}
+    passed = {"prepare-merge": "success", "trailers": "success", "generated-files": "success", "docs-only": "success"}
     assert evaluate(condition, passed, "false") is True  # non docs-only dev pull request
     assert evaluate(condition, passed, "true") is False  # docs-only dev pull request
 

@@ -39,7 +39,7 @@ def test_postgres_suite_reaches_checkout_despite_registry_denial(docs_only: str)
     job = JOBS[PG_JOB]
     assert job["name"] == "Service suites (postgres)"
     assert "container" not in job and "continue-on-error" not in job
-    passed = {"trailers": "success", "generated-files": "success"}
+    passed = {"prepare-merge": "success", "trailers": "success", "generated-files": "success"}
     assert evaluate(job["if"], passed, docs_only) == (docs_only != "true")
     if docs_only == "true":
         return

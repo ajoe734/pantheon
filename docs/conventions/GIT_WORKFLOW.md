@@ -171,11 +171,21 @@ circular dependency with post-approval CI dispatch. `Smoke acceptance` and
 while awaiting review, so GitHub keeps `mergeStateStatus=BLOCKED` and
 `scripts/git/auto_integrator.py` keeps the PR in `waiting` (never `ci-red`).
 Once `approve` (or `operator-accept`) records the exact-head proof tag,
-`scripts/git/github_review_bridge.py` dispatches `.github/workflows/branch-ci.yml`
-for that exact PR head (`expected_head_sha`, `pr_number`, `base_ref=dev`), which
-merges the head into live `origin/dev` before running the full suite. If the
-dispatch call fails transiently, the bridge surfaces `full_ci_dispatch_error`
-and `auto_integrator.py` retries visibly while staying in `waiting`. Pushing a
+`scripts/git/github_review_bridge.py` performs a tri-state check
+(`dispatched` / `not_dispatched` / `unknown`) and dispatches
+`.github/workflows/branch-ci.yml` once per `(pr_number, expected_head_sha)`
+(`base_ref=dev`). Lookup failures are treated as `unknown` (never blindly
+re-dispatched), and duplicate `approve` replays or repeated `labeled` events on
+`delivery:tooling` PRs never double-dispatch. Inside `branch-ci.yml`, the root
+`prepare-merge` job validates the open `dev` PR binding (state, base ref, head
+ref, head SHA) and pins a single `base_sha` and `merge_tree` that all 12
+downstream jobs and both docs-only classifiers share, even if `dev` advances
+mid-run. PR dispatches run in isolated `pr-<pr_number>-<expected_head_sha>`
+concurrency groups with `cancel-in-progress: false`, and `push` runs are
+isolated by `github.event_name` so PR dispatches can never cancel a push run
+sharing the same ref (such as `hotfix/**`). If dispatch fails genuinely, the
+bridge surfaces `full_ci_dispatch_error` and `auto_integrator.py` retries
+visibly while staying in `waiting`. Pushing a
 new commit after approval invalidates the exact-head approval and requires a
 fresh review and full CI run. To run full CI manually before review on an exact
 head:
@@ -186,6 +196,14 @@ gh workflow run branch-ci.yml --ref <task-branch> \
   -f pr_number=<pr-number> \
   -f base_ref=dev
 ```
+
+**First-introduction rollout note:** Before PR #9399 merges and the command
+runtime is promoted past `4ae1b11f63`, the active command runtime's review
+bridge only dispatches `canonical-review-gate.yml`. For PR #9399 itself, trigger
+the full suite once on its exact approved head with the manual command above
+after independent review approval. Once PR #9399 merges and the command runtime
+is promoted, automatic post-approval dispatch and integrator retry are active
+for all subsequent PRs.
 
 `approve` consumes the frozen
 binding and cannot replace it.
@@ -629,7 +647,7 @@ To prevent pull-request CI from saturating GitHub-hosted runners and starving `d
 The 2026-12-09 WP1.6 operator decision ("PR 跑全套＋merge queue", recorded above and in `docs/operations/problem-register.md`) remains preserved for history. Under the 2026-12-27 operator decision, **every `dev` PR still runs the exact same full suite before merge** (with unchanged tests, assertions, timeouts, and branch protection) — only the **timing** changes so pre-review pushes do not burn shared hosted-runner capacity:
 
 1. **Before review (every `dev` PR push):** `.github/workflows/pr-fast-ci.yml` runs `Commit trailers`, `Runtime mirror guard`, and `PR fast checks` (`scripts/ci_fast_checks.py`). `Smoke acceptance` and `Service suites` are intentionally omitted (not skipped or failing placeholders) so GitHub blocks merging until full CI passes and `auto_integrator.py` waits instead of reopening approved PRs as `ci-red`. Reviewers check fast checks only before approving (§ 2.3.1).
-2. **After approval (once per approved head):** `scripts/git/github_review_bridge.py` (`approve` / `operator-accept`) dispatches `.github/workflows/branch-ci.yml` (`expected_head_sha`, `pr_number`, `base_ref=dev`); `canonical-review-gate.yml` does the same for `delivery:tooling` `dev` PRs. Each job merges the exact PR head into live `origin/dev` (`scripts/ci_fast_checks.py prepare-dispatch-merge`), matching GitHub's `pull_request` merge-ref semantics. If dispatch fails, the bridge records `full_ci_dispatch_error` and `auto_integrator.py` retries visibly while staying in `waiting`.
+2. **After approval (once per `(pr_number, head_sha)`):** `scripts/git/github_review_bridge.py` (`approve` / `operator-accept`) checks tri-state dispatch status and dispatches `.github/workflows/branch-ci.yml` (`expected_head_sha`, `pr_number`, `base_ref=dev`) once; `canonical-review-gate.yml` calls `github_review_bridge.py dispatch-full-ci` for `delivery:tooling` `dev` PRs so repeated `labeled` events never double-dispatch. The root `prepare-merge` job validates the open `dev` PR binding and pins a single `base_sha` and `merge_tree` shared by all 12 downstream jobs and both docs-only classifiers, matching GitHub's `pull_request` merge-ref semantics even if `dev` advances mid-run. PR dispatches use isolated `pr-<pr_number>-<expected_head_sha>` concurrency groups with `cancel-in-progress: false`, and `push` runs are isolated by `github.event_name`. If lookup fails (`unknown`), callers wait without re-dispatching; if a genuine POST fails, the bridge records `full_ci_dispatch_error` and `auto_integrator.py` retries visibly while staying in `waiting`.
 3. **Unchanged paths:** `dev`, `master`, `publish/**`, and `hotfix/**` push CI (including the green-commit deploy trigger), `master` PR CI, promote `workflow_dispatch`, and all 5 required status checks in `dev` branch protection remain unchanged. Manual pre-review full CI remains available via `gh workflow run branch-ci.yml --ref <branch> -f expected_head_sha=<sha> -f pr_number=<n> -f base_ref=dev`.
 
 **Inventory of all `.github/workflows/*.yml` with `pull_request` triggers (audited 2026-12-27):**

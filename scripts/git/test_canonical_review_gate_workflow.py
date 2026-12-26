@@ -971,7 +971,25 @@ class WorkflowDispatchContractTests(unittest.TestCase):
             '"$EVENT_NAME" == "pull_request" && "$DELIVERY_CLASS" == "tooling" && "$BASE_REF" == "dev"',
             gate_step["run"],
         )
-        self.assertIn("actions/workflows/branch-ci.yml/dispatches", gate_step["run"])
+        self.assertIn("python3 scripts/git/github_review_bridge.py dispatch-full-ci", gate_step["run"])
+        self.assertIn('--repository "$REPO"', gate_step["run"])
+        self.assertIn('--pr "$PR_NUMBER"', gate_step["run"])
+        self.assertIn('--head-sha "$HEAD_SHA"', gate_step["run"])
+        self.assertIn('--head-branch "$HEAD_REF"', gate_step["run"])
+        self.assertIn('--base "$BASE_REF"', gate_step["run"])
+        self.assertNotIn("actions/workflows/branch-ci.yml/dispatches", gate_step["run"])
+
+        # Simulate repeated labeled events calling the shared deduplicated helper.
+        runner = bridge_tests.FullCiDispatchAfterApprovalTests._FullCiFakeRunner()
+        first = bridge.dispatch_branch_ci_if_needed(
+            runner, repository=REPOSITORY, binding={**bridge_tests.binding(), "pr": 4269}
+        )
+        second = bridge.dispatch_branch_ci_if_needed(
+            runner, repository=REPOSITORY, binding={**bridge_tests.binding(), "pr": 4269}
+        )
+        self.assertEqual(first.status, "dispatched_now")
+        self.assertEqual(second.status, "dispatched")
+        self.assertEqual(len(runner.branch_ci_dispatches), 1)
 
 
 if __name__ == "__main__":

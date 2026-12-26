@@ -20,7 +20,7 @@ import re
 import subprocess
 import sys
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable, Mapping
 
 import yaml
 
@@ -266,14 +266,85 @@ def _write_step_summary(path: str, report: dict[str, Any]) -> None:
         handle.write("\n".join(lines) + "\n")
 
 
+def _fetch_pull_request(repo: str, pr_number: int) -> Mapping[str, Any]:
+    cleaned_repo = str(repo or "").strip()
+    if not cleaned_repo or "/" not in cleaned_repo:
+        raise ValueError(f"repository slug 'owner/repo' is required to validate PR #{pr_number}")
+    proc = subprocess.run(
+        ["gh", "api", f"repos/{cleaned_repo}/pulls/{pr_number}"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if proc.returncode != 0:
+        detail = (proc.stderr or proc.stdout or f"gh api pulls/{pr_number} failed").strip()
+        raise RuntimeError(f"failed to load PR #{pr_number} from {cleaned_repo}: {detail}")
+    try:
+        payload = json.loads(proc.stdout)
+    except json.JSONDecodeError as exc:
+        raise RuntimeError(f"PR #{pr_number} response was not valid JSON: {exc}") from exc
+    if not isinstance(payload, Mapping):
+        raise RuntimeError(f"PR #{pr_number} response must be a JSON object")
+    return payload
+
+
+def _validate_open_pr_binding(
+    pr: Mapping[str, Any],
+    *,
+    pr_number: int,
+    expected_head_sha: str,
+    expected_base_ref: str,
+    expected_head_ref: str,
+) -> None:
+    if not isinstance(pr, Mapping):
+        raise RuntimeError(f"PR #{pr_number} payload must be a mapping")
+    state = str(pr.get("state") or "").strip().lower()
+    if state != "open":
+        raise RuntimeError(f"PR #{pr_number} must be open, got {state or 'unknown'!r}")
+    base = pr.get("base")
+    head = pr.get("head")
+    if not isinstance(base, Mapping) or not isinstance(head, Mapping):
+        raise RuntimeError(f"PR #{pr_number} payload missing base/head metadata")
+    pr_base_ref = str(base.get("ref") or "").strip()
+    if pr_base_ref != expected_base_ref:
+        raise RuntimeError(
+            f"PR #{pr_number} base ref mismatch: expected {expected_base_ref!r}, got {pr_base_ref!r}"
+        )
+    pr_head_ref = str(head.get("ref") or "").strip()
+    if pr_head_ref != expected_head_ref:
+        raise RuntimeError(
+            f"PR #{pr_number} head ref mismatch: expected {expected_head_ref!r}, got {pr_head_ref!r}"
+        )
+    pr_head_sha = str(head.get("sha") or "").strip().lower()
+    if pr_head_sha != expected_head_sha:
+        raise RuntimeError(
+            f"PR #{pr_number} head SHA mismatch: expected {expected_head_sha}, got {pr_head_sha!r}"
+        )
+
+
+def _write_github_output(path: str, values: Mapping[str, str]) -> None:
+    with open(path, "a", encoding="utf-8") as handle:
+        for key, value in values.items():
+            handle.write(f"{key}={value}\n")
+
+
 def prepare_dispatch_merge(
     *,
     event: str,
     expected_head_sha: str,
     pr_number: str = "",
     base_ref: str = "dev",
+    ref_name: str = "",
+    github_sha: str = "",
+    repo: str = "",
+    pin_base: bool = False,
+    pinned_base_sha: str = "",
+    expected_merge_tree: str = "",
+    require_pinned_base: bool = False,
+    github_output: str = "",
     update_submodules: bool = False,
     root: Path = REPO_ROOT,
+    pr_loader: Callable[[str, int], Mapping[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """Prepare a detached merge commit ``[base_tip, expected_head_sha]``."""
     event_name = str(event or "").strip()
@@ -286,7 +357,17 @@ def prepare_dispatch_merge(
         raise ValueError(f"expected_head_sha must be 40 lowercase hex, got {expected_head_sha!r}")
     if not pr_num.isdigit() or int(pr_num) <= 0:
         raise ValueError(f"pr_number must be a positive integer, got {pr_number!r}")
+    pr_int = int(pr_num)
     safe_base = _validate_safe_base_ref(base_ref)
+    if safe_base != "dev":
+        raise ValueError(f"PR workflow_dispatch base_ref must be 'dev', got {base_ref!r}")
+
+    if github_sha:
+        gh_sha = str(github_sha).strip().lower()
+        if gh_sha != head_sha:
+            raise RuntimeError(
+                f"dispatch github.sha mismatch: expected {head_sha}, got {gh_sha}"
+            )
 
     actual_head = _git(root, "rev-parse", "HEAD").stdout.strip().lower()
     if actual_head != head_sha:
@@ -294,14 +375,66 @@ def prepare_dispatch_merge(
             f"checkout HEAD mismatch: expected {head_sha}, got {actual_head}"
         )
 
-    is_shallow = _git(root, "rev-parse", "--is-shallow-repository").stdout.strip().lower()
-    if is_shallow == "true":
-        _git(root, "fetch", "--no-tags", "--unshallow", "origin")
-    _git(root, "fetch", "--no-tags", "origin", safe_base)
+    expected_tree = str(expected_merge_tree or "").strip().lower()
+    if expected_tree and not OID_RE.fullmatch(expected_tree):
+        raise ValueError(
+            f"expected_merge_tree must be 40 lowercase hex, got {expected_merge_tree!r}"
+        )
 
-    base_tip = _git(root, "rev-parse", f"origin/{safe_base}").stdout.strip().lower()
-    if not OID_RE.fullmatch(base_tip):
-        raise RuntimeError(f"could not resolve origin/{safe_base} to a commit SHA")
+    if pin_base:
+        cleaned_ref_name = str(ref_name or "").strip()
+        if (
+            not cleaned_ref_name
+            or cleaned_ref_name in {"dev", "master"}
+            or cleaned_ref_name.startswith(("publish/", "promote/"))
+        ):
+            raise ValueError(
+                f"PR workflow_dispatch ref_name must be a PR branch, got {ref_name!r}"
+            )
+        loader = pr_loader or _fetch_pull_request
+        pr_payload = loader(repo, pr_int)
+        _validate_open_pr_binding(
+            pr_payload,
+            pr_number=pr_int,
+            expected_head_sha=head_sha,
+            expected_base_ref=safe_base,
+            expected_head_ref=cleaned_ref_name,
+        )
+        is_shallow = _git(root, "rev-parse", "--is-shallow-repository").stdout.strip().lower()
+        if is_shallow == "true":
+            _git(root, "fetch", "--no-tags", "--unshallow", "origin")
+        _git(root, "fetch", "--no-tags", "origin", safe_base)
+        base_tip = _git(root, "rev-parse", f"origin/{safe_base}").stdout.strip().lower()
+        if not OID_RE.fullmatch(base_tip):
+            raise RuntimeError(f"could not resolve origin/{safe_base} to a commit SHA")
+    elif require_pinned_base or pinned_base_sha:
+        pinned = str(pinned_base_sha or "").strip().lower()
+        if not OID_RE.fullmatch(pinned):
+            raise ValueError(
+                f"pinned_base_sha must be 40 lowercase hex, got {pinned_base_sha!r}"
+            )
+        if require_pinned_base and not expected_tree:
+            raise ValueError(
+                "expected_merge_tree is required when require_pinned_base is set"
+            )
+        if not _commit_exists(root, pinned):
+            is_shallow = _git(root, "rev-parse", "--is-shallow-repository").stdout.strip().lower()
+            if is_shallow == "true":
+                _git(root, "fetch", "--no-tags", "--unshallow", "origin")
+            _git(root, "fetch", "--no-tags", "origin", safe_base, check=False)
+            if not _commit_exists(root, pinned):
+                _git(root, "fetch", "--no-tags", "origin", pinned, check=False)
+        if not _commit_exists(root, pinned):
+            raise RuntimeError(f"pinned base commit {pinned} is not available locally")
+        base_tip = pinned
+    else:
+        is_shallow = _git(root, "rev-parse", "--is-shallow-repository").stdout.strip().lower()
+        if is_shallow == "true":
+            _git(root, "fetch", "--no-tags", "--unshallow", "origin")
+        _git(root, "fetch", "--no-tags", "origin", safe_base)
+        base_tip = _git(root, "rev-parse", f"origin/{safe_base}").stdout.strip().lower()
+        if not OID_RE.fullmatch(base_tip):
+            raise RuntimeError(f"could not resolve origin/{safe_base} to a commit SHA")
 
     _git(root, "checkout", "--detach", base_tip)
     merge_proc = _git(
@@ -333,16 +466,30 @@ def prepare_dispatch_merge(
             f"prepared merge parents mismatch: expected [{base_tip}, {head_sha}], got {parents}"
         )
 
+    merge_tree = _git(root, "rev-parse", "HEAD^{tree}").stdout.strip().lower()
+    if expected_tree and merge_tree != expected_tree:
+        raise RuntimeError(
+            f"prepared merge tree mismatch: expected {expected_tree}, got {merge_tree}"
+        )
+
     if update_submodules and (root / ".gitmodules").is_file():
         _git(root, "submodule", "update", "--init", "--recursive")
 
+    if github_output:
+        _write_github_output(
+            github_output,
+            {"base_sha": base_tip, "merge_tree": merge_tree},
+        )
+
     return {
         "merged": True,
-        "pr_number": int(pr_num),
+        "pr_number": pr_int,
         "base_ref": safe_base,
+        "base_sha": base_tip,
         "base_tip": base_tip,
         "head_sha": head_sha,
         "merge_commit": merge_commit,
+        "merge_tree": merge_tree,
         "parents": parents,
     }
 
@@ -367,6 +514,14 @@ def build_parser() -> argparse.ArgumentParser:
     merge_p.add_argument("--expected-head-sha", default="")
     merge_p.add_argument("--pr-number", default="")
     merge_p.add_argument("--base-ref", default="dev")
+    merge_p.add_argument("--ref-name", default="")
+    merge_p.add_argument("--github-sha", default="")
+    merge_p.add_argument("--repo", default="")
+    merge_p.add_argument("--pin-base", action="store_true")
+    merge_p.add_argument("--pinned-base-sha", default="")
+    merge_p.add_argument("--expected-merge-tree", default="")
+    merge_p.add_argument("--require-pinned-base", action="store_true")
+    merge_p.add_argument("--github-output", default="")
     merge_p.add_argument("--update-submodules", action="store_true")
     merge_p.add_argument("--repo-root", default=str(REPO_ROOT))
 
@@ -386,6 +541,14 @@ def main(argv: list[str] | None = None) -> int:
                 expected_head_sha=args.expected_head_sha,
                 pr_number=args.pr_number,
                 base_ref=args.base_ref,
+                ref_name=args.ref_name,
+                github_sha=args.github_sha,
+                repo=args.repo,
+                pin_base=bool(args.pin_base),
+                pinned_base_sha=args.pinned_base_sha,
+                expected_merge_tree=args.expected_merge_tree,
+                require_pinned_base=bool(args.require_pinned_base),
+                github_output=args.github_output,
                 update_submodules=bool(args.update_submodules),
                 root=Path(args.repo_root),
             )

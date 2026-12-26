@@ -192,6 +192,190 @@ def test_pr_fast_ci_workflow_contract_and_no_skipped_required_placeholders() -> 
         assert int(job.get("timeout-minutes") or 0) <= 10
 
 
+def test_prepare_dispatch_merge_pins_base_and_tree_across_mid_run_dev_advances(tmp_path: Path) -> None:
+    origin, work = _init_repo_with_origin(tmp_path)
+    _git(work, "checkout", "-b", "task/PIN-1")
+    (work / "docs").mkdir(parents=True, exist_ok=True)
+    (work / "docs" / "fixture-note.md").write_text("note\n", encoding="utf-8")
+    _git(work, "add", "-A")
+    _git(work, "commit", "-m", "add fixture note")
+    pr_head = _git(work, "rev-parse", "HEAD")
+    _git(work, "push", "-u", "origin", "task/PIN-1")
+
+    def open_pr_loader(repo: str, pr_number: int) -> dict:
+        assert repo == "ajoe734/pantheon"
+        assert pr_number == 77
+        return {
+            "state": "open",
+            "base": {"ref": "dev"},
+            "head": {"ref": "task/PIN-1", "sha": pr_head},
+        }
+
+    # Pin job runs before dev advances (no reader yet -> docs_only=True).
+    gh_out = tmp_path / "pin_output"
+    _git(work, "checkout", "--detach", pr_head)
+    pinned = fast.prepare_dispatch_merge(
+        event="workflow_dispatch",
+        expected_head_sha=pr_head,
+        pr_number="77",
+        base_ref="dev",
+        ref_name="task/PIN-1",
+        github_sha=pr_head,
+        repo="ajoe734/pantheon",
+        pin_base=True,
+        github_output=str(gh_out),
+        root=work,
+        pr_loader=open_pr_loader,
+    )
+    assert pinned["merged"] is True
+    assert gh_out.read_text(encoding="utf-8") == (
+        f"base_sha={pinned['base_sha']}\nmerge_tree={pinned['merge_tree']}\n"
+    )
+
+    # Advance origin/dev mid-run with reader.py referencing docs/fixture-note.md.
+    advancer = tmp_path / "advancer"
+    subprocess.run(["git", "clone", str(origin), str(advancer)], check=True, capture_output=True)
+    _git(advancer, "config", "user.email", "ci@example.invalid")
+    _git(advancer, "config", "user.name", "CI")
+    (advancer / "reader.py").write_text("open('docs/fixture-note.md')\n", encoding="utf-8")
+    _git(advancer, "add", "-A")
+    _git(advancer, "commit", "-m", "add reader referencing fixture note")
+    _git(advancer, "push", "origin", "dev")
+
+    # Two independent downstream checkouts (simulating docs-only and smoke) MUST
+    # build the exact same tree and classify identically (docs_only=True, no reader.py).
+    trees: list[str] = []
+    classifications: list[dict] = []
+    for name in ("job_docs_only", "job_smoke"):
+        job_dir = tmp_path / name
+        subprocess.run(["git", "clone", str(origin), str(job_dir)], check=True, capture_output=True)
+        _git(job_dir, "checkout", "--detach", pr_head)
+        res = fast.prepare_dispatch_merge(
+            event="workflow_dispatch",
+            expected_head_sha=pr_head,
+            pr_number="77",
+            base_ref="dev",
+            pinned_base_sha=pinned["base_sha"],
+            expected_merge_tree=pinned["merge_tree"],
+            require_pinned_base=True,
+            root=job_dir,
+        )
+        assert res["base_sha"] == pinned["base_sha"]
+        assert res["merge_tree"] == pinned["merge_tree"]
+        assert not (job_dir / "reader.py").exists()
+        trees.append(res["merge_tree"])
+        classifications.append(docs.classify("pull_request", "HEAD", pr_head, job_dir))
+
+    assert trees == [pinned["merge_tree"], pinned["merge_tree"]]
+    assert classifications[0]["docs_only"] is True
+    assert classifications[1]["docs_only"] is True
+
+    # Reverse case: pin AFTER reader.py landed on dev, then remove reader.py on origin/dev.
+    pin2_dir = tmp_path / "pin2"
+    subprocess.run(["git", "clone", str(origin), str(pin2_dir)], check=True, capture_output=True)
+    _git(pin2_dir, "checkout", "--detach", pr_head)
+    pinned2 = fast.prepare_dispatch_merge(
+        event="workflow_dispatch",
+        expected_head_sha=pr_head,
+        pr_number="77",
+        base_ref="dev",
+        ref_name="task/PIN-1",
+        github_sha=pr_head,
+        repo="ajoe734/pantheon",
+        pin_base=True,
+        root=pin2_dir,
+        pr_loader=open_pr_loader,
+    )
+    (advancer / "reader.py").unlink()
+    _git(advancer, "add", "-A")
+    _git(advancer, "commit", "-m", "remove reader")
+    _git(advancer, "push", "origin", "dev")
+
+    after_dir = tmp_path / "job_after_remove"
+    subprocess.run(["git", "clone", str(origin), str(after_dir)], check=True, capture_output=True)
+    _git(after_dir, "checkout", "--detach", pr_head)
+    res2 = fast.prepare_dispatch_merge(
+        event="workflow_dispatch",
+        expected_head_sha=pr_head,
+        pr_number="77",
+        base_ref="dev",
+        pinned_base_sha=pinned2["base_sha"],
+        expected_merge_tree=pinned2["merge_tree"],
+        require_pinned_base=True,
+        root=after_dir,
+    )
+    assert res2["merge_tree"] == pinned2["merge_tree"]
+    assert (after_dir / "reader.py").is_file()
+    assert docs.classify("pull_request", "HEAD", pr_head, after_dir)["docs_only"] is False
+
+
+def test_prepare_dispatch_merge_rejects_wrong_base_pr_state_branch_head_and_tree(tmp_path: Path) -> None:
+    _, work = _init_repo_with_origin(tmp_path)
+    _git(work, "checkout", "-b", "task/BAD-PR")
+    (work / "note.md").write_text("hi\n", encoding="utf-8")
+    _git(work, "add", "-A")
+    _git(work, "commit", "-m", "note")
+    pr_head = _git(work, "rev-parse", "HEAD")
+    _git(work, "checkout", "--detach", pr_head)
+
+    for bad_base in ("other", "master", "feature/x"):
+        with pytest.raises(ValueError, match="base_ref must be 'dev'"):
+            fast.prepare_dispatch_merge(
+                event="workflow_dispatch",
+                expected_head_sha=pr_head,
+                pr_number="12",
+                base_ref=bad_base,
+                root=work,
+            )
+
+    # Wrong PR state / base / head branch / head SHA
+    bad_payloads = [
+        ({"state": "closed", "base": {"ref": "dev"}, "head": {"ref": "task/BAD-PR", "sha": pr_head}}, "must be open"),
+        ({"state": "open", "base": {"ref": "master"}, "head": {"ref": "task/BAD-PR", "sha": pr_head}}, "base ref mismatch"),
+        ({"state": "open", "base": {"ref": "dev"}, "head": {"ref": "task/OTHER", "sha": pr_head}}, "head ref mismatch"),
+        ({"state": "open", "base": {"ref": "dev"}, "head": {"ref": "task/BAD-PR", "sha": "0" * 40}}, "head SHA mismatch"),
+    ]
+    for payload, expected_err in bad_payloads:
+        with pytest.raises(RuntimeError, match=expected_err):
+            fast.prepare_dispatch_merge(
+                event="workflow_dispatch",
+                expected_head_sha=pr_head,
+                pr_number="12",
+                base_ref="dev",
+                ref_name="task/BAD-PR",
+                github_sha=pr_head,
+                repo="ajoe734/pantheon",
+                pin_base=True,
+                root=work,
+                pr_loader=lambda _r, _n, p=payload: p,
+            )
+
+    # Missing pinned_base_sha or mismatched merge tree must fail closed.
+    with pytest.raises(ValueError, match="pinned_base_sha"):
+        fast.prepare_dispatch_merge(
+            event="workflow_dispatch",
+            expected_head_sha=pr_head,
+            pr_number="12",
+            base_ref="dev",
+            require_pinned_base=True,
+            expected_merge_tree="a" * 40,
+            root=work,
+        )
+
+    base_sha = _git(work, "rev-parse", "origin/dev")
+    with pytest.raises(RuntimeError, match="prepared merge tree mismatch"):
+        fast.prepare_dispatch_merge(
+            event="workflow_dispatch",
+            expected_head_sha=pr_head,
+            pr_number="12",
+            base_ref="dev",
+            pinned_base_sha=base_sha,
+            expected_merge_tree="f" * 40,
+            require_pinned_base=True,
+            root=work,
+        )
+
+
 def test_branch_ci_workflow_has_no_duplicate_keys_and_valid_dispatch_inputs() -> None:
     wf = _load_yaml(BRANCH_CI)
     triggers = wf.get("on") or wf.get(True)
@@ -202,3 +386,24 @@ def test_branch_ci_workflow_has_no_duplicate_keys_and_valid_dispatch_inputs() ->
     assert inputs["expected_head_sha"]["required"] is True
     for optional_name in ("promote_pr_number", "pr_number", "base_ref"):
         assert inputs[optional_name]["required"] is False
+
+    # Pin job contract & all 12 downstream jobs consuming pinned base_sha/merge_tree.
+    pin_job = wf["jobs"]["prepare-merge"]
+    assert "if" not in pin_job
+    assert "needs" not in pin_job
+    assert pin_job["permissions"] == {"contents": "read", "pull-requests": "read"}
+    assert set(pin_job["outputs"]) == {"base_sha", "merge_tree"}
+    downstream = [jid for jid in wf["jobs"] if jid not in {"prepare-merge", "service-suites"}]
+    assert len(downstream) == 12
+    for jid in downstream:
+        job = wf["jobs"][jid]
+        assert "prepare-merge" in (job.get("needs") or []), jid
+        prep_step = next(s for s in job["steps"] if s.get("name") == "Prepare merged PR tree")
+        for flag in ("--pinned-base-sha", "--expected-merge-tree", "--require-pinned-base"):
+            assert flag in prep_step["run"], f"{jid} missing {flag}"
+
+    # Per-(PR, head) concurrency isolation & PR# run-name.
+    assert "PR#{1}" in wf["run-name"]
+    assert "format('pr-{0}-{1}', inputs.pr_number, inputs.expected_head_sha)" in wf["concurrency"]["group"]
+    assert "format('{0}-{1}', github.event_name, github.ref)" in wf["concurrency"]["group"]
+    assert "!(github.event_name == 'workflow_dispatch' && inputs.pr_number != '')" in wf["concurrency"]["cancel-in-progress"]

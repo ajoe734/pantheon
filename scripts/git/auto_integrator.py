@@ -1031,7 +1031,8 @@ def has_full_ci_check_in_rollup(rollup: Any) -> bool:
         if name in FULL_CI_REQUIRED_CONTEXTS:
             return True
         if workflow_name in github_review_bridge.BRANCH_CI_WORKFLOW_NAMES and (
-            name.startswith("Service suites")
+            name == "Pin dispatch merge base"
+            or name.startswith("Service suites")
             or name in {"Python packaging provision", "Research suite", "Test inventory guard"}
             or name.startswith("Test sweep")
         ):
@@ -1039,59 +1040,50 @@ def has_full_ci_check_in_rollup(rollup: Any) -> bool:
     return False
 
 
+def inspect_full_ci_dispatch_state(
+    json_runner: GitHubJsonCommandRunner,
+    *,
+    repository: str,
+    binding: github_review_bridge.ReviewBinding,
+    now: float | None = None,
+) -> github_review_bridge.FullCiDispatchState:
+    """Return tri-state dispatch status for ``(binding.pr, binding.head_sha)``."""
+
+    return github_review_bridge.inspect_branch_ci_dispatch_state(
+        json_runner,
+        repository=repository,
+        binding=binding,
+        now=now,
+        active_max_age_seconds=FULL_CI_REDISPATCH_ACTIVE_MAX_AGE_SECONDS,
+        recent_min_interval_seconds=FULL_CI_REDISPATCH_MIN_INTERVAL_SECONDS,
+    )
+
+
 def outstanding_full_ci_dispatch_wait(
     json_runner: GitHubJsonCommandRunner,
     *,
     repository: str,
     head_sha: str,
+    pr_number: int = 0,
+    head_branch: str = "",
+    base: str = "dev",
     now: float | None = None,
 ) -> str | None:
-    """Describe an active/recent dispatched Branch CI Gate run for ``head_sha``."""
+    """Describe why full Branch CI should NOT be re-dispatched (dispatched or unknown)."""
 
-    current = time.time() if now is None else now
-    try:
-        workflow_id = github_review_bridge._branch_ci_workflow_id(
-            json_runner, repository=repository
-        )
-        if workflow_id is None:
-            return None
-        payload = json_runner.run_json(
-            [
-                "gh",
-                "api",
-                f"repos/{repository}/actions/workflows/{workflow_id}/runs"
-                "?event=workflow_dispatch&per_page=100",
-            ]
-        )
-    except Exception:
-        return None
-    runs = payload.get("workflow_runs") if isinstance(payload, Mapping) else None
-    if not isinstance(runs, list):
-        return None
-    target_sha = head_sha.lower()
-    for run in runs:
-        if not isinstance(run, Mapping):
-            continue
-        run_head = str(run.get("head_sha") or "").strip().lower()
-        title = str(run.get("display_title") or run.get("name") or "")
-        if run_head != target_sha and target_sha not in title.lower():
-            continue
-        created = _parse_github_timestamp(run.get("created_at"))
-        if created is None:
-            continue
-        age = max(0.0, current - created)
-        status = str(run.get("status") or "").lower()
-        if status in GATE_REDISPATCH_ACTIVE_STATUSES:
-            if age < FULL_CI_REDISPATCH_ACTIVE_MAX_AGE_SECONDS:
-                return (
-                    f"dispatched full CI run {run.get('id')} is {status} "
-                    f"({int(age // 60)}m old)"
-                )
-        elif age < FULL_CI_REDISPATCH_MIN_INTERVAL_SECONDS:
-            return (
-                f"full CI run {run.get('id')} was dispatched {int(age // 60)}m ago "
-                f"({status or 'unknown'})"
-            )
+    binding = github_review_bridge.ReviewBinding(
+        pr=int(pr_number),
+        head_sha=head_sha,
+        head_branch=head_branch,
+        base=base,
+    )
+    state = inspect_full_ci_dispatch_state(
+        json_runner, repository=repository, binding=binding, now=now
+    )
+    if state.status == github_review_bridge.FULL_CI_STATUS_DISPATCHED:
+        return state.detail
+    if state.status == github_review_bridge.FULL_CI_STATUS_UNKNOWN:
+        return f"full CI dispatch state unknown ({state.detail})"
     return None
 
 
@@ -3705,16 +3697,44 @@ def integrate_candidate(
                 base=base,
             )
             json_runner = GitHubJsonCommandRunner(runner, root=target_root)
-            outstanding_wait = outstanding_full_ci_dispatch_wait(
-                json_runner, repository=repo_slug, head_sha=decision.head_oid
+            dispatch_state = inspect_full_ci_dispatch_state(
+                json_runner, repository=repo_slug, binding=binding
             )
-            if outstanding_wait is not None:
+            if dispatch_state.status == github_review_bridge.FULL_CI_STATUS_DISPATCHED:
                 detail = (
                     f"PR #{number} checks are {checks.state}; not merging. "
                     f"Full Branch CI checks ({', '.join(missing_full)}) "
                     f"are unreported; not re-dispatching full Branch CI for "
-                    f"{decision.head_oid[:12]}: {outstanding_wait}; waiting."
+                    f"{decision.head_oid[:12]}: {dispatch_state.detail}; waiting."
                 )
+                return IntegrationResult(
+                    candidate.task_id,
+                    "waiting",
+                    detail,
+                    number,
+                    url,
+                    dry_run=not execute,
+                    commands=runner.commands[:],
+                )
+            if dispatch_state.status == github_review_bridge.FULL_CI_STATUS_UNKNOWN:
+                detail = (
+                    f"PR #{number} checks are {checks.state}; not merging. "
+                    f"Full Branch CI checks ({', '.join(missing_full)}) "
+                    f"are unreported; full Branch CI dispatch state is unknown "
+                    f"({dispatch_state.detail}); waiting to re-check without re-dispatching."
+                )
+                return IntegrationResult(
+                    candidate.task_id,
+                    "waiting",
+                    detail,
+                    number,
+                    url,
+                    dry_run=not execute,
+                    commands=runner.commands[:],
+                )
+            if dispatch_state.status == github_review_bridge.FULL_CI_STATUS_UNSUPPORTED:
+                detail = f"PR #{number} checks are {checks.state}; not merging."
+                detail += ignored_diagnostic_note(checks)
                 return IntegrationResult(
                     candidate.task_id,
                     "waiting",
@@ -3733,6 +3753,7 @@ def integrate_candidate(
                         repository=repo_slug,
                         binding=binding,
                         required=True,
+                        prechecked_state=dispatch_state,
                     )
                 except Exception as exc:
                     dispatch_error = str(exc)

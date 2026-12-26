@@ -156,10 +156,11 @@ jobs:
             exit "$gate_rc"
           fi
           if [[ "$gate_rc" -eq 0 && "$EVENT_NAME" == "pull_request" && "$DELIVERY_CLASS" == "tooling" && "$BASE_REF" == "dev" && -n "$PR_NUMBER" ]]; then
-            echo "Dispatching full Branch CI Gate for delivery:tooling PR #${PR_NUMBER} (${HEAD_REF} @ ${HEAD_SHA})"
-            gh api --method POST "repos/${REPO}/actions/workflows/branch-ci.yml/dispatches" \
-              -f ref="$HEAD_REF" \
-              -f "inputs[expected_head_sha]=${HEAD_SHA}" \
-              -f "inputs[pr_number]=${PR_NUMBER}" \
-              -f "inputs[base_ref]=${BASE_REF}"
+            echo "Ensuring full Branch CI Gate is dispatched once for delivery:tooling PR #${PR_NUMBER} (${HEAD_REF} @ ${HEAD_SHA})"
+            python3 scripts/git/github_review_bridge.py dispatch-full-ci \
+              --repository "$REPO" \
+              --pr "$PR_NUMBER" \
+              --head-sha "$HEAD_SHA" \
+              --head-branch "$HEAD_REF" \
+              --base "$BASE_REF"
           fi

@@ -7559,7 +7559,20 @@ class FullCiPostApprovalDispatchTests(unittest.TestCase):
         ]
         self.assertTrue(auto_integrator.has_full_ci_check_in_rollup(rollup))
 
-    def test_outstanding_full_ci_dispatch_wait_matches_head_and_respects_age(self) -> None:
+    def test_pin_dispatch_merge_base_in_rollup_prevents_redispatch(self) -> None:
+        rollup = self._fast_only_rollup() + [
+            {
+                "__typename": "CheckRun",
+                "name": "Pin dispatch merge base",
+                "workflowName": "Branch CI Gate",
+                "status": "QUEUED",
+                "conclusion": "",
+                "isRequired": False,
+            }
+        ]
+        self.assertTrue(auto_integrator.has_full_ci_check_in_rollup(rollup))
+
+    def test_outstanding_full_ci_dispatch_wait_matches_pr_head_and_is_unknown_safe(self) -> None:
         head = "a" * 40
         now = 1_800_000_000.0
         from datetime import datetime, timezone
@@ -7568,8 +7581,9 @@ class FullCiPostApprovalDispatchTests(unittest.TestCase):
             return datetime.fromtimestamp(now - age_seconds, tz=timezone.utc).isoformat().replace("+00:00", "Z")
 
         class FakeJsonRunner:
-            def __init__(self, runs: list[dict[str, Any]]) -> None:
+            def __init__(self, runs: Any, *, query_error: str = "") -> None:
                 self.runs = runs
+                self.query_error = query_error
 
             def run_json(self, args: Sequence[str], **kwargs: Any) -> Any:
                 joined = " ".join(str(a) for a in args)
@@ -7579,34 +7593,94 @@ class FullCiPostApprovalDispatchTests(unittest.TestCase):
                             {"id": 12345, "name": "Branch CI Gate", "state": "active"}
                         ]
                     }
-                return {"workflow_runs": self.runs}
+                if self.query_error:
+                    raise RuntimeError(self.query_error)
+                if isinstance(self.runs, list):
+                    return {"workflow_runs": self.runs}
+                return self.runs
 
-        # Active queued run within 90m -> wait
+        binding = auto_integrator.github_review_bridge.ReviewBinding(
+            pr=777, head_sha=head, head_branch="task/T-777", base="dev"
+        )
+
+        # Active queued run within 90m -> dispatched
+        self.assertEqual(
+            auto_integrator.inspect_full_ci_dispatch_state(
+                FakeJsonRunner([{"id": 1, "head_sha": head, "display_title": f"Branch CI Gate PR#777 {head}", "status": "queued", "created_at": ts(300)}]),
+                repository="ajoe734/pantheon",
+                binding=binding,
+                now=now,
+            ).status,
+            "dispatched",
+        )
+        # Succeeded run -> dispatched
+        self.assertEqual(
+            auto_integrator.inspect_full_ci_dispatch_state(
+                FakeJsonRunner([{"id": 4, "head_sha": head, "display_title": f"Branch CI Gate PR#777 {head}", "status": "completed", "conclusion": "success", "created_at": ts(3600)}]),
+                repository="ajoe734/pantheon",
+                binding=binding,
+                now=now,
+            ).status,
+            "dispatched",
+        )
+        # Different PR number sharing same head_sha -> not_dispatched
+        self.assertEqual(
+            auto_integrator.inspect_full_ci_dispatch_state(
+                FakeJsonRunner([{"id": 5, "head_sha": head, "display_title": f"Branch CI Gate PR#888 {head}", "status": "queued", "created_at": ts(60)}]),
+                repository="ajoe734/pantheon",
+                binding=binding,
+                now=now,
+            ).status,
+            "not_dispatched",
+        )
+        # Recently completed failed run (< 10m) -> dispatched (wait cooldown)
         self.assertIsNotNone(
             auto_integrator.outstanding_full_ci_dispatch_wait(
-                FakeJsonRunner([{"id": 1, "head_sha": head, "status": "queued", "created_at": ts(300)}]),
+                FakeJsonRunner([{"id": 2, "head_sha": head, "display_title": f"Branch CI Gate PR#777 {head}", "status": "completed", "conclusion": "failure", "created_at": ts(120)}]),
                 repository="ajoe734/pantheon",
                 head_sha=head,
+                pr_number=777,
+                head_branch="task/T-777",
                 now=now,
             )
         )
-        # Recently completed run (< 10m) -> wait
-        self.assertIsNotNone(
-            auto_integrator.outstanding_full_ci_dispatch_wait(
-                FakeJsonRunner([{"id": 2, "head_sha": head, "status": "completed", "created_at": ts(120)}]),
-                repository="ajoe734/pantheon",
-                head_sha=head,
-                now=now,
-            )
-        )
-        # Stale completed run (> 10m) -> allow retry
+        # Stale completed failed run (> 10m) -> not_dispatched (allow retry)
         self.assertIsNone(
             auto_integrator.outstanding_full_ci_dispatch_wait(
-                FakeJsonRunner([{"id": 3, "head_sha": head, "status": "completed", "created_at": ts(1200)}]),
+                FakeJsonRunner([{"id": 3, "head_sha": head, "display_title": f"Branch CI Gate PR#777 {head}", "status": "completed", "conclusion": "failure", "created_at": ts(1200)}]),
                 repository="ajoe734/pantheon",
                 head_sha=head,
+                pr_number=777,
+                head_branch="task/T-777",
                 now=now,
             )
+        )
+        # Runs API error -> unknown (NEVER treated as no run!)
+        err_state = auto_integrator.inspect_full_ci_dispatch_state(
+            FakeJsonRunner([], query_error="HTTP 503 Service Unavailable"),
+            repository="ajoe734/pantheon",
+            binding=binding,
+            now=now,
+        )
+        self.assertEqual(err_state.status, "unknown")
+        self.assertIsNotNone(
+            auto_integrator.outstanding_full_ci_dispatch_wait(
+                FakeJsonRunner([], query_error="HTTP 503"),
+                repository="ajoe734/pantheon",
+                head_sha=head,
+                pr_number=777,
+                now=now,
+            )
+        )
+        # Malformed payload -> unknown
+        self.assertEqual(
+            auto_integrator.inspect_full_ci_dispatch_state(
+                FakeJsonRunner({"unexpected": True}),
+                repository="ajoe734/pantheon",
+                binding=binding,
+                now=now,
+            ).status,
+            "unknown",
         )
 
     def test_integrate_task_dispatches_full_ci_instead_of_ci_red_and_retries_on_failure(self) -> None:
@@ -7631,14 +7705,29 @@ class FullCiPostApprovalDispatchTests(unittest.TestCase):
             "review_gate": {"github_review_bridge_required": True, "github_review_identity": "shared"},
             "branch_workflow": {"task_pr": {"required_status_checks": list(self.REQUIRED)}},
         }
+        bridge_mod = auto_integrator.github_review_bridge
+        not_dispatched = bridge_mod.FullCiDispatchState(
+            status=bridge_mod.FULL_CI_STATUS_NOT_DISPATCHED,
+            detail="confirmed none",
+            workflow_id="12345",
+        )
+        unknown_state = bridge_mod.FullCiDispatchState(
+            status=bridge_mod.FULL_CI_STATUS_UNKNOWN,
+            detail="HTTP 503",
+            workflow_id="12345",
+        )
+        dispatched_state = bridge_mod.FullCiDispatchState(
+            status=bridge_mod.FULL_CI_STATUS_DISPATCHED,
+            detail="run 99 queued",
+            workflow_id="12345",
+            run_id=99,
+        )
+
+        # Confirmed not_dispatched -> POST once and wait.
         with (
-            mock.patch.object(auto_integrator, "outstanding_full_ci_dispatch_wait", return_value=None),
+            mock.patch.object(auto_integrator, "inspect_full_ci_dispatch_state", return_value=not_dispatched),
             mock.patch.object(auto_integrator, "open_unblock_task") as open_unblock,
-            mock.patch.object(
-                auto_integrator.github_review_bridge,
-                "_dispatch_branch_ci_workflow",
-                return_value=True,
-            ) as dispatch_mock,
+            mock.patch.object(bridge_mod, "_dispatch_branch_ci_workflow", return_value=True) as dispatch_mock,
         ):
             result = auto_integrator.integrate_candidate(
                 candidate,
@@ -7655,14 +7744,54 @@ class FullCiPostApprovalDispatchTests(unittest.TestCase):
         dispatch_mock.assert_called_once()
         open_unblock.assert_not_called()
 
+        # Unknown state (lookup failure) -> NEVER dispatch, stay waiting.
+        with (
+            mock.patch.object(auto_integrator, "inspect_full_ci_dispatch_state", return_value=unknown_state),
+            mock.patch.object(auto_integrator, "open_unblock_task") as open_unblock,
+            mock.patch.object(bridge_mod, "_dispatch_branch_ci_workflow") as dispatch_mock,
+        ):
+            unknown_result = auto_integrator.integrate_candidate(
+                candidate,
+                auto_integrator.Settings(),
+                FakeRunner(pr=pr),
+                execute=True,
+                open_unblock=True,
+                gate=gate,
+                config=cfg,
+            )
+        self.assertEqual(unknown_result.action, "waiting")
+        self.assertIn("unknown", unknown_result.detail)
+        dispatch_mock.assert_not_called()
+        open_unblock.assert_not_called()
+
+        # Already dispatched -> NEVER re-dispatch, stay waiting.
+        with (
+            mock.patch.object(auto_integrator, "inspect_full_ci_dispatch_state", return_value=dispatched_state),
+            mock.patch.object(auto_integrator, "open_unblock_task") as open_unblock,
+            mock.patch.object(bridge_mod, "_dispatch_branch_ci_workflow") as dispatch_mock,
+        ):
+            wait_result = auto_integrator.integrate_candidate(
+                candidate,
+                auto_integrator.Settings(),
+                FakeRunner(pr=pr),
+                execute=True,
+                open_unblock=True,
+                gate=gate,
+                config=cfg,
+            )
+        self.assertEqual(wait_result.action, "waiting")
+        self.assertIn("not re-dispatching", wait_result.detail)
+        dispatch_mock.assert_not_called()
+        open_unblock.assert_not_called()
+
         # Dispatch failure stays waiting and surfaces the error for retry (never ci-red).
         with (
-            mock.patch.object(auto_integrator, "outstanding_full_ci_dispatch_wait", return_value=None),
+            mock.patch.object(auto_integrator, "inspect_full_ci_dispatch_state", return_value=not_dispatched),
             mock.patch.object(auto_integrator, "open_unblock_task") as open_unblock,
             mock.patch.object(
-                auto_integrator.github_review_bridge,
+                bridge_mod,
                 "_dispatch_branch_ci_workflow",
-                side_effect=auto_integrator.github_review_bridge.GitHubReviewBridgeError("HTTP 502"),
+                side_effect=bridge_mod.GitHubReviewBridgeError("HTTP 502"),
             ),
         ):
             retry_result = auto_integrator.integrate_candidate(

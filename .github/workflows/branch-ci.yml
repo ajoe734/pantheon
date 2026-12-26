@@ -59,23 +59,71 @@ on:
         default: "dev"
         type: string
 
-run-name: ${{ github.event_name == 'workflow_dispatch' && format('{0} {1}', github.workflow, inputs.expected_head_sha) || github.workflow }}
+run-name: ${{ github.event_name == 'workflow_dispatch' && inputs.pr_number != '' && format('{0} PR#{1} {2}', github.workflow, inputs.pr_number, inputs.expected_head_sha) || (github.event_name == 'workflow_dispatch' && format('{0} {1}', github.workflow, inputs.expected_head_sha)) || github.workflow }}
 
 permissions:
   contents: read
 
 # A dev push run that started always reaches a conclusion: a newer push only
 # replaces the pending run of the same group (at most one in progress and one
-# pending), so every green commit can trigger the publish cut. Pull requests and
-# every other ref keep cancel-in-progress.
+# pending), so every green commit can trigger the publish cut. PR dispatches
+# are isolated per (pr_number, expected_head_sha) and never cancel in progress.
+# Pushes on other refs (e.g. hotfix/**) are isolated by event_name so a PR
+# dispatch can never cancel a push run sharing the same ref.
 concurrency:
-  group: branch-ci-${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: ${{ !(github.event_name == 'push' && github.ref == 'refs/heads/dev') }}
+  group: branch-ci-${{ github.workflow }}-${{ github.event_name == 'workflow_dispatch' && inputs.pr_number != '' && format('pr-{0}-{1}', inputs.pr_number, inputs.expected_head_sha) || format('{0}-{1}', github.event_name, github.ref) }}
+  cancel-in-progress: ${{ !(github.event_name == 'push' && github.ref == 'refs/heads/dev') && !(github.event_name == 'workflow_dispatch' && inputs.pr_number != '') }}
 
 jobs:
+  # Validate open dev PR binding and pin base_sha/merge_tree once so every
+  # downstream job and both docs-only classifiers inspect the exact same tree
+  # even if dev advances mid-run. Unconditional root job so non-PR events pass
+  # immediately while preserving reader-guard placement invariants.
+  prepare-merge:
+    name: Pin dispatch merge base
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      pull-requests: read
+    outputs:
+      base_sha: ${{ steps.pin.outputs.base_sha }}
+      merge_tree: ${{ steps.pin.outputs.merge_tree }}
+    steps:
+      - name: Checkout
+        if: github.event_name == 'workflow_dispatch' && inputs.pr_number != ''
+        uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+      - name: Validate PR and pin merge base
+        id: pin
+        if: github.event_name == 'workflow_dispatch' && inputs.pr_number != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          EVENT: ${{ github.event_name }}
+          EXPECTED_HEAD_SHA: ${{ inputs.expected_head_sha || '' }}
+          PR_NUMBER: ${{ inputs.pr_number || '' }}
+          BASE_REF: ${{ inputs.base_ref || 'dev' }}
+          REF_NAME: ${{ github.ref_name }}
+          HEAD_SHA: ${{ github.sha }}
+        run: |
+          python3 scripts/ci_fast_checks.py prepare-dispatch-merge \
+            --event "$EVENT" \
+            --expected-head-sha "$EXPECTED_HEAD_SHA" \
+            --pr-number "$PR_NUMBER" \
+            --base-ref "$BASE_REF" \
+            --ref-name "$REF_NAME" \
+            --github-sha "$HEAD_SHA" \
+            --repo "$REPO" \
+            --pin-base \
+            --github-output "$GITHUB_OUTPUT"
+
   trailers:
     name: Commit trailers
     runs-on: ubuntu-24.04
+    needs:
+      - prepare-merge
     steps:
       - name: Validate explicit promote dispatch
         if: github.event_name == 'workflow_dispatch'
@@ -100,7 +148,11 @@ jobs:
               echo "pr_number must be numeric, got ${PR_NUMBER}" >&2
               exit 1
             fi
-            if [[ "$REF_NAME" == "dev" || "$REF_NAME" == "master" || "$REF_NAME" == publish/* ]]; then
+            if [[ "$BASE_REF" != "dev" ]]; then
+              echo "PR full-CI dispatch base_ref must be dev, got ${BASE_REF}" >&2
+              exit 1
+            fi
+            if [[ "$REF_NAME" == "dev" || "$REF_NAME" == "master" || "$REF_NAME" == publish/* || "$REF_NAME" == promote/* ]]; then
               echo "PR full-CI dispatch must target a PR branch, not ${REF_NAME}" >&2
               exit 1
             fi
@@ -128,12 +180,17 @@ jobs:
           EXPECTED_HEAD_SHA: ${{ inputs.expected_head_sha || '' }}
           PR_NUMBER: ${{ inputs.pr_number || '' }}
           BASE_REF: ${{ inputs.base_ref || 'dev' }}
+          PINNED_BASE_SHA: ${{ needs.prepare-merge.outputs.base_sha || '' }}
+          EXPECTED_MERGE_TREE: ${{ needs.prepare-merge.outputs.merge_tree || '' }}
         run: |
           python3 scripts/ci_fast_checks.py prepare-dispatch-merge \
             --event "$EVENT" \
             --expected-head-sha "$EXPECTED_HEAD_SHA" \
             --pr-number "$PR_NUMBER" \
-            --base-ref "$BASE_REF"
+            --base-ref "$BASE_REF" \
+            --pinned-base-sha "$PINNED_BASE_SHA" \
+            --expected-merge-tree "$EXPECTED_MERGE_TREE" \
+            --require-pinned-base
 
       # On pull_request, github.sha is the synthetic merge commit (PR head
       # merged into the current base tip), so it must never anchor the range:
@@ -211,6 +268,8 @@ jobs:
   generated-files:
     name: Runtime mirror guard
     runs-on: ubuntu-24.04
+    needs:
+      - prepare-merge
     steps:
       - name: Validate explicit promote dispatch
         if: github.event_name == 'workflow_dispatch'
@@ -235,7 +294,11 @@ jobs:
               echo "pr_number must be numeric, got ${PR_NUMBER}" >&2
               exit 1
             fi
-            if [[ "$REF_NAME" == "dev" || "$REF_NAME" == "master" || "$REF_NAME" == publish/* ]]; then
+            if [[ "$BASE_REF" != "dev" ]]; then
+              echo "PR full-CI dispatch base_ref must be dev, got ${BASE_REF}" >&2
+              exit 1
+            fi
+            if [[ "$REF_NAME" == "dev" || "$REF_NAME" == "master" || "$REF_NAME" == publish/* || "$REF_NAME" == promote/* ]]; then
               echo "PR full-CI dispatch must target a PR branch, not ${REF_NAME}" >&2
               exit 1
             fi
@@ -261,12 +324,17 @@ jobs:
           EXPECTED_HEAD_SHA: ${{ inputs.expected_head_sha || '' }}
           PR_NUMBER: ${{ inputs.pr_number || '' }}
           BASE_REF: ${{ inputs.base_ref || 'dev' }}
+          PINNED_BASE_SHA: ${{ needs.prepare-merge.outputs.base_sha || '' }}
+          EXPECTED_MERGE_TREE: ${{ needs.prepare-merge.outputs.merge_tree || '' }}
         run: |
           python3 scripts/ci_fast_checks.py prepare-dispatch-merge \
             --event "$EVENT" \
             --expected-head-sha "$EXPECTED_HEAD_SHA" \
             --pr-number "$PR_NUMBER" \
-            --base-ref "$BASE_REF"
+            --base-ref "$BASE_REF" \
+            --pinned-base-sha "$PINNED_BASE_SHA" \
+            --expected-merge-tree "$EXPECTED_MERGE_TREE" \
+            --require-pinned-base
       - uses: actions/setup-python@v6
         with:
           python-version: "3.12"
@@ -316,6 +384,8 @@ jobs:
     if: github.event_name == 'pull_request' || (github.event_name == 'workflow_dispatch' && inputs.pr_number != '')
     runs-on: ubuntu-24.04
     timeout-minutes: 5
+    needs:
+      - prepare-merge
     outputs:
       docs_only: ${{ steps.classify.outputs.docs_only }}
     steps:
@@ -328,12 +398,17 @@ jobs:
           EXPECTED_HEAD_SHA: ${{ inputs.expected_head_sha || '' }}
           PR_NUMBER: ${{ inputs.pr_number || '' }}
           BASE_REF: ${{ inputs.base_ref || 'dev' }}
+          PINNED_BASE_SHA: ${{ needs.prepare-merge.outputs.base_sha || '' }}
+          EXPECTED_MERGE_TREE: ${{ needs.prepare-merge.outputs.merge_tree || '' }}
         run: |
           python3 scripts/ci_fast_checks.py prepare-dispatch-merge \
             --event "$EVENT" \
             --expected-head-sha "$EXPECTED_HEAD_SHA" \
             --pr-number "$PR_NUMBER" \
-            --base-ref "$BASE_REF"
+            --base-ref "$BASE_REF" \
+            --pinned-base-sha "$PINNED_BASE_SHA" \
+            --expected-merge-tree "$EXPECTED_MERGE_TREE" \
+            --require-pinned-base
       - name: Classify the pull request diff
         id: classify
         env:
@@ -355,8 +430,9 @@ jobs:
     name: Python packaging provision
     runs-on: ubuntu-24.04
     needs:
+      - prepare-merge
       - docs-only
-    if: ${{ !cancelled() && needs.docs-only.outputs.docs_only != 'true' }}
+    if: ${{ !cancelled() && needs.prepare-merge.result == 'success' && needs.docs-only.outputs.docs_only != 'true' }}
     steps:
       - uses: actions/checkout@v6
         with:
@@ -367,12 +443,17 @@ jobs:
           EXPECTED_HEAD_SHA: ${{ inputs.expected_head_sha || '' }}
           PR_NUMBER: ${{ inputs.pr_number || '' }}
           BASE_REF: ${{ inputs.base_ref || 'dev' }}
+          PINNED_BASE_SHA: ${{ needs.prepare-merge.outputs.base_sha || '' }}
+          EXPECTED_MERGE_TREE: ${{ needs.prepare-merge.outputs.merge_tree || '' }}
         run: |
           python3 scripts/ci_fast_checks.py prepare-dispatch-merge \
             --event "$EVENT" \
             --expected-head-sha "$EXPECTED_HEAD_SHA" \
             --pr-number "$PR_NUMBER" \
-            --base-ref "$BASE_REF"
+            --base-ref "$BASE_REF" \
+            --pinned-base-sha "$PINNED_BASE_SHA" \
+            --expected-merge-tree "$EXPECTED_MERGE_TREE" \
+            --require-pinned-base
       - uses: actions/setup-python@v6
         with:
           python-version: "3.12"
@@ -413,6 +494,7 @@ jobs:
     # The full refresh regressions must still finish after the source shards.
     timeout-minutes: 55
     needs:
+      - prepare-merge
       - trailers
       - generated-files
     steps:
@@ -426,12 +508,17 @@ jobs:
           EXPECTED_HEAD_SHA: ${{ inputs.expected_head_sha || '' }}
           PR_NUMBER: ${{ inputs.pr_number || '' }}
           BASE_REF: ${{ inputs.base_ref || 'dev' }}
+          PINNED_BASE_SHA: ${{ needs.prepare-merge.outputs.base_sha || '' }}
+          EXPECTED_MERGE_TREE: ${{ needs.prepare-merge.outputs.merge_tree || '' }}
         run: |
           python3 scripts/ci_fast_checks.py prepare-dispatch-merge \
             --event "$EVENT" \
             --expected-head-sha "$EXPECTED_HEAD_SHA" \
             --pr-number "$PR_NUMBER" \
             --base-ref "$BASE_REF" \
+            --pinned-base-sha "$PINNED_BASE_SHA" \
+            --expected-merge-tree "$EXPECTED_MERGE_TREE" \
+            --require-pinned-base \
             --update-submodules
       - uses: actions/setup-python@v6
         with:
@@ -861,10 +948,11 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     needs:
+      - prepare-merge
       - trailers
       - generated-files
       - docs-only
-    if: ${{ !cancelled() && needs.trailers.result == 'success' && needs.generated-files.result == 'success' && needs.docs-only.outputs.docs_only != 'true' }}
+    if: ${{ !cancelled() && needs.prepare-merge.result == 'success' && needs.trailers.result == 'success' && needs.generated-files.result == 'success' && needs.docs-only.outputs.docs_only != 'true' }}
     steps:
       - uses: actions/checkout@v6
         with:
@@ -875,12 +963,17 @@ jobs:
           EXPECTED_HEAD_SHA: ${{ inputs.expected_head_sha || '' }}
           PR_NUMBER: ${{ inputs.pr_number || '' }}
           BASE_REF: ${{ inputs.base_ref || 'dev' }}
+          PINNED_BASE_SHA: ${{ needs.prepare-merge.outputs.base_sha || '' }}
+          EXPECTED_MERGE_TREE: ${{ needs.prepare-merge.outputs.merge_tree || '' }}
         run: |
           python3 scripts/ci_fast_checks.py prepare-dispatch-merge \
             --event "$EVENT" \
             --expected-head-sha "$EXPECTED_HEAD_SHA" \
             --pr-number "$PR_NUMBER" \
-            --base-ref "$BASE_REF"
+            --base-ref "$BASE_REF" \
+            --pinned-base-sha "$PINNED_BASE_SHA" \
+            --expected-merge-tree "$EXPECTED_MERGE_TREE" \
+            --require-pinned-base
       - uses: actions/setup-python@v6
         with:
           python-version: "3.12"
@@ -1000,10 +1093,11 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     needs:
+      - prepare-merge
       - trailers
       - generated-files
       - docs-only
-    if: ${{ !cancelled() && needs.trailers.result == 'success' && needs.generated-files.result == 'success' && needs.docs-only.outputs.docs_only != 'true' }}
+    if: ${{ !cancelled() && needs.prepare-merge.result == 'success' && needs.trailers.result == 'success' && needs.generated-files.result == 'success' && needs.docs-only.outputs.docs_only != 'true' }}
     steps:
       - uses: actions/checkout@v6
         with:
@@ -1014,12 +1108,17 @@ jobs:
           EXPECTED_HEAD_SHA: ${{ inputs.expected_head_sha || '' }}
           PR_NUMBER: ${{ inputs.pr_number || '' }}
           BASE_REF: ${{ inputs.base_ref || 'dev' }}
+          PINNED_BASE_SHA: ${{ needs.prepare-merge.outputs.base_sha || '' }}
+          EXPECTED_MERGE_TREE: ${{ needs.prepare-merge.outputs.merge_tree || '' }}
         run: |
           python3 scripts/ci_fast_checks.py prepare-dispatch-merge \
             --event "$EVENT" \
             --expected-head-sha "$EXPECTED_HEAD_SHA" \
             --pr-number "$PR_NUMBER" \
-            --base-ref "$BASE_REF"
+            --base-ref "$BASE_REF" \
+            --pinned-base-sha "$PINNED_BASE_SHA" \
+            --expected-merge-tree "$EXPECTED_MERGE_TREE" \
+            --require-pinned-base
       - uses: actions/setup-python@v6
         with:
           python-version: "3.12"
@@ -1108,10 +1207,11 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     needs:
+      - prepare-merge
       - trailers
       - generated-files
       - docs-only
-    if: ${{ !cancelled() && needs.trailers.result == 'success' && needs.generated-files.result == 'success' && needs.docs-only.outputs.docs_only != 'true' }}
+    if: ${{ !cancelled() && needs.prepare-merge.result == 'success' && needs.trailers.result == 'success' && needs.generated-files.result == 'success' && needs.docs-only.outputs.docs_only != 'true' }}
     steps:
       - uses: actions/checkout@v6
         with:
@@ -1122,12 +1222,17 @@ jobs:
           EXPECTED_HEAD_SHA: ${{ inputs.expected_head_sha || '' }}
           PR_NUMBER: ${{ inputs.pr_number || '' }}
           BASE_REF: ${{ inputs.base_ref || 'dev' }}
+          PINNED_BASE_SHA: ${{ needs.prepare-merge.outputs.base_sha || '' }}
+          EXPECTED_MERGE_TREE: ${{ needs.prepare-merge.outputs.merge_tree || '' }}
         run: |
           python3 scripts/ci_fast_checks.py prepare-dispatch-merge \
             --event "$EVENT" \
             --expected-head-sha "$EXPECTED_HEAD_SHA" \
             --pr-number "$PR_NUMBER" \
-            --base-ref "$BASE_REF"
+            --base-ref "$BASE_REF" \
+            --pinned-base-sha "$PINNED_BASE_SHA" \
+            --expected-merge-tree "$EXPECTED_MERGE_TREE" \
+            --require-pinned-base
       - uses: actions/setup-python@v6
         with:
           python-version: "3.12"
@@ -1205,10 +1310,11 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     needs:
+      - prepare-merge
       - trailers
       - generated-files
       - docs-only
-    if: ${{ !cancelled() && needs.trailers.result == 'success' && needs.generated-files.result == 'success' && needs.docs-only.outputs.docs_only != 'true' }}
+    if: ${{ !cancelled() && needs.prepare-merge.result == 'success' && needs.trailers.result == 'success' && needs.generated-files.result == 'success' && needs.docs-only.outputs.docs_only != 'true' }}
     steps:
       - name: Record misc job start
         run: echo "MISC_JOB_STARTED=$EPOCHSECONDS" >> "$GITHUB_ENV"
@@ -1221,12 +1327,17 @@ jobs:
           EXPECTED_HEAD_SHA: ${{ inputs.expected_head_sha || '' }}
           PR_NUMBER: ${{ inputs.pr_number || '' }}
           BASE_REF: ${{ inputs.base_ref || 'dev' }}
+          PINNED_BASE_SHA: ${{ needs.prepare-merge.outputs.base_sha || '' }}
+          EXPECTED_MERGE_TREE: ${{ needs.prepare-merge.outputs.merge_tree || '' }}
         run: |
           python3 scripts/ci_fast_checks.py prepare-dispatch-merge \
             --event "$EVENT" \
             --expected-head-sha "$EXPECTED_HEAD_SHA" \
             --pr-number "$PR_NUMBER" \
-            --base-ref "$BASE_REF"
+            --base-ref "$BASE_REF" \
+            --pinned-base-sha "$PINNED_BASE_SHA" \
+            --expected-merge-tree "$EXPECTED_MERGE_TREE" \
+            --require-pinned-base
       - uses: actions/setup-python@v6
         with:
           python-version: "3.12"
@@ -1336,8 +1447,9 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     needs:
+      - prepare-merge
       - docs-only
-    if: ${{ !cancelled() && needs.docs-only.outputs.docs_only != 'true' }}
+    if: ${{ !cancelled() && needs.prepare-merge.result == 'success' && needs.docs-only.outputs.docs_only != 'true' }}
     steps:
       - uses: actions/checkout@v6
         with:
@@ -1348,12 +1460,17 @@ jobs:
           EXPECTED_HEAD_SHA: ${{ inputs.expected_head_sha || '' }}
           PR_NUMBER: ${{ inputs.pr_number || '' }}
           BASE_REF: ${{ inputs.base_ref || 'dev' }}
+          PINNED_BASE_SHA: ${{ needs.prepare-merge.outputs.base_sha || '' }}
+          EXPECTED_MERGE_TREE: ${{ needs.prepare-merge.outputs.merge_tree || '' }}
         run: |
           python3 scripts/ci_fast_checks.py prepare-dispatch-merge \
             --event "$EVENT" \
             --expected-head-sha "$EXPECTED_HEAD_SHA" \
             --pr-number "$PR_NUMBER" \
-            --base-ref "$BASE_REF"
+            --base-ref "$BASE_REF" \
+            --pinned-base-sha "$PINNED_BASE_SHA" \
+            --expected-merge-tree "$EXPECTED_MERGE_TREE" \
+            --require-pinned-base
       - uses: actions/setup-python@v6
         with:
           python-version: "3.12"
@@ -1372,10 +1489,11 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     needs:
+      - prepare-merge
       - trailers
       - generated-files
       - docs-only
-    if: ${{ !cancelled() && needs.trailers.result == 'success' && needs.generated-files.result == 'success' && needs.docs-only.outputs.docs_only != 'true' }}
+    if: ${{ !cancelled() && needs.prepare-merge.result == 'success' && needs.trailers.result == 'success' && needs.generated-files.result == 'success' && needs.docs-only.outputs.docs_only != 'true' }}
     strategy:
       fail-fast: false
       matrix:
@@ -1390,12 +1508,17 @@ jobs:
           EXPECTED_HEAD_SHA: ${{ inputs.expected_head_sha || '' }}
           PR_NUMBER: ${{ inputs.pr_number || '' }}
           BASE_REF: ${{ inputs.base_ref || 'dev' }}
+          PINNED_BASE_SHA: ${{ needs.prepare-merge.outputs.base_sha || '' }}
+          EXPECTED_MERGE_TREE: ${{ needs.prepare-merge.outputs.merge_tree || '' }}
         run: |
           python3 scripts/ci_fast_checks.py prepare-dispatch-merge \
             --event "$EVENT" \
             --expected-head-sha "$EXPECTED_HEAD_SHA" \
             --pr-number "$PR_NUMBER" \
-            --base-ref "$BASE_REF"
+            --base-ref "$BASE_REF" \
+            --pinned-base-sha "$PINNED_BASE_SHA" \
+            --expected-merge-tree "$EXPECTED_MERGE_TREE" \
+            --require-pinned-base
       - uses: actions/setup-python@v6
         with:
           python-version: "3.12"
@@ -1466,10 +1589,11 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 35
     needs:
+      - prepare-merge
       - trailers
       - generated-files
       - docs-only
-    if: ${{ !cancelled() && needs.trailers.result == 'success' && needs.generated-files.result == 'success' && needs.docs-only.outputs.docs_only != 'true' }}
+    if: ${{ !cancelled() && needs.prepare-merge.result == 'success' && needs.trailers.result == 'success' && needs.generated-files.result == 'success' && needs.docs-only.outputs.docs_only != 'true' }}
     steps:
       - uses: actions/checkout@v6
         with:
@@ -1480,12 +1604,17 @@ jobs:
           EXPECTED_HEAD_SHA: ${{ inputs.expected_head_sha || '' }}
           PR_NUMBER: ${{ inputs.pr_number || '' }}
           BASE_REF: ${{ inputs.base_ref || 'dev' }}
+          PINNED_BASE_SHA: ${{ needs.prepare-merge.outputs.base_sha || '' }}
+          EXPECTED_MERGE_TREE: ${{ needs.prepare-merge.outputs.merge_tree || '' }}
         run: |
           python3 scripts/ci_fast_checks.py prepare-dispatch-merge \
             --event "$EVENT" \
             --expected-head-sha "$EXPECTED_HEAD_SHA" \
             --pr-number "$PR_NUMBER" \
-            --base-ref "$BASE_REF"
+            --base-ref "$BASE_REF" \
+            --pinned-base-sha "$PINNED_BASE_SHA" \
+            --expected-merge-tree "$EXPECTED_MERGE_TREE" \
+            --require-pinned-base
       - uses: actions/setup-python@v6
         with:
           python-version: "3.12"
