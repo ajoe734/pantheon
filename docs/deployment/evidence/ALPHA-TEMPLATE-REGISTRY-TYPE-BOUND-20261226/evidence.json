@@ -1,0 +1,117 @@
+{
+  "task": "ALPHA-TEMPLATE-REGISTRY-TYPE-BOUND-20261226",
+  "owner": "Codex2",
+  "reviewer": "Claude2",
+  "class": "RC2 Discovery W3 / RC3 Registry, ALPHA-TEMPLATE-READ-FAST-20261126",
+  "incident": "rrun-20261225-116 reached the 15 s Research template_registry timeout on dev.",
+  "change": "After authentication the Registry GET uses list_views_by_artifact_type(ALPHA_TEMPLATE). Both stores filter before constructing entries and views. The memory store still iterates existing entries in insertion order. The Postgres query orders by updated_at ASC and unwraps legacy JSON strings. Caller visibility and family, scope, status and library predicates still run in the route. No change to Research, its 15 s timeout, retries, evaluation or authorization.",
+  "verification": [
+    {
+      "command": "python -m pytest -q -p no:cacheprovider services/registry/test_alpha_template.py -k http_list_reads --tb=short",
+      "result": "Failed on the old route at list_all_entries, passed after switching to the typed read. The strict JWT test covers anonymous rejection, builtin, own, foreign and unowned rows, exact ordered views, each filter and an empty intersection."
+    },
+    {
+      "command": "python -m pytest -q -p no:cacheprovider services/registry/test_alpha_template.py services/registry/test_pg_store_artifact_type_index.py --tb=short",
+      "result": "22 passed with TEST_DATABASE_URL set to isolated PostgreSQL 16.16, including the real index, legacy JSON-string and rebootstrap tests."
+    },
+    {
+      "command": "python -m pytest -p no:cacheprovider -q services/registry/test_first_release_contract.py services/research/tests/test_persona_cycle_demand_integration.py::test_open_demand_reconcile_template_search_gate_registration_and_pool_cycle_admit_trial --tb=short",
+      "result": "14 passed including the Research demand integration test."
+    },
+    {
+      "command": "timeout 240 python -m pytest -p no:cacheprovider -q services/registry --tb=short --disable-warnings -rs",
+      "result": "Incomplete. Local full suite with isolated PostgreSQL exceeded 240 seconds (exit 124). No pass claimed."
+    },
+    {
+      "command": "timeout 30 python -m pytest -p no:cacheprovider --collect-only -q services/registry --disable-warnings",
+      "result": "Separate collection-only diagnostic exceeded 30 seconds (exit 124)."
+    }
+  ],
+  "local_comparison": {
+    "baseline": "93227ad2b57a1ab9e32d46c002065675db9101b3",
+    "candidate": "691284ad6282e9a5873a1975640b7ce2634374ad",
+    "method": "FastAPI TestClient GET with a strict test JWT for tenant-a and registry-reader. Load the baseline service.py from git and the candidate app in one process, both serving the same preseeded PostgresRegistryStore over a local Unix socket. Alternate which version goes first for five pairs of Research-shaped requests, then compare an unfiltered pair. Count RegistryEntry.from_dict and RegistryService._to_view calls per GET. Time client.get with perf_counter including serialization, excluding client JSON parsing. Assert every response body equals the first body for its URL byte for byte.",
+    "fixture": {
+      "source": "Representative synthetic population, PostgreSQL 16.16 with JIT off, distinct updated_at timestamps, ANALYZE after COPY. No hosted data or credentials.",
+      "total_rows": 10063,
+      "strategy_specs": "9881 with 4096 hexadecimal characters of metadata padding each, Random(20261226)",
+      "alpha_templates": "182 checked-in builtins in library order. 171 time_series marked evaluated with a 29500-character evaluation_summary fixture each. KMID stored as a legacy JSON string. 11 cross_sectional.",
+      "table_total_bytes": 62029824,
+      "explain": "Index Scan using entries_artifact_type_idx and Bitmap Index Scan using entries_legacy_str_payload_idx, no sequential scan."
+    },
+    "limitations": "The timings describe a local fixture without hosted contention or network latency. Only updated_at determines Postgres ordering, as before. Equal timestamps have no defined tie-breaker.",
+    "results": {
+      "/api/registry/alpha-templates?scope=time_series": {
+        "before": {
+          "decoded_rows_per_get": 10063,
+          "views_per_get": 10063,
+          "seconds": [
+            1.1755,
+            1.5978,
+            1.4425,
+            1.5073,
+            1.0399
+          ],
+          "median_seconds": 1.4425
+        },
+        "after": {
+          "decoded_rows_per_get": 182,
+          "views_per_get": 182,
+          "seconds": [
+            0.226,
+            0.1343,
+            0.1436,
+            0.1525,
+            0.1411
+          ],
+          "median_seconds": 0.1436
+        },
+        "http_status": 200,
+        "returned": 171,
+        "bytes": 5418030,
+        "byte_identical": true,
+        "sha256": "c07c8aa1e10bc1b316873cde38bb64bfa75ada0c836bb0614c58f9241df8d717",
+        "includes_legacy_row": "reg-alpha-template-qlib-alpha158-kmid-3d76c1fa"
+      },
+      "/api/registry/alpha-templates": {
+        "before": {
+          "decoded_rows_per_get": 10063,
+          "views_per_get": 10063,
+          "seconds": [
+            1.2869
+          ],
+          "median_seconds": 1.2869
+        },
+        "after": {
+          "decoded_rows_per_get": 182,
+          "views_per_get": 182,
+          "seconds": [
+            0.1147
+          ],
+          "median_seconds": 0.1147
+        },
+        "http_status": 200,
+        "returned": 182,
+        "bytes": 5442874,
+        "byte_identical": true,
+        "sha256": "46ddc69a2e49a0e079e53255ae4f4db5ce5c67e01a3d8d86089468a7e52002da",
+        "includes_legacy_row": "reg-alpha-template-qlib-alpha158-kmid-3d76c1fa"
+      }
+    }
+  },
+  "runtime_budget": {
+    "trigger": "Existing GET only",
+    "new_jobs": 0,
+    "new_writers": 0,
+    "new_caches": 0,
+    "new_schema_or_index_entries": 0,
+    "persistent_bytes_per_day": 0,
+    "retention_and_cleanup": "No new persisted data"
+  },
+  "manifest_sync_required": false,
+  "hosted_acceptance": {
+    "status": "pending",
+    "owner_task": "DISCOVERY-W3-HOSTED-ACCEPTANCE-20261110",
+    "checks": "After normal dev deployment verify the served release and steady services. Run the existing authenticated Research GET /api/registry/alpha-templates?scope=time_series within 15 seconds and acceptance/probes/discovery-pipeline. Preserve release, scope, roster, option counts, timings and probe results with the W3 owner."
+  }
+}

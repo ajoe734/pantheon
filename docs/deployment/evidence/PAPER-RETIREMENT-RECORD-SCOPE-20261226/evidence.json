@@ -1,0 +1,102 @@
+{
+  "schema_version": "pantheon.task-evidence.v1",
+  "task_id": "PAPER-RETIREMENT-RECORD-SCOPE-20261226",
+  "owner": "Codex2",
+  "reviewer": "Antigravity",
+  "problem_class": "RC2 WP2.1 binding replacement",
+  "stage": "Offline source candidate for independent review. The supervisor binds the exact PR head and this manifest at handoff.",
+  "baseline_dev": "93227ad2b57a1ab9e32d46c002065675db9101b3",
+  "writer_history": {
+    "method": "git log --first-parent -G 'released_to_binding_id|ENQUEUED_RECORD_SUFFIX|released_at' origin/dev -- services/execution/lean_runtime/paper_signal_producer.py and inspection of the writer before and after each change",
+    "dev_merges_utc": [
+      "455f776534 (#7258), 2026-11-12 18:50:31 UTC, introduced the source-only marker with decision_id and enqueued. 2653735d43 still enqueues under the source. The count may be zero after deduplication.",
+      "1a245a5ab6 (#8124), 2026-11-30 19:30:29 UTC, added released_to_binding_id and the replacement path. A retired settlement carries additional context. The frozen decision still belongs to the source.",
+      "900169d0ff (#8288), 2026-12-03 00:50:31 UTC, added released_at and decision_origin. These Git times do not establish deployment or event time."
+    ],
+    "scope": "The exact old shape needs agreeing decision, journey, original binding, park, target and price observation evidence. Conflicting context fails. The price clock cannot prove execution. A single scoped telemetry read checks retained outcomes separately."
+  },
+  "reproduction": {
+    "method": "Run test_mixed_original_settlements_hold_releases_and_unproven_sales through retirement_acceptance_report with isolated indexed records. Test-first commit 5306835494 reproduces the six incorrect failures. Synthetic dates and IDs exercise the shapes and do not reconstruct hosted records.",
+    "before": {
+      "exit_code": 1,
+      "missing_destination": 4,
+      "runtime_outcome": 2,
+      "release_admission_unknown": 2,
+      "release_time_missing": 2,
+      "runtime_outcome_not_retained": 2
+    },
+    "after": {
+      "exit_code": 77,
+      "failures": [],
+      "original_binding": {
+        "order_rejection": 1,
+        "paper_fill_simulated": 1,
+        "not_retained": 2
+      },
+      "intentional_hold": 2,
+      "release_admission_unknown": 2,
+      "release_time_missing": 2,
+      "runtime_outcome_not_retained": 2,
+      "runtime_quantity_not_retained": 2,
+      "proven_replacement_trades": 0,
+      "history_calls": 1,
+      "signals": 8,
+      "successor_worker_reads": 1
+    },
+    "counterexamples": [
+      "Real missing destinations and contradictory settlement, marker, identity or clock evidence still fail. Multiple forward replacements stop at the recorded destination. Rejections and duplicate originals on a release still fail.",
+      "A matching original HOLD produces only a diagnostic. A HOLD alone exits 77 even with known admission and observed zero quantity. A BUY or SELL reduced to hold_signal fails, including when quantity is missing. No HOLD supplies a fill, resize or named no-trade proof."
+    ]
+  },
+  "runtime_budget": {
+    "cadence": "Existing retirement-acceptance invocation only. No recurring job or persistent writer added or changed.",
+    "scope": "45 days and 2000 indexed records per binding. One shared read with existing caps of 2000 signal IDs and 2000 retained events. For the eight fixture decisions the query adds four legacy signal IDs. Overflow still fails closed.",
+    "persistent_growth_bytes_per_day": 0,
+    "cleanup": "In-memory report data is released at process exit. No new files, queues, tables or caches at runtime."
+  },
+  "manifest_sync_required": false,
+  "hosted": {
+    "performed": false,
+    "owner": "Coordinator after merge",
+    "command": "ACCEPTANCE_RETIREMENTS_SINCE=2026-12-02T10:00:00Z python -m services.execution.lean_runtime.paper_signal_producer retirement-acceptance",
+    "method": "Verify the served manifest and all expected steady service versions and health. Use the deployed producer with existing read authority and history source. Compare the per-decision rows and exit code with the coordinator's earlier 8-binding, 19-decision read. Keep missing data explicit as retention changes. Do not replay, mutate, or assume that the fixture counts describe the current host.",
+    "residual_findings": [
+      "The coordinator reported no retained execution for two original-binding HOLDs. The original rejection and simulated fill are outside replacement execution.",
+      "Two successor HOLDs lack historical admission proof. Two SELLs lack a release time and original quantity and had no retained event in the reported scope. No replacement trade acceptance follows from these rows."
+    ]
+  },
+  "source_commit": "3ebd1fbdae6477bb02f16c7cf29a3fdbc5ff7c3c",
+  "validation_environment": "Isolated checkout using scripts/dev/provision_python_distribution.py --venv-dir under TMPDIR. Commands use that Python, with d=services/execution/lean_runtime. No hosted reads.",
+  "validation": [
+    {
+      "command": "python -m pytest -q -rs -p no:cacheprovider $d/test_retirement_release_history.py $d/test_retirement_lineage_diagnostics.py $d/test_intraday_settlement.py --tb=short",
+      "exit_code": 0,
+      "result": "191 passed"
+    },
+    {
+      "command": "python -m pytest -q -rs -p no:cacheprovider \"$d/test_paper_parked_operator_pause.py\" \"$d/test_paper_signal_producer.py\" \"$d/test_paper_submission_no_trade_status.py\" \"$d/test_paper_runtime.py::test_r2_mixed_release_real_runtime_ordering_member_books_and_admission\" \"$d/test_daily_settlement_integration.py\" services/trade_journey/test_hosted_lifecycle_probe.py services/trade_journey/test_signal_snapshot_query_plan.py --tb=short",
+      "exit_code": 0,
+      "result": "442 passed, 15 subtests passed, 3 dependency warnings, 1 skipped for missing opt-in owned PostgreSQL DSN. Rerun below."
+    },
+    {
+      "command": "python -m pytest -q -rs -p no:cacheprovider services/trade_journey/test_hosted_lifecycle_probe.py::test_asyncpg_case_source_live_postgres_queries",
+      "exit_code": 0,
+      "result": "1 passed using PROBE_TEST_POSTGRES_DSN from scripts.disposable_container.postgres_container on loopback."
+    },
+    {
+      "command": "python -m services.execution.lean_runtime.paper_signal_producer retirement-acceptance",
+      "exit_code": 77,
+      "result": "Skipped with missing_read_configuration after removing connection variables. No hosted claim."
+    },
+    {
+      "method": "Call retirement_acceptance_main with fixture bindings, store, worker and history from _mixed_scope in place of external reads. Compare parsed stdout with retirement_acceptance_report.",
+      "result": "Entry point returned 77 with all 8 rows, 0 failures and 8 gaps. Exact report equality, one history call and one successor read verified.",
+      "exit_code": 0
+    },
+    {
+      "command": "python3 scripts/check_test_wall_clock.py check && python3 scripts/ci_test_inventory.py check",
+      "exit_code": 0,
+      "result": "Both passed."
+    }
+  ]
+}
