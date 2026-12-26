@@ -3362,6 +3362,113 @@ if connector_id in CHIP_CONNECTORS:
                 covered_symbols=covered_syms,
                 missing_symbols=missing_syms,
             )
+    FINMIND_GATE_FUNDAMENTAL_DATASETS = {
+        "tw-finmind-monthly-revenue": "tw_monthly_revenue",
+        "tw-finmind-quarterly-statements": "tw_financial_statement",
+    }
+    if FINMIND_GATE_FUNDAMENTAL_DATASETS.get(connector_id) == bounded_dataset:
+        backlog_map = (readback_payload or {}).get("frontier_backlog_by_connector")
+        backlog_count = int(backlog_map.get(connector_id) or 0) if isinstance(backlog_map, dict) else 0
+        if backlog_count > 0:
+            try:
+                fr_req = urllib.request.Request(
+                    f"{api_url}/api/source-ingest/frontier",
+                    headers={"Accept": "application/json"},
+                )
+                with _urlopen_waiting_for_source_ingest(fr_req) as fr_resp:
+                    frontier_payload = json.loads(fr_resp.read().decode("utf-8"))
+                if not isinstance(frontier_payload, dict) or not isinstance(frontier_payload.get("frontier"), list):
+                    raise ValueError("frontier response missing list")
+            except Exception as exc:
+                emit(
+                    "error",
+                    reason="frontier_lookup_failed",
+                    detail=str(exc),
+                    connector_id=connector_id,
+                    dataset=bounded_dataset,
+                    session_date=str(session_date),
+                )
+            due_pending_ids, future_pending_ids, blocked_unresolved_ids = [], [], []
+            for item in frontier_payload["frontier"]:
+                if not isinstance(item, dict) or item.get("connector_id") != connector_id:
+                    continue
+                status = str(item.get("status") or "")
+                if status not in {"queued", "retry", "running"}:
+                    continue
+                jp = item.get("job_parameters") if isinstance(item.get("job_parameters"), dict) else {}
+                item_ds = str(jp.get("dataset") or "").strip()
+                if item_ds and item_ds != bounded_dataset:
+                    continue
+                fid = str(item.get("frontier_id") or "")
+                avail_dt, avail_valid = None, True
+                avail_raw = str(item.get("available_at") or "").strip()
+                if avail_raw:
+                    try:
+                        avail_dt = datetime.fromisoformat(avail_raw.replace("Z", "+00:00"))
+                        if avail_dt.tzinfo is None:
+                            avail_dt = avail_dt.replace(tzinfo=timezone.utc)
+                        avail_dt = avail_dt.astimezone(timezone.utc)
+                    except ValueError:
+                        avail_valid = False
+                item_run_date, run_date_valid = None, True
+                run_raw = str(jp.get("run_date") or jp.get("date") or "").strip()[:10]
+                if run_raw:
+                    try:
+                        item_run_date = date.fromisoformat(run_raw)
+                    except ValueError:
+                        run_date_valid = False
+                if not avail_valid or not run_date_valid or status == "running":
+                    blocked_unresolved_ids.append(fid)
+                elif (
+                    status in {"queued", "retry"}
+                    and (avail_dt is None or avail_dt <= now_u)
+                    and (item_run_date is None or item_run_date <= session_date)
+                ):
+                    due_pending_ids.append(fid)
+                elif (
+                    status == "queued"
+                    and int(item.get("attempts") or 0) == 0
+                    and not item.get("last_error")
+                    and (
+                        (avail_dt is not None and avail_dt > now_u)
+                        or (item_run_date is not None and item_run_date > session_date)
+                    )
+                ):
+                    future_pending_ids.append(fid)
+                else:
+                    blocked_unresolved_ids.append(fid)
+            if due_pending_ids:
+                emit(
+                    "proceed",
+                    reason="pending_frontier_page",
+                    connector_id=connector_id,
+                    dataset=bounded_dataset,
+                    session_date=str(session_date),
+                    pending_frontier_ids=due_pending_ids,
+                    source_id=source_id,
+                    checked_at=now_u.isoformat(),
+                )
+            if blocked_unresolved_ids or not future_pending_ids:
+                emit(
+                    "error",
+                    reason="unresolved_frontier_not_runnable",
+                    connector_id=connector_id,
+                    dataset=bounded_dataset,
+                    session_date=str(session_date),
+                    unresolved_frontier_ids=blocked_unresolved_ids,
+                    backlog_count=backlog_count,
+                    checked_at=now_u.isoformat(),
+                )
+            emit(
+                "noop",
+                reason="already_fresh",
+                connector_id=connector_id,
+                dataset=bounded_dataset,
+                session_date=str(session_date),
+                source_id=source_id,
+                deferred_future_frontier_ids=future_pending_ids,
+                checked_at=now_u.isoformat(),
+            )
     emit(
         "noop",
         reason="already_fresh",
@@ -4145,11 +4252,14 @@ PREPARE_OFFICIAL_CASH_PENDING_PY
     return 0
   fi
 
-  local desired_state_json=""
+  BOUNDED_REFRESH_PENDING_OLDER_SESSION="false"
+  local schedule_meta_file="" prepare_rc=0 desired_state_json=""
+  schedule_meta_file="$(mktemp)"
   desired_state_json="$(
     SOURCE_INGEST_API_URL="${api_url}" \
     SOURCE_INGEST_CONTROLLER_TOKEN="${controller_token}" \
     SOURCE_INGEST_BOUNDED_SESSION_SELECTED_AT="${SOURCE_INGEST_BOUNDED_SESSION_SELECTED_AT:-${refresh_started_at:-}}" \
+    BOUNDED_PREPARE_SCHEDULE_META_PATH="${schedule_meta_file}" \
     PYTHONPATH="${PANTHEON_REMOTE_DIR:-$(pwd)}:${PYTHONPATH:-}" \
       python3 - "${connector_id}" "${dataset}" "${active_symbols_csv}" <<'PREPARE_DATASET_PY'
 import json
@@ -4471,45 +4581,129 @@ schedule_resp = request_json(
         "enqueue": True,
     },
 )
-enqueued_items = schedule_resp.get("enqueued_items") or schedule_resp.get("enqueued") or []
-if enqueued_items:
-    matched_item = next(
+schedule_meta_path = os.environ.get("BOUNDED_PREPARE_SCHEDULE_META_PATH", "").strip()
+enqueue_status = str(schedule_resp.get("enqueue_status") or "").strip()
+if enqueue_status == "pending_frontier_exists":
+    if not (is_fund and connector_id in ("tw-finmind-monthly-revenue", "tw-finmind-quarterly-statements")):
+        raise SystemExit(
+            f"Unexpected pending_frontier_exists for {connector_id}:{dataset}: {schedule_resp}"
+        )
+    pending_items = schedule_resp.get("pending_frontier") or []
+    matched_pending = next(
         (
             item
-            for item in enqueued_items
+            for item in pending_items
             if isinstance(item, dict)
             and item.get("connector_id") == connector_id
-            and (item.get("job_parameters") or {}).get("dataset") == dataset
-            and (is_finmind or list((item.get("job_parameters") or {}).get("contracts") or []) == contracts)
+            and str((item.get("job_parameters") or {}).get("dataset") or "").strip() in ("", dataset)
+            and item.get("status") in ("queued", "retry")
         ),
         None,
     )
-    if not matched_item:
+    if matched_pending is None:
         raise SystemExit(
-            f"Active-universe schedule did not enqueue expected {dataset} job_parameters for {connector_id}: {schedule_resp}"
+            f"pending_frontier_exists missing runnable item for {connector_id}:{dataset}: {schedule_resp}"
         )
-    if is_finmind:
-        enqueued_symbols = {
-            str(sym).strip()
-            for item in enqueued_items
-            if isinstance(item, dict)
-            and item.get("connector_id") == connector_id
-            and (item.get("job_parameters") or {}).get("dataset") == dataset
-            for sym in (
-                (item.get("job_parameters") or {}).get("symbols")
-                or (item.get("job_parameters") or {}).get("contracts")
-                or []
-            )
-        }
-        uncovered = [sym for sym in contracts if sym not in enqueued_symbols]
-        if uncovered:
+    avail_raw = str(matched_pending.get("available_at") or "").strip()
+    if avail_raw:
+        try:
+            avail_dt = datetime.fromisoformat(avail_raw.replace("Z", "+00:00"))
+        except ValueError as exc:
+            raise SystemExit(f"Invalid pending frontier available_at: {avail_raw!r}") from exc
+        if avail_dt.tzinfo is None:
+            avail_dt = avail_dt.replace(tzinfo=timezone.utc)
+        if avail_dt.astimezone(timezone.utc) > _now:
             raise SystemExit(
-                f"Active-universe schedule did not cover full FinMind universe; missing={uncovered}"
+                f"Pending frontier {matched_pending.get('frontier_id')} is not yet due: {avail_raw!r}"
             )
+    existing_run_date = str(
+        (matched_pending.get("job_parameters") or {}).get("run_date")
+        or (matched_pending.get("job_parameters") or {}).get("date")
+        or ""
+    ).strip()[:10]
+    if existing_run_date and existing_run_date > run_date:
+        raise SystemExit(
+            f"Pending frontier {matched_pending.get('frontier_id')} targets future session "
+            f"{existing_run_date!r} > {run_date!r}"
+        )
+    deferred_older_session = bool(not existing_run_date or existing_run_date < run_date)
+    if schedule_meta_path:
+        Path(schedule_meta_path).write_text(
+            json.dumps(
+                {
+                    "enqueue_status": "pending_frontier_exists",
+                    "deferred_older_session": deferred_older_session,
+                    "existing_frontier_id": matched_pending.get("frontier_id"),
+                    "existing_run_date": existing_run_date or None,
+                    "requested_run_date": run_date,
+                },
+                sort_keys=True,
+            ),
+            encoding="utf-8",
+        )
+else:
+    enqueued_items = schedule_resp.get("enqueued_items") or schedule_resp.get("enqueued") or []
+    if enqueued_items:
+        matched_item = next(
+            (
+                item
+                for item in enqueued_items
+                if isinstance(item, dict)
+                and item.get("connector_id") == connector_id
+                and (item.get("job_parameters") or {}).get("dataset") == dataset
+                and (is_finmind or list((item.get("job_parameters") or {}).get("contracts") or []) == contracts)
+            ),
+            None,
+        )
+        if not matched_item:
+            raise SystemExit(
+                f"Active-universe schedule did not enqueue expected {dataset} job_parameters for {connector_id}: {schedule_resp}"
+            )
+        if is_finmind:
+            enqueued_symbols = {
+                str(sym).strip()
+                for item in enqueued_items
+                if isinstance(item, dict)
+                and item.get("connector_id") == connector_id
+                and (item.get("job_parameters") or {}).get("dataset") == dataset
+                for sym in (
+                    (item.get("job_parameters") or {}).get("symbols")
+                    or (item.get("job_parameters") or {}).get("contracts")
+                    or []
+                )
+            }
+            uncovered = [sym for sym in contracts if sym not in enqueued_symbols]
+            if uncovered:
+                raise SystemExit(
+                    f"Active-universe schedule did not cover full FinMind universe; missing={uncovered}"
+                )
+    if schedule_meta_path:
+        Path(schedule_meta_path).write_text(
+            json.dumps(
+                {
+                    "enqueue_status": enqueue_status or "enqueued",
+                    "deferred_older_session": False,
+                    "requested_run_date": run_date,
+                },
+                sort_keys=True,
+            ),
+            encoding="utf-8",
+        )
 
 print(json.dumps(desired_payload))
 PREPARE_DATASET_PY
-  )" || error "failed to prepare bounded source refresh dataset ${dataset} for ${connector_id}"
+  )" || prepare_rc=$?
+  if (( prepare_rc != 0 )); then
+    rm -f "${schedule_meta_file}"
+    error "failed to prepare bounded source refresh dataset ${dataset} for ${connector_id}"
+  fi
+  if [[ -s "${schedule_meta_file}" ]]; then
+    if [[ "$(python3 -c 'import json,sys; print("true" if json.load(open(sys.argv[1])).get("deferred_older_session") else "false")' "${schedule_meta_file}" 2>/dev/null || echo false)" == "true" ]]; then
+      BOUNDED_REFRESH_PENDING_OLDER_SESSION="true"
+      info "deferred current-session enqueue for ${connector_id} until older pending frontier drains"
+    fi
+  fi
+  rm -f "${schedule_meta_file}"
 
   [[ -n "${desired_state_json}" ]] || error "bounded source refresh dataset preparation produced empty desired_state payload for ${connector_id}"
   printf '%s\n' "${desired_state_json}" \
@@ -6402,6 +6596,30 @@ print((env.get("SOURCE_INGEST_CONTROLLER_MODE") or "").strip())' "${steady_sched
         "${extra_bounded_env_args[@]}" \
         --name "${SOURCE_INGEST_BOUNDED_CONTAINER_PREFIX}-${bounded_service}" "${bounded_service}"
     wait_for_bounded_source_refresh_service "${bounded_service}"
+    if [[ "${bounded_service}" == "source-ingest-scheduler" && "${BOUNDED_REFRESH_PENDING_OLDER_SESSION:-false}" == "true" ]]; then
+      docker rm -f "${SOURCE_INGEST_BOUNDED_CONTAINER_PREFIX}-source-ingest-scheduler" >/dev/null 2>&1 || true
+      prepare_bounded_source_refresh_dataset "${SOURCE_INGEST_BOUNDED_CONNECTOR_ID}" "${SOURCE_INGEST_BOUNDED_DATASET:-}" "${SOURCE_INGEST_ACTIVE_PAPER_SYMBOLS:-}" "${cid}" "${preflight_pending_symbols_csv:-}" "${preflight_session_date:-}"
+      [[ "${BOUNDED_REFRESH_PENDING_OLDER_SESSION:-false}" != "true" ]] || error "unexpected remaining older-session pending frontier after drain for ${SOURCE_INGEST_BOUNDED_CONNECTOR_ID}"
+      COMPOSE_PROFILES="source-ingest-scheduler,workers" \
+      SOURCE_INGEST_CONTROLLER_MODE=reconcile_and_pull \
+      SOURCE_INGEST_CONTROLLER_TRUTH_LEVEL=reconciled_live_proof \
+      SOURCE_INGEST_CONTROLLER_MAX_TICKS="${bounded_max_ticks}" \
+      SOURCE_INGEST_CONTROLLER_INTERVAL_SECONDS=10 \
+      SOURCE_INGEST_CONTROLLER_RESTART_POLICY=no \
+      SOURCE_INGEST_CONTROLLER_FORCE_CONNECTOR_IDS="${SOURCE_INGEST_BOUNDED_CONNECTOR_ID}" \
+      SOURCE_INGEST_CONTROLLER_EXCLUSIVE_CONNECTOR_IDS="${SOURCE_INGEST_BOUNDED_CONNECTOR_ID}" \
+      SOURCE_INGEST_BOUNDED_DATASET="${SOURCE_INGEST_BOUNDED_DATASET:-}" \
+      SOURCE_INGEST_SCHEDULER_MAX_CONCURRENCY="${bounded_concurrency}" \
+      SOURCE_INGEST_MAX_RECORDS="${SOURCE_INGEST_MAX_RECORDS:-100}" \
+      SOURCE_INGEST_ACTIVE_PAPER_SYMBOLS="${SOURCE_INGEST_ACTIVE_PAPER_SYMBOLS:-}" \
+        docker compose -p pantheon -f docker-compose.yml run -d --no-deps \
+          -e SOURCE_INGEST_CONTROLLER_ALIVE_PATH=/data/source-ingest/bounded-refresh/controller_alive \
+          -e SOURCE_INGEST_BOUNDED_DATASET="${SOURCE_INGEST_BOUNDED_DATASET:-}" \
+          -e SOURCE_INGEST_BOUNDED_SESSION_SELECTED_AT="${refresh_started_at}" \
+          "${extra_bounded_env_args[@]}" \
+          --name "${SOURCE_INGEST_BOUNDED_CONTAINER_PREFIX}-source-ingest-scheduler" source-ingest-scheduler
+      wait_for_bounded_source_refresh_service "source-ingest-scheduler"
+    fi
   done
 
   local refresh_rc=0 post_restore_rc=0
