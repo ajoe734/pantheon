@@ -1,0 +1,179 @@
+{
+  "schema_version": "pantheon_task_evidence.v1",
+  "task_id": "PERSONA-AUTONOMY-ISOLATED-E2E-20261226",
+  "related_soak_task": "PERSONA-AUTONOMY-HOSTED-ACCEPTANCE-20261112",
+  "owner": "Antigravity",
+  "reviewer": "Codex",
+  "base_ref": "origin/dev",
+  "initial_base_sha": "ae3af9c76ce9b1299476693ed0346c5335370f0d",
+  "tested_source_commit": "229e8ae9b78b2bc1d9e1ccc76784d977a454afe3",
+  "scope": "Isolated temp-store / temp-SQLite E2E verification suite (acceptance/test_persona_autonomy_isolated_e2e.py) covering all five Persona Autonomy product flows with zero hosted writes and zero new persistent writers.",
+  "new_persistent_writer": false,
+  "manifest_sync_required": false,
+  "hosted_writes": 0,
+  "isolation_guarantee": {
+    "sqlite_store": "temporary isolated_rankings.sqlite3 inside pytest tmp_path / TemporaryDirectory (check_same_thread=False with threading.Lock)",
+    "json_and_jsonl_stores": "temporary files inside tmp_path / TemporaryDirectory (pools.json, publish_records.json, demands.json, plans.json, commands.jsonl, packets.jsonl, source_latest.jsonl, source_store/, paper_lifecycle.json, evaluator.json)",
+    "bff_data_dir": "per-process temporary directory via acceptance/conftest.py and monkeypatch.setenv",
+    "transports": "loopback 127.0.0.1:0 Source router and in-process ASGI/broker test harnesses only",
+    "live_capital_side_effects": false,
+    "hosted_endpoints_referenced": 0,
+    "hosted_writes": 0
+  },
+  "runtime_budget": {
+    "new_jobs": 0,
+    "new_persistent_writers": 0,
+    "cadence": "on-demand / CI test-sweep only",
+    "hosted_scale_estimate": "0 bytes on hosted services (test runs exclusively in disposable temp directories)",
+    "growth_per_day": "0 bytes (pytest tmp_path / TemporaryDirectory cleaned after run)",
+    "cap": "ephemeral per-run temp directory only",
+    "retention_and_cleanup": "automatic cleanup via pytest tmp_path, TemporaryDirectory, and acceptance/conftest.py atexit handler"
+  },
+  "notes": {
+    "stage4_market_fetch_calls_field": "The assertion inside test_stage4_screen_derived_paper_trade confirms len(calls) == 1 across repeated ticks on decision day 2026-11-02 (cache hit). The returned summary field market_fetch_calls_same_day reads len(calls) at function return (after the 2026-11-03 settlement-day produce call), hence records 2.",
+    "stage2_trial_to_active_promotion": "Because the real CycleOwners.risk reweight runs before PoolAutonomyCycle._publish, the 30-day healthy trial candidate is promoted from trial to active on the following cycle, changing membership_digest and triggering a fresh envelope_publication consultation before single-runtime replace publication.",
+    "stage2_demand_statuses": "Subsequent cycles with gross_utilisation=0.20 < policy.low_utilisation=0.60 opened follow-on demands that were reconciled as satisfied once the admitted candidate joined."
+  },
+  "stages": {
+    "stage1_pool_health_short_demand": {
+      "status": "passed",
+      "persona_id": "persona-qinghe",
+      "short_measures": [
+        "gross_utilisation"
+      ],
+      "demand_reasons": [
+        "low_risk_budget_utilisation"
+      ],
+      "gross_utilisation": 0.2,
+      "decision_kind": "open_demand",
+      "demand_id": "rd-eb6827fa51d83b6da7ea",
+      "open_demand_count_after_repeat": 1,
+      "repeat_decision_kind": "no_action",
+      "paper_only": true,
+      "live_capital_side_effects": false
+    },
+    "stage2_trial_admission_and_single_runtime_publish": {
+      "status": "passed",
+      "trial_admission_memo_id": "memo-consult-trial-admission-f7cac29d8452131ed22f996e9b251897",
+      "envelope_publication_memo_id": "memo-consult-envelope-publication-471e2e3548afa3c90626c1e97ffd253f",
+      "admitted_pool_version": 6,
+      "trial_risk_weight": 0.1,
+      "envelope_artifact_id": "artifact-persona-pool-66a6c45ad1b8cfa1d04e-v8",
+      "runtime_calls": [
+        "deploy",
+        "replace"
+      ],
+      "active_binding_count": 1,
+      "replacement_kind": "forward",
+      "demand_statuses": [
+        "satisfied",
+        "satisfied",
+        "satisfied"
+      ]
+    },
+    "stage3_decay_reweight_and_removal": {
+      "status": "passed",
+      "haircut_member": "candidate",
+      "weight_before_haircut": 0.911102,
+      "weight_after_haircut": 0.455551,
+      "drawdown_cap": 0.455551,
+      "haircut_publish_status": "published",
+      "removed_member": "current",
+      "removal_reason": "own_high_water_drawdown",
+      "tried_families_learned": [
+        "strat-tw-incumbent-family"
+      ],
+      "same_family_candidate_excluded": true,
+      "removal_publish_memo_id": "memo-consult-envelope-publication-90b7c5488ad9def07ff17e2d35290412",
+      "removal_publish_status": "published",
+      "surviving_envelope_members": [
+        "candidate"
+      ],
+      "total_runtime_calls": [
+        "deploy",
+        "replace",
+        "replace",
+        "replace"
+      ],
+      "active_binding_count": 1
+    },
+    "stage4_screen_derived_paper_trade": {
+      "status": "passed",
+      "decision_day": "2026-11-02",
+      "settlement_day": "2026-11-03",
+      "day1_enqueued": 0,
+      "market_fetch_calls_same_day": 2,
+      "day2_enqueued": 2,
+      "position_symbols": [
+        "2317.TW",
+        "2330.TW"
+      ],
+      "position_count": 2,
+      "candidate_pool_records": 1,
+      "lifecycle_outbox_in_tmp": true
+    },
+    "stage5_quarter_close_reallocation_three_personas": {
+      "status": "passed",
+      "sqlite_snapshots_stored": 2,
+      "personas": [
+        "persona-qinghe",
+        "persona-chengchuan",
+        "persona-hengyue"
+      ],
+      "q4_rebalance_id": "paper-quarterly-2026-q4-e5cb991d55adb9d2",
+      "q4_weights": {
+        "persona-chengchuan": 0.15,
+        "persona-hengyue": 0.08,
+        "persona-qinghe": 0.25
+      },
+      "q4_weight_sum": 0.48,
+      "q1_rebalance_id": "paper-quarterly-2027-q1-1abcfcfb567769ea",
+      "q1_weights": {
+        "persona-chengchuan": 0.1875,
+        "persona-hengyue": 0.1,
+        "persona-qinghe": 0.204545
+      },
+      "real_pool_refused_status": "degraded",
+      "live_capital_side_effects": false,
+      "catchup_idempotent": true,
+      "total_rebalances": 2
+    },
+    "stage6_isolation_and_ci_compat": {
+      "status": "passed",
+      "bff_data_dir_isolated": true,
+      "banned_scientific_imports_found": [],
+      "hosted_urls_found": 0,
+      "ci_test_sweep_compatible": true
+    }
+  },
+  "verification": [
+    {
+      "command": ".venv-pantheon/bin/python3 -m pytest -v -p no:cacheprovider acceptance/test_persona_autonomy_isolated_e2e.py",
+      "result": "6 passed, 91 warnings in 138.52s (0:02:18) — ran concurrently with standalone report generator",
+      "passed": 6,
+      "failed": 0,
+      "exit_code": 0
+    },
+    {
+      "command": ".venv-pantheon/bin/python3 scripts/ci_test_inventory.py check",
+      "result": "test inventory ok",
+      "exit_code": 0
+    },
+    {
+      "command": ".venv-pantheon/bin/python3 -c \"<sys.meta_path blocker for numpy/pandas/vectorbt>; pytest.main([-q, -p, no:cacheprovider, acceptance/test_persona_autonomy_isolated_e2e.py])\"",
+      "result": "6 passed, 91 warnings in 57.31s (confirmed zero numpy/pandas/vectorbt imports; CI test-sweep compatible; ran prior to 1-line db_path.parent.mkdir addition)",
+      "passed": 6,
+      "failed": 0,
+      "exit_code": 0
+    },
+    {
+      "command": "BFF_DATA_DIR=\"$(mktemp -d)\" .venv-pantheon/bin/python3 acceptance/test_persona_autonomy_isolated_e2e.py > \"$TMPDIR/e2e-report.json\"",
+      "result": "All 5 lifecycle stages reported status=passed; new_persistent_writer=false; hosted_writes=0; all_stores_isolated_to_temp_dir=true (1m32s)",
+      "exit_code": 0
+    }
+  ],
+  "residual_findings": [
+    "Long-horizon hosted soak observation remains separated under PERSONA-AUTONOMY-HOSTED-ACCEPTANCE-20261112 per operator decision 2026-12-26; this isolated E2E suite performs zero hosted mutations and does not claim hosted soak acceptance.",
+    "Stage 2/3 registry fixtures reuse genuine ReplicationGate/PromotionGate entry shells with coherent checksum updates for distinct test strategy families (mirroring existing integration tests); natural real-market gate-pass supply remains tracked outside this isolated test task."
+  ]
+}
