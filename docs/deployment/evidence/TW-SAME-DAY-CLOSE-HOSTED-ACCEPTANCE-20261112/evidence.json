@@ -1,0 +1,162 @@
+{
+  "schema_version": "task_evidence.v1",
+  "task_id": "TW-SAME-DAY-CLOSE-HOSTED-ACCEPTANCE-20261112",
+  "owner": "Human/Ops",
+  "reviewer": "Claude",
+  "kind": "hosted read-only acceptance evidence consolidation",
+  "verdict": "ready_for_review",
+  "runtime_budget": {
+    "new_persistent_writer": false,
+    "manifest_sync_required": false,
+    "notes": "Read-only evidence consolidation; no recurring jobs, emitters, or persistent writers added."
+  },
+  "release_identity": {
+    "ac1_to_ac4_historical_trade_date": "2026-12-04",
+    "ac5_live_readback_observed_at": "2026-12-26T14:52:52.174845+00:00",
+    "ac5_served_bff_git_sha": "c7f229a8e7eb53e95c689713c503a3597f77d30b",
+    "ac5_served_image_digest": "application-sha256:f53e462d596296c666dbbb78939e84f7e60e90dad721c6b001e56862f06cd4cf",
+    "ac5_served_deployment_id": "container:7b942eba344d",
+    "ac5_controller_source_sha256": "b7952409758348ce61251f621fe64cb1aa74c5f25c4e26dc58f8664a57f945fd",
+    "ac5_live_bff_version_endpoint": {
+      "service": "operator-bff",
+      "version": "0.2.0",
+      "source_commit_sha": "c7f229a8e7eb53e95c689713c503a3597f77d30b",
+      "commit": "c7f229a8e7eb53e95c689713c503a3597f77d30b",
+      "source_commit_known": true,
+      "image_digest": "sha256:412d865aaba2eedc1537856e3b0ed93a9aaf3f6e9e9c0cb555d0e27d2d9eb00f",
+      "build_time": "2026-12-26T13:22:50Z",
+      "environment": "dev",
+      "config_posture": {
+        "auth_stub": false,
+        "auth_mode": "strict",
+        "dev_login_enabled": true,
+        "mfa_required": false,
+        "assistant_kernel_enabled": true,
+        "trade_journey_reader_backend": "postgres",
+        "trade_journey_projection_schema": "trade_journey_projection"
+      },
+      "registry_release": "widget_registry.v5",
+      "registry_release_sha256": "sha256:2a97ed76f9a2346c0ddd4ebe6724379747747e4b3e9f9210bbbcc5e2fb2b697b"
+    }
+  },
+  "acceptance": {
+    "ac1_same_day_ledger_capture": {
+      "criterion": "On a real trading day the collector host captures that day's TWSE and TPEx all-stock close between 14:40 and 17:00 Taipei and records both in the same-day ledger",
+      "status": "passed_historical_2026_12_04",
+      "provenance": "Canonical TaskStore summary ROOT66_DEC04_NATIVE_SAME_CLOSE_FOUR_PROVEN (original temp file /tmp/pantheon-delivery-audit-20261201/root61-actual-delivery.dLRQy41P/root66-dec04-original-same-day-four-conditions-0232.json is no longer present on disk).",
+      "facts": {
+        "trade_date": "2026-12-04",
+        "ledger_state": "both TWSE and TPEx captured in collector close_capture ledger",
+        "twse_manifest_taipei": "14:40:11",
+        "twse_items": 1395,
+        "tpex_manifest_taipei": "15:10:10",
+        "tpex_items": 13719
+      }
+    },
+    "ac2_hosted_ingest_within_30_min": {
+      "criterion": "Hosted dev ingests that newest session from the collector within 30 minutes of the capture and the connector readback names the capture run",
+      "status": "passed_historical_2026_12_04",
+      "provenance": "Canonical TaskStore summary ROOT66_DEC04_NATIVE_SAME_CLOSE_FOUR_PROVEN.",
+      "facts": {
+        "trade_date": "2026-12-04",
+        "twse_ingest_elapsed": "7m18s",
+        "tpex_ingest_elapsed": "23m48s",
+        "rejected_rows": 0
+      }
+    },
+    "ac3_paper_binding_same_afternoon_resume": {
+      "criterion": "A paper binding paused after the 13:30 close resumes the same afternoon on hosted dev without waiting for the next-morning OpenAPI rows",
+      "status": "passed_historical_2026_12_04",
+      "provenance": "Canonical TaskStore summary ROOT66_DEC04_NATIVE_SAME_CLOSE_FOUR_PROVEN.",
+      "facts": {
+        "trade_date": "2026-12-04",
+        "paper_bindings_count": 3,
+        "pause_time_taipei": "13:30:10 to 13:30:11",
+        "pause_reason": "market_input_stale pause_command_ref referencing 2026-12-03 snapshot",
+        "resume_time_taipei": "14:45:34",
+        "collector_snapshot_time_taipei": "14:45:16",
+        "decision_journey_time_taipei": "14:46:26"
+      }
+    },
+    "ac4_next_morning_reconciliation_readback": {
+      "criterion": "After the next-morning OpenAPI rows arrive the close reconciliation readback reports the agreement ratio and every mismatch on real symbols with the official rows kept as truth",
+      "status": "passed_historical_2026_12_04",
+      "provenance": "Canonical TaskStore summary ROOT66_DEC04_NATIVE_SAME_CLOSE_FOUR_PROVEN.",
+      "facts": {
+        "artifact_id": "15901517825",
+        "twse_agreement": "3/3 agree (official kept as truth; afternoon snapshot recomputation also 3/3)",
+        "tpex_agreement": "3/3 agree (official kept as truth)"
+      }
+    },
+    "ac5_afternoon_freshness_cadence_validator": {
+      "criterion": "The afternoon freshness check for a session covered by a collector close does not fail with freshness_outside_cadence",
+      "status": "passed_live_readback_2026_12_26",
+      "provenance": "Live read-only execution of same_day_cadence_readback.py via stdin docker exec inside served pantheon-source-ingest-1 invoking in-service controller _validate_terminal_readback against the real controller GET.",
+      "historical_preflight_note": "Prior 2026-12-04 afternoon cash refresh runs 47283101514 and 47291065337 returned already_fresh preflight only and are preserved as historical preflight context, not substituted for this direct validator verdict.",
+      "readback_verdict": {
+        "observed_at": "2026-12-26T14:52:52.174845+00:00",
+        "captured_at": "2026-12-26T14:52:52Z",
+        "verdict": "accepted",
+        "cover_applies": true,
+        "cover": {
+          "trade_date": "2026-12-24",
+          "receipt_at": "2026-12-24 12:27:58+00:00",
+          "lineage": [
+            {
+              "collector_source_id": "collector-tw-tpex-price-history",
+              "exchange_endpoint": "https://www.tpex.org.tw/www/zh-tw/afterTrading/dailyQuotes?date=2026/12/24&id=&response=json",
+              "bundle_sha256": "9a50055965ca3f03376dce5a1ab6de3b536a11ec1832055d485c5c0d1fa5b6c5",
+              "trade_date": "2026-12-24"
+            },
+            {
+              "collector_source_id": "collector-tw-twse-price-history",
+              "exchange_endpoint": "https://www.twse.com.tw/rwd/zh/afterTrading/MI_INDEX?date=20261224&type=ALLBUT0999&response=json",
+              "bundle_sha256": "d324e0bdf1bcb135293cc99d9335804aa5d88aa11e6f340e3a664e95bddeccd2",
+              "trade_date": "2026-12-24"
+            }
+          ]
+        },
+        "official": {
+          "status": "stale",
+          "staleness_seconds": 141281,
+          "interval_seconds": 86400,
+          "latest_source_id": "tw-official:tw_price_daily:TPEx:00411A:fdd2a2e3b9ee18ae"
+        },
+        "venue_receipts": {
+          "collector-tw-twse-price-history": {
+            "source_id": "collector:collector-tw-twse-price-history:bundle:8dfedc3f8a2dbebceedaf00a95433affd937f0d375b1e2fa419bbe278ea0f8ed",
+            "receipt": {
+              "ingest_run_id": "ingest-aaaabbdffb24",
+              "connector_id": "collector-tw-twse-price-history",
+              "status": "completed",
+              "finished_at": "2026-12-24T12:29:31Z"
+            }
+          },
+          "collector-tw-tpex-price-history": {
+            "source_id": "collector:collector-tw-tpex-price-history:bundle:4a6e7ac2b2a7dabcee5e05016b51180451152461011977bf0eb72ca546ae8909",
+            "receipt": {
+              "ingest_run_id": "ingest-370d3e90b8ad",
+              "connector_id": "collector-tw-tpex-price-history",
+              "status": "completed",
+              "finished_at": "2026-12-24T12:27:58Z"
+            }
+          }
+        },
+        "deployment": {
+          "git_sha": "c7f229a8e7eb53e95c689713c503a3597f77d30b",
+          "image_digest": "application-sha256:f53e462d596296c666dbbb78939e84f7e60e90dad721c6b001e56862f06cd4cf",
+          "deployment_id": "container:7b942eba344d"
+        },
+        "controller_source_sha256": "b7952409758348ce61251f621fe64cb1aa74c5f25c4e26dc58f8664a57f945fd"
+      }
+    }
+  },
+  "raw_reports": {
+    "location": "development host ~/claude-evidence/stuck-acceptance-20261224/",
+    "sha256": {
+      "ac5-live-readback-20261226.json": "43da719791598365c661dca71704ca391795e59b931717e5001f46c161540dcc",
+      "same_day_cadence_readback.py": "ac0092e165d9bce1070de4da16acdcff9c47edb7289138d66ebfb1bcf499737f"
+    }
+  },
+  "method": "AC1-AC4 consolidated verbatim from canonical TaskStore ROOT66_DEC04_NATIVE_SAME_CLOSE_FOUR_PROVEN (noting the original /tmp audit JSON is no longer on disk); AC5 executed read-only via docker exec stdin in served pantheon-source-ingest-1 with no writes, no upstream calls, and no credentials or host addresses recorded."
+}
