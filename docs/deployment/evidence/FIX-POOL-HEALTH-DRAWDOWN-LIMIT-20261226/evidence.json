@@ -229,7 +229,7 @@
     },
     "round_11": {
       "reopened_head": "3fa03808e0cb6035a7a0610a34ca43503d1832dd",
-      "state": "anchored; blocked on artifact request for services/telemetry/test_runtime_summary_ledger_book.py",
+      "state": "complete; ready for exact-head review",
       "findings_addressed": [
         "P1: account facts are ordered by ledger revision, then fill count, then measurement time across the cache, the row upsert and the delayed pre-close correction (new internal key _pool_risk_account_revision and row field _account_revision)",
         "P2 acceptance: the warmup exemption needs one pool's rows with no same-day disagreement between runtimes, and a window matching health window_start/window_end when supplied",
@@ -237,16 +237,23 @@
       ],
       "test_fixture_change": "Synthetic ledger_revision in the pool snapshot fixtures now rises with fill_count; it was derived from publication time only, which built books with fewer fills and a newer revision.",
       "verification": {
+        "merged_base": "origin/dev 8ba7cd39a3",
+        "services/telemetry": "912 passed, 3 skipped, 216 subtests passed; all 31 files, run per file in parallel (a single-process run exceeded the 580s local bound and is not counted)",
+        "test_runtime_summary_ledger_book": "22 passed, 4 subtests passed",
         "test_pool_risk_snapshot": "107 passed",
-        "projection_ladder_research_ledger_positions_strategy_results": "309 passed, 60 subtests passed",
         "acceptance_pool_risk_snapshot_day": "30 passed",
         "pool_policy": "21 passed",
-        "other_telemetry_files": "622 passed, 3 skipped, 156 subtests passed, 2 failed (both in test_runtime_summary_ledger_book.py)",
-        "diff_budget": "not run",
-        "storage_manifest": "not run",
+        "other_consumers": "acceptance, bff and scripts test files that reference pool_risk_snapshot or runtime_summary (test_ai_status.py not run): all pass except 5 tests in 3 files",
+        "failures_also_on_origin_dev": [
+          "governance/test_persona_proposal_runtime_binding_e2e.py: 1 failed",
+          "bff/test_p0_paper_operating_loop_smoke.py: 1 failed",
+          "bff/test_bff_v5_loop_sentinel_contract.py: 3 failed"
+        ],
+        "diff_budget_vs_origin_dev": "production net +1551, test net +2922, docs/evidence +263",
+        "storage_manifest": "passed, entries=406, waivers=4",
         "hosted": "not run"
       },
-      "pending_change": "test_runtime_summary_ledger_book.py: compare get() with served_view(summary) in test_revision_refusal_and_replay_survive_delta_and_full_reload, and add _pool_risk_account_revision to the book-sourced keys in test_every_other_summary_key_is_identical_with_and_without_the_new_fields"
+      "regression_file": "test_runtime_summary_ledger_book.py (approved scope addition): public reads after reload must hide _pool_risk_account_observed_at and _pool_risk_account_revision and match the projected summary in every other field; the book case asserts revision 9 and no revision key without a book. Refusal and replay sends are unchanged."
     }
   },
   "review_independence": {
