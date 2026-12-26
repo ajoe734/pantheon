@@ -7,6 +7,7 @@ import shlex
 import shutil
 import subprocess
 from subprocess import run
+import sys
 import tempfile
 import time
 
@@ -301,7 +302,7 @@ def postgres(tmp_path):
                   SELECT n::text, 'test', now(), '{"token":"fixture-secret"}', n, now()
                   FROM generate_series(1, 25) n;
             """, "pantheon")
-            yield client
+            yield client, env
         finally:
             process.terminate()
             try:
@@ -312,26 +313,58 @@ def postgres(tmp_path):
                 raise
 
 
-def test_postgres_round_trip(fake, postgres, monkeypatch):
-    schema = builder.normalized_schema(postgres(builder.DUMP, db="pantheon"))
+def test_postgres_round_trip(fake, postgres, monkeypatch, tmp_path):
+    client, env = postgres
+    schema = builder.normalized_schema(client(builder.DUMP, db="pantheon"))
 
     def transport(project, *args, data=b"", **kwargs):
         if args[:2] == ("compute", "ssh"):
             command = args[-1]
             if project == builder.DEV:
-                return postgres(shlex.split(command)[-1].split(builder.DEV_EXEC)[1], data, "pantheon")
+                return client(shlex.split(command)[-1].split(builder.DEV_EXEC)[1], data, "pantheon")
             if "sha256sum" in command:
                 assert data == schema
-                return postgres(builder.PSQL, data, "pantheon_staging")
+                return client(builder.PSQL, data, "pantheon_staging")
             if builder.STG_EXEC + builder.PSQL in command:
                 assert b"fixture-secret" not in data
-                return postgres(builder.PSQL, data, "pantheon_staging")
+                return client(builder.PSQL, data, "pantheon_staging")
+            if builder.METADATA in command:
+                (tmp_path / "sanitized").mkdir()
+                (tmp_path / builder.METADATA).write_bytes(data)
         return fake(project, *args, data=data, **kwargs)
 
     monkeypatch.setattr(builder, "cloud", transport)
     meta = builder.live(builder.arguments([*LIVE, "--schema-sha256", builder.digest(schema)]), CREATED)
     assert meta["schema_migration_sha256"] == builder.digest(schema)
-    assert postgres(builder.PSQL, b"SELECT count(*) FROM public.telemetry_events;", "pantheon_staging") == b"20\n"
+    # Run the repository's pre-start collector itself. Substitute just the
+    # Docker/mount interface, routing its queries to the private test socket.
+    (tmp_path / "state").mkdir()
+    (tmp_path / "state/manifest.json").write_text("{}")
+    (tmp_path / "state/compose.env").touch()
+    (tmp_path / "docker-compose.staging.yml").touch()
+    (tmp_path / "secrets").mkdir()
+    (tmp_path / "secrets/staging.secrets.env").touch()
+    (tmp_path / "secrets/postgres_password").write_text("fixture-only")
+    docker = tmp_path / "docker"
+    docker.write_text("""#!/bin/bash
+set -eu
+if [[ $1 == compose ]]; then
+    if [[ ${!#} == postgres ]]; then echo seed-db; fi
+    exit 0
+fi
+[[ $1 == exec && $5 == psql ]]
+exec psql -X -qAt -v ON_ERROR_STOP=1 -d pantheon_staging -c "${!#}"
+""")
+    docker.chmod(0o700)
+    collector = Path(__file__).resolve().parents[2] / "deploy/staging/pantheon-staging-collect-gates"
+    result = run([sys.executable, collector, "verify-pre-start", "--release-id", "fixture"],
+                 env={**env, "STAGING_ROOT": str(tmp_path), "STAGING_DATA_MOUNT": str(tmp_path),
+                      "DOCKER_BIN": str(docker), "SUDO_BIN": "", "MOUNTPOINT_BIN": "true"},
+                 check=True, stdout=subprocess.PIPE, timeout=30)
+    record = json.loads(result.stdout)
+    assert record["verified"] and record["snapshot_name"] == NAME
+    assert record["row_counts"] == {builder.EVENTS: 20, "other.empty": 0}
+    assert record["live_dataset_sha256"] == record["metadata_dataset_sha256"] == meta["dataset_sha256"]
 
 
 def test_snapshot_inventory_cap(fake):
@@ -376,3 +409,31 @@ def test_rejects_remote_tamper_and_compensates(fake, monkeypatch, corrupt):
     monkeypatch.setattr(builder, "cloud", transport)
     assert builder.main(LIVE) == 1
     assert not any(fake.inventory.values())
+
+
+def test_failed_cleanup_revokes_snapshot_and_continues_other_deletes(fake, monkeypatch):
+    def fail_delete(project, *args, **kwargs):
+        if args[1:3] == ("disks", "delete") and args[3].endswith("-data"):
+            raise OSError("cannot delete")
+        return fake(project, *args, **kwargs)
+
+    monkeypatch.setattr(builder, "cloud", fail_delete)
+    monkeypatch.setattr(builder.time, "sleep", lambda seconds: None)
+    assert builder.main(LIVE) == 1
+    assert not fake.inventory["snapshots"] and not fake.inventory["instances"]
+    assert list(fake.inventory["disks"]) == [fake.disk["name"]]
+
+
+def test_identity_guard_rejects_staging_misconfiguration_before_cloud(monkeypatch):
+    monkeypatch.setenv("DEV_DEPLOY_SSH_HOST", "prod.example.org")
+    assert builder.main(LIVE) == 1
+
+
+def test_rejects_non_seed_source_and_bool_retention(seed):
+    dataset, schema = seed
+    dataset["metadata"]["source_environment"] = "nonprod_seed"
+    with pytest.raises(builder.Error):
+        builder.verify(dataset, NAME, schema, CREATED)
+    dataset["metadata"].update(source_environment=builder.SOURCE, retention_days=True)
+    with pytest.raises(builder.Error):
+        builder.verify(dataset, NAME, schema, CREATED)

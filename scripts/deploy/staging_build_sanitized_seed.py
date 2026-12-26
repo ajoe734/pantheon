@@ -130,6 +130,15 @@ def arguments(argv):
     return args
 
 
+def check_environment():
+    for key, expected in (("DEV_GCP_DEPLOY_PROJECT_ID", DEV), ("DEV_VM", VM), ("DEV_ZONE", ZONE),
+                          ("DEV_DEPLOY_SSH_HOST", "35.194.154.62"),
+                          ("STAGING_GCP_PROJECT_ID", STAGING), ("STAGING_GCP_ZONE", ZONE),
+                          ("STAGING_POSTGRES_USER", "pantheon_stg"), ("STAGING_POSTGRES_DB", "pantheon_staging"),
+                          ("STAGING_POSTGRES_IMAGE", PG_IMAGE)):
+        require(os.environ.get(key, expected) == expected, "conflicting deployment identity")
+
+
 # Same catalog shape as the pre-owner-start collector. Keep even empty relations.
 CATALOG_SQL = """
 SELECT json_object_agg(rel, cols) FROM (
@@ -207,16 +216,23 @@ def normalized_schema(raw):
     return schema
 
 
-def export_dev(args, created):
+def dev_schema():
+    """Read the same schema-only material for prior review and for the build."""
+    check_environment()
     vm = json.loads(cloud(DEV, "compute", "instances", "describe", VM, f"--zone={ZONE}", "--format=json"))
     require(vm["selfLink"] == resource_link(DEV, "instances", VM) and vm["id"] == VM_ID
             and vm["name"] == VM and vm["status"] == "RUNNING", "unexpected Dev instance")
-    schema = normalized_schema(ssh(DEV, VM, VM_ID, DEV_EXEC + DUMP))
+    return normalized_schema(ssh(DEV, VM, VM_ID, DEV_EXEC + DUMP))
+
+
+def export_dev(args, created):
+    schema = dev_schema()
     require(digest(schema) == args.schema_sha256, "unreviewed Dev schema")
     sql = "BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY; SET LOCAL TIME ZONE 'UTC';\n"
     raw = ssh(DEV, VM, VM_ID, DEV_EXEC + PSQL, (sql + CATALOG_SQL + SAMPLE_SQL + "COMMIT;").encode())
     catalog, rows = map(json.loads, raw.splitlines())
-    require(isinstance(rows, list) and 0 < len(rows) <= 20, "missing Dev sample")
+    require(isinstance(rows, list) and 0 < len(rows) <= 20 and len(canonical(rows)) <= 32768,
+            "missing or oversized Dev sample")
     tables = {rel: [] for rel in catalog}
     tables[EVENTS] = rows
     seed = prepare(args.snapshot_name, args.retention_days, created, schema, catalog, tables, dry_run=False)
@@ -254,7 +270,10 @@ class Build:
         for attempt in range(3):
             try:
                 row = resources(kind).get(name)
-                if not row or not self.owned(kind, name, row) or row["id"] != identity.get("id", row["id"]):
+                if not row:
+                    return
+                if not self.owned(kind, name, row) or row["id"] != identity.get("id", row["id"]):
+                    print(f"Skipped unowned {kind}/{name}", file=sys.stderr)
                     return
                 zone = [] if kind == "snapshots" else [f"--zone={ZONE}"]
                 cloud(STAGING, "compute", kind, "delete", name, *zone)
@@ -373,6 +392,9 @@ SELECT setval(pg_get_serial_sequence('public.telemetry_events','ingested_seq'),
 
 
 def live(args, created):
+    check_environment()
+    require(os.environ.get("STAGING_POSTGRES_PASSWORD_GSM_NAME", args.password_secret) == args.password_secret,
+            "conflicting staging password secret")
     name = args.snapshot_name
     check_inventory(name)
     schema, seed = export_dev(args, created)
@@ -401,10 +423,6 @@ def main(argv=None):
         if args.dry_run:
             meta = offline(args.snapshot_name, args.retention_days, created, args.output)
         else:
-            for key, expected in (("DEV_GCP_DEPLOY_PROJECT_ID", DEV), ("DEV_VM", VM), ("DEV_ZONE", ZONE),
-                                  ("DEV_DEPLOY_SSH_HOST", "35.194.154.62"),
-                                  ("STAGING_GCP_PROJECT_ID", STAGING), ("STAGING_GCP_ZONE", ZONE)):
-                require(os.environ.get(key, expected) == expected, "conflicting deployment identity")
             meta = live(args, created)
         print(json.dumps(meta, sort_keys=True))
         return 0
