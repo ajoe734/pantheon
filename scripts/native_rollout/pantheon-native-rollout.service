@@ -1,0 +1,9 @@
+[Unit]
+Description=Check Pantheon dev dispatch changes for native activation
+
+[Service]
+Type=oneshot
+UMask=0077
+Environment=GIT_TERMINAL_PROMPT=0
+ExecStart=/usr/bin/python3 -B %h/.local/share/pantheon-native-rollout/current/rollout.py --schedule
+TimeoutStartSec=180

@@ -1,0 +1,11 @@
+[Unit]
+Description=Periodic Pantheon dev dispatch activation check
+
+[Timer]
+OnStartupSec=90
+OnUnitInactiveSec=180
+AccuracySec=10
+Unit=pantheon-native-rollout.service
+
+[Install]
+WantedBy=timers.target
