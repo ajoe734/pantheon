@@ -10,7 +10,9 @@ from __future__ import annotations
 import json
 import os
 import re
+import shutil
 import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -376,6 +378,302 @@ class BranchCiGateSelectionTests(unittest.TestCase):
         self.assertFalse(
             _evaluate_condition(self.conditions["Run product or mixed smoke gate"], result)
         )
+
+    def test_dispatch_boundary_classification_matches_pull_request_when_dev_updates_product(
+        self,
+    ) -> None:
+        from scripts import ci_fast_checks as fast
+
+        boundary_step = next(s for s in self.smoke_steps if s.get("id") == "boundary")
+        step_env = boundary_step.get("env") or {}
+        self.assertEqual(step_env.get("DISPATCH_PR_NUMBER"), "${{ inputs.pr_number || '' }}")
+        self.assertEqual(
+            step_env.get("PINNED_BASE_SHA"), "${{ needs.prepare-merge.outputs.base_sha || '' }}"
+        )
+        self.assertEqual(
+            step_env.get("EXPECTED_HEAD_SHA"), "${{ inputs.expected_head_sha || '' }}"
+        )
+
+        gate_names = (
+            "Run tooling smoke gate",
+            "Run tooling integration-authority gate",
+            "Run delivery diagnostics and exit-status regressions",
+            "Run product or mixed smoke gate",
+        )
+        gate_conditions = {
+            s["name"]: s["if"] for s in self.smoke_steps if s.get("name") in gate_names
+        }
+        self.assertEqual(set(gate_conditions), set(gate_names))
+
+        repo_root = WORKFLOW_PATH.parents[2]
+        py_bin_dir = str(Path(sys.executable).parent)
+
+        def _git(cwd: Path, *args: str) -> str:
+            proc = subprocess.run(
+                ["git", "-C", str(cwd), *args],
+                check=True,
+                capture_output=True,
+                text=True,
+            )
+            return proc.stdout.strip()
+
+        def _replay_classify(
+            cwd: Path,
+            output_file: Path,
+            *,
+            base_sha: str,
+            head_sha: str,
+            dispatch_pr_number: str = "",
+            pinned_base_sha: str = "",
+            expected_head_sha: str = "",
+        ) -> tuple[subprocess.CompletedProcess[str], dict[str, bool], set[str]]:
+            output_file.write_text("", encoding="utf-8")
+            env = dict(os.environ)
+            env["PATH"] = py_bin_dir + os.pathsep + env.get("PATH", "")
+            env.update(
+                BASE_SHA=base_sha,
+                HEAD_SHA=head_sha,
+                DISPATCH_PR_NUMBER=dispatch_pr_number,
+                PINNED_BASE_SHA=pinned_base_sha,
+                EXPECTED_HEAD_SHA=expected_head_sha,
+                GITHUB_OUTPUT=str(output_file),
+            )
+            proc = subprocess.run(
+                ["bash", "-e", "-c", boundary_step["run"]],
+                cwd=cwd,
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=15,
+            )
+            outputs: dict[str, bool] = {}
+            if proc.returncode == 0:
+                for line in output_file.read_text(encoding="utf-8").splitlines():
+                    key, val = line.split("=", 1)
+                    outputs[key] = val == "true"
+            selected = (
+                {name for name, expr in gate_conditions.items() if _evaluate_condition(expr, outputs)}
+                if outputs
+                else set()
+            )
+            return proc, outputs, selected
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            origin = tmp_path / "origin.git"
+            work = tmp_path / "work"
+            advancer = tmp_path / "advancer"
+            output_file = tmp_path / "github_output"
+            subprocess.run(["git", "init", "--bare", str(origin)], check=True, capture_output=True)
+            subprocess.run(["git", "clone", str(origin), str(work)], check=True, capture_output=True)
+            _git(work, "config", "user.email", "ci@example.invalid")
+            _git(work, "config", "user.name", "CI")
+            _git(work, "checkout", "-b", "dev")
+
+            for rel in (
+                "scripts/component_boundary.py",
+                "docs/02-architecture/component-boundary.yaml",
+            ):
+                dst = work / rel
+                dst.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(repo_root / rel, dst)
+            wf_dst = work / ".github" / "workflows" / "branch-ci.yml"
+            wf_dst.parent.mkdir(parents=True, exist_ok=True)
+            wf_dst.write_text("name: Branch CI Gate\n", encoding="utf-8")
+            (work / ".orchestrator").mkdir(parents=True, exist_ok=True)
+            (work / ".orchestrator" / "supervisor.py").write_text("v = 1\n", encoding="utf-8")
+            _git(work, "add", "-A")
+            _git(work, "commit", "-m", "initial dev seed")
+            _git(work, "push", "-u", "origin", "dev")
+
+            # PR branch touches tooling + delivery (not branch-ci.yml, not product).
+            _git(work, "checkout", "-b", "task/TOOLING-PR-1", "dev")
+            (work / ".orchestrator" / "supervisor.py").write_text("v = 2\n", encoding="utf-8")
+            (work / ".github" / "workflows" / "pr-fast-ci.yml").write_text(
+                "name: PR Fast CI\n", encoding="utf-8"
+            )
+            _git(work, "add", "-A")
+            _git(work, "commit", "-m", "pr updates tooling and delivery")
+            pr_head = _git(work, "rev-parse", "HEAD")
+
+            # dev independently advances with a product change + evidence (like #9396).
+            subprocess.run(["git", "clone", str(origin), str(advancer)], check=True, capture_output=True)
+            _git(advancer, "config", "user.email", "ci@example.invalid")
+            _git(advancer, "config", "user.name", "CI")
+            _git(advancer, "checkout", "dev")
+            (advancer / "services" / "research").mkdir(parents=True, exist_ok=True)
+            (advancer / "services" / "research" / "new_bounds.py").write_text(
+                "LIMIT = 10\n", encoding="utf-8"
+            )
+            ev_dir = advancer / "docs" / "deployment" / "evidence" / "DEV-PROD-1"
+            ev_dir.mkdir(parents=True, exist_ok=True)
+            (ev_dir / "evidence.json").write_text("{}\n", encoding="utf-8")
+            _git(advancer, "add", "-A")
+            _git(advancer, "commit", "-m", "dev updates research product")
+            dev_tip = _git(advancer, "rev-parse", "HEAD")
+            _git(advancer, "push", "origin", "dev")
+
+            # Replay 1: pull_request event (merge [dev_tip, pr_head], diff dev_tip..pr_head).
+            _git(work, "fetch", "origin", "dev")
+            _git(work, "checkout", "--detach", dev_tip)
+            _git(work, "merge", "--no-ff", "--no-edit", "-m", "Merge pr", pr_head)
+            pr_proc, pr_outputs, pr_gates = _replay_classify(
+                work, output_file, base_sha=dev_tip, head_sha=pr_head
+            )
+            self.assertEqual(pr_proc.returncode, 0, pr_proc.stderr)
+
+            # Replay 2: workflow_dispatch PR event via prepare_dispatch_merge (pin + downstream).
+            def _pr_loader(pr_num: int, head_ref: str, head_sha: str):
+                def _load(_repo: str, num: int) -> dict:
+                    self.assertEqual(num, pr_num)
+                    return {
+                        "state": "open",
+                        "base": {"ref": "dev"},
+                        "head": {"ref": head_ref, "sha": head_sha},
+                    }
+                return _load
+
+            _git(work, "checkout", "--detach", pr_head)
+            pinned = fast.prepare_dispatch_merge(
+                event="workflow_dispatch",
+                expected_head_sha=pr_head,
+                pr_number="9399",
+                base_ref="dev",
+                ref_name="task/TOOLING-PR-1",
+                github_sha=pr_head,
+                repo="ajoe734/pantheon",
+                pin_base=True,
+                root=work,
+                pr_loader=_pr_loader(9399, "task/TOOLING-PR-1", pr_head),
+            )
+            _git(work, "checkout", "--detach", pr_head)
+            fast.prepare_dispatch_merge(
+                event="workflow_dispatch",
+                expected_head_sha=pr_head,
+                pr_number="9399",
+                base_ref="dev",
+                pinned_base_sha=pinned["base_sha"],
+                expected_merge_tree=pinned["merge_tree"],
+                require_pinned_base=True,
+                root=work,
+            )
+            # Tests still run on the merged tree containing both dev and PR changes.
+            self.assertTrue((work / "services" / "research" / "new_bounds.py").is_file())
+            self.assertEqual(
+                (work / ".orchestrator" / "supervisor.py").read_text(encoding="utf-8"),
+                "v = 2\n",
+            )
+
+            disp_proc, disp_outputs, disp_gates = _replay_classify(
+                work,
+                output_file,
+                base_sha="",
+                head_sha=pr_head,
+                dispatch_pr_number="9399",
+                pinned_base_sha=pinned["base_sha"],
+                expected_head_sha=pr_head,
+            )
+            self.assertEqual(disp_proc.returncode, 0, disp_proc.stderr)
+            self.assertEqual(disp_outputs, pr_outputs)
+            self.assertEqual(disp_gates, pr_gates)
+            self.assertTrue(disp_outputs["product_touched"])
+            self.assertTrue(disp_outputs["development_tooling_touched"])
+            self.assertTrue(disp_outputs["delivery_touched"])
+            self.assertFalse(disp_outputs["tooling_only"])
+            self.assertEqual(disp_gates, set(gate_names))
+            self.assertIn("Run product or mixed smoke gate", disp_gates)
+
+            # Counterexample: old HEAD^1..HEAD diff on the same merged checkout drops product smoke.
+            old_proc = subprocess.run(
+                [sys.executable, "scripts/component_boundary.py", "--base", "HEAD^1", "--head", "HEAD", "--json"],
+                cwd=work,
+                check=True,
+                capture_output=True,
+                text=True,
+            )
+            old_cls = json.loads(old_proc.stdout)
+            self.assertFalse(old_cls["product_touched"])
+            old_gates = {
+                name for name, expr in gate_conditions.items() if _evaluate_condition(expr, old_cls)
+            }
+            self.assertNotIn("Run product or mixed smoke gate", old_gates)
+
+            # Fail-closed checks: empty or mismatched PINNED_BASE_SHA / EXPECTED_HEAD_SHA.
+            for bad_base, bad_head in (
+                ("", pr_head),
+                ("0" * 40, pr_head),
+                (pr_head, pr_head),
+                (pinned["base_sha"], ""),
+                (pinned["base_sha"], "0" * 40),
+                (pinned["base_sha"], dev_tip),
+            ):
+                with self.subTest(bad_base=bad_base, bad_head=bad_head):
+                    bad_proc, _, _ = _replay_classify(
+                        work,
+                        output_file,
+                        base_sha="",
+                        head_sha=pr_head,
+                        dispatch_pr_number="9399",
+                        pinned_base_sha=bad_base,
+                        expected_head_sha=bad_head,
+                    )
+                    self.assertNotEqual(bad_proc.returncode, 0)
+
+            # Control case: tooling-only PR cut from dev_tip with no concurrent product advance.
+            _git(work, "checkout", "-b", "task/TOOLING-ONLY-2", dev_tip)
+            (work / ".orchestrator" / "supervisor.py").write_text("v = 3\n", encoding="utf-8")
+            _git(work, "add", ".orchestrator/supervisor.py")
+            _git(work, "commit", "-m", "tooling only change")
+            ctrl_head = _git(work, "rev-parse", "HEAD")
+
+            _git(work, "checkout", "--detach", dev_tip)
+            _git(work, "merge", "--no-ff", "--no-edit", "-m", "Merge ctrl", ctrl_head)
+            ctrl_pr_proc, ctrl_pr_out, ctrl_pr_gates = _replay_classify(
+                work, output_file, base_sha=dev_tip, head_sha=ctrl_head
+            )
+            self.assertEqual(ctrl_pr_proc.returncode, 0, ctrl_pr_proc.stderr)
+
+            _git(work, "checkout", "--detach", ctrl_head)
+            ctrl_pinned = fast.prepare_dispatch_merge(
+                event="workflow_dispatch",
+                expected_head_sha=ctrl_head,
+                pr_number="9400",
+                base_ref="dev",
+                ref_name="task/TOOLING-ONLY-2",
+                github_sha=ctrl_head,
+                repo="ajoe734/pantheon",
+                pin_base=True,
+                root=work,
+                pr_loader=_pr_loader(9400, "task/TOOLING-ONLY-2", ctrl_head),
+            )
+            ctrl_disp_proc, ctrl_disp_out, ctrl_disp_gates = _replay_classify(
+                work,
+                output_file,
+                base_sha="",
+                head_sha=ctrl_head,
+                dispatch_pr_number="9400",
+                pinned_base_sha=ctrl_pinned["base_sha"],
+                expected_head_sha=ctrl_head,
+            )
+            self.assertEqual(ctrl_disp_proc.returncode, 0, ctrl_disp_proc.stderr)
+            self.assertEqual(ctrl_disp_out, ctrl_pr_out)
+            self.assertEqual(ctrl_disp_gates, ctrl_pr_gates)
+            self.assertEqual(
+                ctrl_disp_out,
+                {
+                    "tooling_only": True,
+                    "development_tooling_touched": True,
+                    "product_touched": False,
+                    "delivery_touched": False,
+                },
+            )
+            self.assertEqual(
+                ctrl_disp_gates,
+                {
+                    "Run tooling smoke gate",
+                    "Run tooling integration-authority gate",
+                },
+            )
 
 
 PR_FAST_CI_WORKFLOW_PATH = Path(__file__).resolve().parents[1] / ".github" / "workflows" / "pr-fast-ci.yml"
