@@ -84,6 +84,42 @@
     "manifest_sync_required": false,
     "note": "Zero new tables, files, queues, caches, recurring jobs, or emitters."
   },
+  "ci_reopen_audit": {
+    "pr": 9361,
+    "prior_head_sha": "9b354cb580d5da57f44f2a51806f39fb7eb167e9",
+    "prior_head_note": "Preserved in branch history; prior approval is not reused for the new candidate head.",
+    "workflow_run_id": 51939525787,
+    "run_attempt": 1,
+    "job_id": 160589742860,
+    "job_name": "Service suites (postgres)",
+    "step_2_name": "Initialize containers",
+    "step_2_conclusion": "failure",
+    "step_2_first_error": "/usr/bin/docker pull public.ecr.aws/docker/library/postgres:16-alpine -> Error response from daemon: toomanyrequests: Data limit exceeded (3 attempts, exit code 1)",
+    "steps_3_to_6_conclusion": "skipped",
+    "step_7_name": "Run postgres service tests (parallel per isolated database)",
+    "step_7_conclusion": "failure",
+    "step_7_first_error": "/usr/bin/python3: No module named pytest (exit code 1 across services/deployment, services/consultation, services/governance, services/trade_journey)",
+    "postgres_tests_executed": 0,
+    "aggregator_job_id": 160597488679,
+    "aggregator_note": "Service suites failed solely as downstream aggregator of job 160589742860; not counted as an independent failure.",
+    "other_jobs_in_run": "All other jobs in run 51939525787 passed (Commit trailers, Classify docs-only change, Runtime mirror guard, Test inventory guard, Python packaging provision, Smoke acceptance, Service suites misc/runtime/heavy installs, Test sweep shard 0/1/2, Research suite).",
+    "upstream_ci_fix_task": "DEV-FIX-162C137CB2CEDB6C",
+    "upstream_ci_fix_pr": 9369,
+    "workflow_modified_here": false,
+    "product_defect_found": false,
+    "reverification_matrix": {
+      "hosted_counterexample_20261225": "1 invalid_parameters refusal + 2 ok reads in one daily_cycle run -> broker ok=2, controller read_action_evidence_segment_ok=2; uncited meeting_action omits parameters.evidence_refs -> effective=false (failed); cited meeting_action with facts:meeting_action_ticket:<tid> + parameters.evidence_refs -> effective=true (passed) with read_action_evidence_segment_ok=2.",
+      "valid_reads": "Direct canonical ref and structured meeting_action parameters.evidence_refs both produce effective=true (passed) with exact 2-element stored canonical_ids for _child_use and zero sentinel leakage.",
+      "refusals": "invalid_parameters (422), forged_identity_parameter (403), evidence_not_attached_to_ticket (403), tool_not_allowed_for_purpose (403), and evidence_content_missing (422) preserve exact reasons, yield read_action_evidence_segment_ok=0, and produce used=false, effective=false, verdict=not_exercised.",
+      "empty_results": {
+        "empty_note_body": "evidence_content_missing (422) -> refused, ok=0, not_exercised.",
+        "empty_proposals_or_proposals_recorded_0": "CaseFileTurnOutput rejects empty proposals and output_from_tool_record raises no_proposal_submitted; with ok=1 and empty proposals or proposals_recorded=0, evaluate_persona_day returns effective=false (failed).",
+        "empty_canonical_ids_on_ok_call": "ok=1, cited_tools=[], effective=false (failed).",
+        "eof_empty_continuation_slice": "broker returns 200 with canonical_ref and 2-element canonical_ids, run_record succeeds, ok=1; uncited fails (effective=false), cited meeting_action passes (effective=true)."
+      },
+      "count_consistency": "Broker ok/refused outcomes, controller read_action_evidence_segment_ok/cited_tools, and acceptance offered/used/effective/verdict match across all cases without loosening capability gates."
+    }
+  },
   "verification": {
     "status": "passed",
     "interpreter": ".venv-pantheon/bin/python3 (provisioned via scripts/dev/provision_python_distribution.py)",
@@ -167,6 +203,38 @@
         "command": ".venv-pantheon/bin/python3 -m pytest -q -p no:cacheprovider scripts/test_acceptance_workflows_truthful.py && python3 -I -c \"import runpy; runpy.run_path('acceptance/persona_day.py')\"",
         "exit_code": 0,
         "result": "24 passed in 4.07s; python3 -I load ok"
+      }
+    ],
+    "reverification_commands": [
+      {
+        "command": ".venv-pantheon/bin/python3 -m pytest -q -p no:cacheprovider acceptance/test_persona_day.py",
+        "exit_code": 0,
+        "result": "85 passed in 16.16s"
+      },
+      {
+        "command": ".venv-pantheon/bin/python3 -m pytest -q -p no:cacheprovider services/persona/test_persona_cycle_controller.py -k \"test_cycle_tool_use_counts_only_broker_successes_and_matching_citations or test_revision_replaces_initial_citations_and_keeps_counts\"",
+        "exit_code": 0,
+        "result": "2 passed, 225 deselected in 9.01s"
+      },
+      {
+        "command": ".venv-pantheon/bin/python3 -m pytest -q -p no:cacheprovider services/persona/test_action_evidence_segment_route.py",
+        "exit_code": 0,
+        "result": "1 passed, 1 warning in 2.73s"
+      },
+      {
+        "command": ".venv-pantheon/bin/python3 -m pytest -q -p no:cacheprovider services/openclaw-gateway-adapter/test_persona_tool_broker.py -k \"test_r1_read_action_evidence_segment_and_sessions_spawn_camelcase_depth_cap_ttl_recovery or test_wrapped_spawn_reserves_correlates_and_returns_once\"",
+        "exit_code": 0,
+        "result": "2 passed, 113 deselected, 1 warning in 6.84s"
+      },
+      {
+        "command": ".venv-pantheon/bin/python3 scripts/check_test_wall_clock.py check",
+        "exit_code": 0,
+        "result": "test wall-clock check: ok"
+      },
+      {
+        "command": ".venv-pantheon/bin/python3 scripts/ci_test_inventory.py check",
+        "exit_code": 0,
+        "result": "test inventory ok"
       }
     ]
   }
