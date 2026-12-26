@@ -254,6 +254,27 @@
         "hosted": "not run"
       },
       "regression_file": "test_runtime_summary_ledger_book.py (approved scope addition): public reads after reload must hide _pool_risk_account_observed_at and _pool_risk_account_revision and match the projected summary in every other field; the book case asserts revision 9 and no revision key without a book. Refusal and replay sends are unchanged."
+    },
+    "round_12": {
+      "reopened_head": "d3dceb3e8ebaef43424ac2abe9e6b06173e4e3d8",
+      "state": "complete; ready for exact-head review",
+      "findings_addressed": [
+        "P1: a cache without a newer revision adopts the same binding's official ledger_book before an older publication is folded in (_upgrade_account_from_book)",
+        "P1: once an equal-value refresh moves the cached measurement past its as_of day, the newest publication of that day is kept in _pool_risk_account_day_publication and an older same-day revision cannot replace it; no later-day measurement is applied to the earlier day"
+      ],
+      "verification": {
+        "merged_base": "origin/dev 3dd3884dc9",
+        "test_pool_risk_snapshot": "115 passed (includes legacy-cache upgrade with rev20 and rev22, and all 6 A/B/C orders with a restart per event)",
+        "test_runtime_summary_ledger_book": "22 passed, 4 subtests passed",
+        "test_runtime_summary_positions_from_ledger": "27 passed, 8 subtests passed",
+        "other_services_telemetry_files": "the other 26 files passed, run per file, before the final change that only narrows when the day-publication key is stored; not rerun after it",
+        "acceptance_pool_risk_snapshot_day_and_pool_policy": "51 passed",
+        "consumers_outside_services_telemetry": "not rerun this round",
+        "diff_budget_vs_origin_dev": "production net +1648, test net +2986, docs/evidence +270 (measured before this evidence update)",
+        "storage_manifest": "passed, entries=406, waivers=4",
+        "hosted": "not run"
+      },
+      "runtime_budget": "No new writer, job or table. _pool_risk_account_day_publication is an in-place runtime summary key, under 150 B, present only while the cached measurement is later than its as_of day, stripped from served_view."
     }
   },
   "review_independence": {
