@@ -26,6 +26,7 @@ Fail-closed rules:
 
 from __future__ import annotations
 
+import fcntl
 import gzip
 import hashlib
 import json
@@ -462,11 +463,15 @@ _VOLUME_COMPONENT_REPORTS = {  # category: (report, path, unit, selectType)
 }
 # The list the 1-minute capture runs on (scripts/finmind_kbar_1m_run.py); only its symbols are stored.
 VOLUME_COMPONENT_SYMBOLS_ENV = "SOURCE_INGEST_ACTIVE_PAPER_SYMBOLS"
-# Stored copies of the volume components under the market data root, and their hard caps.
+# Stored copies of the volume components under the market data root. The caps are checked before rows
+# are admitted, under one store lock; nothing is deleted to make room.
 VOLUME_COMPONENTS_MAX_BYTES = 4 * 1024 * 1024 * 1024
 VOLUME_COMPONENTS_MAX_RUN_FILES = 5000
 VOLUME_COMPONENTS_MAX_BUNDLES = 1500
 VOLUME_COMPONENTS_BUNDLE_RESERVE_BYTES = 16 * 1024 * 1024  # room one more bundle must find
+VOLUME_COMPONENTS_ROW_RESERVE_BYTES = 16 * 1024  # raw, normalized and cache copy of one row (measured 8.2 KiB)
+VOLUME_COMPONENTS_MAX_DEFERRED = 600  # refused bundles waiting for room; the collector stores no more than this
+VOLUME_COMPONENTS_LOCK = "volume-components.lock"
 VOLUME_COMPONENTS_PRUNING_PREFIX = ".pruning-"
 CORPORATE_ACTION_RAW_CACHE_MAX_BYTES = 128 * 1024 * 1024
 CORPORATE_ACTION_RAW_CACHE_MAX_BUNDLES = 120
@@ -581,12 +586,42 @@ def tree_size(path: Path) -> int:
     return sum(os.lstat(os.path.join(d, n)).st_size for d, _, names in os.walk(path) for n in names)
 
 
+def lock_volume_components(root: Path) -> Any:
+    """The open, exclusively locked store lock (close it to release), or None while another holder has it."""
+    root.mkdir(parents=True, exist_ok=True)
+    handle = (root / VOLUME_COMPONENTS_LOCK).open("a")
+    try:
+        fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        handle.close()
+        return None
+    return handle
+
+
+class _ComponentsHold:
+    """What one pull admitted; keeps the store lock until the rows are persisted and acknowledged."""
+
+    def __init__(self) -> None:
+        self.lock: Any = None
+        self.claimed: set[str] = set()  # item hashes admitted from the one bundle this pull stores rows of
+        self.admitted: set[str] = set()  # cursor keys of bundles delivering rows
+        self.refused: set[str] = set()  # cursor keys refused for capacity
+
+    def close(self) -> None:
+        if self.lock is not None:
+            self.lock.close()
+            self.lock = None
+
+
 def volume_components_usage(root: str | Path) -> dict[str, Any]:
     """Every stored copy under the market data root: run files and cached bundles."""
     root = Path(root)
     partitions = volume_component_partitions(root)
     bundles = volume_component_bundles(root)
-    total = sum(tree_size(p) for p in (*partitions, *bundles, *volume_component_leftovers(root)))
+    leftovers = volume_component_leftovers(root)
+    total = sum(tree_size(p) for p in (*partitions, *bundles, *leftovers))
+    partitions += [p for p in leftovers if p.parent.name == VOLUME_COMPONENT_DATASET]
+    bundles += [p for p in leftovers if p.parent.name.startswith("date=")]
     run_files = sum(1 for p in partitions for f in p.iterdir() if f.is_file())
     full = (total + VOLUME_COMPONENTS_BUNDLE_RESERVE_BYTES > VOLUME_COMPONENTS_MAX_BYTES
             or run_files + 2 > VOLUME_COMPONENTS_MAX_RUN_FILES or len(bundles) >= VOLUME_COMPONENTS_MAX_BUNDLES)
@@ -1727,6 +1762,21 @@ class CollectorBundleAdapter:
             if base_cursor is None or key > base_cursor or (partial_cursor and key == base_cursor):
                 pending.append((finished, key, entry))
         pending.sort(key=lambda t: t[1])
+        hold = _ComponentsHold()
+        replay = False
+        if not pending and source_entries and self.source_type == "market":
+            # Only when nothing new waits: bundles refused for capacity, and a newest components
+            # bundle consumed without ever being cached (its symbols were not listed then).
+            wanted = self._deferred_components()
+            last_key, last = max(source_entries, key=lambda pair: pair[0])
+            run_id = str(last.get("run_id") or "")
+            if (run_id.startswith(VOLUME_COMPONENT_RUN_PREFIX) and last_key == cursor and not next(
+                    self._raw_root().glob(f"raw/{_slug(self.connector_id)}/{_slug(self.dataset)}/*/bundle-{run_id}"),
+                    None)):
+                wanted = wanted | {last_key}
+            pending = sorted(((_utc(e.get("finished_at"), "index finished_at"), k, e)
+                              for k, e in source_entries if k in wanted), key=lambda t: t[1])
+            replay = bool(pending)
         # A component bundle's view holds only rows not stored yet, so it always resumes at its start.
         if partial_skip and any(key == base_cursor and str(e.get("run_id") or "").startswith(VOLUME_COMPONENT_RUN_PREFIX)
                                 for key, e in source_entries):
@@ -1878,7 +1928,10 @@ class CollectorBundleAdapter:
                         continue
                 if self.source_type == "market" and str(entry.get("run_id") or "").startswith(VOLUME_COMPONENT_RUN_PREFIX):
                     metadata_bundle = self._components_to_store(
-                        metadata_bundle or self._verified_metadata(transport, entry))
+                        metadata_bundle or self._verified_metadata(transport, entry), hold)
+                    if metadata_bundle is None:
+                        unverified_pending = True
+                        break
                     if metadata_bundle.status == "paused":
                         # No symbol list: the bundle stays pending and the pull reports why.
                         verified.append(metadata_bundle)
@@ -1887,9 +1940,10 @@ class CollectorBundleAdapter:
                         break
                     if metadata_bundle.status == "complete" and not metadata_bundle.items:
                         # Nothing left to store: consumed without rows, a verified no-new-data bundle.
-                        verified.append(metadata_bundle)
-                        acknowledged_only_keys.add(key)
-                        window_stops[key] = 0
+                        if not replay:
+                            verified.append(metadata_bundle)
+                            acknowledged_only_keys.add(key)
+                            window_stops[key] = 0
                         continue
                 if (
                     self.source_type == "market"
@@ -2070,6 +2124,16 @@ class CollectorBundleAdapter:
             + sum(1 for r in plan.theme_rows if not plan.is_theme_acked(r))
         )
         complete = not unverified_pending and (not verified or next_cursor == verified[-1].cursor) and max(total_cap - len(records), 0) >= pending_rows
+        # Component bundles whose every admitted row is in this delivery or already stored.
+        reached, reached_skip = _split_cursor(next_cursor)
+        stored_bundles = [
+            b for b in verified
+            if b.run_id.startswith(VOLUME_COMPONENT_RUN_PREFIX) and b.status == "complete"
+            and b.cursor not in hold.refused and reached is not None and b.cursor <= reached
+            and not (b.cursor == reached and reached_skip)
+        ]
+        if replay:
+            next_cursor = cursor  # a replay never moves the cursor backwards
         latest_key, latest_entry = max(source_entries, key=lambda pair: pair[0]) if source_entries else (None, None)
         boundary = (verified[-1] if verified and verified[-1].cursor == latest_key
                     and latest_key not in rejected_keys else None)
@@ -2079,7 +2143,8 @@ class CollectorBundleAdapter:
             boundary = self._verify_ordered_bundle(transport, expected_source_id=self.source_id,
                                      entry=latest_entry, item_window=(0, 0))
             if str(boundary.run_id).startswith(VOLUME_COMPONENT_RUN_PREFIX):
-                boundary = self._components_to_store(boundary)
+                boundary = (replace(boundary, items=()) if latest_key in self._deferred_components()
+                            else self._components_view(boundary))
         # A volume-components run never updates status.json, which keeps naming the newest price run.
         host_run = boundary
         if boundary is not None and str(boundary.run_id).startswith(VOLUME_COMPONENT_RUN_PREFIX):
@@ -2158,6 +2223,11 @@ class CollectorBundleAdapter:
             # Resolved empty partials acknowledged by _resolve_partial_bundle count as
             # traversed; unresolved partial/paused bundles still wait for cadence.
             observed = {**observed, "continuation_pending": True}
+        waiting = self._deferred_components() - hold.admitted if self.source_type == "market" else set()
+        if waiting:
+            # Official rows exist that are not stored: never reported as healthy.
+            observed = {**observed, "health_state": "degraded",
+                        "reasons": (*observed["reasons"], f"collector_volume_components_capacity_full:{len(waiting)}")}
         result = CollectorPullResult(
             records=(*derived_records, *records),
             next_cursor=next_cursor,
@@ -2181,6 +2251,7 @@ class CollectorBundleAdapter:
                     and next_cursor == boundary.cursor
                     and not feature_rejected
                     and boundary.cursor not in identical_skipped_keys
+                    and boundary.cursor not in self._deferred_components() - hold.admitted
                     and not (
                         not verified
                         and no_new_data
@@ -2189,8 +2260,16 @@ class CollectorBundleAdapter:
                     )
                 ):
                     self._acknowledge_boundary(boundary)
+                for bundle in stored_bundles:
+                    self._acknowledge_boundary(bundle)
+                done = {b.cursor for b in stored_bundles} & self._deferred_components()
+                if done:
+                    self._save_deferred_components(self._deferred_components() - done)
                 self.save_resume_cursor(result)
+                hold.close()
             result = replace(result, delivery=CollectorDelivery(result.records, acknowledge))
+        else:
+            hold.close()
         return result
 
     # -- partial bundle resolution -------------------------------------------------
@@ -3438,8 +3517,9 @@ class CollectorBundleAdapter:
         # scheduler/pipeline's existing persistence checks. Raw caching and
         # legacy eager pulls never create this receipt.
         bundle_dir = self._raw_bundle_path(bundle)
-        if self._is_empty_component_bundle(bundle) and not bundle_dir.is_dir():
-            return
+        component = bundle.run_id.startswith(VOLUME_COMPONENT_RUN_PREFIX)
+        if component and not bundle_dir.is_dir():
+            return  # nothing was cached, so there is nothing to seal
         if (
             not bundle_dir.is_dir()
             and self._is_survivorship_aux_bundle(bundle)
@@ -3448,7 +3528,10 @@ class CollectorBundleAdapter:
             return
         path = bundle_dir / "persisted_boundary.json"
         tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
-        tmp.write_text(json.dumps(self._boundary_ack(bundle), sort_keys=True), encoding="utf-8")
+        ack = self._boundary_ack(bundle)
+        if component:  # lets retention verify the cached copy without the collector
+            ack["cache_manifest_sha256"] = _sha256((bundle_dir / "manifest.json").read_bytes())
+        tmp.write_text(json.dumps(ack, sort_keys=True), encoding="utf-8")
         os.replace(tmp, path)
 
     @staticmethod
@@ -3710,7 +3793,7 @@ class CollectorBundleAdapter:
             return True
         return False
 
-    def _components_to_store(self, bundle: VerifiedBundle) -> VerifiedBundle:
+    def _components_view(self, bundle: VerifiedBundle) -> VerifiedBundle:
         """``bundle`` limited to volume components of listed symbols that are not stored yet.
 
         Reconciliation refuses a category stored twice, so a stored row is never delivered again,
@@ -3718,12 +3801,7 @@ class CollectorBundleAdapter:
         """
         codes = frozenset(_intraday_symbol_codes())
         if not codes:
-            return replace(bundle, items=(), manifest={
-                **bundle.manifest, "status": "paused",
-                "paused_reason": f"intraday_symbol_list_unavailable:{VOLUME_COMPONENT_SYMBOLS_ENV}"})
-
-        def sha(row: Mapping[str, Any]) -> str:
-            return str(bundle.manifest_items[str(row["id"]).strip()]["content_sha256"]).lower()
+            return self._paused_components(bundle, f"intraday_symbol_list_unavailable:{VOLUME_COMPONENT_SYMBOLS_ENV}")
 
         def listed(row: Mapping[str, Any]) -> bool:
             # Other rows, and rows without a usable symbol, go on to validation.
@@ -3739,15 +3817,67 @@ class CollectorBundleAdapter:
                     for line in handle:
                         row = (json.loads(line).get("metadata") or {}).get("normalized_row") or {}
                         stored.add(row.get("item_content_sha256"))
-        kept = tuple(row for row in rows if sha(row) not in stored)
-        if kept:
-            usage = volume_components_usage(self._raw_root())
-            if usage["capacity_full"]:
-                # Nothing is deleted and nothing more is stored; price bundles behind this one still flow.
-                # The collector keeps its copy, and affected days stay pending until republished.
-                logger.error("volume components not stored for %s: capacity full %s", bundle.run_id, usage)
-                kept = ()
-        return replace(bundle, items=kept)
+        return replace(bundle, items=tuple(row for row in rows if self._item_sha(bundle, row) not in stored))
+
+    @staticmethod
+    def _item_sha(bundle: VerifiedBundle, row: Mapping[str, Any]) -> str:
+        return str(bundle.manifest_items[str(row["id"]).strip()]["content_sha256"]).lower()
+
+    @staticmethod
+    def _paused_components(bundle: VerifiedBundle, reason: str) -> VerifiedBundle:
+        return replace(bundle, items=(), manifest={**bundle.manifest, "status": "paused", "paused_reason": reason})
+
+    def _components_to_store(self, bundle: VerifiedBundle, hold: "_ComponentsHold") -> VerifiedBundle | None:
+        """The rows of ``bundle`` this pull may store; None leaves the bundle for the next pull.
+
+        Capacity is judged and the rows stay reserved under the store lock. A refused bundle is
+        consumed without rows, so price bundles behind it flow, and is recorded to be replayed.
+        """
+        if not _intraday_symbol_codes():
+            return self._components_view(bundle)
+        if hold.lock is None:
+            hold.lock = lock_volume_components(self._raw_root())
+            if hold.lock is None:
+                return self._paused_components(bundle, "volume_components_store_busy")
+        view = self._components_view(bundle)
+        rows = tuple(row for row in view.items if self._item_sha(view, row) not in hold.claimed)
+        deferred = self._deferred_components()
+        if not rows:
+            if bundle.cursor in deferred:
+                self._save_deferred_components(deferred - {bundle.cursor})
+            return replace(view, items=())
+        if hold.claimed:
+            return None  # one bundle's rows per pull, so the next one is judged against what is stored
+        usage = volume_components_usage(self._raw_root())
+        dates = {str(row.get("trade_date") or "") for row in rows}
+        if (usage["total_bytes"] + len(rows) * VOLUME_COMPONENTS_ROW_RESERVE_BYTES > VOLUME_COMPONENTS_MAX_BYTES
+                or usage["run_files"] + 2 * len(dates) > VOLUME_COMPONENTS_MAX_RUN_FILES
+                or usage["bundles"] + (not self._raw_bundle_path(bundle).is_dir()) > VOLUME_COMPONENTS_MAX_BUNDLES):
+            logger.error("volume components not stored for %s: capacity full %s", bundle.run_id, usage)
+            if bundle.cursor not in deferred:
+                if len(deferred) >= VOLUME_COMPONENTS_MAX_DEFERRED:
+                    return self._paused_components(bundle, "volume_components_capacity_full")
+                self._save_deferred_components(deferred | {bundle.cursor})
+            hold.refused.add(bundle.cursor)
+            return replace(view, items=())
+        hold.claimed.update(self._item_sha(view, row) for row in rows)
+        hold.admitted.add(bundle.cursor)
+        return replace(view, items=rows)
+
+    def _deferred_components_path(self) -> Path:
+        return self._raw_root() / f"volume-components-deferred-{_slug(self.connector_id)}.json"
+
+    def _deferred_components(self) -> set[str]:
+        try:
+            return set(json.loads(self._deferred_components_path().read_text(encoding="utf-8"))["cursors"])
+        except FileNotFoundError:
+            return set()
+
+    def _save_deferred_components(self, cursors: set[str]) -> None:
+        path = self._deferred_components_path()
+        tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+        tmp.write_text(json.dumps({"cursors": sorted(cursors)}), encoding="utf-8")
+        os.replace(tmp, path)
 
     def _find_persisted_identical_bundle(
         self,
@@ -3874,8 +4004,10 @@ class CollectorBundleAdapter:
             if not persisted_only:
                 return root.is_dir()
             try:
-                return json.loads((root / "persisted_boundary.json").read_text()) == self._boundary_ack(bundle)
-            except (OSError, ValueError):
+                stored = json.loads((root / "persisted_boundary.json").read_text())
+                stored.pop("cache_manifest_sha256", None)
+                return stored == self._boundary_ack(bundle)
+            except (OSError, ValueError, AttributeError):
                 return False
         if not root.is_dir() and self._is_survivorship_aux_bundle(bundle):
             return self._find_persisted_identical_bundle(bundle, persisted_only=persisted_only) is not None
@@ -3937,12 +4069,19 @@ class CollectorBundleAdapter:
                 tmp.write_bytes(bundle.raw_bytes[sha])
                 os.replace(tmp, dest)
             manifest_path = target / "manifest.json"
-            if not manifest_path.exists():
+            component = bundle.run_id.startswith(VOLUME_COMPONENT_RUN_PREFIX)
+            if component or not manifest_path.exists():
                 manifest = bundle.manifest
-                if bundle.run_id.startswith(VOLUME_COMPONENT_RUN_PREFIX):
-                    # The cached manifest lists only the kept rows; bundle_sha256 stays the producer's.
-                    manifest = {**manifest, "items": [bundle.manifest_items[str(row["id"]).strip()]
-                                                      for row in bundle.items]}
+                if component:
+                    # Lists exactly the cached rows of every page so far; bundle_sha256 stays the producer's.
+                    items = {}
+                    if manifest_path.exists():
+                        items = {i["item_id"]: i for i in json.loads(manifest_path.read_text(encoding="utf-8"))["items"]}
+                    for row in bundle.items:
+                        item = bundle.manifest_items[str(row["id"]).strip()]
+                        if (target / PurePosixPath(item["raw_path"]).name).exists():
+                            items[item["item_id"]] = item
+                    manifest = {**manifest, "items": list(items.values())}
                 tmp = manifest_path.with_name(f".manifest.{os.getpid()}.tmp")
                 tmp.write_text(json.dumps(manifest, sort_keys=True), encoding="utf-8")
                 os.replace(tmp, manifest_path)
