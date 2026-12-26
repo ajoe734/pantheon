@@ -4,8 +4,10 @@ import contextlib
 import fcntl
 import hashlib
 import json
+import logging
 import math
 import os
+import stat
 import tempfile
 import time
 import uuid
@@ -15,10 +17,15 @@ from typing import Any, Dict, Iterable, List, Mapping, Optional
 
 from services.foundation.postgres_json_store import PostgresJsonOwnerStore
 from services.foundation.reliable_delivery import (
+    ORPHAN_STALE_TEMP_MIN_AGE_SECONDS,
+    _is_stale_temp_candidate,
     atomic_temp_path,
+    inspect_json_object_file,
     sweep_locked_stale_temp_siblings,
     sweep_stale_temp_siblings,
 )
+
+_LOG = logging.getLogger(__name__)
 
 
 _JSON_WHITESPACE = " \t\r\n"
@@ -124,6 +131,7 @@ class ReconciliationDriftStore:
                     path,
                     lock_path=path.parent / f".{path.name}.lock",
                     keep_newer=True,
+                    reclaim_corrupt_older_than_seconds=ORPHAN_STALE_TEMP_MIN_AGE_SECONDS,
                 )
             )
         return removed
@@ -1450,6 +1458,165 @@ class PostgresReconciliationDriftStore(ReconciliationDriftStore):
             owner_service="reconciliation-drift-svc",
             bootstrap=bootstrap,
         )
+        try:
+            self._sweep_legacy_temps_verified_in_postgres()
+        except OSError:
+            pass
+
+    def _sweep_legacy_temps_verified_in_postgres(
+        self,
+        *,
+        min_age_seconds: float = ORPHAN_STALE_TEMP_MIN_AGE_SECONDS,
+        now_ns: Optional[int] = None,
+    ) -> List[Path]:
+        """Reclaim >min_age legacy JSON temp files proven corrupt or 100% present in Postgres."""
+        pairs = (
+            (self.evaluations_path, self._evaluation_records),
+            (self.alerts_path, self._alert_records),
+            (self.reconciliation_records_path, self._reconciliation_records),
+            (self.drift_reports_path, self._drift_reports),
+            (self.work_claims_path, self._work_claim_records),
+            (self.worker_states_path, self._worker_state_records),
+        )
+        try:
+            entries = list(os.scandir(self.data_dir))
+        except OSError:
+            return []
+        effective_now_ns = time.time_ns() if now_ns is None else int(now_ns)
+        min_age_ns = int(float(min_age_seconds) * 1_000_000_000)
+        removed: List[Path] = []
+        open_flags = os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0)
+
+        for path, owner_store in pairs:
+            candidates = []
+            for entry in entries:
+                if not _is_stale_temp_candidate(path.name, entry.name):
+                    continue
+                try:
+                    if not entry.is_file(follow_symlinks=False):
+                        continue
+                    info = entry.stat(follow_symlinks=False)
+                except OSError:
+                    continue
+                if not stat.S_ISREG(info.st_mode):
+                    continue
+                if (effective_now_ns - info.st_mtime_ns) <= min_age_ns:
+                    continue
+                candidates.append(Path(entry.path))
+            if not candidates:
+                continue
+
+            lock_path = path.parent / f".{path.name}.lock"
+            try:
+                lock_fd = os.open(lock_path, open_flags, 0o600)
+            except OSError:
+                continue
+            try:
+                try:
+                    fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                except OSError:
+                    continue
+                try:
+                    for candidate in candidates:
+                        try:
+                            info = os.lstat(candidate)
+                        except OSError:
+                            continue
+                        if not stat.S_ISREG(info.st_mode):
+                            continue
+                        if (effective_now_ns - info.st_mtime_ns) <= min_age_ns:
+                            continue
+                        inspection = inspect_json_object_file(
+                            candidate,
+                            collect_top_level_keys=True,
+                            require_object_values=True,
+                            max_keys=100_000,
+                        )
+                        status = inspection["status"]
+                        if status == "invalid":
+                            reason = "corrupt"
+                            verified_count = 0
+                        elif (
+                            status == "valid"
+                            and inspection["all_values_objects"]
+                            and not inspection["has_duplicate_keys"]
+                        ):
+                            keys = list(inspection["keys"])
+                            missing = self._count_missing_keys_in_owner_store(owner_store, keys)
+                            if missing is None:
+                                _LOG.warning(
+                                    "kept legacy temp file %s (%d bytes): Postgres verification failed",
+                                    candidate,
+                                    info.st_size,
+                                )
+                                continue
+                            if missing > 0:
+                                _LOG.warning(
+                                    "kept legacy temp file %s (%d bytes): %d/%d keys missing in Postgres",
+                                    candidate,
+                                    info.st_size,
+                                    missing,
+                                    len(keys),
+                                )
+                                continue
+                            reason = "verified_in_postgres"
+                            verified_count = len(keys)
+                        else:
+                            continue
+                        try:
+                            current = os.lstat(candidate)
+                            if (
+                                stat.S_ISREG(current.st_mode)
+                                and current.st_dev == info.st_dev
+                                and current.st_ino == info.st_ino
+                                and current.st_mtime_ns == info.st_mtime_ns
+                                and current.st_size == info.st_size
+                            ):
+                                os.unlink(candidate)
+                                removed.append(candidate)
+                                _LOG.warning(
+                                    "removed legacy temp file (%s, %d verified keys) for %s: %s (%d bytes)",
+                                    reason,
+                                    verified_count,
+                                    path,
+                                    candidate,
+                                    info.st_size,
+                                )
+                        except OSError:
+                            continue
+                finally:
+                    with contextlib.suppress(OSError):
+                        fcntl.flock(lock_fd, fcntl.LOCK_UN)
+            finally:
+                os.close(lock_fd)
+        return removed
+
+    @staticmethod
+    def _count_missing_keys_in_owner_store(owner_store: Any, keys: List[str]) -> Optional[int]:
+        """Return count of ``keys`` absent from ``owner_store``, or ``None`` on error."""
+        if not keys:
+            return 0
+        try:
+            if hasattr(owner_store, "_use_conn"):
+                found: set[str] = set()
+                with owner_store._use_conn(None) as conn:
+                    for offset in range(0, len(keys), 500):
+                        batch = keys[offset : offset + 500]
+                        rows = conn.execute(
+                            f"SELECT record_id FROM {owner_store.table} WHERE record_id = ANY(%s)",
+                            (batch,),
+                        ).fetchall()
+                        for row in rows:
+                            record_id = row[0] if isinstance(row, tuple) else row.get("record_id")
+                            if record_id is not None:
+                                found.add(str(record_id))
+                return sum(1 for key in keys if key not in found)
+            if hasattr(owner_store, "get"):
+                return sum(1 for key in keys if owner_store.get(key) is None)
+            return None
+        except Exception as exc:
+            _LOG.warning("Postgres legacy temp key verification error: %s: %s", type(exc).__name__, exc)
+            return None
 
     def _get_owner_record(
         self,

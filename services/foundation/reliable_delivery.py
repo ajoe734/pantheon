@@ -9,12 +9,14 @@ so exact retries are harmless and divergent replays fail closed.
 
 from __future__ import annotations
 
+import codecs
 import json
 import logging
 import os
 import re
 import stat
 import threading
+import time
 import uuid
 from contextlib import contextmanager
 from dataclasses import dataclass
@@ -62,6 +64,10 @@ def _parse_time(value: str | datetime | None) -> datetime | None:
 
 _STALE_TEMP_HEX = re.compile(r"^[0-9a-f]{8,32}$")
 _STALE_TEMP_NAMED = re.compile(r"^[a-z0-9_]{8}$")
+_JSON_WS_RE = re.compile(r"[ \t\r\n]*")
+_JSON_STR_CHUNK_RE = re.compile(r'[^"\\\x00-\x1f]+')
+_JSON_HEX4_RE = re.compile(r"^[0-9a-fA-F]{4}$")
+ORPHAN_STALE_TEMP_MIN_AGE_SECONDS = 86400.0
 
 
 def _is_stale_temp_candidate(
@@ -89,6 +95,517 @@ def _is_stale_temp_candidate(
     return False
 
 
+def extract_stale_temp_target(
+    candidate: str,
+    allowed_target_re: re.Pattern[str],
+) -> str | None:
+    """Return the base target filename for a ``.tmp`` sibling if it matches ``allowed_target_re``.
+
+    Strips an optional leading ``.``, the trailing ``.tmp``, and an optional
+    ``.<8-32hex>``, ``.<pid>.<8-32hex>``, ``.<[a-z0-9_]{8}>``, or
+    ``.<pid>.<[a-z0-9_]{8}>`` suffix. Confirms the candidate passes
+    ``_is_stale_temp_candidate(target, candidate)``.
+    """
+
+    if not candidate.endswith(".tmp"):
+        return None
+    stem = candidate[: -len(".tmp")]
+    bases = [stem]
+    if stem.startswith("."):
+        bases.append(stem[1:])
+    for base in bases:
+        candidates = [base]
+        parts = base.split(".")
+        if len(parts) >= 2 and (_STALE_TEMP_HEX.match(parts[-1]) or _STALE_TEMP_NAMED.match(parts[-1])):
+            candidates.append(".".join(parts[:-1]))
+            if len(parts) >= 3 and parts[-2].isdigit():
+                candidates.append(".".join(parts[:-2]))
+        for target in candidates:
+            if (
+                target
+                and not target.startswith(".")
+                and allowed_target_re.fullmatch(target)
+                and _is_stale_temp_candidate(target, candidate)
+            ):
+                return target
+    return None
+
+
+def files_byte_identical(
+    path_a: str | Path,
+    path_b: str | Path,
+    *,
+    chunk_size: int = 65536,
+) -> bool:
+    """Return True if both paths are regular non-symlink files with identical bytes."""
+
+    open_flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    fd_a = fd_b = -1
+    try:
+        fd_a = os.open(path_a, open_flags)
+        fd_b = os.open(path_b, open_flags)
+        stat_a = os.fstat(fd_a)
+        stat_b = os.fstat(fd_b)
+        if not (stat.S_ISREG(stat_a.st_mode) and stat.S_ISREG(stat_b.st_mode)):
+            return False
+        if stat_a.st_size != stat_b.st_size:
+            return False
+        step = max(4096, int(chunk_size))
+        while True:
+            chunk_a = os.read(fd_a, step)
+            chunk_b = os.read(fd_b, step)
+            if chunk_a != chunk_b:
+                return False
+            if not chunk_a:
+                return True
+    except OSError:
+        return False
+    finally:
+        if fd_a >= 0:
+            os.close(fd_a)
+        if fd_b >= 0:
+            os.close(fd_b)
+
+
+def inspect_json_object_file(
+    path: str | Path,
+    *,
+    collect_top_level_keys: bool = False,
+    max_keys: int = 100_000,
+    require_object_values: bool = False,
+    inspect_outbox_pending: bool = False,
+    max_depth: int = 256,
+    chunk_size: int = 65536,
+) -> dict[str, Any]:
+    """Stream-validate a JSON object file in O(1) RAM without loading the document.
+
+    Returns a dict with ``status`` in ``{"valid", "invalid", "unreadable"}``.
+    Optional inspection flags extract only bounded metadata:
+    - ``collect_top_level_keys``: returns ``keys`` (list[str]), ``has_duplicate_keys`` (bool)
+    - ``require_object_values``: returns ``all_values_objects`` (bool)
+    - ``inspect_outbox_pending``: returns ``schema_version`` (str | None),
+      ``pending_empty`` (bool), and ``has_duplicate_keys`` (bool)
+    """
+
+    def _result(
+        status: str,
+        *,
+        keys: list[str] | None = None,
+        has_duplicate_keys: bool = False,
+        all_values_objects: bool = True,
+        schema_version: str | None = None,
+        pending_empty: bool = False,
+    ) -> dict[str, Any]:
+        return {
+            "status": status,
+            "keys": keys if keys is not None else [],
+            "has_duplicate_keys": has_duplicate_keys,
+            "all_values_objects": all_values_objects,
+            "schema_version": schema_version,
+            "pending_empty": pending_empty,
+        }
+
+    open_flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        fd = os.open(path, open_flags)
+    except OSError:
+        return _result("unreadable")
+
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode):
+            return _result("unreadable")
+        size = info.st_size
+        if size == 0:
+            return _result("invalid")
+
+        # O(1) fast-path boundary check before full streaming validation.
+        edge = min(size, 4096)
+        head = os.read(fd, edge)
+        head_stripped = head.lstrip(b" \t\r\n")
+        if head_stripped and head_stripped[0] != ord("{"):
+            return _result("invalid")
+        if size > edge:
+            os.lseek(fd, max(0, size - edge), os.SEEK_SET)
+            tail = os.read(fd, edge)
+        else:
+            tail = head
+        tail_stripped = tail.rstrip(b" \t\r\n")
+        if tail_stripped and tail_stripped[-1] != ord("}"):
+            return _result("invalid")
+
+        os.lseek(fd, 0, os.SEEK_SET)
+        step = max(4096, int(chunk_size))
+        decoder = codecs.getincrementaldecoder("utf-8")(errors="strict")
+        buf = ""
+        pos = 0
+        eof = False
+
+        def refill() -> bool:
+            nonlocal buf, pos, eof
+            if eof:
+                return False
+            while True:
+                raw = os.read(fd, step)
+                if not raw:
+                    tail_text = decoder.decode(b"", final=True)
+                    eof = True
+                    buf = buf[pos:] + tail_text
+                    pos = 0
+                    return bool(tail_text)
+                text = decoder.decode(raw, final=False)
+                if text:
+                    buf = buf[pos:] + text
+                    pos = 0
+                    return True
+
+        def skip_ws() -> None:
+            nonlocal pos
+            while True:
+                match = _JSON_WS_RE.match(buf, pos)
+                if match is not None:
+                    pos = match.end()
+                if pos < len(buf) or eof:
+                    return
+                refill()
+
+        def ensure(count: int = 1) -> bool:
+            while len(buf) - pos < count and not eof:
+                refill()
+            return len(buf) - pos >= count
+
+        def read_string(capture_limit: int = 0) -> tuple[bool, str | None, bool]:
+            """Consume a JSON string starting at opening ``"``.
+
+            Returns ``(ok, captured_or_none, exceeded_limit)``.
+            """
+            nonlocal pos
+            if not ensure(1) or buf[pos] != '"':
+                return False, None, False
+            pos += 1
+            parts: list[str] | None = [] if capture_limit > 0 else None
+            captured_len = 0
+            exceeded = False
+            while True:
+                if pos >= len(buf) and not refill():
+                    return False, None, exceeded
+                match = _JSON_STR_CHUNK_RE.match(buf, pos)
+                if match is not None:
+                    end = match.end()
+                    if parts is not None and not exceeded:
+                        chunk_len = end - pos
+                        if captured_len + chunk_len <= capture_limit:
+                            parts.append(buf[pos:end])
+                            captured_len += chunk_len
+                        else:
+                            exceeded = True
+                            parts = None
+                    pos = end
+                    continue
+                ch = buf[pos]
+                if ch == '"':
+                    pos += 1
+                    return True, ("".join(parts) if parts is not None and not exceeded else None), exceeded
+                if ch == "\\":
+                    if not ensure(2):
+                        return False, None, exceeded
+                    esc = buf[pos + 1]
+                    if esc in '"\\/bfnrt':
+                        decoded_char = {
+                            '"': '"',
+                            "\\": "\\",
+                            "/": "/",
+                            "b": "\b",
+                            "f": "\f",
+                            "n": "\n",
+                            "r": "\r",
+                            "t": "\t",
+                        }[esc]
+                        pos += 2
+                    elif esc == "u":
+                        if not ensure(6):
+                            return False, None, exceeded
+                        hex_part = buf[pos + 2 : pos + 6]
+                        if not _JSON_HEX4_RE.match(hex_part):
+                            return False, None, exceeded
+                        decoded_char = chr(int(hex_part, 16))
+                        pos += 6
+                    else:
+                        return False, None, exceeded
+                    if parts is not None and not exceeded:
+                        if captured_len + 1 <= capture_limit:
+                            parts.append(decoded_char)
+                            captured_len += 1
+                        else:
+                            exceeded = True
+                            parts = None
+                    continue
+                # Unescaped control character (< 0x20) is invalid in RFC 8259.
+                return False, None, exceeded
+
+        def read_number() -> bool:
+            nonlocal pos
+            if not ensure(1):
+                return False
+            if buf[pos] == "-":
+                pos += 1
+                if not ensure(1):
+                    return False
+            ch = buf[pos]
+            if ch == "0":
+                pos += 1
+            elif "1" <= ch <= "9":
+                pos += 1
+                while ensure(1) and "0" <= buf[pos] <= "9":
+                    pos += 1
+            else:
+                return False
+            if ensure(1) and buf[pos] == ".":
+                pos += 1
+                if not ensure(1) or not ("0" <= buf[pos] <= "9"):
+                    return False
+                while ensure(1) and "0" <= buf[pos] <= "9":
+                    pos += 1
+            if ensure(1) and buf[pos] in "eE":
+                pos += 1
+                if ensure(1) and buf[pos] in "+-":
+                    pos += 1
+                if not ensure(1) or not ("0" <= buf[pos] <= "9"):
+                    return False
+                while ensure(1) and "0" <= buf[pos] <= "9":
+                    pos += 1
+            return True
+
+        def read_literal(word: str) -> bool:
+            nonlocal pos
+            length = len(word)
+            if not ensure(length) or buf[pos : pos + length] != word:
+                return False
+            pos += length
+            return True
+
+        # Iterative container stack: elements are
+        #   ("obj", state) where state in {"first_or_end", "key", "colon", "val", "comma_or_end"}
+        #   ("arr", state) where state in {"first_or_end", "val", "comma_or_end"}
+        # Depth 1 is always the root object.
+        keys: list[str] = []
+        seen_keys: set[str] | None = set() if collect_top_level_keys else None
+        has_duplicate_keys = False
+        all_values_objects = True
+        schema_version: str | None = None
+        seen_schema_version = 0
+        pending_empty = False
+        seen_pending = 0
+        current_top_key: str | None = None
+        capture_top_key = collect_top_level_keys or inspect_outbox_pending
+        key_limit = 4096 if collect_top_level_keys else 64
+
+        skip_ws()
+        if not ensure(1) or buf[pos] != "{":
+            return _result("invalid")
+        pos += 1
+        # Stack stores integer states per container for minimal overhead:
+        #   > 0: object (1=first_or_end, 2=key, 3=colon, 4=val, 5=comma_or_end)
+        #   < 0: array  (-1=first_or_end, -2=val, -3=comma_or_end)
+        stack: list[int] = [1]
+
+        while stack:
+            skip_ws()
+            if not ensure(1):
+                return _result("invalid")
+            st = stack[-1]
+            ch = buf[pos]
+            depth = len(stack)
+
+            if st == 1 or st == 2:  # object expecting key (or '}' if st==1)
+                if ch == "}":
+                    if st == 2:
+                        return _result("invalid")  # trailing comma
+                    pos += 1
+                    stack.pop()
+                    if stack:
+                        stack[-1] = 5 if stack[-1] > 0 else -3
+                    continue
+                if ch != '"':
+                    return _result("invalid")
+                if depth == 1 and capture_top_key:
+                    ok, key_val, exceeded = read_string(key_limit)
+                    if not ok:
+                        return _result("invalid")
+                    if collect_top_level_keys:
+                        if exceeded or key_val is None:
+                            return _result("unreadable")
+                        assert seen_keys is not None
+                        if key_val in seen_keys:
+                            has_duplicate_keys = True
+                        else:
+                            if len(keys) >= max_keys:
+                                return _result("unreadable")
+                            seen_keys.add(key_val)
+                            keys.append(key_val)
+                        current_top_key = key_val
+                    else:
+                        if exceeded or key_val is None:
+                            current_top_key = None
+                        else:
+                            if key_val == "schema_version":
+                                seen_schema_version += 1
+                                if seen_schema_version > 1:
+                                    has_duplicate_keys = True
+                                    schema_version = None
+                            elif key_val == "pending":
+                                seen_pending += 1
+                                if seen_pending > 1:
+                                    has_duplicate_keys = True
+                                    pending_empty = False
+                            current_top_key = key_val
+                else:
+                    ok, _, _ = read_string(0)
+                    if not ok:
+                        return _result("invalid")
+                stack[-1] = 3
+                continue
+
+            if st == 3:  # object expecting ':'
+                if ch != ":":
+                    return _result("invalid")
+                pos += 1
+                stack[-1] = 4
+                continue
+
+            if st == 5:  # object expecting ',' or '}'
+                if ch == ",":
+                    pos += 1
+                    stack[-1] = 2
+                    continue
+                if ch == "}":
+                    pos += 1
+                    stack.pop()
+                    if stack:
+                        stack[-1] = 5 if stack[-1] > 0 else -3
+                    continue
+                return _result("invalid")
+
+            if st == -3:  # array expecting ',' or ']'
+                if ch == ",":
+                    pos += 1
+                    stack[-1] = -2
+                    continue
+                if ch == "]":
+                    pos += 1
+                    stack.pop()
+                    if stack:
+                        stack[-1] = 5 if stack[-1] > 0 else -3
+                    continue
+                return _result("invalid")
+
+            if st == -1 and ch == "]":  # empty array
+                pos += 1
+                stack.pop()
+                if stack:
+                    stack[-1] = 5 if stack[-1] > 0 else -3
+                continue
+
+            # Expecting a JSON value (st == 4, st == -1, st == -2)
+            if depth == 1 and st == 4 and require_object_values and ch != "{":
+                all_values_objects = False
+
+            if ch == "{":
+                if depth >= max_depth:
+                    return _result("unreadable")
+                pos += 1
+                stack[-1] = 5 if st > 0 else -3
+                stack.append(1)
+                if depth == 1 and st == 4 and inspect_outbox_pending:
+                    if current_top_key == "schema_version":
+                        schema_version = None
+                    elif current_top_key == "pending":
+                        pending_empty = False
+                continue
+
+            if ch == "[":
+                if depth >= max_depth:
+                    return _result("unreadable")
+                pos += 1
+                if depth == 1 and st == 4 and inspect_outbox_pending and current_top_key == "pending":
+                    skip_ws()
+                    if not ensure(1):
+                        return _result("invalid")
+                    if buf[pos] == "]":
+                        if not has_duplicate_keys and seen_pending == 1:
+                            pending_empty = True
+                        pos += 1
+                        stack[-1] = 5
+                        continue
+                    pending_empty = False
+                stack[-1] = 5 if st > 0 else -3
+                stack.append(-1)
+                continue
+
+            if ch == '"':
+                want_sv = (
+                    depth == 1
+                    and st == 4
+                    and inspect_outbox_pending
+                    and current_top_key == "schema_version"
+                )
+                ok, str_val, exceeded = read_string(128 if want_sv else 0)
+                if not ok:
+                    return _result("invalid")
+                if want_sv:
+                    if not exceeded and seen_schema_version == 1:
+                        schema_version = str_val
+                    else:
+                        schema_version = None
+            elif ch == "t":
+                if not read_literal("true"):
+                    return _result("invalid")
+            elif ch == "f":
+                if not read_literal("false"):
+                    return _result("invalid")
+            elif ch == "n":
+                if not read_literal("null"):
+                    return _result("invalid")
+            elif ch == "-" or "0" <= ch <= "9":
+                if not read_number():
+                    return _result("invalid")
+            else:
+                return _result("invalid")
+
+            if depth == 1 and st == 4 and inspect_outbox_pending:
+                if current_top_key == "pending":
+                    pending_empty = False
+                elif current_top_key == "schema_version" and ch != '"':
+                    schema_version = None
+
+            stack[-1] = 5 if st > 0 else -3
+
+        skip_ws()
+        if ensure(1):
+            return _result("invalid")  # trailing content after root object
+
+        return _result(
+            "valid",
+            keys=keys if collect_top_level_keys else None,
+            has_duplicate_keys=has_duplicate_keys,
+            all_values_objects=all_values_objects,
+            schema_version=schema_version,
+            pending_empty=pending_empty,
+        )
+    except UnicodeDecodeError:
+        return _result("invalid")
+    except OSError:
+        return _result("unreadable")
+    finally:
+        os.close(fd)
+
+
+def classify_json_object_file(path: str | Path) -> str:
+    """Return ``'valid'``, ``'invalid'``, or ``'unreadable'`` using O(1)-RAM streaming."""
+
+    return str(inspect_json_object_file(path)["status"])
+
+
 def atomic_temp_path(target: str | Path) -> Path:
     """Deterministic single temp sibling for ``target`` (at most one per target)."""
 
@@ -106,6 +623,8 @@ def sweep_stale_temp_siblings(
     keep_newer: bool = False,
     kept: list[Path] | None = None,
     legacy_names: tuple[str, ...] = (),
+    reclaim_corrupt_older_than_seconds: float | None = None,
+    now_ns: int | None = None,
 ) -> list[Path]:
     """Remove leftover temp siblings of ``target``; never touch ``target`` itself.
 
@@ -119,7 +638,9 @@ def sweep_stale_temp_siblings(
     be removed.  With ``keep_newer`` a temp file whose mtime is newer than the
     real file (or any temp when the real file is absent) is kept, appended to
     ``kept`` and reported once with its path and size, because it may hold data
-    the real file does not.
+    the real file does not.  When ``reclaim_corrupt_older_than_seconds`` is set,
+    such a kept candidate older than that threshold is still removed if streaming
+    validation proves it is invalid/truncated JSON or byte-identical to ``target``.
     """
 
     target = Path(target)
@@ -135,6 +656,16 @@ def sweep_stale_temp_siblings(
             target_mtime_ns = os.stat(target, follow_symlinks=False).st_mtime_ns
         except OSError:
             target_mtime_ns = None
+    effective_now_ns = (
+        (time.time_ns() if now_ns is None else int(now_ns))
+        if reclaim_corrupt_older_than_seconds is not None
+        else None
+    )
+    min_age_ns = (
+        int(float(reclaim_corrupt_older_than_seconds) * 1_000_000_000)
+        if reclaim_corrupt_older_than_seconds is not None
+        else None
+    )
     for entry in entries:
         if not _is_stale_temp_candidate(name, entry.name, legacy_names):
             continue
@@ -147,6 +678,38 @@ def sweep_stale_temp_siblings(
         if not stat.S_ISREG(info.st_mode):
             continue
         if keep_newer and (target_mtime_ns is None or info.st_mtime_ns > target_mtime_ns):
+            if (
+                effective_now_ns is not None
+                and min_age_ns is not None
+                and (effective_now_ns - info.st_mtime_ns) > min_age_ns
+            ):
+                reason: str | None = None
+                if classify_json_object_file(entry.path) == "invalid":
+                    reason = "corrupt"
+                elif target_mtime_ns is not None and files_byte_identical(entry.path, target):
+                    reason = "identical"
+                if reason is not None:
+                    try:
+                        current = os.lstat(entry.path)
+                        if (
+                            stat.S_ISREG(current.st_mode)
+                            and current.st_dev == info.st_dev
+                            and current.st_ino == info.st_ino
+                            and current.st_mtime_ns == info.st_mtime_ns
+                            and current.st_size == info.st_size
+                        ):
+                            os.unlink(entry.path)
+                            removed.append(Path(entry.path))
+                            _LOG.warning(
+                                "removed %s stale temp file for %s: %s (%d bytes)",
+                                reason,
+                                target,
+                                entry.path,
+                                info.st_size,
+                            )
+                            continue
+                    except OSError:
+                        continue
             path = Path(entry.path)
             if kept is not None:
                 kept.append(path)
@@ -182,6 +745,8 @@ def sweep_locked_stale_temp_siblings(
     kept: list[Path] | None = None,
     legacy_names: tuple[str, ...] = (),
     nonblocking: bool = False,
+    reclaim_corrupt_older_than_seconds: float | None = None,
+    now_ns: int | None = None,
 ) -> list[Path]:
     """Sweep stale temp siblings of ``target`` while holding its exclusive lock.
 
@@ -229,6 +794,8 @@ def sweep_locked_stale_temp_siblings(
                 keep_newer=keep_newer,
                 kept=kept,
                 legacy_names=legacy_names,
+                reclaim_corrupt_older_than_seconds=reclaim_corrupt_older_than_seconds,
+                now_ns=now_ns,
             )
         finally:
             if fcntl is not None:

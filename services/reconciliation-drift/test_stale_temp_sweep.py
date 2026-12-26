@@ -198,3 +198,174 @@ def test_reconciliation_writer_never_truncates_a_retained_temp_or_link(tmp_path)
         store._write_map_locked(target, {"b": {}})
     assert temp.is_symlink()
     assert json.loads(target.read_text()) == {"b": {}}
+
+
+def test_reconciliation_drift_reclaims_old_corrupt_and_identical_newer_temps(tmp_path):
+    import time
+
+    now_ns = time.time_ns()
+    day_ns = 86400 * 10**9
+    evals = tmp_path / "drift_evaluations.json"
+    evals.write_text('{"e1": {"evaluation_id": "e1"}}', encoding="utf-8")
+    os.utime(evals, ns=(now_ns - 3 * day_ns, now_ns - 3 * day_ns))
+
+    # >24h truncated newer temp (simulates OOM/kill mid-dump) -> removed
+    corrupt_old = tmp_path / ".drift_evaluations.json.g_lev0lp.tmp"
+    corrupt_old.write_text('{"e1": {"evaluation_id": "e1"', encoding="utf-8")
+    os.utime(corrupt_old, ns=(now_ns - 2 * day_ns, now_ns - 2 * day_ns))
+
+    # >24h byte-identical newer temp -> removed
+    identical_old = tmp_path / ".drift_evaluations.json.abcd1234.tmp"
+    identical_old.write_text('{"e1": {"evaluation_id": "e1"}}', encoding="utf-8")
+    os.utime(identical_old, ns=(now_ns - 2 * day_ns, now_ns - 2 * day_ns))
+
+    # <=24h partial temp -> kept
+    recent_partial = tmp_path / ".drift_evaluations.json.w1_r3t5y.tmp"
+    recent_partial.write_text('{"e2": ', encoding="utf-8")
+    os.utime(recent_partial, ns=(now_ns - 3600 * 10**9, now_ns - 3600 * 10**9))
+
+    # >24h valid differing JSON temp in JSON-mode store -> kept
+    valid_diff_old = tmp_path / ".drift_evaluations.json.z1y2x3w4.tmp"
+    valid_diff_old.write_text('{"e1": {"evaluation_id": "e1"}, "e2": {"evaluation_id": "e2"}}', encoding="utf-8")
+    os.utime(valid_diff_old, ns=(now_ns - 2 * day_ns, now_ns - 2 * day_ns))
+
+    store_mod.ReconciliationDriftStore(tmp_path)
+    assert not corrupt_old.exists()
+    assert not identical_old.exists()
+    assert recent_partial.exists()
+    assert valid_diff_old.exists()
+    assert evals.exists()
+
+
+def test_postgres_store_reclaims_legacy_temp_only_when_corrupt_or_all_keys_verified(tmp_path):
+    import time
+    from unittest import mock
+
+    class _FakeCursor:
+        def __init__(self, rows):
+            self._rows = rows
+
+        def fetchall(self):
+            return self._rows
+
+    class _FakeConn:
+        def __init__(self, existing_ids: set[str], *, fail: bool = False):
+            self._existing_ids = existing_ids
+            self._fail = fail
+
+        def execute(self, sql, params):
+            if self._fail:
+                raise RuntimeError("db unavailable")
+            batch = params[0]
+            return _FakeCursor([(rid,) for rid in batch if rid in self._existing_ids])
+
+    class _FakeOwnerStore:
+        table = "reconciliation_drift.drift_evaluations"
+
+        def __init__(self, existing_ids: set[str], *, fail: bool = False):
+            self._conn = _FakeConn(existing_ids, fail=fail)
+
+        def _use_conn(self, _conn):
+            import contextlib
+
+            return contextlib.nullcontext(self._conn)
+
+    now_ns = time.time_ns()
+    day_ns = 86400 * 10**9
+
+    # Real JSON file intentionally absent (pure Postgres mode)
+    corrupt_old = tmp_path / ".drift_evaluations.json.corrupt1.tmp"
+    corrupt_old.write_text('{"e1": {"status": "ok"', encoding="utf-8")
+    os.utime(corrupt_old, ns=(now_ns - 2 * day_ns, now_ns - 2 * day_ns))
+
+    verified_old = tmp_path / ".drift_evaluations.json.verif123.tmp"
+    verified_old.write_text('{"e1": {"id": "e1"}, "e2": {"id": "e2"}}', encoding="utf-8")
+    os.utime(verified_old, ns=(now_ns - 2 * day_ns, now_ns - 2 * day_ns))
+
+    missing_key_old = tmp_path / ".drift_evaluations.json.miss1234.tmp"
+    missing_key_old.write_text('{"e1": {"id": "e1"}, "e3": {"id": "e3"}}', encoding="utf-8")
+    os.utime(missing_key_old, ns=(now_ns - 2 * day_ns, now_ns - 2 * day_ns))
+
+    recent_verified = tmp_path / ".drift_evaluations.json.recent12.tmp"
+    recent_verified.write_text('{"e1": {"id": "e1"}}', encoding="utf-8")
+    os.utime(recent_verified, ns=(now_ns - 3600 * 10**9, now_ns - 3600 * 10**9))
+
+    fake_owner = _FakeOwnerStore({"e1", "e2"})
+    with mock.patch.object(store_mod, "PostgresJsonOwnerStore", return_value=fake_owner):
+        store_mod.PostgresReconciliationDriftStore(tmp_path, dsn="postgresql://unused")
+
+    assert not corrupt_old.exists()
+    assert not verified_old.exists()
+    assert missing_key_old.exists()
+    assert recent_verified.exists()
+
+    # On DB error, valid temp MUST stay (fail closed)
+    err_dir = tmp_path / "db_err"
+    err_dir.mkdir()
+    err_tmp = err_dir / ".drift_evaluations.json.err12345.tmp"
+    err_tmp.write_text('{"e1": {"id": "e1"}}', encoding="utf-8")
+    os.utime(err_tmp, ns=(now_ns - 2 * day_ns, now_ns - 2 * day_ns))
+    with mock.patch.object(store_mod, "PostgresJsonOwnerStore", return_value=_FakeOwnerStore({"e1"}, fail=True)):
+        store_mod.PostgresReconciliationDriftStore(err_dir, dsn="postgresql://unused")
+    assert err_tmp.exists()
+
+
+def test_streaming_json_validation_constant_memory_on_large_temp(tmp_path):
+    import time
+    import tracemalloc
+    from services.foundation.reliable_delivery import inspect_json_object_file
+
+    # ~15.5 MiB realistic truncated JSON matching hosted reconciliation-drift temp scale
+    target_bytes = 15_500_000
+    chunk = '{"evaluation_id":"e-%06d","payload":"' + ("x" * 900) + '"},'
+    large = tmp_path / ".drift_evaluations.json.large123.tmp"
+    with large.open("wb") as fh:
+        fh.write(b"{")
+        i = 0
+        written = 1
+        while written < target_bytes:
+            row = (f'"k{i}":' + (chunk % i)).encode("ascii")
+            fh.write(row)
+            written += len(row)
+            i += 1
+        fh.write(b'"k_last":{"incomplete":')  # truncated mid-object
+
+    tracemalloc.start()
+    t0 = time.monotonic()
+    info = inspect_json_object_file(large, collect_top_level_keys=True, require_object_values=True)
+    elapsed = time.monotonic() - t0
+    _cur, peak = tracemalloc.get_traced_memory()
+    tracemalloc.stop()
+
+    assert info["status"] == "invalid"
+    assert elapsed < 2.0, f"too slow: {elapsed:.3f}s"
+    assert peak < 5 * 1024 * 1024, f"peak memory too high: {peak} bytes"
+
+    # Also test a ~15.5 MiB valid JSON file (full streaming pass)
+    large_valid = tmp_path / ".drift_evaluations.json.valid123.tmp"
+    with large_valid.open("wb") as fh:
+        fh.write(b"{")
+        written = 1
+        i = 0
+        while written < target_bytes:
+            sep = b"" if i == 0 else b","
+            row = sep + (f'"k{i}":' + '{"evaluation_id":"e","payload":"' + ("y" * 4000) + '"}').encode("ascii")
+            fh.write(row)
+            written += len(row)
+            i += 1
+        fh.write(b"}")
+
+    tracemalloc.start()
+    t0 = time.monotonic()
+    info_valid = inspect_json_object_file(
+        large_valid, collect_top_level_keys=True, require_object_values=True
+    )
+    elapsed_valid = time.monotonic() - t0
+    _cur_v, peak_valid = tracemalloc.get_traced_memory()
+    tracemalloc.stop()
+
+    assert info_valid["status"] == "valid"
+    assert info_valid["all_values_objects"] is True
+    assert len(info_valid["keys"]) == i
+    assert elapsed_valid < 5.0, f"valid streaming too slow: {elapsed_valid:.3f}s"
+    assert peak_valid < 5 * 1024 * 1024, f"valid peak memory too high: {peak_valid} bytes"

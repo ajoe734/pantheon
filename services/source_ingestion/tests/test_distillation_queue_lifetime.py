@@ -990,3 +990,182 @@ def test_queue_cap_resolved_window_advances_past_active_redrive(tmp_path):
     queue = storage.DistillationJobQueue(queue.path, now=lambda: clock[0])
     assert queue.prune(batch=1)["dead_letters"] == 1
     assert queue.list_dead_letters(include_resolved=True)[0]["redrive_count"] == 1
+
+
+def test_queue_cap_460mb_wave_convergence_and_retention_aging(tmp_path):
+    """Replay convergence from >=459.7 MB (benchmark) or >100 MB (CI) to <=100 MB."""
+    clock = [20_000_000.0]
+    queue = storage.DistillationJobQueue(tmp_path / "queue.jsonl", now=lambda: clock[0])
+    full = os.environ.get("PANTHEON_RUN_COMPACTION_BENCHMARK") == "1"
+    if full:
+        expired_count, recent_done_count, body = 1500, 1000, 184320
+        dl_count, dl_body = 50, 102400
+    else:
+        expired_count, recent_done_count, body = 600, 500, 106496
+        dl_count, dl_body = 20, 65536
+
+    with queue._connect() as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        payload = json.dumps({"body": "x" * body})
+        total = expired_count + recent_done_count
+        conn.executemany(
+            "INSERT INTO distillation_source_versions VALUES (?, ?, 'v', ?, 1)",
+            ((f"s{i}", f"d{i}", payload) for i in range(total)),
+        )
+        conn.executemany(
+            """INSERT INTO distillation_outbox
+                (job_id,event_id,source_id,source_digest,event_version,idempotency_key,
+                 status,enqueued_at,processed_at,available_at,max_attempts,updated_at,
+                 tenant_id,source_type)
+               VALUES (?,?,?,?,'v',?,?,1,?,1,3,1,'archive','internal_note')""",
+            (
+                (
+                    f"j{i}", f"e{i}", f"s{i}", f"d{i}", f"k{i}", "done",
+                    (clock[0] - 10 * 86400) if i < expired_count else (clock[0] - 1 * 86400),
+                )
+                for i in range(total)
+            ),
+        )
+        dl_payload = json.dumps({"dl": "z" * dl_body})
+        conn.executemany(
+            """INSERT INTO distillation_dead_letters
+                (job_id,event_id,source_id,source_digest,payload_json,attempts,
+                 reason,created_at,redrive_count,resolved_at)
+               VALUES (?,?,?,?,?,1,'resolved_test',1,1,?)""",
+            (
+                (f"dl{i}", f"dle{i}", f"dls{i}", f"dld{i}", dl_payload, clock[0] - 5 * 86400)
+                for i in range(dl_count)
+            ),
+        )
+
+    pruned_real = _tenant_src("old_real", "archive")
+    old_real_job = queue.enqueue_source_record(pruned_real)
+    with queue._connect() as conn:
+        conn.execute(
+            "UPDATE distillation_outbox SET status='done', processed_at=? WHERE job_id=?",
+            (clock[0] - 10 * 86400, old_real_job.job_id),
+        )
+
+    for name in ("retry", "leased", "dead", "pending"):
+        queue.enqueue_source_record(_tenant_src(name, "live"))
+        if name != "pending":
+            job = queue.claim_due(worker_id="owner", lease_seconds=3600, limit=1)[0]
+            job = queue.begin_job(job, lease_seconds=3600)
+            if name != "leased":
+                queue.mark_retry_or_dead_letter(
+                    job,
+                    error=storage.DEFERRAL_ATTEMPTS_DEFERRED,
+                    base_delay_seconds=3600,
+                    permanent=(name == "dead"),
+                )
+    live = {name: queue.get(name) for name in ("pending", "leased", "retry", "dead")}
+    assert [j.status for j in live.values()] == ["pending", "leased", "retry_wait", "dead_letter"]
+
+    before = _queue_footprint(queue)
+    assert before["file_bytes"] > (459_673_600 if full else 100_000_000)
+    # Emulate a post-first-wave packed DB (last_packed_bytes == file_bytes > cap)
+    with queue._connect() as conn:
+        conn.execute("UPDATE distillation_compaction SET packed_bytes = ?", (before["file_bytes"],))
+
+    # Wave 1: drain already-expired (>7d) terminal backlog without dropping unexpired rows
+    for _ in range((expired_count // storage.PRUNE_BATCH) + 2):
+        _maintenance(queue, remaining=150)
+    after_wave1 = _queue_footprint(queue)
+    assert after_wave1["file_bytes"] < before["file_bytes"]
+    assert (
+        after_wave1["pruned_bytes"] < storage.COMPACT_AFTER_PRUNED_BYTES
+        or after_wave1["file_bytes"] > storage.QUEUE_CAP_BYTES
+    )
+    # Unexpired 7d done rows and unexpired 30d resolved DLQ rows are still intact
+    with queue._connect() as conn:
+        assert conn.execute(
+            "SELECT COUNT(*) FROM distillation_outbox WHERE status='done' AND pruned_at IS NULL"
+        ).fetchone()[0] == recent_done_count
+        assert conn.execute(
+            "SELECT COUNT(*) FROM distillation_dead_letters WHERE resolved_at IS NOT NULL"
+        ).fetchone()[0] == dl_count
+
+    # Advance 8 days so recent_done crosses the 7d retention window
+    clock[0] += 8 * 86400
+    for _ in range((recent_done_count // storage.PRUNE_BATCH) + 2):
+        _maintenance(queue, remaining=150)
+    after_7d = _queue_footprint(queue)
+    assert after_7d["file_bytes"] <= after_wave1["file_bytes"]
+    assert after_7d["file_bytes"] <= storage.QUEUE_CAP_BYTES
+    if full:
+        assert after_7d["file_bytes"] < after_wave1["file_bytes"]
+        assert after_7d["freelist_count"] == 0
+    else:
+        assert after_7d["pruned_bytes"] < storage.COMPACT_AFTER_PRUNED_BYTES
+
+    # Advance 25 days (total +33d) so resolved dead letters cross the 30d retention window
+    clock[0] += 25 * 86400
+    for _ in range(3):
+        _maintenance(queue, remaining=150)
+    final = _queue_footprint(queue)
+    assert final["file_bytes"] <= storage.QUEUE_CAP_BYTES
+    assert final["wal_bytes"] == 0
+    # Once well below cap and below the 64 MiB hysteresis, vacuum_due skips redundant VACUUM.
+    assert final["free_bytes"] < storage.COMPACT_AFTER_PRUNED_BYTES or final["freelist_count"] == 0
+    with queue._connect() as conn:
+        assert conn.execute(
+            "SELECT COUNT(*) FROM distillation_dead_letters WHERE resolved_at IS NOT NULL"
+        ).fetchone()[0] == 0
+
+    # Protected work and permanent idempotency identities all survive
+    assert queue.count() == total + 1 + len(live)
+    assert queue.get("s0", "d0").idempotency_key == "k0"
+    with queue._connect() as conn:
+        assert conn.execute(
+            "SELECT payload_json FROM distillation_source_versions WHERE source_id=? AND source_digest=?",
+            (pruned_real.source_id, old_real_job.source_digest),
+        ).fetchone()[0] == storage.PRUNED_PAYLOAD_JSON
+    re_enqueued = queue.enqueue_source_record(pruned_real)
+    assert re_enqueued.job_id == old_real_job.job_id
+    assert re_enqueued.status == storage.DistillationJobStatus.DONE
+    assert queue.count() == total + 1 + len(live)
+    for name, job in live.items():
+        assert queue.get(name) == job
+        assert queue.source_for_job(job).source_id == name
+    assert [d["job_id"] for d in queue.list_dead_letters()] == [live["dead"].job_id]
+    lease = live["leased"]
+    queue.mark_done(lease.job_id, seed_id="saved", claim_token=lease.lease_token)
+    assert queue.get("leased").status == "done"
+
+
+def test_queue_cap_wal_sidecar_over_cap_triggers_checkpoint_only(tmp_path, monkeypatch):
+    """When file_bytes <= cap and WAL >= 8 MiB pushes total > cap, checkpoint_only runs."""
+    queue = storage.DistillationJobQueue(tmp_path / "queue.jsonl")
+    calls: list[bool] = []
+    cap = 100_000_000
+    wal = 10 * 1024 * 1024  # 10 MiB >= 8 MiB
+    file_b = 95 * 1024 * 1024  # 95 MB <= 100 MB, 95 MB + 10 MiB > 100 MB
+    monkeypatch.setattr(
+        queue,
+        "prune",
+        lambda **kwargs: {"payloads": 0, "inbox": 0, "dead_letters": 0, "bytes": 0},
+    )
+    monkeypatch.setattr(
+        queue,
+        "compaction_status",
+        lambda: {
+            "file_bytes": file_b,
+            "wal_bytes": wal if not calls else 0,
+            "page_bytes": file_b,
+            "free_bytes": 0,
+            "pruned_bytes": 0,
+            "batches": 0,
+            "last_packed_bytes": file_b,
+            "cap_bytes": cap,
+        },
+    )
+    monkeypatch.setattr(
+        queue,
+        "compact",
+        lambda *, checkpoint_only=False, deadline=None, monotonic=None: calls.append(checkpoint_only),
+    )
+
+    result = _maintenance(queue, remaining=30)
+    assert calls == [True]
+    assert result["compacted"] is False
+    assert result["queue_storage"]["wal_bytes"] == 0

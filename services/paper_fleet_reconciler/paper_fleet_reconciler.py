@@ -74,7 +74,10 @@ from services.execution.lean_runtime.paper_runtime import (
     _extract_verified_bridge, paper_account_identity, paper_account_state_filename,
 )
 from services.foundation.reliable_delivery import (
+    ORPHAN_STALE_TEMP_MIN_AGE_SECONDS,
     atomic_write_text,
+    extract_stale_temp_target,
+    inspect_json_object_file,
     sweep_locked_stale_temp_siblings,
     sweep_stale_temp_siblings,
 )
@@ -1309,9 +1312,17 @@ class PaperFleetReconciler:
                 fence_key = self._fence_token if self._leader_store is not None else 0
                 if self._inactive_temp_sweep_fence != fence_key:
                     self._inactive_temp_sweep_fence = fence_key
+                    non_retired_excluded_ids = {
+                        str(b.get("binding_id") or "")
+                        for b in (raw_excluded or [])
+                        if isinstance(b, dict)
+                        and b.get("status") != "retired"
+                        and str(b.get("binding_id") or "")
+                    }
                     self._sweep_inactive_binding_stale_temps(
                         desired_bindings=desired,
                         active_ids=active_worker_ids,
+                        protected_ids=non_retired_excluded_ids,
                     )
                 self._last_error = None
                 self._publish_snapshot()
@@ -1405,14 +1416,23 @@ class PaperFleetReconciler:
         *,
         desired_bindings: Dict[str, Dict[str, Any]],
         active_ids: Set[str],
+        protected_ids: Optional[Set[str]] = None,
+        min_age_seconds: float = ORPHAN_STALE_TEMP_MIN_AGE_SECONDS,
+        now_ns: Optional[int] = None,
     ) -> List[Path]:
         """Sweep stale temp siblings for retired/inactive per-binding JSON files.
 
         Runs once per leadership epoch over a single non-recursive scandir of
-        ``_performance_state_root``. Active/desired bindings and shared
-        ``paper-account-*`` ledgers are never touched; temps newer than the real
-        file are kept and reported by ``sweep_stale_temp_siblings``.
+        ``_performance_state_root``. Active, desired, and non-retired excluded
+        (e.g. paused) bindings plus shared ``paper-account-*`` ledgers are never
+        touched. Also discovers orphan ``.tmp`` siblings whose real file is
+        already absent. For temps strictly older than ``min_age_seconds`` that
+        ``keep_newer=True`` would otherwise retain, corrupt/truncated JSON (and
+        retired lifecycle outbox temps with ``pending: []``) are safely removed;
+        valid unrecovered data and recent temps are always preserved.
         """
+        import stat as _stat
+
         root = self._performance_state_root
         try:
             entries = list(os.scandir(root))
@@ -1429,7 +1449,7 @@ class PaperFleetReconciler:
         if not tmp_names:
             return []
         active_targets: Set[str] = set()
-        for bid in set(desired_bindings) | set(active_ids):
+        for bid in set(desired_bindings) | set(active_ids) | set(protected_ids or ()):
             base = _binding_state_filename(bid)
             active_targets.add(base)
             active_targets.add(f"{base}.lifecycle-outbox.json")
@@ -1440,7 +1460,7 @@ class PaperFleetReconciler:
                     active_targets.add(paper_account_state_filename(binding))
                 except (KeyError, ValueError, TypeError):
                     continue
-        removed: List[Path] = []
+        candidate_targets: Set[str] = set()
         for entry in regular_entries:
             name = entry.name
             if (
@@ -1451,18 +1471,83 @@ class PaperFleetReconciler:
                 or not any(name in t for t in tmp_names)
             ):
                 continue
-            target = Path(entry.path)
+            candidate_targets.add(name)
+        for tmp_name in tmp_names:
+            extracted = extract_stale_temp_target(tmp_name, _RETIRED_BINDING_STORE_RE)
+            if (
+                extracted is None
+                or extracted in active_targets
+                or extracted.startswith("paper-account-")
+            ):
+                continue
+            candidate_targets.add(extracted)
+
+        effective_now_ns = time.time_ns() if now_ns is None else int(now_ns)
+        min_age_ns = int(float(min_age_seconds) * 1_000_000_000)
+        removed: List[Path] = []
+        for name in sorted(candidate_targets):
+            target = root / name
+            kept: List[Path] = []
             if name.endswith(".member-books.json"):
                 removed.extend(
                     sweep_locked_stale_temp_siblings(
                         target,
                         lock_path=target.with_name(f"{target.name}.lock"),
                         keep_newer=True,
+                        kept=kept,
                         nonblocking=True,
+                        reclaim_corrupt_older_than_seconds=min_age_seconds,
+                        now_ns=effective_now_ns,
                     )
                 )
             else:
-                removed.extend(sweep_stale_temp_siblings(target, keep_newer=True))
+                removed.extend(
+                    sweep_stale_temp_siblings(
+                        target,
+                        keep_newer=True,
+                        kept=kept,
+                        reclaim_corrupt_older_than_seconds=min_age_seconds,
+                        now_ns=effective_now_ns,
+                    )
+                )
+            if not name.endswith(".lifecycle-outbox.json"):
+                continue
+            for temp_path in kept:
+                try:
+                    info = os.lstat(temp_path)
+                except OSError:
+                    continue
+                if not _stat.S_ISREG(info.st_mode):
+                    continue
+                if (effective_now_ns - info.st_mtime_ns) <= min_age_ns:
+                    continue
+                inspection = inspect_json_object_file(
+                    temp_path,
+                    inspect_outbox_pending=True,
+                )
+                if (
+                    inspection["status"] == "valid"
+                    and inspection["schema_version"] == "paper_lifecycle_telemetry_outbox.v1"
+                    and inspection["pending_empty"] is True
+                ):
+                    try:
+                        current = os.lstat(temp_path)
+                        if (
+                            _stat.S_ISREG(current.st_mode)
+                            and current.st_dev == info.st_dev
+                            and current.st_ino == info.st_ino
+                            and current.st_mtime_ns == info.st_mtime_ns
+                            and current.st_size == info.st_size
+                        ):
+                            os.unlink(temp_path)
+                            removed.append(temp_path)
+                            log.warning(
+                                "removed empty-pending retired lifecycle outbox temp: %s (%d bytes)",
+                                temp_path,
+                                info.st_size,
+                            )
+                    except OSError:
+                        continue
         return removed
 
     def _run_loop(self) -> None:

@@ -10,9 +10,14 @@ from pathlib import Path
 from unittest import mock
 
 from services.foundation.reliable_delivery import (
+    ORPHAN_STALE_TEMP_MIN_AGE_SECONDS,
     atomic_temp_path,
     atomic_write_text,
     build_record_store,
+    classify_json_object_file,
+    extract_stale_temp_target,
+    files_byte_identical,
+    inspect_json_object_file,
     sweep_locked_stale_temp_siblings,
     sweep_stale_temp_siblings,
 )
@@ -208,6 +213,293 @@ class AtomicStateFileTest(unittest.TestCase):
             self.assertFalse(stale.exists())
             self.assertIn(str(stale), proc.stderr)
             self.assertIn(f"({len(payload)} bytes)", proc.stderr)
+
+
+class StreamingJsonAndReclaimTest(unittest.TestCase):
+    def test_inspect_json_object_file_edge_cases(self):
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            cases = {
+                "empty.json": b"",
+                "whitespace.json": b"  \t\r\n  ",
+                "truncated_obj.json": b'{"a": {"b": 1}',
+                "truncated_str.json": b'{"a": "hello',
+                "truncated_esc.json": b'{"a": "hello\\',
+                "bad_esc.json": b'{"a": "\\x20"}',
+                "bad_unicode.json": b'{"a": "\\u12zz"}',
+                "ctrl_char.json": b'{"a": "line\nbreak"}',
+                "trailing_comma_obj.json": b'{"a": 1,}',
+                "trailing_comma_arr.json": b'{"a": [1,]}',
+                "leading_zero.json": b'{"a": 01}',
+                "nan_val.json": b'{"a": NaN}',
+                "inf_val.json": b'{"a": Infinity}',
+                "trailing_token.json": b'{"a": 1} extra',
+                "bad_utf8.json": b'{"a": "\xff\xfe"}',
+                "array_root.json": b'[1, 2, 3]',
+            }
+            for fname, content in cases.items():
+                p = root / fname
+                p.write_bytes(content)
+                self.assertEqual(classify_json_object_file(p), "invalid", fname)
+
+            # Valid object split across multiple 64 KiB chunks including escape & number boundaries
+            big_val = "x" * 65530 + '\\"\\u0041' + "y" * 65540
+            chunked = root / "chunked.json"
+            chunked.write_text(
+                f'{{"k1":{{"v":"{big_val}","n":-12.34e+5,"ok":true,"f":false,"z":null}},"k2":{{}}}}',
+                encoding="utf-8",
+            )
+            info = inspect_json_object_file(
+                chunked,
+                collect_top_level_keys=True,
+                require_object_values=True,
+            )
+            self.assertEqual(info["status"], "valid")
+            self.assertEqual(info["keys"], ["k1", "k2"])
+            self.assertFalse(info["has_duplicate_keys"])
+            self.assertTrue(info["all_values_objects"])
+
+            # Non-object top-level value flagged
+            mixed = root / "mixed.json"
+            mixed.write_text('{"a": {}, "b": [1]}', encoding="utf-8")
+            mixed_info = inspect_json_object_file(
+                mixed, collect_top_level_keys=True, require_object_values=True
+            )
+            self.assertEqual(mixed_info["status"], "valid")
+            self.assertFalse(mixed_info["all_values_objects"])
+
+            # Duplicate top-level key flagged
+            dup = root / "dup.json"
+            dup.write_text('{"a": {}, "a": {}}', encoding="utf-8")
+            dup_info = inspect_json_object_file(
+                dup, collect_top_level_keys=True, require_object_values=True
+            )
+            self.assertEqual(dup_info["status"], "valid")
+            self.assertTrue(dup_info["has_duplicate_keys"])
+
+            # Depth cap fails closed as unreadable
+            deep = root / "deep.json"
+            deep.write_text('{"a":' + "[" * 300 + "]" * 300 + "}", encoding="utf-8")
+            self.assertEqual(classify_json_object_file(deep), "unreadable")
+
+            # Symlink refused as unreadable
+            link = root / "link.json"
+            link.symlink_to(chunked)
+            self.assertEqual(classify_json_object_file(link), "unreadable")
+            self.assertFalse(files_byte_identical(link, chunked))
+            self.assertTrue(files_byte_identical(chunked, chunked))
+
+            # Outbox inspection: empty vs non-empty pending vs duplicate pending
+            ob_empty = root / "ob_empty.json"
+            ob_empty.write_text(
+                '{"schema_version":"paper_lifecycle_telemetry_outbox.v1",'
+                '"chains":{"c1":{"data":"' + ("z" * 200_000) + '"}},"pending":[]}',
+                encoding="utf-8",
+            )
+            ob_info = inspect_json_object_file(ob_empty, inspect_outbox_pending=True)
+            self.assertEqual(ob_info["status"], "valid")
+            self.assertEqual(ob_info["schema_version"], "paper_lifecycle_telemetry_outbox.v1")
+            self.assertTrue(ob_info["pending_empty"])
+            self.assertFalse(ob_info["has_duplicate_keys"])
+
+            ob_nonempty = root / "ob_nonempty.json"
+            ob_nonempty.write_text(
+                '{"schema_version":"paper_lifecycle_telemetry_outbox.v1","pending":[{"id":"e1"}]}',
+                encoding="utf-8",
+            )
+            ne_info = inspect_json_object_file(ob_nonempty, inspect_outbox_pending=True)
+            self.assertEqual(ne_info["status"], "valid")
+            self.assertFalse(ne_info["pending_empty"])
+
+            ob_dup = root / "ob_dup.json"
+            ob_dup.write_text(
+                '{"schema_version":"paper_lifecycle_telemetry_outbox.v1",'
+                '"pending":[{"id":"e1"}],"pending":[]}',
+                encoding="utf-8",
+            )
+            dup_ob_info = inspect_json_object_file(ob_dup, inspect_outbox_pending=True)
+            self.assertTrue(dup_ob_info["has_duplicate_keys"])
+            self.assertFalse(dup_ob_info["pending_empty"])
+
+    def test_extract_stale_temp_target(self):
+        import re
+
+        pat = re.compile(
+            r"^[A-Za-z0-9._-]+-[0-9a-f]{12}\.json(?:\.lifecycle-outbox\.json(?:\.member-books\.json)?)?$"
+        )
+        base = "rb-f1a24f4787b54d8285ebd7426e6c2f71-b3128d498c84.json.lifecycle-outbox.json"
+        self.assertEqual(extract_stale_temp_target(f"{base}.{uuid.uuid4().hex}.tmp", pat), base)
+        self.assertEqual(extract_stale_temp_target(f".{base}.4242.{uuid.uuid4().hex}.tmp", pat), base)
+        self.assertEqual(extract_stale_temp_target(f".{base}.ab12_c34.tmp", pat), base)
+        self.assertEqual(extract_stale_temp_target(f"{base}.tmp", pat), base)
+        self.assertIsNone(extract_stale_temp_target(f"paper-account-{'a'*64}.json.tmp", pat))
+        self.assertIsNone(extract_stale_temp_target("foreign.json.tmp", pat))
+        self.assertIsNone(extract_stale_temp_target(f"{base}.bak", pat))
+
+    def test_sweep_reclaim_corrupt_and_identical_respects_age_and_valid_diff(self):
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            now_ns = 1_800_000_000 * 10**9
+            day_ns = int(ORPHAN_STALE_TEMP_MIN_AGE_SECONDS) * 10**9
+            target = root / "state.json"
+            target.write_text('{"k": {"v": 1}}', encoding="utf-8")
+            os.utime(target, ns=(now_ns - 3 * day_ns, now_ns - 3 * day_ns))
+
+            corrupt_old = root / f".state.json.{uuid.uuid4().hex}.tmp"
+            corrupt_old.write_text('{"k": {"v": 1', encoding="utf-8")
+            os.utime(corrupt_old, ns=(now_ns - 2 * day_ns, now_ns - 2 * day_ns))
+
+            identical_old = root / f".state.json.{uuid.uuid4().hex}.tmp"
+            identical_old.write_text('{"k": {"v": 1}}', encoding="utf-8")
+            os.utime(identical_old, ns=(now_ns - 2 * day_ns, now_ns - 2 * day_ns))
+
+            corrupt_recent = root / f".state.json.{uuid.uuid4().hex}.tmp"
+            corrupt_recent.write_text('{"k": ', encoding="utf-8")
+            os.utime(corrupt_recent, ns=(now_ns - day_ns // 2, now_ns - day_ns // 2))
+
+            valid_diff_old = root / f".state.json.{uuid.uuid4().hex}.tmp"
+            valid_diff_old.write_text('{"k": {"v": 2}}', encoding="utf-8")
+            os.utime(valid_diff_old, ns=(now_ns - 2 * day_ns, now_ns - 2 * day_ns))
+
+            link_target = root / "outside"
+            link_target.write_text("keep")
+            link = root / f".state.json.{uuid.uuid4().hex}.tmp"
+            link.symlink_to(link_target)
+
+            kept: list[Path] = []
+            removed = sweep_stale_temp_siblings(
+                target,
+                keep_newer=True,
+                kept=kept,
+                reclaim_corrupt_older_than_seconds=ORPHAN_STALE_TEMP_MIN_AGE_SECONDS,
+                now_ns=now_ns,
+            )
+            self.assertEqual(set(removed), {corrupt_old, identical_old})
+            self.assertEqual(set(kept), {corrupt_recent, valid_diff_old})
+            self.assertTrue(target.exists())
+            self.assertTrue(link.is_symlink() and link_target.read_text() == "keep")
+
+            # Absent real target: >24h corrupt removed, valid differing kept.
+            absent_target = root / "absent.json"
+            absent_corrupt = root / f"absent.json.{uuid.uuid4().hex}.tmp"
+            absent_corrupt.write_text('{"half":', encoding="utf-8")
+            os.utime(absent_corrupt, ns=(now_ns - 2 * day_ns, now_ns - 2 * day_ns))
+            absent_valid = root / f"absent.json.{uuid.uuid4().hex}.tmp"
+            absent_valid.write_text('{"saved": {"a": 1}}', encoding="utf-8")
+            os.utime(absent_valid, ns=(now_ns - 2 * day_ns, now_ns - 2 * day_ns))
+            kept2: list[Path] = []
+            removed2 = sweep_stale_temp_siblings(
+                absent_target,
+                keep_newer=True,
+                kept=kept2,
+                reclaim_corrupt_older_than_seconds=ORPHAN_STALE_TEMP_MIN_AGE_SECONDS,
+                now_ns=now_ns,
+            )
+            self.assertEqual(removed2, [absent_corrupt])
+            self.assertEqual(kept2, [absent_valid])
+
+
+class PaperPerformanceRetiredTempSweepTest(unittest.TestCase):
+    def test_retired_outbox_orphan_and_empty_pending_sweep_preserves_protected(self):
+        from services.paper_fleet_reconciler.paper_fleet_reconciler import (
+            PaperFleetReconciler,
+            _binding_state_filename,
+            paper_account_state_filename,
+        )
+
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            now_ns = 1_800_000_000 * 10**9
+            day_ns = int(ORPHAN_STALE_TEMP_MIN_AGE_SECONDS) * 10**9
+            reconciler = PaperFleetReconciler(
+                performance_state_root=str(root),
+                poll_interval_seconds=999,
+            )
+
+            # 1. Retired binding with real file present and >24h newer corrupt temp
+            r1 = "rb-11111111111141118111111111111111-aabbccddeeff.json.lifecycle-outbox.json"
+            r1_real = root / r1
+            r1_real.write_text('{"schema_version":"paper_lifecycle_telemetry_outbox.v1","pending":[]}')
+            os.utime(r1_real, ns=(now_ns - 3 * day_ns, now_ns - 3 * day_ns))
+            r1_corrupt = root / f"{r1}.{uuid.uuid4().hex}.tmp"
+            r1_corrupt.write_text('{"schema_version":"paper_lifecycle_telemetry_outbox.v1","chains":{"a":')
+            os.utime(r1_corrupt, ns=(now_ns - 2 * day_ns, now_ns - 2 * day_ns))
+
+            # 2. Retired binding with ABSENT real file and >24h valid empty-pending temp
+            r2 = "rb-22222222222242228222222222222222-112233445566.json.lifecycle-outbox.json"
+            r2_empty = root / f"{r2}.{uuid.uuid4().hex}.tmp"
+            r2_empty.write_text(
+                '{"schema_version":"paper_lifecycle_telemetry_outbox.v1",'
+                '"chains":{"j1":{"event_id":"1"}},"pending":[]}'
+            )
+            os.utime(r2_empty, ns=(now_ns - 2 * day_ns, now_ns - 2 * day_ns))
+
+            # 3. Retired binding with ABSENT real file and >24h corrupt temp
+            r3 = "rb-33333333333343338333333333333333-665544332211.json.lifecycle-outbox.json"
+            r3_corrupt = root / f"{r3}.{uuid.uuid4().hex}.tmp"
+            r3_corrupt.write_text("{truncated")
+            os.utime(r3_corrupt, ns=(now_ns - 2 * day_ns, now_ns - 2 * day_ns))
+
+            # 4. Retired binding with >24h valid NON-EMPTY pending -> MUST KEEP
+            r4 = "rb-44444444444444448444444444444444-deadbeef0000.json.lifecycle-outbox.json"
+            r4_pending = root / f"{r4}.{uuid.uuid4().hex}.tmp"
+            r4_pending.write_text(
+                '{"schema_version":"paper_lifecycle_telemetry_outbox.v1","pending":[{"event_id":"e1"}]}'
+            )
+            os.utime(r4_pending, ns=(now_ns - 2 * day_ns, now_ns - 2 * day_ns))
+
+            # 5. Retired binding with recent (<=24h) corrupt temp -> MUST KEEP
+            r5 = "rb-55555555555545558555555555555555-cafebabe0000.json.lifecycle-outbox.json"
+            r5_recent = root / f"{r5}.{uuid.uuid4().hex}.tmp"
+            r5_recent.write_text("{partial")
+            os.utime(r5_recent, ns=(now_ns - day_ns // 2, now_ns - day_ns // 2))
+
+            # 6. Active, desired, paused (protected_ids), paper-account-*, foreign, symlink -> MUST KEEP
+            active_binding = {
+                "binding_id": "rb-active",
+                "tenant_id": "default",
+                "deployment_mode": "paper",
+                "capital_pool_id": "pool-1",
+                "persona_capital_binding_id": "pcb-1",
+                "runtime_id": "rt-1",
+                "artifact_id": "art-1",
+                "artifact_version": "1",
+                "plan_id": "plan-1",
+            }
+            active_tmp = root / f"{_binding_state_filename('rb-active')}.lifecycle-outbox.json.{uuid.uuid4().hex}.tmp"
+            active_tmp.write_text("{corrupt")
+            os.utime(active_tmp, ns=(now_ns - 2 * day_ns, now_ns - 2 * day_ns))
+
+            paused_tmp = root / f"{_binding_state_filename('rb-paused')}.lifecycle-outbox.json.{uuid.uuid4().hex}.tmp"
+            paused_tmp.write_text("{corrupt")
+            os.utime(paused_tmp, ns=(now_ns - 2 * day_ns, now_ns - 2 * day_ns))
+
+            acct_tmp = root / f"{paper_account_state_filename(active_binding)}.{uuid.uuid4().hex}.tmp"
+            acct_tmp.write_text("{corrupt")
+            os.utime(acct_tmp, ns=(now_ns - 2 * day_ns, now_ns - 2 * day_ns))
+
+            foreign_tmp = root / f"other.json.{uuid.uuid4().hex}.tmp"
+            foreign_tmp.write_text("{corrupt")
+            os.utime(foreign_tmp, ns=(now_ns - 2 * day_ns, now_ns - 2 * day_ns))
+
+            link = root / f"{r1}.{'a' * 32}.tmp"
+            link.symlink_to(r1_real)
+
+            removed = reconciler._sweep_inactive_binding_stale_temps(
+                desired_bindings={"rb-active": active_binding},
+                active_ids={"rb-active"},
+                protected_ids={"rb-paused"},
+                now_ns=now_ns,
+            )
+            self.assertEqual(set(removed), {r1_corrupt, r2_empty, r3_corrupt})
+            self.assertTrue(r1_real.exists())
+            self.assertTrue(r4_pending.exists())
+            self.assertTrue(r5_recent.exists())
+            self.assertTrue(active_tmp.exists())
+            self.assertTrue(paused_tmp.exists())
+            self.assertTrue(acct_tmp.exists())
+            self.assertTrue(foreign_tmp.exists())
+            self.assertTrue(link.is_symlink())
 
 
 if __name__ == "__main__":
