@@ -237,7 +237,9 @@ def test_return_ranking_fraction_preserves_currency_cohorts_and_cash_summary(pul
             "basis": "return_on_capital", "period": {"basis": "return_on_capital"}}
     assert sorted(i["rank"] for i in pnl_block["items"]) == ([1, 2] if third_currency == "TWD" else [1, 1])
     groups = pulse["summary"]["pnl_groups"]
-    assert sorted(g["value"] for g in groups) == [-168.085, 25.5]
-    assert {g["currency"] for g in groups} == {"TWD", third_currency}
+    # One Taipei valuation day: TWD books sum despite different windows; USD stays apart.
+    expected = [-142.585] if third_currency == "TWD" else [-168.085, 25.5]
+    assert sorted(g["value"] for g in groups) == pytest.approx(expected)
+    assert sorted(g["currency"] for g in groups) == sorted({"TWD", third_currency})
     # The existing routes still read the telemetry collection once per request.
     assert (Counter(server.snapshot_counts()) - before)["telemetry_summaries_collection"] == 2
