@@ -397,6 +397,30 @@ def _postgres_row(
     )
 
 
+def test_existing_ledger_opt_out_does_not_disable_bff_bootstrap(monkeypatch) -> None:
+    import psycopg
+
+    connect = _RecordingConnect()
+    monkeypatch.setattr(psycopg, "connect", connect)
+    env = {
+        "PANTHEON_PERSONA_PROVISIONING_STORE_BACKEND": "postgres",
+        "PANTHEON_PERSONA_PROVISIONING_STORE_SCHEMA": "existing",
+        "DATABASE_URL": "postgresql://example/provisioning",
+    }
+    reader = make_persona_provisioning_store(env, bootstrap=False)
+    assert isinstance(reader, PostgresPersonaProvisioningStore)
+    assert reader.table == "existing.persona_provisioning"
+    assert reader.dsn == env["DATABASE_URL"]
+    assert not connect.dsns and not connect.executions
+
+    make_persona_provisioning_store(env)
+    assert connect.dsns == [env["DATABASE_URL"]]
+    statements = [sql for sql, _ in connect.executions]
+    assert any(sql.startswith("CREATE TABLE IF NOT EXISTS existing.persona_provisioning ") for sql in statements)
+    assert any(sql.startswith("INSERT INTO existing.persona_provisioning_revision ") for sql in statements)
+    assert any(sql.startswith("CREATE OR REPLACE TRIGGER persona_provisioning_revision ") for sql in statements)
+
+
 def test_postgres_bootstrap_enforces_tenant_scoped_uniqueness() -> None:
     connect = _RecordingConnect()
     store = PostgresPersonaProvisioningStore(

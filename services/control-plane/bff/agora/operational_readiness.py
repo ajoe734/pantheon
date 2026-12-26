@@ -32,6 +32,7 @@ from pydantic import BaseModel, Field
 
 from .identity.scope import AgoraScopeResolutionError, resolve_agora_user_scope
 from .models import AgoraCapabilityScope
+from services.runtime_auth import resolve_runtime_manager_auth
 from services.execution.market_snapshot_admission import (
     evaluate_taiwan_market_freshness,
     is_taiwan_symbol,
@@ -585,11 +586,7 @@ class EnvironmentAgoraOperationalReadinessProvider:
         self._telemetry_dsn = telemetry_dsn if telemetry_dsn is not None else (
             os.getenv("TELEMETRY_DB_DSN") or os.getenv("DATABASE_URL") or ""
         )
-        self._runtime_manager_token = (
-            runtime_manager_token
-            if runtime_manager_token is not None
-            else os.getenv("PANTHEON_RUNTIME_MANAGER_TOKEN", "")
-        )
+        self._runtime_manager_token = runtime_manager_token  # explicit test override only
         self._timeout_seconds = timeout_seconds or float(
             os.getenv("PANTHEON_BFF_SERVICE_TIMEOUT_SECONDS", "2.0")
         )
@@ -647,10 +644,24 @@ class EnvironmentAgoraOperationalReadinessProvider:
             for row in rows
         ]
 
-    def _headers(self) -> Dict[str, str]:
-        headers = {"Accept": "application/json"}
-        if self._runtime_manager_token:
-            headers["Authorization"] = f"Bearer {self._runtime_manager_token}"
+    def _headers(self, *, role: str, scope: Optional[AgoraCapabilityScope]) -> Dict[str, str]:
+        auth = resolve_runtime_manager_auth(token=self._runtime_manager_token, env={
+            **os.environ,
+            "PANTHEON_RUNTIME_MANAGER_TOKEN": "",
+            "PANTHEON_RUNTIME_MANAGER_TOKEN_FILE": "",
+            "PANTHEON_RUNTIME_MANAGER_ACTOR_ID": "agora-operational-readiness",
+            "PANTHEON_RUNTIME_MANAGER_ROLES": role,
+        })
+        if self._runtime_manager_token is None and (
+            auth.source != "jwt_mint" or not auth.tenant_id
+            or auth.tenant_id == "*" or "," in auth.tenant_id
+        ):
+            raise ValueError("Runtime JWT signing configuration and tenant are required")
+        headers = {"Accept": "application/json", **auth.headers()}
+        if auth.tenant_id:
+            if scope is not None and auth.tenant_id != scope.tenant_id:
+                raise ValueError("Runtime tenant does not match readiness scope")
+            headers["X-Tenant-Id"] = auth.tenant_id
         return headers
 
     @staticmethod
@@ -665,7 +676,7 @@ class EnvironmentAgoraOperationalReadinessProvider:
         preferred_binding_ids: Optional[Sequence[str]] = None,
     ) -> Dict[str, Any]:
         desired_url = f"{self._runtime_manager_url}/api/runtime-fleet/desired-state?stage=paper"
-        desired = self._http_get_json(desired_url, self._headers(), self._timeout_seconds)
+        desired = self._http_get_json(desired_url, self._headers(role="operator", scope=scope), self._timeout_seconds)
         candidates = [
             dict(binding)
             for binding in list(desired.get("bindings") or [])
@@ -673,6 +684,9 @@ class EnvironmentAgoraOperationalReadinessProvider:
         ]
         hydrated: List[Dict[str, Any]] = []
         for candidate in candidates:
+            tenant = self._binding_tenant(candidate)
+            if scope is not None and tenant and tenant != scope.tenant_id:
+                continue
             binding_id = _clean_text(candidate.get("binding_id"))
             if not binding_id:
                 continue
@@ -680,7 +694,7 @@ class EnvironmentAgoraOperationalReadinessProvider:
                 f"{self._runtime_manager_url}/api/runtime-bindings/"
                 f"{urllib.parse.quote(binding_id, safe='')}"
             )
-            detail = self._http_get_json(url, self._headers(), self._timeout_seconds)
+            detail = self._http_get_json(url, self._headers(role="viewer", scope=scope), self._timeout_seconds)
             if detail.get("binding_id") != binding_id or detail.get("status") != "active":
                 continue
             tenant_id = self._binding_tenant(detail)

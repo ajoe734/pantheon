@@ -53,6 +53,7 @@ from runtime_manager_client import (
 from deploy_authority import (
     DeployAuthorityError,
     DeployAuthorityUnavailableError,
+    deployment_auth_headers,
     verify_deploy_authorities,
 )
 
@@ -73,18 +74,9 @@ def _env_int(name: str, default: int, *, minimum: int = 0) -> int:
 
 
 def _deployment_headers(*, json_body: bool = False) -> dict[str, str]:
-    token = os.getenv("PANTHEON_DEPLOYMENT_SERVICE_TOKEN", "").strip()
-    tenant_id = os.getenv("PANTHEON_DEPLOYMENT_TENANT_ID", "").strip()
-    if not token:
-        raise RuntimeError("PANTHEON_DEPLOYMENT_SERVICE_TOKEN is required")
-    if not tenant_id:
-        raise RuntimeError("PANTHEON_DEPLOYMENT_TENANT_ID is required")
     headers = {
         "Accept": "application/json",
-        "Authorization": (
-            token if token.lower().startswith("bearer ") else f"Bearer {token}"
-        ),
-        "X-Tenant-Id": tenant_id,
+        **deployment_auth_headers(actor_id=_CONSUMER_NAME, role="deployment_consumer"),
     }
     if json_body:
         headers["Content-Type"] = "application/json"
