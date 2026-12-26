@@ -18,6 +18,7 @@ from scripts.deploy import staging_build_sanitized_seed as builder
 CREATED = datetime(2026, 11, 9, tzinfo=timezone.utc)
 NAME = "pantheon-stg-sanitized-seed-20261109-v6"
 DRY = ["--dry-run", "--snapshot-name", NAME, "--output", "fixture"]
+STAGING_IMAGE = "postgres:16@sha256:cf78e76683b9ca8c5733cbbdce6c9262b45b6767934dd0a95e671f9a0fc20685"
 
 
 @pytest.fixture(autouse=True)
@@ -27,6 +28,7 @@ def isolated(monkeypatch):
 
     monkeypatch.setattr(builder.subprocess, "run", unexpected)
     monkeypatch.setattr(builder, "now", lambda: CREATED)
+    monkeypatch.delenv("STAGING_POSTGRES_IMAGE", raising=False)
 
 
 @pytest.mark.parametrize("flag,value", [
@@ -176,10 +178,11 @@ class Cloud:
     def remote(self, cmd, data):
         if "mkfs.ext4" in cmd:
             assert "/dev/disk/by-id/google-staging-data" in cmd
+            assert f"docker pull {STAGING_IMAGE}\n" in cmd
             self.step("format")
         elif "docker run" in cmd:
             assert data == b"fixture-password" and "/seed/postgres:/var/lib/postgresql/data" in cmd
-            assert builder.PG_IMAGE in cmd
+            assert f"POSTGRES_PASSWORD_FILE=/run/password {STAGING_IMAGE}\n" in cmd
             self.step("initdb")
         elif "sha256sum" in cmd:
             assert data == SCHEMA
@@ -213,8 +216,12 @@ def fake(monkeypatch):
     return mock
 
 
-def test_build_and_cleanup(fake, capsys):
-    assert builder.main(LIVE) == 0
+@pytest.mark.parametrize("env,cli", [(False, False), (True, False), (False, True), (True, True)])
+def test_build_and_cleanup(fake, capsys, monkeypatch, env, cli):
+    if env:
+        monkeypatch.setenv("STAGING_POSTGRES_IMAGE", STAGING_IMAGE)
+    extra = ["--postgres-image", STAGING_IMAGE] if cli else []
+    assert builder.main([*LIVE, *extra]) == 0
     out = capsys.readouterr()
     meta = json.loads(out.out)
     assert not meta["dry_run"] and "fixture-password" not in str(out)
@@ -223,6 +230,24 @@ def test_build_and_cleanup(fake, capsys):
     snapshot = fake.inventory["snapshots"][NAME]
     assert int(snapshot["labels"]["expires_at_epoch"]) == int(CREATED.timestamp()) + 7 * 86400
     assert len(fake.deleted) == 3 and fake.deleted[1:] == [fake.deleted[0] + "-data", "stg-seed-builder-boot"]
+
+
+@pytest.mark.parametrize("image", [
+    "", "postgres:16", "postgres:16@sha256:" + "0" * 64,
+    STAGING_IMAGE.replace(":16@", ":17@"), STAGING_IMAGE.replace("postgres", "other"),
+    "postgres:16-alpine@sha256:6b202572e5a92a4938fa080be515ad270515fc2d4a5850fa4ca10b0bd3efad89",
+])
+def test_image_drift_rejected_before_cloud(monkeypatch, image):
+    monkeypatch.setenv("STAGING_POSTGRES_IMAGE", STAGING_IMAGE)
+    with pytest.raises(SystemExit) as error:
+        builder.arguments([*LIVE, "--postgres-image", image])
+    assert error.value.code == 2
+
+    monkeypatch.setenv("STAGING_POSTGRES_IMAGE", image)
+    with pytest.raises(builder.Error, match="conflicting deployment identity"):
+        builder.dev_schema()
+    assert builder.main(LIVE) == 1
+    assert builder.main([*LIVE, "--postgres-image", STAGING_IMAGE]) == 1
 
 
 @pytest.mark.parametrize("step", ["boot", "data", "vm", "ssh", "format", "secret", "initdb", "schema",
