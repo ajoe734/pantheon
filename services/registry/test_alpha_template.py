@@ -290,6 +290,80 @@ def test_http_store_list_and_generic_route_rejection():
     reset_store()
 
 
+def test_http_list_reads_only_templates_and_preserves_visibility_and_filters(monkeypatch, library):
+    import time
+    from unittest.mock import Mock
+
+    from fastapi.encoders import jsonable_encoder
+    from fastapi.testclient import TestClient
+    from services.registry import service
+    from services.registry.models import BUILTIN_TENANT, RegistryEntryCreate
+    from services.registry.storage import RegistryStore
+    from services.runtime_auth_inbound import encode_jwt_hs256
+
+    store = RegistryStore()
+    registry = RegistryService(store)
+    monkeypatch.setattr(service, "get_registry_service", lambda: registry)
+    monkeypatch.setenv("PANTHEON_REGISTRY_AUTH_MODE", "strict")
+    monkeypatch.setenv("PANTHEON_REGISTRY_JWT_SECRET", "template-list-test")
+    monkeypatch.setenv("PANTHEON_REGISTRY_JWT_ISSUER", "template-test")
+    monkeypatch.setenv("PANTHEON_REGISTRY_JWT_AUDIENCE", "registry-svc")
+    token = encode_jwt_hs256({
+        "sub": "research", "roles": ["registry-reader"], "tenant": "tenant-a",
+        "iss": "template-test", "aud": "registry-svc", "exp": time.time() + 600,
+    }, secret="template-list-test")
+
+    def seed(template, tenant):
+        rid, payload = at.build_alpha_template_registry_payload(template)
+        return registry._to_view(store.create(payload, rid, actor={"tenant": tenant}))
+
+    cross = seed(library["alpha101:#2"], BUILTIN_TENANT)
+    store.create(RegistryEntryCreate(ArtifactType.STRATEGY_SPEC, "spec", "1.0.0"), "spec")
+    base = library["qlib_alpha158:KMID"]
+
+    def seed_custom(owner):
+        custom = dict(
+            base, template_id=f"custom:{owner}", origin={"library": "custom", "ref": str(owner)},
+            status="evaluated", evaluation_ref="rrun-test",
+        )
+        return seed(custom, owner)
+
+    seed_custom("tenant-b")
+    seed_custom(None)  # An unowned legacy row is invisible to tenant-a.
+    own = seed_custom("tenant-a")
+    builtin = seed(base, BUILTIN_TENANT)
+
+    def forbidden(*args, **kwargs):
+        pytest.fail("alpha-template listing must never read the entire registry")
+
+    monkeypatch.setattr(registry, "list_all_entries", forbidden)
+    monkeypatch.setattr(store, "list_all_entries", forbidden)
+    typed = Mock(wraps=store.list_by_artifact_type)
+    monkeypatch.setattr(store, "list_by_artifact_type", typed)
+    to_view = Mock(wraps=registry._to_view)
+    monkeypatch.setattr(registry, "_to_view", to_view)
+    # Use the seeded store without starting the full library bootstrap.
+    client = TestClient(service.app)
+    path = "/api/registry/alpha-templates"
+    assert client.get(path).status_code == 401
+    typed.assert_not_called()
+    for params, expected in [
+        ({}, [cross, own, builtin]),
+        ({"family": "kbar"}, [own, builtin]),
+        ({"scope": "cross_sectional"}, [cross]),
+        ({"status": "evaluated"}, [own]),
+        ({"library": "custom"}, [own]),
+        ({"family": "kbar", "scope": "time_series", "status": "draft", "library": "custom"}, []),
+    ]:
+        response = client.get(path, params=params, headers={"Authorization": f"Bearer {token}"})
+        assert response.status_code == 200, response.text
+        assert response.json() == jsonable_encoder(expected)
+        typed.assert_called_once_with(ArtifactType.ALPHA_TEMPLATE)
+        assert [call.args[0].artifact_type for call in to_view.call_args_list] == [ArtifactType.ALPHA_TEMPLATE] * 5
+        typed.reset_mock()
+        to_view.reset_mock()
+
+
 def test_point_in_time_decision_time_filtering_and_record_evaluation(library):
     from services.registry.storage import get_store, reset_store
 

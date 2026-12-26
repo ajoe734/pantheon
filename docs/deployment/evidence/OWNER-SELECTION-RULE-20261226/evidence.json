@@ -1,0 +1,55 @@
+{
+  "task_id": "OWNER-SELECTION-RULE-20261226",
+  "owner": "Antigravity",
+  "reviewer": "Codex",
+  "branch": "task/OWNER-SELECTION-RULE-20261226",
+  "base_ref": "origin/dev",
+  "base_sha": "93227ad2b57a1ab9e32d46c002065675db9101b3",
+  "scope": "Documentation only (AGENTS.md and task evidence manifest). No config, supervisor code, branch protection, CI workflow, or host temporary-rules.json changes. No recurring job, emitter, or persistent writer added.",
+  "manifest_sync_required": false,
+  "original_pr": {
+    "number": 9378,
+    "url": "https://github.com/ajoe734/pantheon/pull/9378",
+    "state_at_handoff": "OPEN (preserved untouched: no overwrite, force-push, close, or comment)",
+    "head_branch": "claude/owner-selection-rule-20261226",
+    "head_sha": "c55b472f2d7fee2eb3db939d9da6b8bceda6b5ea",
+    "author_trailer": "Claude",
+    "co_author_trailer": "Claude Opus 5.6 <noreply@anthropic.com>",
+    "reviewer_trailer": "Codex",
+    "subject": "docs(OWNER-SELECTION-RULE-20261226): 選負責人的固定規則寫進 AGENTS.md",
+    "failed_ci_run": {
+      "workflow": "Branch CI Gate",
+      "run_id": 51963783534,
+      "url": "https://github.com/ajoe734/pantheon/actions/runs/51963783534",
+      "commit_trailers_job_id": 160662793915,
+      "commit_trailers_failure": "subject must start with TASK-ID: '<TASK-ID>: <summary>'; got 'docs(OWNER-SELECTION-RULE-20261226): 選負責人的固定規則寫進 AGENTS.md'",
+      "downstream_effect": "Smoke acceptance was skipped; Service suites job 160672610770 failed because docs_only=false (AGENTS.md is referenced by .orchestrator/review_independence.py and other tracked files) and required legs were skipped."
+    }
+  },
+  "supersession_basis": [
+    "Appending a follow-up commit to claude/owner-selection-rule-20261226 cannot fix c55b472f2d7fee2eb3db939d9da6b8bceda6b5ea within origin/dev..HEAD for check_commit_trailers.py.",
+    "Overwriting, force-pushing, or closing the original author's branch or PR #9378 is prohibited; both remain untouched.",
+    "Canonical Pantheon review admission (task_finalize.sh and ai_status.py) requires branch task/OWNER-SELECTION-RULE-20261226 with LLM-Agent matching the assigned owner (Antigravity) and an independent reviewer (Codex).",
+    "Permanent-principles cleanup removes the named-account family enumeration sentence from bullet 4 of the newly added section in AGENTS.md while preserving existing ### Review Independence and ## Other project hosts unchanged."
+  ],
+  "verification": {
+    "agents_md": {
+      "file": "AGENTS.md",
+      "base_blob": "a8cdd13e73c618a8814dcae4995d816784f540b5",
+      "candidate_blob": "2781cf6f22b08a287f8e7e54d18cd85673044635",
+      "anchor_commit": "4aa73670c5b564ae1e79fb1edf860ee606ab6976",
+      "added_lines": 10,
+      "deleted_lines": 0,
+      "pre_existing_bytes_preserved": "Verified byte-for-byte prefix match against origin/dev:AGENTS.md (all lines 1-361, including ### Review Independence and ## Other project hosts, are untouched).",
+      "named_account_check": "Regex scan for Claude/Claude2/Codex/Codex2/Antigravity/Antigravity2/Gemini/Gemini2/Copilot/Piastra in added lines returned [].",
+      "diff_from_pr_9378": "Removed 'Claude and Claude2 are one family, Codex and Codex2 are one family, Antigravity and Antigravity2 are one family.' from bullet 4 of '## Choosing owners and reviewers'. No temporary preferences, account names, quota status, priority orders, or expiry data are recorded in the added section."
+    },
+    "check_commit_trailers": {
+      "original_commit_reproduction": "python3 scripts/git/check_commit_trailers.py --rev c55b472f2d7fee2eb3db939d9da6b8bceda6b5ea --delivery-class auto --task-id OWNER-SELECTION-RULE-20261226 exited 1 (delivery_class=tooling; subject must start with TASK-ID: '<TASK-ID>: <summary>').",
+      "anchor_commit_check": "python3 scripts/git/check_commit_trailers.py --range origin/dev..HEAD --skip-merge --delivery-class auto --task-id OWNER-SELECTION-RULE-20261226 exited 0 for 4aa73670c5b564ae1e79fb1edf860ee606ab6976 (delivery_class=tooling)."
+    },
+    "generated_files_guard": "git diff --name-status origin/dev..HEAD | python3 scripts/check_staged_generated_files.py --diff-name-status exited 0.",
+    "diff_check": "git diff --check origin/dev HEAD exited 0."
+  },
+  "delivery_requirement": "Same-head GitHub Actions Branch CI Gate (Commit trailers, Runtime mirror guard, Smoke acceptance, Service suites) and independent canonical review by Codex (Pantheon canonical review gate) must pass on the exact delivered PR head before supervisor integration to dev. Original PR #9378 remains open and untouched for audit trail and should not be merged alongside this superseding PR."
+}

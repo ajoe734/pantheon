@@ -1,0 +1,247 @@
+{
+  "task_id": "MARKET-DATA-HISTORY-REPLAY-CHECK-20261226",
+  "code_commit": "cee574ae0d2153f30ba738bb80e0d6e8f36ee39c",
+  "new_persistent_writer": false,
+  "new_hosted_writes": false,
+  "manifest_sync_required": false,
+  "scope": "source delivery only; the sample replay runs on a locally generated fixture written by the production writers (DailyBarsStore, LatestMarketSnapshotStore dual). No hosted data was read and this is not hosted acceptance.",
+  "tests": {
+    "command": "python -m pytest -q acceptance/test_market_data_history_replay.py",
+    "exit_code": 0,
+    "output": [
+      ".............................                                            [100%]",
+      "29 passed in 9.30s"
+    ]
+  },
+  "sample_replay": {
+    "command": "python -m acceptance.market_data_history_replay --market-data-root <fixture>/store --journal <fixture>/snapshot.jsonl",
+    "clean": {
+      "exit_code": 0,
+      "source_unchanged": true,
+      "report": {
+        "schema_version": "market_data_history_replay.v1",
+        "daily_bars": {
+          "status": "passed",
+          "listing_state_used": false,
+          "listing_status": null,
+          "listing_basis_date": null,
+          "normalized_files": 3,
+          "normalized_rows": 6,
+          "normalized_rows_without_trade_date": 0,
+          "normalized_rows_without_symbol": 0,
+          "compared_days": 3,
+          "first_date": "2026-11-10",
+          "last_date": "2026-11-12",
+          "unverifiable_days_without_run_files": 0,
+          "unverifiable_days_sample": [],
+          "expected_rows": 6,
+          "stored_rows": 6,
+          "duplicate_normalized_rows": 0,
+          "resolved_volume_conflicts": 0,
+          "v1_days": 0,
+          "rejected_normalized_rows": {},
+          "findings": {},
+          "samples": {},
+          "days_with_findings": {}
+        },
+        "snapshot_current": {
+          "status": "passed",
+          "journal_daily_symbols": 2,
+          "sqlite_daily_symbols": 2,
+          "compared_closes": 120,
+          "close_window": 60,
+          "findings": {},
+          "samples": {},
+          "bytes": {
+            "record_bytes": 700,
+            "live_bytes": 1400,
+            "file_to_live_ratio": null,
+            "wal_bytes": 0,
+            "journal_bytes": 29882,
+            "database_bytes": 5120
+          },
+          "over_limit": {},
+          "over_budget_warning": {}
+        },
+        "status": "passed"
+      }
+    },
+    "damaged": {
+      "damage": "one normalized row never stored; one SQLite snapshot record deleted",
+      "exit_code": 1,
+      "source_unchanged": true,
+      "report": {
+        "schema_version": "market_data_history_replay.v1",
+        "daily_bars": {
+          "status": "failed",
+          "listing_state_used": false,
+          "listing_status": null,
+          "listing_basis_date": null,
+          "normalized_files": 4,
+          "normalized_rows": 7,
+          "normalized_rows_without_trade_date": 0,
+          "normalized_rows_without_symbol": 0,
+          "compared_days": 3,
+          "first_date": "2026-11-10",
+          "last_date": "2026-11-12",
+          "unverifiable_days_without_run_files": 0,
+          "unverifiable_days_sample": [],
+          "expected_rows": 7,
+          "stored_rows": 6,
+          "duplicate_normalized_rows": 0,
+          "resolved_volume_conflicts": 0,
+          "v1_days": 0,
+          "rejected_normalized_rows": {},
+          "findings": {
+            "missing_in_daily_bars": 1
+          },
+          "samples": {
+            "missing_in_daily_bars": [
+              "2026-11-10 TW:2454.TWSE"
+            ]
+          },
+          "days_with_findings": {
+            "2026-11-10": {
+              "missing_in_daily_bars": 1
+            }
+          }
+        },
+        "snapshot_current": {
+          "status": "failed",
+          "journal_daily_symbols": 2,
+          "sqlite_daily_symbols": 1,
+          "compared_closes": 60,
+          "close_window": 60,
+          "findings": {
+            "missing_in_sqlite": 1
+          },
+          "samples": {
+            "missing_in_sqlite": [
+              "2317.TWSE"
+            ]
+          },
+          "bytes": {
+            "record_bytes": 700,
+            "live_bytes": 700,
+            "file_to_live_ratio": null,
+            "wal_bytes": 0,
+            "journal_bytes": 29882,
+            "database_bytes": 5120
+          },
+          "over_limit": {},
+          "over_budget_warning": {}
+        },
+        "status": "failed"
+      }
+    },
+    "wrong_date_partition": {
+      "damage": "the 2026-11-10 manifest keeps its date and names the 2026-11-11 files (same prices)",
+      "exit_code": 1,
+      "source_unchanged": true,
+      "report": {
+        "schema_version": "market_data_history_replay.v1",
+        "daily_bars": {
+          "status": "failed",
+          "listing_state_used": false,
+          "listing_status": null,
+          "listing_basis_date": null,
+          "normalized_files": 3,
+          "normalized_rows": 6,
+          "normalized_rows_without_trade_date": 0,
+          "normalized_rows_without_symbol": 0,
+          "compared_days": 3,
+          "first_date": "2026-11-10",
+          "last_date": "2026-11-12",
+          "unverifiable_days_without_run_files": 0,
+          "unverifiable_days_sample": [],
+          "expected_rows": 6,
+          "stored_rows": 6,
+          "duplicate_normalized_rows": 0,
+          "resolved_volume_conflicts": 0,
+          "v1_days": 0,
+          "rejected_normalized_rows": {},
+          "findings": {
+            "duplicate_daily_bars_keys": 2,
+            "extra_in_daily_bars": 2,
+            "missing_in_daily_bars": 2,
+            "partition_date_mismatch": 2
+          },
+          "samples": {
+            "duplicate_daily_bars_keys": [
+              "2026-11-11 TW:2317.TWSE (read in date=2026-11-11)",
+              "2026-11-11 TW:2330.TWSE (read in date=2026-11-11)"
+            ],
+            "extra_in_daily_bars": [
+              "2026-11-11 TW:2317.TWSE (read in date=2026-11-10)",
+              "2026-11-11 TW:2330.TWSE (read in date=2026-11-10)"
+            ],
+            "missing_in_daily_bars": [
+              "2026-11-10 TW:2317.TWSE",
+              "2026-11-10 TW:2330.TWSE"
+            ],
+            "partition_date_mismatch": [
+              "2026-11-10 market=TW/date=2026-11-11/part-g1-0.parquet: file outside date=2026-11-10",
+              "2026-11-10 market=TW/date=2026-11-11/part-g1-0.parquet: 2 rows of another date or market"
+            ]
+          },
+          "days_with_findings": {
+            "2026-11-10": {
+              "extra_in_daily_bars": 2,
+              "missing_in_daily_bars": 2,
+              "partition_date_mismatch": 2
+            },
+            "2026-11-11": {
+              "duplicate_daily_bars_keys": 2
+            }
+          }
+        },
+        "status": "failed"
+      }
+    },
+    "large_database_few_live_bytes": {
+      "damage": "9 MiB table written to the SQLite database and dropped (large file, 1400 live bytes)",
+      "exit_code": 1,
+      "source_unchanged": true,
+      "report": {
+        "schema_version": "market_data_history_replay.v1",
+        "snapshot_current": {
+          "status": "failed",
+          "journal_daily_symbols": 2,
+          "sqlite_daily_symbols": 2,
+          "compared_closes": 120,
+          "close_window": 60,
+          "findings": {},
+          "samples": {},
+          "bytes": {
+            "record_bytes": 700,
+            "live_bytes": 1400,
+            "file_to_live_ratio": 6864.457142857143,
+            "wal_bytes": 0,
+            "journal_bytes": 29882,
+            "database_bytes": 9610240
+          },
+          "over_limit": {
+            "file_to_live_ratio": {
+              "measured": 6864.457142857143,
+              "limit": 1.3
+            }
+          },
+          "over_budget_warning": {
+            "file_to_live_ratio": {
+              "measured": 6864.457142857143,
+              "budget": 1.1
+            }
+          }
+        },
+        "status": "failed"
+      }
+    }
+  },
+  "limits": [
+    "A stored day whose run files were cleaned up cannot be compared; it is counted as unverifiable.",
+    "Without --listing-state every normalized symbol is expected, so purged expired warrants show as missing.",
+    "A live source that changes during all 3 reads is reported as inconclusive; replay a copy or retry when idle.",
+    "SQLite and its WAL are copied to a temporary directory (removed afterwards); size the temp space for them.",
+    "--listing-state needs --today; a list that is not fresh on that date removes no expected row, and the daily bars check is then inconclusive (failed only for findings a listing cannot explain)."
+  ]
+}
