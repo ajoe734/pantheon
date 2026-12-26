@@ -1,0 +1,89 @@
+{
+  "task_id": "NATIVE-ROLLOUT-STARVED-AND-VN-BRANCH-20261226",
+  "owner": "Antigravity",
+  "reviewer": "Codex",
+  "delivery_state": "in_review_candidate",
+  "base_sha": "ae3af9c76ce9b1299476693ed0346c5335370f0d",
+  "host_install_performed": false,
+  "systemd_modified": false,
+  "dispatcher_restarted": false,
+  "baseline_import": {
+    "source_release": "~/.local/share/pantheon-native-rollout/releases/cbbacd03a2e3aac9",
+    "commit_sha": "670ee7062e7a280c48527aa9fa2fe5a8b72dd676",
+    "byte_for_byte_verified": true,
+    "credential_scan": "clean (only substring 'sk-' inside 'ai-task-archive/tasks' matched regex)",
+    "files_sha256": {
+      "scripts/native_rollout/rollout.py": "d46d66c01d4f0f5cda2daf9d8d91980cc5a073595abfb2703e86cbf471a1d048",
+      "scripts/native_rollout/test_rollout.py": "9f01a096722422f78759f710c093ea83f0eca6e56f05c95deafa929c60489d84",
+      "scripts/native_rollout/pantheon-native-rollout.service": "f76a3c6f755383c7799cb019bc85d9323104da11db87ae755bdd9563d64c55c5",
+      "scripts/native_rollout/pantheon-native-rollout.timer": "7288ca5bea584d887593fc05d1e2ebcb59b7a1abc45ce7f2f705582b1fb8585a",
+      "scripts/native_rollout/pantheon-native-activate@.service": "3108a92eccd5d1ffcae86a45e3743b508c8bd3f4ce32f7c839bd660b90d78d2f"
+    }
+  },
+  "changes_summary": {
+    "fix_commit_sha": "97e2aaed4bbbd710aa92eb2d72a0bbc2f830813d",
+    "bounded_worker_wait": {
+      "limit_seconds": 900,
+      "rationale": "5 x 180s timer ticks lets short reviews/tasks complete organically while capping starvation at ~15-18m instead of hours (2026-12-26 #9366/#9370).",
+      "state_file": "~/.local/state/pantheon-native-rollout/wait.json",
+      "keyed_by": "incumbent SHA (from); advancing target preserves started_at; stale/future waits reset; dry-run never writes; idle/no-candidate-schedule/verified-promote unlink wait.json.",
+      "drain_owner": "active / scripts/sync-dev-root.sh -> scripts/promote_supervisor_runtime.py::qualify_and_drain_incumbent_writers",
+      "custom_termination_calls": 0
+    },
+    "multi_fix_batching": "candidates() collects maximal contiguous eligible dispatch merges and stops before any mixed/native/other-control commit (fails closed if first commit is ineligible). verify_commits() checks every commit before and after integration_clone() and verifies live hashes for the union of changed ENTRYPOINTS.",
+    "vn_branch_matching": "task_branch_matches() mirrors .orchestrator/common.py::task_branch_matches (exact base or -v[0-9]+). resolve_archived_task_id() resolves exact archive then base archive for -vN. archived(), checks(), and canonical_review_gate_ci.py enforce exact equality to the single bound branch across all bindings.",
+    "preserved_guards": [
+      "operator pause files (both rollout and supervisor)",
+      "promotion.phase == 'ready'",
+      "watchdog.safe_mode_until not in future",
+      "host_storage.low is False",
+      "hold.json manual inspection requirement",
+      "independent reviewer != owner, approve decision, MERGE method, no delivery:tooling label, required CI checks, canonical_review_gate_ci.py proof"
+    ]
+  },
+  "reproduction_and_regression": {
+    "baseline_starvation_repro": "On Commit #1 (670ee7062e7a280c48527aa9fa2fe5a8b72dd676), guards(busy) raised Hold('waiting for native workers to finish') with signature ('runtime',) and no wait limit or timeout path.",
+    "baseline_vn_repro": "On Commit #1 (670ee7062e7a280c48527aa9fa2fe5a8b72dd676), archived() on task/DISPATCH-T-v2 raised Hold('review identity drift').",
+    "fixed_behavior": "After 900s elapsed in wait.json for the same incumbent SHA, guards()/ready() return mode='native_drain' and --schedule/--promote delegate drain to sync-dev-root.sh; task/<TASK>-v2 and -v10 pass archived(), checks(), and verify_change() while cross-binding drift, other task IDs, malformed suffixes, and unapproved heads remain rejected."
+  },
+  "manifest_sync_required": true,
+  "runtime_budget": {
+    "change": "Adds one mutable state file wait.json under ~/.local/state/pantheon-native-rollout/ (dev host only; zero product-host writers; docs/operations/storage-manifest.json omitted from initial task artifacts, pending serialized registration).",
+    "proposed_manifest_entry": {
+      "owner": "Development tooling / scripts/native_rollout/rollout.py",
+      "kind": "cache",
+      "pattern": "~/.local/state/pantheon-native-rollout/wait.json",
+      "cadence": "At most once per 180s timer tick while busy workers wait for an eligible candidate under --schedule (never written on dry-run).",
+      "count_at_hosted_scale": "Development host only: 1 file (~240 bytes typical, < 1 KiB max). Zero product-host files.",
+      "growth_per_day": "0 bytes/day retained (atomic temp-replace overwrite of fixed 5-key object).",
+      "cap": "1 file, fixed 5-key JSON payload (at, from, first_candidate, target, limit_seconds).",
+      "cleanup": "Unlinked when workers become idle, when --schedule finds no eligible candidate, or after verified promotion.",
+      "bound_proof": {
+        "file": "scripts/native_rollout/rollout.py",
+        "contains": "WORKER_WAIT_LIMIT_SECONDS = 900"
+      }
+    }
+  },
+  "validation": {
+    "standalone_unittest": {
+      "command": "/usr/bin/python3 -B -m unittest discover -s scripts/native_rollout -p 'test_*.py' -v",
+      "exit_code": 0,
+      "summary": "Ran 22 tests in 0.954s - OK"
+    },
+    "pytest_sweep": {
+      "command": "$PANTHEON_PY -m pytest -q -p no:cacheprovider -rfE --tb=short scripts/native_rollout/test_rollout.py",
+      "exit_code": 0,
+      "summary": "22 passed, 64 subtests passed in 2.28s"
+    },
+    "tested_blobs": {
+      "scripts/native_rollout/rollout.py": "4f0c68373b75b0175287754642d61fb1ec3942a1",
+      "scripts/native_rollout/test_rollout.py": "b64d7c7053bda48c394d36af3bf8768ef3d25020",
+      "docs/operations/native-rollout.md": "3e9eb61e79b028bfc230c5697a3baf1161723f0e"
+    }
+  },
+  "residual_findings": [
+    "Pending serialized registration of ~/.local/state/pantheon-native-rollout/wait.json in docs/operations/storage-manifest.json (manifest_sync_required=true).",
+    "Observed ~/.local/state/pantheon-native-rollout/status.json at 2026-12-26T15:37:14Z reported held: 'native health or projection not current' (pre-existing live runtime state; not modified by this task).",
+    "Host installation of the merged release into ~/.local/share/pantheon-native-rollout/releases/<rev>/ and atomic current symlink switch remain coordinator post-merge work per docs/operations/native-rollout.md."
+  ]
+}
