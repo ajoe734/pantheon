@@ -13313,7 +13313,7 @@ class DeliveryMetadataValidationTests(unittest.TestCase):
             ):
                 return ai_status.collect_done_delivery_metadata(task, actor)
 
-    def _reviewer_roundtrip(self):
+    def _reviewer_roundtrip(self) -> tuple[dict[str, Any], list[dict[str, Any]]]:
         task = {
             "id": "REG-002", "owner": "Claude2", "reviewer": "Codex",
             "status": "in_progress", "generation": 1,
@@ -13334,12 +13334,17 @@ class DeliveryMetadataValidationTests(unittest.TestCase):
         self.assertEqual(len(events), 3)
         return state, events
 
-    def _check_roundtrip_delivery(self, state, events, *, failure=None, owner="Claude2",
-                                  commit_date="2026-11-18T05:00:00Z", hops=3):
+    def _check_roundtrip_delivery(
+        self, state: dict[str, Any], events: list[dict[str, Any]], *,
+        failure: str | None = None, owner: str = "Claude2",
+        commit_date: str = "2026-11-18T05:00:00Z", hops: int = 3,
+        reviewer_hops: int | None = None,
+    ) -> None:
+        """Replay identical audit bytes through both commands, then split archive/tail."""
         with tempfile.TemporaryDirectory() as tmpdir:
             repo, base, head = self._owner_trailer_repo(tmpdir, [
                 f"REG-002: change\n\nTask-ID: REG-002\nLLM-Agent: {owner}\nReviewer: Codex"
-            ], commit_date=commit_date)
+            ], commit_date=commit_date, author=owner)
             binding = {
                 "kind": "pull_request", "pr": 37, "base": "dev", "base_sha": base,
                 "head_sha": head, "head_branch": "task/REG-002", "required_merge_method": "MERGE",
@@ -13358,7 +13363,7 @@ class DeliveryMetadataValidationTests(unittest.TestCase):
                 mock.patch.dict(os.environ, {"TASK_REQUIRE_MERGED_PR": "false"}),
                 mock.patch.object(ai_status, "append_log"),
             ):
-                for rotated in (False, True):
+                for rotated in ((False, True) if events else (False,)):
                     if rotated:
                         with (
                             mock.patch.object(ai_status, "LOG_ROTATE_MAX_BYTES", 1),
@@ -13388,13 +13393,102 @@ class DeliveryMetadataValidationTests(unittest.TestCase):
                             archived = board[ai_status.STATUS_ARCHIVE_OUTBOX_KEY]["snapshots"][0]["task"]
                             self.assertEqual(archived["status"], "done")
                             self.assertEqual(archived["delivery"]["commit"], head)
+                            if not hops:
+                                self.assertNotIn("commit_owner_reassignment", archived["delivery"])
+                                self.assertNotIn("commit_reviewer_reassignment", archived["delivery"])
+                                continue
                             proof = archived["delivery"]["commit_owner_reassignment"]
                             self.assertEqual(proof["hops"], hops)
-                            self.assertEqual(proof.get("reviewer_hops", 0), hops)
+                            if reviewer_hops == 0:
+                                self.assertNotIn("reviewer_hops", proof)
+                            else:
+                                self.assertEqual(proof["reviewer_hops"], reviewer_hops or hops)
 
-    def test_reviewer_roundtrip_at_handoff_and_done(self):
+    def test_reviewer_roundtrip_at_handoff_and_done(self) -> None:
         state, events = self._reviewer_roundtrip()
         self._check_roundtrip_delivery(state, events)
+        self._check_roundtrip_delivery(state, [], owner="Antigravity", hops=0)
+        self._check_roundtrip_delivery(state, [], failure="requires an exact canonical audited")
+        # The same candidate reviewer is current at handoff. Only the last
+        # two hops can explain Claude's commit after the first assignment.
+        after_first = "2026-11-18T06:30:00Z"
+        self._check_roundtrip_delivery(state, events, owner="Claude", commit_date=after_first, hops=2)
+        self._check_roundtrip_delivery(
+            state, events, commit_date=after_first, failure="latest audited owner reassignment",
+        )
+
+    def test_reviewer_roundtrip_rejects_incomplete_or_ambiguous_audit(self) -> None:
+        state, (first, middle, last) = self._reviewer_roundtrip()
+        owner_failure = "latest audited owner reassignment"
+        reviewer_failure = "reviewer continuity"
+
+        def replace_hop(event, **changes):
+            fields = {key: event[key] for key in (
+                "old_owner", "new_owner", "old_reviewer", "new_reviewer", "old_generation",
+            )}
+            fields.update(timestamp=event["ts"], new_generation=event["generation"])
+            return audited_reassignment_event(**{**fields, **changes})
+
+        cases = [
+            ("missing", [first, last], owner_failure),
+            ("tampered", [first, dict(middle, message="altered"), last], owner_failure),
+            ("forged", [first, dict(middle, agent="Codex"), last], owner_failure),
+            ("tie", [first, replace_hop(middle, timestamp=first["ts"]), last], "ordering is ambiguous"),
+            ("gap", [first, replace_hop(middle, old_reviewer="Codex"), last], reviewer_failure),
+            ("wrong end", [first, middle, replace_hop(last, new_reviewer="Claude2")], reviewer_failure),
+            ("wrong owner", [first, middle, replace_hop(last, new_owner="Claude2")], owner_failure),
+        ]
+        for case, events, failure in cases:
+            with self.subTest(case=case):
+                self._check_roundtrip_delivery(state, events, failure=failure)
+
+    def test_reviewer_roundtrip_cannot_skip_first_mismatched_change(self) -> None:
+        state, _ = self._reviewer_roundtrip()
+        # The owner changes first, leaving Codex in place. A disconnected
+        # reviewer event must not be discarded to find a later Codex cycle.
+        for case, failure in (
+            ("valid", None), ("disconnected", "reviewer continuity"),
+            ("tie", "ordering is ambiguous"), ("missing", "reviewer continuity"),
+            ("bad digest", "reviewer continuity"),
+        ):
+            with self.subTest(case=case):
+                hops = [
+                    ("06:00", "Claude2", "Claude", "Codex", "Codex"),
+                    ("06:00" if case == "tie" else "06:30", "Claude", "Claude", "Codex", "Antigravity"),
+                    ("07:00", "Claude", "Antigravity2", "Antigravity", "Claude"),
+                    ("08:00", "Antigravity2", "Antigravity", "Claude", "Codex"),
+                ]
+                if case == "disconnected":
+                    hops.insert(1, ("06:15", "Claude", "Claude", "Claude2", "Codex"))
+                events = [
+                    audited_reassignment_event(
+                        old_owner=old, new_owner=new, old_reviewer=before, new_reviewer=after,
+                        timestamp=f"2026-11-18T{time}:00Z", old_generation=i, new_generation=i + 1,
+                    )
+                    for i, (time, old, new, before, after) in enumerate(hops, 1)
+                ]
+                state["tasks"][0]["generation"] = len(events) + 1
+                if case == "missing":
+                    del events[1]
+                if case == "bad digest":
+                    events[1]["event_id"] = "supervisor-task-reassigned-" + "0" * 64
+                self._check_roundtrip_delivery(state, events, failure=failure)
+
+    def test_reviewer_roundtrip_without_reviewer_changes_requires_matching_role(self) -> None:
+        state, events = self._reviewer_roundtrip()
+        for reviewer in ("Codex", "Codex2"):
+            with self.subTest(reviewer=reviewer):
+                unchanged = [
+                    audited_reassignment_event(
+                        old_owner=e["old_owner"], new_owner=e["new_owner"],
+                        old_reviewer=reviewer, new_reviewer=reviewer, timestamp=e["ts"],
+                        old_generation=e["old_generation"], new_generation=e["generation"],
+                    ) for e in events
+                ]
+                self._check_roundtrip_delivery(
+                    state, unchanged, reviewer_hops=0,
+                    failure=None if reviewer == "Codex" else "reviewer continuity",
+                )
 
     def test_collect_done_accepts_combined_owner_and_reviewer_swap(self) -> None:
         """The case that used to force a Human/Ops `reconcile_merged_done`.
@@ -13627,6 +13721,7 @@ class DeliveryMetadataValidationTests(unittest.TestCase):
         tmpdir: str,
         messages: list[str],
         commit_date: str = "2026-11-18T05:00:00Z",
+        *, author: str = "Claude2",
     ) -> tuple[Path, str, str]:
         repo = Path(tmpdir) / "repo"
         repo.mkdir()
@@ -13635,7 +13730,7 @@ class DeliveryMetadataValidationTests(unittest.TestCase):
             return subprocess.run(["git", *a], cwd=repo, check=True, capture_output=True, text=True).stdout.strip()
 
         git("init", "-q")
-        ident = ("-c", "user.name=Claude2", "-c", "user.email=c2@t")
+        ident = ("-c", f"user.name={author}", "-c", "user.email=c2@t")
         env = {**os.environ, "GIT_COMMITTER_DATE": commit_date, "GIT_AUTHOR_DATE": commit_date}
 
         def commit(message: str) -> None:
