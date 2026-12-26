@@ -25,6 +25,8 @@ PAUSES = (STATE / "pause", HOME / ".local/state/development-supervisor/pause")
 REPO = "ajoe734/pantheon"
 REVIEW = "Pantheon canonical review gate"
 TIMER = "pantheon-native-rollout.timer"
+IDLE_WORKER_STATUSES = {"completed", "failed", "superseded"}
+WORKER_WAIT_LIMIT_SECONDS = 900
 ENTRYPOINTS = {
     ".orchestrator/supervisor.py", ".orchestrator/dispatch_policy.py",
     ".orchestrator/watch_events.py", ".orchestrator/rewrite/dispatch_admission.py",
@@ -94,23 +96,62 @@ def changed(sha):
     return set(git("diff", "--no-renames", "--name-only", "-z", sha + "^1", sha).strip("\0").split("\0"))
 
 
-def candidate(previous, tip):
-    """Scan in first-parent order. Never carry unrelated control-plane changes forward."""
+def task_branch_matches(candidate, canonical_branch):
+    """Match one task's branch and its numbered replacement branches (.orchestrator/common.py rule)."""
+    return (
+        isinstance(candidate, str)
+        and isinstance(canonical_branch, str)
+        and bool(canonical_branch)
+        and re.fullmatch(re.escape(canonical_branch) + r"(?:-v[0-9]+)?", candidate) is not None
+    )
+
+
+def resolve_archived_task_id(branch_suffix, archive_dir=None):
+    """Resolve a PR branch suffix (task/<suffix>) to its archived task ID."""
+    archive_dir = archive_dir or (ROOT / "ai-task-archive/tasks")
+    exact_path = archive_dir / (branch_suffix + ".json")
+    if exact_path.is_file() and exact_path.resolve() == exact_path:
+        return branch_suffix
+    match = re.fullmatch(r"(.+)-v[0-9]+", branch_suffix)
+    if match:
+        base_path = archive_dir / (match.group(1) + ".json")
+        if base_path.is_file() and base_path.resolve() == base_path:
+            return match.group(1)
+    return branch_suffix
+
+
+def candidates(previous, tip):
+    """Scan in first-parent order and collect a maximal contiguous eligible dispatch batch."""
     if previous == tip:
-        return None
+        return []
     lineage = git("rev-list", "--first-parent", "--reverse", previous + ".." + tip).splitlines()
     require(lineage and git("rev-parse", lineage[0] + "^1") == previous, "nonlinear dev history")
+    eligible = []
     for sha in lineage:
         paths = changed(sha)
         kinds = set(map(path_type, paths))
         if "dispatch" in kinds:
-            require(kinds <= {"dispatch", "native", "support"}, "mixed scope " + sha)
-            return sha
-        require(not kinds.intersection({"native", "other-control"}), "separate control change " + sha)
-    return None
+            if kinds <= {"dispatch", "native", "support"}:
+                eligible.append(sha)
+            elif eligible:
+                break
+            else:
+                raise Hold("mixed scope " + sha)
+        elif kinds.intersection({"native", "other-control"}):
+            if eligible:
+                break
+            else:
+                raise Hold("separate control change " + sha)
+    return eligible
 
 
-def archived(task_id, sha, pr, head, archive, board):
+def candidate(previous, tip):
+    """Return the latest commit in the next eligible first-parent dispatch batch."""
+    selected = candidates(previous, tip)
+    return selected[-1] if selected else None
+
+
+def archived(task_id, sha, pr, head, archive, board, head_branch=None):
     task = archive["task"]
     generation = task["generation"]
     fact = board["terminal_facts"].get(task_id, {})
@@ -130,8 +171,11 @@ def archived(task_id, sha, pr, head, archive, board):
             and receipt["target_branch"] == "dev" and receipt["merge_commit_sha"] == sha
             and receipt["head_sha"] == head and receipt["pr"] == pr, "no matching canonical integration")
     delivery, bridge = task["delivery_binding"], task["github_review_bridge"]
+    canonical = "task/" + task_id
+    expected_branch = head_branch if head_branch is not None else delivery.get("head_branch")
+    require(task_branch_matches(expected_branch, canonical), "review identity drift")
     for binding in (task["review_binding"], delivery, bridge):
-        require(binding["head_sha"] == head and binding["head_branch"] == "task/" + task_id
+        require(binding["head_sha"] == head and binding["head_branch"] == expected_branch
                 and binding["base"] == "dev" and binding["pr"] == pr, "review identity drift")
     require(bridge["decision"] == "approve" and bridge["actor"] == task["reviewer"]
             and task["owner"].casefold() != task["reviewer"].casefold()
@@ -142,9 +186,15 @@ def archived(task_id, sha, pr, head, archive, board):
     return task
 
 
-def checks(pr, task_id, sha, head, snapshot, protection):
+def checks(pr, task_id, sha, head, snapshot, protection, head_branch=None):
+    canonical = "task/" + task_id
+    ref_name = snapshot.get("headRefName")
+    if head_branch is not None:
+        branch_ok = task_branch_matches(head_branch, canonical) and ref_name == head_branch
+    else:
+        branch_ok = task_branch_matches(ref_name, canonical)
     require(snapshot["number"] == pr and snapshot["state"] == "MERGED" and snapshot.get("mergedAt")
-            and snapshot["baseRefName"] == "dev" and snapshot["headRefName"] == "task/" + task_id
+            and snapshot["baseRefName"] == "dev" and branch_ok
             and snapshot["headRefOid"] == head and snapshot["mergeCommit"]["oid"] == sha
             and not any(label["name"] == "delivery:tooling" for label in snapshot["labels"]),
             "GitHub merge does not bind this independent review")
@@ -167,12 +217,15 @@ def verify_change(sha, active):
     match = re.fullmatch(r"Merge pull request #(\d+) from ajoe734/task/([A-Za-z0-9][A-Za-z0-9_.-]*)",
                          git("show", "-s", "--format=%s", sha))
     require(match, "not a canonical task merge")
-    pr, task_id = int(match[1]), match[2]
+    pr, branch_suffix = int(match[1]), match[2]
+    merge_branch = "task/" + branch_suffix
+    task_id = resolve_archived_task_id(branch_suffix)
+    require(task_branch_matches(merge_branch, "task/" + task_id), "review identity drift")
     parents = git("show", "-s", "--format=%P", sha).split()
     require(len(parents) == 2, "not an exact MERGE commit")
     head = exact(parents[1])
     task = archived(task_id, sha, pr, head, read(ROOT / "ai-task-archive/tasks" / (task_id + ".json")),
-                    read(BOARD))
+                    read(BOARD), head_branch=merge_branch)
     paths = changed(sha)
     allowed = {p.removeprefix("pantheon:") for p in task["artifacts"]}
     require(paths & ENTRYPOINTS and paths <= allowed and
@@ -186,13 +239,18 @@ def verify_change(sha, active):
     snapshot = json.loads(invoke("gh", "pr", "view", str(pr), "--repo", REPO, "--json",
                                  "number,state,mergedAt,baseRefName,headRefName,headRefOid,mergeCommit,labels,statusCheckRollup"))
     protection = json.loads(invoke("gh", "api", "repos/" + REPO + "/branches/dev/protection/required_status_checks"))
-    count = checks(pr, task_id, sha, head, snapshot, protection)
+    count = checks(pr, task_id, sha, head, snapshot, protection, head_branch=merge_branch)
     proof = json.loads(invoke("/usr/bin/python3", "-B", str(active / "scripts/git/canonical_review_gate_ci.py"),
-                              "--dry-run", "--repo", REPO, "--head-ref", "task/" + task_id,
+                              "--dry-run", "--repo", REPO, "--head-ref", merge_branch,
                               "--head-sha", head, "--delivery-class", "product"))
     require(proof["state"] == "success" and proof["context"] == REVIEW, "review proof revoked")
-    return {"task": task_id, "pr": pr, "head": head, "merge": sha, "ci_success": count,
-            "reviewer": task["reviewer"], "evidence_blob": manifest["blob_sha"]}
+    return {"task": task_id, "head_branch": merge_branch, "pr": pr, "head": head, "merge": sha,
+            "ci_success": count, "reviewer": task["reviewer"], "evidence_blob": manifest["blob_sha"]}
+
+
+def verify_commits(commits, active):
+    require(bool(commits), "no eligible dispatcher change")
+    return [verify_change(commit, active) for commit in commits]
 
 
 def age(stamp):
@@ -203,14 +261,83 @@ def paused():
     return any(p.exists() or p.is_symlink() for p in PAUSES)
 
 
-def guards(runtime):
+def busy_workers(runtime):
+    return sorted(
+        run_id for run_id, worker in runtime["workers"].items()
+        if worker.get("status") not in IDLE_WORKER_STATUSES
+    )
+
+
+def clear_worker_wait():
+    path = STATE / "wait.json"
+    if path.exists() or path.is_symlink():
+        require(path.resolve() == path and path.is_file(), "missing or indirect " + path.name)
+        path.unlink()
+
+
+def wait_for_workers_or_drain(runtime, active_sha, candidate_sha, *, record=False):
+    busy = busy_workers(runtime)
+    if not busy:
+        if record:
+            clear_worker_wait()
+        return {"mode": "idle", "busy_workers": 0, "waited_seconds": 0}
+    wait_path = STATE / "wait.json"
+    prior = None
+    started_at = None
+    if wait_path.exists() or wait_path.is_symlink():
+        loaded = read(wait_path)
+        stamp = loaded.get("started_at")
+        if loaded.get("from") == active_sha and isinstance(stamp, str):
+            try:
+                if age(stamp) >= -30:
+                    prior = loaded
+                    started_at = stamp
+            except ValueError:
+                pass
+    if started_at is None:
+        started_at = now()
+        elapsed = 0.0
+        if record:
+            save("wait.json", {
+                "from": active_sha,
+                "first_candidate": candidate_sha,
+                "target": candidate_sha,
+                "started_at": started_at,
+                "limit_seconds": WORKER_WAIT_LIMIT_SECONDS,
+            })
+    else:
+        if record and prior.get("target") != candidate_sha:
+            save("wait.json", {
+                "from": active_sha,
+                "first_candidate": prior.get("first_candidate") or candidate_sha,
+                "target": candidate_sha,
+                "started_at": started_at,
+                "limit_seconds": WORKER_WAIT_LIMIT_SECONDS,
+            })
+        elapsed = max(0.0, age(started_at))
+    if elapsed < WORKER_WAIT_LIMIT_SECONDS:
+        raise Hold(
+            f"waiting for native workers to finish "
+            f"({int(elapsed)}s/{WORKER_WAIT_LIMIT_SECONDS}s, {len(busy)} active)"
+        )
+    return {
+        "mode": "native_drain",
+        "busy_workers": len(busy),
+        "waited_seconds": int(elapsed),
+        "wait_started_at": started_at,
+    }
+
+
+def guards(runtime, active_sha=None, candidate_sha=None, *, record_wait=False):
     require(not paused(), "operator pause")
     require(runtime["promotion"]["phase"] == "ready", "existing promotion")
     until = runtime["watchdog"].get("safe_mode_until")
     require(not until or age(until) > 0, "watchdog safe mode")
     require(runtime["host_storage"]["low"] is False, "storage pressure")
-    require(all(w.get("status") in {"completed", "failed", "superseded"}
-                for w in runtime["workers"].values()), "waiting for native workers to finish")
+    if active_sha is None:
+        require(not busy_workers(runtime), "waiting for native workers to finish")
+        return {"mode": "idle", "busy_workers": 0, "waited_seconds": 0}
+    return wait_for_workers_or_drain(runtime, active_sha, candidate_sha, record=record_wait)
 
 
 def healthy():
@@ -281,11 +408,11 @@ def plan():
                       capture_output=True, timeout=15).returncode:
         git("fetch", "--quiet", "--no-tags", "--no-write-fetch-head", "--no-auto-maintenance",
             "--refmap=", "origin", remote)
-    selected = candidate(active.name, remote)
-    return active, dict(data, dev=remote, candidate=selected)
+    eligible = candidates(active.name, remote)
+    return active, dict(data, dev=remote, candidate=eligible[-1] if eligible else None, candidates=eligible)
 
 
-def ready(active, sha):
+def ready(active, sha, *, record_wait=False):
     current, _ = healthy()
     require(active == current and invoke("systemctl", "--user", "is-active", TIMER) == "active",
             "incumbent changed or timer disabled")
@@ -301,7 +428,7 @@ def ready(active, sha):
             dest = STAGE / path
             require(not dest.exists() and not dest.is_symlink() and dest.resolve() == dest,
                     "candidate path collision")
-    guards(read(RUNTIME))
+    return guards(read(RUNTIME), active.name, sha, record_wait=record_wait)
 
 
 def integration_clone(sha, parent=None):
@@ -367,10 +494,12 @@ def native_switch(active, sha, env):
 def promote(active, data, expected):
     sha = exact(expected)
     require(sha == data["candidate"], "candidate changed")
-    ready(active, sha)
-    proof = verify_change(sha, active)
+    batch = data.get("candidates") or [sha]
+    require(batch[-1] == sha, "candidate changed")
+    wait_info = ready(active, sha, record_wait=False)
+    proofs = verify_commits(batch, active)
     integration_clone(sha)
-    require(verify_change(sha, active) == proof, "approval changed while preparing")
+    require(verify_commits(batch, active) == proofs, "approval changed while preparing")
     require(tip() == data["dev"], "dev advanced during verification")
     env = {key: os.environ[key] for key in ("HOME", "USER", "LANG", "PATH", "XDG_RUNTIME_DIR",
                                             "DBUS_SESSION_BUS_ADDRESS", "SSH_AUTH_SOCK") if key in os.environ}
@@ -392,12 +521,18 @@ def promote(active, data, expected):
         time.sleep(5)
     require(after.name == sha and health["pid"] != data["pid"] and git("rev-parse", "HEAD") == sha,
             "native replacement not confirmed")
-    for name in changed(sha) & ENTRYPOINTS:
+    changed_entrypoints = set()
+    for commit in batch:
+        changed_entrypoints |= changed(commit) & ENTRYPOINTS
+    for name in sorted(changed_entrypoints):
         require(git("hash-object", str(after / name)) == git("rev-parse", sha + ":" + name),
                 "live dispatch source differs")
-    receipt = dict(health, **proof, previous=active.name, outcome="verified")
+    receipt = dict(health, **proofs[-1], previous=active.name, drain_mode=wait_info["mode"], outcome="verified")
+    if len(proofs) > 1:
+        receipt["included_changes"] = proofs
     save("last-verified.json", receipt)
     (STATE / "hold.json").unlink()
+    clear_worker_wait()
     return receipt
 
 
@@ -413,13 +548,19 @@ def run(args):
     if args.promote:
         return promote(active, data, args.promote)
     if not data["candidate"]:
+        if args.schedule:
+            clear_worker_wait()
         return dict(data, outcome="no eligible dispatcher change")
-    ready(active, data["candidate"])
+    wait_info = ready(active, data["candidate"], record_wait=args.schedule)
     if args.schedule:
         invoke("systemctl", "--user", "start", "--no-block",
                "pantheon-native-activate@" + data["candidate"] + ".service")
-        return dict(data, outcome="requested gated validation")
-    return dict(data, **verify_change(data["candidate"], active), outcome="eligible")
+        return dict(data, drain_mode=wait_info["mode"], outcome="requested gated validation")
+    proofs = verify_commits(data.get("candidates") or [data["candidate"]], active)
+    result = dict(data, **proofs[-1], drain_mode=wait_info["mode"], outcome="eligible")
+    if len(proofs) > 1:
+        result["included_changes"] = proofs
+    return result
 
 
 def main():
