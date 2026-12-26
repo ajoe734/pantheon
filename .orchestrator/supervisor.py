@@ -233,6 +233,7 @@ from rewrite.worker_recovery import (
     build_lost_lease_receipt,
     capture_worker_recovery_continuation,
     count_lost_worker_recovery_outcome,
+    prune_runtime_worker_recovery_receipts,
     task_has_active_worker_recovery,
     task_has_pending_worker_recovery,
     validate_lost_lease_receipt,
@@ -18283,6 +18284,30 @@ def commit_delivery_health_observations(
     )
 
 
+def prune_runtime_recovery_receipts(
+    config: dict[str, Any],
+    runtime_snapshot: Mapping[str, Any],
+) -> bool:
+    """Bound runtime recovery receipts in a transaction of their own.
+
+    Like delivery health, this takes part in no worker or queue transition, so
+    a rejected maintenance transition must not discard it.  The snapshot check
+    keeps the usual cycle free of the extra transaction.
+    """
+
+    receipts = runtime_snapshot.get(WORKER_RECOVERY_RECEIPTS_KEY)
+    if not isinstance(receipts, Mapping) or len(receipts) <= MAX_WORKER_RECOVERY_RECEIPTS:
+        return False
+
+    def prune(state: dict[str, Any]) -> bool:
+        status = load_status(config)
+        if not isinstance(status.get("tasks"), list):
+            return False
+        return bool(prune_runtime_worker_recovery_receipts(state, status))
+
+    return bool(_run_reserved_runtime_phase(config, "worker_recovery_receipts", prune))
+
+
 def apply_post_dispatch_maintenance(
     config: dict[str, Any],
     state: dict[str, Any],
@@ -18660,6 +18685,15 @@ def run_once(
         )
         if not isinstance(maintenance_runtime_snapshot, dict):
             maintenance_runtime_snapshot = {}
+        changed = bool(
+            _safe_phase(
+                "prune_runtime_recovery_receipts",
+                prune_runtime_recovery_receipts,
+                config,
+                maintenance_runtime_snapshot,
+                quiet=quiet,
+            )
+        ) or changed
         bridge_runtime_scratch: dict[str, Any] = {}
         bridge_drain_changed = bool(
             _safe_phase(
