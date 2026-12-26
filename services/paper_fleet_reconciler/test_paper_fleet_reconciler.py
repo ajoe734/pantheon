@@ -849,6 +849,70 @@ class TestPaperFleetReconcilerEnvBuilder(unittest.TestCase):
                 self.assertFalse(ret_tmp.exists())
                 self.assertNotIn(str(ret_tmp), recon._kept_retired_temp_cache)
 
+    def test_inactive_sweep_preserves_orphan_outbox_with_duplicate_top_level_chains_or_excess_keys(
+        self,
+    ) -> None:
+        from paper_fleet_reconciler import PaperFleetReconciler, _binding_state_filename
+
+        now_ns = time.time_ns()
+        old_ns = now_ns - 48 * 3600 * 10**9
+
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            recon = PaperFleetReconciler(
+                performance_state_root=str(root),
+                poll_interval_seconds=999,
+            )
+
+            dup_before = root / f"{_binding_state_filename('dup-before')}.lifecycle-outbox.json.{uuid.uuid4().hex}.tmp"
+            dup_before.write_text(
+                '{"schema_version":"paper_lifecycle_telemetry_outbox.v1",'
+                '"chains":{"j1":{"event_id":"e1"}},"chains":{},"pending":[]}',
+                encoding="utf-8",
+            )
+            os.utime(dup_before, ns=(old_ns, old_ns))
+
+            dup_after = root / f"{_binding_state_filename('dup-after')}.lifecycle-outbox.json.{uuid.uuid4().hex}.tmp"
+            dup_after.write_text(
+                '{"schema_version":"paper_lifecycle_telemetry_outbox.v1",'
+                '"pending":[],"chains":{"j1":{"event_id":"e1"}},"chains":{}}',
+                encoding="utf-8",
+            )
+            os.utime(dup_after, ns=(old_ns, old_ns))
+
+            excess_keys = root / f"{_binding_state_filename('excess-keys')}.lifecycle-outbox.json.{uuid.uuid4().hex}.tmp"
+            extra = ",".join(f'"k{i}":0' for i in range(1030))
+            excess_keys.write_text(
+                f'{{"schema_version":"paper_lifecycle_telemetry_outbox.v1","pending":[],{extra}}}',
+                encoding="utf-8",
+            )
+            os.utime(excess_keys, ns=(old_ns, old_ns))
+
+            clean_empty = root / f"{_binding_state_filename('clean-empty')}.lifecycle-outbox.json.{uuid.uuid4().hex}.tmp"
+            clean_empty.write_text(
+                json.dumps(
+                    {
+                        "schema_version": "paper_lifecycle_telemetry_outbox.v1",
+                        "next_admission_no": 1,
+                        "chains": {},
+                        "pending": [],
+                    }
+                ),
+                encoding="utf-8",
+            )
+            os.utime(clean_empty, ns=(old_ns, old_ns))
+
+            removed = recon._sweep_inactive_binding_stale_temps(
+                desired_bindings={},
+                active_ids=set(),
+                now_ns=now_ns,
+            )
+            self.assertEqual(removed, [clean_empty])
+            self.assertFalse(clean_empty.exists())
+            self.assertTrue(dup_before.exists())
+            self.assertTrue(dup_after.exists())
+            self.assertTrue(excess_keys.exists())
+
     def test_retirement_keeps_legacy_ledger_until_successor_adopts(self) -> None:
         from paper_fleet_reconciler import PaperFleetReconciler, _binding_state_filename
 

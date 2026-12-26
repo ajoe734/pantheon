@@ -1024,3 +1024,124 @@ def test_reconciliation_drift_json_enforces_24h_and_content_gate_across_mtime_or
     assert swept == [l_corrupt]
     assert not l_corrupt.exists()
     assert events == ["holder_locked", "holder_existed_before_release", "sweep_done"]
+
+
+def test_reconciliation_drift_repeated_interruption_and_restart_preserves_both_siblings(
+    tmp_path,
+    monkeypatch,
+):
+    import subprocess
+    import time
+
+    now_ns = time.time_ns()
+    min_ns = 60 * 10**9
+    hour_ns = 3600 * 10**9
+    store_file = SERVICE_DIR / "store.py"
+
+    def _crash_before_replace(case_dir: Path, eval_id: str) -> None:
+        script = (
+            "import importlib.util, os, sys\n"
+            "for entry in (sys.argv[1], sys.argv[2]):\n"
+            "    if entry not in sys.path:\n"
+            "        sys.path.insert(0, entry)\n"
+            "spec = importlib.util.spec_from_file_location('rd_child_store', sys.argv[3])\n"
+            "mod = importlib.util.module_from_spec(spec)\n"
+            "sys.modules[spec.name] = mod\n"
+            "spec.loader.exec_module(mod)\n"
+            "mod.os.replace = lambda _src, _dst: os._exit(99)\n"
+            "s = mod.ReconciliationDriftStore(sys.argv[4])\n"
+            "s.put_evaluation({'evaluation_id': sys.argv[5]})\n"
+        )
+        proc = subprocess.run(
+            [
+                sys.executable,
+                "-c",
+                script,
+                str(SERVICE_DIR),
+                str(REPO_ROOT),
+                str(store_file),
+                str(case_dir),
+                eval_id,
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert proc.returncode == 99, (proc.returncode, proc.stdout, proc.stderr)
+
+    case_dir = tmp_path / "repeated_crash"
+    case_dir.mkdir()
+    target = case_dir / "drift_evaluations.json"
+    tmp1 = case_dir / "drift_evaluations.json.tmp"
+    tmp2 = case_dir / ".drift_evaluations.json.tmp"
+
+    # 1. Commit e1 with a fresh store
+    store_mod.ReconciliationDriftStore(case_dir).put_evaluation({"evaluation_id": "e1"})
+    assert set(json.loads(target.read_text(encoding="utf-8"))) == {"e1"}
+
+    # 2. Abruptly exit child just before os.replace for e2 -> retains drift_evaluations.json.tmp
+    _crash_before_replace(case_dir, "e2")
+    assert tmp1.exists() and not tmp2.exists()
+    raw_tmp1 = tmp1.read_bytes()
+    assert set(json.loads(raw_tmp1.decode("utf-8"))) == {"e1", "e2"}
+
+    # 3. Fresh store commits e3 -> target has e1/e3; tmp1 untouched
+    store_mod.ReconciliationDriftStore(case_dir).put_evaluation({"evaluation_id": "e3"})
+    assert set(json.loads(target.read_text(encoding="utf-8"))) == {"e1", "e3"}
+    assert tmp1.read_bytes() == raw_tmp1
+
+    # 4. Abruptly exit child just before os.replace for e4 -> retains .drift_evaluations.json.tmp
+    _crash_before_replace(case_dir, "e4")
+    assert tmp1.exists() and tmp2.exists()
+    raw_tmp2 = tmp2.read_bytes()
+    assert tmp1.read_bytes() == raw_tmp1
+    assert set(json.loads(raw_tmp2.decode("utf-8"))) == {"e1", "e3", "e4"}
+
+    # 5. Restart fresh store and commit e5 -> succeeds via collision-safe fallback
+    store_mod.ReconciliationDriftStore(case_dir).put_evaluation({"evaluation_id": "e5"})
+    assert set(json.loads(target.read_text(encoding="utf-8"))) == {"e1", "e3", "e5"}
+    assert tmp1.read_bytes() == raw_tmp1
+    assert tmp2.read_bytes() == raw_tmp2
+    assert {n for n in _files(case_dir) if n.endswith(".tmp")} == {tmp1.name, tmp2.name}
+
+    # 6. Age both retained siblings to 48h while target stays 1m old; restart and commit e6
+    os.utime(target, ns=(now_ns - 1 * min_ns, now_ns - 1 * min_ns))
+    os.utime(tmp1, ns=(now_ns - 48 * hour_ns, now_ns - 48 * hour_ns))
+    os.utime(tmp2, ns=(now_ns - 48 * hour_ns, now_ns - 48 * hour_ns))
+    store_mod.ReconciliationDriftStore(case_dir).put_evaluation({"evaluation_id": "e6"})
+    assert set(json.loads(target.read_text(encoding="utf-8"))) == {"e1", "e3", "e5", "e6"}
+    assert tmp1.read_bytes() == raw_tmp1
+    assert tmp2.read_bytes() == raw_tmp2
+    assert {n for n in _files(case_dir) if n.endswith(".tmp")} == {tmp1.name, tmp2.name}
+
+    # 7. Fallback cleanup on error before os.replace: retained siblings untouched, no leftover tmp
+    def _fail_replace(_src, _dst):
+        raise OSError("replace failed")
+
+    monkeypatch.setattr(store_mod.os, "replace", _fail_replace)
+    try:
+        store_mod.ReconciliationDriftStore(case_dir).put_evaluation({"evaluation_id": "e7"})
+    except OSError as exc:
+        assert "replace failed" in str(exc)
+    else:  # pragma: no cover
+        raise AssertionError("expected OSError from os.replace")
+    monkeypatch.undo()
+    assert set(json.loads(target.read_text(encoding="utf-8"))) == {"e1", "e3", "e5", "e6"}
+    assert tmp1.read_bytes() == raw_tmp1
+    assert tmp2.read_bytes() == raw_tmp2
+    assert {n for n in _files(case_dir) if n.endswith(".tmp")} == {tmp1.name, tmp2.name}
+
+    # 8. Both deterministic names occupied by symlinks -> write succeeds, symlinks untouched
+    sym_dir = tmp_path / "both_symlinks"
+    sym_dir.mkdir()
+    link_target = sym_dir / "keep.json"
+    link_target.write_text("keep-me", encoding="utf-8")
+    sym1 = sym_dir / "drift_evaluations.json.tmp"
+    sym2 = sym_dir / ".drift_evaluations.json.tmp"
+    sym1.symlink_to(link_target)
+    sym2.symlink_to(link_target)
+    store_mod.ReconciliationDriftStore(sym_dir).put_evaluation({"evaluation_id": "s1"})
+    assert set(json.loads((sym_dir / "drift_evaluations.json").read_text(encoding="utf-8"))) == {"s1"}
+    assert sym1.is_symlink() and sym2.is_symlink()
+    assert link_target.read_text(encoding="utf-8") == "keep-me"
+    assert {n for n in _files(sym_dir) if n.endswith(".tmp")} == {sym1.name, sym2.name}

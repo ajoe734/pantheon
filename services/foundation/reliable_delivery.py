@@ -189,7 +189,12 @@ def inspect_json_object_file(
     - ``collect_top_level_keys``: returns ``keys`` (list[str]), ``has_duplicate_keys`` (bool)
     - ``require_object_values``: returns ``all_values_objects`` (bool)
     - ``inspect_outbox_pending``: returns ``schema_version`` (str | None),
-      ``pending_empty`` (bool), and ``has_duplicate_keys`` (bool)
+      ``pending_empty`` (bool), and ``has_duplicate_keys`` (bool). Tracks all
+      top-level keys in document 1 with bounded memory (at most
+      ``min(max_keys, 1024)`` distinct keys, 4096-char per-key limit, and
+      64 KiB total distinct key bytes; fails closed as ``"unreadable"`` if
+      exceeded), setting ``has_duplicate_keys=True`` and ``pending_empty=False``
+      on any duplicate top-level key.
     """
 
     def _result(
@@ -405,7 +410,9 @@ def inspect_json_object_file(
         seen_pending = 0
         current_top_key: str | None = None
         capture_top_key = collect_top_level_keys or inspect_outbox_pending
-        key_limit = 4096 if collect_top_level_keys else 64
+        key_limit = 4096
+        outbox_max_keys = min(max_keys, 1024)
+        outbox_max_key_bytes = 64 * 1024
         document_count = 0
 
         skip_ws()
@@ -418,7 +425,11 @@ def inspect_json_object_file(
             if document_count > 1:
                 schema_version = None
                 pending_empty = False
-            doc_seen_keys: set[str] | None = set() if collect_top_level_keys else None
+            track_doc_keys = collect_top_level_keys or (
+                inspect_outbox_pending and document_count == 1
+            )
+            doc_seen_keys: set[str] | None = set() if track_doc_keys else None
+            doc_seen_key_bytes = 0
             current_top_key = None
             # Stack stores integer states per container for minimal overhead:
             #   > 0: object (1=first_or_end, 2=key, 3=colon, 4=val, 5=comma_or_end)
@@ -445,39 +456,50 @@ def inspect_json_object_file(
                     if ch != '"':
                         return _result("invalid")
                     if depth == 1 and capture_top_key:
-                        ok, key_val, exceeded = read_string(key_limit)
-                        if not ok:
-                            return _result("invalid")
-                        if collect_top_level_keys:
+                        if track_doc_keys:
+                            ok, key_val, exceeded = read_string(key_limit)
+                            if not ok:
+                                return _result("invalid")
                             if exceeded or key_val is None:
                                 return _result("unreadable")
-                            assert seen_keys is not None and doc_seen_keys is not None
+                            assert doc_seen_keys is not None
                             if key_val in doc_seen_keys:
                                 has_duplicate_keys = True
+                                if inspect_outbox_pending and document_count == 1:
+                                    pending_empty = False
+                                    if key_val == "schema_version":
+                                        schema_version = None
                             else:
+                                if not collect_top_level_keys:
+                                    key_bytes = len(key_val.encode("utf-8"))
+                                    if (
+                                        len(doc_seen_keys) >= outbox_max_keys
+                                        or doc_seen_key_bytes + key_bytes > outbox_max_key_bytes
+                                    ):
+                                        return _result("unreadable")
+                                    doc_seen_key_bytes += key_bytes
                                 doc_seen_keys.add(key_val)
-                            if key_val not in seen_keys:
-                                if len(keys) >= max_keys:
-                                    return _result("unreadable")
-                                seen_keys.add(key_val)
-                                keys.append(key_val)
-                            current_top_key = key_val
-                        elif document_count == 1:
-                            if exceeded or key_val is None:
-                                current_top_key = None
-                            else:
+                            if collect_top_level_keys:
+                                assert seen_keys is not None
+                                if key_val not in seen_keys:
+                                    if len(keys) >= max_keys:
+                                        return _result("unreadable")
+                                    seen_keys.add(key_val)
+                                    keys.append(key_val)
+                            if inspect_outbox_pending and document_count == 1:
                                 if key_val == "schema_version":
                                     seen_schema_version += 1
                                     if seen_schema_version > 1:
-                                        has_duplicate_keys = True
                                         schema_version = None
                                 elif key_val == "pending":
                                     seen_pending += 1
                                     if seen_pending > 1:
-                                        has_duplicate_keys = True
                                         pending_empty = False
-                                current_top_key = key_val
+                            current_top_key = key_val
                         else:
+                            ok, _, _ = read_string(0)
+                            if not ok:
+                                return _result("invalid")
                             current_top_key = None
                     else:
                         ok, _, _ = read_string(0)
@@ -619,7 +641,11 @@ def inspect_json_object_file(
             has_duplicate_keys=has_duplicate_keys,
             all_values_objects=all_values_objects,
             schema_version=schema_version if document_count == 1 else None,
-            pending_empty=pending_empty if document_count == 1 else False,
+            pending_empty=(
+                pending_empty
+                if (document_count == 1 and not has_duplicate_keys)
+                else False
+            ),
             document_count=document_count,
         )
     except UnicodeDecodeError:

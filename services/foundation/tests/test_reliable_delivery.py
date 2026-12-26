@@ -323,6 +323,97 @@ class StreamingJsonAndReclaimTest(unittest.TestCase):
             self.assertTrue(dup_ob_info["has_duplicate_keys"])
             self.assertFalse(dup_ob_info["pending_empty"])
 
+            # Duplicate non-schema/non-pending top-level keys (both orders + escaped + other field)
+            for fname, payload in (
+                (
+                    "ob_dup_chains_before.json",
+                    '{"schema_version":"paper_lifecycle_telemetry_outbox.v1",'
+                    '"chains":{"j1":{"event_id":"e1"}},"chains":{},"pending":[]}',
+                ),
+                (
+                    "ob_dup_chains_after.json",
+                    '{"schema_version":"paper_lifecycle_telemetry_outbox.v1",'
+                    '"pending":[],"chains":{"j1":{"event_id":"e1"}},"chains":{}}',
+                ),
+                (
+                    "ob_dup_chains_escaped.json",
+                    '{"schema_version":"paper_lifecycle_telemetry_outbox.v1",'
+                    '"chains":{"j1":{"event_id":"e1"}},"ch\\u0061ins":{},"pending":[]}',
+                ),
+                (
+                    "ob_dup_next_admission.json",
+                    '{"schema_version":"paper_lifecycle_telemetry_outbox.v1",'
+                    '"next_admission_no":5,"next_admission_no":1,"pending":[]}',
+                ),
+            ):
+                p = root / fname
+                p.write_text(payload, encoding="utf-8")
+                info_dup = inspect_json_object_file(p, inspect_outbox_pending=True)
+                self.assertEqual(info_dup["status"], "valid", fname)
+                self.assertTrue(info_dup["has_duplicate_keys"], fname)
+                self.assertFalse(info_dup["pending_empty"], fname)
+
+            # Bounded top-level key tracking fails closed as unreadable in inspect_outbox_pending mode
+            ob_many_keys = root / "ob_many_keys.json"
+            extra = ",".join(f'"k{i}":0' for i in range(1030))
+            ob_many_keys.write_text(
+                f'{{"schema_version":"paper_lifecycle_telemetry_outbox.v1","pending":[],{extra}}}',
+                encoding="utf-8",
+            )
+            many_info = inspect_json_object_file(ob_many_keys, inspect_outbox_pending=True)
+            self.assertEqual(many_info["status"], "unreadable")
+            self.assertFalse(many_info["pending_empty"])
+
+            ob_small_cap = root / "ob_small_cap.json"
+            ob_small_cap.write_text(
+                '{"schema_version":"paper_lifecycle_telemetry_outbox.v1","pending":[],'
+                '"a":1,"b":2,"c":3,"d":4}',
+                encoding="utf-8",
+            )
+            small_cap_info = inspect_json_object_file(
+                ob_small_cap, inspect_outbox_pending=True, max_keys=5
+            )
+            self.assertEqual(small_cap_info["status"], "unreadable")
+            self.assertFalse(small_cap_info["pending_empty"])
+
+            ob_long_key = root / "ob_long_key.json"
+            ob_long_key.write_text(
+                f'{{"schema_version":"paper_lifecycle_telemetry_outbox.v1","pending":[],"{("x" * 4100)}":1}}',
+                encoding="utf-8",
+            )
+            long_key_info = inspect_json_object_file(ob_long_key, inspect_outbox_pending=True)
+            self.assertEqual(long_key_info["status"], "unreadable")
+            self.assertFalse(long_key_info["pending_empty"])
+
+            ob_key_bytes = root / "ob_key_bytes.json"
+            big_keys = ",".join(f'"k{i:03d}_{"z" * 2000}":0' for i in range(40))
+            ob_key_bytes.write_text(
+                f'{{"schema_version":"paper_lifecycle_telemetry_outbox.v1","pending":[],{big_keys}}}',
+                encoding="utf-8",
+            )
+            key_bytes_info = inspect_json_object_file(ob_key_bytes, inspect_outbox_pending=True)
+            self.assertEqual(key_bytes_info["status"], "unreadable")
+            self.assertFalse(key_bytes_info["pending_empty"])
+
+            # Combined collect_top_level_keys + inspect_outbox_pending on unique & duplicate outboxes
+            combo_clean = inspect_json_object_file(
+                ob_empty, collect_top_level_keys=True, inspect_outbox_pending=True
+            )
+            self.assertEqual(combo_clean["status"], "valid")
+            self.assertEqual(combo_clean["keys"], ["schema_version", "chains", "pending"])
+            self.assertFalse(combo_clean["has_duplicate_keys"])
+            self.assertTrue(combo_clean["pending_empty"])
+
+            combo_dup = inspect_json_object_file(
+                root / "ob_dup_chains_after.json",
+                collect_top_level_keys=True,
+                inspect_outbox_pending=True,
+            )
+            self.assertEqual(combo_dup["status"], "valid")
+            self.assertTrue(combo_dup["has_duplicate_keys"])
+            self.assertFalse(combo_dup["pending_empty"])
+            self.assertEqual(combo_dup["keys"], ["schema_version", "pending", "chains"])
+
     def test_extract_stale_temp_target(self):
         import re
 

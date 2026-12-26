@@ -292,6 +292,32 @@ class ReconciliationDriftStore:
         finally:
             os.close(fd)
 
+    @staticmethod
+    def _open_exclusive_temp(path: Path) -> tuple[int, Path]:
+        """Open a fresh exclusive temp sibling without truncating retained temps or symlinks.
+
+        Prefers deterministic ``<name>.tmp`` and ``.<name>.tmp`` when free; when
+        both are occupied (e.g., retained valid differing recovery siblings or
+        symlinks), falls back to a collision-safe ``.<name>.<32-hex>.tmp`` name
+        recognized by ``_is_stale_temp_candidate`` and ``sweep_local_temp``.
+        """
+        flags = os.O_CREAT | os.O_EXCL | os.O_WRONLY
+        for candidate in (
+            atomic_temp_path(path),
+            path.with_name(f".{path.name}.tmp"),
+        ):
+            try:
+                return os.open(candidate, flags, 0o666), candidate
+            except FileExistsError:
+                continue
+        for _ in range(32):
+            candidate = path.with_name(f".{path.name}.{uuid.uuid4().hex}.tmp")
+            try:
+                return os.open(candidate, flags, 0o666), candidate
+            except FileExistsError:
+                continue
+        raise FileExistsError(f"unable to allocate exclusive temp file for {path}")
+
     def _write_map_locked(self, path: Path, payload: Dict[str, Dict[str, Any]]) -> None:
         path.parent.mkdir(parents=True, exist_ok=True)
         # Caller holds the exclusive store lock: one deterministic temp name per
@@ -307,16 +333,16 @@ class ReconciliationDriftStore:
             )
         tmp_name = ""
         try:
-            # A retained newer sibling may hold recovery data. Do not truncate
-            # it or follow a symlink through the deterministic name.
-            candidate = atomic_temp_path(path)
-            try:
-                fd = os.open(candidate, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o666)
-            except FileExistsError:
-                candidate = path.with_name(f".{path.name}.tmp")
-                fd = os.open(candidate, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o666)
+            # A retained newer/differing sibling may hold recovery data. Do not
+            # truncate it or follow a symlink through any deterministic name.
+            fd, candidate = self._open_exclusive_temp(path)
             tmp_name = str(candidate)
-            with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            try:
+                handle = os.fdopen(fd, "w", encoding="utf-8")
+            except BaseException:
+                os.close(fd)
+                raise
+            with handle:
                 if path == self.work_claims_path:
                     json.dump(payload, handle, separators=(",", ":"), allow_nan=False)
                 else:
