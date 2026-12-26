@@ -498,20 +498,36 @@ def test_collect_reads_fails_closed(raw, fault):
 # snapshot and the CLI itself all run for real, in the isolated interpreter the hosted command uses.
 _CLI_WITH_LEDGER = """
 import runpy, sys
-script, root = sys.argv[1:3]
-del sys.argv[1:3]
-sys.path.insert(0, root)
+script = sys.argv.pop(1)
 import psycopg
-from services.control_plane.bff.persona_provisioning import ProvisioningRecord
-from services.control_plane.bff.tests.test_persona_directory_ledger_reuse import _SQLDouble
 def row(pid, tenant):
+    from services.control_plane.bff.persona_provisioning import ProvisioningRecord
     return ProvisioningRecord(
         tenant_id=tenant, idempotency_key=pid, request_hash=pid, normalized_name=pid, persona_id=pid,
         request_payload={"name": pid, "tenant_id": tenant, "requested_by": "operator"}, state="succeeded",
         current_step="authoritative_readback", references={}, created_at="2026-11-10T00:00:00Z",
         updated_at="2026-11-10T00:00:00Z")
-psycopg.connect = _SQLDouble([row("ledger-only", "tenant-a"), row("ledger-foreign", "other")]).connect
-sys.path.pop(0)
+def connect(dsn):
+    # Import the BFF double only after the CLI has set up its own import path and data directory.
+    from services.control_plane.bff.tests.test_persona_directory_ledger_reuse import _SQLDouble
+    db = _SQLDouble([row("ledger-only", "tenant-a"), row("ledger-foreign", "other")])
+    conn = db.connect(dsn)
+    cursor = conn.cursor()
+    execute = cursor.execute
+    def read_only(sql, params=()):
+        if sql == "SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY":
+            pass
+        elif sql.startswith("SELECT revision FROM bff.persona_provisioning_revision WHERE singleton"):
+            assert db.calls[0].endswith("READ ONLY")
+        elif sql.startswith("SELECT ") and " FROM bff.persona_provisioning WHERE tenant_id=%s " in sql:
+            assert db.calls[1].startswith("SELECT revision") and params == ("tenant-a",)
+        else:
+            raise PermissionError("private: only scoped directory reads allowed")
+        execute(sql, params)
+    cursor.execute = read_only
+    conn.cursor = lambda: cursor
+    return conn
+psycopg.connect = connect
 sys.argv[0] = script
 runpy.run_path(script, run_name="__main__")
 """
@@ -556,7 +572,7 @@ def owners(raw):
 def _collect_cli(url, cwd, *, joined=False, ledger=True, **env):
     script = str(Path(builder.__file__).resolve())
     head = [sys.executable, "-I", "-B"]
-    head += ["-c", _CLI_WITH_LEDGER, script, str(Path(script).parents[1])] if ledger else [script]
+    head += ["-c", _CLI_WITH_LEDGER, script] if ledger else [script]
     return subprocess.run(
         head + ["--authorized", "--tenant-id", "tenant-a", "--served-pair", "a" * 40, "b" * 40]
         + (["--collect-url=" + url] if joined else ["--collect-url", url]),
@@ -575,12 +591,14 @@ def test_collect_cli_reads_the_real_persona_directory(owners, raw, tmp_path, joi
     # The Persona owner's rows and the durable ledger's, for this tenant only.
     assert {p["persona_id"] for p in out["personas"]["body"]} == {"probe", "test", "ledger-only"}
     assert out["personas"]["total"] == 3
-    assert out["tasks"]["total"] == 7 and out["runs"]["total"] == 3
+    assert out["tasks"]["excluded_unscoped_count"] == 1
+    for name in ("tasks", "runs", "entries"):
+        assert out[name]["total"] == len(out[name]["body"]) == raw[name].get("export_total", raw[name]["total"])
+    assert [path for path, *_ in seen] == [builder.SOURCES[n] for n in ("tasks", "runs", "entries")]
     assert {(token, tenant) for _, token, tenant in seen} == {("read-token", "tenant-a")}
     assert set(tenants) == {"tenant-a"}
     assert "private" not in result.stdout and "read-token" not in result.stdout + result.stderr
-    # Either spelling keeps the container's data directory instead of the offline mode's cwd.
-    assert {p.name for p in tmp_path.iterdir()} <= {"bff"}
+    assert not list(tmp_path.iterdir())
 
 
 @pytest.mark.parametrize("fault,reason", [
