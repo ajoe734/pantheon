@@ -534,12 +534,15 @@ class RetentionSweeper:
         root = self.keyed_root
         out.update(components_store.volume_components_usage(root),
                    max_bytes=components_store.VOLUME_COMPONENTS_MAX_BYTES)
+        cutoff = (date.fromisoformat(today) - timedelta(days=VOLUME_COMPONENTS_RETENTION_DAYS)).isoformat()
+        out["cutoff"] = cutoff
+        partitions = components_store.volume_component_partitions(root)
+        bundles = components_store.volume_component_bundles(root)
+        if not (partitions or bundles or components_store.volume_component_leftovers(root)):
+            return []  # nothing stored, so nothing needs protection information
         if self.intraday_root is None or not (self.intraday_root / "normalized" / "tw_price_1m").is_dir():
             out["blocked"] = "protection_unavailable: the 1-minute store (INTRADAY_STORE_ROOT) cannot be read"
             return []
-        cutoff = (date.fromisoformat(today) - timedelta(days=VOLUME_COMPONENTS_RETENTION_DAYS)).isoformat()
-        partitions = components_store.volume_component_partitions(root)
-        bundles = components_store.volume_component_bundles(root)
         newest = next((b for b in reversed(bundles) if _sealed_bundle(b)), None)  # proves the consumer's cursor
         old = [p for p in partitions if _COMPONENT_DAY_RE.fullmatch(p.name.removeprefix("date="))
                and p.name.removeprefix("date=") < cutoff]
@@ -548,7 +551,7 @@ class RetentionSweeper:
         doomed = [p for p in old if p != newest
                   and not self._component_protected(p, pin_dates, pin_runs, cutoff=cutoff)]
         items = len(partitions) + len(bundles)
-        out.update(cutoff=cutoff, kept_past_retention=len(old) - len(doomed), would_delete_partitions=len(doomed),
+        out.update(kept_past_retention=len(old) - len(doomed), would_delete_partitions=len(doomed),
                    would_delete_bytes=sum(components_store.tree_size(p) for p in doomed),
                    delete_share=(len(doomed) / items) if items else 0.0)
         return doomed

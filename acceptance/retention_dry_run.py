@@ -15,7 +15,7 @@ from typing import Any, Mapping
 from acceptance.daily_bars_volume import resolve_base_url
 
 FIXED_AFTER = "2026-12-24"  # the blocked report of that day was written by the container without the pin wiring
-STORES = ("daily_bars", "lineage", "snapshot_current", "keyed")  # retention.STORES
+STORES = ("daily_bars", "lineage", "snapshot_current", "keyed", "volume_components")  # retention.STORES
 COUNTS = ("would_delete_rows", "would_delete_partitions", "would_delete_bytes")
 
 

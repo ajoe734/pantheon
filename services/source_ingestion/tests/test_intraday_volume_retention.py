@@ -188,6 +188,13 @@ def test_missing_protection_information_deletes_nothing(env, missing):
     assert all(p.exists() for p in paths)
 
 
+@pytest.mark.parametrize("mode", ["dry_run", "delete"])
+def test_an_empty_store_is_not_blocked_by_a_missing_minute_store(env, mode):
+    shutil.rmtree(env.intraday)
+    out = env.run(mode=mode)
+    assert "blocked" not in out and out["would_delete_partitions"] == 0 and out["cutoff"] == CUTOFF
+
+
 def test_the_share_limit_applies_without_the_override(env):
     paths = _run_files(env.root, OLD)
     out = env.run(override=False)

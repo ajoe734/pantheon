@@ -1,9 +1,9 @@
 {
   "task_id": "INTRADAY-CLOSE-CAPTURE-ODD-LOT-BASIS-20261225-DEV-6",
   "development_for": "INTRADAY-CLOSE-CAPTURE-ODD-LOT-BASIS-20261225",
-  "owner": "Antigravity",
+  "owner": "Claude",
   "prior_anchors": "Claude2 (ab2ab795f7 collector), Claude (aa8b4112b4 copies, d45e42fd80 merge)",
-  "reviewer": "Codex",
+  "reviewer": "Codex2",
   "resume_at": "After merge, Claude reconnects the parent branch, resolves the SD conflict (parent anchor 82e441da69 adds the same SD paragraph that #9291 already carries) and checks the manifest registration. The parent keeps the download condition check, collector install approval and the nine hosted read-only readings.",
   "manifest_sync_required": true,
   "behaviour": {
@@ -206,17 +206,25 @@
     "An operator run on the same day has its own run_id and is not counted by the daily ledger; Pantheon stores each row once.",
     "Collector packing must run for prune to remove anything; an unpacked bundle is never deleted."
   ],
+  "review_findings_b66272b6": [
+    {"finding": "1 diff budget / budgets", "fix": "evidence compacted under 400 added lines; per-writer budgets kept in proposed_manifest_entries", "proof": ["scripts/git/diff_budget.py --base origin/dev exit 0"]},
+    {"finding": "2 recovery and publish locked separately", "fix": "one critical section; recovery verifies every item and keeps damaged bundles", "proof": ["a_second_tick_cannot_start_between_recovery_and_publish", "recovery_checks_every_row_and_keeps_the_damaged_bundle", "a_manual_run_cannot_take_the_daily_run_id"]},
+    {"finding": "3 pause consumed attempts; manual and scheduled refusals split", "fix": "shared refusal state; attempts counted only when a request can be sent", "proof": ["ticks_while_paused_use_no_attempt_and_the_day_still_publishes", "a_manual_refusal_stops_the_scheduled_run", "manual_429_retry_after_pauses_scheduled_ticks_until_expiry"]},
+    {"finding": "4 collector capacity and overwrite", "fix": "counts real stored copies, never overwrites a run_id, per-date 4 MiB and pack peak", "proof": ["stored_bytes_count_every_copy_and_a_run_id_is_never_overwritten", "multiday_per_date_byte_cap_and_pack_peak_are_enforced"]},
+    {"finding": "5 Pantheon reservation across dates, pages and writers", "fix": "reserve whole batch under the store lock; identical rows stored once; finished caches sealed", "proof": ["capacity_counts_every_date_of_a_bundle", "a_second_writer_waits_until_the_first_has_persisted", "identical_republished_bundles_are_one_cache_and_one_set_of_rows", "paged_delivery_seals_the_finished_cache", "paged_delivery_reserves_run_files_across_all_pages"]},
+    {"finding": "6 full store treated as empty", "fix": "refused bundles are degraded and queued for replay; later price bundles flow", "proof": ["refused_rows_are_replayed_and_later_prices_still_flow", "symbols_listed_after_consumption_are_stored_without_a_receipt_error"]},
+    {"finding": "7 retention deletes pinned or unverifiable copies", "fix": "strip known extensions only, verify seals, re-judge before each delete and on resume", "proof": ["a_pinned_run_id_with_dots_keeps_its_files", "a_copy_that_cannot_be_verified_stays", "protection_added_after_the_plan_keeps_the_copy", "an_interrupted_delete_is_judged_again", "two_independent_sweeper_instances_do_not_overlap"]},
+    {"finding": "CI 193c0be0 acceptance/test_retention_dry_run.py lines 91 and 96", "fix": "probe checks and reports volume_components like the other stores (GET only); the sweeper no longer reports an empty component store as blocked when the 1-minute store is unreadable, a non-empty one still is", "proof": ["an_empty_store_is_not_blocked_by_a_missing_minute_store", "missing_protection_information_deletes_nothing", "acceptance/test_retention_dry_run.py"]}
+  ],
   "verification": {
-    "head_tested": "22ebbfa01e + review-fix commit (includes origin/dev a4a78ca963)",
+    "head_tested": "merge e2ed80b6c3 (origin/dev 9a8d2ecedc) + the probe fix commit",
     "results": [
-      "pytest -q deploy/collector/tests/test_intraday_volume_components_lifecycle.py: 38 passed in 18.14s",
-      "pytest -q services/source_ingestion/tests/test_intraday_volume_retention.py: 43 passed in 14.40s",
-      "pytest -q deploy/collector/tests/test_intraday_volume_components.py deploy/collector/tests/test_intraday_volume_components_run.py services/source_ingestion/tests/test_intraday_volume_bounds.py services/source_ingestion/tests/test_intraday_volume_basis.py: 136 passed in 43.29s",
-      "pytest -q (components, components_run, bounds, basis, test_retention.py, test_diff_budget.py): 184 passed, 1 skipped (opt-in RETENTION_SHAPED=1), 2 subtests passed in 656.96s",
-      "pytest -q acceptance/test_intraday_hosted.py acceptance/test_intraday_hosted_market_identity.py: 403 passed in 182.78s",
-      "pytest -q scripts/git/test_diff_budget.py: 13 passed, 2 subtests passed in 32.94s",
-      "python3 scripts/check_storage_manifest.py: passed (406 entries, 0 failures)",
-      "python3 scripts/git/diff_budget.py --base origin/dev: exit 0 (evidence.json <= 400 added lines)"
+      "pytest -q acceptance/test_retention_dry_run.py services/source_ingestion/tests/test_intraday_volume_retention.py: 62 passed",
+      "pytest -q deploy/collector/tests/test_intraday_volume_components*.py services/source_ingestion/tests/test_intraday_volume_bounds.py services/source_ingestion/tests/test_intraday_volume_basis.py: 174 passed",
+      "pytest -q services/source_ingestion/tests/test_retention.py (two batches, one batch exceeded 590s and is not counted): 35 passed, 1 skipped",
+      "pytest -q acceptance/test_intraday_hosted.py acceptance/test_intraday_hosted_market_identity.py scripts/git/test_diff_budget.py: 416 passed, 2 subtests passed",
+      "python3 scripts/check_storage_manifest.py: exit 0",
+      "python3 scripts/git/diff_budget.py --base origin/dev: exit 0"
     ],
     "covered": "2330 and 0050 2026-12-22 pass, 5% missing bars fail, 2% tolerance, one-time re-judgement unchanged; offline only.",
     "hosted": "Not run. No hosted read or write, no live exchange request, no collector install."
