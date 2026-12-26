@@ -276,16 +276,20 @@ def test_never_filled_runtime_with_heartbeats_and_one_state_snapshot_passes_chec
 
 
 def _warmup_row(day, *, drawdown_limit=0.05, drawdown_pct=0.0, gross_limit=0.15,
-                nulls=None, policy_ref=None):
+                nulls=None, policy_ref=None, drawdown_warn_limit=None, ladder_state=None,
+                policy_unavailable=None):
+    is_post = drawdown_limit is not None
     default_ref = {
         "risk_policy_id": "rp-pool-persona-paper-1",
-        "risk_policy_version": "3.0" if drawdown_limit is not None else "2.0",
-        "risk_policy_digest": "a" * 64,
+        "risk_policy_version": "3.0" if is_post else "2.0",
+        "risk_policy_digest": ("3" if is_post else "2") * 64,
     }
     row_nulls = dict(nulls or {})
-    if drawdown_limit is None and "drawdown_limit" not in row_nulls:
+    if not is_post and "drawdown_limit" not in row_nulls:
         row_nulls["drawdown_limit"] = "policy_drawdown_risk_off_missing"
-    return {
+    if not is_post and "ladder_state" not in row_nulls:
+        row_nulls["ladder_state"] = "policy_drawdown_ladder_missing"
+    row_obj = {
         "as_of": day,
         "pool_id": "p",
         "equity": 100000.0,
@@ -293,9 +297,14 @@ def _warmup_row(day, *, drawdown_limit=0.05, drawdown_pct=0.0, gross_limit=0.15,
         "gross_limit": gross_limit,
         "drawdown_pct": drawdown_pct,
         "drawdown_limit": drawdown_limit,
+        "drawdown_warn_limit": (0.025 if is_post else None) if drawdown_warn_limit is None else drawdown_warn_limit,
+        "ladder_state": ("normal" if is_post else None) if ladder_state is None else ladder_state,
         "nulls": row_nulls,
         "policy_ref": default_ref if policy_ref is None else policy_ref,
     }
+    if policy_unavailable is not None:
+        row_obj["policy_unavailable"] = policy_unavailable
+    return row_obj
 
 
 def _window_20(pre_count=6, session="2026-12-24"):
@@ -402,3 +411,100 @@ def test_post_ladder_warmup_fails_closed_on_invalid_shapes():
         "gross_utilisation": {"status": "unknown", "value": None, "reason": "gross_notional_or_gross_limit_missing"},
     }
     assert run_with(_window_20(pre_count=6, session=session), health_map=both_unknown)["verdict"] == "failed"
+
+
+def test_post_ladder_warmup_rejects_unverified_pre_ladder_provenance():
+    """Finding 4: generic null reason without verified earlier policy provenance fails closed."""
+    session = "2026-12-24"
+    dd_unknown = _drawdown_only_unknown_health()
+    v3_ref = {
+        "risk_policy_id": "rp-pool-persona-paper-1",
+        "risk_policy_version": "3.0",
+        "risk_policy_digest": "3" * 64,
+    }
+
+    def judge(rows):
+        by_day = {r["as_of"]: r for r in rows}
+        return check.judge_persona(
+            "persona-0",
+            by_day,
+            23,
+            dd_unknown,
+            datetime.fromisoformat(session).date(),
+        )
+
+    # 1. Codex repro: identical v3.0 id/version/digest on all 20 rows, first 6 missing drawdown_limit.
+    same_v3 = _window_20(pre_count=6, session=session)
+    for i in range(6):
+        same_v3[i] = _warmup_row(same_v3[i]["as_of"], drawdown_limit=None, policy_ref=dict(v3_ref))
+    res_same_v3 = judge(same_v3)
+    assert res_same_v3["status"] == "failed"
+    assert res_same_v3["passed"] is False
+    assert res_same_v3["failures"] == ["pool_health_unknown:rows=23"]
+
+    # 2. Earlier version string (2.0 -> 3.0) but identical policy digest fails closed.
+    same_digest = _window_20(pre_count=6, session=session)
+    for i in range(6):
+        same_digest[i] = _warmup_row(
+            same_digest[i]["as_of"],
+            drawdown_limit=None,
+            policy_ref={**v3_ref, "risk_policy_version": "2.0"},
+        )
+    assert judge(same_digest)["status"] == "failed"
+
+    # 3. Same version (3.0 -> 3.0) even with distinct digest fails closed.
+    same_ver = _window_20(pre_count=6, session=session)
+    for i in range(6):
+        same_ver[i] = _warmup_row(
+            same_ver[i]["as_of"],
+            drawdown_limit=None,
+            policy_ref={**v3_ref, "risk_policy_digest": "2" * 64},
+        )
+    assert judge(same_ver)["status"] == "failed"
+
+    # 4. Newer prefix version (4.0 -> 3.0) fails closed.
+    newer_prefix = _window_20(pre_count=6, session=session)
+    for i in range(6):
+        newer_prefix[i] = _warmup_row(
+            newer_prefix[i]["as_of"],
+            drawdown_limit=None,
+            policy_ref={
+                "risk_policy_id": "rp-pool-persona-paper-1",
+                "risk_policy_version": "4.0",
+                "risk_policy_digest": "4" * 64,
+            },
+        )
+    assert judge(newer_prefix)["status"] == "failed"
+
+    # 5. Different risk_policy_id between prefix and suffix fails closed.
+    diff_id = _window_20(pre_count=6, session=session)
+    for i in range(6):
+        diff_id[i] = _warmup_row(
+            diff_id[i]["as_of"],
+            drawdown_limit=None,
+            policy_ref={
+                "risk_policy_id": "rp-other-pool",
+                "risk_policy_version": "2.0",
+                "risk_policy_digest": "2" * 64,
+            },
+        )
+    assert judge(diff_id)["status"] == "failed"
+
+    # 6. Missing or non-numeric version or missing digest fails closed.
+    for bad_ref in (
+        {"risk_policy_id": "rp-pool-persona-paper-1", "risk_policy_version": "v-old", "risk_policy_digest": "2" * 64},
+        {"risk_policy_id": "rp-pool-persona-paper-1", "risk_policy_version": "2.0"},
+        {"risk_policy_id": "rp-pool-persona-paper-1", "risk_policy_digest": "2" * 64},
+    ):
+        malformed = _window_20(pre_count=6, session=session)
+        malformed[0] = _warmup_row(malformed[0]["as_of"], drawdown_limit=None, policy_ref=bad_ref)
+        assert judge(malformed)["status"] == "failed"
+
+    # 7. Prefix row carrying policy_unavailable fails closed.
+    with_unavail = _window_20(pre_count=6, session=session)
+    with_unavail[1] = _warmup_row(
+        with_unavail[1]["as_of"],
+        drawdown_limit=None,
+        policy_unavailable={"reason": "RiskPolicyError", "observed_at": "2026-11-30T06:30:00Z"},
+    )
+    assert judge(with_unavail)["status"] == "failed"

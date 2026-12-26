@@ -1270,3 +1270,194 @@ def test_reproduce_51912494104_pre_and_post_v3_window_then_pass_at_20(tmp_path, 
     assert report_29["verdict"] == "passed"
     assert report_29["pools"][0]["failures"] == []
     assert report_29["pools"][0]["pending"] == []
+
+
+def test_same_day_flat_risk_policy_error_before_resolved_v3_converges_in_both_orders(tmp_path):
+    """Finding 1: 06:30Z RiskPolicyError before 06:00Z resolved v3.0 preserves v3.0 limits and failure."""
+    day = date(2026, 12, 7)
+    resolved_v3 = _idle_state_snapshot(
+        day,
+        created=f"{day.isoformat()}T06:00:00Z",
+        limit=0.15,
+        risk_off=0.05,
+        digest="3" * 64,
+    )
+    resolved_v3["event_id"] = "rss-v3-0600"
+    resolved_v3["metadata"]["risk_policy_facts"]["risk_policy_version"] = "3.0"
+    resolved_v3["metadata"]["risk_policy_facts"]["drawdown_warn"] = 0.025
+
+    error_late = _idle_state_snapshot(
+        day,
+        created=f"{day.isoformat()}T06:30:00Z",
+        limit=0.15,
+        risk_off=None,
+        digest="3" * 64,
+    )
+    error_late["event_id"] = "rss-err-0630"
+    error_late["metadata"]["risk_policy_facts"] = {"unavailable_reason": "RiskPolicyError"}
+
+    store_fwd = RuntimeSummaryProjectionStore(path=str(tmp_path / "fwd.json"))
+    raw_fwd = store_fwd.project_event(copy.deepcopy(resolved_v3))
+    raw_fwd = store_fwd.project_event(copy.deepcopy(error_late))
+    (row_fwd,) = store_fwd.get("rt-3252fa75")["pool_risk_snapshots"]
+
+    store_rev = RuntimeSummaryProjectionStore(path=str(tmp_path / "rev.json"))
+    raw_rev = store_rev.project_event(copy.deepcopy(error_late))
+    raw_rev = store_rev.project_event(copy.deepcopy(resolved_v3))
+    (row_rev,) = store_rev.get("rt-3252fa75")["pool_risk_snapshots"]
+
+    for row, raw in ((row_fwd, raw_fwd), (row_rev, raw_rev)):
+        assert row["drawdown_limit"] == 0.05
+        assert row["drawdown_warn_limit"] == 0.025
+        assert row["gross_limit"] == 0.15
+        assert row["ladder_state"] == "normal"
+        assert row["drawdown_utilisation"] == 0.0
+        assert row["policy_ref"]["risk_policy_version"] == "3.0"
+        assert row["policy_unavailable"] == {
+            "reason": "RiskPolicyError",
+            "observed_at": f"{day.isoformat()}T06:30:00Z",
+        }
+        assert raw[prs.POLICY_KEY]["risk_policy_version"] == "3.0"
+        assert raw[prs.POLICY_KEY]["drawdown_risk_off"] == 0.05
+        assert raw[prs.POLICY_KEY]["_unavailable"] == {
+            "reason": "RiskPolicyError",
+            "observed_at": f"{day.isoformat()}T06:30:00Z",
+        }
+
+    comparable = lambda r: {k: v for k, v in r.items() if k not in ("previous_digest", "revision")}
+    assert comparable(row_fwd) == comparable(row_rev)
+
+    # Replaying either event after convergence is idempotent.
+    raw_before = store_rev.project_event({**copy.deepcopy(error_late), "event_id": "rss-err-replay"})
+    raw_after = store_rev.project_event({**copy.deepcopy(resolved_v3), "event_id": "rss-v3-replay"})
+    assert raw_before[prs.ROWS_KEY] == raw_after[prs.ROWS_KEY]
+
+
+def test_direct_day_event_overrides_future_backfill_and_keeps_day_policy(tmp_path):
+    """Finding 2: direct Dec 4 v2.0 event supersedes Dec 7 v3.0 backfill; later backfills skip it."""
+    day_dec4, day_dec7, day_dec8 = date(2026, 12, 4), date(2026, 12, 7), date(2026, 12, 8)
+    effective_at = "2026-12-04T00:00:00Z"
+
+    dec7_v3 = _idle_state_snapshot(
+        day_dec7,
+        created=f"{day_dec7.isoformat()}T06:00:00Z",
+        effective_at=effective_at,
+        limit=0.15,
+        risk_off=0.05,
+        digest="3" * 64,
+    )
+    dec7_v3["event_id"] = "rss-dec7-v3"
+    dec7_v3["metadata"]["risk_policy_facts"]["risk_policy_version"] = "3.0"
+    dec7_v3["metadata"]["risk_policy_facts"]["drawdown_warn"] = 0.025
+
+    dec4_v2 = _idle_state_snapshot(
+        day_dec4,
+        created=f"{day_dec4.isoformat()}T06:00:00Z",
+        effective_at=effective_at,
+        limit=0.15,
+        risk_off=None,
+        digest="2" * 64,
+    )
+    dec4_v2["event_id"] = "rss-dec4-v2"
+    dec4_v2["metadata"]["risk_policy_facts"]["risk_policy_version"] = "2.0"
+    dec4_v2["metadata"]["risk_policy_facts"].pop("drawdown_risk_off", None)
+    dec4_v2["metadata"]["risk_policy_facts"].pop("drawdown_warn", None)
+
+    dec8_v3 = _idle_state_snapshot(
+        day_dec8,
+        created=f"{day_dec8.isoformat()}T06:00:00Z",
+        effective_at=effective_at,
+        limit=0.15,
+        risk_off=0.05,
+        digest="3" * 64,
+    )
+    dec8_v3["event_id"] = "rss-dec8-v3"
+    dec8_v3["metadata"]["risk_policy_facts"]["risk_policy_version"] = "3.0"
+    dec8_v3["metadata"]["risk_policy_facts"]["drawdown_warn"] = 0.025
+
+    store = RuntimeSummaryProjectionStore(path=str(tmp_path / "bf.json"))
+    store.project_event(copy.deepcopy(dec7_v3))
+    raw_after_dec4 = store.project_event(copy.deepcopy(dec4_v2))
+    by_day = {r["as_of"]: r for r in store.get("rt-3252fa75")["pool_risk_snapshots"]}
+    assert by_day[day_dec4.isoformat()]["drawdown_limit"] is None
+    assert by_day[day_dec4.isoformat()]["nulls"]["drawdown_limit"] == "policy_drawdown_risk_off_missing"
+    assert by_day[day_dec4.isoformat()]["policy_ref"]["risk_policy_version"] == "2.0"
+    assert by_day[day_dec7.isoformat()]["drawdown_limit"] == 0.05
+    assert raw_after_dec4[prs.POLICY_KEY]["risk_policy_version"] == "3.0"
+
+    # A subsequent Dec 8 v3.0 event must NOT overwrite Dec 4's direct v2.0 row.
+    store.project_event(copy.deepcopy(dec8_v3))
+    by_day = {r["as_of"]: r for r in store.get("rt-3252fa75")["pool_risk_snapshots"]}
+    assert by_day[day_dec4.isoformat()]["drawdown_limit"] is None
+    assert by_day[day_dec4.isoformat()]["policy_ref"]["risk_policy_version"] == "2.0"
+    assert by_day[day_dec7.isoformat()]["drawdown_limit"] == 0.05
+    assert by_day[day_dec8.isoformat()]["drawdown_limit"] == 0.05
+
+    # Same-digest backfill promotion: Dec 7 v3.0 backfill -> Dec 4 06:00Z direct v3.0 -> Dec 4 06:30Z v4.0 succeeds.
+    promo = RuntimeSummaryProjectionStore(path=str(tmp_path / "promo.json"))
+    promo.project_event(copy.deepcopy(dec7_v3))
+    dec4_v3 = copy.deepcopy(dec7_v3)
+    dec4_v3["event_id"] = "rss-dec4-v3"
+    dec4_v3["created_at"] = f"{day_dec4.isoformat()}T06:00:00Z"
+    promo.project_event(dec4_v3)
+    dec4_v4 = copy.deepcopy(dec4_v3)
+    dec4_v4["event_id"] = "rss-dec4-v4"
+    dec4_v4["created_at"] = f"{day_dec4.isoformat()}T06:30:00Z"
+    dec4_v4["metadata"]["risk_policy_facts"]["risk_policy_version"] = "4.0"
+    dec4_v4["metadata"]["risk_policy_facts"]["risk_policy_digest"] = "4" * 64
+    dec4_v4["metadata"]["risk_policy_facts"]["drawdown_risk_off"] = 0.08
+    promo.project_event(dec4_v4)
+    promo_by_day = {r["as_of"]: r for r in promo.get("rt-3252fa75")["pool_risk_snapshots"]}
+    assert promo_by_day[day_dec4.isoformat()]["policy_ref"]["risk_policy_version"] == "4.0"
+    assert promo_by_day[day_dec4.isoformat()]["drawdown_limit"] == 0.08
+    assert promo_by_day[day_dec7.isoformat()]["policy_ref"]["risk_policy_version"] == "3.0"
+
+
+def test_same_day_same_digest_advances_observed_at_blocking_delayed_v2(tmp_path):
+    """Finding 3: 05:35Z v3.0 -> 06:00Z identical v3.0 -> delayed 05:50Z v2.0 keeps v3.0 at revision 1."""
+    day = date(2026, 12, 7)
+    v3_0535 = _idle_state_snapshot(
+        day,
+        created=f"{day.isoformat()}T05:35:00Z",
+        limit=0.15,
+        risk_off=0.05,
+        digest="3" * 64,
+    )
+    v3_0535["event_id"] = "rss-v3-0535"
+    v3_0535["metadata"]["risk_policy_facts"]["risk_policy_version"] = "3.0"
+    v3_0535["metadata"]["risk_policy_facts"]["drawdown_warn"] = 0.025
+
+    v3_0600 = copy.deepcopy(v3_0535)
+    v3_0600["event_id"] = "rss-v3-0600"
+    v3_0600["created_at"] = f"{day.isoformat()}T06:00:00Z"
+
+    v2_0550 = _idle_state_snapshot(
+        day,
+        created=f"{day.isoformat()}T05:50:00Z",
+        limit=0.15,
+        risk_off=None,
+        digest="2" * 64,
+    )
+    v2_0550["event_id"] = "rss-v2-0550"
+    v2_0550["metadata"]["risk_policy_facts"]["risk_policy_version"] = "2.0"
+    v2_0550["metadata"]["risk_policy_facts"].pop("drawdown_risk_off", None)
+    v2_0550["metadata"]["risk_policy_facts"].pop("drawdown_warn", None)
+
+    store = make(tmp_path)
+    raw_1 = store.project_event(copy.deepcopy(v3_0535))
+    raw_2 = store.project_event(copy.deepcopy(v3_0600))
+    assert raw_2[prs.ROWS_KEY][0]["_observed_at"] == f"{day.isoformat()}T06:00:00Z"
+    assert raw_2[prs.ROWS_KEY][0]["revision"] == 1
+    assert "previous_digest" not in raw_2[prs.ROWS_KEY][0]
+    assert raw_2[prs.ROWS_KEY][0]["digest"] == raw_1[prs.ROWS_KEY][0]["digest"]
+
+    raw_3 = store.project_event(copy.deepcopy(v2_0550))
+    (row,) = store.get("rt-3252fa75")["pool_risk_snapshots"]
+    assert row["drawdown_limit"] == 0.05
+    assert row["drawdown_warn_limit"] == 0.025
+    assert row["ladder_state"] == "normal"
+    assert row["policy_ref"]["risk_policy_version"] == "3.0"
+    assert row["revision"] == 1
+    assert "previous_digest" not in row
+    assert raw_3[prs.POLICY_KEY]["risk_policy_version"] == "3.0"
+    assert raw_3[prs.POLICY_KEY]["drawdown_risk_off"] == 0.05
