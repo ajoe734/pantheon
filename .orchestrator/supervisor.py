@@ -2689,6 +2689,26 @@ def request_delivery_health_refresh(state: dict[str, Any]) -> bool:
     return True
 
 
+def _merge_delivery_health_targets(
+    targets: dict[str, dict[str, Any]],
+    demands: Iterable[Mapping[str, Any]],
+    limit: int,
+) -> None:
+    """Keep first-demand order, including capacity upgrades after the cap."""
+    for raw in demands:
+        if not isinstance(raw, Mapping) or raw.get("scope") != "endpoint":
+            continue
+        endpoint_id = normalize_agent_id(str(raw.get("id") or ""))
+        if not endpoint_id:
+            continue
+        if endpoint_id not in targets:
+            if len(targets) >= limit:
+                continue
+            targets[endpoint_id] = {"scope": "endpoint", "id": endpoint_id}
+        if raw.get("check_capacity"):
+            targets[endpoint_id]["check_capacity"] = True
+
+
 def probe_demanded_delivery_health(
     config: dict[str, Any],
     demands: Iterable[Mapping[str, Any]],
@@ -2698,26 +2718,20 @@ def probe_demanded_delivery_health(
 ) -> list[dict[str, Any]]:
     """Observe only exact endpoints requested by the pure evaluator.
 
-    This is deliberately post-delivery I/O.  A stale lane is fail-closed for
-    the current cycle, but a fresh healthy lane never waits for another
-    provider CLI subprocess before its queue intent is launched.  Account
+    A stale lane stays closed until a fresh observation is committed and
+    queue admission is re-evaluated. Healthy lanes launch first. Account
     capacity is evidenced through the endpoint that made the request; there
     is no separate account probe or old pause-recovery scheduler.
     """
 
     max_refresh = delivery_health_settings(config)["refresh_max_per_cycle"]
-    # Bound distinct endpoints, but merge later requests for an admitted one.
-    requests: dict[str, bool] = {}
-    for raw in demands:
-        if not isinstance(raw, Mapping) or raw.get("scope") != "endpoint":
-            continue
-        endpoint_id = normalize_agent_id(str(raw.get("id") or ""))
-        if endpoint_id and (endpoint_id in requests or len(requests) < max_refresh):
-            requests[endpoint_id] = requests.get(endpoint_id, False) or bool(raw.get("check_capacity"))
+    requests: dict[str, dict[str, Any]] = {}
+    _merge_delivery_health_targets(requests, demands, max_refresh)
 
     health = runtime_delivery_health(state) if state is not None else {}
     observations: list[dict[str, Any]] = []
-    for endpoint_id, check_capacity in requests.items():
+    for endpoint_id, target in requests.items():
+        check_capacity = bool(target.get("check_capacity"))
         provider_id = agent_provider_key(config, endpoint_id)
         account_id = provider_account_id(config, provider_id)
         if not provider_id or not account_id:
@@ -18515,7 +18529,6 @@ def run_once(
             int(ready_dispatch_settings(config).get("max_dispatches_per_tick", 4) or 0),
         )
         queued_health_refresh_demand: list[dict[str, str]] = []
-        probed_health_keys: set[tuple[Any, Any]] = set()
         launched_count = 0
         # This cache is intentionally scoped to one supervisor cycle.  It
         # provides one exact remote base per repository without creating a
@@ -18554,10 +18567,20 @@ def run_once(
                     launched_count += 1
                 if not delivery_changed or not delivery_outcome.get("launched", False):
                     break
+            # Spend one cycle budget in queue-first order. Merge the plan
+            # before probing so it can upgrade an immediate capacity check.
+            refresh_limit = delivery_health_settings(config)["refresh_max_per_cycle"]
+            health_targets: dict[str, dict[str, Any]] = {}
+            _merge_delivery_health_targets(health_targets, queued_health_refresh_demand, refresh_limit)
+            immediate_count = len(health_targets)
+            _merge_delivery_health_targets(
+                health_targets, dispatch_plan.get("health_refresh_targets", []), refresh_limit
+            )
+            ordered_targets = list(health_targets.values())
             # When queued work hit expired delivery_health evidence, refresh
             # and retry launch immediately before slow maintenance so a long
             # maintenance pass cannot starve healthy lanes past the TTL.
-            if queued_health_refresh_demand:
+            if immediate_count:
                 immediate_health_snapshot = _safe_phase(
                     "load_immediate_health_runtime_snapshot",
                     load_runtime_state_snapshot,
@@ -18568,7 +18591,7 @@ def run_once(
                     immediate_health_snapshot = {}
                 immediate_health_observations = probe_demanded_delivery_health(
                     config,
-                    queued_health_refresh_demand,
+                    ordered_targets[:immediate_count],
                     quiet=quiet,
                     state=immediate_health_snapshot,
                 )
@@ -18581,11 +18604,6 @@ def run_once(
                     )
                 )
                 changed = immediate_health_changed or changed
-                probed_health_keys.update(
-                    (item.get("scope"), item.get("id"))
-                    for item in queued_health_refresh_demand
-                    if isinstance(item, Mapping)
-                )
                 if (
                     immediate_health_observations
                     and launched_count < max_delivery_launches
@@ -18699,14 +18717,7 @@ def run_once(
         # Probe any remaining plan-driven targets after slow maintenance so
         # their evidence TTL starts fresh for the next cycle rather than
         # expiring during projection prefetch or maintenance.
-        remaining_health_targets = [
-            target
-            for target in dispatch_plan.get("health_refresh_targets", [])
-            if not (
-                isinstance(target, Mapping)
-                and (target.get("scope"), target.get("id")) in probed_health_keys
-            )
-        ]
+        remaining_health_targets = ordered_targets[immediate_count:]
         if remaining_health_targets:
             post_maintenance_health_snapshot = _safe_phase(
                 "load_post_maintenance_health_runtime_snapshot",

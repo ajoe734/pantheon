@@ -13982,14 +13982,9 @@ class RuntimeAndFailureSemanticsTests(unittest.TestCase):
         self.assertNotIn("dispatch_chair_review", source)
         self.assertNotIn("discussion_planning", source)
 
-    def test_run_once_refreshes_expired_health_and_retries_before_maintenance(self) -> None:
+    def _run_health_cycle(self, plan_targets, *, limit=4):
         events: list[str] = []
         process_calls = 0
-        probed_batches: list[list[dict[str, str]]] = []
-        plan_targets = [
-            {"scope": "endpoint", "id": "claude"},
-            {"scope": "endpoint", "id": "antigravity"},
-        ]
 
         def fake_process_queue(_config, _state, *, delivery_outcome=None, health_refresh_demand=None, **_kwargs):
             nonlocal process_calls
@@ -13997,7 +13992,7 @@ class RuntimeAndFailureSemanticsTests(unittest.TestCase):
             events.append(f"process_queue:{process_calls}")
             if process_calls == 1:
                 if health_refresh_demand is not None:
-                    health_refresh_demand.append({"scope": "endpoint", "id": "claude"})
+                    health_refresh_demand.append({"scope": "endpoint", "id": "codex"})
                 if delivery_outcome is not None:
                     delivery_outcome["launched"] = False
                 return False
@@ -14005,10 +14000,11 @@ class RuntimeAndFailureSemanticsTests(unittest.TestCase):
                 delivery_outcome["launched"] = True
             return True
 
-        def fake_probe(_config, targets, **_kwargs):
-            probed_batches.append(list(targets))
-            events.append("probe:" + ",".join(t["id"] for t in targets))
-            return [{"endpoint_id": t["id"], "account_id": t["id"], "probe": {"ready": True}} for t in targets]
+        def fake_probe(_config, provider, **kwargs):
+            events.append("probe:" + provider)
+            if kwargs.get("check_capacity"):
+                events.append("capacity:" + provider)
+            return {"ready": True}
 
         def fake_commit(_config, observations):
             events.append("commit:" + ",".join(o["endpoint_id"] for o in observations))
@@ -14022,11 +14018,9 @@ class RuntimeAndFailureSemanticsTests(unittest.TestCase):
             return fn({})
 
         from contextlib import ExitStack
-        config = {
-            "supervisor": {"max_dispatches_per_tick": 2},
-            "paths": {"state_file": "/tmp/unused"},
-        }
         with ExitStack() as stack:
+            config = config_fixture(Path(stack.enter_context(tempfile.TemporaryDirectory())))
+            config["delivery_health"] = {"refresh_max_per_cycle": limit}
             for name, kw in (
                 ("load_runtime_state_snapshot", {"return_value": {"supervisor": {}}}),
                 ("write_supervisor_pid", {"return_value": None}),
@@ -14043,7 +14037,7 @@ class RuntimeAndFailureSemanticsTests(unittest.TestCase):
                 ("_run_dispatch_plan_transaction", {"side_effect": lambda _c, fn, **_kw: fn({})}),
                 ("reserve_dispatch_plan", {"return_value": False}),
                 ("process_queue", {"side_effect": fake_process_queue}),
-                ("probe_demanded_delivery_health", {"side_effect": fake_probe}),
+                ("probe_provider_auth", {"side_effect": fake_probe}),
                 ("commit_delivery_health_observations", {"side_effect": fake_commit}),
                 ("drain_assistant_dev_packet_inbox", {"return_value": False}),
                 ("continue_or_skip_empty", {"return_value": None}),
@@ -14061,16 +14055,33 @@ class RuntimeAndFailureSemanticsTests(unittest.TestCase):
                 stack.enter_context(mock.patch.object(supervisor, name, **kw))
             supervisor.run_once(config, quiet=True)
 
-        self.assertEqual(probed_batches, [
-            [{"scope": "endpoint", "id": "claude"}],
-            [{"scope": "endpoint", "id": "antigravity"}],
+        return events
+
+    def test_run_once_refreshes_expired_health_and_retries_before_maintenance(self) -> None:
+        events = self._run_health_cycle([
+            {"scope": "endpoint", "id": "codex"},
+            {"scope": "endpoint", "id": "codex2"},
         ])
-        self.assertLess(events.index("process_queue:1"), events.index("probe:claude"))
-        self.assertLess(events.index("probe:claude"), events.index("commit:claude"))
-        self.assertLess(events.index("commit:claude"), events.index("process_queue:2"))
-        self.assertLess(events.index("process_queue:2"), events.index("maintenance"))
-        self.assertLess(events.index("maintenance"), events.index("probe:antigravity"))
-        self.assertLess(events.index("probe:antigravity"), events.index("commit:antigravity"))
+        self.assertEqual(events, [
+            "process_queue:1", "probe:codex", "commit:codex",
+            "process_queue:2", "process_queue:3", "maintenance",
+            "probe:codex2", "commit:codex2",
+        ])
+
+    def test_run_once_shares_health_probe_limit_across_maintenance(self) -> None:
+        events = self._run_health_cycle([
+            {"scope": "endpoint", "id": "codex2"},
+        ], limit=1)
+        self.assertEqual([e for e in events if e.startswith("probe:")], ["probe:codex"])
+        self.assertNotIn("commit:codex2", events)
+
+    def test_run_once_merges_planned_capacity_into_immediate_probe(self) -> None:
+        events = self._run_health_cycle([
+            {"scope": "endpoint", "id": "codex2"},
+            {"scope": "endpoint", "id": "Codex", "check_capacity": True},
+        ], limit=2)
+        self.assertEqual([e for e in events if e.startswith("probe:")], ["probe:codex", "probe:codex2"])
+        self.assertLess(events.index("capacity:codex"), events.index("commit:codex"))
 
     def test_run_once_prunes_existing_approvals_before_worker_polling(self) -> None:
         source = inspect.getsource(supervisor.run_once)
