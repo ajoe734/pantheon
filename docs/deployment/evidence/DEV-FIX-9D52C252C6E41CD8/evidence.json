@@ -1,0 +1,45 @@
+{
+  "task_id": "DEV-FIX-9D52C252C6E41CD8",
+  "problem": "audited-reviewer-roundtrip-continuity",
+  "base": "1edac0310b6526342c6c15a70cd34e28200b24e5",
+  "required_ancestor": "64ed7ad1d2c2fb4ca537b9d0133e9b969a84099e",
+  "code_and_tests": "d911b9c42ce1c93e27eb4a18b492cc73b1d4b21c",
+  "original_task": "INTRADAY-CLOSE-CAPTURE-ODD-LOT-BASIS-20261225-DEV-6",
+  "resume": "After independent review, required CI and merge, Supervisor verifies the active command runtime contains this change before retrying handoff on the original #9380 branch. Its commits, review history and external acceptance remain with the original task.",
+  "callers": [
+    "command_handoff checks each task commit via reject_owner_trailer_mismatch_at_handoff. The done preflight checks the delivery via collect_done_delivery_metadata. Both use _verified_done_owner_reassignment, the sole site of the equal-reviewer rejection.",
+    "The owner walk starts at delivery time. The reviewer walk starts at the first owner change. Each observed pair must continue from the preceding pair, including unchanged roles. Only changes count as hops. Ambiguous times and incorrect endpoints fail.",
+    "Other _walk_audited_role_chain callers retain their existing history lookup rules for stale reviewer trailers and merged-evidence reconciliation. No changes to event validation, author checks, review eligibility, approval identity or candidate admission."
+  ],
+  "replay": {
+    "fixture": "Isolated REG-002 board, command_assign, local Git commits, real activity rotation retaining one tail event, handoff and done commands with preflight. PR resolution uses a fixture and the remote merge requirement is disabled only in the isolated test.",
+    "owner": [
+      "Claude2",
+      "Claude",
+      "Antigravity2",
+      "Antigravity"
+    ],
+    "reviewer": [
+      "Codex",
+      "Antigravity",
+      "Claude",
+      "Codex"
+    ],
+    "before": "ae91a5d7a11b57e8de2fc93880a2e008d03c7d6e with original implementation, pytest -q scripts/test_ai_status.py -k reviewer_roundtrip_at_handoff --tb=short exited 1. Both commands refused the early commit before and after rotation. Done raised 'reviewer continuity is not explained by the audited reassignment chain'.",
+    "after": "Both entries accept the 05:00 UTC Claude2 commit with three hops and the 06:30 Claude commit with two hops. The first reassignment is at 06:00. A 06:30 Claude2 commit is refused. The unchanged-reviewer path requires the matching role. A matching current author and reviewer need no reassignment.",
+    "negative": "Missing owner or reviewer hops, altered message, invalid actor or digest, disconnected first reviewer change, intermediate gap, ties and incorrect endpoints are rejected on live and split archive/tail logs."
+  },
+  "verification": [
+    "pytest -q scripts/test_ai_status.py -k 'reviewer_roundtrip or prior_owner_reassignment or same_family_author or stale_reviewer_after_drift or unaudited_reviewer_drift or handoff_refuses_prior_owner_trailer' --tb=short passed 14 tests and 86 subtests.",
+    "pytest -q .orchestrator/rewrite/test_dev_closeout_owner_family.py scripts/git/test_task_review_merge_gate.py --tb=short passed 155 tests and 241 subtests.",
+    "TMPDIR=<fresh temporary Git parent> python3 -m pytest -q scripts/test_ai_status.py --tb=short passed 591 tests and 565 subtests, exit 0."
+  ],
+  "environment": "The first full status suite run had 3 archive index failures at task_archive.py:949. The host has a pre-existing empty /tmp/.git. The repeat uses a fresh temporary Git parent with one empty fixture commit under the worker TMPDIR. The host directory is unchanged.",
+  "runtime_budget": {
+    "new_or_changed_persistent_writers": 0,
+    "new_jobs_or_emitters": 0,
+    "additional_hosted_bytes_per_day": 0,
+    "scope": "In-memory verification only. Test data is temporary and cleaned by the test harness and worker."
+  },
+  "manifest_sync_required": false
+}
