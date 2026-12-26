@@ -32,6 +32,8 @@ cd pantheon
 git submodule update --init --recursive
 ```
 
+**Other project hosts:** you may be able to log in to the hosts of the other projects. Before any `ssh` to one of them, read "Other project hosts" in `AGENTS.md`: read only, and changes go through a card on that project's own board.
+
 ## 1. Canonical Truth
 
 Read these in order before starting work:
