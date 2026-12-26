@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import tempfile
 import uuid
+from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, List, Optional
 from unittest.mock import MagicMock, patch
 
@@ -1729,3 +1730,73 @@ def test_shared_health_projection_surfaces_collector_pause_reason_distinct_from_
     ):
         assert bff_client.get(path).status_code == 401
         assert bff_client.get(path, headers=VIEWER_HEADERS).status_code == 200
+
+
+# ==============================================================================
+# COLLECTOR OFFERING, RECORD FRESHNESS AND DATASET NAMES
+# ==============================================================================
+
+
+def test_unoffered_source_reports_offering_and_reason_on_detail_and_list(
+    bff_client: TestClient, fake_client: FakeSourceManagementClient
+) -> None:
+    fake_client.seed_source("src-dgbas", lifecycle_state="enabled")
+    fake_client.observed["src-dgbas"].update(
+        reasons=["collector_source_partial:missing_credential", "source:collector_offering"],
+        last_run={
+            "collector_offered": False,
+            "collector_status": "partial",
+            "offering_reason": "missing_credential",
+        },
+    )
+
+    data = bff_client.get("/bff/management/data-sources/src-dgbas", headers=OPERATOR_HEADERS).json()["data"]
+    listed = bff_client.get("/bff/management/data-sources", headers=OPERATOR_HEADERS).json()["data"]["items"][0]
+
+    expected = {"offered": False, "reason": "missing_credential", "collector_status": "partial"}
+    health = data["lineage_summary"]["health"]
+    assert data["observed"]["collector_offering"] == expected
+    assert health["collector_offering"] == expected
+    assert data["observed"]["health_state"] == health["health_state"] == "degraded"
+    assert health["paused"] is False and health["pause_reasons"] is None
+    assert listed["lineage_summary"]["health"] == health
+    assert listed["observed"] == data["observed"]
+
+
+def test_source_without_offering_verdict_reports_null(
+    bff_client: TestClient, fake_client: FakeSourceManagementClient
+) -> None:
+    fake_client.seed_source("src-plain", lifecycle_state="enabled")
+    data = bff_client.get("/bff/management/data-sources/src-plain", headers=OPERATOR_HEADERS).json()["data"]
+
+    expected = {"offered": None, "reason": None, "collector_status": None}
+    assert data["observed"]["collector_offering"] == expected
+    assert data["lineage_summary"]["health"]["collector_offering"] == expected
+    assert data["observed"]["health_state"] == "healthy"
+    assert data["lineage_summary"]["health"]["paused"] is False
+
+
+def test_detail_age_follows_latest_ingestion_and_keeps_dataset_names(
+    bff_client: TestClient, fake_client: FakeSourceManagementClient
+) -> None:
+    now = datetime.now(timezone.utc).replace(microsecond=0)
+    record_at = (now - timedelta(days=32)).isoformat()
+    ingested_at = (now - timedelta(days=10)).isoformat()
+    fake_client.seed_source("src-ndc", lifecycle_state="enabled")
+    fake_client.observed["src-ndc"]["freshness"] = {
+        "status": "stale",
+        "stale": True,
+        "source_timestamp": record_at,
+        "last_success_at": ingested_at,
+        "age_seconds": 32 * 86400,
+    }
+
+    data = bff_client.get("/bff/management/data-sources/src-ndc", headers=OPERATOR_HEADERS).json()["data"]
+
+    for freshness in (data["observed"]["freshness"], data["lineage_summary"]["health"]["freshness"]):
+        assert freshness["last_record_at"] == record_at
+        assert freshness["last_ingested_at"] == ingested_at
+        assert 10 * 86400 <= freshness["age_seconds"] < 11 * 86400
+        assert freshness["status"] == "stale"
+    assert data["lineage_summary"]["datasets"] == ["stock_day_all"]
+    assert data["instance"]["datasets"] == [{"dataset_id": "stock_day_all", "dataset_class": "market_daily"}]

@@ -5,7 +5,8 @@
 Only GETs are sent (plus persona_day's existing viewer dev-login exchange). It never calls evaluate,
 training, approval or any write, and it judges nothing: run the checker on --out for a verdict.
 A file that cannot be read whole is left out and listed with a fixed code; nothing is derived,
-filtered down or filled in. Stdout carries counts, hashes, versions and codes only.
+filtered down or filled in. A roster and run listings that name different jobs are both kept and
+listed as runs.incomplete_roster. Stdout carries counts, hashes, versions and codes only.
 
 Environment: ACCEPTANCE_BFF_URL, ACCEPTANCE_VIEWER_CLIENT_ID, ACCEPTANCE_VIEWER_CLIENT_SECRET;
 optional ACCEPTANCE_REGISTRY_URL and ACCEPTANCE_REGISTRY_TOKEN (an existing Registry read identity).
@@ -175,6 +176,17 @@ def runs(root):
     return listings
 
 
+def roster_covers_runs(roster, listings):
+    """The roster contract of regime_hosted.natural_runs: one distinct job per persona, one listing per job."""
+    ids = [p["persona_id"] for p in roster["personas"]]
+    jobs = roster["jobs"]
+    mapped = list(jobs.values())
+    if not all(isinstance(v, str) and v for v in ids + mapped):
+        return False
+    return (len(ids) == len(jobs) == len(set(mapped)) and set(ids) == set(jobs)
+            and set(listings) == set(mapped))
+
+
 def evaluations(root, tenant):
     receipts = original(root, "evaluations")
     need(isinstance(receipts, list), "invalid_payload")
@@ -246,9 +258,11 @@ def capture(*, bff, registry, tenant, session, out, originals=None):
             "market_states", []) if isinstance(s, dict)}),
         "models": sorted(str(e.get("version")) for e in data.get("models", [])),
     }
+    missing = [f"{n}.{f['code']}" for n, f in files.items() if f["status"] == "missing"]
+    if "roster" in data and "runs" in data and not roster_covers_runs(data["roster"], data["runs"]):
+        missing.append("runs.incomplete_roster")
     return {"report": "regime-capture-v1", "session": session, "tenant": tenant,
-            "complete": len(data) == len(steps), "files": files, "counts": counts,
-            "missing": sorted(f"{n}.{f['code']}" for n, f in files.items() if f["status"] == "missing"),
+            "complete": not missing, "files": files, "counts": counts, "missing": sorted(missing),
             "model_status": model_status(registry, tenant), "versions": versions}
 
 
