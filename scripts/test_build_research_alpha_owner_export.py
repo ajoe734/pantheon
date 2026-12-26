@@ -620,13 +620,67 @@ def test_native_task_reduction(native_rows, index):
     assert "constraints" not in task
 
 
-def test_collect_cli_mixed_native_tasks(owners, raw, native_rows, snapshot, tmp_path):
-    url, _, seen, tenants = owners
+@pytest.mark.parametrize("index,changes", [
+    (0, {"constraints": None}), (1, {"constraints": []}), (0, {"constraints": ""}),
+    (0, {"task_type": "ordinary"}), (0, {"tenant_id": None}), (1, {"tenant_id": "other"}),
+    (0, {"task_id": "ordinary"}), (0, {"metadata": {"dataset_lineage": {}}}),
+    (1, {"query_plan": None}), (1, {"query_plan": {"tenant_id": "tenant-a"}}),
+    (0, {"latest_run": None}), (1, {"run_count": 0}), (0, {"is_non_real": False}),
+])
+def test_native_task_requires_owner_shape(native_rows, index, changes):
+    with pytest.raises(builder.check.Invalid):
+        builder._research_row({**native_rows[index], **changes}, task=True)
+
+
+def test_conventional_tasks_still_require_constraints(raw):
+    for index in (0, 3):
+        task = raw["tasks"]["body"][index]
+        del task["constraints"]
+        with pytest.raises(builder.check.Invalid, match="tasks.constraints"):
+            builder.build_export(raw, "tenant-a")
+        task["constraints"] = {"data_scope": "test", "tenant_id": "tenant-a"}
+        assert builder._research_row(task, task=True)["constraints"] == task["constraints"]
+
+
+@pytest.fixture
+def mixed_raw(raw, native_rows):
     rapid, plan, run = native_rows
     raw["tasks"]["body"].extend([rapid, plan])
     raw["tasks"].update(total=11, export_total=9)
     raw["runs"]["body"].append(run)
     raw["runs"].update(total=5, export_total=4)
+    return raw
+
+
+@pytest.mark.parametrize("index,field", [(1, "status"), (0, "created_at")])
+def test_native_task_missing_required_field(mixed_raw, native_rows, index, field):
+    del native_rows[index][field]
+    with pytest.raises(KeyError, match=field):
+        builder.build_export(mixed_raw, "tenant-a")
+
+
+@pytest.mark.parametrize("index,path,value,error", [
+    (0, "metadata.tenantId", "other", "conflicting_tenant"),
+    (0, "metadata.dataset_lineage.tenant_id", "other", "conflicting_tenant"),
+    (1, "query_plan.tenant_id", "other", "tasks.constraints"),
+    (2, "tenant_id", "other", "ownership"),
+    (2, "metadata.dataset_lineage.persona_ids", ["unknown"], "missing_lineage"),
+    (0, "metadata.dataset_lineage.persona_ids", "test", "persona_ids"),
+    (1, "tenant_id", "other", "tasks.total"),
+])
+def test_native_task_rejects_invalid_capture(mixed_raw, native_rows, index, path, value, error):
+    record = native_rows[index]
+    *parents, key = path.split(".")
+    for parent in parents:
+        record = record[parent]
+    record[key] = value
+    with pytest.raises(builder.check.Invalid, match=error):
+        builder.build_export(mixed_raw, "tenant-a")
+
+
+def test_collect_cli_mixed_native_tasks(owners, mixed_raw, snapshot, tmp_path):
+    url, _, seen, tenants = owners
+    raw = mixed_raw
     original = deepcopy(raw)
     work = tmp_path / "cli"
     work.mkdir()
@@ -636,22 +690,28 @@ def test_collect_cli_mixed_native_tasks(owners, raw, native_rows, snapshot, tmp_
     assert {(token, tenant) for _, token, tenant in seen} == {("read-token", "tenant-a")}
     assert set(tenants) == {"tenant-a"}
     assert all(s not in result.stdout + result.stderr for s in
-               ("private", "read-token", "artifact_checksum", "query_plan\":", "ledger-foreign"))
+               ("private", "read-token", "artifact_checksum", '"query_plan"', "ledger-foreign"))
     export = json.loads(result.stdout)
     full = builder.build_export(raw, "tenant-a")
+    reads = builder.collect_reads("https://research.internal", "read-token", "tenant-a",
+                                  fetch=_scoped_fetch(raw)[0])
     assert raw == original
     assert export["tasks"]["excluded_unscoped_count"] == 1
     for section, key, excluded in (("tasks", "task_id", {"unscoped", "external"}),
                                    ("runs", "run_id", {"outside"})):
         source = raw[section]
-        assert len(source["body"]) == source["total"]
+        assert len(source["body"]) == source["total"] == reads[section]["source_total"]
         scoped = [r for r in source["body"] if r[key] not in excluded]
+        assert scoped == reads[section]["body"]
+        assert reads[section]["total"] == reads[section]["export_total"] == source["export_total"]
         rows = export[section]["body"]
         assert rows == full[section]["body"]
         assert len(rows) == export[section]["total"] == source["export_total"] == len(scoped)
         for row, owner in zip(rows, scoped):
             for field in (key, "task_id", "tenant_id", "created_at", "status"):
                 assert row.get(field) == owner.get(field)
+            if section == "tasks":
+                assert row["constraints"].get("tenant_id") == owner.get("constraints", {}).get("tenant_id")
     assert export["tasks"]["body"][-2]["metadata"] == export["runs"]["body"][-1]["metadata"] == {
         "dataset_lineage": {"persona_ids": ["probe", "test"]}}
     assert {p["persona_id"] for p in export["personas"]["body"]} == {"probe", "test", "ledger-only"}

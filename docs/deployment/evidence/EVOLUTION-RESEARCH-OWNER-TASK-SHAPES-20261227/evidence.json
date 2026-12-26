@@ -1,0 +1,56 @@
+{
+  "task_id": "EVOLUTION-RESEARCH-OWNER-TASK-SHAPES-20261227",
+  "problem_register": "RC2 WP2.1, docs/operations/problem-register.md:1346. EVOLUTION-RESEARCH-HOSTED-ACCEPT-20261104 and EVOLUTION-RESEARCH-OWNER-TOTALS-20261222, following EVOLUTION-RESEARCH-OWNER-CAPTURE-20261226 (#9394).",
+  "reproduction": {
+    "base": "70f4b924f7698ac5d1c6a6231da7052e2584d620",
+    "incident": "State 51986167710 reported owner_capture_unavailable. The dispatch records 16 conventional tasks, 3 rapid_eval tasks and 6 collector plans on f393f43e81. The aggregate failure alone cannot establish which step failed on hosted dev.",
+    "fixture": "Local records only. intake_imitation_candidate writes an ExperimentTask and ExperimentRun to an isolated ResearchOrchestratorStore. QueryPlanStore.refresh and project_task produce the tenant plan. Neither task includes constraints.",
+    "command": "timeout 120 \"$PY\" -m pytest -q -p no:cacheprovider scripts/test_build_research_alpha_owner_export.py -k 'native_task' --tb=short",
+    "before": "Exit 1. Both native reductions raised tasks.constraints. The mixed --collect-url child exited 1 with invalid owner capture: tasks.constraints. Three failures.",
+    "after": "Exit 0. All three passed on the initial fix. The full suite below includes the expanded checks."
+  },
+  "contract": [
+    "Only a missing constraints key can enter the new branch. Require a top-level tenant_id and either rapid_eval with the intake handoff flag, candidate-bound task_id and dataset_lineage object, or collector_query_plan with a tenant-matching collector_query_plan.v1 plan. Check conflicting tenant stamps before reducing.",
+    "An empty constraints object in the export represents no constraint fields for DEV-3. Stored rows remain untouched. _pick keeps present scalar fields and _lineage retains persona identifiers without the rest of the metadata. No run adapter, dispatch mode, requested mode, update time or tenant is inferred.",
+    "Keep the #9394 read-only directory, owner authorization, tenant filtering, five-minute observation window, counts, size limits, Alpha classification and viewer unchanged."
+  ],
+  "verification": [
+    {
+      "command": "timeout 720 \"$PY\" -m pytest -q -p no:cacheprovider scripts/test_build_research_alpha_owner_export.py scripts/test_verify_research_alpha_owner_reads.py scripts/test_evolution_research_owner_readback.py --tb=short",
+      "result": "Exit 0, 325 passed and 15 deprecation warnings in 340.62 s. Includes ordinary and malformed constraints, missing fields, ambiguous or foreign ownership, viewer projections, missing persona, header/total disagreement, legacy parent handling, read denial, image binding, redaction and local probe replays."
+    },
+    {
+      "test": "test_collect_cli_mixed_native_tasks",
+      "result": "Isolated -I -B CLI with --authorized --served-pair --collect-url, loopback owner GETs and the existing read-only ledger double. Source, scoped and exported counts agree with their respective controls. Compared individual IDs, timestamps, status, stamps and run parent IDs including two runs under one conventional task. Original input unchanged. No CLI files, raw plan, checksum, private sentinel or token in output.",
+      "tasks": {
+        "source": 11,
+        "scoped": 9,
+        "exported": 9,
+        "excluded_unscoped": 1,
+        "foreign": 1
+      },
+      "runs": {
+        "source": 5,
+        "scoped": 4,
+        "exported": 4
+      },
+      "personas": 3,
+      "offline_verifier": "Passed against the fixture viewer pages. Both rapid_eval task and run retain two persona IDs. Five hidden, two collector checks and two visible tasks with two detail runs."
+    },
+    {
+      "check": "Additional isolated python -I -B assertions using intake_imitation_candidate, _project_task_item, _project_task_detail and Check.task",
+      "result": "Exit 0. Mixed-persona task visible, test-only lineage hidden without a run. Raw BFF list and detail match reduced native run fields. Removing the handoff flag, lineage or candidate ID separately rejects reduction."
+    }
+  ],
+  "runtime_budget": "Existing on-demand, in-memory reduction and stdout only. No new or modified persistent writer, emitter, job, network request or directory. Existing 64 MiB capture and 8 MiB export limits unchanged. Added stored objects and growth per day are zero. Test stores are temporary.",
+  "manifest_sync_required": false,
+  "residual_findings": [
+    "Separate AC1 risk from code inspection. services/control-plane/bff/ports/job_read.py discards response headers and research/routes/tasks.py counts unstamped tasks in the returned body. A tenant-scoped owner body excludes such rows while X-Excluded-Unscoped-Count can be positive. The verifier checks that count against viewer metadata. Route this to the BFF count owner. Local verifier fixtures supply matching counts.",
+    "AC2 still requires an actual replicated sample. No change to Alpha evidence, classification or empty-sample checks."
+  ],
+  "hosted_retest": {
+    "status": "Pending separate hosted evidence. No hosted reads, writes, credentials or raw owner data used in this task.",
+    "probe": "After merge and deployment, the coordinator checks the manifest and steady services on the exact served pair and reruns probe:evolution-research-owner-readback via the State workflow. Check builder exit, scoped totals and AC1/AC2 separately from AC3/AC4/AC6. Keep only sanitized labels and aggregate counts."
+  },
+  "review": "Claude independently checks the frozen PR head with positive and negative fixtures. Required CI and supervisor integration remain separate from local verification."
+}
