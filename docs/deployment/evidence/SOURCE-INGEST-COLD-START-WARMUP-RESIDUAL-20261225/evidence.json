@@ -2,12 +2,12 @@
  "task_id": "SOURCE-INGEST-COLD-START-WARMUP-RESIDUAL-20261225",
  "owner": "Claude",
  "reviewer": "Antigravity2",
- "base": "origin/dev 33074dd8e7, merged as 7fca44406a",
+ "base": "origin/dev including #9341, merged as 5ded12501d",
  "production_code_changed": true,
  "hosted_behavior_claimed": false,
- "manifest_sync_required": true,
- "manifest_sync_note": "docs/operations/storage-manifest.json still describes the v2 summary. It was not edited: TW-REFRESH-KEEP-STEADY-SOURCE-INGEST-SERVING-20261225 (in review) holds that file and runtime.py. Replace the existing entry of the same name with the proposed one once released.",
- "runtime_writes_added": "none by this change; the pending registration is DEV-4's v3 summary writer",
+ "manifest_sync_required": false,
+ "manifest_sync_note": "Registered in docs/operations/storage-manifest.json by this task after TW-REFRESH-KEEP-STEADY-SOURCE-INGEST-SERVING-20261225 (#9341) released the file.",
+ "runtime_writes_added": "none by this change; DEV-4's v3 summary writer is now registered",
  "instrument_authority_summary_budget": {
   "writer": "runtime.py _InstrumentAuthoritySummary.save_if_dirty",
   "cadence": "after an authority computation that read a new or changed directory, saw one disappear, or confirmed a new file identity; an unchanged store writes nothing",
@@ -151,5 +151,10 @@
  "residual_findings": [
   "Ingest run rows never expire, so the schedule journal and its replay grow with run history even with receipt retention on.",
   "schedule_store can only be bounded by an approved retention window or by a redesign of the store readers, which all expect every receipt in memory."
+ ],
+ "wiring_blockers": [
+  "acceptance/source_ingest_cold_start.py rejects stage lines that follow the totals (lines_out_of_order) and lines after app_ready (line_outside_the_start), so hosted starts with a background warm-up could not be judged.",
+  "docker-compose.yml marks source-ingest healthy on /livez, which today answers only after the warm-up. scripts/deploy_nonprod_vm.sh waits for /readyz before a bounded refresh with curl_with_retry 36 x 5 s; with an earlier /livez that wait may end before a background warm-up does. Not measured.",
+  "Decision needed: /readyz depends on the controller readback warm-up. If it stays 503 while that runs, app_ready falls but the time to /readyz 200 does not. Acceptance 2 allows moving work only where readiness does not depend on it."
  ]
 }

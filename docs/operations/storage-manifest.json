@@ -7724,13 +7724,13 @@
     "services/source_ingestion/runtime.py _InstrumentAuthoritySummary.load (the pre-/readyz instrument authority warm-up and every later run-file authority computation)"
    ],
    "register_class": "RC2",
-   "task": "SOURCE-INGEST-COLD-START-BOUNDED-20261130",
-   "cadence": "rewritten atomically (temp file in the same directory + os.replace) at the end of a run-file authority computation that read at least one date directory or saw one disappear: the cold-start warm-up and social pulls that need authority; an unchanged store writes nothing",
-   "cap": "One entry per normalized/tw_price_daily/date=* in run-file mode. Each run contributes its relative name, size and SHA-256. Estimate 100 B per file or 888,100 B for 8,881 files plus about 5 B per symbol per date in the shared symbol table index.",
-   "size_per_day": "About 12 KB per new trading date (2,400 symbols) plus about 100 B per new run file. RESEARCH-STORE-CONTENT-DIGESTS-20261217 replaces inode and mtime with SHA-256.",
+   "task": "SOURCE-INGEST-COLD-START-WARMUP-RESIDUAL-20261225-DEV-4",
+   "cadence": "atomic rewrite after an authority computation that read a new or changed date directory, saw one disappear, or confirmed a new file identity",
+   "cap": "One entry per normalized/tw_price_daily/date=* in run-file mode; one record (name, size, SHA-256, mtime_ns, ctime_ns, inode) of about 150 B per run file, about 1.3 MB at 8881 files, plus about 5 B per symbol per date.",
+   "size_per_day": "about 12 KB per new trading date (2400 symbols) plus about 150 B per new run file",
    "growth": "with the stored run-file dates, never with the number of restarts",
-   "cleanup": "date directories no longer present are dropped on the next write (retain); a temp file is removed when its write fails; deleting the file is safe (the next start does one full read and rewrites it)",
-   "validity": "reused for a date directory only when its run files are exactly the recorded signatures; a missing, unreadable, corrupt (schema, root, index) or foreign summary falls back to the full read and logs source_ingest_summary_fallback with the reason",
+   "cleanup": "date directories no longer present are dropped on the next write (retain); a temp file is removed when its write fails; deleting the file is safe",
+   "validity": "a file hash is reused only for unchanged size, mtime_ns, ctime_ns and inode; a date entry only for unchanged names, sizes and hashes; missing, unreadable, corrupt or foreign summaries fall back to the full read",
    "bound_proof": {
     "file": "services/source_ingestion/runtime.py",
     "contains": "summary.retain({name for name, _ in scan_dirs})"
