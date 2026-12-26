@@ -639,6 +639,10 @@ def test_meeting_action_prompt_teaches_exact_review_snapshot_citations():
     from integrations.openclaw.persona_ooda_runtime import build_brokered_cycle_prompt
     prompt=build_brokered_cycle_prompt({'persona_id':'persona-1'}, {})
     assert 'reviewer_sources' in prompt and 'checksum' in prompt
+    for instruction in ("Top-level evidence_refs are strings", "parameters.evidence_refs",
+                        "case_file_item_ids: facts:meeting_action_ticket:", "source_recovery=cite_replacement",
+                        "action=request_input", "parameters.missing_requirement", "hold means wait"):
+        assert instruction in prompt
     assert 'meeting_id and case_file_id' in prompt
     assert 'prior_submission is rejected work to correct, never source support' in prompt
 

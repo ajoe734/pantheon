@@ -84,7 +84,6 @@ _REPLACEABLE_ORIGIN_REASONS = frozenset({
     "meeting_source_content_missing",
     "evidence_not_resolved",
     "evidence_content_missing",
-    "owner_http_404",
 })
 
 
@@ -128,7 +127,7 @@ def _action_case_file(case, observe):
                     "reviewer_sources",
                     "meeting_id", "meeting_type", "subject_ref", "next_review",
                     "human_input", "source_unavailable",
-                    "original_source_unavailable", "missing_sources",
+                    "original_source_unavailable", "missing_sources", "source_recovery",
                 ) if k in row}
             if key == "verified_results":
                 sf["awaiting_chair_review"] = bool(row.get("state") == "submitted" and not row.get("accepted"))
@@ -3571,7 +3570,7 @@ class CycleOwners:
         return cache[meeting_id]
 
     def _action_evidence(self, persona, ref, tid, meeting_id=None, cache=None, *,
-                         allow_chair_string=True, offset_bytes: int = 0,
+                         allow_chair_string=True, human_provider=None, offset_bytes: int = 0,
                          max_bytes: int = MEETING_ACTION_EVIDENCE_EXCERPT_BYTES):
         if isinstance(ref, str):
             if not allow_chair_string:
@@ -3591,9 +3590,17 @@ class CycleOwners:
         saved = self._action_payload(self._action_http(persona, path))
         if not isinstance(saved, dict) or not saved:
             raise ValueError("evidence_not_resolved")
-        if (saved.get("memory_layer") == "persona_private" or saved.get("relevance_scope") == "persona_private"
-                or saved.get("visibility") == "private" or saved.get("private") is True):
-            raise ValueError("private_source_forbidden")
+        for layer in (ref, saved, saved.get("metadata"), saved.get("subject_fields")):
+            if not isinstance(layer, Mapping):
+                continue
+            if (layer.get("memory_layer") == "persona_private" or layer.get("relevance_scope") == "persona_private"
+                    or layer.get("visibility") == "private" or layer.get("visibility_scope") == "private"
+                    or layer.get("private") is True):
+                raise ValueError("private_source_forbidden")
+            if case_files._has_explicit_test_provenance(layer):
+                raise ValueError("test_source_forbidden")
+            if layer.get("tenant_id", persona["tenant_id"]) != persona["tenant_id"]:
+                raise ValueError("evidence_tenant_mismatch")
         if (saved.get("source_owner") == "memory" and saved.get("memory_layer") != "institutional"
                 and saved.get("relevance_scope") != "persona_and_committee"):
             raise ValueError("unproven_memory_sharing_scope")
@@ -3609,6 +3616,23 @@ class CycleOwners:
         digest = saved.get("_meeting_digest") if kind == "research_note" else saved.get("checksum")
         if not digest or (ref.get("checksum") and ref["checksum"] != digest):
             raise ValueError("evidence_checksum_mismatch")
+        if human_provider is not None:
+            # Research binds provide_input to an authenticated operator, whose account
+            # need not literally be named "operator". Do not recycle the agent's note.
+            if ref.get("tenant_id") != persona["tenant_id"] or ref.get("checksum") != digest:
+                raise ValueError("human_input_evidence_unbound")
+            if kind == "research_note":
+                if binding.get("actor_id") != human_provider or saved.get("note_id") != aid or saved.get("id") != aid:
+                    raise ValueError("human_input_evidence_unbound")
+                payload = {k: saved.get(k) for k in ("note_id", "id", "title", "body", "source_refs", "_meeting_binding")}
+                encoded = json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=True)
+                if hashlib.sha256(encoded.encode()).hexdigest() != digest:
+                    raise ValueError("evidence_checksum_mismatch")
+            elif saved.get("artifact_id") != aid:
+                raise ValueError("human_input_evidence_unbound")
+            # A pointer to another record is not an independent first-hand replacement.
+            if saved.get("source_refs"):
+                raise ValueError("human_input_source_unverified")
         # Limit text, preserve the owner identity/checksum; never fetch arbitrary URLs/private memory.
         # A title/id/checksum projection is not content: reject it so the ticket keeps
         # asking for the genuinely missing input instead of citing a label.
@@ -3836,6 +3860,97 @@ class CycleOwners:
             f"owner_http_{exc.code}" if isinstance(exc, HTTPError) else type(exc).__name__)
         return reason[:120]
 
+    def _runnable_sources(self, persona, raw, row, source_cases, out):
+        """Separate an unusable issued citation from a failure to authorize or verify a read."""
+        tid, mid = row["ticket_id"], row["meeting_id"]
+        origins = raw["meeting_action"].get("source_refs") or []
+        human = raw.get("human_input")
+        inputs = human.get("evidence_refs") if isinstance(human, Mapping) else None
+        malformed = human is not None and (not isinstance(inputs, list) or not inputs)
+        if malformed or human is None:
+            inputs = []
+        if not isinstance(origins, list) or len(origins) > 8 or len(inputs) > 8:
+            raise ValueError("evidence_reference_budget_exceeded")
+        missing = []
+        blocked = row.get("source_unavailable")
+        gap = None
+        excluded = set()
+
+        def record(origin, ref, reason):
+            # Never project an unvalidated reference object or its embedded text.
+            safe = ref if isinstance(ref, str) and reason in _REPLACEABLE_ORIGIN_REASONS else None
+            missing.append({"source_ref": safe, "origin": origin, "reason": reason})
+            out["unavailable"].append({"lane": "runnable", "ticket_id": tid, "source_ref": safe, "reason": reason})
+            out["status"] = "partial"
+
+        issued = []
+        # Human input takes display priority, but must not crowd an origin denial
+        # out of validation. Chair strings share the bounded per-meeting cache.
+        for index, ref in enumerate(origins):
+            try:
+                if index >= 8 - len(inputs) and not isinstance(ref, str):
+                    raise ValueError("evidence_reference_budget_exceeded")
+                verified = self._action_evidence(persona, ref, tid, mid, source_cases)
+                if index < 8 - len(inputs):
+                    issued.append(verified)
+            except Exception as exc:
+                reason = self._evidence_failure_reason(exc)
+                record("meeting_action", ref, reason)
+                if isinstance(ref, str) and reason in {"test_source_forbidden", "prior_submission_not_source_support"}:
+                    # Only a frozen chair item can be excluded this way. A failed
+                    # human, prior-work or owner read never takes this branch.
+                    excluded.add(ref)
+                    if not gap or gap in _REPLACEABLE_ORIGIN_REASONS or reason == "test_source_forbidden":
+                        gap = reason
+                elif reason in _REPLACEABLE_ORIGIN_REASONS:
+                    gap = gap or reason
+                else:
+                    blocked = blocked or reason
+
+        supplied = []
+        if malformed:
+            blocked = blocked or "human_input_evidence_missing"
+            record("human_input", None, "human_input_evidence_missing")
+        for ref in inputs:
+            try:
+                provider = None
+                if excluded:
+                    provider = human.get("provided_by")
+                    if (row["state"] not in {"in_progress", "returned"}
+                            or (raw.get("input_request") or {}).get("human_actor_id") != "operator"
+                            or not isinstance(provider, str) or not provider.strip() or not human.get("provided_at")
+                            or provider in {row["owner"], "persona-pool-cycle", "consultation-svc"}
+                            or any(r.get("artifact_id") == ref.get("artifact_id") for r in raw.get("evidence_refs") or [])):
+                        raise ValueError("human_input_evidence_unbound")
+                supplied.append(self._action_evidence(
+                    persona, ref, tid, mid, source_cases, allow_chair_string=False, human_provider=provider))
+            except Exception as exc:
+                reason = self._evidence_failure_reason(exc)
+                record("human_input", ref, reason)
+                blocked = blocked or reason
+
+        reviewer = row.get("reviewer_sources", {})
+        reviewed = [r for r in reviewer.pop("evidence_refs", []) if r["artifact_id"] not in excluded]
+        if excluded and row.get("return_feedback_unavailable"):
+            blocked = blocked or row["return_feedback_unavailable"]
+        if missing:
+            row["missing_sources"] = missing
+        if gap:
+            row["original_source_unavailable"] = gap
+        if blocked:
+            row.update(source_unavailable=blocked, source_recovery="hold")
+        elif gap and not (supplied or reviewed):
+            # Never turn test data or a failed reviewer read into a human sourcing task.
+            hold = gap == "test_source_forbidden" or reviewer.get("status") == "unavailable"
+            row.update(source_unavailable=gap, source_recovery="hold" if hold else "request_input")
+        else:
+            if gap:
+                row["source_recovery"] = "cite_replacement"
+            if supplied:
+                from services.consultation.meeting_outputs import source_identity
+                row["human_evidence_refs"] = [source_identity(r) for r in supplied]
+            row["evidence_refs"] = supplied + issued + reviewed
+
     def observe_meeting_actions(self, persona, cursors):
         out = {"status": "observed", "runnable": [], "verified_results": [], "cursors": dict(cursors or {}),
                "page_size": MEETING_ACTION_PAGE_SIZE, "pending_pages": {}, "unavailable": []}
@@ -3921,10 +4036,7 @@ class CycleOwners:
                                            for k in ("reviewed_by", "reason", "review_source"))
                                     or review["reviewed_by"] == owner_id):
                                 raise ValueError("human_result_independent_acceptance_missing")
-                    source_unavailable = None
-                    origin_missing_reason = None
-                    missing_sources = []
-                    human_evidence = []
+                    evidence = []
                     if lane == "verified_results":
                         refs = list(raw.get("evidence_refs") or [])
                         if not refs and kind == "human":
@@ -3942,61 +4054,6 @@ class CycleOwners:
                             out["unavailable"].append({"lane": lane, "ticket_id": tid, "reason": reason})
                             out["status"] = "partial"
                             continue
-                    else:
-                        origin_refs = list(action.get("source_refs") or [])
-                        raw_human = raw.get("human_input")
-                        if raw_human is not None and (
-                                not isinstance(raw_human, Mapping)
-                                or not isinstance(raw_human.get("evidence_refs"), list)):
-                            human_refs, human_malformed = [], True
-                        else:
-                            human_refs = list((raw_human or {}).get("evidence_refs") or [])
-                            human_malformed = bool(raw_human) and not human_refs
-                        if len(origin_refs) > 8 or len(human_refs) > 8:
-                            raise ValueError("evidence_reference_budget_exceeded")
-                        blocking_reason = None
-                        if human_malformed:
-                            blocking_reason = "human_input_evidence_missing"
-                            out["unavailable"].append({"lane": lane, "ticket_id": tid, "reason": blocking_reason})
-                            out["status"] = "partial"
-                            missing_sources.append({"source_ref": None, "origin": "human_input", "reason": blocking_reason})
-                        # Prioritize and independently resolve same-ticket human evidence within the 8-reference budget.
-                        for ref in human_refs:
-                            try:
-                                human_evidence.append(self._action_evidence(
-                                    persona, ref, tid, action["meeting_id"], source_cases, allow_chair_string=False
-                                ))
-                            except Exception as exc:
-                                reason = self._evidence_failure_reason(exc)
-                                out["unavailable"].append({"lane": lane, "ticket_id": tid, "source_ref": ref, "reason": reason})
-                                out["status"] = "partial"
-                                missing_sources.append({"source_ref": ref, "origin": "human_input", "reason": reason})
-                                if blocking_reason is None:
-                                    blocking_reason = reason
-                        origin_evidence = []
-                        for ref in origin_refs[:max(0, 8 - len(human_refs))]:
-                            try:
-                                origin_evidence.append(self._action_evidence(
-                                    persona, ref, tid, action["meeting_id"], source_cases, allow_chair_string=True
-                                ))
-                            except Exception as exc:
-                                reason = self._evidence_failure_reason(exc)
-                                out["unavailable"].append({"lane": lane, "ticket_id": tid, "source_ref": ref, "reason": reason})
-                                out["status"] = "partial"
-                                missing_sources.append({"source_ref": ref, "origin": "meeting_action", "reason": reason})
-                                if reason not in _REPLACEABLE_ORIGIN_REASONS:
-                                    if blocking_reason is None:
-                                        blocking_reason = reason
-                                elif origin_missing_reason is None:
-                                    origin_missing_reason = reason
-                        if blocking_reason is not None:
-                            source_unavailable = blocking_reason
-                            evidence = []
-                        elif origin_missing_reason is not None and not human_evidence:
-                            source_unavailable = origin_missing_reason
-                            evidence = []
-                        else:
-                            evidence = human_evidence + origin_evidence
                     state = raw["action_state"]
                     accountable = pid if (owner_id == pid and kind == "persona") else None
                     row = {"ticket_id": tid, "action_id": tid, "revision": raw["revision"],
@@ -4015,13 +4072,6 @@ class CycleOwners:
                             and raw["review_decision"].get("decision") == "return"):
                         try:
                             row.update(self._returned_action_context(persona, raw, action, source_cases))
-                            # Independent reviewer evidence supplements the issuing sources, never prior work.
-                            reviewer_refs = row.get("reviewer_sources", {}).pop("evidence_refs", [])
-                            if reviewer_refs and not blocking_reason and source_unavailable in _REPLACEABLE_ORIGIN_REASONS:
-                                # An unavailable issuing item cannot erase independently verified sources.
-                                row["evidence_refs"] = human_evidence + origin_evidence
-                                source_unavailable = None
-                            row["evidence_refs"].extend(reviewer_refs)
                         except Exception as exc:
                             reason = self._evidence_failure_reason(exc)
                             row["return_feedback_unavailable"] = reason
@@ -4034,17 +4084,8 @@ class CycleOwners:
                         row["reviewer_id"] = raw.get("reviewer_id") or action["reviewer_id"]
                     if action.get("required_data"):
                         row["required_data"] = list(action["required_data"])
-                    if missing_sources:
-                        row["missing_sources"] = missing_sources
-                    if origin_missing_reason is not None:
-                        row["original_source_unavailable"] = origin_missing_reason
-                    if human_evidence and not source_unavailable:
-                        row["human_evidence_refs"] = [
-                            {"kind": r["kind"], "artifact_id": r["artifact_id"], "checksum": r["checksum"]}
-                            for r in human_evidence
-                        ]
-                    if source_unavailable:
-                        row.setdefault("source_unavailable", source_unavailable)
+                    if lane == "runnable":
+                        self._runnable_sources(persona, raw, row, source_cases, out)
                     if len(json.dumps({**out, lane: out[lane] + [row]}, ensure_ascii=False).encode()) > MEETING_ACTION_ENVELOPE_BYTES:
                         raise ValueError("action_envelope_budget_exceeded")
                     out[lane].append(row)
@@ -4165,23 +4206,27 @@ class CycleOwners:
                 "packet_id": packet["packet_id"], "run_ref": run["run_ref"], "run_id": run["run_id"],
                 "command": {"action": action, "expected_revision": ticket["revision"],
                                                        "idempotency_key": key}, "result": None}
+        blocked = ticket.get("source_unavailable")
+        gap = ticket.get("original_source_unavailable")
+        if blocked and not (action == "request_input" and ticket.get("source_recovery") == "request_input"
+                            and blocked == gap and (gap in _REPLACEABLE_ORIGIN_REASONS
+                                                    or gap == "prior_submission_not_source_support")):
+            raise ValueError("approved_source_unavailable:" + blocked)
+        if ticket.get("required_data"):
+            plan["required_data"] = list(ticket["required_data"])
+        if ticket.get("missing_sources"):
+            plan["missing_sources"] = copy.deepcopy(ticket["missing_sources"])
+        if gap:
+            plan["original_source_unavailable"] = gap
         if action == "request_input":
-            source_unavail = ticket.get("source_unavailable")
-            if source_unavail and source_unavail not in _REPLACEABLE_ORIGIN_REASONS:
-                raise ValueError("approved_source_unavailable:" + source_unavail)
+            if gap and ticket.get("source_recovery") != "request_input":
+                raise ValueError("replacement_evidence_already_available")
             missing = params.get("missing_requirement")
             if not isinstance(missing, str) or not missing.strip() or len(missing) > 2000:
                 raise ValueError("specific_missing_requirement_required")
-            # Same tenant operator inbox as direct Consultation human work.
             # Model text identifies the missing evidence, never its recipient.
-            plan["command"].update(reason=missing, human_actor_id="operator")
+            plan["command"].update(reason=missing.strip(), human_actor_id="operator")
         else:
-            if ticket.get("required_data"):
-                plan["required_data"] = list(ticket["required_data"])
-            if ticket.get("missing_sources"):
-                plan["missing_sources"] = copy.deepcopy(ticket["missing_sources"])
-            if ticket.get("original_source_unavailable"):
-                plan["original_source_unavailable"] = ticket["original_source_unavailable"]
             text, title = params.get("analysis"), params.get("title")
             if not isinstance(text, str) or not text.strip() or len(text.encode()) > MEETING_ACTION_ANALYSIS_BYTES:
                 raise ValueError("concrete_bounded_analysis_required")
@@ -4189,32 +4234,29 @@ class CycleOwners:
                 raise ValueError("analysis_title_required")
             from services.consultation.meeting_outputs import select_action_source
             approved = ticket["evidence_refs"]
-            human_approved = {(r["kind"], r["artifact_id"]) for r in (
-                ticket.get("human_evidence_refs")
-                or [r for r in ticket["evidence_refs"] if r.get("kind") in {"research_note", "research_artifact"}]
-            )} if ticket.get("human_input") else set()
-            reviewer = ticket.get("reviewer_sources") or {}
-            replacements = [r for r in approved if (r["kind"], r["artifact_id"]) in human_approved]
-            if reviewer.get("status") in {"ok", "partial"}:
-                replacements.extend(r for r in approved if r.get("meeting_id") == reviewer.get("meeting_id")
-                                    and r.get("checksum") == reviewer.get("checksum"))
-            replacement_keys = {(r["kind"], r["artifact_id"], r.get("checksum")) for r in replacements}
-            source_unavail = ticket.get("source_unavailable")
-            if source_unavail and (
-                    source_unavail not in _REPLACEABLE_ORIGIN_REASONS
-                    or not replacement_keys):
-                raise ValueError("approved_source_unavailable:" + source_unavail)
-            refs = params.get("evidence_refs") or []
-            if not isinstance(refs, list) or len(refs) > 6 or any(not isinstance(r, dict) for r in refs):
+            requested = params.get("evidence_refs", [])
+            if not isinstance(requested, list) or len(requested) > 6 or any(not isinstance(r, dict) for r in requested):
                 raise ValueError("unapproved_analysis_reference")
-            refs = [select_action_source(r, approved) for r in refs]
+            refs = [select_action_source(r, approved) for r in requested]
             if approved and not refs:
                 raise ValueError("analysis_must_link_supplied_evidence")
-            missing_origin = ticket.get("original_source_unavailable") or source_unavail
-            if missing_origin and (
-                    not replacement_keys
-                    or not any((r.get("kind"), r.get("artifact_id"), r.get("checksum")) in replacement_keys for r in refs)):
-                raise ValueError("approved_source_unavailable:" + missing_origin)
+            if gap:
+                reviewer = ticket.get("reviewer_sources") or {}
+                human = ticket.get("human_evidence_refs") or []
+
+                def replacement(ref):
+                    if ref in human:
+                        return True
+                    return (ref["kind"] == "meeting_case_item" and reviewer.get("status") in {"ok", "partial"}
+                            and reviewer["meeting_id"] != ticket["meeting_id"]
+                            and all(ref.get(k) == reviewer.get(k) for k in ("meeting_id", "checksum", "case_file_id")))
+
+                # New recovery paths require an explicit immutable identity. Preserve
+                # the existing unambiguous short citation contract for missing items.
+                if not any(replacement(ref) and (gap in _REPLACEABLE_ORIGIN_REASONS
+                           or all(given.get(k) == v for k, v in ref.items()))
+                           for given, ref in zip(requested, refs)):
+                    raise ValueError("approved_source_unavailable:" + gap)
             provenance = f"persona:{persona['persona_id']};packet:{packet['packet_id']};run:{run['run_id']}"
             plan["note"] = {"meeting_ticket_id": tid, "idempotency_key": key, "title": title,
                 "body": text + "\n\nExecution: " + provenance,
@@ -4237,7 +4279,8 @@ class CycleOwners:
             command = dict(plan["command"])
             path = "/api/research/tickets/" + quote(plan["ticket_id"], safe="")
             current = self._action_payload(self._action_http(persona, path))
-            if current.get("tenant_id") != persona["tenant_id"] or current.get("owner") != persona["persona_id"]:
+            if (current.get("tenant_id") != persona["tenant_id"] or current.get("owner") != persona["persona_id"]
+                    or current.get("ticket_id") != plan["ticket_id"]):
                 raise ValueError("current_ticket_scope_mismatch")
             if current.get("revision") != command["expected_revision"] and current.get("action_state") in {
                     "open", "in_progress", "returned"} and command["action"] == "submit":
@@ -4264,9 +4307,12 @@ class CycleOwners:
             state_matches = ticket.get("action_state") == target
             if command["action"] == "submit" and ticket.get("action_state") in {"submitted", "accepted", "returned"}:
                 state_matches = any(r.get("artifact_id") == note["note_id"] for r in ticket.get("evidence_refs", []))
-            if command["action"] == "request_input" and ticket.get("input_request"):
-                state_matches = (ticket["input_request"].get("reason") == command["reason"]
-                                 and ticket["input_request"].get("human_actor_id") == command["human_actor_id"])
+            if command["action"] == "request_input":
+                request = ticket.get("input_request") or {}
+                state_matches = (state_matches and ticket.get("required_actor") == "operator"
+                                 and ticket.get("revision") == command["expected_revision"] + 1
+                                 and request.get("reason") == command["reason"]
+                                 and request.get("human_actor_id") == command["human_actor_id"] == "operator")
             if ticket.get("ticket_id") != plan["ticket_id"] or ticket.get("tenant_id") != persona["tenant_id"] \
                     or ticket.get("owner") != persona["persona_id"] or not state_matches:
                 raise ValueError("ticket_receipt_mismatch")
