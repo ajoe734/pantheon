@@ -2683,6 +2683,83 @@ def test_observe_meeting_actions_batch_reads_failed_chair_reviews_into_observe_a
     assert len(degraded["verified_results"]) == 3
 
 
+@pytest.mark.parametrize("count,position", [(1, 1), (2, 1), (3, 3), (2, 0)])
+def test_prior_link_keeps_independent_issued_snapshots(action_system, assigned_meeting, count, position):
+    from types import SimpleNamespace
+    from services.consultation.meeting_outputs import source_identity
+
+    controller, gateway, owner, _, research = action_system
+    persona = owner.list_json()[0]
+    tid, mid, refs = assigned_meeting
+    case = research["meetings"][mid]["case_file"]
+    case["case_file_id"] = "case-original"
+    prior = "meeting_action:rt-action-" + "a" * 32
+    case["groups"]["facts"]["items"].append(
+        {"item_id": prior, "kind": "meeting_action_result", "excerpt": "Ineligible prior body"})
+    raw = research["tickets"][tid]
+    origins = raw["meeting_action"]["source_refs"] = refs[:count]
+    origins.insert(position, prior)
+    current, = controller.owners.observe_meeting_actions(persona, {})["runnable"]
+    assert current["source_recovery"] == "cite_or_request" and not current.get("source_unavailable")
+    assert [r["artifact_id"] for r in current["evidence_refs"]] == refs[:count]
+    assert current["missing_sources"] == [{"source_ref": None, "source_index": position,
+        "origin": "meeting_action", "reason": "prior_submission_not_source_support"}]
+    exact = source_identity(current["evidence_refs"][0])
+    packet = {"packet_id": "test", "persona_cycle": {"tool_use": {"run_id": "r", "run_ref": "r"}}}
+    for field in ("meeting_id", "case_file_id", "checksum"):
+        partial = {k: v for k, v in exact.items() if k != field}
+        for citations in ([], [partial], [exact, partial], [dict(exact, **{field: "other"})]):
+            proposal = SimpleNamespace(parameters={"action": "submit", "title": "Baseline",
+                "analysis": "Compare the supplied snapshots.", "evidence_refs": citations})
+            with pytest.raises(ValueError, match="approved_source_unavailable|unapproved_analysis_reference|analysis_must_link"):
+                controller.owners.meeting_action_plan(persona, current, proposal, packet)
+    propose(gateway, tid, evidence_refs=[exact, dict(exact, artifact_id=prior)])
+    failed = controller.consume_run(persona, "job-1", run(1))
+    assert failed["persona_cycle"]["decisions"][0]["status"] == "rejected"
+    assert raw["action_state"] == "open" and not research["commands"] and not research["notes"]
+    prompt = gateway["prompts"][persona["persona_id"]]
+    assert "Ineligible prior body" not in prompt and "cite_or_request" in prompt
+    assert all(r["excerpt"] in prompt for r in current["evidence_refs"])
+    propose(gateway, tid, evidence_refs=[exact])
+    submitted = controller.consume_run(persona, "job-1", run(2))
+    plan, = submitted["persona_cycle"]["meeting_action_attempts"]
+    assert plan["result"]["status"] == raw["action_state"] == "submitted"
+    assert plan["note"]["source_refs"][:-1] == [exact]
+    assert plan["missing_sources"] == current["missing_sources"]
+    assert plan["original_source_unavailable"] == "prior_submission_not_source_support"
+
+
+def test_mixed_prior_gap_precedence_and_operator_request(action_system, assigned_meeting):
+    from itertools import permutations
+
+    controller, gateway, owner, _, research = action_system
+    persona = owner.list_json()[0]
+    tid, mid, refs = assigned_meeting
+    prior, missing, test = "meeting_action:older", "facts:missing", "facts:test"
+    research["meetings"][mid]["case_file"]["groups"]["facts"]["items"].extend([
+        {"item_id": prior, "kind": "meeting_action_ticket", "excerpt": "Earlier work"},
+        {"item_id": test, "is_test": True, "excerpt": "Excluded data"},
+    ])
+    action = research["tickets"][tid]["meeting_action"]
+    for gaps, reason, recovery in (
+        ([prior, missing], "meeting_source_not_resolved", "request_input"),
+        ([prior, missing, test], "test_source_forbidden", "hold"),
+    ):
+        for order in permutations(gaps):
+            action["source_refs"] = [refs[0], *order]
+            row, = controller.owners.observe_meeting_actions(persona, {})["runnable"]
+            assert row["source_unavailable"] == row["original_source_unavailable"] == reason
+            assert row["source_recovery"] == recovery and not row["evidence_refs"]
+    action["source_refs"] = [prior, refs[0]]
+    requirement = "Provide the missing dated baseline for comparison."
+    propose(gateway, tid, "request_input", missing_requirement=requirement)
+    packet = controller.consume_run(persona, "job-1", run(1))
+    plan, = packet["persona_cycle"]["meeting_action_attempts"]
+    assert plan["result"]["status"] == "waiting_for_input" and not research["notes"]
+    assert plan["command"]["human_actor_id"] == "operator" and plan["command"]["reason"] == requirement
+    assert plan["original_source_unavailable"] == "prior_submission_not_source_support"
+
+
 def test_original_return_with_forbidden_search_requires_exact_reviewer(action_system, archived_search_owner):
     from services.consultation.meeting_outputs import source_identity
 
@@ -2692,25 +2769,31 @@ def test_original_return_with_forbidden_search_requires_exact_reviewer(action_sy
     old, new = local_review_sources(research, persona, raw)
     tid = raw["ticket_id"]
     controller.owners.env.update(archived_search_owner.env)
-    denied = dict(archived_search_owner.items[0], excerpt="Forbidden test payload")
-    old["case_file"]["groups"]["evidence"] = {"items": [denied]}
-    raw["meeting_action"]["source_refs"].append(denied["item_id"])
+    denied = [dict(item, excerpt="Forbidden test payload") for item in archived_search_owner.items[:3]]
+    old["case_file"]["groups"]["evidence"] = {"items": denied}
+    raw["meeting_action"]["source_refs"].extend(item["item_id"] for item in denied)
     original = copy.deepcopy(raw)
     current, = controller.owners.observe_meeting_actions(persona, {})["runnable"]
+    issued = [source_identity(r) for r in current["evidence_refs"] if r["meeting_id"] == old["meeting_id"]]
+    assert len(issued) == 3
+    assert [r["reason"] for r in current["missing_sources"]] == ["test_source_forbidden"] * 3
     reviewer = source_identity(next(r for r in current["evidence_refs"] if r["artifact_id"].endswith("@14")))
     assert reviewer["meeting_id"] == new["meeting_id"]
+    propose(gateway, tid, "request_input", missing_requirement="Supply a baseline.")
+    request = controller.consume_run(persona, "job-1", run(1))
+    assert request["persona_cycle"]["decisions"][0]["status"] == "rejected"
     for n, refs in enumerate((
-        [], raw["evidence_refs"], [{"kind": "meeting_case_item", "artifact_id": denied["item_id"]}],
+        [], issued, raw["evidence_refs"], [{"kind": "meeting_case_item", "artifact_id": denied[0]["item_id"]}],
         [dict(reviewer, checksum=old["case_file"]["digest"])],
         [dict(reviewer, case_file_id="wrong")], [dict(reviewer, meeting_id=old["meeting_id"])],
         [{"kind": reviewer["kind"], "artifact_id": reviewer["artifact_id"]}],
-    ), 1):
+    ), 2):
         propose(gateway, tid, evidence_refs=refs)
         rejected = controller.consume_run(persona, "job-1", run(n))
         assert rejected["persona_cycle"]["decisions"][0]["status"] == "rejected"
     assert raw == original and not research["commands"] and len(research["notes"]) == 1
     propose(gateway, tid, evidence_refs=[reviewer])
-    packet = controller.consume_run(persona, "job-1", run(8))
+    packet = controller.consume_run(persona, "job-1", run(n + 1))
     decision, = packet["persona_cycle"]["decisions"]
     assert decision["status"] == "submitted", decision
     plan, = packet["persona_cycle"]["meeting_action_attempts"]

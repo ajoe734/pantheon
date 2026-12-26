@@ -641,6 +641,8 @@ def test_meeting_action_prompt_teaches_exact_review_snapshot_citations():
     assert 'reviewer_sources' in prompt and 'checksum' in prompt
     for instruction in ("Top-level evidence_refs are strings", "parameters.evidence_refs",
                         "case_file_item_ids: facts:meeting_action_ticket:", "source_recovery=cite_replacement",
+                        "cite_or_request: cite verified evidence_refs or request_input if insufficient",
+                        "Never cite old tickets or test data", "copy 1-6 full objects",
                         "action=request_input", "parameters.missing_requirement", "hold means wait"):
         assert instruction in prompt
     assert 'meeting_id and case_file_id' in prompt
