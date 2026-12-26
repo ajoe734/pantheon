@@ -4947,6 +4947,31 @@ def _build_in_round_wait_state(
     }
 
 
+def is_parked_chair_wait(meeting: Any, tenant_id: str, meeting_id: str) -> bool:
+    """Require the original pre-cutoff checkpoint, never infer a wait from a workflow error."""
+    if not isinstance(meeting, Mapping):
+        return False
+    wait = meeting.get("wait_state")
+    rounds = meeting.get("rounds")
+    return bool(
+        meeting.get("tenant_id") == tenant_id and meeting.get("meeting_id") == meeting_id
+        and meeting.get("status") == "waiting_for_evidence" and meeting.get("round") == 2
+        and not any(meeting.get(k) for k in (
+            "closed_at", "outcome", "action_decision_frozen", "evidence_cutoff",
+        ))
+        and not (meeting.get("synthesis") or {}).get("outcome")
+        and not (meeting.get("minutes") or {}).get("memo_id")
+        and isinstance(wait, Mapping) and wait.get("meeting_id") == meeting_id
+        and wait.get("status") == "waiting" and wait.get("resumed_once") is False
+        and isinstance(wait.get("ticket_id"), str) and wait["ticket_id"].strip()
+        and wait.get("deadline_at") and wait.get("completed_rounds") == [1, 2]
+        and isinstance(rounds, list) and len(rounds) == 2
+        and all(isinstance(r, Mapping) and r.get("round") == n
+                and isinstance(r.get("positions"), list) and r["positions"]
+                for n, r in enumerate(rounds, 1))
+    )
+
+
 def execute_persona_meeting(
     *,
     store: Any,
@@ -6133,7 +6158,9 @@ def _format_participant_summary(p: Mapping[str, Any]) -> Dict[str, Any]:
 
 
 _DEFAULT_MAX_ATTEMPTS = 3
-_ACTIVE_MEETING_STATUSES = {"triggered", "convened", "in_round", "open", "in_progress"}
+_ACTIVE_MEETING_STATUSES = {
+    "triggered", "convened", "in_round", "open", "in_progress", "waiting_for_evidence",
+}
 
 
 def _max_attempts() -> int:
@@ -6255,10 +6282,13 @@ def list_meetings_view(
         ]
     if status:
         st = status.strip().lower()
-        if st in {"open", "upcoming"}:
+        if st in {"open", "upcoming", "waiting_for_evidence"}:
             kept = []
             for m in rows:
-                if str(m.get("status") or "").lower() not in _ACTIVE_MEETING_STATUSES:
+                stored = str(m.get("status") or "").lower()
+                if stored not in _ACTIVE_MEETING_STATUSES:
+                    continue
+                if st == "waiting_for_evidence" and stored != st:
                     continue
                 if (
                     _effective_status(m, exec_states.get(str(m.get("meeting_id")))) == "execution_failed"
@@ -6268,6 +6298,11 @@ def list_meetings_view(
                     continue
                 kept.append(m)
             rows = kept
+        elif st == "execution_failed":
+            rows = [
+                m for m in rows
+                if _effective_status(m, exec_states.get(str(m.get("meeting_id")))) == st
+            ]
         elif st in {"closed", "completed", "history"}:
             rows = [
                 m

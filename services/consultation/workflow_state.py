@@ -28,6 +28,19 @@ CLAIMABLE_STATUSES = frozenset({"pending", "blocked"})
 AUTO_REDRIVE_MAX_PER_ITEM = 3
 AUTO_REDRIVE_PER_TICK = 3
 
+REDRIVE_WAIT = "wait_transport"
+# Old workers persisted str(URLError) without the exception type. Match only
+# known transport failures on a parked row, never arbitrary provider text.
+_WAIT_TRANSPORT_ERRORS = frozenset({
+    "<urlopen error [Errno 111] Connection refused>",
+    "<urlopen error [Errno 104] Connection reset by peer>",
+    "<urlopen error [Errno 110] Connection timed out>",
+    "<urlopen error timed out>",
+    "timed out",
+    "[Errno 104] Connection reset by peer",
+    "Remote end closed connection without response",
+})
+
 REDRIVE_AUTH = "auth"
 REDRIVE_ENSURE = "ensure"
 REDRIVE_WRITEBACK = "writeback"  # learn-feedback refused 401/403
@@ -48,6 +61,16 @@ def recoverable_kind(reason: str | None) -> str | None:
     return None
 
 
+def redrive_kind(row: Mapping[str, Any]) -> str | None:
+    reason = row.get("last_error")
+    if (row.get("phase") == "waiting_for_evidence"
+            and reason in _WAIT_TRANSPORT_ERRORS
+            and not row.get("memo_id") and not row.get("handoff_id")
+            and not row.get("acknowledged_at")):
+        return REDRIVE_WAIT
+    return recoverable_kind(reason)
+
+
 def recovery_exhausted(row: Mapping[str, Any]) -> bool:
     """A dead letter recovery will never redrive: not recoverable, or budget spent.
 
@@ -57,7 +80,7 @@ def recovery_exhausted(row: Mapping[str, Any]) -> bool:
     if str(row.get("status") or "") != "dead_letter":
         return False
     return (
-        recoverable_kind(row.get("last_error")) is None
+        redrive_kind(row) is None
         or int(row.get("replay_count") or 0) >= AUTO_REDRIVE_MAX_PER_ITEM
     )
 
@@ -107,6 +130,8 @@ class WorkflowStateStore:
         self.path = Path(path)
         self.path.parent.mkdir(parents=True, exist_ok=True)
         self._now = now
+        # Round-robin the bounded owner checks even if earlier rows are ineligible.
+        self.wait_probe_offset = 0
         self._bootstrap()
 
     def _connect(self) -> sqlite3.Connection:
@@ -534,6 +559,7 @@ class WorkflowStateStore:
         tenant_id: str,
         request_id: str,
         max_redrives: int = AUTO_REDRIVE_MAX_PER_ITEM,
+        expected_epoch: int | None = None,
     ) -> bool:
         """Automatic, budgeted redrive of one dead letter; same row, same request id.
 
@@ -558,8 +584,9 @@ class WorkflowStateStore:
                    AND request_id = ?
                    AND status = 'dead_letter'
                    AND replay_count < ?
+                   AND (? IS NULL OR lease_epoch = ?)
                 """,
-                (now, now, tenant_id, request_id, int(max_redrives)),
+                (now, now, tenant_id, request_id, int(max_redrives), expected_epoch, expected_epoch),
             ).rowcount
         return changed == 1
 

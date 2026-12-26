@@ -51,7 +51,8 @@ from .workflow_state import (
     StaleWorkflowClaim,
     WorkflowClaim,
     WorkflowStateStore,
-    recoverable_kind,
+    REDRIVE_WAIT,
+    redrive_kind,
     REDRIVE_IDEMPOTENT,
     REDRIVE_WRITEBACK,
     recovery_exhausted,
@@ -566,6 +567,18 @@ def _dispatch_handoff(
     return str(response.get("consumer_ref") or "configured-handoff-sink")
 
 
+def _wait_request_matches(request: Any, tenant: str, mid: str) -> bool:
+    return (
+        isinstance(request, Mapping)
+        and request.get("request_id") == mid and request.get("tenant_id") == tenant
+        and request.get("consultation_type") == "persona_meeting"
+        and request.get("status") in {"submitted", "assigned", "in_progress", "failed"}
+        and not request.get("canceled_at")
+        and (request.get("status") == "failed" or not request.get("completed_at"))
+        and ((request.get("metadata") or {}).get("meeting") or {}).get("meeting_id", mid) == mid
+    )
+
+
 def execute_claim(
     *,
     config: ExecutorConfig,
@@ -581,6 +594,11 @@ def execute_claim(
         raise WorkflowBlocked("ConsultRequest response must be an object")
     if str(request.get("tenant_id") or "") != config.tenant_id:
         raise WorkflowBlocked("ConsultRequest tenant does not match worker tenant")
+
+    if claim.phase == "waiting_for_evidence" and not _wait_request_matches(
+        request, claim.tenant_id, claim.request_id
+    ):
+        raise WorkflowBlocked("parked meeting request no longer eligible")
 
     # A panel or deliberative meeting claim never short-circuits on an acknowledged
     # handoff: memory writeback must also complete idempotently.
@@ -2015,7 +2033,7 @@ def _execute_meeting_claim(
     request: Mapping[str, Any],
     phase_hook: Callable[[str], None] | None,
 ) -> dict[str, str]:
-    from .meetings import MeetingRefusedError, execute_persona_meeting
+    from .meetings import MeetingRefusedError, execute_persona_meeting, is_parked_chair_wait
 
     nonlocal_claim = claim
 
@@ -2040,6 +2058,18 @@ def _execute_meeting_claim(
         request.get("trace_id") or _stable_id("trace", config.tenant_id, claim.request_id)
     )
     proxy_store = _HttpMeetingStoreProxy(config, claim.request_id, trace_id)
+    if claim.phase == "waiting_for_evidence":
+        meeting = proxy_store.get_meeting(claim.request_id)
+        if not is_parked_chair_wait(meeting, claim.tenant_id, claim.request_id):
+            raise WorkflowBlocked("parked meeting checkpoint no longer eligible")
+        _renew_cb()
+        if request.get("status") == "failed":
+            # The previous release recorded exhaustion on the request. Only the
+            # current fenced redrive may clear that projection on the owner.
+            _api_post(config, f"/api/consult/meetings/{claim.request_id}/sync", {
+                "resume_wait": claim.lease_token,
+            })
+            _EXHAUSTION_RECORDED.discard((claim.tenant_id, claim.request_id))
     try:
         completed_meeting = execute_persona_meeting(
             store=proxy_store,
@@ -2288,8 +2318,9 @@ def recover_dead_letters(
     rows = state.list_items(tenant_id=config.tenant_id, status="dead_letter")
     candidates: dict[str, list[dict[str, Any]]] = {
         REDRIVE_AUTH: [], REDRIVE_ENSURE: [], REDRIVE_WRITEBACK: [], REDRIVE_IDEMPOTENT: []}
+    waits = []
     for row in rows:
-        kind = recoverable_kind(row.get("last_error"))
+        kind = redrive_kind(row)
         _touch_progress()
         if recovery_exhausted(row):
             try:
@@ -2298,6 +2329,8 @@ def recover_dead_letters(
             except Exception as exc:
                 summary["errors"].append(
                     f"request_id={row['request_id']} exhausted_record={_error_detail(exc)}")
+        elif kind == REDRIVE_WAIT:
+            waits.append(row)
         elif kind is not None:
             candidates[kind].append(row)
     healthy: dict[str, bool] = {}
@@ -2319,6 +2352,31 @@ def recover_dead_letters(
             summary["probe_failed"].append(f"{kind}: {_error_detail(exc)}"[:300])
         _touch_progress()
     budget = AUTO_REDRIVE_PER_TICK
+    if waits:
+        from .meetings import is_parked_chair_wait
+
+        # Probe the actual owner paths before consuming a replay. Rotate so an
+        # invalid/closed row cannot starve later waits or grow a retry queue.
+        for _ in range(min(budget, len(waits))):
+            row = waits[state.wait_probe_offset % len(waits)]
+            state.wait_probe_offset = (state.wait_probe_offset + 1) % len(waits)
+            mid = str(row["request_id"])
+            _touch_progress()
+            try:
+                request = _api_get(config, f"/api/consult/requests/{mid}")
+                if not _wait_request_matches(request, config.tenant_id, mid):
+                    continue
+                meeting = _api_get(config, f"/api/consult/meetings/{mid}")
+                if not is_parked_chair_wait(meeting, config.tenant_id, mid):
+                    continue
+            except Exception as exc:
+                summary["probe_failed"].append(f"{REDRIVE_WAIT}: {_error_detail(exc)}"[:300])
+                continue
+            if state.redrive_dead_letter(
+                tenant_id=config.tenant_id, request_id=mid, expected_epoch=row["lease_epoch"],
+            ):
+                summary["redriven"].append(mid)
+                budget -= 1
     for kind, items in candidates.items():
         if not healthy.get(kind):
             continue
