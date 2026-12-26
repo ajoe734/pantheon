@@ -8,7 +8,7 @@ controller readback, and schemas.
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
-from datetime import datetime, timezone
+from datetime import date, datetime, timezone
 import json
 import sys
 import time
@@ -59,6 +59,71 @@ def _emit_schedule_phase_timing_event(payload: Mapping[str, Any]) -> None:
         print(json.dumps(dict(payload), sort_keys=True, default=str), file=sys.stderr, flush=True)
     except (OSError, ValueError):
         pass
+
+
+def _parse_utc_timestamp(value: Any) -> datetime | None:
+    raw = str(value or "").strip()
+    if not raw:
+        return None
+    try:
+        parsed = datetime.fromisoformat(raw.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=timezone.utc)
+    return parsed.astimezone(timezone.utc)
+
+
+def _find_blocking_finmind_gate_frontier(
+    items: Sequence[Any],
+    *,
+    dataset: str,
+    request_run_date: str | None,
+    job: Mapping[str, Any],
+    now_dt: datetime,
+) -> Any | None:
+    """Return the oldest runnable/active FinMind gate frontier item that must not be stacked behind.
+
+    Exact job_parameters matches return None so store.enqueue_frontier keeps its
+    existing idempotent deduplication response shape. Future-dated or not-yet-due
+    queued items are skipped so they are never treated as runnable work.
+    """
+    job_dict = dict(job)
+    for item in items:
+        if dict(getattr(item, "job_parameters", None) or {}) == job_dict:
+            return None
+    req_day: date | None = None
+    req_raw = str(request_run_date or "").strip()[:10]
+    if req_raw:
+        try:
+            req_day = date.fromisoformat(req_raw)
+        except ValueError:
+            req_day = None
+    for item in items:
+        params = getattr(item, "job_parameters", None)
+        params_map = params if isinstance(params, Mapping) else {}
+        item_ds = str(params_map.get("dataset") or "").strip()
+        if item_ds and item_ds != dataset:
+            continue
+        status = str(getattr(item, "status", "") or "")
+        if status in {"running", "retry"}:
+            return item
+        if status != "queued":
+            continue
+        avail_raw = str(getattr(item, "available_at", "") or "").strip()
+        if avail_raw:
+            avail_dt = _parse_utc_timestamp(avail_raw)
+            if avail_dt is None or avail_dt > now_dt:
+                continue
+        item_run_raw = str(params_map.get("run_date") or params_map.get("date") or "").strip()[:10]
+        if item_run_raw and req_day is not None:
+            try:
+                if date.fromisoformat(item_run_raw) > req_day:
+                    continue
+            except ValueError:
+                continue
+        return item
+    return None
 
 
 def _get_financial_catalog() -> dict[str, Any]:
@@ -295,6 +360,7 @@ def create_catalog_controller_router(runtime: SourceIngestionRuntime) -> APIRout
             *,
             job_count: int = 0,
             enqueued_count: int = 0,
+            pending_frontier_count: int = 0,
         ) -> None:
             _emit_schedule_phase_timing_event(
                 {
@@ -306,6 +372,7 @@ def create_catalog_controller_router(runtime: SourceIngestionRuntime) -> APIRout
                     "rule_count": len(rules),
                     "job_count": job_count,
                     "enqueued_count": enqueued_count,
+                    "pending_frontier_count": pending_frontier_count,
                     **dict(phase_timing),
                 }
             )
@@ -317,6 +384,7 @@ def create_catalog_controller_router(runtime: SourceIngestionRuntime) -> APIRout
                 phase_timing,
                 job_count=len(fanout["jobs"]),
                 enqueued_count=0,
+                pending_frontier_count=0,
             )
             rounded_wait = round(max(0.0, wait_budget), 3)
             return JSONResponse(
@@ -339,11 +407,13 @@ def create_catalog_controller_router(runtime: SourceIngestionRuntime) -> APIRout
                         "wait_ms": round(lock_wait_ms, 3),
                     },
                     "enqueued": [],
+                    "pending_frontier": [],
                     "skipped": skipped,
                     "phase_timing": phase_timing,
                     "summary": {
                         **fanout["summary"],
                         "enqueued_count": 0,
+                        "pending_frontier_count": 0,
                         "skipped_count": len(skipped),
                         "enqueue_status": "lock_timeout",
                     },
@@ -381,6 +451,7 @@ def create_catalog_controller_router(runtime: SourceIngestionRuntime) -> APIRout
             raise
 
         enqueued: list[dict[str, Any]] = []
+        pending_frontier: list[dict[str, Any]] = []
         skipped: list[dict[str, Any]] = list(fanout["skipped"])
         if request.enqueue and fanout["jobs"]:
             # Do not acquire source_execution_lock here: this endpoint only reads connector
@@ -426,7 +497,23 @@ def create_catalog_controller_router(runtime: SourceIngestionRuntime) -> APIRout
                             authorization,
                             operation="controller-owned active-universe scheduling",
                         )
-                    now_iso = datetime.now(timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z")
+                    now_dt = datetime.now(timezone.utc)
+                    now_iso = now_dt.replace(microsecond=0).isoformat().replace("+00:00", "Z")
+                    gate_job_ids = {
+                        str(job["connector_id"])
+                        for job in fanout["jobs"]
+                        if FINMIND_GATE_FUNDAMENTAL_CONNECTOR_DATASETS.get(str(job["connector_id"]))
+                        == job.get("dataset")
+                    }
+                    active_gate_frontier: dict[str, list[Any]] = {}
+                    list_frontier = getattr(runtime.store, "list_frontier", None)
+                    if gate_job_ids and callable(list_frontier):
+                        for item in list_frontier():
+                            if (
+                                item.connector_id in gate_job_ids
+                                and item.status in {"queued", "retry", "running"}
+                            ):
+                                active_gate_frontier.setdefault(item.connector_id, []).append(item)
                     for job in fanout["jobs"]:
                         job_connector_id = str(job["connector_id"])
                         config = configs_by_id.get(job_connector_id)
@@ -436,6 +523,35 @@ def create_catalog_controller_router(runtime: SourceIngestionRuntime) -> APIRout
                         if config.connector.status == ConnectorStatus.DISABLED:
                             skipped.append({**job, "reason": "connector-disabled"})
                             continue
+                        job_dataset = str(job.get("dataset") or "").strip()
+                        if (
+                            FINMIND_GATE_FUNDAMENTAL_CONNECTOR_DATASETS.get(job_connector_id)
+                            == job_dataset
+                        ):
+                            blocking = _find_blocking_finmind_gate_frontier(
+                                active_gate_frontier.get(job_connector_id) or (),
+                                dataset=job_dataset,
+                                request_run_date=request.run_date,
+                                job=job,
+                                now_dt=now_dt,
+                            )
+                            if blocking is not None:
+                                b_params = blocking.job_parameters if isinstance(blocking.job_parameters, Mapping) else {}
+                                existing_run_date = (
+                                    str(b_params.get("run_date") or b_params.get("date") or "").strip()[:10]
+                                    or None
+                                )
+                                pending_frontier.append(blocking.to_dict())
+                                skipped.append(
+                                    {
+                                        **job,
+                                        "reason": "pending-frontier-exists",
+                                        "existing_frontier_id": blocking.frontier_id,
+                                        "existing_frontier_status": blocking.status,
+                                        "existing_run_date": existing_run_date,
+                                    }
+                                )
+                                continue
                         frontier_max_attempts = (
                             1
                             if is_intraday_minute_store_job(job_connector_id, job)
@@ -458,29 +574,40 @@ def create_catalog_controller_router(runtime: SourceIngestionRuntime) -> APIRout
                     _build_phase_timing(),
                     job_count=len(fanout["jobs"]),
                     enqueued_count=len(enqueued),
+                    pending_frontier_count=len(pending_frontier),
                 )
                 raise
             finally:
                 if reconcile_acquired:
                     runtime.authoritative_reconcile_lock.release()
 
+        enqueue_status = (
+            "plan_only"
+            if not request.enqueue
+            else "pending_frontier_exists"
+            if pending_frontier and not enqueued
+            else "enqueued"
+        )
         phase_timing = _build_phase_timing()
         _log_phase_timing(
             "ok",
             phase_timing,
             job_count=len(fanout["jobs"]),
             enqueued_count=len(enqueued),
+            pending_frontier_count=len(pending_frontier),
         )
 
         return {
             **fanout,
-            "enqueue_status": "enqueued" if request.enqueue else "plan_only",
+            "enqueue_status": enqueue_status,
             "enqueued": enqueued,
+            "pending_frontier": pending_frontier,
             "skipped": skipped,
             "phase_timing": phase_timing,
             "summary": {
                 **fanout["summary"],
                 "enqueued_count": len(enqueued),
+                "pending_frontier_count": len(pending_frontier),
                 "skipped_count": len(skipped),
             },
         }
