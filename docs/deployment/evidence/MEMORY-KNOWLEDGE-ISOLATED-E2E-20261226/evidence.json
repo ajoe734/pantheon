@@ -5,7 +5,7 @@
   "reviewer": "Antigravity",
   "base_ref": "origin/dev",
   "base_sha": "ae3af9c76ce9b1299476693ed0346c5335370f0d",
-  "tested_source_commit": "79763b91784be52ae85ff8bb76b37efe1fe775f4",
+  "tested_source_commit": "0d2e1043a5e2061ee207ac35720403fca562f829",
   "test_path": "acceptance/test_memory_knowledge_isolated_e2e.py",
   "test_sha256": "9e4911a9a54bbc9baaa729d545663bbae155ece7da8bef82c9dbb469b30e7baa",
   "date_utc": "2026-12-26",
@@ -23,22 +23,47 @@
     "hosted_cap_bytes": 0,
     "cleanup": "The index lives in test process memory. Pytest tmp_path holds JSON, JSONL, SQLite and lock files under worker TMPDIR, cleaned by the supervisor."
   },
+  "ci_return": {
+    "job": "https://github.com/ajoe734/pantheon/actions/runs/51966701467/job/160672970981",
+    "conclusion": "cancelled",
+    "detail": "Checkout ran from 15:30:40Z to 15:35:39Z. Python setup and guard execution were skipped. The four local guard checks below ran on Python 3.12.3 with unchanged test source."
+  },
   "verification": [
     {
+      "command": "timeout 90 \"$PANTHEON_PY\" -m pytest -p no:cacheprovider -q scripts/test_ci_test_inventory.py",
+      "result": "29 passed in 5.81s",
+      "exit_code": 0
+    },
+    {
+      "command": "timeout 90 \"$PANTHEON_PY\" scripts/ci_test_inventory.py check",
+      "result": "test inventory ok",
+      "exit_code": 0
+    },
+    {
+      "command": "timeout 90 \"$PANTHEON_PY\" -m pytest -p no:cacheprovider -q scripts/test_check_test_wall_clock.py",
+      "result": "24 passed in 2.63s",
+      "exit_code": 0
+    },
+    {
+      "command": "timeout 90 \"$PANTHEON_PY\" scripts/check_test_wall_clock.py check",
+      "result": "test wall-clock check: ok",
+      "exit_code": 0
+    },
+    {
       "command": "PYTHONDONTWRITEBYTECODE=1 PYTHONHASHSEED=37 timeout 120 strace -f -qq -e trace=connect,openat,creat,mkdir,rename,unlink -o \"$TMPDIR/audit-final.log\" \"$PANTHEON_PY\" -m pytest -p no:cacheprovider -q --tb=short --disable-warnings acceptance/test_memory_knowledge_isolated_e2e.py",
-      "result": "6 passed, 5 warnings in 17.93s",
+      "result": "6 passed, 5 warnings in 20.34s",
       "exit_code": 0,
       "trace_check": {
         "method": "Count connect calls and lines with O_WRONLY, O_RDWR, O_CREAT, mkdir, creat, unlink or rename. Reject any such file operation outside TMPDIR except /dev/null.",
         "connect_calls": 0,
-        "write_related_calls": 584,
+        "write_related_calls": 581,
         "outside_tmpdir_excluding_dev_null": 0,
         "exit_code": 0
       }
     },
     {
       "command": "PYTHONHASHSEED=101 PYTHONDONTWRITEBYTECODE=1 timeout 120 \"$PANTHEON_PY\" -m pytest -p no:cacheprovider -q --disable-warnings --tb=short acceptance/test_memory_knowledge_isolated_e2e.py acceptance/test_memory_writeback_readback.py services/memory/test_search_retrieval.py services/persona/test_lesson_cycle.py",
-      "result": "101 passed, 5 warnings in 25.67s",
+      "result": "101 passed, 5 warnings in 21.61s",
       "exit_code": 0
     }
   ],
