@@ -1,0 +1,108 @@
+{
+ "task_id": "SOURCE-INGEST-COLD-START-WARMUP-RESIDUAL-20261225",
+ "owner": "Claude",
+ "reviewer": "Antigravity2",
+ "base": "origin/dev 4161bedcdf",
+ "production_code_changed": true,
+ "hosted_behavior_claimed": false,
+ "manifest_sync_required": false,
+ "manifest_sync_note": "Registered by this task in docs/operations/storage-manifest.json: the instrument authority summary entry, and the rank function and four indexes under source_ingest.source_evidence.",
+ "instrument_authority_summary_budget": {
+  "writer": "runtime.py _InstrumentAuthoritySummary.save_if_dirty",
+  "cadence": "after an authority computation that read a new or changed directory, saw one disappear, or confirmed a new file identity; an unchanged store writes nothing",
+  "hosted_count_and_bytes": "one file; at 8881 run files (hosted shape recorded 2026-11-28) about 1.3 MB of file records (146 B each) plus about 5 B per symbol per date",
+  "growth_per_day": "about 12 KB per new trading date at 2400 symbols plus about 150 B per new run file",
+  "cap": "one record per run file and one entry per existing date directory",
+  "retention_cleanup": "removed date directories are dropped on the next write; the file is replaced atomically; deleting it is safe"
+ },
+ "hosted_start_before": {
+  "source": "coordinator read-only stage lines, container started 2026-12-26T13:41:56Z while a deploy was running; one sample",
+  "app_ready_s": 122.227,
+  "peak_rss_mb": 990.5,
+  "warm_latest_record": {
+   "s": 81.67,
+   "source_records": 138953,
+   "connectors": 40,
+   "rss_added_mb": 1.3
+  },
+  "schedule_store": {
+   "s": 25.144,
+   "bytes": 332548909,
+   "receipts": 35665,
+   "runs": 35695
+  },
+  "warm_instrument_authority": {
+   "s": 6.818,
+   "date_dirs": 517,
+   "summary_hit_dates": 517
+  }
+ },
+ "change": {
+  "warm_latest_record": "Each connector's candidates are index seeks (the top row overall, in the accepted run, per active symbol, and both), ranked by the unchanged Python rule. Rows SQL cannot rank exactly (non-string values, non-ASCII symbol, unstripped ids, a record_id that does not carry the source_id, over 1500 bytes) come from a partial index and are ranked in Python; their count is the irregular_rows stage fact. The source_record count is read from record_id by an index-friendly column expression. A read after a write no longer reads every row. The revision aggregate is unchanged.",
+  "defer_replay": "removed (coordinator decision 2); the global GC pause stays removed"
+ },
+ "local_measurement": {
+  "scope": "isolated postgres:16-alpine on the shared worker VM, 139000 synthetic source_record rows (~601 MB table), 40 connectors, 4 active symbols, half tenant-scoped. Not the deployed image and not hosted data; payload shapes are synthetic.",
+  "method": "time of SourceIngestionRuntime._latest_source_record_by_connector, which is the work of warm_latest_record",
+  "before": {
+   "first_read_s": 150.243,
+   "read_after_one_write_s": 104.701,
+   "unchanged_read_s": 0.07
+  },
+  "after": {
+   "first_read_s": 1.008,
+   "read_after_one_write_s": 0.833,
+   "unchanged_read_s": 0.061
+  },
+  "same_answer": "40 winners and count 139000, identical digest 3827145016b1de12 before and after",
+  "rank_indexes": {
+   "total_bytes": 55975936,
+   "first_build_s": 45.14,
+   "insert_ms_per_row_with": 1.08,
+   "insert_ms_per_row_without": 0.853
+  }
+ },
+ "index_budget": {
+  "writer": "PostgreSQL, in each source_record insert or update",
+  "cadence": "no job",
+  "count_at_hosted_scale": "one entry per source_record row in three indexes (138953 rows on 2026-12-26)",
+  "size": "about 56 MB",
+  "growth_per_day": "about 2.0 MB at 4900 source_record/day (coordinator inflow of 2026-12-02)",
+  "cap": "that of the table rows",
+  "cleanup": "vacuum with the rows",
+  "failure": "A failed CREATE INDEX CONCURRENTLY fails the start; the invalid index is dropped and rebuilt on the next start. A function body change requires new _vN names (pinned by a test)."
+ },
+ "rollout_notes": [
+  "The first start after deploy builds the four indexes before it serves (45 s locally, not measured on hosted). Judge the 90 s objective on the starts after it.",
+  "SOURCE_INGEST_EVIDENCE_BOOTSTRAP=0 now needs the function source_evidence_rank_key_v1 to exist, or latest-record reads fail with an error. The default is 1 and no deployment file sets it.",
+  "An older image keeps working against the new indexes: the function stays, and its writes maintain them."
+ ],
+ "run_history_residual": {
+  "growth": "about 1150 runs/day (33875 runs on 2026-12-24 23:41Z to 35695 on 2026-12-26 13:42Z); run rows never expire",
+  "local_load_cost": {
+   "runs_35000_s": 4.475,
+   "runs_70000_s": 7.255,
+   "per_run_us": 79
+  },
+  "added_seconds_per_day": "about 0.09 s locally; at most about 0.8 s on hosted if the whole 25.1 s of 2026-12-26 is charged to the 35695 runs with their receipts",
+  "action": "coordinator: add to the problem register; no run history is deleted by this task"
+ },
+ "verification": {
+  "environment": "temporary venv from services/source_ingestion/requirements.txt plus pytest, pytest-xdist, pytest-timeout, httpx, pyyaml; throwaway PostgreSQL 16",
+  "results": [
+   "warm-up scaling tests including random-row comparison with the full rank rule, deletes, and an EXPLAIN bound: 27 passed",
+   "controller_worker, source_observed_from_runs, cold_start_construction_stages: 388 passed, 1 skipped; retention: 33 passed, 3 skipped",
+   "services/source_ingestion run in batches: the files that hit a batch limit or lacked pyyaml were rerun separately",
+   "scripts/check_storage_manifest.py: passed"
+  ],
+  "not_passed_locally": "test_history_availability p95 timing (1), test_snapshot_current_record_store (3) and test_snapshot_read_lock_free (2 timeouts) failed or timed out under local load. They do not reference pg_store or runtime.py. CI is the check for them."
+ },
+ "acceptance_status": {
+  "1_measure_on_deployed_image": "hosted stage lines read by the coordinator; the change is measured locally only",
+  "2_stages_stop_growing": "warm_latest_record: winners are index seeks; the count and revision reads still grow, about 0.5 s locally at 139000 rows. schedule_store still grows (see residual).",
+  "3_receipt_retention_on_hosted": "SOURCE-RETENTION-ENABLE-ENFORCE-20261226",
+  "4_offline_tests": "see verification",
+  "5_hosted_start_under_90s": "open; coordinator reads two starts after deploy",
+  "6_review_and_ci": "pending"
+ }
+}
