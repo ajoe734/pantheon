@@ -2776,6 +2776,8 @@ def test_original_prior_action_operator_reply_pg(world, action_system, monkeypat
     resumed = advance(command(world, waiting, "provide_input", actor="staff", roles=("operator",),
                               evidence_note=reply))
     assert resumed["required_actor"] == pid and resumed["revision"] == 2
+    stale = controller.owners.meeting_action_execute(persona, plan)
+    assert stale["status"] == "rejected" and stale["reason"] == "stale_execution_revision"
     refs = resumed["human_input"]["evidence_refs"]
     propose(gateway, tid, evidence_refs=[{"kind": "meeting_case_item", "artifact_id": prior}])
     refused = controller.consume_run(persona, "job-1", run(4))
@@ -2791,3 +2793,92 @@ def test_original_prior_action_operator_reply_pg(world, action_system, monkeypat
     assert final["required_actor"] == "consultation-svc" and final["revision"] == 3
     assert [e["action"] for e in final["lifecycle_history"][1:]] == ["request_input", "provide_input", "submit"]
     assert plan["note"]["source_refs"][0]["checksum"] == refs[0]["checksum"]
+
+
+def test_original_gap_cannot_mask_hard_denials_or_invalid_review(action_system, archived_search_owner):
+    from types import SimpleNamespace
+
+    controller, _, owner, _, research = action_system
+    ports = controller.owners
+    persona = owner.list_json()[0]
+    raw, _ = returned_ticket(research, persona["persona_id"])
+    old, review = local_review_sources(research, persona, raw)
+    ports.env.update(archived_search_owner.env)
+    forbidden = dict(archived_search_owner.items[0], excerpt="Never expose test content")
+    other = dict(archived_search_owner.items[-1], excerpt="Never expose failed owner content")
+    old["case_file"]["groups"]["evidence"] = {"items": [forbidden, other]}
+    raw["meeting_action"]["source_refs"] = [forbidden["item_id"]]
+    packet = {"packet_id": "test", "persona_cycle": {"tool_use": {"run_id": "r", "run_ref": "r"}}}
+
+    def check_hold():
+        observed = ports.observe_meeting_actions(persona, {})
+        row, = observed["runnable"]
+        assert row["source_recovery"] == "hold" and not row["evidence_refs"]
+        assert "Never expose" not in json.dumps(observed)
+        for action in ("submit", "request_input"):
+            proposal = SimpleNamespace(parameters={"action": action, "missing_requirement": "Supply baseline.",
+                                                   "analysis": "Correction", "title": "Baseline"})
+            with pytest.raises(ValueError, match="approved_source_unavailable"):
+                ports.meeting_action_plan(persona, row, proposal, packet)
+
+    snapshot, = review["prior_actions"]
+    snapshot["revision"] += 1
+    check_hold()
+    snapshot["revision"] -= 1
+    raw["meeting_action"]["source_refs"].append(other["item_id"])
+    for code in (401, 403, 404, 503):
+        archived_search_owner.faults["http"] = code
+        check_hold()
+    archived_search_owner.faults.clear()
+    other["visibility"] = "private"
+    check_hold()
+    other.pop("visibility")
+    other["tenant_id"] = "foreign"
+    check_hold()
+    other.pop("tenant_id")
+    other["status"] = "denied"
+    check_hold()
+    assert not research["commands"]
+
+
+def test_prior_ticket_gap_rejects_unverified_human_evidence(action_system):
+    from types import SimpleNamespace
+
+    controller, _, owner, _, research = action_system
+    persona = owner.list_json()[0]
+    raw, = research["tickets"].values()
+    tid = raw["ticket_id"]
+    prior = "meeting_action:older"
+    raw["meeting_action"]["source_refs"] = [prior]
+    research["meetings"]["meeting-origin"] = {
+        "meeting_id": "meeting-origin", "tenant_id": "tenant-a",
+        "case_file": {"digest": "original", "groups": {"facts": {"items": [
+            {"item_id": prior, "kind": "meeting_action_ticket", "excerpt": "Previous action"}
+        ]}}},
+    }
+    nid = "human-note"
+    note = {"id": nid, "note_id": nid, "title": "Evidence", "body": "Unverified replacement body",
+            "source_refs": [], "_meeting_binding": {"ticket_id": tid, "tenant_id": "tenant-a", "actor_id": "staff"}}
+    ref = {"kind": "research_note", "artifact_id": nid, "tenant_id": "tenant-a", "checksum": digest(note)}
+    raw.update(action_state="in_progress", revision=2, input_request={"human_actor_id": "operator"},
+               human_input={"provided_by": "staff", "provided_at": "2026-12-25T12:00:00Z", "evidence_refs": [ref]})
+    packet = {"packet_id": "test", "persona_cycle": {"tool_use": {"run_id": "r", "run_ref": "r"}}}
+    for changes in (
+        {"is_test": True}, {"metadata": {"test_only": True}}, {"visibility_scope": "private"},
+        {"tenant_id": "other"}, {"note_id": "wrong"}, {"body": "Changed without updating digest"},
+        {"_meeting_binding": {**note["_meeting_binding"], "actor_id": "someone-else"}},
+        {"_meeting_binding": {**note["_meeting_binding"], "ticket_id": "foreign"}},
+        {"source_refs": [prior]},
+    ):
+        saved = {**note, **changes}
+        ref["checksum"] = digest(note if "body" in changes else saved)
+        research["notes"][nid] = {**saved, "_meeting_digest": ref["checksum"]}
+        observed = controller.owners.observe_meeting_actions(persona, {})
+        row, = observed["runnable"]
+        assert row["source_recovery"] == "hold" and not row["evidence_refs"]
+        assert saved["body"] not in json.dumps(observed)
+        for action in ("request_input", "submit"):
+            proposal = SimpleNamespace(parameters={"action": action, "missing_requirement": "Supply baseline.",
+                                                   "analysis": "Correction", "title": "Baseline", "evidence_refs": [ref]})
+            with pytest.raises(ValueError, match="approved_source_unavailable"):
+                controller.owners.meeting_action_plan(persona, row, proposal, packet)

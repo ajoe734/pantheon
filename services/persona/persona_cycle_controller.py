@@ -3590,7 +3590,7 @@ class CycleOwners:
         saved = self._action_payload(self._action_http(persona, path))
         if not isinstance(saved, dict) or not saved:
             raise ValueError("evidence_not_resolved")
-        for layer in (ref, saved, saved.get("metadata"), saved.get("subject_fields")):
+        for layer in (ref, saved, saved.get("metadata"), saved.get("subject_fields"), saved.get("provenance")):
             if not isinstance(layer, Mapping):
                 continue
             if (layer.get("memory_layer") == "persona_private" or layer.get("relevance_scope") == "persona_private"
@@ -3616,19 +3616,20 @@ class CycleOwners:
         digest = saved.get("_meeting_digest") if kind == "research_note" else saved.get("checksum")
         if not digest or (ref.get("checksum") and ref["checksum"] != digest):
             raise ValueError("evidence_checksum_mismatch")
+        if kind == "research_note" and ("id" in saved or human_provider is not None):
+            # Canonical KW-02 notes bind the body as well as the ticket. Legacy
+            # projections without the canonical id cannot serve as new human proof.
+            if saved.get("note_id") != aid or saved.get("id") != aid:
+                raise ValueError("evidence_ticket_scope_mismatch")
+            payload = {k: saved.get(k) for k in ("note_id", "id", "title", "body", "source_refs", "_meeting_binding")}
+            encoded = json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=True)
+            if hashlib.sha256(encoded.encode()).hexdigest() != digest:
+                raise ValueError("evidence_checksum_mismatch")
         if human_provider is not None:
-            # Research binds provide_input to an authenticated operator, whose account
-            # need not literally be named "operator". Do not recycle the agent's note.
-            if ref.get("tenant_id") != persona["tenant_id"] or ref.get("checksum") != digest:
-                raise ValueError("human_input_evidence_unbound")
-            if kind == "research_note":
-                if binding.get("actor_id") != human_provider or saved.get("note_id") != aid or saved.get("id") != aid:
-                    raise ValueError("human_input_evidence_unbound")
-                payload = {k: saved.get(k) for k in ("note_id", "id", "title", "body", "source_refs", "_meeting_binding")}
-                encoded = json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=True)
-                if hashlib.sha256(encoded.encode()).hexdigest() != digest:
-                    raise ValueError("evidence_checksum_mismatch")
-            elif saved.get("artifact_id") != aid:
+            # The authenticated operator account need not literally be named "operator".
+            if (ref.get("tenant_id") != persona["tenant_id"] or ref.get("checksum") != digest
+                    or (kind == "research_note" and binding.get("actor_id") != human_provider)
+                    or (kind == "research_artifact" and saved.get("artifact_id") != aid)):
                 raise ValueError("human_input_evidence_unbound")
             # A pointer to another record is not an independent first-hand replacement.
             if saved.get("source_refs"):
@@ -3860,6 +3861,24 @@ class CycleOwners:
             f"owner_http_{exc.code}" if isinstance(exc, HTTPError) else type(exc).__name__)
         return reason[:120]
 
+    @staticmethod
+    def _item_gap(meeting, ref, reason):
+        """A case-wide denial, invalid snapshot or owner failure is never an item gap."""
+        if not isinstance(meeting, Mapping):
+            return False
+        case = meeting.get("case_file") or {}
+        if not case.get("digest") or any(case_files._has_explicit_test_provenance(layer)
+                                         for layer in (meeting, case, case.get("subject"))):
+            return False
+        if reason == "meeting_source_not_resolved":
+            # The shared reader also uses this code for denied/ambiguous items.
+            # Only a genuinely absent item in a readable case is recoverable.
+            return bool(case.get("groups")) and not any(
+                isinstance(item, Mapping) and item.get("item_id") == ref
+                for group in case["groups"].values() for item in group.get("items", []))
+        return reason in {"meeting_source_content_missing", "prior_submission_not_source_support",
+                          "test_source_forbidden"}
+
     def _runnable_sources(self, persona, raw, row, source_cases, out):
         """Separate an unusable issued citation from a failure to authorize or verify a read."""
         tid, mid = row["ticket_id"], row["meeting_id"]
@@ -3876,10 +3895,12 @@ class CycleOwners:
         gap = None
         excluded = set()
 
-        def record(origin, ref, reason):
+        def record(origin, ref, reason, *, index=None):
             # Never project an unvalidated reference object or its embedded text.
             safe = ref if isinstance(ref, str) and reason in _REPLACEABLE_ORIGIN_REASONS else None
             missing.append({"source_ref": safe, "origin": origin, "reason": reason})
+            if safe is None and index is not None:
+                missing[-1]["source_index"] = index
             out["unavailable"].append({"lane": "runnable", "ticket_id": tid, "source_ref": safe, "reason": reason})
             out["status"] = "partial"
 
@@ -3895,8 +3916,10 @@ class CycleOwners:
                     issued.append(verified)
             except Exception as exc:
                 reason = self._evidence_failure_reason(exc)
-                record("meeting_action", ref, reason)
-                if isinstance(ref, str) and reason in {"test_source_forbidden", "prior_submission_not_source_support"}:
+                record("meeting_action", ref, reason, index=index)
+                if isinstance(ref, str) and not self._item_gap(source_cases.get(mid), ref, reason):
+                    blocked = blocked or reason
+                elif isinstance(ref, str) and reason in {"test_source_forbidden", "prior_submission_not_source_support"}:
                     # Only a frozen chair item can be excluded this way. A failed
                     # human, prior-work or owner read never takes this branch.
                     excluded.add(ref)
@@ -3931,6 +3954,10 @@ class CycleOwners:
 
         reviewer = row.get("reviewer_sources", {})
         reviewed = [r for r in reviewer.pop("evidence_refs", []) if r["artifact_id"] not in excluded]
+        if reviewer and (reviewer["status"] == "unavailable" or reviewer["meeting_id"] == mid):
+            reviewed = []
+            if excluded:
+                blocked = blocked or reviewer.get("reason") or "review_source_scope_mismatch"
         if excluded and row.get("return_feedback_unavailable"):
             blocked = blocked or row["return_feedback_unavailable"]
         if missing:
@@ -4282,9 +4309,16 @@ class CycleOwners:
             if (current.get("tenant_id") != persona["tenant_id"] or current.get("owner") != persona["persona_id"]
                     or current.get("ticket_id") != plan["ticket_id"]):
                 raise ValueError("current_ticket_scope_mismatch")
-            if current.get("revision") != command["expected_revision"] and current.get("action_state") in {
-                    "open", "in_progress", "returned"} and command["action"] == "submit":
-                return {**result, "status": "rejected", "reason": "stale_execution_revision"}
+            if command["action"] == "request_input" and command.get("human_actor_id") != "operator":
+                return {**result, "status": "rejected", "reason": "unverified_input_recipient"}
+            if current.get("revision") != command["expected_revision"]:
+                # Only replay a lost receipt while the corresponding outcome is
+                # still current. A completed provide_input must release the old plan.
+                replay_states = {"waiting_for_input"} if command["action"] == "request_input" else {"submitted", "accepted"}
+                if current.get("action_state") not in replay_states:
+                    return {**result, "status": "rejected", "reason": "stale_execution_revision"}
+            elif current.get("required_actor") != persona["persona_id"]:
+                return {**result, "status": "rejected", "reason": "current_ticket_scope_mismatch"}
             if plan.get("note"):
                 # Owner's published deterministic identity: read before create,
                 # including a lost reply followed by later reviewer acceptance.
@@ -4296,6 +4330,8 @@ class CycleOwners:
                 except HTTPError as exc:
                     if exc.code != 404:
                         raise
+                    if current.get("revision") != command["expected_revision"]:
+                        return {**result, "status": "rejected", "reason": "stale_execution_revision"}
                     note = self._action_payload(self._action_http(persona, "/api/research/notes", method="POST", body=plan["note"]))
                 binding = note.get("_meeting_binding") or {}
                 if binding != {"tenant_id": persona["tenant_id"], "ticket_id": plan["ticket_id"], "actor_id": "persona-pool-cycle"} \
