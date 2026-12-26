@@ -1,0 +1,88 @@
+{
+  "schema_version": "pantheon_task_evidence.v1",
+  "task_id": "MEMORY-KNOWLEDGE-ISOLATED-E2E-20261226",
+  "owner": "Codex",
+  "reviewer": "Antigravity",
+  "base_ref": "origin/dev",
+  "base_sha": "ae3af9c76ce9b1299476693ed0346c5335370f0d",
+  "tested_source_commit": "0d2e1043a5e2061ee207ac35720403fca562f829",
+  "test_path": "acceptance/test_memory_knowledge_isolated_e2e.py",
+  "test_sha256": "9e4911a9a54bbc9baaa729d545663bbae155ece7da8bef82c9dbb469b30e7baa",
+  "date_utc": "2026-12-26",
+  "scope": "RC2 Memory and Knowledge functional verification using isolated paper fixtures. Hosted observation stays with MEMORY-KNOWLEDGE-HOSTED-ACCEPTANCE-20261113.",
+  "hosted_writes": 0,
+  "hosted_acceptance_claimed": false,
+  "new_persistent_writer": false,
+  "manifest_sync_required": false,
+  "runtime_budget": {
+    "trigger": "Explicit pytest execution only",
+    "new_recurring_jobs": 0,
+    "hosted_count": 0,
+    "hosted_bytes": 0,
+    "hosted_growth_bytes_per_day": 0,
+    "hosted_cap_bytes": 0,
+    "cleanup": "The index lives in test process memory. Pytest tmp_path holds JSON, JSONL, SQLite and lock files under worker TMPDIR, cleaned by the supervisor."
+  },
+  "ci_return": {
+    "job": "https://github.com/ajoe734/pantheon/actions/runs/51966701467/job/160672970981",
+    "conclusion": "cancelled",
+    "detail": "Checkout ran from 15:30:40Z to 15:35:39Z. Python setup and guard execution were skipped. The four local guard checks below ran on Python 3.12.3 with unchanged test source."
+  },
+  "verification": [
+    {
+      "command": "timeout 90 \"$PANTHEON_PY\" -m pytest -p no:cacheprovider -q scripts/test_ci_test_inventory.py",
+      "result": "29 passed in 5.81s",
+      "exit_code": 0
+    },
+    {
+      "command": "timeout 90 \"$PANTHEON_PY\" scripts/ci_test_inventory.py check",
+      "result": "test inventory ok",
+      "exit_code": 0
+    },
+    {
+      "command": "timeout 90 \"$PANTHEON_PY\" -m pytest -p no:cacheprovider -q scripts/test_check_test_wall_clock.py",
+      "result": "24 passed in 2.63s",
+      "exit_code": 0
+    },
+    {
+      "command": "timeout 90 \"$PANTHEON_PY\" scripts/check_test_wall_clock.py check",
+      "result": "test wall-clock check: ok",
+      "exit_code": 0
+    },
+    {
+      "command": "PYTHONDONTWRITEBYTECODE=1 PYTHONHASHSEED=37 timeout 120 strace -f -qq -e trace=connect,openat,creat,mkdir,rename,unlink -o \"$TMPDIR/audit-final.log\" \"$PANTHEON_PY\" -m pytest -p no:cacheprovider -q --tb=short --disable-warnings acceptance/test_memory_knowledge_isolated_e2e.py",
+      "result": "6 passed, 5 warnings in 20.34s",
+      "exit_code": 0,
+      "trace_check": {
+        "method": "Count connect calls and lines with O_WRONLY, O_RDWR, O_CREAT, mkdir, creat, unlink or rename. Reject any such file operation outside TMPDIR except /dev/null.",
+        "connect_calls": 0,
+        "write_related_calls": 581,
+        "outside_tmpdir_excluding_dev_null": 0,
+        "exit_code": 0
+      }
+    },
+    {
+      "command": "PYTHONHASHSEED=101 PYTHONDONTWRITEBYTECODE=1 timeout 120 \"$PANTHEON_PY\" -m pytest -p no:cacheprovider -q --disable-warnings --tb=short acceptance/test_memory_knowledge_isolated_e2e.py acceptance/test_memory_writeback_readback.py services/memory/test_search_retrieval.py services/persona/test_lesson_cycle.py",
+      "result": "101 passed, 5 warnings in 21.61s",
+      "exit_code": 0
+    }
+  ],
+  "observations": {
+    "decision_memory": "Two evolution_decision_approved events enter the authenticated Learn feedback route. The query 流動性 風險控管 returns the target receipt's persona memory ID at limit 1. Both lexical and semantic ranks contribute to reciprocal rank fusion.",
+    "lesson": "Independent risk review and operator endorsement precede LessonCycle.govern. The merged committee-visible persona memory retains the original receipt and family tag. LessonCycle.convert and LessonRuleConverter persist a cited gate_check proposal pending governance, with no execution or limit change.",
+    "case_files": [
+      "Daily member removal packet persisted through append_ooda_packet and read by CaseFileOutcomes",
+      "Consult panel with participant claims citing both items, transcript case and published memo bound by ID and digest",
+      "Research demand reloaded from disk with the cited item IDs and retrieval influence",
+      "Evolution child and registration callback carrying addresses_lessons, case ID and digest"
+    ],
+    "citations": "All four cases contain owner facts, similar history, the merged pmem-lesson-e83af240-bb16-48d7-971d-31a0e39446d2 and the local ko-local-2330 news excerpt.",
+    "outcome": "No mark after nine sessions. The tenth session closes the window on 2026-11-27. A removed member returning -1% per day yields helped and +0.05 paired utility. +1% yields hurt and -0.05. Only the cited lesson receives the mark. Reload and reconcile deliver no duplicate."
+  },
+  "boundaries": [
+    "Memory reports hindsight with no fallback. The local retain/recall adapter ranks projected documents with HybridRetriever and MockVectorEmbeddingBackend. This does not evaluate a hosted embedding model, the Hindsight server or gold-set performance.",
+    "Journal, pool versions, calendar, returns, registry, Search evidence, participant answers, evolution gate and external governance receipts are local fixtures. The daily packet uses the production composer and citation checks with a scripted decision. No scheduler, broker or model is called.",
+    "Initial trace identified import-time Persona lock opens in a shared local default directory. The final run redirects all five Persona stores before importing the owner. No hosted data was used."
+  ],
+  "residual_findings": []
+}

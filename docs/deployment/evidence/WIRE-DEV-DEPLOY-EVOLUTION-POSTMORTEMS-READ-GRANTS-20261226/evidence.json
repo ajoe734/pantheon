@@ -1,0 +1,66 @@
+{
+  "schema_version": 1,
+  "task_id": "WIRE-DEV-DEPLOY-EVOLUTION-POSTMORTEMS-READ-GRANTS-20261226",
+  "owner": "Codex",
+  "reviewer": "Claude",
+  "base_dev_sha": "ae3af9c76ce9b1299476693ed0346c5335370f0d",
+  "tested_source_sha": "673a07700ae45ac96992e614fdcc8388d167f81f",
+  "scope": "Local source and synthetic transport tests only. No deployment, hosted probe or real grant used.",
+  "changes": [
+    "Both dev jobs use two secrets and three variables in the deploy, deploy_compensation, final_artifact_verify and compensation steps.",
+    "ssh_bash quotes each value for the private dev payload. The shared with_dev_bff_runtime_env supplies run_dev_candidate_compose and the artifact driver. Missing grants remain empty.",
+    "Compose retains POSTMORTEMS_READ_AUTH=legacy_anonymous by default. No service policy or write credentials changed.",
+    "Only the scripts/test_deploy_nonprod_env_parity.py exemption was removed after the file passed. The required test sweep now selects it on shard 2 of [0, 1, 2]."
+  ],
+  "verification": [
+    {
+      "command": "bash -n scripts/deploy_nonprod_vm.sh",
+      "exit_code": 0
+    },
+    {
+      "command": "python -m pytest -q -p no:cacheprovider --tb=short scripts/test_deploy_nonprod_env_parity.py",
+      "passed": 19,
+      "exit_code": 0,
+      "coverage": "Parse workflow mappings and Compose defaults. Replay the prefix locally with synthetic quoting sentinels and with missing inputs, clear inherited grants and require explicit forwarding to stub Compose. Check stdout, stderr and Compose arguments for leakage."
+    },
+    {
+      "command": "python scripts/ci_test_inventory.py check",
+      "exit_code": 0,
+      "additional_checks": "Compared JSON to origin/dev with only the parity exemption removed. Verified covered_files() and shard_of(path, 3)."
+    },
+    {
+      "command": "python -m pytest -q -p no:cacheprovider -s scripts/test_deploy_script_size_bounds.py",
+      "passed": 6,
+      "exit_code": 0,
+      "transport_headroom_bytes_with_prefix_allowance": 40796
+    },
+    {
+      "command": "python -m pytest -q -p no:cacheprovider --tb=short scripts/test_deploy_nonprod_env_parity.py scripts/test_ci_test_inventory.py scripts/test_nonprod_dev_artifact_workflow.py scripts/test_deploy_nonprod_artifact_restore.py scripts/test_deploy_nonprod_vm.py::{test_deploy_script_forwards_collector_env_without_echo,test_deploy_script_forwards_finmind_token_without_echo,test_dev_deploy_deadline_is_forwarded_to_remote_environment,test_refresh_only_ssh_and_local_forward_timeout_and_max_records,test_dev_deploy_wires_agora_paper_execution_token_through_secret_pattern}",
+      "shell": "bash",
+      "first_run": {
+        "passed": 306,
+        "failed": 6,
+        "exit_code": 1,
+        "reason": "The worker checkout had group-writable SSH helper and watchdog files (0775 and 0664). dev_remote_guarded_exec.py rejected unsafe input at line 76 in six restore fixtures."
+      },
+      "rerun": {
+        "environment": "Fresh local clone of tested_source_sha under umask 077 with checkout-scoped Python and a clean test environment. Helper and watchdog modes 0700 and 0600. Same tests and transport guard.",
+        "passed": 312,
+        "exit_code": 0
+      }
+    },
+    {
+      "command": "git diff --check origin/dev...HEAD",
+      "exit_code": 0
+    }
+  ],
+  "runtime_budget": {
+    "new_recurring_jobs": 0,
+    "new_persistent_runtime_writers": 0,
+    "additional_daily_storage_bytes": 0
+  },
+  "manifest_sync_required": false,
+  "residual_findings": [
+    "Group-writable worker checkout permissions can cause local guarded transport fixtures to fail. Use a private checkout for those tests. No file permission checks were changed."
+  ]
+}
