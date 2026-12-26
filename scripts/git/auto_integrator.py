@@ -992,6 +992,107 @@ GATE_REDISPATCH_ACTIVE_STATUSES = frozenset(
 # trusted. Beyond that the integrator dispatches once more.
 GATE_REDISPATCH_ACTIVE_MAX_AGE_SECONDS = 60 * 60
 GATE_REDISPATCH_MIN_INTERVAL_SECONDS = 10 * 60
+FULL_CI_REQUIRED_CONTEXTS = github_review_bridge.BRANCH_CI_REQUIRED_FULL_CONTEXTS
+FULL_CI_REDISPATCH_ACTIVE_MAX_AGE_SECONDS = 90 * 60
+FULL_CI_REDISPATCH_MIN_INTERVAL_SECONDS = 10 * 60
+
+
+def missing_full_ci_contexts(
+    rollup: Any,
+    required_contexts: Sequence[str] = (),
+) -> list[str]:
+    """Return full Branch CI required contexts that have not been reported yet."""
+
+    required_set = frozenset(required_contexts)
+    present: set[str] = set()
+    if isinstance(rollup, list):
+        for item in latest_check_runs(rollup):
+            if isinstance(item, Mapping):
+                name = check_name(item)
+                if name:
+                    present.add(name)
+    return [
+        ctx
+        for ctx in FULL_CI_REQUIRED_CONTEXTS
+        if ctx in required_set and ctx not in present
+    ]
+
+
+def has_full_ci_check_in_rollup(rollup: Any) -> bool:
+    """Return True if any full Branch CI Gate check/leg is already present."""
+
+    if not isinstance(rollup, list):
+        return False
+    for item in latest_check_runs(rollup):
+        if not isinstance(item, Mapping):
+            continue
+        name = check_name(item)
+        workflow_name = str(item.get("workflowName") or "").strip()
+        if name in FULL_CI_REQUIRED_CONTEXTS:
+            return True
+        if workflow_name in github_review_bridge.BRANCH_CI_WORKFLOW_NAMES and (
+            name.startswith("Service suites")
+            or name in {"Python packaging provision", "Research suite", "Test inventory guard"}
+            or name.startswith("Test sweep")
+        ):
+            return True
+    return False
+
+
+def outstanding_full_ci_dispatch_wait(
+    json_runner: GitHubJsonCommandRunner,
+    *,
+    repository: str,
+    head_sha: str,
+    now: float | None = None,
+) -> str | None:
+    """Describe an active/recent dispatched Branch CI Gate run for ``head_sha``."""
+
+    current = time.time() if now is None else now
+    try:
+        workflow_id = github_review_bridge._branch_ci_workflow_id(
+            json_runner, repository=repository
+        )
+        if workflow_id is None:
+            return None
+        payload = json_runner.run_json(
+            [
+                "gh",
+                "api",
+                f"repos/{repository}/actions/workflows/{workflow_id}/runs"
+                "?event=workflow_dispatch&per_page=100",
+            ]
+        )
+    except Exception:
+        return None
+    runs = payload.get("workflow_runs") if isinstance(payload, Mapping) else None
+    if not isinstance(runs, list):
+        return None
+    target_sha = head_sha.lower()
+    for run in runs:
+        if not isinstance(run, Mapping):
+            continue
+        run_head = str(run.get("head_sha") or "").strip().lower()
+        title = str(run.get("display_title") or run.get("name") or "")
+        if run_head != target_sha and target_sha not in title.lower():
+            continue
+        created = _parse_github_timestamp(run.get("created_at"))
+        if created is None:
+            continue
+        age = max(0.0, current - created)
+        status = str(run.get("status") or "").lower()
+        if status in GATE_REDISPATCH_ACTIVE_STATUSES:
+            if age < FULL_CI_REDISPATCH_ACTIVE_MAX_AGE_SECONDS:
+                return (
+                    f"dispatched full CI run {run.get('id')} is {status} "
+                    f"({int(age // 60)}m old)"
+                )
+        elif age < FULL_CI_REDISPATCH_MIN_INTERVAL_SECONDS:
+            return (
+                f"full CI run {run.get('id')} was dispatched {int(age // 60)}m ago "
+                f"({status or 'unknown'})"
+            )
+    return None
 
 
 def _parse_github_timestamp(value: Any) -> float | None:
@@ -3582,6 +3683,88 @@ def integrate_candidate(
             runner.commands[:],
         )
     if checks.state in {"pending", "empty"}:
+        base = candidate.target_branch or str(pr.get("baseRefName") or "dev")
+        missing_full = missing_full_ci_contexts(rollup, repo_required_checks)
+        if (
+            (candidate.repository_id or "pantheon") == "pantheon"
+            and base == "dev"
+            and missing_full
+            and not has_full_ci_check_in_rollup(rollup)
+        ):
+            repo_slug = (
+                github_review_bridge.repository_from_pull_request_url(url)
+                or candidate.repository_slug
+                or "ajoe734/pantheon"
+            )
+            head_branch = str(pr.get("headRefName") or "") or candidate.branch
+            binding = github_review_bridge.ReviewBinding(
+                pr=number,
+                head_sha=decision.head_oid,
+                head_branch=head_branch,
+                base=base,
+            )
+            json_runner = GitHubJsonCommandRunner(runner, root=target_root)
+            outstanding_wait = outstanding_full_ci_dispatch_wait(
+                json_runner, repository=repo_slug, head_sha=decision.head_oid
+            )
+            if outstanding_wait is not None:
+                detail = (
+                    f"PR #{number} full Branch CI checks ({', '.join(missing_full)}) "
+                    f"are unreported; not re-dispatching full Branch CI for "
+                    f"{decision.head_oid[:12]}: {outstanding_wait}; waiting."
+                )
+                return IntegrationResult(
+                    candidate.task_id,
+                    "waiting",
+                    detail,
+                    number,
+                    url,
+                    dry_run=not execute,
+                    commands=runner.commands[:],
+                )
+            dispatch_error: str | None = None
+            dispatched = False
+            if execute:
+                try:
+                    dispatched = github_review_bridge._dispatch_branch_ci_workflow(
+                        json_runner,
+                        repository=repo_slug,
+                        binding=binding,
+                        required=True,
+                    )
+                except Exception as exc:
+                    dispatch_error = str(exc)
+            if dispatch_error:
+                detail = (
+                    f"PR #{number} full Branch CI checks ({', '.join(missing_full)}) "
+                    f"are unreported; failed to dispatch Branch CI Gate for "
+                    f"{decision.head_oid[:12]}: {dispatch_error}; waiting to retry."
+                )
+                return IntegrationResult(
+                    candidate.task_id,
+                    "waiting",
+                    detail,
+                    number,
+                    url,
+                    dry_run=not execute,
+                    commands=runner.commands[:],
+                )
+            if dispatched or not execute:
+                action = "dispatched" if execute else "would dispatch"
+                detail = (
+                    f"PR #{number} full Branch CI checks ({', '.join(missing_full)}) "
+                    f"are unreported; {action} Branch CI Gate for "
+                    f"{decision.head_oid[:12]} and waiting for completion."
+                )
+                return IntegrationResult(
+                    candidate.task_id,
+                    "waiting",
+                    detail,
+                    number,
+                    url,
+                    dry_run=not execute,
+                    commands=runner.commands[:],
+                )
         detail = f"PR #{number} checks are {checks.state}; not merging."
         detail += ignored_diagnostic_note(checks)
         return IntegrationResult(

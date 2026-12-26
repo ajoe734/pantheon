@@ -1,0 +1,416 @@
+#!/usr/bin/env python3
+"""Fast pre-review checks and exact-head dispatch merge preparation.
+
+Used by:
+- ``.github/workflows/pr-fast-ci.yml`` (``check``): validates added/modified
+  Python, YAML (including duplicate mapping keys), JSON, and shell files in
+  the pull request diff so pre-review pushes finish in minutes.
+- ``.github/workflows/branch-ci.yml`` (``prepare-dispatch-merge``): when
+  dispatched for a pull request head after approval (or manually before
+  review), fetches live ``origin/<base_ref>`` and constructs a detached
+  two-parent merge commit ``[base_tip, expected_head_sha]`` so the full suite
+  checks the exact merged result just like a ``pull_request`` event.
+"""
+from __future__ import annotations
+
+import argparse
+import ast
+import json
+import re
+import subprocess
+import sys
+from pathlib import Path
+from typing import Any
+
+import yaml
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+OID_RE = re.compile(r"^[0-9a-f]{40}$")
+SAFE_REF_RE = re.compile(r"^[A-Za-z0-9._/-]+$")
+
+
+class UniqueKeySafeLoader(yaml.SafeLoader):
+    """Reject duplicate mapping keys just as GitHub Actions does."""
+
+
+def _construct_unique_mapping(
+    loader: UniqueKeySafeLoader,
+    node: yaml.nodes.MappingNode,
+    deep: bool = False,
+) -> dict[Any, Any]:
+    mapping: dict[Any, Any] = {}
+    for key_node, value_node in node.value:
+        key = loader.construct_object(key_node, deep=deep)
+        try:
+            seen = key in mapping
+        except TypeError as exc:
+            raise yaml.constructor.ConstructorError(
+                "while constructing a mapping",
+                node.start_mark,
+                f"unhashable key: {key!r}",
+                key_node.start_mark,
+            ) from exc
+        if seen:
+            raise yaml.constructor.ConstructorError(
+                "while constructing a mapping",
+                node.start_mark,
+                f"duplicate key {key!r}",
+                key_node.start_mark,
+            )
+        mapping[key] = loader.construct_object(value_node, deep=deep)
+    return mapping
+
+
+UniqueKeySafeLoader.add_constructor(
+    yaml.resolver.BaseResolver.DEFAULT_MAPPING_TAG,
+    _construct_unique_mapping,
+)
+
+
+def _git(root: Path, *args: str, check: bool = True) -> subprocess.CompletedProcess[str]:
+    proc = subprocess.run(
+        ["git", "-C", str(root), *args],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if check and proc.returncode != 0:
+        detail = (proc.stderr or proc.stdout or f"git {' '.join(args)} failed").strip()
+        raise RuntimeError(f"git {' '.join(args)}: {detail}")
+    return proc
+
+
+def _commit_exists(root: Path, rev: str) -> bool:
+    if not rev:
+        return False
+    return _git(root, "cat-file", "-e", f"{rev}^{{commit}}", check=False).returncode == 0
+
+
+def _validate_safe_base_ref(base_ref: str) -> str:
+    cleaned = str(base_ref or "").strip()
+    if (
+        not cleaned
+        or cleaned.startswith(("/", "-"))
+        or cleaned.endswith("/")
+        or ".." in cleaned
+        or not SAFE_REF_RE.fullmatch(cleaned)
+    ):
+        raise ValueError(f"unsafe base ref: {base_ref!r}")
+    return cleaned
+
+
+def resolve_changed_files(
+    *,
+    root: Path,
+    base_sha: str = "",
+    head_sha: str = "HEAD",
+    pr_head_sha: str = "",
+    base_ref: str = "dev",
+) -> tuple[list[str], str]:
+    """Return added/modified repository-relative paths and the diff spec used."""
+    head = str(head_sha or "HEAD").strip()
+    pr_head = str(pr_head_sha or "").strip()
+    base = str(base_sha or "").strip()
+    ref = str(base_ref or "dev").strip()
+
+    parents_out = _git(root, "rev-list", "--parents", "-n", "1", head).stdout.split()
+    parents = parents_out[1:]
+    if len(parents) == 2 and pr_head and parents[1] == pr_head:
+        diff_args = [parents[0], head]
+        spec = f"{parents[0]}..{head}"
+    elif ref and _commit_exists(root, f"origin/{ref}"):
+        target = pr_head or head
+        diff_args = [f"origin/{ref}...{target}"]
+        spec = f"origin/{ref}...{target}"
+    elif base and base != "0" * 40 and _commit_exists(root, base):
+        target = pr_head or head
+        diff_args = [base, target]
+        spec = f"{base}..{target}"
+    elif _commit_exists(root, f"{head}^"):
+        diff_args = [f"{head}^", head]
+        spec = f"{head}^..{head}"
+    else:
+        return [], "none"
+
+    rows = _git(
+        root,
+        "diff",
+        "--name-status",
+        "--no-renames",
+        *diff_args,
+    ).stdout.splitlines()
+    changed: list[str] = []
+    for row in rows:
+        if not row or "\t" not in row:
+            continue
+        status, rel_path = row.split("\t", 1)
+        if status.startswith(("A", "M")):
+            changed.append(rel_path)
+    return sorted(dict.fromkeys(changed)), spec
+
+
+def _check_python(path: Path, rel_path: str) -> str | None:
+    try:
+        source = path.read_text(encoding="utf-8")
+        ast.parse(source, filename=rel_path)
+    except (OSError, UnicodeDecodeError, SyntaxError) as exc:
+        return f"python syntax error in {rel_path}: {exc}"
+    return None
+
+
+def _check_yaml(path: Path, rel_path: str) -> str | None:
+    try:
+        source = path.read_text(encoding="utf-8")
+        yaml.load(source, Loader=UniqueKeySafeLoader)  # noqa: S506
+    except (OSError, UnicodeDecodeError, yaml.YAMLError) as exc:
+        return f"yaml error in {rel_path}: {exc}"
+    return None
+
+
+def _check_json(path: Path, rel_path: str) -> str | None:
+    try:
+        source = path.read_text(encoding="utf-8")
+        json.loads(source)
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+        return f"json error in {rel_path}: {exc}"
+    return None
+
+
+def _check_shell(path: Path, rel_path: str) -> str | None:
+    proc = subprocess.run(
+        ["bash", "-n", str(path)],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if proc.returncode != 0:
+        detail = (proc.stderr or proc.stdout or "bash -n failed").strip()
+        return f"shell syntax error in {rel_path}: {detail}"
+    return None
+
+
+def run_fast_checks(
+    *,
+    root: Path = REPO_ROOT,
+    base_sha: str = "",
+    head_sha: str = "HEAD",
+    pr_head_sha: str = "",
+    base_ref: str = "dev",
+) -> dict[str, Any]:
+    """Run syntax and duplicate-key checks over added/modified files."""
+    files, diff_spec = resolve_changed_files(
+        root=root,
+        base_sha=base_sha,
+        head_sha=head_sha,
+        pr_head_sha=pr_head_sha,
+        base_ref=base_ref,
+    )
+    checked: list[str] = []
+    errors: list[str] = []
+    counts = {"python": 0, "yaml": 0, "json": 0, "shell": 0, "skipped": 0}
+
+    for rel_path in files:
+        target = root / rel_path
+        if not target.is_file():
+            counts["skipped"] += 1
+            continue
+        suffix = target.suffix.lower()
+        error: str | None = None
+        if suffix == ".py":
+            counts["python"] += 1
+            error = _check_python(target, rel_path)
+        elif suffix in {".yml", ".yaml"}:
+            counts["yaml"] += 1
+            error = _check_yaml(target, rel_path)
+        elif suffix == ".json":
+            counts["json"] += 1
+            error = _check_json(target, rel_path)
+        elif suffix == ".sh":
+            counts["shell"] += 1
+            error = _check_shell(target, rel_path)
+        else:
+            counts["skipped"] += 1
+            continue
+        checked.append(rel_path)
+        if error:
+            errors.append(error)
+
+    return {
+        "ok": not errors,
+        "diff_spec": diff_spec,
+        "checked_files": checked,
+        "counts": counts,
+        "errors": errors,
+    }
+
+
+def _write_step_summary(path: str, report: dict[str, Any]) -> None:
+    counts = report["counts"]
+    lines = [
+        "### PR fast checks",
+        f"- Result: **{'PASS' if report['ok'] else 'FAIL'}**",
+        f"- Diff: `{report['diff_spec']}`",
+        (
+            f"- Checked: {len(report['checked_files'])} file(s) "
+            f"(py={counts['python']}, yaml={counts['yaml']}, "
+            f"json={counts['json']}, sh={counts['shell']}, "
+            f"other={counts['skipped']})"
+        ),
+    ]
+    if report["errors"]:
+        lines.append("")
+        lines.append("Errors:")
+        for err in report["errors"]:
+            lines.append(f"- `{err}`")
+    with open(path, "a", encoding="utf-8") as handle:
+        handle.write("\n".join(lines) + "\n")
+
+
+def prepare_dispatch_merge(
+    *,
+    event: str,
+    expected_head_sha: str,
+    pr_number: str = "",
+    base_ref: str = "dev",
+    update_submodules: bool = False,
+    root: Path = REPO_ROOT,
+) -> dict[str, Any]:
+    """Prepare a detached merge commit ``[base_tip, expected_head_sha]``."""
+    event_name = str(event or "").strip()
+    pr_num = str(pr_number or "").strip()
+    if event_name != "workflow_dispatch" or not pr_num:
+        return {"merged": False, "reason": "not a PR workflow_dispatch"}
+
+    head_sha = str(expected_head_sha or "").strip().lower()
+    if not OID_RE.fullmatch(head_sha):
+        raise ValueError(f"expected_head_sha must be 40 lowercase hex, got {expected_head_sha!r}")
+    if not pr_num.isdigit() or int(pr_num) <= 0:
+        raise ValueError(f"pr_number must be a positive integer, got {pr_number!r}")
+    safe_base = _validate_safe_base_ref(base_ref)
+
+    actual_head = _git(root, "rev-parse", "HEAD").stdout.strip().lower()
+    if actual_head != head_sha:
+        raise RuntimeError(
+            f"checkout HEAD mismatch: expected {head_sha}, got {actual_head}"
+        )
+
+    is_shallow = _git(root, "rev-parse", "--is-shallow-repository").stdout.strip().lower()
+    if is_shallow == "true":
+        _git(root, "fetch", "--no-tags", "--unshallow", "origin")
+    _git(root, "fetch", "--no-tags", "origin", safe_base)
+
+    base_tip = _git(root, "rev-parse", f"origin/{safe_base}").stdout.strip().lower()
+    if not OID_RE.fullmatch(base_tip):
+        raise RuntimeError(f"could not resolve origin/{safe_base} to a commit SHA")
+
+    _git(root, "checkout", "--detach", base_tip)
+    merge_proc = _git(
+        root,
+        "-c",
+        "user.name=Pantheon CI",
+        "-c",
+        "user.email=pantheon-ci@noreply.local",
+        "merge",
+        "--no-ff",
+        "--no-edit",
+        "-m",
+        f"Merge {head_sha} into {base_tip}",
+        head_sha,
+        check=False,
+    )
+    if merge_proc.returncode != 0:
+        _git(root, "merge", "--abort", check=False)
+        detail = (merge_proc.stderr or merge_proc.stdout or "merge conflict").strip()
+        raise RuntimeError(
+            f"failed to merge PR #{pr_num} head {head_sha} into {safe_base} {base_tip}: {detail}"
+        )
+
+    parents_out = _git(root, "rev-list", "--parents", "-n", "1", "HEAD").stdout.split()
+    merge_commit = parents_out[0].lower()
+    parents = [p.lower() for p in parents_out[1:]]
+    if parents != [base_tip, head_sha]:
+        raise RuntimeError(
+            f"prepared merge parents mismatch: expected [{base_tip}, {head_sha}], got {parents}"
+        )
+
+    if update_submodules and (root / ".gitmodules").is_file():
+        _git(root, "submodule", "update", "--init", "--recursive")
+
+    return {
+        "merged": True,
+        "pr_number": int(pr_num),
+        "base_ref": safe_base,
+        "base_tip": base_tip,
+        "head_sha": head_sha,
+        "merge_commit": merge_commit,
+        "parents": parents,
+    }
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(description=__doc__)
+    subparsers = parser.add_subparsers(dest="command")
+
+    check_p = subparsers.add_parser("check", help="Run fast syntax and duplicate-key checks")
+    check_p.add_argument("--base-sha", default="")
+    check_p.add_argument("--head-sha", default="HEAD")
+    check_p.add_argument("--pr-head-sha", default="")
+    check_p.add_argument("--base-ref", default="dev")
+    check_p.add_argument("--repo-root", default=str(REPO_ROOT))
+    check_p.add_argument("--github-step-summary", default="")
+
+    merge_p = subparsers.add_parser(
+        "prepare-dispatch-merge",
+        help="Merge expected PR head into live base ref for PR workflow_dispatch runs",
+    )
+    merge_p.add_argument("--event", required=True)
+    merge_p.add_argument("--expected-head-sha", default="")
+    merge_p.add_argument("--pr-number", default="")
+    merge_p.add_argument("--base-ref", default="dev")
+    merge_p.add_argument("--update-submodules", action="store_true")
+    merge_p.add_argument("--repo-root", default=str(REPO_ROOT))
+
+    return parser
+
+
+def main(argv: list[str] | None = None) -> int:
+    args_list = list(sys.argv[1:] if argv is None else argv)
+    if not args_list or args_list[0].startswith("-"):
+        args_list = ["check", *args_list]
+    args = build_parser().parse_args(args_list)
+
+    if args.command == "prepare-dispatch-merge":
+        try:
+            result = prepare_dispatch_merge(
+                event=args.event,
+                expected_head_sha=args.expected_head_sha,
+                pr_number=args.pr_number,
+                base_ref=args.base_ref,
+                update_submodules=bool(args.update_submodules),
+                root=Path(args.repo_root),
+            )
+        except (RuntimeError, ValueError) as exc:
+            print(f"error: {exc}", file=sys.stderr)
+            return 1
+        print(json.dumps(result, sort_keys=True))
+        return 0
+
+    try:
+        report = run_fast_checks(
+            root=Path(args.repo_root),
+            base_sha=args.base_sha,
+            head_sha=args.head_sha,
+            pr_head_sha=args.pr_head_sha,
+            base_ref=args.base_ref,
+        )
+    except RuntimeError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 1
+    print(json.dumps(report, indent=2, sort_keys=True))
+    if args.github_step_summary:
+        _write_step_summary(args.github_step_summary, report)
+    return 0 if report["ok"] else 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

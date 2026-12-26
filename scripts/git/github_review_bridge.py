@@ -20,6 +20,7 @@ import json
 import os
 import re
 import subprocess
+import sys
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import PurePosixPath
@@ -269,6 +270,8 @@ class BridgeResult:
     recorded_at: str
     intent_nonce: str = ""
     review_error: str = ""
+    full_ci_dispatched: bool | None = None
+    full_ci_dispatch_error: str = ""
 
     def as_dict(self) -> dict[str, Any]:
         payload = {
@@ -291,6 +294,10 @@ class BridgeResult:
         }
         if self.review_error:
             payload["review_error"] = self.review_error
+        if self.full_ci_dispatched is not None:
+            payload["full_ci_dispatched"] = self.full_ci_dispatched
+        if self.full_ci_dispatch_error:
+            payload["full_ci_dispatch_error"] = self.full_ci_dispatch_error
         return {key: value for key, value in payload.items() if value not in (None, "")}
 
 
@@ -1704,8 +1711,96 @@ def _push_review_proof_tag(
 CANONICAL_REVIEW_GATE_WORKFLOW_NAMES = frozenset(
     {"Canonical Review Gate", "Pantheon canonical review gate"}
 )
+BRANCH_CI_WORKFLOW_NAMES = frozenset({"Branch CI Gate"})
+BRANCH_CI_REQUIRED_FULL_CONTEXTS = ("Smoke acceptance", "Service suites")
 WORKFLOW_DISPATCH_DELIVERY_CLASS_INPUT = "delivery_class"
 WORKFLOW_DISPATCH_PRODUCT_DELIVERY_CLASS = "product"
+
+
+def _branch_ci_workflow_id(
+    runner: JsonRunner,
+    *,
+    repository: str,
+) -> str | None:
+    """Return the active Branch CI Gate workflow id, or None if absent.
+
+    Repositories such as ``execute-plans`` do not expose ``Branch CI Gate``;
+    returning None lets shared review-bridge callers skip full-CI dispatch
+    cleanly while still failing closed on unreadable inventory or ambiguity.
+    """
+
+    payload = runner.run_json(
+        ["gh", "api", f"repos/{repository}/actions/workflows?per_page=100"]
+    )
+    workflows = payload.get("workflows") if isinstance(payload, Mapping) else None
+    if not isinstance(workflows, list):
+        raise GitHubReviewBridgeError(
+            "GitHub workflow inventory is unavailable for Branch CI dispatch"
+        )
+    candidates = [
+        workflow
+        for workflow in workflows
+        if isinstance(workflow, Mapping)
+        and str(workflow.get("name") or "").strip() in BRANCH_CI_WORKFLOW_NAMES
+        and str(workflow.get("state") or "").strip().lower() == "active"
+        and str(workflow.get("id") or "").strip().isdigit()
+    ]
+    if not candidates:
+        return None
+    if len(candidates) != 1:
+        raise GitHubReviewBridgeError(
+            "GitHub repository must expose at most one active "
+            f"Branch CI Gate workflow; found {len(candidates)}"
+        )
+    return str(candidates[0]["id"])
+
+
+def _dispatch_branch_ci_workflow(
+    runner: JsonRunner,
+    *,
+    repository: str,
+    binding: ReviewBinding,
+    required: bool = True,
+) -> bool:
+    """Dispatch full ``Branch CI Gate`` on the exact PR head branch.
+
+    Only applies to PRs targeting ``dev`` (``master`` PRs still run via the
+    native ``pull_request`` trigger). Returns ``True`` when a dispatch POST
+    succeeded, ``False`` when the repo/base does not use dispatched full CI
+    (or on error when ``required=False``), and raises on error when
+    ``required=True``.
+    """
+
+    if binding.base != "dev":
+        return False
+    try:
+        workflow_id = _branch_ci_workflow_id(runner, repository=repository)
+        if workflow_id is None:
+            return False
+        runner.run_json(
+            [
+                "gh",
+                "api",
+                "--method",
+                "POST",
+                f"repos/{repository}/actions/workflows/{workflow_id}/dispatches",
+                "--input",
+                "-",
+            ],
+            payload={
+                "ref": binding.head_branch,
+                "inputs": {
+                    "expected_head_sha": binding.head_sha,
+                    "pr_number": str(binding.pr),
+                    "base_ref": binding.base,
+                },
+            },
+        )
+        return True
+    except GitHubReviewBridgeError:
+        if required:
+            raise
+        return False
 
 
 def _canonical_review_gate_workflow_id(
@@ -1950,6 +2045,25 @@ def bridge_operator_acceptance(
         binding=normalized,
         required=True,
     )
+    full_ci_dispatched: bool | None = None
+    full_ci_dispatch_error = ""
+    try:
+        dispatched = _dispatch_branch_ci_workflow(
+            client,
+            repository=repository,
+            binding=normalized,
+            required=True,
+        )
+        if dispatched:
+            full_ci_dispatched = True
+    except GitHubReviewBridgeError as exc:
+        full_ci_dispatched = False
+        full_ci_dispatch_error = str(exc)[:600]
+        print(
+            f"warning: failed to dispatch full Branch CI Gate for PR #{normalized.pr} "
+            f"({normalized.head_sha[:12]}): {full_ci_dispatch_error}",
+            file=sys.stderr,
+        )
     result = {
         "repository": repository,
         "pr": normalized.pr,
@@ -1964,6 +2078,10 @@ def bridge_operator_acceptance(
         "recorded_at": _utc_now(),
         "intent_nonce": nonce,
     }
+    if full_ci_dispatched is not None:
+        result["full_ci_dispatched"] = full_ci_dispatched
+    if full_ci_dispatch_error:
+        result["full_ci_dispatch_error"] = full_ci_dispatch_error
     if current_admission is not None:
         frozen_base_sha = (
             str(binding.get("base_sha") or "").strip().lower()
@@ -2098,6 +2216,27 @@ def bridge_review_decision(
             required=True,
         )
 
+    full_ci_dispatched: bool | None = None
+    full_ci_dispatch_error = ""
+    if decision == APPROVE:
+        try:
+            dispatched = _dispatch_branch_ci_workflow(
+                runner,
+                repository=repository,
+                binding=normalized_binding,
+                required=True,
+            )
+            if dispatched:
+                full_ci_dispatched = True
+        except GitHubReviewBridgeError as exc:
+            full_ci_dispatched = False
+            full_ci_dispatch_error = str(exc)[:600]
+            print(
+                f"warning: failed to dispatch full Branch CI Gate for PR #{normalized_binding.pr} "
+                f"({normalized_binding.head_sha[:12]}): {full_ci_dispatch_error}",
+                file=sys.stderr,
+            )
+
     mode = "pull_request_review"
 
     result = BridgeResult(
@@ -2118,6 +2257,8 @@ def bridge_review_decision(
         recorded_at=_utc_now(),
         intent_nonce=intent_nonce,
         review_error="",
+        full_ci_dispatched=full_ci_dispatched,
+        full_ci_dispatch_error=full_ci_dispatch_error,
     )
     validate_result_evidence(
         result.as_dict(),

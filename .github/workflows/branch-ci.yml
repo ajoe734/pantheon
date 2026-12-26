@@ -1,26 +1,31 @@
 name: Branch CI Gate
 
 # Gate every push and PR that participates in the task / publish / master
-# pipeline. Promote PRs created by publish-promote use the explicit
-# workflow_dispatch path because GitHub does not recursively emit pull_request
-# events for a PR created with that workflow's GITHUB_TOKEN. Runs
-# commit-trailer checks, runtime-mirror guard, and a fast smoke acceptance.
+# pipeline. For pull requests targeting dev, `.github/workflows/pr-fast-ci.yml`
+# runs fast pre-review checks ("Commit trailers", "Runtime mirror guard",
+# "PR fast checks") on every push, while this workflow runs the full suite once
+# after review approval (or manually before review) via `workflow_dispatch`
+# with `expected_head_sha`, `pr_number`, and `base_ref`, merging the exact PR
+# head into live `origin/<base_ref>` before running checks. Promote PRs created
+# by publish-promote use the explicit workflow_dispatch path with
+# `promote_pr_number` because GitHub does not recursively emit pull_request
+# events for a PR created with that workflow's GITHUB_TOKEN.
 # The jobs "Commit trailers", "Runtime mirror guard", "Smoke acceptance" and
-# "Service suites" are the four required status checks on the dev branch
+# "Service suites" are the four required Branch CI status checks on dev branch
 # protection; master protection still requires only the first three.
 #
-# A pull request that changes only markdown no check reads (see
-# scripts/ci_docs_only_change.py, CI-DOCS-ONLY-PR-SKIP-HEAVY-20261201) runs
-# "Commit trailers", "Runtime mirror guard" and, inside "Smoke acceptance",
-# only the dependency install and the build-input reader guard
-# (CI-READER-GUARD-ON-SCANNED-CHANGES-20261201 keeps that guard on every pull
-# request). Every other test job and Smoke step is skipped, and "Service
-# suites" passes with skipped legs. Pushes, including every dev merge, always
-# run everything.
+# A pull request (including a PR workflow_dispatch) that changes only markdown
+# no check reads (see scripts/ci_docs_only_change.py,
+# CI-DOCS-ONLY-PR-SKIP-HEAVY-20261201) runs "Commit trailers", "Runtime mirror
+# guard" and, inside "Smoke acceptance", only the dependency install and the
+# build-input reader guard (CI-READER-GUARD-ON-SCANNED-CHANGES-20261201 keeps
+# that guard on every pull request). Every other test job and Smoke step is
+# skipped, and "Service suites" passes with skipped legs. Pushes, including
+# every dev merge, and promote dispatches always run everything.
 #
-# A dev pull request runs the same Branch CI job set as a dev push apart from
-# that docs-only skip. "Python packaging provision" and "Research suite" are
-# legs of "Service suites", so their failure blocks the merge.
+# A dev PR full run executes the exact same Branch CI job set as a dev push
+# apart from that docs-only skip. "Python packaging provision" and "Research
+# suite" are legs of "Service suites", so their failure blocks the merge.
 
 on:
   push:
@@ -31,18 +36,30 @@ on:
       - "master"
   pull_request:
     branches:
-      - "dev"
       - "master"
   workflow_dispatch:
     inputs:
       expected_head_sha:
-        description: "Exact promote PR head that must receive the required checks"
+        description: "Exact PR head that must receive the required checks"
         required: true
         type: string
       promote_pr_number:
-        description: "Promote PR number for audit output"
-        required: true
+        description: "Promote PR number for audit output (promote/* dispatch)"
+        required: false
+        default: ""
         type: string
+      pr_number:
+        description: "Task PR number to merge against live base_ref (dev PR dispatch)"
+        required: false
+        default: ""
+        type: string
+      base_ref:
+        description: "Base branch to merge PR head into for task PR dispatch"
+        required: false
+        default: "dev"
+        type: string
+
+run-name: ${{ github.event_name == 'workflow_dispatch' && format('{0} {1}', github.workflow, inputs.expected_head_sha) || github.workflow }}
 
 permissions:
   contents: read
@@ -65,27 +82,58 @@ jobs:
         env:
           EXPECTED_HEAD_SHA: ${{ inputs.expected_head_sha }}
           HEAD_SHA: ${{ github.sha }}
-          PROMOTE_PR_NUMBER: ${{ inputs.promote_pr_number }}
+          PROMOTE_PR_NUMBER: ${{ inputs.promote_pr_number || '' }}
+          PR_NUMBER: ${{ inputs.pr_number || '' }}
+          BASE_REF: ${{ inputs.base_ref || 'dev' }}
           REF_NAME: ${{ github.ref_name }}
         run: |
           if [[ ! "$EXPECTED_HEAD_SHA" =~ ^[0-9a-f]{40}$ ]]; then
             echo "expected_head_sha must be a full lowercase commit SHA" >&2
             exit 1
           fi
-          if [[ "$REF_NAME" != promote/* ]]; then
-            echo "manual Branch CI dispatch is restricted to promote/* refs" >&2
-            exit 1
-          fi
           if [[ "$HEAD_SHA" != "$EXPECTED_HEAD_SHA" ]]; then
-            echo "dispatch head mismatch for promote PR #${PROMOTE_PR_NUMBER}: expected ${EXPECTED_HEAD_SHA}, got ${HEAD_SHA}" >&2
+            echo "dispatch head mismatch: expected ${EXPECTED_HEAD_SHA}, got ${HEAD_SHA}" >&2
             exit 1
           fi
-          echo "Validated exact promote PR #${PROMOTE_PR_NUMBER} head ${HEAD_SHA}"
+          if [[ -n "$PR_NUMBER" ]]; then
+            if [[ ! "$PR_NUMBER" =~ ^[0-9]+$ ]]; then
+              echo "pr_number must be numeric, got ${PR_NUMBER}" >&2
+              exit 1
+            fi
+            if [[ "$REF_NAME" == "dev" || "$REF_NAME" == "master" || "$REF_NAME" == publish/* ]]; then
+              echo "PR full-CI dispatch must target a PR branch, not ${REF_NAME}" >&2
+              exit 1
+            fi
+            echo "Validated exact PR #${PR_NUMBER} (${REF_NAME} -> ${BASE_REF}) head ${HEAD_SHA}"
+          else
+            if [[ "$REF_NAME" != promote/* ]]; then
+              echo "manual Branch CI dispatch is restricted to promote/* refs" >&2
+              exit 1
+            fi
+            if [[ -z "$PROMOTE_PR_NUMBER" ]]; then
+              echo "promote_pr_number is required for promote/* dispatch" >&2
+              exit 1
+            fi
+            echo "Validated exact promote PR #${PROMOTE_PR_NUMBER} head ${HEAD_SHA}"
+          fi
 
       - name: Checkout
         uses: actions/checkout@v6
         with:
           fetch-depth: 0
+
+      - name: Prepare merged PR tree
+        env:
+          EVENT: ${{ github.event_name }}
+          EXPECTED_HEAD_SHA: ${{ inputs.expected_head_sha || '' }}
+          PR_NUMBER: ${{ inputs.pr_number || '' }}
+          BASE_REF: ${{ inputs.base_ref || 'dev' }}
+        run: |
+          python3 scripts/ci_fast_checks.py prepare-dispatch-merge \
+            --event "$EVENT" \
+            --expected-head-sha "$EXPECTED_HEAD_SHA" \
+            --pr-number "$PR_NUMBER" \
+            --base-ref "$BASE_REF"
 
       # On pull_request, github.sha is the synthetic merge commit (PR head
       # merged into the current base tip), so it must never anchor the range:
@@ -99,9 +147,18 @@ jobs:
           BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before }}
           HEAD_SHA: ${{ github.sha }}
           PR_HEAD_SHA: ${{ github.event.pull_request.head.sha || '' }}
+          DISPATCH_PR_NUMBER: ${{ inputs.pr_number || '' }}
+          DISPATCH_BASE_REF: ${{ inputs.base_ref || 'dev' }}
+          EXPECTED_HEAD_SHA: ${{ inputs.expected_head_sha || '' }}
           REF_NAME: ${{ github.ref_name }}
           PR_BASE_REF: ${{ github.event.pull_request.base.ref || '' }}
         run: |
+          if [[ "$EVENT" == "workflow_dispatch" && -n "$DISPATCH_PR_NUMBER" ]]; then
+            EVENT="pull_request"
+            PR_HEAD_SHA="$EXPECTED_HEAD_SHA"
+            PR_BASE_REF="${DISPATCH_BASE_REF:-dev}"
+            BASE_SHA="$(git rev-parse HEAD^1)"
+          fi
           python3 scripts/git/resolve_commit_trailer_range.py \
             --event "$EVENT" \
             --base-sha "$BASE_SHA" \
@@ -160,26 +217,56 @@ jobs:
         env:
           EXPECTED_HEAD_SHA: ${{ inputs.expected_head_sha }}
           HEAD_SHA: ${{ github.sha }}
-          PROMOTE_PR_NUMBER: ${{ inputs.promote_pr_number }}
+          PROMOTE_PR_NUMBER: ${{ inputs.promote_pr_number || '' }}
+          PR_NUMBER: ${{ inputs.pr_number || '' }}
+          BASE_REF: ${{ inputs.base_ref || 'dev' }}
           REF_NAME: ${{ github.ref_name }}
         run: |
           if [[ ! "$EXPECTED_HEAD_SHA" =~ ^[0-9a-f]{40}$ ]]; then
             echo "expected_head_sha must be a full lowercase commit SHA" >&2
             exit 1
           fi
-          if [[ "$REF_NAME" != promote/* ]]; then
-            echo "manual Branch CI dispatch is restricted to promote/* refs" >&2
-            exit 1
-          fi
           if [[ "$HEAD_SHA" != "$EXPECTED_HEAD_SHA" ]]; then
-            echo "dispatch head mismatch for promote PR #${PROMOTE_PR_NUMBER}: expected ${EXPECTED_HEAD_SHA}, got ${HEAD_SHA}" >&2
+            echo "dispatch head mismatch: expected ${EXPECTED_HEAD_SHA}, got ${HEAD_SHA}" >&2
             exit 1
           fi
-          echo "Validated exact promote PR #${PROMOTE_PR_NUMBER} head ${HEAD_SHA}"
+          if [[ -n "$PR_NUMBER" ]]; then
+            if [[ ! "$PR_NUMBER" =~ ^[0-9]+$ ]]; then
+              echo "pr_number must be numeric, got ${PR_NUMBER}" >&2
+              exit 1
+            fi
+            if [[ "$REF_NAME" == "dev" || "$REF_NAME" == "master" || "$REF_NAME" == publish/* ]]; then
+              echo "PR full-CI dispatch must target a PR branch, not ${REF_NAME}" >&2
+              exit 1
+            fi
+            echo "Validated exact PR #${PR_NUMBER} (${REF_NAME} -> ${BASE_REF}) head ${HEAD_SHA}"
+          else
+            if [[ "$REF_NAME" != promote/* ]]; then
+              echo "manual Branch CI dispatch is restricted to promote/* refs" >&2
+              exit 1
+            fi
+            if [[ -z "$PROMOTE_PR_NUMBER" ]]; then
+              echo "promote_pr_number is required for promote/* dispatch" >&2
+              exit 1
+            fi
+            echo "Validated exact promote PR #${PROMOTE_PR_NUMBER} head ${HEAD_SHA}"
+          fi
 
       - uses: actions/checkout@v6
         with:
           fetch-depth: 0
+      - name: Prepare merged PR tree
+        env:
+          EVENT: ${{ github.event_name }}
+          EXPECTED_HEAD_SHA: ${{ inputs.expected_head_sha || '' }}
+          PR_NUMBER: ${{ inputs.pr_number || '' }}
+          BASE_REF: ${{ inputs.base_ref || 'dev' }}
+        run: |
+          python3 scripts/ci_fast_checks.py prepare-dispatch-merge \
+            --event "$EVENT" \
+            --expected-head-sha "$EXPECTED_HEAD_SHA" \
+            --pr-number "$PR_NUMBER" \
+            --base-ref "$BASE_REF"
       - uses: actions/setup-python@v6
         with:
           python-version: "3.12"
@@ -187,7 +274,12 @@ jobs:
         env:
           BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before }}
           HEAD_SHA: ${{ github.sha }}
+          DISPATCH_PR_NUMBER: ${{ inputs.pr_number || '' }}
         run: |
+          if [[ -n "$DISPATCH_PR_NUMBER" ]]; then
+            BASE_SHA="$(git rev-parse HEAD^1)"
+            HEAD_SHA="$(git rev-parse HEAD)"
+          fi
           if [[ -n "$BASE_SHA" && "$BASE_SHA" != "0000000000000000000000000000000000000000" ]]; then
             CHANGED=$(git diff --name-status "$BASE_SHA" "$HEAD_SHA" || true)
           else
@@ -200,7 +292,12 @@ jobs:
         env:
           BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before }}
           HEAD_SHA: ${{ github.sha }}
+          DISPATCH_PR_NUMBER: ${{ inputs.pr_number || '' }}
         run: |
+          if [[ -n "$DISPATCH_PR_NUMBER" ]]; then
+            BASE_SHA="$(git rev-parse HEAD^1)"
+            HEAD_SHA="$(git rev-parse HEAD)"
+          fi
           if [[ -z "$BASE_SHA" || "$BASE_SHA" == "0000000000000000000000000000000000000000" ]]; then
             BASE_SHA="$HEAD_SHA~1"
           fi
@@ -216,7 +313,7 @@ jobs:
   # it fails, and every test job below then runs.
   docs-only:
     name: Classify docs-only change
-    if: github.event_name == 'pull_request'
+    if: github.event_name == 'pull_request' || (github.event_name == 'workflow_dispatch' && inputs.pr_number != '')
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     outputs:
@@ -224,13 +321,31 @@ jobs:
     steps:
       - uses: actions/checkout@v6
         with:
-          fetch-depth: 2  # the merge commit and both parents
+          fetch-depth: 0
+      - name: Prepare merged PR tree
+        env:
+          EVENT: ${{ github.event_name }}
+          EXPECTED_HEAD_SHA: ${{ inputs.expected_head_sha || '' }}
+          PR_NUMBER: ${{ inputs.pr_number || '' }}
+          BASE_REF: ${{ inputs.base_ref || 'dev' }}
+        run: |
+          python3 scripts/ci_fast_checks.py prepare-dispatch-merge \
+            --event "$EVENT" \
+            --expected-head-sha "$EXPECTED_HEAD_SHA" \
+            --pr-number "$PR_NUMBER" \
+            --base-ref "$BASE_REF"
       - name: Classify the pull request diff
         id: classify
         env:
           EVENT: ${{ github.event_name }}
           PR_HEAD_SHA: ${{ github.event.pull_request.head.sha || '' }}
+          DISPATCH_PR_NUMBER: ${{ inputs.pr_number || '' }}
+          EXPECTED_HEAD_SHA: ${{ inputs.expected_head_sha || '' }}
         run: |
+          if [[ "$EVENT" == "workflow_dispatch" && -n "$DISPATCH_PR_NUMBER" ]]; then
+            EVENT="pull_request"
+            PR_HEAD_SHA="$EXPECTED_HEAD_SHA"
+          fi
           python3 scripts/ci_docs_only_change.py --event "$EVENT" --pr-head "$PR_HEAD_SHA" \
             --github-output "$GITHUB_OUTPUT"
 
@@ -244,6 +359,20 @@ jobs:
     if: ${{ !cancelled() && needs.docs-only.outputs.docs_only != 'true' }}
     steps:
       - uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+      - name: Prepare merged PR tree
+        env:
+          EVENT: ${{ github.event_name }}
+          EXPECTED_HEAD_SHA: ${{ inputs.expected_head_sha || '' }}
+          PR_NUMBER: ${{ inputs.pr_number || '' }}
+          BASE_REF: ${{ inputs.base_ref || 'dev' }}
+        run: |
+          python3 scripts/ci_fast_checks.py prepare-dispatch-merge \
+            --event "$EVENT" \
+            --expected-head-sha "$EXPECTED_HEAD_SHA" \
+            --pr-number "$PR_NUMBER" \
+            --base-ref "$BASE_REF"
       - uses: actions/setup-python@v6
         with:
           python-version: "3.12"
@@ -291,6 +420,19 @@ jobs:
         with:
           submodules: recursive
           fetch-depth: 0
+      - name: Prepare merged PR tree
+        env:
+          EVENT: ${{ github.event_name }}
+          EXPECTED_HEAD_SHA: ${{ inputs.expected_head_sha || '' }}
+          PR_NUMBER: ${{ inputs.pr_number || '' }}
+          BASE_REF: ${{ inputs.base_ref || 'dev' }}
+        run: |
+          python3 scripts/ci_fast_checks.py prepare-dispatch-merge \
+            --event "$EVENT" \
+            --expected-head-sha "$EXPECTED_HEAD_SHA" \
+            --pr-number "$PR_NUMBER" \
+            --base-ref "$BASE_REF" \
+            --update-submodules
       - uses: actions/setup-python@v6
         with:
           python-version: "3.12"
@@ -306,7 +448,13 @@ jobs:
         env:
           EVENT: ${{ github.event_name }}
           PR_HEAD_SHA: ${{ github.event.pull_request.head.sha || '' }}
+          DISPATCH_PR_NUMBER: ${{ inputs.pr_number || '' }}
+          EXPECTED_HEAD_SHA: ${{ inputs.expected_head_sha || '' }}
         run: |
+          if [[ "$EVENT" == "workflow_dispatch" && -n "$DISPATCH_PR_NUMBER" ]]; then
+            EVENT="pull_request"
+            PR_HEAD_SHA="$EXPECTED_HEAD_SHA"
+          fi
           python3 scripts/ci_docs_only_change.py --event "$EVENT" --pr-head "$PR_HEAD_SHA" \
             --github-output "$GITHUB_OUTPUT"
 
@@ -580,8 +728,13 @@ jobs:
         env:
           BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before }}
           HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+          DISPATCH_PR_NUMBER: ${{ inputs.pr_number || '' }}
         run: |
           set -o pipefail
+          if [[ -n "${DISPATCH_PR_NUMBER:-}" ]]; then
+            BASE_SHA="$(git rev-parse HEAD^1)"
+            HEAD_SHA="$(git rev-parse HEAD)"
+          fi
           if [[ -z "$BASE_SHA" || "$BASE_SHA" == "0000000000000000000000000000000000000000" ]] \
             || ! git cat-file -e "${BASE_SHA}^{commit}"; then
             BASE_SHA="${HEAD_SHA}~1"
@@ -716,6 +869,18 @@ jobs:
       - uses: actions/checkout@v6
         with:
           fetch-depth: 0
+      - name: Prepare merged PR tree
+        env:
+          EVENT: ${{ github.event_name }}
+          EXPECTED_HEAD_SHA: ${{ inputs.expected_head_sha || '' }}
+          PR_NUMBER: ${{ inputs.pr_number || '' }}
+          BASE_REF: ${{ inputs.base_ref || 'dev' }}
+        run: |
+          python3 scripts/ci_fast_checks.py prepare-dispatch-merge \
+            --event "$EVENT" \
+            --expected-head-sha "$EXPECTED_HEAD_SHA" \
+            --pr-number "$PR_NUMBER" \
+            --base-ref "$BASE_REF"
       - uses: actions/setup-python@v6
         with:
           python-version: "3.12"
@@ -843,6 +1008,18 @@ jobs:
       - uses: actions/checkout@v6
         with:
           fetch-depth: 0
+      - name: Prepare merged PR tree
+        env:
+          EVENT: ${{ github.event_name }}
+          EXPECTED_HEAD_SHA: ${{ inputs.expected_head_sha || '' }}
+          PR_NUMBER: ${{ inputs.pr_number || '' }}
+          BASE_REF: ${{ inputs.base_ref || 'dev' }}
+        run: |
+          python3 scripts/ci_fast_checks.py prepare-dispatch-merge \
+            --event "$EVENT" \
+            --expected-head-sha "$EXPECTED_HEAD_SHA" \
+            --pr-number "$PR_NUMBER" \
+            --base-ref "$BASE_REF"
       - uses: actions/setup-python@v6
         with:
           python-version: "3.12"
@@ -939,6 +1116,18 @@ jobs:
       - uses: actions/checkout@v6
         with:
           fetch-depth: 0
+      - name: Prepare merged PR tree
+        env:
+          EVENT: ${{ github.event_name }}
+          EXPECTED_HEAD_SHA: ${{ inputs.expected_head_sha || '' }}
+          PR_NUMBER: ${{ inputs.pr_number || '' }}
+          BASE_REF: ${{ inputs.base_ref || 'dev' }}
+        run: |
+          python3 scripts/ci_fast_checks.py prepare-dispatch-merge \
+            --event "$EVENT" \
+            --expected-head-sha "$EXPECTED_HEAD_SHA" \
+            --pr-number "$PR_NUMBER" \
+            --base-ref "$BASE_REF"
       - uses: actions/setup-python@v6
         with:
           python-version: "3.12"
@@ -1026,6 +1215,18 @@ jobs:
       - uses: actions/checkout@v6
         with:
           fetch-depth: 0
+      - name: Prepare merged PR tree
+        env:
+          EVENT: ${{ github.event_name }}
+          EXPECTED_HEAD_SHA: ${{ inputs.expected_head_sha || '' }}
+          PR_NUMBER: ${{ inputs.pr_number || '' }}
+          BASE_REF: ${{ inputs.base_ref || 'dev' }}
+        run: |
+          python3 scripts/ci_fast_checks.py prepare-dispatch-merge \
+            --event "$EVENT" \
+            --expected-head-sha "$EXPECTED_HEAD_SHA" \
+            --pr-number "$PR_NUMBER" \
+            --base-ref "$BASE_REF"
       - uses: actions/setup-python@v6
         with:
           python-version: "3.12"
@@ -1140,7 +1341,19 @@ jobs:
     steps:
       - uses: actions/checkout@v6
         with:
-          fetch-depth: 1
+          fetch-depth: 0
+      - name: Prepare merged PR tree
+        env:
+          EVENT: ${{ github.event_name }}
+          EXPECTED_HEAD_SHA: ${{ inputs.expected_head_sha || '' }}
+          PR_NUMBER: ${{ inputs.pr_number || '' }}
+          BASE_REF: ${{ inputs.base_ref || 'dev' }}
+        run: |
+          python3 scripts/ci_fast_checks.py prepare-dispatch-merge \
+            --event "$EVENT" \
+            --expected-head-sha "$EXPECTED_HEAD_SHA" \
+            --pr-number "$PR_NUMBER" \
+            --base-ref "$BASE_REF"
       - uses: actions/setup-python@v6
         with:
           python-version: "3.12"
@@ -1171,6 +1384,18 @@ jobs:
       - uses: actions/checkout@v6
         with:
           fetch-depth: 0
+      - name: Prepare merged PR tree
+        env:
+          EVENT: ${{ github.event_name }}
+          EXPECTED_HEAD_SHA: ${{ inputs.expected_head_sha || '' }}
+          PR_NUMBER: ${{ inputs.pr_number || '' }}
+          BASE_REF: ${{ inputs.base_ref || 'dev' }}
+        run: |
+          python3 scripts/ci_fast_checks.py prepare-dispatch-merge \
+            --event "$EVENT" \
+            --expected-head-sha "$EXPECTED_HEAD_SHA" \
+            --pr-number "$PR_NUMBER" \
+            --base-ref "$BASE_REF"
       - uses: actions/setup-python@v6
         with:
           python-version: "3.12"
@@ -1249,6 +1474,18 @@ jobs:
       - uses: actions/checkout@v6
         with:
           fetch-depth: 0
+      - name: Prepare merged PR tree
+        env:
+          EVENT: ${{ github.event_name }}
+          EXPECTED_HEAD_SHA: ${{ inputs.expected_head_sha || '' }}
+          PR_NUMBER: ${{ inputs.pr_number || '' }}
+          BASE_REF: ${{ inputs.base_ref || 'dev' }}
+        run: |
+          python3 scripts/ci_fast_checks.py prepare-dispatch-merge \
+            --event "$EVENT" \
+            --expected-head-sha "$EXPECTED_HEAD_SHA" \
+            --pr-number "$PR_NUMBER" \
+            --base-ref "$BASE_REF"
       - uses: actions/setup-python@v6
         with:
           python-version: "3.12"
