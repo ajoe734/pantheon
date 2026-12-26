@@ -6,7 +6,11 @@ Related hosted soak task: PERSONA-AUTONOMY-HOSTED-ACCEPTANCE-20261112
 Verifies all five Persona Autonomy product flows strictly inside temporary
 directories and a temporary SQLite database, with loopback-only / in-process
 transports, zero hosted writes, zero new persistent writers, and zero imports
-of numpy/pandas/vectorbt (so CI ``test-sweep`` executes this file directly):
+of numpy/pandas/vectorbt (so CI ``test-sweep`` executes this file directly).
+Both entrypoints (pytest and the standalone JSON report) import and run under
+one isolation guard that scrubs ambient owner configuration and blocks any
+write outside the temporary roots, any connection other than to the in-test
+loopback Source router, and any subprocess:
 
   1. Pool health short triggers a natural ``research_demand.v1`` record.
   2. Candidate trial admission through risk consultation, real admission
@@ -24,18 +28,25 @@ of numpy/pandas/vectorbt (so CI ``test-sweep`` executes this file directly):
 from __future__ import annotations
 
 import ast
+import atexit
+import contextlib
 import copy
+import hashlib
 import importlib
 import importlib.util
 import json
+import os
+import re
+import shutil
 import sqlite3
 import sys
+import tempfile
 import threading
 import time
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Any, Callable, Dict, List
+from typing import Any, Callable, Dict, Iterator, List
 
 import pytest
 import uvicorn
@@ -43,6 +54,128 @@ from fastapi import FastAPI
 from fastapi.testclient import TestClient
 from starlette.exceptions import HTTPException as StarletteHTTPException
 from starlette.responses import JSONResponse
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+if __name__ == "__main__":
+    sys.path.insert(0, str(REPO_ROOT))
+
+# ---------------------------------------------------------------------------
+# Isolation guard (stdlib only: it must be active while product code imports)
+# ---------------------------------------------------------------------------
+
+# Ambient owner configuration that must never reach the code under test.
+_AMBIENT_ENV = re.compile(
+    r"^(PANTHEON|PERSONA|BFF|CAPITAL|DEPLOYMENT|GOVERNANCE|MEMORY|REGISTRY|RUNTIME|"
+    r"OPENCLAW|TELEMETRY|SOURCE|CONSULTATION)_|(_URL|_TOKEN|_DSN|_PROXY)$",
+    re.IGNORECASE,
+)
+_GUARDS: List["_IsolationGuard"] = []
+
+
+class _IsolationGuard:
+    """Records, and refuses, every side effect that would leave the sandbox."""
+
+    def __init__(self, *roots: Path) -> None:
+        self.roots = [os.path.realpath(root) for root in roots]
+        self.loopback_ports: set[int] = set()
+        self.writes_inside = 0
+        self.outside_writes: List[str] = []
+        self.external_connections: List[str] = []
+        self.subprocesses: List[str] = []
+
+    def violations(self) -> List[str]:
+        return self.outside_writes + self.external_connections + self.subprocesses
+
+    def _block(self, bucket: List[str], what: str) -> None:
+        bucket.append(what)
+        raise PermissionError(f"isolation guard blocked {what}")
+
+    def _write(self, event: str, path: Any, dir_fd: int = -1) -> None:
+        if isinstance(path, int):  # already-open descriptor
+            return
+        name = os.fsdecode(path)
+        if name in ("", ":memory:", os.devnull):
+            return
+        if dir_fd not in (-1, None):
+            name = os.path.join(os.readlink(f"/proc/self/fd/{dir_fd}"), name)
+        real = os.path.realpath(name)
+        if any(real == root or real.startswith(root + os.sep) for root in self.roots):
+            self.writes_inside += 1
+        else:
+            self._block(self.outside_writes, f"{event} {real}")
+
+    def check(self, event: str, args: tuple) -> None:
+        if event == "open":
+            path, _, flags = args
+            if isinstance(flags, int) and flags & (os.O_WRONLY | os.O_RDWR | os.O_CREAT | os.O_TRUNC):
+                self._write(event, path)
+        elif event in ("os.mkdir", "os.chmod"):
+            self._write(event, args[0], args[2])
+        elif event in ("os.remove", "os.rmdir"):
+            self._write(event, args[0], args[1])
+        elif event == "os.rename":
+            self._write(event, args[0], args[2])
+            self._write(event, args[1], args[3])
+        elif event in ("os.link", "os.symlink"):
+            self._write(event, args[1])
+        elif event in ("os.truncate", "sqlite3.connect"):
+            self._write(event, args[0])
+        elif event == "socket.connect":
+            address = args[1]
+            if not (isinstance(address, tuple) and address[0] == "127.0.0.1"
+                    and address[1] in self.loopback_ports):
+                self._block(self.external_connections, f"{event} {address!r}")
+        elif event == "socket.getaddrinfo":
+            if args[0] not in (None, "127.0.0.1", b"127.0.0.1"):
+                self._block(self.external_connections, f"{event} {args[0]!r}")
+        elif event in ("subprocess.Popen", "os.system", "os.posix_spawn", "os.exec"):
+            self._block(self.subprocesses, f"{event} {args[0]!r}")
+
+
+def _audit_hook(event: str, args: tuple) -> None:
+    if _GUARDS:
+        _GUARDS[-1].check(event, args)
+
+
+sys.addaudithook(_audit_hook)  # inert unless a guard is active
+
+
+@contextlib.contextmanager
+def _isolated_runtime(
+    root: Path, mp: pytest.MonkeyPatch, *extra_roots: Path
+) -> Iterator[_IsolationGuard]:
+    """Point every store at ``root``, drop owner URLs/credentials, and guard side effects."""
+    scratch = root / "tmp"
+    scratch.mkdir(parents=True, exist_ok=True)
+    for key in [k for k in os.environ if _AMBIENT_ENV.search(k)]:
+        mp.delenv(key)
+    for key, value in {
+        "TMPDIR": scratch,
+        "BFF_DATA_DIR": root / "bff_data",
+        "PANTHEON_GOVERNANCE_DATA_DIR": root / "governance",
+        "PANTHEON_RUNTIME_DATA_DIR": root / "runtime",
+        "PERSONA_STORE_BACKEND": "json",
+        "PERSONA_LESSON_RULE_STORE_BACKEND": "json",
+        "PERSONA_LESSON_RULE_STORE_PATH": root / "lesson_rule_proposals.json",
+    }.items():
+        mp.setenv(key, str(value))
+    mp.setattr(tempfile, "tempdir", str(scratch))
+    mp.setattr(sys, "dont_write_bytecode", True)
+    guard = _IsolationGuard(root, *extra_roots)
+    _GUARDS.append(guard)
+    try:
+        yield guard
+    finally:
+        _GUARDS.remove(guard)
+
+
+# Some product modules resolve store directories at import time, so imports run
+# under the guard too, against a process-scoped temporary root.
+_IMPORT_ROOT = Path(tempfile.mkdtemp(prefix="persona-autonomy-e2e-import-"))
+atexit.register(shutil.rmtree, _IMPORT_ROOT, ignore_errors=True)
+_IMPORT_PATCH = pytest.MonkeyPatch()
+_IMPORT_CONTEXT = _isolated_runtime(_IMPORT_ROOT, _IMPORT_PATCH)
+_IMPORT_GUARD = _IMPORT_CONTEXT.__enter__()
 
 from services.control_plane.bff.command_queue import CommandStore
 from services.control_plane.bff.models import OperatorIdentity
@@ -102,12 +235,15 @@ from services.persona.persona_cycle_controller import (
     CycleOwners,
     PersonaCycleController,
 )
+from services.persona.harness_cycle import HarnessLoop
+from services.persona.lesson_cycle import LessonCycle
 from services.persona.pool_autonomy_cycle import (
     HttpPoolCyclePorts,
     PoolAutonomyCycle,
     governed_dataset_loader,
 )
 from services.rankings.snapshots import snapshot_record
+from services.registry import portfolio_envelope
 from services.registry.portfolio_envelope import build_portfolio_envelope
 from services.registry.strategy_artifact import strategy_artifact_checksum
 from services.registry.test_candidate_pool import recorded_market, screen_artifact
@@ -122,7 +258,6 @@ from services.source_ingestion.routers.ingest_operations import (
     create_ingest_operations_router,
 )
 
-REPO_ROOT = Path(__file__).resolve().parents[1]
 PERSONA_DIR = str(REPO_ROOT / "services" / "control-plane" / "persona")
 TRAINING_SESSION_DIR = str(REPO_ROOT / "services" / "training-session")
 
@@ -147,6 +282,11 @@ EXPECTED_Q4_WEIGHTS = {
 SCREEN_DAY = "2026-11-02"
 SCREEN_NOW = SCREEN_DAY + "T10:00:00Z"
 SCREEN_NEXT_DAY = "2026-11-03"
+# The screen ranks the whole market by turnover and picks SCREEN_SYMBOL; the
+# constant member trades only CONSTANT_SYMBOL, so it cannot produce that fill.
+SCREEN_SYMBOL = "2330.TW"
+CONSTANT_SYMBOL = "2317.TW"
+EXPECTED_PAPER_QUANTITIES = {CONSTANT_SYMBOL: 81.0, SCREEN_SYMBOL: 8.0}
 
 # Load the real persona evaluator agent module once.
 _EVALUATOR_PATH = REPO_ROOT / "services" / "persona-evaluator-agent" / "persona_evaluator_agent.py"
@@ -157,6 +297,10 @@ assert _EVALUATOR_SPEC is not None and _EVALUATOR_SPEC.loader is not None
 _EVALUATOR_MOD = importlib.util.module_from_spec(_EVALUATOR_SPEC)
 sys.modules[_EVALUATOR_SPEC.name] = _EVALUATOR_MOD
 _EVALUATOR_SPEC.loader.exec_module(_EVALUATOR_MOD)
+
+_IMPORT_CONTEXT.__exit__(None, None, None)
+_IMPORT_PATCH.undo()
+assert not _IMPORT_GUARD.violations(), _IMPORT_GUARD.violations()
 
 
 # ---------------------------------------------------------------------------
@@ -313,11 +457,24 @@ class _SqliteRankingStore:
             self._conn.close()
 
 
+class _LocalHarnessOwner:
+    """In-memory harness state: nothing is persisted and no persona owner is called."""
+
+    adoption = SimpleNamespace(consultation_factory=None)
+
+    def read(self, persona_id: str) -> Dict[str, Any]:
+        return {"active_version": None, "patches": {}}
+
+
+def _forbidden_http(method: str, url: str, *_: Any):
+    raise AssertionError(f"external owner call attempted: {method} {url}")
+
+
 class _StubOwners(CycleOwners):
     """Real CycleOwners.risk; Observe reads the real pool store and supplied books."""
 
     def __init__(self, pool_store: Any, books: Dict[str, Dict[str, Any]], observations: List[Dict[str, Any]]):
-        super().__init__(None, pool_store)
+        super().__init__(None, pool_store, env={})
         self.books = books
         self.observations = observations
 
@@ -669,6 +826,11 @@ def _build_pool_lifecycle_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -
         store_path=tmp_path / "packets.jsonl",
         turn_runner=lambda *a: SimpleNamespace(status="error", persona_id=PRIMARY_PERSONA, decision="", to_dict=lambda: {}),
         pool_cycle=PoolAutonomyCycle(ports),
+        harness_loop=HarnessLoop(_LocalHarnessOwner()),
+        lesson_cycle=LessonCycle(
+            turn_runner=lambda *a, **k: SimpleNamespace(status="error"),
+            memory_url="", persona_url="", env={}, http=_forbidden_http,
+        ),
     )
     persona = {
         "persona_id": PRIMARY_PERSONA,
@@ -995,7 +1157,10 @@ def _run_stage3(env: Dict[str, Any]) -> Dict[str, Any]:
         "removed_member": "current",
         "removal_reason": members_3b["current"]["removal_reason"],
         "tried_families_learned": list(cycle_remove["learn"]["tried_families"]),
-        "same_family_candidate_excluded": True,
+        "same_family_candidate_excluded": (
+            "same-family-candidate" not in members_3b
+            and cycle_remove["decide"]["kind"] != "admit_trial"
+        ),
         "removal_publish_memo_id": removal_memos[0],
         "removal_publish_status": pub_3b["status"],
         "surviving_envelope_members": sorted(pinned_3b),
@@ -1039,10 +1204,10 @@ def _store_recorded_market(root: Path) -> None:
 
 def _screened_pool_artifact() -> Dict[str, Any]:
     screened = screen_artifact()
-    screened["parameters"]["symbols"] = ["2330.TW"]
+    screened["parameters"]["symbols"] = [SCREEN_SYMBOL]
     constant = _artifact_with_expression_policy()
     constant["parameters"].update(
-        symbols=["2330.TW", "2317.TW"],
+        symbols=[CONSTANT_SYMBOL],
         market="TW",
         data_source=screened["parameters"]["data_source"],
     )
@@ -1060,6 +1225,22 @@ def _screened_pool_artifact() -> Dict[str, Any]:
     )
     artifact["expression_policy"]["parameters"]["notional_fraction_at_full_strength"] = 0.2
     return artifact
+
+
+def _neutralize_screen(monkeypatch: pytest.MonkeyPatch) -> List[str]:
+    """Negative control: keep the screen snapshots but turn every signal into FLAT/0."""
+    real = portfolio_envelope.screened_member_history
+    neutralized: List[str] = []
+
+    def flat(artifact, market, decision_time):
+        views = real(artifact, market, decision_time)
+        for symbol, view in views.items():
+            view.update(direction="FLAT", strength=0.0)
+            neutralized.append(symbol)
+        return views
+
+    monkeypatch.setattr(portfolio_envelope, "screened_member_history", flat)
+    return neutralized
 
 
 def _run_stage4(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Dict[str, Any]:
@@ -1085,6 +1266,7 @@ def _run_stage4(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Dict[str, An
             time.sleep(0.05)
         assert server.started, "loopback source router failed to start"
         port = server.servers[0].sockets[0].getsockname()[1]
+        _GUARDS[-1].loopback_ports.add(port)
         monkeypatch.setenv("PANTHEON_SOURCE_INGEST_URL", f"http://127.0.0.1:{port}")
 
         calls: List[int] = []
@@ -1148,7 +1330,8 @@ def _run_stage4(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Dict[str, An
         assert service._algo.positions() == []
         # Repeated tick on the same decision bar reuses the cached whole-market read.
         producer.produce(binding, SCREEN_DAY + "T10:01:00Z")
-        assert len(calls) == 1
+        same_day_fetch_calls = len(calls)
+        assert same_day_fetch_calls == 1
 
         # Next session open: releases parked signals and fills paper positions.
         day2_count = producer.produce(binding, SCREEN_NEXT_DAY + "T10:00:00Z")
@@ -1159,26 +1342,48 @@ def _run_stage4(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Dict[str, An
             snapshot = service.drain_once()
         assert snapshot["status"] == "ok", snapshot
         positions = service._algo.positions()
-        assert positions, "expected non-empty screen-derived paper positions"
         pool_record_keys = [k for k in store._decision_records if k.startswith("candidate-pool-")]
-        assert pool_record_keys, "expected candidate-pool decision records"
-        assert lifecycle_path.resolve().is_relative_to(tmp_path.resolve())
+        assert len(pool_record_keys) == 1, pool_record_keys
+        screen_selection = store._decision_records[pool_record_keys[0]]["members"]
+        assert screen_selection == [SCREEN_SYMBOL]
+        quantities = {p["symbol"]: p["quantity"] for p in positions}
+        assert SCREEN_SYMBOL in quantities, f"screen-selected symbol {SCREEN_SYMBOL} not filled: {quantities}"
+        assert quantities == EXPECTED_PAPER_QUANTITIES
+        lifecycle_in_tmp = lifecycle_path.resolve().is_relative_to(tmp_path.resolve())
+        assert lifecycle_in_tmp
 
         return {
             "status": "passed",
             "decision_day": SCREEN_DAY,
             "settlement_day": SCREEN_NEXT_DAY,
             "day1_enqueued": day1_count,
-            "market_fetch_calls_same_day": len(calls),
+            "market_fetch_calls_same_day": same_day_fetch_calls,
+            "market_fetch_calls_total": len(calls),
             "day2_enqueued": day2_count,
             "position_symbols": sorted(p["symbol"] for p in positions),
             "position_count": len(positions),
+            "position_quantities": quantities,
+            "screen_selection": screen_selection,
             "candidate_pool_records": len(pool_record_keys),
-            "lifecycle_outbox_in_tmp": True,
+            "lifecycle_outbox_in_tmp": lifecycle_in_tmp,
         }
     finally:
         server.should_exit = True
         thread.join(timeout=5)
+
+
+def _run_stage4_negative_control(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Dict[str, Any]:
+    """The same stage-4 assertions must fail once the screen stops signalling."""
+    with monkeypatch.context() as patch:
+        neutralized = _neutralize_screen(patch)
+        with pytest.raises(AssertionError, match="screen-selected symbol") as failure:
+            _run_stage4(tmp_path, patch)
+    assert SCREEN_SYMBOL in neutralized
+    return {
+        "neutralized_screen_rejected": True,
+        "neutralized_symbols": sorted(set(neutralized)),
+        "rejection": str(failure.value).splitlines()[0],
+    }
 
 
 def _ranking_item(persona_id: str, tier: str, score: float) -> Dict[str, Any]:
@@ -1404,6 +1609,12 @@ def _run_stage5(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Dict[str, An
             assert len(harness.capital_client.get("/api/rebalances").json()) == 2
             assert db_path.resolve().is_relative_to(tmp_path.resolve())
 
+            all_rebalances = harness.capital_client.get("/api/rebalances").json()
+            live_side_effects = any(
+                r["apply_receipt"]["live_capital_side_effects"] for r in all_rebalances
+            )
+            assert live_side_effects is False
+
             return {
                 "status": "passed",
                 "sqlite_snapshots_stored": ranking_store.count(),
@@ -1414,9 +1625,9 @@ def _run_stage5(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Dict[str, An
                 "q1_rebalance_id": q1_cycle["rebalance_id"],
                 "q1_weights": {k: round(v, 6) for k, v in q1_weights.items()},
                 "real_pool_refused_status": real_refused["status"],
-                "live_capital_side_effects": False,
-                "catchup_idempotent": True,
-                "total_rebalances": 2,
+                "live_capital_side_effects": live_side_effects,
+                "catchup_idempotent": catchup["rebalance_id"] == q4_cycle["rebalance_id"],
+                "total_rebalances": len(all_rebalances),
             }
     finally:
         ranking_store.close()
@@ -1425,6 +1636,42 @@ def _run_stage5(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Dict[str, An
 # ---------------------------------------------------------------------------
 # Pytest test cases (one per stage + isolation/CI compatibility contract)
 # ---------------------------------------------------------------------------
+
+
+def _plant_sentinel(sentinel: Path, mp: pytest.MonkeyPatch) -> str:
+    """Aim hostile ambient config at a directory outside the sandbox; return its digest."""
+    (sentinel / "sentinel.txt").write_text("untouched", encoding="utf-8")
+    for key, value in {
+        "PERSONA_LESSON_RULE_STORE_BACKEND": "json",
+        "PERSONA_LESSON_RULE_STORE_PATH": sentinel / "lesson_rule_proposals.json",
+        "PANTHEON_GOVERNANCE_DATA_DIR": sentinel / "governance",
+        "BFF_DATA_DIR": sentinel / "bff",
+        "PANTHEON_MEMORY_API_URL": "http://memory-owner.invalid",
+        "PERSONA_API_URL": "http://persona-owner.invalid",
+    }.items():
+        mp.setenv(key, str(value))
+    return _tree_digest(sentinel)
+
+
+def _tree_digest(root: Path) -> str:
+    rows = []
+    for path in [root, *sorted(root.rglob("*"))]:
+        stat = path.stat()
+        content = hashlib.sha256(path.read_bytes()).hexdigest() if path.is_file() else None
+        rows.append((str(path.relative_to(root)), stat.st_mtime_ns, content))
+    return hashlib.sha256(json.dumps(rows).encode()).hexdigest()
+
+
+@pytest.fixture(autouse=True)
+def isolation(
+    tmp_path: Path, tmp_path_factory: pytest.TempPathFactory, monkeypatch: pytest.MonkeyPatch
+) -> Iterator[_IsolationGuard]:
+    sentinel = tmp_path_factory.mktemp("sentinel")
+    before = _plant_sentinel(sentinel, monkeypatch)
+    with _isolated_runtime(tmp_path, monkeypatch, _IMPORT_ROOT) as guard:
+        yield guard
+    assert not guard.violations(), guard.violations()
+    assert _tree_digest(sentinel) == before, "sentinel outside the sandbox was modified"
 
 
 def test_stage1_pool_health_short_opens_natural_demand(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -1459,6 +1706,12 @@ def test_stage4_screen_derived_paper_trade(
     assert summary["status"] == "passed"
 
 
+def test_stage4_negative_control_neutralized_screen_is_rejected(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    assert _run_stage4_negative_control(tmp_path, monkeypatch)["neutralized_screen_rejected"]
+
+
 def test_stage5_quarter_close_reallocation_three_personas(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -1466,11 +1719,24 @@ def test_stage5_quarter_close_reallocation_three_personas(
     assert summary["status"] == "passed"
 
 
-def test_stage6_isolated_temp_stores_and_no_scientific_deps() -> None:
-    import os
+def test_stage6_guard_refuses_outside_writes_and_external_calls(tmp_path: Path) -> None:
+    """Negative control for the guard itself, on a private instance."""
+    guard = _IsolationGuard(tmp_path)
+    for event, args in (
+        ("open", (str(tmp_path.parent / "leak.lock"), "a", os.O_WRONLY | os.O_CREAT)),
+        ("os.mkdir", (str(tmp_path.parent / "leak"), 0o777, -1)),
+        ("socket.connect", (None, ("127.0.0.1", 8002))),
+        ("socket.getaddrinfo", ("memory-owner.invalid", 80)),
+        ("subprocess.Popen", ("curl",)),
+    ):
+        with pytest.raises(PermissionError):
+            guard.check(event, args)
+    assert len(guard.violations()) == 5
 
+
+def test_stage6_isolated_temp_stores_and_no_scientific_deps(tmp_path: Path) -> None:
     bff_dir = os.environ.get("BFF_DATA_DIR", "")
-    assert bff_dir and bff_dir != "/tmp/pantheon/bff", f"unexpected BFF_DATA_DIR: {bff_dir}"
+    assert Path(bff_dir).is_relative_to(tmp_path), f"unexpected BFF_DATA_DIR: {bff_dir}"
 
     source = Path(__file__).read_text(encoding="utf-8")
     tree = ast.parse(source)
@@ -1487,34 +1753,52 @@ def test_stage6_isolated_temp_stores_and_no_scientific_deps() -> None:
     assert not found, f"scientific imports not allowed in CI test-sweep: {sorted(found)}"
 
     # Confirm no hosted environment URLs are hardcoded in this suite.
-    import re
-
     hosted_pat = re.compile(r"https?://[^\s'\"]*(?:pantheon" + r"-dev|sslip\.io|run\.app|lovable\.app)")
     assert not hosted_pat.search(source), f"unexpected hosted URL: {hosted_pat.search(source)}"
 
 
 def run_isolated_e2e_report() -> Dict[str, Any]:
     """Run all five stages in a fresh temporary directory and return a JSON-serializable report."""
-    import tempfile
-
-    with tempfile.TemporaryDirectory(prefix="persona-autonomy-e2e-") as root_str:
-        root = Path(root_str)
+    with tempfile.TemporaryDirectory(prefix="persona-autonomy-e2e-") as outer_str:
+        outer = Path(outer_str)
+        root, sentinel = outer / "run", outer / "sentinel"
+        sentinel.mkdir()
         mp = pytest.MonkeyPatch()
         try:
-            env = _build_pool_lifecycle_env(root / "pool_lifecycle", mp)
-            stage1 = _run_stage1(env)
-            stage2 = _run_stage2(env)
-            stage3 = _run_stage3(env)
-            stage4 = _run_stage4(root / "screen_paper", mp)
-            stage5 = _run_stage5(root / "quarter_close", mp)
+            before = _plant_sentinel(sentinel, mp)
+            with _isolated_runtime(root, mp, _IMPORT_ROOT) as guard:
+                env = _build_pool_lifecycle_env(root / "pool_lifecycle", mp)
+                stage1 = _run_stage1(env)
+                stage2 = _run_stage2(env)
+                stage3 = _run_stage3(env)
+                stage4 = _run_stage4(root / "screen_paper", mp)
+                stage4["negative_control"] = _run_stage4_negative_control(root / "screen_control", mp)
+                stage5 = _run_stage5(root / "quarter_close", mp)
+            sentinel_unchanged = _tree_digest(sentinel) == before
         finally:
             mp.undo()
 
+    guards = (_IMPORT_GUARD, guard)
+    outside_writes = [v for g in guards for v in g.outside_writes]
+    external = [v for g in guards for v in g.external_connections]
+    subprocesses = [v for g in guards for v in g.subprocesses]
+    # Product code may swallow a blocked call, so the records decide the outcome.
+    assert not (outside_writes or external or subprocesses), (outside_writes, external, subprocesses)
+    assert sentinel_unchanged, "sentinel outside the sandbox was modified"
+
     return {
         "task_id": "PERSONA-AUTONOMY-ISOLATED-E2E-20261226",
-        "new_persistent_writer": False,
-        "hosted_writes": 0,
-        "all_stores_isolated_to_temp_dir": True,
+        "new_persistent_writer": bool(outside_writes),
+        "hosted_writes": len(external),
+        "all_stores_isolated_to_temp_dir": not outside_writes and sentinel_unchanged,
+        "isolation_checks": {
+            "writes_inside_temp_roots": sum(g.writes_inside for g in guards),
+            "writes_outside_temp_roots": outside_writes,
+            "external_connection_attempts": external,
+            "subprocess_attempts": subprocesses,
+            "allowed_loopback_ports": len(guard.loopback_ports),
+            "outside_sentinel_unchanged": sentinel_unchanged,
+        },
         "stages": {
             "stage1_pool_health_short_demand": stage1,
             "stage2_trial_admission_and_single_runtime_publish": stage2,
