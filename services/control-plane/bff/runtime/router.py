@@ -27,6 +27,17 @@ from ..personas.fleet_classification import classify_runtime_list_scope
 from ..tools_integrations.capability_catalog import persona_directory
 
 try:
+    from ..auth.policy import (
+        TENANT_ALLOWED_CLAIM_PATHS,
+        identity_claim_strings,
+    )
+except (ImportError, ValueError):
+    from services.control_plane.bff.auth.policy import (
+        TENANT_ALLOWED_CLAIM_PATHS,
+        identity_claim_strings,
+    )
+
+try:
     from ..ports.persona_capital_runtime import (
         CurrentRuntimeBindingResolution,
         runtime_binding_matches_tenant,
@@ -247,48 +258,18 @@ def create_runtime_router(
                 target_ref["href"] = _post_incident_review_href(target_id)
         return normalized
 
-    def _claim_values_to_strings(value: Any) -> List[str]:
-        if value is None:
-            return []
-        if isinstance(value, str):
-            return [part.strip() for part in value.split(",") if part.strip()]
-        if isinstance(value, Mapping):
-            for key in ("id", "tenant_id", "tenantId", "value", "name"):
-                if value.get(key):
-                    cleaned = str(value[key]).strip()
-                    return [cleaned] if cleaned else []
-            return []
-        if isinstance(value, (list, tuple, set)):
-            out: List[str] = []
-            for item in value:
-                out.extend(_claim_values_to_strings(item))
-            return out
-        cleaned = str(value).strip()
-        return [cleaned] if cleaned else []
-
     def _caller_read_allowed_tenants(identity: Any) -> tuple[List[str], bool]:
-        claims: Mapping[str, Any]
-        if isinstance(identity, Mapping):
-            claims = identity
-        elif hasattr(identity, "claims") and isinstance(getattr(identity, "claims"), Mapping):
-            claims = getattr(identity, "claims")
-        else:
-            return [], False
-        raw: List[str] = []
-        for key in (
-            "allowed_tenants",
-            "allowedTenants",
-            "tenant_ids",
-            "tenantIds",
-            "tenants",
-            "tenant_id",
-            "tenantId",
-            "tenant",
-            "tid",
+        if isinstance(identity, Mapping) and not isinstance(identity, dict):
+            claim_source: Any = dict(identity)
+        elif (
+            hasattr(identity, "claims")
+            and isinstance(getattr(identity, "claims"), Mapping)
+            and not isinstance(getattr(identity, "claims"), dict)
         ):
-            if key in claims:
-                raw.extend(_claim_values_to_strings(claims.get(key)))
-        deduped = list(dict.fromkeys(raw))
+            claim_source = dict(getattr(identity, "claims"))
+        else:
+            claim_source = identity
+        deduped = identity_claim_strings(claim_source, TENANT_ALLOWED_CLAIM_PATHS)
         return [t for t in deduped if t and t != "*"], ("*" in deduped)
 
     def _resolve_read_tenant_scope(
@@ -297,9 +278,10 @@ def create_runtime_router(
     ) -> tuple[Optional[str], Optional[tuple[str, ...]]]:
         concrete, has_wildcard = _caller_read_allowed_tenants(identity)
         requested = str(x_tenant_id or "").strip() or str(selected_tenant.get() or "").strip() or None
+        is_strict_identity = getattr(identity, "token_kind", "") in ("jwt", "structured", "cookie")
         if requested:
             if requested == "*":
-                if has_wildcard or not concrete:
+                if has_wildcard or (not concrete and not is_strict_identity):
                     return None, None
                 raise _bff_error(
                     403,
@@ -308,13 +290,14 @@ def create_runtime_router(
                     "Wildcard tenant is outside the caller scope",
                     precondition_failed="tenant_scope",
                 )
-            if concrete and not has_wildcard and requested not in concrete:
+            if not has_wildcard and (concrete or is_strict_identity) and requested not in concrete:
                 raise _bff_error(
                     403,
                     ErrorCode.FORBIDDEN,
                     "Tenant access denied",
                     f"Tenant {requested!r} is outside the caller scope",
                     precondition_failed="tenant_scope",
+                    details_extra={"tenantId": requested, "allowedTenantIds": concrete},
                 )
             return requested, None
         if not has_wildcard and len(concrete) == 1:

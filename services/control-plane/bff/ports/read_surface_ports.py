@@ -1588,22 +1588,39 @@ class ReadSurfacePorts:
                         tenant_id=tenant_id,
                         allowed_tenants=allowed_tenants,
                     )
-                    if resolution.status == "found" and isinstance(resolution.binding, dict):
-                        resolved_binding_id = (
-                            str(
-                                resolution.binding.get("binding_id")
-                                or resolution.binding.get("runtime_binding_id")
-                                or resolution.binding.get("id")
-                                or ""
-                            ).strip()
-                            or None
-                        )
                 except Exception:
-                    pass
-            return self.reconciliation_drift_reads.get_paper_live_drift_report(
+                    return None
+                if resolution.status in ("no_current_binding", "conflict", "unavailable"):
+                    return None
+                if resolution.status == "found" and isinstance(resolution.binding, dict):
+                    resolved_binding_id = (
+                        str(
+                            resolution.binding.get("binding_id")
+                            or resolution.binding.get("runtime_binding_id")
+                            or resolution.binding.get("id")
+                            or ""
+                        ).strip()
+                        or None
+                    )
+                elif resolution.status == "not_found" and (
+                    str(tenant_id or "").strip()
+                    or allowed_tenants
+                    or str(selected_tenant.get() or "").strip()
+                ):
+                    return None
+            report = self.reconciliation_drift_reads.get_paper_live_drift_report(
                 binding_id=resolved_binding_id,
                 runtime_id=rid_str,
             )
+            if resolved_binding_id and isinstance(report, Mapping):
+                report_bid = str(
+                    report.get("binding_id")
+                    or report.get("runtime_binding_id")
+                    or ""
+                ).strip()
+                if report_bid and report_bid != resolved_binding_id:
+                    return None
+            return report
         return None
 
     def get_latest_run(
