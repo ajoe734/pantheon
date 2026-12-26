@@ -467,9 +467,13 @@ def fetch_active_paper_bindings(
             "PANTHEON_RUNTIME_MANAGER_ACTOR_ID": "hosted-lifecycle-stimulus",
             "PANTHEON_RUNTIME_MANAGER_ROLES": "operator",
         })
-        if token is None and (auth.source != "jwt_mint" or not auth.tenant_id):
+        if token is None and (
+            auth.source != "jwt_mint" or not auth.tenant_id
+            or auth.tenant_id == "*" or "," in auth.tenant_id
+        ):
             raise ValueError("Runtime JWT signing configuration and tenant are required")
-        payload = http_get_json(url, headers=_headers(auth.current_token(), auth.tenant_id), timeout=10.0)
+        headers = {**_headers(tenant_id=auth.tenant_id), **auth.headers()}
+        payload = http_get_json(url, headers=headers, timeout=10.0)
     except (urllib.error.URLError, TimeoutError, OSError, ValueError) as exc:
         raise _http_error(
             "runtime_manager_unavailable",

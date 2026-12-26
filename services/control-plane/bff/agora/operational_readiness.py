@@ -652,7 +652,10 @@ class EnvironmentAgoraOperationalReadinessProvider:
             "PANTHEON_RUNTIME_MANAGER_ACTOR_ID": "agora-operational-readiness",
             "PANTHEON_RUNTIME_MANAGER_ROLES": role,
         })
-        if self._runtime_manager_token is None and (auth.source != "jwt_mint" or not auth.tenant_id):
+        if self._runtime_manager_token is None and (
+            auth.source != "jwt_mint" or not auth.tenant_id
+            or auth.tenant_id == "*" or "," in auth.tenant_id
+        ):
             raise ValueError("Runtime JWT signing configuration and tenant are required")
         headers = {"Accept": "application/json", **auth.headers()}
         if auth.tenant_id:

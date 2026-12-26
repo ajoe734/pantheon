@@ -356,3 +356,39 @@ assert ctx.claims["tenant_id"] == "tenant-a"
 """],
         cwd=tmp_path, check=True, timeout=15,
     )
+
+
+def test_monitor_refreshes_on_each_tick_and_degrades_before_fetch_on_invalid_tenant(tmp_path):
+    import os
+    from unittest.mock import patch
+    from services.runtime_auth_inbound import validate_request_auth
+
+    fetch, posts = _fetch([])
+    seen = []
+
+    def read(url, **kwargs):
+        if url == SOURCES["runtime_status"]:
+            ctx = validate_request_auth(authorization=kwargs["headers"]["Authorization"])
+            seen.append(ctx.claims["iat"])
+        return fetch(url, **kwargs)
+
+    def tick():
+        return ma.run_once(
+            sources=SOURCES, incidents_url="http://inc", adapter_url="http://ad",
+            adapter_token="t", limiter=ma.RateLimiter(tmp_path / "state.json"), fetch=read,
+        )
+
+    with patch.dict(os.environ, {
+        "PANTHEON_RUNTIME_AUTH_MODE": "strict",
+        "PANTHEON_RUNTIME_JWT_SECRET": "monitor-tick-fixture",
+        "PANTHEON_TENANT_ID": "tenant-a",
+    }, clear=True):
+        for now in (1000, 1119, 1900):
+            with patch("time.time", return_value=now):
+                assert tick()["status"] == "ok"
+        for tenant in ("*", "a,b", ""):
+            os.environ["PANTHEON_TENANT_ID"] = tenant
+            record = tick()
+            assert record["status"] == "degraded"
+            assert "monitor-tick-fixture" not in str(record)
+        assert seen == [1000, 1119, 1900] and not posts

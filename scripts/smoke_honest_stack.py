@@ -62,7 +62,10 @@ def _runtime_headers() -> dict[str, str]:
         "PANTHEON_RUNTIME_MANAGER_ACTOR_ID": "smoke-operator",
         "PANTHEON_RUNTIME_MANAGER_ROLES": "operator",
     })
-    if (auth.source != "jwt_mint" or not auth.tenant_id):
+    if (
+        auth.source != "jwt_mint" or not auth.tenant_id
+        or auth.tenant_id == "*" or "," in auth.tenant_id
+    ):
         raise ValueError("Runtime JWT signing configuration and tenant are required")
     return auth.headers()
 
