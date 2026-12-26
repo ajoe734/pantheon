@@ -25,9 +25,35 @@
     "Supply PANTHEON_DEPLOYMENT_TENANT_ID and matching PANTHEON_DEPLOYMENT_JWT_SECRET, issuer and audience to both Deployment callers. service_auth_env uses DEPLOYMENT then BFF then RUNTIME per setting. No runtime-manager token seeds or roles are inherited. The outbox worker also needs runtime signing for its existing RuntimeManagerClient.",
     "Only isolated tests were run. No Compose edits, hosted access, real credentials, deployment or trading."
   ],
+  "ci_repair": {
+    "previous_run": "https://github.com/ajoe734/pantheon/actions/runs/51956695263",
+    "reproduction": "Before fixture changes all three failed locally. Capital lacked Deployment signing. OpenClaw failed the activation smoke and CLI checks. All original assertions retained.",
+    "cases": [
+      "services/capital/test_reader_authority.py::test_isolated_run_deploy_authority_against_capital_app",
+      "scripts/test_smoke_openclaw_activation_ready_e2e.py::OpenClawActivationReadyE2ETest::test_smoke_runs_default_degraded_and_activation_ready_paths",
+      "scripts/test_smoke_openclaw_activation_ready_e2e.py::OpenClawActivationReadyE2ETest::test_cli_writes_json_report"
+    ],
+    "capital": "The plan request uses Deployment signing with tenant-alpha and the default 120s TTL. The Capital reader keeps its own principal. Running outbox first exposed a cached worker with a different DeployAuthorityError class. Both imports now follow pytest service-local isolation.",
+    "openclaw": "Signing settings stay scoped to the loopback activation fixture through request time. A separate local strict check on FakeRuntimeManagerHandler verified issuer, audience, openclaw-paper-broker, operator only, tenant-paper and a 120s lifetime. The test environment was restored and the report contained neither signing material nor bearer headers.",
+    "order_regression": "Ran services/deployment/test_outbox_consumer_worker.py::TestAuthorityHeaderContract::test_deployment_headers_refresh_and_content_type followed by the three cases above in one pytest process. 4 passed, exit 0."
+  },
+  "static_credential_audit": {
+    "method": "Searched tracked tests and scripts for the nine paths, service names, caller symbols, runtime_manager_token, runtime-control-internal, PANTHEON_RUNTIME_MANAGER_TOKEN and PANTHEON_DEPLOYMENT_{SERVICE,AUTH}_TOKEN. Checked callers against the transports and fixture environment.",
+    "result": "No other test or script found relying on static environment credentials for these migrated requests.",
+    "explicit_local_overrides": [
+      "services/control-plane/bff/tests/test_agora_operational_readiness_live_binding.py:310,347 uses injected HTTP doubles.",
+      "services/trade_journey/test_hosted_lifecycle_stimulus.py:118 injects a fake getter and store."
+    ],
+    "other_matches": "The live gate, paper broker, monitor, Agora, stimulus, outbox and deploy authority tests include legacy inputs for rejection, precedence or unrelated principals. services/deployment/test_l12_dep_001_dispatcher.py configures Deployment signing and mints its test JWT.",
+    "parent_compose_follow_up": [
+      "services/openclaw-gateway-adapter/test_compose_activation.py:66 asserts the static runtime default.",
+      "scripts/test_current_l12_compose_wiring.py:170-171 asserts the static Deployment default."
+    ],
+    "separate_direct_clients": "scripts/run_ep4_governed_acceptance.py, scripts/seed_tj_e2e_012_hosted_scenarios.py and scripts/smoke_test_{single,dual}_vm.sh have their own static runtime defaults. They do not call the migrated helpers. No hosted execution."
+  },
   "validation": {
-    "command": "python -m pytest -q services/openclaw-gateway-adapter/test_live_gate_adapter.py services/openclaw-gateway-adapter/test_paper_broker_adapter.py services/monitor-agent/test_monitor_agent.py services/control-plane/bff/agora/test_operational_readiness.py services/trade_journey/test_hosted_lifecycle_stimulus.py services/deployment/test_outbox_consumer_worker.py services/runtime-manager/test_deploy_authority.py services/deployment/test_paper_scope_service.py services/test_runtime_auth.py services/control-plane/bff/tests/test_agora_operational_readiness_live_binding.py services/deployment/test_service.py::test_deployment_owner_jwt_key_selection_http_matrix services/runtime-manager/test_paper_scope_deploy_authority.py services/runtime-manager/test_p0_tw_paper_activate_authority_contract.py services/deployment/test_runtime_manager_dispatch_adapter.py --tb=short --disable-warnings",
-    "result": "427 passed, 95 warnings in 113.57s. Exit 0.",
+    "command": "python -m pytest -q services/openclaw-gateway-adapter/test_live_gate_adapter.py services/openclaw-gateway-adapter/test_paper_broker_adapter.py services/monitor-agent/test_monitor_agent.py services/control-plane/bff/agora/test_operational_readiness.py services/trade_journey/test_hosted_lifecycle_stimulus.py services/deployment/test_outbox_consumer_worker.py services/runtime-manager/test_deploy_authority.py services/deployment/test_paper_scope_service.py services/test_runtime_auth.py services/control-plane/bff/tests/test_agora_operational_readiness_live_binding.py services/deployment/test_service.py::test_deployment_owner_jwt_key_selection_http_matrix services/runtime-manager/test_paper_scope_deploy_authority.py services/runtime-manager/test_p0_tw_paper_activate_authority_contract.py services/deployment/test_runtime_manager_dispatch_adapter.py services/capital/test_reader_authority.py scripts/test_smoke_openclaw_activation_ready_e2e.py --tb=short --disable-warnings --show-capture=no",
+    "result": "438 passed, 111 warnings in 286.21s. Exit 0.",
     "source_blobs": {
       "services/openclaw-gateway-adapter/live_gate_adapter.py": "c6a9ae69465875bc5d745bdfde7f30a3c298cc37",
       "services/openclaw-gateway-adapter/paper_broker_adapter.py": "30c0899a984379f4344ca46ea4aeeb0a6ecd9acf",
@@ -45,7 +71,9 @@
       "services/trade_journey/test_hosted_lifecycle_stimulus.py": "43897a824d495d71a948173d8ac388481372273e",
       "services/deployment/test_outbox_consumer_worker.py": "f03e6f48fc405b858af4a7c482fb3881669fa40f",
       "services/runtime-manager/test_deploy_authority.py": "c75e14958b168d1de5cc5bdecfadc0917595d3ba",
-      "services/deployment/test_paper_scope_service.py": "fa66a0c254b0e63a5bd46fec0871ab8a4bcc51f0"
+      "services/deployment/test_paper_scope_service.py": "fa66a0c254b0e63a5bd46fec0871ab8a4bcc51f0",
+      "services/capital/test_reader_authority.py": "32230166fcf68486e7f2a7124739b8711acea44f",
+      "scripts/smoke_openclaw_activation_ready_e2e.py": "796359fec68bd37f0f1d7a9c3a6604e042c4337e"
     },
     "checks": [
       "Frozen time before and at expiry. Strict validators reject legacy, expired, wrong issuer, wrong audience and wrong-key credentials.",
@@ -65,6 +93,7 @@
   },
   "manifest_sync_required": false,
   "residual_findings": [
+    "Parent Compose work should update both static-default assertions listed in static_credential_audit. Route the four separate direct clients there for strict-auth compatibility triage.",
     "Existing scripts/smoke_honest_stack.py deploy_body omits strategy_id, approval_decision_id and sponsor_persona_id required by services/runtime-manager/main.py deploy(). A signed request can still return HTTP 400 MISSING_FIELDS. Route to the smoke fixture owner. Full stack execution is outside this auth task."
   ]
 }
