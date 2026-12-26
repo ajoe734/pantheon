@@ -60,7 +60,7 @@
     "not_passing_note": "Both exceed a 120 s timeout on this host, on this branch and on unchanged origin/dev alike."
   },
   "resync_verification": {
-    "head": "f541b588ac (031e43ea23 merged with origin/dev 451c04c0bd; no change to this task's production or test files)",
+    "head": "f541b588ac (031e43ea23 merged with origin/dev 451c04c0bd; no change to this task's production or test files). A later merge of origin/dev 348b14a2d3 touched no services/ file; the local batches below were not re-run after it.",
     "environment": "shared development host, throwaway local PostgreSQL 16 container. The measurements below were not re-run.",
     "results": [
       "two holiday-date tests fixed by #9333: 2 passed",
