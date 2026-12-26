@@ -8,7 +8,7 @@ Four steps, each through an existing owner and each failing closed with a record
                  applies the evaluation gates and merges into persona memory. Sensitive (risk, capital,
                  policy, live) and non-paper candidates are never touched: they keep human endorsement.
 * ``merge``    - (part of ``govern``) a paper lesson that is already ``endorsed`` is sent to Memory's existing
-                 ``merge`` route, which re-verifies the stored approval and reads the episode tags.
+                 ``merge`` route, which checks the receipt, current risk verdict and journal evidence.
 * ``stage``    - the agent's ``memory_candidates`` become ordinary lesson candidates in Memory through the
                  same registrar. They are never written as canonical memory.
 * ``convert``  - a harness proposal of the cycle that cites merged/endorsed lessons of its own case file is
@@ -150,7 +150,7 @@ class LessonCycle:
                     result.update(status="merge_waiting", reason="merge_budget_exhausted")
                 else:
                     merges += 1
-                    result.update(self._merge_endorsed(cid, tenant))
+                    result.update(self._merge_endorsed(candidate, tenant))
             elif is_expired(candidate, self.now()):
                 result.update(status="skipped", reason="candidate_expired")
             elif candidate.get("target_env", "paper") != "paper" or not is_paper_only_eligible(candidate):
@@ -164,7 +164,8 @@ class LessonCycle:
                 result.update(self._review_and_endorse(candidate, tenant))
         return out
 
-    def _merge_endorsed(self, candidate_id: str, tenant: str) -> dict[str, Any]:
+    def _merge_endorsed(self, candidate: Mapping[str, Any], tenant: str) -> dict[str, Any]:
+        candidate_id = candidate["lesson_candidate_id"]
         try:
             # ``approval_reader`` only lets the forwarded token read the stored Governance approval.
             code, done = self._memory("POST", f"/api/memory/trade-lessons/{quote(candidate_id, safe='')}/merge", tenant,
@@ -172,6 +173,11 @@ class LessonCycle:
         except Exception as exc:
             return {"status": "merge_waiting", "reason": "memory_owner_unavailable:" + type(exc).__name__}
         if code == 200 and isinstance(done, dict) and done.get("review_state") == "merged":
+            for key in ("lesson_candidate_id", "tenant_id", "persona_id", "reflection_version", "receipt"):
+                if not candidate.get(key) or done.get(key) != candidate[key]:
+                    return {"status": "merge_waiting", "reason": "merge_response_mismatch:" + key}
+            if done.get("target_env", "paper") != "paper":
+                return {"status": "merge_waiting", "reason": "merge_response_mismatch:target_env"}
             return {"status": "merged"}
         return {"status": "merge_waiting", "reason": f"http_{code}:{_detail(done)}"}
 
