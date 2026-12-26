@@ -415,7 +415,9 @@ def test_isolated_run_deploy_authority_against_capital_app(capital_reader_env, m
 
     monkeypatch.setenv("PANTHEON_CAPITAL_API_URL", "http://capital:8092")
     monkeypatch.setenv("DEPLOYMENT_API_URL", "http://deployment:8095")
-    monkeypatch.setenv("PANTHEON_DEPLOYMENT_SERVICE_TOKEN", "deployment-test-token")
+    monkeypatch.setenv("PANTHEON_DEPLOYMENT_JWT_SECRET", "isolated-capital-plan-fixture")
+    monkeypatch.setenv("PANTHEON_DEPLOYMENT_JWT_ISSUER", "isolated-issuer")
+    monkeypatch.setenv("PANTHEON_DEPLOYMENT_JWT_AUDIENCE", "isolated-deployment")
 
     from services.registry.strategy_artifact import (
         BUILTIN_STRATEGY_ARTIFACT_PATHS,
