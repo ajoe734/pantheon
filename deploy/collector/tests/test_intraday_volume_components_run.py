@@ -124,12 +124,14 @@ def test_price_source_status_and_run_state_are_untouched(tmp_path, test_hasher):
     runner.bundle_writer.update_host_status(
         source_id=SOURCE, status="complete", last_run_at="2026-12-22T06:40:00Z",
         last_run_id="close-2026-12-22-1440")
-    watched = [host / "status.json", host / "bundles" / "status.json", runner.state_store.state_file]
+    watched = [host / "status.json", host / "bundles" / "status.json"]
     before = [p.read_bytes() for p in watched]
+    price = runner.state_store.get_source_state(SOURCE).to_dict()
 
     run(runner)
 
     assert [p.read_bytes() for p in watched] == before
+    assert runner.state_store.get_source_state(SOURCE).to_dict() == price
     index = json.loads((host / "bundles" / "index.json").read_text())
     assert [e["run_id"] for e in index["bundles"]] == [RUN_ID]
 
@@ -141,7 +143,8 @@ def test_access_block_writes_nothing_and_keeps_price_source_state(tmp_path, test
     with pytest.raises(FetchAccessBlockedError):
         run(runner)
     assert bundle_dirs(tmp_path / "host") == []
-    assert not runner.state_store.state_file.exists()
+    assert set(json.loads(runner.state_store.state_file.read_text())["sources"]) == {
+        runner_module.VOLUME_COMPONENTS_STATE_KEY}
 
 
 @pytest.mark.parametrize("gate, error", [("disabled", SourceDisabledError), ("paused", SourcePausedError)])

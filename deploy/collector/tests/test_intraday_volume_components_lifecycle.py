@@ -16,7 +16,7 @@ import pytest
 from collector_stack import cli, runner as runner_module
 from collector_stack.bundle import BundleWriter, pack_bundles, prune_bundles, verify_bundle_directory
 from collector_stack.config import CollectorConfigError
-from collector_stack.fetchers import FixtureTransport
+from collector_stack.fetchers import FetchAccessBlockedError, FixtureTransport
 from collector_stack.runner import (
     VOLUME_COMPONENTS_STATE_KEY as KEY,
     VolumeComponentsBusyError,
@@ -325,3 +325,92 @@ def test_capture_close_cli_runs_the_same_step(tmp_path, monkeypatch, capsys):
     assert report["volume_components"]["sources"] == {KEY: "captured"}
     assert [c["url"] for c in transport.calls][-4:] == [component_url(c) for c in CATEGORIES]
     assert [p.name for p in bundle_dirs(host) if p.name.startswith("volume-")] == [RUN_ID]
+
+
+def test_a_second_tick_cannot_start_between_recovery_and_publish(tmp_path, test_hasher, monkeypatch):
+    host, transport, runner = setup(tmp_path, test_hasher)
+    other = make_runner(host, transport, test_hasher)
+    recover, seen = runner_module._recover_volume_bundle, []
+
+    def interleaved(*args):
+        found = recover(*args)
+        if not seen:
+            seen.append("")
+            seen[0] = capture(other, "18:00")
+        return found
+
+    monkeypatch.setattr(runner_module, "_recover_volume_bundle", interleaved)
+    assert capture(runner, "18:00") == "captured"
+    assert seen == ["retry:busy"] and len(transport.calls) == 4 and status(host)["attempt_count"] == 1
+
+
+@pytest.mark.parametrize("damage", ["items_missing", "row_changed", "row_dropped"])
+def test_recovery_checks_every_row_and_keeps_the_damaged_bundle(tmp_path, test_hasher, damage):
+    host, transport, runner = setup(tmp_path, test_hasher)
+    assert capture(runner, "18:00") == "captured"
+    (bundle,) = bundle_dirs(host)
+    items = bundle / "items.jsonl"
+    lines = items.read_text().splitlines()
+    if damage == "items_missing":
+        items.unlink()
+    elif damage == "row_changed":
+        items.write_text("\n".join([json.dumps({**json.loads(lines[0]), "volume": 1}), *lines[1:]]))
+    else:
+        items.write_text("\n".join(lines[1:]))
+    (host / "state" / "same-day-close" / "volume-components.json").unlink()
+
+    assert capture(runner, "18:20") == "failed:BundleIntegrityError"
+    assert (bundle / "manifest.json").is_file() and len(transport.calls) == 4
+
+
+def test_a_manual_run_cannot_take_the_daily_run_id(tmp_path, test_hasher):
+    host, transport, runner = setup(tmp_path, test_hasher)
+    with pytest.raises(CollectorConfigError, match="reserved"):
+        run(runner, run_id=RUN_ID)
+    assert transport.calls == [] and bundle_dirs(host) == []
+
+
+def test_ticks_while_paused_use_no_attempt_and_the_day_still_publishes(tmp_path, test_hasher):
+    transport = transport_with()
+    ok = transport._routes[component_url("intraday_odd", "2026-12-23")] if component_url(
+        "intraday_odd", "2026-12-23") in transport._routes else None
+    assert ok is None
+    for category in CATEGORIES:
+        payload = report_payload(category, day="2026-12-23")
+        transport.register(component_url(category, "2026-12-23"), json.dumps(payload, ensure_ascii=False))
+    transport.register(component_url("intraday_odd"), "slow down", http_status=429,
+                       headers={"Retry-After": "86400"})
+    host, _, runner = setup(tmp_path, test_hasher, transport)
+    assert capture(runner, "20:00") == "gave_up"
+    ticks = [f"{hour}:{minute}" for hour in (18, 19) for minute in ("00", "20", "40")]
+    assert {capture(runner, clock, "2026-12-23") for clock in ticks} == {"failed:SourcePausedError"}
+    assert status(host)["attempt_count"] == 0
+    assert capture(runner, "20:00", "2026-12-23") == "captured"
+
+
+@pytest.mark.parametrize("http_status", [403, 429])
+def test_a_manual_refusal_stops_the_scheduled_run(tmp_path, test_hasher, http_status):
+    transport = transport_with()
+    transport.register(component_url("intraday_odd"), "denied", http_status=http_status)
+    host, _, runner = setup(tmp_path, test_hasher, transport)
+    with pytest.raises(FetchAccessBlockedError):
+        runner.run_volume_components(
+            run_id="volume-components-manual", dates=[DAY], symbols_filter=SYMBOLS,
+            started_at=at("18:00"), finished_at=at("18:00"))
+    assert capture(runner, "18:20") == "failed:SourcePausedError"
+    assert len(transport.calls) == 1 and status(host)["attempt_count"] == 0
+    assert not runner.state_store.get_source_state(SOURCE).paused
+
+
+def test_stored_bytes_count_every_copy_and_a_run_id_is_never_overwritten(tmp_path, test_hasher, monkeypatch):
+    host, transport, runner = setup(tmp_path, test_hasher)
+    run(runner, run_id="volume-components-manual")
+    (bundle,) = bundle_dirs(host)
+    with pytest.raises(CollectorConfigError, match="not overwritten"):
+        runner.run_volume_components(run_id="volume-components-manual", dates=[DAY], symbols_filter=SYMBOLS,
+                                     started_at=at("18:00", "2026-12-23"), finished_at=at("18:00", "2026-12-23"))
+    bundle.rename(bundle.with_name(f".pruning-{bundle.name}"))  # a prune stopped halfway
+    monkeypatch.setattr(runner_module, "VOLUME_COMPONENTS_MAX_BUNDLES", 1)
+    with pytest.raises(VolumeComponentsCapacityError, match="bundles=1/1"):
+        run(runner, run_id="volume-components-next")
+    assert len(transport.calls) == 4
