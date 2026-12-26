@@ -216,7 +216,7 @@ def test_oversized_cluster_is_removed_and_fails_the_job(tmp_path: Path) -> None:
     directory = tmp_path / "service-pg.12345678"
     directory.mkdir()
     with (directory / "server.log").open("wb") as log:
-        log.truncate(512 * 1024 * 1024 + 1)  # sparse file, du -sb counts apparent bytes
+        log.truncate(2 * 1024 * 1024 * 1024 + 1)  # sparse file, du -sb counts apparent bytes
     result = subprocess.run(["bash", "-e", "-c", _step(PG_JOB, PG_STOP)["run"]],
                             env={"RUNNER_TEMP": str(tmp_path), "DIR": str(directory)}, timeout=10)
     assert result.returncode == 1 and not directory.exists()

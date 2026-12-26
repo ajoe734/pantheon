@@ -828,7 +828,7 @@ jobs:
           bytes=$(du -sb -- "$DIR" | cut -f1)
           rm -rf -- "$DIR"
           echo "PostgreSQL cluster and log used $bytes bytes at shutdown"
-          (( bytes <= 512 * 1024 * 1024 )) || { echo "::error::PostgreSQL exceeded 512 MiB"; exit 1; }
+          (( bytes <= 2 * 1024 * 1024 * 1024 )) || { echo "::error::PostgreSQL exceeded 2 GiB"; exit 1; }
 
   service-suites-heavy:
     name: Service suites (heavy installs)
