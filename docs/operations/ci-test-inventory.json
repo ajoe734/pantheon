@@ -180,16 +180,6 @@
    "action": "owning domain fixes the test or the code under test, then removes this entry; not edited in CI-EVERY-TEST-FILE-RUNS-20261119"
   },
   {
-   "path": "scripts/test_deploy_nonprod_env_parity.py",
-   "owner": "domain:delivery-scripts",
-   "reason": "failed when run once on the development host: 1 failed, 13 passed in 2.54s",
-   "failing_tests": [
-    "scripts/test_deploy_nonprod_env_parity.py::test_deploy_script_syntax_and_shared_function_contract"
-   ],
-   "measured": "2026-11-19",
-   "action": "owning domain fixes the test or the code under test, then removes this entry; not edited in CI-EVERY-TEST-FILE-RUNS-20261119"
-  },
-  {
    "path": "scripts/test_nightly_publish_cut.py",
    "owner": "domain:delivery-scripts",
    "reason": "failed when run once on the development host: 1 failed in 0.29s",
