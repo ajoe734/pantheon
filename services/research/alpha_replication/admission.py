@@ -8,6 +8,8 @@ reviewed ReplicationAdmission records are admitted into the queue.
 from __future__ import annotations
 
 import fcntl
+import hashlib
+import re
 import json
 import os
 import threading
@@ -675,7 +677,290 @@ def evaluate_template_candidate(*, gate, artifact, dataset, demand, family_id, s
     return gate.evaluate_candidate(request)
 
 
-__all__ = ["CardAdmissionError", "CardSpecAdmissionOwner", "ReplicationAdmissionStore",
+def _require_proof(condition: bool) -> None:
+    if not condition:
+        raise ValueError("incomplete Alpha gate evidence")
+
+
+def _identity(row: Mapping[str, Any], **expected: Any) -> None:
+    """Require actual producer fields, without coercing a flag or a missing ID."""
+    for key, wanted in expected.items():
+        value = row[key]
+        _require_proof(type(value) is type(wanted) and value == wanted)
+
+
+def _proof_id(value: Any) -> str:
+    _require_proof(isinstance(value, str) and bool(value) and value.strip() == value)
+    return value
+
+
+def _check_stamps(admission, *rows):
+    """Additional stamps may corroborate the required identities, never contradict them."""
+    for row in rows:
+        for key in ("tenant_id", "tenantId", "owner_tenant", "strategy_spec_id", "strategy_id",
+                    "admission_id", "approval_decision_id", "strategy_spec_checksum"):
+            field = {"tenantId": "tenant_id", "owner_tenant": "tenant_id",
+                     "strategy_spec_checksum": "checksum"}.get(key, key)
+            if key in row:
+                _require_proof(row[key] == admission[field])
+        _require_proof(not any(row.get(k) for k in (
+            "stub", "synthetic", "synthetic_data", "synthetic_notice", "synthetic_series_profile",
+            "fixture", "manual_override", "exploratory_only",
+        )) and row.get("real_backend", True) is True)
+
+
+def _passing_backtest(gate, candidate, task_id, backtest_id, record):
+    """Check the serialized ReplicationResponse without re-evaluating or charging a trial."""
+    from services.research.replication.gate_config import AdmissionRules, GateConfig
+    from services.research.rebaseline_next_open import SYNTHETIC_DATASET_IDS, SYNTHETIC_SOURCE_REFS
+
+    _identity(gate, candidate_id=candidate, admission_status="admitted", replication_status="passed")
+    _proof_id(gate["gate_run_id"])
+    _require_proof(gate.get("passed", True) is True)
+    metadata = gate["metadata"]
+    _identity(metadata, source_task_id=task_id, passed_all_required=True)
+    results = gate["results"]
+    by_id = {r["criterion_id"]: r for r in results}
+    config = GateConfig()
+    required = {c.criterion_id: by_id[c.criterion_id]["passed"] for c in config.get_required_criteria()}
+    optional = {c.criterion_id: by_id[c.criterion_id]["passed"] for c in config.get_optional_criteria()}
+    _require_proof(len(by_id) == len(results)
+                   and set(by_id) == required.keys() | optional.keys() | {"mechanism_stage"}
+                   and all(type(r["passed"]) is bool for r in results)
+                   and by_id["mechanism_stage"]["passed"] is True
+                   and AdmissionRules.evaluate_admission(required, optional)[0])
+    details = by_id["real_backtest_validation"]["details"]
+    _identity(details, status="passed", failed_checks=[], backtest_run_id=backtest_id,
+              artifact_ref=f"vectorbt://backtest-runs/{backtest_id}")
+    _require_proof(metadata["backtest_summary"] == details)
+    checks = details["checks"]
+    _require_proof(set(checks) == {
+        "sharpe_values_finite", "oos_sharpe_positive_after_costs",
+        "oos_sharpe_exceeds_deflated_threshold", "oos_sharpe_beats_buy_and_hold",
+        "oos_max_drawdown_within_mandate", "oos_minimum_round_trips_met",
+        "walk_forward_consistent_across_folds",
+    } and all(v is True for v in checks.values()))
+    _identity(record, status="completed", backtest_run_id=backtest_id, artifact_ref=details["artifact_ref"])
+    _require_proof(re.fullmatch(r"sha256:[0-9a-f]{64}", record["evaluation_digest"]))
+    refs = _nonempty_str_list(record["source_dataset_refs"])
+    dataset = _proof_id(record["dataset_id"])
+    _require_proof(refs and dataset not in SYNTHETIC_DATASET_IDS and not set(refs) <= SYNTHETIC_SOURCE_REFS
+                   and not any(marker in ref.lower() for ref in [dataset, *refs]
+                               for marker in ("synthetic", "fixture")))
+    return details
+
+
+def _experiment_pass(adm, queue, tasks, runs, loops, backtests, registry):
+    from services.registry.strategy_artifact import strategy_artifact_checksum
+    from services.research.alpha_replication.revalidation_worker import (
+        DEFAULT_BACKEND_ID, DEFAULT_BACKEND_SELECTION_POLICY_ID, DEFAULT_RUNTIME_ENV,
+        DEFAULT_TASK_TYPE, SAFE_DISPATCH_MODES, _lifted_value, _short_hash,
+    )
+    from services.research.experiments.models import (
+        ExperimentRun, ExperimentTask, validate_experiment_run_against_task,
+    )
+    from services.research.rebaseline_next_open import is_synthetic_or_fixture_dataset
+
+    tenant, spec_id = adm["tenant_id"], adm["strategy_spec_id"]
+    approval, checksum = adm["approval_decision_id"], adm["checksum"]
+    # The queue counts failed attempts, then records the successful pair last.
+    replay, failures = queue["replay_count"], queue["attempt_count"]
+    _require_proof(all(type(n) is int and n >= 0 for n in (replay, failures)))
+    attempt = failures + 1
+    run_id = "erun-alpha-" + _short_hash(tenant, spec_id, str(replay), str(attempt))
+    task_id = _proof_id(queue["experiment_task_id"])
+    outer_task_id = _proof_id(queue["authority_task_id"])
+    for key in ("authority_run_ids", "experiment_run_ids"):
+        ids = _nonempty_str_list(queue[key])
+        _require_proof(ids and len(set(ids)) == len(ids))
+    outer_id = queue["authority_run_ids"][-1]
+    _require_proof(queue["experiment_run_ids"][-1] == run_id)
+    # A manual transport envelope is writable independently of the worker. Its
+    # IDs must also occur in the worker's own terminal acknowledgement.
+    loop = loops[f"{tenant}:{spec_id}"]
+    worker = _proof_id(loop["owner_worker_identity"])
+    _identity(loop, loop_id="alpha_replication", tenant_id=tenant, strategy_spec_id=spec_id,
+              strategy_id=adm["strategy_id"], terminal_output_id=run_id,
+              trigger_id=queue.get("admission_id") or approval)
+    _identity(loop["terminal_output_details"], approval_id=approval, experiment_run_id=run_id,
+              research_authority_task_id=outer_task_id, research_authority_run_id=outer_id)
+
+    outer_task, outer = tasks[outer_task_id], runs[outer_id]
+    constraints, params = outer_task["constraints"], outer["parameters"]
+    task = ExperimentTask.from_dict(constraints["experiment_task"])
+    run = ExperimentRun.from_dict(params["experiment_run"])
+    _require_proof(not validate_experiment_run_against_task(run, task))
+    meta = run.metadata
+    gate = meta["replication_gate"]
+    bt = f"bt-{run_id}"
+    record = backtests[bt]
+    _check_stamps(adm, loop, outer_task, outer, constraints, params, task.metadata, meta, gate,
+                  gate["metadata"], record, outer_task.get("metadata", {}), outer.get("metadata", {}))
+    review = dict(approval_decision_id=approval, strategy_spec_checksum=checksum,
+                  production_activation="disabled")
+    _identity(outer_task, task_id=outer_task_id, id=outer_task_id, created_by=worker, status="completed",
+              idempotency_key=task.idempotency_key, source_refs=[
+                  {"type": "strategy_spec", "id": spec_id}, {"type": "approval_decision", "id": approval}])
+    _identity(constraints, record_type="ExperimentTask", tenant_id=tenant, strategy_spec_id=spec_id,
+              approver=adm["approver"], approved_at=adm["approved_at"], **review)
+    _identity(task.metadata, research_authority_required=True, approver=adm["approver"],
+              approved_at=adm["approved_at"], **review)
+    _identity(constraints["experiment_task"], task_id=task_id, tenant_id=tenant, strategy_spec_id=spec_id,
+              strategy_id=adm["strategy_id"], strategy_spec_version=adm["spec_version"],
+              backend_id=DEFAULT_BACKEND_ID, backend_selection_policy_id=DEFAULT_BACKEND_SELECTION_POLICY_ID,
+              task_type=DEFAULT_TASK_TYPE, requested_by=worker, status="ready")
+    run_key = f"alpha-run:{tenant}:{spec_id}:{replay}:{attempt}"
+    _identity(outer, run_id=outer_id, id=outer_id, task_id=outer_task_id, tenant_id=tenant,
+              root_run_id=outer_id, parent_run_id=None, status="completed", created_by=worker,
+              adapter="manual", dispatch_mode="manual", requested_mode="manual",
+              idempotency_key=run_key, production_activation="disabled", input_refs=[
+                  {"type": "strategy_spec", "id": spec_id}, {"type": "dataset", "id": task.dataset_version_id}],
+              artifact_refs=[{"artifact_type": "backtest_run", "uri": f"backtest://{bt}"}])
+    _identity(params, record_type="ExperimentRun", tenant_id=tenant, strategy_spec_id=spec_id,
+              approval_decision_id=approval, producer_backend=DEFAULT_BACKEND_ID, authority_transport="manual_record")
+    _identity(params["experiment_run"], run_id=run_id, task_id=task_id, status="completed",
+              runtime_env=DEFAULT_RUNTIME_ENV, input_manifest_ref=f"registry://{spec_id}?checksum={checksum}",
+              output_manifest_ref=f"research-authority://experiment-runs/{run_id}", artifact_refs=[f"backtest://{bt}"])
+    _identity(meta, dispatch_mode="authoritative", worker_id=worker, attempt_number=attempt,
+              replay_count=replay, idempotency_key=run_key, backtest_run_id=bt, **review)
+    _require_proof(meta["configured_mode"] in SAFE_DISPATCH_MODES)
+    details = _passing_backtest(gate, run_id, task_id, bt, record)
+    _identity(meta, backtest_summary=details)
+    draft = meta["promotion_gate_entry"]
+    _identity(draft, checksum=checksum, strategy_id=adm["strategy_id"], replication_success=True)
+    _identity(draft["replication_proof"], gate_run_id=gate["gate_run_id"], admission_status="admitted",
+              backtest_run_id=bt, replication_results=gate["results"], evaluation_summary=draft["evaluation_summary"])
+    _identity(draft["lineage"], source_candidate_id=run_id, source_run_ids=[bt], source_gate_run=gate["gate_run_id"])
+    _identity(meta["promotion_request"], candidate_id=run_id, gate_run_id=gate["gate_run_id"],
+              replication_proof=draft["replication_proof"], lineage=draft["lineage"])
+
+    # Registry hashes the supplied JSON, not a normalized StrategySpec model.
+    entry = registry("strategy-specs", spec_id)
+    _identity(entry, registry_id=spec_id, artifact_type="strategy_spec", artifact_state="approved",
+              strategy_id=adm["strategy_id"], version=adm["spec_version"], checksum=checksum,
+              approval_decision_id=approval, approver=adm["approver"], approved_at=adm["approved_at"])
+    _identity(entry["metadata"], tenant_id=tenant)
+    spec = entry["metadata"]["strategy_spec"]
+    _identity(spec, strategy_id=adm["strategy_id"])
+    _check_stamps(adm, entry, entry["metadata"], spec, spec.get("metadata", {}), details)
+    _require_proof("sha256:" + hashlib.sha256(_canonical_card_json(spec).encode()).hexdigest() == checksum)
+    artifact = _lifted_value(spec, "strategy_artifact")
+    dataset = _lifted_value(spec, "backtest_dataset")
+    _identity(artifact, strategy_id=adm["strategy_id"])
+    _identity(record, dataset_id=task.dataset_version_id, artifact_checksum=strategy_artifact_checksum(artifact))
+    _require_proof(_lifted_value(spec, "strategy_artifact_checksum") in (None, record["artifact_checksum"]))
+    if dataset.get("records"):
+        _require_proof(is_synthetic_or_fixture_dataset(dataset) is None)
+        _identity(dataset, dataset_id=record["dataset_id"], source_dataset_refs=record["source_dataset_refs"])
+    elif "dataset_provenance" in meta:
+        _identity(meta["dataset_provenance"], evaluated_snapshot_id=record["dataset_id"])
+    else:
+        _identity(dataset, dataset_id=record["dataset_id"])
+
+
+def _template_pass(adm, queue, template, owners, backtests, registry):
+    from services.evolution.approved_baselines import resolve_member_baseline
+    from services.registry.promotion.gate import real_backtest_verdict_digest
+    from services.registry.strategy_artifact import strategy_artifact_checksum
+
+    demand, attempt_id, receipt = template
+    reg, artifact, gate = receipt["registration"], receipt["artifact"], receipt["gate"]
+    tenant, spec_id = adm["tenant_id"], adm["strategy_spec_id"]
+    persona, demand_id = _proof_id(demand["persona_id"]), _proof_id(demand["demand_id"])
+    scope = dict(tenant_id=tenant, persona_id=persona, demand_ref=demand_id)
+    bt = _proof_id(reg["backtest_run_id"])
+    approval, checksum = adm["approval_decision_id"], adm["checksum"]
+    expected_admission = "adm-tpl-" + hashlib.sha256(f"{tenant}:{demand_id}:{spec_id}".encode()).hexdigest()[:16]
+    _identity(demand, tenant_id=tenant)
+    _identity(adm, **scope, admission_id=expected_admission, requested_by="persona-pool-cycle")
+    _identity(queue, **scope, authority_task_id=f"demand:{demand_id}", experiment_task_id=f"demand:{demand_id}",
+              experiment_run_ids=[bt], authority_run_ids=[bt], replay_count=0)
+    _identity(artifact, artifact_id=attempt_id, strategy_id=adm["strategy_id"], version=adm["spec_version"])
+    _require_proof(attempt_id == spec_id and strategy_artifact_checksum(artifact) == checksum)
+    _identity(receipt, **scope, status="admitted", registry_id=attempt_id, baseline_ref=approval, paper_only=True)
+    _identity(reg, **scope, status="approved", registry_id=attempt_id, baseline_ref=approval, paper_only=True,
+              approval_decision_id=approval, admission_id=expected_admission, checksum=checksum,
+              source_strategy_spec_id=spec_id)
+    record, owner = backtests[bt], owners[bt]
+    _identity(record, dataset_id=receipt["dataset_id"], artifact_checksum=checksum)
+    _identity(artifact["lineage"], source_strategy_spec_id=spec_id, source_run_ids=[demand_id],
+              source_dataset_refs=record["source_dataset_refs"])
+    _identity(owner, tenant_id=tenant, decision_id=demand_id)
+    details = _passing_backtest(gate, attempt_id, demand_id, bt, record)
+    _check_stamps(adm, demand, receipt, reg, gate, gate["metadata"], details, record, owner)
+    _identity(owner["gate_verdict"], admission_status="admitted", family_id=details["family_id"],
+              trial_count=details["trial_count"], mandate_max_drawdown=details["mandate_max_drawdown"],
+              verdict_digest=real_backtest_verdict_digest(details))
+
+    entry = registry("strategy-artifacts", attempt_id)
+    _identity(entry, registry_id=attempt_id, owner_tenant=tenant, approval_decision_id=approval,
+              artifact_type="execution_bundle", strategy_id=adm["strategy_id"], version=adm["spec_version"],
+              producer_run_id=bt)
+    _identity(entry["metadata"], **scope, template_id=receipt["template_id"], family_id=receipt["family_id"],
+              strategy_artifact=artifact)
+    _identity(entry["evaluation_summary"], persona_id=persona, demand_ref=demand_id,
+              template_id=receipt["template_id"], family_id=receipt["family_id"])
+    proof = entry["replication_proof"]
+    _identity(proof, replication_results=gate["results"],
+              **{k: v for k, v in gate.items() if k != "results"})
+    _identity(proof["owner_verified_binding"], evaluation_digest=record["evaluation_digest"],
+              gate_verdict=owner["gate_verdict"])
+    baseline = resolve_member_baseline(tenant_id=tenant, persona_id=persona, artifact_ref=attempt_id,
+                                       checksum=checksum, entry=entry)
+    _identity(baseline, status="approved", baseline_key=reg["baseline_key"], backtest_run_id=bt)
+
+
+class AlphaGateReadback:
+    """Request-local, read-only proof joins. Never use a synthetic queue projection as evidence."""
+
+    def __init__(self, tenant_id, data_dir, store, registry):
+        self.tenant_id = tenant_id
+        self.data_dir = data_dir
+        self.store = store
+        self.registry = registry
+        self.snapshots = {}
+
+    def _snapshot(self, name):
+        if name not in self.snapshots:
+            try:
+                if name == "tasks":
+                    rows = self.store.task_snapshot()
+                elif name == "runs":
+                    rows = self.store.run_snapshot()
+                else:
+                    rows = json.loads((self.data_dir / f"{name}.json").read_text(encoding="utf-8"))
+            except (ValueError, OSError):
+                rows = {}
+            self.snapshots[name] = rows if isinstance(rows, dict) else {}
+        return self.snapshots[name]
+
+    def passed(self, admission, queue, template):
+        try:
+            _identity(admission, tenant_id=self.tenant_id, status="admitted")
+            _proof_id(admission["admission_id"])
+            pins = {key: _proof_id(admission[key]) for key in (
+                "tenant_id", "strategy_spec_id", "strategy_id", "spec_version", "checksum",
+                "approval_decision_id", "approver", "approved_at",
+            )}
+            _identity(queue, **pins, status="completed", lifecycle_state="approved",
+                      last_revalidation_status="completed")
+            _check_stamps(admission, admission, queue)
+            backtests = self._snapshot("backtest_runs")
+            if template:
+                _template_pass(admission, queue, template, self._snapshot("backtest_run_owners"),
+                               backtests, self.registry)
+            else:
+                loops = self._snapshot("alpha_revalidation_loop_records")
+                if not loops or not backtests:
+                    return False
+                _experiment_pass(admission, queue, self._snapshot("tasks"), self._snapshot("runs"),
+                                 loops, backtests, self.registry)
+        except (ValueError, TypeError, KeyError, AttributeError, IndexError, OverflowError, CardAdmissionError):
+            return False
+        return True
+
+
+__all__ = ["AlphaGateReadback", "CardAdmissionError", "CardSpecAdmissionOwner", "ReplicationAdmissionStore",
            "card_fundamental_coverage_gaps", "card_fundamental_coverage_reason",
            "card_run_registered", "card_unserved_datasets", "discard_card_evaluation",
            "evaluate_template_candidate", "load_card_evaluation", "needs_data_missing_datasets",
