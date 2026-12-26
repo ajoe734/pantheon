@@ -100,6 +100,15 @@ class StoreRules(unittest.TestCase):
                 self.assertEqual(incoming["ledger_book"]["revision"], rev)
 
     def test_revision_refusal_and_replay_survive_delta_and_full_reload(self):
+        hidden = ("_pool_risk_account_observed_at", "_pool_risk_account_revision")
+
+        def assert_public_read(projected):
+            read = self.store.get("rt")
+            for key in hidden:
+                self.assertNotIn(key, read)
+            # Every other field survives the reload unchanged.
+            self.assertEqual(read, {k: v for k, v in projected.items() if k not in hidden})
+
         def send(payload, second, revision, book_second, refused=False):
             event = heartbeat(payload, n=second, at=f"2026-12-04T01:00:{second:02d}Z")
             summary = self.store.project_event(event)
@@ -116,10 +125,10 @@ class StoreRules(unittest.TestCase):
                 self.assertTrue(self.store._delta_path.exists())
                 self.store._close_delta_fd()
                 self.store = RuntimeSummaryProjectionStore(self.path)
-                self.assertEqual(self.store.get("rt"), summary)
+                assert_public_read(summary)
             self.store.close()
             self.store = RuntimeSummaryProjectionStore(self.path)
-            self.assertEqual(self.store.get("rt"), summary)
+            assert_public_read(summary)
 
         send(facts(10), 10, 10, 10)
         send(REFUSED, 20, 10, 10, True)
@@ -289,7 +298,10 @@ class OnlyBookSourcedKeysDependOnTheBook(unittest.TestCase):
         sourced = ("positions", "position_count", "positions_by_underlying", "positions_status",
                    "positions_unavailable_reason", "positions_unavailable_error_class",
                    "paper_account_lineage_binding_ids", "positions_source",
-                   "ledger_cash", "ledger_cash_fill_count", "ledger_cash_as_of")
+                   "ledger_cash", "ledger_cash_fill_count", "ledger_cash_as_of",
+                   "_pool_risk_account_revision")
+        self.assertEqual(with_book["_pool_risk_account_revision"], 9)
+        self.assertNotIn("_pool_risk_account_revision", base)
         self.assertEqual((base["positions_source"], with_book["positions_source"]),
                          ("ledger_book_unavailable", "ledger_book"))
         self.assertEqual((base["positions_unavailable_reason"], base["positions"]), ("ledger_book_missing", []))
