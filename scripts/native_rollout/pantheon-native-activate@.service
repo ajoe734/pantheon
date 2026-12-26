@@ -1,0 +1,11 @@
+[Unit]
+Description=Validate and activate an approved Pantheon dev dispatch merge %i
+
+[Service]
+Type=exec
+ExitType=cgroup
+UMask=0077
+Environment=GIT_TERMINAL_PROMPT=0
+ExecStart=/usr/bin/python3 -B %h/.local/share/pantheon-native-rollout/current/rollout.py --promote %i
+TimeoutStopSec=infinity
+SendSIGKILL=no
