@@ -445,6 +445,55 @@ def test_status_rejects_wrong_role(strict_auth, current, target, role):
     assert store.get_postmortem(_PM_ID).status == current
 
 
+def _claim_headers(**claims):
+    import time
+
+    now = int(time.time())
+    token = encode_jwt_hs256(
+        {"tenant_id": "tenant-a", "iat": now, "exp": now + 3600, "iss": "pm-test", "aud": "pm-test", **claims},
+        secret=_TENANT_SECRET,
+    )
+    return {"Authorization": f"Bearer {token}", "X-Tenant-Id": "tenant-a"}
+
+
+@pytest.mark.parametrize("current,target", [("draft", "review"), ("review", "approved"), ("approved", "published")])
+@pytest.mark.parametrize(
+    "claims",
+    [
+        {"roles": ["approver"]},
+        {"roles": ["approver"], "sub": ""},
+        {"roles": ["approver"], "sub": "   "},
+        {"roles": ["approver"], "sub": "   ", "actor_id": "second-name"},
+        {"roles": ["approver"], "sub": 7},
+        {"roles": ["approver"], "sub": "x" * 257},
+        {"sub": "nameless-role"},
+        {"sub": "empty-role", "roles": []},
+        {"sub": "blank-role", "roles": "  "},
+    ],
+)
+def test_status_never_defaults_identity_or_role(strict_auth, monkeypatch, current, target, claims):
+    _create_tenant_pm()
+    store._postmortems[_PM_ID] = replace(store.get_postmortem(_PM_ID), status=current)
+    before = store.get_postmortem(_PM_ID).to_dict()
+    delivery = []
+    monkeypatch.setattr(
+        "services.postmortems.main._prepare_evolution_delivery", lambda *args: delivery.append(args)
+    )
+
+    response = _set_status(target, headers=_claim_headers(**claims))
+
+    assert response.status_code == 403, response.text
+    assert store.get_postmortem(_PM_ID).to_dict() == before
+    assert delivery == []  # no outbox intent
+
+
+def test_status_accepts_alternate_identity_and_role_claims(strict_auth):
+    _create_tenant_pm()
+    response = _set_status("review", headers=_claim_headers(actor_id="named-by-actor-id", role="operator"))
+    assert response.status_code == 200, response.text
+    assert response.json()["timeline"][0]["actor"] == "named-by-actor-id"
+
+
 def test_status_rejects_cross_tenant_and_unstamped_records(strict_auth):
     _create_tenant_pm("tenant-a")
     assert _set_status("review", tenant="tenant-b").status_code == 404

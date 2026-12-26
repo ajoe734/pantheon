@@ -13,7 +13,6 @@ from typing import Any, Callable, Dict, Optional
 from fastapi import APIRouter, Header, HTTPException, Query
 from pydantic import BaseModel, ConfigDict
 
-from services.control_plane.bff.auth.policy import require_operator_role as _policy_require_operator_role
 from services.control_plane.bff.command_adapters.base import ActionUnavailableError, bound_tenant
 from services.control_plane.bff.models import ErrorCode
 from services.control_plane.bff.ports.lifecycle_telemetry_governance import (
@@ -30,6 +29,14 @@ class PostmortemStatusBody(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     status: str
+
+
+# Who may ask the owner for a status change. It mirrors the owner's submit roles and
+# applies to this route only; the owner still decides which step each role may take.
+_STATUS_ROLES = frozenset({
+    "operator", "service", "approver", "admin",
+    "governance_reviewer", "risk_owner", "governance_committee",
+})
 
 
 _REJECTED_CODES = {
@@ -81,7 +88,6 @@ def create_postmortem_router(
     bff_error: Optional[Callable[..., Exception]] = None,
     meta_staleness: Optional[Callable[[], Any]] = None,
     postmortem_service: Optional[PostmortemService] = None,
-    require_operator_role: Optional[Callable[[Any], None]] = None,
 ) -> APIRouter:
     """Build the canonical Postmortem router: two reads and the status change."""
 
@@ -94,7 +100,6 @@ def create_postmortem_router(
     _extract_identity = extract_identity or _default_extract_identity
     _require_read_role = require_read_role or _default_require_read_role
     _bff_error = bff_error or _default_bff_error
-    _require_operator_role = require_operator_role or _policy_require_operator_role
     _meta_staleness = meta_staleness or (lambda: None)
 
     def _get_service() -> PostmortemService:
@@ -209,7 +214,13 @@ def create_postmortem_router(
         """IN-05: Postmortem status change, decided by the owner service."""
 
         identity = _extract_identity(authorization)
-        _require_operator_role(identity)
+        if not _STATUS_ROLES.intersection(identity.roles):
+            raise _bff_error(
+                403,
+                ErrorCode.FORBIDDEN,
+                "Postmortem status change requires a lifecycle role",
+                f"Caller holds none of the roles {sorted(_STATUS_ROLES)}",
+            )
         token = (authorization or "").removeprefix("Bearer ").strip()
         if not token or not (authorization or "").startswith("Bearer "):
             raise _bff_error(401, ErrorCode.AUTH_REQUIRED, "Authentication required", "Missing Bearer token")

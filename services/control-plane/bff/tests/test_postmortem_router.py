@@ -457,6 +457,8 @@ def test_status_proxy_walks_lifecycle_as_the_caller(proxy) -> None:
         ({}, 401),
         ({"Authorization": "Bearer not.a.jwt"}, 401),
         (_auth("viewer"), 403),
+        (_auth("reviewer"), 403),
+        (_auth("runtime_writer"), 403),
         ({**_auth("operator"), "X-Tenant-Id": "tenant-b"}, 403),
     ],
 )
@@ -469,7 +471,6 @@ def test_status_proxy_refuses_before_calling_owner(proxy, headers, expected) -> 
 @pytest.mark.parametrize(
     "headers,status,expected",
     [
-        (_auth("reviewer"), "review", 403),
         (_auth("operator", tenant="tenant-b"), "review", 404),
         (_auth("operator"), "approved", 403),
         (_auth("approver"), "published", 409),
@@ -482,6 +483,34 @@ def test_status_proxy_passes_owner_refusal_through(proxy, headers, status, expec
     assert response.status_code == expected, response.text
     assert proxy.sent
     assert proxy.store.get_postmortem("pm-1").status == "draft"
+
+
+_REVIEW_ROLES = ("approver", "admin", "governance_reviewer", "risk_owner", "governance_committee")
+
+
+@pytest.mark.parametrize("role", ("operator", "service", *_REVIEW_ROLES))
+def test_status_proxy_admits_each_lifecycle_role(proxy, role) -> None:
+    submitted = _change(proxy, "review", _auth(role))
+    assert submitted.status_code == 200, submitted.text
+
+    approved = _change(proxy, "approved", _auth(role))
+
+    assert approved.status_code == (200 if role in _REVIEW_ROLES else 403), approved.text
+    assert len(proxy.sent) == 2
+
+
+def test_status_proxy_owner_refuses_token_without_role_claim(proxy) -> None:
+    now = int(time.time())
+    token = encode_jwt_hs256(
+        {"sub": "no-role", "tenant_id": "tenant-a", "iat": now, "exp": now + 3600}, secret=_SECRET
+    )
+
+    response = _change(proxy, "review", {"Authorization": f"Bearer {token}"})
+
+    assert response.status_code == 403, response.text
+    assert len(proxy.sent) == 1  # the BFF defaults a role; the owner does not
+    assert proxy.store.get_postmortem("pm-1").status == "draft"
+    assert proxy.store.get_postmortem("pm-1").timeline == []
 
 
 def test_status_proxy_rejects_caller_supplied_actor(proxy) -> None:

@@ -79,8 +79,9 @@ from fastapi import Body, Depends, FastAPI, Header, HTTPException, Query, Respon
 from fastapi.responses import JSONResponse
 from services.deployment.auth import (
     AUTHENTICATED_SERVICE_ROLES, AuthenticatedTenant, AuthError, TenantBoundaryError,
-    authenticate_tenant, claimed_tenants,
+    authenticate_tenant, claimed_tenants, service_auth_env,
 )
+from services.runtime_auth_inbound import validate_request_auth
 from services.foundation.health import register_fastapi_health_routes
 from services.foundation.persistence_posture import require_persistence_posture
 import asyncio
@@ -314,6 +315,44 @@ def _verified_caller(
         # tenant would be whatever the caller typed in X-Tenant-Id.
         raise HTTPException(status_code=403, detail="Bearer token carries no tenant claim")
     return verified
+
+
+# Stands in for the role the shared validator would otherwise invent; it grants nothing.
+_NO_GRANTED_ROLE = "no-granted-role"
+_MAX_ACTOR_CHARS = 256  # bounds the timeline entry each status change appends
+
+
+def _lifecycle_caller(
+    authorization: Optional[str], x_tenant_id: Optional[str]
+) -> tuple[AuthenticatedTenant, frozenset[str]]:
+    """A verified caller of a status change, plus the lifecycle roles its token grants.
+
+    The shared validator fills in a default actor and role for a token that names
+    neither. A status change is attributed and authorized only by what the token says.
+    """
+    caller = _verified_caller(authorization, x_tenant_id, _SUBMIT_ROLES)
+    claims = caller.auth.claims
+    named = {
+        claims[key].strip()
+        for key in ("sub", "actor_id", "preferred_username")
+        if isinstance(claims.get(key), str)
+    }
+    if not caller.actor_id or caller.actor_id not in named or len(caller.actor_id) > _MAX_ACTOR_CHARS:
+        raise HTTPException(
+            status_code=403,
+            detail=f"Bearer token must name its actor in at most {_MAX_ACTOR_CHARS} characters",
+        )
+    granted = validate_request_auth(
+        authorization=authorization,
+        env={**service_auth_env("POSTMORTEMS"), "PANTHEON_RUNTIME_DEFAULT_ROLE": _NO_GRANTED_ROLE},
+        allow_shared_secret=os.getenv("PANTHEON_ENV", "").strip().lower() == "dev",
+    ).roles.intersection(_SUBMIT_ROLES)
+    if not granted:
+        raise HTTPException(
+            status_code=403,
+            detail=f"Bearer token must grant one of the roles {sorted(_SUBMIT_ROLES)}",
+        )
+    return caller, granted
 
 
 def _verified_tenant(authorization: Optional[str], x_tenant_id: Optional[str], roles=_READ_ROLES) -> str:
@@ -1195,17 +1234,18 @@ def update_status(
 
     Lifecycle: draft → review → approved → published
 
-    The caller, tenant and role come from the verified token. Records of other
+    The caller, tenant and role come from the verified token, which must name an
+    actor and grant a role; defaults are never applied. Records of other
     tenants, and unstamped legacy records, are reported as not found. Each change
     appends the actor to the postmortem timeline.
 
     published_at is auto-set when transitioning to published.
     """
     # Authenticate before the lookup so an unauthorized caller learns nothing.
-    caller = _verified_caller(authorization, x_tenant_id, _SUBMIT_ROLES)
+    caller, roles = _lifecycle_caller(authorization, x_tenant_id)
     pm = _get_or_404(postmortem_id, caller.tenant_id)
     if body.status in (PostmortemStatus.APPROVED.value, PostmortemStatus.PUBLISHED.value):
-        if not caller.auth.has_role(*_REVIEW_ROLES):
+        if not roles.intersection(_REVIEW_ROLES):
             raise HTTPException(
                 status_code=403,
                 detail=f"Transition to {body.status} requires one of the roles {sorted(_REVIEW_ROLES)}",
@@ -1224,7 +1264,7 @@ def update_status(
             "actor": caller.actor_id,
             "description": (
                 f"Postmortem status {pm.status} -> {body.status} "
-                f"(tenant={caller.tenant_id}, roles={','.join(sorted(caller.roles))})"
+                f"(tenant={caller.tenant_id}, roles={','.join(sorted(roles))})"
             ),
         }
     incident = store.get_incident(pm.incident_id)
