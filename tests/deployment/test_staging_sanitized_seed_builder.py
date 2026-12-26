@@ -112,10 +112,15 @@ class Cloud:
     def __init__(self):
         self.vm = {"id": builder.VM_ID, "status": "RUNNING", "name": builder.VM,
                    "selfLink": builder.resource_link(builder.DEV, "instances", builder.VM)}
+        self.project_metadata = {
+            "name": builder.STAGING,
+            "commonInstanceMetadata": {"fingerprint": "fp-initial", "kind": "compute#metadata"},
+        }
         self.inventory = {"snapshots": {}, "disks": {}, "instances": {}}
         self.catalog = {builder.EVENTS: {"event_id": "text"}, "other.empty": {"id": "text"}}
         self.rows = [{"event_id": "seed-17"}]
         self.steps = []
+        self.calls = []
         self.deleted = []
         self.fail = None
 
@@ -124,15 +129,29 @@ class Cloud:
         if action == self.fail:
             raise RuntimeError("simulated failure")
 
+    def _assert_no_metadata_mutation(self, args):
+        forbidden = {"add-metadata", "remove-metadata", "set-metadata"}
+        assert not any(arg in forbidden for arg in args), f"metadata mutation forbidden: {args}"
+
+    def _assert_ssh_args(self, project, host, instance_id, args):
+        assert "--tunnel-through-iap" in args
+        assert "--ssh-key-expire-after=30m" in args
+        assert args[1:3] == ("ssh", host)
+        command = args[-1]
+        assert "project/project-id" in command and project in command
+        assert "instance/name" in command and host in command
+        assert "instance/id" in command and str(instance_id) in command
+
     def __call__(self, project, *args, data=b"", **kwargs):
         assert "fixture-password" not in str(args)
+        self._assert_no_metadata_mutation(args)
+        self.calls.append((project, args))
         if project == builder.DEV:
             assert f"--zone={builder.ZONE}" in args
             if args[:3] == ("compute", "instances", "describe"):
                 assert args[3] == builder.VM
                 return builder.canonical(self.vm)
-            assert args[1:3] == ("ssh", builder.VM)
-            assert "--tunnel-through-iap" in args and builder.VM_ID in args[-1]
+            self._assert_ssh_args(builder.DEV, builder.VM, builder.VM_ID, args)
             assert builder.DEV_EXEC in args[-1]
             if "pg_dump" in args[-1]:
                 return SCHEMA
@@ -144,8 +163,14 @@ class Cloud:
             self.step("secret")
             return b"fixture-password"
         assert args[0] == "compute"
+        if args[1:3] == ("project-info", "describe"):
+            assert args == ("compute", "project-info", "describe", "--format=json")
+            self.steps.append("project-meta")
+            return builder.canonical(self.project_metadata)
         if args[1] == "ssh":
-            assert "--tunnel-through-iap" in args and args[2] in self.inventory["instances"]
+            host = args[2]
+            assert host in self.inventory["instances"]
+            self._assert_ssh_args(builder.STAGING, host, self.inventory["instances"][host]["id"], args)
             return self.remote(args[-1], data)
         kind, verb = args[1:3]
         group = self.inventory[kind]
@@ -165,6 +190,14 @@ class Cloud:
             self.step("boot" if name.endswith("-boot") else "data")
         elif kind == "instances":
             assert "--no-service-account" in args
+            assert "--no-scopes" in args
+            assert "--metadata=enable-oslogin=TRUE,block-project-ssh-keys=TRUE" in args
+            meta_raw = next(a.split("=", 1)[1] for a in args if a.startswith("--metadata="))
+            row["metadata"] = {
+                "fingerprint": "vm-fp-1",
+                "items": [{"key": k, "value": v} for pair in meta_raw.split(",")
+                          for k, v in [pair.split("=", 1)]],
+            }
             self.disk = self.inventory["disks"][name + "-data"]
             row["disks"] = [{"deviceName": "boot", "boot": True},
                             {"deviceName": "staging-data", "source": self.disk["selfLink"], "boot": False}]
@@ -225,7 +258,7 @@ def test_build_and_cleanup(fake, capsys, monkeypatch, env, cli):
     out = capsys.readouterr()
     meta = json.loads(out.out)
     assert not meta["dry_run"] and "fixture-password" not in str(out)
-    assert fake.steps[-1] == "snapshot"
+    assert fake.steps[-2:] == ["snapshot", "project-meta"]
     assert not fake.inventory["disks"] and not fake.inventory["instances"]
     snapshot = fake.inventory["snapshots"][NAME]
     assert int(snapshot["labels"]["expires_at_epoch"]) == int(CREATED.timestamp()) + 7 * 86400
@@ -257,6 +290,11 @@ def test_compensates_partial_creation(fake, step):
     with pytest.raises(RuntimeError, match="simulated"):
         builder.live(builder.arguments(LIVE), CREATED)
     assert not any(fake.inventory.values())
+    project_meta_calls = [
+        c for c in fake.calls
+        if c == (builder.STAGING, ("compute", "project-info", "describe", "--format=json"))
+    ]
+    assert len(project_meta_calls) >= 2
 
 
 @pytest.mark.parametrize("kind,suffix", [("disks", "-data"), ("instances", ""), ("snapshots", "")])
@@ -276,7 +314,10 @@ def test_refuses_unpinned_schema_or_host_before_staging_writes(fake, monkeypatch
     fake.vm["id"] = builder.VM_ID
     monkeypatch.setenv("STAGING_GCP_PROJECT_ID", "prod")
     assert builder.main(LIVE) == 1
-    assert not fake.steps
+    assert set(fake.steps) == {"project-meta"}
+    assert len(fake.steps) == 4
+    assert not any(fake.inventory.values())
+    assert not _staging_ssh_calls(fake)
 
 
 def test_cannot_publish_fixture_or_external_secret(fake):
@@ -462,3 +503,541 @@ def test_rejects_non_seed_source_and_bool_retention(seed):
     dataset["metadata"].update(source_environment=builder.SOURCE, retention_days=True)
     with pytest.raises(builder.Error):
         builder.verify(dataset, NAME, schema, CREATED)
+
+
+def _staging_meta_calls(fake):
+    return [
+        i for i, (project, args) in enumerate(fake.calls)
+        if project == builder.STAGING and args == ("compute", "project-info", "describe", "--format=json")
+    ]
+
+
+def _staging_ssh_calls(fake):
+    return [
+        i for i, (project, args) in enumerate(fake.calls)
+        if project == builder.STAGING and args[:2] == ("compute", "ssh")
+    ]
+
+
+def _vm_create_calls(fake):
+    return [
+        (i, args) for i, (project, args) in enumerate(fake.calls)
+        if project == builder.STAGING and args[:3] == ("compute", "instances", "create")
+    ]
+
+
+def _vm_list_calls(fake):
+    return [
+        i for i, (project, args) in enumerate(fake.calls)
+        if project == builder.STAGING and args[:3] == ("compute", "instances", "list")
+    ]
+
+
+@pytest.mark.parametrize("preexisting_items", [
+    None,
+    [{"key": "serial-port-enable", "value": "FALSE"}],
+])
+def test_os_login_flags_readback_order_and_expiring_ssh_keys(fake, preexisting_items):
+    if preexisting_items is not None:
+        fake.project_metadata["commonInstanceMetadata"]["items"] = list(preexisting_items)
+    assert builder.main(LIVE) == 0
+
+    meta_idx = _staging_meta_calls(fake)
+    assert len(meta_idx) == 2
+    first_write = min(
+        i for i, (project, args) in enumerate(fake.calls)
+        if project == builder.STAGING and args[:3] in (
+            ("compute", "disks", "create"),
+            ("compute", "instances", "create"),
+            ("compute", "snapshots", "create"),
+        )
+    )
+    vm_create_idx, vm_create_args = _vm_create_calls(fake)[0]
+    assert "--metadata=enable-oslogin=TRUE,block-project-ssh-keys=TRUE" in vm_create_args
+    assert "--no-service-account" in vm_create_args
+    assert "--no-scopes" in vm_create_args
+    assert "--tags=pantheon-iap" in vm_create_args
+
+    vm_readback_after_create = [i for i in _vm_list_calls(fake) if i > vm_create_idx]
+    assert vm_readback_after_create
+    ssh_idx = _staging_ssh_calls(fake)
+    assert ssh_idx
+    assert meta_idx[0] < first_write < vm_create_idx < vm_readback_after_create[0] < ssh_idx[0]
+
+    last_delete = max(
+        i for i, (project, args) in enumerate(fake.calls)
+        if project == builder.STAGING and len(args) >= 3 and args[2] == "delete"
+    )
+    assert meta_idx[-1] > last_delete
+
+    all_ssh = [args for _, args in fake.calls if args[:2] == ("compute", "ssh")]
+    assert len(all_ssh) >= 3
+    for args in all_ssh:
+        assert "--tunnel-through-iap" in args
+        assert "--ssh-key-expire-after=30m" in args
+
+
+@pytest.mark.parametrize("case", [
+    "absent",
+    "empty_dict",
+    "empty_items",
+    "missing_oslogin",
+    "missing_block",
+    "item_missing_key",
+    "item_missing_value",
+])
+def test_rejects_missing_builder_vm_metadata_before_first_ssh(fake, monkeypatch, case):
+    def transport(project, *args, data=b"", **kwargs):
+        out = fake(project, *args, data=data, **kwargs)
+        if project == builder.STAGING and args[:3] == ("compute", "instances", "create"):
+            row = next(iter(fake.inventory["instances"].values()))
+            if case == "absent":
+                row.pop("metadata", None)
+            elif case == "empty_dict":
+                row["metadata"] = {}
+            elif case == "empty_items":
+                row["metadata"] = {"fingerprint": "vm-fp-1", "items": []}
+            elif case == "missing_oslogin":
+                row["metadata"]["items"] = [{"key": "block-project-ssh-keys", "value": "TRUE"}]
+            elif case == "missing_block":
+                row["metadata"]["items"] = [{"key": "enable-oslogin", "value": "TRUE"}]
+            elif case == "item_missing_key":
+                row["metadata"]["items"] = [
+                    {"value": "TRUE"},
+                    {"key": "block-project-ssh-keys", "value": "TRUE"},
+                ]
+            elif case == "item_missing_value":
+                row["metadata"]["items"] = [
+                    {"key": "enable-oslogin"},
+                    {"key": "block-project-ssh-keys", "value": "TRUE"},
+                ]
+        return out
+
+    monkeypatch.setattr(builder, "cloud", transport)
+    assert builder.main(LIVE) == 1
+    assert not _staging_ssh_calls(fake)
+    assert not any(fake.inventory.values())
+    assert len(_staging_meta_calls(fake)) >= 2
+
+
+@pytest.mark.parametrize("case", [
+    "oslogin_false",
+    "oslogin_lowercase",
+    "block_false",
+    "block_empty",
+    "duplicate_oslogin",
+    "ssh_keys_present",
+    "sshKeys_present",
+    "ssh_keys_uppercase",
+    "service_account_attached",
+    "wrong_name",
+    "wrong_self_link",
+])
+def test_rejects_wrong_builder_vm_metadata_and_identity_before_first_ssh(fake, monkeypatch, case):
+    def transport(project, *args, data=b"", **kwargs):
+        out = fake(project, *args, data=data, **kwargs)
+        if project == builder.STAGING and args[:3] == ("compute", "instances", "create"):
+            row = next(iter(fake.inventory["instances"].values()))
+            if case == "oslogin_false":
+                row["metadata"]["items"] = [
+                    {"key": "enable-oslogin", "value": "FALSE"},
+                    {"key": "block-project-ssh-keys", "value": "TRUE"},
+                ]
+            elif case == "oslogin_lowercase":
+                row["metadata"]["items"] = [
+                    {"key": "enable-oslogin", "value": "true"},
+                    {"key": "block-project-ssh-keys", "value": "TRUE"},
+                ]
+            elif case == "block_false":
+                row["metadata"]["items"] = [
+                    {"key": "enable-oslogin", "value": "TRUE"},
+                    {"key": "block-project-ssh-keys", "value": "FALSE"},
+                ]
+            elif case == "block_empty":
+                row["metadata"]["items"] = [
+                    {"key": "enable-oslogin", "value": "TRUE"},
+                    {"key": "block-project-ssh-keys", "value": ""},
+                ]
+            elif case == "duplicate_oslogin":
+                row["metadata"]["items"] = [
+                    {"key": "enable-oslogin", "value": "FALSE"},
+                    {"key": "enable-oslogin", "value": "TRUE"},
+                    {"key": "block-project-ssh-keys", "value": "TRUE"},
+                ]
+            elif case == "ssh_keys_present":
+                row["metadata"]["items"].append({"key": "ssh-keys", "value": "user:ssh-ed25519 AAAA"})
+            elif case == "sshKeys_present":
+                row["metadata"]["items"].append({"key": "sshKeys", "value": "user:ssh-ed25519 AAAA"})
+            elif case == "ssh_keys_uppercase":
+                row["metadata"]["items"].append({"key": "SSH-KEYS", "value": "user:ssh-ed25519 AAAA"})
+            elif case == "service_account_attached":
+                row["serviceAccounts"] = [{"email": "unexpected@example.iam.gserviceaccount.com"}]
+            elif case == "wrong_name":
+                row["name"] = "stg-seed-other"
+            elif case == "wrong_self_link":
+                row["selfLink"] = builder.resource_link(builder.DEV, "instances", row["name"])
+        return out
+
+    monkeypatch.setattr(builder, "cloud", transport)
+    assert builder.main(LIVE) == 1
+    assert not _staging_ssh_calls(fake)
+    assert not fake.inventory["disks"] and not fake.inventory["snapshots"]
+    if case in ("wrong_name", "wrong_self_link"):
+        assert len(fake.inventory["instances"]) == 1
+    else:
+        assert not fake.inventory["instances"]
+    assert len(_staging_meta_calls(fake)) >= 2
+
+
+@pytest.mark.parametrize("phase", ["before", "after"])
+@pytest.mark.parametrize("case", [
+    "missing_common",
+    "missing_fingerprint",
+    "wrong_project",
+    "items_not_list",
+    "duplicate_key",
+])
+def test_rejects_malformed_staging_project_metadata(fake, monkeypatch, phase, case):
+    meta_seen = 0
+
+    def corrupt(doc):
+        if case == "missing_common":
+            doc.pop("commonInstanceMetadata", None)
+        elif case == "missing_fingerprint":
+            doc["commonInstanceMetadata"].pop("fingerprint", None)
+        elif case == "wrong_project":
+            doc["name"] = builder.DEV
+        elif case == "items_not_list":
+            doc["commonInstanceMetadata"]["items"] = {"enable-oslogin": "TRUE"}
+        elif case == "duplicate_key":
+            doc["commonInstanceMetadata"]["items"] = [
+                {"key": "ssh-keys", "value": "a"},
+                {"key": "ssh-keys", "value": "b"},
+            ]
+
+    def transport(project, *args, data=b"", **kwargs):
+        nonlocal meta_seen
+        out = fake(project, *args, data=data, **kwargs)
+        if project == builder.STAGING and args == ("compute", "project-info", "describe", "--format=json"):
+            meta_seen += 1
+            if (phase == "before" and meta_seen == 1) or (phase == "after" and meta_seen >= 2):
+                doc = json.loads(out)
+                corrupt(doc)
+                return builder.canonical(doc)
+        return out
+
+    monkeypatch.setattr(builder, "cloud", transport)
+    assert builder.main(LIVE) == 1
+    assert not any(fake.inventory.values())
+    if phase == "before":
+        assert not _staging_ssh_calls(fake)
+        assert not _vm_create_calls(fake)
+
+
+@pytest.mark.parametrize("drift", ["add_ssh_key", "fingerprint_only"])
+def test_detects_staging_project_metadata_drift_on_success_path(fake, monkeypatch, drift):
+    def transport(project, *args, data=b"", **kwargs):
+        out = fake(project, *args, data=data, **kwargs)
+        if project == builder.STAGING and args[:3] == ("compute", "snapshots", "create"):
+            if drift == "add_ssh_key":
+                fake.project_metadata["commonInstanceMetadata"]["items"] = [
+                    {"key": "ssh-keys", "value": "op:ssh-ed25519 AAAA"}
+                ]
+            else:
+                fake.project_metadata["commonInstanceMetadata"]["fingerprint"] = "fp-drifted"
+        return out
+
+    monkeypatch.setattr(builder, "cloud", transport)
+    assert builder.main(LIVE) == 1
+    assert not any(fake.inventory.values())
+    assert len(_staging_meta_calls(fake)) >= 2
+
+
+@pytest.mark.parametrize("failure_mode", ["format_failure", "vm_metadata_mismatch"])
+def test_detects_staging_project_metadata_drift_on_failure_paths(fake, monkeypatch, failure_mode):
+    if failure_mode == "format_failure":
+        fake.fail = "format"
+
+    def transport(project, *args, data=b"", **kwargs):
+        out = fake(project, *args, data=data, **kwargs)
+        if project == builder.STAGING and args[:3] == ("compute", "instances", "create"):
+            if failure_mode == "vm_metadata_mismatch":
+                row = next(iter(fake.inventory["instances"].values()))
+                row["metadata"]["items"] = [
+                    {"key": "enable-oslogin", "value": "FALSE"},
+                    {"key": "block-project-ssh-keys", "value": "TRUE"},
+                ]
+            fake.project_metadata["commonInstanceMetadata"]["items"] = [
+                {"key": "ssh-keys", "value": "op:ssh-ed25519 AAAA"}
+            ]
+        return out
+
+    monkeypatch.setattr(builder, "cloud", transport)
+    with pytest.raises(builder.Error, match="staging project metadata changed"):
+        builder.live(builder.arguments(LIVE), CREATED)
+    assert not any(fake.inventory.values())
+    assert len(_staging_meta_calls(fake)) >= 2
+    if failure_mode == "vm_metadata_mismatch":
+        assert not _staging_ssh_calls(fake)
+
+
+@pytest.mark.parametrize("drift", [False, True])
+def test_cleanup_failure_still_checks_staging_project_metadata(fake, monkeypatch, drift):
+    def fail_delete(project, *args, **kwargs):
+        if args[1:3] == ("disks", "delete") and args[3].endswith("-data"):
+            if drift:
+                fake.project_metadata["commonInstanceMetadata"]["fingerprint"] = "fp-after-cleanup-fail"
+            raise OSError("cannot delete")
+        return fake(project, *args, **kwargs)
+
+    monkeypatch.setattr(builder, "cloud", fail_delete)
+    monkeypatch.setattr(builder.time, "sleep", lambda seconds: None)
+    if drift:
+        with pytest.raises(builder.Error, match="staging project metadata changed"):
+            builder.live(builder.arguments(LIVE), CREATED)
+    else:
+        assert builder.main(LIVE) == 1
+    assert not fake.inventory["snapshots"] and not fake.inventory["instances"]
+    assert list(fake.inventory["disks"]) == [fake.disk["name"]]
+    assert len(_staging_meta_calls(fake)) >= 2
+
+
+@pytest.mark.parametrize("replacement", ["different_id", "missing_label"])
+def test_metadata_mismatch_cleanup_protects_replaced_vm(fake, monkeypatch, replacement):
+    replaced_name = None
+
+    def transport(project, *args, data=b"", **kwargs):
+        nonlocal replaced_name
+        out = fake(project, *args, data=data, **kwargs)
+        if project == builder.STAGING and args[:3] == ("compute", "instances", "create"):
+            row = next(iter(fake.inventory["instances"].values()))
+            replaced_name = row["name"]
+            row["metadata"]["items"] = [
+                {"key": "enable-oslogin", "value": "FALSE"},
+                {"key": "block-project-ssh-keys", "value": "TRUE"},
+            ]
+        elif project == builder.STAGING and args[:3] == ("compute", "instances", "list") and replaced_name:
+            row = fake.inventory["instances"].get(replaced_name)
+            if row and any(a == "list" for a in args):
+                # Mutate only on the cleanup readback (second list after create).
+                if len([i for i in _vm_list_calls(fake) if i > _vm_create_calls(fake)[0][0]]) >= 2:
+                    if replacement == "different_id":
+                        row["id"] = "999999"
+                    else:
+                        row["labels"].pop("seed_build", None)
+                    return builder.canonical(list(fake.inventory["instances"].values()))
+        return out
+
+    monkeypatch.setattr(builder, "cloud", transport)
+    assert builder.main(LIVE) == 1
+    assert not _staging_ssh_calls(fake)
+    assert replaced_name not in fake.deleted
+    assert replaced_name in fake.inventory["instances"]
+    assert not fake.inventory["disks"]
+    assert len(_staging_meta_calls(fake)) >= 2
+
+
+def test_dev_ssh_stays_readonly_with_expiring_key_and_no_metadata_writes(fake):
+    args = builder.arguments(LIVE)
+    schema = builder.dev_schema()
+    assert schema == SCHEMA
+    exported_schema, seed = builder.export_dev(args, CREATED)
+    assert exported_schema == SCHEMA
+    assert seed["metadata"]["source_environment"] == builder.SOURCE
+    dev_calls = [c for c in fake.calls if c[0] == builder.DEV]
+    assert len(dev_calls) == 5
+    ssh_calls = [c[1] for c in dev_calls if c[1][:2] == ("compute", "ssh")]
+    assert len(ssh_calls) == 3
+    for call_args in ssh_calls:
+        assert "--tunnel-through-iap" in call_args
+        assert "--ssh-key-expire-after=30m" in call_args
+        assert builder.DEV_EXEC in call_args[-1]
+        assert builder.VM_ID in call_args[-1]
+    assert not any(c[0] == builder.STAGING for c in fake.calls)
+
+
+def test_end_to_end_with_fake_gcloud_binary(tmp_path, monkeypatch):
+    state_file = tmp_path / "state.json"
+    log_file = tmp_path / "invocations.jsonl"
+    state_file.write_text(json.dumps({
+        "next_id": 100,
+        "inventory": {"snapshots": {}, "disks": {}, "instances": {}},
+        "disk_name": None,
+        "disk_id": None,
+        "disk_link": None,
+    }))
+    fake_gcloud = tmp_path / "gcloud"
+    fake_gcloud.write_text(f"""#!{sys.executable}
+import json
+from pathlib import Path
+import sys
+
+DEV = {builder.DEV!r}
+VM = {builder.VM!r}
+VM_ID = {builder.VM_ID!r}
+STAGING = {builder.STAGING!r}
+ZONE = {builder.ZONE!r}
+EVENTS = {builder.EVENTS!r}
+METADATA = {builder.METADATA!r}
+SCHEMA = {SCHEMA.decode()!r}
+CATALOG = {{EVENTS: {{"event_id": "text"}}, "other.empty": {{"id": "text"}}}}
+ROWS = [{{"event_id": "seed-17"}}]
+
+state_path = Path({str(state_file)!r})
+log_path = Path({str(log_file)!r})
+argv = sys.argv[1:]
+stdin_data = sys.stdin.buffer.read()
+
+with log_path.open("a", encoding="utf-8") as fh:
+    fh.write(json.dumps({{"argv": argv, "stdin_len": len(stdin_data)}}) + "\\n")
+
+assert len(argv) >= 2 and argv[0].startswith("--project=") and argv[1] == "--quiet", argv
+project = argv[0].split("=", 1)[1]
+args = argv[2:]
+
+def canonical(val):
+    return json.dumps(val, sort_keys=True, separators=(",", ":")).encode()
+
+def resource_link(proj, kind, name):
+    loc = "global" if kind == "snapshots" else f"zones/{{ZONE}}"
+    return f"https://www.googleapis.com/compute/v1/projects/{{proj}}/{{loc}}/{{kind}}/{{name}}"
+
+state = json.loads(state_path.read_text())
+
+if project == DEV:
+    if args[:3] == ["compute", "instances", "describe"]:
+        sys.stdout.buffer.write(canonical({{
+            "id": VM_ID, "status": "RUNNING", "name": VM,
+            "selfLink": resource_link(DEV, "instances", VM),
+        }}))
+    elif args[:2] == ["compute", "ssh"]:
+        cmd = args[-1]
+        if "pg_dump" in cmd:
+            sys.stdout.buffer.write(SCHEMA.encode())
+        else:
+            sys.stdout.buffer.write(canonical(CATALOG) + b"\\n" + canonical(ROWS))
+    else:
+        raise AssertionError(f"unexpected dev args: {{args}}")
+elif project == STAGING:
+    if args[0] == "secrets":
+        sys.stdout.buffer.write(b"fixture-password")
+    elif args[:3] == ["compute", "project-info", "describe"]:
+        sys.stdout.buffer.write(canonical({{
+            "name": STAGING,
+            "commonInstanceMetadata": {{"fingerprint": "fp-e2e-1", "kind": "compute#metadata"}},
+        }}))
+    elif args[:2] == ["compute", "ssh"]:
+        cmd = args[-1]
+        if "row_to_json" in cmd or b"row_to_json" in stdin_data:
+            sys.stdout.buffer.write(canonical({{EVENTS: ROWS, "other.empty": []}}))
+        elif b"information_schema" in stdin_data:
+            sys.stdout.buffer.write(canonical(CATALOG))
+        elif METADATA in cmd:
+            sys.stdout.buffer.write(stdin_data)
+    else:
+        kind, verb = args[1], args[2]
+        group = state["inventory"][kind]
+        if verb == "list":
+            sys.stdout.buffer.write(canonical(list(group.values())))
+        elif verb == "delete":
+            del group[args[3]]
+            state_path.write_text(json.dumps(state))
+        elif verb == "create":
+            name = args[3]
+            state["next_id"] += 1
+            rid = str(state["next_id"])
+            labels_raw = next(a.split("=", 1)[1] for a in args if a.startswith("--labels="))
+            row = {{
+                "id": rid,
+                "name": name,
+                "selfLink": resource_link(STAGING, kind, name),
+                "labels": dict(p.split("=", 1) for p in labels_raw.split(",")),
+            }}
+            if kind == "disks" and name.endswith("-data"):
+                state["disk_name"] = name
+                state["disk_id"] = rid
+                state["disk_link"] = row["selfLink"]
+            elif kind == "instances":
+                meta_raw = next(a.split("=", 1)[1] for a in args if a.startswith("--metadata="))
+                row["metadata"] = {{
+                    "fingerprint": "vm-fp-e2e",
+                    "items": [{{"key": k, "value": v}} for p in meta_raw.split(",")
+                              for k, v in [p.split("=", 1)]],
+                }}
+                row["disks"] = [
+                    {{"deviceName": "boot", "boot": True}},
+                    {{"deviceName": "staging-data", "source": state["disk_link"], "boot": False}},
+                ]
+            elif kind == "snapshots":
+                row.update(status="READY", sourceDiskId=state["disk_id"], sourceDisk=state["disk_link"])
+            group[name] = row
+            state_path.write_text(json.dumps(state))
+        else:
+            raise AssertionError(f"unexpected staging args: {{args}}")
+else:
+    raise AssertionError(f"unexpected project: {{project}}")
+""")
+    fake_gcloud.chmod(0o755)
+
+    monkeypatch.setattr(builder.subprocess, "run", run)
+    monkeypatch.setenv("PATH", str(tmp_path))
+
+    assert builder.main(LIVE) == 0
+
+    invocations = [json.loads(line)["argv"] for line in log_file.read_text().splitlines()]
+    assert invocations
+    forbidden = {"add-metadata", "remove-metadata", "set-metadata"}
+    for argv in invocations:
+        assert argv[0] in (f"--project={builder.DEV}", f"--project={builder.STAGING}")
+        assert argv[1] == "--quiet"
+        assert "fixture-password" not in str(argv)
+        assert not any(arg in forbidden for arg in argv)
+
+    vm_creates = [
+        i for i, argv in enumerate(invocations)
+        if argv[0] == f"--project={builder.STAGING}" and argv[2:5] == ["compute", "instances", "create"]
+    ]
+    assert len(vm_creates) == 1
+    vm_args = invocations[vm_creates[0]]
+    assert "--metadata=enable-oslogin=TRUE,block-project-ssh-keys=TRUE" in vm_args
+    assert "--no-service-account" in vm_args
+    assert "--no-scopes" in vm_args
+    assert "--tags=pantheon-iap" in vm_args
+
+    ssh_calls = [argv for argv in invocations if argv[2:4] == ["compute", "ssh"]]
+    assert len(ssh_calls) >= 3
+    for argv in ssh_calls:
+        assert "--tunnel-through-iap" in argv
+        assert "--ssh-key-expire-after=30m" in argv
+
+    dev_calls = [argv for argv in invocations if argv[0] == f"--project={builder.DEV}"]
+    assert dev_calls
+    for argv in dev_calls:
+        assert argv[2:5] == ["compute", "instances", "describe"] or (
+            argv[2:4] == ["compute", "ssh"] and builder.DEV_EXEC in argv[-1]
+        )
+
+    meta_calls = [
+        i for i, argv in enumerate(invocations)
+        if argv == [f"--project={builder.STAGING}", "--quiet", "compute", "project-info", "describe", "--format=json"]
+    ]
+    assert len(meta_calls) == 2
+    first_staging_write = min(
+        i for i, argv in enumerate(invocations)
+        if argv[0] == f"--project={builder.STAGING}" and argv[2:5] in (
+            ["compute", "disks", "create"],
+            ["compute", "instances", "create"],
+            ["compute", "snapshots", "create"],
+        )
+    )
+    last_staging_delete = max(
+        i for i, argv in enumerate(invocations)
+        if argv[0] == f"--project={builder.STAGING}" and len(argv) >= 5 and argv[4] == "delete"
+    )
+    assert meta_calls[0] < first_staging_write
+    assert meta_calls[1] > last_staging_delete
+
+    final_state = json.loads(state_file.read_text())
+    assert not final_state["inventory"]["disks"]
+    assert not final_state["inventory"]["instances"]
+    assert list(final_state["inventory"]["snapshots"]) == [NAME]
