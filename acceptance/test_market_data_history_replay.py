@@ -16,7 +16,9 @@ from acceptance import market_data_history_replay as replay
 from scripts.backfill_daily_bars import _Rec
 from services.source_ingestion.connectors.base import SourceRecord
 from services.source_ingestion.daily_bars_store import DailyBarsStore
+from services.source_ingestion.daily_bars_reader import DailyBarsReader
 from services.source_ingestion.requirement_state import LatestMarketSnapshotStore
+from services.source_ingestion.security_listing import ListingState
 
 DAYS = ("2026-11-10", "2026-11-11", "2026-11-12")
 SYMBOLS = ("2317.TWSE", "2330.TWSE")
@@ -176,6 +178,92 @@ def test_daily_bars_without_run_files_is_not_a_pass(tmp_path: Path) -> None:
 
     assert report["status"] == replay.INCONCLUSIVE
     assert report["unverifiable_days_without_run_files"] == 1
+
+
+WARRANT = "012345.TWSE"
+BASIS = "2026-11-16"
+
+
+def _listing(path: Path, last_success_date: str | None) -> Path:
+    """Both shares and no warrant; ``None`` is the empty state a failed first refresh leaves."""
+    registry = {s.split(".")[0]: {"venue": "TWSE", "first_seen": last_success_date}
+                for s in SYMBOLS} if last_success_date else {}
+    ListingState(ordinary_share_registry=registry, last_success_date=last_success_date).save(path)
+    return path
+
+
+@pytest.mark.parametrize("listed_on", [None, "2026-11-02"])
+def test_unusable_listing_removes_no_expected_row(tmp_path: Path, capsys, listed_on) -> None:
+    root = build_market_root(tmp_path / "store")
+    listing = _listing(tmp_path / "listing.jsonl", listed_on)
+    args = ["--market-data-root", str(root), "--listing-state", str(listing), "--today", BASIS]
+
+    assert replay.main(args) == 2  # even with equal rows: the list asked for cannot be used
+    capsys.readouterr()
+
+    _write_run_file(root, DAYS[0], [_row(WARRANT, DAYS[0])], "extra.jsonl")
+    code = replay.main(args)
+
+    report = json.loads(capsys.readouterr().out)["daily_bars"]
+    assert (code, report["status"]) == (2, replay.INCONCLUSIVE)
+    assert (report["listing_status"], report["listing_state_used"]) == ("listing_unavailable", False)
+    assert (report["expected_rows"], report["findings"]) == (7, {"missing_in_daily_bars": 1})
+
+    _write_run_file(root, DAYS[1], [_row(SYMBOLS[0], DAYS[1])])  # a stored row nothing explains still fails
+    assert replay.main(args) == 1
+
+
+def test_day_with_only_expired_warrants_is_not_missing(tmp_path: Path) -> None:
+    root = build_market_root(tmp_path / "store")
+    listing = _listing(tmp_path / "listing.jsonl", BASIS)
+    _write_run_file(root, "2026-11-13", [_row(WARRANT, "2026-11-13")])
+
+    report = replay.check_daily_bars(root, listing_state=listing, today=BASIS)
+
+    assert (report["status"], report["findings"]) == (replay.PASSED, {})
+    assert (report["expected_rows"], report["stored_rows"], report["listing_state_used"]) == (6, 6, True)
+
+    _write_run_file(root, "2026-11-13", [_row(SYMBOLS[0], "2026-11-13")], "share.jsonl")
+    missing = replay.check_daily_bars(root, listing_state=listing, today=BASIS)
+    assert missing["findings"] == {"missing_days": 1, "missing_in_daily_bars": 1}
+
+
+def test_listing_state_needs_the_basis_date(tmp_path: Path) -> None:
+    with pytest.raises(SystemExit) as stopped:
+        replay.main(["--market-data-root", str(tmp_path), "--listing-state", str(tmp_path / "l")])
+    assert stopped.value.code == 2
+
+
+@pytest.mark.parametrize("change", [{"kind": "status_only"}, {"min_symbol": "2330.TWSE"}, {"max_symbol": "2317.TWSE"}])
+def test_manifest_entry_that_hides_rows_from_the_reader_fails(tmp_path: Path, change) -> None:
+    root = build_market_root(tmp_path / "store")
+    path = root / "daily_bars" / "_manifest" / f"date={DAYS[0]}.json"
+    manifest = json.loads(path.read_text())
+    manifest["files"][0].update(change)
+    path.write_text(json.dumps(manifest))
+    hidden_from = SYMBOLS[1] if "max_symbol" in change else SYMBOLS[0]
+    assert len(DailyBarsReader(root).read_range(hidden_from, DAYS[0], DAYS[-1])) == 2  # the reader loses a day
+
+    report = replay.check_daily_bars(root)
+
+    assert (report["status"], report["findings"]) == (replay.FAILED, {"manifest_entry_mismatch": 1})
+
+
+def test_not_traded_rows_are_read_from_marked_files_only(tmp_path: Path) -> None:
+    root = build_market_root(tmp_path / "store")
+    row = {"source_id": "official-fixture", "metadata": {"normalized_row": {
+        "symbol": "2454.TWSE", "trade_date": DAYS[0], "market": "TW", "trading_status": "not_traded"}}}
+    _write_run_file(root, DAYS[0], [row], "halted.jsonl")
+    _publish(root, [row])
+    assert replay.check_daily_bars(root)["status"] == replay.PASSED
+
+    path = root / "daily_bars" / "_manifest" / f"date={DAYS[0]}.json"
+    manifest = json.loads(path.read_text())
+    marked = [e for e in manifest["files"] if e.pop("kind", None)]
+    path.write_text(json.dumps(manifest))
+
+    assert len(marked) == 1
+    assert replay.check_daily_bars(root)["findings"] == {"manifest_entry_mismatch": 1}
 
 
 def test_snapshot_parity_over_60_closes_and_writes_nothing(tmp_path: Path) -> None:

@@ -6,7 +6,10 @@ the stored history is replayed on demand instead of waiting for new days.
 * ``--market-data-root`` (holds ``normalized/`` and ``daily_bars/``): for every trade date the rows expected from the
   ``normalized/tw_price_daily`` run files (the rules of ``scripts/backfill_daily_bars.py`` and
   ``DailyBarsStore.extract_rows``) are compared by ``(market, symbol, trade_date)`` with the rows the committed manifest
-  names; the manifest date, the partition path of every file and the date and market of every row must agree.
+  names; the manifest date, the partition path of every file and the date and market of every row must agree, and
+  the file kind and symbol range the readers prune by must not hide a row. ``--listing-state`` leaves out expired
+  warrants only while the list is fresh on ``--today`` (the replay basis date); otherwise every row stays expected
+  and the check does not pass.
 * ``--journal`` (+ ``--sqlite``, default ``<journal>.current.sqlite3``): the last 60 daily closes of every symbol in
   the journal are compared with the SQLite ``snapshot_current`` record, and the journal, the database and its WAL are
   each checked against the byte limits of design SD_MARKET_DATA_ONE_WRITE_PER_DAY section 6.
@@ -28,6 +31,7 @@ import sys
 import tempfile
 from collections import Counter
 from contextlib import closing
+from datetime import date
 from pathlib import Path
 from typing import Any, Iterator, Mapping, Sequence
 
@@ -35,6 +39,7 @@ from scripts.backfill_daily_bars import collect_day, index_run_files
 from services.source_ingestion import requirement_state as snapshot_state
 from services.source_ingestion.daily_bars_store import (
     NEW_COLUMNS,
+    STATUS_ONLY_KIND,
     DailyBarsStore,
     _require_pyarrow,
     file_sha256,
@@ -51,6 +56,8 @@ BAR_FIELDS = ("open", "high", "low", "close", "volume", "adjusted", *NEW_COLUMNS
 # As in snapshot_current_stats(): the database/live ratio only counts for a database file above this size (schema
 # pages dominate a small one). The WAL has its own limit.
 FILE_RATIO_MIN_DB_BYTES = 8 * 1024 * 1024
+# Findings an expired warrant can cause: they prove nothing while the given listing cannot be used.
+LISTING_DEPENDENT = frozenset({"missing_days", "missing_in_daily_bars", "conflicting_normalized_keys"})
 # Hard limits fail the check; budgets only warn.
 LIMITS: Mapping[str, float] = {
     "record_bytes": snapshot_state.SNAPSHOT_RECORD_ALARM_BYTES,
@@ -71,7 +78,7 @@ class SourceChanged(RuntimeError):
 
 
 class _EverySymbolListed:
-    """Without a listing state nothing is treated as an expired warrant: every normalized symbol is expected."""
+    """Without a usable listing state nothing is treated as an expired warrant: every normalized symbol is expected."""
 
     ordinary_share_registry: Mapping[str, Any] = {}
 
@@ -95,13 +102,15 @@ class _Findings:
 
 def _stored_rows(
     store: DailyBarsStore, day: str, manifest: Mapping[str, Any],
-) -> tuple[list[dict[str, Any]], list[str], list[str]]:
-    """Every stored row (duplicates kept) of the files one manifest names, what is wrong with those files, and where
-    the manifest, a file path or a row disagrees with the date (or market) of its partition."""
+) -> tuple[list[dict[str, Any]], list[str], list[str], list[str]]:
+    """Every stored row (duplicates kept) of the files one manifest names, what is wrong with those files, where the
+    manifest, a file path or a row disagrees with the date (or market) of its partition, and which file entries
+    would make ``DailyBarsReader`` skip rows the file holds."""
     _, pq = _require_pyarrow()
     rows: list[dict[str, Any]] = []
     problems: list[str] = []
     misplaced: list[str] = []
+    hidden: list[str] = []
     if manifest.get("trade_date") != day:
         misplaced.append(f"manifest trade_date {manifest.get('trade_date')}")
     for entry in manifest.get("files", ()):
@@ -119,25 +128,42 @@ def _stored_rows(
         wrong = sum(1 for r in held if r.get("trade_date") != day or parts[0] != f"market={r.get('market')}")
         if wrong:
             misplaced.append(f"{entry['path']}: {wrong} rows of another date or market")
+        symbols = [str(r.get("symbol")) for r in held]
+        low, high = entry.get("min_symbol"), entry.get("max_symbol")
+        if symbols and (low is None or high is None or low > min(symbols) or high < max(symbols)):
+            hidden.append(f"{entry['path']}: symbol range {low}..{high} does not cover its rows")
+        # Price reads skip status only files; the not-traded read opens nothing else.
+        if entry.get("kind") == STATUS_ONLY_KIND:
+            if any(r.get("close") is not None for r in held):
+                hidden.append(f"{entry['path']}: marked {STATUS_ONLY_KIND} but holds rows with a close")
+        elif any(r.get("close") is None and r.get("trading_status") == "not_traded" for r in held):
+            hidden.append(f"{entry['path']}: holds not_traded rows but is not marked {STATUS_ONLY_KIND}")
         rows.extend(held)
-    return rows, problems, misplaced
+    return rows, problems, misplaced, hidden
 
 
 def check_daily_bars(
     root: str | Path,
     *,
     listing_state: str | Path | None = None,
+    today: str | None = None,
     start: str | None = None,
     end: str | None = None,
     last_days: int | None = None,
 ) -> dict[str, Any]:
     root = Path(root)
-    if listing_state is None:
-        listing: Any = _EverySymbolListed()
-    else:
+    listing: Any = _EverySymbolListed()
+    listing_status = None
+    if listing_state is not None:
         if not Path(listing_state).is_file():
             raise FileNotFoundError(f"listing state not found: {listing_state}")
-        listing = ListingState.load(listing_state)
+        if today is None:
+            raise ValueError("a listing state needs the replay basis date (today)")
+        state = ListingState.load(listing_state)
+        listing_status = state.status(today)
+        if listing_status == "fresh":  # as in backfill: an older list cannot tell expired warrants apart
+            listing = state
+    listing_unusable = listing_status not in (None, "fresh")
     # The no-op fault hook turns off the constructor's keyed-store repair, which writes.
     store = DailyBarsStore(root, fault=lambda step: None)
     plans, totals = index_run_files(root)
@@ -155,7 +181,9 @@ def check_daily_bars(
     seen: set[tuple[str, str, str]] = set()  # stored keys of all days: a key belongs to exactly one place
 
     def read_stored(day: str, manifest: Mapping[str, Any]) -> tuple[dict[tuple[str, str, str], Mapping[str, Any]], int]:
-        raw, problems, misplaced = _stored_rows(store, day, manifest)
+        raw, problems, misplaced, hidden = _stored_rows(store, day, manifest)
+        for problem in hidden:
+            findings.add("manifest_entry_mismatch", f"{day} {problem}")
         for problem in problems:
             findings.add("unreadable_files", f"{day} {problem}")
         for problem in misplaced:
@@ -197,7 +225,8 @@ def check_daily_bars(
         fields = BAR_FIELDS
         stored_count = 0
         if manifest is None:
-            findings.add("missing_days", day)
+            if expected:  # the writer commits no manifest for a day with nothing to write
+                findings.add("missing_days", day)
         else:
             if manifest.get("schema_version") == "daily_bars_manifest.v1":
                 totals_out["v1_days"] += 1
@@ -221,16 +250,18 @@ def check_daily_bars(
         close_day(day, before)
 
     compared = len(dates) - len(unverifiable)
-    if findings.counts:
+    if set(findings.counts) - (LISTING_DEPENDENT if listing_unusable else frozenset()):
         status = FAILED
-    elif not compared or not totals_out["expected_rows"] or totals["rows_without_trade_date"] \
+    elif listing_unusable or not compared or not totals_out["expected_rows"] or totals["rows_without_trade_date"] \
             or totals["rows_without_symbol"]:
         status = INCONCLUSIVE
     else:
         status = PASSED
     return {
         "status": status,
-        "listing_state_used": listing_state is not None,
+        "listing_state_used": listing_status == "fresh",
+        "listing_status": listing_status,
+        "listing_basis_date": today if listing_state is not None else None,
         "normalized_files": totals["files"],
         "normalized_rows": totals["rows"],
         "normalized_rows_without_trade_date": totals["rows_without_trade_date"],
@@ -387,10 +418,15 @@ def _positive(text: str) -> int:
     return value
 
 
+def _iso_date(text: str) -> str:
+    return date.fromisoformat(text).isoformat()
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("--market-data-root", help="directory holding normalized/ and daily_bars/")
     ap.add_argument("--listing-state", help="listing state file: expired warrants are not expected (as in backfill)")
+    ap.add_argument("--today", type=_iso_date, help="replay basis date of the listing freshness check")
     ap.add_argument("--from", dest="start", help="first trade date (YYYY-MM-DD)")
     ap.add_argument("--to", dest="end", help="last trade date (YYYY-MM-DD)")
     ap.add_argument("--last-days", type=_positive, help="only the newest N trade dates")
@@ -401,11 +437,13 @@ def main(argv: Sequence[str] | None = None) -> int:
         ap.error("give --market-data-root, --journal, or both")
     if args.sqlite and not args.journal:
         ap.error("--sqlite needs --journal")
+    if args.listing_state and not args.today:
+        ap.error("--listing-state needs --today")
 
     checks = []
     if args.market_data_root:
         checks.append(("daily_bars", lambda: check_daily_bars(
-            args.market_data_root, listing_state=args.listing_state,
+            args.market_data_root, listing_state=args.listing_state, today=args.today,
             start=args.start, end=args.end, last_days=args.last_days)))
     if args.journal:
         checks.append(("snapshot_current", lambda: check_snapshot(args.journal, args.sqlite)))
