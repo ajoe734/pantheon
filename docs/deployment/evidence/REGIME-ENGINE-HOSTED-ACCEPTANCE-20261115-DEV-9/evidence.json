@@ -1,0 +1,43 @@
+{
+  "task_id": "REGIME-ENGINE-HOSTED-ACCEPTANCE-20261115-DEV-9",
+  "original_task": "REGIME-ENGINE-HOSTED-ACCEPTANCE-20261115",
+  "previous_deliveries": ["REGIME-ENGINE-HOSTED-ACCEPTANCE-20261115-DEV-6", "REGIME-ENGINE-HOSTED-ACCEPTANCE-20261115-DEV-7", "REGIME-ENGINE-HOSTED-ACCEPTANCE-20261115-DEV-8"],
+  "kind": "source and local tests only; no deploy, no host access or write, no evaluate, training or approval, no new identity, no persistent writer, not hosted evidence",
+  "base": "origin/dev c1731848be (contains b96ac25e1c)",
+  "reproduced": {
+    "public_states_returns_record_only": "real routes.read_states over the real RegimeStore returns bare records; capture reports strategies.invalid_payload or owner_tenant_missing",
+    "strategy_outer_row_missing": "checker now says strategies.outer_row_missing (was strategies.missing_or_invalid_field)",
+    "bff_redacted": "real redact_ooda_packet_items over sample packets with a viewer without capabilities; capture reports packets.redacted and writes no packets.json"
+  },
+  "delivered": {
+    "strategy_export": "regime_capture.py --print-strategy-export prints a script for the registry container: RegimeStore.postgres(bootstrap=False).list_regimes(session, market=TW), read-only Postgres session, whole rows of the tenant plus builtin and ownerless rows (reported as gaps, not dropped)",
+    "capture_gaps": [
+      "<original>.wrong_session", "<original>.duplicate_row", "evaluations.two_receipts_required", "strategies.rows_missing",
+      "models.validation_report_missing", "models.model_version_missing", "models.approval_missing", "models.no_approved_model"
+    ],
+    "summary": "model_history per family: artifact_state, validation_status, reason code, history_sessions; free text is not copied",
+    "checker": "two named reasons added (outer_row_missing, validation_report_missing); no acceptance rule relaxed; no second checker",
+    "docs": "acceptance/README.md: new Regime section with sources and coordinator commands; capture source notes updated for RegimeOriginals"
+  },
+  "read_only_commands": "acceptance/README.md, section 'Regime originals capture and check'",
+  "release_identity": {"value": "unknown", "reason": "no host was read; the original task records the served release with its own capture"},
+  "verification": {
+    "environment": "throwaway venv: requirements.txt plus pytest, numpy, pandas, scipy, statsmodels, scikit-learn, ruptures, httpx, jsonschema",
+    "command": "python -m pytest acceptance/test_regime_capture.py acceptance/test_regime_hosted.py -q -p no:cacheprovider",
+    "baseline": "157 passed (DEV-8 record)",
+    "after": "177 passed, exit 0",
+    "export_on_local_postgres": "throwaway local postgres:16-alpine container, not hosted: absent table gives registry_read_failed; one row of tenant-a returned and tenant-b row excluded; a delete under the same PGOPTIONS raised ReadOnlySqlTransaction; container stopped"
+  },
+  "residual": [
+    "The export and docker compose commands have not been run on the hosted stack. The export uses the registry service's own database credential; the read-only session is set by the script, not by a separate database role.",
+    "A builtin-tenant strategy row for the session makes strategies.cross_tenant, because the checker requires every row to belong to the tenant. Whether hosted has such rows is not known.",
+    "If BFF packets stay redacted for the viewer identity (DEV-6 observed this), packets.json stays missing and the day cannot pass. No other packet source was added.",
+    "If the first evaluate call of the day only read back a stored state, a strategy row lost before export and named by no packet cannot be detected from the receipts.",
+    "A model refused before registration has no Registry entry, so its history depth and reason are not in model_history."
+  ],
+  "still_owned_by_original_task": [
+    "served release identity", "Governance decision", "actual models and history depth", "Registry readback",
+    "two real evaluations", "seven originals of a real trading day and checker exit 0"
+  ],
+  "manifest_sync_required": false
+}

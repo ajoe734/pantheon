@@ -104,6 +104,7 @@ def finite(value):
 
 def validation(entry, meta):
     summary = entry["evaluation_summary"]
+    need(isinstance(summary, dict) and isinstance(summary.get("validation"), dict), "validation_report_missing")
     report = summary["validation"]
     need(summary["model_version"] == meta["model_version"]
          and meta["validation_status"] == report["status"] == "validated"
@@ -241,6 +242,9 @@ def check_strategies(rows, tenant, market, state_id):
     records, strategies = {}, set()
     session, version, revision = market["session"], market["model_set_version"], market["revision"]
     for row in rows:
+        # A bare record, as the public states route returns it, carries no owner or evaluation scope.
+        need(isinstance(row, dict) and isinstance(row.get("record"), dict) and row.get("owner_tenant"),
+             "outer_row_missing")
         rec = row["record"]
         need(REGIME.is_valid(rec), "registry_schema_invalid")
         rid, sid = rec["regime_id"], rec["strategy_id"]

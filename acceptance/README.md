@@ -127,6 +127,46 @@ Task: PERSONA-DAY-ACCEPTANCE-PROBE-TRUTHFUL-20261118. Workflow `.github/workflow
   `30 11 * * 1-5` (one run per weekday, no hosted writer).
 - Artifact `persona-day.json`: a few KB (one line per persona report), 30-day retention.
 
+## Regime originals capture and check (`acceptance/regime_capture.py`, `acceptance/regime_hosted.py`)
+
+Task: REGIME-ENGINE-HOSTED-ACCEPTANCE-20261115. The daily persona-day workflow runs the capture without
+`--originals` and uploads only its summary (counts, hashes, versions, fixed codes), so that run is expected to list
+originals as missing. It never passes the original task.
+
+| Original | Source |
+|---|---|
+| `evaluations.json`, `roster.json`, `runs.json` | Saved by the persona controller (`RegimeOriginals`) in the persona container, `/data/bff/regime_originals/<tenant>/<Taipei day>/`, kept 14 days |
+| `strategies.json` | Registry owner: `RegimeStore.list_regimes` rows, exported by the script below. `GET /api/registry/regime/states` returns bare records without `owner_tenant` and is not a substitute |
+| `models.json`, `market.json` | Registry GETs with an existing read identity (`ACCEPTANCE_REGISTRY_URL`, `ACCEPTANCE_REGISTRY_TOKEN`) |
+| `packets.json`, roster personas | BFF GETs with the viewer identity. A redacted page leaves `packets.json` missing |
+
+Coordinator run for one tenant and trading day, on a host already authorized to `docker compose` this stack, after that
+day's daily cycle. It only reads from the services. The directories hold raw records: keep them private, never attach,
+log or upload their contents, and remove them afterwards.
+
+```bash
+TENANT=tenant-dev SESSION=YYYY-MM-DD
+umask 077; WORK=$(mktemp -d)
+docker compose cp "persona:/data/bff/regime_originals/$TENANT/$SESSION" "$WORK/originals"
+python3 -I acceptance/regime_capture.py --print-strategy-export \
+  | docker compose exec -T registry python - "$TENANT" "$SESSION" > "$WORK/originals/strategies.json"
+python3 -I acceptance/regime_capture.py --tenant "$TENANT" --session "$SESSION" \
+  --originals "$WORK/originals" --out "$WORK/capture"
+python3 -m acceptance.regime_hosted "$WORK/capture" --tenant "$TENANT" --session "$SESSION"
+rm -r "$WORK"
+```
+
+- The export uses the registry container's own store settings with a read-only Postgres session and no schema
+  bootstrap. It fails with `registry_store_not_durable` or `registry_read_failed` and leaves an unreadable file,
+  which the capture lists as a gap. It copies rows of the tenant, plus builtin or ownerless rows so they are
+  reported as `strategies.cross_tenant` or `strategies.owner_tenant_missing`; nothing is dropped to make a day pass.
+- The capture reads the viewer and Registry identities from the `ACCEPTANCE_*` environment. Without one, or without
+  permission, the affected original stays missing. Do not create or widen an identity, edit a saved file, or call
+  evaluate to fill a gap.
+- Only checker exit 0 passes. Release identity and Governance approval are verified separately by the original task.
+- `model_history` in the summary gives each stored model's validation status, reason code and history depth. A model
+  refused before registration leaves no entry there; its reason has to come from the fit run's own record.
+
 ## persona-pool-member-rules probe (`acceptance/probes/persona-pool-member-rules`)
 
 Task: BFF-PERSONA-STRATEGY-VISIBILITY-20261119. Read-only release probe. Logs in at `/bff/auth/dev-login` with
