@@ -8418,6 +8418,8 @@ class DurableWorkerRecoveryTests(unittest.TestCase):
 
     def test_reviewer_authored_head_holds_then_only_operator_replacement_dispatches(self):
         task, commits = self._agora_review()
+        # The replacement comes from a model family with no commit on the head.
+        self._add_agent("copilot", "Copilot")
         state = self._state()
         plan = self._review_plan(state)
         self.assertEqual(plan["events"], [])
@@ -8431,7 +8433,7 @@ class DurableWorkerRecoveryTests(unittest.TestCase):
             self.assertTrue(supervisor.persist_reviewer_authored_head_hold(self.config, expected, message))
             self.assertFalse(supervisor.persist_reviewer_authored_head_hold(self.config, expected, message))
         self.assertFalse(supervisor.persist_task_reassignment(
-            self.config, task_id=task["id"], new_owner="Codex", new_reviewer="Antigravity",
+            self.config, task_id=task["id"], new_owner="Codex", new_reviewer="Copilot",
             message="automatic fallback",
         ))
         self.assertEqual(self._review_plan(state)["events"], [])
@@ -8453,7 +8455,7 @@ class DurableWorkerRecoveryTests(unittest.TestCase):
             for sha in commits["Antigravity2"]:
                 self.assertIn(sha, str(exc.exception))
             audit.assert_not_called()
-            ai_status.command_assign(status, [task["id"], "Codex", "Antigravity"])
+            ai_status.command_assign(status, [task["id"], "Codex", "Copilot"])
             audit.assert_called_once()
         self.assertNotIn("waiting_for", held)
         self.assertEqual(held["generation"], 55)
@@ -8461,7 +8463,7 @@ class DurableWorkerRecoveryTests(unittest.TestCase):
         replacement = self._review_plan(state)
         [event] = replacement["events"]
         self.assertEqual(event["reason"], supervisor.REASON_REVIEW_READY)
-        self.assertEqual(event["target_agent"], "Antigravity")
+        self.assertEqual(event["target_agent"], "Copilot")
         self.assertTrue(supervisor.reserve_dispatch_plan(self.config, state, replacement))
 
     def test_reviewer_authored_head_reopen_releases_only_the_old_head_hold(self):
@@ -8610,7 +8612,7 @@ class DurableWorkerRecoveryTests(unittest.TestCase):
         self.assertNotIn("waiting_for", supervisor.load_status(self.config)["tasks"][0])
 
     def test_reviewer_authored_head_non_author_and_missing_objects_dispatch(self):
-        task, _ = self._agora_review(authors=["Claude", "Codex"])
+        task, _ = self._agora_review(authors=["Antigravity2", "Codex"])
         state = self._state()
         for head in [task["delivery_binding"]["head_sha"], "f" * 40]:
             task["delivery_binding"]["head_sha"] = head

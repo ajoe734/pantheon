@@ -1,0 +1,18 @@
+{
+  "task_id": "DEV-FIX-D5307E29B5F8BFF5-DEV",
+  "original_task": "DEV-FIX-D5307E29B5F8BFF5",
+  "base": "a0bdb8a789a662b66ad95e80dfcfcc6f214300d7",
+  "original_task_head": "ab4e12c5a8cff1222f1645491064b3abaf5f3988",
+  "change": [
+    "test_reviewer_authored_head_holds_then_only_operator_replacement_dispatches registers Copilot, a family with no commit on the head, as the replacement reviewer; the refused automatic fallback and the dispatched event now name Copilot. The Antigravity2 refusal, commit SHA and audit assertions are unchanged.",
+    "test_reviewer_authored_head_non_author_and_missing_objects_dispatch uses authors Antigravity2 and Codex, so no author shares the Claude2 family. Both the present-head and missing-object cases are kept."
+  ],
+  "not_changed": "Family judgement, dispatch and permission behaviour, live configuration, the original task branch.",
+  "verification": [
+    "Isolated clone at ab4e12c5a8, before the fix, -k reviewer_authored_head: 2 failed (the two tests above), 6 passed.",
+    "Base 348b14a2d3, base plus fix, and the 348b14a2d3 + fix + ab4e12c5a8 merge: full .orchestrator/test_supervisor.py, 506 passed and 212 subtests passed in each, exit 0.",
+    "After merging dev a0bdb8a789: -k reviewer_authored_head, 8 passed and 5 subtests passed, exit 0, both on this branch and on its merge with ab4e12c5a8 (tree 43bc6f75c04cb87890573e3fe145bf351a111845). The full file was not rerun after that merge, which changed only dev_plan files and evidence."
+  ],
+  "resume": "After independent review and merge, return to DEV-FIX-D5307E29B5F8BFF5: owner Claude2 syncs dev into the original branch as usual, keeping that branch, and Antigravity2 re-reviews. External acceptance stays with the original task.",
+  "manifest_sync_required": false
+}
