@@ -110,8 +110,18 @@ class Cloud:
     """Record actual gcloud arguments. Simulate inserts that fail after creation."""
 
     def __init__(self):
-        self.vm = {"id": builder.VM_ID, "status": "RUNNING", "name": builder.VM,
-                   "selfLink": builder.resource_link(builder.DEV, "instances", builder.VM)}
+        self.vm = {
+            "id": builder.VM_ID, "status": "RUNNING", "name": builder.VM,
+            "selfLink": builder.resource_link(builder.DEV, "instances", builder.VM),
+            "metadata": {
+                "fingerprint": "dev-vm-fp",
+                "items": [{"key": "enable-oslogin", "value": "TRUE"}],
+            },
+        }
+        self.dev_project_metadata = {
+            "name": builder.DEV,
+            "commonInstanceMetadata": {"fingerprint": "dev-proj-fp", "kind": "compute#metadata"},
+        }
         self.project_metadata = {
             "name": builder.STAGING,
             "commonInstanceMetadata": {"fingerprint": "fp-initial", "kind": "compute#metadata"},
@@ -147,6 +157,9 @@ class Cloud:
         self._assert_no_metadata_mutation(args)
         self.calls.append((project, args))
         if project == builder.DEV:
+            if args[:3] == ("compute", "project-info", "describe"):
+                assert args == ("compute", "project-info", "describe", "--format=json")
+                return builder.canonical(self.dev_project_metadata)
             assert f"--zone={builder.ZONE}" in args
             if args[:3] == ("compute", "instances", "describe"):
                 assert args[3] == builder.VM
@@ -505,6 +518,20 @@ def test_rejects_non_seed_source_and_bool_retention(seed):
         builder.verify(dataset, NAME, schema, CREATED)
 
 
+def _dev_ssh_calls(fake):
+    return [
+        i for i, (project, args) in enumerate(fake.calls)
+        if project == builder.DEV and args[:2] == ("compute", "ssh")
+    ]
+
+
+def _dev_project_meta_calls(fake):
+    return [
+        i for i, (project, args) in enumerate(fake.calls)
+        if project == builder.DEV and args == ("compute", "project-info", "describe", "--format=json")
+    ]
+
+
 def _staging_meta_calls(fake):
     return [
         i for i, (project, args) in enumerate(fake.calls)
@@ -845,18 +872,234 @@ def test_dev_ssh_stays_readonly_with_expiring_key_and_no_metadata_writes(fake):
     assert exported_schema == SCHEMA
     assert seed["metadata"]["source_environment"] == builder.SOURCE
     dev_calls = [c for c in fake.calls if c[0] == builder.DEV]
-    assert len(dev_calls) == 5
-    ssh_calls = [c[1] for c in dev_calls if c[1][:2] == ("compute", "ssh")]
-    assert len(ssh_calls) == 3
-    for call_args in ssh_calls:
+    assert len(dev_calls) == 6
+    ssh_indices = [i for i, (_, call_args) in enumerate(dev_calls) if call_args[:2] == ("compute", "ssh")]
+    assert len(ssh_indices) == 3
+    describe_args = ("compute", "instances", "describe", builder.VM, f"--zone={builder.ZONE}", "--format=json")
+    for idx in ssh_indices:
+        assert idx > 0 and dev_calls[idx - 1][1] == describe_args
+        call_args = dev_calls[idx][1]
         assert "--tunnel-through-iap" in call_args
         assert "--ssh-key-expire-after=30m" in call_args
         assert builder.DEV_EXEC in call_args[-1]
         assert builder.VM_ID in call_args[-1]
+    assert not _dev_project_meta_calls(fake)
     assert not any(c[0] == builder.STAGING for c in fake.calls)
 
 
-def test_end_to_end_with_fake_gcloud_binary(tmp_path, monkeypatch):
+@pytest.mark.parametrize("vm_meta,proj_items,expect_proj_calls", [
+    (
+        {"fingerprint": "dev-vm-fp", "items": [{"key": "enable-oslogin", "value": "TRUE"}]},
+        [],
+        0,
+    ),
+    (
+        {"fingerprint": "dev-vm-fp", "items": [{"key": "enable-oslogin", "value": "true"}]},
+        [{"key": "enable-oslogin", "value": "FALSE"}],
+        0,
+    ),
+    (
+        {"fingerprint": "dev-vm-fp"},
+        [{"key": "enable-oslogin", "value": "TRUE"}],
+        2,
+    ),
+    (
+        {"fingerprint": "dev-vm-fp", "items": [{"key": "serial-port-enable", "value": "FALSE"}]},
+        [{"key": "enable-oslogin", "value": "true"}],
+        2,
+    ),
+])
+def test_dev_oslogin_vm_precedence_and_inheritance(fake, vm_meta, proj_items, expect_proj_calls):
+    fake.vm["metadata"] = vm_meta
+    if proj_items:
+        fake.dev_project_metadata["commonInstanceMetadata"]["items"] = proj_items
+    exported_schema, seed = builder.export_dev(builder.arguments(LIVE), CREATED)
+    assert exported_schema == SCHEMA
+    assert seed["metadata"]["source_environment"] == builder.SOURCE
+    dev_calls = [c for c in fake.calls if c[0] == builder.DEV]
+    ssh_indices = [i for i, (_, call_args) in enumerate(dev_calls) if call_args[:2] == ("compute", "ssh")]
+    assert len(ssh_indices) == 2
+    assert len(_dev_project_meta_calls(fake)) == expect_proj_calls
+    describe_args = ("compute", "instances", "describe", builder.VM, f"--zone={builder.ZONE}", "--format=json")
+    proj_args = ("compute", "project-info", "describe", "--format=json")
+    for idx in ssh_indices:
+        if expect_proj_calls:
+            assert idx >= 2
+            assert dev_calls[idx - 2][1] == describe_args
+            assert dev_calls[idx - 1][1] == proj_args
+        else:
+            assert idx >= 1
+            assert dev_calls[idx - 1][1] == describe_args
+
+
+@pytest.mark.parametrize("case", [
+    "vm_false_overrides_project_true",
+    "vm_lowercase_false",
+    "vm_non_bool_one",
+    "vm_empty_value",
+    "vm_wrong_key_case",
+    "vm_missing_metadata",
+    "vm_duplicate_oslogin",
+    "both_missing",
+    "project_false",
+    "project_missing_common",
+    "project_wrong_name",
+    "project_describe_error",
+])
+def test_dev_oslogin_blocks_before_first_ssh(fake, monkeypatch, case):
+    proj_true = [{"key": "enable-oslogin", "value": "TRUE"}]
+    if case == "vm_false_overrides_project_true":
+        fake.vm["metadata"]["items"] = [{"key": "enable-oslogin", "value": "FALSE"}]
+        fake.dev_project_metadata["commonInstanceMetadata"]["items"] = proj_true
+    elif case == "vm_lowercase_false":
+        fake.vm["metadata"]["items"] = [{"key": "enable-oslogin", "value": "false"}]
+        fake.dev_project_metadata["commonInstanceMetadata"]["items"] = proj_true
+    elif case == "vm_non_bool_one":
+        fake.vm["metadata"]["items"] = [{"key": "enable-oslogin", "value": "1"}]
+        fake.dev_project_metadata["commonInstanceMetadata"]["items"] = proj_true
+    elif case == "vm_empty_value":
+        fake.vm["metadata"]["items"] = [{"key": "enable-oslogin", "value": ""}]
+        fake.dev_project_metadata["commonInstanceMetadata"]["items"] = proj_true
+    elif case == "vm_wrong_key_case":
+        fake.vm["metadata"]["items"] = [{"key": "ENABLE-OSLOGIN", "value": "TRUE"}]
+    elif case == "vm_missing_metadata":
+        fake.vm.pop("metadata", None)
+        fake.dev_project_metadata["commonInstanceMetadata"]["items"] = proj_true
+    elif case == "vm_duplicate_oslogin":
+        fake.vm["metadata"]["items"] = [
+            {"key": "enable-oslogin", "value": "FALSE"},
+            {"key": "enable-oslogin", "value": "TRUE"},
+        ]
+    elif case == "both_missing":
+        fake.vm["metadata"]["items"] = []
+    elif case == "project_false":
+        fake.vm["metadata"]["items"] = []
+        fake.dev_project_metadata["commonInstanceMetadata"]["items"] = [
+            {"key": "enable-oslogin", "value": "FALSE"}
+        ]
+    elif case == "project_missing_common":
+        fake.vm["metadata"]["items"] = []
+        fake.dev_project_metadata.pop("commonInstanceMetadata", None)
+    elif case == "project_wrong_name":
+        fake.vm["metadata"]["items"] = []
+        fake.dev_project_metadata["name"] = builder.STAGING
+        fake.dev_project_metadata["commonInstanceMetadata"]["items"] = proj_true
+    elif case == "project_describe_error":
+        fake.vm["metadata"]["items"] = []
+
+        def transport(project, *args, data=b"", **kwargs):
+            if project == builder.DEV and args[:3] == ("compute", "project-info", "describe"):
+                raise subprocess.CalledProcessError(1, ["gcloud"])
+            return fake(project, *args, data=data, **kwargs)
+
+        monkeypatch.setattr(builder, "cloud", transport)
+
+    assert builder.main(LIVE) == 1
+    assert not _dev_ssh_calls(fake)
+    assert not _staging_ssh_calls(fake)
+    assert not any(fake.inventory.values())
+    assert len(_staging_meta_calls(fake)) >= 2
+    if case in (
+        "vm_false_overrides_project_true",
+        "vm_lowercase_false",
+        "vm_non_bool_one",
+        "vm_empty_value",
+        "vm_missing_metadata",
+        "vm_duplicate_oslogin",
+    ):
+        assert not _dev_project_meta_calls(fake)
+
+
+@pytest.mark.parametrize("case", [
+    "vm_flipped_false",
+    "vm_removed_project_missing",
+    "inherited_project_flipped_false",
+    "inherited_project_removed",
+    "inherited_vm_override_false",
+    "inherited_project_error",
+    "vm_status_changed",
+])
+def test_dev_oslogin_change_before_second_ssh_blocks_second_ssh(fake, monkeypatch, case):
+    vm_calls = 0
+    proj_calls = 0
+    proj_true = {"name": builder.DEV, "commonInstanceMetadata": {
+        "fingerprint": "dev-proj-fp", "items": [{"key": "enable-oslogin", "value": "TRUE"}]}}
+    proj_false = {"name": builder.DEV, "commonInstanceMetadata": {
+        "fingerprint": "dev-proj-fp-2", "items": [{"key": "enable-oslogin", "value": "FALSE"}]}}
+    proj_empty = {"name": builder.DEV, "commonInstanceMetadata": {
+        "fingerprint": "dev-proj-fp-2"}}
+
+    def transport(project, *args, data=b"", **kwargs):
+        nonlocal vm_calls, proj_calls
+        if project == builder.DEV and args[:3] == ("compute", "instances", "describe"):
+            vm_calls += 1
+            vm = json.loads(fake(project, *args, data=data, **kwargs))
+            if case == "vm_flipped_false":
+                val = "TRUE" if vm_calls == 1 else "FALSE"
+                vm["metadata"] = {"fingerprint": "dev-vm-fp", "items": [{"key": "enable-oslogin", "value": val}]}
+            elif case == "vm_removed_project_missing":
+                items = [{"key": "enable-oslogin", "value": "TRUE"}] if vm_calls == 1 else []
+                vm["metadata"] = {"fingerprint": "dev-vm-fp", "items": items}
+            elif case in ("inherited_project_flipped_false", "inherited_project_removed", "inherited_project_error"):
+                vm["metadata"] = {"fingerprint": "dev-vm-fp", "items": []}
+            elif case == "inherited_vm_override_false":
+                items = [] if vm_calls == 1 else [{"key": "enable-oslogin", "value": "FALSE"}]
+                vm["metadata"] = {"fingerprint": "dev-vm-fp", "items": items}
+            elif case == "vm_status_changed":
+                vm["status"] = "RUNNING" if vm_calls == 1 else "STOPPING"
+            return builder.canonical(vm)
+        if project == builder.DEV and args[:3] == ("compute", "project-info", "describe"):
+            proj_calls += 1
+            fake.calls.append((project, args))
+            if case == "vm_flipped_false":
+                return builder.canonical(proj_true)
+            if case == "vm_removed_project_missing":
+                return builder.canonical(proj_empty)
+            if case == "inherited_project_flipped_false":
+                return builder.canonical(proj_true if proj_calls == 1 else proj_false)
+            if case == "inherited_project_removed":
+                return builder.canonical(proj_true if proj_calls == 1 else proj_empty)
+            if case == "inherited_vm_override_false":
+                return builder.canonical(proj_true)
+            if case == "inherited_project_error":
+                if proj_calls == 1:
+                    return builder.canonical(proj_true)
+                raise subprocess.CalledProcessError(1, ["gcloud"])
+        return fake(project, *args, data=data, **kwargs)
+
+    monkeypatch.setattr(builder, "cloud", transport)
+    assert builder.main(LIVE) == 1
+    dev_ssh_indices = _dev_ssh_calls(fake)
+    assert len(dev_ssh_indices) == 1
+    assert "pg_dump" in fake.calls[dev_ssh_indices[0]][1][-1]
+    assert not _staging_ssh_calls(fake)
+    assert not any(fake.inventory.values())
+    assert len(_staging_meta_calls(fake)) >= 2
+
+
+def _dev_vm_doc(*, items=None, include_metadata=True, status="RUNNING"):
+    doc = {
+        "id": builder.VM_ID,
+        "status": status,
+        "name": builder.VM,
+        "selfLink": builder.resource_link(builder.DEV, "instances", builder.VM),
+    }
+    if include_metadata:
+        meta = {"fingerprint": "dev-vm-fp-e2e"}
+        if items is not None:
+            meta["items"] = items
+        doc["metadata"] = meta
+    return doc
+
+
+def _dev_project_doc(*, items=None):
+    common = {"fingerprint": "dev-proj-fp-e2e", "kind": "compute#metadata"}
+    if items is not None:
+        common["items"] = items
+    return {"name": builder.DEV, "commonInstanceMetadata": common}
+
+
+def _setup_fake_gcloud(tmp_path, monkeypatch, *, dev_vm_seq, dev_project_seq):
     state_file = tmp_path / "state.json"
     log_file = tmp_path / "invocations.jsonl"
     state_file.write_text(json.dumps({
@@ -865,6 +1108,10 @@ def test_end_to_end_with_fake_gcloud_binary(tmp_path, monkeypatch):
         "disk_name": None,
         "disk_id": None,
         "disk_link": None,
+        "dev_vm_idx": 0,
+        "dev_project_idx": 0,
+        "dev_vm_seq": dev_vm_seq,
+        "dev_project_seq": dev_project_seq,
     }))
     fake_gcloud = tmp_path / "gcloud"
     fake_gcloud.write_text(f"""#!{sys.executable}
@@ -902,14 +1149,27 @@ def resource_link(proj, kind, name):
     loc = "global" if kind == "snapshots" else f"zones/{{ZONE}}"
     return f"https://www.googleapis.com/compute/v1/projects/{{proj}}/{{loc}}/{{kind}}/{{name}}"
 
+def next_entry(seq_key, idx_key):
+    seq = state[seq_key]
+    idx = state[idx_key]
+    entry = seq[min(idx, len(seq) - 1)]
+    state[idx_key] = idx + 1
+    state_path.write_text(json.dumps(state))
+    return entry
+
 state = json.loads(state_path.read_text())
 
 if project == DEV:
     if args[:3] == ["compute", "instances", "describe"]:
-        sys.stdout.buffer.write(canonical({{
-            "id": VM_ID, "status": "RUNNING", "name": VM,
-            "selfLink": resource_link(DEV, "instances", VM),
-        }}))
+        entry = next_entry("dev_vm_seq", "dev_vm_idx")
+        if "error" in entry:
+            sys.exit(entry["error"])
+        sys.stdout.buffer.write(canonical(entry))
+    elif args[:3] == ["compute", "project-info", "describe"]:
+        entry = next_entry("dev_project_seq", "dev_project_idx")
+        if "error" in entry:
+            sys.exit(entry["error"])
+        sys.stdout.buffer.write(canonical(entry))
     elif args[:2] == ["compute", "ssh"]:
         cmd = args[-1]
         if "pg_dump" in cmd:
@@ -978,9 +1238,22 @@ else:
     raise AssertionError(f"unexpected project: {{project}}")
 """)
     fake_gcloud.chmod(0o755)
-
     monkeypatch.setattr(builder.subprocess, "run", run)
     monkeypatch.setenv("PATH", str(tmp_path))
+    return state_file, log_file
+
+
+@pytest.mark.parametrize("dev_oslogin_mode", ["vm_explicit", "project_inherited"])
+def test_end_to_end_with_fake_gcloud_binary(tmp_path, monkeypatch, dev_oslogin_mode):
+    if dev_oslogin_mode == "vm_explicit":
+        dev_vm_seq = [_dev_vm_doc(items=[{"key": "enable-oslogin", "value": "TRUE"}])]
+        dev_project_seq = [_dev_project_doc()]
+    else:
+        dev_vm_seq = [_dev_vm_doc(items=[])]
+        dev_project_seq = [_dev_project_doc(items=[{"key": "enable-oslogin", "value": "TRUE"}])]
+    state_file, log_file = _setup_fake_gcloud(
+        tmp_path, monkeypatch, dev_vm_seq=dev_vm_seq, dev_project_seq=dev_project_seq,
+    )
 
     assert builder.main(LIVE) == 0
 
@@ -1014,8 +1287,31 @@ else:
     assert dev_calls
     for argv in dev_calls:
         assert argv[2:5] == ["compute", "instances", "describe"] or (
+            argv[2:5] == ["compute", "project-info", "describe"]
+        ) or (
             argv[2:4] == ["compute", "ssh"] and builder.DEV_EXEC in argv[-1]
         )
+    dev_describe_indices = [
+        i for i, argv in enumerate(dev_calls) if argv[2:5] == ["compute", "instances", "describe"]
+    ]
+    dev_proj_indices = [
+        i for i, argv in enumerate(dev_calls) if argv[2:5] == ["compute", "project-info", "describe"]
+    ]
+    dev_ssh_indices = [
+        i for i, argv in enumerate(dev_calls) if argv[2:4] == ["compute", "ssh"]
+    ]
+    assert len(dev_describe_indices) == 2
+    assert len(dev_ssh_indices) == 2
+    if dev_oslogin_mode == "vm_explicit":
+        assert dev_proj_indices == []
+        for idx in dev_ssh_indices:
+            assert idx > 0 and dev_calls[idx - 1][2:5] == ["compute", "instances", "describe"]
+    else:
+        assert len(dev_proj_indices) == 2
+        for idx in dev_ssh_indices:
+            assert idx >= 2
+            assert dev_calls[idx - 2][2:5] == ["compute", "instances", "describe"]
+            assert dev_calls[idx - 1][2:5] == ["compute", "project-info", "describe"]
 
     meta_calls = [
         i for i, argv in enumerate(invocations)
@@ -1041,3 +1337,98 @@ else:
     assert not final_state["inventory"]["disks"]
     assert not final_state["inventory"]["instances"]
     assert list(final_state["inventory"]["snapshots"]) == [NAME]
+
+
+@pytest.mark.parametrize("case,dev_vm_seq,dev_project_seq,expected_dev_ssh,expected_dev_proj", [
+    (
+        "vm_false_override",
+        [_dev_vm_doc(items=[{"key": "enable-oslogin", "value": "FALSE"}])],
+        [_dev_project_doc(items=[{"key": "enable-oslogin", "value": "TRUE"}])],
+        0,
+        0,
+    ),
+    (
+        "missing_both",
+        [_dev_vm_doc(items=[])],
+        [_dev_project_doc()],
+        0,
+        1,
+    ),
+    (
+        "missing_vm_metadata",
+        [_dev_vm_doc(include_metadata=False)],
+        [_dev_project_doc(items=[{"key": "enable-oslogin", "value": "TRUE"}])],
+        0,
+        0,
+    ),
+    (
+        "project_describe_fails",
+        [_dev_vm_doc(items=[])],
+        [{"error": 1}],
+        0,
+        1,
+    ),
+    (
+        "second_ssh_vm_flipped_false",
+        [
+            _dev_vm_doc(items=[{"key": "enable-oslogin", "value": "TRUE"}]),
+            _dev_vm_doc(items=[{"key": "enable-oslogin", "value": "FALSE"}]),
+        ],
+        [_dev_project_doc(items=[{"key": "enable-oslogin", "value": "TRUE"}])],
+        1,
+        0,
+    ),
+    (
+        "second_ssh_project_flipped_false",
+        [_dev_vm_doc(items=[])],
+        [
+            _dev_project_doc(items=[{"key": "enable-oslogin", "value": "TRUE"}]),
+            _dev_project_doc(items=[{"key": "enable-oslogin", "value": "FALSE"}]),
+        ],
+        1,
+        2,
+    ),
+    (
+        "second_ssh_inherited_vm_override_false",
+        [
+            _dev_vm_doc(items=[]),
+            _dev_vm_doc(items=[{"key": "enable-oslogin", "value": "FALSE"}]),
+        ],
+        [_dev_project_doc(items=[{"key": "enable-oslogin", "value": "TRUE"}])],
+        1,
+        1,
+    ),
+])
+def test_fake_gcloud_binary_blocks_dev_ssh_when_oslogin_not_proven(
+    tmp_path, monkeypatch, case, dev_vm_seq, dev_project_seq, expected_dev_ssh, expected_dev_proj,
+):
+    _, log_file = _setup_fake_gcloud(
+        tmp_path, monkeypatch, dev_vm_seq=dev_vm_seq, dev_project_seq=dev_project_seq,
+    )
+    assert builder.main(LIVE) == 1
+    invocations = [json.loads(line)["argv"] for line in log_file.read_text().splitlines()]
+    forbidden = {"add-metadata", "remove-metadata", "set-metadata"}
+    assert not any(arg in forbidden for argv in invocations for arg in argv)
+
+    dev_ssh_calls = [
+        argv for argv in invocations
+        if argv[0] == f"--project={builder.DEV}" and argv[2:4] == ["compute", "ssh"]
+    ]
+    assert len(dev_ssh_calls) == expected_dev_ssh
+    if expected_dev_ssh == 1:
+        assert "pg_dump" in dev_ssh_calls[0][-1]
+
+    dev_proj_calls = [
+        argv for argv in invocations
+        if argv[0] == f"--project={builder.DEV}" and argv[2:5] == ["compute", "project-info", "describe"]
+    ]
+    assert len(dev_proj_calls) == expected_dev_proj
+
+    staging_writes_or_ssh = [
+        argv for argv in invocations
+        if argv[0] == f"--project={builder.STAGING}" and (
+            argv[2:4] == ["compute", "ssh"]
+            or (len(argv) >= 5 and argv[4] == "create")
+        )
+    ]
+    assert not staging_writes_or_ssh

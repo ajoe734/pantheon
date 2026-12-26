@@ -226,20 +226,51 @@ def normalized_schema(raw):
     return schema
 
 
+def dev_project_metadata():
+    info = json.loads(cloud(DEV, "compute", "project-info", "describe", "--format=json"))
+    require(isinstance(info, dict) and info.get("name") == DEV,
+            "unexpected Dev project info")
+    meta = info.get("commonInstanceMetadata")
+    require(isinstance(meta, dict), "missing Dev project metadata")
+    return metadata_map(meta, "invalid Dev project metadata")
+
+
+def verify_dev_ssh_target():
+    vm = json.loads(cloud(DEV, "compute", "instances", "describe", VM, f"--zone={ZONE}", "--format=json"))
+    require(isinstance(vm, dict)
+            and vm.get("selfLink") == resource_link(DEV, "instances", VM)
+            and vm.get("id") == VM_ID
+            and vm.get("name") == VM
+            and vm.get("status") == "RUNNING",
+            "unexpected Dev instance")
+    meta = vm.get("metadata")
+    require(isinstance(meta, dict), "missing Dev VM metadata")
+    vm_items = metadata_map(meta, "invalid Dev VM metadata")
+    if "enable-oslogin" in vm_items:
+        require(vm_items["enable-oslogin"].lower() == "true",
+                "Dev VM OS Login is disabled")
+        return
+    project_items = dev_project_metadata()
+    require(project_items.get("enable-oslogin", "").lower() == "true",
+            "Dev effective OS Login is not enabled")
+
+
+def dev_ssh(command, data=b""):
+    verify_dev_ssh_target()
+    return ssh(DEV, VM, VM_ID, command, data)
+
+
 def dev_schema():
     """Read the same schema-only material for prior review and for the build."""
     check_environment()
-    vm = json.loads(cloud(DEV, "compute", "instances", "describe", VM, f"--zone={ZONE}", "--format=json"))
-    require(vm["selfLink"] == resource_link(DEV, "instances", VM) and vm["id"] == VM_ID
-            and vm["name"] == VM and vm["status"] == "RUNNING", "unexpected Dev instance")
-    return normalized_schema(ssh(DEV, VM, VM_ID, DEV_EXEC + DUMP))
+    return normalized_schema(dev_ssh(DEV_EXEC + DUMP))
 
 
 def export_dev(args, created):
     schema = dev_schema()
     require(digest(schema) == args.schema_sha256, "unreviewed Dev schema")
     sql = "BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY; SET LOCAL TIME ZONE 'UTC';\n"
-    raw = ssh(DEV, VM, VM_ID, DEV_EXEC + PSQL, (sql + CATALOG_SQL + SAMPLE_SQL + "COMMIT;").encode())
+    raw = dev_ssh(DEV_EXEC + PSQL, (sql + CATALOG_SQL + SAMPLE_SQL + "COMMIT;").encode())
     catalog, rows = map(json.loads, raw.splitlines())
     require(isinstance(rows, list) and 0 < len(rows) <= 20 and len(canonical(rows)) <= 32768,
             "missing or oversized Dev sample")
