@@ -29,7 +29,8 @@ VM_ID = "7359126697477292303"
 STAGING = "pantheon-stg-20260902"
 ZONE = "asia-east1-b"
 SOURCE = "dev_sanitized_seed"
-PG_IMAGE = "postgres:16-alpine@sha256:6b202572e5a92a4938fa080be515ad270515fc2d4a5850fa4ca10b0bd3efad89"
+# Physical PGDATA must use the same libc and collation as the staging restore.
+PG_IMAGE = "postgres:16@sha256:cf78e76683b9ca8c5733cbbdce6c9262b45b6767934dd0a95e671f9a0fc20685"
 EVENTS = "public.telemetry_events"
 METADATA = "sanitized/snapshot-metadata.json"
 PREFIX = "pantheon-stg-sanitized-seed-"
@@ -113,6 +114,8 @@ def arguments(argv):
     parser.add_argument("--output", type=Path, help="new directory for offline fixtures only")
     parser.add_argument("--schema-sha256", help="reviewed normalized Dev schema-only dump digest")
     parser.add_argument("--password-secret", help="staging Postgres Secret Manager name")
+    parser.add_argument("--postgres-image", choices=[PG_IMAGE],
+                        help="assert the live staging image pin without overriding STAGING_POSTGRES_IMAGE")
     parser.add_argument("--source-environment", choices=[SOURCE], default=SOURCE)
     parser.add_argument("--source-project", choices=[DEV], default=DEV)
     parser.add_argument("--source-host", choices=[VM], default=VM)
@@ -120,7 +123,8 @@ def arguments(argv):
     parser.add_argument("--zone", choices=[ZONE], default=ZONE)
     args = parser.parse_args(argv)
     if args.dry_run:
-        require(args.output and args.schema_sha256 is None and args.password_secret is None,
+        require(args.output and args.schema_sha256 is None and args.password_secret is None
+                and args.postgres_image is None,
                 "dry-run requires only --output")
     else:
         require(args.output is None and sanitizer.SHA256_PREFIXED_RE.fullmatch(args.schema_sha256 or ""),
