@@ -2026,12 +2026,18 @@ class CollectorBundleAdapter:
         # A volume-components run never updates status.json, which keeps naming the newest price run.
         host_run = boundary
         if boundary is not None and str(boundary.run_id).startswith(VOLUME_COMPONENT_RUN_PREFIX):
-            price_key, price_entry = max(
+            _, price_entry = max(
                 (pair for pair in source_entries
                  if not str(pair[1].get("run_id") or "").startswith(VOLUME_COMPONENT_RUN_PREFIX)),
                 key=lambda pair: pair[0], default=(None, None))
-            if price_entry is not None and price_key not in rejected_keys:
-                host_run = self._verified_metadata(transport, price_entry)
+            if price_entry is not None:
+                # It may have been rejected in an earlier pull, so its rows are judged again here.
+                price_run = self._verified_metadata(transport, price_entry)
+                try:
+                    self._validate_priority_bundle_rows(price_run)
+                    host_run = price_run
+                except MarketTimeEvidenceError:
+                    pass  # a rejected price run cannot vouch for status.json
         observed = observed_from_collector_status(
             self.read_status(), source_id=self.source_id, cursor=next_cursor,
             cadence_seconds=self._health_cadence_seconds(), verified_bundle=boundary,

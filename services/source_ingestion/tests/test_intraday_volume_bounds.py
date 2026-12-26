@@ -238,7 +238,7 @@ HOST_PRICE = {"status": "complete", "last_run_at": PRICE_AT, "last_run_id": PRIC
 MISMATCH = {"collector_complete_time_mismatch", "collector_complete_run_mismatch"}
 
 
-def _publish_price(host: Path) -> None:
+def _publish_price(host: Path, fetched_at: str = PRICE_AT) -> None:
     bundle, config, reports = _collector_modules()
     source = reports.SOURCE
     policy = config.load_collector_config(config.DEFAULT_POLICY_PATH, env={}).get_source(source)
@@ -248,7 +248,7 @@ def _publish_price(host: Path) -> None:
     transport.register(spider.build_date_url(reports.DAY),
                        json.dumps({"stat": "OK", "date": "20261222", "tables": [table]}))
     writer = bundle.BundleWriter(host, policies={source: policy})
-    writer.write_bundle(policy=policy, run_id=PRICE_RUN, items=spider.collect(dates=(reports.DAY,), fetched_at=PRICE_AT),
+    writer.write_bundle(policy=policy, run_id=PRICE_RUN, items=spider.collect(dates=(reports.DAY,), fetched_at=fetched_at),
                         started_at=PRICE_AT, finished_at=PRICE_AT)
     _host_status(host)
 
@@ -313,6 +313,31 @@ def test_real_price_status_problems_still_degrade_under_a_components_bundle(tmp_
     for pulled in (result, idle):
         assert pulled.observed["health_state"] == "degraded" and reason in pulled.observed["reasons"]
     assert not idle.no_new_data
+
+
+# A rejected newest session raises on the newest-close path (1800), so only cursor order reaches health.
+@pytest.mark.parametrize("fetched_at, accepted, cadence", [
+    (PRICE_AT, True, 0), (PRICE_AT, True, 1800), ("2026-12-22T05:29:59Z", False, 0)])
+def test_price_bundle_from_an_earlier_pull_keeps_its_verdict(tmp_path, monkeypatch, fetched_at, accepted, cadence):
+    monkeypatch.setenv(ENV, "2330.TWSE")
+    host, root = tmp_path / "host", tmp_path / "root"
+    adapter = replace(_adapter(host, root), cadence_seconds=cadence)
+    _publish_price(host, fetched_at)
+    first = _deliver(adapter, root, run="price-1")
+    assert first.next_cursor.endswith(PRICE_RUN)
+    assert bool(first.observed.get("rejected_bundles")) is not accepted
+    _publish_components_after_price(host)
+
+    # A new adapter, as after a restart: only the persisted cursor and files carry over.
+    adapter = replace(_adapter(host, root), cadence_seconds=cadence)
+    result = _deliver(adapter, root, cursor=first.next_cursor, run="components-1")
+    idle = _deliver(adapter, root, cursor=result.next_cursor, run="components-2")
+
+    for pulled in (result, idle):
+        assert "rejected_bundles" not in pulled.observed  # the price bundle is not pulled again
+        assert pulled.observed["health_state"] == ("healthy" if accepted else "degraded")
+        assert MISMATCH <= set(pulled.observed["reasons"]) or accepted
+    assert idle.no_new_data is accepted
 
 
 def test_cursor_short_of_the_components_bundle_still_degrades(tmp_path, monkeypatch):
