@@ -456,3 +456,14 @@ removes the directory at process exit. An explicitly set `BFF_DATA_DIR` is kept 
 removed. `acceptance/test_acceptance_bff_data_dir.py` proves both cases and runs two
 concurrent real imports with the conftest (both pass) and two on one shared directory while
 its SQLite file is held locked past the 10 s busy timeout (both fail with `database is locked`).
+
+## source-retention-dry-run state probe (`acceptance/probes/source-retention-dry-run`)
+
+Task: SOURCE-RETENTION-PINS-WIRED-20261224. State probe, GET only, never calls `/retention/run`; runs in the
+source-ingest-scheduler container. Reads `GET /api/source-ingest/retention` and `GET /health`. Passes only when the
+latest report and the current setting are `dry_run`, the warrant step is `ok`, each of `daily_bars`, `lineage`,
+`snapshot_current` and `keyed` has planned `would_delete` numbers and no `blocked`/`refused`/`note`, the snapshot mode
+is `dual`, `snapshot_current.mismatch_count` is 0 and there is no `shadow_error`. Exit 77 when the URL is unset or no
+report is dated after 2026-12-24; any read error or missing field exits 1. The mismatch count is in memory and restarts
+at 0 with the service, so a 0 covers only the time since that restart. Output ends with the report date and the counts
+per store. Tests: `acceptance/test_retention_dry_run.py`.

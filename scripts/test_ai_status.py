@@ -13600,7 +13600,7 @@ class DeliveryMetadataValidationTests(unittest.TestCase):
             mock.patch.dict(os.environ, {"PANTHEON_LOCAL_HUMAN_OPS": "1", "ORCH_RUN_ID": ""}),
             mock.patch.object(ai_status, "append_log") as audit,
         ):
-            with self.assertRaisesRegex(SystemExit, f"reviewer_authored_head: Claude2 authored {sha}"):
+            with self.assertRaisesRegex(SystemExit, f"reviewer_authored_head: Claude2 is in the claude model family, which authored {sha}"):
                 ai_status.command_assign(state, [task_id, "Codex", "Claude2"])
             self.assertEqual(state, before)
             audit.assert_not_called()
@@ -13619,6 +13619,97 @@ class DeliveryMetadataValidationTests(unittest.TestCase):
             task["delivery_binding"]["head_sha"] = "f" * 40
             ai_status.command_assign(state, [task_id, "Codex", "Claude2"])
             self.assertEqual(task["waiting_for"], "Human/Ops")
+
+    def test_same_family_author_is_refused_at_handoff_and_reassignment(self):
+        task_id = "REG-002"
+
+        def message(part: str, agent: str | None) -> str:
+            trailer = f"LLM-Agent: {agent}\n" if agent else ""
+            return f"{task_id}: {part}\n\n{trailer}Task-ID: {task_id}\nReviewer: Claude2"
+
+        repo, base, head = self._owner_trailer_repo(
+            str(self._test_root), [message("deliver", "Claude")]
+        )
+        binding = {
+            "kind": "pull_request", "pr": 1, "base": "dev", "base_sha": base,
+            "head_sha": head, "head_branch": f"task/{task_id}", "required_merge_method": "MERGE",
+            "evidence_manifest": {"path": "docs/evidence.json", "blob_sha": "a" * 40},
+        }
+        task = {
+            "id": task_id, "generation": 1, "owner": "Claude", "reviewer": "Claude2",
+            "status": "in_progress",
+        }
+        state = {"tasks": [task], "agents": [], "blockers": [], "handoffs": []}
+        ai_status.ORCHESTRATOR_STATE_FILE.parent.mkdir(parents=True, exist_ok=True)
+        ai_status.ORCHESTRATOR_STATE_FILE.write_text(json.dumps({
+            "version": 2, "workers": {}, "queue": {"events": {}},
+        }))
+        config = ai_status.load_config()
+        config["coordination"] = {"repositories": {"pantheon": {"local_path": str(repo)}}}
+        refusal = rf"reviewer_authored_head: Claude2 .*{head}.*another model family"
+
+        def handoff(delivery: dict, reviewer: str) -> None:
+            with (
+                mock.patch.object(ai_status, "current_actor", return_value="Claude"),
+                mock.patch.object(
+                    ai_status, "consume_external_mutation_preflight",
+                    return_value={"delivery_binding": delivery},
+                ),
+                mock.patch.object(ai_status.Path, "cwd", return_value=repo),
+            ):
+                ai_status.command_handoff(state, [task_id, reviewer, "Review"])
+
+        def assign(reviewer: str) -> None:
+            with mock.patch.object(ai_status, "current_actor", return_value="Human/Ops"):
+                ai_status.command_assign(state, [task_id, "Claude", reviewer])
+
+        def reopen() -> None:
+            with (
+                mock.patch.object(ai_status, "current_actor", return_value="Human/Ops"),
+                mock.patch.object(ai_status, "consume_external_mutation_preflight", return_value={}),
+            ):
+                ai_status.command_reopen(state, [task_id, "Rework"])
+
+        with (
+            mock.patch.object(ai_status, "load_config", return_value=config),
+            mock.patch.object(ai_status, "append_log"),
+        ):
+            before = deepcopy(state)
+            with self.assertRaisesRegex(SystemExit, f"Cannot hand off {task_id}: {refusal}"):
+                handoff(binding, "Claude2")
+            self.assertEqual(state, before)
+
+            # Another family reviews the same head; switching back is refused.
+            assign("Codex")
+            handoff(binding, "Codex")
+            self.assertEqual(state["tasks"][0]["status"], "review")
+            before = deepcopy(state)
+            with self.assertRaisesRegex(SystemExit, f"Cannot reassign task {task_id}: {refusal}"):
+                assign("Claude2")
+            self.assertEqual(state, before)
+            assign("Antigravity")
+            self.assertEqual(state["tasks"][0]["reviewer"], "Antigravity")
+
+            # A later round keeps the earlier authorship in the frozen range.
+            reopen()
+            next_head = subprocess.run(
+                ["git", "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q",
+                 "--allow-empty", "-m", message("evidence", None)],
+                cwd=repo, check=True,
+            ) and ai_status.run_git_command(["rev-parse", "HEAD"], cwd=repo)
+            later = {**binding, "head_sha": next_head}
+            assign("Claude2")
+            with self.assertRaisesRegex(SystemExit, "reviewer_authored_head: Claude2"):
+                handoff(later, "Claude2")
+            assign("Antigravity2")
+            handoff(later, "Antigravity2")
+            self.assertEqual(state["tasks"][0]["status"], "review")
+
+            # Commits without an LLM-Agent trailer (human work) stay eligible.
+            reopen()
+            assign("Claude2")
+            handoff({**binding, "base_sha": head, "head_sha": next_head}, "Claude2")
+            self.assertEqual(state["tasks"][0]["status"], "review")
 
     def test_handoff_rejects_owner_trailer_replay_taifex_shape(self) -> None:
         # Real shape: PR 7554, author Claude2, `LLM-Agent: Claude`, owner never changed
