@@ -3,8 +3,8 @@
   "owner": "Antigravity",
   "reviewer": "Codex",
   "register_class": "RC1",
-  "tested_source_commit": "a67cb3d37a33e902f7bcaf68a5c8906ce2ccc70b",
-  "base_commit": "fa8b631b7d23b920c9625b9120f10a1486fe9096",
+  "tested_source_commit": "8e9b888ed30a9b17cdc28c2a475393deed5d79b1",
+  "base_commit": "1edac0310b6526342c6c15a70cd34e28200b24e5",
   "scope": "Offline source, test, and runbook updates only. Zero real gcloud invocations, zero cloud mutations, zero secret reads, and zero GitHub Environment changes.",
   "acceptance_mapping": [
     {
@@ -24,38 +24,38 @@
     },
     {
       "criterion": "4. Dev read-only SSH behavior unchanged with zero Dev metadata writes.",
-      "implementation": "scripts/deploy/staging_build_sanitized_seed.py (ssh() adds only --ssh-key-expire-after=30m; dev_schema() and export_dev() keep DEV_EXEC, READ ONLY transaction, and GCE metadata guard)",
-      "tests": "test_dev_ssh_stays_readonly_with_expiring_key_and_no_metadata_writes, test_end_to_end_with_fake_gcloud_binary"
+      "implementation": "scripts/deploy/staging_build_sanitized_seed.py (dev_project_metadata, verify_dev_ssh_target, dev_ssh guard both dev_schema() pg_dump and export_dev() psql calls: verify VM identity/RUNNING status and effective enable-oslogin with VM precedence and Dev project commonInstanceMetadata fallback, fail-closed before ssh(); ssh() keeps --ssh-key-expire-after=30m, DEV_EXEC, READ ONLY transaction, and GCE metadata guard)",
+      "tests": "test_dev_ssh_stays_readonly_with_expiring_key_and_no_metadata_writes, test_dev_oslogin_vm_precedence_and_inheritance, test_dev_oslogin_blocks_before_first_ssh, test_dev_oslogin_change_before_second_ssh_blocks_second_ssh, test_end_to_end_with_fake_gcloud_binary[vm_explicit|project_inherited], test_fake_gcloud_binary_blocks_dev_ssh_when_oslogin_not_proven"
     },
     {
       "criterion": "5. Fake gcloud tests prove all behaviors while preserving existing cleanup and identity checks.",
-      "implementation": "tests/deployment/test_staging_sanitized_seed_builder.py (Cloud mock plus test_end_to_end_with_fake_gcloud_binary executing a temporary fake gcloud binary with PATH restricted to tmp_path)",
-      "tests": "All 109 passed unit/fake-gcloud tests including compensation, collision, replacement protection, and identity checks"
+      "implementation": "tests/deployment/test_staging_sanitized_seed_builder.py (Cloud mock plus _setup_fake_gcloud real-subprocess fake gcloud binary with PATH restricted to tmp_path and sequential Dev VM/project responses)",
+      "tests": "140 passed builder unit/fake-gcloud tests covering VM FALSE override, missing metadata/values, project inheritance, malformed/error responses, pre-second-SSH state changes (asserting blocked SSH is never issued), compensation, collision, replacement protection, and identity checks"
     },
     {
       "criterion": "6. Runbook documents required operator permissions, OS Login key expiry, and residual-key handling.",
-      "implementation": "docs/deployment/ephemeral-staging-runbook.md (Refresh the sanitized seed before a rehearsal)"
+      "implementation": "docs/deployment/ephemeral-staging-runbook.md (Refresh the sanitized seed before a rehearsal: Dev effective OS Login pre-SSH check, Dev read-only compute.projects.get permission, isolate SSH key to avoid shortening shared key TTL, match isolated key fingerprint before removal)"
     },
     {
       "criterion": "7. Entire task completed offline without operating cloud resources.",
-      "implementation": "No real gcloud commands run against GCP; test_end_to_end_with_fake_gcloud_binary restricts PATH to tmp_path."
+      "implementation": "No real gcloud commands run against GCP; fake gcloud binary tests restrict PATH to tmp_path."
     }
   ],
   "local_validation": [
     {
       "command": ".venv-pantheon/bin/python3 -m pytest -q tests/deployment/test_staging_sanitized_seed_builder.py --tb=short -rs",
       "exit": 0,
-      "passed": 109,
+      "passed": 140,
       "skipped": 1,
-      "skipped_reason": "tests/deployment/test_staging_sanitized_seed_builder.py:382: requires unprivileged local PostgreSQL 16 binaries (absent on this worker host)"
+      "skipped_reason": "tests/deployment/test_staging_sanitized_seed_builder.py:395: requires unprivileged local PostgreSQL 16 binaries (absent on this worker host)"
     },
     {
       "command": ".venv-pantheon/bin/python3 -m pytest -q tests/deployment/test_staging_sanitized_seed_builder.py tests/deployment/test_staging_release.py::StagingSanitizeAndGateTests tests/deployment/test_staging_release.py::ReleaseManifestContractTests --tb=short -rs",
       "exit": 0,
-      "passed": 124,
+      "passed": 155,
       "skipped": 1,
       "subtests_passed": 13,
-      "notes": "Passed both before and after rebasing onto origin/dev fa8b631b7d23b920c9625b9120f10a1486fe9096"
+      "notes": "Run after merging origin/dev 1edac0310b6526342c6c15a70cd34e28200b24e5"
     },
     {
       "command": ".venv-pantheon/bin/python3 scripts/ci_test_inventory.py check",
@@ -81,18 +81,22 @@
       "row_counts": {
         "public.telemetry_events": 1
       }
+    },
+    {
+      "command": "git diff --check",
+      "exit": 0
     }
   ],
   "runtime_budget": {
     "new_recurring_jobs": 0,
     "new_persistent_runtime_writers": 0,
     "incremental_retained_resources_per_day": 0,
-    "notes": "OS Login stores ephemeral SSH keys on the operator's personal OS Login profile (not in staging project metadata) with --ssh-key-expire-after=30m refreshed per SSH invocation. No new disk, snapshot, table, queue, or scheduled job is added."
+    "notes": "OS Login stores ephemeral SSH keys on the operator's personal OS Login profile (not in staging or dev project/VM metadata) with --ssh-key-expire-after=30m refreshed per SSH invocation. Operators should isolate the SSH key for the build so shared key expiry is not modified. No new disk, snapshot, table, queue, or scheduled job is added."
   },
   "manifest_sync_required": false,
   "residual_findings": [
-    "Project/org-level compute.requireOsLogin on pantheon-stg-20260902 is unchanged by this offline source task; VM-level enable-oslogin=TRUE and block-project-ssh-keys=TRUE plus before/after commonInstanceMetadata checks protect seed builder runs.",
+    "Project/org-level compute.requireOsLogin on pantheon-stg-20260902 is unchanged by this offline source task; VM-level enable-oslogin=TRUE and block-project-ssh-keys=TRUE plus before/after commonInstanceMetadata checks protect seed builder runs, and effective OS Login checks guard both Dev SSH calls.",
     "Live execution of STAGING-SEED-REFRESH-AND-DRILL-20261226 remains pending independent Codex review and merge of this task.",
-    "tests/deployment/test_staging_sanitized_seed_builder.py::test_postgres_round_trip (line 382) was skipped locally because PostgreSQL 16 binaries are not installed on this worker host; full PG16 round-trip coverage relies on CI or a PG16-equipped environment."
+    "tests/deployment/test_staging_sanitized_seed_builder.py::test_postgres_round_trip (line 395) was skipped locally because PostgreSQL 16 binaries are not installed on this worker host; full PG16 round-trip coverage relies on CI or a PG16-equipped environment."
   ]
 }
