@@ -1,0 +1,20 @@
+{
+  "task_id": "DEV-PROMOTION-ADMISSION-SELF-DEADLOCK-20261225",
+  "base": "526103265ea3a305b6b2620447c28bbd1a0f6a40",
+  "root_cause": "Promotion held runtime-admission.lock exclusively while reservation adoption ran ai_status.py synchronously with no timeout; the child waited for the same lock.",
+  "fix": [
+    "Locked adoption collects dispatch status syncs and flushes them through supervisor-dispatch-batch after the admission lock is released, on success and rollback paths.",
+    "Locked adoption without a collector refuses before consuming the reservation.",
+    "The flush runs the command runtime recorded in the adopted worker's lease; the candidate runtime would be rejected by the existing lease check.",
+    "Status command children time out after 120 seconds and follow the existing failure logging path."
+  ],
+  "not_changed": "Admission lock scope, ai_status.py, worker identity and lease checks.",
+  "verification": [
+    "Adoption repro (real file lock, real ai_status.py child) with pre-fix supervisor.py and promote script: failed at the 90s bound (deadlock).",
+    "scripts/test_promote_supervisor_runtime.py after anchor fix: 105 passed (includes launch, candidate-launch rollback and hung-status-command variants).",
+    ".orchestrator/test_supervisor.py and test_supervisor_recovery_process_e2e.py: 510 passed, 1 failed; the failure (test_real_runner_queue_consumer_launches_exactly_one_owner_across_restart) also fails on the base commit.",
+    "Eight other related test files: no failures that the base commit does not also show."
+  ],
+  "known_limitation": "An adopted first-time dispatch whose worktree lease existed only in the discarded phase snapshot is still refused by the status command (fail-closed, logged, task status unchanged). Observed by removing the lease from the repro fixture. Persisting that lease is not part of this change.",
+  "manifest_sync_required": false
+}

@@ -2865,7 +2865,7 @@ time.sleep(120)
 """
 
 
-def _promote_over_adoptable_dispatch(report_path: str) -> None:
+def _promote_over_adoptable_dispatch(report_path: str, mode: str) -> None:
     """Child-process body: promote while one launch intent still needs adoption."""
 
     import threading
@@ -2985,6 +2985,23 @@ def _promote_over_adoptable_dispatch(report_path: str) -> None:
             "incumbent": {"root": str(incumbent_root), "head": head},
             "candidate": {"root": str(candidate_root), "head": head},
         }
+        launches: list[int] = []
+
+        def launch(*_args: object, **_kwargs: object) -> int:
+            launches.append(42)
+            if mode == "candidate_launch_fails" and len(launches) == 1:
+                raise RuntimeError("candidate did not start")
+            return 42
+
+        if mode == "status_command_hangs":
+            hanging = fixture.temp_root / "hanging_status.py"
+            hanging.write_text("import time\ntime.sleep(600)\n")
+            real_context = supervisor.status_command_subprocess_context
+            supervisor.status_command_subprocess_context = (
+                lambda *a, **k: (hanging, real_context(*a, **k)[1])
+            )
+            supervisor.STATUS_COMMAND_TIMEOUT_SECONDS = 2.0
+
         with mock.patch.multiple(
             promotion,
             render_v2_config=lambda *_a, **_k: (json.loads(json.dumps(config)), identities["candidate"]),
@@ -2993,7 +3010,7 @@ def _promote_over_adoptable_dispatch(report_path: str) -> None:
             verify_worker_sandbox=lambda *_a, **_k: {},
             qualify_incumbent_identity=lambda *_a, **_k: identities["incumbent"],
             stop_existing_supervisor=lambda *_a, **_k: 41,
-            launch_v2_supervisor=lambda *_a, **_k: 42,
+            launch_v2_supervisor=launch,
             verify_promotion_health=lambda *_a, **_k: {},
             sync_coordination_root_code=lambda *_a, **_k: {},
         ):
@@ -3013,6 +3030,9 @@ def _promote_over_adoptable_dispatch(report_path: str) -> None:
         Path(report_path).write_text(json.dumps({
             "outcome": result["outcome"],
             "error": result.get("error"),
+            "restarted_pid": result.get("restarted_pid"),
+            "launches": len(launches),
+            "syncs": result.get("adopted_dispatch_syncs"),
             "drained": result.get("writer_drain", {}).get("drained_run_ids"),
             "task_status": supervisor.load_status(config)["tasks"][0]["status"],
             "workers": sorted(final["workers"]),
@@ -3023,7 +3043,10 @@ def _promote_over_adoptable_dispatch(report_path: str) -> None:
         fixture.doCleanups()
 
 
-def test_promotion_adoption_does_not_deadlock_on_dispatch_status_sync(tmp_path: Path) -> None:
+@pytest.mark.parametrize("mode", ["launches", "candidate_launch_fails", "status_command_hangs"])
+def test_promotion_adoption_does_not_deadlock_on_dispatch_status_sync(
+    tmp_path: Path, mode: str
+) -> None:
     """Real admission file lock, real ai_status.py child, bounded wall clock."""
 
     report = tmp_path / "report.json"
@@ -3035,8 +3058,8 @@ def test_promotion_adoption_does_not_deadlock_on_dispatch_status_sync(tmp_path: 
     with log_path.open("w") as log:
         child = subprocess.Popen(
             [sys.executable, "-c",
-             "import sys, test_promote_supervisor_runtime as t; t._promote_over_adoptable_dispatch(sys.argv[1])",
-             str(report)],
+             "import sys, test_promote_supervisor_runtime as t; t._promote_over_adoptable_dispatch(*sys.argv[1:])",
+             str(report), mode],
             cwd=repository, env=env, stdout=log, stderr=subprocess.STDOUT, start_new_session=True,
         )
         try:
@@ -3048,13 +3071,22 @@ def test_promotion_adoption_does_not_deadlock_on_dispatch_status_sync(tmp_path: 
     assert returncode == 0, log_path.read_text()
     observed = json.loads(report.read_text())
     types = [entry["type"] for entry in observed["activity"]]
-    assert observed["outcome"] == "launched", observed["error"]
+    failures = [e["message"] for e in observed["activity"] if e["type"].endswith("sync_failed")]
     assert observed["workers"] == ["run-adopted"]
     assert observed["drained"] == ["run-adopted"]
     assert observed["reservations"] == {}
     assert types.count("worker_launch_recovered") == 1
-    failures = [e for e in observed["activity"] if e["type"].endswith("sync_failed")]
-    assert not failures, "\n".join(e["message"] for e in failures)
-    assert types.count("task_dispatch_batch_synced") == 1
-    assert "task_dispatch_synced" not in types
-    assert observed["task_status"] == "in_progress"
+    assert "task_dispatch_synced" not in types, "status child ran under admission"
+    assert len(observed["syncs"]) == 1
+    if mode == "candidate_launch_fails":
+        assert observed["outcome"] == "failed"
+        assert (observed["restarted_pid"], observed["launches"]) == (42, 2)
+    else:
+        assert observed["outcome"] == "launched", observed["error"]
+    if mode == "status_command_hangs":
+        assert len(failures) == 1 and "timed out" in failures[0], failures
+        assert observed["task_status"] == "todo"
+    else:
+        assert not failures, "\n".join(failures)
+        assert types.count("task_dispatch_batch_synced") == 1
+        assert observed["task_status"] == "in_progress"
