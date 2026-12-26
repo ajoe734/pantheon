@@ -1,0 +1,364 @@
+{
+  "task_id": "STAGING-DRILL-OFFLINE-READINESS-20261226",
+  "owner": "Antigravity",
+  "reviewer": "Codex",
+  "register_class": "RC1",
+  "base_commit": "025c7f0f7f32b5713723bc3e8d655bf80ace4f6c",
+  "scope": "Offline readiness only. Zero cloud mutations, zero gcloud invocations, zero GitHub Environment changes, zero workflow dispatches. Formal sanitized seed refresh and the single ephemeral staging drill are owned exclusively by STAGING-SEED-REFRESH-AND-DRILL-20261226.",
+  "prerequisite": {
+    "task_id": "STAGING-SEED-BUILDER-POSTGRES-IMAGE-PIN-20261226",
+    "status": "done",
+    "satisfied": true,
+    "pr": 9377,
+    "merge_commit": "025c7f0f7f32b5713723bc3e8d655bf80ace4f6c"
+  },
+  "recommended_drill_manifest": {
+    "usable_for_ephemeral_staging_lifecycle_drill": true,
+    "condition": "Usable only after STAGING-SEED-REFRESH-AND-DRILL-20261226 builds a fresh sanitized seed and updates STAGING_SANITIZED_SNAPSHOT, and only when dispatched with dry_run=false and the exact required_dispatch_inputs below.",
+    "usable_for_current_dev_product_qualification": false,
+    "not_current_dev_reason": "pantheon-20261108-112 is pinned to 2026-11-08 backend 78a37e06c7bfe43a6f2023729a0798b452e2f646 and frontend f6d528080a7a8f9d696e2474b92b5a6c5a7e2ae6, 48 days behind origin/dev.",
+    "release_id": "pantheon-20261108-112",
+    "release_manifest_path": "deploy/staging/releases/pantheon-20261108-112.json",
+    "expected_manifest_sha256": "sha256:c3b2c83a0e308e29075fb40505f1ac568ce31ffcc85acda5c9d875eb3325a5bc",
+    "expected_manifest_sha256_source": "python3 scripts/deploy/release_manifest.py hash --manifest deploy/staging/releases/pantheon-20261108-112.json (canonical JSON SHA-256 required by workflow)",
+    "raw_file_sha256_do_not_pass_to_workflow": "sha256:b9e193303f46aab4cffc3f0669bf331e7d4098252a4098276f778992bf251804",
+    "required_dispatch_inputs": {
+      "release_id": "pantheon-20261108-112",
+      "release_manifest_path": "deploy/staging/releases/pantheon-20261108-112.json",
+      "expected_manifest_sha256": "sha256:c3b2c83a0e308e29075fb40505f1ac568ce31ffcc85acda5c9d875eb3325a5bc",
+      "fe_artifact_uri": "gs://pantheon-stg-20260902-release-artifacts/immutable/retained/accepted-78a37e06c-FEf6d528080/frontend/5cb97f1a340a2192a979e621ecceed8636c35b3fab3c360cdca1f3640ce6a06a/fe-dist.tar.gz",
+      "fe_baseline_artifact_uri": "gs://pantheon-stg-20260902-release-artifacts/immutable/retained/accepted-78a37e06c-FEf6d528080/frontend/5cb97f1a340a2192a979e621ecceed8636c35b3fab3c360cdca1f3640ce6a06a/fe-dist.tar.gz",
+      "dry_run": "false",
+      "note": "STAGING_FE_ARTIFACT_URI and STAGING_FE_BASELINE_ARTIFACT_URI are not configured in GitHub staging Environment variables, so the caller must pass them explicitly. dry_run MUST be 'false'; dry_run='true' fails Stage 3 and Stage 4&5 due to unfixed bugs documented in dec26_four_failed_runs_audit and residual_findings."
+    },
+    "manifest_identity": {
+      "backend_commit": "78a37e06c7bfe43a6f2023729a0798b452e2f646",
+      "frontend_commit": "f6d528080a7a8f9d696e2474b92b5a6c5a7e2ae6",
+      "frontend_artifact_sha256": "sha256:5cb97f1a340a2192a979e621ecceed8636c35b3fab3c360cdca1f3640ce6a06a",
+      "operator_bff_image": "asia-east1-docker.pkg.dev/pantheon-stg-20260902/pantheon-releases/operator-bff@sha256:778ff0f874e87b9deb045eb6ba46b5cc5702911024189b11912ca24806b78a29",
+      "migration_set_sha256": "sha256:b54198cc799fa126b955f9ea383969152ac45e59ed18d94849ed04342d2d22e2",
+      "rollback_previous_release_id": "pantheon-20261108-111",
+      "required_owner_image_keys": "24/24 present in candidate and rollback_baseline (22 unique digests)",
+      "last_green_staging_run": {
+        "workflow_run_id": "42823965318",
+        "date_utc": "2026-11-10",
+        "control_commit": "86e19d622d63fbe848c4b04f2fcb7d55a73b5c1b",
+        "rollback_duration_seconds": 101.076,
+        "status": "staging_verified"
+      }
+    }
+  },
+  "seed_builder_dry_run": {
+    "origin_dev_commit": "025c7f0f7f32b5713723bc3e8d655bf80ace4f6c",
+    "command": "python3 scripts/deploy/staging_build_sanitized_seed.py --dry-run --snapshot-name pantheon-stg-sanitized-seed-20261226-v1 --retention-days 7 --output \"$scratch/seed\"",
+    "exit": 0,
+    "metadata": {
+      "created_at": "2026-12-26T17:06:04Z",
+      "dataset_sha256": "sha256:51462c85d1930d1a27f55b5b65e55ac3dfe22a9fc4772448d2427b72ba596bce",
+      "dry_run": true,
+      "pii_masked": true,
+      "retention_days": 7,
+      "schema_migration_sha256": "sha256:b0fb95448d0bd586725fedbd37cf646efbd8f0ef8e19f30b7adac2ff4d045714",
+      "secrets_excluded": true,
+      "snapshot_name": "pantheon-stg-sanitized-seed-20261226-v1",
+      "source_environment": "dev_sanitized_seed"
+    },
+    "generated_files": {
+      "sanitized/snapshot-metadata.json": {
+        "bytes": 404,
+        "sha256": "601f7c56e1feae2d05672d9fc3358f1926c484c2d4189463302d4e02fe21c39f"
+      },
+      "schema.sql": {
+        "bytes": 86,
+        "sha256": "b0fb95448d0bd586725fedbd37cf646efbd8f0ef8e19f30b7adac2ff4d045714"
+      },
+      "dataset.json": {
+        "bytes": 689,
+        "sha256": "b8a23c8a96f0c37cb908dcae3411d3153998f9622ed77c7ad8bf39065c20d5d5"
+      },
+      "total_bytes": 1179
+    },
+    "verify_sanitized": {
+      "command": "python3 scripts/deploy/staging_sanitize.py verify-sanitized --input \"$scratch/seed/dataset.json\"",
+      "exit": 0,
+      "sanitized_verified": true,
+      "dataset_sha256": "sha256:51462c85d1930d1a27f55b5b65e55ac3dfe22a9fc4772448d2427b72ba596bce",
+      "row_counts": {
+        "public.telemetry_events": 1
+      },
+      "schemas": [
+        "public"
+      ]
+    },
+    "postgres_image_pin_check": {
+      "env": "STAGING_POSTGRES_IMAGE=postgres:16@sha256:cf78e76683b9ca8c5733cbbdce6c9262b45b6767934dd0a95e671f9a0fc20685",
+      "command": "python3 -c 'from scripts.deploy.staging_build_sanitized_seed import check_environment; check_environment()'",
+      "exit": 0
+    },
+    "scratch_cleaned": true
+  },
+  "compatibility_audit_pantheon_20261108_112": {
+    "database_schema_compatibility": {
+      "diff_range": "78a37e06c7bfe43a6f2023729a0798b452e2f646..025c7f0f7f32b5713723bc3e8d655bf80ace4f6c",
+      "files_with_ddl_changes_scanned": 30,
+      "overall_offline_verdict": "compatible_with_manifest_commit_migrations",
+      "checks": [
+        {
+          "surface": "public.telemetry_events",
+          "finding": "Unchanged (6 columns). Matches staging_build_sanitized_seed.py SAMPLE_SQL and INSERT.",
+          "compatible": true
+        },
+        {
+          "surface": "trade_journey_projection.*",
+          "finding": "Zero table or column changes; 002_drop_redundant_event_receipts_index.sql, 004_add_journeys_last_occurred_indexes.sql, and 005_add_journeys_first_occurred_indexes.sql are index-only changes. staging_ops.sh archives migrations from manifest.backend.commit (78a37e06c7, 3 files, sha256:b54198cc799fa126b955f9ea383969152ac45e59ed18d94849ed04342d2d22e2), NOT origin/dev HEAD (6 files, sha256:4c813e70bfd9a4185cb99c83824efab58751ce64e19cd8bc0e4821ee80dfe1e5). Running 001 from 78a37e06c7 on an empty staging table idempotently recreates idx_event_receipts_ingested_seq; 78a37e06c7 projection_store.py::_reconcile_runtime_ddl allows any index whose parent is in PROJECTION_TABLES.",
+          "compatible": true
+        },
+        {
+          "surface": "source_ingest.source_evidence",
+          "finding": "Additive GENERATED ALWAYS AS (...) STORED columns, nullable change_xid xid8, and source_ingest.source_evidence_link_types(jsonb). 78a37e06c7 uses explicit column lists.",
+          "compatible": true
+        },
+        {
+          "surface": "registry.entries",
+          "finding": "Additive nullable columns (summary_index, lineage_index, summary_rev) plus schema-qualified sequence and BEFORE trigger. 78a37e06c7 PostgresJsonRecordStore uses explicit column lists.",
+          "compatible": true
+        },
+        {
+          "surface": "bff.persona_provisioning",
+          "finding": "Additive sibling table bff.persona_provisioning_revision plus schema-qualified AFTER trigger. 78a37e06c7 uses explicit column lists.",
+          "compatible": true
+        },
+        {
+          "surface": "agora.*, public.telemetry_heartbeat_hourly_summaries, public.telemetry_retention_14d_*, policy_learning.jobs",
+          "finding": "Additive new tables only. BYTEA columns (agora.trading_room_idempotency_payloads.payload, agora.agora_private_content_object.encrypted_dek) stay empty (0 rows) in the seed, passing verify_sanitized_dataset.",
+          "compatible": true
+        },
+        {
+          "surface": "separate_postgres_instances",
+          "finding": "vector/pgroonga (deploy/memory-index-postgres/init.sql on memory-index-postgres) and search_retrieval_index/RLS (services/search/sql/retrieval_index.sql on retrieval-postgres) are not in pantheon-postgres-1.",
+          "compatible": true
+        },
+        {
+          "surface": "sanitizer_and_normalized_schema_rules",
+          "finding": "Zero application CREATE TABLE matches FORBIDDEN_TABLES/FORBIDDEN_TABLE_RE; zero password/dblink/foreign table/foreign server/user mapping tokens in application DDL (scripts/init-db.sql is the only SQL file matching PASSWORD).",
+          "compatible": true
+        }
+      ]
+    },
+    "staging_control_delta_since_last_green_run_42823965318": {
+      "diff_range": "86e19d622d63fbe848c4b04f2fcb7d55a73b5c1b..025c7f0f7f32b5713723bc3e8d655bf80ace4f6c",
+      "changed_control_files": [
+        ".github/workflows/staging-ephemeral-deploy.yml (adds vm-size e2-standard-8 gate)",
+        "deploy/staging/instance-template.json (machineType e2-standard-2 -> e2-standard-8)",
+        "deploy/staging/bootstrap.sh (vm-size gate + BFF store DSN validation/minting updates)",
+        "deploy/staging/Caddyfile.staging.tmpl (strict CSP headers)",
+        "deploy/staging/docker-compose.staging.yml (POSTMORTEMS_READ_AUTH:-legacy_anonymous + stop_grace_period/interval adjustments)",
+        "scripts/deploy/staging_ops.sh (vm-size gate + instance-template.json bundle copy + passthrough env)",
+        "scripts/deploy/staging_build_sanitized_seed.py (new seed builder + PG16 glibc image pin)"
+      ],
+      "unchanged_control_files": [
+        "deploy/staging/pantheon-staging-collect-gates",
+        "scripts/deploy/staging_provision.sh",
+        "scripts/deploy/staging_verify.sh",
+        "scripts/deploy/staging_destroy.sh",
+        "scripts/deploy/staging_sanitize.py",
+        "scripts/deploy/release_manifest.py"
+      ]
+    },
+    "stage_by_stage_gates_and_failure_points": [
+      {
+        "stage": "Gate staging authority and explicit configuration",
+        "will_fail_today": false,
+        "notes": "STAGING_EPHEMERAL_ENABLED is now true in GitHub staging Environment variables. prod_preflight.py vm-size passes locally (e2-standard-8, 8 vCPUs). Fails if live_req vars/inputs (including fe_artifact_uri and fe_baseline_artifact_uri) are empty."
+      },
+      {
+        "stage": "Stage 1 - PROVISION (staging_provision.sh / staging_ops.sh verify-artifacts)",
+        "will_fail_today": true,
+        "failure_point": "Step 2 (gcloud compute disks create --source-snapshot): FAILS TODAY because STAGING_SANITIZED_SNAPSHOT=pantheon-stg-sanitized-seed-20261109-v6 does not exist in GCP (blocked on STAGING-SEED-REFRESH-AND-DRILL-20261226). Also fails verify-artifacts if caller omits fe_artifact_uri/fe_baseline_artifact_uri or supplies raw file sha256 instead of canonical sha256:c3b2c83a0e308e29075fb40505f1ac568ce31ffcc85acda5c9d875eb3325a5bc."
+      },
+      {
+        "stage": "Stage 2 - DEPLOY (staging_ops.sh deploy-host / bootstrap.sh)",
+        "will_fail_today": false,
+        "notes": "Migration materialization via prod_preflight.py migration render-commit succeeds for 78a37e06c7 (3 files matching sha256:b54198cc...). WOULD FAIL with MIGRATION_RENDER_FAILED only if origin/dev HEAD migrations (6 files, sha256:4c813e70...) were substituted. Live risks cannot be verified offline: AR retention of all 22 unique 2026-11-08 image digests (run 51935274172 verified operator_bff lookup only), GSM secret content/password match, and live Dev DDL drift."
+      },
+      {
+        "stage": "Stage 3 - VERIFY (staging_verify.sh / pantheon-staging-collect-gates Sections 1-7)",
+        "will_fail_today": "only_if_dry_run_true",
+        "failure_point": "ALWAYS FAILS when dispatched with dry_run=true (MISSING_VERIFY_INPUT: Dry-run verification requires fixture input SANITIZED_DATASET_PATH). In dry_run=false, live rollback RTO variance must stay <= 120s (last green run 42823965318 took 101.076s)."
+      },
+      {
+        "stage": "Stage 4 & 5 - COLLECT & DESTROY (staging_destroy.sh --mode teardown)",
+        "will_fail_today": "only_if_dry_run_true",
+        "failure_point": "ALWAYS FAILS when dispatched with dry_run=true because staging_destroy.sh queries cloud resources via GCLOUD_BIN even in DRY_RUN=true while WIF auth is skipped (CLOUD_DELETE_FAILED: You do not currently have an active account selected). In dry_run=false (run 51935274172), teardown compensated cleanly with lingering_owned_resources=0."
+      }
+    ],
+    "unverifiable_offline_risks": [
+      "Out-of-band or ad-hoc DDL objects in the live Dev pantheon database (must be inspected via dev_schema() review before live seed build).",
+      "Live Artifact Registry retention of all 22 unique 2026-11-08 image digests in asia-east1-docker.pkg.dev/pantheon-stg-20260902/pantheon-releases (run 51935274172 only passed operator_bff lookup before failing on the missing snapshot).",
+      "Secret Manager content and password alignment in pantheon-stg-runtime-env and pantheon-stg-postgres-password.",
+      "Live rollback RTO variance against the 120s gate (101.076s observed on run 42823965318)."
+    ]
+  },
+  "new_dev_verified_manifest_process_and_gaps": {
+    "when_needed": "Required only if qualifying current origin/dev (025c7f0f7f) instead of running the ephemeral staging lifecycle drill with pantheon-20261108-112.",
+    "existing_tooling_and_inputs": [
+      "Dev acceptance workflow .github/workflows/nonprod-deploy.yml (recent green run 51962867045 on f393f43e8122830e827b88e06913344cfa84309a).",
+      "scripts/deploy/release_manifest.py provides build_manifest() (library function only), validate, and hash.",
+      "scripts/deploy/prod_preflight.py migration render-commit materializes versioned SQL from backend.commit; HEAD services/trade_journey/migrations (6 files) hashes to sha256:4c813e70bfd9a4185cb99c83824efab58751ce64e19cd8bc0e4821ee80dfe1e5.",
+      "Historical release declarations (103-112) were assembled from operator-prepared receipts under ENV-PROD-CONTROL-IMPL-001 and committed via PR."
+    ],
+    "missing_pieces_not_fabricated": [
+      "No automated workflow or script tags and pushes the 22 unique digest-pinned Dev backend owner images into asia-east1-docker.pkg.dev/pantheon-stg-20260902/pantheon-releases.",
+      "No automated workflow or script seals and uploads immutable FE fe-dist.tar.gz (and baseline FE tarball) into gs://pantheon-stg-20260902-release-artifacts.",
+      "No CLI producer subcommand or workflow emits and opens a PR for deploy/staging/releases/pantheon-YYYYMMDD-NNN.json (release_manifest.py CLI only supports validate and hash).",
+      "No published 2026-12-26 immutable artifacts or rollback_baseline pair exist yet in pantheon-stg-20260902."
+    ]
+  },
+  "dec26_four_failed_runs_audit": {
+    "all_four_failures_fixed": false,
+    "runs": [
+      {
+        "run_id": 51922309923,
+        "started_at": "2026-12-26T08:33:33Z",
+        "completed_at": "2026-12-26T08:34:01Z",
+        "head_sha": "c1731848bea8e8b0ad6e5abda1e2d7d76c631444",
+        "dry_run": true,
+        "primary_failed_step": "4 Gate staging authority and explicit configuration (fail-closed)",
+        "primary_error": "Staging ephemeral execution is held (STAGING_EPHEMERAL_ENABLED != true).",
+        "secondary_failed_step": "10 Stage 4 & 5 - Collect bounded evidence and destroy owned staging resources",
+        "secondary_error": "CLOUD_DELETE_FAILED: gcloud compute instances list failed (You do not currently have an active account selected)",
+        "primary_fixed_on_origin_dev": true,
+        "primary_fix_note": "STAGING_EPHEMERAL_ENABLED is now 'true' in GitHub staging Environment variables.",
+        "secondary_fixed_on_origin_dev": false
+      },
+      {
+        "run_id": 51927654781,
+        "started_at": "2026-12-26T09:28:07Z",
+        "completed_at": "2026-12-26T09:28:30Z",
+        "head_sha": "7553d3f97413a702cda0f4da4bcdf97650f4076b",
+        "dry_run": true,
+        "primary_failed_step": "7 Stage 1 & 2 - Provision ephemeral VM and deploy exact immutable artifacts",
+        "primary_error": "MANIFEST_VALIDATION_FAILED: immutable manifest checksum mismatch: expected sha256:b9e193303f46aab4cffc3f0669bf331e7d4098252a4098276f778992bf251804, got sha256:c3b2c83a0e308e29075fb40505f1ac568ce31ffcc85acda5c9d875eb3325a5bc",
+        "secondary_failed_step": "10 Stage 4 & 5 - Collect bounded evidence and destroy owned staging resources",
+        "secondary_error": "CLOUD_DELETE_FAILED: gcloud compute instances list failed (You do not currently have an active account selected)",
+        "primary_fixed_on_origin_dev": "caller_input",
+        "primary_fix_note": "Caller passed raw file SHA-256 instead of canonical JSON SHA-256 (release_manifest.py hash). Use sha256:c3b2c83a0e308e29075fb40505f1ac568ce31ffcc85acda5c9d875eb3325a5bc.",
+        "secondary_fixed_on_origin_dev": false
+      },
+      {
+        "run_id": 51928456676,
+        "started_at": "2026-12-26T09:34:51Z",
+        "completed_at": "2026-12-26T09:35:14Z",
+        "head_sha": "7553d3f97413a702cda0f4da4bcdf97650f4076b",
+        "dry_run": true,
+        "primary_failed_step": "8 Stage 3 - Collect and verify live sanitized data, migrations, backup/restore, rollback, and safety readbacks",
+        "primary_error": "MISSING_VERIFY_INPUT: Dry-run verification requires fixture input SANITIZED_DATASET_PATH",
+        "secondary_failed_step": "10 Stage 4 & 5 - Collect bounded evidence and destroy owned staging resources",
+        "secondary_error": "CLOUD_DELETE_FAILED: gcloud compute instances list failed (You do not currently have an active account selected)",
+        "primary_fixed_on_origin_dev": false,
+        "secondary_fixed_on_origin_dev": false
+      },
+      {
+        "run_id": 51935274172,
+        "started_at": "2026-12-26T10:34:45Z",
+        "completed_at": "2026-12-26T10:36:11Z",
+        "head_sha": "ecd7b53bb6aed2f0a9756165fb8445516e814d8f",
+        "dry_run": false,
+        "primary_failed_step": "7 Stage 1 & 2 - Provision ephemeral VM and deploy exact immutable artifacts",
+        "primary_error": "Invalid value for field 'resource.sourceSnapshot': 'https://compute.googleapis.com/compute/v1/projects/pantheon-stg-20260902/global/snapshots/pantheon-stg-sanitized-seed-20261109-v6'. The referenced snapshot resource cannot be found.",
+        "secondary_failed_step": null,
+        "secondary_error": null,
+        "cleanup_result": "PARTIAL_CREATE_FAILURE_COMPENSATED; teardown status=destroyed, reason=partial_create_failure, lingering_owned_resources=0, post_delete_readback_verified=true, upload_status=uploaded",
+        "primary_fixed_on_origin_dev": "pending_operational_refresh",
+        "primary_fix_note": "Seed builder (PR #9368) and PG16 glibc image pin (PR #9377) are merged, but STAGING_SANITIZED_SNAPSHOT still points to missing pantheon-stg-sanitized-seed-20261109-v6 until STAGING-SEED-REFRESH-AND-DRILL-20261226 refreshes it."
+      }
+    ],
+    "summary": {
+      "fixed": [
+        "STAGING_EPHEMERAL_ENABLED is now true (run 51922309923 gate).",
+        "Seed builder and PG16 glibc image pin merged in PR #9368 and PR #9377."
+      ],
+      "operational_pending": [
+        "Refresh sanitized seed and update STAGING_SANITIZED_SNAPSHOT (currently missing pantheon-stg-sanitized-seed-20261109-v6) under STAGING-SEED-REFRESH-AND-DRILL-20261226.",
+        "Caller must pass canonical expected_manifest_sha256 and both FE GCS URIs on dispatch."
+      ],
+      "unfixed_source_bugs": [
+        "staging-ephemeral-deploy.yml Stage 3 fails with MISSING_VERIFY_INPUT when dry_run=true because no fixture paths are passed.",
+        "scripts/deploy/staging_destroy.sh --mode teardown calls query_cloud_release_resources() via GCLOUD_BIN even when DRY_RUN=true, causing CLOUD_DELETE_FAILED when WIF auth is skipped in dry_run=true."
+      ]
+    }
+  },
+  "local_validation": [
+    {
+      "command": "python3 scripts/deploy/staging_build_sanitized_seed.py --dry-run --snapshot-name pantheon-stg-sanitized-seed-20261226-v1 --retention-days 7 --output \"$scratch/seed\"",
+      "exit": 0
+    },
+    {
+      "command": "python3 scripts/deploy/staging_sanitize.py verify-sanitized --input \"$scratch/seed/dataset.json\"",
+      "exit": 0
+    },
+    {
+      "command": "STAGING_POSTGRES_IMAGE=postgres:16@sha256:cf78e76683b9ca8c5733cbbdce6c9262b45b6767934dd0a95e671f9a0fc20685 python3 -c 'from scripts.deploy.staging_build_sanitized_seed import check_environment; check_environment()'",
+      "exit": 0
+    },
+    {
+      "command": "python3 scripts/deploy/release_manifest.py validate --manifest deploy/staging/releases/pantheon-20261108-112.json --expected-sha256 sha256:c3b2c83a0e308e29075fb40505f1ac568ce31ffcc85acda5c9d875eb3325a5bc --require-dev-verified",
+      "exit": 0
+    },
+    {
+      "command": "python3 scripts/deploy/prod_preflight.py vm-size --machine-type e2-standard-8 --instance-template deploy/staging/instance-template.json",
+      "exit": 0
+    },
+    {
+      "command": "python3 scripts/deploy/prod_preflight.py migration render-commit deploy/staging/releases/pantheon-20261108-112.json \"$scratch/mig_commit\"",
+      "exit": 0,
+      "files": [
+        "001_create_trade_journey_projection_schema.sql",
+        "002_add_trade_journey_search_indexes.sql",
+        "003_reclassify_stale_open_journeys.sql"
+      ],
+      "migration_set_sha256": "sha256:b54198cc799fa126b955f9ea383969152ac45e59ed18d94849ed04342d2d22e2"
+    },
+    {
+      "command": "python3 scripts/deploy/prod_preflight.py migration render deploy/staging/releases/pantheon-20261108-112.json \"$scratch/mig_head\" --src services/trade_journey/migrations",
+      "exit": 1,
+      "expected_negative_check": true,
+      "output": "migration-spec.json migration_set_sha256 != manifest",
+      "head_files_count": 6,
+      "head_migration_set_sha256": "sha256:4c813e70bfd9a4185cb99c83824efab58751ce64e19cd8bc0e4821ee80dfe1e5"
+    },
+    {
+      "command": "bash -n scripts/deploy/staging_provision.sh scripts/deploy/staging_ops.sh scripts/deploy/staging_verify.sh scripts/deploy/staging_destroy.sh deploy/staging/bootstrap.sh",
+      "exit": 0
+    },
+    {
+      "command": ".venv-pantheon/bin/python3 -m pytest -q tests/deployment/test_staging_sanitized_seed_builder.py tests/deployment/test_staging_release.py::StagingSanitizeAndGateTests tests/deployment/test_staging_release.py::ReleaseManifestContractTests --tb=short -rs",
+      "exit": 0,
+      "passed": 84,
+      "skipped": 1,
+      "subtests_passed": 13,
+      "skipped_reason": "tests/deployment/test_staging_sanitized_seed_builder.py:341: requires unprivileged local PostgreSQL 16 binaries"
+    },
+    {
+      "command": ".venv-pantheon/bin/python3 scripts/ci_test_inventory.py check",
+      "exit": 0
+    },
+    {
+      "command": ".venv-pantheon/bin/python3 scripts/check_test_wall_clock.py check",
+      "exit": 0,
+      "output": "test wall-clock check: ok"
+    }
+  ],
+  "runtime_budget": {
+    "new_recurring_jobs": 0,
+    "new_persistent_runtime_writers": 0,
+    "incremental_retained_resources_per_day": 0,
+    "scope": "Evidence-only offline readiness task. No script, workflow, job, or persistent writer added or changed."
+  },
+  "manifest_sync_required": false,
+  "residual_findings": [
+    "RC1: .github/workflows/staging-ephemeral-deploy.yml Stage 3 fails with MISSING_VERIFY_INPUT when dry_run=true because no fixture paths (SANITIZED_DATASET_PATH etc.) are supplied in dry-run mode (seen in run 51928456676).",
+    "RC1: scripts/deploy/staging_destroy.sh --mode teardown calls query_cloud_release_resources() via GCLOUD_BIN even when DRY_RUN=true, causing CLOUD_DELETE_FAILED whenever WIF auth is skipped in dry_run=true (seen in runs 51922309923, 51927654781, and 51928456676).",
+    "RC1: deploy/staging/bootstrap.sh still falls back to PostgreSQL 16 Alpine if STAGING_POSTGRES_IMAGE is absent or empty (carried forward from PR #9377)."
+  ]
+}
