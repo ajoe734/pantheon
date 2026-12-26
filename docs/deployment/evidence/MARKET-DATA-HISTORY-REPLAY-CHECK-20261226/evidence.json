@@ -1,6 +1,6 @@
 {
   "task_id": "MARKET-DATA-HISTORY-REPLAY-CHECK-20261226",
-  "code_commit": "d658036032b85705128e9d5844b7458868ab4548",
+  "code_commit": "cee574ae0d2153f30ba738bb80e0d6e8f36ee39c",
   "new_persistent_writer": false,
   "new_hosted_writes": false,
   "manifest_sync_required": false,
@@ -9,8 +9,8 @@
     "command": "python -m pytest -q acceptance/test_market_data_history_replay.py",
     "exit_code": 0,
     "output": [
-      ".....................                                                    [100%]",
-      "21 passed in 16.56s"
+      ".............................                                            [100%]",
+      "29 passed in 9.30s"
     ]
   },
   "sample_replay": {
@@ -23,6 +23,8 @@
         "daily_bars": {
           "status": "passed",
           "listing_state_used": false,
+          "listing_status": null,
+          "listing_basis_date": null,
           "normalized_files": 3,
           "normalized_rows": 6,
           "normalized_rows_without_trade_date": 0,
@@ -73,6 +75,8 @@
         "daily_bars": {
           "status": "failed",
           "listing_state_used": false,
+          "listing_status": null,
+          "listing_basis_date": null,
           "normalized_files": 4,
           "normalized_rows": 7,
           "normalized_rows_without_trade_date": 0,
@@ -139,6 +143,8 @@
         "daily_bars": {
           "status": "failed",
           "listing_state_used": false,
+          "listing_status": null,
+          "listing_basis_date": null,
           "normalized_files": 3,
           "normalized_rows": 6,
           "normalized_rows_without_trade_date": 0,
@@ -235,6 +241,7 @@
     "A stored day whose run files were cleaned up cannot be compared; it is counted as unverifiable.",
     "Without --listing-state every normalized symbol is expected, so purged expired warrants show as missing.",
     "A live source that changes during all 3 reads is reported as inconclusive; replay a copy or retry when idle.",
-    "SQLite and its WAL are copied to a temporary directory (removed afterwards); size the temp space for them."
+    "SQLite and its WAL are copied to a temporary directory (removed afterwards); size the temp space for them.",
+    "--listing-state needs --today; a list that is not fresh on that date removes no expected row, and the daily bars check is then inconclusive (failed only for findings a listing cannot explain)."
   ]
 }
