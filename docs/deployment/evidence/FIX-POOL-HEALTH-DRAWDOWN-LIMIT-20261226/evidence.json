@@ -59,7 +59,9 @@
     "services/telemetry/pool_risk_snapshot.py (Codex PR #9365 round-4 fix 3): separated valuation rank priority from same-day policy merge in upsert (removed rank override over policy provenance and removed incoming_meas_older failure gating on rank=1 vs rank=2) and added row_rank>=2 same-day policy reconciliation in _reconcile_policy_rows and _apply_event so forward and reverse arrival orders of same-day runtime_state_snapshot and pnl_snapshot preserve owner valuation, valid limits, and failure evidence identically.",
     "services/telemetry/pool_risk_snapshot.py (Codex PR #9365 round-5 fix 1): added shared _has_retired_bindings and _rows_share_binding eligibility helpers (delegated by _row_matches_current_binding), passed retired_binding_ids into upsert from all 3 _apply_event call sites, computed cross_binding/old_is_retired/new_is_retired before old_backfilled with precedence and fast-path guards, and scoped the same-day rank>=2 guard before idle-row construction by _row_matches_current_binding so same-day legacy rollover refuses retired binding policy while preserving prior days and same-binding legacy proof.",
     "services/telemetry/pool_risk_snapshot.py (Codex PR #9365 round-5 fix 2): guarded both old_resolved+new_absent and old_absent+new_resolved branches in upsert when win_rank>=2 and policy is not direct so carried prior-day idle limits are never promoted onto an owner valuation lacking actual same-day policy proof, while preserving actual same-day resolution across all arrival orders.",
-    "services/control-plane/persona/pool_policy.py: unchanged (strict 20-day validation preserved; zero fabricated values or loosened policy checks)."
+    "services/control-plane/persona/pool_policy.py: unchanged (strict 20-day validation preserved; zero fabricated values or loosened policy checks).",
+    "services/telemetry/pool_risk_snapshot.py (Codex PR #9365 round-6 fix 1): added _row_policy_read_day helper and protected legacy rank=1 resolved rows missing _policy_direct from being rewritten across policy boundaries by delayed reads on other days in _reconcile_policy_rows (explicit same-day failure refusal retained).",
+    "services/telemetry/pool_risk_snapshot.py (Codex PR #9365 round-6 fix 2): separated valuation mark day from policy read day in _apply_event for pnl_snapshot, enforced read-day checks in upsert, _row_policy_is_direct, _collect_direct_policy_days, and legacy_prior_row fallback in _idle_policy_facts so future policy reads never override earlier known mark-day policy or leak as carry sources before their read day."
   ],
   "tests": {
     "new": [
@@ -83,17 +85,20 @@
       "services/telemetry/test_pool_risk_snapshot.py::test_rank2_owner_valuation_and_same_day_policy_merge_converge_in_both_orders",
       "services/telemetry/test_pool_risk_snapshot.py::test_same_day_legacy_rollover_refuses_retired_policy_and_preserves_history",
       "services/telemetry/test_pool_risk_snapshot.py::test_rank2_owner_valuation_without_policy_never_inherits_carried_idle_limit",
+      "services/telemetry/test_pool_risk_snapshot.py::test_legacy_upgrade_protects_policy_boundaries_on_delayed_read",
+      "services/telemetry/test_pool_risk_snapshot.py::test_future_read_pnl_snapshot_never_overrides_mark_day_or_leaks_before_read_day",
       "services/control-plane/persona/test_pool_policy.py::test_pool_health_idle_and_active_resolved_limits_and_explicit_missing_refusal",
       "acceptance/test_pool_risk_snapshot_day.py::test_51912494104_three_persona_post_ladder_warmup_is_pending_exit_zero",
       "acceptance/test_pool_risk_snapshot_day.py::test_post_ladder_warmup_fails_closed_on_invalid_shapes",
       "acceptance/test_pool_risk_snapshot_day.py::test_post_ladder_warmup_rejects_unverified_pre_ladder_provenance"
     ],
     "results": {
-      "focused_pool_risk_and_acceptance": "138 passed, 2 warnings in 285.21s (.venv-pantheon/bin/python3 -m pytest -q services/telemetry/test_pool_risk_snapshot.py acceptance/test_pool_risk_snapshot_day.py acceptance/test_paper_pool_drawdown_ladder.py; exit 0)",
-      "pool_policy": "21 passed, 1 warning in 25.01s (PYTHONPATH=services/control-plane/persona .venv-pantheon/bin/python3 -m pytest -q services/control-plane/persona/test_pool_policy.py; exit 0)",
-      "runtime_summary_projection": "144 passed, 60 subtests passed in 72.99s (.venv-pantheon/bin/python3 -m pytest -q services/telemetry/test_runtime_summary_projection.py; exit 0)",
+      "focused_pool_risk_and_acceptance": "140 passed, 2 warnings in 259.87s (.venv-pantheon/bin/python3 -m pytest -q services/telemetry/test_pool_risk_snapshot.py acceptance/test_pool_risk_snapshot_day.py acceptance/test_paper_pool_drawdown_ladder.py; exit 0)",
+      "pool_policy": "21 passed, 1 warning in 12.34s (PYTHONPATH=services/control-plane/persona .venv-pantheon/bin/python3 -m pytest -q services/control-plane/persona/test_pool_policy.py; exit 0)",
+      "runtime_summary_projection": "144 passed, 60 subtests passed in 34.38s (.venv-pantheon/bin/python3 -m pytest -q services/telemetry/test_runtime_summary_projection.py; exit 0)",
       "storage_manifest": "passed (entries=406, failures=[], waivers=4; scripts/check_storage_manifest.py; exit 0)",
-      "frozen_base_rollover_replay": "passed (origin/dev:services/telemetry/pool_risk_snapshot.py -> head; frozen_base_1224_private_keys=['_rank'], retired=['rtb-paper-001'], active='rtb-paper-002', prior_19_limits_all_0.05=True, dec24_row_limits=(None, None, {'unavailable_reason': 'risk_policy_facts_missing'}), dec24_obs_limit=None, health_dd=unknown, verdict=failed; exit 0)"
+      "frozen_base_upgrade_replay": "passed (origin/dev:services/telemetry/pool_risk_snapshot.py -> head; case_a_priv=['_rank'], post_v3_limits_all_0.05=True, obs_matches_head=True, verdict=pending 14/20; case_b_priv=['_rank'], dec10_version=2.0, dec10_drawdown_limit=None, obs_matches_head=True, verdict=failed; exit 0)",
+      "frozen_base_rollover_replay": "passed (origin/dev:services/telemetry/pool_risk_snapshot.py -> head; frozen_base_1224_private_keys=['_rank'], retired=['rtb-paper-001'], active='rtb-paper-002', prior_19_limits_all_0.05=True, dec24_obs_limit=None, health_dd=unknown, verdict=failed; exit 0)"
     }
   },
   "runtime_budget": {
@@ -104,7 +109,7 @@
     "notes": "In-place POLICY_RESOLVED_AT_KEY (~35 B per runtime summary), POLICY_HISTORY_KEY (bounded at RETENTION_TRADING_DAYS=400 days with deduplicated policy catalog GC; measured 38,280 B single-policy / 140,823 B worst-case 400 unique policies; stripped from served_view), and internal per-row _observed_at (~30 B), _backfilled, _policy_observed_at (~30 B), _policy_direct, _policy_absent, and _runtime_binding_id (~39 B), all stripped from served_view and capped at 400 rows per pool."
   },
   "review_revisions": {
-    "reopened_head": "e4e5ceb3f562a35d578993ce8670d0413863f4db",
+    "reopened_head": "e32cb9afaf73783618a279dad4d1593d85b28962",
     "reviewer": "Codex",
     "round_1": {
       "reopened_head": "5b78fb4f195beb94871dcc197cdb07d225b2cb66",
@@ -145,9 +150,16 @@
         "2: guarded old_resolved+new_absent and old_absent+new_resolved in upsert so win_rank>=2 owner valuations lacking actual same-day policy proof never inherit carried prior-day idle limits across either arrival order while keeping actual same-day resolution working across all permutations"
       ]
     },
+    "round_6": {
+      "reopened_head": "e32cb9afaf73783618a279dad4d1593d85b28962",
+      "findings_addressed": [
+        "1: protected legacy rank=1 resolved rows missing _policy_direct from cross-day reconciliation rewrites across policy boundaries while retaining explicit same-day failure refusal; verified with stripped-summary and real origin/dev frozen-base replays for both 6-v2/14-v3 (pending 14/20) and all-v3-except-Dec-10-v2 (failed) scenarios",
+        "2: separated valuation mark day from policy read day for pnl_snapshot in _apply_event and enforced read-day provenance checks in upsert, _row_policy_is_direct, _collect_direct_policy_days, and legacy_prior_row fallback so future reads never override earlier known policy or leak before their read day across both heartbeat/valuation orders and no-Dec-3-direct-policy subcase"
+      ]
+    },
     "findings_addressed": [
-      "round_5_1: enforce binding eligibility in upsert merge and same-day rank>=2 guard so legacy rollover never leaks retired binding policy",
-      "round_5_2: refuse promoting carried prior-day idle limits onto rank>=2 owner valuations lacking actual same-day policy proof in both arrival orders"
+      "round_6_1: protect legacy rank=1 resolved rows missing _policy_direct from cross-day policy boundary rewrites while keeping explicit same-day failure refusal",
+      "round_6_2: separate valuation mark day from policy read day so future policy reads never override earlier known policy or become carry sources before their read day"
     ]
   },
   "review_independence": {

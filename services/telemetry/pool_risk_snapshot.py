@@ -516,6 +516,13 @@ def upsert(
                 if policy_direct is not None
                 else bool(base_stored.get("_policy_direct", True))
             )
+            eff_p_day = _taipei_date(eff_policy_at)
+            if (
+                eff_p_day is not None
+                and isinstance(base_stored.get("as_of"), str)
+                and eff_p_day.isoformat() != base_stored["as_of"]
+            ):
+                eff_policy_direct = False
     else:
         eff_policy_at = None
         eff_policy_direct = False
@@ -646,8 +653,14 @@ def upsert(
         elif old_resolved and new_resolved:
             old_p_at = _row_policy_observed_at(row)
             new_p_at = eff_policy_at
+            old_p_day = _taipei_date(old_p_at)
+            new_p_day = _taipei_date(new_p_at)
+            old_is_future = old_p_day is not None and old_p_day.isoformat() > row["as_of"]
+            new_is_future = new_p_day is not None and new_p_day.isoformat() > row["as_of"]
             if new_p_direct != old_p_direct:
                 incoming_policy_wins = new_p_direct
+            elif new_is_future != old_is_future:
+                incoming_policy_wins = not new_is_future
             elif _ts_is_older(new_p_at, old_p_at):
                 incoming_policy_wins = False
             elif _ts_is_older(old_p_at, new_p_at):
@@ -911,8 +924,17 @@ def _row_matches_current_binding(row: Mapping[str, Any], current: Mapping[str, A
     )
 
 
+def _row_policy_read_day(row: Mapping[str, Any]) -> Optional[str]:
+    p_day = _taipei_date(_row_policy_observed_at(row))
+    return p_day.isoformat() if p_day is not None else None
+
+
 def _row_policy_is_direct(row: Mapping[str, Any], *, resolved_day: Optional[str] = None) -> bool:
     if not _policy_resolved(row):
+        return False
+    as_of = row.get("as_of")
+    read_day = _row_policy_read_day(row)
+    if isinstance(as_of, str) and as_of and read_day is not None and read_day != as_of:
         return False
     if "_policy_direct" in row:
         return bool(row["_policy_direct"])
@@ -1021,8 +1043,11 @@ def _collect_direct_policy_days(
             if not _row_policy_is_direct(row, resolved_day=eff_resolved_day):
                 continue
             as_of = row.get("as_of")
-            if isinstance(as_of, str) and as_of:
-                out[as_of] = (_policy_dict_from_row(row), _row_policy_observed_at(row))
+            read_day = _row_policy_read_day(row)
+            if isinstance(as_of, str) and as_of and (read_day is None or read_day == as_of):
+                p_at = _row_policy_observed_at(row)
+                if as_of not in out or not _ts_is_older(p_at, out[as_of][1]):
+                    out[as_of] = (_policy_dict_from_row(row), p_at)
     stored = current.get(POLICY_KEY)
     rday = current.get(POLICY_RESOLVED_DAY_KEY)
     rat = current.get(POLICY_RESOLVED_AT_KEY)
@@ -1240,11 +1265,15 @@ def _idle_policy_facts(
             if (
                 row.get("pool_id") != pool_str
                 or row.get("_backfilled")
+                or "_policy_direct" in row
                 or not _policy_resolved(row)
                 or not isinstance(as_of, str)
                 or as_of >= day_iso
                 or not _row_matches_current_binding(row, current)
             ):
+                continue
+            read_day = _row_policy_read_day(row)
+            if read_day is not None and (read_day >= day_iso or read_day > as_of):
                 continue
             if legacy_prior_row is None or as_of > legacy_prior_row["as_of"]:
                 legacy_prior_row = row
@@ -1376,8 +1405,9 @@ def _reconcile_policy_rows(
         elif row_rank == 1:
             is_backfilled = bool(row.get("_backfilled"))
             is_direct = _row_policy_is_direct(row, resolved_day=eff_resolved_day)
+            is_legacy_resolved = _policy_resolved(row) and "_policy_direct" not in row and not is_backfilled
             if not is_same_day:
-                if not has_resolved or is_direct:
+                if not has_resolved or is_direct or is_legacy_resolved:
                     continue
                 if not is_backfilled:
                     if policy_day_iso is not None and row_as_of < policy_day_iso:
@@ -1514,8 +1544,20 @@ def _apply_event(current, event, *, observation, metadata) -> None:
         base, reason = build_base(valuation=observation, metadata=metadata, pool_id=pool_id,
                                   binding=binding, event_created_at=event.get("created_at"))
         if base is not None:
-            resolved_base = _policy_resolved(base)
             pnl_row_day = date.fromisoformat(base["as_of"])
+            read_day = _taipei_date(event.get("created_at"))
+            same_day_policy = has_policy_facts and read_day is not None and read_day == pnl_row_day
+            if not same_day_policy:
+                base = _apply_policy_to_row(
+                    base,
+                    None,
+                    policy_observed_at=None,
+                    policy_direct=False,
+                    policy_absent=True,
+                )
+                resolved_base = False
+            else:
+                resolved_base = _policy_resolved(base)
             rows, outcome = upsert(
                 rows,
                 base,
@@ -1523,7 +1565,7 @@ def _apply_event(current, event, *, observation, metadata) -> None:
                 observed_at=event.get("created_at"),
                 policy_observed_at=event.get("created_at") if resolved_base else None,
                 policy_direct=resolved_base,
-                policy_absent=not has_policy_facts,
+                policy_absent=not same_day_policy,
                 existing_policy_resolved_day=prior_resolved_day,
                 runtime_binding_id=runtime_binding_id,
                 retired_binding_ids=retired_binding_ids,
