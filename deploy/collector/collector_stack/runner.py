@@ -2,16 +2,28 @@
 
 from __future__ import annotations
 
+import fcntl
 import json
 import logging
 import os
+import re
+import shutil
 import time
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import datetime, time as dtime, timedelta, timezone
 from pathlib import Path
-from typing import Any, Callable, Iterable, Mapping, Sequence
+from typing import Any, Callable, Iterable, Iterator, Mapping, Sequence
 
-from .bundle import BundleWriter, CollectedItem, WrittenBundle, _atomic_write_json, utc_iso
+from .bundle import (
+    BundleIntegrityError,
+    BundleWriter,
+    CollectedItem,
+    WrittenBundle,
+    _atomic_write_json,
+    utc_iso,
+    verify_bundle_directory,
+)
 from .config import CollectorConfig, CollectorConfigError, SourceFetchPolicy
 from .fetchers import FetchAccessBlockedError, FetchBackendUnavailableError, FetchTransport, LiveScraplingTransport
 from .pollers import (
@@ -60,6 +72,14 @@ class SourcePausedError(RuntimeError):
 class VolumeComponentsEmptyError(RuntimeError):
     """The four reports were valid but hold no row for any requested symbol; no bundle is written."""
 
+class VolumeComponentsCapacityError(RuntimeError):
+    """The stored component bundles are at their cap; nothing is written and nothing is deleted."""
+
+
+class VolumeComponentsBusyError(RuntimeError):
+    """Another components run holds the publish lock."""
+
+
 logger = logging.getLogger("collector_stack.runner")
 
 
@@ -78,6 +98,40 @@ LISTING_SOURCE_ID = "collector-tw-security-listing"
 VOLUME_COMPONENTS_SOURCE = "collector-tw-twse-price-history"
 # The connector keeps bundles with this run_id prefix out of the newest-close paths.
 VOLUME_COMPONENTS_RUN_PREFIX = "volume-components-"
+# Own key in the collector state for block/pause and daily outcome, so the price source's are never touched.
+VOLUME_COMPONENTS_STATE_KEY = f"{VOLUME_COMPONENTS_SOURCE}:volume-components"
+VOLUME_COMPONENTS_MAX_SYMBOLS = 200  # same cap as the 1-minute capture and the Pantheon filter
+# Hard caps of all stored component bundles. prune removes packed ones after archive_retention_days
+# (730 days, about 488 trading days); a full store refuses new writes and deletes nothing.
+VOLUME_COMPONENTS_MAX_BUNDLES = 600
+VOLUME_COMPONENTS_MAX_BYTES = 1024 * 1024 * 1024
+VOLUME_COMPONENTS_MAX_BYTES_PER_DATE = 4 * 1024 * 1024
+VOLUME_COMPONENTS_LOCK = Path("state") / "volume-components.lock"
+
+
+@contextmanager
+def _volume_components_lock(root: Path) -> Iterator[None]:
+    path = root / VOLUME_COMPONENTS_LOCK
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("a") as handle:
+        try:
+            fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError as exc:
+            raise VolumeComponentsBusyError("another volume components run is publishing") from exc
+        yield
+
+
+def _volume_components_usage(root: Path, *, exclude_run_id: str) -> tuple[int, int]:
+    """(bundle count, file bytes) of stored component bundles, not counting the run being written."""
+    count = total = 0
+    pattern = f"bundles/{VOLUME_COMPONENTS_SOURCE}/*/{VOLUME_COMPONENTS_RUN_PREFIX}*"
+    for bundle_dir in root.glob(pattern):
+        if bundle_dir.name == exclude_run_id:
+            continue
+        count += 1
+        for directory, _dirs, names in os.walk(bundle_dir):
+            total += sum(os.lstat(os.path.join(directory, name)).st_size for name in names)
+    return count, total
 
 
 class _ComponentsBundleWriter(BundleWriter):
@@ -435,7 +489,7 @@ class CollectorRunner:
         started_at: datetime | str | None = None,
         finished_at: datetime | str | None = None,
     ) -> RunOutcome:
-        """Manual run of the TWSE volume-component reports: one bundle for the listed symbols, or none.
+        """One run of the TWSE volume-component reports: one bundle for the listed symbols, or none.
 
         Any refusal or bad report raises before anything is written. The price source's run state
         and host status are not updated, so an access block here does not count towards auto-pause.
@@ -443,22 +497,44 @@ class CollectorRunner:
         symbols = [str(s).strip() for s in symbols_filter or () if str(s).strip()]
         if not symbols:
             raise CollectorConfigError("volume components require an explicit symbol list")
+        if len(set(symbols)) > VOLUME_COMPONENTS_MAX_SYMBOLS:
+            raise CollectorConfigError(f"volume components accept at most {VOLUME_COMPONENTS_MAX_SYMBOLS} symbols")
         if not run_id.startswith(VOLUME_COMPONENTS_RUN_PREFIX):
             raise CollectorConfigError(f"volume components run_id must start with {VOLUME_COMPONENTS_RUN_PREFIX!r}")
         started_iso = started_at if isinstance(started_at, str) else utc_iso(started_at)
         finished_iso = finished_at if isinstance(finished_at, str) else utc_iso(finished_at)
         policy, state = self._admit_source(VOLUME_COMPONENTS_SOURCE, started_iso)
-        items = self.build_collector(policy).collect_volume_components(
-            dates=list(dict.fromkeys(dates)), symbols_filter=symbols, fetched_at=finished_iso,
+        components_state = self.state_store.get_source_state(
+            VOLUME_COMPONENTS_STATE_KEY, current_policy_hash=policy.policy_hash,
+            now=datetime.fromisoformat(started_iso.replace("Z", "+00:00")),
         )
-        if not items:
-            raise VolumeComponentsEmptyError(f"no volume component rows for {symbols} on {list(dates)}")
-        writer = _ComponentsBundleWriter(
-            self.root_dir, collector_version=self.config.collector_version, state_store=self.state_store
-        )
-        written = writer.write_bundle(
-            policy=policy, run_id=run_id, items=items, started_at=started_iso, finished_at=finished_iso,
-        )
+        if components_state.paused:
+            raise SourcePausedError(
+                f"volume components are auto-paused ({components_state.paused_reason}); "
+                f"retry_at={components_state.retry_at}"
+            )
+        days = list(dict.fromkeys(dates))
+        with _volume_components_lock(self.root_dir):
+            count, used = _volume_components_usage(self.root_dir, exclude_run_id=run_id)
+            full = f"volume components store is full: bundles={count}/{VOLUME_COMPONENTS_MAX_BUNDLES} " \
+                   f"bytes={used}/{VOLUME_COMPONENTS_MAX_BYTES}"
+            if count >= VOLUME_COMPONENTS_MAX_BUNDLES or used >= VOLUME_COMPONENTS_MAX_BYTES:
+                raise VolumeComponentsCapacityError(full)  # before any request
+            items = self.build_collector(policy).collect_volume_components(
+                dates=days, symbols_filter=symbols, fetched_at=finished_iso,
+            )
+            if not items:
+                raise VolumeComponentsEmptyError(f"no volume component rows for {symbols} on {list(dates)}")
+            # raw file + items.jsonl row + manifest entry per item; 3x the raw bytes plus 512 covers all three.
+            incoming = sum(3 * len(item.raw_bytes) + 512 for item in items)
+            if incoming > VOLUME_COMPONENTS_MAX_BYTES_PER_DATE * len(days) or used + incoming > VOLUME_COMPONENTS_MAX_BYTES:
+                raise VolumeComponentsCapacityError(f"{full} incoming={incoming}")
+            writer = _ComponentsBundleWriter(
+                self.root_dir, collector_version=self.config.collector_version, state_store=self.state_store
+            )
+            written = writer.write_bundle(
+                policy=policy, run_id=run_id, items=items, started_at=started_iso, finished_at=finished_iso,
+            )
         return RunOutcome(
             source_id=policy.source_id, run_id=run_id, status="complete", bundle=written, state=state,
         )
@@ -753,7 +829,8 @@ class CloseCaptureResult:
 
     @property
     def retry_needed(self) -> bool:
-        return any(v not in {"captured", "already_captured", "disabled", "gave_up"} for v in self.sources.values())
+        settled = {"captured", "already_captured", "disabled", "gave_up", "not_configured"}
+        return any(v not in settled for v in self.sources.values())
 
     def to_dict(self) -> dict[str, Any]:
         return {"trade_date": self.trade_date, "state": self.state, "sources": dict(self.sources)}
@@ -1012,3 +1089,157 @@ def capture_post_close_suspension(
         # Reuse the existing close-capture status publication (no new writer).
         runner.bundle_writer.publish_close_capture(now=utc_iso(now))
     return result
+
+
+# --- Daily volume components (INTRADAY-CLOSE-CAPTURE-ODD-LOT-BASIS-20261225-DEV-6) ---------------
+# The same `capture-close` timer tick runs `run_volume_components` for the listed symbols, once per
+# trading day. Block trading closes at 17:00 Taipei, so nothing is requested before 18:00.
+VOLUME_COMPONENTS_START = dtime(18, 0)
+VOLUME_COMPONENTS_MAX_ATTEMPTS = 6  # per trading day, 4 requests each at most
+VOLUME_COMPONENTS_SYMBOLS_FILE = Path("state") / "volume-component-symbols.txt"
+VOLUME_COMPONENTS_SYMBOLS_MAX_BYTES = 16 * 1024
+VOLUME_COMPONENTS_LEDGER = "volume-components"
+_SYMBOL_RE = re.compile(r"[0-9A-Z]{4,6}")
+
+
+def load_volume_component_symbols(root: Path) -> tuple[list[str], str | None]:
+    """(symbols, problem) from the host's list: comma or whitespace separated, first 200 kept."""
+    path = root / VOLUME_COMPONENTS_SYMBOLS_FILE
+    try:
+        with path.open("rb") as handle:
+            data = handle.read(VOLUME_COMPONENTS_SYMBOLS_MAX_BYTES + 1)
+        text = data.decode("utf-8")
+    except FileNotFoundError:
+        return [], "no_symbol_list"
+    except (OSError, UnicodeDecodeError):
+        return [], "invalid_symbol_list"
+    if len(data) > VOLUME_COMPONENTS_SYMBOLS_MAX_BYTES:
+        return [], "invalid_symbol_list"
+    codes = []
+    for token in re.split(r"[\s,]+", text.strip().upper()):
+        if not token:
+            continue
+        code, _, venue = token.partition(".")
+        if not _SYMBOL_RE.fullmatch(code) or venue not in {"", "TW", "TWSE", "TWO", "TPEX"}:
+            return [], "invalid_symbol_list"
+        codes.append(code)
+    codes = list(dict.fromkeys(codes))[:VOLUME_COMPONENTS_MAX_SYMBOLS]
+    return codes, None if codes else "no_symbol_list"
+
+
+def _recover_volume_bundle(runner: CollectorRunner, run_id: str) -> bool:
+    """Finish an interrupted publish without a request. True when a verified bundle of this run exists.
+
+    A directory without a manifest was never published, so it is removed and fetched again. A bundle whose
+    manifest does not verify raises and is left alone.
+    """
+    source_dir = runner.bundle_writer.bundles_dir / VOLUME_COMPONENTS_SOURCE
+    found = False
+    with _volume_components_lock(runner.root_dir):
+        for bundle_dir in sorted(source_dir.glob(f"*/{run_id}")):
+            if not (bundle_dir / "manifest.json").is_file():
+                shutil.rmtree(bundle_dir)
+                continue
+            manifest = verify_bundle_directory(bundle_dir)
+            runner.bundle_writer._update_index(
+                source_id=VOLUME_COMPONENTS_SOURCE, date_str=bundle_dir.parent.name, run_id=run_id,
+                finished_at=manifest["finished_at"], status=manifest["status"],
+                bundle_sha256=manifest["bundle_sha256"],
+            )
+            found = True
+    return found
+
+
+def capture_volume_components(
+    runner: CollectorRunner,
+    *,
+    now: datetime,
+    holidays: Iterable[str] = TW_EXCHANGE_HOLIDAYS,
+) -> CloseCaptureResult:
+    """Publish trading day D's volume components at most once, retrying on later ticks."""
+    local = now.astimezone(TAIPEI)
+    trade_date = local.date().isoformat()
+    clock = dtime(local.hour, local.minute)
+    if local.weekday() >= 5 or trade_date in set(holidays):
+        return CloseCaptureResult(trade_date, "not_trading_day")
+    if not VOLUME_COMPONENTS_START <= clock < FINAL_TICK_GRACE_END:
+        return CloseCaptureResult(trade_date, "outside_window")
+
+    key = VOLUME_COMPONENTS_STATE_KEY
+    result = CloseCaptureResult(trade_date, "attempted")
+    ledger = _ledger_path(runner.root_dir, VOLUME_COMPONENTS_LEDGER)
+    snapshot = runner.state_store.close_capture_state(key, trade_date)
+    snapshot.update(trade_date=trade_date)
+    snapshot.setdefault("attempt_count", 0)
+    snapshot.setdefault("first_failure_at", None)
+
+    def publish(state: str, reason: str | None) -> None:
+        snapshot.update(state=state, last_reason=reason)
+        if state != "captured" and not snapshot["first_failure_at"]:
+            snapshot["first_failure_at"] = utc_iso(now)
+        runner.state_store.record_close_capture(key, snapshot)
+        runner.bundle_writer.publish_close_capture(now=utc_iso(now))
+
+    def done(outcome: str, state: str, reason: str | None) -> CloseCaptureResult:
+        result.sources[key] = outcome
+        publish(state, reason)
+        return result
+
+    if trade_date in _load(ledger):
+        return done("already_captured", "captured", None)
+    if snapshot.get("state") == "gave_up":
+        result.sources[key] = "gave_up"
+        return result
+
+    final_tick = clock >= WINDOW_END
+    run_id = f"{VOLUME_COMPONENTS_RUN_PREFIX}{trade_date}"
+    try:
+        if _recover_volume_bundle(runner, run_id):
+            _mark(ledger, trade_date, run_id)
+            return done("captured", "captured", None)
+        symbols, problem = load_volume_component_symbols(runner.root_dir)
+        if problem == "no_symbol_list":
+            return done("not_configured", "not_configured", problem)
+        if problem:
+            return done(f"failed:{problem}", "gave_up" if final_tick else "retrying", problem)
+        if snapshot.get("last_attempt_at"):
+            slot_start = local.replace(minute=local.minute // 20 * 20, second=0, microsecond=0)
+            if datetime.fromisoformat(snapshot["last_attempt_at"].replace("Z", "+00:00")) >= slot_start:
+                result.sources[key] = "retry:cooldown"
+                return result
+        if int(snapshot["attempt_count"]) >= VOLUME_COMPONENTS_MAX_ATTEMPTS:
+            return done("gave_up", "gave_up", snapshot.get("last_reason"))
+        # Counted and persisted before the request so a crash can never exceed the daily cap.
+        snapshot["attempt_count"] = int(snapshot["attempt_count"]) + 1
+        snapshot["last_attempt_at"] = utc_iso(now)
+        runner.state_store.record_close_capture(key, snapshot)
+        outcome = runner.run_volume_components(
+            run_id=run_id, dates=[trade_date], symbols_filter=symbols, started_at=now, finished_at=now)
+    except SourceDisabledError:
+        return done("disabled", "disabled", "source_disabled")
+    except VolumeComponentsBusyError:
+        result.sources[key] = "retry:busy"
+        return result
+    except FetchAccessBlockedError as blocked:
+        policy = runner.config.get_source(VOLUME_COMPONENTS_SOURCE)
+        runner.state_store.record_run_outcome(
+            source_id=key, run_id=run_id, finished_at=utc_iso(now), policy_hash=policy.policy_hash,
+            block_reason=blocked.block_reason,
+            retry_after=next((str(v) for k, v in (blocked.response.headers or {}).items()
+                              if k.lower() == "retry-after"), None),
+        )
+        # A refusal is never retried the same day; two in a row (or a 429) pause later days too.
+        return done("gave_up", "gave_up", blocked.block_reason)
+    except Exception as exc:  # noqa: BLE001 - nothing was published; the price capture result must survive
+        logger.warning("volume components for %s failed: %s", trade_date, exc)
+        reason = f"failed:{type(exc).__name__}"
+        if isinstance(exc, (SourcePausedError, VolumeComponentsCapacityError, BundleIntegrityError)):
+            return done(reason, "gave_up" if final_tick else "retrying", reason)
+        final = final_tick or int(snapshot["attempt_count"]) >= VOLUME_COMPONENTS_MAX_ATTEMPTS
+        return done(reason, "gave_up" if final else "retrying", reason)
+    policy = runner.config.get_source(VOLUME_COMPONENTS_SOURCE)
+    runner.state_store.record_run_outcome(
+        source_id=key, run_id=outcome.run_id, finished_at=utc_iso(now), policy_hash=policy.policy_hash,
+        block_reason=None)
+    _mark(ledger, trade_date, run_id)
+    return done("captured", "captured", None)

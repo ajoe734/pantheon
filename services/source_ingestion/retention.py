@@ -31,11 +31,14 @@ The only thing it persists is ONE report file, replaced each run (temp file then
 
 from __future__ import annotations
 
+import gzip
 import json
 import os
 import re
+import shutil
 import threading
 import time
+import zlib
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Callable, Iterable, Mapping
@@ -58,7 +61,43 @@ SAMPLE_LIMIT = 10
 DAILY_BARS_RETENTION_DAYS = 2555  # prices (design section 4.3)
 ORDINARY_CODE_RE = re.compile(r"^\d{4}$")
 
-STORES = ("daily_bars", "lineage", "snapshot_current", "keyed")
+STORES = ("daily_bars", "lineage", "snapshot_current", "keyed", "volume_components")
+
+# Volume components (intraday reconciliation inputs). Kept as long as the 1-minute bars they judge
+# (intraday_store.RETENTION_DAYS). The caps are enforced by the collector connector before it stores rows.
+VOLUME_COMPONENTS_DATASET = "tw_price_daily_volume_components"
+VOLUME_COMPONENTS_BUNDLE_GLOB = "raw/*/tw_price_daily/date=*/bundle-volume-components-*"
+VOLUME_COMPONENTS_RETENTION_DAYS = 730
+VOLUME_COMPONENTS_MAX_BYTES = 4 * 1024 * 1024 * 1024
+VOLUME_COMPONENTS_MAX_RUN_FILES = 5000
+VOLUME_COMPONENTS_MAX_BUNDLES = 1500
+VOLUME_COMPONENTS_BUNDLE_RESERVE_BYTES = 16 * 1024 * 1024  # room one more bundle must find
+_PRUNING_PREFIX = ".pruning-"
+_COMPONENT_DAY_RE = re.compile(r"(\d{4}-\d{2}-\d{2})")
+
+
+def _component_partitions(root: Path) -> list[Path]:
+    return sorted([*root.glob(f"raw/*/{VOLUME_COMPONENTS_DATASET}/date=*"),
+                   *root.glob(f"normalized/{VOLUME_COMPONENTS_DATASET}/date=*")])
+
+
+def _tree_size(path: Path) -> int:
+    return sum(os.lstat(os.path.join(d, n)).st_size for d, _, names in os.walk(path) for n in names)
+
+
+def volume_components_usage(root: str | Path) -> dict[str, Any]:
+    """Every stored copy under the market data root: run files, cached bundles (empty receipts included)."""
+    root = Path(root)
+    partitions = _component_partitions(root)
+    bundles = list(root.glob(VOLUME_COMPONENTS_BUNDLE_GLOB))
+    leftovers = [*root.glob(f"raw/*/{VOLUME_COMPONENTS_DATASET}/{_PRUNING_PREFIX}*"),
+                 *root.glob(f"normalized/{VOLUME_COMPONENTS_DATASET}/{_PRUNING_PREFIX}*"),
+                 *root.glob(f"raw/*/tw_price_daily/date=*/{_PRUNING_PREFIX}bundle-volume-components-*")]
+    total = sum(_tree_size(p) for p in (*partitions, *bundles, *leftovers))
+    run_files = sum(1 for p in partitions for f in p.iterdir() if f.is_file())
+    full = (total + VOLUME_COMPONENTS_BUNDLE_RESERVE_BYTES > VOLUME_COMPONENTS_MAX_BYTES
+            or run_files + 2 > VOLUME_COMPONENTS_MAX_RUN_FILES or len(bundles) >= VOLUME_COMPONENTS_MAX_BUNDLES)
+    return {"total_bytes": total, "run_files": run_files, "bundles": len(bundles), "capacity_full": full}
 
 
 def _taipei_today() -> str:
@@ -109,6 +148,7 @@ class RetentionSweeper:
         today: Callable[[], str] | None = None,
         trading_days_between: Callable[[date, date], int] | None = None,
         clock: Callable[[], float] = time.monotonic,
+        intraday_root: str | Path | None = None,
     ) -> None:
         self.bars = daily_bars_store
         self.report_path = Path(report_path)
@@ -117,6 +157,9 @@ class RetentionSweeper:
         self.pin_source = pin_source
         self.keyed_root = Path(keyed_root) if keyed_root is not None else daily_bars_store.root
         self._environ = environ
+        configured = intraday_root or str((environ if environ is not None else os.environ).get(
+            "INTRADAY_STORE_ROOT", "") or "").strip()
+        self.intraday_root = Path(configured) if configured else None
         self._today = today or _taipei_today
         self._tdb = trading_days_between or _weekday_between
         self._clock = clock
@@ -176,6 +219,8 @@ class RetentionSweeper:
         out["days_since_last_run"] = age
         if age >= ALARM_AFTER_TRADING_DAYS:
             out["alarm"] = f"retention_not_run_for_{age}_trading_days"
+        elif ((report.get("stores") or {}).get("volume_components") or {}).get("capacity_full"):
+            out["alarm"] = "volume_components_capacity_full"
         return out
 
     # ----- one run -------------------------------------------------------------------------------
@@ -248,7 +293,7 @@ class RetentionSweeper:
             report["status"] = "blocked"
             report["reason"] = "pins_unresolved: " + str(report["pins"]["reason"])
             report["warrant_step"] = {"status": "blocked", "reason": report["reason"]}
-            for name in ("daily_bars", "snapshot_current", "keyed"):
+            for name in ("daily_bars", "snapshot_current", "keyed", "volume_components"):
                 stores[name]["blocked"] = report["reason"]
             return
 
@@ -272,9 +317,10 @@ class RetentionSweeper:
         snap_plan = self._plan_snapshot(expired) if state is not None else None
         keyed_plan = self._plan_keyed(today, pin_dates)
         self._fill_plan_report(stores, bars_plan, snap_plan, keyed_plan)
+        components_plan = self._plan_components(stores["volume_components"], today, pin_dates, pin_runs)
 
         # 4. apply (real run only), store by store, each store refused alone when over the share limit
-        for name in ("daily_bars", "snapshot_current", "keyed"):
+        for name in ("daily_bars", "snapshot_current", "keyed", "volume_components"):
             share = stores[name]["delete_share"]
             if real and not override and share > MAX_DELETE_SHARE:
                 stores[name]["refused"] = (f"would delete {share:.1%} of the store in one run, over the stated limit "
@@ -290,6 +336,8 @@ class RetentionSweeper:
             self._apply_snapshot(snap_plan, stores)
         if keyed_plan and "refused" not in stores["keyed"]:
             self._apply_keyed(keyed_plan, stores)
+        if "refused" not in stores["volume_components"]:
+            self._apply_components(components_plan, stores["volume_components"])
 
     def _read_listing(self, today: str) -> tuple[ListingState | None, str | None]:
         if self.listing_state_path is None:
@@ -451,6 +499,76 @@ class RetentionSweeper:
                     out["deleted_bytes"] += res["bytes_freed"]
                     out["deleted_rows"] += res["rows"]
 
+    # ----- volume components -------------------------------------------------------------------------
+    def _held_by_minute_store(self, day: str) -> bool:
+        """A session whose 1-minute bars, quarantine or verdict still exist may still cite its components."""
+        base = self.intraday_root / "normalized"
+        return any((base / name / day).exists()
+                   for name in ("tw_price_1m", "tw_price_1m_quarantine", "tw_price_1m_reconciled"))
+
+    def _plan_components(self, out: dict[str, Any], today: str, pin_dates: frozenset[str],
+                         pin_runs: frozenset[str]) -> list[Path]:
+        out.update(volume_components_usage(self.keyed_root), max_bytes=VOLUME_COMPONENTS_MAX_BYTES)
+        if self.intraday_root is None or not (self.intraday_root / "normalized" / "tw_price_1m").is_dir():
+            out["blocked"] = "protection_unavailable: the 1-minute store (INTRADAY_STORE_ROOT) cannot be read"
+            return []
+        cutoff = (date.fromisoformat(today) - timedelta(days=VOLUME_COMPONENTS_RETENTION_DAYS)).isoformat()
+        root = self.keyed_root
+        doomed: list[Path] = []
+        kept = 0
+        partitions = _component_partitions(root)
+        for part in partitions:
+            day = part.name.removeprefix("date=")
+            if not (_COMPONENT_DAY_RE.fullmatch(day) and day < cutoff):
+                continue
+            files = list(part.iterdir())
+            # Unsealed (a temporary or torn file), pinned or still referenced: the whole partition stays.
+            if (day in pin_dates or self._held_by_minute_store(day)
+                    or any(f.name.split(".")[0] in pin_runs or not _sealed_run_file(f) for f in files)):
+                kept += 1
+                continue
+            doomed.append(part)
+        bundles = sorted(root.glob(VOLUME_COMPONENTS_BUNDLE_GLOB), key=lambda p: (p.parent.name, p.name))
+        sealed = [b for b in bundles if (b / "persisted_boundary.json").is_file()]
+        newest = sealed[-1] if sealed else None  # the consumer still proves its cursor with it
+        for bundle in bundles:
+            fetched = bundle.parent.name.removeprefix("date=")
+            if not fetched < cutoff:
+                continue
+            days = _bundle_days(bundle)
+            if (bundle not in sealed or bundle == newest or days is None
+                    or bundle.name.removeprefix("bundle-") in pin_runs
+                    or any(d in pin_dates or self._held_by_minute_store(d) for d in days or {fetched})):
+                kept += 1
+                continue
+            doomed.append(bundle)
+        items = len(partitions) + len(bundles)
+        out.update(cutoff=cutoff, kept_past_retention=kept, would_delete_partitions=len(doomed),
+                   would_delete_bytes=sum(_tree_size(p) for p in doomed),
+                   delete_share=(len(doomed) / items) if items else 0.0)
+        return doomed
+
+    def _apply_components(self, doomed: list[Path], out: dict[str, Any]) -> None:
+        if out.get("blocked"):
+            return
+        root = self.keyed_root
+        # Finish removals that were interrupted after their rename below.
+        for pattern in (f"raw/*/{VOLUME_COMPONENTS_DATASET}/{_PRUNING_PREFIX}*",
+                        f"normalized/{VOLUME_COMPONENTS_DATASET}/{_PRUNING_PREFIX}*",
+                        f"raw/*/tw_price_daily/date=*/{_PRUNING_PREFIX}bundle-volume-components-*"):
+            for leftover in root.glob(pattern):
+                shutil.rmtree(leftover)
+        for path in doomed:
+            size = _tree_size(path)
+            renamed = path.with_name(_PRUNING_PREFIX + path.name)
+            path.rename(renamed)
+            shutil.rmtree(renamed)
+            out["deleted_partitions"] += 1
+            out["deleted_bytes"] += size
+            if path.name.startswith("bundle-") and not any(path.parent.iterdir()):
+                path.parent.rmdir()
+        out.update(volume_components_usage(root))
+
     # ----- report ------------------------------------------------------------------------------------
     def _fill_plan_report(self, stores: dict[str, Any], bars: dict[str, Any] | None, snap: dict[str, Any] | None,
                           keyed: dict[str, Any]) -> None:
@@ -488,6 +606,36 @@ class RetentionSweeper:
                  pinned_dates_kept=len(keyed["pinned_kept"]), pinned_dates_kept_sample=keyed["pinned_kept"][:SAMPLE_LIMIT],
                  datasets={n: {"partitions": len(v["partitions"]), "bytes": v["bytes"]} for n, v in keyed["datasets"].items()},
                  delete_share=(keyed["past"] / keyed["partitions"]) if keyed["partitions"] else 0.0)
+
+
+def _sealed_run_file(path: Path) -> bool:
+    """A complete run file: a .jsonl[.gz] whose last line ends (a torn or temporary file does not)."""
+    try:
+        if path.name.endswith(".jsonl.gz"):
+            with gzip.open(path, "rb") as handle:
+                data = handle.read()
+        elif path.name.endswith(".jsonl"):
+            data = path.read_bytes()
+        else:
+            return False
+    except (OSError, EOFError, zlib.error):
+        return False
+    return data.endswith(b"\n")
+
+
+def _bundle_days(bundle: Path) -> set[str] | None:
+    """Trade dates of a cached bundle's rows (empty for an empty receipt); None when they cannot be known."""
+    try:
+        items = json.loads((bundle / "manifest.json").read_text(encoding="utf-8"))["items"]
+        days = set()
+        for item in items:
+            found = _COMPONENT_DAY_RE.search(str(item["item_id"]))
+            if not found:
+                return None
+            days.add(found.group(1))
+        return days
+    except (OSError, ValueError, KeyError, TypeError):
+        return None
 
 
 def _empty_store() -> dict[str, Any]:

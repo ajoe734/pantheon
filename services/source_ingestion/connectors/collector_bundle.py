@@ -29,6 +29,7 @@ from __future__ import annotations
 import gzip
 import hashlib
 import json
+import logging
 import os
 import re
 import shutil
@@ -91,6 +92,9 @@ MAX_MANIFEST_BYTES = WHOLE_MARKET_DAY_MAX_ROWS * MANIFEST_ITEM_BYTES_CEILING  # 
 MAX_RAW_BYTES = 32 * 1024 * 1024
 COLLECTOR_SOURCE_TYPES = frozenset({"social", "news", "paper", "macro", "filing", "market"})
 COLLECTOR_BUNDLE_ROOT_ENV = "PANTHEON_COLLECTOR_BUNDLE_ROOT"
+
+
+logger = logging.getLogger(__name__)
 
 
 class MarketTimeEvidenceError(SourceEvidenceError):
@@ -3373,6 +3377,12 @@ class CollectorBundleAdapter:
         return self.pull(cursor=cursor, trace_id=trace_id)
 
     # -- raw storage -----------------------------------------------------------
+    @staticmethod
+    def _is_empty_component_bundle(bundle: VerifiedBundle) -> bool:
+        """A complete components bundle with no row left to store; the store itself proves it."""
+        return (bundle.run_id.startswith(VOLUME_COMPONENT_RUN_PREFIX)
+                and bundle.status == "complete" and not bundle.items)
+
     def _raw_bundle_path(self, bundle: VerifiedBundle) -> Path:
         return (self._raw_root() / "raw" / _slug(self.connector_id) / _slug(self.dataset)
                 / f"date={bundle.date}" / f"bundle-{bundle.run_id}")
@@ -3386,6 +3396,8 @@ class CollectorBundleAdapter:
         # scheduler/pipeline's existing persistence checks. Raw caching and
         # legacy eager pulls never create this receipt.
         bundle_dir = self._raw_bundle_path(bundle)
+        if self._is_empty_component_bundle(bundle) and not bundle_dir.is_dir():
+            return
         if (
             not bundle_dir.is_dir()
             and self._is_survivorship_aux_bundle(bundle)
@@ -3685,7 +3697,17 @@ class CollectorBundleAdapter:
                     for line in handle:
                         row = (json.loads(line).get("metadata") or {}).get("normalized_row") or {}
                         stored.add(row.get("item_content_sha256"))
-        return replace(bundle, items=tuple(row for row in rows if sha(row) not in stored))
+        kept = tuple(row for row in rows if sha(row) not in stored)
+        if kept:
+            from ..retention import volume_components_usage
+
+            usage = volume_components_usage(self._raw_root())
+            if usage["capacity_full"]:
+                # Nothing is deleted and nothing more is stored; price bundles behind this one still flow.
+                # The collector keeps its copy, and affected days stay pending until republished.
+                logger.error("volume components not stored for %s: capacity full %s", bundle.run_id, usage)
+                kept = ()
+        return replace(bundle, items=kept)
 
     def _find_persisted_identical_bundle(
         self,
@@ -3858,6 +3880,8 @@ class CollectorBundleAdapter:
 
     def _write_raw(self, plan: Sequence[tuple[VerifiedBundle, Mapping[str, Any]]], records: Sequence[SourceRecord]) -> None:
         for bundle, _ in plan:
+            if self._is_empty_component_bundle(bundle):
+                continue  # nothing to store: no empty receipt directory to accumulate
             target = self._raw_bundle_path(bundle)
             target.mkdir(parents=True, exist_ok=True)
             # Raw files are written per verified item (windowed pulls verify a bundle in

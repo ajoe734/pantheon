@@ -158,7 +158,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     run_p.add_argument("--run-id", default=None, help="Explicit run ID (defaults to UTC timestamp)")
     run_p.add_argument(
         "--volume-components", action="store_true",
-        help="Manual run of the TWSE odd-lot, fixed-price and block volume reports (needs --symbols and dates)",
+        help="One-off run of the TWSE odd-lot, fixed-price and block volume reports (needs --symbols and dates)",
     )
     run_p.add_argument("--symbols", default=None, help="Comma-separated minute-bar symbols for --volume-components")
 
@@ -330,7 +330,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         return 0 if result.get("ok") else 2
 
     if args.command == "capture-close":
-        from .runner import capture_post_close_suspension, capture_same_day_close
+        from .runner import capture_post_close_suspension, capture_same_day_close, capture_volume_components
 
         try:
             now_dt = (
@@ -360,10 +360,20 @@ def main(argv: Sequence[str] | None = None) -> int:
                     "sources": {},
                 }
                 suspension_retry = True
+            try:
+                components = capture_volume_components(runner, now=now_dt)
+                components_payload = components.to_dict()
+                components_retry = components.retry_needed
+            except Exception as exc:  # noqa: BLE001 - same rule as above
+                components_payload = {"trade_date": result.trade_date, "state": f"failed:{type(exc).__name__}",
+                                      "sources": {}}
+                components_retry = True
         payload = result.to_dict()
         payload["post_close_suspension"] = suspension_payload
+        if components_payload["state"] not in {"outside_window", "not_trading_day"}:
+            payload["volume_components"] = components_payload
         print(json.dumps(payload, indent=2, sort_keys=True))
-        return 2 if result.retry_needed or suspension_retry else 0
+        return 2 if result.retry_needed or suspension_retry or components_retry else 0
 
     if args.command == "backfill":
         now_iso = utc_iso()

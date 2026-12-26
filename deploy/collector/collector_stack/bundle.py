@@ -264,6 +264,22 @@ class BundleWriter:
         status: str,
         bundle_sha256: str,
     ) -> None:
+        # Price timers and the components run publish from separate processes.
+        with self.state_store.transaction():
+            self._rewrite_index(
+                source_id=source_id, date_str=date_str, run_id=run_id, finished_at=finished_at,
+                status=status, bundle_sha256=bundle_sha256)
+
+    def _rewrite_index(
+        self,
+        *,
+        source_id: str,
+        date_str: str,
+        run_id: str,
+        finished_at: str,
+        status: str,
+        bundle_sha256: str,
+    ) -> None:
         index_path = self.bundles_dir / "index.json"
         existing: list[dict[str, Any]] = []
         if index_path.is_file():
@@ -816,7 +832,30 @@ def prune_bundles(
                     result.removed.append(bdir)
             if not any(date_dir.iterdir()):
                 date_dir.rmdir()
+    _drop_pruned_component_entries(Path(root_dir))
     return result
+
+
+def _drop_pruned_component_entries(root: Path) -> None:
+    """Remove index entries of volume-component bundles that no longer exist, so the index stays bounded.
+
+    Judged by what is on disk, so a prune stopped before this step is finished by the next one. Entries of
+    other runs are left as they are.
+    """
+    bundles_dir = root / "bundles"
+    index_path = bundles_dir / "index.json"
+    with CollectorStateStore(root / "state" / "collector-state.json").transaction():
+        try:
+            entries = json.loads(index_path.read_text(encoding="utf-8"))["bundles"]
+            kept = [
+                e for e in entries
+                if not str(e.get("run_id") or "").startswith("volume-components-")
+                or (bundles_dir / str(e["source_id"]) / str(e["date"]) / str(e["run_id"]) / "manifest.json").is_file()
+            ]
+        except (OSError, ValueError, KeyError, TypeError, AttributeError):
+            return  # no index, or one this cannot read: leave it
+        if len(kept) != len(entries):
+            _atomic_write_json(index_path, {"bundles": kept})
 
 
 def prune_expired_bundles(
