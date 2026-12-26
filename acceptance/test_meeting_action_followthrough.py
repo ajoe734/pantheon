@@ -1861,3 +1861,169 @@ def test_meeting_probe_replay_multi_return_human_and_viewer_negative(tmp_path):
     out_tampered = json.loads(res_tampered.stdout)
     assert res_tampered.returncode == 1 and out_tampered["verdict"] == "violation"
     assert any(f.startswith("evidence_unresolved:") for f in out_tampered["failed"])
+
+
+def _resumed_human_replay_bundle():
+    """Build --replay bundle matching Codex's multi-round human-input reproduction."""
+    d = resumed_return_chain(human=True)
+    t = d[TP]
+    t["human_input"] = copy.deepcopy(t["lifecycle_history"][6]["human_input"])
+
+    def to_historical_receipt(nid, revision, action):
+        saved = next(n for n in t["evidence_notes"] if n["note_id"] == nid)
+        srefs = list(saved.get("source_refs") or [])
+        return {
+            "note_id": nid, "revision": revision, "action": action, "current": False,
+            "tenant_id": saved["tenant_id"], "ticket_id": saved["ticket_id"],
+            "actor_id": saved["actor_id"], "checksum": saved["checksum"],
+            "source_refs_count": len(srefs), "source_refs_digest": maf._digest(srefs),
+            "body_present": True, "body_bytes": len(saved["body"].encode("utf-8")),
+            "digest_verified": True,
+        }
+
+    t["historical_evidence_receipts"] = [
+        to_historical_receipt("note-input", 2, "provide_input"),
+        to_historical_receipt("note-result", 3, "submit"),
+    ]
+    t["evidence_notes"] = [
+        n for n in t["evidence_notes"] if n["note_id"] in {"note-signed-input", "note-corrected"}
+    ]
+    h = hosted()
+    list_path = "/api/v1/research/tickets?meeting_linked=true&meeting_type=MT-1&subject_ref=pool%3Apersona-6507750312870d03a241&page_size=24"
+    viewer_responses = {**h["viewer"], list_path: {"data": [], "page_info": {"next_page_token": None}}}
+    return {
+        "input_source": "synthetic_multi_round_human_replay",
+        "m1": M1,
+        "m2": M2,
+        "scope": list(SCOPE),
+        "packet_ids": [PID, RPID],
+        "operator_responses": d,
+        "viewer_responses": viewer_responses,
+    }
+
+
+def test_multi_round_human_input_replay_passes_and_validates_later_round(tmp_path):
+    bundle = _resumed_human_replay_bundle()
+    res = _run_maf_replay_cli(tmp_path, json.dumps(bundle))
+    out = json.loads(res.stdout)
+    assert res.returncode == 0, out
+    assert out["passed"] is True and out["verdict"] == "passed"
+    assert out["failed"] == [] and out["unavailable"] == []
+    assert out["viewer_negative"]["denied_ticket_ids"] == [TID]
+    assert out["verification_boundary"]["evidence_mode"] == "deterministic_replay"
+    assert out["verification_boundary"]["hosted_acceptance_claim"] is False
+    assert "Measured component result" not in res.stdout
+    assert "Component report" not in res.stdout
+
+
+def _drop_note(t, nid):
+    t["evidence_notes"] = [n for n in t["evidence_notes"] if n["note_id"] != nid]
+
+
+def _spoof_v6_receipt(t):
+    saved = next(n for n in t["evidence_notes"] if n["note_id"] == "note-signed-input")
+    srefs = list(saved.get("source_refs") or [])
+    _drop_note(t, "note-signed-input")
+    t["historical_evidence_receipts"].append({
+        "note_id": "note-signed-input", "revision": 6, "action": "provide_input", "current": False,
+        "tenant_id": saved["tenant_id"], "ticket_id": saved["ticket_id"],
+        "actor_id": saved["actor_id"], "checksum": saved["checksum"],
+        "source_refs_count": len(srefs), "source_refs_digest": maf._digest(srefs),
+        "body_present": True, "body_bytes": len(saved["body"].encode("utf-8")),
+        "digest_verified": True,
+    })
+
+
+def _edit_note(t, nid, **updates):
+    next(n for n in t["evidence_notes"] if n["note_id"] == nid).update(**updates)
+
+
+def _edit_receipt(t, nid, **updates):
+    next(r for r in t["historical_evidence_receipts"] if r["note_id"] == nid).update(**updates)
+
+
+@pytest.mark.parametrize("mutate,verdict,bucket,expected", [
+    (lambda d: _drop_note(d[TP], "note-signed-input"), "unavailable", "unavailable", f"Research:evidence_notes:{TID}:note-signed-input"),
+    (lambda d: _spoof_v6_receipt(d[TP]), "unavailable", "unavailable", f"Research:evidence_notes:{TID}:note-signed-input"),
+    (lambda d: _edit_note(d[TP], "note-signed-input", actor_id="other-human"), "violation", "failed", f"evidence_unresolved:{TID}:note-signed-input"),
+    (lambda d: _edit_note(d[TP], "note-signed-input", checksum="0" * 64), "violation", "failed", f"evidence_unresolved:{TID}:note-signed-input"),
+    (lambda d: d[TP]["lifecycle_history"][6].update(revision=2), "violation", "failed", f"human_input_revision_unbound:{TID}"),
+    (lambda d: d[TP]["lifecycle_history"][6].update(revision=5), "violation", "failed", f"human_input_revision_unbound:{TID}"),
+    (lambda d: d[TP]["lifecycle_history"][6].update(revision=True), "violation", "failed", f"human_input_revision_unbound:{TID}"),
+    (lambda d: d[TP]["lifecycle_history"][6].update(revision=99), "violation", "failed", f"human_input_revision_unbound:{TID}"),
+    (lambda d: d[TP]["lifecycle_history"][6].update(transitioned_by="other-human"), "violation", "failed", f"human_input_actor_mismatch:{TID}"),
+    (lambda d: d[TP]["historical_evidence_receipts"].pop(0), "unavailable", "unavailable", f"Research:evidence_notes:{TID}:note-input"),
+    (lambda d: _edit_receipt(d[TP], "note-input", actor_id="other-human"), "violation", "failed", f"evidence_unresolved:{TID}:note-input"),
+    (lambda d: _edit_receipt(d[TP], "note-input", checksum="0" * 64), "violation", "failed", f"evidence_unresolved:{TID}:note-input"),
+    (lambda d: _edit_receipt(d[TP], "note-input", revision=6), "violation", "failed", f"evidence_unresolved:{TID}:note-input"),
+])
+def test_multi_round_human_input_replay_rejects_later_and_earlier_round_defects(tmp_path, mutate, verdict, bucket, expected):
+    bundle = _resumed_human_replay_bundle()
+    mutate(bundle["operator_responses"])
+    res = _run_maf_replay_cli(tmp_path, json.dumps(bundle))
+    out = json.loads(res.stdout)
+    assert res.returncode == 1, out
+    assert out["passed"] is False and out["verdict"] == verdict, out
+    assert expected in out[bucket], (bucket, expected, out)
+    assert "Measured component result" not in res.stdout
+    assert "Component report" not in res.stdout
+
+
+def test_check_return_feedback_research_artifact_http_get_budget_and_negatives():
+    assert probe.MAX_REQUESTS == 96 and probe.MAX_SECONDS == 240
+
+    # Pure-note baseline: zero extra HTTP GETs.
+    pure_docs, _ = _multi_return_chain(with_receipts=True)
+    pure_gets = []
+
+    def pure_fetch(path):
+        if path.startswith("/api/v1/research/artifacts/"):
+            pure_gets.append(path)
+        return fetch(pure_docs)(path)
+
+    fails, unavailable = [], []
+    maf.check_return_feedback({}, {}, [pure_docs[TP]], SCOPE, fails, unavailable, fetch=pure_fetch)
+    assert fails == [] and unavailable == [] and pure_gets == []
+
+    # Two submit/return rounds each carrying 1 research_artifact: exact +2 extra GETs.
+    art_docs, _ = _multi_return_chain(with_receipts=True)
+    t = art_docs[TP]
+    art1_chk, art3_chk = "a" * 64, "b" * 64
+    art1_ref = {"kind": "research_artifact", "artifact_id": "art-v1", "tenant_id": SCOPE[0], "checksum": art1_chk}
+    art3_ref = {"kind": "research_artifact", "artifact_id": "art-v3", "tenant_id": SCOPE[0], "checksum": art3_chk}
+    for ev in t["lifecycle_history"]:
+        if ev.get("action") in {"submit", "return"} and ev.get("revision") in {1, 2}:
+            ev["evidence_refs"].append(copy.deepcopy(art1_ref))
+        elif ev.get("action") in {"submit", "return"} and ev.get("revision") in {3, 4}:
+            ev["evidence_refs"].append(copy.deepcopy(art3_ref))
+    art_docs["/api/v1/research/artifacts/art-v1"] = {
+        "data": {"artifact_id": "art-v1", "tenant_id": SCOPE[0], "checksum": art1_chk, "summary": "v1 result"}
+    }
+    art_docs["/api/v1/research/artifacts/art-v3"] = {
+        "data": {"artifact_id": "art-v3", "tenant_id": SCOPE[0], "checksum": art3_chk, "summary": "v3 result"}
+    }
+    artifact_gets = []
+
+    def counting_fetch(path):
+        if path.startswith("/api/v1/research/artifacts/"):
+            artifact_gets.append(path)
+        return fetch(art_docs)(path)
+
+    fails, unavailable = [], []
+    maf.check_return_feedback({}, {}, [t], SCOPE, fails, unavailable, fetch=counting_fetch)
+    assert fails == [] and unavailable == []
+    assert artifact_gets == ["/api/v1/research/artifacts/art-v1", "/api/v1/research/artifacts/art-v3"]
+
+    # Missing research_artifact fails closed as unavailable.
+    missing_docs = copy.deepcopy(art_docs)
+    missing_docs["/api/v1/research/artifacts/art-v1"] = {"http_error": 404}
+    fails, unavailable = [], []
+    maf.check_return_feedback({}, {}, [missing_docs[TP]], SCOPE, fails, unavailable, fetch=fetch(missing_docs))
+    assert fails == [] and f"Research:artifact:{TID}:art-v1:http_404" in unavailable
+
+    # Tampered research_artifact checksum fails closed as violation.
+    tampered_docs = copy.deepcopy(art_docs)
+    tampered_docs["/api/v1/research/artifacts/art-v3"]["data"]["checksum"] = "c" * 64
+    fails, unavailable = [], []
+    maf.check_return_feedback({}, {}, [tampered_docs[TP]], SCOPE, fails, unavailable, fetch=fetch(tampered_docs))
+    assert f"evidence_unresolved:{TID}:art-v3" in fails and unavailable == []

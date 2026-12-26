@@ -551,6 +551,9 @@ def _human_observed(t, fails, unavailable, fetch):
     if (t.get("meeting_action") or {}).get("assignee_kind") == "human":
         return bool(_event(t, "submit"))
     events = _rows(t.get("lifecycle_history"))
+    observed = False
+    last_provide_rev = 0
+    ticket_rev = t.get("revision")
     for i, request in enumerate(events):
         if request.get("action") != "request_input":
             continue
@@ -567,12 +570,21 @@ def _human_observed(t, fails, unavailable, fetch):
         if not human or not req.get("reason"):
             fails.append(f"human_request_unbound:{t['ticket_id']}")
             continue
+        req_rev = request.get("revision")
         for j in range(i + 1, len(events)):
             event = events[j]
             if event.get("action") == "request_input":
                 break
             if event.get("action") != "provide_input":
                 continue
+            ev_rev = event.get("revision")
+            if (type(ev_rev) is not int or ev_rev < 1
+                    or (type(req_rev) is int and ev_rev <= req_rev)
+                    or ev_rev <= last_provide_rev
+                    or (type(ticket_rev) is int and ev_rev > ticket_rev)):
+                fails.append(f"human_input_revision_unbound:{t['ticket_id']}")
+                continue
+            last_provide_rev = ev_rev
             supplied = event.get("human_input") or {}
             provider = event.get("transitioned_by")
             if (not provider or supplied.get("provided_by") != provider
@@ -580,12 +592,14 @@ def _human_observed(t, fails, unavailable, fetch):
                     or provider in {"consultation-svc", "persona-pool-cycle", t.get("owner")}):
                 fails.append(f"human_input_actor_mismatch:{t['ticket_id']}")
                 continue
+            fails_before, unavail_before = len(fails), len(unavailable)
             _evidence(t, supplied.get("evidence_refs"), provider, fails, unavailable, fetch,
-                      expected_revision=event.get("revision"), expected_action="provide_input")
-            if any(e.get("action") == "submit" and e.get("accountable_owner") == t.get("owner")
-                   for e in events[j + 1:]):
-                return True
-    return False
+                      expected_revision=ev_rev, expected_action="provide_input")
+            if (len(fails) == fails_before and len(unavailable) == unavail_before
+                    and any(e.get("action") == "submit" and e.get("accountable_owner") == t.get("owner")
+                            for e in events[j + 1:])):
+                observed = True
+    return observed
 
 
 def check_pending_recipient(t, fetch, fails, unavailable):
