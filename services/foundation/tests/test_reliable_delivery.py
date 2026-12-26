@@ -1058,6 +1058,164 @@ class JsonValueEqualityAndBatchVerifyTest(unittest.TestCase):
             self.assertTrue(d_newer.exists())
             self.assertTrue(d_target.exists())
 
+    def test_surrogate_pairs_and_lone_surrogates_in_json_helpers(self):
+        import json
+
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+
+            # 1. Valid surrogate pair key (json.dumps escapes rocket emoji as \ud83d\ude80)
+            pair_ob = root / "pair_ob.json"
+            pair_ob.write_text(
+                json.dumps(
+                    {
+                        "schema_version": "unknown",
+                        "pending": [{"id": "p1"}],
+                        "🚀": 1,
+                    },
+                    ensure_ascii=True,
+                ),
+                encoding="utf-8",
+            )
+            info = inspect_json_object_file(
+                pair_ob, collect_top_level_keys=True, inspect_outbox_pending=True
+            )
+            self.assertEqual(info["status"], "valid")
+            self.assertEqual(info["schema_version"], "unknown")
+            self.assertFalse(info["pending_empty"])
+            self.assertFalse(info["has_duplicate_keys"])
+            self.assertEqual(info["keys"], ["schema_version", "pending", "🚀"])
+
+            # 2. Surrogate pair straddling a 4096-byte chunk boundary
+            chunk_ob = root / "chunk_ob.json"
+            prefix = '{"schema_version":"paper_lifecycle_telemetry_outbox.v1","pending":[],"pad":"'
+            # Place the opening backslash of \ud83d\ude80 right before byte 4096.
+            pad_len = 4096 - len(prefix) - 4 - 8
+            chunk_ob.write_text(
+                f'{prefix}{"a" * pad_len}","\\ud83d\\ude80":1}}',
+                encoding="utf-8",
+            )
+            cinfo = inspect_json_object_file(
+                chunk_ob,
+                collect_top_level_keys=True,
+                inspect_outbox_pending=True,
+                chunk_size=4096,
+            )
+            self.assertEqual(cinfo["status"], "valid")
+            self.assertTrue(cinfo["pending_empty"])
+            self.assertIn("🚀", cinfo["keys"])
+
+            # 3. Duplicate key across literal and escaped surrogate pair (both orders)
+            for fname, text in (
+                (
+                    "dup_lit_esc.json",
+                    '{"schema_version":"paper_lifecycle_telemetry_outbox.v1",'
+                    '"pending":[],"🚀":1,"\\ud83d\\ude80":2}',
+                ),
+                (
+                    "dup_esc_lit.json",
+                    '{"schema_version":"paper_lifecycle_telemetry_outbox.v1",'
+                    '"pending":[],"\\ud83d\\ude80":1,"🚀":2}',
+                ),
+            ):
+                p = root / fname
+                p.write_text(text, encoding="utf-8")
+                dinfo = inspect_json_object_file(
+                    p, collect_top_level_keys=True, inspect_outbox_pending=True
+                )
+                self.assertEqual(dinfo["status"], "valid", fname)
+                self.assertTrue(dinfo["has_duplicate_keys"], fname)
+                self.assertFalse(dinfo["pending_empty"], fname)
+
+            # 4. Complete JSON with lone high/low surrogates fails closed as unreadable
+            for fname, text in (
+                (
+                    "lone_high_key.json",
+                    '{"schema_version":"paper_lifecycle_telemetry_outbox.v1",'
+                    '"pending":[],"\\ud83d":1}',
+                ),
+                (
+                    "lone_low_key.json",
+                    '{"schema_version":"paper_lifecycle_telemetry_outbox.v1",'
+                    '"pending":[],"\\ude80":1}',
+                ),
+                (
+                    "lone_high_before_pair.json",
+                    '{"schema_version":"paper_lifecycle_telemetry_outbox.v1",'
+                    '"pending":[],"\\ud83d\\ud83d\\ude80":1}',
+                ),
+                (
+                    "lone_high_val.json",
+                    '{"schema_version":"paper_lifecycle_telemetry_outbox.v1",'
+                    '"pending":[],"note":"\\ud83d"}',
+                ),
+            ):
+                p = root / fname
+                p.write_text(text, encoding="utf-8")
+                linfo = inspect_json_object_file(
+                    p, collect_top_level_keys=True, inspect_outbox_pending=True
+                )
+                self.assertEqual(linfo["status"], "unreadable", fname)
+                self.assertFalse(linfo["pending_empty"], fname)
+
+            # 5. Truncated or invalid \uZZZZ after high surrogate remains invalid
+            for fname, text in (
+                ("trunc_after_high.json", '{"\\ud83d": 1'),
+                ("bad_hex_after_high.json", '{"\\ud83d\\uZZZZ": 1}'),
+            ):
+                p = root / fname
+                p.write_text(text, encoding="utf-8")
+                self.assertEqual(
+                    inspect_json_object_file(
+                        p, collect_top_level_keys=True, inspect_outbox_pending=True
+                    )["status"],
+                    "invalid",
+                    fname,
+                )
+
+            # 6. verify_json_object_entries: valid pair, dup lit/esc, concat last-wins, lone, bad hex
+            v_pair = root / "v_pair.json"
+            v_pair.write_text('{"\\ud83d\\ude80":{"id":"🚀"}}', encoding="utf-8")
+            self.assertEqual(
+                verify_json_object_entries(
+                    v_pair,
+                    lambda batch: batch == [("🚀", {"id": "🚀"})],
+                ),
+                ("verified", 1),
+            )
+
+            v_dup = root / "v_dup.json"
+            v_dup.write_text('{"🚀":{"v":1},"\\ud83d\\ude80":{"v":2}}', encoding="utf-8")
+            self.assertEqual(
+                verify_json_object_entries(v_dup, lambda _b: True),
+                ("duplicate_key", 0),
+            )
+
+            v_concat = root / "v_concat.json"
+            v_concat.write_text('{"🚀":{"v":1}}\n{"\\ud83d\\ude80":{"v":2}}', encoding="utf-8")
+            self.assertEqual(
+                verify_json_object_entries(
+                    v_concat,
+                    lambda batch: batch == [("🚀", {"v": 2})],
+                    allow_concatenated_objects=True,
+                ),
+                ("verified", 1),
+            )
+
+            for fname, text, expected in (
+                ("v_lone_high.json", '{"\\ud83d":{"v":1}}', ("unreadable", 0)),
+                ("v_lone_low.json", '{"\\ude80":{"v":1}}', ("unreadable", 0)),
+                ("v_lone_high_pair.json", '{"\\ud83d\\ud83d\\ude80":{"v":1}}', ("unreadable", 0)),
+                ("v_bad_hex.json", '{"\\ud83d\\uZZZZ":{"v":1}}', ("invalid", 0)),
+            ):
+                p = root / fname
+                p.write_text(text, encoding="utf-8")
+                self.assertEqual(
+                    verify_json_object_entries(p, lambda _b: True),
+                    expected,
+                    fname,
+                )
+
 
 if __name__ == "__main__":
     unittest.main()

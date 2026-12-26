@@ -913,6 +913,110 @@ class TestPaperFleetReconcilerEnvBuilder(unittest.TestCase):
             self.assertTrue(dup_after.exists())
             self.assertTrue(excess_keys.exists())
 
+    def test_reconcile_once_handles_surrogate_pair_and_lone_surrogate_retired_outbox_temps(
+        self,
+    ) -> None:
+        from paper_fleet_reconciler import PaperFleetReconciler, _binding_state_filename
+
+        now_ns = time.time_ns()
+        old_ns = now_ns - 48 * 3600 * 10**9
+
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            store = _unit_leader_store()
+
+            # Exact Codex P2 repro: json.dumps emits \ud83d\ude80 for rocket emoji key.
+            unknown_pair = root / f"{_binding_state_filename('aaa-unknown-pair')}.lifecycle-outbox.json.{uuid.uuid4().hex}.tmp"
+            unknown_pair.write_text(
+                json.dumps(
+                    {
+                        "schema_version": "unknown",
+                        "pending": [{"id": "p1"}],
+                        "🚀": 1,
+                    },
+                    ensure_ascii=True,
+                ),
+                encoding="utf-8",
+            )
+            os.utime(unknown_pair, ns=(old_ns, old_ns))
+
+            dup_pair = root / f"{_binding_state_filename('bbb-dup-pair')}.lifecycle-outbox.json.{uuid.uuid4().hex}.tmp"
+            dup_pair.write_text(
+                '{"schema_version":"paper_lifecycle_telemetry_outbox.v1",'
+                '"pending":[],"🚀":1,"\\ud83d\\ude80":2}',
+                encoding="utf-8",
+            )
+            os.utime(dup_pair, ns=(old_ns, old_ns))
+
+            lone_surr = root / f"{_binding_state_filename('ccc-lone-surr')}.lifecycle-outbox.json.{uuid.uuid4().hex}.tmp"
+            lone_surr.write_text(
+                '{"schema_version":"paper_lifecycle_telemetry_outbox.v1",'
+                '"pending":[],"\\ud83d":1}',
+                encoding="utf-8",
+            )
+            os.utime(lone_surr, ns=(old_ns, old_ns))
+
+            normal_r1 = root / f"{_binding_state_filename('zzz-normal-1')}.lifecycle-outbox.json.{uuid.uuid4().hex}.tmp"
+            normal_r1.write_text(
+                json.dumps(
+                    {
+                        "schema_version": "paper_lifecycle_telemetry_outbox.v1",
+                        "pending": [],
+                    }
+                ),
+                encoding="utf-8",
+            )
+            os.utime(normal_r1, ns=(old_ns, old_ns))
+
+            recon = PaperFleetReconciler(
+                runtime_manager_url="http://rm:8081",
+                performance_state_root=str(root),
+                poll_interval_seconds=999,
+                leader_store=store,
+                reconciler_id="surrogate-repro",
+            )
+            with patch.object(recon, "_fetch_fleet_state", return_value=([], [], [])):
+                # Round 1: must not raise UnicodeEncodeError; cleans zzz-normal-1
+                recon.reconcile_once()
+                self.assertTrue(unknown_pair.exists())
+                self.assertTrue(dup_pair.exists())
+                self.assertTrue(lone_surr.exists())
+                self.assertFalse(normal_r1.exists())
+
+                # Round 2: new normal retired candidate added (via retired binding cleanup)
+                retired_b2 = _make_binding("zzz-normal-2", status="retired")
+                b2_outbox = root / f"{_binding_state_filename('zzz-normal-2')}.lifecycle-outbox.json"
+                b2_outbox.write_text(
+                    json.dumps(
+                        {
+                            "schema_version": "paper_lifecycle_telemetry_outbox.v1",
+                            "pending": [],
+                        }
+                    ),
+                    encoding="utf-8",
+                )
+                os.utime(b2_outbox, ns=(old_ns, old_ns))
+                b2_tmp = b2_outbox.with_name(f"{b2_outbox.name}.{uuid.uuid4().hex}.tmp")
+                b2_tmp.write_text(
+                    json.dumps(
+                        {
+                            "schema_version": "paper_lifecycle_telemetry_outbox.v1",
+                            "pending": [],
+                        }
+                    ),
+                    encoding="utf-8",
+                )
+                os.utime(b2_tmp, ns=(old_ns, old_ns))
+                with patch.object(
+                    recon, "_fetch_fleet_state", return_value=([], ["zzz-normal-2"], [retired_b2])
+                ):
+                    recon.reconcile_once()
+                self.assertTrue(unknown_pair.exists())
+                self.assertTrue(dup_pair.exists())
+                self.assertTrue(lone_surr.exists())
+                self.assertFalse(b2_tmp.exists())
+                self.assertFalse(b2_outbox.exists())
+
     def test_retirement_keeps_legacy_ledger_until_successor_adopts(self) -> None:
         from paper_fleet_reconciler import PaperFleetReconciler, _binding_state_filename
 

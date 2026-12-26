@@ -292,14 +292,19 @@ class ReconciliationDriftStore:
         finally:
             os.close(fd)
 
-    @staticmethod
-    def _open_exclusive_temp(path: Path) -> tuple[int, Path]:
+    _FALLBACK_TEMP_SLOTS: tuple[str, ...] = ("fallback", "fallbk02")
+
+    @classmethod
+    def _open_exclusive_temp(cls, path: Path) -> tuple[int, Path]:
         """Open a fresh exclusive temp sibling without truncating retained temps or symlinks.
 
         Prefers deterministic ``<name>.tmp`` and ``.<name>.tmp`` when free; when
         both are occupied (e.g., retained valid differing recovery siblings or
-        symlinks), falls back to a collision-safe ``.<name>.<32-hex>.tmp`` name
-        recognized by ``_is_stale_temp_candidate`` and ``sweep_local_temp``.
+        symlinks), reuses a bounded fallback slot (``.<name>.fallback.tmp`` or
+        ``.<name>.fallbk02.tmp``, both matching ``_STALE_TEMP_NAMED`` and
+        ``sweep_local_temp``) under the caller-held exclusive store lock. Only
+        regular non-symlink fallback files are unlinked and recreated, bounding
+        interrupted fallback leftovers to at most one file per store target.
         """
         flags = os.O_CREAT | os.O_EXCL | os.O_WRONLY
         for candidate in (
@@ -310,8 +315,29 @@ class ReconciliationDriftStore:
                 return os.open(candidate, flags, 0o666), candidate
             except FileExistsError:
                 continue
-        for _ in range(32):
-            candidate = path.with_name(f".{path.name}.{uuid.uuid4().hex}.tmp")
+        for slot in cls._FALLBACK_TEMP_SLOTS:
+            candidate = path.with_name(f".{path.name}.{slot}.tmp")
+            try:
+                return os.open(candidate, flags, 0o666), candidate
+            except FileExistsError:
+                pass
+            try:
+                info = os.lstat(candidate)
+            except FileNotFoundError:
+                try:
+                    return os.open(candidate, flags, 0o666), candidate
+                except FileExistsError:
+                    continue
+            except OSError:
+                continue
+            if not stat.S_ISREG(info.st_mode):
+                continue
+            try:
+                os.unlink(candidate)
+            except FileNotFoundError:
+                pass
+            except OSError:
+                continue
             try:
                 return os.open(candidate, flags, 0o666), candidate
             except FileExistsError:

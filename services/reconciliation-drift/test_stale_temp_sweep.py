@@ -1145,3 +1145,137 @@ def test_reconciliation_drift_repeated_interruption_and_restart_preserves_both_s
     assert sym1.is_symlink() and sym2.is_symlink()
     assert link_target.read_text(encoding="utf-8") == "keep-me"
     assert {n for n in _files(sym_dir) if n.endswith(".tmp")} == {sym1.name, sym2.name}
+
+
+def test_reconciliation_drift_fallback_temp_count_is_bounded_across_consecutive_crashes(
+    tmp_path,
+):
+    import subprocess
+    import time
+    from scripts.measure_hosted_storage import sweep_local_temp
+
+    now_ns = time.time_ns()
+    min_ns = 60 * 10**9
+    hour_ns = 3600 * 10**9
+    store_file = SERVICE_DIR / "store.py"
+
+    def _crash_before_replace(case_dir: Path, eval_id: str) -> None:
+        script = (
+            "import importlib.util, os, sys\n"
+            "for entry in (sys.argv[1], sys.argv[2]):\n"
+            "    if entry not in sys.path:\n"
+            "        sys.path.insert(0, entry)\n"
+            "spec = importlib.util.spec_from_file_location('rd_child_cap', sys.argv[3])\n"
+            "mod = importlib.util.module_from_spec(spec)\n"
+            "sys.modules[spec.name] = mod\n"
+            "spec.loader.exec_module(mod)\n"
+            "mod.os.replace = lambda _src, _dst: os._exit(99)\n"
+            "s = mod.ReconciliationDriftStore(sys.argv[4])\n"
+            "s.put_evaluation({'evaluation_id': sys.argv[5]})\n"
+        )
+        proc = subprocess.run(
+            [
+                sys.executable,
+                "-c",
+                script,
+                str(SERVICE_DIR),
+                str(REPO_ROOT),
+                str(store_file),
+                str(case_dir),
+                eval_id,
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert proc.returncode == 99, (proc.returncode, proc.stdout, proc.stderr)
+
+    # 1. Exact Codex P1 repro: write e0, crash e1..e6 before os.replace -> temp count 1,2,3,3,3,3
+    case_dir = tmp_path / "bounded_crashes"
+    case_dir.mkdir()
+    target = case_dir / "drift_evaluations.json"
+    tmp1 = case_dir / "drift_evaluations.json.tmp"
+    tmp2 = case_dir / ".drift_evaluations.json.tmp"
+    fallback1 = case_dir / ".drift_evaluations.json.fallback.tmp"
+    fallback2 = case_dir / ".drift_evaluations.json.fallbk02.tmp"
+
+    store_mod.ReconciliationDriftStore(case_dir).put_evaluation({"evaluation_id": "e0"})
+    assert set(json.loads(target.read_text(encoding="utf-8"))) == {"e0"}
+
+    expected_counts = [1, 2, 3, 3, 3, 3]
+    raw_tmp1: bytes | None = None
+    raw_tmp2: bytes | None = None
+    for idx, expected_count in enumerate(expected_counts, start=1):
+        eval_id = f"e{idx}"
+        _crash_before_replace(case_dir, eval_id)
+        tmp_names = sorted(n for n in _files(case_dir) if n.endswith(".tmp"))
+        assert len(tmp_names) == expected_count, (eval_id, tmp_names)
+        if idx == 1:
+            assert tmp_names == [tmp1.name]
+            raw_tmp1 = tmp1.read_bytes()
+            assert set(json.loads(raw_tmp1.decode("utf-8"))) == {"e0", "e1"}
+        elif idx == 2:
+            assert tmp_names == sorted([tmp1.name, tmp2.name])
+            raw_tmp2 = tmp2.read_bytes()
+            assert tmp1.read_bytes() == raw_tmp1
+            assert set(json.loads(raw_tmp2.decode("utf-8"))) == {"e0", "e2"}
+        else:
+            assert tmp_names == sorted([tmp1.name, tmp2.name, fallback1.name])
+            assert tmp1.read_bytes() == raw_tmp1
+            assert tmp2.read_bytes() == raw_tmp2
+            assert set(json.loads(fallback1.read_text(encoding="utf-8"))) == {"e0", eval_id}
+
+    # 2. Age all temps to 48h, restart, write e7 and sweep -> fallback consumed, fixed slots preserved
+    os.utime(target, ns=(now_ns - 1 * min_ns, now_ns - 1 * min_ns))
+    for p in (tmp1, tmp2, fallback1):
+        os.utime(p, ns=(now_ns - 48 * hour_ns, now_ns - 48 * hour_ns))
+    restarted = store_mod.ReconciliationDriftStore(case_dir)
+    restarted.put_evaluation({"evaluation_id": "e7"})
+    assert restarted.sweep_stale_temps() == []
+    assert set(json.loads(target.read_text(encoding="utf-8"))) == {"e0", "e7"}
+    assert tmp1.read_bytes() == raw_tmp1
+    assert tmp2.read_bytes() == raw_tmp2
+    assert not fallback1.exists()
+    assert sorted(n for n in _files(case_dir) if n.endswith(".tmp")) == sorted([tmp1.name, tmp2.name])
+
+    # 3. 48h truncated fallback temp is reclaimed by sweep_stale_temps() and recognized by sweep_local_temp
+    rd_dir = tmp_path / "reconciliation-drift"
+    rd_dir.mkdir()
+    rd_store = store_mod.ReconciliationDriftStore(rd_dir)
+    rd_store.put_evaluation({"evaluation_id": "e0"})
+    rd_fb = rd_dir / ".drift_evaluations.json.fallback.tmp"
+    rd_fb.write_text('{"e0":{"evaluation_id":"e0"', encoding="utf-8")
+    os.utime(rd_store.evaluations_path, ns=(now_ns - 1 * hour_ns, now_ns - 1 * hour_ns))
+    os.utime(rd_fb, ns=(now_ns - 48 * hour_ns, now_ns - 48 * hour_ns))
+    assert sweep_local_temp(rd_store.evaluations_path, rd_fb.name, apply=False) == "eligible"
+    assert rd_store.sweep_stale_temps(now_ns=now_ns) == [rd_fb]
+    assert not rd_fb.exists()
+
+    # 4. Symlink safety: fixed slots + fallback occupied by symlinks -> uses fallbk02 without touching symlinks
+    sym_dir = tmp_path / "three_symlinks"
+    sym_dir.mkdir()
+    keep = sym_dir / "keep.json"
+    keep.write_text("keep-me", encoding="utf-8")
+    s1 = sym_dir / "drift_evaluations.json.tmp"
+    s2 = sym_dir / ".drift_evaluations.json.tmp"
+    s3 = sym_dir / ".drift_evaluations.json.fallback.tmp"
+    s4 = sym_dir / ".drift_evaluations.json.fallbk02.tmp"
+    for sym in (s1, s2, s3):
+        sym.symlink_to(keep)
+    s_sym = store_mod.ReconciliationDriftStore(sym_dir)
+    s_sym.put_evaluation({"evaluation_id": "s1"})
+    assert set(json.loads((sym_dir / "drift_evaluations.json").read_text(encoding="utf-8"))) == {"s1"}
+    assert not s4.exists()
+    assert all(sym.is_symlink() for sym in (s1, s2, s3))
+    assert keep.read_text(encoding="utf-8") == "keep-me"
+
+    # When all 4 slots are symlinks, fail closed with FileExistsError without touching any symlink
+    s4.symlink_to(keep)
+    try:
+        s_sym.put_evaluation({"evaluation_id": "s2"})
+    except FileExistsError:
+        pass
+    else:  # pragma: no cover
+        raise AssertionError("expected FileExistsError when all temp slots are symlinks")
+    assert all(sym.is_symlink() for sym in (s1, s2, s3, s4))
+    assert keep.read_text(encoding="utf-8") == "keep-me"

@@ -291,7 +291,7 @@ def inspect_json_object_file(
 
             Returns ``(ok, captured_or_none, exceeded_limit)``.
             """
-            nonlocal pos
+            nonlocal pos, has_lone_surrogate
             if not ensure(1) or buf[pos] != '"':
                 return False, None, False
             pos += 1
@@ -340,8 +340,32 @@ def inspect_json_object_file(
                         hex_part = buf[pos + 2 : pos + 6]
                         if not _JSON_HEX4_RE.match(hex_part):
                             return False, None, exceeded
-                        decoded_char = chr(int(hex_part, 16))
+                        code = int(hex_part, 16)
                         pos += 6
+                        if 0xD800 <= code <= 0xDBFF:
+                            if (
+                                ensure(6)
+                                and buf[pos] == "\\"
+                                and buf[pos + 1] == "u"
+                                and _JSON_HEX4_RE.match(buf[pos + 2 : pos + 6])
+                            ):
+                                low = int(buf[pos + 2 : pos + 6], 16)
+                                if 0xDC00 <= low <= 0xDFFF:
+                                    decoded_char = chr(
+                                        0x10000 + ((code - 0xD800) << 10) + (low - 0xDC00)
+                                    )
+                                    pos += 6
+                                else:
+                                    has_lone_surrogate = True
+                                    decoded_char = chr(code)
+                            else:
+                                has_lone_surrogate = True
+                                decoded_char = chr(code)
+                        elif 0xDC00 <= code <= 0xDFFF:
+                            has_lone_surrogate = True
+                            decoded_char = chr(code)
+                        else:
+                            decoded_char = chr(code)
                     else:
                         return False, None, exceeded
                     if parts is not None and not exceeded:
@@ -403,6 +427,7 @@ def inspect_json_object_file(
         keys: list[str] = []
         seen_keys: set[str] | None = set() if collect_top_level_keys else None
         has_duplicate_keys = False
+        has_lone_surrogate = False
         all_values_objects = True
         schema_version: str | None = None
         seen_schema_version = 0
@@ -471,7 +496,7 @@ def inspect_json_object_file(
                                         schema_version = None
                             else:
                                 if not collect_top_level_keys:
-                                    key_bytes = len(key_val.encode("utf-8"))
+                                    key_bytes = len(key_val.encode("utf-8", errors="surrogatepass"))
                                     if (
                                         len(doc_seen_keys) >= outbox_max_keys
                                         or doc_seen_key_bytes + key_bytes > outbox_max_key_bytes
@@ -634,6 +659,17 @@ def inspect_json_object_file(
                 break
             if not allow_concatenated_objects or buf[pos] != "{":
                 return _result("invalid")
+
+        if has_lone_surrogate:
+            return _result(
+                "unreadable",
+                keys=keys if collect_top_level_keys else None,
+                has_duplicate_keys=has_duplicate_keys,
+                all_values_objects=all_values_objects,
+                schema_version=None,
+                pending_empty=False,
+                document_count=document_count,
+            )
 
         return _result(
             "valid",
@@ -868,8 +904,28 @@ def verify_json_object_entries(
                         hex_part = buf[pos + 2 : pos + 6]
                         if not _JSON_HEX4_RE.match(hex_part):
                             return ("invalid", None)
-                        decoded_char = chr(int(hex_part, 16))
+                        code = int(hex_part, 16)
                         pos += 6
+                        if 0xD800 <= code <= 0xDBFF:
+                            if ensure(2) and buf[pos] == "\\" and buf[pos + 1] == "u":
+                                if not ensure(6) or not _JSON_HEX4_RE.match(
+                                    buf[pos + 2 : pos + 6]
+                                ):
+                                    return ("invalid", None)
+                                low = int(buf[pos + 2 : pos + 6], 16)
+                                if 0xDC00 <= low <= 0xDFFF:
+                                    decoded_char = chr(
+                                        0x10000 + ((code - 0xD800) << 10) + (low - 0xDC00)
+                                    )
+                                    pos += 6
+                                else:
+                                    return ("unreadable", None)
+                            else:
+                                return ("unreadable", None)
+                        elif 0xDC00 <= code <= 0xDFFF:
+                            return ("unreadable", None)
+                        else:
+                            decoded_char = chr(code)
                     else:
                         return ("invalid", None)
                     if captured_len + 1 > limit:
@@ -1044,7 +1100,7 @@ def verify_json_object_entries(
                     return (entry_status, verified)
                 if key in seen_keys:
                     return ("duplicate_key", verified)
-                key_bytes = len(key.encode("utf-8"))
+                key_bytes = len(key.encode("utf-8", errors="surrogatepass"))
                 if len(seen_keys) >= max_keys or key_index_bytes + key_bytes > max_key_index_bytes:
                     return ("limit_exceeded", verified)
                 seen_keys.add(key)
@@ -1115,7 +1171,7 @@ def verify_json_object_entries(
                 if prev_doc == doc_idx:
                     return ("duplicate_key", 0)
                 if prev_doc is None:
-                    key_bytes = len(key.encode("utf-8"))
+                    key_bytes = len(key.encode("utf-8", errors="surrogatepass"))
                     if (
                         len(last_doc_for_key) >= max_keys
                         or key_index_bytes + key_bytes > max_key_index_bytes
