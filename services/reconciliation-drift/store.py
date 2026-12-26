@@ -135,6 +135,7 @@ class ReconciliationDriftStore:
                     lock_path=path.parent / f".{path.name}.lock",
                     keep_newer=True,
                     reclaim_corrupt_older_than_seconds=ORPHAN_STALE_TEMP_MIN_AGE_SECONDS,
+                    allow_concatenated_objects=True,
                 )
             )
         return removed
@@ -1547,6 +1548,7 @@ class PostgresReconciliationDriftStore(ReconciliationDriftStore):
                             candidate,
                             collect_top_level_keys=False,
                             require_object_values=True,
+                            allow_concatenated_objects=True,
                         )
                         status = inspection["status"]
                         if status == "invalid":
@@ -1558,6 +1560,9 @@ class PostgresReconciliationDriftStore(ReconciliationDriftStore):
                                     candidate,
                                     info,
                                     owner_store,
+                                    allow_concatenated_objects=(
+                                        inspection["document_count"] > 1
+                                    ),
                                 )
                             )
                             if verify_status != "verified":
@@ -1605,6 +1610,8 @@ class PostgresReconciliationDriftStore(ReconciliationDriftStore):
         candidate: Path,
         info: os.stat_result,
         owner_store: Any,
+        *,
+        allow_concatenated_objects: bool = False,
     ) -> tuple[str, int]:
         """Verify every record in ``candidate`` is content-equal in ``owner_store``."""
 
@@ -1666,6 +1673,7 @@ class PostgresReconciliationDriftStore(ReconciliationDriftStore):
                 candidate,
                 _verify_batch,
                 expected_stat=info,
+                allow_concatenated_objects=allow_concatenated_objects,
             )
         except Exception as exc:
             _LOG.warning(

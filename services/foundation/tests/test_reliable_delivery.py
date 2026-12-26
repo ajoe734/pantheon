@@ -628,6 +628,253 @@ class JsonValueEqualityAndBatchVerifyTest(unittest.TestCase):
                 ("unreadable", 0),
             )
 
+    def test_inspect_and_classify_concatenated_objects(self):
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            for fname, payload in (
+                (
+                    "newline.json",
+                    '{"e1":{"evaluation_id":"e1","status":"stale"}}\n'
+                    '{"e2":{"evaluation_id":"e2"},"e1":{"evaluation_id":"e1","status":"fresh"}}',
+                ),
+                (
+                    "whitespace.json",
+                    '{"e1":{"evaluation_id":"e1"}} \t\r\n {"e2":{"evaluation_id":"e2"}}',
+                ),
+                (
+                    "adjacent.json",
+                    '{"e1":{"evaluation_id":"e1"}}{"e2":{"evaluation_id":"e2"}}',
+                ),
+            ):
+                p = root / fname
+                p.write_text(payload, encoding="utf-8")
+                self.assertEqual(classify_json_object_file(p), "invalid", fname)
+                self.assertEqual(
+                    classify_json_object_file(p, allow_concatenated_objects=True),
+                    "valid",
+                    fname,
+                )
+                info = inspect_json_object_file(
+                    p,
+                    collect_top_level_keys=True,
+                    require_object_values=True,
+                    allow_concatenated_objects=True,
+                )
+                self.assertEqual(info["status"], "valid", fname)
+                self.assertEqual(info["document_count"], 2, fname)
+                self.assertTrue(info["all_values_objects"], fname)
+                self.assertFalse(info["has_duplicate_keys"], fname)
+                self.assertEqual(info["keys"], ["e1", "e2"], fname)
+
+            # Truly truncated / malformed multi-doc inputs remain invalid
+            for fname, payload in (
+                ("truncated_single.json", '{"e1":{"evaluation_id":"e1"'),
+                ("truncated_second_token.json", '{"e1":{}}\n{"e2":{"a":1'),
+                ("truncated_second_inner_brace.json", '{"e1":{}}\n{"e2":{"a":1}'),
+                ("trailing_garbage.json", '{"e1":{}}\ngarbage'),
+                ("comma_between_docs.json", '{"e1":{}},{"e2":{}}'),
+                ("array_second_doc.json", '{"e1":{}}\n[1,2]'),
+            ):
+                p = root / fname
+                p.write_text(payload, encoding="utf-8")
+                self.assertEqual(
+                    classify_json_object_file(p, allow_concatenated_objects=True),
+                    "invalid",
+                    fname,
+                )
+
+            # Non-object value in second doc flagged
+            non_obj = root / "non_obj.json"
+            non_obj.write_text('{"e1":{}}\n{"e2":"bad"}', encoding="utf-8")
+            non_obj_info = inspect_json_object_file(
+                non_obj,
+                require_object_values=True,
+                allow_concatenated_objects=True,
+            )
+            self.assertEqual(non_obj_info["status"], "valid")
+            self.assertFalse(non_obj_info["all_values_objects"])
+            self.assertEqual(non_obj_info["document_count"], 2)
+
+            # Outbox single-doc metadata cleared on multi-doc
+            multi_ob = root / "multi_ob.json"
+            multi_ob.write_text(
+                '{"schema_version":"paper_lifecycle_telemetry_outbox.v1","pending":[]}\n'
+                '{"schema_version":"other","pending":[1]}',
+                encoding="utf-8",
+            )
+            ob_info = inspect_json_object_file(
+                multi_ob,
+                inspect_outbox_pending=True,
+                allow_concatenated_objects=True,
+            )
+            self.assertEqual(ob_info["status"], "valid")
+            self.assertEqual(ob_info["document_count"], 2)
+            self.assertIsNone(ob_info["schema_version"])
+            self.assertFalse(ob_info["pending_empty"])
+
+    def test_verify_json_object_entries_concatenated_last_wins(self):
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+
+            def _make_verifier(expected: dict[str, dict]):
+                def _check(batch):
+                    return all(
+                        k in expected and json_values_equal(v, expected[k])
+                        for k, v in batch
+                    )
+                return _check
+
+            # Cross-doc duplicate ID: last document wins
+            concat = root / "concat.json"
+            concat.write_text(
+                '{"e1":{"evaluation_id":"e1","status":"stale"}}\n'
+                '{"e2":{"evaluation_id":"e2"},"e1":{"evaluation_id":"e1","status":"fresh"}}',
+                encoding="utf-8",
+            )
+            self.assertEqual(
+                verify_json_object_entries(
+                    concat,
+                    _make_verifier({"e1": {"evaluation_id": "e1", "status": "fresh"}, "e2": {"evaluation_id": "e2"}}),
+                    allow_concatenated_objects=True,
+                    batch_size=1,
+                ),
+                ("verified", 2),
+            )
+            # Rejects stale earlier value or missing key
+            self.assertEqual(
+                verify_json_object_entries(
+                    concat,
+                    _make_verifier({"e1": {"evaluation_id": "e1", "status": "stale"}, "e2": {"evaluation_id": "e2"}}),
+                    allow_concatenated_objects=True,
+                )[0],
+                "mismatch",
+            )
+            self.assertEqual(
+                verify_json_object_entries(
+                    concat,
+                    _make_verifier({"e1": {"evaluation_id": "e1", "status": "fresh"}}),
+                    allow_concatenated_objects=True,
+                )[0],
+                "mismatch",
+            )
+
+            # Reverse order: fresh then stale -> stale wins
+            rev = root / "rev.json"
+            rev.write_text(
+                '{"e1":{"evaluation_id":"e1","status":"fresh"}}\n'
+                '{"e1":{"evaluation_id":"e1","status":"stale"}}',
+                encoding="utf-8",
+            )
+            self.assertEqual(
+                verify_json_object_entries(
+                    rev,
+                    _make_verifier({"e1": {"evaluation_id": "e1", "status": "fresh"}}),
+                    allow_concatenated_objects=True,
+                )[0],
+                "mismatch",
+            )
+            self.assertEqual(
+                verify_json_object_entries(
+                    rev,
+                    _make_verifier({"e1": {"evaluation_id": "e1", "status": "stale"}}),
+                    allow_concatenated_objects=True,
+                ),
+                ("verified", 1),
+            )
+
+            # Adjacent }{ without whitespace
+            adj = root / "adj.json"
+            adj.write_text('{"e1":{"v":1}}{"e2":{"v":2}}', encoding="utf-8")
+            self.assertEqual(
+                verify_json_object_entries(
+                    adj,
+                    _make_verifier({"e1": {"v": 1}, "e2": {"v": 2}}),
+                    allow_concatenated_objects=True,
+                ),
+                ("verified", 2),
+            )
+
+            # Intra-doc duplicate key in doc 0 or doc 1 fails closed
+            dup0 = root / "dup0.json"
+            dup0.write_text('{"e1":{"v":1},"e1":{"v":2}}\n{"e2":{"v":3}}', encoding="utf-8")
+            self.assertEqual(
+                verify_json_object_entries(dup0, lambda _b: True, allow_concatenated_objects=True),
+                ("duplicate_key", 0),
+            )
+            dup1 = root / "dup1.json"
+            dup1.write_text('{"e1":{"v":1}}\n{"e2":{"v":2},"e2":{"v":3}}', encoding="utf-8")
+            self.assertEqual(
+                verify_json_object_entries(dup1, lambda _b: True, allow_concatenated_objects=True),
+                ("duplicate_key", 0),
+            )
+
+            # Overridden doc 0 entry with duplicate nested key or NaN still fails closed
+            nested_dup = root / "nested_dup.json"
+            nested_dup.write_text('{"e1":{"x":1,"x":2}}\n{"e1":{"x":3}}', encoding="utf-8")
+            self.assertEqual(
+                verify_json_object_entries(nested_dup, lambda _b: True, allow_concatenated_objects=True),
+                ("duplicate_key", 0),
+            )
+            nan_doc0 = root / "nan_doc0.json"
+            nan_doc0.write_text('{"e1":{"x":NaN}}\n{"e1":{"x":1}}', encoding="utf-8")
+            self.assertEqual(
+                verify_json_object_entries(nan_doc0, lambda _b: True, allow_concatenated_objects=True),
+                ("invalid", 0),
+            )
+
+            # max_key_index_bytes cap enforced
+            self.assertEqual(
+                verify_json_object_entries(
+                    concat,
+                    lambda _b: True,
+                    allow_concatenated_objects=True,
+                    max_key_index_bytes=3,
+                ),
+                ("limit_exceeded", 0),
+            )
+
+    def test_sweep_preserves_concatenated_maps_when_allowed(self):
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            now_ns = 1_800_000_000 * 10**9
+            day_ns = int(ORPHAN_STALE_TEMP_MIN_AGE_SECONDS) * 10**9
+            payload = (
+                '{"e1":{"evaluation_id":"e1","status":"stale"}}\n'
+                '{"e2":{"evaluation_id":"e2"},"e1":{"evaluation_id":"e1","status":"fresh"}}'
+            )
+
+            for case_name, create_older_target in (("absent_target", False), ("older_target", True)):
+                case_dir = root / case_name
+                case_dir.mkdir()
+                target = case_dir / "drift_evaluations.json"
+                if create_older_target:
+                    target.write_text("{}", encoding="utf-8")
+                    os.utime(target, ns=(now_ns - 3 * day_ns, now_ns - 3 * day_ns))
+                concat_tmp = case_dir / ".drift_evaluations.json.abcdef12.tmp"
+                concat_tmp.write_text(payload, encoding="utf-8")
+                os.utime(concat_tmp, ns=(now_ns - 2 * day_ns, now_ns - 2 * day_ns))
+                trunc_single = case_dir / ".drift_evaluations.json.11111111.tmp"
+                trunc_single.write_text('{"e1":{"evaluation_id":"e1"', encoding="utf-8")
+                os.utime(trunc_single, ns=(now_ns - 2 * day_ns, now_ns - 2 * day_ns))
+                trunc_second = case_dir / ".drift_evaluations.json.22222222.tmp"
+                trunc_second.write_text('{"e1":{}}\n{"e2":{"a":1', encoding="utf-8")
+                os.utime(trunc_second, ns=(now_ns - 2 * day_ns, now_ns - 2 * day_ns))
+
+                kept: list[Path] = []
+                removed = sweep_stale_temp_siblings(
+                    target,
+                    keep_newer=True,
+                    kept=kept,
+                    reclaim_corrupt_older_than_seconds=ORPHAN_STALE_TEMP_MIN_AGE_SECONDS,
+                    allow_concatenated_objects=True,
+                    now_ns=now_ns,
+                )
+                self.assertEqual(set(removed), {trunc_single, trunc_second}, case_name)
+                self.assertEqual(kept, [concat_tmp], case_name)
+                self.assertTrue(concat_tmp.exists(), case_name)
+                if create_older_target:
+                    self.assertEqual(target.read_text(encoding="utf-8"), "{}", case_name)
+
 
 if __name__ == "__main__":
     unittest.main()

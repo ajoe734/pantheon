@@ -175,13 +175,17 @@ def inspect_json_object_file(
     max_keys: int = 100_000,
     require_object_values: bool = False,
     inspect_outbox_pending: bool = False,
+    allow_concatenated_objects: bool = False,
     max_depth: int = 256,
     chunk_size: int = 65536,
 ) -> dict[str, Any]:
     """Stream-validate a JSON object file in O(1) RAM without loading the document.
 
-    Returns a dict with ``status`` in ``{"valid", "invalid", "unreadable"}``.
-    Optional inspection flags extract only bounded metadata:
+    Returns a dict with ``status`` in ``{"valid", "invalid", "unreadable"}`` and
+    ``document_count`` (number of consecutive root objects parsed when valid).
+    When ``allow_concatenated_objects`` is True, consecutive whitespace-separated
+    root JSON objects (``{...}{...}``) are accepted and every document is
+    validated. Optional inspection flags extract only bounded metadata:
     - ``collect_top_level_keys``: returns ``keys`` (list[str]), ``has_duplicate_keys`` (bool)
     - ``require_object_values``: returns ``all_values_objects`` (bool)
     - ``inspect_outbox_pending``: returns ``schema_version`` (str | None),
@@ -196,6 +200,7 @@ def inspect_json_object_file(
         all_values_objects: bool = True,
         schema_version: str | None = None,
         pending_empty: bool = False,
+        document_count: int = 0,
     ) -> dict[str, Any]:
         return {
             "status": status,
@@ -204,6 +209,7 @@ def inspect_json_object_file(
             "all_values_objects": all_values_objects,
             "schema_version": schema_version,
             "pending_empty": pending_empty,
+            "document_count": document_count,
         }
 
     open_flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
@@ -400,198 +406,221 @@ def inspect_json_object_file(
         current_top_key: str | None = None
         capture_top_key = collect_top_level_keys or inspect_outbox_pending
         key_limit = 4096 if collect_top_level_keys else 64
+        document_count = 0
 
         skip_ws()
         if not ensure(1) or buf[pos] != "{":
             return _result("invalid")
-        pos += 1
-        # Stack stores integer states per container for minimal overhead:
-        #   > 0: object (1=first_or_end, 2=key, 3=colon, 4=val, 5=comma_or_end)
-        #   < 0: array  (-1=first_or_end, -2=val, -3=comma_or_end)
-        stack: list[int] = [1]
 
-        while stack:
+        while True:
+            pos += 1
+            document_count += 1
+            if document_count > 1:
+                schema_version = None
+                pending_empty = False
+            doc_seen_keys: set[str] | None = set() if collect_top_level_keys else None
+            current_top_key = None
+            # Stack stores integer states per container for minimal overhead:
+            #   > 0: object (1=first_or_end, 2=key, 3=colon, 4=val, 5=comma_or_end)
+            #   < 0: array  (-1=first_or_end, -2=val, -3=comma_or_end)
+            stack: list[int] = [1]
+
+            while stack:
+                skip_ws()
+                if not ensure(1):
+                    return _result("invalid")
+                st = stack[-1]
+                ch = buf[pos]
+                depth = len(stack)
+
+                if st == 1 or st == 2:  # object expecting key (or '}' if st==1)
+                    if ch == "}":
+                        if st == 2:
+                            return _result("invalid")  # trailing comma
+                        pos += 1
+                        stack.pop()
+                        if stack:
+                            stack[-1] = 5 if stack[-1] > 0 else -3
+                        continue
+                    if ch != '"':
+                        return _result("invalid")
+                    if depth == 1 and capture_top_key:
+                        ok, key_val, exceeded = read_string(key_limit)
+                        if not ok:
+                            return _result("invalid")
+                        if collect_top_level_keys:
+                            if exceeded or key_val is None:
+                                return _result("unreadable")
+                            assert seen_keys is not None and doc_seen_keys is not None
+                            if key_val in doc_seen_keys:
+                                has_duplicate_keys = True
+                            else:
+                                doc_seen_keys.add(key_val)
+                            if key_val not in seen_keys:
+                                if len(keys) >= max_keys:
+                                    return _result("unreadable")
+                                seen_keys.add(key_val)
+                                keys.append(key_val)
+                            current_top_key = key_val
+                        elif document_count == 1:
+                            if exceeded or key_val is None:
+                                current_top_key = None
+                            else:
+                                if key_val == "schema_version":
+                                    seen_schema_version += 1
+                                    if seen_schema_version > 1:
+                                        has_duplicate_keys = True
+                                        schema_version = None
+                                elif key_val == "pending":
+                                    seen_pending += 1
+                                    if seen_pending > 1:
+                                        has_duplicate_keys = True
+                                        pending_empty = False
+                                current_top_key = key_val
+                        else:
+                            current_top_key = None
+                    else:
+                        ok, _, _ = read_string(0)
+                        if not ok:
+                            return _result("invalid")
+                    stack[-1] = 3
+                    continue
+
+                if st == 3:  # object expecting ':'
+                    if ch != ":":
+                        return _result("invalid")
+                    pos += 1
+                    stack[-1] = 4
+                    continue
+
+                if st == 5:  # object expecting ',' or '}'
+                    if ch == ",":
+                        pos += 1
+                        stack[-1] = 2
+                        continue
+                    if ch == "}":
+                        pos += 1
+                        stack.pop()
+                        if stack:
+                            stack[-1] = 5 if stack[-1] > 0 else -3
+                        continue
+                    return _result("invalid")
+
+                if st == -3:  # array expecting ',' or ']'
+                    if ch == ",":
+                        pos += 1
+                        stack[-1] = -2
+                        continue
+                    if ch == "]":
+                        pos += 1
+                        stack.pop()
+                        if stack:
+                            stack[-1] = 5 if stack[-1] > 0 else -3
+                        continue
+                    return _result("invalid")
+
+                if st == -1 and ch == "]":  # empty array
+                    pos += 1
+                    stack.pop()
+                    if stack:
+                        stack[-1] = 5 if stack[-1] > 0 else -3
+                    continue
+
+                # Expecting a JSON value (st == 4, st == -1, st == -2)
+                if depth == 1 and st == 4 and require_object_values and ch != "{":
+                    all_values_objects = False
+
+                if ch == "{":
+                    if depth >= max_depth:
+                        return _result("unreadable")
+                    pos += 1
+                    stack[-1] = 5 if st > 0 else -3
+                    stack.append(1)
+                    if depth == 1 and st == 4 and inspect_outbox_pending and document_count == 1:
+                        if current_top_key == "schema_version":
+                            schema_version = None
+                        elif current_top_key == "pending":
+                            pending_empty = False
+                    continue
+
+                if ch == "[":
+                    if depth >= max_depth:
+                        return _result("unreadable")
+                    pos += 1
+                    if (
+                        depth == 1
+                        and st == 4
+                        and inspect_outbox_pending
+                        and document_count == 1
+                        and current_top_key == "pending"
+                    ):
+                        skip_ws()
+                        if not ensure(1):
+                            return _result("invalid")
+                        if buf[pos] == "]":
+                            if not has_duplicate_keys and seen_pending == 1:
+                                pending_empty = True
+                            pos += 1
+                            stack[-1] = 5
+                            continue
+                        pending_empty = False
+                    stack[-1] = 5 if st > 0 else -3
+                    stack.append(-1)
+                    continue
+
+                if ch == '"':
+                    want_sv = (
+                        depth == 1
+                        and st == 4
+                        and inspect_outbox_pending
+                        and document_count == 1
+                        and current_top_key == "schema_version"
+                    )
+                    ok, str_val, exceeded = read_string(128 if want_sv else 0)
+                    if not ok:
+                        return _result("invalid")
+                    if want_sv:
+                        if not exceeded and seen_schema_version == 1:
+                            schema_version = str_val
+                        else:
+                            schema_version = None
+                elif ch == "t":
+                    if not read_literal("true"):
+                        return _result("invalid")
+                elif ch == "f":
+                    if not read_literal("false"):
+                        return _result("invalid")
+                elif ch == "n":
+                    if not read_literal("null"):
+                        return _result("invalid")
+                elif ch == "-" or "0" <= ch <= "9":
+                    if not read_number():
+                        return _result("invalid")
+                else:
+                    return _result("invalid")
+
+                if depth == 1 and st == 4 and inspect_outbox_pending and document_count == 1:
+                    if current_top_key == "pending":
+                        pending_empty = False
+                    elif current_top_key == "schema_version" and ch != '"':
+                        schema_version = None
+
+                stack[-1] = 5 if st > 0 else -3
+
             skip_ws()
             if not ensure(1):
+                break
+            if not allow_concatenated_objects or buf[pos] != "{":
                 return _result("invalid")
-            st = stack[-1]
-            ch = buf[pos]
-            depth = len(stack)
-
-            if st == 1 or st == 2:  # object expecting key (or '}' if st==1)
-                if ch == "}":
-                    if st == 2:
-                        return _result("invalid")  # trailing comma
-                    pos += 1
-                    stack.pop()
-                    if stack:
-                        stack[-1] = 5 if stack[-1] > 0 else -3
-                    continue
-                if ch != '"':
-                    return _result("invalid")
-                if depth == 1 and capture_top_key:
-                    ok, key_val, exceeded = read_string(key_limit)
-                    if not ok:
-                        return _result("invalid")
-                    if collect_top_level_keys:
-                        if exceeded or key_val is None:
-                            return _result("unreadable")
-                        assert seen_keys is not None
-                        if key_val in seen_keys:
-                            has_duplicate_keys = True
-                        else:
-                            if len(keys) >= max_keys:
-                                return _result("unreadable")
-                            seen_keys.add(key_val)
-                            keys.append(key_val)
-                        current_top_key = key_val
-                    else:
-                        if exceeded or key_val is None:
-                            current_top_key = None
-                        else:
-                            if key_val == "schema_version":
-                                seen_schema_version += 1
-                                if seen_schema_version > 1:
-                                    has_duplicate_keys = True
-                                    schema_version = None
-                            elif key_val == "pending":
-                                seen_pending += 1
-                                if seen_pending > 1:
-                                    has_duplicate_keys = True
-                                    pending_empty = False
-                            current_top_key = key_val
-                else:
-                    ok, _, _ = read_string(0)
-                    if not ok:
-                        return _result("invalid")
-                stack[-1] = 3
-                continue
-
-            if st == 3:  # object expecting ':'
-                if ch != ":":
-                    return _result("invalid")
-                pos += 1
-                stack[-1] = 4
-                continue
-
-            if st == 5:  # object expecting ',' or '}'
-                if ch == ",":
-                    pos += 1
-                    stack[-1] = 2
-                    continue
-                if ch == "}":
-                    pos += 1
-                    stack.pop()
-                    if stack:
-                        stack[-1] = 5 if stack[-1] > 0 else -3
-                    continue
-                return _result("invalid")
-
-            if st == -3:  # array expecting ',' or ']'
-                if ch == ",":
-                    pos += 1
-                    stack[-1] = -2
-                    continue
-                if ch == "]":
-                    pos += 1
-                    stack.pop()
-                    if stack:
-                        stack[-1] = 5 if stack[-1] > 0 else -3
-                    continue
-                return _result("invalid")
-
-            if st == -1 and ch == "]":  # empty array
-                pos += 1
-                stack.pop()
-                if stack:
-                    stack[-1] = 5 if stack[-1] > 0 else -3
-                continue
-
-            # Expecting a JSON value (st == 4, st == -1, st == -2)
-            if depth == 1 and st == 4 and require_object_values and ch != "{":
-                all_values_objects = False
-
-            if ch == "{":
-                if depth >= max_depth:
-                    return _result("unreadable")
-                pos += 1
-                stack[-1] = 5 if st > 0 else -3
-                stack.append(1)
-                if depth == 1 and st == 4 and inspect_outbox_pending:
-                    if current_top_key == "schema_version":
-                        schema_version = None
-                    elif current_top_key == "pending":
-                        pending_empty = False
-                continue
-
-            if ch == "[":
-                if depth >= max_depth:
-                    return _result("unreadable")
-                pos += 1
-                if depth == 1 and st == 4 and inspect_outbox_pending and current_top_key == "pending":
-                    skip_ws()
-                    if not ensure(1):
-                        return _result("invalid")
-                    if buf[pos] == "]":
-                        if not has_duplicate_keys and seen_pending == 1:
-                            pending_empty = True
-                        pos += 1
-                        stack[-1] = 5
-                        continue
-                    pending_empty = False
-                stack[-1] = 5 if st > 0 else -3
-                stack.append(-1)
-                continue
-
-            if ch == '"':
-                want_sv = (
-                    depth == 1
-                    and st == 4
-                    and inspect_outbox_pending
-                    and current_top_key == "schema_version"
-                )
-                ok, str_val, exceeded = read_string(128 if want_sv else 0)
-                if not ok:
-                    return _result("invalid")
-                if want_sv:
-                    if not exceeded and seen_schema_version == 1:
-                        schema_version = str_val
-                    else:
-                        schema_version = None
-            elif ch == "t":
-                if not read_literal("true"):
-                    return _result("invalid")
-            elif ch == "f":
-                if not read_literal("false"):
-                    return _result("invalid")
-            elif ch == "n":
-                if not read_literal("null"):
-                    return _result("invalid")
-            elif ch == "-" or "0" <= ch <= "9":
-                if not read_number():
-                    return _result("invalid")
-            else:
-                return _result("invalid")
-
-            if depth == 1 and st == 4 and inspect_outbox_pending:
-                if current_top_key == "pending":
-                    pending_empty = False
-                elif current_top_key == "schema_version" and ch != '"':
-                    schema_version = None
-
-            stack[-1] = 5 if st > 0 else -3
-
-        skip_ws()
-        if ensure(1):
-            return _result("invalid")  # trailing content after root object
 
         return _result(
             "valid",
             keys=keys if collect_top_level_keys else None,
             has_duplicate_keys=has_duplicate_keys,
             all_values_objects=all_values_objects,
-            schema_version=schema_version,
-            pending_empty=pending_empty,
+            schema_version=schema_version if document_count == 1 else None,
+            pending_empty=pending_empty if document_count == 1 else False,
+            document_count=document_count,
         )
     except UnicodeDecodeError:
         return _result("invalid")
@@ -601,10 +630,19 @@ def inspect_json_object_file(
         os.close(fd)
 
 
-def classify_json_object_file(path: str | Path) -> str:
+def classify_json_object_file(
+    path: str | Path,
+    *,
+    allow_concatenated_objects: bool = False,
+) -> str:
     """Return ``'valid'``, ``'invalid'``, or ``'unreadable'`` using O(1)-RAM streaming."""
 
-    return str(inspect_json_object_file(path)["status"])
+    return str(
+        inspect_json_object_file(
+            path,
+            allow_concatenated_objects=allow_concatenated_objects,
+        )["status"]
+    )
 
 
 def json_values_equal(left: Any, right: Any) -> bool:
@@ -636,17 +674,22 @@ def verify_json_object_entries(
     max_batch_bytes: int = 2 * 1024 * 1024,
     max_record_bytes: int = 2 * 1024 * 1024,
     max_keys: int = 100_000,
+    max_key_index_bytes: int = 4 * 1024 * 1024,
     max_depth: int = 256,
+    allow_concatenated_objects: bool = False,
     chunk_size: int = 65536,
 ) -> tuple[str, int]:
     """Stream a JSON object-of-objects file and verify entries in bounded batches.
 
     Returns ``(status, verified_count)`` where ``status`` is ``'verified'`` only
-    when the entire file is strict RFC 8259 JSON (no duplicate keys at any depth,
-    no NaN/Infinity, every top-level value is an object) and every batch passed
-    ``batch_verifier``. Any anomaly fails closed with a descriptive status:
-    ``'unreadable'``, ``'changed'``, ``'invalid'``, ``'duplicate_key'``,
-    ``'limit_exceeded'``, ``'mismatch'``, or ``'error'``.
+    when the entire file is strict RFC 8259 JSON (no duplicate keys at any depth
+    within a document, no NaN/Infinity, every top-level value is an object) and
+    every batch passed ``batch_verifier``. When ``allow_concatenated_objects`` is
+    True, consecutive root JSON objects are validated in a bounded two-pass flow
+    with last-document-wins semantics for cross-document duplicate keys. Any
+    anomaly fails closed with a descriptive status: ``'unreadable'``,
+    ``'changed'``, ``'invalid'``, ``'duplicate_key'``, ``'limit_exceeded'``,
+    ``'mismatch'``, or ``'error'``.
     """
 
     def _reject_constant(_value: str) -> Any:
@@ -692,12 +735,33 @@ def verify_json_object_entries(
             return ("changed", 0)
         if info.st_size == 0:
             return ("invalid", 0)
+        baseline_stat = expected_stat if expected_stat is not None else info
+
+        def _stat_unchanged() -> bool:
+            try:
+                cur = os.fstat(fd)
+            except OSError:
+                return False
+            return (
+                cur.st_dev == baseline_stat.st_dev
+                and cur.st_ino == baseline_stat.st_ino
+                and cur.st_mtime_ns == baseline_stat.st_mtime_ns
+                and cur.st_size == baseline_stat.st_size
+            )
 
         step = max(4096, int(chunk_size))
         decoder = codecs.getincrementaldecoder("utf-8")(errors="strict")
         buf = ""
         pos = 0
         eof = False
+
+        def reset_stream() -> None:
+            nonlocal decoder, buf, pos, eof
+            os.lseek(fd, 0, os.SEEK_SET)
+            decoder = codecs.getincrementaldecoder("utf-8")(errors="strict")
+            buf = ""
+            pos = 0
+            eof = False
 
         def refill() -> bool:
             nonlocal buf, pos, eof
@@ -893,83 +957,237 @@ def verify_json_object_entries(
             batch_bytes = 0
             return None
 
-        skip_ws()
-        if not ensure(1) or buf[pos] != "{":
-            return ("invalid", 0)
-        pos += 1
-
-        seen_keys: set[str] = set()
-        batch: list[tuple[str, dict[str, Any]]] = []
-        batch_bytes = 0
-        eff_batch_size = max(1, int(batch_size))
-        eff_max_batch_bytes = max(1, int(max_batch_bytes))
-        expect_first = True
-
-        while True:
-            skip_ws()
-            if not ensure(1):
-                return ("invalid", verified)
-            if buf[pos] == "}":
-                if not expect_first:
-                    return ("invalid", verified)  # trailing comma
-                pos += 1
-                break
+        def _parse_entry() -> tuple[str, str | None, str | None, int]:
             key_status, key = read_key(4096)
             if key_status != "ok" or key is None:
-                return (key_status, verified)
-            if key in seen_keys:
-                return ("duplicate_key", verified)
-            if len(seen_keys) >= max_keys:
-                return ("limit_exceeded", verified)
-            seen_keys.add(key)
-
+                return (key_status, None, None, 0)
             skip_ws()
             if not ensure(1) or buf[pos] != ":":
-                return ("invalid", verified)
-            pos += 1
+                return ("invalid", None, None, 0)
+            pos_local = pos + 1
+            _set_pos(pos_local)
             skip_ws()
             if not ensure(1) or buf[pos] != "{":
-                return ("invalid", verified)
-
+                return ("invalid", None, None, 0)
             raw_status, raw_obj, raw_len = read_raw_object()
             if raw_status != "ok" or raw_obj is None:
-                return (raw_status, verified)
+                return (raw_status, None, None, 0)
+            return ("ok", key, raw_obj, raw_len)
+
+        def _set_pos(new_pos: int) -> None:
+            nonlocal pos
+            pos = new_pos
+
+        def _decode_strict_object(raw_obj: str) -> tuple[str, dict[str, Any] | None]:
             try:
                 parsed_obj = strict_decoder.decode(raw_obj)
             except ValueError as exc:
                 if "duplicate key" in str(exc):
-                    return ("duplicate_key", verified)
-                return ("invalid", verified)
+                    return ("duplicate_key", None)
+                return ("invalid", None)
             if not isinstance(parsed_obj, dict):
-                return ("invalid", verified)
+                return ("invalid", None)
+            return ("ok", parsed_obj)
 
-            batch.append((key, parsed_obj))
-            batch_bytes += raw_len
-            if len(batch) >= eff_batch_size or batch_bytes >= eff_max_batch_bytes:
-                err = flush_batch()
-                if err is not None:
-                    return err
+        eff_batch_size = max(1, int(batch_size))
+        eff_max_batch_bytes = max(1, int(max_batch_bytes))
+        batch: list[tuple[str, dict[str, Any]]] = []
+        batch_bytes = 0
+
+        if not allow_concatenated_objects:
+            skip_ws()
+            if not ensure(1) or buf[pos] != "{":
+                return ("invalid", 0)
+            pos += 1
+
+            seen_keys: set[str] = set()
+            key_index_bytes = 0
+            expect_first = True
+
+            while True:
+                skip_ws()
+                if not ensure(1):
+                    return ("invalid", verified)
+                if buf[pos] == "}":
+                    if not expect_first:
+                        return ("invalid", verified)  # trailing comma
+                    pos += 1
+                    break
+                entry_status, key, raw_obj, raw_len = _parse_entry()
+                if entry_status != "ok" or key is None or raw_obj is None:
+                    return (entry_status, verified)
+                if key in seen_keys:
+                    return ("duplicate_key", verified)
+                key_bytes = len(key.encode("utf-8"))
+                if len(seen_keys) >= max_keys or key_index_bytes + key_bytes > max_key_index_bytes:
+                    return ("limit_exceeded", verified)
+                seen_keys.add(key)
+                key_index_bytes += key_bytes
+
+                dec_status, parsed_obj = _decode_strict_object(raw_obj)
+                if dec_status != "ok" or parsed_obj is None:
+                    return (dec_status, verified)
+
+                batch.append((key, parsed_obj))
+                batch_bytes += raw_len
+                if len(batch) >= eff_batch_size or batch_bytes >= eff_max_batch_bytes:
+                    err = flush_batch()
+                    if err is not None:
+                        return err
+
+                skip_ws()
+                if not ensure(1):
+                    return ("invalid", verified)
+                ch = buf[pos]
+                if ch == ",":
+                    pos += 1
+                    expect_first = False
+                    continue
+                if ch == "}":
+                    pos += 1
+                    break
+                return ("invalid", verified)
 
             skip_ws()
-            if not ensure(1):
-                return ("invalid", verified)
-            ch = buf[pos]
-            if ch == ",":
-                pos += 1
-                expect_first = False
-                continue
-            if ch == "}":
-                pos += 1
-                break
-            return ("invalid", verified)
+            if ensure(1):
+                return ("invalid", verified)  # trailing content after root object
 
+            err = flush_batch()
+            if err is not None:
+                return err
+            if not _stat_unchanged():
+                return ("changed", verified)
+            return ("verified", verified)
+
+        # Bounded two-pass last-wins verification for concatenated JSON maps.
+        # Pass 1 validates every document strictly (including overridden earlier
+        # entries) and records the last document index for each top-level key.
         skip_ws()
-        if ensure(1):
-            return ("invalid", verified)  # trailing content after root object
+        if not ensure(1) or buf[pos] != "{":
+            return ("invalid", 0)
+
+        last_doc_for_key: dict[str, int] = {}
+        key_index_bytes = 0
+        doc_idx = 0
+
+        while True:
+            pos += 1
+            expect_first = True
+            while True:
+                skip_ws()
+                if not ensure(1):
+                    return ("invalid", 0)
+                if buf[pos] == "}":
+                    if not expect_first:
+                        return ("invalid", 0)  # trailing comma
+                    pos += 1
+                    break
+                entry_status, key, raw_obj, _raw_len = _parse_entry()
+                if entry_status != "ok" or key is None or raw_obj is None:
+                    return (entry_status, 0)
+                prev_doc = last_doc_for_key.get(key)
+                if prev_doc == doc_idx:
+                    return ("duplicate_key", 0)
+                if prev_doc is None:
+                    key_bytes = len(key.encode("utf-8"))
+                    if (
+                        len(last_doc_for_key) >= max_keys
+                        or key_index_bytes + key_bytes > max_key_index_bytes
+                    ):
+                        return ("limit_exceeded", 0)
+                    key_index_bytes += key_bytes
+                dec_status, _parsed_obj = _decode_strict_object(raw_obj)
+                if dec_status != "ok":
+                    return (dec_status, 0)
+                last_doc_for_key[key] = doc_idx
+
+                skip_ws()
+                if not ensure(1):
+                    return ("invalid", 0)
+                ch = buf[pos]
+                if ch == ",":
+                    pos += 1
+                    expect_first = False
+                    continue
+                if ch == "}":
+                    pos += 1
+                    break
+                return ("invalid", 0)
+
+            doc_idx += 1
+            skip_ws()
+            if not ensure(1):
+                break
+            if buf[pos] != "{":
+                return ("invalid", 0)
+
+        pass1_doc_count = doc_idx
+        if not _stat_unchanged():
+            return ("changed", 0)
+
+        # Pass 2 streams only effective last-wins entries in bounded batches.
+        reset_stream()
+        skip_ws()
+        if not ensure(1) or buf[pos] != "{":
+            return ("changed", 0)
+
+        doc_idx = 0
+        while True:
+            pos += 1
+            expect_first = True
+            while True:
+                skip_ws()
+                if not ensure(1):
+                    return ("changed", verified)
+                if buf[pos] == "}":
+                    if not expect_first:
+                        return ("changed", verified)
+                    pos += 1
+                    break
+                entry_status, key, raw_obj, raw_len = _parse_entry()
+                if entry_status != "ok" or key is None or raw_obj is None:
+                    return ("changed", verified)
+                if last_doc_for_key.get(key) == doc_idx:
+                    last_doc_for_key[key] = -1
+                    dec_status, parsed_obj = _decode_strict_object(raw_obj)
+                    if dec_status != "ok" or parsed_obj is None:
+                        return ("changed", verified)
+                    batch.append((key, parsed_obj))
+                    batch_bytes += raw_len
+                    if len(batch) >= eff_batch_size or batch_bytes >= eff_max_batch_bytes:
+                        err = flush_batch()
+                        if err is not None:
+                            return err
+
+                skip_ws()
+                if not ensure(1):
+                    return ("changed", verified)
+                ch = buf[pos]
+                if ch == ",":
+                    pos += 1
+                    expect_first = False
+                    continue
+                if ch == "}":
+                    pos += 1
+                    break
+                return ("changed", verified)
+
+            doc_idx += 1
+            skip_ws()
+            if not ensure(1):
+                break
+            if buf[pos] != "{":
+                return ("changed", verified)
 
         err = flush_batch()
         if err is not None:
             return err
+        if (
+            doc_idx != pass1_doc_count
+            or verified != len(last_doc_for_key)
+            or not _stat_unchanged()
+        ):
+            return ("changed", verified)
         return ("verified", verified)
     except UnicodeDecodeError:
         return ("invalid", verified)
@@ -997,6 +1215,7 @@ def sweep_stale_temp_siblings(
     kept: list[Path] | None = None,
     legacy_names: tuple[str, ...] = (),
     reclaim_corrupt_older_than_seconds: float | None = None,
+    allow_concatenated_objects: bool = False,
     now_ns: int | None = None,
 ) -> list[Path]:
     """Remove leftover temp siblings of ``target``; never touch ``target`` itself.
@@ -1057,7 +1276,13 @@ def sweep_stale_temp_siblings(
                 and (effective_now_ns - info.st_mtime_ns) > min_age_ns
             ):
                 reason: str | None = None
-                if classify_json_object_file(entry.path) == "invalid":
+                if (
+                    classify_json_object_file(
+                        entry.path,
+                        allow_concatenated_objects=allow_concatenated_objects,
+                    )
+                    == "invalid"
+                ):
                     reason = "corrupt"
                 elif target_mtime_ns is not None and files_byte_identical(entry.path, target):
                     reason = "identical"
@@ -1119,6 +1344,7 @@ def sweep_locked_stale_temp_siblings(
     legacy_names: tuple[str, ...] = (),
     nonblocking: bool = False,
     reclaim_corrupt_older_than_seconds: float | None = None,
+    allow_concatenated_objects: bool = False,
     now_ns: int | None = None,
 ) -> list[Path]:
     """Sweep stale temp siblings of ``target`` while holding its exclusive lock.
@@ -1168,6 +1394,7 @@ def sweep_locked_stale_temp_siblings(
                 kept=kept,
                 legacy_names=legacy_names,
                 reclaim_corrupt_older_than_seconds=reclaim_corrupt_older_than_seconds,
+                allow_concatenated_objects=allow_concatenated_objects,
                 now_ns=now_ns,
             )
         finally:

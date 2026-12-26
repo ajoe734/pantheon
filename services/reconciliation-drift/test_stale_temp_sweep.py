@@ -556,6 +556,155 @@ def test_postgres_store_never_bypasses_age_or_content_check_when_real_file_is_ne
     assert owner6._conn.query_count == 0
 
 
+def test_reconciliation_drift_concatenated_map_temps_both_backends(tmp_path):
+    import contextlib
+    import time
+    from unittest import mock
+
+    class _FakeCursor:
+        def __init__(self, rows):
+            self._rows = rows
+
+        def fetchall(self):
+            return self._rows
+
+    class _FakeConn:
+        def __init__(self, records: dict[str, object], *, fail: bool = False):
+            self._records = records
+            self._fail = fail
+            self.query_count = 0
+
+        def execute(self, sql, params):
+            self.query_count += 1
+            if self._fail:
+                raise RuntimeError("db unavailable")
+            batch = params[0]
+            return _FakeCursor(
+                [(rid, self._records[rid]) for rid in batch if rid in self._records]
+            )
+
+    class _FakeOwnerStore:
+        table = "reconciliation_drift.drift_evaluations"
+
+        def __init__(self, records: dict[str, object], *, fail: bool = False):
+            self._conn = _FakeConn(records, fail=fail)
+
+        def _use_conn(self, _conn):
+            return contextlib.nullcontext(self._conn)
+
+    now_ns = time.time_ns()
+    hour_ns = 3600 * 10**9
+    day_ns = 86400 * 10**9
+
+    # Exact Codex repro payload (cross-document duplicate e1 resolves last-wins).
+    codex_payload = (
+        '{"e1":{"evaluation_id":"e1","status":"stale"}}\n'
+        '{"e2":{"evaluation_id":"e2"},"e1":{"evaluation_id":"e1","status":"fresh"}}'
+    )
+    adjacent_payload = (
+        '{"e1":{"evaluation_id":"e1","status":"stale"}}'
+        '{"e2":{"evaluation_id":"e2"},"e1":{"evaluation_id":"e1","status":"fresh"}}'
+    )
+    reverse_payload = (
+        '{"e1":{"evaluation_id":"e1","status":"fresh"}}\n'
+        '{"e1":{"evaluation_id":"e1","status":"stale"}}'
+    )
+    intradoc_dup_payload = (
+        '{"e1":{"evaluation_id":"e1","status":"stale"},'
+        '"e1":{"evaluation_id":"e1","status":"fresh"}}\n'
+        '{"e2":{"evaluation_id":"e2"}}'
+    )
+    non_obj_second_payload = '{"e1":{"evaluation_id":"e1"}}\n{"e2":"bad"}'
+    trunc_single = '{"e1":{"evaluation_id":"e1"'
+    trunc_second = '{"e1":{"evaluation_id":"e1"}}\n{"e2":{"evaluation_id":"e2"'
+
+    # Sanity-check existing store reader contract on exact bytes.
+    reader_dir = tmp_path / "reader_check"
+    reader_dir.mkdir()
+    reader_store = store_mod.ReconciliationDriftStore(reader_dir)
+    reader_store.evaluations_path.write_text(codex_payload, encoding="utf-8")
+    parsed = reader_store._read_map_locked(reader_store.evaluations_path)
+    assert set(parsed) == {"e1", "e2"}
+    assert parsed["e1"]["status"] == "fresh"
+
+    def _seed(case_dir: Path, filename: str, content: str, age_ns: int, *, older_real: bool) -> tuple[Path, Path | None]:
+        case_dir.mkdir(parents=True, exist_ok=True)
+        real_file: Path | None = None
+        if older_real:
+            real_file = case_dir / "drift_evaluations.json"
+            real_file.write_text("{}", encoding="utf-8")
+            os.utime(real_file, ns=(now_ns - 72 * hour_ns, now_ns - 72 * hour_ns))
+        tmp_file = case_dir / filename
+        tmp_file.write_text(content, encoding="utf-8")
+        os.utime(tmp_file, ns=(now_ns - age_ns, now_ns - age_ns))
+        return tmp_file, real_file
+
+    # --- JSON backend ---
+    for label, older_real in (("json_absent", False), ("json_older_real", True)):
+        cdir = tmp_path / label
+        concat_tmp, real = _seed(cdir, ".drift_evaluations.json.abcdef12.tmp", codex_payload, 48 * hour_ns, older_real=older_real)
+        adj_tmp, _ = _seed(cdir, ".drift_evaluations.json.adj12345.tmp", adjacent_payload, 48 * hour_ns, older_real=older_real)
+        t_single, _ = _seed(cdir, ".drift_evaluations.json.trnc1111.tmp", trunc_single, 48 * hour_ns, older_real=older_real)
+        t_second, _ = _seed(cdir, ".drift_evaluations.json.trnc2222.tmp", trunc_second, 48 * hour_ns, older_real=older_real)
+        store_mod.ReconciliationDriftStore(cdir)
+        assert concat_tmp.exists(), label
+        assert adj_tmp.exists(), label
+        assert not t_single.exists(), label
+        assert not t_second.exists(), label
+        if real is not None:
+            assert real.read_text(encoding="utf-8") == "{}"
+
+    # --- Postgres backend (both absent real file and older 72h {} real file) ---
+    pg_match = {"e1": {"evaluation_id": "e1", "status": "fresh"}, "e2": {"evaluation_id": "e2"}}
+    pg_missing_e2 = {"e1": {"evaluation_id": "e1", "status": "fresh"}}
+    pg_stale_e1 = {"e1": {"evaluation_id": "e1", "status": "stale"}, "e2": {"evaluation_id": "e2"}}
+    pg_fresh_only = {"e1": {"evaluation_id": "e1", "status": "fresh"}}
+
+    for real_mode, older_real in (("absent", False), ("older_real", True)):
+        for scenario, payload, records, fail, expect_kept, expect_query in (
+            ("empty_pg", codex_payload, {}, False, True, True),
+            ("missing_e2", codex_payload, pg_missing_e2, False, True, True),
+            ("stale_e1", codex_payload, pg_stale_e1, False, True, True),
+            ("reverse_dup", reverse_payload, pg_fresh_only, False, True, True),
+            ("intradoc_dup", intradoc_dup_payload, pg_match, False, True, False),
+            ("non_obj_second", non_obj_second_payload, pg_match, False, True, False),
+            ("db_error", codex_payload, pg_match, True, True, True),
+            ("exact_last_wins_match", codex_payload, pg_match, False, False, True),
+            ("trunc_single_48h", trunc_single, pg_match, False, False, False),
+            ("trunc_second_48h", trunc_second, pg_match, False, False, False),
+        ):
+            cdir = tmp_path / f"pg_{real_mode}_{scenario}"
+            tmp_file, real = _seed(
+                cdir,
+                ".drift_evaluations.json.abcdef12.tmp",
+                payload,
+                48 * hour_ns,
+                older_real=older_real,
+            )
+            owner = _FakeOwnerStore(records, fail=fail)
+            with mock.patch.object(store_mod, "PostgresJsonOwnerStore", return_value=owner):
+                store_mod.PostgresReconciliationDriftStore(cdir, dsn="postgresql://unused")
+            assert tmp_file.exists() is expect_kept, (real_mode, scenario)
+            if expect_query:
+                assert owner._conn.query_count >= 1, (real_mode, scenario)
+            else:
+                assert owner._conn.query_count == 0, (real_mode, scenario)
+            if real is not None:
+                assert real.read_text(encoding="utf-8") == "{}"
+
+        # 1h recent concatenated and truncated temps -> always kept with 0 PG queries
+        recent_dir = tmp_path / f"pg_{real_mode}_recent"
+        r_concat, r_real = _seed(recent_dir, ".drift_evaluations.json.abcdef12.tmp", codex_payload, hour_ns, older_real=older_real)
+        r_trunc, _ = _seed(recent_dir, ".drift_evaluations.json.trnc1111.tmp", trunc_single, hour_ns, older_real=older_real)
+        owner_r = _FakeOwnerStore(pg_match)
+        with mock.patch.object(store_mod, "PostgresJsonOwnerStore", return_value=owner_r):
+            store_mod.PostgresReconciliationDriftStore(recent_dir, dsn="postgresql://unused")
+        assert r_concat.exists() and r_trunc.exists()
+        assert owner_r._conn.query_count == 0
+        if r_real is not None:
+            assert r_real.read_text(encoding="utf-8") == "{}"
+
+
 def test_streaming_json_validation_constant_memory_on_large_temp(tmp_path):
     import tracemalloc
     from services.foundation.reliable_delivery import (
@@ -629,3 +778,64 @@ def test_streaming_json_validation_constant_memory_on_large_temp(tmp_path):
     assert verified_count == i
     assert batch_count >= 2
     assert peak_batch < 5 * 1024 * 1024, f"batch verify peak memory too high: {peak_batch} bytes"
+
+    # ~15.5 MiB 2-document concatenated valid JSON with overlapping keys (last-wins)
+    large_concat = tmp_path / ".drift_evaluations.json.concat12.tmp"
+    half_target = target_bytes // 2
+    with large_concat.open("wb") as fh:
+        fh.write(b"{")
+        written = 1
+        d0_count = 0
+        while written < half_target:
+            sep = b"" if d0_count == 0 else b","
+            row = sep + (f'"k{d0_count}":' + '{"evaluation_id":"e","v":0,"payload":"' + ("a" * 4000) + '"}').encode("ascii")
+            fh.write(row)
+            written += len(row)
+            d0_count += 1
+        fh.write(b"}\n{")
+        written = 1
+        d1_count = 0
+        while written < half_target:
+            sep = b"" if d1_count == 0 else b","
+            row = sep + (f'"k{d1_count}":' + '{"evaluation_id":"e","v":1,"payload":"' + ("b" * 4000) + '"}').encode("ascii")
+            fh.write(row)
+            written += len(row)
+            d1_count += 1
+        fh.write(b"}")
+
+    tracemalloc.start()
+    concat_info = inspect_json_object_file(
+        large_concat,
+        collect_top_level_keys=True,
+        require_object_values=True,
+        allow_concatenated_objects=True,
+    )
+    _cur_ci, peak_ci = tracemalloc.get_traced_memory()
+    tracemalloc.stop()
+
+    assert concat_info["status"] == "valid"
+    assert concat_info["document_count"] == 2
+    assert concat_info["all_values_objects"] is True
+    assert len(concat_info["keys"]) == max(d0_count, d1_count)
+    assert peak_ci < 5 * 1024 * 1024, f"concat inspect peak memory too high: {peak_ci} bytes"
+
+    overlap_seen: dict[str, int] = {}
+
+    def _verify_concat_batch(batch):
+        for k, v in batch:
+            overlap_seen[k] = v["v"]
+        return True
+
+    tracemalloc.start()
+    cv_status, cv_count = verify_json_object_entries(
+        large_concat,
+        _verify_concat_batch,
+        allow_concatenated_objects=True,
+    )
+    _cur_cv, peak_cv = tracemalloc.get_traced_memory()
+    tracemalloc.stop()
+
+    assert cv_status == "verified"
+    assert cv_count == max(d0_count, d1_count)
+    assert all(overlap_seen[f"k{idx}"] == 1 for idx in range(d1_count))
+    assert peak_cv < 5 * 1024 * 1024, f"concat batch verify peak memory too high: {peak_cv} bytes"
