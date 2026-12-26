@@ -1024,24 +1024,20 @@ def _scope_request(api, live, state, task, added, delivered=()):
     if requested is not None:
         _require(type(issue.get("task_generation")) is int and issue["task_generation"] == gen,
                  "scope differs from worker request")
-        req_items = _strings(requested, "requested artifacts")
-        if is_fe:
-            req_norm = set()
-            for item in req_items:
-                explicit = artifact_explicit_repository_id(live, item)
-                _require(explicit is None or explicit == repo_id, "scope differs from worker request")
-                _require(api._normalize_contract_artifact(item) == item, "scope differs from worker request")
-                rel_raw = item.removeprefix("execute-plans:") if item.startswith("execute-plans:") else item
-                rel_path = api.repository_relative_artifact_path(live, item, repo_id)
-                _require(rel_path == Path(rel_raw) and api.repository_relative_artifact_path(live, rel_raw, repo_id) == rel_path,
-                         "scope differs from worker request")
-                rel = rel_path.as_posix()
-                _require(rel not in req_norm, "invalid or duplicate requested artifacts")
-                req_norm.add(rel)
-            added_norm = {api.repository_relative_artifact_path(live, p, repo_id).as_posix() for p in added | set(delivered)}
-            _require(req_norm == added_norm, "scope differs from worker request")
-        else:
-            _require(set(req_items) == added | set(delivered), "scope differs from worker request")
+        relative = lambda raw: api.repository_relative_artifact_path(live, raw, repo_id).as_posix()
+        req_norm = set()
+        for item in _strings(requested, "requested artifacts"):
+            explicit = artifact_explicit_repository_id(live, item)
+            _require(explicit is None or explicit == repo_id, "scope differs from worker request")
+            _require(api._normalize_contract_artifact(item) == item, "scope differs from worker request")
+            rel_raw = item.removeprefix("execute-plans:" if is_fe else "pantheon:")
+            rel = relative(item)
+            _require(Path(rel) == Path(rel_raw) and relative(rel_raw) == rel, "scope differs from worker request")
+            _require(rel not in req_norm, "invalid or duplicate requested artifacts")
+            req_norm.add(rel)
+        # A request may repeat files the card already owns; those need no grant.
+        _require(req_norm - {relative(p) for p in task["artifacts"]}
+                 == {relative(p) for p in added | set(delivered)}, "scope differs from worker request")
     else:
         # Legacy messages are evidence of the paths only. The Supervisor must
         # separately bind its resolution to this exact open blocker.
