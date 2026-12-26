@@ -993,7 +993,6 @@ GATE_REDISPATCH_ACTIVE_STATUSES = frozenset(
 GATE_REDISPATCH_ACTIVE_MAX_AGE_SECONDS = 60 * 60
 GATE_REDISPATCH_MIN_INTERVAL_SECONDS = 10 * 60
 FULL_CI_REQUIRED_CONTEXTS = github_review_bridge.BRANCH_CI_REQUIRED_FULL_CONTEXTS
-FULL_CI_REDISPATCH_ACTIVE_MAX_AGE_SECONDS = 90 * 60
 FULL_CI_REDISPATCH_MIN_INTERVAL_SECONDS = 10 * 60
 
 
@@ -1054,7 +1053,6 @@ def inspect_full_ci_dispatch_state(
         repository=repository,
         binding=binding,
         now=now,
-        active_max_age_seconds=FULL_CI_REDISPATCH_ACTIVE_MAX_AGE_SECONDS,
         recent_min_interval_seconds=FULL_CI_REDISPATCH_MIN_INTERVAL_SECONDS,
     )
 

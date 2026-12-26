@@ -7603,15 +7603,115 @@ class FullCiPostApprovalDispatchTests(unittest.TestCase):
             pr=777, head_sha=head, head_branch="task/T-777", base="dev"
         )
 
-        # Active queued run within 90m -> dispatched
+        # Active runs continue to deduplicate unconditionally at and beyond 90m.
+        for status in ("queued", "pending", "in_progress", "requested", "waiting"):
+            for age_minutes in (89, 90, 100, 170):
+                with self.subTest(status=status, age_minutes=age_minutes):
+                    run_payload = [
+                        {
+                            "id": 1,
+                            "head_sha": head,
+                            "display_title": f"Branch CI Gate PR#777 {head}",
+                            "status": status,
+                            "created_at": ts(age_minutes * 60),
+                        }
+                    ]
+                    self.assertEqual(
+                        auto_integrator.inspect_full_ci_dispatch_state(
+                            FakeJsonRunner(run_payload),
+                            repository="ajoe734/pantheon",
+                            binding=binding,
+                            now=now,
+                        ).status,
+                        "dispatched",
+                    )
+                    self.assertIsNotNone(
+                        auto_integrator.outstanding_full_ci_dispatch_wait(
+                            FakeJsonRunner(run_payload),
+                            repository="ajoe734/pantheon",
+                            head_sha=head,
+                            pr_number=777,
+                            head_branch="task/T-777",
+                            now=now,
+                        )
+                    )
+        # Unconfirmed/non-terminal status at 120m -> unknown (never not_dispatched).
+        for label, extra in (
+            ("empty_status", {"status": "", "conclusion": None}),
+            ("action_required", {"status": "action_required", "conclusion": None}),
+            ("completed_empty_conclusion", {"status": "completed", "conclusion": ""}),
+        ):
+            with self.subTest(unconfirmed=label):
+                run_payload = [
+                    {
+                        "id": 9,
+                        "head_sha": head,
+                        "display_title": f"Branch CI Gate PR#777 {head}",
+                        "created_at": ts(120 * 60),
+                        **extra,
+                    }
+                ]
+                self.assertEqual(
+                    auto_integrator.inspect_full_ci_dispatch_state(
+                        FakeJsonRunner(run_payload),
+                        repository="ajoe734/pantheon",
+                        binding=binding,
+                        now=now,
+                    ).status,
+                    "unknown",
+                )
+                self.assertIsNotNone(
+                    auto_integrator.outstanding_full_ci_dispatch_wait(
+                        FakeJsonRunner(run_payload),
+                        repository="ajoe734/pantheon",
+                        head_sha=head,
+                        pr_number=777,
+                        head_branch="task/T-777",
+                        now=now,
+                    )
+                )
+        # Terminal failure uses updated_at (fallback created_at) for cooldown.
         self.assertEqual(
             auto_integrator.inspect_full_ci_dispatch_state(
-                FakeJsonRunner([{"id": 1, "head_sha": head, "display_title": f"Branch CI Gate PR#777 {head}", "status": "queued", "created_at": ts(300)}]),
+                FakeJsonRunner(
+                    [
+                        {
+                            "id": 10,
+                            "head_sha": head,
+                            "display_title": f"Branch CI Gate PR#777 {head}",
+                            "status": "completed",
+                            "conclusion": "failure",
+                            "created_at": ts(7200),
+                            "updated_at": ts(120),
+                        }
+                    ]
+                ),
                 repository="ajoe734/pantheon",
                 binding=binding,
                 now=now,
             ).status,
             "dispatched",
+        )
+        self.assertEqual(
+            auto_integrator.inspect_full_ci_dispatch_state(
+                FakeJsonRunner(
+                    [
+                        {
+                            "id": 11,
+                            "head_sha": head,
+                            "display_title": f"Branch CI Gate PR#777 {head}",
+                            "status": "completed",
+                            "conclusion": "failure",
+                            "created_at": ts(7200),
+                            "updated_at": ts(1200),
+                        }
+                    ]
+                ),
+                repository="ajoe734/pantheon",
+                binding=binding,
+                now=now,
+            ).status,
+            "not_dispatched",
         )
         # Succeeded run -> dispatched
         self.assertEqual(
@@ -7806,6 +7906,251 @@ class FullCiPostApprovalDispatchTests(unittest.TestCase):
         self.assertEqual(retry_result.action, "waiting")
         self.assertIn("HTTP 502", retry_result.detail)
         open_unblock.assert_not_called()
+
+    def test_integrate_candidate_does_not_redispatch_active_full_ci_at_or_beyond_90_minutes(
+        self,
+    ) -> None:
+        from datetime import datetime, timedelta, timezone
+
+        class _BranchCiAwareFakeRunner(FakeRunner):
+            def __init__(
+                self,
+                *,
+                pr: dict[str, Any],
+                branch_ci_runs: list[dict[str, Any]] | None = None,
+                branch_ci_dispatch_error: str = "",
+            ) -> None:
+                super().__init__(pr=pr)
+                self.branch_ci_runs = list(branch_ci_runs or [])
+                self.branch_ci_dispatches: list[dict[str, Any]] = []
+                self.branch_ci_dispatch_error = branch_ci_dispatch_error
+
+            def run(
+                self,
+                args: Sequence[str],
+                *,
+                cwd: Path = auto_integrator.ROOT,
+                check: bool = True,
+                env: Mapping[str, str] | None = None,
+                timeout: float | None = None,
+            ):
+                command = [str(arg) for arg in args]
+                joined = " ".join(command)
+                if (
+                    command[:2] == ["gh", "api"]
+                    and len(command) == 3
+                    and command[2].endswith("/actions/workflows?per_page=100")
+                ):
+                    self.commands.append(command)
+                    return completed(
+                        command,
+                        stdout=auto_integrator.json.dumps(
+                            {
+                                "workflows": [
+                                    {
+                                        "id": 123,
+                                        "name": "Canonical Review Gate",
+                                        "state": "active",
+                                    },
+                                    {
+                                        "id": 456,
+                                        "name": "Branch CI Gate",
+                                        "state": "active",
+                                    },
+                                ]
+                            }
+                        ),
+                    )
+                if (
+                    command[:2] == ["gh", "api"]
+                    and "/actions/workflows/456/runs" in joined
+                    and "POST" not in command
+                ):
+                    self.commands.append(command)
+                    return completed(
+                        command,
+                        stdout=auto_integrator.json.dumps(
+                            {"workflow_runs": list(self.branch_ci_runs)}
+                        ),
+                    )
+                if (
+                    command[:2] == ["gh", "api"]
+                    and "/actions/workflows/456/dispatches" in joined
+                    and "POST" in command
+                ):
+                    self.commands.append(command)
+                    api_payload: dict[str, Any] | None = None
+                    if "--input" in command:
+                        input_path = Path(command[command.index("--input") + 1])
+                        api_payload = json.loads(input_path.read_text(encoding="utf-8"))
+                        self.api_payloads.append(api_payload)
+                    if self.branch_ci_dispatch_error:
+                        raise auto_integrator.CommandFailure(
+                            command, 1, self.branch_ci_dispatch_error
+                        )
+                    assert api_payload is not None
+                    self.branch_ci_dispatches.append(dict(api_payload))
+                    inputs = api_payload.get("inputs") or {}
+                    self.branch_ci_runs.append(
+                        {
+                            "id": 9500 + len(self.branch_ci_dispatches),
+                            "head_sha": inputs.get("expected_head_sha"),
+                            "head_branch": api_payload.get("ref"),
+                            "display_title": (
+                                f"Branch CI Gate PR#{inputs.get('pr_number')} "
+                                f"{inputs.get('expected_head_sha')}"
+                            ),
+                            "status": "queued",
+                            "conclusion": None,
+                            "created_at": datetime.now(timezone.utc)
+                            .isoformat()
+                            .replace("+00:00", "Z"),
+                        }
+                    )
+                    return completed(command)
+                return super().run(args, cwd=cwd, check=check, env=env, timeout=timeout)
+
+        candidate = auto_integrator.TaskCandidate(
+            task_id="T-FULL-CI-AGE",
+            title="Full CI age dedup",
+            owner="Antigravity",
+            reviewer="Codex",
+            branch="task/T-FULL-CI-AGE",
+        )
+        pr = green_pr(number=778, task_id="T-FULL-CI-AGE")
+        pr["url"] = "https://github.com/ajoe734/pantheon/pull/778"
+        pr["mergeStateStatus"] = "BLOCKED"
+        pr["statusCheckRollup"] = self._fast_only_rollup()
+        gate = approved_gate(
+            task_id="T-FULL-CI-AGE",
+            pr_number=778,
+            owner="Antigravity",
+            reviewer="Codex",
+        )
+        head_sha = str(pr["headRefOid"])
+        cfg = {
+            "review_gate": {
+                "github_review_bridge_required": True,
+                "github_review_identity": "shared",
+            },
+            "branch_workflow": {"task_pr": {"required_status_checks": list(self.REQUIRED)}},
+        }
+
+        def ts_minutes_ago(minutes: int) -> str:
+            return (
+                (datetime.now(timezone.utc) - timedelta(minutes=minutes))
+                .isoformat()
+                .replace("+00:00", "Z")
+            )
+
+        for status in ("queued", "pending", "in_progress"):
+            for age_minutes in (90, 100, 170):
+                with self.subTest(status=status, age_minutes=age_minutes):
+                    runner = _BranchCiAwareFakeRunner(
+                        pr=pr,
+                        branch_ci_runs=[
+                            {
+                                "id": 9100 + age_minutes,
+                                "head_sha": head_sha,
+                                "head_branch": "task/T-FULL-CI-AGE",
+                                "display_title": f"Branch CI Gate PR#778 {head_sha}",
+                                "status": status,
+                                "conclusion": None,
+                                "created_at": ts_minutes_ago(age_minutes),
+                            }
+                        ],
+                    )
+                    with mock.patch.object(auto_integrator, "open_unblock_task") as open_unblock:
+                        result = auto_integrator.integrate_candidate(
+                            candidate,
+                            auto_integrator.Settings(),
+                            runner,
+                            execute=True,
+                            open_unblock=True,
+                            gate=gate,
+                            config=cfg,
+                        )
+                    self.assertEqual(result.action, "waiting")
+                    self.assertIn("not re-dispatching", result.detail)
+                    self.assertEqual(runner.branch_ci_dispatches, [])
+                    open_unblock.assert_not_called()
+
+        # Unconfirmed status at 120m fails closed to unknown without dispatching.
+        unknown_runner = _BranchCiAwareFakeRunner(
+            pr=pr,
+            branch_ci_runs=[
+                {
+                    "id": 9200,
+                    "head_sha": head_sha,
+                    "head_branch": "task/T-FULL-CI-AGE",
+                    "display_title": f"Branch CI Gate PR#778 {head_sha}",
+                    "status": "",
+                    "conclusion": None,
+                    "created_at": ts_minutes_ago(120),
+                }
+            ],
+        )
+        with mock.patch.object(auto_integrator, "open_unblock_task") as open_unblock:
+            unknown_result = auto_integrator.integrate_candidate(
+                candidate,
+                auto_integrator.Settings(),
+                unknown_runner,
+                execute=True,
+                open_unblock=True,
+                gate=gate,
+                config=cfg,
+            )
+        self.assertEqual(unknown_result.action, "waiting")
+        self.assertIn("unknown", unknown_result.detail)
+        self.assertEqual(unknown_runner.branch_ci_dispatches, [])
+        open_unblock.assert_not_called()
+
+        # Genuine POST failure retries once after clearing; backdated active run (170m) never re-dispatches.
+        retry_runner = _BranchCiAwareFakeRunner(
+            pr=pr, branch_ci_dispatch_error="HTTP 503 Service Unavailable"
+        )
+        with mock.patch.object(auto_integrator, "open_unblock_task") as open_unblock:
+            fail_result = auto_integrator.integrate_candidate(
+                candidate,
+                auto_integrator.Settings(),
+                retry_runner,
+                execute=True,
+                open_unblock=True,
+                gate=gate,
+                config=cfg,
+            )
+            self.assertEqual(fail_result.action, "waiting")
+            self.assertIn("HTTP 503", fail_result.detail)
+            self.assertEqual(retry_runner.branch_ci_dispatches, [])
+
+            retry_runner.branch_ci_dispatch_error = ""
+            dispatch_result = auto_integrator.integrate_candidate(
+                candidate,
+                auto_integrator.Settings(),
+                retry_runner,
+                execute=True,
+                open_unblock=True,
+                gate=gate,
+                config=cfg,
+            )
+            self.assertEqual(dispatch_result.action, "waiting")
+            self.assertIn("dispatched Branch CI Gate", dispatch_result.detail)
+            self.assertEqual(len(retry_runner.branch_ci_dispatches), 1)
+
+            retry_runner.branch_ci_runs[0]["created_at"] = ts_minutes_ago(170)
+            dedup_result = auto_integrator.integrate_candidate(
+                candidate,
+                auto_integrator.Settings(),
+                retry_runner,
+                execute=True,
+                open_unblock=True,
+                gate=gate,
+                config=cfg,
+            )
+            self.assertEqual(dedup_result.action, "waiting")
+            self.assertIn("not re-dispatching", dedup_result.detail)
+            self.assertEqual(len(retry_runner.branch_ci_dispatches), 1)
+            open_unblock.assert_not_called()
 
 
 if __name__ == "__main__":

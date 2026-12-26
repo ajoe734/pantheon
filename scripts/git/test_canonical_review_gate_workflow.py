@@ -979,7 +979,10 @@ class WorkflowDispatchContractTests(unittest.TestCase):
         self.assertIn('--base "$BASE_REF"', gate_step["run"])
         self.assertNotIn("actions/workflows/branch-ci.yml/dispatches", gate_step["run"])
 
-        # Simulate repeated labeled events calling the shared deduplicated helper.
+        # Simulate repeated labeled events calling the shared deduplicated helper,
+        # including when the active run is 100m and 170m old.
+        from datetime import datetime, timedelta, timezone
+
         runner = bridge_tests.FullCiDispatchAfterApprovalTests._FullCiFakeRunner()
         first = bridge.dispatch_branch_ci_if_needed(
             runner, repository=REPOSITORY, binding={**bridge_tests.binding(), "pr": 4269}
@@ -990,6 +993,17 @@ class WorkflowDispatchContractTests(unittest.TestCase):
         self.assertEqual(first.status, "dispatched_now")
         self.assertEqual(second.status, "dispatched")
         self.assertEqual(len(runner.branch_ci_dispatches), 1)
+
+        for status, age_minutes in (("queued", 100), ("in_progress", 170)):
+            runner.branch_ci_runs[0]["status"] = status
+            runner.branch_ci_runs[0]["created_at"] = (
+                datetime.now(timezone.utc) - timedelta(minutes=age_minutes)
+            ).isoformat().replace("+00:00", "Z")
+            repeated = bridge.dispatch_branch_ci_if_needed(
+                runner, repository=REPOSITORY, binding={**bridge_tests.binding(), "pr": 4269}
+            )
+            self.assertEqual(repeated.status, "dispatched")
+            self.assertEqual(len(runner.branch_ci_dispatches), 1)
 
 
 if __name__ == "__main__":
