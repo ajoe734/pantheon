@@ -223,11 +223,11 @@ def test_main_end_to_end_with_fetch(tmp_path, capsys):
 
 
 @pytest.mark.parametrize("ancestor", [True, False, None])
-def test_descendant_or_unrelated_hosted_pair_is_never_accepted(ancestor):
+def test_without_live_checks_a_changed_pair_cannot_pass(ancestor):
     newer = {**OBSERVED, "frontend_sha": "7" * 40, "backend_sha": "8" * 40, "bff_version_sha": "8" * 40}
     r = run(good(), newer, ancestry=lambda t, l, k: ancestor)
     assert r["overall_status"] == "failed" and r["delivery_states"]["accepted"] == "no"
-    assert r["delivery_states"]["deployed"] == "no"
+    assert r["delivery_states"]["deployed"] == ("yes" if ancestor else "no")
 
 
 @pytest.mark.parametrize("side", ["frontend_sha", "backend_sha"])
@@ -236,7 +236,7 @@ def test_one_sided_descendant_is_never_accepted_even_with_ancestry_true(side):
     obs = {**OBSERVED, side: sha, **({"bff_version_sha": sha} if side == "backend_sha" else {})}
     r = run(good(), obs, ancestry=lambda t, l, k: True)
     assert r["overall_status"] == "failed" and r["delivery_states"]["accepted"] == "no"
-    assert any("not the tested" in p for p in r["problems"])
+    assert any("live:identity_parity" in p for p in r["problems"])
 
 
 def test_exact_same_pair_still_accepted():
@@ -282,9 +282,9 @@ def test_observed_facts_are_not_backfilled_from_evidence():
     assert obs["registry_release"] is None and obs["plugin_artifacts"] == []
 
 
-def test_ancestry_is_diagnostic_only():
+def test_ancestry_cannot_replace_live_checks():
     r = run(good(), {**OBSERVED, "frontend_sha": "7" * 40}, ancestry=lambda t, l, k: True)
-    assert any("an ancestor of the hosted revision" in p for p in r["problems"])
+    assert r["pair_anchor"]["frontend_sha"] is True and not v.is_accepted(r)
 
 
 def test_live_csp_rejects_unsafe_and_missing_directives():
@@ -657,7 +657,7 @@ def test_state_contradiction_is_failed(monkeypatch):
     assert r["overall_status"] == "failed" and r["problems"] and not v.is_accepted(r)
 
 
-# --- evidence for another release: pending (77), never accepted, never a live-failure mask ---
+# --- live checks on successors of the tested program release ---
 NEW_BE, NEW_FE = "d" * 40, "e" * 40
 
 
@@ -675,28 +675,51 @@ def _newer_fetch(url, **over):
     return doc
 
 
-def _run_cli(tmp_path, evidence, fetch, raw=_healthy_raw):
+def _run_cli(tmp_path, evidence, fetch, raw=_healthy_raw, ancestry=lambda *_: True):
     p = tmp_path / "e.json"
     p.write_text(json.dumps(evidence))
     return v.main(["--fe-url", "https://fe", "--bff-url", "https://bff", "--evidence", str(p)],
-                  fetch=fetch, raw=raw, ancestry=ANC)
+                  fetch=fetch, raw=raw, ancestry=ancestry)
 
 
-def test_evidence_for_other_release_is_exit_77_pending(tmp_path, capsys):
+def test_verified_successor_passes_live_without_program_acceptance(tmp_path, capsys):
     code = _run_cli(tmp_path, _program_card_evidence(), _newer_fetch)
     out = json.loads(capsys.readouterr().out)
-    assert code == v.SKIP_EXIT and out["overall_status"] == "pending" and out["reason"] == "evidence_for_other_release"
+    assert code == 0 and out["overall_status"] == "live_passed"
+    assert out["pair_anchor"] == {"frontend_sha": True, "backend_sha": True, "exact": False}
+    assert out["delivery_states"] == {"merged": "yes", "deployed": "yes", "accepted": "no"}
+    assert not out["problems"] and set(out["live_assertions"]) == set(v.LIVE_ASSERTIONS)
     assert out["evidence_pair"] == {"frontend_sha": FE, "backend_sha": BE}
     assert out["observed_pair"] == {"frontend_sha": NEW_FE, "backend_sha": NEW_BE}
     assert out["delivery_states"]["accepted"] == "no" and not v.is_accepted(out)
 
 
 @pytest.mark.parametrize("side", ["frontend_sha", "backend_sha"])
-def test_one_sided_other_release_is_pending(tmp_path, capsys, side):
-    evidence = _program_card_evidence()
-    evidence["exact_pair"][side] = "f" * 40
-    assert _run_cli(tmp_path, evidence, _healthy_fetch) == v.SKIP_EXIT
-    assert json.loads(capsys.readouterr().out)["reason"] == "evidence_for_other_release"
+@pytest.mark.parametrize("result", [True, False, None])
+def test_one_changed_side_needs_proof(tmp_path, capsys, side, result):
+    fetch = (_fetch_with(fe={"frontendSha": NEW_FE}) if side == "frontend_sha" else
+             _fetch_with(fe={"bffCommit": NEW_BE}, bff={"source_commit_sha": NEW_BE}))
+    calls = []
+
+    def ancestry(old, new, key):
+        calls.append(key)
+        return result
+
+    code = _run_cli(tmp_path, good(), fetch, ancestry=ancestry)
+    out = json.loads(capsys.readouterr().out)
+    assert calls == [side] and out["pair_anchor"][side] is result
+    assert code == (0 if result else 1)
+    assert out["delivery_states"]["accepted"] == "no"
+
+
+@pytest.mark.parametrize("side", ["frontend_sha", "backend_sha"])
+@pytest.mark.parametrize("result", [None, False])
+def test_two_changed_repos_require_both_proofs(tmp_path, capsys, side, result):
+    code = _run_cli(tmp_path, good(), _newer_fetch, ancestry=lambda a, b, key: result if key == side else True)
+    out = json.loads(capsys.readouterr().out)
+    assert code == 1 and out["overall_status"] == "failed"
+    assert out["delivery_states"]["deployed"] == out["delivery_states"]["accepted"] == "no"
+    assert any(side in msg for msg in out["problems"])
 
 
 def test_other_release_with_failed_live_assertion_exits_1(tmp_path, capsys):
@@ -739,3 +762,143 @@ def test_malformed_evidence_is_failure_not_other_release(tmp_path, capsys, mutat
     mutate(evidence)
     assert _run_cli(tmp_path, evidence, _newer_fetch) == 1
     assert json.loads(capsys.readouterr().out).get("reason") != "evidence_for_other_release"
+
+
+@pytest.mark.parametrize("change", [
+    {"bff_version_sha": BE}, {"registry_release": "other"}, {"registry_release_sha256": "9" * 64},
+    {"plugin_artifacts": []}, {"identity_conflicts": ["contradiction"]}, {"profile": "other"},
+    {"deployment_state": "rolled-back"}, {"bff_commit_evidence": False}, {"bff_base_url": "https://other"},
+])
+def test_successor_still_requires_matching_served_identity(change):
+    live = v.live_checks("https://fe", "https://bff", _newer_fetch, _healthy_raw)
+    obs = dict(OBSERVED, frontend_sha=NEW_FE, backend_sha=NEW_BE, bff_version_sha=NEW_BE)
+    report = v.verify(good(), {**obs, **change}, live=live, ancestry=lambda *_: True)
+    assert report["overall_status"] == "failed" and report["delivery_states"]["accepted"] == "no"
+
+
+@pytest.mark.parametrize("name", v.LIVE_ASSERTIONS)
+@pytest.mark.parametrize("row", [None, {"status": "failed", "problems": []}, {"status": "passed", "problems": ["x"]}])
+def test_successor_requires_explicit_clean_live_results(name, row):
+    live = v.live_checks("https://fe", "https://bff", _newer_fetch, _healthy_raw)
+    obs = v.observe_deployment("https://fe", "https://bff", _newer_fetch)
+    if row is None:
+        del live[name]
+    else:
+        live[name] = row
+    report = v.verify(good(), obs, live=live, ancestry=lambda *_: True)
+    assert report["overall_status"] == "failed" and any(name in msg for msg in report["problems"])
+
+
+@pytest.mark.parametrize("mutate", [
+    lambda e: e["observed_identity"].update(frontend_sha=NEW_FE),
+    lambda e: e["observed_identity"].update(drift=[OBSERVED]),
+    lambda e: e["areas"]["plugin_runtime"]["exact_pair"].update(backend_sha=NEW_BE),
+    lambda e: e["areas"]["library_experience"].update(result="failed"),
+    lambda e: e.update(areas=["malformed"]),
+    lambda e: e.update(unproven_keys=["plugin_runtime"]),
+    lambda e: e.update(status="failed"),
+    lambda e: e.pop("merged"),
+    lambda e: e.pop("writer_budget"),
+    lambda e: e.pop("retirement_ledger"),
+])
+def test_successor_does_not_rebind_or_skip_broken_historical_proof(tmp_path, capsys, mutate):
+    evidence = _program_card_evidence()
+    mutate(evidence)
+    assert _run_cli(tmp_path, evidence, _newer_fetch) == 1
+    assert json.loads(capsys.readouterr().out)["overall_status"] == "failed"
+
+
+def _comparison(url, base):
+    return {"url": url.split("?")[0], "base_commit": {"sha": base}, "merge_base_commit": {"sha": base},
+            "status": "ahead", "ahead_by": 1, "behind_by": 0}
+
+
+@pytest.mark.parametrize("change", [
+    {"status": "diverged"}, {"status": "behind"}, {"status": "identical"}, {"ahead_by": 0},
+    {"behind_by": 1}, {"merge_base_commit": {"sha": NEW_FE}}, {"url": "other"}, {"base_commit": None},
+    403, b"not-json", TimeoutError(),
+])
+def test_public_history_fails_closed(change):
+    def raw(url):
+        if isinstance(change, Exception):
+            raise change
+        if isinstance(change, int):
+            return change, {}, b""
+        return 200, {}, change if isinstance(change, bytes) else json.dumps({**_comparison(url, FE), **change}).encode()
+
+    assert v.state_ancestry(lambda *_: None, raw)(FE, NEW_FE, "frontend_sha") is not True
+    assert v.state_ancestry(lambda *_: False, lambda url: pytest.fail(url))(FE, NEW_FE, "frontend_sha") is False
+
+
+def test_scripts_only_graph_must_equal_validated_whole_graph():
+    artifact = _artifact(ENTRY)
+    manifest = {"manifest_version": v.PLUGIN_MANIFEST_VERSION, "artifacts": [artifact]}
+    pins = v.parse_plugin_manifest(manifest)
+    assert v.parse_plugin_manifest(manifest, approved_pins=pins) == pins
+    artifact["files"][0]["bytes"] += 1
+    with pytest.raises(ValueError, match="approved artifact"):
+        v.parse_plugin_manifest(manifest, approved_pins=pins)
+
+
+@pytest.mark.parametrize("switched", [False, True])
+def test_state_wrapper_replays_51898632244_with_checked_in_v23_evidence(monkeypatch, capsys, switched):
+    """Replay the reported SHAs and healthy live responses with deterministic GitHub comparisons."""
+    import runpy
+
+    be = "a0bdb8a789a662b66ad95e80dfcfcc6f214300d7"
+    fe = "6310d7f9a8ca30a764ffc36efdcbef0fa8697c0c"
+    evidence = json.loads(v.DEFAULT_EVIDENCE.read_text())
+    old = evidence["exact_pair"]
+    recorded = evidence["observed_identity"]
+    assert old["backend_sha"].startswith("a149d86b") and old["frontend_sha"].startswith("3e7414bb")
+    fe_url, bff_url = "https://fe", recorded["bff_base_url"]
+    documents = {
+        f"{fe_url}/deployment.json": {
+            "frontendSha": fe, "bffCommit": be, "deploymentState": "accepted", "pairId": "new-pair",
+            "profile": recorded["profile"], "bffCommitEvidence": True,
+            "bff": {"baseUrl": bff_url, "sourceCommitSha": be}, "pluginArtifacts": old["plugin_artifacts"]},
+        f"{bff_url}/bff/version": {"source_commit_sha": be, "registry_release": old["registry_release"],
+                                   "registry_release_sha256": recorded["registry_release_sha256"]},
+    }
+    comparisons = {f"https://api.github.com/repos/ajoe734/{repo}/compare/{old[k]}...{sha}?per_page=1&page=2": old[k]
+                   for k, sha, repo in (("backend_sha", be, "pantheon"), ("frontend_sha", fe, "execute-plans"))}
+
+    def raw(url):
+        if url.startswith("https://api.github.com/"):
+            return 200, {}, json.dumps(_comparison(url, comparisons.pop(url))).encode()
+        return _healthy_raw(url)
+
+    monkeypatch.delenv("ACCEPTANCE_FE_REPO", raising=False)
+    for key, value in {"FE_URL": fe_url, "BFF_URL": bff_url, "BACKEND_SHA": be,
+                       "FRONTEND_SHA": NEW_FE if switched else fe}.items():
+        monkeypatch.setenv("ACCEPTANCE_" + key, value)
+    monkeypatch.setattr(v, "_git_is_ancestor", lambda *_: None)
+    main = v.main
+    monkeypatch.setattr(v, "main", lambda argv: main(argv, fetch=documents.__getitem__, raw=raw))
+    with pytest.raises(SystemExit) as result:
+        runpy.run_path(str(v.REPO_ROOT / "scripts/acceptance/agora-viz-v22-hosted-acceptance"))
+    output = capsys.readouterr().out
+    report = json.loads(output)
+    assert len(output) <= 2000 and not comparisons
+    assert result.value.code == (1 if switched else 0)
+    assert report["overall_status"] == ("failed" if switched else "live_passed")
+    assert report["delivery_states"]["accepted"] == "no"
+    assert report["observed_pair"] == {"frontend_sha": fe, "backend_sha": be}
+
+
+def test_successor_cannot_borrow_live_results_from_another_pair():
+    live = v.live_checks("https://fe", "https://bff", _healthy_fetch, _healthy_raw, expected=PAIR)
+    obs = v.observe_deployment("https://fe", "https://bff", _newer_fetch)
+    report = v.verify(good(), obs, live=live, ancestry=lambda *_: True)
+    assert report["overall_status"] == "failed"
+    assert any("live identity observation" in message for message in report["problems"])
+
+
+def test_shallow_boundary_with_both_objects_is_unknown(tmp_path):
+    repo = tmp_path / "source"
+    old, _, new = _mkrepo(repo, n=3)
+    shallow = tmp_path / "shallow"
+    _git(tmp_path, "clone", "-q", "--depth=1", repo.as_uri(), str(shallow))
+    _git(shallow, "fetch", "-q", "--depth=1", "origin", old)
+    assert _git(shallow, "cat-file", "-t", old) == "commit"
+    assert v.make_git_ancestry(shallow)(old, new, "backend_sha") is None
