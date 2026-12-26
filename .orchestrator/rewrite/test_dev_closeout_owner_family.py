@@ -232,3 +232,43 @@ def test_health_refresh_covers_the_successor_lanes(sandbox, monkeypatch, tmp_pat
     targets = card.supervisor.unavailable_assignment_fallback_refresh_targets(
         card.config, card.state, saved_board(card))
     assert "claude" in {t["id"] for t in targets}
+
+
+# The live card's commit authors in order, without and with the evidence
+# compaction by the reviewer's family (d268dc01f1).
+CLAUDE_AUTHORS = ("Claude2", "Claude", "Claude", "Claude")
+
+
+@pytest.mark.parametrize("authors,refused", [
+    (CLAUDE_AUTHORS, []),
+    (CLAUDE_AUTHORS + ("Antigravity",), ["unverified independent reviewer family"]),
+])
+def test_real_recovery_and_trailers_decide_the_replacement(
+        sandbox, monkeypatch, tmp_path, authors, refused):
+    real_reader = api._task_commit_agents
+    real_recovery = api._dependency_contract_validate_worker_recovery
+    card = stalled_card(sandbox, monkeypatch, tmp_path)
+    with transaction() as (board, _):
+        board["tasks"][0]["worker_recovery"] = dict(
+            receipt_id="lost-lease-" + "6" * 64, status="materialized",
+            task_generation=3, fence_generation=4, replacement_generation=5)
+        api.sync_all(board, refresh_views=False)
+
+    def git(*args):
+        return subprocess.run(
+            ["git", "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", *args],
+            cwd=api.STATUS_ROOT, check=True, capture_output=True, text=True).stdout.strip()
+
+    base = git("rev-parse", "HEAD")
+    for agent in authors:
+        git("commit", "-q", "--allow-empty", "-m",
+            f"prior: work\n\nLLM-Agent: {agent}\nTask-ID: prior\nReviewer: Antigravity2")
+    delivered = dict(base_sha=base, head_sha=git("rev-parse", "HEAD"))
+    monkeypatch.setattr(api, "_dependency_contract_validate_worker_recovery", real_recovery)
+    # Only the frozen SHAs are substituted; the fixture's binding names no real commit.
+    monkeypatch.setattr(api, "_task_commit_agents", lambda task_id, _binding, **kwargs:
+                        real_reader(task_id, delivered, **kwargs))
+
+    assert card.cycle() is not bool(refused)
+    assert card.refusals() == refused
+    assert saved_board(card)["tasks"][0]["owner"] == ("Antigravity" if refused else "Claude")
