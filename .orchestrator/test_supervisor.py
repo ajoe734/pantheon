@@ -8418,6 +8418,8 @@ class DurableWorkerRecoveryTests(unittest.TestCase):
 
     def test_reviewer_authored_head_holds_then_only_operator_replacement_dispatches(self):
         task, commits = self._agora_review()
+        # The replacement comes from a model family with no commit on the head.
+        self._add_agent("copilot", "Copilot")
         state = self._state()
         plan = self._review_plan(state)
         self.assertEqual(plan["events"], [])
@@ -8431,7 +8433,7 @@ class DurableWorkerRecoveryTests(unittest.TestCase):
             self.assertTrue(supervisor.persist_reviewer_authored_head_hold(self.config, expected, message))
             self.assertFalse(supervisor.persist_reviewer_authored_head_hold(self.config, expected, message))
         self.assertFalse(supervisor.persist_task_reassignment(
-            self.config, task_id=task["id"], new_owner="Codex", new_reviewer="Antigravity",
+            self.config, task_id=task["id"], new_owner="Codex", new_reviewer="Copilot",
             message="automatic fallback",
         ))
         self.assertEqual(self._review_plan(state)["events"], [])
@@ -8453,7 +8455,7 @@ class DurableWorkerRecoveryTests(unittest.TestCase):
             for sha in commits["Antigravity2"]:
                 self.assertIn(sha, str(exc.exception))
             audit.assert_not_called()
-            ai_status.command_assign(status, [task["id"], "Codex", "Antigravity"])
+            ai_status.command_assign(status, [task["id"], "Codex", "Copilot"])
             audit.assert_called_once()
         self.assertNotIn("waiting_for", held)
         self.assertEqual(held["generation"], 55)
@@ -8461,7 +8463,7 @@ class DurableWorkerRecoveryTests(unittest.TestCase):
         replacement = self._review_plan(state)
         [event] = replacement["events"]
         self.assertEqual(event["reason"], supervisor.REASON_REVIEW_READY)
-        self.assertEqual(event["target_agent"], "Antigravity")
+        self.assertEqual(event["target_agent"], "Copilot")
         self.assertTrue(supervisor.reserve_dispatch_plan(self.config, state, replacement))
 
     def test_reviewer_authored_head_reopen_releases_only_the_old_head_hold(self):
@@ -8610,7 +8612,7 @@ class DurableWorkerRecoveryTests(unittest.TestCase):
         self.assertNotIn("waiting_for", supervisor.load_status(self.config)["tasks"][0])
 
     def test_reviewer_authored_head_non_author_and_missing_objects_dispatch(self):
-        task, _ = self._agora_review(authors=["Claude", "Codex"])
+        task, _ = self._agora_review(authors=["Antigravity2", "Codex"])
         state = self._state()
         for head in [task["delivery_binding"]["head_sha"], "f" * 40]:
             task["delivery_binding"]["head_sha"] = head
@@ -23332,6 +23334,44 @@ class RuntimeAdmissionReentryTests(unittest.TestCase):
         self.assertIsNone(result)
         self.assertEqual(len(saved), 1)
         self.assertNotIn("runtime_phase_reservations", saved[0]["supervisor"])
+
+
+    def test_locked_adoption_without_a_sync_collector_keeps_the_reservation(self) -> None:
+        state: dict[str, Any] = {
+            "supervisor": {
+                "runtime_phase_reservations": {
+                    "process_queue": {
+                        "token": "token",
+                        "launch_intent": {"queue_event_id": "evt"},
+                        "launch_receipt": {
+                            "worker": {"run_id": "run", "queue_event_id": "evt"}
+                        },
+                    }
+                }
+            }
+        }
+        with (
+            mock.patch.object(supervisor, "load_runtime_state", return_value=state),
+            mock.patch.object(supervisor, "save_runtime_state") as save,
+            mock.patch.object(supervisor, "update_worker_runtime_markers"),
+            self.assertRaisesRegex(RuntimeError, "deferred_dispatch_status_syncs"),
+        ):
+            supervisor._recover_runtime_phase_reservation(
+                {}, "process_queue", runtime_admission_locked=True
+            )
+
+        save.assert_not_called()
+
+    def test_status_command_timeout_is_reported_as_a_failure(self) -> None:
+        with mock.patch.object(supervisor, "STATUS_COMMAND_TIMEOUT_SECONDS", 0.5):
+            result = supervisor._run_status_command(
+                [sys.executable, "-c", "import time; time.sleep(60)"],
+                cwd=".",
+                env=dict(os.environ),
+            )
+
+        self.assertEqual(result.returncode, 124)
+        self.assertIn("timed out", result.stderr)
 
 
 class SchedulerCadenceTelemetryTests(unittest.TestCase):

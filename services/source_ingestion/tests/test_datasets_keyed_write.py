@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import gzip
+import hashlib
 import json
 from pathlib import Path
 from types import SimpleNamespace
@@ -450,3 +451,63 @@ def test_taiwan_reference_reader_returns_both_buy_and_sell_sides(tmp_path):
     assert [r["rank"] for r in sell_rows] == list(range(1, 21))
     assert len(mod.read_tw_broker_top_rows(tmp_path, side="buy")) == 20
     assert len(mod.read_tw_broker_top_rows(tmp_path, side="sell")) == 20
+
+
+# -- MARKET-KEYED-FLOW-MARGIN-DAY-BUDGET-20261225 --------------------------------------------------
+# Full TWSE plus TPEx day sizes of the original card (gzip bytes, estimates) and row counts of 2026-12-23.
+_FULL_DAY = {"tw_institutional_flow": (500_000, 866 + 1_341), "tw_margin_short_balance": (440_000, 931 + 1_321)}
+
+
+def _bulk_rec(dataset: str, i: int, pad: int) -> SourceRecord:
+    """A record with ``pad`` incompressible characters, so the partition has a chosen stored size."""
+    rec = _rec(dataset, i)
+    row = rec.metadata["normalized_row"]
+    row["symbol"] = f"{1000 + i}"
+    seed, out = f"{dataset}-{i}", ""
+    while len(out) < pad:
+        seed = hashlib.sha256(seed.encode()).hexdigest()
+        out += seed
+    row["pad"] = out[:pad]
+    return rec
+
+
+@pytest.mark.parametrize("dataset", sorted(_FULL_DAY))
+def test_a_full_twse_plus_tpex_day_fits_the_budget_with_the_required_headroom(tmp_path, dataset):
+    estimate, rows = _FULL_DAY[dataset]
+    assert KEYED_DATASETS[dataset].day_budget_bytes >= 1.5 * estimate
+    writer = MarketDataStorageWriter(tmp_path)
+    manifest = writer.write_run(result=_result([_bulk_rec(dataset, i, 400) for i in range(rows)]), connector=_connector())
+    store = KeyedDatasetStore(tmp_path, KEYED_DATASETS[dataset])
+    assert store.read_manifest(DAY)["row_count"] == rows
+    assert store.read_manifest(DAY)["bytes"] >= estimate  # the fixture is at least as large as a real day
+    assert "keyed_rejections" not in manifest.to_dict() and writer.keyed_errors == {}
+
+
+@pytest.mark.parametrize("dataset", sorted(_FULL_DAY))
+def test_a_day_over_budget_is_refused_and_reported_in_the_run_result_and_receipt(tmp_path, dataset):
+    from services.source_ingestion.scheduler import compact_receipt_storage_refs
+
+    limit = KEYED_DATASETS[dataset].day_budget_bytes
+    writer = MarketDataStorageWriter(tmp_path)
+    manifest = writer.write_run(result=_result([_bulk_rec(dataset, i, 2_000) for i in range(1_200)]),
+                                connector=_connector()).to_dict()
+    (refused,) = manifest["keyed_rejections"]
+    assert refused == {"dataset": dataset, "partition": DAY, "bytes": refused["bytes"], "day_budget_bytes": limit}
+    assert refused["bytes"] > limit
+    assert _keyed_files(tmp_path, dataset) == [] and dataset in writer.keyed_errors
+    assert manifest["normalized_refs"]  # dual mode: the run files were still written
+    assert compact_receipt_storage_refs(manifest)[0]["keyed_rejections"] == [refused]
+    # the list belongs to one run: a later run that fits reports nothing
+    later = writer.write_run(result=_result([_rec(dataset, 1)], "run-2"), connector=_connector())
+    assert "keyed_rejections" not in later.to_dict()
+
+
+def test_keyed_only_refusal_fails_the_run_with_the_four_values(tmp_path, monkeypatch):
+    dataset = "tw_margin_short_balance"
+    monkeypatch.setenv("PANTHEON_KEYED_DATASETS_WRITE", "keyed_only")
+    with pytest.raises(DailyBudgetError) as caught:
+        MarketDataStorageWriter(tmp_path).write_run(
+            result=_result([_bulk_rec(dataset, i, 2_000) for i in range(1_200)]), connector=_connector())
+    exc = caught.value
+    for value in (dataset, DAY, str(exc.size), str(exc.limit)):
+        assert value in str(exc)

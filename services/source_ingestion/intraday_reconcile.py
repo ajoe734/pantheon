@@ -3835,7 +3835,7 @@ def volume_basis(
     """Comparable regular-session volume (shares), evidence-bound.
 
     When ``cfg.uses_closing_report_basis(official.date)`` is True (operator decision
-    2026-12-22), minute volume is compared ONLY against the close-capture provisional
+    2026-12-22), minute volume is compared against the close-capture provisional
     row (``bundle_run_id`` matching ``close-<session_date>-<HHMM>`` with date equal to
     ``session_date``, and ``captured_at`` on ``session_date`` in Asia/Taipei) of the same
     symbol and venue with ``available_at <= now``. Non-close-capture rows (evening
@@ -3854,6 +3854,10 @@ def volume_basis(
     (``closing_report_missing_within_lookback`` / ``closing_report_not_yet_available``)
     and then become ``unavailable`` (``closing_report_missing``); the official total and
     evening collector rows are NEVER used as fallbacks.
+
+    A close-capture volume that is not a whole number of board lots includes non-regular
+    volume. The comparison then uses the component rule below (official total minus every
+    category), keeping the close-capture evidence, and stays ``pending`` until it is complete.
 
     Otherwise (legacy / pre-effective dates):
     * no component evidence at all -> legacy basis: the full official total (raw volume kept).
@@ -3965,18 +3969,34 @@ def volume_basis(
         )
         chosen_ref = dict(chosen.ref)
         chosen_ref["bundle_run_id"] = chosen_run_id
-        out_cr.update(
-            status="ok",
-            volume=chosen.volume,
-            closing_report_volume=str(chosen.volume),
-            comparable_volume=str(chosen.volume),
-            closing_report_market=chosen.market,
-            closing_report_captured_at=_iso(chosen_cap),
-            closing_report_available_at=_iso(chosen_avail),
-            closing_report_ref=chosen_ref,
-        )
-        return out_cr
+        evidence = {
+            "closing_report_volume": str(chosen.volume),
+            "closing_report_market": chosen.market,
+            "closing_report_captured_at": _iso(chosen_cap),
+            "closing_report_available_at": _iso(chosen_avail),
+            "closing_report_ref": chosen_ref,
+        }
+        if chosen.volume % SHARES_PER_LOT == 0:
+            out_cr.update(status="ok", volume=chosen.volume, comparable_volume=str(chosen.volume), **evidence)
+            return out_cr
+        # Not whole board lots: the close capture includes non-regular volume, so it is not
+        # comparable with the minute sum. Missing or unusable components stay pending, because a
+        # quarantine for them could never be re-judged.
+        out = _component_volume_basis(official, components, cfg, now)
+        if out["status"] == "ok" and out["basis"] == BASIS_OFFICIAL_MINUS_COMPONENTS:
+            out.update(closing_report_provisional=True, closing_report_official=False, **evidence)
+            return out
+        reason = out.get("reason") or "official_volume_components_missing"
+        out.update(basis=BASIS_OFFICIAL_MINUS_COMPONENTS, status="pending", reason=reason, volume=None)
+        return out
 
+    return _component_volume_basis(official, components, cfg, now)
+
+
+def _component_volume_basis(
+    official: OfficialRow, components: Sequence[VolumeComponent], cfg: ReconcileConfig, now: datetime
+) -> dict[str, Any]:
+    """Official total, minus the non-regular categories when component evidence exists."""
     out: dict[str, Any] = {"official_total_volume": str(official.volume), "components": [],
                            "basis": BASIS_OFFICIAL_TOTAL, "status": "ok", "volume": official.volume}
     if not components:
@@ -4030,7 +4050,7 @@ def volume_basis(
     if comparable < 0:
         out.update(status="unavailable", reason="components_exceed_official_total", volume=None)
         return out
-    out.update(basis="official_total_minus_non_regular_categories", volume=comparable,
+    out.update(basis=BASIS_OFFICIAL_MINUS_COMPONENTS, volume=comparable,
                non_regular_total=str(total), comparable_volume=str(comparable),
                component_available_at=_iso(max(c.available_at for c in components)))  # type: ignore[type-var]
     return out
@@ -4792,7 +4812,7 @@ def is_rejudgement_eligible(
         srefs = detail.get("source_refs") if isinstance(detail.get("source_refs"), Mapping) else {}
         vb = srefs.get("volume_basis") if isinstance(srefs.get("volume_basis"), Mapping) else {}
         old_basis = str(vb.get("basis") or BASIS_OFFICIAL_TOTAL)
-        if old_basis == BASIS_CLOSING_REPORT:
+        if old_basis == BASIS_CLOSING_REPORT or vb.get("closing_report_ref") is not None:
             return False, "already_closing_report_basis"
         return True, old_basis
     return False, f"ineligible_reason:{reason}"
@@ -4958,7 +4978,7 @@ def rejudge_quarantined_symbol_day(
     q_sha = _file_sha(qpath)
     basis_change = {
         "from_basis": old_basis,
-        "to_basis": BASIS_CLOSING_REPORT,
+        "to_basis": basis["basis"],
         "decision_date": OPERATOR_BASIS_DECISION_DATE,
     }
     if res.violations:
@@ -4998,6 +5018,7 @@ def rejudge_quarantined_symbol_day(
         now,
         fetched,
         off.available_at,
+        *([_parse_ts(basis["component_available_at"])] if "component_available_at" in basis else []),
         *([_parse_ts(basis["closing_report_available_at"])] if "closing_report_available_at" in basis else []),
     )
     if reconciled < q_at:

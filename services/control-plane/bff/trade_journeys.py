@@ -1373,6 +1373,23 @@ def _reconciliation_analysis(recon: Optional[Mapping[str, Any]]) -> Dict[str, An
     return result
 
 
+_SUPERSEDED = "superseded_by_publication"
+
+
+def _is_superseded_expiry(event: Mapping[str, Any]) -> bool:
+    """A recorded reason_code wins. Rows projected without one are superseded
+    only when the expiry time is the retirement time, which is what
+    supersede_pending_decision writes; the other writers of retired_binding_id
+    stamp expired_at from their own clock."""
+    if event.get("reason_code"):
+        return event["reason_code"] == _SUPERSEDED
+    detail = event.get("reason_detail")
+    if not isinstance(detail, Mapping) or not detail.get("retired_binding_id"):
+        return False
+    expired_at = detail.get("expired_at")
+    return isinstance(expired_at, str) and bool(expired_at) and expired_at == detail.get("retired_at")
+
+
 def _outcome(snapshot: Mapping[str, Any], timeline: Sequence[Mapping[str, Any]]) -> Dict[str, Any]:
     status = snapshot.get("status")
     stages = snapshot.get("stages") or {}
@@ -1384,14 +1401,20 @@ def _outcome(snapshot: Mapping[str, Any], timeline: Sequence[Mapping[str, Any]])
     decision = next((event for event in reversed(timeline) if event.get("stage") == "trade_decision"), {})
     if stage_status("trade_decision") in {"pending_settlement", "expired"} and "order_submission" not in stages:
         expired = stage_status("trade_decision") == "expired"
-        return {
-            "kind": "expired" if expired else "open",
-            "reason_code": "target_session_not_reconciled_by_expiry" if expired else "pending_settlement",
-            "reason_detail": {
-                **(decision.get("reason_detail") or {}),
-                "decision_action": str((decision.get("reason_detail") or {}).get("decision_action") or decision.get("side") or "").strip().lower() or None,
-            },
+        detail = {
+            **(decision.get("reason_detail") or {}),
+            "decision_action": str((decision.get("reason_detail") or {}).get("decision_action") or decision.get("side") or "").strip().lower() or None,
         }
+        reason_code = "pending_settlement"
+        if expired:
+            reason_code = "target_session_not_reconciled_by_expiry"
+            if _is_superseded_expiry(decision):
+                reason_code = _SUPERSEDED
+                target = _parse_iso(decision.get("execution_target_bar_start"))
+                retired = _parse_iso(detail.get("retired_at"))
+                if target is not None and retired is not None:
+                    detail["target_open_before_retirement"] = target < retired
+        return {"kind": "expired" if expired else "open", "reason_code": reason_code, "reason_detail": detail}
 
     order_event = _event_for_stage(timeline, "order_submission")
     if status == "no_order" or (
@@ -1740,7 +1763,7 @@ def _timeline_event(event: Mapping[str, Any]) -> Dict[str, Any]:
     row.setdefault("schema_version", event.get("schema_version", "1"))
     # Older projections omit the expiry reason already normalized in outcome.
     if event.get("stage") == "trade_decision" and event.get("decision_status") == "expired_no_price" and not row.get("reason_code"):
-        row["reason_code"] = "target_session_not_reconciled_by_expiry"
+        row["reason_code"] = _SUPERSEDED if _is_superseded_expiry(event) else "target_session_not_reconciled_by_expiry"
     src_id = _source_event_id(event)
     if src_id:
         row.setdefault("source_event_id", src_id)

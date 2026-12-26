@@ -1,0 +1,104 @@
+{
+  "task_id": "INTRADAY-CLOSE-CAPTURE-ODD-LOT-BASIS-20261225-DEV-3",
+  "development_for": "INTRADAY-CLOSE-CAPTURE-ODD-LOT-BASIS-20261225",
+  "owner": "Claude",
+  "reviewer": "Antigravity2",
+  "base": "5b480b47f6 (contains 8ed5d748)",
+  "scope": "offline connector change; no fetch-policy, runner, storage manifest, install, deploy or hosted write; no new deletion",
+  "delivered": {
+    "symbol_list": "SOURCE_INGEST_ACTIVE_PAPER_SYMBOLS, the list the 1-minute capture (scripts/finmind_kbar_1m_run.py) runs on, capped by active_universe.INTRADAY_MINUTE_MAX_SYMBOLS_PER_SESSION (200)",
+    "filter": "rows of a volume-components- bundle for symbols outside the list, or already stored, are not delivered; normalized/, raw JSONL and the raw bundle cache (raw files and cached manifest items) hold only kept rows",
+    "empty_or_unreadable_list": "the bundle stays pending behind the cursor as paused with reason intraday_symbol_list_unavailable:SOURCE_INGEST_ACTIVE_PAPER_SYMBOLS; health degraded, never no_new_data",
+    "redelivery": "a stored row (item_content_sha256) is never delivered again, also after the list grows; a consumed bundle stays accepted by its receipt; component bundles resume from their start instead of a partial row offset",
+    "stricter_rule": "a volume component row in a run without the volume-components- prefix now rejects the pull"
+  },
+  "measurement_2026_12_22": {
+    "method": "four public TWSE reports -> spider -> BundleWriter -> CollectorBundleAdapter (acknowledged pulls) -> MarketDataStorageWriter, temporary directory; before = origin/dev code, after = this change",
+    "report_reads": "public read-only GETs; TWTC7U, TWT53U and BFIAUU sha256 equal DEV-2's; BFT41U differs (f17613b4acadcc90f906546d47f026e7715c1485905824367b281ae425269266) and was not compared field by field",
+    "response_bytes": 331738,
+    "before_all_1399_symbols": {
+      "rows": 5561,
+      "pulls": 12,
+      "normalized": 19187993,
+      "raw_jsonl": 19679137,
+      "raw_bundle_cache": 6575865,
+      "total": 45442995
+    },
+    "after_200_symbols_cap": {
+      "rows": 794,
+      "pulls": 2,
+      "normalized": 2743844,
+      "raw_jsonl": 2814812,
+      "raw_bundle_cache": 948464,
+      "total": 6507120,
+      "note": "2330, 0050 and the first 198 other report symbols"
+    },
+    "after_2_symbols_2330_0050": {
+      "rows": 8,
+      "pulls": 1,
+      "normalized": 27630,
+      "raw_jsonl": 28334,
+      "raw_bundle_cache": 11435,
+      "total": 67399
+    }
+  },
+  "runtime_budget": {
+    "cadence": "unchanged from DEV-2 proposal (once per trading day; not scheduled)",
+    "size_per_fetch": "331,738 response bytes; at most 800 rows stored per trading day (200 symbols x 4)",
+    "growth_per_day": "Pantheon about 6.5 MB at the 200-symbol cap (measured with 794 rows), 67 KB with 2 symbols; collector host unchanged, about 11.6 MB",
+    "growth_per_244_trading_days": "Pantheon about 1.59 GB at the cap, 16 MB with 2 symbols",
+    "cap": "rows: 800 per trading day for one set of figures. No byte cap in code; no cap on the number of days.",
+    "cleanup": "collector host: existing prune (unchanged). Pantheon normalized/, raw JSONL and raw bundle cache: none."
+  },
+  "not_cleaned_or_not_bounded": [
+    "no retention or deletion for any Pantheon copy",
+    "raw bundle cache: limited per bundle here, but one directory per consumed component bundle accumulates, including a manifest-only one when nothing was left to store",
+    "a re-collection whose figures differ still adds a second row per category (existing limitation)",
+    "collector host bundles still hold the whole market"
+  ],
+  "manifest_sync_required": true,
+  "proposed_manifest_entries": [
+    {
+      "owner": "source-ingest",
+      "kind": "append-only run files",
+      "pattern": "normalized|raw/**/tw_price_daily_volume_components/date=*/*.jsonl",
+      "bound_status": "row-bounded per day, unbounded over days",
+      "bound_proof": "collector_bundle.py _components_to_store (at most 200 listed symbols x 4); no retention"
+    },
+    {
+      "owner": "source-ingest",
+      "kind": "verified raw bundle cache",
+      "pattern": "raw/collector-tw-twse-price-history/tw_price_daily/date=*/bundle-volume-components-*/",
+      "bound_status": "row-bounded per bundle, unbounded over bundles",
+      "bound_proof": "same filter; no retention"
+    },
+    {
+      "owner": "collector host",
+      "kind": "bundles",
+      "pattern": "bundles/collector-tw-twse-price-history/<date>/volume-components-*/",
+      "bound_status": "age-bounded once packed",
+      "bound_proof": "deploy/collector/collector_stack/bundle.py prune_bundles, archive_retention_days=730"
+    }
+  ],
+  "verification": {
+    "passed": [
+      "pytest -n 8 services/source_ingestion/tests/test_intraday_*.py: 1337 passed (at d77ae1ef45)",
+      "pytest -n 8 test_collector_*.py test_tw_*.py test_market_data_storage.py test_candidate_pool_market_feed.py test_feature_catalogue.py test_scheduled_connector.py test_hypothesis_extraction.py: 1146 passed, 5 skipped (at d77ae1ef45)",
+      "pytest test_intraday_volume_basis.py test_intraday_volume_bounds.py: 59 passed (after the final test-only tidy-up)"
+    ],
+    "test_data": "report rows for 2330 and 0050 are the real 12/22 figures; other symbols, bars and official lines are synthetic",
+    "not_run": [
+      "hosted",
+      "deploy/collector tests (no file under deploy/ changed)"
+    ]
+  },
+  "remaining_on_parent": [
+    "confirm the hosted source-ingest runtime that pulls collector bundles has SOURCE_INGEST_ACTIVE_PAPER_SYMBOLS set; without it a component bundle pauses the oldest-first sweep of this source (newest close is still delivered first)",
+    "a symbol removed from the list before its pending_official day is reconciled gets no components for bundles read afterwards",
+    "decide retention for the Pantheon copies",
+    "add the four paths to the fetch policy and wire a run with run_id prefix volume-components-",
+    "check the collector host status entry, which a components bundle shares with the price source",
+    "operator-approved collector install; after deploy re-fetch quarantined 12/22 days and do the hosted read-back"
+  ],
+  "resume_at": "parent task INTRADAY-CLOSE-CAPTURE-ODD-LOT-BASIS-20261225"
+}

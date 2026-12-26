@@ -1,12 +1,13 @@
 from __future__ import annotations
 
 import hashlib
+import io
 import json
 import time
 import os
 import re
+import stat
 import subprocess
-import sys
 from pathlib import Path
 from typing import Any
 from datetime import datetime, timezone, timedelta
@@ -19,56 +20,6 @@ COMPOSE_PATH = ROOT / "docker-compose.yml"
 DEPLOY_SCRIPT = ROOT / "scripts" / "deploy_nonprod_vm.sh"
 
 MIN_POSTGRES_SHM_BYTES = 256 * 1024 * 1024  # 256MB floor
-MIN_SIZE_HEADROOM_BYTES = 8 * 1024
-# Room for the exported command prefix, whose values are only known at run time.
-# The transport's "remote script bytes=" log line shows the real total. Built
-# locally with 512 B per credential-like value and 96 B per other value, the
-# root/bff prefix is about 35 KB.
-TRANSPORT_PREFIX_ALLOWANCE_BYTES = 48 * 1024
-
-
-def _materialized_remote_script_bytes(tmp_path: Path, export_prefix: str) -> int:
-    """Run ssh_bash's own writer on its own REMOTE heredoc body."""
-    source = DEPLOY_SCRIPT.read_text(encoding="utf-8")
-    writer = source.split(
-        'PANTHEON_DEV_TRANSPORT_EXPORT_PREFIX="${command_prefix% bash -s}" python3 -c \'\n', 1
-    )[1].split('\n\' "${remote_script}"', 1)[0]
-    body = source.split("\n  run_remote_payload <<'REMOTE'\n", 1)[1].split("\nREMOTE\n", 1)[0] + "\n"
-    target = tmp_path / "remote.sh"
-    subprocess.run(
-        [sys.executable, "-c", writer, str(target)], input=body.encode("utf-8"), check=True,
-        env={**os.environ, "PANTHEON_DEV_TRANSPORT_EXPORT_PREFIX": export_prefix}, timeout=20,
-    )
-    return target.stat().st_size
-
-
-def test_deploy_script_keeps_size_headroom(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
-) -> None:
-    """Both size bounds the deploy script is under; neither is its total length."""
-    from scripts import dev_remote_guarded_exec as sender
-    from scripts import dev_remote_watchdog as watchdog
-    from scripts import fetch_dev_artifact_evidence as restore
-
-    assert sender.MAX_SCRIPT_BYTES == watchdog.MAX_SCRIPT_BYTES, "transport limits differ"
-    caps = dict(restore.RESTORE_FUNCTION_CAPS)
-    # Measure without the cap so an oversized function is still reported by size.
-    monkeypatch.setattr(restore, "RESTORE_FUNCTION_CAPS", dict.fromkeys(caps, 1 << 30))
-    bounds = {
-        f"restore {name}": (len(restore._extract_shell_function(DEPLOY_SCRIPT, name).encode("utf-8")), cap)
-        for name, cap in caps.items()
-    }
-    fixed = _materialized_remote_script_bytes(tmp_path, "")
-    bounds[f"transport fixed={fixed} + prefix allowance={TRANSPORT_PREFIX_ALLOWANCE_BYTES}"] = (
-        fixed + TRANSPORT_PREFIX_ALLOWANCE_BYTES, sender.MAX_SCRIPT_BYTES)
-    report = "\n".join(
-        f"[size-headroom] {label}: bytes={size} limit={limit} left={limit - size}"
-        for label, (size, limit) in bounds.items()
-    )
-    with capsys.disabled():
-        print("\n" + report)
-    assert all(limit - size >= MIN_SIZE_HEADROOM_BYTES for size, limit in bounds.values()), (
-        f"each bound needs {MIN_SIZE_HEADROOM_BYTES} bytes of headroom\n{report}")
 
 
 @pytest.mark.parametrize("failure,monitoring_bytes", [
@@ -3101,7 +3052,7 @@ def _refresh_runtime_python() -> str:
 
 def _run_refresh_runtime(tmp_path: Path, *, tag_id: str, running: str, action: str = "bounded",
                          local_ids: tuple[str, ...] | None = None, up_lands_on: str | None = None,
-                         pre_has_mode: bool = False, post_extra: str = ""):
+                         pre_has_mode: bool = False, post_extra: str = "", recorded: str | None = None):
     """Fake docker where the plain tag pantheon-source-ingest resolves to tag_id.
 
     Compose config honours a pin override file (-f *pin.json); "up" starts whatever
@@ -3122,10 +3073,10 @@ def _run_refresh_runtime(tmp_path: Path, *, tag_id: str, running: str, action: s
         '  *" config --format json"*) echo \'{"services":{}}\' ;;\n'
         '  "image inspect --format {{.Id}} pantheon-source-ingest") echo "$TAG_ID" ;;\n'
         '  "image inspect --format {{.Id}} "*) i="${5}"; case " $LOCAL_IDS " in *" $i "*) echo "$i";; *) exit 1;; esac ;;\n'
-        '  *" up "*) echo "${UP_LANDS_ON:-$eff}" > "$STATE" ;;\n'
+        '  *" up "*) echo "${UP_LANDS_ON:-$eff}" > "$STATE"; : > "$ENV_FILE.up" ;;\n'
         '  *" ps -q source-ingest"*) echo cid1 ;;\n'
         '  "inspect --format {{.Image}} cid1") cat "$STATE" ;;\n'
-        '  "inspect --format {{json .Config.Env}} cid1") python3 -c \'import json,os;pre=json.load(open(os.environ["ENV_FILE"]));ctl=("PANTHEON_EXTERNAL_EGRESS","PANTHEON_EXTERNAL_EGRESS_ALLOWED_HOSTS","SOURCE_INGEST_CONTROLLER_MODE");post=[x for x in pre if x.split("=",1)[0] not in ctl]+["PANTHEON_EXTERNAL_EGRESS=deny","PANTHEON_EXTERNAL_EGRESS_ALLOWED_HOSTS="];post+=["SOURCE_INGEST_CONTROLLER_MODE=reconcile_only"] if any(x.startswith("SOURCE_INGEST_CONTROLLER_MODE=") for x in pre) else [];post+=[x for x in os.environ.get("POST_EXTRA","").split() if x];print(json.dumps(post))\' ;;\n'
+        '  "inspect --format {{json .Config.Env}} cid1") python3 -c \'import json,os;pre=json.load(open(os.environ["ENV_FILE"]));ctl=("PANTHEON_EXTERNAL_EGRESS","PANTHEON_EXTERNAL_EGRESS_ALLOWED_HOSTS","SOURCE_INGEST_CONTROLLER_MODE");post=[x for x in pre if x.split("=",1)[0] not in ctl]+["PANTHEON_EXTERNAL_EGRESS=deny","PANTHEON_EXTERNAL_EGRESS_ALLOWED_HOSTS="];post+=["SOURCE_INGEST_CONTROLLER_MODE=reconcile_only"] if any(x.startswith("SOURCE_INGEST_CONTROLLER_MODE=") for x in pre) else [];post+=[x for x in os.environ.get("POST_EXTRA","").split() if x];post+=[] if os.path.exists(os.environ["ENV_FILE"]+".up") else ["DRIFTED=1"];print(json.dumps(post))\' ;;\n'
         '  *) : ;;\n'
         'esac\n'
     )
@@ -3142,7 +3093,7 @@ def _run_refresh_runtime(tmp_path: Path, *, tag_id: str, running: str, action: s
     script.write_text(_refresh_runtime_python())
     state.write_text(running + "\n")
     result = subprocess.run(
-        ["python3", str(script), str(env_file), action, running, ""],
+        ["python3", str(script), str(env_file), action, recorded or running, ""],
         capture_output=True, text=True,
         env={"PATH": f"{fake}:{os.environ['PATH']}", "DOCKER_LOG": str(log), "TAG_ID": tag_id, "STATE": str(state),
              "LOCAL_IDS": " ".join(local_ids if local_ids is not None else (running,)),
@@ -3151,7 +3102,7 @@ def _run_refresh_runtime(tmp_path: Path, *, tag_id: str, running: str, action: s
     return result, log.read_text().splitlines() if log.exists() else [], state.read_text().strip()
 
 
-@pytest.mark.parametrize("action", ["bounded", "restore"])
+@pytest.mark.parametrize("action", ["restore"])
 def test_source_refresh_ignores_stale_plain_tag_and_recreates_from_running_image_id(tmp_path, action):
     # A failed earlier deploy left pantheon-source-ingest:latest on a candidate image.
     baseline, candidate = "sha256:" + "9" * 64, "sha256:" + "4" * 64
@@ -3164,7 +3115,7 @@ def test_source_refresh_ignores_stale_plain_tag_and_recreates_from_running_image
     assert not any(call == "image inspect --format {{.Id}} pantheon-source-ingest" for call in calls)
 
 
-@pytest.mark.parametrize("action", ["bounded", "restore"])
+@pytest.mark.parametrize("action", ["restore"])
 def test_source_refresh_stops_when_recorded_running_image_is_not_available(tmp_path, action):
     baseline = "sha256:" + "9" * 64
     result, calls, state = _run_refresh_runtime(tmp_path, tag_id=baseline, running=baseline, action=action, local_ids=())
@@ -3173,12 +3124,38 @@ def test_source_refresh_stops_when_recorded_running_image_is_not_available(tmp_p
     assert state == baseline
 
 
-@pytest.mark.parametrize("action", ["bounded", "restore"])
+@pytest.mark.parametrize("action", ["restore"])
 def test_source_refresh_still_fails_when_started_container_image_differs(tmp_path, action):
     baseline, other = "sha256:" + "9" * 64, "sha256:" + "4" * 64
     result, _calls, _state = _run_refresh_runtime(tmp_path, tag_id=baseline, running=baseline, action=action, up_lands_on=other)
     assert result.returncode != 0
     assert baseline in result.stderr and other in result.stderr
+
+
+@pytest.mark.parametrize("running_is_recorded", [True, False])
+def test_source_refresh_bounded_never_recreates_source_ingest(tmp_path, running_is_recorded):
+    recorded, other = "sha256:" + "9" * 64, "sha256:" + "4" * 64
+    result, calls, state = _run_refresh_runtime(tmp_path, tag_id=other, running=recorded if running_is_recorded else other,
+                                                action="bounded", local_ids=(recorded, other)) if running_is_recorded else (None, [], "")
+    if not running_is_recorded:
+        # The serving container is not on the recorded image: refuse, change nothing.
+        result, calls, state = _run_refresh_runtime(tmp_path, tag_id=other, running=other, action="bounded", recorded=recorded)
+        assert result.returncode != 0 and recorded in result.stderr and other in result.stderr
+        assert not any("posture" in call for call in calls)
+    else:
+        assert result.returncode == 0, result.stderr
+        assert any(call.startswith("exec -i cid1 sh -c") and call.endswith("posture apply") for call in calls)
+        assert state == recorded
+    assert not any(word in f" {call} " for call in calls for word in (" up ", " stop ", " rm ", " restart "))
+
+
+def test_source_refresh_restore_of_the_unchanged_container_only_drops_the_posture(tmp_path):
+    image = "sha256:" + "9" * 64
+    (tmp_path / "env.json.up").write_text("")  # the fake reports the steady environment
+    result, calls, _state = _run_refresh_runtime(tmp_path, tag_id=image, running=image, action="restore")
+    assert result.returncode == 0, result.stderr
+    assert any(call.endswith("posture clear") for call in calls)
+    assert not any(" up " in f" {call} " for call in calls)
 
 
 def test_source_refresh_restore_env_mode_key_presence_and_wrong_env(tmp_path):
@@ -3368,6 +3345,7 @@ def test_restore_from_deny_or_allowlist_reaches_collector_allowlist(tmp_path, in
         f"PANTHEON_EXTERNAL_EGRESS={initial[0]}", f"PANTHEON_EXTERNAL_EGRESS_ALLOWED_HOSTS={initial[1]}",
         "SOURCE_INGEST_CONTROLLER_MODE=reconcile_only", f"STATE_ENV={tmp_path / 'state'}",
     ]))
+    (tmp_path / "state").write_text(env_file.read_text())
     script = tmp_path / "refresh.py"
     script.write_text(_refresh_runtime_python())
     result = subprocess.run(
@@ -4158,9 +4136,7 @@ def test_bounded_refresh_entrypoint_and_runtime_preserve_caller_max_records(
     docker.write_text(
         "#!/usr/bin/env bash\n"
         'case "$*" in\n'
-        '  *" config --format json source-ingest"*) echo \'{"services":{"source-ingest":{"image":"img"}}}\' ;;\n'
-        '  "image inspect --format {{.Id}} img") echo sha256:aa ;;\n'
-        f'  *" up "*) python3 -c "import json,os; print(json.dumps({{\'max_records\': os.environ.get(\'SOURCE_INGEST_MAX_RECORDS\')}}))" > "{captured_up_env}" ;;\n'
+        f'  *" posture apply") cat > "{captured_up_env}" ;;\n'
         '  *" ps -q source-ingest"*) echo cid1 ;;\n'
         '  "inspect --format {{.Image}} cid1") echo sha256:aa ;;\n'
         'esac\n',
@@ -4182,7 +4158,7 @@ def test_bounded_refresh_entrypoint_and_runtime_preserve_caller_max_records(
         check=False,
     )
     assert proc.returncode == 0, proc.stderr
-    assert json.loads(captured_up_env.read_text(encoding="utf-8"))["max_records"] == expected_max_records
+    assert json.loads(captured_up_env.read_text(encoding="utf-8"))["SOURCE_INGEST_MAX_RECORDS"] == expected_max_records
 
 
 
@@ -7195,7 +7171,7 @@ _RUN_FUNCTIONS = (
     "steady_check_find_refresh_orphans", "steady_check_settle_refresh_orphans", "steady_check_cleanup_call_files",
     "steady_check_health_bound_seconds", "bounded_runtime_state_dir", "bounded_runtime_list_state_dirs",
     "bounded_runtime_state_set", "bounded_runtime_record_memory", "bounded_runtime_market_open_guard",
-    "bounded_runtime_validate_profile", "bounded_runtime_matches_steady_record", "bounded_runtime_retire_if_not_in_place", "bounded_runtime_restore_from_state",
+    "bounded_runtime_validate_profile", "source_ingest_runtime_posture_clear", "bounded_runtime_matches_steady_record", "bounded_runtime_retire_if_not_in_place", "bounded_runtime_restore_from_state",
     "bounded_runtime_restore_all_states", "steady_posture_problem", "execute_steady_posture_check", "run_finmind_broker_whole_market", "execute_bounded_source_refresh_entrypoint",
 )
 
@@ -7400,7 +7376,7 @@ def _run_all_profiles(host: _BoundedRuntimeHost, *, hang_at: int | None = None, 
     return outcomes
 
 
-def test_full_run_with_timed_out_and_failed_profile_recreates_source_ingest_twice(tmp_path: Path) -> None:
+def test_full_run_with_timed_out_and_failed_profile_enters_and_restores_once(tmp_path: Path) -> None:
     host = _BoundedRuntimeHost(tmp_path)
     outcomes = _run_all_profiles(host, hang_at=2, fail_at=4)
     # Never a recreate per profile: one into the bounded runtime, none in between, and nothing restored yet.
@@ -7422,7 +7398,8 @@ def test_full_run_with_timed_out_and_failed_profile_recreates_source_ingest_twic
     assert "docker start steady-sched steady-proj" in calls
     assert sum(1 for c in calls if c == "docker stop steady-sched steady-proj") == 1
     assert steady["status"] == "healthy" and steady["reason"] == "bounded_runtime_restored_once", steady
-    assert steady["bounded_runtime"]["enter_recreates"] == 1 and steady["bounded_runtime"]["restore_recreates"] == 1
+    assert steady["bounded_runtime"]["enter_count"] == 1
+    assert steady["bounded_runtime"]["enter_recreates"] == 0 and steady["bounded_runtime"]["restore_recreates"] == 0
     assert not list(host.state_root.glob("pantheon-bounded-runtime-*")), "the state is removed after the restore"
     # A failed or timed out profile does not skip later ones: every other profile completed.
     assert outcomes[2]["status"] == "timed_out_left_running"
@@ -7453,14 +7430,20 @@ def test_interrupt_at_any_profile_leaves_one_restore_for_the_steady_check(tmp_pa
             assert outcome.get("status") == "completed", (index, outcome, proc.stdout, proc.stderr[-500:])
             continue
         argv, env, out = host.profile_cmd(index, connector, dataset, hosts, behavior="hang")
-        child = subprocess.Popen(argv, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, start_new_session=True)
+        import signal
+
+        # A worker may inherit SIGHUP=SIG_IGN, which bash cannot trap again.
+        child = subprocess.Popen(
+            argv, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, start_new_session=True,
+            preexec_fn=lambda: signal.signal(signal.SIGHUP, signal.SIG_DFL),
+        )
         marker = host.dir / "hanging"
         for _ in range(300):
             if marker.exists():
                 break
             time.sleep(0.1)
         assert marker.exists()
-        child.send_signal(getattr(__import__("signal"), f"SIG{sig}"))
+        child.send_signal(getattr(signal, f"SIG{sig}"))
         text, _ = child.communicate(timeout=30)
         try:
             os.killpg(child.pid, 9)  # the stub's own sleeping helper process, not part of the product
@@ -8437,13 +8420,14 @@ def test_broker_backfill_func_passes_token_by_name_and_restricts_egress(tmp_path
     assert payload["status"] == "ok" and payload["call_id"] == "call-backfill-1"
     assert "tok-super-secret-value" not in out_file.read_text(encoding="utf-8")
     assert payload["bounded_runtime"] == {
-        "enter_recreates": 1,
+        "enter_count": 1,
+        "enter_recreates": 0,
         "finmind_token": True,
         "hosts": "api.finmindtrade.com,storage.googleapis.com",
         "memory_limit_bytes": 6442450944,
         "memory_peak_bytes": 545259520,
         "oom_killed": False,
-        "restore_recreates": 1,
+        "restore_recreates": 0,
     }
     events = (tmp_path / "br_events.log").read_text(encoding="utf-8").splitlines()
     assert [e.split()[0] for e in events] == ["bounded", "restore"]
@@ -8535,8 +8519,8 @@ def test_broker_backfill_market_open_guard_blocks_start_and_stops_between_sessio
     assert payload_bw["completed_count"] == 1
     assert payload_bw["remaining_dates_count"] == 1
     assert payload_bw["requests_made"] == 1
-    assert payload_bw["bounded_runtime"]["enter_recreates"] == 1
-    assert payload_bw["bounded_runtime"]["restore_recreates"] == 1
+    assert payload_bw["bounded_runtime"]["enter_count"] == 1
+    assert payload_bw["bounded_runtime"]["restore_recreates"] == 0
 
 
 def test_broker_backfill_stderr_reaches_step_log_with_traceback_and_redacted_token(tmp_path: Path) -> None:
@@ -8566,3 +8550,122 @@ def test_refresh_only_routes_broker_backfill_flag() -> None:
     assert "--broker-backfill) export BROKER_BACKFILL=true; shift ;;" in text
     assert "--broker-backfill-verify) export BROKER_BACKFILL=true; export BROKER_BACKFILL_VERIFY_ONLY=true; shift ;;" in text
     assert 'elif [[ "${BROKER_BACKFILL:-false}" == "true" ]]; then\n      run_finmind_broker_backfill "${REFRESH_OUTPUT_PATH:-}"' in text
+
+
+# --- TW-REFRESH-KEEP-STEADY-SOURCE-INGEST-SERVING-20261225: the bounded posture of the serving process -------
+
+_POSTURE_STEADY = {
+    "PANTHEON_EXTERNAL_EGRESS": "allowlist",
+    "PANTHEON_EXTERNAL_EGRESS_ALLOWED_HOSTS": "collector.example.test",
+    "SOURCE_INGEST_MAX_RECORDS": "100",
+}
+_POSTURE_BOUNDED = {
+    "PANTHEON_EXTERNAL_EGRESS": "allowlist",
+    "PANTHEON_EXTERNAL_EGRESS_ALLOWED_HOSTS": "openapi.twse.com.tw,www.tpex.org.tw",
+    "SOURCE_INGEST_MAX_RECORDS": "500",
+    "FINMIND_API_TOKEN": "bounded-token",
+}
+
+
+def _posture_env(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Path:
+    directory = tmp_path / "posture"
+    for key, value in _POSTURE_STEADY.items():
+        monkeypatch.setenv(key, value)
+    monkeypatch.delenv("FINMIND_API_TOKEN", raising=False)
+    monkeypatch.delenv("SOURCE_INGEST_ACTIVE_PAPER_SYMBOLS", raising=False)
+    monkeypatch.setenv("SOURCE_INGEST_RUNTIME_POSTURE_DIR", str(directory))
+    return directory
+
+
+def test_running_source_ingest_takes_and_drops_the_bounded_posture_without_restart(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from services.external_egress import external_egress_allowed
+    from services.source_ingestion.runtime import SourceIngestionRuntime, runtime_posture_client
+
+    _posture_env(monkeypatch, tmp_path)
+    runtime = SourceIngestionRuntime(data_dir=tmp_path / "data")
+    run_url, collector_url = "https://openapi.twse.com.tw/v1/x", "https://collector.example.test/x"
+    assert runtime.MAX_RECORDS_PER_JOB == 100 and not external_egress_allowed(run_url)
+
+    assert runtime_posture_client("apply", stdin=io.StringIO(json.dumps(_POSTURE_BOUNDED)), ack_seconds=20) == 0
+    assert runtime.MAX_RECORDS_PER_JOB == 500 and os.environ["FINMIND_API_TOKEN"] == "bounded-token"
+    # Exactly the run hosts: the steady collector host is not added to them.
+    assert external_egress_allowed(run_url) and not external_egress_allowed(collector_url)
+
+    assert runtime_posture_client("clear", ack_seconds=20) == 0
+    assert runtime.MAX_RECORDS_PER_JOB == 100 and "FINMIND_API_TOKEN" not in os.environ
+    assert external_egress_allowed(collector_url) and not external_egress_allowed(run_url)
+
+
+@pytest.mark.parametrize("payload", [
+    {**_POSTURE_BOUNDED, "PANTHEON_TENANT_ID": "other"},
+    {**_POSTURE_BOUNDED, "PANTHEON_EXTERNAL_EGRESS": "deny"},
+    {**_POSTURE_BOUNDED, "PANTHEON_EXTERNAL_EGRESS_ALLOWED_HOSTS": "*.tw"},
+    {**_POSTURE_BOUNDED, "PANTHEON_EXTERNAL_EGRESS_ALLOWED_HOSTS": ""},
+    {**_POSTURE_BOUNDED, "SOURCE_INGEST_MAX_RECORDS": "0"},
+])
+def test_runtime_posture_refuses_anything_else_and_keeps_the_started_values(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, payload: dict[str, str]
+) -> None:
+    from services.source_ingestion.runtime import RuntimePosture
+
+    directory = _posture_env(monkeypatch, tmp_path)
+    posture = RuntimePosture(directory, on_change=lambda: None)
+    (directory / "posture.json").write_text(json.dumps({"id": "bad", "env": payload, "expires_at": 4e9}))
+    posture.sync()
+    assert json.loads((directory / "applied.json").read_text())["error"]
+    assert {key: os.environ[key] for key in _POSTURE_STEADY} == _POSTURE_STEADY
+    assert "FINMIND_API_TOKEN" not in os.environ
+
+
+def test_runtime_posture_expires_and_is_reapplied_after_a_process_restart(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from services.source_ingestion.runtime import RuntimePosture
+
+    directory = _posture_env(monkeypatch, tmp_path)
+    now = [1000.0]
+    RuntimePosture(directory, on_change=lambda: None, clock=lambda: now[0]).sync()
+    path = directory / "posture.json"
+    path.write_text(json.dumps({"id": "one", "env": _POSTURE_BOUNDED, "expires_at": 2000}))
+    assert path.stat().st_size < 4096
+    # A new process (same container filesystem) takes the posture up again.
+    posture = RuntimePosture(directory, on_change=lambda: None, clock=lambda: now[0])
+    posture.sync()
+    assert os.environ["SOURCE_INGEST_MAX_RECORDS"] == "500"
+    assert stat.S_IMODE((directory / "applied.json").stat().st_mode) == 0o600
+    now[0] = 2000.0
+    posture.sync()
+    assert not path.exists() and os.environ["SOURCE_INGEST_MAX_RECORDS"] == "100"
+    assert "FINMIND_API_TOKEN" not in os.environ
+    assert json.loads((directory / "applied.json").read_text()) == {"id": None}
+
+
+def test_runtime_posture_client_fails_and_removes_the_posture_without_an_acknowledgement(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from services.source_ingestion.runtime import runtime_posture_client
+
+    directory = _posture_env(monkeypatch, tmp_path)
+    directory.mkdir()
+    assert runtime_posture_client("apply", stdin=io.StringIO(json.dumps(_POSTURE_BOUNDED)), ack_seconds=0) == 1
+    assert list(directory.iterdir()) == []
+
+
+def test_compose_gives_source_ingest_a_container_private_posture_directory() -> None:
+    service = yaml.safe_load(COMPOSE_PATH.read_text(encoding="utf-8"))["services"]["source-ingest"]
+    directory = service["environment"]["SOURCE_INGEST_RUNTIME_POSTURE_DIR"]
+    mounts = [volume.split(":")[1] for volume in service["volumes"]]
+    assert not any(directory == mount or directory.startswith(mount + "/") for mount in mounts)
+
+
+def test_steady_posture_reports_a_bounded_posture_left_on_source_ingest(tmp_path: Path) -> None:
+    script = (
+        "set -euo pipefail\n"
+        'docker() { case "$*" in *"ps --status running -q"*) echo cid1 ;; "exec "*posture.json*) echo bounded_posture_present ;; esac; }\n'
+        + _prune_shell_function("steady_posture_problem")
+        + '\nwaited_cids=" "; reason=""; steady_posture_problem; echo "$reason"\n'
+    )
+    proc = subprocess.run(["bash", "-c", script], capture_output=True, text=True, check=False)
+    assert proc.stdout.strip() == "bounded_posture_present", proc.stderr

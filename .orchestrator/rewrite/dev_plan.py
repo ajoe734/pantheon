@@ -253,6 +253,14 @@ def _validate_anchor_pr_bridge(api, live, task, repo_id):
              and bridge.get("review_proof_ref") is None
              and bridge.get("intent_nonce") is None,
              "github_review_bridge is not an unreviewed anchor or WIP PR")
+    _validate_bridge_target(api, live, task, repo_id, bridge)
+    head_sha = bridge.get("head_sha")
+    _require(head_sha is None or (isinstance(head_sha, str) and _HEX40.fullmatch(head_sha)),
+             "invalid anchor PR head SHA")
+
+
+def _validate_bridge_target(api, live, task, repo_id, bridge):
+    """The recorded PR must be this card's own branch in its registered repository."""
     expected_repo = api.repository_slug(live, repo_id)
     _require(expected_repo and bridge.get("repository") == expected_repo
              and bridge.get("base", "dev") == "dev",
@@ -262,11 +270,34 @@ def _validate_anchor_pr_bridge(api, live, task, repo_id):
     _require(isinstance(head_branch, str)
              and re.fullmatch(re.escape(prefix + task["id"]) + r"(?:-v[0-9]+)?", head_branch),
              "anchor PR bridge head branch mismatch")
-    head_sha = bridge.get("head_sha")
-    _require(head_sha is None or (isinstance(head_sha, str) and _HEX40.fullmatch(head_sha)),
-             "invalid anchor PR head SHA")
     pr_num = bridge.get("pr") if bridge.get("pr") is not None else bridge.get("pr_number")
     _require(type(pr_num) is int and pr_num > 0, "invalid anchor PR number")
+
+
+def _validate_return_bridge(api, live, task, repo_id):
+    """The reopen record must be the one written by this card's formal return."""
+    bridge = task[api.GITHUB_REVIEW_BRIDGE_KEY]
+    record = task[api.REVIEW_REQUEUE_INTENT_KEY]
+    _validate_bridge_target(api, live, task, repo_id, bridge)
+    reviews = api._github_review_bridge_module()
+    # The target check tolerates a missing base and a legacy PR field. A return proof may not.
+    _require(bridge.get("base") == "dev"
+             and all(type(bridge.get(key)) is int and bridge[key] > 0 for key in ("pr", "github_review_id")),
+             "returned review bridge lacks its base, PR or review id")
+    actor = bridge.get("actor")
+    _require(isinstance(actor, str) and actor.strip() and actor == record.get("reopened_by")
+             and actor != task["owner"], "returned review bridge lacks an independent reviewer")
+    head_sha, nonce = bridge.get("head_sha"), bridge.get("intent_nonce")
+    _require(bridge.get("decision") == reviews.REOPEN
+             and isinstance(head_sha, str) and _HEX40.fullmatch(head_sha)
+             and bridge.get("review_proof_ref") == "refs/tags/"
+             + reviews.review_proof_tag_name(decision=reviews.REOPEN, head_sha=head_sha)
+             and isinstance(nonce, str) and nonce,
+             "returned review bridge does not prove the reviewed head")
+    recorded = api._parse_utc_timestamp(bridge.get("recorded_at"))
+    reopened = api._parse_utc_timestamp(record.get("reopened_at"))
+    _require(recorded and reopened and recorded <= reopened,
+             "returned review bridge belongs to another review decision")
 
 
 def _editable(api, live, task, *, resolve_scope=False):
@@ -282,14 +313,21 @@ def _editable(api, live, task, *, resolve_scope=False):
              "reserved owner or work class")
     # Return admission below also needs the owner blocker and revision audit.
     allowed_reserved = {api.REVIEW_REQUEUE_INTENT_KEY}
-    if resolve_scope and task.get(api.GITHUB_REVIEW_BRIDGE_KEY):
-        _validate_anchor_pr_bridge(api, live, task, repo_id)
+    bridge = task.get(api.GITHUB_REVIEW_BRIDGE_KEY)
+    returned_review = False
+    if resolve_scope and bridge:
+        returned_review = (api.REVIEW_REQUEUE_INTENT_KEY in task and isinstance(bridge, dict)
+                           and bridge.get("mode") == "pull_request_review")
+        validate = _validate_return_bridge if returned_review else _validate_anchor_pr_bridge
+        validate(api, live, task, repo_id)
         allowed_reserved.add(api.GITHUB_REVIEW_BRIDGE_KEY)
     for key in _RESERVED - allowed_reserved:
         _require(not task.get(key), f"reserved authority or delivery binding: {key}")
     if "dev_bridge" in task:
         _verify_bridge(api, task, live=live, repo_id=repo_id)
     api._dependency_contract_validate_worker_recovery(task["id"], task)
+    # The caller must still prove that a returned review bridge gains no files.
+    return returned_review
 
 
 def _strings(value, label):
@@ -353,7 +391,8 @@ def _check_new_file_execute_plans(path, *, scope_request):
     _require(parts[0] in {"src", "e2e", "docs"}, "outside frontend engineering sources")
 
 
-def _artifacts(api, live, task, value, *, scope_request=False):
+def _artifacts(api, live, state, task, value, *, scope_request=False):
+    """Check every requested path. Return them with those a merged child already delivered."""
     paths = _strings(value, "artifacts")
     repos = _registered_dev_repos(api, live)
     repo_id = _strict_task_repo_id(api, live, task)
@@ -381,6 +420,10 @@ def _artifacts(api, live, task, value, *, scope_request=False):
         roots = {fe_root}
     else:
         roots = {r for r in (api.STATUS_ROOT, api.ROOT, api.repository_local_path(live, "pantheon")) if r is not None}
+    # A delivered file is settled, never granted, so only the rules on which new
+    # files a plan may grant do not apply to it.
+    delivered = (_delivered_scope(api, live, state, task, [p for p in paths if p not in previous])
+                 if scope_request else {})
     bridge = task.get("dev_bridge", {})
     for raw in paths:
         path = api.repository_relative_artifact_path(live, raw, repo_id)
@@ -400,7 +443,9 @@ def _artifacts(api, live, task, value, *, scope_request=False):
                  and api.repository_relative_artifact_path(live, rel_raw, repo_id) == path,
                  "use a literal path without a repository alias")
         rel_posix = path.as_posix()
-        if is_fe:
+        if raw in delivered:
+            pass
+        elif is_fe:
             _check_new_file_execute_plans(path, scope_request=scope_request)
         elif not (scope_request and rel_posix == "docs/operations/storage-manifest.json"):
             _check_new_file(path, scope_request=scope_request)
@@ -416,7 +461,7 @@ def _artifacts(api, live, task, value, *, scope_request=False):
                  "protected path")
         if rel_posix.startswith("docs/deployment/evidence/"):
             _require(rel_posix.startswith(f"docs/deployment/evidence/{task['id']}/"), "foreign evidence")
-    return paths
+    return paths, delivered
 
 
 def _dependencies(api, live, state, task, candidate, value):
@@ -979,24 +1024,20 @@ def _scope_request(api, live, state, task, added, delivered=()):
     if requested is not None:
         _require(type(issue.get("task_generation")) is int and issue["task_generation"] == gen,
                  "scope differs from worker request")
-        req_items = _strings(requested, "requested artifacts")
-        if is_fe:
-            req_norm = set()
-            for item in req_items:
-                explicit = artifact_explicit_repository_id(live, item)
-                _require(explicit is None or explicit == repo_id, "scope differs from worker request")
-                _require(api._normalize_contract_artifact(item) == item, "scope differs from worker request")
-                rel_raw = item.removeprefix("execute-plans:") if item.startswith("execute-plans:") else item
-                rel_path = api.repository_relative_artifact_path(live, item, repo_id)
-                _require(rel_path == Path(rel_raw) and api.repository_relative_artifact_path(live, rel_raw, repo_id) == rel_path,
-                         "scope differs from worker request")
-                rel = rel_path.as_posix()
-                _require(rel not in req_norm, "invalid or duplicate requested artifacts")
-                req_norm.add(rel)
-            added_norm = {api.repository_relative_artifact_path(live, p, repo_id).as_posix() for p in added | set(delivered)}
-            _require(req_norm == added_norm, "scope differs from worker request")
-        else:
-            _require(set(req_items) == added | set(delivered), "scope differs from worker request")
+        relative = lambda raw: api.repository_relative_artifact_path(live, raw, repo_id).as_posix()
+        req_norm = set()
+        for item in _strings(requested, "requested artifacts"):
+            explicit = artifact_explicit_repository_id(live, item)
+            _require(explicit is None or explicit == repo_id, "scope differs from worker request")
+            _require(api._normalize_contract_artifact(item) == item, "scope differs from worker request")
+            rel_raw = item.removeprefix("execute-plans:" if is_fe else "pantheon:")
+            rel = relative(item)
+            _require(Path(rel) == Path(rel_raw) and relative(rel_raw) == rel, "scope differs from worker request")
+            _require(rel not in req_norm, "invalid or duplicate requested artifacts")
+            req_norm.add(rel)
+        # A request may repeat files the card already owns; those need no grant.
+        _require(req_norm - {relative(p) for p in task["artifacts"]}
+                 == {relative(p) for p in added | set(delivered)}, "scope differs from worker request")
     else:
         # Legacy messages are evidence of the paths only. The Supervisor must
         # separately bind its resolution to this exact open blocker.
@@ -1046,7 +1087,7 @@ def _prepare(api, state, task_id, expected_sha256, changes, reason, resolve_scop
              and not api.has_terminal_fact(state, task_id), "unknown, duplicate or terminal task")
     task = tasks[task_id]
     _require(api.task_mutation_cas_digest(task) == expected_sha256, "stale plan")
-    _editable(api, live, task, resolve_scope=resolve_scope)
+    returned_review = _editable(api, live, task, resolve_scope=resolve_scope)
     returned = api.REVIEW_REQUEUE_INTENT_KEY in task
     if returned:
         _validate_return_blockers(api, state, task)
@@ -1059,15 +1100,16 @@ def _prepare(api, state, task_id, expected_sha256, changes, reason, resolve_scop
 
     prospective = deepcopy(state)
     candidate = api.get_task(prospective, task_id)
-    if "artifacts" in changes:
-        candidate["artifacts"] = _artifacts(api, live, task, changes["artifacts"], scope_request=resolve_scope)
     delivered = {}
-    if resolve_scope and "artifacts" in changes:
-        # Path rules above cover every requested file. Files a merged child
-        # delivered stop here, so they reach neither the card nor writer checks.
-        added = [p for p in candidate["artifacts"] if p not in task["artifacts"]]
-        delivered = _delivered_scope(api, live, state, task, added)
-        candidate["artifacts"] = [p for p in candidate["artifacts"] if p not in delivered]
+    if "artifacts" in changes:
+        paths, delivered = _artifacts(api, live, state, task, changes["artifacts"],
+                                      scope_request=resolve_scope)
+        # Files a merged child delivered stop here, so they reach neither the
+        # card nor writer checks.
+        candidate["artifacts"] = [p for p in paths if p not in delivered]
+    if returned_review:
+        _require(delivered and set(candidate["artifacts"]) == set(task["artifacts"]),
+                 "returned review bridge only settles delivered files")
     if "depends_on" in changes:
         _dependencies(api, live, state, task, candidate, changes["depends_on"])
     if "brief" in changes:
@@ -1115,7 +1157,8 @@ def _prepare(api, state, task_id, expected_sha256, changes, reason, resolve_scop
         "expected_sha256": expected_sha256, "result_sha256": api.task_mutation_cas_digest(candidate),
     }
     if delivered:
-        event["scope_deliveries"] = [{"path": p, **delivered[p]} for p in added if p in delivered]
+        event["scope_deliveries"] = [{"path": p, **delivered[p]}
+                                     for p in changes["artifacts"] if p in delivered]
     _require(len(json.dumps(event, ensure_ascii=False).encode()) <= 1_048_576, "plan audit exceeds 1 MiB")
     return task, candidate, event, prospective.get("blockers")
 
