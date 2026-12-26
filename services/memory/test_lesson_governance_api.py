@@ -2184,3 +2184,88 @@ def test_four_existing_human_endorsements(rows, monkeypatch, scenario):
     for cid, original in originals.items():
         assert _state(cid) == "merged"
         assert _entry(cid).content["structured_payload"]["receipt"] == original["receipt"]
+
+
+def test_new_candidate_cannot_supply_an_endorsement(client):
+    candidate = make_valid_candidate_payload({
+        "review_state": "endorsed", "receipt": {"action": "endorse", "operator_id": "op-alice",
+        "decided_at": utc_now(), "reason": "asserted", "audit_receipt_id": "asserted"},
+    })
+    for state in ("endorsed", "merged", "proposed"):
+        response = client.post("/api/memory/trade-lessons", json={**candidate, "review_state": state})
+        assert response.status_code == 422
+    assert main._candidate_store().get(candidate["lesson_candidate_id"]) is None
+
+
+def test_merge_rejects_foreign_token_wrong_decision_and_newer_risk_rejection(rows, client, monkeypatch):
+    candidate = rows.endorse()
+    cid = candidate["lesson_candidate_id"]
+    original = main._candidate_store().get(cid)
+    path = f"/api/memory/trade-lessons/{cid}/merge"
+    assert client.post(path).status_code == 404  # tenant-alpha cannot act on tenant-dev
+    assert rows.govern("other-trader")["results"] == []
+
+    with monkeypatch.context() as patch:
+        wrong = make_governance_decision("unrelated-approval", candidate)
+        patch.setattr(main, "_fetch_governance_approval", lambda decision_id: wrong)
+        result, = rows.govern()["results"]
+        assert "governance_approval_mismatch" in result["reason"]
+    _record_review(client, cid, verdict="reject", tenant=_ROW_TENANT, secret=JWT_SECRET)
+    result, = rows.govern()["results"]
+    assert "risk_review_invalid" in result["reason"]
+    assert main._candidate_store().get(cid) == original
+    assert _entry(cid) is None
+
+
+def test_partial_merge_rechecks_risk_before_adoption(rows, client, monkeypatch):
+    cid = rows.endorse()["lesson_candidate_id"]
+    original = main._candidate_store().get(cid)
+
+    def interrupted(*args):
+        raise OSError("interrupted candidate update")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(lesson_governance.TradeLessonCandidateStore, "update", interrupted)
+        assert rows.govern()["results"][0]["status"] == "merge_waiting"
+    first = _entry(cid)
+    assert first is not None
+    _record_review(client, cid, verdict="reject", tenant=_ROW_TENANT, secret=JWT_SECRET)
+    assert "risk_review_invalid" in rows.govern()["results"][0]["reason"]
+    assert main._candidate_store().get(cid) == original
+    assert _entry(cid) == first
+
+
+def test_plain_paper_merge_rechecks_owner_episodes_and_receipt_then_replays(client, monkeypatch):
+    candidate = make_valid_candidate_payload({"trade_episode_ids": ["a", "b", "c"]})
+    cid = candidate["lesson_candidate_id"]
+    path = f"/api/memory/trade-lessons/{cid}"
+    assert client.post("/api/memory/trade-lessons", json=candidate).status_code == 201
+    review = _record_review(client, cid, tenant="tenant-alpha", secret=JWT_SECRET)
+    episodes = [{"trade_episode_id": eid, "tenant_id": "tenant-alpha", "persona_id": candidate["persona_id"],
+                 "regime": "bull" if eid == "a" else "bear"} for eid in candidate["trade_episode_ids"]]
+    response = client.post(path + "/decide", json={
+        "action": "endorse", "operator_id": "op-alice", "reason": "approved", "episodes": episodes,
+        "audit_receipt_id": review["review_id"],
+    })
+    assert response.status_code == 200
+    original = response.json()
+    JOURNAL.update({e["trade_episode_id"]: e for e in episodes})
+    for bad in (None, {"trade_episode_id": "other"}, {"persona_id": "other"}, {"tenant_id": "other"},
+                {"regime": "bear"}):
+        JOURNAL["a"] = {**episodes[0], **bad} if bad else None
+        refused = client.post(path + "/merge", json={"episodes": episodes, "risk_review": review})
+        assert refused.status_code == 422
+        assert main._candidate_store().get(cid) == original and _entry(cid) is None
+    JOURNAL["a"] = episodes[0]
+    first = client.post(path + "/merge")
+    assert first.status_code == 200 and first.json()["review_state"] == "merged"
+    assert first.json()["receipt"] == original["receipt"]
+    written = _entry(cid)
+
+    def unexpected_write(*args):
+        pytest.fail("a replay must not write either store")
+
+    monkeypatch.setattr(main.PersonaMemoryStore, "create", unexpected_write)
+    monkeypatch.setattr(main.TradeLessonCandidateStore, "update", unexpected_write)
+    assert client.post(path + "/merge").json() == first.json()
+    assert _entry(cid) == written

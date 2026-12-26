@@ -871,3 +871,89 @@ def test_real_hosted_free_text_scopes_reload_without_rewrite_and_stay_human_only
         assert row is not None
         assert row["scope"] == cand["scope"]
         assert not is_paper_only_eligible(row)
+
+
+@pytest.fixture
+def endorsed_paper(governance_service):
+    service = governance_service
+    candidate = service.store.create(make_valid_candidate({"scope": "execution", "tenant_id": "alpha"}))
+    cid = candidate["lesson_candidate_id"]
+    review_id = record_approval(service, candidate)
+    endorsed = service.decide(cid, action="endorse", operator_id="operator", reason="reviewed",
+                              audit_receipt_id=review_id)
+    episode = {"trade_episode_id": candidate["trade_episode_ids"][0], "tenant_id": "alpha",
+               "persona_id": candidate["persona_id"], "strategy_id": "trend", "instrument_id": "XYZ"}
+    return endorsed, [episode]
+
+
+@pytest.mark.parametrize("changes", [
+    None, {"action": "reject"}, {"operator_id": " "}, {"reason": ""}, {"decided_at": "yesterday"},
+    {"decided_at": "2099-01-01T00:00:00Z"}, {"audit_receipt_id": ""}, {"audit_receipt_id": "gov-approval-default"},
+    {"audit_receipt_id": "other-review"},
+])
+def test_merge_requires_original_endorsement(governance_service, memory_store, endorsed_paper, changes):
+    original, episodes = endorsed_paper
+    cid = original["lesson_candidate_id"]
+    receipt = {**original["receipt"], **changes} if changes else None
+    before = governance_service.store.update({**original, "receipt": receipt})
+    with pytest.raises(TradeLessonCandidateError, match="endorsement receipt|risk_review"):
+        governance_service.merge_to_memory(cid, memory_store, episodes=episodes)
+    assert governance_service.store.get(cid) == before
+    assert memory_store.get("pmem-lesson-" + cid) is None
+
+
+@pytest.mark.parametrize("changes", [
+    {"reviewer_persona_id": "persona-macro"}, {"reviewer_persona_id": "operator"}, {"reviewer_persona_id": ""},
+    {"reviewer_role": "operator"}, {"verdict": "reject"}, {"tenant_id": "other"},
+    {"reflection_version": "v2"}, {"lesson_candidate_id": "other"}, {"review_id": "other"},
+    {"recorded_at": "invalid"}, {"recorded_at": "2099-01-01T00:00:00Z"},
+])
+def test_merge_rechecks_the_persisted_risk_review(governance_service, memory_store, endorsed_paper, monkeypatch, changes):
+    original, episodes = endorsed_paper
+    cid = original["lesson_candidate_id"]
+    review_id = original["receipt"]["audit_receipt_id"]
+    reviews = governance_service.risk_reviews
+    row = reviews.get(review_id)
+    monkeypatch.setattr(reviews, "_read", lambda: {review_id: {**row, **changes}})
+    with pytest.raises(TradeLessonCandidateError, match="risk_review"):
+        governance_service.merge_to_memory(cid, memory_store, episodes=episodes)
+    assert governance_service.store.get(cid) == original
+    assert memory_store.get("pmem-lesson-" + cid) is None
+
+
+def test_direct_merge_cannot_skip_evidence_or_apply_a_stale_snapshot(governance_service, memory_store, endorsed_paper):
+    original, episodes = endorsed_paper
+    cid = original["lesson_candidate_id"]
+    with pytest.raises(TradeLessonCandidateError, match="supporting episodes"):
+        governance_service.merge_to_memory(cid, memory_store)
+    with pytest.raises(TradeLessonCandidateError, match="risk_review"):
+        LessonGovernanceService(governance_service.store).merge_to_memory(cid, memory_store, episodes=episodes)
+    changed = governance_service.store.update({**original, "scope": "risk"})
+    with pytest.raises(TradeLessonCandidateError, match="changed during merge"):
+        governance_service.merge_to_memory(cid, memory_store, episodes=episodes, expected_candidate=original)
+    with pytest.raises(TradeLessonCandidateError, match="Governance approval"):
+        governance_service.merge_to_memory(cid, memory_store, episodes=episodes)
+    assert governance_service.store.get(cid) == changed
+    assert memory_store.get("pmem-lesson-" + cid) is None
+
+
+@pytest.mark.parametrize("field", ["receipt", "reflection_id", "tags", "tenant_id", "persona_id", "source_event_id",
+                                   "summary", "trade_episode_ids", "confidence", "target_env", "promotion_stage"])
+def test_recovery_refuses_a_different_partial_write(governance_service, memory_store, endorsed_paper, field, monkeypatch):
+    from dataclasses import replace
+
+    original, episodes = endorsed_paper
+    cid = original["lesson_candidate_id"]
+    governance_service.merge_to_memory(cid, memory_store, episodes=episodes)
+    before = governance_service.store.update(original)
+    existing = memory_store.get("pmem-lesson-" + cid)
+    if field in ("tenant_id", "persona_id", "source_event_id"):
+        existing = replace(existing, **{field: "other"})
+    elif field in ("summary", "tags"):
+        existing.content[field] = "other"
+    else:
+        existing.content["structured_payload"][field] = "other"
+    monkeypatch.setattr(memory_store, "get", lambda _: existing)
+    with pytest.raises(TradeLessonCandidateError, match="different content"):
+        governance_service.merge_to_memory(cid, memory_store, episodes=episodes)
+    assert governance_service.store.get(cid) == before
