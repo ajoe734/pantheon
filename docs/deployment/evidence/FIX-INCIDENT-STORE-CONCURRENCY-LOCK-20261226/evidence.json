@@ -1,0 +1,48 @@
+{
+  "task_id": "FIX-INCIDENT-STORE-CONCURRENCY-LOCK-20261226",
+  "owner": "Codex2",
+  "reviewer": "Antigravity",
+  "problem": "docs/operations/problem-register.md, JSON incident loss in PRs #8873 and #8943",
+  "change": "Leave the initial mtime unset so _write_guard enters _reload_if_changed under the exclusive lock. The constructor no longer pairs an old snapshot with a newer file's mtime.",
+  "verification": [
+    {
+      "command": "python -m pytest -q services/incident/test_incident_store_concurrency.py -k locks_initial_load",
+      "source": "c0b8ed1e9acd42ab42dd3ee85592deadfb733106 with only the regression test added",
+      "exit_code": 1,
+      "observed": "The second writer saved after the first read. The subsequent save dropped inc-concurrent-1 from the reloaded store."
+    },
+    {
+      "command": "python -m pytest -q services/incident/test_incident_store_concurrency.py",
+      "exit_code": 0,
+      "observed": "2 passed before and after rebasing. A nonblocking exclusive flock attempt from a second instance conflicts during the initial read. Retrying after unlock and saving from the first instance preserves all three IDs. The existing 30-incident assertion is unchanged."
+    },
+    {
+      "command": "python -m pytest -q -rs services/incident services/incidents",
+      "exit_code": 0,
+      "observed": "291 passed, 4 subtests passed, 7 Postgres integration tests skipped because TEST_DATABASE_URL was unset. The subsequent rebase changed only orchestrator and register files upstream."
+    }
+  ],
+  "runtime_budget": {
+    "new_persistent_writers": 0,
+    "new_jobs": 0,
+    "cadence": "One guarded refresh on JSON store construction. Existing saves still run on mutations only.",
+    "hosted_count_and_bytes": "0 additional files and 0 additional bytes per store for locking. Each configured JSON path retains one snapshot and one empty lock file. Snapshot size depends on stored incidents and postmortems. Hosted backend and size were not measured.",
+    "growth_per_day": "0 new scheduled writes or storage overhead per day. Existing data growth follows accepted mutations, including preserved records.",
+    "cap": "Unchanged. No verified snapshot byte cap. One deterministic temporary sibling per store during replacement.",
+    "retention_and_cleanup": "Snapshot retained across restarts. Atomic replace consumes the temporary file, finally unlinks leftovers and guard entry sweeps stale siblings while preserving newer ones. No new retention policy or cleanup job."
+  },
+  "manifest_sync_required": true,
+  "proposed_manifest_entry": {
+    "owner": "compose:incidents",
+    "kind": "compose_path",
+    "name": "/data/incidents/incidents.json",
+    "pattern": "/data/incidents/incidents.json",
+    "action": "Reconcile the existing entry in the serialized manifest sync. No additional writer.",
+    "bound_status": "unreviewed",
+    "bound_proof": {
+      "file": "services/incident/incident.py",
+      "contains": "def _sweep_stale_temp_files(",
+      "scope": "Temporary siblings only. The snapshot itself has no verified cap."
+    }
+  }
+}

@@ -918,10 +918,8 @@ class IncidentStore:
         self._loaded_mtime_ns: Optional[int] = None
         self._thread_lock = threading.RLock()
         self._write_guard_depth = 0
-        if path and path.exists():
-            self._load(path)
-            self._loaded_mtime_ns = path.stat().st_mtime_ns
         if path:
+            # Guard entry loads the initial snapshot and its mtime together.
             with self._write_guard():
                 pass
 
