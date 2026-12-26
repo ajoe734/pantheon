@@ -1174,8 +1174,15 @@ def _day_publication(current: Mapping[str, Any]) -> Optional[tuple[Any, Optional
 
 
 def _store_day_publication(current: dict[str, Any], publications: Sequence[Optional[tuple[Any, Optional[int]]]]) -> None:
-    """Keep the newest of ``publications`` that was measured on the cached ``as_of`` day."""
+    """Keep the newest of ``publications`` measured on the cached ``as_of`` day, once the cache moved past it.
+
+    Call after ACCOUNT_OBSERVED_AT_KEY is set: while it is on ``as_of``, it and the revision are the proof.
+    """
     as_of = (current.get(ACCOUNT_KEY) or {}).get("as_of")
+    observed_day = _taipei_date(current.get(ACCOUNT_OBSERVED_AT_KEY))
+    if observed_day is not None and observed_day.isoformat() == as_of:
+        current.pop(ACCOUNT_DAY_KEY, None)
+        return
     best: Optional[tuple[Any, Optional[int]]] = None
     for pub in publications:
         day = _taipei_date(pub[0]) if pub is not None else None
@@ -1914,7 +1921,6 @@ def _apply_event(current, event, *, observation, metadata) -> None:
                 )
                 if order > 0 and not same_values:
                     current[ACCOUNT_KEY] = dict(event_account)
-                    _store_day_publication(current, [(event_at, event_revision)])
                     if event_revision is not None:
                         current[ACCOUNT_REVISION_KEY] = event_revision
                     else:
@@ -1923,6 +1929,7 @@ def _apply_event(current, event, *, observation, metadata) -> None:
                         current[ACCOUNT_OBSERVED_AT_KEY] = event_at
                     else:
                         current.pop(ACCOUNT_OBSERVED_AT_KEY, None)
+                    _store_day_publication(current, [(event_at, event_revision)])
                 elif same_values or order == 0:
                     if same_values:
                         candidates = [d for d in (prev_as_of, event_day_iso) if isinstance(d, str) and d]
@@ -1937,7 +1944,6 @@ def _apply_event(current, event, *, observation, metadata) -> None:
                         if revisions:
                             current[ACCOUNT_REVISION_KEY] = max(revisions)
                         current[ACCOUNT_KEY] = new_acc
-                        _store_day_publication(current, [prev_publication, (event_at, event_revision)])
                         # The measurement time follows the newer publication; only a tie takes the later time.
                         newer_acc_at = (event_at if order > 0 else prev_at if order < 0
                                         else _newer_ts(prev_at, event_at))
@@ -1945,6 +1951,7 @@ def _apply_event(current, event, *, observation, metadata) -> None:
                             current[ACCOUNT_OBSERVED_AT_KEY] = newer_acc_at
                         else:
                             current.pop(ACCOUNT_OBSERVED_AT_KEY, None)
+                        _store_day_publication(current, [prev_publication, (event_at, event_revision)])
                     else:
                         if prev_at is not None:
                             incoming_acc_newer = _ts_replaces(event_at, prev_at)
@@ -1955,13 +1962,13 @@ def _apply_event(current, event, *, observation, metadata) -> None:
                             ) or (event_day_iso is None and not prev_as_of)
                         if incoming_acc_newer:
                             current[ACCOUNT_KEY] = dict(event_account)
-                            _store_day_publication(current, [(event_at, event_revision)])
                             if event_revision is not None:
                                 current[ACCOUNT_REVISION_KEY] = event_revision
                             if event_at:
                                 current[ACCOUNT_OBSERVED_AT_KEY] = event_at
                             else:
                                 current.pop(ACCOUNT_OBSERVED_AT_KEY, None)
+                            _store_day_publication(current, [(event_at, event_revision)])
         raw_policy = metadata.get("risk_policy_facts")
         if isinstance(raw_policy, Mapping) and (
             raw_policy.get("risk_policy_digest") or raw_policy.get("unavailable_reason")
