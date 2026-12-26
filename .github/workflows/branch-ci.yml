@@ -77,8 +77,12 @@ concurrency:
 jobs:
   # Validate open dev PR binding and pin base_sha/merge_tree once so every
   # downstream job and both docs-only classifiers inspect the exact same tree
-  # even if dev advances mid-run. Unconditional root job so non-PR events pass
-  # immediately while preserving reader-guard placement invariants.
+  # even if dev advances mid-run. Also verify .github/workflows/branch-ci.yml
+  # blob parity between expected_head_sha and the merged tree so a stale head
+  # workflow loaded by GitHub Actions cannot pass green if dev updated this
+  # workflow (forcing a branch refresh and re-review). Unconditional root job
+  # so non-PR events pass immediately while preserving reader-guard placement
+  # invariants.
   prepare-merge:
     name: Pin dispatch merge base
     runs-on: ubuntu-24.04
@@ -117,6 +121,7 @@ jobs:
             --github-sha "$HEAD_SHA" \
             --repo "$REPO" \
             --pin-base \
+            --workflow-path .github/workflows/branch-ci.yml \
             --github-output "$GITHUB_OUTPUT"
 
   trailers:

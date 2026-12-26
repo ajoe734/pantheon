@@ -3455,6 +3455,12 @@ def integrate_candidate(
     ]
     if other_failing:
         detail = f"PR #{number} has failing checks: {', '.join(checks.failing)}."
+        if "Pin dispatch merge base" in other_failing:
+            detail += (
+                " Full Branch CI merge preparation failed (for example, PR head workflow "
+                "blob drifted from merged dev branch-ci.yml or merge conflicted); refresh "
+                "the PR branch from dev, push a new head, and re-handoff for review."
+            )
         unblock = (
             open_unblock_task(
                 candidate,

@@ -8152,6 +8152,77 @@ class FullCiPostApprovalDispatchTests(unittest.TestCase):
             self.assertEqual(len(retry_runner.branch_ci_dispatches), 1)
             open_unblock.assert_not_called()
 
+    def test_integrate_candidate_blocks_and_reopens_on_prepare_merge_workflow_drift_failure(
+        self,
+    ) -> None:
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            status_root = Path(tmp_dir)
+            candidate = auto_integrator.TaskCandidate(
+                task_id="WF-DRIFT-001",
+                title="Workflow drift check",
+                owner="Codex",
+                reviewer="Claude",
+                branch="task/WF-DRIFT-001",
+                raw_task={
+                    "generation": 3,
+                    "delivery_binding": {"pr": 99, "head_sha": APPROVED_HEAD},
+                },
+            )
+            pr = green_pr(number=99, task_id="WF-DRIFT-001")
+            pr["url"] = "https://github.com/ajoe734/pantheon/pull/99"
+            pr["statusCheckRollup"] = [
+                {"name": "Commit trailers", "conclusion": "SUCCESS"},
+                {"name": "Runtime mirror guard", "conclusion": "SUCCESS"},
+                {"name": "PR fast checks", "conclusion": "SUCCESS"},
+                {
+                    "name": auto_integrator.github_review_bridge.CANONICAL_REVIEW_CONTEXT,
+                    "conclusion": "SUCCESS",
+                },
+                {"name": "Pin dispatch merge base", "conclusion": "FAILURE"},
+                {"name": "Smoke acceptance", "conclusion": "SKIPPED"},
+                {"name": "Service suites", "conclusion": "FAILURE"},
+            ]
+            runner = FakeRunner(pr=pr)
+            cfg = {
+                "review_gate": {
+                    "github_review_bridge_required": True,
+                    "github_review_identity": "shared",
+                },
+                "branch_workflow": {
+                    "task_pr": {"required_status_checks": list(self.REQUIRED)}
+                },
+            }
+            result = auto_integrator.integrate_candidate(
+                candidate,
+                auto_integrator.Settings(
+                    status_identity_sha256="d" * 64,
+                    command_runtime_sha="b" * 40,
+                ),
+                runner,
+                status_root=status_root,
+                execute=True,
+                gate=approved_gate(
+                    task_id="WF-DRIFT-001",
+                    pr_number=99,
+                    owner="Codex",
+                    reviewer="Claude",
+                ),
+                config=cfg,
+            )
+
+            self.assertEqual(result.action, "blocked")
+            self.assertIsNotNone(result.unblock_task_id)
+            self.assertTrue(auto_integrator.unblock_contract.requires_source_reopen("ci-red"))
+            self.assertEqual(runner.dispatches, [])
+            self.assertFalse(
+                any("actions/workflows" in " ".join(cmd) and "dispatches" in " ".join(cmd) for cmd in runner.commands)
+            )
+            self.assertFalse(
+                any(cmd[:3] == ["gh", "pr", "merge"] for cmd in runner.commands)
+            )
+            self.assertIn("refresh", result.detail.lower())
+            self.assertIn("re-handoff", result.detail.lower())
+
 
 if __name__ == "__main__":
     unittest.main()

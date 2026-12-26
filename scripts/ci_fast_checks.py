@@ -27,6 +27,8 @@ import yaml
 REPO_ROOT = Path(__file__).resolve().parents[1]
 OID_RE = re.compile(r"^[0-9a-f]{40}$")
 SAFE_REF_RE = re.compile(r"^[A-Za-z0-9._/-]+$")
+DEFAULT_DISPATCH_WORKFLOW_PATH = ".github/workflows/branch-ci.yml"
+VALID_WORKFLOW_MODES = frozenset({"100644", "100755"})
 
 
 class UniqueKeySafeLoader(yaml.SafeLoader):
@@ -97,6 +99,55 @@ def _validate_safe_base_ref(base_ref: str) -> str:
     ):
         raise ValueError(f"unsafe base ref: {base_ref!r}")
     return cleaned
+
+
+def _validate_safe_workflow_path(workflow_path: str) -> str:
+    cleaned = str(workflow_path or "").strip()
+    if (
+        not cleaned
+        or cleaned.startswith(("/", "-"))
+        or cleaned.endswith("/")
+        or ".." in cleaned
+        or "\\" in cleaned
+        or not cleaned.startswith(".github/workflows/")
+        or not cleaned.endswith((".yml", ".yaml"))
+        or not SAFE_REF_RE.fullmatch(cleaned)
+    ):
+        raise ValueError(f"unsafe workflow path: {workflow_path!r}")
+    return cleaned
+
+
+def _git_workflow_blob(root: Path, rev: str, workflow_path: str) -> tuple[str, str]:
+    proc = _git(root, "ls-tree", rev, "--", workflow_path, check=False)
+    if proc.returncode != 0:
+        detail = (proc.stderr or proc.stdout or f"git ls-tree {rev} failed").strip()
+        raise RuntimeError(
+            f"failed to inspect workflow {workflow_path!r} at {rev}: {detail}"
+        )
+    lines = [line for line in proc.stdout.splitlines() if line]
+    if len(lines) != 1 or "\t" not in lines[0]:
+        raise RuntimeError(
+            f"workflow {workflow_path!r} is missing or ambiguous at {rev}"
+        )
+    meta, path = lines[0].split("\t", 1)
+    parts = meta.split()
+    if len(parts) != 3:
+        raise RuntimeError(
+            f"unexpected git ls-tree metadata for {workflow_path!r} at {rev}: {meta!r}"
+        )
+    mode, obj_type, oid = parts
+    oid_lower = oid.lower()
+    if (
+        path != workflow_path
+        or obj_type != "blob"
+        or mode not in VALID_WORKFLOW_MODES
+        or not OID_RE.fullmatch(oid_lower)
+    ):
+        raise RuntimeError(
+            f"invalid workflow entry for {workflow_path!r} at {rev}: "
+            f"{mode} {obj_type} {oid} {path}"
+        )
+    return mode, oid_lower
 
 
 def resolve_changed_files(
@@ -341,6 +392,7 @@ def prepare_dispatch_merge(
     pinned_base_sha: str = "",
     expected_merge_tree: str = "",
     require_pinned_base: bool = False,
+    workflow_path: str = DEFAULT_DISPATCH_WORKFLOW_PATH,
     github_output: str = "",
     update_submodules: bool = False,
     root: Path = REPO_ROOT,
@@ -361,6 +413,7 @@ def prepare_dispatch_merge(
     safe_base = _validate_safe_base_ref(base_ref)
     if safe_base != "dev":
         raise ValueError(f"PR workflow_dispatch base_ref must be 'dev', got {base_ref!r}")
+    cleaned_workflow_path = _validate_safe_workflow_path(workflow_path)
 
     if github_sha:
         gh_sha = str(github_sha).strip().lower()
@@ -472,6 +525,19 @@ def prepare_dispatch_merge(
             f"prepared merge tree mismatch: expected {expected_tree}, got {merge_tree}"
         )
 
+    head_wf_mode, head_wf_oid = _git_workflow_blob(root, head_sha, cleaned_workflow_path)
+    merged_wf_mode, merged_wf_oid = _git_workflow_blob(root, "HEAD", cleaned_workflow_path)
+    if (head_wf_mode, head_wf_oid) != (merged_wf_mode, merged_wf_oid):
+        raise RuntimeError(
+            f"workflow drift for PR #{pr_num}: {cleaned_workflow_path} at head "
+            f"{head_sha[:12]} ({head_wf_mode}:{head_wf_oid[:12]}) differs from merged "
+            f"tree {merge_tree[:12]} against {safe_base} {base_tip[:12]} "
+            f"({merged_wf_mode}:{merged_wf_oid[:12]}); GitHub Actions loaded the head "
+            f"workflow definition and cannot run updated {safe_base} workflow "
+            f"jobs/steps/timeouts. Refresh the PR branch from origin/{safe_base} "
+            f"(merge or rebase), push a new head, and re-handoff for independent review."
+        )
+
     if update_submodules and (root / ".gitmodules").is_file():
         _git(root, "submodule", "update", "--init", "--recursive")
 
@@ -490,6 +556,8 @@ def prepare_dispatch_merge(
         "head_sha": head_sha,
         "merge_commit": merge_commit,
         "merge_tree": merge_tree,
+        "workflow_path": cleaned_workflow_path,
+        "workflow_blob": merged_wf_oid,
         "parents": parents,
     }
 
@@ -521,6 +589,7 @@ def build_parser() -> argparse.ArgumentParser:
     merge_p.add_argument("--pinned-base-sha", default="")
     merge_p.add_argument("--expected-merge-tree", default="")
     merge_p.add_argument("--require-pinned-base", action="store_true")
+    merge_p.add_argument("--workflow-path", default=DEFAULT_DISPATCH_WORKFLOW_PATH)
     merge_p.add_argument("--github-output", default="")
     merge_p.add_argument("--update-submodules", action="store_true")
     merge_p.add_argument("--repo-root", default=str(REPO_ROOT))
@@ -548,6 +617,7 @@ def main(argv: list[str] | None = None) -> int:
                 pinned_base_sha=args.pinned_base_sha,
                 expected_merge_tree=args.expected_merge_tree,
                 require_pinned_base=bool(args.require_pinned_base),
+                workflow_path=args.workflow_path,
                 github_output=args.github_output,
                 update_submodules=bool(args.update_submodules),
                 root=Path(args.repo_root),

@@ -34,6 +34,18 @@ def _init_repo_with_origin(tmp_path: Path) -> tuple[Path, Path]:
     _git(work, "config", "user.name", "CI")
     (work / "README.md").write_text("base\n", encoding="utf-8")
     (work / "app.py").write_text("x = 1\n", encoding="utf-8")
+    wf_dir = work / ".github" / "workflows"
+    wf_dir.mkdir(parents=True, exist_ok=True)
+    (wf_dir / "branch-ci.yml").write_text(
+        "name: Branch CI Gate\n"
+        "jobs:\n"
+        "  smoke:\n"
+        "    name: Smoke acceptance\n"
+        "    timeout-minutes: 55\n"
+        "    steps:\n"
+        "      - run: echo step-1\n",
+        encoding="utf-8",
+    )
     _git(work, "add", "-A")
     _git(work, "commit", "-m", "initial")
     _git(work, "push", "-u", "origin", "dev")
@@ -393,6 +405,8 @@ def test_branch_ci_workflow_has_no_duplicate_keys_and_valid_dispatch_inputs() ->
     assert "needs" not in pin_job
     assert pin_job["permissions"] == {"contents": "read", "pull-requests": "read"}
     assert set(pin_job["outputs"]) == {"base_sha", "merge_tree"}
+    pin_step = next(s for s in pin_job["steps"] if s.get("id") == "pin")
+    assert "--workflow-path .github/workflows/branch-ci.yml" in pin_step["run"]
     downstream = [jid for jid in wf["jobs"] if jid not in {"prepare-merge", "service-suites"}]
     assert len(downstream) == 12
     for jid in downstream:
@@ -407,3 +421,257 @@ def test_branch_ci_workflow_has_no_duplicate_keys_and_valid_dispatch_inputs() ->
     assert "format('pr-{0}-{1}', inputs.pr_number, inputs.expected_head_sha)" in wf["concurrency"]["group"]
     assert "format('{0}-{1}', github.event_name, github.ref)" in wf["concurrency"]["group"]
     assert "!(github.event_name == 'workflow_dispatch' && inputs.pr_number != '')" in wf["concurrency"]["cancel-in-progress"]
+
+
+def test_prepare_dispatch_merge_blocks_when_dev_updates_branch_ci_workflow(tmp_path: Path) -> None:
+    origin, work = _init_repo_with_origin(tmp_path)
+    wf_rel = ".github/workflows/branch-ci.yml"
+
+    # Task branch modifies only app.py.
+    _git(work, "checkout", "-b", "task/WF-DRIFT-1")
+    (work / "app.py").write_text("x = 2\n", encoding="utf-8")
+    _git(work, "add", "app.py")
+    _git(work, "commit", "-m", "update app only")
+    pr_head = _git(work, "rev-parse", "HEAD")
+    _git(work, "push", "-u", "origin", "task/WF-DRIFT-1")
+
+    # dev independently adds a regression step and tightens timeout 55 -> 50.
+    advancer = tmp_path / "advancer"
+    subprocess.run(["git", "clone", str(origin), str(advancer)], check=True, capture_output=True)
+    _git(advancer, "config", "user.email", "ci@example.invalid")
+    _git(advancer, "config", "user.name", "CI")
+    updated_wf = (
+        "name: Branch CI Gate\n"
+        "jobs:\n"
+        "  smoke:\n"
+        "    name: Smoke acceptance\n"
+        "    timeout-minutes: 50\n"
+        "    steps:\n"
+        "      - run: echo step-1\n"
+        "      - run: echo new-regression\n"
+    )
+    (advancer / wf_rel).write_text(updated_wf, encoding="utf-8")
+    _git(advancer, "add", wf_rel)
+    _git(advancer, "commit", "-m", "dev updates smoke workflow")
+    dev_tip = _git(advancer, "rev-parse", "HEAD")
+    _git(advancer, "push", "origin", "dev")
+
+    def open_pr_loader(head_sha: str, head_ref: str = "task/WF-DRIFT-1"):
+        def _load(repo: str, pr_number: int) -> dict:
+            assert repo == "ajoe734/pantheon"
+            assert pr_number == 91
+            return {
+                "state": "open",
+                "base": {"ref": "dev"},
+                "head": {"ref": head_ref, "sha": head_sha},
+            }
+        return _load
+
+    # Both pin_base and require_pinned_base must fail closed on workflow blob drift.
+    _git(work, "checkout", "--detach", pr_head)
+    with pytest.raises(RuntimeError, match=r"(?s)workflow drift.*branch-ci\.yml.*Refresh the PR branch"):
+        fast.prepare_dispatch_merge(
+            event="workflow_dispatch",
+            expected_head_sha=pr_head,
+            pr_number="91",
+            base_ref="dev",
+            ref_name="task/WF-DRIFT-1",
+            github_sha=pr_head,
+            repo="ajoe734/pantheon",
+            pin_base=True,
+            root=work,
+            pr_loader=open_pr_loader(pr_head),
+        )
+
+    # Compute the actual merge tree to prove even matching expected_merge_tree cannot bypass drift.
+    _git(work, "fetch", "origin", "dev")
+    _git(work, "checkout", "--detach", dev_tip)
+    _git(work, "merge", "--no-ff", "--no-edit", "-m", "probe merge", pr_head)
+    actual_merge_tree = _git(work, "rev-parse", "HEAD^{tree}")
+    _git(work, "checkout", "--detach", pr_head)
+    with pytest.raises(RuntimeError, match="workflow drift"):
+        fast.prepare_dispatch_merge(
+            event="workflow_dispatch",
+            expected_head_sha=pr_head,
+            pr_number="91",
+            base_ref="dev",
+            pinned_base_sha=dev_tip,
+            expected_merge_tree=actual_merge_tree,
+            require_pinned_base=True,
+            root=work,
+        )
+
+    # Non-overlapping concurrent edits: PR and dev both edit different lines of branch-ci.yml.
+    concurrent_dir = tmp_path / "concurrent"
+    subprocess.run(["git", "clone", str(origin), str(concurrent_dir)], check=True, capture_output=True)
+    _git(concurrent_dir, "config", "user.email", "ci@example.invalid")
+    _git(concurrent_dir, "config", "user.name", "CI")
+    base_before_dev = _git(concurrent_dir, "rev-parse", "HEAD~1")
+    _git(concurrent_dir, "checkout", "-b", "task/WF-CONCURRENT-1", base_before_dev)
+    pr_wf_text = "# pr comment\n" + (concurrent_dir / wf_rel).read_text(encoding="utf-8")
+    (concurrent_dir / wf_rel).write_text(pr_wf_text, encoding="utf-8")
+    _git(concurrent_dir, "add", wf_rel)
+    _git(concurrent_dir, "commit", "-m", "pr prepends comment to workflow")
+    concurrent_head = _git(concurrent_dir, "rev-parse", "HEAD")
+    _git(concurrent_dir, "checkout", "--detach", concurrent_head)
+    with pytest.raises(RuntimeError, match="workflow drift"):
+        fast.prepare_dispatch_merge(
+            event="workflow_dispatch",
+            expected_head_sha=concurrent_head,
+            pr_number="91",
+            base_ref="dev",
+            ref_name="task/WF-CONCURRENT-1",
+            github_sha=concurrent_head,
+            repo="ajoe734/pantheon",
+            pin_base=True,
+            root=concurrent_dir,
+            pr_loader=open_pr_loader(concurrent_head, "task/WF-CONCURRENT-1"),
+        )
+
+    # Missing workflow file and unsafe workflow_path fail closed.
+    for bad_path in ("", "../branch-ci.yml", ".github/other/branch-ci.yml", ".github/workflows/ci.txt"):
+        with pytest.raises(ValueError, match="unsafe workflow path"):
+            fast.prepare_dispatch_merge(
+                event="workflow_dispatch",
+                expected_head_sha=pr_head,
+                pr_number="91",
+                base_ref="dev",
+                workflow_path=bad_path,
+                root=work,
+            )
+    _git(work, "checkout", "--detach", pr_head)
+    with pytest.raises(RuntimeError, match="missing or ambiguous"):
+        fast.prepare_dispatch_merge(
+            event="workflow_dispatch",
+            expected_head_sha=pr_head,
+            pr_number="91",
+            base_ref="dev",
+            ref_name="task/WF-DRIFT-1",
+            github_sha=pr_head,
+            repo="ajoe734/pantheon",
+            pin_base=True,
+            workflow_path=".github/workflows/nonexistent.yml",
+            root=work,
+            pr_loader=open_pr_loader(pr_head),
+        )
+
+    # Recovery path: refresh PR branch by merging origin/dev, push new head, and re-run.
+    _git(work, "checkout", "task/WF-DRIFT-1")
+    _git(work, "merge", "--no-ff", "--no-edit", "origin/dev")
+    refreshed_head = _git(work, "rev-parse", "HEAD")
+    _git(work, "push", "origin", "task/WF-DRIFT-1")
+    _git(work, "checkout", "--detach", refreshed_head)
+    expected_dev_blob = _git(work, "rev-parse", f"{dev_tip}:{wf_rel}")
+    recovered = fast.prepare_dispatch_merge(
+        event="workflow_dispatch",
+        expected_head_sha=refreshed_head,
+        pr_number="91",
+        base_ref="dev",
+        ref_name="task/WF-DRIFT-1",
+        github_sha=refreshed_head,
+        repo="ajoe734/pantheon",
+        pin_base=True,
+        root=work,
+        pr_loader=open_pr_loader(refreshed_head),
+    )
+    assert recovered["merged"] is True
+    assert recovered["workflow_path"] == wf_rel
+    assert recovered["workflow_blob"] == expected_dev_blob
+    assert "timeout-minutes: 50" in (work / wf_rel).read_text(encoding="utf-8")
+    assert "new-regression" in (work / wf_rel).read_text(encoding="utf-8")
+
+
+def test_prepare_dispatch_merge_passes_when_dev_updates_only_non_workflow_files_and_when_pr_alone_edits_workflow(
+    tmp_path: Path,
+) -> None:
+    origin, work = _init_repo_with_origin(tmp_path)
+    wf_rel = ".github/workflows/branch-ci.yml"
+
+    # Control 1: PR edits app.py; dev edits other.py, docs/guide.md, and another workflow file.
+    _git(work, "checkout", "-b", "task/OTHER-1")
+    (work / "app.py").write_text("x = 10\n", encoding="utf-8")
+    _git(work, "add", "app.py")
+    _git(work, "commit", "-m", "edit app")
+    pr1_head = _git(work, "rev-parse", "HEAD")
+
+    # Control 2: PR alone edits branch-ci.yml while dev edits only non-branch-ci files.
+    _git(work, "checkout", "-b", "task/PR-WF-1", "dev")
+    pr_wf_content = (work / wf_rel).read_text(encoding="utf-8") + "      - run: echo pr-step\n"
+    (work / wf_rel).write_text(pr_wf_content, encoding="utf-8")
+    _git(work, "add", wf_rel)
+    _git(work, "commit", "-m", "pr edits branch-ci workflow")
+    pr2_head = _git(work, "rev-parse", "HEAD")
+
+    # Advance dev with unrelated files only.
+    advancer = tmp_path / "advancer"
+    subprocess.run(["git", "clone", str(origin), str(advancer)], check=True, capture_output=True)
+    _git(advancer, "config", "user.email", "ci@example.invalid")
+    _git(advancer, "config", "user.name", "CI")
+    (advancer / "other.py").write_text("y = 99\n", encoding="utf-8")
+    (advancer / "docs").mkdir(parents=True, exist_ok=True)
+    (advancer / "docs" / "guide.md").write_text("guide\n", encoding="utf-8")
+    (advancer / ".github" / "workflows" / "other.yml").write_text("name: Other\n", encoding="utf-8")
+    _git(advancer, "add", "-A")
+    _git(advancer, "commit", "-m", "dev edits non-branch-ci files")
+    _git(advancer, "push", "origin", "dev")
+
+    def pr_loader_for(pr_num: int, head_ref: str, head_sha: str):
+        def _load(_repo: str, num: int) -> dict:
+            assert num == pr_num
+            return {
+                "state": "open",
+                "base": {"ref": "dev"},
+                "head": {"ref": head_ref, "sha": head_sha},
+            }
+        return _load
+
+    # Control 1: pin_base + require_pinned_base succeed with identical merge_tree and workflow_blob.
+    _git(work, "checkout", "--detach", pr1_head)
+    pinned1 = fast.prepare_dispatch_merge(
+        event="workflow_dispatch",
+        expected_head_sha=pr1_head,
+        pr_number="101",
+        base_ref="dev",
+        ref_name="task/OTHER-1",
+        github_sha=pr1_head,
+        repo="ajoe734/pantheon",
+        pin_base=True,
+        root=work,
+        pr_loader=pr_loader_for(101, "task/OTHER-1", pr1_head),
+    )
+    assert pinned1["merged"] is True
+    assert (work / "app.py").read_text(encoding="utf-8") == "x = 10\n"
+    assert (work / "other.py").read_text(encoding="utf-8") == "y = 99\n"
+
+    _git(work, "checkout", "--detach", pr1_head)
+    downstream1 = fast.prepare_dispatch_merge(
+        event="workflow_dispatch",
+        expected_head_sha=pr1_head,
+        pr_number="101",
+        base_ref="dev",
+        pinned_base_sha=pinned1["base_sha"],
+        expected_merge_tree=pinned1["merge_tree"],
+        require_pinned_base=True,
+        root=work,
+    )
+    assert downstream1["merge_tree"] == pinned1["merge_tree"]
+    assert downstream1["workflow_blob"] == pinned1["workflow_blob"]
+
+    # Control 2: PR alone edits branch-ci.yml -> head_blob == merged_blob, succeeds.
+    _git(work, "checkout", "--detach", pr2_head)
+    expected_pr2_blob = _git(work, "rev-parse", f"{pr2_head}:{wf_rel}")
+    pinned2 = fast.prepare_dispatch_merge(
+        event="workflow_dispatch",
+        expected_head_sha=pr2_head,
+        pr_number="102",
+        base_ref="dev",
+        ref_name="task/PR-WF-1",
+        github_sha=pr2_head,
+        repo="ajoe734/pantheon",
+        pin_base=True,
+        root=work,
+        pr_loader=pr_loader_for(102, "task/PR-WF-1", pr2_head),
+    )
+    assert pinned2["merged"] is True
+    assert pinned2["workflow_blob"] == expected_pr2_blob
+    assert (work / "other.py").read_text(encoding="utf-8") == "y = 99\n"

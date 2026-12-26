@@ -413,3 +413,22 @@ def test_stage0_baseline_skips_only_on_a_docs_only_answer():
     assert "scripts/ci_docs_only_change.py" in step["run"]
     assert "--event \"$EVENT\"" in step["run"]
     assert jobs["baseline"]["if"].endswith("&& needs.discover.outputs.docs_only != 'true' }}")
+
+
+def test_prepare_merge_failure_fails_service_suites_and_blocks_old_workflow_green(branch_jobs):
+    docs_job = branch_jobs["docs-only"]
+    assert "prepare-merge" in docs_job["needs"]
+    assert "always()" not in docs_job.get("if", "")
+
+    service_legs = sorted(set(branch_jobs["service-suites"]["needs"]) - {"docs-only"})
+    assert len(service_legs) == 8
+    failed_pin = {
+        "prepare-merge": "failure",
+        "trailers": "skipped",
+        "generated-files": "skipped",
+        "docs-only": "skipped",
+    }
+    for leg in service_legs:
+        assert evaluate(branch_jobs[leg]["if"], failed_pin, "") is False, leg
+
+    assert run_aggregator(branch_jobs, " ".join(["skipped"] * len(service_legs)), "") == 1
