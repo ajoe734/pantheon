@@ -1,0 +1,152 @@
+{
+  "task_id": "ORCH-REVIEW-8EE72B2BE251",
+  "owner": "Codex",
+  "reviewer": "Antigravity",
+  "scope": "Independent review of Claude's #9352. The new candidate adds regression tests and this record. It grants no retroactive approval or merge authority.",
+  "source": {
+    "original_pr": "https://github.com/ajoe734/pantheon/pull/9352",
+    "original_head": "fe86d7a3ed60f2c2dd18ab2990afd3641638c956",
+    "original_merge": "8ee72b2be251d5f8856b8108b4eb857d4de94928",
+    "command_runtime": "ecd7b53bb6aed2f0a9756165fb8445516e814d8f",
+    "initial_dev": "bb5b9d2f71c09891da9a4264996de149ac8459df",
+    "test_commit": "838283714ba8c158586dc07da2dc738b76e2ac23",
+    "reproduce": [
+      "gh pr view 9352 --json headRefOid,mergeCommit,baseRefName,mergedAt,state",
+      "git show --first-parent -m 8ee72b2be251d5f8856b8108b4eb857d4de94928",
+      "git diff -U0 8ee72b2be251^2 8ee72b2be251 -- docs/operations/problem-register.md",
+      "git ls-tree <ref> -- .orchestrator/common.py .orchestrator/test_common.py docs/operations/problem-register.md",
+      "git hash-object $PANTHEON_COMMAND_ROOT/.orchestrator/common.py"
+    ],
+    "identity": "PR head is merge parent 2. Merge is an ancestor of the command runtime, itself an ancestor of initial dev. All four refs have common.py blob 6b51b5dc0c5768fb730eb06ec2f194657ac6e3c8 (also checked on disk in the pinned runtime) and test_common.py blob e6a825b3cee80f2739ec19908c71dcb91224a763. Register blob 747224df91 on parent 2 differs from 2cc59d5fba on merge/runtime/dev at unrelated lines 1428, 1794, 1805, 1826, 1839 and 2068."
+  },
+  "first_parent_review_at_8ee72b2be251": {
+    ".orchestrator/common.py": [
+      "2679-2738, 2741-2823, 3140-3151. Outer thread-local context clears in finally. Nested calls share metrics. Every lookup checks the symlink path and lstat signature (path, mode, device, inode, size, mtime_ns, ctime_ns). A miss checks the regular file, opened descriptor identity, gzip and payload, then rechecks the signature before caching. Lineage still checks both digests and both counts. Reuse assumes stable filesystem metadata and the audit lock. A cache hit does not open the file again.",
+      "3892-3916, 4039-4114, 5301-5349. Append checks size before writing and caps the retained whole-row suffix at floor(threshold/2) and keep_lines. Control bytes and newly appended batches are outside that limit. Large last rows can leave an empty payload tail. The prefix goes to the archive. Direct callers omitting keep_bytes retain the prior line-only split. The guard and below-threshold path remain in place.",
+      "2079, 2115-2121, 5452-5471 and scripts/ai_status.py 296-297, 2298-2299. Defaults remain 50 MiB with zero retained rows for the common writer and 5 MiB with 1000 rows for status. No new schedule, permission, eligibility, approval, quota, handoff, timeout or restart decision. The changed synchronous work can affect lock duration. Existing resilient append handling for selected lineage drift remains distinct from successful validation.",
+      "3689-3803, 4123-4135, 4181-4197, 4235-4239. Staging and intent precede installation. Conflicting archives and unexpected active or lineage digests stop recovery. Active replacement requires the source digest or an absent active file. The lineage update requires its previous digest. Readback and lineage checks precede unlink of intent and two stages. No new delete/overwrite path or archive pruning. A restart loses the memory cache and replays persisted intent."
+    ],
+    ".orchestrator/test_common.py": [
+      "2701-2736 exercise 400 ordered IDs, bounded archive count and final size. 2737-2758 cover empty and exact-fit tails. 2759-2823 count hashes over independent rotations and recovery plus nested rotation. 2824-2840 change archive content and restore mtime. These are isolated fixtures only.",
+      "Existing 1967-2032 cover SIGKILL recovery, 2083-2179 guard and threshold behavior, 2676-2699 descriptor cleanup, 2841 onward lineage tampering. The recovery counter at 2786 starts after the injected interruption. The change test at 2824 checks recomputation alone."
+    ],
+    "docs/operations/problem-register.md": [
+      "1854 only. RC3 WP3.1 records churn and earlier lock timeouts. The 262 to about 13 archives/day projection at 35 MB/day and private-copy timing are the original author's estimates and measurements. This read-only row confers no configuration, review or deletion authority."
+    ]
+  },
+  "conclusion": "No reproducible regression in the reviewed change. Production source is unchanged in this candidate.",
+  "new_coverage": [
+    "test_common.py 2824-2861 interrupts append's nested rotation at intent after an old archive was hashed once. Retry on the same thread under the same exclusive lock hashes it exactly once more across recovery and the next rotation, clears intent and returns all five events in order.",
+    "test_common.py 2863-2882 first verifies lineage, injects PermissionError on signature read, then substitutes a different valid gzip and an unreadable gzip within the same context. All three validations raise rather than returning the prior result."
+  ],
+  "read_only_observations_utc": {
+    "runtime": "worker-runtime/state.json reported supervisor start 2026-12-26T10:35:21Z and a healthy ecd7b53bb6 command runtime check at 11:15:26Z. No service actions or live fault injection.",
+    "sample_method": "At 11:21Z read the last three activity-rotation lineage records and their gzip archives. Check compressed and uncompressed SHA-256, lengths, line counts, previous transaction and prefix digests for the last two links. Read the active control and declared tail. Reconstruct each source payload from archive plus its retained suffix in reverse order and compare source_payload_sha256. Compare previous tail prefixes. No intent present. For dispatch, include subsequent active rows through 11:20:00Z only, and join the worker-runtime status receipts and queue by run and event IDs.",
+    "before_start": {
+      "sequence": 7911,
+      "archive_mtime": "10:34:28Z",
+      "tail_bytes": 5326246,
+      "tail_rows": 1000
+    },
+    "after_start": [
+      {
+        "sequence": 7912,
+        "archive_mtime": "10:36:47Z",
+        "archive_bytes": 2711853,
+        "gzip_bytes": 533403,
+        "tail_bytes": 2614393,
+        "tail_rows": 547
+      },
+      {
+        "sequence": 7913,
+        "archive_mtime": "11:15:01Z",
+        "archive_bytes": 2795726,
+        "gzip_bytes": 507454,
+        "tail_bytes": 2598429,
+        "tail_rows": 419
+      }
+    ],
+    "integrity": "Checked digests and counts matched. The two archives and final retained tail contained 1492 rows. All 180 populated event IDs were distinct. Both new tails are below 2621440 bytes. No missing sampled archive or unexplained payload gap.",
+    "dispatch": "10:35:21Z through 11:20:00Z, 549 activity rows. 24 starts, 24 distinct queue IDs, 24 distinct run IDs matching pinned-runtime receipts and no repeated task/agent pair. All 12 in-window wakes matched starts and 12 other starts matched earlier wakes. The three review_approved rows (#9346, #9356, #9349) matched the corresponding handoff PRs and full head SHAs, with different actors.",
+    "limits": "This sample cannot establish dispatch completeness for unqueued tasks, unique identity for rows without IDs, global absence of deletion, review correctness outside the sample or timing causality. Legacy and newer processes can share a log. File timestamps alone do not identify a writer."
+  },
+  "residual_findings": [
+    "Supervisor log recorded a runtime phase change at 10:44:31Z and heartbeat lags of 555, 538, 450, 509 and 539 seconds through 11:21:17Z against 360 seconds. Activity at 11:04:14Z records a discarded poll reservation. At 11:15:24Z task_reassignment_sync_failed reported status_task_lock_busy on recover. Five of 24 receipts showed exit 143 / signal 15. No causal link to rotation established. Refer to the supervisor coordinator for lock, scheduling and recovery follow-up alongside WP3.1.",
+    "Test portability for the tooling coordinator: hard-coded sibling worktree and worker-temp roots need a private writable /tmp, and the AF_UNIX fixture needs short paths in this worker. Covered with isolated mounts. No changes to shared directories or other test files."
+  ],
+  "runtime_budget": {
+    "scope": "Test and evidence only. No production writer change in this PR.",
+    "new_jobs_emitters_writers": 0,
+    "hosted_files": 0,
+    "hosted_bytes": 0,
+    "growth_bytes_per_day": 0,
+    "cap_bytes": 0,
+    "cleanup": "TemporaryDirectory per test, cleaned in tearDown. Worker scratch is under the supervisor-managed TMPDIR.",
+    "manifest_sync_required": false
+  },
+  "verification": {
+    "environment": "Checkout-scoped Python from scripts/dev/provision_python_distribution.py --venv-dir <mktemp>/venv. Isolated HOME, TMPDIR, AI_NAME=Codex, PYTHONPATH=.orchestrator, no live status/command bindings in pytest. Commands below use python -m pytest -p no:cacheprovider. Subtests are excluded from totals.",
+    "collection": {
+      "args": "--collect-only -q .orchestrator",
+      "exit": 0,
+      "collected": 2770
+    },
+    "batches": [
+      {
+        "args": "-q .orchestrator/test_common.py -k 'failed_nested_rotation or cached_archive or large_rows or tail_is_empty or rotation_hashes or finishing_and_starting or archive_changed_during_rotation'",
+        "exit": 0,
+        "passed": 7,
+        "deselected": 162
+      },
+      {
+        "args": "-q -rs scripts/test_ai_status.py -k 'ActivityLogRotationTests or rotation_into_archive or rotation_cannot_split'",
+        "exit": 0,
+        "passed": 8,
+        "deselected": 579
+      },
+      {
+        "args": "-q -rs .orchestrator",
+        "exit": 124,
+        "note": "900s timeout at 66%. Excluded. Replaced by the two disjoint batches and explicit retries below."
+      },
+      {
+        "args": "-q -rs --tb=short .orchestrator/test_*.py",
+        "exit": 1,
+        "passed": 1315,
+        "failed": 31,
+        "skipped": 0,
+        "note": "All 169 test_common cases passed. Two adapter cases saw extra GIT_CONFIG_COUNT entries, one archive case and 28 runner/queue cases encountered read-only paths in the worker sandbox."
+      },
+      {
+        "args": "-q -rs --tb=short .orchestrator/development_bridge/tests .orchestrator/rewrite",
+        "exit": 1,
+        "passed": 1385,
+        "failed": 1,
+        "skipped": 38,
+        "note": "Host storage fixture exceeded AF_UNIX path length. One Starlette/httpx deprecation warning."
+      },
+      {
+        "args": "-q -rs --tb=short .orchestrator/test_adapter_delivery_policy.py .orchestrator/test_auto_commit_archive.py .orchestrator/rewrite/test_host_storage.py .orchestrator/test_supervisor.py::RealProcessReviewHandoffRecoveryFlowTests::test_real_runner_queue_consumer_launches_exactly_one_owner_across_restart .orchestrator/test_worker_runner_heartbeat.py",
+        "exit": 0,
+        "passed": 132,
+        "skipped": 0,
+        "note": "Reran unchanged cases in bwrap with private /tmp backed by mktemp -d inside worker TMPDIR, read-only checkout, writable scratch and short paths. Used Git author/committer environment variables in place of injected git config. Compared JUnit (classname, name) pairs. All 32 earlier failures passed. No assertion or test source edits between runs."
+      }
+    ],
+    "diagnostics": "Separate adapter/archive diagnostic reproduced three failures. First isolated diagnostic could not write its XML and was excluded. With XML in writable scratch, 38 passed. Short-path host_storage check passed all 17. Diagnostic repeats do not add coverage counts.",
+    "orchestrator_unique": {
+      "collected": 2770,
+      "passed_after_retries": 2732,
+      "skipped": 38,
+      "unresolved_failures": 0,
+      "skips": {
+        "test_dev_plan.py DEV_PLAN_BOARD_DIR": 21,
+        "test_dev_plan.py DEV_PLAN_LEGACY_BOARD_DIR": 3,
+        "test_dev_plan.py rewrite.pre_9057 unavailable": 3,
+        "test_dev_plan.py installed development Supervisor adapter unavailable": 10,
+        "test_verify_activity_integrity.py no live activity log in isolated worktree": 1
+      }
+    },
+    "partition_check": "Exit 0. Compared the actual partition with the longest whole-row suffix fitting both caps and checked byte conservation. All products of length 0..4 over 1 LF, 22 CRLF and quoted UTF-8 測試 LF, line bounds 0/1/2/3/4/1000 and byte caps 0..len(payload)+1 yielded 14232 passing cases. All 726 no-byte-cap cases matched prior behavior."
+  }
+}
