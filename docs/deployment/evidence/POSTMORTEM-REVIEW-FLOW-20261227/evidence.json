@@ -3,7 +3,7 @@
   "owner": "Claude",
   "reviewer": "Codex2",
   "implementation_commit": "1957c6ad3c71c522e0ec1b3cb7c5b07abbac703c",
-  "base_commit": "59c52be5b5edf2a333dc1c1eefb8887eef9b4267",
+  "base_commit": "550db790cebdb1df3ad0bbc18fd471eb9ceaedbd",
   "data": "synthetic records in isolated JSON/in-memory stores; no hosted data touched, nothing deployed",
   "contract": {
     "doc": "services/control-plane/bff/BFF_API_CONTRACT.md",
@@ -32,47 +32,53 @@
     {
       "command": "pytest services/postmortems services/incident services/evolution/tests/test_postmortem_evolution_decision_e2e.py services/foundation/tests/test_control_plane_postgres_owner_stores.py",
       "result": "304 passed, 7 skipped",
-      "note": "skips include real-Postgres integration; not run"
+      "note": "skips include real-Postgres integration; not run",
+      "verified_on": "full run on the tree of 6399ddf037 (dev 44893440e3 merged); later dev merge bfc4a0e06e changes only scripts/ai_status.py, its test and another task's evidence"
     },
     {
       "command": "python services/incident/smoke_test_incident.py",
-      "result": "59 passed, 0 failed"
+      "result": "59 passed, 0 failed",
+      "verified_on": "full run on the tree of 6399ddf037 (dev 44893440e3 merged); later dev merge bfc4a0e06e changes only scripts/ai_status.py, its test and another task's evidence"
     },
     {
-      "command": "pytest services/control-plane/bff/tests/test_bff_test_architecture.py",
-      "result": "39 passed"
+      "command": "pytest scripts/test_verify_e2e_evolution_loop.py scripts/test_bff_route_diff.py services/control-plane/bff/{test_normalized_route_uniqueness,test_route_resolution_no_shadowing,test_architecture_boundaries,test_no_undefined_call_symbols,test_execute_plans_contract_registry}.py services/control-plane/bff/tests/{test_postmortem_owner_read,test_lifecycle_telemetry_governance_ports,test_postmortem_router,test_bff_test_architecture}.py",
+      "result": "173 passed, 1 skipped, 4 failed (all 4 also fail on dev; see known_failures)",
+      "verified_on": "full run on the tree of 6399ddf037 (dev 44893440e3 merged); later dev merge bfc4a0e06e changes only scripts/ai_status.py, its test and another task's evidence"
     },
     {
-      "command": "pytest scripts/test_verify_e2e_evolution_loop.py scripts/test_bff_route_diff.py services/control-plane/bff/{test_normalized_route_uniqueness,test_route_resolution_no_shadowing,test_architecture_boundaries,test_no_undefined_call_symbols,test_execute_plans_contract_registry}.py services/control-plane/bff/tests/{test_postmortem_owner_read,test_lifecycle_telemetry_governance_ports,test_postmortem_router}.py",
-      "result": "133 passed, 1 skipped, 5 failed (see known_failures)"
+      "command": "pytest scripts/test_bff_route_diff.py services/control-plane/bff/tests/test_postmortem_router.py services/postmortems/test_main_routes.py",
+      "result": "all passed, exit 0",
+      "verified_on": "bfc4a0e06e"
+    },
+    {
+      "command": "python scripts/bff_route_diff.py --baseline docs/bff/contract_snapshots/route-diff-baseline.json --check-baseline",
+      "result": "match; the only addition to the baseline is POST /api/v1/postmortems/{param}/status"
+    },
+    {
+      "command": "live mounted mutation routes vs ownership inventory, dev 44893440e3 tree vs this branch",
+      "result": "identical sets on both sides (66 omissions, 2 extra); no new unregistered route"
     }
   ],
   "known_failures": [
     {
-      "test": "scripts/test_bff_route_diff.py::test_route_diff_baseline_matches_current_failure_surface",
-      "cause": "this change: new route absent from docs/bff/contract_snapshots/route-diff-baseline.json",
-      "status": "awaiting artifact grant"
-    },
-    {
       "test": "test_architecture_boundaries.py::test_mutation_route_ownership_mapping_contract",
-      "cause": "fails on base with 66 omissions; this change adds the 67th",
-      "status": "awaiting artifact grant for docs/02-architecture/product-aggregate-ownership.yaml"
+      "cause": "fails on dev 44893440e3 with the same test name (66 omissions and 2 extra entries, unchanged by this branch)"
     },
     {
       "test": "test_architecture_boundaries.py::test_worker_ownership_and_partition_invariants",
-      "cause": "fails on base"
+      "cause": "fails on dev 44893440e3 with the same test name"
     },
     {
       "test": "test_architecture_boundaries.py::test_symbol_dispositions_inventory_contract",
-      "cause": "fails on base"
+      "cause": "fails on dev 44893440e3 with the same test name"
     },
     {
       "test": "tests/test_postmortem_owner_read.py::test_ac3_owner_paging_filtering_and_learning_feedback_bridge_compat",
-      "cause": "fails on base"
+      "cause": "fails on dev 44893440e3 with the same test name"
     },
     {
       "test": "scripts/bff_route_manifest_backend.py --check",
-      "cause": "base already drifts by 3 routes; this change's route is recorded, the other 3 are left as found"
+      "cause": "3 routes unrelated to this task are missing from the manifest (widget-runtime status GET/POST, strategies paper-results GET); left as found"
     }
   ],
   "deployment_prerequisites_not_applied": [
@@ -91,5 +97,7 @@
     "max_added_entries_per_postmortem": 3,
     "approx_added_bytes_per_postmortem": 900,
     "suggested_entry": "incident.postmortems: each lifecycle step (at most 3 per record) appends one timeline entry of about 300 B to the existing row; no new table, writer or cadence"
-  }
+  },
+  "registration_commit": "6399ddf0376daf4a2863efe4662b57d7d4bc2e80",
+  "verified_head": "bfc4a0e06e1bde31c13eedc1f76c9405af26e4d1"
 }
