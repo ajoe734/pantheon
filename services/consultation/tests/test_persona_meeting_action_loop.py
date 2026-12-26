@@ -65,15 +65,22 @@ def test_chair_original_return_collision_with_independent_work_real_owner(
             "can_receive_persona_action": True, "allowed_deliverables": ["research_note"]}])
     citation = "meeting_action:" + tid
     collision = _adopted(tid, original["owner"], "persona", source_refs=[citation])
-    independent = {**collision, "source_action_id": "independent-work"}
+    sole_prior = _adopted("sole-prior", original["owner"], "persona", source_refs=[citation])
+    mixed_prior = _adopted("mixed-prior", original["owner"], "persona", source_refs=["facts:source", citation])
+    independent = _adopted("independent-work", original["owner"], "persona", source_refs=["facts:source"])
     review = {"action_id": tid, "decision": "return", "submitted_revision": submitted["revision"],
               "acceptance_criterion": original["meeting_action"]["acceptance_criterion"],
               "evidence_refs": submitted["evidence_refs"], "reason": "Add the missing baseline measurements."}
     actions, reviews, rejected = _validate_adopted_actions(
-        {"actions": [collision, independent], "action_reviews": [review]}, meeting, {citation})
+        {"actions": [collision, independent, sole_prior, mixed_prior], "action_reviews": [review]},
+        meeting, {"facts:source", citation})
     assert [a["source_action_id"] for a in actions] == ["independent-work"]
     assert reviews == [review]
-    assert rejected == [{"index": 0, "reason": "source_action_id_is_prior_ticket_use_action_reviews"}]
+    assert rejected == [
+        {"index": 0, "reason": "source_action_id_is_prior_ticket_use_action_reviews"},
+        {"index": 2, "reason": "prior_submission_not_source_support"},
+        {"index": 3, "reason": "prior_submission_not_source_support"},
+    ]
     meeting.update(action_decision_frozen=True, synthesis={"actions": actions, "action_reviews": reviews})
     transport, calls = _bridge(world[1])
     lost = False
@@ -112,6 +119,60 @@ def test_chair_original_return_collision_with_independent_work_real_owner(
     assert {r["ticket_id"] for r in [*observed["items"], *next_page["items"]]} == {tid, delivered["ticket_id"]}
     assert len([c for c in calls if c[0] == "POST"]) == (2 if lost_reply == "POST" else 1)
     assert len([c for c in calls if c[0] == "PATCH"]) == (2 if lost_reply == "PATCH" else 1)
+
+
+def test_w51_to_w52_resubmission_v5_and_source_ref_executability_real_owner(
+        world, tmp_path, monkeypatch):
+    """Real Research owner: W51 empty submitted + outstanding next page -> v5 resubmit -> W52 reads v5."""
+    from services.consultation.meetings import _close_persona_meeting, _validate_adopted_actions
+    from services.consultation.store import ConsultationStore
+    monkeypatch.setenv("PANTHEON_RESEARCH_JWT_SECRET", "meeting-action-test-only-secret")
+    monkeypatch.setattr("services.consultation.meetings._write_meeting_memory", lambda **kw: ([], None))
+    t_a, t_b = sorted([create(world, assignment(index="w51-a")), create(world, assignment(index="w51-b"))],
+                      key=lambda t: t["ticket_id"])
+    t_b = advance(command(world, t_b, "submit", evidence_refs=[note(world, t_b)]))
+    t_b = advance(command(world, t_b, "return", actor="consultation-svc", roles=("service",),
+                          reason="Add baseline", review_source="mtg-w50"))
+    transport, _calls = _bridge(world[1])
+    store = ConsultationStore(str(tmp_path / "real-w51-w52"))
+    w51 = {
+        "tenant_id": TENANT, "meeting_id": "mtg-w51", "meeting_series": dict(SERIES),
+        "created_at": "2026-12-17T10:03:55Z", "meeting_code": "MT-1", "meeting_type": "MT-1",
+        "topic": "W51", "chair_persona_id": t_a["owner"], "trace_id": "w51",
+        "participants": [{"persona_id": t_a["owner"], "trading": True, "role": "chair"}],
+        "rounds": [], "synthesis": {"summary": "W51", "outcome": "completed_no_proposal", "proposals": []},
+    }
+    r51 = mo.read_meeting_actions(w51, transport=transport)
+    assert [i["action_id"] for i in r51["items"]] == [t_a["ticket_id"]]
+    assert r51["pages"]["outstanding"]["has_more"] is True
+    assert r51["pages"]["submitted"]["returned"] == 0
+    w51.update(prior_actions=r51["items"], prior_action_evidence=r51["evidence"],
+               prior_actions_source={k: v for k, v in r51.items() if k not in {"items", "evidence"}})
+    _close_persona_meeting(store=store, meeting=w51, spec={"cadence": "weekly"}, memory_url="unused")
+    # Resubmit t_b at next revision (v3 in real owner lifecycle: submit -> return -> submit).
+    note_v2 = note(world, t_b, body="Revision 2 evidence")
+    t_b = advance(command(world, t_b, "submit", evidence_refs=[note_v2]))
+    sched51 = store.get_meeting_schedule(TENANT, t_a["owner"], "MT-1", meeting_series=SERIES)
+    w52 = {
+        "tenant_id": TENANT, "meeting_id": "mtg-w52", "meeting_series": dict(SERIES),
+        "previous_action_review_at": sched51.get("action_review_watermark"),
+        "action_review_scan": sched51.get("action_review_scan") or {},
+    }
+    r52 = mo.read_meeting_actions(w52, transport=transport)
+    assert r52["status"] == "ok" and r52["scan"]["completed_lanes"] == []
+    assert [i["action_id"] for i in r52["items"]] == [t_b["ticket_id"]]
+    assert r52["items"][0]["revision"] == t_b["revision"]
+    assert r52["items"][0]["evidence_available"] is True
+    w52.update(prior_actions=r52["items"], prior_action_evidence=r52["evidence"],
+               prior_actions_source={k: v for k, v in r52.items() if k not in {"items", "evidence"}})
+    _, reviews, rejected = _validate_adopted_actions(
+        {"action_reviews": [{
+            "action_id": t_b["ticket_id"], "submitted_revision": t_b["revision"], "decision": "accept",
+            "reason": "Verified", "evidence_refs": [{"artifact_id": note_v2["artifact_id"]}],
+        }]}, w52, set(),
+    )
+    assert not rejected and len(reviews) == 1
+    assert reviews[0]["submitted_revision"] == t_b["revision"]
 
 
 @pytest.mark.parametrize("typed", [False, True])

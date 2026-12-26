@@ -1893,14 +1893,24 @@ def read_meeting_actions(meeting: Mapping[str, Any], *, transport: HttpTransport
     tenant = str(meeting["tenant_id"])
     pages, items, failures = {}, [], []
     scan = meeting.get("action_review_scan") or {}
-    tokens = scan.get("page_tokens") or {}
+    raw_tokens = scan.get("page_tokens") if isinstance(scan.get("page_tokens"), Mapping) else {}
+    tokens: dict[str, Any] = {}
+    for independent_lane in ("outstanding", "submitted"):
+        if raw_tokens.get(independent_lane) is not None:
+            tokens[independent_lane] = raw_tokens[independent_lane]
     started_at = scan.get("started_at")
-    if not started_at:
-        # A legacy/external cursor has no safe scan boundary. Restart it rather
-        # than advancing a watermark past updates behind that cursor.
-        tokens = {}
+    if started_at:
+        if raw_tokens.get("reviewed") is not None:
+            tokens["reviewed"] = raw_tokens["reviewed"]
+        prior_evidence_failed = bool(scan.get("evidence_failed"))
+    else:
+        # A legacy/external reviewed cursor has no safe scan boundary. Restart
+        # the reviewed lane rather than advancing a watermark past updates
+        # behind that cursor; independent lanes carry no watermark.
         started_at = _iso(_utc_now())
-    completed = set(scan.get("completed_lanes") or []) if scan.get("started_at") else set()
+        prior_evidence_failed = False
+    # Ignore any legacy persisted completed_lanes: a lane that was empty in an
+    # earlier meeting can receive new submissions/returns before the next one.
     named_original = _read_named_original(meeting, series, tenant, transport)
     named_id = None
     if named_original:
@@ -1911,16 +1921,13 @@ def read_meeting_actions(meeting: Mapping[str, Any], *, transport: HttpTransport
             failures.append(str(named_original.get("reason") or "named_original_unavailable"))
     for lane, states in (("outstanding", "open,in_progress,waiting_for_input,returned"),
                          ("submitted", "submitted"), ("reviewed", "accepted")):
-        if lane in completed:
-            pages[lane] = {"status": "ok", "has_more": False, "returned": 0}
-            continue
         query = {"meeting_linked": "true", "meeting_type": series["meeting_type"],
                  "subject_ref": series["subject_ref"], "action_state": states, "page_size": ACTION_REVIEW_PAGE_SIZE}
         if lane == "reviewed" and meeting.get("previous_action_review_at"):
             query["updated_after"] = meeting["previous_action_review_at"]
-        if isinstance(tokens, Mapping) and tokens.get(lane):
-            if not isinstance(tokens[lane], str) or len(tokens[lane]) > 128:
-                pages[lane] = {"status": "unavailable", "reason": "invalid_continuation_token"}
+        if tokens.get(lane) is not None:
+            if not isinstance(tokens[lane], str) or not tokens[lane] or len(tokens[lane]) > 128:
+                pages[lane] = {"status": "unavailable", "reason": "invalid_continuation_token", "reset_cursor": True}
                 failures.append("invalid_continuation_token")
                 continue
             query["page_token"] = tokens[lane]
@@ -1944,10 +1951,17 @@ def read_meeting_actions(meeting: Mapping[str, Any], *, transport: HttpTransport
                            "has_more": bool(info.get("next_page_token")), "returned": len(page_items),
                            "owner_query": query}
         except Exception as exc:
+            status_code = getattr(exc, "status_code", None)
             reason = str(exc) if isinstance(exc, MeetingOutputRoutingError) else type(exc).__name__
             failures.append(reason)
-            pages[lane] = {"status": "denied" if getattr(exc, "status_code", None) in {401, 403} else "unavailable",
-                           "reason": reason, "owner_query": query}
+            page_error: dict[str, Any] = {
+                "status": "denied" if status_code in {401, 403} else "unavailable",
+                "reason": reason,
+                "owner_query": query,
+            }
+            if query.get("page_token") and status_code == 400:
+                page_error["reset_cursor"] = True
+            pages[lane] = page_error
     # Each lane has an independent eight-read allocation. No ticket is deferred
     # merely because another lane used its allocation; at most 24 owner reads.
     evidence = []
@@ -2010,9 +2024,10 @@ def read_meeting_actions(meeting: Mapping[str, Any], *, transport: HttpTransport
     result = {"status": "degraded" if failures and items else "unavailable" if failures else "ok",
               "items": items, "pages": pages, "evidence": evidence,
               **({"named_original": named_original} if named_original else {}),
-              "scan": {"started_at": started_at, "page_tokens": dict(tokens),
-                       "completed_lanes": sorted(completed),
-                       "evidence_failed": bool(scan.get("evidence_failed")) if scan.get("started_at") else False}}
+              "scan": {"started_at": started_at,
+                       "page_tokens": {lane: tok for lane, tok in tokens.items() if tok is not None},
+                       "completed_lanes": [],
+                       "evidence_failed": prior_evidence_failed}}
     if len(json.dumps(result).encode()) > _SHARED_ACTION_CONTEXT_BUDGET_BYTES:
         for record in evidence:
             record.pop("content", None)
@@ -2047,6 +2062,52 @@ def action_source_identity_error(source: Any, meeting: Mapping[str, Any]) -> str
     return None
 
 
+def action_source_refs_error(refs: Any, meeting: Mapping[str, Any]) -> str | None:
+    """Reject prior meeting-action / ticket references used as new-action source support.
+
+    Prior work remains citable for discussion, relation tracking, and
+    ``action_reviews`` corroboration. New executable Research tickets require
+    independent shared case-file items because ``public_meeting_source`` refuses
+    prior work with ``prior_submission_not_source_support``.
+    """
+    if not isinstance(refs, list):
+        return None
+    prior_identities = {
+        row[key]
+        for row in meeting.get("prior_actions") or []
+        if isinstance(row, Mapping)
+        for key in ("action_id", "ticket_id")
+        if isinstance(row.get(key), str) and row[key]
+    }
+    prior_action_item_ids: set[str] = set()
+    case_file = meeting.get("case_file")
+    if isinstance(case_file, Mapping) and isinstance(case_file.get("groups"), Mapping):
+        for group in case_file["groups"].values():
+            if not isinstance(group, Mapping):
+                continue
+            for item in group.get("items") or []:
+                if not isinstance(item, Mapping):
+                    continue
+                iid = str(item.get("item_id") or "").strip()
+                if iid and (
+                    item.get("kind") in {"meeting_action_ticket", "meeting_action_result"}
+                    or item.get("source_kind") == "meeting_action"
+                ):
+                    prior_action_item_ids.add(iid)
+    for raw_ref in refs:
+        if not isinstance(raw_ref, str):
+            continue
+        ref = raw_ref.strip()
+        if (
+            ref.startswith(("meeting_action:", "facts:meeting_action_ticket:", "facts:meeting_action_result:"))
+            or ref in prior_action_item_ids
+            or ref in prior_identities
+            or re.fullmatch(r"rt-action-[0-9a-f]{32}", ref)
+        ):
+            return "prior_submission_not_source_support"
+    return None
+
+
 def dispatch_meeting_actions(meeting: dict[str, Any], *, store_path: str | Path | None = None,
                              transport: HttpTransport | None = None) -> list[dict[str, Any]]:
     """Reserve work at its existing owner, with an unchanged source on ambiguous retries."""
@@ -2058,7 +2119,9 @@ def dispatch_meeting_actions(meeting: dict[str, Any], *, store_path: str | Path 
     results = []
     for action in actions:
         source = action.get("source_action_id")
-        error = action_source_identity_error(source, meeting)
+        error = action_source_identity_error(source, meeting) or action_source_refs_error(
+            action.get("source_refs"), meeting
+        )
         key = f"meeting-action:{tenant}:{mid}:{source}"
         saved = ledger.get(key) or {}
         if error and saved.get("receipt"):

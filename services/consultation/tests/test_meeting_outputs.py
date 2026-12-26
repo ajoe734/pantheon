@@ -1949,3 +1949,111 @@ def test_only_owner_final_statuses_are_answered_from_the_ledger(tmp_path: Path) 
             with pytest.raises(MeetingOutputRoutingError):
                 read_downstream_status("prop-1", store_path=ledger, transport=transport)
             assert len(calls) == 1, (kind, status)
+
+
+def test_action_source_refs_error_and_dispatch_rejects_prior_work_preserving_history(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from services.consultation.meeting_outputs import (
+        _DispatchLedger,
+        action_source_refs_error,
+        dispatch_meeting_actions,
+    )
+
+    monkeypatch.setenv("PANTHEON_RESEARCH_JWT_SECRET", "test-action-secret-with-enough-length")
+    tid = "rt-action-02c80692d05b699eefcffe7e2a8ee4dc"
+    meeting: dict[str, Any] = {
+        "tenant_id": "tenant-a",
+        "meeting_id": "mtg-refs",
+        "meeting_series": {"meeting_type": "MT-1", "subject_ref": "pool:p1"},
+        "prior_actions": [{"action_id": tid, "ticket_id": tid}],
+        "case_file": {
+            "groups": {
+                "facts": {"items": [{"item_id": "facts:pool:p1@1"}]},
+                "meeting_actions": {
+                    "items": [{"item_id": "custom-prior-id", "source_kind": "meeting_action"}]
+                },
+            }
+        },
+    }
+    assert action_source_refs_error(["facts:pool:p1@1"], meeting) is None
+    for bad in (
+        [f"meeting_action:{tid}"],
+        ["facts:pool:p1@1", f"meeting_action:{tid}"],
+        [f"facts:meeting_action_ticket:{tid}"],
+        [f"facts:meeting_action_result:{tid}"],
+        ["custom-prior-id"],
+        [tid],
+    ):
+        assert action_source_refs_error(bad, meeting) == "prior_submission_not_source_support", bad
+
+    ledger = tmp_path / "dispatch.json"
+    hist_tid = "rt-action-" + "a" * 32
+    hist_receipt = {
+        "action_id": hist_tid,
+        "ticket_id": hist_tid,
+        "state": "open",
+        "downstream": {"target": "research_tickets", "id": hist_tid},
+        "dispatch_error": None,
+    }
+    _DispatchLedger(ledger).put(
+        "meeting-action:tenant-a:mtg-refs:hist-mixed", {"receipt": hist_receipt}
+    )
+    base_action = {
+        "assignee": "p1",
+        "assignee_kind": "persona",
+        "deliverable": "D",
+        "acceptance_criterion": "C",
+        "due_at": "2026-12-31T00:00:00Z",
+    }
+    meeting["synthesis"] = {
+        "actions": [
+            {**base_action, "source_action_id": "hist-mixed", "source_refs": ["facts:pool:p1@1", f"meeting_action:{tid}"]},
+            {**base_action, "source_action_id": "new-mixed", "source_refs": ["facts:pool:p1@1", f"meeting_action:{tid}"]},
+            {**base_action, "source_action_id": "new-sole", "source_refs": [f"meeting_action:{tid}"]},
+        ]
+    }
+    calls: list[str] = []
+
+    def no_call(method: str, url: str, headers: Mapping[str, str], body: Any) -> tuple[int, dict[str, Any]]:
+        calls.append(f"{method} {url}")
+        return 500, {}
+
+    results = dispatch_meeting_actions(meeting, transport=no_call, store_path=ledger)
+    assert calls == []
+    assert results[0]["ticket_id"] == hist_tid and results[0]["state"] == "open"
+    assert results[1]["state"] == "rejected"
+    assert results[1]["rejection_reason"] == "prior_submission_not_source_support"
+    assert results[2]["state"] == "rejected"
+    assert results[2]["rejection_reason"] == "prior_submission_not_source_support"
+
+
+def test_read_meeting_actions_ignores_legacy_completed_lanes_and_keeps_bounds(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from services.consultation.meeting_outputs import read_meeting_actions
+
+    monkeypatch.setenv("PANTHEON_RESEARCH_JWT_SECRET", "test-action-secret-with-enough-length")
+    seen_states: list[str] = []
+
+    def transport(method: str, url: str, headers: Mapping[str, str], body: Any) -> tuple[int, dict[str, Any]]:
+        q = urllib.parse.parse_qs(urllib.parse.urlsplit(url).query)
+        seen_states.append(q["action_state"][0])
+        return 200, {"data": [], "page_info": {"next_page_token": None}}
+
+    meeting = {
+        "tenant_id": "tenant-a",
+        "meeting_id": "mtg-legacy",
+        "meeting_series": {"meeting_type": "MT-1", "subject_ref": "pool:p1"},
+        "action_review_scan": {
+            "started_at": "2026-12-17T10:04:35Z",
+            "completed_lanes": ["reviewed", "submitted"],
+            "page_tokens": {"outstanding": "scope:rt-action-" + "1" * 32, "reviewed": None, "submitted": None},
+            "evidence_failed": False,
+        },
+    }
+    res = read_meeting_actions(meeting, transport=transport)
+    assert res["status"] == "ok"
+    assert seen_states == ["open,in_progress,waiting_for_input,returned", "submitted", "accepted"]
+    assert res["scan"]["completed_lanes"] == []
+    assert res["scan"]["page_tokens"] == {"outstanding": "scope:rt-action-" + "1" * 32}

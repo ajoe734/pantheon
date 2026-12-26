@@ -3165,33 +3165,46 @@ def test_paged_research_ticket_source_is_unresolved_without_owner_lookup(
                'participant_action_capabilities': [{'persona_id': 'persona-alpha', 'status': 'allowed',
                    'can_receive_persona_action': True, 'allowed_deliverables': ['research_note']}]}
     collision = _adopted_action(source=source)
-    # A citation of previous work remains valid support for an independent source.
+    # A citation of previous work remains valid for discussion/relation tracking,
+    # while executable new-action source_refs require independent shared case items.
     citation = 'meeting_action:' + tid
-    independent = _adopted_action(citation, source='independent-work')
+    independent = _adopted_action('facts:source', source='independent-work')
+    sole_prior = _adopted_action(citation, source='sole-prior-work')
+    mixed_prior = {**independent, 'source_action_id': 'mixed-prior-work',
+                   'source_refs': ['facts:source', citation]}
     event = {'claims': [{'claim': 'Distinct work', 'evidence_refs': [citation]}],
              'summary_evidence_refs': [citation], 'synthesis': {'summary': 'Review pending evidence',
                  'outcome': 'actions_adopted', 'proposals': [],
-                 'actions': [collision, independent], 'action_reviews': []}}
+                 'actions': [collision, independent, sole_prior, mixed_prior], 'action_reviews': []}}
     jsonschema.validate(event, _meeting_event_content_schema({'round': 'synthesis'}))
     actions, reviews, rejected = meetings_mod._validate_adopted_actions(
         event['synthesis'], meeting, {'facts:source', citation})
     reason = 'source_action_id_is_unresolved_research_ticket_reference'
     assert actions == [{**independent, 'state': 'dispatch_pending'}] and reviews == []
-    assert rejected == [{'index': 0, 'reason': reason}]
+    assert rejected == [
+        {'index': 0, 'reason': reason},
+        {'index': 2, 'reason': 'prior_submission_not_source_support'},
+        {'index': 3, 'reason': 'prior_submission_not_source_support'},
+    ]
     assert owner.requests == []  # No existence oracle or continuation scan.
     # An older frozen response reaches the same guard, then closes/retries using
     # the independent action's ordinary receipt rather than another chair turn.
     meeting.update(action_decision_frozen=True, synthesis=copy.deepcopy(event['synthesis']))
     ledger = tmp_path / 'dispatch.json'
-    refused, issued = mo.dispatch_meeting_actions(meeting, transport=owner, store_path=ledger)
+    refused, issued, refused_sole, refused_mixed = mo.dispatch_meeting_actions(
+        meeting, transport=owner, store_path=ledger)
     assert refused['state'] == 'rejected' and refused['rejection_reason'] == reason
+    assert refused_sole['state'] == 'rejected' and refused_sole['rejection_reason'] == 'prior_submission_not_source_support'
+    assert refused_mixed['state'] == 'rejected' and refused_mixed['rejection_reason'] == 'prior_submission_not_source_support'
     assert not refused.get('ticket_id') and not refused.get('dispatch_error')
+    assert not refused_sole.get('ticket_id') and not refused_mixed.get('ticket_id')
     assert issued['ticket_id'] and len(owner.tickets) == 1
     assert len(owner.requests) == 1 and owner.requests[0][0] == 'POST'
     assert len(json.loads(ledger.read_text())['proposals']) == 1
     before = len(owner.requests)
     restored = json.loads(json.dumps(meeting))
-    assert mo.dispatch_meeting_actions(restored, transport=owner, store_path=ledger) == [refused, issued]
+    assert mo.dispatch_meeting_actions(restored, transport=owner, store_path=ledger) == [
+        refused, issued, refused_sole, refused_mixed]
     assert len(owner.requests) == before
 
 
@@ -3616,12 +3629,20 @@ def test_evidence_and_lane_progress_across_distinct_meetings(
         meetings_mod._close_persona_meeting(store=store, meeting=meeting,
             spec={'cadence': 'weekly'}, memory_url='unused')
         schedule = store.get_meeting_schedule(TENANT, 'persona-alpha', 'MT-1')
+        if schedule.get('action_review_scan'):
+            assert schedule['action_review_scan']['completed_lanes'] == []
         if number == 8:
-            assert schedule['action_review_scan']['completed_lanes'] == ['outstanding']
+            # outstanding reached its tail; submitted & reviewed keep advancing without skipping outstanding
+            assert 'outstanding' not in schedule['action_review_scan']['page_tokens']
+            assert set(schedule['action_review_scan']['page_tokens']) == {'submitted', 'reviewed'}
         if number == 9:
-            assert schedule['action_review_scan']['completed_lanes'] == ['outstanding', 'submitted']
+            assert 'submitted' not in schedule['action_review_scan']['page_tokens']
+            assert set(schedule['action_review_scan']['page_tokens']) == {'outstanding', 'reviewed'}
         if number == 10:
-            assert not schedule['action_review_scan']
+            # reviewed finished: watermark advances only when clean, while active independent cursors stay.
+            assert schedule['action_review_scan']['started_at'] is None
+            assert schedule['action_review_scan']['evidence_failed'] is False
+            assert set(schedule['action_review_scan']['page_tokens']) == {'outstanding', 'submitted'}
             assert schedule['action_review_watermark'] == (watermark if failure != 'none' else '2026-11-21T00:00:00Z')
             # Keep the second clean scan populated as new dispositions; failures
             # instead retry all original obligations with the unchanged watermark.
@@ -3629,9 +3650,10 @@ def test_evidence_and_lane_progress_across_distinct_meetings(
                 ticket['updated_at'] = '2026-11-22T00:00:00Z'
             monkeypatch.setattr(outputs, '_utc_now', lambda: datetime(2026, 11, 23, tzinfo=timezone.utc))
     assert seen == [set(owner.tickets), set(owner.tickets)]
-    assert not schedule['action_review_scan']
+    assert schedule['action_review_scan']['started_at'] is None
+    assert schedule['action_review_scan']['completed_lanes'] == []
     assert schedule['action_review_watermark'] == (watermark if failure == 'persistent' else '2026-11-23T00:00:00Z')
-    assert len(failed) == (0 if failure == 'none' else 1 if failure == 'transient' else 2)
+    assert len(failed) == (0 if failure == 'none' else 1 if failure == 'transient' else 3)
 
 
 @pytest.mark.parametrize('backend', ['jsonl', 'postgres'])
@@ -5782,3 +5804,409 @@ def test_chair_in_round_wait_releases_lease_and_resumes_once_on_return_and_timeo
         "facts:chair-pre-resume-notice",
         f"research:{waited_tid}:rev1:note-wait-1",
     }
+
+
+@pytest.mark.parametrize('legacy_completed_lanes', [False, True])
+def test_w51_empty_submitted_then_v5_resubmission_is_read_and_reviewed_in_w52(
+        tmp_path, monkeypatch, action_owner_contract, legacy_completed_lanes):
+    """Reproduce Qinghe W51 -> v5 resubmit -> W52 read and exact revision-5 review."""
+    from datetime import datetime, timezone
+    from services.consultation import meeting_outputs as outputs
+    monkeypatch.setenv('PANTHEON_RESEARCH_JWT_SECRET', 'test-action-secret-with-enough-length')
+    monkeypatch.setattr(meetings_mod, '_write_meeting_memory', lambda **kw: ([], None))
+    owner = action_owner_contract
+    series = {'meeting_type': 'MT-1', 'subject_ref': 'pool:persona-2448c7053e33ea48da47'}
+    t_02c80 = 'rt-action-02c80692d05b699eefcffe7e2a8ee4dc'
+    t_9787 = 'rt-action-978778a2e816de5292558b64c31fb79e'
+    owner.tickets[t_02c80] = {
+        'ticket_id': t_02c80, 'tenant_id': TENANT, 'owner': 'persona-2448c7053e33ea48da47',
+        'meeting_action': {**series, 'meeting_id': 'mtg-5d706ca5b906d88f', 'assignee_kind': 'persona',
+                           'deliverable': 'Open follow-up', 'acceptance_criterion': 'Crit 02c80'},
+        'action_state': 'open', 'revision': 0, 'updated_at': '2026-12-10T10:11:24Z', 'evidence_refs': [],
+    }
+    owner.tickets[t_9787] = {
+        'ticket_id': t_9787, 'tenant_id': TENANT, 'owner': 'persona-2448c7053e33ea48da47',
+        'meeting_action': {**series, 'meeting_id': 'mtg-dab680d691cfab61', 'assignee_kind': 'persona',
+                           'deliverable': 'Original ticket', 'acceptance_criterion': 'Crit 9787'},
+        'action_state': 'returned', 'revision': 4, 'updated_at': '2026-12-10T10:11:25Z', 'evidence_refs': [],
+    }
+    store = ConsultationStore(str(tmp_path / 'w51-w52'))
+    monkeypatch.setattr(outputs, '_utc_now', lambda: datetime(2026, 12, 17, 10, 4, 35, tzinfo=timezone.utc))
+    w51 = {
+        'tenant_id': TENANT, 'meeting_id': 'mtg-af8a300563933a45', 'meeting_series': series,
+        'created_at': '2026-12-17T10:03:55Z', 'meeting_code': 'MT-1', 'meeting_type': 'MT-1',
+        'topic': 'MT-1 W51', 'chair_persona_id': 'persona-2448c7053e33ea48da47', 'trace_id': 'w51',
+        'participants': [{'persona_id': 'persona-2448c7053e33ea48da47', 'trading': True, 'role': 'chair'}],
+        'rounds': [], 'previous_action_review_at': '2026-12-10T10:04:30Z', 'action_review_scan': {},
+        'synthesis': {'summary': 'W51', 'outcome': 'completed_no_proposal', 'proposals': []},
+    }
+    r51 = outputs.read_meeting_actions(w51, transport=owner.send)
+    assert [i['action_id'] for i in r51['items']] == [t_02c80]
+    assert r51['pages']['outstanding']['has_more'] is True
+    assert r51['pages']['submitted']['returned'] == 0
+    w51.update(prior_actions=r51['items'], prior_action_evidence=r51['evidence'],
+               prior_actions_source={k: v for k, v in r51.items() if k not in {'items', 'evidence'}})
+    meetings_mod._close_persona_meeting(store=store, meeting=w51, spec={'cadence': 'weekly'}, memory_url='unused')
+    sched51 = store.get_meeting_schedule(TENANT, 'persona-2448c7053e33ea48da47', 'MT-1', meeting_series=series)
+    if legacy_completed_lanes:
+        # Simulate an already-persisted hosted schedule row written before this fix.
+        sched51['action_review_scan'] = {
+            **sched51['action_review_scan'],
+            'completed_lanes': ['reviewed', 'submitted'],
+            'started_at': '2026-12-17T10:04:35Z',
+        }
+    # Resubmit 9787 at revision 5 between W51 and W52.
+    note_digest = 'd' * 64
+    owner.notes['note-v5'] = {
+        'note_id': 'note-v5', 'title': 'v5', 'body': 'Revision 5 baseline comparison', 'source_refs': [],
+        '_meeting_binding': {'tenant_id': TENANT, 'ticket_id': t_9787}, '_meeting_digest': note_digest,
+    }
+    owner.tickets[t_9787].update(
+        action_state='submitted', revision=5, updated_at='2026-12-22T10:03:25Z',
+        evidence_refs=[{'kind': 'research_note', 'artifact_id': 'note-v5', 'checksum': note_digest, 'tenant_id': TENANT}],
+    )
+    monkeypatch.setattr(outputs, '_utc_now', lambda: datetime(2026, 12, 24, 10, 4, 35, tzinfo=timezone.utc))
+    w52 = {
+        'tenant_id': TENANT, 'meeting_id': 'mtg-05a365700d8857c0', 'meeting_series': series,
+        'previous_action_review_at': sched51.get('action_review_watermark'),
+        'action_review_scan': sched51.get('action_review_scan') or {},
+    }
+    r52 = outputs.read_meeting_actions(w52, transport=owner.send)
+    assert r52['status'] == 'ok'
+    assert r52['scan']['completed_lanes'] == []
+    assert [i['action_id'] for i in r52['items']] == [t_9787]
+    assert r52['items'][0]['state'] == 'submitted' and r52['items'][0]['revision'] == 5
+    assert r52['items'][0]['evidence_available'] is True
+    assert r52['evidence'][0]['status'] == 'ok' and r52['evidence'][0]['content']['body'] == 'Revision 5 baseline comparison'
+    w52.update(prior_actions=r52['items'], prior_action_evidence=r52['evidence'],
+               prior_actions_source={k: v for k, v in r52.items() if k not in {'items', 'evidence'}})
+    _, reviews, rejected = meetings_mod._validate_adopted_actions(
+        {'action_reviews': [{
+            'action_id': t_9787, 'submitted_revision': 5, 'decision': 'return',
+            'reason': 'Provide drawdown window', 'evidence_refs': [{'artifact_id': 'note-v5'}],
+        }]}, w52, set(),
+    )
+    assert not rejected and len(reviews) == 1
+    assert reviews[0]['action_id'] == t_9787 and reviews[0]['submitted_revision'] == 5
+
+
+def test_unfinished_other_lane_does_not_hide_returned_or_starve_peers(tmp_path, monkeypatch, action_owner_contract):
+    """Reproduce Chengchuan: unfinished submitted lane must never skip returned/outstanding."""
+    from datetime import datetime, timezone
+    from services.consultation import meeting_outputs as outputs
+    monkeypatch.setenv('PANTHEON_RESEARCH_JWT_SECRET', 'test-action-secret-with-enough-length')
+    monkeypatch.setattr(meetings_mod, '_write_meeting_memory', lambda **kw: ([], None))
+    owner = action_owner_contract
+    series = {'meeting_type': 'MT-1', 'subject_ref': 'pool:persona-6507750312870d03a241'}
+    t_s1 = 'rt-action-2062525f1f69efb40a3dee02571203bc'
+    t_s2 = 'rt-action-2bebc64659c5aa1913b5e06bea047e92'
+    t_n1 = 'rt-action-38669f98db72b8a229f1184019a93b39'
+    for tid, state, rev in ((t_s1, 'submitted', 1), (t_s2, 'submitted', 1)):
+        owner.tickets[tid] = {
+            'ticket_id': tid, 'tenant_id': TENANT, 'owner': 'persona-6507750312870d03a241',
+            'meeting_action': {**series, 'meeting_id': 'mtg-origin', 'assignee_kind': 'persona',
+                               'deliverable': 'D', 'acceptance_criterion': 'C'},
+            'action_state': state, 'revision': rev, 'updated_at': '2026-12-08T10:00:00Z', 'evidence_refs': [],
+        }
+    store = ConsultationStore(str(tmp_path / 'chengchuan'))
+    monkeypatch.setattr(outputs, '_utc_now', lambda: datetime(2026, 12, 9, 10, 6, 16, tzinfo=timezone.utc))
+    w50 = {
+        'tenant_id': TENANT, 'meeting_id': 'mtg-5ba726c9f49cc3a8', 'meeting_series': series,
+        'created_at': '2026-12-09T10:05:08Z', 'meeting_code': 'MT-1', 'meeting_type': 'MT-1',
+        'topic': 'MT-1 W50', 'chair_persona_id': 'persona-6507750312870d03a241', 'trace_id': 'w50',
+        'participants': [{'persona_id': 'persona-6507750312870d03a241', 'trading': True, 'role': 'chair'}],
+        'rounds': [], 'previous_action_review_at': '2026-12-02T10:10:33Z', 'action_review_scan': {},
+        'synthesis': {'summary': 'W50', 'outcome': 'completed_no_proposal', 'proposals': []},
+    }
+    r50 = outputs.read_meeting_actions(w50, transport=owner.send)
+    assert [i['action_id'] for i in r50['items']] == [t_s1]
+    assert r50['pages']['submitted']['has_more'] is True
+    w50.update(prior_actions=r50['items'], prior_action_evidence=r50['evidence'],
+               prior_actions_source={k: v for k, v in r50.items() if k not in {'items', 'evidence'}})
+    meetings_mod._close_persona_meeting(store=store, meeting=w50, spec={'cadence': 'weekly'}, memory_url='unused')
+    # W50 returned S1 and opened N1.
+    owner.tickets[t_s1].update(action_state='returned', revision=2, updated_at='2026-12-09T10:12:23Z')
+    owner.tickets[t_n1] = {
+        'ticket_id': t_n1, 'tenant_id': TENANT, 'owner': 'persona-6507750312870d03a241',
+        'meeting_action': {**series, 'meeting_id': 'mtg-5ba726c9f49cc3a8', 'assignee_kind': 'persona',
+                           'deliverable': 'N1', 'acceptance_criterion': 'C'},
+        'action_state': 'open', 'revision': 0, 'updated_at': '2026-12-09T10:12:23Z', 'evidence_refs': [],
+    }
+    sched50 = store.get_meeting_schedule(TENANT, 'persona-6507750312870d03a241', 'MT-1', meeting_series=series)
+    monkeypatch.setattr(outputs, '_utc_now', lambda: datetime(2026, 12, 16, 10, 5, 0, tzinfo=timezone.utc))
+    w51 = {
+        'tenant_id': TENANT, 'meeting_id': 'mtg-859ee9b6ebebe335', 'meeting_series': series,
+        'created_at': '2026-12-16T10:04:36Z', 'meeting_code': 'MT-1', 'meeting_type': 'MT-1',
+        'topic': 'MT-1 W51', 'chair_persona_id': 'persona-6507750312870d03a241', 'trace_id': 'w51',
+        'participants': [{'persona_id': 'persona-6507750312870d03a241', 'trading': True, 'role': 'chair'}],
+        'rounds': [], 'previous_action_review_at': sched50.get('action_review_watermark'),
+        'action_review_scan': sched50.get('action_review_scan') or {},
+        'synthesis': {'summary': 'W51', 'outcome': 'completed_no_proposal', 'proposals': []},
+    }
+    r51 = outputs.read_meeting_actions(w51, transport=owner.send)
+    assert {i['action_id'] for i in r51['items']} == {t_s1, t_s2}
+    assert r51['pages']['outstanding']['has_more'] is True
+    w51.update(prior_actions=r51['items'], prior_action_evidence=r51['evidence'],
+               prior_actions_source={k: v for k, v in r51.items() if k not in {'items', 'evidence'}})
+    meetings_mod._close_persona_meeting(store=store, meeting=w51, spec={'cadence': 'weekly'}, memory_url='unused')
+    sched51 = store.get_meeting_schedule(TENANT, 'persona-6507750312870d03a241', 'MT-1', meeting_series=series)
+    w52 = {
+        'tenant_id': TENANT, 'meeting_id': 'mtg-744fcfb897614a91', 'meeting_series': series,
+        'previous_action_review_at': sched51.get('action_review_watermark'),
+        'action_review_scan': sched51.get('action_review_scan') or {},
+    }
+    r52 = outputs.read_meeting_actions(w52, transport=owner.send)
+    assert [i['action_id'] for i in r52['items'] if i['state'] in {'open', 'returned'}] == [t_n1]
+    assert [i['action_id'] for i in r52['items'] if i['state'] == 'submitted'] == [t_s2]
+
+
+def test_simultaneous_older_pending_submitted_advances_fairly_without_starvation(
+        tmp_path, monkeypatch, action_owner_contract):
+    from services.consultation import meeting_outputs as outputs
+    monkeypatch.setenv('PANTHEON_RESEARCH_JWT_SECRET', 'test-action-secret-with-enough-length')
+    monkeypatch.setattr(meetings_mod, '_write_meeting_memory', lambda **kw: ([], None))
+    owner = action_owner_contract
+    series = {'meeting_type': 'MT-1', 'subject_ref': 'pool:persona-alpha'}
+    t_old = 'rt-action-' + '1' * 32
+    t_v5 = 'rt-action-' + '9' * 32
+    for tid, ts in ((t_old, '2026-12-01T00:00:00Z'), (t_v5, '2026-12-22T00:00:00Z')):
+        owner.tickets[tid] = {
+            'ticket_id': tid, 'tenant_id': TENANT, 'owner': 'persona-alpha',
+            'meeting_action': {**series, 'meeting_id': 'mtg-orig', 'assignee_kind': 'persona',
+                               'deliverable': 'D', 'acceptance_criterion': 'C'},
+            'action_state': 'submitted', 'revision': 1, 'updated_at': ts, 'evidence_refs': [],
+        }
+    store = ConsultationStore(str(tmp_path / 'fair-submitted'))
+    schedule = {}
+    seen = []
+    for i in range(3):
+        m = {
+            'tenant_id': TENANT, 'meeting_id': f'm-{i}', 'meeting_series': series,
+            'created_at': '2026-12-24T00:00:00Z', 'meeting_code': 'MT-1', 'meeting_type': 'MT-1',
+            'topic': 'MT-1', 'chair_persona_id': 'persona-alpha', 'trace_id': f't-{i}',
+            'participants': [{'persona_id': 'persona-alpha', 'trading': True, 'role': 'chair'}],
+            'rounds': [], 'previous_action_review_at': schedule.get('action_review_watermark'),
+            'action_review_scan': schedule.get('action_review_scan') or {},
+            'synthesis': {'summary': 'S', 'outcome': 'completed_no_proposal', 'proposals': []},
+        }
+        r = outputs.read_meeting_actions(m, transport=owner.send)
+        seen.append([x['action_id'] for x in r['items']])
+        m.update(prior_actions=r['items'], prior_action_evidence=r['evidence'],
+                 prior_actions_source={k: v for k, v in r.items() if k not in {'items', 'evidence'}})
+        meetings_mod._close_persona_meeting(store=store, meeting=m, spec={'cadence': 'weekly'}, memory_url='unused')
+        schedule = store.get_meeting_schedule(TENANT, 'persona-alpha', 'MT-1', meeting_series=series)
+    assert seen == [[t_old], [t_v5], [t_old]]
+
+
+def test_deleted_or_moved_cursor_target_drifted_token_denied_read_and_tenant_isolation(
+        tmp_path, monkeypatch, action_owner_contract):
+    from services.consultation import meeting_outputs as outputs
+    monkeypatch.setenv('PANTHEON_RESEARCH_JWT_SECRET', 'test-action-secret-with-enough-length')
+    monkeypatch.setattr(meetings_mod, '_write_meeting_memory', lambda **kw: ([], None))
+    owner = action_owner_contract
+    series = {'meeting_type': 'MT-1', 'subject_ref': 'pool:persona-alpha'}
+    t1, t2, t3 = ('rt-action-' + f'{i:032x}' for i in (1, 2, 3))
+    for tid in (t1, t2, t3):
+        owner.tickets[tid] = {
+            'ticket_id': tid, 'tenant_id': TENANT, 'owner': 'persona-alpha',
+            'meeting_action': {**series, 'meeting_id': 'mtg-orig', 'assignee_kind': 'persona',
+                               'deliverable': 'D', 'acceptance_criterion': 'C'},
+            'action_state': 'submitted', 'revision': 1, 'updated_at': '2026-12-10T00:00:00Z', 'evidence_refs': [],
+        }
+    owner.tickets['rt-action-' + 'f' * 32] = {
+        'ticket_id': 'rt-action-' + 'f' * 32, 'tenant_id': 'foreign-tenant', 'owner': 'persona-alpha',
+        'meeting_action': {**series, 'meeting_id': 'mtg-f', 'assignee_kind': 'persona',
+                           'deliverable': 'Foreign', 'acceptance_criterion': 'C'},
+        'action_state': 'submitted', 'revision': 1, 'updated_at': '2026-12-10T00:00:00Z', 'evidence_refs': [],
+    }
+    store = ConsultationStore(str(tmp_path / 'cursor-edge'))
+    wm = '2026-12-01T00:00:00Z'
+    def _close(mid, sched, transport=None):
+        m = {
+            'tenant_id': TENANT, 'meeting_id': mid, 'meeting_series': series,
+            'created_at': '2026-12-24T00:00:00Z', 'meeting_code': 'MT-1', 'meeting_type': 'MT-1',
+            'topic': 'MT-1', 'chair_persona_id': 'persona-alpha', 'trace_id': mid,
+            'participants': [{'persona_id': 'persona-alpha', 'trading': True, 'role': 'chair'}],
+            'rounds': [], 'previous_action_review_at': sched.get('action_review_watermark'),
+            'action_review_scan': sched.get('action_review_scan') or {},
+            'synthesis': {'summary': 'S', 'outcome': 'completed_no_proposal', 'proposals': []},
+        }
+        r = outputs.read_meeting_actions(m, transport=transport or owner.send)
+        m.update(prior_actions=r['items'], prior_action_evidence=r['evidence'],
+                 prior_actions_source={k: v for k, v in r.items() if k not in {'items', 'evidence'}})
+        meetings_mod._close_persona_meeting(store=store, meeting=m, spec={'cadence': 'weekly'}, memory_url='unused')
+        return r, store.get_meeting_schedule(TENANT, 'persona-alpha', 'MT-1', meeting_series=series)
+    # 1. Read t1; cursor points at t1.
+    r1, s1 = _close('m-1', {'action_review_watermark': wm})
+    assert [i['action_id'] for i in r1['items']] == [t1]
+    # 2. Delete cursor target t1 -> next read advances cleanly to t2 without skipping.
+    del owner.tickets[t1]
+    r2, s2 = _close('m-2', s1)
+    assert [i['action_id'] for i in r2['items']] == [t2]
+    # 3. Move remaining item t3 out of lane -> clean empty wrap resets cursor to None.
+    owner.tickets[t3]['action_state'] = 'accepted'
+    r3, s3 = _close('m-3', s2)
+    assert r3['pages']['submitted']['returned'] == 0 and r3['pages']['submitted']['has_more'] is False
+    assert 'submitted' not in (s3.get('action_review_scan') or {}).get('page_tokens', {})
+    # 4. Next read wraps cleanly back to t2 (never stuck past empty cursor, never leaks foreign tenant).
+    r4, s4 = _close('m-4', s3)
+    assert [i['action_id'] for i in r4['items'] if i['state'] == 'submitted'] == [t2]
+    assert ('rt-action-' + 'f' * 32) not in {i['action_id'] for i in r4['items']}
+    foreign_r = outputs.read_meeting_actions(
+        {'tenant_id': 'foreign-tenant', 'meeting_id': 'm-foreign', 'meeting_series': series},
+        transport=owner.send,
+    )
+    assert not ({t1, t2, t3} & {i['action_id'] for i in foreign_r['items']})
+    if foreign_r['status'] == 'ok':
+        assert {i['action_id'] for i in foreign_r['items']} == {'rt-action-' + 'f' * 32}
+    # 5. HTTP 403 denied preserves cursor and holds watermark.
+    orig_send = owner.send
+    def deny_submitted(method, url, hdrs, body):
+        if urllib.parse.parse_qs(urllib.parse.urlsplit(url).query).get('action_state') == ['submitted']:
+            return 403, {}
+        return orig_send(method, url, hdrs, body)
+    saved_tok = 'scope:' + t2
+    s4_with_tok = {
+        **s4, 'action_review_watermark': wm,
+        'action_review_scan': {'started_at': '2026-12-24T00:00:00Z',
+                               'page_tokens': {'submitted': saved_tok},
+                               'completed_lanes': [], 'evidence_failed': False},
+    }
+    r5, s5 = _close('m-5', s4_with_tok, transport=deny_submitted)
+    assert r5['pages']['submitted']['status'] == 'denied'
+    assert s5['action_review_watermark'] == wm
+    assert s5['action_review_scan']['page_tokens'].get('submitted') == saved_tok
+    # 6. HTTP 400 drifted keyset token resets only that lane's cursor and holds watermark.
+    def drift_submitted(method, url, hdrs, body):
+        if urllib.parse.parse_qs(urllib.parse.urlsplit(url).query).get('action_state') == ['submitted']:
+            return 400, {'detail': 'invalid page_token'}
+        return orig_send(method, url, hdrs, body)
+    r6, s6 = _close('m-6', {**s5, 'action_review_scan': {
+        **s5['action_review_scan'], 'page_tokens': {**s5['action_review_scan']['page_tokens'], 'submitted': 'stale-tok'}}},
+        transport=drift_submitted)
+    assert r6['pages']['submitted']['reset_cursor'] is True
+    assert s6['action_review_watermark'] == wm
+    assert 'submitted' not in s6['action_review_scan']['page_tokens']
+
+
+def test_new_action_rejects_sole_and_mixed_prior_work_refs_while_preserving_discussion_review_and_siblings():
+    """Cover 02c80/b3e25/38669/c8339 mixed facts + meeting_action:* pattern."""
+    from services.consultation import meeting_outputs as outputs
+    t_9787 = 'rt-action-978778a2e816de5292558b64c31fb79e'
+    digest = 'a' * 64
+    case_file = {
+        'case_file_id': 'cf-mixed', 'digest': digest, 'tenant_id': TENANT,
+        'groups': {
+            'facts': {'items': [
+                {'item_id': 'facts:strategy_pool:pool-1@14', 'excerpt': 'Pool v14 facts'},
+                {'item_id': f'facts:meeting_action_ticket:{t_9787}', 'kind': 'meeting_action_ticket', 'excerpt': 'Ticket fact'},
+                {'item_id': f'facts:meeting_action_result:{t_9787}', 'kind': 'meeting_action_result', 'excerpt': 'Result fact'},
+            ]},
+            'meeting_actions': {'items': [{
+                'item_id': f'meeting_action:{t_9787}', 'source_id': t_9787,
+                'source_kind': 'meeting_action', 'excerpt': 'Prior action context',
+            }]},
+        },
+    }
+    meeting = {
+        'tenant_id': TENANT, 'meeting_id': 'mtg-mixed',
+        'meeting_series': {'meeting_type': 'MT-1', 'subject_ref': 'pool:persona-alpha'},
+        'case_file': case_file,
+        'prior_actions': [{
+            'action_id': t_9787, 'ticket_id': t_9787, 'state': 'submitted', 'revision': 5,
+            'acceptance_criterion': 'Crit 9787', 'evidence_available': True,
+            'evidence_refs': [{'kind': 'research_note', 'artifact_id': 'n-5', 'tenant_id': TENANT, 'checksum': 'b' * 64}],
+        }],
+        'prior_action_evidence': [{
+            'action_id': t_9787, 'artifact_id': 'n-5', 'status': 'ok', 'checksum': 'b' * 64,
+        }],
+        'participant_action_capabilities': [{
+            'persona_id': 'persona-alpha', 'status': 'allowed',
+            'can_receive_persona_action': True, 'allowed_deliverables': ['research_note'],
+        }],
+    }
+    exec_allowed = meetings_mod._executable_action_source_ids(case_file)
+    assert exec_allowed == {'facts:strategy_pool:pool-1@14'}
+    raw_actions = [
+        _adopted_action(f'meeting_action:{t_9787}', source='sole-prior'),
+        {**_adopted_action('facts:strategy_pool:pool-1@14', source='mixed-prior'),
+         'source_refs': ['facts:strategy_pool:pool-1@14', f'meeting_action:{t_9787}']},
+        _adopted_action(f'facts:meeting_action_ticket:{t_9787}', source='ticket-fact'),
+        _adopted_action(f'facts:meeting_action_result:{t_9787}', source='result-fact'),
+        _adopted_action('chair-only-preread-id', source='preread-only'),
+        _adopted_action('facts:strategy_pool:pool-1@14', source='valid-sibling'),
+        {**_adopted_action('facts:strategy_pool:pool-1@14', source='valid-human'),
+         'assignee_kind': 'human', 'assignee': 'operator',
+         'human_requirement': 'Provide broker-signed fee statement'},
+    ]
+    review = {
+        'action_id': t_9787, 'submitted_revision': 5, 'decision': 'return',
+        'reason': 'Compare against baseline',
+        'evidence_refs': [{'artifact_id': 'n-5'}, {'item_id': f'meeting_action:{t_9787}'}],
+    }
+    actions, reviews, rejected = meetings_mod._validate_adopted_actions(
+        {'actions': raw_actions, 'action_reviews': [review]}, meeting, exec_allowed)
+    assert [a['source_action_id'] for a in actions] == ['valid-sibling', 'valid-human']
+    assert len(reviews) == 1 and reviews[0]['action_id'] == t_9787
+    assert rejected == [
+        {'index': 0, 'reason': 'prior_submission_not_source_support'},
+        {'index': 1, 'reason': 'prior_submission_not_source_support'},
+        {'index': 2, 'reason': 'prior_submission_not_source_support'},
+        {'index': 3, 'reason': 'prior_submission_not_source_support'},
+        {'index': 4, 'reason': 'invalid_action_source_refs'},
+    ]
+    for adopted in actions:
+        for ref in adopted['source_refs']:
+            resolved = outputs.public_meeting_source(meeting, ref, TENANT, persona_reader=True)
+            assert resolved['artifact_id'] == ref
+
+
+def test_round2_wait_for_evidence_rejects_prior_work_source_refs_and_allows_existing_ticket_wait():
+    t_9787 = 'rt-action-978778a2e816de5292558b64c31fb79e'
+    case_file = {
+        'case_file_id': 'cf-wait', 'digest': 'a' * 64, 'tenant_id': TENANT,
+        'groups': {
+            'facts': {'items': [{'item_id': 'facts:pool@1', 'excerpt': 'Pool facts'}]},
+            'meeting_actions': {'items': [{'item_id': f'meeting_action:{t_9787}', 'source_kind': 'meeting_action', 'excerpt': 'Prior'}]},
+        },
+    }
+    meeting = {
+        'tenant_id': TENANT, 'meeting_id': 'mtg-wait-src',
+        'meeting_series': {'meeting_type': 'MT-1', 'subject_ref': 'pool:persona-alpha'},
+        'case_file': case_file,
+        'prior_actions': [{'action_id': t_9787, 'ticket_id': t_9787, 'state': 'open', 'deliverable': 'Orig',
+                           'assignee': 'persona-alpha', 'acceptance_criterion': 'Crit'}],
+        'participant_action_capabilities': [{
+            'persona_id': 'persona-alpha', 'status': 'allowed',
+            'can_receive_persona_action': True, 'allowed_deliverables': ['research_note'],
+        }],
+    }
+    exec_allowed = meetings_mod._executable_action_source_ids(case_file)
+    # New wait_for with mixed prior-work source_refs is refused without creating a ticket.
+    bad_wait = meetings_mod._build_in_round_wait_state(
+        meeting=meeting,
+        chair_decision={
+            'decision': 'wait_for_evidence',
+            'reason': 'Need data',
+            'wait_for': {
+                'question': 'Q', 'assignee': 'persona-alpha', 'assignee_kind': 'persona',
+                'acceptance_criterion': 'C', 'source_refs': ['facts:pool@1', f'meeting_action:{t_9787}'],
+                'wait_seconds': 300,
+            },
+        },
+        allowed_case_ids=exec_allowed, calls_made=2, max_calls=16,
+    )
+    assert bad_wait is None
+    assert meeting['wait_decision_rejected'][-1]['rejected'] == [
+        {'index': 0, 'reason': 'prior_submission_not_source_support'}]
+    # Existing ticket_id wait remains intact.
+    ok_wait = meetings_mod._build_in_round_wait_state(
+        meeting=meeting,
+        chair_decision={
+            'decision': 'wait_for_evidence',
+            'reason': 'Wait for original ticket',
+            'wait_for': {'ticket_id': t_9787, 'wait_seconds': 300},
+        },
+        allowed_case_ids=exec_allowed, calls_made=2, max_calls=16,
+    )
+    assert ok_wait is not None and ok_wait['ticket_id'] == t_9787

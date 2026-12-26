@@ -2491,6 +2491,44 @@ def _participant_action_capability(tenant_id: str, persona_id: str,
         return {**result, "reason": f"persona_owner_{type(exc).__name__}"}
 
 
+def _executable_action_source_ids(case_file: Mapping[str, Any]) -> set[str]:
+    """Return unique screened shared case-file item IDs eligible as new-action source_refs.
+
+    Excludes prior-work items (``meeting_action:*`` / ``facts:meeting_action_*``),
+    ambiguous duplicate IDs, chair-only ``pre_read`` entries, and bare aliases
+    that ``public_meeting_source`` cannot resolve on execution.
+    """
+    counts: Dict[str, int] = {}
+    items_by_id: Dict[str, Mapping[str, Any]] = {}
+    groups = case_file.get("groups") if isinstance(case_file, Mapping) else None
+    if not isinstance(groups, Mapping):
+        return set()
+    for group in groups.values():
+        if not isinstance(group, Mapping):
+            continue
+        for item in group.get("items") or []:
+            if not isinstance(item, Mapping):
+                continue
+            iid = str(item.get("item_id") or "").strip()
+            if not iid:
+                continue
+            counts[iid] = counts.get(iid, 0) + 1
+            items_by_id[iid] = item
+    eligible: set[str] = set()
+    for iid, count in counts.items():
+        if count != 1:
+            continue
+        item = items_by_id[iid]
+        if (
+            iid.startswith(("meeting_action:", "facts:meeting_action_ticket:", "facts:meeting_action_result:"))
+            or item.get("kind") in {"meeting_action_ticket", "meeting_action_result"}
+            or item.get("source_kind") == "meeting_action"
+        ):
+            continue
+        eligible.add(iid)
+    return eligible
+
+
 def _validate_adopted_actions(raw: Mapping[str, Any], meeting: Mapping[str, Any],
                              allowed_citations: set[str], *, recheck_capabilities: bool = False
                              ) -> Tuple[List[Dict], List[Dict], List[Dict]]:
@@ -2527,7 +2565,7 @@ def _validate_adopted_actions(raw: Mapping[str, Any], meeting: Mapping[str, Any]
             subject = " ".join(subject.split())
             if len(subject) <= 120:
                 action["subject"] = subject
-        from .meeting_outputs import action_source_identity_error
+        from .meeting_outputs import action_source_identity_error, action_source_refs_error
         identity_error = action_source_identity_error(action["source_action_id"], meeting)
         if identity_error:
             rejected.append({"index": idx, "reason": identity_error})
@@ -2547,51 +2585,59 @@ def _validate_adopted_actions(raw: Mapping[str, Any], meeting: Mapping[str, Any]
         if isinstance(refs, list):
             refs = [r.strip() if isinstance(r, str) else r for r in refs]
         if (not isinstance(refs, list) or not 1 <= len(refs) <= 8
-                or any(not isinstance(r, str) or len(r) > 256 or r not in allowed_citations for r in refs)
+                or any(not isinstance(r, str) or not r or len(r) > 256 for r in refs)
                 or len(json.dumps(refs).encode()) > 4096):
             reason = "invalid_action_source_refs"
-        if not meeting.get("meeting_series"):
-            reason = "stable_series_unavailable"
-        if action.get("source_action_id") in source_ids:
-            reason = "duplicate_source_action_id"
-        if action.get("assignee_kind") == "persona":
-            # A generic note capability cannot authorize a data-dependent deliverable.
-            # Check each action separately: the same Persona may receive an evidence-only
-            # note and be denied a licensed-feed analysis in this very synthesis.
-            datasets = action.get("required_data") or []
-            cap = capabilities.get(action["assignee"], {})
-            if cap and (recheck_capabilities or datasets):
-                cap = (_participant_action_capability(str(meeting["tenant_id"]), action["assignee"], datasets)
-                       if datasets else _participant_action_capability(str(meeting["tenant_id"]), action["assignee"]))
-            if (cap.get("can_receive_persona_action") is not True or cap.get("status") != "allowed"
-                    or "research_note" not in (cap.get("allowed_deliverables") or [])):
-                reason = "persona_owner_did_not_allow_assignment"
-        elif action.get("assignee_kind") != "human":
-            reason = "invalid_assignee_kind"
-        if action.get("assignee_kind") == "human":
-            # RW-01 already permits the tenant's authenticated operators to act
-            # on this inbox. Neither model text nor caller-supplied convened_by
-            # proves that an arbitrary username is a reachable human principal.
-            if action["assignee"] != "operator":
-                reason = "human_assignee_unresolvable_use_operator_inbox"
-            requirement = item.get("human_requirement")
-            if not isinstance(requirement, str) or not requirement.strip() or len(requirement) > 2000:
-                reason = "human_requirement_required_or_unbounded"
-            else:
-                action["human_requirement"] = requirement.strip()
-        due, review = item.get("due_at"), item.get("next_review")
-        if due:
-            try:
-                parsed = datetime.fromisoformat(str(due).replace("Z", "+00:00"))
-                if parsed.tzinfo is None:
-                    raise ValueError()
-                action["due_at"] = parsed.astimezone(timezone.utc).isoformat().replace("+00:00", "Z")
-            except (ValueError, TypeError):
-                reason = "invalid_due_at"
-        elif isinstance(review, str) and review.strip() and len(review) <= 256:
-            action["next_review"] = review.strip()
         else:
-            reason = "due_or_explicit_next_review_required"
+            refs_error = action_source_refs_error(refs, meeting)
+            if refs_error:
+                rejected.append({"index": idx, "reason": refs_error})
+                continue
+            if any(r not in allowed_citations for r in refs):
+                reason = "invalid_action_source_refs"
+        if reason is None and not meeting.get("meeting_series"):
+            reason = "stable_series_unavailable"
+        if reason is None and action.get("source_action_id") in source_ids:
+            reason = "duplicate_source_action_id"
+        if reason is None:
+            if action.get("assignee_kind") == "persona":
+                # A generic note capability cannot authorize a data-dependent deliverable.
+                # Check each action separately: the same Persona may receive an evidence-only
+                # note and be denied a licensed-feed analysis in this very synthesis.
+                datasets = action.get("required_data") or []
+                cap = capabilities.get(action["assignee"], {})
+                if cap and (recheck_capabilities or datasets):
+                    cap = (_participant_action_capability(str(meeting["tenant_id"]), action["assignee"], datasets)
+                           if datasets else _participant_action_capability(str(meeting["tenant_id"]), action["assignee"]))
+                if (cap.get("can_receive_persona_action") is not True or cap.get("status") != "allowed"
+                        or "research_note" not in (cap.get("allowed_deliverables") or [])):
+                    reason = "persona_owner_did_not_allow_assignment"
+            elif action.get("assignee_kind") != "human":
+                reason = "invalid_assignee_kind"
+            if action.get("assignee_kind") == "human":
+                # RW-01 already permits the tenant's authenticated operators to act
+                # on this inbox. Neither model text nor caller-supplied convened_by
+                # proves that an arbitrary username is a reachable human principal.
+                if action["assignee"] != "operator":
+                    reason = "human_assignee_unresolvable_use_operator_inbox"
+                requirement = item.get("human_requirement")
+                if not isinstance(requirement, str) or not requirement.strip() or len(requirement) > 2000:
+                    reason = "human_requirement_required_or_unbounded"
+                else:
+                    action["human_requirement"] = requirement.strip()
+            due, review = item.get("due_at"), item.get("next_review")
+            if due:
+                try:
+                    parsed = datetime.fromisoformat(str(due).replace("Z", "+00:00"))
+                    if parsed.tzinfo is None:
+                        raise ValueError()
+                    action["due_at"] = parsed.astimezone(timezone.utc).isoformat().replace("+00:00", "Z")
+                except (ValueError, TypeError):
+                    reason = "invalid_due_at"
+            elif isinstance(review, str) and review.strip() and len(review) <= 256:
+                action["next_review"] = review.strip()
+            else:
+                reason = "due_or_explicit_next_review_required"
         if reason:
             failure = {"index": idx, "reason": reason}
             if reason == "persona_owner_did_not_allow_assignment":
@@ -5101,7 +5147,11 @@ def execute_persona_meeting(
         meeting["prior_actions"] = action_read["items"]
         meeting["prior_action_evidence"] = action_read.get("evidence") or []
         meeting["prior_actions_source"] = {k: v for k, v in action_read.items() if k not in {"items", "evidence"}}
-        if action_read["items"] or action_read["status"] != "ok":
+        if (
+            action_read["items"]
+            or action_read["status"] != "ok"
+            or any(p.get("has_more") for p in (action_read.get("pages") or {}).values() if isinstance(p, Mapping))
+        ):
             meeting["agenda"] = ["Review previous work against its acceptance criterion (including pending owner pages)",
                                   *(meeting.get("agenda") or [topic])]
     meeting["participant_action_capabilities"] = [
@@ -5472,7 +5522,7 @@ def execute_persona_meeting(
                 built_wait = _build_in_round_wait_state(
                     meeting=meeting,
                     chair_decision=chair_round2_decision,
-                    allowed_case_ids=allowed_case_ids,
+                    allowed_case_ids=_executable_action_source_ids(prompt_case_file),
                     calls_made=calls_made,
                     max_calls=max_calls,
                 )
@@ -5849,7 +5899,7 @@ def execute_persona_meeting(
         chair_preread_ids=preread_ids_by_persona.get(chair_persona_id, set()),
     )
     actions, reviews, rejected_actions = _validate_adopted_actions(
-        raw_synthesis or {}, meeting, allowed_case_ids | preread_ids_by_persona.get(chair_persona_id, set()),
+        raw_synthesis or {}, meeting, _executable_action_source_ids(prompt_case_file),
         recheck_capabilities=True)
     # A malformed/REVIEW synthesis cannot become a new source of work.
     if synthesis["outcome"] == "REVIEW":
@@ -6061,25 +6111,49 @@ def _close_persona_meeting(*, store: Any, meeting: Dict[str, Any], spec: Mapping
     pages = source.get("pages") or {}
     evidence_read = all(e.get("status") == "ok" for e in meeting.get("prior_action_evidence") or [])
     scan = source.get("scan") or {}
-    finished = (source.get("status") == "ok" and set(pages) == {"outstanding", "submitted", "reviewed"}
-                and all(not p.get("has_more") and p.get("status") == "ok" for p in pages.values()))
+    all_lanes_ok = (
+        source.get("status") == "ok"
+        and set(pages) == {"outstanding", "submitted", "reviewed"}
+        and all(p.get("status") == "ok" for p in pages.values())
+    )
+    reviewed_finished = all_lanes_ok and not pages["reviewed"].get("has_more")
     evidence_failed = bool(scan.get("evidence_failed")) or not evidence_read
     # Keyset traversal is not a snapshot: updates behind a cursor must be read
-    # again. Advance only to the first page's start, never the last meeting's
-    # creation time. Inclusive owner filters retain same-timestamp updates.
-    watermark = scan.get("started_at") if finished and not evidence_failed else None
+    # again. Advance the reviewed watermark only to the first page's start, never
+    # the last meeting's creation time. Independent outstanding/submitted lanes
+    # keep advancing without ever being marked completed and skipped.
+    watermark = scan.get("started_at") if reviewed_finished and not evidence_failed else None
     watermark = watermark or meeting.get("previous_action_review_at")
-    continuation = {}
-    if scan.get("started_at") and not finished:
-        tokens = dict(scan.get("page_tokens") or {})
-        completed = set(scan.get("completed_lanes") or [])
-        for lane, page in pages.items():
-            if page.get("status") == "ok":
-                tokens[lane] = page.get("next_page_token")
-                if not page.get("has_more"):
-                    completed.add(lane)
-        continuation = {"started_at": scan["started_at"], "page_tokens": tokens,
-                        "completed_lanes": sorted(completed), "evidence_failed": evidence_failed}
+    prev_tokens = scan.get("page_tokens") if isinstance(scan.get("page_tokens"), Mapping) else {}
+    tokens: Dict[str, str] = {}
+    for lane in ("outstanding", "submitted", "reviewed"):
+        page = pages.get(lane) if isinstance(pages.get(lane), Mapping) else {}
+        if page.get("status") == "ok":
+            nxt = page.get("next_page_token")
+            if nxt:
+                tokens[lane] = nxt
+        elif not page.get("reset_cursor") and prev_tokens.get(lane):
+            tokens[lane] = prev_tokens[lane]
+    continuation: Dict[str, Any] = {}
+    if reviewed_finished:
+        # Watermark pass completed (advanced if clean, held at old watermark if
+        # evidence_failed). Keep active independent outstanding/submitted cursors
+        # so neither lane starves, while clearing started_at and evidence_failed
+        # for the next reviewed pass.
+        if tokens:
+            continuation = {
+                "started_at": None,
+                "page_tokens": tokens,
+                "completed_lanes": [],
+                "evidence_failed": False,
+            }
+    elif scan.get("started_at"):
+        continuation = {
+            "started_at": scan["started_at"],
+            "page_tokens": tokens,
+            "completed_lanes": [],
+            "evidence_failed": evidence_failed,
+        }
     # Unavailable evidence was shown explicitly and cannot be accepted. It must
     # not pin a cursor: finish the traversal, then retry from the old watermark.
     # Sticky failure state prevents a later healthy page from hiding obligations.
