@@ -227,6 +227,27 @@ OWNER_READ_URL = "RESEARCH_OWNER_READ_URL"
 OWNER_READ_TOKEN = "RESEARCH_OWNER_READ_TOKEN"
 OWNER_TENANT = "RESEARCH_ALPHA_OWNER_TENANT_ID"
 PRIVATE_INPUTS = {*OWNER_INPUTS, PERSONA_IDS, OWNER_CAPTURE, OWNER_TENANT, OWNER_READ_URL, OWNER_READ_TOKEN}
+OWNER_ORIGINS = {
+    OWNER_READ_URL: "http://research-orchestrator-svc:8101",
+    "EVOLUTION_RECOUNT_OWNER_URL": "http://evolution:8093",
+    "EVOLUTION_RECOUNT_POSTMORTEMS_URL": "http://postmortems:8091",
+}
+
+# Run the image's own probe and sibling verifiers. Give main() an explicit mapping, never
+# the BFF's environment. The existing file reader can open the export via an anonymous fd.
+OWNER_BOOTSTRAP = """
+import json, os, runpy, sys
+if os.environ.get("GIT_SHA") != sys.argv[1]:
+    sys.exit(2)
+os.environ.clear()
+inputs, export = json.load(sys.stdin)
+with os.fdopen(os.memfd_create("owner"), "wb") as stream:
+    stream.write(export.encode())
+    stream.flush()
+    inputs["RESEARCH_ALPHA_OWNER_EXPORT"] = f"/proc/self/fd/{stream.fileno()}"
+    probe = runpy.run_path("/workspace/scripts/acceptance/evolution-research-owner-readback")
+    sys.exit(probe["main"](inputs))
+"""
 
 
 def redact(text: str, env: dict) -> str:
@@ -683,6 +704,61 @@ def _reason_codes(probe_id, output):
     return codes
 
 
+def _local_owner_recount(identity, env):
+    """Keep the standalone, single-origin loopback replay path separate from hosted dev."""
+    base = identity["bff_url"].rstrip("/")
+    if (env.get("GITHUB_ACTIONS") or not re.fullmatch(r"https?://127\.0\.0\.1(:[0-9]{1,5})?", base)
+            or identity["fe_url"].rstrip("/") != base or env.get(OWNER_READ_URL)):
+        return False
+    return all(not env.get(key) or env[key] == base or env[key].startswith(base + "/")
+               for key in OWNER_ORIGINS)
+
+
+def _owner_config_error(env):
+    """The dev workflow grants each bearer to just one Compose origin, never to a runner URL."""
+    secrets = {env.get("ACCEPTANCE_VIEWER_CLIENT_SECRET", "").strip()}
+    for key, origin in OWNER_ORIGINS.items():
+        if key == OWNER_READ_URL and env.get(OWNER_CAPTURE):
+            continue  # the approved capture file needs no Research HTTP credential
+        url = env.get(key, "").rstrip("/")
+        token = env.get(key.removesuffix("_URL") + "_TOKEN", "")
+        if not url or not token.strip():
+            return "owner_capture_unconfigured" if key == OWNER_READ_URL else "owner_recount_unconfigured"
+        if url != origin:
+            return "owner_origin_invalid"
+        if token in secrets or not token.isascii() or not token.isprintable() or " " in token:
+            return "owner_credential_invalid"
+        secrets.add(token)
+    return ""
+
+
+def _run_owner_recount(inputs, export, env, identity, transport):
+    """Use pinned SSH stdin for private inputs. Discard transport diagnostics and partial reports."""
+    command = build_container_remote_command(
+        "operator-bff", timeout=DEFAULT_TIMEOUT,
+        exec_argv=["python3", "-I", "-S", "-B", "-c", OWNER_BOOTSTRAP, identity["backend_sha"]])
+    private = {**inputs, "ACCEPTANCE_BFF_URL": "http://127.0.0.1:8001",
+               "ACCEPTANCE_VIEWER_CLIENT_ID": env["ACCEPTANCE_VIEWER_CLIENT_ID"],
+               "ACCEPTANCE_VIEWER_CLIENT_SECRET": env["ACCEPTANCE_VIEWER_CLIENT_SECRET"]}
+    try:
+        code, output, _ = transport(command, stdin_text=json.dumps([private, export]),
+                                    env=_ssh_transport_env(env), timeout=DEFAULT_TIMEOUT)
+        if code in (0, 1) and len(output.strip()) <= DETAIL_LIMIT:
+            report = json.loads(output)
+            items = report["items"]
+            if (report["schema"] == "pantheon.evolution-research-owner-readback.v1"
+                    and set(report) <= {"schema", "items", "needs", "requests"}
+                    and set(items) == {"AC1", "AC2", "AC3", "AC4", "AC6"}
+                    and all(item["status"] in ("passed", "failed", "missing")
+                            and set(item) <= {"status", "needs", "counts", "diffs", "codes"}
+                            for item in items.values())
+                    and (code == 0) == all(item["status"] == "passed" for item in items.values())):
+                return code, output, ""
+    except Exception:
+        pass  # never surface SSH exceptions, stderr or unrecognized stdout
+    return 1, "", "owner_recount_unavailable"
+
+
 def _research_export(env, identity, transport):
     """Reduce the protected VM capture inside the served BFF image. Never log either stream."""
     path = env.get(OWNER_CAPTURE, "")
@@ -819,18 +895,20 @@ def run_stage(*, probes: list[dict], identity: dict, base_env: dict, state_revis
         else:
             inputs, reason = _state_inputs(probe, base_env, identity, state_revision)
             export = None
-        if probe.get("isolated_python") or inputs or prepare:
-            # These stdlib-only entry points insert their extracted root themselves. Ignore
-            # PYTHONPATH and site (including editable installs of a different checkout).
-            argv = [sys.executable, "-I", "-S", "-B", *argv]
-        with ExitStack() as files:
-            if export:
-                file = files.enter_context(tempfile.NamedTemporaryFile(
-                    mode="w", encoding="utf-8", prefix="owner-", suffix=".json", dir=base_env.get("RUNNER_TEMP")))
-                file.write(export)
-                file.flush()
-                inputs["RESEARCH_ALPHA_OWNER_EXPORT"] = file.name
-            code, output = runner(argv, {**probe_env, **inputs}, DEFAULT_TIMEOUT)
+        if prepare and not reason and not _local_owner_recount(identity, base_env):
+            code, output, reason = _run_owner_recount(inputs, export, base_env, identity, container_transport)
+        else:
+            if probe.get("isolated_python") or inputs or prepare:
+                # Ignore PYTHONPATH and site (including editable installs of a different checkout).
+                argv = [sys.executable, "-I", "-S", "-B", *argv]
+            with ExitStack() as files:
+                if export:
+                    file = files.enter_context(tempfile.NamedTemporaryFile(
+                        mode="w", encoding="utf-8", prefix="owner-", suffix=".json", dir=base_env.get("RUNNER_TEMP")))
+                    file.write(export)
+                    file.flush()
+                    inputs["RESEARCH_ALPHA_OWNER_EXPORT"] = file.name
+                code, output = runner(argv, {**probe_env, **inputs}, DEFAULT_TIMEOUT)
         status = "passed" if code == 0 else "skipped" if code == SKIP_EXIT else "failed"
         if prepare and reason:
             # Preserve the probe's exit code and per-item diagnostics, but a
@@ -1362,7 +1440,10 @@ def run_state(*, state_probes: list[dict], fe_url: str, bff_url: str, base_env: 
         inputs, reason = _state_inputs(probe, owner_env, identity, revision, prepare=True)
         # Pinning and earlier probes can take minutes. Verify before the read
         # and again after login/SSH, before releasing anything to the probe.
+        local = _local_owner_recount(identity, owner_env)
         reason = reason or owner_pair_error()
+        if not reason and not local:
+            reason = _owner_config_error(owner_env)
         if reason:
             return {}, None, reason
         export, reason = _research_export(owner_env, identity, container_transport)
@@ -1370,9 +1451,11 @@ def run_state(*, state_probes: list[dict], fe_url: str, bff_url: str, base_env: 
             pair_error = owner_pair_error()
             if pair_error:
                 return {}, None, pair_error
-        if not reason and not {"EVOLUTION_RECOUNT_OWNER_URL", "EVOLUTION_RECOUNT_POSTMORTEMS_URL"} <= inputs.keys():
-            reason = "owner_url_missing"
-        return inputs, export, reason
+        if local:
+            if not reason and not {"EVOLUTION_RECOUNT_OWNER_URL", "EVOLUTION_RECOUNT_POSTMORTEMS_URL"} <= inputs.keys():
+                reason = "owner_url_missing"
+            return inputs, export, reason
+        return ({}, None, reason) if reason else (inputs, export, "")
 
     results = run_stage(probes=state_probes, identity=identity, base_env=base_env,
                         prepare_owner=prepare_owner if prepare_owner_inputs else None,

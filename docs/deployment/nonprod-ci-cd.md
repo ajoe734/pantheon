@@ -154,6 +154,65 @@ The workflow conclusion carries no probe result. Read the
 compare `servedPair` with the deploy title in the run name. If the pair changes
 during the checks, the verdict is `pending`.
 
+#### Evolution and Research owner readback
+
+For `probe:evolution-research-owner-readback`, run **Dev State Probes** on
+`dev` with the existing pinned SSH transport. The runner checks the served
+pair, probe owner and source revision. The served `operator-bff` container
+builds the tenant's Research export, then runs its own probe and verifiers
+after another pair check. Both invocations require the matching image
+`GIT_SHA`. Only the viewer login uses POST. The probe reads BFF data on
+`http://127.0.0.1:8001` and owner data with authenticated GETs on the Compose
+network. No Caddy route, host port or additional principal file is required.
+
+Set the following **GitHub Environment `dev`** variables and secrets. Use
+separate read grants for the same single tenant. Leave
+`RESEARCH_ALPHA_OWNER_CAPTURE` unset for live collection. A configured
+protected capture file takes precedence over Research HTTP collection.
+
+| Variable | Value | Dedicated secret |
+| --- | --- | --- |
+| `RESEARCH_ALPHA_OWNER_TENANT_ID` | Exact tenant claim of the existing viewer | — |
+| `RESEARCH_OWNER_READ_URL` | `http://research-orchestrator-svc:8101` | `RESEARCH_OWNER_READ_TOKEN` |
+| `EVOLUTION_RECOUNT_OWNER_URL` | `http://evolution:8093` | `EVOLUTION_RECOUNT_OWNER_TOKEN` |
+| `EVOLUTION_RECOUNT_POSTMORTEMS_URL` | `http://postmortems:8091` | `EVOLUTION_RECOUNT_POSTMORTEMS_TOKEN` |
+
+Keep the existing viewer variable `DEV_BFF_DEV_LOGIN_VIEWER_CLIENT_ID` and
+secret `DEV_BFF_DEV_LOGIN_VIEWER_CLIENT_SECRET`. The SSH settings are
+`DEV_DEPLOY_SSH_HOST`, `NONPROD_REMOTE_USER`, `DEV_DEPLOY_SSH_KNOWN_HOSTS`
+and secret `DEV_DEPLOY_SSH_PRIVATE_KEY`. Never substitute a BFF, scheduler,
+worker or writer credential for an owner grant.
+
+Configure the service side separately in the protected dev host Compose
+environment before deploying the services. The state workflow only supplies
+client credentials. Keep signing keys on the service side.
+
+- **Research** requires a dedicated single-tenant `viewer` JWT for tasks,
+  runs and alpha-replication entries. Verify with `PANTHEON_RESEARCH_AUTH_MODE=strict`,
+  `PANTHEON_RESEARCH_JWT_SECRET`, `PANTHEON_RESEARCH_JWT_ISSUER` and
+  `PANTHEON_RESEARCH_JWT_AUDIENCE`. Use a Research-specific audience.
+- **Evolution** requires `EVOLUTION_AUTH_MODE=token` and
+  `EVOLUTION_AUTH_ALLOWED_TENANTS` set to just that tenant. Set
+  `EVOLUTION_READ_AUTH_TOKEN` to the dedicated recount bearer. It grants
+  GET/HEAD only and must differ from `EVOLUTION_AUTH_TOKEN`.
+- **Postmortems** requires a separate single-tenant `viewer` JWT verified
+  with `PANTHEON_POSTMORTEMS_AUTH_MODE=strict`,
+  `PANTHEON_POSTMORTEMS_JWT_SECRET`, `PANTHEON_POSTMORTEMS_JWT_ISSUER` and
+  `PANTHEON_POSTMORTEMS_JWT_AUDIENCE`. Use a Postmortems-specific audience.
+  The probe always requires a bearer even during the service's legacy
+  anonymous-read transition. Keep `POSTMORTEMS_DEFAULT_TENANT_ID` aligned
+  for drafts from resolved incidents.
+
+The stage passes private inputs over SSH stdin. The reduced export stays in
+memory. The probe receives the viewer login and the two recount bearers
+without inheriting the BFF service environment. The stage rejects empty
+or duplicate owner tokens, viewer secret reuse and unexpected origins.
+Each service verifies its own grant. Tenant or revision mismatches and
+incomplete reads cannot pass. Inspect the verdict
+row for AC1, AC2, AC3, AC4 and AC6 on the served pair. Only five passes
+establish this readback. No additional scheduled job or persistent storage
+is introduced.
+
 ## Deployment Script
 
 The workflow uses:

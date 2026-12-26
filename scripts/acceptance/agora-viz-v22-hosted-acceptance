@@ -2,9 +2,9 @@
 # acceptance-owner: AGORA-VIZ-PROGRAM-HOSTED-ACCEPTANCE-20261207
 """Read-only release probe: Agora Visualization v2.2 program acceptance (Roadmap §6, 13 rows).
 
-Runs scripts/verify_agora_viz_v22_hosted_acceptance.py against the deployed pair. Every run executes live read-only
-assertions (identity parity, CSP baseline, lazy bundle, Agora fail-closed routes, storage manifest) regardless of evidence. Exit 0 only for overall_status=accepted (delivery_states.accepted=yes),
-77 skipped (no real evidence document yet, or evidence_for_other_release: acceptance is NOT claimed), 1 failed. Never mutates hosted state.
+Exit 0 for exact acceptance or a verified descendant passing all five live assertions.
+Only the exact release can report accepted=yes. Missing origins or pending evidence
+skip (77). Unproven history, invalid evidence and live regressions fail (1).
 """
 import os
 import sys
@@ -18,4 +18,4 @@ fe, bff = os.environ.get("ACCEPTANCE_FE_URL", ""), os.environ.get("ACCEPTANCE_BF
 if not fe or not bff:
     print("ACCEPTANCE_FE_URL/ACCEPTANCE_BFF_URL missing")
     sys.exit(77)
-sys.exit(v.main(["--fe-url", fe, "--bff-url", bff]))  # ACCEPTANCE_FE_REPO (optional) -> --fe-repo
+sys.exit(v.main(["--state-probe", "--fe-url", fe, "--bff-url", bff]))  # ACCEPTANCE_FE_REPO (optional) -> --fe-repo

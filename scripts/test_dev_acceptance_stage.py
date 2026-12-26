@@ -6,7 +6,6 @@ import logging
 import os
 import re
 import shutil
-import stat
 import subprocess
 import sys
 import traceback
@@ -14,6 +13,8 @@ import warnings
 from pathlib import Path
 
 import pytest
+
+from scripts.test_evolution_research_owner_readback import served as owner_server  # noqa: F401
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import dev_acceptance_stage as stage  # noqa: E402
@@ -12988,7 +12989,8 @@ def test_state_workflow_prepares_owner_inputs_only_at_pinned_state_step():
 
 @pytest.mark.parametrize("bad", ["revision", "frontend", "backend", "changed", "unreadable", "owner", "path",
                                  "no_url", "no_capture", "ssh_failed", "partial", "other_tenant", "mid_capture",
-                                 "partial_pair", "ok"])
+                                 "partial_pair", "ok", "collect", "wrong_origin", "no_token", "shared",
+                                 "recount_failed", "empty_success", "inconsistent", "denied"])
 def test_workflow_owner_inputs_are_bound_scoped_and_ephemeral(tmp_path, bad, monkeypatch):
     import base64
     root = Path(stage.__file__).resolve().parents[1]
@@ -13002,6 +13004,18 @@ def test_workflow_owner_inputs_are_bound_scoped_and_ephemeral(tmp_path, bad, mon
     env.update({stage.OWNER_CAPTURE: "/private-capture.json", stage.OWNER_TENANT: "private-tenant",
                 "GITHUB_SHA": "c" * 40, "ACCEPTANCE_VIEWER_CLIENT_SECRET": "private-secret",
                 "ACCEPTANCE_VIEWER_CLIENT_ID": "viewer"})
+    env.update(EVOLUTION_RECOUNT_OWNER_URL="http://evolution:8093",
+               EVOLUTION_RECOUNT_POSTMORTEMS_URL="http://postmortems:8091")
+    if bad == "collect":
+        del env[stage.OWNER_CAPTURE]
+        env.update(RESEARCH_OWNER_READ_URL="http://research-orchestrator-svc:8101",
+                   RESEARCH_OWNER_READ_TOKEN="private-research")
+    if bad == "wrong_origin":
+        env["EVOLUTION_RECOUNT_OWNER_URL"] += "@other"
+    if bad == "no_token":
+        del env["EVOLUTION_RECOUNT_POSTMORTEMS_TOKEN"]
+    if bad == "shared":
+        env["EVOLUTION_RECOUNT_OWNER_TOKEN"] = env["EVOLUTION_RECOUNT_POSTMORTEMS_TOKEN"]
     if bad in ("frontend", "backend"):
         env.update(ACCEPTANCE_BACKEND_SHA=SHA_A, ACCEPTANCE_FRONTEND_SHA=SHA_B)
         env["ACCEPTANCE_" + bad.upper() + "_SHA"] = "c" * 40
@@ -13014,11 +13028,22 @@ def test_workflow_owner_inputs_are_bound_scoped_and_ephemeral(tmp_path, bad, mon
         del env[stage.OWNER_CAPTURE]
     claims = base64.urlsafe_b64encode(b'{"tenant_id":"private-tenant"}').decode()
     monkeypatch.setattr(stage, "mint_viewer_token", lambda *_: f"h.{claims}.s")
-    calls, paths, received = [], [], []
+    calls, received = [], []
     payload = json.dumps({k: {"tenant_id": "private-tenant"} for k in ("tasks", "runs", "entries")})
 
     def transport(command, *, stdin_text, env, timeout):
         calls.append((command, stdin_text, env))
+        if len(calls) == 2:
+            if bad == "recount_failed":
+                raise OSError("sensitive-capture-content")
+            if bad == "empty_success":
+                return 0, "sensitive-capture-content", "sensitive-capture-content"
+            items = {k: {"status": "passed"} for k in ("AC1", "AC2", "AC3", "AC4", "AC6")}
+            if bad in ("denied", "inconsistent"):
+                items["AC3"] = {"status": "missing", "codes": ["http_read_failed"]}
+            return int(bad == "denied"), json.dumps({
+                "schema": "pantheon.evolution-research-owner-readback.v1", "items": items,
+            }), "sensitive-capture-content"
         if bad == "ssh_failed":
             raise OSError("sensitive-capture-content")
         if bad == "partial":
@@ -13031,16 +13056,10 @@ def test_workflow_owner_inputs_are_bound_scoped_and_ephemeral(tmp_path, bad, mon
         received.append(received_env)
         if Path(argv[-1]).name == "other":
             assert not stage.PRIVATE_INPUTS.intersection(received_env)
-            assert not any(p.exists() for p in paths)
             return 0, ""
         assert argv[1:4] == ["-I", "-S", "-B"]
         assert received_env["ACCEPTANCE_BACKEND_SHA"] == SHA_A
         assert received_env["ACCEPTANCE_FRONTEND_SHA"] == SHA_B
-        if "RESEARCH_ALPHA_OWNER_EXPORT" in received_env:
-            file = Path(received_env["RESEARCH_ALPHA_OWNER_EXPORT"])
-            assert stat.S_IMODE(file.stat().st_mode) == 0o600
-            assert file.read_text() == payload
-            paths.append(file)
         # Even a successful process cannot attest to reads the stage withheld.
         return 0, " ".join(received_env.values())
 
@@ -13063,27 +13082,88 @@ def test_workflow_owner_inputs_are_bound_scoped_and_ephemeral(tmp_path, bad, mon
         container_transport=transport, prepare_owner_inputs=True)
     verdict = stage.build_state_verdict(outcome, state={}, run={})
     assert "private-" not in json.dumps(verdict) and "sensitive-capture-content" not in json.dumps(verdict)
-    assert all(str(p) not in json.dumps(verdict) and not p.exists() for p in paths)
-    assert verdict["acceptance"] == ("passed" if bad == "ok" else
+    success = bad in ("ok", "collect")
+    assert verdict["acceptance"] == ("passed" if success else
                                      "pending" if bad in ("changed", "unreadable") else "failed")
-    assert verdict["probes"][0]["status"] == ("passed" if bad == "ok" else "failed")
-    inputs = stage.PRIVATE_INPUTS.intersection(received[0])
-    assert not {stage.OWNER_TENANT, stage.OWNER_CAPTURE} & inputs
-    assert bool(calls) == (bad in ("ok", "no_url", "ssh_failed", "partial", "other_tenant", "mid_capture"))
+    row = verdict["probes"][0]
+    assert row["status"] == ("passed" if success else "failed")
+    assert all(not stage.PRIVATE_INPUTS.intersection(e) for e in received)
+    recount = success or bad in ("recount_failed", "empty_success", "inconsistent", "denied")
+    assert len(received) == (1 if recount else 2)
+    assert len(calls) == (2 if recount else int(bad in ("ssh_failed", "partial", "other_tenant", "mid_capture")))
     if calls:
-        (command, stdin_text, transport_env), = calls
-        assert not transport_env and stdin_text == "/private-capture.json\n"
+        command, stdin_text, transport_env = calls[0]
+        assert not transport_env and stdin_text == ("private-research\n" if bad == "collect" else "/private-capture.json\n")
         assert "TOKEN" not in command and "private-secret" not in command
         assert "--served-pair " + SHA_A + " " + SHA_B in command
-    if bad == "ok":
-        assert inputs == set(stage.OWNER_INPUTS)
-    elif bad == "no_url":
-        assert not any(k.endswith("_TOKEN") for k in inputs)
+    if recount:
+        command, stdin_text, transport_env = calls[1]
+        assert not transport_env and "private-" not in command
+        assert "service=operator-bff" in command and SHA_A in command
+        private, export = json.loads(stdin_text)
+        assert private == {**{k: env[k] for k in stage.OWNER_INPUTS[1:]},
+                           "ACCEPTANCE_BFF_URL": "http://127.0.0.1:8001",
+                           "ACCEPTANCE_VIEWER_CLIENT_ID": "viewer",
+                           "ACCEPTANCE_VIEWER_CLIENT_SECRET": "private-secret"}
+        assert payload == export
+        if bad == "denied":
+            assert "http_read_failed" in row["detail"]
+        elif not success:
+            assert row["reason"] == "owner_recount_unavailable"
     elif bad in ("no_capture", "ssh_failed", "partial", "other_tenant"):
-        assert inputs == set(stage.OWNER_INPUTS[1:])
-        assert verdict["probes"][0]["reason"].startswith("owner_capture_")
+        assert row["reason"].startswith("owner_capture_")
+    elif bad in ("no_url", "no_token", "shared", "wrong_origin"):
+        assert row["reason"].startswith("owner_")
     else:
-        assert not inputs and verdict["probes"][0]["reason"].startswith("input_")
+        assert row["reason"].startswith("input_")
+
+
+@pytest.mark.parametrize("key", list(stage.OWNER_ORIGINS))
+def test_prepared_owner_grants_require_exact_origins_and_distinct_bearers(key):
+    env = {**stage.OWNER_ORIGINS, "ACCEPTANCE_VIEWER_CLIENT_SECRET": "viewer-secret"}
+    env.update({k.replace("_URL", "_TOKEN"): "read-" + k for k in stage.OWNER_ORIGINS})
+    assert not stage._owner_config_error(env)
+    assert stage._owner_config_error({**env, key: env[key] + "/write"}) == "owner_origin_invalid"
+    token = key.replace("_URL", "_TOKEN")
+    other = "EVOLUTION_RECOUNT_OWNER_TOKEN" if key == stage.OWNER_READ_URL else stage.OWNER_READ_TOKEN
+    for unsafe in ("", "  ", "viewer-secret", "read\nextra", env[other]):
+        assert stage._owner_config_error({**env, token: unsafe})
+
+
+def test_loopback_replay_cannot_select_runner_for_hosted_or_mixed_origins():
+    base = "http://127.0.0.1:8070"
+    pair = {"fe_url": base, "bff_url": base}
+    env = {"EVOLUTION_RECOUNT_OWNER_URL": base + "/evo"}
+    assert stage._local_owner_recount(pair, env)
+    assert not stage._local_owner_recount(pair, dict(env, GITHUB_ACTIONS="true"))
+    assert not stage._local_owner_recount(IDENT, env)
+    assert not stage._local_owner_recount(pair, dict(env, EVOLUTION_RECOUNT_POSTMORTEMS_URL=base + "@other"))
+    assert not stage._local_owner_recount(pair, dict(env, EVOLUTION_RECOUNT_OWNER_URL="http://evolution:8093"))
+
+
+def test_owner_bootstrap_runs_real_served_probe_and_rejects_wrong_image(owner_server, tmp_path):
+    world, url = owner_server
+    root = Path(stage.__file__).resolve().parents[1]
+    bootstrap = stage.OWNER_BOOTSTRAP.replace("/workspace/", str(root) + "/")
+    export = world.export(tmp_path / "fixture.json").read_text()
+    private = {"ACCEPTANCE_BFF_URL": url, "ACCEPTANCE_VIEWER_CLIENT_ID": "viewer",
+               "ACCEPTANCE_VIEWER_CLIENT_SECRET": "private-viewer",
+               "EVOLUTION_RECOUNT_OWNER_URL": url + "/evo", "EVOLUTION_RECOUNT_OWNER_TOKEN": "private-evo",
+               "EVOLUTION_RECOUNT_POSTMORTEMS_URL": url + "/pm", "EVOLUTION_RECOUNT_POSTMORTEMS_TOKEN": "private-pm"}
+
+    def run(sha):
+        return subprocess.run([sys.executable, "-I", "-S", "-B", "-c", bootstrap, sha],
+                              input=json.dumps([private, export]), env={"GIT_SHA": world.backend_sha},
+                              capture_output=True, text=True, timeout=30)
+
+    assert run("c" * 40).returncode == 2 and not world.calls
+    result = run(world.backend_sha)
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "private-" not in result.stdout + result.stderr
+    assert json.loads(result.stdout)["items"]["AC3"]["counts"]["auto_total"] == 7
+    assert [path for method, path in world.calls if method != "GET"] == ["/bff/auth/dev-login"]
+    assert ("GET", "/evo/api/evolution/proposals") in world.calls
+    assert ("GET", "/pm/api/postmortems") in world.calls
 
 
 def test_owner_capture_is_collected_by_the_served_builder_with_a_stdin_only_read_token(monkeypatch):

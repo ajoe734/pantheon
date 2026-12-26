@@ -103,7 +103,8 @@ def finite(value):
 
 
 def validation(entry, meta):
-    summary = entry["evaluation_summary"]
+    summary = entry.get("evaluation_summary")
+    need(isinstance(summary, dict) and isinstance(summary.get("validation"), dict), "validation_report_missing")
     report = summary["validation"]
     need(summary["model_version"] == meta["model_version"]
          and meta["validation_status"] == report["status"] == "validated"
@@ -141,7 +142,8 @@ def validation(entry, meta):
 def check_approval(entry, tenant):
     """The decision Registry stored with the entry, judged as of the moment it approved."""
     decision_id, approver, evidence = (entry.get(k) for k in ("approval_decision_id", "approver", "approval_evidence"))
-    need(text(decision_id) and text(approver) and isinstance(evidence, dict), "paper_approval_missing")
+    need(text(decision_id) and text(approver) and isinstance(evidence, dict)
+         and entry.get("approved_at") is not None, "paper_approval_missing")
     approved_at = timestamp(entry["approved_at"])
     try:
         ApprovalEvidence.model_validate(evidence).require_valid(now=approved_at, expected={
@@ -241,6 +243,9 @@ def check_strategies(rows, tenant, market, state_id):
     records, strategies = {}, set()
     session, version, revision = market["session"], market["model_set_version"], market["revision"]
     for row in rows:
+        # A bare record, as the public states route returns it, carries no owner or evaluation scope.
+        need(isinstance(row, dict) and isinstance(row.get("record"), dict) and row.get("owner_tenant"),
+             "outer_row_missing")
         rec = row["record"]
         need(REGIME.is_valid(rec), "registry_schema_invalid")
         rid, sid = rec["regime_id"], rec["strategy_id"]
