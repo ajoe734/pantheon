@@ -51,9 +51,9 @@ def sample():
         "strategies": {"page_info": page(2), "items": [{"state": "draft"}, {"state": "approved"}],
                        "meta": {"visible_state_counts": {"draft": 1, "approved": 1, "retired": 7}}},
         "personas": {"page_info": {**page(4), "canonical_total": 4, "filtered_total": 4},
-                     "items": [{"id": p, "state": "paper_owner", "personaPurpose": "trading"} for p in ids] +
-                     [{"id": "old", "state": "retired", "personaPurpose": "trading"},
-                      {"id": "helper", "state": "consultable", "personaPurpose": "advisory_assistant"}]},
+                     "items": [{"id": p, "state": "paper_owner", "personaPurpose": "trading", "listScope": "current"} for p in ids] +
+                     [{"id": "old", "state": "retired", "personaPurpose": "trading", "listScope": "test"},
+                      {"id": "helper", "state": "consultable", "personaPurpose": "advisory_assistant", "listScope": "current"}]},
         "incidents": {"page_info": page(1), "items": [{"incident_id": "i1", "status": "investigating"}],
                       "meta": {"surfaces": {"incidents": {"status": "ok"}}}},
         "risk": {"page_info": page(2), "meta": {"surfaces": {"risk_radar": {"status": "ok"}}},
@@ -118,3 +118,161 @@ def serve(pages, *, delays=None, errors=None):
         finally:
             server.shutdown()
             thread.join()
+
+
+def run_http(pages, **kwargs):
+    with serve(pages, **kwargs) as (base, calls):
+        result = probe.run_probe(base, ENV, mint_viewer_token)
+    return result, calls
+
+
+def test_http_success_one_login_and_only_viewer_gets():
+    report, calls = run_http(sample())
+    assert report["status"] == "passed" and not report["warnings"]
+    assert calls[0] == ("POST", "/bff/auth/dev-login")
+    assert sorted(calls[1:]) == sorted(("GET", path) for path in probe.PATHS.values())
+    assert set(report["seconds"]) == {"login", *probe.PATHS}
+    assert all(0 <= s < 15 for s in report["seconds"].values())
+
+
+@pytest.mark.parametrize("path,value,check", [
+    ("cockpit.data.today.items.0.persona_id", "other", "roster"),
+    ("fleet.data.items.0.persona_id", "other", "roster"),
+    ("pulse.data.runtime_rows.1.persona_id", "other", "roster"),
+    ("ranking.data.items.1.persona_id", "other", "roster"),
+    ("ranking.data.items.1.persona_id", "one", "roster"),
+    ("ranking.data.items.1.persona_id", " ", "roster"),
+    ("cockpit.data.today.summary.persona_count", 3, "roster"),
+    ("fleet.data.summary.total_personas", 1, "roster"),
+    ("fleet.data.items.0.archived", True, "roster"),
+    ("fleet.data.items.1.data_scope", "test", "roster"),
+    ("fleet.data.items.0.persona_purpose", "advisory_assistant", "roster"),
+    ("pulse.data.summary.operator_scope.persona_count", 3, "roster"),
+    ("pulse.data.summary.operator_scope.status", "partial", "roster"),
+    ("pulse.data.runtime_rows.0.runtime_id", "runtime-two", "roster"),
+    ("ranking.data.summary.persona_count", False, "roster"),
+    ("ranking.page_info.next_page_token", "stale", "roster"),
+    ("cockpit.data.portfolio_book_summary.total_pnl", 99.999, "pnl"),
+    ("pulse.data.summary.total_pnl", None, "pnl"),
+    ("pulse.data.summary.total_pnl", 100.05001, "pnl"),
+    ("pulse.data.runtime_rows.0.telemetry_summary.metrics.pnl", 0, "pnl"),
+    ("exposure.data.summary.total_pnl", 100.050001, "pnl"),
+    ("exposure.data.summary.total_pnl", True, "pnl"),
+    ("exposure.data.summary.total_pnl", float("nan"), "pnl"),
+    ("exposure.data.summary.total_pnl", float("inf"), "pnl"),
+    ("cockpit.data.portfolio_book_summary.currency", "USD", "pnl_currency"),
+    ("pulse.data.summary.pnl_currency", None, "pnl_currency"),
+    ("pulse.data.runtime_rows.0.pnl_currency", "JPY", "pnl_currency"),
+    ("exposure.data.summary.currency", "USD", "pnl_currency"),
+    ("strategies.meta.visible_state_counts.draft", 0, "strategy_buckets"),
+    ("strategies.meta.visible_state_counts.approved", True, "strategy_buckets"),
+    ("strategies.meta.visible_state_counts.retired", -1, "strategy_buckets"),
+    ("strategies.meta.visible_state_counts", {"draft": 2, "retired": 7}, "strategy_buckets"),
+    ("strategies.meta.visible_state_counts", {}, "strategy_buckets"),
+    ("personas.items.2.state", "paper_owner", "persona_buckets"),
+    ("personas.items.0.listScope", "retired", "persona_buckets"),
+    ("personas.items.0.id", "old", "persona_buckets"),
+    ("personas.page_info.filtered_total", 5, "persona_buckets"),
+    ("fleet.data.summary.by_lifecycle_state", {"wrong": 2}, "persona_buckets"),
+    ("fleet.data.summary.population.active_total", 4, "persona_buckets"),
+    ("fleet.data.summary.population.by_purpose.trading", 4, "persona_buckets"),
+    ("ranking.data.evidence_refs.0.ref_id", 44, "ranking_evidence"),
+    ("ranking.data.evidence_refs.0.ref_id", "", "ranking_evidence"),
+    ("ranking.data.items.0.evidence_refs", [], "ranking_evidence"),
+    ("ranking.data.items.1.evidence_refs", ["not-an-object"], "ranking_evidence"),
+    ("ranking.data.items.1.evidence_refs.0.ref_id", "  ", "ranking_evidence"),
+    ("ranking.data.summary.evidence_ref_count", 0, "ranking_evidence"),
+    ("incidents.items.0.status", "closed", "incidents"),
+    ("incidents.page_info.total", 2, "incidents"),
+    ("incidents.meta.surfaces.incidents.status", "unavailable", "incidents"),
+    ("cockpit.data.runtime_health.groups.0.details.open_incidents", 0, "incidents"),
+    ("cockpit.data.runtime_health.groups", [], "incidents"),
+    ("risk.data.summary.by_risk_state", {"watch": 2}, "risk"),
+    ("risk.data.summary.critical_count", 1, "risk"),
+    ("risk.data.summary.indicator_count", 1, "risk"),
+    ("risk.data.items", [], "risk"),
+    ("risk.meta.surfaces.risk_radar.status", "unavailable", "risk"),
+])
+def test_http_mismatch(path, value, check):
+    pages = sample()
+    target = pages
+    *parents, key = path.split(".")
+    for part in parents:
+        target = target[int(part) if part.isdigit() else part]
+    target[key] = value
+    result, _ = run_http(pages)
+    assert result["status"] == "failed" and check in result["failures"]
+
+
+@pytest.mark.parametrize("endpoint", probe.PATHS)
+def test_missing_fields_cannot_pass(endpoint):
+    pages = sample()
+    pages[endpoint] = {}
+    assert probe.validate(pages)
+
+
+def test_empty_roster_and_missing_currency_cannot_pass():
+    pages = sample()
+    for items in (pages["cockpit"]["data"]["today"], pages["ranking"]["data"], pages["fleet"]["data"]):
+        items["items"] = []
+    pages["pulse"]["data"]["runtime_rows"] = []
+    del pages["exposure"]["data"]["summary"]["currency"]
+    assert {"roster", "pnl_currency"} <= set(probe.validate(pages))
+
+
+def test_zero_incidents_and_empty_public_refs_with_row_evidence_are_valid():
+    pages = sample()
+    pages["incidents"]["items"] = []
+    pages["incidents"]["page_info"]["total"] = 0
+    pages["cockpit"]["data"]["runtime_health"]["groups"][0]["details"]["open_incidents"] = 0
+    pages["ranking"]["data"]["evidence_refs"] = []
+    pages["ranking"]["data"]["summary"]["evidence_ref_count"] = 0
+    assert probe.validate(pages) == []
+
+
+def test_extra_runtime_same_persona_and_negative_boundary():
+    pages = sample()
+    pulse = pages["pulse"]["data"]
+    pulse["runtime_rows"].append({**pulse["runtime_rows"][0], "runtime_id": "third",
+                                  "telemetry_summary": {"metrics": {"pnl": -200.01}}})
+    pulse["summary"]["runtime_count"] = pulse["summary"]["operator_scope"]["runtime_count"] = 3
+    pulse["summary"]["total_pnl"] = -100
+    pages["cockpit"]["data"]["portfolio_book_summary"]["total_pnl"] = -100
+    pages["exposure"]["data"]["summary"]["total_pnl"] = -100.05
+    assert probe.validate(pages) == []
+    pages["exposure"]["data"]["summary"]["total_pnl"] = -100.0501
+    assert probe.validate(pages) == ["pnl"]
+
+
+def test_shared_deadline_includes_login_and_never_waits_for_slowest_reader(monkeypatch):
+    monkeypatch.setattr(probe, "BUDGET", 0.4)
+    for key in ("login", "pulse"):
+        started = time.monotonic()
+        report, _ = run_http(sample(), delays={key: 2})
+        assert report["status"] == "failed" and key + ".timeout" in report["failures"]
+        assert time.monotonic() - started < 1.8
+
+
+def test_real_five_second_warning_is_advisory_and_reads_run_concurrently():
+    started = time.monotonic()
+    report, _ = run_http(sample(), delays={"risk": 5.1, "cockpit": 5.1, "fleet": 5.1})
+    assert time.monotonic() - started < 15
+    assert report["status"] == "passed"
+    assert sorted(report["warnings"]) == ["cockpit", "fleet", "risk"]
+    assert report["seconds"]["risk"] > 5
+
+
+@pytest.mark.parametrize("errors", [
+    {}, {"login": (401, PRIVATE)}, {"login": (200, PRIVATE.encode())},
+    {"risk": (503, PRIVATE)}, {"pulse": (200, PRIVATE.encode())}, {"fleet": (302, PRIVATE)},
+    {"ranking": (200, {"data": {"items": [PRIVATE], "evidence_refs": PRIVATE}})},
+])
+def test_cli_json_only_without_sensitive_data(errors):
+    with serve(sample(), errors=errors) as (url, calls):
+        result = subprocess.run([sys.executable, str(Path(probe.__file__))], capture_output=True, text=True,
+                                env={**ENV, "ACCEPTANCE_BFF_URL": url}, timeout=15)
+    assert result.returncode == int(bool(errors))
+    assert not result.stderr
+    assert json.loads(result.stdout)["status"] == ("failed" if errors else "passed")
+    assert all(value not in result.stdout for value in (PRIVATE, TOKEN, *ENV.values()))
+    assert ("GET", "/other") not in calls

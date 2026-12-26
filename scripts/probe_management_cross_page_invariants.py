@@ -21,7 +21,7 @@ BUDGET = 12.0
 WARN_AFTER = 5.0
 MAX_BYTES = 8 * 1024 * 1024
 TOLERANCE = Decimal("0.05")
-OPEN = ("open", "active", "triggered", "investigating")  # cockpit health group
+OPEN = ("open", "investigating")  # incidents owner open_only used by cockpit health
 PATHS = {
     "cockpit": "/bff/management/cockpit?view=overview",
     "fleet": "/bff/management/persona-fleet?purpose=trading&data_scope=regular&archived=exclude&page_size=200",
@@ -101,7 +101,7 @@ def money(value):
     return number
 
 
-def pnl(pages):
+def pnl_currency(pages):
     capital = pages["cockpit"]["data"]["portfolio_book_summary"]
     pulse = pages["pulse"]["data"]
     summary = pulse["summary"]
@@ -109,9 +109,17 @@ def pnl(pages):
     require(capital["currency"] == summary["pnl_currency"] == "TWD")
     currencies = [exposure[k] for k in ("currency", "pnl_currency") if k in exposure]
     require(currencies and all(c == "TWD" for c in currencies))
-    runtime_total = Decimal(0)
     for row in rows(pulse["runtime_rows"]):
         require(row["pnl_currency"] == "TWD")
+
+
+def pnl(pages):
+    capital = pages["cockpit"]["data"]["portfolio_book_summary"]
+    pulse = pages["pulse"]["data"]
+    summary = pulse["summary"]
+    exposure = pages["exposure"]["data"]["summary"]
+    runtime_total = Decimal(0)
+    for row in rows(pulse["runtime_rows"]):
         runtime_total += money(row["telemetry_summary"]["metrics"]["pnl"])
     values = [money(x["total_pnl"]) for x in (capital, summary, exposure)]
     values.append(runtime_total)
@@ -123,7 +131,7 @@ def strategy_buckets(pages):
     counts = buckets(doc["meta"]["visible_state_counts"])
     # The unfiltered Registry page excludes retired families, the facets include them.
     total = count(doc["page_info"]["total"])
-    require(total == sum(counts.values()) - counts["retired"])
+    require("retired" in counts and total == sum(counts.values()) - counts["retired"])
     observed = Counter(label(row["state"]) for row in rows(doc["items"]))
     require(not observed["retired"] and observed <= counts)
     require(sum(observed.values()) == min(20, total))
@@ -138,7 +146,15 @@ def persona_buckets(pages):
     require(count(info["canonical_total"]) == count(info["filtered_total"]) == len(people))
     # /personas supplies projected states, not a precomputed status histogram.
     states = Counter(label(row["state"]) for row in people)
+    for row in people:
+        scope = label(row["listScope"])
+        require(scope in {"current", "retired", "test", "research"})
+        if scope != "test":  # test provenance takes precedence even after retirement
+            require((scope == "retired") == (row["state"] == "retired"))
     fleet = pages["fleet"]["data"]
+    eligible = {r["id"] for r in people if r["personaPurpose"] == "trading"
+                and r["state"] != "retired" and r["listScope"] != "test"}
+    require(unique_ids(rows(fleet["items"])) <= eligible)
     population = fleet["summary"]["population"]
     require(count(population["authorized_total"]) == len(people))
     require(count(population["archived_total"]) == states["retired"])
@@ -191,7 +207,7 @@ def risk(pages):
         require(count(summary[key + "_count"]) == total)
 
 
-CHECKS = (roster, pnl, strategy_buckets, persona_buckets, ranking_evidence, incidents, risk)
+CHECKS = (roster, pnl_currency, pnl, strategy_buckets, persona_buckets, ranking_evidence, incidents, risk)
 
 
 def validate(pages):
