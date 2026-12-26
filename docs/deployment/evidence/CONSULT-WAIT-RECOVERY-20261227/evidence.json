@@ -1,0 +1,61 @@
+{
+  "task": "CONSULT-WAIT-RECOVERY-20261227",
+  "owner": "Codex",
+  "reviewer": "Claude",
+  "class": "RC2 WP2.3 Consultation dead-letter recovery, protocol 10.7",
+  "scope": "Source and deterministic local verification only. Coordinator owns hosted readback. No hosted data changes, deployment or trading.",
+  "incident": {
+    "source": "Dispatch brief for Root 51974486158, f393f43e81",
+    "meetings": ["mtg-049ccc0bc8fa829b", "mtg-72588de8d36d5132"],
+    "ticket": "rt-action-c8339fe7293fd39058934e943e6de3fe",
+    "shape": "Waiting after two rounds, two accepted positions per round. Connection refused during parked polling. Failed request, dead_letter phase waiting_for_evidence, blocked_count 3, replay_count 0, attempt_count 1920 or 1091.",
+    "cause": "Only actionable requests enter discovery. The previous recovery classifier considered this transport error exhausted and synced the request to failed. Active meeting projection omitted waiting_for_evidence."
+  },
+  "verification": {
+    "before": "Two regressions failed before the fix. Detail still reported waiting_for_evidence and the failed request completed zero times.",
+    "after": [
+      {"command": "python -m pytest -q --disable-warnings --tb=short services/consultation/test_workflow_executor.py services/consultation/test_request_idempotency.py services/consultation/tests/test_persona_meeting_routes.py services/consultation/tests/test_meeting_list_conclusion.py", "passed": 121},
+      {"command": "python -m pytest -q --disable-warnings --tb=short services/control-plane/bff/meetings/test_client_execution_state.py services/control-plane/bff/tests/test_meetings_views.py", "passed": 50},
+      {"command": "python -m pytest -q --disable-warnings --tb=short services/consultation/tests/test_persona_meetings.py services/consultation/tests/test_persona_meeting_action_loop.py -k 'wait or dead_letter or execution_failed or chair_evidence or retry_after_blocked_writeback'", "passed": 25},
+      {"command": "python -m pytest -q --disable-warnings --tb=short services/consultation/test_workflow_executor.py -k 'stranded_chair or parked_failure'", "passed": 2, "note": "Reran both strengthened tests after rebase. Checks lifecycle bytes, two positions per round, 1920 polls and domain store restart."}
+    ],
+    "boundaries": "Real SQLite claims, local HTTP Consultation, adapter and Memory. Model and external owners doubled. Research receipts pass through read_same_meeting_waited_ticket with a local transport double.",
+    "timeout": "Previous exhaustion event and failed sync reproduced. Reopened the lifecycle store and SQLite. Attempt 1921 consumed replay 1. Same meeting, original ticket and rounds, one synthesis, two published memos, no repeat on the next tick.",
+    "timely": "Verified submission before the deadline read after expiry. Lost the sync response after Round 3 was stored. Restart reused all three rounds and the ticket, one third-round call per participant.",
+    "negative": "Late, stale, wrong ticket, foreign tenant and changed digest skipped Round 3. Late chair evidence rejected by the owner function. Offline probes, missing rounds, refused, closed, cancelled, published, stale lease and epoch, non-wait errors and spent budget cannot restore the request.",
+    "visibility": "Stored status preserved. Dead waits project execution_failed in detail, failure filter and include_failed lists. Upcoming hides and counts failures, live waits are open. BFF preserves poll, block and replay counts."
+  },
+  "runtime_budget": {
+    "cadence": "Existing executor tick and retry default 15 s. Wait deadline capped at 86400 s. At most 5760 periodic polls per uninterrupted day per wait, plus explicit wakes. No new scheduler or writer.",
+    "health": "No new owner probes without parked candidates. Up to 3 candidate request and meeting GET pairs per tick, at most 4 direct GETs for the two reported rows. Unhealthy probes spend no replay. Ineligible rows can be checked again within this rotating read bound.",
+    "limits": "Shared cap 3 automatic redrives per tick and 3 per item across reasons. Default 3 blocked failures per cycle, up to 9 further such failures per stranded row. Healthy waits release leases without spending failures. Existing 10-claim default batch.",
+    "scale": "Two stranded rows. Existing manifest planning scale of 3 personas and up to 9 scheduled meetings/week, about 1.3/day. Byte figures are local JSONL measurements or estimates, not hosted measurements.",
+    "local_measurement": "Failed request to timeout close with two positions per round added 18 lifecycle lines (112258 bytes) and 18 outbox lines (124667 bytes), including normal close. Timely return plus lost Round 3 reply added 30 lines each (245434 and 262810 bytes). The request restoration itself wrote 1244 and 2207 bytes. Unchanged wait poll added zero lifecycle bytes.",
+    "retention": "No new files, tables or retention process. Existing append-only retention and SQLite historical row cleanup remain RC3 WP3.1. No whole-store byte bound claimed."
+  },
+  "manifest_sync_required": true,
+  "proposed_manifest_entries": [
+    {
+      "owner": "consultation", "kind": "sqlite", "pattern": "consult_workflow_state.sqlite3",
+      "growth_per_day": "0 extra rows/day. Updates the same tenant/request primary key. Local single-meeting SQLite file 16384 bytes.",
+      "cap": "Two existing rows, at most six automatic redrives total for this incident. No new columns.",
+      "cleanup": "Existing rows retained in place, no new cleanup. RC3 WP3.1.",
+      "bound_proof": {"file": "services/consultation/workflow_state.py", "contains": "AUTO_REDRIVE_MAX_PER_ITEM = 3"}
+    },
+    {
+      "owner": "consultation", "kind": "jsonl", "pattern": "consult_lifecycle_events.jsonl",
+      "growth_per_day": "0 bytes on unchanged polls. At 1.3 recoveries/day comparable to local runs, about 146-319 KB/day including normal close. Two similar timeout recoveries about 225 KB once.",
+      "cap": "One request restoration per failed-to-active transition under a current recovery lease. One resumed wait per meeting. Verified item ids from at most eight Research refs per ticket. Existing normal close and memo writes.",
+      "cleanup": "Append-only. Existing RC3 WP3.1 retention work remains open.",
+      "bound_proof": {"file": "services/consultation/main.py", "contains": "req_obj.status == ConsultRequestStatus.FAILED"}
+    },
+    {
+      "owner": "consultation", "kind": "jsonl", "pattern": "consult_outbox.jsonl",
+      "growth_per_day": "0 bytes on unchanged polls. At 1.3 comparable recoveries/day about 162-342 KB/day including normal close. Two similar timeout recoveries about 249 KB once.",
+      "cap": "One outbox envelope per lifecycle event, same limits as lifecycle journal.",
+      "cleanup": "Append-only. Existing RC3 WP3.1 retention work remains open.",
+      "bound_proof": {"file": "services/consultation/store.py", "contains": "def _append_outbox_event("}
+    }
+  ],
+  "residuals": ["Serialized manifest sync required. Existing whole-writer retention tracked under RC3 WP3.1.", "Hosted readback belongs to the coordinator. No natural event required for deterministic review."]
+}

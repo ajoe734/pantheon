@@ -1427,7 +1427,10 @@ def test_parked_failure_visibility(parked_chair):
     for query in ("status=execution_failed", "status=open&include_failed=true"):
         [item] = wf._api_get(cfg, base + "?" + query)["items"]
         assert item["meeting_id"] == mid and item["effective_status"] == "execution_failed"
+    journal = consultation_main.store.lifecycle_log_path
+    size = journal.stat().st_size
     assert _tick(stack)["waiting"] == 1
+    assert journal.stat().st_size == size
     [active] = wf._api_get(cfg, base + "?status=upcoming")["items"]
     assert active["effective_status"] == "waiting_for_evidence"
 
@@ -1437,17 +1440,26 @@ def test_stranded_chair_timeout_publishes_once(parked_chair):
     cfg = stack["cfg"]
     state = WorkflowStateStore(cfg.state_path)
     key = dict(tenant_id=cfg.tenant_id, request_id=mid)
+    # Poll count is independent of failure count. Reproduce the long-lived
+    # checkpoint with only two accepted positions per round and restart both stores.
+    with state._connect() as db:
+        db.execute("UPDATE consultation_work_items SET attempt_count=1920 WHERE tenant_id=? AND request_id=?",
+                   (cfg.tenant_id, mid))
     # Simulate the previous release's exhaustion event and failed request sync.
     wf._EXHAUSTION_RECORDED.clear()
     wf._record_recovery_exhausted(cfg, state.get(**key))
     path = f"/api/consult/requests/{mid}"
     assert wf._api_get(cfg, path)["status"] == "failed"
     meeting = consultation_main.store.get_meeting(mid)
-    meeting["wait_state"]["deadline_at"] = "2026-01-01T00:00:00Z"
+    meeting["wait_state"].update(started_at="2026-01-01T10:00:00Z", deadline_at="2026-01-01T11:00:00Z")
+    for turn in meeting["rounds"]:
+        turn["positions"] = turn["positions"][:2]
+        assert len(turn["positions"]) == 2
     consultation_main.store.put_meeting(meeting)
+    consultation_main.store = ConsultationStore(str(consultation_main.store.data_dir))
     result = _tick(stack)
     assert result["completed"] == 1, result
-    assert state.get(**key)["replay_count"] == 1
+    assert state.get(**key)["attempt_count"] == 1921 and state.get(**key)["replay_count"] == 1
     assert wf._api_get(cfg, path)["status"] == "published"
     assert len(_api_memos(stack, mid)) == 2
     closed = consultation_main.store.get_meeting(mid)
