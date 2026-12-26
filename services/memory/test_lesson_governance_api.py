@@ -222,14 +222,15 @@ def test_api_decide_and_merge_success(client: TestClient) -> None:
         "scope": "strategy",
         "trade_episode_ids": ["ep1", "ep2", "ep3"],
     })
-    _journal_for(payload)
+    JOURNAL.update({e["trade_episode_id"]: e for e in episodes})
     client.post("/api/memory/trade-lessons", json=payload)
 
+    review = _record_review(client, payload["lesson_candidate_id"], tenant="tenant-alpha", secret=JWT_SECRET)
     decide_payload = {
         "action": "endorse",
         "operator_id": "op-alice",
         "reason": "Approved",
-        "audit_receipt_id": str(uuid.uuid4()),
+        "audit_receipt_id": review["review_id"],
         "episodes": episodes,
         "actor_roles": ["operator"],
     }
@@ -1279,6 +1280,7 @@ def test_api_merge_revalidate_receipt_sensitive(client: TestClient, monkeypatch)
         assert resp.json()["detail"]["error"] == expected_err
 
     # Case C: At merge, mock decision matches approved -> 200
+    _record_review(client, payload["lesson_candidate_id"], tenant="tenant-alpha", secret=JWT_SECRET)
     monkeypatch.setattr(main, "_fetch_governance_approval", lambda d_id: mock_approved_decision)
     resp = client.post(
         f"/api/memory/trade-lessons/{payload['lesson_candidate_id']}/merge",
@@ -1573,8 +1575,8 @@ def _memory_auth(client: TestClient) -> dict:
     return {"Authorization": f"Bearer {token}"}
 
 
-def _risk_auth(roles=("operator", "risk"), actor="p-risk", tenant="tenant-1") -> dict:
-    token = encode_jwt_hs256({"sub": actor, "roles": list(roles), "tenant_id": tenant, "exp": 4102444800}, secret=_reflection_tests.JWT_SECRET)
+def _risk_auth(roles=("operator", "risk"), actor="p-risk", tenant="tenant-1", secret=_reflection_tests.JWT_SECRET) -> dict:
+    token = encode_jwt_hs256({"sub": actor, "roles": list(roles), "tenant_id": tenant, "exp": 4102444800}, secret=secret)
     return {"Authorization": f"Bearer {token}"}
 
 
@@ -2004,7 +2006,7 @@ def rows(client, tmp_path, monkeypatch):
             record = make_governance_decision(decision_id, candidate, over)
             governance.store.put(ApprovalDecision.from_dict({"created_at": record["decided_at"], **record}))
 
-        def endorse(row=_ROWS[0], **over):
+        def endorse(row=_ROWS[0], *, reviewed=True, **over):
             cid, persona, scope, expiry = row
             candidate = make_valid_candidate_payload({
                 "lesson_candidate_id": cid, "persona_id": persona, "tenant_id": _ROW_TENANT, "scope": scope,
@@ -2020,6 +2022,8 @@ def rows(client, tmp_path, monkeypatch):
                 "action": "endorse", "operator_id": "op-alice", "reason": "reviewed",
                 "approval_decision_id": approval_id})
             assert response.status_code == 200 and response.json()["review_state"] == "endorsed", response.text
+            if reviewed:
+                _record_review(client, cid, tenant=_ROW_TENANT, secret=JWT_SECRET)
             return candidate
 
         def govern(persona=_ROW_PERSONA_A):
@@ -2148,3 +2152,120 @@ def test_cycle_identity_reads_approvals_only_with_the_read_role_and_cannot_decid
     decide = post("decide", ("persona-svc", "approval_reader"),
                   json={"action": "reject", "operator_id": "persona-service", "reason": "x"})
     assert decide.status_code == 403 and _state(cid) == "endorsed"
+
+
+@pytest.mark.parametrize("scenario", ["journal_down", "no_review", "valid"])
+def test_four_existing_human_endorsements(rows, monkeypatch, scenario):
+    """Synthetic rows only. No new decisions or risk turns during either cycle."""
+    originals = {}
+    for index in range(4):
+        cid = f"fixture-lesson-{index}"
+        rows.endorse((cid, "fixture-trader", "legacy paper observation", "2099-01-01T00:00:00Z"),
+                     reviewed=scenario == "valid")
+        originals[cid] = main._candidate_store().get(cid)
+
+    if scenario == "journal_down":
+        def down(*_args):
+            raise RuntimeError("journal unavailable")
+        monkeypatch.setattr(main, "_read_journal_episode", down)
+
+    results = rows.govern("fixture-trader")["results"]
+    assert {r["lesson_candidate_id"] for r in results} == set(originals)
+    if scenario != "valid":
+        reason = "http_503:supporting_episodes_unavailable" if scenario == "journal_down" else "risk_review"
+        assert all(r["status"] == "merge_waiting" and reason in r["reason"] for r in results), results
+        for cid, original in originals.items():
+            assert main._candidate_store().get(cid) == original
+            assert _entry(cid) is None
+        return
+    assert all(r["status"] == "merged" for r in results), results
+    assert rows.govern("fixture-trader")["results"] == []
+    assert len(main._persona_store().list(persona_id="fixture-trader")) == 4
+    for cid, original in originals.items():
+        assert _state(cid) == "merged"
+        assert _entry(cid).content["structured_payload"]["receipt"] == original["receipt"]
+
+
+def test_new_candidate_cannot_supply_an_endorsement(client):
+    candidate = make_valid_candidate_payload({
+        "review_state": "endorsed", "receipt": {"action": "endorse", "operator_id": "op-alice",
+        "decided_at": utc_now(), "reason": "asserted", "audit_receipt_id": "asserted"},
+    })
+    for state in ("endorsed", "merged", "proposed"):
+        response = client.post("/api/memory/trade-lessons", json={**candidate, "review_state": state})
+        assert response.status_code == 422
+    assert main._candidate_store().get(candidate["lesson_candidate_id"]) is None
+
+
+def test_merge_rejects_foreign_token_wrong_decision_and_newer_risk_rejection(rows, client, monkeypatch):
+    candidate = rows.endorse()
+    cid = candidate["lesson_candidate_id"]
+    original = main._candidate_store().get(cid)
+    path = f"/api/memory/trade-lessons/{cid}/merge"
+    assert client.post(path).status_code == 404  # tenant-alpha cannot act on tenant-dev
+    assert rows.govern("other-trader")["results"] == []
+
+    with monkeypatch.context() as patch:
+        wrong = make_governance_decision("unrelated-approval", candidate)
+        patch.setattr(main, "_fetch_governance_approval", lambda decision_id: wrong)
+        result, = rows.govern()["results"]
+        assert "governance_approval_mismatch" in result["reason"]
+    _record_review(client, cid, verdict="reject", tenant=_ROW_TENANT, secret=JWT_SECRET)
+    result, = rows.govern()["results"]
+    assert "risk_review_invalid" in result["reason"]
+    assert main._candidate_store().get(cid) == original
+    assert _entry(cid) is None
+
+
+def test_partial_merge_rechecks_risk_before_adoption(rows, client, monkeypatch):
+    cid = rows.endorse()["lesson_candidate_id"]
+    original = main._candidate_store().get(cid)
+
+    def interrupted(*args):
+        raise OSError("interrupted candidate update")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(lesson_governance.TradeLessonCandidateStore, "update", interrupted)
+        assert rows.govern()["results"][0]["status"] == "merge_waiting"
+    first = _entry(cid)
+    assert first is not None
+    _record_review(client, cid, verdict="reject", tenant=_ROW_TENANT, secret=JWT_SECRET)
+    assert "risk_review_invalid" in rows.govern()["results"][0]["reason"]
+    assert main._candidate_store().get(cid) == original
+    assert _entry(cid) == first
+
+
+def test_plain_paper_merge_rechecks_owner_episodes_and_receipt_then_replays(client, monkeypatch):
+    candidate = make_valid_candidate_payload({"trade_episode_ids": ["a", "b", "c"]})
+    cid = candidate["lesson_candidate_id"]
+    path = f"/api/memory/trade-lessons/{cid}"
+    assert client.post("/api/memory/trade-lessons", json=candidate).status_code == 201
+    review = _record_review(client, cid, tenant="tenant-alpha", secret=JWT_SECRET)
+    episodes = [{"trade_episode_id": eid, "tenant_id": "tenant-alpha", "persona_id": candidate["persona_id"],
+                 "regime": "bull" if eid == "a" else "bear"} for eid in candidate["trade_episode_ids"]]
+    response = client.post(path + "/decide", json={
+        "action": "endorse", "operator_id": "op-alice", "reason": "approved", "episodes": episodes,
+        "audit_receipt_id": review["review_id"],
+    })
+    assert response.status_code == 200
+    original = response.json()
+    JOURNAL.update({e["trade_episode_id"]: e for e in episodes})
+    for bad in (None, {"trade_episode_id": "other"}, {"persona_id": "other"}, {"tenant_id": "other"},
+                {"regime": "bear"}):
+        JOURNAL["a"] = {**episodes[0], **bad} if bad else None
+        refused = client.post(path + "/merge", json={"episodes": episodes, "risk_review": review})
+        assert refused.status_code == 422
+        assert main._candidate_store().get(cid) == original and _entry(cid) is None
+    JOURNAL["a"] = episodes[0]
+    first = client.post(path + "/merge")
+    assert first.status_code == 200 and first.json()["review_state"] == "merged"
+    assert first.json()["receipt"] == original["receipt"]
+    written = _entry(cid)
+
+    def unexpected_write(*args):
+        pytest.fail("a replay must not write either store")
+
+    monkeypatch.setattr(main.PersonaMemoryStore, "create", unexpected_write)
+    monkeypatch.setattr(main.TradeLessonCandidateStore, "update", unexpected_write)
+    assert client.post(path + "/merge").json() == first.json()
+    assert _entry(cid) == written

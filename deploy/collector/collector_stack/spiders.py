@@ -1324,6 +1324,8 @@ class TwseDailyPriceHistorySpider:
             raise CollectorConfigError(
                 f"TWSE price history backfill must use per-date all-stock MI_INDEX pages, refused per-stock URL: {url!r}"
             )
+        if parsed.path != urlparse(TWSE_MI_INDEX_WEBSITE_URL_TEMPLATE).path:
+            raise CollectorConfigError(f"TWSE daily price history requires MI_INDEX, got: {url!r}")
         types = query.get("type") or []
         if types and types[0] not in {"ALLBUT0999", "ALL"}:
             raise CollectorConfigError(
@@ -1576,8 +1578,8 @@ class TwseDailyPriceHistorySpider:
     ) -> list[CollectedItem]:
         """One item per (date, symbol, category) from the four official reports.
 
-        Not called by ``collect()``: the fetch policy does not yet allow these paths, so a request is
-        refused until the policy is changed. A symbol absent from an odd-lot or fixed-price report
+        Only the manual components run requests these reports. Daily ``collect()`` uses MI_INDEX.
+        A symbol absent from an odd-lot or fixed-price report
         gets no item for that category (never assumed zero); absent from the complete block report
         means zero. Any bad report raises and nothing is returned.
         """

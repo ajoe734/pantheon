@@ -11,7 +11,7 @@ DEV_WORKFLOWS = (
     ROOT / ".github/workflows/nonprod-deploy.yml",
     ROOT / ".github/workflows/stage-0-ci.yml",
     ROOT / ".github/workflows/tj-e2e-012-hosted-acceptance.yml",
-    ROOT / ".github/workflows/agora-hosted-acceptance.yml",
+    ROOT / ".github/workflows/agora-viz-v23-hosted-proof.yml",
 )
 
 
@@ -35,21 +35,27 @@ def test_hosted_dispatch_origins_default_to_current_repository_variables():
                 assert inputs[key].get("required") is False
                 assert not inputs[key].get("default")
         text = path.read_text()
-        assert "inputs.bff_base_url || " in text and "vars.DEV_BFF_URL" in text
+        if "bff_base_url" in inputs:
+            assert "inputs.bff_base_url || " in text and "vars.DEV_BFF_URL" in text
+        else:
+            assert "BFF_BASE_URL: ${{ vars.DEV_BFF_URL }}" in text
+            assert "FE_BASE_URL: ${{ vars.DEV_FE_URL }}" in text
         assert "DEV_DEPLOY_SSH_HOST: ${{ vars.DEV_DEPLOY_SSH_HOST }}" in text
     stage0 = DEV_WORKFLOWS[1].read_text()
     assert stage0.count("inputs.bff_base_url || (inputs.environment == 'dev' && vars.DEV_BFF_URL) || ''") == 3
 
 
 def test_agora_origin_preflight_has_configured_values_and_rejects_empty_pair():
+    assert not (ROOT / ".github/workflows/agora-hosted-acceptance.yml").exists()
     workflow = yaml.safe_load(DEV_WORKFLOWS[3].read_text())
-    job = workflow["jobs"]["hosted-service-proof"]
+    job = workflow["jobs"]["hosted-proof"]
     assert job["env"]["CANONICAL_DEV_BFF_URL"] == "${{ vars.DEV_BFF_URL }}"
     assert job["env"]["CANONICAL_DEV_FE_URL"] == "${{ vars.DEV_FE_URL }}"
     preflight = next(step for step in job["steps"] if step["name"] == "Require the dispatched revision and safe dev origins")
     assert '[[ -n "${CANONICAL_DEV_BFF_URL}" && -n "${CANONICAL_DEV_FE_URL}" ]]' in preflight["run"]
     environment = {
-        "GITHUB_REF": "refs/heads/dev", "EXPECTED_BFF_SHA": "a" * 40, "EXPECTED_FE_SHA": "b" * 40,
+        "GITHUB_REF": "refs/heads/dev", "GITHUB_SHA": "c" * 40,
+        "EXPECTED_BFF_SHA": "a" * 40, "EXPECTED_FE_SHA": "b" * 40,
         "BFF_BASE_URL": "https://bff.example.test", "FE_BASE_URL": "https://fe.example.test",
         "CANONICAL_DEV_BFF_URL": "https://bff.example.test", "CANONICAL_DEV_FE_URL": "https://fe.example.test",
         "AGORA_HOSTED_OPERATOR_CLIENT_SECRET": "fixture", "AGORA_HOSTED_PEER_CLIENT_SECRET": "fixture",
@@ -57,7 +63,15 @@ def test_agora_origin_preflight_has_configured_values_and_rejects_empty_pair():
     }
     # Execute only this existing local validation step; git is a harmless
     # function and no SSH, HTTP, lease or product operation is invoked.
-    command = 'git() { printf "%s\\n" "$EXPECTED_BFF_SHA"; }\n' + preflight["run"]
+    git_stub = (
+        'git() {\n'
+        '  if [[ "$1" == "merge-base" ]]; then return 0; fi\n'
+        '  if [[ "$1" == "-C" && "$2" == ".be-repo" ]]; then printf "%s\\n" "$EXPECTED_BFF_SHA"; return 0; fi\n'
+        '  if [[ "$1" == "-C" && "$2" == ".fe-repo" ]]; then printf "%s\\n" "$EXPECTED_FE_SHA"; return 0; fi\n'
+        '  printf "%s\\n" "$GITHUB_SHA"\n'
+        '}\n'
+    )
+    command = git_stub + preflight["run"]
     for overrides, expected in (({}, 0), ({"CANONICAL_DEV_BFF_URL": "", "BFF_BASE_URL": ""}, 1),
                                 ({"CANONICAL_DEV_FE_URL": "", "FE_BASE_URL": ""}, 1),
                                 ({"BFF_BASE_URL": "https://other.example.test"}, 1)):
