@@ -2241,7 +2241,6 @@ def test_drain_fails_closed_on_unverified_or_reused_active_worker_pid(tmp_path: 
 
 def _seed_bound_drain_worker(tmp_path):
     import common
-    import runtime_state
     rs = promotion.runtime_state
     config = {"paths": {"state_file": str(tmp_path / "state.json")}}
     state = rs.default_state()
@@ -2975,9 +2974,10 @@ def _promote_over_adoptable_dispatch(report_path: str, mode: str) -> None:
         threading.Thread(target=worker.wait, daemon=True).start()
         fixture.processes.append(worker)
         deadline = time.monotonic() + 10
-        while not marker_path.exists():
-            assert time.monotonic() < deadline, "runner never published its marker"
+        while not marker_path.exists() and time.monotonic() < deadline:
             time.sleep(0.05)
+        if not marker_path.exists():
+            pytest.fail("runner never published its marker")
 
         live_config = fixture.runtime_root / "live.json"
         live_config.write_text(json.dumps(config))
