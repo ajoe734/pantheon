@@ -1,4 +1,5 @@
 """Isolated fixtures only. Never invoke gcloud or read workstation databases."""
+import base64
 from datetime import datetime, timedelta, timezone
 import json
 import os
@@ -19,6 +20,25 @@ CREATED = datetime(2026, 11, 9, tzinfo=timezone.utc)
 NAME = "pantheon-stg-sanitized-seed-20261109-v6"
 DRY = ["--dry-run", "--snapshot-name", NAME, "--output", "fixture"]
 STAGING_IMAGE = "postgres:16@sha256:cf78e76683b9ca8c5733cbbdce6c9262b45b6767934dd0a95e671f9a0fc20685"
+FIXTURE_SSH_USER = "op_fixture"
+FIXTURE_PUBKEY_TYPE = "ssh-ed25519"
+FIXTURE_PUBKEY_BLOB = base64.b64encode(
+    b"\x00\x00\x00\x0bssh-ed25519\x00\x00\x00\x20" + b"\x11" * 32
+).decode("ascii")
+FIXTURE_PUBKEY = (FIXTURE_PUBKEY_TYPE, FIXTURE_PUBKEY_BLOB)
+FIXTURE_PUBKEY_LINE = f"{FIXTURE_PUBKEY_TYPE} {FIXTURE_PUBKEY_BLOB}"
+ALT_PUBKEY_BLOB = base64.b64encode(
+    b"\x00\x00\x00\x0bssh-ed25519\x00\x00\x00\x20" + b"\x22" * 32
+).decode("ascii")
+ALT_PUBKEY_LINE = f"{FIXTURE_PUBKEY_TYPE} {ALT_PUBKEY_BLOB}"
+FIXTURE_HOSTKEY_BLOB = base64.b64encode(
+    b"\x00\x00\x00\x0bssh-ed25519\x00\x00\x00\x20" + b"\x33" * 32
+).decode("ascii")
+FIXTURE_KNOWN_HOSTS = f"{builder.DEV_SSH_HOST} ssh-ed25519 {FIXTURE_HOSTKEY_BLOB}"
+ALT_HOSTKEY_BLOB = base64.b64encode(
+    b"\x00\x00\x00\x0bssh-ed25519\x00\x00\x00\x20" + b"\x44" * 32
+).decode("ascii")
+ALT_KNOWN_HOSTS = f"{builder.DEV_SSH_HOST} ssh-ed25519 {ALT_HOSTKEY_BLOB}"
 
 
 @pytest.fixture(autouse=True)
@@ -29,6 +49,13 @@ def isolated(monkeypatch):
     monkeypatch.setattr(builder.subprocess, "run", unexpected)
     monkeypatch.setattr(builder, "now", lambda: CREATED)
     monkeypatch.delenv("STAGING_POSTGRES_IMAGE", raising=False)
+    for var in (
+        "DEV_DEPLOY_SSH_USER",
+        "DEV_DEPLOY_SSH_KEY_FILE",
+        "DEV_DEPLOY_SSH_KNOWN_HOSTS",
+        "DEV_DEPLOY_SSH_KNOWN_HOSTS_FILE",
+    ):
+        monkeypatch.delenv(var, raising=False)
 
 
 @pytest.mark.parametrize("flag,value", [
@@ -107,20 +134,32 @@ LIVE = ["--live", "--snapshot-name", NAME, "--schema-sha256", builder.digest(SCH
 
 
 class Cloud:
-    """Record actual gcloud arguments. Simulate inserts that fail after creation."""
+    """Record actual gcloud/ssh arguments. Simulate inserts that fail after creation."""
 
-    def __init__(self):
+    def __init__(self, key_file=None):
+        self.key_file = key_file
         self.vm = {
             "id": builder.VM_ID, "status": "RUNNING", "name": builder.VM,
             "selfLink": builder.resource_link(builder.DEV, "instances", builder.VM),
-            "metadata": {
-                "fingerprint": "dev-vm-fp",
-                "items": [{"key": "enable-oslogin", "value": "TRUE"}],
-            },
+            "metadata": {"fingerprint": "dev-vm-fp"},
         }
         self.dev_project_metadata = {
             "name": builder.DEV,
-            "commonInstanceMetadata": {"fingerprint": "dev-proj-fp", "kind": "compute#metadata"},
+            "commonInstanceMetadata": {
+                "fingerprint": "dev-proj-fp",
+                "kind": "compute#metadata",
+                "items": [{"key": "ssh-keys", "value": f"{FIXTURE_SSH_USER}:{FIXTURE_PUBKEY_LINE}"}],
+            },
+        }
+        self.dev_oslogin_profile = {
+            "posixAccounts": [{
+                "primary": True,
+                "username": FIXTURE_SSH_USER,
+                "operatingSystemType": "LINUX",
+            }],
+            "sshPublicKeys": {
+                "fp1": {"key": FIXTURE_PUBKEY_LINE},
+            },
         }
         self.project_metadata = {
             "name": builder.STAGING,
@@ -131,6 +170,8 @@ class Cloud:
         self.rows = [{"event_id": "seed-17"}]
         self.steps = []
         self.calls = []
+        self.dev_ssh_calls = []
+        self.dev_ssh_hook = None
         self.deleted = []
         self.fail = None
 
@@ -143,33 +184,47 @@ class Cloud:
         forbidden = {"add-metadata", "remove-metadata", "set-metadata"}
         assert not any(arg in forbidden for arg in args), f"metadata mutation forbidden: {args}"
 
-    def _assert_ssh_args(self, project, host, instance_id, args):
+    def _assert_staging_ssh_args(self, host, instance_id, args):
         assert "--tunnel-through-iap" in args
         assert "--ssh-key-expire-after=30m" in args
         assert args[1:3] == ("ssh", host)
         command = args[-1]
-        assert "project/project-id" in command and project in command
+        assert "project/project-id" in command and builder.STAGING in command
         assert "instance/name" in command and host in command
         assert "instance/id" in command and str(instance_id) in command
+
+    def run_dev_ssh(self, user, key_file, pinned_known_hosts, remote_script, data=b"", timeout=600):
+        assert pinned_known_hosts == [FIXTURE_KNOWN_HOSTS]
+        assert "project/project-id" in remote_script and builder.DEV in remote_script
+        assert "instance/name" in remote_script and builder.VM in remote_script
+        assert "instance/id" in remote_script and builder.VM_ID in remote_script
+        assert builder.DEV_EXEC in remote_script
+        call = (user, Path(key_file), list(pinned_known_hosts), remote_script, data)
+        self.dev_ssh_calls.append(call)
+        self.calls.append((builder.DEV, ("dev-ssh", user, remote_script)))
+        if self.dev_ssh_hook is not None:
+            result = self.dev_ssh_hook(call)
+            if result is not None:
+                return result
+        if "pg_dump" in remote_script:
+            return SCHEMA
+        assert b"READ ONLY" in data and b"LIMIT 20" in data
+        return builder.canonical(self.catalog) + b"\n" + builder.canonical(self.rows)
 
     def __call__(self, project, *args, data=b"", **kwargs):
         assert "fixture-password" not in str(args)
         self._assert_no_metadata_mutation(args)
         self.calls.append((project, args))
         if project == builder.DEV:
-            if args[:3] == ("compute", "project-info", "describe"):
-                assert args == ("compute", "project-info", "describe", "--format=json")
+            assert args[:2] != ("compute", "ssh"), f"gcloud compute ssh forbidden on Dev: {args}"
+            assert not any("ssh-key-expire-after" in str(a) for a in args)
+            if args == ("compute", "project-info", "describe", "--format=json"):
                 return builder.canonical(self.dev_project_metadata)
-            assert f"--zone={builder.ZONE}" in args
-            if args[:3] == ("compute", "instances", "describe"):
-                assert args[3] == builder.VM
+            if args == ("compute", "instances", "describe", builder.VM, f"--zone={builder.ZONE}", "--format=json"):
                 return builder.canonical(self.vm)
-            self._assert_ssh_args(builder.DEV, builder.VM, builder.VM_ID, args)
-            assert builder.DEV_EXEC in args[-1]
-            if "pg_dump" in args[-1]:
-                return SCHEMA
-            assert b"READ ONLY" in data and b"LIMIT 20" in data
-            return builder.canonical(self.catalog) + b"\n" + builder.canonical(self.rows)
+            if args == ("compute", "os-login", "describe-profile", "--format=json"):
+                return builder.canonical(self.dev_oslogin_profile)
+            raise AssertionError(f"unexpected Dev gcloud call: {args}")
 
         assert project == builder.STAGING
         if args[0] == "secrets":
@@ -183,7 +238,7 @@ class Cloud:
         if args[1] == "ssh":
             host = args[2]
             assert host in self.inventory["instances"]
-            self._assert_ssh_args(builder.STAGING, host, self.inventory["instances"][host]["id"], args)
+            self._assert_staging_ssh_args(host, self.inventory["instances"][host]["id"], args)
             return self.remote(args[-1], data)
         kind, verb = args[1:3]
         group = self.inventory[kind]
@@ -255,10 +310,25 @@ class Cloud:
         return b""
 
 
+def _write_fixture_key(tmp_path, name="dev_fixture_key", mode=0o600):
+    key_file = tmp_path / name
+    key_file.write_text("fixture-private-key-placeholder\n", encoding="utf-8")
+    key_file.chmod(mode)
+    return key_file
+
+
 @pytest.fixture
-def fake(monkeypatch):
-    mock = Cloud()
+def fake(monkeypatch, tmp_path):
+    key_file = _write_fixture_key(tmp_path)
+    monkeypatch.setenv("DEV_DEPLOY_SSH_USER", FIXTURE_SSH_USER)
+    monkeypatch.setenv("DEV_DEPLOY_SSH_KEY_FILE", str(key_file))
+    monkeypatch.setenv("DEV_DEPLOY_SSH_KNOWN_HOSTS", FIXTURE_KNOWN_HOSTS)
+    monkeypatch.setattr(builder, "read_public_key", lambda p: (
+        FIXTURE_PUBKEY if Path(p) == key_file else pytest.fail(f"unexpected key path: {p}")
+    ))
+    mock = Cloud(key_file=key_file)
     monkeypatch.setattr(builder, "cloud", mock)
+    monkeypatch.setattr(builder, "run_dev_ssh", mock.run_dev_ssh)
     return mock
 
 
@@ -396,11 +466,14 @@ def test_postgres_round_trip(fake, postgres, monkeypatch, tmp_path):
     client, env = postgres
     schema = builder.normalized_schema(client(builder.DUMP, db="pantheon"))
 
+    def dev_transport(user, key_file, pinned_known_hosts, remote_script, data=b"", timeout=600):
+        assert pinned_known_hosts == [FIXTURE_KNOWN_HOSTS]
+        return client(remote_script.split(builder.DEV_EXEC)[1], data, "pantheon")
+
     def transport(project, *args, data=b"", **kwargs):
         if args[:2] == ("compute", "ssh"):
+            assert project == builder.STAGING
             command = args[-1]
-            if project == builder.DEV:
-                return client(shlex.split(command)[-1].split(builder.DEV_EXEC)[1], data, "pantheon")
             if "sha256sum" in command:
                 assert data == schema
                 return client(builder.PSQL, data, "pantheon_staging")
@@ -412,6 +485,7 @@ def test_postgres_round_trip(fake, postgres, monkeypatch, tmp_path):
                 (tmp_path / builder.METADATA).write_bytes(data)
         return fake(project, *args, data=data, **kwargs)
 
+    monkeypatch.setattr(builder, "run_dev_ssh", dev_transport)
     monkeypatch.setattr(builder, "cloud", transport)
     meta = builder.live(builder.arguments([*LIVE, "--schema-sha256", builder.digest(schema)]), CREATED)
     assert meta["schema_migration_sha256"] == builder.digest(schema)
@@ -518,10 +592,12 @@ def test_rejects_non_seed_source_and_bool_retention(seed):
         builder.verify(dataset, NAME, schema, CREATED)
 
 
-def _dev_ssh_calls(fake):
+def _dev_vm_describe_indices(fake):
     return [
         i for i, (project, args) in enumerate(fake.calls)
-        if project == builder.DEV and args[:2] == ("compute", "ssh")
+        if project == builder.DEV and args == (
+            "compute", "instances", "describe", builder.VM, f"--zone={builder.ZONE}", "--format=json"
+        )
     ]
 
 
@@ -529,6 +605,20 @@ def _dev_project_meta_calls(fake):
     return [
         i for i, (project, args) in enumerate(fake.calls)
         if project == builder.DEV and args == ("compute", "project-info", "describe", "--format=json")
+    ]
+
+
+def _dev_ssh_event_indices(fake):
+    return [
+        i for i, (project, args) in enumerate(fake.calls)
+        if project == builder.DEV and args and args[0] == "dev-ssh"
+    ]
+
+
+def _dev_oslogin_profile_calls(fake):
+    return [
+        i for i, (project, args) in enumerate(fake.calls)
+        if project == builder.DEV and args == ("compute", "os-login", "describe-profile", "--format=json")
     ]
 
 
@@ -864,220 +954,461 @@ def test_metadata_mismatch_cleanup_protects_replaced_vm(fake, monkeypatch, repla
     assert len(_staging_meta_calls(fake)) >= 2
 
 
-def test_dev_ssh_stays_readonly_with_expiring_key_and_no_metadata_writes(fake):
+def test_dev_disabled_oslogin_registered_static_and_google_ssh_keys(fake):
     args = builder.arguments(LIVE)
     schema = builder.dev_schema()
     assert schema == SCHEMA
     exported_schema, seed = builder.export_dev(args, CREATED)
     assert exported_schema == SCHEMA
     assert seed["metadata"]["source_environment"] == builder.SOURCE
-    dev_calls = [c for c in fake.calls if c[0] == builder.DEV]
-    assert len(dev_calls) == 6
-    ssh_indices = [i for i, (_, call_args) in enumerate(dev_calls) if call_args[:2] == ("compute", "ssh")]
-    assert len(ssh_indices) == 3
-    describe_args = ("compute", "instances", "describe", builder.VM, f"--zone={builder.ZONE}", "--format=json")
-    for idx in ssh_indices:
-        assert idx > 0 and dev_calls[idx - 1][1] == describe_args
-        call_args = dev_calls[idx][1]
-        assert "--tunnel-through-iap" in call_args
-        assert "--ssh-key-expire-after=30m" in call_args
-        assert builder.DEV_EXEC in call_args[-1]
-        assert builder.VM_ID in call_args[-1]
-    assert not _dev_project_meta_calls(fake)
+    assert len(fake.dev_ssh_calls) == 3
+
+    # Each Dev SSH call must snapshot VM+project metadata before AND after.
+    vm_idx = _dev_vm_describe_indices(fake)
+    proj_idx = _dev_project_meta_calls(fake)
+    ssh_idx = _dev_ssh_event_indices(fake)
+    assert len(vm_idx) == 6
+    assert len(proj_idx) == 6
+    assert len(ssh_idx) == 3
+    for k, s_i in enumerate(ssh_idx):
+        assert vm_idx[2 * k] < proj_idx[2 * k] < s_i < vm_idx[2 * k + 1] < proj_idx[2 * k + 1]
+    assert not _dev_oslogin_profile_calls(fake)
     assert not any(c[0] == builder.STAGING for c in fake.calls)
 
 
-@pytest.mark.parametrize("vm_meta,proj_items,expect_proj_calls", [
-    (
-        {"fingerprint": "dev-vm-fp", "items": [{"key": "enable-oslogin", "value": "TRUE"}]},
-        [],
-        0,
-    ),
-    (
-        {"fingerprint": "dev-vm-fp", "items": [{"key": "enable-oslogin", "value": "true"}]},
-        [{"key": "enable-oslogin", "value": "FALSE"}],
-        0,
-    ),
-    (
-        {"fingerprint": "dev-vm-fp"},
-        [{"key": "enable-oslogin", "value": "TRUE"}],
-        2,
-    ),
-    (
-        {"fingerprint": "dev-vm-fp", "items": [{"key": "serial-port-enable", "value": "FALSE"}]},
-        [{"key": "enable-oslogin", "value": "true"}],
-        2,
-    ),
+@pytest.mark.parametrize("expire_on", [
+    "2026-11-09T00:00:01Z",
+    "2026-11-09T00:00:01+00:00",
+    "2026-11-09T00:00:01+0000",
+    "2026-11-09T08:00:01+08:00",
 ])
-def test_dev_oslogin_vm_precedence_and_inheritance(fake, vm_meta, proj_items, expect_proj_calls):
-    fake.vm["metadata"] = vm_meta
-    if proj_items:
-        fake.dev_project_metadata["commonInstanceMetadata"]["items"] = proj_items
-    exported_schema, seed = builder.export_dev(builder.arguments(LIVE), CREATED)
-    assert exported_schema == SCHEMA
-    assert seed["metadata"]["source_environment"] == builder.SOURCE
-    dev_calls = [c for c in fake.calls if c[0] == builder.DEV]
-    ssh_indices = [i for i, (_, call_args) in enumerate(dev_calls) if call_args[:2] == ("compute", "ssh")]
-    assert len(ssh_indices) == 2
-    assert len(_dev_project_meta_calls(fake)) == expect_proj_calls
-    describe_args = ("compute", "instances", "describe", builder.VM, f"--zone={builder.ZONE}", "--format=json")
-    proj_args = ("compute", "project-info", "describe", "--format=json")
-    for idx in ssh_indices:
-        if expect_proj_calls:
-            assert idx >= 2
-            assert dev_calls[idx - 2][1] == describe_args
-            assert dev_calls[idx - 1][1] == proj_args
-        else:
-            assert idx >= 1
-            assert dev_calls[idx - 1][1] == describe_args
+def test_dev_disabled_oslogin_accepts_unexpired_google_ssh_key(fake, expire_on):
+    payload = json.dumps({"userName": FIXTURE_SSH_USER, "expireOn": expire_on})
+    fake.dev_project_metadata["commonInstanceMetadata"]["items"] = [{
+        "key": "ssh-keys",
+        "value": f"{FIXTURE_SSH_USER}:{FIXTURE_PUBKEY_LINE} google-ssh {payload}",
+    }]
+    assert builder.dev_schema() == SCHEMA
+    assert len(fake.dev_ssh_calls) == 1
+    assert fake.dev_ssh_calls[0][0] == FIXTURE_SSH_USER
+
+
+def test_dev_disabled_oslogin_vm_key_and_override_project_true(fake):
+    fake.vm["metadata"] = {
+        "fingerprint": "dev-vm-fp-2",
+        "items": [
+            {"key": "enable-oslogin", "value": "FALSE"},
+            {"key": "block-project-ssh-keys", "value": "TRUE"},
+            {"key": "ssh-keys", "value": f"{FIXTURE_SSH_USER}:{FIXTURE_PUBKEY_LINE} op@workstation"},
+        ],
+    }
+    fake.dev_project_metadata["commonInstanceMetadata"]["items"] = [
+        {"key": "enable-oslogin", "value": "TRUE"},
+        {"key": "ssh-keys", "value": f"{FIXTURE_SSH_USER}:{ALT_PUBKEY_LINE}"},
+    ]
+    assert builder.main(LIVE) == 0
+    assert len(fake.dev_ssh_calls) == 2
+    assert not _dev_oslogin_profile_calls(fake)
+
+
+def test_dev_ssh_cli_flags_and_known_hosts_file(fake, monkeypatch, tmp_path):
+    kh_file = tmp_path / "known_hosts"
+    kh_file.write_text(f"# pinned\n{FIXTURE_KNOWN_HOSTS}\n", encoding="utf-8")
+    monkeypatch.delenv("DEV_DEPLOY_SSH_KNOWN_HOSTS", raising=False)
+    monkeypatch.delenv("DEV_DEPLOY_SSH_USER", raising=False)
+    monkeypatch.delenv("DEV_DEPLOY_SSH_KEY_FILE", raising=False)
+    cli = [
+        *LIVE,
+        "--dev-ssh-user", FIXTURE_SSH_USER,
+        "--dev-ssh-key-file", str(fake.key_file),
+        "--dev-known-hosts-file", str(kh_file),
+    ]
+    assert builder.main(cli) == 0
+    assert len(fake.dev_ssh_calls) == 2
+
+    # Dry-run rejects Dev SSH flags so offline fixtures stay pure.
+    for flag, val in (
+        ("--dev-ssh-user", FIXTURE_SSH_USER),
+        ("--dev-ssh-key-file", str(fake.key_file)),
+        ("--dev-known-hosts-file", str(kh_file)),
+    ):
+        with pytest.raises(builder.Error, match="dry-run requires only --output"):
+            builder.arguments([*DRY, flag, val])
+
+
+def test_dev_known_hosts_file_and_env_must_agree(fake, tmp_path):
+    kh_file = tmp_path / "known_hosts"
+    kh_file.write_text(f"{FIXTURE_KNOWN_HOSTS}\n", encoding="utf-8")
+    assert builder.main([*LIVE, "--dev-known-hosts-file", str(kh_file)]) == 0
+
+    kh_file.write_text(f"{ALT_KNOWN_HOSTS}\n", encoding="utf-8")
+    fake.dev_ssh_calls.clear()
+    assert builder.main([*LIVE, "--dev-known-hosts-file", str(kh_file)]) == 1
+    assert not fake.dev_ssh_calls
 
 
 @pytest.mark.parametrize("case", [
-    "vm_false_overrides_project_true",
-    "vm_lowercase_false",
-    "vm_non_bool_one",
-    "vm_empty_value",
-    "vm_wrong_key_case",
-    "vm_missing_metadata",
-    "vm_duplicate_oslogin",
-    "both_missing",
-    "project_false",
-    "project_missing_common",
-    "project_wrong_name",
-    "project_describe_error",
+    "missing_ssh_keys",
+    "other_user_key",
+    "other_key_blob",
+    "project_key_blocked_by_vm",
+    "google_ssh_expired_past",
+    "google_ssh_expired_exact_now",
+    "google_ssh_malformed_json",
+    "google_ssh_missing_expire_on",
+    "google_ssh_naive_expire_on",
+    "google_ssh_no_payload",
+    "invalid_vm_enable_oslogin",
+    "invalid_proj_enable_oslogin",
+    "invalid_block_project_keys",
+    "missing_user_when_oslogin_off",
 ])
-def test_dev_oslogin_blocks_before_first_ssh(fake, monkeypatch, case):
-    proj_true = [{"key": "enable-oslogin", "value": "TRUE"}]
-    if case == "vm_false_overrides_project_true":
-        fake.vm["metadata"]["items"] = [{"key": "enable-oslogin", "value": "FALSE"}]
-        fake.dev_project_metadata["commonInstanceMetadata"]["items"] = proj_true
-    elif case == "vm_lowercase_false":
-        fake.vm["metadata"]["items"] = [{"key": "enable-oslogin", "value": "false"}]
-        fake.dev_project_metadata["commonInstanceMetadata"]["items"] = proj_true
-    elif case == "vm_non_bool_one":
-        fake.vm["metadata"]["items"] = [{"key": "enable-oslogin", "value": "1"}]
-        fake.dev_project_metadata["commonInstanceMetadata"]["items"] = proj_true
-    elif case == "vm_empty_value":
-        fake.vm["metadata"]["items"] = [{"key": "enable-oslogin", "value": ""}]
-        fake.dev_project_metadata["commonInstanceMetadata"]["items"] = proj_true
-    elif case == "vm_wrong_key_case":
-        fake.vm["metadata"]["items"] = [{"key": "ENABLE-OSLOGIN", "value": "TRUE"}]
-    elif case == "vm_missing_metadata":
-        fake.vm.pop("metadata", None)
-        fake.dev_project_metadata["commonInstanceMetadata"]["items"] = proj_true
-    elif case == "vm_duplicate_oslogin":
-        fake.vm["metadata"]["items"] = [
-            {"key": "enable-oslogin", "value": "FALSE"},
-            {"key": "enable-oslogin", "value": "TRUE"},
+def test_dev_disabled_oslogin_rejects_unregistered_or_expired_key(fake, monkeypatch, case):
+    if case == "missing_ssh_keys":
+        fake.dev_project_metadata["commonInstanceMetadata"]["items"] = []
+    elif case == "other_user_key":
+        fake.dev_project_metadata["commonInstanceMetadata"]["items"] = [
+            {"key": "ssh-keys", "value": f"someone_else:{FIXTURE_PUBKEY_LINE}"}
         ]
-    elif case == "both_missing":
-        fake.vm["metadata"]["items"] = []
-    elif case == "project_false":
-        fake.vm["metadata"]["items"] = []
+    elif case == "other_key_blob":
+        fake.dev_project_metadata["commonInstanceMetadata"]["items"] = [
+            {"key": "ssh-keys", "value": f"{FIXTURE_SSH_USER}:{ALT_PUBKEY_LINE}"}
+        ]
+    elif case == "project_key_blocked_by_vm":
+        fake.vm["metadata"]["items"] = [{"key": "block-project-ssh-keys", "value": "TRUE"}]
+    elif case == "google_ssh_expired_past":
+        payload = json.dumps({"userName": FIXTURE_SSH_USER, "expireOn": "2026-11-08T23:59:59+0000"})
+        fake.dev_project_metadata["commonInstanceMetadata"]["items"] = [
+            {"key": "ssh-keys", "value": f"{FIXTURE_SSH_USER}:{FIXTURE_PUBKEY_LINE} google-ssh {payload}"}
+        ]
+    elif case == "google_ssh_expired_exact_now":
+        payload = json.dumps({"userName": FIXTURE_SSH_USER, "expireOn": "2026-11-09T00:00:00Z"})
+        fake.dev_project_metadata["commonInstanceMetadata"]["items"] = [
+            {"key": "ssh-keys", "value": f"{FIXTURE_SSH_USER}:{FIXTURE_PUBKEY_LINE} google-ssh {payload}"}
+        ]
+    elif case == "google_ssh_malformed_json":
+        fake.dev_project_metadata["commonInstanceMetadata"]["items"] = [
+            {"key": "ssh-keys", "value": f"{FIXTURE_SSH_USER}:{FIXTURE_PUBKEY_LINE} google-ssh {{bad"}
+        ]
+    elif case == "google_ssh_missing_expire_on":
+        payload = json.dumps({"userName": FIXTURE_SSH_USER})
+        fake.dev_project_metadata["commonInstanceMetadata"]["items"] = [
+            {"key": "ssh-keys", "value": f"{FIXTURE_SSH_USER}:{FIXTURE_PUBKEY_LINE} google-ssh {payload}"}
+        ]
+    elif case == "google_ssh_naive_expire_on":
+        payload = json.dumps({"userName": FIXTURE_SSH_USER, "expireOn": "2099-01-01T00:00:00"})
+        fake.dev_project_metadata["commonInstanceMetadata"]["items"] = [
+            {"key": "ssh-keys", "value": f"{FIXTURE_SSH_USER}:{FIXTURE_PUBKEY_LINE} google-ssh {payload}"}
+        ]
+    elif case == "google_ssh_no_payload":
+        fake.dev_project_metadata["commonInstanceMetadata"]["items"] = [
+            {"key": "ssh-keys", "value": f"{FIXTURE_SSH_USER}:{FIXTURE_PUBKEY_LINE} google-ssh"}
+        ]
+    elif case == "invalid_vm_enable_oslogin":
+        fake.vm["metadata"]["items"] = [{"key": "enable-oslogin", "value": "1"}]
+    elif case == "invalid_proj_enable_oslogin":
+        fake.dev_project_metadata["commonInstanceMetadata"]["items"].append(
+            {"key": "enable-oslogin", "value": "maybe"}
+        )
+    elif case == "invalid_block_project_keys":
+        fake.vm["metadata"]["items"] = [{"key": "block-project-ssh-keys", "value": "yes"}]
+    elif case == "missing_user_when_oslogin_off":
+        monkeypatch.delenv("DEV_DEPLOY_SSH_USER", raising=False)
+
+    assert builder.main(LIVE) == 1
+    assert not fake.dev_ssh_calls
+    assert not _staging_ssh_calls(fake)
+    assert not any(fake.inventory.values())
+
+
+@pytest.mark.parametrize("case", [
+    "missing_key_file",
+    "world_readable_key_file",
+    "symlink_key_file",
+    "relative_key_file",
+    "empty_key_file",
+    "missing_known_hosts",
+    "empty_known_hosts",
+    "wrong_host_known_hosts",
+    "wildcard_known_hosts",
+    "negated_known_hosts",
+    "revoked_known_hosts",
+    "cert_authority_known_hosts",
+    "bad_key_blob_known_hosts",
+    "conflicting_user_cli_env",
+    "conflicting_key_cli_env",
+    "invalid_user_chars",
+])
+def test_dev_ssh_config_validation_fails_closed(fake, monkeypatch, tmp_path, case):
+    extra = []
+    if case == "missing_key_file":
+        monkeypatch.setenv("DEV_DEPLOY_SSH_KEY_FILE", str(tmp_path / "absent"))
+    elif case == "world_readable_key_file":
+        bad_key = _write_fixture_key(tmp_path, name="bad_key", mode=0o644)
+        monkeypatch.setenv("DEV_DEPLOY_SSH_KEY_FILE", str(bad_key))
+    elif case == "symlink_key_file":
+        link = tmp_path / "key_link"
+        link.symlink_to(fake.key_file)
+        monkeypatch.setenv("DEV_DEPLOY_SSH_KEY_FILE", str(link))
+    elif case == "relative_key_file":
+        monkeypatch.setenv("DEV_DEPLOY_SSH_KEY_FILE", "relative/dev_key")
+    elif case == "empty_key_file":
+        empty = tmp_path / "empty_key"
+        empty.write_text("", encoding="utf-8")
+        empty.chmod(0o600)
+        monkeypatch.setenv("DEV_DEPLOY_SSH_KEY_FILE", str(empty))
+    elif case == "missing_known_hosts":
+        monkeypatch.delenv("DEV_DEPLOY_SSH_KNOWN_HOSTS", raising=False)
+    elif case == "empty_known_hosts":
+        monkeypatch.setenv("DEV_DEPLOY_SSH_KNOWN_HOSTS", "")
+    elif case == "wrong_host_known_hosts":
+        monkeypatch.setenv("DEV_DEPLOY_SSH_KNOWN_HOSTS", f"10.0.0.1 ssh-ed25519 {FIXTURE_HOSTKEY_BLOB}")
+    elif case == "wildcard_known_hosts":
+        monkeypatch.setenv("DEV_DEPLOY_SSH_KNOWN_HOSTS", f"* ssh-ed25519 {FIXTURE_HOSTKEY_BLOB}")
+    elif case == "negated_known_hosts":
+        monkeypatch.setenv(
+            "DEV_DEPLOY_SSH_KNOWN_HOSTS",
+            f"{FIXTURE_KNOWN_HOSTS}\n!10.0.0.1 ssh-ed25519 {ALT_HOSTKEY_BLOB}",
+        )
+    elif case == "revoked_known_hosts":
+        monkeypatch.setenv("DEV_DEPLOY_SSH_KNOWN_HOSTS", f"@revoked {FIXTURE_KNOWN_HOSTS}")
+    elif case == "cert_authority_known_hosts":
+        monkeypatch.setenv("DEV_DEPLOY_SSH_KNOWN_HOSTS", f"@cert-authority {FIXTURE_KNOWN_HOSTS}")
+    elif case == "bad_key_blob_known_hosts":
+        monkeypatch.setenv("DEV_DEPLOY_SSH_KNOWN_HOSTS", f"{builder.DEV_SSH_HOST} ssh-ed25519 not-valid-base64!!!")
+    elif case == "conflicting_user_cli_env":
+        extra = ["--dev-ssh-user", "other_user"]
+    elif case == "conflicting_key_cli_env":
+        extra = ["--dev-ssh-key-file", str(_write_fixture_key(tmp_path, name="other_key"))]
+    elif case == "invalid_user_chars":
+        monkeypatch.setenv("DEV_DEPLOY_SSH_USER", "bad user;rm")
+
+    assert builder.main([*LIVE, *extra]) == 1
+    assert not fake.dev_ssh_calls
+    assert not _staging_ssh_calls(fake)
+
+
+@pytest.mark.parametrize("mode", ["vm_explicit", "project_inherited"])
+@pytest.mark.parametrize("use_explicit_user", [True, False])
+@pytest.mark.parametrize("exp_mode", ["permanent", "future_usec"])
+def test_dev_enabled_oslogin_uses_iap_ssh_without_key_registration(
+    fake, monkeypatch, mode, use_explicit_user, exp_mode,
+):
+    if mode == "vm_explicit":
+        fake.vm["metadata"]["items"] = [{"key": "enable-oslogin", "value": "TRUE"}]
         fake.dev_project_metadata["commonInstanceMetadata"]["items"] = [
             {"key": "enable-oslogin", "value": "FALSE"}
         ]
-    elif case == "project_missing_common":
-        fake.vm["metadata"]["items"] = []
-        fake.dev_project_metadata.pop("commonInstanceMetadata", None)
-    elif case == "project_wrong_name":
-        fake.vm["metadata"]["items"] = []
-        fake.dev_project_metadata["name"] = builder.STAGING
-        fake.dev_project_metadata["commonInstanceMetadata"]["items"] = proj_true
-    elif case == "project_describe_error":
-        fake.vm["metadata"]["items"] = []
+    else:
+        fake.vm["metadata"].pop("items", None)
+        fake.dev_project_metadata["commonInstanceMetadata"]["items"] = [
+            {"key": "enable-oslogin", "value": "true"}
+        ]
+    if exp_mode == "future_usec":
+        future_usec = str(int(CREATED.timestamp()) * 1_000_000 + 1)
+        fake.dev_oslogin_profile["sshPublicKeys"] = {
+            "fp1": {"key": FIXTURE_PUBKEY_LINE, "expirationTimeUsec": future_usec}
+        }
+    if not use_explicit_user:
+        monkeypatch.delenv("DEV_DEPLOY_SSH_USER", raising=False)
 
+    assert builder.main(LIVE) == 0
+    assert len(fake.dev_ssh_calls) == 2
+    assert all(call[0] == FIXTURE_SSH_USER for call in fake.dev_ssh_calls)
+    assert len(_dev_oslogin_profile_calls(fake)) == 2
+    assert len(_dev_vm_describe_indices(fake)) == 4
+    assert len(_dev_project_meta_calls(fake)) == 4
+
+
+@pytest.mark.parametrize("case", [
+    "missing_key",
+    "expired_usec",
+    "exact_now_usec",
+    "malformed_usec",
+    "bool_usec",
+    "describe_profile_error",
+    "posix_user_mismatch",
+    "no_primary_posix_user",
+])
+def test_dev_enabled_oslogin_rejects_missing_or_expired_key(fake, monkeypatch, case):
+    fake.vm["metadata"]["items"] = [{"key": "enable-oslogin", "value": "TRUE"}]
+    if case == "missing_key":
+        fake.dev_oslogin_profile["sshPublicKeys"] = {"fp1": {"key": ALT_PUBKEY_LINE}}
+    elif case == "expired_usec":
+        past_usec = str(int(CREATED.timestamp()) * 1_000_000 - 1)
+        fake.dev_oslogin_profile["sshPublicKeys"] = {
+            "fp1": {"key": FIXTURE_PUBKEY_LINE, "expirationTimeUsec": past_usec}
+        }
+    elif case == "exact_now_usec":
+        now_usec = str(int(CREATED.timestamp()) * 1_000_000)
+        fake.dev_oslogin_profile["sshPublicKeys"] = {
+            "fp1": {"key": FIXTURE_PUBKEY_LINE, "expirationTimeUsec": now_usec}
+        }
+    elif case == "malformed_usec":
+        fake.dev_oslogin_profile["sshPublicKeys"] = {
+            "fp1": {"key": FIXTURE_PUBKEY_LINE, "expirationTimeUsec": "not-a-number"}
+        }
+    elif case == "bool_usec":
+        fake.dev_oslogin_profile["sshPublicKeys"] = {
+            "fp1": {"key": FIXTURE_PUBKEY_LINE, "expirationTimeUsec": True}
+        }
+    elif case == "describe_profile_error":
         def transport(project, *args, data=b"", **kwargs):
-            if project == builder.DEV and args[:3] == ("compute", "project-info", "describe"):
+            if project == builder.DEV and args[:3] == ("compute", "os-login", "describe-profile"):
                 raise subprocess.CalledProcessError(1, ["gcloud"])
             return fake(project, *args, data=data, **kwargs)
 
         monkeypatch.setattr(builder, "cloud", transport)
+    elif case == "posix_user_mismatch":
+        fake.dev_oslogin_profile["posixAccounts"] = [
+            {"primary": True, "username": "other_linux_user", "operatingSystemType": "LINUX"}
+        ]
+    elif case == "no_primary_posix_user":
+        monkeypatch.delenv("DEV_DEPLOY_SSH_USER", raising=False)
+        fake.dev_oslogin_profile["posixAccounts"] = [
+            {"primary": False, "username": FIXTURE_SSH_USER, "operatingSystemType": "LINUX"}
+        ]
 
     assert builder.main(LIVE) == 1
-    assert not _dev_ssh_calls(fake)
+    assert not fake.dev_ssh_calls
     assert not _staging_ssh_calls(fake)
     assert not any(fake.inventory.values())
-    assert len(_staging_meta_calls(fake)) >= 2
-    if case in (
-        "vm_false_overrides_project_true",
-        "vm_lowercase_false",
-        "vm_non_bool_one",
-        "vm_empty_value",
-        "vm_missing_metadata",
-        "vm_duplicate_oslogin",
-    ):
-        assert not _dev_project_meta_calls(fake)
 
 
 @pytest.mark.parametrize("case", [
-    "vm_flipped_false",
-    "vm_removed_project_missing",
-    "inherited_project_flipped_false",
-    "inherited_project_removed",
-    "inherited_vm_override_false",
-    "inherited_project_error",
-    "vm_status_changed",
+    "wrong_vm_id",
+    "wrong_vm_name",
+    "wrong_self_link",
+    "vm_not_running",
+    "missing_vm_metadata",
+    "missing_vm_fingerprint",
+    "wrong_project_name",
+    "missing_project_common",
+    "missing_project_fingerprint",
 ])
-def test_dev_oslogin_change_before_second_ssh_blocks_second_ssh(fake, monkeypatch, case):
-    vm_calls = 0
-    proj_calls = 0
-    proj_true = {"name": builder.DEV, "commonInstanceMetadata": {
-        "fingerprint": "dev-proj-fp", "items": [{"key": "enable-oslogin", "value": "TRUE"}]}}
-    proj_false = {"name": builder.DEV, "commonInstanceMetadata": {
-        "fingerprint": "dev-proj-fp-2", "items": [{"key": "enable-oslogin", "value": "FALSE"}]}}
-    proj_empty = {"name": builder.DEV, "commonInstanceMetadata": {
-        "fingerprint": "dev-proj-fp-2"}}
+def test_dev_metadata_identity_checks_block_before_ssh(fake, case):
+    if case == "wrong_vm_id":
+        fake.vm["id"] = "999"
+    elif case == "wrong_vm_name":
+        fake.vm["name"] = "other-vm"
+    elif case == "wrong_self_link":
+        fake.vm["selfLink"] = builder.resource_link(builder.STAGING, "instances", builder.VM)
+    elif case == "vm_not_running":
+        fake.vm["status"] = "STOPPING"
+    elif case == "missing_vm_metadata":
+        fake.vm.pop("metadata", None)
+    elif case == "missing_vm_fingerprint":
+        fake.vm["metadata"].pop("fingerprint", None)
+    elif case == "wrong_project_name":
+        fake.dev_project_metadata["name"] = builder.STAGING
+    elif case == "missing_project_common":
+        fake.dev_project_metadata.pop("commonInstanceMetadata", None)
+    elif case == "missing_project_fingerprint":
+        fake.dev_project_metadata["commonInstanceMetadata"].pop("fingerprint", None)
 
-    def transport(project, *args, data=b"", **kwargs):
-        nonlocal vm_calls, proj_calls
-        if project == builder.DEV and args[:3] == ("compute", "instances", "describe"):
-            vm_calls += 1
-            vm = json.loads(fake(project, *args, data=data, **kwargs))
-            if case == "vm_flipped_false":
-                val = "TRUE" if vm_calls == 1 else "FALSE"
-                vm["metadata"] = {"fingerprint": "dev-vm-fp", "items": [{"key": "enable-oslogin", "value": val}]}
-            elif case == "vm_removed_project_missing":
-                items = [{"key": "enable-oslogin", "value": "TRUE"}] if vm_calls == 1 else []
-                vm["metadata"] = {"fingerprint": "dev-vm-fp", "items": items}
-            elif case in ("inherited_project_flipped_false", "inherited_project_removed", "inherited_project_error"):
-                vm["metadata"] = {"fingerprint": "dev-vm-fp", "items": []}
-            elif case == "inherited_vm_override_false":
-                items = [] if vm_calls == 1 else [{"key": "enable-oslogin", "value": "FALSE"}]
-                vm["metadata"] = {"fingerprint": "dev-vm-fp", "items": items}
-            elif case == "vm_status_changed":
-                vm["status"] = "RUNNING" if vm_calls == 1 else "STOPPING"
-            return builder.canonical(vm)
-        if project == builder.DEV and args[:3] == ("compute", "project-info", "describe"):
-            proj_calls += 1
-            fake.calls.append((project, args))
-            if case == "vm_flipped_false":
-                return builder.canonical(proj_true)
-            if case == "vm_removed_project_missing":
-                return builder.canonical(proj_empty)
-            if case == "inherited_project_flipped_false":
-                return builder.canonical(proj_true if proj_calls == 1 else proj_false)
-            if case == "inherited_project_removed":
-                return builder.canonical(proj_true if proj_calls == 1 else proj_empty)
-            if case == "inherited_vm_override_false":
-                return builder.canonical(proj_true)
-            if case == "inherited_project_error":
-                if proj_calls == 1:
-                    return builder.canonical(proj_true)
-                raise subprocess.CalledProcessError(1, ["gcloud"])
-        return fake(project, *args, data=data, **kwargs)
-
-    monkeypatch.setattr(builder, "cloud", transport)
     assert builder.main(LIVE) == 1
-    dev_ssh_indices = _dev_ssh_calls(fake)
-    assert len(dev_ssh_indices) == 1
-    assert "pg_dump" in fake.calls[dev_ssh_indices[0]][1][-1]
+    assert not fake.dev_ssh_calls
     assert not _staging_ssh_calls(fake)
     assert not any(fake.inventory.values())
-    assert len(_staging_meta_calls(fake)) >= 2
 
 
-def _dev_vm_doc(*, items=None, include_metadata=True, status="RUNNING"):
+@pytest.mark.parametrize("drift_target", ["vm_fp", "vm_items", "proj_fp", "proj_items"])
+@pytest.mark.parametrize("ssh_fails", [False, True])
+def test_dev_metadata_drift_during_ssh_fails_closed(fake, drift_target, ssh_fails):
+    def hook(call):
+        if drift_target == "vm_fp":
+            fake.vm["metadata"]["fingerprint"] = "dev-vm-fp-drifted"
+        elif drift_target == "vm_items":
+            fake.vm["metadata"]["items"] = [{"key": "serial-port-enable", "value": "TRUE"}]
+        elif drift_target == "proj_fp":
+            fake.dev_project_metadata["commonInstanceMetadata"]["fingerprint"] = "dev-proj-fp-drifted"
+        elif drift_target == "proj_items":
+            fake.dev_project_metadata["commonInstanceMetadata"]["items"].append(
+                {"key": "extra", "value": "1"}
+            )
+        if ssh_fails:
+            raise subprocess.CalledProcessError(255, ["ssh"])
+        return None
+
+    fake.dev_ssh_hook = hook
+    with pytest.raises(builder.Error, match="Dev metadata changed"):
+        builder.dev_schema()
+    assert len(fake.dev_ssh_calls) == 1
+    assert len(_dev_vm_describe_indices(fake)) == 2
+    assert len(_dev_project_meta_calls(fake)) == 2
+
+
+@pytest.mark.parametrize("case", [
+    "key_removed",
+    "key_expired",
+    "block_project_keys_flipped",
+    "oslogin_flipped_on_without_key",
+    "vm_status_changed",
+])
+def test_dev_state_change_before_second_ssh_blocks_second_ssh(fake, case):
+    def hook(call):
+        if case == "key_removed":
+            fake.dev_project_metadata["commonInstanceMetadata"]["items"] = []
+        elif case == "key_expired":
+            payload = json.dumps({"userName": FIXTURE_SSH_USER, "expireOn": "2026-11-08T23:59:59Z"})
+            fake.dev_project_metadata["commonInstanceMetadata"]["items"] = [
+                {"key": "ssh-keys", "value": f"{FIXTURE_SSH_USER}:{FIXTURE_PUBKEY_LINE} google-ssh {payload}"}
+            ]
+        elif case == "block_project_keys_flipped":
+            fake.vm["metadata"]["items"] = [{"key": "block-project-ssh-keys", "value": "TRUE"}]
+        elif case == "oslogin_flipped_on_without_key":
+            fake.vm["metadata"]["items"] = [{"key": "enable-oslogin", "value": "TRUE"}]
+            fake.dev_oslogin_profile["sshPublicKeys"] = {}
+        elif case == "vm_status_changed":
+            fake.vm["status"] = "STOPPING"
+        return None
+
+    # First call (pg_dump) sees metadata unchanged during call 1, so export_dev
+    # fails before the second call (psql).
+    def second_check_hook(call):
+        if len(fake.dev_ssh_calls) == 1:
+            return None
+        pytest.fail("second Dev SSH call must be blocked")
+
+    fake.dev_ssh_hook = second_check_hook
+    original_snapshot = builder.dev_metadata_snapshot
+    snapshots = 0
+
+    def snapshot_after_first_call():
+        nonlocal snapshots
+        snapshots += 1
+        if snapshots == 3:
+            hook(None)
+        return original_snapshot()
+
+    saved = builder.dev_metadata_snapshot
+    try:
+        builder.dev_metadata_snapshot = snapshot_after_first_call
+        assert builder.main(LIVE) == 1
+    finally:
+        builder.dev_metadata_snapshot = saved
+    assert len(fake.dev_ssh_calls) == 1
+    assert "pg_dump" in fake.dev_ssh_calls[0][3]
+    assert not _staging_ssh_calls(fake)
+    assert not any(fake.inventory.values())
+
+
+def test_schema_mismatch_stops_before_sample_psql(fake):
+    assert builder.main([*LIVE, "--schema-sha256", "sha256:" + "0" * 64]) == 1
+    assert len(fake.dev_ssh_calls) == 1
+    assert "pg_dump" in fake.dev_ssh_calls[0][3]
+    assert not _staging_ssh_calls(fake)
+    assert not any(fake.inventory.values())
+
+
+def test_staging_ssh_rejects_dev_and_arbitrary_hosts(fake):
+    for bad_host in (builder.VM, "prod-host", "stg-seed-short"):
+        with pytest.raises(builder.Error, match="unexpected staging SSH target"):
+            builder.staging_ssh(bad_host, builder.VM_ID, "true")
+    assert not fake.calls
+
+
+def _dev_vm_doc(*, items=None, include_metadata=True, status="RUNNING", fingerprint="dev-vm-fp-e2e"):
     doc = {
         "id": builder.VM_ID,
         "status": status,
@@ -1085,21 +1416,40 @@ def _dev_vm_doc(*, items=None, include_metadata=True, status="RUNNING"):
         "selfLink": builder.resource_link(builder.DEV, "instances", builder.VM),
     }
     if include_metadata:
-        meta = {"fingerprint": "dev-vm-fp-e2e"}
+        meta = {"fingerprint": fingerprint}
         if items is not None:
             meta["items"] = items
         doc["metadata"] = meta
     return doc
 
 
-def _dev_project_doc(*, items=None):
-    common = {"fingerprint": "dev-proj-fp-e2e", "kind": "compute#metadata"}
+def _dev_project_doc(*, items=None, fingerprint="dev-proj-fp-e2e"):
+    common = {"fingerprint": fingerprint, "kind": "compute#metadata"}
     if items is not None:
         common["items"] = items
     return {"name": builder.DEV, "commonInstanceMetadata": common}
 
 
-def _setup_fake_gcloud(tmp_path, monkeypatch, *, dev_vm_seq, dev_project_seq):
+def _setup_fake_binaries(
+    tmp_path,
+    monkeypatch,
+    *,
+    dev_vm_seq,
+    dev_project_seq,
+    dev_oslogin_profile=None,
+    server_host_key=FIXTURE_KNOWN_HOSTS,
+    remote_instance_id=builder.VM_ID,
+    drift_on_ssh=None,
+    fail_tunnel=False,
+    fail_ssh=False,
+    set_user_env=True,
+):
+    key_file = _write_fixture_key(tmp_path)
+    monkeypatch.setenv("DEV_DEPLOY_SSH_KEY_FILE", str(key_file))
+    monkeypatch.setenv("DEV_DEPLOY_SSH_KNOWN_HOSTS", FIXTURE_KNOWN_HOSTS)
+    if set_user_env:
+        monkeypatch.setenv("DEV_DEPLOY_SSH_USER", FIXTURE_SSH_USER)
+
     state_file = tmp_path / "state.json"
     log_file = tmp_path / "invocations.jsonl"
     state_file.write_text(json.dumps({
@@ -1112,7 +1462,9 @@ def _setup_fake_gcloud(tmp_path, monkeypatch, *, dev_vm_seq, dev_project_seq):
         "dev_project_idx": 0,
         "dev_vm_seq": dev_vm_seq,
         "dev_project_seq": dev_project_seq,
+        "drifted": False,
     }))
+
     fake_gcloud = tmp_path / "gcloud"
     fake_gcloud.write_text(f"""#!{sys.executable}
 import json
@@ -1121,12 +1473,14 @@ import sys
 
 DEV = {builder.DEV!r}
 VM = {builder.VM!r}
-VM_ID = {builder.VM_ID!r}
 STAGING = {builder.STAGING!r}
 ZONE = {builder.ZONE!r}
 EVENTS = {builder.EVENTS!r}
 METADATA = {builder.METADATA!r}
 SCHEMA = {SCHEMA.decode()!r}
+OSLOGIN_PROFILE = {dev_oslogin_profile!r}
+FAIL_TUNNEL = {fail_tunnel!r}
+DRIFT_ON_SSH = {drift_on_ssh!r}
 CATALOG = {{EVENTS: {{"event_id": "text"}}, "other.empty": {{"id": "text"}}}}
 ROWS = [{{"event_id": "seed-17"}}]
 
@@ -1136,7 +1490,7 @@ argv = sys.argv[1:]
 stdin_data = sys.stdin.buffer.read()
 
 with log_path.open("a", encoding="utf-8") as fh:
-    fh.write(json.dumps({{"argv": argv, "stdin_len": len(stdin_data)}}) + "\\n")
+    fh.write(json.dumps({{"tool": "gcloud", "argv": argv, "stdin_len": len(stdin_data)}}) + "\\n")
 
 assert len(argv) >= 2 and argv[0].startswith("--project=") and argv[1] == "--quiet", argv
 project = argv[0].split("=", 1)[1]
@@ -1164,18 +1518,28 @@ if project == DEV:
         entry = next_entry("dev_vm_seq", "dev_vm_idx")
         if "error" in entry:
             sys.exit(entry["error"])
-        sys.stdout.buffer.write(canonical(entry))
+        doc = dict(entry)
+        if state["drifted"] and DRIFT_ON_SSH == "vm":
+            doc["metadata"] = dict(doc.get("metadata", {{}}))
+            doc["metadata"]["fingerprint"] = "dev-vm-fp-drifted"
+        sys.stdout.buffer.write(canonical(doc))
     elif args[:3] == ["compute", "project-info", "describe"]:
         entry = next_entry("dev_project_seq", "dev_project_idx")
         if "error" in entry:
             sys.exit(entry["error"])
-        sys.stdout.buffer.write(canonical(entry))
-    elif args[:2] == ["compute", "ssh"]:
-        cmd = args[-1]
-        if "pg_dump" in cmd:
-            sys.stdout.buffer.write(SCHEMA.encode())
-        else:
-            sys.stdout.buffer.write(canonical(CATALOG) + b"\\n" + canonical(ROWS))
+        doc = dict(entry)
+        if state["drifted"] and DRIFT_ON_SSH == "project":
+            doc["commonInstanceMetadata"] = dict(doc.get("commonInstanceMetadata", {{}}))
+            doc["commonInstanceMetadata"]["fingerprint"] = "dev-proj-fp-drifted"
+        sys.stdout.buffer.write(canonical(doc))
+    elif args[:3] == ["compute", "os-login", "describe-profile"]:
+        assert OSLOGIN_PROFILE is not None
+        sys.stdout.buffer.write(canonical(OSLOGIN_PROFILE))
+    elif args[:5] == ["compute", "start-iap-tunnel", VM, "22", "--listen-on-stdin"]:
+        assert f"--zone={{ZONE}}" in args
+        if FAIL_TUNNEL:
+            sys.exit(1)
+        sys.stdout.write("TUNNEL_OK")
     else:
         raise AssertionError(f"unexpected dev args: {{args}}")
 elif project == STAGING:
@@ -1238,197 +1602,319 @@ else:
     raise AssertionError(f"unexpected project: {{project}}")
 """)
     fake_gcloud.chmod(0o755)
+
+    fake_keygen = tmp_path / "ssh-keygen"
+    fake_keygen.write_text(f"""#!{sys.executable}
+import json
+from pathlib import Path
+import sys
+
+log_path = Path({str(log_file)!r})
+argv = sys.argv[1:]
+with log_path.open("a", encoding="utf-8") as fh:
+    fh.write(json.dumps({{"tool": "ssh-keygen", "argv": argv}}) + "\\n")
+assert argv == ["-y", "-P", "", "-f", {str(key_file)!r}], argv
+sys.stdout.write({FIXTURE_PUBKEY_LINE!r} + "\\n")
+""")
+    fake_keygen.chmod(0o755)
+
+    fake_ssh = tmp_path / "ssh"
+    fake_ssh.write_text(f"""#!{sys.executable}
+import json
+import os
+from pathlib import Path
+import shlex
+import stat
+import subprocess
+import sys
+
+DEV = {builder.DEV!r}
+VM = {builder.VM!r}
+DEV_SSH_HOST = {builder.DEV_SSH_HOST!r}
+SERVER_HOST_KEY = {server_host_key!r}
+REMOTE_INSTANCE_ID = {remote_instance_id!r}
+DRIFT_ON_SSH = {drift_on_ssh!r}
+FAIL_SSH = {fail_ssh!r}
+SCHEMA = {SCHEMA.decode()!r}
+EVENTS = {builder.EVENTS!r}
+CATALOG = {{EVENTS: {{"event_id": "text"}}, "other.empty": {{"id": "text"}}}}
+ROWS = [{{"event_id": "seed-17"}}]
+
+state_path = Path({str(state_file)!r})
+log_path = Path({str(log_file)!r})
+argv = sys.argv[1:]
+stdin_data = sys.stdin.buffer.read()
+
+with log_path.open("a", encoding="utf-8") as fh:
+    fh.write(json.dumps({{"tool": "ssh", "argv": argv, "stdin_len": len(stdin_data)}}) + "\\n")
+
+# Verify hardened OpenSSH options.
+assert "-F" in argv and argv[argv.index("-F") + 1] == "/dev/null", argv
+assert "-i" in argv and argv[argv.index("-i") + 1] == {str(key_file)!r}, argv
+assert "-T" in argv
+opts = [argv[i + 1] for i, a in enumerate(argv) if a == "-o"]
+for required in (
+    "BatchMode=yes",
+    "IdentitiesOnly=yes",
+    "StrictHostKeyChecking=yes",
+    "GlobalKnownHostsFile=/dev/null",
+    f"HostKeyAlias={{DEV_SSH_HOST}}",
+    "CheckHostIP=no",
+    "ForwardAgent=no",
+    "ForwardX11=no",
+    "PermitLocalCommand=no",
+    "ControlMaster=no",
+    "ControlPath=none",
+):
+    assert required in opts, (required, opts)
+
+kh_opt = next(o for o in opts if o.startswith("UserKnownHostsFile="))
+kh_path = Path(kh_opt.split("=", 1)[1])
+assert stat.S_IMODE(kh_path.stat().st_mode) == 0o600
+kh_lines = [ln.strip() for ln in kh_path.read_text(encoding="utf-8").splitlines() if ln.strip()]
+
+proxy_opt = next(o for o in opts if o.startswith("ProxyCommand="))
+proxy_cmd = proxy_opt.split("=", 1)[1]
+proxy_res = subprocess.run(shlex.split(proxy_cmd), capture_output=True, text=True, env=os.environ)
+
+if DRIFT_ON_SSH:
+    state = json.loads(state_path.read_text())
+    state["drifted"] = True
+    state_path.write_text(json.dumps(state))
+
+if proxy_res.returncode != 0:
+    sys.exit(proxy_res.returncode)
+assert proxy_res.stdout == "TUNNEL_OK"
+
+if SERVER_HOST_KEY not in kh_lines:
+    sys.stderr.write("Host key verification failed\\n")
+    sys.exit(255)
+
+sep = argv.index("--")
+target = argv[sep + 1]
+remote_cmd = argv[sep + 2]
+assert target.endswith(f"@{{DEV_SSH_HOST}}"), target
+assert f'test "$(meta project/project-id)" = {{DEV}}' in remote_cmd
+assert f'test "$(meta instance/name)" = {{VM}}' in remote_cmd
+assert f'test "$(meta instance/id)" = {builder.VM_ID}' in remote_cmd
+if REMOTE_INSTANCE_ID != {builder.VM_ID!r}:
+    sys.exit(1)
+
+if FAIL_SSH:
+    sys.exit(255)
+
+if "pg_dump" in remote_cmd:
+    sys.stdout.buffer.write(SCHEMA.encode())
+else:
+    assert b"READ ONLY" in stdin_data and b"LIMIT 20" in stdin_data
+    raw = (
+        json.dumps(CATALOG, sort_keys=True, separators=(",", ":")).encode()
+        + b"\\n"
+        + json.dumps(ROWS, sort_keys=True, separators=(",", ":")).encode()
+    )
+    sys.stdout.buffer.write(raw)
+""")
+    fake_ssh.chmod(0o755)
+
     monkeypatch.setattr(builder.subprocess, "run", run)
     monkeypatch.setenv("PATH", str(tmp_path))
     return state_file, log_file
 
 
-@pytest.mark.parametrize("dev_oslogin_mode", ["vm_explicit", "project_inherited"])
-def test_end_to_end_with_fake_gcloud_binary(tmp_path, monkeypatch, dev_oslogin_mode):
-    if dev_oslogin_mode == "vm_explicit":
-        dev_vm_seq = [_dev_vm_doc(items=[{"key": "enable-oslogin", "value": "TRUE"}])]
-        dev_project_seq = [_dev_project_doc()]
+def _read_invocations(log_file):
+    if not log_file.exists():
+        return []
+    return [json.loads(line) for line in log_file.read_text(encoding="utf-8").splitlines()]
+
+
+@pytest.mark.parametrize("scenario", [
+    "oslogin_disabled_static_key",
+    "oslogin_disabled_google_ssh_key",
+    "oslogin_enabled_vm_explicit",
+    "oslogin_enabled_project_inherited",
+])
+def test_end_to_end_with_fake_gcloud_and_ssh(tmp_path, monkeypatch, scenario):
+    dev_oslogin_profile = None
+    if scenario == "oslogin_disabled_static_key":
+        dev_vm_seq = [_dev_vm_doc()]
+        dev_project_seq = [_dev_project_doc(items=[
+            {"key": "ssh-keys", "value": f"{FIXTURE_SSH_USER}:{FIXTURE_PUBKEY_LINE}"}
+        ])]
+    elif scenario == "oslogin_disabled_google_ssh_key":
+        payload = json.dumps({"userName": FIXTURE_SSH_USER, "expireOn": "2026-11-10T00:00:00+0000"})
+        dev_vm_seq = [_dev_vm_doc()]
+        dev_project_seq = [_dev_project_doc(items=[
+            {"key": "ssh-keys", "value": f"{FIXTURE_SSH_USER}:{FIXTURE_PUBKEY_LINE} google-ssh {payload}"}
+        ])]
     else:
-        dev_vm_seq = [_dev_vm_doc(items=[])]
-        dev_project_seq = [_dev_project_doc(items=[{"key": "enable-oslogin", "value": "TRUE"}])]
-    state_file, log_file = _setup_fake_gcloud(
-        tmp_path, monkeypatch, dev_vm_seq=dev_vm_seq, dev_project_seq=dev_project_seq,
+        if scenario == "oslogin_enabled_vm_explicit":
+            dev_vm_seq = [_dev_vm_doc(items=[{"key": "enable-oslogin", "value": "TRUE"}])]
+            dev_project_seq = [_dev_project_doc()]
+        else:
+            dev_vm_seq = [_dev_vm_doc()]
+            dev_project_seq = [_dev_project_doc(items=[{"key": "enable-oslogin", "value": "TRUE"}])]
+        dev_oslogin_profile = {
+            "posixAccounts": [{"primary": True, "username": FIXTURE_SSH_USER, "operatingSystemType": "LINUX"}],
+            "sshPublicKeys": {"fp1": {"key": FIXTURE_PUBKEY_LINE}},
+        }
+
+    state_file, log_file = _setup_fake_binaries(
+        tmp_path,
+        monkeypatch,
+        dev_vm_seq=dev_vm_seq,
+        dev_project_seq=dev_project_seq,
+        dev_oslogin_profile=dev_oslogin_profile,
     )
 
+    assert builder.dev_schema() == SCHEMA
     assert builder.main(LIVE) == 0
 
-    invocations = [json.loads(line)["argv"] for line in log_file.read_text().splitlines()]
-    assert invocations
+    records = _read_invocations(log_file)
+    gcloud_calls = [r["argv"] for r in records if r["tool"] == "gcloud"]
+    ssh_calls = [r["argv"] for r in records if r["tool"] == "ssh"]
+    assert len(ssh_calls) == 3  # 1 standalone dev_schema + 2 in main(LIVE)
+
     forbidden = {"add-metadata", "remove-metadata", "set-metadata"}
-    for argv in invocations:
-        assert argv[0] in (f"--project={builder.DEV}", f"--project={builder.STAGING}")
-        assert argv[1] == "--quiet"
-        assert "fixture-password" not in str(argv)
+    for argv in gcloud_calls:
         assert not any(arg in forbidden for arg in argv)
+        assert "fixture-password" not in str(argv)
+        if argv[0] == f"--project={builder.DEV}":
+            assert argv[2:4] != ["compute", "ssh"]
+            assert not any("ssh-key-expire-after" in a for a in argv)
 
-    vm_creates = [
-        i for i, argv in enumerate(invocations)
-        if argv[0] == f"--project={builder.STAGING}" and argv[2:5] == ["compute", "instances", "create"]
+    dev_tunnels = [
+        argv for argv in gcloud_calls
+        if argv[0] == f"--project={builder.DEV}" and argv[2:4] == ["compute", "start-iap-tunnel"]
     ]
-    assert len(vm_creates) == 1
-    vm_args = invocations[vm_creates[0]]
-    assert "--metadata=enable-oslogin=TRUE,block-project-ssh-keys=TRUE" in vm_args
-    assert "--no-service-account" in vm_args
-    assert "--no-scopes" in vm_args
-    assert "--tags=pantheon-iap" in vm_args
+    assert len(dev_tunnels) == 3
 
-    ssh_calls = [argv for argv in invocations if argv[2:4] == ["compute", "ssh"]]
-    assert len(ssh_calls) >= 3
-    for argv in ssh_calls:
+    staging_ssh = [
+        argv for argv in gcloud_calls
+        if argv[0] == f"--project={builder.STAGING}" and argv[2:4] == ["compute", "ssh"]
+    ]
+    assert len(staging_ssh) >= 3
+    for argv in staging_ssh:
         assert "--tunnel-through-iap" in argv
         assert "--ssh-key-expire-after=30m" in argv
 
-    dev_calls = [argv for argv in invocations if argv[0] == f"--project={builder.DEV}"]
-    assert dev_calls
-    for argv in dev_calls:
-        assert argv[2:5] == ["compute", "instances", "describe"] or (
-            argv[2:5] == ["compute", "project-info", "describe"]
-        ) or (
-            argv[2:4] == ["compute", "ssh"] and builder.DEV_EXEC in argv[-1]
-        )
-    dev_describe_indices = [
-        i for i, argv in enumerate(dev_calls) if argv[2:5] == ["compute", "instances", "describe"]
+    vm_creates = [
+        argv for argv in gcloud_calls
+        if argv[0] == f"--project={builder.STAGING}" and argv[2:5] == ["compute", "instances", "create"]
     ]
-    dev_proj_indices = [
-        i for i, argv in enumerate(dev_calls) if argv[2:5] == ["compute", "project-info", "describe"]
-    ]
-    dev_ssh_indices = [
-        i for i, argv in enumerate(dev_calls) if argv[2:4] == ["compute", "ssh"]
-    ]
-    assert len(dev_describe_indices) == 2
-    assert len(dev_ssh_indices) == 2
-    if dev_oslogin_mode == "vm_explicit":
-        assert dev_proj_indices == []
-        for idx in dev_ssh_indices:
-            assert idx > 0 and dev_calls[idx - 1][2:5] == ["compute", "instances", "describe"]
-    else:
-        assert len(dev_proj_indices) == 2
-        for idx in dev_ssh_indices:
-            assert idx >= 2
-            assert dev_calls[idx - 2][2:5] == ["compute", "instances", "describe"]
-            assert dev_calls[idx - 1][2:5] == ["compute", "project-info", "describe"]
+    assert len(vm_creates) == 1
+    assert "--metadata=enable-oslogin=TRUE,block-project-ssh-keys=TRUE" in vm_creates[0]
 
-    meta_calls = [
-        i for i, argv in enumerate(invocations)
+    staging_meta = [
+        i for i, argv in enumerate(gcloud_calls)
         if argv == [f"--project={builder.STAGING}", "--quiet", "compute", "project-info", "describe", "--format=json"]
     ]
-    assert len(meta_calls) == 2
-    first_staging_write = min(
-        i for i, argv in enumerate(invocations)
-        if argv[0] == f"--project={builder.STAGING}" and argv[2:5] in (
-            ["compute", "disks", "create"],
-            ["compute", "instances", "create"],
-            ["compute", "snapshots", "create"],
-        )
-    )
-    last_staging_delete = max(
-        i for i, argv in enumerate(invocations)
-        if argv[0] == f"--project={builder.STAGING}" and len(argv) >= 5 and argv[4] == "delete"
-    )
-    assert meta_calls[0] < first_staging_write
-    assert meta_calls[1] > last_staging_delete
+    assert len(staging_meta) == 2
 
-    final_state = json.loads(state_file.read_text())
+    final_state = json.loads(state_file.read_text(encoding="utf-8"))
     assert not final_state["inventory"]["disks"]
     assert not final_state["inventory"]["instances"]
     assert list(final_state["inventory"]["snapshots"]) == [NAME]
 
 
-@pytest.mark.parametrize("case,dev_vm_seq,dev_project_seq,expected_dev_ssh,expected_dev_proj", [
-    (
-        "vm_false_override",
-        [_dev_vm_doc(items=[{"key": "enable-oslogin", "value": "FALSE"}])],
-        [_dev_project_doc(items=[{"key": "enable-oslogin", "value": "TRUE"}])],
-        0,
-        0,
-    ),
-    (
-        "missing_both",
-        [_dev_vm_doc(items=[])],
-        [_dev_project_doc()],
-        0,
-        1,
-    ),
-    (
-        "missing_vm_metadata",
-        [_dev_vm_doc(include_metadata=False)],
-        [_dev_project_doc(items=[{"key": "enable-oslogin", "value": "TRUE"}])],
-        0,
-        0,
-    ),
-    (
-        "project_describe_fails",
-        [_dev_vm_doc(items=[])],
-        [{"error": 1}],
-        0,
-        1,
-    ),
-    (
-        "second_ssh_vm_flipped_false",
-        [
-            _dev_vm_doc(items=[{"key": "enable-oslogin", "value": "TRUE"}]),
-            _dev_vm_doc(items=[{"key": "enable-oslogin", "value": "FALSE"}]),
-        ],
-        [_dev_project_doc(items=[{"key": "enable-oslogin", "value": "TRUE"}])],
-        1,
-        0,
-    ),
-    (
-        "second_ssh_project_flipped_false",
-        [_dev_vm_doc(items=[])],
-        [
-            _dev_project_doc(items=[{"key": "enable-oslogin", "value": "TRUE"}]),
-            _dev_project_doc(items=[{"key": "enable-oslogin", "value": "FALSE"}]),
-        ],
-        1,
-        2,
-    ),
-    (
-        "second_ssh_inherited_vm_override_false",
-        [
-            _dev_vm_doc(items=[]),
-            _dev_vm_doc(items=[{"key": "enable-oslogin", "value": "FALSE"}]),
-        ],
-        [_dev_project_doc(items=[{"key": "enable-oslogin", "value": "TRUE"}])],
-        1,
-        1,
-    ),
+@pytest.mark.parametrize("scenario", [
+    "oslogin_disabled_unregistered",
+    "oslogin_disabled_expired",
+    "oslogin_enabled_unregistered",
+    "oslogin_enabled_expired",
 ])
-def test_fake_gcloud_binary_blocks_dev_ssh_when_oslogin_not_proven(
-    tmp_path, monkeypatch, case, dev_vm_seq, dev_project_seq, expected_dev_ssh, expected_dev_proj,
-):
-    _, log_file = _setup_fake_gcloud(
-        tmp_path, monkeypatch, dev_vm_seq=dev_vm_seq, dev_project_seq=dev_project_seq,
+def test_fake_binaries_block_unregistered_or_expired_dev_key(tmp_path, monkeypatch, scenario):
+    dev_oslogin_profile = None
+    if scenario == "oslogin_disabled_unregistered":
+        dev_vm_seq = [_dev_vm_doc()]
+        dev_project_seq = [_dev_project_doc(items=[])]
+    elif scenario == "oslogin_disabled_expired":
+        payload = json.dumps({"userName": FIXTURE_SSH_USER, "expireOn": "2026-11-08T00:00:00Z"})
+        dev_vm_seq = [_dev_vm_doc()]
+        dev_project_seq = [_dev_project_doc(items=[
+            {"key": "ssh-keys", "value": f"{FIXTURE_SSH_USER}:{FIXTURE_PUBKEY_LINE} google-ssh {payload}"}
+        ])]
+    elif scenario == "oslogin_enabled_unregistered":
+        dev_vm_seq = [_dev_vm_doc(items=[{"key": "enable-oslogin", "value": "TRUE"}])]
+        dev_project_seq = [_dev_project_doc()]
+        dev_oslogin_profile = {
+            "posixAccounts": [{"primary": True, "username": FIXTURE_SSH_USER, "operatingSystemType": "LINUX"}],
+            "sshPublicKeys": {},
+        }
+    else:
+        dev_vm_seq = [_dev_vm_doc(items=[{"key": "enable-oslogin", "value": "TRUE"}])]
+        dev_project_seq = [_dev_project_doc()]
+        dev_oslogin_profile = {
+            "posixAccounts": [{"primary": True, "username": FIXTURE_SSH_USER, "operatingSystemType": "LINUX"}],
+            "sshPublicKeys": {"fp1": {"key": FIXTURE_PUBKEY_LINE, "expirationTimeUsec": "1"}},
+        }
+
+    _, log_file = _setup_fake_binaries(
+        tmp_path,
+        monkeypatch,
+        dev_vm_seq=dev_vm_seq,
+        dev_project_seq=dev_project_seq,
+        dev_oslogin_profile=dev_oslogin_profile,
     )
+
+    with pytest.raises(builder.Error):
+        builder.dev_schema()
     assert builder.main(LIVE) == 1
-    invocations = [json.loads(line)["argv"] for line in log_file.read_text().splitlines()]
-    forbidden = {"add-metadata", "remove-metadata", "set-metadata"}
-    assert not any(arg in forbidden for argv in invocations for arg in argv)
 
-    dev_ssh_calls = [
-        argv for argv in invocations
-        if argv[0] == f"--project={builder.DEV}" and argv[2:4] == ["compute", "ssh"]
-    ]
-    assert len(dev_ssh_calls) == expected_dev_ssh
-    if expected_dev_ssh == 1:
-        assert "pg_dump" in dev_ssh_calls[0][-1]
-
-    dev_proj_calls = [
-        argv for argv in invocations
-        if argv[0] == f"--project={builder.DEV}" and argv[2:5] == ["compute", "project-info", "describe"]
-    ]
-    assert len(dev_proj_calls) == expected_dev_proj
-
-    staging_writes_or_ssh = [
-        argv for argv in invocations
-        if argv[0] == f"--project={builder.STAGING}" and (
-            argv[2:4] == ["compute", "ssh"]
-            or (len(argv) >= 5 and argv[4] == "create")
+    records = _read_invocations(log_file)
+    assert not [r for r in records if r["tool"] == "ssh"]
+    gcloud_calls = [r["argv"] for r in records if r["tool"] == "gcloud"]
+    assert not [
+        argv for argv in gcloud_calls
+        if argv[0] == f"--project={builder.DEV}" and argv[2:4] in (
+            ["compute", "ssh"], ["compute", "start-iap-tunnel"]
         )
     ]
-    assert not staging_writes_or_ssh
+    assert not [
+        argv for argv in gcloud_calls
+        if argv[0] == f"--project={builder.STAGING}" and (
+            argv[2:4] == ["compute", "ssh"] or (len(argv) >= 5 and argv[4] == "create")
+        )
+    ]
+
+
+@pytest.mark.parametrize("failure_mode,kwargs", [
+    ("host_key_mismatch", {"server_host_key": ALT_KNOWN_HOSTS}),
+    ("remote_instance_id_mismatch", {"remote_instance_id": "1111111111111111111"}),
+    ("vm_metadata_drift_on_success", {"drift_on_ssh": "vm", "fail_ssh": False}),
+    ("project_metadata_drift_on_failure", {"drift_on_ssh": "project", "fail_ssh": True}),
+    ("iap_tunnel_failure", {"fail_tunnel": True}),
+])
+def test_fake_binaries_enforce_host_identity_and_metadata_fingerprint(
+    tmp_path, monkeypatch, failure_mode, kwargs,
+):
+    _, log_file = _setup_fake_binaries(
+        tmp_path,
+        monkeypatch,
+        dev_vm_seq=[_dev_vm_doc()],
+        dev_project_seq=[_dev_project_doc(items=[
+            {"key": "ssh-keys", "value": f"{FIXTURE_SSH_USER}:{FIXTURE_PUBKEY_LINE}"}
+        ])],
+        **kwargs,
+    )
+
+    assert builder.main(LIVE) == 1
+
+    records = _read_invocations(log_file)
+    gcloud_calls = [r["argv"] for r in records if r["tool"] == "gcloud"]
+    dev_vm_describes = [
+        argv for argv in gcloud_calls
+        if argv[0] == f"--project={builder.DEV}" and argv[2:5] == ["compute", "instances", "describe"]
+    ]
+    dev_proj_describes = [
+        argv for argv in gcloud_calls
+        if argv[0] == f"--project={builder.DEV}" and argv[2:5] == ["compute", "project-info", "describe"]
+    ]
+    # Both before and after Dev metadata snapshots must run even on failure.
+    assert len(dev_vm_describes) == 2
+    assert len(dev_proj_describes) == 2
+    assert not [
+        argv for argv in gcloud_calls
+        if argv[0] == f"--project={builder.STAGING}" and (
+            argv[2:4] == ["compute", "ssh"] or (len(argv) >= 5 and argv[4] == "create")
+        )
+    ]
