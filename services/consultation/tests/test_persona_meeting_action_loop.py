@@ -78,8 +78,22 @@ def test_chair_original_return_collision_with_independent_work_real_owner(
     assert reviews == [review]
     assert rejected == [
         {"index": 0, "reason": "source_action_id_is_prior_ticket_use_action_reviews"},
-        {"index": 2, "reason": "prior_submission_not_source_support"},
-        {"index": 3, "reason": "prior_submission_not_source_support"},
+        {
+            "index": 2,
+            "reason": "prior_submission_not_source_support",
+            "source_action_id": "sole-prior",
+            "valid_source_refs": [],
+            "prior_work_refs": [citation],
+        },
+        {
+            "index": 3,
+            "reason": "prior_submission_not_source_support",
+            "source_action_id": "mixed-prior",
+            "valid_source_refs": [
+                {"kind": "meeting_case_item", "artifact_id": "facts:source", "meeting_id": "mtg-chair-return"}
+            ],
+            "prior_work_refs": [citation],
+        },
     ]
     meeting.update(action_decision_frozen=True, synthesis={"actions": actions, "action_reviews": reviews})
     transport, calls = _bridge(world[1])
@@ -121,19 +135,37 @@ def test_chair_original_return_collision_with_independent_work_real_owner(
     assert len([c for c in calls if c[0] == "PATCH"]) == (2 if lost_reply == "PATCH" else 1)
 
 
+@pytest.mark.parametrize("legacy_cursor", [False, True])
 def test_w51_to_w52_resubmission_v5_and_source_ref_executability_real_owner(
-        world, tmp_path, monkeypatch):
-    """Real Research owner: W51 empty submitted + outstanding next page -> v5 resubmit -> W52 reads v5."""
+        world, tmp_path, monkeypatch, legacy_cursor):
+    """Real Research owner: v1->v2->v3->v4, W51 empty submitted + next page -> v5 resubmit -> W52 reviews v5."""
     from services.consultation.meetings import _close_persona_meeting, _validate_adopted_actions
     from services.consultation.store import ConsultationStore
     monkeypatch.setenv("PANTHEON_RESEARCH_JWT_SECRET", "meeting-action-test-only-secret")
     monkeypatch.setattr("services.consultation.meetings._write_meeting_memory", lambda **kw: ([], None))
     t_a, t_b = sorted([create(world, assignment(index="w51-a")), create(world, assignment(index="w51-b"))],
                       key=lambda t: t["ticket_id"])
-    t_b = advance(command(world, t_b, "submit", evidence_refs=[note(world, t_b)]))
-    t_b = advance(command(world, t_b, "return", actor="consultation-svc", roles=("service",),
-                          reason="Add baseline", review_source="mtg-w50"))
-    transport, _calls = _bridge(world[1])
+    # Preserve real evidence-note idempotency conflict protection (409 on same key with different body).
+    note_v1 = note(world, t_b, key="analysis-v1", body="Revision 1 baseline evidence")
+    conflict = world[1].post("/api/research/notes", headers=headers("persona-1", ("persona",)), json={
+        "meeting_ticket_id": t_b["ticket_id"], "idempotency_key": "analysis-v1",
+        "title": "Comparison", "body": "Conflicting body for same key", "source_refs": ["source-X"]})
+    assert conflict.status_code == 409 and "Conflicting evidence note replay" in conflict.text
+
+    # Full owner revision path: v1 submit -> v2 return -> v3 submit -> v4 return.
+    t_b_v1 = advance(command(world, t_b, "submit", key="submit-v1", evidence_refs=[note_v1]))
+    assert t_b_v1["revision"] == 1 and t_b_v1["action_state"] == "submitted"
+    t_b_v2 = advance(command(world, t_b_v1, "return", key="return-v2", actor="consultation-svc",
+                             roles=("service",), reason="Add baseline", review_source="mtg-w49"))
+    assert t_b_v2["revision"] == 2 and t_b_v2["action_state"] == "returned"
+    note_v3 = note(world, t_b_v2, key="analysis-v3", body="Revision 3 follow-up evidence")
+    t_b_v3 = advance(command(world, t_b_v2, "submit", key="submit-v3", evidence_refs=[note_v3]))
+    assert t_b_v3["revision"] == 3 and t_b_v3["action_state"] == "submitted"
+    t_b_v4 = advance(command(world, t_b_v3, "return", key="return-v4", actor="consultation-svc",
+                             roles=("service",), reason="Add sensitivity comparison", review_source="mtg-w50"))
+    assert t_b_v4["revision"] == 4 and t_b_v4["action_state"] == "returned"
+
+    transport, calls = _bridge(world[1])
     store = ConsultationStore(str(tmp_path / "real-w51-w52"))
     w51 = {
         "tenant_id": TENANT, "meeting_id": "mtg-w51", "meeting_series": dict(SERIES),
@@ -143,36 +175,109 @@ def test_w51_to_w52_resubmission_v5_and_source_ref_executability_real_owner(
         "rounds": [], "synthesis": {"summary": "W51", "outcome": "completed_no_proposal", "proposals": []},
     }
     r51 = mo.read_meeting_actions(w51, transport=transport)
+    assert r51["status"] == "ok"
     assert [i["action_id"] for i in r51["items"]] == [t_a["ticket_id"]]
     assert r51["pages"]["outstanding"]["has_more"] is True
     assert r51["pages"]["submitted"]["returned"] == 0
+    assert r51["pages"]["submitted"]["has_more"] is False
     w51.update(prior_actions=r51["items"], prior_action_evidence=r51["evidence"],
                prior_actions_source={k: v for k, v in r51.items() if k not in {"items", "evidence"}})
     _close_persona_meeting(store=store, meeting=w51, spec={"cadence": "weekly"}, memory_url="unused")
-    # Resubmit t_b at next revision (v3 in real owner lifecycle: submit -> return -> submit).
-    note_v2 = note(world, t_b, body="Revision 2 evidence")
-    t_b = advance(command(world, t_b, "submit", evidence_refs=[note_v2]))
+
     sched51 = store.get_meeting_schedule(TENANT, t_a["owner"], "MT-1", meeting_series=SERIES)
+    scan_for_w52 = copy.deepcopy(sched51.get("action_review_scan") or {})
+    assert scan_for_w52.get("completed_lanes") == []
+    assert scan_for_w52.get("page_tokens", {}).get("outstanding")
+    if legacy_cursor:
+        scan_for_w52["completed_lanes"] = ["submitted", "reviewed"]
+
+    # Resubmit the same ticket to v5 after W51 closed.
+    note_v5 = note(world, t_b_v4, key="analysis-v5", body="Revision 5 complete comparison evidence")
+    t_b_v5 = advance(command(world, t_b_v4, "submit", key="submit-v5", evidence_refs=[note_v5]))
+    assert t_b_v5["ticket_id"] == t_b["ticket_id"]
+    assert t_b_v5["revision"] == 5 and t_b_v5["action_state"] == "submitted"
+
     w52 = {
         "tenant_id": TENANT, "meeting_id": "mtg-w52", "meeting_series": dict(SERIES),
         "previous_action_review_at": sched51.get("action_review_watermark"),
-        "action_review_scan": sched51.get("action_review_scan") or {},
+        "action_review_scan": scan_for_w52,
+        "case_file": {
+            "case_file_id": "cf-w52", "digest": "c" * 64, "tenant_id": TENANT,
+            "groups": {"facts": {"items": [{"item_id": "facts:pool-w52@1", "excerpt": "Pool fact"}]}},
+        },
+        "participant_action_capabilities": [{
+            "persona_id": t_b["owner"], "status": "allowed",
+            "can_receive_persona_action": True, "allowed_deliverables": ["research_note"],
+        }],
     }
     r52 = mo.read_meeting_actions(w52, transport=transport)
     assert r52["status"] == "ok" and r52["scan"]["completed_lanes"] == []
-    assert [i["action_id"] for i in r52["items"]] == [t_b["ticket_id"]]
-    assert r52["items"][0]["revision"] == t_b["revision"]
-    assert r52["items"][0]["evidence_available"] is True
+    assert [(i["action_id"], i["state"], i["revision"], i["evidence_available"]) for i in r52["items"]] == [
+        (t_b["ticket_id"], "submitted", 5, True)
+    ]
+    ev_v5 = [e for e in r52["evidence"] if e.get("artifact_id") == note_v5["artifact_id"]]
+    assert len(ev_v5) == 1 and ev_v5[0]["status"] == "ok"
+    assert ev_v5[0]["content"]["body"] == "Revision 5 complete comparison evidence"
+    seen_note_ids = {e.get("artifact_id") for e in r52["evidence"]}
+    assert note_v1["artifact_id"] not in seen_note_ids
+    assert note_v3["artifact_id"] not in seen_note_ids
+
     w52.update(prior_actions=r52["items"], prior_action_evidence=r52["evidence"],
                prior_actions_source={k: v for k, v in r52.items() if k not in {"items", "evidence"}})
-    _, reviews, rejected = _validate_adopted_actions(
-        {"action_reviews": [{
-            "action_id": t_b["ticket_id"], "submitted_revision": t_b["revision"], "decision": "accept",
-            "reason": "Verified", "evidence_refs": [{"artifact_id": note_v2["artifact_id"]}],
-        }]}, w52, set(),
+    # Reject old revisions (1, 3) and mismatched evidence ref on rev 5.
+    for bad_review in (
+        {"action_id": t_b["ticket_id"], "submitted_revision": 1, "decision": "accept",
+         "reason": "Old v1", "evidence_refs": t_b_v1["evidence_refs"]},
+        {"action_id": t_b["ticket_id"], "submitted_revision": 3, "decision": "accept",
+         "reason": "Old v3", "evidence_refs": t_b_v3["evidence_refs"]},
+        {"action_id": t_b["ticket_id"], "submitted_revision": 5, "decision": "accept",
+         "reason": "Wrong note for v5", "evidence_refs": [{"artifact_id": note_v3["artifact_id"]}]},
+    ):
+        _, bad_reviews, bad_rej = _validate_adopted_actions({"action_reviews": [bad_review]}, w52, set())
+        assert not bad_reviews and len(bad_rej) == 1
+
+    # Reject mixed facts + meeting_action:{t_b} while preserving exact facts provenance.
+    mixed_action = _adopted("mixed-w52", t_b["owner"], "persona",
+                            source_refs=["facts:pool-w52@1", f"meeting_action:{t_b['ticket_id']}"])
+    good_review = {
+        "action_id": t_b["ticket_id"], "submitted_revision": 5, "decision": "accept",
+        "reason": "Verified revision 5 comparison",
+        "acceptance_criterion": t_b_v5["meeting_action"]["acceptance_criterion"],
+        "evidence_refs": t_b_v5["evidence_refs"],
+    }
+    actions, reviews, rejected = _validate_adopted_actions(
+        {"actions": [mixed_action], "action_reviews": [good_review]}, w52, {"facts:pool-w52@1"},
     )
-    assert not rejected and len(reviews) == 1
-    assert reviews[0]["submitted_revision"] == t_b["revision"]
+    assert actions == [] and len(reviews) == 1 and reviews[0]["submitted_revision"] == 5
+    assert rejected == [{
+        "index": 0,
+        "reason": "prior_submission_not_source_support",
+        "source_action_id": "mixed-w52",
+        "valid_source_refs": [{
+            "kind": "meeting_case_item",
+            "artifact_id": "facts:pool-w52@1",
+            "meeting_id": "mtg-w52",
+            "case_file_id": "cf-w52",
+            "checksum": "c" * 64,
+        }],
+        "prior_work_refs": [f"meeting_action:{t_b['ticket_id']}"],
+    }]
+
+    # Freeze W52, dispatch review exactly once, and confirm retry sends zero duplicate PATCH/POST.
+    w52.update(action_decision_frozen=True, synthesis={"actions": actions, "action_reviews": reviews})
+    ledger = tmp_path / "w52-dispatch.json"
+    calls_before = len(calls)
+    first_rev, = mo.review_meeting_actions(w52, transport=transport, store_path=ledger)
+    assert first_rev["status"] == "recorded"
+    retry_rev, = mo.review_meeting_actions(json.loads(json.dumps(w52)), transport=transport, store_path=ledger)
+    assert retry_rev == first_rev
+    new_calls = calls[calls_before:]
+    assert [c for c in new_calls if c[0] == "PATCH"] == [("PATCH", f"{URL}/{t_b['ticket_id']}")]
+    assert [c for c in new_calls if c[0] == "POST"] == []
+    accepted = advance(world[1].get(f"{URL}/{t_b['ticket_id']}", headers=headers()))
+    assert (accepted["ticket_id"], accepted["revision"], accepted["action_state"]) == (
+        t_b["ticket_id"], 6, "accepted"
+    )
 
 
 @pytest.mark.parametrize("typed", [False, True])

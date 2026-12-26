@@ -2062,16 +2062,8 @@ def action_source_identity_error(source: Any, meeting: Mapping[str, Any]) -> str
     return None
 
 
-def action_source_refs_error(refs: Any, meeting: Mapping[str, Any]) -> str | None:
-    """Reject prior meeting-action / ticket references used as new-action source support.
-
-    Prior work remains citable for discussion, relation tracking, and
-    ``action_reviews`` corroboration. New executable Research tickets require
-    independent shared case-file items because ``public_meeting_source`` refuses
-    prior work with ``prior_submission_not_source_support``.
-    """
-    if not isinstance(refs, list):
-        return None
+def prior_work_visible_refs(meeting: Mapping[str, Any]) -> tuple[set[str], set[str]]:
+    """Return prior-action case item IDs and ticket/action IDs visible in this meeting."""
     prior_identities = {
         row[key]
         for row in meeting.get("prior_actions") or []
@@ -2094,18 +2086,46 @@ def action_source_refs_error(refs: Any, meeting: Mapping[str, Any]) -> str | Non
                     or item.get("source_kind") == "meeting_action"
                 ):
                     prior_action_item_ids.add(iid)
+    return prior_action_item_ids, prior_identities
+
+
+def partition_action_source_refs(refs: Any, meeting: Mapping[str, Any]) -> tuple[list[str], list[str]]:
+    """Split source_refs into ordered, deduplicated ``(prior_work_refs, non_prior_refs)``."""
+    if not isinstance(refs, list):
+        return [], []
+    prior_action_item_ids, prior_identities = prior_work_visible_refs(meeting)
+    prior_refs: list[str] = []
+    non_prior_refs: list[str] = []
+    seen: set[str] = set()
     for raw_ref in refs:
         if not isinstance(raw_ref, str):
             continue
         ref = raw_ref.strip()
+        if not ref or ref in seen:
+            continue
+        seen.add(ref)
         if (
             ref.startswith(("meeting_action:", "facts:meeting_action_ticket:", "facts:meeting_action_result:"))
             or ref in prior_action_item_ids
             or ref in prior_identities
             or re.fullmatch(r"rt-action-[0-9a-f]{32}", ref)
         ):
-            return "prior_submission_not_source_support"
-    return None
+            prior_refs.append(ref)
+        else:
+            non_prior_refs.append(ref)
+    return prior_refs, non_prior_refs
+
+
+def action_source_refs_error(refs: Any, meeting: Mapping[str, Any]) -> str | None:
+    """Reject prior meeting-action / ticket references used as new-action source support.
+
+    Prior work remains citable for discussion, relation tracking, and
+    ``action_reviews`` corroboration. New executable Research tickets require
+    independent shared case-file items because ``public_meeting_source`` refuses
+    prior work with ``prior_submission_not_source_support``.
+    """
+    prior_refs, _ = partition_action_source_refs(refs, meeting)
+    return "prior_submission_not_source_support" if prior_refs else None
 
 
 def dispatch_meeting_actions(meeting: dict[str, Any], *, store_path: str | Path | None = None,

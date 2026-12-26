@@ -5,6 +5,17 @@
   "register_class": "RC2 / WP2.3 W47 MT-1",
   "delivery_state": "source_verified_pending_review",
   "target_base": "origin/dev",
+  "review_round": 2,
+  "previous_review": {
+    "pr": 9408,
+    "reviewed_head": "04ef2e81f8a206c4883b034a820886fa438fcabb",
+    "decision": "reopen",
+    "findings_resolved": [
+      "1. Fixed test_w51_to_w52_resubmission_v5_and_source_ref_executability_real_owner with distinct note/command keys, explicit HTTP 409 conflicting-replay assertion, full v1->v2->v3->v4->W51->v5->W52->v6 lifecycle (legacy_cursor=False/True), old-revision/wrong-ref/mixed-action rejection, and single-PATCH retry safety; verified 83/83 passed on isolated PG16 via scripts.disposable_container.postgres_container.",
+      "2. Extracted partition_action_source_refs/prior_work_visible_refs in meeting_outputs.py and _build_prior_source_rejection_entry in meetings.py to keep index, explicit reason, source_action_id, screened valid_source_refs exact provenance, prior_work_refs, and leak-free unscreened_ref_count without auto-stripping, changing assignee/ticket, or adding action_id; added source_action_id to wait_decision_rejected; fixed execute_persona_meeting so outcome=='actions_adopted' with zero adopted actions records completed_no_proposal (proposals_issued if proposals exist, no_testable_hypothesis for MT-4) while preserving valid same-round action_reviews and sibling actions.",
+      "3. Added #9404 residual to existing RC2 WP2.3 W47 row in docs/operations/problem-register.md and separated read bounds (3x8=24 paginated vs 4x8=32 with named original) plus existing writer volumes/growth/caps/cleanup and RC3 WP3.1 unverified whole-store cleanup boundaries below."
+    ]
+  },
   "hosted_readonly_baseline": {
     "source": "read-only hosted receipts (no hosted mutation, deploy, or live model turn)",
     "root_run_id": "51974486158",
@@ -51,97 +62,137 @@
         "w51_schedule_scan": {
           "completed_lanes": [],
           "evidence_failed": false,
-          "page_tokens": {
-            "outstanding": "scope:rt-action-02c80692d05b699eefcffe7e2a8ee4dc"
-          },
+          "page_tokens": {"outstanding": "scope:rt-action-02c80692d05b699eefcffe7e2a8ee4dc"},
           "started_at": null
         },
         "w52_read": {
           "status": "ok",
-          "items": [
-            {
-              "id": "rt-action-978778a2e816de5292558b64c31fb79e",
-              "state": "submitted",
-              "revision": 5,
-              "evidence_available": true
-            }
-          ],
+          "items": [{"id": "rt-action-978778a2e816de5292558b64c31fb79e", "state": "submitted", "revision": 5, "evidence_available": true}],
           "pages": {
             "outstanding": {"has_more": false, "returned": 0, "status": "ok"},
             "reviewed": {"has_more": false, "returned": 0, "status": "ok"},
             "submitted": {"has_more": false, "returned": 1, "status": "ok"}
-          }
+          },
+          "chair_accept_result": {"revision": 6, "state": "accepted", "patches_sent": 1, "posts_sent": 0}
         }
       }
     },
     "bug2_prior_work_in_action_source_refs": {
-      "before": {
-        "accepted_source_action_ids": ["new-sole-prior", "new-mixed-prior"],
-        "rejected": [],
-        "public_meeting_source_error": "prior_submission_not_source_support"
+      "before_04ef2e81f8": {
+        "sole_mixed_adoption_outcome": "actions_adopted (with actions=[])",
+        "rejected": [
+          {"index": 0, "reason": "prior_submission_not_source_support"}
+        ],
+        "wait_decision_rejected": [{"reason": "invalid_wait_action", "rejected": [{"index": 0, "reason": "prior_submission_not_source_support"}]}],
+        "defect": "Dropped source_action_id and screened valid facts provenance; two distinct legal facts paired with the same prior ticket left identical rejection records."
       },
       "after": {
-        "accepted_source_action_ids": ["new-valid-facts"],
-        "rejected": [
-          {"index": 0, "reason": "prior_submission_not_source_support"},
-          {"index": 1, "reason": "prior_submission_not_source_support"}
-        ]
+        "sole_mixed_adoption_outcome": "completed_no_proposal (with actions=[], valid same-round action_reviews still recorded)",
+        "rejected_entry_shape": {
+          "index": 0,
+          "reason": "prior_submission_not_source_support",
+          "source_action_id": "sole-mixed-op",
+          "valid_source_refs": [{"kind": "meeting_case_item", "artifact_id": "facts:...", "meeting_id": "...", "case_file_id": "...", "checksum": "..."}],
+          "prior_work_refs": ["meeting_action:rt-action-978778a2e816de5292558b64c31fb79e"],
+          "unscreened_ref_count": 2
+        },
+        "wait_decision_rejected_shape": {
+          "reason": "invalid_wait_action",
+          "source_action_id": "wait-mix-a",
+          "rejected": ["same structured entry distinguishing valid_source_refs provenance per legal fact"]
+        },
+        "guarantees": "No auto-stripping or dispatch of rejected action, no assignee/ticket switch, no action_id collision with store._extract_failed_chair_review_refs, and no echoing of private/unauthorized/foreign refs."
       }
     }
   },
   "reproducible_tests": {
-    "status": "passed_with_documented_pg_skips",
-    "note": "PostgreSQL-backed real-owner tests in test_persona_meeting_action_loop.py require RESEARCH_MEETING_TEST_DSN and are reported separately as skipped (never counted as passed).",
+    "status": "passed",
+    "note": "Local deterministic and isolated PG16 tests are reported separately from read-only hosted baseline receipts above.",
     "suites": {
-      "fast_subset_three_files": {
-        "command": "$PANTHEON_PY -m pytest -q services/consultation/tests/test_meeting_outputs.py services/openclaw-gateway-adapter/tests/test_consultation_meeting_rounds.py services/consultation/tests/test_meeting_action_review_evidence_binding.py",
+      "pg16_real_owner_action_loop": {
+        "command": ".venv-pantheon/bin/python3 -m pytest -q services/consultation/tests/test_persona_meeting_action_loop.py (isolated RESEARCH_MEETING_TEST_DSN via scripts.disposable_container.postgres_container)",
         "exit_code": 0,
-        "passed": 140,
+        "passed": 83,
         "failed": 0,
         "skipped": 0,
-        "duration": "80.05s"
+        "duration": "152.61s",
+        "notes": "Includes both legacy_cursor=False and legacy_cursor=True of test_w51_to_w52_resubmission_v5_and_source_ref_executability_real_owner with explicit HTTP 409 conflicting note replay check, full v1->v2->v3->v4->W51->v5->W52->v6 lifecycle, old-revision/wrong-ref/mixed-action rejection, and single-PATCH retry safety."
       },
-      "full_five_file_run_before_test_assertion_fix": {
-        "command": "$PANTHEON_PY -m pytest -q services/consultation/tests/test_persona_meetings.py services/consultation/tests/test_meeting_outputs.py services/consultation/tests/test_persona_meeting_action_loop.py services/consultation/tests/test_meeting_action_review_evidence_binding.py services/openclaw-gateway-adapter/tests/test_consultation_meeting_rounds.py",
-        "exit_code": 1,
-        "passed": 426,
-        "failed": 4,
-        "skipped": 19,
-        "duration": "387.37s",
-        "note": "All 4 failures were minor assertion mistakes in 2 newly added tests in test_persona_meetings.py (test_unfinished_other_lane_does_not_hide_returned_or_starve_peers and test_deleted_or_moved_cursor_target_drifted_token_denied_read_and_tenant_isolation), both fixed and re-verified below."
-      },
-      "fixed_and_new_persona_meetings_rerun": {
-        "command": "$PANTHEON_PY -m pytest -q services/consultation/tests/test_persona_meetings.py -k \"deleted_or_moved_cursor or unfinished_other_lane\"",
+      "outputs_review_binding_list_conclusion_adapter": {
+        "command": ".venv-pantheon/bin/python3 -m pytest -q services/consultation/tests/test_meeting_outputs.py services/consultation/tests/test_meeting_action_review_evidence_binding.py services/consultation/tests/test_meeting_list_conclusion.py services/openclaw-gateway-adapter/tests/test_consultation_meeting_rounds.py",
         "exit_code": 0,
-        "passed": 4,
+        "passed": 153,
         "failed": 0,
         "skipped": 0,
-        "deselected": 223,
-        "duration": "19.20s"
+        "duration": "80.55s"
+      },
+      "persona_meetings_full": {
+        "command": ".venv-pantheon/bin/python3 -m pytest -q services/consultation/tests/test_persona_meetings.py (then -k rerun of the 2 new tests after removing duplicate bad import line)",
+        "exit_code": 0,
+        "passed": 229,
+        "failed": 0,
+        "skipped": 0,
+        "details": "Full run: 227 passed / 2 failed (ModuleNotFoundError from duplicate import of HttpContributionProvider, already imported at module line 40) in 218.46s; after removing those 2 lines, rerun passed: 2 passed, 227 deselected in 9.73s."
+      },
+      "repo_guards": {
+        "runtime_mirror_guard": "git diff --name-status origin/dev | python3 scripts/check_staged_generated_files.py --diff-name-status -> exit 0 (RUNTIME_MIRROR_GUARD_OK)",
+        "diff_budget_pre_final_commit": "python3 scripts/git/diff_budget.py --base origin/dev -> exit 0 (production +150, test +601, docs/evidence +159 on bc2ce5d354)"
       }
     }
   },
   "runtime_budget": {
     "manifest_sync_required": false,
     "new_writers_tables_services_schedules": 0,
-    "hosted_scale": "3 enrolled trading personas, <=3 meetings/persona/ISO week (<=9 meetings/week, ~1.3 meetings/day)",
-    "existing_schedule_and_research_bounds": {
-      "research_list_queries_per_meeting": "<=3 (always queries outstanding, submitted, reviewed at page_size=1; ignores legacy completed_lanes)",
-      "evidence_reads_per_meeting": "<=24 (8 per lane)",
-      "shared_action_context_cap_bytes": 524288,
-      "case_file_cap_bytes": 262144,
-      "prompt_cap_bytes": 2097152,
-      "action_source_refs_cap": "1-8 items, <=256 chars each, <=4096 bytes",
-      "action_review_scan_size_delta": "completed_lanes is always [] and null page_tokens are omitted; same existing meeting_schedule JSON inside consult_lifecycle_events.jsonl / Postgres lifecycle table under RC3 WP3.1 retention"
-    },
-    "prompt_byte_delta": {
-      "diff_literal_bytes": {"added": 2283, "removed": 518, "net": 1765},
-      "rendered_prompt_bytes": {
-        "round_1": {"before": 7161, "after": 7467, "delta": 306},
-        "round_2": {"before": 8465, "after": 8912, "delta": 447},
-        "round_3": {"before": 7407, "after": 7713, "delta": 306},
-        "synthesis": {"before": 12588, "after": 13742, "delta": 1154}
+    "hosted_scale": "3 enrolled trading personas, <=3 meetings/persona/ISO week (<=9 scheduled meetings/week, ~1.3 meetings/day)",
+    "research_read_bounds_per_meeting": {
+      "three_lane_paginated_reads": {
+        "list_queries": "<=3 (outstanding, submitted, reviewed at ACTION_REVIEW_PAGE_SIZE=1; legacy completed_lanes ignored)",
+        "evidence_reads": "<=24 (3 lanes x ACTION_EVIDENCE_REFS=8)"
+      },
+      "with_named_original_ticket": {
+        "ticket_gets": "+1 optional GET via _read_named_original when continue_ticket_id is explicitly named (pre-existing bound, unchanged)",
+        "total_queries": "<=4 (1 named original + 3 paginated lanes)",
+        "evidence_reads": "<=32 (4 tickets x ACTION_EVIDENCE_REFS=8)"
+      },
+      "byte_caps": {
+        "shared_action_context_cap_bytes": 524288,
+        "case_file_cap_bytes": 262144,
+        "prompt_cap_bytes": 2097152,
+        "action_source_refs_cap": "1-8 items, <=256 chars each, <=4096 bytes"
       }
+    },
+    "existing_writers": {
+      "overall_retention_boundary": "Whole-writer historical retention and cleanup for all four stores below belong to RC3 WP3.1 and currently lack a verified overall cleanup bound; this task adds zero writers, tables, schedules, or cleanup mechanisms.",
+      "consult_lifecycle_events.jsonl_and_postgres_lifecycle_table": {
+        "cadence": "event-driven persona_meeting upserts (convene, rounds, close, optional operator_review/chair evidence); 0 writes on unchanged waiting polls",
+        "growth_per_day": "whole-writer total unmeasured on hosted (RC3 WP3.3); base ~4-6 full snapshots/meeting x ~15-40 KB (~90-320 KB/day at ~1.3 meetings/day); task delta adds only bounded rejected_actions provenance (<=8 actions x <=8 refs) inside the existing snapshot and clears completed_lanes=[]",
+        "cap": "none verified for whole-writer historical row/byte retention (RC3 WP3.1); per-record operator_review <=16384 B",
+        "cleanup": "none in code for historical rows/lines (replay/dedup only); RC3 WP3.1"
+      },
+      "meeting_output_dispatches.json": {
+        "cadence": "existing meeting close/owner dispatch only; retries reuse source identity",
+        "growth_per_day": "reference allocation ~42.1 KB/day (9/7 meetings/day x 8 refs x 4096 B) plus immutable origin/decision fields; whole-file rewrite amplification unmeasured (RC3 WP3.3)",
+        "cap": "no verified historical row/byte retention cap (RC3 WP3.1); per-assignment <=16 KiB, <=8 refs/4096 B",
+        "cleanup": "atomic os.replace only; no pruning of historical entries (RC3 WP3.1)"
+      },
+      "research.research_tickets": {
+        "cadence": "<=72 scheduled-origin tickets/week (~10.29/day) plus explicit human-convened meetings",
+        "growth_per_day": "local PG16 fixture 3203 JSONB-text B/ticket (~4.12 KB/day at 1/mtg, ~32.95 KB/day at 8/mtg); lifetime payload ceiling 256 KiB/ticket (<=2.58 MiB/day scheduled); WAL/MVCC unmeasured (RC3)",
+        "cap": "ticket <=262144 encoded JSON B, <=256 history entries, <=8 tickets/tenant/origin; no global count/time retention cap",
+        "cleanup": "no deletion or backfill; open obligations retained across periods; full-table maintenance RC3 WP3.1"
+      },
+      "research.research_notes": {
+        "cadence": "explicit immutable meeting-bound note POST or inline submit/provide_input; <=128 notes/ticket",
+        "growth_per_day": "local fixture 539 B/note (~693 B/day at 1 action x 1 note, ~5.54 KB/day at 8 x 1); lifetime ceiling <=20.58 MiB/day scheduled (128 x 16 KiB/ticket)",
+        "cap": "command <=16384 B, body <=12000 chars, <=8 source refs, <=128 notes/tenant/ticket; whole table unbounded",
+        "cleanup": "no automatic pruning of immutable evidence; archival/cleanup RC3 WP3.1"
+      }
+    },
+    "prompt_byte_delta_unchanged_from_04ef2e81f8": {
+      "round_1": {"before": 7161, "after": 7467, "delta": 306},
+      "round_2": {"before": 8465, "after": 8912, "delta": 447},
+      "round_3": {"before": 7407, "after": 7713, "delta": 306},
+      "synthesis": {"before": 12588, "after": 13742, "delta": 1154}
     }
   },
   "review_independence": {
@@ -150,10 +201,11 @@
     "distinct_model_families": true
   },
   "residual_findings_and_non_claims": [
+    "Residual from #9404: Research._saved_artifact_read_model single-item GET returns catalog metadata only, so a title cannot be treated as a usable observation; the existing human inbox MeetingActionResponseCard submits evidenceNote title and body onto the original ticket without expanding generic artifact read permissions.",
+    "Whole-writer historical retention and cleanup for consult_lifecycle_events.jsonl, the Postgres lifecycle table, meeting_output_dispatches.json, research.research_tickets, and research.research_notes remain open under RC3 WP3.1 with no verified overall cleanup bound.",
     "Historical hosted open tickets rt-action-02c80692d05b699eefcffe7e2a8ee4dc, rt-action-b3e25109423851684165670a92f1b1ee, rt-action-38669f98db72b8a229f1184019a93b39, and rt-action-c8339fe7293fd39058934e943e6de3fe belong to PERSONA-MEETING-ORIGINAL-SOURCE-RECOVERY-20261226; this task performs no historical data mutation.",
     "Original ticket revision history proof belongs to MEETING-ACTION-REVISION-READBACK-20261226.",
     "Post-wait disconnect handling and UI display belong to CONSULT-WAIT-RECOVERY-20261227; wait-state behavior is preserved untouched.",
-    "PostgreSQL-backed real-owner tests in test_persona_meeting_action_loop.py require RESEARCH_MEETING_TEST_DSN and are reported separately as skipped when unset (never counted as passed).",
     "No hosted deployment, write, or live model turn was performed; passive observation of future natural hosted occurrences is non-blocking operational monitoring per the 2026-12-20 rule."
   ]
 }

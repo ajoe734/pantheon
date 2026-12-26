@@ -2057,3 +2057,40 @@ def test_read_meeting_actions_ignores_legacy_completed_lanes_and_keeps_bounds(
     assert seen_states == ["open,in_progress,waiting_for_input,returned", "submitted", "accepted"]
     assert res["scan"]["completed_lanes"] == []
     assert res["scan"]["page_tokens"] == {"outstanding": "scope:rt-action-" + "1" * 32}
+
+
+def test_partition_action_source_refs_preserves_order_and_deduplicates() -> None:
+    from services.consultation.meeting_outputs import partition_action_source_refs, prior_work_visible_refs
+
+    tid = "rt-action-02c80692d05b699eefcffe7e2a8ee4dc"
+    meeting = {
+        "tenant_id": "tenant-a",
+        "prior_actions": [{"action_id": tid, "ticket_id": tid}],
+        "case_file": {
+            "groups": {
+                "facts": {
+                    "items": [
+                        {"item_id": "facts:pool:p1@1", "kind": "strategy_pool"},
+                        {"item_id": "facts:custom-prior", "source_kind": "meeting_action"},
+                    ]
+                }
+            }
+        },
+    }
+    known_items, known_ids = prior_work_visible_refs(meeting)
+    assert known_items == {"facts:custom-prior"}
+    assert known_ids == {tid}
+    prior, non_prior = partition_action_source_refs(
+        [
+            " facts:pool:p1@1 ",
+            f"meeting_action:{tid}",
+            "facts:pool:p1@1",
+            "facts:custom-prior",
+            "facts:registry:r1",
+            tid,
+            f"meeting_action:{tid}",
+        ],
+        meeting,
+    )
+    assert prior == [f"meeting_action:{tid}", "facts:custom-prior", tid]
+    assert non_prior == ["facts:pool:p1@1", "facts:registry:r1"]

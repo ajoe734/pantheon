@@ -3183,8 +3183,22 @@ def test_paged_research_ticket_source_is_unresolved_without_owner_lookup(
     assert actions == [{**independent, 'state': 'dispatch_pending'}] and reviews == []
     assert rejected == [
         {'index': 0, 'reason': reason},
-        {'index': 2, 'reason': 'prior_submission_not_source_support'},
-        {'index': 3, 'reason': 'prior_submission_not_source_support'},
+        {
+            'index': 2,
+            'reason': 'prior_submission_not_source_support',
+            'source_action_id': 'sole-prior-work',
+            'valid_source_refs': [],
+            'prior_work_refs': [citation],
+        },
+        {
+            'index': 3,
+            'reason': 'prior_submission_not_source_support',
+            'source_action_id': 'mixed-prior-work',
+            'valid_source_refs': [
+                {'kind': 'meeting_case_item', 'artifact_id': 'facts:source', 'meeting_id': 'paged-source'}
+            ],
+            'prior_work_refs': [citation],
+        },
     ]
     assert owner.requests == []  # No existence oracle or continuation scan.
     # An older frozen response reaches the same guard, then closes/retries using
@@ -6148,11 +6162,42 @@ def test_new_action_rejects_sole_and_mixed_prior_work_refs_while_preserving_disc
         {'actions': raw_actions, 'action_reviews': [review]}, meeting, exec_allowed)
     assert [a['source_action_id'] for a in actions] == ['valid-sibling', 'valid-human']
     assert len(reviews) == 1 and reviews[0]['action_id'] == t_9787
+    prov_pool = {
+        'kind': 'meeting_case_item',
+        'artifact_id': 'facts:strategy_pool:pool-1@14',
+        'meeting_id': 'mtg-mixed',
+        'case_file_id': 'cf-mixed',
+        'checksum': digest,
+    }
     assert rejected == [
-        {'index': 0, 'reason': 'prior_submission_not_source_support'},
-        {'index': 1, 'reason': 'prior_submission_not_source_support'},
-        {'index': 2, 'reason': 'prior_submission_not_source_support'},
-        {'index': 3, 'reason': 'prior_submission_not_source_support'},
+        {
+            'index': 0,
+            'reason': 'prior_submission_not_source_support',
+            'source_action_id': 'sole-prior',
+            'valid_source_refs': [],
+            'prior_work_refs': [f'meeting_action:{t_9787}'],
+        },
+        {
+            'index': 1,
+            'reason': 'prior_submission_not_source_support',
+            'source_action_id': 'mixed-prior',
+            'valid_source_refs': [prov_pool],
+            'prior_work_refs': [f'meeting_action:{t_9787}'],
+        },
+        {
+            'index': 2,
+            'reason': 'prior_submission_not_source_support',
+            'source_action_id': 'ticket-fact',
+            'valid_source_refs': [],
+            'prior_work_refs': [f'facts:meeting_action_ticket:{t_9787}'],
+        },
+        {
+            'index': 3,
+            'reason': 'prior_submission_not_source_support',
+            'source_action_id': 'result-fact',
+            'valid_source_refs': [],
+            'prior_work_refs': [f'facts:meeting_action_result:{t_9787}'],
+        },
         {'index': 4, 'reason': 'invalid_action_source_refs'},
     ]
     for adopted in actions:
@@ -6197,8 +6242,23 @@ def test_round2_wait_for_evidence_rejects_prior_work_source_refs_and_allows_exis
         allowed_case_ids=exec_allowed, calls_made=2, max_calls=16,
     )
     assert bad_wait is None
-    assert meeting['wait_decision_rejected'][-1]['rejected'] == [
-        {'index': 0, 'reason': 'prior_submission_not_source_support'}]
+    assert meeting['wait_decision_rejected'][-1] == {
+        'reason': 'invalid_wait_action',
+        'source_action_id': 'wait-r2-mtg-wait-src',
+        'rejected': [{
+            'index': 0,
+            'reason': 'prior_submission_not_source_support',
+            'source_action_id': 'wait-r2-mtg-wait-src',
+            'valid_source_refs': [{
+                'kind': 'meeting_case_item',
+                'artifact_id': 'facts:pool@1',
+                'meeting_id': 'mtg-wait-src',
+                'case_file_id': 'cf-wait',
+                'checksum': 'a' * 64,
+            }],
+            'prior_work_refs': [f'meeting_action:{t_9787}'],
+        }],
+    }
     # Existing ticket_id wait remains intact.
     ok_wait = meetings_mod._build_in_round_wait_state(
         meeting=meeting,
@@ -6210,3 +6270,239 @@ def test_round2_wait_for_evidence_rejects_prior_work_source_refs_and_allows_exis
         allowed_case_ids=exec_allowed, calls_made=2, max_calls=16,
     )
     assert ok_wait is not None and ok_wait['ticket_id'] == t_9787
+
+
+def test_formal_flow_sole_rejected_mixed_action_closes_without_actions_adopted(
+        stack, monkeypatch, tmp_path):
+    """Formal execute_persona_meeting: sole mixed facts + meeting_action closes completed_no_proposal."""
+    from dataclasses import replace
+
+    monkeypatch.setenv('PANTHEON_RESEARCH_JWT_SECRET', 'test-action-secret-with-enough-length')
+    monkeypatch.setattr(meetings_mod, '_write_meeting_memory', lambda **kwargs: ([], None))
+    monkeypatch.setattr(meetings_mod, 'build_participant_pre_read', lambda **kwargs: [])
+    monkeypatch.setattr(meetings_mod, '_participant_action_capability',
+                        lambda tenant, pid, datasets=None: {
+                            'persona_id': pid, 'status': 'allowed',
+                            'can_receive_persona_action': True, 'allowed_deliverables': ['research_note'],
+                        })
+    t_prior = 'rt-action-978778a2e816de5292558b64c31fb79e'
+    unauth_fact = 'facts:private-secret-leak'
+    foreign_ticket = 'rt-action-' + 'f' * 32
+    owner = _ActionResearchBoundary()
+    owner.tickets[t_prior] = {
+        'ticket_id': t_prior, 'action_id': t_prior, 'tenant_id': TENANT,
+        'owner': 'persona-alpha', 'assignee': 'persona-alpha', 'reviewer_id': 'consultation-svc',
+        'action_state': 'submitted', 'revision': 5,
+        '_source': (TENANT, 'mtg-prev', 'prev-1'),
+        'meeting_action': {
+            'meeting_id': 'mtg-prev', 'source_action_id': 'prev-1',
+            'meeting_type': 'MT-1', 'subject_ref': 'pool:persona-alpha',
+            'assignee_kind': 'persona', 'deliverable': 'Prior deliverable',
+            'acceptance_criterion': 'Prior criterion', 'reviewer_id': 'consultation-svc',
+        },
+        'evidence_refs': [{'kind': 'research_note', 'artifact_id': 'n-prev-5', 'checksum': 'b' * 64, 'tenant_id': TENANT}],
+        'lifecycle_history': [],
+    }
+    owner.notes['n-prev-5'] = {
+        'note_id': 'n-prev-5', 'title': 'Prior note', 'body': 'Submitted note body',
+        'source_refs': [], '_meeting_digest': 'b' * 64,
+        '_meeting_binding': {'tenant_id': TENANT, 'ticket_id': t_prior},
+    }
+    created = open_persona_meeting(
+        base_url=stack['api_url'], token=SERVICE_TOKEN, tenant_id=TENANT,
+        meeting_type='MT-1', topic='Mixed sole rejection check',
+        convened_by={'kind': 'persona', 'id': 'persona-alpha'}, subject_ref='persona:persona-alpha',
+        participants=['persona-alpha', 'persona-risk-officer'],
+        idempotency_key='sole-mixed-reject', iso_week='2026-W52')
+    cfg = stack['cfg']
+    provider = HttpContributionProvider(endpoint=cfg.provider_url, bearer_token=cfg.provider_token,
+        service_actor=cfg.provider_service_actor, timeout_seconds=cfg.timeout_seconds)
+    real_obtain = HttpContributionProvider.obtain
+
+    def custom_obtain(self, *, tenant_id, request, participant_scope=''):
+        base = real_obtain(self, tenant_id=tenant_id, request=request, participant_scope=participant_scope)
+        ctx = request.get('meeting') or {}
+        if ctx.get('phase') == 'synthesis':
+            case = request.get('case_file') or {}
+            fact_id = next(
+                i['item_id'] for g in (case.get('groups') or {}).values()
+                for i in g.get('items') or []
+                if i.get('item_id') and not str(i['item_id']).startswith(('meeting_action:', 'facts:meeting_action_'))
+            )
+            ev = dict(base.event_content or {})
+            ev['synthesis'] = {
+                'summary': 'Attempted one mixed action plus one valid return review',
+                'outcome': 'actions_adopted',
+                'proposals': [],
+                'actions': [{
+                    **_adopted_action(fact_id, source='sole-mixed-op'),
+                    'source_refs': [fact_id, f'meeting_action:{t_prior}', unauth_fact, foreign_ticket],
+                }],
+                'action_reviews': [{
+                    'action_id': t_prior, 'submitted_revision': 5, 'decision': 'return',
+                    'reason': 'Add missing baseline numbers',
+                    'acceptance_criterion': 'Prior criterion',
+                    'evidence_refs': [{'artifact_id': 'n-prev-5'}],
+                }],
+            }
+            return replace(base, event_content=ev)
+        return base
+
+    monkeypatch.setattr(HttpContributionProvider, 'obtain', custom_obtain)
+    with output_routing_context(transport=owner, store_path=tmp_path / 'sole-mixed.json'):
+        closed = meetings_mod.execute_persona_meeting(
+            store=consultation_main.store, meeting_id=created['meeting_id'],
+            tenant_id=TENANT, provider=provider)
+    assert closed['status'] == 'closed'
+    assert closed['outcome'] == 'completed_no_proposal'
+    assert closed['synthesis']['outcome'] == 'completed_no_proposal'
+    assert closed['synthesis']['actions'] == []
+    assert closed['actions'] == []
+    assert len([r for r in owner.requests if r[0] == 'POST']) == 0
+    assert owner.tickets[t_prior]['action_state'] == 'returned'
+    assert closed['action_review_dispatches'][0]['status'] == 'recorded'
+    rej, = closed['synthesis']['rejected_actions']
+    assert rej['reason'] == 'prior_submission_not_source_support'
+    assert rej['source_action_id'] == 'sole-mixed-op'
+    assert rej['prior_work_refs'] == [f'meeting_action:{t_prior}']
+    assert rej['unscreened_ref_count'] == 2
+    assert len(rej['valid_source_refs']) == 1
+    assert rej['valid_source_refs'][0]['kind'] == 'meeting_case_item'
+    assert rej['valid_source_refs'][0]['meeting_id'] == created['meeting_id']
+    assert rej['valid_source_refs'][0]['case_file_id'] == closed['case_file']['case_file_id']
+    assert rej['valid_source_refs'][0]['checksum'] == closed['case_file']['digest']
+    serialized = json.dumps(rej)
+    assert unauth_fact not in serialized and foreign_ticket not in serialized
+
+
+def test_formal_flow_distinct_facts_with_same_prior_ticket_stay_distinct_in_adoption_and_round2_wait(
+        stack, monkeypatch, tmp_path):
+    """Two distinct legal facts paired with the same prior ticket produce distinct rejection records."""
+    from dataclasses import replace
+
+    monkeypatch.setenv('PANTHEON_RESEARCH_JWT_SECRET', 'test-action-secret-with-enough-length')
+    monkeypatch.setattr(meetings_mod, '_write_meeting_memory', lambda **kwargs: ([], None))
+    monkeypatch.setattr(meetings_mod, 'build_participant_pre_read', lambda **kwargs: [])
+    monkeypatch.setattr(meetings_mod, '_participant_action_capability',
+                        lambda tenant, pid, datasets=None: {
+                            'persona_id': pid, 'status': 'allowed',
+                            'can_receive_persona_action': True, 'allowed_deliverables': ['research_note'],
+                        })
+    t_prior = 'rt-action-02c80692d05b699eefcffe7e2a8ee4dc'
+    owner = _ActionResearchBoundary()
+    owner.tickets[t_prior] = {
+        'ticket_id': t_prior, 'action_id': t_prior, 'tenant_id': TENANT,
+        'owner': 'persona-alpha', 'assignee': 'persona-alpha', 'reviewer_id': 'consultation-svc',
+        'action_state': 'submitted', 'revision': 5,
+        '_source': (TENANT, 'mtg-prev', 'prev-1'),
+        'meeting_action': {
+            'meeting_id': 'mtg-prev', 'source_action_id': 'prev-1',
+            'meeting_type': 'MT-1', 'subject_ref': 'pool:persona-alpha',
+            'assignee_kind': 'persona', 'deliverable': 'Prior deliverable',
+            'acceptance_criterion': 'Prior criterion', 'reviewer_id': 'consultation-svc',
+        },
+        'evidence_refs': [{'kind': 'research_note', 'artifact_id': 'n-prev-5', 'checksum': 'b' * 64, 'tenant_id': TENANT}],
+        'lifecycle_history': [],
+    }
+    owner.notes['n-prev-5'] = {
+        'note_id': 'n-prev-5', 'title': 'Prior note', 'body': 'Submitted note body',
+        'source_refs': [], '_meeting_digest': 'b' * 64,
+        '_meeting_binding': {'tenant_id': TENANT, 'ticket_id': t_prior},
+    }
+    fact_a = 'facts:distinct-a'
+    fact_b = 'facts:distinct-b'
+    mid = _open_chair_timing_meeting(stack, new_evidence=[])
+    stored = consultation_main.store.get_meeting(mid)
+    stored['case_file'].setdefault('groups', {}).setdefault('facts', {'items': []})['items'].extend([
+        {'item_id': fact_a, 'excerpt': 'Distinct pool observation A'},
+        {'item_id': fact_b, 'excerpt': 'Distinct pool observation B'},
+    ])
+    stored['case_file']['groups']['facts']['items'].append(
+        {'item_id': f'facts:private-hidden', 'visibility': 'private', 'excerpt': 'secret'}
+    )
+    consultation_main.store.put_meeting(stored)
+
+    cfg = stack['cfg']
+    provider = HttpContributionProvider(endpoint=cfg.provider_url, bearer_token=cfg.provider_token,
+        service_actor=cfg.provider_service_actor, timeout_seconds=cfg.timeout_seconds)
+    real_obtain = HttpContributionProvider.obtain
+
+    def custom_obtain(self, *, tenant_id, request, participant_scope=''):
+        base = real_obtain(self, tenant_id=tenant_id, request=request, participant_scope=participant_scope)
+        ctx = request.get('meeting') or {}
+        if ctx.get('phase') == 'synthesis':
+            ev = dict(base.event_content or {})
+            ev['synthesis'] = {
+                'summary': 'Two distinct mixed facts, one valid sibling, one valid review',
+                'outcome': 'actions_adopted',
+                'proposals': [],
+                'actions': [
+                    {**_adopted_action(fact_a, source='mix-a'),
+                     'source_refs': [fact_a, f'meeting_action:{t_prior}', 'facts:private-hidden']},
+                    {**_adopted_action(fact_b, source='mix-b'),
+                     'source_refs': [fact_b, f'meeting_action:{t_prior}']},
+                    _adopted_action(fact_a, source='valid-sibling'),
+                ],
+                'action_reviews': [{
+                    'action_id': t_prior, 'submitted_revision': 5, 'decision': 'return',
+                    'reason': 'Return with original note',
+                    'acceptance_criterion': 'Prior criterion',
+                    'evidence_refs': [{'artifact_id': 'n-prev-5'}],
+                }],
+            }
+            return replace(base, event_content=ev)
+        return base
+
+    monkeypatch.setattr(HttpContributionProvider, 'obtain', custom_obtain)
+    with output_routing_context(transport=owner, store_path=tmp_path / 'distinct-facts.json'):
+        closed = meetings_mod.execute_persona_meeting(
+            store=consultation_main.store, meeting_id=mid, tenant_id=TENANT, provider=provider)
+    assert closed['status'] == 'closed'
+    assert closed['outcome'] == 'actions_adopted'
+    assert [a['source_action_id'] for a in closed['actions']] == ['valid-sibling']
+    assert len([r for r in owner.requests if r[0] == 'POST']) == 1
+    assert owner.tickets[t_prior]['action_state'] == 'returned'
+    assert closed['action_review_dispatches'][0]['status'] == 'recorded'
+    rej_a, rej_b = closed['synthesis']['rejected_actions']
+    assert rej_a != rej_b
+    assert rej_a['source_action_id'] == 'mix-a' and rej_b['source_action_id'] == 'mix-b'
+    assert rej_a['valid_source_refs'][0]['artifact_id'] == fact_a
+    assert rej_b['valid_source_refs'][0]['artifact_id'] == fact_b
+    assert rej_a['prior_work_refs'] == rej_b['prior_work_refs'] == [f'meeting_action:{t_prior}']
+    assert rej_a['unscreened_ref_count'] == 1
+    assert 'private-hidden' not in json.dumps(rej_a)
+
+    # Round-2 wait_for_evidence with the same two distinct legal facts + same prior ticket.
+    wait_meeting = {
+        'tenant_id': TENANT, 'meeting_id': 'mtg-wait-distinct',
+        'meeting_series': {'meeting_type': 'MT-1', 'subject_ref': 'pool:persona-alpha'},
+        'case_file': copy.deepcopy(closed['case_file']),
+        'prior_actions': [{'action_id': t_prior, 'ticket_id': t_prior, 'state': 'submitted'}],
+        'participant_action_capabilities': [{
+            'persona_id': 'persona-alpha', 'status': 'allowed',
+            'can_receive_persona_action': True, 'allowed_deliverables': ['research_note'],
+        }],
+    }
+    exec_allowed = meetings_mod._executable_action_source_ids(wait_meeting['case_file'])
+    for label, fid in (('wait-mix-a', fact_a), ('wait-mix-b', fact_b)):
+        res = meetings_mod._build_in_round_wait_state(
+            meeting=wait_meeting,
+            chair_decision={
+                'decision': 'wait_for_evidence',
+                'reason': f'Wait for {label}',
+                'wait_for': {
+                    'source_action_id': label, 'question': f'Q {label}',
+                    'assignee': 'persona-alpha', 'assignee_kind': 'persona',
+                    'acceptance_criterion': 'Crit', 'source_refs': [fid, f'meeting_action:{t_prior}'],
+                    'wait_seconds': 300,
+                },
+            },
+            allowed_case_ids=exec_allowed, calls_made=2, max_calls=16,
+        )
+        assert res is None
+    w_a, w_b = wait_meeting['wait_decision_rejected']
+    assert w_a != w_b
+    assert w_a['source_action_id'] == 'wait-mix-a' and w_b['source_action_id'] == 'wait-mix-b'
+    assert w_a['rejected'][0]['valid_source_refs'][0]['artifact_id'] == fact_a
+    assert w_b['rejected'][0]['valid_source_refs'][0]['artifact_id'] == fact_b
+    assert w_a['rejected'][0]['prior_work_refs'] == w_b['rejected'][0]['prior_work_refs'] == [f'meeting_action:{t_prior}']
