@@ -1364,12 +1364,30 @@ def test_panel_records_rejection_detail_on_memo_sends_contract_and_issued_resear
 
 
 # Exercise the real Consultation HTTP owner, adapter and on-disk workflow through restart.
-from services.consultation.tests.test_persona_meetings import (  # noqa: E402
-    _api_memos,
-    _open_chair_timing_meeting,
-    _tick,
-    stack as chair_stack,
-)
+# Import test_persona_meetings lazily so conftest.py's per-file module snapshot
+# captures consultation_provider when test_persona_meetings.py itself is collected.
+def _tpm():
+    from services.consultation.tests import test_persona_meetings as tpm
+
+    return tpm
+
+
+@pytest.fixture
+def chair_stack(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, request: pytest.FixtureRequest):
+    yield from _tpm().stack.__wrapped__(tmp_path, monkeypatch, request)
+
+
+def _chair_open_meeting(stack: dict[str, Any], *, new_evidence: list[dict[str, Any]]) -> str:
+    return _tpm()._open_chair_timing_meeting(stack, new_evidence=new_evidence)
+
+
+def _chair_tick(stack: dict[str, Any]) -> dict[str, Any]:
+    return _tpm()._tick(stack)
+
+
+def _chair_api_memos(stack: dict[str, Any], request_id: str) -> list[dict[str, Any]]:
+    return _tpm()._api_memos(stack, request_id)
+
 
 _WAIT_TICKET = "rt-action-chair-recovery"
 _REFUSED = "<urlopen error [Errno 111] Connection refused>"
@@ -1379,7 +1397,7 @@ _REFUSED = "<urlopen error [Errno 111] Connection refused>"
 def parked_chair(chair_stack, monkeypatch):
     from services.consultation import meeting_outputs
 
-    mid = _open_chair_timing_meeting(chair_stack, new_evidence=[])
+    mid = _chair_open_meeting(chair_stack, new_evidence=[])
     scopes = []
     obtain = HttpContributionProvider.obtain
 
@@ -1394,7 +1412,7 @@ def parked_chair(chair_stack, monkeypatch):
 
     monkeypatch.setattr(HttpContributionProvider, "obtain", ask)
     monkeypatch.setattr(meeting_outputs, "_action_request", lambda *args, **kw: {})
-    assert _tick(chair_stack)["waiting"] == 1
+    assert _chair_tick(chair_stack)["waiting"] == 1
     scopes.clear()
     config = chair_stack["cfg"]
     key = dict(tenant_id=config.tenant_id, request_id=mid)
@@ -1404,7 +1422,7 @@ def parked_chair(chair_stack, monkeypatch):
         def refused(*args):
             raise urllib.error.URLError(ConnectionRefusedError(111, "Connection refused"))
         offline.setattr(wf, "_api_get", refused)
-        result = _tick(chair_stack)
+        result = _chair_tick(chair_stack)
         assert (result["blocked"], result["dead_lettered"]) == (2, 1)
     row = state.get(**key)
     assert row["phase"] == "waiting_for_evidence" and row["blocked_count"] == 3
@@ -1429,7 +1447,7 @@ def test_parked_failure_visibility(parked_chair):
         assert item["meeting_id"] == mid and item["effective_status"] == "execution_failed"
     journal = consultation_main.store.lifecycle_log_path
     size = journal.stat().st_size
-    assert _tick(stack)["waiting"] == 1
+    assert _chair_tick(stack)["waiting"] == 1
     assert journal.stat().st_size == size
     [active] = wf._api_get(cfg, base + "?status=upcoming")["items"]
     assert active["effective_status"] == "waiting_for_evidence"
@@ -1457,20 +1475,174 @@ def test_stranded_chair_timeout_publishes_once(parked_chair):
         assert len(turn["positions"]) == 2
     consultation_main.store.put_meeting(meeting)
     consultation_main.store = ConsultationStore(str(consultation_main.store.data_dir))
-    result = _tick(stack)
+    result = _chair_tick(stack)
     assert result["completed"] == 1, result
     assert state.get(**key)["attempt_count"] == 1921 and state.get(**key)["replay_count"] == 1
     assert wf._api_get(cfg, path)["status"] == "published"
-    assert len(_api_memos(stack, mid)) == 2
+    assert len(_chair_api_memos(stack, mid)) == 2
     closed = consultation_main.store.get_meeting(mid)
     assert closed["status"] == "closed" and closed["rounds"] == meeting["rounds"]
     assert closed["wait_state"]["status"] == "timed_out"
     assert closed["wait_state"]["ticket_id"] == _WAIT_TICKET
-    assert _tick(stack)["completed"] == 0
+    assert _chair_tick(stack)["completed"] == 0
     assert len(scopes) == 1 and ":synthesis" in scopes[0]
 
 
-@pytest.mark.parametrize("delivery", ["timely", "late", "foreign", "unrelated", "stale", "changed"])
+@pytest.mark.parametrize("mode", ["timed_out", "resumed_before_r3", "resumed_after_r3"])
+def test_post_resume_outage_recovers_continuing_wait_once(parked_chair, monkeypatch, mode):
+    from services.consultation import meeting_outputs
+
+    stack, mid, scopes = parked_chair
+    cfg = stack["cfg"]
+    store = consultation_main.store
+    state = WorkflowStateStore(cfg.state_path)
+    key = dict(tenant_id=cfg.tenant_id, request_id=mid)
+    meeting = store.get_meeting(mid)
+    meeting["created_at"] = "2026-01-01T09:50:00Z"
+    meeting["prior_actions"] = [{"action_id": _WAIT_TICKET, "state": "open", "revision": 1}]
+    meeting["wait_state"].update(started_at="2026-01-01T10:00:00Z", deadline_at="2026-01-01T11:00:00Z")
+    original_rounds = json.loads(json.dumps(meeting["rounds"]))
+    store.put_meeting(meeting)
+
+    wf._EXHAUSTION_RECORDED.clear()
+    wf._record_recovery_exhausted(cfg, state.get(**key))
+    assert wf._api_get(cfg, f"/api/consult/requests/{mid}")["status"] == "failed"
+
+    real_dispatch = meeting_outputs.dispatch_meeting_actions
+    dispatches: list[Any] = []
+
+    def track_dispatch(mtg, *a, **kw):
+        actions = list((mtg.get("synthesis") or {}).get("actions") or [])
+        out = real_dispatch(mtg, *a, **kw)
+        if actions or out:
+            dispatches.append((actions, out))
+        return out
+
+    monkeypatch.setattr(meeting_outputs, "dispatch_meeting_actions", track_dispatch)
+    if mode != "timed_out":
+        checksum = "b" * 64
+
+        def owner(method, path, tenant, **kwargs):
+            assert method == "GET" and tenant == cfg.tenant_id
+            if path == "/api/research/tickets/" + _WAIT_TICKET:
+                return {
+                    "tenant_id": tenant,
+                    "ticket_id": _WAIT_TICKET,
+                    "meeting_action": {**meeting["meeting_series"], "meeting_id": mid,
+                                       "acceptance_criterion": "check returns", "deliverable": "note"},
+                    "action_state": "submitted", "revision": 1, "owner": "persona-alpha",
+                    "submitted_at": "2026-01-01T10:30:00Z",
+                    "evidence_refs": [{"kind": "research_note", "artifact_id": "note-cont",
+                                       "checksum": checksum, "tenant_id": tenant}],
+                }
+            assert path == "/api/research/notes/note-cont"
+            return {"title": "Check", "body": "Timely evidence", "source_refs": [],
+                    "_meeting_binding": {"tenant_id": tenant, "ticket_id": _WAIT_TICKET},
+                    "_meeting_digest": checksum}
+
+        monkeypatch.setattr(meeting_outputs, "_action_request", owner)
+
+    real_post = wf._api_post
+    real_get = wf._api_get
+    outage_started = False
+
+    def fail_after_resume_sync(config, path, payload):
+        nonlocal outage_started
+        if outage_started:
+            raise urllib.error.URLError(ConnectionRefusedError(111, "Connection refused"))
+        out = real_post(config, path, payload)
+        mtg = payload.get("meeting")
+        if path.endswith("/sync") and isinstance(mtg, dict) and mtg.get("status") == "in_round":
+            wait_now = mtg.get("wait_state") or {}
+            if wait_now.get("resumed_once") is True:
+                if mode == "resumed_after_r3":
+                    if mtg.get("round") == 3:
+                        outage_started = True
+                        raise urllib.error.URLError(ConnectionRefusedError(111, "Connection refused"))
+                else:
+                    outage_started = True
+                    raise urllib.error.URLError(ConnectionRefusedError(111, "Connection refused"))
+        return out
+
+    def get_during_outage(config, path):
+        if outage_started:
+            raise urllib.error.URLError(ConnectionRefusedError(111, "Connection refused"))
+        return real_get(config, path)
+
+    with monkeypatch.context() as crash:
+        crash.setattr(wf, "_api_post", fail_after_resume_sync)
+        crash.setattr(wf, "_api_get", get_during_outage)
+        # First tick redrives (replay_count=1), accepts resume_wait & in_round sync,
+        # then hits Connection refused.
+        first = _chair_tick(stack)
+        assert outage_started and first["blocked"] >= 1, first
+        # Drain remaining retries during the same outage so the row lands in dead_letter.
+        for _ in range(3):
+            if state.get(**key)["status"] == "dead_letter":
+                break
+            _chair_tick(stack)
+
+    dead = state.get(**key)
+    assert dead["status"] == "dead_letter"
+    assert dead["phase"] == "waiting_for_evidence"
+    assert dead["blocked_count"] == 3
+    assert dead["replay_count"] == 1
+    assert dead["last_error"] == _REFUSED
+    assert not wf.recovery_exhausted(dead)
+
+    # Owner already persisted in_round/resumed_once=True and in_progress request.
+    persisted = store.get_meeting(mid)
+    assert persisted["status"] == "in_round"
+    assert persisted["wait_state"]["resumed_once"] is True
+    assert persisted["wait_state"]["status"] == ("timed_out" if mode == "timed_out" else "resumed")
+    assert wf._api_get(cfg, f"/api/consult/requests/{mid}")["status"] == "in_progress"
+    if mode == "resumed_after_r3":
+        assert persisted["round"] == 3 and persisted.get("evidence_cutoff")
+
+    # Failure visibility remains truthful while stranded in_round.
+    base = "/api/consult/meetings"
+    assert wf._api_get(cfg, f"{base}/{mid}")["effective_status"] == "execution_failed"
+    assert wf._api_get(cfg, base + "?status=upcoming")["summary"]["dead_letter_count"] == 1
+    assert [it["meeting_id"] for it in wf._api_get(cfg, base + "?status=execution_failed")["items"]] == [mid]
+    assert [it["meeting_id"] for it in wf._api_get(cfg, base + "?status=open&include_failed=true")["items"]] == [mid]
+
+    # Restart both stores, clear prior scopes, restore health and recover once.
+    consultation_main.store = ConsultationStore(str(store.data_dir))
+    state = WorkflowStateStore(cfg.state_path)
+    scopes.clear()
+    recovered = _chair_tick(stack)
+    assert recovered["completed"] == 1, recovered
+    after = state.get(**key)
+    assert after["status"] == "completed" and after["replay_count"] == 2
+    assert wf._api_get(cfg, f"/api/consult/requests/{mid}")["status"] == "published"
+    assert len(_chair_api_memos(stack, mid)) == 2
+    closed = consultation_main.store.get_meeting(mid)
+    assert closed["status"] == "closed"
+    assert closed["rounds"][:2] == original_rounds
+    assert not any(":round1" in s or ":round2" in s for s in scopes)
+    assert not dispatches
+    if mode == "timed_out":
+        assert closed["wait_state"]["status"] == "timed_out"
+        assert closed["round"] == 2
+        assert not any(":round3" in s for s in scopes)
+        assert sum(":synthesis" in s for s in scopes) == 1
+    elif mode == "resumed_before_r3":
+        assert closed["wait_state"]["status"] == "resumed"
+        assert [r["round"] for r in closed["rounds"]] == [1, 2, 3]
+        assert sum(":round3" in s for s in scopes) == len(meeting["participants"])
+        assert sum(":synthesis" in s for s in scopes) == 1
+    else:
+        assert closed["wait_state"]["status"] == "resumed"
+        assert [r["round"] for r in closed["rounds"]] == [1, 2, 3]
+        assert not any(":round3" in s for s in scopes)
+        assert sum(":synthesis" in s for s in scopes) == 1
+    assert _chair_tick(stack)["completed"] == 0
+
+
+@pytest.mark.parametrize(
+    "delivery",
+    ["during_rounds", "timely", "late", "foreign", "unrelated", "stale", "already_submitted", "changed"],
+)
 def test_recovered_wait_uses_only_verified_timely_return(parked_chair, monkeypatch, delivery):
     from services.consultation import meeting_outputs
     from services.consultation.meetings import MeetingRefusedError, record_chair_new_evidence
@@ -1479,6 +1651,14 @@ def test_recovered_wait_uses_only_verified_timely_return(parked_chair, monkeypat
     cfg = stack["cfg"]
     store = consultation_main.store
     meeting = store.get_meeting(mid)
+    meeting["created_at"] = "2026-01-01T09:50:00Z"
+    meeting["prior_actions"] = [
+        {
+            "action_id": _WAIT_TICKET,
+            "state": "submitted" if delivery == "already_submitted" else "open",
+            "revision": 1,
+        }
+    ]
     meeting["wait_state"].update(started_at="2026-01-01T10:00:00Z", deadline_at="2026-01-01T11:00:00Z")
     store.put_meeting(meeting)
     with pytest.raises(MeetingRefusedError) as late:
@@ -1488,9 +1668,20 @@ def test_recovered_wait_uses_only_verified_timely_return(parked_chair, monkeypat
         )
     assert late.value.status_code == 409
     checksum = "a" * 64
+    real_dispatch = meeting_outputs.dispatch_meeting_actions
+    dispatches: list[Any] = []
+
+    def track_dispatch(mtg, *a, **kw):
+        actions = list((mtg.get("synthesis") or {}).get("actions") or [])
+        out = real_dispatch(mtg, *a, **kw)
+        if actions or out:
+            dispatches.append((actions, out))
+        return out
+
+    monkeypatch.setattr(meeting_outputs, "dispatch_meeting_actions", track_dispatch)
 
     def owner(method, path, tenant, **kwargs):
-        assert tenant == cfg.tenant_id
+        assert method == "GET" and tenant == cfg.tenant_id
         if path == "/api/research/tickets/" + _WAIT_TICKET:
             return {
                 "tenant_id": "another" if delivery == "foreign" else tenant,
@@ -1498,8 +1689,12 @@ def test_recovered_wait_uses_only_verified_timely_return(parked_chair, monkeypat
                 "meeting_action": {**meeting["meeting_series"], "meeting_id": mid,
                                    "acceptance_criterion": "check returns", "deliverable": "note"},
                 "action_state": "submitted", "revision": 1, "owner": "persona-alpha",
-                "submitted_at": {"late": "2026-01-01T11:00:01Z", "stale": "2026-01-01T09:59:00Z"}.get(
-                    delivery, "2026-01-01T18:59:59+08:00"),
+                "submitted_at": {
+                    "during_rounds": "2026-01-01T09:55:00Z",
+                    "already_submitted": "2026-01-01T09:55:00Z",
+                    "late": "2026-01-01T11:00:01Z",
+                    "stale": "2026-01-01T09:49:59Z",
+                }.get(delivery, "2026-01-01T18:59:59+08:00"),
                 "evidence_refs": [{"kind": "research_note", "artifact_id": "note-1",
                                    "checksum": checksum, "tenant_id": tenant}],
             }
@@ -1524,15 +1719,16 @@ def test_recovered_wait_uses_only_verified_timely_return(parked_chair, monkeypat
             first = run_tick(config=replace(cfg, batch_size=1))
             assert first["blocked"] == 1, first
             assert store.get_meeting(mid)["round"] == 3
-    result = _tick(stack)
+    result = _chair_tick(stack)
     assert result["completed"] == 1, result
     closed = store.get_meeting(mid)
     assert closed["rounds"][:2] == meeting["rounds"]
     assert closed["wait_state"]["ticket_id"] == _WAIT_TICKET
     assert closed["wait_state"]["resumed_once"] is True
     assert not any(":round1" in s or ":round2" in s for s in scopes)
-    assert len(_api_memos(stack, mid)) == 2 and _tick(stack)["completed"] == 0
-    if delivery == "timely":
+    assert not dispatches
+    assert len(_chair_api_memos(stack, mid)) == 2 and _chair_tick(stack)["completed"] == 0
+    if delivery in {"timely", "during_rounds"}:
         assert closed["wait_state"]["status"] == "resumed"
         assert [r["round"] for r in closed["rounds"]] == [1, 2, 3]
         assert sum(":round3" in s for s in scopes) == len(meeting["participants"])
@@ -1560,25 +1756,89 @@ def test_wait_probe_never_revives_ineligible_rows_or_spends_budget_offline(parke
     def recover():
         return wf.recover_dead_letters(config=config, state=state, provider=None)
 
+    def restore_row():
+        with state._connect() as db:
+            db.execute(
+                "UPDATE consultation_work_items SET status='dead_letter', phase=?, last_error=?, "
+                "replay_count=?, lease_epoch=?, updated_at=? WHERE tenant_id=? AND request_id=?",
+                (row["phase"], row["last_error"], row["replay_count"], row["lease_epoch"],
+                 row["updated_at"], config.tenant_id, mid),
+            )
+        wf._EXHAUSTION_RECORDED.discard((config.tenant_id, mid))
+
+    # Epoch fencing on exhaust_dead_letter.
+    assert not state.exhaust_dead_letter(
+        **key, reason="wait_recovery_ineligible:stale", expected_epoch=row["lease_epoch"] - 1
+    )
+    assert state.get(**key) == row
+
     with monkeypatch.context() as patch:
         def offline(*args):
             raise urllib.error.URLError("offline")
         patch.setattr(wf, "_api_get", offline)
-        assert recover()["probe_failed"]
-        for req, mtg in [
-            ({"status": "cancelled"}, {}), ({"status": "published"}, {}),
-            ({"status": "failed", "canceled_at": "2026-01-01T00:00:00Z"}, {}),
-            ({"consultation_type": "panel"}, {}), ({"request_id": "other"}, {}),
-            ({"tenant_id": "foreign"}, {}), ({}, {"tenant_id": "foreign"}),
-            ({}, {"rounds": meeting["rounds"][:1]}), ({}, {"status": "closed"}),
-            ({}, {"status": "refused"}), ({}, {"action_decision_frozen": True}),
-            ({}, {"wait_state": {**meeting["wait_state"], "resumed_once": True}}),
-            ({}, {"wait_state": {**meeting["wait_state"], "meeting_id": "other"}}),
+        res = recover()
+        assert res["probe_failed"] and res["redriven"] == [] and res["exhausted"] == []
+        assert not recovery_exhausted(state.get(**key))
+
+        def unavailable(c, path):
+            raise urllib.error.HTTPError(c.api_url + path, 503, "Service Unavailable", {}, None)
+        patch.setattr(wf, "_api_get", unavailable)
+        res = recover()
+        assert res["probe_failed"] and res["redriven"] == [] and res["exhausted"] == []
+        assert not recovery_exhausted(state.get(**key))
+
+        posts: list[tuple[str, Any]] = []
+        patch.setattr(wf, "_api_post", lambda c, path, payload: posts.append((path, payload)) or {})
+
+        # Permanent HTTP 404 exhausts without posting to the owner.
+        def missing(c, path):
+            raise urllib.error.HTTPError(c.api_url + path, 404, "Not Found", {}, None)
+        patch.setattr(wf, "_api_get", missing)
+        res = recover()
+        assert res["redriven"] == [] and res["exhausted"] == [mid] and not posts
+        assert recovery_exhausted(state.get(**key)) and state.get(**key)["replay_count"] == 0
+        restore_row()
+
+        for req, mtg, expect_sync in [
+            ({"status": "cancelled"}, {}, False),
+            ({"status": "published"}, {}, False),
+            ({"status": "failed", "canceled_at": "2026-01-01T00:00:00Z"}, {}, False),
+            ({"consultation_type": "panel"}, {}, True),
+            ({"request_id": "other"}, {}, False),
+            ({"tenant_id": "foreign"}, {}, False),
+            ({}, {"tenant_id": "foreign"}, True),
+            ({}, {"rounds": meeting["rounds"][:1]}, True),
+            ({}, {"status": "closed"}, False),
+            ({}, {"status": "refused"}, True),
+            ({}, {"action_decision_frozen": True}, True),
+            ({}, {"wait_state": {**meeting["wait_state"], "resumed_once": True}}, True),
+            ({}, {"wait_state": {**meeting["wait_state"], "meeting_id": "other"}}, True),
+            ({"status": "failed"}, {"status": "in_round", "wait_state": {
+                **meeting["wait_state"], "resumed_once": True, "status": "timed_out",
+            }}, False),
         ]:
+            posts.clear()
+            gets: list[str] = []
             patch.setattr(wf, "_api_get", lambda c, path: (
-                {**request, **req} if "/requests/" in path else {**meeting, **mtg}
+                gets.append(path) or (
+                    {**request, **req} if "/requests/" in path else {**meeting, **mtg}
+                )
             ))
-            assert recover()["redriven"] == []
+            res = recover()
+            assert res["redriven"] == [] and res["exhausted"] == [mid], (req, mtg, res)
+            cur = state.get(**key)
+            assert recovery_exhausted(cur) and cur["replay_count"] == 0
+            if expect_sync:
+                assert any(p.endswith("/sync") and b.get("request_status") == "failed" for p, b in posts), (req, mtg, posts)
+            else:
+                assert not posts, (req, mtg, posts)
+            # Subsequent tick stops probing the exhausted row completely.
+            gets.clear()
+            posts.clear()
+            assert recover() == {"redriven": [], "exhausted": [mid], "probe_failed": [], "errors": []}
+            assert not gets and not posts
+            restore_row()
+
     assert state.get(**key) == row and not scopes
     assert recover()["redriven"] == [mid]
     claim = state.claim_next(tenant_id=config.tenant_id, lease_owner="other", lease_seconds=30)
@@ -1591,7 +1851,7 @@ def test_wait_probe_never_revives_ineligible_rows_or_spends_budget_offline(parke
     assert recover()["exhausted"] == [mid]
     assert state.get(**key)["replay_count"] == AUTO_REDRIVE_MAX_PER_ITEM
     assert wf._api_get(config, f"/api/consult/requests/{mid}")["status"] == "failed"
-    assert not scopes and not _api_memos(stack, mid)
+    assert not scopes and not _chair_api_memos(stack, mid)
 
 
 def test_wait_redrive_rechecks_cancel_and_rejects_stale_sync(parked_chair):
@@ -1609,9 +1869,9 @@ def test_wait_redrive_rechecks_cancel_and_rejects_stale_sync(parked_chair):
     path = f"/api/consult/requests/{mid}"
     assert wf._api_get(config, path)["status"] == "failed"
     wf._api_post(config, path + "/cancel", {"actor_ref": {"actor_type": "operator", "actor_id": "ops"}})
-    assert _tick(stack)["completed"] == 0
+    assert _chair_tick(stack)["completed"] == 0
     with pytest.raises(urllib.error.HTTPError) as cancelled:
         wf._api_post(config, sync, {"request_status": "published"})
     assert cancelled.value.code == 409
     assert wf._api_get(config, path)["status"] == "cancelled"
-    assert not scopes and not _api_memos(stack, mid)
+    assert not scopes and not _chair_api_memos(stack, mid)

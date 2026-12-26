@@ -4850,9 +4850,11 @@ def _timely_wait_return(meeting: Mapping[str, Any], result: Mapping[str, Any]) -
             or not result.get("evidence_items")):
         return False
     for prior in meeting.get("prior_actions") or []:
-        if (prior.get("action_id") == tid and type(prior.get("revision")) is int
-                and prior["revision"] > revision):
-            return False
+        if prior.get("action_id") == tid and type(prior.get("revision")) is int:
+            if prior["revision"] > revision:
+                return False
+            if prior.get("state") == "submitted" and prior["revision"] == revision:
+                return False
     existing = {entry.get("item_id"): entry for entry in meeting.get("new_evidence") or []}
     for item in result["evidence_items"]:
         item_id = item.get("item_id")
@@ -4864,11 +4866,23 @@ def _timely_wait_return(meeting: Mapping[str, Any], result: Mapping[str, Any]) -
             return False
     deadline = _wait_instant(wait.get("deadline_at"))
     started = _wait_instant(wait.get("started_at"))
+    created = _wait_instant(meeting.get("created_at"))
+    in_round_ids = {
+        str(a.get("ticket_id") or "")
+        for a in (meeting.get("in_round_actions") or [])
+        if isinstance(a, Mapping) and a.get("ticket_id")
+    }
+    if tid in in_round_ids:
+        floor = started
+    elif created and started:
+        floor = min(created, started)
+    else:
+        floor = created or started
     submitted = _wait_instant(snapshot.get("submitted_at"))
     if submitted is None:
         # Legacy receipts without a timestamp are usable only while observed live.
         return "submitted_at" not in snapshot and not _wait_deadline_reached(wait.get("deadline_at"))
-    return bool(deadline and submitted <= deadline and (not started or submitted >= started))
+    return bool(deadline and submitted <= deadline and (not floor or submitted >= floor))
 
 
 def _resolve_wait_deadline(wait_for: Mapping[str, Any]) -> str:

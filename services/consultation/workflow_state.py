@@ -590,6 +590,37 @@ class WorkflowStateStore:
             ).rowcount
         return changed == 1
 
+    def exhaust_dead_letter(
+        self,
+        *,
+        tenant_id: str,
+        request_id: str,
+        reason: str,
+        expected_epoch: int | None = None,
+    ) -> bool:
+        """Mark a dead_letter item permanently ineligible under lease-epoch fencing.
+
+        Preserves status='dead_letter', phase, and truthful replay_count while
+        recording a non-recoverable reason so recovery_exhausted(row) becomes True
+        and future recovery ticks stop probing the row.
+        """
+        now = self._now()
+        clean_reason = str(reason or "wait_recovery_ineligible")[:500]
+        with self._connect() as connection:
+            changed = connection.execute(
+                """
+                UPDATE consultation_work_items
+                   SET last_error = ?,
+                       updated_at = ?
+                 WHERE tenant_id = ?
+                   AND request_id = ?
+                   AND status = 'dead_letter'
+                   AND (? IS NULL OR lease_epoch = ?)
+                """,
+                (clean_reason, now, tenant_id, request_id, expected_epoch, expected_epoch),
+            ).rowcount
+        return changed == 1
+
     def get(self, *, tenant_id: str, request_id: str) -> dict[str, Any] | None:
         with self._connect() as connection:
             row = connection.execute(

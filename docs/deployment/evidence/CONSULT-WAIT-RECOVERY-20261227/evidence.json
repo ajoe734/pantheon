@@ -1,9 +1,17 @@
 {
   "task": "CONSULT-WAIT-RECOVERY-20261227",
-  "owner": "Codex",
+  "owner": "Antigravity",
   "reviewer": "Claude",
   "class": "RC2 WP2.3 Consultation dead-letter recovery, protocol 10.7",
   "scope": "Source and deterministic local verification only. Coordinator owns hosted readback. No hosted data changes, deployment or trading.",
+  "reopen_fixes": {
+    "reopened_head": "47c67ad6d54adfa2b6ffdee6164b88e97bd23af4",
+    "base_synced": "700b404d0f (merged origin/dev 3dd3884dc9)",
+    "continuing_wait_recovery": "Added shared _is_continuing_chair_wait and _wait_checkpoint_eligible in workflow_executor.py used by both _execute_meeting_claim and recover_dead_letters. Continuing checkpoints (in_round, round 2 or 3, wait_state.resumed_once=true, status in {resumed, timed_out}, completed_rounds=[1,2], non-failed request) allow evidence_cutoff set by freeze_evidence before Round 3/synthesis.",
+    "transient_vs_permanent_probe": "recover_dead_letters distinguishes transient probe failures (URLError, non-404 HTTP errors -> probe_failed, row untouched, no replay spent) from permanent ineligibility (HTTP 404, cancelled/published/closed/mismatched/truncated checkpoints -> epoch-fenced WorkflowStateStore.exhaust_dead_letter setting wait_recovery_ineligible:* while keeping truthful replay_count so recovery_exhausted becomes true and future ticks perform zero /requests or /meetings probes). _record_recovery_exhausted never mutates cancelled, published, closed, foreign, or 404 requests, and preserves minimal unit-test stubs omitting tenant_id/request_id.",
+    "timely_wait_return_window": "_timely_wait_return in meetings.py now rejects already-submitted same-revision prior_actions and allows named pre-existing tickets submitted during Rounds 1-2 (floor=min(meeting.created_at, wait.started_at)); in_round_actions keep floor=wait.started_at. Disjoint from PR #9408 hunks.",
+    "ci_isolation_fix": "PR #9403 run 52010970854 Service suites (postgres) failed 18 tests + 1 setup error in test_persona_meetings.py (ModuleNotFoundError: consultation_provider / consult_agent_provisioning) because test_workflow_executor.py imported test_persona_meetings at module top level, poisoning conftest.py IsolatedServiceModule per-file transient snapshot. Replaced with lazy _tpm() helpers in test_workflow_executor.py."
+  },
   "incident": {
     "source": "Dispatch brief for Root 51974486158, f393f43e81",
     "meetings": ["mtg-049ccc0bc8fa829b", "mtg-72588de8d36d5132"],
@@ -14,20 +22,24 @@
   "verification": {
     "before": "Two regressions failed before the fix. Detail still reported waiting_for_evidence and the failed request completed zero times.",
     "after": [
-      {"command": "python -m pytest -q --disable-warnings --tb=short services/consultation/test_workflow_executor.py services/consultation/test_request_idempotency.py services/consultation/tests/test_persona_meeting_routes.py services/consultation/tests/test_meeting_list_conclusion.py", "passed": 121},
-      {"command": "python -m pytest -q --disable-warnings --tb=short services/control-plane/bff/meetings/test_client_execution_state.py services/control-plane/bff/tests/test_meetings_views.py", "passed": 50},
-      {"command": "python -m pytest -q --disable-warnings --tb=short services/consultation/tests/test_persona_meetings.py services/consultation/tests/test_persona_meeting_action_loop.py -k 'wait or dead_letter or execution_failed or chair_evidence or retry_after_blocked_writeback'", "passed": 25},
-      {"command": "python -m pytest -q --disable-warnings --tb=short services/consultation/test_workflow_executor.py -k 'stranded_chair or parked_failure'", "passed": 2, "note": "Reran both strengthened tests after rebase. Checks lifecycle bytes, two positions per round, 1920 polls and domain store restart."}
+      {"command": "pytest -q -p no:cacheprovider services/consultation/test_workflow_executor.py services/consultation/test_request_idempotency.py services/consultation/tests/test_persona_meeting_routes.py services/consultation/tests/test_meeting_list_conclusion.py", "passed": 126, "note": "Covers all 65 executor tests (including post-resume outages, timed/during-rounds/negative returns, transient vs permanent probe exhaustion, epoch fencing) plus idempotency, routes and list conclusion."},
+      {"command": "pytest -q -p no:cacheprovider services/consultation/test_workflow_executor.py services/consultation/tests/test_persona_meetings.py -k \"test_parked_failure_visibility or test_two_meetings_adoption_actual_round_inputs_review_same_ticket or test_paged_research_ticket_source_is_unresolved_without_owner_lookup or test_data_aware_chair_three_personas_normal_engine or test_mt2_meeting_held_with_slow_gateway_and_concurrent_persona_ensure or test_in_round_wait\"", "passed": 20, "note": "Co-invocation proof for the PR #9403 Service suites (postgres) conftest.py isolation bug: all 19 previously failing test_persona_meetings.py tests pass alongside test_workflow_executor.py."},
+      {"command": "pytest -q -p no:cacheprovider services/consultation/tests/test_persona_meetings.py -k \"test_chair_in_round_wait_releases_lease_and_resumes_once_on_return_and_timeout\"", "passed": 1},
+      {"command": "pytest -q -p no:cacheprovider services/control-plane/bff/meetings/test_client_execution_state.py services/control-plane/bff/tests/test_meetings_views.py", "passed": 50},
+      {"command": "pytest -q -p no:cacheprovider tests/test_pytest_import_isolation.py", "passed": 14},
+      {"command": "python3 scripts/check_storage_manifest.py --output $TMPDIR/storage-manifest-report.json", "passed": true, "note": "406 entries, 0 failures."},
+      {"command": "python3 scripts/check_staged_generated_files.py $(git diff --name-only origin/dev)", "passed": true}
     ],
     "boundaries": "Real SQLite claims, local HTTP Consultation, adapter and Memory. Model and external owners doubled. Research receipts pass through read_same_meeting_waited_ticket with a local transport double.",
     "timeout": "Previous exhaustion event and failed sync reproduced. Reopened the lifecycle store and SQLite. Attempt 1921 consumed replay 1. Same meeting, original ticket and rounds, one synthesis, two published memos, no repeat on the next tick.",
-    "timely": "Verified submission before the deadline read after expiry. Lost the sync response after Round 3 was stored. Restart reused all three rounds and the ticket, one third-round call per participant.",
-    "negative": "Late, stale, wrong ticket, foreign tenant and changed digest skipped Round 3. Late chair evidence rejected by the owner function. Offline probes, missing rounds, refused, closed, cancelled, published, stale lease and epoch, non-wait errors and spent budget cannot restore the request.",
-    "visibility": "Stored status preserved. Dead waits project execution_failed in detail, failure filter and include_failed lists. Upcoming hides and counts failures, live waits are open. BFF preserves poll, block and replay counts."
+    "timely": "Verified submission before the deadline (both during Rounds 1-2 for a named pre-existing open ticket and after wait.started_at) read after expiry. Lost the sync response after Round 3 was stored. Restart reused all three rounds and the ticket, one third-round call per participant, zero action re-dispatches.",
+    "continuing_outage": "Reproduced post-resume outage in timed_out, resumed_before_r3, and resumed_after_r3 (with evidence_cutoff set) on real SQLite + local HTTP: owner persisted in_round/resumed_once=true and in_progress request, then Connection refused drove workflow to dead_letter (replay_count=1). Visibility reported execution_failed and dead_letter_count=1. After store restart and health return, recover_dead_letters redrove the continuing checkpoint (replay_count=2), reused Rounds 1-2 (and Round 3 when persisted), ran Round 3 at most once, synthesized once, published 2 memos, zero action re-dispatches, and next tick completed 0.",
+    "negative": "Late, stale (before meeting.created_at), already_submitted same revision, wrong ticket, foreign tenant and changed digest skipped Round 3. Late chair evidence rejected by the owner function. Offline (URLError) and HTTP 503 probes spend no replay and leave rows untouched. HTTP 404, cancelled, published, closed, refused, frozen, wrong type/id/tenant, truncated rounds, resumed_once=true in waiting_for_evidence, and in_round+resumed_once=true with failed request exhaust via epoch-fenced exhaust_dead_letter keeping replay_count=0 and performing zero subsequent /requests or /meetings probes; cancelled/published/closed/404 requests are never mutated.",
+    "visibility": "Stored status preserved. Dead waits (both waiting_for_evidence and continuing in_round) project execution_failed in detail, failure filter and include_failed lists. Upcoming hides and counts failures, live waits are open. BFF preserves poll, block and replay counts."
   },
   "runtime_budget": {
-    "cadence": "Existing executor tick and retry default 15 s. Wait deadline capped at 86400 s. At most 5760 periodic polls per uninterrupted day per wait, plus explicit wakes. No new scheduler or writer.",
-    "health": "No new owner probes without parked candidates. Up to 3 candidate request and meeting GET pairs per tick, at most 4 direct GETs for the two reported rows. Unhealthy probes spend no replay. Ineligible rows can be checked again within this rotating read bound.",
+    "cadence": "Existing executor tick and retry default 15 s. Wait deadline capped at 86400 s. At most 5760 periodic polls per uninterrupted day per wait, plus explicit wakes. Zero new schedulers, jobs, writers, tables, or schema columns.",
+    "health": "No new owner probes without parked candidates. Up to 3 candidate request and meeting GET pairs per tick, at most 4 direct GETs for the two reported rows. Transient probe failures spend no replay. Permanently ineligible rows are exhausted under lease-epoch fencing and skipped on future ticks with zero GET/POST calls.",
     "limits": "Shared cap 3 automatic redrives per tick and 3 per item across reasons. Default 3 blocked failures per cycle, up to 9 further such failures per stranded row. Healthy waits release leases without spending failures. Existing 10-claim default batch.",
     "scale": "Two stranded rows. Existing manifest planning scale of 3 personas and up to 9 scheduled meetings/week, about 1.3/day. Byte figures are local JSONL measurements or estimates, not hosted measurements.",
     "local_measurement": "Failed request to timeout close with two positions per round added 18 lifecycle lines (112258 bytes) and 18 outbox lines (124667 bytes), including normal close. Timely return plus lost Round 3 reply added 30 lines each (245434 and 262810 bytes). The request restoration itself wrote 1244 and 2207 bytes. Unchanged wait poll added zero lifecycle bytes.",
@@ -57,5 +69,9 @@
       "bound_proof": {"file": "services/consultation/store.py", "contains": "def _append_outbox_event("}
     }
   ],
-  "residuals": ["Serialized manifest sync required. Existing whole-writer retention tracked under RC3 WP3.1.", "Hosted readback belongs to the coordinator. No natural event required for deterministic review."]
+  "residuals": [
+    "Serialized manifest sync required. Existing whole-writer retention tracked under RC3 WP3.1.",
+    "Hosted readback belongs to the coordinator. No natural event required for deterministic review.",
+    "Baseline PR #9403 run 52010970854 Test sweep (shard 1) had an unrelated 600s timeout in scripts/test_dev_tw_market_refresh.py."
+  ]
 }
