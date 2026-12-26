@@ -850,6 +850,21 @@ def format_fundamental_coverage_reason(gaps: Sequence[Mapping[str, Any]]) -> str
     return "; ".join(parts)
 
 
+class _SharedReadOnlyMarket(dict):
+    """Read-only view of candidate_pool_market shared across adapter folds without deepcopy."""
+
+    def __copy__(self):
+        return self
+
+    def __deepcopy__(self, memo):
+        return self
+
+    def _readonly(self, *args, **kwargs):
+        raise TypeError("candidate_pool_market is read-only during template evaluation")
+
+    __setitem__ = __delitem__ = pop = popitem = clear = update = setdefault = __ior__ = _readonly
+
+
 def market_from_dataset(dataset: Mapping, *, root: str | Path | None = None,
                         timeout_seconds: float = SURVIVORSHIP_READ_TIMEOUT_SECONDS,
                         project_non_traded: bool = False, classify_filers: bool = True) -> dict:
@@ -866,6 +881,8 @@ def market_from_dataset(dataset: Mapping, *, root: str | Path | None = None,
     symbols: dict[str, dict] = {}
     sessions: set[str] = set()
     skipped_symbols: set[str] = set()
+    event_times: dict[str, str] = {}
+    avail_times: dict[str, str] = {}
     for r in dataset.get("records") or []:
         close, available = r.get("close"), r.get("available_time")
         if not isinstance(available, str) or not isinstance(close, (int, float)) or isinstance(close, bool) \
@@ -873,14 +890,20 @@ def market_from_dataset(dataset: Mapping, *, root: str | Path | None = None,
             if classify_filers and (symbol := _canonical_boundary_symbol(r.get("instrument"))):
                 skipped_symbols.add(symbol)
             continue
-        bar: dict[str, Any] = {"event_time": f"{r['date']}T13:30:00+08:00", "available_time": available, "close": close}
+        day = r["date"]
+        event_time = event_times.get(day)
+        if event_time is None:
+            event_time = f"{day}T13:30:00+08:00"
+            event_times[day] = event_time
+        avail_time = avail_times.setdefault(available, available)
+        bar: dict[str, Any] = {"event_time": event_time, "available_time": avail_time, "close": close}
         for field in ("open", "high", "low", "volume", "traded_value"):
             v = r.get(field)
             if isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v):
                 bar[field] = v
         if "volume" in bar:
             bar["suspended"] = bar["volume"] <= 0
-        sessions.add(r["date"])
+        sessions.add(day)
         symbols.setdefault(_symbols([r["instrument"]])[0], {"dataset": "tw_price_daily", "bars": []})["bars"].append(bar)
     if not symbols:
         raise ValueError("governed_market_data_missing")
@@ -1290,9 +1313,11 @@ class TemplateDemandSearch:
                 raise ValueError("template_search_requires_daily_bars")
             # A market supplied by the dataset owner is retained. Otherwise read
             # its exact-window attestation once before any template or trial.
-            gate_dataset = {**dataset, "candidate_pool_market": dataset.get("candidate_pool_market")
-                            or market_from_dataset(dataset, project_non_traded=True, classify_filers=False)}
-            market = gate_dataset["candidate_pool_market"]
+            raw_market = dataset.get("candidate_pool_market") or market_from_dataset(
+                dataset, project_non_traded=True, classify_filers=False)
+            market = (raw_market if isinstance(raw_market, _SharedReadOnlyMarket)
+                      else _SharedReadOnlyMarket(raw_market))
+            gate_dataset = {**dataset, "candidate_pool_market": market}
             record["survivorship"] = {
                 "window": (market.get("survivorship_attestation") or {}).get("window"),
                 "screened_sessions_digest": _digest(market.get("trading_sessions") or []),
@@ -1305,6 +1330,7 @@ class TemplateDemandSearch:
                 record["reason"] = _survivorship_refusal(market)
                 return persist()
             entries = context["templates"]
+            del context
             gate_digest = _gate_digest(self.gate)
             pending_requests[:] = _pending_match_requests(demand, previous_evaluations)
             match_state["entries"] = entries
@@ -1336,6 +1362,14 @@ class TemplateDemandSearch:
                                            baseline_ref=reg["approval_decision_id"])
                         record["attempts"][prev_aid] = updated
                         persist()
+            previous = {
+                prev_aid: (
+                    {k: prev_receipt[k] for k in ("status", "match_ids", "registration") if k in prev_receipt}
+                    if isinstance(prev_receipt, Mapping)
+                    else prev_receipt
+                )
+                for prev_aid, prev_receipt in previous.items()
+            }
             # Persona match requests (mid-score seed/spec matches) steer which registered templates are evaluated
             # first; the evaluation, gate and registrar are the unchanged template path below.
             priority = {fam for req in pending_requests for fam in req["families"]}
@@ -1343,6 +1377,7 @@ class TemplateDemandSearch:
             def _order(view):
                 tpl = (view["entry"].get("metadata") or {}).get("alpha_template") or {}
                 return (0 if str(tpl.get("family") or "").lower() in priority else 1, view["entry"]["registry_id"])
+            release_free_memory()
             for view in sorted(entries, key=_order):
                 entry = view["entry"]
                 if entry.get("artifact_type") != "alpha_template":
@@ -1460,6 +1495,10 @@ class TemplateDemandSearch:
                         receipt.update(registration=reg, registry_id=reg["registry_id"],
                                        baseline_ref=reg["approval_decision_id"])
                     persist()
+                capturing_gate.last_evaluation = None
+                for captured_id in list(capturing_gate.evaluations) + list(capturing_gate.proofs):
+                    capturing_gate.release(captured_id)
+                artifact = response = receipt = None
             integrity_excluded = sum(item["reason"] in (
                 "template_checksum_mismatch", "template_tenant_mismatch"
             ) for item in record["excluded"])
