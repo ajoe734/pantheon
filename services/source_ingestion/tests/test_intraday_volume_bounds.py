@@ -157,14 +157,25 @@ def test_list_lost_after_consumption_is_not_reported_as_no_new_data(tmp_path, mo
     assert any("intraday_symbol_list_unavailable" in reason for reason in again.observed["reasons"])
 
 
+def _setup_after_price(tmp_path, monkeypatch, symbols="2330.TWSE,0050.TWSE"):
+    monkeypatch.setenv(ENV, symbols)
+    root, host = tmp_path / "root", tmp_path / "host"
+    adapter = _adapter(host, root)
+    _publish_price(host)
+    price = _deliver(adapter, root, run="price-1")
+    _publish_components_after_price(host)
+    return root, host, adapter, price.next_cursor
+
+
 def test_repeat_pulls_and_republished_bundles_write_nothing_new(tmp_path, monkeypatch):
-    root, host, adapter = _setup(tmp_path, monkeypatch)
-    first = _deliver(adapter, root, run="components-1")
+    root, host, adapter, cursor = _setup_after_price(tmp_path, monkeypatch)
+    first = _deliver(adapter, root, cursor=cursor, run="components-1")
     written = (_lines(root, "normalized"), _lines(root, "raw"))
 
     again = _deliver(adapter, root, cursor=first.next_cursor, run="components-2")
     assert not again.records and again.no_new_data
     _publish_components(host, _items(), run_id=LATER)
+    _host_status(host)
     republished = _deliver(adapter, root, cursor=again.next_cursor, run="components-3")
     assert not republished.records and republished.no_new_data and republished.complete
     assert republished.next_cursor.endswith(LATER)
@@ -174,13 +185,14 @@ def test_repeat_pulls_and_republished_bundles_write_nothing_new(tmp_path, monkey
 
 
 def test_a_grown_list_adds_only_the_new_symbol(tmp_path, monkeypatch):
-    root, host, adapter = _setup(tmp_path, monkeypatch, "2330.TWSE")
-    first = _deliver(adapter, root, run="components-1")
+    root, host, adapter, cursor = _setup_after_price(tmp_path, monkeypatch, "2330.TWSE")
+    first = _deliver(adapter, root, cursor=cursor, run="components-1")
 
     monkeypatch.setenv(ENV, "2330.TWSE,0050.TWSE")
     # The already consumed boundary stays accepted.
     assert _deliver(adapter, root, cursor=first.next_cursor, run="components-2").no_new_data
     _publish_components(host, _items(), run_id=LATER)
+    _host_status(host)
     second = _deliver(adapter, root, cursor=first.next_cursor, run="components-3")
 
     assert len(second.records) == 4
@@ -216,8 +228,8 @@ def test_capped_pulls_deliver_every_listed_row_once_even_if_the_list_shrinks(tmp
 
 def test_list_is_capped_like_the_minute_capture(tmp_path, monkeypatch):
     filler = [f"{n}" for n in range(3000, 3200)]
-    root, _, adapter = _setup(tmp_path, monkeypatch, ",".join([*filler, "2330"]))
-    result = _deliver(adapter, root, run="components-1")
+    root, _, adapter, cursor = _setup_after_price(tmp_path, monkeypatch, ",".join([*filler, "2330"]))
+    result = _deliver(adapter, root, cursor=cursor, run="components-1")
 
     assert not result.records and result.no_new_data
     assert not _lines(root, "normalized")
@@ -238,7 +250,7 @@ HOST_PRICE = {"status": "complete", "last_run_at": PRICE_AT, "last_run_id": PRIC
 MISMATCH = {"collector_complete_time_mismatch", "collector_complete_run_mismatch"}
 
 
-def _publish_price(host: Path, fetched_at: str = PRICE_AT) -> None:
+def _publish_price(host: Path, fetched_at: str = PRICE_AT, *, status: str = "complete") -> None:
     bundle, config, reports = _collector_modules()
     source = reports.SOURCE
     policy = config.load_collector_config(config.DEFAULT_POLICY_PATH, env={}).get_source(source)
@@ -249,7 +261,7 @@ def _publish_price(host: Path, fetched_at: str = PRICE_AT) -> None:
                        json.dumps({"stat": "OK", "date": "20261222", "tables": [table]}))
     writer = bundle.BundleWriter(host, policies={source: policy})
     writer.write_bundle(policy=policy, run_id=PRICE_RUN, items=spider.collect(dates=(reports.DAY,), fetched_at=fetched_at),
-                        started_at=PRICE_AT, finished_at=PRICE_AT)
+                        started_at=PRICE_AT, finished_at=PRICE_AT, status=status)
     _host_status(host)
 
 
@@ -336,7 +348,7 @@ def test_price_bundle_from_an_earlier_pull_keeps_its_verdict(tmp_path, monkeypat
     for pulled in (result, idle):
         assert "rejected_bundles" not in pulled.observed  # the price bundle is not pulled again
         assert pulled.observed["health_state"] == ("healthy" if accepted else "degraded")
-        assert MISMATCH <= set(pulled.observed["reasons"]) or accepted
+        assert ("collector_price_bundle_unverified" in pulled.observed["reasons"]) is not accepted
     assert idle.no_new_data is accepted
 
 
@@ -354,10 +366,60 @@ def test_cursor_short_of_the_components_bundle_still_degrades(tmp_path, monkeypa
     assert not MISMATCH & set(result.observed["reasons"])
 
 
-def test_components_without_any_price_bundle_stay_degraded(tmp_path, monkeypatch):
+@pytest.mark.parametrize("claims_components", [False, True])
+def test_components_without_any_price_bundle_stay_degraded(tmp_path, monkeypatch, claims_components):
     root, host, adapter = _setup(tmp_path, monkeypatch, "2330.TWSE")
-    _host_status(host)
+    if not claims_components:
+        _host_status(host)
 
     result = _deliver(adapter, root, run="components-1")
+    idle = _deliver(adapter, root, cursor=result.next_cursor, run="components-2")
+    for pulled in (result, idle):
+        assert pulled.observed["health_state"] == "degraded"
+        assert "collector_price_bundle_unverified" in pulled.observed["reasons"]
+    assert not idle.no_new_data
 
-    assert result.observed["health_state"] == "degraded" and MISMATCH <= set(result.observed["reasons"])
+
+@pytest.mark.parametrize("price_status", ["partial", "paused", "wrong_source"])
+def test_unverified_price_cannot_back_components_or_idle(tmp_path, monkeypatch, price_status):
+    monkeypatch.setenv(ENV, "2330.TWSE")
+    host, root = tmp_path / "host", tmp_path / "root"
+    adapter = _adapter(host, root)
+    _publish_price(host, status="complete" if price_status == "wrong_source" else price_status)
+    _publish_components_after_price(host)
+    if price_status == "wrong_source":
+        # Exercise the consumer's source check even if a metadata provider returns another source.
+        verified = type(adapter)._verified_metadata
+
+        def wrong_source(self, *args, **kwargs):
+            bundle = verified(self, *args, **kwargs)
+            return replace(bundle, source_id="other") if bundle.run_id == PRICE_RUN else bundle
+
+        monkeypatch.setattr(type(adapter), "_verified_metadata", wrong_source)
+
+    result = _deliver(adapter, root, cursor=f"{PRICE_AT}#{PRICE_RUN}", run="components-1")
+    idle = _deliver(adapter, root, cursor=result.next_cursor, run="components-2")
+    assert result.complete and len(result.records) == 4
+    assert (_health(result)[0], _health(idle)[0], idle.no_new_data) == ("degraded", "degraded", False)
+
+
+@pytest.mark.parametrize("case", ["partial", "paused", "wrong_source", "missing", "components"])
+def test_observation_requires_an_independent_complete_price_bundle(tmp_path, monkeypatch, case):
+    root, host, adapter = _setup(tmp_path, monkeypatch)
+    _publish_price(host)
+    entries = json.loads((host / "bundles" / "index.json").read_text())["bundles"]
+    bundles = {e["run_id"]: adapter._verified_metadata(adapter.transport, e) for e in entries}
+    boundary = bundles["volume-components-20261222T100000Z"]
+    price = bundles[PRICE_RUN]
+    if case in {"partial", "paused"}:
+        price = replace(price, manifest={**price.manifest, "status": case})
+    elif case == "wrong_source":
+        price = replace(price, source_id="other")
+    else:
+        price = boundary if case == "components" else None
+        _host_status(host, last_run_id=boundary.run_id, last_run_at="2026-12-22T10:01:00Z")
+    observed = collector_bundle.observed_from_collector_status(
+        adapter.read_status(), source_id=adapter.source_id, cursor=boundary.cursor,
+        verified_bundle=boundary, host_run_bundle=price, delivery_complete=True, cadence_seconds=86400)
+    assert observed["health_state"] == "degraded"
+    assert "collector_price_bundle_unverified" in observed["reasons"]
