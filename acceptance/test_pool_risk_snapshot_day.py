@@ -273,3 +273,132 @@ def test_never_filled_runtime_with_heartbeats_and_one_state_snapshot_passes_chec
     assert report["verdict"] == "pending"
     assert pool(report)["passed"] is True
     assert pool(report)["failures"] == []
+
+
+def _warmup_row(day, *, drawdown_limit=0.05, drawdown_pct=0.0, gross_limit=0.15,
+                nulls=None, policy_ref=None):
+    default_ref = {
+        "risk_policy_id": "rp-pool-persona-paper-1",
+        "risk_policy_version": "3.0" if drawdown_limit is not None else "2.0",
+        "risk_policy_digest": "a" * 64,
+    }
+    row_nulls = dict(nulls or {})
+    if drawdown_limit is None and "drawdown_limit" not in row_nulls:
+        row_nulls["drawdown_limit"] = "policy_drawdown_risk_off_missing"
+    return {
+        "as_of": day,
+        "pool_id": "p",
+        "equity": 100000.0,
+        "gross_exposure": 0.0,
+        "gross_limit": gross_limit,
+        "drawdown_pct": drawdown_pct,
+        "drawdown_limit": drawdown_limit,
+        "nulls": row_nulls,
+        "policy_ref": default_ref if policy_ref is None else policy_ref,
+    }
+
+
+def _window_20(pre_count=6, session="2026-12-24"):
+    dates = [f"2026-11-{d:02d}" for d in range(27, 30)] + [f"2026-12-{d:02d}" for d in range(1, 17)] + [session]
+    assert len(dates) == 20
+    return [
+        _warmup_row(d, drawdown_limit=None if i < pre_count else 0.05)
+        for i, d in enumerate(dates)
+    ]
+
+
+def _drawdown_only_unknown_health():
+    return {
+        "gross_utilisation": KNOWN,
+        "idle_day_share": KNOWN,
+        "drawdown_utilisation": {"status": "unknown", "value": None, "reason": "drawdown_or_drawdown_limit_missing"},
+    }
+
+
+def test_51912494104_three_persona_post_ladder_warmup_is_pending_exit_zero(monkeypatch):
+    rows_20 = _window_20(pre_count=6, session="2026-12-24")
+    traders = [
+        ("persona-2448c7053e33ea48da47", "rt-ad81501b", 23),
+        ("persona-ee7112a829d38b9135ac", "rt-3b65a843", 23),
+        ("persona-6507750312870d03a241", "rt-3252fa75", 27),
+    ]
+
+    def fetch(path):
+        if path.startswith("/bff/personas?"):
+            return {"data": [
+                {"id": pid, "owner_lifecycle_state": "paper_running", "status": "active", "tenant_id": "t"}
+                for pid, _, _ in traders
+            ]}
+        if path == "/api/v1/runtime-bindings":
+            return {"data": [
+                {"persona_id": pid, "runtime_id": rt, "deployment_stage": "paper", "status": "active"}
+                for pid, rt, _ in traders
+            ]}
+        for _, rt, count in traders:
+            if path == f"/api/v1/telemetry/{rt}/summary":
+                return {"data": {"pool_risk_snapshots": rows_20, "pool_risk_snapshot_retained_days": count}}
+        if path.startswith("/bff/management/trade-journeys?"):
+            return {"data": {"items": [journey("2026-12-24T06:00:00Z")]}}
+        return {"data": {"strategyPool": {"health": _drawdown_only_unknown_health()}}}
+
+    report = check.run(fetch, datetime(2026, 12, 26, 7, 4, tzinfo=timezone.utc))
+    assert report["verdict"] == "pending"
+    for p in report["pools"]:
+        assert p["status"] == "pending"
+        assert p["passed"] is True
+        assert p["failures"] == []
+        assert p["pending"] == ["pool_health_drawdown_limit_pending:rows=14/20"]
+
+    monkeypatch.setenv("ACCEPTANCE_BFF_URL", "http://x")
+    monkeypatch.setenv("ACCEPTANCE_VIEWER_CLIENT_ID", "v")
+    monkeypatch.setenv("ACCEPTANCE_VIEWER_CLIENT_SECRET", "s")
+    monkeypatch.setattr(check.persona_day, "_login", lambda *a: "t")
+    monkeypatch.setattr(check, "_get_capped", lambda base, path, token: fetch(path))
+    assert check.main() == 0
+
+
+def test_post_ladder_warmup_fails_closed_on_invalid_shapes():
+    session = "2026-12-24"
+    dd_unknown = _drawdown_only_unknown_health()
+
+    def run_with(rows, *, health_map=None, count=23):
+        def fetch(path):
+            if path.startswith("/bff/personas?"):
+                return {"data": [{"id": "persona-0", "owner_lifecycle_state": "paper_running", "status": "active", "tenant_id": "t"}]}
+            if path == "/api/v1/runtime-bindings":
+                return {"data": [{"persona_id": "persona-0", "runtime_id": "rt-0", "deployment_stage": "paper", "status": "active"}]}
+            if path.startswith("/api/v1/telemetry/"):
+                return {"data": {"pool_risk_snapshots": rows, "pool_risk_snapshot_retained_days": count}}
+            if path.startswith("/bff/management/trade-journeys?"):
+                return {"data": {"items": [journey(f"{session}T06:00:00Z")]}}
+            return {"data": {"strategyPool": {"health": health_map or dd_unknown}}}
+        return check.run(fetch, datetime(2026, 12, 26, 7, 4, tzinfo=timezone.utc))
+
+    # 1. Mid-window regression after drawdown_limit already appeared.
+    regressed = _window_20(pre_count=6, session=session)
+    regressed[10] = _warmup_row(regressed[10]["as_of"], drawdown_limit=None)
+    assert run_with(regressed)["verdict"] == "failed"
+
+    # 2. Prefix row failed policy read (unavailable_reason instead of resolved v2.0 policy).
+    outage = _window_20(pre_count=6, session=session)
+    outage[2] = _warmup_row(outage[2]["as_of"], drawdown_limit=None, policy_ref={"unavailable_reason": "CapitalPoolReadError"})
+    assert run_with(outage)["verdict"] == "failed"
+
+    # 3. Current session row missing drawdown_limit or drawdown_pct.
+    missing_cur_limit = _window_20(pre_count=6, session=session)
+    missing_cur_limit[-1] = _warmup_row(session, drawdown_limit=None)
+    assert run_with(missing_cur_limit)["verdict"] == "failed"
+    missing_cur_dd = _window_20(pre_count=6, session=session)
+    missing_cur_dd[-1] = _warmup_row(session, drawdown_limit=0.05, drawdown_pct=None)
+    assert run_with(missing_cur_dd)["verdict"] == "failed"
+
+    # 4. All 20 rows drawdown-ready yet health still reports unknown.
+    all_ready = _window_20(pre_count=0, session=session)
+    assert run_with(all_ready)["verdict"] == "failed"
+
+    # 5. gross_utilisation also unknown alongside drawdown_utilisation.
+    both_unknown = {
+        **dd_unknown,
+        "gross_utilisation": {"status": "unknown", "value": None, "reason": "gross_notional_or_gross_limit_missing"},
+    }
+    assert run_with(_window_20(pre_count=6, session=session), health_map=both_unknown)["verdict"] == "failed"

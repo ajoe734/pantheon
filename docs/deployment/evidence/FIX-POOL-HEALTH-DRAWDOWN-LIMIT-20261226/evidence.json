@@ -1,0 +1,83 @@
+{
+  "task": "FIX-POOL-HEALTH-DRAWDOWN-LIMIT-20261226",
+  "root_cause_class": "RC2",
+  "delivery_state": "pr_ready_for_review; not deployed, not accepted",
+  "reproduction": {
+    "persona_day_acceptance_run": 51912494104,
+    "checked_at": "2026-12-26T07:04:10.804208+00:00",
+    "last_completed_session": "2026-12-24",
+    "pools": [
+      {
+        "persona_id": "persona-2448c7053e33ea48da47",
+        "row_count": 23,
+        "failures": ["pool_health_unknown:rows=23"],
+        "unknown_reasons": {"drawdown_utilisation": "drawdown_or_drawdown_limit_missing"}
+      },
+      {
+        "persona_id": "persona-ee7112a829d38b9135ac",
+        "row_count": 23,
+        "failures": ["pool_health_unknown:rows=23"],
+        "unknown_reasons": {"drawdown_utilisation": "drawdown_or_drawdown_limit_missing"}
+      },
+      {
+        "persona_id": "persona-6507750312870d03a241",
+        "row_count": 27,
+        "failures": ["pool_health_unknown:rows=27"],
+        "unknown_reasons": {"drawdown_utilisation": "drawdown_or_drawdown_limit_missing"}
+      }
+    ],
+    "timeline_evidence": {
+      "47118188939_2026_12_03": "pending rows 8/8/12 of 20 (health_window_missing_or_invalid)",
+      "47412229645_2026_12_04": "pending rows 9/9/13 of 20 (health_window_missing_or_invalid)",
+      "48595965745_2026_12_10": "pending rows 13/13/17 of 20 (health_window_missing_or_invalid)",
+      "49896205003_2026_12_16": "rows 17/17/21; persona-6507750312870d03a241 failed gross+drawdown missing",
+      "50890760024_2026_12_21": "rows 20/20/24; all 3 failed gross+drawdown missing",
+      "51401608326_2026_12_23": "rows 22/22/26; all 3 failed gross+drawdown missing (2026-11-26 still in 20d window)",
+      "51638250269_2026_12_24": "rows 23/23/27; gross_utilisation turned known on all 3, only drawdown_utilisation unknown",
+      "51824941291_2026_12_25": "rows 23/23/27; TWSE holiday, last_completed_session 2026-12-24",
+      "51912494104_2026_12_26": "rows 23/23/27; identical failure (only drawdown_utilisation unknown)",
+      "51931053888_nonprod_deploy": "probe:paper-pool-drawdown-ladder passed 4/4; v3.0 drafted 2026-12-07T03:00:09.763213Z with drawdown_actions (warn=0.025, risk_off=0.05)"
+    },
+    "root_cause": "The 20-trading-day window ending 2026-12-24 (2026-11-27..2026-12-24) contains 6 historical pre-v3.0 rows (2026-11-27..2026-12-04, drawdown_limit=None with policy_drawdown_risk_off_missing) plus 14 post-v3.0 rows (2026-12-07..2026-12-24, drawdown_limit>0). pool_policy.pool_health strictly requires all 20 rows to have finite drawdown>=0 and drawdown_limit>0. acceptance/pool_risk_snapshot_day.py only checked total retained count<20 and falsely reported genuine post-ladder warmup (14/20) as failed. Separately, services/telemetry/pool_risk_snapshot.py allowed out-of-order older resolved policy reads to regress POLICY_KEY, allowed an out-of-order older resolved event to pick up a newer POLICY_KEY for its own idle row, allowed same-day rank=1 older snapshots to overwrite newer snapshots, and allowed never_filled backfill to overwrite existing historical resolved rows with future policy facts."
+  },
+  "fixes": [
+    "services/telemetry/pool_risk_snapshot.py: added POLICY_RESOLVED_AT_KEY and _ts_is_older (UTC instant comparison with string fallback) so _store_policy never regresses POLICY_KEY to an older day or earlier same-day resolved read, and compares _unavailable timestamps by instant.",
+    "services/telemetry/pool_risk_snapshot.py: upsert records _observed_at on all observations (ignored by _digest and stripped by served_view) and ignores strictly older same-key observations (e.g., out-of-order rank=1 idle events).",
+    "services/telemetry/pool_risk_snapshot.py: _idle_policy_facts uses an event's own resolved risk_policy_facts (when risk_policy_digest is present) for that day's idle row instead of a newer POLICY_KEY from another day (still keeping same-day _unavailable).",
+    "services/telemetry/pool_risk_snapshot.py: never_filled backfill skips past days that already hold a resolved rank>=1 row so policy upgrades never rewrite historical pre-upgrade rows with future limits.",
+    "acceptance/pool_risk_snapshot_day.py: judge_persona reports pending (pool_health_drawdown_limit_pending:rows=<ready>/20, exit 0) strictly when drawdown_utilisation is the sole unknown measure with reason drawdown_or_drawdown_limit_missing and the 20-day window ending at session splits monotonically into resolved pre-ladder policy rows (drawdown_pct>=0, gross_limit>0, drawdown_limit is None with nulls.drawdown_limit=policy_drawdown_risk_off_missing, resolved policy_ref with no unavailable_reason) followed by a non-empty trailing drawdown-ready suffix (1..19). Regressions, outages, missing current limits, or unexplained 20/20 unknowns fail closed.",
+    "services/control-plane/persona/pool_policy.py: unchanged (strict 20-day validation preserved; zero fabricated values or loosened policy checks)."
+  ],
+  "tests": {
+    "new": [
+      "services/telemetry/test_pool_risk_snapshot.py::test_out_of_order_older_resolved_policy_does_not_regress_policy_key",
+      "services/telemetry/test_pool_risk_snapshot.py::test_same_day_out_of_order_rank1_idle_policy_converges_to_newer_v3",
+      "services/telemetry/test_pool_risk_snapshot.py::test_reproduce_51912494104_pre_and_post_v3_window_then_pass_at_20[idle,active]",
+      "services/control-plane/persona/test_pool_policy.py::test_pool_health_idle_and_active_resolved_limits_and_explicit_missing_refusal",
+      "acceptance/test_pool_risk_snapshot_day.py::test_51912494104_three_persona_post_ladder_warmup_is_pending_exit_zero",
+      "acceptance/test_pool_risk_snapshot_day.py::test_post_ladder_warmup_fails_closed_on_invalid_shapes"
+    ],
+    "results": {
+      "focused_pool_risk_and_acceptance": "114 passed, 2 warnings in 149.28s (services/telemetry/test_pool_risk_snapshot.py, acceptance/test_pool_risk_snapshot_day.py, acceptance/test_paper_pool_drawdown_ladder.py)",
+      "pool_policy": "21 passed, 1 warning in 13.24s (PYTHONPATH=services/control-plane/persona pytest -q services/control-plane/persona/test_pool_policy.py)",
+      "runtime_summary_projection": "144 passed, 60 subtests passed in 56.76s (services/telemetry/test_runtime_summary_projection.py)",
+      "storage_manifest": "passed (entries=406, failures=[], waivers=4; scripts/check_storage_manifest.py)"
+    }
+  },
+  "runtime_budget": {
+    "new_writers": 0,
+    "new_jobs": 0,
+    "new_tables": 0,
+    "manifest_sync_required": false,
+    "notes": "In-place POLICY_RESOLVED_AT_KEY (~35 B per runtime summary, replaced in place) and internal _observed_at (~30 B per retained row, stripped from served_view, capped at 400 rows per pool)."
+  },
+  "review_independence": {
+    "owner": "Antigravity",
+    "reviewer": "Codex",
+    "cross_family": true
+  },
+  "residuals": [
+    "Code residual outside scoped artifacts: services/telemetry/runtime_summary.py rollover keys_to_clear clears POLICY_KEY but does not explicitly clear POLICY_RESOLVED_DAY_KEY or POLICY_RESOLVED_AT_KEY (benign because had_resolved is False when POLICY_KEY is absent and both keys are cleared/overwritten on next write).",
+    "Non-blocking hosted monitoring: once 6 additional TWSE trading days elapse (~2027-01-05), pre-v3.0 rows (2026-11-27..2026-12-04) roll out of the 20-day window and drawdown_utilisation transitions to known naturally without any manual backfill."
+  ]
+}

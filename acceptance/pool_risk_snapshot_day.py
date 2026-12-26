@@ -15,7 +15,11 @@ Reads (all existing routes, each response capped at 5 MiB):
     never weekday arithmetic.
 Per persona: no row for the session is failed; a row whose equity or gross_exposure is null is failed with the
 row's own reason; pool health unknown with fewer than 20 rows is pending (exit 0, names the row count), unknown
-with 20 or more rows is failed. An unreadable source is failed with its name.
+only on ``drawdown_utilisation`` (``drawdown_or_drawdown_limit_missing``) when the 20-row window splits
+monotonically into resolved pre-ladder policy rows (``policy_drawdown_risk_off_missing``, valid ``gross_limit``
+and ``drawdown_pct``, no ``unavailable_reason``) followed by a non-empty trailing drawdown-ready suffix ending
+at the session is pending (exit 0, names the ready row count), and any other unknown with 20 or more rows is
+failed. An unreadable source is failed with its name.
 
 Exit: 0 passed or pending, 1 failed, 77 only when ACCEPTANCE_BFF_URL is unset. See acceptance/README.md.
 """
@@ -23,6 +27,7 @@ from __future__ import annotations
 
 import importlib.util
 import json
+import math
 import os
 import sys
 import urllib.error
@@ -115,6 +120,65 @@ def persona_rows(fetch: Callable[[str], Any], persona_id: str, bindings: list) -
     return rows, count
 
 
+def _finite_num(value: Any) -> Optional[float]:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    num = float(value)
+    return num if math.isfinite(num) else None
+
+
+def _drawdown_limit_warmup_days(
+    rows: Mapping[str, Mapping[str, Any]], session: Optional[date]
+) -> Optional[int]:
+    """Trailing drawdown-ready day count for a monotonic pre-ladder -> post-ladder 20-day window.
+
+    Returns ``ready_suffix`` in [1, HEALTH_WINDOW_ROWS - 1] only when every older prefix row is a
+    resolved pre-ladder policy row (valid drawdown_pct >= 0, gross_limit > 0, drawdown_limit is None
+    with null reason policy_drawdown_risk_off_missing, resolved policy_ref with no unavailable_reason).
+    Returns None otherwise so regressions, outages, missing current limits, or unexplained 20/20
+    unknowns fail closed.
+    """
+    if session is None:
+        return None
+    session_iso = session.isoformat()
+    if session_iso not in rows:
+        return None
+    ordered = [rows[d] for d in sorted(rows) if d <= session_iso][-HEALTH_WINDOW_ROWS:]
+    if len(ordered) != HEALTH_WINDOW_ROWS or str(ordered[-1].get("as_of") or "")[:10] != session_iso:
+        return None
+
+    def _drawdown_ready(r: Mapping[str, Any]) -> bool:
+        dd = _finite_num(r.get("drawdown_pct"))
+        dl = _finite_num(r.get("drawdown_limit"))
+        return dd is not None and dd >= 0.0 and dl is not None and dl > 0.0
+
+    ready_suffix = 0
+    for r in reversed(ordered):
+        if _drawdown_ready(r):
+            ready_suffix += 1
+        else:
+            break
+    if not (1 <= ready_suffix < HEALTH_WINDOW_ROWS):
+        return None
+
+    for r in ordered[:-ready_suffix]:
+        dd = _finite_num(r.get("drawdown_pct"))
+        gl = _finite_num(r.get("gross_limit"))
+        nulls = r.get("nulls") if isinstance(r.get("nulls"), Mapping) else {}
+        ref = r.get("policy_ref")
+        if dd is None or dd < 0.0:
+            return None
+        if gl is None or gl <= 0.0:
+            return None
+        if r.get("drawdown_limit") is not None:
+            return None
+        if nulls.get("drawdown_limit") != "policy_drawdown_risk_off_missing":
+            return None
+        if not isinstance(ref, Mapping) or not ref.get("risk_policy_id") or ref.get("unavailable_reason"):
+            return None
+    return ready_suffix
+
+
 def judge_persona(persona_id: str, rows: Mapping[str, Mapping[str, Any]], count: int,
                   health: Optional[Mapping[str, Any]], session: Optional[date]) -> dict[str, Any]:
     failures: list[str] = []
@@ -135,6 +199,15 @@ def judge_persona(persona_id: str, rows: Mapping[str, Mapping[str, Any]], count:
     if unknown:
         if count < HEALTH_WINDOW_ROWS:
             pending.append(f"pool_health_pending:rows={count}/{HEALTH_WINDOW_ROWS}")
+        elif (
+            unknown == ["drawdown_utilisation"]
+            and reasons.get("drawdown_utilisation") == "drawdown_or_drawdown_limit_missing"
+        ):
+            ready_days = _drawdown_limit_warmup_days(rows, session)
+            if ready_days is not None:
+                pending.append(f"pool_health_drawdown_limit_pending:rows={ready_days}/{HEALTH_WINDOW_ROWS}")
+            else:
+                failures.append(f"pool_health_unknown:rows={count}")
         else:
             failures.append(f"pool_health_unknown:rows={count}")
     status = "failed" if failures else "pending" if pending else "passed"
