@@ -2243,3 +2243,206 @@ def test_rank2_owner_valuation_and_same_day_policy_merge_converge_in_both_orders
     health_solo, verdict_solo = _eval_served_verdict(served_solo, dec24)
     assert health_solo["drawdown_utilisation"]["status"] == "unknown"
     assert verdict_solo["status"] == "failed", verdict_solo
+
+
+def test_same_day_legacy_rollover_refuses_retired_policy_and_preserves_history(tmp_path):
+    """Codex PR #9365 R5 finding 1: same-day legacy rollover never leaks retired binding policy."""
+    days = _trading_days_nov27_dec24()
+    prior_days, dec24 = days[:-1], days[-1]
+    legacy_row_keys = (
+        "_policy_direct", "_policy_observed_at", "_policy_absent",
+        "_observed_at", "_runtime_binding_id", "_backfilled",
+    )
+    legacy_summary_keys = (prs.POLICY_RESOLVED_AT_KEY, prs.POLICY_HISTORY_KEY)
+    hb_new = _flat_binding_heartbeat(
+        dec24,
+        created=f"{dec24.isoformat()}T07:00:00Z",
+        event_id="hb-rtb2-0700",
+        binding="rtb-paper-002",
+        effective_at=f"{dec24.isoformat()}T06:30:00Z",
+    )
+
+    for mode in ("legacy_only_rank", "native_head"):
+        store = RuntimeSummaryProjectionStore(path=str(tmp_path / f"{mode}.json"))
+        for d in days:
+            store.project_event(
+                _v3_idle_snapshot(d, created=f"{d.isoformat()}T06:00:00Z", event_id=f"rss-{d}")
+            )
+        if mode == "legacy_only_rank":
+            store = _reopen_stripped_summary(
+                store,
+                tmp_path / f"{mode}_reopened.json",
+                row_keys=legacy_row_keys,
+                summary_keys=legacy_summary_keys,
+            )
+            loaded = next(iter(store._summaries.values()))
+            assert prs.POLICY_RESOLVED_AT_KEY not in loaded
+            assert prs.POLICY_HISTORY_KEY not in loaded
+            loaded_1224 = next(r for r in loaded[prs.ROWS_KEY] if r["as_of"] == dec24.isoformat())
+            assert {k for k in loaded_1224 if k.startswith("_")} == {"_rank"}, mode
+
+        raw = store.project_event(copy.deepcopy(hb_new))
+        assert raw["runtime_binding_id"] == "rtb-paper-002", mode
+        assert "rtb-paper-001" in (raw.get("_retired_binding_ids") or []), mode
+        served = store.get("rt-3252fa75")
+        rows = served["pool_risk_snapshots"]
+        assert len(rows) == 20, mode
+        for r in rows:
+            assert not any(k.startswith("_") for k in r), (mode, r.keys())
+        for r in rows[:-1]:
+            assert r["drawdown_limit"] == 0.05, (mode, r["as_of"])
+            assert r["gross_limit"] == 0.15, (mode, r["as_of"])
+        dec24_row = rows[-1]
+        assert dec24_row["as_of"] == dec24.isoformat(), mode
+        assert dec24_row["drawdown_limit"] is None, mode
+        assert dec24_row["gross_limit"] is None, mode
+        assert dec24_row["policy_ref"] == {"unavailable_reason": "risk_policy_facts_missing"}, mode
+        assert served["pool_observations"][-1]["date"] == dec24.isoformat(), mode
+        assert served["pool_observations"][-1]["drawdown_limit"] is None, mode
+        health, verdict = _eval_served_verdict(served, dec24)
+        assert health["drawdown_utilisation"]["status"] == "unknown", mode
+        assert verdict["status"] == "failed", (mode, verdict)
+
+        # Subsequent rtb-paper-002 v4.0 (0.04) snapshot updates only Dec 24; 19 prior rows stay 0.05.
+        res_new = _idle_state_snapshot(
+            dec24,
+            binding="rtb-paper-002",
+            created=f"{dec24.isoformat()}T07:15:00Z",
+            effective_at=f"{dec24.isoformat()}T06:30:00Z",
+            limit=0.15,
+            risk_off=0.04,
+            digest="4" * 64,
+        )
+        res_new["event_id"] = "rss-rtb2-v4-0715"
+        res_new["metadata"]["risk_policy_facts"]["risk_policy_version"] = "4.0"
+        res_new["metadata"]["risk_policy_facts"]["drawdown_warn"] = 0.02
+        store.project_event(res_new)
+        served_res = store.get("rt-3252fa75")
+        rows_res = served_res["pool_risk_snapshots"]
+        assert all(r["drawdown_limit"] == 0.05 for r in rows_res[:-1]), mode
+        assert rows_res[-1]["drawdown_limit"] == 0.04, mode
+        assert rows_res[-1]["policy_ref"]["risk_policy_version"] == "4.0", mode
+        assert served_res["pool_observations"][-1]["drawdown_limit"] == 0.04, mode
+        health_res, verdict_res = _eval_served_verdict(served_res, dec24)
+        assert health_res["drawdown_utilisation"]["status"] == "known", mode
+        assert verdict_res["status"] == "passed", (mode, verdict_res)
+
+    # Same-binding legacy contrast (no rollover): Dec 24 proof is preserved.
+    same_store = RuntimeSummaryProjectionStore(path=str(tmp_path / "legacy_same_binding.json"))
+    for d in days:
+        same_store.project_event(
+            _v3_idle_snapshot(d, created=f"{d.isoformat()}T06:00:00Z", event_id=f"rss-{d}")
+        )
+    same_reopened = _reopen_stripped_summary(
+        same_store,
+        tmp_path / "legacy_same_binding_reopened.json",
+        row_keys=legacy_row_keys,
+        summary_keys=legacy_summary_keys,
+    )
+    loaded_same = next(iter(same_reopened._summaries.values()))
+    loaded_same_1224 = next(r for r in loaded_same[prs.ROWS_KEY] if r["as_of"] == dec24.isoformat())
+    assert {k for k in loaded_same_1224 if k.startswith("_")} == {"_rank"}
+    hb_same = _flat_binding_heartbeat(
+        dec24,
+        created=f"{dec24.isoformat()}T07:00:00Z",
+        event_id="hb-rtb1-0700",
+        binding="rtb-paper-001",
+    )
+    same_reopened.project_event(hb_same)
+    served_same = same_reopened.get("rt-3252fa75")
+    same_1224 = served_same["pool_risk_snapshots"][-1]
+    assert same_1224["drawdown_limit"] == 0.05
+    assert same_1224["gross_limit"] == 0.15
+    assert served_same["pool_observations"][-1]["drawdown_limit"] == 0.05
+    health_same, verdict_same = _eval_served_verdict(served_same, dec24)
+    assert health_same["drawdown_utilisation"]["status"] == "known"
+    assert verdict_same["status"] == "passed", verdict_same
+
+
+def test_rank2_owner_valuation_without_policy_never_inherits_carried_idle_limit(tmp_path):
+    """Codex PR #9365 R5 finding 2: owner valuation without policy never promotes carried prior-day limit."""
+    days = _trading_days_nov27_dec24()
+    prior_days, dec24 = days[:-1], days[-1]
+
+    def _hb_no_policy():
+        return _flat_binding_heartbeat(
+            dec24,
+            created=f"{dec24.isoformat()}T06:00:00Z",
+            event_id="hb-dec24-0600",
+            binding="rtb-paper-001",
+        )
+
+    def _pnl_no_policy():
+        ev = valuation(
+            dec24, 101000.0, runtime="rt-3252fa75", binding="rtb-paper-001",
+            created=f"{dec24.isoformat()}T06:45:00Z",
+        )
+        ev["event_id"] = "pnl-dec24-no-policy-0645"
+        ev["metadata"].pop("risk_policy_facts", None)
+        return ev
+
+    comparable = lambda r: {k: v for k, v in r.items() if k not in ("previous_digest", "revision")}
+
+    results = {}
+    for order_name, tail in (
+        ("hb_then_pnl", (_hb_no_policy(), _pnl_no_policy())),
+        ("pnl_then_hb", (_pnl_no_policy(), _hb_no_policy())),
+    ):
+        store = RuntimeSummaryProjectionStore(path=str(tmp_path / f"{order_name}.json"))
+        for d in prior_days:
+            store.project_event(
+                _v3_idle_snapshot(d, created=f"{d.isoformat()}T06:00:00Z", event_id=f"rss-{d}")
+            )
+        raw = None
+        for ev in tail:
+            raw = store.project_event(copy.deepcopy(ev))
+        raw_1224 = next(r for r in raw[prs.ROWS_KEY] if r["as_of"] == dec24.isoformat())
+        served = store.get("rt-3252fa75")
+        row = served["pool_risk_snapshots"][-1]
+        obs = served["pool_observations"][-1]
+        assert raw_1224["_rank"] == 2, order_name
+        assert row["as_of"] == dec24.isoformat(), order_name
+        assert row["equity"] == 101000.0, order_name
+        assert row["equity_basis"] == "owner_valuation", order_name
+        assert row["drawdown_limit"] is None, order_name
+        assert row["gross_limit"] is None, order_name
+        assert row["policy_ref"] == {"unavailable_reason": "risk_policy_facts_missing"}, order_name
+        assert obs["date"] == dec24.isoformat() and obs["drawdown_limit"] is None, order_name
+        health, verdict = _eval_served_verdict(served, dec24)
+        assert health["drawdown_utilisation"]["status"] == "unknown", order_name
+        assert verdict["status"] == "failed", (order_name, verdict)
+        results[order_name] = row
+
+    assert comparable(results["hb_then_pnl"]) == comparable(results["pnl_then_hb"])
+
+    # Positive contrast: actual same-day v3 resolution (post-close & pre-close) propagates to rank=2 row.
+    for case_name, rss_time in (("post_close", "06:00:00Z"), ("pre_close", "01:00:00Z")):
+        rss_v3 = _v3_idle_snapshot(
+            dec24, created=f"{dec24.isoformat()}T{rss_time}", event_id=f"rss-dec24-{case_name}"
+        )
+        hb = _hb_no_policy()
+        pnl = _pnl_no_policy()
+        seen_rows = []
+        for idx, perm in enumerate(itertools.permutations((rss_v3, hb, pnl))):
+            store = RuntimeSummaryProjectionStore(path=str(tmp_path / f"{case_name}_p{idx}.json"))
+            for d in prior_days:
+                store.project_event(
+                    _v3_idle_snapshot(d, created=f"{d.isoformat()}T06:00:00Z", event_id=f"rss-{d}")
+                )
+            for ev in perm:
+                store.project_event(copy.deepcopy(ev))
+            served = store.get("rt-3252fa75")
+            row = served["pool_risk_snapshots"][-1]
+            obs = served["pool_observations"][-1]
+            label = (case_name, [e["event_id"] for e in perm])
+            assert row["equity"] == 101000.0, label
+            assert row["equity_basis"] == "owner_valuation", label
+            assert row["drawdown_limit"] == 0.05, label
+            assert row["gross_limit"] == 0.15, label
+            assert obs["date"] == dec24.isoformat() and obs["drawdown_limit"] == 0.05, label
+            health, verdict = _eval_served_verdict(served, dec24)
+            assert health["drawdown_utilisation"]["status"] == "known", label
+            assert verdict["status"] == "passed", (label, verdict)
+            seen_rows.append(comparable(row))
+        for other in seen_rows[1:]:
+            assert other == seen_rows[0], case_name

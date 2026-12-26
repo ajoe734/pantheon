@@ -411,6 +411,43 @@ def _merge_policy(measured: Mapping[str, Any], policy_src: Mapping[str, Any],
     return merged
 
 
+def _has_retired_bindings(retired_binding_ids: Any) -> bool:
+    return (
+        isinstance(retired_binding_ids, Sequence)
+        and not isinstance(retired_binding_ids, (str, bytes))
+        and any(str(v).strip() for v in retired_binding_ids)
+    )
+
+
+def _rows_share_binding(
+    existing: Mapping[str, Any],
+    incoming: Mapping[str, Any],
+    *,
+    retired_binding_ids: Optional[Sequence[Any]] = None,
+) -> bool:
+    """True when ``existing`` and ``incoming`` are eligible to share binding/policy state."""
+    old_rb = str(existing.get("_runtime_binding_id") or "").strip() or None
+    new_rb = str(incoming.get("_runtime_binding_id") or "").strip() or None
+    retired_set = (
+        {str(v).strip() for v in retired_binding_ids if str(v).strip()}
+        if _has_retired_bindings(retired_binding_ids)
+        else set()
+    )
+    if new_rb is not None:
+        if old_rb is not None:
+            if old_rb != new_rb:
+                return False
+        elif retired_set:
+            return False
+    elif old_rb is not None and old_rb in retired_set:
+        return False
+    old_pcb = existing.get("persona_capital_binding_id")
+    new_pcb = incoming.get("persona_capital_binding_id")
+    if old_pcb and new_pcb and old_pcb != new_pcb:
+        return False
+    return True
+
+
 def upsert(
     rows: list[dict[str, Any]],
     base: dict[str, Any],
@@ -423,6 +460,7 @@ def upsert(
     policy_absent: bool = False,
     existing_policy_resolved_day: Optional[str] = None,
     runtime_binding_id: Optional[str] = None,
+    retired_binding_ids: Optional[Sequence[Any]] = None,
 ) -> tuple[list[dict[str, Any]], str]:
     """Insert or replace the one row of (pool, day). Returns (rows, outcome).
 
@@ -501,6 +539,21 @@ def upsert(
         old_backfilled = bool(row.get("_backfilled"))
         new_backfilled = bool(base_stored.get("_backfilled"))
         old_digest = row.get("digest") or _digest(row)
+        old_rb = str(row.get("_runtime_binding_id") or "").strip() or None
+        new_rb = str(base_stored.get("_runtime_binding_id") or "").strip() or None
+        retired_set = (
+            {str(v).strip() for v in retired_binding_ids if str(v).strip()}
+            if _has_retired_bindings(retired_binding_ids)
+            else set()
+        )
+        cross_binding = not _rows_share_binding(
+            row, base_stored, retired_binding_ids=retired_binding_ids
+        )
+        old_is_retired = bool(
+            (old_rb is not None and old_rb in retired_set)
+            or (old_rb is None and bool(retired_set))
+        )
+        new_is_retired = bool(new_rb is not None and new_rb in retired_set)
 
         if new_backfilled and not old_backfilled and old_rank >= rank:
             return rows, "ignored_stale"
@@ -509,8 +562,13 @@ def upsert(
             return rows, "replaced"
         if rank == 0 and old_rank > 0:
             return rows, "ignored_stale"
-        if old_backfilled and not new_backfilled and rank >= old_rank:
-            if old_digest == new_digest:
+        if (
+            old_backfilled
+            and not new_backfilled
+            and rank >= old_rank
+            and not (cross_binding and new_is_retired and not old_is_retired)
+        ):
+            if old_digest == new_digest and not cross_binding:
                 updated = dict(row)
                 updated.pop("_backfilled", None)
                 updated["_rank"] = rank
@@ -549,12 +607,17 @@ def upsert(
 
         old_key = (old_rank, 0 if old_backfilled else 1, row.get("valuation_as_of") or "")
         new_key = (rank, 0 if new_backfilled else 1, base_stored.get("valuation_as_of") or "")
-        incoming_meas_older = new_key < old_key or (
-            new_key == old_key and _ts_is_older(base_stored.get("_observed_at"), row.get("_observed_at"))
-        )
+        if cross_binding and old_is_retired and not new_is_retired and not new_backfilled:
+            incoming_meas_older = False
+        elif cross_binding and new_is_retired and not old_is_retired:
+            incoming_meas_older = True
+        else:
+            incoming_meas_older = new_key < old_key or (
+                new_key == old_key and _ts_is_older(base_stored.get("_observed_at"), row.get("_observed_at"))
+            )
         meas_src = row if incoming_meas_older else base_stored
         win_rank = old_rank if incoming_meas_older else rank
-        if new_key == old_key:
+        if new_key == old_key and not cross_binding:
             win_observed_at = _newer_ts(row.get("_observed_at"), base_stored.get("_observed_at"))
         else:
             win_observed_at = meas_src.get("_observed_at")
@@ -566,9 +629,6 @@ def upsert(
         new_unavail_row = _policy_unavailable(base_stored) and not new_absent
         old_p_direct = _row_policy_is_direct(row, resolved_day=existing_policy_resolved_day)
         new_p_direct = new_resolved and eff_policy_direct
-        old_rb = str(row.get("_runtime_binding_id") or "").strip() or None
-        new_rb = str(base_stored.get("_runtime_binding_id") or "").strip() or None
-        cross_binding = bool(old_rb and new_rb and old_rb != new_rb)
 
         policy_src: Mapping[str, Any]
         win_policy_at: Any = None
@@ -639,11 +699,18 @@ def upsert(
                 win_policy_absent = False
                 merged_unavail = None
         elif old_resolved and new_absent:
-            policy_src = row
-            win_policy_at = _row_policy_observed_at(row)
-            win_policy_direct = old_p_direct
-            kept_unavail = row.get("policy_unavailable")
-            merged_unavail = dict(kept_unavail) if isinstance(kept_unavail, Mapping) else None
+            if win_rank >= 2 and not old_p_direct:
+                policy_src = base_stored
+                win_policy_at = None
+                win_policy_direct = False
+                win_policy_absent = True
+                merged_unavail = None
+            else:
+                policy_src = row
+                win_policy_at = _row_policy_observed_at(row)
+                win_policy_direct = old_p_direct
+                kept_unavail = row.get("policy_unavailable")
+                merged_unavail = dict(kept_unavail) if isinstance(kept_unavail, Mapping) else None
         elif old_unavail_row and new_resolved:
             if new_p_direct:
                 policy_src = base_stored
@@ -666,11 +733,18 @@ def upsert(
                 win_policy_absent = False
                 merged_unavail = None
         elif old_absent and new_resolved:
-            policy_src = base_stored
-            win_policy_at = eff_policy_at
-            win_policy_direct = eff_policy_direct
-            inc_unavail = base_stored.get("policy_unavailable")
-            merged_unavail = dict(inc_unavail) if isinstance(inc_unavail, Mapping) else None
+            if win_rank >= 2 and not new_p_direct:
+                policy_src = row
+                win_policy_at = None
+                win_policy_direct = False
+                win_policy_absent = True
+                merged_unavail = None
+            else:
+                policy_src = base_stored
+                win_policy_at = eff_policy_at
+                win_policy_direct = eff_policy_direct
+                inc_unavail = base_stored.get("policy_unavailable")
+                merged_unavail = dict(inc_unavail) if isinstance(inc_unavail, Mapping) else None
         elif old_unavail_row and new_absent:
             policy_src = row
             win_policy_absent = False
@@ -827,21 +901,14 @@ def _current_resolved_day(current: Mapping[str, Any]) -> Optional[str]:
 
 
 def _row_matches_current_binding(row: Mapping[str, Any], current: Mapping[str, Any]) -> bool:
-    cur_rb = _current_runtime_binding_id(current)
-    row_rb = str(row.get("_runtime_binding_id") or "").strip() or None
-    if cur_rb is not None:
-        if row_rb is not None:
-            if row_rb != cur_rb:
-                return False
-        else:
-            retired = current.get("_retired_binding_ids")
-            if isinstance(retired, Sequence) and not isinstance(retired, (str, bytes)) and len(retired) > 0:
-                return False
-    cur_pcb = current.get("persona_capital_binding_id")
-    row_pcb = row.get("persona_capital_binding_id")
-    if cur_pcb and row_pcb and cur_pcb != row_pcb:
-        return False
-    return True
+    return _rows_share_binding(
+        row,
+        {
+            "_runtime_binding_id": _current_runtime_binding_id(current),
+            "persona_capital_binding_id": current.get("persona_capital_binding_id"),
+        },
+        retired_binding_ids=current.get("_retired_binding_ids"),
+    )
 
 
 def _row_policy_is_direct(row: Mapping[str, Any], *, resolved_day: Optional[str] = None) -> bool:
@@ -1376,6 +1443,7 @@ def _apply_event(current, event, *, observation, metadata) -> None:
         return
     _reset_stale_policy_meta_if_cleared(current)
     runtime_binding_id = _current_runtime_binding_id(current)
+    retired_binding_ids = current.get("_retired_binding_ids")
     prior_resolved_day = _current_resolved_day(current)
     pool_id = current.get("capital_pool_id")
     binding = current.get("persona_capital_binding_id")
@@ -1458,6 +1526,7 @@ def _apply_event(current, event, *, observation, metadata) -> None:
                 policy_absent=not has_policy_facts,
                 existing_policy_resolved_day=prior_resolved_day,
                 runtime_binding_id=runtime_binding_id,
+                retired_binding_ids=retired_binding_ids,
             )
             if outcome in ("inserted", "replaced"):
                 outcomes.append((base["as_of"], outcome))
@@ -1466,7 +1535,8 @@ def _apply_event(current, event, *, observation, metadata) -> None:
 
     day = _taipei_day_after_close(event.get("created_at"))
     if day is not None and pool_id and is_trading_day(day, holidays) and not any(
-            r["as_of"] == day.isoformat() and r["pool_id"] == str(pool_id) and r.get("_rank", 0) >= 2 for r in rows):
+            r["as_of"] == day.isoformat() and r["pool_id"] == str(pool_id) and r.get("_rank", 0) >= 2
+            and _row_matches_current_binding(r, current) for r in rows):
         known = [o for o in current.get("quarter_equity_observations") or [] if o.get("status") == "known"]
         valuation = known[-1] if known else None
         account = current.get(ACCOUNT_KEY) if isinstance(current.get(ACCOUNT_KEY), Mapping) else None
@@ -1601,6 +1671,7 @@ def _apply_event(current, event, *, observation, metadata) -> None:
                             policy_absent=back_policy_absent,
                             existing_policy_resolved_day=prior_resolved_day,
                             runtime_binding_id=runtime_binding_id,
+                            retired_binding_ids=retired_binding_ids,
                         )
                         if outcome in ("inserted", "replaced"):
                             outcomes.append((back["as_of"], outcome))
@@ -1639,6 +1710,7 @@ def _apply_event(current, event, *, observation, metadata) -> None:
                 policy_absent=idle_policy_absent if rank == 1 else True,
                 existing_policy_resolved_day=prior_resolved_day,
                 runtime_binding_id=runtime_binding_id,
+                retired_binding_ids=retired_binding_ids,
             )
             if outcome in ("inserted", "replaced"):
                 outcomes.append((base["as_of"], outcome))
