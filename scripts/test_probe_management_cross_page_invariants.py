@@ -1,7 +1,6 @@
 """Offline viewer and Management HTTP fixtures. No access to a deployed pair."""
 import contextlib
 import json
-import os
 import subprocess
 import sys
 import threading
@@ -67,6 +66,7 @@ def sample():
 @contextlib.contextmanager
 def serve(pages, *, delays=None, errors=None):
     paths = {path: name for name, path in probe.PATHS.items()}
+    paths["/bff/personas?page_size=200&page_token=next"] = "personas_next"
     calls = []
 
     class Handler(BaseHTTPRequestHandler):
@@ -98,9 +98,9 @@ def serve(pages, *, delays=None, errors=None):
 
         def do_GET(self):
             if self.path == "/deployment.json":
-                return self.reply("manifest", {"deploymentState": "accepted", "frontendSha": "b"*40, "bffCommit": "a"*40})
+                return self.reply("manifest", {"deploymentState": "accepted", "frontendSha": "b" * 40, "bffCommit": "a" * 40})
             if self.path == "/bff/version":
-                return self.reply("version", {"source_commit_sha": "a"*40})
+                return self.reply("version", {"source_commit_sha": "a" * 40})
             if self.headers.get("Authorization") != "Bearer " + TOKEN:
                 self.send_error(401)
                 return
@@ -130,6 +130,9 @@ def test_http_success_one_login_and_only_viewer_gets():
     report, calls = run_http(sample())
     assert report["status"] == "passed" and not report["warnings"]
     assert calls[0] == ("POST", "/bff/auth/dev-login")
+    assert ("GET", "/bff/management/cockpit?view=overview") in calls
+    assert ("GET", "/bff/management/persona-fleet?purpose=trading&archived=exclude&page_size=200") in calls
+    assert ("GET", "/bff/incidents?status=open,investigating&page_size=200") in calls
     assert sorted(calls[1:]) == sorted(("GET", path) for path in probe.PATHS.values())
     assert set(report["seconds"]) == {"login", *probe.PATHS}
     assert all(0 <= s < 15 for s in report["seconds"].values())
@@ -169,6 +172,7 @@ def test_http_success_one_login_and_only_viewer_gets():
     ("strategies.meta.visible_state_counts.retired", -1, "strategy_buckets"),
     ("strategies.meta.visible_state_counts", {"draft": 2, "retired": 7}, "strategy_buckets"),
     ("strategies.meta.visible_state_counts", {}, "strategy_buckets"),
+    ("strategies.meta.state_counts", {"draft": 4, "approved": 0, "retired": 8}, "strategy_buckets"),
     ("personas.items.2.state", "paper_owner", "persona_buckets"),
     ("personas.items.0.listScope", "retired", "persona_buckets"),
     ("personas.items.0.id", "old", "persona_buckets"),
@@ -276,3 +280,38 @@ def test_cli_json_only_without_sensitive_data(errors):
     assert json.loads(result.stdout)["status"] == ("failed" if errors else "passed")
     assert all(value not in result.stdout for value in (PRIVATE, TOKEN, *ENV.values()))
     assert ("GET", "/other") not in calls
+
+
+def test_fleet_excludes_test_records_but_keeps_legacy_traders_across_directory_pages():
+    pages = sample()
+    fleet = pages["fleet"]["data"]
+    fleet["items"][0]["data_scope"] = "unknown"
+    fleet["items"].append({**fleet["items"][1], "persona_id": "test", "data_scope": "test"})
+    fleet["summary"].update(total_personas=3, by_lifecycle_state={"paper_owner": 3})
+    pages["fleet"]["page_info"]["total"] = 3
+    population = fleet["summary"]["population"]
+    population.update(active_total=4, authorized_total=5)
+    population["by_purpose"]["trading"] = 4
+    directory = pages["personas"]
+    directory["page_info"].update(total=5, canonical_total=5, filtered_total=5, next_page_token="next")
+    pages["personas_next"] = {"page_info": {"total": 5, "next_page_token": None},
+                              "items": [{"id": "test", "state": "paper_owner", "personaPurpose": "trading",
+                                         "listScope": "test"}]}
+    result, calls = run_http(pages)
+    assert result["status"] == "passed"
+    assert ("GET", "/bff/personas?page_size=200&page_token=next") in calls
+    pages["personas_next"]["page_info"]["next_page_token"] = "next"
+    result, calls = run_http(pages)
+    assert "personas.read_failed" in result["failures"]
+    assert calls.count(("GET", "/bff/personas?page_size=200&page_token=next")) == 1
+
+
+def test_strategy_facets_can_exceed_first_page():
+    pages = sample()
+    doc = pages["strategies"]
+    doc["items"] = [{"state": "draft"} for _ in range(20)]
+    doc["meta"]["visible_state_counts"].update(draft=4305, approved=14)
+    doc["page_info"].update(total=4319, next_page_token="20")
+    assert probe.validate(pages) == []
+    doc["page_info"]["total"] += 7  # retired is a facet only
+    assert probe.validate(pages) == ["strategy_buckets"]

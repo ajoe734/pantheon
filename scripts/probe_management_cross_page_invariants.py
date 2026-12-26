@@ -24,7 +24,7 @@ TOLERANCE = Decimal("0.05")
 OPEN = ("open", "investigating")  # incidents owner open_only used by cockpit health
 PATHS = {
     "cockpit": "/bff/management/cockpit?view=overview",
-    "fleet": "/bff/management/persona-fleet?purpose=trading&data_scope=regular&archived=exclude&page_size=200",
+    "fleet": "/bff/management/persona-fleet?purpose=trading&archived=exclude&page_size=200",
     "pulse": "/bff/management/trading-pulse",
     "ranking": "/bff/management/quarterly-ranking?page_size=200",
     "exposure": "/bff/management/portfolio-book/exposure",
@@ -80,10 +80,15 @@ def roster(pages):
         items = rows(doc["data"]["items"])
         complete_page(doc, items)
         require(count(doc["data"]["summary"][field]) == len(items))
-        require(unique_ids(items) == expected)
+        ids = unique_ids(items)
         if name == "fleet":
-            require(all(r["persona_purpose"] == "trading" and r["data_scope"] == "regular"
-                        and r["archived"] is False for r in items))
+            # Older trading records can be unclassified. The directory's test
+            # scope also covers baseline provenance absent from fleet metadata.
+            require(all(r["persona_purpose"] == "trading" and r["archived"] is False
+                        and r["data_scope"] in ("regular", "unknown", "test") for r in items))
+            tests = {r["id"] for r in rows(pages["personas"]["items"]) if r["listScope"] == "test"}
+            ids -= tests | {r["persona_id"] for r in items if r["data_scope"] == "test"}
+        require(ids == expected)
     pulse = pages["pulse"]["data"]
     runtimes = rows(pulse["runtime_rows"])
     scope = pulse["summary"]["operator_scope"]
@@ -132,6 +137,8 @@ def strategy_buckets(pages):
     # The unfiltered Registry page excludes retired families, the facets include them.
     total = count(doc["page_info"]["total"])
     require("retired" in counts and total == sum(counts.values()) - counts["retired"])
+    if doc["meta"].get("state_counts") is not None:
+        require(counts <= buckets(doc["meta"]["state_counts"]))
     observed = Counter(label(row["state"]) for row in rows(doc["items"]))
     require(not observed["retired"] and observed <= counts)
     require(sum(observed.values()) == min(20, total))
@@ -152,9 +159,8 @@ def persona_buckets(pages):
         if scope != "test":  # test provenance takes precedence even after retirement
             require((scope == "retired") == (row["state"] == "retired"))
     fleet = pages["fleet"]["data"]
-    eligible = {r["id"] for r in people if r["personaPurpose"] == "trading"
-                and r["state"] != "retired" and r["listScope"] != "test"}
-    require(unique_ids(rows(fleet["items"])) <= eligible)
+    trading = {r["id"] for r in people if r["personaPurpose"] == "trading" and r["state"] != "retired"}
+    require(unique_ids(rows(fleet["items"])) == trading)
     population = fleet["summary"]["population"]
     require(count(population["authorized_total"]) == len(people))
     require(count(population["archived_total"]) == states["retired"])
@@ -244,12 +250,15 @@ def fetch(name, base, token, deadline):
     doc = read_page(url, token, deadline)
     # The full directory can exceed 200 rows. Never reconcile a partial page.
     if name == "personas":
+        seen = set()
         for _ in range(9):
             cursor = doc["page_info"]["next_page_token"]
             if not cursor:
                 break
-            more = read_page(url + "&" + urlencode({"page_token": label(cursor)}), token, deadline)
-            require(more["page_info"]["total"] == doc["page_info"]["total"])
+            require(label(cursor) not in seen)
+            seen.add(cursor)
+            more = read_page(url + "&" + urlencode({"page_token": cursor}), token, deadline)
+            require(count(more["page_info"]["total"]) == doc["page_info"]["total"])
             doc["items"].extend(rows(more["items"]))
             doc["page_info"]["next_page_token"] = more["page_info"]["next_page_token"]
     return doc
