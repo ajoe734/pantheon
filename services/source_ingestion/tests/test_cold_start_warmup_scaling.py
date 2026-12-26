@@ -18,10 +18,12 @@ import argparse
 import contextlib
 import cProfile
 import datetime as dt
+import hashlib
 import json
 import os
 import platform
 import pstats
+import random
 import statistics
 import subprocess
 import sys
@@ -104,10 +106,14 @@ def _fake_psycopg(payloads: list[str]):
             rows = [json.loads(payload) for payload in payloads]
             if "SUM(xmin" in text:
                 return Cursor([(len(rows), len(rows), len(rows))])
-            if text.startswith("SELECT DISTINCT ON"):
-                return Cursor([] if params[0] else [
-                    (row["source_id"], row["source_id"], row["connector_id"], row["created_at"], row["metadata"])
-                    for row in sorted(rows, key=lambda row: row["source_id"])])
+            ranked = [(row["source_id"], row["source_id"], row["connector_id"], row["created_at"], row["metadata"])
+                      for row in rows]
+            if text.startswith("WITH RECURSIVE"):
+                return Cursor(ranked)  # every row is a candidate: the real selection is tested on PostgreSQL
+            if text.endswith("IS NULL"):
+                return Cursor([])
+            if text.startswith("SELECT COUNT(*) FROM (SELECT"):
+                return Cursor([(len(rows),)])
             if "record_id = ANY(%s)" in text:
                 return Cursor([(row["source_id"], row) for row in rows if row["source_id"] in params[0]])
             return Cursor([])
@@ -574,7 +580,127 @@ def test_pg_readback_follows_other_writers_inserts_updates_and_deletes(tmp_path,
     assert read() == ("first", "synthetic", 1)
 
 
-@pytest.mark.parametrize("failing", ["source_record_revision", "iter_source_record_rank_rows",
+def _random_rows(rng: random.Random, count: int) -> list[tuple[dict, str | None]]:
+    """Rows mixing every rank input with the shapes SQL cannot rank (numbers, objects, non-ASCII, separators)."""
+    def pick(*values):
+        return rng.choice(values)
+
+    rows = []
+    for n in range(count):
+        connector = pick(OFFICIAL, HISTORY, UNRECEIPTED, "synthetic-b", "synthetic-b-longer")
+        metadata: dict = {}
+        row: dict = {}
+        for target, key, values in (
+            (metadata, "source_ingest_run_id", ("run-a", "run-b", "")),
+            (metadata, "ingest_run_id", ("run-a", "run-b")),
+            (metadata, "dataset", ("tw_price_daily", "us_price_daily", "news", "", "_price_daily")),
+            (row, "dataset", ("tw_price_daily", "news")),
+            (metadata, "symbol", ("2330", " 2317.twse ", "2317.TWSE", "1101", "")),
+            (row, "symbol", ("2330", "1101")),
+            (metadata, "available_time", ("2026-08-01", "2026-08-02T05:30:00Z", "2026-08-02", "")),
+            (metadata, "date", ("2026-08-03", "2026-07-30")),
+            (row, "available_time", ("2026-08-04", "2026-07-01")),
+            (row, "date", ("2026-08-05",)),
+            (metadata, "trade_date", ("2026-08-01", "2026-08-02", "2026-08-02T09:00:00Z")),
+            (row, "trade_date", ("2026-08-03",)),
+            (metadata, "event_time", ("2026-08-04T06:30:00Z", "")),
+        ):
+            if rng.random() < 0.55:
+                target[key] = pick(*values)
+        if rng.random() < 0.04:
+            metadata[pick("available_time", "symbol", "dataset", "trade_date", "source_ingest_run_id")] = pick(
+                20260901, 0, False, True, ["x"], {"k": "v"}, "\u00df", "a\u0001b", "z" * 2000)
+        metadata["normalized_row"] = row if rng.random() < 0.95 else "not-an-object"
+        payload = _record(f"id-{n:04d}", connector, run_id="x", available="x")
+        payload["metadata"] = metadata
+        payload["created_at"] = pick("2026-08-30T01:00:00Z", "2026-08-31T01:00:00Z")
+        tenant = pick(None, None, "tenant-a", "t:2")
+        rows.append((payload, tenant))
+        if rng.random() < 0.08:  # the same source_id under another tenant: only the last appended counts
+            rows.append(({**payload, "connector_id": pick(connector, "synthetic-b"),
+                          "metadata": {**metadata, "available_time": pick("2026-01-01", "2027-01-01")}}, "tenant-z"))
+    rng.shuffle(rows)
+    return rows
+
+
+@pytest.mark.parametrize("seed", [1, 2, 3, 4])
+def test_pg_bounded_winners_match_the_full_rank_rule_on_random_rows(tmp_path, monkeypatch, pg_table, seed):
+    import psycopg
+
+    rng = random.Random(seed)
+    monkeypatch.setenv("SOURCE_INGEST_ACTIVE_PAPER_SYMBOLS", "2317.TWSE,1101" if seed % 2 else "")
+    repo = _pg_repo(pg_table)
+    stored: dict[tuple[str, str | None], dict] = {}  # in append order, as an upsert keeps its append_id
+    for payload, tenant in _random_rows(rng, 160):
+        _store(repo, payload, tenant)
+        metadata = {**payload["metadata"], **({"tenant_id": tenant} if tenant else {})}
+        stored[(payload["source_id"], tenant)] = {**payload, "metadata": metadata}
+    runtime = _lazy_runtime(tmp_path, monkeypatch, repo)
+    runs = {OFFICIAL: "run-a", HISTORY: "run-b", "synthetic-b": "run-a"}
+    for connector_id, run_id in runs.items():
+        runtime.store.upsert_receipt(_receipt(connector_id, run_id))
+
+    def check() -> None:
+        winners = _winners(runtime)
+        accepted = dict(runtime._latest_record_cache_key[2])  # the runs the readback ranked with
+        assert set(accepted) >= {HISTORY, "synthetic-b"}
+        assert winners == _expected_winners(runtime, list(stored.values()), accepted)
+        assert runtime._latest_record_scan_count == len({source_id for source_id, _ in stored})
+
+    check()
+    assert repo.irregular_source_record_count > 0
+    for _ in range(3):  # delete current winners, then check the runner-up takes over
+        for record in list(_winners(runtime).values()):
+            source_id = record["source_id"]
+            with psycopg.connect(pg_table[0]) as conn:
+                conn.execute(f"DELETE FROM {repo.table} WHERE payload->>'source_id' = %s", (source_id,))
+            for key in [key for key in stored if key[0] == source_id]:
+                del stored[key]
+        check()
+
+
+def test_pg_winner_reads_touch_index_entries_not_history(tmp_path, monkeypatch, pg_table):
+    import psycopg
+
+    repo = _pg_repo(pg_table)
+    with psycopg.connect(pg_table[0]) as conn:
+        conn.cursor().executemany(
+            f"INSERT INTO {repo.table} (record_id, record_type, payload) VALUES (%s, 'source_record', %s::jsonb)",
+            [(f"row-{n:05d}", json.dumps(_record(f"row-{n:05d}", f"synthetic-c{n % 4}", run_id=f"run-{n % 50}",
+                                                 available=f"2026-08-{1 + n % 28:02d}"))) for n in range(4000)])
+        conn.execute(f"ANALYZE {repo.table}")
+    executed: list[tuple[str, tuple]] = []
+    real_query = repo._query_rows
+
+    def spy(sql, params):
+        executed.append((sql, params))
+        return real_query(sql, params)
+
+    monkeypatch.setattr(repo, "_query_rows", spy)
+    rows, count = repo.latest_source_record_candidates({"synthetic-c1": "run-1"}, {"2330"})
+    assert count == 4000 and len(rows) <= 4 * 4
+
+    def rows_read(node: dict) -> int:
+        own = 0
+        if node.get("Relation Name"):
+            own = (node["Actual Rows"] + node.get("Rows Removed by Filter", 0)) * node["Actual Loops"]
+        return own + sum(rows_read(child) for child in node.get("Plans", ()))
+
+    with psycopg.connect(pg_table[0]) as conn:
+        for sql, params in executed[:2]:  # winners, then the unrankable rows
+            plan = conn.execute("EXPLAIN (ANALYZE, FORMAT JSON) " + sql, params).fetchone()[0][0]["Plan"]
+            assert rows_read(plan) < 400, sql[:80]
+
+
+def test_pg_rank_key_function_body_is_versioned():
+    """The function body is baked into the rank indexes: a change needs a new ``_vN`` function and index names."""
+    from services.source_ingestion import pg_store
+
+    digest = hashlib.sha256(pg_store._rank_key_body().encode()).hexdigest()[:16]
+    assert (pg_store._RANK_KEY_FUNCTION, digest) == ("source_evidence_rank_key_v1", "cd3b18f91363b5ba")
+
+
+@pytest.mark.parametrize("failing", ["source_record_revision", "latest_source_record_candidates",
                                      "get_source_records_by_record_id"])
 def test_pg_read_failure_is_an_error_not_a_cached_or_empty_answer(tmp_path, monkeypatch, pg_table, failing):
     repo = _pg_repo(pg_table)
@@ -582,7 +708,7 @@ def test_pg_read_failure_is_an_error_not_a_cached_or_empty_answer(tmp_path, monk
     runtime = _lazy_runtime(tmp_path, monkeypatch, repo)
     _store(repo, _record("second", UNRECEIPTED, run_id="a", available="2026-08-28T05:30:00Z"))
     real_query = repo._query_rows
-    marker = {"source_record_revision": "SUM(xmin", "iter_source_record_rank_rows": "DISTINCT ON",
+    marker = {"source_record_revision": "SUM(xmin", "latest_source_record_candidates": "WITH RECURSIVE",
               "get_source_records_by_record_id": "ANY(%s)"}[failing]
 
     def broken(sql, params):
