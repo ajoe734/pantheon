@@ -1,0 +1,173 @@
+{
+  "task_id": "FIX-READ-ACTION-EVIDENCE-SEGMENT-EFFECTIVE-20261226",
+  "owner": "Antigravity",
+  "reviewer": "Claude2",
+  "problem_register_class": "RC2 / persona tool capability",
+  "hosted_incident": {
+    "workflow": ".github/workflows/persona-day-acceptance.yml",
+    "run_id": 51912494104,
+    "run_number": 50,
+    "run_attempt": 1,
+    "created_at": "2026-12-26T06:59:33Z",
+    "artifact_id": 17898024232,
+    "artifact_name": "persona-day-acceptance",
+    "cycle_day": "2026-12-25",
+    "persona_id": "persona-2448c7053e33ea48da47",
+    "packet_id": "ooda-persona-9a2ddbb8dc65db3f93012c3b6118a19eb511c559c2a0a6b336b5584bf5ebc91a",
+    "reported_capability": {
+      "read_action_evidence_segment": {
+        "offered": true,
+        "used": true,
+        "effective": false,
+        "verdict": "failed"
+      }
+    },
+    "version_separation": {
+      "workflow_head_sha": "b96ac25e1c8c62f24496b97da596f98ba98e2da3",
+      "workflow_head_note": "docs-only merge PR #9344 (close Agora v2.3 RC4/RC6)",
+      "cycle_20261225_hosted_service_sha": "666e1be0daeb95918173db26a082b25cfbca544b",
+      "cycle_20261225_deploy_run_id": 51746740630,
+      "probe_time_20261226T0703Z_hosted_service_sha": "a0bdb8a789a662b66ad95e80dfcfcc6f214300d7",
+      "probe_time_deploy_run_id": 51888775027,
+      "current_bff_version_sha": "8e207cb9890541d02bb9cd28125c56ef4c1e9519"
+    },
+    "observed_broker_runs": [
+      {
+        "cycle_day": "2026-12-24",
+        "acceptance_run_id": 51638250269,
+        "run_ref": "ptr-270e4f95f7df4ee7946967c11129b454",
+        "read_action_evidence_segment_ok": 1,
+        "proposals_recorded": 2,
+        "v3_tool_search_verdict": "passed",
+        "read_action_evidence_segment_verdict": "failed (effective=false)"
+      },
+      {
+        "cycle_day": "2026-12-25",
+        "acceptance_run_id": 51912494104,
+        "run_ref": "ptr-d877d390f64849ff987fffeee311f1af",
+        "read_action_evidence_segment_calls": "1 refused (invalid_parameters) + 2 ok",
+        "read_action_evidence_segment_ok": 2,
+        "proposals_recorded": 3,
+        "v3_tool_search_verdict": "passed",
+        "read_action_evidence_segment_verdict": "failed (effective=false)"
+      }
+    ]
+  },
+  "data_flow_trace": {
+    "write_owner_route": "services/persona/write_owner.py POST /api/personas/{persona_id}/action-evidence-segment calls CycleOwners.read_action_evidence_segment and preserves 403/422 refusal reasons. Verified sound; unchanged.",
+    "broker_canonical_ids": "Defect 1: services/openclaw-gateway-adapter/persona_tool_broker.py::_action_evidence_segment persisted canonical_ids=[research_ticket:<tid>, <kind>:<aid>] in SQLite calls, but returned dict(segment) without canonical_ref or canonical_ids, unlike persona_memory_recall and market_data_get_snapshot.",
+    "controller_sources_and_citations": "Defect 2: services/persona/persona_cycle_controller.py::_record_tool_citations matched only flat strings in proposal.case_file_item_ids and proposal.evidence_refs, ignoring structured {kind, artifact_id, checksum} objects in proposal.parameters.evidence_refs required by meeting_action submissions (paired with facts:meeting_action_ticket:<tid>).",
+    "revision_behavior": "_record_tool_citations recomputes cited_tools and cited_native_targets from the final (revised or initial) output while preserving read_action_evidence_segment_ok counts; removing a citation in revision correctly clears cited_tools and yields effective=false.",
+    "acceptance_evaluator": "acceptance/persona_day.py::_tool_capabilities requires read_action_evidence_segment in allowed_tools, read_action_evidence_segment_ok > 0, and read_action_evidence_segment in cited_tools. Verified sound and kept strict; unchanged."
+  },
+  "fixes": [
+    {
+      "path": "services/openclaw-gateway-adapter/persona_tool_broker.py",
+      "symbol": "PersonaToolBroker._action_evidence_segment",
+      "change": "Attach broker-bound canonical_ref (<kind>:<aid>) and canonical_ids ([research_ticket:<tid>, <kind>:<aid>]) to the returned tool payload after dict(segment) and before _sanitize_rfc8259_json, while keeping the stored SQLite canonical_ids row at exact length 2 for _child_use."
+    },
+    {
+      "path": "services/persona/persona_cycle_controller.py",
+      "symbol": "_record_tool_use, _structured_action_evidence_citations, _record_tool_citations",
+      "change": "Store in-memory ticket-bound sentinel keys (\\x00action_evidence:<tid>:<kind>:<aid>) in sources for successful read_action_evidence_segment calls, ignore any \\x00-containing strings from model-supplied flat refs, and match structured {kind, artifact_id} objects inside proposal.parameters.evidence_refs (requiring facts:meeting_action_ticket:<tid> or research_ticket:<tid> or direct <kind>:<aid> grounding in case_file_item_ids for meeting_action). Never credit facts:meeting_action_ticket:<tid> alone and never persist sentinels into tool_use."
+    },
+    {
+      "path": "acceptance/test_persona_day.py",
+      "symbol": "test_read_action_evidence_segment_*",
+      "change": "Added deterministic end-to-end broker -> controller -> evaluate_persona_day regression tests covering valid direct and meeting_action citations, missing citations, wrong/cross-paired/ungrounded/forged-sentinel citations, cross-run citations, revision removal and retention, broker/owner refusals with exact reason preservation, and refusal followed by retry."
+    }
+  ],
+  "runtime_budget": {
+    "new_persistent_writers": 0,
+    "new_recurring_jobs": 0,
+    "new_emitters": 0,
+    "manifest_sync_required": false,
+    "note": "Zero new tables, files, queues, caches, recurring jobs, or emitters."
+  },
+  "verification": {
+    "status": "passed",
+    "interpreter": ".venv-pantheon/bin/python3 (provisioned via scripts/dev/provision_python_distribution.py)",
+    "commands": [
+      {
+        "command": ".venv-pantheon/bin/python3 -m pytest -q services/persona/test_persona_cycle_controller.py -k \"test_cycle_tool_use_counts_only_broker_successes_and_matching_citations or test_revision_replaces_initial_citations_and_keeps_counts\"",
+        "exit_code": 0,
+        "result": "2 passed, 225 deselected in 8.17s"
+      },
+      {
+        "command": ".venv-pantheon/bin/python3 -m pytest -q -p no:cacheprovider acceptance/test_persona_day.py",
+        "exit_code": 0,
+        "result": "84 passed in 16.39s"
+      },
+      {
+        "command": ".venv-pantheon/bin/python3 scripts/check_test_wall_clock.py check",
+        "exit_code": 0,
+        "result": "test wall-clock check: ok"
+      },
+      {
+        "command": ".venv-pantheon/bin/python3 scripts/ci_test_inventory.py check",
+        "exit_code": 0,
+        "result": "test inventory ok"
+      },
+      {
+        "command": ".venv-pantheon/bin/python3 -m pytest -q -p no:cacheprovider scripts/test_ci_test_inventory.py scripts/test_check_test_wall_clock.py",
+        "exit_code": 0,
+        "result": "53 passed in 40.49s"
+      },
+      {
+        "command": ".venv-pantheon/bin/python3 -m pytest -q -p no:cacheprovider services/persona/test_action_evidence_segment_route.py services/persona/test_meeting_action_execution.py",
+        "exit_code": 0,
+        "result": "136 passed, 1 skipped, 1 warning in 162.33s"
+      },
+      {
+        "command": ".venv-pantheon/bin/python3 -m pytest -q -p no:cacheprovider services/persona/test_persona_cycle_controller.py",
+        "exit_code": 0,
+        "result": "227 passed, 5 warnings in 398.33s"
+      },
+      {
+        "command": ".venv-pantheon/bin/python3 -m pytest -q -p no:cacheprovider services/openclaw-gateway-adapter/test_persona_tool_broker.py -k \"read_action_evidence_segment or action_evidence or child_artifact_readback or child_use\"",
+        "exit_code": 0,
+        "result": "1 passed, 114 deselected, 1 warning in 7.26s"
+      },
+      {
+        "command": ".venv-pantheon/bin/python3 -m pytest -q -p no:cacheprovider services/openclaw-gateway-adapter/test_persona_tool_broker.py -k \"test_r1_native_subagent_spawned_and_ended_correlation_once_only_and_fail_closed or test_r1_native_openclaw_tool_call_targets_namespaces_and_args_input_restrictions or test_meeting_action_uses_existing_proposal_tool_and_panel_remains_read_only or test_native_audit_rows_and_overflow_survive_restart_and_expire\"",
+        "exit_code": 0,
+        "result": "5 passed, 110 deselected, 1 warning in 11.40s"
+      },
+      {
+        "command": ".venv-pantheon/bin/python3 -m pytest -q -p no:cacheprovider services/openclaw-gateway-adapter/test_persona_tool_broker.py -k \"test_p0c_native_tool_search_child_intersection_panel_isolation_and_restart_once_only_recovery or test_r1_native_child_failed_spawn_release_and_concurrent_reversed_spawn_order\"",
+        "exit_code": 0,
+        "result": "2 passed, 113 deselected, 1 warning in 7.47s"
+      },
+      {
+        "command": ".venv-pantheon/bin/python3 -m pytest -q -p no:cacheprovider services/openclaw-gateway-adapter/test_persona_tool_broker.py -k \"test_p3a or test_p3c or test_p1b_broker_child_session_revocation\"",
+        "exit_code": 0,
+        "result": "3 passed, 112 deselected, 1 warning in 7.76s"
+      },
+      {
+        "command": ".venv-pantheon/bin/python3 -m pytest -q -p no:cacheprovider services/persona/test_tool_profile_revisions.py -k \"r3 or v3 or segment or action_evidence\"",
+        "exit_code": 0,
+        "result": "6 passed, 25 deselected, 1 warning in 11.70s"
+      },
+      {
+        "command": ".venv-pantheon/bin/python3 -m pytest -q -p no:cacheprovider services/control-plane/bff/personas/",
+        "exit_code": 0,
+        "result": "34 passed, 1 warning in 41.30s"
+      },
+      {
+        "command": ".venv-pantheon/bin/python3 -m pytest -q -p no:cacheprovider integrations/openclaw/test_persona_ooda_runtime.py",
+        "exit_code": 0,
+        "result": "50 passed in 37.85s"
+      },
+      {
+        "command": ".venv-pantheon/bin/python3 -m pytest -q -p no:cacheprovider acceptance/test_persona_tool_probes.py",
+        "exit_code": 0,
+        "result": "48 passed, 2 warnings in 6.47s"
+      },
+      {
+        "command": ".venv-pantheon/bin/python3 -m pytest -q -p no:cacheprovider scripts/test_acceptance_workflows_truthful.py && python3 -I -c \"import runpy; runpy.run_path('acceptance/persona_day.py')\"",
+        "exit_code": 0,
+        "result": "24 passed in 4.07s; python3 -I load ok"
+      }
+    ]
+  }
+}
