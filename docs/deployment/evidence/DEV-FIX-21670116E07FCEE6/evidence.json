@@ -1,0 +1,121 @@
+{
+  "task_id": "DEV-FIX-21670116E07FCEE6",
+  "owner": "Antigravity",
+  "reviewer": "Claude2",
+  "recorded_on": "2026-12-26",
+  "base": "origin/dev bc1c9438f5da48b0e7993e8e049e2a55a96a4349",
+  "problem_class": "build-input-reader-inventory-drift",
+  "original_task": "TW-REFRESH-KEEP-STEADY-SOURCE-INGEST-SERVING-20261225 (PR #9341 on task/TW-REFRESH-KEEP-STEADY-SOURCE-INGEST-SERVING-20261225, head 4347ec380af3a22874a0f208b7d498cdd3f156fb; delivery and external acceptance stay with it; untouched by this task)",
+  "predecessor_method": "PR #9248 (DEV-FIX-F782129403FBA80A, merge commit d065c387262ef1cc6fe381aa3242b6e0f2d8f0b8)",
+  "reconnect_location": "docs/deployment/evidence/DEV-DEPLOY-SKIP-TEST-EVIDENCE-ONLY-20261201/build-input-inventory.json (non_reader_sites); PR #9341 / TW-REFRESH-KEEP-STEADY-SOURCE-INGEST-SERVING-20261225 syncs with dev after this PR merges and re-verifies",
+  "proof_level": "functional only (local pytest). No deploy, VM, or SSH access.",
+  "before": {
+    "command": ".venv-pantheon/bin/python3 -m pytest -q scripts/test_auto_deploy_dev_pair.py::test_repository_readers_are_covered_by_build_input_inventory",
+    "exit_code": 1,
+    "result": "1 failed in 78.28s (0:01:18); 7 unaudited reader sites across 5 files (all 'unaudited reader or changed reader scope')",
+    "inventory_sha256": "14f4280fc7214c047e05f76fc610e0f09bf152859c40ebbe566e4f06d735a3ec",
+    "non_reader_sites_count": 420,
+    "sites_by_file": {
+      "acceptance/regime_capture.py": 1,
+      "scripts/backfill_keyed_aux_datasets.py": 1,
+      "services/persona/persona_cycle_controller.py": 3,
+      "services/research/regime/features.py": 1,
+      "services/source_ingestion/connectors/collector_bundle.py": 1
+    }
+  },
+  "audited_sites": [
+    {
+      "file": "acceptance/regime_capture.py",
+      "line": 230,
+      "kind": "walk",
+      "expression": "out.iterdir()",
+      "fingerprint": "f1e09e037919dec394d621a617908288a901d0863d0beaa63259adf366505cb6",
+      "introducing_commit": "69f62eb1f1",
+      "source_and_purpose": "capture(..., out=...) verifies the caller-supplied --out directory or tempfile.TemporaryDirectory() scratch directory (.github/workflows/persona-day-acceptance.yml:41 calls without --out) is empty before writing captured JSON files; never reads repository build inputs.",
+      "disposition": "audited_non_reader"
+    },
+    {
+      "file": "scripts/backfill_keyed_aux_datasets.py",
+      "line": 384,
+      "kind": "walk",
+      "expression": "(root / 'normalized' / dataset).glob('date=*')",
+      "fingerprint": "225c2f959e9d8eccf46dd49fc8c65e2b0befc61af231d35302105e1b7ecbc8a1",
+      "introducing_commit": "f131d789cc",
+      "source_and_purpose": "backfill_dataset(root, dataset) enumerates date=* partitions in the runtime market data store root passed via CLI positional argument (<root>/normalized/<dataset>) for official chip datasets (tw_institutional_flow, tw_margin_short_balance); never reads repository build inputs.",
+      "disposition": "audited_non_reader"
+    },
+    {
+      "file": "services/persona/persona_cycle_controller.py",
+      "line": 1491,
+      "kind": "walk",
+      "expression": "self.root.glob('*/*')",
+      "fingerprint": "ae5c2c44d404f7ccf49f9e04b04ab5217c125634f4df57ee58e3c1dc013713bc",
+      "introducing_commit": "bc64e03dd0",
+      "source_and_purpose": "RegimeOriginals._prune() enumerates <store_parent>/regime_originals/<tenant>/<YYYY-MM-DD> directories to enforce 14-day retention and 64 MiB cap. store_parent comes from resolve_ooda_packet_store_path().parent (PANTHEON_BFF_OODA_PACKET_STORE / PANTHEON_OODA_DATA_DIR / PANTHEON_CONTROL_PLANE_DATA_DIR; fallback .orchestrator/ooda/ is .dockerignore'd).",
+      "disposition": "audited_non_reader"
+    },
+    {
+      "file": "services/persona/persona_cycle_controller.py",
+      "line": 1493,
+      "kind": "walk",
+      "expression": "p.iterdir()",
+      "fingerprint": "31006231bf79fba09ca082d09d7ea948da156e320e9617a76fc2105b478d8d90",
+      "introducing_commit": "bc64e03dd0",
+      "source_and_purpose": "RegimeOriginals._prune() sums file sizes under each <store_parent>/regime_originals/<tenant>/<YYYY-MM-DD> directory before pruning; same runtime/ignored root as line 1491.",
+      "disposition": "audited_non_reader"
+    },
+    {
+      "file": "services/persona/persona_cycle_controller.py",
+      "line": 1500,
+      "kind": "walk",
+      "expression": "day.iterdir()",
+      "fingerprint": "14242448d9b80acc1814db606051784e4697bb67d84c04a7280db5b6f091cd03",
+      "introducing_commit": "bc64e03dd0",
+      "source_and_purpose": "RegimeOriginals._prune() unlinks files inside expired or over-cap <store_parent>/regime_originals/<tenant>/<YYYY-MM-DD> directories; same runtime/ignored root as line 1491.",
+      "disposition": "audited_non_reader"
+    },
+    {
+      "file": "services/research/regime/features.py",
+      "line": 487,
+      "kind": "walk",
+      "expression": "base.rglob('*.jsonl*')",
+      "fingerprint": "c42ae3496e4b69e868cb02d12ecdbe38aeef2891aae0c7f5afa21701868fdecb",
+      "introducing_commit": "9b6fbd53ef",
+      "source_and_purpose": "_normalized_rows(root, dataset) reads <store_root>/{normalized,keyed}/<dataset> from the mounted runtime market data store (REGISTRY_REGIME_STORE_ROOT default /data/source-ingest/market_data_store or fit_process request['store_root']). Previously audited under fingerprint c758bd890450ba1d9963760da08b0b47c2fac7cea380a0a961df5b9f714d8168; commit 9b6fbd53ef extracted dataset = normalized_dataset_for(dataset) onto its own statement without changing the root. Existing inert row retained.",
+      "disposition": "audited_non_reader"
+    },
+    {
+      "file": "services/source_ingestion/connectors/collector_bundle.py",
+      "line": 3648,
+      "kind": "walk",
+      "expression": "(self._raw_root() / 'normalized' / VOLUME_COMPONENT_DATASET / f'date={day}').glob('*.jsonl*')",
+      "fingerprint": "f212771c7e18fd28f479a38f15f101e4a00bcd9beab9e48cef3549641f2c01ad",
+      "introducing_commit": "d77ae1ef45",
+      "source_and_purpose": "_components_to_store reads already-stored tw_price_daily_volume_components JSONL files under runtime self._raw_root() (SOURCE_INGEST_MARKET_DATA_STORAGE_ROOT / SOURCE_INGEST_DATA_DIR, default /data/source-ingest/market_data_store); never reads repository build inputs.",
+      "disposition": "audited_non_reader"
+    }
+  ],
+  "dispositions": {
+    "audited_non_reader": "7/7 unaudited sites verified as runtime data stores or ephemeral capture output directories (none reads repository build-input candidates). Added 7 single-line rows to non_reader_sites in strict lexicographical sort order by (file, kind, expression, fingerprint). Existing inert rows (including features.py fingerprint c758bd89...) were retained unchanged.",
+    "retained_reader": "none; no site reads a build input, so RETAINED_BUILD_INPUTS (14 entries) and directory_walks_and_references (18 entries) are unchanged."
+  },
+  "after": {
+    "full_suite_command": ".venv-pantheon/bin/python3 -m pytest -q scripts/test_auto_deploy_dev_pair.py",
+    "full_suite_exit_code": 0,
+    "full_suite_result": "262 passed in 104.35s (0:01:44)",
+    "negative_fail_closed_check": "7/7 passed: dropping each of the 7 newly added rows individually causes _reader_guard_errors to report 'unaudited reader or changed reader scope' for that exact site and line",
+    "structural_check": "JSON valid; non_reader_sites sorted and unique (427 rows); RETAINED_BUILD_INPUTS matches inventory (14 entries)",
+    "storage_manifest_check": ".venv-pantheon/bin/python3 scripts/check_storage_manifest.py -> entries: 406, failures: [], waivers: 4, passed: true (exit 0)",
+    "inventory_sha256": "f89366e6b04d6f6ebe77d0b5f723dbfe0b5f9b26a88b101e38a45b1b52f7f4b7",
+    "non_reader_sites_count": 427
+  },
+  "changed_files": [
+    "docs/deployment/evidence/DEV-DEPLOY-SKIP-TEST-EVIDENCE-ONLY-20261201/build-input-inventory.json",
+    "docs/deployment/evidence/DEV-FIX-21670116E07FCEE6/evidence.json"
+  ],
+  "not_changed": "scripts/auto_deploy_dev_pair.py, scripts/test_auto_deploy_dev_pair.py, .github/workflows/branch-ci.yml, docs/operations/storage-manifest.json, acceptance/regime_capture.py, scripts/backfill_keyed_aux_datasets.py, services/persona/persona_cycle_controller.py, services/research/regime/features.py, services/source_ingestion/connectors/collector_bundle.py, original task TW-REFRESH-KEEP-STEADY-SOURCE-INGEST-SERVING-20261225 and PR #9341",
+  "runtime_budget": "No recurring job, emitter, or persistent writer added or changed; manifest_sync_required=false",
+  "manifest_sync_required": false,
+  "residual_findings": [],
+  "delivery_state": "in review once handed off; merged only after independent review by Claude2 and canonical integration; not deployed, not accepted"
+}
