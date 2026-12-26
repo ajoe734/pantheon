@@ -1109,9 +1109,12 @@ def _run_preflight_script(
     profile=("tw-twse-tpex-official-market", "tw_price_daily"),
     readback=None,
     readback_http_status=200,
+    frontier=None,
+    frontier_http_status=200,
     source_records=None,
     readback_error=None,
     script_text=None,
+    seen_paths=None,
 ) -> dict[str, Any]:
     """Execute the maintained shell heredoc; only I/O and the test clock are injected.
 
@@ -1128,8 +1131,12 @@ def _run_preflight_script(
         assert parsed.hostname == "preflight.test", "tests must never reach a service/provider"
         assert 3 <= timeout <= 10  # Bounded per call; the preflight retries a warming-up source-ingest.
         assert request.get_method() == "GET"
+        if seen_paths is not None:
+            seen_paths.append(parsed.path)
         if parsed.path.endswith("/snapshots/latest"):
             status, payload = (404, {}) if snapshot_json is None and http_status == 200 else (http_status, snapshot_json)
+        elif parsed.path == "/api/source-ingest/frontier":
+            status, payload = frontier_http_status, frontier if frontier is not None else {"frontier": []}
         else:
             assert parsed.path == "/api/source-ingest/controller/readback"
             assert urllib.parse.parse_qs(parsed.query) == {"connector_id": [connector], "dataset": [dataset]}
@@ -6150,3 +6157,587 @@ def test_calendar_coverage_notice_names_last_date_and_never_fails(tmp_path, caps
     assert before == after  # the notice never changes the run result
     assert "Governed TWSE calendar coverage" not in out_before
     assert out_after.count("Governed TWSE calendar coverage ends 2027-12-31") == 1
+
+
+# --- FINMIND-GATE-PENDING-PAGE-20261226 --------------------------------------------------------
+def _finmind_gate_fresh_readback(cid: str, ds: str, session_date: str, period_end: str, *, backlog: dict[str, int] | None = None) -> dict[str, Any]:
+    from services.source_ingestion.connector_definitions import TW_CHIP_REFRESH_PROFILES
+
+    prof = TW_CHIP_REFRESH_PROFILES[cid]
+    obs = f"{session_date}T19:00:00Z"
+    payload: dict[str, Any] = {
+        "connectors": [
+            {
+                "connector_id": cid,
+                "freshness": {
+                    "last_success_at": obs,
+                    "latest_receipt": {"ingest_run_id": "ingest-fresh-1", "finished_at": obs},
+                },
+                "latest_source_record": {
+                    "source_id": f"finmind:{ds}:TWSE:2330:abc123",
+                    "status": "normalized",
+                    "metadata": {
+                        "dataset": ds,
+                        "schema_hash": prof["schema_hash"],
+                        "venue": "TWSE",
+                        "date": period_end,
+                        "as_of_date": session_date,
+                    },
+                    "provenance": {
+                        "dataset": ds,
+                        "schema_hash": prof["schema_hash"],
+                        "source_ingest_run_id": "ingest-fresh-1",
+                    },
+                },
+            }
+        ]
+    }
+    if backlog is not None:
+        payload["frontier_backlog_by_connector"] = backlog
+    return payload
+
+
+@pytest.mark.parametrize(
+    ("cid", "ds", "period_end"),
+    [
+        ("tw-finmind-monthly-revenue", "tw_monthly_revenue", "2026-11-30"),
+        ("tw-finmind-quarterly-statements", "tw_financial_statement", "2026-09-30"),
+    ],
+)
+def test_finmind_gate_preflight_does_not_mask_due_pending_page_as_already_fresh(
+    cid: str, ds: str, period_end: str
+) -> None:
+    now_dt = datetime.fromisoformat("2026-12-23T12:00:00+00:00")  # Wed 20:00 Taipei
+    due_item = {
+        "frontier_id": "fr-9ca2b2173",
+        "connector_id": cid,
+        "status": "queued",
+        "attempts": 0,
+        "available_at": "2026-12-23T10:30:00Z",
+        "last_error": None,
+        "job_parameters": {"connector_id": cid, "dataset": ds, "run_date": "2026-12-23", "symbols": ["2330.TW"]},
+    }
+    # Fresh + due queued page -> proceed (never masked as already_fresh).
+    proceed = _run_preflight_script(
+        False,
+        now_dt,
+        None,
+        profile=(cid, ds),
+        readback=_finmind_gate_fresh_readback(cid, ds, "2026-12-23", period_end, backlog={cid: 1}),
+        frontier={"frontier": [due_item]},
+    )
+    assert (proceed["status"], proceed["reason"]) == ("proceed", "pending_frontier_page"), proceed
+    assert proceed["pending_frontier_ids"] == ["fr-9ca2b2173"]
+
+    # Fresh + no backlog -> noop/already_fresh without calling /frontier.
+    seen_paths: list[str] = []
+    noop = _run_preflight_script(
+        False,
+        now_dt,
+        None,
+        profile=(cid, ds),
+        readback=_finmind_gate_fresh_readback(cid, ds, "2026-12-23", period_end, backlog={}),
+        seen_paths=seen_paths,
+    )
+    assert (noop["status"], noop["reason"]) == ("noop", "already_fresh"), noop
+    assert "/api/source-ingest/frontier" not in seen_paths
+
+    # Market closed (weekend & holiday) with due pending page -> skipped.
+    weekend = _run_preflight_script(
+        False,
+        datetime.fromisoformat("2026-12-26T12:00:00+00:00"),
+        None,
+        profile=(cid, ds),
+        readback=_finmind_gate_fresh_readback(cid, ds, "2026-12-23", period_end, backlog={cid: 1}),
+        frontier={"frontier": [due_item]},
+    )
+    assert (weekend["status"], weekend["reason"]) == ("skipped", "weekend"), weekend
+
+    holiday_day = "2026-12-25"  # Friday, TWSE holiday in governed 2026 schedule
+    holiday = _run_preflight_script(
+        False,
+        datetime.fromisoformat(f"{holiday_day}T12:00:00+00:00"),
+        _preflight_snapshot("2026-12-24", calendar_day=holiday_day),
+        profile=(cid, ds),
+        readback=_finmind_gate_fresh_readback(cid, ds, "2026-12-24", period_end, backlog={cid: 1}),
+        frontier={"frontier": [due_item]},
+    )
+    assert (holiday["status"], holiday["reason"]) == ("skipped", "holiday"), holiday
+
+
+def test_finmind_gate_preflight_handles_future_failed_retry_running_and_contradiction() -> None:
+    cid, ds, period_end = "tw-finmind-monthly-revenue", "tw_monthly_revenue", "2026-11-30"
+    now_dt = datetime.fromisoformat("2026-12-23T12:00:00+00:00")
+    rb_backlog = _finmind_gate_fresh_readback(cid, ds, "2026-12-23", period_end, backlog={cid: 1})
+
+    # Future available_at (unattempted, no error) -> noop with deferred_future_frontier_ids.
+    future_avail = _run_preflight_script(
+        False,
+        now_dt,
+        None,
+        profile=(cid, ds),
+        readback=rb_backlog,
+        frontier={
+            "frontier": [
+                {
+                    "frontier_id": "fr-future-time",
+                    "connector_id": cid,
+                    "status": "queued",
+                    "attempts": 0,
+                    "available_at": "2026-12-24T12:00:00Z",
+                    "last_error": None,
+                    "job_parameters": {"connector_id": cid, "dataset": ds, "run_date": "2026-12-23"},
+                }
+            ]
+        },
+    )
+    assert (future_avail["status"], future_avail["reason"]) == ("noop", "already_fresh")
+    assert future_avail["deferred_future_frontier_ids"] == ["fr-future-time"]
+
+    # Future run_date (unattempted, no error) -> noop with deferred_future_frontier_ids.
+    future_rd = _run_preflight_script(
+        False,
+        now_dt,
+        None,
+        profile=(cid, ds),
+        readback=rb_backlog,
+        frontier={
+            "frontier": [
+                {
+                    "frontier_id": "fr-future-rd",
+                    "connector_id": cid,
+                    "status": "queued",
+                    "attempts": 0,
+                    "available_at": "2026-12-23T10:00:00Z",
+                    "last_error": None,
+                    "job_parameters": {"connector_id": cid, "dataset": ds, "run_date": "2026-12-24"},
+                }
+            ]
+        },
+    )
+    assert (future_rd["status"], future_rd["reason"]) == ("noop", "already_fresh")
+    assert future_rd["deferred_future_frontier_ids"] == ["fr-future-rd"]
+
+    # Retry in backoff (available_at > now) -> fails closed.
+    retry_backoff = _run_preflight_script(
+        False,
+        now_dt,
+        None,
+        profile=(cid, ds),
+        readback=rb_backlog,
+        frontier={
+            "frontier": [
+                {
+                    "frontier_id": "fr-retry-later",
+                    "connector_id": cid,
+                    "status": "retry",
+                    "attempts": 1,
+                    "available_at": "2026-12-23T13:00:00Z",
+                    "last_error": "boom",
+                    "job_parameters": {"connector_id": cid, "dataset": ds, "run_date": "2026-12-23"},
+                }
+            ]
+        },
+    )
+    assert (retry_backoff["status"], retry_backoff["reason"]) == ("error", "unresolved_frontier_not_runnable")
+
+    # Due retry (available_at <= now) -> proceeds.
+    retry_due = _run_preflight_script(
+        False,
+        now_dt,
+        None,
+        profile=(cid, ds),
+        readback=rb_backlog,
+        frontier={
+            "frontier": [
+                {
+                    "frontier_id": "fr-retry-due",
+                    "connector_id": cid,
+                    "status": "retry",
+                    "attempts": 1,
+                    "available_at": "2026-12-23T11:00:00Z",
+                    "last_error": "boom",
+                    "job_parameters": {"connector_id": cid, "dataset": ds, "run_date": "2026-12-23"},
+                }
+            ]
+        },
+    )
+    assert (retry_due["status"], retry_due["reason"]) == ("proceed", "pending_frontier_page")
+    assert retry_due["pending_frontier_ids"] == ["fr-retry-due"]
+
+    # Running item -> fails closed.
+    running = _run_preflight_script(
+        False,
+        now_dt,
+        None,
+        profile=(cid, ds),
+        readback=rb_backlog,
+        frontier={
+            "frontier": [
+                {
+                    "frontier_id": "fr-running",
+                    "connector_id": cid,
+                    "status": "running",
+                    "attempts": 1,
+                    "available_at": "2026-12-23T10:00:00Z",
+                    "job_parameters": {"connector_id": cid, "dataset": ds, "run_date": "2026-12-23"},
+                }
+            ]
+        },
+    )
+    assert (running["status"], running["reason"]) == ("error", "unresolved_frontier_not_runnable")
+
+    # Frontier lookup HTTP 503 -> fails closed.
+    lookup_err = _run_preflight_script(
+        False,
+        now_dt,
+        None,
+        profile=(cid, ds),
+        readback=rb_backlog,
+        frontier_http_status=503,
+    )
+    assert (lookup_err["status"], lookup_err["reason"]) == ("error", "frontier_lookup_failed")
+
+    # Readback contradiction (backlog=1, empty /frontier) -> fails closed.
+    contradict = _run_preflight_script(
+        False,
+        now_dt,
+        None,
+        profile=(cid, ds),
+        readback=rb_backlog,
+        frontier={"frontier": []},
+    )
+    assert (contradict["status"], contradict["reason"]) == ("error", "unresolved_frontier_not_runnable")
+
+    # Failed item (backlog=0) -> not treated as runnable, noop/already_fresh.
+    failed_only = _run_preflight_script(
+        False,
+        now_dt,
+        None,
+        profile=(cid, ds),
+        readback=_finmind_gate_fresh_readback(cid, ds, "2026-12-23", period_end, backlog={}),
+        frontier={
+            "frontier": [
+                {
+                    "frontier_id": "fr-failed",
+                    "connector_id": cid,
+                    "status": "failed",
+                    "attempts": 2,
+                    "last_error": "hard failure",
+                    "job_parameters": {"connector_id": cid, "dataset": ds, "run_date": "2026-12-23"},
+                }
+            ]
+        },
+    )
+    assert (failed_only["status"], failed_only["reason"]) == ("noop", "already_fresh")
+
+
+def test_finmind_gate_preflight_coexisting_connector_backlog_isolated() -> None:
+    now_dt = datetime.fromisoformat("2026-12-23T12:00:00+00:00")
+    q_cid, q_ds = "tw-finmind-quarterly-statements", "tw_financial_statement"
+    m_cid, m_ds = "tw-finmind-monthly-revenue", "tw_monthly_revenue"
+    v_cid, v_ds = "tw-finmind-valuation", "tw_valuation_bwibbu"
+
+    # Backlog on quarterly does not trigger monthly or valuation.
+    m_res = _run_preflight_script(
+        False,
+        now_dt,
+        None,
+        profile=(m_cid, m_ds),
+        readback=_finmind_gate_fresh_readback(m_cid, m_ds, "2026-12-23", "2026-11-30", backlog={q_cid: 1}),
+    )
+    assert (m_res["status"], m_res["reason"]) == ("noop", "already_fresh")
+
+    v_res = _run_preflight_script(
+        False,
+        now_dt,
+        None,
+        profile=(v_cid, v_ds),
+        readback=_finmind_gate_fresh_readback(v_cid, v_ds, "2026-12-23", "2026-12-23", backlog={q_cid: 1, m_cid: 1}),
+    )
+    assert (v_res["status"], v_res["reason"]) == ("noop", "already_fresh")
+
+    q_res = _run_preflight_script(
+        False,
+        now_dt,
+        None,
+        profile=(q_cid, q_ds),
+        readback=_finmind_gate_fresh_readback(q_cid, q_ds, "2026-12-23", "2026-09-30", backlog={m_cid: 1}),
+    )
+    assert (q_res["status"], q_res["reason"]) == ("noop", "already_fresh")
+
+
+@pytest.mark.parametrize(
+    ("existing_status", "existing_run_date", "avail_at", "expect_rc", "expect_deferred"),
+    [
+        ("queued", "2026-12-23", "2026-12-23T10:00:00Z", 0, False),
+        ("queued", "2026-12-22", "2026-12-22T10:00:00Z", 0, True),
+        ("retry", "2026-12-23", "2026-12-23T13:00:00Z", 1, None),
+        ("running", "2026-12-23", "2026-12-23T10:00:00Z", 1, None),
+        ("queued", "2026-12-24", "2026-12-23T10:00:00Z", 1, None),
+    ],
+)
+def test_finmind_prepare_handles_pending_frontier_exists_safely(
+    tmp_path: Path,
+    existing_status: str,
+    existing_run_date: str,
+    avail_at: str,
+    expect_rc: int,
+    expect_deferred: bool | None,
+) -> None:
+    import http.server
+
+    script = DEPLOY_SCRIPT.read_text(encoding="utf-8")
+    body = script.split("<<'PREPARE_DATASET_PY'\n", 1)[1].split("\nPREPARE_DATASET_PY", 1)[0]
+    cid, ds = "tw-finmind-monthly-revenue", "tw_monthly_revenue"
+    meta_file = tmp_path / "schedule_meta.json"
+    now = "2026-12-23T12:00:00Z"
+
+    class Handler(http.server.BaseHTTPRequestHandler):
+        def do_POST(self) -> None:
+            _ = self.rfile.read(int(self.headers.get("Content-Length") or 0))
+            if self.path.endswith("/active-universe/schedule"):
+                resp = {
+                    "enqueue_status": "pending_frontier_exists",
+                    "enqueued": [],
+                    "pending_frontier": [
+                        {
+                            "frontier_id": "fr-existing",
+                            "connector_id": cid,
+                            "status": existing_status,
+                            "available_at": avail_at,
+                            "job_parameters": {"connector_id": cid, "dataset": ds, "run_date": existing_run_date},
+                        }
+                    ],
+                }
+            else:
+                resp = {}
+            raw = json.dumps(resp).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+
+        do_PUT = do_POST
+
+        def log_message(self, *args) -> None:
+            pass
+
+    clock = (
+        "import datetime as _dt\n"
+        f"_FIX = _dt.datetime.fromisoformat({now!r}.replace('Z', '+00:00'))\n"
+        "class _D(_dt.datetime):\n"
+        "    @classmethod\n"
+        "    def now(cls, tz=None):\n"
+        "        return _FIX.astimezone(tz) if tz else _FIX.replace(tzinfo=None)\n"
+        "_dt.datetime = _D\n"
+    )
+    server = http.server.HTTPServer(("127.0.0.1", 0), Handler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    try:
+        proc = subprocess.run(
+            ["python3", "-c", f"import sys\n{clock}exec(compile({body!r}, 'prepare', 'exec'))\n", cid, ds, "2330.TW"],
+            cwd=ROOT,
+            env={
+                **os.environ,
+                "PYTHONPATH": str(ROOT),
+                "SOURCE_INGEST_API_URL": f"http://127.0.0.1:{server.server_port}",
+                "SOURCE_INGEST_CONTROLLER_TOKEN": "t",
+                "BOUNDED_PREPARE_SCHEDULE_META_PATH": str(meta_file),
+            },
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+    finally:
+        server.shutdown()
+
+    if expect_rc == 0:
+        assert proc.returncode == 0, proc.stderr
+        # stdout must stay pure desired_state JSON.
+        desired = json.loads(proc.stdout)
+        assert desired["schema_version"] == "source_ingest_desired_state.v1"
+        meta = json.loads(meta_file.read_text(encoding="utf-8"))
+        assert meta["enqueue_status"] == "pending_frontier_exists"
+        assert meta["deferred_older_session"] is expect_deferred
+    else:
+        assert proc.returncode != 0, f"expected failure, got stdout={proc.stdout}"
+
+
+@pytest.mark.parametrize("case", ["older_session", "same_session"])
+def test_execute_bounded_refresh_drains_older_pending_page_then_runs_current_session(
+    tmp_path: Path, case: str
+) -> None:
+    from services.source_ingestion.chip_publication_schedule import expected_finmind_fundamental_period_ends
+    from services.source_ingestion.connectors.finmind_taiwan import latest_published_broker_session
+    from services.source_ingestion.connectors.taiwan_official import governed_taiwan_calendar_evidence
+
+    cid, ds = "tw-finmind-monthly-revenue", "tw_monthly_revenue"
+    schema_hash = "tw_monthly_revenue.v1"
+    now_utc = datetime.now(timezone.utc)
+
+    def _is_sess(day):
+        ev = governed_taiwan_calendar_evidence(venue="TWSE", trade_date=day.isoformat())
+        return day.weekday() < 5 and not (ev and day.isoformat() in (ev.get("holidays") or {}))
+
+    expected_session = latest_published_broker_session(now_utc, is_session_day=_is_sess)
+    period_end = expected_finmind_fundamental_period_ends(ds, expected_session)[0].isoformat()
+    older_session = (expected_session - timedelta(days=5)).isoformat()
+    existing_run_date = older_session if case == "older_session" else expected_session.isoformat()
+    run_id = "run-finmind-drain-final"
+    finished_at = (now_utc + timedelta(minutes=5)).replace(microsecond=0).isoformat().replace("+00:00", "Z")
+
+    initial_state = {
+        "image_id": "sha256:" + "a" * 64,
+        "compose_image_id": "a" * 64,
+        "container_env": [
+            "PANTHEON_EXTERNAL_EGRESS=deny",
+            "PANTHEON_EXTERNAL_EGRESS_ALLOWED_HOSTS=",
+            "PORT=8097",
+        ],
+        "post_run_receipts": [
+            {
+                "connector_id": cid,
+                "status": "completed",
+                "typed_failure": None,
+                "source_timestamp": f"{expected_session.isoformat()}T10:00:00Z",
+                "source_timestamp_status": "valid",
+                "created_at": finished_at,
+                "finished_at": finished_at,
+                "ingest_run_id": run_id,
+            }
+        ],
+        "post_run_readback_connectors": [
+            {
+                "connector_id": cid,
+                "freshness": {
+                    "last_success_at": finished_at,
+                    "latest_receipt": {"ingest_run_id": run_id, "finished_at": finished_at},
+                    "source_timestamp_status": "valid",
+                    "status": "fresh",
+                },
+                "latest_source_record": {
+                    "source_id": f"finmind:{ds}:TWSE:2330:drain1",
+                    "status": "normalized",
+                    "metadata": {
+                        "dataset": ds,
+                        "schema_hash": schema_hash,
+                        "venue": "TWSE",
+                        "date": period_end,
+                        "as_of_date": expected_session.isoformat(),
+                    },
+                    "provenance": {
+                        "dataset": ds,
+                        "schema_hash": schema_hash,
+                        "source_ingest_run_id": run_id,
+                    },
+                },
+            }
+        ],
+    }
+    bin_dir, state_file, events_file, output_file, _old_port = _setup_refresh_stub_docker(tmp_path, initial_state)
+    sched_calls = {"n": 0}
+
+    class DrainMockHandler(_MockSourceIngestHandler):
+        def do_POST(self):
+            if self.path == "/api/source-ingest/active-universe/schedule":
+                content_len = int(self.headers.get("Content-Length", 0))
+                body = json.loads(self.rfile.read(content_len).decode("utf-8")) if content_len > 0 else {}
+                sched_calls["n"] += 1
+                state = json.loads(state_file.read_text(encoding="utf-8"))
+                state.setdefault("active_universe_schedules", []).append(body)
+                state_file.write_text(json.dumps(state), encoding="utf-8")
+                if sched_calls["n"] == 1:
+                    payload = {
+                        "enqueue_status": "pending_frontier_exists",
+                        "enqueued": [],
+                        "pending_frontier": [
+                            {
+                                "frontier_id": "fr-pending-1",
+                                "connector_id": cid,
+                                "status": "queued",
+                                "available_at": f"{existing_run_date}T10:00:00Z",
+                                "job_parameters": {
+                                    "connector_id": cid,
+                                    "dataset": ds,
+                                    "run_date": existing_run_date,
+                                    "symbols": ["2330.TW"],
+                                },
+                            }
+                        ],
+                    }
+                else:
+                    payload = {
+                        "enqueue_status": "enqueued",
+                        "enqueued": [
+                            {
+                                "frontier_id": "fr-cur-2",
+                                "connector_id": cid,
+                                "job_parameters": {
+                                    "connector_id": cid,
+                                    "dataset": ds,
+                                    "run_date": expected_session.isoformat(),
+                                    "symbols": ["2330.TW"],
+                                },
+                            }
+                        ],
+                        "pending_frontier": [],
+                    }
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.end_headers()
+                self.wfile.write(json.dumps(payload).encode("utf-8"))
+                return
+            super().do_POST()
+
+    server = HTTPServer(("127.0.0.1", 0), DrainMockHandler)
+    server.state_file = state_file
+    server.events_file = events_file
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    try:
+        test_env = {
+            **os.environ,
+            "PATH": f"{bin_dir}:{os.environ['PATH']}",
+            "SOURCE_INGEST_API_URL": f"http://127.0.0.1:{server.server_address[1]}",
+            "SOURCE_INGEST_BOUNDED_CONNECTOR_ID": cid,
+            "SOURCE_INGEST_BOUNDED_DATASET": ds,
+            "SOURCE_INGEST_ACTIVE_PAPER_SYMBOLS": "2330.TW",
+            "SOURCE_INGEST_BOUNDED_RUN_TIMEOUT_SECONDS": "30",
+            "FINMIND_API_TOKEN": "test-token",
+            "PANTHEON_REMOTE_DIR": str(ROOT),
+        }
+        proc = subprocess.run(
+            [
+                "bash",
+                str(_deploy_script_with_readback(tmp_path)),
+                "--refresh-only",
+                "--connector-id",
+                cid,
+                "--dataset",
+                ds,
+                "--allowed-hosts",
+                "api.finmindtrade.com",
+                "--output",
+                str(output_file),
+            ],
+            env=test_env,
+            capture_output=True,
+            text=True,
+            cwd=str(ROOT),
+        )
+    finally:
+        server.shutdown()
+
+    assert proc.returncode == 0, f"stdout:\n{proc.stdout}\nstderr:\n{proc.stderr}"
+    outcome = json.loads(output_file.read_text(encoding="utf-8"))
+    assert outcome["status"] == "completed", outcome
+    events = [json.loads(line) for line in events_file.read_text(encoding="utf-8").splitlines() if line]
+    sched_runs = [e for e in events if e.get("event") == "compose_run" and "source-ingest-scheduler" in e.get("args", [])]
+    proj_runs = [e for e in events if e.get("event") == "compose_run" and "source-ingest-agora-projector" in e.get("args", [])]
+    assert len(proj_runs) == 1
+    if case == "older_session":
+        assert sched_calls["n"] == 2
+        assert len(sched_runs) == 2
+    else:
+        assert sched_calls["n"] == 1
+        assert len(sched_runs) == 1
