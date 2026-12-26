@@ -492,9 +492,12 @@ def test_cli_exit_code_is_unchanged_in_all_three_crawl_cases(tmp_path, monkeypat
     for key, value in VIEWER_ENV.items():
         monkeypatch.setenv(key, value)
     manifest = REPLAY_45684275970 if case == "failed" else _manifest([_route("/management/cockpit")], True)
+    monkeypatch.setattr(stage, "_cross_page_check", lambda *a: stage._result(
+        {"id": stage.CROSS_PAGE_ID, "kind": "check", "owner": stage.CROSS_PAGE_OWNER}, "passed"))
+    monkeypatch.setattr(stage, "mint_viewer_token", lambda *a, **kw: TOKEN)
     original = stage.crawl_check
     monkeypatch.setattr(stage, "crawl_check", lambda **kw: original(
-        **kw, minter=lambda *a: TOKEN, runner=_writer(manifest, code=0 if case == "passed" else 1)))
+        **kw, runner=_writer(manifest, code=0 if case == "passed" else 1)))
     out, crawl_out = tmp_path / "v.json", tmp_path / "crawl.json"
     prepared = "failure" if case == "skipped" else "success"
     argv = _cli_argv(tmp_path, out, ["--crawl-frontend-dir", str(_frontend(tmp_path)),
@@ -521,13 +524,101 @@ def test_cli_internal_crawl_error_is_skipped_not_passed(tmp_path, monkeypatch):
     assert verdict["acceptance"] == "pending" and verdict["checks"][-1]["reason"] == "crawl_internal_error"
 
 
-def test_without_crawl_flag_the_release_probe_stage_is_unchanged(tmp_path, monkeypatch):
+def test_cross_page_missing_viewer_without_crawl_is_pending(tmp_path, monkeypatch):
+    monkeypatch.delenv("ACCEPTANCE_VIEWER_CLIENT_SECRET", raising=False)
     _identity_ok(monkeypatch)
     out = tmp_path / "v.json"
     assert stage.main(_cli_argv(tmp_path, out, [])) == 0
     verdict = json.loads(out.read_text())
-    assert verdict["acceptance"] == "passed"
-    assert [c["id"] for c in verdict["checks"]] == ["check:deployed-pair-identity"]
+    assert verdict["acceptance"] == "pending"
+    assert [c["id"] for c in verdict["checks"]] == ["check:deployed-pair-identity", stage.CROSS_PAGE_ID]
+    assert verdict["checks"][-1]["detail"] == "viewer_config_missing"
+
+
+@pytest.mark.parametrize("mismatch", [False, True])
+def test_cross_page_post_switch_http_verdict_never_rolls_back(tmp_path, monkeypatch, capsys, mismatch):
+    from scripts.test_probe_management_cross_page_invariants import ENV, TOKEN, PRIVATE, sample, serve
+
+    pages = sample()
+    if mismatch:
+        pages["exposure"]["data"]["summary"]["currency"] = PRIVATE
+    for key, value in ENV.items():
+        monkeypatch.setenv(key, value)
+    summary = tmp_path / "summary"
+    monkeypatch.setenv("GITHUB_STEP_SUMMARY", str(summary))
+    monkeypatch.setenv("GITHUB_OUTPUT", str(tmp_path / "output"))
+    original = stage.crawl_check
+    record = {}
+    monkeypatch.setattr(stage, "crawl_check", lambda **kw: original(
+        **kw, runner=_writer(_manifest([_route("/management/cockpit")], True), record=record)))
+    out, crawl = tmp_path / "verdict.json", tmp_path / "crawl.json"
+    with serve(pages) as (url, calls):
+        args = _cli_argv(tmp_path, out, ["--crawl-frontend-dir", str(_frontend(tmp_path)),
+                                       "--crawl-prepared", "success", "--crawl-out", str(crawl)])
+        for flag in ("--fe-url", "--bff-url"):
+            args[args.index(flag) + 1] = url
+        assert stage.main(args) == 0
+        assert [c for c in calls if c[0] != "GET"] == [("POST", "/bff/auth/dev-login")]
+    assert record["env"]["BFF_AUTH_TOKEN"] == TOKEN
+    verdict = json.loads(out.read_text())
+    cross = verdict["checks"][-2]
+    assert cross["id"] == stage.CROSS_PAGE_ID and "risk" in cross["endpointSeconds"]
+    assert verdict["acceptance"] == cross["status"] == ("failed" if mismatch else "passed")
+    assert verdict["checks"][-1]["status"] == "passed"
+    assert "deployed: `success`" in summary.read_text()
+    if mismatch:
+        assert verdict["failed"][0]["id"] == stage.CROSS_PAGE_ID and "pnl" in summary.read_text()
+    captured = capsys.readouterr()
+    combined = captured.out + captured.err + out.read_text() + summary.read_text() + crawl.read_text()
+    assert all(secret not in combined for secret in (TOKEN, PRIVATE, *ENV.values()))
+
+
+def test_cross_page_identity_failure_prevents_login(monkeypatch):
+    check = stage._cross_page_check(IDENT, [{"id": "check:deployed-pair-identity", "status": "failed"}],
+                                    lambda *a: pytest.fail("login before identity"))
+    assert check["status"] == "skipped" and check["detail"] == "stack_not_verified"
+
+
+@pytest.mark.parametrize("wrapped", [False, True])
+def test_cross_page_stage_login_timeout_before_shared_deadline(tmp_path, monkeypatch, wrapped):
+    _identity_ok(monkeypatch)
+    for key, value in VIEWER_ENV.items():
+        monkeypatch.setenv(key, value)
+    timeouts = []
+
+    def timeout_login(request, *, timeout):
+        timeouts.append(timeout)
+        error = TimeoutError(VIEWER_ENV["ACCEPTANCE_VIEWER_CLIENT_SECRET"])
+        if wrapped:
+            raise stage.urllib.error.URLError(error)
+        raise error
+
+    monkeypatch.setattr(stage.urllib.request, "urlopen", timeout_login)
+    out = tmp_path / "v.json"
+    assert stage.main(_cli_argv(tmp_path, out, [])) == 0
+    assert timeouts == [10]
+    cross = json.loads(out.read_text())["checks"][-1]
+    assert cross["status"] == "failed" and cross["detail"] == "login.timeout"
+    assert VIEWER_ENV["ACCEPTANCE_VIEWER_CLIENT_SECRET"] not in out.read_text()
+
+
+@pytest.mark.parametrize("payload", [{}, {"access_token": None}])
+def test_cross_page_missing_viewer_token_preserves_crawl_error(monkeypatch, payload):
+    monkeypatch.setattr(stage.urllib.request, "urlopen", lambda *a, **kw: io.BytesIO(json.dumps(payload).encode()))
+    with pytest.raises(RuntimeError, match="^no_access_token$"):
+        stage.mint_viewer_token(IDENT["bff_url"], "viewer", "secret")
+
+
+def test_cross_page_warning_alone_has_clean_detail(monkeypatch):
+    import probe_management_cross_page_invariants as cross_page
+    from scripts.test_probe_management_cross_page_invariants import ENV, sample, serve, simulate_read_times
+
+    for key, value in ENV.items():
+        monkeypatch.setenv(key, value)
+    simulate_read_times(monkeypatch, cross_page, risk=5.1)
+    with serve(sample()) as (url, _):
+        check = stage._cross_page_check({"bff_url": url}, _passing_probe_results(), stage.mint_viewer_token)
+    assert check["status"] == "passed" and check["detail"] == ">5s warning: risk"
 
 
 # --- failed-read detail (ACCEPTANCE-CRAWL-CARRY-FAILED-READS-20261126) ----------------------------

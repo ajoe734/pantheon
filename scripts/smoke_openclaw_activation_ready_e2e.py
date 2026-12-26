@@ -391,6 +391,15 @@ def _activation_ready_rows(tmp: Path) -> list[SmokeRow]:
         _JsonFixtureServer(FakeOpenClawHandler) as upstream,
         _JsonFixtureServer(FakeRuntimeManagerHandler) as runtime,
         _JsonFixtureServer(FakeBrokerHandler) as broker,
+        # The adapter resolves signing settings on each request, after module load.
+        mock.patch.dict(
+            os.environ,
+            PANTHEON_RUNTIME_MANAGER_JWT_SECRET="isolated-openclaw-smoke-fixture",
+            PANTHEON_RUNTIME_MANAGER_JWT_ISSUER="isolated-issuer",
+            PANTHEON_RUNTIME_MANAGER_JWT_AUDIENCE="isolated-runtime-manager",
+            PANTHEON_RUNTIME_MANAGER_JWT_TTL_SECONDS="120",
+            PANTHEON_RUNTIME_MANAGER_TENANT_ID="tenant-paper",
+        ),
     ):
         env = {
             "OPENCLAW_GATEWAY_URL": upstream.url,
@@ -405,7 +414,6 @@ def _activation_ready_rows(tmp: Path) -> list[SmokeRow]:
             "OPENCLAW_CAPITAL_BINDING_ENABLED": "false",
             "OPENCLAW_BROKER_SIDECAR_URL": broker.url,
             "OPENCLAW_RUNTIME_MANAGER_URL": runtime.url,
-            "PANTHEON_RUNTIME_MANAGER_TOKEN": "runtime-control-internal",
             "OPENCLAW_LIFECYCLE_STORE_PATH": str(tmp / "enabled" / "sessions.json"),
             "OPENCLAW_BRIDGE_AUDIT_PATH": str(tmp / "enabled" / "bridge_audit.jsonl"),
             "OPENCLAW_PAPER_BROKER_AUDIT_PATH": str(tmp / "enabled" / "paper_audit.jsonl"),
