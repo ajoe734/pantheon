@@ -1075,6 +1075,10 @@ def check_proposal_citations(proposal: Any, case_file: Mapping[str, Any], return
         raise CaseFileCitationError("proposal cites an id that is neither in its case file nor returned by a memory tool")
 
 
+_SEGMENT_REF_SENTINEL = "\x00action_evidence:"
+_SEGMENT_ARTIFACT_PREFIXES = ("research_note:", "research_artifact:")
+
+
 def _record_tool_use(use: dict, record: Mapping[str, Any], calls: list[Mapping[str, Any]],
                      sources: dict[tuple[str, bool], set[str]]) -> None:
     """Accumulate the initial and revision runs. Keep returned ids in memory only."""
@@ -1103,12 +1107,79 @@ def _record_tool_use(use: dict, record: Mapping[str, Any], calls: list[Mapping[s
     for call in ok:
         tool = call.get("tool")
         if tool and (tool == segment or tool in grants or tool in targets):
-            sources.setdefault((tool, tool in targets), set()).update(call.get("canonical_ids") or [])
+            bucket = sources.setdefault((tool, tool in targets), set())
+            raw_ids = [
+                cid.strip()
+                for cid in (call.get("canonical_ids") or [])
+                if isinstance(cid, str) and cid.strip()
+            ]
+            bucket.update(raw_ids)
+            if tool == segment:
+                ticket_ids = [
+                    cid.removeprefix("research_ticket:").strip()
+                    for cid in raw_ids
+                    if cid.startswith("research_ticket:") and cid.removeprefix("research_ticket:").strip()
+                ]
+                artifact_refs = [cid for cid in raw_ids if cid.startswith(_SEGMENT_ARTIFACT_PREFIXES)]
+                for art in artifact_refs:
+                    if ticket_ids:
+                        for tid in ticket_ids:
+                            bucket.add(f"{_SEGMENT_REF_SENTINEL}{tid}:{art}")
+                    else:
+                        bucket.add(f"{_SEGMENT_REF_SENTINEL}:{art}")
+
+
+def _structured_action_evidence_citations(proposal: Any) -> set[str]:
+    params = getattr(proposal, "parameters", None)
+    if not isinstance(params, Mapping):
+        return set()
+    raw_refs = params.get("evidence_refs")
+    if not isinstance(raw_refs, list) or not raw_refs:
+        return set()
+    prop_tid = str(params.get("ticket_id") or "").strip()
+    case_ids = {
+        ref.strip()
+        for ref in (getattr(proposal, "case_file_item_ids", None) or ())
+        if isinstance(ref, str) and ref.strip()
+    }
+    is_meeting_action = getattr(proposal, "kind", None) == "meeting_action"
+    if is_meeting_action:
+        if not prop_tid:
+            return set()
+        ticket_grounded = (
+            f"facts:meeting_action_ticket:{prop_tid}" in case_ids
+            or f"research_ticket:{prop_tid}" in case_ids
+        )
+    else:
+        ticket_grounded = True
+    found: set[str] = set()
+    for ref in raw_refs:
+        if not isinstance(ref, Mapping):
+            continue
+        kind = str(ref.get("kind") or "").strip()
+        aid = str(ref.get("artifact_id") or "").strip()
+        if kind not in {"research_note", "research_artifact"} or not aid:
+            continue
+        art = f"{kind}:{aid}"
+        if is_meeting_action and not (ticket_grounded or art in case_ids):
+            continue
+        if prop_tid:
+            found.add(f"{_SEGMENT_REF_SENTINEL}{prop_tid}:{art}")
+            found.add(f"{_SEGMENT_REF_SENTINEL}:{art}")
+        else:
+            found.add(f"{_SEGMENT_REF_SENTINEL}:{art}")
+    return found
 
 
 def _record_tool_citations(use: dict, output: CaseFileTurnOutput,
                            sources: dict[tuple[str, bool], set[str]]) -> None:
-    cited = {ref for p in output.proposals for ref in (*p.case_file_item_ids, *p.evidence_refs) if ref}
+    cited = {
+        ref for p in output.proposals
+        for ref in (*p.case_file_item_ids, *p.evidence_refs)
+        if isinstance(ref, str) and ref and "\x00" not in ref
+    }
+    for p in output.proposals:
+        cited.update(_structured_action_evidence_citations(p))
     matched = {key for key, refs in sources.items() if cited.intersection(refs)}
     use["cited_tools"] = sorted({tool for tool, _ in matched})
     use["cited_native_targets"] = sorted(tool for tool, native in matched if native)
