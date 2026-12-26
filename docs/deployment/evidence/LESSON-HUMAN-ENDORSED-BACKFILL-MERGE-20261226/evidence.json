@@ -1,0 +1,76 @@
+{
+  "schema_version": "pantheon_task_evidence.v1",
+  "task_id": "LESSON-HUMAN-ENDORSED-BACKFILL-MERGE-20261226",
+  "owner": "Codex",
+  "reviewer": "Antigravity",
+  "base_ref": "origin/dev",
+  "initial_base_sha": "35abc7beed6dcd6c285f98a096fb192343a2495b",
+  "tested_source_commit": "25389a144267b9717f6e069a793c78880eb946a5",
+  "scope": "RC2 Memory & Knowledge. Configure the internal Telemetry URL and the same overridable service token default as Telemetry and Persona in dev Compose. No changes to service code, retention, schedules or policy.",
+  "diagnosis": {
+    "reported_observation": "The task brief reports 9fdb7fd8, 5652100a, 44f6a369 and 55c2155b endorsed on 2026-12-24 at 02:24 UTC, still endorsed/proposed and absent from both memory stores at the 2026-12-26 09:51 UTC read. No hosted access, backfill, deletion or manual data repair in this task.",
+    "cause": "#9228 (fa5e59f60f) already lists endorsed paper candidates in LessonCycle.govern and calls _merge_endorsed. Memory lacked both journal settings. When the merge reaches _supporting_episodes, _read_journal_episode cannot authenticate a read and returns through HTTP 503 supporting_episodes_unavailable before any merge write. The cycle reports merge_waiting. Paper reconciliation targets persona memory only.",
+    "governance": "#9367 (ae870ceb547230add366a137caca776e25494e1d) supplies the receipt, independent risk, episode and replay checks. The original human receipt, applicable Governance approval, matching independent risk review and qualifying owner episodes remain mandatory. No second scheduler or endorsement.",
+    "development_evidence": "docs/deployment/evidence/LESSON-HUMAN-ENDORSED-BACKFILL-MERGE-20261226-DEV/evidence.json",
+    "review_reproduction": "The first #9371 head forwarded an empty token when unset. A clean core render gave nonempty values to Telemetry and Persona only. The new test failed on the empty Memory token before the fix. Supplying a test token in the earlier temporary replay masked the mismatch. The dev deploy workflow does not supply this override."
+  },
+  "verification": [
+    {
+      "command": "docker compose --project-directory \"$PWD\" --env-file /dev/null --profile <core|root> -f <base|docker-compose.yml> config --format json",
+      "method": "Compose v5.5.0, PATH and HOME only, then with a fixture token override. Compare to 4161bedcdf96ba3ff7b5a1563ee0a75d68f84d04 under the same project directory.",
+      "result": "All four rendered documents match the base after removing only the two new Memory fields. The URL matches the owner port. Memory, Persona and Telemetry receive equal nonempty tokens by default and the same supplied value on override.",
+      "exit_code": 0
+    },
+    {
+      "command": "python -m pytest -q -p no:cacheprovider services/memory/test_lesson_governance_api.py --tb=short --disable-warnings -rs -k compose_journal_replays -x",
+      "isolation": "Two profiles passed. No .env or token input. Compose receives PATH, HOME and the synthetic tenant. Compare independent service renders before setting shared test environment variables. Real Memory journal reader, Governance, Memory and strict Telemetry on loopback with a fixture projection backend and temporary stores.",
+      "results": {
+        "denied_tenant": "Four merge_waiting with http_503:supporting_episodes_unavailable. Zero projection reads and byte-identical JSON stores.",
+        "rendered_tenant": "Eight authorized episode reads. Four previously endorsed candidates merged into four persona entries retaining their original receipts. Institutional memory unchanged.",
+        "repeat": "Empty results, no additional projection reads and byte-identical JSON stores."
+      },
+      "exit_code": 0
+    },
+    {
+      "command": "python -m pytest -q -p no:cacheprovider services/memory/test_lesson_governance_api.py --tb=short --disable-warnings -rs services/persona/test_lesson_governance.py services/persona/test_lesson_cycle.py",
+      "result": "187 passed, 1 warning. Includes Compose replays, absent journal and risk review cases, receipt checks, concurrency, crash recovery and repeat cycles.",
+      "exit_code": 0
+    }
+  ],
+  "manifest_sync_required": true,
+  "runtime_budget": {
+    "new_jobs": 0,
+    "new_persistent_writers": 0,
+    "cadence": "Existing daily govern pass, maximum 20 endorsed attempts per persona per cycle. Three trading personas give up to 60 scheduled attempts per day. Manual merge remains request-driven.",
+    "hosted_scale_estimate": "At the measured fixture size, 4 persona entries occupy 6034 bytes, 4 merged candidate rows 3506 bytes, and 4 existing risk reviews 1430 bytes. These are isolated estimates. Each attempt reads up to one journal projection per distinct cited episode.",
+    "growth_per_day": "At fixture size, about 0 to 91 kB of new persona JSON for 0 to 60 distinct successful scheduled merges per day. Four eligible backlog rows add about 6 kB once. Zero extra candidate, institutional or risk rows. Replays add zero rows.",
+    "cap": "One deterministic persona entry per candidate. The cycle limit bounds attempts only. No global history or payload byte limit and no new cap on manual calls. Atomic replacement can transiently hold a second store copy.",
+    "retention_and_cleanup": "Existing persona archive and supersession policies apply. No automatic lesson expiry or new purge. Existing candidate rows are updated in place. The risk store is read only during merge. Atomic writes replace temporary files and reuse the candidate lock."
+  },
+  "proposed_manifest_entries": [
+    {
+      "owner": "memory",
+      "kind": "existing persona memory store",
+      "pattern": "persona_memory_entries.json / memory.persona_memory_entries",
+      "bound_proof": "LessonGovernanceService._write_or_adopt uses pmem-lesson-<candidate_id>. MAX_MERGES_PER_CYCLE limits scheduled attempts. No global byte bound."
+    },
+    {
+      "owner": "memory",
+      "kind": "existing JSON candidate store",
+      "pattern": "trade_lesson_candidates.json",
+      "bound_proof": "TradeLessonCandidateStore.update replaces the existing candidate. No new row on merge or replay."
+    },
+    {
+      "owner": "memory",
+      "kind": "existing JSON risk review store",
+      "pattern": "trade_lesson_risk_reviews.json",
+      "bound_proof": "RiskReviewStore.require_approval only reads existing reviews. Recording a review requires a separate explicit action."
+    }
+  ],
+  "residual_findings": [
+    "Hosted eligibility is unverified. An absent or invalid token, disallowed tenant, inaccessible journal or incomplete historical approval or risk evidence must leave affected lessons unmerged. Hosted verification belongs to MEMORY-KNOWLEDGE-HOSTED-ACCEPTANCE-20261113.",
+    "Carry forward #9367's cross-store recovery limitation. If evidence becomes invalid after a partial write, the existing persona entry may remain visible while the candidate remains endorsed. No cleanup is attempted here.",
+    "The serialized storage manifest owner should reconcile the existing writer entries with #9367. No shared manifest edit in this task.",
+    "Staging and production Memory services also lack explicit Telemetry journal settings in deploy/staging/docker-compose.staging.yml and deploy/production/docker-compose.prod-control.yml. These environments require separate configuration review. The dev default is scoped to docker-compose.yml."
+  ]
+}

@@ -970,3 +970,713 @@ def test_hosted_20261211_replay_no_capability_verdict_and_probe_matches_day_stat
         assert result["first_failed_precondition"] == "terminal_packet_today"
         assert result["capability_status"] == "cycle_not_run"
         assert result["capabilities"] == {} and not result["capabilities_passed"]
+
+
+def _load_persona_tool_broker():
+    import importlib.util
+    import sys
+    from pathlib import Path
+
+    mod_name = "_persona_tool_broker_for_persona_day_test"
+    if mod_name in sys.modules:
+        return sys.modules[mod_name]
+    path = Path(__file__).resolve().parent.parent / "services" / "openclaw-gateway-adapter" / "persona_tool_broker.py"
+    spec = importlib.util.spec_from_file_location(mod_name, path)
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules[mod_name] = mod
+    try:
+        spec.loader.exec_module(mod)
+    except Exception:
+        sys.modules.pop(mod_name, None)
+        raise
+    return mod
+
+
+def _segment_broker_env(tmp_path, *, reader=None):
+    import copy
+    from integrations.openclaw.persona_agent_sync import PERSONA_NATIVE_AGENT_TOOL_PROFILE
+
+    broker_mod = _load_persona_tool_broker()
+    agents = {
+        PID: {
+            "id": PID,
+            "tenant_id": "tenant-dev",
+            "profile_revision": "ptp-test:rev1",
+            "tools": copy.deepcopy(PERSONA_NATIVE_AGENT_TOOL_PROFILE),
+        }
+    }
+
+    def default_reader(persona_id, *, tenant_id, ticket_id, kind, artifact_id, checksum=None,
+                       expected_revision=None, offset_bytes=0, max_bytes=1200):
+        return {
+            "ticket_id": ticket_id,
+            "kind": kind,
+            "artifact_id": artifact_id,
+            "checksum": checksum or "a" * 64,
+            "revision": expected_revision if expected_revision is not None else 1,
+            "excerpt": "bounded segment excerpt",
+        }
+
+    broker = broker_mod.PersonaToolBroker(
+        broker_mod.BrokerConfig(
+            enabled=True,
+            token="tok-seg-test",
+            state_path=str(tmp_path / "broker.sqlite3"),
+            registry_ttl_seconds=0.0,
+            run_ttl_seconds=3600,
+        ),
+        agent_lookup=lambda aid: agents.get(aid),
+        memory_get=lambda *a, **kw: {},
+        capability_get=lambda pid_arg, *, tenant_id, run_purpose, snapshot_id=None: {
+            "persona_id": pid_arg,
+            "tenant_id": tenant_id,
+            "run_purpose": run_purpose,
+            "status": "allowed",
+            "executable": True,
+            "access_status": "active",
+            "snapshot_id": snapshot_id or "snap-test-1",
+            "effective_tools": list(PERSONA_NATIVE_AGENT_TOOL_PROFILE["allow"]),
+        },
+        action_evidence_get=reader or default_reader,
+    )
+    return broker_mod, broker
+
+
+def _broker_segment_call(broker, *, session_key, run_id, tool_call_id, params, authorize=True,
+                         via_tool_call=True, tool="read_action_evidence_segment"):
+    auth = "Bearer tok-seg-test"
+    if authorize:
+        if via_tool_call:
+            tc_id = tool_call_id + "-tc"
+            auth_tc = broker.handle(
+                authorization=auth,
+                authorize_only=True,
+                body={
+                    "tool": "tool_call",
+                    "agent_id": PID,
+                    "run_id": run_id,
+                    "session_key": session_key,
+                    "tool_call_id": tc_id,
+                    "params": {"id": tool, "args": params},
+                },
+            )
+            assert auth_tc.status_code == 200, auth_tc.body
+        auth_seg = broker.handle(
+            authorization=auth,
+            authorize_only=True,
+            body={
+                "tool": tool,
+                "agent_id": PID,
+                "run_id": run_id,
+                "session_key": session_key,
+                "tool_call_id": tool_call_id,
+                "params": params,
+            },
+        )
+        assert auth_seg.status_code == 200, auth_seg.body
+    return broker.handle(
+        authorization=auth,
+        authorize_only=False,
+        body={
+            "tool": tool,
+            "agent_id": PID,
+            "run_id": run_id,
+            "session_key": session_key,
+            "tool_call_id": tool_call_id,
+            "params": params,
+        },
+    )
+
+
+def _eval_segment_cap(use, output):
+    pkt = packet(tool_use={**use, "memory_recall_ok": 1, "proposals_recorded": 1},
+                 output=output.model_dump(mode="json"))
+    result = day(packets=[pkt])
+    return result["capabilities"]["read_action_evidence_segment"], result["capabilities"]["v3_tool_search"]
+
+
+def test_read_action_evidence_segment_valid_direct_and_meeting_action_citations(tmp_path):
+    from services.persona import persona_cycle_controller as pcc
+
+    broker_mod, broker = _segment_broker_env(tmp_path)
+    run_info = broker.register_run(PID, broker_mod.PURPOSE_DAILY_CYCLE, "daily-valid", tenant_id="tenant-dev")
+    sk = f"agent:{PID}:openresponses-user:daily-valid"
+    params = {"ticket_id": "rt-1", "kind": "research_note", "artifact_id": "note-1", "checksum": "a" * 64}
+    resp = _broker_segment_call(broker, session_key=sk, run_id="gw-valid-1", tool_call_id="tc-seg-1", params=params)
+    assert resp.status_code == 200, resp.body
+    # Broker response exposes canonical_ref and canonical_ids for the model.
+    assert resp.body["result"]["canonical_ref"] == "research_note:note-1"
+    assert resp.body["result"]["canonical_ids"] == ["research_ticket:rt-1", "research_note:note-1"]
+
+    record = broker.run_record(run_info["run_ref"])
+    seg_calls = [c for c in record["calls"] if c["tool"] == "read_action_evidence_segment"]
+    assert len(seg_calls) == 1
+    # Stored canonical_ids keeps its exact 2-element shape required by _child_use.
+    assert seg_calls[0]["canonical_ids"] == ["research_ticket:rt-1", "research_note:note-1"]
+
+    # Subcase A: direct canonical ref via case_file_item_ids / evidence_refs.
+    use_a, sources_a = {}, {}
+    pcc._record_tool_use(use_a, record, record["calls"], sources_a)
+    output_a = pcc.CaseFileTurnOutput(proposals=[pcc.CaseFileProposal(
+        kind="no_action",
+        reason="checked note-1",
+        evidence_refs=["research_note:note-1"],
+        case_file_item_ids=["research_note:note-1"],
+    )])
+    pcc._record_tool_citations(use_a, output_a, sources_a)
+    assert "\x00" not in json.dumps(use_a)
+    assert "read_action_evidence_segment" in use_a["cited_tools"]
+    seg_cap_a, search_cap_a = _eval_segment_cap(use_a, output_a)
+    assert seg_cap_a == {"offered": True, "used": True, "effective": True, "verdict": "passed"}
+    assert search_cap_a == {"offered": True, "used": True, "effective": True, "verdict": "passed"}
+
+    # Subcase B: real meeting_action submit citing structured parameters.evidence_refs + facts ticket id.
+    use_b, sources_b = {}, {}
+    pcc._record_tool_use(use_b, record, record["calls"], sources_b)
+    output_b = pcc.CaseFileTurnOutput(proposals=[pcc.CaseFileProposal(
+        kind="meeting_action",
+        reason="submitted with verified note-1 excerpt",
+        evidence_refs=[],
+        case_file_item_ids=["facts:meeting_action_ticket:rt-1"],
+        parameters={
+            "ticket_id": "rt-1",
+            "action": "submit",
+            "evidence_refs": [{"kind": "research_note", "artifact_id": "note-1", "checksum": "a" * 64}],
+        },
+    )])
+    pcc._record_tool_citations(use_b, output_b, sources_b)
+    assert "\x00" not in json.dumps(use_b)
+    assert "read_action_evidence_segment" in use_b["cited_tools"]
+    assert "read_action_evidence_segment" in use_b["cited_native_targets"]
+    seg_cap_b, search_cap_b = _eval_segment_cap(use_b, output_b)
+    assert seg_cap_b == {"offered": True, "used": True, "effective": True, "verdict": "passed"}
+    assert search_cap_b == {"offered": True, "used": True, "effective": True, "verdict": "passed"}
+
+
+def test_read_action_evidence_segment_missing_and_wrong_citations_fail(tmp_path):
+    from services.persona import persona_cycle_controller as pcc
+
+    broker_mod, broker = _segment_broker_env(tmp_path)
+    run_info = broker.register_run(PID, broker_mod.PURPOSE_DAILY_CYCLE, "daily-miss", tenant_id="tenant-dev")
+    sk = f"agent:{PID}:openresponses-user:daily-miss"
+    assert _broker_segment_call(
+        broker, session_key=sk, run_id="gw-miss-1", tool_call_id="tc-seg-1",
+        params={"ticket_id": "rt-1", "kind": "research_note", "artifact_id": "note-1"},
+    ).status_code == 200
+    assert _broker_segment_call(
+        broker, session_key=sk, run_id="gw-miss-1", tool_call_id="tc-seg-2",
+        params={"ticket_id": "rt-2", "kind": "research_note", "artifact_id": "note-2"},
+    ).status_code == 200
+    record = broker.run_record(run_info["run_ref"])
+
+    cases = [
+        # Missing citation: unrelated no_action item.
+        pcc.CaseFileProposal(kind="no_action", reason="unrelated", evidence_refs=[],
+                             case_file_item_ids=["facts:pool_shortfall:1"]),
+        # Missing citation: meeting_action cites ticket fact only with empty parameters.evidence_refs.
+        pcc.CaseFileProposal(kind="meeting_action", reason="no ref", evidence_refs=[],
+                             case_file_item_ids=["facts:meeting_action_ticket:rt-1"],
+                             parameters={"ticket_id": "rt-1", "action": "submit", "evidence_refs": []}),
+        # Wrong citation: same ticket, wrong artifact.
+        pcc.CaseFileProposal(kind="meeting_action", reason="wrong art", evidence_refs=[],
+                             case_file_item_ids=["facts:meeting_action_ticket:rt-1"],
+                             parameters={"ticket_id": "rt-1", "action": "submit",
+                                         "evidence_refs": [{"kind": "research_note", "artifact_id": "note-other"}]}),
+        # Wrong citation: wrong ticket, read artifact.
+        pcc.CaseFileProposal(kind="meeting_action", reason="wrong ticket", evidence_refs=[],
+                             case_file_item_ids=["facts:meeting_action_ticket:rt-other"],
+                             parameters={"ticket_id": "rt-other", "action": "submit",
+                                         "evidence_refs": [{"kind": "research_note", "artifact_id": "note-1"}]}),
+        # Wrong citation: cross-paired (rt-1, note-2) from two different reads in the same run.
+        pcc.CaseFileProposal(kind="meeting_action", reason="cross paired", evidence_refs=[],
+                             case_file_item_ids=["facts:meeting_action_ticket:rt-1"],
+                             parameters={"ticket_id": "rt-1", "action": "submit",
+                                         "evidence_refs": [{"kind": "research_note", "artifact_id": "note-2"}]}),
+        # Wrong citation: ungrounded meeting_action missing facts:meeting_action_ticket:<tid>.
+        pcc.CaseFileProposal(kind="meeting_action", reason="ungrounded", evidence_refs=[],
+                             case_file_item_ids=["facts:pool_shortfall:1"],
+                             parameters={"ticket_id": "rt-1", "action": "submit",
+                                         "evidence_refs": [{"kind": "research_note", "artifact_id": "note-1"}]}),
+        # Wrong citation: forged internal sentinel string in case_file_item_ids / evidence_refs.
+        pcc.CaseFileProposal(kind="no_action", reason="forged sentinel",
+                             evidence_refs=["\x00action_evidence:rt-1:research_note:note-1"],
+                             case_file_item_ids=["\x00action_evidence:rt-1:research_note:note-1"]),
+    ]
+
+    for proposal in cases:
+        use, sources = {}, {}
+        pcc._record_tool_use(use, record, record["calls"], sources)
+        output = pcc.CaseFileTurnOutput(proposals=[proposal])
+        pcc._record_tool_citations(use, output, sources)
+        assert "read_action_evidence_segment" not in use["cited_tools"], proposal.reason
+        assert "\x00" not in json.dumps(use)
+        seg_cap, _ = _eval_segment_cap(use, output)
+        assert seg_cap == {"offered": True, "used": True, "effective": False, "verdict": "failed"}, proposal.reason
+
+
+def test_read_action_evidence_segment_cross_run_citation_not_credited(tmp_path):
+    from services.persona import persona_cycle_controller as pcc
+
+    broker_mod, broker = _segment_broker_env(tmp_path)
+    run1 = broker.register_run(PID, broker_mod.PURPOSE_DAILY_CYCLE, "daily-r1", tenant_id="tenant-dev")
+    sk1 = f"agent:{PID}:openresponses-user:daily-r1"
+    assert _broker_segment_call(
+        broker, session_key=sk1, run_id="gw-r1", tool_call_id="tc-r1",
+        params={"ticket_id": "rt-1", "kind": "research_note", "artifact_id": "note-1"},
+    ).status_code == 200
+
+    # Run 2 reads (rt-2, note-2) with fresh sources and cites (rt-1, note-1) from Run 1.
+    run2 = broker.register_run(PID, broker_mod.PURPOSE_DAILY_CYCLE, "daily-r2", tenant_id="tenant-dev")
+    sk2 = f"agent:{PID}:openresponses-user:daily-r2"
+    assert _broker_segment_call(
+        broker, session_key=sk2, run_id="gw-r2", tool_call_id="tc-r2",
+        params={"ticket_id": "rt-2", "kind": "research_note", "artifact_id": "note-2"},
+    ).status_code == 200
+    record2 = broker.run_record(run2["run_ref"])
+    use2, sources2 = {}, {}
+    pcc._record_tool_use(use2, record2, record2["calls"], sources2)
+    output2 = pcc.CaseFileTurnOutput(proposals=[pcc.CaseFileProposal(
+        kind="meeting_action",
+        reason="stale run 1 ref",
+        evidence_refs=[],
+        case_file_item_ids=["facts:meeting_action_ticket:rt-1"],
+        parameters={"ticket_id": "rt-1", "action": "submit",
+                    "evidence_refs": [{"kind": "research_note", "artifact_id": "note-1"}]},
+    )])
+    pcc._record_tool_citations(use2, output2, sources2)
+    seg_cap2, _ = _eval_segment_cap(use2, output2)
+    assert seg_cap2 == {"offered": True, "used": True, "effective": False, "verdict": "failed"}
+
+    # Run 3 makes no segment reads at all and cites note-1 from Run 1.
+    run3 = broker.register_run(PID, broker_mod.PURPOSE_DAILY_CYCLE, "daily-r3", tenant_id="tenant-dev")
+    record3 = broker.run_record(run3["run_ref"])
+    use3, sources3 = {}, {}
+    pcc._record_tool_use(use3, record3, record3["calls"], sources3)
+    output3 = pcc.CaseFileTurnOutput(proposals=[pcc.CaseFileProposal(
+        kind="no_action", reason="no read in run 3", evidence_refs=[],
+        case_file_item_ids=["research_note:note-1"],
+    )])
+    pcc._record_tool_citations(use3, output3, sources3)
+    assert use3["read_action_evidence_segment_ok"] == 0
+    seg_cap3, _ = _eval_segment_cap(use3, output3)
+    assert seg_cap3 == {"offered": True, "used": False, "effective": False, "verdict": "not_exercised"}
+    assert run1["run_ref"] != run2["run_ref"]
+
+
+def test_read_action_evidence_segment_revision_remove_and_retain(tmp_path):
+    from services.persona import persona_cycle_controller as pcc
+
+    broker_mod, broker = _segment_broker_env(tmp_path)
+    run_info = broker.register_run(PID, broker_mod.PURPOSE_DAILY_CYCLE, "daily-rev", tenant_id="tenant-dev")
+    sk = f"agent:{PID}:openresponses-user:daily-rev"
+    assert _broker_segment_call(
+        broker, session_key=sk, run_id="gw-rev-1", tool_call_id="tc-rev-1",
+        params={"ticket_id": "rt-1", "kind": "research_note", "artifact_id": "note-1"},
+    ).status_code == 200
+    record = broker.run_record(run_info["run_ref"])
+
+    use, sources = {}, {}
+    pcc._record_tool_use(use, record, record["calls"], sources)
+    initial = pcc.CaseFileTurnOutput(proposals=[pcc.CaseFileProposal(
+        kind="meeting_action",
+        reason="initial with citation",
+        evidence_refs=[],
+        case_file_item_ids=["facts:meeting_action_ticket:rt-1"],
+        parameters={"ticket_id": "rt-1", "action": "submit",
+                    "evidence_refs": [{"kind": "research_note", "artifact_id": "note-1"}]},
+    )])
+    pcc._record_tool_citations(use, initial, sources)
+    assert use["cited_tools"] == ["read_action_evidence_segment"]
+
+    # Revision removes the note-1 citation -> effective becomes False while ok count stays 1.
+    revised_removed = pcc.CaseFileTurnOutput(proposals=[pcc.CaseFileProposal(
+        kind="meeting_action",
+        reason="revised removed ref",
+        evidence_refs=[],
+        case_file_item_ids=["facts:meeting_action_ticket:rt-1"],
+        parameters={"ticket_id": "rt-1", "action": "submit", "evidence_refs": []},
+    )])
+    pcc._record_tool_citations(use, revised_removed, sources)
+    assert use["read_action_evidence_segment_ok"] == 1
+    assert use["cited_tools"] == []
+    assert use["cited_native_targets"] == []
+    seg_cap_removed, _ = _eval_segment_cap(use, revised_removed)
+    assert seg_cap_removed == {"offered": True, "used": True, "effective": False, "verdict": "failed"}
+
+    # Positive revision retains the note-1 citation -> stays effective=True.
+    revised_kept = pcc.CaseFileTurnOutput(proposals=[pcc.CaseFileProposal(
+        kind="meeting_action",
+        reason="revised retained ref",
+        evidence_refs=[],
+        case_file_item_ids=["facts:meeting_action_ticket:rt-1"],
+        parameters={"ticket_id": "rt-1", "action": "submit",
+                    "evidence_refs": [{"kind": "research_note", "artifact_id": "note-1"}]},
+    )])
+    pcc._record_tool_citations(use, revised_kept, sources)
+    assert use["read_action_evidence_segment_ok"] == 1
+    assert use["cited_tools"] == ["read_action_evidence_segment"]
+    seg_cap_kept, _ = _eval_segment_cap(use, revised_kept)
+    assert seg_cap_kept == {"offered": True, "used": True, "effective": True, "verdict": "passed"}
+
+
+def test_read_action_evidence_segment_refusals_and_retry_accounting(tmp_path):
+    from services.persona import persona_cycle_controller as pcc
+
+    broker_mod = _load_persona_tool_broker()
+
+    def refusing_reader(persona_id, *, tenant_id, ticket_id, kind, artifact_id, **_kw):
+        if ticket_id == "rt-unattached":
+            raise broker_mod.ActionEvidenceCallError(403, "evidence_not_attached_to_ticket", "not attached")
+        return {
+            "ticket_id": ticket_id,
+            "kind": kind,
+            "artifact_id": artifact_id,
+            "checksum": "a" * 64,
+            "revision": 1,
+            "excerpt": "retried segment excerpt",
+        }
+
+    _, broker = _segment_broker_env(tmp_path, reader=refusing_reader)
+    daily_run = broker.register_run(PID, broker_mod.PURPOSE_DAILY_CYCLE, "daily-ref", tenant_id="tenant-dev")
+    daily_sk = f"agent:{PID}:openresponses-user:daily-ref"
+
+    # 1. invalid_parameters refusal
+    r_invalid = _broker_segment_call(
+        broker, session_key=daily_sk, run_id="gw-ref-1", tool_call_id="tc-inv",
+        params={"ticket_id": "rt-1", "kind": "invalid_kind", "artifact_id": "note-1"},
+    )
+    assert r_invalid.status_code == 422 and r_invalid.body["reason"] == "invalid_parameters"
+
+    # 2. forged_identity_parameter refusal (blocked both at tool_call and at direct segment call)
+    r_forged_tc = broker.handle(
+        authorization="Bearer tok-seg-test",
+        authorize_only=True,
+        body={
+            "tool": "tool_call",
+            "agent_id": PID,
+            "run_id": "gw-ref-1",
+            "session_key": daily_sk,
+            "tool_call_id": "tc-forg-outer",
+            "params": {
+                "id": "read_action_evidence_segment",
+                "args": {"ticket_id": "rt-1", "kind": "research_note", "artifact_id": "note-1", "tenant_id": "evil"},
+            },
+        },
+    )
+    assert r_forged_tc.status_code == 403 and r_forged_tc.body["reason"] == "forged_identity_parameter"
+    r_forged = _broker_segment_call(
+        broker, session_key=daily_sk, run_id="gw-ref-1", tool_call_id="tc-forg",
+        params={"ticket_id": "rt-1", "kind": "research_note", "artifact_id": "note-1", "tenant_id": "evil"},
+        via_tool_call=False,
+    )
+    assert r_forged.status_code == 403 and r_forged.body["reason"] == "forged_identity_parameter"
+
+    # 3. owner 403 evidence_not_attached_to_ticket refusal
+    r_owner = _broker_segment_call(
+        broker, session_key=daily_sk, run_id="gw-ref-1", tool_call_id="tc-own",
+        params={"ticket_id": "rt-unattached", "kind": "research_note", "artifact_id": "note-1"},
+    )
+    assert r_owner.status_code == 403 and r_owner.body["reason"] == "evidence_not_attached_to_ticket"
+
+    # 4. tool_not_allowed_for_purpose refusal on panel run
+    panel_run = broker.register_run(PID, broker_mod.PURPOSE_PANEL_INTERPRETATION, "panel-ref", tenant_id="tenant-dev")
+    panel_sk = f"agent:{PID}:openresponses-user:panel-ref"
+    r_panel = broker.handle(
+        authorization="Bearer tok-seg-test",
+        authorize_only=True,
+        body={
+            "tool": "read_action_evidence_segment",
+            "agent_id": PID,
+            "run_id": "gw-panel-1",
+            "session_key": panel_sk,
+            "tool_call_id": "tc-panel",
+            "params": {"ticket_id": "rt-1", "kind": "research_note", "artifact_id": "note-1"},
+        },
+    )
+    assert r_panel.status_code == 403 and r_panel.body["reason"] == "tool_not_allowed_for_purpose"
+    assert [
+        (c["outcome"], c["reason"])
+        for c in broker.run_record(panel_run["run_ref"])["calls"]
+        if c["tool"] == "read_action_evidence_segment"
+    ] == [("refused", "tool_not_allowed_for_purpose")]
+
+    # All daily refusals preserve exact reasons and count 0 successes.
+    record_ref = broker.run_record(daily_run["run_ref"])
+    assert [
+        (c["outcome"], c["reason"])
+        for c in record_ref["calls"]
+        if c["tool"] == "read_action_evidence_segment"
+    ] == [
+        ("refused", "invalid_parameters"),
+        ("refused", "forged_identity_parameter"),
+        ("refused", "evidence_not_attached_to_ticket"),
+    ]
+    use_ref, sources_ref = {}, {}
+    pcc._record_tool_use(use_ref, record_ref, record_ref["calls"], sources_ref)
+    assert use_ref["read_action_evidence_segment_ok"] == 0
+    output_cite = pcc.CaseFileTurnOutput(proposals=[pcc.CaseFileProposal(
+        kind="no_action", reason="cites refused note", evidence_refs=[],
+        case_file_item_ids=["research_note:note-1"],
+    )])
+    pcc._record_tool_citations(use_ref, output_cite, sources_ref)
+    seg_cap_ref, _ = _eval_segment_cap(use_ref, output_cite)
+    assert seg_cap_ref == {"offered": True, "used": False, "effective": False, "verdict": "not_exercised"}
+
+    # 5. Refusal followed by genuine retry (mirrors 2026-12-25 ptr-d877d390...): counts 1 ok and passes when cited.
+    r_ok = _broker_segment_call(
+        broker, session_key=daily_sk, run_id="gw-ref-1", tool_call_id="tc-retry-ok",
+        params={"ticket_id": "rt-1", "kind": "research_note", "artifact_id": "note-1"},
+    )
+    assert r_ok.status_code == 200 and r_ok.body["result"]["canonical_ref"] == "research_note:note-1"
+    record_retry = broker.run_record(daily_run["run_ref"])
+    use_retry, sources_retry = {}, {}
+    pcc._record_tool_use(use_retry, record_retry, record_retry["calls"], sources_retry)
+    assert use_retry["read_action_evidence_segment_ok"] == 1
+    output_retry = pcc.CaseFileTurnOutput(proposals=[pcc.CaseFileProposal(
+        kind="meeting_action",
+        reason="cited retried read",
+        evidence_refs=[],
+        case_file_item_ids=["facts:meeting_action_ticket:rt-1"],
+        parameters={"ticket_id": "rt-1", "action": "submit",
+                    "evidence_refs": [{"kind": "research_note", "artifact_id": "note-1"}]},
+    )])
+    pcc._record_tool_citations(use_retry, output_retry, sources_retry)
+    seg_cap_retry, _ = _eval_segment_cap(use_retry, output_retry)
+    assert seg_cap_retry == {"offered": True, "used": True, "effective": True, "verdict": "passed"}
+
+
+def test_read_action_evidence_segment_counterexample_and_empty_results(tmp_path):
+    from services.persona import persona_cycle_controller as pcc
+
+    broker_mod = _load_persona_tool_broker()
+
+    # 1. Exact hosted 2026-12-25 counterexample (ptr-d877d390f64849ff987fffeee311f1af pattern):
+    #    1 invalid_parameters refusal + 2 ok segment reads in one daily_cycle run.
+    _, broker = _segment_broker_env(tmp_path / "counterexample")
+    run_ce = broker.register_run(PID, broker_mod.PURPOSE_DAILY_CYCLE, "daily-ce", tenant_id="tenant-dev")
+    sk_ce = f"agent:{PID}:openresponses-user:daily-ce"
+    r_bad = _broker_segment_call(
+        broker, session_key=sk_ce, run_id="gw-ce-1", tool_call_id="tc-ce-bad",
+        params={"ticket_id": "rt-ce-1", "kind": "bad_kind", "artifact_id": "note-ce-1"},
+    )
+    assert r_bad.status_code == 422 and r_bad.body["reason"] == "invalid_parameters"
+    r_ok1 = _broker_segment_call(
+        broker, session_key=sk_ce, run_id="gw-ce-1", tool_call_id="tc-ce-ok1",
+        params={"ticket_id": "rt-ce-1", "kind": "research_note", "artifact_id": "note-ce-1", "checksum": "c" * 64},
+    )
+    r_ok2 = _broker_segment_call(
+        broker, session_key=sk_ce, run_id="gw-ce-1", tool_call_id="tc-ce-ok2",
+        params={"ticket_id": "rt-ce-1", "kind": "research_note", "artifact_id": "note-ce-1",
+                "checksum": "c" * 64, "offset_bytes": 1200},
+    )
+    assert r_ok1.status_code == 200 and r_ok2.status_code == 200
+    record_ce = broker.run_record(run_ce["run_ref"])
+    seg_calls_ce = [c for c in record_ce["calls"] if c["tool"] == "read_action_evidence_segment"]
+    assert [(c["outcome"], c["reason"]) for c in seg_calls_ce] == [
+        ("refused", "invalid_parameters"),
+        ("ok", ""),
+        ("ok", ""),
+    ]
+
+    # Without structured parameters.evidence_refs or direct canonical refs: ok==2, effective=False, failed.
+    use_ce_uncited, sources_ce_uncited = {}, {}
+    pcc._record_tool_use(use_ce_uncited, record_ce, record_ce["calls"], sources_ce_uncited)
+    assert use_ce_uncited["read_action_evidence_segment_ok"] == 2
+    output_ce_uncited = pcc.CaseFileTurnOutput(proposals=[pcc.CaseFileProposal(
+        kind="meeting_action",
+        reason="omitted evidence_refs",
+        evidence_refs=[],
+        case_file_item_ids=["facts:meeting_action_ticket:rt-ce-1"],
+        parameters={"ticket_id": "rt-ce-1", "action": "submit"},
+    )])
+    pcc._record_tool_citations(use_ce_uncited, output_ce_uncited, sources_ce_uncited)
+    assert "read_action_evidence_segment" not in use_ce_uncited["cited_tools"]
+    cap_ce_uncited, _ = _eval_segment_cap(use_ce_uncited, output_ce_uncited)
+    assert cap_ce_uncited == {"offered": True, "used": True, "effective": False, "verdict": "failed"}
+
+    # With genuine meeting_action structured citation: ok==2, effective=True, passed.
+    use_ce_cited, sources_ce_cited = {}, {}
+    pcc._record_tool_use(use_ce_cited, record_ce, record_ce["calls"], sources_ce_cited)
+    assert use_ce_cited["read_action_evidence_segment_ok"] == 2
+    output_ce_cited = pcc.CaseFileTurnOutput(proposals=[pcc.CaseFileProposal(
+        kind="meeting_action",
+        reason="cited both segment reads",
+        evidence_refs=[],
+        case_file_item_ids=["facts:meeting_action_ticket:rt-ce-1"],
+        parameters={
+            "ticket_id": "rt-ce-1",
+            "action": "submit",
+            "evidence_refs": [{"kind": "research_note", "artifact_id": "note-ce-1", "checksum": "c" * 64}],
+        },
+    )])
+    pcc._record_tool_citations(use_ce_cited, output_ce_cited, sources_ce_cited)
+    assert "read_action_evidence_segment" in use_ce_cited["cited_tools"]
+    cap_ce_cited, _ = _eval_segment_cap(use_ce_cited, output_ce_cited)
+    assert cap_ce_cited == {"offered": True, "used": True, "effective": True, "verdict": "passed"}
+
+    # 2(a). Empty note body -> owner raises evidence_content_missing (422).
+    def empty_body_reader(persona_id, *, tenant_id, ticket_id, kind, artifact_id, **_kw):
+        raise broker_mod.ActionEvidenceCallError(422, "evidence_content_missing", "empty body")
+
+    _, broker_empty_body = _segment_broker_env(tmp_path / "empty_body", reader=empty_body_reader)
+    run_eb = broker_empty_body.register_run(PID, broker_mod.PURPOSE_DAILY_CYCLE, "daily-eb", tenant_id="tenant-dev")
+    sk_eb = f"agent:{PID}:openresponses-user:daily-eb"
+    r_eb = _broker_segment_call(
+        broker_empty_body, session_key=sk_eb, run_id="gw-eb-1", tool_call_id="tc-eb-1",
+        params={"ticket_id": "rt-eb", "kind": "research_note", "artifact_id": "note-eb"},
+    )
+    assert r_eb.status_code == 422 and r_eb.body["reason"] == "evidence_content_missing"
+    record_eb = broker_empty_body.run_record(run_eb["run_ref"])
+    assert [
+        (c["outcome"], c["reason"])
+        for c in record_eb["calls"]
+        if c["tool"] == "read_action_evidence_segment"
+    ] == [("refused", "evidence_content_missing")]
+    use_eb, sources_eb = {}, {}
+    pcc._record_tool_use(use_eb, record_eb, record_eb["calls"], sources_eb)
+    assert use_eb["read_action_evidence_segment_ok"] == 0
+    out_eb = pcc.CaseFileTurnOutput(proposals=[pcc.CaseFileProposal(
+        kind="no_action", reason="empty note refused", evidence_refs=[],
+        case_file_item_ids=["research_note:note-eb"],
+    )])
+    pcc._record_tool_citations(use_eb, out_eb, sources_eb)
+    cap_eb, _ = _eval_segment_cap(use_eb, out_eb)
+    assert cap_eb == {"offered": True, "used": False, "effective": False, "verdict": "not_exercised"}
+
+    # 2(b). Empty proposals / proposals_recorded == 0 after an ok read -> effective=False, failed.
+    from types import SimpleNamespace
+    from pydantic import ValidationError
+
+    use_ep, sources_ep = {}, {}
+    single_ok_record = {
+        "run_ref": "ptr-ep",
+        "run_id": "gw-ep",
+        "persona_id": PID,
+        "purpose": "daily_cycle",
+        "allowed_tools": ["tool_search", "tool_call", "read_action_evidence_segment"],
+        "calls": [
+            {"tool": "read_action_evidence_segment", "outcome": "ok",
+             "canonical_ids": ["research_ticket:rt-ep", "research_note:note-ep"]},
+        ],
+        "proposals": [],
+    }
+    pcc._record_tool_use(use_ep, single_ok_record, single_ok_record["calls"], sources_ep)
+    assert use_ep["read_action_evidence_segment_ok"] == 1
+    with pytest.raises(pcc.ToolRecordError, match="no_proposal_submitted"):
+        pcc.output_from_tool_record(single_ok_record, PID, "ptr-ep")
+    with pytest.raises(ValidationError):
+        pcc.CaseFileTurnOutput(proposals=[])
+    pcc._record_tool_citations(use_ep, SimpleNamespace(proposals=[]), sources_ep)
+    assert use_ep["cited_tools"] == []
+    pkt_empty_props = packet(
+        tool_use={**use_ep, "memory_recall_ok": 1, "proposals_recorded": 1},
+        output={"proposals": []},
+    )
+    assert day(packets=[pkt_empty_props])["capabilities"]["read_action_evidence_segment"] == {
+        "offered": True, "used": True, "effective": False, "verdict": "failed",
+    }
+
+    pkt_no_rec = packet(
+        tool_use={
+            **use_ep,
+            "cited_tools": ["read_action_evidence_segment"],
+            "memory_recall_ok": 1,
+            "proposals_recorded": 0,
+        },
+        output={"proposals": []},
+    )
+    assert day(packets=[pkt_no_rec])["capabilities"]["read_action_evidence_segment"] == {
+        "offered": True, "used": True, "effective": False, "verdict": "failed",
+    }
+
+    # 2(c). Empty canonical_ids on an ok call -> ok==1, cited_tools==[], effective=False, failed.
+    use_ec, sources_ec = {}, {}
+    empty_ids_record = {
+        "allowed_tools": ["tool_search", "tool_call", "read_action_evidence_segment"],
+        "calls": [{"tool": "read_action_evidence_segment", "outcome": "ok", "canonical_ids": []}],
+    }
+    pcc._record_tool_use(use_ec, empty_ids_record, empty_ids_record["calls"], sources_ec)
+    assert use_ec["read_action_evidence_segment_ok"] == 1
+    out_ec = pcc.CaseFileTurnOutput(proposals=[pcc.CaseFileProposal(
+        kind="meeting_action",
+        reason="tries citing note without broker canonical_ids",
+        evidence_refs=[],
+        case_file_item_ids=["facts:meeting_action_ticket:rt-ec"],
+        parameters={
+            "ticket_id": "rt-ec",
+            "action": "submit",
+            "evidence_refs": [{"kind": "research_note", "artifact_id": "note-ec"}],
+        },
+    )])
+    pcc._record_tool_citations(use_ec, out_ec, sources_ec)
+    assert use_ec["cited_tools"] == []
+    cap_ec, _ = _eval_segment_cap(use_ec, out_ec)
+    assert cap_ec == {"offered": True, "used": True, "effective": False, "verdict": "failed"}
+
+    # 2(d). EOF empty continuation slice -> broker returns 200 with canonical_ref & 2 canonical_ids.
+    def eof_reader(persona_id, *, tenant_id, ticket_id, kind, artifact_id, checksum=None,
+                   expected_revision=None, offset_bytes=0, max_bytes=1200):
+        return {
+            "ticket_id": "rt-eof",
+            "kind": "research_note",
+            "artifact_id": "note-eof",
+            "checksum": "e" * 64,
+            "revision": 1,
+            "excerpt": "",
+            "excerpt_truncated": True,
+            "excerpt_original_bytes": 40,
+            "excerpt_offset_bytes": 40,
+            "excerpt_kept_bytes": 0,
+            "continuation_hint": {
+                "kind": "research_note",
+                "ticket_id": "rt-eof",
+                "artifact_id": "note-eof",
+                "checksum": "e" * 64,
+                "next_offset_bytes": 40,
+                "remaining_bytes": 0,
+            },
+        }
+
+    _, broker_eof = _segment_broker_env(tmp_path / "eof", reader=eof_reader)
+    run_eof = broker_eof.register_run(PID, broker_mod.PURPOSE_DAILY_CYCLE, "daily-eof", tenant_id="tenant-dev")
+    sk_eof = f"agent:{PID}:openresponses-user:daily-eof"
+    r_eof = _broker_segment_call(
+        broker_eof, session_key=sk_eof, run_id="gw-eof-1", tool_call_id="tc-eof-1",
+        params={"ticket_id": "rt-eof", "kind": "research_note", "artifact_id": "note-eof",
+                "checksum": "e" * 64, "offset_bytes": 40},
+    )
+    assert r_eof.status_code == 200
+    assert r_eof.body["result"]["canonical_ref"] == "research_note:note-eof"
+    assert r_eof.body["result"]["canonical_ids"] == ["research_ticket:rt-eof", "research_note:note-eof"]
+    assert len(r_eof.body["result"]["canonical_ids"]) == 2
+    record_eof = broker_eof.run_record(run_eof["run_ref"])
+
+    use_eof_uncited, sources_eof_uncited = {}, {}
+    pcc._record_tool_use(use_eof_uncited, record_eof, record_eof["calls"], sources_eof_uncited)
+    assert use_eof_uncited["read_action_evidence_segment_ok"] == 1
+    out_eof_uncited = pcc.CaseFileTurnOutput(proposals=[pcc.CaseFileProposal(
+        kind="no_action", reason="eof read uncited", evidence_refs=[],
+        case_file_item_ids=["facts:pool_shortfall:1"],
+    )])
+    pcc._record_tool_citations(use_eof_uncited, out_eof_uncited, sources_eof_uncited)
+    cap_eof_uncited, _ = _eval_segment_cap(use_eof_uncited, out_eof_uncited)
+    assert cap_eof_uncited == {"offered": True, "used": True, "effective": False, "verdict": "failed"}
+
+    use_eof_cited, sources_eof_cited = {}, {}
+    pcc._record_tool_use(use_eof_cited, record_eof, record_eof["calls"], sources_eof_cited)
+    assert use_eof_cited["read_action_evidence_segment_ok"] == 1
+    out_eof_cited = pcc.CaseFileTurnOutput(proposals=[pcc.CaseFileProposal(
+        kind="meeting_action",
+        reason="eof slice verified and cited",
+        evidence_refs=[],
+        case_file_item_ids=["facts:meeting_action_ticket:rt-eof"],
+        parameters={
+            "ticket_id": "rt-eof",
+            "action": "submit",
+            "evidence_refs": [{"kind": "research_note", "artifact_id": "note-eof", "checksum": "e" * 64}],
+        },
+    )])
+    pcc._record_tool_citations(use_eof_cited, out_eof_cited, sources_eof_cited)
+    cap_eof_cited, _ = _eval_segment_cap(use_eof_cited, out_eof_cited)
+    assert cap_eof_cited == {"offered": True, "used": True, "effective": True, "verdict": "passed"}
