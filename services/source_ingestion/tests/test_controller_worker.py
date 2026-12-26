@@ -4497,6 +4497,7 @@ def test_cold_start_controller_stage_requests_use_pre_readyz_warmed_state_withou
     class FakeCollidingPgRepo(PostgresSourceEvidenceRepository):
         def __init__(self) -> None:
             self.table = '"source_ingest"."source_evidence"'
+            self.schema = "source_ingest"
             self.startup_replay = True
             self.scan_calls = 0
             InMemoryEvidenceRepository.__init__(self)
@@ -4508,7 +4509,11 @@ def test_cold_start_controller_stage_requests_use_pre_readyz_warmed_state_withou
             latest = {payload["source_id"]: (str(aid), payload) for aid, payload in pg_rows}
             if "SUM(xmin" in sql:
                 return [(len(pg_rows), 6, 6)]
-            if "DISTINCT ON" in sql:
+            if sql.endswith("IS NULL"):
+                return []
+            if sql.startswith("SELECT COUNT(*) FROM (SELECT"):
+                return [(len(latest),)]
+            if sql.startswith("WITH RECURSIVE"):
                 self.scan_calls += 1
                 return [
                     (record_id, source_id, payload["connector_id"], payload["created_at"], payload["metadata"])

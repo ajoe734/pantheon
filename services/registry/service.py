@@ -2521,8 +2521,8 @@ def list_alpha_templates(
     """List AlphaTemplate entries visible to the caller (built-in library is public)."""
     ctx = _authenticate_registry_read(authorization)
     out = []
-    for view in get_registry_service().list_all_entries():
-        if view.entry.artifact_type != ArtifactType.ALPHA_TEMPLATE or not _can_read(ctx, view):
+    for view in list_views_by_artifact_type(ArtifactType.ALPHA_TEMPLATE):
+        if not _can_read(ctx, view):
             continue
         tpl = (view.entry.metadata or {}).get("alpha_template", {})
         if family is not None and tpl.get("family") != family:
