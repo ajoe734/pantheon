@@ -10,8 +10,8 @@ It never mutates hosted state.  It (1) observes the deployed FE manifest and BFF
 identity directly, (2) checks the repository storage manifest registers the Library
 writers, and (3) fail-closed validates a structured evidence document: per-area results
 bound to the exact FE/BFF/Registry/plugin identities, measured writer budgets and the
-retirement ledger.  Merged, deployed and accepted are reported as three separate states;
-Only the exact pair can be accepted. Descendants can pass the live probe independently.  Merge/doc publication is never acceptance.
+retirement ledger.  Merged, deployed and accepted are reported as three separate states.
+Only the exact pair can be accepted. Descendants can pass the live probe independently.
 """
 from __future__ import annotations
 
@@ -25,6 +25,7 @@ import sys
 import urllib.error
 import urllib.request
 from datetime import datetime, timezone
+from functools import cache
 from pathlib import Path
 from typing import Any, Callable, Mapping, Sequence
 
@@ -143,8 +144,16 @@ def _git_is_ancestor(repo: Path, tested: str, live: str) -> "bool | None":
                               capture_output=True, timeout=30, check=False)
     except (OSError, subprocess.SubprocessError):
         return None
-    if proc.returncode in (0, 1):
-        return proc.returncode == 0
+    if proc.returncode == 0:
+        return True
+    if proc.returncode == 1:
+        # A shallow boundary can hide the path even when both objects exist.
+        try:
+            depth = subprocess.run(["git", "-C", str(repo), "rev-parse", "--is-shallow-repository"],
+                                   capture_output=True, timeout=10, check=False)
+        except (OSError, subprocess.SubprocessError):
+            return None
+        return False if depth.returncode == 0 and depth.stdout.strip() == b"false" else None
     return None  # object missing (shallow clone / unfetched / wrong repo) -> unknown, caller fails closed
 
 
@@ -174,7 +183,7 @@ def state_ancestry(local: Ancestry, raw: RawFetch) -> Ancestry:
             if status != 200:
                 return None
             result = json.loads(body)
-            if (result["url"] != url or result["base_commit"]["sha"] != tested):
+            if result["url"] != url or result["base_commit"]["sha"] != tested:
                 return None
             if result["status"] in ("behind", "diverged"):
                 return False
@@ -394,15 +403,14 @@ def pair_anchor(pair: Mapping[str, Any], observed: Mapping[str, Any], ancestry: 
         valid = all(isinstance(x, str) and SHA40.fullmatch(x) for x in (tested, live))
         exact = valid and tested == live
         out[key] = exact or (valid and ancestry(tested, live, key))
-        out["exact"] &= exact
+        out["exact"] = out["exact"] and exact
     return out
 
 
-def identity_problems(pair: Mapping[str, Any], observed: Mapping[str, Any], ancestry: Ancestry,
-                      *, anchor: Mapping[str, Any] | None = None) -> list[str]:
+def identity_problems(pair: Mapping[str, Any], observed: Mapping[str, Any], ancestry: Ancestry) -> list[str]:
     """Allow a proven successor only for the served read. Recorded and runner reads stay exact."""
     problems: list[str] = []
-    anchor = anchor if anchor is not None else pair_anchor(pair, observed, ancestry)
+    anchor = pair_anchor(pair, observed, ancestry)
     for key, label in (("frontend_sha", "FE"), ("backend_sha", "BFF")):
         if anchor[key] is not True:
             diag = "ancestry unknown" if anchor[key] is None else "invalid SHA or not an ancestor"
@@ -415,8 +423,10 @@ def identity_problems(pair: Mapping[str, Any], observed: Mapping[str, Any], ance
     elif live_rel != expected_rel:
         problems.append(f"hosted Registry release {live_rel!r} differs from evidence exact_pair.registry_release {expected_rel!r}")
     conflicts = observed.get("identity_conflicts")
-    if conflicts:
-        problems.append(f"identity conflicts: {conflicts}")
+    if conflicts is not None and not isinstance(conflicts, list):
+        problems.append("identity_conflicts must be a list")
+    else:
+        problems.extend(str(c) for c in conflicts or [])
     seen = plugin_identities(observed.get("plugin_artifacts"), problems)
     want = plugin_identities(pair.get("plugin_artifacts"), problems)
     if not seen:
@@ -430,7 +440,7 @@ def identity_problems(pair: Mapping[str, Any], observed: Mapping[str, Any], ance
 
 
 def check_identity(rep: Report, evidence: Mapping[str, Any], observed: Mapping[str, Any],
-                   ancestry: Ancestry = _git_ancestry, *, anchor: Mapping[str, Any] | None = None) -> None:
+                   ancestry: Ancestry = _git_ancestry) -> None:
     pair = evidence.get("exact_pair")
     if not isinstance(pair, Mapping):
         rep.fail("delivery_truth", "evidence.exact_pair missing")
@@ -443,8 +453,8 @@ def check_identity(rep: Report, evidence: Mapping[str, Any], observed: Mapping[s
     plugins = pair.get("plugin_artifacts")
     if not isinstance(plugins, list) or not plugins:  # row contents are judged by identity_problems
         rep.fail("delivery_truth", "exact_pair.plugin_artifacts needs >=1 {plugin_id, plugin_version, artifact_digest}")
-    anchor = anchor if anchor is not None else pair_anchor(pair, observed, ancestry)
-    for problem in identity_problems(pair, observed, ancestry, anchor=anchor):
+    anchor = pair_anchor(pair, observed, ancestry)
+    for problem in identity_problems(pair, observed, ancestry):
         rep.fail("delivery_truth", problem)
     record = evidence.get("observed_identity")
     if not isinstance(record, Mapping):
@@ -471,7 +481,7 @@ def check_identity(rep: Report, evidence: Mapping[str, Any], observed: Mapping[s
 
 
 def delivery_states(evidence: Mapping[str, Any], observed: Mapping[str, Any], area_failed: bool,
-                    ancestry: Ancestry = _git_ancestry, *, anchor: Mapping[str, Any] | None = None) -> dict[str, str]:
+                    ancestry: Ancestry = _git_ancestry) -> dict[str, str]:
     """Merged refers to the evidenced PRs. Deployed includes verified successors. Acceptance stays exact."""
     merged = evidence.get("merged") if isinstance(evidence.get("merged"), Mapping) else {}
     prs = merged.get("pull_requests")
@@ -479,12 +489,12 @@ def delivery_states(evidence: Mapping[str, Any], observed: Mapping[str, Any], ar
         isinstance(p, Mapping) and p.get("merged") is True and SHA40.fullmatch(str(p.get("merge_commit") or ""))
         for p in prs)
     pair = evidence.get("exact_pair") if isinstance(evidence.get("exact_pair"), Mapping) else {}
-    anchor = anchor if anchor is not None else pair_anchor(pair, observed, ancestry)
+    anchor = pair_anchor(pair, observed, ancestry)
     deployed_ok = (all(anchor[key] is True for key in REPOSITORIES)
                    and observed.get("bff_version_sha") == observed.get("backend_sha")
                    and observed.get("deployment_state") in ("accepted", "functional-accepted", "deployed")
                    and not observed.get("identity_conflicts"))
-    identity_ok = deployed_ok and anchor["exact"] and not identity_problems(pair, observed, ancestry, anchor=anchor)
+    identity_ok = deployed_ok and anchor["exact"] and not identity_problems(pair, observed, ancestry)
     return {
         "merged": "yes" if merged_ok else "no",
         "deployed": "yes" if deployed_ok else "no",
@@ -787,8 +797,10 @@ def verify(evidence: Mapping[str, Any], observed: Mapping[str, Any], *, manifest
         rep.fail("delivery_truth", "evidence is held, failed or contains unproven keys")
     pair = evidence.get("exact_pair")
     pair = pair if isinstance(pair, Mapping) else {}
+    # One consistent proof per changed SHA across identity checks, delivery states and output.
+    ancestry = cache(ancestry)
     anchor = pair_anchor(pair, observed, ancestry)
-    check_identity(rep, evidence, observed, ancestry, anchor=anchor)
+    check_identity(rep, evidence, observed, ancestry)
     check_areas(rep, evidence)
     check_writer_budget(rep, evidence)
     check_storage_manifest(rep, evidence, manifest_path)
@@ -798,11 +810,14 @@ def verify(evidence: Mapping[str, Any], observed: Mapping[str, Any], *, manifest
     # Offline exact-pair replays remain available to the proof runner. Reuse needs all live assertions.
     if live is not None or not anchor["exact"]:
         rep.problems.extend(live_problems(live))
-    states = delivery_states(evidence, observed, bool(rep.problems), ancestry, anchor=anchor)
+        parity = live.get("identity_parity") if isinstance(live, Mapping) else None
+        if isinstance(parity, Mapping) and "observed" in parity and parity["observed"] != observed:
+            rep.fail("delivery_truth", "live identity observation differs from the verified pair")
+    states = delivery_states(evidence, observed, bool(rep.problems), ancestry)
     if states["merged"] != "yes":
         rep.fail("delivery_truth", "evidence.merged lacks merged pull_requests with 40-hex merge_commit")
     expected_acceptance = "yes" if anchor["exact"] else "no"
-    if not rep.problems and (states["deployed"] != "yes" or states["accepted"] != expected_acceptance):
+    if not rep.problems and (states.get("deployed") != "yes" or states.get("accepted") != expected_acceptance):
         rep.fail("delivery_truth", "delivery states contradict the verified pair")
     return {
         "schema_version": SCHEMA, "task_id": TASK_ID, "verified_at": _now().isoformat().replace("+00:00", "Z"),
@@ -812,14 +827,14 @@ def verify(evidence: Mapping[str, Any], observed: Mapping[str, Any], *, manifest
         "pair_anchor": anchor,
         "delivery_states": states,
         "observed": dict(observed),
-        "live_assertions": dict(live or {}),
+        "live_assertions": dict(live) if isinstance(live, Mapping) else {},
         "areas": rep.areas,
         "problems": rep.problems,
     }
 
 
 def is_accepted(report: Mapping[str, Any]) -> bool:
-    """The only success predicate shared by verifier and proof runner."""
+    """The exact-pair program acceptance predicate shared with the proof runner."""
     states = report.get("delivery_states")
     return (report.get("overall_status") == "accepted" and not report.get("problems")
             and isinstance(states, Mapping) and states.get("accepted") == "yes")
@@ -864,7 +879,7 @@ def main(argv: list[str] | None = None, *, fetch: Fetch = _fetch_json, raw: RawF
     else:
         try:
             evidence = json.loads(args.evidence.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError) as exc:
+        except (OSError, ValueError) as exc:
             print(f"cannot read evidence: {exc}", file=sys.stderr)
             return 1
         if isinstance(evidence, Mapping) and evidence.get("status") in ("pending", "blocked"):
@@ -877,11 +892,13 @@ def main(argv: list[str] | None = None, *, fetch: Fetch = _fetch_json, raw: RawF
     try:
         manifest = fetch(f"{args.fe_url.rstrip('/')}/deployment.json")
         version = fetch(f"{args.bff_url.rstrip('/')}/bff/version")
+        if not isinstance(manifest, Mapping) or not isinstance(version, Mapping):
+            raise ValueError("deployment.json and /bff/version must be JSON objects")
         observed = observe_deployment(args.fe_url, args.bff_url, fetch, manifest=manifest, version=version,
                                       approved_pins=pins)
         live = live_checks(args.fe_url, args.bff_url, fetch, raw, args.storage_manifest,
                            manifest=manifest, version=version)
-    except (OSError, json.JSONDecodeError, urllib.error.URLError, TimeoutError) as exc:
+    except (OSError, ValueError) as exc:
         print(f"cannot observe: {exc}", file=sys.stderr)
         return 1
     if args.state_probe:
