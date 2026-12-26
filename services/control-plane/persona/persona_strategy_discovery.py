@@ -122,9 +122,17 @@ _ALIASES = {
 }
 
 # Time-series families of the built-in alpha template catalog (a test pins the two together).
-TEMPLATE_FAMILIES = frozenset({"kbar", "momentum", "reversal", "volatility", "volume"})
-# The whole feature hints accepted as a family: a catalog name, or a spelling of mean reversion.
+TEMPLATE_LIBRARIES = {
+    "kbar": ("qlib_alpha158", "alpha101"),
+    "momentum": ("qlib_alpha158", "alpha101"),
+    "reversal": ("qlib_alpha158", "alpha101"),
+    "volatility": ("qlib_alpha158",),
+    "volume": ("qlib_alpha158", "alpha101"),
+}
+TEMPLATE_FAMILIES = frozenset(TEMPLATE_LIBRARIES)
+# Only whole hints. Both time-series libraries have volume templates consuming daily bar volume.
 _HINT_FAMILIES = {
+    "tw_price_daily.volume": "volume",
     **{family: family for family in TEMPLATE_FAMILIES},
     **{spelling: "reversal" for spelling in ("mean_reversion", "mean reversion", "mean-reversion")},
 }
@@ -1464,6 +1472,57 @@ def _is_test_or_provisioning(candidate: StrategyCandidate, raw: Mapping[str, Any
     return any("is_real=false" in note.lower() or "not_market_evidence" in note.lower() for note in notes)
 
 
+def match_request_families(metadata: Any) -> list[str]:
+    """Use the exact bounded family list Research receives for both prioritization and handoff."""
+    meta = _mapping(metadata)
+    families: set[str] = set()
+    # Declared families win; catalog-named feature hints only fill in for a record that declares none.
+    for key in ("declared_strategy_families", "hinted_strategy_families"):
+        items = meta.get(key)
+        if isinstance(items, str):
+            items = (items,)
+        elif not isinstance(items, (list, tuple, set)):
+            items = ()
+        families = {item.strip().lower() for item in items if isinstance(item, str) and item.strip()}
+        if families:
+            break
+    # The template catalog files mean-reversion signals under "reversal".
+    families = {"reversal" if family == "mean_reversion" else family for family in families}
+    return sorted(families)[:8]
+
+
+def _prioritize_open_requests(matches: list[PersonaStrategyMatch], demand: Mapping[str, Any]) -> None:
+    """Reorder only refused and actionable ticket slots, preserving score order within each group.
+
+    A refusal spent no trial. Research reopens it only on a changed nonempty family list.
+    Library availability here is a catalog check only. Research owns live template eligibility.
+    """
+    search = _mapping(_mapping(demand.get("discovery")).get("template_search"))
+    evaluations = _mapping(search.get("match_evaluations"))
+    if not evaluations:
+        return
+    tried = {str(f).lower() for f in demand.get("tried_families") or []}
+    slots, actionable, refused = [], [], []
+    for index, match in enumerate(matches):
+        if match.recommended_action.type != "create_research_ticket":
+            continue
+        outcome = _mapping(evaluations.get(match.match_id))
+        if outcome and outcome.get("status") != "no_eligible_template":
+            continue
+        families = match_request_families(match.metadata)
+        if outcome and (not families or set(families) == set(outcome.get("families") or [])):
+            refused.append(match)
+        elif any(family not in tried and f"template:{library}:{family}" not in tried
+                 for family in families for library in TEMPLATE_LIBRARIES.get(family, ())):
+            actionable.append(match)
+        else:
+            continue
+        slots.append(index)
+    if refused and actionable:
+        for index, match in zip(slots, actionable + refused):
+            matches[index] = match.with_rank(matches[index].rank)
+
+
 def discover_for_demand(
     persona: Persona | Mapping[str, Any],
     demand: Mapping[str, Any],
@@ -1523,8 +1582,9 @@ def discover_for_demand(
     scored = PersonaStrategyDiscoveryService()._rank_candidates(
         profile, kept, timestamp=created_at or _utc_now(),
         discovery_session_id=discovery_session_id, include_blocked=True)
-    usable = [m for m in scored if m.status != "ignored"][:max(0, max_matches)]
-    matches = [m.to_dict() for m in usable]
+    usable = [m for m in scored if m.status != "ignored"]
+    _prioritize_open_requests(usable, demand)
+    matches = [m.to_dict() for m in usable[:max(0, max_matches)]]
     reason = None
     if not matches:
         if not considered:
