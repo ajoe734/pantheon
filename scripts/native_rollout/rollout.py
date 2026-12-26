@@ -253,6 +253,24 @@ def verify_commits(commits, active):
     return [verify_change(commit, active) for commit in commits]
 
 
+def verified_prefix(commits, active):
+    """Verify contiguous path-eligible commits in order; stop before the first Hold after a verified prefix."""
+    require(bool(commits), "no eligible dispatcher change")
+    selected = []
+    proofs = []
+    first_error = None
+    for commit in commits:
+        try:
+            proofs.append(verify_change(commit, active))
+            selected.append(commit)
+        except Hold as exc:
+            first_error = exc
+            break
+    if not selected:
+        raise first_error
+    return selected, proofs
+
+
 def age(stamp):
     return time.time() - datetime.fromisoformat(stamp.replace("Z", "+00:00")).timestamp()
 
@@ -409,7 +427,10 @@ def plan():
         git("fetch", "--quiet", "--no-tags", "--no-write-fetch-head", "--no-auto-maintenance",
             "--refmap=", "origin", remote)
     eligible = candidates(active.name, remote)
-    return active, dict(data, dev=remote, candidate=eligible[-1] if eligible else None, candidates=eligible)
+    if not eligible:
+        return active, dict(data, dev=remote, candidate=None, candidates=[])
+    selected, _ = verified_prefix(eligible, active)
+    return active, dict(data, dev=remote, candidate=selected[-1], candidates=selected)
 
 
 def ready(active, sha, *, record_wait=False):

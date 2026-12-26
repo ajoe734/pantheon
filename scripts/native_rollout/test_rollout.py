@@ -139,6 +139,8 @@ class TestRollout(unittest.TestCase):
                 r.guards(busy, self.old, self.sha, record_wait=True)
         wait_file = self.tmp / "wait.json"
         first = json.loads(wait_file.read_text())
+        expected_keys = {"at", "from", "first_candidate", "target", "started_at", "limit_seconds"}
+        self.assertEqual(set(first.keys()), expected_keys)
         self.assertEqual(first["from"], self.old)
         self.assertEqual(first["first_candidate"], self.sha)
         self.assertEqual(first["target"], self.sha)
@@ -149,6 +151,7 @@ class TestRollout(unittest.TestCase):
             with self.assertRaisesRegex(r.Hold, r"300s/900s, 1 active"):
                 r.guards(busy, self.old, self.sha2, record_wait=True)
         updated = json.loads(wait_file.read_text())
+        self.assertEqual(set(updated.keys()), expected_keys)
         self.assertEqual(updated["started_at"], _iso(t0))
         self.assertEqual(updated["first_candidate"], self.sha)
         self.assertEqual(updated["target"], self.sha2)
@@ -378,6 +381,194 @@ class TestRollout(unittest.TestCase):
         with self.assertRaisesRegex(r.Hold, "earlier unapproved"):
             r.promote(self.tmp / self.old, data, self.sha2)
         r.native_switch.assert_not_called()
+
+    def test_verified_prefix_stops_before_later_ineligible_merge_and_never_skips_first(self):
+        sha4 = "6" * 40
+        proof1 = dict(merge=self.sha, task="T1")
+        proof2 = dict(merge=self.sha2, task="T2")
+        proof4 = dict(merge=sha4, task="T4")
+
+        # Trailing non-canonical tooling merge stops batch without blocking earlier verified fix.
+        verifier = Mock(side_effect=[proof1, r.Hold("not a canonical task merge")])
+        self.bind("verify_change", verifier)
+        selected, proofs = r.verified_prefix([self.sha, self.sha2], self.tmp / self.old)
+        self.assertEqual(selected, [self.sha])
+        self.assertEqual(proofs, [proof1])
+        self.assertEqual(verifier.call_count, 2)
+
+        # Stops immediately at the first failing commit and never evaluates commits after it.
+        verifier = Mock(side_effect=[proof1, proof2, r.Hold("not a canonical task merge"), proof4])
+        self.bind("verify_change", verifier)
+        selected, proofs = r.verified_prefix([self.sha, self.sha2, self.sha3, sha4], self.tmp / self.old)
+        self.assertEqual(selected, [self.sha, self.sha2])
+        self.assertEqual(proofs, [proof1, proof2])
+        self.assertEqual(verifier.call_count, 3)
+
+        # First commit ineligible raises immediately and never skips to a later valid commit.
+        verifier = Mock(side_effect=[r.Hold("not a canonical task merge"), proof2])
+        self.bind("verify_change", verifier)
+        with self.assertRaisesRegex(r.Hold, "not a canonical task merge"):
+            r.verified_prefix([self.sha, self.sha2], self.tmp / self.old)
+        self.assertEqual(verifier.call_count, 1)
+
+    def test_busy_schedule_and_promote_lands_verified_prefix_before_tooling_merge_then_holds(self):
+        r.STAGE.mkdir()
+        (r.STAGE / ".git").mkdir()
+        authority = self.tmp / "authority.env"
+        authority.write_text("KEY=VAL\n")
+        authority.chmod(0o600)
+        runtime = self.tmp / "state.json"
+        runtime.write_text(json.dumps(self._busy_status()))
+        wait_file = self.tmp / "wait.json"
+        t0 = datetime(2026, 12, 26, 12, 0, 0, tzinfo=timezone.utc)
+        proof1 = dict(merge=self.sha, task=self.task)
+
+        self.bind("RUNTIME", runtime)
+        self.bind("AUTHORITY", authority)
+        self.bind("staging", Mock())
+        self.bind("tip", Mock(return_value=self.sha2))
+        self.bind("changed", Mock(side_effect=lambda s: {
+            self.sha: {".orchestrator/supervisor.py"},
+            self.sha2: {".orchestrator/dispatch_policy.py", "docs/operations/tooling.md"},
+            self.sha3: {".orchestrator/watch_events.py"},
+        }[s]))
+
+        def fake_verify(commit, active):
+            if commit == self.sha:
+                return proof1
+            if commit == self.sha2:
+                raise r.Hold("not a canonical task merge")
+            if commit == self.sha3:
+                return dict(merge=self.sha3, task="T3")
+            raise AssertionError(f"unexpected commit {commit}")
+
+        for elapsed in (901, 1800, 86400):
+            with self.subTest(elapsed=elapsed):
+                wait_file.write_text(json.dumps({
+                    "at": _iso(t0),
+                    "from": self.old,
+                    "first_candidate": self.sha,
+                    "target": self.sha,
+                    "started_at": _iso(t0),
+                    "limit_seconds": r.WORKER_WAIT_LIMIT_SECONDS,
+                }))
+                hold_file = self.tmp / "hold.json"
+                if hold_file.exists():
+                    hold_file.unlink()
+                invoker = Mock(return_value="active")
+                cloner = Mock()
+                switcher = Mock(side_effect=lambda *a, **kw: hold_file.write_text("{}"))
+                self.bind("invoke", invoker)
+                self.bind("integration_clone", cloner)
+                self.bind("native_switch", switcher)
+                self.bind("verify_change", Mock(side_effect=fake_verify))
+                self.bind("healthy", Mock(return_value=(self.tmp / self.old, {"pid": 8})))
+
+                def fake_git_sched(*args, **kw):
+                    if args[0] == "rev-list":
+                        return "\n".join([self.sha, self.sha2])
+                    if args[0] == "rev-parse":
+                        return self.old
+                    return ""
+
+                self.bind("git", Mock(side_effect=fake_git_sched))
+                with patch.object(r.time, "time", return_value=(t0 + timedelta(seconds=elapsed)).timestamp()), \
+                     patch.object(r.subprocess, "run", return_value=Mock(returncode=0)):
+                    sched = r.run(argparse.Namespace(schedule=True, promote=None, verify=None))
+                self.assertEqual(sched["outcome"], "requested gated validation")
+                self.assertEqual(sched["candidate"], self.sha)
+                self.assertEqual(sched["candidates"], [self.sha])
+                self.assertEqual(sched["drain_mode"], "native_drain")
+                invoker.assert_any_call("systemctl", "--user", "start", "--no-block",
+                                        f"pantheon-native-activate@{self.sha}.service")
+
+                # Promote using real plan() lands only self.sha and clears wait.json.
+                self.bind("healthy", Mock(side_effect=[
+                    (self.tmp / self.old, {"pid": 8}),
+                    (self.tmp / self.old, {"pid": 8}),
+                    (self.tmp / self.sha, {"pid": 9}),
+                ]))
+                self.bind("git", Mock(side_effect=lambda *args, **kw: (
+                    "\n".join([self.sha, self.sha2]) if args[0] == "rev-list"
+                    else (self.old if args[0] == "rev-parse" and switcher.call_count == 0
+                          else self.sha if args[0] in ("rev-parse", "hash-object") else "")
+                )))
+                with patch.object(r.time, "time", return_value=(t0 + timedelta(seconds=elapsed + 5)).timestamp()), \
+                     patch.object(r.subprocess, "run", return_value=Mock(returncode=0)), \
+                     patch.object(r.time, "sleep"):
+                    receipt = r.run(argparse.Namespace(schedule=False, promote=self.sha, verify=None))
+                self.assertEqual(receipt["outcome"], "verified")
+                self.assertEqual(receipt["merge"], self.sha)
+                self.assertEqual(receipt["drain_mode"], "native_drain")
+                cloner.assert_called_once_with(self.sha)
+                switcher.assert_called_once()
+                self.assertEqual(switcher.call_args.args[1], self.sha)
+                self.assertEqual(switcher.call_args.args[2]["SYNC_REF"], self.sha)
+                self.assertFalse(wait_file.exists())
+
+        # Next cycle after self.sha is active: self.sha2 is now first and must hold even with valid self.sha3 behind it.
+        invoker = Mock(return_value="active")
+        cloner = Mock()
+        switcher = Mock()
+        self.bind("invoke", invoker)
+        self.bind("integration_clone", cloner)
+        self.bind("native_switch", switcher)
+        self.bind("tip", Mock(return_value=self.sha3))
+        self.bind("verify_change", Mock(side_effect=fake_verify))
+        self.bind("healthy", Mock(return_value=(self.tmp / self.sha, {"pid": 9})))
+        self.bind("git", Mock(side_effect=lambda *args, **kw: (
+            "\n".join([self.sha2, self.sha3]) if args[0] == "rev-list" else self.sha if args[0] == "rev-parse" else ""
+        )))
+        with patch.object(r.subprocess, "run", return_value=Mock(returncode=0)):
+            with self.assertRaisesRegex(r.Hold, "not a canonical task merge"):
+                r.run(argparse.Namespace(schedule=True, promote=None, verify=None))
+        invoker.assert_not_called()
+        cloner.assert_not_called()
+        switcher.assert_not_called()
+
+    def test_verified_prefix_target_revoked_during_staging_aborts_before_switch(self):
+        r.STAGE.mkdir()
+        (r.STAGE / ".git").mkdir()
+        authority = self.tmp / "authority.env"
+        authority.write_text("KEY=VAL\n")
+        authority.chmod(0o600)
+        runtime = self.tmp / "state.json"
+        runtime.write_text(json.dumps(self._busy_status(workers={})))
+        proof1 = dict(merge=self.sha, task=self.task)
+
+        calls = {"sha": 0}
+
+        def fake_verify(commit, active):
+            if commit == self.sha:
+                calls["sha"] += 1
+                if calls["sha"] >= 3:
+                    raise r.Hold("review proof revoked")
+                return proof1
+            if commit == self.sha2:
+                raise r.Hold("not a canonical task merge")
+            raise AssertionError(f"unexpected commit {commit}")
+
+        cloner = Mock()
+        switcher = Mock()
+        self.bind("RUNTIME", runtime)
+        self.bind("AUTHORITY", authority)
+        self.bind("staging", Mock())
+        self.bind("tip", Mock(return_value=self.sha2))
+        self.bind("changed", Mock(return_value={".orchestrator/supervisor.py"}))
+        self.bind("verify_change", Mock(side_effect=fake_verify))
+        self.bind("integration_clone", cloner)
+        self.bind("native_switch", switcher)
+        self.bind("invoke", Mock(return_value="active"))
+        self.bind("healthy", Mock(return_value=(self.tmp / self.old, {"pid": 8})))
+        self.bind("git", Mock(side_effect=lambda *args, **kw: (
+            "\n".join([self.sha, self.sha2]) if args[0] == "rev-list" else self.old if args[0] == "rev-parse" else ""
+        )))
+        with patch.object(r.subprocess, "run", return_value=Mock(returncode=0)):
+            with self.assertRaisesRegex(r.Hold, "review proof revoked"):
+                r.run(argparse.Namespace(schedule=False, promote=self.sha, verify=None))
+        self.assertEqual(calls["sha"], 3)
+        cloner.assert_called_once_with(self.sha)
+        switcher.assert_not_called()
 
     def test_task_branch_matches_and_vn_parity_with_common(self):
         cases = [

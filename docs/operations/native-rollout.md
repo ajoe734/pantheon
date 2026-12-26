@@ -46,8 +46,8 @@ to finish`.
   finish organically without interrupting them, while capping starvation for
   merged dispatcher fixes at ~15–18 minutes instead of hours.
 - **Tracking state**: `~/.local/state/pantheon-native-rollout/wait.json`
-  records `from` (incumbent SHA), `first_candidate`, `target`, `started_at`,
-  and `limit_seconds`.
+  records 6 keys: `at` (added automatically by `save()`), `from` (incumbent
+  SHA), `first_candidate`, `target`, `started_at`, and `limit_seconds`.
   - Only `--schedule` creates, updates, or clears `wait.json` during waiting;
     dry-run invocations never mutate it.
   - Direct `--promote <sha>` does **not** bypass the wait if `wait.json` is
@@ -70,8 +70,10 @@ to finish`.
 
 ## Multi-Fix Batching Evaluation
 
-**Decision**: batch maximal contiguous eligible dispatch merges into a single
-promotion targeting the latest eligible commit (`candidates(previous, tip)`).
+**Decision**: batch the maximal contiguous **verified** prefix of eligible
+dispatch merges into a single promotion targeting the last commit that passed
+verification (`candidates(previous, tip)` followed by `verified_prefix()` in
+`plan()`).
 
 - Walking `previous..tip` in first-parent order:
   - Pure `product` and `support` commits are skipped.
@@ -84,10 +86,21 @@ promotion targeting the latest eligible commit (`candidates(previous, tip)`).
       boundary commit.
     - If `eligible` is empty, scanning raises `Hold` immediately (existing
       fail-closed behavior).
-- **Safety**: `verify_commits()` verifies **every** commit in the batch both
-  before and after preparing the integration checkout, and post-switch checks
-  verify the live hash of the union of all `ENTRYPOINTS` modified across the
-  batch. Multi-fix receipts include `included_changes`.
+- **Verified prefix (`verified_prefix()`)**: `plan()` calls `verify_change()`
+  on each path-eligible commit in first-parent order and stops before the first
+  `Hold` (for example, a later non-canonical tooling merge such as a
+  `delivery:tooling` PR that also only touches `dispatch`/`support` paths).
+  - Earlier verified fixes promote without being starved by a later failing
+    merge.
+  - A failing commit is **never** skipped: if the first eligible commit fails
+    verification, `verified_prefix()` raises `Hold` immediately; after a
+    preceding verified prefix lands, the next cycle stops on the failing commit.
+- **Safety**: `promote()` still runs strict `verify_commits()` across every
+  commit in the selected prefix both before and after `integration_clone()`
+  (so approval revocation of the target or any commit in the batch during
+  staging aborts before `native_switch()`), and post-switch checks verify the
+  live hash of the union of all `ENTRYPOINTS` modified across the batch.
+  Multi-fix receipts include `included_changes`.
 - **Why chosen over one-commit-at-a-time**: promoting 2–3 queued dispatch
   fixes sequentially would force multiple consecutive 15-minute waits or worker
   drains; batching cuts disruption to one drain while preserving per-commit
@@ -143,7 +156,7 @@ matching:
 | Cadence | At most once per timer tick (180s) while busy workers wait for an eligible candidate (skipped on dry-run) |
 | Count & size at hosted scale | Development host only: 1 file, ~240 bytes typical, < 1 KiB max; 0 product-host writers |
 | Growth per day | 0 bytes/day retained (overwritten in place via atomic `os.replace`) |
-| Cap | 1 file; fixed 5-key JSON object (`at`, `from`, `first_candidate`, `target`, `limit_seconds`) |
+| Cap | 1 file; fixed 6-key JSON object (`at`, `from`, `first_candidate`, `target`, `started_at`, `limit_seconds`) |
 | Cleanup | Unlinked when workers become idle, when no eligible candidate exists (`--schedule`), or after verified promotion |
 
 Pending centralized registration in `docs/operations/storage-manifest.json` is
