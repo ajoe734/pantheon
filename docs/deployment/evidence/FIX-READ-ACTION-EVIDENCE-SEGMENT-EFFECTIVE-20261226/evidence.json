@@ -237,5 +237,77 @@
         "result": "test inventory ok"
       }
     ]
+  },
+  "post_merge_reverification": {
+    "merged_origin_dev_sha": "d741abeb6fd3f3bfab7391bffcbfa5e1c86c49a5",
+    "merge_commit_sha": "6dabcc11b6acb91807529d72b5505969e7e29dc8",
+    "preserved_ancestors": [
+      "9b354cb580d5da57f44f2a51806f39fb7eb167e9",
+      "9a80c06006b185a2c525a6f5e63f3c7fad61c7a5",
+      "2f904caa1448021f67d64ce1845810736568b1b5"
+    ],
+    "prior_failure_preserved": true,
+    "prior_approval_reused": false,
+    "effectiveness_gate_weakened": false,
+    "runtime_budget_verified": {
+      "new_persistent_writers": 0,
+      "new_recurring_jobs": 0,
+      "new_emitters": 0,
+      "manifest_sync_required": false,
+      "storage_manifest_modified": false,
+      "storage_manifest_check": "passed (entries=406, waivers=4, failures=[])"
+    },
+    "commands": [
+      {
+        "command": ".venv-pantheon/bin/python3 -m pytest -q -p no:cacheprovider acceptance/test_persona_day.py",
+        "exit_code": 0,
+        "result": "85 passed in 17.95s"
+      },
+      {
+        "command": ".venv-pantheon/bin/python3 -m pytest -q -p no:cacheprovider services/persona/test_persona_cycle_controller.py -k \"test_cycle_tool_use_counts_only_broker_successes_and_matching_citations or test_revision_replaces_initial_citations_and_keeps_counts\"",
+        "exit_code": 0,
+        "result": "2 passed, 225 deselected in 9.25s"
+      },
+      {
+        "command": ".venv-pantheon/bin/python3 -m pytest -q -p no:cacheprovider services/persona/test_action_evidence_segment_route.py",
+        "exit_code": 0,
+        "result": "1 passed, 1 warning in 2.80s"
+      },
+      {
+        "command": ".venv-pantheon/bin/python3 -m pytest -q -p no:cacheprovider services/openclaw-gateway-adapter/test_persona_tool_broker.py -k \"test_r1_read_action_evidence_segment_and_sessions_spawn_camelcase_depth_cap_ttl_recovery or test_wrapped_spawn_reserves_correlates_and_returns_once\"",
+        "exit_code": 0,
+        "result": "2 passed, 113 deselected, 1 warning in 6.70s"
+      },
+      {
+        "command": ".venv-pantheon/bin/python3 scripts/check_test_wall_clock.py check",
+        "exit_code": 0,
+        "result": "test wall-clock check: ok"
+      },
+      {
+        "command": ".venv-pantheon/bin/python3 scripts/ci_test_inventory.py check",
+        "exit_code": 0,
+        "result": "test inventory ok"
+      },
+      {
+        "command": ".venv-pantheon/bin/python3 -m unittest scripts.test_check_storage_manifest",
+        "exit_code": 0,
+        "result": "Ran 11 tests in 8.576s, OK"
+      },
+      {
+        "command": ".venv-pantheon/bin/python3 scripts/check_storage_manifest.py --output \"$TMPDIR/storage-manifest-report.json\"",
+        "exit_code": 0,
+        "result": "passed: true, entries: 406, waivers: 4, failures: []"
+      },
+      {
+        "command": "python3 -I -c \"import runpy; runpy.run_path('acceptance/persona_day.py')\"",
+        "exit_code": 0,
+        "result": "ok"
+      },
+      {
+        "command": "python3 scripts/git/check_commit_trailers.py --range origin/dev..HEAD --skip-merge --delivery-class auto",
+        "exit_code": 0,
+        "result": "passed (9a80c06006b185a2c525a6f5e63f3c7fad61c7a5, 9b354cb580d5da57f44f2a51806f39fb7eb167e9)"
+      }
+    ]
   }
 }
