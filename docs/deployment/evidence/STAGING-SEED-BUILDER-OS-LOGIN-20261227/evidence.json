@@ -1,0 +1,98 @@
+{
+  "task_id": "STAGING-SEED-BUILDER-OS-LOGIN-20261227",
+  "owner": "Antigravity",
+  "reviewer": "Codex",
+  "register_class": "RC1",
+  "tested_source_commit": "a67cb3d37a33e902f7bcaf68a5c8906ce2ccc70b",
+  "base_commit": "fa8b631b7d23b920c9625b9120f10a1486fe9096",
+  "scope": "Offline source, test, and runbook updates only. Zero real gcloud invocations, zero cloud mutations, zero secret reads, and zero GitHub Environment changes.",
+  "acceptance_mapping": [
+    {
+      "criterion": "1. Builder VM creation sets enable-oslogin=TRUE and block-project-ssh-keys=TRUE, with post-create readback stopping and cleaning up on mismatch.",
+      "implementation": "scripts/deploy/staging_build_sanitized_seed.py (BUILDER_VM_METADATA, verify_builder_vm_metadata, Build.owned, Build.provision)",
+      "tests": "test_os_login_flags_readback_order_and_expiring_ssh_keys, test_rejects_missing_builder_vm_metadata_before_first_ssh, test_rejects_wrong_builder_vm_metadata_and_identity_before_first_ssh (including case-insensitive ssh-keys/sshkeys rejection), test_metadata_mismatch_cleanup_protects_replaced_vm, test_end_to_end_with_fake_gcloud_binary"
+    },
+    {
+      "criterion": "2. All SSH connections use expiring SSH keys.",
+      "implementation": "scripts/deploy/staging_build_sanitized_seed.py (SSH_KEY_EXPIRE_AFTER = '30m', --ssh-key-expire-after=30m in ssh())",
+      "tests": "Cloud._assert_ssh_args, test_os_login_flags_readback_order_and_expiring_ssh_keys, test_dev_ssh_stays_readonly_with_expiring_key_and_no_metadata_writes, test_end_to_end_with_fake_gcloud_binary"
+    },
+    {
+      "criterion": "3. Compare staging project-level commonInstanceMetadata before and after execution; fail if changed.",
+      "implementation": "scripts/deploy/staging_build_sanitized_seed.py (metadata_map, staging_project_metadata, check_staging_project_metadata_unchanged, try/finally in live() checking before candidate.pop_all() on success and in finally on failure)",
+      "tests": "test_rejects_malformed_staging_project_metadata, test_detects_staging_project_metadata_drift_on_success_path, test_detects_staging_project_metadata_drift_on_failure_paths, test_cleanup_failure_still_checks_staging_project_metadata, test_end_to_end_with_fake_gcloud_binary"
+    },
+    {
+      "criterion": "4. Dev read-only SSH behavior unchanged with zero Dev metadata writes.",
+      "implementation": "scripts/deploy/staging_build_sanitized_seed.py (ssh() adds only --ssh-key-expire-after=30m; dev_schema() and export_dev() keep DEV_EXEC, READ ONLY transaction, and GCE metadata guard)",
+      "tests": "test_dev_ssh_stays_readonly_with_expiring_key_and_no_metadata_writes, test_end_to_end_with_fake_gcloud_binary"
+    },
+    {
+      "criterion": "5. Fake gcloud tests prove all behaviors while preserving existing cleanup and identity checks.",
+      "implementation": "tests/deployment/test_staging_sanitized_seed_builder.py (Cloud mock plus test_end_to_end_with_fake_gcloud_binary executing a temporary fake gcloud binary with PATH restricted to tmp_path)",
+      "tests": "All 109 passed unit/fake-gcloud tests including compensation, collision, replacement protection, and identity checks"
+    },
+    {
+      "criterion": "6. Runbook documents required operator permissions, OS Login key expiry, and residual-key handling.",
+      "implementation": "docs/deployment/ephemeral-staging-runbook.md (Refresh the sanitized seed before a rehearsal)"
+    },
+    {
+      "criterion": "7. Entire task completed offline without operating cloud resources.",
+      "implementation": "No real gcloud commands run against GCP; test_end_to_end_with_fake_gcloud_binary restricts PATH to tmp_path."
+    }
+  ],
+  "local_validation": [
+    {
+      "command": ".venv-pantheon/bin/python3 -m pytest -q tests/deployment/test_staging_sanitized_seed_builder.py --tb=short -rs",
+      "exit": 0,
+      "passed": 109,
+      "skipped": 1,
+      "skipped_reason": "tests/deployment/test_staging_sanitized_seed_builder.py:382: requires unprivileged local PostgreSQL 16 binaries (absent on this worker host)"
+    },
+    {
+      "command": ".venv-pantheon/bin/python3 -m pytest -q tests/deployment/test_staging_sanitized_seed_builder.py tests/deployment/test_staging_release.py::StagingSanitizeAndGateTests tests/deployment/test_staging_release.py::ReleaseManifestContractTests --tb=short -rs",
+      "exit": 0,
+      "passed": 124,
+      "skipped": 1,
+      "subtests_passed": 13,
+      "notes": "Passed both before and after rebasing onto origin/dev fa8b631b7d23b920c9625b9120f10a1486fe9096"
+    },
+    {
+      "command": ".venv-pantheon/bin/python3 scripts/ci_test_inventory.py check",
+      "exit": 0,
+      "output": "test inventory ok"
+    },
+    {
+      "command": ".venv-pantheon/bin/python3 scripts/check_test_wall_clock.py check",
+      "exit": 0,
+      "output": "test wall-clock check: ok"
+    },
+    {
+      "command": ".venv-pantheon/bin/python3 scripts/deploy/staging_build_sanitized_seed.py --dry-run --snapshot-name pantheon-stg-sanitized-seed-20261226-v1 --retention-days 7 --output \"$scratch/seed\"",
+      "exit": 0,
+      "dataset_sha256": "sha256:51462c85d1930d1a27f55b5b65e55ac3dfe22a9fc4772448d2427b72ba596bce",
+      "schema_migration_sha256": "sha256:b0fb95448d0bd586725fedbd37cf646efbd8f0ef8e19f30b7adac2ff4d045714",
+      "dry_run": true
+    },
+    {
+      "command": ".venv-pantheon/bin/python3 scripts/deploy/staging_sanitize.py verify-sanitized --input \"$scratch/seed/dataset.json\"",
+      "exit": 0,
+      "sanitized_verified": true,
+      "row_counts": {
+        "public.telemetry_events": 1
+      }
+    }
+  ],
+  "runtime_budget": {
+    "new_recurring_jobs": 0,
+    "new_persistent_runtime_writers": 0,
+    "incremental_retained_resources_per_day": 0,
+    "notes": "OS Login stores ephemeral SSH keys on the operator's personal OS Login profile (not in staging project metadata) with --ssh-key-expire-after=30m refreshed per SSH invocation. No new disk, snapshot, table, queue, or scheduled job is added."
+  },
+  "manifest_sync_required": false,
+  "residual_findings": [
+    "Project/org-level compute.requireOsLogin on pantheon-stg-20260902 is unchanged by this offline source task; VM-level enable-oslogin=TRUE and block-project-ssh-keys=TRUE plus before/after commonInstanceMetadata checks protect seed builder runs.",
+    "Live execution of STAGING-SEED-REFRESH-AND-DRILL-20261226 remains pending independent Codex review and merge of this task.",
+    "tests/deployment/test_staging_sanitized_seed_builder.py::test_postgres_round_trip (line 382) was skipped locally because PostgreSQL 16 binaries are not installed on this worker host; full PG16 round-trip coverage relies on CI or a PG16-equipped environment."
+  ]
+}
