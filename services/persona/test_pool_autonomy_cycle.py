@@ -1912,6 +1912,31 @@ def test_families_are_never_read_from_text_or_from_part_of_a_hint():
     assert families == {"seed-text": [], "spec-text": []}
 
 
+@pytest.mark.parametrize("hint", [
+    "非momentum策略", "news sentiment, momentum, not reliable", "momentum, volume", "momentum!", "non-momentum"])
+def test_a_hint_that_only_contains_a_family_name_supplies_none_and_matches_no_family(tmp_path, hint):
+    from services.research.tests import test_template_match_receipts as receipts
+
+    found = _requested_families(seeds=[_hinted_seed("seed-1", [hint])], specs=[_news_spec("spec-1", [hint])])
+    assert found == {"seed-1": [], "spec-1": []}
+
+    search, store, demand, _ = receipts.build(tmp_path, templates=(receipts.MOMENTUM,))
+    receipts.request_matches(store, demand, (receipts.M_A, "seed-1", found["seed-1"]),
+                             (receipts.M_B, "spec-1", found["spec-1"]))
+    row = search.run(demand)["discovery"]["template_search"]
+    for outcome in (row["match_evaluations"][receipts.M_A], row["match_evaluations"][receipts.M_B]):
+        assert (outcome["status"], outcome["reason"]) == ("no_eligible_template", "match_without_family")
+        assert outcome["attempts"] == []
+    assert all("match_ids" not in attempt for attempt in row["attempts"].values())
+
+
+def test_hint_normalization_is_limited_to_case_outer_space_and_mean_reversion_spellings():
+    families = _requested_families(
+        seeds=[_hinted_seed("seed-1", ["  MOMENTUM ", "mean-reversion"])],
+        specs=[_news_spec("spec-1", ["Mean_Reversion", "Volume"])])
+    assert families == {"seed-1": ["momentum", "reversal"], "spec-1": ["reversal", "volume"]}
+
+
 def test_declared_family_wins_over_feature_hints_and_uses_the_catalog_spelling():
     families = _requested_families(
         seeds=[_hinted_seed("seed-declared", ["momentum"], {"strategy_family": "mean_reversion"})],

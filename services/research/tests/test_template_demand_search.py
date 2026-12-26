@@ -2981,6 +2981,50 @@ def test_newly_supplied_family_reaches_the_gate_and_registrar_and_the_outcome_is
     assert third == second and len(gate.families) == 2  # a real evaluation is never reopened
 
 
+@pytest.mark.parametrize("refused_in_run", [1, 2])
+def test_search_in_flight_cannot_restore_a_refusal_that_newer_requests_reopened(tmp_path, refused_in_run):
+    """Discovery supplies the family while a search that loaded the older requests is still running."""
+    from services.research.tests import test_template_match_receipts as receipts
+
+    gate = receipts.FamilyGate(passing=("momentum",))
+    search, store, demand, _ = receipts.build(tmp_path, gate=gate, templates=(receipts.VOLUME,))
+    receipts.request_matches(store, demand, (receipts.M_A, "seed-1", []))
+    if refused_in_run == 2:  # the stale run carries an earlier refusal; in run 1 it computes one itself
+        search.run(demand)
+    loader = search.context_loader
+
+    def resend_during_search(d):
+        receipts.request_matches(store, demand, (receipts.M_A, "seed-1", ["momentum"]))
+        return loader(d)
+
+    search.context_loader = resend_during_search
+    stored = search.run(demand)["discovery"]
+    assert stored["last_run"]["match_requests"][0]["families"] == ["momentum"]
+    assert receipts.M_A not in stored["template_search"]["match_evaluations"]
+
+    search.context_loader = lambda d: {**loader(d), "templates": entries(receipts.MOMENTUM)}
+    row = search.run(demand)["discovery"]["template_search"]
+    outcome = row["match_evaluations"][receipts.M_A]
+    assert outcome["status"] == "registered"
+    assert row["attempts"][outcome["registered"][0]]["match_ids"] == [receipts.M_A]
+
+
+@pytest.mark.parametrize("passing,status", [(("momentum",), "registered"), ((), "gate_rejected")])
+def test_search_in_flight_keeps_a_real_outcome_when_newer_requests_differ(tmp_path, passing, status):
+    from services.research.tests import test_template_match_receipts as receipts
+
+    run, first, search, _ = _refused_then_resent(tmp_path, ["momentum"], passing=passing)
+    assert first["status"] == status
+    loader = search.context_loader
+
+    def resend_during_search(d):
+        receipts.request_matches(search.store, d, (receipts.M_A, "seed-1", ["volume"]))
+        return loader(d)
+
+    search.context_loader = resend_during_search
+    assert run(["momentum"]) == first
+
+
 @pytest.mark.parametrize("persona_id", [
     "persona-2448c7053e33ea48da47", "persona-6507750312870d03a241", "persona-ee7112a829d38b9135ac"])
 @pytest.mark.parametrize("hints,status,reason", [
@@ -3006,11 +3050,24 @@ def test_scored_seed_match_keeps_its_family_through_search_and_registrar(tmp_pat
     requests = PoolAutonomyCycle._match_requests(found["matches"])
     assert [r["matched_object_id"] for r in requests] == ["seed-1"]
 
-    search, store, demand, _ = receipts.build(tmp_path, gate=receipts.FamilyGate(passing=("momentum",)),
-                                              templates=(receipts.MOMENTUM,))
+    search, store, _, _ = receipts.build(tmp_path, gate=receipts.FamilyGate(passing=("momentum",)),
+                                         templates=(receipts.MOMENTUM,))
+    # this persona's own demand (build opens one for persona-6507 only)
+    demand = store.open("tenant-a", dict(persona_id=persona_id, mandate="TW equity", missing_datasets=[],
+                                         tried_families=[], short_measure="effective_bets", pool_version=0))
+    assert demand["persona_id"] == persona_id
+    registered_for, register = [], search.registrar.register_passed_attempt
+    search.registrar.register_passed_attempt = lambda **kw: (
+        registered_for.append((kw["demand"]["persona_id"], kw["demand"]["demand_id"])), register(**kw))[1]
     store.record_discovery("tenant-a", demand["demand_id"],
                            {"run_at": "2026-12-26T00:00:00Z", "actions": [], "match_requests": requests})
-    row = search.run(demand)["discovery"]["template_search"]
+    searched = search.run(demand)
+    assert (searched["persona_id"], searched["demand_id"]) == (persona_id, demand["demand_id"])
+    row = searched["discovery"]["template_search"]
+    assert row["attempts"]
+    for attempt in row["attempts"].values():
+        assert (attempt["persona_id"], attempt["demand_ref"]) == (persona_id, demand["demand_id"])
+    assert registered_for == [(persona_id, demand["demand_id"])]
     outcome = row["match_evaluations"][requests[0]["match_id"]]
     assert (outcome["status"], outcome.get("reason")) == (status, reason)
     assert outcome["families"] == (["momentum"] if status == "registered" else [])

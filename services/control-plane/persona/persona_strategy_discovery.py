@@ -123,6 +123,11 @@ _ALIASES = {
 
 # Time-series families of the built-in alpha template catalog (a test pins the two together).
 TEMPLATE_FAMILIES = frozenset({"kbar", "momentum", "reversal", "volatility", "volume"})
+# The whole feature hints accepted as a family: a catalog name, or a spelling of mean reversion.
+_HINT_FAMILIES = {
+    **{family: family for family in TEMPLATE_FAMILIES},
+    **{spelling: "reversal" for spelling in ("mean_reversion", "mean reversion", "mean-reversion")},
+}
 
 
 @dataclass(frozen=True)
@@ -1319,12 +1324,14 @@ def _declared_families(values: Any) -> tuple[str, ...]:
 
 
 def _hinted_template_families(hints: Any) -> tuple[str, ...]:
-    """Feature hint tags that exactly name a catalog family, for records that declare no family.
+    """Families named by whole feature hints, for records that declare no family.
 
-    Each tag is matched whole. Titles, hypotheses and words inside a tag are never read.
+    Only letter case and outer whitespace are normalized before the lookup. A hint is never split,
+    stripped of characters or matched in part; titles and hypotheses are never read.
     """
-    tokens = ("reversal" if t == "mean_reversion" else t for t in _declared_families(hints))
-    return _unique_strings([token for token in tokens if token in TEMPLATE_FAMILIES])
+    values = (hints,) if isinstance(hints, str) else hints if isinstance(hints, (list, tuple)) else ()
+    names = (_HINT_FAMILIES.get(value.strip().lower()) for value in values if isinstance(value, str))
+    return _unique_strings([name for name in names if name])
 
 
 def _stable_tokens(values: Any) -> tuple[str, ...]:

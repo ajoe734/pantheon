@@ -353,6 +353,8 @@ class ResearchDemandStore:
                 if evaluations:  # bounded: only the newest outcomes of a demand are kept
                     merged["match_evaluations"] = dict(list(evaluations.items())[-MATCH_EVALUATION_LIMIT:])
                 discovery["template_search"] = merged
+                # This run may have started before the latest discovery: its refusals must not come back.
+                _reopen_refused_matches(discovery, (discovery.get("last_run") or {}).get("match_requests"))
                 row["discovery"] = discovery
                 row["tried_families"] = sorted(set(row["tried_families"]) | set(tried_families))
                 validate_demand(row)
