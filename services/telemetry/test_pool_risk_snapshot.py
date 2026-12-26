@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import copy
 import importlib
+import itertools
 import json
 import sys
 from datetime import date, timedelta
@@ -1461,3 +1462,202 @@ def test_same_day_same_digest_advances_observed_at_blocking_delayed_v2(tmp_path)
     assert "previous_digest" not in row
     assert raw_3[prs.POLICY_KEY]["risk_policy_version"] == "3.0"
     assert raw_3[prs.POLICY_KEY]["drawdown_risk_off"] == 0.05
+
+
+def _v2_idle_snapshot(day, *, created, event_id, effective_at=None, cash=100000.0, fill_count=0):
+    snap = _idle_state_snapshot(
+        day,
+        created=created,
+        effective_at=effective_at,
+        cash=cash,
+        fill_count=fill_count,
+        limit=0.15,
+        risk_off=None,
+        digest="2" * 64,
+    )
+    snap["event_id"] = event_id
+    snap["metadata"]["risk_policy_facts"]["risk_policy_version"] = "2.0"
+    snap["metadata"]["risk_policy_facts"].pop("drawdown_risk_off", None)
+    snap["metadata"]["risk_policy_facts"].pop("drawdown_warn", None)
+    return snap
+
+
+def _v3_idle_snapshot(day, *, created, event_id, effective_at=None, cash=100000.0, fill_count=0):
+    snap = _idle_state_snapshot(
+        day,
+        created=created,
+        effective_at=effective_at,
+        cash=cash,
+        fill_count=fill_count,
+        limit=0.15,
+        risk_off=0.05,
+        digest="3" * 64,
+    )
+    snap["event_id"] = event_id
+    snap["metadata"]["risk_policy_facts"]["risk_policy_version"] = "3.0"
+    snap["metadata"]["risk_policy_facts"]["drawdown_warn"] = 0.025
+    return snap
+
+
+def test_same_day_v2_v3_heartbeat_all_permutations_serve_v3(tmp_path):
+    """Codex PR #9365 finding 1A: all 6 orders of v2 (05:35Z), v3 (06:00Z), hb (06:30Z) serve v3/0.05."""
+    day = date(2026, 12, 7)
+    hb = _event("heartbeat", created_at=f"{day.isoformat()}T06:30:00Z")
+    hb.update(runtime_id="rt-3252fa75", event_id="hb-dec7-0630")
+    events = [
+        _v2_idle_snapshot(day, created=f"{day.isoformat()}T05:35:00Z", event_id="rss-dec7-v2-0535"),
+        _v3_idle_snapshot(day, created=f"{day.isoformat()}T06:00:00Z", event_id="rss-dec7-v3-0600"),
+        hb,
+    ]
+    for idx, perm in enumerate(itertools.permutations(events)):
+        store = RuntimeSummaryProjectionStore(path=str(tmp_path / f"p{idx}.json"))
+        for ev in perm:
+            raw = store.project_event(copy.deepcopy(ev))
+        served = store.get("rt-3252fa75")
+        (row,) = served["pool_risk_snapshots"]
+        (obs,) = served["pool_observations"]
+        label = [e["event_id"] for e in perm]
+        assert row["policy_ref"]["risk_policy_version"] == "3.0", label
+        assert row["drawdown_limit"] == 0.05, label
+        assert row["drawdown_warn_limit"] == 0.025, label
+        assert row["ladder_state"] == "normal", label
+        assert "policy_unavailable" not in row, label
+        assert obs["date"] == day.isoformat() and obs["drawdown_limit"] == 0.05, label
+        assert raw[prs.POLICY_KEY]["risk_policy_version"] == "3.0", label
+        assert raw[prs.POLICY_KEY]["drawdown_risk_off"] == 0.05, label
+
+
+@pytest.mark.parametrize("cash_0630,fill_0630", [(100000.0, 0), (99500.0, 1)])
+def test_same_day_v2_v3_risk_policy_error_all_permutations_serve_v3(tmp_path, cash_0630, fill_0630):
+    """Codex PR #9365 finding 1B: all 6 orders of v2 (05:35Z), v3 (06:00Z), RiskPolicyError (06:30Z)."""
+    day = date(2026, 12, 7)
+    err = _idle_state_snapshot(
+        day,
+        created=f"{day.isoformat()}T06:30:00Z",
+        cash=cash_0630,
+        fill_count=fill_0630,
+        limit=0.15,
+        risk_off=None,
+        digest="3" * 64,
+    )
+    err["event_id"] = "rss-dec7-err-0630"
+    err["metadata"]["risk_policy_facts"] = {"unavailable_reason": "RiskPolicyError"}
+    events = [
+        _v2_idle_snapshot(day, created=f"{day.isoformat()}T05:35:00Z", event_id="rss-dec7-v2-0535"),
+        _v3_idle_snapshot(day, created=f"{day.isoformat()}T06:00:00Z", event_id="rss-dec7-v3-0600"),
+        err,
+    ]
+    for idx, perm in enumerate(itertools.permutations(events)):
+        store = RuntimeSummaryProjectionStore(path=str(tmp_path / f"p{idx}.json"))
+        for ev in perm:
+            raw = store.project_event(copy.deepcopy(ev))
+        served = store.get("rt-3252fa75")
+        (row,) = served["pool_risk_snapshots"]
+        (obs,) = served["pool_observations"]
+        label = [e["event_id"] for e in perm]
+        assert row["equity"] == cash_0630, label
+        assert row["cash"] == cash_0630, label
+        assert row["policy_ref"]["risk_policy_version"] == "3.0", label
+        assert row["drawdown_limit"] == 0.05, label
+        assert row["drawdown_warn_limit"] == 0.025, label
+        assert row["ladder_state"] == "normal", label
+        assert row["policy_unavailable"] == {
+            "reason": "RiskPolicyError",
+            "observed_at": f"{day.isoformat()}T06:30:00Z",
+        }, label
+        assert obs["date"] == day.isoformat() and obs["drawdown_limit"] == 0.05, label
+        assert raw[prs.POLICY_KEY]["risk_policy_version"] == "3.0", label
+        assert raw[prs.POLICY_KEY]["drawdown_risk_off"] == 0.05, label
+        assert raw[prs.POLICY_KEY]["_unavailable"] == {
+            "reason": "RiskPolicyError",
+            "observed_at": f"{day.isoformat()}T06:30:00Z",
+        }, label
+
+
+@pytest.mark.parametrize("effective_at", [None, "2026-12-04T00:00:00Z"])
+def test_cross_day_dec4_v2_dec4_hb_dec7_v3_all_permutations(tmp_path, effective_at):
+    """Codex PR #9365 finding 2: all 6 orders keep Dec 4 v2/None and Dec 7 v3/0.05 without borrowing future policy."""
+    day_dec4, day_dec7 = date(2026, 12, 4), date(2026, 12, 7)
+    hb_dec4 = _event("heartbeat", created_at=f"{day_dec4.isoformat()}T06:30:00Z")
+    hb_dec4.update(runtime_id="rt-3252fa75", event_id="hb-dec4-0630")
+    events = [
+        _v2_idle_snapshot(
+            day_dec4,
+            created=f"{day_dec4.isoformat()}T06:00:00Z",
+            event_id="rss-dec4-v2-0600",
+            effective_at=effective_at,
+        ),
+        hb_dec4,
+        _v3_idle_snapshot(
+            day_dec7,
+            created=f"{day_dec7.isoformat()}T06:00:00Z",
+            event_id="rss-dec7-v3-0600",
+            effective_at=effective_at,
+        ),
+    ]
+    for idx, perm in enumerate(itertools.permutations(events)):
+        store = RuntimeSummaryProjectionStore(path=str(tmp_path / f"p{idx}.json"))
+        for ev in perm:
+            raw = store.project_event(copy.deepcopy(ev))
+        served = store.get("rt-3252fa75")
+        by_day = {r["as_of"]: r for r in served["pool_risk_snapshots"]}
+        obs_by_day = {o["date"]: o for o in served["pool_observations"]}
+        label = [e["event_id"] for e in perm]
+        dec4 = by_day[day_dec4.isoformat()]
+        dec7 = by_day[day_dec7.isoformat()]
+        assert dec4["policy_ref"]["risk_policy_version"] == "2.0", label
+        assert dec4["drawdown_limit"] is None, label
+        assert dec4["nulls"]["drawdown_limit"] == "policy_drawdown_risk_off_missing", label
+        assert "policy_unavailable" not in dec4, label
+        assert obs_by_day[day_dec4.isoformat()]["drawdown_limit"] is None, label
+        assert dec7["policy_ref"]["risk_policy_version"] == "3.0", label
+        assert dec7["drawdown_limit"] == 0.05, label
+        assert dec7["drawdown_warn_limit"] == 0.025, label
+        assert dec7["ladder_state"] == "normal", label
+        assert "policy_unavailable" not in dec7, label
+        assert obs_by_day[day_dec7.isoformat()]["drawdown_limit"] == 0.05, label
+        assert raw[prs.POLICY_KEY]["risk_policy_version"] == "3.0", label
+        assert raw[prs.POLICY_KEY]["drawdown_risk_off"] == 0.05, label
+
+
+def test_historical_heartbeat_never_borrows_future_policy(tmp_path):
+    """Dec 4 heartbeat after Dec 7 v3 does not borrow v3; with Dec 3 v2 it carries Dec 3 v2."""
+    day_dec3, day_dec4, day_dec7 = date(2026, 12, 3), date(2026, 12, 4), date(2026, 12, 7)
+    hb_dec4 = _event("heartbeat", created_at=f"{day_dec4.isoformat()}T06:30:00Z")
+    hb_dec4.update(runtime_id="rt-3252fa75", event_id="hb-dec4-0630")
+    dec7_v3 = _v3_idle_snapshot(day_dec7, created=f"{day_dec7.isoformat()}T06:00:00Z", event_id="rss-dec7-v3")
+
+    # No Dec 4 or prior policy: Dec 4 heartbeat stays unresolved with no borrowed future v3.
+    solo = RuntimeSummaryProjectionStore(path=str(tmp_path / "solo.json"))
+    solo.project_event(copy.deepcopy(dec7_v3))
+    solo.project_event(copy.deepcopy(hb_dec4))
+    solo_served = solo.get("rt-3252fa75")
+    solo_by_day = {r["as_of"]: r for r in solo_served["pool_risk_snapshots"]}
+    solo_obs = {o["date"]: o for o in solo_served["pool_observations"]}
+    assert solo_by_day[day_dec4.isoformat()]["drawdown_limit"] is None
+    assert solo_by_day[day_dec4.isoformat()]["policy_ref"] == {"unavailable_reason": "risk_policy_facts_missing"}
+    assert solo_obs[day_dec4.isoformat()]["drawdown_limit"] is None
+    assert solo_by_day[day_dec7.isoformat()]["drawdown_limit"] == 0.05
+    assert solo_obs[day_dec7.isoformat()]["drawdown_limit"] == 0.05
+
+    # With Dec 3 v2 present: Dec 3 v2 -> Dec 7 v3 -> Dec 4 hb matches chronological Dec 3 v2 -> Dec 4 hb -> Dec 7 v3.
+    dec3_v2 = _v2_idle_snapshot(day_dec3, created=f"{day_dec3.isoformat()}T06:00:00Z", event_id="rss-dec3-v2")
+    chrono = RuntimeSummaryProjectionStore(path=str(tmp_path / "chrono.json"))
+    for ev in (dec3_v2, hb_dec4, dec7_v3):
+        chrono.project_event(copy.deepcopy(ev))
+    late_hb = RuntimeSummaryProjectionStore(path=str(tmp_path / "late_hb.json"))
+    for ev in (dec3_v2, dec7_v3, hb_dec4):
+        late_hb.project_event(copy.deepcopy(ev))
+
+    for store in (chrono, late_hb):
+        served = store.get("rt-3252fa75")
+        by_day = {r["as_of"]: r for r in served["pool_risk_snapshots"]}
+        obs_by_day = {o["date"]: o for o in served["pool_observations"]}
+        assert by_day[day_dec3.isoformat()]["policy_ref"]["risk_policy_version"] == "2.0"
+        assert by_day[day_dec3.isoformat()]["drawdown_limit"] is None
+        assert by_day[day_dec4.isoformat()]["policy_ref"]["risk_policy_version"] == "2.0"
+        assert by_day[day_dec4.isoformat()]["drawdown_limit"] is None
+        assert obs_by_day[day_dec4.isoformat()]["drawdown_limit"] is None
+        assert by_day[day_dec7.isoformat()]["policy_ref"]["risk_policy_version"] == "3.0"
+        assert by_day[day_dec7.isoformat()]["drawdown_limit"] == 0.05
+        assert obs_by_day[day_dec7.isoformat()]["drawdown_limit"] == 0.05
