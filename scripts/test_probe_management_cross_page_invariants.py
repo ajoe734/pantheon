@@ -9,6 +9,7 @@ import time
 import urllib.error
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -68,7 +69,7 @@ def sample():
 
 
 @contextlib.contextmanager
-def serve(pages, *, delays=None, errors=None):
+def serve(pages, *, delays=None, errors=None, rendezvous=None):
     paths = {path: name for name, path in probe.PATHS.items()}
     paths["/bff/personas?page_size=200&page_token=next"] = "personas_next"
     paths["/bff/management/risk-radar?page_size=200&page_token=200"] = "risk_next"
@@ -80,7 +81,10 @@ def serve(pages, *, delays=None, errors=None):
 
         def reply(self, name, value):
             calls.append((self.command, self.path))
-            time.sleep((delays or {}).get(name, 0))
+            if rendezvous and name in probe.PATHS:
+                rendezvous.wait(timeout=10)
+            if delays and name in delays:
+                time.sleep(delays[name])
             code, value = (errors or {}).get(name, (200, value))
             self.send_response(code)
             if code == 302:
@@ -131,7 +135,8 @@ def run_http(pages, **kwargs):
     return result, calls
 
 
-def test_http_success_one_login_and_only_viewer_gets():
+def test_http_success_one_login_and_only_viewer_gets(monkeypatch):
+    simulate_read_times(monkeypatch, probe)
     report, calls = run_http(sample())
     assert report["status"] == "passed" and not report["warnings"]
     assert calls[0] == ("POST", "/bff/auth/dev-login")
@@ -141,7 +146,7 @@ def test_http_success_one_login_and_only_viewer_gets():
         "/bff/incidents?status=investigating&page_size=200", "/bff/incidents?status=open&page_size=200"]
     assert sorted(calls[1:]) == sorted(("GET", path) for path in probe.PATHS.values())
     assert set(report["seconds"]) == {"login", *probe.PATHS}
-    assert all(0 <= s < 15 for s in report["seconds"].values())
+    assert set(report["seconds"].values()) == {0}
 
 
 @pytest.mark.parametrize("path,value,check", [
@@ -261,13 +266,40 @@ def test_extra_runtime_same_persona_and_negative_boundary():
     assert probe.validate(pages) == ["pnl"]
 
 
-def test_shared_deadline_includes_login_and_never_waits_for_slowest_reader(monkeypatch):
-    monkeypatch.setattr(probe, "BUDGET", 0.4)
-    for key in ("login", "pulse"):
-        started = time.monotonic()
-        report, _ = run_http(sample(), delays={key: 2})
-        assert report["status"] == "failed" and key + ".timeout" in report["failures"]
-        assert time.monotonic() - started < 1.8
+@pytest.mark.parametrize("key,remaining", [("login", 12), ("risk", 8)])
+def test_shared_deadline_includes_login_and_never_waits_for_slowest_reader(monkeypatch, key, remaining):
+    now = 100
+    waits = []
+    start = probe.start_read
+
+    def login(*args):
+        nonlocal now
+        token = mint_viewer_token(*args)
+        now += 4
+        return token
+
+    def expire(timeout):
+        nonlocal now
+        waits.append(timeout)
+        now += timeout
+        raise TimeoutError
+
+    def start_read(fn, *args):
+        name = "login" if fn is login else args[0]
+        if name == key:
+            # Simulate a reader that stays pending for the entire remaining budget.
+            return SimpleNamespace(result=expire), now
+        return start(fn, *args)
+
+    monkeypatch.setattr(probe, "time", SimpleNamespace(monotonic=lambda: now))
+    monkeypatch.setattr(probe, "start_read", start_read)
+    with serve(sample()) as (base, calls):
+        report = probe.run_probe(base, ENV, login)
+    assert waits == [remaining]
+    assert report["status"] == "failed" and key + ".timeout" in report["failures"]
+    assert report["seconds"][key] == remaining and key in report["warnings"]
+    if key == "login":
+        assert not calls
 
 
 @pytest.mark.parametrize("cause,reason", [(TimeoutError(PRIVATE), "timeout"), (OSError(PRIVATE), "read_failed")])
@@ -281,13 +313,27 @@ def test_wrapped_connection_failure_is_classified_without_leaking(monkeypatch, c
     assert PRIVATE not in json.dumps(report)
 
 
-def test_real_five_second_warning_is_advisory_and_reads_run_concurrently():
-    started = time.monotonic()
-    report, _ = run_http(sample(), delays={"risk": 5.1, "cockpit": 5.1, "fleet": 5.1})
-    assert time.monotonic() - started < 15
+def simulate_read_times(monkeypatch, module, **seconds):
+    # Each HTTP reader has its own completion time relative to the common start.
+    clock = threading.local()
+    fetch = module.fetch
+
+    def timed_fetch(name, *args):
+        page = fetch(name, *args)
+        clock.elapsed = seconds.get(name, 0)
+        return page
+
+    monkeypatch.setattr(module, "time", SimpleNamespace(monotonic=lambda: getattr(clock, "elapsed", 0)))
+    monkeypatch.setattr(module, "fetch", timed_fetch)
+
+
+def test_five_second_warning_is_advisory_and_reads_run_concurrently(monkeypatch):
+    simulate_read_times(monkeypatch, probe, risk=5.1, cockpit=5.01, fleet=5)
+    # No GET can finish until every other GET has reached the server.
+    report, _ = run_http(sample(), rendezvous=threading.Barrier(len(probe.PATHS)))
     assert report["status"] == "passed"
-    assert sorted(report["warnings"]) == ["cockpit", "fleet", "risk"]
-    assert report["seconds"]["risk"] > 5
+    assert sorted(report["warnings"]) == ["cockpit", "risk"]
+    assert report["seconds"]["risk"] == 5.1
 
 
 @pytest.mark.parametrize("errors", [

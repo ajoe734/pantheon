@@ -610,11 +610,13 @@ def test_cross_page_missing_viewer_token_preserves_crawl_error(monkeypatch, payl
 
 
 def test_cross_page_warning_alone_has_clean_detail(monkeypatch):
-    from scripts.test_probe_management_cross_page_invariants import ENV, sample, serve
+    import probe_management_cross_page_invariants as cross_page
+    from scripts.test_probe_management_cross_page_invariants import ENV, sample, serve, simulate_read_times
 
     for key, value in ENV.items():
         monkeypatch.setenv(key, value)
-    with serve(sample(), delays={"risk": 5.1}) as (url, _):
+    simulate_read_times(monkeypatch, cross_page, risk=5.1)
+    with serve(sample()) as (url, _):
         check = stage._cross_page_check({"bff_url": url}, _passing_probe_results(), stage.mint_viewer_token)
     assert check["status"] == "passed" and check["detail"] == ">5s warning: risk"
 
