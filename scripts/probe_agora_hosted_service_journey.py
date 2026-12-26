@@ -28,7 +28,6 @@ from typing import Any, Callable, Mapping, Sequence
 TASK_ID = "AGORA-HOSTED-SERVICE-PROOF-20260815"
 SCHEMA_SERVICE = "pantheon.agora.hosted-service-journey-evidence.v1"
 SCHEMA_RESTART = "pantheon.agora.hosted-restart-evidence.v1"
-WORKFLOW_PATH = ".github/workflows/agora-hosted-acceptance.yml"
 SHA40_RE = re.compile(r"^[0-9a-f]{40}$")
 STAGE_IDS = tuple(f"stage_{number:02d}_{name}" for number, name in (
     (1, "identity_scope"),
@@ -586,7 +585,9 @@ class HostedAgoraJourney:
             "producer": {
                 "kind": "github-actions",
                 "repository": os.environ.get("GITHUB_REPOSITORY", "ajoe734/pantheon"),
-                "workflow": WORKFLOW_PATH,
+                # The former Agora hosted-acceptance workflow was retired and
+                # no active workflow invokes this probe; do not stamp an
+                # unrelated workflow's provenance here.
                 "run_id": self.config.github_run_id,
                 "run_attempt": self.config.github_run_attempt,
             },
@@ -655,7 +656,9 @@ class HostedAgoraJourney:
             "producer": {
                 "kind": "github-actions",
                 "repository": os.environ.get("GITHUB_REPOSITORY", "ajoe734/pantheon"),
-                "workflow": WORKFLOW_PATH,
+                # The former Agora hosted-acceptance workflow was retired and
+                # no active workflow invokes this probe; do not stamp an
+                # unrelated workflow's provenance here.
                 "run_id": self.config.github_run_id,
                 "run_attempt": self.config.github_run_attempt,
             },
