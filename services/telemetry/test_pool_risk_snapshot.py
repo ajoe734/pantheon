@@ -2724,3 +2724,322 @@ def test_future_read_pnl_snapshot_never_overrides_mark_day_or_leaks_before_read_
     assert obs_sig(no_dec3_results["hb_then_val"][0]) == obs_sig(no_dec3_results["val_then_hb"][0])
     assert comparable(no_dec3_results["hb_then_val"][1]) == comparable(no_dec3_results["val_then_hb"][1])
     assert comparable_idle(no_dec3_results["hb_then_val"][2]) == comparable_idle(no_dec3_results["val_then_hb"][2])
+
+
+@pytest.mark.parametrize("with_account_facts", [False, True])
+def test_legacy_heartbeat_preserves_policy_boundaries_and_two_event_sequence(tmp_path, with_account_facts):
+    """Codex PR #9365 R7: policy-free heartbeats never rewrite or downgrade legacy rank-1 rows."""
+    days = _trading_days_nov27_dec24()
+    dec7, dec9, dec10 = date(2026, 12, 7), date(2026, 12, 9), date(2026, 12, 10)
+    legacy_row_keys = (
+        "_policy_direct", "_policy_observed_at", "_policy_absent",
+        "_observed_at", "_runtime_binding_id", "_backfilled",
+    )
+    legacy_summary_keys = (prs.POLICY_RESOLVED_AT_KEY, prs.POLICY_HISTORY_KEY)
+    obs_sig = lambda served: [
+        (o["date"], o["drawdown"], o["drawdown_limit"], o["gross_limit"])
+        for o in served["pool_observations"]
+    ]
+    limit_sig = lambda served: [
+        (o["date"], o["drawdown_limit"], o["gross_limit"])
+        for o in served["pool_observations"]
+    ]
+    health_sig = lambda health: {
+        m: (health[m]["status"], health[m]["value"], health[m]["reason"])
+        for m in ("gross_utilisation", "drawdown_utilisation", "idle_day_share")
+    }
+    verdict_sig = lambda verdict: (verdict["status"], verdict["failures"], verdict["pending"], verdict["unknown_reasons"])
+
+    def _hb(day, *, created, event_id, cash=100000.0):
+        if with_account_facts:
+            return _flat_binding_heartbeat(
+                day, created=created, event_id=event_id, binding="rtb-paper-001",
+                cash=cash, fill_count=1,
+            )
+        hb = _event("heartbeat", created_at=created)
+        hb.update(runtime_id="rt-3252fa75", binding_id="rtb-paper-001", event_id=event_id)
+        hb.setdefault("metadata", {}).pop("risk_policy_facts", None)
+        return hb
+
+    def _prepare(name, events, *, strip):
+        store = RuntimeSummaryProjectionStore(path=str(tmp_path / f"{name}_build.json"))
+        for ev in events:
+            store.project_event(copy.deepcopy(ev))
+        if strip:
+            store = _reopen_stripped_summary(
+                store,
+                tmp_path / f"{name}_reopened.json",
+                row_keys=legacy_row_keys,
+                summary_keys=legacy_summary_keys,
+            )
+            loaded = next(iter(store._summaries.values()))
+            assert prs.POLICY_RESOLVED_AT_KEY not in loaded, name
+            assert prs.POLICY_HISTORY_KEY not in loaded, name
+            assert all({k for k in r if k.startswith("_")} == {"_rank"} for r in loaded[prs.ROWS_KEY]), name
+        return store
+
+    # Case B: all v3 except Dec 10 v2 + plain Dec 10 06:30Z heartbeat.
+    case_b_events = [
+        (
+            _v2_idle_snapshot(d, created=f"{d.isoformat()}T06:00:00Z", event_id=f"rss-{d}", fill_count=1)
+            if d == dec10
+            else _v3_idle_snapshot(d, created=f"{d.isoformat()}T06:00:00Z", event_id=f"rss-{d}", fill_count=1)
+        )
+        for d in days
+    ]
+    hb_b = _hb(dec10, created="2026-12-10T06:30:00Z", event_id="hb-dec10-0630", cash=99500.0)
+    store_b_head = _prepare("b_head", case_b_events, strip=False)
+    store_b_legacy = _prepare("b_legacy", case_b_events, strip=True)
+    raw_b_head = store_b_head.project_event(copy.deepcopy(hb_b))
+    raw_b_legacy = store_b_legacy.project_event(copy.deepcopy(hb_b))
+    # Repeated save + reopen keeps the legacy Dec 10 boundary intact.
+    reopened_b2 = RuntimeSummaryProjectionStore(path=str(tmp_path / "b_legacy_reopened.json"))
+    reopened_b2.project_event(copy.deepcopy({**hb_b, "event_id": "hb-dec10-0630-replay"}))
+    served_b_head = store_b_head.get("rt-3252fa75")
+    served_b_legacy = store_b_legacy.get("rt-3252fa75")
+    served_b_reopened = reopened_b2.get("rt-3252fa75")
+    raw_b_1210 = next(r for r in raw_b_legacy[prs.ROWS_KEY] if r["as_of"] == dec10.isoformat())
+    assert "_policy_direct" not in raw_b_1210
+    assert prs._row_policy_observed_at(raw_b_1210) is None
+    assert prs._row_policy_provenance(raw_b_1210, resolved_day=days[-1].isoformat()) == prs._PROV_LEGACY_UNKNOWN
+    for label, served in (("head", served_b_head), ("legacy", served_b_legacy), ("reopened", served_b_reopened)):
+        by_day = {r["as_of"]: r for r in served["pool_risk_snapshots"]}
+        assert by_day[dec10.isoformat()]["policy_ref"]["risk_policy_version"] == "2.0", label
+        assert by_day[dec10.isoformat()]["drawdown_limit"] is None, label
+        health, verdict = _eval_served_verdict(served, days[-1])
+        assert health["drawdown_utilisation"]["status"] == "unknown", label
+        assert verdict["status"] == "failed", (label, verdict)
+    assert obs_sig(served_b_legacy) == obs_sig(served_b_head)
+    assert obs_sig(served_b_reopened) == obs_sig(served_b_head)
+    assert health_sig(_eval_served_verdict(served_b_legacy, days[-1])[0]) == health_sig(
+        _eval_served_verdict(served_b_head, days[-1])[0]
+    )
+    assert verdict_sig(_eval_served_verdict(served_b_legacy, days[-1])[1]) == verdict_sig(
+        _eval_served_verdict(served_b_head, days[-1])[1]
+    )
+    # Genuine delayed Dec 10 06:15Z v3 direct read still updates Dec 10 after the 06:30Z heartbeat.
+    delayed_b_v3 = _v3_idle_snapshot(
+        dec10, created="2026-12-10T06:15:00Z", event_id="rss-dec10-v3-0615", fill_count=1
+    )
+    raw_b_upd = store_b_legacy.project_event(delayed_b_v3)
+    raw_b_upd_1210 = next(r for r in raw_b_upd[prs.ROWS_KEY] if r["as_of"] == dec10.isoformat())
+    assert raw_b_upd_1210["_policy_direct"] is True
+    assert raw_b_upd_1210["_policy_observed_at"] == "2026-12-10T06:15:00Z"
+    served_b_upd = store_b_legacy.get("rt-3252fa75")
+    assert {r["as_of"]: r for r in served_b_upd["pool_risk_snapshots"]}[dec10.isoformat()]["drawdown_limit"] == 0.05
+    assert _eval_served_verdict(served_b_upd, days[-1])[1]["status"] == "passed"
+
+    # Case A: first 6 v2, then 14 v3 + plain Dec 7 06:30Z heartbeat.
+    case_a_events = [
+        (
+            _v2_idle_snapshot(d, created=f"{d.isoformat()}T06:00:00Z", event_id=f"rss-{d}", fill_count=1)
+            if i < 6
+            else _v3_idle_snapshot(d, created=f"{d.isoformat()}T06:00:00Z", event_id=f"rss-{d}", fill_count=1)
+        )
+        for i, d in enumerate(days)
+    ]
+    hb_a = _hb(dec7, created="2026-12-07T06:30:00Z", event_id="hb-dec7-0630", cash=99500.0)
+    store_a_head = _prepare("a_head", case_a_events, strip=False)
+    store_a_legacy = _prepare("a_legacy", case_a_events, strip=True)
+    store_a_head.project_event(copy.deepcopy(hb_a))
+    raw_a_legacy = store_a_legacy.project_event(copy.deepcopy(hb_a))
+    raw_a_1207 = next(r for r in raw_a_legacy[prs.ROWS_KEY] if r["as_of"] == dec7.isoformat())
+    assert "_policy_direct" not in raw_a_1207
+    assert prs._row_policy_observed_at(raw_a_1207) is None
+    served_a_head = store_a_head.get("rt-3252fa75")
+    served_a_legacy = store_a_legacy.get("rt-3252fa75")
+    for label, served in (("head", served_a_head), ("legacy", served_a_legacy)):
+        by_day = {r["as_of"]: r for r in served["pool_risk_snapshots"]}
+        assert by_day[dec7.isoformat()]["policy_ref"]["risk_policy_version"] == "3.0", label
+        assert by_day[dec7.isoformat()]["drawdown_limit"] == 0.05, label
+        health, verdict = _eval_served_verdict(served, days[-1])
+        assert health["gross_utilisation"]["status"] == "known", label
+        assert health["drawdown_utilisation"]["status"] == "unknown", label
+        assert verdict["status"] == "pending", (label, verdict)
+        assert verdict["pending"] == ["pool_health_drawdown_limit_pending:rows=14/20"], (label, verdict)
+    assert obs_sig(served_a_legacy) == obs_sig(served_a_head)
+
+    # Two-event sequence: all v3 -> Dec 10 06:30Z heartbeat (same digest) -> delayed Dec 9 06:45Z v2.
+    all_v3_events = [
+        _v3_idle_snapshot(d, created=f"{d.isoformat()}T06:00:00Z", event_id=f"rss-{d}", fill_count=1)
+        for d in days
+    ]
+    hb_seq = _hb(dec10, created="2026-12-10T06:30:00Z", event_id="hb-seq-dec10-0630", cash=99500.0)
+    delayed_dec9_v2 = _v2_idle_snapshot(
+        dec9, created="2026-12-09T06:45:00Z", event_id="rss-dec9-v2-0645", fill_count=1
+    )
+    store_seq_head = _prepare("seq_head", all_v3_events, strip=False)
+    store_seq_legacy = _prepare("seq_legacy", all_v3_events, strip=True)
+    store_seq_nohb = _prepare("seq_nohb", all_v3_events, strip=True)
+
+    store_seq_head.project_event(copy.deepcopy(hb_seq))
+    raw_seq_mid = store_seq_legacy.project_event(copy.deepcopy(hb_seq))
+    raw_seq_mid_1210 = next(r for r in raw_seq_mid[prs.ROWS_KEY] if r["as_of"] == dec10.isoformat())
+    assert "_policy_direct" not in raw_seq_mid_1210
+    assert prs._row_policy_observed_at(raw_seq_mid_1210) is None
+    assert prs._row_policy_provenance(raw_seq_mid_1210, resolved_day=days[-1].isoformat()) == prs._PROV_LEGACY_UNKNOWN
+
+    store_seq_head.project_event(copy.deepcopy(delayed_dec9_v2))
+    store_seq_legacy.project_event(copy.deepcopy(delayed_dec9_v2))
+    store_seq_nohb.project_event(copy.deepcopy(delayed_dec9_v2))
+
+    served_seq_head = store_seq_head.get("rt-3252fa75")
+    served_seq_legacy = store_seq_legacy.get("rt-3252fa75")
+    served_seq_nohb = store_seq_nohb.get("rt-3252fa75")
+    for label, served in (
+        ("head", served_seq_head),
+        ("legacy_with_hb", served_seq_legacy),
+        ("legacy_no_hb", served_seq_nohb),
+    ):
+        by_day = {r["as_of"]: r for r in served["pool_risk_snapshots"]}
+        assert by_day[dec9.isoformat()]["policy_ref"]["risk_policy_version"] == "2.0", label
+        assert by_day[dec9.isoformat()]["drawdown_limit"] is None, label
+        assert by_day[dec10.isoformat()]["policy_ref"]["risk_policy_version"] == "3.0", label
+        assert by_day[dec10.isoformat()]["drawdown_limit"] == 0.05, label
+        health, verdict = _eval_served_verdict(served, days[-1])
+        assert health["drawdown_utilisation"]["status"] == "unknown", label
+        assert verdict["status"] == "failed", (label, verdict)
+    assert obs_sig(served_seq_legacy) == obs_sig(served_seq_head)
+    assert limit_sig(served_seq_legacy) == limit_sig(served_seq_nohb)
+    if not with_account_facts:
+        assert obs_sig(served_seq_legacy) == obs_sig(served_seq_nohb)
+    else:
+        assert {r["as_of"]: r for r in served_seq_legacy["pool_risk_snapshots"]}[dec10.isoformat()]["cash"] == 99500.0
+
+    # Explicit Dec 10 06:45Z RiskPolicyError after the heartbeat still fails closed.
+    err_dec10 = _v3_idle_snapshot(
+        dec10, created="2026-12-10T06:45:00Z", event_id="rss-dec10-err-0645", fill_count=1
+    )
+    err_dec10["metadata"]["risk_policy_facts"] = {"unavailable_reason": "RiskPolicyError"}
+    store_seq_legacy.project_event(err_dec10)
+    err_row = {r["as_of"]: r for r in store_seq_legacy.get("rt-3252fa75")["pool_risk_snapshots"]}[dec10.isoformat()]
+    assert err_row["drawdown_limit"] is None
+    assert err_row["policy_ref"] == {"unavailable_reason": "RiskPolicyError"}
+    assert "policy_unavailable" not in err_row
+
+
+def test_legacy_rank2_missing_policy_direct_not_inferred_direct_on_failure_and_preserves_boundary(tmp_path):
+    """Legacy rank-2 rows missing _policy_direct stay unknown provenance until proven or failed."""
+    days = _trading_days_nov27_dec24()
+    dec9, dec10 = date(2026, 12, 9), date(2026, 12, 10)
+    legacy_row_keys = (
+        "_policy_direct", "_policy_observed_at", "_policy_absent",
+        "_observed_at", "_runtime_binding_id", "_backfilled",
+    )
+    legacy_summary_keys = (prs.POLICY_RESOLVED_AT_KEY, prs.POLICY_HISTORY_KEY)
+    v3_policy = _v3_idle_snapshot(dec10, created="2026-12-10T06:00:00Z", event_id="tmpl")["metadata"][
+        "risk_policy_facts"
+    ]
+
+    def _build_legacy(name):
+        store = RuntimeSummaryProjectionStore(path=str(tmp_path / f"{name}_build.json"))
+        for d in days:
+            store.project_event(
+                _v3_idle_snapshot(d, created=f"{d.isoformat()}T06:00:00Z", event_id=f"rss-{d}", fill_count=1)
+            )
+        val = valuation(
+            dec10, 101000.0, runtime="rt-3252fa75", binding="rtb-paper-001", created="2026-12-10T06:10:00Z"
+        )
+        val["event_id"] = "pnl-dec10-v3"
+        val["metadata"]["risk_policy_facts"] = copy.deepcopy(v3_policy)
+        store.project_event(val)
+        reopened = _reopen_stripped_summary(
+            store,
+            tmp_path / f"{name}_reopened.json",
+            row_keys=legacy_row_keys,
+            summary_keys=legacy_summary_keys,
+        )
+        loaded = next(iter(reopened._summaries.values()))
+        raw_1210 = next(r for r in loaded[prs.ROWS_KEY] if r["as_of"] == dec10.isoformat())
+        assert {k for k in raw_1210 if k.startswith("_")} == {"_rank"}
+        assert raw_1210["_rank"] == 2
+        assert prs._row_policy_provenance(raw_1210, resolved_day=days[-1].isoformat()) == prs._PROV_LEGACY_UNKNOWN
+        return reopened
+
+    # 1. Policy-free heartbeat and delayed Dec 9 v2 leave legacy rank-2 Dec 10 untouched.
+    s1 = _build_legacy("s1")
+    hb = _flat_binding_heartbeat(
+        dec10, created="2026-12-10T06:30:00Z", event_id="hb-dec10-0630", binding="rtb-paper-001", fill_count=1
+    )
+    raw_s1 = s1.project_event(hb)
+    raw_s1_1210 = next(r for r in raw_s1[prs.ROWS_KEY] if r["as_of"] == dec10.isoformat())
+    assert "_policy_direct" not in raw_s1_1210
+    assert prs._row_policy_observed_at(raw_s1_1210) is None
+    s1.project_event(
+        _v2_idle_snapshot(dec9, created="2026-12-09T06:45:00Z", event_id="rss-dec9-v2", fill_count=1)
+    )
+    by_day_s1 = {r["as_of"]: r for r in s1.get("rt-3252fa75")["pool_risk_snapshots"]}
+    assert by_day_s1[dec9.isoformat()]["drawdown_limit"] is None
+    assert by_day_s1[dec10.isoformat()]["equity"] == 101000.0
+    assert by_day_s1[dec10.isoformat()]["drawdown_limit"] == 0.05
+
+    # 2. Explicit same-day RiskPolicyError refuses to treat missing _policy_direct as direct read.
+    s2 = _build_legacy("s2")
+    err = _v3_idle_snapshot(dec10, created="2026-12-10T06:45:00Z", event_id="rss-dec10-err", fill_count=1)
+    err["metadata"]["risk_policy_facts"] = {"unavailable_reason": "RiskPolicyError"}
+    s2.project_event(err)
+    row_s2 = {r["as_of"]: r for r in s2.get("rt-3252fa75")["pool_risk_snapshots"]}[dec10.isoformat()]
+    assert row_s2["equity"] == 101000.0
+    assert row_s2["equity_basis"] == "owner_valuation"
+    assert row_s2["drawdown_limit"] is None
+    assert row_s2["policy_ref"] == {"unavailable_reason": "RiskPolicyError"}
+    assert "policy_unavailable" not in row_s2
+
+    # 3. Genuine same-day direct read updates policy on legacy rank-2 row cleanly.
+    s3 = _build_legacy("s3")
+    direct_v2 = _v2_idle_snapshot(dec10, created="2026-12-10T06:15:00Z", event_id="rss-dec10-v2", fill_count=1)
+    raw_s3 = s3.project_event(direct_v2)
+    raw_s3_1210 = next(r for r in raw_s3[prs.ROWS_KEY] if r["as_of"] == dec10.isoformat())
+    assert raw_s3_1210["_policy_direct"] is True
+    assert raw_s3_1210["_policy_observed_at"] == "2026-12-10T06:15:00Z"
+    row_s3 = {r["as_of"]: r for r in s3.get("rt-3252fa75")["pool_risk_snapshots"]}[dec10.isoformat()]
+    assert row_s3["equity"] == 101000.0
+    assert row_s3["drawdown_limit"] is None
+    assert row_s3["policy_ref"]["risk_policy_version"] == "2.0"
+
+    # 4. Direct upsert: legacy rank-1 unknown row is never promoted onto rank-2 owner valuation without policy.
+    legacy_r1 = {
+        "as_of": dec10.isoformat(),
+        "pool_id": POOL,
+        "persona_capital_binding_id": "pcb-paper-001",
+        "policy_ref": {"risk_policy_id": "pol-1", "risk_policy_version": "3.0", "risk_policy_digest": "3" * 64},
+        "equity": 100000.0,
+        "initial_cash": 100000.0,
+        "gross_notional": 0.0,
+        "net_notional": 0.0,
+        "cash": 100000.0,
+        "top_name_notional": 0.0,
+        "gross_limit": 0.15,
+        "drawdown_limit": 0.05,
+        "drawdown_warn_limit": 0.025,
+        "equity_basis": "flat_cash_ledger",
+        "calendar_basis": "weekday_default_no_evidence",
+        "nulls_base": {},
+        "_rank": 1,
+    }
+    absent_r2 = {
+        **legacy_r1,
+        "equity": 101000.0,
+        "equity_basis": "owner_valuation",
+        "policy_ref": {"unavailable_reason": "risk_policy_facts_missing"},
+        "gross_limit": None,
+        "drawdown_limit": None,
+        "drawdown_warn_limit": None,
+        "nulls_base": {"gross_limit": "policy_gross_limit_missing", "drawdown_limit": "policy_drawdown_risk_off_missing"},
+    }
+    absent_r2.pop("_rank", None)
+    merged_rows, outcome = prs.upsert(
+        [copy.deepcopy(legacy_r1)],
+        absent_r2,
+        rank=2,
+        observed_at="2026-12-10T06:45:00Z",
+        policy_observed_at=None,
+        policy_direct=False,
+        policy_absent=True,
+        existing_policy_resolved_day=days[-1].isoformat(),
+    )
+    assert outcome == "replaced"
+    assert merged_rows[0]["equity"] == 101000.0
+    assert merged_rows[0]["drawdown_limit"] is None
+    assert merged_rows[0]["policy_ref"] == {"unavailable_reason": "risk_policy_facts_missing"}
+    assert merged_rows[0].get("_policy_absent") is True

@@ -347,6 +347,11 @@ def attach_risk_budget_factor(rows: list[dict[str, Any]], *, budget_full: Option
 
 
 _UNSET = object()
+_PROV_DIRECT = "direct"
+_PROV_LEGACY_UNKNOWN = "legacy_unknown"
+_PROV_CARRIED = "carried"
+_PROV_FAILED = "failed"
+_PROV_ABSENT = "absent"
 _POLICY_ROW_FIELDS = ("policy_ref", "gross_limit", "drawdown_limit", "drawdown_warn_limit")
 _POLICY_NULL_KEYS = ("gross_limit", "drawdown_limit")
 _INTERNAL_TRANSIENT_KEYS = (
@@ -375,6 +380,44 @@ def _ts_is_older(incoming: Any, existing: Any) -> bool:
     if in_dt is not None and ex_dt is not None:
         return in_dt < ex_dt
     return str(incoming) < str(existing)
+
+
+def _ts_replaces(candidate_at: Any, existing_at: Any) -> bool:
+    """True when ``candidate_at`` should replace ``existing_at`` (never lets None overwrite a timestamp)."""
+    if existing_at is None:
+        return True
+    if candidate_at is None:
+        return False
+    return not _ts_is_older(candidate_at, existing_at)
+
+
+def _prov_direct_flag(prov: str) -> Optional[bool]:
+    if prov == _PROV_DIRECT:
+        return True
+    if prov == _PROV_LEGACY_UNKNOWN:
+        return None
+    return False
+
+
+def _write_policy_meta(
+    target: dict[str, Any],
+    *,
+    policy_observed_at: Any,
+    policy_direct: Optional[bool],
+    policy_absent: bool,
+) -> None:
+    target.pop("_policy_observed_at", None)
+    target.pop("_policy_direct", None)
+    target.pop("_policy_absent", None)
+    if _policy_resolved(target):
+        if policy_observed_at is not None:
+            target["_policy_observed_at"] = policy_observed_at
+        elif policy_direct is None and target.get("_observed_at") is not None:
+            target["_policy_observed_at"] = None
+        if policy_direct is not None:
+            target["_policy_direct"] = bool(policy_direct)
+    elif policy_absent:
+        target["_policy_absent"] = True
 
 
 def _newer_unavailable(existing: Any, incoming: Any) -> Optional[dict[str, Any]]:
@@ -497,7 +540,7 @@ def upsert(
     new_resolved = _policy_resolved(base_stored)
     if policy_absent and not new_resolved:
         eff_policy_at: Any = None
-        eff_policy_direct = False
+        eff_policy_direct: Optional[bool] = False
         eff_policy_absent = True
     elif new_resolved:
         eff_policy_absent = False
@@ -505,17 +548,24 @@ def upsert(
             eff_policy_at = None if policy_observed_at is _UNSET else policy_observed_at
             eff_policy_direct = False
         else:
+            if policy_direct is not None:
+                eff_policy_direct = bool(policy_direct)
+            elif "_policy_direct" in base_stored:
+                eff_policy_direct = bool(base_stored["_policy_direct"])
+            else:
+                eff_policy_direct = None
             if policy_observed_at is not _UNSET:
                 eff_policy_at = policy_observed_at
-            elif observed_at is not None and not isinstance(base_stored.get("policy_unavailable"), Mapping):
+            elif "_policy_observed_at" in base_stored:
+                eff_policy_at = base_stored.get("_policy_observed_at")
+            elif (
+                eff_policy_direct is True
+                and observed_at is not None
+                and not isinstance(base_stored.get("policy_unavailable"), Mapping)
+            ):
                 eff_policy_at = observed_at
             else:
-                eff_policy_at = base_stored.get("_policy_observed_at")
-            eff_policy_direct = (
-                bool(policy_direct)
-                if policy_direct is not None
-                else bool(base_stored.get("_policy_direct", True))
-            )
+                eff_policy_at = None
             eff_p_day = _taipei_date(eff_policy_at)
             if (
                 eff_p_day is not None
@@ -528,15 +578,12 @@ def upsert(
         eff_policy_direct = False
         eff_policy_absent = False
 
-    base_stored.pop("_policy_observed_at", None)
-    base_stored.pop("_policy_direct", None)
-    base_stored.pop("_policy_absent", None)
-    if new_resolved:
-        if eff_policy_at is not None:
-            base_stored["_policy_observed_at"] = eff_policy_at
-        base_stored["_policy_direct"] = eff_policy_direct
-    elif eff_policy_absent:
-        base_stored["_policy_absent"] = True
+    _write_policy_meta(
+        base_stored,
+        policy_observed_at=eff_policy_at,
+        policy_direct=eff_policy_direct,
+        policy_absent=eff_policy_absent,
+    )
 
     new_digest = _digest(base_stored)
     for index, row in enumerate(rows):
@@ -587,15 +634,12 @@ def upsert(
                     updated["_runtime_binding_id"] = base_stored["_runtime_binding_id"]
                 if base_stored.get("valuation_as_of") is not None:
                     updated["valuation_as_of"] = base_stored["valuation_as_of"]
-                updated.pop("_policy_observed_at", None)
-                updated.pop("_policy_direct", None)
-                updated.pop("_policy_absent", None)
-                if _policy_resolved(updated):
-                    if eff_policy_at is not None:
-                        updated["_policy_observed_at"] = eff_policy_at
-                    updated["_policy_direct"] = eff_policy_direct
-                elif eff_policy_absent:
-                    updated["_policy_absent"] = True
+                _write_policy_meta(
+                    updated,
+                    policy_observed_at=eff_policy_at,
+                    policy_direct=eff_policy_direct,
+                    policy_absent=eff_policy_absent,
+                )
                 newer = base_stored.get("policy_unavailable")
                 kept = updated.get("policy_unavailable")
                 if isinstance(newer, Mapping) and _policy_resolved(updated) and (
@@ -629,58 +673,36 @@ def upsert(
         else:
             win_observed_at = meas_src.get("_observed_at")
 
-        old_resolved = _policy_resolved(row)
-        old_absent = (not old_resolved) and bool(row.get("_policy_absent"))
-        new_absent = (not new_resolved) and eff_policy_absent
-        old_unavail_row = _policy_unavailable(row) and not old_absent
-        new_unavail_row = _policy_unavailable(base_stored) and not new_absent
-        old_p_direct = _row_policy_is_direct(row, resolved_day=existing_policy_resolved_day)
-        new_p_direct = new_resolved and eff_policy_direct
+        old_prov = _row_policy_provenance(row, resolved_day=existing_policy_resolved_day)
+        new_prov = _row_policy_provenance(base_stored, resolved_day=existing_policy_resolved_day)
+        old_p_at = _row_policy_observed_at(row)
+        new_p_at = eff_policy_at
 
         policy_src: Mapping[str, Any]
         win_policy_at: Any = None
-        win_policy_direct = False
+        win_policy_direct: Optional[bool] = False
         win_policy_absent = False
         merged_unavail: Optional[dict[str, Any]] = None
 
         if cross_binding:
             policy_src = meas_src
-            win_policy_direct = old_p_direct if meas_src is row else new_p_direct
-            win_policy_at = _row_policy_observed_at(row) if meas_src is row else eff_policy_at
-            win_policy_absent = old_absent if meas_src is row else new_absent
+            win_prov = old_prov if meas_src is row else new_prov
+            win_policy_direct = _prov_direct_flag(win_prov)
+            win_policy_at = old_p_at if meas_src is row else new_p_at
+            win_policy_absent = win_prov == _PROV_ABSENT
             kept_unavail = meas_src.get("policy_unavailable")
             merged_unavail = dict(kept_unavail) if isinstance(kept_unavail, Mapping) else None
-        elif old_resolved and new_resolved:
-            old_p_at = _row_policy_observed_at(row)
-            new_p_at = eff_policy_at
-            old_p_day = _taipei_date(old_p_at)
-            new_p_day = _taipei_date(new_p_at)
-            old_is_future = old_p_day is not None and old_p_day.isoformat() > row["as_of"]
-            new_is_future = new_p_day is not None and new_p_day.isoformat() > row["as_of"]
-            if new_p_direct != old_p_direct:
-                incoming_policy_wins = new_p_direct
-            elif new_is_future != old_is_future:
-                incoming_policy_wins = not new_is_future
-            elif _ts_is_older(new_p_at, old_p_at):
-                incoming_policy_wins = False
-            elif _ts_is_older(old_p_at, new_p_at):
-                incoming_policy_wins = True
-            elif rank != old_rank:
-                incoming_policy_wins = rank > old_rank
-            else:
-                incoming_policy_wins = not incoming_meas_older
+        elif old_prov == _PROV_DIRECT and new_prov == _PROV_DIRECT:
+            incoming_policy_wins = _ts_is_older(old_p_at, new_p_at) or (
+                old_p_at is None and new_p_at is not None
+            )
             if incoming_policy_wins:
                 policy_src = base_stored
-                win_policy_at = new_p_at if new_p_at is not None else (
-                    old_p_at if (rank == old_rank and new_p_direct == old_p_direct) else None
-                )
-                win_policy_direct = new_p_direct
+                win_policy_at = new_p_at
             else:
                 policy_src = row
-                win_policy_at = old_p_at if old_p_at is not None else (
-                    new_p_at if (rank == old_rank and new_p_direct == old_p_direct) else None
-                )
-                win_policy_direct = old_p_direct
+                win_policy_at = old_p_at
+            win_policy_direct = True
             merged_unavail = _newer_unavailable(
                 row.get("policy_unavailable"), base_stored.get("policy_unavailable")
             )
@@ -690,11 +712,11 @@ def upsert(
                 and not _ts_is_older(win_policy_at, merged_unavail.get("observed_at"))
             ):
                 merged_unavail = None
-        elif old_resolved and new_unavail_row:
-            if old_p_direct:
-                policy_src = row
-                win_policy_at = _row_policy_observed_at(row)
-                win_policy_direct = True
+        elif old_prov == _PROV_DIRECT:
+            policy_src = row
+            win_policy_at = old_p_at
+            win_policy_direct = True
+            if new_prov == _PROV_FAILED:
                 new_fail_at = base_stored.get("_observed_at") or base_stored.get("valuation_as_of")
                 if win_policy_at is None or _ts_is_older(win_policy_at, new_fail_at):
                     merged_unavail = _newer_unavailable(
@@ -706,31 +728,22 @@ def upsert(
                     kept = row.get("policy_unavailable")
                     merged_unavail = dict(kept) if isinstance(kept, Mapping) else None
             else:
-                policy_src = base_stored
-                win_policy_at = None
-                win_policy_direct = False
-                win_policy_absent = False
-                merged_unavail = None
-        elif old_resolved and new_absent:
-            if win_rank >= 2 and not old_p_direct:
-                policy_src = base_stored
-                win_policy_at = None
-                win_policy_direct = False
-                win_policy_absent = True
-                merged_unavail = None
-            else:
-                policy_src = row
-                win_policy_at = _row_policy_observed_at(row)
-                win_policy_direct = old_p_direct
-                kept_unavail = row.get("policy_unavailable")
-                merged_unavail = dict(kept_unavail) if isinstance(kept_unavail, Mapping) else None
-        elif old_unavail_row and new_resolved:
-            if new_p_direct:
-                policy_src = base_stored
-                win_policy_at = eff_policy_at
-                win_policy_direct = True
+                merged_unavail = _newer_unavailable(
+                    row.get("policy_unavailable"), base_stored.get("policy_unavailable")
+                )
+                if (
+                    merged_unavail is not None
+                    and win_policy_at is not None
+                    and not _ts_is_older(win_policy_at, merged_unavail.get("observed_at"))
+                ):
+                    merged_unavail = None
+        elif new_prov == _PROV_DIRECT:
+            policy_src = base_stored
+            win_policy_at = new_p_at
+            win_policy_direct = True
+            if old_prov == _PROV_FAILED:
                 old_fail_at = row.get("_observed_at") or row.get("valuation_as_of")
-                if eff_policy_at is None or _ts_is_older(eff_policy_at, old_fail_at):
+                if new_p_at is None or _ts_is_older(new_p_at, old_fail_at):
                     merged_unavail = _newer_unavailable(
                         {"reason": row["policy_ref"]["unavailable_reason"],
                          "observed_at": old_fail_at},
@@ -740,13 +753,41 @@ def upsert(
                     inc_unavail = base_stored.get("policy_unavailable")
                     merged_unavail = dict(inc_unavail) if isinstance(inc_unavail, Mapping) else None
             else:
-                policy_src = row
+                merged_unavail = _newer_unavailable(
+                    row.get("policy_unavailable"), base_stored.get("policy_unavailable")
+                )
+                if (
+                    merged_unavail is not None
+                    and win_policy_at is not None
+                    and not _ts_is_older(win_policy_at, merged_unavail.get("observed_at"))
+                ):
+                    merged_unavail = None
+        elif old_prov == _PROV_FAILED and new_prov == _PROV_FAILED:
+            old_fail_at = row.get("_observed_at") or row.get("valuation_as_of")
+            new_fail_at = base_stored.get("_observed_at") or base_stored.get("valuation_as_of")
+            policy_src = base_stored if _ts_is_older(old_fail_at, new_fail_at) else row
+            win_policy_absent = False
+        elif old_prov == _PROV_FAILED:
+            policy_src = row
+            win_policy_absent = False
+        elif new_prov == _PROV_FAILED:
+            policy_src = base_stored
+            win_policy_absent = False
+        elif old_prov == _PROV_LEGACY_UNKNOWN:
+            if new_prov == _PROV_ABSENT and old_rank < 2 and win_rank >= 2:
+                policy_src = base_stored
                 win_policy_at = None
                 win_policy_direct = False
-                win_policy_absent = False
+                win_policy_absent = True
                 merged_unavail = None
-        elif old_absent and new_resolved:
-            if win_rank >= 2 and not new_p_direct:
+            else:
+                policy_src = row
+                win_policy_at = old_p_at
+                win_policy_direct = None
+                kept = row.get("policy_unavailable")
+                merged_unavail = dict(kept) if isinstance(kept, Mapping) else None
+        elif new_prov == _PROV_LEGACY_UNKNOWN:
+            if old_prov == _PROV_ABSENT and rank < 2 and win_rank >= 2:
                 policy_src = row
                 win_policy_at = None
                 win_policy_direct = False
@@ -754,19 +795,66 @@ def upsert(
                 merged_unavail = None
             else:
                 policy_src = base_stored
-                win_policy_at = eff_policy_at
-                win_policy_direct = eff_policy_direct
-                inc_unavail = base_stored.get("policy_unavailable")
-                merged_unavail = dict(inc_unavail) if isinstance(inc_unavail, Mapping) else None
-        elif old_unavail_row and new_absent:
-            policy_src = row
-            win_policy_absent = False
-        elif old_absent and new_unavail_row:
-            policy_src = base_stored
-            win_policy_absent = False
+                win_policy_at = new_p_at
+                win_policy_direct = None
+                kept = base_stored.get("policy_unavailable")
+                merged_unavail = dict(kept) if isinstance(kept, Mapping) else None
+        elif old_prov == _PROV_CARRIED and new_prov == _PROV_CARRIED:
+            old_p_day = _taipei_date(old_p_at)
+            new_p_day = _taipei_date(new_p_at)
+            old_is_future = old_p_day is not None and old_p_day.isoformat() > row["as_of"]
+            new_is_future = new_p_day is not None and new_p_day.isoformat() > row["as_of"]
+            if new_is_future != old_is_future:
+                incoming_policy_wins = not new_is_future
+            elif new_backfilled != old_backfilled:
+                incoming_policy_wins = not new_backfilled
+            elif _ts_is_older(old_p_at, new_p_at):
+                incoming_policy_wins = True
+            elif old_p_at is None and new_p_at is not None:
+                incoming_policy_wins = True
+            else:
+                incoming_policy_wins = False
+            policy_src = base_stored if incoming_policy_wins else row
+            win_policy_at = new_p_at if incoming_policy_wins else old_p_at
+            win_policy_direct = False
+            merged_unavail = _newer_unavailable(
+                row.get("policy_unavailable"), base_stored.get("policy_unavailable")
+            )
+            if (
+                merged_unavail is not None
+                and win_policy_at is not None
+                and not _ts_is_older(win_policy_at, merged_unavail.get("observed_at"))
+            ):
+                merged_unavail = None
+        elif old_prov == _PROV_CARRIED and new_prov == _PROV_ABSENT:
+            if win_rank >= 2:
+                policy_src = base_stored
+                win_policy_at = None
+                win_policy_direct = False
+                win_policy_absent = True
+                merged_unavail = None
+            else:
+                policy_src = row
+                win_policy_at = old_p_at
+                win_policy_direct = False
+                kept = row.get("policy_unavailable")
+                merged_unavail = dict(kept) if isinstance(kept, Mapping) else None
+        elif old_prov == _PROV_ABSENT and new_prov == _PROV_CARRIED:
+            if win_rank >= 2:
+                policy_src = row
+                win_policy_at = None
+                win_policy_direct = False
+                win_policy_absent = True
+                merged_unavail = None
+            else:
+                policy_src = base_stored
+                win_policy_at = new_p_at
+                win_policy_direct = False
+                kept = base_stored.get("policy_unavailable")
+                merged_unavail = dict(kept) if isinstance(kept, Mapping) else None
         else:
             policy_src = meas_src
-            win_policy_absent = old_absent and new_absent
+            win_policy_absent = True
 
         merged = _merge_policy(meas_src, policy_src, merged_unavail)
         merged["_rank"] = win_rank
@@ -781,12 +869,12 @@ def upsert(
             merged["_runtime_binding_id"] = win_rb
         if old_backfilled and new_backfilled:
             merged["_backfilled"] = True
-        if _policy_resolved(merged):
-            if win_policy_at is not None:
-                merged["_policy_observed_at"] = win_policy_at
-            merged["_policy_direct"] = bool(win_policy_direct)
-        elif win_policy_absent:
-            merged["_policy_absent"] = True
+        _write_policy_meta(
+            merged,
+            policy_observed_at=win_policy_at,
+            policy_direct=win_policy_direct,
+            policy_absent=win_policy_absent,
+        )
 
         merged_digest = _digest(merged)
         if merged_digest == old_digest:
@@ -929,25 +1017,33 @@ def _row_policy_read_day(row: Mapping[str, Any]) -> Optional[str]:
     return p_day.isoformat() if p_day is not None else None
 
 
+def _row_policy_provenance(row: Mapping[str, Any], *, resolved_day: Optional[str] = None) -> str:
+    if _policy_resolved(row):
+        if row.get("_backfilled"):
+            return _PROV_CARRIED
+        as_of = row.get("as_of")
+        read_day = _row_policy_read_day(row)
+        if isinstance(as_of, str) and as_of and read_day is not None and read_day != as_of:
+            return _PROV_CARRIED
+        if "_policy_direct" in row:
+            return _PROV_DIRECT if bool(row["_policy_direct"]) else _PROV_CARRIED
+        if isinstance(resolved_day, str) and bool(resolved_day) and as_of == resolved_day:
+            return _PROV_DIRECT
+        return _PROV_LEGACY_UNKNOWN
+    if _policy_unavailable(row) and not row.get("_policy_absent"):
+        return _PROV_FAILED
+    return _PROV_ABSENT
+
+
 def _row_policy_is_direct(row: Mapping[str, Any], *, resolved_day: Optional[str] = None) -> bool:
-    if not _policy_resolved(row):
-        return False
-    as_of = row.get("as_of")
-    read_day = _row_policy_read_day(row)
-    if isinstance(as_of, str) and as_of and read_day is not None and read_day != as_of:
-        return False
-    if "_policy_direct" in row:
-        return bool(row["_policy_direct"])
-    if row.get("_backfilled"):
-        return False
-    if int(row.get("_rank", 1) or 0) >= 2:
-        return True
-    return isinstance(resolved_day, str) and bool(resolved_day) and row.get("as_of") == resolved_day
+    return _row_policy_provenance(row, resolved_day=resolved_day) == _PROV_DIRECT
 
 
 def _row_policy_observed_at(row: Mapping[str, Any]) -> Any:
     if "_policy_observed_at" in row:
         return row.get("_policy_observed_at")
+    if "_policy_direct" in row:
+        return None
     if isinstance(row.get("policy_unavailable"), Mapping):
         return None
     return row.get("_observed_at")
@@ -1036,17 +1132,17 @@ def _collect_direct_policy_days(
     if rows is not None and pool_id:
         pool_str = str(pool_id)
         for row in rows:
-            if row.get("pool_id") != pool_str or row.get("_backfilled") or not _policy_resolved(row):
+            if row.get("pool_id") != pool_str:
                 continue
             if not _row_matches_current_binding(row, current):
                 continue
-            if not _row_policy_is_direct(row, resolved_day=eff_resolved_day):
+            if _row_policy_provenance(row, resolved_day=eff_resolved_day) != _PROV_DIRECT:
                 continue
             as_of = row.get("as_of")
             read_day = _row_policy_read_day(row)
             if isinstance(as_of, str) and as_of and (read_day is None or read_day == as_of):
                 p_at = _row_policy_observed_at(row)
-                if as_of not in out or not _ts_is_older(p_at, out[as_of][1]):
+                if as_of not in out or _ts_replaces(p_at, out[as_of][1]):
                     out[as_of] = (_policy_dict_from_row(row), p_at)
     stored = current.get(POLICY_KEY)
     rday = current.get(POLICY_RESOLVED_DAY_KEY)
@@ -1054,7 +1150,7 @@ def _collect_direct_policy_days(
     if isinstance(stored, Mapping) and stored.get("risk_policy_digest") and isinstance(rday, str) and rday:
         clean = {k: v for k, v in stored.items() if k != "_unavailable"}
         clean["_basis"] = stored.get("_basis") or "last_valuation_event"
-        if rday not in out or not _ts_is_older(rat, out[rday][1]):
+        if rday not in out or _ts_replaces(rat, out[rday][1]):
             out[rday] = (clean, rat)
     history = current.get(POLICY_HISTORY_KEY)
     if isinstance(history, Mapping):
@@ -1068,7 +1164,7 @@ def _collect_direct_policy_days(
             if not isinstance(pol, Mapping) or not pol.get("risk_policy_digest"):
                 continue
             at = entry.get("at")
-            if d_iso not in out or not _ts_is_older(at, out[d_iso][1]):
+            if d_iso not in out or _ts_replaces(at, out[d_iso][1]):
                 clean = dict(pol)
                 clean["_basis"] = entry.get("b") or "last_valuation_event"
                 out[d_iso] = (clean, at)
@@ -1184,16 +1280,18 @@ def _idle_policy_facts(
     pool_id: Any = None,
     allow_future_backfill: bool = False,
     legacy_resolved_day: Optional[str] = None,
-) -> tuple[Optional[dict[str, Any]], Optional[Any], Optional[Any], bool, bool]:
+) -> tuple[Optional[dict[str, Any]], Optional[Any], Optional[Any], Optional[bool], bool]:
     """Policy facts and provenance for an idle row on ``day``.
 
     Returns ``(policy_facts, unavail_observed_at, policy_observed_at, policy_direct, policy_absent)``.
 
     Uses actual same-day resolution (from ``event_policy``, rows, ``POLICY_KEY``, or
     ``POLICY_HISTORY_KEY``) ahead of carryover. An explicit same-day failure without an actual
-    same-day resolution fails closed. A heartbeat or backfill never applies a future upgrade
-    across an earlier known policy boundary.
+    same-day resolution fails closed. A legacy row with unknown provenance is preserved on
+    indirect/absent events without being promoted to a direct read. A heartbeat or backfill
+    never applies a future upgrade across an earlier known policy boundary.
     """
+    eff_resolved_day = legacy_resolved_day if legacy_resolved_day is not None else _current_resolved_day(current)
     stored = current.get(POLICY_KEY)
     day_iso = day.isoformat()
     day_u = _day_failure_from_history(current, rows, pool_id, day_iso)
@@ -1256,6 +1354,17 @@ def _idle_policy_facts(
             False,
         )
 
+    if not allow_future_backfill and POLICY_KEY in current and rows is not None and pool_id:
+        pool_str = str(pool_id)
+        for row in rows:
+            if (
+                row.get("pool_id") == pool_str
+                and row.get("as_of") == day_iso
+                and _row_matches_current_binding(row, current)
+                and _row_policy_provenance(row, resolved_day=eff_resolved_day) == _PROV_LEGACY_UNKNOWN
+            ):
+                return _policy_dict_from_row(row), None, _row_policy_observed_at(row), None, False
+
     prior_days = [d for d in direct_days if d < day_iso]
     legacy_prior_row: Optional[Mapping[str, Any]] = None
     if POLICY_KEY in current and rows is not None and pool_id:
@@ -1264,16 +1373,11 @@ def _idle_policy_facts(
             as_of = row.get("as_of")
             if (
                 row.get("pool_id") != pool_str
-                or row.get("_backfilled")
-                or "_policy_direct" in row
-                or not _policy_resolved(row)
                 or not isinstance(as_of, str)
                 or as_of >= day_iso
                 or not _row_matches_current_binding(row, current)
+                or _row_policy_provenance(row, resolved_day=eff_resolved_day) != _PROV_LEGACY_UNKNOWN
             ):
-                continue
-            read_day = _row_policy_read_day(row)
-            if read_day is not None and (read_day >= day_iso or read_day > as_of):
                 continue
             if legacy_prior_row is None or as_of > legacy_prior_row["as_of"]:
                 legacy_prior_row = row
@@ -1307,7 +1411,7 @@ def _apply_policy_to_row(
     policy_facts: Optional[Mapping[str, Any]],
     *,
     policy_observed_at: Any,
-    policy_direct: bool,
+    policy_direct: Optional[bool],
     policy_absent: bool,
     strip_unavailable: bool = False,
 ) -> dict[str, Any]:
@@ -1325,14 +1429,14 @@ def _apply_policy_to_row(
     nulls = {k: v for k, v in (row.get("nulls_base") or {}).items() if k not in _POLICY_NULL_KEYS}
     nulls.update(policy_nulls)
     updated["nulls_base"] = nulls
-    if _policy_resolved(updated):
-        if policy_observed_at is not None:
-            updated["_policy_observed_at"] = policy_observed_at
-        updated["_policy_direct"] = bool(policy_direct)
-        if not strip_unavailable and unavail is not None:
-            updated["policy_unavailable"] = unavail
-    elif policy_absent:
-        updated["_policy_absent"] = True
+    _write_policy_meta(
+        updated,
+        policy_observed_at=policy_observed_at,
+        policy_direct=policy_direct,
+        policy_absent=policy_absent,
+    )
+    if _policy_resolved(updated) and not strip_unavailable and unavail is not None:
+        updated["policy_unavailable"] = unavail
     return updated
 
 
@@ -1357,16 +1461,20 @@ def _reconcile_policy_rows(
         row_rank = int(row.get("_rank", 0) or 0)
         row_as_of = row["as_of"]
         is_same_day = policy_day_iso is not None and row_as_of == policy_day_iso
+        row_prov = _row_policy_provenance(row, resolved_day=eff_resolved_day)
         if row_rank >= 2:
             if not is_same_day:
                 continue
             same_day = direct_days.get(row_as_of)
             day_u = _day_failure_from_history(current, rows, pool_id, row_as_of)
-            row_is_direct = _row_policy_is_direct(row, resolved_day=eff_resolved_day)
             row_p_at = _row_policy_observed_at(row)
             if same_day is not None:
                 same_pol, same_at = same_day
-                if row_is_direct and not _ts_is_older(row_p_at, same_at):
+                if (
+                    row_prov == _PROV_DIRECT
+                    and not _ts_is_older(row_p_at, same_at)
+                    and not (row_p_at is None and same_at is not None)
+                ):
                     target_unavail = (
                         dict(day_u)
                         if (day_u is not None and (row_p_at is None or _ts_is_older(row_p_at, day_u.get("observed_at"))))
@@ -1392,7 +1500,7 @@ def _reconcile_policy_rows(
                     policy_direct=True,
                     policy_absent=False,
                 )
-            elif day_u is not None and not row_is_direct:
+            elif day_u is not None and row_prov != _PROV_DIRECT:
                 updated = _apply_policy_to_row(
                     row,
                     {"unavailable_reason": day_u.get("reason") or "risk_policy_facts_missing"},
@@ -1404,15 +1512,13 @@ def _reconcile_policy_rows(
                 continue
         elif row_rank == 1:
             is_backfilled = bool(row.get("_backfilled"))
-            is_direct = _row_policy_is_direct(row, resolved_day=eff_resolved_day)
-            is_legacy_resolved = _policy_resolved(row) and "_policy_direct" not in row and not is_backfilled
             if not is_same_day:
-                if not has_resolved or is_direct or is_legacy_resolved:
+                if not has_resolved or row_prov in (_PROV_DIRECT, _PROV_LEGACY_UNKNOWN):
                     continue
                 if not is_backfilled:
                     if policy_day_iso is not None and row_as_of < policy_day_iso:
                         continue
-                    if _policy_unavailable(row) and not row.get("_policy_absent"):
+                    if row_prov == _PROV_FAILED:
                         continue
             row_day = date.fromisoformat(row_as_of)
             t_pol, _, t_at, t_direct, t_absent = _idle_policy_facts(
@@ -1423,8 +1529,22 @@ def _reconcile_policy_rows(
                 allow_future_backfill=is_backfilled,
                 legacy_resolved_day=eff_resolved_day,
             )
-            if is_same_day and is_direct:
-                if not t_direct or _ts_is_older(t_at, _row_policy_observed_at(row)):
+            if is_same_day and row_prov == _PROV_DIRECT:
+                row_p_at = _row_policy_observed_at(row)
+                if (
+                    t_direct is not True
+                    or _ts_is_older(t_at, row_p_at)
+                    or (t_at is None and row_p_at is not None)
+                ):
+                    continue
+            if is_same_day and row_prov == _PROV_LEGACY_UNKNOWN:
+                t_failed = (
+                    isinstance(t_pol, Mapping)
+                    and bool(t_pol.get("unavailable_reason"))
+                    and not t_pol.get("risk_policy_digest")
+                    and not t_absent
+                )
+                if t_direct is not True and not t_failed:
                     continue
             updated = _apply_policy_to_row(
                 row,
@@ -1451,7 +1571,8 @@ def _reconcile_policy_rows(
                 updated["previous_digest"] = row["previous_digest"]
             rows[index] = updated
             reconciled.append((row_as_of, "replaced"))
-        elif any(updated.get(k) != row.get(k) for k in ("_policy_observed_at", "_policy_direct", "_policy_absent")):
+        elif any((k in updated) != (k in row) or updated.get(k) != row.get(k)
+                 for k in ("_policy_observed_at", "_policy_direct", "_policy_absent")):
             for keep_key in ("digest", "previous_digest", "revision"):
                 if keep_key in row:
                     updated[keep_key] = row[keep_key]
