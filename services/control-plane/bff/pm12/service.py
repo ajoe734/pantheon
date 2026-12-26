@@ -1965,6 +1965,102 @@ def _management_portfolio_book_pool_sources(
     }
 
 
+def _management_trading_tenant_scope(
+    raw_personas: List[Dict[str, Any]],
+    all_runtimes: List[Dict[str, Any]],
+    caller_tenant: Optional[str],
+) -> Dict[str, Any]:
+    """Tenant arguments for ``admit_trading_scope``, shared by every portfolio-book view."""
+    any_binding_has_tenant = any(
+        isinstance(r, dict)
+        and (
+            r.get("tenant_id") not in (None, "")
+            or (isinstance(r.get("metadata"), dict) and r["metadata"].get("tenant_id") not in (None, ""))
+        )
+        for r in all_runtimes
+    )
+    any_persona_matches_tenant = bool(caller_tenant) and any(
+        str(p.get("tenant_id") or "").strip() == str(caller_tenant)
+        for p in raw_personas
+    )
+    effective_tenant = (
+        str(caller_tenant)
+        if (caller_tenant and (any_persona_matches_tenant or any_binding_has_tenant))
+        else None
+    )
+    return {
+        "tenant_id": effective_tenant,
+        "require_binding_tenant": bool(effective_tenant and any_binding_has_tenant),
+    }
+
+
+def _management_trading_directory(read_store: Any) -> Tuple[List[Dict[str, Any]], Optional[str]]:
+    """Persona directory and caller tenant (reusing request-scoped snapshots)."""
+    from ..core.owner_reads import (
+        authorization as _owner_authorization,
+        selected_tenant as _owner_selected_tenant,
+        shared_persona_directory_list as _shared_persona_directory_list,
+        verified_caller_tenant as _verified_caller_tenant,
+    )
+
+    raw_personas: List[Dict[str, Any]] = []
+    if hasattr(read_store, "list_personas"):
+        try:
+            fetched_personas = _shared_persona_directory_list(read_store, lambda: read_store.list_personas())
+            if isinstance(fetched_personas, list):
+                raw_personas = [p for p in fetched_personas if isinstance(p, dict)]
+        except Exception:
+            raw_personas = []
+
+    caller_tenant = _owner_selected_tenant.get()
+    if _owner_authorization.get():
+        try:
+            caller_tenant = _verified_caller_tenant()
+        except Exception:
+            pass
+    return raw_personas, caller_tenant
+
+
+def _management_trading_pool_ids(
+    trading_scope: Dict[str, Any],
+    all_plans: List[Dict[str, Any]],
+    all_bindings: List[Dict[str, Any]],
+    all_pools: List[Dict[str, Any]],
+) -> Set[str]:
+    admitted_persona_ids = trading_scope["admitted_persona_ids"]
+    admitted_plan_ids = {
+        str(b.get("plan_id") or b.get("deployment_plan_id") or "").strip()
+        for b in trading_scope["admitted_bindings"]
+        if str(b.get("plan_id") or b.get("deployment_plan_id") or "").strip()
+    }
+    trading_pool_ids: Set[str] = set(trading_scope["admitted_pool_ids"])
+    for plan in all_plans:
+        if not isinstance(plan, dict):
+            continue
+        plan_id = str(plan.get("plan_id") or plan.get("id") or "").strip()
+        if plan_id and plan_id in admitted_plan_ids:
+            pid_pool = str(plan.get("capital_pool_id") or plan.get("target_pool_id") or plan.get("pool_id") or "").strip()
+            if pid_pool:
+                trading_pool_ids.add(pid_pool)
+    for cb in all_bindings:
+        if not isinstance(cb, dict):
+            continue
+        if _management_runtime_is_terminal(cb):
+            continue
+        if str(cb.get("persona_id") or "").strip() in admitted_persona_ids:
+            cb_pool = str(cb.get("capital_pool_id") or cb.get("pool_id") or "").strip()
+            if cb_pool:
+                trading_pool_ids.add(cb_pool)
+    for pool in all_pools:
+        if not isinstance(pool, dict):
+            continue
+        if str(pool.get("persona_id") or "").strip() in admitted_persona_ids:
+            pool_id = str(pool.get("pool_id") or pool.get("id") or "").strip()
+            if pool_id:
+                trading_pool_ids.add(pool_id)
+    return trading_pool_ids
+
+
 def _management_trading_capital_snapshot(
     raw_personas: List[Dict[str, Any]],
     all_runtimes: List[Dict[str, Any]],
@@ -1984,28 +2080,10 @@ def _management_trading_capital_snapshot(
         runtime_id_of as _trading_runtime_id_of,
     )
 
-    any_binding_has_tenant = any(
-        isinstance(r, dict)
-        and (
-            r.get("tenant_id") not in (None, "")
-            or (isinstance(r.get("metadata"), dict) and r["metadata"].get("tenant_id") not in (None, ""))
-        )
-        for r in all_runtimes
-    )
-    any_persona_matches_tenant = bool(caller_tenant) and any(
-        str(p.get("tenant_id") or "").strip() == str(caller_tenant)
-        for p in raw_personas
-    )
-    effective_tenant = (
-        str(caller_tenant)
-        if (caller_tenant and (any_persona_matches_tenant or any_binding_has_tenant))
-        else None
-    )
     trading_scope = _admit_trading_scope(
         raw_personas,
         all_runtimes,
-        tenant_id=effective_tenant,
-        require_binding_tenant=bool(effective_tenant and any_binding_has_tenant),
+        **_management_trading_tenant_scope(raw_personas, all_runtimes, caller_tenant),
     )
     admitted_bindings = trading_scope["admitted_bindings"]
     personas_by_id = trading_scope["personas_by_id"]
@@ -2140,22 +2218,7 @@ def _pm12_portfolio_book_response(
     telemetry_summaries = sources.get("telemetry_summaries") or []
     relation_index = sources.get("relation_index")
 
-    # Resolve caller tenant and persona directory once (reusing request-scoped snapshots).
-    from ..core.owner_reads import (
-        authorization as _owner_authorization,
-        selected_tenant as _owner_selected_tenant,
-        shared_persona_directory_list as _shared_persona_directory_list,
-        verified_caller_tenant as _verified_caller_tenant,
-    )
-
-    raw_personas: List[Dict[str, Any]] = []
-    if hasattr(read_store, "list_personas"):
-        try:
-            fetched_personas = _shared_persona_directory_list(read_store, lambda: read_store.list_personas())
-            if isinstance(fetched_personas, list):
-                raw_personas = [p for p in fetched_personas if isinstance(p, dict)]
-        except Exception:
-            raw_personas = []
+    raw_personas, caller_tenant = _management_trading_directory(read_store)
 
     from ..management_read_models.trading_performance import (
         admit_trading_scope as _admit_trading_scope,
@@ -2165,13 +2228,6 @@ def _pm12_portfolio_book_response(
         normalize_trading_stage as _normalize_trading_stage,
         runtime_id_of as _trading_runtime_id_of,
     )
-
-    caller_tenant = _owner_selected_tenant.get()
-    if _owner_authorization.get():
-        try:
-            caller_tenant = _verified_caller_tenant()
-        except Exception:
-            pass
 
     has_persona_scope = bool(raw_personas) and any(
         isinstance(r, dict) and r.get("persona_id") for r in all_runtimes
@@ -2196,32 +2252,7 @@ def _pm12_portfolio_book_response(
             for b in admitted_bindings
             if str(b.get("plan_id") or b.get("deployment_plan_id") or "").strip()
         }
-        trading_pool_ids: Set[str] = set(trading_scope["admitted_pool_ids"])
-        for plan in all_plans:
-            if not isinstance(plan, dict):
-                continue
-            plan_id = str(plan.get("plan_id") or plan.get("id") or "").strip()
-            if plan_id and plan_id in admitted_plan_ids:
-                pid_pool = str(plan.get("capital_pool_id") or plan.get("target_pool_id") or plan.get("pool_id") or "").strip()
-                if pid_pool:
-                    trading_pool_ids.add(pid_pool)
-        for cb in all_bindings:
-            if not isinstance(cb, dict):
-                continue
-            if _management_runtime_is_terminal(cb):
-                continue
-            if str(cb.get("persona_id") or "").strip() in admitted_persona_ids:
-                cb_pool = str(cb.get("capital_pool_id") or cb.get("pool_id") or "").strip()
-                if cb_pool:
-                    trading_pool_ids.add(cb_pool)
-        for pool in all_pools:
-            if not isinstance(pool, dict):
-                continue
-            if str(pool.get("persona_id") or "").strip() in admitted_persona_ids:
-                pool_id = str(pool.get("pool_id") or pool.get("id") or "").strip()
-                if pool_id:
-                    trading_pool_ids.add(pool_id)
-
+        trading_pool_ids = _management_trading_pool_ids(trading_scope, all_plans, all_bindings, all_pools)
 
         explicit_pool_filter = qp.get("capitalPoolId") or qp.get("capital_pool_id") or qp.get("pool")
         target_pools = (
@@ -2616,7 +2647,53 @@ def _pm12_portfolio_book_exposure_response(
     qp = query_params or {}
     snapshot_at = utc_now_fn() if utc_now_fn else _default_utc_now()
     sources = _management_portfolio_book_pool_sources(read_store)
-    exposure_items = [_management_portfolio_book_exposure_item(entry) for entry in sources["entries"]]
+    entries = sources["entries"]
+    raw_personas, caller_tenant = _management_trading_directory(read_store)
+    has_persona_bindings = any(
+        isinstance(r, dict) and r.get("persona_id") for r in sources["runtime_bindings"]
+    )
+    directory_unavailable = (
+        has_persona_bindings and not raw_personas and hasattr(read_store, "list_personas")
+    )
+    trading_totals: Optional[Dict[str, Any]] = None
+    rows_by_runtime_id: Dict[str, List[Dict[str, Any]]] = {}
+    if raw_personas and has_persona_bindings:
+        trading_scope, trading_totals, _ = _management_trading_capital_snapshot(
+            raw_personas, sources["runtime_bindings"], sources["telemetry_summaries"],
+            sources["telemetry_by_runtime_id"], caller_tenant=caller_tenant, snapshot_at=snapshot_at,
+        )
+        for row in trading_totals["persona_breakdown"]:
+            rows_by_runtime_id.setdefault(str(row.get("runtime_id") or ""), []).append(row)
+        pools = sources["capital_pools"]
+        if not (qp.get("capitalPoolId") or qp.get("capital_pool_id") or qp.get("pool")):
+            trading_pool_ids = _management_trading_pool_ids(
+                trading_scope, sources["deployment_plans"], sources["bindings"], pools
+            )
+            pools = [p for p in pools if str(p.get("pool_id") or p.get("id") or "").strip() in trading_pool_ids]
+        admitted = trading_scope["admitted_bindings"]
+        relation_index = _management_portfolio_book_index_relations(
+            sources["bindings"], sources["deployment_plans"], admitted
+        )
+        entries = []
+        for pool in sorted(pools, key=lambda p: str(p.get("pool_id") or p.get("id") or "")):
+            entry = _management_portfolio_book_entry(
+                pool,
+                bindings=sources["bindings"],
+                deployment_plans=sources["deployment_plans"],
+                runtime_bindings=admitted,
+                telemetry_by_runtime_id=sources["telemetry_by_runtime_id"],
+                relation_index=relation_index,
+            )
+            # Same ledger valuation as the cockpit; an unvalued member leaves no sum.
+            rows = [row for rid in entry["runtime_ids"] for row in rows_by_runtime_id.get(rid, [])]
+            values = [row.get("pnl") for row in rows]
+            entry["pnl"] = round(sum(values), 6) if values and None not in values else None
+            currencies = {row.get("currency") for row in rows}
+            if not entry.get("currency") and len(currencies) == 1:
+                entry["currency"] = next(iter(currencies))
+            entries.append(entry)
+    exposure_items = [_management_portfolio_book_exposure_item(entry) for entry in entries]
+    all_item_count = len(exposure_items)
     exposure_items = _filter_by_common_identifiers(
         exposure_items,
         persona_id=qp.get("personaId") or qp.get("persona_id"),
@@ -2668,7 +2745,29 @@ def _pm12_portfolio_book_exposure_response(
         "telemetry_runtime_count": tel_runtime_count,
         "total_pnl": round(sum(pnls), 6) if pnls else None,
         "latest_telemetry_at": max([str(it.get("telemetry", {}).get("latest_collected_at") or "") for it in exposure_items if str(it.get("telemetry", {}).get("latest_collected_at") or "")], default=None) or None,
+        "currency": None,
+        "unavailable_reasons": {},
     }
+    if trading_totals is not None:
+        totals = trading_totals
+        # Unfiltered, this is the cockpit total, including runtimes with no pool.
+        if len(exposure_items) != all_item_count:
+            from ..management_read_models.trading_performance import compute_trading_portfolio_totals
+            totals = compute_trading_portfolio_totals(
+                [row for rid in sorted(matched_runtime_ids) for row in rows_by_runtime_id.get(rid, [])]
+            )
+        summary["total_pnl"] = totals["total_pnl"]
+        summary["currency"] = totals["currency"]
+        summary["unavailable_reasons"] = {
+            key: value for key, value in totals["unavailable_reasons"].items() if key in ("total_pnl", "currency")
+        }
+    else:
+        currencies = {it.get("currency") for it in exposure_items}
+        if len(currencies) == 1:
+            summary["currency"] = next(iter(currencies))
+    if directory_unavailable:
+        summary["total_pnl"] = summary["currency"] = None
+        summary["unavailable_reasons"] = dict.fromkeys(("total_pnl", "currency"), "persona_directory_unavailable")
     return {
         "data": {
             "id": "pm12-portfolio-book-exposure",
@@ -2679,7 +2778,7 @@ def _pm12_portfolio_book_exposure_response(
         "meta": {
             "snapshot_at": snapshot_at,
             "surfaces": {
-                "portfolio_book_exposure": {"status": "degraded" if tel_status == "unavailable" else "ok", "source": "bff_composed", "snapshot_at": snapshot_at},
+                "portfolio_book_exposure": {"status": "degraded" if tel_status == "unavailable" or directory_unavailable else "ok", "source": "bff_composed", "snapshot_at": snapshot_at},
                 "capital_pools": {"status": "ok", "source": dataset_source("capital_pools"), "snapshot_at": snapshot_at},
             },
             "policy": "read_only_portfolio_exposure",
@@ -2878,6 +2977,32 @@ def _pm12_portfolio_book_holdings_response(
         telemetry_by_runtime_id,
     )
 
+    # The default view lists trading personas only, by the cockpit's identity rules.
+    # Lifecycle fields are withheld so a trading persona's retired or terminal
+    # runtime that still carries a residual position stays visible. Naming a
+    # persona or runtime returns it regardless.
+    directory_unavailable = False
+    excluded_runtime_count = 0
+    if not any(qp.get(k) for k in ("persona_id", "personaId", "runtime_id", "runtimeId")):
+        raw_personas, caller_tenant = _management_trading_directory(read_store)
+        has_persona_bindings = any(r.get("persona_id") for r in serving_runtime_bindings)
+        directory_unavailable = (
+            has_persona_bindings and not raw_personas and hasattr(read_store, "list_personas")
+        )
+        if raw_personas and has_persona_bindings:
+            from ..management_read_models.trading_performance import admit_trading_scope
+            candidates = [
+                {**{k: v for k, v in r.items() if k not in ("status", "state", "retired_at")}, "_position": i}
+                for i, r in enumerate(serving_runtime_bindings)
+            ]
+            scope = admit_trading_scope(
+                raw_personas, candidates,
+                **_management_trading_tenant_scope(raw_personas, serving_runtime_bindings, caller_tenant),
+            )
+            visible = {row["_position"] for row in scope["admitted_bindings"]}
+            excluded_runtime_count = len(serving_runtime_bindings) - len(visible)
+            serving_runtime_bindings = [r for i, r in enumerate(serving_runtime_bindings) if i in visible]
+
     holding_items: List[Dict[str, Any]] = []
     # Runtimes with an explicitly flat book contribute coverage/diagnostics
     # but never a holding row; they are filtered exactly like holdings.
@@ -3010,13 +3135,14 @@ def _pm12_portfolio_book_holdings_response(
         "telemetry_runtime_count": source_coverage["telemetry_runtime_count"],
         "degraded_source_count": source_coverage["degraded_source_count"],
         "missing_binding_count": source_coverage["missing_binding_count"],
+        "excluded_non_trading_runtime_count": excluded_runtime_count,
     }
     dataset_source = getattr(read_store, "dataset_source", None) or (lambda ds: "canonical")
     tel_src = dataset_source("telemetry_summaries")
     tel_status = "unavailable" if tel_src in ("missing", "unavailable") or not telemetry_by_runtime_id else "ok"
     holdings_status = (
         "unavailable" if tel_status == "unavailable"
-        else "degraded" if source_coverage["degraded_source_count"] else "ok"
+        else "degraded" if source_coverage["degraded_source_count"] or directory_unavailable else "ok"
     )
 
     surfaces = {

@@ -244,3 +244,7 @@ def test_detail_infers_risk_stage_for_risk_gate_rejection():
     detail = tj._detail(projection("tj_79726064"), now=NOW)
     assert [d for d in detail["diagnostics"] if d["code"] == "missing_stages"] == []
     assert detail["stages"]["risk_evaluation"]["status"] == "rejected"
+
+
+def test_hold_without_an_order_reports_the_decision_stage():
+    assert row("tj_efaa5c30")["current_stage"] == "trade_decision"

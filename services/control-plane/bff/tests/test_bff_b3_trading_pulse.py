@@ -1854,3 +1854,40 @@ def test_pulse_and_strategy_keep_ledger_values_written_during_the_request(monkey
     assert row["telemetry_summary"]["metrics"]["pnl"] == strategy["pnl"] == 195
     assert row["performance_context"]["valuation_status"] == "current"
     assert strategy["metricsAsOf"] == "2026-12-12T02:03:00Z" and strategy["metricsReason"] is None
+
+
+def _ledger_pnl_row(persona, pnl, start_at, pnl_at, *, gross=0.0):
+    return {
+        "persona_id": persona, "deployment_stage": "paper", "pnl": pnl,
+        "portfolio_value": 1000.0 + gross, "cash": 1000.0,
+        "telemetry_summary": {"metrics": {"pnl": pnl}},
+        "performance_context": {
+            "source_status": "available", "pnl_currency": "TWD", "metric_reasons": {},
+            "pnl_period_start_at": start_at, "pnl_at": pnl_at,
+            "pnl_definition": "fill_cash_ledger_mark_to_market",
+        },
+    }
+
+
+def test_flat_ledger_books_with_different_windows_share_one_subtotal():
+    from services.control_plane.bff.management_read_models.service import _pulse_pnl_groups
+
+    group, = _pulse_pnl_groups([
+        _ledger_pnl_row("a", 16661.59, "2026-11-01T01:00:00Z", "2026-12-24T05:30:01Z"),
+        _ledger_pnl_row("b", 1905.28, "2026-11-01T01:00:07Z", "2026-12-25T05:30:00Z"),
+        _ledger_pnl_row("c", -588.75, "2026-11-03T01:00:00Z", "2026-12-23T05:30:00Z"),
+    ])
+    assert group["value"] == pytest.approx(17978.12)
+    assert (group["covered_persona_count"], group["eligible_persona_count"]) == (3, 3)
+    assert group["period_start_at"] == "2026-11-01T01:00:00Z"
+    assert group["as_of"] == "2026-12-25T05:30:00Z"
+
+
+def test_open_ledger_books_valued_on_different_days_are_not_summed():
+    from services.control_plane.bff.management_read_models.service import _pulse_pnl_groups
+
+    groups = _pulse_pnl_groups([
+        _ledger_pnl_row("a", 10.0, "2026-11-01T01:00:00Z", "2026-12-24T05:30:00Z", gross=50.0),
+        _ledger_pnl_row("b", 5.0, "2026-11-01T01:00:00Z", "2026-12-25T05:30:00Z", gross=50.0),
+    ])
+    assert sorted(g["value"] for g in groups) == [5.0, 10.0]

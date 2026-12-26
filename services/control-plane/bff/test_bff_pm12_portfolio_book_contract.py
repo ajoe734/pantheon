@@ -4036,3 +4036,35 @@ def test_portfolio_holdings_serving_binding_preserves_terminal_only_flat_multi_i
         assert summary["telemetry_runtime_count"] == 3
         assert summary["incident_count"] == 0
 
+
+
+def test_exposure_and_default_holdings_use_the_trading_persona_scope(monkeypatch) -> None:
+    def runtime(rid: str, persona_id: str) -> dict[str, Any]:
+        return {
+            "id": f"rb-{rid}", "binding_id": f"rb-{rid}", "runtime_id": rid, "persona_id": persona_id,
+            "capital_pool_id": "pool-alpha", "status": "active", "deployment_stage": "paper",
+        }
+
+    def summary(rid: str, pnl: float) -> dict[str, Any]:
+        return {
+            "runtime_id": rid, "pnl": pnl, "currency": "USD", "collected_at": "2026-05-23T08:00:00Z",
+            "positions": [{"symbol": rid, "currency": "USD", "quantity": 1}],
+        }
+
+    client = _portfolio_store(
+        monkeypatch,
+        extra_runtime_bindings=[runtime("rt-trader", "persona-alpha"), runtime("rt-stray", "persona-unlisted")],
+        telemetry={"rt-trader": summary("rt-trader", 10.0), "rt-stray": summary("rt-stray", 99.0)},
+    )
+
+    exposure = client.get("/bff/management/portfolio-book/exposure", headers=HEADERS).json()
+    assert exposure["data"]["summary"]["total_pnl"] == 10.0
+    assert exposure["data"]["summary"]["currency"] == "USD"
+    assert [item["pnl"] for item in exposure["data"]["items"]] == [10.0]
+
+    holdings = client.get("/bff/management/portfolio-book/holdings", headers=HEADERS).json()["data"]
+    assert [item["runtime_id"] for item in holdings["items"]] == ["rt-trader"]
+    named = client.get(
+        "/bff/management/portfolio-book/holdings", headers=HEADERS, params={"runtime_id": "rt-stray"},
+    ).json()["data"]
+    assert [item["runtime_id"] for item in named["items"]] == ["rt-stray"]
