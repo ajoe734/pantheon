@@ -799,12 +799,15 @@ def test_news_refusal_reopens_once_through_real_search_gate_and_registration(tmp
         assert result["recorded"] and result["matched"] == 3, result
         return world.demands.list(tenant, persona["persona_id"])[0]["discovery"]
 
-    # Original tickets, with no supported hints. No family trial was spent.
-    world.registry_specs = [_news_ticket(sid, []) for sid in _NEWS_HINTS]
+    # Reproduce both the older unsupported family tokens and the subsequent empty requests.
+    legacy = {"strategy_family": "actual"} if passing_replay else {}
+    world.registry_specs = [_news_ticket(sid, [], **legacy) for sid in _NEWS_HINTS]
     original = discover()
     mid = "psm-3563eda473e8bfa9"
     before = search.run(demand)["discovery"]["template_search"]
-    assert before["match_evaluations"][mid]["reason"] == "match_without_family"
+    refusal = before["match_evaluations"][mid]
+    assert refusal["status"] == "no_eligible_template"
+    assert refusal["reason"] == ("no_registered_template_for_families:actual" if legacy else "match_without_family")
     assert not before["attempts"]
     world.registry_specs = [_news_ticket(sid, hints) for sid, hints in _NEWS_HINTS.items()]
     updated = discover()
@@ -846,8 +849,9 @@ def test_top_three_refusals_yield_only_to_untried_supported_tickets(tmp_path):
     from services.research.tests.test_template_demand_search import setup_search
 
     world = World(tmp_path, [])
-    world.registry_specs = [_news_ticket(sid, ["tw_price_daily.close"]) for sid in ("a", "b", "c")]
-    world.registry_specs.append(_news_ticket("d", ["tw_price_daily.volume"]))
+    world.registry_specs = [_news_ticket("a", ["volatility"]), _news_ticket("b", ["tw_price_daily.close"]),
+                            _news_ticket("c", ["tw_monthly_revenue.yoy"]), _news_ticket("d", ["tw_price_daily.volume"])]
+    world.registry_specs[-1]["entry"]["metadata"]["strategy_spec"]["execution_profile"]["rebalance_cadence"] = "intraday"
     world.run()
     demand = only_demand(world)
     first = demand["discovery"]["last_run"]["match_requests"]
@@ -855,13 +859,15 @@ def test_top_three_refusals_yield_only_to_untried_supported_tickets(tmp_path):
     search, _, _, _ = setup_search(tmp_path / "search", templates=[])
     search.store = world.demands
     refused = search.run(demand)["discovery"]["template_search"]["match_evaluations"]
-    assert len(refused) == 3 and all(e["reason"] == "match_without_family" for e in refused.values())
+    assert [refused[r["match_id"]]["reason"] for r in first] == [
+        "no_registered_template_for_families:volatility", "match_without_family", "match_without_family"]
 
     world.run("second")
     after = only_demand(world)
     second = after["discovery"]["last_run"]["match_requests"]
     assert [r["matched_object_id"] for r in second] == ["d", "a", "b"]
     assert second[0]["families"] == ["volume"] and second[1:] == first[:2]
+    assert 40 <= second[0]["score"] < first[0]["score"]
     assert len(after["discovery"]["actions"]) == 4
     assert after["discovery"]["template_search"]["match_evaluations"] == refused
     assert world.http.count(("POST", "research", "/api/research/tickets")) == 4

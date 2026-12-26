@@ -1499,7 +1499,7 @@ def _prioritize_open_requests(matches: list[PersonaStrategyMatch], demand: Mappi
     """
     search = _mapping(_mapping(demand.get("discovery")).get("template_search"))
     evaluations = _mapping(search.get("match_evaluations"))
-    if not evaluations:
+    if not any(_mapping(e).get("status") == "no_eligible_template" for e in evaluations.values()):
         return
     tried = {str(f).lower() for f in demand.get("tried_families") or []}
     slots, actionable, refused = [], [], []
@@ -1510,11 +1510,12 @@ def _prioritize_open_requests(matches: list[PersonaStrategyMatch], demand: Mappi
         if outcome and outcome.get("status") != "no_eligible_template":
             continue
         families = match_request_families(match.metadata)
-        if outcome and (not families or set(families) == set(outcome.get("families") or [])):
-            refused.append(match)
-        elif any(family not in tried and f"template:{library}:{family}" not in tried
-                 for family in families for library in TEMPLATE_LIBRARIES.get(family, ())):
+        changed = set(families) != set(outcome.get("families") or [])
+        if changed and any(family not in tried and f"template:{library}:{family}" not in tried
+                           for family in families for library in TEMPLATE_LIBRARIES.get(family, ())):
             actionable.append(match)
+        elif outcome:
+            refused.append(match)
         else:
             continue
         slots.append(index)
