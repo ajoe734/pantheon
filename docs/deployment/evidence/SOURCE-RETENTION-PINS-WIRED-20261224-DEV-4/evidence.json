@@ -3,7 +3,7 @@
  "development_for": "SOURCE-RETENTION-PINS-WIRED-20261224",
  "owner": "Claude2",
  "reviewer": "Antigravity2",
- "recorded_on": "2026-12-25",
+ "recorded_on": "2026-12-26",
  "proof_level": "functional only (local tests). No deploy, host or SSH access; no retention run; no policy change.",
  "read_endpoints": {
   "retention": "GET /api/source-ingest/retention",
@@ -11,9 +11,11 @@
  },
  "limits": "mismatch_count is in memory and restarts at 0 with the service, so 0 covers only the time since the last restart. It is not the 5 trade day comparison.",
  "verification": {
-  "new_tests": "acceptance/test_retention_dry_run.py: 17 passed, also in a venv holding only the CI sweep requirements (no pyarrow)",
+  "merged_base": "origin/dev f8203388e5",
+  "affected_tests": "pytest acceptance/test_retention_dry_run.py scripts/test_dev_acceptance_stage.py in a fresh venv with requirements.txt and pytest: 515 passed",
+  "new_tests_without_pyarrow": "before the merge, acceptance/test_retention_dry_run.py: 17 passed in a venv holding only the CI sweep requirements",
   "ci_test_inventory": "python3 scripts/ci_test_inventory.py check: test inventory ok",
-  "dev_acceptance_stage_tests": "scripts/test_dev_acceptance_stage.py: 456 passed, 3 failed. test_replay_root_44247825979_daily_probe_failure_does_not_fail_release and test_compose_service_header_parsing_and_repo_declarations fail because their hardcoded probe lists do not name the new probe (file outside this task's artifacts, not edited). test_paper_ledger_replacement_continuity_accepts_owner_tenant_stamped_redelivery also fails on HEAD b3d48afc36 without this change."
+  "dev_acceptance_stage_tests": "scripts/test_dev_acceptance_stage.py was added to the artifacts but is not edited: current dev accepts added state probes without changing its pinned lists."
  },
  "manifest_sync_required": false,
  "return_to_original_task": "After merge and deploy, take the Dev State Probes result of source-retention-dry-run following the 2026-12-28 trading day retention run; record the served version, the run and the per store counts for SOURCE-RETENTION-PINS-WIRED-20261224, then independent review."
