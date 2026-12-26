@@ -2,7 +2,7 @@
   "task_id": "RC3-STORAGE-RESIDUALS-20261227",
   "branch": "task/RC3-STORAGE-RESIDUALS-20261227",
   "owner": "Antigravity",
-  "reviewer": "Claude2",
+  "reviewer": "Codex",
   "register_classes": [
     "RC3 WP3.1 L1795 (STORAGE-STALE-TEMPS-SOURCE-INGEST-SCAN-20261222 / JSON-STORE-STALE-TEMP-SWEEP-20261125)",
     "RC3 WP3.1 L1806 (distill_job_queue.jsonl / RC3-DISTILL-QUEUE-BOUNDED-COMPACT-20261221)"
@@ -61,6 +61,7 @@
       "file": "services/foundation/reliable_delivery.py",
       "changes": [
         "Added O(1)-RAM RFC 8259 streaming JSON helpers: inspect_json_object_file(), classify_json_object_file(), files_byte_identical(), and extract_stale_temp_target(). Refuses symlinks (O_NOFOLLOW), non-regular files, unescaped control chars, invalid escapes/UTF-8, NaN/Infinity, trailing commas/tokens, and fails closed as 'unreadable' beyond max_depth=256 or max_keys=100000 or on OSError.",
+        "Added json_values_equal() (rejects bool/int conflation while preserving 1 == 1.0) and verify_json_object_entries() (bounded batch streaming with max_record_bytes=2 MiB, max_batch_bytes=2 MiB, batch_size=100, max_keys=100000, max_depth=256, strict duplicate-key/NaN/Infinity rejection at every depth, expected_stat identity check, and O_NOFOLLOW) to prove full per-record content equivalence without loading large temp files into RAM.",
         "Extended sweep_stale_temp_siblings() and sweep_locked_stale_temp_siblings() with opt-in keyword-only reclaim_corrupt_older_than_seconds and now_ns (default None preserves existing keep_newer=True behavior for all other callers). When enabled, a >24h newer/target-absent temp is removed only if streaming validation proves it is invalid/truncated JSON or byte-identical to the real file, with pre-unlink lstat identity verification and WARNING log reporting path and bytes."
       ],
       "memory_and_latency_measurements": {
@@ -93,16 +94,16 @@
       "root_cause": "reconciliation-drift-svc runs on PostgreSQL (mem_limit: 256m). A crashed/OOM'd legacy JSON dump of drift_evaluations.json left a temp file newer than (or without) the real JSON file; because writes moved to Postgres, drift_evaluations.json is never rewritten, so #7807/#9163 keep_newer=True retains it forever.",
       "fix": [
         "ReconciliationDriftStore.sweep_stale_temps() opts into reclaim_corrupt_older_than_seconds=86400.0 while leaving _write_map_locked() unchanged.",
-        "PostgresReconciliationDriftStore.__init__ calls _sweep_legacy_temps_verified_in_postgres() after initializing all six PostgresJsonOwnerStore backends. Under a nonblocking exclusive flock (fast-path scandir avoids creating lock files or querying Postgres when clean), >24h legacy temps are removed only if streaming validation proves corrupt/truncated JSON OR valid duplicate-free object-valued JSON whose top-level keys are 100% present in Postgres (queried in 500-key batches; fails closed on any missing key or DB error)."
+        "PostgresReconciliationDriftStore.__init__ calls _sweep_legacy_temps_verified_in_postgres() after initializing all six PostgresJsonOwnerStore backends. Under a nonblocking exclusive flock (fast-path scandir avoids creating lock files or querying Postgres when clean), >24h legacy temps are removed only if streaming validation proves corrupt/truncated JSON OR verify_json_object_entries() proves every record is strictly content-equal (via json_values_equal()) to the corresponding Postgres row fetched with SELECT record_id, payload (fails closed on missing keys, same-ID value mismatch, bool/int mismatch, duplicate keys, oversized records, changed stat, or DB error)."
       ]
     },
     "paper_performance": {
       "file": "services/paper_fleet_reconciler/paper_fleet_reconciler.py",
       "root_cause": "_sweep_inactive_binding_stale_temps() only iterated over existing real store files matching _RETIRED_BINDING_STORE_RE, so orphan .tmp files whose real retired .lifecycle-outbox.json was already removed (or never committed) were completely invisible. When the real file existed, a final-write crash left temp.mtime > real.mtime so keep_newer=True retained it forever. Non-retired excluded bindings (e.g. paused) were also not explicitly passed into active_targets.",
       "fix": [
-        "Expanded candidate target discovery in _sweep_inactive_binding_stale_temps() using extract_stale_temp_target(tmp_name, _RETIRED_BINDING_STORE_RE) so orphan retired .tmp files are swept even when the real file is absent.",
-        "Passed non-retired excluded binding IDs (e.g. paused) as protected_ids alongside desired_bindings and active_ids; paper-account-* ledgers, active/desired/paused bindings, symlinks, foreign files, and <=24h temps are never touched.",
-        "For >24h retired .lifecycle-outbox.json temps kept by keep_newer=True, streaming-validates schema_version=='paper_lifecycle_telemetry_outbox.v1' and pending==[] (zero undelivered events, O(1) RAM regardless of chains size); removes only empty-pending or corrupt/identical temps after lstat identity re-check and WARNING log."
+        "Added unified _sweep_safe_retired_temp_siblings() enforcing an unconditional >24h age gate regardless of whether the real target file exists or is newer (eliminating the keep_newer=True mtime bypass in reliable_delivery.py). Takes nonblocking exclusive flock on .member-books.json. Outbox temps are removed only when corrupt/truncated or valid paper_lifecycle_telemetry_outbox.v1 with pending==[] and no duplicate top-level keys; non-outbox temps are removed only when corrupt/truncated or byte-identical to target. Recent, pending, unknown-schema, unreadable, and symlink entries are preserved, with pre-unlink lstat identity re-check and WARNING log.",
+        "Updated _cleanup_retired_state_files() to remove the unconditional sweep_stale_temp_siblings(target) call and run _sweep_safe_retired_temp_siblings() across all target files first; if any temp sibling is kept, all target files and locks for that binding are preserved.",
+        "Expanded candidate target discovery in _sweep_inactive_binding_stale_temps() using extract_stale_temp_target(tmp_name, _RETIRED_BINDING_STORE_RE) so orphan retired .tmp files are swept even when the real file is absent, protected non-retired excluded bindings (e.g. paused) via protected_ids, and delegated every target exclusively to _sweep_safe_retired_temp_siblings()."
       ]
     },
     "distill_job_queue": {
@@ -144,42 +145,48 @@
       "summary": "Run 51905079269 also reported non-red unknown_state_file warnings outside this task's scope: /data/runtime/paper-performance (33 files, 525,735,926 B, example rb-f1a24f4787b54d8285ebd7426e6c2f71-b3128d498c84.json.lifecycle-outbox.json), /data/reconciliation-drift (12 files, 73,545,658 B, example .work_claims.json.lock), and /data/runtime/paper-performance/member-books (5 lock files, 0 B). Preserved untouched for owner attribution and manifest registration."
     }
   ],
+  "review_remediation": {
+    "reopened_pr": 9390,
+    "reopened_head_sha": "f9fae914b38995bc3cc2a895da88a41ac29a77d7",
+    "reviewer": "Codex",
+    "addressed": [
+      "Finding 1 (reconciliation-drift Postgres same-ID value mismatch): replaced key-only verification with bounded streaming per-record content equivalence verification via verify_json_object_entries() and json_values_equal() querying SELECT record_id, payload. Added regression tests for Codex's cursor 11 vs 10 repro, bool-vs-int mismatch, 150-record multi-batch mismatch, JSON-string exact-match removal, and oversized record fail-closed.",
+      "Finding 2 (paper-fleet-reconciler unconditional sweep and keep_newer mtime bypass): introduced unified _sweep_safe_retired_temp_siblings() enforcing an unconditional >24h age gate regardless of real-file mtime or absence, removed unconditional sweep_stale_temp_siblings(target) from _cleanup_retired_state_files(), and delegated _sweep_inactive_binding_stale_temps() exclusively to _sweep_safe_retired_temp_siblings(). Added full reconcile_once() regression using LifecycleTelemetryOutbox.admit covering both retired/absent-real and inactive/newer-empty-real scenarios with 1h and 48h pending=1 temps.",
+      "CI Test inventory guard / wall-clock rule: removed real elapsed-time assertions from test_streaming_json_validation_constant_memory_on_large_temp while keeping tracemalloc < 5 MiB assertions and adding bounded batch streaming verification; verified scripts/check_test_wall_clock.py check and scripts/ci_test_inventory.py check both pass.",
+      "Approved test fixtures: aged relevant temp fixtures to 48h in services/paper_fleet_reconciler/test_paper_fleet_reconciler.py and services/incidents/test_stale_temp_sweep.py without relaxing existing assertions, and added preservation cases for recent (<=24h), pending/unsent, and unverifiable-safety temp files."
+    ]
+  },
   "validation": {
     "commands": [
       {
+        "command": ".venv-pantheon/bin/python3 scripts/check_test_wall_clock.py check && .venv-pantheon/bin/python3 scripts/ci_test_inventory.py check",
+        "exit_code": 0,
+        "result": "test wall-clock check: ok; test inventory ok"
+      },
+      {
         "command": ".venv-pantheon/bin/python3 -m pytest -q services/foundation/tests/test_reliable_delivery.py services/reconciliation-drift/test_stale_temp_sweep.py services/incidents/test_stale_temp_sweep.py",
         "exit_code": 0,
-        "result": "32 passed, 8 warnings in 20.40s"
+        "result": "36 passed, 8 warnings in 36.75s"
       },
       {
         "command": ".venv-pantheon/bin/python3 -m pytest -q services/paper_fleet_reconciler/test_paper_fleet_reconciler.py services/reconciliation-drift/tests/test_reconciliation_drift_store.py",
         "exit_code": 0,
-        "result": "152 passed, 4 skipped, 1 warning, 13 subtests passed in 36.84s"
+        "result": "154 passed, 4 skipped, 1 warning, 13 subtests passed in 134.19s"
       },
       {
-        "command": ".venv-pantheon/bin/python3 -m pytest -q scripts/test_measure_hosted_storage.py scripts/test_check_storage_manifest.py && python3 scripts/check_storage_manifest.py && git diff --check",
+        "command": ".venv-pantheon/bin/python3 -m pytest -q services/paper_fleet_reconciler/test_paper_fleet_reconciler.py -k 'retired or reconcile_once_preserves'",
         "exit_code": 0,
-        "result": "76 passed, 15 subtests passed in 71.47s; check_storage_manifest.py passed (406 entries, 4 waivers, 0 failures); clean whitespace"
+        "result": "6 passed, 112 deselected in 8.93s (post-fixture-text restore)"
       },
       {
-        "command": "PANTHEON_RUN_COMPACTION_BENCHMARK=1 .venv-pantheon/bin/python3 -m pytest -s -q services/source_ingestion/tests/test_distillation_queue_lifetime.py -k queue_cap",
+        "command": ".venv-pantheon/bin/python3 -m pytest -q services/source_ingestion/tests/test_distillation_queue_lifetime.py -k '460mb or wal_sidecar' && .venv-pantheon/bin/python3 -m pytest -q scripts/test_measure_hosted_storage.py && python3 scripts/check_storage_manifest.py && git diff --check",
         "exit_code": 0,
-        "result": "8 passed, 24 deselected in 100.61s"
+        "result": "distill: 2 passed, 30 deselected in 51.56s; storage: 65 passed, 15 subtests passed in 163.82s; check_storage_manifest.py passed (406 entries, 4 waivers, 0 failures); clean whitespace"
       },
       {
-        "command": ".venv-pantheon/bin/python3 -m pytest -s -q services/source_ingestion/tests/test_distillation_queue_lifetime.py -k '460mb or wal_sidecar'",
+        "command": "prior-head unchanged distillation baseline (f9fae914b3): PANTHEON_RUN_COMPACTION_BENCHMARK=1 ... -k queue_cap / -k 'not queue_cap' / test_distillation_controller.py",
         "exit_code": 0,
-        "result": "2 passed, 30 deselected in 15.22s"
-      },
-      {
-        "command": ".venv-pantheon/bin/python3 -m pytest -q services/source_ingestion/tests/test_distillation_queue_lifetime.py -k 'not queue_cap'",
-        "exit_code": 0,
-        "result": "24 passed, 8 deselected in 124.55s"
-      },
-      {
-        "command": ".venv-pantheon/bin/python3 -m pytest -q services/source_ingestion/tests/test_distillation_controller.py",
-        "exit_code": 0,
-        "result": "65 passed, 2 warnings in 163.55s"
+        "result": "8 passed (queue_cap benchmark), 24 passed (non-queue_cap), 65 passed (distillation_controller); distillation_controller.py and test_distillation_queue_lifetime.py unchanged since f9fae914b3"
       }
     ]
   }

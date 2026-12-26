@@ -18,8 +18,10 @@ from services.foundation.reliable_delivery import (
     extract_stale_temp_target,
     files_byte_identical,
     inspect_json_object_file,
+    json_values_equal,
     sweep_locked_stale_temp_siblings,
     sweep_stale_temp_siblings,
+    verify_json_object_entries,
 )
 
 
@@ -485,6 +487,33 @@ class PaperPerformanceRetiredTempSweepTest(unittest.TestCase):
             link = root / f"{r1}.{'a' * 32}.tmp"
             link.symlink_to(r1_real)
 
+            # 7. Newer empty real outbox + 1h / 48h pending=1 temp -> BOTH MUST KEEP
+            r7 = "rb-77777777777747778777777777777777-1234567890ab.json.lifecycle-outbox.json"
+            r7_real = root / r7
+            r7_real.write_text('{"schema_version":"paper_lifecycle_telemetry_outbox.v1","pending":[]}')
+            os.utime(r7_real, ns=(now_ns, now_ns))
+            r7_recent_pending = root / f"{r7}.{uuid.uuid4().hex}.tmp"
+            r7_recent_pending.write_text(
+                '{"schema_version":"paper_lifecycle_telemetry_outbox.v1","pending":[{"event_id":"e1"}]}'
+            )
+            os.utime(r7_recent_pending, ns=(now_ns - 3600 * 10**9, now_ns - 3600 * 10**9))
+            r7_old_pending = root / f"{r7}.{uuid.uuid4().hex}.tmp"
+            r7_old_pending.write_text(
+                '{"schema_version":"paper_lifecycle_telemetry_outbox.v1","pending":[{"event_id":"e2"}]}'
+            )
+            os.utime(r7_old_pending, ns=(now_ns - 2 * day_ns, now_ns - 2 * day_ns))
+
+            # 8. 48h unknown-schema outbox temp and 1h empty-pending outbox temp -> BOTH MUST KEEP
+            r8 = "rb-88888888888848888888888888888888-abcdef012345.json.lifecycle-outbox.json"
+            r8_unknown = root / f"{r8}.{uuid.uuid4().hex}.tmp"
+            r8_unknown.write_text('{"foo":"bar"}')
+            os.utime(r8_unknown, ns=(now_ns - 2 * day_ns, now_ns - 2 * day_ns))
+            r8_recent_empty = root / f"{r8}.{uuid.uuid4().hex}.tmp"
+            r8_recent_empty.write_text(
+                '{"schema_version":"paper_lifecycle_telemetry_outbox.v1","pending":[]}'
+            )
+            os.utime(r8_recent_empty, ns=(now_ns - 3600 * 10**9, now_ns - 3600 * 10**9))
+
             removed = reconciler._sweep_inactive_binding_stale_temps(
                 desired_bindings={"rb-active": active_binding},
                 active_ids={"rb-active"},
@@ -495,11 +524,109 @@ class PaperPerformanceRetiredTempSweepTest(unittest.TestCase):
             self.assertTrue(r1_real.exists())
             self.assertTrue(r4_pending.exists())
             self.assertTrue(r5_recent.exists())
+            self.assertTrue(r7_real.exists())
+            self.assertTrue(r7_recent_pending.exists())
+            self.assertTrue(r7_old_pending.exists())
+            self.assertTrue(r8_unknown.exists())
+            self.assertTrue(r8_recent_empty.exists())
             self.assertTrue(active_tmp.exists())
             self.assertTrue(paused_tmp.exists())
             self.assertTrue(acct_tmp.exists())
             self.assertTrue(foreign_tmp.exists())
             self.assertTrue(link.is_symlink())
+
+
+class JsonValueEqualityAndBatchVerifyTest(unittest.TestCase):
+    def test_json_values_equal(self):
+        self.assertTrue(json_values_equal({"a": 1, "b": [2.0, {"c": True}]}, {"a": 1.0, "b": [2, {"c": True}]}))
+        self.assertFalse(json_values_equal(True, 1))
+        self.assertFalse(json_values_equal(False, 0))
+        self.assertFalse(json_values_equal({"a": True}, {"a": 1}))
+        self.assertFalse(json_values_equal([1, 2], [1, 2, 3]))
+        self.assertFalse(json_values_equal({"a": 1}, {"a": 2}))
+
+    def test_verify_json_object_entries_cases(self):
+        import json
+
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+
+            # Multi-batch verified
+            multi = root / "multi.json"
+            data = {f"k{i}": {"i": i, "ok": True} for i in range(5)}
+            multi.write_text(json.dumps(data), encoding="utf-8")
+            seen_batches: list[int] = []
+
+            def _ok(batch):
+                seen_batches.append(len(batch))
+                return all(data[k] == v for k, v in batch)
+
+            st = os.stat(multi)
+            self.assertEqual(
+                verify_json_object_entries(multi, _ok, expected_stat=st, batch_size=2),
+                ("verified", 5),
+            )
+            self.assertEqual(seen_batches, [2, 2, 1])
+
+            # Mismatch short-circuit
+            self.assertEqual(
+                verify_json_object_entries(
+                    multi, lambda batch: batch[0][0] == "k0", batch_size=2
+                ),
+                ("mismatch", 2),
+            )
+
+            # Duplicate top-level key
+            dup_top = root / "dup_top.json"
+            dup_top.write_text('{"a":{"x":1},"a":{"x":1}}', encoding="utf-8")
+            self.assertEqual(
+                verify_json_object_entries(dup_top, lambda _b: True),
+                ("duplicate_key", 0),
+            )
+
+            # Duplicate nested key
+            dup_nested = root / "dup_nested.json"
+            dup_nested.write_text('{"a":{"x":1,"x":2}}', encoding="utf-8")
+            self.assertEqual(
+                verify_json_object_entries(dup_nested, lambda _b: True),
+                ("duplicate_key", 0),
+            )
+
+            # NaN rejected
+            nan_file = root / "nan.json"
+            nan_file.write_text('{"a":{"x":NaN}}', encoding="utf-8")
+            self.assertEqual(
+                verify_json_object_entries(nan_file, lambda _b: True),
+                ("invalid", 0),
+            )
+
+            # max_record_bytes cap
+            self.assertEqual(
+                verify_json_object_entries(multi, lambda _b: True, max_record_bytes=5),
+                ("limit_exceeded", 0),
+            )
+
+            # max_keys cap
+            self.assertEqual(
+                verify_json_object_entries(multi, lambda _b: True, max_keys=3),
+                ("limit_exceeded", 0),
+            )
+
+            # expected_stat changed detection
+            other = root / "other.json"
+            other.write_text('{"a":{"x":1}}', encoding="utf-8")
+            self.assertEqual(
+                verify_json_object_entries(multi, lambda _b: True, expected_stat=os.stat(other)),
+                ("changed", 0),
+            )
+
+            # Symlink refused
+            link = root / "link.json"
+            link.symlink_to(multi)
+            self.assertEqual(
+                verify_json_object_entries(link, lambda _b: True),
+                ("unreadable", 0),
+            )
 
 
 if __name__ == "__main__":

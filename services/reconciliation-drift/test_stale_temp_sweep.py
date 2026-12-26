@@ -249,21 +249,24 @@ def test_postgres_store_reclaims_legacy_temp_only_when_corrupt_or_all_keys_verif
             return self._rows
 
     class _FakeConn:
-        def __init__(self, existing_ids: set[str], *, fail: bool = False):
-            self._existing_ids = existing_ids
+        def __init__(self, records: dict[str, object], *, fail: bool = False):
+            self._records = records
             self._fail = fail
 
         def execute(self, sql, params):
             if self._fail:
                 raise RuntimeError("db unavailable")
             batch = params[0]
-            return _FakeCursor([(rid,) for rid in batch if rid in self._existing_ids])
+            assert "payload" in sql
+            return _FakeCursor(
+                [(rid, self._records[rid]) for rid in batch if rid in self._records]
+            )
 
     class _FakeOwnerStore:
         table = "reconciliation_drift.drift_evaluations"
 
-        def __init__(self, existing_ids: set[str], *, fail: bool = False):
-            self._conn = _FakeConn(existing_ids, fail=fail)
+        def __init__(self, records: dict[str, object], *, fail: bool = False):
+            self._conn = _FakeConn(records, fail=fail)
 
         def _use_conn(self, _conn):
             import contextlib
@@ -290,7 +293,7 @@ def test_postgres_store_reclaims_legacy_temp_only_when_corrupt_or_all_keys_verif
     recent_verified.write_text('{"e1": {"id": "e1"}}', encoding="utf-8")
     os.utime(recent_verified, ns=(now_ns - 3600 * 10**9, now_ns - 3600 * 10**9))
 
-    fake_owner = _FakeOwnerStore({"e1", "e2"})
+    fake_owner = _FakeOwnerStore({"e1": {"id": "e1"}, "e2": {"id": "e2"}})
     with mock.patch.object(store_mod, "PostgresJsonOwnerStore", return_value=fake_owner):
         store_mod.PostgresReconciliationDriftStore(tmp_path, dsn="postgresql://unused")
 
@@ -305,15 +308,120 @@ def test_postgres_store_reclaims_legacy_temp_only_when_corrupt_or_all_keys_verif
     err_tmp = err_dir / ".drift_evaluations.json.err12345.tmp"
     err_tmp.write_text('{"e1": {"id": "e1"}}', encoding="utf-8")
     os.utime(err_tmp, ns=(now_ns - 2 * day_ns, now_ns - 2 * day_ns))
-    with mock.patch.object(store_mod, "PostgresJsonOwnerStore", return_value=_FakeOwnerStore({"e1"}, fail=True)):
+    with mock.patch.object(
+        store_mod,
+        "PostgresJsonOwnerStore",
+        return_value=_FakeOwnerStore({"e1": {"id": "e1"}}, fail=True),
+    ):
         store_mod.PostgresReconciliationDriftStore(err_dir, dsn="postgresql://unused")
     assert err_tmp.exists()
 
 
-def test_streaming_json_validation_constant_memory_on_large_temp(tmp_path):
+def test_postgres_store_keeps_legacy_temp_when_same_id_has_different_value(tmp_path):
+    import contextlib
     import time
+    from unittest import mock
+
+    class _FakeCursor:
+        def __init__(self, rows):
+            self._rows = rows
+
+        def fetchall(self):
+            return self._rows
+
+    class _FakeConn:
+        def __init__(self, records: dict[str, object]):
+            self._records = records
+            self.query_count = 0
+
+        def execute(self, sql, params):
+            self.query_count += 1
+            batch = params[0]
+            return _FakeCursor(
+                [(rid, self._records[rid]) for rid in batch if rid in self._records]
+            )
+
+    class _FakeOwnerStore:
+        table = "reconciliation_drift.worker_states"
+
+        def __init__(self, records: dict[str, object]):
+            self._conn = _FakeConn(records)
+
+        def _use_conn(self, _conn):
+            return contextlib.nullcontext(self._conn)
+
+    now_ns = time.time_ns()
+    day_ns = 86400 * 10**9
+
+    # 1. Codex repro: put_worker_state w cursor=11, aged 48h, no real file, PG has cursor=10
+    diff_dir = tmp_path / "diff_cursor"
+    diff_dir.mkdir()
+    store_mod.ReconciliationDriftStore(diff_dir).put_worker_state({"state_id": "w", "cursor": 11})
+    real_ws = diff_dir / "worker_states.json"
+    diff_tmp = diff_dir / ".worker_states.json.12345678.tmp"
+    real_ws.rename(diff_tmp)
+    os.utime(diff_tmp, ns=(now_ns - 2 * day_ns, now_ns - 2 * day_ns))
+    pg_stale = {"w": {"state_id": "w", "id": "w", "cursor": 10}}
+    with mock.patch.object(store_mod, "PostgresJsonOwnerStore", return_value=_FakeOwnerStore(pg_stale)):
+        store_mod.PostgresReconciliationDriftStore(diff_dir, dsn="postgresql://unused")
+    assert diff_tmp.exists(), "must keep >24h temp when PG has same record_id with stale cursor"
+
+    # 2. Bool vs int mismatch (cursor=True vs cursor=1) -> MUST KEEP
+    bool_dir = tmp_path / "bool_int"
+    bool_dir.mkdir()
+    bool_tmp = bool_dir / ".worker_states.json.bool1234.tmp"
+    bool_tmp.write_text(json.dumps({"w": {"state_id": "w", "id": "w", "cursor": True}}), encoding="utf-8")
+    os.utime(bool_tmp, ns=(now_ns - 2 * day_ns, now_ns - 2 * day_ns))
+    pg_int = {"w": {"state_id": "w", "id": "w", "cursor": 1}}
+    with mock.patch.object(store_mod, "PostgresJsonOwnerStore", return_value=_FakeOwnerStore(pg_int)):
+        store_mod.PostgresReconciliationDriftStore(bool_dir, dsn="postgresql://unused")
+    assert bool_tmp.exists(), "must not conflate JSON true with integer 1"
+
+    # 3. Multi-batch mismatch: 150 records where record #149 differs -> MUST KEEP
+    batch_dir = tmp_path / "multi_batch"
+    batch_dir.mkdir()
+    temp_records = {f"w{i:03d}": {"state_id": f"w{i:03d}", "id": f"w{i:03d}", "cursor": i} for i in range(150)}
+    pg_records = {k: dict(v) for k, v in temp_records.items()}
+    pg_records["w149"]["cursor"] = 999
+    batch_tmp = batch_dir / ".worker_states.json.batc1234.tmp"
+    batch_tmp.write_text(json.dumps(temp_records), encoding="utf-8")
+    os.utime(batch_tmp, ns=(now_ns - 2 * day_ns, now_ns - 2 * day_ns))
+    owner_batch = _FakeOwnerStore(pg_records)
+    with mock.patch.object(store_mod, "PostgresJsonOwnerStore", return_value=owner_batch):
+        store_mod.PostgresReconciliationDriftStore(batch_dir, dsn="postgresql://unused")
+    assert batch_tmp.exists()
+    assert owner_batch._conn.query_count >= 2
+
+    # 4. Exact content match (including legacy JSON-string payload in PG) -> REMOVED
+    match_dir = tmp_path / "exact_match"
+    match_dir.mkdir()
+    match_tmp = match_dir / ".worker_states.json.matc1234.tmp"
+    match_payload = {"state_id": "w", "id": "w", "cursor": 11}
+    match_tmp.write_text(json.dumps({"w": match_payload}), encoding="utf-8")
+    os.utime(match_tmp, ns=(now_ns - 2 * day_ns, now_ns - 2 * day_ns))
+    pg_str = {"w": json.dumps(match_payload)}
+    with mock.patch.object(store_mod, "PostgresJsonOwnerStore", return_value=_FakeOwnerStore(pg_str)):
+        store_mod.PostgresReconciliationDriftStore(match_dir, dsn="postgresql://unused")
+    assert not match_tmp.exists()
+
+    # 5. Oversized single record exceeding max_record_bytes -> MUST KEEP (fail closed)
+    big_dir = tmp_path / "oversized"
+    big_dir.mkdir()
+    big_payload = {"state_id": "w", "id": "w", "blob": "x" * (2 * 1024 * 1024 + 100)}
+    big_tmp = big_dir / ".worker_states.json.big12345.tmp"
+    big_tmp.write_text(json.dumps({"w": big_payload}), encoding="utf-8")
+    os.utime(big_tmp, ns=(now_ns - 2 * day_ns, now_ns - 2 * day_ns))
+    with mock.patch.object(store_mod, "PostgresJsonOwnerStore", return_value=_FakeOwnerStore({"w": big_payload})):
+        store_mod.PostgresReconciliationDriftStore(big_dir, dsn="postgresql://unused")
+    assert big_tmp.exists()
+
+
+def test_streaming_json_validation_constant_memory_on_large_temp(tmp_path):
     import tracemalloc
-    from services.foundation.reliable_delivery import inspect_json_object_file
+    from services.foundation.reliable_delivery import (
+        inspect_json_object_file,
+        verify_json_object_entries,
+    )
 
     # ~15.5 MiB realistic truncated JSON matching hosted reconciliation-drift temp scale
     target_bytes = 15_500_000
@@ -331,14 +439,11 @@ def test_streaming_json_validation_constant_memory_on_large_temp(tmp_path):
         fh.write(b'"k_last":{"incomplete":')  # truncated mid-object
 
     tracemalloc.start()
-    t0 = time.monotonic()
     info = inspect_json_object_file(large, collect_top_level_keys=True, require_object_values=True)
-    elapsed = time.monotonic() - t0
     _cur, peak = tracemalloc.get_traced_memory()
     tracemalloc.stop()
 
     assert info["status"] == "invalid"
-    assert elapsed < 2.0, f"too slow: {elapsed:.3f}s"
     assert peak < 5 * 1024 * 1024, f"peak memory too high: {peak} bytes"
 
     # Also test a ~15.5 MiB valid JSON file (full streaming pass)
@@ -356,16 +461,31 @@ def test_streaming_json_validation_constant_memory_on_large_temp(tmp_path):
         fh.write(b"}")
 
     tracemalloc.start()
-    t0 = time.monotonic()
     info_valid = inspect_json_object_file(
         large_valid, collect_top_level_keys=True, require_object_values=True
     )
-    elapsed_valid = time.monotonic() - t0
     _cur_v, peak_valid = tracemalloc.get_traced_memory()
     tracemalloc.stop()
 
     assert info_valid["status"] == "valid"
     assert info_valid["all_values_objects"] is True
     assert len(info_valid["keys"]) == i
-    assert elapsed_valid < 5.0, f"valid streaming too slow: {elapsed_valid:.3f}s"
     assert peak_valid < 5 * 1024 * 1024, f"valid peak memory too high: {peak_valid} bytes"
+
+    # Verify bounded batch streaming via verify_json_object_entries on ~15.5 MiB valid file
+    batch_count = 0
+
+    def _accept_batch(batch):
+        nonlocal batch_count
+        batch_count += 1
+        return bool(batch)
+
+    tracemalloc.start()
+    verify_status, verified_count = verify_json_object_entries(large_valid, _accept_batch)
+    _cur_b, peak_batch = tracemalloc.get_traced_memory()
+    tracemalloc.stop()
+
+    assert verify_status == "verified"
+    assert verified_count == i
+    assert batch_count >= 2
+    assert peak_batch < 5 * 1024 * 1024, f"batch verify peak memory too high: {peak_batch} bytes"

@@ -12,6 +12,7 @@ from __future__ import annotations
 import codecs
 import json
 import logging
+import math
 import os
 import re
 import stat
@@ -604,6 +605,378 @@ def classify_json_object_file(path: str | Path) -> str:
     """Return ``'valid'``, ``'invalid'``, or ``'unreadable'`` using O(1)-RAM streaming."""
 
     return str(inspect_json_object_file(path)["status"])
+
+
+def json_values_equal(left: Any, right: Any) -> bool:
+    """Strict JSON equality: rejects bool/int conflation while preserving 1 == 1.0."""
+
+    if isinstance(left, bool) or isinstance(right, bool):
+        return type(left) is type(right) and left == right
+    if isinstance(left, (int, float)) and isinstance(right, (int, float)):
+        return left == right
+    if type(left) is not type(right):
+        return False
+    if isinstance(left, dict):
+        if len(left) != len(right):
+            return False
+        return all(k in right and json_values_equal(v, right[k]) for k, v in left.items())
+    if isinstance(left, list):
+        if len(left) != len(right):
+            return False
+        return all(json_values_equal(a, b) for a, b in zip(left, right))
+    return left == right
+
+
+def verify_json_object_entries(
+    path: str | Path,
+    batch_verifier: Callable[[list[tuple[str, dict[str, Any]]]], bool],
+    *,
+    expected_stat: os.stat_result | None = None,
+    batch_size: int = 100,
+    max_batch_bytes: int = 2 * 1024 * 1024,
+    max_record_bytes: int = 2 * 1024 * 1024,
+    max_keys: int = 100_000,
+    max_depth: int = 256,
+    chunk_size: int = 65536,
+) -> tuple[str, int]:
+    """Stream a JSON object-of-objects file and verify entries in bounded batches.
+
+    Returns ``(status, verified_count)`` where ``status`` is ``'verified'`` only
+    when the entire file is strict RFC 8259 JSON (no duplicate keys at any depth,
+    no NaN/Infinity, every top-level value is an object) and every batch passed
+    ``batch_verifier``. Any anomaly fails closed with a descriptive status:
+    ``'unreadable'``, ``'changed'``, ``'invalid'``, ``'duplicate_key'``,
+    ``'limit_exceeded'``, ``'mismatch'``, or ``'error'``.
+    """
+
+    def _reject_constant(_value: str) -> Any:
+        raise ValueError("non-standard JSON constant")
+
+    def _parse_finite_float(value: str) -> float:
+        parsed = float(value)
+        if not math.isfinite(parsed):
+            raise ValueError("non-finite JSON number")
+        return parsed
+
+    def _reject_duplicate_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+        obj: dict[str, Any] = {}
+        for k, v in pairs:
+            if k in obj:
+                raise ValueError("duplicate key")
+            obj[k] = v
+        return obj
+
+    strict_decoder = json.JSONDecoder(
+        parse_constant=_reject_constant,
+        parse_float=_parse_finite_float,
+        object_pairs_hook=_reject_duplicate_keys,
+    )
+
+    open_flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        fd = os.open(path, open_flags)
+    except OSError:
+        return ("unreadable", 0)
+
+    verified = 0
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode):
+            return ("unreadable", 0)
+        if expected_stat is not None and (
+            info.st_dev != expected_stat.st_dev
+            or info.st_ino != expected_stat.st_ino
+            or info.st_mtime_ns != expected_stat.st_mtime_ns
+            or info.st_size != expected_stat.st_size
+        ):
+            return ("changed", 0)
+        if info.st_size == 0:
+            return ("invalid", 0)
+
+        step = max(4096, int(chunk_size))
+        decoder = codecs.getincrementaldecoder("utf-8")(errors="strict")
+        buf = ""
+        pos = 0
+        eof = False
+
+        def refill() -> bool:
+            nonlocal buf, pos, eof
+            if eof:
+                return False
+            while True:
+                raw = os.read(fd, step)
+                if not raw:
+                    tail_text = decoder.decode(b"", final=True)
+                    eof = True
+                    buf = buf[pos:] + tail_text
+                    pos = 0
+                    return bool(tail_text)
+                text = decoder.decode(raw, final=False)
+                if text:
+                    buf = buf[pos:] + text
+                    pos = 0
+                    return True
+
+        def skip_ws() -> None:
+            nonlocal pos
+            while True:
+                match = _JSON_WS_RE.match(buf, pos)
+                if match is not None:
+                    pos = match.end()
+                if pos < len(buf) or eof:
+                    return
+                refill()
+
+        def ensure(count: int = 1) -> bool:
+            while len(buf) - pos < count and not eof:
+                refill()
+            return len(buf) - pos >= count
+
+        def read_key(limit: int = 4096) -> tuple[str, str | None]:
+            nonlocal pos
+            if not ensure(1) or buf[pos] != '"':
+                return ("invalid", None)
+            pos += 1
+            parts: list[str] = []
+            captured_len = 0
+            while True:
+                if pos >= len(buf) and not refill():
+                    return ("invalid", None)
+                match = _JSON_STR_CHUNK_RE.match(buf, pos)
+                if match is not None:
+                    end = match.end()
+                    chunk_len = end - pos
+                    if captured_len + chunk_len > limit:
+                        return ("limit_exceeded", None)
+                    parts.append(buf[pos:end])
+                    captured_len += chunk_len
+                    pos = end
+                    continue
+                ch = buf[pos]
+                if ch == '"':
+                    pos += 1
+                    return ("ok", "".join(parts))
+                if ch == "\\":
+                    if not ensure(2):
+                        return ("invalid", None)
+                    esc = buf[pos + 1]
+                    if esc in '"\\/bfnrt':
+                        decoded_char = {
+                            '"': '"',
+                            "\\": "\\",
+                            "/": "/",
+                            "b": "\b",
+                            "f": "\f",
+                            "n": "\n",
+                            "r": "\r",
+                            "t": "\t",
+                        }[esc]
+                        pos += 2
+                    elif esc == "u":
+                        if not ensure(6):
+                            return ("invalid", None)
+                        hex_part = buf[pos + 2 : pos + 6]
+                        if not _JSON_HEX4_RE.match(hex_part):
+                            return ("invalid", None)
+                        decoded_char = chr(int(hex_part, 16))
+                        pos += 6
+                    else:
+                        return ("invalid", None)
+                    if captured_len + 1 > limit:
+                        return ("limit_exceeded", None)
+                    parts.append(decoded_char)
+                    captured_len += 1
+                    continue
+                return ("invalid", None)
+
+        def read_raw_object() -> tuple[str, str | None, int]:
+            nonlocal pos
+            if not ensure(1) or buf[pos] != "{":
+                return ("invalid", None, 0)
+            parts: list[str] = ["{"]
+            byte_len = 1
+            pos += 1
+            depth = 1
+            in_string = False
+
+            def _append(segment: str) -> bool:
+                nonlocal byte_len
+                if not segment:
+                    return True
+                seg_bytes = len(segment.encode("utf-8"))
+                if byte_len + seg_bytes > max_record_bytes:
+                    return False
+                parts.append(segment)
+                byte_len += seg_bytes
+                return True
+
+            while depth > 0:
+                if pos >= len(buf) and not refill():
+                    return ("invalid", None, 0)
+                if in_string:
+                    match = _JSON_STR_CHUNK_RE.match(buf, pos)
+                    if match is not None:
+                        end = match.end()
+                        if not _append(buf[pos:end]):
+                            return ("limit_exceeded", None, 0)
+                        pos = end
+                        continue
+                    ch = buf[pos]
+                    if ch == '"':
+                        if not _append('"'):
+                            return ("limit_exceeded", None, 0)
+                        pos += 1
+                        in_string = False
+                        continue
+                    if ch == "\\":
+                        if not ensure(2):
+                            return ("invalid", None, 0)
+                        esc = buf[pos + 1]
+                        if esc == "u":
+                            if not ensure(6):
+                                return ("invalid", None, 0)
+                            if not _append(buf[pos : pos + 6]):
+                                return ("limit_exceeded", None, 0)
+                            pos += 6
+                        else:
+                            if not _append(buf[pos : pos + 2]):
+                                return ("limit_exceeded", None, 0)
+                            pos += 2
+                        continue
+                    # Unescaped control character (< 0x20) is invalid in RFC 8259.
+                    return ("invalid", None, 0)
+
+                start = pos
+                buf_len = len(buf)
+                while pos < buf_len:
+                    ch = buf[pos]
+                    if ch == '"':
+                        if not _append(buf[start:pos + 1]):
+                            return ("limit_exceeded", None, 0)
+                        pos += 1
+                        in_string = True
+                        break
+                    if ch == "{" or ch == "[":
+                        depth += 1
+                        if depth > max_depth:
+                            return ("limit_exceeded", None, 0)
+                        pos += 1
+                        continue
+                    if ch == "}" or ch == "]":
+                        depth -= 1
+                        pos += 1
+                        if depth == 0:
+                            if ch != "}":
+                                return ("invalid", None, 0)
+                            if not _append(buf[start:pos]):
+                                return ("limit_exceeded", None, 0)
+                            return ("ok", "".join(parts), byte_len)
+                        continue
+                    pos += 1
+                else:
+                    if not _append(buf[start:pos]):
+                        return ("limit_exceeded", None, 0)
+            return ("invalid", None, 0)
+
+        def flush_batch() -> tuple[str, int] | None:
+            nonlocal verified, batch_bytes
+            if not batch:
+                return None
+            try:
+                ok = batch_verifier(batch)
+            except Exception:
+                return ("error", verified)
+            if ok is not True:
+                return ("mismatch", verified)
+            verified += len(batch)
+            batch.clear()
+            batch_bytes = 0
+            return None
+
+        skip_ws()
+        if not ensure(1) or buf[pos] != "{":
+            return ("invalid", 0)
+        pos += 1
+
+        seen_keys: set[str] = set()
+        batch: list[tuple[str, dict[str, Any]]] = []
+        batch_bytes = 0
+        eff_batch_size = max(1, int(batch_size))
+        eff_max_batch_bytes = max(1, int(max_batch_bytes))
+        expect_first = True
+
+        while True:
+            skip_ws()
+            if not ensure(1):
+                return ("invalid", verified)
+            if buf[pos] == "}":
+                if not expect_first:
+                    return ("invalid", verified)  # trailing comma
+                pos += 1
+                break
+            key_status, key = read_key(4096)
+            if key_status != "ok" or key is None:
+                return (key_status, verified)
+            if key in seen_keys:
+                return ("duplicate_key", verified)
+            if len(seen_keys) >= max_keys:
+                return ("limit_exceeded", verified)
+            seen_keys.add(key)
+
+            skip_ws()
+            if not ensure(1) or buf[pos] != ":":
+                return ("invalid", verified)
+            pos += 1
+            skip_ws()
+            if not ensure(1) or buf[pos] != "{":
+                return ("invalid", verified)
+
+            raw_status, raw_obj, raw_len = read_raw_object()
+            if raw_status != "ok" or raw_obj is None:
+                return (raw_status, verified)
+            try:
+                parsed_obj = strict_decoder.decode(raw_obj)
+            except ValueError as exc:
+                if "duplicate key" in str(exc):
+                    return ("duplicate_key", verified)
+                return ("invalid", verified)
+            if not isinstance(parsed_obj, dict):
+                return ("invalid", verified)
+
+            batch.append((key, parsed_obj))
+            batch_bytes += raw_len
+            if len(batch) >= eff_batch_size or batch_bytes >= eff_max_batch_bytes:
+                err = flush_batch()
+                if err is not None:
+                    return err
+
+            skip_ws()
+            if not ensure(1):
+                return ("invalid", verified)
+            ch = buf[pos]
+            if ch == ",":
+                pos += 1
+                expect_first = False
+                continue
+            if ch == "}":
+                pos += 1
+                break
+            return ("invalid", verified)
+
+        skip_ws()
+        if ensure(1):
+            return ("invalid", verified)  # trailing content after root object
+
+        err = flush_batch()
+        if err is not None:
+            return err
+        return ("verified", verified)
+    except UnicodeDecodeError:
+        return ("invalid", verified)
+    except OSError:
+        return ("unreadable", verified)
+    finally:
+        os.close(fd)
 
 
 def atomic_temp_path(target: str | Path) -> Path:

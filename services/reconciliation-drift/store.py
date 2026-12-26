@@ -21,8 +21,10 @@ from services.foundation.reliable_delivery import (
     _is_stale_temp_candidate,
     atomic_temp_path,
     inspect_json_object_file,
+    json_values_equal,
     sweep_locked_stale_temp_siblings,
     sweep_stale_temp_siblings,
+    verify_json_object_entries,
 )
 
 _LOG = logging.getLogger(__name__)
@@ -1528,39 +1530,31 @@ class PostgresReconciliationDriftStore(ReconciliationDriftStore):
                             continue
                         inspection = inspect_json_object_file(
                             candidate,
-                            collect_top_level_keys=True,
+                            collect_top_level_keys=False,
                             require_object_values=True,
-                            max_keys=100_000,
                         )
                         status = inspection["status"]
                         if status == "invalid":
                             reason = "corrupt"
                             verified_count = 0
-                        elif (
-                            status == "valid"
-                            and inspection["all_values_objects"]
-                            and not inspection["has_duplicate_keys"]
-                        ):
-                            keys = list(inspection["keys"])
-                            missing = self._count_missing_keys_in_owner_store(owner_store, keys)
-                            if missing is None:
-                                _LOG.warning(
-                                    "kept legacy temp file %s (%d bytes): Postgres verification failed",
+                        elif status == "valid" and inspection["all_values_objects"]:
+                            verify_status, verified_count = (
+                                self._verify_legacy_temp_in_owner_store(
                                     candidate,
-                                    info.st_size,
+                                    info,
+                                    owner_store,
                                 )
-                                continue
-                            if missing > 0:
+                            )
+                            if verify_status != "verified":
                                 _LOG.warning(
-                                    "kept legacy temp file %s (%d bytes): %d/%d keys missing in Postgres",
+                                    "kept legacy temp file %s (%d bytes): Postgres content verification %s (%d verified before stop)",
                                     candidate,
                                     info.st_size,
-                                    missing,
-                                    len(keys),
+                                    verify_status,
+                                    verified_count,
                                 )
                                 continue
                             reason = "verified_in_postgres"
-                            verified_count = len(keys)
                         else:
                             continue
                         try:
@@ -1592,31 +1586,80 @@ class PostgresReconciliationDriftStore(ReconciliationDriftStore):
         return removed
 
     @staticmethod
-    def _count_missing_keys_in_owner_store(owner_store: Any, keys: List[str]) -> Optional[int]:
-        """Return count of ``keys`` absent from ``owner_store``, or ``None`` on error."""
-        if not keys:
-            return 0
-        try:
+    def _verify_legacy_temp_in_owner_store(
+        candidate: Path,
+        info: os.stat_result,
+        owner_store: Any,
+    ) -> tuple[str, int]:
+        """Verify every record in ``candidate`` is content-equal in ``owner_store``."""
+
+        def _decode_row_payload(raw_payload: Any) -> Optional[Dict[str, Any]]:
+            decoder = getattr(owner_store, "_decode_payload", None)
+            if callable(decoder):
+                decoded = decoder(raw_payload)
+                return decoded if isinstance(decoded, dict) else None
+            if isinstance(raw_payload, str):
+                parsed = json.loads(raw_payload)
+                return parsed if isinstance(parsed, dict) else None
+            return raw_payload if isinstance(raw_payload, dict) else None
+
+        def _verify_batch(batch: list[tuple[str, dict[str, Any]]]) -> bool:
+            if not batch:
+                return True
             if hasattr(owner_store, "_use_conn"):
-                found: set[str] = set()
+                batch_keys = [key for key, _ in batch]
+                found: Dict[str, Dict[str, Any]] = {}
                 with owner_store._use_conn(None) as conn:
-                    for offset in range(0, len(keys), 500):
-                        batch = keys[offset : offset + 500]
-                        rows = conn.execute(
-                            f"SELECT record_id FROM {owner_store.table} WHERE record_id = ANY(%s)",
-                            (batch,),
-                        ).fetchall()
-                        for row in rows:
-                            record_id = row[0] if isinstance(row, tuple) else row.get("record_id")
-                            if record_id is not None:
-                                found.add(str(record_id))
-                return sum(1 for key in keys if key not in found)
+                    rows = conn.execute(
+                        f"SELECT record_id, payload FROM {owner_store.table} WHERE record_id = ANY(%s)",
+                        (batch_keys,),
+                    ).fetchall()
+                for row in rows:
+                    if isinstance(row, tuple):
+                        if len(row) < 2:
+                            return False
+                        record_id, raw_payload = row[0], row[1]
+                    elif isinstance(row, dict):
+                        record_id, raw_payload = row.get("record_id"), row.get("payload")
+                    else:
+                        return False
+                    if record_id is None:
+                        return False
+                    decoded = _decode_row_payload(raw_payload)
+                    if not isinstance(decoded, dict):
+                        return False
+                    found[str(record_id)] = decoded
+                for key, expected_payload in batch:
+                    actual_payload = found.get(key)
+                    if actual_payload is None or not json_values_equal(
+                        expected_payload, actual_payload
+                    ):
+                        return False
+                return True
             if hasattr(owner_store, "get"):
-                return sum(1 for key in keys if owner_store.get(key) is None)
-            return None
+                for key, expected_payload in batch:
+                    actual_payload = owner_store.get(key)
+                    if not isinstance(actual_payload, dict) or not json_values_equal(
+                        expected_payload, actual_payload
+                    ):
+                        return False
+                return True
+            return False
+
+        try:
+            return verify_json_object_entries(
+                candidate,
+                _verify_batch,
+                expected_stat=info,
+            )
         except Exception as exc:
-            _LOG.warning("Postgres legacy temp key verification error: %s: %s", type(exc).__name__, exc)
-            return None
+            _LOG.warning(
+                "Postgres legacy temp content verification error for %s: %s: %s",
+                candidate,
+                type(exc).__name__,
+                exc,
+            )
+            return ("error", 0)
 
     def _get_owner_record(
         self,

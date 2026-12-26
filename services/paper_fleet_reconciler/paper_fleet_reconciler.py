@@ -46,6 +46,7 @@ Environment variables consumed by the reconciler:
 from __future__ import annotations
 
 import asyncio
+import contextlib
 from copy import deepcopy
 import hashlib
 import importlib
@@ -75,10 +76,12 @@ from services.execution.lean_runtime.paper_runtime import (
 )
 from services.foundation.reliable_delivery import (
     ORPHAN_STALE_TEMP_MIN_AGE_SECONDS,
+    _is_stale_temp_candidate,
     atomic_write_text,
+    classify_json_object_file,
     extract_stale_temp_target,
+    files_byte_identical,
     inspect_json_object_file,
-    sweep_locked_stale_temp_siblings,
     sweep_stale_temp_siblings,
 )
 from services.runtime_auth import RuntimeManagerAuthConfig, resolve_runtime_manager_auth
@@ -1346,6 +1349,142 @@ class PaperFleetReconciler:
             return True
         return any(payload.get(key) for key in keys)
 
+    def _sweep_safe_retired_temp_siblings(
+        self,
+        target: Path,
+        *,
+        min_age_seconds: float = ORPHAN_STALE_TEMP_MIN_AGE_SECONDS,
+        now_ns: Optional[int] = None,
+    ) -> tuple[List[Path], List[Path]]:
+        """Sweep temp siblings of a retired/inactive target without mtime bypass.
+
+        Enforces an unconditional age gate (strictly older than ``min_age_seconds``)
+        regardless of whether ``target`` exists or is newer. Outbox temps are removed
+        only when corrupt/truncated or valid ``paper_lifecycle_telemetry_outbox.v1``
+        with empty ``pending`` and no duplicate top-level keys; other store temps are
+        removed only when corrupt/truncated or byte-identical to ``target``.
+        Recent, pending, unknown-schema, unreadable, and symlink entries are kept.
+        """
+        import stat as _stat
+
+        try:
+            entries = list(os.scandir(target.parent))
+        except OSError:
+            return ([], [])
+        candidates: List[Path] = []
+        for entry in entries:
+            if not _is_stale_temp_candidate(target.name, entry.name):
+                continue
+            try:
+                if entry.is_file(follow_symlinks=False):
+                    candidates.append(Path(entry.path))
+            except OSError:
+                continue
+        if not candidates:
+            return ([], [])
+
+        lock_fd: Optional[int] = None
+        if target.name.endswith(".member-books.json"):
+            lock_path = target.with_name(f"{target.name}.lock")
+            open_flags = os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0)
+            try:
+                lock_fd = os.open(lock_path, open_flags, 0o600)
+                fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except OSError:
+                if lock_fd is not None:
+                    os.close(lock_fd)
+                return ([], candidates)
+
+        effective_now_ns = time.time_ns() if now_ns is None else int(now_ns)
+        min_age_ns = int(float(min_age_seconds) * 1_000_000_000)
+        is_outbox = target.name.endswith(".lifecycle-outbox.json")
+        reported = self.__dict__.setdefault("_kept_temp_reported", set())
+        removed: List[Path] = []
+        kept: List[Path] = []
+        try:
+            for temp_path in sorted(candidates):
+                try:
+                    info = os.lstat(temp_path)
+                except OSError:
+                    continue
+                if not _stat.S_ISREG(info.st_mode):
+                    continue
+                if (effective_now_ns - info.st_mtime_ns) <= min_age_ns:
+                    kept.append(temp_path)
+                    key = (str(temp_path), info.st_mtime_ns, info.st_size)
+                    if key not in reported:
+                        reported.add(key)
+                        log.warning(
+                            "kept recent retired temp file for %s: %s (%d bytes)",
+                            target,
+                            temp_path,
+                            info.st_size,
+                        )
+                    continue
+                reason: Optional[str] = None
+                if is_outbox:
+                    inspection = inspect_json_object_file(
+                        temp_path,
+                        inspect_outbox_pending=True,
+                    )
+                    if inspection["status"] == "invalid":
+                        reason = "corrupt"
+                    elif (
+                        inspection["status"] == "valid"
+                        and inspection["schema_version"]
+                        == "paper_lifecycle_telemetry_outbox.v1"
+                        and inspection["pending_empty"] is True
+                        and not inspection["has_duplicate_keys"]
+                    ):
+                        reason = "empty_pending"
+                else:
+                    status = classify_json_object_file(temp_path)
+                    if status == "invalid":
+                        reason = "corrupt"
+                    elif status == "valid" and files_byte_identical(temp_path, target):
+                        reason = "identical"
+                if reason is None:
+                    kept.append(temp_path)
+                    key = (str(temp_path), info.st_mtime_ns, info.st_size)
+                    if key not in reported:
+                        reported.add(key)
+                        log.warning(
+                            "kept unverifiable/pending retired temp file for %s: %s (%d bytes)",
+                            target,
+                            temp_path,
+                            info.st_size,
+                        )
+                    continue
+                try:
+                    current = os.lstat(temp_path)
+                    if (
+                        _stat.S_ISREG(current.st_mode)
+                        and current.st_dev == info.st_dev
+                        and current.st_ino == info.st_ino
+                        and current.st_mtime_ns == info.st_mtime_ns
+                        and current.st_size == info.st_size
+                    ):
+                        os.unlink(temp_path)
+                        removed.append(temp_path)
+                        log.warning(
+                            "removed %s retired temp file for %s: %s (%d bytes)",
+                            reason,
+                            target,
+                            temp_path,
+                            info.st_size,
+                        )
+                    else:
+                        kept.append(temp_path)
+                except OSError:
+                    kept.append(temp_path)
+                    continue
+        finally:
+            if lock_fd is not None:
+                with contextlib.suppress(OSError):
+                    fcntl.flock(lock_fd, fcntl.LOCK_UN)
+                os.close(lock_fd)
+        return (removed, kept)
+
     def _cleanup_retired_state_files(
         self,
         excluded: List[Dict[str, Any]],
@@ -1358,7 +1497,8 @@ class PaperFleetReconciler:
         Only bindings the runtime-manager reports as ``retired`` (the retirement
         acknowledgement) whose worker is gone are touched; a binding that is
         desired or still has a worker keeps every file, and unreadable or
-        non-empty pending state keeps the files for diagnosis.
+        non-empty pending state (or any recent, pending, or unverifiable temp
+        sibling) keeps all target files for diagnosis.
         """
         removed_for: List[str] = []
         root = self._performance_state_root
@@ -1397,8 +1537,14 @@ class PaperFleetReconciler:
             targets = [outbox]
             if adopted:
                 targets.append(state)
+            any_kept = False
             for target in targets:
-                sweep_stale_temp_siblings(target)
+                _removed, kept = self._sweep_safe_retired_temp_siblings(target)
+                if kept:
+                    any_kept = True
+            if any_kept:
+                continue
+            for target in targets:
                 for extra in (
                     target,
                     target.with_name(f".{target.name}.lock"),
@@ -1426,13 +1572,10 @@ class PaperFleetReconciler:
         ``_performance_state_root``. Active, desired, and non-retired excluded
         (e.g. paused) bindings plus shared ``paper-account-*`` ledgers are never
         touched. Also discovers orphan ``.tmp`` siblings whose real file is
-        already absent. For temps strictly older than ``min_age_seconds`` that
-        ``keep_newer=True`` would otherwise retain, corrupt/truncated JSON (and
-        retired lifecycle outbox temps with ``pending: []``) are safely removed;
-        valid unrecovered data and recent temps are always preserved.
+        already absent. Delegates every target to
+        ``_sweep_safe_retired_temp_siblings`` so age, pending, and schema gates
+        are never bypassed by a newer real file.
         """
-        import stat as _stat
-
         root = self._performance_state_root
         try:
             entries = list(os.scandir(root))
@@ -1483,71 +1626,15 @@ class PaperFleetReconciler:
             candidate_targets.add(extracted)
 
         effective_now_ns = time.time_ns() if now_ns is None else int(now_ns)
-        min_age_ns = int(float(min_age_seconds) * 1_000_000_000)
         removed: List[Path] = []
         for name in sorted(candidate_targets):
             target = root / name
-            kept: List[Path] = []
-            if name.endswith(".member-books.json"):
-                removed.extend(
-                    sweep_locked_stale_temp_siblings(
-                        target,
-                        lock_path=target.with_name(f"{target.name}.lock"),
-                        keep_newer=True,
-                        kept=kept,
-                        nonblocking=True,
-                        reclaim_corrupt_older_than_seconds=min_age_seconds,
-                        now_ns=effective_now_ns,
-                    )
-                )
-            else:
-                removed.extend(
-                    sweep_stale_temp_siblings(
-                        target,
-                        keep_newer=True,
-                        kept=kept,
-                        reclaim_corrupt_older_than_seconds=min_age_seconds,
-                        now_ns=effective_now_ns,
-                    )
-                )
-            if not name.endswith(".lifecycle-outbox.json"):
-                continue
-            for temp_path in kept:
-                try:
-                    info = os.lstat(temp_path)
-                except OSError:
-                    continue
-                if not _stat.S_ISREG(info.st_mode):
-                    continue
-                if (effective_now_ns - info.st_mtime_ns) <= min_age_ns:
-                    continue
-                inspection = inspect_json_object_file(
-                    temp_path,
-                    inspect_outbox_pending=True,
-                )
-                if (
-                    inspection["status"] == "valid"
-                    and inspection["schema_version"] == "paper_lifecycle_telemetry_outbox.v1"
-                    and inspection["pending_empty"] is True
-                ):
-                    try:
-                        current = os.lstat(temp_path)
-                        if (
-                            _stat.S_ISREG(current.st_mode)
-                            and current.st_dev == info.st_dev
-                            and current.st_ino == info.st_ino
-                            and current.st_mtime_ns == info.st_mtime_ns
-                            and current.st_size == info.st_size
-                        ):
-                            os.unlink(temp_path)
-                            removed.append(temp_path)
-                            log.warning(
-                                "removed empty-pending retired lifecycle outbox temp: %s (%d bytes)",
-                                temp_path,
-                                info.st_size,
-                            )
-                    except OSError:
-                        continue
+            target_removed, _ = self._sweep_safe_retired_temp_siblings(
+                target,
+                min_age_seconds=min_age_seconds,
+                now_ns=effective_now_ns,
+            )
+            removed.extend(target_removed)
         return removed
 
     def _run_loop(self) -> None:

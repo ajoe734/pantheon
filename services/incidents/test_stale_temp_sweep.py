@@ -273,17 +273,20 @@ def test_reconciliation_drift_store_and_consumer_sweep_on_init(tmp_path):
 
 
 def test_paper_fleet_reconciler_sweeps_retired_binding_temps_only(tmp_path):
+    import time
     from services.paper_fleet_reconciler.paper_fleet_reconciler import (
         PaperFleetReconciler,
         _binding_state_filename,
         paper_account_state_filename,
     )
 
+    old_ns = time.time_ns() - 48 * 3600 * 10**9
     reconciler = PaperFleetReconciler(performance_state_root=str(tmp_path), poll_interval_seconds=999)
     retired_name = "rb-f1a24f4787b54d8285ebd7426e6c2f71-b3128d498c84.json"
     retired_outbox = tmp_path / f"{retired_name}.lifecycle-outbox.json"
     retired_outbox.write_text("{}")
     old_retired_tmp = _leftover(retired_outbox, f"{retired_outbox.name}.{HEX}.tmp", older=True)
+    _age(old_retired_tmp, old_ns)
     newer_retired_tmp = _leftover(retired_outbox, f"{retired_outbox.name}.{'d' * 32}.tmp", older=False)
 
     active_binding = {
@@ -300,10 +303,12 @@ def test_paper_fleet_reconciler_sweeps_retired_binding_temps_only(tmp_path):
     active_outbox = tmp_path / f"{_binding_state_filename('rb-active')}.lifecycle-outbox.json"
     active_outbox.write_text("{}")
     active_tmp = _leftover(active_outbox, f"{active_outbox.name}.{HEX}.tmp", older=True)
+    _age(active_tmp, old_ns)
 
     acct_file = tmp_path / paper_account_state_filename(active_binding)
     acct_file.write_text("{}")
     acct_tmp = _leftover(acct_file, f"{acct_file.name}.{HEX}.tmp", older=True)
+    _age(acct_tmp, old_ns)
 
     removed = reconciler._sweep_inactive_binding_stale_temps(
         desired_bindings={"rb-active": active_binding},
@@ -315,6 +320,51 @@ def test_paper_fleet_reconciler_sweeps_retired_binding_temps_only(tmp_path):
     assert newer_retired_tmp.exists()
     assert active_tmp.exists()
     assert acct_tmp.exists()
+
+
+def test_paper_fleet_reconciler_preserves_recent_pending_and_unverifiable_temps(tmp_path):
+    import time
+    from services.paper_fleet_reconciler.paper_fleet_reconciler import (
+        PaperFleetReconciler,
+    )
+
+    now_ns = time.time_ns()
+    recent_ns = now_ns - 3600 * 10**9
+    old_ns = now_ns - 48 * 3600 * 10**9
+    reconciler = PaperFleetReconciler(performance_state_root=str(tmp_path), poll_interval_seconds=999)
+
+    retired_name = "rb-f1a24f4787b54d8285ebd7426e6c2f71-b3128d498c84.json"
+    retired_outbox = tmp_path / f"{retired_name}.lifecycle-outbox.json"
+    retired_outbox.write_text(json.dumps({"schema_version": "paper_lifecycle_telemetry_outbox.v1", "pending": []}))
+    _age(retired_outbox, now_ns)
+
+    recent_corrupt = tmp_path / f"{retired_outbox.name}.{HEX}.tmp"
+    recent_corrupt.write_text("partial")
+    _age(recent_corrupt, recent_ns)
+
+    old_pending = tmp_path / f"{retired_outbox.name}.{'a' * 32}.tmp"
+    old_pending.write_text(json.dumps({"schema_version": "paper_lifecycle_telemetry_outbox.v1", "pending": [{"event_id": "e1"}]}))
+    _age(old_pending, old_ns)
+
+    absent_name = "rb-11111111111141118111111111111111-111111111111.json.lifecycle-outbox.json"
+    absent_pending = tmp_path / f"{absent_name}.{'b' * 32}.tmp"
+    absent_pending.write_text(json.dumps({"schema_version": "paper_lifecycle_telemetry_outbox.v1", "pending": [{"event_id": "e2"}]}))
+    _age(absent_pending, old_ns)
+
+    old_unknown = tmp_path / f"{retired_outbox.name}.{'c' * 32}.tmp"
+    old_unknown.write_text(json.dumps({"unverifiable": True}))
+    _age(old_unknown, old_ns)
+
+    removed = reconciler._sweep_inactive_binding_stale_temps(
+        desired_bindings={},
+        active_ids=set(),
+        now_ns=now_ns,
+    )
+    assert removed == []
+    assert recent_corrupt.exists()
+    assert old_pending.exists()
+    assert absent_pending.exists()
+    assert old_unknown.exists()
 
 
 def test_removal_report_visible_at_default_log_level_in_deployment_and_drift(tmp_path):

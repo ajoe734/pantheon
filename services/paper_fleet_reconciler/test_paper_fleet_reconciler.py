@@ -489,6 +489,8 @@ class TestPaperFleetReconcilerEnvBuilder(unittest.TestCase):
                 books.write_text("{}")
                 tmp = state.with_name(f"{state.name}.{uuid.uuid4().hex}.tmp")
                 tmp.write_text("orphan")
+                old_ns = time.time_ns() - 48 * 3600 * 10**9
+                os.utime(tmp, ns=(old_ns, old_ns))
                 return [state, outbox, books, tmp]
 
             retired = files("retired-clean")
@@ -525,6 +527,177 @@ class TestPaperFleetReconcilerEnvBuilder(unittest.TestCase):
                 [],
             )
             self.assertTrue(all(p.exists() for p in again))
+
+    def test_retired_cleanup_preserves_recent_pending_and_unverifiable_temps(self) -> None:
+        from paper_fleet_reconciler import PaperFleetReconciler, _binding_state_filename
+
+        now_ns = time.time_ns()
+        recent_ns = now_ns - 3600 * 10**9
+        old_ns = now_ns - 48 * 3600 * 10**9
+
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            recon = PaperFleetReconciler(
+                performance_state_root=str(root), poll_interval_seconds=999
+            )
+
+            # 1. Retired binding with 1h recent corrupt temp -> temp AND real files kept
+            s1 = root / _binding_state_filename("retired-recent")
+            o1 = s1.with_name(s1.name + ".lifecycle-outbox.json")
+            s1.write_text(json.dumps({"pending_fill_publications": []}))
+            o1.write_text(json.dumps({"pending": []}))
+            t1 = s1.with_name(f"{o1.name}.{uuid.uuid4().hex}.tmp")
+            t1.write_text("{partial")
+            os.utime(t1, ns=(recent_ns, recent_ns))
+
+            # 2. Retired binding with 48h valid state temp containing unsent data -> kept
+            s2 = root / _binding_state_filename("retired-state-pending")
+            o2 = s2.with_name(s2.name + ".lifecycle-outbox.json")
+            s2.write_text(json.dumps({"pending_fill_publications": []}))
+            o2.write_text(json.dumps({"pending": []}))
+            t2 = s2.with_name(f"{s2.name}.{uuid.uuid4().hex}.tmp")
+            t2.write_text(json.dumps({"pending_fill_publications": [{"fill_id": "f1"}]}))
+            os.utime(t2, ns=(old_ns, old_ns))
+
+            # 3. Retired binding with 48h unknown-schema outbox temp -> kept
+            s3 = root / _binding_state_filename("retired-unknown")
+            o3 = s3.with_name(s3.name + ".lifecycle-outbox.json")
+            s3.write_text(json.dumps({"pending_fill_publications": []}))
+            o3.write_text(json.dumps({"pending": []}))
+            t3 = s3.with_name(f"{o3.name}.{uuid.uuid4().hex}.tmp")
+            t3.write_text(json.dumps({"unknown": 1}))
+            os.utime(t3, ns=(old_ns, old_ns))
+
+            excluded = [
+                _make_binding("retired-recent", status="retired"),
+                _make_binding("retired-state-pending", status="retired"),
+                _make_binding("retired-unknown", status="retired"),
+            ]
+            # Adopt retired-state-pending so state is included in cleanup targets.
+            from paper_fleet_reconciler import paper_account_identity, paper_account_state_filename
+
+            account_path = root / paper_account_state_filename(excluded[1])
+            account_path.write_text(json.dumps({
+                "schema_version": "paper_performance_ledger.v1",
+                "paper_account": paper_account_identity(excluded[1]),
+                "binding_lineage": ["retired-state-pending"],
+            }))
+
+            removed = recon._cleanup_retired_state_files(
+                excluded, desired_ids=set(), active_ids=set()
+            )
+            self.assertEqual(removed, [])
+            for p in (s1, o1, t1, s2, o2, t2, s3, o3, t3):
+                self.assertTrue(p.exists(), p)
+
+    def test_reconcile_once_preserves_admitted_pending_outbox_temps_and_reclaims_safe_old_temps(self) -> None:
+        from paper_fleet_reconciler import PaperFleetReconciler, _binding_state_filename
+        from services.execution.lean_runtime.paper_runtime import LifecycleTelemetryOutbox
+        from services.trade_journey.correlation_envelope import mint_trade_envelope
+
+        now_ns = time.time_ns()
+        recent_ns = now_ns - 3600 * 10**9
+        old_ns = now_ns - 48 * 3600 * 10**9
+
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            seed_outbox_path = root / "seed-lifecycle-outbox.json"
+            outbox = LifecycleTelemetryOutbox(seed_outbox_path)
+            env = mint_trade_envelope(
+                {"tenant_id": "default", "environment": "paper"},
+                producer="paper_runtime",
+                now="2026-12-25T00:00:00Z",
+            )
+            payload = {
+                "event_id": env["event_id"],
+                "aggregate_type": "trade_journey",
+                "aggregate_id": env["journey_id"],
+                "sequence_no": 1,
+                "causal_parent_id": env["causation_event_id"],
+                "correlation_envelope": env,
+            }
+            checkpoint = {
+                "sequence_no": 1,
+                "event_id": env["event_id"],
+                "correlation_envelope": env,
+            }
+            outbox.admit(payload=payload, journey_id=env["journey_id"], checkpoint=checkpoint)
+            pending_bytes = seed_outbox_path.read_bytes()
+            seed_outbox_path.unlink()
+
+            # Scenario A: retired binding with ABSENT real outbox, 1h & 48h pending=1 temps
+            retired_id = "retired-admitted-pending"
+            retired_base = _binding_state_filename(retired_id)
+            retired_outbox_name = f"{retired_base}.lifecycle-outbox.json"
+            ret_recent_pending = root / f"{retired_outbox_name}.{uuid.uuid4().hex}.tmp"
+            ret_recent_pending.write_bytes(pending_bytes)
+            os.utime(ret_recent_pending, ns=(recent_ns, recent_ns))
+            ret_old_pending = root / f"{retired_outbox_name}.{uuid.uuid4().hex}.tmp"
+            ret_old_pending.write_bytes(pending_bytes)
+            os.utime(ret_old_pending, ns=(old_ns, old_ns))
+
+            # Scenario B: inactive binding with NEWER empty real outbox, 1h & 48h pending=1 temps
+            inactive_id = "inactive-newer-real"
+            inactive_base = _binding_state_filename(inactive_id)
+            inactive_outbox = root / f"{inactive_base}.lifecycle-outbox.json"
+            inactive_outbox.write_text(
+                json.dumps({"schema_version": "paper_lifecycle_telemetry_outbox.v1", "pending": []})
+            )
+            os.utime(inactive_outbox, ns=(now_ns, now_ns))
+            ina_recent_pending = root / f"{inactive_outbox.name}.{uuid.uuid4().hex}.tmp"
+            ina_recent_pending.write_bytes(pending_bytes)
+            os.utime(ina_recent_pending, ns=(recent_ns, recent_ns))
+            ina_old_pending = root / f"{inactive_outbox.name}.{uuid.uuid4().hex}.tmp"
+            ina_old_pending.write_bytes(pending_bytes)
+            os.utime(ina_old_pending, ns=(old_ns, old_ns))
+
+            # Extra safety checks in same reconcile_once:
+            # 1h corrupt temp (older than newer real file) -> KEPT
+            ina_recent_corrupt = root / f"{inactive_outbox.name}.{uuid.uuid4().hex}.tmp"
+            ina_recent_corrupt.write_text("{corrupt")
+            os.utime(ina_recent_corrupt, ns=(recent_ns, recent_ns))
+            # 48h valid unknown-schema temp -> KEPT
+            ina_old_unknown = root / f"{inactive_outbox.name}.{uuid.uuid4().hex}.tmp"
+            ina_old_unknown.write_text(json.dumps({"unverifiable": True}))
+            os.utime(ina_old_unknown, ns=(old_ns, old_ns))
+            # 48h corrupt temp & 48h valid empty-pending temp -> BOTH REMOVED
+            ina_old_corrupt = root / f"{inactive_outbox.name}.{uuid.uuid4().hex}.tmp"
+            ina_old_corrupt.write_text("{truncated")
+            os.utime(ina_old_corrupt, ns=(old_ns, old_ns))
+            ina_old_empty = root / f"{inactive_outbox.name}.{uuid.uuid4().hex}.tmp"
+            ina_old_empty.write_text(
+                json.dumps({"schema_version": "paper_lifecycle_telemetry_outbox.v1", "pending": []})
+            )
+            os.utime(ina_old_empty, ns=(old_ns, old_ns))
+
+            retired_binding = _make_binding(retired_id, status="retired")
+
+            class _FullFleetReconciler(PaperFleetReconciler):
+                def _fetch_fleet_state(inner_self):
+                    return ([], {retired_id}, [retired_binding])
+
+                def _fetch_runtime_summaries(inner_self):
+                    return []
+
+            recon = _FullFleetReconciler(
+                performance_state_root=str(root),
+                poll_interval_seconds=999,
+                leader_store=_unit_leader_store(),
+            )
+            recon.reconcile_once()
+
+            for keep in (
+                ret_recent_pending,
+                ret_old_pending,
+                inactive_outbox,
+                ina_recent_pending,
+                ina_old_pending,
+                ina_recent_corrupt,
+                ina_old_unknown,
+            ):
+                self.assertTrue(keep.exists(), keep)
+            self.assertFalse(ina_old_corrupt.exists())
+            self.assertFalse(ina_old_empty.exists())
 
     def test_retirement_keeps_legacy_ledger_until_successor_adopts(self) -> None:
         from paper_fleet_reconciler import PaperFleetReconciler, _binding_state_filename
