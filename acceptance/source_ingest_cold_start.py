@@ -35,7 +35,7 @@ SCHEMA = "source_ingest_cold_start_acceptance.v1"
 REQUIRED_STARTS = 2
 MAX_APP_READY_S = 90.0
 MAX_RSS_MB = 3200.0  # the mother task's "about 3.2 GB" baseline, in the log's rss_mb unit
-# app_ready's log timestamp minus its process_age_s must be the container's StartedAt.
+# Each total's log timestamp minus its process_age_s must be the container's StartedAt.
 START_BINDING_TOLERANCE_S = 10.0
 STAGE_EVENT, TOTAL_EVENT = "source_ingest_startup_stage", "source_ingest_startup_total"
 # The three measured stages and the cost fields each must carry, besides elapsed_s, rss_before_mb and rss_mb.
@@ -46,6 +46,7 @@ COST_FIELDS = {
         "tickers", "date_dirs", "summary_hit_dates", "files_read", "bytes_read", "hashed_files", "hashed_bytes"),
 }
 REQUIRED_STAGES = ("module_import", *COST_FIELDS, "warm_controller_readback")
+SCOPES = ("runtime", "app_ready")  # the two clocks of one start
 CHECKS = ("app_ready_time", "startup_rss", "stage_errors", "unchanged_data_rehash")
 
 
@@ -83,40 +84,51 @@ def _startup_lines(text: str, problems: list[str]) -> list[tuple[float | None, d
 
 
 def _one_boot(lines, problems: list[str]) -> tuple[dict, dict, dict]:
-    """(stages, totals) of the single boot in ``lines``: module_import, stages, runtime total, app_ready total."""
+    """(stages, totals, total log times) of the single boot in ``lines``."""
     stages: dict[str, dict] = {}
     totals: dict[str, dict] = {}
-    times: dict[str, float | None] = {}
+    total_times: dict[str, float | None] = {}
     for at, line in lines:
-        key = str(line.get("scope" if line["event"] == TOTAL_EVENT else "stage"))
-        target = totals if line["event"] == TOTAL_EVENT else stages
-        if key in target:
-            problems.append(f"repeated_{'total' if target is totals else 'stage'}:{key}")
+        is_total = line["event"] == TOTAL_EVENT
+        kind = "total" if is_total else "stage"
+        key = line.get("scope" if is_total else "stage")
+        if not isinstance(key, str) or not key.strip() or (is_total and key not in SCOPES):
+            problems.append(f"invalid_{'scope' if is_total else 'stage_name'}")
             continue
-        if target is stages:
+        target = totals if is_total else stages
+        if key in target:
+            problems.append(f"repeated_{kind}:{key}")
+            continue
+        if not is_total:
             if totals or (key == "module_import") != (not stages):
                 problems.append("lines_out_of_order")
         elif key == "app_ready" and "runtime" not in totals:
             problems.append("lines_out_of_order")
         target[key] = line
-        times[key] = at
+        if is_total:
+            total_times[key] = at
     for name in REQUIRED_STAGES:
         if name not in stages:
             problems.append(f"missing_stage:{name}")
-    for scope in ("runtime", "app_ready"):
+    for scope in SCOPES:
         if scope not in totals:
             problems.append(f"missing_total:{scope}")
-    return stages, totals, times
+    return stages, totals, total_times
 
 
 def _check_numbers(stages: dict, totals: dict, problems: list[str]) -> None:
-    for name in REQUIRED_STAGES:
-        if name not in stages:
-            continue
-        for field in ("elapsed_s", "rss_mb", *(("rss_before_mb",) if name != "module_import" else ()),
-                      *COST_FIELDS.get(name, ())):
-            if not _is_number(stages[name].get(field)):
+    # Every stage, not only the required ones: any of them can hold the start's time or memory peak.
+    for name, line in stages.items():
+        for field in ("elapsed_s", "rss_mb", *(("rss_before_mb",) if name != "module_import" else ())):
+            if not _is_number(line.get(field)):
                 problems.append(f"invalid_or_missing:{name}.{field}")
+        for field in COST_FIELDS.get(name, ()):
+            if not (isinstance(line.get(field), int) and _is_number(line[field])):
+                problems.append(f"invalid_or_missing:{name}.{field}")
+    authority = stages.get("warm_instrument_authority", {})
+    hits, dates = authority.get("summary_hit_dates"), authority.get("date_dirs")
+    if _is_number(hits) and _is_number(dates) and hits > dates:
+        problems.append("more_summary_hits_than_date_dirs")
     for scope, line in totals.items():
         for field in ("total_s", "rss_mb", "process_age_s"):
             if not _is_number(line.get(field)):
@@ -126,8 +138,32 @@ def _check_numbers(stages: dict, totals: dict, problems: list[str]) -> None:
     expected = {"runtime": runtime_stages,
                 "app_ready": {name: line.get("elapsed_s") for name, line in stages.items() if name == "module_import"}}
     for scope, line in totals.items():
-        if scope in expected and line.get("stages_s") != expected[scope]:
+        if line.get("stages_s") != expected[scope]:
             problems.append(f"total_does_not_match_stages:{scope}")
+
+
+def _check_binding(lines, totals: dict, total_times: dict, started: float | None, problems: list[str]) -> None:
+    """Both totals, and every startup line's docker timestamp, must belong to the start in identity.json."""
+    stamps = [at for at, _ in lines]
+    if totals and (started is None or None in stamps):
+        problems.append("log_not_bound_to_start")
+    ready = total_times.get("app_ready")
+    if started is not None and any(
+            at is not None and (at < started - START_BINDING_TOLERANCE_S
+                                or (ready is not None and at > ready + START_BINDING_TOLERANCE_S))
+            for at in stamps):
+        problems.append("line_outside_the_start")
+    for scope, line in totals.items():
+        logged, age = total_times.get(scope), line.get("process_age_s")
+        if not _is_number(age):
+            problems.append("log_not_bound_to_start")
+        elif logged is not None and started is not None and abs(logged - age - started) > START_BINDING_TOLERANCE_S:
+            problems.append("log_is_from_another_start")
+    runtime, app = totals.get("runtime", {}), totals.get("app_ready", {})
+    for field, problem in (("total_s", "app_ready_shorter_than_runtime"),
+                           ("process_age_s", "app_ready_younger_than_runtime")):
+        if _is_number(runtime.get(field)) and _is_number(app.get(field)) and app[field] < runtime[field]:
+            problems.append(problem)
 
 
 def _read_start(directory: Path) -> dict:
@@ -140,10 +176,12 @@ def _read_start(directory: Path) -> dict:
     identity = identity if isinstance(identity, dict) else {}
     for field in ("container_id", "started_at", "image_id", "revision"):
         value = identity.get(field)
-        start[field] = value if isinstance(value, str) and value.strip() else None
+        start[field] = (value.strip() or None) if isinstance(value, str) else None
         if start[field] is None:
             problems.append(f"missing_identity:{field}")
     started = start["started_epoch"] = _time(start["started_at"])
+    if start["started_at"] is not None and started is None:
+        problems.append("invalid_identity:started_at")
     try:
         text = (directory / "startup.log").read_text(encoding="utf-8", errors="replace")
     except OSError:
@@ -155,19 +193,9 @@ def _read_start(directory: Path) -> dict:
         # Which values belong to this start cannot be told: take none of them.
         problems.append("more_than_one_boot_in_log")
         return start
-    stages, totals, times = _one_boot(lines, problems)
+    stages, totals, total_times = _one_boot(lines, problems)
     _check_numbers(stages, totals, problems)
-
-    app = totals.get("app_ready", {})
-    if app:
-        logged = times.get("app_ready")
-        if logged is None or started is None or not _is_number(app.get("process_age_s")):
-            problems.append("log_not_bound_to_start")
-        elif abs(logged - app["process_age_s"] - started) > START_BINDING_TOLERANCE_S:
-            problems.append("log_is_from_another_start")
-        runtime_s = totals.get("runtime", {}).get("total_s")
-        if _is_number(runtime_s) and _is_number(app.get("total_s")) and app["total_s"] < runtime_s:
-            problems.append("app_ready_shorter_than_runtime")
+    _check_binding(lines, totals, total_times, started, problems)
 
     authority = stages.get("warm_instrument_authority")
     start["stages"] = {name: {k: v for k, v in line.items() if k not in ("event", "stage")}
@@ -203,13 +231,19 @@ def _checks(judged: list[dict], incomplete: bool) -> dict[str, str]:
     failed, unknown = False, incomplete
     for start in judged[1:]:
         summary = start.get("summary") or {}
-        hashed, read = summary.get("hashed_bytes"), summary.get("files_read")
-        if summary.get("summary") != "loaded" or not (_is_number(hashed) and _is_number(read)):
+        values = [summary.get(key) for key in (
+            "hashed_bytes", "hashed_files", "files_read", "date_dirs", "summary_hit_dates")]
+        if summary.get("summary") != "loaded" or not all(_is_number(v) for v in values):
             unknown = True
-        elif hashed > 0 and read == 0:
-            failed = True  # everything hashed matched: unchanged data was hashed again
-        elif hashed > 0:
-            unknown = True  # some files changed: the log cannot separate them from unchanged ones
+            continue
+        hashed_bytes, hashed_files, read, dates, hits = values
+        if dates == 0 or hits == 0:
+            unknown = True  # no stored data, or an empty summary: nothing shows unchanged data being skipped
+        if hashed_bytes > 0 or hashed_files > 0:
+            if read == 0:
+                failed = True  # everything hashed matched: unchanged data was hashed again
+            else:
+                unknown = True  # some files changed: the log cannot separate them from unchanged ones
     checks["unchanged_data_rehash"] = _verdict(failed, unknown)
     return checks
 
@@ -253,7 +287,7 @@ def evaluate(receipts: str | Path, *, image_id: str, revision: str | None = None
             "starts_given": len(starts), "starts_judged": len(judged), "starts_required": REQUIRED_STARTS,
             "judged_without_problems": sum(1 for s in judged if not s["problems"]),
         },
-        "versions": [{"image_id": image, "revision": rev, "starts": names, "judged": image == image_id}
+        "versions": [{"image_id": image, "revision": rev, "starts": names, "judged": image in (image_id, None)}
                      for (image, rev), names in versions.items()],
         "starts": starts,
         "not_proven_by_this_check": [

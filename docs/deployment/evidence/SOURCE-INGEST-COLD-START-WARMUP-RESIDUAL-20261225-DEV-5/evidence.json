@@ -3,7 +3,7 @@
   "mother_task_id": "SOURCE-INGEST-COLD-START-WARMUP-RESIDUAL-20261225",
   "owner": "Claude",
   "reviewer": "Antigravity2",
-  "base": "origin/dev f8203388e5",
+  "base": "origin/dev fbaca458a1",
   "production_code_changed": false,
   "hosted_behavior_claimed": false,
   "manifest_sync_required": false,
@@ -13,8 +13,8 @@
   "verification": {
     "environment": "shared development host, temporary venv from dependencies/locks/services-source_ingestion.txt, throwaway local postgres:16-alpine container (stopped afterwards)",
     "results": [
-      "test_cold_start_construction_stages + test_cold_start_stage_bounds + test_cold_start_warmup_scaling + acceptance/test_source_ingest_cold_start, with SOURCE_INGEST_TEST_POSTGRES_DSN: 163 passed, 1 skipped (object tenants cannot parent evidence items in either mode)",
-      "acceptance/test_source_ingest_cold_start.py after its last edit, with an unreachable DATABASE_URL in the environment: 51 passed",
+      "test_cold_start_construction_stages + test_cold_start_stage_bounds + test_cold_start_warmup_scaling + test_schedule_store_load_bound + acceptance/test_source_ingest_cold_start, with SOURCE_INGEST_TEST_POSTGRES_DSN: 199 passed, 1 skipped (object tenants cannot parent evidence items in either mode)",
+      "acceptance/test_source_ingest_cold_start.py alone: 80 passed (includes python3 -I subprocess runs of the command with --revision: exit 0 passed, exit 1 failed)",
       "scripts/ci_test_inventory.py check: ok"
     ],
     "not_run": "the rest of services/source_ingestion (no production file changed); CI runs it"
@@ -24,7 +24,7 @@
     "app_ready_total_s_max": 90.0,
     "rss_mb_max": 3200.0,
     "rss_basis": "highest rss_mb or rss_before_mb in the start's stage and total lines; the mother task's 'about 3.2 GB' taken as 3200 in the log's unit (MiB), the stricter reading",
-    "second_start": "every judged start after the earliest must load the summary; hashed_bytes > 0 with files_read 0 fails, with files_read > 0 is unproven",
+    "second_start": "every judged start after the earliest must load a non-empty summary with at least one hit; hashed_bytes or hashed_files > 0 fails with files_read 0 and is unproven with files_read > 0",
     "judged_set": "every start of --image-id, two or more, all of which must meet the thresholds; other images are listed apart"
   },
   "brief_checklist": {
@@ -51,5 +51,17 @@
     "The check cannot tell that a start was left out of the receipts.",
     "The source-ingest image carries no git revision label, so revision is the coordinator's deployment record; image_id is what docker reports."
   ],
-  "return_to": "SOURCE-INGEST-COLD-START-WARMUP-RESIDUAL-20261225: after merge the coordinator captures identity.json and startup.log for two starts of one image (each log before the next recreate, as recreate drops it), runs the command, reads /readyz, and adds the pre-change deployment-image measurement. Stage bounds and receipt retention stay open there."
+  "return_to": "SOURCE-INGEST-COLD-START-WARMUP-RESIDUAL-20261225: after merge the coordinator captures identity.json and startup.log for two starts of one image (each log before the next recreate, as recreate drops it), runs the command, reads /readyz, and adds the pre-change deployment-image measurement. Stage bounds and receipt retention stay open there.",
+  "review_round_1": {
+    "reviewer": "Antigravity2",
+    "reviewed_head": "3ef1eb9aa7",
+    "verdict": "reopen",
+    "findings_addressed": {
+      "1_unchecked_stages_and_counters": "elapsed_s and RSS checked on every stage; cost counters must be non-negative integers; summary_hit_dates > date_dirs rejected",
+      "2_start_binding": "both totals bound to started_at; every startup line needs a docker timestamp within this start; runtime age/time must not exceed app_ready; empty stage and unknown scope rejected",
+      "3_rehash_false_pass": "hashed_files or hashed_bytes counts as hashing; zero date_dirs or zero summary hits is unproven",
+      "4_identity_and_versions": "identity values stripped; unparseable started_at named; versions[].judged matches starts[].judged",
+      "5_regressions": "counterexamples and CLI subprocess tests added; schedule store load bound test added to the batch"
+    }
+  }
 }

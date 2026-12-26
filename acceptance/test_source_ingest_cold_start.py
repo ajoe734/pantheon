@@ -109,6 +109,16 @@ def _edit(name, field, value):
     return change
 
 
+def _extra_stage(**values):
+    """A stage outside the required five, as the runtime writes several."""
+    def change(lines):
+        line = {"event": judge.STAGE_EVENT, "stage": "evidence_repository", "elapsed_s": 1.0, "rss_mb": 500.0,
+                "rss_before_mb": 75.0, **values}
+        lines[-2]["stages_s"][str(line["stage"])] = line["elapsed_s"]
+        return lines[:1] + [line] + lines[1:]
+    return change
+
+
 @pytest.mark.parametrize("change,reason", [
     (_drop("app_ready"), "missing_total:app_ready"),
     (_drop("runtime"), "missing_total:runtime"),
@@ -138,6 +148,19 @@ def _edit(name, field, value):
     (_edit("warm_instrument_authority", "hashed_bytes", True),
      "invalid_or_missing:warm_instrument_authority.hashed_bytes"),
     (_edit("schedule_store", "bytes", float("inf")), "invalid_or_missing:schedule_store.bytes"),
+    (_edit("schedule_store", "receipts", 3.5), "invalid_or_missing:schedule_store.receipts"),
+    (_edit("warm_instrument_authority", "summary_hit_dates", 5), "more_summary_hits_than_date_dirs"),
+    (_edit("warm_controller_readback", "elapsed_s", None), "invalid_or_missing:warm_controller_readback.elapsed_s"),
+    (_edit("warm_controller_readback", "rss_mb", None), "invalid_or_missing:warm_controller_readback.rss_mb"),
+    (_extra_stage(rss_mb="3297"), "invalid_or_missing:evidence_repository.rss_mb"),
+    (_extra_stage(rss_before_mb=None), "invalid_or_missing:evidence_repository.rss_before_mb"),
+    (_extra_stage(elapsed_s=-1), "invalid_or_missing:evidence_repository.elapsed_s"),
+    (_extra_stage(stage=None), "invalid_stage_name"),
+    (_extra_stage(stage=""), "invalid_stage_name"),
+    (_edit("runtime", "scope", None), "invalid_scope"),
+    (lambda lines: [*lines, {**lines[-1], "scope": "extra"}], "invalid_scope"),
+    (_edit("runtime", "process_age_s", None), "log_not_bound_to_start"),
+    (_edit("runtime", "process_age_s", 41.0), "app_ready_younger_than_runtime"),
 ])
 def test_missing_repeated_interleaved_or_invalid_evidence_is_unproven(tmp_path, change, reason):
     _write(tmp_path, "a", _lines())
@@ -187,6 +210,91 @@ def test_both_sides_of_each_threshold(tmp_path, kwargs, check, status):
     report = _two(tmp_path, second=_lines(**kwargs))
     assert report["checks"][check] == status
     assert report["status"] == status and report["exit_code"] == (0 if status == "passed" else 1)
+
+
+def test_a_non_required_stage_is_accepted_and_its_rss_is_judged(tmp_path):
+    report = _two(tmp_path, second=_extra_stage(rss_mb=3297.0)(_lines()))
+    assert report["reasons"] == [] and report["starts"][1]["max_rss_mb"] == 3297.0
+    assert report["status"] == report["checks"]["startup_rss"] == "failed"
+
+
+def _restamp(path: Path, chosen, stamp) -> None:
+    rows = [row.partition(" ") for row in path.read_text().splitlines()]
+    path.write_text("".join(
+        (f"{stamp(at)} {body}" if chosen(json.loads(body)) else f"{at} {body}") + "\n" for at, _, body in rows))
+
+
+@pytest.mark.parametrize("stamp,reason", [
+    (lambda at: _iso(EPOCH + 40.0), "b:line_outside_the_start"),  # an hour before this start
+    (lambda at: _iso(EPOCH + 7200.0), "b:line_outside_the_start"),  # after this start was ready
+    (lambda at: "", "b:log_not_bound_to_start"),
+])
+def test_stage_lines_spliced_from_another_start_are_rejected(tmp_path, stamp, reason):
+    _two(tmp_path)
+    _restamp(tmp_path / "b" / "startup.log", lambda line: line.get("scope") != "app_ready", stamp)
+    report = judge.evaluate(tmp_path, image_id=IMAGE)
+    assert report["status"] == "unproven" and reason in report["reasons"]
+
+
+def test_a_runtime_total_from_another_start_is_rejected(tmp_path):
+    _two(tmp_path)
+    _restamp(tmp_path / "b" / "startup.log", lambda line: line.get("scope") == "runtime",
+             lambda at: _iso(EPOCH + 3600 + 20.0))
+    assert "b:log_is_from_another_start" in judge.evaluate(tmp_path, image_id=IMAGE)["reasons"]
+
+
+def _authority(**values):
+    lines = _lines()
+    next(x for x in lines if x.get("stage") == "warm_instrument_authority").update(values)
+    return lines
+
+
+@pytest.mark.parametrize("values,status", [
+    ({"summary_hit_dates": 0}, "unproven"),  # an empty summary loaded
+    ({"date_dirs": 0, "summary_hit_dates": 0}, "unproven"),
+    ({"hashed_files": 1}, "failed"),
+    ({"hashed_files": 1, "files_read": 1}, "unproven"),
+    ({"hashed_bytes": 9}, "failed"),
+    ({"summary_hit_dates": 1, "files_read": 1}, "passed"),  # one new date arrived
+])
+def test_a_later_start_must_show_unchanged_data_was_skipped(tmp_path, values, status):
+    report = _two(tmp_path, second=_authority(**values))
+    assert report["reasons"] == []
+    assert report["status"] == report["checks"]["unchanged_data_rehash"] == status
+
+
+def test_identity_is_compared_without_surrounding_space(tmp_path):
+    report = _two(tmp_path, started=EPOCH, container="c1 ", image=f" {IMAGE}")
+    assert "same_start_given_twice" in report["reasons"] and report["starts"][1]["container_id"] == "c1"
+
+
+def test_an_unreadable_start_time_is_named_even_without_a_log(tmp_path):
+    _two(tmp_path)
+    identity = tmp_path / "b" / "identity.json"
+    identity.write_text(json.dumps({**json.loads(identity.read_text()), "started_at": "yesterday"}))
+    (tmp_path / "b" / "startup.log").unlink()
+    assert "b:invalid_identity:started_at" in judge.evaluate(tmp_path, image_id=IMAGE)["reasons"]
+
+
+def test_an_unidentified_image_is_judged_in_every_part_of_the_report(tmp_path):
+    report = _two(tmp_path, image="")
+    assert [start["judged"] for start in report["starts"]] == [True, True]
+    assert [(v["image_id"], v["judged"]) for v in report["versions"]] == [(IMAGE, True), (None, True)]
+    assert report["denominator"]["starts_judged"] == 2
+
+
+@pytest.mark.parametrize("app_s,status,code", [(40.0, "passed", 0), (91.0, "failed", 1)])
+def test_the_command_run_as_documented(tmp_path, app_s, status, code):
+    _two(tmp_path, second=_lines(app_s=app_s))
+    done = subprocess.run(
+        [sys.executable, "-I", str(REPO / "acceptance" / "source_ingest_cold_start.py"), str(tmp_path),
+         "--image-id", IMAGE, "--revision", SHA], capture_output=True, text=True, timeout=60)
+    assert done.returncode == code, done.stderr
+    report = json.loads(done.stdout)
+    assert (report["schema_version"], report["status"], report["exit_code"]) == (judge.SCHEMA, status, code)
+    assert set(report) == {"schema_version", "status", "exit_code", "reasons", "checks", "thresholds",
+                           "denominator", "versions", "starts", "not_proven_by_this_check"}
+    assert set(report["checks"]) == set(judge.CHECKS)
 
 
 def test_a_failed_stage_fails_even_when_app_ready_was_logged(tmp_path):
