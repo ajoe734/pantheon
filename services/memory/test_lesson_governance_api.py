@@ -2154,15 +2154,20 @@ def test_cycle_identity_reads_approvals_only_with_the_read_role_and_cannot_decid
     assert decide.status_code == 403 and _state(cid) == "endorsed"
 
 
-@pytest.mark.parametrize("scenario", ["journal_down", "no_review", "valid"])
-def test_four_existing_human_endorsements(rows, monkeypatch, scenario):
-    """Synthetic rows only. No new decisions or risk turns during either cycle."""
+def _four_endorsements(rows, *, reviewed):
     originals = {}
     for index in range(4):
         cid = f"fixture-lesson-{index}"
         rows.endorse((cid, "fixture-trader", "legacy paper observation", "2099-01-01T00:00:00Z"),
-                     reviewed=scenario == "valid")
+                     reviewed=reviewed)
         originals[cid] = main._candidate_store().get(cid)
+    return originals
+
+
+@pytest.mark.parametrize("scenario", ["journal_down", "no_review", "valid"])
+def test_four_existing_human_endorsements(rows, monkeypatch, scenario):
+    """Synthetic rows only. No new decisions or risk turns during either cycle."""
+    originals = _four_endorsements(rows, reviewed=scenario == "valid")
 
     if scenario == "journal_down":
         def down(*_args):
@@ -2180,6 +2185,76 @@ def test_four_existing_human_endorsements(rows, monkeypatch, scenario):
         return
     assert all(r["status"] == "merged" for r in results), results
     assert rows.govern("fixture-trader")["results"] == []
+    assert len(main._persona_store().list(persona_id="fixture-trader")) == 4
+    for cid, original in originals.items():
+        assert _state(cid) == "merged"
+        assert _entry(cid).content["structured_payload"]["receipt"] == original["receipt"]
+
+
+@pytest.mark.parametrize("profile", ["core", "root"])
+def test_compose_journal_replays_endorsed_lessons_once(rows, monkeypatch, tmp_path, profile):
+    """Use the dev defaults for both services, including strict Telemetry authorization."""
+    from werkzeug.serving import make_server
+    from services.telemetry import main as telemetry
+
+    rendered = subprocess.run(
+        ["docker", "compose", "--env-file", "/dev/null", "--profile", profile,
+         "-f", "docker-compose.yml", "config", "--format", "json"],
+        cwd=Path(__file__).resolve().parents[2],
+        env={"PATH": os.environ["PATH"], "HOME": os.environ["HOME"], "PANTHEON_TENANT_ID": _ROW_TENANT},
+        capture_output=True, text=True, check=True, timeout=30,
+    )
+    services = json.loads(rendered.stdout)["services"]
+    memory = services["memory"]["environment"]
+    owner = services["telemetry"]["environment"]
+    token = "PANTHEON_TELEMETRY_SERVICE_TOKEN"
+    url = "PANTHEON_TELEMETRY_API_URL"
+    # Both apps share os.environ in this test. Check the independent renders before applying either.
+    assert memory[token] and memory[token] == owner[token]
+    assert memory[url] == f"http://telemetry:{owner['PORT']}"
+    assert owner["PANTHEON_TELEMETRY_AUTH_MODE"] == "strict"
+    monkeypatch.delenv("PANTHEON_TELEMETRY_SERVICE_URL", raising=False)
+    monkeypatch.setenv(token, memory[token])
+    for key in ("PANTHEON_TELEMETRY_AUTH_MODE", "PANTHEON_TELEMETRY_SERVICE_TENANTS"):
+        monkeypatch.setenv(key, owner[key])
+    monkeypatch.setattr(main, "_read_journal_episode", _REAL_READ_JOURNAL_EPISODE)
+    reads = []
+
+    def projection(episode_id, *, tenant_id, **kwargs):
+        reads.append((episode_id, tenant_id))
+        return JOURNAL[episode_id]
+
+    backend = SimpleNamespace(get_trade_episode_projection=projection)
+    monkeypatch.setattr(telemetry, "_get_service", lambda: backend)
+    originals = _four_endorsements(rows, reviewed=True)
+
+    def stores():
+        return {p.name: p.read_bytes() for p in tmp_path.glob("*.json")}
+
+    with make_server("127.0.0.1", 0, telemetry.app) as server:
+        monkeypatch.setenv(url, f"http://127.0.0.1:{server.server_port}")
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            before = stores()
+            with monkeypatch.context() as denied:
+                denied.setenv("PANTHEON_TELEMETRY_SERVICE_TENANTS", "another-tenant")
+                waiting = rows.govern("fixture-trader")["results"]
+            assert len(waiting) == 4 and all(r["status"] == "merge_waiting" and
+                                            "http_503:supporting_episodes_unavailable" in r["reason"] for r in waiting)
+            assert not reads and stores() == before
+
+            merged = rows.govern("fixture-trader")["results"]
+            assert len(merged) == 4 and all(r["status"] == "merged" for r in merged), merged
+            after = stores()
+            assert after.get("institutional_memory_entries.json") == before.get("institutional_memory_entries.json")
+            assert rows.govern("fixture-trader")["results"] == []
+            assert stores() == after
+            assert sorted(reads) == sorted((episode, _ROW_TENANT) for episode in JOURNAL)
+        finally:
+            server.shutdown()
+            thread.join(timeout=10)
+
     assert len(main._persona_store().list(persona_id="fixture-trader")) == 4
     for cid, original in originals.items():
         assert _state(cid) == "merged"
