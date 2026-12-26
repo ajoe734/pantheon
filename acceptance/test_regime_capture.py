@@ -6,7 +6,7 @@ from urllib.parse import parse_qs, urlsplit
 import pytest
 
 from acceptance import persona_day, regime_capture as tool, regime_hosted
-from acceptance.test_regime_hosted import DAY, PID, TENANT, capture  # noqa: F401 (fixture)
+from acceptance.test_regime_hosted import DAY, JOB, PID, TENANT, capture  # noqa: F401 (fixture)
 
 ORIGINALS = ("evaluations", "strategies", "roster", "runs")
 
@@ -166,6 +166,63 @@ def test_candidate_model_is_reported(world, tmp_path):
 def test_original_gaps(world, tmp_path, name, change, code):
     world.save(name, change(world.data[name]))
     assert_gap(world.run(tmp_path / "out"), tmp_path / "out", name, code)
+
+
+def with_second_persona(world, job="job-idle"):
+    """A second enrolled persona whose job has a complete listing with no runs."""
+    roster, listings = world.data["roster"], world.data["runs"]
+    row = {"id": "persona-idle", "tenantId": TENANT, "ownerLifecycleState": "paper_running"}
+    world.routes["/bff/personas"] = listing(world.routes["/bff/personas"]["items"] + [row])
+    world.save("roster", {"jobs": {**roster["jobs"], "persona-idle": job}})
+    world.save("runs", {**listings, "job-idle": {"entries": [], "total": 0, "hasMore": False}})
+
+
+def assert_roster_gap(world, out, checker="incomplete_roster"):
+    report = world.run(out)
+    assert report["missing"] == ["runs.incomplete_roster"] and not report["complete"]
+    kept = {name: json.loads((out / (name + ".json")).read_text(encoding="utf-8")) for name in ("roster", "runs")}
+    saved = {name: json.loads((world.root / (name + ".json")).read_text(encoding="utf-8")) for name in kept}
+    assert kept["runs"] == saved["runs"] and kept["roster"]["jobs"] == saved["roster"]["jobs"]  # never repaired
+    assert verdict(out)["reasons"] == [f"runs.{checker}"]
+
+
+def test_job_without_runs_is_part_of_a_complete_roster(world, tmp_path):
+    with_second_persona(world)
+    report = world.run(tmp_path / "out")
+    assert report["complete"] and report["missing"] == []
+    assert verdict(tmp_path / "out")["verdict"] == "passed"
+
+
+@pytest.mark.parametrize("change,checker", [
+    (lambda jobs, runs: (jobs, {"job-other": runs[JOB]}), "incomplete_roster"),  # same count and content, another key
+    (lambda jobs, runs: (jobs, {**runs, "job-extra": runs[JOB]}), "incomplete_roster"),
+    (lambda jobs, runs: ({"persona-other": JOB}, runs), "missing_or_invalid_field"),
+    (lambda jobs, runs: ({**jobs, "persona-other": "job-other"},
+                        {**runs, "job-other": {"entries": [], "total": 0, "hasMore": False}}), "incomplete_roster"),
+    (lambda jobs, runs: ({PID: ["not-a-job-id"]}, runs), "missing_or_invalid_field"),
+])
+def test_roster_and_runs_must_name_the_same_jobs(world, tmp_path, change, checker):
+    jobs, listings = change(world.data["roster"]["jobs"], world.data["runs"])
+    world.save("roster", {"jobs": jobs})
+    world.save("runs", listings)
+    assert_roster_gap(world, tmp_path / "out", checker)
+
+
+def test_missing_job_listing_is_a_gap(world, tmp_path):
+    with_second_persona(world)
+    world.save("runs", world.data["runs"])
+    assert_roster_gap(world, tmp_path / "out")
+
+
+def test_two_personas_sharing_a_job_is_a_gap(world, tmp_path):
+    with_second_persona(world, job=JOB)
+    world.save("runs", world.data["runs"])
+    assert_roster_gap(world, tmp_path / "out")
+
+
+def test_duplicate_persona_row_is_a_gap(world, tmp_path):
+    world.routes["/bff/personas"] = listing(world.routes["/bff/personas"]["items"] * 2)
+    assert_roster_gap(world, tmp_path / "out")
 
 
 def test_absent_original(world, tmp_path):
