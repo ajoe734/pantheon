@@ -325,3 +325,34 @@ def test_run_once_reports_degraded_and_opens_no_incident_when_open_incidents_omi
     assert posts == []
 
 
+
+def test_monitor_image_can_mint_without_installed_packages(tmp_path):
+    """Exercise the Dockerfile COPY set without the checkout or site-packages."""
+    import shutil
+    import subprocess
+
+    root = Path(__file__).resolve().parents[2]
+    for line in Path(__file__).with_name("Dockerfile").read_text().splitlines():
+        if line.startswith("COPY "):
+            _, *sources, target = line.split()
+            destination = tmp_path / Path(target).relative_to("/workspace")
+            if target.endswith("/"):
+                destination.mkdir(exist_ok=True)
+            for source in sources:
+                shutil.copy(root / source, destination)
+    subprocess.run(
+        [sys.executable, "-E", "-S", "-c", """
+from monitor_agent import source_headers
+from services.runtime_auth_inbound import validate_request_auth
+env = {
+    "PANTHEON_RUNTIME_AUTH_MODE": "strict",
+    "PANTHEON_RUNTIME_JWT_SECRET": "monitor-fixture",
+    "PANTHEON_TENANT_ID": "tenant-a",
+}
+header = source_headers(env)["runtime_status"]["Authorization"]
+ctx = validate_request_auth(authorization=header, env=env, required_roles=["operator"])
+assert ctx.actor_id == "monitor-agent" and ctx.roles == {"operator"}
+assert ctx.claims["tenant_id"] == "tenant-a"
+"""],
+        cwd=tmp_path, check=True, timeout=15,
+    )

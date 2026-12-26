@@ -681,6 +681,9 @@ class EnvironmentAgoraOperationalReadinessProvider:
         ]
         hydrated: List[Dict[str, Any]] = []
         for candidate in candidates:
+            tenant = self._binding_tenant(candidate)
+            if scope is not None and tenant and tenant != scope.tenant_id:
+                continue
             binding_id = _clean_text(candidate.get("binding_id"))
             if not binding_id:
                 continue

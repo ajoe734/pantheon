@@ -807,3 +807,45 @@ def test_operational_readiness_workshop_store_exception_reports_unavailable() ->
         assert surface["freshness"] == "unavailable"
         assert surface["count"] == 0
         assert surface["cursor"] is None
+
+
+def test_runtime_readiness_mints_scoped_credentials_for_each_route():
+    import os
+    from types import SimpleNamespace
+    from unittest.mock import patch
+    from services.runtime_auth_inbound import validate_request_auth
+    from .operational_readiness import EnvironmentAgoraOperationalReadinessProvider
+
+    env = {
+        "PANTHEON_RUNTIME_AUTH_MODE": "strict",
+        "PANTHEON_RUNTIME_JWT_SECRET": "readiness-fixture",
+        "PANTHEON_RUNTIME_JWT_AUDIENCE": "runtime",
+        "PANTHEON_RUNTIME_JWT_ISSUER": "fixture",
+        "PANTHEON_RUNTIME_MANAGER_TOKEN": "legacy:admin",
+        "PANTHEON_BFF_TENANT_ID": "tenant-a",
+    }
+    binding = {"binding_id": "a", "status": "active", "metadata": {"tenant_id": "tenant-a"}}
+    now = 1000
+
+    def read(url, headers, timeout):
+        nonlocal now
+        fleet = url.endswith("/desired-state?stage=paper")
+        role = "operator" if fleet else "viewer"
+        ctx = validate_request_auth(authorization=headers["Authorization"], required_roles=[role])
+        assert ctx.roles == {role}
+        assert headers["X-Tenant-Id"] == ctx.claims["tenant_id"] == "tenant-a"
+        assert ctx.claims["iat"] == now
+        now += 119
+        if fleet:
+            return {"bindings": [{"binding_id": "b", "tenant_id": "tenant-b"}, binding]}
+        assert url.endswith("/runtime-bindings/a")
+        return binding
+
+    with patch.dict(os.environ, env, clear=True), patch("time.time", lambda: now):
+        provider = EnvironmentAgoraOperationalReadinessProvider(
+            lambda: None, runtime_manager_url="http://runtime.test", http_get_json=read,
+        )
+        for _ in range(2):
+            assert provider._active_binding(SimpleNamespace(tenant_id="tenant-a")) == binding
+        with pytest.raises(ValueError, match="tenant"):
+            provider._active_binding(SimpleNamespace(tenant_id="tenant-b"))
