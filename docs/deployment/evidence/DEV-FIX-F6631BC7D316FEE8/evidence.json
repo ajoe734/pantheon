@@ -10,7 +10,9 @@
   "verification": [
     {"command": "pytest .orchestrator/rewrite/test_dev_plan.py -k held (before the fix)", "result": "4 failed with 'scope differs from worker request', 34 passed"},
     {"command": "PYTHONPATH=.orchestrator pytest .orchestrator/rewrite/test_dev_plan.py (after the fix)", "result": "741 passed, 37 skipped (adapter and legacy-board cases, environment not set)"},
-    {"command": "same suite with DEV_PLAN_BOARD_DIR set to installed adapter 1ae22de7558e", "result": "5 adapter cases (signed_source x3, refuses_unsafe_resume scope, anchor_pr_scope_request) fail; the same 5 fail on a clean origin/dev export"}
+    {"command": "same suite with DEV_PLAN_BOARD_DIR set to installed adapter 1ae22de7558e", "result": "5 adapter cases (signed_source x3, refuses_unsafe_resume scope, anchor_pr_scope_request) fail; the same 5 fail on a clean origin/dev export"},
+    {"command": "PYTHONPATH=.orchestrator:. pytest .orchestrator/rewrite/test_dev_plan.py (merge a7cd54bd98, includes 451c04c0bd)", "result": "741 passed, 37 skipped, exit 0"},
+    {"command": "pytest test_taiwan_official_connectors.py test_tw_official_chip_full_market.py -k 'recorded_chip_profiles_dispatch or run_date_is_not_used' (same merge)", "result": "2 passed, exit 0; these date cases failed the Smoke source ingestion step on PR head 3e70357f6d before 451c04c0bd"}
   ],
   "open_follow_up": {
     "summary": "The installed Supervisor adapter still refuses the origin card's resume after this fix.",
