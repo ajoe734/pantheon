@@ -4,7 +4,7 @@
   "original_task_id": "FINMIND-GATE-SCHEDULE-UNDER-CALLER-TIMEOUT-20261225",
   "owner": "Claude",
   "reviewer": "Antigravity",
-  "collected_at": "2026-12-26T06:47:25Z",
+  "collected_at": "2026-12-26T07:50:47Z",
   "hosted_acceptance": "not_proven",
   "hosted_writes": false,
   "triggered_or_deployed": false,
@@ -13,43 +13,193 @@
   "delivered": {
     "entry": "acceptance/finmind_schedule.py",
     "tests": "acceptance/test_finmind_schedule.py",
-    "command": "python3 -m acceptance.finmind_schedule --run-id <RUN> [--attempt <N>] --container-log <LOG> --container-inspect <INSPECT> --plan <PLAN> --watermark <MONTHLY_WM> --watermark <QUARTERLY_WM> [--harness <REPORT>]",
-    "exit_codes": {"0": "pass", "1": "fail", "2": "undeterminable"}
+    "command": "python3 -m acceptance.finmind_schedule --run-id <RUN> [--attempt <N>] --container-log <LOG> --container-inspect <INSPECT> --receipt <RECEIPT> --plan <PLAN> --watermark <MONTHLY_WM> --watermark <QUARTERLY_WM> [--harness <REPORT>]",
+    "exit_codes": {
+      "1": "fail",
+      "2": "undeterminable"
+    },
+    "pass_not_reported": "No existing output records the client wall time of a schedule call, so verdict is never pass; handler_checks carries the result of everything observable. --harness is required when memory.peak is at the limit."
   },
   "native_binding": {
-    "run_and_attempt": "GitHub run attempt record; tw-refresh-outcome artifact created inside that attempt window",
-    "same_refresh": "call_id of the three profile outcome files and steady-restore-check.json starts with the run id",
-    "call_timing": "stderr event active_universe_schedule (services/source_ingestion/routers/catalog_controller.py) with its docker log timestamp inside the run window",
-    "service_image": "docker inspect Image, Created and label org.opencontainers.image.revision; revision must contain 9721fff70d9df07ea7d6091510b38d584038a08c",
-    "caller_timeout": "scripts/deploy_nonprod_vm.sh request_json timeout=30.0 at the workflow head_sha",
-    "memory": "steady-restore-check.json bounded_runtime.memory_peak_bytes, memory_limit_bytes, oom_killed",
+    "run_and_attempt": "GitHub run attempt record (run_attempt required); tw-refresh-outcome artifact created inside that attempt window",
+    "same_refresh": "call_id <run_id>-<epoch>-<pid>-<rand> of the three profile outcome files and steady-restore-check.json with epoch inside the attempt window; outcome connector_id equals the profile",
+    "call_timing": "stderr event active_universe_schedule with enqueue=true, docker log timestamp at or after that profile call_id epoch and inside the run window",
+    "service_image": "~/pantheon-ci-deploy/deployment-receipts/dev/root/backend-components-receipt.json on the deploy host: status=passed, deployment_environment=dev, deploy_source_sha contains 9721fff70d9df07ea7d6091510b38d584038a08c, services.source-ingest.image_id equals docker inspect Image, matches_expected_image=true; inspect compose project=pantheon, service=source-ingest, PANTHEON_ENV=dev; OCI revision label cross-checked only when present",
+    "caller_timeout": "scripts/deploy_nonprod_vm.sh at the workflow head_sha: request_json default 30.0 and both schedule call sites (urlopen in the official cash pending binding, request_json in bounded dataset preparation)",
+    "memory": "steady-restore-check.json bounded_runtime; peak at limit with oom_killed=false is a peak_at_limit warning and then needs cgroup_memory_headroom_mb from scripts/measure_active_universe_schedule.py (current usage at measurement time, not the run's peak)",
     "gate_coverage": "POST /api/source-ingest/active-universe/plan connector_updates[].gate_coverage, computed at read time",
     "rotation_cursor": "GET /api/source-ingest/watermarks/{connector_id}; updated_at inside the run window"
   },
   "timing_scope": {
-    "inside_handler_total_ms": "connector config reads and enqueue_frontier replay (within enqueue_ms), lock wait, watermarks, fanout",
-    "outside_offline_harness": "connector config reads and enqueue_frontier replay are not timed by scripts/measure_active_universe_schedule.py, so its figures are reported as measurement only",
-    "not_observed_anywhere": "client wall time, threadpool queueing, request parsing, response serialization. The tool judges the 20 s bound on handler total_ms; a completed outcome only bounds the client call by its 30 s timeout."
+    "file": "services/source_ingestion/routers/catalog_controller.py",
+    "total_ms": "starts at line 251, computed at line 271 when _build_phase_timing runs (line 467 for ok): request parsing before the handler and response serialization after it are outside",
+    "watermarks": "lines 357-359",
+    "fanout": "ends at line 374",
+    "reconcile_lock": "line 394",
+    "connector_config_reads": "lines 407-415, inside enqueue_ms (lines 402-454) and total_ms",
+    "enqueue_frontier_replay": "line 444, inside enqueue_ms and total_ms",
+    "offline_harness": "scripts/measure_active_universe_schedule.py times fanout only; its figures are measurement only",
+    "client_wall_time_observed": false
   },
-  "reads_after_2026_12_25T14_15_29Z": [
-    {"run_id": 51800961337, "slot": "0 7 * * 1-5", "fundamentals": "excluded by the slot"},
-    {"run_id": 51805817087, "slot": "0 8 * * 1-5", "fundamentals": "excluded by the slot"},
-    {"run_id": 51820806813, "slot": "30 10 * * 1-5", "fundamentals": "no artifact; run failed with exit 75"},
-    {"run_id": 51832460243, "slot": "30 12 * * 1-5", "head_sha": "9618cef57a408bb518f7bebb5dd034cf40ccba43", "fundamentals": "three profiles skipped, reason weekend", "tool_verdict": "undeterminable"},
-    {"run_id": 51864458333, "slot": "manual dispatch", "fundamentals": "three profiles skipped, reason weekend", "tool_verdict": "undeterminable"},
-    {"run_id": 51870530754, "slot": "manual dispatch", "fundamentals": "three profiles skipped, reason weekend", "tool_verdict": "undeterminable"}
-  ],
   "missing_for_hosted_acceptance": [
-    "A trading-day refresh in which all three profiles report status=completed",
-    "source-ingest log followed during that refresh: no existing workflow output keeps the per-phase event, and the steady restore recreates the container",
-    "docker inspect of the same container",
+    "A trading-day refresh in which all three profiles report status=completed (none of the six runs has one)",
+    "Client wall time of the schedule calls: no existing output records it; needs a separate change at the two caller sites before the complete-call bound can be judged",
+    "source-ingest timestamped log and docker inspect of the serving container, taken before a later deployment replaces it",
+    "backend-components-receipt.json of the deployment serving at that time (host file; not in any workflow artifact read here)",
     "gate_coverage and rotation cursor read on hosted for monthly revenue and quarterly statements",
-    "bounded runtime memory record of that refresh"
+    "bounded runtime memory record of that refresh, and measured headroom if peak is at the limit (runs 51686593317 and 51394798593 recorded peak=limit=6442450944, oom_killed=false)"
   ],
-  "resume": "Coordinator, on the original task FINMIND-GATE-SCHEDULE-UNDER-CALLER-TIMEOUT-20261225 (hosted track): during the next refresh that runs the fundamentals profiles, take LOG and INSPECT, then read PLAN and the two watermarks and run the command above from latest dev after merge.",
+  "resume": "Coordinator, on the original task FINMIND-GATE-SCHEDULE-UNDER-CALLER-TIMEOUT-20261225 (hosted track): after the next refresh that runs the fundamentals profiles, collect LOG, INSPECT, RECEIPT, PLAN, the two watermarks and REPORT and run the command above from latest dev after merge.",
   "verification": {
-    "offline_tests": "pytest acceptance/test_finmind_schedule.py with --confcutdir=acceptance in a temporary venv: 27 passed",
-    "live_entry": "run against 51832460243, 51864458333 and 51870530754 with GitHub inputs only: exit 2 / undeterminable",
+    "offline_tests": "pytest acceptance/test_finmind_schedule.py with --confcutdir=acceptance in a temporary venv: 51 passed",
+    "live_entry": "GitHub inputs only, runs 51800961337, 51805817087, 51832460243, 51864458333, 51870530754, 51820806813: undeterminable",
     "test_inventory": "python3 scripts/ci_test_inventory.py check: ok"
-  }
+  },
+  "refresh_runs_after_2026_12_25T14_15_29Z": [
+    {
+      "run_id": 51800961337,
+      "attempt": 1,
+      "slot": "0 7 * * 1-5",
+      "head_sha": "8dfcabbe24194f258467f2dc5edeabfcf7856662",
+      "started_at": "2026-12-25T14:38:20Z",
+      "updated_at": "2026-12-25T15:04:33Z",
+      "conclusion": "success",
+      "contains_fix": true,
+      "outcome_artifact": true,
+      "fundamentals": "no profile outcome files (slot excludes fundamentals)",
+      "tool_verdict": "undeterminable"
+    },
+    {
+      "run_id": 51805817087,
+      "attempt": 1,
+      "slot": "0 8 * * 1-5",
+      "head_sha": "c32aaee418080d6884ed39d8afca68ff0b8a0bef",
+      "started_at": "2026-12-25T15:17:34Z",
+      "updated_at": "2026-12-25T15:39:18Z",
+      "conclusion": "success",
+      "contains_fix": true,
+      "outcome_artifact": true,
+      "fundamentals": "no profile outcome files (slot excludes fundamentals)",
+      "tool_verdict": "undeterminable"
+    },
+    {
+      "run_id": 51820806813,
+      "attempt": 1,
+      "slot": "30 10 * * 1-5",
+      "head_sha": "ff2de0a0847bf393649a55e54f76be51c736c79f",
+      "started_at": "2026-12-25T17:18:58Z",
+      "updated_at": "2026-12-25T17:53:35Z",
+      "conclusion": "failure",
+      "contains_fix": true,
+      "outcome_artifact": false,
+      "fundamentals": "no artifact; first failing step 6 'Acquire shared dev environment lease'",
+      "tool_verdict": "undeterminable"
+    },
+    {
+      "run_id": 51832460243,
+      "attempt": 1,
+      "slot": "30 12 * * 1-5",
+      "head_sha": "9618cef57a408bb518f7bebb5dd034cf40ccba43",
+      "started_at": "2026-12-25T18:54:50Z",
+      "updated_at": "2026-12-25T19:19:32Z",
+      "conclusion": "success",
+      "contains_fix": true,
+      "outcome_artifact": true,
+      "fundamentals": "three profiles skipped, reason weekend",
+      "tool_verdict": "undeterminable"
+    },
+    {
+      "run_id": 51864458333,
+      "attempt": 1,
+      "slot": "manual dispatch",
+      "head_sha": "526103265ea3a305b6b2620447c28bbd1a0f6a40",
+      "started_at": "2026-12-25T23:30:01Z",
+      "updated_at": "2026-12-25T23:35:09Z",
+      "conclusion": "success",
+      "contains_fix": true,
+      "outcome_artifact": true,
+      "fundamentals": "three profiles skipped, reason weekend",
+      "tool_verdict": "undeterminable"
+    },
+    {
+      "run_id": 51870530754,
+      "attempt": 1,
+      "slot": "manual dispatch",
+      "head_sha": "526103265ea3a305b6b2620447c28bbd1a0f6a40",
+      "started_at": "2026-12-26T00:25:06Z",
+      "updated_at": "2026-12-26T00:29:10Z",
+      "conclusion": "success",
+      "contains_fix": true,
+      "outcome_artifact": true,
+      "fundamentals": "three profiles skipped, reason weekend",
+      "tool_verdict": "undeterminable"
+    }
+  ],
+  "nonprod_deploy_runs_after_2026_12_25T14_15_29Z": [
+    {
+      "run_id": 51813172240,
+      "workflow_head_sha": "78e4a1be73e3de788f3165040866971b8cf2ffc5",
+      "payload_backend_sha": "8dfcabbe24194f258467f2dc5edeabfcf7856662",
+      "created_at": "2026-12-25T16:16:57Z",
+      "updated_at": "2026-12-25T18:17:10Z",
+      "conclusion": "success",
+      "payload_contains_fix": true
+    },
+    {
+      "run_id": 51837798844,
+      "workflow_head_sha": "ff90e93336771fe3c9694106170a796ed4903951",
+      "payload_backend_sha": "25f4d49a47f16c76fa55fa8379e5339a91ca015d",
+      "created_at": "2026-12-25T19:39:15Z",
+      "updated_at": "2026-12-25T21:33:54Z",
+      "conclusion": "success",
+      "payload_contains_fix": true
+    },
+    {
+      "run_id": 51854171729,
+      "workflow_head_sha": "eb424f346fa1722b3382beeb16a655c15864ac7f",
+      "payload_backend_sha": "b3d48afc3671314b5e2297f783aab03ef553c2fe",
+      "created_at": "2026-12-25T21:59:43Z",
+      "updated_at": "2026-12-25T22:04:37Z",
+      "conclusion": "failure",
+      "payload_contains_fix": true,
+      "first_failing_step": "17 Capture actual prior artifacts under pinned dev lease"
+    },
+    {
+      "run_id": 51879912827,
+      "workflow_head_sha": "348b14a2d3470a03ae07f692192bf7f562c19a0b",
+      "payload_backend_sha": "1bc23ab522d73a0e1378c8bb126d9d7e9ea92be0",
+      "created_at": "2026-12-26T01:50:11Z",
+      "updated_at": "2026-12-26T03:06:02Z",
+      "conclusion": "success",
+      "payload_contains_fix": true
+    },
+    {
+      "run_id": 51888775027,
+      "workflow_head_sha": "92de965a745bebf8d05fe5b01c369243a4fdaf74",
+      "payload_backend_sha": "a0bdb8a789a662b66ad95e80dfcfcc6f214300d7",
+      "created_at": "2026-12-26T03:12:52Z",
+      "updated_at": "2026-12-26T04:46:10Z",
+      "conclusion": "success",
+      "payload_contains_fix": true
+    },
+    {
+      "run_id": 51904726286,
+      "workflow_head_sha": "6a10c8756e573406f98aa1c43a630f113fc5da76",
+      "payload_backend_sha": "867b885f964575fce33a3bbcaff2dfbe952a3402",
+      "created_at": "2026-12-26T05:44:56Z",
+      "updated_at": "2026-12-26T06:53:33Z",
+      "conclusion": "failure",
+      "payload_contains_fix": true,
+      "first_failing_step": "19 Deploy dev VM stack under lease"
+    },
+    {
+      "run_id": 51916073939,
+      "workflow_head_sha": "0b1e307710a96d96c54874c508375fd051aa9f73",
+      "payload_backend_sha": "bc1c9438f5da48b0e7993e8e049e2a55a96a4349",
+      "created_at": "2026-12-26T07:33:09Z",
+      "updated_at": null,
+      "conclusion": "in_progress at collection",
+      "payload_contains_fix": true
+    }
+  ]
 }
