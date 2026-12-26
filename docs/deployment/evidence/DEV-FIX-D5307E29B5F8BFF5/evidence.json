@@ -1,0 +1,27 @@
+{
+  "task_id": "DEV-FIX-D5307E29B5F8BFF5",
+  "original_task": "TEMPLATE-SEARCH-RUN-BUDGET-20261224",
+  "verified_head": "48bab40abb",
+  "dev_base": "bc1c9438f5da48b0e7993e8e049e2a55a96a4349",
+  "delivery": {
+    "code_delivered_by": "DEV-FIX-D5307E29B5F8BFF5-DEV-2, PR #9340, merge 6a10c8756e",
+    "source_commit_on_this_branch": "ab4e12c5a8cff1222f1645491064b3abaf5f3988",
+    "this_delivery": "Evidence only. After merging origin/dev the tree was identical to dev before this file was added.",
+    "name_based_tests": "The two .orchestrator/test_supervisor.py cases that blocked this task were updated by DEV-FIX-D5307E29B5F8BFF5-DEV."
+  },
+  "verification": [
+    "Reproduction: scripts/ai_status.py from 526103265e with the current test file, -k same_family_author: exit 1, 'SystemExit not raised'.",
+    "48bab40abb, python3 -m unittest scripts.test_ai_status: 587 run, OK, exit 0.",
+    "48bab40abb, pytest .orchestrator/test_supervisor.py: 506 passed, 212 subtests passed, exit 0.",
+    "Command runtime 6a10c8756e, scripts/test_ai_status.py -k 'same_family or reviewer_authored': 3 passed, 584 deselected, exit 0."
+  ],
+  "live_runtime": {
+    "runtime_sha": "6a10c8756e573406f98aa1c43a630f113fc5da76",
+    "proof": "coordination-root/.orchestrator/watchdog-state.json reports expected_root, active_root and worker_runner_roots on this runtime with split_from_expected=false. The live supervisor config points to the same runtime.",
+    "matching_blobs": "scripts/ai_status.py, .orchestrator/review_independence.py and .orchestrator/supervisor.py are identical in the runtime, 6a10c8756e and dev base."
+  },
+  "not_verified": "No same-family handoff was attempted against the live task board.",
+  "environment_note": "Suites ran with TMPDIR under /var/tmp, following the DEV-2 note about an empty /tmp/.git on the worker host.",
+  "resume": "Acceptance of TEMPLATE-SEARCH-RUN-BUDGET-20261224, including re-review and host checks, stays with that task.",
+  "manifest_sync_required": false
+}
