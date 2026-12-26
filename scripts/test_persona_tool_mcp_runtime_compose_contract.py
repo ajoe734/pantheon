@@ -1,6 +1,8 @@
 """PERSONA-TOOL-R1-MCP-RUNTIME-AND-PROBES-20261208 AC1: compose wiring contract for the P2 MCP runtime."""
 from __future__ import annotations
 
+import hashlib
+import json
 import re
 import unittest
 from pathlib import Path
@@ -8,6 +10,9 @@ from pathlib import Path
 import yaml
 
 ROOT = Path(__file__).resolve().parents[1]
+MOBY_SECCOMP_V023_DEFAULT_SHA256 = "536529b665dd0972c37bfb569f5d4ac8a53592e7b00752bc39ff063ca9864c74"
+CLONE_NEWUSER_AND_NEWNET = 0x50000000  # 1342177280
+SECCOMP_PROFILE_REL = "./services/research-worker-gateway/seccomp-compute-sandbox.json"
 FLAGS = (
     "PERSONA_MARKET_DATA_MCP_ENABLED",
     "PERSONA_MARKET_DATA_OWNER_APPROVED",
@@ -76,6 +81,45 @@ class PersonaToolMcpRuntimeCompose(unittest.TestCase):
         # The stock gateway image has no statsmodels lock: the broker must not point at it.
         stock = self.services["research-worker-gateway-svc"]
         self.assertEqual(stock["build"]["dockerfile"], "services/research-worker-gateway/Dockerfile")
+        self.assertNotIn("security_opt", stock)
+
+    def test_compute_worker_seccomp_profile_is_minimal_traceable_diff_from_moby_default(self):
+        svc = self.services["research-worker-gateway-compute-svc"]
+        self.assertEqual(svc.get("security_opt"), [f"seccomp={SECCOMP_PROFILE_REL}"])
+        self.assertFalse(svc.get("privileged"))
+        self.assertNotIn("cap_add", svc)
+        for opt in svc.get("security_opt", []):
+            self.assertNotIn("unconfined", str(opt).lower())
+        # Stock gateway and orchestrator remain untouched by compute worker seccomp override.
+        self.assertNotIn("security_opt", self.services["research-worker-gateway-svc"])
+        self.assertNotIn("security_opt", self.services["research-orchestrator-svc"])
+
+        profile_path = ROOT / SECCOMP_PROFILE_REL.lstrip("./")
+        profile = json.loads(profile_path.read_text(encoding="utf-8"))
+        self.assertEqual(set(profile.keys()), {"defaultAction", "defaultErrnoRet", "archMap", "syscalls"})
+        self.assertEqual(profile["defaultAction"], "SCMP_ACT_ERRNO")
+        self.assertEqual(profile["defaultErrnoRet"], 1)
+        self.assertEqual(len(profile["syscalls"]), 34)
+
+        added_rule = profile["syscalls"].pop()
+        self.assertEqual(added_rule["names"], ["unshare"])
+        self.assertEqual(added_rule["action"], "SCMP_ACT_ALLOW")
+        self.assertEqual(
+            added_rule["args"],
+            [{"index": 0, "value": CLONE_NEWUSER_AND_NEWNET, "op": "SCMP_CMP_EQ"}],
+        )
+        self.assertNotIn("includes", added_rule)
+        self.assertNotIn("excludes", added_rule)
+        comment = added_rule.get("comment", "")
+        self.assertIn("moby/profiles@seccomp/v0.2.3", comment)
+        self.assertIn("Apache-2.0", comment)
+        self.assertIn(MOBY_SECCOMP_V023_DEFAULT_SHA256, comment)
+
+        baseline_bytes = json.dumps(profile, indent="\t").encode("utf-8")
+        self.assertEqual(
+            hashlib.sha256(baseline_bytes).hexdigest(),
+            MOBY_SECCOMP_V023_DEFAULT_SHA256,
+        )
 
 
 if __name__ == "__main__":

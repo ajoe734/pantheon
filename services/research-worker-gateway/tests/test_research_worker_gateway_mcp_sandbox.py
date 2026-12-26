@@ -345,6 +345,116 @@ def test_mcp_facade_fail_closed_when_isolation_unavailable_or_backend_not_real()
         assert exc_info.value.code == "sandbox_isolation_unavailable"
 
 
+def test_mcp_facade_fails_closed_when_unshare_syscall_is_denied_eperm() -> None:
+    import subprocess
+
+    mod, env = _load_gateway_module(
+        statsmodels_mcp_enabled="true",
+        statsmodels_backend="real",
+        force_isolation_unavailable="false",
+    )
+    denied = subprocess.CompletedProcess(
+        args=["/usr/bin/unshare", "--user", "--map-current-user", "--net", "true"],
+        returncode=1,
+        stdout="",
+        stderr="unshare: unshare failed: Operation not permitted\n",
+    )
+    with (
+        mock.patch.dict("os.environ", env),
+        mock.patch("sandbox.shutil.which", return_value="/usr/bin/unshare"),
+        mock.patch("sandbox.os.path.isfile", return_value=True),
+        mock.patch("sandbox.subprocess.run", return_value=denied),
+    ):
+        probe = probe_sandbox_isolation()
+        assert probe.available is False
+        assert probe.rlimit_isolation is True
+        assert probe.network_isolation == "unavailable"
+        assert probe.reason.startswith("unshare_netns_denied:")
+
+        client = TestClient(mod.app)
+        caps = client.get("/api/research-worker-gateway/capabilities").json()
+        assert caps["sandbox_isolation"]["available"] is False
+        assert caps["sandbox_isolation"]["rlimit_isolation"] is True
+        assert caps["sandbox_isolation"]["reason"].startswith("unshare_netns_denied:")
+        assert caps["mcp_facade"]["statsmodels_mcp_enabled"] is True
+        assert caps["mcp_facade"]["statsmodels_real_backend_enabled"] is True
+        assert caps["mcp_facade"]["statsmodels_invocable"] is False
+        assert caps["mcp_facade"]["invocable_tools"] == []
+        assert caps["mcp_facade"]["reason"] == "sandbox_isolation_unavailable"
+
+        listed = client.post("/mcp", json={"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {}}).json()
+        assert listed["result"]["tools"] == []
+
+        call_sm = client.post(
+            "/mcp",
+            headers=_host_headers(),
+            json={
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "tools/call",
+                "params": {"name": TOOL_QUANT_DIAGNOSTICS, "arguments": _governed_cointegrated_args()},
+            },
+        ).json()["result"]
+        assert call_sm["isError"] is True
+        assert call_sm["structuredContent"]["status_code"] == 503
+        assert call_sm["structuredContent"]["reason"] == "sandbox_isolation_unavailable"
+        assert mod.store.list_jobs() == []
+
+        call_qlib = client.post(
+            "/mcp",
+            headers=_host_headers(),
+            json={
+                "jsonrpc": "2.0",
+                "id": 3,
+                "method": "tools/call",
+                "params": {"name": "qlib", "arguments": {}},
+            },
+        ).json()["result"]
+        assert call_qlib["isError"] is True
+        assert call_qlib["structuredContent"]["reason"] == "activation_deferred"
+
+        call_stub = client.post(
+            "/mcp",
+            headers=_host_headers(),
+            json={
+                "jsonrpc": "2.0",
+                "id": 4,
+                "method": "tools/call",
+                "params": {"name": "stub", "arguments": {}},
+            },
+        ).json()["result"]
+        assert call_stub["isError"] is True
+        assert call_stub["structuredContent"]["reason"] == "stub_worker_forbidden"
+
+
+def test_sandbox_root_privilege_drop_enforces_unprivileged_user_and_readonly_group_perms() -> None:
+    import sandbox as sandbox_mod
+
+    call_order: list[tuple[str, Any]] = []
+    with (
+        mock.patch.object(sandbox_mod.os, "geteuid", return_value=0),
+        mock.patch.object(sandbox_mod.os, "setgroups", side_effect=lambda g: call_order.append(("setgroups", list(g)))),
+        mock.patch.object(sandbox_mod.os, "setgid", side_effect=lambda g: call_order.append(("setgid", g))),
+        mock.patch.object(sandbox_mod.os, "setuid", side_effect=lambda u: call_order.append(("setuid", u))),
+    ):
+        drop_ids = sandbox_mod._drop_to_unprivileged_if_root()
+        assert drop_ids == (65534, 65534)
+        sandbox_mod._apply_privilege_drop(drop_ids)
+        assert call_order == [("setgroups", []), ("setgid", 65534), ("setuid", 65534)]
+
+    call_order.clear()
+    with (
+        mock.patch.object(sandbox_mod.os, "geteuid", return_value=1000),
+        mock.patch.object(sandbox_mod.os, "setgroups", side_effect=lambda g: call_order.append(("setgroups", list(g)))),
+        mock.patch.object(sandbox_mod.os, "setgid", side_effect=lambda g: call_order.append(("setgid", g))),
+        mock.patch.object(sandbox_mod.os, "setuid", side_effect=lambda u: call_order.append(("setuid", u))),
+    ):
+        drop_ids = sandbox_mod._drop_to_unprivileged_if_root()
+        assert drop_ids is None
+        sandbox_mod._apply_privilege_drop(drop_ids)
+        assert call_order == []
+
+
 def test_mcp_facade_rejects_forged_params_missing_host_context_and_auth() -> None:
     module, env = _load_gateway_module(
         statsmodels_mcp_enabled="true",

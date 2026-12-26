@@ -3484,6 +3484,11 @@ services:
     build:
       context: .
       dockerfile: services/research/Dockerfile
+    # PERSONA-TOOL-R1-STATS-MCP-ISOLATION-20261226: Moby seccomp/v0.2.3 default profile plus only
+    # unshare(CLONE_NEWUSER|CLONE_NEWNET) == 0x50000000 so sandbox.py unshare --user --map-current-user --net
+    # succeeds without CAP_SYS_ADMIN, privileged, or unconfined seccomp/AppArmor.
+    security_opt:
+      - seccomp=./services/research-worker-gateway/seccomp-compute-sandbox.json
     restart: unless-stopped
     command: ["sh", "-c", "exec uvicorn main:app --app-dir services/research-worker-gateway --host 0.0.0.0 --port ${PORT:-8103}"]
     environment:
