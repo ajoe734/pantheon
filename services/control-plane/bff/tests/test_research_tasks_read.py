@@ -320,6 +320,7 @@ def _install_owner_urllib_stub(
     monkeypatch: pytest.MonkeyPatch,
     *,
     tasks: Optional[List[Dict[str, Any]]] = None,
+    task_headers: Optional[Dict[str, str]] = None,
     runs: Optional[List[Dict[str, Any]]] = None,
     fail_tasks: bool = False,
     fail_runs: bool = False,
@@ -360,7 +361,7 @@ def _install_owner_urllib_stub(
     def _fake_urlopen(req: urllib.request.Request, timeout: Optional[float] = None) -> _Resp:
         url = req.full_url
         headers = {k.lower(): v for k, v in req.header_items()}
-        calls.append({"url": url, "headers": headers, "timeout": timeout})
+        calls.append({"url": url, "headers": headers, "method": req.get_method(), "timeout": timeout})
 
         if "/api/research/persona-demands" in url:
             if demands_http_status is not None:
@@ -370,7 +371,9 @@ def _install_owner_urllib_stub(
         if url.endswith("/api/research-orchestrator/tasks"):
             if fail_tasks:
                 raise urllib.error.HTTPError(url, 503, "Service Unavailable", hdrs=None, fp=io.BytesIO(b"{}"))
-            return _Resp(task_records)
+            response = _Resp(task_records)
+            response.headers.update(task_headers or {})
+            return response
 
         if "/api/research-orchestrator/tasks/" in url:
             if fail_tasks:
@@ -487,6 +490,61 @@ def test_list_research_tasks_projects_hosted_shapes_name_fallback_and_stub_runs(
     assert fallback_task["latest_run"]["run_id"] == "rrun-20261022-null-adapter"
     assert fallback_task["latest_run"]["adapter"] is None
     assert fallback_task["latest_run"]["dispatch_mode"] == "manual"
+
+
+@pytest.mark.parametrize("view,total,hidden", [("research", 8, 11), ("collector_checks", 6, 0), ("all", 14, 11)])
+@pytest.mark.parametrize("foreign", [False, True])
+def test_scoped_owner_counts_on_every_page(monkeypatch, view, total, hidden, foreign):
+    # Stub only urlopen. The real caller binding and http_request_json_with_headers
+    # must see a tenant-filtered body and independent owner totals.
+    scoped = [
+        {"task_id": f"mine-{i:02}", "tenant_id": "tenant-dev",
+         "task_type": "research" if i < 19 else "collector_query_plan",
+         **({"query_plan": {}} if i >= 19 else {}),
+         "data_scope": "test" if 8 <= i < 19 else "real"}
+        for i in range(25)
+    ]
+    source = scoped + [HOSTED_TASK_UNSCOPED_NEITHER_TENANT]
+    if foreign:
+        source.append(HOSTED_TASK_OTHER_TENANT)
+    counts = {"X-Total-Count": "25", "X-Export-Total-Count": str(len(source)), "X-Excluded-Unscoped-Count": "1"}
+    calls = _install_owner_urllib_stub(
+        monkeypatch, tasks=[row for row in source if row.get("tenant_id") == "tenant-dev"], runs=[],
+        task_headers={k.lower(): v for k, v in counts.items()} if foreign else counts,
+    )
+    client = _build_client()
+    auth = {"Authorization": "Bearer " + _mint_jwt(roles=("viewer",)), "X-Tenant-Id": "tenant-dev"}
+    params = {"view": view, "include_non_real": "false", "page_size": 4}
+    listed = []
+    for start in range(0, total, 4):
+        calls.clear()
+        response = client.get("/bff/research-tasks", headers=auth, params=params)
+        assert response.status_code == 200
+        assert sum(c["url"].endswith("/api/research-orchestrator/tasks") for c in calls) == 1
+        assert len(calls) == (3 if view == "research" else 2)
+        for call in calls:
+            assert call["method"] == "GET"
+            assert call["headers"]["authorization"] == auth["Authorization"]
+            assert call["headers"]["x-tenant-id"] == "tenant-dev"
+        body = response.json()
+        meta = body["meta"]
+        surface = meta["surfaces"]["research_tasks"]
+        assert (meta["excluded_unscoped_count"], surface["excluded_unscoped_count"]) == (1, 1)
+        assert meta["hidden_non_real_count"] == surface["hidden_non_real_count"] == hidden
+        assert meta["status"] == surface["status"] == "ok"
+        token = str(start + 4) if start + 4 < total else None
+        assert body["page_info"] == {"total": total, "page_size": 4, "next_page_token": token}
+        assert body["next_page_token"] == token
+        assert len(body["items"]) == min(4, total - start)
+        listed.extend(item["task_id"] for item in body["items"])
+        for row in source[25:]:
+            assert row["task_id"] not in response.text
+        for key in counts:
+            assert key not in response.headers and key.lower() not in response.text.lower()
+        for key in ("export_total", "source_total", "total_count"):
+            assert key not in response.text.lower()
+        params["page_token"] = token
+    assert len(set(listed)) == total
 
 
 def test_two_tenant_isolation_and_unscoped_exclusion(monkeypatch: pytest.MonkeyPatch) -> None:
