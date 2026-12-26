@@ -3,9 +3,143 @@
   "owner": "Antigravity",
   "reviewer": "Claude",
   "branch": "task/MARKET-KEYED-FLOW-MARGIN-DAY-BUDGET-20261225",
-  "base_dev_sha": "0b1e307710a96d96c54874c508375fd051aa9f73",
-  "verified_at_dev_sha": "b96ac25e1c8c62f24496b97da596f98ba98e2da3",
-  "dev_ff_note": "Fast-forwarded from b96ac25e1c to 0b1e307710 (PR #9343, acceptance/source_ingest_cold_start.py only; zero overlap with scoped files or tests).",
+  "base_dev_sha": "c1731848bea8e8b0ad6e5abda1e2d7d76c631444",
+  "verified_at_dev_sha": "c1731848bea8e8b0ad6e5abda1e2d7d76c631444",
+  "dev_ff_note": "Merged origin/dev c1731848bea8e8b0ad6e5abda1e2d7d76c631444 (PR #9345 DEV-FIX-21670116E07FCEE6; build-input-inventory.json and DEV-FIX-21670116E07FCEE6/evidence.json only; zero overlap) cleanly as merge commit e83ae5889d701e0296b4a31b03e59a7a0730e791 to satisfy review admission (behind_by=0) and trigger a fresh native Branch CI Gate run with zero dummy code edits.",
+  "ci_red_triage_51913329768": {
+    "run_id": 51913329768,
+    "run_attempt": 1,
+    "head_sha": "6c5235e82a54567c25be34891f4311ab72ca32c0",
+    "total_jobs": 15,
+    "job_conclusions": {
+      "success": 13,
+      "cancelled": 1,
+      "failure": 1
+    },
+    "service_suites_heavy": {
+      "job_id": 160504758681,
+      "name": "Service suites (heavy installs)",
+      "conclusion": "cancelled",
+      "cancellation_source": "The job has exceeded the maximum execution time of 20m0s (job timeout-minutes: 20 in .github/workflows/branch-ci.yml); check-run annotations: 'The job has exceeded the maximum execution time of 20m0s' and 'The operation was canceled.'",
+      "first_unsuccessful_step": "Step 5: Run heavy service tests (parallel per service) (started 2026-12-26T07:34:38Z, completed 2026-12-26T07:48:16Z, conclusion cancelled)",
+      "deidentified_log_summary": "Ubuntu 24.04.5 LTS (ubuntu-24.04, image 20261129.29.1, runner 2.338.2), Cloud Azure, Region westus3. Checkout took 108s and pip install took 267s (~5x slower than baseline). Step 5 emitted '##[error]The operation was canceled.' at 07:48:16.772Z and post-job cleanup ran 'Terminate orphan process: pid (2419) (python3)'. Per-suite logs are redirected to $RUNNER_TEMP/heavy-logs/*.log and printed only after wait, so no suite log flushed prior to the 20m job kill."
+    },
+    "aggregator_job": {
+      "job_id": 160517151483,
+      "name": "Service suites",
+      "conclusion": "failure",
+      "first_unsuccessful_step": "Step 2: Require every leg to succeed",
+      "detail": "leg results: success cancelled success success success success success success (docs_only=false). Failed solely because service-suites-heavy was cancelled; not counted as a separate defect.",
+      "other_13_jobs_passed": true
+    },
+    "duration_comparison_excluding_queue_seconds": [
+      {
+        "label": "candidate_51913329768",
+        "run_id": 51913329768,
+        "job_id": 160504758681,
+        "ref": "PR #9349 (6c5235e82a)",
+        "cloud_region": "Azure westus3",
+        "conclusion": "cancelled",
+        "queue_seconds": 1018,
+        "checkout_seconds": 108,
+        "pip_install_seconds": 267,
+        "step5_seconds": 818,
+        "active_seconds": 1206
+      },
+      {
+        "label": "base_dev_51913070033",
+        "run_id": 51913070033,
+        "job_id": 160512713579,
+        "ref": "dev (0b1e307710)",
+        "cloud_region": "AWS us-east-1",
+        "conclusion": "success",
+        "queue_seconds": 536,
+        "checkout_seconds": 22,
+        "pip_install_seconds": 46,
+        "step5_seconds": 146,
+        "active_seconds": 219
+      },
+      {
+        "label": "current_dev_51916645421",
+        "run_id": 51916645421,
+        "job_id": 160527180186,
+        "ref": "dev (c1731848be)",
+        "cloud_region": "Azure westus",
+        "conclusion": "success",
+        "queue_seconds": 9,
+        "checkout_seconds": 27,
+        "pip_install_seconds": 55,
+        "step5_seconds": 208,
+        "active_seconds": 296
+      },
+      {
+        "label": "baseline_51906898832",
+        "run_id": 51906898832,
+        "job_id": 160493427300,
+        "ref": "dev (bc1c9438f5)",
+        "cloud_region": "Azure eastus",
+        "conclusion": "success",
+        "queue_seconds": 604,
+        "checkout_seconds": 19,
+        "pip_install_seconds": 42,
+        "step5_seconds": 152,
+        "active_seconds": 217
+      },
+      {
+        "label": "baseline_51911571097",
+        "run_id": 51911571097,
+        "job_id": 160500051857,
+        "ref": "PR",
+        "cloud_region": "AWS us-west-2",
+        "conclusion": "success",
+        "queue_seconds": 164,
+        "checkout_seconds": 23,
+        "pip_install_seconds": 48,
+        "step5_seconds": 150,
+        "active_seconds": 226
+      },
+      {
+        "label": "baseline_51911287834",
+        "run_id": 51911287834,
+        "job_id": 160503035196,
+        "ref": "PR",
+        "cloud_region": "AWS us-east-1",
+        "conclusion": "success",
+        "queue_seconds": 1056,
+        "checkout_seconds": 21,
+        "pip_install_seconds": 47,
+        "step5_seconds": 147,
+        "active_seconds": 219
+      },
+      {
+        "label": "baseline_51911959861",
+        "run_id": 51911959861,
+        "job_id": 160518106454,
+        "ref": "PR (attempt 2; job created_at reflects rerun)",
+        "cloud_region": "Azure eastus",
+        "conclusion": "success",
+        "queue_seconds": null,
+        "checkout_seconds": 27,
+        "pip_install_seconds": 54,
+        "step5_seconds": 210,
+        "active_seconds": 295
+      },
+      {
+        "label": "baseline_51909820793",
+        "run_id": 51909820793,
+        "job_id": 160494015412,
+        "ref": "PR #9345",
+        "cloud_region": "Azure eastus2",
+        "conclusion": "success",
+        "queue_seconds": 833,
+        "checkout_seconds": 25,
+        "pip_install_seconds": 62,
+        "step5_seconds": 241,
+        "active_seconds": 331
+      }
+    ],
+    "root_cause_and_scope": "Transient severely degraded Azure westus3 runner (~5x slower checkout and pip install before tests even started) caused service-suites-heavy to hit the 20m0s job timeout during step 5. PR #9349 modifies only services/source_ingestion/tests/test_datasets_keyed_write.py and docs/deployment/evidence/MARKET-KEYED-FLOW-MARGIN-DAY-BUDGET-20261225/evidence.json, which have zero overlap with the 7 suites in service-suites-heavy (training-session, search, incidents, postmortems, control_plane, persona_strategy_discovery, promotion). No dummy or empty code edits were made."
+  },
   "already_merged_subtasks": [
     {
       "task_id": "MARKET-KEYED-FLOW-MARGIN-DAY-BUDGET-20261225-DEV",
@@ -83,22 +217,28 @@
   },
   "verification": [
     {
-      "batch": "Batch A (4 pytest suites, including new test_two_batch_tpex_then_twse_merge_and_partial_day_refusal)",
+      "batch": "Batch A (4 pytest suites, including test_two_batch_tpex_then_twse_merge_and_partial_day_refusal)",
       "command": ".venv-pantheon/bin/python3 -m pytest -q scripts/test_backfill_keyed_aux_datasets.py services/source_ingestion/tests/test_daily_bars_store.py services/source_ingestion/tests/test_datasets_keyed_write.py services/source_ingestion/tests/test_market_data_storage.py",
       "exit_code": 0,
-      "result": "170 passed, 1 warning in 198.41s (0:03:18)"
+      "result": "170 passed, 1 warning in 193.48s (0:03:13)"
     },
     {
       "batch": "Batch B (market data budget test suite)",
       "command": ".venv-pantheon/bin/python3 -m pytest -q scripts/test_check_market_data_budget.py",
       "exit_code": 0,
-      "result": "22 passed, 6 subtests passed in 133.42s (0:02:13)"
+      "result": "22 passed, 6 subtests passed in 144.39s (0:02:24)"
     },
     {
       "batch": "Batch C (budget check script, storage manifest check script, scoped_budgets bound_proof check)",
-      "command": ".venv-pantheon/bin/python3 scripts/check_market_data_budget.py --output \"$TMPDIR/budget_report.json\" && .venv-pantheon/bin/python3 scripts/check_storage_manifest.py && <scoped_budgets bound_proof assertion>",
+      "command": ".venv-pantheon/bin/python3 scripts/check_market_data_budget.py --output \"$TMPDIR/budget_report.json\" && .venv-pantheon/bin/python3 scripts/check_storage_manifest.py && <scoped_budgets bound_proof assertion using b.get('name','')>",
       "exit_code": 0,
-      "result": "check_market_data_budget.py: ok=true, passed=35, waived=8, failed=0, measured=3, elapsed_seconds=128.2 (diagnostic elapsed_seconds 128.168 > 120s non-blocking alarm while 3 CPU-bound suites ran concurrently); tw_institutional_flow day_bytes=114184.0 <= 1000000.0, tw_margin_short_balance day_bytes=37480.0 <= 1000000.0 (both declared_budget_bytes=1000000.0); check_storage_manifest.py: passed=true, entries=406, waivers=4, failures=[]; SCOPED_BOUND_PROOF_OK ['keyed/tw_institutional_flow partitions (official TWSE + TPEx daily rows)', 'keyed/tw_margin_short_balance partitions (official TWSE + TPEx daily rows)']"
+      "result": "check_market_data_budget.py: ok=true, passed=35, waived=8, failed=0, measured=3, elapsed_seconds=142.6 (diagnostic elapsed_seconds 142.603 > 120s non-blocking alarm while 3 CPU-bound suites ran concurrently); tw_institutional_flow day_bytes=114184.0 <= 1000000.0, tw_margin_short_balance day_bytes=37480.0 <= 1000000.0 (both declared_budget_bytes=1000000.0); check_storage_manifest.py: passed=true, entries=406, waivers=4, failures=[]; SCOPED_BOUND_PROOF_OK ['keyed/tw_institutional_flow partitions (official TWSE + TPEx daily rows)', 'keyed/tw_margin_short_balance partitions (official TWSE + TPEx daily rows)']"
+    },
+    {
+      "batch": "Batch D (focused read-only dry-run and key-by-key --verify tests)",
+      "command": ".venv-pantheon/bin/python3 -m pytest -v scripts/test_backfill_keyed_aux_datasets.py -k \"verify or dry_run\"",
+      "exit_code": 0,
+      "result": "19 passed, 4 deselected in 4.03s (covers test_dry_run_counts_match_normalized_and_writes_nothing and all --verify completeness/mismatch/unreadable/read-only tests)"
     }
   ],
   "acceptance_status": {
