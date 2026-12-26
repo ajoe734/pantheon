@@ -105,13 +105,167 @@ def _citations(refs: Any, known: set) -> dict:
 _DECISION_REASON_MAX = 4000
 
 
-def _decision_reason(d: Mapping[str, Any]) -> dict:
-    """The meeting_action record's own recorded reason, verbatim; nothing derived or truncated."""
-    if d.get("kind") != "meeting_action":
-        return {}
+def _bounded_reason(d: Mapping[str, Any]) -> dict:
     reason = d.get("reason")
-    ok = isinstance(reason, str) and reason.strip() and len(reason) <= _DECISION_REASON_MAX
+    ok = isinstance(reason, str) and bool(reason.strip()) and len(reason) <= _DECISION_REASON_MAX
     return {"reason": reason if ok else None}
+
+
+def _single_owner_persona(packet: Mapping[str, Any]) -> Optional[str]:
+    raw = packet.get("persona_ids")
+    if not isinstance(raw, (list, tuple)) or len(raw) != 1:
+        return None
+    persona_id = raw[0]
+    if not isinstance(persona_id, str) or not persona_id.strip() or persona_id != persona_id.strip():
+        return None
+    decide = packet.get("decide")
+    if isinstance(decide, Mapping):
+        sponsor = decide.get("sponsor_persona_id")
+        if sponsor is not None and (not isinstance(sponsor, str) or sponsor != persona_id):
+            return None
+    return persona_id
+
+
+def _bound_case_file_result_state(
+    raw_case: Any,
+    proj_case: Any,
+    *,
+    cid: str,
+    tenant_id: Any,
+    owner_persona_id: Optional[str],
+) -> Optional[tuple[str, frozenset[str], frozenset[str]]]:
+    """Verify one bound case file and return (digest, verified_result_ids, disallowed_cited_ids)."""
+    if (not isinstance(tenant_id, str) or not tenant_id.strip() or owner_persona_id is None
+            or not isinstance(raw_case, Mapping) or not isinstance(proj_case, Mapping)):
+        return None
+    subject = raw_case.get("subject")
+    if (not isinstance(subject, Mapping)
+            or subject.get("tenant_id") != tenant_id
+            or subject.get("persona_id") != owner_persona_id
+            or proj_case.get("persona_id") != owner_persona_id):
+        return None
+    raw_digest = raw_case.get("digest")
+    if not isinstance(raw_digest, str) or not raw_digest.strip() or proj_case.get("digest") != raw_digest:
+        return None
+    from services.knowledge.case_file import _digest as _case_file_digest
+    expected = _case_file_digest({k: v for k, v in raw_case.items() if k not in {"case_file_id", "digest"}})
+    if raw_digest != expected or cid != f"casefile-{expected[:24]}":
+        return None
+    raw_groups = raw_case.get("groups")
+    if not isinstance(raw_groups, Mapping):
+        return None
+
+    raw_items_by_id: dict[str, list[tuple[str, Mapping[str, Any]]]] = {}
+    disallowed_cited_ids: set[str] = set()
+    for group_name, raw_group in raw_groups.items():
+        if not isinstance(raw_group, Mapping):
+            continue
+        group_items = raw_group.get("items")
+        if not isinstance(group_items, list):
+            continue
+        for raw_item in group_items:
+            if not isinstance(raw_item, Mapping):
+                continue
+            item_id = raw_item.get("item_id")
+            if not isinstance(item_id, str) or not item_id:
+                continue
+            raw_items_by_id.setdefault(item_id, []).append((group_name, raw_item))
+            sf = raw_item.get("subject_fields")
+            if (_private(raw_item)
+                    or (raw_item.get("tenant_id") is not None and raw_item.get("tenant_id") != tenant_id)
+                    or (isinstance(sf, Mapping) and (
+                        _private(sf) or (sf.get("tenant_id") is not None and sf.get("tenant_id") != tenant_id)
+                    ))):
+                disallowed_cited_ids.add(item_id)
+
+    verified_result_ids: set[str] = set()
+    facts_group = raw_groups.get("facts")
+    proj_facts = (proj_case.get("groups") or {}).get("facts") if isinstance(proj_case.get("groups"), Mapping) else None
+    if (isinstance(facts_group, Mapping)
+            and facts_group.get("status") in {"ok", "partial"}
+            and isinstance(facts_group.get("items"), list)
+            and isinstance(proj_facts, Mapping)):
+        visible_facts_ids = {
+            i["item_id"]
+            for i in (proj_facts.get("items") or [])
+            if isinstance(i, Mapping) and isinstance(i.get("item_id"), str)
+        }
+        for item_id in visible_facts_ids:
+            if item_id in disallowed_cited_ids:
+                continue
+            entries = raw_items_by_id.get(item_id, [])
+            if len(entries) != 1:
+                continue
+            grp_name, raw_item = entries[0]
+            if (grp_name != "facts"
+                    or raw_item.get("group") != "facts"
+                    or raw_item.get("kind") != "meeting_action_result"
+                    or raw_item.get("source_owner") != "research-svc"):
+                continue
+            source_id = raw_item.get("source_id")
+            if (not isinstance(source_id, str) or not source_id.strip() or source_id != source_id.strip()
+                    or item_id != f"facts:meeting_action_result:{source_id}"):
+                continue
+            excerpt = raw_item.get("excerpt")
+            if not isinstance(excerpt, str) or not excerpt.strip():
+                continue
+            sf = raw_item.get("subject_fields")
+            if isinstance(sf, Mapping) and sf.get("ticket_id") is not None and sf.get("ticket_id") != source_id:
+                continue
+            verified_result_ids.add(item_id)
+
+    return raw_digest, frozenset(verified_result_ids), frozenset(disallowed_cited_ids)
+
+
+def _no_action_cites_meeting_action_result(
+    d: Mapping[str, Any],
+    *,
+    cycle: Mapping[str, Any],
+    bound_cases: Mapping[str, Optional[tuple[str, frozenset[str], frozenset[str]]]],
+) -> bool:
+    if d.get("kind") != "no_action" or d.get("status") != "no_action":
+        return False
+    if cycle.get("failure_reason"):
+        return False
+    cid = d.get("case_file_id")
+    if not isinstance(cid, str) or not cid:
+        return False
+    state = bound_cases.get(cid)
+    if state is None:
+        return False
+    raw_digest, verified_result_ids, disallowed_cited_ids = state
+    d_digest = d.get("case_file_digest")
+    if not isinstance(d_digest, str) or not d_digest or d_digest != raw_digest:
+        return False
+    if d.get("case_file_scope") == "cycle" and isinstance(cycle.get("case_file"), Mapping):
+        header = cycle["case_file"]
+        if header.get("case_file_id") is not None and header.get("case_file_id") != cid:
+            return False
+        if header.get("digest") is not None and header.get("digest") != raw_digest:
+            return False
+    refs = d.get("cited_case_file_item_ids")
+    if not isinstance(refs, list):
+        return False
+    str_refs = [r for r in refs if isinstance(r, str)]
+    if not str_refs or any(r in disallowed_cited_ids for r in str_refs):
+        return False
+    return any(r in verified_result_ids for r in str_refs)
+
+
+def _decision_reason(
+    d: Mapping[str, Any],
+    *,
+    cycle: Optional[Mapping[str, Any]] = None,
+    bound_cases: Optional[Mapping[str, Optional[tuple[str, frozenset[str], frozenset[str]]]]] = None,
+) -> dict:
+    """The decision record's own recorded reason, verbatim; nothing derived or truncated."""
+    kind = d.get("kind")
+    if kind == "meeting_action":
+        return _bounded_reason(d)
+    if (kind == "no_action" and cycle is not None and bound_cases is not None
+            and _no_action_cites_meeting_action_result(d, cycle=cycle, bound_cases=bound_cases)):
+        return _bounded_reason(d)
+    return {}
 
 
 def project_packet(packet: Mapping[str, Any]) -> dict:
@@ -125,17 +279,39 @@ def project_packet(packet: Mapping[str, Any]) -> dict:
     tenant, personas = packet.get("tenant_id"), frozenset(packet.get("persona_ids") or [])
     views = {cid: project_case_file(c, tenant_id=tenant, private_persona_ids=personas) for cid, c in cases.items()}
     out = []
+    projected_by_id: dict[str, dict[str, Any]] = {}
     for cid, view in views.items():
         if view["status"] == "ok" and view["case_file"]["case_file_id"] == cid:
             out.append(view["case_file"])
+            projected_by_id[cid] = view["case_file"]
     if not out:
         return unavailable_case("case_file_invalid")
     known = {i["item_id"] for c in out for g in c["groups"].values() for i in g["items"]}
-    decisions = [{"kind": d.get("kind"), "status": d.get("status"), "case_file_id": d.get("case_file_id"),
-                  "case_file_scope": d.get("case_file_scope"),
-                  "none_applicable_reason": d.get("none_applicable_reason"), **_decision_reason(d),
-                  **_citations(d.get("cited_case_file_item_ids"), known)}
-                 for d in cycle.get("decisions") or [] if isinstance(d, Mapping)]
+    owner_persona_id = _single_owner_persona(packet)
+    bound_cases: dict[str, Optional[tuple[str, frozenset[str], frozenset[str]]]] = {}
+    decisions = []
+    for d in cycle.get("decisions") or []:
+        if not isinstance(d, Mapping):
+            continue
+        if d.get("kind") == "no_action":
+            cid = d.get("case_file_id")
+            if isinstance(cid, str) and cid and cid not in bound_cases:
+                bound_cases[cid] = (
+                    _bound_case_file_result_state(
+                        cases.get(cid),
+                        projected_by_id.get(cid),
+                        cid=cid,
+                        tenant_id=tenant,
+                        owner_persona_id=owner_persona_id,
+                    )
+                    if cid in projected_by_id
+                    else None
+                )
+        decisions.append({"kind": d.get("kind"), "status": d.get("status"), "case_file_id": d.get("case_file_id"),
+                          "case_file_scope": d.get("case_file_scope"),
+                          "none_applicable_reason": d.get("none_applicable_reason"),
+                          **_decision_reason(d, cycle=cycle, bound_cases=bound_cases),
+                          **_citations(d.get("cited_case_file_item_ids"), known)})
     return {"status": "ok", "reason": None, "case_files": out, "decisions": decisions}
 
 

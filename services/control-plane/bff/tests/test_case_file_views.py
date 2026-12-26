@@ -7,6 +7,7 @@ Consultation transcript), then read back through the BFF routes.
 from __future__ import annotations
 
 import copy
+import json
 from pathlib import Path
 from uuid import uuid4
 
@@ -838,6 +839,487 @@ def test_declined_meeting_action_decisions_publish_their_own_recorded_reason(see
     assert mismatched.status_code == 200
     assert mismatched.json()["data"]["case_file_view"] == {
         "status": "unavailable", "reason": "case_file_invalid", "case_file": None}
+
+
+# --- no_action citing meeting_action_result (BFF-MEETING-RESULT-DECISION-REASON-20261226)
+
+def _rehashed_case(case: dict, extra_items_by_group: dict[str, list[dict]], *, facts_status: str = "ok") -> dict:
+    updated = copy.deepcopy(case)
+    for group_name, extra_items in extra_items_by_group.items():
+        group = updated["groups"].setdefault(
+            group_name,
+            {"status": "ok", "reason": None, "items": [], "unavailable": [], "truncated": False},
+        )
+        group["items"].extend(copy.deepcopy(extra_items))
+        if group_name == "facts":
+            group["status"] = facts_status
+        elif group.get("status") == "empty" and extra_items:
+            group["status"] = "ok"
+    body = {k: v for k, v in updated.items() if k not in {"digest", "case_file_id"}}
+    digest = cf._digest(body)
+    return {"case_file_id": f"casefile-{digest[:24]}", "digest": digest, **body}
+
+
+def _meeting_result_item(
+    tid: str,
+    *,
+    persona_id: str = "persona-a",
+    accepted: bool = False,
+    review_status: str = "submitted",
+    group: str = "facts",
+    kind: str = "meeting_action_result",
+    source_owner: str | None = "research-svc",
+    source_id: str | None = None,
+    excerpt: str | None = None,
+    extra: dict | None = None,
+    subject_fields_extra: dict | None = None,
+) -> dict:
+    sid = tid if source_id is None else source_id
+    sf = {
+        "ticket_id": tid,
+        "revision": 1,
+        "state": review_status,
+        "review_status": review_status,
+        "accepted": accepted,
+        "awaiting_chair_review": bool(review_status == "submitted" and not accepted),
+    }
+    if subject_fields_extra:
+        sf.update(subject_fields_extra)
+    item = {
+        "item_id": f"facts:meeting_action_result:{tid}",
+        "group": group,
+        "kind": kind,
+        "source_owner": source_owner,
+        "source_id": sid,
+        "excerpt": (
+            f"[{review_status}; persona:{persona_id}] research_note"
+            if excerpt is None else excerpt
+        ),
+        "retrieval_score": None,
+        "retrieval_mode": "owner_link",
+        "subject_fields": sf,
+    }
+    if extra:
+        item.update(extra)
+    return item
+
+
+def _bound_no_action(
+    case: dict,
+    cited_ids: list[str],
+    reason: object = "NO_ACTION_REASON_DEFAULT",
+    *,
+    status: str = "no_action",
+    scope: str = "cycle",
+    digest_override: object = ...,
+    omit_reason: bool = False,
+    none_applicable_reason: str | None = None,
+) -> dict:
+    row: dict = {
+        "kind": "no_action",
+        "status": status,
+        "case_file_id": case["case_file_id"],
+        "case_file_digest": case["digest"] if digest_override is ... else digest_override,
+        "case_file_scope": scope,
+        "cited_case_file_item_ids": list(cited_ids),
+        "none_applicable_reason": none_applicable_reason,
+    }
+    if not omit_reason:
+        row["reason"] = reason
+    return row
+
+
+def test_no_action_citing_meeting_action_result_projects_bounded_reason(seeded, tmp_path, monkeypatch):
+    base_case = compose("persona-a")
+    shared = [i for i in items(base_case) if i.get("relevance_scope") != "persona_private"]
+    assert len(shared) >= 2
+    other_ids = [i["item_id"] for i in shared[:3]]
+    while len(other_ids) < 3:
+        other_ids.append(shared[0]["item_id"])
+
+    tid_q1 = "rt-action-978778a2e816de5292558b64c31fb79e"
+    tid_q2 = "rt-action-c8c0934c075a98f5d94f4bf7f44faacd"
+    tid_mt2 = "rt-action-ac71eba28b4007b1941a4c4adceab910"
+    tid_hy = "rt-action-16f4b51de06f6629684a6ab4402dbc5a"
+    tid_acc = "rt-action-accepted-0001"
+    extra_evidence = [
+        {
+            "item_id": f"evidence:search_excerpt:extra-{idx}",
+            "group": "evidence",
+            "kind": "search_excerpt",
+            "source_owner": "search",
+            "source_id": f"extra-{idx}",
+            "excerpt": f"Shared public market excerpt {idx}",
+            "retrieval_mode": "hybrid",
+            "retrieval_score": 0.6,
+        }
+        for idx in range(3)
+    ]
+    extra_facts = [
+        _meeting_result_item(tid_q1, accepted=True, review_status="accepted"),
+        _meeting_result_item(tid_q2, accepted=False, review_status="submitted"),
+        _meeting_result_item(tid_mt2, accepted=False, review_status="submitted"),
+        _meeting_result_item(tid_hy, accepted=False, review_status="submitted"),
+        _meeting_result_item(tid_acc, accepted=True, review_status="accepted"),
+    ]
+    case = _rehashed_case(base_case, {"facts": extra_facts, "evidence": extra_evidence})
+    ev_ids = [e["item_id"] for e in extra_evidence]
+
+    reason_dual = (
+        "Reviewed both cited meeting_action_result records and all three supporting items; "
+        + "holding current pool weights pending next review. " * 12
+    ).strip()
+    assert len(reason_dual) > 500
+    reason_mt2 = "MT2 result is submitted and awaiting chair review; no action taken today."
+    reason_accepted = "Accepted meeting result confirms existing exposure; keeping course."
+    reason_same_a = "First decision citing MT2: waiting on chair agenda."
+    reason_same_b = "Second decision citing MT2: liquidity check unchanged."
+    reason_hy = "Cited Hengyue result with two unresolved refs kept visible."
+    reason_exact_4000 = "z" * 4000
+    reason_over_4001 = "OVER_4001_SECRET_" + ("x" * 3984)
+    assert len(reason_over_4001) == 4001
+
+    decisions = [
+        # 0: Dual simultaneous citations (Qinghe 12/24 345d pattern: 5 resolved, 0 missing)
+        _bound_no_action(case, [
+            f"facts:meeting_action_result:{tid_q1}",
+            f"facts:meeting_action_result:{tid_q2}",
+            *ev_ids,
+        ], reason_dual),
+        # 1: Pending chair review MT2 (Chengchuan 12/25 cdfc pattern)
+        _bound_no_action(case, [f"facts:meeting_action_result:{tid_mt2}"], reason_mt2),
+        # 2: Accepted meeting result
+        _bound_no_action(case, [f"facts:meeting_action_result:{tid_acc}"], reason_accepted),
+        # 3 & 4: Same citation, different reasons keep per-record binding and order
+        _bound_no_action(case, [f"facts:meeting_action_result:{tid_mt2}"], reason_same_a),
+        _bound_no_action(case, [f"facts:meeting_action_result:{tid_mt2}"], reason_same_b),
+        # 5: Unresolved refs preserved alongside valid meeting_action_result (Hengyue 12/23 6108)
+        _bound_no_action(case, [
+            f"facts:meeting_action_result:{tid_hy}",
+            "facts:ghost-1",
+            "lessons:ghost-2",
+        ], reason_hy),
+        # 6: Exact 4000-char bound projected verbatim
+        _bound_no_action(case, [f"facts:meeting_action_result:{tid_acc}"], reason_exact_4000),
+        # 7..14: Over-limit, missing, None, blank, and abnormal types -> reason=None
+        _bound_no_action(case, [f"facts:meeting_action_result:{tid_acc}"], reason_over_4001),
+        _bound_no_action(case, [f"facts:meeting_action_result:{tid_acc}"], omit_reason=True),
+        _bound_no_action(case, [f"facts:meeting_action_result:{tid_acc}"], None),
+        _bound_no_action(case, [f"facts:meeting_action_result:{tid_acc}"], "   \t  "),
+        _bound_no_action(case, [f"facts:meeting_action_result:{tid_acc}"], {"text": "dict-reason"}),
+        _bound_no_action(case, [f"facts:meeting_action_result:{tid_acc}"], ["list-reason"]),
+        _bound_no_action(case, [f"facts:meeting_action_result:{tid_acc}"], 12345),
+        _bound_no_action(case, [f"facts:meeting_action_result:{tid_acc}"], True),
+    ]
+
+    pkt = packet_with(
+        case,
+        decisions=decisions,
+        case_file={"case_file_id": case["case_file_id"], "digest": case["digest"]},
+    )
+    pkt["decide"] = {"sponsor_persona_id": "persona-a"}
+    client, store_path, _ = _compose_packet_app(tmp_path, monkeypatch, packets=(pkt,))
+    before_bytes = store_path.read_bytes()
+
+    r = client.get("/bff/ooda/packets/cycle-1", headers=headers())
+    assert r.status_code == 200, r.text
+    assert store_path.read_bytes() == before_bytes
+    view_payload = r.json()["data"]["case_file_view"]
+    assert "OVER_4001_SECRET_" not in json.dumps(view_payload, ensure_ascii=False)
+
+    got = view_payload["decisions"]
+    assert len(got) == len(decisions)
+    assert [d["status"] for d in got] == ["no_action"] * len(decisions)
+    assert got[0]["reason"] == reason_dual
+    assert len(got[0]["cited_item_ids"]) == 5 and got[0]["unresolved_item_ids"] == []
+    assert got[1]["reason"] == reason_mt2
+    assert got[2]["reason"] == reason_accepted
+    assert got[3]["reason"] == reason_same_a
+    assert got[4]["reason"] == reason_same_b
+    assert got[5]["reason"] == reason_hy
+    assert got[5]["cited_item_ids"] == [f"facts:meeting_action_result:{tid_hy}"]
+    assert got[5]["unresolved_item_ids"] == ["facts:ghost-1", "lessons:ghost-2"]
+    assert got[6]["reason"] == reason_exact_4000
+    assert [got[i]["reason"] for i in range(7, 15)] == [None] * 8
+    assert all(d["none_applicable_reason"] is None for d in got)
+
+
+@pytest.mark.parametrize("collision_mode", ["absent", "wrong_kind", "wrong_source_owner", "private"])
+def test_no_action_reason_never_uses_cross_case_file_known_union_or_colliding_item_id(
+    seeded, tmp_path, monkeypatch, collision_mode
+):
+    base_case = compose("persona-a")
+    tid = "rt-action-shared-collision-01"
+    item_id = f"facts:meeting_action_result:{tid}"
+    valid_item = _meeting_result_item(tid, accepted=True, review_status="accepted")
+    cf_b = _rehashed_case(base_case, {"facts": [valid_item]})
+
+    if collision_mode == "absent":
+        cf_a = _rehashed_case(base_case, {"evidence": [{
+            "item_id": "evidence:search_excerpt:only-a",
+            "group": "evidence",
+            "kind": "search_excerpt",
+            "source_owner": "search",
+            "source_id": "only-a",
+            "excerpt": "Only in case A",
+            "retrieval_mode": "hybrid",
+            "retrieval_score": 0.5,
+        }]})
+    elif collision_mode == "wrong_kind":
+        cf_a = _rehashed_case(base_case, {"facts": [
+            _meeting_result_item(tid, kind="meeting_action_ticket"),
+        ]})
+    elif collision_mode == "wrong_source_owner":
+        cf_a = _rehashed_case(base_case, {"facts": [
+            _meeting_result_item(tid, source_owner="memory"),
+        ]})
+    else:
+        cf_a = _rehashed_case(base_case, {"facts": [
+            _meeting_result_item(tid, extra={"relevance_scope": "persona_private"}),
+        ]})
+
+    assert cf_a["case_file_id"] != cf_b["case_file_id"]
+    secret_a = f"CROSS_CASE_SECRET_{collision_mode}"
+    reason_b = f"AUTHORIZED_CASE_B_REASON_{collision_mode}"
+    pkt = {
+        "packet_id": "cycle-cross",
+        "loop_type": "paper_strategy",
+        "status": "decided",
+        "environment": "paper",
+        "tenant_id": TENANT,
+        "persona_ids": ["persona-a"],
+        "created_at": "2026-12-25T10:00:00Z",
+        "updated_at": "2026-12-25T10:00:00Z",
+        "producer": {"cron_run_at_ms": 100},
+        "decide": {"sponsor_persona_id": "persona-a"},
+        "persona_cycle": {
+            "phase": "terminal",
+            "harness_version": 1,
+            "case_files": {
+                cf_a["case_file_id"]: cf_a,
+                cf_b["case_file_id"]: cf_b,
+            },
+            "decisions": [
+                _bound_no_action(cf_a, [item_id], secret_a, scope="proposal"),
+                _bound_no_action(cf_b, [item_id], reason_b, scope="proposal"),
+            ],
+        },
+    }
+    client, store_path, _ = _compose_packet_app(tmp_path, monkeypatch, packets=(pkt,))
+    before_bytes = store_path.read_bytes()
+    r = client.get("/bff/ooda/packets/cycle-cross", headers=headers())
+    assert r.status_code == 200, r.text
+    assert store_path.read_bytes() == before_bytes
+    view_payload = r.json()["data"]["case_file_view"]
+    assert secret_a not in json.dumps(view_payload, ensure_ascii=False)
+
+    got = view_payload["decisions"]
+    assert item_id in got[0]["cited_item_ids"]  # cross-case known union preserved for citation list
+    assert "reason" not in got[0]  # NEVER authorized by another case file
+    assert got[1]["reason"] == reason_b
+
+
+def test_no_action_reason_negative_security_and_integrity_boundaries(seeded, tmp_path, monkeypatch):
+    base_case = compose("persona-a")
+    shared = [i for i in items(base_case) if i.get("relevance_scope") != "persona_private"]
+    private = [i for i in items(base_case) if i.get("relevance_scope") == "persona_private"]
+    assert shared and private
+    private_id = private[0]["item_id"]
+
+    tid_ok = "rt-action-valid-001"
+    tid_ticket = "rt-action-ticket-001"
+    tid_mem = "rt-action-mem-owner-001"
+    tid_cons = "rt-action-cons-owner-001"
+    tid_none_owner = "rt-action-none-owner-001"
+    tid_wrong_group = "rt-action-wrong-group-001"
+    tid_bad_sid = "rt-action-bad-sid-001"
+    tid_bad_sf_tid = "rt-action-bad-sftid-001"
+    tid_blank_exc = "rt-action-blank-excerpt-001"
+    tid_dup = "rt-action-dup-001"
+    tid_priv_persona = "rt-action-priv-persona-001"
+    tid_priv_user = "rt-action-priv-user-001"
+    tid_foreign_item = "rt-action-foreign-item-001"
+    tid_foreign_sf = "rt-action-foreign-sf-001"
+
+    case = _rehashed_case(base_case, {
+        "facts": [
+            _meeting_result_item(tid_ok),
+            {
+                **_meeting_result_item(tid_ticket, kind="meeting_action_ticket"),
+                "item_id": f"facts:meeting_action_ticket:{tid_ticket}",
+            },
+            _meeting_result_item(tid_mem, source_owner="memory"),
+            _meeting_result_item(tid_cons, source_owner="consultation"),
+            _meeting_result_item(tid_none_owner, source_owner=None),
+            _meeting_result_item(tid_bad_sid, source_id="rt-action-different"),
+            _meeting_result_item(tid_bad_sf_tid, subject_fields_extra={"ticket_id": "rt-action-other"}),
+            _meeting_result_item(tid_blank_exc, excerpt="   "),
+            _meeting_result_item(tid_dup),
+            _meeting_result_item(tid_dup),
+            _meeting_result_item(tid_priv_persona, extra={"relevance_scope": "persona_private"}),
+            _meeting_result_item(tid_priv_user, extra={"memory_scope": "user_private"}),
+            _meeting_result_item(tid_foreign_item, extra={"tenant_id": "tenant-other"}),
+            _meeting_result_item(tid_foreign_sf, subject_fields_extra={"tenant_id": "tenant-other"}),
+        ],
+        "lessons": [
+            _meeting_result_item(tid_wrong_group, group="lessons"),
+        ],
+    })
+
+    cases_to_check = [
+        ("NO_ACTION_PRIVATE_NOTE", _bound_no_action(
+            case, [], "NO_ACTION_PRIVATE_NOTE", none_applicable_reason="quiet day")),
+        ("SECRET_MEMORY_ONLY", _bound_no_action(case, [shared[0]["item_id"]], "SECRET_MEMORY_ONLY")),
+        ("SECRET_SIMILAR_TICKET", _bound_no_action(
+            case, [f"facts:meeting_action_ticket:{tid_ticket}"], "SECRET_SIMILAR_TICKET")),
+        ("SECRET_UNRESOLVED_PREFIX", _bound_no_action(
+            case, ["facts:meeting_action_result:rt-action-ghost"], "SECRET_UNRESOLVED_PREFIX")),
+        ("SECRET_OWNER_MEMORY", _bound_no_action(
+            case, [f"facts:meeting_action_result:{tid_mem}"], "SECRET_OWNER_MEMORY")),
+        ("SECRET_OWNER_CONSULT", _bound_no_action(
+            case, [f"facts:meeting_action_result:{tid_cons}"], "SECRET_OWNER_CONSULT")),
+        ("SECRET_OWNER_NONE", _bound_no_action(
+            case, [f"facts:meeting_action_result:{tid_none_owner}"], "SECRET_OWNER_NONE")),
+        ("SECRET_WRONG_GROUP", _bound_no_action(
+            case, [f"facts:meeting_action_result:{tid_wrong_group}"], "SECRET_WRONG_GROUP")),
+        ("SECRET_BAD_SOURCE_ID", _bound_no_action(
+            case, [f"facts:meeting_action_result:{tid_bad_sid}"], "SECRET_BAD_SOURCE_ID")),
+        ("SECRET_BAD_SF_TICKET_ID", _bound_no_action(
+            case, [f"facts:meeting_action_result:{tid_bad_sf_tid}"], "SECRET_BAD_SF_TICKET_ID")),
+        ("SECRET_BLANK_EXCERPT", _bound_no_action(
+            case, [f"facts:meeting_action_result:{tid_blank_exc}"], "SECRET_BLANK_EXCERPT")),
+        ("SECRET_DUPLICATE_ITEM", _bound_no_action(
+            case, [f"facts:meeting_action_result:{tid_dup}"], "SECRET_DUPLICATE_ITEM")),
+        ("SECRET_PRIV_RESULT_PERSONA", _bound_no_action(
+            case, [f"facts:meeting_action_result:{tid_priv_persona}"], "SECRET_PRIV_RESULT_PERSONA")),
+        ("SECRET_PRIV_RESULT_USER", _bound_no_action(
+            case, [f"facts:meeting_action_result:{tid_priv_user}"], "SECRET_PRIV_RESULT_USER")),
+        ("SECRET_CITES_PRIVATE_MEM", _bound_no_action(
+            case, [f"facts:meeting_action_result:{tid_ok}", private_id], "SECRET_CITES_PRIVATE_MEM")),
+        ("SECRET_FOREIGN_ITEM_TENANT", _bound_no_action(
+            case, [f"facts:meeting_action_result:{tid_foreign_item}"], "SECRET_FOREIGN_ITEM_TENANT")),
+        ("SECRET_FOREIGN_SF_TENANT", _bound_no_action(
+            case, [f"facts:meeting_action_result:{tid_foreign_sf}"], "SECRET_FOREIGN_SF_TENANT")),
+        ("SECRET_MISSING_DIGEST", _bound_no_action(
+            case, [f"facts:meeting_action_result:{tid_ok}"], "SECRET_MISSING_DIGEST", digest_override=None)),
+        ("SECRET_WRONG_DIGEST", _bound_no_action(
+            case, [f"facts:meeting_action_result:{tid_ok}"], "SECRET_WRONG_DIGEST", digest_override="0" * 64)),
+        ("SECRET_BAD_STATUS", _bound_no_action(
+            case, [f"facts:meeting_action_result:{tid_ok}"], "SECRET_BAD_STATUS", status="staged")),
+    ]
+    main_pkt = packet_with(
+        case,
+        decisions=[d for _, d in cases_to_check],
+        case_file={"case_file_id": case["case_file_id"], "digest": case["digest"]},
+    )
+    main_pkt["decide"] = {"sponsor_persona_id": "persona-a"}
+
+    # Tampered raw case file (injected item without matching SHA-256 digest)
+    tampered_case = copy.deepcopy(base_case)
+    tampered_case["groups"]["facts"]["items"].append(_meeting_result_item(tid_ok))
+    tampered_case["groups"]["facts"]["status"] = "ok"
+    tampered_pkt = packet_with(
+        tampered_case,
+        packet_id="cycle-tampered",
+        decisions=[_bound_no_action(tampered_case, [f"facts:meeting_action_result:{tid_ok}"], "SECRET_TAMPERED")],
+    )
+    tampered_pkt["decide"] = {"sponsor_persona_id": "persona-a"}
+
+    # Mismatched cycle.case_file header
+    header_mismatch_pkt = packet_with(
+        case,
+        packet_id="cycle-header-mismatch",
+        case_file={"case_file_id": "casefile-other", "digest": "f" * 64},
+        decisions=[_bound_no_action(case, [f"facts:meeting_action_result:{tid_ok}"], "SECRET_HEADER_MISMATCH")],
+    )
+    header_mismatch_pkt["decide"] = {"sponsor_persona_id": "persona-a"}
+
+    # cycle.failure_reason set
+    failed_cycle_pkt = packet_with(
+        case,
+        packet_id="cycle-failed",
+        failure_reason="broker_timeout",
+        decisions=[_bound_no_action(case, [f"facts:meeting_action_result:{tid_ok}"], "SECRET_FAILED_CYCLE")],
+    )
+    failed_cycle_pkt["decide"] = {"sponsor_persona_id": "persona-a"}
+
+    # Non-owner persona, multi-persona, and mismatched sponsor_persona_id
+    other_persona_pkt = packet_with(
+        case,
+        persona_ids=("persona-b",),
+        packet_id="cycle-other-persona",
+        decisions=[_bound_no_action(case, [f"facts:meeting_action_result:{tid_ok}"], "SECRET_OTHER_PERSONA")],
+    )
+    multi_persona_pkt = packet_with(
+        case,
+        persona_ids=("persona-a", "persona-b"),
+        packet_id="cycle-multi-persona",
+        decisions=[_bound_no_action(case, [f"facts:meeting_action_result:{tid_ok}"], "SECRET_MULTI_PERSONA")],
+    )
+    bad_sponsor_pkt = packet_with(
+        case,
+        packet_id="cycle-bad-sponsor",
+        decisions=[_bound_no_action(case, [f"facts:meeting_action_result:{tid_ok}"], "SECRET_BAD_SPONSOR")],
+    )
+    bad_sponsor_pkt["decide"] = {"sponsor_persona_id": "persona-b"}
+
+    # Tenant boundaries
+    foreign_pkt = packet_with(
+        case,
+        tenant_id="tenant-b",
+        packet_id="cycle-foreign-tenant",
+        decisions=[_bound_no_action(case, [f"facts:meeting_action_result:{tid_ok}"], "SECRET_FOREIGN_TENANT")],
+    )
+
+    client, store_path, _ = _compose_packet_app(
+        tmp_path,
+        monkeypatch,
+        packets=(
+            main_pkt,
+            tampered_pkt,
+            header_mismatch_pkt,
+            failed_cycle_pkt,
+            other_persona_pkt,
+            multi_persona_pkt,
+            bad_sponsor_pkt,
+            foreign_pkt,
+        ),
+    )
+    before_bytes = store_path.read_bytes()
+
+    r = client.get("/bff/ooda/packets/cycle-1", headers=headers())
+    assert r.status_code == 200, r.text
+    view_payload = r.json()["data"]["case_file_view"]
+    view_text = json.dumps(view_payload, ensure_ascii=False)
+    got = view_payload["decisions"]
+    for idx, (secret, _) in enumerate(cases_to_check):
+        assert "reason" not in got[idx], (idx, secret, got[idx])
+        assert secret not in view_text
+    assert got[0]["none_applicable_reason"] == "quiet day"
+    assert got[3]["unresolved_item_ids"] == ["facts:meeting_action_result:rt-action-ghost"]
+
+    for pid, secret in (
+        ("cycle-tampered", "SECRET_TAMPERED"),
+        ("cycle-header-mismatch", "SECRET_HEADER_MISMATCH"),
+        ("cycle-failed", "SECRET_FAILED_CYCLE"),
+        ("cycle-other-persona", "SECRET_OTHER_PERSONA"),
+        ("cycle-multi-persona", "SECRET_MULTI_PERSONA"),
+        ("cycle-bad-sponsor", "SECRET_BAD_SPONSOR"),
+    ):
+        resp = client.get(f"/bff/ooda/packets/{pid}", headers=headers())
+        assert resp.status_code == 200, (pid, resp.text)
+        pid_view = resp.json()["data"]["case_file_view"]
+        assert secret not in json.dumps(pid_view, ensure_ascii=False)
+        assert "reason" not in pid_view["decisions"][0], pid
+
+    denied = client.get("/bff/ooda/packets/cycle-foreign-tenant", headers=headers())
+    assert denied.status_code == 404 and "SECRET_FOREIGN_TENANT" not in denied.text
+    mismatched = client.get("/bff/ooda/packets/cycle-foreign-tenant", headers=headers("tenant-b"))
+    mismatched_view = mismatched.json()["data"]["case_file_view"]
+    assert mismatched.status_code == 200 and "SECRET_FOREIGN_TENANT" not in json.dumps(mismatched_view, ensure_ascii=False)
+    assert mismatched_view == {
+        "status": "unavailable", "reason": "case_file_invalid", "case_file": None}
+    assert store_path.read_bytes() == before_bytes
 
 
 # --- the case-file research probe reads what the real BFF surfaces return (CASE-FILE-EVIDENCE-REAL-QUESTION-20261210)

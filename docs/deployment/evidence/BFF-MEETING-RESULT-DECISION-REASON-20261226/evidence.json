@@ -1,0 +1,142 @@
+{
+  "task_id": "BFF-MEETING-RESULT-DECISION-REASON-20261226",
+  "title": "補上 Persona 引用會議成果後未採取行動的已授權決策理由",
+  "owner": "Antigravity2",
+  "reviewer": "Codex",
+  "register_work_package": "RC6 WP6.3 W48 meeting work in the Persona decision case file (follow-up to BFF/FE-MEETING-ACTION-DECISION-REASON-20261130)",
+  "manifest_sync_required": false,
+  "incident_context": {
+    "hosted_pair": {
+      "root_run_id": "51974486158",
+      "fe_sha": "de1ea94c0b7dcbcda800ab38ce8f4a586646fe8d",
+      "bff_sha": "f393f43e8122830e827b88e06913344cfa84309a"
+    },
+    "receipt": {
+      "path": "/home/chloe_ong_dev_cctech_support_com/pantheon-acceptance-evidence/meeting-followthrough-20261130.1uo81kGt/check-20261226-PyhrFe70/decision-proof-51974486158.json",
+      "sha256": "94c68577230e8f8aa5aab1e1f3606dc47be703520719344217135dc5ad8e54c0",
+      "verified_locally": true
+    },
+    "affected_no_action_packets": [
+      {
+        "packet_id": "ooda-persona-6ae4f0008d27b93dbce2850bae7c46104655f846af960f2c8ad037a4f9046108",
+        "at": "2026-12-23T10:06:01Z",
+        "owner": "persona-ee7112a829d38b9135ac",
+        "decision_index": 1,
+        "citations": 8,
+        "missing": 2,
+        "action_result_count": 1,
+        "cites": ["facts:meeting_action_result:rt-action-16f4b51de06f6629684a6ab4402dbc5a"],
+        "reason_recorded": true,
+        "projected_before": false
+      },
+      {
+        "packet_id": "ooda-persona-fdb6bccba793171d57911c877df27fd33efc374886dd43d7ca9ca38efcf7345d",
+        "at": "2026-12-24T10:01:15Z",
+        "owner": "persona-2448c7053e33ea48da47",
+        "decision_index": 1,
+        "citations": 5,
+        "missing": 0,
+        "action_result_count": 2,
+        "cites": [
+          "facts:meeting_action_result:rt-action-978778a2e816de5292558b64c31fb79e",
+          "facts:meeting_action_result:rt-action-c8c0934c075a98f5d94f4bf7f44faacd"
+        ],
+        "reason_recorded": true,
+        "projected_before": false
+      },
+      {
+        "packet_id": "ooda-persona-4e0d455c84ad3d611408c65556e95fc50818641e899dddc003c980ab8801ac27",
+        "at": "2026-12-24T10:04:07Z",
+        "owner": "persona-6507750312870d03a241",
+        "decision_index": 3,
+        "citations": 6,
+        "missing": 1,
+        "action_result_count": 2,
+        "cites": [
+          "facts:meeting_action_result:rt-action-2bebc64659c5aa1913b5e06bea047e92",
+          "facts:meeting_action_result:rt-action-ac71eba28b4007b1941a4c4adceab910"
+        ],
+        "reason_recorded": true,
+        "projected_before": false
+      },
+      {
+        "packet_id": "ooda-persona-1e0c2085888078b202ec23c07bc6718f6019682eb7322a04515197bd0fb9cdfc",
+        "at": "2026-12-25T10:05:57Z",
+        "owner": "persona-6507750312870d03a241",
+        "decision_index": 1,
+        "citations": 9,
+        "missing": 0,
+        "action_result_count": 1,
+        "cites": ["facts:meeting_action_result:rt-action-ac71eba28b4007b1941a4c4adceab910"],
+        "reason_recorded": true,
+        "projected_before": false
+      }
+    ],
+    "root_cause": "project_packet._decision_reason in services/control-plane/bff/agora/committee/owner.py only projected decision.reason when kind == 'meeting_action', omitting recorded reasons on no_action decisions that cite verified meeting_action_result items."
+  },
+  "reproduction": {
+    "before": {
+      "BEFORE_P1": "[{\"kind\": \"no_action\", \"status\": \"no_action\", \"case_file_id\": \"casefile-d505870e2139e2fb136fccbf\", \"case_file_scope\": \"cycle\", \"none_applicable_reason\": null, \"cited_item_ids\": [\"facts:meeting_action_result:rt-action-978778a2e816de5292558b64c31fb79e\", \"facts:meeting_action_result:rt-action-c8c0934c075a98f5d94f4bf7f44faacd\"], \"unresolved_item_ids\": []}]",
+      "BEFORE_P2": "[{\"kind\": \"no_action\", \"status\": \"no_action\", \"case_file_id\": \"casefile-59aff15182b5dfaa11e96dd3\", \"case_file_scope\": \"cycle\", \"none_applicable_reason\": null, \"cited_item_ids\": [\"facts:meeting_action_result:rt-action-ac71eba28b4007b1941a4c4adceab910\"], \"unresolved_item_ids\": []}]"
+    },
+    "after": {
+      "AFTER_P1": "[{\"kind\": \"no_action\", \"status\": \"no_action\", \"case_file_id\": \"casefile-d505870e2139e2fb136fccbf\", \"case_file_scope\": \"cycle\", \"none_applicable_reason\": null, \"reason\": \"Reviewed both verified meeting action results; keeping current weights.\", \"cited_item_ids\": [\"facts:meeting_action_result:rt-action-978778a2e816de5292558b64c31fb79e\", \"facts:meeting_action_result:rt-action-c8c0934c075a98f5d94f4bf7f44faacd\"], \"unresolved_item_ids\": []}]",
+      "AFTER_P2": "[{\"kind\": \"no_action\", \"status\": \"no_action\", \"case_file_id\": \"casefile-59aff15182b5dfaa11e96dd3\", \"case_file_scope\": \"cycle\", \"none_applicable_reason\": null, \"reason\": \"MT2 result awaiting chair review; no portfolio action taken.\", \"cited_item_ids\": [\"facts:meeting_action_result:rt-action-ac71eba28b4007b1941a4c4adceab910\"], \"unresolved_item_ids\": []}]"
+    }
+  },
+  "owned_layer": "BFF OODA packet case_file_view projection (project_packet / _decision_reason), route-level tests, RC6 WP6.3 W48 problem-register entry, and task evidence",
+  "not_changed": [
+    "meeting_action decision reason projection semantics and W48 tests",
+    "GET /bff/ooda/packets/{id} route, redact_ooda_packet, tenant scoping, and private-memory withholding",
+    "Cross-case known union used by _citations (preserved for citation resolution only, never used to authorize no_action reason disclosure)",
+    "Frontend code or types (ajoe734/execute-plans PR #1270 reuses existing case_file_view.decisions[].reason)",
+    "Persona cycle producer, historical packets, acceptance probes, persistent writers, scheduled jobs, or live trading"
+  ],
+  "changes": [
+    "services/control-plane/bff/agora/committee/owner.py: extracted _bounded_reason (4000-char max, verbatim, else null), added _single_owner_persona, _bound_case_file_result_state (verifies tenant, single-owner persona, SHA-256 digest & case_file_id match, private/foreign-tenant item checks on raw_case across all groups, duplicate item_id rejection, facts status ok/partial, research-svc source_owner, meeting_action_result kind, source_id/item_id/ticket_id alignment, non-blank excerpt; allows both pending chair review and accepted results), added _no_action_cites_meeting_action_result (requires kind=no_action, status=no_action, no cycle.failure_reason, bound case_file_id & matching case_file_digest, cycle header check when scope=cycle, no disallowed cited item, >=1 verified visible meeting_action_result in THIS bound case file), and wired lazy per-case-file caching in project_packet.",
+    "services/control-plane/bff/tests/test_case_file_views.py: added test_no_action_citing_meeting_action_result_projects_bounded_reason (dual citations 345d, pending MT2 cdfc, accepted result, same-citation different reasons, unresolved refs 6108, 4000/4001/missing/None/blank/non-string bounds), parametrized test_no_action_reason_never_uses_cross_case_file_known_union_or_colliding_item_id (absent, wrong_kind, wrong_source_owner, private), and test_no_action_reason_negative_security_and_integrity_boundaries (NO_ACTION_PRIVATE_NOTE, memory-only, ticket-only, unresolved prefix, unauthorized source_owner, wrong group, bad source_id, bad subject_fields.ticket_id, blank excerpt, duplicate item_id, persona_private/user_private result, mixed valid+private citation, foreign item/sf tenant, missing/wrong digest, bad status, tampered raw case, mismatched header, failure_reason, other/multi persona, bad sponsor, cross-tenant 404 and case_file_invalid).",
+    "docs/operations/problem-register.md: appended only the 2026-12-26 instance and BFF/FE split inside the existing RC6 WP6.3 W48 row."
+  ],
+  "contract": {
+    "location": "data.case_file_view.decisions[i].reason",
+    "meeting_action": "unchanged (present for kind == 'meeting_action', verbatim <=4000 chars or null)",
+    "no_action": "present only when kind == 'no_action', status == 'no_action', cycle has no failure_reason, single-owner tenant-matched SHA-256-verified bound case file matches decision case_file_id/case_file_digest (and cycle header when scope == 'cycle'), no cited item is private/foreign-tenant in raw_case, and >=1 cited item is a unique visible facts research-svc meeting_action_result with non-blank excerpt; value is verbatim non-blank string <=4000 chars or null; omitted otherwise.",
+    "fe_consumer": "ajoe734/execute-plans PR #1270 (OPEN, FE-MEETING-RESULT-DECISION-REASON-20261226) reuses existing case_file_view.decisions[].reason without BFF or type changes."
+  },
+  "runtime_budget": {
+    "manifest_sync_required": false,
+    "new_persistent_writers": 0,
+    "new_recurring_jobs_or_emitters": 0,
+    "new_http_or_db_queries": 0,
+    "hosted_scale": "3 trading personas x 1 daily cycle per trading day = 3 packets/trading day",
+    "response_size_increment": "At most 4000 chars verbatim per eligible no_action decision citing a verified meeting_action_result; 0 bytes for ineligible no_action decisions.",
+    "cpu_overhead_measured": "avg 0.617 ms per project_packet call (100-iteration benchmark on a 7117-byte case file with 10 meeting_action_result items and a 4000-char reason); SHA-256 verification runs lazily and at most once per bound case_file_id per packet.",
+    "growth_per_day": "0 persisted bytes/day",
+    "cap": "4000 chars per decision.reason (matches CycleProposal.reason max_length=4000)",
+    "cleanup": "N/A (ephemeral per-request in-memory projection)"
+  },
+  "verification": {
+    "commands": [
+      ".venv-pantheon/bin/python3 -m pytest -q services/control-plane/bff/tests/test_case_file_views.py",
+      ".venv-pantheon/bin/python3 -m pytest -q acceptance/test_meeting_action_followthrough.py services/consultation/tests/test_persona_meeting_action_loop.py services/control-plane/bff/tests/test_agora_meetings.py services/control-plane/bff/tests/test_meetings_views.py services/control-plane/bff/tests/test_cited_evidence_list.py services/search/tests/test_retrieval_query_log.py",
+      "python3 -m py_compile services/control-plane/bff/agora/committee/owner.py services/control-plane/bff/tests/test_case_file_views.py && git diff --check"
+    ],
+    "results": [
+      "52 passed, 3 warnings in 51.31s (exit 0)",
+      "414 passed, 51 skipped, 75 warnings in 222.86s (exit 0; skipped DB/PG tests require live DSN)",
+      "syntax_and_ws_ok (exit 0)"
+    ]
+  },
+  "independent_review": {
+    "owner": "Antigravity2",
+    "reviewer": "Codex",
+    "cross_family": true,
+    "status": "pending"
+  },
+  "residuals": [
+    "Hosted read-only verification on the deployed exact BFF + execute-plans PR #1270 pair remains pending deployment (this task performs no deployment or host writes).",
+    "Future natural no_action decisions citing meeting_action_result are non-blocking operational observation only (per 2026-12-20 operator rule).",
+    "Open PRs #9411, #9408, #9403, and #9399 also edit other sections of docs/operations/problem-register.md; this task edits only the existing RC6 WP6.3 W48 line.",
+    "No other defects found in scope."
+  ]
+}
