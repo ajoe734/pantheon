@@ -1,0 +1,69 @@
+{
+  "task_id": "PROVISION-EVOLUTION-READBACK-READONLY-PRINCIPALS-20261226",
+  "probe": "probe:evolution-research-owner-readback",
+  "scope": "Source delivery for Dev State Probes. No hosted configuration, credential issuance or deployment was performed.",
+  "design": {
+    "transport": "The existing pinned SSH helper runs the served Research builder and then the served probe in operator-bff. Both check GIT_SHA. The stage checks the served pair before and after capture and after the probes.",
+    "isolation": "Only the builder receives the Research bearer. The probe receives the reduced export, viewer login and two distinct owner bearers via stdin. The probe environment is cleared and the export uses an anonymous memory fd. No service credentials are copied from the container.",
+    "surface": "GET owner reads only. The viewer authenticates with dev-login. No changes to Caddy, Compose, the workflow, authorization policy or deployment gates.",
+    "failure": "Unexpected origin, absent or duplicate grant, tenant mismatch, wrong image, failed SSH, partial report or a missing item cannot pass. Local single-origin replay is disabled in GitHub Actions.",
+    "activation": "docs/deployment/nonprod-ci-cd.md#evolution-and-research-owner-readback"
+  },
+  "dev_environment": {
+    "variables": {
+      "RESEARCH_ALPHA_OWNER_TENANT_ID": "same tenant as the viewer",
+      "RESEARCH_OWNER_READ_URL": "http://research-orchestrator-svc:8101",
+      "EVOLUTION_RECOUNT_OWNER_URL": "http://evolution:8093",
+      "EVOLUTION_RECOUNT_POSTMORTEMS_URL": "http://postmortems:8091",
+      "RESEARCH_ALPHA_OWNER_CAPTURE": "unset for live collection"
+    },
+    "secret_names": [
+      "RESEARCH_OWNER_READ_TOKEN",
+      "EVOLUTION_RECOUNT_OWNER_TOKEN",
+      "EVOLUTION_RECOUNT_POSTMORTEMS_TOKEN"
+    ],
+    "service_prerequisites": "Use distinct single-tenant Research and Postmortems viewer JWTs with strict service verification, plus the single-tenant Evolution EVOLUTION_READ_AUTH_TOKEN. Configure the verifiers on the host separately."
+  },
+  "runtime_budget": {
+    "trigger": "One additional bounded SSH execution per configured owner probe on the existing state schedule or dispatch. No new recurring job.",
+    "new_persistent_writers": 0,
+    "new_persistent_bytes_per_day": 0,
+    "new_persistent_files": 0,
+    "limits": "One reduced export up to 8 MiB per invocation. The existing probe allows 1000 GETs, 8 MiB per response, a 240 s deadline and a 300 s watchdog. The existing verdict detail cap remains 2000 characters.",
+    "cleanup": "The anonymous descriptor closes on exit, including watchdog termination. No new retained artifact, queue, token file or volume."
+  },
+  "manifest_sync_required": false,
+  "verification": [
+    {
+      "command": "docker compose -f docker-compose.yml config --quiet",
+      "exit_code": 0
+    },
+    {
+      "command": "python3 -m pytest -q deploy/caddy/test_caddy_security_headers.py scripts/test_deploy_nonprod_caddy_bootstrap_contract.py tests/deploy/test_caddy_csp_headers.py",
+      "passed": 18,
+      "exit_code": 0,
+      "note": "Caddy 2.6.2 extracted in the task temporary directory for template validation."
+    },
+    {
+      "command": "python3 -m pytest -q services/postmortems/test_main_routes.py::test_compose_delivers_authorization_settings services/postmortems/test_main_routes.py::test_compose_without_secrets_opens_nothing services/postmortems/test_main_routes.py::test_read_only_roles_cannot_write_and_never_stamp services/postmortems/test_main_routes.py::test_tenant_reads_are_isolated_and_marked services/evolution/test_evolution_service.py::test_read_only_token_reads_but_cannot_write_and_must_differ_from_the_write_token services/research/tests/test_research_orchestrator_http_service.py::test_tenant_scoped_task_and_run_reads_carry_independent_totals services/research/tests/test_research_orchestrator_http_service.py::test_retry_run_requires_verified_bearer_and_denies_viewer_and_cross_tenant",
+      "passed": 13,
+      "exit_code": 0
+    },
+    {
+      "check": "Isolated replay with a Docker CLI shim, the two real shell commands, served builder, bootstrap, probe and verifiers, and synthetic HTTP owners. Verified the distinct bearer for each origin and tenant on all 15 GETs. All five items passed.",
+      "exit_code": 0
+    },
+    {
+      "command": "python3 -m pytest -q --tb=short scripts/test_dev_acceptance_stage.py",
+      "passed": 511,
+      "exit_code": 0
+    },
+    {
+      "command": "python3 -m pytest -q --tb=short scripts/test_evolution_research_owner_readback.py scripts/test_dev_acceptance_served_imports.py scripts/test_acceptance_workflows_truthful.py scripts/test_build_research_alpha_owner_export.py",
+      "passed": 271,
+      "exit_code": 0
+    }
+  ],
+  "residual_findings": [],
+  "regression_note": "The first batch found 12 failures in local loopback replay. The isolated replay path is now restricted to one loopback origin outside GitHub Actions. Both final suites include the corrected implementation."
+}

@@ -2698,6 +2698,146 @@ class LogicalActivityReaderTests(unittest.TestCase):
         with self.assertRaises(OSError):
             os.fstat(opened_descriptors[0])
 
+    def _append_large_rows(self, start: int, count: int) -> None:
+        with common.activity_audit_lock_file(self.log_path, shared=False):
+            for index in range(start, start + count):
+                common.append_activity_log_entries_unlocked(
+                    self.log_path,
+                    [{"event_id": f"large-{index}", "message": "x" * 1000}],
+                    rotate_bytes=20_000,
+                    keep_lines=50,
+                )
+
+    def test_large_rows_do_not_rotate_on_every_append(self):
+        # Small rows first: only a log with more than keep_lines rows keeps a
+        # tail, and that tail outgrows the threshold once rows become large.
+        self._write_active(
+            [{"event_id": f"small-{index}"} for index in range(200)]
+        )
+        self._append_large_rows(0, 200)
+
+        # 200 rows of ~1 KB hold ten 20 KB thresholds.  Each rotation must
+        # free about half of one, so the archive count stays far below 200.
+        archives = list(self.archive_dir.glob("ai-activity-log.jsonl-*.gz"))
+        self.assertGreater(len(archives), 5)
+        self.assertLess(len(archives), 30)
+        self.assertLess(self.log_path.stat().st_size, 23_000)
+        event_ids = [
+            entry["event_id"]
+            for entry, _source, _line in common.stream_logical_activity(
+                self.log_path
+            )
+        ]
+        self.assertEqual(
+            event_ids,
+            [f"small-{index}" for index in range(200)]
+            + [f"large-{index}" for index in range(200)],
+        )
+
+    def test_tail_is_empty_when_the_newest_row_exceeds_the_byte_limit(self):
+        rows = [b"a\n", b"b\n", b"c" * 100 + b"\n"]
+        self.assertEqual(
+            common._partition_activity_rotation_payload(
+                b"".join(rows), keep_lines=2, keep_bytes=50
+            ),
+            (b"".join(rows), b""),
+        )
+        self.assertEqual(
+            common._partition_activity_rotation_payload(
+                b"".join(rows), keep_lines=2, keep_bytes=103
+            ),
+            (rows[0], b"".join(rows[1:])),
+        )
+        # Fewer rows than keep_lines must still leave the newest ones active.
+        self.assertEqual(
+            common._partition_activity_rotation_payload(
+                b"".join(rows), keep_lines=1000, keep_bytes=103
+            ),
+            (rows[0], b"".join(rows[1:])),
+        )
+
+    def test_one_rotation_hashes_each_unchanged_archive_once(self):
+        self._append_large_rows(0, 60)
+        self.assertGreater(len(self._lineage_rows()), 2)
+        real_hash = common._hash_activity_archive_metrics
+        hashed: list[str] = []
+
+        def counting_hash(path: Path):
+            hashed.append(path.name)
+            return real_hash(path)
+
+        for _attempt in range(2):
+            hashed.clear()
+            registered = {
+                Path(row["archive_relative_path"]).name
+                for row in self._lineage_rows()
+            }
+            with mock.patch.object(
+                common, "_hash_activity_archive_metrics", side_effect=counting_hash
+            ), common.activity_audit_lock_file(self.log_path, shared=False):
+                created = common.rotate_activity_log_unlocked(
+                    self.log_path, max_bytes=1, keep_lines=1
+                )
+            assert created is not None
+            # Every earlier archive is still verified, and by every rotation.
+            self.assertEqual(sorted(hashed), sorted({*registered, created.name}))
+            self._append_active([{"event_id": "next", "message": "next"}])
+
+    def test_finishing_and_starting_a_rotation_share_one_verification(self):
+        self._append_large_rows(0, 60)
+
+        def stop(point: str) -> None:
+            if point == "intent":
+                raise RuntimeError("stopped after intent")
+
+        with mock.patch.object(common, "_activity_rotation_fault", side_effect=stop):
+            with self.assertRaisesRegex(RuntimeError, "stopped after intent"):
+                self._append_large_rows(60, 60)
+        self.assertTrue(
+            common.activity_rotation_intent_path(self.log_path).exists()
+        )
+
+        real_hash = common._hash_activity_archive_metrics
+        hashed: list[str] = []
+
+        def counting_hash(path: Path):
+            hashed.append(path.name)
+            return real_hash(path)
+
+        with mock.patch.object(
+            common, "_hash_activity_archive_metrics", side_effect=counting_hash
+        ), common.activity_audit_lock_file(self.log_path, shared=False):
+            common.append_activity_log_entries_unlocked(
+                self.log_path,
+                [{"event_id": "resumed", "message": "resumed"}],
+                rotate_bytes=1_000,
+                keep_lines=1,
+            )
+        registered = {
+            Path(row["archive_relative_path"]).name for row in self._lineage_rows()
+        }
+        self.assertEqual(sorted(hashed), sorted(registered))
+        self.assertFalse(
+            common.activity_rotation_intent_path(self.log_path).exists()
+        )
+
+    def test_archive_changed_during_rotation_is_hashed_again(self):
+        archive, _second, _control = self._two_content_rotations()
+        original_stat = archive.stat()
+        with common._single_activity_archive_verification():
+            before = common._stream_activity_archive_metrics(archive)
+            payload = bytearray(archive.read_bytes())
+            replacement = gzip.compress(b'{"event_id":"tampered"}\n')
+            payload[:] = replacement.ljust(len(payload), b"\0")
+            archive.write_bytes(bytes(payload))
+            os.utime(
+                archive,
+                ns=(original_stat.st_atime_ns, original_stat.st_mtime_ns),
+            )
+            self.assertEqual(archive.stat().st_mtime_ns, original_stat.st_mtime_ns)
+            after = common._stream_activity_archive_metrics(archive)
+        self.assertNotEqual(before.payload_sha256, after.payload_sha256)
+
     def test_lineage_tamper_and_rollback_fail_closed(self):
         for keep_lines in (0, 2):
             with self.subTest(keep_lines=keep_lines):

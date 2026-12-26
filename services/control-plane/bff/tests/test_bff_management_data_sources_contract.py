@@ -616,3 +616,58 @@ def test_source_client_opts_in_without_changing_default_and_retries_legacy(monke
     assert client.list_sources(**legacy_params, include_state=True) == {"sources": [], "count": 0}
     assert [c[2] for c in calls] == [{**legacy_params, "include_state": "true"}, legacy_params]
     assert all(c[:2] == ("GET", "/api/source-ingest/management/sources") for c in calls)
+
+
+_AS_OF = "2026-12-24T00:00:00Z"
+
+
+@pytest.mark.parametrize(
+    "freshness,last_run,expected",
+    [
+        # A consumed collector bundle newer than the source timestamp sets the age.
+        (
+            {"source_timestamp": "2026-11-22T00:00:00Z", "cursor": "2026-12-14T00:00:00Z#run-1"},
+            {},
+            ("2026-12-14T00:00:00Z", None, 10 * 86400),
+        ),
+        # A completed run with no rows is not an ingestion of records.
+        (
+            {"source_timestamp": "2026-11-22T00:00:00Z", "last_success_at": "2026-12-23T00:00:00Z"},
+            {"status": "completed", "row_count": 0, "completed_at": "2026-12-23T00:00:00Z"},
+            ("2026-11-22T00:00:00Z", None, 32 * 86400),
+        ),
+        # Future stamps cannot make data look newer than it is.
+        (
+            {"source_timestamp": "2027-01-31T00:00:00Z", "last_success_at": "2026-12-14T00:00:00Z"},
+            {},
+            (None, "2026-12-14T00:00:00Z", 10 * 86400),
+        ),
+    ],
+)
+def test_record_freshness_uses_latest_actual_timestamp(
+    freshness: dict[str, Any], last_run: dict[str, Any], expected: tuple[Any, Any, int]
+) -> None:
+    from services.control_plane.bff.console_gap.datasources import _project_record_freshness
+
+    result = _project_record_freshness({"freshness": freshness, "last_run": last_run}, _AS_OF)
+
+    assert (result["last_record_at"], result["last_ingested_at"], result["age_seconds"]) == expected
+
+
+def test_record_freshness_without_timestamps_is_unchanged() -> None:
+    from services.control_plane.bff.console_gap.datasources import _project_record_freshness
+
+    freshness = {"status": "never_ingested", "age_seconds": None}
+    assert _project_record_freshness({"freshness": freshness}, _AS_OF) == freshness
+
+
+def test_readable_dataset_names_keeps_every_entry() -> None:
+    from services.control_plane.bff.console_gap.datasources import _readable_dataset_names
+
+    assert _readable_dataset_names(["a", {"dataset_id": "b"}, {"name": "C", "id": "c"}, {"kind": "x"}]) == [
+        "a",
+        "b",
+        "C",
+        {"kind": "x"},
+    ]
+    assert _readable_dataset_names(None) == []

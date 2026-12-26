@@ -1,0 +1,253 @@
+{
+  "task_id": "MARKET-KEYED-FLOW-MARGIN-DAY-BUDGET-20261225",
+  "owner": "Antigravity",
+  "reviewer": "Claude",
+  "branch": "task/MARKET-KEYED-FLOW-MARGIN-DAY-BUDGET-20261225",
+  "base_dev_sha": "c1731848bea8e8b0ad6e5abda1e2d7d76c631444",
+  "verified_at_dev_sha": "c1731848bea8e8b0ad6e5abda1e2d7d76c631444",
+  "dev_ff_note": "Merged origin/dev c1731848bea8e8b0ad6e5abda1e2d7d76c631444 (PR #9345 DEV-FIX-21670116E07FCEE6; build-input-inventory.json and DEV-FIX-21670116E07FCEE6/evidence.json only; zero overlap) cleanly as merge commit e83ae5889d701e0296b4a31b03e59a7a0730e791 to satisfy review admission (behind_by=0) and trigger a fresh native Branch CI Gate run with zero dummy code edits.",
+  "ci_red_triage_51913329768": {
+    "run_id": 51913329768,
+    "run_attempt": 1,
+    "head_sha": "6c5235e82a54567c25be34891f4311ab72ca32c0",
+    "total_jobs": 15,
+    "job_conclusions": {
+      "success": 13,
+      "cancelled": 1,
+      "failure": 1
+    },
+    "service_suites_heavy": {
+      "job_id": 160504758681,
+      "name": "Service suites (heavy installs)",
+      "conclusion": "cancelled",
+      "cancellation_source": "The job has exceeded the maximum execution time of 20m0s (job timeout-minutes: 20 in .github/workflows/branch-ci.yml); check-run annotations: 'The job has exceeded the maximum execution time of 20m0s' and 'The operation was canceled.'",
+      "first_unsuccessful_step": "Step 5: Run heavy service tests (parallel per service) (started 2026-12-26T07:34:38Z, completed 2026-12-26T07:48:16Z, conclusion cancelled)",
+      "deidentified_log_summary": "Ubuntu 24.04.5 LTS (ubuntu-24.04, image 20261129.29.1, runner 2.338.2), Cloud Azure, Region westus3. Checkout took 108s and pip install took 267s (~5x slower than baseline). Step 5 emitted '##[error]The operation was canceled.' at 07:48:16.772Z and post-job cleanup ran 'Terminate orphan process: pid (2419) (python3)'. Per-suite logs are redirected to $RUNNER_TEMP/heavy-logs/*.log and printed only after wait, so no suite log flushed prior to the 20m job kill."
+    },
+    "aggregator_job": {
+      "job_id": 160517151483,
+      "name": "Service suites",
+      "conclusion": "failure",
+      "first_unsuccessful_step": "Step 2: Require every leg to succeed",
+      "detail": "leg results: success cancelled success success success success success success (docs_only=false). Failed solely because service-suites-heavy was cancelled; not counted as a separate defect.",
+      "other_13_jobs_passed": true
+    },
+    "duration_comparison_excluding_queue_seconds": [
+      {
+        "label": "candidate_51913329768",
+        "run_id": 51913329768,
+        "job_id": 160504758681,
+        "ref": "PR #9349 (6c5235e82a)",
+        "cloud_region": "Azure westus3",
+        "conclusion": "cancelled",
+        "queue_seconds": 1018,
+        "checkout_seconds": 108,
+        "pip_install_seconds": 267,
+        "step5_seconds": 818,
+        "active_seconds": 1206
+      },
+      {
+        "label": "base_dev_51913070033",
+        "run_id": 51913070033,
+        "job_id": 160512713579,
+        "ref": "dev (0b1e307710)",
+        "cloud_region": "AWS us-east-1",
+        "conclusion": "success",
+        "queue_seconds": 536,
+        "checkout_seconds": 22,
+        "pip_install_seconds": 46,
+        "step5_seconds": 146,
+        "active_seconds": 219
+      },
+      {
+        "label": "current_dev_51916645421",
+        "run_id": 51916645421,
+        "job_id": 160527180186,
+        "ref": "dev (c1731848be)",
+        "cloud_region": "Azure westus",
+        "conclusion": "success",
+        "queue_seconds": 9,
+        "checkout_seconds": 27,
+        "pip_install_seconds": 55,
+        "step5_seconds": 208,
+        "active_seconds": 296
+      },
+      {
+        "label": "baseline_51906898832",
+        "run_id": 51906898832,
+        "job_id": 160493427300,
+        "ref": "dev (bc1c9438f5)",
+        "cloud_region": "Azure eastus",
+        "conclusion": "success",
+        "queue_seconds": 604,
+        "checkout_seconds": 19,
+        "pip_install_seconds": 42,
+        "step5_seconds": 152,
+        "active_seconds": 217
+      },
+      {
+        "label": "baseline_51911571097",
+        "run_id": 51911571097,
+        "job_id": 160500051857,
+        "ref": "PR",
+        "cloud_region": "AWS us-west-2",
+        "conclusion": "success",
+        "queue_seconds": 164,
+        "checkout_seconds": 23,
+        "pip_install_seconds": 48,
+        "step5_seconds": 150,
+        "active_seconds": 226
+      },
+      {
+        "label": "baseline_51911287834",
+        "run_id": 51911287834,
+        "job_id": 160503035196,
+        "ref": "PR",
+        "cloud_region": "AWS us-east-1",
+        "conclusion": "success",
+        "queue_seconds": 1056,
+        "checkout_seconds": 21,
+        "pip_install_seconds": 47,
+        "step5_seconds": 147,
+        "active_seconds": 219
+      },
+      {
+        "label": "baseline_51911959861",
+        "run_id": 51911959861,
+        "job_id": 160518106454,
+        "ref": "PR (attempt 2; job created_at reflects rerun)",
+        "cloud_region": "Azure eastus",
+        "conclusion": "success",
+        "queue_seconds": null,
+        "checkout_seconds": 27,
+        "pip_install_seconds": 54,
+        "step5_seconds": 210,
+        "active_seconds": 295
+      },
+      {
+        "label": "baseline_51909820793",
+        "run_id": 51909820793,
+        "job_id": 160494015412,
+        "ref": "PR #9345",
+        "cloud_region": "Azure eastus2",
+        "conclusion": "success",
+        "queue_seconds": 833,
+        "checkout_seconds": 25,
+        "pip_install_seconds": 62,
+        "step5_seconds": 241,
+        "active_seconds": 331
+      }
+    ],
+    "root_cause_and_scope": "Transient severely degraded Azure westus3 runner (~5x slower checkout and pip install before tests even started) caused service-suites-heavy to hit the 20m0s job timeout during step 5. PR #9349 modifies only services/source_ingestion/tests/test_datasets_keyed_write.py and docs/deployment/evidence/MARKET-KEYED-FLOW-MARGIN-DAY-BUDGET-20261225/evidence.json, which have zero overlap with the 7 suites in service-suites-heavy (training-session, search, incidents, postmortems, control_plane, persona_strategy_discovery, promotion). No dummy or empty code edits were made."
+  },
+  "already_merged_subtasks": [
+    {
+      "task_id": "MARKET-KEYED-FLOW-MARGIN-DAY-BUDGET-20261225-DEV",
+      "pr": 9290,
+      "merge_commit": "9bf297ca7d6d05b243428c08959d0255153b450a",
+      "summary": "Derived 6A limit boundary tests in scripts/test_check_market_data_budget.py and removed unreferenced FULL_MARKET_CHIP_DAILY_MB_BOUND.",
+      "reapplied": false
+    },
+    {
+      "task_id": "MARKET-KEYED-FLOW-MARGIN-DAY-BUDGET-20261225-DEV-2",
+      "pr": 9298,
+      "merge_commit": "fe24252998422a3f645263af9b26f3fa8718f5ff",
+      "summary": "Raised tw_institutional_flow and tw_margin_short_balance day_budget_bytes to 1 * _MB (1,000,000 B); added DailyBudgetError.rejection() and MarketDataStorageManifest.keyed_rejections surfaced in storage_refs.keyed_rejections (preserved across compact_receipt_storage_refs); updated SD section 6A; extended scripts/backfill_keyed_aux_datasets.py for flow/margin from 2026-12-22 onward.",
+      "reapplied": false
+    },
+    {
+      "task_id": "MARKET-KEYED-FLOW-MARGIN-DAY-BUDGET-20261225-DEV-3",
+      "pr": 9319,
+      "merge_commit": "9618cef57a408bb518f7bebb5dd034cf40ccba43",
+      "summary": "Registered both datasets in docs/operations/storage-manifest.json under part-g{generation}.jsonl scoped_budgets and updated growth_per_day.",
+      "reapplied": false
+    },
+    {
+      "task_id": "MARKET-KEYED-FLOW-MARGIN-DAY-BUDGET-20261225-DEV-4",
+      "pr": 9336,
+      "merge_commit": "867b885f964575fce33a3bbcaff2dfbe952a3402",
+      "summary": "Added stored_check (key-by-key, content-hash, per-connector comparison against normalized/ run files) and read-only --verify mode to scripts/backfill_keyed_aux_datasets.py.",
+      "reapplied": false
+    }
+  ],
+  "changes_in_this_pr": [
+    "services/source_ingestion/tests/test_datasets_keyed_write.py: added test_two_batch_tpex_then_twse_merge_and_partial_day_refusal covering the hosted two-batch sequence (TPEx then TWSE merge fitting within day_budget_bytes, and oversized TWSE second batch leaving TPEx partial partition intact while reporting keyed_rejections through manifest, compact_receipt_storage_refs, and LazyStorageRefs).",
+    "docs/deployment/evidence/MARKET-KEYED-FLOW-MARGIN-DAY-BUDGET-20261225/evidence.json: consolidated audit, deterministic verification outputs, and coordinator hosted runbook."
+  ],
+  "audit_summary": {
+    "full_day_budgets": {
+      "tw_institutional_flow": {
+        "day_budget_bytes": 1000000,
+        "estimated_full_day_bytes": 500000,
+        "estimated_multiple": 2.0,
+        "retention_days": 2555,
+        "status": "ESTIMATE pending hosted full TWSE+TPEx measurement"
+      },
+      "tw_margin_short_balance": {
+        "day_budget_bytes": 1000000,
+        "estimated_full_day_bytes": 440000,
+        "estimated_multiple": 2.27,
+        "retention_days": 2555,
+        "status": "ESTIMATE pending hosted full TWSE+TPEx measurement"
+      },
+      "headroom_rule": "Coordinator must confirm day_budget_bytes >= 1.5 * largest measured full TWSE+TPEx day (max projected_bytes <= 666,666 B for a 1,000,000 B budget). If any complete TWSE+TPEx day exceeds 666,666 B, raise day_budget_bytes, SD section 6A, and docs/operations/storage-manifest.json before --apply."
+    },
+    "refusal_readback": "Dual mode: DailyBudgetError.rejection() -> MarketDataStorageManifest.keyed_rejections -> storage_refs.keyed_rejections in ingest result, SourceHealth.metadata.storage_refs, and compacted IngestReceipt.storage_refs (LazyStorageRefs) with fields {dataset, partition, bytes, day_budget_bytes}. keyed_only mode: raises DailyBudgetError naming the same four values. No new endpoint or writer. Now also verified by test_two_batch_tpex_then_twse_merge_and_partial_day_refusal for the partial-day merge refusal sequence.",
+    "backfill_dry_run_default": "scripts/backfill_keyed_aux_datasets.py --datasets tw_institutional_flow tw_margin_short_balance [--since 2026-12-22] defaults to dry-run and writes nothing, reporting per-date rows_by_connector, normalized_rows, projected_bytes vs day_budget_bytes, and over_budget. --apply writes solely through KeyedDatasetStore.",
+    "conflicting_duplicate_keys": "Reports disagreement_dates, disagreement_keys_count, disagreements[] (key, distinct_versions, fields_differing, sample_files), and dates[].stored_check.conflicting_keys.",
+    "design_and_storage_manifest": "SD_MARKET_DATA_ONE_WRITE_PER_DAY_2026-11-16.md section 6A and docs/operations/storage-manifest.json (scoped_budgets under part-g{generation}.jsonl) state cadence, count, size (ESTIMATE), growth_per_day, cap, cleanup, readers, and bound_proof. Note: docker-compose.yml sets SOURCE_INGEST_RETENTION_SWEEP_MODE=dry_run, so the 1.75 GB/dataset retention total holds only in delete mode. No additional manifest sync is required unless hosted measurement changes the budget or size entries.",
+    "per_date_verification": "Read-only --verify checks stored keyed partitions against normalized/ run files by formal key and content_hash, per connector (expected/stored/missing/mismatched/extra), flagging rows_without_key, corrupt/unreadable parts, digest/key_version mismatches, and empty dates. Note: completeness is relative to normalized/; a source absent from normalized/ must be checked via by_connector."
+  },
+  "coordinator_hosted_runbook": {
+    "hosted_writes_by_owner": false,
+    "owner_note": "No hosted access or writes performed by owner.",
+    "step_1_readonly_dry_run_and_measurement_command": "python3 scripts/backfill_keyed_aux_datasets.py /data/source-ingest/market_data_store --datasets tw_institutional_flow tw_margin_short_balance --since 2026-12-22",
+    "step_1_notes": "Read-only, writes nothing. dates[].projected_bytes is the exact gzip size KeyedDatasetStore would publish. Verify every complete TWSE+TPEx trading day from 2026-12-22 onward has projected_bytes <= 666,666 (1,000,000 >= 1.5 * max(projected_bytes)), over_budget_partitions_count == 0, and both TWSE and TPEx connectors present in rows_by_connector.",
+    "step_2_operator_approved_apply_command": "python3 scripts/backfill_keyed_aux_datasets.py /data/source-ingest/market_data_store --datasets tw_institutional_flow tw_margin_short_balance --since 2026-12-22 --apply",
+    "step_2_notes": "Coordinator-only, ONLY after deployment of #9298, #9319, #9336, and this PR, Step 1 >= 1.5x measurement confirmation, and explicit operator approval.",
+    "step_3_readonly_verify_command": "python3 scripts/backfill_keyed_aux_datasets.py /data/source-ingest/market_data_store --datasets tw_institutional_flow tw_margin_short_balance --since 2026-12-22 --verify",
+    "step_3_notes": "Read-only, writes nothing. Exits 0 iff every date >= 2026-12-22 of both datasets has stored_check.complete == true.",
+    "required_coordinator_evidence": [
+      "Deployed commit SHA / container identity serving #9298, #9319, #9336, and this PR",
+      "Full Step 1 dry-run JSON report proving max_measured_full_day_bytes (complete TWSE+TPEx days), day_budget_bytes / max_measured_full_day_bytes >= 1.5, over_budget_partitions == [], and disagreements review",
+      "Operator approval reference authorizing Step 2 --apply",
+      "Full Step 2 --apply JSON report showing verification_failures == [] and over_budget_partitions == []",
+      "Step 3 --verify exit code 0 and full JSON report showing stored_complete == true for both datasets, and for every date >= 2026-12-22: stored_check.complete == true, missing_keys == 0, mismatched_keys == 0, rows_without_key == 0, and by_connector showing expected == stored with BOTH TWSE and TPEx connectors present on each complete trading day (remembering --verify compares against normalized/ and cannot detect a source absent from normalized/)"
+    ]
+  },
+  "verification": [
+    {
+      "batch": "Batch A (4 pytest suites, including test_two_batch_tpex_then_twse_merge_and_partial_day_refusal)",
+      "command": ".venv-pantheon/bin/python3 -m pytest -q scripts/test_backfill_keyed_aux_datasets.py services/source_ingestion/tests/test_daily_bars_store.py services/source_ingestion/tests/test_datasets_keyed_write.py services/source_ingestion/tests/test_market_data_storage.py",
+      "exit_code": 0,
+      "result": "170 passed, 1 warning in 193.48s (0:03:13)"
+    },
+    {
+      "batch": "Batch B (market data budget test suite)",
+      "command": ".venv-pantheon/bin/python3 -m pytest -q scripts/test_check_market_data_budget.py",
+      "exit_code": 0,
+      "result": "22 passed, 6 subtests passed in 144.39s (0:02:24)"
+    },
+    {
+      "batch": "Batch C (budget check script, storage manifest check script, scoped_budgets bound_proof check)",
+      "command": ".venv-pantheon/bin/python3 scripts/check_market_data_budget.py --output \"$TMPDIR/budget_report.json\" && .venv-pantheon/bin/python3 scripts/check_storage_manifest.py && <scoped_budgets bound_proof assertion using b.get('name','')>",
+      "exit_code": 0,
+      "result": "check_market_data_budget.py: ok=true, passed=35, waived=8, failed=0, measured=3, elapsed_seconds=142.6 (diagnostic elapsed_seconds 142.603 > 120s non-blocking alarm while 3 CPU-bound suites ran concurrently); tw_institutional_flow day_bytes=114184.0 <= 1000000.0, tw_margin_short_balance day_bytes=37480.0 <= 1000000.0 (both declared_budget_bytes=1000000.0); check_storage_manifest.py: passed=true, entries=406, waivers=4, failures=[]; SCOPED_BOUND_PROOF_OK ['keyed/tw_institutional_flow partitions (official TWSE + TPEx daily rows)', 'keyed/tw_margin_short_balance partitions (official TWSE + TPEx daily rows)']"
+    },
+    {
+      "batch": "Batch D (focused read-only dry-run and key-by-key --verify tests)",
+      "command": ".venv-pantheon/bin/python3 -m pytest -v scripts/test_backfill_keyed_aux_datasets.py -k \"verify or dry_run\"",
+      "exit_code": 0,
+      "result": "19 passed, 4 deselected in 4.03s (covers test_dry_run_counts_match_normalized_and_writes_nothing and all --verify completeness/mismatch/unreadable/read-only tests)"
+    }
+  ],
+  "acceptance_status": {
+    "1_day_budget_1_5x_and_docs_manifest": "local_verified_estimate_only; hosted full TWSE+TPEx measurement pending coordinator Step 1",
+    "2_refusal_visible_in_readback_no_new_endpoint_or_writer": "local_verified",
+    "3_backfill_tool_dry_run_default_apply_via_store": "local_verified",
+    "4_tests_full_day_refusal_dry_run": "local_verified",
+    "5_hosted_backfill_and_per_date_readback": "pending_coordinator_hosted_after_deploy_and_operator_approval",
+    "6_independent_review_required_ci_no_owner_hosted_writes": "pending_review_and_ci; no hosted writes by owner"
+  },
+  "manifest_sync_required": false
+}
