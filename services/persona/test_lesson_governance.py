@@ -9,6 +9,7 @@ import pytest
 from services.memory.persona_memory_store import PersonaMemoryStore
 from services.persona.lesson_governance import (
     LessonGovernanceService,
+    RiskReviewStore,
     TradeLessonCandidateError,
     TradeLessonCandidateStore,
     is_paper_only_eligible,
@@ -29,8 +30,14 @@ def candidate_store(tmp_json_path: Path) -> TradeLessonCandidateStore:
 
 
 @pytest.fixture
-def governance_service(candidate_store: TradeLessonCandidateStore) -> LessonGovernanceService:
-    return LessonGovernanceService(store=candidate_store)
+def governance_service(candidate_store: TradeLessonCandidateStore, tmp_path: Path) -> LessonGovernanceService:
+    return LessonGovernanceService(candidate_store, RiskReviewStore(tmp_path / "reviews.json"))
+
+
+def record_approval(service, candidate):
+    return service.risk_reviews.record(
+        review_id=str(uuid.uuid4()), candidate=candidate, reviewer_persona_id="risk-reviewer", verdict="approve",
+    )["review_id"]
 
 
 @pytest.fixture
@@ -254,12 +261,12 @@ def test_successful_endorse_and_merge(
     memory_store: PersonaMemoryStore,
 ) -> None:
     episodes = [
-        {"trade_episode_id": "ep1", "persona_id": "persona-macro", "regime": "bull_market"},
-        {"trade_episode_id": "ep2", "persona_id": "persona-macro", "regime": "bear_market"},
-        {"trade_episode_id": "ep3", "persona_id": "persona-macro", "regime": "bull_market"},
+        {"trade_episode_id": "ep1", "persona_id": "persona-macro", "tenant_id": "alpha", "regime": "bull_market"},
+        {"trade_episode_id": "ep2", "persona_id": "persona-macro", "tenant_id": "alpha", "regime": "bear_market"},
+        {"trade_episode_id": "ep3", "persona_id": "persona-macro", "tenant_id": "alpha", "regime": "bull_market"},
     ]
     candidate = make_valid_candidate({
-        "scope": "strategy",
+        "scope": "strategy", "tenant_id": "alpha",
         "trade_episode_ids": ["ep1", "ep2", "ep3"],
     })
     governance_service.store.create(candidate)
@@ -270,13 +277,13 @@ def test_successful_endorse_and_merge(
         action="endorse",
         operator_id="op-alice",
         reason="Passes all criteria",
-        audit_receipt_id=str(uuid.uuid4()),
+        audit_receipt_id=record_approval(governance_service, candidate),
         episodes=episodes,
     )
     assert endorsed["review_state"] == "endorsed"
 
     # Merge to memory store
-    merged = governance_service.merge_to_memory(candidate["lesson_candidate_id"], memory_store)
+    merged = governance_service.merge_to_memory(candidate["lesson_candidate_id"], memory_store, episodes=episodes)
     assert merged["review_state"] == "merged"
 
     # Verify memory entry exists
@@ -292,16 +299,18 @@ def test_successful_endorse_and_merge(
 def test_merge_retry_refuses_an_existing_entry_with_different_content(
     governance_service: LessonGovernanceService, memory_store: PersonaMemoryStore
 ) -> None:
-    candidate = make_valid_candidate({"scope": "execution"})
+    candidate = make_valid_candidate({"scope": "execution", "tenant_id": "alpha"})
     cid = candidate["lesson_candidate_id"]
+    episodes = [{"trade_episode_id": candidate["trade_episode_ids"][0], "tenant_id": "alpha",
+                 "persona_id": candidate["persona_id"]}]
     governance_service.store.create(candidate)
-    governance_service.decide(cid, action="endorse", operator_id="op", reason="ok", audit_receipt_id=str(uuid.uuid4()),
-                              governance_approval=make_valid_governance_approval(candidate))
-    governance_service.merge_to_memory(cid, memory_store)
+    governance_service.decide(cid, action="endorse", operator_id="op", reason="ok",
+                              audit_receipt_id=record_approval(governance_service, candidate))
+    governance_service.merge_to_memory(cid, memory_store, episodes=episodes)
     stored = governance_service.store.get(cid)
     governance_service.store.update({**stored, "review_state": "endorsed", "proposed_change": "something else"})
     with pytest.raises(TradeLessonCandidateError, match="different content"):
-        governance_service.merge_to_memory(cid, memory_store)
+        governance_service.merge_to_memory(cid, memory_store, episodes=episodes)
     assert governance_service.store.get(cid)["review_state"] == "endorsed"
 
 

@@ -222,14 +222,15 @@ def test_api_decide_and_merge_success(client: TestClient) -> None:
         "scope": "strategy",
         "trade_episode_ids": ["ep1", "ep2", "ep3"],
     })
-    _journal_for(payload)
+    JOURNAL.update({e["trade_episode_id"]: e for e in episodes})
     client.post("/api/memory/trade-lessons", json=payload)
 
+    review = _record_review(client, payload["lesson_candidate_id"], tenant="tenant-alpha", secret=JWT_SECRET)
     decide_payload = {
         "action": "endorse",
         "operator_id": "op-alice",
         "reason": "Approved",
-        "audit_receipt_id": str(uuid.uuid4()),
+        "audit_receipt_id": review["review_id"],
         "episodes": episodes,
         "actor_roles": ["operator"],
     }
@@ -1279,6 +1280,7 @@ def test_api_merge_revalidate_receipt_sensitive(client: TestClient, monkeypatch)
         assert resp.json()["detail"]["error"] == expected_err
 
     # Case C: At merge, mock decision matches approved -> 200
+    _record_review(client, payload["lesson_candidate_id"], tenant="tenant-alpha", secret=JWT_SECRET)
     monkeypatch.setattr(main, "_fetch_governance_approval", lambda d_id: mock_approved_decision)
     resp = client.post(
         f"/api/memory/trade-lessons/{payload['lesson_candidate_id']}/merge",
@@ -2004,7 +2006,7 @@ def rows(client, tmp_path, monkeypatch):
             record = make_governance_decision(decision_id, candidate, over)
             governance.store.put(ApprovalDecision.from_dict({"created_at": record["decided_at"], **record}))
 
-        def endorse(row=_ROWS[0], **over):
+        def endorse(row=_ROWS[0], *, reviewed=True, **over):
             cid, persona, scope, expiry = row
             candidate = make_valid_candidate_payload({
                 "lesson_candidate_id": cid, "persona_id": persona, "tenant_id": _ROW_TENANT, "scope": scope,
@@ -2020,6 +2022,8 @@ def rows(client, tmp_path, monkeypatch):
                 "action": "endorse", "operator_id": "op-alice", "reason": "reviewed",
                 "approval_decision_id": approval_id})
             assert response.status_code == 200 and response.json()["review_state"] == "endorsed", response.text
+            if reviewed:
+                _record_review(client, cid, tenant=_ROW_TENANT, secret=JWT_SECRET)
             return candidate
 
         def govern(persona=_ROW_PERSONA_A):
@@ -2151,15 +2155,14 @@ def test_cycle_identity_reads_approvals_only_with_the_read_role_and_cannot_decid
 
 
 @pytest.mark.parametrize("scenario", ["journal_down", "no_review", "valid"])
-def test_four_existing_human_endorsements(rows, client, monkeypatch, scenario):
+def test_four_existing_human_endorsements(rows, monkeypatch, scenario):
     """Synthetic rows only. No new decisions or risk turns during either cycle."""
     originals = {}
     for index in range(4):
         cid = f"fixture-lesson-{index}"
-        rows.endorse((cid, "fixture-trader", "legacy paper observation", "2099-01-01T00:00:00Z"))
+        rows.endorse((cid, "fixture-trader", "legacy paper observation", "2099-01-01T00:00:00Z"),
+                     reviewed=scenario == "valid")
         originals[cid] = main._candidate_store().get(cid)
-        if scenario == "valid":
-            _record_review(client, cid, tenant=_ROW_TENANT, secret=JWT_SECRET)
 
     if scenario == "journal_down":
         def down(*_args):

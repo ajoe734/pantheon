@@ -212,11 +212,12 @@ def test_summary_makes_blocked_steps_visible():
 
 
 def _endorsed(n=1, **over):
-    return candidate(n, review_state="endorsed", scope="Runtime reconciliation", **over)
+    return candidate(n, review_state="endorsed", scope="Runtime reconciliation", reflection_version="v1",
+                     receipt={"action": "endorse", "audit_receipt_id": "decision-1"}, **over)
 
 
 def test_endorsed_paper_lesson_is_merged_by_the_owner_route_with_a_read_only_approval_role():
-    memory, turn = Memory([_endorsed()], endorse=(200, {"review_state": "merged"})), risk()
+    memory, turn = Memory([_endorsed()], endorse=(200, {**_endorsed(), "review_state": "merged"})), risk()
     governance = cycle(memory, turn).govern(PERSONA)
     assert governance["results"] == [{"lesson_candidate_id": "lc-1", "step": "merge", "status": "merged"}]
     (_method, path, headers, body), = [c for c in memory.calls if c[0] == "POST"]
@@ -360,3 +361,13 @@ def test_hosted_15_candidate_snapshot_separates_11_expired_from_4_live_human_wai
     assert waiting["human_endorsement_required_count"] == 4
     assert set(waiting["human_endorsement_candidate_ids"]) == live_ids
     assert expired_ids.isdisjoint(waiting["human_endorsement_candidate_ids"])
+
+@pytest.mark.parametrize("field", ["lesson_candidate_id", "tenant_id", "persona_id", "reflection_version",
+                                   "receipt", "target_env"])
+def test_merge_response_must_identify_the_original_endorsement(field):
+    response = {**_endorsed(), "review_state": "merged", field: "other"}
+    memory, turn = Memory([_endorsed()], endorse=(200, response)), risk()
+    result, = cycle(memory, turn).govern(PERSONA)["results"]
+    assert result["status"] == "merge_waiting"
+    assert result["reason"] == "merge_response_mismatch:" + field
+    assert not turn.asked
