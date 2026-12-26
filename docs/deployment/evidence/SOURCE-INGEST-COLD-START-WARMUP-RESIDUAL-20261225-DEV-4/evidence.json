@@ -59,6 +59,18 @@
     ],
     "not_passing_note": "Both exceed a 120 s timeout on this host, on this branch and on unchanged origin/dev alike."
   },
+  "resync_verification": {
+    "head": "f541b588ac (031e43ea23 merged with origin/dev 451c04c0bd; no change to this task's production or test files)",
+    "environment": "shared development host, throwaway local PostgreSQL 16 container. The measurements below were not re-run.",
+    "results": [
+      "two holiday-date tests fixed by #9333: 2 passed",
+      "cold_start_warmup_scaling, cold_start_construction_stages, source_registry_read_cost: 91 passed, 1 skipped",
+      "cold_start_stage_bounds, ready_covers_snapshot_lookup and snapshot test files except lock_free, -n 6 with a 200 s per-test timeout: only three snapshot_current_record_store tests did not pass (timeouts)",
+      "those three run alone with a 450 s timeout: 3 passed",
+      "snapshot_read_lock_free without the two 300 MB tests in not_passing (deselected, not run): 7 passed",
+      "compose contract step of Smoke acceptance: 34 passed"
+    ]
+  },
   "measurement": {
     "before": "origin/dev 14e672cba6 runtime with this branch's measurement file", "after": "this branch",
     "warm_instrument_authority_before": [
