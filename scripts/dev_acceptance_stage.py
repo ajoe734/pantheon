@@ -31,10 +31,12 @@ import shlex
 import signal
 import subprocess
 import sys
+import tempfile
 import time
 import urllib.error
 import urllib.parse
 import urllib.request
+from contextlib import ExitStack
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -702,6 +704,16 @@ def _reason_codes(probe_id, output):
     return codes
 
 
+def _local_owner_recount(identity, env):
+    """Keep the standalone, single-origin loopback replay path separate from hosted dev."""
+    base = identity["bff_url"].rstrip("/")
+    if (env.get("GITHUB_ACTIONS") or not re.fullmatch(r"https?://127\.0\.0\.1(:[0-9]{1,5})?", base)
+            or identity["fe_url"].rstrip("/") != base or env.get(OWNER_READ_URL)):
+        return False
+    return all(not env.get(key) or env[key] == base or env[key].startswith(base + "/")
+               for key in OWNER_ORIGINS)
+
+
 def _owner_config_error(env):
     """The dev workflow grants each bearer to just one Compose origin, never to a runner URL."""
     secrets = {env.get("ACCEPTANCE_VIEWER_CLIENT_SECRET", "").strip()}
@@ -735,8 +747,11 @@ def _run_owner_recount(inputs, export, env, identity, transport):
             report = json.loads(output)
             items = report["items"]
             if (report["schema"] == "pantheon.evolution-research-owner-readback.v1"
+                    and set(report) <= {"schema", "items", "needs", "requests"}
                     and set(items) == {"AC1", "AC2", "AC3", "AC4", "AC6"}
-                    and all(item["status"] in ("passed", "failed", "missing") for item in items.values())
+                    and all(item["status"] in ("passed", "failed", "missing")
+                            and set(item) <= {"status", "needs", "counts", "diffs", "codes"}
+                            for item in items.values())
                     and (code == 0) == all(item["status"] == "passed" for item in items.values())):
                 return code, output, ""
     except Exception:
@@ -880,13 +895,20 @@ def run_stage(*, probes: list[dict], identity: dict, base_env: dict, state_revis
         else:
             inputs, reason = _state_inputs(probe, base_env, identity, state_revision)
             export = None
-        if prepare and not reason:
+        if prepare and not reason and not _local_owner_recount(identity, base_env):
             code, output, reason = _run_owner_recount(inputs, export, base_env, identity, container_transport)
         else:
             if probe.get("isolated_python") or inputs or prepare:
                 # Ignore PYTHONPATH and site (including editable installs of a different checkout).
                 argv = [sys.executable, "-I", "-S", "-B", *argv]
-            code, output = runner(argv, {**probe_env, **inputs}, DEFAULT_TIMEOUT)
+            with ExitStack() as files:
+                if export:
+                    file = files.enter_context(tempfile.NamedTemporaryFile(
+                        mode="w", encoding="utf-8", prefix="owner-", suffix=".json", dir=base_env.get("RUNNER_TEMP")))
+                    file.write(export)
+                    file.flush()
+                    inputs["RESEARCH_ALPHA_OWNER_EXPORT"] = file.name
+                code, output = runner(argv, {**probe_env, **inputs}, DEFAULT_TIMEOUT)
         status = "passed" if code == 0 else "skipped" if code == SKIP_EXIT else "failed"
         if prepare and reason:
             # Preserve the probe's exit code and per-item diagnostics, but a
@@ -1418,7 +1440,10 @@ def run_state(*, state_probes: list[dict], fe_url: str, bff_url: str, base_env: 
         inputs, reason = _state_inputs(probe, owner_env, identity, revision, prepare=True)
         # Pinning and earlier probes can take minutes. Verify before the read
         # and again after login/SSH, before releasing anything to the probe.
-        reason = reason or owner_pair_error() or _owner_config_error(owner_env)
+        local = _local_owner_recount(identity, owner_env)
+        reason = reason or owner_pair_error()
+        if not reason and not local:
+            reason = _owner_config_error(owner_env)
         if reason:
             return {}, None, reason
         export, reason = _research_export(owner_env, identity, container_transport)
@@ -1426,6 +1451,10 @@ def run_state(*, state_probes: list[dict], fe_url: str, bff_url: str, base_env: 
             pair_error = owner_pair_error()
             if pair_error:
                 return {}, None, pair_error
+        if local:
+            if not reason and not {"EVOLUTION_RECOUNT_OWNER_URL", "EVOLUTION_RECOUNT_POSTMORTEMS_URL"} <= inputs.keys():
+                reason = "owner_url_missing"
+            return inputs, export, reason
         return ({}, None, reason) if reason else (inputs, export, "")
 
     results = run_stage(probes=state_probes, identity=identity, base_env=base_env,
