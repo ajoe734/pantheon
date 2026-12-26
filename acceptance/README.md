@@ -164,7 +164,9 @@ rm -r "$WORK"
   permission, the affected original stays missing. Do not create or widen an identity, edit a saved file, or call
   evaluate to fill a gap.
 - Only checker exit 0 passes. Release identity and Governance approval are verified separately by the original task.
-- `model_history` in the summary gives each stored model's validation status, reason code and history depth. A model
+- `model_history` in the summary gives each stored model's validation status, reason code and history depth in market
+  sessions (`gates.history.value`, or `sessions` * `protocol.cadence_sessions` when no gate ran). Reasons are limited
+  to the shapes `validation.py` writes; exception text after a prefix is dropped and anything else is null. A model
   refused before registration leaves no entry there; its reason has to come from the fit run's own record.
 
 ## persona-pool-member-rules probe (`acceptance/probes/persona-pool-member-rules`)

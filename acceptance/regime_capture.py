@@ -167,6 +167,33 @@ def code_or_none(value):
     return value if isinstance(value, str) and re.fullmatch("[a-z0-9_]{1,64}", value) else None
 
 
+def reason_code(value):
+    """The reason shapes of services/research/regime/validation.py; exception text is cut to its prefix."""
+    if not isinstance(value, str):
+        return None
+    if value == "validation_passed":
+        return value
+    gate = "(?:history|refits|switches_per_year|expected_duration_sessions|label_stability)"
+    if re.fullmatch(f"gates_failed:{gate}(?:,{gate})*", value):
+        return value
+    short = re.match("history_short:[0-9]{1,9}<[0-9]{1,9}", value)
+    if short:
+        rest = value[short.end():]
+        if not rest:
+            return value
+        return short.group() + ";final_fit_failed" if rest.startswith(";final_fit_failed:") else None
+    prefix, separator, _ = value.partition(":")
+    known = ("axis_unavailable", "fit_failed", "cadence_invalid", "final_fit_failed")
+    return prefix if separator and prefix in known else None
+
+
+def whole(value):
+    """A positive whole number as int (the research report writes some as floats), else None."""
+    if type(value) is float and value.is_integer():
+        value = int(value)
+    return value if type(value) is int and value > 0 else None
+
+
 def validation_summary(entry):
     """Measured history depth and the validation outcome one stored entry records; None where it has none."""
     summary = entry.get("evaluation_summary")
@@ -175,10 +202,15 @@ def validation_summary(entry):
     gates = report.get("gates")
     history = gates.get("history") if isinstance(gates, dict) else None
     depth = history.get("value") if isinstance(history, dict) else None
+    if depth is None:  # too little history runs no gates; the report still counts its frame rows
+        protocol = report.get("protocol")
+        rows = whole(report.get("sessions"))
+        cadence = whole(protocol.get("cadence_sessions")) if isinstance(protocol, dict) else None
+        depth = rows * cadence if rows and cadence else None
     return {"artifact_state": code_or_none(entry.get("artifact_state")),
             "validation_status": code_or_none(report.get("status")),
-            "reason": code_or_none(report.get("reason")),
-            "history_sessions": depth if type(depth) is int else None}
+            "reason": reason_code(report.get("reason")),
+            "history_sessions": whole(depth)}
 
 
 def model_status(registry, tenant):

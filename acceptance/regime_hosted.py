@@ -103,7 +103,7 @@ def finite(value):
 
 
 def validation(entry, meta):
-    summary = entry["evaluation_summary"]
+    summary = entry.get("evaluation_summary")
     need(isinstance(summary, dict) and isinstance(summary.get("validation"), dict), "validation_report_missing")
     report = summary["validation"]
     need(summary["model_version"] == meta["model_version"]
@@ -142,7 +142,8 @@ def validation(entry, meta):
 def check_approval(entry, tenant):
     """The decision Registry stored with the entry, judged as of the moment it approved."""
     decision_id, approver, evidence = (entry.get(k) for k in ("approval_decision_id", "approver", "approval_evidence"))
-    need(text(decision_id) and text(approver) and isinstance(evidence, dict), "paper_approval_missing")
+    need(text(decision_id) and text(approver) and isinstance(evidence, dict)
+         and entry.get("approved_at") is not None, "paper_approval_missing")
     approved_at = timestamp(entry["approved_at"])
     try:
         ApprovalEvidence.model_validate(evidence).require_valid(now=approved_at, expected={

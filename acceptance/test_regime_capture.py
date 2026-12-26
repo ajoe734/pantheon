@@ -436,6 +436,84 @@ def test_refused_history_is_recorded_without_free_text(world, tmp_path):
     assert "family-a" not in json.dumps(result)
 
 
+def stored_validation(report):
+    entry = {"artifact_state": "candidate", "evaluation_summary": {"validation": report}}
+    return tool.validation_summary(entry)
+
+
+@pytest.mark.parametrize("horizon", ["short", "medium"])
+@pytest.mark.parametrize("status,reason,config", [
+    ("validated", "validation_passed", {"max_switches_per_year": 20.0}),
+    ("insufficient_history", "history_short:{n}<{need}", {"min_training_years": 30.0}),
+    ("failed", "gates_failed:switches_per_year", {"max_switches_per_year": 0.1}),
+])
+def test_real_research_payload_is_summarised(horizon, status, reason, config):
+    """fit_and_validate and prepare_regime_model_payload as they are; skipped without training libraries."""
+    pytest.importorskip("statsmodels")
+    pytest.importorskip("ruptures")
+    from services.research.regime import features as F, registration as R, validation as V
+    from services.research.tests.test_regime_research_route import DECISION_TIME, small_config, synthetic_observations
+
+    config = small_config(**config)
+    observations, _, _ = synthetic_observations(1600, seed=5)
+    inputs = F.build_volatility_inputs(observations, decision_time=DECISION_TIME, horizon=horizon, config=config)
+    model, report = V.fit_and_validate(inputs, config)
+    payload = R.prepare_regime_model_payload(model, report, input_refs=inputs.input_refs, config=config)["payload"]
+    entry = json.loads(json.dumps(payload))
+    stored = entry["evaluation_summary"]["validation"]
+    rows, cadence = stored["sessions"], stored["protocol"]["cadence_sessions"]
+    assert cadence == {"short": 1, "medium": 5}[horizon]
+    if status == "insufficient_history":
+        assert stored["gates"] == {}
+        reason = reason.format(n=rows, need=stored["protocol"]["min_training_rows"] + stored["protocol"]["refit_rows"])
+    else:
+        assert type(stored["gates"]["history"]["value"]) is float
+    summary = tool.validation_summary(entry)
+    assert summary == {"artifact_state": "draft", "validation_status": status, "reason": reason,
+                       "history_sessions": rows * cadence}
+    assert type(summary["history_sessions"]) is int
+    assert "models.validation_report_missing" not in tool.model_gaps([entry])
+
+
+@pytest.mark.parametrize("value,expected", [
+    (3640.0, 3640), (3640, 3640), (3640.5, None), (True, None), (float("nan"), None), (float("inf"), None),
+    (0, None), (-5.0, None), ("3640", None),
+])
+def test_history_depth_is_a_whole_finite_number_and_never_replaced(value, expected):
+    """A value that is present is judged as it is; report rows do not stand in for a bad one."""
+    report = {"gates": {"history": {"value": value}}, "sessions": 799, "protocol": {"cadence_sessions": 5}}
+    assert stored_validation(report)["history_sessions"] == expected
+
+
+@pytest.mark.parametrize("sessions,cadence,expected", [
+    (799, 1, 799), (727, 5, 3635), (799.0, 1.0, 799), (0, 1, None), (799, 0, None), (True, 1, None),
+    (799, True, None), (7.5, 1, None), (799, None, None), (None, 1, None), (float("inf"), 1, None),
+])
+def test_history_depth_from_report_rows_without_a_history_gate(sessions, cadence, expected):
+    report = {"gates": {}, "sessions": sessions, "protocol": {"cadence_sessions": cadence}}
+    assert stored_validation(report)["history_sessions"] == expected
+
+
+@pytest.mark.parametrize("reason,kept", [
+    ("validation_passed", "validation_passed"),
+    ("history_short:799<2572", "history_short:799<2572"),
+    ("gates_failed:history,refits", "gates_failed:history,refits"),
+    ("gates_failed:switches_per_year,expected_duration_sessions,label_stability",
+     "gates_failed:switches_per_year,expected_duration_sessions,label_stability"),
+    ("axis_unavailable:secret detail", "axis_unavailable"),
+    ("fit_failed:secret detail\nsecond line", "fit_failed"),
+    ("cadence_invalid:secret detail", "cadence_invalid"),
+    ("final_fit_failed:secret detail", "final_fit_failed"),
+    ("history_short:799<2572;final_fit_failed:secret detail", "history_short:799<2572;final_fit_failed"),
+    ("history_short:secret", None), ("history_short:799<2572 secret", None),
+    ("history_short:799<2572;secret", None), ("gates_failed:secret", None),
+    ("gates_failed:history,secret", None), ("gates_failed:", None), ("secret_detail", None),
+    ("Some free text about family-a", None), ("other_error:secret", None), (None, None), (7, None),
+])
+def test_only_structured_reason_codes_are_copied(reason, kept):
+    assert stored_validation({"reason": reason})["reason"] == kept
+
+
 def test_unreadable_model_status_is_not_called_unapproved(world, tmp_path):
     report = world.run(tmp_path / "out", registry=None)
     assert "models.no_approved_model" not in report["missing"] and report["model_history"] == {}

@@ -290,6 +290,15 @@ def test_accepts_the_entry_research_registers_once_registry_approves_it():
     assert probe.check_models([entry], TENANT, "2035-01-02") == {("volatility", "medium"): entry}
 
 
+@pytest.mark.parametrize("field,reason", [
+    ("evaluation_summary", "models.validation_report_missing"),
+    ("approved_at", "models.paper_approval_missing"),
+])
+def test_absent_model_evidence_is_named(tmp_path, capture, field, reason):
+    del capture["models"][0][field]
+    assert check(tmp_path, capture)["reasons"] == [reason]
+
+
 def test_expiry_is_judged_at_approval_time_not_capture_time(tmp_path, capture):
     capture["models"][0]["approval_evidence"]["expires_at"] = "2026-12-01T10:00:01Z"  # long past today
     assert check(tmp_path, capture)["exit_code"] == 0
