@@ -1,0 +1,182 @@
+{
+  "task": "REGIME-ENGINE-HOSTED-ACCEPTANCE-20261115-DEV-6",
+  "original_task": "REGIME-ENGINE-HOSTED-ACCEPTANCE-20261115",
+  "owner": "Claude2",
+  "reviewer": "Antigravity2",
+  "base_commit": "e41ea7f16b3b0f4a6b7e5102e52db25e99b58e74",
+  "scope": "One read-only workflow dispatch and collection of its artifact. No workflow, variable, secret, identity or host change; no manual host call; original task and its candidate untouched.",
+  "preflight": {
+    "checked_at": "2026-12-25T15:34:47Z",
+    "non_completed_runs_in_latest_100": {
+      "persona-day-acceptance.yml": 0,
+      "nonprod-deploy.yml": 0
+    },
+    "excluded_stale_run": {
+      "run_id": 29469158508,
+      "workflow": "Pantheon Nonprod Deploy",
+      "status": "queued",
+      "created_at": "2026-07-16T03:31:02Z",
+      "head_branch": "task/EVOCHAIN-011",
+      "jobs": 0,
+      "why": "Seen in the repository-wide queued listing. It has no jobs and dates from July, so it was treated as a stale record and not waited for. Reviewer may judge this."
+    }
+  },
+  "dispatch": {
+    "command": "gh workflow run persona-day-acceptance.yml --ref dev",
+    "times": 1,
+    "accepted": true
+  },
+  "run": {
+    "run_id": 51807962648,
+    "run_attempt": 1,
+    "url": "https://github.com/ajoe734/pantheon/actions/runs/51807962648",
+    "event": "workflow_dispatch",
+    "head_sha": "e41ea7f16b3b0f4a6b7e5102e52db25e99b58e74",
+    "job_id": 160166098028,
+    "created_at": "2026-12-25T15:34:49Z",
+    "job_started_at": "2026-12-25T15:52:20Z",
+    "job_completed_at": "2026-12-25T15:53:23Z",
+    "conclusion": "failure"
+  },
+  "artifact": {
+    "name": "persona-day-acceptance",
+    "artifact_id": 17857769657,
+    "expires_at": "2027-01-24T15:53:21Z",
+    "zip_sha256": "bd2c400b7ebed0620e3eda724e225725b7e4f4d25620445dac0b13a89a11332c",
+    "files_sha256": {
+      "persona-day.json": "72281db920bd082ca7a4fe8fc89d838b9eb4d41a668d7171398da2f8b8101f5e",
+      "pool-risk-snapshot-day.json": "4db6fc56b1214074ec9fb5efb2186e82443eb15b18894c5f9bbf75d9eb1fcb79",
+      "regime-capture.json": "81d1696a46446671774c3264060e537ba4bb2439a6ca23c2b22bd6e261de46ba"
+    }
+  },
+  "service_version": {
+    "value": "unknown",
+    "reason": "None of the three artifact files carries a served release identity and no host was called manually. head_sha is the workflow checkout, not the served version.",
+    "deploy_history_context_only": [
+      {
+        "run_id": 51768161378,
+        "conclusion": "success",
+        "release": "0933f8b00e2c83678a467bf6c3373f4a747ea3f4 + 3e7414bb17f9a2b9e73f36608f05a1b725420c99",
+        "created_at": "2026-12-25T10:09:26Z"
+      },
+      {
+        "run_id": 51788700436,
+        "conclusion": "failure",
+        "release": "5b480b47f671e5564801f9a756b6766972884f7a + 6310d7f9a8ca30a764ffc36efdcbef0fa8697c0c",
+        "created_at": "2026-12-25T12:58:24Z"
+      }
+    ]
+  },
+  "regime_capture": {
+    "report": "regime-capture-v1",
+    "tenant": "tenant-dev",
+    "session": "2026-12-25",
+    "complete": false,
+    "counts": {
+      "eligible_personas": 3
+    },
+    "files": {
+      "evaluations": {
+        "status": "missing",
+        "code": "no_read_interface"
+      },
+      "market": {
+        "status": "missing",
+        "code": "registry_interface_unconfigured"
+      },
+      "models": {
+        "status": "missing",
+        "code": "registry_interface_unconfigured"
+      },
+      "packets": {
+        "status": "missing",
+        "code": "redacted"
+      },
+      "roster": {
+        "status": "missing",
+        "code": "no_read_interface"
+      },
+      "runs": {
+        "status": "missing",
+        "code": "no_read_interface"
+      },
+      "strategies": {
+        "status": "missing",
+        "code": "no_read_interface"
+      }
+    },
+    "model_status": {
+      "risk_appetite/medium": "unknown",
+      "risk_appetite/short": "unknown",
+      "trend/medium": "unknown",
+      "trend/short": "unknown",
+      "volatility/medium": "unknown",
+      "volatility/short": "unknown"
+    },
+    "versions": {
+      "model_set_versions": [],
+      "models": []
+    },
+    "notes": [
+      "All seven originals are missing, so there are no record counts or per-original hashes. counts.eligible_personas is not a roster count: roster is missing.",
+      "models and market: registry_interface_unconfigured, as DEV-5 expected. No identity was added and nothing was simulated.",
+      "packets: redacted. DEV-5 expected the BFF to be readable and said any redacted reference makes the file missing. The capture stops at the first redacted page, so this says nothing about how many packets exist for the session.",
+      "evaluations, strategies, roster, runs: no_read_interface. The workflow passes no --originals.",
+      "The step succeeded because gaps are reported with exit 0 (and the step is continue-on-error). It is not an acceptance pass."
+    ]
+  },
+  "verdicts": {
+    "workflow": {
+      "conclusion": "failure",
+      "failed_step": "Pool risk snapshot present and pool health known (GET only; viewer identity)"
+    },
+    "persona_day": {
+      "step_conclusion": "success",
+      "verdict": "passed",
+      "capabilities_passed": false,
+      "personas_judged": 3,
+      "personas_passed": 3,
+      "personas_capabilities_passed": 0,
+      "left_out_count": 172
+    },
+    "pool_risk": {
+      "step_conclusion": "failure",
+      "verdict": "failed",
+      "last_completed_session": "2026-12-24",
+      "pools_judged": 3,
+      "pools_passed": 0,
+      "failures": [
+        "pool_health_unknown:rows=23",
+        "pool_health_unknown:rows=23",
+        "pool_health_unknown:rows=27"
+      ],
+      "unknown_reasons": [
+        "drawdown_utilisation:drawdown_or_drawdown_limit_missing"
+      ]
+    },
+    "regime_acceptance": {
+      "verdict": "not_judged",
+      "reason": "acceptance.regime_hosted was not run: there are no originals. Governance approval of the model and the acceptance verdict stay on the original task."
+    }
+  },
+  "trading_day": {
+    "date": "2026-12-25",
+    "twse_market": "closed",
+    "entry": [
+      "2026-12-25",
+      "行憲紀念日",
+      "依規定放假1日。"
+    ],
+    "calendar_title": "115 年市場開休市日期",
+    "source": "https://www.twse.com.tw/rwd/zh/holidaySchedule/holidaySchedule?response=json&date=20260101",
+    "response_sha256": "7fefe785ea7155a5004a2eb74486ad865ea5c4b5f02ee0cffbbdacb1ca2ea390",
+    "consequence": "This run is not a natural trading day acceptance. The session 2026-12-25 comes from the weekday-only default in persona_day.cycle_day."
+  },
+  "hand_back": "Return to REGIME-ENGINE-HOSTED-ACCEPTANCE-20261115. Still needed there: a Registry read identity (models, market), saved originals for evaluations, strategies, roster jobs and runs, a way to read packets without redacted references, one accepted release pair on a TWSE trading day, and Governance approval of the model.",
+  "runtime": {
+    "new_jobs": 0,
+    "new_writers": 0,
+    "manual_host_calls": 0
+  },
+  "manifest_sync_required": false
+}

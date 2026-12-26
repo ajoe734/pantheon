@@ -1,0 +1,105 @@
+{
+ "data": {
+  "id": "tj_f16478e6-aa28-593f-aa88-08b23f8195e6-timeline",
+  "journey_id": "tj_f16478e6-aa28-593f-aa88-08b23f8195e6",
+  "items": [
+   {
+    "event_id": "3b26a953-1656-599e-8b89-682938b29b73",
+    "journey_id": "tj_f16478e6-aa28-593f-aa88-08b23f8195e6",
+    "stage": "trade_decision",
+    "event_type": "trade_decision",
+    "stage_status": "pending_settlement",
+    "status": "pending_settlement",
+    "occurred_at": "2026-12-14T06:49:53.000000Z",
+    "recorded_at": "2026-12-14T06:49:57.933401Z",
+    "reason_detail": {
+     "expires_at": "2026-12-16T08:55:00+08:00",
+     "target_day": "2026-12-15",
+     "decision_day": "2026-12-14"
+    },
+    "decision_status": "pending_settlement",
+    "decision_day": "2026-12-14",
+    "target_day": "2026-12-15",
+    "expires_at": "2026-12-16T08:55:00+08:00",
+    "execution_target_bar_start": "2026-12-15T09:00:00+08:00",
+    "canonical_event_id": "3b26a953-1656-599e-8b89-682938b29b73",
+    "evidence_refs": [],
+    "payload_redaction": "none",
+    "schema_version": "1",
+    "source_event_id": "3b26a953-1656-599e-8b89-682938b29b73",
+    "source": "execution.paper_runtime"
+   },
+   {
+    "event_id": "44b64766-956e-58b1-9644-e3ecd97cbdf8",
+    "journey_id": "tj_f16478e6-aa28-593f-aa88-08b23f8195e6",
+    "stage": "trade_decision",
+    "event_type": "trade_decision",
+    "stage_status": "expired",
+    "status": "expired",
+    "occurred_at": "2026-12-14T10:03:25.000000Z",
+    "recorded_at": "2026-12-14T10:04:26.314679Z",
+    "reason_detail": {
+     "expired_at": "2026-12-14T10:03:25Z",
+     "expires_at": "2026-12-16T08:55:00+08:00",
+     "retired_at": "2026-12-14T10:03:25Z",
+     "target_day": "2026-12-15",
+     "decision_day": "2026-12-14",
+     "retired_binding_id": "rb-8d0d3156c98a40f58a3ebacdd4cd73ca",
+     "replacement_binding_id": "rb-37140a3325844712be5f795d764d6c69"
+    },
+    "decision_status": "expired_no_price",
+    "decision_day": "2026-12-14",
+    "target_day": "2026-12-15",
+    "expires_at": "2026-12-16T08:55:00+08:00",
+    "execution_target_bar_start": "2026-12-15T09:00:00+08:00",
+    "canonical_event_id": "44b64766-956e-58b1-9644-e3ecd97cbdf8",
+    "evidence_refs": [],
+    "payload_redaction": "none",
+    "schema_version": "1",
+    "reason_code": "target_session_not_reconciled_by_expiry",
+    "source_event_id": "44b64766-956e-58b1-9644-e3ecd97cbdf8",
+    "source": "execution.paper_runtime"
+   }
+  ]
+ },
+ "page_info": {
+  "next_page_token": null,
+  "total": 2,
+  "page_size": 100,
+  "returned": 2,
+  "has_more": false
+ },
+ "meta": {
+  "snapshot_at": "2026-12-25T04:00:08Z",
+  "read_state": "formal",
+  "freshness": {
+   "materializer_revision": 2812131,
+   "rebuild_status": "postgres_projection_reader",
+   "source_watermarks": {
+    "postgres": "14807706"
+   },
+   "projection_schema_version": "pantheon.trade-journey-projection.v1",
+   "generation": 2812131,
+   "projector_owned": true,
+   "projection_mode": "live",
+   "truth_level": "canonical_live",
+   "accepted_live": true,
+   "controller": {
+    "controller_id": "canonical-lifecycle-projector",
+    "checkpoint": 14807706,
+    "source_high_watermark": 14807706,
+    "backlog": 0,
+    "generation": 2812131,
+    "deployment_sha": "c2498aeae7031a1f0f845d72ab5639d0fe9d42fd",
+    "mode": "live",
+    "status": "ready",
+    "accepted_live": true,
+    "last_poll_at": "2026-12-25T03:59:58.930274Z",
+    "last_successful_publish_at": "2026-12-25T03:59:58.930274Z",
+    "last_live_success_at": "2026-12-25T03:59:58.930274Z",
+    "last_error": null,
+    "quarantine_count": 0
+   }
+  }
+ }
+}

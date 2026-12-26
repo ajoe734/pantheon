@@ -5,6 +5,10 @@
 Uses the existing viewer login, then GET only. Scans at most 20 journey pages
 each for new decisions and existing open non-probe decisions, and 5 timeline
 pages per new journey (200 rows/page); exceeding either bound fails.
+Also scans at most 5 list pages of expired non-probe journeys updated in the
+last 30 days, using list rows only, so rows projected before a release are
+covered. A superseded expiry must report superseded_by_publication and no
+next step.
 Exit 0 when no check fails and at least one journey parked after deployment or
 one live (unexpired) open non-probe parked journey exists; 77 when neither exists
 or configuration is missing; 1 when any check fails. Failures print the exception
@@ -12,7 +16,7 @@ type and message with the viewer client ID, client secret and access token redac
 Required env: ACCEPTANCE_BFF_URL, ACCEPTANCE_FE_URL,
 ACCEPTANCE_VIEWER_CLIENT_ID, ACCEPTANCE_VIEWER_CLIENT_SECRET.
 """
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 import json
 import os
 import sys
@@ -21,6 +25,11 @@ from urllib.request import Request, urlopen
 from urllib.error import HTTPError
 
 BASE = "/bff/management/trade-journeys"
+GENERIC = "target_session_not_reconciled_by_expiry"
+SUPERSEDED = "superseded_by_publication"
+# Other producer reasons the timeline shows verbatim; the outcome stays GENERIC.
+OTHER_REASONS = ("held_past_discovery_window", "held_past_retention", "operator_paused", "corporate_action_halt",
+                 "corporate_action_non_cash_share_unsupported", "corporate_action_converted_to_zero")
 REQUIRED = ("ACCEPTANCE_BFF_URL", "ACCEPTANCE_FE_URL", "ACCEPTANCE_VIEWER_CLIENT_ID", "ACCEPTANCE_VIEWER_CLIENT_SECRET")
 
 
@@ -46,6 +55,34 @@ def pages(fetch, path, params, cap):
     raise ValueError("page bound exceeded")
 
 
+def superseded(reason_code, detail):
+    """A reason_code wins; without one, expiry time must equal retirement time."""
+    if reason_code:
+        return reason_code == SUPERSEDED
+    detail = detail or {}
+    expired_at = detail.get("expired_at")
+    return bool(detail.get("retired_binding_id")) and isinstance(expired_at, str) and bool(expired_at) \
+        and expired_at == detail.get("retired_at")
+
+
+def check_expired_body(body, jid, is_superseded):
+    """Failures of one list row or detail body of an expired decision."""
+    failed = []
+    outcome = body.get("outcome") or {}
+    detail = outcome.get("reason_detail") or {}
+    code = SUPERSEDED if is_superseded else GENERIC
+    if body.get("status") != "expired" or outcome.get("reason_code") != code or outcome.get("kind") != "expired":
+        failed.append("expire_outcome:" + jid)
+    hold = str(detail.get("decision_action") or "").strip().lower() == "hold"
+    if hold and (body.get("side") is not None or body.get("next_step") is not None):
+        failed.append("expire_hold_no_order:" + jid)
+    elif is_superseded and body.get("next_step") is not None:
+        failed.append("expire_next_step:" + jid)
+    elif not is_superseded and not hold and (body.get("next_step") or {}).get("action_needed") != "review_market_data_refresh":
+        failed.append("expire_next_step:" + jid)
+    return failed
+
+
 def check(fetch, manifest, *, now=None):
     now = now or datetime.now(timezone.utc)
     cutoff = timestamp(manifest["deployedAt"])
@@ -66,18 +103,29 @@ def check(fetch, manifest, *, now=None):
             parked.append(jid)
         if expire:
             expired.append(jid)
-            code = "target_session_not_reconciled_by_expiry"
-            if not park or any(e.get("reason_code") != code for e in expire):
-                failed.append("expire_event_reason:" + jid)
             detail = fetch(BASE + "/" + quote(jid, safe="") + "?" + urlencode({"tenant_id": "tenant-dev", "environment": "paper"}))["data"]
-            hold = str(((detail.get("outcome") or {}).get("reason_detail") or {}).get("decision_action") or "").strip().lower() == "hold"
+            # The stored event shows whether a reason was projected; the
+            # timeline fills one in for older rows.
+            stored = (detail.get("stage_events") or {}).get("trade_decision") or expire[-1]
+            is_superseded = superseded(stored.get("reason_code"), stored.get("reason_detail"))
+            allowed = (SUPERSEDED,) if is_superseded else (GENERIC, *OTHER_REASONS)
+            if not park or any(e.get("reason_code") not in allowed for e in expire):
+                failed.append("expire_event_reason:" + jid)
             for body in (row, detail):
-                if body.get("status") != "expired" or (body.get("outcome") or {}).get("reason_code") != code or (body.get("outcome") or {}).get("kind") != "expired":
-                    failed.append("expire_outcome:" + jid)
-                if hold and (body.get("next_step") is not None or body.get("side") is not None or (body.get("outcome", {}).get("reason_detail") or {}).get("decision_action") != "hold"):
-                    failed.append("expire_hold_no_order:" + jid)
-                elif not hold and (body.get("next_step") or {}).get("action_needed") != "review_market_data_refresh":
-                    failed.append("expire_next_step:" + jid)
+                failed += check_expired_body(body, jid, is_superseded)
+    # Rows projected before this release are not reprojected.
+    checked_expired = []
+    recent = {"tenant_id": "tenant-dev", "environment": "paper", "page_size": 200, "status": "expired",
+              "from": (now - timedelta(days=30)).isoformat(), "include_probe": "false"}
+    for row in pages(fetch, BASE, recent, 5):
+        outcome = row.get("outcome") or {}
+        if outcome.get("kind") != "expired":
+            continue
+        detail = outcome.get("reason_detail") or {}
+        # List rows carry no projected reason_code, only the answered one.
+        is_superseded = outcome.get("reason_code") == SUPERSEDED or superseded(None, detail)
+        checked_expired.append(row["journey_id"])
+        failed += check_expired_body(row, row["journey_id"], is_superseded)
     # Existing parked rows must be corrected too, including decisions created
     # before this release. Limit to open, non-probe rows before pagination.
     live_pending = []
@@ -98,7 +146,8 @@ def check(fetch, manifest, *, now=None):
             if body.get("read_state") != "formal":
                 failed.append("pending_read_state:" + jid)
     return {"deployment_cutoff": cutoff.isoformat(), "parked": parked, "expired": expired,
-            "live_pending": live_pending, "failed": failed, "exit_code": 1 if failed else 0 if parked or live_pending else 77}
+            "live_pending": live_pending, "checked_expired": len(checked_expired),
+            "failed": list(dict.fromkeys(failed)), "exit_code": 1 if failed else 0 if parked or live_pending else 77}
 
 
 def request(req):

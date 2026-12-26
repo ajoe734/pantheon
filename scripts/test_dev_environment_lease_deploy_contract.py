@@ -876,7 +876,14 @@ def test_dev_deploy_guarded_ssh_terminates_transport_on_deadline(
     )
 
     assert result.returncode == 75
-    error = json.loads(result.stderr.strip())
+    stderr_lines = result.stderr.strip().splitlines()
+    # The transport may report the script size (numbers only) before the record.
+    if stderr_lines and re.fullmatch(
+        r"\[artifact-transport\] remote script bytes=[0-9]+ limit=[0-9]+ left=[0-9]+",
+        stderr_lines[0],
+    ):
+        del stderr_lines[0]
+    error = json.loads("\n".join(stderr_lines))
     assert error["status"] == "error" and error["failure_stage"] == "transport"
     assert error["exit_code"] == 75
     assert pid_file.exists()

@@ -11,6 +11,7 @@ from services.source_ingestion.chip_publication_schedule import (
     FULL_MARKET_CHIP_CONNECTORS,
     TAIPEI_TZ,
     evaluate_chip_row_coverage,
+    governed_chip_session_day,
     resolve_chip_row_session,
 )
 from services.source_ingestion.configured import PROVIDER_OWNED_ADAPTER_MAX_RECORDS
@@ -102,7 +103,9 @@ def test_run_date_is_not_used_as_row_session_for_full_market_profiles() -> None:
     }
     records = execute_provider_owned_adapter(connector=connector, fetch=fetch, trace_id="t")
     assert len(records) == 2
-    expected = resolve_chip_row_session(TWSE_MARGIN, "", datetime.now(timezone.utc)).isoformat()
+    expected = resolve_chip_row_session(
+        TWSE_MARGIN, "", datetime.now(timezone.utc), is_session_day=governed_chip_session_day
+    ).isoformat()
     assert {r.metadata["date"] for r in records} == {expected}
 
 

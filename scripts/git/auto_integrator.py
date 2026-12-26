@@ -3529,6 +3529,33 @@ def integrate_candidate(
                     commands=runner.commands[:],
                 )
 
+        # Only a confirmed reopen proof returns the source for the gate alone;
+        # substantive failures already returned above. Anything else is
+        # re-read on the next pass against the same head.
+        if gated and checks.state != "green" and not reopen_inspection.is_valid:
+            problems = [
+                f"{name} proof tag {inspection.status}: {inspection.detail}"
+                for name, inspection in (
+                    ("approve", approve_inspection),
+                    ("operator-accept", operator_inspection),
+                    ("reopen", reopen_inspection),
+                )
+                if not (inspection.is_valid or inspection.is_absent)
+            ]
+            reason = "; ".join(problems) or (
+                "no proof tag and no independent reviewer approval to publish one from"
+            )
+            return IntegrationResult(
+                candidate.task_id,
+                "waiting",
+                f"PR #{number} canonical review gate check is not green for "
+                f"{decision.head_oid[:12]}: {reason}; waiting without returning the source.",
+                number,
+                url,
+                dry_run=not execute,
+                commands=runner.commands[:],
+            )
+
     if checks.state == "red":
         detail = f"PR #{number} has failing checks: {', '.join(checks.failing)}."
         unblock = (

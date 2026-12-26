@@ -336,6 +336,13 @@ jobs:
           python3 -m unittest scripts.test_branch_ci_gate_selection scripts.test_ci_worker_sandbox_provision
           python3 -m pytest -q scripts/test_branch_ci_postgres_images.py
 
+      # Not gated on component classification: the restore caps and transport
+      # limit live in files the boundary manifest does not all map to delivery.
+      - name: Deploy script size bounds gate
+        if: steps.docs_only.outputs.docs_only != 'true'
+        run: |
+          python3 -m pytest -q scripts/test_deploy_script_size_bounds.py
+
       # CI-READER-GUARD-ADVISORY-FAIL-OPEN-20261202 (operator decision 2026-12-02):
       # the build-input reader guard runs unconditionally on every pull request
       # and every dev push with no path or classification condition. It is

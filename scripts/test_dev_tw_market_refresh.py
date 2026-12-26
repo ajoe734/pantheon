@@ -178,7 +178,7 @@ class _MockSourceIngestHandler(BaseHTTPRequestHandler):
             failures = state.get("readiness_failures_remaining", 0)
             restore_always_fails = bool(
                 state.get("readiness_fails_on_restore")
-                and state.get("source_ingest_cid") == state.get("restored_source_ingest_cid", "cid-source-ingest-restored")
+                and state.get("posture_cleared")
             )
             status = 503 if failures or state.get("readiness_always_fails") or restore_always_fails else 200
             state["readiness_failures_remaining"] = max(0, failures - 1)
@@ -711,6 +711,13 @@ elif args[0] == "exec":
     target_cid = args[2] if len(args) > 2 and args[1] == "-i" else args[1]
     cmd_args = args[3:] if len(args) > 2 and args[1] == "-i" else args[2:]
     cmd_str = " ".join(cmd_args)
+    if "posture" in cmd_args:
+        operation = cmd_args[-1]
+        payload = json.loads(sys.stdin.read()) if operation == "apply" else None
+        log_event("posture_" + operation, cid=target_cid, env=payload)
+        state["posture_cleared"] = operation == "clear"
+        state_file.write_text(json.dumps(state), encoding="utf-8")
+        sys.exit(0)
     log_event("docker_exec", cid=target_cid, cmd=cmd_args)
     live_source_cid = state.get("source_ingest_cid", "cid-source-ingest")
     if target_cid != live_source_cid:
@@ -834,24 +841,13 @@ def test_refresh_entrypoint_restores_egress_deny_and_preserves_env(tmp_path: Pat
     assert out_data.get("status") == "completed"
 
     events = [json.loads(line) for line in events_file.read_text(encoding="utf-8").splitlines() if line]
-    bounded_up = next(
-        e for e in events
-        if e.get("event") == "compose_up"
-        and "source-ingest" in e.get("services", [])
-        and e["env"].get("PANTHEON_EXTERNAL_EGRESS") == "allowlist"
-    )
+    bounded_up = next(e for e in events if e.get("event") == "posture_apply")
+    assert bounded_up["env"]["PANTHEON_EXTERNAL_EGRESS"] == "allowlist"
+    assert not any(e.get("event") == "compose_up" for e in events), "source-ingest must not be recreated"
     assert bounded_up["env"]["PANTHEON_EXTERNAL_EGRESS_ALLOWED_HOSTS"] == "openapi.twse.com.tw,www.tpex.org.tw"
 
-    restore_up = next(
-        e for e in events
-        if e.get("event") == "compose_up"
-        and "source-ingest" in e.get("services", [])
-        and e["env"].get("PANTHEON_EXTERNAL_EGRESS") == "deny"
-    )
-    assert restore_up["env"]["PANTHEON_EXTERNAL_EGRESS_ALLOWED_HOSTS"] == ""
-    assert "SOURCE_INGEST_CONTROLLER_TIMEOUT_SECONDS" not in restore_up["env"]
-    assert "SOURCE_INGEST_CONTROLLER_FORCE_CONNECTOR_IDS" not in restore_up["env"]
-    assert "SOURCE_INGEST_CONTROLLER_EXCLUSIVE_CONNECTOR_IDS" not in restore_up["env"]
+    assert any(e.get("event") == "posture_clear" for e in events)
+    assert not any(e.get("event") == "compose_up" for e in events)
 
     steady = {"source-ingest-scheduler", "source-ingest-agora-projector"}
     assert not [e for e in events if e.get("event") in ("compose_rm", "compose_up") and steady & set(e.get("services", []))]
@@ -976,7 +972,8 @@ def _run_exact_restore_helper(tmp_path: Path, *, root_value=None, compose_defaul
         "FINMIND_API_TOKEN": "wrong-default", "PORT": "8097",
     }
     initial = {
-        "image_id": "sha256:" + "a" * 64, "container_env": captured,
+        # The running container is not the captured one, so restore has to recreate it.
+        "image_id": "sha256:" + "a" * 64, "container_env": [*captured, "DRIFTED=1"],
         "compose_environment_defaults": {k: v.replace("$", "$$") for k, v in defaults.items()},
         **state_changes,
     }
@@ -2334,14 +2331,7 @@ def test_bounded_refresh_failed_readback_restores_steady_scheduler_and_removes_b
     assert "cid-source-ingest-scheduler" in started_names
 
     # Verify external egress and controller mode were restored to deny / reconcile_only
-    restore_ups = [
-        e for e in events
-        if e.get("event") == "compose_up"
-        and "source-ingest" in e.get("services", [])
-        and e["env"].get("PANTHEON_EXTERNAL_EGRESS") == "deny"
-    ]
-    assert restore_ups, "Runtime must be restored to egress deny on failure cleanup"
-    assert restore_ups[-1]["env"].get("SOURCE_INGEST_CONTROLLER_MODE") == "reconcile_only"
+    assert any(e.get("event") == "posture_clear" for e in events), "the bounded posture must be dropped"
 
 
 def test_bounded_refresh_failed_one_shot_restores_steady_scheduler(tmp_path: Path):
@@ -2447,14 +2437,7 @@ def test_bounded_refresh_launch_failure_restores_steady_scheduler_and_removes_bo
     assert "cid-source-ingest-scheduler" in started_names
 
     # Verify runtime restored to egress deny
-    restore_ups = [
-        e for e in events
-        if e.get("event") == "compose_up"
-        and "source-ingest" in e.get("services", [])
-        and e["env"].get("PANTHEON_EXTERNAL_EGRESS") == "deny"
-    ]
-    assert restore_ups, "Runtime must be restored to egress deny on launch failure cleanup"
-    assert restore_ups[-1]["env"].get("SOURCE_INGEST_CONTROLLER_MODE") == "reconcile_only"
+    assert any(e.get("event") == "posture_clear" for e in events), "the bounded posture must be dropped"
 
 
 def _steady_containers_for_case(case: str) -> list[dict[str, Any]]:
@@ -2599,13 +2582,7 @@ def test_bounded_refresh_steady_container_selection(tmp_path: Path, case: str):
         assert "f9e6c68db2cc6202b23878fa3c6615fa873ff3c49f446bfdeb523d6c078387cd" not in started_ids
 
         # Verify egress restored to deny
-        restore_ups = [
-            e for e in events
-            if e.get("event") == "compose_up"
-            and "source-ingest" in e.get("services", [])
-            and e["env"].get("PANTHEON_EXTERNAL_EGRESS") == "deny"
-        ]
-        assert restore_ups, "Runtime must be restored to egress deny"
+        assert any(e.get("event") == "posture_clear" for e in events), "the bounded posture must be dropped"
 
     elif case == "stopped_only":
         assert proc.returncode != 0, f"Expected stopped-only steady scheduler to fail closed, got 0:\n{proc.stdout}"
@@ -2714,15 +2691,10 @@ def test_refresh_entrypoint_taifex_connector_runs_bounded_pull_and_restores_egre
     assert out_data.get("status") == "completed"
 
     events = [json.loads(line) for line in events_file.read_text(encoding="utf-8").splitlines() if line]
-    bounded_up = next(
-        e
-        for e in events
-        if e.get("event") == "compose_up"
-        and "source-ingest" in e.get("services", [])
-        and e["env"].get("PANTHEON_EXTERNAL_EGRESS") == "allowlist"
-    )
+    bounded_up = next(e for e in events if e.get("event") == "posture_apply")
+    assert bounded_up["env"]["PANTHEON_EXTERNAL_EGRESS"] == "allowlist"
+    assert not any(e.get("event") == "compose_up" for e in events), "source-ingest must not be recreated"
     assert bounded_up["env"]["PANTHEON_EXTERNAL_EGRESS_ALLOWED_HOSTS"] == "openapi.taifex.com.tw,www.taifex.com.tw"
-    assert bounded_up["env"]["SOURCE_INGEST_BOUNDED_DATASET"] == "taifex_ssf_contracts"
 
     runs = [e for e in events if e.get("event") == "compose_run"]
     assert len(runs) == 2
@@ -2746,8 +2718,8 @@ def test_refresh_entrypoint_taifex_connector_runs_bounded_pull_and_restores_egre
     assert active_schedules[0]["rules"][0]["dataset"] == "taifex_ssf_contracts"
     assert [m["symbol"] for m in active_schedules[0]["members"]] == ["2330"]
 
-    # Verify container ID was re-resolved after recreation and desired_state.json was written to recreated cid
-    assert recorded_state.get("written_desired_state_cid") == "cid-source-ingest-recreated"
+    # The serving container keeps its ID: desired_state.json is written into it
+    assert recorded_state.get("written_desired_state_cid") == "cid-source-ingest"
     written_desired = recorded_state.get("written_desired_state") or {}
     assert any(
         r.get("dataset") == "taifex_ssf_contracts"
@@ -2756,27 +2728,18 @@ def test_refresh_entrypoint_taifex_connector_runs_bounded_pull_and_restores_egre
     )
     exec_events = [e for e in events if e.get("event") == "docker_exec"]
     assert len(exec_events) == 2
-    assert all(e.get("cid") == "cid-source-ingest-recreated" for e in exec_events)
+    assert all(e.get("cid") == "cid-source-ingest" for e in exec_events)
 
-    restore_up = next(
-        e
-        for e in events
-        if e.get("event") == "compose_up"
-        and "source-ingest" in e.get("services", [])
-        and e["env"].get("PANTHEON_EXTERNAL_EGRESS") == "deny"
-    )
-    assert restore_up["env"]["PANTHEON_EXTERNAL_EGRESS_ALLOWED_HOSTS"] == ""
-    assert "SOURCE_INGEST_BOUNDED_DATASET" not in restore_up["env"]
-    assert "SOURCE_INGEST_CONTROLLER_FORCE_CONNECTOR_IDS" not in restore_up["env"]
-    assert "SOURCE_INGEST_CONTROLLER_EXCLUSIVE_CONNECTOR_IDS" not in restore_up["env"]
+    assert any(e.get("event") == "posture_clear" for e in events)
+    assert not any(e.get("event") == "compose_up" for e in events)
 
 
 @pytest.mark.parametrize(
     ("failure_flag", "expected_error"),
     [
-        ("fail_token_exec", "failed to read controller_token from running source-ingest container cid-source-ingest-recreated"),
-        ("empty_token_exec", "empty controller_token for running source-ingest container cid-source-ingest-recreated"),
-        ("fail_desired_state_exec", "failed to write bounded desired_state.json into source-ingest container cid-source-ingest-recreated"),
+        ("fail_token_exec", "failed to read controller_token from running source-ingest container cid-source-ingest"),
+        ("empty_token_exec", "empty controller_token for running source-ingest container cid-source-ingest"),
+        ("fail_desired_state_exec", "failed to write bounded desired_state.json into source-ingest container cid-source-ingest"),
     ],
 )
 def test_refresh_entrypoint_taifex_fails_closed_on_token_or_desired_state_exec_failure(
@@ -2828,12 +2791,7 @@ def test_refresh_entrypoint_taifex_fails_closed_on_token_or_desired_state_exec_f
     assert not output_file.exists() or json.loads(output_file.read_text(encoding="utf-8")).get("status") != "completed"
     events = [json.loads(line) for line in events_file.read_text(encoding="utf-8").splitlines() if line]
     assert not any(e.get("event") == "compose_run" for e in events)
-    assert any(
-        e.get("event") == "compose_up"
-        and "source-ingest" in e.get("services", [])
-        and e["env"].get("PANTHEON_EXTERNAL_EGRESS") == "deny"
-        for e in events
-    )
+    assert any(e.get("event") == "posture_clear" for e in events)
 
 
 def test_refresh_entrypoint_taifex_non_force_proceeds_when_twse_fresh_and_enforces_ssf_readback(tmp_path: Path):
@@ -3028,7 +2986,7 @@ def test_refresh_entrypoint_taifex_rejects_merged_or_wrong_hosts(tmp_path: Path,
     assert proc.returncode != 0, f"Expected TAIFEX refresh to reject hosts {bad_hosts}"
     events = [json.loads(line) for line in events_file.read_text(encoding="utf-8").splitlines() if line] if events_file.exists() else []
     assert not any(
-        e.get("event") == "compose_up" and e.get("env", {}).get("PANTHEON_EXTERNAL_EGRESS") == "allowlist"
+        e.get("event") == "posture_apply"
         for e in events
     )
 
@@ -3157,24 +3115,12 @@ def test_refresh_entrypoint_taifex_non_blocking_failure_continues_and_records_re
     assert "eyJhbGciOiJIUzI1NiJ9" not in taifex_outcome["log"]
 
     events = [json.loads(line) for line in events_file.read_text(encoding="utf-8").splitlines() if line]
-    bounded_up = next(
-        e
-        for e in events
-        if e.get("event") == "compose_up"
-        and "source-ingest" in e.get("services", [])
-        and e["env"].get("PANTHEON_EXTERNAL_EGRESS") == "allowlist"
-    )
+    bounded_up = next(e for e in events if e.get("event") == "posture_apply")
+    assert bounded_up["env"]["PANTHEON_EXTERNAL_EGRESS"] == "allowlist"
+    assert not any(e.get("event") == "compose_up" for e in events), "source-ingest must not be recreated"
     assert bounded_up["env"]["PANTHEON_EXTERNAL_EGRESS_ALLOWED_HOSTS"] == "openapi.taifex.com.tw,www.taifex.com.tw"
-    restore_ups = [
-        e
-        for e in events
-        if e.get("event") == "compose_up"
-        and "source-ingest" in e.get("services", [])
-        and e["env"].get("PANTHEON_EXTERNAL_EGRESS") == "deny"
-    ]
-    assert restore_ups, "TAIFEX failure must still restore external egress to deny"
-    assert restore_ups[-1]["env"].get("SOURCE_INGEST_CONTROLLER_MODE") == "reconcile_only"
-    assert restore_ups[-1]["env"].get("PANTHEON_EXTERNAL_EGRESS_ALLOWED_HOSTS") == ""
+    assert any(e.get("event") == "posture_clear" for e in events), "the bounded posture must be dropped"
+    assert not any(e.get("event") == "compose_up" for e in events)
 
     # 2. TWSE refresh failure on the same state keeps today's fail-closed behaviour (returncode != 0)
     twse_output = tmp_path / "twse_output.json"
@@ -3244,7 +3190,7 @@ def test_refresh_entrypoint_finmind_rejects_wrong_hosts(tmp_path: Path, bad_host
     assert proc.returncode != 0
     assert "unsupported bounded source refresh connector" not in proc.stderr + proc.stdout
     events = [json.loads(l) for l in events_file.read_text().splitlines() if l] if events_file.exists() else []
-    assert not any(e.get("event") == "compose_up" and e.get("env", {}).get("PANTHEON_EXTERNAL_EGRESS") == "allowlist" for e in events)
+    assert not any(e.get("event") == "posture_apply" for e in events)
 
 
 def test_finmind_token_reaches_both_remote_prefixes_and_bounded_compose_env():
@@ -5580,13 +5526,9 @@ def test_ordinary_official_cash_refresh_binds_monitored_pending_symbols_unbound_
 
     # Active Paper priority set passed into bounded runtime stays strictly active_paper (never widened!).
     events = [json.loads(line) for line in events_file.read_text(encoding="utf-8").splitlines() if line]
-    bounded_up = next(
-        e
-        for e in events
-        if e.get("event") == "compose_up"
-        and "source-ingest" in e.get("services", [])
-        and e["env"].get("PANTHEON_EXTERNAL_EGRESS") == "allowlist"
-    )
+    bounded_up = next(e for e in events if e.get("event") == "posture_apply")
+    assert bounded_up["env"]["PANTHEON_EXTERNAL_EGRESS"] == "allowlist"
+    assert not any(e.get("event") == "compose_up" for e in events), "source-ingest must not be recreated"
     assert bounded_up["env"]["SOURCE_INGEST_ACTIVE_PAPER_SYMBOLS"] == ",".join(active_paper)
 
     # Convert the REAL captured active-universe/schedule request into frontier job_parameters.
@@ -5911,13 +5853,9 @@ def test_ordinary_official_refresh_caller_binds_pending_symbols_on_unusable_cale
 
     # Active Paper priority set stays strictly unwidened.
     events = [json.loads(line) for line in events_file.read_text(encoding="utf-8").splitlines() if line]
-    bounded_up = next(
-        e
-        for e in events
-        if e.get("event") == "compose_up"
-        and "source-ingest" in e.get("services", [])
-        and e["env"].get("PANTHEON_EXTERNAL_EGRESS") == "allowlist"
-    )
+    bounded_up = next(e for e in events if e.get("event") == "posture_apply")
+    assert bounded_up["env"]["PANTHEON_EXTERNAL_EGRESS"] == "allowlist"
+    assert not any(e.get("event") == "compose_up" for e in events), "source-ingest must not be recreated"
     assert bounded_up["env"]["SOURCE_INGEST_ACTIVE_PAPER_SYMBOLS"] == ",".join(active_paper)
 
     # Real captured schedule binds all 3 monitored pending TPEx rows across both venue orders within cap 100.

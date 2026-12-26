@@ -1,0 +1,30 @@
+{
+  "task_id": "REGIME-ENGINE-HOSTED-ACCEPTANCE-20261115-DEV-8",
+  "original_task": "REGIME-ENGINE-HOSTED-ACCEPTANCE-20261115",
+  "previous_delivery": "REGIME-ENGINE-HOSTED-ACCEPTANCE-20261115-DEV-7",
+  "kind": "source and local tests only; no deploy, no host access or write, no new identity, no persistent writer, not hosted evidence",
+  "base": "origin/dev 92de965a74",
+  "reproduced_before_fix": "Built from the checker's passing sample with only the one runs job key replaced (same content and count): capture returned complete=true, missing=[]; regime_hosted on its output returned runs.incomplete_roster.",
+  "delivered": {
+    "check": "acceptance/regime_capture.py roster_covers_runs: persona ids and roster job keys are the same set, one distinct non-empty job id per persona, and run listing keys equal the mapped jobs (the regime_hosted.natural_runs contract)",
+    "report": "A mismatch adds runs.incomplete_roster to missing; complete is now 'nothing is missing', not 'every file was read'",
+    "originals": "roster.json and runs.json are still written as read; nothing is added, dropped or renamed, and regime_hosted gives its own verdict on them",
+    "zero_run_job": "A job with a complete listing of zero runs counts as covered and the sample still passes regime_hosted"
+  },
+  "checker_reason_note": "regime_hosted rejects a roster keyed by another persona, or a non-string job id, as runs.missing_or_invalid_field rather than runs.incomplete_roster; capture reports runs.incomplete_roster for these. The checker is unchanged.",
+  "verification": {
+    "environment": "throwaway venv: requirements.txt plus pytest, numpy, pandas, scipy, statsmodels, scikit-learn, ruptures, httpx, jsonschema",
+    "command": "python -m pytest acceptance/test_regime_capture.py acceptance/test_regime_hosted.py -q -p no:cacheprovider",
+    "baseline": "148 passed, exit 0",
+    "after": "157 passed, exit 0"
+  },
+  "hand_back": "On REGIME-ENGINE-HOSTED-ACCEPTANCE-20261115, after review and merge: run acceptance/regime_capture.py from the merged source as described in the DEV-7 hand_back. A runs.incomplete_roster entry means the saved roster and run listings of that day do not cover each other; do not edit them.",
+  "still_owned_by_original_task": [
+    "Governance decision",
+    "actual models",
+    "Registry readback",
+    "two real evaluations",
+    "cycle packet acceptance"
+  ],
+  "manifest_sync_required": false
+}

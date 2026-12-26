@@ -8418,6 +8418,8 @@ class DurableWorkerRecoveryTests(unittest.TestCase):
 
     def test_reviewer_authored_head_holds_then_only_operator_replacement_dispatches(self):
         task, commits = self._agora_review()
+        # The replacement comes from a model family with no commit on the head.
+        self._add_agent("copilot", "Copilot")
         state = self._state()
         plan = self._review_plan(state)
         self.assertEqual(plan["events"], [])
@@ -8431,7 +8433,7 @@ class DurableWorkerRecoveryTests(unittest.TestCase):
             self.assertTrue(supervisor.persist_reviewer_authored_head_hold(self.config, expected, message))
             self.assertFalse(supervisor.persist_reviewer_authored_head_hold(self.config, expected, message))
         self.assertFalse(supervisor.persist_task_reassignment(
-            self.config, task_id=task["id"], new_owner="Codex", new_reviewer="Antigravity",
+            self.config, task_id=task["id"], new_owner="Codex", new_reviewer="Copilot",
             message="automatic fallback",
         ))
         self.assertEqual(self._review_plan(state)["events"], [])
@@ -8453,7 +8455,7 @@ class DurableWorkerRecoveryTests(unittest.TestCase):
             for sha in commits["Antigravity2"]:
                 self.assertIn(sha, str(exc.exception))
             audit.assert_not_called()
-            ai_status.command_assign(status, [task["id"], "Codex", "Antigravity"])
+            ai_status.command_assign(status, [task["id"], "Codex", "Copilot"])
             audit.assert_called_once()
         self.assertNotIn("waiting_for", held)
         self.assertEqual(held["generation"], 55)
@@ -8461,7 +8463,7 @@ class DurableWorkerRecoveryTests(unittest.TestCase):
         replacement = self._review_plan(state)
         [event] = replacement["events"]
         self.assertEqual(event["reason"], supervisor.REASON_REVIEW_READY)
-        self.assertEqual(event["target_agent"], "Antigravity")
+        self.assertEqual(event["target_agent"], "Copilot")
         self.assertTrue(supervisor.reserve_dispatch_plan(self.config, state, replacement))
 
     def test_reviewer_authored_head_reopen_releases_only_the_old_head_hold(self):
@@ -8610,7 +8612,7 @@ class DurableWorkerRecoveryTests(unittest.TestCase):
         self.assertNotIn("waiting_for", supervisor.load_status(self.config)["tasks"][0])
 
     def test_reviewer_authored_head_non_author_and_missing_objects_dispatch(self):
-        task, _ = self._agora_review(authors=["Claude", "Codex"])
+        task, _ = self._agora_review(authors=["Antigravity2", "Codex"])
         state = self._state()
         for head in [task["delivery_binding"]["head_sha"], "f" * 40]:
             task["delivery_binding"]["head_sha"] = head
@@ -13969,8 +13971,106 @@ class RuntimeAndFailureSemanticsTests(unittest.TestCase):
         self.assertNotIn('"sync_github_bus"', source)
         self.assertNotIn('"reconcile_blocked_tasks"', source)
         self.assertLess(source.index('"process_queue_reserved"'), source.index("probe_demanded_delivery_health"))
+        self.assertLess(
+            source.index('"process_queue_after_health_refresh_reserved"'),
+            source.index('"apply_post_dispatch_maintenance"'),
+        )
+        self.assertLess(
+            source.index('"apply_post_dispatch_maintenance"'),
+            source.index('"apply_delivery_health_observations"'),
+        )
         self.assertNotIn("dispatch_chair_review", source)
         self.assertNotIn("discussion_planning", source)
+
+    def test_run_once_refreshes_expired_health_and_retries_before_maintenance(self) -> None:
+        events: list[str] = []
+        process_calls = 0
+        probed_batches: list[list[dict[str, str]]] = []
+        plan_targets = [
+            {"scope": "endpoint", "id": "claude"},
+            {"scope": "endpoint", "id": "antigravity"},
+        ]
+
+        def fake_process_queue(_config, _state, *, delivery_outcome=None, health_refresh_demand=None, **_kwargs):
+            nonlocal process_calls
+            process_calls += 1
+            events.append(f"process_queue:{process_calls}")
+            if process_calls == 1:
+                if health_refresh_demand is not None:
+                    health_refresh_demand.append({"scope": "endpoint", "id": "claude"})
+                if delivery_outcome is not None:
+                    delivery_outcome["launched"] = False
+                return False
+            if delivery_outcome is not None:
+                delivery_outcome["launched"] = True
+            return True
+
+        def fake_probe(_config, targets, **_kwargs):
+            probed_batches.append(list(targets))
+            events.append("probe:" + ",".join(t["id"] for t in targets))
+            return [{"endpoint_id": t["id"], "account_id": t["id"], "probe": {"ready": True}} for t in targets]
+
+        def fake_commit(_config, observations):
+            events.append("commit:" + ",".join(o["endpoint_id"] for o in observations))
+            return bool(observations)
+
+        def fake_maintenance(*_args, **_kwargs):
+            events.append("maintenance")
+            return False
+
+        def fake_reserved(_config, _phase, fn, **_kwargs):
+            return fn({})
+
+        from contextlib import ExitStack
+        config = {
+            "supervisor": {"max_dispatches_per_tick": 2},
+            "paths": {"state_file": "/tmp/unused"},
+        }
+        with ExitStack() as stack:
+            for name, kw in (
+                ("load_runtime_state_snapshot", {"return_value": {"supervisor": {}}}),
+                ("write_supervisor_pid", {"return_value": None}),
+                ("materialize_auto_integrator_unblock_requests", {"return_value": False}),
+                ("_run_once_locked", {"return_value": False}),
+                ("prune_stale_approvals", {"return_value": False}),
+                ("poll_workers", {"return_value": False}),
+                ("reconcile_review_requeue_materializations", {"return_value": False}),
+                ("inspect_command_runtime_health", {"return_value": {"healthy": True}}),
+                ("record_command_runtime_health", {"return_value": False}),
+                ("load_status", {"return_value": {}}),
+                ("scan_live_worker_pids_by_agent", {"return_value": {}}),
+                ("build_dispatch_plan", {"return_value": {"events": [], "health_refresh_targets": plan_targets}}),
+                ("_run_dispatch_plan_transaction", {"side_effect": lambda _c, fn, **_kw: fn({})}),
+                ("reserve_dispatch_plan", {"return_value": False}),
+                ("process_queue", {"side_effect": fake_process_queue}),
+                ("probe_demanded_delivery_health", {"side_effect": fake_probe}),
+                ("commit_delivery_health_observations", {"side_effect": fake_commit}),
+                ("drain_assistant_dev_packet_inbox", {"return_value": False}),
+                ("continue_or_skip_empty", {"return_value": None}),
+                ("prefetch_task_state_projection", {"return_value": None}),
+                ("apply_post_dispatch_maintenance", {"side_effect": fake_maintenance}),
+                ("_run_reserved_worktree_prunes", {"return_value": False}),
+                ("_finalize_runtime_cycle_locked", {"return_value": False}),
+                ("_run_reserved_runtime_phase", {"side_effect": fake_reserved}),
+                ("_run_with_deferred_dispatch_status_syncs", {"side_effect": lambda _c, fn, **_kw: fn()}),
+                ("log_runtime_summary", {"return_value": None}),
+                ("persist_complete_cycle_metrics", {"return_value": None}),
+                ("sync_status_pipeline", {"return_value": False}),
+                ("ready_dispatch_settings", {"return_value": {"max_dispatches_per_tick": 2}}),
+            ):
+                stack.enter_context(mock.patch.object(supervisor, name, **kw))
+            supervisor.run_once(config, quiet=True)
+
+        self.assertEqual(probed_batches, [
+            [{"scope": "endpoint", "id": "claude"}],
+            [{"scope": "endpoint", "id": "antigravity"}],
+        ])
+        self.assertLess(events.index("process_queue:1"), events.index("probe:claude"))
+        self.assertLess(events.index("probe:claude"), events.index("commit:claude"))
+        self.assertLess(events.index("commit:claude"), events.index("process_queue:2"))
+        self.assertLess(events.index("process_queue:2"), events.index("maintenance"))
+        self.assertLess(events.index("maintenance"), events.index("probe:antigravity"))
+        self.assertLess(events.index("probe:antigravity"), events.index("commit:antigravity"))
 
     def test_run_once_prunes_existing_approvals_before_worker_polling(self) -> None:
         source = inspect.getsource(supervisor.run_once)
@@ -23332,6 +23432,44 @@ class RuntimeAdmissionReentryTests(unittest.TestCase):
         self.assertIsNone(result)
         self.assertEqual(len(saved), 1)
         self.assertNotIn("runtime_phase_reservations", saved[0]["supervisor"])
+
+
+    def test_locked_adoption_without_a_sync_collector_keeps_the_reservation(self) -> None:
+        state: dict[str, Any] = {
+            "supervisor": {
+                "runtime_phase_reservations": {
+                    "process_queue": {
+                        "token": "token",
+                        "launch_intent": {"queue_event_id": "evt"},
+                        "launch_receipt": {
+                            "worker": {"run_id": "run", "queue_event_id": "evt"}
+                        },
+                    }
+                }
+            }
+        }
+        with (
+            mock.patch.object(supervisor, "load_runtime_state", return_value=state),
+            mock.patch.object(supervisor, "save_runtime_state") as save,
+            mock.patch.object(supervisor, "update_worker_runtime_markers"),
+            self.assertRaisesRegex(RuntimeError, "deferred_dispatch_status_syncs"),
+        ):
+            supervisor._recover_runtime_phase_reservation(
+                {}, "process_queue", runtime_admission_locked=True
+            )
+
+        save.assert_not_called()
+
+    def test_status_command_timeout_is_reported_as_a_failure(self) -> None:
+        with mock.patch.object(supervisor, "STATUS_COMMAND_TIMEOUT_SECONDS", 0.5):
+            result = supervisor._run_status_command(
+                [sys.executable, "-c", "import time; time.sleep(60)"],
+                cwd=".",
+                env=dict(os.environ),
+            )
+
+        self.assertEqual(result.returncode, 124)
+        self.assertIn("timed out", result.stderr)
 
 
 class SchedulerCadenceTelemetryTests(unittest.TestCase):

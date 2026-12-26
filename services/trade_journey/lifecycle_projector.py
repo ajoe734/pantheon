@@ -1455,6 +1455,8 @@ class RelationalLifecycleProjector:
                 for field in ("decision_status", "decision_day", "target_day", "expires_at", "execution_target_bar_start"):
                     if metadata.get(field) is not None:
                         event[field] = metadata[field]
+                if metadata.get("decision_status") == "expired_no_price" and metadata.get("reason_code") is not None:
+                    event["reason_code"] = metadata["reason_code"]
             if source.get("event_type") == FIXTURE_EVENT_TYPE:
                 for field in FIXTURE_PASSTHROUGH_FIELDS:
                     value = fixture_payload.get(field)

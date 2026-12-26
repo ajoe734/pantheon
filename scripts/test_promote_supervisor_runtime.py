@@ -2827,3 +2827,266 @@ def test_drain_still_fails_closed_on_dead_worker_without_matching_terminal_marke
         with pytest.raises(RuntimeError, match="un-drainable status running"):
             promotion.qualify_and_drain_incumbent_writers({"paths": {"state_file": str(state)}})
 
+
+
+# The runner stands in for .orchestrator/worker_runner.py: the recovery scan
+# identifies it by cmdline plus ORCH_* environment, and the drain needs its
+# readiness and planned-SIGTERM terminal markers.
+_ADOPTABLE_RUNNER = """
+import json, os, signal, sys, time
+from datetime import datetime, timedelta, timezone
+marker_path, state_path, runtime = sys.argv[1], sys.argv[2], json.loads(sys.argv[3])
+
+def now(offset=0):
+    value = datetime.now(timezone.utc) + timedelta(seconds=offset)
+    return value.isoformat().replace("+00:00", "Z")
+
+marker = {"run_id": os.environ["ORCH_RUN_ID"], "pid": os.getpid(),
+          "task_id": os.environ["ORCH_TASK_ID"], "agent": os.environ["ORCH_AGENT_ID"],
+          "status": "running", "status_command_runtime": runtime, "started_at": now(2)}
+
+def publish():
+    with open(marker_path + ".tmp", "w") as handle:
+        json.dump(marker, handle)
+    os.replace(marker_path + ".tmp", marker_path)
+
+def terminate(signum, frame):
+    with open(state_path) as handle:
+        receipt = json.load(handle)["promotion"]["receipts"][marker["run_id"]]
+    marker.update(status="terminated", signal=15, exit_code=143, finished_at=now(),
+                  promotion_drain_digest=receipt["digest"])
+    publish()
+    os._exit(143)
+
+signal.signal(signal.SIGTERM, terminate)
+publish()
+time.sleep(120)
+"""
+
+
+def _promote_over_adoptable_dispatch(report_path: str, mode: str) -> None:
+    """Child-process body: promote while one launch intent still needs adoption."""
+
+    import threading
+
+    import common
+    import runtime_state
+    import supervisor
+    import test_supervisor_recovery_process_e2e as e2e
+
+    fixture = e2e.SupervisorRecoveryProcessE2ETests()
+    fixture.setUp()
+    try:
+        config = fixture.config
+        # ai_status.py only reads the production runtime-state location.
+        runtime_dir = fixture.status_root / ".orchestrator" / "worker-runtime"
+        runtime_dir.mkdir()
+        config["paths"]["state_file"] = str(runtime_dir / "state.json")
+        config["paths"]["approval_queue"] = str(runtime_dir / "approval-queue.json")
+        (runtime_dir / "approval-queue.json").write_text('{"version":2,"pending":[],"history":[]}\n')
+        fixture.config_path.write_text(json.dumps(config) + "\n")
+        task = fixture.task
+        task["status"] = "todo"
+        fixture.status.update(sprint="adoption", objective="adoption", agents=[])
+        supervisor.rewrite_task_state_store.append_state_commit(
+            config["task_state_store"]["event_log"], fixture.status, source="adoption-seed"
+        )
+        Path(config["paths"]["status_file"]).write_text(json.dumps(fixture.status) + "\n")
+
+        incumbent_root = fixture.command_root
+        candidate_root = fixture.temp_root / "candidate-runtime"
+        _git(fixture.temp_root, "clone", "--quiet", "--no-hardlinks", str(incumbent_root), str(candidate_root))
+        _git(candidate_root, "remote", "set-url", "origin", "https://github.com/ajoe734/pantheon.git")
+        _git(candidate_root, "update-ref", "refs/remotes/origin/dev", "HEAD")
+        head = _git(incumbent_root, "rev-parse", "HEAD")
+        issued = common.status_command_runtime_record_from_env(
+            common.status_command_runtime_env(config)
+        )
+        # The promotion runs candidate code; the adopted worker keeps the
+        # incumbent's command runtime.
+        common.ROOT = candidate_root
+
+        run_id, event_id = "run-adopted", "evt-adopted"
+        metadata = {
+            "task_generation": 1,
+            "workspace_path": str(fixture.workspace),
+            "workspace_repository_id": "pantheon",
+            "status_root": str(fixture.status_root),
+            "status_command_runtime": issued,
+        }
+        event = {
+            "event_id": event_id,
+            "task_id": "TASK-1",
+            "task_generation": 1,
+            "target_agent": "codex",
+            "target_display_name": "Codex",
+            "provider": "codex",
+            "reason": supervisor.REASON_OWNED_READY,
+        }
+        state = fixture.state
+        runtime_state.store_queue_event(state, {
+            **event, "event_key": event_id, "key": event_id, "delivery_endpoint_id": "codex",
+            "message": "adoption", "created_at": supervisor.utc_now(),
+        })
+        state.setdefault("worker_worktrees", {}).setdefault("leases", {})["TASK-1"] = {
+            "task_id": "TASK-1",
+            "status_root": str(fixture.status_root),
+            "repository_id": "pantheon",
+            "path": str(fixture.workspace),
+        }
+        state.setdefault("supervisor", {})["runtime_phase_reservations"] = {
+            "process_queue": {
+                "token": "adoption-token",
+                "status": "active",
+                "launch_intent": {
+                    "schema_version": 1,
+                    "status": "prepared",
+                    "prepared_at": supervisor.utc_now(),
+                    "prepared_epoch_seconds": time.time(),
+                    "task_id": "TASK-1",
+                    "task_generation": 1,
+                    "queue_event_id": event_id,
+                    "agent_id": "codex",
+                    "provider": "codex",
+                    "attempt_count": 1,
+                    "request_snapshot": {
+                        "agent_id": "codex", "provider": "codex", "task_id": "TASK-1",
+                        "reason": supervisor.REASON_OWNED_READY, "task_generation": 1,
+                        "metadata": metadata,
+                    },
+                    "event": event,
+                },
+            }
+        }
+        runtime_state.save_runtime_state(config, state)
+
+        runner = fixture.workspace / ".orchestrator" / "worker_runner.py"
+        runner.parent.mkdir()
+        runner.write_text(_ADOPTABLE_RUNNER)
+        marker_path = supervisor.worker_runtime_paths(config, run_id)["status_path"]
+        marker_path.parent.mkdir(parents=True, exist_ok=True)
+        worker = subprocess.Popen(
+            [sys.executable, str(runner), str(marker_path), str(config["paths"]["state_file"]), json.dumps(issued)],
+            env={**os.environ, "ORCH_TASK_ID": "TASK-1", "ORCH_AGENT_ID": "codex",
+                 "ORCH_PROVIDER": "codex", "ORCH_RUN_ID": run_id},
+            start_new_session=True,
+        )
+        threading.Thread(target=worker.wait, daemon=True).start()
+        fixture.processes.append(worker)
+        deadline = time.monotonic() + 10
+        while not marker_path.exists() and time.monotonic() < deadline:
+            time.sleep(0.05)
+        if not marker_path.exists():
+            pytest.fail("runner never published its marker")
+
+        live_config = fixture.runtime_root / "live.json"
+        live_config.write_text(json.dumps(config))
+        identities = {
+            "incumbent": {"root": str(incumbent_root), "head": head},
+            "candidate": {"root": str(candidate_root), "head": head},
+        }
+        launches: list[int] = []
+
+        def launch(*_args: object, **_kwargs: object) -> int:
+            launches.append(42)
+            if mode == "candidate_launch_fails" and len(launches) == 1:
+                raise RuntimeError("candidate did not start")
+            return 42
+
+        if mode == "status_command_hangs":
+            hanging = fixture.temp_root / "hanging_status.py"
+            hanging.write_text("import time\ntime.sleep(600)\n")
+            real_context = supervisor.status_command_subprocess_context
+            supervisor.status_command_subprocess_context = (
+                lambda *a, **k: (hanging, real_context(*a, **k)[1])
+            )
+            supervisor.STATUS_COMMAND_TIMEOUT_SECONDS = 2.0
+
+        with mock.patch.multiple(
+            promotion,
+            render_v2_config=lambda *_a, **_k: (json.loads(json.dumps(config)), identities["candidate"]),
+            supervisor_launch_environment=lambda *_a, **_k: {},
+            seal_command_runtime=lambda *_a, **_k: {},
+            verify_worker_sandbox=lambda *_a, **_k: {},
+            qualify_incumbent_identity=lambda *_a, **_k: identities["incumbent"],
+            stop_existing_supervisor=lambda *_a, **_k: 41,
+            launch_v2_supervisor=launch,
+            verify_promotion_health=lambda *_a, **_k: {},
+            sync_coordination_root_code=lambda *_a, **_k: {},
+        ):
+            result = promotion._replace_supervisor_locked(
+                candidate_root,
+                status_root=fixture.status_root,
+                live_config_path=live_config,
+                python_executable=Path(sys.executable),
+                termination_timeout=15,
+            )
+        final = runtime_state.load_runtime_state(config)
+        log_file = Path(config["paths"]["activity_log"])
+        activity = [
+            json.loads(line)
+            for line in (log_file.read_text().splitlines() if log_file.exists() else [])
+        ]
+        Path(report_path).write_text(json.dumps({
+            "outcome": result["outcome"],
+            "error": result.get("error"),
+            "restarted_pid": result.get("restarted_pid"),
+            "launches": len(launches),
+            "syncs": result.get("adopted_dispatch_syncs"),
+            "drained": result.get("writer_drain", {}).get("drained_run_ids"),
+            "task_status": supervisor.load_status(config)["tasks"][0]["status"],
+            "workers": sorted(final["workers"]),
+            "reservations": final.get("supervisor", {}).get("runtime_phase_reservations", {}),
+            "activity": activity,
+        }))
+    finally:
+        fixture.doCleanups()
+
+
+@pytest.mark.parametrize("mode", ["launches", "candidate_launch_fails", "status_command_hangs"])
+def test_promotion_adoption_does_not_deadlock_on_dispatch_status_sync(
+    tmp_path: Path, mode: str
+) -> None:
+    """Real admission file lock, real ai_status.py child, bounded wall clock."""
+
+    report = tmp_path / "report.json"
+    env = {k: v for k, v in os.environ.items() if not k.startswith(("PANTHEON_", "AI_", "ORCH_"))}
+    repository = Path(__file__).resolve().parent.parent
+    env["PYTHONPATH"] = os.pathsep.join(str(repository / part) for part in ("scripts", ".orchestrator", ""))
+    env["TMPDIR"] = str(tmp_path)
+    log_path = tmp_path / "child.log"
+    with log_path.open("w") as log:
+        child = subprocess.Popen(
+            [sys.executable, "-c",
+             "import sys, test_promote_supervisor_runtime as t; t._promote_over_adoptable_dispatch(*sys.argv[1:])",
+             str(report), mode],
+            cwd=repository, env=env, stdout=log, stderr=subprocess.STDOUT, start_new_session=True,
+        )
+        try:
+            returncode = child.wait(timeout=90)
+        except subprocess.TimeoutExpired:
+            os.killpg(child.pid, signal.SIGKILL)
+            child.wait(timeout=10)
+            pytest.fail("promotion deadlocked while adopting a dispatched worker")
+    assert returncode == 0, log_path.read_text()
+    observed = json.loads(report.read_text())
+    types = [entry["type"] for entry in observed["activity"]]
+    failures = [e["message"] for e in observed["activity"] if e["type"].endswith("sync_failed")]
+    assert observed["workers"] == ["run-adopted"]
+    assert observed["drained"] == ["run-adopted"]
+    assert observed["reservations"] == {}
+    assert types.count("worker_launch_recovered") == 1
+    assert "task_dispatch_synced" not in types, "status child ran under admission"
+    assert len(observed["syncs"]) == 1
+    if mode == "candidate_launch_fails":
+        assert observed["outcome"] == "failed"
+        assert (observed["restarted_pid"], observed["launches"]) == (42, 2)
+    else:
+        assert observed["outcome"] == "launched", observed["error"]
+    if mode == "status_command_hangs":
+        assert len(failures) == 1 and "timed out" in failures[0], failures
+        assert observed["task_status"] == "todo"
+    else:
+        assert not failures, "\n".join(failures)
+        assert types.count("task_dispatch_batch_synced") == 1
+        assert observed["task_status"] == "in_progress"

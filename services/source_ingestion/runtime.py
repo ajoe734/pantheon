@@ -15,18 +15,23 @@ import json
 import logging
 import os
 import re
+import sys
 import threading
 import time
 import urllib.parse
+import uuid
+import weakref
 from contextlib import ExitStack
 from datetime import datetime, timedelta, timezone
 from hashlib import sha256
 from pathlib import Path
-from typing import Any, Iterable, Iterator, Mapping
+from types import SimpleNamespace
+from typing import Any, Callable, Iterable, Iterator, Mapping
 from .tw_close_reconcile import COLLECTOR_PRICE_HISTORY_SOURCE_IDS
 
 from fastapi import HTTPException
 
+from services.external_egress import allowed_hosts as egress_allowed_hosts, resolve_mode as resolve_egress_mode
 from services.foundation import (
     ActorRef,
     ActorType,
@@ -413,13 +418,26 @@ class _StatCachedConnectorScheduleStore(JsonlConnectorScheduleStore):
 _INSTRUMENT_AUTHORITY_LOCK = threading.RLock()
 _INSTRUMENT_AUTHORITY_FILE_CACHE_MAX = 16384
 _RunPairs = tuple[tuple[str, str], ...]
-_INSTRUMENT_AUTHORITY_FILE_CACHE: dict[tuple[str, int, int, int], tuple[_RunPairs, str]] = {}
+_INSTRUMENT_AUTHORITY_FILE_CACHE: dict[tuple[str, int, int, int, int], tuple[_RunPairs, str]] = {}
 _INSTRUMENT_AUTHORITY_ROOT_CACHE: dict[tuple[str, bool], tuple[Any, dict[str, tuple[str, ...]]]] = {}
-_RunSignature = tuple[str, int, str]  # relative name, byte count, SHA-256
-# Keep stat hints process-local. Only content signatures reach the persisted summary.
-_INSTRUMENT_AUTHORITY_MANIFEST_COVERAGE: dict[
-    tuple[str, str], tuple[tuple[tuple[str, int, int, int], ...], tuple[_RunSignature, ...]]
-] = {}
+# relative name, byte count, SHA-256, then mtime_ns, ctime_ns, inode when the identity is trusted
+_RunSignature = tuple[Any, ...]
+# Unused since the summary records file identities itself; the name stays because
+# tests/test_cold_start_stage_bounds.py clears it.
+_INSTRUMENT_AUTHORITY_MANIFEST_COVERAGE: dict[Any, Any] = {}
+# A file changed this recently may be changed again within the same filesystem timestamp tick, leaving its identity
+# as it was.  Its identity is not trusted yet: the content is read again until the last change is this old.
+_INSTRUMENT_AUTHORITY_RACY_NS = 2_000_000_000
+
+
+def _run_file_signature(path: Path) -> tuple[str, int, int, int, int]:
+    """``(path, inode, mtime_ns, size, ctime_ns)``.  ctime cannot be set back, unlike mtime."""
+    st = path.stat()
+    return (str(path), st.st_ino, st.st_mtime_ns, st.st_size, st.st_ctime_ns)
+
+
+def _run_file_is_settled(signature: tuple[str, int, int, int, int]) -> bool:
+    return time.time_ns() - signature[4] >= _INSTRUMENT_AUTHORITY_RACY_NS
 
 
 def _scan_run_file_symbols(path: Path) -> tuple[tuple[str, str], ...]:
@@ -445,17 +463,17 @@ class _DigestReader(io.RawIOBase):
 def _scan_run_file_symbols_checked(path: Path) -> tuple[_RunPairs, str | None]:
     """Return symbols and the digest from the same read. Partial reads have no digest."""
     try:
-        st = path.stat()
+        cache_key = _run_file_signature(path)
     except OSError:
         return (), None
-    cache_key = (str(path), st.st_ino, st.st_mtime_ns, st.st_size)
+    settled = _run_file_is_settled(cache_key)
     with _INSTRUMENT_AUTHORITY_LOCK:
         cached = _INSTRUMENT_AUTHORITY_FILE_CACHE.get(cache_key)
         if cached is not None:
             return cached
     pairs: set[tuple[str, str]] = set()
     _INSTRUMENT_AUTHORITY_SCAN_COUNTER["files"] += 1
-    _INSTRUMENT_AUTHORITY_SCAN_COUNTER["bytes"] += st.st_size
+    _INSTRUMENT_AUTHORITY_SCAN_COUNTER["bytes"] += cache_key[3]
     try:
         with ExitStack() as stack:
             raw = stack.enter_context(path.open("rb"))
@@ -474,6 +492,8 @@ def _scan_run_file_symbols_checked(path: Path) -> tuple[_RunPairs, str | None]:
     except (OSError, ValueError, EOFError):
         return (), None
     result = tuple(sorted(pairs)), reader.digest.hexdigest()
+    if not settled:
+        return result
     with _INSTRUMENT_AUTHORITY_LOCK:
         if len(_INSTRUMENT_AUTHORITY_FILE_CACHE) >= _INSTRUMENT_AUTHORITY_FILE_CACHE_MAX:
             _INSTRUMENT_AUTHORITY_FILE_CACHE.clear()
@@ -482,9 +502,11 @@ def _scan_run_file_symbols_checked(path: Path) -> tuple[_RunPairs, str | None]:
 
 
 # Process-lifetime count of run files (and bytes) decoded by the authority scan. The streaming
-# content checks of normalized files without a dataset manifest do not decode JSON.
-_INSTRUMENT_AUTHORITY_SCAN_COUNTER: dict[str, int] = {"files": 0, "bytes": 0}
-_INSTRUMENT_AUTHORITY_SUMMARY_SCHEMA = "source_ingest_instrument_authority_summary.v2"
+# content checks of normalized files without a dataset manifest do not decode JSON.  ``hashed_*`` count the run files
+# read only to check their content against the summary.
+_INSTRUMENT_AUTHORITY_SCAN_COUNTER: dict[str, int] = {"files": 0, "bytes": 0, "hashed_files": 0, "hashed_bytes": 0}
+_INSTRUMENT_AUTHORITY_SUMMARY_SCHEMA = "source_ingest_instrument_authority_summary.v3"
+_INSTRUMENT_AUTHORITY_SUMMARY_SCHEMA_V2 = "source_ingest_instrument_authority_summary.v2"
 _INSTRUMENT_AUTHORITY_SUMMARY_PATHS: dict[str, Path] = {}
 _INSTRUMENT_AUTHORITY_SUMMARIES: dict[str, "_InstrumentAuthoritySummary"] = {}
 _INSTRUMENT_AUTHORITY_LAST_STATS: dict[str, dict[str, Any]] = {}
@@ -519,14 +541,16 @@ def _is_nonneg_int(value: Any) -> bool:
 class _InstrumentAuthoritySummary:
     """Bounded persisted summary of the run-file instrument authority scan (SOURCE-INGEST-COLD-START-BOUNDED-20261130).
 
-    One entry per ``normalized/<dataset>/date=*`` directory the scan had to read: the directory's run-file
-    signatures ``(name, size, SHA-256)`` and the canonical symbols found in it, as indices into one shared
-    symbol table.  A cold start reuses an entry only when the directory's files are exactly the recorded ones, so
-    only changed directories require JSON decoding after the streaming hash pass; the result is the same union a
-    full read gives.  Missing, unreadable, corrupt or foreign summaries fall back to the full read and log why.
+    One entry per ``normalized/<dataset>/date=*`` directory the scan had to read: one record per run file
+    ``(name, size, SHA-256[, mtime_ns, ctime_ns, inode])`` and the canonical symbols found in the directory, as
+    indices into one shared symbol table.  A file whose size, mtime, ctime and inode are the recorded ones keeps its
+    recorded hash without being read; any other file is hashed again.  A cold start reuses an entry only when the
+    directory's names, sizes and hashes are exactly the recorded ones, so only changed directories require JSON
+    decoding; the result is the same union a full read gives.  The last three fields are absent for a file that was
+    still recently changed when recorded (and in v2 summaries), which is then hashed again.  Missing, unreadable, corrupt or foreign summaries fall back to the full read and log why.
     Cadence: rewritten atomically (temp file + rename) after a scan that read at least one directory or saw one
-    disappear.  Cap: one entry per date directory present in the store; directories that are gone are dropped on
-    the next write.  Size: about 5 bytes per (date, symbol) plus about 100 bytes per run file.
+    disappear, or recorded a new file identity.  Cap: one entry per date directory present in the store; directories that are gone are dropped on
+    the next write.  Size: about 5 bytes per (date, symbol) plus about 160 bytes per run file.
     """
 
     def __init__(self, root: str, path: Path) -> None:
@@ -551,7 +575,9 @@ class _InstrumentAuthoritySummary:
             return summary
         try:
             doc = json.loads(raw)
-            if not isinstance(doc, dict) or doc.get("schema_version") != _INSTRUMENT_AUTHORITY_SUMMARY_SCHEMA:
+            # v2 records carry no file identity; they are hashed once and rewritten as v3 without decoding.
+            accepted = (_INSTRUMENT_AUTHORITY_SUMMARY_SCHEMA, _INSTRUMENT_AUTHORITY_SUMMARY_SCHEMA_V2)
+            if not isinstance(doc, dict) or doc.get("schema_version") not in accepted:
                 raise ValueError("schema_version")
             if doc.get("root", root) != root:
                 raise ValueError("root")
@@ -568,10 +594,11 @@ class _InstrumentAuthoritySummary:
                 raw_files, raw_indices = entry["files"], entry["symbols"]
                 if not isinstance(raw_files, list) or not all(
                     isinstance(f, list)
-                    and len(f) == 3
+                    and len(f) in (3, 6)
                     and isinstance(f[0], str)
                     and _is_nonneg_int(f[1])
                     and isinstance(f[2], str) and re.fullmatch("[a-f0-9]{64}", f[2])
+                    and all(_is_nonneg_int(value) for value in f[3:])
                     for f in raw_files
                 ):
                     raise ValueError("files")
@@ -581,7 +608,7 @@ class _InstrumentAuthoritySummary:
                     _is_nonneg_int(i) and i < len(symbols) for i in raw_indices
                 ):
                     raise ValueError("symbols")
-                files = tuple((f[0], f[1], f[2]) for f in raw_files)
+                files = tuple(tuple(f) for f in raw_files)
                 dates[name] = (files, frozenset(symbols[i] for i in raw_indices))
         except (ValueError, TypeError, KeyError, IndexError, AttributeError, OverflowError, RecursionError) as exc:
             reason = str(exc) if isinstance(exc, ValueError) and str(exc).isidentifier() else type(exc).__name__
@@ -603,9 +630,14 @@ class _InstrumentAuthoritySummary:
             }
         )
 
+    def recorded_files(self, name: str) -> dict[str, tuple[Any, ...]]:
+        entry = self.dates.get(name)
+        return {f[0]: f for f in entry[0]} if entry is not None else {}
+
     def lookup(self, name: str, files: tuple[_RunSignature, ...]) -> frozenset[str] | None:
+        """The symbols of ``name`` when its names, sizes and hashes are the recorded ones."""
         hit = self.dates.get(name)
-        if hit is not None and hit[0] == files:
+        if hit is not None and tuple(f[:3] for f in hit[0]) == tuple(f[:3] for f in files):
             return hit[1]
         return None
 
@@ -691,10 +723,10 @@ def _single_root_instrument_authority(root: Path, *, from_bars: bool) -> dict[st
         dir_files = []
         for path in sorted(directory.glob("*.jsonl*")):
             try:
-                st = path.stat()
+                signature = _run_file_signature(path)
             except OSError:
                 continue
-            dir_files.append((path, (str(path), st.st_ino, st.st_mtime_ns, st.st_size)))
+            dir_files.append((path, signature))
         if dir_files:
             scan_dirs.append((directory.name, dir_files))
 
@@ -720,6 +752,7 @@ def _single_root_instrument_authority(root: Path, *, from_bars: bool) -> dict[st
         "summary_hit_dates": summary_hits,
         "files_read": _INSTRUMENT_AUTHORITY_SCAN_COUNTER["files"] - scanned_before["files"],
         "bytes_read": _INSTRUMENT_AUTHORITY_SCAN_COUNTER["bytes"] - scanned_before["bytes"],
+        **{key: _INSTRUMENT_AUTHORITY_SCAN_COUNTER[key] - scanned_before[key] for key in ("hashed_files", "hashed_bytes")},
         "summary": summary.status if summary is not None else "not_registered",
         "summary_write_error": summary.write_error if summary is not None else None,
     }
@@ -730,50 +763,63 @@ def _single_root_instrument_authority(root: Path, *, from_bars: bool) -> dict[st
     return res_run
 
 
+def _run_file_record(
+    path: Path, signature: tuple[str, int, int, int, int], digest: str, settled: bool
+) -> tuple[Any, ...]:
+    """The summary record of ``path``.  Identity is kept only if the file did not change around the read."""
+    _, inode, mtime_ns, size, ctime_ns = signature
+    try:
+        trusted = settled and _run_file_signature(path) == signature
+    except OSError:
+        trusted = False
+    return (path.name, size, digest, mtime_ns, ctime_ns, inode) if trusted else (path.name, size, digest)
+
+
 def _scan_dirs_with_summary(
-    scan_dirs: list[tuple[str, list[tuple[Path, tuple[str, int, int, int]]]]],
+    scan_dirs: list[tuple[str, list[tuple[Path, tuple[str, int, int, int, int]]]]],
     summary: "_InstrumentAuthoritySummary | None",
     found_run: dict[str, set[str]],
 ) -> int:
-    """Verify a saved date by hash. A new date is hashed during the symbol scan."""
+    """Read only run files whose identity is not the recorded one.  A new date is hashed during the symbol scan."""
     from .daily_bars_store import file_sha256
 
     summary_hits = 0
     for name, dir_files in scan_dirs:
-        hints = tuple(sig for _, sig in dir_files)
         canonicals = None
-        persisted_files = None
         if summary is not None and name in summary.dates:
-            with _INSTRUMENT_AUTHORITY_LOCK:
-                previous = _INSTRUMENT_AUTHORITY_MANIFEST_COVERAGE.get((summary.root, name))
-            if previous and previous[0] == hints:
-                persisted_files = previous[1]
-            else:
-                try:
-                    persisted_files = tuple((p.name, sig[3], file_sha256(p)) for p, sig in dir_files)
-                except OSError:
-                    pass
-            if persisted_files:
-                canonicals = summary.lookup(name, persisted_files)
+            recorded = summary.recorded_files(name)
+            records = []
+            try:
+                for p, signature in dir_files:
+                    _, inode, mtime_ns, size, ctime_ns = signature
+                    known = recorded.get(p.name)
+                    if known and known[1] == size and known[3:] == (mtime_ns, ctime_ns, inode):
+                        records.append(known)
+                    else:
+                        settled = _run_file_is_settled(signature)
+                        records.append(_run_file_record(p, signature, file_sha256(p), settled))
+                        _INSTRUMENT_AUTHORITY_SCAN_COUNTER["hashed_files"] += 1
+                        _INSTRUMENT_AUTHORITY_SCAN_COUNTER["hashed_bytes"] += size
+            except OSError:
+                pass
+            if len(records) == len(dir_files):
+                canonicals = summary.lookup(name, tuple(records))
+                if canonicals is not None:
+                    summary.put(name, tuple(records), canonicals)  # keeps newly confirmed identities
         if canonicals is not None:
             summary_hits += 1
         else:
             found: set[str] = set()
-            signatures = []
-            for p, sig in dir_files:
+            records = []
+            for p, signature in dir_files:
+                settled = _run_file_is_settled(signature)
                 pairs, digest = _scan_run_file_symbols_checked(p)
                 if digest is not None:
-                    signatures.append((p.name, sig[3], digest))
+                    records.append(_run_file_record(p, signature, digest, settled))
                 found.update(canonical for _, canonical in pairs)
             canonicals = frozenset(found)
-            persisted_files = tuple(signatures) if len(signatures) == len(dir_files) else None
-            if summary and persisted_files:
-                summary.put(name, persisted_files, canonicals)
-        if summary and persisted_files:
-            with _INSTRUMENT_AUTHORITY_LOCK:
-                if len(_INSTRUMENT_AUTHORITY_MANIFEST_COVERAGE) >= _INSTRUMENT_AUTHORITY_FILE_CACHE_MAX:
-                    _INSTRUMENT_AUTHORITY_MANIFEST_COVERAGE.clear()
-                _INSTRUMENT_AUTHORITY_MANIFEST_COVERAGE[(summary.root, name)] = (hints, persisted_files)
+            if summary and records and len(records) == len(dir_files):
+                summary.put(name, tuple(records), canonicals)
         for canonical in canonicals:
             found_run.setdefault(canonical.rsplit(".", 1)[0], set()).add(canonical)
     return summary_hits
@@ -866,6 +912,156 @@ _collector_bundle_mod.stored_instrument_authority = _cached_stored_instrument_au
 _IngestPipelineService_mod.resolve_pending_dlq_for_completed_frontiers = (  # type: ignore[method-assign]
     _fast_resolve_pending_dlq_for_completed_frontiers
 )
+
+
+# Bounded refresh posture (TW-REFRESH-KEEP-STEADY-SOURCE-INGEST-SERVING-20261225). A bounded Taiwan refresh
+# changes these settings of the running process instead of recreating its container, so the API keeps serving.
+# The files live in the container's private filesystem (writing them needs docker access); nothing is exposed over HTTP.
+RUNTIME_POSTURE_DIR_ENV = "SOURCE_INGEST_RUNTIME_POSTURE_DIR"
+RUNTIME_POSTURE_KEYS = frozenset(
+    {
+        "PANTHEON_EXTERNAL_EGRESS",
+        "PANTHEON_EXTERNAL_EGRESS_ALLOWED_HOSTS",
+        "FINMIND_API_TOKEN",
+        "SOURCE_INGEST_MAX_RECORDS",
+        "SOURCE_INGEST_ACTIVE_PAPER_SYMBOLS",
+    }
+)
+RUNTIME_POSTURE_TTL_SECONDS = 6 * 3600
+RUNTIME_POSTURE_ACK_SECONDS = 180.0
+
+
+def _write_private_json(path: Path, payload: Mapping[str, Any]) -> None:
+    tmp = path.with_name(f"{path.name}.{uuid.uuid4().hex}.tmp")
+    with os.fdopen(os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "w", encoding="utf-8") as handle:
+        json.dump(payload, handle)
+    os.replace(tmp, path)
+
+
+def _read_json_object(path: Path) -> dict[str, Any] | None:
+    """The object in ``path``; ``None`` when there is no file, ``{}`` when it is not a JSON object."""
+    try:
+        value = json.loads(path.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return None
+    except ValueError:
+        return {}
+    return value if isinstance(value, dict) else {}
+
+
+class RuntimePosture:
+    """Applies ``posture.json`` to this process's environment and reverts it when the file goes or expires.
+
+    ``applied.json`` acknowledges the applied posture id (``null`` = the values the process started with).
+    Values are never logged.
+    """
+
+    def __init__(self, directory: str | Path, *, on_change: Callable[[], None], clock: Callable[[], float] = time.time):
+        self.directory = Path(directory)
+        self.directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+        self.posture_path = self.directory / "posture.json"
+        self.applied_path = self.directory / "applied.json"
+        self._on_change = on_change
+        self._clock = clock
+        self._originals: dict[str, str | None] = {}
+        self._seen_id: str | None = None
+        self.applied_path.unlink(missing_ok=True)
+
+    def sync(self) -> None:
+        posture = _read_json_object(self.posture_path)
+        if posture is not None:
+            expires_at = posture.get("expires_at")
+            if not isinstance(expires_at, (int, float)) or expires_at <= self._clock():
+                logging.getLogger(__name__).warning("runtime posture expired or has no expiry; reverting")
+                self.posture_path.unlink(missing_ok=True)
+                posture = None
+        posture_id = None if posture is None else str(posture.get("id") or "invalid")
+        if posture_id == self._seen_id and self.applied_path.exists():
+            return
+        ack: dict[str, Any] = {"id": posture_id}
+        try:
+            self._revert()
+            if posture is not None:
+                self._apply(posture.get("env"))
+        except Exception as exc:  # noqa: BLE001 - an unusable posture must leave the started values in force
+            ack["error"] = type(exc).__name__
+            logging.getLogger(__name__).error("runtime posture not applied: %s", type(exc).__name__)
+            self._revert()
+        self._seen_id = posture_id
+        _write_private_json(self.applied_path, ack)
+
+    def _apply(self, env: Any) -> None:
+        if not isinstance(env, dict) or not set(env) <= RUNTIME_POSTURE_KEYS:
+            raise ValueError("unsupported posture keys")
+        if not all(isinstance(value, str) for value in env.values()):
+            raise ValueError("posture values must be strings")
+        if resolve_egress_mode(env) != "allowlist" or not egress_allowed_hosts(env):
+            raise ValueError("posture needs an exact egress allowlist")
+        if int(env.get("SOURCE_INGEST_MAX_RECORDS") or 0) < 1:
+            raise ValueError("posture needs a positive record cap")
+        self._originals = {key: os.environ.get(key) for key in env}
+        os.environ.update(env)
+        self._on_change()
+
+    def _revert(self) -> None:
+        if not self._originals:
+            return
+        for key, value in self._originals.items():
+            if value is None:
+                os.environ.pop(key, None)
+            else:
+                os.environ[key] = value
+        self._originals = {}
+        self._on_change()
+
+    def start(self, interval_seconds: float = 1.0) -> None:
+        ref = weakref.ref(self)
+
+        def loop() -> None:
+            while True:
+                time.sleep(interval_seconds)
+                posture = ref()
+                if posture is None:
+                    return
+                try:
+                    posture.sync()
+                except Exception as exc:  # noqa: BLE001 - the watcher must outlive one bad read
+                    logging.getLogger(__name__).error("runtime posture sync failed: %s", type(exc).__name__)
+                del posture
+
+        threading.Thread(target=loop, name="runtime-posture", daemon=True).start()
+
+
+def runtime_posture_client(
+    operation: str, *, stdin: Any = None, ack_seconds: float = RUNTIME_POSTURE_ACK_SECONDS
+) -> int:
+    """``apply`` (environment JSON on stdin) or ``clear``, run beside the serving process; 0 once acknowledged."""
+    directory = Path(os.environ[RUNTIME_POSTURE_DIR_ENV])
+    posture_path, applied_path = directory / "posture.json", directory / "applied.json"
+    posture_id: str | None = None
+    if operation == "apply":
+        posture_id = uuid.uuid4().hex
+        env = json.load(stdin if stdin is not None else sys.stdin)
+        _write_private_json(
+            posture_path, {"id": posture_id, "env": env, "expires_at": time.time() + RUNTIME_POSTURE_TTL_SECONDS}
+        )
+    elif operation == "clear":
+        posture_path.unlink(missing_ok=True)
+    else:
+        raise ValueError("operation must be apply or clear")
+    deadline = time.monotonic() + ack_seconds
+    while True:
+        ack = _read_json_object(applied_path)
+        if ack and "id" in ack and ack["id"] == posture_id:
+            if "error" not in ack:
+                return 0
+            break
+        if time.monotonic() >= deadline:
+            break
+        time.sleep(0.2)
+    if operation == "apply":
+        posture_path.unlink(missing_ok=True)
+    return 1
 
 
 class SourceIngestionRuntime:
@@ -1069,9 +1265,7 @@ class SourceIngestionRuntime:
         self._cached_freshness_key: Any | None = None
         self._cached_freshness_group: dict[str, Any] | None = None
         self._cached_provider_examples: list[dict[str, Any]] | None = None
-        self._evidence_pg_initialized_repo_id: int | None = None
-        self._evidence_pg_last_append_id: int = 0
-        self._evidence_pg_last_count: int = 0
+        self._latest_record_scan_count = 0
         self._run_winner_records: dict[str, tuple[str, SourceRecord]] = {}
         self._latest_record_cache_key: Any | None = None
         self._latest_record_cache_records: tuple[SourceRecord, ...] = ()
@@ -1104,7 +1298,19 @@ class SourceIngestionRuntime:
         start_queue_check = getattr(self.distillation_job_queue, "start_integrity_check", None)
         if start_queue_check is not None:
             start_queue_check()
+        # Last: the first sync re-reads the settings above when a posture outlived a process restart.
+        posture_dir = os.getenv(RUNTIME_POSTURE_DIR_ENV, "").strip()
+        if posture_dir:
+            self.runtime_posture = RuntimePosture(posture_dir, on_change=self._reload_posture_settings)
+            self.runtime_posture.sync()
+            self.runtime_posture.start()
         startup.total("runtime")
+
+    def _reload_posture_settings(self) -> None:
+        """Redo what start-up derives from the posture keys: the record cap and FinMind credential presence."""
+        self.MAX_RECORDS_PER_JOB = int(os.getenv("SOURCE_INGEST_MAX_RECORDS", "100"))
+        self._last_import_input_digest = None
+        self.import_configured_connectors_if_changed()
 
     def import_configured_connectors_if_changed(self, *, force: bool = False) -> Any | None:
         """Guarded startup/change import of configured connectors into SourceManagementStore (SD-SRCM § 10.1)."""
@@ -2696,100 +2902,39 @@ class SourceIngestionRuntime:
                 }
         return None
 
-    def _sync_and_list_source_records(self) -> Sequence[SourceRecord]:
-        from services.knowledge.evidence import InMemoryEvidenceRepository
+    def _pg_source_owner(self) -> Any | None:
+        """The evidence repository when latest records must be chosen from its PostgreSQL table, else None."""
         from .pg_store import PostgresSourceEvidenceRepository
 
         repo = self.evidence_repository
-        cls_method = getattr(type(repo), "list_source_records", None)
         if (
-            "list_source_records" in getattr(repo, "__dict__", {})
-            or not hasattr(repo, "_source_records")
-            or cls_method not in (
-                InMemoryEvidenceRepository.list_source_records,
-                PostgresSourceEvidenceRepository.list_source_records,
-            )
+            getattr(type(repo), "list_source_records", None) is PostgresSourceEvidenceRepository.list_source_records
+            and "list_source_records" not in getattr(repo, "__dict__", {})
         ):
-            return tuple(repo.list_source_records())
+            return repo
+        return None
 
-        if cls_method is PostgresSourceEvidenceRepository.list_source_records and hasattr(repo, "_get_connection"):
-            rel_name = getattr(repo, "table", "")
-            try:
-                with repo._get_connection() as conn:
-                    meta_row = conn.execute(
-                        f"SELECT COALESCE(MAX(append_id), 0), COUNT(*) FROM {rel_name} WHERE record_type = %s",
-                        ("source_record",),
-                    ).fetchone()
-                    if isinstance(meta_row, (tuple, list)) and len(meta_row) >= 2:
-                        max_append_id = int(meta_row[0])
-                        db_count = int(meta_row[1])
-                    elif isinstance(meta_row, Mapping) and len(meta_row) >= 2:
-                        vals = list(meta_row.values())
-                        max_append_id = int(vals[0])
-                        db_count = int(vals[1])
-                    else:
-                        raise ValueError("unexpected metadata row format")
-
-                    by_tenant_count = len(getattr(repo, "_source_records_by_tenant", ()) or ())
-                    if self._evidence_pg_initialized_repo_id != id(repo):
-                        if len(repo._source_records) == db_count or by_tenant_count == db_count:
-                            self._evidence_pg_last_append_id = max_append_id
-                            self._evidence_pg_last_count = db_count
-                            self._evidence_pg_initialized_repo_id = id(repo)
-                        else:
-                            rows = conn.execute(
-                                f"SELECT append_id, payload FROM {rel_name} WHERE record_type = %s ORDER BY append_id ASC",
-                                ("source_record",),
-                            ).fetchall()
-                            for row in rows:
-                                payload = row[1] if isinstance(row, (tuple, list)) else row.get("payload")
-                                if isinstance(payload, str):
-                                    payload = json.loads(payload)
-                                if isinstance(payload, dict):
-                                    rec = SourceRecord.from_dict(payload)
-                                    repo._source_records[rec.source_id] = rec
-                                    if hasattr(repo, "_source_records_by_tenant"):
-                                        repo._source_records_by_tenant[(rec.tenant_id, rec.source_id)] = rec
-                            self._evidence_pg_last_append_id = max_append_id
-                            self._evidence_pg_last_count = db_count
-                            self._evidence_pg_initialized_repo_id = id(repo)
-                    elif max_append_id > self._evidence_pg_last_append_id:
-                        rows = conn.execute(
-                            f"SELECT append_id, payload FROM {rel_name} WHERE record_type = %s AND append_id > %s ORDER BY append_id ASC",
-                            ("source_record", self._evidence_pg_last_append_id),
-                        ).fetchall()
-                        for row in rows:
-                            payload = row[1] if isinstance(row, (tuple, list)) else row.get("payload")
-                            if isinstance(payload, str):
-                                payload = json.loads(payload)
-                            if isinstance(payload, dict):
-                                rec = SourceRecord.from_dict(payload)
-                                repo._source_records[rec.source_id] = rec
-                                if hasattr(repo, "_source_records_by_tenant"):
-                                    repo._source_records_by_tenant[(rec.tenant_id, rec.source_id)] = rec
-                        self._evidence_pg_last_append_id = max_append_id
-                        self._evidence_pg_last_count = db_count
-                    elif db_count != self._evidence_pg_last_count:
-                        rows = conn.execute(
-                            f"SELECT append_id, payload FROM {rel_name} WHERE record_type = %s ORDER BY append_id ASC",
-                            ("source_record",),
-                        ).fetchall()
-                        repo._source_records.clear()
-                        for row in rows:
-                            payload = row[1] if isinstance(row, (tuple, list)) else row.get("payload")
-                            if isinstance(payload, str):
-                                payload = json.loads(payload)
-                            if isinstance(payload, dict):
-                                rec = SourceRecord.from_dict(payload)
-                                repo._source_records[rec.source_id] = rec
-                                if hasattr(repo, "_source_records_by_tenant"):
-                                    repo._source_records_by_tenant[(rec.tenant_id, rec.source_id)] = rec
-                        self._evidence_pg_last_append_id = max_append_id
-                        self._evidence_pg_last_count = db_count
-            except Exception:
-                return tuple(repo.list_source_records())
-
-        return tuple(repo._source_records.values())
+    def _scan_latest_source_records(
+        self, repo: Any, latest_run_by_connector: Mapping[str, str], active_symbols: Iterable[str]
+    ) -> tuple[dict[str, SourceRecord], int]:
+        """Winner per connector and the number of source records, holding one page plus the current winners."""
+        best: dict[str, tuple[tuple[Any, ...], str]] = {}
+        scanned = 0
+        for record_id, source_id, connector_id, created_at, metadata in repo.iter_source_record_rank_rows():
+            scanned += 1
+            # The stripped identity and the raw stored values ``SourceRecord.from_dict`` would hand the rank rule.
+            candidate = SimpleNamespace(
+                source_id=str(source_id or "").strip(),
+                connector_id=str(connector_id or "").strip(),
+                created_at=created_at,
+                metadata=metadata,
+            )
+            cid = candidate.connector_id
+            key = self._source_record_rank_key(candidate, latest_run_by_connector.get(cid, ""), active_symbols)
+            if cid not in best or key > best[cid][0]:
+                best[cid] = (key, record_id)
+        records = repo.get_source_records_by_record_id([record_id for _, record_id in best.values()]) if best else {}
+        return {cid: records[record_id] for cid, (_, record_id) in best.items()}, scanned
 
     @staticmethod
     def _source_record_rank_key(
@@ -2872,14 +3017,19 @@ class SourceIngestionRuntime:
                     if latest_completed and latest_completed.ingest_run_id:
                         latest_run_by_connector[cid] = str(latest_completed.ingest_run_id)
 
-        records = self._sync_and_list_source_records()
-        self._latest_record_scan_count = len(records)
-        record_ids_key = tuple(id(record) for record in records)
-        all_runs_key = tuple(sorted(latest_run_by_connector.items()))
+        repo = self.evidence_repository
+        pg_owner = self._pg_source_owner()
+        if pg_owner is None:
+            records = tuple(repo.list_source_records())
+            population_key: Any = tuple(id(record) for record in records)
+        else:
+            # Read before the scan: a write that lands during it changes the next readback's revision.
+            records = ()
+            population_key = pg_owner.source_record_revision()
         full_cache_key = (
-            id(self.evidence_repository),
-            record_ids_key,
-            all_runs_key,
+            id(repo),
+            population_key,
+            tuple(sorted(latest_run_by_connector.items())),
             frozenset(active_symbols),
         )
         with self._registry_cache_lock:
@@ -2889,16 +3039,21 @@ class SourceIngestionRuntime:
                     return dict(cached_map)
                 return {cid: rec for cid, rec in cached_map.items() if cid in target_cids}
 
-        latest: dict[str, tuple[tuple[Any, ...], SourceRecord]] = {}
-        for record in records:
-            cid = record.connector_id
-            rec_key = self._source_record_rank_key(record, latest_run_by_connector.get(cid, ""), active_symbols)
-            if cid not in latest or rec_key > latest[cid][0]:
-                latest[cid] = (rec_key, record)
-
-        result = {cid: item[1] for cid, item in latest.items()}
+        if pg_owner is None:
+            latest: dict[str, tuple[tuple[Any, ...], SourceRecord]] = {}
+            for record in records:
+                cid = record.connector_id
+                rec_key = self._source_record_rank_key(record, latest_run_by_connector.get(cid, ""), active_symbols)
+                if cid not in latest or rec_key > latest[cid][0]:
+                    latest[cid] = (rec_key, record)
+            result = {cid: item[1] for cid, item in latest.items()}
+            scanned = len(records)
+        else:
+            result, scanned = self._scan_latest_source_records(pg_owner, latest_run_by_connector, active_symbols)
         with self._registry_cache_lock:
+            self._latest_record_scan_count = scanned
             self._latest_record_cache_key = full_cache_key
+            # In-memory keys are record ids: holding the records keeps those ids from being reused.
             self._latest_record_cache_records = records
             self._latest_record_cache_value = dict(result)
         if target_cids is None:
@@ -3143,12 +3298,11 @@ class SourceIngestionRuntime:
         controller_state = read_controller_state(self.CONTROLLER_STATE_PATH)
         requirement_snapshot = self.requirement_snapshot_store.latest
         dlq_summary = self._dlq_readback_summary()
-        if hasattr(self.evidence_repository, "_source_records") and getattr(
-            self.evidence_repository, "startup_replay", True
-        ):
-            source_record_count = len(self.evidence_repository._source_records)
+        if self._pg_source_owner() is None:
+            source_record_count = len(self.evidence_repository.list_source_records())
         else:
-            source_record_count = len(self._sync_and_list_source_records())
+            # Counted by the latest-record scan that the connector readbacks above just validated.
+            source_record_count = self._latest_record_scan_count
         return {
             "schema_version": "source_ingest_controller_readback.v1",
             "captured_at": datetime.now(timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z"),
