@@ -4394,9 +4394,8 @@ def test_cold_start_controller_stage_requests_use_pre_readyz_warmed_state_withou
 ) -> None:
     """Acceptance 2, 3 & 5:
     - /readyz reports 503 while controller_readback_ready is False, and 200 after warm-up completes.
-    - When Postgres has tenanted + legacy source_id collisions (len(_source_records_by_tenant) == db_count
-      > len(_source_records)), _sync_and_list_source_records does not re-fetch all rows on the first
-      controller/readback.
+    - When Postgres has tenanted + legacy source_id collisions (3 rows, 2 source_ids), the first
+      controller/readback counts 2 and does not scan the source records again.
     - GET /api/source-ingest/registry (single connector filter) does not invalidate the full
       _latest_record_cache_key used by GET /api/source-ingest/controller/readback.
     - stored_instrument_authority reuses daily_bars + stat-validated cache without re-opening covered
@@ -4498,40 +4497,24 @@ def test_cold_start_controller_stage_requests_use_pre_readyz_warmed_state_withou
     class FakeCollidingPgRepo(PostgresSourceEvidenceRepository):
         def __init__(self) -> None:
             self.table = '"source_ingest"."source_evidence"'
-            self.full_select_calls = 0
-            self.meta_select_calls = 0
+            self.startup_replay = True
+            self.scan_calls = 0
             InMemoryEvidenceRepository.__init__(self)
             for _aid, payload in pg_rows:
                 InMemoryEvidenceRepository.add_source_record(self, SourceRecord.from_dict(payload))
 
-        def _get_connection(self):
-            repo_self = self
-
-            class _Cur:
-                def __init__(self, rows):
-                    self._rows = rows
-
-                def fetchone(self):
-                    return self._rows[0]
-
-                def fetchall(self):
-                    return self._rows
-
-            class _Conn:
-                def __enter__(self):
-                    return self
-
-                def __exit__(self, *a):
-                    return False
-
-                def execute(self, sql: str, params: tuple = ()):
-                    if "COUNT(*)" in sql.upper():
-                        repo_self.meta_select_calls += 1
-                        return _Cur([(3, 3)])
-                    repo_self.full_select_calls += 1
-                    return _Cur([(aid, json.dumps(p)) for aid, p in pg_rows])
-
-            return _Conn()
+        def _query_rows(self, sql: str, params: tuple) -> list:
+            # The last appended row stands for a source_id shared between tenants.
+            latest = {payload["source_id"]: (str(aid), payload) for aid, payload in pg_rows}
+            if "SUM(xmin" in sql:
+                return [(len(pg_rows), 6, 6)]
+            if "DISTINCT ON" in sql:
+                self.scan_calls += 1
+                return [
+                    (record_id, source_id, payload["connector_id"], payload["created_at"], payload["metadata"])
+                    for source_id, (record_id, payload) in sorted(latest.items())
+                ]
+            return [(record_id, payload) for record_id, payload in latest.values() if record_id in params[0]]
 
     fake_repo = FakeCollidingPgRepo()
     assert len(fake_repo._source_records) == 2
@@ -4546,7 +4529,7 @@ def test_cold_start_controller_stage_requests_use_pre_readyz_warmed_state_withou
     runtime.snapshot_universe.stop_background_sweeps()
     assert runtime.controller_readback_ready is True
     assert runtime.controller_warm_start_count == 1
-    assert fake_repo.full_select_calls == 0
+    assert fake_repo.scan_calls == 1
 
     client = TestClient(create_app(runtime))
     assert client.get("/readyz").status_code == 200
@@ -4558,7 +4541,7 @@ def test_cold_start_controller_stage_requests_use_pre_readyz_warmed_state_withou
 
     rb1 = runtime._controller_readback_payload()
     assert rb1["source_record_count"] == 2
-    assert fake_repo.full_select_calls == 0
+    assert fake_repo.scan_calls == 1  # unchanged table: the warmed winners answer
     cache_key_after_rb1 = runtime._latest_record_cache_key
 
     entries = runtime._source_connector_entries()
@@ -4674,8 +4657,8 @@ def test_latest_source_record_observes_non_tail_replacement_with_unchanged_lengt
 ) -> None:
     """Acceptance 3 non-tail SourceRecord replacement regression:
     Replacing an existing non-tail SourceRecord via add_source_record leaves repository length
-    and tail record identity unchanged; both _sync_and_list_source_records() and
-    _latest_source_record_by_connector() must observe the replacement immediately and when
+    and tail record identity unchanged; _latest_source_record_by_connector() must observe the replacement
+    immediately and when
     the latest completed run advances to run-2.
     """
     from unittest.mock import patch

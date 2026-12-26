@@ -391,7 +391,8 @@ def _check_new_file_execute_plans(path, *, scope_request):
     _require(parts[0] in {"src", "e2e", "docs"}, "outside frontend engineering sources")
 
 
-def _artifacts(api, live, task, value, *, scope_request=False):
+def _artifacts(api, live, state, task, value, *, scope_request=False):
+    """Check every requested path. Return them with those a merged child already delivered."""
     paths = _strings(value, "artifacts")
     repos = _registered_dev_repos(api, live)
     repo_id = _strict_task_repo_id(api, live, task)
@@ -419,6 +420,10 @@ def _artifacts(api, live, task, value, *, scope_request=False):
         roots = {fe_root}
     else:
         roots = {r for r in (api.STATUS_ROOT, api.ROOT, api.repository_local_path(live, "pantheon")) if r is not None}
+    # A delivered file is settled, never granted, so only the rules on which new
+    # files a plan may grant do not apply to it.
+    delivered = (_delivered_scope(api, live, state, task, [p for p in paths if p not in previous])
+                 if scope_request else {})
     bridge = task.get("dev_bridge", {})
     for raw in paths:
         path = api.repository_relative_artifact_path(live, raw, repo_id)
@@ -438,7 +443,9 @@ def _artifacts(api, live, task, value, *, scope_request=False):
                  and api.repository_relative_artifact_path(live, rel_raw, repo_id) == path,
                  "use a literal path without a repository alias")
         rel_posix = path.as_posix()
-        if is_fe:
+        if raw in delivered:
+            pass
+        elif is_fe:
             _check_new_file_execute_plans(path, scope_request=scope_request)
         elif not (scope_request and rel_posix == "docs/operations/storage-manifest.json"):
             _check_new_file(path, scope_request=scope_request)
@@ -454,7 +461,7 @@ def _artifacts(api, live, task, value, *, scope_request=False):
                  "protected path")
         if rel_posix.startswith("docs/deployment/evidence/"):
             _require(rel_posix.startswith(f"docs/deployment/evidence/{task['id']}/"), "foreign evidence")
-    return paths
+    return paths, delivered
 
 
 def _dependencies(api, live, state, task, candidate, value):
@@ -1017,24 +1024,20 @@ def _scope_request(api, live, state, task, added, delivered=()):
     if requested is not None:
         _require(type(issue.get("task_generation")) is int and issue["task_generation"] == gen,
                  "scope differs from worker request")
-        req_items = _strings(requested, "requested artifacts")
-        if is_fe:
-            req_norm = set()
-            for item in req_items:
-                explicit = artifact_explicit_repository_id(live, item)
-                _require(explicit is None or explicit == repo_id, "scope differs from worker request")
-                _require(api._normalize_contract_artifact(item) == item, "scope differs from worker request")
-                rel_raw = item.removeprefix("execute-plans:") if item.startswith("execute-plans:") else item
-                rel_path = api.repository_relative_artifact_path(live, item, repo_id)
-                _require(rel_path == Path(rel_raw) and api.repository_relative_artifact_path(live, rel_raw, repo_id) == rel_path,
-                         "scope differs from worker request")
-                rel = rel_path.as_posix()
-                _require(rel not in req_norm, "invalid or duplicate requested artifacts")
-                req_norm.add(rel)
-            added_norm = {api.repository_relative_artifact_path(live, p, repo_id).as_posix() for p in added | set(delivered)}
-            _require(req_norm == added_norm, "scope differs from worker request")
-        else:
-            _require(set(req_items) == added | set(delivered), "scope differs from worker request")
+        relative = lambda raw: api.repository_relative_artifact_path(live, raw, repo_id).as_posix()
+        req_norm = set()
+        for item in _strings(requested, "requested artifacts"):
+            explicit = artifact_explicit_repository_id(live, item)
+            _require(explicit is None or explicit == repo_id, "scope differs from worker request")
+            _require(api._normalize_contract_artifact(item) == item, "scope differs from worker request")
+            rel_raw = item.removeprefix("execute-plans:" if is_fe else "pantheon:")
+            rel = relative(item)
+            _require(Path(rel) == Path(rel_raw) and relative(rel_raw) == rel, "scope differs from worker request")
+            _require(rel not in req_norm, "invalid or duplicate requested artifacts")
+            req_norm.add(rel)
+        # A request may repeat files the card already owns; those need no grant.
+        _require(req_norm - {relative(p) for p in task["artifacts"]}
+                 == {relative(p) for p in added | set(delivered)}, "scope differs from worker request")
     else:
         # Legacy messages are evidence of the paths only. The Supervisor must
         # separately bind its resolution to this exact open blocker.
@@ -1097,15 +1100,13 @@ def _prepare(api, state, task_id, expected_sha256, changes, reason, resolve_scop
 
     prospective = deepcopy(state)
     candidate = api.get_task(prospective, task_id)
-    if "artifacts" in changes:
-        candidate["artifacts"] = _artifacts(api, live, task, changes["artifacts"], scope_request=resolve_scope)
     delivered = {}
-    if resolve_scope and "artifacts" in changes:
-        # Path rules above cover every requested file. Files a merged child
-        # delivered stop here, so they reach neither the card nor writer checks.
-        added = [p for p in candidate["artifacts"] if p not in task["artifacts"]]
-        delivered = _delivered_scope(api, live, state, task, added)
-        candidate["artifacts"] = [p for p in candidate["artifacts"] if p not in delivered]
+    if "artifacts" in changes:
+        paths, delivered = _artifacts(api, live, state, task, changes["artifacts"],
+                                      scope_request=resolve_scope)
+        # Files a merged child delivered stop here, so they reach neither the
+        # card nor writer checks.
+        candidate["artifacts"] = [p for p in paths if p not in delivered]
     if returned_review:
         _require(delivered and set(candidate["artifacts"]) == set(task["artifacts"]),
                  "returned review bridge only settles delivered files")
@@ -1156,7 +1157,8 @@ def _prepare(api, state, task_id, expected_sha256, changes, reason, resolve_scop
         "expected_sha256": expected_sha256, "result_sha256": api.task_mutation_cas_digest(candidate),
     }
     if delivered:
-        event["scope_deliveries"] = [{"path": p, **delivered[p]} for p in added if p in delivered]
+        event["scope_deliveries"] = [{"path": p, **delivered[p]}
+                                     for p in changes["artifacts"] if p in delivered]
     _require(len(json.dumps(event, ensure_ascii=False).encode()) <= 1_048_576, "plan audit exceeds 1 MiB")
     return task, candidate, event, prospective.get("blockers")
 
