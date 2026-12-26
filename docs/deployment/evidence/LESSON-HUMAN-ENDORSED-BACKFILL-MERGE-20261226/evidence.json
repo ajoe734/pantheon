@@ -5,39 +5,35 @@
   "reviewer": "Antigravity",
   "base_ref": "origin/dev",
   "initial_base_sha": "35abc7beed6dcd6c285f98a096fb192343a2495b",
-  "tested_source_commit": "cd721058f642a11fbd5d716c67578e4bc7b21240",
-  "scope": "RC2 Memory & Knowledge. Only services.memory.environment changes at runtime. Keep the internal Telemetry address and forward PANTHEON_TELEMETRY_SERVICE_TOKEN from the environment with an empty fallback. No retention, job, service code or policy changes.",
+  "tested_source_commit": "25389a144267b9717f6e069a793c78880eb946a5",
+  "scope": "RC2 Memory & Knowledge. Configure the internal Telemetry URL and the same overridable service token default as Telemetry and Persona in dev Compose. No changes to service code, retention, schedules or policy.",
   "diagnosis": {
     "reported_observation": "The task brief reports 9fdb7fd8, 5652100a, 44f6a369 and 55c2155b endorsed on 2026-12-24 at 02:24 UTC, still endorsed/proposed and absent from both memory stores at the 2026-12-26 09:51 UTC read. No hosted access, backfill, deletion or manual data repair in this task.",
     "cause": "#9228 (fa5e59f60f) already lists endorsed paper candidates in LessonCycle.govern and calls _merge_endorsed. Memory lacked both journal settings. When the merge reaches _supporting_episodes, _read_journal_episode cannot authenticate a read and returns through HTTP 503 supporting_episodes_unavailable before any merge write. The cycle reports merge_waiting. Paper reconciliation targets persona memory only.",
     "governance": "#9367 (ae870ceb547230add366a137caca776e25494e1d) supplies the receipt, independent risk, episode and replay checks. The original human receipt, applicable Governance approval, matching independent risk review and qualifying owner episodes remain mandatory. No second scheduler or endorsement.",
-    "development_evidence": "docs/deployment/evidence/LESSON-HUMAN-ENDORSED-BACKFILL-MERGE-20261226-DEV/evidence.json"
+    "development_evidence": "docs/deployment/evidence/LESSON-HUMAN-ENDORSED-BACKFILL-MERGE-20261226-DEV/evidence.json",
+    "review_reproduction": "The first #9371 head forwarded an empty token when unset. A clean core render gave nonempty values to Telemetry and Persona only. The new test failed on the empty Memory token before the fix. Supplying a test token in the earlier temporary replay masked the mismatch. The dev deploy workflow does not supply this override."
   },
   "verification": [
     {
-      "command": "docker compose --project-directory $PWD --env-file /dev/null --profile <root|core> -f <base|docker-compose.yml> config --format json",
-      "method": "Docker Compose v5.5.0, clean environment, token unset then generated for the test. Compare each rendered document to git show 35abc7beed:docker-compose.yml under the same project directory and inputs.",
-      "result": "All four comparisons equal after removing exactly the two new Memory fields. URL http://telemetry:8083 matches the owner port. Token empty when unset, identical to supplied value when set. Retention settings unchanged.",
+      "command": "docker compose --project-directory \"$PWD\" --env-file /dev/null --profile <core|root> -f <base|docker-compose.yml> config --format json",
+      "method": "Compose v5.5.0, PATH and HOME only, then with a fixture token override. Compare to 4161bedcdf96ba3ff7b5a1563ee0a75d68f84d04 under the same project directory.",
+      "result": "All four rendered documents match the base after removing only the two new Memory fields. The URL matches the owner port. Memory, Persona and Telemetry receive equal nonempty tokens by default and the same supplied value on override.",
       "exit_code": 0
     },
     {
-      "command": "python -m pytest -q -s <temporary-directory>/test_compose_journal.py --tb=short --disable-warnings",
-      "isolation": "One temporary pytest replay using services.memory.test_lesson_governance_api fixtures client, rows and _journal. Local JSON stores and loopback Memory, Governance and Telemetry HTTP servers. No hosted data. One passed, one warning.",
-      "reproduction": [
-        "Use rows.endorse for the four synthetic fixture-lesson-0 through fixture-lesson-3 candidates in test_four_existing_human_endorsements[valid]. Save candidate rows and JSON bytes. Restore _REAL_READ_JOURNAL_EPISODE and clear PANTHEON_TELEMETRY_SERVICE_URL.",
-        "Use the rendered core settings from a clean environment with the fixture tenant. Bind services.telemetry.main.app to a random loopback port and resolve telemetry:8083 there in the test only. Use strict Telemetry authentication and the rendered service tenant list. Supply the fixture JOURNAL as the projection backend, checking tenant_id and counting reads. Run rows.govern('fixture-trader') for each step on the same stores.",
-        "First omit both fields, then apply the empty-token render. Next use the render with the same generated service token on both sides and repeat the cycle once."
-      ],
+      "command": "python -m pytest -q -p no:cacheprovider services/memory/test_lesson_governance_api.py --tb=short --disable-warnings -rs -k compose_journal_replays -x",
+      "isolation": "Two profiles passed. No .env or token input. Compose receives PATH, HOME and the synthetic tenant. Compare independent service renders before setting shared test environment variables. Real Memory journal reader, Governance, Memory and strict Telemetry on loopback with a fixture projection backend and temporary stores.",
       "results": {
-        "both_absent_and_token_empty": "Each pass returned 4 merge_waiting with http_503:supporting_episodes_unavailable. All 4 stayed endorsed, zero journal reads, zero entries and unchanged JSON bytes.",
-        "configured": "8 tenant-authorized episode reads, 4 merged candidates, 4 persona entries with original receipts. Institutional memory unchanged.",
-        "repeat": "Empty results, zero additional reads, byte-identical JSON stores."
+        "denied_tenant": "Four merge_waiting with http_503:supporting_episodes_unavailable. Zero projection reads and byte-identical JSON stores.",
+        "rendered_tenant": "Eight authorized episode reads. Four previously endorsed candidates merged into four persona entries retaining their original receipts. Institutional memory unchanged.",
+        "repeat": "Empty results, no additional projection reads and byte-identical JSON stores."
       },
       "exit_code": 0
     },
     {
-      "command": "python -m pytest -q services/memory/test_lesson_governance_api.py services/persona/test_lesson_governance.py services/persona/test_lesson_cycle.py --tb=short --disable-warnings -rs",
-      "result": "185 passed, 1 warning. Includes test_four_existing_human_endorsements[journal_down|no_review|valid], receipt and risk refusals, concurrency, crash recovery and repeat cycles.",
+      "command": "python -m pytest -q -p no:cacheprovider services/memory/test_lesson_governance_api.py --tb=short --disable-warnings -rs services/persona/test_lesson_governance.py services/persona/test_lesson_cycle.py",
+      "result": "187 passed, 1 warning. Includes Compose replays, absent journal and risk review cases, receipt checks, concurrency, crash recovery and repeat cycles.",
       "exit_code": 0
     }
   ],
@@ -74,6 +70,7 @@
   "residual_findings": [
     "Hosted eligibility is unverified. An absent or invalid token, disallowed tenant, inaccessible journal or incomplete historical approval or risk evidence must leave affected lessons unmerged. Hosted verification belongs to MEMORY-KNOWLEDGE-HOSTED-ACCEPTANCE-20261113.",
     "Carry forward #9367's cross-store recovery limitation. If evidence becomes invalid after a partial write, the existing persona entry may remain visible while the candidate remains endorsed. No cleanup is attempted here.",
-    "The serialized storage manifest owner should reconcile the existing writer entries with #9367. No shared manifest edit in this task."
+    "The serialized storage manifest owner should reconcile the existing writer entries with #9367. No shared manifest edit in this task.",
+    "Staging and production Memory services also lack explicit Telemetry journal settings in deploy/staging/docker-compose.staging.yml and deploy/production/docker-compose.prod-control.yml. These environments require separate configuration review. The dev default is scoped to docker-compose.yml."
   ]
 }
