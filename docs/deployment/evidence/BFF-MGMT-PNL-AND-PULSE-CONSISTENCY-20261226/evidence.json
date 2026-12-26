@@ -1,7 +1,7 @@
 {
   "task_id": "BFF-MGMT-PNL-AND-PULSE-CONSISTENCY-20261226",
-  "state": "blocked_on_artifact_contract",
-  "source_commit": "4c848cbcdaca829608bd630be4d08e97370173de",
+  "state": "source_ready_for_review",
+  "source_commit": "090d495faf17df5767570dce123cfbc22a534fb1",
   "manifest_sync_required": false,
   "new_persistent_writers": 0,
   "new_recurring_jobs": 0,
@@ -9,16 +9,42 @@
     "Exposure total_pnl and currency use the cockpit trading-persona scope and ledger valuation.",
     "Default holdings apply the cockpit persona identity rules; naming a persona_id or runtime_id bypasses them.",
     "Fill-ledger PnL subtotals merge different start and fill times; open books still need the same Taipei valuation day.",
-    "Skipped risk_evaluation and order_submission are no longer the current journey stage."
+    "Skipped risk_evaluation and order_submission are no longer the current journey stage.",
+    "The snapshot freshness test now expects one TWD subtotal for books whose windows differ."
   ],
   "verification": {
-    "scoped_suites": {"files": ["test_bff_pm12_portfolio_book_contract.py", "tests/test_bff_b3_trading_pulse.py", "tests/test_trade_journey_readable.py", "pm12/test_holdings_serving_binding.py"], "result": "207 passed"},
-    "related_suites_passed": ["test_control_room_slim_views.py (20 passed, 1 skipped)", "test_cockpit_tenant_read_model.py (44 passed)", "test_persona_pool_publish_route.py (35 passed)", "test_cockpit_cause_codes.py (34 passed)", "test_cockpit_pnl_today_reasons.py (41 passed)"],
-    "failing_due_to_this_change": ["tests/test_trading_pulse_snapshot_freshness.py::test_return_ranking_fraction_preserves_currency_cohorts_and_cash_summary[TWD]: expects two TWD subtotals for books with different start times; acceptance 2 requires one (-142.585)."],
-    "failing_on_unchanged_base": ["test_execute_plans_final_live_wiring_contract.py::test_execute_plans_final_seeded_detail_paths_use_read_model_dtos", "tests/test_bff_auth_facade.py::test_lifespan_schedules_first_probe_without_blocking_startup", "tests/test_bff_auth_facade.py::test_persona_fleet_owner_reads_allow_auth_and_portfolio_while_pending_and_batch_strategy_specs"]
+    "python": "3.12",
+    "scoped_suites": {
+      "tested_commit": "090d495faf17df5767570dce123cfbc22a534fb1 (tree)",
+      "files": [
+        "test_bff_pm12_portfolio_book_contract.py",
+        "tests/test_bff_b3_trading_pulse.py",
+        "tests/test_trade_journey_readable.py",
+        "tests/test_trading_pulse_snapshot_freshness.py",
+        "pm12/test_holdings_serving_binding.py"
+      ],
+      "result": "223 passed"
+    },
+    "related_suites_passed_before_latest_dev_merge": [
+      "tests/test_control_room_slim_views.py (20 passed, 1 skipped)",
+      "tests/test_cockpit_tenant_read_model.py (44 passed)",
+      "test_persona_pool_publish_route.py (35 passed)",
+      "test_cockpit_cause_codes.py and test_cockpit_pnl_today_reasons.py (75 passed)"
+    ],
+    "failing_on_unchanged_base_earlier_run_not_rerun": [
+      "test_execute_plans_final_live_wiring_contract.py::test_execute_plans_final_seeded_detail_paths_use_read_model_dtos",
+      "tests/test_bff_auth_facade.py::test_lifespan_schedules_first_probe_without_blocking_startup",
+      "tests/test_bff_auth_facade.py::test_persona_fleet_owner_reads_allow_auth_and_portfolio_while_pending_and_batch_strategy_specs"
+    ]
+  },
+  "hosted_baseline_before_fix": {
+    "observed_at": "2026-12-26T18:38Z",
+    "served_commit": "f393f43e8122830e827b88e06913344cfa84309a",
+    "observation": "Three flat paper TWD fill-ledger Pulse rows (NAV minus cash is 0) were split into three subtotal groups.",
+    "source": "Recorded in the task's next note; not re-read in this run."
   },
   "not_verified": [
-    "No hosted check was run.",
+    "The fix has not been checked on a hosted deployment.",
     "Why runtime rt-persona-paper-9a93b9d77c9fb6cbafb8 is non-trading was not confirmed. A retired binding of a valid trading persona with a residual position stays visible by design."
   ]
 }
