@@ -2658,6 +2658,7 @@ def _pm12_portfolio_book_exposure_response(
     trading_totals: Optional[Dict[str, Any]] = None
     rows_by_runtime_id: Dict[str, List[Dict[str, Any]]] = {}
     if raw_personas and has_persona_bindings:
+        from ..management_read_models.trading_performance import compute_trading_portfolio_totals
         trading_scope, trading_totals, _ = _management_trading_capital_snapshot(
             raw_personas, sources["runtime_bindings"], sources["telemetry_summaries"],
             sources["telemetry_by_runtime_id"], caller_tenant=caller_tenant, snapshot_at=snapshot_at,
@@ -2686,16 +2687,15 @@ def _pm12_portfolio_book_exposure_response(
             )
             # Same ledger valuation as the cockpit; an unvalued member leaves no sum.
             rows = [row for rid in entry["runtime_ids"] for row in rows_by_runtime_id.get(rid, [])]
-            values = [row.get("pnl") for row in rows]
-            entry["pnl"] = round(sum(values), 6) if values and None not in values else None
+            entry["pnl"] = compute_trading_portfolio_totals(rows)["total_pnl"]
             currencies = {row.get("currency") for row in rows}
-            if not entry.get("currency") and len(currencies) == 1:
+            if len(currencies - {None}) > 1:
+                entry["currency"] = None
+            elif not entry.get("currency") and len(currencies) == 1:
                 entry["currency"] = next(iter(currencies))
             entries.append(entry)
     exposure_items = [_management_portfolio_book_exposure_item(entry) for entry in entries]
-    all_item_count = len(exposure_items)
-    exposure_items = _filter_by_common_identifiers(
-        exposure_items,
+    identifier_filters = dict(
         persona_id=qp.get("personaId") or qp.get("persona_id"),
         persona=qp.get("persona"),
         runtime_id=qp.get("runtimeId") or qp.get("runtime_id"),
@@ -2714,6 +2714,7 @@ def _pm12_portfolio_book_exposure_response(
         period=qp.get("period"),
         as_of=qp.get("asOf") or qp.get("as_of"),
     )
+    exposure_items = _filter_by_common_identifiers(exposure_items, **identifier_filters)
     total = len(exposure_items)
     page_items, next_page_token = _pm12_page_slice(exposure_items, page_token, page_size)
 
@@ -2751,8 +2752,7 @@ def _pm12_portfolio_book_exposure_response(
     if trading_totals is not None:
         totals = trading_totals
         # Unfiltered, this is the cockpit total, including runtimes with no pool.
-        if len(exposure_items) != all_item_count:
-            from ..management_read_models.trading_performance import compute_trading_portfolio_totals
+        if any(identifier_filters.values()):
             totals = compute_trading_portfolio_totals(
                 [row for rid in sorted(matched_runtime_ids) for row in rows_by_runtime_id.get(rid, [])]
             )

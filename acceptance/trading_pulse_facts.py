@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import math
 import re
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 
 
 def number(value):
@@ -330,28 +330,90 @@ def capital_return(raw, stage, binding_id):
     return pnl / capitals[0]
 
 
+_LEDGER_DEFINITION = "fill_cash_ledger_mark_to_market"
+_TAIPEI = timezone(timedelta(hours=8))  # Taiwan has no daylight saving time
+
+
+def _flat_book(raw, binding_id):
+    """True only when raw ledger facts at pnl_at show NAV equal to cash."""
+    def first(*values):
+        return next((n for n in map(number, values) if n is not None), None)
+
+    lineage = raw.get("paper_account_lineage_binding_ids")
+    owned = {binding_id, *(lineage if isinstance(lineage, list) and binding_id in lineage else [])}
+    end = _time(raw.get("pnl_at"))
+    obs = next((o for o in raw.get("quarter_equity_observations") or []
+                if isinstance(o, dict) and o.get("status") == "known" and o.get("binding_id") in owned
+                and o.get("runtime_id", raw.get("runtime_id")) == raw.get("runtime_id")
+                and _time(o.get("as_of")) == end), {})
+    initial, pnl = first(obs.get("initial_cash"), raw.get("initial_cash")), number(raw.get("pnl"))
+    equity = first(obs.get("equity"), raw.get("portfolio_value"), raw.get("equity"),
+                   initial + pnl if initial is not None and pnl is not None else None)
+    cash = number(obs.get("cash"))
+    if cash is None and number(raw.get("ledger_cash")) is not None:
+        marked, fills = number(raw.get("ledger_cash_fill_count")), number(raw.get("ledger_fill_count"))
+        if marked is not None and fills is not None and marked < fills:
+            return False
+        cash = number(raw["ledger_cash"])
+    if cash is None:
+        account = raw.get("account_facts") if isinstance(raw.get("account_facts"), dict) else {}
+        metrics = raw.get("metrics") if isinstance(raw.get("metrics"), dict) else {}
+        cash = first(raw.get("cash"), account.get("cash"), metrics.get("cash"))
+    if cash is None and raw.get("positions") == [] and raw.get("position_count") == 0:
+        fills = first(raw.get("ledger_fill_count"), obs.get("fill_count"))
+        if fills == 0 or (equity is not None and initial is not None
+                          and math.isclose(equity, initial, rel_tol=0, abs_tol=1e-6)):
+            cash = equity
+    return equity is not None and cash is not None and abs(equity - cash) < 1e-6
+
+
 def pnl_groups(facts):
-    """Exact economic scope; coverage denominator is every operator in the stage.
+    """Comparable economic scope; coverage denominator is every operator in the stage.
 
     facts is independently read registry identity + raw telemetry, never Pulse.
+    Cumulative ledger PnL is inception-to-date: start and mark times differ per
+    persona without making totals incomparable. Open books must share a Taipei
+    mark day; a flat book's total no longer moves and joins the latest open day.
+    Other definitions require the exact same interval.
     Historical row PnL stays numeric even when its source is no longer current.
     """
-    groups = {}
+    scoped = []
     for fact in facts:
-        raw = fact["raw"]
-        key = pnl_scope(raw, fact["stage"], fact["binding_id"])
-        if key is None:
+        scope = pnl_scope(fact["raw"], fact["stage"], fact["binding_id"])
+        if scope is None:
             continue
-        group = groups.setdefault(key, {"value": None, "covered": set()})
-        value = number(raw.get("pnl"))
+        day = None
+        if scope[4] == _LEDGER_DEFINITION and not _flat_book(fact["raw"], fact["binding_id"]):
+            day = _time(scope[3]).astimezone(_TAIPEI).date().isoformat()
+        scoped.append((fact, scope, day))
+    latest_open_day = {}
+    for _, scope, day in scoped:
+        if day:
+            cohort = (scope[0], scope[1])
+            latest_open_day[cohort] = max(day, latest_open_day.get(cohort, day))
+
+    groups = {}
+    for fact, scope, day in scoped:
+        stage, currency, start, end, definition = scope
+        key = scope
+        if definition == _LEDGER_DEFINITION:
+            key = (stage, currency, definition, day or latest_open_day.get((stage, currency)))
+        group = groups.setdefault(key, {"stage": stage, "currency": currency, "start": start, "end": end,
+                                        "definition": definition, "value": None, "covered": set()})
+        if _time(start) < _time(group["start"]):
+            group["start"] = start
+        if _time(end) > _time(group["end"]):
+            group["end"] = end
+        value = number(fact["raw"].get("pnl"))
         if value is not None:
             group["value"] = (group["value"] or 0) + value
             group["covered"].add(fact["persona_id"])
-    return [{"stage": k[0], "currency": k[1], "period": k[2], "period_start_at": k[2],
-             "period_end_at": k[3], "as_of": k[3], "pnl_definition": k[4], "value": g["value"],
+    return [{"stage": g["stage"], "currency": g["currency"], "period": g["start"], "period_start_at": g["start"],
+             "period_end_at": g["end"], "as_of": g["end"], "pnl_definition": g["definition"], "value": g["value"],
              "covered_persona_count": len(g["covered"]),
-             "eligible_persona_count": len({f["persona_id"] for f in facts if f["stage"] == k[0]})}
-            for k, g in sorted(groups.items())]
+             "eligible_persona_count": len({f["persona_id"] for f in facts if f["stage"] == g["stage"]})}
+            for g in sorted(groups.values(), key=lambda g: (
+                g["stage"], g["currency"], g["start"], g["end"], g["definition"]))]
 
 
 def _quantity_unit(unit, symbol):

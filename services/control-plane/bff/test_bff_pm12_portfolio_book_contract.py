@@ -4,7 +4,7 @@ import functools
 import json
 from pathlib import Path
 import tempfile
-from typing import Any
+from typing import Any, Optional
 
 import pytest
 from fastapi.testclient import TestClient
@@ -4093,3 +4093,37 @@ def test_three_trading_personas_reconcile_and_the_test_runtime_is_excluded(monke
     holdings = client.get("/bff/management/portfolio-book/holdings", headers=HEADERS).json()["data"]
     assert sorted(item["runtime_id"] for item in holdings["items"]) == ["rt-one", "rt-three", "rt-two"]
     assert holdings["summary"]["excluded_non_trading_runtime_count"] >= 1
+
+
+@pytest.mark.parametrize("second_currency", ["USD", "TWD"])
+def test_exposure_filter_narrows_past_pool_less_entries_and_never_sums_mixed_pools(monkeypatch, second_currency) -> None:
+    def runtime(rid: str, pool_id: Optional[str]) -> dict[str, Any]:
+        return {
+            "id": f"rb-{rid}", "binding_id": f"rb-{rid}", "runtime_id": rid, "persona_id": "persona-alpha",
+            "capital_pool_id": pool_id, "status": "active", "deployment_stage": "paper",
+        }
+
+    currencies = {"rt-a": "USD", "rt-b": second_currency, "rt-poolless": "USD"}
+    client = _portfolio_store(
+        monkeypatch,
+        extra_runtime_bindings=[runtime("rt-a", "pool-alpha"), runtime("rt-b", "pool-alpha"), runtime("rt-poolless", None)],
+        telemetry={rid: {
+            "runtime_id": rid, "pnl": 10.0, "currency": currency, "collected_at": "2026-05-23T08:00:00Z",
+            "positions": [{"symbol": rid, "currency": currency, "quantity": 1}],
+        } for rid, currency in currencies.items()},
+    )
+    mixed = second_currency != "USD"
+
+    unfiltered = client.get("/bff/management/portfolio-book/exposure", headers=HEADERS).json()["data"]
+    filtered = client.get(
+        "/bff/management/portfolio-book/exposure", headers=HEADERS, params={"personaId": "persona-alpha"},
+    ).json()["data"]
+
+    assert [item["capital_pool_id"] for item in filtered["items"]] == [
+        item["capital_pool_id"] for item in unfiltered["items"]
+    ] == ["pool-alpha"]
+    pool = filtered["items"][0]
+    assert (pool["pnl"], pool["currency"]) == ((None, None) if mixed else (20.0, "USD"))
+    assert unfiltered["summary"]["total_pnl"] == (None if mixed else 30.0)
+    assert filtered["summary"]["total_pnl"] == (None if mixed else 20.0)
+    assert filtered["summary"]["currency"] == (None if mixed else "USD")

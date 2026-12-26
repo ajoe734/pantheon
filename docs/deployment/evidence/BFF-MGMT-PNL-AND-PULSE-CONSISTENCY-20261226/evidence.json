@@ -1,7 +1,7 @@
 {
   "task_id": "BFF-MGMT-PNL-AND-PULSE-CONSISTENCY-20261226",
-  "state": "source_ready_for_review",
-  "source_commit": "090d495faf17df5767570dce123cfbc22a534fb1",
+  "state": "awaiting_artifact_scope",
+  "source_commit": null,
   "manifest_sync_required": false,
   "new_persistent_writers": 0,
   "new_recurring_jobs": 0,
@@ -10,12 +10,15 @@
     "Default holdings apply the cockpit persona identity rules; naming a persona_id or runtime_id bypasses them.",
     "Fill-ledger PnL subtotals merge different start and fill times; open books still need the same Taipei valuation day.",
     "Skipped risk_evaluation and order_submission are no longer the current journey stage.",
-    "The snapshot freshness test now expects one TWD subtotal for books whose windows differ."
+    "The snapshot freshness test now expects one TWD subtotal for books whose windows differ.",
+    "The raw-ledger P&L oracle (acceptance/trading_pulse_facts.py::pnl_groups) uses the same ledger subtotal scope as Pulse: all-cash books merge across windows, open books by Taipei mark day.",
+    "Any identifier filter on exposure recomputes the summary from the matched pools, so pool-less ledger entries drop out.",
+    "A pool holding more than one currency reports no P&L sum and no currency."
   ],
   "verification": {
     "python": "3.12",
     "scoped_suites": {
-      "tested_commit": "090d495faf17df5767570dce123cfbc22a534fb1 (tree)",
+      "tested_tree": "working tree of this anchor commit",
       "files": [
         "test_bff_pm12_portfolio_book_contract.py",
         "tests/test_bff_b3_trading_pulse.py",
@@ -23,7 +26,7 @@
         "tests/test_trading_pulse_snapshot_freshness.py",
         "pm12/test_holdings_serving_binding.py"
       ],
-      "result": "223 passed"
+      "result": "225 passed"
     },
     "related_suites_passed_before_latest_dev_merge": [
       "tests/test_control_room_slim_views.py (20 passed, 1 skipped)",
@@ -35,7 +38,16 @@
       "test_execute_plans_final_live_wiring_contract.py::test_execute_plans_final_seeded_detail_paths_use_read_model_dtos",
       "tests/test_bff_auth_facade.py::test_lifespan_schedules_first_probe_without_blocking_startup",
       "tests/test_bff_auth_facade.py::test_persona_fleet_owner_reads_allow_auth_and_portfolio_while_pending_and_batch_strategy_specs"
-    ]
+    ],
+    "acceptance_oracle": {
+      "file": "acceptance/test_trading_pulse_operator.py",
+      "result": "165 passed"
+    },
+    "pending_outside_artifacts": {
+      "file": "scripts/test_run_dev_trading_pulse_readonly_qa.py",
+      "result": "4 failed",
+      "cause": "These cases assert the previous exact-interval grouping: one window-start case and three root_47182018543 cases now yield one subtotal."
+    }
   },
   "hosted_baseline_before_fix": {
     "observed_at": "2026-12-26T18:38Z",
@@ -44,7 +56,16 @@
     "source": "Recorded in the task's next note; not re-read in this run."
   },
   "not_verified": [
-    "The fix has not been checked on a hosted deployment.",
-    "Why runtime rt-persona-paper-9a93b9d77c9fb6cbafb8 is non-trading was not confirmed. A retired binding of a valid trading persona with a residual position stays visible by design."
-  ]
+    "The fix has not been checked on a hosted deployment."
+  ],
+  "persona_owner_read": {
+    "source": "Dev Persona owner read reported in the task's next note (Human/Ops); not re-read in this run.",
+    "persona_runtime": "rt-persona-paper-9a93b9d77c9fb6cbafb8",
+    "tenant": "same as viewer",
+    "deployment": "active paper",
+    "persona_class": "agora_servant",
+    "owner_scope": "user_private",
+    "excluded_by": "non_trading_identity_source",
+    "management_viewer_persona_read": 404
+  }
 }
