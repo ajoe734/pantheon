@@ -579,6 +579,46 @@ def test_cross_page_identity_failure_prevents_login(monkeypatch):
     assert check["status"] == "skipped" and check["detail"] == "stack_not_verified"
 
 
+@pytest.mark.parametrize("wrapped", [False, True])
+def test_cross_page_stage_login_timeout_before_shared_deadline(tmp_path, monkeypatch, wrapped):
+    _identity_ok(monkeypatch)
+    for key, value in VIEWER_ENV.items():
+        monkeypatch.setenv(key, value)
+    timeouts = []
+
+    def timeout_login(request, *, timeout):
+        timeouts.append(timeout)
+        error = TimeoutError(VIEWER_ENV["ACCEPTANCE_VIEWER_CLIENT_SECRET"])
+        if wrapped:
+            raise stage.urllib.error.URLError(error)
+        raise error
+
+    monkeypatch.setattr(stage.urllib.request, "urlopen", timeout_login)
+    out = tmp_path / "v.json"
+    assert stage.main(_cli_argv(tmp_path, out, [])) == 0
+    assert timeouts == [10]
+    cross = json.loads(out.read_text())["checks"][-1]
+    assert cross["status"] == "failed" and cross["detail"] == "login.timeout"
+    assert VIEWER_ENV["ACCEPTANCE_VIEWER_CLIENT_SECRET"] not in out.read_text()
+
+
+@pytest.mark.parametrize("payload", [{}, {"access_token": None}])
+def test_cross_page_missing_viewer_token_preserves_crawl_error(monkeypatch, payload):
+    monkeypatch.setattr(stage.urllib.request, "urlopen", lambda *a, **kw: io.BytesIO(json.dumps(payload).encode()))
+    with pytest.raises(RuntimeError, match="^no_access_token$"):
+        stage.mint_viewer_token(IDENT["bff_url"], "viewer", "secret")
+
+
+def test_cross_page_warning_alone_has_clean_detail(monkeypatch):
+    from scripts.test_probe_management_cross_page_invariants import ENV, sample, serve
+
+    for key, value in ENV.items():
+        monkeypatch.setenv(key, value)
+    with serve(sample(), delays={"risk": 5.1}) as (url, _):
+        check = stage._cross_page_check({"bff_url": url}, _passing_probe_results(), stage.mint_viewer_token)
+    assert check["status"] == "passed" and check["detail"] == ">5s warning: risk"
+
+
 # --- failed-read detail (ACCEPTANCE-CRAWL-CARRY-FAILED-READS-20261126) ----------------------------
 
 def _read(path, status=503, counted=True, **extra):

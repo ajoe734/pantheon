@@ -1,10 +1,12 @@
 """Offline viewer and Management HTTP fixtures. No access to a deployed pair."""
 import contextlib
+import copy
 import json
 import subprocess
 import sys
 import threading
 import time
+import urllib.error
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
@@ -28,7 +30,7 @@ def sample():
             "today": {"items": [{"persona_id": p} for p in ids], "summary": {"persona_count": 2}},
             "portfolio_book_summary": {"total_pnl": 100, "currency": "TWD"},
             "runtime_health": {"groups": [{"group_id": "incident", "status": "degraded",
-                                           "details": {"open_incidents": 1}}]}}},
+                                           "details": {"open_incidents": 2}}]}}},
         "fleet": {"page_info": page(2), "data": {
             "items": [{"persona_id": p, "persona_purpose": "trading", "data_scope": "regular",
                        "archived": False, "state": "paper_owner"} for p in ids],
@@ -53,10 +55,12 @@ def sample():
                      "items": [{"id": p, "state": "paper_owner", "personaPurpose": "trading", "listScope": "current"} for p in ids] +
                      [{"id": "old", "state": "retired", "personaPurpose": "trading", "listScope": "test"},
                       {"id": "helper", "state": "consultable", "personaPurpose": "advisory_assistant", "listScope": "current"}]},
-        "incidents": {"page_info": page(1), "items": [{"incident_id": "i1", "status": "investigating"}],
-                      "meta": {"surfaces": {"incidents": {"status": "ok"}}}},
+        "incidents_open": {"page_info": page(1), "items": [{"incident_id": "i1", "status": "open"}],
+                           "meta": {"surfaces": {"incidents": {"status": "ok"}}}},
+        "incidents_investigating": {"page_info": page(1), "items": [{"incident_id": "i2", "status": "investigating"}],
+                                    "meta": {"surfaces": {"incidents": {"status": "ok"}}}},
         "risk": {"page_info": page(2), "meta": {"surfaces": {"risk_radar": {"status": "ok"}}},
-                 "data": {"items": [{"risk_state": "normal"}, {"risk_state": "watch"}],
+                 "data": {"items": [{"id": "r1", "risk_state": "normal"}, {"id": "r2", "risk_state": "watch"}],
                           "summary": {"by_risk_state": {"normal": 1, "watch": 1},
                                       "indicator_count": 2, "returned_indicator_count": 2,
                                       "ok_count": 1, "watch_count": 1, "unknown_count": 0, "critical_count": 0}}},
@@ -67,6 +71,7 @@ def sample():
 def serve(pages, *, delays=None, errors=None):
     paths = {path: name for name, path in probe.PATHS.items()}
     paths["/bff/personas?page_size=200&page_token=next"] = "personas_next"
+    paths["/bff/management/risk-radar?page_size=200&page_token=200"] = "risk_next"
     calls = []
 
     class Handler(BaseHTTPRequestHandler):
@@ -132,7 +137,8 @@ def test_http_success_one_login_and_only_viewer_gets():
     assert calls[0] == ("POST", "/bff/auth/dev-login")
     assert ("GET", "/bff/management/cockpit?view=overview") in calls
     assert ("GET", "/bff/management/persona-fleet?purpose=trading&archived=exclude&page_size=200") in calls
-    assert ("GET", "/bff/incidents?status=open,investigating&page_size=200") in calls
+    assert sorted(path for _, path in calls if path.startswith("/bff/incidents")) == [
+        "/bff/incidents?status=investigating&page_size=200", "/bff/incidents?status=open&page_size=200"]
     assert sorted(calls[1:]) == sorted(("GET", path) for path in probe.PATHS.values())
     assert set(report["seconds"]) == {"login", *probe.PATHS}
     assert all(0 <= s < 15 for s in report["seconds"].values())
@@ -186,10 +192,13 @@ def test_http_success_one_login_and_only_viewer_gets():
     ("ranking.data.items.1.evidence_refs", ["not-an-object"], "ranking_evidence"),
     ("ranking.data.items.1.evidence_refs.0.ref_id", "  ", "ranking_evidence"),
     ("ranking.data.summary.evidence_ref_count", 0, "ranking_evidence"),
-    ("incidents.items.0.status", "closed", "incidents"),
-    ("incidents.page_info.total", 2, "incidents"),
-    ("incidents.meta.surfaces.incidents.status", "unavailable", "incidents"),
-    ("cockpit.data.runtime_health.groups.0.details.open_incidents", 0, "incidents"),
+    ("incidents_open.items.0.status", "investigating", "incidents"),
+    ("incidents_investigating.items.0.status", "closed", "incidents"),
+    ("incidents_investigating.items.0.incident_id", "i1", "incidents"),
+    ("incidents_open.page_info.total", 2, "incidents"),
+    ("incidents_investigating.page_info.next_page_token", "next", "incidents"),
+    ("incidents_open.meta.surfaces.incidents.status", "unavailable", "incidents"),
+    ("cockpit.data.runtime_health.groups.0.details.open_incidents", 1, "incidents"),
     ("cockpit.data.runtime_health.groups", [], "incidents"),
     ("risk.data.summary.by_risk_state", {"watch": 2}, "risk"),
     ("risk.data.summary.critical_count", 1, "risk"),
@@ -199,13 +208,16 @@ def test_http_success_one_login_and_only_viewer_gets():
 ])
 def test_http_mismatch(path, value, check):
     pages = sample()
-    target = pages
+    replace_field(pages, path, value)
+    result, _ = run_http(pages)
+    assert result["status"] == "failed" and check in result["failures"]
+
+
+def replace_field(target, path, value):
     *parents, key = path.split(".")
     for part in parents:
         target = target[int(part) if part.isdigit() else part]
     target[key] = value
-    result, _ = run_http(pages)
-    assert result["status"] == "failed" and check in result["failures"]
 
 
 @pytest.mark.parametrize("endpoint", probe.PATHS)
@@ -226,8 +238,9 @@ def test_empty_roster_and_missing_currency_cannot_pass():
 
 def test_zero_incidents_and_empty_public_refs_with_row_evidence_are_valid():
     pages = sample()
-    pages["incidents"]["items"] = []
-    pages["incidents"]["page_info"]["total"] = 0
+    for name in ("incidents_open", "incidents_investigating"):
+        pages[name]["items"] = []
+        pages[name]["page_info"]["total"] = 0
     pages["cockpit"]["data"]["runtime_health"]["groups"][0]["details"]["open_incidents"] = 0
     pages["ranking"]["data"]["evidence_refs"] = []
     pages["ranking"]["data"]["summary"]["evidence_ref_count"] = 0
@@ -255,6 +268,17 @@ def test_shared_deadline_includes_login_and_never_waits_for_slowest_reader(monke
         report, _ = run_http(sample(), delays={key: 2})
         assert report["status"] == "failed" and key + ".timeout" in report["failures"]
         assert time.monotonic() - started < 1.8
+
+
+@pytest.mark.parametrize("cause,reason", [(TimeoutError(PRIVATE), "timeout"), (OSError(PRIVATE), "read_failed")])
+def test_wrapped_connection_failure_is_classified_without_leaking(monkeypatch, cause, reason):
+    def connect(*args):
+        raise urllib.error.URLError(cause)
+
+    monkeypatch.setattr(probe, "read_page", connect)
+    report = probe.run_probe("http://localhost", ENV, lambda *args: TOKEN)
+    assert "risk." + reason in report["failures"]
+    assert PRIVATE not in json.dumps(report)
 
 
 def test_real_five_second_warning_is_advisory_and_reads_run_concurrently():
@@ -315,3 +339,58 @@ def test_strategy_facets_can_exceed_first_page():
     assert probe.validate(pages) == []
     doc["page_info"]["total"] += 7  # retired is a facet only
     assert probe.validate(pages) == ["strategy_buckets"]
+
+
+def paged_risk():
+    pages = sample()
+    first = pages["risk"]
+    first["page_info"].update(total=201, next_page_token="200")
+    first["data"]["items"] = [{"id": str(i), "risk_state": "watch"} for i in range(200)]
+    first["data"]["summary"].update(indicator_count=201, returned_indicator_count=200,
+                                    watch_count=200, by_risk_state={"watch": 200, "normal": 1})
+    last = pages["risk_next"] = copy.deepcopy(first)
+    last["page_info"]["next_page_token"] = None
+    last["data"]["items"] = [{"id": "200", "risk_state": "normal"}]
+    last["data"]["summary"]["returned_indicator_count"] = 1
+    return pages
+
+
+@pytest.mark.parametrize("path,value", [
+    (None, None),
+    ("risk.data.summary.returned_indicator_count", 201),
+    ("risk_next.data.summary.returned_indicator_count", 0),
+    ("risk_next.data.summary.indicator_count", 1),
+    ("risk_next.data.summary.by_risk_state", {"watch": 200, "ok": 1}),
+    ("risk_next.data.items.0.risk_state", "watch"),
+    ("risk_next.data.items.0.id", "1"),
+    ("risk_next.meta.surfaces.risk_radar.status", "unavailable"),
+    ("risk_next.page_info.total", 202),
+    ("risk_next.page_info.next_page_token", "200"),
+    ("risk.page_info.next_page_token", None),
+])
+def test_radar_page_and_population_checks(path, value):
+    pages = paged_risk()
+    if path:
+        replace_field(pages, path, value)
+    result, calls = run_http(pages)
+    assert result["status"] == ("failed" if path else "passed")
+    if path:
+        assert "risk" in result["failures"]
+    next_call = ("GET", "/bff/management/risk-radar?page_size=200&page_token=200")
+    if not path or path.startswith("risk_next"):
+        assert calls.count(next_call) == 1
+
+
+def test_radar_stops_at_page_limit_even_with_fresh_cursors(monkeypatch):
+    calls = []
+
+    def endless(url, token, deadline):
+        calls.append(url)
+        doc = sample()["risk"]
+        doc["page_info"]["next_page_token"] = str(len(calls))
+        return doc
+
+    monkeypatch.setattr(probe, "read_page", endless)
+    with pytest.raises(ValueError):
+        probe.fetch("risk", "http://localhost", TOKEN, time.monotonic() + 1)
+    assert len(calls) == 10
