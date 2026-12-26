@@ -1,5 +1,8 @@
 """Offline capture examples over stub GETs. No hosted call and no hosted evidence."""
 import json
+import os
+import subprocess
+import sys
 from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
 
@@ -7,6 +10,10 @@ import pytest
 
 from acceptance import persona_day, regime_capture as tool, regime_hosted
 from acceptance.test_regime_hosted import DAY, JOB, PID, TENANT, capture  # noqa: F401 (fixture)
+from services.control_plane.bff.models import OperatorIdentity, redact_evidence_refs, redact_ooda_packet_items
+from services.registry import service as registry_service
+from services.registry.regime import routes
+from services.registry.regime.store import RegimeStore
 
 ORIGINALS = ("evaluations", "strategies", "roster", "runs")
 
@@ -262,3 +269,260 @@ def test_workflow_step_is_isolated_from_other_verdicts():
     step = text.split("acceptance/regime_capture.py")[0].rsplit("\n      - ", 1)[1]
     assert "continue-on-error: true" in step and "if: always()" in step
     assert "regime-capture.json" in text
+
+
+# --- the three hosted gaps, reproduced with the owners' own code -------------------------------
+
+
+def native_store(data):
+    """The real RegimeStore holding the sample's strategy row."""
+    store = RegimeStore()
+    for row in data["strategies"]:
+        store._regimes.put(row["record"]["regime_id"], row)
+    return store
+
+
+def test_public_states_route_drops_the_outer_row(world, tmp_path, monkeypatch):
+    store = native_store(world.data)
+    monkeypatch.setattr(routes, "get_regime_store", lambda: store)
+    monkeypatch.setattr(registry_service, "_strategy_spec_read_scope", lambda *_: (None, TENANT))
+    monkeypatch.setattr(routes, "_scoped", lambda ctx, row: row["owner_tenant"] == TENANT)
+    public = routes.read_states(strategy_id=None, session=DAY, market="TW", authorization=None, x_tenant_id=None)
+    assert public["regime_states"] == [world.data["strategies"][0]["record"]]
+
+    for saved, code in ((public, "invalid_payload"), (public["regime_states"], "owner_tenant_missing")):
+        world.save("strategies", saved)
+        out = tmp_path / code
+        assert_gap(world.run(out), out, "strategies", code)
+    (tmp_path / "owner_tenant_missing" / "strategies.json").write_text(json.dumps(public["regime_states"]))
+    assert verdict(tmp_path / "owner_tenant_missing")["reasons"] == ["strategies.outer_row_missing"]
+
+
+def test_bff_redaction_of_sample_packets_is_a_gap(world, tmp_path):
+    packets = json.loads(json.dumps(world.data["packets"]))
+    packets[0]["evidence_refs"] = ["evidence://unresolved"]
+    items, count = redact_ooda_packet_items(
+        OperatorIdentity(operator_id="viewer", roles=["viewer"]), packets,
+        redact_fn=redact_evidence_refs, capabilities_fn=lambda _: [])
+    assert count > 0
+    world.routes["/bff/ooda/packets"] = {**listing(items), "meta": {"redacted_evidence_count": count}}
+    assert_gap(world.run(tmp_path / "out"), tmp_path / "out", "packets", "redacted")
+
+
+def export(monkeypatch, capsys, store, *, backend="postgres"):
+    """Execute the printed export script against ``store`` in place of the Postgres tables."""
+    seen = {}
+
+    def postgres(dsn, *, bootstrap=True):
+        seen.update(dsn=dsn, bootstrap=bootstrap, options=os.environ.get("PGOPTIONS"))
+        if store is None:
+            raise RuntimeError("password=hunter2")
+        return store
+
+    monkeypatch.setattr(RegimeStore, "postgres", staticmethod(postgres))
+    monkeypatch.setenv("PGOPTIONS", "")
+    monkeypatch.setenv("REGISTRY_STORE_BACKEND", backend)
+    monkeypatch.setenv("REGISTRY_STORE_DSN", "postgresql://stub")
+    monkeypatch.setattr(sys, "argv", ["-", TENANT, DAY])
+    assert tool.main(["--print-strategy-export"]) == 0
+    exec(compile(capsys.readouterr().out, "export", "exec"), {})
+    return capsys.readouterr().out, seen
+
+
+def test_export_keeps_whole_rows_of_this_tenant_and_day(world, tmp_path, monkeypatch, capsys):
+    row = world.data["strategies"][0]
+    store = native_store(world.data)
+
+    def add(rid, **outer):
+        record = {**row["record"], "regime_id": rid, "strategy_id": rid}
+        store._regimes.put(rid, {**row, "record": record, **outer})
+
+    add("foreign", owner_tenant="tenant-b")
+    add("other-day", session="2026-12-01")
+    out, seen = export(monkeypatch, capsys, store)
+    assert json.loads(out) == [row]
+    assert seen == {"dsn": "postgresql://stub", "bootstrap": False,
+                    "options": "-c default_transaction_read_only=on"}
+    (world.root / "strategies.json").write_text(out)
+    report = world.run(tmp_path / "out")
+    assert report["complete"] and verdict(tmp_path / "out")["verdict"] == "passed"
+
+    add("builtin", owner_tenant="__builtin__")
+    (world.root / "strategies.json").write_text(export(monkeypatch, capsys, store)[0])
+    assert_gap(world.run(tmp_path / "builtin"), tmp_path / "builtin", "strategies", "cross_tenant")
+
+
+@pytest.mark.parametrize("backend,store,code", [
+    ("memory", None, "registry_store_not_durable"), ("postgres", None, "registry_read_failed")])
+def test_export_fails_with_a_fixed_code(monkeypatch, capsys, backend, store, code):
+    with pytest.raises(SystemExit) as failure:
+        export(monkeypatch, capsys, store, backend=backend)
+    assert failure.value.code == code and capsys.readouterr().out == ""
+
+
+def test_print_export_runs_isolated():
+    result = subprocess.run(
+        [sys.executable, "-I", "acceptance/regime_capture.py", "--print-strategy-export"],
+        cwd=Path(__file__).resolve().parents[1], capture_output=True, text=True, timeout=30)
+    assert result.returncode == 0 and result.stdout == tool.STRATEGY_EXPORT
+
+
+# --- wrong day, duplicates, missing rows, model gaps, forged references ------------------------
+
+
+def other_day_receipt(receipts):
+    return [{**receipts[0], "response": {**receipts[0]["response"], "session": "2026-12-01"}}, receipts[1]]
+
+
+@pytest.mark.parametrize("name,change,code", [
+    ("evaluations", other_day_receipt, "wrong_session"),
+    ("evaluations", lambda v: [v[0], v[0]], "duplicate_row"),
+    ("strategies", lambda v: [{**v[0], "session": "2026-12-01"}], "wrong_session"),
+    ("strategies", lambda v: [{**v[0], "market": "US"}], "wrong_session"),
+    ("strategies", lambda v: v * 2, "duplicate_row"),
+])
+def test_wrong_day_and_duplicate_originals(world, tmp_path, name, change, code):
+    world.save(name, change(world.data[name]))
+    assert_gap(world.run(tmp_path / "out"), tmp_path / "out", name, code)
+
+
+def test_wrong_day_market_and_duplicate_packets(world, tmp_path):
+    path = f"/api/registry/regime/market-state/TW/{DAY}"
+    world.routes[path] = {**world.data["market"], "session": "2026-12-01"}
+    assert_gap(world.run(tmp_path / "a"), tmp_path / "a", "market", "wrong_session")
+    world.routes[path] = world.data["market"]
+    world.routes["/bff/ooda/packets"] = listing(world.data["packets"] * 2)
+    assert_gap(world.run(tmp_path / "b"), tmp_path / "b", "packets", "duplicate_row")
+
+
+def assert_listed(world, out, gap):
+    report = world.run(out)
+    assert gap in report["missing"] and not report["complete"]
+    assert verdict(out)["exit_code"] == 1
+    return report
+
+
+def test_strategy_row_named_by_a_receipt_but_absent(world, tmp_path):
+    row = world.data["strategies"][0]
+    record = {**row["record"], "regime_id": "regime:unnamed", "strategy_id": "family-b"}
+    world.save("strategies", [{**row, "record": record}])
+    assert_listed(world, tmp_path / "out", "strategies.rows_missing")
+
+
+def test_single_receipt_is_listed(world, tmp_path):
+    world.save("evaluations", world.data["evaluations"][:1])
+    assert_listed(world, tmp_path / "out", "evaluations.two_receipts_required")
+
+
+@pytest.mark.parametrize("field,gap", [
+    ("evaluation_summary", "models.validation_report_missing"),
+    ("approval_evidence", "models.approval_missing"),
+    ("version", "models.model_version_missing"),
+])
+def test_incomplete_model_entry_is_listed(world, tmp_path, field, gap):
+    world.data["models"][0].pop(field)
+    assert_listed(world, tmp_path / "out", gap)
+
+
+def test_refused_history_is_recorded_without_free_text(world, tmp_path):
+    model = world.data["models"][0]
+    model["artifact_state"] = "candidate"
+    report = model["evaluation_summary"]["validation"]
+    report.update(status="refused", reason="Some free text about family-a")
+    report["gates"]["history"]["value"] = 900
+    result = assert_listed(world, tmp_path / "out", "models.no_approved_model")
+    assert result["model_history"] == {"volatility/short": [
+        {"artifact_state": "candidate", "validation_status": "refused", "reason": None, "history_sessions": 900}]}
+    assert "family-a" not in json.dumps(result)
+
+
+def stored_validation(report):
+    entry = {"artifact_state": "candidate", "evaluation_summary": {"validation": report}}
+    return tool.validation_summary(entry)
+
+
+@pytest.mark.parametrize("horizon", ["short", "medium"])
+@pytest.mark.parametrize("status,reason,config", [
+    ("validated", "validation_passed", {"max_switches_per_year": 20.0}),
+    ("insufficient_history", "history_short:{n}<{need}", {"min_training_years": 30.0}),
+    ("failed", "gates_failed:switches_per_year", {"max_switches_per_year": 0.1}),
+])
+def test_real_research_payload_is_summarised(horizon, status, reason, config):
+    """fit_and_validate and prepare_regime_model_payload as they are; skipped without training libraries."""
+    pytest.importorskip("statsmodels")
+    pytest.importorskip("ruptures")
+    from services.research.regime import features as F, registration as R, validation as V
+    from services.research.tests.test_regime_research_route import DECISION_TIME, small_config, synthetic_observations
+
+    config = small_config(**config)
+    observations, _, _ = synthetic_observations(1600, seed=5)
+    inputs = F.build_volatility_inputs(observations, decision_time=DECISION_TIME, horizon=horizon, config=config)
+    model, report = V.fit_and_validate(inputs, config)
+    payload = R.prepare_regime_model_payload(model, report, input_refs=inputs.input_refs, config=config)["payload"]
+    entry = json.loads(json.dumps(payload))
+    stored = entry["evaluation_summary"]["validation"]
+    rows, cadence = stored["sessions"], stored["protocol"]["cadence_sessions"]
+    assert cadence == {"short": 1, "medium": 5}[horizon]
+    if status == "insufficient_history":
+        assert stored["gates"] == {}
+        reason = reason.format(n=rows, need=stored["protocol"]["min_training_rows"] + stored["protocol"]["refit_rows"])
+    else:
+        assert type(stored["gates"]["history"]["value"]) is float
+    summary = tool.validation_summary(entry)
+    assert summary == {"artifact_state": "draft", "validation_status": status, "reason": reason,
+                       "history_sessions": rows * cadence}
+    assert type(summary["history_sessions"]) is int
+    assert "models.validation_report_missing" not in tool.model_gaps([entry])
+
+
+@pytest.mark.parametrize("value,expected", [
+    (3640.0, 3640), (3640, 3640), (3640.5, None), (True, None), (float("nan"), None), (float("inf"), None),
+    (0, None), (-5.0, None), ("3640", None),
+])
+def test_history_depth_is_a_whole_finite_number_and_never_replaced(value, expected):
+    """A value that is present is judged as it is; report rows do not stand in for a bad one."""
+    report = {"gates": {"history": {"value": value}}, "sessions": 799, "protocol": {"cadence_sessions": 5}}
+    assert stored_validation(report)["history_sessions"] == expected
+
+
+@pytest.mark.parametrize("sessions,cadence,expected", [
+    (799, 1, 799), (727, 5, 3635), (799.0, 1.0, 799), (0, 1, None), (799, 0, None), (True, 1, None),
+    (799, True, None), (7.5, 1, None), (799, None, None), (None, 1, None), (float("inf"), 1, None),
+])
+def test_history_depth_from_report_rows_without_a_history_gate(sessions, cadence, expected):
+    report = {"gates": {}, "sessions": sessions, "protocol": {"cadence_sessions": cadence}}
+    assert stored_validation(report)["history_sessions"] == expected
+
+
+@pytest.mark.parametrize("reason,kept", [
+    ("validation_passed", "validation_passed"),
+    ("history_short:799<2572", "history_short:799<2572"),
+    ("gates_failed:history,refits", "gates_failed:history,refits"),
+    ("gates_failed:switches_per_year,expected_duration_sessions,label_stability",
+     "gates_failed:switches_per_year,expected_duration_sessions,label_stability"),
+    ("axis_unavailable:secret detail", "axis_unavailable"),
+    ("fit_failed:secret detail\nsecond line", "fit_failed"),
+    ("cadence_invalid:secret detail", "cadence_invalid"),
+    ("final_fit_failed:secret detail", "final_fit_failed"),
+    ("history_short:799<2572;final_fit_failed:secret detail", "history_short:799<2572;final_fit_failed"),
+    ("history_short:secret", None), ("history_short:799<2572 secret", None),
+    ("history_short:799<2572;secret", None), ("gates_failed:secret", None),
+    ("gates_failed:history,secret", None), ("gates_failed:", None), ("secret_detail", None),
+    ("Some free text about family-a", None), ("other_error:secret", None), (None, None), (7, None),
+])
+def test_only_structured_reason_codes_are_copied(reason, kept):
+    assert stored_validation({"reason": reason})["reason"] == kept
+
+
+def test_unreadable_model_status_is_not_called_unapproved(world, tmp_path):
+    report = world.run(tmp_path / "out", registry=None)
+    assert "models.no_approved_model" not in report["missing"] and report["model_history"] == {}
+
+
+def test_forged_reference_is_refused_after_a_complete_capture(world, tmp_path):
+    packet = world.data["packets"][1]
+    text = json.dumps(packet).replace(world.data["strategies"][0]["record"]["regime_id"], "regime:TW:forged")
+    world.routes["/bff/ooda/packets"] = listing([world.data["packets"][0], json.loads(text)])
+    assert world.run(tmp_path / "out")["complete"]
+    report = verdict(tmp_path / "out")
+    assert report["exit_code"] == 1 and report["reasons"] == ["packets[1].dangling_or_inactive_ref"]
