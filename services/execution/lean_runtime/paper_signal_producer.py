@@ -4272,13 +4272,90 @@ def _release_clocks_valid(pending, fill, released, destination, event, now):
         return False
 
 
+_RETIREMENT_FIELDS = {"retired_binding_id", "retired_at", "replacement_binding_id",
+                      "target_open_before_retirement", "release_binding"}
+
+
+def _original_settlement(binding, did, pending, settled, marker, journey):
+    """The pre-cutover writer marked only the decision and enqueue count.
+
+    A price clock dates the observation, never execution. Require the frozen
+    park and settlement to independently identify the original binding.
+    """
+    try:
+        bid = binding["binding_id"]
+        out = pending["decision_out"]
+        sid = out["signal_id"]
+        frozen = settled["decision_out"]
+        parked = parse_ts(journey["parked_at"])
+        target = parse_ts(pending["plan"]["execution_target_bar_start"])
+        fill = settled["fill"]
+        observed = parse_ts(fill["price_observed_at"])
+        expected = {"binding_id": bid, "decision_id": did, "signal_id": sid,
+                    "artifact_version": binding["artifact_version"], "journey_id": journey["journey_id"]}
+        parts = (pending, out, settled, frozen, journey, journey["binding"],
+                 journey.get("metadata") or {}, out.get("metadata") or {}, frozen.get("metadata") or {})
+        return (set(marker) == {"decision_id", "enqueued"} and marker["decision_id"] == did
+                and type(marker["enqueued"]) is int and marker["enqueued"] in (0, 1)
+                and isinstance(sid, str) and sid and journey["journey_id"]
+                and journey["binding"]["binding_id"] == frozen["binding_id"] == bid
+                and journey["binding"]["artifact_version"] == binding["artifact_version"]
+                and frozen.get("action") == out["action"]
+                and not any(part.get(k, v) != v for part in parts for k, v in expected.items())
+                and not any(_RETIREMENT_FIELDS.intersection(part) or part.get("decision_origin")
+                            or "released_at" in part or "released_to_binding_id" in part for part in parts)
+                and parse_ts(fill["bar_start"]) == target
+                and parked < target <= observed < parse_ts(binding["retired_at"])
+                and observed <= parse_ts(pending["plan"]["expires_at"]))
+    except (AttributeError, KeyError, TypeError, ValueError):
+        return False
+
+
+def _original_outcome(binding, row, settled, events):
+    """Retain original rejections and fills as diagnostics only."""
+    duplicate_ids = set()
+    originals = _retirement_outcomes(events, row["signal_id"], duplicate_ids)
+    if not originals:
+        return "not_retained"
+    event = originals[0]
+    meta = event.get("metadata") or {}
+    expected = {"binding_id": binding["binding_id"], "decision_id": row["decision_id"],
+                "signal_id": row["signal_id"], "journey_id": row["journey_id"],
+                "runtime_id": binding["runtime_id"], "capital_pool_id": binding["capital_pool_id"],
+                "artifact_version": binding["artifact_version"], "execution_mode": "paper"}
+    try:
+        created = parse_ts(event["created_at"])
+        observed = parse_ts(settled["fill"]["price_observed_at"])
+        if (len(originals) != 1 or not event.get("event_id") or event["event_id"] in duplicate_ids
+                or event.get("binding_id") != binding["binding_id"]
+                or event.get("decision_id") != row["decision_id"]
+                or any(part.get(k, v) != v for part in (event, meta) for k, v in expected.items())
+                or not observed.replace(microsecond=0) <= created < parse_ts(binding["retired_at"])):
+            return "conflict"
+    except (KeyError, ValueError):
+        return "conflict"
+    row["event_id"] = event["event_id"]
+    return event["event_type"]
+
+
+def _hold_noop(event, metadata, qty):
+    metrics = event.get("metrics") or {}
+    return (event["event_type"] == "paper_order_simulated" and metadata.get("noop_reason") == "hold_signal"
+            and metadata.get("order_status") == "not_submitted"
+            and metadata.get("decision_status", "no_order") == "no_order"
+            and all(part.get("action", "hold_signal_noop") == "hold_signal_noop" for part in (event, metrics))
+            and not any(part.get("submitted_to_broker") is True for part in (event, metadata, metrics))
+            and not metadata.get("resized_at_submission")
+            and (qty is None or (type(qty) in (int, float) and qty == 0)))
+
+
 def retirement_acceptance_report(bindings, store_for, runtime_for, *, now, since, history=None):
     """Read-only first-publication proof. Never drain queues or replay telemetry.
 
     Exit 77 means a real publication/outcome is still unobserved; 1 is a mismatch.
     Caller supplies the deployment switch time as ``since``. At most 2000 indexed
     records per binding within the existing 45-day discovery window are read.
-    ``history`` is called at most once, with every released signal ID.
+    ``history`` is called at most once, for released signals and legacy settlements.
     """
     by_id = {b["binding_id"]: b for b in bindings}
     if len(by_id) != len(bindings):
@@ -4291,6 +4368,7 @@ def retirement_acceptance_report(bindings, store_for, runtime_for, *, now, since
     retired = [b for b in bindings if b.get("status") == "retired" and parse_ts(b["retired_at"]) >= since]
     successors = {}
     rows, failures, waiting = [], [], []
+    original_decisions = []
     released_decisions = []
     runtime_cache = {}
     proven = 0
@@ -4316,10 +4394,13 @@ def retirement_acceptance_report(bindings, store_for, runtime_for, *, now, since
                 settled = store.get_decision_record(did + SETTLEMENT_RECORD_SUFFIX)
                 pre = parse_ts(pending["plan"]["execution_target_bar_start"]) < parse_ts(binding["retired_at"])
                 marker = store.get_decision_record(did + ENQUEUED_RECORD_SUFFIX)
-                if (settled and not settled.get("retired_binding_id")
-                        and not (marker and marker.get("released_to_binding_id") != bid)):
-                    # An immutable outcome from before retirement is outside this proof.
-                    continue
+                if settled and not _RETIREMENT_FIELDS.intersection(settled):
+                    # No enqueue, or an explicit same-binding enqueue. A legacy
+                    # two-field marker needs independent evidence below.
+                    if marker is None or (marker.get("released_to_binding_id") == bid
+                                          and marker.get("decision_id") == did
+                                          and not (marker.get("decision_origin") or {}).get("retired_at")):
+                        continue
                 row = {"decision_id": did, "retired_binding_id": bid,
                        "target_open_before_retirement": pre, "outcome": (settled or {}).get("status"),
                        "reason": (settled or {}).get("reason")}
@@ -4356,6 +4437,14 @@ def retirement_acceptance_report(bindings, store_for, runtime_for, *, now, since
                     waiting.append(("successor_paused:" if successor.get("status") == "paused"
                                     else "release_pending:") + did)
                     continue
+
+                if set(marker) == {"decision_id", "enqueued"}:
+                    journey = store.get_decision_record(did + DECISION_JOURNEY_SUFFIX)
+                    if _original_settlement(binding, did, pending, settled, marker, journey):
+                        row.update(record_scope="original_binding", journey_id=journey["journey_id"],
+                                   signal_id=pending["decision_out"]["signal_id"])
+                        original_decisions.append((binding, row, settled))
+                        continue
 
                 # From here on the current chain tail has no evidentiary role.
                 initial_failures, initial_waiting = len(failures), len(waiting)
@@ -4402,8 +4491,14 @@ def retirement_acceptance_report(bindings, store_for, runtime_for, *, now, since
                     binding, row, pending, settled, destination, released,
                     len(failures) > initial_failures or len(waiting) > initial_waiting))
     # One scoped read covers every released signal, so wait until all are known.
-    signal_ids = sorted({r["signal_id"] for _, r, *_ in released_decisions})
+    signal_ids = sorted({r["signal_id"] for _, r, *_ in released_decisions + original_decisions})
     retained = history(signal_ids) if history is not None and signal_ids else {}
+    for binding, row, settled in original_decisions:
+        outcome = (_original_outcome(binding, row, settled, retained.get(row["signal_id"], []))
+                   if history is not None else "history_unavailable")
+        row["original_outcome"] = outcome
+        if outcome == "conflict":
+            failures.append("original_outcome_conflict:" + row["decision_id"])
     for binding, row, pending, settled, destination, released, has_gap in released_decisions:
         bid, did, sid = binding["binding_id"], row["decision_id"], row["signal_id"]
         dest_id, runtime_id = destination["binding_id"], destination["runtime_id"]
@@ -4427,6 +4522,8 @@ def retirement_acceptance_report(bindings, store_for, runtime_for, *, now, since
         if not recent and not historical:
             if worker_issue in (None, "release_worker_missing"):
                 waiting.append("runtime_outcome_not_retained:" + did)
+                if not released:
+                    waiting.append("runtime_quantity_not_retained:" + did)
             continue
         if (len(recent) > 1 or len(historical) > 1
                 or any(e.get("event_id") in duplicate_ids for e in recent + historical)
@@ -4473,8 +4570,24 @@ def retirement_acceptance_report(bindings, store_for, runtime_for, *, now, since
                    event_reason=metadata.get("noop_reason") or metadata.get("reason_code"))
         if qty is None:
             waiting.append("runtime_quantity_not_retained:" + did)
-        if (metadata.get("noop_reason") == "hold_signal"
-                or not _release_clocks_valid(pending, fill, released, destination, event, now)):
+        if not _release_clocks_valid(pending, fill, released, destination, event, now):
+            failures.append("runtime_outcome:" + did)
+            continue
+        action = pending["decision_out"].get("action")
+        if (settled.get("decision_out") or {}).get("action", action) != action:
+            failures.append("runtime_outcome:" + did)
+            continue
+        if action == "HOLD":
+            # A genuine HOLD is observable, but never proves a trade, resize
+            # or submission-time no-trade. Only a trading decision can do so.
+            if not _hold_noop(event, metadata, qty):
+                failures.append("runtime_outcome:" + did)
+            else:
+                row["intentional_hold"] = True
+                if qty is not None:
+                    row["observed_quantity"] = qty
+            continue
+        if metadata.get("noop_reason") == "hold_signal":
             failures.append("runtime_outcome:" + did)
             continue
         if qty is None:
