@@ -490,12 +490,14 @@ class RetentionSweeper:
 
     def _held_by_minute_store(self, day: str) -> bool:
         """A session whose 1-minute bars, quarantine or verdict still exist may still cite its components."""
+        if self.intraday_root is None or not (self.intraday_root / "normalized" / "tw_price_1m").is_dir():
+            return True
         base = self.intraday_root / "normalized"
         return any((base / name / day).exists()
                    for name in ("tw_price_1m", "tw_price_1m_quarantine", "tw_price_1m_reconciled"))
 
     def _component_protected(self, path: Path, pin_dates: frozenset[str], pin_runs: frozenset[str],
-                             *, interrupted: bool = False) -> bool:
+                             *, cutoff: str, interrupted: bool = False) -> bool:
         """True unless this copy is proven unpinned, unreferenced and (before a delete starts) sealed.
 
         ``interrupted``: a delete that already passed this check was cut off, so the remaining
@@ -513,9 +515,16 @@ class RetentionSweeper:
             else:
                 days = {name.removeprefix("date=")}
                 for file in path.iterdir():
-                    run = file.name.removesuffix(".gz").removesuffix(".jsonl")
+                    if file.name.endswith(".jsonl.gz"):
+                        run = file.name.removesuffix(".jsonl.gz")
+                    elif file.name.endswith(".jsonl"):
+                        run = file.name.removesuffix(".jsonl")
+                    else:
+                        run = file.name
                     if run in pin_runs or (not interrupted and not _sealed_run_file(file)):
                         return True
+            if not days or any(not _COMPONENT_DAY_RE.fullmatch(d) or d >= cutoff for d in days):
+                return True
             return any(d in pin_dates or self._held_by_minute_store(d) for d in days)
         except OSError:
             return True
@@ -534,8 +543,10 @@ class RetentionSweeper:
         newest = next((b for b in reversed(bundles) if _sealed_bundle(b)), None)  # proves the consumer's cursor
         old = [p for p in partitions if _COMPONENT_DAY_RE.fullmatch(p.name.removeprefix("date="))
                and p.name.removeprefix("date=") < cutoff]
-        old += [b for b in bundles if b.parent.name.removeprefix("date=") < cutoff]
-        doomed = [p for p in old if p != newest and not self._component_protected(p, pin_dates, pin_runs)]
+        old += [b for b in bundles if _COMPONENT_DAY_RE.fullmatch(b.parent.name.removeprefix("date="))
+                and b.parent.name.removeprefix("date=") < cutoff]
+        doomed = [p for p in old if p != newest
+                  and not self._component_protected(p, pin_dates, pin_runs, cutoff=cutoff)]
         items = len(partitions) + len(bundles)
         out.update(cutoff=cutoff, kept_past_retention=len(old) - len(doomed), would_delete_partitions=len(doomed),
                    would_delete_bytes=sum(components_store.tree_size(p) for p in doomed),
@@ -549,12 +560,13 @@ class RetentionSweeper:
         except PinSourceUnavailable as exc:
             out["blocked"] = f"pins_unresolved: {exc}"[:300]
             return
+        cutoff = str(out["cutoff"])
         prefix = components_store.VOLUME_COMPONENTS_PRUNING_PREFIX
         leftovers = components_store.volume_component_leftovers(root)
         for path in (*leftovers, *doomed):
             interrupted = path.name.startswith(prefix)
             # Judged again right before each delete; anything that cannot be confirmed stays.
-            if self._component_protected(path, pins.trade_dates, pins.run_ids, interrupted=interrupted):
+            if self._component_protected(path, pins.trade_dates, pins.run_ids, cutoff=cutoff, interrupted=interrupted):
                 out["kept_at_delete"] = out.get("kept_at_delete", 0) + 1
                 continue
             size = components_store.tree_size(path)
@@ -628,13 +640,18 @@ def _sealed_bundle(bundle: Path) -> bool:
     try:
         receipt = json.loads((bundle / "persisted_boundary.json").read_bytes())
         manifest = (bundle / "manifest.json").read_bytes()
-        if (receipt["cache_manifest_sha256"] != hashlib.sha256(manifest).hexdigest()
-                or not receipt["cursor"].endswith(bundle.name.removeprefix("bundle-"))
+        manifest_doc = json.loads(manifest)
+        if (not isinstance(receipt, dict)
+                or not isinstance(manifest_doc, dict)
+                or not isinstance(manifest_doc.get("items"), list)
+                or receipt["cache_manifest_sha256"] != hashlib.sha256(manifest).hexdigest()
+                or not str(receipt["cursor"]).endswith(f"#{bundle.name.removeprefix('bundle-')}")
                 or any(p.name.endswith(".tmp") for p in bundle.iterdir())):
             return False
         return all(
-            hashlib.sha256((bundle / Path(item["raw_path"]).name).read_bytes()).hexdigest() == item["content_sha256"]
-            for item in json.loads(manifest)["items"])
+            hashlib.sha256((bundle / Path(item["raw_path"]).name).read_bytes()).hexdigest()
+            == str(item["content_sha256"]).lower()
+            for item in manifest_doc["items"])
     except (OSError, ValueError, KeyError, TypeError, AttributeError):
         return False
 

@@ -136,10 +136,14 @@ def _volume_components_usage(root: Path) -> tuple[int, int, int]:
     return count, total, largest
 
 
-def _indexed_component_runs(root: Path) -> set[str]:
+def _indexed_component_runs(root: Path) -> set[tuple[str, str]]:
     try:
         entries = json.loads((root / "bundles" / "index.json").read_text(encoding="utf-8"))["bundles"]
-        return {str(e.get("run_id")) for e in entries if e.get("source_id") == VOLUME_COMPONENTS_SOURCE}
+        return {
+            (str(e.get("date")), str(e.get("run_id")))
+            for e in entries
+            if e.get("source_id") == VOLUME_COMPONENTS_SOURCE
+        }
     except FileNotFoundError:
         return set()
 
@@ -151,7 +155,8 @@ def _remove_unpublished_component_bundles(root: Path) -> None:
     """
     indexed = _indexed_component_runs(root)
     for bundle_dir in (root / "bundles" / VOLUME_COMPONENTS_SOURCE).glob(f"*/{VOLUME_COMPONENTS_RUN_PREFIX}*"):
-        if not (bundle_dir / "manifest.json").is_file() and bundle_dir.name not in indexed:
+        if (bundle_dir.is_dir() and not (bundle_dir / "manifest.json").is_file()
+                and (bundle_dir.parent.name, bundle_dir.name) not in indexed):
             shutil.rmtree(bundle_dir)
 
 
@@ -580,12 +585,14 @@ class CollectorRunner:
             raise
         if not items:
             raise VolumeComponentsEmptyError(f"no volume component rows for {symbols} on {list(dates)}")
-        # raw file + items.jsonl row + manifest entry per item; 3x the raw bytes plus 512 covers all three.
+        # raw file + items.jsonl row + manifest entry per item, plus manifest envelope.
         per_date: dict[str, int] = {}
         for item in items:
             day = str(item.extra_fields.get("trade_date"))
-            per_date[day] = per_date.get(day, 0) + 3 * len(item.raw_bytes) + 512
-        incoming = sum(per_date.values())
+            row_bytes = len(json.dumps(item.to_jsonl_dict(), sort_keys=True, ensure_ascii=False).encode("utf-8")) + 1
+            manifest_bytes = len(item.item_id.encode("utf-8")) + len(item.url.encode("utf-8")) + 360
+            per_date[day] = per_date.get(day, 0) + len(item.raw_bytes) + row_bytes + manifest_bytes
+        incoming = sum(per_date.values()) + 1024
         if (max(per_date.values()) > VOLUME_COMPONENTS_MAX_BYTES_PER_DATE
                 or used + incoming + max(largest, incoming) > VOLUME_COMPONENTS_MAX_BYTES):
             raise VolumeComponentsCapacityError(f"{full} incoming={incoming}")
@@ -1203,7 +1210,8 @@ def _verify_daily_component_bundle(bundle_dir: Path, run_id: str, trade_date: st
         with BundleRawReader(bundle_dir) as raw:
             for item in manifest["items"]:
                 row, stored = rows[item["item_id"]], json.loads(raw.read(item["raw_path"]))
-                if (row["url"] != item["url"] or row["trade_date"] != trade_date or any(
+                if (row["url"] != item["url"] or row["trade_date"] != trade_date
+                        or row["dataset"] != "tw_price_daily_volume_components" or any(
                         row[k] != stored[k]
                         for k in ("dataset", "symbol", "trade_date", "category", "volume", "unit", "response_sha256"))):
                     raise BundleIntegrityError(f"row differs from its raw response: {item['item_id']}")
@@ -1225,6 +1233,13 @@ def _recover_volume_bundle(runner: CollectorRunner, run_id: str, trade_date: str
             source_id=VOLUME_COMPONENTS_SOURCE, date_str=bundle_dir.parent.name, run_id=run_id,
             finished_at=manifest["finished_at"], status=manifest["status"],
             bundle_sha256=manifest["bundle_sha256"],
+        )
+        runner.state_store.record_run_outcome(
+            source_id=VOLUME_COMPONENTS_STATE_KEY,
+            run_id=run_id,
+            finished_at=manifest["finished_at"],
+            policy_hash=manifest["fetch_policy_hash"],
+            block_reason=None,
         )
         found = True
     return found

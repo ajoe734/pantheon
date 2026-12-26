@@ -1,526 +1,224 @@
 {
- "task_id": "INTRADAY-CLOSE-CAPTURE-ODD-LOT-BASIS-20261225-DEV-6",
- "development_for": "INTRADAY-CLOSE-CAPTURE-ODD-LOT-BASIS-20261225",
- "owner": "Claude2",
- "reviewer": "Codex",
- "resume_at": "After merge, Claude reconnects the parent branch, resolves the SD conflict (parent anchor 82e441da69 adds the same SD paragraph that #9291 already carries) and checks the manifest registration. The parent keeps the download condition check, collector install approval and the nine hosted read-only readings.",
- "manifest_sync_required": true,
- "behaviour": {
-  "schedule": "capture-close runs capture_volume_components after price close and suspension capture. No new timer, service or collection code path. Trading days only, 18:00 up to 23:05 Asia/Taipei (block trading runs until 17:00).",
-  "symbols": "<collector data root>/state/volume-component-symbols.txt, comma or whitespace separated, first 200 kept. Missing or empty: not_configured, no request. Invalid: nothing requested.",
-  "once_per_day": "run_id volume-components-<date> plus a day ledger. An interrupted publish is finished without a request when the manifest verifies; a directory without a manifest is removed and fetched again. A damaged published bundle is reported and kept.",
-  "refusals": "HTTP 403 or login block: no further request that day, a second consecutive refusal pauses until policy change. 429: paused until max(24 h, Retry-After). State key is separate from the price source. A paused price source also stops components.",
-  "concurrency": "Non-blocking exclusive lock around check, fetch and write; bundles/index.json rewritten under the collector state lock.",
-  "capacity": "Collector refuses before writing. Pantheon consumes the bundle without storing rows so price bundles behind it still flow, logs an error and raises retention alarm volume_components_capacity_full at the next daily sweep. Days stay pending_official; after capacity is freed, the collector copy is still there."
- },
- "official_volume_evidence": {
-  "copied_from": "anchor 82e441da69, docs/deployment/evidence/INTRADAY-CLOSE-CAPTURE-ODD-LOT-BASIS-20261225/evidence.json (not on dev). Not re-fetched by this task.",
-  "limits": "The repository holds the report URLs and response SHA-256 values, not the raw response bytes. close_capture_1440 came from the coordinator's read of the collector host.",
-  "retrieved_at": "2026-12-25",
-  "official_statement": "MI_INDEX and STOCK_DAY notes: totals include regular, odd-lot, after-hours fixed-price and block trades; auctions and tender offers excluded.",
-  "provenance": {
-   "close_capture_1440": "task brief (coordinator read-only from collector host); not re-read by owner",
-   "other_values": "public TWSE reports fetched by owner; sha256 below"
+  "task_id": "INTRADAY-CLOSE-CAPTURE-ODD-LOT-BASIS-20261225-DEV-6",
+  "development_for": "INTRADAY-CLOSE-CAPTURE-ODD-LOT-BASIS-20261225",
+  "owner": "Antigravity",
+  "prior_anchors": "Claude2 (ab2ab795f7 collector), Claude (aa8b4112b4 copies, d45e42fd80 merge)",
+  "reviewer": "Codex",
+  "resume_at": "After merge, Claude reconnects the parent branch, resolves the SD conflict (parent anchor 82e441da69 adds the same SD paragraph that #9291 already carries) and checks the manifest registration. The parent keeps the download condition check, collector install approval and the nine hosted read-only readings.",
+  "manifest_sync_required": true,
+  "behaviour": {
+    "schedule": "capture-close runs capture_volume_components after price close and suspension capture; trading days only, 18:00-23:05 Asia/Taipei; no new timer or service.",
+    "symbols": "<collector data root>/state/volume-component-symbols.txt, comma/whitespace separated, <=16 KiB, first 200 unique kept. Missing/empty: not_configured; invalid: no request.",
+    "once_per_day": "Reserved run_id volume-components-<date> plus day ledger. Decision, reservation, fetch, publish, refusal and accounting share one critical section (volume-components.lock). Recovery verifies manifest, items.jsonl, date, source, run_id, dataset, status and raw content; damaged bundles are kept as evidence.",
+    "refusals": "Manual and scheduled entries share VOLUME_COMPONENTS_STATE_KEY. 403/login: no same-day retry, 2 consecutive pause until policy change. 429: paused until max(24h, Retry-After). Paused ticks consume 0 attempts. Price source state remains separate.",
+    "concurrency": "Collector: non-blocking flock volume-components.lock; index.json under state lock. Pantheon: non-blocking flock volume-components.lock shared by writer and RetentionSweeper; independent sweeper instances fail closed with store_busy.",
+    "capacity": "Collector enforces 600 bundles, 1 GiB (packing peak reserved), 4 MiB/date, .pruning-* counted, no overwrite. Pantheon reserves actual item bytes and run files across all pages/dates under store lock; refused bundles are flagged degraded (not no_new_data), queued in volume-components-deferred-*.json for replay, and never block later price bundles."
   },
-  "symbol_days": {
-   "2026-12-21": {
-    "2330": {
-     "official_total": 28841692,
-     "close_capture_1440": 25754000,
-     "intraday_odd": 1920972,
-     "afterhours_odd": 39620,
-     "afterhours_fixed": 17000,
-     "block_single": 1110100,
-     "official_minus_components": 25754000,
-     "total_minus_close_capture": 3087692
+  "official_volume_evidence": {
+    "copied_from": "anchor 82e441da69, docs/deployment/evidence/INTRADAY-CLOSE-CAPTURE-ODD-LOT-BASIS-20261225/evidence.json (not on dev). Not re-fetched by this task.",
+    "limits": "The repository holds the report URLs and response SHA-256 values, not the raw response bytes. close_capture_1440 came from the coordinator's read of the collector host.",
+    "retrieved_at": "2026-12-25",
+    "official_statement": "MI_INDEX and STOCK_DAY notes: totals include regular, odd-lot, after-hours fixed-price and block trades; auctions and tender offers excluded.",
+    "provenance": {"close_capture_1440": "task brief (coordinator read-only from collector host); not re-read by owner", "other_values": "public TWSE reports fetched by owner; sha256 below"},
+    "symbol_days": {
+      "2026-12-21": {
+        "2330": {"official_total": 28841692, "close_capture_1440": 25754000, "intraday_odd": 1920972, "afterhours_odd": 39620, "afterhours_fixed": 17000, "block_single": 1110100, "official_minus_components": 25754000, "total_minus_close_capture": 3087692},
+        "0050": {"official_total": 137785525, "close_capture_1440": 131314000, "intraday_odd": 5873611, "afterhours_odd": 144914, "afterhours_fixed": 453000, "block_single": 0, "official_minus_components": 131314000, "total_minus_close_capture": 6471525},
+        "2317": {"official_total": 33359668, "close_capture_1440": 32640000, "intraday_odd": 593511, "afterhours_odd": 32157, "afterhours_fixed": 19000, "block_single": 75000, "official_minus_components": 32640000, "total_minus_close_capture": 719668}
+      },
+      "2026-12-22": {
+        "2330": {"official_total": 23705444, "close_capture_1440": 23081444, "intraday_odd": 1112251, "afterhours_odd": 21193, "afterhours_fixed": 27000, "block_single": 624000, "official_minus_components": 21921000, "total_minus_close_capture": 624000},
+        "0050": {"official_total": 98901290, "close_capture_1440": 98901290, "intraday_odd": 5535737, "afterhours_odd": 70553, "afterhours_fixed": 194000, "block_single": 0, "official_minus_components": 93101000, "total_minus_close_capture": 0},
+        "2317": {"official_total": 28733769, "close_capture_1440": 28733769, "intraday_odd": 336441, "afterhours_odd": 6328, "afterhours_fixed": 21000, "block_single": 0, "official_minus_components": 28370000, "total_minus_close_capture": 0}
+      },
+      "2026-12-23": {
+        "2330": {"official_total": 26016548, "close_capture_1440": 25865548, "intraday_odd": 1833345, "afterhours_odd": 62203, "afterhours_fixed": 93000, "block_single": 151000, "official_minus_components": 23877000, "total_minus_close_capture": 151000},
+        "0050": {"official_total": 181737995, "close_capture_1440": 181737995, "intraday_odd": 14924043, "afterhours_odd": 251952, "afterhours_fixed": 522000, "block_single": 0, "official_minus_components": 166040000, "total_minus_close_capture": 0},
+        "2317": {"official_total": 29075069, "close_capture_1440": 29060069, "intraday_odd": 356719, "afterhours_odd": 11350, "afterhours_fixed": 39000, "block_single": 0, "official_minus_components": 28668000, "total_minus_close_capture": 15000}
+      },
+      "2026-12-24": {
+        "2330": {"official_total": 14879244, "close_capture_1440": 14491244, "intraday_odd": 935044, "afterhours_odd": 19200, "afterhours_fixed": 25000, "block_single": 388000, "official_minus_components": 13512000, "total_minus_close_capture": 388000},
+        "0050": {"official_total": 75187897, "close_capture_1440": 75187897, "intraday_odd": 2854759, "afterhours_odd": 104138, "afterhours_fixed": 199000, "block_single": 0, "official_minus_components": 72030000, "total_minus_close_capture": 0},
+        "2317": {"official_total": 24256612, "close_capture_1440": 24256612, "intraday_odd": 365023, "afterhours_odd": 17589, "afterhours_fixed": 31000, "block_single": 0, "official_minus_components": 23843000, "total_minus_close_capture": 0}
+      }
     },
-    "0050": {
-     "official_total": 137785525,
-     "close_capture_1440": 131314000,
-     "intraday_odd": 5873611,
-     "afterhours_odd": 144914,
-     "afterhours_fixed": 453000,
-     "block_single": 0,
-     "official_minus_components": 131314000,
-     "total_minus_close_capture": 6471525
-    },
-    "2317": {
-     "official_total": 33359668,
-     "close_capture_1440": 32640000,
-     "intraday_odd": 593511,
-     "afterhours_odd": 32157,
-     "afterhours_fixed": 19000,
-     "block_single": 75000,
-     "official_minus_components": 32640000,
-     "total_minus_close_capture": 719668
-    }
-   },
-   "2026-12-22": {
-    "2330": {
-     "official_total": 23705444,
-     "close_capture_1440": 23081444,
-     "intraday_odd": 1112251,
-     "afterhours_odd": 21193,
-     "afterhours_fixed": 27000,
-     "block_single": 624000,
-     "official_minus_components": 21921000,
-     "total_minus_close_capture": 624000
-    },
-    "0050": {
-     "official_total": 98901290,
-     "close_capture_1440": 98901290,
-     "intraday_odd": 5535737,
-     "afterhours_odd": 70553,
-     "afterhours_fixed": 194000,
-     "block_single": 0,
-     "official_minus_components": 93101000,
-     "total_minus_close_capture": 0
-    },
-    "2317": {
-     "official_total": 28733769,
-     "close_capture_1440": 28733769,
-     "intraday_odd": 336441,
-     "afterhours_odd": 6328,
-     "afterhours_fixed": 21000,
-     "block_single": 0,
-     "official_minus_components": 28370000,
-     "total_minus_close_capture": 0
-    }
-   },
-   "2026-12-23": {
-    "2330": {
-     "official_total": 26016548,
-     "close_capture_1440": 25865548,
-     "intraday_odd": 1833345,
-     "afterhours_odd": 62203,
-     "afterhours_fixed": 93000,
-     "block_single": 151000,
-     "official_minus_components": 23877000,
-     "total_minus_close_capture": 151000
-    },
-    "0050": {
-     "official_total": 181737995,
-     "close_capture_1440": 181737995,
-     "intraday_odd": 14924043,
-     "afterhours_odd": 251952,
-     "afterhours_fixed": 522000,
-     "block_single": 0,
-     "official_minus_components": 166040000,
-     "total_minus_close_capture": 0
-    },
-    "2317": {
-     "official_total": 29075069,
-     "close_capture_1440": 29060069,
-     "intraday_odd": 356719,
-     "afterhours_odd": 11350,
-     "afterhours_fixed": 39000,
-     "block_single": 0,
-     "official_minus_components": 28668000,
-     "total_minus_close_capture": 15000
-    }
-   },
-   "2026-12-24": {
-    "2330": {
-     "official_total": 14879244,
-     "close_capture_1440": 14491244,
-     "intraday_odd": 935044,
-     "afterhours_odd": 19200,
-     "afterhours_fixed": 25000,
-     "block_single": 388000,
-     "official_minus_components": 13512000,
-     "total_minus_close_capture": 388000
-    },
-    "0050": {
-     "official_total": 75187897,
-     "close_capture_1440": 75187897,
-     "intraday_odd": 2854759,
-     "afterhours_odd": 104138,
-     "afterhours_fixed": 199000,
-     "block_single": 0,
-     "official_minus_components": 72030000,
-     "total_minus_close_capture": 0
-    },
-    "2317": {
-     "official_total": 24256612,
-     "close_capture_1440": 24256612,
-     "intraday_odd": 365023,
-     "afterhours_odd": 17589,
-     "afterhours_fixed": 31000,
-     "block_single": 0,
-     "official_minus_components": 23843000,
-     "total_minus_close_capture": 0
-    }
-   }
+    "sources": [
+      {"url": "https://www.twse.com.tw/rwd/zh/afterTrading/MI_INDEX?date=20261221&type=ALLBUT0999&response=json", "sha256": "41b6992f3cc38c4206e07448acf0b2f162ab0d70d5f211cb22700739b45f379a"},
+      {"url": "https://www.twse.com.tw/rwd/zh/afterTrading/TWTC7U?date=20261221&response=json", "sha256": "879a076af79fb44091d7688ad3d92f5969533a0e51b367af0dc0afb79cff6a46"},
+      {"url": "https://www.twse.com.tw/rwd/zh/afterTrading/TWT53U?date=20261221&response=json", "sha256": "7ab84e894577db111effad95e331cfd7eac00f5192673f067913c2e1d3b09026"},
+      {"url": "https://www.twse.com.tw/rwd/zh/afterTrading/BFT41U?date=20261221&selectType=ALL&response=json", "sha256": "84a57b1a3ee43d43d668322013e7f348c94ece47d1ed7bf4f0ce993be68de439"},
+      {"url": "https://www.twse.com.tw/rwd/zh/block/BFIAUU?date=20261221&selectType=S&response=json", "sha256": "1e3c829db701b57398563586971678595dafe1386621e54183c56a51cd27aa5f"},
+      {"url": "https://www.twse.com.tw/rwd/zh/afterTrading/MI_INDEX?date=20261222&type=ALLBUT0999&response=json", "sha256": "4956344edf9ed90d40f80d3e17aff9e925a3dcf14fc795f8be77e186e2fbacd7"},
+      {"url": "https://www.twse.com.tw/rwd/zh/afterTrading/TWTC7U?date=20261222&response=json", "sha256": "383626d68fa71d91a39bf6295f1ff09ff3eaa7ef9224aa06f456462b997825ab"},
+      {"url": "https://www.twse.com.tw/rwd/zh/afterTrading/TWT53U?date=20261222&response=json", "sha256": "cd5cfdf296065cd2ce707968b7c29b5563d1c1dce4ab282f5e0be133747bf861"},
+      {"url": "https://www.twse.com.tw/rwd/zh/afterTrading/BFT41U?date=20261222&selectType=ALL&response=json", "sha256": "7e9a3c72539dc14887e80fcf146a5a21670e911dbdd557759d3e7babd35bf33c"},
+      {"url": "https://www.twse.com.tw/rwd/zh/block/BFIAUU?date=20261222&selectType=S&response=json", "sha256": "c0efb914c77d200ffe79bd6d9b6a801caf2ff53eacd9cb536db08cbd99338a39"},
+      {"url": "https://www.twse.com.tw/rwd/zh/afterTrading/MI_INDEX?date=20261223&type=ALLBUT0999&response=json", "sha256": "3e21f539f425b6e63cedb7e69ad89cf71ac8c46ebab6959a12919f5f16d44c2e"},
+      {"url": "https://www.twse.com.tw/rwd/zh/afterTrading/TWTC7U?date=20261223&response=json", "sha256": "6b845ec9fae4a802142aafce669aeafc85f4340f9020702d02791453021a90c2"},
+      {"url": "https://www.twse.com.tw/rwd/zh/afterTrading/TWT53U?date=20261223&response=json", "sha256": "6cb99c4b1aa90d580bd86624803d06fb8fd01fa4cb1173682fe2b31bf27476a7"},
+      {"url": "https://www.twse.com.tw/rwd/zh/afterTrading/BFT41U?date=20261223&selectType=ALLBUT0999&response=json", "sha256": "f2255bf7a77f54c683250e3e6636edf01dcabc0fc158404b9b89130fd7fae6de"},
+      {"url": "https://www.twse.com.tw/rwd/zh/block/BFIAUU?date=20261223&selectType=S&response=json", "sha256": "68e74b3a2f6790e509bb2f311278978c86940c82c701d0e3cdd1c390538229c8"},
+      {"url": "https://www.twse.com.tw/rwd/zh/afterTrading/MI_INDEX?date=20261224&type=ALLBUT0999&response=json", "sha256": "c4819e6c20eb40212ab09fc45ba3bb0f6f4402f66c3b6b75e2ca3641b29ff553"},
+      {"url": "https://www.twse.com.tw/rwd/zh/afterTrading/TWTC7U?date=20261224&response=json", "sha256": "f3c57eac13e402fd1d93e08d1e5e71204674495aa33e23346940e245564df7c1"},
+      {"url": "https://www.twse.com.tw/rwd/zh/afterTrading/TWT53U?date=20261224&response=json", "sha256": "eb8def2a08a112edf5914f6f3c918898a613137cd9232a7336e241e17c26a116"},
+      {"url": "https://www.twse.com.tw/rwd/zh/afterTrading/BFT41U?date=20261224&selectType=ALLBUT0999&response=json", "sha256": "5ae7ee655f76ed950ccd6e6f3b5d5b4a1858f40cb91e5e22c1624d81673338ed"},
+      {"url": "https://www.twse.com.tw/rwd/zh/block/BFIAUU?date=20261224&selectType=S&response=json", "sha256": "7034414918907b4ae0cdee5dd4c51f461c15ea57bf9cac0a6109e16fa8026cac"}
+    ],
+    "findings": [
+      "2026-12-21 official_minus_components equals the 14:40 value for 2330, 0050, 2317 (regular board lots only).",
+      "2026-12-22 to 12-24 the 14:40 value includes odd-lot and after-hours fixed-price volume and leaves out single-security block volume, except 2317 on 2026-12-23: 15000 shares left out with no single-security block row (stock-basket report has trades that day; per-symbol detail not verified).",
+      "2026-12-22 official_minus_components 2330=21921000 and 0050=93101000 equal the observed 1-minute sums in the brief."
+    ]
   },
-  "sources": [
-   {
-    "url": "https://www.twse.com.tw/rwd/zh/afterTrading/MI_INDEX?date=20261221&type=ALLBUT0999&response=json",
-    "sha256": "41b6992f3cc38c4206e07448acf0b2f162ab0d70d5f211cb22700739b45f379a"
-   },
-   {
-    "url": "https://www.twse.com.tw/rwd/zh/afterTrading/TWTC7U?date=20261221&response=json",
-    "sha256": "879a076af79fb44091d7688ad3d92f5969533a0e51b367af0dc0afb79cff6a46"
-   },
-   {
-    "url": "https://www.twse.com.tw/rwd/zh/afterTrading/TWT53U?date=20261221&response=json",
-    "sha256": "7ab84e894577db111effad95e331cfd7eac00f5192673f067913c2e1d3b09026"
-   },
-   {
-    "url": "https://www.twse.com.tw/rwd/zh/afterTrading/BFT41U?date=20261221&selectType=ALL&response=json",
-    "sha256": "84a57b1a3ee43d43d668322013e7f348c94ece47d1ed7bf4f0ce993be68de439"
-   },
-   {
-    "url": "https://www.twse.com.tw/rwd/zh/block/BFIAUU?date=20261221&selectType=S&response=json",
-    "sha256": "1e3c829db701b57398563586971678595dafe1386621e54183c56a51cd27aa5f"
-   },
-   {
-    "url": "https://www.twse.com.tw/rwd/zh/afterTrading/MI_INDEX?date=20261222&type=ALLBUT0999&response=json",
-    "sha256": "4956344edf9ed90d40f80d3e17aff9e925a3dcf14fc795f8be77e186e2fbacd7"
-   },
-   {
-    "url": "https://www.twse.com.tw/rwd/zh/afterTrading/TWTC7U?date=20261222&response=json",
-    "sha256": "383626d68fa71d91a39bf6295f1ff09ff3eaa7ef9224aa06f456462b997825ab"
-   },
-   {
-    "url": "https://www.twse.com.tw/rwd/zh/afterTrading/TWT53U?date=20261222&response=json",
-    "sha256": "cd5cfdf296065cd2ce707968b7c29b5563d1c1dce4ab282f5e0be133747bf861"
-   },
-   {
-    "url": "https://www.twse.com.tw/rwd/zh/afterTrading/BFT41U?date=20261222&selectType=ALL&response=json",
-    "sha256": "7e9a3c72539dc14887e80fcf146a5a21670e911dbdd557759d3e7babd35bf33c"
-   },
-   {
-    "url": "https://www.twse.com.tw/rwd/zh/block/BFIAUU?date=20261222&selectType=S&response=json",
-    "sha256": "c0efb914c77d200ffe79bd6d9b6a801caf2ff53eacd9cb536db08cbd99338a39"
-   },
-   {
-    "url": "https://www.twse.com.tw/rwd/zh/afterTrading/MI_INDEX?date=20261223&type=ALLBUT0999&response=json",
-    "sha256": "3e21f539f425b6e63cedb7e69ad89cf71ac8c46ebab6959a12919f5f16d44c2e"
-   },
-   {
-    "url": "https://www.twse.com.tw/rwd/zh/afterTrading/TWTC7U?date=20261223&response=json",
-    "sha256": "6b845ec9fae4a802142aafce669aeafc85f4340f9020702d02791453021a90c2"
-   },
-   {
-    "url": "https://www.twse.com.tw/rwd/zh/afterTrading/TWT53U?date=20261223&response=json",
-    "sha256": "6cb99c4b1aa90d580bd86624803d06fb8fd01fa4cb1173682fe2b31bf27476a7"
-   },
-   {
-    "url": "https://www.twse.com.tw/rwd/zh/afterTrading/BFT41U?date=20261223&selectType=ALLBUT0999&response=json",
-    "sha256": "f2255bf7a77f54c683250e3e6636edf01dcabc0fc158404b9b89130fd7fae6de"
-   },
-   {
-    "url": "https://www.twse.com.tw/rwd/zh/block/BFIAUU?date=20261223&selectType=S&response=json",
-    "sha256": "68e74b3a2f6790e509bb2f311278978c86940c82c701d0e3cdd1c390538229c8"
-   },
-   {
-    "url": "https://www.twse.com.tw/rwd/zh/afterTrading/MI_INDEX?date=20261224&type=ALLBUT0999&response=json",
-    "sha256": "c4819e6c20eb40212ab09fc45ba3bb0f6f4402f66c3b6b75e2ca3641b29ff553"
-   },
-   {
-    "url": "https://www.twse.com.tw/rwd/zh/afterTrading/TWTC7U?date=20261224&response=json",
-    "sha256": "f3c57eac13e402fd1d93e08d1e5e71204674495aa33e23346940e245564df7c1"
-   },
-   {
-    "url": "https://www.twse.com.tw/rwd/zh/afterTrading/TWT53U?date=20261224&response=json",
-    "sha256": "eb8def2a08a112edf5914f6f3c918898a613137cd9232a7336e241e17c26a116"
-   },
-   {
-    "url": "https://www.twse.com.tw/rwd/zh/afterTrading/BFT41U?date=20261224&selectType=ALLBUT0999&response=json",
-    "sha256": "5ae7ee655f76ed950ccd6e6f3b5d5b4a1858f40cb91e5e22c1624d81673338ed"
-   },
-   {
-    "url": "https://www.twse.com.tw/rwd/zh/block/BFIAUU?date=20261224&selectType=S&response=json",
-    "sha256": "7034414918907b4ae0cdee5dd4c51f461c15ea57bf9cac0a6109e16fa8026cac"
-   }
+  "runtime_budget": {
+    "measured": "Offline on this branch, 2026-12-26: 200 symbols, 800 rows, FixtureTransport, one date, temporary storage. collector bundle 1,654,292 bytes; Pantheon raw 2,822,612 + normalized 2,752,212 + cache 934,813 = 6,509,637 bytes (2 pulls). 488 trading days: collector 0.81 GB of 1 GiB, Pantheon 3.18 GB of 4 GiB.",
+    "network": "4 requests per successful day, >= 5 s apart, one connection; at most 24 per day. Reports are whole-market; parse limit 8 MiB each. DEV-2 measured 331,738 bytes combined for 2026-12-22.",
+    "writers_ref": "proposed_manifest_entries",
+    "note": "Single canonical writer list lives in proposed_manifest_entries to stay under the diff_budget evidence cap."
+  },
+  "proposed_manifest_entries": [
+    {
+      "owner": "collector host",
+      "kind": "bundle directory + pack peak + prune temp",
+      "pattern": "bundles/collector-tw-twse-price-history/<date>/volume-components-*/ (raw.zip.part, raw.zip, .pruning-volume-components-*)",
+      "writer": "CollectorRunner._run_volume_components_locked / pack_bundle / prune_bundles",
+      "cadence": "at most 1 successful scheduled publish/trading day (18:00-23:00 Taipei, <=6 request-attempts x 4 req; paused ticks consume 0 attempts); plus manual runs with non-reserved run_id",
+      "size": "1,654,292 B (802 files) at 200 symbols; pack peak <=2x bundle during raw.zip.part verification before loose unlink",
+      "count_at_hosted_scale": "488 bundles / 730 days (~807 MB unpacked)",
+      "growth_per_day": "1,654,292 B / trading day",
+      "cap": "600 bundles; 1 GiB total reserving max(largest, incoming) for packing peak; 4 MiB checked per trade date; .pruning-* leftovers counted; no overwrite of existing run_id",
+      "cleanup": "pack-bundles after 30 days; prune_bundles removes packed copies after 730 days and finishes .pruning-* leftovers; unpacked bundles stay and count toward cap",
+      "bound_status": "bounded",
+      "bound_proof": {"file": "deploy/collector/collector_stack/runner.py", "contains": "VOLUME_COMPONENTS_MAX_BYTES = 1024 * 1024 * 1024"},
+      "task": "INTRADAY-CLOSE-CAPTURE-ODD-LOT-BASIS-20261225-DEV-6"
+    },
+    {
+      "owner": "collector host",
+      "kind": "shared json index (existing)",
+      "pattern": "bundles/index.json",
+      "writer": "BundleWriter._update_index (under CollectorStateStore.transaction())",
+      "cadence": "per publish or recovery",
+      "size": "~328 B per entry",
+      "count_at_hosted_scale": "<=600 component entries",
+      "growth_per_day": "1 entry / trading day",
+      "cap": "follows 600 bundle cap (~200 KB of component entries)",
+      "cleanup": "_drop_pruned_component_entries drops volume-components-* entries missing manifest.json on each prune",
+      "bound_status": "bounded",
+      "bound_proof": {"file": "deploy/collector/collector_stack/bundle.py", "contains": "def _drop_pruned_component_entries"},
+      "task": "INTRADAY-CLOSE-CAPTURE-ODD-LOT-BASIS-20261225-DEV-6"
+    },
+    {
+      "owner": "collector host",
+      "kind": "operator-written symbol list",
+      "pattern": "state/volume-component-symbols.txt",
+      "writer": "operator at install; collector reads only",
+      "cadence": "on list change",
+      "size": "<=16 KiB",
+      "count_at_hosted_scale": "1 file",
+      "growth_per_day": "0",
+      "cap": "16 KiB read limit and 200 unique symbols",
+      "cleanup": "replaced in place",
+      "bound_status": "bounded",
+      "bound_proof": {"file": "deploy/collector/collector_stack/runner.py", "contains": "VOLUME_COMPONENTS_SYMBOLS_MAX_BYTES = 16 * 1024"},
+      "task": "INTRADAY-CLOSE-CAPTURE-ODD-LOT-BASIS-20261225-DEV-6"
+    },
+    {
+      "owner": "collector host",
+      "kind": "day ledger",
+      "pattern": "state/same-day-close/volume-components.json",
+      "writer": "runner._mark (under volume-components.lock)",
+      "cadence": "at most once / trading day",
+      "size": "~80 B / day",
+      "count_at_hosted_scale": "<=400 days (<40 KB)",
+      "growth_per_day": "~80 B until cap",
+      "cap": "400 entries",
+      "cleanup": "oldest entries dropped on write",
+      "bound_status": "bounded",
+      "bound_proof": {"file": "deploy/collector/collector_stack/runner.py", "contains": "CLOSE_LEDGER_LIMIT = 400"},
+      "task": "INTRADAY-CLOSE-CAPTURE-ODD-LOT-BASIS-20261225-DEV-6"
+    },
+    {
+      "owner": "collector host",
+      "kind": "state/status keys and lock file",
+      "pattern": "state/collector-state.json, status.json, bundles/status.json, state/volume-components.lock",
+      "writer": "runner.capture_volume_components / _run_volume_components_locked",
+      "cadence": "every capture-close tick from 18:00 and manual refusals/outcomes",
+      "size": "<2 KiB keys; empty lock file",
+      "count_at_hosted_scale": "1 close_capture key + 1 shared source refusal/pause key",
+      "growth_per_day": "0 (overwritten in place)",
+      "cap": "fixed key set",
+      "cleanup": "overwritten in place",
+      "bound_status": "bounded",
+      "bound_proof": {"file": "deploy/collector/collector_stack/runner.py", "contains": "VOLUME_COMPONENTS_STATE_KEY"},
+      "task": "INTRADAY-CLOSE-CAPTURE-ODD-LOT-BASIS-20261225-DEV-6"
+    },
+    {
+      "owner": "source-ingest",
+      "kind": "append-only run files + prune/temp",
+      "pattern": "raw/*/tw_price_daily_volume_components/date=*/*.jsonl[.gz], normalized/tw_price_daily_volume_components/date=*/*.jsonl[.gz] (.pruning-date=*, .*.tmp)",
+      "writer": "MarketDataStorageWriter; admitted by CollectorBundleAdapter._components_to_store under volume-components.lock",
+      "cadence": "per pull of a new or replayed component bundle (2 pulls/day at 200 symbols)",
+      "size": "raw 2,822,612 B + normalized 2,752,212 B / day; temp files transient per write",
+      "count_at_hosted_scale": "4 files/day, 1,952 / 488 trading days (cap 5000)",
+      "growth_per_day": "5,574,824 B / trading day",
+      "cap": "shared 4 GiB (reserving max(16 KiB, 4*item_bytes+4096)/row); 5000 run files reserved across all pages and dates of the batch; .pruning-* counted",
+      "cleanup": "RetentionSweeper volume_components removes sealed copies older than 730 days (strictly < cutoff, exact ext strip) when unpinned and unreferenced by tw_price_1m/quarantine/reconciled; re-checked at delete and on .pruning-* resume",
+      "bound_status": "bounded",
+      "bound_proof": {"file": "services/source_ingestion/connectors/collector_bundle.py", "contains": "VOLUME_COMPONENTS_MAX_RUN_FILES = 5000"},
+      "task": "INTRADAY-CLOSE-CAPTURE-ODD-LOT-BASIS-20261225-DEV-6"
+    },
+    {
+      "owner": "source-ingest",
+      "kind": "verified bundle cache + seal/temp/prune",
+      "pattern": "raw/*/tw_price_daily/date=*/bundle-volume-components-*/ (persisted_boundary.json, .pruning-bundle-volume-components-*, .*.tmp)",
+      "writer": "CollectorBundleAdapter._write_raw / _acknowledge_boundary",
+      "cadence": "once per new or replayed component bundle with rows to store; no directory for empty or refused bundles",
+      "size": "934,813 B (802 files) / day; atomic .*.tmp replaced on write",
+      "count_at_hosted_scale": "488 dirs / 730 days (cap 1500)",
+      "growth_per_day": "934,813 B / trading day",
+      "cap": "shared 4 GiB; 1500 dirs; .pruning-* counted",
+      "cleanup": "same sweeper rule; requires valid persisted_boundary.json matching manifest SHA-256 and cursor #<run_id>, no .tmp files, all raw hashes valid, and newest sealed bundle kept",
+      "bound_status": "bounded",
+      "bound_proof": {"file": "services/source_ingestion/connectors/collector_bundle.py", "contains": "VOLUME_COMPONENTS_MAX_BUNDLES = 1500"},
+      "task": "INTRADAY-CLOSE-CAPTURE-ODD-LOT-BASIS-20261225-DEV-6"
+    },
+    {
+      "owner": "source-ingest",
+      "kind": "deferred replay queue + store lock",
+      "pattern": "volume-components-deferred-<connector>.json, volume-components.lock",
+      "writer": "CollectorBundleAdapter._save_deferred_components / lock_volume_components",
+      "cadence": "on capacity refusal or replay drain",
+      "size": "<=40 KiB (~600 cursor keys); empty lock file",
+      "count_at_hosted_scale": "1 queue file + 1 lock file per market data root",
+      "growth_per_day": "0 steady; capped at 600 deferred cursors",
+      "cap": "VOLUME_COMPONENTS_MAX_DEFERRED = 600 (pauses beyond cap)",
+      "cleanup": "cursors removed when rows are stored or proven already present; atomic temp replace",
+      "bound_status": "bounded",
+      "bound_proof": {"file": "services/source_ingestion/connectors/collector_bundle.py", "contains": "VOLUME_COMPONENTS_MAX_DEFERRED = 600"},
+      "task": "INTRADAY-CLOSE-CAPTURE-ODD-LOT-BASIS-20261225-DEV-6"
+    }
   ],
-  "findings": [
-   "2026-12-21 official_minus_components equals the 14:40 value for 2330, 0050, 2317 (regular board lots only).",
-   "2026-12-22 to 12-24 the 14:40 value includes odd-lot and after-hours fixed-price volume and leaves out single-security block volume, except 2317 on 2026-12-23: 15000 shares left out with no single-security block row (stock-basket report has trades that day; per-symbol detail not verified).",
-   "2026-12-22 official_minus_components 2330=21921000 and 0050=93101000 equal the observed 1-minute sums in the brief."
-  ]
- },
- "runtime_budget": {
-  "measured": "Offline on this branch, 2026-12-26: 200 symbols, 800 rows, FixtureTransport, one date, temporary storage. collector bundle 1,654,292 bytes; Pantheon raw 2,822,612 + normalized 2,752,212 + cache 934,813 = 6,509,637 bytes (2 pulls). 488 trading days: collector 0.81 GB of 1 GiB, Pantheon 3.18 GB of 4 GiB.",
-  "network": "4 requests per successful day, >= 5 s apart, one connection; at most 24 per day. Reports are whole-market; parse limit 8 MiB each. DEV-2 measured 331,738 bytes combined for 2026-12-22.",
-  "writers": [
-   {
-    "owner": "collector host",
-    "kind": "bundle directory",
-    "pattern": "bundles/collector-tw-twse-price-history/<date>/volume-components-*/",
-    "writer": "CollectorRunner.run_volume_components",
-    "cadence": "at most one successful scheduled publish per trading day (18:00-23:00 Taipei, at most 6 attempts x 4 requests); plus operator runs",
-    "size": "1,654,292 bytes and 802 files at 200 symbols (800 rows)",
-    "count_at_hosted_scale": "488 bundles over 730 days, about 807 MB before packing",
-    "growth_per_day": "1,654,292 bytes per trading day",
-    "cap": "600 bundles and 1 GiB; 4 MiB per collected date",
-    "cleanup": "pack-bundles after 30 days, prune of packed bundles after 730 days; unpacked bundles stay and count towards the cap",
-    "bound_status": "bounded",
-    "bound_proof": {
-     "file": "deploy/collector/collector_stack/runner.py",
-     "contains": "VOLUME_COMPONENTS_MAX_BYTES = 1024 * 1024 * 1024"
-    },
-    "task": "INTRADAY-CLOSE-CAPTURE-ODD-LOT-BASIS-20261225-DEV-6"
-   },
-   {
-    "owner": "collector host",
-    "kind": "shared json index (existing)",
-    "pattern": "bundles/index.json",
-    "writer": "BundleWriter._update_index, now under the state lock",
-    "cadence": "at most one successful scheduled publish per trading day (18:00-23:00 Taipei, at most 6 attempts x 4 requests); plus operator runs",
-    "size": "328 bytes per entry",
-    "count_at_hosted_scale": "<= 600 component entries",
-    "growth_per_day": "one entry per trading day",
-    "cap": "follows the 600 bundle cap (about 200 KB of component entries)",
-    "cleanup": "prune drops entries of component bundles that no longer exist",
-    "bound_status": "bounded",
-    "bound_proof": {
-     "file": "deploy/collector/collector_stack/bundle.py",
-     "contains": "def _drop_pruned_component_entries"
-    },
-    "task": "INTRADAY-CLOSE-CAPTURE-ODD-LOT-BASIS-20261225-DEV-6"
-   },
-   {
-    "owner": "collector host",
-    "kind": "operator-written symbol list",
-    "pattern": "state/volume-component-symbols.txt",
-    "writer": "operator at install; the collector only reads it",
-    "cadence": "on list change",
-    "size": "<= 16 KiB",
-    "count_at_hosted_scale": "1 file",
-    "growth_per_day": "0",
-    "cap": "16 KiB read limit and 200 symbols",
-    "cleanup": "replaced in place",
-    "bound_status": "bounded",
-    "bound_proof": {
-     "file": "deploy/collector/collector_stack/runner.py",
-     "contains": "VOLUME_COMPONENTS_SYMBOLS_MAX_BYTES = 16 * 1024"
-    },
-    "task": "INTRADAY-CLOSE-CAPTURE-ODD-LOT-BASIS-20261225-DEV-6"
-   },
-   {
-    "owner": "collector host",
-    "kind": "day ledger",
-    "pattern": "state/same-day-close/volume-components.json",
-    "writer": "runner._mark",
-    "cadence": "at most one successful scheduled publish per trading day (18:00-23:00 Taipei, at most 6 attempts x 4 requests); plus operator runs",
-    "size": "about 80 bytes per day",
-    "count_at_hosted_scale": "<= 400 days, < 40 KB",
-    "growth_per_day": "about 80 bytes until the cap",
-    "cap": "400 entries",
-    "cleanup": "oldest entries dropped on write",
-    "bound_status": "bounded",
-    "bound_proof": {
-     "file": "deploy/collector/collector_stack/runner.py",
-     "contains": "CLOSE_LEDGER_LIMIT = 400"
-    },
-    "task": "INTRADAY-CLOSE-CAPTURE-ODD-LOT-BASIS-20261225-DEV-6"
-   },
-   {
-    "owner": "collector host",
-    "kind": "keys in existing state and status files, lock file",
-    "pattern": "state/collector-state.json, status.json, bundles/status.json, state/volume-components.lock",
-    "writer": "runner.capture_volume_components",
-    "cadence": "every capture-close tick from 18:00",
-    "size": "< 2 KiB of keys; lock file is empty",
-    "count_at_hosted_scale": "one daily snapshot key, one pause key",
-    "growth_per_day": "0, overwritten in place",
-    "cap": "fixed number of keys",
-    "cleanup": "overwritten",
-    "bound_status": "bounded",
-    "bound_proof": {
-     "file": "deploy/collector/collector_stack/runner.py",
-     "contains": "VOLUME_COMPONENTS_STATE_KEY"
-    },
-    "task": "INTRADAY-CLOSE-CAPTURE-ODD-LOT-BASIS-20261225-DEV-6"
-   },
-   {
-    "owner": "source-ingest",
-    "kind": "append-only run files",
-    "pattern": "raw/*/tw_price_daily_volume_components/date=*/*.jsonl and normalized/tw_price_daily_volume_components/date=*/*.jsonl",
-    "writer": "MarketDataStorageWriter (existing), rows admitted by CollectorBundleAdapter._components_to_store",
-    "cadence": "per pull of a new component bundle (2 pulls per day at 200 symbols)",
-    "size": "raw 2,822,612 bytes, normalized 2,752,212 bytes per day",
-    "count_at_hosted_scale": "4 files per day, 1,952 over 488 trading days (cap 5000)",
-    "growth_per_day": "5,574,824 bytes per trading day",
-    "cap": "shared 4 GiB over all component copies; 5000 run files",
-    "cleanup": "RetentionSweeper volume_components: older than 730 days, sealed, unpinned, not held by the 1-minute store",
-    "bound_status": "bounded",
-    "bound_proof": {
-     "file": "services/source_ingestion/connectors/collector_bundle.py",
-     "contains": "VOLUME_COMPONENTS_MAX_RUN_FILES = 5000"
-    },
-    "task": "INTRADAY-CLOSE-CAPTURE-ODD-LOT-BASIS-20261225-DEV-6"
-   },
-   {
-    "owner": "source-ingest",
-    "kind": "verified bundle cache",
-    "pattern": "raw/*/tw_price_daily/date=*/bundle-volume-components-*/",
-    "writer": "CollectorBundleAdapter._write_raw",
-    "cadence": "once per new component bundle with rows to store; no receipt directory when there is nothing to store",
-    "size": "934,813 bytes and 802 files per day",
-    "count_at_hosted_scale": "488 directories over 730 days (cap 1500)",
-    "growth_per_day": "934,813 bytes per trading day",
-    "cap": "shared 4 GiB; 1500 directories",
-    "cleanup": "same sweeper rule; also needs persisted_boundary.json, and the newest sealed bundle is kept",
-    "bound_status": "bounded",
-    "bound_proof": {
-     "file": "services/source_ingestion/connectors/collector_bundle.py",
-     "contains": "VOLUME_COMPONENTS_MAX_BUNDLES = 1500"
-    },
-    "task": "INTRADAY-CLOSE-CAPTURE-ODD-LOT-BASIS-20261225-DEV-6"
-   }
-  ]
- },
- "proposed_manifest_entries": [
-  {
-   "owner": "collector host",
-   "kind": "bundle directory",
-   "pattern": "bundles/collector-tw-twse-price-history/<date>/volume-components-*/",
-   "writer": "CollectorRunner.run_volume_components",
-   "cadence": "at most one successful scheduled publish per trading day (18:00-23:00 Taipei, at most 6 attempts x 4 requests); plus operator runs",
-   "size": "1,654,292 bytes and 802 files at 200 symbols (800 rows)",
-   "count_at_hosted_scale": "488 bundles over 730 days, about 807 MB before packing",
-   "growth_per_day": "1,654,292 bytes per trading day",
-   "cap": "600 bundles and 1 GiB; 4 MiB per collected date",
-   "cleanup": "pack-bundles after 30 days, prune of packed bundles after 730 days; unpacked bundles stay and count towards the cap",
-   "bound_status": "bounded",
-   "bound_proof": {
-    "file": "deploy/collector/collector_stack/runner.py",
-    "contains": "VOLUME_COMPONENTS_MAX_BYTES = 1024 * 1024 * 1024"
-   },
-   "task": "INTRADAY-CLOSE-CAPTURE-ODD-LOT-BASIS-20261225-DEV-6"
-  },
-  {
-   "owner": "collector host",
-   "kind": "shared json index (existing)",
-   "pattern": "bundles/index.json",
-   "writer": "BundleWriter._update_index, now under the state lock",
-   "cadence": "at most one successful scheduled publish per trading day (18:00-23:00 Taipei, at most 6 attempts x 4 requests); plus operator runs",
-   "size": "328 bytes per entry",
-   "count_at_hosted_scale": "<= 600 component entries",
-   "growth_per_day": "one entry per trading day",
-   "cap": "follows the 600 bundle cap (about 200 KB of component entries)",
-   "cleanup": "prune drops entries of component bundles that no longer exist",
-   "bound_status": "bounded",
-   "bound_proof": {
-    "file": "deploy/collector/collector_stack/bundle.py",
-    "contains": "def _drop_pruned_component_entries"
-   },
-   "task": "INTRADAY-CLOSE-CAPTURE-ODD-LOT-BASIS-20261225-DEV-6"
-  },
-  {
-   "owner": "collector host",
-   "kind": "operator-written symbol list",
-   "pattern": "state/volume-component-symbols.txt",
-   "writer": "operator at install; the collector only reads it",
-   "cadence": "on list change",
-   "size": "<= 16 KiB",
-   "count_at_hosted_scale": "1 file",
-   "growth_per_day": "0",
-   "cap": "16 KiB read limit and 200 symbols",
-   "cleanup": "replaced in place",
-   "bound_status": "bounded",
-   "bound_proof": {
-    "file": "deploy/collector/collector_stack/runner.py",
-    "contains": "VOLUME_COMPONENTS_SYMBOLS_MAX_BYTES = 16 * 1024"
-   },
-   "task": "INTRADAY-CLOSE-CAPTURE-ODD-LOT-BASIS-20261225-DEV-6"
-  },
-  {
-   "owner": "collector host",
-   "kind": "day ledger",
-   "pattern": "state/same-day-close/volume-components.json",
-   "writer": "runner._mark",
-   "cadence": "at most one successful scheduled publish per trading day (18:00-23:00 Taipei, at most 6 attempts x 4 requests); plus operator runs",
-   "size": "about 80 bytes per day",
-   "count_at_hosted_scale": "<= 400 days, < 40 KB",
-   "growth_per_day": "about 80 bytes until the cap",
-   "cap": "400 entries",
-   "cleanup": "oldest entries dropped on write",
-   "bound_status": "bounded",
-   "bound_proof": {
-    "file": "deploy/collector/collector_stack/runner.py",
-    "contains": "CLOSE_LEDGER_LIMIT = 400"
-   },
-   "task": "INTRADAY-CLOSE-CAPTURE-ODD-LOT-BASIS-20261225-DEV-6"
-  },
-  {
-   "owner": "collector host",
-   "kind": "keys in existing state and status files, lock file",
-   "pattern": "state/collector-state.json, status.json, bundles/status.json, state/volume-components.lock",
-   "writer": "runner.capture_volume_components",
-   "cadence": "every capture-close tick from 18:00",
-   "size": "< 2 KiB of keys; lock file is empty",
-   "count_at_hosted_scale": "one daily snapshot key, one pause key",
-   "growth_per_day": "0, overwritten in place",
-   "cap": "fixed number of keys",
-   "cleanup": "overwritten",
-   "bound_status": "bounded",
-   "bound_proof": {
-    "file": "deploy/collector/collector_stack/runner.py",
-    "contains": "VOLUME_COMPONENTS_STATE_KEY"
-   },
-   "task": "INTRADAY-CLOSE-CAPTURE-ODD-LOT-BASIS-20261225-DEV-6"
-  },
-  {
-   "owner": "source-ingest",
-   "kind": "append-only run files",
-   "pattern": "raw/*/tw_price_daily_volume_components/date=*/*.jsonl and normalized/tw_price_daily_volume_components/date=*/*.jsonl",
-   "writer": "MarketDataStorageWriter (existing), rows admitted by CollectorBundleAdapter._components_to_store",
-   "cadence": "per pull of a new component bundle (2 pulls per day at 200 symbols)",
-   "size": "raw 2,822,612 bytes, normalized 2,752,212 bytes per day",
-   "count_at_hosted_scale": "4 files per day, 1,952 over 488 trading days (cap 5000)",
-   "growth_per_day": "5,574,824 bytes per trading day",
-   "cap": "shared 4 GiB over all component copies; 5000 run files",
-   "cleanup": "RetentionSweeper volume_components: older than 730 days, sealed, unpinned, not held by the 1-minute store",
-   "bound_status": "bounded",
-   "bound_proof": {
-    "file": "services/source_ingestion/connectors/collector_bundle.py",
-    "contains": "VOLUME_COMPONENTS_MAX_RUN_FILES = 5000"
-   },
-   "task": "INTRADAY-CLOSE-CAPTURE-ODD-LOT-BASIS-20261225-DEV-6"
-  },
-  {
-   "owner": "source-ingest",
-   "kind": "verified bundle cache",
-   "pattern": "raw/*/tw_price_daily/date=*/bundle-volume-components-*/",
-   "writer": "CollectorBundleAdapter._write_raw",
-   "cadence": "once per new component bundle with rows to store; no receipt directory when there is nothing to store",
-   "size": "934,813 bytes and 802 files per day",
-   "count_at_hosted_scale": "488 directories over 730 days (cap 1500)",
-   "growth_per_day": "934,813 bytes per trading day",
-   "cap": "shared 4 GiB; 1500 directories",
-   "cleanup": "same sweeper rule; also needs persisted_boundary.json, and the newest sealed bundle is kept",
-   "bound_status": "bounded",
-   "bound_proof": {
-    "file": "services/source_ingestion/connectors/collector_bundle.py",
-    "contains": "VOLUME_COMPONENTS_MAX_BUNDLES = 1500"
-   },
-   "task": "INTRADAY-CLOSE-CAPTURE-ODD-LOT-BASIS-20261225-DEV-6"
+  "residual_findings": [
+    "IntradayStore.prune has no production caller, so 1-minute days stay and keep protecting their components. Until that changes, Pantheon growth is stopped by the write cap, not by expiry.",
+    "The sweeper deletes only with SOURCE_INGEST_RETENTION_SWEEP_MODE=delete (default dry run). The hosted value was not read. The existing 20 percent share limit can refuse a first run over a small store.",
+    "The collector symbol list is a separate file from hosted SOURCE_INGEST_ACTIVE_PAPER_SYMBOLS; keeping them in step is part of the install on the parent.",
+    "A components 429 does not pause price requests to the same host.",
+    "An operator run on the same day has its own run_id and is not counted by the daily ledger; Pantheon stores each row once.",
+    "Collector packing must run for prune to remove anything; an unpacked bundle is never deleted."
+  ],
+  "verification": {
+    "head_tested": "22ebbfa01e + review-fix commit (includes origin/dev a4a78ca963)",
+    "results": [
+      "pytest -q deploy/collector/tests/test_intraday_volume_components_lifecycle.py: 38 passed in 18.14s",
+      "pytest -q services/source_ingestion/tests/test_intraday_volume_retention.py: 43 passed in 14.40s",
+      "pytest -q deploy/collector/tests/test_intraday_volume_components.py deploy/collector/tests/test_intraday_volume_components_run.py services/source_ingestion/tests/test_intraday_volume_bounds.py services/source_ingestion/tests/test_intraday_volume_basis.py: 136 passed in 43.29s",
+      "pytest -q (components, components_run, bounds, basis, test_retention.py, test_diff_budget.py): 184 passed, 1 skipped (opt-in RETENTION_SHAPED=1), 2 subtests passed in 656.96s",
+      "pytest -q acceptance/test_intraday_hosted.py acceptance/test_intraday_hosted_market_identity.py: 403 passed in 182.78s",
+      "pytest -q scripts/git/test_diff_budget.py: 13 passed, 2 subtests passed in 32.94s",
+      "python3 scripts/check_storage_manifest.py: passed (406 entries, 0 failures)",
+      "python3 scripts/git/diff_budget.py --base origin/dev: exit 0 (evidence.json <= 400 added lines)"
+    ],
+    "covered": "2330 and 0050 2026-12-22 pass, 5% missing bars fail, 2% tolerance, one-time re-judgement unchanged; offline only.",
+    "hosted": "Not run. No hosted read or write, no live exchange request, no collector install."
   }
- ],
- "residual_findings": [
-  "IntradayStore.prune has no production caller, so 1-minute days stay and keep protecting their components. Until that changes, Pantheon growth is stopped by the write cap, not by expiry.",
-  "The sweeper deletes only with SOURCE_INGEST_RETENTION_SWEEP_MODE=delete (default dry run). The hosted value was not read. The existing 20 percent share limit can refuse a first run over a small store.",
-  "The collector symbol list is a separate file from hosted SOURCE_INGEST_ACTIVE_PAPER_SYMBOLS; keeping them in step is part of the install on the parent.",
-  "A components 429 does not pause price requests to the same host.",
-  "An operator run on the same day has its own run_id and is not counted by the daily ledger; Pantheon stores each row once.",
-  "Collector packing must run for prune to remove anything; an unpacked bundle is never deleted."
- ],
- "verification": {
-  "head_tested": "2ed1ffa018 (includes origin/dev 4161bedcdf); evidence committed after",
-  "results": [
-   "pytest -n 10 deploy/collector/tests: 658 passed, 8 skipped (docker/caddy, playwright, opt-in image build)",
-   "pytest -n 8 services/source_ingestion/tests/test_intraday_*.py acceptance/test_intraday_hosted.py acceptance/test_intraday_hosted_market_identity.py: 1785 passed",
-   "pytest -n 10 acceptance/test_intraday_hosted_native_records.py: 102 passed",
-   "the other services/source_ingestion tests naming collector_bundle, collector_stack, source_management_commands or retention, two batches: 1085 passed, 63 skipped; 1179 passed, 6 skipped (postgres DSN, live network and opt-in timing)",
-   "scripts tests for run-file cleanup, market data budget, storage manifest and related: 1175 passed, 1 skipped",
-   "scripts/check_storage_manifest.py: passed"
-  ],
-  "environment": "worker dependency interpreter with pytest-xdist installed into the run's temporary directory",
-  "excluded": "One 590 s batch timed out (exit 124) and was split; a combined run that was cut off is not counted. Before the layout move, the run-file reader guard failed on retention.py and one branch CI batching timeout test failed under load; both passed in the runs listed.",
-  "covered": "2330 and 0050 2026-12-22 pass, 5 percent missing bars fail, 2 percent tolerance and one-time re-judgement: existing tests in test_intraday_volume_basis.py and the probe suites, unchanged by this task",
-  "hosted": "Not run. No hosted read or write, no live exchange request, no collector install."
- }
 }

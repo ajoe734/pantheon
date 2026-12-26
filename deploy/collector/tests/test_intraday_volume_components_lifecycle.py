@@ -25,7 +25,7 @@ from collector_stack.runner import (
     load_volume_component_symbols,
 )
 
-from test_intraday_volume_components import CATEGORIES, DAY, SOURCE, component_url, report_payload
+from test_intraday_volume_components import CATEGORIES, DAY, ROWS, SOURCE, component_url, report_payload
 from test_intraday_volume_components_run import SYMBOLS, bundle_dirs, make_runner, run, transport_with
 
 RUN_ID = f"volume-components-{DAY}"
@@ -414,3 +414,71 @@ def test_stored_bytes_count_every_copy_and_a_run_id_is_never_overwritten(tmp_pat
     with pytest.raises(VolumeComponentsCapacityError, match="bundles=1/1"):
         run(runner, run_id="volume-components-next")
     assert len(transport.calls) == 4
+
+
+def test_multiday_per_date_byte_cap_and_pack_peak_are_enforced(tmp_path, test_hasher, monkeypatch):
+    transport = transport_with()
+    day2 = "2026-12-23"
+    for category in CATEGORIES:
+        # Keep day 2 valid with a single row so total < 2 * per_date_cap while day 1 > per_date_cap.
+        payload = report_payload(category, rows=[ROWS[category][0]], day=day2)
+        transport.register(component_url(category, day2), json.dumps(payload, ensure_ascii=False))
+    host, _, runner = setup(tmp_path, test_hasher, transport)
+
+    def estimate_for(items):
+        per_date: dict[str, int] = {}
+        for item in items:
+            d = str(item.extra_fields.get("trade_date"))
+            row_b = len(json.dumps(item.to_jsonl_dict(), sort_keys=True, ensure_ascii=False).encode("utf-8")) + 1
+            man_b = len(item.item_id.encode("utf-8")) + len(item.url.encode("utf-8")) + 360
+            per_date[d] = per_date.get(d, 0) + len(item.raw_bytes) + row_b + man_b
+        return per_date
+
+    # Measure day 1 and day 2 sizes without writing (use the same utc_iso format as run_volume_components).
+    policy = runner.config.get_source(SOURCE)
+    sample = runner.build_collector(policy).collect_volume_components(
+        dates=[DAY, day2], symbols_filter=SYMBOLS, fetched_at=runner_module.utc_iso(at("18:00")))
+    per_date = estimate_for(sample)
+    assert per_date[DAY] > per_date[day2]
+    # Set per-date cap between day 1 size and total size.
+    per_date_cap = per_date[DAY] - 1
+    assert sum(per_date.values()) < 2 * per_date_cap
+    monkeypatch.setattr(runner_module, "VOLUME_COMPONENTS_MAX_BYTES_PER_DATE", per_date_cap)
+    with pytest.raises(VolumeComponentsCapacityError, match="incoming="):
+        runner.run_volume_components(run_id="volume-components-two-day", dates=[DAY, day2],
+                                     symbols_filter=SYMBOLS, started_at=at("18:00"), finished_at=at("18:00"))
+    assert bundle_dirs(host) == []
+
+    # Packing peak: pre-fetch (used + largest) fits and used + incoming fits,
+    # but used + incoming + max(largest, incoming) overflows.
+    monkeypatch.setattr(runner_module, "VOLUME_COMPONENTS_MAX_BYTES_PER_DATE", 4 * 1024 * 1024)
+    monkeypatch.setattr(runner_module, "VOLUME_COMPONENTS_MAX_BYTES", 10 * 1024 * 1024)
+    run(runner, run_id="volume-components-first")
+    _, used, largest = runner_module._volume_components_usage(host)
+    day1_incoming = per_date[DAY] + 1024
+    assert day1_incoming >= used > 0 and largest > 0
+    monkeypatch.setattr(runner_module, "VOLUME_COMPONENTS_MAX_BYTES", used + max(largest, day1_incoming) + 100)
+    with pytest.raises(VolumeComponentsCapacityError, match="incoming="):
+        runner.run_volume_components(run_id="volume-components-second", dates=[DAY],
+                                     symbols_filter=SYMBOLS, started_at=at("18:20"), finished_at=at("18:20"))
+    assert [p.name for p in bundle_dirs(host)] == ["volume-components-first"]
+
+
+def test_manual_429_retry_after_pauses_scheduled_ticks_until_expiry(tmp_path, test_hasher):
+    transport = transport_with()
+    day2 = "2026-12-23"
+    for category in CATEGORIES:
+        payload = report_payload(category, day=day2)
+        transport.register(component_url(category, day2), json.dumps(payload, ensure_ascii=False))
+    transport.register(component_url("intraday_odd"), "slow down", http_status=429,
+                       headers={"Retry-After": "86400"})
+    host, _, runner = setup(tmp_path, test_hasher, transport)
+    with pytest.raises(FetchAccessBlockedError):
+        runner.run_volume_components(
+            run_id="volume-components-manual", dates=[DAY], symbols_filter=SYMBOLS,
+            started_at=at("20:00"), finished_at=at("20:00"))
+    ticks = [f"{hour}:{minute}" for hour in (18, 19) for minute in ("00", "20", "40")]
+    assert {capture(runner, clock, day2) for clock in ticks} == {"failed:SourcePausedError"}
+    assert status(host)["attempt_count"] == 0 and len(transport.calls) == 1
+    assert capture(runner, "20:00", day2) == "captured"
+    assert len(transport.calls) == 5

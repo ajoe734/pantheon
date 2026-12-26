@@ -26,7 +26,12 @@ from services.source_ingestion.market_data_storage import MarketDataStorageWrite
 from services.source_ingestion.pin_source import PinSource
 from services.source_ingestion.connectors.collector_bundle import volume_components_usage
 from services.source_ingestion.retention import RetentionSweeper
-from services.source_ingestion.tests.test_intraday_volume_basis import _adapter, _ingest, _publish_components
+from services.source_ingestion.tests.test_intraday_volume_basis import (
+    _adapter,
+    _collector_modules,
+    _ingest,
+    _publish_components,
+)
 from services.source_ingestion.tests.test_intraday_volume_bounds import (  # noqa: F401 - autouse clock
     LATER,
     _cache_dirs,
@@ -394,24 +399,106 @@ def test_refused_rows_are_replayed_and_later_prices_still_flow(tmp_path, monkeyp
     root, host, adapter, cursor = _setup_after_price(tmp_path, monkeypatch)
     monkeypatch.setattr(cb, "VOLUME_COMPONENTS_MAX_BUNDLES", 0)
     refused = _deliver(adapter, root, cursor=cursor, run="components-1")
-    assert not refused.records and refused.next_cursor != cursor
+    assert not refused.records and not refused.no_new_data and refused.next_cursor != cursor
     assert refused.observed["health_state"] == "degraded"
     idle = _deliver(adapter, root, cursor=refused.next_cursor, run="components-2")
-    assert idle.observed["health_state"] == "degraded" and idle.next_cursor == refused.next_cursor
+    assert not idle.no_new_data and idle.observed["health_state"] == "degraded"
+    assert idle.next_cursor == refused.next_cursor
+
+    # Publish a later price bundle while components capacity is still full: prices must still flow.
+    bundle_mod, config_mod, reports_mod = _collector_modules()
+    source = reports_mod.SOURCE
+    policy = config_mod.load_collector_config(config_mod.DEFAULT_POLICY_PATH, env={}).get_source(source)
+    spider, transport, _ = reports_mod.make_spider({})
+    fields = ["證券代號", "證券名稱", "成交股數", "開盤價", "最高價", "最低價", "收盤價"]
+    table = {"fields": fields, "data": [["2330", "台積電", "23,081,444", "2,145", "2,180", "2,135", "2,145"]]}
+    transport.register(spider.build_date_url(reports_mod.DAY),
+                       json.dumps({"stat": "OK", "date": "20261222", "tables": [table]}))
+    later_price_at = "2026-12-22T10:55:00Z"
+    later_price_run = "close-2026-12-22-1855"
+    bundle_mod.BundleWriter(host, policies={source: policy}).write_bundle(
+        policy=policy, run_id=later_price_run,
+        items=spider.collect(dates=(reports_mod.DAY,), fetched_at=later_price_at),
+        started_at=later_price_at, finished_at=later_price_at, status="complete")
+    later_price = _deliver(adapter, root, cursor=idle.next_cursor, run="price-2")
+    assert later_price.records and later_price.next_cursor.endswith(later_price_run)
+    assert later_price.observed["health_state"] == "degraded"
 
     monkeypatch.setattr(cb, "VOLUME_COMPONENTS_MAX_BUNDLES", 5)
-    replayed = _deliver(adapter, root, cursor=idle.next_cursor, run="components-3")
-    assert len(replayed.records) == 8 and replayed.next_cursor == idle.next_cursor
+    replayed = _deliver(adapter, root, cursor=later_price.next_cursor, run="components-3")
+    assert len(replayed.records) == 8 and replayed.next_cursor == later_price.next_cursor
     assert len(_stored(root)) == 8 and ret._sealed_bundle(_cache_dirs(root)[0])
     settled = _deliver(adapter, root, cursor=replayed.next_cursor, run="components-4")
     assert not settled.records and settled.no_new_data and settled.observed["health_state"] == "healthy"
+    # Re-delivering from the original pre-component cursor also completes without FileNotFoundError
+    # and emits no duplicate component rows (only the later price row is newer than `cursor`).
+    orig_replay = _deliver(adapter, root, cursor=cursor, run="components-5")
+    assert orig_replay.complete and len(_stored(root)) == 8
+    assert all((r.metadata or {}).get("dataset") != DATASET for r in orig_replay.records)
+    assert len(orig_replay.records) == 1
 
 
 def test_symbols_listed_after_consumption_are_stored_without_a_receipt_error(tmp_path, monkeypatch):
     root, _, adapter, cursor = _setup_after_price(tmp_path, monkeypatch, "9999")
     first = _deliver(adapter, root, cursor=cursor, run="components-1")
     assert not first.records and _cache_dirs(root) == []
+    repeat = _deliver(adapter, root, cursor=first.next_cursor, run="components-repeat")
+    assert not repeat.records and repeat.no_new_data and repeat.observed["health_state"] == "healthy"
+    assert _cache_dirs(root) == []
 
     monkeypatch.setenv("SOURCE_INGEST_ACTIVE_PAPER_SYMBOLS", "2330.TWSE")
-    second = _deliver(adapter, root, cursor=first.next_cursor, run="components-2")
-    assert len(second.records) == 4 and second.next_cursor == first.next_cursor
+    second = _deliver(adapter, root, cursor=repeat.next_cursor, run="components-2")
+    assert len(second.records) == 4 and second.next_cursor == repeat.next_cursor
+
+
+def test_paged_delivery_reserves_run_files_across_all_pages(tmp_path, monkeypatch):
+    root, _, adapter = _setup(tmp_path, monkeypatch)
+    # 8 rows with max_records=3 requires 3 pages = 6 run files (raw + normalized per page).
+    monkeypatch.setattr(cb, "VOLUME_COMPONENTS_MAX_RUN_FILES", 5)
+    with deferred_collector_acknowledgement():
+        refused = adapter.pull(cursor=None, max_records=3)
+    refused.delivery.acknowledge()
+    assert not refused.records and not _stored(root) and _cache_dirs(root) == []
+
+    monkeypatch.setattr(cb, "VOLUME_COMPONENTS_MAX_RUN_FILES", 6)
+    cursor = None
+    for attempt in range(5):
+        with deferred_collector_acknowledgement():
+            result = adapter.pull(cursor=cursor, max_records=3)
+        MarketDataStorageWriter(root).write_run(
+            result=SimpleNamespace(records=result.records,
+                                   run=SimpleNamespace(ingest_run_id=f"tight-page-{attempt}")),
+            connector=adapter.connector())
+        result.delivery.acknowledge()
+        cursor = result.next_cursor
+        if result.complete:
+            break
+    (cache,) = _cache_dirs(root)
+    assert result.complete and len(_stored(root)) == 8 and ret._sealed_bundle(cache)
+
+
+def test_two_independent_sweeper_instances_do_not_overlap(env, monkeypatch):
+    paths = _run_files(env.root, OLD)
+    first = env.sweeper()
+    second = env.sweeper()
+    nested: list[dict] = []
+    real_remove = ret._remove_copy
+
+    def during_remove(path):
+        nested.append(second.run())
+        real_remove(path)
+
+    monkeypatch.setattr(ret, "_remove_copy", during_remove)
+    out = first.run()
+    assert out["status"] == "completed" and out["stores"]["volume_components"]["deleted_partitions"] == 2
+    assert len(nested) >= 1
+    assert all(n["stores"]["volume_components"]["blocked"].startswith("store_busy") for n in nested)
+    assert not any(p.exists() for p in paths)
+
+
+def test_unexpired_pruning_leftover_is_not_deleted(env):
+    paths = _run_files(env.root, CUTOFF)
+    leftovers = [p.rename(p.with_name(f".pruning-{p.name}")) for p in paths]
+    out = env.run()
+    assert out["deleted_partitions"] == 0
+    assert all(p.exists() for p in leftovers)
