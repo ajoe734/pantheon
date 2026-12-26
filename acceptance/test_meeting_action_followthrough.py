@@ -1469,3 +1469,353 @@ def test_meeting_probe_replay_cli_missing_pending_invalid_and_valid(tmp_path):
     assert res_big.returncode == 1 and out_big["verdict"] == "unavailable"
     assert "Replay:unreadable_bundle" in out_big["unavailable"]
     assert out_big["verification_boundary"]["hosted_acceptance_claim"] is False
+
+
+def _multi_return_chain(*, with_receipts=True, accept_final=False):
+    """Reproduce submit v1 -> return v2 -> submit v3 -> return v4 -> submit v5 (optional accept v6)."""
+    d = hosted()["operator"]
+    t = d[TP]
+    m1 = d[MP]["data"]
+    p = d[PP]["data"]
+    tid = t["ticket_id"]
+
+    def make_note(nid, actor, body, source_refs=None):
+        srefs = list(source_refs or [])
+        payload = {
+            "id": nid, "note_id": nid, "title": f"Title {nid}", "body": body,
+            "source_refs": srefs, "_meeting_binding": {"tenant_id": SCOPE[0], "ticket_id": tid, "actor_id": actor},
+        }
+        chk = maf._digest(payload)
+        ref = {"kind": "research_note", "artifact_id": nid, "tenant_id": SCOPE[0], "checksum": chk}
+        full = {
+            "note_id": nid, "title": payload["title"], "body": body, "source_refs": srefs,
+            "actor_id": actor, "tenant_id": SCOPE[0], "ticket_id": tid, "checksum": chk,
+        }
+        receipt = {
+            "note_id": nid, "revision": None, "action": "submit", "current": False,
+            "tenant_id": SCOPE[0], "ticket_id": tid, "actor_id": actor, "checksum": chk,
+            "source_refs_count": len(srefs), "source_refs_digest": maf._digest(srefs),
+            "source_refs": srefs, "body_present": True, "body_bytes": len(body.encode("utf-8")),
+            "digest_verified": True,
+        }
+        return ref, full, receipt
+
+    r1, full1, rec1 = make_note("note-v1", "persona-pool-cycle", "SECRET-BODY-V1 initial")
+    r3, full3, rec3 = make_note("note-v3", "persona-pool-cycle", "SECRET-BODY-V3 second")
+    r5, full5, _rec5 = make_note("note-v5", "persona-pool-cycle", "SECRET-BODY-V5 latest")
+    rec1["revision"] = 1
+    rec3["revision"] = 3
+
+    ret2_dec = {"decision": "return", "reason": "Return v2 reason", "review_source": "mtg-m2a",
+                "reviewed_by": "consultation-svc", "submission_revision": 1, "reviewed_at": "2026-12-03T10:00:00Z"}
+    ret4_dec = {"decision": "return", "reason": "Return v4 reason", "review_source": "mtg-m2b",
+                "reviewed_by": "consultation-svc", "submission_revision": 3, "reviewed_at": "2026-12-10T10:00:00Z"}
+    history = [
+        t["lifecycle_history"][0],
+        {"action": "submit", "transitioned_by": "persona-pool-cycle", "accountable_owner": t["owner"],
+         "revision": 1, "evidence_refs": [r1], "idempotency_key": "k-s1", "transitioned_at": "2026-12-01T10:00:00Z"},
+        {"action": "return", "transitioned_by": "consultation-svc", "accountable_owner": t["owner"],
+         "revision": 2, "evidence_refs": [r1], "review_decision": ret2_dec, "idempotency_key": "k-r2",
+         "transitioned_at": ret2_dec["reviewed_at"]},
+        {"action": "submit", "transitioned_by": "persona-pool-cycle", "accountable_owner": t["owner"],
+         "revision": 3, "evidence_refs": [r3], "idempotency_key": "k-s3", "transitioned_at": "2026-12-07T10:00:00Z"},
+        {"action": "return", "transitioned_by": "consultation-svc", "accountable_owner": t["owner"],
+         "revision": 4, "evidence_refs": [r3], "review_decision": ret4_dec, "idempotency_key": "k-r4",
+         "transitioned_at": ret4_dec["reviewed_at"]},
+        {"action": "submit", "transitioned_by": "persona-pool-cycle", "accountable_owner": t["owner"],
+         "revision": 5, "evidence_refs": [r5], "idempotency_key": "k-s5", "transitioned_at": "2026-12-22T10:00:00Z"},
+    ]
+    t.update(action_state="submitted", revision=5, evidence_refs=[r5], review_decision=ret4_dec,
+             lifecycle_history=history, evidence_notes=[full5])
+    if with_receipts:
+        t["historical_evidence_receipts"] = [rec1, rec3]
+    else:
+        t.pop("historical_evidence_receipts", None)
+
+    pages_ok = {lane: {"status": "ok", "has_more": False, "next_page_token": None,
+                       "owner_query": {"meeting_type": SCOPE[1], "subject_ref": SCOPE[2]}}
+                for lane in ("outstanding", "submitted", "reviewed")}
+
+    def make_meeting(mid, created_at, closed_at, snap_rev, refs, decision, reason):
+        m = copy.deepcopy(m1)
+        m.update(
+            meeting_id=mid, created_at=created_at, closed_at=closed_at,
+            actions=[], rounds=[],
+            action_read={"status": "ok", "pages": copy.deepcopy(pages_ok), "scan": {"evidence_failed": False}},
+            prior_actions=[{"action_id": tid, "meeting_id": M1, "owner": t["owner"],
+                            "state": "submitted", "revision": snap_rev,
+                            "evidence_refs": copy.deepcopy(refs), "evidence_available": True}],
+            prior_action_reviews=[{"action_id": tid, "decision": decision, "reason": reason}],
+        )
+        return m
+
+    d[maf.MEETING_PATH.format("mtg-m2a")] = {"data": make_meeting(
+        "mtg-m2a", "2026-12-03T09:50:00Z", "2026-12-03T10:05:00Z", 1, [r1], "return", "Return v2 reason")}
+    d[maf.MEETING_PATH.format("mtg-m2b")] = {"data": make_meeting(
+        "mtg-m2b", "2026-12-10T09:50:00Z", "2026-12-10T10:05:00Z", 3, [r3], "return", "Return v4 reason")}
+
+    if accept_final:
+        acc_dec = {"decision": "accept", "reason": "Accepted v5", "review_source": "mtg-m2c",
+                   "reviewed_by": "consultation-svc", "submission_revision": 5, "reviewed_at": "2026-12-24T10:00:00Z"}
+        history.append({"action": "accept", "transitioned_by": "consultation-svc", "accountable_owner": t["owner"],
+                        "revision": 6, "evidence_refs": [r5], "review_decision": acc_dec, "idempotency_key": "k-a6",
+                        "transitioned_at": acc_dec["reviewed_at"]})
+        t.update(action_state="accepted", status="closed", revision=6, review_decision=acc_dec)
+        d[maf.MEETING_PATH.format("mtg-m2c")] = {"data": make_meeting(
+            "mtg-m2c", "2026-12-24T09:50:00Z", "2026-12-24T10:05:00Z", 5, [r5], "accept", "Accepted v5")}
+
+    # Provide minimal empty packet reference not binding this ticket unless caller populates it.
+    p["persona_cycle"]["observe_bundle"]["meeting_actions"]["runnable"] = []
+    return d, {"r1": r1, "r3": r3, "r5": r5, "full1": full1, "full3": full3, "full5": full5}
+
+
+def test_multi_return_reproduces_before_fix_and_verifies_historical_revisions_after_fix():
+    # Before fix: ticket lacks historical_evidence_receipts and evidence_notes only holds v5.
+    before_docs, _ = _multi_return_chain(with_receipts=False)
+    r_before_a = maf.check_chain(fetch(before_docs), M1, "mtg-m2a", expected_scope=SCOPE, packet_ids=[])
+    r_before_b = maf.check_chain(fetch(before_docs), M1, "mtg-m2b", expected_scope=SCOPE, packet_ids=[])
+    assert r_before_a["verdict"] == "unavailable"
+    assert f"Research:evidence_notes:{TID}:note-v1" in r_before_a["unavailable"]
+    assert r_before_b["verdict"] == "unavailable"
+    assert f"Research:evidence_notes:{TID}:note-v3" in r_before_b["unavailable"]
+
+    # After fix: M2a checks v1, M2b checks v3 via body-less historical receipts; v5 remains pending (not accepted).
+    after_docs, _ = _multi_return_chain(with_receipts=True)
+    for mid, rev, nid in (("mtg-m2a", 1, "note-v1"), ("mtg-m2b", 3, "note-v3")):
+        r = maf.check_chain(fetch(after_docs), M1, mid, expected_scope=SCOPE, packet_ids=[])
+        assert r["failed"] == [] and r["unavailable"] == [], (mid, r)
+        assert r["verdict"] == "pending" and not r["passed"]
+        assert r["tickets"][0]["state"] == "submitted" and r["tickets"][0]["accepted"] is False
+        assert f"independent_acceptance:{TID}" in r["pending_observations"]
+        assert r["next_meeting"]["reviewed_revisions"] == [{
+            "ticket_id": TID, "snapshot_revision": rev, "submission_revision": rev,
+            "scope": "historical", "proof_scope": "historical_owner_receipt_without_body",
+            "verified_artifact_ids": [nid],
+        }]
+        out = json.dumps(r)
+        assert "SECRET-BODY-" not in out and "Title note-" not in out
+
+    # Final acceptance at M2c checks current v5 via current_body_digest.
+    acc_docs, _ = _multi_return_chain(with_receipts=True, accept_final=True)
+    r_acc = maf.check_chain(fetch(acc_docs), M1, "mtg-m2c", expected_scope=SCOPE, packet_ids=[])
+    assert r_acc["failed"] == [] and r_acc["unavailable"] == [], r_acc
+    assert r_acc["tickets"][0]["state"] == "accepted" and r_acc["tickets"][0]["accepted"] is True
+    assert r_acc["next_meeting"]["reviewed_revisions"] == [{
+        "ticket_id": TID, "snapshot_revision": 5, "submission_revision": 5,
+        "scope": "current", "proof_scope": "current_body_digest",
+        "verified_artifact_ids": ["note-v5"],
+    }]
+    assert "SECRET-BODY-" not in json.dumps(r_acc) and "Title note-" not in json.dumps(r_acc)
+
+
+@pytest.mark.parametrize("mutate,bucket,expected", [
+    (lambda d: d[TP]["historical_evidence_receipts"][0].update(tenant_id="foreign"), "failed", "evidence_unresolved"),
+    (lambda d: d[TP]["historical_evidence_receipts"][0].update(ticket_id="rt-other"), "failed", "evidence_unresolved"),
+    (lambda d: d[TP]["historical_evidence_receipts"][0].update(actor_id="other-actor"), "failed", "evidence_unresolved"),
+    (lambda d: d[TP]["historical_evidence_receipts"][0].update(checksum="0" * 64), "failed", "evidence_unresolved"),
+    (lambda d: d[TP]["historical_evidence_receipts"][0].update(digest_verified=False), "failed", "evidence_unresolved"),
+    (lambda d: d[TP]["historical_evidence_receipts"][0].update(body_present=False), "failed", "evidence_unresolved"),
+    (lambda d: d[TP]["historical_evidence_receipts"][0].update(body_bytes=0), "failed", "evidence_unresolved"),
+    (lambda d: d[TP]["historical_evidence_receipts"][0].update(body_bytes=True), "failed", "evidence_unresolved"),
+    (lambda d: d[TP]["historical_evidence_receipts"][0].update(current=True), "failed", "evidence_unresolved"),
+    (lambda d: d[TP]["historical_evidence_receipts"][0].update(revision=3), "failed", "evidence_unresolved"),
+    (lambda d: d[TP]["historical_evidence_receipts"][0].update(revision=True), "failed", "evidence_unresolved"),
+    (lambda d: d[TP]["historical_evidence_receipts"][0].update(action="provide_input"), "failed", "evidence_unresolved"),
+    (lambda d: d[TP]["historical_evidence_receipts"][0].update(body="LEAKED"), "failed", "evidence_unresolved"),
+    (lambda d: d[TP]["historical_evidence_receipts"][0].update(title="LEAKED"), "failed", "evidence_unresolved"),
+    (lambda d: d[TP]["historical_evidence_receipts"][0].update(source_refs=["tampered"]), "failed", "evidence_unresolved"),
+    (lambda d: d[TP]["historical_evidence_receipts"][0].update(source_refs_digest="0" * 64), "failed", "evidence_unresolved"),
+    (lambda d: d[TP]["historical_evidence_receipts"].pop(0), "unavailable", "Research:evidence_notes:"),
+    (lambda d: d[TP].update(evidence_notes=[]), "unavailable", "Research:evidence_notes:"),
+    (lambda d: d[maf.MEETING_PATH.format("mtg-m2a")]["data"]["prior_actions"][0].update(revision=3), "failed", "submitted_evidence_not_presented"),
+    (lambda d: d[maf.MEETING_PATH.format("mtg-m2a")]["data"]["prior_actions"][0].update(evidence_refs=copy.deepcopy(d[TP]["evidence_refs"])), "failed", "submitted_evidence_not_presented"),
+])
+def test_multi_return_historical_receipt_falsifications(mutate, bucket, expected):
+    d, _ = _multi_return_chain(with_receipts=True)
+    mutate(d)
+    r = maf.check_chain(fetch(d), M1, "mtg-m2a", expected_scope=SCOPE, packet_ids=[])
+    assert not r["passed"]
+    assert any(item.startswith(expected) for item in r[bucket]), (bucket, expected, r)
+    assert "LEAKED" not in json.dumps(r)
+
+
+def test_current_submission_cannot_be_verified_by_historical_receipt_only():
+    d, refs = _multi_return_chain(with_receipts=True, accept_final=True)
+    # Remove current note-v5 from evidence_notes and sneak a fake historical receipt for rev 5.
+    d[TP]["evidence_notes"] = []
+    d[TP]["historical_evidence_receipts"].append({
+        "note_id": "note-v5", "revision": 5, "action": "submit", "current": False,
+        "tenant_id": SCOPE[0], "ticket_id": TID, "actor_id": "persona-pool-cycle",
+        "checksum": refs["r5"]["checksum"], "source_refs_count": 0,
+        "source_refs_digest": maf._digest([]), "source_refs": [],
+        "body_present": True, "body_bytes": 10, "digest_verified": True,
+    })
+    r = maf.check_chain(fetch(d), M1, "mtg-m2c", expected_scope=SCOPE, packet_ids=[])
+    assert not r["passed"]
+    assert f"Research:evidence_notes:{TID}:note-v5" in r["unavailable"]
+
+
+def test_check_return_sources_verifies_historical_note_after_newer_submit():
+    d, ref = return_source_chain()
+    t = d[TP]
+    p = d[PP]["data"]
+    plan = p["persona_cycle"]["meeting_action_attempts"][0]
+    saved = next(n for n in t["evidence_notes"] if n["note_id"] == "note-corrected")
+    saved.update(title="Corrected v5", body="Body referencing review source.", source_refs=[ref])
+    plan["note"] = {k: saved[k] for k in ("title", "body", "source_refs")}
+    payload = {
+        "note_id": saved["note_id"], "id": saved["note_id"], **plan["note"],
+        "_meeting_binding": {k: saved[k] for k in ("tenant_id", "ticket_id", "actor_id")},
+    }
+    old_chk = saved["checksum"]
+    new_chk = maf._digest(payload)
+    saved["checksum"] = new_chk
+
+    def swap(value):
+        if isinstance(value, dict):
+            if value.get("artifact_id") == saved["note_id"] and value.get("checksum") == old_chk:
+                value["checksum"] = new_chk
+            for child in value.values():
+                swap(child)
+        elif isinstance(value, list):
+            for child in value:
+                swap(child)
+
+    swap(d)
+    # Move note-corrected out of current evidence_notes into historical_evidence_receipts (rev 5).
+    t["evidence_notes"] = [n for n in t["evidence_notes"] if n["note_id"] != "note-corrected"]
+    t["historical_evidence_receipts"] = [{
+        "note_id": "note-corrected", "revision": 5, "action": "submit", "current": False,
+        "tenant_id": saved["tenant_id"], "ticket_id": TID, "actor_id": saved["actor_id"],
+        "checksum": new_chk, "source_refs_count": 1,
+        "source_refs_digest": maf._digest([ref]), "source_refs": [ref],
+        "body_present": True, "body_bytes": len(saved["body"].encode("utf-8")),
+        "digest_verified": True,
+    }]
+    feedback = [{"ticket_id": TID, "returns": [{"returned_revision": 4, "seen_packets": [PID], "resubmitted_packets": [PID]}]}]
+    fails = []
+    out = maf.check_return_sources({PID: p}, [t], feedback, fails)
+    assert fails == [] and out[0]["status"] == "resubmitted_with_review_sources"
+
+    # Tampered body in plan["note"] must fail closed.
+    plan["note"]["body"] = "Tampered body"
+    fails = []
+    maf.check_return_sources({PID: p}, [t], feedback, fails)
+    assert any(f.startswith("return_source_note_unbound:") for f in fails)
+
+
+def test_meeting_probe_replay_multi_return_human_and_viewer_negative(tmp_path):
+    h = hosted()
+    d, refs = _multi_return_chain(with_receipts=True)
+    # Add a historical human input (rev 1 request_input -> rev 2 provide_input) on a fresh chain copy?
+    # Build replay bundle directly from multi-return chain + unrelated viewer responses.
+    list_path = "/api/v1/research/tickets?meeting_linked=true&meeting_type=MT-1&subject_ref=pool%3Apersona-6507750312870d03a241&page_size=24"
+    viewer_responses = {**h["viewer"], list_path: {"data": [], "page_info": {"next_page_token": None}}}
+    bundle = {
+        "input_source": "synthetic_multi_return_replay",
+        "m1": M1,
+        "m2": "mtg-m2b",
+        "scope": list(SCOPE),
+        "packet_ids": [],
+        "operator_responses": d,
+        "viewer_responses": viewer_responses,
+    }
+    res_pending = _run_maf_replay_cli(tmp_path, json.dumps(bundle))
+    out_pending = json.loads(res_pending.stdout)
+    assert res_pending.returncode == 77
+    assert out_pending["verdict"] == "pending" and out_pending["passed"] is False
+    assert out_pending["failed"] == [] and out_pending["unavailable"] == []
+    assert out_pending["viewer_negative"]["denied_ticket_ids"] == [TID]
+    assert out_pending["next_meeting"]["reviewed_revisions"] == [{
+        "ticket_id": TID, "snapshot_revision": 3, "submission_revision": 3,
+        "scope": "historical", "proof_scope": "historical_owner_receipt_without_body",
+        "verified_artifact_ids": ["note-v3"],
+    }]
+    assert out_pending["verification_boundary"]["evidence_mode"] == "deterministic_replay"
+    assert out_pending["verification_boundary"]["hosted_acceptance_claim"] is False
+    assert "SECRET-BODY-" not in res_pending.stdout and "Title note-" not in res_pending.stdout
+
+    # Viewer leak fails closed with exit 1.
+    leak_bundle = copy.deepcopy(bundle)
+    leak_bundle["viewer_responses"][TP] = copy.deepcopy(d[TP])
+    res_leak = _run_maf_replay_cli(tmp_path, json.dumps(leak_bundle))
+    out_leak = json.loads(res_leak.stdout)
+    assert res_leak.returncode == 1 and out_leak["verdict"] == "violation"
+    assert f"unrelated_viewer_read_private_ticket:{TID}" in out_leak["failed"]
+    assert "SECRET-BODY-" not in res_leak.stdout
+
+    # Accepted final chain with two human-input rounds (first in historical_evidence_receipts, second current).
+    acc_docs, _ = _multi_return_chain(with_receipts=True, accept_final=True)
+    t = acc_docs[TP]
+    hi1_payload = {
+        "id": "note-hi-1", "note_id": "note-hi-1", "title": "Title hi 1", "body": "SECRET-HUMAN-INPUT-1",
+        "source_refs": [], "_meeting_binding": {"tenant_id": SCOPE[0], "ticket_id": TID, "actor_id": "human-1"},
+    }
+    hi1_chk = maf._digest(hi1_payload)
+    hi1_ref = {"kind": "research_note", "artifact_id": "note-hi-1", "tenant_id": SCOPE[0], "checksum": hi1_chk}
+    hi1_rec = {
+        "note_id": "note-hi-1", "revision": 2, "action": "provide_input", "current": False,
+        "tenant_id": SCOPE[0], "ticket_id": TID, "actor_id": "human-1", "checksum": hi1_chk,
+        "source_refs_count": 0, "source_refs_digest": maf._digest([]), "source_refs": [],
+        "body_present": True, "body_bytes": len("SECRET-HUMAN-INPUT-1"), "digest_verified": True,
+    }
+    hi2_payload = {
+        "id": "note-hi-2", "note_id": "note-hi-2", "title": "Title hi 2", "body": "SECRET-HUMAN-INPUT-2",
+        "source_refs": [], "_meeting_binding": {"tenant_id": SCOPE[0], "ticket_id": TID, "actor_id": "human-2"},
+    }
+    hi2_chk = maf._digest(hi2_payload)
+    hi2_ref = {"kind": "research_note", "artifact_id": "note-hi-2", "tenant_id": SCOPE[0], "checksum": hi2_chk}
+    # Shift all event revisions +4 to put two request_input/provide_input rounds first.
+    for ev in t["lifecycle_history"][1:]:
+        ev["revision"] += 4
+        if isinstance(ev.get("review_decision"), dict) and type(ev["review_decision"].get("submission_revision")) is int:
+            ev["review_decision"]["submission_revision"] += 4
+    t["lifecycle_history"][1:1] = [
+        {"action": "request_input", "transitioned_by": "persona-pool-cycle", "revision": 1,
+         "input_request": {"human_actor_id": "human-1", "reason": "Supply data 1"}},
+        {"action": "provide_input", "transitioned_by": "human-1", "revision": 2,
+         "human_input": {"provided_by": "human-1", "evidence_refs": [hi1_ref]}},
+        {"action": "request_input", "transitioned_by": "persona-pool-cycle", "revision": 3,
+         "input_request": {"human_actor_id": "human-2", "reason": "Supply data 2"}},
+        {"action": "provide_input", "transitioned_by": "human-2", "revision": 4,
+         "human_input": {"provided_by": "human-2", "evidence_refs": [hi2_ref]}},
+    ]
+    t["revision"] += 4
+    for rec in t["historical_evidence_receipts"]:
+        rec["revision"] += 4
+    t["historical_evidence_receipts"].append(hi1_rec)
+    t["evidence_notes"].append({
+        "note_id": "note-hi-2", "title": "Title hi 2", "body": "SECRET-HUMAN-INPUT-2",
+        "source_refs": [], "actor_id": "human-2", "tenant_id": SCOPE[0], "ticket_id": TID, "checksum": hi2_chk,
+    })
+    acc_docs[maf.MEETING_PATH.format("mtg-m2a")]["data"]["prior_actions"][0]["revision"] = 5
+    acc_bundle = {
+        "input_source": "synthetic_multi_return_human_replay",
+        "m1": M1,
+        "m2": "mtg-m2a",
+        "scope": list(SCOPE),
+        "packet_ids": [],
+        "operator_responses": acc_docs,
+        "viewer_responses": viewer_responses,
+    }
+    res_acc = _run_maf_replay_cli(tmp_path, json.dumps(acc_bundle))
+    out_acc = json.loads(res_acc.stdout)
+    assert res_acc.returncode == 77
+    assert out_acc["failed"] == [] and out_acc["unavailable"] == [], out_acc
+    assert out_acc["next_meeting"]["reviewed_revisions"] == [{
+        "ticket_id": TID, "snapshot_revision": 5, "submission_revision": 5,
+        "scope": "historical", "proof_scope": "historical_owner_receipt_without_body",
+        "verified_artifact_ids": ["note-v1"],
+    }]
+    assert out_acc["verification_boundary"]["evidence_mode"] == "deterministic_replay"
+    assert out_acc["verification_boundary"]["hosted_acceptance_claim"] is False
+    assert "SECRET-HUMAN-INPUT-" not in res_acc.stdout and "SECRET-BODY-" not in res_acc.stdout
+    assert "Title hi " not in res_acc.stdout
+
+    # Tampered historical receipt fails closed with exit 1 under --replay.
+    tampered_bundle = copy.deepcopy(acc_bundle)
+    tampered_bundle["operator_responses"][TP]["historical_evidence_receipts"][0]["checksum"] = "0" * 64
+    res_tampered = _run_maf_replay_cli(tmp_path, json.dumps(tampered_bundle))
+    out_tampered = json.loads(res_tampered.stdout)
+    assert res_tampered.returncode == 1 and out_tampered["verdict"] == "violation"
+    assert any(f.startswith("evidence_unresolved:") for f in out_tampered["failed"])

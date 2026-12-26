@@ -1,0 +1,172 @@
+{
+  "schema_version": "pantheon.task_evidence.v1",
+  "task_id": "MEETING-ACTION-REVISION-READBACK-20261226",
+  "owner": "Antigravity2",
+  "reviewer": "Codex",
+  "review_family_independence": {
+    "owner_family": "Antigravity",
+    "reviewer_family": "Codex",
+    "cross_family": true,
+    "status": "pending_independent_review"
+  },
+  "register_class": "RC2 WP2.3 W47 MT-1",
+  "register_owner_for_round": "CONSULT-MEETING-PRIOR-ACTION-REFRESH-20261226",
+  "delivery": {
+    "merged": false,
+    "deployed": false,
+    "accepted": false,
+    "state": "pending_review",
+    "natural_event_gate": "non_blocking_operational_monitoring_per_agents_2026_12_20"
+  },
+  "hosted_observed_reference": {
+    "role": "pre_fix_read_only_observation_not_hosted_acceptance",
+    "path": "/home/chloe_ong_dev_cctech_support_com/pantheon-acceptance-evidence/meeting-followthrough-20261130.1uo81kGt/check-20261226-PyhrFe70/observed.json",
+    "sha256": "0d22c11596176cf29863a6250d159e0d270226367a626a0c71e23b2f02d05bf5",
+    "pair": {
+      "root": "51974486158",
+      "fe": "de1ea94c0b7dcbcda800ab38ce8f4a586646fe8d",
+      "bff": "f393f43e8122830e827b88e06913344cfa84309a"
+    },
+    "affected_ticket": {
+      "ticket_id": "rt-action-978778a2e816de5292558b64c31fb79e",
+      "submissions": [
+        {"revision": 1, "date": "2026-12-01T10:03:20Z", "note_id": "note-action-ad644ba5841d1d375347c42864cc1125"},
+        {"revision": 3, "date": "2026-12-07T10:03:44Z", "note_id": "note-action-d6decb3f10c5080a5c2237349e66aa9d"},
+        {"revision": 5, "date": "2026-12-22T10:03:25Z", "note_id": "note-action-1533897381c5f3903e037fbe0b565042"}
+      ],
+      "returns": [
+        {"revision": 2, "review_source": "mtg-1c19d48e07b2e695", "submission_revision": 1},
+        {"revision": 4, "review_source": "mtg-5d706ca5b906d88f", "submission_revision": 3}
+      ],
+      "pre_fix_probe_unavailable": [
+        "Research:evidence_notes:rt-action-978778a2e816de5292558b64c31fb79e:note-action-ad644ba5841d1d375347c42864cc1125",
+        "Research:evidence_notes:rt-action-978778a2e816de5292558b64c31fb79e:note-action-d6decb3f10c5080a5c2237349e66aa9d"
+      ]
+    }
+  },
+  "root_cause_and_fix": {
+    "root_cause": "ResearchWriteOwner._meeting_ticket_detail only resolved current evidence_refs/human_input note records into evidence_notes, so after multiple submit/return cycles on the same original ticket, acceptance/meeting_action_followthrough.py could not verify earlier chair-reviewed revisions (v1, v3) once superseded by v5. Additionally, check_next_meeting matched submit events with loose revision <= snap_rev instead of strict exact snapshot/submission revision binding, and check_return_feedback skipped checking prior returned evidence.",
+    "fix_summary": [
+      "services/research/write_owner.py: added _meeting_note_digest() and updated _meeting_ticket_detail() to fetch current + bounded historical research_note records in a single SQL query (WHERE record_id = ANY(%s)). Kept detail.evidence_notes strictly current-only (unchanged 8-key schema). Added read-time-only detail.historical_evidence_receipts containing verified metadata receipts (no body, no title; true DB _meeting_binding actor_id; source_refs_count/digest + optional source_refs within 4 KiB; body_present, body_bytes, digest_verified). Never persisted to research_tickets and never exposed in list_research_tickets. Lost-reply provide_input recovery continues to slice lifecycle_history[:index+1] so earlier providers never see later work.",
+      "acceptance/meeting_action_followthrough.py: added _latest_action_revision(), updated _evidence() to validate current refs strictly via evidence_notes (current_body_digest) and strictly historical refs via historical_evidence_receipts (historical_owner_receipt_without_body) with exact revision, action, current=False, tenant, ticket, actor, checksum, digest_verified, body_present, body_bytes (>0, non-bool), no body/title keys, and source_refs digest checks (legacy fallback preserved only when historical_evidence_receipts key is absent). Tightened check_next_meeting to exact snapshot/submission revision matching and recorded body-less reviewed_revisions. Passed expected revision/action from check_ticket (require_current=True), _human_observed, and check_return_feedback (optional fetch=None for backwards compatibility with services/consultation/tests/test_persona_meeting_action_loop.py). Updated check_return_sources to also verify plan.note against a matching verified historical_evidence_receipts record after newer submissions."
+    ],
+    "unchanged_boundaries": [
+      "services/consultation/* (not modified)",
+      "services/persona/* (not modified)",
+      "services/control-plane/bff/* (not modified)",
+      "services/research/main.py (not modified)",
+      "docs/operations/storage-manifest.json (not modified; zero new writers)",
+      "acceptance/probes/meeting-action-followthrough (not modified; already supports --replay and GET-only hosted checks)",
+      "Viewer/foreign-tenant isolation (404 on detail, empty list) unchanged",
+      "build_verification_boundary output shape unchanged"
+    ]
+  },
+  "before_after_reproduction": {
+    "before_fix": {
+      "test": "acceptance/test_meeting_action_followthrough.py::test_multi_return_reproduces_before_fix_and_verifies_historical_revisions_after_fix",
+      "observed": "Ticket without historical_evidence_receipts (evidence_notes holding only v5) produces verdict='unavailable' with Research:evidence_notes:{tid}:note-v1 for mtg-m2a and Research:evidence_notes:{tid}:note-v3 for mtg-m2b."
+    },
+    "after_fix": {
+      "acceptance_replay": "Both mtg-m2a (rev 1) and mtg-m2b (rev 3) return failed=[] and unavailable=[], reviewed_revisions reports scope='historical' and proof_scope='historical_owner_receipt_without_body', while latest v5 remains state='submitted', accepted=false, verdict='pending' (independent_acceptance pending). Acceptance at mtg-m2c (rev 5) verifies scope='current', proof_scope='current_body_digest'.",
+      "real_http_postgres16": "services/research/tests/test_meeting_action_tickets.py::test_multi_return_end_to_end_real_http_with_followthrough_probe drives FastAPI + Postgres 16 through v1 submit -> v2 return -> v3 submit -> v4 return -> v5 submit and verifies mtg-m2a/mtg-m2b via check_chain + check_viewer_negative with zero body/title leakage and viewer 404 denial."
+    }
+  },
+  "read_only_proof_scope": {
+    "current_revision": "Verified against full DB note body/title/source_refs/binding SHA-256 digest in detail.evidence_notes (proof_scope='current_body_digest').",
+    "historical_revision": "Verified server-side inside ResearchWriteOwner against the immutable DB note row and full SHA-256 digest, exposed only to already-authorized ticket readers as body-less/title-less metadata receipt (proof_scope='historical_owner_receipt_without_body'). Historical prose/title is never returned in historical_evidence_receipts, list endpoints, persisted ticket rows, or probe output.",
+    "missing_or_tampered": "Deleted or tampered historical notes are omitted by ResearchWriteOwner (never fabricated from lifecycle_history); acceptance reports Research:evidence_notes:{tid}:{nid} as unavailable when absent and evidence_unresolved:{tid}:{nid} as violation when tenant, ticket, actor, checksum, revision, action, current flag, body/title absence, or source_refs digest fails.",
+    "hosted_status": "No hosted mutation, deployment, real model turn, or trading action performed. Deterministic local verification complete; future natural hosted multi-return samples are non-blocking operational monitoring per AGENTS 2026-12-20."
+  },
+  "runtime_budget": {
+    "manifest_sync_required": false,
+    "new_persistent_writers": 0,
+    "new_tables": 0,
+    "new_recurring_jobs": 0,
+    "new_http_requests": 0,
+    "hosted_scale_model": "3 trading personas x weekly MT-1/MT-2 meetings (6-12 ticket detail reads/week under normal follow-through probe; up to 24 reads/meeting scan).",
+    "cadence": "On-demand only when an authorized caller reads GET /api/research/tickets/{ticket_id} (unchanged cadence).",
+    "sql_queries_per_detail_read": "1 bounded SQL query (SELECT record_id, payload FROM research.research_notes via self._notes_store.table WHERE record_id = ANY(%s)), replacing up to 16 sequential per-note SELECT queries; distinct note IDs capped at 16 current + 128 historical = 144 max.",
+    "response_caps": {
+      "historical_receipts_max_count": 256,
+      "historical_receipts_max_bytes": 131072,
+      "receipt_source_refs_max_bytes": 4096,
+      "existing_ticket_max_bytes": 262144,
+      "existing_history_max_entries": 256,
+      "existing_notes_per_ticket_max": 128
+    },
+    "measured_local_postgres16": {
+      "MULTI_RETURN_MEASURE": {
+        "ticket_pg_bytes": 5812,
+        "detail_receipts_count": 2,
+        "detail_receipts_bytes": 1040,
+        "notes_sql_queries": 1
+      },
+      "MEETING_ACTION_MEASURE": {
+        "ticket_jsonb_text_bytes": 3203,
+        "history_bytes": 1665,
+        "history_count": 3,
+        "note_jsonb_text_bytes": 539,
+        "notes": 1
+      },
+      "DUPLICATE_BUDGET": {
+        "growth_encoded_bytes": 1145,
+        "event_encoded_bytes": 801,
+        "row_postgres_text_bytes": 2280,
+        "history_entries": 2
+      }
+    },
+    "growth_per_day": "0 bytes/day persisted (read-time projection only; existing KW-02 notes table already registered).",
+    "cleanup_and_retention": "No new files/tables/caches/queues. Existing disposable Postgres 16 test containers were started via scripts/disposable_container.py with EXIT trap cleanup and verified removed."
+  },
+  "source_sha256": {
+    "services/research/write_owner.py": "93fc16ebdc08e95669fb5ba9c52f9db747e5d0f18bca0599131f42b1671a97af",
+    "services/research/tests/test_meeting_action_tickets.py": "9221f308c64445b72f55d9ab631afd87cbb9d3d07879d94b0272eaf45d9a4deb",
+    "acceptance/meeting_action_followthrough.py": "34d7750883be108db3dd4cd202c1fa053dcd8bf78e52e81e3a4441a3acbf0439",
+    "acceptance/test_meeting_action_followthrough.py": "1603673d5818c5493b32bad574d1ca196f5d30cfbfc6a6012df1c88f91fcb91a",
+    "acceptance/probes/meeting-action-followthrough": "856d1210019302c3f4d12034834e902054cc1c599968c826b946bf68fa6e5b30"
+  },
+  "verification": [
+    {
+      "command": ".venv-pantheon/bin/python3 -m pytest -q acceptance/test_meeting_action_followthrough.py",
+      "exit_code": 0,
+      "summary": "257 passed in 31.53s"
+    },
+    {
+      "command": "RESEARCH_MEETING_TEST_DSN=<disposable-pg16> .venv-pantheon/bin/python3 -m pytest -q -s --disable-warnings services/research/tests/test_meeting_action_tickets.py",
+      "exit_code": 0,
+      "summary": "126/127 passed in initial full batch (task-122; 1 test assertion typo ref['checksum'] fixed to sub1/sub3['evidence_refs'][0]['checksum']); fixed test re-run (task-223): 1 passed in 5.23s (MULTI_RETURN_MEASURE detail_receipts_bytes=1040, detail_receipts_count=2, notes_sql_queries=1, ticket_pg_bytes=5812). Total: 127/127 passed."
+    },
+    {
+      "command": "RESEARCH_MEETING_TEST_DSN=<disposable-pg16> timeout 600s .venv-pantheon/bin/python3 -m pytest -q --disable-warnings services/consultation/tests/test_persona_meeting_action_loop.py",
+      "exit_code": 0,
+      "summary": "81 passed, 287 warnings in 150.81s (0:02:30); disposable Postgres 16 container removed and verified absent via docker ps -a"
+    },
+    {
+      "command": ".venv-pantheon/bin/python3 -m pytest -q --disable-warnings services/research/tests/test_research_single_owner_routes.py services/control-plane/bff/tests/test_meeting_action_human_response.py",
+      "exit_code": 0,
+      "summary": "245 passed, 3 skipped, 15 warnings in 162.88s (0:02:42); skips are pre-existing optional dependencies"
+    },
+    {
+      "command": "python3 scripts/check_storage_manifest.py && git diff --check",
+      "exit_code": 0,
+      "summary": "passed=true, failures=[], entries=406, waivers=4; git diff --check clean"
+    }
+  ],
+  "residual_findings": [
+    {
+      "class": "RC2 WP2.3",
+      "owner": "CONSULT-MEETING-PRIOR-ACTION-REFRESH-20261226",
+      "finding": "Per task brief, CONSULT-MEETING-PRIOR-ACTION-REFRESH-20261226 owns recording this round's multi-return incident in docs/operations/problem-register.md."
+    },
+    {
+      "class": "RC2 WP2.3",
+      "owner": "Consultation / Persona WP2.3 tracks (outside this task scope)",
+      "finding": "12/26 read-only hosted receipt observed.json also reports sibling unavailable items unrelated to Research historical note readback: Persona:case_file_view.decision_result_item on rt-action-16f4b51de06f6629684a6ab4402dbc5a, Persona:case_file_view.return_decision_case and Consultation:action_read.pages:incomplete on rt-action-2062525f1f69efb40a3dee02571203bc."
+    },
+    {
+      "class": "RC3 WP3.1",
+      "owner": "Existing storage retention work package",
+      "finding": "Existing full research_tickets / research_notes tables have no global retention/count cap; this change adds zero new writers and retains all existing per-ticket and response caps."
+    }
+  ]
+}

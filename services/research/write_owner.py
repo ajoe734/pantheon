@@ -338,6 +338,9 @@ class ResearchWriteOwner:
     _ACTION_HISTORY_MAX = 256
     _ACTION_PER_MEETING_MAX = 8
     _ACTION_NOTES_PER_TICKET_MAX = 128
+    _ACTION_HISTORICAL_RECEIPTS_MAX = 256
+    _ACTION_HISTORICAL_RECEIPTS_MAX_BYTES = 131072
+    _ACTION_SOURCE_REFS_MAX_BYTES = 4096
     _ACTION_INPUT_MAX_BYTES = 16384
     _ACTION_CONTROLLERS = frozenset({"consultation-svc", "persona-pool-cycle"})
     _ACTION_STATES = {
@@ -416,32 +419,193 @@ class ResearchWriteOwner:
         out["allowedActions"] = {"canEdit": False, "canClose": False, "canArchive": False}
         return out
 
+    @classmethod
+    def _meeting_note_digest(cls, note: Any) -> Optional[str]:
+        if not isinstance(note, dict):
+            return None
+        binding = note.get("_meeting_binding")
+        if not isinstance(binding, dict) or set(binding) != {"tenant_id", "ticket_id", "actor_id"}:
+            return None
+        if not all(isinstance(binding.get(k), str) and bool(binding[k].strip()) for k in ("tenant_id", "ticket_id", "actor_id")):
+            return None
+        note_id = note.get("note_id")
+        if not isinstance(note_id, str) or not note_id.strip() or note.get("id") != note_id:
+            return None
+        title = note.get("title")
+        body = note.get("body")
+        if not isinstance(title, str) or not title.strip() or not isinstance(body, str) or not body.strip():
+            return None
+        source_refs = note.get("source_refs")
+        if not isinstance(source_refs, list) or len(source_refs) > 8:
+            return None
+        recorded = note.get("_meeting_digest")
+        if not isinstance(recorded, str) or not recorded:
+            return None
+        digest = cls._action_digest({
+            "note_id": note_id,
+            "id": note_id,
+            "title": title,
+            "body": body,
+            "source_refs": source_refs,
+            "_meeting_binding": {
+                "tenant_id": binding["tenant_id"],
+                "ticket_id": binding["ticket_id"],
+                "actor_id": binding["actor_id"],
+            },
+        })
+        return digest if digest == recorded else None
+
     def _meeting_ticket_detail(self, ticket: Dict[str, Any], *, conn: Any = None) -> Dict[str, Any]:
         detail = self._project_ticket_detail(ticket)
         if not ticket.get("meeting_action"):
             return detail
         # Bodies stay in KW-02, not in the ticket or its repeated history.
         # Only call after ticket visibility has been checked. Lists stay bounded
-        # reference envelopes; detail resolves at most 8 submission + 8 input refs.
-        refs = [*ticket.get("evidence_refs", []),
-                *(ticket.get("human_input") or {}).get("evidence_refs", [])]
-        notes = {}
+        # reference envelopes; detail resolves at most 8 submission + 8 input
+        # current refs (with bodies) and bounded historical metadata receipts
+        # (without bodies/titles) in a single SQL query.
+        refs = [*(ticket.get("evidence_refs") or []),
+                *((ticket.get("human_input") or {}).get("evidence_refs") or [])]
+        current_note_ids: List[str] = []
+        seen_current_ids: set[str] = set()
         for ref in refs:
-            if ref.get("kind") != "research_note" or ref["artifact_id"] in notes:
+            if not isinstance(ref, dict) or ref.get("kind") != "research_note":
                 continue
+            aid = ref.get("artifact_id")
+            if isinstance(aid, str) and aid and aid not in seen_current_ids:
+                seen_current_ids.add(aid)
+                current_note_ids.append(aid)
+
+        history = ticket.get("lifecycle_history") or []
+        latest_by_action: Dict[str, int] = {}
+        for event in history:
+            if not isinstance(event, dict):
+                continue
+            action = event.get("action")
+            rev = event.get("revision")
+            if action in {"submit", "provide_input"} and type(rev) is int and rev >= 1:
+                prev = latest_by_action.get(action)
+                if prev is None or rev > prev:
+                    latest_by_action[action] = rev
+
+        historical_entries: List[tuple[str, int, Dict[str, Any]]] = []
+        seen_historical: set[tuple[str, int, str]] = set()
+        historical_ids: List[str] = []
+        seen_historical_ids: set[str] = set()
+        for event in history:
+            if not isinstance(event, dict):
+                continue
+            action = event.get("action")
+            rev = event.get("revision")
+            if action not in latest_by_action or type(rev) is not int or not (1 <= rev < latest_by_action[action]):
+                continue
+            event_refs = (
+                event.get("evidence_refs")
+                if action == "submit"
+                else (event.get("human_input") or {}).get("evidence_refs")
+            )
+            if not isinstance(event_refs, list):
+                continue
+            for ref in event_refs:
+                if not isinstance(ref, dict) or ref.get("kind") != "research_note":
+                    continue
+                aid = ref.get("artifact_id")
+                if not isinstance(aid, str) or not aid:
+                    continue
+                entry_key = (action, rev, aid)
+                if entry_key in seen_historical:
+                    continue
+                seen_historical.add(entry_key)
+                historical_entries.append((action, rev, ref))
+                if aid not in seen_historical_ids and len(seen_historical_ids) < self._ACTION_NOTES_PER_TICKET_MAX:
+                    seen_historical_ids.add(aid)
+                    historical_ids.append(aid)
+
+        all_note_ids = list(dict.fromkeys([*current_note_ids, *historical_ids]))
+        loaded_notes: Dict[str, Any] = {}
+        if all_note_ids:
             with self._notes_store._use_conn(conn) as read_conn:
-                row = read_conn.execute(f"SELECT payload FROM {self._notes_store.table} WHERE record_id = %s",
-                                        (ref["artifact_id"],)).fetchone()
-            note = self._notes_store._decode_payload(row[0]) if row else None
-            binding = (note or {}).get("_meeting_binding") or {}
-            if (binding.get("tenant_id") == ticket["tenant_id"]
-                    and binding.get("ticket_id") == ticket["ticket_id"]
-                    and note.get("_meeting_digest") == ref.get("checksum")):
-                notes[ref["artifact_id"]] = {"note_id": note["note_id"], "title": note["title"],
-                    "body": note["body"], "source_refs": note["source_refs"],
-                    "actor_id": binding["actor_id"], "tenant_id": binding["tenant_id"],
-                    "ticket_id": binding["ticket_id"], "checksum": note["_meeting_digest"]}
+                rows = read_conn.execute(
+                    f"SELECT record_id, payload FROM {self._notes_store.table} WHERE record_id = ANY(%s)",
+                    (all_note_ids,),
+                ).fetchall()
+            for row in rows:
+                rec_id = row[0] if isinstance(row, tuple) else row["record_id"]
+                raw_payload = row[1] if isinstance(row, tuple) else row["payload"]
+                loaded_notes[rec_id] = self._notes_store._decode_payload(raw_payload)
+
+        notes: Dict[str, Dict[str, Any]] = {}
+        for ref in refs:
+            if not isinstance(ref, dict) or ref.get("kind") != "research_note":
+                continue
+            aid = ref.get("artifact_id")
+            if not isinstance(aid, str) or not aid or aid in notes:
+                continue
+            note = loaded_notes.get(aid)
+            digest = self._meeting_note_digest(note)
+            if digest is None:
+                continue
+            binding = note["_meeting_binding"]
+            if (binding["tenant_id"] == ticket["tenant_id"]
+                    and binding["ticket_id"] == ticket["ticket_id"]
+                    and digest == ref.get("checksum")):
+                notes[aid] = {
+                    "note_id": note["note_id"],
+                    "title": note["title"],
+                    "body": note["body"],
+                    "source_refs": note["source_refs"],
+                    "actor_id": binding["actor_id"],
+                    "tenant_id": binding["tenant_id"],
+                    "ticket_id": binding["ticket_id"],
+                    "checksum": digest,
+                }
         detail["evidence_notes"] = list(notes.values())
+
+        historical_receipts: List[Dict[str, Any]] = []
+        total_bytes = 2
+        for action, rev, ref in historical_entries:
+            if len(historical_receipts) >= self._ACTION_HISTORICAL_RECEIPTS_MAX:
+                break
+            aid = ref["artifact_id"]
+            note = loaded_notes.get(aid)
+            digest = self._meeting_note_digest(note)
+            if digest is None:
+                continue
+            binding = note["_meeting_binding"]
+            if (binding["tenant_id"] != ticket["tenant_id"]
+                    or binding["ticket_id"] != ticket["ticket_id"]
+                    or digest != ref.get("checksum")):
+                continue
+            source_refs = note["source_refs"]
+            receipt: Dict[str, Any] = {
+                "note_id": note["note_id"],
+                "revision": rev,
+                "action": action,
+                "current": False,
+                "tenant_id": binding["tenant_id"],
+                "ticket_id": binding["ticket_id"],
+                "actor_id": binding["actor_id"],
+                "checksum": digest,
+                "source_refs_count": len(source_refs),
+                "source_refs_digest": self._action_digest(source_refs),
+                "body_present": True,
+                "body_bytes": len(note["body"].encode("utf-8")),
+                "digest_verified": True,
+            }
+            source_refs_bytes = len(json.dumps(
+                source_refs, sort_keys=True, separators=(",", ":"), ensure_ascii=True
+            ).encode("utf-8"))
+            if source_refs_bytes <= self._ACTION_SOURCE_REFS_MAX_BYTES:
+                receipt["source_refs"] = source_refs
+            encoded_bytes = len(json.dumps(
+                receipt, sort_keys=True, separators=(",", ":"), ensure_ascii=True
+            ).encode("utf-8"))
+            sep_bytes = 1 if historical_receipts else 0
+            if total_bytes + sep_bytes + encoded_bytes > self._ACTION_HISTORICAL_RECEIPTS_MAX_BYTES:
+                break
+            total_bytes += sep_bytes + encoded_bytes
+            historical_receipts.append(receipt)
+        detail["historical_evidence_receipts"] = historical_receipts
         return detail
 
     def _bounded_action_insert(self, store: Any, record_id: str, payload: Dict[str, Any], *,

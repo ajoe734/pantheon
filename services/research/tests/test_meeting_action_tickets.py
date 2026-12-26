@@ -1088,3 +1088,372 @@ def test_duplicate_budget_and_fields_changed(world, monkeypatch):
     print("DUPLICATE_BUDGET " + json.dumps({"changed_fields": changed, "growth_encoded_bytes": growth,
         "event_encoded_bytes": len(json.dumps(after["lifecycle_history"][-1]).encode()),
         "row_postgres_text_bytes": pg_bytes, "history_entries": len(after["lifecycle_history"])}))
+
+
+def _load_maf_module():
+    path = Path(__file__).resolve().parents[3] / "acceptance/meeting_action_followthrough.py"
+    spec = importlib.util.spec_from_file_location("meeting_action_followthrough_research_test", path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def test_multi_return_historical_evidence_receipts_and_isolation(world, monkeypatch):
+    client, owner = world[1:]
+    ticket = create(world)
+    tid = ticket["ticket_id"]
+
+    # v1 submit -> v2 return -> v3 submit -> v4 return -> v5 submit (pending, not accepted)
+    n1_ref = note(world, ticket, actor="persona-pool-cycle", roles=("service",), key="sub-v1",
+                  body="PRIVATE-BODY-V1 initial draft comparison")
+    sub1 = advance(command(world, ticket, "submit", actor="persona-pool-cycle", roles=("service",),
+                           key="cmd-submit-v1", evidence_refs=[n1_ref]))
+    assert sub1["revision"] == 1
+    ret2 = advance(command(world, sub1, "return", actor="consultation-svc", roles=("service",),
+                           key="cmd-return-v2", reason="Return v2: cite baseline", review_source="mtg-review-v2"))
+    assert ret2["revision"] == 2
+    n3_ref = note(world, ret2, actor="persona-pool-cycle", roles=("service",), key="sub-v3",
+                  body="PRIVATE-BODY-V3 second draft with baseline")
+    sub3 = advance(command(world, ret2, "submit", actor="persona-pool-cycle", roles=("service",),
+                           key="cmd-submit-v3", evidence_refs=[n3_ref]))
+    assert sub3["revision"] == 3
+    ret4 = advance(command(world, sub3, "return", actor="consultation-svc", roles=("service",),
+                           key="cmd-return-v4", reason="Return v4: add sensitivity", review_source="mtg-review-v4"))
+    assert ret4["revision"] == 4
+    n5_ref = note(world, ret4, actor="persona-pool-cycle", roles=("service",), key="sub-v5",
+                  body="PRIVATE-BODY-V5 latest draft pending review")
+    sub5 = advance(command(world, ret4, "submit", actor="persona-pool-cycle", roles=("service",),
+                           key="cmd-submit-v5", evidence_refs=[n5_ref]))
+    assert sub5["revision"] == 5 and sub5["action_state"] == "submitted"
+
+    # Count SQL queries executed against _notes_store for one detail read.
+    query_count = 0
+    orig_use_conn = owner._notes_store._use_conn
+
+    class _CountingConn:
+        def __init__(self, inner):
+            self._inner = inner
+
+        def execute(self, sql, params=None):
+            nonlocal query_count
+            query_count += 1
+            return self._inner.execute(sql, params) if params is not None else self._inner.execute(sql)
+
+        def __getattr__(self, name):
+            return getattr(self._inner, name)
+
+    import contextlib
+
+    @contextlib.contextmanager
+    def counting_use_conn(conn=None):
+        with orig_use_conn(conn) as inner:
+            yield _CountingConn(inner)
+
+    monkeypatch.setattr(owner._notes_store, "_use_conn", counting_use_conn)
+    detail = advance(client.get(f"{URL}/{tid}", headers=headers("operator", ("operator",))))
+    monkeypatch.setattr(owner._notes_store, "_use_conn", orig_use_conn)
+    assert query_count == 1, f"expected single bounded notes SQL query, got {query_count}"
+
+    # Current evidence_notes keeps ONLY v5 with full body/title.
+    assert len(detail["evidence_notes"]) == 1
+    assert detail["evidence_notes"][0]["note_id"] == n5_ref["artifact_id"]
+    assert detail["evidence_notes"][0]["body"] == "PRIVATE-BODY-V5 latest draft pending review"
+
+    # historical_evidence_receipts contains v1 and v3 with metadata only (no body/title).
+    receipts = detail["historical_evidence_receipts"]
+    assert len(receipts) == 2
+    by_rev = {r["revision"]: r for r in receipts}
+    assert set(by_rev) == {1, 3}
+    for rev, ref, expected_body in (
+        (1, sub1["evidence_refs"][0], "PRIVATE-BODY-V1 initial draft comparison"),
+        (3, sub3["evidence_refs"][0], "PRIVATE-BODY-V3 second draft with baseline"),
+    ):
+        rec = by_rev[rev]
+        assert rec["note_id"] == ref["artifact_id"]
+        assert rec["action"] == "submit"
+        assert rec["current"] is False
+        assert rec["tenant_id"] == "tenant-a"
+        assert rec["ticket_id"] == tid
+        assert rec["actor_id"] == "persona-pool-cycle"
+        assert rec["checksum"] == ref["checksum"]
+        assert rec["source_refs"] == ["source-X"]
+        assert rec["source_refs_count"] == 1
+        assert rec["source_refs_digest"] == owner._action_digest(["source-X"])
+        assert rec["body_present"] is True
+        assert rec["body_bytes"] == len(expected_body.encode("utf-8"))
+        assert rec["digest_verified"] is True
+        assert "body" not in rec and "title" not in rec
+    serialized_receipts = json.dumps(receipts)
+    assert "PRIVATE-BODY-V1" not in serialized_receipts
+    assert "PRIVATE-BODY-V3" not in serialized_receipts
+    assert "Comparison" not in serialized_receipts
+
+    # Persisted DB row and list endpoint never store or expose evidence_notes / receipts.
+    raw_row = owner._tickets_store.get(tid)
+    assert "evidence_notes" not in raw_row
+    assert "historical_evidence_receipts" not in raw_row
+    page = advance(client.get(URL, params={"meeting_linked": "true"}, headers=headers("operator", ("operator",))))
+    assert len(page["data"]) == 1
+    assert "evidence_notes" not in page["data"][0]
+    assert "historical_evidence_receipts" not in page["data"][0]
+
+    # Unrelated same-tenant viewer and foreign tenant cannot read detail or list.
+    assert client.get(f"{URL}/{tid}", headers=headers("unrelated-viewer", ("viewer",))).status_code == 404
+    assert advance(client.get(URL, params={"meeting_linked": "true"},
+                              headers=headers("unrelated-viewer", ("viewer",))))["data"] == []
+    assert client.get(f"{URL}/{tid}", headers=headers("operator", ("operator",), tenant="tenant-b")).status_code == 404
+    assert advance(client.get(URL, params={"meeting_linked": "true"},
+                              headers=headers("operator", ("operator",), tenant="tenant-b")))["data"] == []
+
+    # Measurement output for evidence manifest.
+    with owner._tickets_store._connect() as conn:
+        pg_ticket_bytes = conn.execute(
+            f"SELECT octet_length(payload::text) FROM {owner._tickets_store.table} WHERE record_id = %s",
+            (tid,),
+        ).fetchone()[0]
+    print("MULTI_RETURN_MEASURE=" + json.dumps({
+        "ticket_pg_bytes": pg_ticket_bytes,
+        "detail_receipts_count": len(receipts),
+        "detail_receipts_bytes": len(serialized_receipts.encode("utf-8")),
+        "notes_sql_queries": query_count,
+    }, sort_keys=True))
+
+
+def test_historical_provide_input_receipts_and_lost_reply_isolation(world):
+    client, owner = world[1:]
+    ticket = create(world)
+    tid = ticket["ticket_id"]
+
+    # Round 1 human input
+    req1 = advance(command(world, ticket, "request_input", actor="operator", roles=("operator",),
+                           key="req-1", reason="Supply excerpt 1", human_actor_id="human-1"))
+    inp1 = note(world, req1, actor="human-1", roles=("human",), key="inp-1", body="HUMAN-INPUT-1 secret excerpt")
+    prov1_call = lambda: command(world, req1, "provide_input", actor="human-1", roles=("human",),
+                                 key="prov-1", evidence_refs=[inp1])
+    res1 = advance(prov1_call())
+    assert res1["revision"] == 2
+    assert res1["evidence_notes"][0]["note_id"] == inp1["artifact_id"]
+    assert res1["historical_evidence_receipts"] == []
+
+    # Round 2 human input supersedes round 1
+    req2 = advance(command(world, res1, "request_input", actor="operator", roles=("operator",),
+                           key="req-2", reason="Supply excerpt 2", human_actor_id="human-2"))
+    inp2 = note(world, req2, actor="human-2", roles=("human",), key="inp-2", body="HUMAN-INPUT-2 newer excerpt")
+    res2 = advance(command(world, req2, "provide_input", actor="human-2", roles=("human",),
+                           key="prov-2", evidence_refs=[inp2]))
+    assert res2["revision"] == 4
+    assert [n["note_id"] for n in res2["evidence_notes"]] == [inp2["artifact_id"]]
+    assert len(res2["historical_evidence_receipts"]) == 1
+    h1 = res2["historical_evidence_receipts"][0]
+    assert h1["note_id"] == inp1["artifact_id"] and h1["action"] == "provide_input"
+    assert h1["revision"] == 2 and h1["current"] is False and h1["actor_id"] == "human-1"
+    assert "body" not in h1 and "title" not in h1
+
+    # Persona submits later private work
+    sub = advance(command(world, res2, "submit", actor="persona-1", roles=("persona",),
+                          key="sub-after-inputs", evidence_note=inline_report("LATER-PERSONA-PRIVATE")))
+    # human-1 replays provide_input after losing required_actor: must NOT see human-2 or Persona work
+    recovered = advance(prov1_call())
+    assert recovered["revision"] == 2
+    assert [n["note_id"] for n in recovered["evidence_notes"]] == [inp1["artifact_id"]]
+    assert recovered["historical_evidence_receipts"] == []
+    dump = json.dumps(recovered)
+    assert "HUMAN-INPUT-2" not in dump and "LATER-PERSONA-PRIVATE" not in dump
+    assert client.get(f"{URL}/{tid}", headers=headers("human-1", ("human",))).status_code == 404
+
+
+@pytest.mark.parametrize("tamper", ["delete", "body", "title", "source_refs", "digest", "tenant", "ticket"])
+def test_historical_receipt_omits_missing_or_tampered_notes_without_fabrication(world, tamper):
+    client, owner = world[1:]
+    ticket = create(world)
+    tid = ticket["ticket_id"]
+    n1_ref = note(world, ticket, actor="persona-pool-cycle", roles=("service",), key="t-v1", body="Body v1")
+    sub1 = advance(command(world, ticket, "submit", actor="persona-pool-cycle", roles=("service",),
+                           key="s-1", evidence_refs=[n1_ref]))
+    ret2 = advance(command(world, sub1, "return", actor="consultation-svc", roles=("service",),
+                           key="r-2", reason="Revise", review_source="mtg-2"))
+    n3_ref = note(world, ret2, actor="persona-pool-cycle", roles=("service",), key="t-v3", body="Body v3")
+    sub3 = advance(command(world, ret2, "submit", actor="persona-pool-cycle", roles=("service",),
+                           key="s-3", evidence_refs=[n3_ref]))
+    ret4 = advance(command(world, sub3, "return", actor="consultation-svc", roles=("service",),
+                           key="r-4", reason="Revise again", review_source="mtg-4"))
+    n5_ref = note(world, ret4, actor="persona-pool-cycle", roles=("service",), key="t-v5", body="Body v5")
+    advance(command(world, ret4, "submit", actor="persona-pool-cycle", roles=("service",),
+                    key="s-5", evidence_refs=[n5_ref]))
+
+    rec1 = owner._notes_store.get(n1_ref["artifact_id"])
+    if tamper == "delete":
+        assert owner._notes_store.delete_if_matches(n1_ref["artifact_id"], rec1)
+    elif tamper == "body":
+        rec1["body"] = "Tampered body"
+        owner._notes_store.put(n1_ref["artifact_id"], rec1)
+    elif tamper == "title":
+        rec1["title"] = "Tampered title"
+        owner._notes_store.put(n1_ref["artifact_id"], rec1)
+    elif tamper == "source_refs":
+        rec1["source_refs"] = ["tampered-source"]
+        owner._notes_store.put(n1_ref["artifact_id"], rec1)
+    elif tamper == "digest":
+        rec1["_meeting_digest"] = "0" * 64
+        owner._notes_store.put(n1_ref["artifact_id"], rec1)
+    elif tamper == "tenant":
+        rec1["_meeting_binding"]["tenant_id"] = "tenant-b"
+        owner._notes_store.put(n1_ref["artifact_id"], rec1)
+    elif tamper == "ticket":
+        rec1["_meeting_binding"]["ticket_id"] = "rt-action-other"
+        owner._notes_store.put(n1_ref["artifact_id"], rec1)
+
+    detail = advance(client.get(f"{URL}/{tid}", headers=headers()))
+    assert [n["note_id"] for n in detail["evidence_notes"]] == [n5_ref["artifact_id"]]
+    # v1 must be omitted; v3 must remain verified.
+    assert [(r["revision"], r["note_id"]) for r in detail["historical_evidence_receipts"]] == [(3, n3_ref["artifact_id"])]
+
+
+def test_historical_receipt_preserves_true_note_actor_and_enforces_caps(world, monkeypatch):
+    client, owner = world[1:]
+    ticket = create(world)
+    tid = ticket["ticket_id"]
+    # persona-1 writes the note, persona-pool-cycle submits it.
+    n1_ref = note(world, ticket, actor="persona-1", roles=("persona",), key="actor-v1", body="Written by persona-1")
+    sub1 = advance(command(world, ticket, "submit", actor="persona-pool-cycle", roles=("service",),
+                           key="s-1", evidence_refs=[n1_ref]))
+    ret2 = advance(command(world, sub1, "return", actor="consultation-svc", roles=("service",),
+                           key="r-2", reason="Revise", review_source="mtg-2"))
+    n3_ref = note(world, ret2, actor="persona-pool-cycle", roles=("service",), key="actor-v3", body="Written by cycle")
+    sub3 = advance(command(world, ret2, "submit", actor="persona-pool-cycle", roles=("service",),
+                           key="s-3", evidence_refs=[n3_ref]))
+    ret4 = advance(command(world, sub3, "return", actor="consultation-svc", roles=("service",),
+                           key="r-4", reason="Revise again", review_source="mtg-4"))
+    n5_ref = note(world, ret4, actor="persona-pool-cycle", roles=("service",), key="actor-v5", body="Written by cycle v5")
+    advance(command(world, ret4, "submit", actor="persona-pool-cycle", roles=("service",),
+                    key="s-5", evidence_refs=[n5_ref]))
+
+    detail = advance(client.get(f"{URL}/{tid}", headers=headers()))
+    by_rev = {r["revision"]: r for r in detail["historical_evidence_receipts"]}
+    assert by_rev[1]["actor_id"] == "persona-1"
+    assert by_rev[3]["actor_id"] == "persona-pool-cycle"
+
+    monkeypatch.setattr(owner, "_ACTION_HISTORICAL_RECEIPTS_MAX", 1)
+    capped_count = advance(client.get(f"{URL}/{tid}", headers=headers()))
+    assert len(capped_count["historical_evidence_receipts"]) == 1
+
+    monkeypatch.setattr(owner, "_ACTION_HISTORICAL_RECEIPTS_MAX", 256)
+    monkeypatch.setattr(owner, "_ACTION_HISTORICAL_RECEIPTS_MAX_BYTES", 10)
+    capped_bytes = advance(client.get(f"{URL}/{tid}", headers=headers()))
+    assert capped_bytes["historical_evidence_receipts"] == []
+
+
+def test_multi_return_end_to_end_real_http_with_followthrough_probe(world):
+    maf = _load_maf_module()
+    client, owner = world[1:]
+    payload = assignment("e2e-multi", owner="persona-1", subject="pool:persona-1")
+    payload["meeting_action"]["source_refs"] = ["facts:pool-baseline"]
+    ticket = create(world, payload)
+    tid = ticket["ticket_id"]
+
+    n1_ref = note(world, ticket, actor="persona-pool-cycle", roles=("service",), key="e2e-v1",
+                  body="E2E-SECRET-V1 initial submission")
+    sub1 = advance(command(world, ticket, "submit", actor="persona-pool-cycle", roles=("service",),
+                           key="e2e-s1", evidence_refs=[n1_ref]))
+    ret2 = advance(command(world, sub1, "return", actor="consultation-svc", roles=("service",),
+                           key="e2e-r2", reason="Add source B", review_source="mtg-m2a"))
+    n3_ref = note(world, ret2, actor="persona-pool-cycle", roles=("service",), key="e2e-v3",
+                  body="E2E-SECRET-V3 corrected submission")
+    sub3 = advance(command(world, ret2, "submit", actor="persona-pool-cycle", roles=("service",),
+                           key="e2e-s3", evidence_refs=[n3_ref]))
+    ret4 = advance(command(world, sub3, "return", actor="consultation-svc", roles=("service",),
+                           key="e2e-r4", reason="Add risk sensitivity", review_source="mtg-m2b"))
+    n5_ref = note(world, ret4, actor="persona-pool-cycle", roles=("service",), key="e2e-v5",
+                  body="E2E-SECRET-V5 latest submission")
+    sub5 = advance(command(world, ret4, "submit", actor="persona-pool-cycle", roles=("service",),
+                           key="e2e-s5", evidence_refs=[n5_ref]))
+
+    m1 = {
+        "meeting_id": "mtg-week-47",
+        "meeting_type": "MT-1",
+        "series_subject_ref": "pool:persona-1",
+        "tenant_id": "tenant-a",
+        "status": "closed",
+        "closed_at": "2000-01-01T00:00:00Z",
+        "case_file_items": [{"item_id": "facts:pool-baseline", "excerpt": "Baseline"}],
+        "actions": [{
+            "action_id": tid, "ticket_id": tid, "source_action_id": "e2e-multi",
+            "assignee": "persona-1", "assignee_kind": "persona",
+            "deliverable": payload["meeting_action"]["deliverable"],
+            "acceptance_criterion": payload["meeting_action"]["acceptance_criterion"],
+            "source_refs": ["facts:pool-baseline"],
+        }],
+    }
+    pages_ok = {lane: {"status": "ok", "has_more": False, "next_page_token": None,
+                       "owner_query": {"meeting_type": "MT-1", "subject_ref": "pool:persona-1"}}
+                for lane in ("outstanding", "submitted", "reviewed")}
+
+    def make_m2(mid, snap_rev, refs, decision_reason):
+        return {
+            "meeting_id": mid, "meeting_type": "MT-1", "series_subject_ref": "pool:persona-1",
+            "tenant_id": "tenant-a", "status": "closed", "created_at": "2099-01-01T00:00:00Z",
+            "closed_at": "2099-01-01T01:00:00Z", "actions": [], "rounds": [],
+            "action_read": {"status": "ok", "pages": pages_ok, "scan": {"evidence_failed": False}},
+            "prior_actions": [{
+                "action_id": tid, "meeting_id": "mtg-week-47", "owner": "persona-1",
+                "state": "submitted", "revision": snap_rev,
+                "evidence_refs": refs, "evidence_available": True,
+            }],
+            "prior_action_reviews": [{"action_id": tid, "decision": "return", "reason": decision_reason}],
+        }
+
+    meetings = {
+        "mtg-week-47": m1,
+        "mtg-m2a": make_m2("mtg-m2a", 1, sub1["evidence_refs"], "Add source B"),
+        "mtg-m2b": make_m2("mtg-m2b", 3, sub3["evidence_refs"], "Add risk sensitivity"),
+    }
+
+    def op_fetch(path):
+        if path == "/bff/me":
+            return {"data": {"operator_id": "op-1", "roles": ["operator"], "tenant_id": "tenant-a"}}
+        if path.startswith("/bff/management/meetings/"):
+            mid = path.rsplit("/", 1)[-1]
+            return {"data": meetings[mid]}
+        if path.startswith("/api/v1/research/"):
+            resp = client.get(path.replace("/api/v1/research/", "/api/research/", 1), headers=headers("op-1", ("operator",)))
+            if resp.status_code != 200:
+                raise RuntimeError(f"http_{resp.status_code}")
+            return resp.json()
+        raise RuntimeError("http_404")
+
+    def viewer_fetch(path):
+        if path == "/bff/me":
+            return {"data": {"operator_id": "viewer-1", "roles": ["viewer"], "tenant_id": "tenant-a"}}
+        if path.startswith("/api/v1/research/"):
+            resp = client.get(path.replace("/api/v1/research/", "/api/research/", 1), headers=headers("viewer-1", ("viewer",)))
+            if resp.status_code != 200:
+                raise RuntimeError(f"http_{resp.status_code}")
+            return resp.json()
+        raise RuntimeError("http_404")
+
+    scope = ("tenant-a", "MT-1", "pool:persona-1")
+    for mid, expected_rev, expected_nid in (
+        ("mtg-m2a", 1, n1_ref["artifact_id"]),
+        ("mtg-m2b", 3, n3_ref["artifact_id"]),
+    ):
+        report = maf.check_chain(op_fetch, "mtg-week-47", mid, expected_scope=scope, packet_ids=[])
+        report = maf.check_viewer_negative(viewer_fetch, report, scope)
+        assert report["failed"] == [], (mid, report)
+        assert report["unavailable"] == [], (mid, report)
+        assert report["verdict"] == "pending" and not report["passed"]
+        assert report["tickets"][0]["state"] == "submitted"
+        assert report["tickets"][0]["accepted"] is False
+        assert report["tickets"][0]["revision"] == sub5["revision"]
+        assert report["next_meeting"]["reviewed_revisions"] == [{
+            "ticket_id": tid,
+            "snapshot_revision": expected_rev,
+            "submission_revision": expected_rev,
+            "scope": "historical",
+            "proof_scope": "historical_owner_receipt_without_body",
+            "verified_artifact_ids": [expected_nid],
+        }]
+        assert report["viewer_negative"]["denied_ticket_ids"] == [tid]
+        out_text = json.dumps(report)
+        assert "E2E-SECRET-V1" not in out_text
+        assert "E2E-SECRET-V3" not in out_text
+        assert "E2E-SECRET-V5" not in out_text
