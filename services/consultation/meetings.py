@@ -4853,6 +4853,15 @@ def _timely_wait_return(meeting: Mapping[str, Any], result: Mapping[str, Any]) -
         if (prior.get("action_id") == tid and type(prior.get("revision")) is int
                 and prior["revision"] > revision):
             return False
+    existing = {entry.get("item_id"): entry for entry in meeting.get("new_evidence") or []}
+    for item in result["evidence_items"]:
+        item_id = item.get("item_id")
+        if (not item_id or item_id in (meeting.get("opening_item_ids") or [])
+                or item.get("tenant_id") != meeting.get("tenant_id")
+                or item.get("ticket_id") != tid or item.get("revision") != revision):
+            return False
+        if item_id in existing and _evidence_body(existing[item_id]) != _evidence_body(item):
+            return False
     deadline = _wait_instant(wait.get("deadline_at"))
     started = _wait_instant(wait.get("started_at"))
     submitted = _wait_instant(snapshot.get("submitted_at"))
@@ -5051,6 +5060,8 @@ def execute_persona_meeting(
             from .meeting_outputs import read_same_meeting_waited_ticket
             waited_read = read_same_meeting_waited_ticket(meeting, waited_tid)
             if _timely_wait_return(meeting, waited_read):
+                if renew_lease:
+                    renew_lease()
                 waited_evidence_arrived = True
                 existing_ids = {
                     str(i.get("item_id") or i.get("id") or "")
@@ -5098,6 +5109,8 @@ def execute_persona_meeting(
             "status": "resumed" if has_new_ev else "timed_out",
             "resumed_once": True,
             "resumed_at": utc_now(),
+            "evidence_item_ids": [i["item_id"] for i in waited_read["evidence_items"]]
+            if waited_evidence_arrived else [],
         }
 
     # Step 1: Ensure every participant's consultation-only deny-all agent
@@ -5497,13 +5510,9 @@ def execute_persona_meeting(
         saved_third = next((r for r in meeting["rounds"] if r.get("round") == 3), None)
         # Single resume after explicit wait: reuse persisted Rounds 1-2 verbatim without
         # re-running paid turns or overwriting Round 2 with Round 1.
-        r1_positions = list(next(r.get("positions") or [] for r in persisted_rounds if r.get("round") == 1))
-        r2_positions = list(next(r.get("positions") or [] for r in persisted_rounds if r.get("round") == 2))
-        rounds_recorded = [
-            {"round": 1, "positions": r1_positions},
-            {"round": 2, "positions": r2_positions},
-        ]
-        calls_made = int((meeting.get("wait_state") or {}).get("calls_made") or (len(r1_positions) + len(r2_positions)))
+        rounds_recorded = persisted_rounds
+        r2_positions = rounds_recorded[1]["positions"]
+        calls_made = int(resumed.get("calls_made") or 2 * len(participants))
         meeting["round"] = 2
         meeting["rounds"] = rounds_recorded
     else:
@@ -5560,6 +5569,7 @@ def execute_persona_meeting(
         raw_new_evidence = [
             item for item in raw_new_evidence
             if resumed["status"] == "resumed" and item.get("ticket_id") == resumed["ticket_id"]
+            and item.get("item_id") in resumed.get("evidence_item_ids", [])
         ]
     raw_new_by_id: Dict[str, Dict[str, Any]] = {
         str(i.get("item_id")): dict(i)
@@ -6232,6 +6242,8 @@ def _execution_state_from_row(row: Optional[Mapping[str, Any]]) -> Optional[Dict
         "status": str(row.get("status") or ""),
         "attempt_count": int(row.get("attempt_count") or row.get("blocked_count") or 0),
         "max_attempts": _max_attempts(),
+        "blocked_count": int(row.get("blocked_count") or 0),
+        "replay_count": int(row.get("replay_count") or 0),
         "last_error": row.get("last_error"),
         "updated_at": _iso_from_epoch(row.get("updated_at")),
     }

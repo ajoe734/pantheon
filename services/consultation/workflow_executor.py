@@ -2070,8 +2070,8 @@ def _execute_meeting_claim(
         )
         if not continuing and not is_parked_chair_wait(meeting, claim.tenant_id, claim.request_id):
             raise WorkflowBlocked("parked meeting checkpoint no longer eligible")
-        _renew_cb()
         if request.get("status") == "failed":
+            _renew_cb()
             # The previous release recorded exhaustion on the request. Only the
             # current fenced redrive may clear that projection on the owner.
             _api_post(config, f"/api/consult/meetings/{claim.request_id}/sync", {
@@ -2320,7 +2320,8 @@ def recover_dead_letters(
     reason class (one persona + one registry read for auth; one adapter ensure
     call for ensure), nothing when there is no recoverable dead letter. An item
     redriven ``AUTO_REDRIVE_MAX_PER_ITEM`` times stays dead_letter with its
-    reason and is named failed on its request.
+    reason and is named failed on its request. Parked waits share that cap
+    and probe at most AUTO_REDRIVE_PER_TICK request/detail pairs per tick.
     """
     summary: dict[str, Any] = {"redriven": [], "exhausted": [], "probe_failed": [], "errors": []}
     rows = state.list_items(tenant_id=config.tenant_id, status="dead_letter")

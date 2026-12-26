@@ -1419,6 +1419,9 @@ def test_parked_failure_visibility(parked_chair):
     detail = wf._api_get(cfg, f"{base}/{mid}")
     assert detail["status"] == "waiting_for_evidence"
     assert detail["effective_status"] == "execution_failed"
+    assert detail["execution_state"]["blocked_count"] == 3
+    assert detail["execution_state"]["attempt_count"] > 3
+    assert detail["execution_state"]["replay_count"] == 0
     assert wf._api_get(cfg, base + "?status=upcoming")["summary"]["dead_letter_count"] == 1
     assert not wf._api_get(cfg, base + "?status=waiting_for_evidence")["items"]
     for query in ("status=execution_failed", "status=open&include_failed=true"):
@@ -1526,3 +1529,77 @@ def test_recovered_wait_uses_only_verified_timely_return(parked_chair, monkeypat
         assert closed["wait_state"]["status"] == "timed_out"
         assert closed["round"] == 2 and not closed["new_evidence"]
         assert len(scopes) == 1 and ":synthesis" in scopes[0]
+
+
+def test_wait_probe_never_revives_ineligible_rows_or_spends_budget_offline(parked_chair, monkeypatch):
+    stack, mid, scopes = parked_chair
+    config = stack["cfg"]
+    state = WorkflowStateStore(config.state_path)
+    key = dict(tenant_id=config.tenant_id, request_id=mid)
+    row = state.get(**key)
+    assert not recovery_exhausted(row)
+    assert recovery_exhausted({**row, "phase": "pending"})
+    assert recovery_exhausted({**row, "last_error": "validation: " + _REFUSED})
+    assert recovery_exhausted({**row, "last_error": "http_error=403 Forbidden"})
+    assert recovery_exhausted({**row, "replay_count": AUTO_REDRIVE_MAX_PER_ITEM})
+    request = wf._api_get(config, f"/api/consult/requests/{mid}")
+    meeting = wf._api_get(config, f"/api/consult/meetings/{mid}")
+
+    def recover():
+        return wf.recover_dead_letters(config=config, state=state, provider=None)
+
+    with monkeypatch.context() as patch:
+        def offline(*args):
+            raise urllib.error.URLError("offline")
+        patch.setattr(wf, "_api_get", offline)
+        assert recover()["probe_failed"]
+        for req, mtg in [
+            ({"status": "cancelled"}, {}), ({"status": "published"}, {}),
+            ({"status": "failed", "canceled_at": "2026-01-01T00:00:00Z"}, {}),
+            ({"consultation_type": "panel"}, {}), ({"request_id": "other"}, {}),
+            ({"tenant_id": "foreign"}, {}), ({}, {"tenant_id": "foreign"}),
+            ({}, {"rounds": meeting["rounds"][:1]}), ({}, {"status": "closed"}),
+            ({}, {"status": "refused"}), ({}, {"action_decision_frozen": True}),
+            ({}, {"wait_state": {**meeting["wait_state"], "resumed_once": True}}),
+            ({}, {"wait_state": {**meeting["wait_state"], "meeting_id": "other"}}),
+        ]:
+            patch.setattr(wf, "_api_get", lambda c, path: (
+                {**request, **req} if "/requests/" in path else {**meeting, **mtg}
+            ))
+            assert recover()["redriven"] == []
+    assert state.get(**key) == row and not scopes
+    assert recover()["redriven"] == [mid]
+    claim = state.claim_next(tenant_id=config.tenant_id, lease_owner="other", lease_seconds=30)
+    assert state.block(claim, reason=_REFUSED, max_blocked_attempts=1, retry_after_seconds=0) == "dead_letter"
+    assert not state.redrive_dead_letter(**key, expected_epoch=row["lease_epoch"])
+    for _ in range(AUTO_REDRIVE_MAX_PER_ITEM - 1):
+        assert recover()["redriven"] == [mid]
+        claim = state.claim_next(tenant_id=config.tenant_id, lease_owner="other", lease_seconds=30)
+        state.block(claim, reason=_REFUSED, max_blocked_attempts=1, retry_after_seconds=0)
+    assert recover()["exhausted"] == [mid]
+    assert state.get(**key)["replay_count"] == AUTO_REDRIVE_MAX_PER_ITEM
+    assert wf._api_get(config, f"/api/consult/requests/{mid}")["status"] == "failed"
+    assert not scopes and not _api_memos(stack, mid)
+
+
+def test_wait_redrive_rechecks_cancel_and_rejects_stale_sync(parked_chair):
+    stack, mid, scopes = parked_chair
+    config = stack["cfg"]
+    state = WorkflowStateStore(config.state_path)
+    key = dict(tenant_id=config.tenant_id, request_id=mid)
+    wf._EXHAUSTION_RECORDED.clear()
+    wf._record_recovery_exhausted(config, state.get(**key))
+    assert wf.recover_dead_letters(config=config, state=state, provider=None)["redriven"] == [mid]
+    sync = f"/api/consult/meetings/{mid}/sync"
+    with pytest.raises(urllib.error.HTTPError) as stale:
+        wf._api_post(config, sync, {"resume_wait": "expired"})
+    assert stale.value.code == 409
+    path = f"/api/consult/requests/{mid}"
+    assert wf._api_get(config, path)["status"] == "failed"
+    wf._api_post(config, path + "/cancel", {"actor_ref": {"actor_type": "operator", "actor_id": "ops"}})
+    assert _tick(stack)["completed"] == 0
+    with pytest.raises(urllib.error.HTTPError) as cancelled:
+        wf._api_post(config, sync, {"request_status": "published"})
+    assert cancelled.value.code == 409
+    assert wf._api_get(config, path)["status"] == "cancelled"
+    assert not scopes and not _api_memos(stack, mid)
