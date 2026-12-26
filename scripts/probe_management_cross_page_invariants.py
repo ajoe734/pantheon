@@ -20,6 +20,7 @@ from urllib.parse import urlencode
 BUDGET = 12.0
 WARN_AFTER = 5.0
 MAX_BYTES = 8 * 1024 * 1024
+MAX_PAGES = 10
 TOLERANCE = Decimal("0.05")
 OPEN = ("open", "investigating")  # incidents owner open_only used by cockpit health
 PATHS = {
@@ -30,7 +31,8 @@ PATHS = {
     "exposure": "/bff/management/portfolio-book/exposure",
     "strategies": "/bff/strategies?page_size=20",
     "personas": "/bff/personas?page_size=200",
-    "incidents": "/bff/incidents?status=" + ",".join(OPEN) + "&page_size=200",
+    # Only single-status filters reach the owner before its history limit.
+    **{f"incidents_{status}": f"/bff/incidents?status={status}&page_size=200" for status in OPEN},
     "risk": "/bff/management/risk-radar?page_size=200",
 }
 
@@ -184,33 +186,44 @@ def ranking_evidence(pages):
 
 
 def incidents(pages):
-    doc = pages["incidents"]
-    require(doc["meta"]["surfaces"]["incidents"]["status"] == "ok")
-    items = rows(doc["items"], allow_empty=True)
-    complete_page(doc, items)
-    unique_ids(items, "incident_id")
-    require(all(row["status"] in OPEN for row in items))
+    combined = []
+    for status in OPEN:
+        doc = pages[f"incidents_{status}"]
+        require(doc["meta"]["surfaces"]["incidents"]["status"] == "ok")
+        items = rows(doc["items"], allow_empty=True)
+        complete_page(doc, items)
+        require(all(row["status"] == status for row in items))
+        combined.extend(items)
+    unique_ids(combined, "incident_id")
     groups = rows(pages["cockpit"]["data"]["runtime_health"]["groups"])
     group, = [g for g in groups if g["group_id"] == "incident"]
     require(group["status"] in ("ok", "degraded"))
-    require(count(group["details"]["open_incidents"]) == len(items))
+    require(count(group["details"]["open_incidents"]) == len(combined))
+
+
+def risk_page(doc):
+    require(doc["meta"]["surfaces"]["risk_radar"]["status"] in ("ok", "degraded"))
+    items = rows(doc["data"]["items"])
+    summary = doc["data"]["summary"]
+    require(count(summary["returned_indicator_count"]) == len(items))
+    total = count(doc["page_info"]["total"])
+    require(count(summary["indicator_count"]) == total)
+    states = buckets(summary["by_risk_state"])
+    totals = (states["critical"], states["watch"] + states["elevated"], states["unknown"],
+              states["ok"] + states["normal"])
+    require(sum(totals) == total)
+    for key, expected in zip(("critical", "watch", "unknown", "ok"), totals):
+        require(count(summary[key + "_count"]) == expected)
+    return states
 
 
 def risk(pages):
-    # Radar counts indicators, not incidents. Check its own population separately.
     doc = pages["risk"]
-    require(doc["meta"]["surfaces"]["risk_radar"]["status"] in ("ok", "degraded"))
-    items = rows(doc["data"]["items"])
+    states = risk_page(doc)
+    items = doc["data"]["items"]
     complete_page(doc, items)
-    summary = doc["data"]["summary"]
-    require(count(summary["indicator_count"]) == count(summary["returned_indicator_count"]) == len(items))
-    states = buckets(summary["by_risk_state"])
+    unique_ids(items, "id")
     require(states == Counter(label(row["risk_state"]) for row in items))
-    totals = (states["critical"], states["watch"] + states["elevated"], states["unknown"],
-              states["ok"] + states["normal"])
-    require(sum(totals) == len(items))
-    for key, total in zip(("critical", "watch", "unknown", "ok"), totals):
-        require(count(summary[key + "_count"]) == total)
 
 
 CHECKS = (roster, pnl_currency, pnl, strategy_buckets, persona_buckets, ranking_evidence, incidents, risk)
@@ -248,19 +261,23 @@ def read_page(url, token, deadline):
 def fetch(name, base, token, deadline):
     url = base + PATHS[name]
     doc = read_page(url, token, deadline)
-    # The full directory can exceed 200 rows. Never reconcile a partial page.
-    if name == "personas":
-        seen = set()
-        for _ in range(9):
-            cursor = doc["page_info"]["next_page_token"]
-            if not cursor:
-                break
-            require(label(cursor) not in seen)
-            seen.add(cursor)
-            more = read_page(url + "&" + urlencode({"page_token": cursor}), token, deadline)
-            require(count(more["page_info"]["total"]) == doc["page_info"]["total"])
+    if name not in ("personas", "risk"):
+        return doc
+    seen = set()
+    states = risk_page(doc) if name == "risk" else None
+    while (cursor := doc["page_info"]["next_page_token"]) is not None:
+        require(len(seen) < MAX_PAGES - 1 and label(cursor) not in seen)
+        seen.add(cursor)
+        more = read_page(url + "&" + urlencode({"page_token": cursor}), token, deadline)
+        require(count(more["page_info"]["total"]) == doc["page_info"]["total"])
+        if name == "risk":
+            # Only returned_indicator_count is page-local. Validate it before merging.
+            require(risk_page(more) == states)
+            doc["data"]["items"].extend(more["data"]["items"])
+            doc["data"]["summary"]["returned_indicator_count"] += more["data"]["summary"]["returned_indicator_count"]
+        else:
             doc["items"].extend(rows(more["items"]))
-            doc["page_info"]["next_page_token"] = more["page_info"]["next_page_token"]
+        doc["page_info"]["next_page_token"] = more["page_info"]["next_page_token"]
     return doc
 
 
@@ -278,6 +295,8 @@ def start_read(fn, *args):
         except urllib.error.HTTPError as exc:
             exc.close()
             result, reason = None, "http_error"
+        except urllib.error.URLError as exc:
+            result, reason = None, "timeout" if isinstance(exc.reason, TimeoutError) else "read_failed"
         except Exception:
             result, reason = None, "read_failed"
         future.set_result((result, reason, time.monotonic() - started))

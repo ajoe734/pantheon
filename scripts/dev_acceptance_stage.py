@@ -956,14 +956,19 @@ def mint_viewer_token(bff_url: str, client_id: str, client_secret: str, *, timeo
                                      headers={"Content-Type": "application/json"})
     try:
         with urllib.request.urlopen(request, timeout=timeout) as response:  # noqa: S310 - pinned dev BFF URL
-            token = json.loads(response.read(65537).decode("utf-8"))["access_token"].strip()
+            token = json.loads(response.read(65537).decode("utf-8")).get("access_token")
     except urllib.error.HTTPError as exc:
+        exc.close()
         raise RuntimeError(f"http_{exc.code}") from None
     except Exception as exc:  # never echo the body or the secret
+        if isinstance(exc, TimeoutError) or (
+            isinstance(exc, urllib.error.URLError) and isinstance(exc.reason, TimeoutError)
+        ):
+            raise TimeoutError("viewer_timeout") from None
         raise RuntimeError(f"request_failed:{type(exc).__name__}") from None
-    if token.count(".") != 2:
+    if not isinstance(token, str) or token.count(".") != 2:
         raise RuntimeError("no_access_token")
-    return token
+    return token.strip()
 
 
 def run_crawl_process(argv: list[str], *, env: dict, cwd: Path, deadline: int) -> tuple[int | None, str]:
@@ -1631,7 +1636,7 @@ def _cross_page_check(identity, results, minter):
         report = run_probe(identity["bff_url"], os.environ, minter)
         detail = ", ".join(report["failures"])
         if report["warnings"]:
-            detail += " >5s warning: " + ", ".join(report["warnings"])
+            detail = (detail + " >5s warning: " + ", ".join(report["warnings"])).lstrip()
         result = _result(item, report["status"], detail=detail, seconds=time.monotonic() - started)
         result.update(required=True, endpointSeconds=report["seconds"], warnings=report["warnings"])
         return result
