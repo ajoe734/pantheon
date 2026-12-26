@@ -17,7 +17,13 @@ import urllib.error
 import urllib.request
 
 from services.control_plane.bff.command_adapters.base import ActionUnavailableError
-from services.control_plane.bff.core.owner_reads import cached_owner_call, request_read_cache, selected_tenant, shared_persona_directory_list
+from services.control_plane.bff.core.owner_reads import (
+    authorization,
+    cached_owner_call,
+    request_read_cache,
+    selected_tenant,
+    shared_persona_directory_list,
+)
 from services.control_plane.bff.ports.operations_consultation import (
     CompositeOperationsConsultationPort,
     DomainConsultationPort,
@@ -80,6 +86,8 @@ from services.control_plane.bff.ports.persona_capital_runtime import (
     RuntimePort,
     create_in_memory_persona_capital_runtime_port,
     create_persona_capital_runtime_port,
+    runtime_binding_matches_tenant,
+    runtime_binding_tenant_id,
     select_current_runtime_binding,
 )
 from services.control_plane.bff.ports.ooda_management import (
@@ -1567,6 +1575,61 @@ class ReadSurfacePorts:
                 return session
         return None
 
+    def _lookup_runtime_binding_for_drift(
+        self,
+        binding_id: str,
+        runtime_id: str,
+    ) -> Tuple[str, Optional[Dict[str, Any]]]:
+        if "get_runtime_binding_by_runtime_id" in self.__dict__ and "list_runtime_bindings" not in self.__dict__:
+            try:
+                record = self.get_runtime_binding_by_runtime_id(runtime_id)
+            except Exception:
+                return "unavailable", None
+            if isinstance(record, Mapping):
+                candidate_ids = {
+                    str(record.get("binding_id") or "").strip(),
+                    str(record.get("runtime_binding_id") or "").strip(),
+                    str(record.get("id") or "").strip(),
+                }
+                if binding_id in candidate_ids:
+                    return "override", dict(record)
+            return "override", None
+        get_overridden = (
+            (type(self) is not ReadSurfacePorts and type(self).get_runtime_binding is not ReadSurfacePorts.get_runtime_binding)
+            or "get_runtime_binding" in self.__dict__
+        )
+        list_overridden = (
+            (type(self) is not ReadSurfacePorts and type(self).list_runtime_bindings is not ReadSurfacePorts.list_runtime_bindings)
+            or "list_runtime_bindings" in self.__dict__
+        )
+        try:
+            src = str(self.dataset_source("runtime_bindings") or "missing")
+        except Exception:
+            return "unavailable", None
+        if src in ("missing", "unavailable"):
+            return "unavailable", None
+        if list_overridden and not get_overridden:
+            try:
+                records = self.list_runtime_bindings()
+            except Exception:
+                return "unavailable", None
+            for record in records or []:
+                if not isinstance(record, Mapping):
+                    continue
+                candidate_ids = {
+                    str(record.get("binding_id") or "").strip(),
+                    str(record.get("runtime_binding_id") or "").strip(),
+                    str(record.get("id") or "").strip(),
+                }
+                if binding_id in candidate_ids:
+                    return src, dict(record)
+            return src, None
+        try:
+            record = self.get_runtime_binding(binding_id)
+        except Exception:
+            return "unavailable", None
+        return src, dict(record) if isinstance(record, Mapping) else None
+
     def get_paper_live_drift_report(
         self,
         runtime_id: Optional[str],
@@ -1580,8 +1643,41 @@ class ReadSurfacePorts:
             return None
         rid_str = str(runtime_id).strip()
         if self.reconciliation_drift_reads is not None:
+            clean_tenant = str(tenant_id or "").strip() or None
+            ctx_tenant = str(selected_tenant.get() or "").strip() or None
+            effective_tenant = clean_tenant or (None if allowed_tenants is not None else ctx_tenant)
+            scope_active = bool(effective_tenant) or (allowed_tenants is not None)
+
+            if allowed_tenants is not None:
+                normalized_allowed = [str(t).strip() for t in allowed_tenants if str(t).strip()]
+                if not normalized_allowed:
+                    return None
+                if effective_tenant:
+                    if effective_tenant == "*":
+                        return None
+                    if "*" not in normalized_allowed and effective_tenant not in normalized_allowed:
+                        return None
+            elif effective_tenant == "*":
+                return None
+
             resolved_binding_id = str(binding_id or "").strip() or None
-            if resolved_binding_id is None and resolve_binding:
+            binding_verified_in_scope = False
+            if resolved_binding_id is not None:
+                if scope_active:
+                    src, explicit_binding = self._lookup_runtime_binding_for_drift(resolved_binding_id, rid_str)
+                    if src == "unavailable" or explicit_binding is None:
+                        return None
+                    rec_rid = str(explicit_binding.get("runtime_id") or explicit_binding.get("runtimeId") or "").strip()
+                    if rec_rid and rec_rid != rid_str:
+                        return None
+                    if not runtime_binding_matches_tenant(
+                        explicit_binding,
+                        tenant_id=effective_tenant,
+                        allowed_tenants=allowed_tenants,
+                    ):
+                        return None
+                    binding_verified_in_scope = True
+            elif resolve_binding:
                 try:
                     resolution = self.resolve_current_runtime_binding(
                         rid_str,
@@ -1602,24 +1698,61 @@ class ReadSurfacePorts:
                         ).strip()
                         or None
                     )
-                elif resolution.status == "not_found" and (
-                    str(tenant_id or "").strip()
-                    or allowed_tenants is not None
-                    or str(selected_tenant.get() or "").strip()
+                    binding_verified_in_scope = scope_active
+                elif resolution.status == "not_found" and scope_active:
+                    return None
+
+            if (
+                scope_active
+                and not authorization.get()
+                and not selected_tenant.get()
+                and hasattr(self.reconciliation_drift_reads, "_default_tenant_id")
+            ):
+                effective_default = str(
+                    getattr(self.reconciliation_drift_reads, "_default_tenant_id", None) or "default"
+                ).strip()
+                if not runtime_binding_matches_tenant(
+                    {"tenant_id": effective_default},
+                    tenant_id=effective_tenant,
+                    allowed_tenants=allowed_tenants,
                 ):
                     return None
-            report = self.reconciliation_drift_reads.get_paper_live_drift_report(
-                binding_id=resolved_binding_id,
-                runtime_id=rid_str,
-            )
-            if resolved_binding_id and isinstance(report, Mapping):
-                report_bid = str(
-                    report.get("binding_id")
-                    or report.get("runtime_binding_id")
-                    or ""
-                ).strip()
-                if report_bid and report_bid != resolved_binding_id:
+
+            tenant_token = None
+            if authorization.get() and effective_tenant and selected_tenant.get() != effective_tenant:
+                tenant_token = selected_tenant.set(effective_tenant)
+            try:
+                report = self.reconciliation_drift_reads.get_paper_live_drift_report(
+                    binding_id=resolved_binding_id,
+                    runtime_id=rid_str,
+                )
+            finally:
+                if tenant_token is not None:
+                    selected_tenant.reset(tenant_token)
+
+            if isinstance(report, Mapping):
+                if resolved_binding_id:
+                    report_bid = str(
+                        report.get("binding_id")
+                        or report.get("runtime_binding_id")
+                        or ""
+                    ).strip()
+                    if report_bid and report_bid != resolved_binding_id:
+                        return None
+                report_rid = str(report.get("runtime_id") or "").strip()
+                if report_rid and report_rid != rid_str:
                     return None
+                if scope_active:
+                    report_tenant = runtime_binding_tenant_id(report)
+                    if report_tenant:
+                        if not runtime_binding_matches_tenant(
+                            report,
+                            tenant_id=effective_tenant,
+                            allowed_tenants=allowed_tenants,
+                        ):
+                            return None
+                    elif not binding_verified_in_scope:
+                        return None
             return report
         return None
 

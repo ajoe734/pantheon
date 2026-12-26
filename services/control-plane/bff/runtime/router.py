@@ -5,9 +5,11 @@ existing RuntimeBinding, deployment, and SSE behavior without importing it.
 """
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import inspect
 import json
+import os
 import uuid
 from typing import Any, Callable, Dict, List, Literal, Mapping, Optional
 
@@ -29,15 +31,19 @@ from ..tools_integrations.capability_catalog import persona_directory
 try:
     from ..auth.policy import (
         TENANT_ALLOWED_CLAIM_PATHS,
+        TENANT_PRIMARY_CLAIM_PATHS,
         bff_auth_mode,
         bff_me_tenant_payload,
+        first_nonblank,
         identity_claim_strings,
     )
 except (ImportError, ValueError):
     from services.control_plane.bff.auth.policy import (
         TENANT_ALLOWED_CLAIM_PATHS,
+        TENANT_PRIMARY_CLAIM_PATHS,
         bff_auth_mode,
         bff_me_tenant_payload,
+        first_nonblank,
         identity_claim_strings,
     )
 
@@ -285,12 +291,33 @@ def create_runtime_router(
             )()
         return identity
 
+    @contextlib.contextmanager
+    def _scoped_owner_read_tenant(effective_tenant: Optional[str]):
+        if not effective_tenant:
+            yield
+            return
+        token = selected_tenant.set(effective_tenant)
+        try:
+            yield
+        finally:
+            selected_tenant.reset(token)
+
     def _resolve_read_tenant_scope(
         identity: Any,
         x_tenant_id: Optional[str] = None,
     ) -> tuple[Optional[str], Optional[tuple[str, ...]]]:
         policy_ident = _policy_identity(identity)
         requested = str(x_tenant_id or "").strip() or str(selected_tenant.get() or "").strip() or None
+        if requested == "*":
+            raise _bff_error(
+                403,
+                ErrorCode.FORBIDDEN,
+                "Tenant access denied",
+                "Literal wildcard '*' is not a concrete tenant",
+                precondition_failed="tenant_scope",
+                suggestion="Provide a concrete tenant id in X-Tenant-Id",
+                details_extra={"tenantId": "*"},
+            )
         is_strict = (
             getattr(policy_ident, "token_kind", "") in ("jwt", "structured", "cookie")
             or bff_auth_mode() == "strict"
@@ -301,8 +328,6 @@ def create_runtime_router(
         if not is_strict and not claim_allowed:
             if not requested:
                 return None, None
-            if requested == "*":
-                return None, ("*",)
             return requested, None
 
         payload = _me_tenant_payload(policy_ident, requested_tenant=requested)
@@ -322,16 +347,32 @@ def create_runtime_router(
                 details_extra={"allowedTenantIds": []},
             )
 
-        if effective == "*":
-            return None, ("*",)
+        env_default = first_nonblank(
+            os.getenv("PANTHEON_BFF_TENANT_ID"),
+            os.getenv("PANTHEON_BFF_DEFAULT_TENANT_ID"),
+            os.getenv("PANTHEON_TENANT_ID"),
+        )
+        claim_primary = first_nonblank(*identity_claim_strings(policy_ident, TENANT_PRIMARY_CLAIM_PATHS))
+        if effective and effective != "*":
+            if effective in concrete:
+                return effective, None
+            if has_wildcard and (
+                is_strict
+                or requested == effective
+                or env_default == effective
+                or (claim_primary == effective and claim_primary != "*")
+            ):
+                return effective, None
 
-        if effective and (effective in allowed_ids or (has_wildcard and (requested or is_strict))):
-            return effective, None
-
-        if has_wildcard:
-            return None, ("*",)
-
-        return None, concrete
+        raise _bff_error(
+            403,
+            ErrorCode.FORBIDDEN,
+            "Concrete tenant selection required",
+            "Ambiguous or missing concrete tenant in caller scope",
+            precondition_failed="tenant_scope",
+            suggestion="Provide a concrete tenant id in X-Tenant-Id",
+            details_extra={"allowedTenantIds": allowed_ids},
+        )
 
     def _raise_runtime_read_surface_unavailable(
         surface: Dict[str, Any],
@@ -859,27 +900,27 @@ def create_runtime_router(
         identity = _extract_identity(authorization)
         _require_read_role(identity)
         tenant_id, allowed_tenants = _resolve_read_tenant_scope(identity, x_tenant_id)
-
-        bindings = read_store.list_runtime_bindings(
-            deployment_mode=deployment_mode,
-            version=version,
-        )
-        if tenant_id or allowed_tenants is not None:
-            bindings = [
-                b for b in bindings
-                if isinstance(b, Mapping)
-                and runtime_binding_matches_tenant(b, tenant_id=tenant_id, allowed_tenants=allowed_tenants)
-            ]
-        snapshot_at = utc_now()
-        return {
-            "data": bindings,
-            "meta": _read_surface_meta(
-                "runtime_bindings",
-                "runtime_binding_list",
-                snapshot_at=snapshot_at,
-                total=len(bindings),
-            ),
-        }
+        with _scoped_owner_read_tenant(tenant_id):
+            bindings = read_store.list_runtime_bindings(
+                deployment_mode=deployment_mode,
+                version=version,
+            )
+            if tenant_id or allowed_tenants is not None:
+                bindings = [
+                    b for b in bindings
+                    if isinstance(b, Mapping)
+                    and runtime_binding_matches_tenant(b, tenant_id=tenant_id, allowed_tenants=allowed_tenants)
+                ]
+            snapshot_at = utc_now()
+            return {
+                "data": bindings,
+                "meta": _read_surface_meta(
+                    "runtime_bindings",
+                    "runtime_binding_list",
+                    snapshot_at=snapshot_at,
+                    total=len(bindings),
+                ),
+            }
 
     @router.get("/api/v1/runtimes/{runtime_id}/status")
     def get_runtime_status(
@@ -891,46 +932,46 @@ def create_runtime_router(
         identity = _extract_identity(authorization)
         _require_read_role(identity)
         tenant_id, allowed_tenants = _resolve_read_tenant_scope(identity, x_tenant_id)
-
-        snapshot_at = utc_now()
-        runtime_surface = _dataset_surface_status("runtime_bindings", snapshot_at=snapshot_at)
-        clean_id = runtime_id.strip()
-        resolution = _resolve_current_runtime_binding_for_request(
-            clean_id,
-            surface=runtime_surface,
-            tenant_id=tenant_id,
-            allowed_tenants=allowed_tenants,
-        )
-        if resolution.status == "conflict":
-            _raise_runtime_current_binding_conflict(clean_id, resolution.current_binding_ids)
-        if resolution.status == "unavailable":
-            _raise_runtime_read_surface_unavailable(runtime_surface, resolution.error, label="Runtime")
-        if resolution.status == "no_current_binding":
-            raise _bff_error(
-                404,
-                ErrorCode.RESOURCE_NOT_FOUND,
-                "Runtime has no current binding",
-                f"Runtime {runtime_id} has only historical/terminal bindings",
-                precondition_failed="no_current_runtime_binding",
-            )
-        if resolution.status != "found" or not resolution.binding:
-            _raise_if_read_surface_unavailable(runtime_surface, label="Runtime")
-            raise _bff_error(
-                404,
-                ErrorCode.RESOURCE_NOT_FOUND,
-                "Runtime not found",
-                f"Runtime {runtime_id} does not exist",
-            )
-
-        return {
-            "data": resolution.binding,
-            "meta": _read_surface_meta(
-                "runtime_bindings",
-                "runtime_status",
-                snapshot_at=snapshot_at,
+        with _scoped_owner_read_tenant(tenant_id):
+            snapshot_at = utc_now()
+            runtime_surface = _dataset_surface_status("runtime_bindings", snapshot_at=snapshot_at)
+            clean_id = runtime_id.strip()
+            resolution = _resolve_current_runtime_binding_for_request(
+                clean_id,
                 surface=runtime_surface,
-            ),
-        }
+                tenant_id=tenant_id,
+                allowed_tenants=allowed_tenants,
+            )
+            if resolution.status == "conflict":
+                _raise_runtime_current_binding_conflict(clean_id, resolution.current_binding_ids)
+            if resolution.status == "unavailable":
+                _raise_runtime_read_surface_unavailable(runtime_surface, resolution.error, label="Runtime")
+            if resolution.status == "no_current_binding":
+                raise _bff_error(
+                    404,
+                    ErrorCode.RESOURCE_NOT_FOUND,
+                    "Runtime has no current binding",
+                    f"Runtime {runtime_id} has only historical/terminal bindings",
+                    precondition_failed="no_current_runtime_binding",
+                )
+            if resolution.status != "found" or not resolution.binding:
+                _raise_if_read_surface_unavailable(runtime_surface, label="Runtime")
+                raise _bff_error(
+                    404,
+                    ErrorCode.RESOURCE_NOT_FOUND,
+                    "Runtime not found",
+                    f"Runtime {runtime_id} does not exist",
+                )
+
+            return {
+                "data": resolution.binding,
+                "meta": _read_surface_meta(
+                    "runtime_bindings",
+                    "runtime_status",
+                    snapshot_at=snapshot_at,
+                    surface=runtime_surface,
+                ),
+            }
 
     @router.get("/api/v1/bindings/{binding_id}")
     def get_binding(binding_id: str, authorization: Optional[str] = Header(default=None)):
@@ -973,44 +1014,44 @@ def create_runtime_router(
         identity = _extract_identity(authorization)
         _require_read_role(identity)
         tenant_id, allowed_tenants = _resolve_read_tenant_scope(identity, x_tenant_id)
-
-        snapshot_at = utc_now()
-        runtime_binding_surface = _dataset_surface_status("runtime_bindings", snapshot_at=snapshot_at)
-        try:
-            runtime_binding = read_store.get_runtime_binding(binding_id)
-        except Exception as exc:
-            _raise_runtime_read_surface_unavailable(runtime_binding_surface, str(exc), label="Runtime binding")
-            runtime_binding = None
-        if runtime_binding and (tenant_id or allowed_tenants is not None):
-            if not runtime_binding_matches_tenant(
-                runtime_binding,
-                tenant_id=tenant_id,
-                allowed_tenants=allowed_tenants,
-            ):
+        with _scoped_owner_read_tenant(tenant_id):
+            snapshot_at = utc_now()
+            runtime_binding_surface = _dataset_surface_status("runtime_bindings", snapshot_at=snapshot_at)
+            try:
+                runtime_binding = read_store.get_runtime_binding(binding_id)
+            except Exception as exc:
+                _raise_runtime_read_surface_unavailable(runtime_binding_surface, str(exc), label="Runtime binding")
                 runtime_binding = None
-        if not runtime_binding:
-            _raise_if_read_surface_unavailable(runtime_binding_surface, label="Runtime binding")
-            raise _bff_error(
-                404,
-                ErrorCode.RESOURCE_NOT_FOUND,
-                "Runtime binding not found",
-                f"Runtime binding {binding_id} does not exist",
-            )
+            if runtime_binding and (tenant_id or allowed_tenants is not None):
+                if not runtime_binding_matches_tenant(
+                    runtime_binding,
+                    tenant_id=tenant_id,
+                    allowed_tenants=allowed_tenants,
+                ):
+                    runtime_binding = None
+            if not runtime_binding:
+                _raise_if_read_surface_unavailable(runtime_binding_surface, label="Runtime binding")
+                raise _bff_error(
+                    404,
+                    ErrorCode.RESOURCE_NOT_FOUND,
+                    "Runtime binding not found",
+                    f"Runtime binding {binding_id} does not exist",
+                )
 
-        plan = read_store.get_deployment_plan(runtime_binding.get("plan_id", ""))
-        payload = dict(runtime_binding)
-        if plan:
-            payload["deployment_plan"] = plan
+            plan = read_store.get_deployment_plan(runtime_binding.get("plan_id", ""))
+            payload = dict(runtime_binding)
+            if plan:
+                payload["deployment_plan"] = plan
 
-        return {
-            "data": payload,
-            "meta": _read_surface_meta(
-                "runtime_bindings",
-                "runtime_binding_detail",
-                snapshot_at=snapshot_at,
-                surface=runtime_binding_surface,
-            ),
-        }
+            return {
+                "data": payload,
+                "meta": _read_surface_meta(
+                    "runtime_bindings",
+                    "runtime_binding_detail",
+                    snapshot_at=snapshot_at,
+                    surface=runtime_binding_surface,
+                ),
+            }
 
     @router.get("/api/v1/runtimes/{runtime_id}/rollbacks")
     def get_runtime_rollbacks(runtime_id: str, authorization: Optional[str] = Header(default=None)):
@@ -1215,62 +1256,62 @@ def create_runtime_router(
         identity = _extract_identity(authorization)
         _require_read_role(identity)
         tenant_id, allowed_tenants = _resolve_read_tenant_scope(identity, x_tenant_id)
-
-        snapshot_at = utc_now()
-        runtime_surface = _dataset_surface_status("runtime_bindings", snapshot_at=snapshot_at)
-        clean_id = runtime_id.strip()
-        resolution = _resolve_current_runtime_binding_for_request(
-            clean_id,
-            surface=runtime_surface,
-            tenant_id=tenant_id,
-            allowed_tenants=allowed_tenants,
-        )
-        if resolution.status == "conflict":
-            _raise_runtime_current_binding_conflict(clean_id, resolution.current_binding_ids)
-        if resolution.status == "no_current_binding":
-            raise _bff_error(
-                404,
-                ErrorCode.RESOURCE_NOT_FOUND,
-                "Runtime has no current binding",
-                f"Runtime {runtime_id} has only historical/terminal bindings",
-                precondition_failed="no_current_runtime_binding",
-            )
-        runtime_binding = resolution.binding if resolution.status == "found" else None
-        if runtime_binding is not None:
-            report = _read_paper_live_drift_report(
-                runtime_id,
-                binding_id=_binding_identity_for_drift(runtime_binding),
-                resolve_binding=False,
+        with _scoped_owner_read_tenant(tenant_id):
+            snapshot_at = utc_now()
+            runtime_surface = _dataset_surface_status("runtime_bindings", snapshot_at=snapshot_at)
+            clean_id = runtime_id.strip()
+            resolution = _resolve_current_runtime_binding_for_request(
+                clean_id,
+                surface=runtime_surface,
                 tenant_id=tenant_id,
                 allowed_tenants=allowed_tenants,
             )
-        elif not (tenant_id or allowed_tenants is not None) and resolution.status != "unavailable":
-            report = _read_paper_live_drift_report(
-                runtime_id,
-                binding_id=None,
-                resolve_binding=False,
-            )
-        else:
-            report = None
-        if runtime_binding is None and report is None:
-            if resolution.status == "unavailable":
-                _raise_runtime_read_surface_unavailable(runtime_surface, resolution.error, label="Runtime")
-            _raise_if_read_surface_unavailable(runtime_surface, label="Runtime")
-            raise _bff_error(
-                404,
-                ErrorCode.RESOURCE_NOT_FOUND,
-                "Runtime drift view not found",
-                f"Runtime {runtime_id} does not exist",
-            )
+            if resolution.status == "conflict":
+                _raise_runtime_current_binding_conflict(clean_id, resolution.current_binding_ids)
+            if resolution.status == "no_current_binding":
+                raise _bff_error(
+                    404,
+                    ErrorCode.RESOURCE_NOT_FOUND,
+                    "Runtime has no current binding",
+                    f"Runtime {runtime_id} has only historical/terminal bindings",
+                    precondition_failed="no_current_runtime_binding",
+                )
+            runtime_binding = resolution.binding if resolution.status == "found" else None
+            if runtime_binding is not None:
+                report = _read_paper_live_drift_report(
+                    runtime_id,
+                    binding_id=_binding_identity_for_drift(runtime_binding),
+                    resolve_binding=False,
+                    tenant_id=tenant_id,
+                    allowed_tenants=allowed_tenants,
+                )
+            elif not (tenant_id or allowed_tenants is not None) and resolution.status != "unavailable":
+                report = _read_paper_live_drift_report(
+                    runtime_id,
+                    binding_id=None,
+                    resolve_binding=False,
+                )
+            else:
+                report = None
+            if runtime_binding is None and report is None:
+                if resolution.status == "unavailable":
+                    _raise_runtime_read_surface_unavailable(runtime_surface, resolution.error, label="Runtime")
+                _raise_if_read_surface_unavailable(runtime_surface, label="Runtime")
+                raise _bff_error(
+                    404,
+                    ErrorCode.RESOURCE_NOT_FOUND,
+                    "Runtime drift view not found",
+                    f"Runtime {runtime_id} does not exist",
+                )
 
-        return _build_operator_paper_live_drift_payload(
-            runtime_id,
-            snapshot_at,
-            runtime_binding=runtime_binding,
-            report=report,
-            tenant_id=tenant_id,
-            allowed_tenants=allowed_tenants,
-        )
+            return _build_operator_paper_live_drift_payload(
+                runtime_id,
+                snapshot_at,
+                runtime_binding=runtime_binding,
+                report=report,
+                tenant_id=tenant_id,
+                allowed_tenants=allowed_tenants,
+            )
 
     @router.get("/bff/runtimes/{runtime_id}/ooda")
     def bff_list_runtime_ooda_packets(
@@ -1490,71 +1531,71 @@ def create_runtime_router(
         identity = _extract_identity(authorization)
         _require_read_role(identity)
         tenant_id, allowed_tenants = _resolve_read_tenant_scope(identity, x_tenant_id)
-
-        snapshot_at = utc_now()
-        bindings = read_store.list_runtime_bindings()
-        if tenant_id or allowed_tenants is not None:
+        with _scoped_owner_read_tenant(tenant_id):
+            snapshot_at = utc_now()
+            bindings = read_store.list_runtime_bindings()
+            if tenant_id or allowed_tenants is not None:
+                bindings = [
+                    b for b in bindings
+                    if isinstance(b, Mapping)
+                    and runtime_binding_matches_tenant(b, tenant_id=tenant_id, allowed_tenants=allowed_tenants)
+                ]
+            personas, directory_ok = persona_directory(read_store)
+            personas_by_id = {str(p.get("persona_id") or p.get("id") or ""): p for p in personas}
             bindings = [
-                b for b in bindings
-                if isinstance(b, Mapping)
-                and runtime_binding_matches_tenant(b, tenant_id=tenant_id, allowed_tenants=allowed_tenants)
+                dict(b, list_scope=classify_runtime_list_scope(
+                    b, persona_directory_ok=directory_ok, personas_by_id=personas_by_id,
+                ))
+                for b in bindings
             ]
-        personas, directory_ok = persona_directory(read_store)
-        personas_by_id = {str(p.get("persona_id") or p.get("id") or ""): p for p in personas}
-        bindings = [
-            dict(b, list_scope=classify_runtime_list_scope(
-                b, persona_directory_ok=directory_ok, personas_by_id=personas_by_id,
-            ))
-            for b in bindings
-        ]
-        if list_scope != "all":
-            bindings = [b for b in bindings if b["list_scope"] == list_scope]
-        if status:
-            requested_statuses = {v.strip().lower() for v in status.split(",") if v.strip()}
-            bindings = [b for b in bindings if str(b.get("status") or "").lower() in requested_statuses]
-        if deployment_stage:
-            requested_stages = {v.strip().lower() for v in deployment_stage.split(",") if v.strip()}
-            bindings = [
-                b for b in bindings
-                if str(b.get("deployment_stage") or b.get("deployment_mode") or "").lower() in requested_stages
-            ]
+            if list_scope != "all":
+                bindings = [b for b in bindings if b["list_scope"] == list_scope]
+            if status:
+                requested_statuses = {v.strip().lower() for v in status.split(",") if v.strip()}
+                bindings = [b for b in bindings if str(b.get("status") or "").lower() in requested_statuses]
+            if deployment_stage:
+                requested_stages = {v.strip().lower() for v in deployment_stage.split(",") if v.strip()}
+                bindings = [
+                    b for b in bindings
+                    if str(b.get("deployment_stage") or b.get("deployment_mode") or "").lower() in requested_stages
+                ]
 
-        surface = _dataset_surface_status("runtime_bindings", snapshot_at=snapshot_at)
-        if surface.get("status") == "unavailable":
-            bindings = []
-            next_page_token = None
-        else:
-            total = len(bindings)
-            bindings, next_page_token = _page_slice(bindings, page_token, page_size)
-            _names = current_resolver(read_store)
-            bindings = [_names.annotate(dict(b)) for b in bindings]
-            if view == "summary":
-                summary = []
-                for binding in bindings:
-                    row = dict(binding)
-                    metadata = row.pop("metadata", None)
-                    admission = metadata.get("session_admission") if isinstance(metadata, dict) else None
-                    admission = admission if isinstance(admission, dict) and str(row.get("status") or "").lower() == "paused" else {}
-                    row.update(
-                        pause_reason_code=admission.get("reason_code"),
-                        paused_at=admission.get("observed_at"),
-                        market_input_as_of=admission.get("source_event_time"),
-                    )
-                    summary.append(row)
-                bindings = summary
+            surface = _dataset_surface_status("runtime_bindings", snapshot_at=snapshot_at)
+            if surface.get("status") == "unavailable":
+                bindings = []
+                next_page_token = None
+            else:
+                total = len(bindings)
+                bindings, next_page_token = _page_slice(bindings, page_token, page_size)
+                _names = current_resolver(read_store)
+                bindings = [_names.annotate(dict(b)) for b in bindings]
+                if view == "summary":
+                    summary = []
+                    for binding in bindings:
+                        row = dict(binding)
+                        metadata = row.pop("metadata", None)
+                        admission = metadata.get("session_admission") if isinstance(metadata, dict) else None
+                        admission = admission if isinstance(admission, dict) and str(row.get("status") or "").lower() == "paused" else {}
+                        row.update(
+                            pause_reason_code=admission.get("reason_code"),
+                            paused_at=admission.get("observed_at"),
+                            market_input_as_of=admission.get("source_event_time"),
+                        )
+                        summary.append(row)
+                    bindings = summary
 
-        meta = _snapshot_meta(snapshot_at)
-        meta["total"] = 0 if surface.get("status") == "unavailable" else total
-        meta["surfaces"] = {"runtimes": surface}
-        staleness = _meta_staleness()
-        if staleness is not None:
-            meta["staleness"] = staleness
+            meta = _snapshot_meta(snapshot_at)
+            meta["total"] = 0 if surface.get("status") == "unavailable" else total
+            meta["surfaces"] = {"runtimes": surface}
+            staleness = _meta_staleness()
+            if staleness is not None:
+                meta["staleness"] = staleness
 
-        return {
-            "items": bindings,
-            "page_info": {"next_page_token": next_page_token},
-            "meta": meta,
-        }
+            return {
+                "items": bindings,
+                "page_info": {"next_page_token": next_page_token},
+                "meta": meta,
+            }
 
     @router.get("/bff/runtimes/{runtime_id}")
     def bff_get_runtime(
@@ -1566,60 +1607,60 @@ def create_runtime_router(
         identity = _extract_identity(authorization)
         _require_read_role(identity)
         tenant_id, allowed_tenants = _resolve_read_tenant_scope(identity, x_tenant_id)
-
-        snapshot_at = utc_now()
-        surface = _dataset_surface_status("runtime_bindings", snapshot_at=snapshot_at)
-        clean_id = runtime_id.strip()
-        resolution = _resolve_current_runtime_binding_for_request(
-            clean_id,
-            surface=surface,
-            tenant_id=tenant_id,
-            allowed_tenants=allowed_tenants,
-        )
-        if resolution.status == "conflict":
-            _raise_runtime_current_binding_conflict(clean_id, resolution.current_binding_ids)
-        if resolution.status == "unavailable":
-            _raise_runtime_read_surface_unavailable(surface, resolution.error, label="Runtime")
-        if resolution.status == "no_current_binding":
-            raise _bff_error(
-                404,
-                ErrorCode.RESOURCE_NOT_FOUND,
-                "Runtime has no current binding",
-                f"Runtime {runtime_id} has only historical/terminal bindings",
-                precondition_failed="no_current_runtime_binding",
+        with _scoped_owner_read_tenant(tenant_id):
+            snapshot_at = utc_now()
+            surface = _dataset_surface_status("runtime_bindings", snapshot_at=snapshot_at)
+            clean_id = runtime_id.strip()
+            resolution = _resolve_current_runtime_binding_for_request(
+                clean_id,
+                surface=surface,
+                tenant_id=tenant_id,
+                allowed_tenants=allowed_tenants,
             )
+            if resolution.status == "conflict":
+                _raise_runtime_current_binding_conflict(clean_id, resolution.current_binding_ids)
+            if resolution.status == "unavailable":
+                _raise_runtime_read_surface_unavailable(surface, resolution.error, label="Runtime")
+            if resolution.status == "no_current_binding":
+                raise _bff_error(
+                    404,
+                    ErrorCode.RESOURCE_NOT_FOUND,
+                    "Runtime has no current binding",
+                    f"Runtime {runtime_id} has only historical/terminal bindings",
+                    precondition_failed="no_current_runtime_binding",
+                )
 
-        binding = resolution.binding if resolution.status == "found" else None
-        if not binding:
-            # Historical binding_id lookup only when no runtime_id matched.
-            try:
-                binding = read_store.get_runtime_binding(clean_id)
-            except Exception as exc:
-                _raise_runtime_read_surface_unavailable(surface, str(exc), label="Runtime")
-                binding = None
-            if binding and (tenant_id or allowed_tenants is not None):
-                if not runtime_binding_matches_tenant(
-                    binding,
-                    tenant_id=tenant_id,
-                    allowed_tenants=allowed_tenants,
-                ):
+            binding = resolution.binding if resolution.status == "found" else None
+            if not binding:
+                # Historical binding_id lookup only when no runtime_id matched.
+                try:
+                    binding = read_store.get_runtime_binding(clean_id)
+                except Exception as exc:
+                    _raise_runtime_read_surface_unavailable(surface, str(exc), label="Runtime")
                     binding = None
-        if not binding:
-            _raise_if_read_surface_unavailable(surface, label="Runtime")
-            raise _bff_error(
-                404,
-                ErrorCode.RESOURCE_NOT_FOUND,
-                "Runtime not found",
-                f"Runtime {runtime_id} does not exist",
-            )
+                if binding and (tenant_id or allowed_tenants is not None):
+                    if not runtime_binding_matches_tenant(
+                        binding,
+                        tenant_id=tenant_id,
+                        allowed_tenants=allowed_tenants,
+                    ):
+                        binding = None
+            if not binding:
+                _raise_if_read_surface_unavailable(surface, label="Runtime")
+                raise _bff_error(
+                    404,
+                    ErrorCode.RESOURCE_NOT_FOUND,
+                    "Runtime not found",
+                    f"Runtime {runtime_id} does not exist",
+                )
 
-        meta = _snapshot_meta(snapshot_at)
-        meta["surfaces"] = {"runtime": surface}
-        binding = current_resolver(read_store).annotate(dict(binding))
-        return {
-            "data": binding,
-            "meta": meta,
-        }
+            meta = _snapshot_meta(snapshot_at)
+            meta["surfaces"] = {"runtime": surface}
+            binding = current_resolver(read_store).annotate(dict(binding))
+            return {
+                "data": binding,
+                "meta": meta,
+            }
 
     @router.get("/bff/v5/execution/persona-health")
     @request_read_scope()

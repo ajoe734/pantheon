@@ -558,20 +558,28 @@ def runtime_binding_matches_tenant(
     """Check whether a RuntimeBinding is visible to the resolved tenant scope.
 
     When neither ``tenant_id`` nor ``allowed_tenants`` is specified, returns
-    True (unscoped internal/legacy callers). When a scope is active, a binding
+    True (unscoped internal/legacy callers). When both are provided, both
+    constraints must hold (intersection). Literal wildcard ``*`` is never
+    accepted as a concrete ``tenant_id``. When a scope is active, a binding
     without a matching tenant_id is hidden (fail-closed) unless wildcard ``*``
-    is explicitly allowed.
+    is explicitly allowed and no concrete ``tenant_id`` excludes it.
     """
     clean_tenant = str(tenant_id or "").strip()
     if not clean_tenant and allowed_tenants is None:
         return True
     rec_tenant = runtime_binding_tenant_id(record)
+    if allowed_tenants is not None:
+        allowed = [str(t).strip() for t in allowed_tenants if str(t).strip()]
+        if not allowed:
+            return False
+        if "*" not in allowed and (not rec_tenant or rec_tenant not in allowed):
+            return False
     if clean_tenant:
-        return bool(rec_tenant) and rec_tenant == clean_tenant
-    allowed = [str(t).strip() for t in (allowed_tenants or ()) if str(t).strip()]
-    if "*" in allowed:
-        return True
-    return bool(allowed) and bool(rec_tenant) and rec_tenant in allowed
+        if clean_tenant == "*":
+            return False
+        if not rec_tenant or rec_tenant != clean_tenant:
+            return False
+    return True
 
 
 class RuntimeBindingConflictError(RuntimeError):
