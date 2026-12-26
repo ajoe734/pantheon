@@ -1,0 +1,109 @@
+{
+  "schema_version": "pantheon_task_evidence.v1",
+  "task_id": "LESSON-HUMAN-ENDORSED-BACKFILL-MERGE-20261226-DEV",
+  "development_for": "LESSON-HUMAN-ENDORSED-BACKFILL-MERGE-20261226",
+  "owner": "Codex",
+  "reviewer": "Antigravity",
+  "base_ref": "origin/dev",
+  "initial_base_sha": "bb5b9d2f71c09891da9a4264996de149ac8459df",
+  "tested_source_commit": "aaa17ae1980a876a49688c83dfc8d3139cd1de43",
+  "scope": "RC2 Memory & Knowledge source review. No Compose changes, hosted access, production credentials, candidate operations or changes to the parent task.",
+  "contract": {
+    "reference": "#9228 (fa5e59f60f), services/telemetry/trade_journal_contract.md, services/persona/trade_lesson_candidate.schema.json and RiskReviewStore.record",
+    "entry": "LessonCycle.govern -> _merge_endorsed -> POST /api/memory/trade-lessons/{candidate_id}/merge -> LessonGovernanceService.merge_to_memory",
+    "diagnosis": "The cycle already lists endorsed lessons and calls merge. A journal outage blocks the attempt. The old merge verified sensitive approval and read tags but skipped the independent risk store and did not re-evaluate paper sample or regime gates. Partial-write adoption compared only part of the payload.",
+    "receipt": "Check the stored endorse action, operator, time, rationale and audit_receipt_id. Reject decision injection at creation. For sensitive and legacy scopes verify the exact current human Governance decision by that ID and require a separate risk verdict. For plain paper, require the review ID in the receipt to match the approving record as written by paper_endorse_and_merge. Unlinked audit IDs stay unmerged.",
+    "risk": "The risk file stores review_id, tenant_id, lesson_candidate_id, reflection_version, reviewer_persona_id, reviewer_role, verdict and recorded_at. Resolve by exact tenant, candidate and version. Only the unambiguous latest recorded verdict may authorize. Require an independent risk reviewer distinct from the candidate persona, operator and Governance approver. No parsing prose, re-endorsement, synthetic receipt or new risk turn.",
+    "support": "Read every distinct episode from the journal owner. Check episode, tenant and persona, re-run paper gates and derive tags from those same episodes. Canary/live retain the approval, promotion, deployment plan and separate registry approval checks without a journal dependency.",
+    "recovery": "Compare the verified snapshot under the existing file lock. A concurrent merge of that same row may change only state and updated_at. Revalidate evidence before adopting an active entry with equal content, tenant, persona, source, type, scope and authority. A successful replay writes neither store."
+  },
+  "reproduction": {
+    "test": "services/memory/test_lesson_governance_api.py::test_four_existing_human_endorsements",
+    "data": "Four fictional fixture-lesson-* paper lessons per scenario. Local Memory and Governance HTTP servers, isolated JSON stores and a journal test double.",
+    "before": "At b3e5494d36 (replayed in this branch as 96a7f65ac6) on the original runtime, 2 passed and 1 failed as expected (exit 1). Journal down left 4 endorsed with 503. Readable journal without reviews incorrectly merged all 4. Valid evidence merged 4 once.",
+    "after": "503 leaves all 4 unchanged. Readable journal without an independent review leaves all 4 unchanged. Valid evidence merges 4 with the original receipts. The next cycle lists none."
+  },
+  "acceptance_mapping": [
+    "1. test_four_existing_human_endorsements exercises all three scenarios through govern.",
+    "2. test_cycle_merge_reverifies_the_stored_approval, test_plain_paper_merge_rechecks_owner_episodes_and_receipt_then_replays, test_merge_rechecks_the_persisted_risk_review and test_direct_merge_cannot_skip_evidence_or_apply_a_stale_snapshot cover the HTTP and service boundaries.",
+    "3. test_concurrent_replays_share_one_write, test_crash_after_the_memory_write_recovers_without_a_second_entry, test_partial_merge_rechecks_risk_before_adoption and test_recovery_refuses_a_different_partial_write cover exact adoption, rejection and retry.",
+    "4. test_merge_requires_original_endorsement, test_unreadable_risk_store_cannot_authorize_a_merge, test_merge_rejects_foreign_token_wrong_decision_and_newer_risk_rejection and test_merge_response_must_identify_the_original_endorsement cover refused, missing and mismatched evidence.",
+    "5. test_api_promotion_gates, test_expired_canary_and_live_lessons_are_not_merged and the isolated PostgreSQL authority suite cover sensitive and promoted targets. CI results must be checked at the frozen PR head.",
+    "6. Existing daily pass, no additional writers. Antigravity independently reviews the frozen head and all findings before supervisor integration."
+  ],
+  "changed_test_justifications": [
+    "Existing successful paper tests now provision actual recorded risk approvals, bound receipt IDs for the paper shortcut, tenants and owner journal regimes. The legacy rows fixture records the independent approval by default. The no-review replay explicitly omits it.",
+    "The cycle success double returns the merged candidate with the original identity and receipt, matching the Memory response. Existing authorization, denial, retrieval and recovery assertions remain."
+  ],
+  "manifest_sync_required": true,
+  "runtime_budget": {
+    "new_jobs": 0,
+    "new_persistent_writers": 0,
+    "manifest_sync_required": true,
+    "cadence": "One existing daily govern pass per persona, at most 20 endorsed attempts per pass. Manual merge remains request-driven. Review recording still requires an explicit risk-review call.",
+    "hosted_scale_estimate": "At three trading personas, up to 60 existing endorsed attempts per day. Four synthetic persona entries measured 6034 bytes together, four candidate rows 3514 bytes before and 3506 after, four existing risk records 1430 bytes. These are fixture sizes, not hosted measurements or byte limits.",
+    "growth_per_day": "At that fixture size, 0 to about 91 kB of persona JSON for 0 to 60 newly successful daily reconciliations. For the four-row backlog about 6 kB once. Zero additional rows in candidate, institutional and risk stores from reconciliation. Retries add zero entries. No increase to the existing maximum daily attempt count.",
+    "cap": "One pmem-lesson-<id> per candidate. The per-cycle attempt limit does not bound manual calls, payload length or total retained history. Existing JSON writes temporarily require a second copy of the store during atomic replacement.",
+    "retention_and_cleanup": "Existing owner retention applies. No new TTL, purge or sweep. These lesson entries have no automatic expiry. Archive and supersession remain owner operations. Existing temp files are replaced on write and the existing empty candidate lock file is reused."
+  },
+  "proposed_manifest_entries": [
+    {
+      "owner": "memory",
+      "kind": "existing persona memory store",
+      "pattern": "persona_memory_entries.json / memory.persona_memory_entries",
+      "bound_proof": "services/persona/lesson_cycle.py MAX_MERGES_PER_CYCLE and LessonGovernanceService._write_or_adopt enforce one deterministic ID per lesson with no global byte bound."
+    },
+    {
+      "owner": "memory",
+      "kind": "existing JSON candidate store",
+      "pattern": "trade_lesson_candidates.json",
+      "bound_proof": "TradeLessonCandidateStore.update replaces a row in place. No new candidate or idempotency row at merge. No global retention bound."
+    },
+    {
+      "owner": "memory",
+      "kind": "existing JSON risk review store",
+      "pattern": "trade_lesson_risk_reviews.json",
+      "bound_proof": "RiskReviewStore.require_approval reads only. Existing record writes one row per explicit review. No new writes from merge, no global retention bound."
+    }
+  ],
+  "residual_findings": [
+    "The parent owns Telemetry wiring and hosted verification. Missing journal access or missing authentic evidence must keep the affected candidates endorsed.",
+    "If evidence becomes invalid after a crash between stores, a prior memory entry can remain visible while reconciliation refuses to mark the lesson merged. This task never deletes or rewrites that entry.",
+    "Plain paper operator receipts with an arbitrary audit ID cannot be attributed to an independent risk review by ID. They fail closed. No historical data is rewritten."
+  ],
+  "return_to_parent": "After exact-head review and supervisor merge, return the merged SHA, the entry chain above and the replay test. The parent owns any subsequent Telemetry configuration and authorized hosted acceptance. Route storage registration through the serialized manifest task.",
+  "verification": [
+    {
+      "command": "python3 scripts/check_test_wall_clock.py check",
+      "exit_code": 0,
+      "result": "ok"
+    },
+    {
+      "command": "python -m pytest -q services/governance/test_approval_authority_postgres.py --tb=short --disable-warnings",
+      "isolation": "GOV_APPROVAL_TEST_DSN points to gov_approval_test in a disposable postgres:16-alpine container on loopback, stopped after the run.",
+      "exit_code": 0,
+      "result": "59 passed"
+    },
+    {
+      "command": "python -m pytest -q services/control-plane/bff/test_trade_journal_owner_reads.py --tb=short --disable-warnings",
+      "exit_code": 0,
+      "result": "45 passed"
+    },
+    {
+      "command": "python -m pytest -q services/persona/test_lesson_governance.py services/memory/test_lesson_governance_api.py::test_lesson_competing_writers_and_crash_restart --tb=short --disable-warnings",
+      "exit_code": 0,
+      "result": "92 passed (overlaps the wider suite)"
+    },
+    {
+      "command": "python -m pytest -q services/memory services/persona/test_lesson_cycle.py services/persona/test_lesson_governance.py services/persona/tests/test_trade_lesson_loop_integration.py services/telemetry/test_trade_journal_contracts.py services/knowledge --tb=short --disable-warnings -rs",
+      "exit_code": 0,
+      "result": "473 passed, 227 subtests passed. 11 skipped (9 opt-in Hindsight integration/container tests, 2 separate usefulness PostgreSQL CAS tests)."
+    },
+    {
+      "command": "python -m pytest -q services/persona/test_persona_cycle_controller.py --tb=short --disable-warnings",
+      "exit_code": 0,
+      "result": "227 passed"
+    }
+  ],
+  "validation_context": "The combined wider suite hit timeout 540s (exit 124), excluded from success counts. Re-ran in two independent bounded batches after rebasing on 31a365be57. The original 956ff387f0 and rebased aaa17ae198 have identical services/ trees (git diff --exit-code). The PostgreSQL, BFF and wall-clock checks were run before that rebase."
+}
