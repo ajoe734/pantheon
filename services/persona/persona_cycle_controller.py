@@ -79,6 +79,7 @@ _TURN_FAILURE_REASONS = frozenset({
     AGENT_TURN_TIMEOUT, "turn_aborted", "turn_incomplete", "turn_failed",
     "turn_transport_unavailable", "turn_response_invalid", "turn_empty_reply", "turn_identity_mismatch",
 })
+_PRIOR_ACTION_GAP = "prior_submission_not_source_support"
 _REPLACEABLE_ORIGIN_REASONS = frozenset({
     "meeting_source_not_resolved",
     "meeting_source_content_missing",
@@ -3876,8 +3877,7 @@ class CycleOwners:
             return bool(case.get("groups")) and not any(
                 isinstance(item, Mapping) and item.get("item_id") == ref
                 for group in case["groups"].values() for item in group.get("items", []))
-        return reason in {"meeting_source_content_missing", "prior_submission_not_source_support",
-                          "test_source_forbidden"}
+        return reason in {"meeting_source_content_missing", _PRIOR_ACTION_GAP, "test_source_forbidden"}
 
     def _runnable_sources(self, persona, raw, row, source_cases, out):
         """Separate an unusable issued citation from a failure to authorize or verify a read."""
@@ -3919,14 +3919,16 @@ class CycleOwners:
                 record("meeting_action", ref, reason, index=index)
                 if isinstance(ref, str) and not self._item_gap(source_cases.get(mid), ref, reason):
                     blocked = blocked or reason
-                elif isinstance(ref, str) and reason in {"test_source_forbidden", "prior_submission_not_source_support"}:
+                elif isinstance(ref, str) and reason in {"test_source_forbidden", _PRIOR_ACTION_GAP}:
                     # Only a frozen chair item can be excluded this way. A failed
                     # human, prior-work or owner read never takes this branch.
                     excluded.add(ref)
-                    if not gap or gap in _REPLACEABLE_ORIGIN_REASONS or reason == "test_source_forbidden":
+                    if not gap or reason == "test_source_forbidden":
                         gap = reason
                 elif reason in _REPLACEABLE_ORIGIN_REASONS:
-                    gap = gap or reason
+                    # Missing support outranks a historical link, in either order.
+                    if not gap or gap == _PRIOR_ACTION_GAP:
+                        gap = reason
                 else:
                     blocked = blocked or reason
 
@@ -3966,6 +3968,10 @@ class CycleOwners:
             row["original_source_unavailable"] = gap
         if blocked:
             row.update(source_unavailable=blocked, source_recovery="hold")
+        elif gap == _PRIOR_ACTION_GAP and issued and not (supplied or reviewed):
+            # A link to earlier work says nothing about whether the remaining
+            # verified sources suffice for this ticket's acceptance criterion.
+            row.update(evidence_refs=issued, source_recovery="cite_or_request")
         elif gap and not (supplied or reviewed):
             # Never turn test data or a failed reviewer read into a human sourcing task.
             hold = gap == "test_source_forbidden" or reviewer.get("status") == "unavailable"
@@ -4235,9 +4241,10 @@ class CycleOwners:
                                                        "idempotency_key": key}, "result": None}
         blocked = ticket.get("source_unavailable")
         gap = ticket.get("original_source_unavailable")
+        issued_only = gap == _PRIOR_ACTION_GAP and ticket.get("source_recovery") == "cite_or_request"
         if blocked and not (action == "request_input" and ticket.get("source_recovery") == "request_input"
                             and blocked == gap and (gap in _REPLACEABLE_ORIGIN_REASONS
-                                                    or gap == "prior_submission_not_source_support")):
+                                                    or gap == _PRIOR_ACTION_GAP)):
             raise ValueError("approved_source_unavailable:" + blocked)
         if ticket.get("required_data"):
             plan["required_data"] = list(ticket["required_data"])
@@ -4246,7 +4253,7 @@ class CycleOwners:
         if gap:
             plan["original_source_unavailable"] = gap
         if action == "request_input":
-            if gap and ticket.get("source_recovery") != "request_input":
+            if gap and not issued_only and ticket.get("source_recovery") != "request_input":
                 raise ValueError("replacement_evidence_already_available")
             missing = params.get("missing_requirement")
             if not isinstance(missing, str) or not missing.strip() or len(missing) > 2000:
@@ -4259,13 +4266,13 @@ class CycleOwners:
                 raise ValueError("concrete_bounded_analysis_required")
             if not isinstance(title, str) or not title.strip() or len(title) > 256:
                 raise ValueError("analysis_title_required")
-            from services.consultation.meeting_outputs import select_action_source
+            from services.consultation.meeting_outputs import select_action_source, source_identity
             approved = ticket["evidence_refs"]
             requested = params.get("evidence_refs", [])
             if not isinstance(requested, list) or len(requested) > 6 or any(not isinstance(r, dict) for r in requested):
                 raise ValueError("unapproved_analysis_reference")
             refs = [select_action_source(r, approved) for r in requested]
-            if approved and not refs:
+            if (approved or gap) and not refs:
                 raise ValueError("analysis_must_link_supplied_evidence")
             if gap:
                 reviewer = ticket.get("reviewer_sources") or {}
@@ -4280,9 +4287,10 @@ class CycleOwners:
 
                 # New recovery paths require an explicit immutable identity. Preserve
                 # the existing unambiguous short citation contract for missing items.
-                if not any(replacement(ref) and (gap in _REPLACEABLE_ORIGIN_REASONS
-                           or all(given.get(k) == v for k, v in ref.items()))
-                           for given, ref in zip(requested, refs)):
+                if gap not in _REPLACEABLE_ORIGIN_REASONS and any(
+                        source_identity(given) != ref for given, ref in zip(requested, refs)):
+                    raise ValueError("approved_source_unavailable:" + gap)
+                if not issued_only and not any(replacement(ref) for ref in refs):
                     raise ValueError("approved_source_unavailable:" + gap)
             provenance = f"persona:{persona['persona_id']};packet:{packet['packet_id']};run:{run['run_id']}"
             plan["note"] = {"meeting_ticket_id": tid, "idempotency_key": key, "title": title,
