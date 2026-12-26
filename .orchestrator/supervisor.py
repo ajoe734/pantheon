@@ -352,6 +352,9 @@ _RUNTIME_PHASE_CONTEXT: ContextVar[dict[str, Any] | None] = ContextVar(
 
 
 CYCLE_PHASE_METRICS_MAX = 64
+# Upper bound for one ai_status.py child.  A status command that cannot finish
+# (for example because it waits on a lock) must fail, never stall the caller.
+STATUS_COMMAND_TIMEOUT_SECONDS = 120.0
 CYCLE_BATCH_COUNT_MAX = 16
 RUNTIME_PHASE_LAUNCH_INTENT_STALE_DEFAULT_SECONDS = 30.0
 RUNTIME_PHASE_LAUNCH_INTENT_STALE_MAX_SECONDS = 300.0
@@ -362,6 +365,46 @@ AUTO_INTEGRATOR_UNBLOCK_INBOX = unblock_contract.REQUEST_INBOX
 AUTO_INTEGRATOR_UNBLOCK_RECEIPTS = unblock_contract.RECEIPT_ROOT
 AUTO_INTEGRATOR_UNBLOCK_ARCHIVE = ".orchestrator/auto-integrator-unblock-archive"
 AUTO_INTEGRATOR_UNBLOCK_DRAIN_MAX = 32
+
+
+def _run_status_command(
+    argv: list[str], *, cwd: str, env: dict[str, str]
+) -> subprocess.CompletedProcess[str]:
+    """Run one status command; report a timeout as an ordinary failure."""
+
+    try:
+        return subprocess.run(
+            argv,
+            cwd=cwd,
+            capture_output=True,
+            text=True,
+            env=env,
+            timeout=STATUS_COMMAND_TIMEOUT_SECONDS,
+        )
+    except subprocess.TimeoutExpired:
+        return subprocess.CompletedProcess(
+            argv,
+            124,
+            stdout="",
+            stderr=f"status command timed out after {STATUS_COMMAND_TIMEOUT_SECONDS:g}s",
+        )
+
+
+@contextmanager
+def deferred_dispatch_status_syncs(
+    collected: list[tuple[dict[str, Any], str | None, str | None]],
+):
+    """Collect dispatch status syncs for a caller that owns runtime admission.
+
+    The status child needs that lock too, so the caller must pass ``collected``
+    to ``sync_dispatched_task_status_batch`` only after releasing it.
+    """
+
+    token = _DEFERRED_DISPATCH_STATUS_SYNCS.set(collected)
+    try:
+        yield collected
+    finally:
+        _DEFERRED_DISPATCH_STATUS_SYNCS.reset(token)
 
 
 def write_activity_log(config: dict[str, Any], entry: dict[str, Any]) -> None:
@@ -2489,7 +2532,7 @@ def materialize_auto_integrator_unblock_requests(config: dict[str, Any]) -> bool
                 env["AI_NAME"] = "Human/Ops"
                 env["PANTHEON_LOCAL_HUMAN_OPS"] = "1"
                 env["HUMAN_OPS_REASON"] = f"auto-integrator-behind-unblock:{path.stem}"
-                result = subprocess.run(
+                result = _run_status_command(
                     [
                         sys.executable,
                         str(script),
@@ -2498,8 +2541,6 @@ def materialize_auto_integrator_unblock_requests(config: dict[str, Any]) -> bool
                         reopen_message,
                     ],
                     cwd=str(status_root),
-                    capture_output=True,
-                    text=True,
                     env=env,
                 )
                 if result.returncode != 0:
@@ -6694,9 +6735,17 @@ def status_command_subprocess_context(
     config: dict[str, Any],
     *,
     workspace_path: str | Path | None = None,
+    status_command_runtime: Mapping[str, Any] | None = None,
 ) -> tuple[Path, dict[str, str]]:
+    """Bind the status child to this runtime, or to a worker's issued one."""
+
     status_root = config_path(config, "status_file").parent
-    issued_env = status_command_runtime_env(config)
+    issued_env = status_command_runtime_env(
+        config,
+        {"status_command_runtime": status_command_runtime}
+        if status_command_runtime
+        else None,
+    )
     command_root = Path(str(issued_env["PANTHEON_COMMAND_ROOT"])).resolve()
     env = os.environ.copy()
     # A supervisor launched from an auto-worker shell must not accidentally
@@ -6829,11 +6878,9 @@ def sync_status_pipeline(config: dict[str, Any]) -> bool:
             },
         )
         return False
-    result = subprocess.run(
+    result = _run_status_command(
         [sys.executable, str(script), "recover"],
         cwd=str(config_path(config, "status_file").parent),
-        capture_output=True,
-        text=True,
         env=env,
     )
     if result.returncode == 0:
@@ -6951,7 +6998,7 @@ def sync_dispatched_task_status(
         task_id=mutation["task_id"],
         workspace_path=mutation["workspace_path"],
     )
-    result = subprocess.run(
+    result = _run_status_command(
         [
             sys.executable,
             str(script),
@@ -6960,8 +7007,6 @@ def sync_dispatched_task_status(
             mutation["message"],
         ],
         cwd=str(config_path(config, "status_file").parent),
-        capture_output=True,
-        text=True,
         env=env,
     )
     if result.returncode == 0:
@@ -7076,6 +7121,8 @@ def prepare_dispatched_task_status_mutation(
 def sync_dispatched_task_status_batch(
     config: dict[str, Any],
     deferred: list[tuple[dict[str, Any], str | None, str | None]],
+    *,
+    status_command_runtime: Mapping[str, Any] | None = None,
 ) -> bool:
     """Commit lease-bound dispatch mutations through one ai-status process.
 
@@ -7114,7 +7161,10 @@ def sync_dispatched_task_status_batch(
     if not mutations:
         return False
 
-    script, env = status_command_subprocess_context(config)
+    script, env = status_command_subprocess_context(
+        config,
+        status_command_runtime=status_command_runtime,
+    )
     if not script.exists():
         write_activity_log(
             config,
@@ -7149,7 +7199,7 @@ def sync_dispatched_task_status_batch(
         for env_name in DISPATCH_STATUS_WORKER_ENV_NAMES:
             env.pop(env_name, None)
         env["AI_NAME"] = "Human/Ops"
-        result = subprocess.run(
+        result = _run_status_command(
             [
                 sys.executable,
                 str(script),
@@ -7157,8 +7207,6 @@ def sync_dispatched_task_status_batch(
                 str(payload_path),
             ],
             cwd=str(config_path(config, "status_file").parent),
-            capture_output=True,
-            text=True,
             env=env,
         )
     finally:
@@ -8125,6 +8173,12 @@ def _recover_runtime_phase_reservation(
 
     reservation_token = str(reservation_snapshot.get("token") or "")
     adopted = False
+    if runtime_admission_locked and _DEFERRED_DISPATCH_STATUS_SYNCS.get() is None:
+        # Syncing inline would deadlock: the status child waits for the lock
+        # this process holds.  Refuse before the reservation is consumed.
+        raise RuntimeError(
+            "locked reservation recovery requires deferred_dispatch_status_syncs"
+        )
     lock = (
         nullcontext()
         if runtime_admission_locked
