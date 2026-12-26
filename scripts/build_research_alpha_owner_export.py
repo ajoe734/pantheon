@@ -108,10 +108,28 @@ def _research_row(row, *, task):
             out[key] = row[key]
     if task:
         out.update(_pick(row, "task_type"))
-        check.require("constraints" in row, "tasks.constraints")
-        out["constraints"] = _pick(row["constraints"], "data_scope")
-        if row["constraints"].get("tenant_id") is not None:
-            out["constraints"]["tenant_id"] = row["constraints"]["tenant_id"]
+        if "constraints" in row:
+            out["constraints"] = _pick(row["constraints"], "data_scope")
+            if row["constraints"].get("tenant_id") is not None:
+                out["constraints"]["tenant_id"] = row["constraints"]["tenant_id"]
+        else:
+            # Only imitation intake and query-plan projections omit this block.
+            # DEV-3 needs a scope map, but ownership stays on the original row.
+            tenant = check.identifier(row.get("tenant_id"), "tasks.tenant_id")
+            if row.get("task_type") == "rapid_eval":
+                metadata = row.get("metadata")
+                check.require(isinstance(metadata, dict) and metadata.get("policy_learning_handoff") is True
+                              and isinstance(metadata.get("dataset_lineage"), dict), "tasks.constraints")
+                candidate = check.identifier(metadata.get("candidate_id"), "tasks.candidate_id")
+                check.require(row.get("task_id") == f"rtask-exp-{candidate}", "tasks.candidate_id")
+                check.tenant_stamp(row, metadata["dataset_lineage"])
+            else:
+                plan = row.get("query_plan")
+                check.require(row.get("task_type") == "collector_query_plan" and isinstance(plan, dict)
+                              and plan.get("schema_version") == "collector_query_plan.v1"
+                              and plan.get("tenant_id") == tenant, "tasks.constraints")
+                check.tenant_stamp(row, plan)
+            out["constraints"] = {}
         if "title" in row:
             marker = "ACCEPTANCE TEST"
             title = _pick(row, "title")["title"] or ""

@@ -1,5 +1,6 @@
 """Only synthetic reads. DEV-4's fixture builds the DEV-3 sample in a child process."""
 from copy import deepcopy
+from datetime import datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 from pathlib import Path
@@ -586,6 +587,84 @@ def _collect_cli(url, cwd, *, joined=False, ledger=True, **env):
         env={"GIT_SHA": "a" * 40, "BFF_DATA_DIR": str(cwd / "bff"), "PANTHEON_PERSONA_API_URL": url,
              "PANTHEON_PERSONA_PROVISIONING_STORE_BACKEND": "postgres",
              "PANTHEON_PERSONA_PROVISIONING_STORE_DSN": "host=127.0.0.1 port=1 connect_timeout=2", **env})
+
+
+@pytest.fixture
+def native_rows(tmp_path):
+    from services.research.experiment_candidate_intake import intake_imitation_candidate
+    from services.research.query_plan import QueryPlanStore
+    from services.research.store import ResearchOrchestratorStore
+
+    tenant = "tenant-a"
+    store = ResearchOrchestratorStore(tmp_path / "research")
+    receipt = intake_imitation_candidate({
+        "candidate_id": "sample", "status": "processed",
+        "dataset_lineage": {"tenant_id": tenant, "persona_ids": ["probe", "test"], "notes": "private"},
+    }, store=store)
+    now = datetime(2026, 12, 1, tzinfo=timezone.utc)
+    plans = QueryPlanStore(tmp_path / "plans.json", now=lambda: now)
+    demands = [{"tenant_id": tenant, "demand_id": "private", "status": "open", "mandate": "momentum",
+                "expires_at": (now + timedelta(days=1)).isoformat()}]
+    plan = plans.project_task(plans.refresh(tenant, demands), demands)
+    return store.get_task(receipt.task_id), plan, store.get_run(receipt.run_id)
+
+
+@pytest.mark.parametrize("index", [0, 1], ids=["rapid_eval", "collector_query_plan"])
+def test_native_task_reduction(native_rows, index):
+    task = native_rows[index]
+    assert "constraints" not in task
+    reduced = builder._research_row(task, task=True)
+    assert reduced["constraints"] == {}
+    for key in ("id", "task_id", "tenant_id", "task_type", "status", "created_at"):
+        assert reduced[key] == task[key]
+    assert "constraints" not in task
+
+
+def test_collect_cli_mixed_native_tasks(owners, raw, native_rows, snapshot, tmp_path):
+    url, _, seen, tenants = owners
+    rapid, plan, run = native_rows
+    raw["tasks"]["body"].extend([rapid, plan])
+    raw["tasks"].update(total=11, export_total=9)
+    raw["runs"]["body"].append(run)
+    raw["runs"].update(total=5, export_total=4)
+    original = deepcopy(raw)
+    work = tmp_path / "cli"
+    work.mkdir()
+    result = _collect_cli(url, work)
+    assert result.returncode == 0, result.stderr
+    assert not list(work.iterdir())
+    assert {(token, tenant) for _, token, tenant in seen} == {("read-token", "tenant-a")}
+    assert set(tenants) == {"tenant-a"}
+    assert all(s not in result.stdout + result.stderr for s in
+               ("private", "read-token", "artifact_checksum", "query_plan\":", "ledger-foreign"))
+    export = json.loads(result.stdout)
+    full = builder.build_export(raw, "tenant-a")
+    assert raw == original
+    assert export["tasks"]["excluded_unscoped_count"] == 1
+    for section, key, excluded in (("tasks", "task_id", {"unscoped", "external"}),
+                                   ("runs", "run_id", {"outside"})):
+        source = raw[section]
+        assert len(source["body"]) == source["total"]
+        scoped = [r for r in source["body"] if r[key] not in excluded]
+        rows = export[section]["body"]
+        assert rows == full[section]["body"]
+        assert len(rows) == export[section]["total"] == source["export_total"] == len(scoped)
+        for row, owner in zip(rows, scoped):
+            for field in (key, "task_id", "tenant_id", "created_at", "status"):
+                assert row.get(field) == owner.get(field)
+    assert export["tasks"]["body"][-2]["metadata"] == export["runs"]["body"][-1]["metadata"] == {
+        "dataset_lineage": {"persona_ids": ["probe", "test"]}}
+    assert {p["persona_id"] for p in export["personas"]["body"]} == {"probe", "test", "ledger-only"}
+    # The extra test-only evaluation is hidden, the plan is counted separately.
+    for page in snapshot["research_pages"]:
+        meta = page["body"]["meta"]
+        meta["hidden_non_real_count"] = meta["surfaces"]["research_tasks"]["hidden_non_real_count"] = 5
+    for page in snapshot["alpha_pages"]:
+        page["body"]["meta"]["surfaces"]["alpha_factory_runs"]["runs_used"] = 2
+    report = verify_snapshot({**snapshot, **export}, "tenant-a")
+    assert report["passed"], report
+    counts = report["counts"]
+    assert (counts["hidden"], counts["collector_checks"], counts["detail_runs"]) == (5, 2, 2)
 
 
 @pytest.mark.parametrize("joined", [False, True])
