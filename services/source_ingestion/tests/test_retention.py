@@ -13,7 +13,7 @@ import json
 import os
 import threading
 import time
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -23,10 +23,12 @@ pytest.importorskip("pyarrow")
 
 from services.source_ingestion import daily_bars_store as dbs
 from services.source_ingestion import retention as ret
+from services.source_ingestion.connectors.base import IngestRun, IngestRunStatus
 from services.source_ingestion.daily_bars_reader import DailyBarsReader
 from services.source_ingestion.daily_bars_store import DailyBarsStore, KeyedDatasetStore, keyed_dataset_store
 from services.source_ingestion.pin_source import PinSource
 from services.source_ingestion.retention import RetentionSweeper
+from services.source_ingestion.scheduler import IngestReceipt, JsonlIngestScheduleStore
 from services.source_ingestion.security_listing import ListingState
 
 TODAY = "2026-11-17"  # Tuesday
@@ -889,3 +891,48 @@ def test_the_daily_run_on_hosted_row_shapes_reports_would_delete_counts_per_stor
     assert {d: world.bars.read_manifest(d) for d in world.bars.dates()} == before
     assert {"2026-01-02", "2026-01-03"} <= set(community.partitions())
     assert snap.snapshot_current_stats()["record_count"] == 40 + len(WARRANTS_EXPIRED) + 10
+
+
+# ---- 11. receipt retention bounds what a start loads (SOURCE-INGEST-COLD-START-WARMUP-RESIDUAL-20261225) --------
+
+
+def _schedule_journal(path: Path, *, old: int, recent: int = 5) -> None:
+    """``old`` receipts from 2026-01 and ``recent`` from 2026-11, each with its completed run."""
+    stamps = [f"2026-01-01T{i // 60:02d}:{i % 60:02d}:00+00:00" for i in range(old)]
+    stamps += [f"2026-11-16T00:{i:02d}:00+00:00" for i in range(recent)]
+    with path.open("w") as handle:
+        for index, stamp in enumerate(stamps):
+            run_id = f"ingest-{index:06d}"
+            run = IngestRun(ingest_run_id=run_id, connector_id="connector-a", source_type="market",
+                            trigger_type="schedule", trace_id=run_id, started_at=stamp)
+            for status in (IngestRunStatus.FETCHING, IngestRunStatus.NORMALIZING,
+                           IngestRunStatus.INDEXING, IngestRunStatus.COMPLETED):
+                run.transition(status)
+            receipt = IngestReceipt(
+                ingest_run_id=run_id, connector_id="connector-a", status="completed", trigger_type="schedule",
+                trace_id=run_id, started_at=stamp, finished_at=stamp, raw_count=1, normalized_count=1,
+                rejected_count=0, watermark=None, source_timestamp=None, created_at=stamp)
+            for record_type, payload in (("ingest_run", run.to_dict()), ("ingest_receipt", receipt.to_dict())):
+                handle.write(json.dumps({"record_type": record_type, "record_id": run_id, "payload": payload},
+                                        sort_keys=True, separators=(",", ":")) + "\n")
+
+
+@pytest.mark.parametrize("old", [20, 200])
+def test_configured_retention_loads_the_same_receipts_however_long_the_history(tmp_path, old):
+    path = tmp_path / "ingest_schedule.jsonl"
+    _schedule_journal(path, old=old)
+    store = JsonlIngestScheduleStore(path, retention_days=0)  # opening with a window would use the real clock
+    store.retention_days = 30
+    store.enforce_retention(now=datetime(2026, 11, 17, tzinfo=timezone.utc))
+    reopened = JsonlIngestScheduleStore(path, retention_days=0)
+    assert [r.ingest_run_id for r in reopened.list_receipts()] == [f"ingest-{old + i:06d}" for i in range(5)]
+    assert len(reopened.list_runs()) == old + 5  # run rows never expire and still grow with history
+
+
+@pytest.mark.parametrize("old", [20, 200])
+def test_retention_days_zero_keeps_every_receipt(tmp_path, old):
+    path = tmp_path / "ingest_schedule.jsonl"
+    _schedule_journal(path, old=old)
+    before = path.read_bytes()
+    assert len(JsonlIngestScheduleStore(path, retention_days=0).list_receipts()) == old + 5
+    assert path.read_bytes() == before

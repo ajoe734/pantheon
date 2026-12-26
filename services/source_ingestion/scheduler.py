@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import contextlib
+import gc
 import gzip
 import hashlib
 import json
@@ -16,7 +18,7 @@ from collections import deque
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any, Callable, ClassVar, Iterable, Mapping
+from typing import Any, Callable, ClassVar, Iterable, Iterator, Mapping
 from uuid import uuid4
 
 from services.external_egress import ExternalEgressBlocked
@@ -839,6 +841,22 @@ class IngestReceipt:
         )
 
 
+@contextlib.contextmanager
+def _cyclic_gc_paused() -> Iterator[None]:
+    """Suspend cyclic GC, restoring its previous state.
+
+    A full replay allocates millions of long-lived objects and no garbage cycles, so each collection
+    only rescans a growing heap. Reference counting still frees the decoded rows.
+    """
+    was_enabled = gc.isenabled()
+    gc.disable()
+    try:
+        yield
+    finally:
+        if was_enabled:
+            gc.enable()
+
+
 class JsonlIngestScheduleStore:
     """Append/replay store for ingest-run state and connector watermarks."""
 
@@ -1201,7 +1219,9 @@ class JsonlIngestScheduleStore:
         if key is not None:
             # Binary offsets remain correct even if a writer stops within a
             # multibyte character. Only newline-terminated rows are consumed.
-            with self.path.open("rb") as handle:
+            # Only a replay from the first row is large; a tail catch-up leaves GC alone.
+            pause = _cyclic_gc_paused() if self._read_offset == 0 else contextlib.nullcontext()
+            with pause, self.path.open("rb") as handle:
                 handle.seek(self._read_offset)
                 while line := handle.readline():
                     if not line.endswith(b"\n"):

@@ -2,19 +2,48 @@
   "task_id": "SOURCE-INGEST-COLD-START-WARMUP-RESIDUAL-20261225",
   "owner": "Claude",
   "reviewer": "Antigravity2",
-  "base": "origin/dev 2d461250ec",
-  "status": "analysis only; no product change; waiting for artifact-contract approval",
+  "base": "origin/dev ecd7b53bb6",
+  "production_code_changed": true,
   "hosted_behavior_claimed": false,
-  "measurement_status": "Not measured. The findings below come from reading the code plus the hosted stage lines quoted in the task brief. The local volume pantheon_source-ingest-data on the worker VM holds only small files dated 2026-09-02, not hosted-size data.",
-  "code_reading_findings": {
-    "warm_instrument_authority": "runtime.py _scan_dirs_with_summary: _INSTRUMENT_AUTHORITY_MANIFEST_COVERAGE (stat hints) is process-local, so on every start each summarized date re-hashes all of its run files with file_sha256. files_read and bytes_read count JSON decodes only, so they report 0 while the hashing runs. Likely the 116 to 143 s; to be measured. Grows with stored run files. Candidate fix (runtime.py): persist a stat signature (inode, size, mtime_ns, ctime_ns) beside each content hash and hash only on mismatch.",
-    "warm_latest_record": "runtime.py _sync_and_list_source_records: the Postgres repository starts lazy (startup_replay=False), but this call SELECTs every source_record row, builds all SourceRecord objects and retains them in repo._source_records. Likely the 2.6 GB and 45 s; to be measured. Also called by the metrics path (runtime.py, source_record_count). Candidate fix (runtime.py): select the per-connector winner and the count in the database without retaining rows, keeping the ranking of _source_record_rank_key.",
-    "schedule_store": "docker-compose.yml fixes SOURCE_INGEST_RECEIPT_RETENTION_DAYS to \"0\" (keeps every receipt; its comment calls enforcing an operator decision), and tests/test_retention.py test_compose_keeps_retention_report_only_and_mounts_the_evidence_read_only asserts that value. Each start scans and then replays the whole journal (scheduler.py JsonlIngestScheduleStore.reload). How many receipts a 30 day cap would drop on hosted is not known."
+  "manifest_sync_required": false,
+  "runtime_writes_added": "none",
+  "change": {
+    "scheduler": "services/source_ingestion/scheduler.py: a replay of the schedule journal from its first row runs with cyclic GC suspended and restores the previous GC state, also on a failed replay. A tail catch-up is unchanged.",
+    "tests": [
+      "test_schedule_store_load_bound.py: GC is off for every row of a full replay, restored to its previous state (also after a corrupt row), and on during a tail catch-up.",
+      "test_retention.py: with a 30 day window the receipts loaded after a sweep do not depend on how long the old history is, while run rows all remain; with 0 every receipt is kept and the journal is untouched."
+    ]
   },
-  "requested_artifacts": [
-    "docker-compose.yml",
-    "services/source_ingestion/scheduler.py",
-    "services/source_ingestion/tests/test_retention.py"
-  ],
-  "manifest_sync_required": false
+  "merged_child_work": {
+    "DEV": "one JSON parse per journal row at start when nothing can expire",
+    "DEV-3": "warm_latest_record on PostgreSQL scans rank columns in pages and keeps only winners",
+    "DEV-4": "warm_instrument_authority no longer hashes unchanged run files",
+    "DEV-5": "acceptance/source_ingest_cold_start.py judges the hosted start receipts"
+  },
+  "measurement": {
+    "scope": "offline, synthetic journal (298715143 bytes, 33875 runs, 33845 receipts) on the shared worker VM; not the deployed image and not hosted",
+    "method": "test_schedule_store_load_bound generate, then five alternating fresh processes timing JsonlIngestScheduleStore(retention_days=0) with cyclic GC as default and disabled, counting collections with gc.callbacks",
+    "gc_default_wall_s": [40.34, 31.55, 20.49, 12.93, 11.97],
+    "gc_disabled_wall_s": [29.7, 29.81, 10.47, 11.55, 10.96],
+    "gc_collections_per_load": 3184,
+    "gc_time_in_load_s": [3.64, 2.97, 2.03, 1.70, 1.65],
+    "reading": "Load average was about 10 and wall time is noisy. In the two quietest pairs collections took about 1.7 s of 12 to 13 s. Hosted saving is not measured. Peak memory was not measured for this change."
+  },
+  "verification": {
+    "environment": "shared worker VM, temporary venv from dependencies/locks/services-source_ingestion.txt plus pytest; no PostgreSQL",
+    "tests_referencing_the_store_or_cold_start_plus_acceptance_judge": "912 passed, 71 skipped",
+    "test_retention": "full file: 44 passed, 1 skipped, 2 failed because the two new tests opened the store with the real clock; after fixing them, the new tests and the compose test: 5 passed"
+  },
+  "acceptance_status": {
+    "1_measure_on_deployed_image": "not met; no deployed-image or hosted-size measurement was taken",
+    "2_stages_stop_growing": "partly met. The two warm stages were bounded by DEV-3 and DEV-4 within their stated limits. schedule_store still replays all stored history; this change only removes collector rescans.",
+    "3_receipt_retention_on_hosted": "not met. docker-compose.yml keeps SOURCE_INGEST_RECEIPT_RETENTION_DAYS=0 per Human/Ops; enabling deletion needs operator approval.",
+    "4_offline_tests": "met as listed under verification",
+    "5_hosted_start_under_90s": "open; coordinator reads the next two starts after deploy with acceptance/source_ingest_cold_start.py",
+    "6_review_and_ci": "pending"
+  },
+  "residual_findings": [
+    "Ingest run rows never expire, so the schedule journal and its replay grow with run history even with receipt retention on.",
+    "schedule_store can only be bounded by an approved retention window or by a redesign of the store readers, which all expect every receipt in memory."
+  ]
 }
