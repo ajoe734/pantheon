@@ -34,6 +34,11 @@ PG_IMAGE = "postgres:16@sha256:cf78e76683b9ca8c5733cbbdce6c9262b45b6767934dd0a95
 EVENTS = "public.telemetry_events"
 METADATA = "sanitized/snapshot-metadata.json"
 PREFIX = "pantheon-stg-sanitized-seed-"
+BUILDER_VM_METADATA = {
+    "enable-oslogin": "TRUE",
+    "block-project-ssh-keys": "TRUE",
+}
+SSH_KEY_EXPIRE_AFTER = "30m"
 Error = sanitizer.SanitizationError
 
 
@@ -203,6 +208,7 @@ test "$(meta instance/name)" = {host}
 test "$(meta instance/id)" = {instance_id}
 """
     return cloud(project, "compute", "ssh", host, f"--zone={ZONE}", "--tunnel-through-iap",
+                 f"--ssh-key-expire-after={SSH_KEY_EXPIRE_AFTER}",
                  "--command=bash -c " + shlex.quote(guard + command), data=data, timeout=600)
 
 
@@ -220,20 +226,51 @@ def normalized_schema(raw):
     return schema
 
 
+def dev_project_metadata():
+    info = json.loads(cloud(DEV, "compute", "project-info", "describe", "--format=json"))
+    require(isinstance(info, dict) and info.get("name") == DEV,
+            "unexpected Dev project info")
+    meta = info.get("commonInstanceMetadata")
+    require(isinstance(meta, dict), "missing Dev project metadata")
+    return metadata_map(meta, "invalid Dev project metadata")
+
+
+def verify_dev_ssh_target():
+    vm = json.loads(cloud(DEV, "compute", "instances", "describe", VM, f"--zone={ZONE}", "--format=json"))
+    require(isinstance(vm, dict)
+            and vm.get("selfLink") == resource_link(DEV, "instances", VM)
+            and vm.get("id") == VM_ID
+            and vm.get("name") == VM
+            and vm.get("status") == "RUNNING",
+            "unexpected Dev instance")
+    meta = vm.get("metadata")
+    require(isinstance(meta, dict), "missing Dev VM metadata")
+    vm_items = metadata_map(meta, "invalid Dev VM metadata")
+    if "enable-oslogin" in vm_items:
+        require(vm_items["enable-oslogin"].lower() == "true",
+                "Dev VM OS Login is disabled")
+        return
+    project_items = dev_project_metadata()
+    require(project_items.get("enable-oslogin", "").lower() == "true",
+            "Dev effective OS Login is not enabled")
+
+
+def dev_ssh(command, data=b""):
+    verify_dev_ssh_target()
+    return ssh(DEV, VM, VM_ID, command, data)
+
+
 def dev_schema():
     """Read the same schema-only material for prior review and for the build."""
     check_environment()
-    vm = json.loads(cloud(DEV, "compute", "instances", "describe", VM, f"--zone={ZONE}", "--format=json"))
-    require(vm["selfLink"] == resource_link(DEV, "instances", VM) and vm["id"] == VM_ID
-            and vm["name"] == VM and vm["status"] == "RUNNING", "unexpected Dev instance")
-    return normalized_schema(ssh(DEV, VM, VM_ID, DEV_EXEC + DUMP))
+    return normalized_schema(dev_ssh(DEV_EXEC + DUMP))
 
 
 def export_dev(args, created):
     schema = dev_schema()
     require(digest(schema) == args.schema_sha256, "unreviewed Dev schema")
     sql = "BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY; SET LOCAL TIME ZONE 'UTC';\n"
-    raw = ssh(DEV, VM, VM_ID, DEV_EXEC + PSQL, (sql + CATALOG_SQL + SAMPLE_SQL + "COMMIT;").encode())
+    raw = dev_ssh(DEV_EXEC + PSQL, (sql + CATALOG_SQL + SAMPLE_SQL + "COMMIT;").encode())
     catalog, rows = map(json.loads, raw.splitlines())
     require(isinstance(rows, list) and 0 < len(rows) <= 20 and len(canonical(rows)) <= 32768,
             "missing or oversized Dev sample")
@@ -250,6 +287,48 @@ def resources(kind):
     return {row["name"]: row for row in rows}
 
 
+def metadata_map(meta, reason):
+    require(isinstance(meta, dict), reason)
+    raw_items = meta.get("items", [])
+    require(isinstance(raw_items, list), reason)
+    parsed = {}
+    for entry in raw_items:
+        require(isinstance(entry, dict) and isinstance(entry.get("key"), str)
+                and isinstance(entry.get("value"), str), reason)
+        key = entry["key"]
+        require(key not in parsed, reason)
+        parsed[key] = entry["value"]
+    return parsed
+
+
+def verify_builder_vm_metadata(vm):
+    meta = vm.get("metadata")
+    require(isinstance(meta, dict) and isinstance(meta.get("items"), list),
+            "missing builder VM metadata")
+    items = metadata_map(meta, "invalid builder VM metadata")
+    for key, expected in BUILDER_VM_METADATA.items():
+        require(items.get(key) == expected, "unexpected builder VM metadata")
+    require(not any(k.lower() in ("ssh-keys", "sshkeys") for k in items),
+            "unexpected builder VM SSH key metadata")
+
+
+def staging_project_metadata():
+    info = json.loads(cloud(STAGING, "compute", "project-info", "describe", "--format=json"))
+    require(isinstance(info, dict) and info.get("name") == STAGING,
+            "unexpected staging project info")
+    meta = info.get("commonInstanceMetadata")
+    require(isinstance(meta, dict), "missing staging project metadata")
+    fingerprint = meta.get("fingerprint")
+    require(isinstance(fingerprint, str) and bool(fingerprint),
+            "missing staging project metadata fingerprint")
+    items = metadata_map(meta, "invalid staging project metadata")
+    return {"fingerprint": fingerprint, "items": items}
+
+
+def check_staging_project_metadata_unchanged(before):
+    require(staging_project_metadata() == before, "staging project metadata changed")
+
+
 def check_inventory(name):
     snapshots = resources("snapshots")
     require(name not in snapshots and sum(n.startswith(PREFIX) for n in snapshots) < 2,
@@ -263,7 +342,8 @@ class Build:
         self.created = created
 
     def owned(self, kind, name, row):
-        return (row.get("labels", {}).get("seed_build") == self.token
+        return (row.get("name") == name
+                and row.get("labels", {}).get("seed_build") == self.token
                 and row.get("selfLink") == resource_link(STAGING, kind, name)
                 and str(row.get("id")).isdecimal())
 
@@ -313,14 +393,19 @@ class Build:
                     "--image-project=debian-cloud", "--image-family=debian-12")
         check_inventory(name)
         disk = self.create(stack, "disks", data, "--size=100GB", "--type=pd-balanced")
+        metadata_flag = "--metadata=" + ",".join(f"{k}={v}" for k, v in BUILDER_VM_METADATA.items())
         vm = self.create(stack, "instances", self.host, "--machine-type=e2-standard-2",
                          "--network=pantheon-staging", "--subnet=pantheon-staging-asia-east1",
                          "--tags=pantheon-iap", "--no-service-account", "--no-scopes",
+                         metadata_flag,
                          f"--disk=name={boot},boot=yes,auto-delete=no",
                          f"--disk=name={data},device-name=staging-data,auto-delete=no")
-        require(not vm.get("serviceAccounts") and len(vm["disks"]) == 2 and any(
-            d["deviceName"] == "staging-data" and not d["boot"] and d["source"] == disk["selfLink"]
-            for d in vm["disks"]), "unexpected builder attachments")
+        require(vm.get("name") == self.host
+                and vm.get("selfLink") == resource_link(STAGING, "instances", self.host)
+                and not vm.get("serviceAccounts") and len(vm["disks"]) == 2 and any(
+                    d["deviceName"] == "staging-data" and not d["boot"] and d["source"] == disk["selfLink"]
+                    for d in vm["disks"]), "unexpected builder attachments")
+        verify_builder_vm_metadata(vm)
         self.vm_id = vm["id"]
         for attempt in range(24):
             try:
@@ -401,22 +486,30 @@ def live(args, created):
             "conflicting staging password secret")
     name = args.snapshot_name
     check_inventory(name)
-    schema, seed = export_dev(args, created)
-    build = Build(created)
-    print(f"Staging seed build {build.token}", file=sys.stderr)
-    with ExitStack() as candidate:
-        with ExitStack() as temporary:
-            disk = build.provision(temporary, name)
-            build.populate(args.password_secret, schema, seed)
-            require(resources("disks")[disk["name"]]["id"] == disk["id"], "data disk changed")
-            snapshot = build.create(candidate, "snapshots", name, f"--source-disk={disk['name']}",
-                                    f"--source-disk-zone={ZONE}", "--storage-location=asia-east1",
-                                    ttl=args.retention_days * 86400)
-            require(snapshot["status"] == "READY" and snapshot["sourceDiskId"] == disk["id"]
-                    and snapshot["sourceDisk"] == disk["selfLink"], "invalid snapshot readback")
-        verify(seed, name, schema, now())
-        candidate.pop_all()
-    return seed["metadata"]
+    before_project_meta = staging_project_metadata()
+    metadata_checked_clean = False
+    try:
+        schema, seed = export_dev(args, created)
+        build = Build(created)
+        print(f"Staging seed build {build.token}", file=sys.stderr)
+        with ExitStack() as candidate:
+            with ExitStack() as temporary:
+                disk = build.provision(temporary, name)
+                build.populate(args.password_secret, schema, seed)
+                require(resources("disks")[disk["name"]]["id"] == disk["id"], "data disk changed")
+                snapshot = build.create(candidate, "snapshots", name, f"--source-disk={disk['name']}",
+                                        f"--source-disk-zone={ZONE}", "--storage-location=asia-east1",
+                                        ttl=args.retention_days * 86400)
+                require(snapshot["status"] == "READY" and snapshot["sourceDiskId"] == disk["id"]
+                        and snapshot["sourceDisk"] == disk["selfLink"], "invalid snapshot readback")
+            verify(seed, name, schema, now())
+            check_staging_project_metadata_unchanged(before_project_meta)
+            metadata_checked_clean = True
+            candidate.pop_all()
+        return seed["metadata"]
+    finally:
+        if not metadata_checked_clean:
+            check_staging_project_metadata_unchanged(before_project_meta)
 
 
 def main(argv=None):

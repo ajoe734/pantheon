@@ -17,6 +17,7 @@ import subprocess
 import sys
 import tempfile
 import urllib.parse
+from collections import Counter
 from contextlib import contextmanager
 from copy import deepcopy
 from dataclasses import dataclass
@@ -7509,6 +7510,7 @@ def _walk_audited_role_chain(
     end: str,
     failure_message: str,
     not_before: datetime | None = None,
+    anchored: bool = False,
 ) -> list[tuple[datetime, dict[str, Any]]]:
     """Return the audited hops that carry `role` from `start` to `end`.
 
@@ -7523,41 +7525,45 @@ def _walk_audited_role_chain(
     ``not_before`` is used by delivered-task closeout to exclude reassignment
     cycles that predate the commit being finalized; post-delivery continuity
     remains fully audited and fail-closed.
+
+    With a known starting point, every assignment in the window must agree
+    with the cursor, even when only the other role changed. Count only
+    actual changes as hops. Unanchored history can predate the start identity.
     """
 
     old_key = f"old_{role}"
     new_key = f"new_{role}"
-    changes = [
+    window = [
         item
         for item in audited
         if not_before is None or item[0] >= not_before
-        if canonical_agent_name(item[1].get(old_key))
-        != canonical_agent_name(item[1].get(new_key))
+        if anchored or (
+            canonical_agent_name(item[1].get(old_key))
+            != canonical_agent_name(item[1].get(new_key))
+        )
     ]
 
     chain: list[tuple[datetime, dict[str, Any]]] = []
-    cursor = ""
-    for index, (event_timestamp, event) in enumerate(changes):
+    cursor = start
+    timestamps = Counter(timestamp for timestamp, _ in window)
+    for event_timestamp, event in window:
         old_value = canonical_agent_name(event.get(old_key))
         new_value = canonical_agent_name(event.get(new_key))
-        if not chain:
-            if old_value != start:
+        if old_value != cursor:
+            if not anchored and not chain:
                 # Audited history that predates the identity we start from.
                 continue
-        elif old_value != cursor:
             raise SystemExit(failure_message)
-        if any(
-            other_index != index and other_timestamp == event_timestamp
-            for other_index, (other_timestamp, _) in enumerate(changes)
-        ):
+        if timestamps[event_timestamp] > 1:
             raise SystemExit(
                 f"Cannot verify {role} reassignment: audited {role} reassignment "
                 "ordering is ambiguous."
             )
-        chain.append((event_timestamp, event))
+        if old_value != new_value:
+            chain.append((event_timestamp, event))
         cursor = new_value
 
-    if not chain or cursor != end:
+    if cursor != end or (not anchored and not chain):
         raise SystemExit(failure_message)
     return chain
 
@@ -7756,6 +7762,7 @@ def _verified_done_owner_reassignment(
             "not bind the commit owner to the current owner."
         ),
         not_before=delivered_at,
+        anchored=True,
     )
 
     # The supervisor picks a new owner/reviewer pair in one event, so the
@@ -7768,23 +7775,15 @@ def _verified_done_owner_reassignment(
     )
     chain_opened_at, first_event = chain[0]
     reviewer_at_chain_start = canonical_agent_name(first_event.get("old_reviewer"))
-    reviewer_chain: list[tuple[datetime, dict[str, Any]]] = []
-    if reviewer_at_chain_start != reviewer:
-        reviewer_chain = _walk_audited_role_chain(
-            audited,
-            role="reviewer",
-            start=reviewer_at_chain_start,
-            end=reviewer,
-            failure_message=reviewer_continuity_failure,
-            not_before=chain_opened_at,
-        )
-    elif any(
-        canonical_agent_name(event.get("old_reviewer"))
-        != canonical_agent_name(event.get("new_reviewer"))
-        for event_timestamp, event in audited
-        if event_timestamp >= chain_opened_at
-    ):
-        raise SystemExit(reviewer_continuity_failure)
+    reviewer_chain = _walk_audited_role_chain(
+        audited,
+        role="reviewer",
+        start=reviewer_at_chain_start,
+        end=reviewer,
+        failure_message=reviewer_continuity_failure,
+        not_before=chain_opened_at,
+        anchored=True,
+    )
 
     last_event = chain[-1][1]
     return {
