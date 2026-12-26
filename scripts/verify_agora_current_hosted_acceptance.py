@@ -78,6 +78,11 @@ RESTART_STORE_KEYS = (
     "governance",
     "dataset",
 )
+# .github/workflows/agora-hosted-acceptance.yml was retired with no replacement
+# workflow invoking scripts/probe_agora_hosted_service_journey.py. Keep this
+# empty so gate_03 fails closed rather than accepting unrelated workflows such
+# as .github/workflows/agora-viz-v23-hosted-proof.yml.
+SERVICE_JOURNEY_ALLOWED_WORKFLOWS: tuple[str, ...] = ()
 
 logger = logging.getLogger("verify_agora_current_hosted_acceptance")
 Transport = Callable[[str, float], tuple[int, Mapping[str, Any]]]
@@ -304,6 +309,12 @@ class AgoraHostedAcceptanceVerifier:
                 f"producer must be github-actions in {expected_repository}",
             )
         workflow = producer.get("workflow")
+        if not allowed_workflows:
+            raise AgoraAcceptanceError(
+                f"evidence.{kind}.producer",
+                f"no active producer workflow is configured for {kind}; "
+                f"workflow {workflow!r} cannot be accepted",
+            )
         if workflow not in allowed_workflows:
             raise AgoraAcceptanceError(
                 f"evidence.{kind}.producer",
@@ -599,7 +610,7 @@ class AgoraHostedAcceptanceVerifier:
             service,
             expected_repository="ajoe734/pantheon",
             expected_head_sha=self.config.expected_bff_sha,
-            allowed_workflows=(".github/workflows/agora-viz-v23-hosted-proof.yml",),
+            allowed_workflows=SERVICE_JOURNEY_ALLOWED_WORKFLOWS,
         )
         browser_run = self._verify_github_run(
             "browser",
@@ -728,7 +739,7 @@ class AgoraHostedAcceptanceVerifier:
             restart,
             expected_repository="ajoe734/pantheon",
             expected_head_sha=self.config.expected_bff_sha,
-            allowed_workflows=(".github/workflows/nonprod-deploy.yml", ".github/workflows/agora-viz-v23-hosted-proof.yml"),
+            allowed_workflows=(".github/workflows/nonprod-deploy.yml",),
         )
         stores = _mapping(restart.get("store_backends"), "gate_05.store_backends")
         before = _mapping(restart.get("before_restart"), "gate_05.before_restart")

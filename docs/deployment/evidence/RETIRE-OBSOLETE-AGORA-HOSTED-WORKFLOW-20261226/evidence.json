@@ -1,7 +1,10 @@
 {
   "task_id": "RETIRE-OBSOLETE-AGORA-HOSTED-WORKFLOW-20261226",
-  "owner": "Antigravity2",
+  "owner": "Antigravity",
   "reviewer": "Claude2",
+  "pr": 9357,
+  "prior_reopened_head": "8cef4cfa3c5efca8f2baaa7d3ed3e8f866c4a8eb",
+  "dev_merge_commit": "86b5d7af52123d66f53b73f7ccfece8e4389b99e",
   "problem_register_class": "RC1 / dead-path retirement",
   "retired_workflow": ".github/workflows/agora-hosted-acceptance.yml",
   "superseding_workflow": ".github/workflows/agora-viz-v23-hosted-proof.yml",
@@ -10,6 +13,78 @@
     "new_writers": [],
     "manifest_sync_required": false
   },
+  "counterexample_verification": {
+    "v23_proof_run": {
+      "repository": "ajoe734/pantheon",
+      "workflow": ".github/workflows/agora-viz-v23-hosted-proof.yml",
+      "run_id": 51922719732,
+      "head_sha": "c1731848bea8e8b0ad6e5abda1e2d7d76c631444",
+      "status": "completed",
+      "conclusion": "success",
+      "html_url": "https://github.com/ajoe734/pantheon/actions/runs/51922719732",
+      "artifact": {
+        "id": 17902761849,
+        "name": "agora-viz-v23-hosted-proof-51922719732-1",
+        "size_in_bytes": 7743
+      }
+    },
+    "rejected_surfaces": [
+      "scripts/verify_agora_current_hosted_acceptance.py gate_03_agora_product_journey (service_journey): SERVICE_JOURNEY_ALLOWED_WORKFLOWS is () and fails closed with 'no active producer workflow is configured for service_journey'",
+      "scripts/verify_agora_current_hosted_acceptance.py gate_05_restart_persistence_readback (restart): allowed_workflows keeps only '.github/workflows/nonprod-deploy.yml' and rejects v2.3 with 'is not an accepted producer for restart'",
+      "scripts/verify_product_functional_closure.py gate_04_authenticated_product_journeys (agora): ALLOWED_PRODUCER_WORKFLOWS['agora'] drops v2.3 and retired entries, keeping only verified original legitimate workflows and rejecting v2.3 with 'is not an accepted producer for agora'"
+    ],
+    "positive_v23_coverage_preserved": "scripts/test_run_agora_viz_v23_hosted_proof.py and scripts/test_verify_agora_viz_v22_hosted_acceptance.py (with acceptance/inventory checks) passed 555/555 (1 skipped)."
+  },
+  "ci_repro_51936871309": {
+    "run_id": 51936871309,
+    "run_attempt": 1,
+    "head_sha": "8cef4cfa3c5efca8f2baaa7d3ed3e8f866c4a8eb",
+    "job_id": 160578813576,
+    "step_number": 25,
+    "step_name": "Run delivery diagnostics and exit-status regressions",
+    "ci_summary": "1 failed, 1443 passed, 2 skipped, 2 deselected, 1 warning, 79 subtests passed in 324.52s",
+    "first_failing_assertion": {
+      "test": "scripts/test_dev_environment_lease_guard.py::test_root_47959867093_guard_ends_deploy_when_unextended_heartbeat_hits_12min_quota_403",
+      "location": "scripts/test_dev_environment_lease_guard.py:1000",
+      "error": "AssertionError: assert 'guarded_command_failed' == 'lost'"
+    },
+    "local_isolated_repro": {
+      "command": ".venv-pantheon/bin/python3 -m pytest -q scripts/test_dev_environment_lease_guard.py::test_root_47959867093_guard_ends_deploy_when_unextended_heartbeat_hits_12min_quota_403",
+      "exit_code": 0,
+      "result": "1 passed in 2.74s"
+    },
+    "local_full_step25_repro": {
+      "raw_run": {
+        "suite": "branch-ci.yml:663-686 step 25 (Run delivery diagnostics and exit-status regressions)",
+        "exit_code": 1,
+        "result": "24 failed, 1420 passed, 2 skipped, 2 deselected, 1 warning, 79 subtests passed in 2154.96s (0:35:54)",
+        "lease_and_lease_guard_summary": "All 87 collected tests across scripts/test_dev_environment_lease.py and scripts/test_dev_environment_lease_guard.py passed (0 failures, 0 errors).",
+        "failure_attribution": "All 24 failures were solely in untouched scripts/test_dev_remote_guarded_exec.py at scripts/dev_remote_guarded_exec.py:76 ('unsafe input file', info.st_mode & 0o022) because host worker umask 0002 checked out git-tracked 100644 scripts/dev_remote_watchdog.py as 0664."
+      },
+      "watchdog_mode_0644_rerun": {
+        "command": "chmod 0644 scripts/dev_remote_watchdog.py && .venv-pantheon/bin/python3 -m pytest -q scripts/test_dev_remote_guarded_exec.py",
+        "exit_code": 0,
+        "result": "77 passed in 59.44s",
+        "git_status_watchdog": "clean (tracked mode 100644, zero git diff)"
+      }
+    },
+    "attribution": "Pre-existing out-of-scope timing race tracked in docs/operations/problem-register.md:1221 (first observed on PR #8797). Neither scripts/test_dev_environment_lease_guard.py nor scripts/run_with_dev_environment_lease.sh is touched by this PR."
+  },
+  "residual_findings": [
+    {
+      "id": "LEASE-GUARD-QUOTA-403-RACE",
+      "path": "scripts/test_dev_environment_lease_guard.py:1000",
+      "related_script": "scripts/run_with_dev_environment_lease.sh",
+      "problem_register_ref": "docs/operations/problem-register.md:1221",
+      "disposition": "Pre-existing timing race outside declared task artifacts; left untouched. Observed in Branch CI Gate run 51936871309/1 job 160578813576 step 25 ('guarded_command_failed' vs 'lost')."
+    },
+    {
+      "id": "WORKER-UMASK-0002-WATCHDOG-MODE",
+      "path": "scripts/dev_remote_guarded_exec.py:76",
+      "related_script": "scripts/dev_remote_watchdog.py",
+      "disposition": "Outside declared task artifacts; left untouched (mode restored locally to tracked 100644 via chmod 0644 for verification, zero git diff). Host auto-worker umask 0002 checks out git-tracked 100644 scripts/dev_remote_watchdog.py as 0664, tripping _read_regular info.st_mode & 0o022 (called at scripts/dev_remote_guarded_exec.py:236) and causing 24 failures in scripts/test_dev_remote_guarded_exec.py during local step-25 reproduction; rerunning after chmod 0644 passed 77/77 in 59.44s."
+    }
+  ],
   "changes": [
     {
       "path": ".github/workflows/agora-hosted-acceptance.yml",
@@ -19,32 +94,32 @@
     {
       "path": "scripts/probe_agora_hosted_service_journey.py",
       "action": "modified",
-      "summary": "Updated WORKFLOW_PATH from .github/workflows/agora-hosted-acceptance.yml to .github/workflows/agora-viz-v23-hosted-proof.yml."
+      "summary": "Removed WORKFLOW_PATH and producer.workflow stamping from run() and restart_evidence() so the probe does not falsely claim .github/workflows/agora-viz-v23-hosted-proof.yml provenance now that no active workflow invokes it."
     },
     {
       "path": "scripts/test_probe_agora_hosted_service_journey.py",
       "action": "modified",
-      "summary": "Asserted producer.workflow equals .github/workflows/agora-viz-v23-hosted-proof.yml, verified retired workflow file is absent, and updated workflow contract checks to verify active v2.3 workflow enforces dev environment, refs/heads/dev, .be-repo exact SHA, lease wrapper, TARGET_ENV: dev, pinned direct SSH, no gcloud compute ssh, and upload-artifact@v4."
+      "summary": "Asserted producer omits workflow and artifacts/source contain neither agora-viz-v23-hosted-proof.yml nor agora-hosted-acceptance.yml; added test_probe_does_not_claim_v23_or_retired_workflow_provenance; kept absence assertion and active v2.3 workflow contract checks including scripts/run_agora_viz_v23_hosted_proof.py presence and probe_agora_hosted_service_journey.py absence."
     },
     {
       "path": "scripts/verify_agora_current_hosted_acceptance.py",
       "action": "modified",
-      "summary": "Replaced .github/workflows/agora-hosted-acceptance.yml with .github/workflows/agora-viz-v23-hosted-proof.yml in gate_03 service_run and gate_05 restart allowed_workflows; removed retired workflow from gate_03 browser_run and gate_06 rollback allowed_workflows."
+      "summary": "Added empty SERVICE_JOURNEY_ALLOWED_WORKFLOWS = () and explicit fail-closed check in _verify_github_run when allowed_workflows is empty; wired gate_03 service_run to SERVICE_JOURNEY_ALLOWED_WORKFLOWS without retiring the journey requirement; kept only .github/workflows/nonprod-deploy.yml for gate_05 restart; dropped retired workflow from gate_03 browser_run and gate_06 rollback."
     },
     {
       "path": "scripts/test_verify_agora_current_hosted_acceptance.py",
       "action": "modified",
-      "summary": "Updated service_journey fixture/transport to .github/workflows/agora-viz-v23-hosted-proof.yml and browser fixture/transport to .github/workflows/pantheon-integration-gate.yml; added test_retired_agora_hosted_acceptance_workflow_is_rejected."
+      "summary": "Replaced v2.3 fixture with test-only placeholder workflow monkeypatched only in the 3 downstream aggregator/profile/head-mismatch tests; added production-default fail-closed test, isolated v2.3 run 51922719732 counterexample rejections for service_journey and restart, and parametrized retired-workflow rejection tests for service_journey, browser, restart, and rollback."
     },
     {
       "path": "scripts/verify_product_functional_closure.py",
       "action": "modified",
-      "summary": "Replaced retired agora-hosted-acceptance.yml and agora-hosted-service-proof.yml entries in ALLOWED_PRODUCER_WORKFLOWS['agora'] with .github/workflows/agora-viz-v23-hosted-proof.yml and agora-viz-v23-hosted-proof.yml."
+      "summary": "Dropped retired agora-hosted-acceptance.yml and agora-hosted-service-proof.yml and removed mistaken agora-viz-v23-hosted-proof.yml entries from ALLOWED_PRODUCER_WORKFLOWS['agora'], leaving only verified original legitimate workflows."
     },
     {
       "path": "scripts/test_verify_product_functional_closure.py",
       "action": "modified",
-      "summary": "Updated agora producer fixture and mocked GitHub Actions run 12346 to ajoe734/pantheon / agora-viz-v23-hosted-proof.yml / BFF_SHA; added test_gate_04_agora_retired_workflow_rejected."
+      "summary": "Restored agora fixture and run 12346 to ajoe734/execute-plans / pantheon-integration-gate.yml / FE_SHA; parametrized test_gate_04_agora_retired_workflow_rejected over all 4 retired names; added test_gate_04_agora_v23_hosted_proof_run_51922719732_rejected proving gates 01-03 pass and gate_04 fails closed at exact SHA c1731848bea8e8b0ad6e5abda1e2d7d76c631444."
     },
     {
       "path": "scripts/test_dev_environment_lease_deploy_contract.py",
@@ -59,43 +134,43 @@
   ],
   "verification": [
     {
-      "command": ".venv-pantheon/bin/python3 -m pytest -q scripts/test_verify_product_functional_closure.py scripts/test_probe_agora_hosted_service_journey.py scripts/test_verify_agora_current_hosted_acceptance.py scripts/test_dev_direct_ssh_workflow_contract.py scripts/test_acceptance_workflows_truthful.py scripts/test_run_agora_viz_v23_hosted_proof.py scripts/test_ci_test_inventory.py",
+      "command": ".venv-pantheon/bin/python3 -m pytest -q scripts/test_probe_agora_hosted_service_journey.py scripts/test_verify_agora_current_hosted_acceptance.py scripts/test_verify_product_functional_closure.py scripts/test_dev_direct_ssh_workflow_contract.py",
       "exit_code": 0,
-      "result": "496 passed, 1 skipped in 46.95s"
+      "result": "150 passed in 33.98s"
+    },
+    {
+      "command": ".venv-pantheon/bin/python3 -m pytest -q scripts/test_run_agora_viz_v23_hosted_proof.py scripts/test_verify_agora_viz_v22_hosted_acceptance.py scripts/test_acceptance_workflows_truthful.py scripts/test_ci_test_inventory.py",
+      "exit_code": 0,
+      "result": "555 passed, 1 skipped in 125.09s (0:02:05)"
     },
     {
       "command": ".venv-pantheon/bin/python3 -m pytest -q scripts/test_dev_environment_lease_deploy_contract.py",
       "exit_code": 0,
-      "result": "318 passed in 112.06s (0:01:52)"
+      "result": "318 passed in 268.67s (0:04:28)"
     },
     {
-      "command": ".venv-pantheon/bin/python3 -m pytest -q -rs scripts/test_verify_agora_current_hosted_acceptance.py scripts/test_probe_agora_hosted_service_journey.py scripts/test_dev_direct_ssh_workflow_contract.py",
-      "exit_code": 0,
-      "result": "30 passed in 2.95s"
+      "command": "branch-ci.yml:663-686 step 25 delivery diagnostics and exit-status regressions (raw worktree under host umask 0002)",
+      "exit_code": 1,
+      "result": "24 failed, 1420 passed, 2 skipped, 2 deselected, 1 warning, 79 subtests passed in 2154.96s (0:35:54); all 87 lease/lease-guard tests passed; all 24 failures solely in untouched scripts/test_dev_remote_guarded_exec.py due to scripts/dev_remote_watchdog.py checked out 0664"
     },
     {
-      "command": "python3 scripts/check_test_wall_clock.py check && python3 -m py_compile scripts/verify_product_functional_closure.py scripts/test_verify_product_functional_closure.py scripts/probe_agora_hosted_service_journey.py scripts/test_probe_agora_hosted_service_journey.py scripts/verify_agora_current_hosted_acceptance.py scripts/test_verify_agora_current_hosted_acceptance.py scripts/test_dev_environment_lease_deploy_contract.py scripts/test_dev_direct_ssh_workflow_contract.py",
+      "command": "chmod 0644 scripts/dev_remote_watchdog.py && .venv-pantheon/bin/python3 -m pytest -q scripts/test_dev_remote_guarded_exec.py",
       "exit_code": 0,
-      "result": "test wall-clock check: ok; PY_COMPILE_OK"
+      "result": "77 passed in 59.44s (zero git diff on scripts/dev_remote_watchdog.py)"
     },
     {
-      "command": ".venv-pantheon/bin/python3 -c 'import yaml, pathlib; doc=yaml.safe_load(pathlib.Path(\".github/workflows/agora-viz-v23-hosted-proof.yml\").read_text()); print(\"YAML_OK jobs:\", list(doc[\"jobs\"]))'",
+      "command": "python3 scripts/check_test_wall_clock.py check && python3 -m py_compile scripts/verify_product_functional_closure.py scripts/test_verify_product_functional_closure.py scripts/probe_agora_hosted_service_journey.py scripts/test_probe_agora_hosted_service_journey.py scripts/verify_agora_current_hosted_acceptance.py scripts/test_verify_agora_current_hosted_acceptance.py scripts/test_dev_environment_lease_deploy_contract.py scripts/test_dev_direct_ssh_workflow_contract.py && .venv-pantheon/bin/python3 -c 'import yaml, pathlib; doc=yaml.safe_load(pathlib.Path(\".github/workflows/agora-viz-v23-hosted-proof.yml\").read_text()); print(\"YAML_OK jobs:\", list(doc[\"jobs\"]))' && git diff --check",
       "exit_code": 0,
-      "result": "YAML_OK jobs: ['hosted-proof']"
+      "result": "test wall-clock check: ok; YAML_OK jobs: ['hosted-proof']; diff check clean"
     },
     {
-      "command": "git grep -n \"agora-hosted-acceptance\\|agora-hosted-service-proof\" -- ':!docs/'",
+      "command": "git grep -n \"agora-hosted-acceptance\\|agora-hosted-service-proof\\|agora-viz-v23-hosted-proof\" -- ':!docs/'",
       "exit_code": 0,
-      "result": "Zero dangling workflow references outside docs/. Remaining matches are explicit absence assertions (scripts/test_dev_direct_ssh_workflow_contract.py:49, scripts/test_probe_agora_hosted_service_journey.py:197), negative rejection tests (scripts/test_verify_agora_current_hosted_acceptance.py:383, scripts/test_verify_product_functional_closure.py:1396,1403), and HTTP User-Agent identifier (scripts/verify_agora_current_hosted_acceptance.py:123)."
-    },
-    {
-      "command": "git diff --check",
-      "exit_code": 0,
-      "result": "clean"
+      "result": "Zero dangling workflow references outside docs/. Remaining retired-workflow matches are explicit absence assertions, negative rejection tests, a rationale comment (verify_agora_current_hosted_acceptance.py:81), and the HTTP User-Agent identifier (verify_agora_current_hosted_acceptance.py:128). Remaining v2.3 matches are v2.3's own workflow/tests, direct-SSH/lease workflow contracts, and negative counterexample assertions."
     }
   ],
   "notes": [
-    "scripts/verify_agora_current_hosted_acceptance.py:123 retains HTTP User-Agent 'pantheon-agora-hosted-acceptance/1' because it is the script's HTTP identity string, not a workflow path.",
+    "scripts/verify_agora_current_hosted_acceptance.py:128 retains HTTP User-Agent 'pantheon-agora-hosted-acceptance/1' because it is the script's HTTP identity string, not a workflow path.",
     "Historical records and audit docs under docs/ (including docs/operations/problem-register.md) are outside the declared task artifact scope and were left untouched.",
     "docs/operations/storage-manifest.json is untouched; no new persistent writers were introduced (manifest_sync_required=false)."
   ]

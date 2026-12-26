@@ -20,6 +20,8 @@ FE_SHA = "f" * 40
 BFF_SHA = "b" * 40
 FE_URL = "https://pantheon-fe.example.test"
 BFF_URL = "https://pantheon-bff.example.test"
+V23_PROOF_RUN_ID = "51922719732"
+V23_PROOF_HEAD_SHA = "c1731848bea8e8b0ad6e5abda1e2d7d76c631444"
 
 
 def _timestamp(*, age_seconds: int = 0) -> str:
@@ -67,8 +69,8 @@ def _write_evidence_files(root: Path) -> dict[str, Path]:
         },
         "producer": {
             "kind": "github-actions",
-            "repository": "ajoe734/pantheon",
-            "workflow": "agora-viz-v23-hosted-proof.yml",
+            "repository": "ajoe734/execute-plans",
+            "workflow": "pantheon-integration-gate.yml",
             "run_id": "12346",
         },
     }
@@ -415,11 +417,11 @@ def _transport(
             workflow="nonprod-deploy.yml",
             head_sha=BFF_SHA,
         ),
-        f"https://api.github.com/repos/ajoe734/pantheon/actions/runs/12346": _github_run(
-            repository="ajoe734/pantheon",
+        f"https://api.github.com/repos/ajoe734/execute-plans/actions/runs/12346": _github_run(
+            repository="ajoe734/execute-plans",
             run_id="12346",
-            workflow="agora-viz-v23-hosted-proof.yml",
-            head_sha=BFF_SHA,
+            workflow="pantheon-integration-gate.yml",
+            head_sha=FE_SHA,
         ),
         f"https://api.github.com/repos/ajoe734/execute-plans/actions/runs/12347": _github_run(
             repository="ajoe734/execute-plans",
@@ -513,11 +515,12 @@ def _config(
     tmp_path: Path,
     paths: Mapping[str, Path],
     *,
+    bff_sha: str = BFF_SHA,
     strict: bool = False,
     profile: str = "hosted-functional",
 ) -> AcceptanceConfig:
     return AcceptanceConfig(
-        expected_bff_sha=BFF_SHA,
+        expected_bff_sha=bff_sha,
         expected_fe_sha=FE_SHA,
         l12_evidence=paths.get("l12"),
         agora_evidence=paths.get("agora"),
@@ -1390,18 +1393,27 @@ def test_gate_04_journey_missing_producer_fails(tmp_path: Path) -> None:
     assert "must declare a successful GitHub Actions producer" in str(gate_04.error)
 
 
-def test_gate_04_agora_retired_workflow_rejected(tmp_path: Path) -> None:
+@pytest.mark.parametrize(
+    "retired_workflow",
+    [
+        "agora-hosted-acceptance.yml",
+        ".github/workflows/agora-hosted-acceptance.yml",
+        "agora-hosted-service-proof.yml",
+        ".github/workflows/agora-hosted-service-proof.yml",
+    ],
+)
+def test_gate_04_agora_retired_workflow_rejected(tmp_path: Path, retired_workflow: str) -> None:
     paths = _write_evidence_files(tmp_path)
     agora = json.loads(paths["agora"].read_text())
-    agora["producer"]["workflow"] = "agora-hosted-acceptance.yml"
+    agora["producer"]["workflow"] = retired_workflow
     paths["agora"].write_text(json.dumps(agora), encoding="utf-8")
 
     retired_run = {
-        "https://api.github.com/repos/ajoe734/pantheon/actions/runs/12346": _github_run(
-            repository="ajoe734/pantheon",
+        "https://api.github.com/repos/ajoe734/execute-plans/actions/runs/12346": _github_run(
+            repository="ajoe734/execute-plans",
             run_id="12346",
-            workflow="agora-hosted-acceptance.yml",
-            head_sha=BFF_SHA,
+            workflow=retired_workflow,
+            head_sha=FE_SHA,
         )
     }
     verifier = ProductFunctionalClosureVerifier(
@@ -1412,6 +1424,78 @@ def test_gate_04_agora_retired_workflow_rejected(tmp_path: Path) -> None:
     assert report.overall_status == "FAILED"
     gate_04 = next(r for r in report.gate_results if r.gate_id == "gate_04_authenticated_product_journeys")
     assert gate_04.status == "FAILED"
+    assert "is not an accepted producer for agora" in str(gate_04.error)
+
+
+@pytest.mark.parametrize(
+    "v23_workflow",
+    [
+        ".github/workflows/agora-viz-v23-hosted-proof.yml",
+        "agora-viz-v23-hosted-proof.yml",
+    ],
+)
+def test_gate_04_agora_v23_hosted_proof_run_51922719732_rejected(
+    tmp_path: Path, v23_workflow: str
+) -> None:
+    paths = _write_evidence_files(tmp_path)
+    for path in paths.values():
+        raw = path.read_text(encoding="utf-8")
+        if BFF_SHA in raw:
+            path.write_text(raw.replace(BFF_SHA, V23_PROOF_HEAD_SHA), encoding="utf-8")
+    agora = json.loads(paths["agora"].read_text(encoding="utf-8"))
+    agora["producer"] = {
+        "kind": "github-actions",
+        "repository": "ajoe734/pantheon",
+        "workflow": v23_workflow,
+        "run_id": V23_PROOF_RUN_ID,
+    }
+    paths["agora"].write_text(json.dumps(agora), encoding="utf-8")
+
+    runs_override = {
+        "https://api.github.com/repos/ajoe734/pantheon/actions/runs/12345": _github_run(
+            repository="ajoe734/pantheon",
+            run_id="12345",
+            workflow="nonprod-deploy.yml",
+            head_sha=V23_PROOF_HEAD_SHA,
+        ),
+        f"https://api.github.com/repos/ajoe734/pantheon/actions/runs/{V23_PROOF_RUN_ID}": _github_run(
+            repository="ajoe734/pantheon",
+            run_id=V23_PROOF_RUN_ID,
+            workflow=".github/workflows/agora-viz-v23-hosted-proof.yml",
+            head_sha=V23_PROOF_HEAD_SHA,
+        ),
+        "https://api.github.com/repos/ajoe734/pantheon/actions/runs/12349": _github_run(
+            repository="ajoe734/pantheon",
+            run_id="12349",
+            workflow="nonprod-deploy.yml",
+            head_sha=V23_PROOF_HEAD_SHA,
+        ),
+        "https://api.github.com/repos/ajoe734/pantheon/actions/runs/12353": _github_run(
+            repository="ajoe734/pantheon",
+            run_id="12353",
+            workflow="nonprod-deploy.yml",
+            head_sha=V23_PROOF_HEAD_SHA,
+        ),
+    }
+    verifier = ProductFunctionalClosureVerifier(
+        _config(tmp_path, paths, bff_sha=V23_PROOF_HEAD_SHA),
+        transport=_transport(
+            manifest_bff_sha=V23_PROOF_HEAD_SHA,
+            runtime_bff_sha=V23_PROOF_HEAD_SHA,
+            github_runs_override=runs_override,
+        ),
+    )
+    report = verifier.run_full_acceptance()
+    assert report.overall_status == "FAILED"
+    gate_01 = next(r for r in report.gate_results if r.gate_id == "gate_01_manifest_exact_pair")
+    gate_02 = next(r for r in report.gate_results if r.gate_id == "gate_02_source_manual_only_readiness")
+    gate_03 = next(r for r in report.gate_results if r.gate_id == "gate_03_paper_runtime_execution")
+    gate_04 = next(r for r in report.gate_results if r.gate_id == "gate_04_authenticated_product_journeys")
+    assert gate_01.status == "PASSED"
+    assert gate_02.status == "PASSED"
+    assert gate_03.status == "PASSED"
+    assert gate_04.status == "FAILED"
+    assert "is not an accepted producer for agora" in str(gate_04.error)
 
 
 def test_gate_04_journey_producer_repo_invalid_fails(tmp_path: Path) -> None:

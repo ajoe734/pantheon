@@ -8,12 +8,14 @@ from typing import Any, Mapping
 
 import pytest
 
+import scripts.verify_agora_current_hosted_acceptance as verifier_module
 from scripts.verify_agora_current_hosted_acceptance import (
     AcceptanceConfig,
     AgoraAcceptanceError,
     AgoraHostedAcceptanceVerifier,
     LINEAGE_KEYS,
     NEGATIVE_CONTROL_KEYS,
+    SERVICE_JOURNEY_ALLOWED_WORKFLOWS,
     SERVICE_STAGE_IDS,
 )
 
@@ -22,6 +24,10 @@ FE_SHA = "f" * 40
 BFF_SHA = "b" * 40
 FE_URL = "https://frontend.example.test"
 BFF_URL = "https://bff.example.test"
+TEST_SERVICE_JOURNEY_WORKFLOW = ".github/workflows/test-only-agora-service-journey.yml"
+V23_PROOF_RUN_ID = 51922719732
+V23_PROOF_HEAD_SHA = "c1731848bea8e8b0ad6e5abda1e2d7d76c631444"
+V23_PROOF_WORKFLOW = ".github/workflows/agora-viz-v23-hosted-proof.yml"
 
 
 def _timestamp(*, age_seconds: int = 0) -> str:
@@ -29,7 +35,14 @@ def _timestamp(*, age_seconds: int = 0) -> str:
     return value.replace(microsecond=0).isoformat().replace("+00:00", "Z")
 
 
-def _common(kind: str, run_id: int, repository: str, workflow: str) -> dict[str, Any]:
+def _common(
+    kind: str,
+    run_id: int,
+    repository: str,
+    workflow: str,
+    *,
+    bff_sha: str = BFF_SHA,
+) -> dict[str, Any]:
     return {
         "schema_version": f"pantheon.agora.hosted-{kind.replace('_', '-')}-evidence.v1",
         "result": "passed",
@@ -37,7 +50,7 @@ def _common(kind: str, run_id: int, repository: str, workflow: str) -> dict[str,
         "observed_at": _timestamp(),
         "artifact_digest_sha256": "d" * 64,
         "exact_pair": {
-            "backend_sha": BFF_SHA,
+            "backend_sha": bff_sha,
             "frontend_sha": FE_SHA,
             "bff_url": BFF_URL,
             "fe_url": FE_URL,
@@ -51,12 +64,21 @@ def _common(kind: str, run_id: int, repository: str, workflow: str) -> dict[str,
     }
 
 
-def _write_artifacts(root: Path) -> dict[str, Path]:
+def _write_artifacts(
+    root: Path,
+    *,
+    bff_sha: str = BFF_SHA,
+    service_workflow: str = TEST_SERVICE_JOURNEY_WORKFLOW,
+    service_run_id: int = 101,
+    restart_workflow: str = ".github/workflows/nonprod-deploy.yml",
+    restart_run_id: int = 103,
+) -> dict[str, Path]:
     service = _common(
         "service_journey",
-        101,
+        service_run_id,
         "ajoe734/pantheon",
-        ".github/workflows/agora-viz-v23-hosted-proof.yml",
+        service_workflow,
+        bff_sha=bff_sha,
     )
     service.update(
         {
@@ -77,6 +99,7 @@ def _write_artifacts(root: Path) -> dict[str, Path]:
         102,
         "ajoe734/execute-plans",
         ".github/workflows/pantheon-integration-gate.yml",
+        bff_sha=bff_sha,
     )
     browser["viewports"] = [
         {
@@ -91,9 +114,10 @@ def _write_artifacts(root: Path) -> dict[str, Path]:
     ]
     restart = _common(
         "restart",
-        103,
+        restart_run_id,
         "ajoe734/pantheon",
-        ".github/workflows/nonprod-deploy.yml",
+        restart_workflow,
+        bff_sha=bff_sha,
     )
     restart.update(
         {
@@ -104,7 +128,7 @@ def _write_artifacts(root: Path) -> dict[str, Path]:
                 "instance_id": "container-after",
                 "resource_ids": {"workshop_id": "ws-1"},
                 "ready": True,
-                "deployment_sha": BFF_SHA,
+                "deployment_sha": bff_sha,
             },
             "data_loss_detected": False,
             "corruption_detected": False,
@@ -115,6 +139,7 @@ def _write_artifacts(root: Path) -> dict[str, Path]:
         104,
         "ajoe734/execute-plans",
         ".github/workflows/pantheon-dev-fe-deploy.yml",
+        bff_sha=bff_sha,
     )
     rollback.update(
         {
@@ -175,8 +200,17 @@ def _transport(
     manifest_bff_sha: str = BFF_SHA,
     runtime_bff_sha: str = BFF_SHA,
     github_head_overrides: Mapping[int, str] | None = None,
+    github_runs_override: Mapping[int, tuple[str, str, str]] | None = None,
 ):
     overrides = dict(github_head_overrides or {})
+    run_details: dict[int, tuple[str, str, str]] = {
+        101: ("ajoe734/pantheon", TEST_SERVICE_JOURNEY_WORKFLOW, manifest_bff_sha),
+        102: ("ajoe734/execute-plans", ".github/workflows/pantheon-integration-gate.yml", fe_sha),
+        103: ("ajoe734/pantheon", ".github/workflows/nonprod-deploy.yml", manifest_bff_sha),
+        104: ("ajoe734/execute-plans", ".github/workflows/pantheon-dev-fe-deploy.yml", fe_sha),
+    }
+    if github_runs_override:
+        run_details.update(github_runs_override)
 
     def transport(url: str, _timeout: float) -> tuple[int, Mapping[str, Any]]:
         if url == f"{FE_URL}/deployment.json":
@@ -215,12 +249,7 @@ def _transport(
             parts = url.removeprefix(prefix).split("/actions/runs/")
             repository, run_id_raw = parts
             run_id = int(run_id_raw)
-            details = {
-                101: ("ajoe734/pantheon", ".github/workflows/agora-viz-v23-hosted-proof.yml", BFF_SHA),
-                102: ("ajoe734/execute-plans", ".github/workflows/pantheon-integration-gate.yml", FE_SHA),
-                103: ("ajoe734/pantheon", ".github/workflows/nonprod-deploy.yml", BFF_SHA),
-                104: ("ajoe734/execute-plans", ".github/workflows/pantheon-dev-fe-deploy.yml", FE_SHA),
-            }[run_id]
+            details = run_details[run_id]
             assert repository == details[0]
             return 200, {
                 "status": "completed",
@@ -238,11 +267,12 @@ def _config(
     tmp_path: Path,
     paths: Mapping[str, Path],
     *,
+    bff_sha: str = BFF_SHA,
     strict: bool = False,
     profile: str = "privileged",
 ) -> AcceptanceConfig:
     return AcceptanceConfig(
-        expected_bff_sha=BFF_SHA,
+        expected_bff_sha=bff_sha,
         expected_fe_sha=FE_SHA,
         service_journey_evidence=paths["service_journey"],
         browser_evidence=paths["browser"],
@@ -256,7 +286,10 @@ def _config(
     )
 
 
-def test_real_hosted_acceptance_passes_only_with_all_live_and_run_evidence(tmp_path: Path) -> None:
+def test_real_hosted_acceptance_passes_only_with_all_live_and_run_evidence(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(verifier_module, "SERVICE_JOURNEY_ALLOWED_WORKFLOWS", (TEST_SERVICE_JOURNEY_WORKFLOW,))
     paths = _write_artifacts(tmp_path)
     report = AgoraHostedAcceptanceVerifier(_config(tmp_path, paths), transport=_transport()).run_full_acceptance()
 
@@ -276,7 +309,10 @@ def test_real_hosted_acceptance_passes_only_with_all_live_and_run_evidence(tmp_p
     assert json.loads((tmp_path / "output" / "evidence.json").read_text())["overall_status"] == "PASSED"
 
 
-def test_hosted_functional_profile_does_not_require_independent_reviewer(tmp_path: Path) -> None:
+def test_hosted_functional_profile_does_not_require_independent_reviewer(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(verifier_module, "SERVICE_JOURNEY_ALLOWED_WORKFLOWS", (TEST_SERVICE_JOURNEY_WORKFLOW,))
     paths = _write_artifacts(tmp_path)
     service = json.loads(paths["service_journey"].read_text())
     service["authentication"].pop("independent_reviewer_subject")
@@ -351,7 +387,10 @@ def test_stale_evidence_fails_closed(tmp_path: Path) -> None:
     assert "freshness window" in str(gate.error)
 
 
-def test_github_run_head_must_match_exact_pair(tmp_path: Path) -> None:
+def test_github_run_head_must_match_exact_pair(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(verifier_module, "SERVICE_JOURNEY_ALLOWED_WORKFLOWS", (TEST_SERVICE_JOURNEY_WORKFLOW,))
     paths = _write_artifacts(tmp_path)
     report = AgoraHostedAcceptanceVerifier(
         _config(tmp_path, paths),
@@ -377,11 +416,9 @@ def test_restart_requires_a_different_runtime_instance_and_exact_readback(tmp_pa
     assert "actual restart" in str(gate.error)
 
 
-def test_retired_agora_hosted_acceptance_workflow_is_rejected(tmp_path: Path) -> None:
+def test_service_journey_fails_closed_without_active_producer_workflow(tmp_path: Path) -> None:
+    assert SERVICE_JOURNEY_ALLOWED_WORKFLOWS == ()
     paths = _write_artifacts(tmp_path)
-    service = json.loads(paths["service_journey"].read_text())
-    service["producer"]["workflow"] = ".github/workflows/agora-hosted-acceptance.yml"
-    paths["service_journey"].write_text(json.dumps(service), encoding="utf-8")
 
     report = AgoraHostedAcceptanceVerifier(
         _config(tmp_path, paths),
@@ -389,6 +426,97 @@ def test_retired_agora_hosted_acceptance_workflow_is_rejected(tmp_path: Path) ->
     ).run_full_acceptance()
 
     gate = next(result for result in report.gate_results if result.gate_id == "gate_03_agora_product_journey")
+    assert gate.status == "FAILED"
+    assert "no active producer workflow is configured for service_journey" in str(gate.error)
+    assert report.overall_status == "FAILED"
+    assert report.exact_pair["deployment_profile"] == "unaccepted"
+
+
+def test_v23_hosted_proof_run_51922719732_is_rejected_for_service_journey(tmp_path: Path) -> None:
+    paths = _write_artifacts(
+        tmp_path,
+        bff_sha=V23_PROOF_HEAD_SHA,
+        service_workflow=V23_PROOF_WORKFLOW,
+        service_run_id=V23_PROOF_RUN_ID,
+    )
+    report = AgoraHostedAcceptanceVerifier(
+        _config(tmp_path, paths, bff_sha=V23_PROOF_HEAD_SHA),
+        transport=_transport(
+            manifest_bff_sha=V23_PROOF_HEAD_SHA,
+            runtime_bff_sha=V23_PROOF_HEAD_SHA,
+            github_runs_override={
+                V23_PROOF_RUN_ID: ("ajoe734/pantheon", V23_PROOF_WORKFLOW, V23_PROOF_HEAD_SHA),
+            },
+        ),
+    ).run_full_acceptance()
+
+    gate_01 = next(result for result in report.gate_results if result.gate_id == "gate_01_manifest_exact_pair")
+    gate_02 = next(result for result in report.gate_results if result.gate_id == "gate_02_readiness_and_liveness")
+    gate_03 = next(result for result in report.gate_results if result.gate_id == "gate_03_agora_product_journey")
+    assert gate_01.status == "PASSED"
+    assert gate_02.status == "PASSED"
+    assert gate_03.status == "FAILED"
+    assert "no active producer workflow" in str(gate_03.error)
+    assert report.overall_status == "FAILED"
+
+
+def test_v23_hosted_proof_run_51922719732_is_rejected_for_restart(tmp_path: Path) -> None:
+    paths = _write_artifacts(
+        tmp_path,
+        bff_sha=V23_PROOF_HEAD_SHA,
+        restart_workflow=V23_PROOF_WORKFLOW,
+        restart_run_id=V23_PROOF_RUN_ID,
+    )
+    report = AgoraHostedAcceptanceVerifier(
+        _config(tmp_path, paths, bff_sha=V23_PROOF_HEAD_SHA),
+        transport=_transport(
+            manifest_bff_sha=V23_PROOF_HEAD_SHA,
+            runtime_bff_sha=V23_PROOF_HEAD_SHA,
+            github_runs_override={
+                V23_PROOF_RUN_ID: ("ajoe734/pantheon", V23_PROOF_WORKFLOW, V23_PROOF_HEAD_SHA),
+            },
+        ),
+    ).run_full_acceptance()
+
+    gate_01 = next(result for result in report.gate_results if result.gate_id == "gate_01_manifest_exact_pair")
+    gate_02 = next(result for result in report.gate_results if result.gate_id == "gate_02_readiness_and_liveness")
+    gate_05 = next(result for result in report.gate_results if result.gate_id == "gate_05_restart_persistence_readback")
+    assert gate_01.status == "PASSED"
+    assert gate_02.status == "PASSED"
+    assert gate_05.status == "FAILED"
+    assert "is not an accepted producer for restart" in str(gate_05.error)
+    assert report.overall_status == "FAILED"
+
+
+@pytest.mark.parametrize(
+    ("kind", "run_id", "repository", "sha", "gate_id"),
+    [
+        ("service_journey", 101, "ajoe734/pantheon", BFF_SHA, "gate_03_agora_product_journey"),
+        ("browser", 102, "ajoe734/execute-plans", FE_SHA, "gate_03_agora_product_journey"),
+        ("restart", 103, "ajoe734/pantheon", BFF_SHA, "gate_05_restart_persistence_readback"),
+        ("rollback", 104, "ajoe734/execute-plans", FE_SHA, "gate_06_rollback_safety"),
+    ],
+)
+def test_retired_agora_hosted_acceptance_workflow_is_rejected(
+    tmp_path: Path,
+    kind: str,
+    run_id: int,
+    repository: str,
+    sha: str,
+    gate_id: str,
+) -> None:
+    retired = ".github/workflows/agora-hosted-acceptance.yml"
+    paths = _write_artifacts(tmp_path)
+    artifact = json.loads(paths[kind].read_text())
+    artifact["producer"]["workflow"] = retired
+    paths[kind].write_text(json.dumps(artifact), encoding="utf-8")
+
+    report = AgoraHostedAcceptanceVerifier(
+        _config(tmp_path, paths),
+        transport=_transport(github_runs_override={run_id: (repository, retired, sha)}),
+    ).run_full_acceptance()
+
+    gate = next(result for result in report.gate_results if result.gate_id == gate_id)
     assert gate.status == "FAILED"
     assert report.overall_status == "FAILED"
 

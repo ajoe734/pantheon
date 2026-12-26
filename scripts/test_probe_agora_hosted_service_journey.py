@@ -111,7 +111,9 @@ def test_journey_is_service_shaped_and_redacts_runtime_values() -> None:
     assert [stage["stage_id"] for stage in artifact["stages"]] == list(STAGE_IDS)
     assert all(stage["status"] == "passed" and stage["authenticated_request_count"] > 0 for stage in artifact["stages"])
     assert artifact["authenticated_request_count"] > 20
-    assert artifact["producer"]["workflow"] == ".github/workflows/agora-viz-v23-hosted-proof.yml"
+    assert "workflow" not in artifact["producer"]
+    assert "agora-viz-v23-hosted-proof.yml" not in str(artifact)
+    assert "agora-hosted-acceptance.yml" not in str(artifact)
     assert artifact["authentication"]["operator_subject"] == fingerprint("operator-a")
     assert "operator-a" not in str(artifact)
     assert len(artifact["artifact_digest_sha256"]) == 64
@@ -130,6 +132,9 @@ def test_restart_evidence_requires_a_recreated_instance_and_reads_through_bff() 
     assert "container-before" not in str(artifact)
     assert artifact["after_restart"]["ready"] is True
     assert artifact["authenticated_request_count"] >= 1
+    assert "workflow" not in artifact["producer"]
+    assert "agora-viz-v23-hosted-proof.yml" not in str(artifact)
+    assert "agora-hosted-acceptance.yml" not in str(artifact)
 
 
 def test_operator_identity_is_workflow_local_and_not_an_uploaded_artifact() -> None:
@@ -192,6 +197,13 @@ def test_probe_has_no_product_application_import() -> None:
     assert "TestClient(" not in source
 
 
+def test_probe_does_not_claim_v23_or_retired_workflow_provenance() -> None:
+    source = Path(__file__).with_name("probe_agora_hosted_service_journey.py").read_text(encoding="utf-8")
+    assert "WORKFLOW_PATH" not in source
+    assert "agora-viz-v23-hosted-proof.yml" not in source
+    assert "agora-hosted-acceptance.yml" not in source
+
+
 def test_hosted_workflow_requires_exact_head_lease_and_target_env() -> None:
     workflows = Path(__file__).parents[1] / ".github" / "workflows"
     assert not (workflows / "agora-hosted-acceptance.yml").exists()
@@ -207,4 +219,6 @@ def test_hosted_workflow_requires_exact_head_lease_and_target_env() -> None:
     assert "DEV_DEPLOY_SSH_KNOWN_HOSTS" in text
     assert "dev_vm_ssh.sh" in text
     assert "gcloud compute ssh" not in text
+    assert "scripts/run_agora_viz_v23_hosted_proof.py" in text
+    assert "probe_agora_hosted_service_journey.py" not in text
     assert "actions/upload-artifact@v4" in text
