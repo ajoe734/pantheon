@@ -18,7 +18,7 @@ from itertools import islice
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Callable, Dict
+from typing import Any, Callable, Dict, Iterator, Sequence
 
 logger = logging.getLogger(__name__)
 
@@ -168,6 +168,19 @@ _CONCURRENT_LOOKUP_INDEX_SPECS: tuple[tuple[str, str], ...] = (
         "WHERE record_type = 'source_record'",
     ),
 )
+# The metadata keys ``SourceIngestionRuntime._source_record_rank_key`` reads; the latest-record scan transfers only
+# these, so a key added to that rule must be added here.
+_SOURCE_RANK_METADATA_KEYS = (
+    "source_ingest_run_id", "ingest_run_id", "dataset", "symbol", "available_time", "date", "trade_date", "event_time",
+)
+_SOURCE_RANK_NORMALIZED_ROW_KEYS = ("dataset", "symbol", "available_time", "date", "trade_date")
+_SOURCE_RANK_SCAN_PAGE = 1000
+
+
+def _jsonb_pick(source: str, keys: tuple[str, ...]) -> str:
+    return "jsonb_build_object(" + ", ".join(f"'{key}', {source}->'{key}'" for key in keys) + ")"
+
+
 # Hard owner cap for one connector-scoped source-record page.
 SOURCE_RECORD_PAGE_MAX = 1000
 
@@ -1190,11 +1203,6 @@ class PostgresSourceEvidenceRepository(InMemoryEvidenceRepository):
             self._note_lazy_rewrite("source_record", source.source_id, source)
             self._upsert("source_record", source.source_id, source.to_dict(), tenant_id=source.tenant_id)
             self._note_lazy_write("source_record", source.source_id, source)
-            # Mirror the write into the source-record map the runtime's latest-record readback keeps
-            # (``_sync_and_list_source_records``): an upsert keeps its append_id, so the readback's
-            # append_id cursor would not see an in-place update.  No dedupe index is kept here.
-            self._source_records[source.source_id] = source
-            self._source_records_by_tenant[(source.tenant_id, source.source_id)] = source
             return source
         stored = super().add_source_record(source)
         if stored.source_id == source.source_id:
@@ -1354,6 +1362,73 @@ class PostgresSourceEvidenceRepository(InMemoryEvidenceRepository):
 
     def list_source_records(self, tenant_id: str | None | _Unscoped = _UNSCOPED) -> List[SourceRecord]:
         return self._read_many("source_record", tenant_id)
+
+    def source_record_revision(self) -> tuple[int, int, int]:
+        """Changes whenever a stored source record is inserted, updated or deleted, by any writer.
+
+        Every write leaves a row version with a new ``xmin``.  One aggregate over row headers and ``append_id``:
+        no payload is read.
+        """
+        rows = self._query_rows(
+            "SELECT COUNT(*), COALESCE(SUM(append_id), 0), COALESCE(SUM(xmin::text::bigint), 0) "
+            f"FROM {self.table} WHERE record_type = 'source_record'",
+            (),
+        )
+        count, append_ids, versions = rows[0]
+        return int(count), int(append_ids), int(versions)
+
+    def iter_source_record_rank_rows(
+        self, page_size: int = _SOURCE_RANK_SCAN_PAGE
+    ) -> Iterator[tuple[str, str, str, Any, Dict[str, Any]]]:
+        """``(record_id, source_id, connector_id, created_at, rank metadata)``, one row per bare source_id.
+
+        Keyset pages over ``source_evidence_object_id_lookup_idx``; only one page is held.  As in the full list
+        keyed by source_id, the last appended row of a source_id shared between tenants is the one that counts.
+        """
+        metadata = "payload->'metadata'"
+        row_object = f"{metadata}->'normalized_row'"
+        projection = (
+            f"{_jsonb_pick(metadata, _SOURCE_RANK_METADATA_KEYS)} || jsonb_build_object('normalized_row', "
+            f"{_jsonb_pick(row_object, _SOURCE_RANK_NORMALIZED_ROW_KEYS)})"
+        )
+        cursor = ""
+        while True:
+            rows = self._query_rows(
+                f"SELECT DISTINCT ON ({_OBJECT_ID_EXPR}) record_id, {_OBJECT_ID_EXPR}, "
+                f"{_SOURCE_CONNECTOR_EXPR}, payload->>'created_at', {projection} "
+                f"FROM {self.table} WHERE record_type = 'source_record' AND {_OBJECT_ID_EXPR} > %s "
+                f"ORDER BY {_OBJECT_ID_EXPR}, append_id DESC LIMIT %s",
+                (cursor, page_size),
+            )
+            for record_id, source_id, connector_id, created_at, rank_metadata in rows:
+                if isinstance(rank_metadata, str):
+                    rank_metadata = json.loads(rank_metadata)
+                yield record_id, source_id, connector_id, created_at, rank_metadata
+            if len(rows) < page_size:
+                return
+            cursor = rows[-1][1]
+
+    def get_source_records_by_record_id(self, record_ids: Sequence[str]) -> Dict[str, SourceRecord]:
+        """Full records for stored ``record_id`` values (unique index); a row that is gone is an error."""
+        rows = self._query_rows(
+            f"SELECT record_id, payload FROM {self.table} WHERE record_type = 'source_record' AND record_id = ANY(%s)",
+            (list(record_ids),),
+        )
+        records = {
+            record_id: SourceRecord.from_dict(json.loads(payload) if isinstance(payload, str) else payload)
+            for record_id, payload in rows
+        }
+        missing = len(set(record_ids) - set(records))
+        if missing:
+            raise RuntimeError(f"PostgreSQL evidence changed during readback: {missing} source record(s) gone")
+        return records
+
+    def _query_rows(self, sql: str, params: tuple[Any, ...]) -> list[Any]:
+        try:
+            with self._get_connection() as conn:
+                return conn.execute(sql, params).fetchall()
+        except Exception as exc:
+            raise RuntimeError(f"PostgreSQL evidence query failed: {type(exc).__name__}") from None
 
     def list_source_records_page(
         self,

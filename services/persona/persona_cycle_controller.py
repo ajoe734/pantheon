@@ -48,7 +48,8 @@ from services.knowledge import case_file as case_files
 from services.memory import mental_models
 from services.persona.consult_triggers import macro_regime_shift_requirement
 from services.persona.cron_ooda_closure import (
-    append_ooda_packet, compact_ooda_packet_store, load_packet_index, resolve_ooda_packet_store_path, _utc_now,
+    append_ooda_packet, compact_ooda_packet_store, load_packet_index, resolve_ooda_packet_store_path,
+    _atomic_write, _utc_now,
 )
 from services.persona.lesson_cycle import LessonCycle, lesson_summary
 from services.persona.risk_policy_draft import ensuring_turn_runner
@@ -1413,12 +1414,104 @@ def session_for_run(run: Mapping[str, Any]) -> str:
     return (at + timedelta(hours=8)).date().isoformat()
 
 
+# --- Regime acceptance originals (read by acceptance/regime_capture.py --originals) ---
+ORIGINALS_DIRNAME = "regime_originals"
+ORIGINALS_RETENTION_DAYS = 14
+ORIGINALS_MAX_FILE_BYTES = 4 * 1024 * 1024
+ORIGINALS_MAX_TOTAL_BYTES = 64 * 1024 * 1024
+ORIGINALS_RECEIPTS_PER_DAY = 2  # acceptance/regime_hosted.py: the computing call, then one readback
+_ORIGINALS_DAY_RE = re.compile(r"\d{4}-\d{2}-\d{2}")
+_ORIGINALS_TENANT_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}")
+
+
+def taipei_today() -> str:
+    return (datetime.now(timezone.utc) + timedelta(hours=8)).date().isoformat()
+
+
+class RegimeOriginals:
+    """``<root>/<tenant>/<Taipei day>/{evaluations,roster,runs}.json``: only what the controller already
+    holds. Files are replaced whole, bounded in size and age, and a failed save never reaches the cycle."""
+
+    def __init__(self, root: Path):
+        self.root = Path(root)
+
+    def evaluation(self, tenant: str, day: str, receipt: Mapping[str, Any]) -> None:
+        """Keep the day's first receipts in call order."""
+        def add(saved):
+            saved = saved if isinstance(saved, list) else []
+            return [*saved, receipt] if len(saved) < ORIGINALS_RECEIPTS_PER_DAY else saved
+        self._update(tenant, day, "evaluations", add)
+
+    def roster(self, tenant: str, day: str, jobs: Mapping[str, str]) -> None:
+        self._update(tenant, day, "roster", lambda _: {"jobs": dict(jobs)})
+
+    def job_runs(self, tenant: str, day: str, job_id: str, listing: Mapping[str, Any] | None) -> None:
+        """``listing`` is one whole cron.runs response. Anything else withdraws the job's earlier one."""
+        total = (listing or {}).get("total")
+        whole = bool(listing and listing.get("hasMore") is False and not listing.get("has_more")
+                     and not listing.get("truncated") and listing.get("offset", 0) == 0
+                     and type(total) is int and total == len(listing.get("entries") or []))
+
+        def put(saved):
+            saved = dict(saved) if isinstance(saved, dict) else {}
+            if whole:
+                saved[job_id] = listing
+            else:
+                saved.pop(job_id, None)
+            return saved or None
+        self._update(tenant, day, "runs", put)
+
+    def _update(self, tenant: str, day: str, name: str, change: Callable[[Any], Any]) -> None:
+        try:
+            if not (_ORIGINALS_TENANT_RE.fullmatch(str(tenant)) and _ORIGINALS_DAY_RE.fullmatch(str(day))):
+                raise ValueError("unsafe originals path")
+            path = self.root / tenant / day / f"{name}.json"
+            try:
+                before = path.read_text(encoding="utf-8")
+                saved = json.loads(before)
+            except (OSError, ValueError):
+                before, saved = None, None
+            value = change(saved)
+            text = None if value is None else json.dumps(value, sort_keys=True)
+            if text == before:
+                return
+            if text is None or len(text.encode()) > ORIGINALS_MAX_FILE_BYTES:
+                path.unlink(missing_ok=True)  # never leave a superseded original behind
+                if text is not None:
+                    log.warning("regime original %s exceeds the file cap and was not saved", name)
+                return
+            path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+            _atomic_write(path, text)
+            self._prune()
+        except Exception as exc:
+            log.warning("regime original %s was not saved: %s", name, type(exc).__name__)
+
+    def _prune(self) -> None:
+        """Drop days past retention, then the oldest days until the directory fits the total cap."""
+        days = sorted((p for p in self.root.glob("*/*") if p.is_dir() and _ORIGINALS_DAY_RE.fullmatch(p.name)),
+                      key=lambda p: p.name)
+        sizes = {p: sum(f.stat().st_size for f in p.iterdir()) for p in days}
+        total = sum(sizes.values())
+        oldest_kept = (datetime.fromisoformat(taipei_today())
+                       - timedelta(days=ORIGINALS_RETENTION_DAYS - 1)).date().isoformat()
+        for day in days:
+            if day.name >= oldest_kept and total <= ORIGINALS_MAX_TOTAL_BYTES:
+                break
+            for f in day.iterdir():
+                f.unlink()
+            day.rmdir()
+            total -= sizes[day]
+
+
 def http_transport(base_url: str, token: str, tenant: str, *, timeout: float = 20) -> Transport:
     def call(method: str, path: str, body: dict | None = None) -> tuple[int, Any]:
         data = json.dumps(body).encode() if body is not None else None
         headers = {"Authorization": f"Bearer {token}", "X-Tenant-Id": tenant}
         if data is not None:
             headers["Content-Type"] = "application/json"
+        if method == "POST":
+            # The id this request really carries; a saved evaluate receipt quotes it.
+            call.last_request_id = headers["X-Request-Id"] = str(uuid.uuid4())
         try:
             with urlopen(Request(base_url.rstrip("/") + path, data=data, headers=headers, method=method),
                          timeout=timeout) as response:
@@ -1615,9 +1708,12 @@ def _format_regime_refusal_reason(status: int, body: Any) -> str:
     return f"evaluate_refused:{status}:{code or 'unknown'}"[:160]
 
 
-def observe_regime(transport: Transport | None, *, session: str, strategy_ids: Sequence[str]) -> dict[str, Any]:
+def observe_regime(transport: Transport | None, *, session: str, strategy_ids: Sequence[str],
+                   save_receipt: Callable[[str, dict], None] | None = None) -> dict[str, Any]:
     """Evaluate the latest complete session up to ``session``, then read that session's active records
-    and market state. Never raises."""
+    and market state. Never raises.
+
+    ``save_receipt(request_id, response)`` gets each successful evaluate whose request carried an id."""
     if transport is None:
         return _unavailable("registry_unconfigured", session)
     requested = session
@@ -1626,6 +1722,12 @@ def observe_regime(transport: Transport | None, *, session: str, strategy_ids: S
                                  {"session": requested, "market": MARKET, "latest_complete_session": True})
         if status != 200:
             return _unavailable(_format_regime_refusal_reason(status, body), session)
+        request_id = getattr(transport, "last_request_id", None)
+        if save_receipt and request_id and isinstance(body, dict) and isinstance(body.get("sets"), list):
+            try:
+                save_receipt(request_id, body)
+            except Exception as exc:
+                log.warning("regime evaluate receipt was not saved: %s", type(exc).__name__)
         # A registry without the opt-in evaluates the requested session and omits the field.
         session = str((body if isinstance(body, dict) else {}).get("evaluated_session") or requested)
         records: dict[str, dict[str, Any]] = {}
@@ -1733,6 +1835,9 @@ class PersonaCycleController:
                 logging.getLogger(__name__).exception("ooda packet store compaction failed")
         self._last_health: dict[str, dict[str, Any]] = {}
         self._consumed_watermarks: dict[str, tuple[Any, Any]] = {}  # job_id -> (lastRunAtMs, lastRunStatus)
+        self.originals = RegimeOriginals(self.path.parent / ORIGINALS_DIRNAME)
+        if hasattr(owners, "regime_receipt_sink"):
+            owners.regime_receipt_sink = self.originals.evaluation
 
     def consume_run(self, persona: dict[str, Any], job_id: str, run: dict[str, Any]) -> dict[str, Any]:
         if non_trading_identity_source(persona):
@@ -2728,6 +2833,10 @@ class PersonaCycleController:
         runtime = self.registrar._get_runtime()
         by_id = {p["persona_id"]: p for p in personas}
         report["personas"] = {}
+        day = taipei_today()
+        for tenant in sorted({by_id[pid]["tenant_id"] for pid in report["jobs"] if by_id[pid].get("tenant_id")}):
+            self.originals.roster(tenant, day, {pid: job for pid, job in report["jobs"].items()
+                                                if by_id[pid].get("tenant_id") == tenant})
         index = read_packet_index(self.path)
         known = index["identities"]
         job_states = report.get("job_states") or {}
@@ -2742,26 +2851,32 @@ class PersonaCycleController:
                     continue
                 runs = []
                 offset = 0
-                for _ in range(10):
-                    listing = runtime.gateway_call("cron.runs", {"id": job_id, "limit": 100, "offset": offset})
-                    entries = listing.get("entries")
-                    if not isinstance(entries, list):
-                        raise ValueError("invalid cron.runs payload")
-                    runs.extend(entries)
-                    if not listing.get("hasMore"):
-                        break
-                    # Records are newest-first. A durable earlier claim is a
-                    # replay watermark; already consumed history needs no turn.
-                    if any(packet_identity(by_id[pid], job_id, r) in known or run_is_pruned(index, job_id, r)
-                           for r in entries
-                           if r.get("status") in {"ok", "error", "skipped"}):
-                        break
-                    next_offset = listing.get("nextOffset", offset + len(entries))
-                    if type(next_offset) is not int or next_offset <= offset:
-                        raise ValueError("cron.runs pagination did not advance")
-                    offset = next_offset
-                else:
-                    raise RuntimeError("cron_run_backlog_exceeds_bounded_batch")
+                first = None
+                try:
+                    for _ in range(10):
+                        listing = runtime.gateway_call("cron.runs", {"id": job_id, "limit": 100, "offset": offset})
+                        entries = listing.get("entries")
+                        if not isinstance(entries, list):
+                            raise ValueError("invalid cron.runs payload")
+                        runs.extend(entries)
+                        if offset == 0:
+                            first = listing
+                        if not listing.get("hasMore"):
+                            break
+                        # Records are newest-first. A durable earlier claim is a
+                        # replay watermark; already consumed history needs no turn.
+                        if any(packet_identity(by_id[pid], job_id, r) in known or run_is_pruned(index, job_id, r)
+                               for r in entries
+                               if r.get("status") in {"ok", "error", "skipped"}):
+                            break
+                        next_offset = listing.get("nextOffset", offset + len(entries))
+                        if type(next_offset) is not int or next_offset <= offset:
+                            raise ValueError("cron.runs pagination did not advance")
+                        offset = next_offset
+                    else:
+                        raise RuntimeError("cron_run_backlog_exceeds_bounded_batch")
+                finally:  # only a whole first page is kept; anything else withdraws the job's listing
+                    self.originals.job_runs(by_id[pid].get("tenant_id"), day, job_id, first)
                 packets = []
                 consumed = 0
                 backlog = False
@@ -2819,6 +2934,7 @@ class CycleOwners:
         self.telemetry_reader = telemetry_reader
         self.feedback_owner = feedback_owner
         self.regime_transport = regime_transport
+        self.regime_receipt_sink = None  # set by the controller: (tenant, day, receipt)
         self.tool_capability_request_owner = tool_capability_request_owner
         self.tool_gap_receipt_reader = tool_gap_receipt_reader
         self.tool_experience_reader = tool_experience_reader
@@ -4321,9 +4437,12 @@ class CycleOwners:
     def regime(self, persona, observe, run):
         subject = observe.get("cycle_subject") or {}
         families = subject.get("families") or []
+        tenant, day, sink = persona["tenant_id"], session_for_run(run), self.regime_receipt_sink
         return observe_regime(
-            self.regime_transport or transport_from_env(self.env, persona["tenant_id"]),
-            session=session_for_run(run), strategy_ids=families)
+            self.regime_transport or transport_from_env(self.env, tenant),
+            session=day, strategy_ids=families,
+            save_receipt=None if sink is None else lambda request_id, response: sink(
+                tenant, day, {"tenant_id": tenant, "request_id": request_id, "response": response}))
 
     def risk(self, persona, observe, packet_id):
         if persona["lifecycle_state"] == "consultable":

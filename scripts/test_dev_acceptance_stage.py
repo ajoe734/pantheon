@@ -4,6 +4,7 @@ import io
 import json
 import logging
 import os
+import re
 import shutil
 import stat
 import subprocess
@@ -120,7 +121,91 @@ def test_repo_probes_dir_has_no_daily_state_probe():
     assert "probe:persona-day" not in {p["id"] for p in stage.discover_probes(repo_probes)}
 
 
+REPO_ACCEPTANCE = Path(__file__).resolve().parent.parent / "acceptance"
+
+# Every probe the repository had when it was pinned. Only a state probe may be added without editing this.
+PINNED_PROBE_IDS = (
+    "probe:case-file-research-demand-evidence",
+    "probe:case-file-research-evidence",
+    "probe:cockpit-roster-under-concurrent-reads",
+    "probe:daily-bars-volume",
+    "probe:discovery-pipeline",
+    "probe:meeting-action-followthrough",
+    "probe:meeting-review-disposition",
+    "probe:mgmt-evolution-pages-readable",
+    "probe:mgmt-registry-pages-readable",
+    "probe:mgmt-strategy-meeting-research-readable",
+    "probe:paper-corporate-action-quantity",
+    "probe:paper-ledger-carry-across-bindings",
+    "probe:paper-ledger-published-positions",
+    "probe:paper-parked-decision-superseded",
+    "probe:paper-parked-operator-pause",
+    "probe:paper-pool-drawdown-ladder",
+    "probe:paper-producer-functional",
+    "probe:paper-risk-facts-available",
+    "probe:paper-risk-journey",
+    "probe:paper-risk-policy-binding",
+    "probe:persona-member-book-admission",
+    "probe:persona-member-book-official-open",
+    "probe:persona-pool-member-rules",
+    "probe:persona-pool-refill",
+    "probe:persona-research-authority-readback",
+    "probe:persona-risk-profile-change",
+    "probe:persona-tool-capability-request-readback",
+    "probe:persona-tool-gap-intake-readback",
+    "probe:persona-tool-mcp-registration-readback",
+    "probe:persona-tool-profile-revision-readback",
+    "probe:trade-journey-parked-expired",
+    "probe:trade-journey-quantity-adjustment",
+    "probe:trade-journey-readable",
+    "probe:trading-pulse-operator",
+)
+PINNED_CONTAINER_PROBES = {
+    "probe:paper-corporate-action-quantity": "paper-fleet-reconciler",
+    "probe:paper-ledger-carry-across-bindings": "paper-fleet-reconciler",
+    "probe:paper-ledger-published-positions": "paper-fleet-reconciler",
+    "probe:paper-parked-decision-superseded": "paper-signal-producer",
+    "probe:paper-parked-operator-pause": "paper-signal-producer",
+    "probe:paper-pool-drawdown-ladder": "paper-signal-producer",
+    "probe:paper-risk-facts-available": "paper-signal-producer",
+    "probe:daily-bars-volume": "source-ingest-scheduler",
+    # PERSONA-TOOL-R1-MCP-RUNTIME-AND-PROBES-20261208: hosted-internal persona tool probes.
+    "probe:persona-tool-capability-request-readback": "persona",
+    "probe:persona-tool-profile-revision-readback": "persona",
+    "probe:persona-tool-gap-intake-readback": "persona",
+    "probe:persona-tool-mcp-registration-readback": "persona",
+    "probe:persona-research-authority-readback": "research-orchestrator-svc",
+}
+
+
+def _new_state_probes(probes, state):
+    """``{probe id: compose service}`` of state probes added beyond the pinned ones, each checked for legality.
+
+    An addition missing from ``state`` is a release probe: it is not returned, so the exact comparisons fail.
+    """
+    import yaml
+
+    services = yaml.safe_load((REPO_ACCEPTANCE.parent / "docker-compose.yml").read_text())["services"]
+    added = {}
+    for item in probes:
+        name = item["id"].removeprefix("probe:")
+        if item["id"] in PINNED_PROBE_IDS or name not in state:
+            continue
+        assert item["executable"] and item["owner"] == state[name]["owner"], item
+        assert item["compose_service"] in services, item
+        added[item["id"]] = item["compose_service"]
+    return added
+
+
+def _repo_probes():
+    return stage.discover_probes(REPO_ACCEPTANCE / "probes"), stage.load_state_probes(REPO_ACCEPTANCE / "state_probes.json")
+
+
 def test_replay_root_44247825979_daily_probe_failure_does_not_fail_release():
+    _assert_release_replay(*_repo_probes())
+
+
+def _assert_release_replay(probes, state):
     # identity passed; the persona-day daily probe is not a release probe, so it is not run at all.
     repo_root = Path(__file__).resolve().parent.parent
     stripped_env = {
@@ -139,11 +224,7 @@ def test_replay_root_44247825979_daily_probe_failure_does_not_fail_release():
     container_services_seen = []
 
     def local_container_transport(remote_command, *, stdin_text, env, timeout):
-        for svc in ("source-ingest-scheduler", "paper-fleet-reconciler", "paper-signal-producer",
-                    "persona", "research-orchestrator-svc"):
-            if f"com.docker.compose.service={svc}" in remote_command:
-                container_services_seen.append(svc)
-                break
+        container_services_seen.extend(re.findall(r"com\.docker\.compose\.service=([A-Za-z0-9_.-]+)", remote_command))
         done = subprocess.run(
             [sys.executable, "-c", stage.CONTAINER_PYTHON_BOOTSTRAP],
             input=stdin_text, env=stripped_env, cwd=repo_root,
@@ -151,63 +232,17 @@ def test_replay_root_44247825979_daily_probe_failure_does_not_fail_release():
         )
         return done.returncode, done.stdout, done.stderr
 
-    results = stage.run_stage(probes=stage.discover_probes(
-        repo_root / "acceptance" / "probes"), identity=IDENT,
+    results = stage.run_stage(probes=probes, identity=IDENT,
         base_env=stripped_env,
         container_transport=local_container_transport, identity_fn=OK)
     # Feature probes shipped in acceptance/probes skip without viewer credentials (exit 77).
-    assert [r["id"] for r in results] == [
-        "check:deployed-pair-identity",
-        "probe:case-file-research-demand-evidence",
-        "probe:case-file-research-evidence",
-        "probe:cockpit-roster-under-concurrent-reads",
-        "probe:daily-bars-volume",
-        "probe:discovery-pipeline",
-        "probe:meeting-action-followthrough",
-        "probe:meeting-review-disposition",
-        "probe:mgmt-evolution-pages-readable",
-        "probe:mgmt-registry-pages-readable",
-        "probe:mgmt-strategy-meeting-research-readable",
-        "probe:paper-corporate-action-quantity",
-        "probe:paper-ledger-carry-across-bindings",
-        "probe:paper-ledger-published-positions",
-        "probe:paper-parked-decision-superseded",
-        "probe:paper-parked-operator-pause",
-        "probe:paper-pool-drawdown-ladder",
-        "probe:paper-producer-functional",
-        "probe:paper-risk-facts-available",
-        "probe:paper-risk-journey",
-        "probe:paper-risk-policy-binding",
-        "probe:persona-member-book-admission",
-        "probe:persona-member-book-official-open",
-        "probe:persona-pool-member-rules",
-        "probe:persona-pool-refill",
-        "probe:persona-research-authority-readback",
-        "probe:persona-risk-profile-change",
-        "probe:persona-tool-capability-request-readback",
-        "probe:persona-tool-gap-intake-readback",
-        "probe:persona-tool-mcp-registration-readback",
-        "probe:persona-tool-profile-revision-readback",
-        "probe:trade-journey-parked-expired",
-        "probe:trade-journey-quantity-adjustment",
-        "probe:trade-journey-readable",
-        "probe:trading-pulse-operator",
-    ]
-    assert container_services_seen == [
-        "source-ingest-scheduler",
-        "paper-fleet-reconciler",
-        "paper-fleet-reconciler",
-        "paper-fleet-reconciler",
-        "paper-signal-producer",
-        "paper-signal-producer",
-        "paper-signal-producer",
-        "paper-signal-producer",
-        "research-orchestrator-svc",
-        "persona",
-        "persona",
-        "persona",
-        "persona",
-    ]
+    added = _new_state_probes(probes, state)
+    assert [r["id"] for r in results] == ["check:deployed-pair-identity", *sorted([*PINNED_PROBE_IDS, *added])]
+    # One transport call per container probe, in probe order, each to its declared service.
+    assert container_services_seen == [svc for _, svc in sorted({**PINNED_CONTAINER_PROBES, **added}.items())]
+    for item in results:
+        if item["id"] in added:  # without container inputs a new state probe skips, never passes
+            assert item["status"] == "skipped" and item["exit_code"] == 77, item
     for probe_id in ("probe:cockpit-roster-under-concurrent-reads",
                      "probe:paper-corporate-action-quantity",
                      "probe:paper-ledger-carry-across-bindings",
@@ -1069,26 +1104,54 @@ def test_compose_service_header_parsing_and_repo_declarations(tmp_path):
     assert runner_calls == []
     assert all(r["status"] == "failed" for r in results[1:])
 
+    _assert_repo_declarations(*_repo_probes())
+
+
+def _assert_repo_declarations(probes, state):
     # The hosted-input probes in the repository declare their exact compose services; all others stay runner-side.
-    repo_probes = {p["id"]: p for p in stage.discover_probes(Path(__file__).resolve().parent.parent / "acceptance" / "probes")}
-    expected_container = {
-        "probe:paper-corporate-action-quantity": "paper-fleet-reconciler",
-        "probe:paper-ledger-carry-across-bindings": "paper-fleet-reconciler",
-        "probe:paper-ledger-published-positions": "paper-fleet-reconciler",
-        "probe:paper-parked-decision-superseded": "paper-signal-producer",
-        "probe:paper-parked-operator-pause": "paper-signal-producer",
-        "probe:paper-pool-drawdown-ladder": "paper-signal-producer",
-        "probe:paper-risk-facts-available": "paper-signal-producer",
-        "probe:daily-bars-volume": "source-ingest-scheduler",
-        # PERSONA-TOOL-R1-MCP-RUNTIME-AND-PROBES-20261208: hosted-internal persona tool probes.
-        "probe:persona-tool-capability-request-readback": "persona",
-        "probe:persona-tool-profile-revision-readback": "persona",
-        "probe:persona-tool-gap-intake-readback": "persona",
-        "probe:persona-tool-mcp-registration-readback": "persona",
-        "probe:persona-research-authority-readback": "research-orchestrator-svc",
-    }
-    assert {pid: p["compose_service"] for pid, p in repo_probes.items() if p["compose_service"]} == expected_container
-    assert sum(1 for p in repo_probes.values() if p.get("compose_service")) == 13
+    found = {p["id"]: p for p in probes}
+    added = _new_state_probes(probes, state)
+    assert sorted(found) == sorted([*PINNED_PROBE_IDS, *added])
+    declared = {pid: p["compose_service"] for pid, p in found.items() if p["compose_service"]}
+    assert declared == {**PINNED_CONTAINER_PROBES, **added}
+
+
+def _with_added_probe(tmp_path, *, service="source-ingest-scheduler", classified=True):
+    """The repository's probes plus one isolated new probe, and the matching classification."""
+    header = f"# acceptance-compose-service: {service}\n" if service else ""
+    probe(tmp_path, "source-new-state", "#!/usr/bin/env python3\n# acceptance-owner: OWN-NEW\n"
+          + header + "raise SystemExit(77)\n")
+    probes, state = _repo_probes()
+    if classified:
+        state = {**state, "source-new-state": {"id": "source-new-state", "owner": "OWN-NEW", "reason": "daily"}}
+    return sorted([*probes, *stage.discover_probes(tmp_path)], key=lambda p: p["id"]), state
+
+
+def test_new_state_probe_with_a_real_compose_service_is_accepted(tmp_path):
+    probes, state = _with_added_probe(tmp_path)
+    _assert_repo_declarations(probes, state)
+    _assert_release_replay(probes, state)
+
+
+@pytest.mark.parametrize("kwargs", [
+    {"service": None},
+    {"service": "no-such-service"},
+    {"service": "../bad"},
+    {"classified": False},  # a new release probe needs the pinned list edited
+])
+def test_illegal_new_probe_is_rejected(tmp_path, kwargs):
+    with pytest.raises(AssertionError):
+        _assert_repo_declarations(*_with_added_probe(tmp_path, **kwargs))
+
+
+@pytest.mark.parametrize("probe_id", PINNED_PROBE_IDS)
+def test_removing_or_changing_a_pinned_probe_is_rejected(probe_id):
+    probes, state = _repo_probes()
+    with pytest.raises(AssertionError):
+        _assert_repo_declarations([p for p in probes if p["id"] != probe_id], state)
+    with pytest.raises(AssertionError):
+        _assert_repo_declarations(
+            [{**p, "compose_service": "operator-bff"} if p["id"] == probe_id else p for p in probes], state)
 
 
 def test_runner_versus_container_dispatch_streams_probe_and_acceptance_helpers_without_secrets(tmp_path):
