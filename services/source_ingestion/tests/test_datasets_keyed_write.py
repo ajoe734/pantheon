@@ -511,3 +511,62 @@ def test_keyed_only_refusal_fails_the_run_with_the_four_values(tmp_path, monkeyp
     exc = caught.value
     for value in (dataset, DAY, str(exc.size), str(exc.limit)):
         assert value in str(exc)
+
+
+_TWO_BATCH_COUNTS = {
+    "tw_institutional_flow": (866, 1_341),
+    "tw_margin_short_balance": (931, 1_321),
+}
+
+
+@pytest.mark.parametrize("dataset", sorted(_FULL_DAY))
+def test_two_batch_tpex_then_twse_merge_and_partial_day_refusal(tmp_path, dataset):
+    from services.source_ingestion.scheduler import LazyStorageRefs, compact_receipt_storage_refs
+
+    estimate, total_rows = _FULL_DAY[dataset]
+    tpex_n, twse_n = _TWO_BATCH_COUNTS[dataset]
+    assert tpex_n + twse_n == total_rows
+    limit = KEYED_DATASETS[dataset].day_budget_bytes
+
+    def connector(cid: str) -> SourceConnector:
+        return SourceConnector(connector_id=cid, source_type="market", provider="t", license_scope="internal", metadata={})
+
+    # 1. Both realistic batches (TPEx then TWSE) merge into one partition within the budget.
+    fit_root = tmp_path / "fit"
+    writer = MarketDataStorageWriter(fit_root)
+    tpex_recs = [_bulk_rec(dataset, i, 400) for i in range(tpex_n)]
+    twse_recs = [_bulk_rec(dataset, i, 400) for i in range(tpex_n, tpex_n + twse_n)]
+    first = writer.write_run(result=_result(tpex_recs, "run-tpex"), connector=connector("tpex"))
+    assert "keyed_rejections" not in first.to_dict()
+    second = writer.write_run(result=_result(twse_recs, "run-twse"), connector=connector("twse"))
+    assert "keyed_rejections" not in second.to_dict() and writer.keyed_errors == {}
+    fit_store = KeyedDatasetStore(fit_root, KEYED_DATASETS[dataset])
+    fit_manifest = fit_store.read_manifest(DAY)
+    assert fit_manifest["row_count"] == total_rows
+    assert estimate <= fit_manifest["bytes"] <= limit
+
+    # 2. If batch 2 pushes the merged partition over budget, batch 1 stays intact and readback keeps the refusal.
+    refuse_root = tmp_path / "refuse"
+    refuse_writer = MarketDataStorageWriter(refuse_root)
+    ok_first = refuse_writer.write_run(result=_result(tpex_recs, "run-tpex"), connector=connector("tpex"))
+    assert "keyed_rejections" not in ok_first.to_dict()
+    refuse_store = KeyedDatasetStore(refuse_root, KEYED_DATASETS[dataset])
+    before = refuse_store.read_manifest(DAY)
+    assert before["row_count"] == tpex_n
+
+    oversized_twse = [_bulk_rec(dataset, i, 2_000) for i in range(tpex_n, tpex_n + twse_n)]
+    refused_manifest = refuse_writer.write_run(
+        result=_result(oversized_twse, "run-twse-big"), connector=connector("twse")
+    ).to_dict()
+    (refused,) = refused_manifest["keyed_rejections"]
+    assert refused == {"dataset": dataset, "partition": DAY, "bytes": refused["bytes"], "day_budget_bytes": limit}
+    assert refused["bytes"] > limit
+    assert dataset in refuse_writer.keyed_errors
+    after = refuse_store.read_manifest(DAY)
+    assert (after["row_count"], after["generation"], after["bytes"], after["content_digest"]) == (
+        before["row_count"], before["generation"], before["bytes"], before["content_digest"],
+    )
+    compact, changed = compact_receipt_storage_refs(refused_manifest)
+    assert changed is True and compact["keyed_rejections"] == [refused]
+    lazy = LazyStorageRefs(compact)
+    assert lazy["keyed_rejections"] == [refused] and lazy.get("keyed_rejections") == [refused]
