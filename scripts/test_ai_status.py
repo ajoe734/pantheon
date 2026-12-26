@@ -13313,6 +13313,89 @@ class DeliveryMetadataValidationTests(unittest.TestCase):
             ):
                 return ai_status.collect_done_delivery_metadata(task, actor)
 
+    def _reviewer_roundtrip(self):
+        task = {
+            "id": "REG-002", "owner": "Claude2", "reviewer": "Codex",
+            "status": "in_progress", "generation": 1,
+        }
+        state = {"tasks": [task], "agents": [], "blockers": [], "handoffs": []}
+        ai_status.ORCHESTRATOR_STATE_FILE.parent.mkdir(parents=True, exist_ok=True)
+        ai_status.ORCHESTRATOR_STATE_FILE.write_text(json.dumps({
+            "version": 2, "workers": {}, "queue": {"events": {}},
+        }))
+        pairs = [("Claude", "Antigravity"), ("Antigravity2", "Claude"), ("Antigravity", "Codex")]
+        with mock.patch.object(ai_status, "current_actor", return_value="Human/Ops"):
+            for hour, (owner, reviewer) in enumerate(pairs, start=6):
+                timestamp = f"2026-11-18T0{hour}:00:00Z"
+                with mock.patch.object(ai_status, "iso_now", return_value=timestamp):
+                    ai_status.command_assign(state, ["REG-002", owner, reviewer])
+        self.assertEqual((task["owner"], task["reviewer"], task["generation"]), (*pairs[-1], 4))
+        events = [json.loads(line) for line in self._test_log_file.read_text().splitlines()]
+        self.assertEqual(len(events), 3)
+        return state, events
+
+    def _check_roundtrip_delivery(self, state, events, *, failure=None, owner="Claude2",
+                                  commit_date="2026-11-18T05:00:00Z", hops=3):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            repo, base, head = self._owner_trailer_repo(tmpdir, [
+                f"REG-002: change\n\nTask-ID: REG-002\nLLM-Agent: {owner}\nReviewer: Codex"
+            ], commit_date=commit_date)
+            binding = {
+                "kind": "pull_request", "pr": 37, "base": "dev", "base_sha": base,
+                "head_sha": head, "head_branch": "task/REG-002", "required_merge_method": "MERGE",
+                "evidence_manifest": {"path": "docs/evidence/REG-002/evidence.json", "blob_sha": "a" * 40},
+            }
+            config = ai_status.load_config()
+            config["coordination"] = {"repositories": {"pantheon": {"local_path": str(repo)}}}
+            log = Path(tmpdir) / "ai-activity-log.jsonl"
+            log.write_text("".join(json.dumps(event) + "\n" for event in events))
+            with (
+                mock.patch.object(ai_status, "LOG_FILE", log),
+                mock.patch.object(ai_status, "load_config", return_value=config),
+                mock.patch.object(ai_status.Path, "cwd", return_value=repo),
+                mock.patch.object(ai_status, "current_actor", return_value="Antigravity"),
+                mock.patch.object(ai_status, "resolve_handoff_delivery_binding", return_value=binding),
+                mock.patch.dict(os.environ, {"TASK_REQUIRE_MERGED_PR": "false"}),
+                mock.patch.object(ai_status, "append_log"),
+            ):
+                for rotated in (False, True):
+                    if rotated:
+                        with (
+                            mock.patch.object(ai_status, "LOG_ROTATE_MAX_BYTES", 1),
+                            mock.patch.object(ai_status, "LOG_ROTATE_KEEP_LINES", 1),
+                        ):
+                            self.assertIsNotNone(_rotate_activity_log_for_test(log))
+                    with self.subTest(entry="handoff", rotated=rotated):
+                        board = deepcopy(state)
+                        args = ["REG-002", "Codex", "Review"]
+                        if failure:
+                            with self.assertRaisesRegex(SystemExit, f"commit {head}.*no audited"):
+                                _command_handoff(board, args)
+                        else:
+                            _command_handoff(board, args)
+                            self.assertEqual(board["tasks"][0]["status"], "review")
+                    with self.subTest(entry="done", rotated=rotated):
+                        board = deepcopy(state)
+                        board["tasks"][0].update(
+                            status="review_approved", delivery_binding=binding,
+                            review_file=binding["evidence_manifest"]["path"],
+                        )
+                        if failure:
+                            with self.assertRaisesRegex(SystemExit, failure):
+                                _command_done(board, ["REG-002", "Finalize"])
+                        else:
+                            _command_done(board, ["REG-002", "Finalize"])
+                            archived = board[ai_status.STATUS_ARCHIVE_OUTBOX_KEY]["snapshots"][0]["task"]
+                            self.assertEqual(archived["status"], "done")
+                            self.assertEqual(archived["delivery"]["commit"], head)
+                            proof = archived["delivery"]["commit_owner_reassignment"]
+                            self.assertEqual(proof["hops"], hops)
+                            self.assertEqual(proof.get("reviewer_hops", 0), hops)
+
+    def test_reviewer_roundtrip_at_handoff_and_done(self):
+        state, events = self._reviewer_roundtrip()
+        self._check_roundtrip_delivery(state, events)
+
     def test_collect_done_accepts_combined_owner_and_reviewer_swap(self) -> None:
         """The case that used to force a Human/Ops `reconcile_merged_done`.
 
