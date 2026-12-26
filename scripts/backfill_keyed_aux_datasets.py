@@ -11,11 +11,23 @@ file/row counts, input and projected keyed bytes, elapsed run time, and every da
 duplicate copies of the same key disagree in substantive content. Pass ``--apply`` (requires
 operator approval on hosted) to write the keyed partitions and per-date summaries through
 ``KeyedDatasetStore``. Never deletes any existing run files.
+
+MARKET-KEYED-FLOW-MARGIN-DAY-BUDGET-20261225: ``--datasets tw_institutional_flow tw_margin_short_balance``
+(not in the default set) rebuilds the partitions from ``--since`` (default 2026-12-22) onward. The report
+gives, per date, rows by connector and the projected bytes of the merge with the stored partition against
+the day budget. A refused date is listed and the other dates are still applied.
+
+``dates[].projected_*`` is what ``--apply`` would publish; ``dates[].stored_check`` compares what is stored now
+(under ``--apply``: before the write) with the run files, key by key and by content hash. After a backfill, run
+``<root> --datasets tw_institutional_flow tw_margin_short_balance --verify``: it writes nothing and exits 1
+unless every date of each dataset is complete. "Complete" is relative to the run files: a date or a source that
+never reached ``normalized/`` cannot be told from here.
 """
 from __future__ import annotations
 
 import argparse
 import gzip
+import io
 import json
 import sys
 import time
@@ -31,8 +43,12 @@ DEFAULT_DATASETS: tuple[str, ...] = (
     "tw_trading_holidays",
     "tw_market_status_capture",
 )
+OFFICIAL_CHIP_DATASETS: tuple[str, ...] = ("tw_institutional_flow", "tw_margin_short_balance")
+# First date written under the current key (symbol.before.market); older partitions are left alone.
+OFFICIAL_CHIP_SINCE = "2026-12-22"
 SCHEMA_VERSION = "backfill_keyed_aux_datasets.v1"
 _MAX_SAMPLE_FILES_PER_KEY = 4
+_MAX_SAMPLE_KEYS = 20
 
 
 def _compact_raw_row(row: Mapping[str, Any], dataset: str, *, dir_date: str) -> dict[str, Any]:
@@ -105,16 +121,150 @@ def _scan_run_files(root: Path, dataset: str) -> list[tuple[str, int, str, int, 
     return entries
 
 
+def _part_size(items: Mapping[tuple[str, ...], Mapping[str, Any]], generation: int) -> int:
+    """Bytes ``KeyedDatasetStore`` would publish for these items (same lines, same gzip header)."""
+    from services.source_ingestion.daily_bars_store import _canonical
+
+    out = io.BytesIO()
+    with gzip.GzipFile(filename=f"part-g{generation}.jsonl.gz.tmp", fileobj=out, mode="wb", mtime=0) as gz:
+        for key in sorted(items):
+            gz.write((_canonical({k: v for k, v in items[key].items() if k != "_hash"}) + "\n").encode("utf-8"))
+    return len(out.getvalue())
+
+
+def _stored_check(
+    stored: Mapping[tuple[str, ...], Mapping[str, Any]],
+    incoming: Mapping[tuple[str, ...], Mapping[str, Any]],
+    problems: list[str],
+    *,
+    comparable: bool,
+) -> dict[str, Any]:
+    """Stored records of one date against the run-file records. Not comparable: counts are null."""
+    missing = sorted(set(incoming) - set(stored))
+    mismatched = sorted(k for k in set(incoming) & set(stored) if incoming[k]["_hash"] != stored[k]["_hash"])
+    extra = sorted(set(stored) - set(incoming))
+    sources: dict[str, dict[str, int]] = {}
+
+    def count(name: str, record: Mapping[str, Any]) -> None:
+        connector = str(record.get("connector_id") or "")
+        row = sources.setdefault(connector, dict.fromkeys(("expected", "stored", "missing", "mismatched", "extra"), 0))
+        row[name] += 1
+
+    for name, keys, records in (
+        ("expected", incoming, incoming), ("stored", stored, stored), ("missing", missing, incoming),
+        ("mismatched", mismatched, incoming), ("extra", extra, stored),
+    ):
+        for key in keys:
+            count(name, records[key])
+    if not incoming:
+        problems = [*problems, "no_expected_rows"]
+    if comparable and missing:
+        problems = [*problems, "missing_keys"]
+    if mismatched:
+        problems = [*problems, "content_mismatch"]
+    if not comparable:
+        for row in sources.values():
+            row.update(dict.fromkeys(("stored", "missing", "mismatched", "extra")))
+    return {
+        "complete": comparable and not problems,
+        "reasons": problems,
+        "expected_rows": len(incoming),
+        "stored_rows": len(stored) if comparable else None,
+        "missing_keys": len(missing) if comparable else None,
+        "mismatched_keys": len(mismatched) if comparable else None,
+        "extra_keys": len(extra) if comparable else None,
+        "by_connector": dict(sorted(sources.items())),
+        "sample_missing_keys": [list(k) for k in missing[:_MAX_SAMPLE_KEYS]] if comparable else [],
+        "sample_mismatched_keys": [list(k) for k in mismatched[:_MAX_SAMPLE_KEYS]],
+        "sample_extra_keys": [list(k) for k in extra[:_MAX_SAMPLE_KEYS]],
+    }
+
+
+def _project_partition(
+    store: Any,
+    part: str,
+    incoming: Mapping[tuple[str, ...], Mapping[str, Any]],
+    *,
+    verify: bool = False,
+) -> dict[str, Any]:
+    """Read-only check of one date: what is stored now, and what ``--apply`` would publish against the day budget.
+
+    A stored partition that cannot be read raises, except under ``verify`` where it is reported as incomplete.
+    """
+    from services.source_ingestion.daily_bars_store import _sha
+
+    decl = store.declaration
+    manifest = None
+    preserved = False
+    stored: dict[tuple[str, ...], dict[str, Any]] = {}
+    problems: list[str] = []
+    unreadable = False
+    try:
+        manifest = store.read_manifest(part)
+        preserved = manifest is not None and manifest.get("key_version") != decl.key_version
+        if manifest is None:
+            problems.append("no_keyed_partition")
+        elif preserved:
+            problems.append("key_version_mismatch")
+        else:
+            stored = store.read_partition(manifest)
+            if manifest.get("key_fields") != list(decl.key_fields):
+                problems.append("key_fields_mismatch")
+            digest = _sha(sorted([list(k), v["_hash"]] for k, v in stored.items()))
+            if digest != manifest.get("content_digest") or len(stored) != manifest.get("row_count"):
+                problems.append("manifest_mismatch")
+    except Exception as exc:  # noqa: BLE001 - a damaged partition is a finding of the check, not its end
+        if not verify:
+            raise
+        manifest, stored, unreadable = None, {}, True
+        problems.append(f"stored_unreadable: {type(exc).__name__}: {exc}"[:200])
+    check = _stored_check(stored, incoming, problems, comparable=not (preserved or unreadable))
+    merged = dict(stored)
+    changed = manifest is None
+    for key, item in incoming.items():
+        old = merged.get(key)
+        if old is None or old["_hash"] != item["_hash"]:
+            merged[key] = item
+            changed = True
+    by_connector: dict[str, int] = {}
+    for item in incoming.values():
+        connector = str(item.get("connector_id") or "")
+        by_connector[connector] = by_connector.get(connector, 0) + 1
+    if unreadable:
+        size = None
+    elif preserved:
+        size = int(manifest.get("bytes") or 0)
+    else:
+        size = _part_size(merged, int((manifest or {}).get("generation", 0)) + 1) if changed else int(manifest["bytes"])
+    return {
+        "date": part,
+        "rows_by_connector": dict(sorted(by_connector.items())),
+        "normalized_rows": len(incoming),
+        "stored_rows": int((manifest or {}).get("row_count", 0)),
+        "projected_rows": None if unreadable else int(manifest.get("row_count", 0)) if preserved else len(merged),
+        "stored_rows_not_in_run_files": 0 if preserved else len(set(merged) - set(incoming)),
+        "projected_bytes": size,
+        "day_budget_bytes": decl.day_budget_bytes,
+        "over_budget": size is not None and decl.day_budget_bytes is not None and size > decl.day_budget_bytes,
+        "preserved_other_key_version": preserved,
+        "stored_check": check,
+    }
+
+
 def backfill_dataset(
     root: Path,
     dataset: str,
     *,
     apply: bool = False,
+    since: str | None = None,
+    verify: bool = False,
 ) -> dict[str, Any]:
     """Scan existing run files for one dataset, detect disagreements, and dry-run or apply keyed backfill."""
     from services.source_ingestion.daily_bars_store import (
         KEYED_DATASETS,
         KEYED_SCHEMA_VERSION,
+        SURVIVORSHIP_AUX_KEYED_DATASETS,
+        DailyBudgetError,
         KeyedDatasetStore,
         _canonical,
         _sha,
@@ -130,11 +280,17 @@ def backfill_dataset(
     store = KeyedDatasetStore(root, decl)
     started = time.perf_counter()
 
+    chips = dataset in OFFICIAL_CHIP_DATASETS
+    since = (since or OFFICIAL_CHIP_SINCE) if chips else None
     files = _scan_run_files(root, dataset)
+    if since:
+        files = [item for item in files if item[0] >= since]
     run_files_scanned = len(files)
     run_files_bytes = sum(item[3] for item in files)
     rows_read = 0
     rows_skipped_no_key = 0
+    skipped_by_dir: dict[str, int] = {}
+    dirs_with_rows: set[str] = set()
 
     # partition -> key -> latest record (chronological order, newer wins)
     by_part: dict[str, dict[tuple[str, ...], dict[str, Any]]] = {}
@@ -166,8 +322,12 @@ def backfill_dataset(
             keyed = store.key_of(compact)
             if keyed is None:
                 rows_skipped_no_key += 1
+                skipped_by_dir[dir_date] = skipped_by_dir.get(dir_date, 0) + 1
                 continue
             key, partition = keyed
+            if since and partition < since:
+                continue
+            dirs_with_rows.add(dir_date)
             h = store.content_hash(compact)
             by_part.setdefault(partition, {})[key] = {"_hash": h, **compact}
             bucket = seen_hashes.setdefault((partition, key), {})
@@ -217,8 +377,50 @@ def backfill_dataset(
     partitions_unchanged = 0
     verified_partitions = 0
     verification_failures: list[dict[str, Any]] = []
+    # Projected before any write, so both modes report the same per-date figures.
+    dates = []
+    if chips:
+        # Also the dates that have no usable run-file row: a stored partition, or a run directory with nothing in it.
+        run_dirs = {p.name[5:] for p in (root / "normalized" / dataset).glob("date=*") if p.is_dir()}
+        unsampled = set(store.partitions()) | (run_dirs - dirs_with_rows)
+        for part in sorted(set(by_part) | {d for d in unsampled if d >= since}):
+            # A date --apply does not write must not stop it: report its damaged partition instead of raising.
+            day = _project_partition(store, part, by_part.get(part, {}), verify=verify or part not in by_part)
+            check = day["stored_check"]
+            if skipped_by_dir.get(part):
+                check["reasons"].append("rows_without_key")
+                check["complete"] = False
+            check["rows_without_key"] = skipped_by_dir.get(part, 0)
+            check["conflicting_keys"] = len(disagreements_map.get(part, ()))
+            dates.append(day)
 
-    if apply:
+    if apply and chips:
+        # One write per date: a refused date must not stop the dates after it.
+        for part in sorted(by_part):
+            records = [{k: v for k, v in item.items() if k != "_hash"}
+                       for _key, item in sorted(by_part[part].items())]
+            try:
+                write_out = store.write_records(records, ingest_run_id="backfill-keyed-aux-datasets")
+            except DailyBudgetError as exc:
+                over_budget_partitions.append(
+                    {"partition": exc.partition, "bytes": exc.size, "day_budget_bytes": exc.limit})
+                continue
+            partitions_written += len(write_out["partitions_written"])
+            partitions_unchanged += len(write_out["partitions_unchanged"])
+            v = store.verify_partition(part)
+            if v.get("verified"):
+                verified_partitions += 1
+            else:
+                verification_failures.append({"partition": part, "verify": v.get("reason")})
+            manifest = store.read_manifest(part)
+            if manifest is not None:
+                pbytes = int(manifest.get("bytes") or 0)
+                mbytes = store._manifest_path(part).stat().st_size
+                keyed_part_bytes += pbytes
+                keyed_manifest_bytes += mbytes
+                max_day_part_bytes = max(max_day_part_bytes, pbytes)
+                max_day_manifest_bytes = max(max_day_manifest_bytes, mbytes)
+    elif apply:
         all_records = [
             {k: v for k, v in item.items() if k != "_hash"}
             for part in sorted(by_part)
@@ -265,22 +467,31 @@ def backfill_dataset(
                 "files": [{"path": f"date={part}/part-g1.jsonl.gz", "rows": len(merged), "bytes": pbytes}],
                 "content_digest": digest,
             }
-            manifest["survivorship_summary"] = build_keyed_survivorship_summary(
-                dataset, part, manifest, merged.values(),
-            )
+            if dataset in SURVIVORSHIP_AUX_KEYED_DATASETS:
+                manifest["survivorship_summary"] = build_keyed_survivorship_summary(
+                    dataset, part, manifest, merged.values(),
+                )
             mbytes = len(json.dumps(manifest, sort_keys=True, separators=(",", ":")).encode("utf-8"))
             keyed_part_bytes += pbytes
             keyed_manifest_bytes += mbytes
             max_day_part_bytes = max(max_day_part_bytes, pbytes)
             max_day_manifest_bytes = max(max_day_manifest_bytes, mbytes)
-            if decl.day_budget_bytes is not None and pbytes > decl.day_budget_bytes:
+            if not chips and decl.day_budget_bytes is not None and pbytes > decl.day_budget_bytes:
                 over_budget_partitions.append(
                     {"partition": part, "bytes": pbytes, "day_budget_bytes": decl.day_budget_bytes}
                 )
 
+    if chips and not apply:
+        over_budget_partitions = [
+            {"partition": d["date"], "bytes": d["projected_bytes"], "day_budget_bytes": d["day_budget_bytes"]}
+            for d in dates if d["over_budget"]
+        ]
+
     elapsed_seconds = round(time.perf_counter() - started, 4)
     return {
         "dataset": dataset,
+        **({"since": since, "dates": dates,
+            "stored_complete": bool(dates) and all(d["stored_check"]["complete"] for d in dates)} if chips else {}),
         "run_files_scanned": run_files_scanned,
         "run_files_bytes": run_files_bytes,
         "rows_read": rows_read,
@@ -311,10 +522,14 @@ def backfill_store(
     *,
     datasets: Sequence[str] = DEFAULT_DATASETS,
     apply: bool = False,
+    since: str | None = None,
+    verify: bool = False,
 ) -> dict[str, Any]:
+    if verify and (apply or not set(datasets) <= set(OFFICIAL_CHIP_DATASETS)):
+        raise ValueError(f"verify is read-only and covers only {', '.join(OFFICIAL_CHIP_DATASETS)}")
     root_path = Path(root).resolve()
     started = time.perf_counter()
-    results = {ds: backfill_dataset(root_path, ds, apply=apply) for ds in datasets}
+    results = {ds: backfill_dataset(root_path, ds, apply=apply, since=since, verify=verify) for ds in datasets}
     elapsed_seconds = round(time.perf_counter() - started, 4)
     totals = {
         "run_files_scanned": sum(r["run_files_scanned"] for r in results.values()),
@@ -350,15 +565,27 @@ def main(argv: Sequence[str] | None = None) -> int:
         help="Write keyed partitions and per-date summaries (default is dry-run; hosted apply needs operator approval)",
     )
     parser.add_argument(
+        "--verify",
+        action="store_true",
+        help="Read-only: exit 1 unless every date of the flow and margin datasets is stored completely",
+    )
+    parser.add_argument(
         "--datasets",
         nargs="+",
         default=list(DEFAULT_DATASETS),
-        choices=list(DEFAULT_DATASETS),
-        help="Subset of auxiliary datasets to process (default: all three)",
+        choices=[*DEFAULT_DATASETS, *OFFICIAL_CHIP_DATASETS],
+        help="Datasets to process (default: the three auxiliary datasets)",
+    )
+    parser.add_argument(
+        "--since",
+        help=f"First date of the flow and margin datasets (default {OFFICIAL_CHIP_SINCE}; ignored by the others)",
     )
     parser.add_argument("--output", type=Path, help="Optional JSON report output path")
     args = parser.parse_args(argv)
-    report = backfill_store(args.root, datasets=tuple(args.datasets), apply=bool(args.apply))
+    if args.verify and (args.apply or not set(args.datasets) <= set(OFFICIAL_CHIP_DATASETS)):
+        parser.error(f"--verify excludes --apply and needs --datasets {' '.join(OFFICIAL_CHIP_DATASETS)}")
+    report = backfill_store(args.root, datasets=tuple(args.datasets), apply=bool(args.apply), since=args.since,
+                            verify=args.verify)
     text = json.dumps(report, indent=2, sort_keys=True, ensure_ascii=False)
     if args.output:
         args.output.parent.mkdir(parents=True, exist_ok=True)
@@ -367,6 +594,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     ok = (
         report["totals"]["over_budget_partitions_count"] == 0
         and report["totals"]["verification_failures_count"] == 0
+        and (not args.verify or all(r["stored_complete"] for r in report["datasets"].values()))
     )
     return 0 if ok else 1
 

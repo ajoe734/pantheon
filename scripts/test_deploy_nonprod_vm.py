@@ -7436,14 +7436,20 @@ def test_interrupt_at_any_profile_leaves_one_restore_for_the_steady_check(tmp_pa
             assert outcome.get("status") == "completed", (index, outcome, proc.stdout, proc.stderr[-500:])
             continue
         argv, env, out = host.profile_cmd(index, connector, dataset, hosts, behavior="hang")
-        child = subprocess.Popen(argv, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, start_new_session=True)
+        import signal
+
+        # A worker may inherit SIGHUP=SIG_IGN, which bash cannot trap again.
+        child = subprocess.Popen(
+            argv, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, start_new_session=True,
+            preexec_fn=lambda: signal.signal(signal.SIGHUP, signal.SIG_DFL),
+        )
         marker = host.dir / "hanging"
         for _ in range(300):
             if marker.exists():
                 break
             time.sleep(0.1)
         assert marker.exists()
-        child.send_signal(getattr(__import__("signal"), f"SIG{sig}"))
+        child.send_signal(getattr(signal, f"SIG{sig}"))
         text, _ = child.communicate(timeout=30)
         try:
             os.killpg(child.pid, 9)  # the stub's own sleeping helper process, not part of the product

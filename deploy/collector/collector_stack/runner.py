@@ -56,6 +56,10 @@ class SourceDisabledError(CollectorConfigError):
 class SourcePausedError(RuntimeError):
     """Raised when attempting to run a source that was auto-paused after consecutive blocks."""
 
+
+class VolumeComponentsEmptyError(RuntimeError):
+    """The four reports were valid but hold no row for any requested symbol; no bundle is written."""
+
 logger = logging.getLogger("collector_stack.runner")
 
 
@@ -70,6 +74,17 @@ class RunOutcome:
 
 
 LISTING_SOURCE_ID = "collector-tw-security-listing"
+
+VOLUME_COMPONENTS_SOURCE = "collector-tw-twse-price-history"
+# The connector keeps bundles with this run_id prefix out of the newest-close paths.
+VOLUME_COMPONENTS_RUN_PREFIX = "volume-components-"
+
+
+class _ComponentsBundleWriter(BundleWriter):
+    """Components share the price source's id; its host status entry belongs to the price runs."""
+
+    def update_host_status(self, **kwargs: Any) -> dict[str, Any]:
+        return {}
 
 # collector-tw-tpex-institutional-flow is left out on purpose. It loads history, and the listing only knows
 # shares seen since its first refresh, so shares delisted before that and every delisted ETF would be dropped.
@@ -391,6 +406,63 @@ class CollectorRunner:
             )
         raise CollectorConfigError(f"no spider or poller registered for source_id: {sid!r}")
 
+    def _admit_source(
+        self, source_id: str, started_iso: str, *, allow_disabled: bool = False
+    ) -> tuple[SourceFetchPolicy, SourceRuntimeState]:
+        """Policy and auto-pause checks every run passes before building its collector."""
+        policy = self.config.get_source(source_id)
+        if not policy.enabled and not allow_disabled:
+            raise SourceDisabledError(
+                f"source {source_id!r} is disabled by default in fetch-policy.json"
+            )
+        current_state = self.state_store.get_source_state(
+            source_id, current_policy_hash=policy.policy_hash,
+            now=datetime.fromisoformat(started_iso.replace("Z", "+00:00")),
+        )
+        if current_state.paused:
+            raise SourcePausedError(
+                f"source {source_id!r} is auto-paused ({current_state.paused_reason}); "
+                f"retry_at={current_state.retry_at}; authorization blocks require a policy change"
+            )
+        return policy, current_state
+
+    def run_volume_components(
+        self,
+        *,
+        run_id: str,
+        dates: Sequence[str],
+        symbols_filter: Sequence[str] | None,
+        started_at: datetime | str | None = None,
+        finished_at: datetime | str | None = None,
+    ) -> RunOutcome:
+        """Manual run of the TWSE volume-component reports: one bundle for the listed symbols, or none.
+
+        Any refusal or bad report raises before anything is written. The price source's run state
+        and host status are not updated, so an access block here does not count towards auto-pause.
+        """
+        symbols = [str(s).strip() for s in symbols_filter or () if str(s).strip()]
+        if not symbols:
+            raise CollectorConfigError("volume components require an explicit symbol list")
+        if not run_id.startswith(VOLUME_COMPONENTS_RUN_PREFIX):
+            raise CollectorConfigError(f"volume components run_id must start with {VOLUME_COMPONENTS_RUN_PREFIX!r}")
+        started_iso = started_at if isinstance(started_at, str) else utc_iso(started_at)
+        finished_iso = finished_at if isinstance(finished_at, str) else utc_iso(finished_at)
+        policy, state = self._admit_source(VOLUME_COMPONENTS_SOURCE, started_iso)
+        items = self.build_collector(policy).collect_volume_components(
+            dates=list(dict.fromkeys(dates)), symbols_filter=symbols, fetched_at=finished_iso,
+        )
+        if not items:
+            raise VolumeComponentsEmptyError(f"no volume component rows for {symbols} on {list(dates)}")
+        writer = _ComponentsBundleWriter(
+            self.root_dir, collector_version=self.config.collector_version, state_store=self.state_store
+        )
+        written = writer.write_bundle(
+            policy=policy, run_id=run_id, items=items, started_at=started_iso, finished_at=finished_iso,
+        )
+        return RunOutcome(
+            source_id=policy.source_id, run_id=run_id, status="complete", bundle=written, state=state,
+        )
+
     def run_source(
         self,
         source_id: str,
@@ -401,23 +473,9 @@ class CollectorRunner:
         allow_disabled: bool = False,
         collect_kwargs: Mapping[str, Any] | None = None,
     ) -> RunOutcome:
-        policy = self.config.get_source(source_id)
-        if not policy.enabled and not allow_disabled:
-            raise SourceDisabledError(
-                f"source {source_id!r} is disabled by default in fetch-policy.json"
-            )
-
         started_iso = started_at if isinstance(started_at, str) else utc_iso(started_at)
         finished_iso = finished_at if isinstance(finished_at, str) else utc_iso(finished_at)
-        current_state = self.state_store.get_source_state(
-            source_id, current_policy_hash=policy.policy_hash,
-            now=datetime.fromisoformat(started_iso.replace("Z", "+00:00")),
-        )
-        if current_state.paused:
-            raise SourcePausedError(
-                f"source {source_id!r} is auto-paused ({current_state.paused_reason}); "
-                f"retry_at={current_state.retry_at}; authorization blocks require a policy change"
-            )
+        policy, current_state = self._admit_source(source_id, started_iso, allow_disabled=allow_disabled)
 
         collector = self.build_collector(policy)
         kwargs = dict(collect_kwargs or {})

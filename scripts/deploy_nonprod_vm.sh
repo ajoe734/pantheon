@@ -2904,7 +2904,7 @@ api_url = os.environ.get("SOURCE_INGEST_API_URL", "http://127.0.0.1:18097")
 
 
 def _urlopen_waiting_for_source_ingest(request):
-    # source-ingest may still be warming up after its one recreate of the run: wait for it
+    # source-ingest may still be warming up (a deploy or a restore may have started it): wait for it
     # (bounded: attempts x (10s call + pause)) instead of failing on one 3 second call.
     import http.client
     import time
@@ -3457,8 +3457,8 @@ wait_for_source_ingest_restore_readiness() {
 }
 
 # TW-REFRESH-BOUNDED-ENTER-READINESS-20261130 (run 46323645365):
-# A bounded runtime stops the steady controller before recreating source-ingest, so
-# the /readyz heartbeat goes stale during cold start: a 503 whose only failing
+# A bounded runtime stops the steady controller, so the /readyz heartbeat goes stale
+# (also during a cold start when restore had to recreate source-ingest): a 503 whose only failing
 # dependency is source_freshness with controller_stale=true counts as ready; every
 # other 503 or non-JSON answer fails. Prints "ready" or "controller_stale".
 source_ingest_readyz_failure_summary() {
@@ -5423,8 +5423,8 @@ except Exception:
 # ---------------------------------------------------------------------------------------------
 # TW-REFRESH-ONE-BOUNDED-RUNTIME-PER-RUN-20261120:
 # One bounded runtime per refresh run: the first profile records the steady posture,
-# stops the steady controller and recreates source-ingest once (run-wide egress; token
-# only with a FinMind profile). Later profiles reuse it; the steady check restores once.
+# stops the steady controller and applies the posture to the serving source-ingest once
+# (run-wide egress; token only with a FinMind profile). Later profiles reuse it; the steady check restores once.
 # BOUNDED_RUNTIME_STATE_ROOT is for tests only.
 # ---------------------------------------------------------------------------------------------
 bounded_runtime_state_dir() {
@@ -6361,7 +6361,7 @@ print((env.get("SOURCE_INGEST_CONTROLLER_MODE") or "").strip())' "${steady_sched
     finmind_symbol_count="$(printf '%s' "${SOURCE_INGEST_ACTIVE_PAPER_SYMBOLS:-}" | tr ',' '\n' | sed '/^[[:space:]]*$/d' | sort -u | wc -l | tr -d ' ')"
     finmind_batch_count=$(( (finmind_symbol_count + 24) / 25 ))
     (( finmind_batch_count >= 1 )) || finmind_batch_count=1
-    # Stay within the recreated source-ingest API cap or the API rejects the run with HTTP 400;
+    # Stay within the source-ingest API cap or the API rejects the run with HTTP 400;
     # read the real cap from the running container (Compose default 2).
     local api_cap
     api_cap="$(docker exec "${cid}" printenv SOURCE_INGEST_SCHEDULER_MAX_CONCURRENCY 2>/dev/null | tr -d '[:space:]' || true)"
