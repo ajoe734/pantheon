@@ -38,6 +38,7 @@ import httpx
 import pytest
 from fastapi.testclient import TestClient
 
+from services.runtime_auth_inbound import encode_jwt_hs256
 from services.evolution import main as evolution_main
 from services.incident.incident import (
     IncidentCase,
@@ -83,6 +84,36 @@ def _clean_stores(tmp_path: Path):
         except Exception:
             pass
     evolution_main.proposal_inbox.clear()
+
+
+_PM_TENANT = "pantheon-default"
+_PM_JWT_SECRET = "synthetic-postmortem-test-secret-0123456789"
+
+
+def _reviewer_headers():
+    now = int(time.time())
+    token = encode_jwt_hs256(
+        {"sub": "synthetic-approver", "roles": ["approver"], "tenant_id": _PM_TENANT,
+         "iat": now, "exp": now + 3600},
+        secret=_PM_JWT_SECRET,
+    )
+    return {"Authorization": f"Bearer {token}", "X-Tenant-Id": _PM_TENANT}
+
+
+def _publish(client, url, **extra):
+    """Walk draft -> review -> approved -> published as a verified reviewer.
+
+    Steps already taken are refused as out of order, so replays publish again.
+    """
+    for status in ("review", "approved"):
+        client.post(url, json={"status": status}, headers=_reviewer_headers())
+    return client.post(url, json={"status": "published", **extra}, headers=_reviewer_headers())
+
+
+@pytest.fixture(autouse=True)
+def _postmortem_auth(monkeypatch):
+    monkeypatch.setenv("PANTHEON_POSTMORTEMS_JWT_SECRET", _PM_JWT_SECRET)
+    monkeypatch.setenv("POSTMORTEMS_DEFAULT_TENANT_ID", _PM_TENANT)
 
 
 @pytest.fixture
@@ -159,6 +190,7 @@ def _seed_incident_and_postmortem(
         runtime_id="runtime-l12-001",
         trace_id="trace-l12-001",
         root_cause="Execution slippage breach on volatile market open",
+        tenant_id=_PM_TENANT,
     )
     postmortems_main.store.create_postmortem(pm)
     return inc, pm
@@ -169,10 +201,7 @@ def test_postmortem_publish_creates_and_links_evolution_decision(clean_evolution
     inc, pm = _seed_incident_and_postmortem()
 
     pm_client = TestClient(postmortems_main.app)
-    pub_res = pm_client.post(
-        f"/api/postmortems/{pm.postmortem_id}/status",
-        json={"status": "published"},
-    )
+    pub_res = _publish(pm_client, f"/api/postmortems/{pm.postmortem_id}/status")
     assert pub_res.status_code == 200, pub_res.text
     assert pub_res.json()["status"] == "published"
 
@@ -231,10 +260,7 @@ def test_postmortem_delivery_fails_closed_when_auth_token_is_missing(clean_evolu
     )
 
     pm_client = TestClient(postmortems_main.app)
-    pub_res = pm_client.post(
-        f"/api/postmortems/{pm.postmortem_id}/status",
-        json={"status": "published"},
-    )
+    pub_res = _publish(pm_client, f"/api/postmortems/{pm.postmortem_id}/status")
     assert pub_res.status_code == 200
 
     evo_transport = httpx.ASGITransport(app=evolution_main.app)
@@ -269,10 +295,7 @@ def test_postmortem_delivery_fails_closed_when_auth_token_is_wrong(clean_evoluti
     )
 
     pm_client = TestClient(postmortems_main.app)
-    pub_res = pm_client.post(
-        f"/api/postmortems/{pm.postmortem_id}/status",
-        json={"status": "published"},
-    )
+    pub_res = _publish(pm_client, f"/api/postmortems/{pm.postmortem_id}/status")
     assert pub_res.status_code == 200
 
     evo_transport = httpx.ASGITransport(app=evolution_main.app)
@@ -309,7 +332,7 @@ def test_postmortem_delivery_fails_closed_when_tenant_is_forbidden(clean_evoluti
     )
 
     pm_client = TestClient(postmortems_main.app)
-    pm_client.post(f"/api/postmortems/{pm.postmortem_id}/status", json={"status": "published"})
+    _publish(pm_client, f"/api/postmortems/{pm.postmortem_id}/status")
 
     evo_transport = httpx.ASGITransport(app=evolution_main.app)
     real_async_client = httpx.AsyncClient
@@ -339,7 +362,7 @@ def test_postmortem_delivery_fails_closed_when_linkage_is_corrupted(clean_evolut
     )
 
     pm_client = TestClient(postmortems_main.app)
-    pm_client.post(f"/api/postmortems/{pm.postmortem_id}/status", json={"status": "published"})
+    _publish(pm_client, f"/api/postmortems/{pm.postmortem_id}/status")
 
     # Corrupt the outbox event payload linkage
     from services.foundation.reliable_delivery import ReliableOutboxRecord
@@ -377,7 +400,7 @@ def test_postmortem_delivery_idempotent_replay(clean_evolution_postmortem_env):
     )
 
     pm_client = TestClient(postmortems_main.app)
-    pm_client.post(f"/api/postmortems/{pm.postmortem_id}/status", json={"status": "published"})
+    _publish(pm_client, f"/api/postmortems/{pm.postmortem_id}/status")
 
     evo_transport = httpx.ASGITransport(app=evolution_main.app)
     real_async_client = httpx.AsyncClient
@@ -551,6 +574,7 @@ def test_real_http_postmortem_to_evolution_decision_e2e(tmp_path, capital_http_o
             runtime_id="runtime-http-e2e",
             trace_id="trace-http-e2e",
             root_cause="Real HTTP outbox delivery verification",
+            tenant_id=_PM_TENANT,
         )
     )
 
@@ -613,10 +637,7 @@ def test_real_http_postmortem_to_evolution_decision_e2e(tmp_path, capital_http_o
         _wait_for_url(client, f"http://127.0.0.1:{postmortem_port}/readyz")
 
         # 1. Publish postmortem over HTTP
-        publish_resp = client.post(
-            f"http://127.0.0.1:{postmortem_port}/api/postmortems/{postmortem_id}/status",
-            json={"status": "published"},
-        )
+        publish_resp = _publish(client, f"http://127.0.0.1:{postmortem_port}/api/postmortems/{postmortem_id}/status")
         assert publish_resp.status_code == 200, publish_resp.text
 
         # 2. Wait for outbox loop to deliver to evolution over HTTP with Bearer token
@@ -730,6 +751,7 @@ def _seed_evolution_incident_and_postmortem(
         runtime_id=f"runtime-{incident_id}",
         trace_id=f"trace-{incident_id}",
         root_cause="Paper slippage breach requiring governed review.",
+        tenant_id=_PM_TENANT,
         incident_cluster_id=f"cluster-{incident_id}",
     )
     evolution_main.incident_store.create_postmortem(pm)
@@ -941,12 +963,13 @@ def test_postmortem_outbox_delivery_preserves_verified_persona_and_bridge_consum
         runtime_id="runtime-outbox-attr-001",
         trace_id="trace-outbox-attr-001",
         root_cause="Paper drawdown breach.",
+        tenant_id=_PM_TENANT,
         incident_cluster_id="cluster-outbox-attr-001",
     )
     postmortems_main.store.create_postmortem(pm)
 
     pm_client = TestClient(postmortems_main.app)
-    pub_res = pm_client.post(f"/api/postmortems/{pm.postmortem_id}/status", json={"status": "published"})
+    pub_res = _publish(pm_client, f"/api/postmortems/{pm.postmortem_id}/status")
     assert pub_res.status_code == 200, pub_res.text
 
     evo_transport = httpx.ASGITransport(app=evolution_main.app)
@@ -1647,12 +1670,13 @@ def test_postmortem_outbox_delivery_fails_closed_on_revoked_and_conflicting_bind
         runtime_id="runtime-outbox-revoked-001",
         trace_id="trace-outbox-revoked-001",
         root_cause="Revoked binding test.",
+        tenant_id=_PM_TENANT,
         incident_cluster_id="cluster-outbox-revoked-001",
     )
     postmortems_main.store.create_postmortem(pm)
 
     pm_client = TestClient(postmortems_main.app)
-    assert pm_client.post(f"/api/postmortems/{pm.postmortem_id}/status", json={"status": "published"}).status_code == 200
+    assert _publish(pm_client, f"/api/postmortems/{pm.postmortem_id}/status").status_code == 200
 
     evo_transport = httpx.ASGITransport(app=evolution_main.app)
     real_async_client = httpx.AsyncClient

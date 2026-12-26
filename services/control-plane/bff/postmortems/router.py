@@ -11,13 +11,35 @@ from enum import Enum
 from typing import Any, Callable, Dict, Optional
 
 from fastapi import APIRouter, Header, HTTPException, Query
+from pydantic import BaseModel, ConfigDict
 
+from services.control_plane.bff.auth.policy import require_operator_role as _policy_require_operator_role
+from services.control_plane.bff.command_adapters.base import ActionUnavailableError, bound_tenant
 from services.control_plane.bff.models import ErrorCode
 from services.control_plane.bff.ports.lifecycle_telemetry_governance import (
     PostmortemsUnavailableError,
+    PostmortemTransitionRejected,
 )
 
 from .service import PostmortemService
+
+
+class PostmortemStatusBody(BaseModel):
+    """Only the target status; actor and tenant always come from the credential."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    status: str
+
+
+_REJECTED_CODES = {
+    400: ErrorCode.VALIDATION_FAILED,
+    401: ErrorCode.AUTH_REQUIRED,
+    403: ErrorCode.FORBIDDEN,
+    404: ErrorCode.RESOURCE_NOT_FOUND,
+    409: ErrorCode.OPERATION_NOT_ALLOWED,
+    422: ErrorCode.VALIDATION_FAILED,
+}
 
 
 def _default_extract_identity(authorization: Optional[str] = None) -> Any:
@@ -59,8 +81,9 @@ def create_postmortem_router(
     bff_error: Optional[Callable[..., Exception]] = None,
     meta_staleness: Optional[Callable[[], Any]] = None,
     postmortem_service: Optional[PostmortemService] = None,
+    require_operator_role: Optional[Callable[[Any], None]] = None,
 ) -> APIRouter:
-    """Build the canonical two-route Postmortem read router."""
+    """Build the canonical Postmortem router: two reads and the status change."""
 
     router = APIRouter()
     _get_store = (
@@ -71,6 +94,7 @@ def create_postmortem_router(
     _extract_identity = extract_identity or _default_extract_identity
     _require_read_role = require_read_role or _default_require_read_role
     _bff_error = bff_error or _default_bff_error
+    _require_operator_role = require_operator_role or _policy_require_operator_role
     _meta_staleness = meta_staleness or (lambda: None)
 
     def _get_service() -> PostmortemService:
@@ -166,6 +190,56 @@ def create_postmortem_router(
                 ErrorCode.RESOURCE_NOT_FOUND,
                 "Postmortem report not found",
                 f"Postmortem {report_id} does not exist",
+            )
+
+        return {
+            "data": postmortem,
+            "meta": {
+                "staleness": _meta_staleness(),
+            },
+        }
+
+    @router.post("/api/v1/postmortems/{report_id}/status")
+    def update_postmortem_status(
+        report_id: str,
+        body: PostmortemStatusBody,
+        authorization: Optional[str] = Header(default=None),
+        x_tenant_id: Optional[str] = Header(default=None),
+    ) -> Dict[str, Any]:
+        """IN-05: Postmortem status change, decided by the owner service."""
+
+        identity = _extract_identity(authorization)
+        _require_operator_role(identity)
+        token = (authorization or "").removeprefix("Bearer ").strip()
+        if not token or not (authorization or "").startswith("Bearer "):
+            raise _bff_error(401, ErrorCode.AUTH_REQUIRED, "Authentication required", "Missing Bearer token")
+        try:
+            tenant_id = bound_tenant({}, tenant_id=x_tenant_id, auth_token=token)
+        except ActionUnavailableError:
+            raise _bff_error(
+                403,
+                ErrorCode.FORBIDDEN,
+                "Tenant not permitted",
+                "The requested tenant is not a verified tenant of the caller",
+            )
+
+        try:
+            postmortem = _get_service().update_postmortem_status(
+                report_id, body.status, auth_token=token, tenant_id=tenant_id
+            )
+        except PostmortemTransitionRejected as exc:
+            raise _bff_error(
+                exc.status_code,
+                _REJECTED_CODES[exc.status_code],
+                "Postmortem status not changed",
+                exc.detail,
+            )
+        except PostmortemsUnavailableError:
+            raise _bff_error(
+                503,
+                ErrorCode.DEPENDENCY_UNAVAILABLE,
+                "Postmortem status change not confirmed",
+                "The postmortems owner did not confirm the change; read the report before retrying",
             )
 
         return {

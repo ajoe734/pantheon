@@ -251,6 +251,15 @@ class PostmortemsUnavailableError(RuntimeError):
     """
 
 
+class PostmortemTransitionRejected(RuntimeError):
+    """The Postmortems owner refused a status change and did not apply it."""
+
+    def __init__(self, status_code: int, detail: str) -> None:
+        super().__init__(detail)
+        self.status_code = status_code
+        self.detail = detail
+
+
 class DomainIncidentPort:
     """Incident owner reads/writes and Postmortem owner reads."""
 
@@ -751,6 +760,46 @@ class DomainIncidentPort:
             raise PostmortemsUnavailableError("Postmortem detail read failed") from None
         except Exception:
             raise PostmortemsUnavailableError("Postmortem detail read failed") from None
+
+    def update_postmortem_status(
+        self, report_id: str, status: str, *, auth_token: str, tenant_id: str
+    ) -> Dict[str, Any]:
+        """Ask the owner to move a postmortem one lifecycle step, as the caller.
+
+        Only the caller's own credential is sent, never the BFF read credential,
+        so the owner authorizes and attributes the real actor.
+        """
+        base_url = self._get_postmortems_api_url()
+        if not base_url:
+            raise PostmortemsUnavailableError("PANTHEON_POSTMORTEMS_API_URL is unconfigured")
+        req = urllib.request.Request(
+            f"{base_url}/api/postmortems/{urllib.parse.quote(report_id, safe='')}/status",
+            data=json.dumps({"status": status}).encode("utf-8"),
+            headers={
+                "Accept": "application/json",
+                "Content-Type": "application/json",
+                "Authorization": f"Bearer {auth_token}",
+                "X-Tenant-Id": tenant_id,
+            },
+            method="POST",
+        )
+        try:
+            with self._opener(req, timeout=5.0) as resp:
+                updated = json.loads(resp.read().decode("utf-8"))
+        except urllib.error.HTTPError as exc:
+            if exc.code not in (400, 401, 403, 404, 409, 422):
+                raise PostmortemsUnavailableError("Postmortem status change failed") from None
+            try:
+                detail = json.loads(exc.read().decode("utf-8"))["detail"]
+            except Exception:
+                detail = "The postmortems owner refused the status change"
+            raise PostmortemTransitionRejected(exc.code, str(detail)) from None
+        except Exception:
+            # ``from None``: the upstream error may echo the credential.
+            raise PostmortemsUnavailableError("Postmortem status change failed") from None
+        if not isinstance(updated, dict):
+            raise PostmortemsUnavailableError("Postmortem status change returned no record")
+        return self._normalize_owner_postmortem(updated, requested_id=report_id)
 
     def get_postmortem_by_incident(self, incident_id: str) -> Optional[Dict[str, Any]]:
         cid = str(incident_id or "").strip()
@@ -2032,6 +2081,13 @@ class CompositeLifecycleTelemetryGovernancePort:
 
     def get_postmortem_by_incident(self, incident_id: str) -> Optional[Dict[str, Any]]:
         return self.incidents.get_postmortem_by_incident(incident_id)
+
+    def update_postmortem_status(
+        self, report_id: str, status: str, *, auth_token: str, tenant_id: str
+    ) -> Dict[str, Any]:
+        return getattr(self.incidents, "update_postmortem_status")(
+            report_id, status, auth_token=auth_token, tenant_id=tenant_id
+        )
 
     def get_evolution_decisions_by_incident(self, incident_id: str) -> List[Dict[str, Any]]:
         return self.incidents.get_evolution_decisions_by_incident(incident_id)

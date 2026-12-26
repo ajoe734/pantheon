@@ -419,9 +419,20 @@ Time range parameters must be valid RFC 3339 timestamps. Inverted ranges (start 
 | `/api/v1/incidents/{incident_id}` | GET | IN-02 | `{ data: IncidentCase, meta }` | — |
 | `/api/v1/postmortems` | GET | IN-03 | `{ data: [PostmortemReport], page_info, meta }` (`meta.hidden_infrastructure_count`) | `time_range`, `status`, `q`, `include_infrastructure` |
 | `/api/v1/postmortems/{report_id}` | GET | IN-04 | `{ data: PostmortemReport, meta }` | — |
+| `/api/v1/postmortems/{report_id}/status` | POST | IN-04 status | `{ data: PostmortemReport, meta }` | body: `status` |
 | `/api/v1/kill-switch/status` | GET | IN-05 | `{ data: { active_freeze_orders: [FreezeOrder], affected_runtime_bindings: [RuntimeBinding] }, meta }` | — |
 
 **IN-03 infrastructure drafts (POSTMORTEM-SKIP-INFRA-DRAFTS-20261125)**: draft postmortems of infrastructure-health and monitor-agent incidents are hidden by default; `include_infrastructure=true` passes through to the owner and shows them. `meta.hidden_infrastructure_count` reports how many were hidden (`null` when the surface is `unavailable`, or when the owner omits the field or returns a malformed/negative value: unknown is never reported as 0; `unavailable` stays distinct from an empty `ok` list). `total` and `page_info.total` count visible rows only and are exact. Reviewed, approved and published infrastructure postmortems are never hidden. The row shape is unchanged. Wrong tenant or role is refused as before.
+
+**Postmortem status change (POSTMORTEM-REVIEW-FLOW-20261227)**: `POST /api/v1/postmortems/{report_id}/status` with body `{"status": "review" | "approved" | "published"}`. No other body field is accepted (422).
+
+- Order: `draft → review → approved → published`, one step per request. Skipping, reversing or repeating a step is 409; `published → published` is an accepted replay; an unknown status is 400.
+- Identity: the caller's own Bearer token (or browser session) is forwarded to the postmortems owner, which verifies it again and takes actor, tenant and roles from it. The BFF read credential is never used. `X-Tenant-Id` is optional at the BFF and must name a verified tenant of the caller.
+- Roles (decided by the owner): `review` needs `operator`, `service` or a review role; `approved` and `published` need a review role (`approver`, `admin`, `governance_reviewer`, `risk_owner`, `governance_committee`). The `reviewer` and `viewer` roles cannot change status.
+- Refusals: 401 unauthenticated, 403 wrong role or tenant, 404 report not in the caller's tenant (including legacy records without a tenant), 409 out of order or changed concurrently, 503 not confirmed (read the report before retrying).
+- Record: each change appends `{ts, actor, description}` to the report's `timeline`; `description` carries the from/to status, tenant and roles.
+- UI: the frontend needs no new read; offer only the next step for the row's `status`.
+- Deployment: the postmortems service must be able to verify the BFF's tokens (`PANTHEON_POSTMORTEMS_JWT_*` / JWKS matching the BFF issuer). Strict mode without that refuses every change.
 
 ### 9.8 Evolution Surfaces (EV-01–EV-04)
 

@@ -360,34 +360,134 @@ def test_get_postmortem_operator_payload():
 # POST /api/postmortems/{id}/status
 # ---------------------------------------------------------------------------
 
-def test_status_draft_to_review():
+def _create_tenant_pm(tenant: str = "tenant-a") -> None:
     _seed_incident()
-    client.post("/api/postmortems", json=_PM_PAYLOAD)
-    r = client.post(f"/api/postmortems/{_PM_ID}/status", json={"status": "review"})
-    assert r.status_code == 200
-    assert r.json()["status"] == "review"
+    created = client.post("/api/postmortems", json=_PM_PAYLOAD, headers=_tenant_headers(tenant, ("operator",)))
+    assert created.status_code == 201, created.text
 
 
-def test_status_to_published_sets_published_at():
-    _seed_incident()
-    client.post("/api/postmortems", json=_PM_PAYLOAD)
-    r = client.post(f"/api/postmortems/{_PM_ID}/status", json={"status": "published"})
-    assert r.status_code == 200
-    body = r.json()
+def _set_status(status: str, roles=("approver",), tenant: str = "tenant-a", headers=None):
+    return client.post(
+        f"/api/postmortems/{_PM_ID}/status",
+        json={"status": status},
+        headers=_tenant_headers(tenant, roles) if headers is None else headers,
+    )
+
+
+def test_status_lifecycle_records_each_verified_actor(strict_auth):
+    _create_tenant_pm()
+    assert _set_status("review", ("operator",)).status_code == 200
+    assert _set_status("approved").status_code == 200
+    published = _set_status("published")
+    assert published.status_code == 200, published.text
+    body = published.json()
     assert body["status"] == "published"
     assert body["published_at"] is not None
+    assert [e["actor"] for e in body["timeline"]] == ["reader"] * 3
+    assert "draft -> review (tenant=tenant-a, roles=operator)" in body["timeline"][0]["description"]
+    assert store.get_postmortem(_PM_ID).timeline == body["timeline"]
+    # Replay is accepted and leaves no new trace.
+    assert _set_status("published").json()["timeline"] == body["timeline"]
 
 
-def test_status_invalid():
-    _seed_incident()
-    client.post("/api/postmortems", json=_PM_PAYLOAD)
-    r = client.post(f"/api/postmortems/{_PM_ID}/status", json={"status": "invalid"})
-    assert r.status_code == 400
+def test_status_body_cannot_name_the_actor(strict_auth):
+    _create_tenant_pm()
+    r = client.post(
+        f"/api/postmortems/{_PM_ID}/status",
+        json={"status": "review", "actor_id": "someone-else", "tenant_id": "tenant-b"},
+        headers=_tenant_headers("tenant-a", ("operator",)),
+    )
+    assert r.status_code == 200
+    assert r.json()["tenant_id"] == "tenant-a"
+    assert r.json()["timeline"][0]["actor"] == "reader"
 
 
-def test_status_404():
-    r = client.post("/api/postmortems/pm-missing/status", json={"status": "review"})
-    assert r.status_code == 404
+@pytest.mark.parametrize(
+    "headers",
+    [
+        {},
+        {"X-Tenant-Id": "tenant-a"},
+        {"Authorization": "Bearer someone:admin", "X-Tenant-Id": "tenant-a"},
+        {"Authorization": "Bearer nope.bad.sig", "X-Tenant-Id": "tenant-a"},
+    ],
+)
+def test_status_rejects_unauthenticated(strict_auth, monkeypatch, headers):
+    monkeypatch.setenv("POSTMORTEMS_READ_AUTH", "legacy_anonymous")
+    _create_tenant_pm()
+    assert _set_status("review", headers=headers).status_code == 401
+    assert store.get_postmortem(_PM_ID).status == "draft"
+
+
+def test_status_rejects_unsigned_token_in_permissive_mode(strict_auth, monkeypatch):
+    monkeypatch.setenv("PANTHEON_POSTMORTEMS_AUTH_MODE", "permissive")
+    _create_tenant_pm()
+    headers = {"Authorization": "Bearer someone:admin", "X-Tenant-Id": "tenant-a"}
+    assert _set_status("review", headers=headers).status_code == 403
+    assert store.get_postmortem(_PM_ID).status == "draft"
+
+
+@pytest.mark.parametrize(
+    "current,target,role",
+    [
+        ("draft", "review", "viewer"),
+        ("draft", "review", "reviewer"),
+        ("draft", "review", "runtime_writer"),
+        ("review", "approved", "operator"),
+        ("review", "approved", "service"),
+        ("approved", "published", "operator"),
+        ("published", "published", "operator"),
+    ],
+)
+def test_status_rejects_wrong_role(strict_auth, current, target, role):
+    _create_tenant_pm()
+    store._postmortems[_PM_ID] = replace(store.get_postmortem(_PM_ID), status=current)
+    assert _set_status(target, (role,)).status_code == 403
+    assert store.get_postmortem(_PM_ID).status == current
+
+
+def test_status_rejects_cross_tenant_and_unstamped_records(strict_auth):
+    _create_tenant_pm("tenant-a")
+    assert _set_status("review", tenant="tenant-b").status_code == 404
+    forged = {**_tenant_headers("tenant-b", ("approver",)), "X-Tenant-Id": "tenant-a"}
+    assert _set_status("review", headers=forged).status_code == 403
+    assert store.get_postmortem(_PM_ID).status == "draft"
+    store._postmortems[_PM_ID] = replace(store.get_postmortem(_PM_ID), tenant_id=None)
+    assert _set_status("review").status_code == 404
+
+
+@pytest.mark.parametrize(
+    "current,target",
+    [
+        ("draft", "draft"),
+        ("draft", "approved"),
+        ("draft", "published"),
+        ("review", "published"),
+        ("review", "draft"),
+        ("approved", "review"),
+        ("published", "approved"),
+    ],
+)
+def test_status_rejects_out_of_order_before_preparing_delivery(strict_auth, monkeypatch, current, target):
+    _create_tenant_pm()
+    store._postmortems[_PM_ID] = replace(store.get_postmortem(_PM_ID), status=current)
+    prepared = []
+    monkeypatch.setattr(
+        "services.postmortems.main._prepare_evolution_delivery",
+        lambda *args: prepared.append(args),
+    )
+    r = _set_status(target)
+    assert r.status_code == 409, r.text
+    assert store.get_postmortem(_PM_ID).status == current
+    assert prepared == []
+
+
+def test_status_invalid(strict_auth):
+    _create_tenant_pm()
+    assert _set_status("invalid").status_code == 400
+
+
+def test_status_404(strict_auth):
+    assert _set_status("review").status_code == 404
 
 
 # ---------------------------------------------------------------------------
