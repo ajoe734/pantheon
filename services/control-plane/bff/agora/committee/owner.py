@@ -134,7 +134,7 @@ def _bound_case_file_result_state(
     tenant_id: Any,
     owner_persona_id: Optional[str],
 ) -> Optional[tuple[str, frozenset[str], frozenset[str]]]:
-    """Verify one bound case file and return (digest, verified_result_ids, disallowed_cited_ids)."""
+    """Verify one bound case file in one pass: (digest, visible_ok, verified_results)."""
     if (not isinstance(tenant_id, str) or not tenant_id.strip() or owner_persona_id is None
             or not isinstance(raw_case, Mapping) or not isinstance(proj_case, Mapping)):
         return None
@@ -152,69 +152,68 @@ def _bound_case_file_result_state(
     if raw_digest != expected or cid != f"casefile-{expected[:24]}":
         return None
     raw_groups = raw_case.get("groups")
-    if not isinstance(raw_groups, Mapping):
+    proj_groups = proj_case.get("groups")
+    if not isinstance(raw_groups, Mapping) or not isinstance(proj_groups, Mapping):
         return None
 
-    raw_items_by_id: dict[str, list[tuple[str, Mapping[str, Any]]]] = {}
-    disallowed_cited_ids: set[str] = set()
+    seen: set[str] = set()
+    disallowed: set[str] = set()
+    visible_ok: set[str] = set()
+    verified_results: set[str] = set()
     for group_name, raw_group in raw_groups.items():
-        if not isinstance(raw_group, Mapping):
+        if not isinstance(raw_group, Mapping) or not isinstance(raw_group.get("items"), list):
             continue
-        group_items = raw_group.get("items")
-        if not isinstance(group_items, list):
-            continue
-        for raw_item in group_items:
+        proj_group = proj_groups.get(group_name)
+        proj_ids = (
+            {i["item_id"] for i in (proj_group.get("items") or [])
+             if isinstance(i, Mapping) and isinstance(i.get("item_id"), str)}
+            if isinstance(proj_group, Mapping) else set()
+        )
+        facts_ok = group_name == "facts" and raw_group.get("status") in {"ok", "partial"}
+        for raw_item in raw_group["items"]:
             if not isinstance(raw_item, Mapping):
                 continue
             item_id = raw_item.get("item_id")
             if not isinstance(item_id, str) or not item_id:
                 continue
-            raw_items_by_id.setdefault(item_id, []).append((group_name, raw_item))
+            if item_id in seen:
+                disallowed.add(item_id)
+                continue
+            seen.add(item_id)
             sf = raw_item.get("subject_fields")
             if (_private(raw_item)
                     or (raw_item.get("tenant_id") is not None and raw_item.get("tenant_id") != tenant_id)
                     or (isinstance(sf, Mapping) and (
                         _private(sf) or (sf.get("tenant_id") is not None and sf.get("tenant_id") != tenant_id)
                     ))):
-                disallowed_cited_ids.add(item_id)
+                disallowed.add(item_id)
+                continue
+            if item_id not in proj_ids:
+                continue
+            kind = raw_item.get("kind")
+            if kind == "meeting_action_result" or item_id.startswith("facts:meeting_action_result:"):
+                sid = raw_item.get("source_id")
+                excerpt = raw_item.get("excerpt")
+                ticket_id = sf.get("ticket_id") if isinstance(sf, Mapping) else None
+                if (facts_ok
+                        and raw_item.get("group") == "facts"
+                        and kind == "meeting_action_result"
+                        and raw_item.get("source_owner") == "research-svc"
+                        and isinstance(sid, str) and bool(sid) and sid.strip() == sid
+                        and item_id == f"facts:meeting_action_result:{sid}"
+                        and isinstance(excerpt, str) and bool(excerpt.strip())
+                        and (ticket_id is None or ticket_id == sid)):
+                    visible_ok.add(item_id)
+                    verified_results.add(item_id)
+                else:
+                    disallowed.add(item_id)
+            else:
+                visible_ok.add(item_id)
 
-    verified_result_ids: set[str] = set()
-    facts_group = raw_groups.get("facts")
-    proj_facts = (proj_case.get("groups") or {}).get("facts") if isinstance(proj_case.get("groups"), Mapping) else None
-    if (isinstance(facts_group, Mapping)
-            and facts_group.get("status") in {"ok", "partial"}
-            and isinstance(facts_group.get("items"), list)
-            and isinstance(proj_facts, Mapping)):
-        visible_facts_ids = {
-            i["item_id"]
-            for i in (proj_facts.get("items") or [])
-            if isinstance(i, Mapping) and isinstance(i.get("item_id"), str)
-        }
-        for item_id in visible_facts_ids:
-            if item_id in disallowed_cited_ids:
-                continue
-            entries = raw_items_by_id.get(item_id, [])
-            if len(entries) != 1:
-                continue
-            grp_name, raw_item = entries[0]
-            if (grp_name != "facts"
-                    or raw_item.get("group") != "facts"
-                    or raw_item.get("kind") != "meeting_action_result"
-                    or raw_item.get("source_owner") != "research-svc"):
-                continue
-            source_id = raw_item.get("source_id")
-            if (not isinstance(source_id, str) or not source_id.strip() or source_id != source_id.strip()
-                    or item_id != f"facts:meeting_action_result:{source_id}"):
-                continue
-            excerpt = raw_item.get("excerpt")
-            if not isinstance(excerpt, str) or not excerpt.strip():
-                continue
-            sf = raw_item.get("subject_fields")
-            if isinstance(sf, Mapping) and sf.get("ticket_id") is not None and sf.get("ticket_id") != source_id:
-                continue
-            verified_result_ids.add(item_id)
-
-    return raw_digest, frozenset(verified_result_ids), frozenset(disallowed_cited_ids)
+    if disallowed:
+        visible_ok -= disallowed
+        verified_results -= disallowed
+    return raw_digest, frozenset(visible_ok), frozenset(verified_results)
 
 
 def _no_action_cites_meeting_action_result(
@@ -223,19 +222,15 @@ def _no_action_cites_meeting_action_result(
     cycle: Mapping[str, Any],
     bound_cases: Mapping[str, Optional[tuple[str, frozenset[str], frozenset[str]]]],
 ) -> bool:
-    if d.get("kind") != "no_action" or d.get("status") != "no_action":
-        return False
-    if cycle.get("failure_reason"):
+    if d.get("kind") != "no_action" or d.get("status") != "no_action" or cycle.get("failure_reason"):
         return False
     cid = d.get("case_file_id")
-    if not isinstance(cid, str) or not cid:
-        return False
-    state = bound_cases.get(cid)
+    state = bound_cases.get(cid) if isinstance(cid, str) and cid else None
     if state is None:
         return False
-    raw_digest, verified_result_ids, disallowed_cited_ids = state
+    raw_digest, visible_ok, verified_results = state
     d_digest = d.get("case_file_digest")
-    if not isinstance(d_digest, str) or not d_digest or d_digest != raw_digest:
+    if not isinstance(d_digest, str) or d_digest != raw_digest:
         return False
     if d.get("case_file_scope") == "cycle" and isinstance(cycle.get("case_file"), Mapping):
         header = cycle["case_file"]
@@ -244,12 +239,11 @@ def _no_action_cites_meeting_action_result(
         if header.get("digest") is not None and header.get("digest") != raw_digest:
             return False
     refs = d.get("cited_case_file_item_ids")
-    if not isinstance(refs, list):
+    if not isinstance(refs, list) or not refs:
         return False
-    str_refs = [r for r in refs if isinstance(r, str)]
-    if not str_refs or any(r in disallowed_cited_ids for r in str_refs):
+    if not all(isinstance(r, str) and r in visible_ok for r in refs):
         return False
-    return any(r in verified_result_ids for r in str_refs)
+    return any(r in verified_results for r in refs)
 
 
 def _decision_reason(

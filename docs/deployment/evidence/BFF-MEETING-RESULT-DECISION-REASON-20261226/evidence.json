@@ -93,14 +93,14 @@
     "Persona cycle producer, historical packets, acceptance probes, persistent writers, scheduled jobs, or live trading"
   ],
   "changes": [
-    "services/control-plane/bff/agora/committee/owner.py: extracted _bounded_reason (4000-char max, verbatim, else null), added _single_owner_persona, _bound_case_file_result_state (verifies tenant, single-owner persona, SHA-256 digest & case_file_id match, private/foreign-tenant item checks on raw_case across all groups, duplicate item_id rejection, facts status ok/partial, research-svc source_owner, meeting_action_result kind, source_id/item_id/ticket_id alignment, non-blank excerpt; allows both pending chair review and accepted results), added _no_action_cites_meeting_action_result (requires kind=no_action, status=no_action, no cycle.failure_reason, bound case_file_id & matching case_file_digest, cycle header check when scope=cycle, no disallowed cited item, >=1 verified visible meeting_action_result in THIS bound case file), and wired lazy per-case-file caching in project_packet.",
-    "services/control-plane/bff/tests/test_case_file_views.py: added test_no_action_citing_meeting_action_result_projects_bounded_reason (dual citations 345d, pending MT2 cdfc, accepted result, same-citation different reasons, unresolved refs 6108, 4000/4001/missing/None/blank/non-string bounds), parametrized test_no_action_reason_never_uses_cross_case_file_known_union_or_colliding_item_id (absent, wrong_kind, wrong_source_owner, private), and test_no_action_reason_negative_security_and_integrity_boundaries (NO_ACTION_PRIVATE_NOTE, memory-only, ticket-only, unresolved prefix, unauthorized source_owner, wrong group, bad source_id, bad subject_fields.ticket_id, blank excerpt, duplicate item_id, persona_private/user_private result, mixed valid+private citation, foreign item/sf tenant, missing/wrong digest, bad status, tampered raw case, mismatched header, failure_reason, other/multi persona, bad sponsor, cross-tenant 404 and case_file_invalid).",
-    "docs/operations/problem-register.md: appended only the 2026-12-26 instance and BFF/FE split inside the existing RC6 WP6.3 W48 row."
+    "services/control-plane/bff/agora/committee/owner.py: extracted _bounded_reason (4000-char max, verbatim, else null), added _single_owner_persona, simplified _bound_case_file_result_state into a single pass over raw_groups/proj_groups returning (digest, visible_ok, verified_results) (verifying tenant, single-owner persona, SHA-256 digest & case_file_id match, private/foreign-tenant checks on raw_case, duplicate item_id rejection, spoofed/malformed meeting_action_result rejection, facts status ok/partial, research-svc source_owner, source_id/item_id/ticket_id alignment, non-blank excerpt; allowing both pending chair review and accepted results), tightened _no_action_cites_meeting_action_result to require every entry in cited_case_file_item_ids to be a non-empty str in this bound case file's visible_ok (rejecting partial, cross-case mixed, non-string, and spoofed-mixed citations) with >=1 verified_results item, and wired lazy per-case-file caching in project_packet.",
+    "services/control-plane/bff/tests/test_case_file_views.py: updated test_no_action_citing_meeting_action_result_projects_bounded_reason (Qinghe 345d 5/5 projected, Chengchuan cdfc pending MT2 9/9 projected, accepted result, same-citation different reasons, Hengyue 6108 1+2 missing and Chengchuan ac27 2+1 missing conservatively withheld with unresolved refs preserved, 4000/4001/missing/None/blank/non-string bounds), added test_no_action_reason_via_real_action_case_file_builder (submitted & accepted through real persona_cycle_controller._action_case_file), updated parametrized test_no_action_reason_never_uses_cross_case_file_known_union_or_colliding_item_id (added mixed-cases check across cf_a and cf_b), and extended test_no_action_reason_negative_security_and_integrity_boundaries (added invalid-entry False/None/int, partial, and spoofed-mix).",
+    "docs/operations/problem-register.md: updated only the existing RC6 WP6.3 W48 row with the clarified whole-list bound-case contract and 6108/ac27 withholding."
   ],
   "contract": {
     "location": "data.case_file_view.decisions[i].reason",
     "meeting_action": "unchanged (present for kind == 'meeting_action', verbatim <=4000 chars or null)",
-    "no_action": "present only when kind == 'no_action', status == 'no_action', cycle has no failure_reason, single-owner tenant-matched SHA-256-verified bound case file matches decision case_file_id/case_file_digest (and cycle header when scope == 'cycle'), no cited item is private/foreign-tenant in raw_case, and >=1 cited item is a unique visible facts research-svc meeting_action_result with non-blank excerpt; value is verbatim non-blank string <=4000 chars or null; omitted otherwise.",
+    "no_action": "present only when kind == 'no_action', status == 'no_action', cycle has no failure_reason, single-owner tenant-matched SHA-256-verified bound case file matches decision case_file_id/case_file_digest (and cycle header when scope == 'cycle'), cited_case_file_item_ids is a non-empty list where EVERY entry is a str resolving to a unique non-private same-tenant visible item in THIS bound case file (rejecting partial, cross-case mixed, non-string, and spoofed-mixed citations; withholding Hengyue 6108 and Chengchuan ac27 while preserving status, qualified cited_item_ids, and unresolved_item_ids), and >=1 cited item is a verified visible facts research-svc meeting_action_result with non-blank excerpt; value is verbatim non-blank string <=4000 chars or null; omitted otherwise.",
     "fe_consumer": "ajoe734/execute-plans PR #1270 (OPEN, FE-MEETING-RESULT-DECISION-REASON-20261226) reuses existing case_file_view.decisions[].reason without BFF or type changes."
   },
   "runtime_budget": {
@@ -110,21 +110,23 @@
     "new_http_or_db_queries": 0,
     "hosted_scale": "3 trading personas x 1 daily cycle per trading day = 3 packets/trading day",
     "response_size_increment": "At most 4000 chars verbatim per eligible no_action decision citing a verified meeting_action_result; 0 bytes for ineligible no_action decisions.",
-    "cpu_overhead_measured": "avg 0.617 ms per project_packet call (100-iteration benchmark on a 7117-byte case file with 10 meeting_action_result items and a 4000-char reason); SHA-256 verification runs lazily and at most once per bound case_file_id per packet.",
+    "cpu_overhead_measured": "avg 1.068 ms per project_packet call under concurrent pytest load (0.617 ms idle; 100-iteration benchmark on a 7117-byte case file with 10 meeting_action_result items and a 4000-char reason); single-pass group validation and SHA-256 verification run lazily and at most once per bound case_file_id per packet.",
     "growth_per_day": "0 persisted bytes/day",
     "cap": "4000 chars per decision.reason (matches CycleProposal.reason max_length=4000)",
     "cleanup": "N/A (ephemeral per-request in-memory projection)"
   },
   "verification": {
     "commands": [
+      ".venv-pantheon/bin/python3 -m pytest -q /home/chloe_ong_dev_cctech_support_com/pantheon-acceptance-evidence/meeting-followthrough-20261130.1uo81kGt/check-20261226-PyhrFe70/test_decision_read.py",
       ".venv-pantheon/bin/python3 -m pytest -q services/control-plane/bff/tests/test_case_file_views.py",
       ".venv-pantheon/bin/python3 -m pytest -q acceptance/test_meeting_action_followthrough.py services/consultation/tests/test_persona_meeting_action_loop.py services/control-plane/bff/tests/test_agora_meetings.py services/control-plane/bff/tests/test_meetings_views.py services/control-plane/bff/tests/test_cited_evidence_list.py services/search/tests/test_retrieval_query_log.py",
       "python3 -m py_compile services/control-plane/bff/agora/committee/owner.py services/control-plane/bff/tests/test_case_file_views.py && git diff --check"
     ],
     "results": [
-      "52 passed, 3 warnings in 51.31s (exit 0)",
-      "414 passed, 51 skipped, 75 warnings in 222.86s (exit 0; skipped DB/PG tests require live DSN)",
-      "syntax_and_ws_ok (exit 0)"
+      "13 passed, 1 warning in 6.85s (exit 0; PytestCacheWarning on read-only evidence dir)",
+      "54 passed, 3 warnings in 36.04s (exit 0)",
+      "414 passed, 51 skipped, 75 warnings in 293.52s (exit 0; skipped DB/PG tests require live DSN)",
+      "checks_ok (exit 0)"
     ]
   },
   "independent_review": {

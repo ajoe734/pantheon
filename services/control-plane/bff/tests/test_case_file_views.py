@@ -933,14 +933,12 @@ def test_no_action_citing_meeting_action_result_projects_bounded_reason(seeded, 
     base_case = compose("persona-a")
     shared = [i for i in items(base_case) if i.get("relevance_scope") != "persona_private"]
     assert len(shared) >= 2
-    other_ids = [i["item_id"] for i in shared[:3]]
-    while len(other_ids) < 3:
-        other_ids.append(shared[0]["item_id"])
 
     tid_q1 = "rt-action-978778a2e816de5292558b64c31fb79e"
     tid_q2 = "rt-action-c8c0934c075a98f5d94f4bf7f44faacd"
     tid_mt2 = "rt-action-ac71eba28b4007b1941a4c4adceab910"
     tid_hy = "rt-action-16f4b51de06f6629684a6ab4402dbc5a"
+    tid_ac2 = "rt-action-2bebc64659c5aa1913b5e06bea047e92"
     tid_acc = "rt-action-accepted-0001"
     extra_evidence = [
         {
@@ -953,13 +951,14 @@ def test_no_action_citing_meeting_action_result_projects_bounded_reason(seeded, 
             "retrieval_mode": "hybrid",
             "retrieval_score": 0.6,
         }
-        for idx in range(3)
+        for idx in range(8)
     ]
     extra_facts = [
         _meeting_result_item(tid_q1, accepted=True, review_status="accepted"),
         _meeting_result_item(tid_q2, accepted=False, review_status="submitted"),
         _meeting_result_item(tid_mt2, accepted=False, review_status="submitted"),
         _meeting_result_item(tid_hy, accepted=False, review_status="submitted"),
+        _meeting_result_item(tid_ac2, accepted=False, review_status="submitted"),
         _meeting_result_item(tid_acc, accepted=True, review_status="accepted"),
     ]
     case = _rehashed_case(base_case, {"facts": extra_facts, "evidence": extra_evidence})
@@ -974,34 +973,41 @@ def test_no_action_citing_meeting_action_result_projects_bounded_reason(seeded, 
     reason_accepted = "Accepted meeting result confirms existing exposure; keeping course."
     reason_same_a = "First decision citing MT2: waiting on chair agenda."
     reason_same_b = "Second decision citing MT2: liquidity check unchanged."
-    reason_hy = "Cited Hengyue result with two unresolved refs kept visible."
+    reason_hy_secret = "HENGYUE_6108_PARTIAL_REASON_WITHHELD"
+    reason_ac27_secret = "CHENGCHUAN_AC27_PARTIAL_REASON_WITHHELD"
     reason_exact_4000 = "z" * 4000
     reason_over_4001 = "OVER_4001_SECRET_" + ("x" * 3984)
     assert len(reason_over_4001) == 4001
 
     decisions = [
-        # 0: Dual simultaneous citations (Qinghe 12/24 345d pattern: 5 resolved, 0 missing)
+        # 0: Dual simultaneous citations (Qinghe 12/24 345d pattern: 5/5 resolved, 0 missing)
         _bound_no_action(case, [
             f"facts:meeting_action_result:{tid_q1}",
             f"facts:meeting_action_result:{tid_q2}",
-            *ev_ids,
+            *ev_ids[:3],
         ], reason_dual),
-        # 1: Pending chair review MT2 (Chengchuan 12/25 cdfc pattern)
-        _bound_no_action(case, [f"facts:meeting_action_result:{tid_mt2}"], reason_mt2),
+        # 1: Pending chair review MT2 (Chengchuan 12/25 cdfc pattern: 9/9 resolved, 0 missing)
+        _bound_no_action(case, [f"facts:meeting_action_result:{tid_mt2}", *ev_ids[:8]], reason_mt2),
         # 2: Accepted meeting result
         _bound_no_action(case, [f"facts:meeting_action_result:{tid_acc}"], reason_accepted),
         # 3 & 4: Same citation, different reasons keep per-record binding and order
         _bound_no_action(case, [f"facts:meeting_action_result:{tid_mt2}"], reason_same_a),
         _bound_no_action(case, [f"facts:meeting_action_result:{tid_mt2}"], reason_same_b),
-        # 5: Unresolved refs preserved alongside valid meeting_action_result (Hengyue 12/23 6108)
+        # 5: Hengyue 12/23 6108 pattern (1 valid + 2 missing): conservatively withheld, unresolved preserved
         _bound_no_action(case, [
             f"facts:meeting_action_result:{tid_hy}",
             "facts:ghost-1",
             "lessons:ghost-2",
-        ], reason_hy),
-        # 6: Exact 4000-char bound projected verbatim
+        ], reason_hy_secret),
+        # 6: Chengchuan 12/24 ac27 pattern (2 valid + 1 missing): conservatively withheld, unresolved preserved
+        _bound_no_action(case, [
+            f"facts:meeting_action_result:{tid_ac2}",
+            f"facts:meeting_action_result:{tid_mt2}",
+            "facts:ghost-missing",
+        ], reason_ac27_secret),
+        # 7: Exact 4000-char bound projected verbatim
         _bound_no_action(case, [f"facts:meeting_action_result:{tid_acc}"], reason_exact_4000),
-        # 7..14: Over-limit, missing, None, blank, and abnormal types -> reason=None
+        # 8..15: Over-limit, missing, None, blank, and abnormal types -> reason=None
         _bound_no_action(case, [f"facts:meeting_action_result:{tid_acc}"], reason_over_4001),
         _bound_no_action(case, [f"facts:meeting_action_result:{tid_acc}"], omit_reason=True),
         _bound_no_action(case, [f"facts:meeting_action_result:{tid_acc}"], None),
@@ -1025,7 +1031,9 @@ def test_no_action_citing_meeting_action_result_projects_bounded_reason(seeded, 
     assert r.status_code == 200, r.text
     assert store_path.read_bytes() == before_bytes
     view_payload = r.json()["data"]["case_file_view"]
-    assert "OVER_4001_SECRET_" not in json.dumps(view_payload, ensure_ascii=False)
+    view_text = json.dumps(view_payload, ensure_ascii=False)
+    for hidden in ("OVER_4001_SECRET_", reason_hy_secret, reason_ac27_secret):
+        assert hidden not in view_text
 
     got = view_payload["decisions"]
     assert len(got) == len(decisions)
@@ -1033,15 +1041,69 @@ def test_no_action_citing_meeting_action_result_projects_bounded_reason(seeded, 
     assert got[0]["reason"] == reason_dual
     assert len(got[0]["cited_item_ids"]) == 5 and got[0]["unresolved_item_ids"] == []
     assert got[1]["reason"] == reason_mt2
+    assert len(got[1]["cited_item_ids"]) == 9 and got[1]["unresolved_item_ids"] == []
     assert got[2]["reason"] == reason_accepted
     assert got[3]["reason"] == reason_same_a
     assert got[4]["reason"] == reason_same_b
-    assert got[5]["reason"] == reason_hy
+    assert "reason" not in got[5]
     assert got[5]["cited_item_ids"] == [f"facts:meeting_action_result:{tid_hy}"]
     assert got[5]["unresolved_item_ids"] == ["facts:ghost-1", "lessons:ghost-2"]
-    assert got[6]["reason"] == reason_exact_4000
-    assert [got[i]["reason"] for i in range(7, 15)] == [None] * 8
+    assert "reason" not in got[6]
+    assert got[6]["cited_item_ids"] == [
+        f"facts:meeting_action_result:{tid_ac2}",
+        f"facts:meeting_action_result:{tid_mt2}",
+    ]
+    assert got[6]["unresolved_item_ids"] == ["facts:ghost-missing"]
+    assert got[7]["reason"] == reason_exact_4000
+    assert [got[i]["reason"] for i in range(8, 16)] == [None] * 8
     assert all(d["none_applicable_reason"] is None for d in got)
+
+
+@pytest.mark.parametrize("state", ["submitted", "accepted"])
+def test_no_action_reason_via_real_action_case_file_builder(stack, tmp_path, monkeypatch, state):
+    from services.persona.persona_cycle_controller import _action_case_file
+
+    def obs_row(n: int, row_state: str = "submitted") -> dict:
+        tid = f"rt-action-{n}" + ("0" * 31)
+        return {
+            "ticket_id": tid,
+            "state": row_state,
+            "accepted": row_state == "accepted",
+            "revision": 5 if row_state == "submitted" else 6,
+            "owner": "persona-a",
+            "assignee": "persona-a",
+            "assignee_kind": "persona",
+            "subject_ref": "pool:persona-a",
+            "meeting_id": "mtg-day-1",
+            "meeting_type": "MT-1",
+            "acceptance_criterion": "Compare both periods",
+            "deliverable": "Document both observations",
+            "evidence_refs": [{
+                "kind": "research_note",
+                "artifact_id": f"note-{n}",
+                "checksum": "d" * 64,
+                "excerpt": "Owner submitted text",
+            }],
+        }
+
+    built = _action_case_file(
+        {"subject": {"tenant_id": TENANT, "persona_id": "persona-a", "decision_type": "research_demand"},
+         "groups": {"facts": {"status": "ok", "items": []}},
+         "budgets": {}},
+        {"meeting_actions": {"verified_results": [obs_row(1, state), obs_row(2, "submitted")]}},
+    )
+    c1 = f"facts:meeting_action_result:{'rt-action-1' + ('0' * 31)}"
+    c2 = f"facts:meeting_action_result:{'rt-action-2' + ('0' * 31)}"
+    expected = ["本次不變。\n先等待新的比較結果。", "Evidence for different dates would be needed."]
+    pkt = packet_with(built, decisions=[_bound_no_action(built, [c1, c2], r) for r in expected])
+    client, store_path, _ = _compose_packet_app(tmp_path, monkeypatch, packets=(pkt,))
+    before = store_path.read_bytes()
+    resp = client.get("/bff/ooda/packets/cycle-1", headers=headers())
+    assert resp.status_code == 200, resp.text
+    assert store_path.read_bytes() == before
+    got = resp.json()["data"]["case_file_view"]["decisions"]
+    assert [d.get("reason") for d in got] == expected
+    assert all(d["cited_item_ids"] == [c1, c2] and d["unresolved_item_ids"] == [] for d in got)
 
 
 @pytest.mark.parametrize("collision_mode", ["absent", "wrong_kind", "wrong_source_owner", "private"])
@@ -1079,7 +1141,18 @@ def test_no_action_reason_never_uses_cross_case_file_known_union_or_colliding_it
         ]})
 
     assert cf_a["case_file_id"] != cf_b["case_file_id"]
+    only_in_a = "evidence:search_excerpt:only-a"
+    cf_b_plus = _rehashed_case(base_case, {"facts": [valid_item]})
+    if collision_mode == "absent":
+        cf_a_for_mix = cf_a
+        mixed_other_id = only_in_a
+    else:
+        tid_other = "rt-action-only-in-a-99"
+        mixed_other_id = f"facts:meeting_action_result:{tid_other}"
+        cf_a_for_mix = _rehashed_case(cf_a, {"facts": [_meeting_result_item(tid_other)]})
+
     secret_a = f"CROSS_CASE_SECRET_{collision_mode}"
+    secret_mix = f"MIXED_CASE_SECRET_{collision_mode}"
     reason_b = f"AUTHORIZED_CASE_B_REASON_{collision_mode}"
     pkt = {
         "packet_id": "cycle-cross",
@@ -1096,12 +1169,13 @@ def test_no_action_reason_never_uses_cross_case_file_known_union_or_colliding_it
             "phase": "terminal",
             "harness_version": 1,
             "case_files": {
-                cf_a["case_file_id"]: cf_a,
-                cf_b["case_file_id"]: cf_b,
+                cf_a_for_mix["case_file_id"]: cf_a_for_mix,
+                cf_b_plus["case_file_id"]: cf_b_plus,
             },
             "decisions": [
-                _bound_no_action(cf_a, [item_id], secret_a, scope="proposal"),
-                _bound_no_action(cf_b, [item_id], reason_b, scope="proposal"),
+                _bound_no_action(cf_a_for_mix, [item_id], secret_a, scope="proposal"),
+                _bound_no_action(cf_b_plus, [item_id], reason_b, scope="proposal"),
+                _bound_no_action(cf_b_plus, [item_id, mixed_other_id], secret_mix, scope="proposal"),
             ],
         },
     }
@@ -1111,12 +1185,16 @@ def test_no_action_reason_never_uses_cross_case_file_known_union_or_colliding_it
     assert r.status_code == 200, r.text
     assert store_path.read_bytes() == before_bytes
     view_payload = r.json()["data"]["case_file_view"]
-    assert secret_a not in json.dumps(view_payload, ensure_ascii=False)
+    view_text = json.dumps(view_payload, ensure_ascii=False)
+    assert secret_a not in view_text
+    assert secret_mix not in view_text
 
     got = view_payload["decisions"]
     assert item_id in got[0]["cited_item_ids"]  # cross-case known union preserved for citation list
     assert "reason" not in got[0]  # NEVER authorized by another case file
     assert got[1]["reason"] == reason_b
+    assert got[2]["cited_item_ids"] == [item_id, mixed_other_id]
+    assert "reason" not in got[2]  # mixed citation across two case files conservatively withheld
 
 
 def test_no_action_reason_negative_security_and_integrity_boundaries(seeded, tmp_path, monkeypatch):
@@ -1206,6 +1284,17 @@ def test_no_action_reason_negative_security_and_integrity_boundaries(seeded, tmp
             case, [f"facts:meeting_action_result:{tid_ok}"], "SECRET_WRONG_DIGEST", digest_override="0" * 64)),
         ("SECRET_BAD_STATUS", _bound_no_action(
             case, [f"facts:meeting_action_result:{tid_ok}"], "SECRET_BAD_STATUS", status="staged")),
+        ("SECRET_MIXED_INVALID_FALSE", _bound_no_action(
+            case, [f"facts:meeting_action_result:{tid_ok}", False], "SECRET_MIXED_INVALID_FALSE")),
+        ("SECRET_MIXED_INVALID_NONE", _bound_no_action(
+            case, [f"facts:meeting_action_result:{tid_ok}", None], "SECRET_MIXED_INVALID_NONE")),
+        ("SECRET_MIXED_INVALID_INT", _bound_no_action(
+            case, [f"facts:meeting_action_result:{tid_ok}", 123], "SECRET_MIXED_INVALID_INT")),
+        ("SECRET_MIXED_PARTIAL", _bound_no_action(
+            case, [f"facts:meeting_action_result:{tid_ok}", "facts:ghost-1"], "SECRET_MIXED_PARTIAL")),
+        ("SECRET_MIXED_SPOOFED", _bound_no_action(
+            case, [f"facts:meeting_action_result:{tid_ok}", f"facts:meeting_action_result:{tid_mem}"],
+            "SECRET_MIXED_SPOOFED")),
     ]
     main_pkt = packet_with(
         case,
