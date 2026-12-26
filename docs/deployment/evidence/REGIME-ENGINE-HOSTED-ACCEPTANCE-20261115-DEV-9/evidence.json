@@ -7,7 +7,7 @@
     "REGIME-ENGINE-HOSTED-ACCEPTANCE-20261115-DEV-8"
   ],
   "kind": "source and local tests only; no deploy, no host access or write, no evaluate, training or approval, no new identity, no persistent writer, not hosted evidence",
-  "base": "origin/dev c7f229a8e7 merged (contains b96ac25e1c)",
+  "base": "origin/dev 2f904caa14 merged (contains b96ac25e1c)",
   "reproduced": {
     "public_states_returns_record_only": "real routes.read_states over the real RegimeStore returns bare records; capture reports strategies.invalid_payload or owner_tenant_missing",
     "strategy_outer_row_missing": "checker now says strategies.outer_row_missing (was strategies.missing_or_invalid_field)",
@@ -76,5 +76,16 @@
       "4. real fit_and_validate + prepare_regime_model_payload tests for validated, insufficient_history, failed at short and medium cadence, plus literal report shapes that need no training library"
     ],
     "old_single_ci_failure": "commit status 'Pantheon canonical review gate', not a CI test: it read 'no review-proof tag' at 2026-12-26T08:32:56Z (before review) and 'reopened' at 10:58:13Z. Every Branch CI Gate job of run 51922141495 succeeded."
+  },
+  "ci_repair": {
+    "pr": 9351,
+    "failed_head": "9a0f0eaf309a368616825d106b80334a62b2cef0",
+    "run": 51951543711,
+    "cause": "Service suites (postgres) failed pulling public.ecr.aws postgres:16-alpine (toomanyrequests: Data limit exceeded) before any test ran; Service suites is the aggregate of that leg",
+    "fix": "merged origin/dev with PR #9369 (runner PostgreSQL for Branch CI); no acceptance source changed",
+    "verification": {
+      "acceptance": "both regime test files with training libraries: 225 passed, exit 0",
+      "branch_ci_scripts": "test_branch_ci_gate_selection.py, test_branch_ci_postgres_images.py, test_ci_docs_only_change.py: 151 passed, 10 subtests passed"
+    }
   }
 }
