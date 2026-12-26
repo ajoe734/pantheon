@@ -954,6 +954,25 @@ class WorkflowDispatchContractTests(unittest.TestCase):
             "${{ github.event.pull_request.number || github.event.inputs.head_sha }}",
         )
 
+    def test_tooling_delivery_dispatches_branch_ci_without_affecting_product_prs(self) -> None:
+        self.assertEqual(
+            self.workflow["permissions"],
+            {"contents": "read", "statuses": "write", "actions": "write"},
+        )
+        (gate_step,) = [step for step in self.workflow["jobs"]["gate"]["steps"] if "env" in step]
+        self.assertEqual(gate_step["env"]["EVENT_NAME"], "${{ github.event_name }}")
+        self.assertEqual(
+            gate_step["env"]["PR_NUMBER"], "${{ github.event.pull_request.number || '' }}"
+        )
+        self.assertEqual(
+            gate_step["env"]["BASE_REF"], "${{ github.event.pull_request.base.ref || 'dev' }}"
+        )
+        self.assertIn(
+            '"$EVENT_NAME" == "pull_request" && "$DELIVERY_CLASS" == "tooling" && "$BASE_REF" == "dev"',
+            gate_step["run"],
+        )
+        self.assertIn("actions/workflows/branch-ci.yml/dispatches", gate_step["run"])
+
 
 if __name__ == "__main__":
     unittest.main()

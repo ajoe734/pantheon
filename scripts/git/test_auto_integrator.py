@@ -7486,5 +7486,198 @@ class MakeIntegratorTagLookupTests(unittest.TestCase):
         self.assertEqual(result.status, "api_error")
 
 
+class FullCiPostApprovalDispatchTests(unittest.TestCase):
+    """Unreported Smoke acceptance / Service suites wait and dispatch instead of ci-red."""
+
+    REQUIRED = (
+        "Commit trailers",
+        "Runtime mirror guard",
+        "Smoke acceptance",
+        "Service suites",
+        "Pantheon canonical review gate",
+    )
+
+    def _fast_only_rollup(self) -> list[dict[str, Any]]:
+        return [
+            {
+                "__typename": "CheckRun",
+                "name": "Commit trailers",
+                "workflowName": "PR Fast CI",
+                "status": "COMPLETED",
+                "conclusion": "SUCCESS",
+                "isRequired": True,
+            },
+            {
+                "__typename": "CheckRun",
+                "name": "Runtime mirror guard",
+                "workflowName": "PR Fast CI",
+                "status": "COMPLETED",
+                "conclusion": "SUCCESS",
+                "isRequired": True,
+            },
+            {
+                "__typename": "CheckRun",
+                "name": "PR fast checks",
+                "workflowName": "PR Fast CI",
+                "status": "COMPLETED",
+                "conclusion": "SUCCESS",
+                "isRequired": False,
+            },
+            {
+                "__typename": "StatusContext",
+                "context": "Pantheon canonical review gate",
+                "state": "SUCCESS",
+                "isRequired": True,
+            },
+        ]
+
+    def test_unreported_full_ci_is_pending_never_red(self) -> None:
+        summary = auto_integrator.integration_status_rollup(
+            self._fast_only_rollup(),
+            review_bridge_is_required=True,
+            required_contexts=self.REQUIRED,
+        )
+        self.assertEqual(summary.state, "pending")
+        self.assertEqual(summary.failing, ())
+        self.assertEqual(summary.pending, ("Smoke acceptance", "Service suites"))
+        self.assertEqual(
+            auto_integrator.missing_full_ci_contexts(self._fast_only_rollup(), self.REQUIRED),
+            ["Smoke acceptance", "Service suites"],
+        )
+        self.assertFalse(auto_integrator.has_full_ci_check_in_rollup(self._fast_only_rollup()))
+
+    def test_in_progress_branch_ci_leg_prevents_redispatch(self) -> None:
+        rollup = self._fast_only_rollup() + [
+            {
+                "__typename": "CheckRun",
+                "name": "Service suites (postgres)",
+                "workflowName": "Branch CI Gate",
+                "status": "IN_PROGRESS",
+                "conclusion": "",
+                "isRequired": False,
+            }
+        ]
+        self.assertTrue(auto_integrator.has_full_ci_check_in_rollup(rollup))
+
+    def test_outstanding_full_ci_dispatch_wait_matches_head_and_respects_age(self) -> None:
+        head = "a" * 40
+        now = 1_800_000_000.0
+        from datetime import datetime, timezone
+
+        def ts(age_seconds: int) -> str:
+            return datetime.fromtimestamp(now - age_seconds, tz=timezone.utc).isoformat().replace("+00:00", "Z")
+
+        class FakeJsonRunner:
+            def __init__(self, runs: list[dict[str, Any]]) -> None:
+                self.runs = runs
+
+            def run_json(self, args: Sequence[str], **kwargs: Any) -> Any:
+                joined = " ".join(str(a) for a in args)
+                if "actions/workflows?per_page=100" in joined:
+                    return {
+                        "workflows": [
+                            {"id": 12345, "name": "Branch CI Gate", "state": "active"}
+                        ]
+                    }
+                return {"workflow_runs": self.runs}
+
+        # Active queued run within 90m -> wait
+        self.assertIsNotNone(
+            auto_integrator.outstanding_full_ci_dispatch_wait(
+                FakeJsonRunner([{"id": 1, "head_sha": head, "status": "queued", "created_at": ts(300)}]),
+                repository="ajoe734/pantheon",
+                head_sha=head,
+                now=now,
+            )
+        )
+        # Recently completed run (< 10m) -> wait
+        self.assertIsNotNone(
+            auto_integrator.outstanding_full_ci_dispatch_wait(
+                FakeJsonRunner([{"id": 2, "head_sha": head, "status": "completed", "created_at": ts(120)}]),
+                repository="ajoe734/pantheon",
+                head_sha=head,
+                now=now,
+            )
+        )
+        # Stale completed run (> 10m) -> allow retry
+        self.assertIsNone(
+            auto_integrator.outstanding_full_ci_dispatch_wait(
+                FakeJsonRunner([{"id": 3, "head_sha": head, "status": "completed", "created_at": ts(1200)}]),
+                repository="ajoe734/pantheon",
+                head_sha=head,
+                now=now,
+            )
+        )
+
+    def test_integrate_task_dispatches_full_ci_instead_of_ci_red_and_retries_on_failure(self) -> None:
+        candidate = auto_integrator.TaskCandidate(
+            task_id="T-FULL-CI",
+            title="Full CI dispatch",
+            owner="Antigravity",
+            reviewer="Codex",
+            branch="task/T-FULL-CI",
+        )
+        pr = green_pr(number=777, task_id="T-FULL-CI")
+        pr["url"] = "https://github.com/ajoe734/pantheon/pull/777"
+        pr["mergeStateStatus"] = "BLOCKED"
+        pr["statusCheckRollup"] = self._fast_only_rollup()
+        gate = approved_gate(
+            task_id="T-FULL-CI",
+            pr_number=777,
+            owner="Antigravity",
+            reviewer="Codex",
+        )
+        cfg = {
+            "review_gate": {"github_review_bridge_required": True, "github_review_identity": "shared"},
+            "branch_workflow": {"task_pr": {"required_status_checks": list(self.REQUIRED)}},
+        }
+        with (
+            mock.patch.object(auto_integrator, "outstanding_full_ci_dispatch_wait", return_value=None),
+            mock.patch.object(auto_integrator, "open_unblock_task") as open_unblock,
+            mock.patch.object(
+                auto_integrator.github_review_bridge,
+                "_dispatch_branch_ci_workflow",
+                return_value=True,
+            ) as dispatch_mock,
+        ):
+            result = auto_integrator.integrate_candidate(
+                candidate,
+                auto_integrator.Settings(),
+                FakeRunner(pr=pr),
+                execute=True,
+                open_unblock=True,
+                gate=gate,
+                config=cfg,
+            )
+        self.assertEqual(result.action, "waiting")
+        self.assertIn("checks are pending; not merging", result.detail)
+        self.assertIn("dispatched Branch CI Gate", result.detail)
+        dispatch_mock.assert_called_once()
+        open_unblock.assert_not_called()
+
+        # Dispatch failure stays waiting and surfaces the error for retry (never ci-red).
+        with (
+            mock.patch.object(auto_integrator, "outstanding_full_ci_dispatch_wait", return_value=None),
+            mock.patch.object(auto_integrator, "open_unblock_task") as open_unblock,
+            mock.patch.object(
+                auto_integrator.github_review_bridge,
+                "_dispatch_branch_ci_workflow",
+                side_effect=auto_integrator.github_review_bridge.GitHubReviewBridgeError("HTTP 502"),
+            ),
+        ):
+            retry_result = auto_integrator.integrate_candidate(
+                candidate,
+                auto_integrator.Settings(),
+                FakeRunner(pr=pr),
+                execute=True,
+                open_unblock=True,
+                gate=gate,
+                config=cfg,
+            )
+        self.assertEqual(retry_result.action, "waiting")
+        self.assertIn("HTTP 502", retry_result.detail)
+        open_unblock.assert_not_called()
+
+
 if __name__ == "__main__":
     unittest.main()

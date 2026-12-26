@@ -55,7 +55,7 @@ def test_publish_cut_triggers_on_green_dev_push_ci_and_keeps_offset_schedule():
 
 def test_branch_ci_dispatch_inputs_unchanged_and_both_workflows_parse():
     assert set(_on(_load(BRANCH_CI))["workflow_dispatch"]["inputs"]) == {
-        "expected_head_sha", "promote_pr_number"}
+        "expected_head_sha", "promote_pr_number", "pr_number", "base_ref"}
     for path in (BRANCH_CI, PUBLISH):
         assert isinstance(_load(path)["jobs"], dict)
 

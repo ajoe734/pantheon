@@ -26,8 +26,9 @@ TEST_JOBS_AFTER_GATES = {
 TEST_JOBS_WITHOUT_GATES = {"packaging", "test-inventory-guard"}
 # Smoke always starts (the reader guard must run on every pull request); on a
 # docs-only answer only these of its steps run.
-SMOKE_DOCS_ONLY_STEPS = ["actions/checkout@v6", "actions/setup-python@v6", "Classify docs-only change",
-                         "Install test dependencies", "Build-input reader inventory guard"]
+SMOKE_DOCS_ONLY_STEPS = ["actions/checkout@v6", "Prepare merged PR tree", "actions/setup-python@v6",
+                         "Classify docs-only change", "Install test dependencies",
+                         "Build-input reader inventory guard"]
 # Gated on steps.boundary outputs, which are empty when that step is skipped.
 SMOKE_BOUNDARY_STEPS = {"Run tooling smoke gate", "Run tooling integration-authority gate",
                         "Run delivery diagnostics and exit-status regressions"}
@@ -260,10 +261,11 @@ def test_required_trailer_and_mirror_checks_always_run(branch_jobs):
 
 def test_classifier_job_runs_only_for_pull_requests(branch_jobs):
     job = branch_jobs["docs-only"]
-    assert job["if"] == "github.event_name == 'pull_request'"
+    assert job["if"] == "github.event_name == 'pull_request' || (github.event_name == 'workflow_dispatch' && inputs.pr_number != '')"
     assert job["outputs"]["docs_only"] == "${{ steps.classify.outputs.docs_only }}"
     run = next(s for s in job["steps"] if s.get("id") == "classify")["run"]
     assert "scripts/ci_docs_only_change.py" in run and '--github-output "$GITHUB_OUTPUT"' in run
+    assert 'EVENT="pull_request"' in run and 'PR_HEAD_SHA="$EXPECTED_HEAD_SHA"' in run
 
 
 @pytest.mark.parametrize("job", sorted(TEST_JOBS_AFTER_GATES | TEST_JOBS_WITHOUT_GATES))
@@ -364,6 +366,9 @@ def test_service_suites_accepts_skipped_legs_only_for_docs_only(branch_jobs):
     assert run_aggregator(branch_jobs, " ".join(success), "") == 0
     assert run_aggregator(branch_jobs, " ".join(skipped), "true") == 0
     assert run_aggregator(branch_jobs, " ".join(["success", *skipped[1:]]), "true") == 0
+    # Counterexample: skipped legs on a non-docs-only PR dispatch (or push) must fail.
+    assert run_aggregator(branch_jobs, " ".join(skipped), "false") == 1
+    assert run_aggregator(branch_jobs, " ".join(skipped), "") == 1
     for bad in ("failure", "cancelled"):
         assert run_aggregator(branch_jobs, " ".join([bad, *skipped[1:]]), "true") == 1
     for answer in ("", "false", "true"):

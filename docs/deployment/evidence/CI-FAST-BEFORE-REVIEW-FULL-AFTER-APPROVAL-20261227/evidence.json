@@ -1,0 +1,195 @@
+{
+  "task_id": "CI-FAST-BEFORE-REVIEW-FULL-AFTER-APPROVAL-20261227",
+  "owner": "Antigravity",
+  "reviewer": "Codex",
+  "target_repo": "pantheon",
+  "branch": "task/CI-FAST-BEFORE-REVIEW-FULL-AFTER-APPROVAL-20261227",
+  "problem_register_classes": [
+    "WP1.6 (dev delivery pipeline; 2026-12-27 decision appended, 2026-12-09 decision preserved)",
+    "RC1 runner queue (Root jobs wait for GitHub-hosted runners behind pull request CI)"
+  ],
+  "design_summary": {
+    "pre_review_workflow": ".github/workflows/pr-fast-ci.yml",
+    "pre_review_checks": [
+      "Commit trailers",
+      "Runtime mirror guard",
+      "PR fast checks"
+    ],
+    "post_approval_workflow": ".github/workflows/branch-ci.yml",
+    "post_approval_trigger": "workflow_dispatch from scripts/git/github_review_bridge.py (approve/operator-accept) and canonical-review-gate.yml (delivery:tooling dev PRs), with retry in scripts/git/auto_integrator.py",
+    "merged_tree_parity": "scripts/ci_fast_checks.py prepare-dispatch-merge fetches live origin/<base_ref> and builds a detached two-parent merge commit [base_tip, expected_head_sha] before running full checks and docs-only classification",
+    "anti_deadlock_rule": "Reviewers check fast checks only before approving (docs/conventions/GIT_WORKFLOW.md § 2.3.1); Smoke acceptance and Service suites remain unreported (never skipped or failing placeholders) until post-approval dispatch, so GitHub blocks merge and auto_integrator.py waits instead of reopening as ci-red",
+    "manual_pre_review_full_ci": "gh workflow run branch-ci.yml --ref <branch> -f expected_head_sha=<sha> -f pr_number=<n> -f base_ref=dev",
+    "unchanged_surfaces": [
+      "GitHub branch protection on dev (5 required checks, app_id 15368, strict=false, enforce_admins=true) and master",
+      "branch-ci.yml push triggers (hotfix/**, dev, publish/**, master) and dev push concurrency policy",
+      "branch-ci.yml Smoke acceptance and Service suites test lists, assertions, and timeouts",
+      "docs/operations/storage-manifest.json (no new persistent writers)"
+    ]
+  },
+  "pull_request_workflow_inventory": [
+    {
+      "workflow": ".github/workflows/pr-fast-ci.yml",
+      "branches": ["dev"],
+      "paths_filtered": false,
+      "disposition": "new pre-review fast checks"
+    },
+    {
+      "workflow": ".github/workflows/branch-ci.yml",
+      "branches": ["master"],
+      "paths_filtered": false,
+      "disposition": "dev PRs moved to post-approval workflow_dispatch; push triggers unchanged"
+    },
+    {
+      "workflow": ".github/workflows/canonical-review-gate.yml",
+      "branches": ["dev", "master"],
+      "paths_filtered": false,
+      "disposition": "kept; also dispatches branch-ci.yml on delivery:tooling dev PRs"
+    },
+    {
+      "workflow": ".github/workflows/persona-owner-contract.yml",
+      "branches": ["dev"],
+      "paths_filtered": true,
+      "disposition": "unchanged (39 path filters)"
+    },
+    {
+      "workflow": ".github/workflows/dependency-alert-reachability.yml",
+      "branches": ["all"],
+      "paths_filtered": true,
+      "disposition": "unchanged (7 path filters)"
+    },
+    {
+      "workflow": ".github/workflows/stage-0-ci.yml",
+      "branches": ["backend-dev-publish-20260429", "master", "main"],
+      "paths_filtered": false,
+      "disposition": "unchanged (already off dev PRs; nightly 17 3 * * *)"
+    },
+    {
+      "workflow": ".github/workflows/bff-route-diff.yml",
+      "branches": ["backend-dev-publish-20260429", "master", "main"],
+      "paths_filtered": false,
+      "disposition": "unchanged"
+    },
+    {
+      "workflow": ".github/workflows/gh-actions.yml",
+      "branches": ["backend-dev-publish-20260429", "master", "main"],
+      "paths_filtered": false,
+      "disposition": "unchanged"
+    },
+    {
+      "workflow": ".github/workflows/regression-tests.yml",
+      "branches": ["backend-dev-publish-20260429", "master", "main"],
+      "paths_filtered": false,
+      "disposition": "unchanged"
+    },
+    {
+      "workflow": ".github/workflows/research-regression-tests.yml",
+      "branches": ["backend-dev-publish-20260429", "master", "main"],
+      "paths_filtered": false,
+      "disposition": "unchanged"
+    },
+    {
+      "workflow": ".github/workflows/syntax-tests.yml",
+      "branches": ["backend-dev-publish-20260429", "master", "main"],
+      "paths_filtered": false,
+      "disposition": "unchanged"
+    },
+    {
+      "workflow": ".github/workflows/p0-bridge-guards.yml",
+      "branches": ["main"],
+      "paths_filtered": false,
+      "disposition": "unchanged"
+    }
+  ],
+  "baseline_metrics_24h": {
+    "background_snapshot_taipei": "2026-12-27 01:17 Taipei: 136 queued, Pantheon 84, shared ~40 concurrency cap",
+    "measured_at": "2026-12-26T19:58:51.286122+00:00",
+    "window_start": "2026-12-25T19:58:51Z",
+    "window_hours": 24,
+    "branch_ci_pr_runs_total": 151,
+    "unique_prs_or_branches": 73,
+    "runs_per_pr_mean": 2.07,
+    "conclusions": {
+      "success": 71,
+      "cancelled": 53,
+      "failure": 17,
+      "queued": 8,
+      "in_progress": 2
+    },
+    "sampled_runs": 76,
+    "sampled_run_span": [
+      "2026-12-25T20:06:47Z",
+      "2026-12-26T19:55:42Z"
+    ],
+    "runner_minutes_per_run": {
+      "n": 72,
+      "total": 6683.37,
+      "mean": 92.82,
+      "median": 105.64,
+      "p90": 122.7,
+      "max": 234.65
+    },
+    "estimated_runner_minutes_per_pr": 192.14,
+    "estimated_total_runner_minutes_24h": 14016.5,
+    "max_job_queue_wait_minutes_per_run": {
+      "n": 73,
+      "mean": 20.06,
+      "median": 16.17,
+      "p90": 45.57,
+      "max": 69.35
+    },
+    "job_queue_wait_minutes": {
+      "n": 1046,
+      "mean": 9.68,
+      "median": 5.09,
+      "p90": 25.58,
+      "max": 69.35
+    },
+    "job_exec_minutes": {
+      "n": 982,
+      "total": 6683.37,
+      "mean": 6.81,
+      "median": 4.23,
+      "p90": 15.18,
+      "max": 53.05
+    },
+    "live_snapshot_at_measurement": {
+      "pantheon_in_progress": 2,
+      "pantheon_queued": 12
+    },
+    "post_merge_followup": "Non-blocking operational monitoring: re-run the same >=24h GitHub Actions run/job query over pr-fast-ci.yml and dispatched branch-ci.yml runs after >=1 day post-merge to report before/after minutes and queue wait per PR."
+  },
+  "branch_protection_unchanged": {
+    "dev_required_contexts": [
+      "Commit trailers",
+      "Runtime mirror guard",
+      "Smoke acceptance",
+      "Service suites",
+      "Pantheon canonical review gate"
+    ],
+    "app_id": 15368,
+    "strict": false,
+    "enforce_admins": true,
+    "required_pull_request_reviews": null,
+    "latest_dev_push_branch_ci_run": {
+      "id": 51999335135,
+      "head_sha": "64ed7ad1d2c2fb4ca537b9d0133e9b969a84099e",
+      "status": "pending",
+      "created_at": "2026-12-26T19:46:54Z"
+    }
+  },
+  "validation": {
+    "ci_fast_checks_self_check": "PASS (3 py, 3 yaml, 0 errors)",
+    "batch_1_initial": "343 passed, 112 subtests passed; 3 mutation-expectation failures in test_branch_ci_gate_selection.py fixed and re-run green",
+    "test_branch_ci_gate_selection": "PASS (32 passed, 10 subtests passed)",
+    "test_register_reader_guard": "PASS (1 passed)",
+    "test_auto_integrator": "PASS (200 passed, 710 subtests passed)",
+    "batch_2_non_scoped_guards": "195 passed, 12 subtests passed; 1 timing-sensitive test (test_misc_hang_reports_stack_and_respects_shared_deadline[policy-learning]) re-run clean: 1 passed in 5.77s",
+    "cli_guards": "PASS (ci_test_inventory.py check, check_test_wall_clock.py check, check_storage_manifest.py passed=true)",
+    "diff_budget_and_trailers": "PASS (anchor commit verified)",
+    "test_auto_deploy_dev_pair": "PASS (262 passed, including reader inventory scan and 20 reader-guard mutation cases)"
+  },
+  "live_pr_proof": {
+    "status": "pending_pr_creation"
+  }
+}

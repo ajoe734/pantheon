@@ -3686,7 +3686,8 @@ def integrate_candidate(
         base = candidate.target_branch or str(pr.get("baseRefName") or "dev")
         missing_full = missing_full_ci_contexts(rollup, repo_required_checks)
         if (
-            (candidate.repository_id or "pantheon") == "pantheon"
+            review_bridge_is_required
+            and (candidate.repository_id or "pantheon") == "pantheon"
             and base == "dev"
             and missing_full
             and not has_full_ci_check_in_rollup(rollup)
@@ -3709,7 +3710,8 @@ def integrate_candidate(
             )
             if outstanding_wait is not None:
                 detail = (
-                    f"PR #{number} full Branch CI checks ({', '.join(missing_full)}) "
+                    f"PR #{number} checks are {checks.state}; not merging. "
+                    f"Full Branch CI checks ({', '.join(missing_full)}) "
                     f"are unreported; not re-dispatching full Branch CI for "
                     f"{decision.head_oid[:12]}: {outstanding_wait}; waiting."
                 )
@@ -3736,7 +3738,8 @@ def integrate_candidate(
                     dispatch_error = str(exc)
             if dispatch_error:
                 detail = (
-                    f"PR #{number} full Branch CI checks ({', '.join(missing_full)}) "
+                    f"PR #{number} checks are {checks.state}; not merging. "
+                    f"Full Branch CI checks ({', '.join(missing_full)}) "
                     f"are unreported; failed to dispatch Branch CI Gate for "
                     f"{decision.head_oid[:12]}: {dispatch_error}; waiting to retry."
                 )
@@ -3752,7 +3755,8 @@ def integrate_candidate(
             if dispatched or not execute:
                 action = "dispatched" if execute else "would dispatch"
                 detail = (
-                    f"PR #{number} full Branch CI checks ({', '.join(missing_full)}) "
+                    f"PR #{number} checks are {checks.state}; not merging. "
+                    f"Full Branch CI checks ({', '.join(missing_full)}) "
                     f"are unreported; {action} Branch CI Gate for "
                     f"{decision.head_oid[:12]} and waiting for completion."
                 )

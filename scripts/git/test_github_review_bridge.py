@@ -1948,5 +1948,130 @@ class GitHubReviewBridgeTests(unittest.TestCase):
                     )
 
 
+class FullCiDispatchAfterApprovalTests(unittest.TestCase):
+    """Verify full Branch CI Gate is dispatched once after approve/operator-accept."""
+
+    class _FullCiFakeRunner(FakeRunner):
+        def __init__(self, *, include_branch_ci: bool = True, branch_ci_dispatch_error: str = "") -> None:
+            super().__init__()
+            self.include_branch_ci = include_branch_ci
+            self.branch_ci_dispatch_error = branch_ci_dispatch_error
+            self.branch_ci_dispatches: list[dict[str, Any]] = []
+            self.branch_ci_workflow_id = 999111222
+
+        def run_json(self, args: Sequence[str], *, payload: Mapping[str, Any] | None = None) -> Any:
+            joined = " ".join(str(arg) for arg in args)
+            if joined == f"gh api repos/{REPOSITORY}/actions/workflows?per_page=100":
+                workflows = [
+                    {
+                        "id": self.workflow_id,
+                        "name": self.workflow_name,
+                        "path": self.workflow_path,
+                        "state": "active",
+                    }
+                ]
+                if self.include_branch_ci:
+                    workflows.append(
+                        {
+                            "id": self.branch_ci_workflow_id,
+                            "name": "Branch CI Gate",
+                            "path": ".github/workflows/branch-ci.yml",
+                            "state": "active",
+                        }
+                    )
+                return {"total_count": len(workflows), "workflows": workflows}
+            if f"repos/{REPOSITORY}/actions/workflows/{self.branch_ci_workflow_id}/dispatches" in joined:
+                if self.branch_ci_dispatch_error:
+                    raise bridge.GitHubReviewBridgeError(self.branch_ci_dispatch_error)
+                assert payload is not None
+                self.branch_ci_dispatches.append(dict(payload))
+                return None
+            return super().run_json(args, payload=payload)
+
+    def test_approve_dispatches_branch_ci_on_exact_head_branch(self) -> None:
+        runner = self._FullCiFakeRunner()
+        result = bridge.bridge_review_decision(
+            repository=REPOSITORY,
+            task_id="AUDIT-001",
+            actor="Codex2",
+            decision="approve",
+            message="Approved fast checks.",
+            binding=binding(),
+            runner=runner,
+        )
+        self.assertTrue(result.full_ci_dispatched)
+        self.assertEqual(result.full_ci_dispatch_error, "")
+        self.assertEqual(
+            runner.branch_ci_dispatches,
+            [
+                {
+                    "ref": "task/AUDIT-001",
+                    "inputs": {
+                        "expected_head_sha": HEAD,
+                        "pr_number": "4269",
+                        "base_ref": "dev",
+                    },
+                }
+            ],
+        )
+
+    def test_reopen_never_dispatches_full_branch_ci(self) -> None:
+        runner = self._FullCiFakeRunner()
+        result = bridge.bridge_review_decision(
+            repository=REPOSITORY,
+            task_id="AUDIT-001",
+            actor="Codex2",
+            decision="reopen",
+            message="Needs changes.",
+            binding=binding(),
+            runner=runner,
+        )
+        self.assertIsNone(result.full_ci_dispatched)
+        self.assertEqual(runner.branch_ci_dispatches, [])
+
+    def test_operator_accept_dispatches_branch_ci(self) -> None:
+        runner = self._FullCiFakeRunner()
+        result = bridge.bridge_operator_acceptance(
+            repository=REPOSITORY,
+            task_id="AUDIT-001",
+            actor="Human/Ops",
+            message="Operator accepted exact head.",
+            binding=binding(),
+            runner=runner,
+        )
+        self.assertTrue(result.get("full_ci_dispatched"))
+        self.assertEqual(len(runner.branch_ci_dispatches), 1)
+
+    def test_branch_ci_dispatch_failure_is_visible_without_losing_approval(self) -> None:
+        runner = self._FullCiFakeRunner(branch_ci_dispatch_error="HTTP 503 Service Unavailable")
+        result = bridge.bridge_review_decision(
+            repository=REPOSITORY,
+            task_id="AUDIT-001",
+            actor="Codex2",
+            decision="approve",
+            message="Approved.",
+            binding=binding(),
+            runner=runner,
+        )
+        self.assertFalse(result.full_ci_dispatched)
+        self.assertIn("HTTP 503", result.full_ci_dispatch_error)
+        self.assertIn(f"refs/tags/pantheon-review/approve/{HEAD}", runner.tag_refs)
+
+    def test_absent_branch_ci_workflow_is_skipped_cleanly(self) -> None:
+        runner = self._FullCiFakeRunner(include_branch_ci=False)
+        result = bridge.bridge_review_decision(
+            repository=REPOSITORY,
+            task_id="AUDIT-001",
+            actor="Codex2",
+            decision="approve",
+            message="Approved.",
+            binding=binding(),
+            runner=runner,
+        )
+        self.assertIsNone(result.full_ci_dispatched)
+        self.assertEqual(result.full_ci_dispatch_error, "")
+        self.assertEqual(runner.branch_ci_dispatches, [])
+
+
 if __name__ == "__main__":
     unittest.main()

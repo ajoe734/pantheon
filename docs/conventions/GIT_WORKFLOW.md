@@ -158,7 +158,36 @@ default `dev`), head branch, current base SHA, `MERGE` requirement, and manifest
 path/blob SHA. The path must be authorized by the task's `artifacts` contract
 and the blob must be absent from or different on the exact base (or have an
 exact matching PR-files change row). PR discovery uses `state=all`; a closed or
-merged match is not an artifact-only delivery. `approve` consumes that frozen
+merged match is not an artifact-only delivery.
+
+**Pre-review fast checks vs post-approval full CI (2026-12-27 decision, anti-deadlock rule):**
+For `dev` pull requests, `.github/workflows/pr-fast-ci.yml` runs only the fast
+checks (`Commit trailers`, `Runtime mirror guard`, `PR fast checks`) on every
+push before review. Reviewers must verify **only** those fast checks before
+calling `ai-status.sh approve` — they must **not** wait for `Smoke acceptance`
+or `Service suites` before approving, because waiting on full checks creates a
+circular dependency with post-approval CI dispatch. `Smoke acceptance` and
+`Service suites` remain **unreported** (never skipped or failing placeholders)
+while awaiting review, so GitHub keeps `mergeStateStatus=BLOCKED` and
+`scripts/git/auto_integrator.py` keeps the PR in `waiting` (never `ci-red`).
+Once `approve` (or `operator-accept`) records the exact-head proof tag,
+`scripts/git/github_review_bridge.py` dispatches `.github/workflows/branch-ci.yml`
+for that exact PR head (`expected_head_sha`, `pr_number`, `base_ref=dev`), which
+merges the head into live `origin/dev` before running the full suite. If the
+dispatch call fails transiently, the bridge surfaces `full_ci_dispatch_error`
+and `auto_integrator.py` retries visibly while staying in `waiting`. Pushing a
+new commit after approval invalidates the exact-head approval and requires a
+fresh review and full CI run. To run full CI manually before review on an exact
+head:
+
+```bash
+gh workflow run branch-ci.yml --ref <task-branch> \
+  -f expected_head_sha=<40-hex-head-sha> \
+  -f pr_number=<pr-number> \
+  -f base_ref=dev
+```
+
+`approve` consumes the frozen
 binding and cannot replace it.
 It also revalidates the current base: if `dev` advanced to a commit the exact
 head does not already contain, the owner refreshes and re-hands off before a
@@ -547,15 +576,16 @@ master merge.
 
 ### 7.1 Required status checks
 
-Provided by `.github/workflows/branch-ci.yml` and `.github/workflows/canonical-review-gate.yml` (all bound to GitHub Actions `app_id: 15368` in branch protection):
+Provided by `.github/workflows/pr-fast-ci.yml`, `.github/workflows/branch-ci.yml`, and `.github/workflows/canonical-review-gate.yml` (all bound to GitHub Actions `app_id: 15368` in branch protection; no branch protection change):
 
-| Status check name                | Source workflow / job                       | Enforced on     | What it does                                                                               |
-|----------------------------------|---------------------------------------------|-----------------|--------------------------------------------------------------------------------------------|
-| `Commit trailers`                | `branch-ci.yml` (`trailers`)                | `dev`, `master` | Enforce subject prefix + LLM-Agent / Task-ID / Reviewer                                    |
-| `Runtime mirror guard`           | `branch-ci.yml` (`generated-files`)         | `dev`, `master` | Reject `ai-activity-log.jsonl` etc. from the diff                                          |
-| `Smoke acceptance`               | `branch-ci.yml` (`smoke`)                   | `dev`, `master` | Run `scripts/run-acceptance.sh smoke`                                                      |
-| `Service suites`                 | `branch-ci.yml` (`service-suites`)          | `dev`           | Aggregate the four service test legs (`service-suites-*`), `test-inventory-guard`, `test-sweep`, `packaging`, and `research-suite` |
-| `Pantheon canonical review gate` | `canonical-review-gate.yml` (`review-gate`) | `dev`           | Verify exact-head `approve` / `operator-accept` proof tag (`reopen` absent) or `delivery:tooling` |
+| Status check name                | Source workflow / job                               | Enforced on     | When it runs & what it does                                                                |
+|----------------------------------|-----------------------------------------------------|-----------------|--------------------------------------------------------------------------------------------|
+| `Commit trailers`                | `pr-fast-ci.yml` (`dev` PRs) / `branch-ci.yml` (`trailers`) | `dev`, `master` | Runs on every `dev` PR push (fast) and on `master`/push/full dispatch; enforce subject prefix + LLM-Agent / Task-ID / Reviewer |
+| `Runtime mirror guard`           | `pr-fast-ci.yml` (`dev` PRs) / `branch-ci.yml` (`generated-files`) | `dev`, `master` | Runs on every `dev` PR push (fast) and on `master`/push/full dispatch; reject generated files / diff budget / embedded FE mirror |
+| `PR fast checks` (advisory)      | `pr-fast-ci.yml` (`fast-checks`)                    | `dev` PRs (pre-review) | Syntax & duplicate-key checks on added/modified `.py`, `.yml`/`.yaml`, `.json`, and `.sh` files |
+| `Smoke acceptance`               | `branch-ci.yml` (`smoke`)                           | `dev`, `master` | Runs once after approval on `dev` PRs (via `workflow_dispatch` merging into live `origin/dev`), on `master` PRs, and on every `dev`/`master`/`publish/**`/`hotfix/**` push; unreported before approval |
+| `Service suites`                 | `branch-ci.yml` (`service-suites`)                  | `dev`           | Runs once after approval on `dev` PRs and on every push; aggregates all 8 legs (`service-suites-*`, `test-inventory-guard`, `test-sweep`, `packaging`, `research-suite`); unreported before approval |
+| `Pantheon canonical review gate` | `canonical-review-gate.yml` (`gate`)                | `dev`           | Verify exact-head `approve` / `operator-accept` proof tag (`reopen` absent) or `delivery:tooling` |
 
 ### 7.2 Branch protection on origin
 
@@ -594,13 +624,35 @@ To prevent pull-request CI from saturating GitHub-hosted runners and starving `d
 - **7-day job inventory and runner-budget calculations:** `docs/deployment/evidence/CI-PR-RUNNER-LOAD-BUDGET-20261201/ci-job-inventory.json` and `docs/deployment/evidence/CI-PR-RUNNER-LOAD-BUDGET-20261201/evidence.json`
 - **Workflow and sweep guard tests:** `scripts/test_branch_ci_gate_selection.py`, `scripts/test_ci_stage0.py`, and `scripts/test_ci_test_inventory.py`
 
+#### 2026-12-27 Operator Decision: Fast Checks Before Review, Full Suite Once After Approval (`CI-FAST-BEFORE-REVIEW-FULL-AFTER-APPROVAL-20261227`)
+
+The 2026-12-09 WP1.6 operator decision ("PR 跑全套＋merge queue", recorded above and in `docs/operations/problem-register.md`) remains preserved for history. Under the 2026-12-27 operator decision, **every `dev` PR still runs the exact same full suite before merge** (with unchanged tests, assertions, timeouts, and branch protection) — only the **timing** changes so pre-review pushes do not burn shared hosted-runner capacity:
+
+1. **Before review (every `dev` PR push):** `.github/workflows/pr-fast-ci.yml` runs `Commit trailers`, `Runtime mirror guard`, and `PR fast checks` (`scripts/ci_fast_checks.py`). `Smoke acceptance` and `Service suites` are intentionally omitted (not skipped or failing placeholders) so GitHub blocks merging until full CI passes and `auto_integrator.py` waits instead of reopening approved PRs as `ci-red`. Reviewers check fast checks only before approving (§ 2.3.1).
+2. **After approval (once per approved head):** `scripts/git/github_review_bridge.py` (`approve` / `operator-accept`) dispatches `.github/workflows/branch-ci.yml` (`expected_head_sha`, `pr_number`, `base_ref=dev`); `canonical-review-gate.yml` does the same for `delivery:tooling` `dev` PRs. Each job merges the exact PR head into live `origin/dev` (`scripts/ci_fast_checks.py prepare-dispatch-merge`), matching GitHub's `pull_request` merge-ref semantics. If dispatch fails, the bridge records `full_ci_dispatch_error` and `auto_integrator.py` retries visibly while staying in `waiting`.
+3. **Unchanged paths:** `dev`, `master`, `publish/**`, and `hotfix/**` push CI (including the green-commit deploy trigger), `master` PR CI, promote `workflow_dispatch`, and all 5 required status checks in `dev` branch protection remain unchanged. Manual pre-review full CI remains available via `gh workflow run branch-ci.yml --ref <branch> -f expected_head_sha=<sha> -f pr_number=<n> -f base_ref=dev`.
+
+**Inventory of all `.github/workflows/*.yml` with `pull_request` triggers (audited 2026-12-27):**
+
+| Workflow | `pull_request` scope | Disposition |
+|---|---|---|
+| `pr-fast-ci.yml` | `branches: [dev]` (all paths) | New pre-review fast checks (`Commit trailers`, `Runtime mirror guard`, `PR fast checks`) |
+| `branch-ci.yml` | `branches: [master]` (plus `push` on `dev`/`master`/`publish/**`/`hotfix/**` and `workflow_dispatch`) | Moved `dev` PRs to post-approval exact-head `workflow_dispatch` |
+| `canonical-review-gate.yml` | `branches: [dev, master]` | Kept (lightweight 1-API-call gate; also dispatches `branch-ci.yml` for `delivery:tooling` `dev` PRs) |
+| `persona-owner-contract.yml` | `branches: [dev]` (39 path filters) | Unchanged (path-scoped owner contract checks) |
+| `dependency-alert-reachability.yml` | all branches (7 path filters) | Unchanged (security reachability on research reqs/Dockerfile/compose changes) |
+| `stage-0-ci.yml` | `branches: [backend-dev-publish-20260429, master, main]` | Unchanged (already off `dev` PRs; nightly `17 3 * * *`) |
+| `bff-route-diff.yml`, `gh-actions.yml`, `regression-tests.yml`, `research-regression-tests.yml`, `syntax-tests.yml` | `branches: [backend-dev-publish-20260429, master, main]` | Unchanged (not triggered on `dev` PRs) |
+| `p0-bridge-guards.yml` | `branches: [main]` | Unchanged (not triggered on `dev` PRs) |
+
 ---
 
 ## 8. Workflow Files
 
 | File                                       | Trigger                                                                 | Purpose                                                  |
 |--------------------------------------------|--------------------------------------------------------------------------|----------------------------------------------------------|
-| `.github/workflows/branch-ci.yml`          | push (`hotfix/**`, `dev`, `publish/**`, `master`), PR (`dev`, `master`), `workflow_dispatch` | Required checks (`Commit trailers`, `Runtime mirror guard`, `Smoke acceptance`, `Service suites`) on every PR/push; `Python packaging provision` and `Research suite` are `Service suites` legs |
+| `.github/workflows/pr-fast-ci.yml`         | PR (`dev`)                                                               | Pre-review fast checks (`Commit trailers`, `Runtime mirror guard`, `PR fast checks`) |
+| `.github/workflows/branch-ci.yml`          | push (`hotfix/**`, `dev`, `publish/**`, `master`), PR (`master`), `workflow_dispatch` | Full required checks (`Commit trailers`, `Runtime mirror guard`, `Smoke acceptance`, `Service suites`); dispatched once after approval on `dev` PRs and on every push |
 | `.github/workflows/stage-0-ci.yml`         | PR (`backend-dev-publish-20260429`, `master`, `main`), cron `17 3 * * *` (`dev`), `workflow_dispatch` | Nightly and promote in-image import smoke (44 compose images), stage-0 baseline/matrix validation, and manual hosted probes |
 | `.github/workflows/nightly-publish-cut.yml`| cron `0 * * * *` + `workflow_dispatch`                                    | Cut immutable snapshots and independently reconcile the exact dev FE/BFF pair |
 | `.github/workflows/publish-promote.yml`    | cron hourly + `release/v*` push + `workflow_dispatch`                    | Open `promote/<v>` PR after soak; auto-merge             |

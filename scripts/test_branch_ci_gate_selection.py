@@ -378,12 +378,18 @@ class BranchCiGateSelectionTests(unittest.TestCase):
         )
 
 
+PR_FAST_CI_WORKFLOW_PATH = Path(__file__).resolve().parents[1] / ".github" / "workflows" / "pr-fast-ci.yml"
 STAGE0_WORKFLOW_PATH = Path(__file__).resolve().parents[1] / ".github" / "workflows" / "stage-0-ci.yml"
 REQUIRED_DEV_BRANCH_CI_CHECKS = (
     "Commit trailers",
     "Runtime mirror guard",
     "Smoke acceptance",
     "Service suites",
+)
+REQUIRED_DEV_PR_FAST_CHECKS = (
+    "Commit trailers",
+    "Runtime mirror guard",
+    "PR fast checks",
 )
 REQUIRED_SERVICE_SUITE_LEGS = (
     "service-suites-postgres",
@@ -410,6 +416,7 @@ def _evaluate_job_event_if(
     *,
     event_name: str,
     base_ref: str = "",
+    pr_number: str = "",
     docs_only: str = "false",
     needs_results: dict[str, str] | None = None,
 ) -> bool:
@@ -428,6 +435,7 @@ def _evaluate_job_event_if(
     py_expr = py_expr.replace("!cancelled()", "True")
     py_expr = py_expr.replace("github.event_name", repr(event_name))
     py_expr = py_expr.replace("github.base_ref", repr(base_ref))
+    py_expr = py_expr.replace("inputs.pr_number", repr(pr_number))
     py_expr = py_expr.replace("needs.docs-only.outputs.docs_only", repr(docs_only))
     py_expr = re.sub(
         r"needs\.([\w-]+)\.result",
@@ -440,15 +448,40 @@ def _evaluate_job_event_if(
     return bool(eval(py_expr))  # noqa: S307 - controlled workflow file expression
 
 
-def _assert_dev_pr_and_moved_job_contract(branch_ci: dict, stage0_ci: dict) -> None:
+def _assert_dev_pr_and_moved_job_contract(
+    branch_ci: dict,
+    stage0_ci: dict,
+    pr_fast_ci: dict | None = None,
+) -> None:
     """Fail when a required dev check disappears/skips dev PRs or a moved job loses dev push/schedule."""
     b_on = _workflow_on(branch_ci)
     b_pr_branches = list((b_on.get("pull_request") or {}).get("branches") or [])
     b_push_branches = list((b_on.get("push") or {}).get("branches") or [])
-    if "dev" not in b_pr_branches:
-        raise AssertionError("branch-ci.yml must trigger on pull_request to dev")
+    b_dispatch_inputs = dict((b_on.get("workflow_dispatch") or {}).get("inputs") or {})
+    if "dev" in b_pr_branches:
+        raise AssertionError("branch-ci.yml must not trigger full suite on pull_request to dev")
+    if "master" not in b_pr_branches:
+        raise AssertionError("branch-ci.yml must keep pull_request trigger on master")
     if "dev" not in b_push_branches:
         raise AssertionError("branch-ci.yml must keep push trigger on dev")
+    for req_input in ("expected_head_sha", "promote_pr_number", "pr_number", "base_ref"):
+        if req_input not in b_dispatch_inputs:
+            raise AssertionError(f"branch-ci.yml workflow_dispatch missing input: {req_input}")
+
+    fast_doc = pr_fast_ci if pr_fast_ci is not None else yaml.safe_load(PR_FAST_CI_WORKFLOW_PATH.read_text(encoding="utf-8"))
+    f_on = _workflow_on(fast_doc)
+    f_pr_branches = list((f_on.get("pull_request") or {}).get("branches") or [])
+    if "dev" not in f_pr_branches:
+        raise AssertionError("pr-fast-ci.yml must trigger on pull_request to dev")
+    f_job_names = {job.get("name") for job in (fast_doc.get("jobs") or {}).values() if job.get("name")}
+    for check_name in REQUIRED_DEV_PR_FAST_CHECKS:
+        if check_name not in f_job_names:
+            raise AssertionError(f"pr-fast-ci.yml missing required fast check: {check_name}")
+    for full_only in ("Smoke acceptance", "Service suites"):
+        if full_only in f_job_names:
+            raise AssertionError(
+                f"pr-fast-ci.yml must not define full-CI required check {full_only!r}"
+            )
 
     b_jobs = branch_ci.get("jobs") or {}
     by_name = {job.get("name"): (jid, job) for jid, job in b_jobs.items() if job.get("name")}
@@ -456,7 +489,9 @@ def _assert_dev_pr_and_moved_job_contract(branch_ci: dict, stage0_ci: dict) -> N
         if check_name not in by_name:
             raise AssertionError(f"Required dev check disappeared from branch-ci.yml: {check_name}")
         _jid, job = by_name[check_name]
-        if not _evaluate_job_event_if(job.get("if"), event_name="pull_request", base_ref="dev"):
+        if not _evaluate_job_event_if(
+            job.get("if"), event_name="workflow_dispatch", base_ref="dev", pr_number="123"
+        ):
             raise AssertionError(f"Required dev check {check_name!r} stopped running on dev pull requests")
 
     service_suites = b_jobs.get("service-suites") or {}
@@ -466,16 +501,20 @@ def _assert_dev_pr_and_moved_job_contract(branch_ci: dict, stage0_ci: dict) -> N
             raise AssertionError(f"Service suites aggregator missing required leg: {leg}")
         if leg not in b_jobs:
             raise AssertionError(f"branch-ci.yml missing required Service suites leg job: {leg}")
-        if not _evaluate_job_event_if(b_jobs[leg].get("if"), event_name="pull_request", base_ref="dev"):
+        if not _evaluate_job_event_if(
+            b_jobs[leg].get("if"), event_name="workflow_dispatch", base_ref="dev", pr_number="123"
+        ):
             raise AssertionError(f"Required Service suites leg {leg!r} stopped running on dev pull requests")
 
-    # Any branch-ci job moved off dev pull requests must retain dev push (or schedule) coverage.
+    # Any branch-ci job moved off dev PR dispatch must retain dev push (or schedule) coverage.
     b_has_schedule = bool(b_on.get("schedule"))
     for jid, job in b_jobs.items():
         runs_on = str(job.get("runs-on") or "")
         if "self-hosted" in runs_on:
             raise AssertionError(f"branch-ci.yml job {jid} must not use self-hosted runner")
-        if not _evaluate_job_event_if(job.get("if"), event_name="pull_request", base_ref="dev"):
+        if not _evaluate_job_event_if(
+            job.get("if"), event_name="workflow_dispatch", base_ref="dev", pr_number="123"
+        ):
             runs_on_dev_push = "dev" in b_push_branches and _evaluate_job_event_if(
                 job.get("if"), event_name="push", base_ref=""
             )
@@ -503,7 +542,21 @@ class BranchCiRunnerBudgetAndRequiredChecksTests(unittest.TestCase):
         cls.stage0_ci = yaml.safe_load(STAGE0_WORKFLOW_PATH.read_text(encoding="utf-8"))
 
     def test_real_workflows_satisfy_required_checks_and_moved_job_coverage_contract(self) -> None:
-        _assert_dev_pr_and_moved_job_contract(self.branch_ci, self.stage0_ci)
+        pr_fast_ci = yaml.safe_load(PR_FAST_CI_WORKFLOW_PATH.read_text(encoding="utf-8"))
+        _assert_dev_pr_and_moved_job_contract(self.branch_ci, self.stage0_ci, pr_fast_ci)
+
+    def test_contract_rejects_full_checks_in_fast_workflow_or_dev_pr_in_branch_ci(self) -> None:
+        pr_fast_ci = yaml.safe_load(PR_FAST_CI_WORKFLOW_PATH.read_text(encoding="utf-8"))
+        for bad_name in ("Smoke acceptance", "Service suites"):
+            mutated_fast = yaml.safe_load(PR_FAST_CI_WORKFLOW_PATH.read_text(encoding="utf-8"))
+            mutated_fast["jobs"]["placeholder"] = {"name": bad_name, "if": "false", "runs-on": "ubuntu-24.04"}
+            with self.assertRaisesRegex(AssertionError, f"must not define full-CI required check.*{bad_name}"):
+                _assert_dev_pr_and_moved_job_contract(self.branch_ci, self.stage0_ci, mutated_fast)
+
+        mutated_branch = yaml.safe_load(WORKFLOW_PATH.read_text(encoding="utf-8"))
+        _workflow_on(mutated_branch)["pull_request"]["branches"].append("dev")
+        with self.assertRaisesRegex(AssertionError, "must not trigger full suite on pull_request to dev"):
+            _assert_dev_pr_and_moved_job_contract(mutated_branch, self.stage0_ci, pr_fast_ci)
 
     def test_packaging_and_research_run_on_dev_pr_like_on_dev_push(self) -> None:
         for job_id in ("packaging", "research-suite"):
@@ -525,7 +578,7 @@ class BranchCiRunnerBudgetAndRequiredChecksTests(unittest.TestCase):
                     _assert_dev_pr_and_moved_job_contract(mutated, self.stage0_ci)
 
                 mutated = yaml.safe_load(WORKFLOW_PATH.read_text(encoding="utf-8"))
-                mutated["jobs"][job_id]["if"] = "${{ github.event_name != 'pull_request' || github.base_ref != 'dev' }}"
+                mutated["jobs"][job_id]["if"] = "${{ github.event_name != 'workflow_dispatch' || inputs.pr_number == '' }}"
                 with self.assertRaisesRegex(AssertionError, f"{job_id}.*stopped running on dev pull requests"):
                     _assert_dev_pr_and_moved_job_contract(mutated, self.stage0_ci)
 
@@ -548,13 +601,13 @@ class BranchCiRunnerBudgetAndRequiredChecksTests(unittest.TestCase):
 
     def test_contract_fails_when_required_check_skips_dev_pull_requests(self) -> None:
         mutated = yaml.safe_load(WORKFLOW_PATH.read_text(encoding="utf-8"))
-        mutated["jobs"]["trailers"]["if"] = "${{ github.event_name != 'pull_request' || github.base_ref != 'dev' }}"
+        mutated["jobs"]["trailers"]["if"] = "${{ github.event_name != 'workflow_dispatch' || inputs.pr_number == '' }}"
         with self.assertRaisesRegex(AssertionError, "stopped running on dev pull requests"):
             _assert_dev_pr_and_moved_job_contract(mutated, self.stage0_ci)
 
     def test_contract_fails_when_moved_job_has_no_dev_push_or_schedule(self) -> None:
         mutated_branch = yaml.safe_load(WORKFLOW_PATH.read_text(encoding="utf-8"))
-        mutated_branch["jobs"]["docs-only"]["if"] = "${{ github.event_name == 'workflow_dispatch' }}"
+        mutated_branch["jobs"]["docs-only"]["if"] = "${{ github.event_name == 'release' }}"
         with self.assertRaisesRegex(AssertionError, "no remaining dev push or schedule trigger"):
             _assert_dev_pr_and_moved_job_contract(mutated_branch, self.stage0_ci)
 
