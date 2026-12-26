@@ -186,10 +186,69 @@
     "test_auto_integrator": "PASS (200 passed, 710 subtests passed)",
     "batch_2_non_scoped_guards": "195 passed, 12 subtests passed; 1 timing-sensitive test (test_misc_hang_reports_stack_and_respects_shared_deadline[policy-learning]) re-run clean: 1 passed in 5.77s",
     "cli_guards": "PASS (ci_test_inventory.py check, check_test_wall_clock.py check, check_storage_manifest.py passed=true)",
-    "diff_budget_and_trailers": "PASS (anchor commit verified)",
-    "test_auto_deploy_dev_pair": "PASS (262 passed, including reader inventory scan and 20 reader-guard mutation cases)"
+    "diff_budget_and_trailers": "PASS (check_commit_trailers.py + diff_budget.py on rebased branch f163943f4f and ff92a98729)",
+    "test_auto_deploy_dev_pair": "PASS (262 passed, including reader inventory scan and 20 reader-guard mutation cases)",
+    "prepare_dispatch_merge_real_repo_dry_run": "PASS (detached 2-parent merge commit [4ae1b11f63, ff92a98729], docs_only=False, ci_fast_checks ok=true on 55 files)"
   },
   "live_pr_proof": {
-    "status": "pending_pr_creation"
+    "pr_number": 9399,
+    "pr_url": "https://github.com/ajoe734/pantheon/pull/9399",
+    "proof_head_sha": "ff92a987295d59e71fb91a4186d085e50904d207",
+    "base_sha_at_proof": "1edac0310b6526342c6c15a70cd34e28200b24e5",
+    "triggered_workflows_on_proof_head": [
+      {
+        "workflow": "PR Fast CI",
+        "path": ".github/workflows/pr-fast-ci.yml",
+        "run_id": 52001725650,
+        "jobs": [
+          {
+            "name": "Commit trailers",
+            "status": "completed",
+            "conclusion": "success",
+            "started_at": "2026-12-26T20:13:11Z",
+            "completed_at": "2026-12-26T20:13:32Z"
+          },
+          {
+            "name": "Runtime mirror guard",
+            "status": "queued"
+          },
+          {
+            "name": "PR fast checks",
+            "status": "queued"
+          }
+        ],
+        "status_at_capture": "in_progress (Commit trailers completed/success in 21s; remaining 2 fast jobs queued behind older Branch CI Gate runs; not cancelled per task rules)"
+      },
+      {
+        "workflow": "Canonical Review Gate",
+        "path": ".github/workflows/canonical-review-gate.yml",
+        "run_id": 52001725536,
+        "status_at_capture": "completed",
+        "conclusion_at_capture": "success",
+        "posted_status": "Pantheon canonical review gate=failure (expected pre-approval, no proof tag)"
+      }
+    ],
+    "branch_ci_workflow_runs_for_proof_head": 0,
+    "smoke_acceptance_reported": false,
+    "service_suites_reported": false,
+    "github_mergeable": "MERGEABLE",
+    "github_merge_state_status": "BLOCKED",
+    "auto_integrator_live_rollup_check": {
+      "with_simulated_canonical_gate_success": true,
+      "state": "pending",
+      "failing": [],
+      "missing_full_ci_contexts": [
+        "Smoke acceptance",
+        "Service suites"
+      ],
+      "has_full_ci_check_in_rollup": false,
+      "never_ci_red": true
+    },
+    "latest_dev_push_branch_ci_untouched": {
+      "run_id": 52001523398,
+      "head_sha": "1edac0310b6526342c6c15a70cd34e28200b24e5",
+      "status": "pending",
+      "created_at": "2026-12-26T20:05:41Z"
+    }
   }
 }
