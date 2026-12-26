@@ -74,5 +74,13 @@
    "scripts/check_storage_manifest.py: exit 0",
    "test_deploy_nonprod_vm.py with -n 10: 348 passed, 15 failed, 2 skipped; the 15 failed cases rerun serially: 15 passed"
   ]
+ },
+ "ci_return_20261226": {
+  "run": 51941894405,
+  "job": 160595134066,
+  "head": "710b913d07598999400d944e0da346fcf13cab94",
+  "failed_check": "Service suites (postgres); the 'Service suites' aggregate failed with it",
+  "cause": "the service container image pull public.ecr.aws/docker/library/postgres:16-alpine was refused three times with 'toomanyrequests: Data limit exceeded'; the suites then exited with 'No module named pytest'. No test ran.",
+  "source_change": "none for this failure; a new head with current origin/dev merged reruns CI"
  }
 }
