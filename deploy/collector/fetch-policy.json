@@ -189,7 +189,11 @@
       "section_ref": "5.1",
       "description": "TWSE daily price history per-date all-stock MI_INDEX website JSON (1 connection, <= 1 req / 5s per 2026-11-10 operator decision O-1)",
       "base_urls": [
-        "https://www.twse.com.tw/rwd/zh/afterTrading/MI_INDEX"
+        "https://www.twse.com.tw/rwd/zh/afterTrading/MI_INDEX",
+        "https://www.twse.com.tw/rwd/zh/afterTrading/TWTC7U?",
+        "https://www.twse.com.tw/rwd/zh/afterTrading/TWT53U?",
+        "https://www.twse.com.tw/rwd/zh/afterTrading/BFT41U?",
+        "https://www.twse.com.tw/rwd/zh/block/BFIAUU?"
       ],
       "endpoint_template": "https://www.twse.com.tw/rwd/zh/afterTrading/MI_INDEX?date={yyyymmdd}&type=ALLBUT0999&response=json",
       "backfill_page_granularity": "per_date_all_stocks",

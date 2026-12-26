@@ -2821,6 +2821,66 @@ class LogicalActivityReaderTests(unittest.TestCase):
             common.activity_rotation_intent_path(self.log_path).exists()
         )
 
+    def test_failed_nested_rotation_drops_verification_before_retry(self):
+        archive = self._append_and_rotate(self._make_entries(0, 2))
+        self._append_active(self._make_entries(2, 2))
+
+        def interrupt(point: str) -> None:
+            if point == "intent":
+                raise RuntimeError("interrupted after verification")
+
+        def append():
+            common.append_activity_log_entries_unlocked(
+                self.log_path, self._make_entries(4, 1), rotate_bytes=1
+            )
+
+        intent = common.activity_rotation_intent_path(self.log_path)
+        with (
+            common.activity_audit_lock_file(self.log_path, shared=False),
+            mock.patch.object(
+                common, "_hash_activity_archive_metrics",
+                wraps=common._hash_activity_archive_metrics,
+            ) as hashed,
+        ):
+            with (
+                mock.patch.object(common, "_activity_rotation_fault", interrupt),
+                self.assertRaisesRegex(RuntimeError, "interrupted after verification"),
+            ):
+                append()
+            self.assertTrue(intent.exists())
+            hashed.assert_called_once_with(archive)
+
+            # The same thread still holds the lock. Recovery and the nested
+            # rotation must share a fresh verification, even for the old file.
+            append()
+            self.assertFalse(intent.exists())
+            self.assertEqual(hashed.call_args_list.count(mock.call(archive)), 2)
+        self.assertEqual(
+            [row for row, _, _ in common.stream_logical_activity(self.log_path)],
+            self._make_entries(0, 5),
+        )
+
+    def test_cached_archive_cannot_hide_unreadable_or_changed_lineage(self):
+        archive = self._append_and_rotate(self._make_entries(0, 2))
+        with (
+            common.activity_audit_lock_file(self.log_path, shared=False),
+            common._single_activity_archive_verification(),
+        ):
+            common._load_activity_rotation_lineage_unlocked(self.log_path)
+            with (
+                mock.patch.object(
+                    common, "_activity_archive_signature", side_effect=PermissionError
+                ),
+                self.assertRaisesRegex(RuntimeError, "archive is unreadable"),
+            ):
+                common._load_activity_rotation_lineage_unlocked(self.log_path)
+            archive.write_bytes(gzip.compress(b'{"event_id":"changed"}\n'))
+            with self.assertRaisesRegex(RuntimeError, "archive gzip digest mismatch"):
+                common._load_activity_rotation_lineage_unlocked(self.log_path)
+            archive.write_bytes(b"invalid gzip")
+            with self.assertRaisesRegex(RuntimeError, "archive is unreadable"):
+                common._load_activity_rotation_lineage_unlocked(self.log_path)
+
     def test_archive_changed_during_rotation_is_hashed_again(self):
         archive, _second, _control = self._two_content_rotations()
         original_stat = archive.stat()
