@@ -226,6 +226,27 @@
         "diff_budget_vs_merge_base": "production net +1470, test net +2844, docs/evidence +204",
         "hosted": "not run"
       }
+    },
+    "round_11": {
+      "reopened_head": "3fa03808e0cb6035a7a0610a34ca43503d1832dd",
+      "state": "anchored; blocked on artifact request for services/telemetry/test_runtime_summary_ledger_book.py",
+      "findings_addressed": [
+        "P1: account facts are ordered by ledger revision, then fill count, then measurement time across the cache, the row upsert and the delayed pre-close correction (new internal key _pool_risk_account_revision and row field _account_revision)",
+        "P2 acceptance: the warmup exemption needs one pool's rows with no same-day disagreement between runtimes, and a window matching health window_start/window_end when supplied",
+        "P2 served view: the no-rows path strips the internal bookkeeping keys"
+      ],
+      "test_fixture_change": "Synthetic ledger_revision in the pool snapshot fixtures now rises with fill_count; it was derived from publication time only, which built books with fewer fills and a newer revision.",
+      "verification": {
+        "test_pool_risk_snapshot": "107 passed",
+        "projection_ladder_research_ledger_positions_strategy_results": "309 passed, 60 subtests passed",
+        "acceptance_pool_risk_snapshot_day": "30 passed",
+        "pool_policy": "21 passed",
+        "other_telemetry_files": "622 passed, 3 skipped, 156 subtests passed, 2 failed (both in test_runtime_summary_ledger_book.py)",
+        "diff_budget": "not run",
+        "storage_manifest": "not run",
+        "hosted": "not run"
+      },
+      "pending_change": "test_runtime_summary_ledger_book.py: compare get() with served_view(summary) in test_revision_refusal_and_replay_survive_delta_and_full_reload, and add _pool_risk_account_revision to the book-sourced keys in test_every_other_summary_key_is_identical_with_and_without_the_new_fields"
     }
   },
   "review_independence": {

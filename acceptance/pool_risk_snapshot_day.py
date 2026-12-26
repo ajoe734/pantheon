@@ -20,7 +20,8 @@ monotonically into verified pre-ladder policy rows (same ``risk_policy_id``, str
 ``risk_policy_version`` and distinct ``risk_policy_digest`` vs the post-ladder suffix, valid ``gross_limit``
 and ``drawdown_pct``, ``drawdown_limit``/``drawdown_warn_limit``/``ladder_state`` None with
 ``policy_drawdown_risk_off_missing``, no ``unavailable_reason`` or ``policy_unavailable``) followed by a
-non-empty trailing drawdown-ready suffix ending at the session is pending (exit 0, names the ready row count),
+non-empty trailing drawdown-ready suffix ending at the session, all of one pool and matching the health window
+bounds, is pending (exit 0, names the ready row count),
 and any other unknown with 20 or more rows is failed. An unreadable source is failed with its name.
 
 Exit: 0 passed or pending, 1 failed, 77 only when ACCEPTANCE_BFF_URL is unset. See acceptance/README.md.
@@ -97,10 +98,18 @@ def pool_health_of(detail: Mapping[str, Any]) -> Optional[Mapping[str, Any]]:
     return health if isinstance(health, Mapping) else None
 
 
-def persona_rows(fetch: Callable[[str], Any], persona_id: str, bindings: list) -> tuple[dict[str, Mapping[str, Any]], int]:
-    """({as_of: row}, retained row count) from the served summaries of the persona's paper runtimes."""
+def persona_rows(
+    fetch: Callable[[str], Any], persona_id: str, bindings: list
+) -> tuple[dict[str, Mapping[str, Any]], int, bool]:
+    """({as_of: row}, retained row count, one_pool_window) from the persona's paper runtime summaries.
+
+    ``one_pool_window`` is False when the merged rows name different pools or two runtimes serve different
+    rows for one day: such a merge is no pool's window.
+    """
     rows: dict[str, Mapping[str, Any]] = {}
     count = 0
+    pools: set[str] = set()
+    conflicting = False
     for binding in bindings:
         if binding.get("persona_id") != persona_id or binding.get("retired_at"):
             continue
@@ -116,10 +125,13 @@ def persona_rows(fetch: Callable[[str], Any], persona_id: str, bindings: list) -
         served = served if isinstance(served, list) else []
         for row in served:
             if isinstance(row, Mapping) and row.get("as_of"):
-                rows[str(row["as_of"])[:10]] = row
+                day = str(row["as_of"])[:10]
+                pools.add(str(row.get("pool_id") or ""))
+                conflicting = conflicting or (day in rows and rows[day] != row)
+                rows[day] = row
         retained = summary.get("pool_risk_snapshot_retained_days")
         count = max(count, retained if isinstance(retained, int) and not isinstance(retained, bool) else len(served))
-    return rows, count
+    return rows, count, len(pools) <= 1 and not conflicting
 
 
 def _finite_num(value: Any) -> Optional[float]:
@@ -164,7 +176,7 @@ def _resolved_policy_ref(row: Mapping[str, Any]) -> Optional[tuple[str, tuple[in
 
 
 def _drawdown_limit_warmup_days(
-    rows: Mapping[str, Mapping[str, Any]], session: Optional[date]
+    rows: Mapping[str, Mapping[str, Any]], session: Optional[date], health: Mapping[str, Any]
 ) -> Optional[int]:
     """Trailing drawdown-ready day count for a monotonic pre-ladder -> post-ladder 20-day window.
 
@@ -175,7 +187,8 @@ def _drawdown_limit_warmup_days(
     ``policy_drawdown_risk_off_missing``, ``nulls.ladder_state`` (when present) is
     ``policy_drawdown_ladder_missing``, no ``policy_unavailable``, and a resolved ``policy_ref``
     matching a suffix ``risk_policy_id`` with a strictly earlier numeric version and a digest
-    distinct from all suffix rows. Returns None otherwise so regressions, outages, missing current
+    distinct from all suffix rows, and the window matches the ``window_start``/``window_end`` that health
+    supplies. Returns None otherwise so regressions, outages, missing current
     limits, unverified same-policy omissions, or unexplained 20/20 unknowns fail closed.
     """
     if session is None:
@@ -186,6 +199,9 @@ def _drawdown_limit_warmup_days(
     ordered = [rows[d] for d in sorted(rows) if d <= session_iso][-HEALTH_WINDOW_ROWS:]
     if len(ordered) != HEALTH_WINDOW_ROWS or str(ordered[-1].get("as_of") or "")[:10] != session_iso:
         return None
+    for bound, edge in (("window_start", ordered[0]), ("window_end", ordered[-1])):
+        if health.get(bound) is not None and str(health[bound])[:10] != str(edge.get("as_of") or "")[:10]:
+            return None
 
     def _drawdown_ready(r: Mapping[str, Any]) -> bool:
         dd = _finite_num(r.get("drawdown_pct"))
@@ -250,7 +266,8 @@ def _drawdown_limit_warmup_days(
 
 
 def judge_persona(persona_id: str, rows: Mapping[str, Mapping[str, Any]], count: int,
-                  health: Optional[Mapping[str, Any]], session: Optional[date]) -> dict[str, Any]:
+                  health: Optional[Mapping[str, Any]], session: Optional[date],
+                  one_pool_window: bool = True) -> dict[str, Any]:
     failures: list[str] = []
     pending: list[str] = []
     if session is None:
@@ -273,7 +290,7 @@ def judge_persona(persona_id: str, rows: Mapping[str, Mapping[str, Any]], count:
             unknown == ["drawdown_utilisation"]
             and reasons.get("drawdown_utilisation") == "drawdown_or_drawdown_limit_missing"
         ):
-            ready_days = _drawdown_limit_warmup_days(rows, session)
+            ready_days = _drawdown_limit_warmup_days(rows, session, health) if one_pool_window else None
             if ready_days is not None:
                 pending.append(f"pool_health_drawdown_limit_pending:rows={ready_days}/{HEALTH_WINDOW_ROWS}")
             else:
@@ -313,12 +330,13 @@ def run(fetch: Callable[[str], Any], now: Optional[datetime] = None) -> dict[str
     except SourceUnreadable as exc:
         return {**report, "verdict": "failed", "reason": str(exc), "source": exc.source}
     results = []
-    for pid, (rows, count) in loaded.items():
+    for pid, (rows, count, one_pool_window) in loaded.items():
         session = max(decisions) if decisions else max(
-            (d for other, (other_rows, _) in loaded.items() if other != pid for d in other_rows), default=None)
+            (d for other, (other_rows, *_) in loaded.items() if other != pid for d in other_rows), default=None)
         session = session if isinstance(session, date) else date.fromisoformat(session) if session else None
         report["last_completed_session"] = session.isoformat() if session else report["last_completed_session"]
-        results.append(judge_persona(pid, rows, count, pool_health_of(details[pid]), session))
+        results.append(judge_persona(pid, rows, count, pool_health_of(details[pid]), session,
+                                     one_pool_window))
     verdict = "failed" if any(r["status"] == "failed" for r in results) else \
         "pending" if any(r["status"] == "pending" for r in results) else "passed"
     return {**report, "verdict": verdict, "pools": results,

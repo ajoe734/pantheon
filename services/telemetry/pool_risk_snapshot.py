@@ -505,6 +505,7 @@ def upsert(
     rank: int,
     observed_at: Any = None,
     account_fill_count: Optional[int] = None,
+    account_revision: Optional[int] = None,
     backfilled: bool = False,
     policy_observed_at: Any = _UNSET,
     policy_direct: Optional[bool] = None,
@@ -539,6 +540,8 @@ def upsert(
         base_stored["_observed_at"] = observed_at
     if isinstance(account_fill_count, int) and not isinstance(account_fill_count, bool) and account_fill_count >= 0:
         base_stored["_account_fill_count"] = account_fill_count
+    if _nonneg_int(account_revision) is not None:
+        base_stored["_account_revision"] = account_revision
     if runtime_binding_id:
         base_stored["_runtime_binding_id"] = runtime_binding_id
     elif base.get("_runtime_binding_id"):
@@ -656,6 +659,10 @@ def upsert(
                     updated["_account_fill_count"] = base_stored["_account_fill_count"]
                 else:
                     updated.pop("_account_fill_count", None)
+                if "_account_revision" in base_stored:
+                    updated["_account_revision"] = base_stored["_account_revision"]
+                else:
+                    updated.pop("_account_revision", None)
                 if base_stored.get("_runtime_binding_id"):
                     updated["_runtime_binding_id"] = base_stored["_runtime_binding_id"]
                 if base_stored.get("valuation_as_of") is not None:
@@ -685,34 +692,33 @@ def upsert(
 
         old_key = (old_rank, 0 if old_backfilled else 1, row.get("valuation_as_of") or "")
         new_key = (rank, 0 if new_backfilled else 1, base_stored.get("valuation_as_of") or "")
-        old_fc = row.get("_account_fill_count")
-        new_fc = base_stored.get("_account_fill_count")
-        fc_cmp = (
-            rank == 1
-            and old_rank == 1
-            and isinstance(old_fc, int)
-            and not isinstance(old_fc, bool)
-            and isinstance(new_fc, int)
-            and not isinstance(new_fc, bool)
-            and new_fc != old_fc
-        )
+        acc_order = 0
+        if rank == 1 and old_rank == 1:
+            # Revisions are comparable within one binding only.
+            acc_order = _account_order(
+                None if cross_binding else base_stored.get("_account_revision"),
+                base_stored.get("_account_fill_count"),
+                None if cross_binding else row.get("_account_revision"),
+                row.get("_account_fill_count"),
+            )
         if cross_binding and old_is_retired and not new_is_retired and not new_backfilled:
             incoming_meas_older = False
         elif cross_binding and new_is_retired and not old_is_retired:
             incoming_meas_older = True
         elif new_key != old_key:
             incoming_meas_older = new_key < old_key
-        elif fc_cmp:
-            incoming_meas_older = new_fc < old_fc
+        elif acc_order:
+            incoming_meas_older = acc_order < 0
         else:
             incoming_meas_older = not _ts_replaces(base_stored.get("_observed_at"), row.get("_observed_at"))
         meas_src = row if incoming_meas_older else base_stored
         win_rank = old_rank if incoming_meas_older else rank
-        if new_key == old_key and not cross_binding and not fc_cmp:
+        if new_key == old_key and not cross_binding and not acc_order:
             win_observed_at = _newer_ts(row.get("_observed_at"), base_stored.get("_observed_at"))
         else:
             win_observed_at = meas_src.get("_observed_at")
         win_account_fc = meas_src.get("_account_fill_count")
+        win_account_revision = meas_src.get("_account_revision")
 
         old_prov = _row_policy_provenance(row, resolved_day=existing_policy_resolved_day)
         new_prov = _row_policy_provenance(base_stored, resolved_day=existing_policy_resolved_day)
@@ -913,6 +919,8 @@ def upsert(
             merged["_observed_at"] = win_observed_at
         if isinstance(win_account_fc, int) and not isinstance(win_account_fc, bool) and win_account_fc >= 0:
             merged["_account_fill_count"] = win_account_fc
+        if win_account_revision is not None:
+            merged["_account_revision"] = win_account_revision
         win_rb = (
             meas_src.get("_runtime_binding_id")
             if cross_binding
@@ -937,7 +945,7 @@ def upsert(
             for key in (
                 "_observed_at", "_backfilled", "_policy_observed_at",
                 "_policy_direct", "_policy_absent", "_policy_failed_at",
-                "_runtime_binding_id", "_account_fill_count",
+                "_runtime_binding_id", "_account_fill_count", "_account_revision",
             ):
                 if key in merged:
                     updated[key] = merged[key]
@@ -1005,6 +1013,7 @@ POLICY_RESOLVED_AT_KEY = "_pool_risk_policy_resolved_at"    # timestamp of the l
 POLICY_HISTORY_KEY = "_pool_risk_policy_history"            # bounded per-day direct policy & failure provenance
 ACCOUNT_KEY = "_pool_risk_account_facts"       # last account facts (initial_cash, cash, fill_count)
 ACCOUNT_OBSERVED_AT_KEY = "_pool_risk_account_observed_at"  # timestamp of the latest account facts in ACCOUNT_KEY
+ACCOUNT_REVISION_KEY = "_pool_risk_account_revision"  # ledger revision of the facts in ACCOUNT_KEY, when published
 LAST_WRITE_KEY = "_pool_risk_snapshot_last_write"
 _POLICY_FACT_KEYS = (
     "risk_policy_id", "risk_policy_version", "risk_policy_digest",
@@ -1118,6 +1127,23 @@ def _reset_stale_policy_meta_if_cleared(current: dict[str, Any]) -> None:
         current.pop(POLICY_HISTORY_KEY, None)
     if ACCOUNT_KEY not in current:
         current.pop(ACCOUNT_OBSERVED_AT_KEY, None)
+        current.pop(ACCOUNT_REVISION_KEY, None)
+
+
+def _nonneg_int(value: Any) -> Optional[int]:
+    return value if isinstance(value, int) and not isinstance(value, bool) and value >= 0 else None
+
+
+def _account_order(rev: Any, fills: Any, other_rev: Any, other_fills: Any) -> int:
+    """Order two account facts of one binding: 1 newer, -1 older, 0 undecided (measurement time decides).
+
+    The ledger revision orders publications, as ``runtime_summary._book_is_newer`` does for the official
+    book; the fill count decides only when either side carries no revision or the revisions are equal.
+    """
+    for mine, theirs in ((_nonneg_int(rev), _nonneg_int(other_rev)), (_nonneg_int(fills), _nonneg_int(other_fills))):
+        if mine is not None and theirs is not None and mine != theirs:
+            return 1 if mine > theirs else -1
+    return 0
 
 
 def _cached_account_observed_at(current: Mapping[str, Any], day: date) -> Any:
@@ -1133,7 +1159,7 @@ def _cached_account_observed_at(current: Mapping[str, Any], day: date) -> Any:
 def _usable_account(
     current: Mapping[str, Any], day: date, event_account: Optional[Mapping[str, Any]], event_at: Any
 ) -> tuple[Optional[Mapping[str, Any]], Any]:
-    """The one account fact selection for ``day``: (facts, measured_at), fill count first, then time.
+    """The one account fact selection for ``day``: (facts, measured_at), ledger revision, fills, then time.
 
     ACCOUNT_KEY already holds the winner of every accepted observation, so an event it rejected is not
     preferred over it, with two exceptions that would otherwise use data from after ``day``: the retained
@@ -1154,6 +1180,14 @@ def _usable_account(
     return (event_account, event_at) if event_usable else (None, None)
 
 
+def _chosen_revision(current: Mapping[str, Any], chosen: Any, measured_at: Any,
+                     event_account: Optional[Mapping[str, Any]], event_revision: Optional[int]) -> Optional[int]:
+    """The ledger revision a row may carry for ``chosen``: none for facts last measured after its day."""
+    if chosen is event_account:
+        return event_revision
+    return current.get(ACCOUNT_REVISION_KEY) if measured_at is not None else None
+
+
 def _correct_close_row_from_delayed_account(
     current: Mapping[str, Any],
     rows: list[dict[str, Any]],
@@ -1161,6 +1195,7 @@ def _correct_close_row_from_delayed_account(
     pool_id: Any,
     event_account: Mapping[str, Any],
     event_at: Any,
+    event_revision: Optional[int] = None,
 ) -> Optional[str]:
     """Apply a delayed pre-close account measurement to the existing rank-1 close row of its own day.
 
@@ -1179,13 +1214,13 @@ def _correct_close_row_from_delayed_account(
         if (row.get("pool_id") != str(pool_id) or row.get("as_of") != day.isoformat()
                 or row.get("_rank") != 1 or not _row_matches_current_binding(row, current)):
             continue
-        row_fills, row_at = row.get("_account_fill_count"), row.get("_observed_at")
-        newer_at = row_at is None or _ts_is_older(row_at, event_at)
-        if isinstance(row_fills, int) and (fills < row_fills or (fills == row_fills and not newer_at)):
-            return None
-        if not isinstance(row_fills, int) and not newer_at:
+        row_at = row.get("_observed_at")
+        order = _account_order(event_revision, fills, row.get("_account_revision"), row.get("_account_fill_count"))
+        if order < 0 or (order == 0 and row_at is not None and not _ts_is_older(row_at, event_at)):
             return None
         updated = {**row, "_observed_at": event_at, "_account_fill_count": fills}
+        if event_revision is not None:
+            updated["_account_revision"] = event_revision
         if (row.get("equity"), row.get("cash"), row.get("initial_cash")) == (cash, cash, event_account["initial_cash"]):
             rows[index] = updated
             return None
@@ -1756,6 +1791,7 @@ def _apply_event(current, event, *, observation, metadata) -> None:
     pnl_row_day: Optional[date] = None
 
     event_account: Optional[dict[str, Any]] = None
+    event_revision: Optional[int] = None
     if event_type in ("runtime_state_snapshot", "heartbeat"):
         raw_account = metadata.get("account_facts")
         if isinstance(raw_account, Mapping):
@@ -1778,22 +1814,31 @@ def _apply_event(current, event, *, observation, metadata) -> None:
                 }
                 if event_day_iso:
                     event_account["as_of"] = event_day_iso
+                event_revision = _nonneg_int(raw_account.get("ledger_revision"))
                 prev_acc = current.get(ACCOUNT_KEY)
                 prev_fc = prev_acc.get("fill_count") if isinstance(prev_acc, Mapping) else None
                 prev_at = current.get(ACCOUNT_OBSERVED_AT_KEY)
                 prev_as_of = prev_acc.get("as_of") if isinstance(prev_acc, Mapping) else None
-                if prev_fc is None or fc > prev_fc:
+                prev_revision = current.get(ACCOUNT_REVISION_KEY)
+                order = 1 if prev_fc is None else _account_order(event_revision, fc, prev_revision, prev_fc)
+                same_values = (
+                    isinstance(prev_acc, Mapping)
+                    and fc == prev_fc
+                    and prev_acc.get("initial_cash") == init_cash
+                    and prev_acc.get("cash") == cash
+                )
+                if order > 0 and not same_values:
                     current[ACCOUNT_KEY] = dict(event_account)
+                    if event_revision is not None:
+                        current[ACCOUNT_REVISION_KEY] = event_revision
+                    else:
+                        current.pop(ACCOUNT_REVISION_KEY, None)
                     if event_at:
                         current[ACCOUNT_OBSERVED_AT_KEY] = event_at
                     else:
                         current.pop(ACCOUNT_OBSERVED_AT_KEY, None)
-                elif fc == prev_fc:
-                    if (
-                        isinstance(prev_acc, Mapping)
-                        and prev_acc.get("initial_cash") == init_cash
-                        and prev_acc.get("cash") == cash
-                    ):
+                elif same_values or order == 0:
+                    if same_values:
                         candidates = [d for d in (prev_as_of, event_day_iso) if isinstance(d, str) and d]
                         new_acc: dict[str, Any] = {
                             "initial_cash": init_cash,
@@ -1802,10 +1847,17 @@ def _apply_event(current, event, *, observation, metadata) -> None:
                         }
                         if candidates:
                             new_acc["as_of"] = min(candidates)
+                        revisions = [r for r in (prev_revision, event_revision) if _nonneg_int(r) is not None]
+                        if revisions:
+                            current[ACCOUNT_REVISION_KEY] = max(revisions)
                         current[ACCOUNT_KEY] = new_acc
-                        newer_acc_at = _newer_ts(prev_at, event_at)
+                        # The measurement time follows the newer publication; only a tie takes the later time.
+                        newer_acc_at = (event_at if order > 0 else prev_at if order < 0
+                                        else _newer_ts(prev_at, event_at))
                         if newer_acc_at:
                             current[ACCOUNT_OBSERVED_AT_KEY] = newer_acc_at
+                        else:
+                            current.pop(ACCOUNT_OBSERVED_AT_KEY, None)
                     else:
                         if prev_at is not None:
                             incoming_acc_newer = _ts_replaces(event_at, prev_at)
@@ -1816,6 +1868,8 @@ def _apply_event(current, event, *, observation, metadata) -> None:
                             ) or (event_day_iso is None and not prev_as_of)
                         if incoming_acc_newer:
                             current[ACCOUNT_KEY] = dict(event_account)
+                            if event_revision is not None:
+                                current[ACCOUNT_REVISION_KEY] = event_revision
                             if event_at:
                                 current[ACCOUNT_OBSERVED_AT_KEY] = event_at
                             else:
@@ -1927,6 +1981,7 @@ def _apply_event(current, event, *, observation, metadata) -> None:
         idle_valuation: Optional[dict[str, Any]] = None
         idle_meas_at: Any = None
         idle_meas_fc: Optional[int] = None
+        idle_meas_rev: Optional[int] = None
         if flat:
             if never_filled:
                 init_cash = _finite((account or {}).get("initial_cash"))
@@ -1939,6 +1994,8 @@ def _apply_event(current, event, *, observation, metadata) -> None:
                     }
                     chosen, idle_meas_at = _usable_account(current, day, event_account, event.get("created_at"))
                     chosen_fc = (chosen or account or {}).get("fill_count")
+                    idle_meas_rev = _chosen_revision(
+                        current, chosen, idle_meas_at, event_account, event_revision)
                     if isinstance(chosen_fc, int) and not isinstance(chosen_fc, bool) and chosen_fc >= 0:
                         idle_meas_fc = chosen_fc
                 else:
@@ -1976,6 +2033,8 @@ def _apply_event(current, event, *, observation, metadata) -> None:
                         idle_valuation = cand
                         if used_acc:
                             idle_meas_fc = usable_acc["fill_count"]
+                            idle_meas_rev = _chosen_revision(
+                                current, usable_acc, usable_acc_at, event_account, event_revision)
                             idle_meas_at = usable_acc_at
                         elif usable_val is not None:
                             idle_meas_at = usable_val.get("as_of")
@@ -2033,6 +2092,7 @@ def _apply_event(current, event, *, observation, metadata) -> None:
                             rank=1,
                             observed_at=idle_meas_at,
                             account_fill_count=idle_meas_fc,
+                            account_revision=idle_meas_rev,
                             backfilled=True,
                             policy_observed_at=None,
                             policy_direct=False,
@@ -2070,6 +2130,7 @@ def _apply_event(current, event, *, observation, metadata) -> None:
                 rank=rank,
                 observed_at=idle_meas_at if rank == 1 else event.get("created_at"),
                 account_fill_count=idle_meas_fc if rank == 1 else None,
+                account_revision=idle_meas_rev if rank == 1 else None,
                 policy_observed_at=idle_policy_at if rank == 1 else None,
                 policy_direct=idle_policy_direct if rank == 1 else False,
                 policy_absent=idle_policy_absent if rank == 1 else True,
@@ -2091,7 +2152,8 @@ def _apply_event(current, event, *, observation, metadata) -> None:
             raw_positions = current.get("positions")
         if raw_positions == []:
             corrected = _correct_close_row_from_delayed_account(
-                current, rows, pool_id=pool_id, event_account=event_account, event_at=event.get("created_at"))
+                current, rows, pool_id=pool_id, event_account=event_account, event_at=event.get("created_at"),
+                event_revision=event_revision)
             if corrected is not None:
                 outcomes.append((corrected, "replaced"))
 
@@ -2220,12 +2282,13 @@ def served_view(summary: Mapping[str, Any]) -> dict[str, Any]:
 
     Bounds the response (about 20 rows, never 400) and populates pool_observations.
     """
-    internal = (POLICY_HISTORY_KEY, POLICY_RESOLVED_DAY_KEY, POLICY_RESOLVED_AT_KEY, ACCOUNT_OBSERVED_AT_KEY)
+    internal = (POLICY_HISTORY_KEY, POLICY_RESOLVED_DAY_KEY, POLICY_RESOLVED_AT_KEY, ACCOUNT_OBSERVED_AT_KEY,
+                ACCOUNT_REVISION_KEY)
     rows = served_rows(summary)
     if rows is None:
-        # Nothing measured: the summary is served as projected, apart from the large policy history.
-        if POLICY_HISTORY_KEY in summary:
-            return {k: v for k, v in summary.items() if k != POLICY_HISTORY_KEY}
+        # Nothing measured: the summary is served as projected, apart from the internal bookkeeping.
+        if any(k in summary for k in internal):
+            return {k: v for k, v in summary.items() if k not in internal}
         return summary
     out = {k: v for k, v in summary.items() if k != ROWS_KEY and k not in internal}
     tail = list(rows)[-OBSERVATION_ROWS:]

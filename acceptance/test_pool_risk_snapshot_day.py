@@ -366,6 +366,24 @@ def test_51912494104_three_persona_post_ladder_warmup_is_pending_exit_zero(monke
     assert check.main() == 0
 
 
+def _run_runtimes(served, order, health_map, session):
+    def fetch(path):
+        if path.startswith("/bff/personas?"):
+            return {"data": [{"id": "persona-0", "owner_lifecycle_state": "paper_running", "status": "active",
+                              "tenant_id": "t"}]}
+        if path == "/api/v1/runtime-bindings":
+            return {"data": [{"persona_id": "persona-0", "runtime_id": f"rt-{name}", "status": "active",
+                              "deployment_stage": "paper"} for name in order]}
+        if path.startswith("/api/v1/telemetry/"):
+            name = path.split("/")[4][len("rt-"):]
+            return {"data": {"pool_risk_snapshots": served[name], "pool_risk_snapshot_retained_days": len(served[name])}}
+        if path.startswith("/bff/management/trade-journeys?"):
+            return {"data": {"items": [journey(f"{session}T06:00:00Z")]}}
+        return {"data": {"strategyPool": {"health": health_map}}}
+
+    return check.run(fetch, datetime(2026, 12, 26, 7, 4, tzinfo=timezone.utc))
+
+
 def test_post_ladder_warmup_fails_closed_on_invalid_shapes():
     session = "2026-12-24"
     dd_unknown = _drawdown_only_unknown_health()
@@ -508,3 +526,35 @@ def test_post_ladder_warmup_rejects_unverified_pre_ladder_provenance():
         policy_unavailable={"reason": "RiskPolicyError", "observed_at": "2026-11-30T06:30:00Z"},
     )
     assert judge(with_unavail)["status"] == "failed"
+
+
+@pytest.mark.parametrize("order", [("a", "b"), ("b", "a")])
+@pytest.mark.parametrize("pool_b", ["pool-b", None])
+def test_warmup_never_combines_rows_of_two_runtimes(order, pool_b):
+    """Codex PR #9365 R11 P2: a 20-row pre-ladder pool and a 14-row ladder pool make no pending window."""
+    session = "2026-12-24"
+    window = _window_20(pre_count=6, session=session)
+    pre = [_warmup_row(r["as_of"], drawdown_limit=None, policy_ref=dict(window[0]["policy_ref"])) for r in window]
+    served = {"a": [dict(r) for r in pre], "b": [dict(r) for r in window[6:]]}
+    if pool_b:  # otherwise both name one pool and only the same-day disagreement tells them apart
+        for name, rows in served.items():
+            for r in rows:
+                r["pool_id"] = f"pool-{name}"
+
+    report = _run_runtimes(served, order, _drawdown_only_unknown_health(), session)
+    assert report["verdict"] == "failed"
+    assert report["pools"][0]["failures"] == ["pool_health_unknown:rows=20"]
+
+
+@pytest.mark.parametrize("bounds,verdict", [
+    ({}, "pending"),
+    ({"window_start": "first", "window_end": "2026-12-24"}, "pending"),
+    ({"window_end": "2026-12-23"}, "failed"),
+    ({"window_start": "2026-11-26"}, "failed"),
+])
+def test_warmup_window_matches_supplied_health_bounds(bounds, verdict):
+    session = "2026-12-24"
+    window = _window_20(pre_count=6, session=session)
+    bounds = {k: window[0]["as_of"] if v == "first" else v for k, v in bounds.items()}
+    report = _run_runtimes({"a": window}, ("a",), {**_drawdown_only_unknown_health(), **bounds}, session)
+    assert report["verdict"] == verdict

@@ -332,7 +332,8 @@ def _idle_state_snapshot(day, *, runtime="rt-3252fa75", binding="rtb-paper-001",
     event = _event("runtime_state_snapshot", created_at=created)
     # The runtime's published book: flat means it lists no positions (never an absent list).
     clock = [int(part) for part in created[11:19].split(":")]
-    revision = day.toordinal() * 100000 + clock[0] * 3600 + clock[1] * 60 + clock[2]
+    # A book with more fills was saved later, so its revision is higher whatever time it is published.
+    revision = fill_count * 10**11 + day.toordinal() * 100000 + clock[0] * 3600 + clock[1] * 60 + clock[2]
     event.update(runtime_id=runtime, binding_id=binding, event_id=f"rss-{runtime}-{day}")
     event["metrics"] = {"state_snapshot": 1}
     event["metadata"].update({
@@ -1938,7 +1939,7 @@ def _flat_binding_heartbeat(day, *, created, event_id, binding="rtb-paper-002", 
     hb = _event("heartbeat", created_at=created)
     hb.update(runtime_id="rt-3252fa75", binding_id=binding, event_id=event_id)
     clock = [int(part) for part in created[11:19].split(":")]
-    revision = day.toordinal() * 100000 + clock[0] * 3600 + clock[1] * 60 + clock[2]
+    revision = fill_count * 10**11 + day.toordinal() * 100000 + clock[0] * 3600 + clock[1] * 60 + clock[2]
     hb["metadata"] = {
         **(hb.get("metadata") or {}),
         "account_facts": {
@@ -2092,7 +2093,7 @@ def test_legacy_summary_missing_policy_direct_refuses_explicit_failure_like_head
     legacy_store.project_event(copy.deepcopy(hb))
     legacy_row_keys = (
         "_policy_direct", "_policy_observed_at", "_policy_absent",
-        "_observed_at", "_runtime_binding_id", "_account_fill_count",
+        "_observed_at", "_runtime_binding_id", "_account_fill_count", "_account_revision",
     )
     legacy_summary_keys = (prs.POLICY_RESOLVED_AT_KEY, prs.POLICY_HISTORY_KEY)
     reopened = _reopen_stripped_summary(
@@ -2252,7 +2253,7 @@ def test_same_day_legacy_rollover_refuses_retired_policy_and_preserves_history(t
     prior_days, dec24 = days[:-1], days[-1]
     legacy_row_keys = (
         "_policy_direct", "_policy_observed_at", "_policy_absent",
-        "_observed_at", "_runtime_binding_id", "_backfilled", "_account_fill_count",
+        "_observed_at", "_runtime_binding_id", "_backfilled", "_account_fill_count", "_account_revision",
     )
     legacy_summary_keys = (prs.POLICY_RESOLVED_AT_KEY, prs.POLICY_HISTORY_KEY)
     hb_new = _flat_binding_heartbeat(
@@ -2456,7 +2457,7 @@ def test_legacy_upgrade_protects_policy_boundaries_on_delayed_read(tmp_path):
     dec10 = date(2026, 12, 10)
     legacy_row_keys = (
         "_policy_direct", "_policy_observed_at", "_policy_absent",
-        "_observed_at", "_runtime_binding_id", "_backfilled", "_account_fill_count",
+        "_observed_at", "_runtime_binding_id", "_backfilled", "_account_fill_count", "_account_revision",
     )
     legacy_summary_keys = (prs.POLICY_RESOLVED_AT_KEY, prs.POLICY_HISTORY_KEY)
     obs_sig = lambda served: [
@@ -2734,7 +2735,7 @@ def test_legacy_heartbeat_preserves_policy_boundaries_and_two_event_sequence(tmp
     dec7, dec9, dec10 = date(2026, 12, 7), date(2026, 12, 9), date(2026, 12, 10)
     legacy_row_keys = (
         "_policy_direct", "_policy_observed_at", "_policy_absent",
-        "_observed_at", "_runtime_binding_id", "_backfilled", "_account_fill_count",
+        "_observed_at", "_runtime_binding_id", "_backfilled", "_account_fill_count", "_account_revision",
     )
     legacy_summary_keys = (prs.POLICY_RESOLVED_AT_KEY, prs.POLICY_HISTORY_KEY)
     obs_sig = lambda served: [
@@ -2925,7 +2926,7 @@ def test_legacy_rank2_missing_policy_direct_not_inferred_direct_on_failure_and_p
     dec9, dec10 = date(2026, 12, 9), date(2026, 12, 10)
     legacy_row_keys = (
         "_policy_direct", "_policy_observed_at", "_policy_absent",
-        "_observed_at", "_runtime_binding_id", "_backfilled", "_account_fill_count",
+        "_observed_at", "_runtime_binding_id", "_backfilled", "_account_fill_count", "_account_revision",
     )
     legacy_summary_keys = (prs.POLICY_RESOLVED_AT_KEY, prs.POLICY_HISTORY_KEY)
     v3_policy = _v3_idle_snapshot(dec10, created="2026-12-10T06:00:00Z", event_id="tmpl")["metadata"][
@@ -3555,7 +3556,7 @@ def test_r9_delayed_account_facts_beat_plain_heartbeat_cached_cash(tmp_path):
         assert _eval_served_verdict(served, dec24)[1]["status"] == "failed", order_name
 
 
-@pytest.mark.parametrize("b_kind", ["stale_snapshot", "plain_heartbeat"])
+@pytest.mark.parametrize("b_kind", ["stale_snapshot", "older_revision_snapshot", "plain_heartbeat"])
 @pytest.mark.parametrize("fills", [1, 2])
 @pytest.mark.parametrize("cash", [94000.0, 99500.0])
 @pytest.mark.parametrize("order", ["AB", "BA"])
@@ -3573,7 +3574,7 @@ def test_r10_pre_close_account_fact_wins_over_stale_post_close_event(tmp_path, b
         b = _plain_hb(dec24, created="2026-12-24T06:30:00Z", event_id="hb-b")
     else:
         b = _v3_idle_snapshot(dec24, created="2026-12-24T06:30:00Z", event_id="rss-b", cash=100000.0, fill_count=1)
-        if fills == 2:  # the stale publication also carries the older ledger revision
+        if fills == 2 or b_kind == "older_revision_snapshot":  # an older ledger revision published later
             b["metadata"]["account_facts"]["ledger_revision"] = a["metadata"]["account_facts"]["ledger_revision"] - 1
     first, second = (a, b) if order == "AB" else (b, a)
     store.project_event(copy.deepcopy(first))
@@ -3590,7 +3591,8 @@ def test_r10_pre_close_account_fact_wins_over_stale_post_close_event(tmp_path, b
     assert not {prs.ACCOUNT_OBSERVED_AT_KEY, prs.POLICY_RESOLVED_AT_KEY, prs.POLICY_RESOLVED_DAY_KEY,
                 prs.POLICY_HISTORY_KEY} & set(served)
     row = served["pool_risk_snapshots"][-1]
-    # Equal fill counts order by measurement time: a 06:30Z snapshot is newer than 05:29Z, a heartbeat measures nothing.
+    # The ledger revision orders publications (B's is higher only in the genuine stale_snapshot, fills=1 case);
+    # a heartbeat measures nothing.
     newer_b = b_kind == "stale_snapshot" and fills == 1
     exp_cash = 100000.0 if newer_b else cash
     exp_dd = round((100000.0 - exp_cash) / 100000.0, 10)
@@ -3629,3 +3631,17 @@ def test_r10_delayed_pre_close_account_fact_never_overrides_owner_valuation_or_l
     rows = {r["as_of"]: r for r in store.get("rt-3252fa75")["pool_risk_snapshots"]}
     assert rows[day.isoformat()]["cash"] == 94000.0
     assert rows[nxt.isoformat()]["cash"] == 100000.0
+
+
+def test_r11_no_rows_served_view_hides_internal_bookkeeping(tmp_path):
+    """Codex PR #9365 R11 P2: one pre-close snapshot, no close row yet, before and after a reload."""
+    path = tmp_path / "r11.json"
+    store = RuntimeSummaryProjectionStore(path=str(path))
+    store.project_event(_v3_idle_snapshot(
+        date(2026, 12, 24), created="2026-12-24T05:29:00Z", event_id="rss-a", cash=94000.0, fill_count=1))
+    internal = {prs.ACCOUNT_OBSERVED_AT_KEY, prs.POLICY_RESOLVED_AT_KEY, prs.POLICY_RESOLVED_DAY_KEY,
+                prs.POLICY_HISTORY_KEY, prs.ACCOUNT_REVISION_KEY}
+    for current in (store, RuntimeSummaryProjectionStore(path=str(path))):
+        served = current.get("rt-3252fa75")
+        assert not served.get("pool_risk_snapshots")
+        assert not internal & set(served)
