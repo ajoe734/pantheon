@@ -450,7 +450,7 @@ def test_missing_invalid_or_reversed_scope_has_no_comparable_group(tmp_path, pat
 
 @pytest.mark.parametrize("field,value,groups", [
     (None, None, 1), ("pnl_at", "2026-11-24T23:34:52Z", 2),
-    ("pnl_period_start_at", "2026-11-19T07:00:04Z", 2),
+    ("pnl_period_start_at", "2026-11-19T07:00:04Z", 1),
     ("pnl_definition", "net_ledger_pnl", 2), ("stage", "live", 2),
     ("staleness", {"is_stale": True}, 1),
     ("_valuation_failure", {"code": "missing_market_marks"}, 1),
@@ -483,7 +483,7 @@ def test_exact_scope_groups_and_stage_wide_eligible_denominator(tmp_path, field,
     assert ev["outcome"] == "pass", ev
     src = json.loads(cli.calls[-1][1])["sources"]
     assert len(src["pnl_groups"]) == groups
-    if field is None:
+    if field in (None, "pnl_period_start_at"):  # ledger totals share one subtotal across start times
         assert src["pnl_groups"] == [{"stage": "paper", "currency": "TWD", "period": START,
             "period_start_at": START, "period_end_at": END, "as_of": END,
             "pnl_definition": "fill_cash_ledger_mark_to_market", "value": 3,
@@ -876,7 +876,10 @@ def test_root_47182018543_three_live_capital_return_values_reconcile_with_bff(tm
         "ledger:/api/v1/telemetry/{runtime}/summary",
         "strategy:/api/v1/knowledge/strategy-specs/{strategy_id}",
     ]
-    assert len(src["pnl_groups"]) == 3
+    group, = src["pnl_groups"]
+    assert group["value"] == pytest.approx(sum(row[6] for row in ROOT_47182018543_ROWS))
+    assert (group["period_start_at"], group["as_of"]) == ("2026-11-20T00:00:00Z", "2026-12-03T00:00:00Z")
+    assert group["covered_persona_count"] == group["eligible_persona_count"] == 3
     rows_by_rid = {r["runtime_id"]: r for r in src["rows"]}
     for pid, name, rid, bid, _, sym, pnl, expected_rank, start, end, fills in ROOT_47182018543_ROWS:
         row = rows_by_rid[rid]
