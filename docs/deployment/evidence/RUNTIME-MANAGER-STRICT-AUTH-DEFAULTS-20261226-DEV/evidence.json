@@ -1,0 +1,70 @@
+{
+  "task_id": "RUNTIME-MANAGER-STRICT-AUTH-DEFAULTS-20261226-DEV",
+  "development_for": "RUNTIME-MANAGER-STRICT-AUTH-DEFAULTS-20261226",
+  "owner": "Codex",
+  "reviewer": "Antigravity",
+  "scope": "Source and isolated verification only. Claude2 resumes from the merged dev SHA on the original task for Compose signing settings, strict defaults and external acceptance.",
+  "baseline": {
+    "reference": "bde8ca5a43218cad7439a6e62e3265362d8e37aa",
+    "reproduced_on": "35abc7beed6dcd6c285f98a096fb192343a2495b",
+    "result": "All nine target files and validators unchanged from reference. With isolated strict settings, smoke runtime deploy, outbox consumer and runtime-manager plan headers each raised 401 AUTH_TOKEN_FORMAT in validate_request_auth or authenticate_tenant."
+  },
+  "coverage": {
+    "services/openclaw-gateway-adapter/live_gate_adapter.py": "OpenClaw active binding and safe mode GETs mint separately as openclaw-live-gate (operator). No order execution.",
+    "services/openclaw-gateway-adapter/paper_broker_adapter.py": "Paper active binding GET mints as openclaw-paper-broker (operator). Broker credentials unchanged.",
+    "services/monitor-agent/monitor_agent.py": "Each snapshot mints as monitor-agent (operator) for desired state only. Missing signing or invalid tenant degrades without an incident.",
+    "services/monitor-agent/Dockerfile": "Copies the services package marker, runtime_auth and runtime_auth_inbound. Isolated COPY-set import and strict validation with python -E -S, no Docker build.",
+    "services/control-plane/bff/agora/operational_readiness.py": "Scoped Agora readiness uses operator for fleet, viewer for individual bindings, and checks tenant before reads and on returned binding. Source requests receive no runtime JWT.",
+    "services/trade_journey/hosted_lifecycle_stimulus.py": "Lifecycle CLI leaves the override unset. Desired-state GET mints as hosted-lifecycle-stimulus (operator). Telemetry and reconciliation auth unchanged.",
+    "scripts/smoke_honest_stack.py": "Runtime deploy request signs as smoke-operator (operator). Verified headers only. No deploy, changes to MFA or other service principals.",
+    "services/deployment/outbox_consumer_worker.py": "Deployment requests mint as deployment-outbox-consumer (deployment_consumer), including claim, inbox, mutation and same-origin authority reads. Existing RuntimeManagerClient refreshes runtime headers per request.",
+    "services/runtime-manager/deploy_authority.py": "Deployment plan GET mints as runtime-manager (service). Deployment and runtime-manager share the Deployment header builder. Registry, Governance and Capital retain separate credentials."
+  },
+  "compose_handoff": [
+    "Supply PANTHEON_RUNTIME_JWT_SECRET, matching issuer/audience and a single concrete tenant (e.g. PANTHEON_RUNTIME_MANAGER_TENANT_ID or PANTHEON_TENANT_ID) to runtime callers including smoke. Manager-specific JWT settings take precedence. Keep short TTL (default 120 seconds). Only explicit local test parameters can override minting in migrated paths.",
+    "Supply PANTHEON_DEPLOYMENT_TENANT_ID and matching PANTHEON_DEPLOYMENT_JWT_SECRET, issuer and audience to both Deployment callers. service_auth_env uses DEPLOYMENT then BFF then RUNTIME per setting. No runtime-manager token seeds or roles are inherited. The outbox worker also needs runtime signing for its existing RuntimeManagerClient.",
+    "Only isolated tests were run. No Compose edits, hosted access, real credentials, deployment or trading."
+  ],
+  "validation": {
+    "command": "python -m pytest -q services/openclaw-gateway-adapter/test_live_gate_adapter.py services/openclaw-gateway-adapter/test_paper_broker_adapter.py services/monitor-agent/test_monitor_agent.py services/control-plane/bff/agora/test_operational_readiness.py services/trade_journey/test_hosted_lifecycle_stimulus.py services/deployment/test_outbox_consumer_worker.py services/runtime-manager/test_deploy_authority.py services/deployment/test_paper_scope_service.py services/test_runtime_auth.py services/control-plane/bff/tests/test_agora_operational_readiness_live_binding.py services/deployment/test_service.py::test_deployment_owner_jwt_key_selection_http_matrix services/runtime-manager/test_paper_scope_deploy_authority.py services/runtime-manager/test_p0_tw_paper_activate_authority_contract.py services/deployment/test_runtime_manager_dispatch_adapter.py --tb=short --disable-warnings",
+    "result": "427 passed, 95 warnings in 113.57s. Exit 0.",
+    "source_blobs": {
+      "services/openclaw-gateway-adapter/live_gate_adapter.py": "c6a9ae69465875bc5d745bdfde7f30a3c298cc37",
+      "services/openclaw-gateway-adapter/paper_broker_adapter.py": "30c0899a984379f4344ca46ea4aeeb0a6ecd9acf",
+      "services/monitor-agent/monitor_agent.py": "8cdc51d9846e7ce6be1518af48e5fe594ce8cd78",
+      "services/monitor-agent/Dockerfile": "af8c8b2a57dd4219d69a72968a031a72e52babf0",
+      "services/control-plane/bff/agora/operational_readiness.py": "083f5f98972057cede033fccdfac4b3dd8a380ce",
+      "services/trade_journey/hosted_lifecycle_stimulus.py": "1effaef141aa9e41707f103395bb12c61b76cfa8",
+      "scripts/smoke_honest_stack.py": "9d5d5885906330770fb90de255e91e2a691db34e",
+      "services/deployment/outbox_consumer_worker.py": "5fc775e8bf68d70cd1ddd8bdce07305baadd7266",
+      "services/runtime-manager/deploy_authority.py": "56932b6926c814c11435394c3d30023b3db38c66",
+      "services/openclaw-gateway-adapter/test_live_gate_adapter.py": "1de8eab5b04c573971195a41445858f67b1c813d",
+      "services/openclaw-gateway-adapter/test_paper_broker_adapter.py": "ab21c2d9b5fb6a0db3a4f1a22cd92d4e401fbbdd",
+      "services/monitor-agent/test_monitor_agent.py": "e3044ccbc0388ac04a40567847ebde794961ae6f",
+      "services/control-plane/bff/agora/test_operational_readiness.py": "a43a80dad9914724c30273c3774099e7bee7942b",
+      "services/trade_journey/test_hosted_lifecycle_stimulus.py": "43897a824d495d71a948173d8ac388481372273e",
+      "services/deployment/test_outbox_consumer_worker.py": "f03e6f48fc405b858af4a7c482fb3881669fa40f",
+      "services/runtime-manager/test_deploy_authority.py": "c75e14958b168d1de5cc5bdecfadc0917595d3ba",
+      "services/deployment/test_paper_scope_service.py": "fa66a0c254b0e63a5bd46fec0871ab8a4bcc51f0"
+    },
+    "checks": [
+      "Frozen time before and at expiry. Strict validators reject legacy, expired, wrong issuer, wrong audience and wrong-key credentials.",
+      "Tenant and role boundaries. In-process Deployment claim and plan read preserve all original assertions after fixture setup.",
+      "Gateway and readiness HTTP doubles, monitor isolated import, stimulus transport and smoke auth only."
+    ]
+  },
+  "runtime_budget": {
+    "new_recurring_jobs": 0,
+    "new_persistent_writers": 0,
+    "cadence": "Existing requests and monitor interval unchanged. Signing in memory only.",
+    "additional_persisted_objects": 0,
+    "additional_persisted_bytes": 0,
+    "growth_bytes_per_day": 0,
+    "cap_bytes": 0,
+    "cleanup": "No new retained data. Request headers discarded with request."
+  },
+  "manifest_sync_required": false,
+  "residual_findings": [
+    "Existing scripts/smoke_honest_stack.py deploy_body omits strategy_id, approval_decision_id and sponsor_persona_id required by services/runtime-manager/main.py deploy(). A signed request can still return HTTP 400 MISSING_FIELDS. Route to the smoke fixture owner. Full stack execution is outside this auth task."
+  ]
+}
