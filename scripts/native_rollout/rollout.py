@@ -1,0 +1,452 @@
+"""Pantheon dev coordinator. The native promoter owns admission, drain and rollback."""
+import argparse
+import ctypes
+from datetime import datetime, timezone
+import fcntl
+import json
+import os
+from pathlib import Path
+import re
+import subprocess
+import tempfile
+import time
+
+
+HOME = Path.home()
+DEPLOY = HOME / "pantheon-ci-deploy"
+STAGE = DEPLOY / "dev-root"
+ROOT = DEPLOY / "coordination-root"
+LIVE = DEPLOY / "runtime/live-supervisor-mainroot-config.json"
+RUNTIME = ROOT / ".orchestrator/worker-runtime/state.json"
+BOARD = ROOT / "ai-status.json"
+AUTHORITY = DEPLOY / "runtime/supervisor-authority-public.env"
+STATE = HOME / ".local/state/pantheon-native-rollout"
+PAUSES = (STATE / "pause", HOME / ".local/state/development-supervisor/pause")
+REPO = "ajoe734/pantheon"
+REVIEW = "Pantheon canonical review gate"
+TIMER = "pantheon-native-rollout.timer"
+ENTRYPOINTS = {
+    ".orchestrator/supervisor.py", ".orchestrator/dispatch_policy.py",
+    ".orchestrator/watch_events.py", ".orchestrator/rewrite/dispatch_admission.py",
+    ".orchestrator/rewrite/worker_recovery.py", ".orchestrator/rewrite/task_machine.py",
+    ".orchestrator/rewrite/dev_plan.py", "scripts/ai_status.py", "scripts/ai-status.sh",
+}
+
+
+class Hold(Exception):
+    pass
+
+
+def require(value, reason):
+    if not value:
+        raise Hold(reason)
+
+
+def exact(value):
+    require(isinstance(value, str) and re.fullmatch("[0-9a-f]{40}", value), "invalid revision")
+    return value
+
+
+def read(path):
+    require(path.resolve() == path and path.is_file(), "missing or indirect " + path.name)
+    return json.loads(path.read_bytes())
+
+
+def invoke(*args, cwd=None, timeout=45):
+    proc = subprocess.run(args, cwd=cwd or STAGE, capture_output=True, text=True, timeout=timeout)
+    action = args[2] if args[:2] == ("git", "--no-optional-locks") else args[1]
+    require(proc.returncode == 0, f"{Path(args[0]).name} {action} failed ({proc.returncode})")
+    return proc.stdout.strip()
+
+
+def git(*args, cwd=None):
+    return invoke("git", "--no-optional-locks", *args, cwd=cwd)
+
+
+def now():
+    return datetime.now(timezone.utc).isoformat()
+
+
+def save(name, result):
+    with tempfile.NamedTemporaryFile(dir=STATE, delete=False, mode="w") as out:
+        json.dump({"at": now(), **result}, out, sort_keys=True)
+        out.flush()
+        os.fsync(out.fileno())
+    os.replace(out.name, STATE / name)
+
+
+def path_type(path):
+    if path in ENTRYPOINTS:
+        return "dispatch"
+    if path.startswith("docs/") or path == "scripts/test_ai_status.py":
+        return "support"
+    if path.startswith(".orchestrator/") and path.endswith(".py"):
+        return "support" if Path(path).name.startswith("test_") else "native"
+    if path.startswith((".orchestrator/", "scripts/git/")) or path in {
+        "scripts/sync-dev-root.sh", "scripts/promote-supervisor-runtime.sh",
+        "scripts/promote_supervisor_runtime.py", "scripts/provision_live_supervisor_config.py",
+    }:
+        return "other-control"
+    return "product"
+
+
+def changed(sha):
+    return set(git("diff", "--no-renames", "--name-only", "-z", sha + "^1", sha).strip("\0").split("\0"))
+
+
+def candidate(previous, tip):
+    """Scan in first-parent order. Never carry unrelated control-plane changes forward."""
+    if previous == tip:
+        return None
+    lineage = git("rev-list", "--first-parent", "--reverse", previous + ".." + tip).splitlines()
+    require(lineage and git("rev-parse", lineage[0] + "^1") == previous, "nonlinear dev history")
+    for sha in lineage:
+        paths = changed(sha)
+        kinds = set(map(path_type, paths))
+        if "dispatch" in kinds:
+            require(kinds <= {"dispatch", "native", "support"}, "mixed scope " + sha)
+            return sha
+        require(not kinds.intersection({"native", "other-control"}), "separate control change " + sha)
+    return None
+
+
+def archived(task_id, sha, pr, head, archive, board):
+    task = archive["task"]
+    generation = task["generation"]
+    fact = board["terminal_facts"].get(task_id, {})
+    require(archive["task_id"] == task["id"] == task_id and
+            fact.get("status") == task["status"] == archive["terminal_status"] == "done" and
+            fact.get("terminal_outcome") == task["terminal_outcome"] == archive["terminal_outcome"] == "completed"
+            and fact.get("generation") == generation
+            and not any(row["id"] == task_id for row in board["tasks"])
+            and not task.get("waiting_for") and not task.get("review_decision_intent")
+            and not task.get("operator_acceptance") and task.get("target_repo", "pantheon") == "pantheon",
+            "task not completed or superseded")
+    require(not any(b.get("task_id") == task_id and b.get("status") == "open"
+                    for b in board.get("blockers", []) + archive.get("blockers", [])), "outstanding hold")
+    receipt = task["integration_receipt"]
+    require(receipt["task_generation"] == generation and receipt["source"] == "canonical_auto_integrator"
+            and receipt["result"] == "landed" and receipt["repository"] == REPO
+            and receipt["target_branch"] == "dev" and receipt["merge_commit_sha"] == sha
+            and receipt["head_sha"] == head and receipt["pr"] == pr, "no matching canonical integration")
+    delivery, bridge = task["delivery_binding"], task["github_review_bridge"]
+    for binding in (task["review_binding"], delivery, bridge):
+        require(binding["head_sha"] == head and binding["head_branch"] == "task/" + task_id
+                and binding["base"] == "dev" and binding["pr"] == pr, "review identity drift")
+    require(bridge["decision"] == "approve" and bridge["actor"] == task["reviewer"]
+            and task["owner"].casefold() != task["reviewer"].casefold()
+            and bridge["mode"] == "pull_request_review" and bridge.get("github_review_id")
+            and bridge["repository"] == REPO and delivery["required_merge_method"] == "MERGE"
+            and bridge["review_proof_ref"] == "refs/tags/pantheon-review/approve/" + head,
+            "missing independent exact-head approval")
+    return task
+
+
+def checks(pr, task_id, sha, head, snapshot, protection):
+    require(snapshot["number"] == pr and snapshot["state"] == "MERGED" and snapshot.get("mergedAt")
+            and snapshot["baseRefName"] == "dev" and snapshot["headRefName"] == "task/" + task_id
+            and snapshot["headRefOid"] == head and snapshot["mergeCommit"]["oid"] == sha
+            and not any(label["name"] == "delivery:tooling" for label in snapshot["labels"]),
+            "GitHub merge does not bind this independent review")
+    required = set(protection["contexts"]) | {check["context"] for check in protection["checks"]}
+    require(REVIEW in required and len(required) > 1, "missing dev protection")
+    succeeded = set()
+    for check in snapshot["statusCheckRollup"]:
+        name = check.get("context") or check.get("name")
+        result = check.get("conclusion") or check.get("state")
+        if result == "SUCCESS":
+            succeeded.add(name)
+        else:
+            require(result == "SKIPPED" and name not in required, "CI pending or unsuccessful")
+    require(required <= succeeded, "required CI unavailable")
+    return len(succeeded)
+
+
+def verify_change(sha, active):
+    sha = exact(sha)
+    match = re.fullmatch(r"Merge pull request #(\d+) from ajoe734/task/([A-Za-z0-9][A-Za-z0-9_.-]*)",
+                         git("show", "-s", "--format=%s", sha))
+    require(match, "not a canonical task merge")
+    pr, task_id = int(match[1]), match[2]
+    parents = git("show", "-s", "--format=%P", sha).split()
+    require(len(parents) == 2, "not an exact MERGE commit")
+    head = exact(parents[1])
+    task = archived(task_id, sha, pr, head, read(ROOT / "ai-task-archive/tasks" / (task_id + ".json")),
+                    read(BOARD))
+    paths = changed(sha)
+    allowed = {p.removeprefix("pantheon:") for p in task["artifacts"]}
+    require(paths & ENTRYPOINTS and paths <= allowed and
+            set(map(path_type, paths)) <= {"dispatch", "native", "support"}, "scope outside reviewed artifacts")
+    manifest = task["delivery_binding"]["evidence_manifest"]
+    require(manifest["path"] in paths and
+            git("rev-parse", sha + ":" + manifest["path"]) == manifest["blob_sha"], "evidence mismatch")
+    for path in paths:
+        require(git("ls-tree", sha, "--", path) == git("ls-tree", head, "--", path),
+                "merge differs from approved blobs")
+    snapshot = json.loads(invoke("gh", "pr", "view", str(pr), "--repo", REPO, "--json",
+                                 "number,state,mergedAt,baseRefName,headRefName,headRefOid,mergeCommit,labels,statusCheckRollup"))
+    protection = json.loads(invoke("gh", "api", "repos/" + REPO + "/branches/dev/protection/required_status_checks"))
+    count = checks(pr, task_id, sha, head, snapshot, protection)
+    proof = json.loads(invoke("/usr/bin/python3", "-B", str(active / "scripts/git/canonical_review_gate_ci.py"),
+                              "--dry-run", "--repo", REPO, "--head-ref", "task/" + task_id,
+                              "--head-sha", head, "--delivery-class", "product"))
+    require(proof["state"] == "success" and proof["context"] == REVIEW, "review proof revoked")
+    return {"task": task_id, "pr": pr, "head": head, "merge": sha, "ci_success": count,
+            "reviewer": task["reviewer"], "evidence_blob": manifest["blob_sha"]}
+
+
+def age(stamp):
+    return time.time() - datetime.fromisoformat(stamp.replace("Z", "+00:00")).timestamp()
+
+
+def paused():
+    return any(p.exists() or p.is_symlink() for p in PAUSES)
+
+
+def guards(runtime):
+    require(not paused(), "operator pause")
+    require(runtime["promotion"]["phase"] == "ready", "existing promotion")
+    until = runtime["watchdog"].get("safe_mode_until")
+    require(not until or age(until) > 0, "watchdog safe mode")
+    require(runtime["host_storage"]["low"] is False, "storage pressure")
+    require(all(w.get("status") in {"completed", "failed", "superseded"}
+                for w in runtime["workers"].values()), "waiting for native workers to finish")
+
+
+def healthy():
+    cfg, runtime = read(LIVE), read(RUNTIME)
+    sup = runtime["supervisor"]
+    health = sup["command_runtime_health"]
+    version = exact(health["runtime"]["source_sha"])
+    active = DEPLOY / "command-runtimes" / version
+    python = DEPLOY / "runtime/supervisor-python" / version / "bin/python3"
+    command = cfg["watchdog"]["supervisor_command"]
+    script = str(active / ".orchestrator/supervisor.py")
+    require(active.is_dir() and active.resolve() == active and
+            str(active) == health["runtime"]["command_root"] and
+            runtime["promotion"]["candidate"]["source_sha"] == version and
+            cfg["paths"]["state_file"] == str(RUNTIME) and cfg["paths"]["status_file"] == str(BOARD)
+            and cfg["coordination"]["repositories"]["pantheon"]["local_path"] == str(STAGE)
+            and cfg["coordination"]["repositories"]["execute_plans"]["local_path"] == str(HOME / "code/execute-plans"),
+            "wrong dev runtime binding")
+    pid = int((ROOT / ".orchestrator/supervisor.pid").read_text().strip())
+    actual = (Path("/proc") / str(pid) / "cmdline").read_bytes().rstrip(b"\0").decode().split("\0")
+    require(command[0] == str(python) and script in command and str(LIVE) in command
+            and actual == command and sup["pid"] == pid and git("rev-parse", "HEAD", cwd=active) == version,
+            "supervisor process mismatch")
+    projection = sup["task_state_projection"]
+    require(runtime["promotion"]["phase"] == "ready" and sup["lifecycle"] == "running"
+            and not sup.get("last_loop_error") and health["healthy"] is True
+            and projection["mode"] == "authoritative" and projection["ok"] is True
+            and projection["caught_up"] is True and all(
+                -30 <= age(t) <= cfg["supervisor"]["heartbeat_warn_after_seconds"]
+                for t in (sup["last_heartbeat_at"], sup["last_successful_loop_at"],
+                          health["checked_at"], projection["last_success_at"])),
+            "native health or projection not current")
+    require(invoke("systemctl", "--user", "is-active", "pantheon-supervisor-watchdog.timer") == "active"
+            and str(active / "scripts/run-supervisor-watchdog.sh") in
+            invoke("systemctl", "--user", "show", "pantheon-supervisor-watchdog.service", "-p", "ExecStart")
+            and any((str(active / "scripts/run-auto-integrator.sh") in row
+                     or ("cd " + str(active) + " &&" in row and "scripts/run-auto-integrator.sh" in row))
+                    for row in invoke("crontab", "-l").splitlines() if not row.lstrip().startswith("#")),
+            "watchdog or auto-integrator binding")
+    return active, {"active": version, "pid": pid, "healthy": True,
+                    "heartbeat": sup["last_heartbeat_at"], "canonical": projection["last_success_at"]}
+
+
+def staging():
+    require(STAGE.resolve() == STAGE and ROOT.resolve() == ROOT and STAGE != ROOT
+            and (STAGE / ".git").is_dir() and not (STAGE / ".git").is_symlink()
+            and git("rev-parse", "--show-toplevel") == str(STAGE)
+            and git("branch", "--show-current") == "dev"
+            and git("remote", "get-url", "origin").removesuffix(".git") in {
+                "https://github.com/" + REPO, "git@github.com:" + REPO},
+            "not the dedicated Pantheon dev checkout")
+
+
+def tip():
+    # Do not advance local branches or touch coordination and worker checkouts.
+    resolved = git("ls-remote", "--exit-code", "origin", "refs/heads/dev").split()
+    require(len(resolved) == 2 and resolved[1] == "refs/heads/dev", "missing origin/dev")
+    return exact(resolved[0])
+
+
+def plan():
+    staging()
+    active, data = healthy()
+    require(not paused(), "operator pause")
+    require(not (STATE / "hold.json").exists(), "prior attempt requires operator inspection")
+    remote = tip()
+    if subprocess.run(["git", "cat-file", "-e", remote + "^{commit}"], cwd=STAGE,
+                      capture_output=True, timeout=15).returncode:
+        git("fetch", "--quiet", "--no-tags", "--no-write-fetch-head", "--no-auto-maintenance",
+            "--refmap=", "origin", remote)
+    selected = candidate(active.name, remote)
+    return active, dict(data, dev=remote, candidate=selected)
+
+
+def ready(active, sha):
+    current, _ = healthy()
+    require(active == current and invoke("systemctl", "--user", "is-active", TIMER) == "active",
+            "incumbent changed or timer disabled")
+    require(AUTHORITY.is_file() and AUTHORITY.resolve() == AUTHORITY and
+            AUTHORITY.stat().st_mode & 0o777 == 0o600, "native authority file unavailable")
+    require(git("rev-parse", "HEAD") == active.name and not git("status", "--porcelain", "--untracked-files=all")
+            and not any((STAGE / ".git" / p).exists() for p in
+                        ("index.lock", "MERGE_HEAD", "REBASE_HEAD", "rebase-merge", "rebase-apply", "CHERRY_PICK_HEAD")),
+            "staging in use or changed")
+    for path in git("diff", "--name-only", "--no-renames", "--diff-filter=A", "-z",
+                    active.name, sha).strip("\0").split("\0"):
+        if path:
+            dest = STAGE / path
+            require(not dest.exists() and not dest.is_symlink() and dest.resolve() == dest,
+                    "candidate path collision")
+    guards(read(RUNTIME))
+
+
+def integration_clone(sha, parent=None):
+    """Provide the native sync script's standalone checkout for an exact SHA.
+
+    With SYNC_REF set to an object ID the script's create-only path tries
+    refs/heads/<object ID>. Prepare the directory from dev instead. The native
+    script still validates the checkout and all promotion prerequisites.
+    """
+    exact(sha)
+    parent = parent or DEPLOY / "integration-runtimes/pantheon"
+    require(parent.is_dir() and parent.resolve() == parent, "invalid integration parent")
+    dest = parent / sha
+    require(not dest.is_symlink(), "indirect integration destination")
+    origin = git("config", "--get", "remote.origin.url")
+    if not dest.exists():
+        with tempfile.TemporaryDirectory(dir=parent, prefix=".dispatch-stage-") as directory:
+            checkout = Path(directory) / "runtime"
+            invoke("git", "clone", "--quiet", "--no-tags", "--no-local", "--no-checkout",
+                   "--single-branch", "--branch", "dev", str(STAGE), str(checkout), timeout=900)
+            git("remote", "set-url", "origin", origin, cwd=checkout)
+            invoke("git", "fetch", "--quiet", "--no-tags", "origin",
+                   "refs/heads/dev:refs/remotes/origin/dev", cwd=checkout, timeout=300)
+            git("merge-base", "--is-ancestor", sha, "origin/dev", cwd=checkout)
+            git("checkout", "--quiet", "--detach", sha, cwd=checkout)
+            # Same no-replace publication as scripts/sync-dev-root.sh, on one filesystem.
+            publish = ctypes.CDLL(None, use_errno=True).renameat2
+            publish.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint]
+            require(publish(-100, os.fsencode(checkout), -100, os.fsencode(dest), 1) == 0,
+                    "integration destination changed")
+    require(dest.resolve() == dest and
+            git("rev-parse", "--path-format=absolute", "--git-common-dir", cwd=dest) == str(dest / ".git")
+            and git("rev-parse", "HEAD", cwd=dest) == sha and not git("branch", "--show-current", cwd=dest)
+            and git("config", "--get", "remote.origin.url", cwd=dest) == origin
+            and not git("status", "--porcelain", "--untracked-files=all", cwd=dest),
+            "existing integration checkout is not pristine")
+
+
+def native_switch(active, sha, env):
+    # No external termination or retry of a partial promotion. Native admission owns rollback.
+    script = active / "scripts/sync-dev-root.sh"
+    for path in ("scripts/sync-dev-root.sh", "scripts/promote-supervisor-runtime.sh",
+                 "scripts/promote_supervisor_runtime.py"):
+        require(git("rev-parse", active.name + ":" + path) == git("rev-parse", sha + ":" + path)
+                == git("hash-object", str(active / path)), "promotion tooling drift")
+    ready(active, sha)
+    with tempfile.TemporaryFile() as output:
+        # The operator must inspect an interrupted invocation before a retry.
+        save("hold.json", {"from": active.name, "target": sha, "phase": "native promotion requested"})
+        proc = subprocess.run(["/bin/bash", str(script), str(STAGE), str(LIVE), str(ROOT), str(AUTHORITY)],
+                              env=env, cwd=STAGE, stdout=output, stderr=subprocess.STDOUT)
+        if proc.returncode:
+            failure = {"from": active.name, "target": sha, "exit_code": proc.returncode}
+            try:
+                current, health = healthy()
+                failure.update(health, incumbent_healthy=current == active)
+            except Exception:
+                failure["incumbent_healthy"] = False
+            save("hold.json", failure)
+            raise Hold(f"native promotion returned {proc.returncode}")
+
+
+def promote(active, data, expected):
+    sha = exact(expected)
+    require(sha == data["candidate"], "candidate changed")
+    ready(active, sha)
+    proof = verify_change(sha, active)
+    integration_clone(sha)
+    require(verify_change(sha, active) == proof, "approval changed while preparing")
+    require(tip() == data["dev"], "dev advanced during verification")
+    env = {key: os.environ[key] for key in ("HOME", "USER", "LANG", "PATH", "XDG_RUNTIME_DIR",
+                                            "DBUS_SESSION_BUS_ADDRESS", "SSH_AUTH_SOCK") if key in os.environ}
+    env.update(SYNC_REF=sha, PANTHEON_DEPLOY_ROOT=str(DEPLOY), GIT_TERMINAL_PROMPT="0",
+               PYTHONDONTWRITEBYTECODE="1")
+    native_switch(active, sha, env)
+    deadline = time.monotonic() + 600
+    while True:
+        try:
+            after, health = healthy()
+            break
+        except Hold:
+            if time.monotonic() >= deadline:
+                raise
+        except (AttributeError, KeyError, TypeError, ValueError, OSError) as exc:
+            # A new dispatcher leaves these records empty until its first loop. That is not a failed switch.
+            if time.monotonic() >= deadline:
+                raise Hold("replacement never reported its health: " + type(exc).__name__) from exc
+        time.sleep(5)
+    require(after.name == sha and health["pid"] != data["pid"] and git("rev-parse", "HEAD") == sha,
+            "native replacement not confirmed")
+    for name in changed(sha) & ENTRYPOINTS:
+        require(git("hash-object", str(after / name)) == git("rev-parse", sha + ":" + name),
+                "live dispatch source differs")
+    receipt = dict(health, **proof, previous=active.name, outcome="verified")
+    save("last-verified.json", receipt)
+    (STATE / "hold.json").unlink()
+    return receipt
+
+
+def run(args):
+    if args.verify:
+        staging()
+        active, health = healthy()
+        sha = exact(args.verify)
+        git("merge-base", "--is-ancestor", sha, active.name)
+        git("merge-base", "--is-ancestor", active.name, tip())
+        return dict(health, **verify_change(sha, active), outcome="already active")
+    active, data = plan()
+    if args.promote:
+        return promote(active, data, args.promote)
+    if not data["candidate"]:
+        return dict(data, outcome="no eligible dispatcher change")
+    ready(active, data["candidate"])
+    if args.schedule:
+        invoke("systemctl", "--user", "start", "--no-block",
+               "pantheon-native-activate@" + data["candidate"] + ".service")
+        return dict(data, outcome="requested gated validation")
+    return dict(data, **verify_change(data["candidate"], active), outcome="eligible")
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    action = parser.add_mutually_exclusive_group()
+    action.add_argument("--schedule", action="store_true")
+    action.add_argument("--promote")
+    action.add_argument("--verify")
+    args = parser.parse_args()
+    os.umask(0o077)
+    STATE.mkdir(parents=True, exist_ok=True, mode=0o700)
+    require(STATE.resolve() == STATE and STATE.stat().st_uid == os.getuid(), "state binding")
+    with (STATE / "coordinator.lock").open("a") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX if args.promote else fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            print("another dev validation or activation is active")
+            return 0
+        try:
+            result = run(args)
+        except Exception as exc:
+            result = {"outcome": "held", "reason": str(exc) if isinstance(exc, Hold) else type(exc).__name__}
+        if args.schedule or args.promote:
+            save("activation.json" if args.promote else "status.json", result)
+        print(json.dumps(result, sort_keys=True))
+        return int(result["outcome"] == "held" and not args.schedule)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
