@@ -107,6 +107,62 @@ is fixed to the pinned Dev instance, `pantheon-postgres-1`, local Unix socket,
 database `pantheon` and read-only transactions. No DSN, arbitrary host, file
 or source snapshot can be supplied.
 
+The builder creates its temporary VM with `enable-oslogin=TRUE` and
+`block-project-ssh-keys=TRUE`, reads back the VM identity and metadata before
+its first SSH connection (stopping and cleaning up on any missing or mismatched
+value, or unexpected `ssh-keys`/`sshKeys` VM metadata), verifies Dev VM
+identity, `RUNNING` status, and effective Dev OS Login (`enable-oslogin` on
+the VM takes precedence; when unset on the VM, falls back to Dev project
+`commonInstanceMetadata`; stops without issuing SSH if disabled, missing, or
+unverifiable, preventing `gcloud` from calling `EnsureSSHKeyExists` and writing
+Dev metadata) immediately before **each** Dev `gcloud compute ssh` call (both
+schema and sample export), passes `--tunnel-through-iap` and
+`--ssh-key-expire-after=30m` on every Dev and Staging `gcloud compute ssh`
+call, and compares `pantheon-stg-20260902` `commonInstanceMetadata` before and
+after every run (including failure and exception paths) without modifying
+project metadata.
+
+Required operator permissions (no credentials stored in this repository):
+- **Staging (`pantheon-stg-20260902`)**: IAP tunnel access
+  (`roles/iap.tunnelResourceAccessor`), OS Login admin
+  (`roles/compute.osAdminLogin`, required for noninteractive `sudo -n`), scoped
+  GCE create/list/delete/describe for instances, disks, and snapshots plus
+  read-only `compute.projects.get` (`gcloud compute project-info describe`;
+  do not grant `compute.projects.setCommonInstanceMetadata`), and Secret Manager
+  accessor (`roles/secretmanager.secretAccessor`) for
+  `pantheon-stg-postgres-password` or `pantheon-staging-postgres-password`.
+  No `iam.serviceAccounts.actAs` is required because the builder VM uses
+  `--no-service-account`.
+- **Dev (`pantheon-dev-20260902`)**: read-only `compute.instances.get`
+  (`gcloud compute instances describe`), read-only `compute.projects.get`
+  (`gcloud compute project-info describe`, required when `enable-oslogin` is
+  not set on the Dev VM and effective OS Login is inherited from Dev project
+  `commonInstanceMetadata`; do not grant
+  `compute.projects.setCommonInstanceMetadata` or
+  `compute.instances.setMetadata`), IAP tunnel access
+  (`roles/iap.tunnelResourceAccessor`), and OS Login/SSH with
+  `sudo -n docker exec` for read-only `pg_dump`/`psql`. The builder never
+  writes Dev metadata and stops before issuing SSH if effective Dev OS Login
+  cannot be proven enabled.
+
+OS Login stores ephemeral SSH keys on the operator's personal OS Login profile
+(not in staging project metadata) with a 30-minute expiry
+(`--ssh-key-expire-after=30m`) refreshed on each SSH call. Isolate the SSH key
+used for this seed build (use a dedicated isolated key/session rather than
+reusing a shared operator key): if the same public key is already registered
+on the OS Login profile, `gcloud` updates that existing key's expiration
+timestamp, which can shorten a shared key's lifetime. Expired keys are
+rejected automatically; to inspect or remove residual keys early, check
+`gcloud compute os-login ssh-keys list` and match the exact isolated key
+fingerprint before deleting so no shared key is removed, then verify staging
+project metadata remained clean:
+
+```bash
+gcloud compute os-login ssh-keys list
+gcloud compute os-login ssh-keys remove --key=<fingerprint-or-key-file>
+gcloud compute project-info describe --project=pantheon-stg-20260902 --format='yaml(commonInstanceMetadata)'
+```
+
 1. Read the GitHub `staging` Environment image before exporting the schema.
    The builder defaults to
    `postgres:16@sha256:cf78e76683b9ca8c5733cbbdce6c9262b45b6767934dd0a95e671f9a0fc20685`
