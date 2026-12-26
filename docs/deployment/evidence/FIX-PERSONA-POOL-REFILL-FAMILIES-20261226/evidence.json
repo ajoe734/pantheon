@@ -1,39 +1,40 @@
 {
   "task_id": "FIX-PERSONA-POOL-REFILL-FAMILIES-20261226",
   "owner": "Claude2",
-  "reviewer": "Antigravity",
+  "reviewer": "Codex2",
   "recorded_on": "2026-12-26",
   "cause": [
     "Match requests read only declared_strategy_families; seeds and news specs that declare none were sent with families=[] and refused as match_without_family.",
     "That no_eligible_template outcome was terminal, so the same match could not be retried after a family became available."
   ],
   "change": [
-    "A feature_hint that names a time-series catalog family exactly (mean_reversion mapped to reversal) supplies the family when none is declared. Declared families win. Titles, hypotheses and words inside a hint are not read.",
-    "A no_eligible_template outcome is dropped only when the same match arrives with a different non-empty family set. registered and gate_rejected stay final."
+    "A feature_hint supplies a family only when the whole hint is a time-series catalog family name, or mean_reversion / mean reversion / mean-reversion (mapped to reversal). Only letter case and outer whitespace are normalized; hints are not split, stripped or matched in part. Declared families win. Titles and hypotheses are not read.",
+    "A no_eligible_template outcome is dropped when the same match arrives with a different non-empty family set, also when a search that loaded older requests saves afterwards. registered and gate_rejected stay final."
   ],
   "reproduction": {
-    "method": "new tests run with the three product files taken from origin/dev 4161bedcdf",
-    "result": "11 failed, 7 passed in the selected set",
+    "method": "tests of this delivery run with persona_strategy_discovery.py, pool_autonomy_cycle.py and research_demand.py replaced by the versions at the named commit",
+    "command": "pytest services/persona/test_pool_autonomy_cycle.py services/persona/test_persona_demand_discovery.py services/research/tests/test_template_demand_search.py -k 'hint or famil or in_flight or scored_seed or refusal or refused'",
+    "base_fc76379cd4": "14 failed, 46 passed. For each of the three persona IDs, a scored seed hinting momentum ended no_eligible_template/match_without_family instead of registered (test_scored_seed_match_keeps_its_family_through_search_and_registrar).",
+    "reviewed_head_a408a694bc": "6 failed, 54 passed: hints that only contain a family name supplied it, and an in-flight search restored a reopened refusal.",
     "hosted_data_inspected": false
   },
   "limits": [
     "The persona-pool-refill probe leaves search_only only on a registration receipt. This change does not make any template pass the gate.",
     "A template already evaluated unbound for a demand is not evaluated again for it; such a match ends with the typed reason no_unbound_evaluation_for_families.",
     "A match with no exact catalog hint is still refused as match_without_family. Whether the three hosted personas' current matches carry one was not checked.",
-    "Hints are as good as their producer: strategy_seed_builder._infer_feature_hints matches keywords as substrings of source text, and build_exploratory_research_seed defaults to momentum, ohlcv when the caller gives no hint. Both are unchanged and outside this task's artifacts."
+    "Hints are as good as their producer: strategy_seed_builder._infer_feature_hints matches keywords as substrings of source text, and build_exploratory_research_seed defaults to momentum, ohlcv when the caller gives no hint. Both are unchanged and outside this task's artifacts.",
+    "A search already running when the families arrive evaluates with the requests it loaded; an attempt it makes then is not bound to the new request and does not count for it."
   ],
   "tests": {
-    "merged_head_1068be552d_focused": "323 passed: demand discovery, pool autonomy, strategy discovery, template demand search, match receipts, research demand, cycle demand integration, two auto_deploy reader guards",
-    "before_final_dev_merge": {
-      "services/persona + services/control-plane/persona": "1481 passed, 2 skipped, 1 error (test_cron_dispatched_cycle_turn_through_gateway_plugin_and_broker: npm ci failed twice during setup)",
-      "research test files that mention the changed modules": "passed, run in several bounded batches",
-      "non-research files that import the changed modules (11)": "329 passed",
-      "scripts/test_auto_deploy_dev_pair.py": "260 passed, 2 failed on the older dev merge; both pass on merged head 1068be552d"
+    "head": "236d8678e4 (includes origin/dev 025c7f0f7f)",
+    "passed": {
+      "test_template_demand_search.py (4 batches of node ids)": "126 passed",
+      "test_pool_autonomy_cycle.py, test_persona_demand_discovery.py, test_persona_strategy_discovery.py": "175 passed",
+      "test_template_match_receipts.py, test_research_demand.py, test_research_demand_case_citations.py": "44 passed",
+      "test_persona_cycle_demand_integration.py, test_persona_demand_routes_auth.py": "53 passed"
     },
-    "not_completed": [
-      "full services/research suite (exceeds the 10 minute command limit on this host)",
-      "acceptance/test_discovery_paper_lineage.py and scripts/test_dev_acceptance_stage.py (120 s per-file timeout)"
-    ]
+    "timed_out_not_counted": "one batch of eight files and the whole test_template_demand_search.py each hit the command time limit; all of their files are covered by the smaller batches above",
+    "not_run_this_round": "full services/research and services/persona suites and other importers of the changed modules; left to CI"
   },
   "runtime_budget": {
     "new_jobs": 0,
