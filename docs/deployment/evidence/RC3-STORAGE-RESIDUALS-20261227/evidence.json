@@ -86,22 +86,22 @@
           "elapsed_s": 3.9575,
           "peak_bytes": 207712
         },
-        "note": "Well under the 256 MiB reconciliation-drift-svc container memory limit. Runs at most once per startup/leadership epoch only when a >24h orphan temp exists."
+        "note": "Well under the 256 MiB reconciliation-drift-svc container memory limit. reconciliation-drift runs once at startup (PostgresReconciliationDriftStore.__init__ via overridden sweep_stale_temps()). paper-fleet-reconciler runs _sweep_inactive_binding_stale_temps() once per leadership epoch and _cleanup_retired_state_files() on each reconcile_once() cycle (default 15s) for retired bindings; _kept_retired_temp_cache (max 1024 entries, keyed by path -> (fence_key, temp_stat_sig, target_stat_sig)) avoids re-parsing unchanged kept >24h retired temps, yielding O(1) lstat per cycle and at most one full-file streaming parse per leadership epoch or file/target stat change."
       }
     },
     "reconciliation_drift": {
       "file": "services/reconciliation-drift/store.py",
       "root_cause": "reconciliation-drift-svc runs on PostgreSQL (mem_limit: 256m). A crashed/OOM'd legacy JSON dump of drift_evaluations.json left a temp file newer than (or without) the real JSON file; because writes moved to Postgres, drift_evaluations.json is never rewritten, so #7807/#9163 keep_newer=True retains it forever.",
       "fix": [
-        "ReconciliationDriftStore.sweep_stale_temps() opts into reclaim_corrupt_older_than_seconds=86400.0 while leaving _write_map_locked() unchanged.",
-        "PostgresReconciliationDriftStore.__init__ calls _sweep_legacy_temps_verified_in_postgres() after initializing all six PostgresJsonOwnerStore backends. Under a nonblocking exclusive flock (fast-path scandir avoids creating lock files or querying Postgres when clean), >24h legacy temps are removed only if streaming validation proves corrupt/truncated JSON OR verify_json_object_entries() proves every record is strictly content-equal (via json_values_equal()) to the corresponding Postgres row fetched with SELECT record_id, payload (fails closed on missing keys, same-ID value mismatch, bool/int mismatch, duplicate keys, oversized records, changed stat, or DB error)."
+        "ReconciliationDriftStore.__init__ accepts keyword-only _sweep_on_init (default True, preserving JSON-mode startup behavior). ReconciliationDriftStore.sweep_stale_temps() opts into reclaim_corrupt_older_than_seconds=86400.0 while leaving _write_map_locked() unchanged.",
+        "PostgresReconciliationDriftStore.__init__ passes _sweep_on_init=False so the parent JSON-mode keep_newer mtime-bypass sweep never runs before Postgres verification. PostgresReconciliationDriftStore overrides sweep_stale_temps() to delegate exclusively to _sweep_legacy_temps_verified_in_postgres() after all six PostgresJsonOwnerStore backends exist. Under a nonblocking exclusive flock (fast-path scandir avoids creating lock files or querying Postgres when clean), >24h legacy temps are removed only if streaming validation proves corrupt/truncated JSON OR verify_json_object_entries() proves every record is strictly content-equal (via json_values_equal()) to the corresponding Postgres row fetched with SELECT record_id, payload, regardless of whether the real JSON file is absent, older, same-mtime, or newer (fails closed on missing keys, same-ID value mismatch, bool/int mismatch, duplicate keys, oversized records, changed stat, held lock, or DB error)."
       ]
     },
     "paper_performance": {
       "file": "services/paper_fleet_reconciler/paper_fleet_reconciler.py",
       "root_cause": "_sweep_inactive_binding_stale_temps() only iterated over existing real store files matching _RETIRED_BINDING_STORE_RE, so orphan .tmp files whose real retired .lifecycle-outbox.json was already removed (or never committed) were completely invisible. When the real file existed, a final-write crash left temp.mtime > real.mtime so keep_newer=True retained it forever. Non-retired excluded bindings (e.g. paused) were also not explicitly passed into active_targets.",
       "fix": [
-        "Added unified _sweep_safe_retired_temp_siblings() enforcing an unconditional >24h age gate regardless of whether the real target file exists or is newer (eliminating the keep_newer=True mtime bypass in reliable_delivery.py). Takes nonblocking exclusive flock on .member-books.json. Outbox temps are removed only when corrupt/truncated or valid paper_lifecycle_telemetry_outbox.v1 with pending==[] and no duplicate top-level keys; non-outbox temps are removed only when corrupt/truncated or byte-identical to target. Recent, pending, unknown-schema, unreadable, and symlink entries are preserved, with pre-unlink lstat identity re-check and WARNING log.",
+        "Added unified _sweep_safe_retired_temp_siblings() enforcing an unconditional >24h age gate regardless of whether the real target file exists or is newer (eliminating the keep_newer=True mtime bypass in reliable_delivery.py). Takes nonblocking exclusive flock on .member-books.json. Outbox temps are removed only when corrupt/truncated or valid paper_lifecycle_telemetry_outbox.v1 with pending==[] and no duplicate top-level keys; non-outbox temps are removed only when corrupt/truncated or byte-identical to target. Recent, pending, unknown-schema, unreadable, and symlink entries are preserved, with pre-unlink lstat identity re-check and WARNING log. Added bounded in-memory _kept_retired_temp_cache (max 1024 entries, keyed by path -> (fence_key, temp_stat_sig, target_stat_sig)) and bounded _kept_temp_reported set (max 1024 entries) so unchanged kept >24h retired temps require only O(1) lstat per reconcile_once() cycle (default 15s) and at most one full-file streaming parse per leadership epoch or file/target stat change; recent (<=24h) files are never cached so they are inspected once they age past 24h.",
         "Updated _cleanup_retired_state_files() to remove the unconditional sweep_stale_temp_siblings(target) call and run _sweep_safe_retired_temp_siblings() across all target files first; if any temp sibling is kept, all target files and locks for that binding are preserved.",
         "Expanded candidate target discovery in _sweep_inactive_binding_stale_temps() using extract_stale_temp_target(tmp_name, _RETIRED_BINDING_STORE_RE) so orphan retired .tmp files are swept even when the real file is absent, protected non-retired excluded bindings (e.g. paused) via protected_ids, and delegated every target exclusively to _sweep_safe_retired_temp_siblings()."
       ]
@@ -135,7 +135,7 @@
     "new_persistent_writers": 0,
     "new_emitters": 0,
     "cap_changes": 0,
-    "note": "Only modifies existing startup/leadership-epoch stale-temp sweeps (O(1) RAM, nonblocking flock, no new lock files when clean) and one existing _maintain_queue checkpoint condition."
+    "note": "No new recurring jobs, persistent writers, emitters, or cap changes. reconciliation-drift runs once at startup (PostgresReconciliationDriftStore.__init__ via overridden sweep_stale_temps(), nonblocking flock, no new lock files when clean). paper-fleet-reconciler runs _sweep_inactive_binding_stale_temps() once per leadership epoch and _cleanup_retired_state_files() on each reconcile_once() cycle (default 15s) for retired bindings; _kept_retired_temp_cache (in-memory, max 1024 entries) bounds repeated parsing of unchanged kept >24h retired temps to O(1) lstat per cycle and at most one full-file streaming parse per leadership epoch or file/target stat change. Also includes one existing _maintain_queue WAL sidecar checkpoint condition."
   },
   "residual_findings": [
     {
@@ -147,11 +147,14 @@
   ],
   "review_remediation": {
     "reopened_pr": 9390,
-    "reopened_head_sha": "f9fae914b38995bc3cc2a895da88a41ac29a77d7",
+    "reopened_head_sha": "a7e15e7a7fe20dfbc0a832d4646f813f5f951ae6",
+    "prior_reopened_head_sha": "f9fae914b38995bc3cc2a895da88a41ac29a77d7",
     "reviewer": "Codex",
     "addressed": [
-      "Finding 1 (reconciliation-drift Postgres same-ID value mismatch): replaced key-only verification with bounded streaming per-record content equivalence verification via verify_json_object_entries() and json_values_equal() querying SELECT record_id, payload. Added regression tests for Codex's cursor 11 vs 10 repro, bool-vs-int mismatch, 150-record multi-batch mismatch, JSON-string exact-match removal, and oversized record fail-closed.",
-      "Finding 2 (paper-fleet-reconciler unconditional sweep and keep_newer mtime bypass): introduced unified _sweep_safe_retired_temp_siblings() enforcing an unconditional >24h age gate regardless of real-file mtime or absence, removed unconditional sweep_stale_temp_siblings(target) from _cleanup_retired_state_files(), and delegated _sweep_inactive_binding_stale_temps() exclusively to _sweep_safe_retired_temp_siblings(). Added full reconcile_once() regression using LifecycleTelemetryOutbox.admit covering both retired/absent-real and inactive/newer-empty-real scenarios with 1h and 48h pending=1 temps.",
+      "Round 2 P1 (PostgresReconciliationDriftStore parent init sweep bypassing age/content check when real file is newer or same-mtime): added keyword-only _sweep_on_init=True to ReconciliationDriftStore.__init__, passed _sweep_on_init=False from PostgresReconciliationDriftStore.__init__, and overrode PostgresReconciliationDriftStore.sweep_stale_temps() to delegate exclusively to _sweep_legacy_temps_verified_in_postgres(). Aged pg_old_eval fixture to 48h in services/incidents/test_stale_temp_sweep.py::test_reconciliation_drift_store_and_consumer_sweep_on_init. Added test_postgres_store_never_bypasses_age_or_content_check_when_real_file_is_newer_or_same_mtime covering 1h/0h, 48h/2h mismatch, direct sweep_stale_temps(), 48h/48h mismatch, DB failure on newer/same-mtime, exact PG match removal, corrupt removal, and held flock preservation.",
+      "Round 2 P2 (paper-fleet-reconciler retired cleanup re-parsing unchanged kept >24h temps every 15s cycle and inaccurate cadence claims in evidence.json): added bounded in-memory _kept_retired_temp_cache (max 1024 entries, keyed by path -> (fence_key, temp_stat_sig, target_stat_sig)) and bounded _kept_temp_reported (max 1024 entries) in _sweep_safe_retired_temp_siblings() without caching recent (<=24h) files. Added test_reconcile_once_caches_unchanged_kept_retired_outbox_temp_and_detects_mutations covering 3-round fixed-fence [1,1,1] inspect/classify counts, payload mutation detection, fence 1->2 re-inspection, non-outbox target match removal, and empty-pending removal/cache eviction. Updated runtime_budget.note and memory_and_latency_measurements.note to reflect exact startup/epoch/15s-lstat cadence.",
+      "Round 1 Finding 1 (reconciliation-drift Postgres same-ID value mismatch): replaced key-only verification with bounded streaming per-record content equivalence verification via verify_json_object_entries() and json_values_equal() querying SELECT record_id, payload. Added regression tests for Codex's cursor 11 vs 10 repro, bool-vs-int mismatch, 150-record multi-batch mismatch, JSON-string exact-match removal, and oversized record fail-closed.",
+      "Round 1 Finding 2 (paper-fleet-reconciler unconditional sweep and keep_newer mtime bypass): introduced unified _sweep_safe_retired_temp_siblings() enforcing an unconditional >24h age gate regardless of real-file mtime or absence, removed unconditional sweep_stale_temp_siblings(target) from _cleanup_retired_state_files(), and delegated _sweep_inactive_binding_stale_temps() exclusively to _sweep_safe_retired_temp_siblings(). Added full reconcile_once() regression using LifecycleTelemetryOutbox.admit covering both retired/absent-real and inactive/newer-empty-real scenarios with 1h and 48h pending=1 temps.",
       "CI Test inventory guard / wall-clock rule: removed real elapsed-time assertions from test_streaming_json_validation_constant_memory_on_large_temp while keeping tracemalloc < 5 MiB assertions and adding bounded batch streaming verification; verified scripts/check_test_wall_clock.py check and scripts/ci_test_inventory.py check both pass.",
       "Approved test fixtures: aged relevant temp fixtures to 48h in services/paper_fleet_reconciler/test_paper_fleet_reconciler.py and services/incidents/test_stale_temp_sweep.py without relaxing existing assertions, and added preservation cases for recent (<=24h), pending/unsent, and unverifiable-safety temp files."
     ]
@@ -159,29 +162,34 @@
   "validation": {
     "commands": [
       {
-        "command": ".venv-pantheon/bin/python3 scripts/check_test_wall_clock.py check && .venv-pantheon/bin/python3 scripts/ci_test_inventory.py check",
+        "command": "(python3 scripts/dev/provision_python_distribution.py --check-only || python3 scripts/dev/provision_python_distribution.py) && .venv-pantheon/bin/python3 scripts/check_test_wall_clock.py check && .venv-pantheon/bin/python3 scripts/ci_test_inventory.py check && python3 scripts/check_storage_manifest.py && git diff --check",
         "exit_code": 0,
-        "result": "test wall-clock check: ok; test inventory ok"
+        "result": "venv verified; test wall-clock check: ok; test inventory ok; check_storage_manifest.py passed (406 entries, 4 waivers, 0 failures); clean whitespace"
       },
       {
         "command": ".venv-pantheon/bin/python3 -m pytest -q services/foundation/tests/test_reliable_delivery.py services/reconciliation-drift/test_stale_temp_sweep.py services/incidents/test_stale_temp_sweep.py",
-        "exit_code": 0,
-        "result": "36 passed, 8 warnings in 36.75s"
+        "exit_code": 1,
+        "result": "initial run: 36 passed, 1 failed (services/incidents/test_stale_temp_sweep.py::test_reconciliation_drift_store_and_consumer_sweep_on_init failed because pg_old_eval fixture was 1s old instead of >24h), 8 warnings in 40.22s; fixture aged to 48h and re-run below passed"
       },
       {
-        "command": ".venv-pantheon/bin/python3 -m pytest -q services/paper_fleet_reconciler/test_paper_fleet_reconciler.py services/reconciliation-drift/tests/test_reconciliation_drift_store.py",
+        "command": ".venv-pantheon/bin/python3 -m pytest -q services/incidents/test_stale_temp_sweep.py",
         "exit_code": 0,
-        "result": "154 passed, 4 skipped, 1 warning, 13 subtests passed in 134.19s"
+        "result": "14 passed, 8 warnings in 11.46s"
       },
       {
-        "command": ".venv-pantheon/bin/python3 -m pytest -q services/paper_fleet_reconciler/test_paper_fleet_reconciler.py -k 'retired or reconcile_once_preserves'",
+        "command": ".venv-pantheon/bin/python3 -m pytest -q services/paper_fleet_reconciler/test_paper_fleet_reconciler.py",
         "exit_code": 0,
-        "result": "6 passed, 112 deselected in 8.93s (post-fixture-text restore)"
+        "result": "117 passed, 2 skipped, 13 subtests passed in 32.64s"
       },
       {
-        "command": ".venv-pantheon/bin/python3 -m pytest -q services/source_ingestion/tests/test_distillation_queue_lifetime.py -k '460mb or wal_sidecar' && .venv-pantheon/bin/python3 -m pytest -q scripts/test_measure_hosted_storage.py && python3 scripts/check_storage_manifest.py && git diff --check",
+        "command": ".venv-pantheon/bin/python3 -m pytest -q services/reconciliation-drift/tests/test_reconciliation_drift_store.py",
         "exit_code": 0,
-        "result": "distill: 2 passed, 30 deselected in 51.56s; storage: 65 passed, 15 subtests passed in 163.82s; check_storage_manifest.py passed (406 entries, 4 waivers, 0 failures); clean whitespace"
+        "result": "38 passed, 2 skipped, 1 warning in 26.90s"
+      },
+      {
+        "command": ".venv-pantheon/bin/python3 -m pytest -q services/source_ingestion/tests/test_distillation_queue_lifetime.py -k '460mb or wal_sidecar'",
+        "exit_code": 0,
+        "result": "2 passed, 30 deselected in 14.50s"
       },
       {
         "command": "prior-head unchanged distillation baseline (f9fae914b3): PANTHEON_RUN_COMPACTION_BENCHMARK=1 ... -k queue_cap / -k 'not queue_cap' / test_distillation_controller.py",

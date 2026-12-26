@@ -253,12 +253,15 @@ def test_reconciliation_drift_store_and_consumer_sweep_on_init(tmp_path):
     store_mod.ReconciliationDriftStore(tmp_path)
     assert not old_eval.exists() and newer_eval.exists() and evals.exists()
 
-    # 2. PostgresReconciliationDriftStore init also sweeps legacy JSON leftovers
+    # 2. PostgresReconciliationDriftStore init also sweeps >24h legacy JSON leftovers
+    import time
+
     pg_dir = tmp_path / "pg_rd"
     pg_dir.mkdir()
     pg_evals = pg_dir / "drift_evaluations.json"
     pg_evals.write_text("{}")
     pg_old_eval = _leftover(pg_evals, ".drift_evaluations.json.g_lev0lp.tmp", older=True)
+    _age(pg_old_eval, time.time_ns() - 48 * 3600 * 10**9)
     with mock.patch.object(store_mod, "PostgresJsonOwnerStore", return_value=mock.MagicMock()):
         store_mod.PostgresReconciliationDriftStore(pg_dir, dsn="postgresql://unused")
     assert not pg_old_eval.exists() and pg_evals.exists()

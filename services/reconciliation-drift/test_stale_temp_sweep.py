@@ -416,6 +416,146 @@ def test_postgres_store_keeps_legacy_temp_when_same_id_has_different_value(tmp_p
     assert big_tmp.exists()
 
 
+def test_postgres_store_never_bypasses_age_or_content_check_when_real_file_is_newer_or_same_mtime(tmp_path):
+    import contextlib
+    import fcntl
+    import time
+    from unittest import mock
+
+    class _FakeCursor:
+        def __init__(self, rows):
+            self._rows = rows
+
+        def fetchall(self):
+            return self._rows
+
+    class _FakeConn:
+        def __init__(self, records: dict[str, object], *, fail: bool = False):
+            self._records = records
+            self._fail = fail
+            self.query_count = 0
+
+        def execute(self, sql, params):
+            self.query_count += 1
+            if self._fail:
+                raise RuntimeError("db unavailable")
+            batch = params[0]
+            return _FakeCursor(
+                [(rid, self._records[rid]) for rid in batch if rid in self._records]
+            )
+
+    class _FakeOwnerStore:
+        table = "reconciliation_drift.worker_states"
+
+        def __init__(self, records: dict[str, object], *, fail: bool = False):
+            self._conn = _FakeConn(records, fail=fail)
+
+        def _use_conn(self, _conn):
+            return contextlib.nullcontext(self._conn)
+
+    now_ns = time.time_ns()
+    hour_ns = 3600 * 10**9
+    day_ns = 86400 * 10**9
+    pg_stale = {"w": {"state_id": "w", "id": "w", "cursor": 10}}
+    pg_match = {"w": {"state_id": "w", "id": "w", "cursor": 11}}
+
+    def _seed_case(name: str, *, temp_age_ns: int, real_age_ns: int):
+        case_dir = tmp_path / name
+        case_dir.mkdir()
+        seed_store = store_mod.ReconciliationDriftStore(case_dir)
+        seed_store.put_worker_state({"state_id": "w", "cursor": 11})
+        real_ws = case_dir / "worker_states.json"
+        temp_ws = case_dir / ".worker_states.json.12345678.tmp"
+        real_ws.rename(temp_ws)
+        seed_store.put_worker_state({"state_id": "w", "cursor": 10})
+        os.utime(temp_ws, ns=(now_ns - temp_age_ns, now_ns - temp_age_ns))
+        os.utime(real_ws, ns=(now_ns - real_age_ns, now_ns - real_age_ns))
+        return case_dir, temp_ws, real_ws
+
+    # 1. temp 1h / real 0h (newer real, recent temp): both valid cursor=11 and corrupt kept, 0 PG queries
+    c1, t1, r1 = _seed_case("recent_newer_real", temp_age_ns=hour_ns, real_age_ns=0)
+    t1_corrupt = c1 / ".worker_states.json.corrupt1.tmp"
+    t1_corrupt.write_text('{"w": {"cursor": ', encoding="utf-8")
+    os.utime(t1_corrupt, ns=(now_ns - hour_ns, now_ns - hour_ns))
+    owner1 = _FakeOwnerStore(pg_stale)
+    with mock.patch.object(store_mod, "PostgresJsonOwnerStore", return_value=owner1):
+        store_mod.PostgresReconciliationDriftStore(c1, dsn="postgresql://unused")
+    assert t1.exists() and t1_corrupt.exists() and r1.exists()
+    assert owner1._conn.query_count == 0
+
+    # 2. temp 48h / real 2h (newer real, >24h temp, PG cursor=10 != 11): kept, PG queried
+    c2, t2, r2 = _seed_case("old_newer_real_mismatch", temp_age_ns=48 * hour_ns, real_age_ns=2 * hour_ns)
+    owner2 = _FakeOwnerStore(pg_stale)
+    with mock.patch.object(store_mod, "PostgresJsonOwnerStore", return_value=owner2):
+        pg_store2 = store_mod.PostgresReconciliationDriftStore(c2, dsn="postgresql://unused")
+    assert t2.exists() and r2.exists()
+    assert owner2._conn.query_count >= 1
+
+    # 3. Direct sweep_stale_temps() on temp 48h / real 2h mismatch: still kept, PG queried
+    before_queries = owner2._conn.query_count
+    assert pg_store2.sweep_stale_temps() == []
+    assert t2.exists() and r2.exists()
+    assert owner2._conn.query_count > before_queries
+
+    # 4. temp 48h / real 48h (same mtime, >24h temp, PG cursor=10 != 11): kept, PG queried
+    c3, t3, r3 = _seed_case("old_same_mtime_mismatch", temp_age_ns=48 * hour_ns, real_age_ns=48 * hour_ns)
+    owner3 = _FakeOwnerStore(pg_stale)
+    with mock.patch.object(store_mod, "PostgresJsonOwnerStore", return_value=owner3):
+        store_mod.PostgresReconciliationDriftStore(c3, dsn="postgresql://unused")
+    assert t3.exists() and r3.exists()
+    assert owner3._conn.query_count >= 1
+
+    # 5. DB failure on temp 48h / real 2h and temp 48h / real 48h: kept (fail closed)
+    for label, real_age in (("db_fail_newer_real", 2 * hour_ns), ("db_fail_same_mtime", 48 * hour_ns)):
+        cf, tf, rf = _seed_case(label, temp_age_ns=48 * hour_ns, real_age_ns=real_age)
+        owner_f = _FakeOwnerStore(pg_match, fail=True)
+        with mock.patch.object(store_mod, "PostgresJsonOwnerStore", return_value=owner_f):
+            store_mod.PostgresReconciliationDriftStore(cf, dsn="postgresql://unused")
+        assert tf.exists() and rf.exists()
+        assert owner_f._conn.query_count >= 1
+
+    # 6. temp 48h / real 2h with exact PG content match (cursor=11): removed, real untouched
+    c4, t4, r4 = _seed_case("old_newer_real_match", temp_age_ns=48 * hour_ns, real_age_ns=2 * hour_ns)
+    owner4 = _FakeOwnerStore(pg_match)
+    with mock.patch.object(store_mod, "PostgresJsonOwnerStore", return_value=owner4):
+        store_mod.PostgresReconciliationDriftStore(c4, dsn="postgresql://unused")
+    assert not t4.exists() and r4.exists()
+    assert json.loads(r4.read_text(encoding="utf-8"))["w"]["cursor"] == 10
+    assert owner4._conn.query_count >= 1
+
+    # 7. temp 48h corrupt / real 2h: removed, real untouched
+    c5 = tmp_path / "old_newer_real_corrupt"
+    c5.mkdir()
+    r5 = c5 / "worker_states.json"
+    r5.write_text('{"w": {"state_id": "w", "cursor": 10}}', encoding="utf-8")
+    os.utime(r5, ns=(now_ns - 2 * hour_ns, now_ns - 2 * hour_ns))
+    t5 = c5 / ".worker_states.json.corrupt2.tmp"
+    t5.write_text('{"w": {"cursor": ', encoding="utf-8")
+    os.utime(t5, ns=(now_ns - 2 * day_ns, now_ns - 2 * day_ns))
+    owner5 = _FakeOwnerStore(pg_stale)
+    with mock.patch.object(store_mod, "PostgresJsonOwnerStore", return_value=owner5):
+        store_mod.PostgresReconciliationDriftStore(c5, dsn="postgresql://unused")
+    assert not t5.exists() and r5.exists()
+
+    # 8. Held exclusive lock on .worker_states.json.lock with temp 48h corrupt / real 2h: kept
+    c6 = tmp_path / "locked_corrupt"
+    c6.mkdir()
+    r6 = c6 / "worker_states.json"
+    r6.write_text('{"w": {"state_id": "w", "cursor": 10}}', encoding="utf-8")
+    os.utime(r6, ns=(now_ns - 2 * hour_ns, now_ns - 2 * hour_ns))
+    t6 = c6 / ".worker_states.json.locked12.tmp"
+    t6.write_text('{"w": {"cursor": ', encoding="utf-8")
+    os.utime(t6, ns=(now_ns - 2 * day_ns, now_ns - 2 * day_ns))
+    lock6 = c6 / ".worker_states.json.lock"
+    with lock6.open("w") as lock_fh:
+        fcntl.flock(lock_fh, fcntl.LOCK_EX)
+        owner6 = _FakeOwnerStore(pg_stale)
+        with mock.patch.object(store_mod, "PostgresJsonOwnerStore", return_value=owner6):
+            store_mod.PostgresReconciliationDriftStore(c6, dsn="postgresql://unused")
+    assert t6.exists() and r6.exists()
+    assert owner6._conn.query_count == 0
+
+
 def test_streaming_json_validation_constant_memory_on_large_temp(tmp_path):
     import tracemalloc
     from services.foundation.reliable_delivery import (

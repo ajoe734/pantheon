@@ -103,7 +103,7 @@ def evaluation_in_window(
 class ReconciliationDriftStore:
     backend: str = "json"
 
-    def __init__(self, data_dir: str | Path) -> None:
+    def __init__(self, data_dir: str | Path, *, _sweep_on_init: bool = True) -> None:
         self.data_dir = Path(data_dir)
         self.data_dir.mkdir(parents=True, exist_ok=True)
         self.evaluations_path = self.data_dir / "drift_evaluations.json"
@@ -112,10 +112,11 @@ class ReconciliationDriftStore:
         self.drift_reports_path = self.data_dir / "drift_reports.json"
         self.work_claims_path = self.data_dir / "work_claims.json"
         self.worker_states_path = self.data_dir / "worker_states.json"
-        try:
-            self.sweep_stale_temps()
-        except OSError:
-            pass
+        if _sweep_on_init:
+            try:
+                self.sweep_stale_temps()
+            except OSError:
+                pass
 
     def sweep_stale_temps(self) -> List[Path]:
         """Remove stale temp siblings for all reconciliation JSON stores under lock."""
@@ -1422,7 +1423,7 @@ class PostgresReconciliationDriftStore(ReconciliationDriftStore):
         worker_states_table: str = "reconciliation_drift.worker_states",
         bootstrap: bool = True,
     ) -> None:
-        super().__init__(data_dir)
+        super().__init__(data_dir, _sweep_on_init=False)
         self._evaluation_records = PostgresJsonOwnerStore(
             dsn=dsn,
             table=evaluations_table,
@@ -1461,9 +1462,23 @@ class PostgresReconciliationDriftStore(ReconciliationDriftStore):
             bootstrap=bootstrap,
         )
         try:
-            self._sweep_legacy_temps_verified_in_postgres()
+            self.sweep_stale_temps()
         except OSError:
             pass
+
+    def sweep_stale_temps(
+        self,
+        *,
+        min_age_seconds: float = ORPHAN_STALE_TEMP_MIN_AGE_SECONDS,
+        now_ns: Optional[int] = None,
+    ) -> List[Path]:
+        """Reclaim >min_age legacy JSON temp files only when corrupt or content-verified in Postgres."""
+        if not hasattr(self, "_worker_state_records"):
+            return []
+        return self._sweep_legacy_temps_verified_in_postgres(
+            min_age_seconds=min_age_seconds,
+            now_ns=now_ns,
+        )
 
     def _sweep_legacy_temps_verified_in_postgres(
         self,

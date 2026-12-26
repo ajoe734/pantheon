@@ -699,6 +699,156 @@ class TestPaperFleetReconcilerEnvBuilder(unittest.TestCase):
             self.assertFalse(ina_old_corrupt.exists())
             self.assertFalse(ina_old_empty.exists())
 
+    def test_reconcile_once_caches_unchanged_kept_retired_outbox_temp_and_detects_mutations(self) -> None:
+        import paper_fleet_reconciler as pfr_mod
+        from paper_fleet_reconciler import (
+            PaperFleetReconciler,
+            _binding_state_filename,
+            paper_account_identity,
+            paper_account_state_filename,
+        )
+        from services.execution.lean_runtime.paper_runtime import LifecycleTelemetryOutbox
+        from services.trade_journey.correlation_envelope import mint_trade_envelope
+
+        now_ns = time.time_ns()
+        old_ns = now_ns - 48 * 3600 * 10**9
+
+        def _make_pending_bytes(note: str) -> bytes:
+            with tempfile.TemporaryDirectory() as sd:
+                seed_path = Path(sd) / "seed-lifecycle-outbox.json"
+                outbox = LifecycleTelemetryOutbox(seed_path)
+                env = mint_trade_envelope(
+                    {"tenant_id": "default", "environment": "paper"},
+                    producer="paper_runtime",
+                    now="2026-12-25T00:00:00Z",
+                )
+                payload = {
+                    "event_id": env["event_id"],
+                    "aggregate_type": "trade_journey",
+                    "aggregate_id": env["journey_id"],
+                    "sequence_no": 1,
+                    "causal_parent_id": env["causation_event_id"],
+                    "correlation_envelope": env,
+                    "note": note,
+                }
+                checkpoint = {
+                    "sequence_no": 1,
+                    "event_id": env["event_id"],
+                    "correlation_envelope": env,
+                }
+                outbox.admit(payload=payload, journey_id=env["journey_id"], checkpoint=checkpoint)
+                return seed_path.read_bytes()
+
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            retired_id = "retired-cache-check"
+            retired_base = _binding_state_filename(retired_id)
+            real_state = root / retired_base
+            real_state.write_text(json.dumps({"pending_fill_publications": []}))
+            real_outbox = root / f"{retired_base}.lifecycle-outbox.json"
+            real_outbox.write_text(
+                json.dumps({"schema_version": "paper_lifecycle_telemetry_outbox.v1", "pending": []})
+            )
+            ret_tmp = root / f"{real_outbox.name}.{uuid.uuid4().hex}.tmp"
+            ret_tmp.write_bytes(_make_pending_bytes("v1"))
+            os.utime(ret_tmp, ns=(old_ns, old_ns))
+
+            # Non-outbox retired state temp differing from adopted real state
+            state_tmp = root / f"{real_state.name}.{uuid.uuid4().hex}.tmp"
+            state_tmp.write_text(json.dumps({"pending_fill_publications": [], "rev": 2}))
+            os.utime(state_tmp, ns=(old_ns, old_ns))
+
+            retired_binding = _make_binding(retired_id, status="retired")
+            account_path = root / paper_account_state_filename(retired_binding)
+            account_path.write_text(json.dumps({
+                "schema_version": "paper_performance_ledger.v1",
+                "paper_account": paper_account_identity(retired_binding),
+                "binding_lineage": [retired_id],
+            }))
+            leader_store = _unit_leader_store()
+
+            class _FullFleetReconciler(PaperFleetReconciler):
+                def _fetch_fleet_state(inner_self):
+                    return ([], {retired_id}, [retired_binding])
+
+                def _fetch_runtime_summaries(inner_self):
+                    return []
+
+            recon = _FullFleetReconciler(
+                performance_state_root=str(root),
+                poll_interval_seconds=999,
+                leader_store=leader_store,
+            )
+
+            real_inspect = pfr_mod.inspect_json_object_file
+            real_classify = pfr_mod.classify_json_object_file
+            inspect_calls: List[str] = []
+            classify_calls: List[str] = []
+
+            def _counting_inspect(path, *args, **kwargs):
+                inspect_calls.append(str(path))
+                return real_inspect(path, *args, **kwargs)
+
+            def _counting_classify(path, *args, **kwargs):
+                classify_calls.append(str(path))
+                return real_classify(path, *args, **kwargs)
+
+            with patch.object(pfr_mod, "inspect_json_object_file", side_effect=_counting_inspect), \
+                 patch.object(pfr_mod, "classify_json_object_file", side_effect=_counting_classify):
+                # Rounds 1-3 at fixed fence=1: inspect once, classify once, keep files
+                cumulative_inspect: List[int] = []
+                cumulative_classify: List[int] = []
+                for _ in range(3):
+                    recon.reconcile_once()
+                    cumulative_inspect.append(len(inspect_calls))
+                    cumulative_classify.append(len(classify_calls))
+                    self.assertTrue(ret_tmp.exists())
+                    self.assertTrue(real_outbox.exists())
+                    self.assertTrue(state_tmp.exists())
+                    self.assertTrue(real_state.exists())
+                self.assertEqual(recon._fence_token, 1)
+                self.assertEqual(cumulative_inspect, [1, 1, 1])
+                self.assertEqual(cumulative_classify, [1, 1, 1])
+
+                # Rounds 4-5: mutate outbox temp to a different pending payload -> re-inspect once, still kept
+                ret_tmp.write_bytes(_make_pending_bytes("v2-longer-payload"))
+                os.utime(ret_tmp, ns=(old_ns, old_ns))
+                recon.reconcile_once()
+                self.assertEqual(len(inspect_calls), 2)
+                self.assertTrue(ret_tmp.exists())
+                recon.reconcile_once()
+                self.assertEqual(len(inspect_calls), 2)
+                self.assertEqual(len(classify_calls), 1)
+                self.assertTrue(ret_tmp.exists())
+
+                # Leadership epoch advance (fence 1 -> 2) triggers one fresh inspection
+                self.assertTrue(leader_store.release(recon._reconciler_id, recon._fence_token))
+                recon.reconcile_once()
+                self.assertEqual(recon._fence_token, 2)
+                self.assertEqual(len(inspect_calls), 3)
+                self.assertEqual(len(classify_calls), 2)
+                recon.reconcile_once()
+                self.assertEqual(len(inspect_calls), 3)
+                self.assertEqual(len(classify_calls), 2)
+
+                # Non-outbox target changes to match state_tmp -> re-evaluated and removed
+                real_state.write_text(json.dumps({"pending_fill_publications": [], "rev": 2}))
+                recon.reconcile_once()
+                self.assertEqual(len(classify_calls), 3)
+                self.assertFalse(state_tmp.exists())
+                self.assertTrue(ret_tmp.exists())
+                self.assertTrue(real_state.exists())
+
+                # Mutate outbox temp to valid empty-pending -> re-inspected, removed, cache cleared
+                ret_tmp.write_text(
+                    json.dumps({"schema_version": "paper_lifecycle_telemetry_outbox.v1", "pending": []})
+                )
+                os.utime(ret_tmp, ns=(old_ns, old_ns))
+                recon.reconcile_once()
+                self.assertEqual(len(inspect_calls), 4)
+                self.assertFalse(ret_tmp.exists())
+                self.assertNotIn(str(ret_tmp), recon._kept_retired_temp_cache)
+
     def test_retirement_keeps_legacy_ledger_until_successor_adopts(self) -> None:
         from paper_fleet_reconciler import PaperFleetReconciler, _binding_state_filename
 

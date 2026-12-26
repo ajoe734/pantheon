@@ -109,6 +109,7 @@ _RESUME_ALLOWED_SAFE_MODES = frozenset({"normal", "normal_restored"})
 _RETIRED_BINDING_STORE_RE = re.compile(
     r"^[A-Za-z0-9._-]+-[0-9a-f]{12}\.json(?:\.lifecycle-outbox\.json(?:\.member-books\.json)?)?$"
 )
+_KEPT_RETIRED_TEMP_CACHE_MAX_ENTRIES = 1024
 
 _LOOP_CONTROLLER_NAME = "paper-fleet-reconciler"
 _LOOP_DEFAULT_ID = "capital_pool_execution"
@@ -800,6 +801,7 @@ class PaperFleetReconciler:
         if self._monitoring_session_store_path is not None:
             sweep_stale_temp_siblings(self._monitoring_session_store_path)
         self._inactive_temp_sweep_fence: Optional[int] = None
+        self._kept_retired_temp_cache: Dict[str, tuple[Any, ...]] = {}
         stale_after = (
             monitoring_heartbeat_stale_after_seconds
             if monitoring_heartbeat_stale_after_seconds is not None
@@ -1398,7 +1400,28 @@ class PaperFleetReconciler:
         effective_now_ns = time.time_ns() if now_ns is None else int(now_ns)
         min_age_ns = int(float(min_age_seconds) * 1_000_000_000)
         is_outbox = target.name.endswith(".lifecycle-outbox.json")
+        fence_key = (
+            getattr(self, "_fence_token", 0)
+            if getattr(self, "_leader_store", None) is not None
+            else 0
+        )
+        kept_cache = self.__dict__.setdefault("_kept_retired_temp_cache", {})
         reported = self.__dict__.setdefault("_kept_temp_reported", set())
+        target_sig: Optional[tuple[int, int, int, int, int, int]] = None
+        if not is_outbox:
+            try:
+                tinfo = os.lstat(target)
+            except OSError:
+                tinfo = None
+            if tinfo is not None and _stat.S_ISREG(tinfo.st_mode):
+                target_sig = (
+                    tinfo.st_dev,
+                    tinfo.st_ino,
+                    tinfo.st_mode,
+                    tinfo.st_mtime_ns,
+                    tinfo.st_ctime_ns,
+                    tinfo.st_size,
+                )
         removed: List[Path] = []
         kept: List[Path] = []
         try:
@@ -1409,10 +1432,14 @@ class PaperFleetReconciler:
                     continue
                 if not _stat.S_ISREG(info.st_mode):
                     continue
+                temp_key = str(temp_path)
                 if (effective_now_ns - info.st_mtime_ns) <= min_age_ns:
+                    kept_cache.pop(temp_key, None)
                     kept.append(temp_path)
-                    key = (str(temp_path), info.st_mtime_ns, info.st_size)
+                    key = (temp_key, info.st_mtime_ns, info.st_size)
                     if key not in reported:
+                        if len(reported) >= _KEPT_RETIRED_TEMP_CACHE_MAX_ENTRIES:
+                            reported.pop()
                         reported.add(key)
                         log.warning(
                             "kept recent retired temp file for %s: %s (%d bytes)",
@@ -1420,6 +1447,18 @@ class PaperFleetReconciler:
                             temp_path,
                             info.st_size,
                         )
+                    continue
+                temp_sig = (
+                    info.st_dev,
+                    info.st_ino,
+                    info.st_mode,
+                    info.st_mtime_ns,
+                    info.st_ctime_ns,
+                    info.st_size,
+                )
+                cache_sig = (fence_key, temp_sig, target_sig)
+                if kept_cache.get(temp_key) == cache_sig:
+                    kept.append(temp_path)
                     continue
                 reason: Optional[str] = None
                 if is_outbox:
@@ -1444,9 +1483,17 @@ class PaperFleetReconciler:
                     elif status == "valid" and files_byte_identical(temp_path, target):
                         reason = "identical"
                 if reason is None:
+                    if (
+                        temp_key not in kept_cache
+                        and len(kept_cache) >= _KEPT_RETIRED_TEMP_CACHE_MAX_ENTRIES
+                    ):
+                        kept_cache.pop(next(iter(kept_cache)), None)
+                    kept_cache[temp_key] = cache_sig
                     kept.append(temp_path)
-                    key = (str(temp_path), info.st_mtime_ns, info.st_size)
+                    key = (temp_key, info.st_mtime_ns, info.st_size)
                     if key not in reported:
+                        if len(reported) >= _KEPT_RETIRED_TEMP_CACHE_MAX_ENTRIES:
+                            reported.pop()
                         reported.add(key)
                         log.warning(
                             "kept unverifiable/pending retired temp file for %s: %s (%d bytes)",
@@ -1465,6 +1512,7 @@ class PaperFleetReconciler:
                         and current.st_size == info.st_size
                     ):
                         os.unlink(temp_path)
+                        kept_cache.pop(temp_key, None)
                         removed.append(temp_path)
                         log.warning(
                             "removed %s retired temp file for %s: %s (%d bytes)",
@@ -1474,8 +1522,10 @@ class PaperFleetReconciler:
                             info.st_size,
                         )
                     else:
+                        kept_cache.pop(temp_key, None)
                         kept.append(temp_path)
                 except OSError:
+                    kept_cache.pop(temp_key, None)
                     kept.append(temp_path)
                     continue
         finally:
