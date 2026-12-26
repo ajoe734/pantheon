@@ -1,0 +1,137 @@
+{
+  "task": "FIX-POOL-HEALTH-DRAWDOWN-LIMIT-20261226",
+  "root_cause_class": "RC2",
+  "delivery_state": "pr_ready_for_review; not deployed, not accepted",
+  "reproduction": {
+    "persona_day_acceptance_run": 51912494104,
+    "checked_at": "2026-12-26T07:04:10.804208+00:00",
+    "last_completed_session": "2026-12-24",
+    "pools": [
+      {
+        "persona_id": "persona-2448c7053e33ea48da47",
+        "row_count": 23,
+        "failures": ["pool_health_unknown:rows=23"],
+        "unknown_reasons": {"drawdown_utilisation": "drawdown_or_drawdown_limit_missing"}
+      },
+      {
+        "persona_id": "persona-ee7112a829d38b9135ac",
+        "row_count": 23,
+        "failures": ["pool_health_unknown:rows=23"],
+        "unknown_reasons": {"drawdown_utilisation": "drawdown_or_drawdown_limit_missing"}
+      },
+      {
+        "persona_id": "persona-6507750312870d03a241",
+        "row_count": 27,
+        "failures": ["pool_health_unknown:rows=27"],
+        "unknown_reasons": {"drawdown_utilisation": "drawdown_or_drawdown_limit_missing"}
+      }
+    ],
+    "timeline_evidence": {
+      "47118188939_2026_12_03": "pending rows 8/8/12 of 20 (health_window_missing_or_invalid)",
+      "47412229645_2026_12_04": "pending rows 9/9/13 of 20 (health_window_missing_or_invalid)",
+      "48595965745_2026_12_10": "pending rows 13/13/17 of 20 (health_window_missing_or_invalid)",
+      "49896205003_2026_12_16": "rows 17/17/21; persona-6507750312870d03a241 failed gross+drawdown missing",
+      "50890760024_2026_12_21": "rows 20/20/24; all 3 failed gross+drawdown missing",
+      "51401608326_2026_12_23": "rows 22/22/26; all 3 failed gross+drawdown missing (2026-11-26 still in 20d window)",
+      "51638250269_2026_12_24": "rows 23/23/27; gross_utilisation turned known on all 3, only drawdown_utilisation unknown",
+      "51824941291_2026_12_25": "rows 23/23/27; TWSE holiday, last_completed_session 2026-12-24",
+      "51912494104_2026_12_26": "rows 23/23/27; identical failure (only drawdown_utilisation unknown)",
+      "51931053888_nonprod_deploy": "probe:paper-pool-drawdown-ladder passed 4/4; v3.0 drafted 2026-12-07T03:00:09.763213Z with drawdown_actions (warn=0.025, risk_off=0.05)"
+    },
+    "root_cause": "The 20-trading-day window ending 2026-12-24 (2026-11-27..2026-12-24) contains 6 historical pre-v3.0 rows (2026-11-27..2026-12-04, drawdown_limit=None with policy_drawdown_risk_off_missing) plus 14 post-v3.0 rows (2026-12-07..2026-12-24, drawdown_limit>0). pool_policy.pool_health strictly requires all 20 rows to have finite drawdown>=0 and drawdown_limit>0. acceptance/pool_risk_snapshot_day.py only checked total retained count<20 and falsely reported genuine post-ladder warmup (14/20) as failed. Separately, services/telemetry/pool_risk_snapshot.py allowed out-of-order older resolved policy reads to regress POLICY_KEY, allowed an out-of-order older resolved event to pick up a newer POLICY_KEY for its own idle row, allowed same-day rank=1 older snapshots to overwrite newer snapshots, and allowed never_filled backfill to overwrite existing historical resolved rows with future policy facts."
+  },
+  "fixes": [
+    "services/telemetry/pool_risk_snapshot.py: added POLICY_RESOLVED_AT_KEY and _ts_is_older (UTC instant comparison with string fallback) so _store_policy never regresses POLICY_KEY to an older day or earlier same-day resolved read, and compares _unavailable timestamps by instant.",
+    "services/telemetry/pool_risk_snapshot.py: upsert records _observed_at on all observations (ignored by _digest and stripped by served_view) and ignores strictly older same-key observations (e.g., out-of-order rank=1 idle events).",
+    "services/telemetry/pool_risk_snapshot.py: _idle_policy_facts uses an event's own resolved risk_policy_facts (when risk_policy_digest is present) for that day's idle row instead of a newer POLICY_KEY from another day (still keeping same-day _unavailable).",
+    "services/telemetry/pool_risk_snapshot.py: never_filled backfill skips past days that already hold a resolved rank>=1 row so policy upgrades never rewrite historical pre-upgrade rows with future limits.",
+    "acceptance/pool_risk_snapshot_day.py: judge_persona reports pending (pool_health_drawdown_limit_pending:rows=<ready>/20, exit 0) strictly when drawdown_utilisation is the sole unknown measure with reason drawdown_or_drawdown_limit_missing and the 20-day window ending at session splits monotonically into verified pre-ladder policy rows (matching risk_policy_id, strictly earlier numeric risk_policy_version and distinct risk_policy_digest vs the post-ladder suffix, valid gross_limit and drawdown_pct, drawdown_limit/drawdown_warn_limit/ladder_state None with policy_drawdown_risk_off_missing, no unavailable_reason or policy_unavailable) followed by a non-empty trailing drawdown-ready suffix (1..19) whose rows carry valid gross_limit and resolved policy_ref. Regressions, outages, missing current limits, unverified same-policy omissions, or unexplained 20/20 unknowns fail closed.",
+    "services/telemetry/pool_risk_snapshot.py (Codex PR #9365 review fix 1): _store_policy preserves newer _unavailable even when had_resolved is False (and ignores older failures); upsert handles equal-key older resolved + newer unavailable rows via is_older_obs so forward and reverse arrival orders preserve resolved limits alongside policy_unavailable; _apply_event passes event.created_at for resolved idle rows.",
+    "services/telemetry/pool_risk_snapshot.py (Codex PR #9365 review fix 2): upsert tracks internal _backfilled flag (excluded from _merge_policy, _digest, and served_view) and ranks direct day evidence above backfilled rows so direct events override future backfills and later backfills skip direct rows; same-digest direct arrival promotes backfilled rows without revising public facts.",
+    "services/telemetry/pool_risk_snapshot.py (Codex PR #9365 review fix 3): same-digest upsert advances _observed_at when strictly newer without bumping revision/digest/LAST_WRITE_KEY, and _apply_event persists internal row metadata updates when outcomes is empty so delayed older reads are blocked.",
+    "services/telemetry/pool_risk_snapshot.py (Codex PR #9365 round-2 fix 1): separated resolved-policy provenance (_policy_observed_at, _policy_direct, _policy_absent; all internal _-prefixed, excluded from _digest and stripped by served_view) from measurement/failure time (_observed_at) in upsert and _idle_policy_facts so delayed same-day v3.0 resolved reads merge over earlier v2.0 + later heartbeat or RiskPolicyError without losing newer measured facts or policy_unavailable.",
+    "services/telemetry/pool_risk_snapshot.py (Codex PR #9365 round-2 fix 2): added _policy_facts_from_prior_row and future-policy guard in _idle_policy_facts (allow_future_backfill=False for direct events) so historical heartbeats never borrow a future day's POLICY_KEY or supersede direct historical policy, and policy_absent heartbeats never fabricate policy_unavailable or block later direct historical policy.",
+    "services/telemetry/pool_risk_snapshot.py (Codex PR #9365 round-3 fix 1): in upsert, invalidates carried/backfilled limits on explicit same-day failures when no actual same-day resolution exists (both arrival orders); preserves actual same-day resolutions alongside policy_unavailable.",
+    "services/telemetry/pool_risk_snapshot.py (Codex PR #9365 round-3 fix 2): added bounded per-day POLICY_HISTORY_KEY (400-day cap + deduplicated policy catalog GC, stripped in served_view) and _reconcile_policy_rows to preserve pre-close policy provenance across subsequent days and reconcile affected carried/backfilled rows on delayed reads.",
+    "services/telemetry/pool_risk_snapshot.py (Codex PR #9365 round-3 fix 3): unified _idle_policy_facts to enforce prior known policy boundaries for both heartbeats and never_filled backfills so future upgrades never leak across a known policy boundary, and added _reset_stale_policy_meta_if_cleared for clean rollover reset when POLICY_KEY is absent.",
+    "services/control-plane/persona/pool_policy.py: unchanged (strict 20-day validation preserved; zero fabricated values or loosened policy checks)."
+  ],
+  "tests": {
+    "new": [
+      "services/telemetry/test_pool_risk_snapshot.py::test_out_of_order_older_resolved_policy_does_not_regress_policy_key",
+      "services/telemetry/test_pool_risk_snapshot.py::test_same_day_out_of_order_rank1_idle_policy_converges_to_newer_v3",
+      "services/telemetry/test_pool_risk_snapshot.py::test_reproduce_51912494104_pre_and_post_v3_window_then_pass_at_20[idle,active]",
+      "services/telemetry/test_pool_risk_snapshot.py::test_same_day_flat_risk_policy_error_before_resolved_v3_converges_in_both_orders",
+      "services/telemetry/test_pool_risk_snapshot.py::test_direct_day_event_overrides_future_backfill_and_keeps_day_policy",
+      "services/telemetry/test_pool_risk_snapshot.py::test_same_day_same_digest_advances_observed_at_blocking_delayed_v2",
+      "services/telemetry/test_pool_risk_snapshot.py::test_same_day_v2_v3_heartbeat_all_permutations_serve_v3",
+      "services/telemetry/test_pool_risk_snapshot.py::test_same_day_v2_v3_risk_policy_error_all_permutations_serve_v3[100000.0-0,99500.0-1]",
+      "services/telemetry/test_pool_risk_snapshot.py::test_cross_day_dec4_v2_dec4_hb_dec7_v3_all_permutations[None,2026-12-04T00:00:00Z]",
+      "services/telemetry/test_pool_risk_snapshot.py::test_historical_heartbeat_never_borrows_future_policy",
+      "services/telemetry/test_pool_risk_snapshot.py::test_carried_limit_invalidated_by_explicit_failure_in_both_orders_and_verdict[01:00:00Z,06:00:00Z,06:45:00Z]",
+      "services/telemetry/test_pool_risk_snapshot.py::test_same_day_actual_resolution_preserved_with_failure_and_heartbeat_verdict_passed[01:00:00Z,06:00:00Z]",
+      "services/telemetry/test_pool_risk_snapshot.py::test_delayed_dec7_v3_reconciles_carried_dec8_heartbeat_to_pending_14_of_20",
+      "services/telemetry/test_pool_risk_snapshot.py::test_pre_close_dec7_v3_preserved_across_dec8_v3_and_bounded_history",
+      "services/telemetry/test_pool_risk_snapshot.py::test_historical_gap_after_known_v2_boundary_never_fabricates_future_v3",
+      "services/control-plane/persona/test_pool_policy.py::test_pool_health_idle_and_active_resolved_limits_and_explicit_missing_refusal",
+      "acceptance/test_pool_risk_snapshot_day.py::test_51912494104_three_persona_post_ladder_warmup_is_pending_exit_zero",
+      "acceptance/test_pool_risk_snapshot_day.py::test_post_ladder_warmup_fails_closed_on_invalid_shapes",
+      "acceptance/test_pool_risk_snapshot_day.py::test_post_ladder_warmup_rejects_unverified_pre_ladder_provenance"
+    ],
+    "results": {
+      "focused_pool_risk_and_acceptance": "132 passed, 2 warnings in 180.39s (services/telemetry/test_pool_risk_snapshot.py, acceptance/test_pool_risk_snapshot_day.py, acceptance/test_paper_pool_drawdown_ladder.py; exit 0)",
+      "pool_policy": "21 passed, 1 warning in 9.34s (PYTHONPATH=services/control-plane/persona pytest -q services/control-plane/persona/test_pool_policy.py; exit 0)",
+      "runtime_summary_projection": "144 passed, 60 subtests passed in 28.44s (services/telemetry/test_runtime_summary_projection.py; exit 0)",
+      "storage_manifest": "passed (entries=406, failures=[], waivers=4; scripts/check_storage_manifest.py; exit 0)"
+    }
+  },
+  "runtime_budget": {
+    "new_writers": 0,
+    "new_jobs": 0,
+    "new_tables": 0,
+    "manifest_sync_required": false,
+    "notes": "In-place POLICY_RESOLVED_AT_KEY (~35 B per runtime summary), POLICY_HISTORY_KEY (bounded at RETENTION_TRADING_DAYS=400 days with deduplicated policy catalog GC; measured 38,261 B single-policy / 133,933 B worst-case 400 unique policies; stripped from served_view), and internal per-row _observed_at (~30 B), _backfilled, _policy_observed_at (~30 B), _policy_direct, and _policy_absent, all stripped from served_view and capped at 400 rows per pool."
+  },
+  "review_revisions": {
+    "reopened_head": "fd7025c5fe8cba7fc351e8a64b4d2e416d73172d",
+    "reviewer": "Codex",
+    "round_1": {
+      "reopened_head": "5b78fb4f195beb94871dcc197cdb07d225b2cb66",
+      "findings_addressed": [
+        "1: equal-key 06:30Z RiskPolicyError before 06:00Z resolved v3.0 preserves resolved limits and failure in both orders (services/telemetry/pool_risk_snapshot.py)",
+        "2: direct Dec 4 v2.0 event supersedes Dec 7 v3.0 backfill and blocks subsequent backfills; same-digest promotion clears _backfilled (services/telemetry/pool_risk_snapshot.py)",
+        "3: same-digest reads advance _observed_at without revising public facts, blocking delayed older v2.0 reads (services/telemetry/pool_risk_snapshot.py)",
+        "4: acceptance warmup judge requires verified pre-ladder provenance (same risk_policy_id, strictly earlier numeric version, distinct digest, no policy_unavailable) or fails closed (acceptance/pool_risk_snapshot_day.py)"
+      ]
+    },
+    "round_2": {
+      "reopened_head": "9189681876644a43e4cca83e9fba3a7d752cc928",
+      "findings_addressed": [
+        "1: separated resolved-policy timestamp (_policy_observed_at) and directness (_policy_direct) from measurement/failure timestamp (_observed_at) so Dec 7 05:35Z v2 -> 06:30Z heartbeat OR RiskPolicyError -> delayed 06:00Z v3 merges v3/0.05 without losing later measured facts or policy_unavailable (all 6 permutations each, including updated cash/fill_count)",
+        "2: blocked historical heartbeats from borrowing future POLICY_KEY entries or superseding direct historical policy, added _policy_facts_from_prior_row and _policy_absent provenance so heartbeats never fabricate policy_unavailable or block direct historical policy (all 6 permutations with and without effective_at, plus standalone and Dec 3-carried cases)"
+      ]
+    },
+    "round_3": {
+      "reopened_head": "fd7025c5fe8cba7fc351e8a64b4d2e416d73172d",
+      "findings_addressed": [
+        "1: explicit same-day failure without actual same-day resolution invalidates carried/backfilled limits in both arrival orders (unknown/failed verdict), while actual same-day resolutions survive failure+heartbeat in all 6 orders (known 0.0/passed); updated test_idle_backfill_does_not_stamp_todays_policy_unavailable_on_past_days Case 2 into 2a/2b",
+        "2: added bounded POLICY_HISTORY_KEY (400-day cap + catalog GC, stripped from served_view) and _reconcile_policy_rows so delayed Dec 7 v3 reconciles carried Dec 8 heartbeat (pending 14/20 across all 3 orders) and pre-close Dec 7 01:00Z v3 survives Dec 8 v3 (pending 14/20)",
+        "3: prior known policy boundary now governs both heartbeats and never_filled backfills so Dec 3 v2 -> Dec 4 gap -> Dec 7 v3 (effective_at=2026-12-03T00:00:00Z) serves Dec 4 v2/None (pending 14/20) in chronological, reversed, and explicit-heartbeat replays"
+      ]
+    },
+    "findings_addressed": [
+      "round_3_1: invalidate carried/backfilled limits on explicit same-day failure without actual same-day resolution in both orders",
+      "round_3_2: bounded per-day POLICY_HISTORY_KEY + _reconcile_policy_rows for delayed reads and pre-close provenance across subsequent days",
+      "round_3_3: enforce prior known policy boundary across historical gaps in never_filled backfill and reset stale policy meta on rollover"
+    ]
+  },
+  "review_independence": {
+    "owner": "Antigravity",
+    "reviewer": "Codex",
+    "cross_family": true
+  },
+  "residuals": [
+    "Code residual outside scoped artifacts: services/telemetry/runtime_summary.py rollover keys_to_clear clears POLICY_KEY but does not explicitly clear POLICY_RESOLVED_DAY_KEY, POLICY_RESOLVED_AT_KEY, or POLICY_HISTORY_KEY (mitigated inside pool_risk_snapshot._reset_stale_policy_meta_if_cleared whenever POLICY_KEY is absent).",
+    "Non-blocking hosted monitoring: once 6 additional TWSE trading days elapse (~2027-01-05), pre-v3.0 rows (2026-11-27..2026-12-04) roll out of the 20-day window and drawdown_utilisation transitions to known naturally without any manual backfill."
+  ]
+}

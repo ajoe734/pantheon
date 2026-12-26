@@ -15,7 +15,13 @@ Reads (all existing routes, each response capped at 5 MiB):
     never weekday arithmetic.
 Per persona: no row for the session is failed; a row whose equity or gross_exposure is null is failed with the
 row's own reason; pool health unknown with fewer than 20 rows is pending (exit 0, names the row count), unknown
-with 20 or more rows is failed. An unreadable source is failed with its name.
+only on ``drawdown_utilisation`` (``drawdown_or_drawdown_limit_missing``) when the 20-row window splits
+monotonically into verified pre-ladder policy rows (same ``risk_policy_id``, strictly earlier numeric
+``risk_policy_version`` and distinct ``risk_policy_digest`` vs the post-ladder suffix, valid ``gross_limit``
+and ``drawdown_pct``, ``drawdown_limit``/``drawdown_warn_limit``/``ladder_state`` None with
+``policy_drawdown_risk_off_missing``, no ``unavailable_reason`` or ``policy_unavailable``) followed by a
+non-empty trailing drawdown-ready suffix ending at the session is pending (exit 0, names the ready row count),
+and any other unknown with 20 or more rows is failed. An unreadable source is failed with its name.
 
 Exit: 0 passed or pending, 1 failed, 77 only when ACCEPTANCE_BFF_URL is unset. See acceptance/README.md.
 """
@@ -23,6 +29,7 @@ from __future__ import annotations
 
 import importlib.util
 import json
+import math
 import os
 import sys
 import urllib.error
@@ -115,6 +122,133 @@ def persona_rows(fetch: Callable[[str], Any], persona_id: str, bindings: list) -
     return rows, count
 
 
+def _finite_num(value: Any) -> Optional[float]:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    num = float(value)
+    return num if math.isfinite(num) else None
+
+
+def _parse_policy_version(value: Any) -> Optional[tuple[int, ...]]:
+    """Parse a numeric policy version string (e.g. '2.0', 'v3.1') into a normalized int tuple."""
+    if not isinstance(value, str):
+        return None
+    text = value.strip()
+    if text[:1] in ("v", "V"):
+        text = text[1:]
+    if not text:
+        return None
+    raw_parts = text.split(".")
+    if not all(part and part.isascii() and part.isdigit() for part in raw_parts):
+        return None
+    parts = [int(part) for part in raw_parts]
+    while len(parts) > 1 and parts[-1] == 0:
+        parts.pop()
+    return tuple(parts)
+
+
+def _resolved_policy_ref(row: Mapping[str, Any]) -> Optional[tuple[str, tuple[int, ...], str]]:
+    """Return (risk_policy_id, parsed_version, risk_policy_digest) for a fully resolved policy_ref."""
+    ref = row.get("policy_ref")
+    if not isinstance(ref, Mapping) or ref.get("unavailable_reason"):
+        return None
+    policy_id = ref.get("risk_policy_id")
+    version_raw = ref.get("risk_policy_version")
+    digest = ref.get("risk_policy_digest")
+    if not all(isinstance(v, str) and v.strip() for v in (policy_id, version_raw, digest)):
+        return None
+    parsed_version = _parse_policy_version(version_raw)
+    if parsed_version is None:
+        return None
+    return policy_id.strip(), parsed_version, digest.strip()
+
+
+def _drawdown_limit_warmup_days(
+    rows: Mapping[str, Mapping[str, Any]], session: Optional[date]
+) -> Optional[int]:
+    """Trailing drawdown-ready day count for a monotonic pre-ladder -> post-ladder 20-day window.
+
+    Returns ``ready_suffix`` in [1, HEALTH_WINDOW_ROWS - 1] only when every suffix row has a valid
+    ``gross_limit`` and fully resolved ``policy_ref``, and every older prefix row carries verified
+    pre-ladder provenance: valid ``drawdown_pct >= 0`` and ``gross_limit > 0``, ``drawdown_limit``,
+    ``drawdown_warn_limit`` and ``ladder_state`` are None, ``nulls.drawdown_limit`` is
+    ``policy_drawdown_risk_off_missing``, ``nulls.ladder_state`` (when present) is
+    ``policy_drawdown_ladder_missing``, no ``policy_unavailable``, and a resolved ``policy_ref``
+    matching a suffix ``risk_policy_id`` with a strictly earlier numeric version and a digest
+    distinct from all suffix rows. Returns None otherwise so regressions, outages, missing current
+    limits, unverified same-policy omissions, or unexplained 20/20 unknowns fail closed.
+    """
+    if session is None:
+        return None
+    session_iso = session.isoformat()
+    if session_iso not in rows:
+        return None
+    ordered = [rows[d] for d in sorted(rows) if d <= session_iso][-HEALTH_WINDOW_ROWS:]
+    if len(ordered) != HEALTH_WINDOW_ROWS or str(ordered[-1].get("as_of") or "")[:10] != session_iso:
+        return None
+
+    def _drawdown_ready(r: Mapping[str, Any]) -> bool:
+        dd = _finite_num(r.get("drawdown_pct"))
+        dl = _finite_num(r.get("drawdown_limit"))
+        return dd is not None and dd >= 0.0 and dl is not None and dl > 0.0
+
+    ready_suffix = 0
+    for r in reversed(ordered):
+        if _drawdown_ready(r):
+            ready_suffix += 1
+        else:
+            break
+    if not (1 <= ready_suffix < HEALTH_WINDOW_ROWS):
+        return None
+
+    prefix = ordered[:-ready_suffix]
+    suffix = ordered[-ready_suffix:]
+    suffix_digests: set[str] = set()
+    min_suffix_ver_by_id: dict[str, tuple[int, ...]] = {}
+    for r in suffix:
+        gl = _finite_num(r.get("gross_limit"))
+        s_ref = _resolved_policy_ref(r)
+        if gl is None or gl <= 0.0 or s_ref is None:
+            return None
+        s_id, s_ver, s_digest = s_ref
+        suffix_digests.add(s_digest)
+        prev_min = min_suffix_ver_by_id.get(s_id)
+        if prev_min is None or s_ver < prev_min:
+            min_suffix_ver_by_id[s_id] = s_ver
+
+    for r in prefix:
+        dd = _finite_num(r.get("drawdown_pct"))
+        gl = _finite_num(r.get("gross_limit"))
+        nulls = r.get("nulls") if isinstance(r.get("nulls"), Mapping) else {}
+        if dd is None or dd < 0.0:
+            return None
+        if gl is None or gl <= 0.0:
+            return None
+        if r.get("drawdown_limit") is not None:
+            return None
+        if r.get("drawdown_warn_limit") is not None:
+            return None
+        if r.get("ladder_state") is not None:
+            return None
+        if r.get("policy_unavailable"):
+            return None
+        if nulls.get("drawdown_limit") != "policy_drawdown_risk_off_missing":
+            return None
+        if "ladder_state" in nulls and nulls.get("ladder_state") != "policy_drawdown_ladder_missing":
+            return None
+        p_ref = _resolved_policy_ref(r)
+        if p_ref is None:
+            return None
+        p_id, p_ver, p_digest = p_ref
+        if p_digest in suffix_digests:
+            return None
+        if p_id not in min_suffix_ver_by_id:
+            return None
+        if not (p_ver < min_suffix_ver_by_id[p_id]):
+            return None
+    return ready_suffix
+
+
 def judge_persona(persona_id: str, rows: Mapping[str, Mapping[str, Any]], count: int,
                   health: Optional[Mapping[str, Any]], session: Optional[date]) -> dict[str, Any]:
     failures: list[str] = []
@@ -135,6 +269,15 @@ def judge_persona(persona_id: str, rows: Mapping[str, Mapping[str, Any]], count:
     if unknown:
         if count < HEALTH_WINDOW_ROWS:
             pending.append(f"pool_health_pending:rows={count}/{HEALTH_WINDOW_ROWS}")
+        elif (
+            unknown == ["drawdown_utilisation"]
+            and reasons.get("drawdown_utilisation") == "drawdown_or_drawdown_limit_missing"
+        ):
+            ready_days = _drawdown_limit_warmup_days(rows, session)
+            if ready_days is not None:
+                pending.append(f"pool_health_drawdown_limit_pending:rows={ready_days}/{HEALTH_WINDOW_ROWS}")
+            else:
+                failures.append(f"pool_health_unknown:rows={count}")
         else:
             failures.append(f"pool_health_unknown:rows={count}")
     status = "failed" if failures else "pending" if pending else "passed"
