@@ -1,0 +1,86 @@
+{
+ "task_id": "TW-REFRESH-KEEP-STEADY-SOURCE-INGEST-SERVING-20261225",
+ "design_written_before_code": true,
+ "why_recreated_today": [
+  "manage_source_ingest_refresh_runtime runs 'docker compose up' with another environment: PANTHEON_EXTERNAL_EGRESS(_ALLOWED_HOSTS), FINMIND_API_TOKEN and SOURCE_INGEST_ACTIVE_PAPER_SYMBOLS come from the container environment, which only a recreate can change; SOURCE_INGEST_MAX_RECORDS is also cached once in SourceIngestRuntime.__init__ (MAX_RECORDS_PER_JOB); startup also imports credential presence for the FinMind token.",
+  "The steady controller and projector are stopped so one controller owns the window (unchanged by this task)."
+ ],
+ "chosen_design": {
+  "summary": "The steady source-ingest process accepts the bounded posture at runtime. The deploy script writes a posture file into the container's private /tmp through 'docker exec -i' (token on stdin, never in argv); a watcher thread in runtime.py applies it to the process environment and MAX_RECORDS_PER_JOB, reruns the configured-connector import and acknowledges. Removing the file reverts the exact original values. The container is never recreated or stopped.",
+  "guarantees": [
+   "one controller owns the window: unchanged stop/start of scheduler and projector and lease wait",
+   "egress is exactly the run hosts while applied; the steady allowlist is restored on removal",
+   "FinMind token is in the posture only for FinMind profiles",
+   "no new HTTP surface: writing needs docker access, which can already recreate the container",
+   "an expiry (6 h) reverts a posture left by a dead run; a recreate drops it",
+   "an image without the watcher is refused before anything is written (fail closed, no recreate)",
+   "restore recreates only when the container is not running, unhealthy, or its Config.Env differs from the steady posture"
+  ],
+  "rejected_alternative": {
+   "name": "second one-shot source-ingest API container on the shared volume",
+   "reason": "static audit: SnapshotUniverse membership is loaded once and rewritten whole (either process can withdraw the other's symbols); startup receipt recovery can mark the other process's live run failed; DLQ, health, usage, proposals are load-once and would go stale in the steady reader."
+  }
+ },
+ "implementation": {
+  "files": [
+   "scripts/deploy_nonprod_vm.sh",
+   "services/source_ingestion/runtime.py",
+   "docker-compose.yml"
+  ],
+  "writer_budget": {
+   "manifest_entry_registered": "docs/operations/storage-manifest.json runtime_budgets",
+   "files": 2,
+   "max_bytes_each": 4096,
+   "growth_per_day": 0,
+   "cadence": "per bounded refresh window",
+   "cleanup": "restore, 6 h expiry, container recreate"
+  },
+  "outcome_fields": "bounded_runtime.enter_recreates=0, restore_recreates=0 on the normal path (1 only when restore had to recreate); enter_count added"
+ },
+ "offline_verification": {
+  "tree": "01166e4919 (merge of origin/dev f8203388e5)",
+  "passed": [
+   "test_finmind_kbar_release_preflight.py, test_dev_tw_market_refresh.py, test_dev_tw_market_refresh_workflow.py, test_dev_finmind_broker_backfill_workflow.py, test_check_storage_manifest.py with -n 6: 588 passed",
+   "scripts/check_storage_manifest.py: exit 0",
+   "test_deploy_nonprod_vm.py with -n 6: 359 passed, 5 failed, 2 skipped; the 12 tests matching the failed names pass when run serially"
+  ],
+  "not_rerun": [
+   "services/source_ingestion test suite (those files are identical to origin/dev; PR CI runs them)"
+  ]
+ },
+ "residual_findings": [
+  "memory.peak and memory held by the serving process are no longer reset by a recreate: the reported peak covers the life of the container, and heap growth of a bounded run stays until the next deploy. Every run on 2026-12-24 reached the 6 GiB limit (oom_killed=false); watch on hosted.",
+  "A refresh that runs this script against a source-ingest image without the posture watcher refuses the bounded entry (no recreate) until that image is deployed.",
+  "test_deploy_nonprod_vm.py has interrupt and steady-check cases that fail only under -n 6 (evidence of the -DEV card records the same family on unchanged origin/dev).",
+  "test_late_attempt_is_clamped_to_the_remaining_budget has a 0.15 s wall-clock margin that a loaded CI runner exceeded once (outside this task's artifacts)."
+ ],
+ "hosted_acceptance": "pending: acceptance items 5 and 6 are read back by the coordinator after deploy. TW-REFRESH-KEEP-STEADY-SOURCE-INGEST-SERVING-20261225-DEV-2 (PR 9337, open when written) adds a read-only observation command for item 5.",
+ "delivery": {
+  "implementation_on_dev": "PR 9311, task TW-REFRESH-KEEP-STEADY-SOURCE-INGEST-SERVING-20261225-DEV (done): carries the content of this card's commit c0ae7de160, including the updated scripts/test_finmind_kbar_release_preflight.py and the storage-manifest entry.",
+  "this_branch": "after merging origin/dev the differences from dev are this evidence file and one build-input-inventory row; no product, test or manifest change is delivered by this PR.",
+  "release_preflight_change": "compose_up expectations replaced by posture apply/clear; the helper also asserts the serving source-ingest is never stopped or recreated, egress is exactly the run host and the FinMind token is carried only in the posture. Added case: a failed posture clear force-recreates back to egress deny.",
+  "observation_on_dev": "PR 9337 (TW-REFRESH-KEEP-STEADY-SOURCE-INGEST-SERVING-20261225-DEV-2) is merged."
+ },
+ "followup_20261226": {
+  "build_input_inventory": "added the row for acceptance/source_ingest_cold_start.py root.iterdir(): evaluate() lists the receipts directory passed on the command line, not repository files (audited_non_reader). test_repository_readers_are_covered_by_build_input_inventory: 1 passed. The CI step is advisory; this does not by itself change the Smoke result.",
+  "smoke_run_51897623715_job_160457889648": {
+   "head": "4347ec380af3a22874a0f208b7d498cdd3f156fb",
+   "step_16": "ran 6001 (skipped 12) of 6001 collected; shards 0, 1, 3 exit 0; shard 2: 1 failed, 1379 passed, 3 skipped",
+   "failure": "services/source_ingestion/tests/test_pg_store_bootstrap_ddl.py::test_late_attempt_is_clamped_to_the_remaining_budget: waited_s 1.40 s, limit 1.35 s (wall-clock assertion)",
+   "local_rerun": "postgres:16-alpine, Python 3.12: the whole file 11 passed; the failed case alone 3 times passed. The 4-shard command was tried locally with a 540 s total limit and stopped unfinished (596 of 6001 ran, none failed in that part); it is not counted as passed."
+  },
+  "local_regressions": [
+   "preflight, TW refresh, refresh workflow, broker backfill workflow, storage manifest tests with -n 6: 588 passed",
+   "scripts/check_storage_manifest.py: exit 0",
+   "test_deploy_nonprod_vm.py with -n 10: 348 passed, 15 failed, 2 skipped; the 15 failed cases rerun serially: 15 passed"
+  ]
+ },
+ "ci_return_20261226": {
+  "run": 51941894405,
+  "job": 160595134066,
+  "head": "710b913d07598999400d944e0da346fcf13cab94",
+  "failed_check": "Service suites (postgres); the 'Service suites' aggregate failed with it",
+  "cause": "the service container image pull public.ecr.aws/docker/library/postgres:16-alpine was refused three times with 'toomanyrequests: Data limit exceeded'; the suites then exited with 'No module named pytest'. No test ran.",
+  "source_change": "none for this failure; a new head with current origin/dev merged reruns CI"
+ }
+}
