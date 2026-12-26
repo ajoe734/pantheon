@@ -131,7 +131,6 @@ def test_every_clean_heartbeat_environment_preserves_only_the_actual_runner_mark
     expected = {
         "nonprod-deploy": 2,
         "dev-tw-market-refresh": 3,
-        "agora-hosted-acceptance": 1,
         "agora-viz-v23-hosted-proof": 1,
         "dev-finmind-broker-backfill": 1,
     }
@@ -171,7 +170,6 @@ def test_heartbeat_forwards_quota_floor_and_cleanup_surfaces_heartbeat_log() -> 
 
 def test_compensation_and_other_lease_callers_use_the_repaired_controller(tmp_path: Path) -> None:
     for relative in (
-        ".github/workflows/agora-hosted-acceptance.yml",
         ".github/workflows/agora-viz-v23-hosted-proof.yml",
         ".github/workflows/dev-finmind-broker-backfill.yml",
         ".github/workflows/dev-tw-market-refresh.yml",

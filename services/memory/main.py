@@ -52,10 +52,8 @@ from services.persona.lesson_governance import (
     TradeLessonCandidateError,
     classify_governance_decision,
     deployment_plan_errors,
-    episode_context_tags,
     extract_deployment_plan_ref,
     is_expired,
-    is_sensitive_change,
     matches_candidate_governance_decision,
     requires_governance_approval,
     select_candidate_governance_decision,
@@ -375,7 +373,7 @@ def _candidate_store() -> TradeLessonCandidateStore:
 
 
 def _governance_service() -> LessonGovernanceService:
-    return LessonGovernanceService(_candidate_store())
+    return LessonGovernanceService(_candidate_store(), _risk_review_store())
 
 
 def _governance_base_url() -> str:
@@ -903,6 +901,9 @@ def _verify_lesson_governance_approval(
                     "message": f"Governance decision {clean_id} not found{suffix}.",
                 },
             )
+        if decision.get("decision_id") != clean_id:
+            raise HTTPException(status_code=403, detail={
+                "error": "governance_approval_mismatch", "message": f"Governance decision id mismatch{suffix}."})
         if str(decision.get("tenant_id") or "").strip() != tenant_id:
             raise HTTPException(
                 status_code=403,
@@ -1835,6 +1836,8 @@ async def create_trade_lesson(payload: Dict[str, Any], authorization: Optional[s
     payload = dict(payload)
     if payload.get("tenant_id") not in (None, tenant_id):
         raise HTTPException(status_code=403, detail="Candidate tenant does not match verified identity")
+    if payload.get("review_state", "proposed") not in ("proposed", "pending_review") or payload.get("receipt") is not None:
+        raise HTTPException(status_code=422, detail="New candidates cannot supply a decision or receipt.")
     payload["tenant_id"] = tenant_id
     try:
         saved = _candidate_store().create(payload)
@@ -2095,7 +2098,13 @@ async def record_trade_lesson_risk_review(candidate_id: str, payload: RiskReview
     verdict = payload.verdict.strip().lower()
     if verdict not in {"approve", "reject"}:
         raise HTTPException(status_code=422, detail="verdict must be approve or reject")
-    review = _risk_review_store().record(review_id=str(uuid.uuid4()), candidate=candidate, reviewer_persona_id=ctx.actor_id, verdict=verdict)
+    store = _candidate_store()
+    with store.locked():
+        if store.get(candidate_id) != candidate:
+            raise HTTPException(status_code=409, detail="Lesson changed during risk review.")
+        review = _risk_review_store().record(
+            review_id=str(uuid.uuid4()), candidate=candidate, reviewer_persona_id=ctx.actor_id, verdict=verdict,
+        )
     if verdict == "reject" and candidate.get("review_state") in {"proposed", "pending_review"} and candidate.get("target_env", "paper") == "paper":
         # D5: the risk persona's rejection is the paper-stage terminal decision (never a merge, never a promotion).
         try:
@@ -2150,7 +2159,7 @@ def _supporting_episodes(candidate: Dict[str, Any]) -> List[Dict[str, Any]]:
             episode = _read_journal_episode(episode_id, candidate["tenant_id"])
         except Exception as exc:
             raise HTTPException(status_code=503, detail={"error": "supporting_episodes_unavailable", "message": str(exc)[:200]}) from exc
-        if not episode or str(episode.get("trade_episode_id") or "") != episode_id:
+        if not isinstance(episode, dict) or episode.get("trade_episode_id") != episode_id:
             raise HTTPException(status_code=422, detail={"error": "supporting_episode_not_found", "message": f"Journal has no episode {episode_id}."})
         if episode.get("tenant_id") != candidate["tenant_id"] or episode.get("persona_id") != candidate["persona_id"]:
             raise HTTPException(status_code=422, detail={"error": "supporting_episode_foreign", "message": f"Episode {episode_id} is not this persona's."})
@@ -2169,13 +2178,11 @@ async def paper_endorse_trade_lesson(candidate_id: str, payload: PaperEndorsePay
         _authorize_lesson_action(ctx.actor_id, sorted(ctx.roles), action="lesson.decide")
         _authorize_lesson_action(ctx.actor_id, sorted(ctx.roles), action="lesson.merge")
     candidate = _owned_lesson(candidate_id, tenant_id)
-    # Only the review_id is trusted from the caller; the review itself is resolved from the durable store.
-    recorded = _risk_review_store().get(str(payload.risk_review.get("review_id") or "")) or {}
     episodes = _supporting_episodes(candidate)
     try:
         return _governance_service().paper_endorse_and_merge(
-            candidate_id, operator_id=ctx.actor_id, risk_review=recorded,
-            episodes=episodes, memory_store=_persona_store(),
+            candidate_id, operator_id=ctx.actor_id, review_id=str(payload.risk_review.get("review_id") or ""),
+            episodes=episodes, memory_store=_persona_store,
         )
     except TradeLessonCandidateError as exc:
         raise HTTPException(status_code=422, detail={"error": "paper_endorse_failed", "message": str(exc)}) from exc
@@ -2208,6 +2215,7 @@ async def merge_trade_lesson(
     if persona_service and not paper:
         _authorize_lesson_action(effective_id, effective_roles, action="lesson.merge")
 
+    gov_decision = plan = plan_approval = None
     # Revalidate approved receipt at merge for sensitive changes or canary/live target_env
     if requires_governance_approval(candidate):
         receipt = candidate.get("receipt") or {}
@@ -2229,7 +2237,7 @@ async def merge_trade_lesson(
         )
         cand_env = str(candidate.get("target_env") or "paper").strip().lower()
         if cand_env in {"canary", "live"}:
-            _resolve_lesson_deployment_plan(
+            plan, plan_approval = _resolve_lesson_deployment_plan(
                 candidate,
                 target_env=cand_env,
                 tenant_id=tenant_id,
@@ -2241,9 +2249,13 @@ async def merge_trade_lesson(
 
     # A paper lesson gets the same retrieval tags as the automatic paper path, from the journal owner's own
     # episode records. An unreadable journal leaves it endorsed (503/422); no tag is ever invented.
-    tags = episode_context_tags(candidate, _supporting_episodes(candidate)) if paper else []
+    episodes = _supporting_episodes(candidate) if paper else []
     try:
-        updated = _governance_service().merge_to_memory(candidate_id, _persona_store(), context_tags=tags)
+        updated = _governance_service().merge_to_memory(
+            candidate_id, _persona_store, expected_candidate=candidate, episodes=episodes,
+            governance_approval=gov_decision, deployment_plan_ref=deployment_plan_ref,
+            deployment_plan=plan, deployment_approval=plan_approval,
+        )
     except TradeLessonCandidateError as exc:
         raise HTTPException(status_code=422, detail={"error": "merge_failed", "message": str(exc)}) from exc
     return updated

@@ -812,6 +812,11 @@ def _read_window(transport, read_verified, wanted_ids, width, deadline, window_s
     return verified_through
 
 
+def _is_complete_price_run(bundle: VerifiedBundle | None, source_id: str) -> bool:
+    return (bundle is not None and bundle.source_id == source_id and bundle.status == "complete"
+            and not bundle.run_id.startswith(VOLUME_COMPONENT_RUN_PREFIX))
+
+
 def observed_from_collector_status(
     status_doc: Mapping[str, Any] | None,
     *,
@@ -821,6 +826,7 @@ def observed_from_collector_status(
     now: datetime | None = None,
     verified_bundle: VerifiedBundle | None = None,
     delivery_complete: bool = False,
+    host_run_bundle: VerifiedBundle | None = None,
 ) -> dict[str, Any]:
     """Project the host ``status.json`` + our cursor into health fields.
 
@@ -830,6 +836,9 @@ def observed_from_collector_status(
     lags the host's newest bundle by more than seven days.
     Producer ``complete`` additionally requires the verified latest bundle,
     full delivery coverage, matching run/time/cursor and a known fresh cadence.
+    The cursor is matched against ``verified_bundle`` (the newest consumed
+    bundle); run and time against the bundle of the run ``status.json`` names,
+    which is ``host_run_bundle`` when a volume-components run published later.
     """
 
     now = now or datetime.now(timezone.utc)
@@ -860,6 +869,13 @@ def observed_from_collector_status(
     if last_run_at and cadence and now - last_run_at > timedelta(seconds=2 * cadence):
         reasons.append("newest_bundle_older_than_twice_cadence")
 
+    named = verified_bundle
+    if verified_bundle is not None and verified_bundle.run_id.startswith(VOLUME_COMPONENT_RUN_PREFIX):
+        named = host_run_bundle
+        if not _is_complete_price_run(named, source_id):
+            reasons.append("collector_price_bundle_unverified")
+            named = None
+
     if host_status == "complete":
         # BundleWriter publishes completion of one exact run, not a blanket
         # health assertion. A status-only observation has no verified delivery.
@@ -867,10 +883,10 @@ def observed_from_collector_status(
                 or verified_bundle.status != "complete" or not delivery_complete
                 or cursor != verified_bundle.cursor):
             reasons.append("collector_complete_boundary_unverified")
-        if verified_bundle is not None:
-            if last_run_at != verified_bundle.finished_at:
+        if named is not None:
+            if last_run_at != named.finished_at:
                 reasons.append("collector_complete_time_mismatch")
-            if entry.get("last_run_id") != verified_bundle.run_id:
+            if entry.get("last_run_id") != named.run_id:
                 reasons.append("collector_complete_run_mismatch")
         if cadence <= 0:
             reasons.append("collector_complete_cadence_missing")
@@ -2018,10 +2034,27 @@ class CollectorBundleAdapter:
                                      entry=latest_entry, item_window=(0, 0))
             if str(boundary.run_id).startswith(VOLUME_COMPONENT_RUN_PREFIX):
                 boundary = self._components_to_store(boundary)
+        # A volume-components run never updates status.json, which keeps naming the newest price run.
+        host_run = boundary
+        if boundary is not None and str(boundary.run_id).startswith(VOLUME_COMPONENT_RUN_PREFIX):
+            host_run = None
+            _, price_entry = max(
+                (pair for pair in source_entries
+                 if not str(pair[1].get("run_id") or "").startswith(VOLUME_COMPONENT_RUN_PREFIX)),
+                key=lambda pair: pair[0], default=(None, None))
+            if price_entry is not None:
+                # It may have been rejected in an earlier pull, so its rows are judged again here.
+                price_run = self._verified_metadata(transport, price_entry)
+                if _is_complete_price_run(price_run, self.source_id):
+                    try:
+                        self._validate_priority_bundle_rows(price_run)
+                        host_run = price_run
+                    except MarketTimeEvidenceError:
+                        pass  # a rejected price run cannot vouch for status.json
         observed = observed_from_collector_status(
             self.read_status(), source_id=self.source_id, cursor=next_cursor,
             cadence_seconds=self._health_cadence_seconds(), verified_bundle=boundary,
-            delivery_complete=complete and not feature_rejected,
+            delivery_complete=complete and not feature_rejected, host_run_bundle=host_run,
         )
         if rejected:
             observed = {**observed, "rejected_bundles": rejected}
@@ -2060,7 +2093,8 @@ class CollectorBundleAdapter:
                 no_new_data = (
                     boundary.status == "complete" and boundary.cursor == cursor and complete
                     and observed["health_state"] == "healthy"
-                    and observed["freshness"]["collector_last_run_at"] == _iso(boundary.finished_at)
+                    and host_run is not None
+                    and observed["freshness"]["collector_last_run_at"] == _iso(host_run.finished_at)
                     and not feature_rejected
                     and self._has_verified_boundary(boundary, persisted_only=_DEFER_ACK.get())
                 )

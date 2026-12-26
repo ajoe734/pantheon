@@ -6364,11 +6364,17 @@ class PersonaToolBroker:
             raise BrokerRefusal(503, "action_evidence_unavailable", type(exc).__name__) from exc
         if not isinstance(segment, Mapping):
             raise BrokerRefusal(502, "action_evidence_response_invalid")
-        out = _sanitize_rfc8259_json(dict(segment))
+        tid = inp.ticket_id.strip()
+        aid = inp.artifact_id.strip()
+        canonical_ref = f"{inp.kind}:{aid}"
         canonical_ids = [
-            f"research_ticket:{inp.ticket_id.strip()}",
-            f"{inp.kind}:{inp.artifact_id.strip()}",
+            f"research_ticket:{tid}",
+            canonical_ref,
         ]
+        raw_out = dict(segment)
+        raw_out["canonical_ref"] = canonical_ref
+        raw_out["canonical_ids"] = list(canonical_ids)
+        out = _sanitize_rfc8259_json(raw_out)
         return out, canonical_ids, None
 
     @staticmethod

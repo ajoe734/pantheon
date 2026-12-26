@@ -350,3 +350,12 @@ packets into `ai-task-archive/tasks/` before a task packet is considered
 accepted by downstream workers. See
 `docs/operations/management-ai-openclaw-dev-bridge.md` for the local-tooling
 runbook.
+
+## Other project hosts
+
+User instruction (2026-12-26): the five project hosts can log in to each other (`ssh drts`, `ssh longhao`, `ssh travel`, `ssh oday`, `ssh pantheon`). Being able to log in is not permission to change another project.
+
+- On another project's host, only read, and only what the current task needs: code, cards, progress, logs and host status. Do not read or copy credentials, keys, tokens, `.env` files or personal data.
+- To get something changed there, first look for an existing card on that project's board. If there is none, open one with that project's own board command and state the problem, the evidence, and the requesting project and task. That project assigns, implements, reviews and accepts the work under its own rules.
+- Apart from opening that card, change nothing there: no files, branches, PRs, existing cards, configuration, services or data, and do not start or stop its workers.
+- This applies to the Supervisor and every worker, including commands run through a third host. Only an explicit user instruction that names the project and the action is an exception. Where two rules differ, the stricter one applies.

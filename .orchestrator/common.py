@@ -2676,13 +2676,71 @@ class _HashingActivityArchiveReader:
         return self._hasher.hexdigest()
 
 
+_ACTIVITY_ARCHIVE_METRICS_LOCAL = local()
+
+
+@contextmanager
+def _single_activity_archive_verification():
+    """Hash each unchanged archive once within one rotation.
+
+    A rotation validates the full lineage several times while it holds the
+    audit lock.  Every archive is still read and hashed on first use; later
+    passes reuse the result only while the file's identity, size, mtime and
+    ctime are unchanged.  Nothing outlives the rotation.
+    """
+
+    if getattr(_ACTIVITY_ARCHIVE_METRICS_LOCAL, "verified", None) is not None:
+        yield
+        return
+    _ACTIVITY_ARCHIVE_METRICS_LOCAL.verified = {}
+    try:
+        yield
+    finally:
+        _ACTIVITY_ARCHIVE_METRICS_LOCAL.verified = None
+
+
+def _activity_archive_signature(path: Path) -> tuple[Any, ...]:
+    path_stat = path.lstat()
+    return (
+        str(path),
+        path_stat.st_mode,
+        path_stat.st_dev,
+        path_stat.st_ino,
+        path_stat.st_size,
+        path_stat.st_mtime_ns,
+        path_stat.st_ctime_ns,
+    )
+
+
 def _stream_activity_archive_metrics(path: Path) -> _ActivityArchiveMetrics:
-    """Hash and count a gzip archive without retaining either full byte stream."""
+    """Return one archive's metrics, reusing them only within one rotation."""
 
     path = _assert_no_symlink_components(
         path,
         source="activity rotation archive",
     )
+    verified = getattr(_ACTIVITY_ARCHIVE_METRICS_LOCAL, "verified", None)
+    if verified is None:
+        return _hash_activity_archive_metrics(path)
+    try:
+        signature = _activity_archive_signature(path)
+    except OSError as exc:
+        raise RuntimeError(
+            f"activity rotation archive is unreadable: {path}"
+        ) from exc
+    if signature not in verified:
+        metrics = _hash_activity_archive_metrics(path)
+        if _activity_archive_signature(path) != signature:
+            raise RuntimeError(
+                f"activity rotation archive changed during validation: {path}"
+            )
+        verified[signature] = metrics
+    return verified[signature]
+
+
+def _hash_activity_archive_metrics(path: Path) -> _ActivityArchiveMetrics:
+    """Hash and count a gzip archive without retaining either full byte stream."""
+
     try:
         path_stat_before = path.lstat()
     except OSError as exc:
@@ -3835,13 +3893,25 @@ def _partition_activity_rotation_payload(
     payload: bytes,
     *,
     keep_lines: int,
+    keep_bytes: int | None = None,
 ) -> tuple[bytes, bytes]:
-    if keep_lines > 0:
-        lines = payload.splitlines(keepends=True)
+    """Split off the newest rows that fit both the row and the byte limit."""
+
+    if keep_lines <= 0:
+        return payload, b""
+    lines = payload.splitlines(keepends=True)
+    if keep_bytes is None:
         if len(lines) > keep_lines:
             return b"".join(lines[:-keep_lines]), b"".join(lines[-keep_lines:])
         return payload, b""
-    return payload, b""
+    split_at = len(lines)
+    tail_bytes = 0
+    while split_at > max(0, len(lines) - keep_lines):
+        tail_bytes += len(lines[split_at - 1])
+        if tail_bytes > keep_bytes:
+            break
+        split_at -= 1
+    return b"".join(lines[:split_at]), b"".join(lines[split_at:])
 
 
 def _legacy_activity_source_paths_unlocked(log_path: Path) -> list[Path]:
@@ -3971,10 +4041,29 @@ def rotate_activity_log_unlocked(
     *,
     max_bytes: int,
     keep_lines: int = 0,
+    keep_bytes: int | None = None,
     archive_dir: Path | None = None,
 ) -> Path | None:
     """Durably partition active bytes into one archive and one active tail."""
 
+    with _single_activity_archive_verification():
+        return _rotate_activity_log_unlocked(
+            log_path,
+            max_bytes=max_bytes,
+            keep_lines=keep_lines,
+            keep_bytes=keep_bytes,
+            archive_dir=archive_dir,
+        )
+
+
+def _rotate_activity_log_unlocked(
+    log_path: Path,
+    *,
+    max_bytes: int,
+    keep_lines: int,
+    keep_bytes: int | None,
+    archive_dir: Path | None,
+) -> Path | None:
     log_path = _assert_no_symlink_components(
         log_path,
         source="activity log",
@@ -4019,6 +4108,7 @@ def rotate_activity_log_unlocked(
     archive_payload, tail = _partition_activity_rotation_payload(
         source_payload,
         keep_lines=keep_lines,
+        keep_bytes=keep_bytes,
     )
     if not archive_payload:
         return None
@@ -5221,25 +5311,30 @@ def append_activity_log_entries_unlocked(
         log_path,
         source="activity log",
     )
-    prepare_activity_audit_unlocked(log_path)
-    if activity_rotation_writer_guard_active():
-        # The guard may intentionally suppress intent recovery, but no writer
-        # may append behind that unresolved transaction and invalidate its
-        # source digest. Stable, intent-free logs remain appendable while new
-        # rotations are paused.
-        assert_activity_audit_stable_unlocked(log_path)
-    if (
-        rotate_bytes is not None
-        and _activity_log_exceeds_rotation_threshold_unlocked(
-            log_path,
-            rotate_bytes,
-        )
-    ):
-        rotate_activity_log_unlocked(
-            log_path,
-            max_bytes=rotate_bytes,
-            keep_lines=keep_lines,
-        )
+    # An interrupted rotation is finished here and may be followed by a new one.
+    with _single_activity_archive_verification():
+        prepare_activity_audit_unlocked(log_path)
+        if activity_rotation_writer_guard_active():
+            # The guard may intentionally suppress intent recovery, but no writer
+            # may append behind that unresolved transaction and invalidate its
+            # source digest. Stable, intent-free logs remain appendable while new
+            # rotations are paused.
+            assert_activity_audit_stable_unlocked(log_path)
+        if (
+            rotate_bytes is not None
+            and _activity_log_exceeds_rotation_threshold_unlocked(
+                log_path,
+                rotate_bytes,
+            )
+        ):
+            rotate_activity_log_unlocked(
+                log_path,
+                max_bytes=rotate_bytes,
+                keep_lines=keep_lines,
+                # A tail above the threshold would make every later append rotate
+                # again and leave one tiny archive each time.
+                keep_bytes=rotate_bytes // 2,
+            )
     if not entries:
         return
     log_path.parent.mkdir(parents=True, exist_ok=True)

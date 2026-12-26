@@ -1,0 +1,35 @@
+{
+  "task_id": "FIX-SMOKE-HOLIDAY-DATE-TESTS-20261226",
+  "owner": "Claude2",
+  "reviewer": "Antigravity",
+  "base_sha": "4e68f314052eef9ec46e3d8ca0a314426ff56ebc",
+  "prior_delivery": {
+    "task_id": "SOURCE-CHIP-SESSION-TEST-HOLIDAY-CLOCK-20261225",
+    "archive_status": "done",
+    "pr": 9333,
+    "head_sha": "82ee87be107b1d151ac057bf9b4e32928a8b6b07",
+    "merge_commit_sha": "451c04c0bd25cb68247ece1bb0ddc9f004121b7b",
+    "independent_review": "Antigravity2 approve",
+    "smoke_acceptance_on_head": "SUCCESS",
+    "recorded_results": "docs/deployment/evidence/SOURCE-CHIP-SESSION-TEST-HOLIDAY-CLOCK-20261225/evidence.json: before fix both target tests failed (108 passed, 1 skipped); after fix both pass at holiday, trading-day and weekend clocks; both files 110 passed, 1 skipped",
+    "conclusion": "Covers the holiday failure reported for #9331. Not redone here."
+  },
+  "residual_defect": {
+    "summary": "Both tests read the clock a second time for the expected session. A run crossing the 05:40 Asia/Taipei MI_MARGN publication time between the adapter fetch and that read fails.",
+    "reproduced_on_base": "2 failed (the two target tests): adapter fetch at 2026-12-29T05:39:59+08:00, expectation at 05:40:00; full-market case asserted {'2026-12-24'} == {'2026-12-28'}",
+    "reproduction_method": "uncommitted pytest plugin using time_machine that moves the clock around execute_provider_owned_adapter"
+  },
+  "change": "Test-only. Both tests pin the adapter clock (monkeypatch of connectors.taiwan_official.datetime, the existing idiom in that test file) and assert literal session dates. The full-market test is parametrized over holiday, weekend, just before publication and publication time; its run_date is the pinned fetch date and never equals the expected session. Provider-supplied date and direct fetch_time assertions are unchanged.",
+  "environment": "Python 3.12 temporary venv: requirements.txt, services/source_ingestion/requirements.txt, pytest 9.2.0, time-machine (clock override only, not committed)",
+  "verification": [
+    {"case": "both full test files, real clock 2026-12-26T11:05:07Z", "exit_code": 0, "result": "113 passed, 1 skipped (110 before plus 3 added parameter cases)"},
+    {"case": "boundary-crossing plugin, target tests", "exit_code": 0, "result": "5 passed"},
+    {"case": "process clock 2026-12-25T12:00:00+08:00 (holiday)", "result": "5 passed"},
+    {"case": "process clock 2026-12-19T12:00:00+08:00 (weekend)", "result": "5 passed"},
+    {"case": "process clock 2026-12-16T12:00:00+08:00 (trading day)", "result": "5 passed"},
+    {"case": "process clock 2027-03-02T05:40:00+08:00 (publication time)", "result": "5 passed"}
+  ],
+  "smoke_acceptance": "not run locally; required check on this PR head",
+  "hosted_access": "none",
+  "manifest_sync_required": false
+}
