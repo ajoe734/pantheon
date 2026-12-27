@@ -51,6 +51,10 @@ class FakeRunner(auto_integrator.CommandRunner):
         symbolic_ref_returncode: int = 1,
         merge_sha: str = "merge123",
         self_review_error: str = "",
+        include_branch_ci: bool = True,
+        branch_ci_runs: Sequence[Mapping[str, Any]] | None = None,
+        branch_ci_runs_query_error: str = "",
+        branch_ci_dispatch_error: str = "",
     ) -> None:
         super().__init__()
         self.pr = dict(pr) if pr is not None else None
@@ -92,7 +96,68 @@ class FakeRunner(auto_integrator.CommandRunner):
         self.tag_objects: dict[str, dict[str, Any]] = {}
         self.dispatches: list[dict[str, Any]] = []
         self.workflow_runs: list[dict[str, Any]] = []
+        self.include_branch_ci = include_branch_ci
+        self.branch_ci_runs = (
+            [dict(run) for run in branch_ci_runs]
+            if branch_ci_runs is not None
+            else None
+        )
+        self.branch_ci_runs_query_error = branch_ci_runs_query_error
+        self.branch_ci_dispatch_error = branch_ci_dispatch_error
+        self.branch_ci_dispatches: list[dict[str, Any]] = []
+        self._dispatched_branch_ci_runs: list[dict[str, Any]] = []
         self._next_tag_sha = 200
+
+    def _effective_branch_ci_runs(self) -> list[dict[str, Any]]:
+        if self.branch_ci_runs is not None:
+            return list(self.branch_ci_runs) + list(self._dispatched_branch_ci_runs)
+        if self._dispatched_branch_ci_runs:
+            return list(self._dispatched_branch_ci_runs)
+        pr = self.pr
+        if not isinstance(pr, Mapping):
+            return []
+        if str(pr.get("baseRefName") or "dev").strip() != "dev":
+            return []
+        pr_num = pr.get("number")
+        head_sha = str(pr.get("headRefOid") or "").strip()
+        head_branch = str(pr.get("headRefName") or "").strip()
+        rollup = pr.get("statusCheckRollup")
+        if not pr_num or not head_sha or not isinstance(rollup, list):
+            return []
+        summary = auto_integrator.summarize_status_rollup(
+            rollup, review_bridge_is_required=False, required_contexts=()
+        )
+        if summary.state == "red":
+            return []
+        has_green_full = False
+        for item in auto_integrator.latest_check_runs(rollup):
+            if not isinstance(item, Mapping):
+                continue
+            if auto_integrator.check_name(item) not in auto_integrator.FULL_CI_REQUIRED_CONTEXTS:
+                continue
+            values = {
+                auto_integrator.normalize_state(item.get("conclusion")),
+                auto_integrator.normalize_state(item.get("state")),
+                auto_integrator.normalize_state(item.get("status")),
+            }
+            if values & auto_integrator.SUCCESS_VALUES:
+                has_green_full = True
+                break
+        if not has_green_full:
+            return []
+        return [
+            {
+                "id": 456001,
+                "event": "workflow_dispatch",
+                "head_sha": head_sha,
+                "head_branch": head_branch,
+                "display_title": f"Branch CI Gate PR#{pr_num} {head_sha}",
+                "status": "completed",
+                "conclusion": "success",
+                "created_at": "2026-06-12T00:46:00Z",
+                "updated_at": "2026-06-12T00:55:00Z",
+            }
+        ]
 
     def _pr_for_command_state(self, command: Sequence[str]) -> Mapping[str, Any] | None:
         if "--state" not in command:
@@ -151,19 +216,24 @@ class FakeRunner(auto_integrator.CommandRunner):
             and len(command) == 3
             and command[2].endswith("/actions/workflows?per_page=100")
         ):
+            workflows = [
+                {
+                    "id": 123,
+                    "name": "Canonical Review Gate",
+                    "state": "active",
+                }
+            ]
+            if self.include_branch_ci and "execute-plans" not in command[2]:
+                workflows.append(
+                    {
+                        "id": 456,
+                        "name": "Branch CI Gate",
+                        "state": "active",
+                    }
+                )
             return completed(
                 command,
-                stdout=auto_integrator.json.dumps(
-                    {
-                        "workflows": [
-                            {
-                                "id": 123,
-                                "name": "Canonical Review Gate",
-                                "state": "active",
-                            }
-                        ]
-                    }
-                ),
+                stdout=auto_integrator.json.dumps({"workflows": workflows}),
             )
         if (
             command[:2] == ["gh", "api"]
@@ -282,6 +352,59 @@ class FakeRunner(auto_integrator.CommandRunner):
                 command,
                 stdout=auto_integrator.json.dumps({"workflow_runs": self.workflow_runs}),
             )
+        if (
+            command[:2] == ["gh", "api"]
+            and "/actions/workflows/456/runs" in joined
+            and "POST" not in command
+        ):
+            if self.branch_ci_runs_query_error:
+                if check:
+                    raise auto_integrator.CommandFailure(
+                        command, 1, self.branch_ci_runs_query_error
+                    )
+                return completed(
+                    command, stderr=self.branch_ci_runs_query_error, returncode=1
+                )
+            return completed(
+                command,
+                stdout=auto_integrator.json.dumps(
+                    {"workflow_runs": self._effective_branch_ci_runs()}
+                ),
+            )
+        if (
+            command[:2] == ["gh", "api"]
+            and "/actions/workflows/456/dispatches" in joined
+            and "POST" in command
+        ):
+            if self.branch_ci_dispatch_error:
+                if check:
+                    raise auto_integrator.CommandFailure(
+                        command, 1, self.branch_ci_dispatch_error
+                    )
+                return completed(
+                    command, stderr=self.branch_ci_dispatch_error, returncode=1
+                )
+            if api_payload is not None:
+                self.branch_ci_dispatches.append(dict(api_payload))
+                inputs = api_payload.get("inputs") or {}
+                self._dispatched_branch_ci_runs.append(
+                    {
+                        "id": 9500 + len(self.branch_ci_dispatches),
+                        "event": "workflow_dispatch",
+                        "head_sha": inputs.get("expected_head_sha"),
+                        "head_branch": api_payload.get("ref"),
+                        "display_title": (
+                            f"Branch CI Gate PR#{inputs.get('pr_number')} "
+                            f"{inputs.get('expected_head_sha')}"
+                        ),
+                        "status": "queued",
+                        "conclusion": None,
+                        "created_at": datetime.now(timezone.utc)
+                        .isoformat()
+                        .replace("+00:00", "Z"),
+                    }
+                )
+            return completed(command)
         if command[:2] == ["gh", "api"] and "/actions/workflows/" in joined and "POST" in command:
             if api_payload is not None:
                 self.dispatches.append(dict(api_payload))
@@ -4928,6 +5051,21 @@ class TwoTaskFakeRunner(FakeRunner):
                 return pr
         return None
 
+    def _effective_branch_ci_runs(self) -> list[dict[str, Any]]:
+        if self.branch_ci_runs is not None:
+            return list(self.branch_ci_runs) + list(self._dispatched_branch_ci_runs)
+        if self._dispatched_branch_ci_runs:
+            return list(self._dispatched_branch_ci_runs)
+        synthesized: list[dict[str, Any]] = []
+        original_pr = self.pr
+        try:
+            for pr in self.prs_by_branch.values():
+                self.pr = pr
+                synthesized.extend(super()._effective_branch_ci_runs())
+        finally:
+            self.pr = original_pr
+        return synthesized
+
     def run(
         self,
         args: Sequence[str],
@@ -7546,8 +7684,8 @@ class FullCiPostApprovalDispatchTests(unittest.TestCase):
         )
         self.assertFalse(auto_integrator.has_full_ci_check_in_rollup(self._fast_only_rollup()))
 
-    def test_in_progress_branch_ci_leg_prevents_redispatch(self) -> None:
-        rollup = self._fast_only_rollup() + [
+    def test_has_full_ci_check_in_rollup_is_diagnostic_only_and_not_pr_bound(self) -> None:
+        for check in (
             {
                 "__typename": "CheckRun",
                 "name": "Service suites (postgres)",
@@ -7555,22 +7693,65 @@ class FullCiPostApprovalDispatchTests(unittest.TestCase):
                 "status": "IN_PROGRESS",
                 "conclusion": "",
                 "isRequired": False,
-            }
-        ]
-        self.assertTrue(auto_integrator.has_full_ci_check_in_rollup(rollup))
-
-    def test_pin_dispatch_merge_base_in_rollup_prevents_redispatch(self) -> None:
-        rollup = self._fast_only_rollup() + [
+            },
             {
                 "__typename": "CheckRun",
                 "name": "Pin dispatch merge base",
                 "workflowName": "Branch CI Gate",
-                "status": "QUEUED",
-                "conclusion": "",
+                "status": "COMPLETED",
+                "conclusion": "SUCCESS",
+                "isRequired": False,
+            },
+        ):
+            with self.subTest(check=check["name"]):
+                rollup = self._fast_only_rollup() + [check]
+                self.assertTrue(auto_integrator.has_full_ci_check_in_rollup(rollup))
+
+        # Rollup presence MUST NOT skip PR-bound inspection in integrate_candidate.
+        candidate = auto_integrator.TaskCandidate(
+            task_id="T-DIAG-ONLY",
+            title="Diagnostic rollup",
+            owner="Antigravity",
+            reviewer="Codex",
+            branch="task/T-DIAG-ONLY",
+        )
+        pr = green_pr(number=777, task_id="T-DIAG-ONLY")
+        pr["url"] = "https://github.com/ajoe734/pantheon/pull/777"
+        pr["mergeStateStatus"] = "BLOCKED"
+        pr["statusCheckRollup"] = self._fast_only_rollup() + [
+            {
+                "__typename": "CheckRun",
+                "name": "Pin dispatch merge base",
+                "workflowName": "Branch CI Gate",
+                "status": "COMPLETED",
+                "conclusion": "SUCCESS",
                 "isRequired": False,
             }
         ]
-        self.assertTrue(auto_integrator.has_full_ci_check_in_rollup(rollup))
+        gate = approved_gate(
+            task_id="T-DIAG-ONLY",
+            pr_number=777,
+            owner="Antigravity",
+            reviewer="Codex",
+        )
+        cfg = {
+            "review_gate": {
+                "github_review_bridge_required": True,
+                "github_review_identity": "shared",
+            },
+            "branch_workflow": {"task_pr": {"required_status_checks": list(self.REQUIRED)}},
+        }
+        runner = FakeRunner(pr=pr, branch_ci_runs=[])
+        result = auto_integrator.integrate_candidate(
+            candidate,
+            auto_integrator.Settings(),
+            runner,
+            execute=False,
+            gate=gate,
+            config=cfg,
+        )
+        self.assertEqual(result.action, "waiting")
+        self.assertIn("would dispatch Branch CI Gate", result.detail)
 
     def test_outstanding_full_ci_dispatch_wait_matches_pr_head_and_is_unknown_safe(self) -> None:
         head = "a" * 40
@@ -8222,6 +8403,498 @@ class FullCiPostApprovalDispatchTests(unittest.TestCase):
             )
             self.assertIn("refresh", result.detail.lower())
             self.assertIn("re-handoff", result.detail.lower())
+
+    def _pr777_fixture(self, *, task_id: str = "T-PRBOUND") -> tuple[auto_integrator.TaskCandidate, dict[str, Any], auto_integrator.ReviewGate, dict[str, Any]]:
+        candidate = auto_integrator.TaskCandidate(
+            task_id=task_id,
+            title="PR-bound full CI verification",
+            owner="Antigravity",
+            reviewer="Codex",
+            branch=f"task/{task_id}",
+        )
+        pr = green_pr(number=777, task_id=task_id)
+        pr["url"] = "https://github.com/ajoe734/pantheon/pull/777"
+        gate = approved_gate(
+            task_id=task_id,
+            pr_number=777,
+            owner="Antigravity",
+            reviewer="Codex",
+        )
+        cfg = {
+            "review_gate": {
+                "github_review_bridge_required": True,
+                "github_review_identity": "shared",
+            },
+            "branch_workflow": {
+                "task_pr": {"required_status_checks": list(self.REQUIRED)}
+            },
+        }
+        return candidate, pr, gate, cfg
+
+    def test_cross_pr_same_sha_rollup_never_skips_inspect_or_merges_unverified_pr(
+        self,
+    ) -> None:
+        from datetime import datetime, timedelta, timezone
+
+        ts = lambda age_m: (
+            (datetime.now(timezone.utc) - timedelta(minutes=age_m))
+            .isoformat()
+            .replace("+00:00", "Z")
+        )
+        candidate, base_pr, gate, cfg = self._pr777_fixture()
+        other_pr_run = {
+            "id": 88801,
+            "event": "workflow_dispatch",
+            "head_sha": APPROVED_HEAD,
+            "head_branch": "task/OTHER-888",
+            "display_title": f"Branch CI Gate PR#888 {APPROVED_HEAD}",
+            "status": "completed",
+            "conclusion": "success",
+            "created_at": ts(40),
+            "updated_at": ts(20),
+        }
+        pin_check = {
+            "__typename": "CheckRun",
+            "name": "Pin dispatch merge base",
+            "workflowName": "Branch CI Gate",
+            "status": "COMPLETED",
+            "conclusion": "SUCCESS",
+            "isRequired": False,
+        }
+        smoke_check = {
+            "__typename": "CheckRun",
+            "name": "Smoke acceptance",
+            "workflowName": "Branch CI Gate",
+            "status": "COMPLETED",
+            "conclusion": "SUCCESS",
+            "isRequired": True,
+        }
+        suites_check = {
+            "__typename": "CheckRun",
+            "name": "Service suites",
+            "workflowName": "Branch CI Gate",
+            "status": "COMPLETED",
+            "conclusion": "SUCCESS",
+            "isRequired": True,
+        }
+        cases = (
+            ("fast_only_blocked", "BLOCKED", self._fast_only_rollup()),
+            ("other_pr_pin_success_blocked", "BLOCKED", self._fast_only_rollup() + [pin_check]),
+            ("other_pr_all_green_clean", "CLEAN", self._fast_only_rollup() + [pin_check, smoke_check, suites_check]),
+        )
+        real_inspect = auto_integrator.inspect_full_ci_dispatch_state
+        for label, merge_state, rollup in cases:
+            with self.subTest(case=label, execute=False):
+                pr = {**base_pr, "mergeStateStatus": merge_state, "statusCheckRollup": rollup}
+                runner = FakeRunner(pr=pr, branch_ci_runs=[other_pr_run])
+                with mock.patch.object(
+                    auto_integrator, "inspect_full_ci_dispatch_state", wraps=real_inspect
+                ) as inspect_spy:
+                    result = auto_integrator.integrate_candidate(
+                        candidate,
+                        auto_integrator.Settings(),
+                        runner,
+                        execute=False,
+                        gate=gate,
+                        config=cfg,
+                    )
+                self.assertGreaterEqual(inspect_spy.call_count, 1)
+                self.assertEqual(result.action, "waiting")
+                self.assertIn("would dispatch Branch CI Gate", result.detail)
+                self.assertFalse(
+                    any(cmd[:4] == ["gh", "api", "--method", "PUT"] and "/merge" in " ".join(cmd) for cmd in runner.commands)
+                )
+
+            with self.subTest(case=label, execute=True):
+                pr = {**base_pr, "mergeStateStatus": merge_state, "statusCheckRollup": rollup}
+                runner = FakeRunner(
+                    pr=pr,
+                    branch_ci_runs=[other_pr_run],
+                    branch_ci_dispatch_error="HTTP 503 Service Unavailable",
+                )
+                with mock.patch.object(
+                    auto_integrator, "inspect_full_ci_dispatch_state", wraps=real_inspect
+                ) as inspect_spy:
+                    fail_result = auto_integrator.integrate_candidate(
+                        candidate,
+                        auto_integrator.Settings(),
+                        runner,
+                        execute=True,
+                        gate=gate,
+                        config=cfg,
+                    )
+                self.assertGreaterEqual(inspect_spy.call_count, 1)
+                self.assertEqual(fail_result.action, "waiting")
+                self.assertIn("HTTP 503", fail_result.detail)
+                self.assertEqual(runner.branch_ci_dispatches, [])
+
+                runner.branch_ci_dispatch_error = ""
+                dispatch_result = auto_integrator.integrate_candidate(
+                    candidate,
+                    auto_integrator.Settings(),
+                    runner,
+                    execute=True,
+                    gate=gate,
+                    config=cfg,
+                )
+                self.assertEqual(dispatch_result.action, "waiting")
+                self.assertIn("dispatched Branch CI Gate", dispatch_result.detail)
+                self.assertEqual(len(runner.branch_ci_dispatches), 1)
+                self.assertEqual(runner.branch_ci_dispatches[0]["inputs"]["pr_number"], "777")
+                self.assertFalse(
+                    any(cmd[:4] == ["gh", "api", "--method", "PUT"] and "/merge" in " ".join(cmd) for cmd in runner.commands)
+                )
+
+        # While #777 run is queued or lookup is unknown, green+CLEAN rollup still waits without merging.
+        green_clean_pr = {
+            **base_pr,
+            "mergeStateStatus": "CLEAN",
+            "statusCheckRollup": self._fast_only_rollup() + [pin_check, smoke_check, suites_check],
+        }
+        active_runner = FakeRunner(
+            pr=green_clean_pr,
+            branch_ci_runs=[
+                other_pr_run,
+                {
+                    "id": 77701,
+                    "event": "workflow_dispatch",
+                    "head_sha": APPROVED_HEAD,
+                    "head_branch": "task/T-PRBOUND",
+                    "display_title": f"Branch CI Gate PR#777 {APPROVED_HEAD}",
+                    "status": "in_progress",
+                    "conclusion": None,
+                    "created_at": ts(5),
+                },
+            ],
+        )
+        active_res = auto_integrator.integrate_candidate(
+            candidate, auto_integrator.Settings(), active_runner, execute=True, gate=gate, config=cfg
+        )
+        self.assertEqual(active_res.action, "waiting")
+        self.assertIn("not re-dispatching", active_res.detail)
+        self.assertEqual(active_runner.branch_ci_dispatches, [])
+
+        unknown_runner = FakeRunner(
+            pr=green_clean_pr,
+            branch_ci_runs=[other_pr_run],
+            branch_ci_runs_query_error="HTTP 502 Bad Gateway",
+        )
+        unknown_res = auto_integrator.integrate_candidate(
+            candidate, auto_integrator.Settings(), unknown_runner, execute=True, gate=gate, config=cfg
+        )
+        self.assertEqual(unknown_res.action, "waiting")
+        self.assertIn("unknown", unknown_res.detail)
+        self.assertEqual(unknown_runner.branch_ci_dispatches, [])
+
+        # Once #777's own run succeeds, it merges cleanly with 0 new dispatches (manual success dedup too).
+        succeeded_runner = FakeRunner(
+            pr=green_clean_pr,
+            branch_ci_runs=[
+                other_pr_run,
+                {
+                    "id": 77702,
+                    "event": "workflow_dispatch",
+                    "head_sha": APPROVED_HEAD,
+                    "head_branch": "task/T-PRBOUND",
+                    "display_title": f"Branch CI Gate PR#777 {APPROVED_HEAD}",
+                    "status": "completed",
+                    "conclusion": "success",
+                    "created_at": ts(15),
+                    "updated_at": ts(2),
+                },
+            ],
+        )
+        ok_res = auto_integrator.integrate_candidate(
+            candidate, auto_integrator.Settings(), succeeded_runner, execute=False, gate=gate, config=cfg
+        )
+        self.assertEqual(ok_res.action, "would_merge")
+        self.assertEqual(succeeded_runner.branch_ci_dispatches, [])
+
+    def test_same_sha_push_and_missing_pr_number_dispatch_never_satisfy_pr_gate(
+        self,
+    ) -> None:
+        from datetime import datetime, timedelta, timezone
+
+        ts = lambda age_m: (
+            (datetime.now(timezone.utc) - timedelta(minutes=age_m))
+            .isoformat()
+            .replace("+00:00", "Z")
+        )
+        candidate, base_pr, gate, cfg = self._pr777_fixture(task_id="T-PUSH-COLLISION")
+        pr = {
+            **base_pr,
+            "mergeStateStatus": "CLEAN",
+            "statusCheckRollup": self._fast_only_rollup()
+            + [
+                {"__typename": "CheckRun", "name": "Pin dispatch merge base", "workflowName": "Branch CI Gate", "status": "COMPLETED", "conclusion": "SUCCESS", "isRequired": False},
+                {"__typename": "CheckRun", "name": "Smoke acceptance", "workflowName": "Branch CI Gate", "status": "COMPLETED", "conclusion": "SUCCESS", "isRequired": True},
+                {"__typename": "CheckRun", "name": "Service suites", "workflowName": "Branch CI Gate", "status": "COMPLETED", "conclusion": "SUCCESS", "isRequired": True},
+            ],
+        }
+        for label, bad_run in (
+            (
+                "same_sha_push_run",
+                {
+                    "id": 55501,
+                    "event": "push",
+                    "head_sha": APPROVED_HEAD,
+                    "head_branch": "task/T-PUSH-COLLISION",
+                    "display_title": "Branch CI Gate",
+                    "status": "completed",
+                    "conclusion": "success",
+                    "created_at": ts(25),
+                    "updated_at": ts(10),
+                },
+            ),
+            (
+                "dispatch_without_pr_number",
+                {
+                    "id": 55502,
+                    "event": "workflow_dispatch",
+                    "head_sha": APPROVED_HEAD,
+                    "head_branch": "task/T-PUSH-COLLISION",
+                    "display_title": f"Branch CI Gate {APPROVED_HEAD}",
+                    "status": "completed",
+                    "conclusion": "success",
+                    "created_at": ts(25),
+                    "updated_at": ts(10),
+                },
+            ),
+        ):
+            with self.subTest(case=label):
+                runner = FakeRunner(pr=pr, branch_ci_runs=[bad_run])
+                result = auto_integrator.integrate_candidate(
+                    candidate,
+                    auto_integrator.Settings(),
+                    runner,
+                    execute=True,
+                    gate=gate,
+                    config=cfg,
+                )
+                self.assertEqual(result.action, "waiting")
+                self.assertIn("dispatched Branch CI Gate", result.detail)
+                self.assertEqual(len(runner.branch_ci_dispatches), 1)
+                self.assertEqual(runner.branch_ci_dispatches[0]["inputs"]["pr_number"], "777")
+                self.assertFalse(
+                    any(cmd[:4] == ["gh", "api", "--method", "PUT"] and "/merge" in " ".join(cmd) for cmd in runner.commands)
+                )
+
+    def test_masked_pr_full_ci_failure_blocks_ci_red_even_with_green_rollup(
+        self,
+    ) -> None:
+        from datetime import datetime, timedelta, timezone
+
+        ts = lambda age_m: (
+            (datetime.now(timezone.utc) - timedelta(minutes=age_m))
+            .isoformat()
+            .replace("+00:00", "Z")
+        )
+        candidate, base_pr, gate, cfg = self._pr777_fixture(task_id="T-MASKED-FAIL")
+        pr = {
+            **base_pr,
+            "mergeStateStatus": "CLEAN",
+            "statusCheckRollup": self._fast_only_rollup()
+            + [
+                {"__typename": "CheckRun", "name": "Smoke acceptance", "workflowName": "Branch CI Gate", "status": "COMPLETED", "conclusion": "SUCCESS", "isRequired": True},
+                {"__typename": "CheckRun", "name": "Service suites", "workflowName": "Branch CI Gate", "status": "COMPLETED", "conclusion": "SUCCESS", "isRequired": True},
+            ],
+        }
+        other_pr_success = {
+            "id": 88899,
+            "event": "workflow_dispatch",
+            "head_sha": APPROVED_HEAD,
+            "head_branch": "task/OTHER-888",
+            "display_title": f"Branch CI Gate PR#888 {APPROVED_HEAD}",
+            "status": "completed",
+            "conclusion": "success",
+            "created_at": ts(40),
+            "updated_at": ts(30),
+        }
+        for age_m in (2, 20):
+            with self.subTest(failure_age_minutes=age_m):
+                own_failure = {
+                    "id": 77799,
+                    "event": "workflow_dispatch",
+                    "head_sha": APPROVED_HEAD,
+                    "head_branch": "task/T-MASKED-FAIL",
+                    "display_title": f"Branch CI Gate PR#777 {APPROVED_HEAD}",
+                    "status": "completed",
+                    "conclusion": "failure",
+                    "created_at": ts(age_m + 5),
+                    "updated_at": ts(age_m),
+                }
+                runner = FakeRunner(pr=pr, branch_ci_runs=[other_pr_success, own_failure])
+                with mock.patch.object(auto_integrator, "open_unblock_task") as open_unblock:
+                    result = auto_integrator.integrate_candidate(
+                        candidate,
+                        auto_integrator.Settings(),
+                        runner,
+                        execute=True,
+                        open_unblock=True,
+                        gate=gate,
+                        config=cfg,
+                    )
+                self.assertEqual(result.action, "blocked")
+                self.assertIn("failed", result.detail)
+                self.assertEqual(runner.branch_ci_dispatches, [])
+                open_unblock.assert_called_once()
+                self.assertEqual(open_unblock.call_args.args[1], "ci-red")
+
+    def test_revalidate_before_merge_requires_succeeded_pr_bound_full_ci_run(
+        self,
+    ) -> None:
+        from datetime import datetime, timedelta, timezone
+
+        ts = lambda age_m: (
+            (datetime.now(timezone.utc) - timedelta(minutes=age_m))
+            .isoformat()
+            .replace("+00:00", "Z")
+        )
+        candidate, base_pr, gate, cfg = self._pr777_fixture(task_id="T-FINAL-REVAL")
+        pr = {
+            **base_pr,
+            "mergeStateStatus": "CLEAN",
+            "statusCheckRollup": self._fast_only_rollup()
+            + [
+                {"__typename": "CheckRun", "name": "Smoke acceptance", "workflowName": "Branch CI Gate", "status": "COMPLETED", "conclusion": "SUCCESS", "isRequired": True},
+                {"__typename": "CheckRun", "name": "Service suites", "workflowName": "Branch CI Gate", "status": "COMPLETED", "conclusion": "SUCCESS", "isRequired": True},
+            ],
+        }
+        prior_decision = gate.decide(candidate, pr, auto_integrator.Settings())
+        other_pr_run = {
+            "id": 88810,
+            "event": "workflow_dispatch",
+            "head_sha": APPROVED_HEAD,
+            "head_branch": "task/OTHER-888",
+            "display_title": f"Branch CI Gate PR#888 {APPROVED_HEAD}",
+            "status": "completed",
+            "conclusion": "success",
+            "created_at": ts(40),
+            "updated_at": ts(20),
+        }
+        push_run = {
+            "id": 88811,
+            "event": "push",
+            "head_sha": APPROVED_HEAD,
+            "head_branch": "task/T-FINAL-REVAL",
+            "display_title": "Branch CI Gate",
+            "status": "completed",
+            "conclusion": "success",
+            "created_at": ts(40),
+            "updated_at": ts(20),
+        }
+        own_active = {
+            "id": 77710,
+            "event": "workflow_dispatch",
+            "head_sha": APPROVED_HEAD,
+            "head_branch": "task/T-FINAL-REVAL",
+            "display_title": f"Branch CI Gate PR#777 {APPROVED_HEAD}",
+            "status": "in_progress",
+            "conclusion": None,
+            "created_at": ts(5),
+        }
+        own_failure = {
+            "id": 77711,
+            "event": "workflow_dispatch",
+            "head_sha": APPROVED_HEAD,
+            "head_branch": "task/T-FINAL-REVAL",
+            "display_title": f"Branch CI Gate PR#777 {APPROVED_HEAD}",
+            "status": "completed",
+            "conclusion": "failure",
+            "created_at": ts(15),
+            "updated_at": ts(5),
+        }
+        own_success = {
+            "id": 77712,
+            "event": "workflow_dispatch",
+            "head_sha": APPROVED_HEAD,
+            "head_branch": "task/T-FINAL-REVAL",
+            "display_title": f"Branch CI Gate PR#777 {APPROVED_HEAD}",
+            "status": "completed",
+            "conclusion": "success",
+            "created_at": ts(15),
+            "updated_at": ts(2),
+        }
+
+        for label, runs, query_error, expected_reason, expected_waiting in (
+            ("other_pr_only", [other_pr_run], "", "final-ci-not-green", True),
+            ("push_only", [push_run], "", "final-ci-not-green", True),
+            ("own_active", [other_pr_run, own_active], "", "final-ci-not-green", True),
+            ("lookup_error", [other_pr_run], "HTTP 503", "final-ci-not-green", True),
+            ("own_failure_masked", [other_pr_run, own_failure], "", "final-ci-red", False),
+        ):
+            with self.subTest(case=label):
+                runner = FakeRunner(
+                    pr=pr,
+                    branch_ci_runs=runs,
+                    branch_ci_runs_query_error=query_error,
+                )
+                with self.assertRaises(auto_integrator.FinalMergeRevalidationError) as ctx:
+                    auto_integrator.revalidate_before_merge(
+                        candidate,
+                        auto_integrator.Settings(),
+                        runner,
+                        root=REPO_ROOT,
+                        status_root=REPO_ROOT,
+                        canonical_state_file=None,
+                        prior_gate=gate,
+                        prior_decision=prior_decision,
+                        prior_pr_number=777,
+                        config=cfg,
+                    )
+                self.assertEqual(ctx.exception.reason, expected_reason)
+                self.assertEqual(ctx.exception.waiting, expected_waiting)
+                self.assertEqual(runner.branch_ci_dispatches, [])
+
+        # Positive control: own PR+head succeeded run passes final revalidation.
+        ok_runner = FakeRunner(pr=pr, branch_ci_runs=[other_pr_run, own_success])
+        _, _, fresh_checks = auto_integrator.revalidate_before_merge(
+            candidate,
+            auto_integrator.Settings(),
+            ok_runner,
+            root=REPO_ROOT,
+            status_root=REPO_ROOT,
+            canonical_state_file=None,
+            prior_gate=gate,
+            prior_decision=prior_decision,
+            prior_pr_number=777,
+            config=cfg,
+        )
+        self.assertEqual(fresh_checks.state, "green")
+
+        # End-to-end race: #777 run regresses to in_progress between pre-check and final lock -> waiting, 0 merges.
+        race_runner = FakeRunner(pr=pr, branch_ci_runs=[other_pr_run, own_success])
+        real_inspect = auto_integrator.inspect_full_ci_dispatch_state
+        call_count = {"n": 0}
+
+        def flip_on_second_call(*args: Any, **kwargs: Any):
+            call_count["n"] += 1
+            if call_count["n"] == 2:
+                return auto_integrator.github_review_bridge.FullCiDispatchState(
+                    status=auto_integrator.github_review_bridge.FULL_CI_STATUS_DISPATCHED,
+                    detail="dispatched full CI run 77713 is in_progress",
+                    workflow_id="456",
+                    run_id=77713,
+                    run_status="in_progress",
+                )
+            return real_inspect(*args, **kwargs)
+
+        with mock.patch.object(
+            auto_integrator, "inspect_full_ci_dispatch_state", side_effect=flip_on_second_call
+        ):
+            race_res = auto_integrator.integrate_candidate(
+                candidate,
+                auto_integrator.Settings(),
+                race_runner,
+                execute=True,
+                gate=gate,
+                config=cfg,
+            )
+        self.assertEqual(race_res.action, "waiting")
+        self.assertEqual(call_count["n"], 2)
+        self.assertFalse(
+            any(cmd[:4] == ["gh", "api", "--method", "PUT"] and "/merge" in " ".join(cmd) for cmd in race_runner.commands)
+        )
 
 
 if __name__ == "__main__":

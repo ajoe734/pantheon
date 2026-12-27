@@ -1017,8 +1017,32 @@ def missing_full_ci_contexts(
     ]
 
 
+def _requires_pr_bound_full_ci(
+    candidate: TaskCandidate,
+    *,
+    base: str,
+    review_bridge_is_required: bool,
+    required_contexts: Sequence[str],
+) -> bool:
+    """Return True when merge authority requires a PR+head-bound Branch CI Gate run."""
+
+    if not review_bridge_is_required:
+        return False
+    if (candidate.repository_id or "pantheon") != "pantheon":
+        return False
+    if str(base or "").strip() != "dev":
+        return False
+    required_set = frozenset(required_contexts)
+    return any(ctx in required_set for ctx in FULL_CI_REQUIRED_CONTEXTS)
+
+
 def has_full_ci_check_in_rollup(rollup: Any) -> bool:
-    """Return True if any full Branch CI Gate check/leg is already present."""
+    """Diagnostic-only check for Branch CI Gate legs in commit-SHA rollup.
+
+    Commit-SHA status rollups are NOT PR-bound: another PR or push sharing the
+    same SHA can leave matching check names. Never use this helper to skip
+    PR-bound dispatch inspection or authorize a merge.
+    """
 
     if not isinstance(rollup, list):
         return False
@@ -2300,6 +2324,48 @@ def revalidate_before_merge(
             f"PR #{fresh_number} checks changed to {fresh_checks.state}.",
             waiting=True,
         )
+    fresh_base = candidate.target_branch or str(fresh_pr.get("baseRefName") or "dev")
+    if _requires_pr_bound_full_ci(
+        candidate,
+        base=fresh_base,
+        review_bridge_is_required=review_bridge_is_required,
+        required_contexts=repo_required_checks,
+    ):
+        fresh_url = str(fresh_pr.get("url") or "")
+        repo_slug = (
+            github_review_bridge.repository_from_pull_request_url(fresh_url)
+            or candidate.repository_slug
+            or "ajoe734/pantheon"
+        )
+        fresh_head_branch = str(fresh_pr.get("headRefName") or "") or candidate.branch
+        binding = github_review_bridge.ReviewBinding(
+            pr=fresh_number or 0,
+            head_sha=fresh_head,
+            head_branch=fresh_head_branch,
+            base=fresh_base,
+        )
+        dispatch_state = inspect_full_ci_dispatch_state(
+            GitHubJsonCommandRunner(runner, root=root),
+            repository=repo_slug,
+            binding=binding,
+        )
+        if not dispatch_state.is_succeeded:
+            if (
+                dispatch_state.run_status == "completed"
+                and dispatch_state.run_conclusion == "failure"
+            ):
+                raise FinalMergeRevalidationError(
+                    "final-ci-red",
+                    f"PR #{fresh_number} full Branch CI run for {fresh_head[:12]} "
+                    f"failed ({dispatch_state.detail}); refusing merge.",
+                )
+            raise FinalMergeRevalidationError(
+                "final-ci-not-green",
+                f"PR #{fresh_number} has no confirmed succeeded PR-bound full Branch CI "
+                f"run for {fresh_head[:12]} (state={dispatch_state.status}: "
+                f"{dispatch_state.detail}).",
+                waiting=True,
+            )
     fresh_merge_state = normalize_state(fresh_pr.get("mergeStateStatus"))
     if fresh_merge_state and fresh_merge_state not in ALLOWED_DIRECT_MERGE_STATES:
         raise FinalMergeRevalidationError(
@@ -3678,39 +3744,78 @@ def integrate_candidate(
             not execute,
             runner.commands[:],
         )
-    if checks.state in {"pending", "empty"}:
-        base = candidate.target_branch or str(pr.get("baseRefName") or "dev")
+    base = candidate.target_branch or str(pr.get("baseRefName") or "dev")
+    if _requires_pr_bound_full_ci(
+        candidate,
+        base=base,
+        review_bridge_is_required=review_bridge_is_required,
+        required_contexts=repo_required_checks,
+    ):
         missing_full = missing_full_ci_contexts(rollup, repo_required_checks)
-        if (
-            review_bridge_is_required
-            and (candidate.repository_id or "pantheon") == "pantheon"
-            and base == "dev"
-            and missing_full
-            and not has_full_ci_check_in_rollup(rollup)
-        ):
-            repo_slug = (
-                github_review_bridge.repository_from_pull_request_url(url)
-                or candidate.repository_slug
-                or "ajoe734/pantheon"
-            )
-            head_branch = str(pr.get("headRefName") or "") or candidate.branch
-            binding = github_review_bridge.ReviewBinding(
-                pr=number,
-                head_sha=decision.head_oid,
-                head_branch=head_branch,
-                base=base,
-            )
-            json_runner = GitHubJsonCommandRunner(runner, root=target_root)
-            dispatch_state = inspect_full_ci_dispatch_state(
-                json_runner, repository=repo_slug, binding=binding
+        repo_slug = (
+            github_review_bridge.repository_from_pull_request_url(url)
+            or candidate.repository_slug
+            or "ajoe734/pantheon"
+        )
+        head_branch = str(pr.get("headRefName") or "") or candidate.branch
+        binding = github_review_bridge.ReviewBinding(
+            pr=number or 0,
+            head_sha=decision.head_oid,
+            head_branch=head_branch,
+            base=base,
+        )
+        json_runner = GitHubJsonCommandRunner(runner, root=target_root)
+        dispatch_state = inspect_full_ci_dispatch_state(
+            json_runner, repository=repo_slug, binding=binding
+        )
+        if not dispatch_state.is_succeeded:
+            if (
+                dispatch_state.run_status == "completed"
+                and dispatch_state.run_conclusion == "failure"
+                and checks.state == "green"
+            ):
+                detail = (
+                    f"PR #{number} full Branch CI run for {decision.head_oid[:12]} "
+                    f"failed ({dispatch_state.detail}) despite green commit-SHA rollup checks."
+                )
+                unblock = (
+                    open_unblock_task(
+                        candidate,
+                        "ci-red",
+                        detail,
+                        settings,
+                        runner,
+                        root=status_root_dir,
+                        execute=execute,
+                    )
+                    if open_unblock
+                    else None
+                )
+                return IntegrationResult(
+                    candidate.task_id,
+                    "blocked",
+                    detail,
+                    number,
+                    url,
+                    unblock,
+                    not execute,
+                    runner.commands[:],
+                )
+            context_note = (
+                f"Full Branch CI checks ({', '.join(missing_full)}) are unreported"
+                if missing_full
+                else (
+                    f"no confirmed succeeded PR-bound Branch CI Gate run for "
+                    f"PR #{number} ({decision.head_oid[:12]})"
+                )
             )
             if dispatch_state.status == github_review_bridge.FULL_CI_STATUS_DISPATCHED:
                 detail = (
                     f"PR #{number} checks are {checks.state}; not merging. "
-                    f"Full Branch CI checks ({', '.join(missing_full)}) "
-                    f"are unreported; not re-dispatching full Branch CI for "
+                    f"{context_note}; not re-dispatching full Branch CI for "
                     f"{decision.head_oid[:12]}: {dispatch_state.detail}; waiting."
                 )
+                detail += ignored_diagnostic_note(checks)
                 return IntegrationResult(
                     candidate.task_id,
                     "waiting",
@@ -3723,10 +3828,10 @@ def integrate_candidate(
             if dispatch_state.status == github_review_bridge.FULL_CI_STATUS_UNKNOWN:
                 detail = (
                     f"PR #{number} checks are {checks.state}; not merging. "
-                    f"Full Branch CI checks ({', '.join(missing_full)}) "
-                    f"are unreported; full Branch CI dispatch state is unknown "
+                    f"{context_note}; full Branch CI dispatch state is unknown "
                     f"({dispatch_state.detail}); waiting to re-check without re-dispatching."
                 )
+                detail += ignored_diagnostic_note(checks)
                 return IntegrationResult(
                     candidate.task_id,
                     "waiting",
@@ -3737,7 +3842,11 @@ def integrate_candidate(
                     commands=runner.commands[:],
                 )
             if dispatch_state.status == github_review_bridge.FULL_CI_STATUS_UNSUPPORTED:
-                detail = f"PR #{number} checks are {checks.state}; not merging."
+                detail = (
+                    f"PR #{number} checks are {checks.state}; not merging. "
+                    f"{context_note}; cannot verify PR-bound Branch CI Gate "
+                    f"({dispatch_state.detail}); waiting."
+                )
                 detail += ignored_diagnostic_note(checks)
                 return IntegrationResult(
                     candidate.task_id,
@@ -3764,10 +3873,10 @@ def integrate_candidate(
             if dispatch_error:
                 detail = (
                     f"PR #{number} checks are {checks.state}; not merging. "
-                    f"Full Branch CI checks ({', '.join(missing_full)}) "
-                    f"are unreported; failed to dispatch Branch CI Gate for "
+                    f"{context_note}; failed to dispatch Branch CI Gate for "
                     f"{decision.head_oid[:12]}: {dispatch_error}; waiting to retry."
                 )
+                detail += ignored_diagnostic_note(checks)
                 return IntegrationResult(
                     candidate.task_id,
                     "waiting",
@@ -3781,10 +3890,10 @@ def integrate_candidate(
                 action = "dispatched" if execute else "would dispatch"
                 detail = (
                     f"PR #{number} checks are {checks.state}; not merging. "
-                    f"Full Branch CI checks ({', '.join(missing_full)}) "
-                    f"are unreported; {action} Branch CI Gate for "
+                    f"{context_note}; {action} Branch CI Gate for "
                     f"{decision.head_oid[:12]} and waiting for completion."
                 )
+                detail += ignored_diagnostic_note(checks)
                 return IntegrationResult(
                     candidate.task_id,
                     "waiting",
@@ -3794,6 +3903,7 @@ def integrate_candidate(
                     dry_run=not execute,
                     commands=runner.commands[:],
                 )
+    if checks.state in {"pending", "empty"}:
         detail = f"PR #{number} checks are {checks.state}; not merging."
         detail += ignored_diagnostic_note(checks)
         return IntegrationResult(

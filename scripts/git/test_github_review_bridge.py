@@ -2574,6 +2574,252 @@ class FullCiDispatchAfterApprovalTests(unittest.TestCase):
                 self.assertEqual(retry.status, "dispatched_now")
                 self.assertEqual(len(retry_runner.branch_ci_dispatches), 1)
 
+    def test_pr_head_matching_rejects_non_dispatch_missing_pr_and_other_pr_runs(self) -> None:
+        now = 1_800_000_000.0
+        ts = lambda age_m: (
+            __import__("datetime").datetime.fromtimestamp(now - age_m * 60, tz=__import__("datetime").timezone.utc)
+            .isoformat()
+            .replace("+00:00", "Z")
+        )
+        non_matching_runs = [
+            (
+                "push_with_pr_title",
+                {
+                    "id": 9101,
+                    "event": "push",
+                    "head_sha": HEAD,
+                    "head_branch": "task/AUDIT-001",
+                    "display_title": f"Branch CI Gate PR#4269 {HEAD}",
+                    "status": "completed",
+                    "conclusion": "success",
+                    "created_at": ts(30),
+                    "updated_at": ts(10),
+                },
+            ),
+            (
+                "push_without_pr_title",
+                {
+                    "id": 9102,
+                    "event": "push",
+                    "head_sha": HEAD,
+                    "head_branch": "task/AUDIT-001",
+                    "display_title": "Branch CI Gate",
+                    "status": "completed",
+                    "conclusion": "success",
+                    "created_at": ts(30),
+                    "updated_at": ts(10),
+                },
+            ),
+            (
+                "pull_request_event",
+                {
+                    "id": 9103,
+                    "event": "pull_request",
+                    "head_sha": HEAD,
+                    "head_branch": "task/AUDIT-001",
+                    "display_title": f"Branch CI Gate PR#4269 {HEAD}",
+                    "status": "completed",
+                    "conclusion": "success",
+                    "created_at": ts(30),
+                    "updated_at": ts(10),
+                },
+            ),
+            (
+                "dispatch_missing_pr_number",
+                {
+                    "id": 9104,
+                    "event": "workflow_dispatch",
+                    "head_sha": HEAD,
+                    "head_branch": "task/AUDIT-001",
+                    "display_title": f"Branch CI Gate {HEAD}",
+                    "status": "completed",
+                    "conclusion": "success",
+                    "created_at": ts(30),
+                    "updated_at": ts(10),
+                },
+            ),
+            (
+                "dispatch_other_pr_same_sha",
+                {
+                    "id": 9105,
+                    "event": "workflow_dispatch",
+                    "head_sha": HEAD,
+                    "head_branch": "task/AUDIT-001",
+                    "display_title": f"Branch CI Gate PR#8888 {HEAD}",
+                    "status": "completed",
+                    "conclusion": "success",
+                    "created_at": ts(30),
+                    "updated_at": ts(10),
+                },
+            ),
+            (
+                "dispatch_mismatched_title_sha",
+                {
+                    "id": 9106,
+                    "event": "workflow_dispatch",
+                    "head_sha": HEAD,
+                    "head_branch": "task/AUDIT-001",
+                    "display_title": f"Branch CI Gate PR#4269 {'b' * 40}",
+                    "status": "completed",
+                    "conclusion": "success",
+                    "created_at": ts(30),
+                    "updated_at": ts(10),
+                },
+            ),
+        ]
+        for label, run_payload in non_matching_runs:
+            with self.subTest(case=label):
+                runner = self._FullCiFakeRunner(initial_branch_ci_runs=[run_payload])
+                state = bridge.inspect_branch_ci_dispatch_state(
+                    runner, repository=REPOSITORY, binding=binding(), now=now
+                )
+                self.assertEqual(state.status, "not_dispatched")
+                self.assertFalse(state.is_succeeded)
+
+        # Positive control: exact PR# + SHA + workflow_dispatch matches and reports is_succeeded.
+        ok_runner = self._FullCiFakeRunner(
+            initial_branch_ci_runs=[
+                {
+                    "id": 9107,
+                    "event": "workflow_dispatch",
+                    "head_sha": HEAD,
+                    "head_branch": "task/AUDIT-001",
+                    "display_title": f"Branch CI Gate PR#4269 {HEAD}",
+                    "status": "completed",
+                    "conclusion": "success",
+                    "created_at": ts(30),
+                    "updated_at": ts(10),
+                }
+            ]
+        )
+        ok_state = bridge.inspect_branch_ci_dispatch_state(
+            ok_runner, repository=REPOSITORY, binding=binding(), now=now
+        )
+        self.assertEqual(ok_state.status, "dispatched")
+        self.assertTrue(ok_state.is_succeeded)
+        self.assertEqual(ok_state.run_status, "completed")
+        self.assertEqual(ok_state.run_conclusion, "success")
+
+    def test_is_succeeded_and_multi_run_recency_ordering(self) -> None:
+        from datetime import datetime, timedelta, timezone
+
+        now = 1_800_000_000.0
+
+        def ts(age_minutes: int) -> str:
+            return (
+                datetime.fromtimestamp(now, tz=timezone.utc)
+                - timedelta(minutes=age_minutes)
+            ).isoformat().replace("+00:00", "Z")
+
+        def mk_run(run_id: int, status: str, conclusion: str | None, age_m: int) -> dict[str, Any]:
+            return {
+                "id": run_id,
+                "event": "workflow_dispatch",
+                "head_sha": HEAD,
+                "head_branch": "task/AUDIT-001",
+                "display_title": f"Branch CI Gate PR#4269 {HEAD}",
+                "status": status,
+                "conclusion": conclusion,
+                "created_at": ts(age_m + 5),
+                "updated_at": ts(age_m),
+            }
+
+        # Queued / in_progress -> dispatched but NOT succeeded.
+        for active_status in ("queued", "in_progress"):
+            with self.subTest(active=active_status):
+                st = bridge.inspect_branch_ci_dispatch_state(
+                    self._FullCiFakeRunner(
+                        initial_branch_ci_runs=[mk_run(1, active_status, None, 2)]
+                    ),
+                    repository=REPOSITORY,
+                    binding=binding(),
+                    now=now,
+                )
+                self.assertEqual(st.status, "dispatched")
+                self.assertFalse(st.is_succeeded)
+                self.assertEqual(st.run_status, active_status)
+
+        # Older failure + newer success -> is_succeeded=True.
+        st_recovered = bridge.inspect_branch_ci_dispatch_state(
+            self._FullCiFakeRunner(
+                initial_branch_ci_runs=[
+                    mk_run(10, "completed", "failure", 60),
+                    mk_run(11, "completed", "success", 10),
+                ]
+            ),
+            repository=REPOSITORY,
+            binding=binding(),
+            now=now,
+        )
+        self.assertTrue(st_recovered.is_succeeded)
+        self.assertEqual(st_recovered.run_id, 11)
+
+        # Older success + newer failure inside cooldown -> dispatched, NOT succeeded.
+        st_regressed_recent = bridge.inspect_branch_ci_dispatch_state(
+            self._FullCiFakeRunner(
+                initial_branch_ci_runs=[
+                    mk_run(20, "completed", "success", 60),
+                    mk_run(21, "completed", "failure", 2),
+                ]
+            ),
+            repository=REPOSITORY,
+            binding=binding(),
+            now=now,
+        )
+        self.assertEqual(st_regressed_recent.status, "dispatched")
+        self.assertFalse(st_regressed_recent.is_succeeded)
+        self.assertEqual(st_regressed_recent.run_conclusion, "failure")
+        self.assertEqual(st_regressed_recent.run_id, 21)
+
+        # Older success + newer failure past cooldown -> not_dispatched, run_conclusion=failure.
+        st_regressed_old = bridge.inspect_branch_ci_dispatch_state(
+            self._FullCiFakeRunner(
+                initial_branch_ci_runs=[
+                    mk_run(30, "completed", "success", 90),
+                    mk_run(31, "completed", "failure", 20),
+                ]
+            ),
+            repository=REPOSITORY,
+            binding=binding(),
+            now=now,
+        )
+        self.assertEqual(st_regressed_old.status, "not_dispatched")
+        self.assertFalse(st_regressed_old.is_succeeded)
+        self.assertEqual(st_regressed_old.run_conclusion, "failure")
+        self.assertEqual(st_regressed_old.run_id, 31)
+
+        # Older success + newer in_progress -> dispatched, NOT succeeded.
+        st_rerun_active = bridge.inspect_branch_ci_dispatch_state(
+            self._FullCiFakeRunner(
+                initial_branch_ci_runs=[
+                    mk_run(40, "completed", "success", 60),
+                    mk_run(41, "in_progress", None, 1),
+                ]
+            ),
+            repository=REPOSITORY,
+            binding=binding(),
+            now=now,
+        )
+        self.assertEqual(st_rerun_active.status, "dispatched")
+        self.assertFalse(st_rerun_active.is_succeeded)
+        self.assertEqual(st_rerun_active.run_id, 41)
+
+        # Older success + newer action_required -> unknown, NOT succeeded.
+        st_rerun_unknown = bridge.inspect_branch_ci_dispatch_state(
+            self._FullCiFakeRunner(
+                initial_branch_ci_runs=[
+                    mk_run(50, "completed", "success", 60),
+                    mk_run(51, "action_required", None, 5),
+                ]
+            ),
+            repository=REPOSITORY,
+            binding=binding(),
+            now=now,
+        )
+        self.assertEqual(st_rerun_unknown.status, "unknown")
+        self.assertFalse(st_rerun_unknown.is_succeeded)
+        self.assertEqual(st_rerun_unknown.run_id, 51)
+
 
 if __name__ == "__main__":
     unittest.main()

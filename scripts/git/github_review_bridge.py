@@ -1735,6 +1735,16 @@ class FullCiDispatchState:
     detail: str = ""
     workflow_id: str | None = None
     run_id: int | None = None
+    run_status: str = ""
+    run_conclusion: str = ""
+
+    @property
+    def is_succeeded(self) -> bool:
+        return (
+            self.status == FULL_CI_STATUS_DISPATCHED
+            and self.run_status == "completed"
+            and self.run_conclusion == "success"
+        )
 
 
 @dataclass(frozen=True)
@@ -1764,17 +1774,31 @@ def _workflow_run_matches_pr_head(
     head_sha: str,
     head_branch: str = "",
 ) -> bool:
-    """Return True if ``run`` belongs to ``(pr_number, head_sha)``."""
+    """Return True if ``run`` is a ``workflow_dispatch`` for ``(pr_number, head_sha)``."""
     target_sha = str(head_sha or "").strip().lower()
-    if not target_sha:
+    try:
+        target_pr = int(pr_number)
+    except (TypeError, ValueError):
+        return False
+    if target_pr <= 0 or not target_sha:
+        return False
+    run_event = str(run.get("event") or "").strip().lower()
+    if run_event and run_event != "workflow_dispatch":
         return False
     run_head = str(run.get("head_sha") or "").strip().lower()
-    title = str(run.get("display_title") or run.get("name") or "")
-    if run_head != target_sha and target_sha not in title.lower():
+    if run_head and run_head != target_sha:
         return False
+    title = str(run.get("display_title") or run.get("name") or "")
     pr_match = re.search(r"\bPR#(\d+)\b", title)
-    if pr_match:
-        return int(pr_match.group(1)) == int(pr_number)
+    if not pr_match or int(pr_match.group(1)) != target_pr:
+        return False
+    title_sha_match = re.search(r"\b([0-9a-f]{40})\b", title.lower())
+    if title_sha_match and title_sha_match.group(1) != target_sha:
+        return False
+    if run_head != target_sha and not (
+        title_sha_match and title_sha_match.group(1) == target_sha
+    ):
+        return False
     run_branch = str(run.get("head_branch") or "").strip()
     if run_branch.startswith("promote/"):
         return False
@@ -1885,8 +1909,10 @@ def inspect_branch_ci_dispatch_state(
             workflow_id=workflow_id,
         )
     current = time.time() if now is None else now
-    unknown_state: FullCiDispatchState | None = None
-    for run in runs:
+    active_matches: list[tuple[tuple[float, int, int], FullCiDispatchState]] = []
+    terminal_matches: list[tuple[int, float | None, int | None, str, str]] = []
+    unknown_matches: list[tuple[float | None, FullCiDispatchState]] = []
+    for idx, run in enumerate(runs):
         if not isinstance(run, Mapping):
             continue
         if not _workflow_run_matches_pr_head(
@@ -1901,80 +1927,187 @@ def inspect_branch_ci_dispatch_state(
         status = str(run.get("status") or "").strip().lower()
         conclusion = str(run.get("conclusion") or "").strip().lower()
         created = _parse_iso_timestamp(run.get("created_at"))
+        updated = _parse_iso_timestamp(run.get("updated_at"))
+        ref_ts = updated if updated is not None else created
         age = max(0.0, current - created) if created is not None else None
         if status in FULL_CI_DISPATCH_ACTIVE_STATUSES:
             age_note = f" ({int(age // 60)}m old)" if age is not None else ""
-            return FullCiDispatchState(
-                status=FULL_CI_STATUS_DISPATCHED,
-                detail=(
-                    f"dispatched full CI run {run_id} for PR #{normalized.pr} "
-                    f"({normalized.head_sha[:12]}) is {status}{age_note}"
-                ),
-                workflow_id=workflow_id,
-                run_id=run_id,
+            sort_key = (
+                ref_ts if ref_ts is not None else float("-inf"),
+                run_id if run_id is not None else -1,
+                -idx,
             )
+            active_matches.append(
+                (
+                    sort_key,
+                    FullCiDispatchState(
+                        status=FULL_CI_STATUS_DISPATCHED,
+                        detail=(
+                            f"dispatched full CI run {run_id} for PR #{normalized.pr} "
+                            f"({normalized.head_sha[:12]}) is {status}{age_note}"
+                        ),
+                        workflow_id=workflow_id,
+                        run_id=run_id,
+                        run_status=status,
+                        run_conclusion="",
+                    ),
+                )
+            )
+            continue
         if status == "completed" and conclusion == "success":
-            return FullCiDispatchState(
-                status=FULL_CI_STATUS_DISPATCHED,
-                detail=(
-                    f"dispatched full CI run {run_id} for PR #{normalized.pr} "
-                    f"({normalized.head_sha[:12]}) already succeeded"
-                ),
-                workflow_id=workflow_id,
-                run_id=run_id,
-            )
+            terminal_matches.append((-idx, ref_ts, run_id, conclusion, status))
+            continue
         if (
             status == "completed"
             and conclusion in FULL_CI_DISPATCH_TERMINAL_RETRYABLE_CONCLUSIONS
         ):
-            ref_ts = _parse_iso_timestamp(run.get("updated_at"))
             if ref_ts is None:
-                ref_ts = created
-            if ref_ts is None:
-                if unknown_state is None:
-                    unknown_state = FullCiDispatchState(
-                        status=FULL_CI_STATUS_UNKNOWN,
-                        detail=(
-                            f"full CI run {run_id} for PR #{normalized.pr} "
-                            f"({normalized.head_sha[:12]}) ended as {conclusion} "
-                            "without a usable timestamp; refusing to assume cooldown elapsed"
+                unknown_matches.append(
+                    (
+                        None,
+                        FullCiDispatchState(
+                            status=FULL_CI_STATUS_UNKNOWN,
+                            detail=(
+                                f"full CI run {run_id} for PR #{normalized.pr} "
+                                f"({normalized.head_sha[:12]}) ended as {conclusion} "
+                                "without a usable timestamp; refusing to assume cooldown elapsed"
+                            ),
+                            workflow_id=workflow_id,
+                            run_id=run_id,
+                            run_status=status,
+                            run_conclusion=conclusion,
                         ),
-                        workflow_id=workflow_id,
-                        run_id=run_id,
                     )
+                )
                 continue
-            ref_age = max(0.0, current - ref_ts)
-            if ref_age < recent_min_interval_seconds:
-                return FullCiDispatchState(
-                    status=FULL_CI_STATUS_DISPATCHED,
+            terminal_matches.append((-idx, ref_ts, run_id, conclusion, status))
+            continue
+        unknown_matches.append(
+            (
+                ref_ts,
+                FullCiDispatchState(
+                    status=FULL_CI_STATUS_UNKNOWN,
                     detail=(
                         f"full CI run {run_id} for PR #{normalized.pr} "
-                        f"({normalized.head_sha[:12]}) ended as {conclusion} "
-                        f"{int(ref_age // 60)}m ago"
+                        f"({normalized.head_sha[:12]}) has unconfirmed state "
+                        f"(status={status or 'empty'}, conclusion={conclusion or 'empty'})"
                     ),
                     workflow_id=workflow_id,
                     run_id=run_id,
-                )
-            continue
-        if unknown_state is None:
-            unknown_state = FullCiDispatchState(
-                status=FULL_CI_STATUS_UNKNOWN,
-                detail=(
-                    f"full CI run {run_id} for PR #{normalized.pr} "
-                    f"({normalized.head_sha[:12]}) has unconfirmed state "
-                    f"(status={status or 'empty'}, conclusion={conclusion or 'empty'})"
+                    run_status=status,
+                    run_conclusion=conclusion,
                 ),
-                workflow_id=workflow_id,
-                run_id=run_id,
             )
-    if unknown_state is not None:
-        return unknown_state
+        )
+    if active_matches:
+        return max(active_matches, key=lambda item: item[0])[1]
     total_count = payload.get("total_count")
-    if (
+    is_truncated = (
         isinstance(total_count, int)
         and not isinstance(total_count, bool)
         and total_count > len(runs)
-    ):
+    )
+    latest_terminal: tuple[int, float | None, int | None, str, str] | None = None
+    terminal_timestamps_complete = True
+    if terminal_matches:
+        if len(terminal_matches) > 1 and any(item[1] is None for item in terminal_matches):
+            terminal_timestamps_complete = False
+        else:
+            latest_terminal = max(
+                terminal_matches,
+                key=lambda item: (
+                    item[1] if item[1] is not None else float("-inf"),
+                    item[2] if item[2] is not None else -1,
+                    item[0],
+                ),
+            )
+    if unknown_matches:
+        newest_success_beats_unknown = (
+            terminal_timestamps_complete
+            and latest_terminal is not None
+            and latest_terminal[3] == "success"
+            and latest_terminal[1] is not None
+            and all(u_ts is not None for u_ts, _ in unknown_matches)
+            and latest_terminal[1] > max(u_ts for u_ts, _ in unknown_matches if u_ts is not None)
+        )
+        if not newest_success_beats_unknown:
+            return unknown_matches[0][1]
+    if terminal_matches:
+        if not terminal_timestamps_complete or latest_terminal is None:
+            return FullCiDispatchState(
+                status=FULL_CI_STATUS_UNKNOWN,
+                detail=(
+                    f"multiple terminal full CI runs matched PR #{normalized.pr} "
+                    f"({normalized.head_sha[:12]}) without usable timestamps; "
+                    "refusing to determine latest outcome"
+                ),
+                workflow_id=workflow_id,
+            )
+        _, latest_ts, latest_run_id, latest_conclusion, latest_status = latest_terminal
+        if latest_conclusion == "success":
+            return FullCiDispatchState(
+                status=FULL_CI_STATUS_DISPATCHED,
+                detail=(
+                    f"dispatched full CI run {latest_run_id} for PR #{normalized.pr} "
+                    f"({normalized.head_sha[:12]}) already succeeded"
+                ),
+                workflow_id=workflow_id,
+                run_id=latest_run_id,
+                run_status=latest_status,
+                run_conclusion=latest_conclusion,
+            )
+        if latest_ts is None:
+            return FullCiDispatchState(
+                status=FULL_CI_STATUS_UNKNOWN,
+                detail=(
+                    f"full CI run {latest_run_id} for PR #{normalized.pr} "
+                    f"({normalized.head_sha[:12]}) ended as {latest_conclusion} "
+                    "without a usable timestamp; refusing to assume cooldown elapsed"
+                ),
+                workflow_id=workflow_id,
+                run_id=latest_run_id,
+                run_status=latest_status,
+                run_conclusion=latest_conclusion,
+            )
+        ref_age = max(0.0, current - latest_ts)
+        if ref_age < recent_min_interval_seconds:
+            return FullCiDispatchState(
+                status=FULL_CI_STATUS_DISPATCHED,
+                detail=(
+                    f"full CI run {latest_run_id} for PR #{normalized.pr} "
+                    f"({normalized.head_sha[:12]}) ended as {latest_conclusion} "
+                    f"{int(ref_age // 60)}m ago"
+                ),
+                workflow_id=workflow_id,
+                run_id=latest_run_id,
+                run_status=latest_status,
+                run_conclusion=latest_conclusion,
+            )
+        if is_truncated:
+            return FullCiDispatchState(
+                status=FULL_CI_STATUS_UNKNOWN,
+                detail=(
+                    f"Branch CI runs query returned {len(runs)} of {total_count} runs; "
+                    "refusing to assume not_dispatched"
+                ),
+                workflow_id=workflow_id,
+                run_id=latest_run_id,
+                run_status=latest_status,
+                run_conclusion=latest_conclusion,
+            )
+        return FullCiDispatchState(
+            status=FULL_CI_STATUS_NOT_DISPATCHED,
+            detail=(
+                f"confirmed no active/recent Branch CI dispatch for PR #{normalized.pr} "
+                f"({normalized.head_sha[:12]}); latest run {latest_run_id} ended as "
+                f"{latest_conclusion} {int(ref_age // 60)}m ago"
+            ),
+            workflow_id=workflow_id,
+            run_id=latest_run_id,
+            run_status=latest_status,
+            run_conclusion=latest_conclusion,
+        )
+    if is_truncated:
         return FullCiDispatchState(
             status=FULL_CI_STATUS_UNKNOWN,
             detail=(
