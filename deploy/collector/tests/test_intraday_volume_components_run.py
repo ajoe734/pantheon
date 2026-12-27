@@ -215,3 +215,36 @@ def test_cli_access_block_fails_without_output(tmp_path, monkeypatch, capsys):
     assert capsys.readouterr().out == ""
     assert [c["url"] for c in transport.calls] == [component_url("intraday_odd")]
     assert bundle_dirs(tmp_path / "host") == []
+
+
+@pytest.mark.parametrize("symbols, pattern", [
+    (["2330.TPEX"], "explicit symbol list"),
+    (["6488.TWO", "2330.TPEX"], "explicit symbol list"),
+    (["2330."], "invalid volume component symbol list"),
+    (["2330.TWSE", "2330."], "invalid volume component symbol list"),
+])
+def test_non_twse_or_empty_suffix_manual_run_makes_zero_requests(tmp_path, test_hasher, symbols, pattern):
+    transport = transport_with()
+    runner = make_runner(tmp_path / "host", transport, test_hasher)
+    with pytest.raises(CollectorConfigError, match=pattern):
+        run(runner, symbols)
+    assert transport.calls == [] and bundle_dirs(tmp_path / "host") == []
+
+
+def test_mixed_manual_run_fetches_twse_only(tmp_path, test_hasher):
+    transport = transport_with()
+    runner = make_runner(tmp_path / "host", transport, test_hasher)
+    outcome = run(runner, ["6488.TPEX", "2330.TWSE", "2330.TPEX"])
+    rows = [json.loads(line) for line in outcome.bundle.items_path.read_text(encoding="utf-8").splitlines()]
+    assert len(transport.calls) == 4
+    assert {r["symbol"] for r in rows} == {"2330"}
+
+
+@pytest.mark.parametrize("symbols", ["2330.TPEX", "2330."])
+def test_cli_refuses_non_twse_only_or_empty_suffix_without_fetching(tmp_path, monkeypatch, symbols):
+    transport = transport_with()
+    monkeypatch.setattr(runner_module, "LiveScraplingTransport", lambda: transport)
+    with pytest.raises(SystemExit) as refused:
+        cli.main(cli_args(tmp_path, "--symbols", symbols, *DATE_ARGS))
+    assert refused.value.code == 2
+    assert transport.calls == [] and bundle_dirs(tmp_path / "host") == []

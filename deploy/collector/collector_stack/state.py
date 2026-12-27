@@ -126,19 +126,70 @@ class SourceRuntimeState:
 
     @classmethod
     def from_dict(cls, source_id: str, data: Mapping[str, Any]) -> "SourceRuntimeState":
+        if "source_id" in data:
+            raw_sid = data["source_id"]
+            if not isinstance(raw_sid, str) or raw_sid != source_id:
+                raise ValueError(f"source_id mismatch: {raw_sid!r} != {source_id!r}")
+        if "consecutive_blocks" not in data:
+            consecutive_blocks = 0
+        else:
+            raw_cb = data["consecutive_blocks"]
+            if isinstance(raw_cb, bool) or not isinstance(raw_cb, int) or raw_cb < 0:
+                raise ValueError(f"invalid consecutive_blocks: {raw_cb!r}")
+            consecutive_blocks = raw_cb
+        if "paused" not in data:
+            paused = False
+        else:
+            raw_paused = data["paused"]
+            if not isinstance(raw_paused, bool):
+                raise ValueError(f"invalid paused flag: {raw_paused!r}")
+            paused = raw_paused
+        if "last_status" not in data:
+            last_status = "idle"
+        else:
+            raw_status = data["last_status"]
+            if not isinstance(raw_status, str) or not raw_status.strip():
+                raise ValueError(f"invalid last_status: {raw_status!r}")
+            last_status = raw_status
+        if "block_history" not in data:
+            block_history: list[str] = []
+        else:
+            raw_hist = data["block_history"]
+            if not isinstance(raw_hist, list) or not all(isinstance(x, str) and bool(x) for x in raw_hist):
+                raise ValueError(f"invalid block_history: {raw_hist!r}")
+            block_history = list(raw_hist)
+
+        def _opt_str(key: str) -> str | None:
+            if key not in data or data[key] is None:
+                return None
+            val = data[key]
+            if not isinstance(val, str) or not val.strip():
+                raise ValueError(f"invalid {key}: {val!r}")
+            return val
+
+        paused_reason = _opt_str("paused_reason")
+        paused_policy_hash = _opt_str("paused_policy_hash")
+        last_run_id = _opt_str("last_run_id")
+        last_run_at = _opt_str("last_run_at")
+        retry_at = _opt_str("retry_at")
+        if not paused and (
+            paused_reason is not None
+            or paused_policy_hash is not None
+            or retry_at is not None
+            or last_status == "paused"
+        ):
+            raise ValueError("inconsistent unpaused state")
         return cls(
             source_id=source_id,
-            consecutive_blocks=int(data.get("consecutive_blocks") or 0),
-            paused=bool(data.get("paused", False)),
-            paused_reason=str(data["paused_reason"]) if data.get("paused_reason") else None,
-            paused_policy_hash=(
-                str(data["paused_policy_hash"]) if data.get("paused_policy_hash") else None
-            ),
-            last_run_id=str(data["last_run_id"]) if data.get("last_run_id") else None,
-            last_run_at=str(data["last_run_at"]) if data.get("last_run_at") else None,
-            last_status=str(data.get("last_status") or "idle"),
-            block_history=[str(x) for x in (data.get("block_history") or [])],
-            retry_at=str(data["retry_at"]) if data.get("retry_at") else None,
+            consecutive_blocks=consecutive_blocks,
+            paused=paused,
+            paused_reason=paused_reason,
+            paused_policy_hash=paused_policy_hash,
+            last_run_id=last_run_id,
+            last_run_at=last_run_at,
+            last_status=last_status,
+            block_history=block_history,
+            retry_at=retry_at,
         )
 
 
@@ -214,11 +265,12 @@ class CollectorStateStore:
         now: datetime | None = None,
     ) -> SourceRuntimeState:
         data = self._load_all()
-        raw = data["sources"].get(source_id)
-        if raw is None:
-            raw = {}
-        elif not isinstance(raw, Mapping):
-            raise CollectorStateError(f"collector state entry for source {source_id!r} must be a JSON object")
+        if source_id not in data["sources"]:
+            raw: Mapping[str, Any] = {}
+        else:
+            raw = data["sources"][source_id]
+            if not isinstance(raw, Mapping):
+                raise CollectorStateError(f"collector state entry for source {source_id!r} must be a JSON object")
         try:
             state = SourceRuntimeState.from_dict(source_id, raw)
             if state.retry_at:
@@ -307,11 +359,18 @@ class CollectorStateStore:
 
     @_transaction
     def close_capture_state(self, source_id: str, trade_date: str) -> dict[str, Any]:
-        snapshot = self._load_all().get("close_capture", {}).get(source_id)
-        if snapshot is None:
+        close_capture = self._load_all().get("close_capture", {})
+        if source_id not in close_capture:
             return {}
+        snapshot = close_capture[source_id]
         if not isinstance(snapshot, Mapping):
             raise CollectorStateError(f"collector close_capture entry for {source_id!r} must be a JSON object")
+        if "attempt_count" in snapshot:
+            attempts = snapshot["attempt_count"]
+            if isinstance(attempts, bool) or not isinstance(attempts, int) or attempts < 0:
+                raise CollectorStateError(
+                    f"collector close_capture attempt_count for {source_id!r} is invalid: {attempts!r}"
+                )
         return dict(snapshot) if snapshot.get("trade_date") == trade_date else {}
 
     @_transaction
@@ -326,14 +385,14 @@ class CollectorStateStore:
 
     @staticmethod
     def _quota_count(quotas: Mapping[str, Any], quota_key: str, date_str: str) -> int:
-        by_date = quotas.get(quota_key)
-        if by_date is None:
+        if quota_key not in quotas:
             return 0
+        by_date = quotas[quota_key]
         if not isinstance(by_date, Mapping):
             raise CollectorStateError(f"collector quota entry for {quota_key!r} must be a JSON object")
-        raw = by_date.get(date_str)
-        if raw is None:
+        if date_str not in by_date:
             return 0
+        raw = by_date[date_str]
         if isinstance(raw, bool) or not isinstance(raw, int) or raw < 0:
             raise CollectorStateError(f"collector quota count for {quota_key!r}/{date_str!r} is invalid: {raw!r}")
         return raw

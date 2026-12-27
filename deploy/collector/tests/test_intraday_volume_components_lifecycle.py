@@ -962,3 +962,111 @@ def test_corrupt_collector_state_is_preserved_and_refuses_component_requests(
             started_at=at("18:20"), finished_at=at("18:20"))
     assert len(transport.calls) == calls_before
     assert state_file.read_bytes() == corrupt_bytes
+
+
+@pytest.mark.parametrize("field", ["quota_day_null", "quota_source_null"])
+def test_explicit_null_quota_refuses_manual_and_scheduled_runs(tmp_path, test_hasher, field):
+    from collector_stack.state import CollectorStateError
+
+    host, transport, runner = setup(tmp_path, test_hasher)
+    for n in range(6):
+        runner.run_volume_components(
+            run_id=f"volume-components-manual-{n}", dates=[DAY], symbols_filter=SYMBOLS,
+            started_at=at("17:00"), finished_at=at("17:00"))
+    assert len(transport.calls) == 24
+    state_file = host / "state" / "collector-state.json"
+    data = json.loads(state_file.read_text(encoding="utf-8"))
+    if field == "quota_day_null":
+        data["quotas"][KEY][DAY] = None
+    else:
+        data["quotas"][KEY] = None
+    state_file.write_text(json.dumps(data), encoding="utf-8")
+    corrupt_bytes = state_file.read_bytes()
+
+    restarted = make_runner(host, transport, test_hasher)
+    assert capture(restarted, "18:00") == "failed:CollectorStateError"
+    with pytest.raises(CollectorStateError):
+        restarted.run_volume_components(
+            run_id="volume-components-manual-after", dates=[DAY], symbols_filter=SYMBOLS,
+            started_at=at("18:00"), finished_at=at("18:00"))
+    assert len(transport.calls) == 24
+    assert state_file.read_bytes() == corrupt_bytes
+
+
+@pytest.mark.parametrize("field", [
+    "source_null", "paused_null", "consecutive_blocks_null",
+    "block_history_null", "last_status_null", "close_capture_null",
+])
+def test_explicit_null_429_pause_state_refuses_early_retry(tmp_path, test_hasher, field):
+    from collector_stack.state import CollectorStateError
+
+    transport = transport_with()
+    transport.register(component_url("intraday_odd"), "slow down", http_status=429,
+                       headers={"Retry-After": "172800"})
+    host, _, runner = setup(tmp_path, test_hasher, transport)
+    assert capture(runner, "18:00") == "gave_up"
+    assert len(transport.calls) == 1
+
+    state_file = host / "state" / "collector-state.json"
+    data = json.loads(state_file.read_text(encoding="utf-8"))
+    if field == "source_null":
+        data["sources"][KEY] = None
+    elif field == "paused_null":
+        data["sources"][KEY]["paused"] = None
+    elif field == "consecutive_blocks_null":
+        data["sources"][KEY]["consecutive_blocks"] = None
+    elif field == "block_history_null":
+        data["sources"][KEY]["block_history"] = None
+    elif field == "last_status_null":
+        data["sources"][KEY]["last_status"] = None
+    else:
+        data["close_capture"][KEY] = None
+    state_file.write_text(json.dumps(data), encoding="utf-8")
+    corrupt_bytes = state_file.read_bytes()
+
+    restarted = make_runner(host, transport, test_hasher)
+    assert capture(restarted, "18:00", "2026-12-23") == "failed:CollectorStateError"
+    expected_exc = runner_module.SourcePausedError if field == "close_capture_null" else CollectorStateError
+    with pytest.raises(expected_exc):
+        restarted.run_volume_components(
+            run_id="volume-components-manual-after", dates=["2026-12-23"], symbols_filter=SYMBOLS,
+            started_at=at("18:00", "2026-12-23"), finished_at=at("18:00", "2026-12-23"))
+    assert len(transport.calls) == 1
+    assert state_file.read_bytes() == corrupt_bytes
+
+
+@pytest.mark.parametrize("text, expected_problem, expected_outcome", [
+    ("2330.TPEX", "no_symbol_list", "not_configured"),
+    ("6488.TWO, 2330.TPEX", "no_symbol_list", "not_configured"),
+    ("2330.", "invalid_symbol_list", "failed:invalid_symbol_list"),
+    ("2330.TWSE, 2330.", "invalid_symbol_list", "failed:invalid_symbol_list"),
+    ("2330.TWSE.X", "invalid_symbol_list", "failed:invalid_symbol_list"),
+])
+def test_non_twse_only_or_empty_suffix_lists_make_zero_requests(
+        tmp_path, test_hasher, text, expected_problem, expected_outcome):
+    host, transport, runner = setup(tmp_path, test_hasher, symbols=text)
+    symbols, problem = load_volume_component_symbols(host)
+    assert (symbols, problem) == ([], expected_problem)
+    assert capture(runner, "18:00") == expected_outcome
+    assert transport.calls == [] and bundle_dirs(host) == []
+
+
+def test_mixed_market_list_keeps_twse_only_and_caps_at_200_twse(tmp_path, test_hasher):
+    host, transport, runner = setup(tmp_path, test_hasher, symbols="6488.TPEX, 2330.TWSE, 2330.TPEX, 0050.TW, 0050.TWO")
+    symbols, problem = load_volume_component_symbols(host)
+    assert (symbols, problem) == (["2330", "0050"], None)
+    assert capture(runner, "18:00") == "captured"
+    (bundle,) = bundle_dirs(host)
+    rows = [json.loads(line) for line in (bundle / "items.jsonl").read_text(encoding="utf-8").splitlines()]
+    assert {r["symbol"] for r in rows} == {"2330", "0050"}
+    assert {r["exchange"] for r in rows} == {"TWSE"}
+
+    tpex_codes = [f"{2000 + n}.TPEX" if n % 2 == 0 else f"{2000 + n}.TWO" for n in range(20)]
+    twse_codes = [f"{3000 + n}.TWSE" if n % 3 == 0 else (f"{3000 + n}.TW" if n % 3 == 1 else f"{3000 + n}")
+                  for n in range(205)]
+    cap_host = tmp_path / "cap"
+    list_symbols(cap_host, ",".join([*tpex_codes, *twse_codes]))
+    capped, problem = load_volume_component_symbols(cap_host)
+    assert problem is None
+    assert len(capped) == 200
+    assert capped == [f"{3000 + n}" for n in range(200)]

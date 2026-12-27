@@ -1246,3 +1246,112 @@ def test_cross_bundle_pull_shares_byte_reservation_across_admit_and_settle(tmp_p
     assert collector_bundle.sealed_component_cache(cache_a)
     assert collector_bundle.sealed_component_cache(cache_b)
     assert not any(r.startswith("collector_volume_components_") for r in done.observed["reasons"]), done.observed["reasons"]
+
+
+# ---- body consistency and malformed persisted field types (PR #9380 @6115991311) --------------------
+
+
+@pytest.mark.parametrize("tamper_both", [False, True], ids=["body_only", "body_and_normalized_row"])
+def test_body_only_tamper_on_committed_run_is_detected_and_preserved(tmp_path, monkeypatch, tamper_both):
+    root, host, adapter, _ = _setup_after_price(tmp_path, monkeypatch)
+    first = _deliver(adapter, root, run="accepted")
+    norm = root / "normalized" / "tw_price_daily_volume_components" / "date=2026-12-22" / "accepted.jsonl"
+    (raw,) = root.glob("raw/*/tw_price_daily_volume_components/date=2026-12-22/accepted.jsonl")
+    original_norm = norm.read_bytes()
+    original_raw = raw.read_bytes()
+    assert b"1112251" in original_norm
+
+    if tamper_both:
+        # Tamper both body and normalized_row in both run files; only the cached raw copy stays original.
+        tampered_norm = original_norm.replace(b"1112251", b"2112251")
+        tampered_raw = original_raw.replace(b"1112251", b"2112251")
+        raw.write_bytes(tampered_raw)
+    else:
+        # Exact Codex2 reproduction: change only metadata.body's first 1112251 -> 2112251.
+        tampered_norm = original_norm.replace(b"1112251", b"2112251", 1)
+    norm.write_bytes(tampered_norm)
+
+    assert "2026-12-22/accepted" in collector_bundle._damaged_component_runs(root)
+    idle = _deliver(adapter, root, cursor=first.next_cursor, run="idle")
+    assert idle.observed["health_state"] == "degraded"
+    assert "collector_volume_components_run_damaged:1" in idle.observed["reasons"]
+    assert not list(root.rglob("*.damaged"))
+    assert norm.read_bytes() == tampered_norm
+
+    _publish_price_again(host)
+    price = _deliver(adapter, root, cursor=idle.next_cursor, run="price-after")
+    assert price.records and price.next_cursor.endswith("close-2026-12-22-1440-later")
+    assert price.observed["health_state"] == "degraded"
+    assert "collector_volume_components_run_damaged:1" in price.observed["reasons"]
+
+    _restart()
+    after_restart = _deliver(_adapter(host, root), root, cursor=price.next_cursor, run="idle-restarted")
+    assert after_restart.observed["health_state"] == "degraded"
+    assert "collector_volume_components_run_damaged:1" in after_restart.observed["reasons"]
+
+    norm.write_bytes(original_norm)
+    raw.write_bytes(original_raw)
+    healed = _deliver(_adapter(host, root), root, cursor=price.next_cursor, run="idle-healed")
+    assert healed.observed["health_state"] == "healthy", healed.observed["reasons"]
+
+
+def test_body_only_tamper_on_uncommitted_run_is_replayed_and_keeps_5pct_gap_fail(tmp_path, monkeypatch):
+    root, host, adapter, cursor = _setup_after_price(tmp_path, monkeypatch)
+    no_pin = tmp_path / "no-pins.json"
+    no_pin.write_text(json.dumps({"note": "nothing pinned"}), encoding="utf-8")
+    monkeypatch.setenv("SOURCE_INGEST_PIN_EVIDENCE_PATHS", str(no_pin))
+    with deferred_collector_acknowledgement():
+        _ingest(adapter, root, cursor=cursor, run="unacked")
+    gc.collect()
+    norm = root / "normalized" / "tw_price_daily_volume_components" / "date=2026-12-22" / "unacked.jsonl"
+    norm.write_bytes(norm.read_bytes().replace(b"1112251", b"2112251", 1))
+
+    replayed = _deliver(_adapter(host, root), root, cursor=cursor, run="replayed")
+    assert len(list(root.rglob("*.damaged"))) == 2
+    assert len(replayed.records) == 8
+    store = _odd_lot_case(root, "2330", minute=20824000)
+    verdict = _judge(root, store, "2330")
+    assert verdict.outcome == "fail"
+    assert verdict.source_refs["volume_basis"]["comparable_volume"] == "21921000"
+
+
+@pytest.mark.parametrize("cadence", [0, 1800])
+@pytest.mark.parametrize("fault", ["metadata_str", "normalized_row_str", "item_sha_list"])
+def test_malformed_field_types_in_normalized_run_degrade_without_blocking_prices(
+        tmp_path, monkeypatch, cadence, fault):
+    root, host, adapter, _ = _setup_after_price(tmp_path, monkeypatch)
+    adapter = replace(adapter, cadence_seconds=cadence)
+    first = _deliver(adapter, root, run="accepted")
+    norm = root / "normalized" / "tw_price_daily_volume_components" / "date=2026-12-22" / "accepted.jsonl"
+    lines = norm.read_text(encoding="utf-8").splitlines()
+    rec = json.loads(lines[0])
+    if fault == "metadata_str":
+        rec["metadata"] = "bad"
+    elif fault == "normalized_row_str":
+        rec["metadata"]["normalized_row"] = "bad"
+    else:
+        rec["metadata"]["normalized_row"]["item_content_sha256"] = ["bad"]
+    lines[0] = json.dumps(rec, sort_keys=True)
+    corrupt_bytes = ("\n".join(lines) + "\n").encode("utf-8")
+    norm.write_bytes(corrupt_bytes)
+
+    _publish_components(host, _items(), run_id=LATER)
+    _host_status(host)
+    _publish_price_again(host)
+
+    pull1 = _deliver(adapter, root, cursor=first.next_cursor, run="pull-1")
+    pull2 = _deliver(adapter, root, cursor=pull1.next_cursor, run="pull-2")
+    assert norm.read_bytes() == corrupt_bytes
+    assert not list(root.rglob("*.damaged"))
+    assert pull1.observed["health_state"] == "degraded"
+    assert pull2.observed["health_state"] == "degraded"
+    assert "collector_volume_components_run_damaged:1" in pull1.observed["reasons"]
+    assert "collector_volume_components_run_damaged:1" in pull2.observed["reasons"]
+    assert any(p.next_cursor and p.next_cursor.endswith("close-2026-12-22-1440-later") for p in (pull1, pull2))
+    assert any(p.records for p in (pull1, pull2))
+
+    _restart()
+    restarted = replace(_adapter(host, root), cadence_seconds=cadence)
+    idle = _deliver(restarted, root, cursor=pull2.next_cursor, run="idle-restarted")
+    assert idle.observed["health_state"] == "degraded"
+    assert "collector_volume_components_run_damaged:1" in idle.observed["reasons"]

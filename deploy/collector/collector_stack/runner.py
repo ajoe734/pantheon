@@ -620,10 +620,13 @@ class CollectorRunner:
         ``clock_start`` is the monotonic reading at the moment ``finished_at`` names, so a refusal is
         dated when it arrived, after any earlier work of the same tick.
         """
-        symbols = [str(s).strip() for s in symbols_filter or () if str(s).strip()]
+        raw_tokens = [str(s).strip() for s in symbols_filter or () if str(s).strip()]
+        symbols, problem = parse_volume_component_symbols(raw_tokens)
+        if problem == "invalid_symbol_list":
+            raise CollectorConfigError("invalid volume component symbol list")
         if not symbols:
             raise CollectorConfigError("volume components require an explicit symbol list")
-        if len(set(symbols)) > VOLUME_COMPONENTS_MAX_SYMBOLS:
+        if len(symbols) > VOLUME_COMPONENTS_MAX_SYMBOLS:
             raise CollectorConfigError(f"volume components accept at most {VOLUME_COMPONENTS_MAX_SYMBOLS} symbols")
         if not run_id.startswith(VOLUME_COMPONENTS_RUN_PREFIX):
             raise CollectorConfigError(f"volume components run_id must start with {VOLUME_COMPONENTS_RUN_PREFIX!r}")
@@ -1270,10 +1273,42 @@ VOLUME_COMPONENTS_SYMBOLS_FILE = Path("state") / "volume-component-symbols.txt"
 VOLUME_COMPONENTS_SYMBOLS_MAX_BYTES = 16 * 1024
 VOLUME_COMPONENTS_LEDGER = "volume-components"
 _SYMBOL_RE = re.compile(r"[0-9A-Z]{4,6}")
+_TWSE_VOLUME_VENUES = frozenset({"TW", "TWSE"})
+_NON_TWSE_VOLUME_VENUES = frozenset({"TWO", "TPEX"})
+
+
+def parse_volume_component_symbols(tokens: Iterable[str]) -> tuple[list[str], str | None]:
+    """Validate and filter tokens to unique bare TWSE codes.
+
+    Bare codes and ``.TW``/``.TWSE`` are kept. ``.TWO``/``.TPEX`` are valid non-TWSE entries and
+    are skipped so TWSE reports are never fetched for them. Empty suffixes (e.g. ``2330.``) and
+    unknown or malformed entries return ``([], 'invalid_symbol_list')``.
+    """
+    codes: list[str] = []
+    for raw in tokens:
+        token = str(raw).strip().upper()
+        if not token:
+            continue
+        code, sep, venue = token.partition(".")
+        if not _SYMBOL_RE.fullmatch(code):
+            return [], "invalid_symbol_list"
+        if sep:
+            if not venue:
+                return [], "invalid_symbol_list"
+            if venue in _TWSE_VOLUME_VENUES:
+                codes.append(code)
+            elif venue in _NON_TWSE_VOLUME_VENUES:
+                continue
+            else:
+                return [], "invalid_symbol_list"
+        else:
+            codes.append(code)
+    codes = list(dict.fromkeys(codes))
+    return codes, None if codes else "no_symbol_list"
 
 
 def load_volume_component_symbols(root: Path) -> tuple[list[str], str | None]:
-    """(symbols, problem) from the host's list: comma or whitespace separated, first 200 kept."""
+    """(symbols, problem) from the host's list: comma or whitespace separated, first 200 TWSE kept."""
     path = root / VOLUME_COMPONENTS_SYMBOLS_FILE
     try:
         with path.open("rb") as handle:
@@ -1285,16 +1320,10 @@ def load_volume_component_symbols(root: Path) -> tuple[list[str], str | None]:
         return [], "invalid_symbol_list"
     if len(data) > VOLUME_COMPONENTS_SYMBOLS_MAX_BYTES:
         return [], "invalid_symbol_list"
-    codes = []
-    for token in re.split(r"[\s,]+", text.strip().upper()):
-        if not token:
-            continue
-        code, _, venue = token.partition(".")
-        if not _SYMBOL_RE.fullmatch(code) or venue not in {"", "TW", "TWSE", "TWO", "TPEX"}:
-            return [], "invalid_symbol_list"
-        codes.append(code)
-    codes = list(dict.fromkeys(codes))[:VOLUME_COMPONENTS_MAX_SYMBOLS]
-    return codes, None if codes else "no_symbol_list"
+    codes, problem = parse_volume_component_symbols(re.split(r"[\s,]+", text.strip()))
+    if problem is not None:
+        return [], problem
+    return codes[:VOLUME_COMPONENTS_MAX_SYMBOLS], None
 
 
 def _verify_daily_component_bundle(bundle_dir: Path, run_id: str, trade_date: str) -> dict[str, Any]:

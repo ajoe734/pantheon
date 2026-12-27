@@ -30,7 +30,12 @@ from .backfill import (
 from .bundle import pack_bundles, prune_bundles, utc_iso
 from .config import DEFAULT_POLICY_PATH, CollectorConfig, load_collector_config
 from .privacy import AuthorHasher
-from .runner import VOLUME_COMPONENTS_RUN_PREFIX, VOLUME_COMPONENTS_SOURCE, CollectorRunner
+from .runner import (
+    VOLUME_COMPONENTS_RUN_PREFIX,
+    VOLUME_COMPONENTS_SOURCE,
+    CollectorRunner,
+    parse_volume_component_symbols,
+)
 from .spiders import TWSE_VOLUME_COMPONENT_REPORTS
 
 
@@ -96,7 +101,11 @@ def _run_volume_components(parser: argparse.ArgumentParser, args: argparse.Names
                            config: CollectorConfig) -> int:
     if args.source != VOLUME_COMPONENTS_SOURCE:
         parser.error(f"--volume-components is only supported for {VOLUME_COMPONENTS_SOURCE}")
-    symbols = [s.strip().upper().removesuffix(".TWSE") for s in (args.symbols or "").split(",") if s.strip()]
+    symbols, problem = parse_volume_component_symbols(
+        [s.strip() for s in (args.symbols or "").split(",") if s.strip()]
+    )
+    if problem == "invalid_symbol_list":
+        parser.error("--volume-components received invalid --symbols; no request was made")
     if not symbols:
         parser.error("--volume-components requires --symbols; the whole market is never collected")
     if args.start_month or args.end_month or not (args.start_date or args.trading_days):
