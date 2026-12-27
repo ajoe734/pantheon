@@ -139,7 +139,7 @@ def missing_pr_safety_fields(pr: Mapping[str, Any]) -> tuple[str, ...]:
 
 _CHECK_RUN_ID_RE = re.compile(r"/actions/runs/(\d+)(?:/|$)")
 PR_CACHE_SCHEMA = "pantheon-auto-integrator-pr-cache/v1"
-DEFAULT_PR_CACHE_FILE = ".orchestrator/auto-integrator-pr-cache.json"
+DEFAULT_PR_CACHE_FILE = ".orchestrator/worker-runtime/auto-integrator-pr-cache.json"
 PR_CACHE_MAX_ENTRIES = 64
 PR_CACHE_MAX_WORKFLOW_IDS = 32
 PR_CACHE_MAX_BYTES = 131072

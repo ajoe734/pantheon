@@ -4,13 +4,23 @@
   "owner": "Antigravity",
   "reviewer": "Codex",
   "problem_register_class": "RC1 WP1.3 transient/quota GitHub API (docs/operations/problem-register.md line 1192)",
-  "base_sha": "de2b309fbc440222bdbf4b0faf10623ead64ea2f",
+  "base_sha": "b9672a7477c6f9f4eabbe8cbcb8bbcc8c2ca300a",
   "reopen_review_addressed": {
     "pr": 9422,
     "prior_reopen_d509a421929a": "6 fixes: (1) complete pre-merge safety fields (url/isDraft/autoMergeRequest) with gh pr view fallback and fail-closed revalidate_before_merge; (2) body-verified ETag seeding, check-runs-first short-circuit, update_gate_check never extending 30m cached_at TTL; (3) event/run-scoped latest_check_runs + _fetch_rollup_graphql_details covering #1265 both orders and same-event reruns; (4) redacted secret patterns, safe enum dev_supervisor error categories, event-time worker filtering separating unlocatable_boundary_calls, indicative-only snapshot labeling; (5) PR_CACHE_MAX_WORKFLOW_IDS=32, _safe_cache_timestamp, drop-on-load, idle 6h prune, 131072 B cap; (6) _integrate_candidate_body wrapper + test placement for 0-conflict PR #9399 composition.",
     "current_reopen_a3d5d5a2de2f": "3 fixes: (1) trimmed evidence.json well under Runtime mirror guard 400-line diff_budget.py cap by compacting historical 2h/8h blocks, merging overlapping cost-model sections, and removing duplicate prose; (2) changed 1,063 local calls wording from 'confirmed' to 'modeled' in problem-register.md and evidence.json; (3) separated REST vs GraphQL quota-cost accounting, explicitly stating checks_pending 304 GraphQL savings do NOT offset the initial +3 REST seed on the REST pool.",
-    "ci_red_return_a381259da8c0": "Fixed Smoke acceptance failure in test_supervisor.AutoIntegratorUnblockAuthorityTests (run 52049958074 job 160961864550): mapped non-allowlisted final-pr-incomplete and final-pr-not-open literals in revalidate_before_merge to canonical unblock_contract.REASONS values (final-pr-refresh-failed for incomplete/malformed safety fields or empty state; final-pr-missing for non-OPEN state), synced origin/dev de2b309fbc44, and added unblock_contract.REASONS membership plus end-to-end open_unblock=True assertions in test_auto_integrator.py."
+    "ci_red_return_a381259da8c0": "Fixed Smoke acceptance failure in test_supervisor.AutoIntegratorUnblockAuthorityTests (run 52049958074 job 160961864550): mapped non-allowlisted final-pr-incomplete and final-pr-not-open literals in revalidate_before_merge to canonical unblock_contract.REASONS values (final-pr-refresh-failed for incomplete/malformed safety fields or empty state; final-pr-missing for non-OPEN state), synced origin/dev de2b309fbc44, and added unblock_contract.REASONS membership plus end-to-end open_unblock=True assertions in test_auto_integrator.py.",
+    "ci_red_return_35557fb9f5d7": "CI run 52067703125 on 35557fb9f5d7 passed Smoke acceptance, Commit trailers, Runtime mirror guard, Test sweep (shard 0/1/2), Service suites (postgres/heavy installs/misc), Research suite, and Pantheon canonical review gate; only Service suites (runtime) (job 161032659563) failed due to an unrelated 1s wall-clock flake in services/telemetry/test_runtime_summary_projection.py:339 (age_seconds 2157355 != 2157354), recorded in residual_findings_outside_scope. Resolved Codex residual finding from 35557fb9f5d7 by moving DEFAULT_PR_CACHE_FILE to .orchestrator/worker-runtime/auto-integrator-pr-cache.json (ignored by .gitignore:35) with unit test coverage. Synced origin/dev b9672a7477c6 and re-verified 0-conflict merge-tree with PR #9399 (e8da3ba0d244)."
   },
+  "residual_findings_outside_scope": [
+    {
+      "area": "services/telemetry",
+      "location": "services/telemetry/test_runtime_summary_projection.py:339 (age_seconds computed at services/telemetry/runtime_summary.py:3081)",
+      "test": "TestPaperAccountSummaryCarry.test_replacement_is_refused_unless_the_incoming_book_lineage_proves_the_previous_binding (case='foreign_tenant')",
+      "observed_in": "PR #9422 CI run 52067703125 job 161032659563 (head 35557fb9f5d7)",
+      "detail": "1-second wall-clock boundary flake: age_seconds ticked from 2157354 to 2157355 between before=store.get(...) and after=store.get(...). Left untouched as outside GITHUB-API-QUOTA-BUDGET-20261227 scope; coordinator should attach to the telemetry test-flakiness/clock-injection class."
+    }
+  ],
   "peer_coordination": {
     "task_id": "CI-FAST-BEFORE-REVIEW-FULL-AFTER-APPROVAL-20261227",
     "pr": 9399,
@@ -231,28 +241,29 @@
   },
   "runtime_budgets": [
     {
-      "name": "Auto-integrator PR observation cache (<status_root>/.orchestrator/auto-integrator-pr-cache.json)",
+      "name": "Auto-integrator PR observation cache (<status_root>/.orchestrator/worker-runtime/auto-integrator-pr-cache.json)",
       "owner": "development-tooling (scripts/git/auto_integrator.py PrObservationCache)",
       "kind": "development_host_cache_file",
-      "pattern": "<status_root>/.orchestrator/auto-integrator-pr-cache.json",
+      "pattern": "<status_root>/.orchestrator/worker-runtime/auto-integrator-pr-cache.json",
       "cadence": "updated at most once per cron --execute run (every 5 min) when dirty OR expired/over-cap (incl. idle runs after 21601s)",
       "hosted_count_and_bytes": "1 file on dev host, <= 64 PR entries, <= 32 workflow_id entries, <= 131072 bytes (128 KiB)",
       "growth_per_day": "0 B steady-state (atomic overwrite in place; bounded LRU + retention prune + byte cap)",
       "enforced_cap": "PR_CACHE_MAX_ENTRIES = 64; PR_CACHE_MAX_WORKFLOW_IDS = 32; PR_CACHE_MAX_BYTES = 131072 (128 KiB)",
-      "retention_and_cleanup": "PR_CACHE_WAITING_TTL_SECONDS = 1800s (never extended by 304); PR_CACHE_ENTRY_RETENTION_SECONDS = 21600s and PR_CACHE_WORKFLOW_ID_TTL_SECONDS = 21600s pruned every save() incl. idle runs; bad JSON/cached_at dropped on load (fail open); evicted on blocked/missing/target-branch change; mode 0600, atomic replace, no credentials",
+      "retention_and_cleanup": "Lives under git-ignored .orchestrator/worker-runtime/ (.gitignore:35); PR_CACHE_WAITING_TTL_SECONDS = 1800s (never extended by 304); PR_CACHE_ENTRY_RETENTION_SECONDS = 21600s and PR_CACHE_WORKFLOW_ID_TTL_SECONDS = 21600s pruned every save() incl. idle runs; bad JSON/cached_at dropped on load (fail open); evicted on blocked/missing/target-branch change; mode 0600, atomic replace, no credentials",
       "bound_proof": { "file": "scripts/git/auto_integrator.py", "contains": "PR_CACHE_MAX_BYTES = 131072" }
     }
   ],
   "verification": {
     "status": "passed",
     "commands": [
-      "PYTHONPATH=.orchestrator python3 -m unittest test_supervisor.AutoIntegratorUnblockAuthorityTests -> Ran 29 tests in 10.480s, OK (exit 0)",
-      "pytest -q scripts/test_measure_github_api_usage.py scripts/git/test_auto_integrator.py scripts/test_run_auto_integrator.py scripts/test_auto_integrator_install.py -> 228 passed, 722 subtests passed in 16.29s (exit 0)",
-      "git merge-tree --write-tree e8da3ba0d244cb4aceeb8838c24a1fc95c1eee3f HEAD -> 3e690bed509a81d531b44d3a27cce5ef46275fce (0 conflicts pre-evidence commit)",
+      "PYTHONPATH=.orchestrator $PANTHEON_PY -m unittest test_supervisor.AutoIntegratorUnblockAuthorityTests -> Ran 29 tests in 12.982s, OK (exit 0)",
+      "$PANTHEON_PY -m pytest -q scripts/test_measure_github_api_usage.py scripts/git/test_auto_integrator.py scripts/test_run_auto_integrator.py scripts/test_auto_integrator_install.py -> 229 passed, 722 subtests passed in 22.37s (exit 0)",
+      "git check-ignore -v .orchestrator/worker-runtime/auto-integrator-pr-cache.json -> .gitignore:35:.orchestrator/worker-runtime/ (exit 0)",
+      "git merge-tree --write-tree e8da3ba0d244cb4aceeb8838c24a1fc95c1eee3f HEAD -> re-verified post-commit (0 conflicts; see handoff)",
       "python3 scripts/check_test_wall_clock.py check -> test wall-clock check: ok (exit 0)",
-      "git diff --name-status origin/dev | python3 scripts/check_staged_generated_files.py --diff-name-status -> exit 0",
-      "git diff --check origin/dev -> exit 0",
-      "evidence.json line count -> 259 lines (<= 400 diff_budget.py cap)",
+      "git diff --name-status origin/dev...HEAD | python3 scripts/check_staged_generated_files.py --diff-name-status -> exit 0",
+      "git diff --check origin/dev...HEAD -> exit 0",
+      "evidence.json line count -> 270 lines (<= 400 diff_budget.py cap)",
       "python3 scripts/measure_github_api_usage.py --start-ts 2026-12-27T01:05:00Z --end-ts 2026-12-27T02:35:00Z --include-rate-limit --json -> exit 0, 0 persistent writes, credentials_logged=false"
     ]
   }

@@ -8443,6 +8443,28 @@ class GitHubApiQuotaBudgetTests(unittest.TestCase):
             bad_cache.invalidate_target_branch("ajoe734/pantheon", "dev")
             self.assertEqual(bad_cache.entries, {})
 
+    def test_default_pr_cache_file_lives_under_gitignored_worker_runtime(self) -> None:
+        self.assertEqual(
+            auto_integrator.DEFAULT_PR_CACHE_FILE,
+            ".orchestrator/worker-runtime/auto-integrator-pr-cache.json",
+        )
+        self.assertEqual(
+            Path(auto_integrator.DEFAULT_PR_CACHE_FILE).parts[:2],
+            (".orchestrator", "worker-runtime"),
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            cache_path = Path(tmp) / auto_integrator.DEFAULT_PR_CACHE_FILE
+            self.assertFalse(cache_path.parent.exists())
+            cache = auto_integrator.PrObservationCache(cache_path, now_fn=lambda: 5000.0)
+            cache.set_workflow_id("ajoe734/pantheon", "12345")
+            cache.save()
+            self.assertTrue(cache_path.parent.is_dir())
+            self.assertTrue(cache_path.is_file())
+            self.assertEqual(cache_path.stat().st_mode & 0o777, 0o600)
+            saved = json.loads(cache_path.read_text(encoding="utf-8"))
+            self.assertEqual(saved["schema"], auto_integrator.PR_CACHE_SCHEMA)
+            self.assertEqual(saved["workflow_ids"]["ajoe734/pantheon"]["workflow_id"], "12345")
+
 
 class MakeIntegratorTagLookupTests(unittest.TestCase):
     def test_lookup_returns_none_on_404(self) -> None:
