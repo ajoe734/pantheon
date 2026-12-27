@@ -6,8 +6,8 @@
   "delivery_state": "review_round_3_fixes_ready_for_codex",
   "branch": "task/TW-CHIP-REFRESH-NONTRADING-DAY-CATCHUP-20261227",
   "anchor_commit": "8c1b73b1f4",
-  "base_dev_sha": "de2b309fbc440222bdbf4b0faf10623ead64ea2f",
-  "merge_commit_with_dev": "784259acfd",
+  "base_dev_sha": "673399504f",
+  "merge_commit_with_dev": "b525ca3b63",
   "register_attachment": {
     "file": "docs/operations/problem-register.md",
     "lines": "see docs/operations/problem-register.md rows carried from the previous round; not edited in this round",
@@ -301,6 +301,7 @@
         "command": "pytest scripts/test_source_ingest_deploy_diagnostics_contract.py",
         "result": "55 passed, 1 failed: test_named_component_dump hit its 30s subprocess timeout at load about 20. Function untouched; with that timeout raised locally only, the subprocess took 37.5s and passed"
       }
-    ]
+    ],
+    "post_merge_check": "after merging origin/dev (no overlapping files): full_market + publication_schedule + size bounds 137 passed; required CI on the new head is not yet verified"
   }
 }
