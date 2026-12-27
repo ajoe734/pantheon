@@ -4,7 +4,7 @@
   "owner": "Antigravity",
   "reviewer": "Codex2",
   "target": "dev",
-  "tested_base": "e16db5cb65f77eef7d25de47d42f7e8f01f601e5",
+  "tested_base": "bb119806bf753d6768a02de5cce6270425b2d23b",
   "includes_prerequisite": {
     "task_id": "PERSONA-MEETING-ORIGINAL-SOURCE-RECOVERY-20261226",
     "pr": 9404,
@@ -12,6 +12,9 @@
     "prior_citation_pr": 9361
   },
   "anchor_commit": "4e4b1b5de8e640743d6dd03f3695f247b1f6ea95",
+  "prior_reviewed_head": "97c83914905f6ffe4352b11c878075b725ea588e",
+  "merge_dev_commit": "a48510a2f1eb00d64cc50ec54329c84fbc7b40ff",
+  "review_fix_commit": "30d035fb9d870b1fca7ef918d678478e64ba32e5",
   "before": {
     "reproduced_conflicts_on_base": [
       {
@@ -23,35 +26,18 @@
         "observed": "sessions_spawn/sessions_yield/announce — conflicts with services/openclaw-gateway-adapter/persona_tool_broker.py:172-174 (_TOOL_CALL_DISALLOWED_TARGETS contains \"sessions_yield\")"
       },
       {
-        "surface": "services/persona/persona_cycle_controller.py:848 (_render_case_file_prompt, projected=False and projected=True)",
+        "surface": "services/persona/persona_cycle_controller.py:847 (_render_case_file_prompt, projected=False and projected=True)",
         "observed": "(or canonical_ref values returned to you by the memory tools)"
       },
       {
-        "surface": "services/persona/persona_cycle_controller.py:1354 (_revision_prompt_suffix, projected=False and projected=True)",
+        "surface": "services/persona/persona_cycle_controller.py:1392 (_revision_prompt_suffix, projected=False and projected=True)",
         "observed": "citing only item_id values from that proposal's own case file, or none_applicable_reason"
       }
     ],
-    "verifier_contract_already_accepted_same_run_canonical_ids": {
-      "returned_ids": [
-        "market_snapshot:ms-1",
-        "persona_memory:pm-1",
-        "quantlib_artifact:ql-1",
-        "research_note:note-1",
-        "research_ticket:rt-1",
-        "result_digest:rd-1",
-        "vectorbt_run:vb-1"
-      ],
-      "cited_tools": [
-        "market_data_get_snapshot",
-        "pricing_run_analytics",
-        "read_action_evidence_segment",
-        "research_backtest_run"
-      ],
-      "cited_native_targets": [
-        "research_backtest_run"
-      ],
-      "note": "output_from_tool_record, check_case_file_citations, check_proposal_citations, _record_tool_use, and _record_tool_citations already accept same-run verified canonical_ids across draft and revision without modifying broker or governance rules."
-    },
+    "codex2_pr9423_reopen_findings": [
+      "Finding 1: _record_tool_use and _record_tool_citations intersected raw segment IDs with top-level case_file_item_ids/evidence_refs across proposals, allowing unrelated-ticket segment reads to credit read_action_evidence_segment and v3_tool_search on meeting_action proposals.",
+      "Finding 2: build_brokered_cycle_prompt:86 and _render_case_file_prompt:847 still said \"from this run's\" while _revision_prompt_suffix:1392 allowed \"this cycle's\" draft/revision calls."
+    ],
     "baseline_bytes": {
       "build_brokered_cycle_prompt_p_m": 5859,
       "build_brokered_cycle_prompt_exp_without": 5911,
@@ -69,37 +55,38 @@
   },
   "after": {
     "changes": [
-      "integrations/openclaw/persona_ooda_runtime.py (build_brokered_cycle_prompt): aligned Tools citation line to allow exact relied-on CaseFile item_id or verified owner canonical_ref/canonical_ids from this run's successful memory, segment, or authorized research calls, explicitly excluding inputs, tool names, other tickets, failed/unused outputs, and dummy calls/citations while preserving none_applicable_reason.",
-      "integrations/openclaw/persona_ooda_runtime.py (build_brokered_cycle_prompt): removed sessions_yield from tool_call guidance while preserving optional sessions_spawn, native announce, verified artifact/source/version/checksum/ticket binding readback, and autonomous delegation; trimmed redundant consult_request phrasing for net negative byte delta.",
-      "services/persona/persona_cycle_controller.py (_render_case_file_prompt): aligned CaseFile header (both raw and projected) to match the same-run verified owner canonical_ref/canonical_ids contract.",
-      "services/persona/persona_cycle_controller.py (_revision_prompt_suffix): aligned Revision header (both raw and projected) to allow relied-on proposal case item_id or verified owner canonical_ref/canonical_ids from this cycle's successful draft/revision calls, or none_applicable_reason.",
-      "integrations/openclaw/test_persona_ooda_runtime.py: removed sessions_yield from required_p0c with negative assertion, added test_brokered_prompt_guides_verified_tool_citations_and_removes_sessions_yield_ambiguity.",
-      "services/persona/test_persona_cycle_controller.py: updated neutral_turn exact pre-projection raw byte pins (115531->115467, 115746->115682) keeping strict == assertions, added positive/negative regressions covering draft+revision continuity, other-turn/unrelated-ticket/refused/quarantined/unused/tool-name rejections, and 65536 B draft/preview/revision budget preservation.",
-      "docs/operations/problem-register.md: appended concise instance note to R1 row (L1534) only."
+      "integrations/openclaw/persona_ooda_runtime.py:86 (build_brokered_cycle_prompt): aligned Tools citation line to allow exact relied-on CaseFile item_id or verified owner canonical_ref/canonical_ids from this cycle's successful memory, segment, or authorized research calls, excluding inputs, tool names, other tickets, failed/unused outputs, and dummy calls/citations while preserving none_applicable_reason.",
+      "integrations/openclaw/persona_ooda_runtime.py:98 (build_brokered_cycle_prompt): removed sessions_yield from tool_call guidance while preserving optional sessions_spawn, native announce, verified artifact/source/version/checksum/ticket binding readback, and autonomous delegation.",
+      "services/persona/persona_cycle_controller.py:822,847 (_render_case_file_prompt): aligned CaseFile header (raw and projected) to \"from this cycle's successful memory, segment, or authorized research calls\".",
+      "services/persona/persona_cycle_controller.py:1392 (_revision_prompt_suffix): aligned Revision header (raw and projected) to \"this cycle's successful draft/revision calls\" with per-proposal case-file restriction and none_applicable_reason; all 3 sections in full raw/projected revision prompts now consistently use \"this cycle's\".",
+      "services/persona/persona_cycle_controller.py:1077-1228 (_record_tool_use, _proposal_segment_citations, _record_tool_citations): added _SEGMENT_TICKET_SENTINEL and _SEGMENT_DIRECT_SENTINEL, filtered NUL bytes, stored segment IDs strictly under sentinels (not raw IDs), and matched each meeting_action proposal's top-level and structured citations against its own ticket_id before aggregation while keeping non-meeting_action direct citations, matching-ticket positive cases, revision recomputation, and autonomous non-invocation.",
+      "integrations/openclaw/test_persona_ooda_runtime.py: forbade \"from this run's\" across all 6 prompt variants, asserted \"from this cycle's\" count >= 3 on full raw/projected revision prompts alongside \"from that proposal's case file\" and \"none_applicable_reason\", removed trailing EOF blank line.",
+      "services/persona/test_persona_cycle_controller.py: updated exact neutral_turn pre-projection pins (115531->115471, 115746->115686), added full-revision \"this cycle's\" + per-proposal case-file + mutual-exclusion assertions, added real-broker replay test test_meeting_action_segment_citation_requires_per_proposal_ticket_pairing (4 negative cases, cross-proposal non-leakage, 4 matching-ticket top-level positives + structured full note a, non-meeting_action direct citation, revision removal, autonomous non-invocation), removed trailing EOF blank line.",
+      "docs/operations/problem-register.md: updated R1 row (L1534) concise instance note including persona_agent_sync.py:895 coordination with GRANTED-MCP-DISCOVERY."
     ],
     "byte_deltas": {
-      "build_brokered_cycle_prompt": -3,
-      "render_case_file_prompt": -64,
+      "build_brokered_cycle_prompt": -1,
+      "render_case_file_prompt": -60,
       "revision_prompt_suffix": -3,
-      "full_revision_prompt": -67
+      "full_revision_prompt": -63
     },
     "measured_bytes": {
-      "build_brokered_cycle_prompt_p_m": 5856,
-      "build_brokered_cycle_prompt_exp_without": 5908,
-      "build_brokered_cycle_prompt_r1_tw": 5891,
-      "neutral_turn_day_11_raw": 115467,
-      "neutral_turn_day_14_raw": 115682,
+      "build_brokered_cycle_prompt_p_m": 5858,
+      "build_brokered_cycle_prompt_exp_without": 5910,
+      "build_brokered_cycle_prompt_r1_tw": 5893,
+      "neutral_turn_day_11_raw": 115471,
+      "neutral_turn_day_14_raw": 115686,
       "neutral_turn_14_draft_bytes": 65536,
-      "neutral_turn_14_preview_bytes": 64344,
-      "neutral_turn_14_revision_bytes": 65531,
+      "neutral_turn_14_preview_bytes": 64348,
+      "neutral_turn_14_revision_bytes": 65535,
       "turn_input_bytes_budget": 65536,
       "four_return_fixture": {
         "fixture": "4 returned tickets x (8 issuing + 8 reviewer + 8 prior) refs; 2000 CJK reason",
         "observe_bytes": 126881,
         "case_bytes": 65946,
-        "prompt_bytes": 65351,
+        "prompt_bytes": 65358,
         "consultation_reads": 8,
-        "headroom_bytes": 185
+        "headroom_bytes": 178
       }
     }
   },
@@ -112,7 +99,15 @@
         "failed": 0,
         "skipped": 0,
         "exit": 0,
-        "duration_s": 16.41
+        "duration_s": 34.11
+      },
+      {
+        "command": ".venv-pantheon/bin/python3 -m pytest -q acceptance/test_persona_day.py",
+        "passed": 85,
+        "failed": 0,
+        "skipped": 0,
+        "exit": 0,
+        "duration_s": 48.95
       },
       {
         "command": ".venv-pantheon/bin/python3 -m pytest -q services/openclaw-gateway-adapter/test_persona_tool_broker.py -k \"sessions_yield or action_evidence or tdb_01_to_05_contract\"",
@@ -120,7 +115,7 @@
         "failed": 0,
         "deselected": 112,
         "exit": 0,
-        "duration_s": 13.59
+        "duration_s": 32.92
       },
       {
         "command": "RETURN_SOURCE_BUDGET_REPORT=$TMPDIR/after_budget.json .venv-pantheon/bin/python3 -m pytest -q services/persona/test_meeting_action_execution.py",
@@ -128,51 +123,47 @@
         "failed": 0,
         "skipped": 2,
         "exit": 0,
-        "duration_s": 201.72,
-        "notes": "2 skipped tests require isolated RESEARCH_MEETING_TEST_DSN (unset in this worker environment). 4-return fixture prompt_bytes=65351/65536 (down 64 B from 65415)."
-      },
-      {
-        "command": ".venv-pantheon/bin/python3 scripts/check_test_wall_clock.py check",
-        "result": "test wall-clock check: ok",
-        "exit": 0
-      },
-      {
-        "command": ".venv-pantheon/bin/python3 scripts/ci_test_inventory.py check",
-        "result": "test inventory ok",
-        "exit": 0
+        "duration_s": 193.13,
+        "notes": "2 skipped tests require isolated RESEARCH_MEETING_TEST_DSN (unset). 4-return fixture prompt_bytes=65358/65536 (down 57 B from 65415, 178 B headroom), consultation_reads=8."
       },
       {
         "command": ".venv-pantheon/bin/python3 -m pytest -q services/persona/test_persona_cycle_controller.py",
-        "passed": 229,
+        "passed": 230,
         "failed": 1,
         "skipped": 0,
         "exit": 1,
-        "duration_s": 284.66,
-        "notes": "Initial full run before 1-line base=9100 fix: only test_same_cycle_verified_tool_citations_accepted_in_draft_and_revision failed with 422:invalid_persona_entry because base=120 collided with line 1303 (harness_patch) in the shared module memory_service fixture. All other 229 tests passed on identical production code."
+        "duration_s": 276.12,
+        "notes": "All 230 existing/updated tests passed on final production code; only the newly added test_meeting_action_segment_citation_requires_per_proposal_ticket_pairing failed because the run collected it before adding authorize_only=True and matching tool_call_id for broker hook auth."
       },
       {
-        "command": ".venv-pantheon/bin/python3 -m pytest -q services/persona/test_persona_cycle_controller.py -k \"test_same_cycle_verified_tool_citations_accepted_in_draft_and_revision or harness_patch\"",
-        "passed": 3,
-        "failed": 0,
-        "deselected": 227,
-        "exit": 0,
-        "duration_s": 9.83,
-        "notes": "Post-fix collision rerun after changing L6138 base=120 -> base=9100; verified collision-free pass alongside harness_patch."
-      },
-      {
-        "command": ".venv-pantheon/bin/python3 -m pytest -q services/persona/test_persona_cycle_controller.py -k test_updated_guidance_preserves_65536_budget_across_draft_preview_and_revision",
+        "command": ".venv-pantheon/bin/python3 -m pytest -q services/persona/test_persona_cycle_controller.py -k test_meeting_action_segment_citation_requires_per_proposal_ticket_pairing",
         "passed": 1,
         "failed": 0,
-        "deselected": 229,
+        "deselected": 230,
         "exit": 0,
-        "duration_s": 8.89,
-        "notes": "Draft=65536 B, preview=64344 B, revision=65531 B (all <= 65536 B)."
+        "duration_s": 7.67,
+        "notes": "Post-hook-auth fix rerun covering all 4 negative cases, cross-proposal non-leakage, 4 matching-ticket top-level positives + structured full note a, non-meeting_action direct citation, revision removal, and autonomous non-invocation."
+      },
+      {
+        "command": ".venv-pantheon/bin/python3 scripts/check_test_wall_clock.py check && .venv-pantheon/bin/python3 scripts/ci_test_inventory.py check",
+        "result": "test wall-clock check: ok; test inventory ok",
+        "exit": 0
+      },
+      {
+        "command": "git diff --check origin/dev",
+        "result": "clean (no whitespace or EOF blank line errors)",
+        "exit": 0
+      },
+      {
+        "command": "python3 scripts/git/diff_budget.py --base origin/dev --head 30d035fb9d870b1fca7ef918d678478e64ba32e5",
+        "result": "production +74/-31 (net +43); test +595/-2 (net +593); docs/evidence +195/-1 (net +194)",
+        "exit": 0
       }
     ]
   },
   "not_run": [
     "2 PostgreSQL-backed tests in services/persona/test_meeting_action_execution.py skipped because RESEARCH_MEETING_TEST_DSN was unset.",
-    "Real OpenClaw 2026.7.1 container integration tests (services/openclaw-gateway-adapter/tests/test_persona_tool_call_real_openclaw.py) and live Node MCP/vectorbt/QuantLib E2E (test_tdb_01_to_05_real_node_mcp_oss_vectorbt_quantlib_dual_persona_e2e).",
+    "Real OpenClaw 2026.7.1 container integration tests (previously run by Codex2 on 97c8391490: 3 passed) and live Node MCP/vectorbt/QuantLib E2E were not re-run in this worker.",
     "Hosted dev deployment, live model turns, and real persona daily cycle execution."
   ],
   "manifest_sync_required": false,
@@ -182,13 +173,13 @@
     "new_queues": 0,
     "new_jobs": 0,
     "new_permissions": 0,
-    "prompt_byte_delta": "Net negative across all modified prompt surfaces (-3 B build_brokered_cycle_prompt, -64 B _render_case_file_prompt, -67 B full revision prompt). TURN_INPUT_BYTES_BUDGET remains 65536 B.",
+    "prompt_byte_delta": "Net negative vs origin/dev across all modified prompt surfaces (-1 B build_brokered_cycle_prompt, -60 B _render_case_file_prompt, -63 B full revision prompt). TURN_INPUT_BYTES_BUDGET remains 65536 B.",
     "manifest_sync_required": false
   },
-  "hosted": "Controlled unit and controller tests only. These results are NOT hosted real-model acceptance. No hosted mutation, deployment, or live daily cycle was executed.",
+  "hosted": "Controlled unit, broker, and controller tests only. These results are NOT hosted real-model acceptance. No hosted mutation, deployment, or live daily cycle was executed.",
   "residual_findings": [
-    "integrations/openclaw/persona_agent_sync.py:895 SOUL.md template still mentions sessions_yield alongside sessions_spawn and native announce; outside this task's 6-file artifact scope (belongs to R1).",
-    "services/persona/persona_cycle_controller.py:1070,1075 check_proposal_citations docstring and CaseFileCitationError text still say \"memory tool\" even though returned_ids accepts verified canonical_ids from all successful run calls; left unchanged to preserve existing verification code and error messages.",
+    "integrations/openclaw/persona_agent_sync.py:895 SOUL.md template still mentions sessions_yield alongside sessions_spawn and native announce; outside this task's 6-file artifact scope (coordinate via GRANTED-MCP-DISCOVERY, do not edit in parallel).",
+    "services/persona/persona_cycle_controller.py:1069,1074 check_proposal_citations docstring and CaseFileCitationError text still say \"memory tool\" (internal only; outer failure is case_file_citation_invalid); left unchanged to preserve existing verification code and error messages.",
     "Passive observation of future hosted daily cycles after deployment remains non-blocking operational monitoring; controlled tests do not prove live model compliance."
   ]
 }
