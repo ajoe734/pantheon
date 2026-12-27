@@ -11,7 +11,7 @@
     "reviewed_head": "fb242115dfd77940dfbe6fa60dfbc9eb8e5ffa6e",
     "decision": "reopen",
     "findings_resolved": [
-      "1. AC2 16 KiB assignment budget normalization mismatch (meeting_outputs.py action_assignment_size_bytes and dispatch_meeting_actions sized raw title=deliverable[:256] while Research write_owner.py:362,475-508 strips title/owner/meeting_action text fields/next_review/required_data and normalizes due_at to UTC RFC3339 before the 16384 B check, mis-rejecting legal 16383-16384 B trailing-whitespace titles and terminating legacy lost-reply retries): added _normalize_meeting_action_assignment and action_assignment_body_size_bytes, switched action_assignment_size_bytes and dispatch_meeting_actions to it while keeping build_meeting_action_ticket_body, wire POST payload, and legacy ledger request entries unchanged. Research, 16384 B cap, and 8192 B projection cap untouched. Added 12-case cutoff unit test (test_meeting_outputs.py) and 12-case PG16 legacy lost-reply test (test_persona_meeting_action_loop.py) over ['Z',' ','\\t','\\u3000'] x [16383,16384,16385].",
+      "1. AC2 16 KiB assignment budget normalization mismatch (meeting_outputs.py sized raw title=deliverable[:256] while Research write_owner.py:362,503-508 strips title before the 16384 B check; _validate_adopted_actions and _meeting_series already normalize all other action/series fields across all three production callers at meetings.py:5165,5256,6372): added minimal action_assignment_body_size_bytes(body, tenant_id) reusing the already-normalized wire body + tenant_id and applying only title.strip() (no duplicate field/date/text normalizer, avoiding drift with _validate_adopted_actions). Switched action_assignment_size_bytes and dispatch_meeting_actions to it while keeping build_meeting_action_ticket_body, wire POST payload, and legacy ledger request entries unchanged. Research, 16384 B cap, and 8192 B projection cap untouched. Added 12-case cutoff unit test (test_meeting_outputs.py) and 12-case PG16 legacy lost-reply test (test_persona_meeting_action_loop.py) over ['Z',' ','\\t','\\u3000'] x [16383,16384,16385].",
       "2. #9403 (_timely_wait_return) test fixture conflict in services/consultation/tests/test_persona_meetings.py::test_waited_ticket_projection_overflow_stays_waiting_then_closes_once_at_deadline[8] (fake_action_request returned submitted v5 without submitted_at after deadline advance): recorded fixed UTC submitted_at once when ticket_ready flips True (before advancing deadline) and returned it from GET without computing inside GET or relaxing production deadline checks. Merged origin/dev de2b309fbc (PR #9403) cleanly as c84c479f25 and verified 2/2 passing ([8] resumed, [1280] timed_out)."
     ],
     "prior_round_7_resolved": {
@@ -223,6 +223,13 @@
         "diff_check": "git diff --check -> exit 0",
         "runtime_mirror_guard": "git diff --name-status origin/dev | python3 scripts/check_staged_generated_files.py --diff-name-status -> exit 0",
         "diff_budget": "python3 scripts/git/diff_budget.py --base origin/dev -> exit 0"
+      },
+      "post_simplification_recheck": {
+        "test_meeting_outputs": {"passed": 42, "failed": 0, "duration": "36.31s", "exit_code": 0},
+        "test_persona_meetings_targeted": {"passed": 5, "deselected": 244, "failed": 0, "duration": "14.74s", "exit_code": 0},
+        "pg16_action_loop_subset": {"passed": 26, "deselected": 89, "failed": 0, "duration": "47.27s", "exit_code": 0},
+        "pg16_test_cutoff": {"passed": 12, "failed": 0, "duration": "24.33s", "exit_code": 0},
+        "pg16_test_valid_receipts": {"passed": 10, "failed": 0, "duration": "28.49s", "exit_code": 0}
       }
     }
   },

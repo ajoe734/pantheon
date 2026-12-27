@@ -2384,75 +2384,20 @@ def build_meeting_action_ticket_body(
     }
 
 
-def _normalize_meeting_action_assignment(
-    body: Mapping[str, Any],
-    tenant_id: str,
-) -> dict[str, Any]:
-    """Normalize a ticket POST payload to match Research's 16 KiB assignment check.
-
-    Mirrors ``services/research/write_owner.py::_create_meeting_ticket`` so
-    trailing whitespace on ``title`` (for example ``deliverable[:256]`` ending
-    in a space, tab, or ideographic space) is stripped before sizing while
-    leaving the wire POST body and legacy ledger ``request`` entries unchanged.
-    """
-    raw_ma = body.get("meeting_action")
-    ma: Mapping[str, Any] = raw_ma if isinstance(raw_ma, Mapping) else {}
-    normalized_ma: dict[str, Any] = {}
-    for field in (
-        "meeting_id",
-        "source_action_id",
-        "meeting_type",
-        "subject_ref",
-        "assignee_kind",
-        "deliverable",
-        "acceptance_criterion",
-        "reviewer_id",
-    ):
-        val = ma.get(field)
-        normalized_ma[field] = val.strip() if isinstance(val, str) else val
-    due = ma.get("due_at")
-    if due is not None:
-        if isinstance(due, str):
-            raw_due = due.strip()
-            if raw_due.endswith("Z"):
-                raw_due = raw_due[:-1] + "+00:00"
-            try:
-                parsed = datetime.fromisoformat(raw_due)
-                if parsed.tzinfo is not None:
-                    due = parsed.astimezone(timezone.utc).isoformat().replace("+00:00", "Z")
-            except ValueError:
-                pass
-        normalized_ma["due_at"] = due
-    next_review = ma.get("next_review")
-    if next_review is not None:
-        normalized_ma["next_review"] = (
-            next_review.strip() if isinstance(next_review, str) else next_review
-        )
-    normalized_ma["source_refs"] = ma.get("source_refs", [])
-    if "required_data" in ma:
-        datasets = ma["required_data"]
-        if isinstance(datasets, list):
-            normalized_ma["required_data"] = [
-                d.strip() if isinstance(d, str) else d for d in datasets
-            ]
-        else:
-            normalized_ma["required_data"] = datasets
-    return {
-        "meeting_action": normalized_ma,
-        "tenant_id": str(tenant_id or ""),
-        "title": str(body.get("title") or "").strip(),
-        "description": str(body.get("description") or ""),
-        "priority": str(body.get("priority") or "medium"),
-        "owner": str(body.get("owner") or "").strip(),
-    }
-
-
 def action_assignment_body_size_bytes(
     body: Mapping[str, Any],
     tenant_id: str,
 ) -> int:
-    """Return the Research-normalized JSON-encoded assignment size in bytes."""
-    return len(json.dumps(_normalize_meeting_action_assignment(body, tenant_id)).encode())
+    """Return the Research 16 KiB assignment size after stripping ``title``.
+
+    ``_validate_adopted_actions`` already normalizes action fields before
+    freezing, while ``deliverable[:256]`` can still expose trailing whitespace
+    that Research strips in ``write_owner._create_meeting_ticket``. Keep the
+    wire POST ``body`` and legacy ledger ``request`` untouched.
+    """
+    title = body.get("title")
+    stripped_title = title.strip() if isinstance(title, str) else title
+    return len(json.dumps({**body, "tenant_id": str(tenant_id or ""), "title": stripped_title}).encode())
 
 
 def action_assignment_size_bytes(
