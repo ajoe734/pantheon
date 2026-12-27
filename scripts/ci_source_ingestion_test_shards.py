@@ -10,6 +10,8 @@ test and hit its 15 minute timeout.  This runner keeps the same test set but:
   longest-processing-time rule over a checked-in weight table (unknown files get
   a default weight), so the split never depends on timing noise;
 * gives every shard its own SOURCE_INGEST_DATA_DIR (no shared fixed paths);
+* runs only this service's package in each interpreter, without rebuilding
+  cross-service import roots and scanning sys.modules for every test;
 * fails with a clear message when a single test exceeds --max-test-seconds, so
   the next slow test is caught in its own pull request;
 * stops itself after --max-total-seconds, below the 25 minute step limit, so the
@@ -31,6 +33,9 @@ from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 TARGETS = ("services/source_ingestion/tests", "services/source_ingestion/test_*.py")
+# Both phases run in fresh interpreters for a single service. Keep pytest from
+# adding service-local paths to sys.path. Service conftests still apply.
+PYTEST_ARGS = ("-q", "-p", "no:cacheprovider", "--confcutdir=services/source_ingestion", "--import-mode=importlib")
 DEFAULT_SHARDS = 4
 DEFAULT_MAX_TEST_SECONDS = 300.0
 # Whole run, collection included. The CI step is killed at 1500s without output;
@@ -134,12 +139,21 @@ def expand_targets() -> list[str]:
     return [os.path.relpath(p, REPO_ROOT) for p in out]
 
 
+def pytest_env() -> dict[str, str]:
+    # The repo-wide conftest normally scrubs these live worker bindings.
+    # Remove them before even the first plugin or test module is imported.
+    env = os.environ.copy()
+    env.pop("PANTHEON_TASK_STATE_STORE_MODE", None)
+    env.pop("PANTHEON_TASK_STATE_EVENT_LOG", None)
+    return env
+
+
 def collect(python: str, timeout: float | None = None) -> dict[str, int]:
     """Return {test file: collected test count} for the exact step targets."""
     try:
         proc = subprocess.run(
-            [python, "-m", "pytest", "--collect-only", "-q", "-p", "no:cacheprovider", *expand_targets()],
-            cwd=REPO_ROOT, capture_output=True, text=True, timeout=timeout,
+            [python, "-m", "pytest", "--collect-only", *PYTEST_ARGS, *expand_targets()],
+            cwd=REPO_ROOT, env=pytest_env(), capture_output=True, text=True, timeout=timeout,
         )
     except subprocess.TimeoutExpired:
         raise SystemExit(f"collection did not finish within {timeout:.0f}s") from None
@@ -271,10 +285,10 @@ def main(argv: list[str] | None = None) -> int:
                 continue
             data_dir = workdir / f"data-{i}"
             data_dir.mkdir()
-            env = dict(os.environ, SOURCE_INGEST_DATA_DIR=str(data_dir))
+            env = dict(pytest_env(), SOURCE_INGEST_DATA_DIR=str(data_dir))
             junit = workdir / f"junit-{i}.xml"
             logpath = workdir / f"shard-{i}.log"
-            cmd = [args.python, "-m", "pytest", "-q", "-p", "no:cacheprovider", f"--junitxml={junit}", "-o", "junit_family=xunit1",
+            cmd = [args.python, "-m", "pytest", *PYTEST_ARGS, f"--junitxml={junit}", "-o", "junit_family=xunit1",
                    "--durations=10", *args.pytest_args, *files]
             with logpath.open("w") as log:
                 proc = subprocess.Popen(cmd, cwd=REPO_ROOT, env=env, stdout=log, stderr=subprocess.STDOUT,
