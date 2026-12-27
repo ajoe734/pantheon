@@ -1158,6 +1158,470 @@ class TestPaperFleetReconcilerEnvBuilder(unittest.TestCase):
                 recon2.reconcile_once()
             self.assertTrue(tmp_small.exists())
 
+    def test_retired_cleanup_guards_mid_sweep_admit_mutations_and_fence_loss(self) -> None:
+        import paper_fleet_reconciler as pfr_mod
+        from paper_fleet_reconciler import (
+            InMemoryFencedLeaderStore,
+            PaperFleetReconciler,
+            _binding_state_filename,
+            paper_account_identity,
+            paper_account_state_filename,
+        )
+        from services.execution.lean_runtime.paper_runtime import LifecycleTelemetryOutbox
+        from services.trade_journey.correlation_envelope import mint_trade_envelope
+
+        now_ns = time.time_ns()
+        old_ns = now_ns - 48 * 3600 * 10**9
+        real_inspect = pfr_mod.inspect_json_object_file
+        empty_v1 = {
+            "schema_version": "paper_lifecycle_telemetry_outbox.v1",
+            "next_admission_no": 1,
+            "chains": {},
+            "pending": [],
+        }
+
+        def _admit_one(ob: LifecycleTelemetryOutbox, note: str) -> dict:
+            env = mint_trade_envelope(
+                {"tenant_id": "default", "environment": "paper"},
+                producer="paper_runtime",
+                now="2026-12-27T00:00:00Z",
+            )
+            ob.admit(
+                payload={
+                    "event_id": env["event_id"],
+                    "aggregate_type": "trade_journey",
+                    "aggregate_id": env["journey_id"],
+                    "sequence_no": 1,
+                    "causal_parent_id": env["causation_event_id"],
+                    "correlation_envelope": env,
+                    "note": note,
+                },
+                journey_id=env["journey_id"],
+                checkpoint={
+                    "sequence_no": 1,
+                    "event_id": env["event_id"],
+                    "correlation_envelope": env,
+                },
+            )
+            return env
+
+        def _write_old_empty_tmp(outbox: Path, suffix: str = "12345678") -> Path:
+            tmp = outbox.with_name(f"{outbox.name}.{suffix}.tmp")
+            tmp.write_text(json.dumps(empty_v1), encoding="utf-8")
+            os.utime(tmp, ns=(old_ns, old_ns))
+            return tmp
+
+        # 1. Mid-sweep real LifecycleTelemetryOutbox.admit() when real outbox starts ABSENT
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            bid = "retired-mid-admit-absent"
+            outbox = root / f"{_binding_state_filename(bid)}.lifecycle-outbox.json"
+            ob = LifecycleTelemetryOutbox(outbox)
+            self.assertFalse(outbox.exists())
+            tmp = _write_old_empty_tmp(outbox)
+            recon = PaperFleetReconciler(
+                performance_state_root=str(root),
+                poll_interval_seconds=999,
+                leader_store=InMemoryFencedLeaderStore(),
+                reconciler_id="reconciler-absent-admit",
+            )
+            state_seen: dict = {"done": False, "env": None, "pending_before_return": None}
+
+            def _wrap_absent(path, *args, **kwargs):
+                res = real_inspect(path, *args, **kwargs)
+                if not state_seen["done"] and Path(path) == tmp:
+                    state_seen["done"] = True
+                    state_seen["env"] = _admit_one(ob, "mid-sweep-absent")
+                    state_seen["pending_before_return"] = len(
+                        json.loads(outbox.read_text(encoding="utf-8"))["pending"]
+                    )
+                return res
+
+            with patch.object(pfr_mod, "inspect_json_object_file", side_effect=_wrap_absent), \
+                 patch.object(
+                     recon,
+                     "_fetch_fleet_state",
+                     return_value=([], {bid}, [_make_binding(bid, status="retired")]),
+                 ):
+                recon.reconcile_once()
+
+            self.assertTrue(state_seen["done"])
+            self.assertEqual(state_seen["pending_before_return"], 1)
+            self.assertTrue(outbox.exists())
+            self.assertTrue(tmp.exists())
+            reloaded = json.loads(outbox.read_text(encoding="utf-8"))
+            self.assertEqual(len(reloaded["pending"]), 1)
+            self.assertEqual(reloaded["pending"][0]["event_id"], state_seen["env"]["event_id"])
+            self.assertEqual(reloaded["pending"][0]["journey_id"], state_seen["env"]["journey_id"])
+
+        # 2. Mid-sweep real LifecycleTelemetryOutbox.admit() when real outbox starts EMPTY (+ .lock)
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            bid = "retired-mid-admit-empty"
+            outbox = root / f"{_binding_state_filename(bid)}.lifecycle-outbox.json"
+            outbox.write_text(json.dumps(empty_v1), encoding="utf-8")
+            lock_file = outbox.with_name(f".{outbox.name}.lock")
+            lock_file.write_text("", encoding="utf-8")
+            ob = LifecycleTelemetryOutbox(outbox)
+            tmp = _write_old_empty_tmp(outbox)
+            recon = PaperFleetReconciler(
+                performance_state_root=str(root),
+                poll_interval_seconds=999,
+                leader_store=InMemoryFencedLeaderStore(),
+                reconciler_id="reconciler-empty-admit",
+            )
+            state_seen = {"done": False, "env": None, "pending_before_return": None}
+
+            def _wrap_empty(path, *args, **kwargs):
+                res = real_inspect(path, *args, **kwargs)
+                if not state_seen["done"] and Path(path) == tmp:
+                    state_seen["done"] = True
+                    state_seen["env"] = _admit_one(ob, "mid-sweep-empty")
+                    state_seen["pending_before_return"] = len(
+                        json.loads(outbox.read_text(encoding="utf-8"))["pending"]
+                    )
+                return res
+
+            with patch.object(pfr_mod, "inspect_json_object_file", side_effect=_wrap_empty), \
+                 patch.object(
+                     recon,
+                     "_fetch_fleet_state",
+                     return_value=([], {bid}, [_make_binding(bid, status="retired")]),
+                 ):
+                recon.reconcile_once()
+
+            self.assertTrue(state_seen["done"])
+            self.assertEqual(state_seen["pending_before_return"], 1)
+            self.assertTrue(outbox.exists())
+            self.assertTrue(lock_file.exists())
+            self.assertTrue(tmp.exists())
+            reloaded = json.loads(outbox.read_text(encoding="utf-8"))
+            self.assertEqual(len(reloaded["pending"]), 1)
+            self.assertEqual(reloaded["pending"][0]["event_id"], state_seen["env"]["event_id"])
+            self.assertEqual(reloaded["pending"][0]["journey_id"], state_seen["env"]["journey_id"])
+
+        # 3a. Mid-sweep lease expiry + reconciler B takeover (simulated clock +60s)
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            bid = "retired-fence-lost"
+            retired_binding = _make_binding(bid, status="retired")
+            state = root / _binding_state_filename(bid)
+            state.write_text(json.dumps({"pending_fill_publications": []}), encoding="utf-8")
+            account_path = root / paper_account_state_filename(retired_binding)
+            account_path.write_text(
+                json.dumps(
+                    {
+                        "schema_version": "paper_performance_ledger.v1",
+                        "paper_account": paper_account_identity(retired_binding),
+                        "binding_lineage": [bid],
+                    }
+                ),
+                encoding="utf-8",
+            )
+            outbox = state.with_name(f"{state.name}.lifecycle-outbox.json")
+            outbox.write_text(json.dumps(empty_v1), encoding="utf-8")
+            lock_file = outbox.with_name(f".{outbox.name}.lock")
+            lock_file.write_text("", encoding="utf-8")
+            tmp = _write_old_empty_tmp(outbox)
+            inactive_outbox = root / f"{_binding_state_filename('inactive-orphan')}.lifecycle-outbox.json"
+            inactive_tmp = _write_old_empty_tmp(inactive_outbox, suffix="87654321")
+
+            store = InMemoryFencedLeaderStore()
+            clock = {"now": 1_800_000_000.0}
+            recon_a = PaperFleetReconciler(
+                performance_state_root=str(root),
+                poll_interval_seconds=999,
+                leader_store=store,
+                reconciler_id="reconciler-a",
+                leader_lease_ttl_seconds=30.0,
+            )
+            recon_b = PaperFleetReconciler(
+                performance_state_root=str(root),
+                poll_interval_seconds=999,
+                leader_store=store,
+                reconciler_id="reconciler-b",
+                leader_lease_ttl_seconds=30.0,
+            )
+            fence_seen: dict = {"done": False, "b_acquired": None, "b_token": None, "a_fence": None}
+
+            def _wrap_fence(path, *args, **kwargs):
+                res = real_inspect(path, *args, **kwargs)
+                if not fence_seen["done"] and Path(path) == tmp:
+                    fence_seen["done"] = True
+                    clock["now"] += 60.0
+                    fence_seen["b_acquired"] = recon_b.try_acquire_lease()
+                    fence_seen["b_token"] = recon_b._fence_token
+                    fence_seen["a_fence"] = recon_a._has_current_fence()
+                return res
+
+            with patch.object(pfr_mod.time, "time", side_effect=lambda: clock["now"]), \
+                 patch.object(pfr_mod, "inspect_json_object_file", side_effect=_wrap_fence), \
+                 patch.object(
+                     recon_a,
+                     "_fetch_fleet_state",
+                     return_value=([], {bid}, [retired_binding]),
+                 ):
+                recon_a.reconcile_once()
+
+            self.assertTrue(fence_seen["done"])
+            self.assertTrue(fence_seen["b_acquired"])
+            self.assertEqual(fence_seen["b_token"], 2)
+            self.assertFalse(fence_seen["a_fence"])
+            self.assertFalse(recon_a.is_leader)
+            self.assertIsNone(recon_a._inactive_temp_sweep_fence)
+            for keep in (tmp, outbox, state, lock_file, inactive_tmp):
+                self.assertTrue(keep.exists(), keep)
+
+        # 3b. Leader store validate() raising mid-sweep fails closed and preserves all files
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            bid = "retired-fence-error"
+            retired_binding = _make_binding(bid, status="retired")
+            state = root / _binding_state_filename(bid)
+            state.write_text(json.dumps({"pending_fill_publications": []}), encoding="utf-8")
+            account_path = root / paper_account_state_filename(retired_binding)
+            account_path.write_text(
+                json.dumps(
+                    {
+                        "schema_version": "paper_performance_ledger.v1",
+                        "paper_account": paper_account_identity(retired_binding),
+                        "binding_lineage": [bid],
+                    }
+                ),
+                encoding="utf-8",
+            )
+            outbox = state.with_name(f"{state.name}.lifecycle-outbox.json")
+            outbox.write_text(json.dumps(empty_v1), encoding="utf-8")
+            lock_file = outbox.with_name(f".{outbox.name}.lock")
+            lock_file.write_text("", encoding="utf-8")
+            tmp = _write_old_empty_tmp(outbox)
+            store = InMemoryFencedLeaderStore()
+            real_validate = store.validate
+            trip = {"raised": False}
+
+            def _flaky_validate(holder: str, token: int) -> bool:
+                if trip["raised"]:
+                    raise RuntimeError("lease backend unavailable")
+                return real_validate(holder, token)
+
+            recon = PaperFleetReconciler(
+                performance_state_root=str(root),
+                poll_interval_seconds=999,
+                leader_store=store,
+                reconciler_id="reconciler-err",
+            )
+
+            def _wrap_err(path, *args, **kwargs):
+                res = real_inspect(path, *args, **kwargs)
+                if not trip["raised"] and Path(path) == tmp:
+                    trip["raised"] = True
+                return res
+
+            with patch.object(store, "validate", side_effect=_flaky_validate), \
+                 patch.object(pfr_mod, "inspect_json_object_file", side_effect=_wrap_err), \
+                 patch.object(
+                     recon,
+                     "_fetch_fleet_state",
+                     return_value=([], {bid}, [retired_binding]),
+                 ):
+                recon.reconcile_once()
+
+            self.assertTrue(trip["raised"])
+            self.assertFalse(recon.is_leader)
+            self.assertIsNone(recon._inactive_temp_sweep_fence)
+            for keep in (tmp, outbox, state, lock_file):
+                self.assertTrue(keep.exists(), keep)
+
+        # 4a. New fresh temp sibling appearing mid-sweep aborts cleanup
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            bid = "retired-new-temp"
+            outbox = root / f"{_binding_state_filename(bid)}.lifecycle-outbox.json"
+            outbox.write_text(json.dumps(empty_v1), encoding="utf-8")
+            lock_file = outbox.with_name(f".{outbox.name}.lock")
+            lock_file.write_text("", encoding="utf-8")
+            tmp = _write_old_empty_tmp(outbox)
+            new_tmp = outbox.with_name(f"{outbox.name}.abcdef01.tmp")
+            recon = PaperFleetReconciler(
+                performance_state_root=str(root),
+                poll_interval_seconds=999,
+                leader_store=InMemoryFencedLeaderStore(),
+                reconciler_id="reconciler-new-temp",
+            )
+            created = {"done": False}
+
+            def _wrap_new_temp(path, *args, **kwargs):
+                res = real_inspect(path, *args, **kwargs)
+                if not created["done"] and Path(path) == tmp:
+                    created["done"] = True
+                    new_tmp.write_text(json.dumps(empty_v1), encoding="utf-8")
+                return res
+
+            with patch.object(pfr_mod, "inspect_json_object_file", side_effect=_wrap_new_temp), \
+                 patch.object(
+                     recon,
+                     "_fetch_fleet_state",
+                     return_value=([], {bid}, [_make_binding(bid, status="retired")]),
+                 ):
+                recon.reconcile_once()
+
+            self.assertTrue(created["done"])
+            for keep in (outbox, lock_file, new_tmp):
+                self.assertTrue(keep.exists(), keep)
+
+        # 4b. Absent outbox created mid-sweep as empty file aborts cleanup
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            bid = "retired-absent-created"
+            outbox = root / f"{_binding_state_filename(bid)}.lifecycle-outbox.json"
+            tmp = _write_old_empty_tmp(outbox)
+            recon = PaperFleetReconciler(
+                performance_state_root=str(root),
+                poll_interval_seconds=999,
+                leader_store=InMemoryFencedLeaderStore(),
+                reconciler_id="reconciler-absent-created",
+            )
+            created = {"done": False}
+
+            def _wrap_absent_create(path, *args, **kwargs):
+                res = real_inspect(path, *args, **kwargs)
+                if not created["done"] and Path(path) == tmp:
+                    created["done"] = True
+                    outbox.write_text(json.dumps(empty_v1), encoding="utf-8")
+                return res
+
+            with patch.object(pfr_mod, "inspect_json_object_file", side_effect=_wrap_absent_create), \
+                 patch.object(
+                     recon,
+                     "_fetch_fleet_state",
+                     return_value=([], {bid}, [_make_binding(bid, status="retired")]),
+                 ):
+                recon.reconcile_once()
+
+            self.assertTrue(created["done"])
+            self.assertTrue(outbox.exists())
+            self.assertTrue(tmp.exists())
+
+        # 4c. Adopted state gaining pending_fill_publications mid-sweep aborts cleanup
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            bid = "retired-state-mutated"
+            retired_binding = _make_binding(bid, status="retired")
+            state = root / _binding_state_filename(bid)
+            state.write_text(json.dumps({"pending_fill_publications": []}), encoding="utf-8")
+            account_path = root / paper_account_state_filename(retired_binding)
+            account_path.write_text(
+                json.dumps(
+                    {
+                        "schema_version": "paper_performance_ledger.v1",
+                        "paper_account": paper_account_identity(retired_binding),
+                        "binding_lineage": [bid],
+                    }
+                ),
+                encoding="utf-8",
+            )
+            outbox = state.with_name(f"{state.name}.lifecycle-outbox.json")
+            outbox.write_text(json.dumps(empty_v1), encoding="utf-8")
+            tmp = _write_old_empty_tmp(outbox)
+            recon = PaperFleetReconciler(
+                performance_state_root=str(root),
+                poll_interval_seconds=999,
+                leader_store=InMemoryFencedLeaderStore(),
+                reconciler_id="reconciler-state-mut",
+            )
+            mutated = {"done": False}
+
+            def _wrap_state_mut(path, *args, **kwargs):
+                res = real_inspect(path, *args, **kwargs)
+                if not mutated["done"] and Path(path) == tmp:
+                    mutated["done"] = True
+                    state.write_text(
+                        json.dumps({"pending_fill_publications": [{"fill_id": "f-1"}]}),
+                        encoding="utf-8",
+                    )
+                return res
+
+            with patch.object(pfr_mod, "inspect_json_object_file", side_effect=_wrap_state_mut), \
+                 patch.object(
+                     recon,
+                     "_fetch_fleet_state",
+                     return_value=([], {bid}, [retired_binding]),
+                 ):
+                recon.reconcile_once()
+
+            self.assertTrue(mutated["done"])
+            self.assertTrue(outbox.exists())
+            self.assertTrue(state.exists())
+            self.assertEqual(
+                json.loads(state.read_text(encoding="utf-8"))["pending_fill_publications"],
+                [{"fill_id": "f-1"}],
+            )
+
+        # 5a. Unchanged normal cleanup control (outbox initially absent)
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            bid = "retired-control-absent"
+            outbox = root / f"{_binding_state_filename(bid)}.lifecycle-outbox.json"
+            tmp = _write_old_empty_tmp(outbox)
+            recon = PaperFleetReconciler(
+                performance_state_root=str(root),
+                poll_interval_seconds=999,
+                leader_store=InMemoryFencedLeaderStore(),
+                reconciler_id="reconciler-control-absent",
+            )
+            with patch.object(
+                recon,
+                "_fetch_fleet_state",
+                return_value=([], {bid}, [_make_binding(bid, status="retired")]),
+            ):
+                recon.reconcile_once()
+            self.assertFalse(tmp.exists())
+            self.assertFalse(outbox.exists())
+            self.assertTrue(recon.is_leader)
+
+        # 5b. Unchanged normal cleanup control (adopted clean state + empty outbox + .lock)
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            bid = "retired-control-full"
+            retired_binding = _make_binding(bid, status="retired")
+            state = root / _binding_state_filename(bid)
+            state.write_text(json.dumps({"pending_fill_publications": []}), encoding="utf-8")
+            outbox = state.with_name(f"{state.name}.lifecycle-outbox.json")
+            outbox.write_text(json.dumps(empty_v1), encoding="utf-8")
+            lock_file = outbox.with_name(f".{outbox.name}.lock")
+            lock_file.write_text("", encoding="utf-8")
+            books = outbox.with_name(f"{outbox.name}.member-books.json")
+            books.write_text("{}", encoding="utf-8")
+            account_path = root / paper_account_state_filename(retired_binding)
+            account_path.write_text(
+                json.dumps(
+                    {
+                        "schema_version": "paper_performance_ledger.v1",
+                        "paper_account": paper_account_identity(retired_binding),
+                        "binding_lineage": [bid],
+                    }
+                ),
+                encoding="utf-8",
+            )
+            tmp = _write_old_empty_tmp(outbox)
+            recon = PaperFleetReconciler(
+                performance_state_root=str(root),
+                poll_interval_seconds=999,
+                leader_store=InMemoryFencedLeaderStore(),
+                reconciler_id="reconciler-control-full",
+            )
+            with patch.object(
+                recon,
+                "_fetch_fleet_state",
+                return_value=([], {bid}, [retired_binding]),
+            ):
+                recon.reconcile_once()
+            for gone in (tmp, outbox, state, lock_file):
+                self.assertFalse(gone.exists(), gone)
+            self.assertTrue(books.exists())
+            self.assertTrue(account_path.exists())
+            self.assertTrue(recon.is_leader)
+
     def test_retirement_keeps_legacy_ledger_until_successor_adopts(self) -> None:
         from paper_fleet_reconciler import PaperFleetReconciler, _binding_state_filename
 
