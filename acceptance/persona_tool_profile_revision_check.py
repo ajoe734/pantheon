@@ -4,7 +4,8 @@ Pure read-only verification over injected GET callables. It FAILS (never passes 
   * an approved, unrevoked Governance grant is missing from the persona's effective tools
     (the daily ``ensure`` reset grants to baseline), or from the active profile lineage;
   * the live Gateway agent profile (adapter readback) lacks the active revision or the granted tools;
-  * a revoked grant is still effective in either the owner snapshot or the Gateway profile.
+  * a revoked grant is still effective in either the owner snapshot or the Gateway profile,
+  * a granted MCP tool conflicts with the running Broker's identity or licensed scopes.
 V3 cohorts must retain the baseline in the revision, daily offer and configured Gateway.
 A clean check with no grant-bound revision still skips the P1-B grant verdict.
 """
@@ -51,7 +52,9 @@ def _mcp_readback(tool, decision_id, scope, revision, daily, gateway):
     approved["governance_decision_id"] = decision_id
     if tool not in (scope.get("granted_tools") or []):
         reasons.append("governance_grant_missing")
-    if not contract or not all(contract.get(k) for k in identity):
+    if (not contract or not all(contract.get(k) and contract[k] != "unknown" for k in identity)
+            or not isinstance(contract.get("required_any_scope"), list)
+            or not isinstance(contract.get("prohibited_scopes"), list)):
         reasons.append("broker_contract_unavailable")
     if contract.get("connector_enabled") is not True:
         reasons.append("connector_unavailable")
@@ -74,10 +77,10 @@ def _mcp_readback(tool, decision_id, scope, revision, daily, gateway):
         "daily": _mapping(_mapping(daily.get("active_grants")).get(tool)),
         "gateway": _mapping(_mapping(gateway.get("pantheon_tool_grants")).get(tool)),
     }
-    # Bound snapshot pins may omit scopes and behavior. Check any published fields
-    # in addition to the full current daily grant.
-    if tool in _mapping(daily.get("tool_pins")):
-        layers["snapshot"] = _mapping(daily["tool_pins"][tool])
+    # Bound pins have an identity and expiry, scopes live in the current grant.
+    layers["snapshot"] = _mapping(_mapping(daily.get("tool_pins")).get(tool))
+    if tool in _mapping(_mapping(revision.get("approved_delta")).get("tool_pins")):
+        layers["approved_delta"] = _mapping(revision["approved_delta"]["tool_pins"][tool])
     for source, pin in layers.items():
         if not pin:
             reasons.append(f"{source}:grant_missing")
@@ -105,7 +108,9 @@ def _mcp_readback(tool, decision_id, scope, revision, daily, gateway):
                     reasons.append(f"{source}:capability_expired")
             except (ValueError, TypeError):
                 reasons.append(f"{source}:expiry_unverified")
-    return {"contract_matches": not reasons, "invocable": False if reasons else None,
+    return {"approved": {k: approved[k] for k in (*identity, "data_classes")},
+            "broker": {k: contract.get(k) for k in (*identity, "required_any_scope")},
+            "contract_matches": not reasons, "invocable": False if reasons else None,
             "invocation_status": "unavailable" if reasons else "session_unverified", "reasons": reasons}
 
 
@@ -280,6 +285,8 @@ def verify_profile_revision_readback(
         scope = _mapping(_mapping(gov.get("metadata")).get("grant_scope"))
         # A re-grant can change a pin without adding a new name to the allow list.
         candidates = added | set(_mapping(delta.get("tool_pins"))) | set(scope.get("granted_tools") or [])
+        candidates.update(name for name, pin in _mapping(active_rev.get("active_grants")).items()
+                          if _mapping(pin).get("governance_decision_id") == decision_id)
         for tool in sorted(candidates.intersection(MCP_TOOL_SERVERS)):
             check = _mcp_readback(tool, decision_id, scope, active_rev, action_cap, gateway_profile or {})
             report["mcp_tools"][tool] = check

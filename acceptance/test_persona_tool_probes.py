@@ -475,9 +475,9 @@ def test_v3_profile_probe_checks_missing_native_before_grant_skip(monkeypatch, l
         assert code == 1
         assert f"{layer}_missing_v3_tools:{tool}" in report["reports"][0]["failures"]
         rows[layer].append(tool)
-    daily["tool_pins"] = {"tool_call": {"pin_conflict": "schema_digest_mismatch"}}
+    daily.setdefault("tool_pins", {})["tool_call"] = {"pin_conflict": "schema_digest_mismatch"}
     assert "daily_cycle_missing_v3_tools:tool_call" in verify(pid)["failures"]
-    daily.pop("tool_pins")
+    daily["tool_pins"].pop("tool_call")
     monkeypatch.setenv("PANTHEON_PERSONA_NATIVE_V3_ENABLED", "false")
     rows[layer].remove("tool_call")
     assert support.run_per_persona("p", cfg, verify)[0] == (0 if granted else support.SKIP_EXIT)
@@ -493,7 +493,8 @@ def _market_contract_fixture(rev, daily, gov, digest=CURRENT, scope="market_dail
     gov["metadata"] = {"grant_scope": {**grant, "granted_tools": [MARKET]}}
     pin = {**grant, "governance_decision_id": D, "expires_at": "2099-01-01T00:00:00Z"}
     rev["active_grants"] = {MARKET: dict(pin)}
-    daily.update(executable=True, active_grants={MARKET: dict(pin)})
+    daily.update(executable=True, active_grants={MARKET: dict(pin)}, tool_pins={
+        MARKET: {**identity, "governance_decision_id": D, "expires_at": pin["expires_at"]}})
     return {"pantheon_tool_grants": {MARKET: dict(pin)}, "mcp_contracts": {MARKET: {
         **identity, "schema_digest": CURRENT, "required_any_scope": ["market_daily", "tw_price_daily", "official_reference"],
         "prohibited_scopes": ["revoked"], "connector_enabled": True}}}
@@ -533,5 +534,8 @@ def test_profile_success_does_not_certify_invocation(digest, scope, expected):
             pin["schema_digest"] = STALE
             assert not verify()["passed"]
             pin["schema_digest"] = CURRENT
+        saved = daily.pop("tool_pins")
+        assert "snapshot:grant_missing" in verify()["mcp_tools"][MARKET]["reasons"]
+        daily["tool_pins"] = saved
         del profile["mcp_contracts"]
         assert "broker_contract_unavailable" in verify()["mcp_tools"][MARKET]["reasons"]

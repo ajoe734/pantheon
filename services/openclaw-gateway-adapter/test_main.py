@@ -3993,3 +3993,26 @@ def test_mcp_catalog_join_requires_exact_stdio_and_unique_source():
     for conflict in ({"source": "plugin"}, {"serverId": server}, {"version": "1.0.0"}):
         records = adapter_main._extract_runtime_tool_records({"tools": [row, {**row, **conflict}]})
         assert records[0]["ambiguous"]
+
+
+def test_profile_get_reports_broker_contract_independently_of_the_grant(monkeypatch, tmp_path):
+    import persona_tool_broker as broker
+
+    name = broker.PERSONA_MARKET_DATA_SNAPSHOT_TOOL
+    profile = {"pantheon_tool_grants": {name: {
+        "schema_digest": "sha256:" + "e" * 64, "data_classes": ["governed_market_bars"]}}}
+    monkeypatch.setattr(adapter_main, "_gateway_state_agent_runner", lambda *_: None)
+    monkeypatch.setattr(adapter_main, "readback_agent_tool_profile", lambda *_: profile)
+    instance = broker.PersonaToolBroker(
+        broker.BrokerConfig(enabled=True, token="fixture", state_path=str(tmp_path / "profile.db"),
+                            market_data_connector_enabled=True),
+        agent_lookup=lambda _: None, memory_get=lambda *_: {}, market_data_get=lambda **_: None)
+    monkeypatch.setattr(adapter_main, "_PERSONA_TOOL_BROKER", instance)
+    body = json.loads(adapter_main.readback_persona_tool_profile_http("persona-alpha").body)
+    returned = body["profile"]
+    assert returned["pantheon_tool_grants"][name]["data_classes"] == ["governed_market_bars"]
+    assert set(returned["mcp_contracts"]) == {name}
+    contract = returned["mcp_contracts"][name]
+    assert contract["connector_enabled"]
+    assert contract["schema_digest"] == broker.MARKET_DATA_SCHEMA_DIGEST
+    assert "governed_market_bars" not in contract["required_any_scope"]
