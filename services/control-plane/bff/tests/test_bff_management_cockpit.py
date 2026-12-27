@@ -1388,7 +1388,7 @@ def test_trading_pulse_sources_coalesce_across_management_service_instances(monk
     svc_a = ManagementService(read_store=store)
     svc_b = ManagementService(read_store=store)
 
-    def _compute(self, *, store: Any, snapshot_at: Any, include_outcomes: bool) -> dict[str, Any]:
+    def _compute(*, store: Any, snapshot_at: Any, include_outcomes: bool) -> dict[str, Any]:
         with lock:
             calls["n"] += 1
         entered.set()
@@ -1404,7 +1404,8 @@ def test_trading_pulse_sources_coalesce_across_management_service_instances(monk
             "rollbacks_by_runtime": {},
         }
 
-    monkeypatch.setattr(ManagementService, "_compute_trading_pulse_sources", _compute)
+    monkeypatch.setattr(svc_a, "_compute_trading_pulse_sources", _compute)
+    monkeypatch.setattr(svc_b, "_compute_trading_pulse_sources", _compute)
 
     def _call(svc: ManagementService) -> dict[str, Any]:
         t_reuse = reads.cockpit_read_reuse.set(True)
@@ -1437,7 +1438,7 @@ def test_trading_pulse_sources_coalesce_across_management_service_instances(monk
     reads.cockpit_snapshots.clear()
     unretainable_calls = {"n": 0}
 
-    def _compute_partial(self, *, store: Any, snapshot_at: Any, include_outcomes: bool) -> dict[str, Any]:
+    def _compute_partial(*, store: Any, snapshot_at: Any, include_outcomes: bool) -> dict[str, Any]:
         unretainable_calls["n"] += 1
         return {
             "runtime_bindings": [],
@@ -1450,7 +1451,8 @@ def test_trading_pulse_sources_coalesce_across_management_service_instances(monk
             "rollbacks_by_runtime": {},
         }
 
-    monkeypatch.setattr(ManagementService, "_compute_trading_pulse_sources", _compute_partial)
+    monkeypatch.setattr(svc_a, "_compute_trading_pulse_sources", _compute_partial)
+    monkeypatch.setattr(svc_b, "_compute_trading_pulse_sources", _compute_partial)
     _call(svc_a)
     _call(svc_b)
     assert unretainable_calls["n"] == 2

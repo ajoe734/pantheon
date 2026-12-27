@@ -2,10 +2,33 @@
   "task_id": "BFF-MGMT-PROBE-LATENCY-AND-FLEET-LEAGUE-20261227",
   "title": "Fix fleet persona_league surface and concurrent probe latency",
   "owner": "Antigravity",
-  "reviewer": "Claude2",
+  "reviewer": "Codex2",
   "delivery_state": "ready_for_review",
   "base_commit": "f0e1576d4ed4b2dbc4694beac03359e555eb188b",
+  "prior_pr_head_commit": "f8aaad4e5af8d97dd760ef18e8c9e45117d58bec",
   "original_branch_base": "4a0d266748677d1b0a219ac1e07a4400c15b4512",
+  "ci_remediation": {
+    "prior_run_id": 52158893714,
+    "prior_run_attempt": 1,
+    "prior_head_sha": "f8aaad4e5af8d97dd760ef18e8c9e45117d58bec",
+    "findings": {
+      "smoke_acceptance_job_161288042968": {
+        "status": "FAILURE",
+        "step": "7 (BFF test architecture gate)",
+        "command": "python3 -m pytest -q services/control-plane/bff/tests/test_bff_test_architecture.py",
+        "failure": "test_no_global_monkeypatching_in_migrated_suites (1 failed, 38 passed in 36.38s): tests/test_bff_management_cockpit.py:1407 and :1453 called monkeypatch.setattr(ManagementService, ...)"
+      },
+      "pantheon_canonical_review_gate_run_52158893735": {
+        "status": "FAILURE",
+        "detail": "Expected pre-review status: no review-proof tag (pantheon-review/approve/f8aaad4e5af8d97dd760ef18e8c9e45117d58bec)"
+      },
+      "service_suites_job_161302315401": {
+        "status": "QUEUED",
+        "detail": "Aggregator waiting for runner slot since 2026-12-27T20:01:26Z; all 10 upstream test/guard/packaging jobs completed SUCCESS"
+      }
+    },
+    "fix_summary": "Replaced class-level monkeypatch.setattr(ManagementService, '_compute_trading_pulse_sources', ...) in test_trading_pulse_sources_coalesce_across_management_service_instances with instance-scoped monkeypatch.setattr(svc_a, ...) and monkeypatch.setattr(svc_b, ...) (removing unused self parameter from _compute and _compute_partial). Zero relaxation of architecture gate assertions; zero new persistent writers, disk caches, or cron jobs."
+  },
   "runtime_budget": {
     "manifest_sync_required": false,
     "new_persistent_writers": 0,
@@ -44,7 +67,7 @@
     "services/control-plane/bff/management_read_models/service.py": "Added top-level _shared_fleet_cycle_health(read_store, tenant_id, persona_ids) using owner_reads.reusable_read_snapshot (only when cockpit_read_reuse and authorization are set; returns 'unavailable' sentinel when all personas fail with cycle_owner_unavailable so failed reads are never cached; returns shallow copies per caller) and wired it into _build_cockpit_today_section. Refactored _get_trading_pulse_sources to delegate to _compute_trading_pulse_sources via reusable_read_snapshot keyed by (weakref.ref(store), bool(include_outcomes)) rather than weakref.ref(self), keeping telemetry freshness outside the snapshot. Decorated get_risk_radar with @request_read_scope(), overlapped its independent owner collection reads via _pulse_read_batch, and skipped redundant per-runtime get_telemetry_summary(rid) fallback loops when telemetry_list_loaded and the port method is unpatched. Preserved _HEALTH_OWNER_READ_EXECUTOR max_workers=16.",
     "services/control-plane/bff/management_read_models/cockpit_read_model.py": "Verified lock-free during builds; intentionally untouched.",
     "services/control-plane/bff/personas/service.py": "Wired _shared_fleet_cycle_health into PersonaService.read_persona_cycle_health. In _persona_fleet_slim_list_payload: used trading_scope_only=True when league helpers are defaults so persona-fleet projects only the 3 trading personas and shares the exact rows list with concurrent quarterly-ranking (without hijacking full_key); fetched _routed_strategy_counts_by_persona() once when trading scope is used; counted matching retired personas directly when archived_filter=='exclude' and no row filters are active (preserving archived_cohort_rows + apply_row_filters when filtered and None when unavailable); resolved meta.surfaces.persona_league via _aggregate_group_surface('persona_league', [personas_owner_surface, runtime_bindings_surface], snapshot_at=snapshot_at) when dataset_source=='missing', ranking/league data is non-empty, and backing owners are not unavailable (preserving unavailable when standalone reader reports unavailable, backing owners fail, or no ranking data exists). In _compose_quarterly_ranking_context: submitted _pm12_public_quarter_evidence_refs concurrently on _PERSONA_FLEET_READ_EXECUTOR with safe cancellation/cleanup on error.",
-    "services/control-plane/bff/tests/test_bff_management_cockpit.py": "Added 3 unit tests: test_trading_pulse_sources_coalesce_across_management_service_instances, test_shared_fleet_cycle_health_coalesces_order_independently_and_never_caches_unavailable, and test_risk_radar_overlaps_owner_reads_and_skips_redundant_per_runtime_telemetry_on_port.",
+    "services/control-plane/bff/tests/test_bff_management_cockpit.py": "Added 3 unit tests: test_trading_pulse_sources_coalesce_across_management_service_instances (using instance-scoped monkeypatch.setattr on svc_a and svc_b to satisfy test_no_global_monkeypatching_in_migrated_suites without relaxing the gate), test_shared_fleet_cycle_health_coalesces_order_independently_and_never_caches_unavailable, and test_risk_radar_overlaps_owner_reads_and_skips_redundant_per_runtime_telemetry_on_port.",
     "services/control-plane/bff/tests/test_cockpit_hosted_scale_routes.py": "Added 2 hosted-scale integration tests: test_persona_fleet_resolves_persona_league_surface_cleanly_when_ranking_available and test_concurrent_probe_burst_coalesces_fleet_ranking_and_cockpit_fanout."
   },
   "local_hosted_scale_before_after": {
@@ -219,6 +242,36 @@
       "name": "py_compile_and_writer_audit",
       "command": ".venv-pantheon/bin/python3 -m py_compile services/control-plane/bff/management_read_models/service.py services/control-plane/bff/personas/service.py services/control-plane/bff/tests/test_bff_management_cockpit.py services/control-plane/bff/tests/test_cockpit_hosted_scale_routes.py",
       "result": "exit 0; zero new persistent writers/disk caches/cron jobs in diff",
+      "exit_code": 0
+    },
+    {
+      "name": "bff_test_architecture_gate_before_fix",
+      "command": ".venv-pantheon/bin/python3 -m pytest -q services/control-plane/bff/tests/test_bff_test_architecture.py",
+      "result": "1 failed, 38 passed, 3 warnings in 79.64s (reproduced PR #9444 failure on test_bff_management_cockpit.py:1407,1453)",
+      "exit_code": 1
+    },
+    {
+      "name": "bff_test_architecture_gate_after_fix",
+      "command": ".venv-pantheon/bin/python3 -m pytest -q services/control-plane/bff/tests/test_bff_test_architecture.py",
+      "result": "39 passed, 3 warnings in 91.86s (0:01:31)",
+      "exit_code": 0
+    },
+    {
+      "name": "storage_manifest_check",
+      "command": ".venv-pantheon/bin/python3 -m unittest scripts.test_check_storage_manifest && .venv-pantheon/bin/python3 scripts/check_storage_manifest.py --output $TMPDIR/storage-manifest-report.json",
+      "result": "Ran 11 tests in 8.482s OK; passed=true, entries=406, failures=[]",
+      "exit_code": 0
+    },
+    {
+      "name": "bff_tenant_fallback_audit_gate",
+      "command": ".venv-pantheon/bin/python3 -m pytest -q services/control-plane/bff/tests/test_tenant_fallback_audit.py",
+      "result": "140 passed, 1 skipped, 3 warnings in 83.42s (0:01:23)",
+      "exit_code": 0
+    },
+    {
+      "name": "cockpit_and_hosted_scale_routes_after_arch_fix",
+      "command": ".venv-pantheon/bin/python3 -m pytest -q services/control-plane/bff/tests/test_bff_management_cockpit.py services/control-plane/bff/tests/test_cockpit_hosted_scale_routes.py",
+      "result": "48 passed, 11 warnings in 158.49s (0:02:38)",
       "exit_code": 0
     }
   ],
