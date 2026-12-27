@@ -2,10 +2,10 @@
   "schema_version": 1,
   "shared_issue": "dev-steady-restart-loop",
   "task_id": "DEV-FIX-0C8804CE2FFDCE85",
-  "recorded_at_utc": "2026-12-27T18:45:14Z",
+  "recorded_at_utc": "2026-12-27T19:54:09Z",
   "canonical_task_evidence": {
     "path": "docs/deployment/evidence/DEV-FIX-0C8804CE2FFDCE85/evidence.json",
-    "sha256": "fffce510d789e37e65ec97b48a9b0a84b801f42652ef74f13fb66069ea322b58"
+    "sha256": "4133e9d6bbf425f8c8f72c544b201b67783bc887e554a21040256cbdf7dfad91"
   },
   "originating_task": {
     "task_id": "OPS-MGMT-CROSS-PAGE-INVARIANT-PROBE-20261226",
@@ -27,8 +27,8 @@
     "detail": "Child-process cgroup OOM killed a child while PID 1 stayed running (restart_count=0, State.OOMKilled=true) across 94s gap; 58/62 running nominal, 3 exited one-shot."
   },
   "deploy_and_repo_status": {
-    "snapshot_at_utc": "2026-12-27T18:45:14Z",
-    "origin_dev_sha": "a60098dc5eee0f7489304f5d2a4d7e063b7d7ab4",
+    "snapshot_at_utc": "2026-12-27T19:54:09Z",
+    "origin_dev_sha": "f0e1576d4ed4b2dbc4694beac03359e555eb188b",
     "newer_completed_runs": [
       {"run_id": 52115169118, "conclusion": "success", "backend_sha": "b9672a7477c6f9f4eabbe8cbcb8bbcc8c2ca300a", "steady_service_restart_loop": {}, "mem_limit": "1280m"},
       {"run_id": 52143275687, "conclusion": "success", "backend_sha": "1c0f69fc9c6f1869e6a21709be0df7bd716d3bf7", "artifact_id": 17991682265, "artifact_sha256": "fe60075aa472e2352d87326f99b8522914098b2291bae3f88b3cedcd5097b930", "steady_service_restart_loop": {}, "mem_limit": "1280m"}
@@ -46,7 +46,8 @@
     "manifest_sync_required": false
   },
   "isolated_reproduction_summary": "Three disposable-container cases (scripts/disposable_container.py, python:3.11-slim, network=none): 64m child OOM reproduced exit 76 oom-killed (restart_count=0); 256m control exited 0; restart-policy loop exited 76 restarting. 0 containers left.",
-  "residual_findings_summary": "See canonical task evidence for paper-signal-producer (100% peak, max_events=23), strategy-distillation-worker (94.1%), source-ingest-scheduler (84.8%), and non-blocking advisories docker_build_cache_cap / persona_agent_model_chain.",
+  "ci_return_summary": "PR #9439 (prior Codex2-approved head ffd0ed1b27) failed Branch CI Gate run 52154777463 job 161277723842 (Test sweep shard 1) solely on an unrelated 600s timeout in scripts/test_dev_tw_market_refresh.py (332/333 passed; RC1 timing residual routed to market-data owner alongside PR #9427). Merged origin/dev (f0e1576d4ed4b2dbc4694beac03359e555eb188b) cleanly with functional diff unchanged from ffd0ed1b27.",
+  "residual_findings_summary": "See canonical task evidence for paper-signal-producer (100% peak, max_events=23), strategy-distillation-worker (94.1%), source-ingest-scheduler (84.8%), non-blocking advisories docker_build_cache_cap / persona_agent_model_chain, and unrelated CI shard-1 timeout in scripts/test_dev_tw_market_refresh.py (run 52154777463 job 161277723842).",
   "handoff_for_originating_task": {
     "task_id": "OPS-MGMT-CROSS-PAGE-INVARIANT-PROBE-20261226",
     "instruction": "Retain PR #9434 (merge f4272c0db8172c3a1569a8ea9e08d1e9d7375c94) untouched. After DEV-FIX-0C8804CE2FFDCE85 merges to dev and enters the next dev release cut, resume the hosted verdict on that release."

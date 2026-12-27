@@ -3,7 +3,7 @@
   "task_id": "DEV-FIX-0C8804CE2FFDCE85",
   "shared_issue": "dev-steady-restart-loop",
   "phase": "fix_implemented_ready_for_review",
-  "recorded_at_utc": "2026-12-27T18:45:14Z",
+  "recorded_at_utc": "2026-12-27T19:54:09Z",
   "originating_task": {
     "task_id": "OPS-MGMT-CROSS-PAGE-INVARIANT-PROBE-20261226",
     "pr": 9434,
@@ -66,9 +66,9 @@
     }
   },
   "latest_deploy_and_repo_comparison": {
-    "snapshot_taken_at_utc": "2026-12-27T18:45:14Z",
-    "current_origin_dev_sha": "a60098dc5eee0f7489304f5d2a4d7e063b7d7ab4",
-    "prior_base_dev_sha": "5315764898cc80fc6b2aff7c9a87c3c23392d626",
+    "snapshot_taken_at_utc": "2026-12-27T19:54:09Z",
+    "current_origin_dev_sha": "f0e1576d4ed4b2dbc4694beac03359e555eb188b",
+    "prior_base_dev_sha": "a60098dc5eee0f7489304f5d2a4d7e063b7d7ab4",
     "historical_incident_snapshot": {
       "last_success_before_incident": {
         "run_id": 52054260720,
@@ -144,7 +144,7 @@
       "fixed_on_task_branch": true,
       "competing_open_pr_or_task": null,
       "checked_open_prs_count": 13,
-      "summary": "Runs 52115169118 and 52143275687 succeeded without restart loops (intermittent load-dependent OOM did not recur), while run 52153219426 was in_progress at snapshot time. However, DEV_MEM_LIMIT_OPENCLAW_GATEWAY remains 1280m on 1c0f69fc, 5315764898, and origin/dev (a60098dc5eee0f7489304f5d2a4d7e063b7d7ab4) with no competing open PR; the fix raising it to 2g exists only on task/DEV-FIX-0C8804CE2FFDCE85 pending review and merge."
+      "summary": "Runs 52115169118 and 52143275687 succeeded without restart loops (intermittent load-dependent OOM did not recur), while run 52153219426 remained in_progress at 2026-12-27T19:54:09Z (last updated 18:34:44Z). However, DEV_MEM_LIMIT_OPENCLAW_GATEWAY remains 1280m on 1c0f69fc, 5315764898, and origin/dev (f0e1576d4ed4b2dbc4694beac03359e555eb188b) with no competing open PR; the fix raising it to 2g exists only on task/DEV-FIX-0C8804CE2FFDCE85 pending review and merge."
     }
   },
   "hosted_storage_budget_measurements": [
@@ -237,10 +237,23 @@
     "memory_ceiling_delta_mib": 768,
     "notes": "Ceiling only (not reserved); host reported 18264584192 B (17418 MiB) available RAM in Run 52093452108."
   },
+  "ci_return": {
+    "pr": 9439,
+    "prior_approved_head": "ffd0ed1b27d25172a99c89a5401ba91421d423a1",
+    "run_id": 52154777463,
+    "job_id": 161277723842,
+    "failed_check": "Test sweep (shard 1)",
+    "shard_result": "shard 1/3: 332 passed, 1 failed, wall 897s (77 batches)",
+    "failing_test": "scripts/test_dev_tw_market_refresh.py",
+    "failure_reason": "TIMEOUT after 600s",
+    "functional_diff_unchanged_from_approved_head": true,
+    "action": "Merged current origin/dev (f0e1576d4ed4b2dbc4694beac03359e555eb188b) with 0 conflicts (merge commit 55bc51f92b), re-ran local compose/steady/inventory/wall-clock verification, recorded unrelated shard-1 timeout as outside-scope residual finding, and resubmitted for exact-head review."
+  },
   "residual_findings": [
     "paper-signal-producer reached 256.0/256.0 MiB (100.0%, max_events=23, oom_kill=0) in Run 52093452108 and 255.8 MiB (max_events=3) in Run 51905079269; needs anon-vs-page-cache measurement under RC3 WP3.4 before resizing.",
     "strategy-distillation-worker reached 602.4/640.0 MiB (94.1%, oom_kill=0) and source-ingest-scheduler reached 217.1/256.0 MiB (84.8%, oom_kill=0) in Run 52093452108; track under RC3 WP3.4 daily memory budget.",
-    "Advisory checks docker_build_cache_cap (prune_timeout_45s, 42302828038 -> 20960737329 B vs 16 GB cap) and persona_agent_model_chain (9_agents_off_chain_unresolved, governance_record_missing) failed as non-blocking advisories in Run 52098489825 (artifact 17974043732)."
+    "Advisory checks docker_build_cache_cap (prune_timeout_45s, 42302828038 -> 20960737329 B vs 16 GB cap) and persona_agent_model_chain (9_agents_off_chain_unresolved, governance_record_missing) failed as non-blocking advisories in Run 52098489825 (artifact 17974043732).",
+    "Test sweep (shard 1) in PR #9439 Branch CI Gate (run 52154777463, job 161277723842) failed solely on an unrelated 600s timeout in scripts/test_dev_tw_market_refresh.py (332/333 shard-1 files passed; also seen on PR #9422, #9435, #9425). Route to RC1 required-check timing class / market-data owner alongside PR #9427; untouched here."
   ],
   "handoff_for_originating_task": {
     "task_id": "OPS-MGMT-CROSS-PAGE-INVARIANT-PROBE-20261226",
@@ -248,13 +261,15 @@
   },
   "verification": {
     "status": "passed",
-    "recorded_at_utc": "2026-12-27T18:46:11Z",
+    "recorded_at_utc": "2026-12-27T19:54:09Z",
     "commands": [
-      {"command": "python3 scripts/dev/provision_python_distribution.py", "exit_code": 0, "result": "provisioned .venv-pantheon/bin/python3 from $PANTHEON_DEPENDENCY_PYTHON"},
-      {"command": ".venv-pantheon/bin/python3 -m pytest -q scripts/test_compose_memory_limits.py scripts/test_dev_steady_state_rows.py scripts/test_current_l12_compose_wiring.py scripts/test_deploy_nonprod_env_parity.py scripts/test_persona_tool_mcp_runtime_compose_contract.py", "exit_code": 0, "result": "58 passed in 11.53s"},
+      {"command": "python3 scripts/dev/provision_python_distribution.py --check-only", "exit_code": 0, "result": "verified .venv-pantheon/bin/python3 from foreign cwd with no PYTHONPATH"},
+      {"command": ".venv-pantheon/bin/python3 -m pytest -q -p no:cacheprovider scripts/test_compose_memory_limits.py scripts/test_dev_steady_state_rows.py scripts/test_current_l12_compose_wiring.py scripts/test_deploy_nonprod_env_parity.py scripts/test_persona_tool_mcp_runtime_compose_contract.py scripts/test_ci_test_inventory.py scripts/test_check_test_wall_clock.py", "exit_code": 0, "result": "111 passed in 16.02s"},
+      {"command": ".venv-pantheon/bin/python3 scripts/ci_test_inventory.py check", "exit_code": 0, "result": "test inventory ok"},
+      {"command": ".venv-pantheon/bin/python3 scripts/check_test_wall_clock.py check", "exit_code": 0, "result": "test wall-clock check: ok"},
       {"command": "docker compose -f docker-compose.yml --profile root config --quiet", "exit_code": 0, "result": "valid"},
-      {"command": "docker compose -f docker-compose.yml --profile root config --format json (openclaw-gateway mem_limit)", "exit_code": 0, "result": "'2147483648' bytes (2g)"},
-      {"command": "python3 scripts/git/diff_budget.py --base origin/dev --head HEAD", "exit_code": 0, "result": "verified post-commit (both evidence files <= 400 lines)"}
+      {"command": "docker compose -f docker-compose.yml --profile root config --format json (openclaw-gateway mem_limit)", "exit_code": 0, "result": "2147483648 bytes (2g)"},
+      {"command": "git diff ffd0ed1b27..HEAD -- docker-compose.yml docs/deployment/dev-container-memory-budget.md scripts/test_compose_memory_limits.py scripts/test_dev_steady_state_rows.py", "exit_code": 0, "result": "empty (functional diff unchanged from Codex2-approved head ffd0ed1b27)"}
     ]
   }
 }
