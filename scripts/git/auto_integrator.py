@@ -3858,6 +3858,7 @@ def integrate_candidate(
                     commands=runner.commands[:],
                 )
             dispatch_error: str | None = None
+            incompatible_head_error: str | None = None
             dispatched = False
             if execute:
                 try:
@@ -3868,8 +3869,35 @@ def integrate_candidate(
                         required=True,
                         prechecked_state=dispatch_state,
                     )
+                except github_review_bridge.IncompatibleBranchCiWorkflowError as exc:
+                    incompatible_head_error = str(exc)
                 except Exception as exc:
                     dispatch_error = str(exc)
+            if incompatible_head_error:
+                detail = incompatible_head_error + ignored_diagnostic_note(checks)
+                unblock = (
+                    open_unblock_task(
+                        candidate,
+                        "ci-red",
+                        detail,
+                        settings,
+                        runner,
+                        root=status_root_dir,
+                        execute=execute,
+                    )
+                    if open_unblock
+                    else None
+                )
+                return IntegrationResult(
+                    candidate.task_id,
+                    "blocked",
+                    detail,
+                    number,
+                    url,
+                    unblock,
+                    not execute,
+                    runner.commands[:],
+                )
             if dispatch_error:
                 detail = (
                     f"PR #{number} checks are {checks.state}; not merging. "

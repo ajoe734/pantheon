@@ -55,6 +55,9 @@ class FakeRunner(auto_integrator.CommandRunner):
         branch_ci_runs: Sequence[Mapping[str, Any]] | None = None,
         branch_ci_runs_query_error: str = "",
         branch_ci_dispatch_error: str = "",
+        branch_ci_runs_total_count: int | None = None,
+        branch_ci_runs_paginate: bool = False,
+        branch_ci_runs_page_errors: Mapping[int, str] | None = None,
     ) -> None:
         super().__init__()
         self.pr = dict(pr) if pr is not None else None
@@ -104,6 +107,9 @@ class FakeRunner(auto_integrator.CommandRunner):
         )
         self.branch_ci_runs_query_error = branch_ci_runs_query_error
         self.branch_ci_dispatch_error = branch_ci_dispatch_error
+        self.branch_ci_runs_total_count = branch_ci_runs_total_count
+        self.branch_ci_runs_paginate = branch_ci_runs_paginate
+        self.branch_ci_runs_page_errors = dict(branch_ci_runs_page_errors or {})
         self.branch_ci_dispatches: list[dict[str, Any]] = []
         self._dispatched_branch_ci_runs: list[dict[str, Any]] = []
         self._next_tag_sha = 200
@@ -147,7 +153,7 @@ class FakeRunner(auto_integrator.CommandRunner):
             return []
         return [
             {
-                "id": 456001,
+                "id": 456000 + int(pr_num),
                 "event": "workflow_dispatch",
                 "head_sha": head_sha,
                 "head_branch": head_branch,
@@ -357,19 +363,27 @@ class FakeRunner(auto_integrator.CommandRunner):
             and "/actions/workflows/456/runs" in joined
             and "POST" not in command
         ):
-            if self.branch_ci_runs_query_error:
+            endpoint = command[-1]
+            page_match = auto_integrator.re.search(r"[?&]page=(\d+)", endpoint)
+            page = int(page_match.group(1)) if page_match else 1
+            page_err = self.branch_ci_runs_page_errors.get(page) or self.branch_ci_runs_query_error
+            if page_err:
                 if check:
-                    raise auto_integrator.CommandFailure(
-                        command, 1, self.branch_ci_runs_query_error
-                    )
-                return completed(
-                    command, stderr=self.branch_ci_runs_query_error, returncode=1
-                )
+                    raise auto_integrator.CommandFailure(command, 1, page_err)
+                return completed(command, stderr=page_err, returncode=1)
+            effective_runs = self._effective_branch_ci_runs()
+            if self.branch_ci_runs_paginate:
+                per_page = auto_integrator.github_review_bridge.FULL_CI_RUNS_PER_PAGE
+                start = (page - 1) * per_page
+                page_runs = effective_runs[start : start + per_page]
+            else:
+                page_runs = effective_runs
+            body: dict[str, Any] = {"workflow_runs": page_runs}
+            if self.branch_ci_runs_total_count is not None:
+                body["total_count"] = self.branch_ci_runs_total_count
             return completed(
                 command,
-                stdout=auto_integrator.json.dumps(
-                    {"workflow_runs": self._effective_branch_ci_runs()}
-                ),
+                stdout=auto_integrator.json.dumps(body),
             )
         if (
             command[:2] == ["gh", "api"]
@@ -8895,6 +8909,287 @@ class FullCiPostApprovalDispatchTests(unittest.TestCase):
         self.assertFalse(
             any(cmd[:4] == ["gh", "api", "--method", "PUT"] and "/merge" in " ".join(cmd) for cmd in race_runner.commands)
         )
+
+    def test_incompatible_legacy_branch_ci_422_blocks_ci_red_and_is_idempotent(
+        self,
+    ) -> None:
+        from datetime import datetime, timedelta, timezone
+
+        ts = lambda age_m: (
+            (datetime.now(timezone.utc) - timedelta(minutes=age_m))
+            .isoformat()
+            .replace("+00:00", "Z")
+        )
+        candidate, base_pr, gate, cfg = self._pr777_fixture(task_id="T-LEGACY-422")
+        pr = {
+            **base_pr,
+            "mergeStateStatus": "CLEAN",
+            "statusCheckRollup": self._fast_only_rollup()
+            + [
+                {"__typename": "CheckRun", "name": "Smoke acceptance", "workflowName": "Branch CI Gate", "status": "COMPLETED", "conclusion": "SUCCESS", "isRequired": True},
+                {"__typename": "CheckRun", "name": "Service suites", "workflowName": "Branch CI Gate", "status": "COMPLETED", "conclusion": "SUCCESS", "isRequired": True},
+            ],
+        }
+        incompatible_errors = [
+            'gh: Unexpected inputs provided: ["pr_number", "base_ref"] (HTTP 422)',
+            "gh: Required input 'promote_pr_number' not provided (HTTP 422)",
+            "gh: Workflow does not have 'workflow_dispatch' trigger (HTTP 422)",
+        ]
+        for err_msg in incompatible_errors:
+            with self.subTest(error=err_msg):
+                runner = FakeRunner(
+                    pr=pr,
+                    branch_ci_runs=[],
+                    branch_ci_dispatch_error=err_msg,
+                )
+                with mock.patch.object(auto_integrator, "open_unblock_task") as open_unblock:
+                    open_unblock.return_value = "INTEGRATION-UNBLOCK-TEST"
+                    result = auto_integrator.integrate_candidate(
+                        candidate,
+                        auto_integrator.Settings(),
+                        runner,
+                        execute=True,
+                        open_unblock=True,
+                        gate=gate,
+                        config=cfg,
+                    )
+                self.assertEqual(result.action, "blocked")
+                self.assertEqual(result.unblock_task_id, "INTEGRATION-UNBLOCK-TEST")
+                self.assertIn("refresh", result.detail.lower())
+                self.assertIn("re-handoff", result.detail.lower())
+                open_unblock.assert_called_once()
+                self.assertEqual(open_unblock.call_args.args[1], "ci-red")
+                self.assertFalse(
+                    any(cmd[:4] == ["gh", "api", "--method", "PUT"] and "/merge" in " ".join(cmd) for cmd in runner.commands)
+                )
+
+        # End-to-end durable unblock request idempotency (no random temp filename in detail).
+        idempotent_candidate = auto_integrator.TaskCandidate(
+            task_id=candidate.task_id,
+            title=candidate.title,
+            owner=candidate.owner,
+            reviewer=candidate.reviewer,
+            branch=candidate.branch,
+            repository_slug="ajoe734/pantheon",
+            raw_task={
+                "generation": 1,
+                "delivery_binding": {"pr": 777, "head_sha": APPROVED_HEAD},
+            },
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            status_root = Path(tmp)
+            settings = auto_integrator.Settings(
+                command_runtime_sha="b" * 40,
+                status_identity_sha256="c" * 64,
+            )
+            r1 = FakeRunner(
+                pr=pr,
+                branch_ci_runs=[],
+                branch_ci_dispatch_error='gh: Unexpected inputs provided: ["pr_number", "base_ref"] (HTTP 422)',
+            )
+            r2 = FakeRunner(
+                pr=pr,
+                branch_ci_runs=[],
+                branch_ci_dispatch_error='gh: Unexpected inputs provided: ["pr_number", "base_ref"] (HTTP 422)',
+            )
+            res1 = auto_integrator.integrate_candidate(
+                idempotent_candidate, settings, r1, status_root=status_root, execute=True, open_unblock=True, gate=gate, config=cfg
+            )
+            res2 = auto_integrator.integrate_candidate(
+                idempotent_candidate, settings, r2, status_root=status_root, execute=True, open_unblock=True, gate=gate, config=cfg
+            )
+            self.assertEqual(res1.action, "blocked")
+            self.assertEqual(res2.action, "blocked")
+            self.assertEqual(res1.detail, res2.detail)
+            self.assertEqual(res1.unblock_task_id, res2.unblock_task_id)
+            self.assertTrue(auto_integrator.unblock_contract.requires_source_reopen("ci-red"))
+            inbox_files = sorted((status_root / auto_integrator.UNBLOCK_REQUEST_INBOX).glob("*.json"))
+            self.assertEqual(len(inbox_files), 1)
+            payload = json.loads(inbox_files[0].read_text(encoding="utf-8"))
+            self.assertEqual(payload["reason"], "ci-red")
+
+        # Transient errors remain waiting and retry cleanly.
+        for transient_err in (
+            "HTTP 503 Service Unavailable",
+            "HTTP 429 API rate limit exceeded",
+            "gh: No ref found for: task/T-LEGACY-422 (HTTP 422)",
+        ):
+            with self.subTest(transient=transient_err):
+                t_runner = FakeRunner(
+                    pr=pr,
+                    branch_ci_runs=[],
+                    branch_ci_dispatch_error=transient_err,
+                )
+                with mock.patch.object(auto_integrator, "open_unblock_task") as open_unblock:
+                    t_res = auto_integrator.integrate_candidate(
+                        candidate, auto_integrator.Settings(), t_runner, execute=True, open_unblock=True, gate=gate, config=cfg
+                    )
+                self.assertEqual(t_res.action, "waiting")
+                open_unblock.assert_not_called()
+                t_runner.branch_ci_dispatch_error = ""
+                retry_res = auto_integrator.integrate_candidate(
+                    candidate, auto_integrator.Settings(), t_runner, execute=True, open_unblock=True, gate=gate, config=cfg
+                )
+                self.assertEqual(retry_res.action, "waiting")
+                self.assertIn("dispatched Branch CI Gate", retry_res.detail)
+
+        # BEHIND PR whose head supports the new workflow dispatches normally and waits.
+        behind_pr = {**pr, "mergeStateStatus": "BEHIND"}
+        behind_runner = FakeRunner(pr=behind_pr, branch_ci_runs=[])
+        behind_res = auto_integrator.integrate_candidate(
+            candidate, auto_integrator.Settings(), behind_runner, execute=True, gate=gate, config=cfg
+        )
+        self.assertEqual(behind_res.action, "waiting")
+        self.assertEqual(len(behind_runner.branch_ci_dispatches), 1)
+        self.assertIn("dispatched Branch CI Gate", behind_res.detail)
+
+        # Active PR-bound run waits without re-dispatching.
+        active_runner = FakeRunner(
+            pr=pr,
+            branch_ci_runs=[
+                {
+                    "id": 77750,
+                    "event": "workflow_dispatch",
+                    "head_sha": APPROVED_HEAD,
+                    "head_branch": "task/T-LEGACY-422",
+                    "display_title": f"Branch CI Gate PR#777 {APPROVED_HEAD}",
+                    "status": "in_progress",
+                    "conclusion": None,
+                    "created_at": ts(5),
+                }
+            ],
+        )
+        active_res = auto_integrator.integrate_candidate(
+            candidate, auto_integrator.Settings(), active_runner, execute=True, gate=gate, config=cfg
+        )
+        self.assertEqual(active_res.action, "waiting")
+        self.assertEqual(active_runner.branch_ci_dispatches, [])
+
+    def test_truncated_and_paginated_branch_ci_runs_block_or_wait_across_both_gates(
+        self,
+    ) -> None:
+        from datetime import datetime, timedelta, timezone
+
+        ts = lambda age_m: (
+            (datetime.now(timezone.utc) - timedelta(minutes=age_m))
+            .isoformat()
+            .replace("+00:00", "Z")
+        )
+        candidate, base_pr, gate, cfg = self._pr777_fixture(task_id="T-PAGING")
+        pr = {
+            **base_pr,
+            "mergeStateStatus": "CLEAN",
+            "statusCheckRollup": self._fast_only_rollup()
+            + [
+                {"__typename": "CheckRun", "name": "Smoke acceptance", "workflowName": "Branch CI Gate", "status": "COMPLETED", "conclusion": "SUCCESS", "isRequired": True},
+                {"__typename": "CheckRun", "name": "Service suites", "workflowName": "Branch CI Gate", "status": "COMPLETED", "conclusion": "SUCCESS", "isRequired": True},
+            ],
+        }
+        prior_decision = gate.decide(candidate, pr, auto_integrator.Settings())
+        hundred_successes = [
+            {
+                "id": i,
+                "event": "workflow_dispatch",
+                "head_sha": APPROVED_HEAD,
+                "head_branch": "task/T-PAGING",
+                "display_title": f"Branch CI Gate PR#777 {APPROVED_HEAD}",
+                "status": "completed",
+                "conclusion": "success",
+                "created_at": ts(300 - i),
+                "updated_at": ts(200 - i),
+            }
+            for i in range(1, 101)
+        ]
+        newer_failure = {
+            "id": 101,
+            "event": "workflow_dispatch",
+            "head_sha": APPROVED_HEAD,
+            "head_branch": "task/T-PAGING",
+            "display_title": f"Branch CI Gate PR#777 {APPROVED_HEAD}",
+            "status": "completed",
+            "conclusion": "failure",
+            "created_at": ts(5),
+            "updated_at": ts(1),
+        }
+
+        # Paginated full scan finds the 101st failing run -> ci-red / final-ci-red.
+        paged_runner = FakeRunner(
+            pr=pr,
+            branch_ci_runs=hundred_successes + [newer_failure],
+            branch_ci_runs_total_count=101,
+            branch_ci_runs_paginate=True,
+        )
+        with mock.patch.object(auto_integrator, "open_unblock_task") as open_unblock:
+            paged_res = auto_integrator.integrate_candidate(
+                candidate, auto_integrator.Settings(), paged_runner, execute=True, open_unblock=True, gate=gate, config=cfg
+            )
+        self.assertEqual(paged_res.action, "blocked")
+        self.assertEqual(paged_runner.branch_ci_dispatches, [])
+        open_unblock.assert_called_once()
+        self.assertEqual(open_unblock.call_args.args[1], "ci-red")
+
+        with self.assertRaises(auto_integrator.FinalMergeRevalidationError) as ctx:
+            auto_integrator.revalidate_before_merge(
+                candidate,
+                auto_integrator.Settings(),
+                paged_runner,
+                root=REPO_ROOT,
+                status_root=REPO_ROOT,
+                canonical_state_file=None,
+                prior_gate=gate,
+                prior_decision=prior_decision,
+                prior_pr_number=777,
+                config=cfg,
+            )
+        self.assertEqual(ctx.exception.reason, "final-ci-red")
+        self.assertFalse(ctx.exception.waiting)
+
+        # Truncated runs (page-unaware 100 successes, or page 2 HTTP 502) -> unknown waiting / final-ci-not-green.
+        for label, runner_kwargs in (
+            (
+                "page_unaware_100",
+                {
+                    "branch_ci_runs": hundred_successes,
+                    "branch_ci_runs_total_count": 101,
+                    "branch_ci_runs_paginate": False,
+                },
+            ),
+            (
+                "page2_http_502",
+                {
+                    "branch_ci_runs": hundred_successes + [newer_failure],
+                    "branch_ci_runs_total_count": 101,
+                    "branch_ci_runs_paginate": True,
+                    "branch_ci_runs_page_errors": {2: "HTTP 502 Bad Gateway"},
+                },
+            ),
+        ):
+            with self.subTest(truncated=label):
+                trunc_runner = FakeRunner(pr=pr, **runner_kwargs)
+                trunc_res = auto_integrator.integrate_candidate(
+                    candidate, auto_integrator.Settings(), trunc_runner, execute=True, gate=gate, config=cfg
+                )
+                self.assertEqual(trunc_res.action, "waiting")
+                self.assertIn("unknown", trunc_res.detail)
+                self.assertEqual(trunc_runner.branch_ci_dispatches, [])
+                self.assertFalse(
+                    any(cmd[:4] == ["gh", "api", "--method", "PUT"] and "/merge" in " ".join(cmd) for cmd in trunc_runner.commands)
+                )
+                with self.assertRaises(auto_integrator.FinalMergeRevalidationError) as ctx:
+                    auto_integrator.revalidate_before_merge(
+                        candidate,
+                        auto_integrator.Settings(),
+                        trunc_runner,
+                        root=REPO_ROOT,
+                        status_root=REPO_ROOT,
+                        canonical_state_file=None,
+                        prior_gate=gate,
+                        prior_decision=prior_decision,
+                        prior_pr_number=777,
+                        config=cfg,
+                    )
+                self.assertEqual(ctx.exception.reason, "final-ci-not-green")
+                self.assertTrue(ctx.exception.waiting)
 
 
 if __name__ == "__main__":

@@ -2820,6 +2820,268 @@ class FullCiDispatchAfterApprovalTests(unittest.TestCase):
         self.assertFalse(st_rerun_unknown.is_succeeded)
         self.assertEqual(st_rerun_unknown.run_id, 51)
 
+    def test_incompatible_legacy_branch_ci_422_vs_retryable_errors(self) -> None:
+        import io
+        from unittest import mock
+
+        incompatible_errors = [
+            (
+                "unexpected_inputs",
+                'gh: Unexpected inputs provided: ["pr_number", "base_ref"] (HTTP 422)',
+            ),
+            (
+                "required_legacy_promote_pr_number",
+                "gh: Required input 'promote_pr_number' not provided (HTTP 422)",
+            ),
+            (
+                "missing_workflow_dispatch_trigger",
+                "gh: Workflow does not have 'workflow_dispatch' trigger (HTTP 422)",
+            ),
+        ]
+        for label, err_msg in incompatible_errors:
+            with self.subTest(incompatible=label):
+                self.assertTrue(bridge._is_incompatible_branch_ci_dispatch_error(err_msg))
+                runner = self._FullCiFakeRunner(branch_ci_dispatch_error=err_msg)
+                outcome = bridge.dispatch_branch_ci_if_needed(
+                    runner, repository=REPOSITORY, binding=binding()
+                )
+                self.assertEqual(outcome.status, bridge.FULL_CI_OUTCOME_INCOMPATIBLE_HEAD)
+                self.assertFalse(outcome.dispatched)
+                self.assertIn("refresh", outcome.detail.lower())
+                self.assertIn("re-handoff", outcome.detail.lower())
+                self.assertIn("HTTP 422", outcome.detail)
+
+                with self.assertRaises(bridge.IncompatibleBranchCiWorkflowError):
+                    bridge._dispatch_branch_ci_workflow(
+                        runner, repository=REPOSITORY, binding=binding(), required=True
+                    )
+                self.assertFalse(
+                    bridge._dispatch_branch_ci_workflow(
+                        runner, repository=REPOSITORY, binding=binding(), required=False
+                    )
+                )
+
+                # bridge_review_decision and bridge_operator_acceptance keep recording proof
+                # while surfacing full_ci_dispatched=False and the deterministic error.
+                rev_runner = self._FullCiFakeRunner(branch_ci_dispatch_error=err_msg)
+                rev_result = bridge.bridge_review_decision(
+                    repository=REPOSITORY,
+                    task_id="AUDIT-001",
+                    actor="Codex2",
+                    decision="approve",
+                    message="Approved fast checks.",
+                    binding=binding(),
+                    runner=rev_runner,
+                )
+                self.assertFalse(rev_result.full_ci_dispatched)
+                self.assertIn("incompatible legacy", rev_result.full_ci_dispatch_error)
+
+                op_runner = self._FullCiFakeRunner(branch_ci_dispatch_error=err_msg)
+                op_result = bridge.bridge_operator_acceptance(
+                    repository=REPOSITORY,
+                    task_id="AUDIT-001",
+                    actor="Human/Ops",
+                    message="Accepted exact head.",
+                    binding=binding(),
+                    runner=op_runner,
+                )
+                self.assertFalse(op_result["full_ci_dispatched"])
+                self.assertIn("incompatible legacy", op_result["full_ci_dispatch_error"])
+
+                # CLI dispatch-full-ci exits 1 and prints ::error:: for incompatible_head.
+                cli_runner = self._FullCiFakeRunner(branch_ci_dispatch_error=err_msg)
+                stdout_buf = io.StringIO()
+                stderr_buf = io.StringIO()
+                with (
+                    mock.patch.object(bridge, "GhJsonRunner", return_value=cli_runner),
+                    mock.patch.object(sys, "stdout", stdout_buf),
+                    mock.patch.object(sys, "stderr", stderr_buf),
+                ):
+                    rc = bridge.main(
+                        [
+                            "dispatch-full-ci",
+                            "--repository",
+                            REPOSITORY,
+                            "--pr",
+                            "4269",
+                            "--head-sha",
+                            HEAD,
+                            "--head-branch",
+                            "task/AUDIT-001",
+                            "--base",
+                            "dev",
+                        ]
+                    )
+                self.assertEqual(rc, 1)
+                self.assertEqual(
+                    json.loads(stdout_buf.getvalue())["status"],
+                    bridge.FULL_CI_OUTCOME_INCOMPATIBLE_HEAD,
+                )
+                self.assertIn("::error::", stderr_buf.getvalue())
+
+        retryable_errors = [
+            ("http_503", "HTTP 503 Service Unavailable"),
+            ("http_502", "HTTP 502 Bad Gateway"),
+            ("http_429", "HTTP 429 API rate limit exceeded"),
+            ("timeout", "GitHub review bridge timed out after 15s"),
+            ("no_ref_422", "gh: No ref found for: task/AUDIT-001 (HTTP 422)"),
+            ("disabled_422", "gh: Workflow is disabled (HTTP 422)"),
+            ("bare_422", "gh: Unprocessable Entity (HTTP 422)"),
+            ("http_500_with_text", "Unexpected inputs provided (HTTP 500)"),
+        ]
+        for label, err_msg in retryable_errors:
+            with self.subTest(retryable=label):
+                self.assertFalse(bridge._is_incompatible_branch_ci_dispatch_error(err_msg))
+                runner = self._FullCiFakeRunner(branch_ci_dispatch_error=err_msg)
+                outcome = bridge.dispatch_branch_ci_if_needed(
+                    runner, repository=REPOSITORY, binding=binding()
+                )
+                self.assertEqual(outcome.status, "dispatch_failed")
+                self.assertFalse(outcome.dispatched)
+                with self.assertRaises(bridge.GitHubReviewBridgeError) as ctx:
+                    bridge._dispatch_branch_ci_workflow(
+                        runner, repository=REPOSITORY, binding=binding(), required=True
+                    )
+                self.assertNotIsInstance(ctx.exception, bridge.IncompatibleBranchCiWorkflowError)
+
+    def test_branch_ci_runs_pagination_and_early_truncation_fail_closed(self) -> None:
+        from datetime import datetime, timedelta, timezone
+
+        now = 1_800_000_000.0
+
+        def ts(age_minutes: int) -> str:
+            return (
+                datetime.fromtimestamp(now, tz=timezone.utc)
+                - timedelta(minutes=age_minutes)
+            ).isoformat().replace("+00:00", "Z")
+
+        def mk_run(run_id: int, status: str, conclusion: str | None, age_m: int) -> dict[str, Any]:
+            return {
+                "id": run_id,
+                "event": "workflow_dispatch",
+                "head_sha": HEAD,
+                "head_branch": "task/AUDIT-001",
+                "display_title": f"Branch CI Gate PR#4269 {HEAD}",
+                "status": status,
+                "conclusion": conclusion,
+                "created_at": ts(age_m + 5),
+                "updated_at": ts(age_m),
+            }
+
+        class _PaginatedRunner(self._FullCiFakeRunner):
+            def __init__(
+                self,
+                *,
+                pages: Mapping[int, Any],
+                total_count: int | None = None,
+                ignore_page: bool = False,
+                page_errors: Mapping[int, str] | None = None,
+            ) -> None:
+                super().__init__()
+                self.pages = dict(pages)
+                self.total_count = total_count
+                self.ignore_page = ignore_page
+                self.page_errors = dict(page_errors or {})
+                self.requested_endpoints: list[str] = []
+
+            def run_json(self, args: Sequence[str], *, payload: Mapping[str, Any] | None = None) -> Any:
+                joined = " ".join(str(arg) for arg in args)
+                if f"repos/{REPOSITORY}/actions/workflows/{self.branch_ci_workflow_id}/runs" in joined:
+                    endpoint = str(args[-1])
+                    self.requested_endpoints.append(endpoint)
+                    if self.ignore_page:
+                        page = 1
+                    else:
+                        match = re.search(r"[?&]page=(\d+)", endpoint)
+                        page = int(match.group(1)) if match else 1
+                    if page in self.page_errors:
+                        raise bridge.GitHubReviewBridgeError(self.page_errors[page])
+                    body: dict[str, Any] = {"workflow_runs": list(self.pages.get(page, []))}
+                    if self.total_count is not None:
+                        body["total_count"] = self.total_count
+                    return body
+                return super().run_json(args, payload=payload)
+
+        hundred_successes = [mk_run(i, "completed", "success", 200 - i) for i in range(1, 101)]
+        newer_failure = mk_run(101, "completed", "failure", 1)
+
+        # Case 1: total_count=101, page 1 = 100 successes, page 2 = newer failure -> fetches page 2, detects failure.
+        paged_runner = _PaginatedRunner(
+            pages={1: hundred_successes, 2: [newer_failure]},
+            total_count=101,
+        )
+        state = bridge.inspect_branch_ci_dispatch_state(
+            paged_runner, repository=REPOSITORY, binding=binding(), now=now
+        )
+        self.assertEqual(len(paged_runner.requested_endpoints), 2)
+        self.assertIn("&page=2", paged_runner.requested_endpoints[1])
+        self.assertEqual(state.run_id, 101)
+        self.assertEqual(state.run_conclusion, "failure")
+        self.assertFalse(state.is_succeeded)
+
+        # Case 2: page-unaware mock returns same 100 successes on every page -> stops cleanly, fails closed unknown.
+        unaware_runner = _PaginatedRunner(
+            pages={1: hundred_successes},
+            total_count=101,
+            ignore_page=True,
+        )
+        unaware_state = bridge.inspect_branch_ci_dispatch_state(
+            unaware_runner, repository=REPOSITORY, binding=binding(), now=now
+        )
+        self.assertEqual(unaware_state.status, "unknown")
+        self.assertFalse(unaware_state.is_succeeded)
+        self.assertEqual(len(unaware_runner.requested_endpoints), 2)
+        self.assertEqual(
+            bridge.dispatch_branch_ci_if_needed(
+                unaware_runner, repository=REPOSITORY, binding=binding(), now=now
+            ).status,
+            "unknown",
+        )
+        self.assertEqual(unaware_runner.branch_ci_dispatches, [])
+
+        # Case 3: truncation wins BEFORE active_matches and success (page 2 HTTP 502 or empty).
+        active_page1 = hundred_successes[:99] + [mk_run(100, "in_progress", None, 2)]
+        for label, pages, page_errors in (
+            ("page2_502", {1: active_page1}, {2: "HTTP 502 Bad Gateway"}),
+            ("page2_empty", {1: active_page1, 2: []}, {}),
+        ):
+            with self.subTest(truncated=label):
+                trunc_runner = _PaginatedRunner(
+                    pages=pages,
+                    total_count=101,
+                    page_errors=page_errors,
+                )
+                trunc_state = bridge.inspect_branch_ci_dispatch_state(
+                    trunc_runner, repository=REPOSITORY, binding=binding(), now=now
+                )
+                self.assertEqual(trunc_state.status, "unknown")
+                self.assertFalse(trunc_state.is_succeeded)
+                self.assertEqual(
+                    bridge.dispatch_branch_ci_if_needed(
+                        trunc_runner, repository=REPOSITORY, binding=binding(), now=now
+                    ).status,
+                    "unknown",
+                )
+                self.assertEqual(trunc_runner.branch_ci_dispatches, [])
+
+        # Case 4: hitting FULL_CI_RUNS_MAX_PAGES cap with total_count=1001 fails closed as unknown.
+        many_pages = {
+            p: [
+                mk_run((p - 1) * 100 + i, "completed", "success", 2000 - ((p - 1) * 100 + i))
+                for i in range(1, 101)
+            ]
+            for p in range(1, bridge.FULL_CI_RUNS_MAX_PAGES + 1)
+        }
+        cap_runner = _PaginatedRunner(pages=many_pages, total_count=1001)
+        cap_state = bridge.inspect_branch_ci_dispatch_state(
+            cap_runner, repository=REPOSITORY, binding=binding(), now=now
+        )
+        self.assertEqual(cap_state.status, "unknown")
+        self.assertFalse(cap_state.is_succeeded)
+        self.assertEqual(len(cap_runner.requested_endpoints), bridge.FULL_CI_RUNS_MAX_PAGES)
+        self.assertIn("1001", cap_state.detail)
+        self.assertEqual(cap_runner.branch_ci_dispatches, [])
+
 
 if __name__ == "__main__":
     unittest.main()

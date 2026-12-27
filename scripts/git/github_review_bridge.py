@@ -138,6 +138,10 @@ class ReviewBindingMismatch(GitHubReviewBridgeError):
     """The bound PR identity definitively differs from GitHub's current PR."""
 
 
+class IncompatibleBranchCiWorkflowError(GitHubReviewBridgeError):
+    """The PR head carries a confirmed legacy/incompatible branch-ci.yml schema."""
+
+
 class JsonRunner(Protocol):
     def run_json(
         self,
@@ -1725,8 +1729,53 @@ FULL_CI_STATUS_DISPATCHED = "dispatched"
 FULL_CI_STATUS_NOT_DISPATCHED = "not_dispatched"
 FULL_CI_STATUS_UNKNOWN = "unknown"
 FULL_CI_STATUS_UNSUPPORTED = "unsupported"
+FULL_CI_OUTCOME_INCOMPATIBLE_HEAD = "incompatible_head"
+FULL_CI_RUNS_PER_PAGE = 100
+FULL_CI_RUNS_MAX_PAGES = 10
 WORKFLOW_DISPATCH_DELIVERY_CLASS_INPUT = "delivery_class"
 WORKFLOW_DISPATCH_PRODUCT_DELIVERY_CLASS = "product"
+
+
+def _incompatible_branch_ci_dispatch_reason(exc: Exception | str) -> str | None:
+    """Return a short reason when HTTP 422 proves a legacy branch-ci.yml schema.
+
+    Only matches confirmed GitHub workflow_dispatch schema-mismatch responses
+    (HTTP 422 with no conflicting non-422 status code and no transport/server
+    error phrase). Transient failures, auth/rate limits, missing refs, disabled
+    workflows, and generic 422 responses return None so callers keep retrying.
+    """
+
+    text = str(exc or "").strip()
+    if not text:
+        return None
+    codes = [int(m) for m in _HTTP_STATUS_CODE_RE.findall(text)]
+    if codes and any(code != 422 for code in codes):
+        return None
+    text_lower = text.casefold()
+    has_422 = (422 in codes) or bool(re.search(r"\b422\s+unprocessable\b", text_lower))
+    if not has_422:
+        return None
+    for phrase in _SERVER_TRANSPORT_ERROR_PHRASES:
+        if phrase in text_lower:
+            return None
+    if "no ref found" in text_lower or "workflow is disabled" in text_lower:
+        return None
+    if "unexpected inputs provided" in text_lower:
+        return "unexpected inputs provided"
+    if "required input" in text_lower and "promote_pr_number" in text_lower:
+        return "required legacy input 'promote_pr_number' not provided"
+    if (
+        "does not have 'workflow_dispatch' trigger" in text_lower
+        or 'does not have "workflow_dispatch" trigger' in text_lower
+    ):
+        return "workflow lacks 'workflow_dispatch' trigger"
+    return None
+
+
+def _is_incompatible_branch_ci_dispatch_error(exc: Exception | str) -> bool:
+    """True when a dispatch error is a confirmed legacy branch-ci.yml HTTP 422."""
+
+    return _incompatible_branch_ci_dispatch_reason(exc) is not None
 
 
 @dataclass(frozen=True)
@@ -1886,26 +1935,96 @@ def inspect_branch_ci_dispatch_state(
             status=FULL_CI_STATUS_UNSUPPORTED,
             detail="repository has no active Branch CI Gate workflow",
         )
-    try:
-        payload = runner.run_json(
-            [
-                "gh",
-                "api",
-                f"repos/{repository}/actions/workflows/{workflow_id}/runs"
-                f"?event=workflow_dispatch&head_sha={normalized.head_sha}&per_page=100",
-            ]
+    runs: list[Mapping[str, Any]] = []
+    seen_run_ids: set[int] = set()
+    reported_total_count: int | None = None
+    prev_page_runs: list[Mapping[str, Any]] | None = None
+    no_progress_truncated = False
+    hit_page_cap_without_total = False
+    for page in range(1, FULL_CI_RUNS_MAX_PAGES + 1):
+        endpoint = (
+            f"repos/{repository}/actions/workflows/{workflow_id}/runs"
+            f"?event=workflow_dispatch&head_sha={normalized.head_sha}"
+            f"&per_page={FULL_CI_RUNS_PER_PAGE}"
         )
-    except Exception as exc:
+        if page >= 2:
+            endpoint += f"&page={page}"
+        try:
+            payload = runner.run_json(["gh", "api", endpoint])
+        except Exception as exc:
+            return FullCiDispatchState(
+                status=FULL_CI_STATUS_UNKNOWN,
+                detail=f"Branch CI runs query failed (page {page}): {exc}",
+                workflow_id=workflow_id,
+            )
+        page_runs = payload.get("workflow_runs") if isinstance(payload, Mapping) else None
+        if not isinstance(page_runs, list):
+            return FullCiDispatchState(
+                status=FULL_CI_STATUS_UNKNOWN,
+                detail=f"Branch CI runs query returned malformed payload (page {page})",
+                workflow_id=workflow_id,
+            )
+        raw_total = payload.get("total_count")
+        if raw_total is not None:
+            if isinstance(raw_total, bool) or not isinstance(raw_total, int) or raw_total < 0:
+                return FullCiDispatchState(
+                    status=FULL_CI_STATUS_UNKNOWN,
+                    detail=f"Branch CI runs query returned invalid total_count (page {page})",
+                    workflow_id=workflow_id,
+                )
+            reported_total_count = (
+                max(reported_total_count, raw_total)
+                if reported_total_count is not None
+                else raw_total
+            )
+        if not page_runs:
+            break
+        added_this_page = 0
+        for item in page_runs:
+            if not isinstance(item, Mapping):
+                continue
+            raw_id = item.get("id")
+            if isinstance(raw_id, int) and not isinstance(raw_id, bool):
+                if raw_id in seen_run_ids:
+                    continue
+                seen_run_ids.add(raw_id)
+            elif isinstance(raw_id, str) and raw_id.isdigit():
+                parsed_id = int(raw_id)
+                if parsed_id in seen_run_ids:
+                    continue
+                seen_run_ids.add(parsed_id)
+            runs.append(item)
+            added_this_page += 1
+        if page >= 2 and (added_this_page == 0 or page_runs == prev_page_runs):
+            no_progress_truncated = True
+            break
+        prev_page_runs = page_runs
+        if reported_total_count is not None:
+            if len(runs) >= reported_total_count or page >= FULL_CI_RUNS_MAX_PAGES:
+                break
+        else:
+            if len(page_runs) < FULL_CI_RUNS_PER_PAGE:
+                break
+            if page >= FULL_CI_RUNS_MAX_PAGES:
+                hit_page_cap_without_total = True
+                break
+    is_truncated = (
+        no_progress_truncated
+        or hit_page_cap_without_total
+        or (reported_total_count is not None and reported_total_count > len(runs))
+    )
+    if is_truncated:
+        total_note = (
+            f"{len(runs)} of {reported_total_count}"
+            if reported_total_count is not None
+            else f"{len(runs)}+, page cap {FULL_CI_RUNS_MAX_PAGES}"
+        )
         return FullCiDispatchState(
             status=FULL_CI_STATUS_UNKNOWN,
-            detail=f"Branch CI runs query failed: {exc}",
-            workflow_id=workflow_id,
-        )
-    runs = payload.get("workflow_runs") if isinstance(payload, Mapping) else None
-    if not isinstance(runs, list):
-        return FullCiDispatchState(
-            status=FULL_CI_STATUS_UNKNOWN,
-            detail="Branch CI runs query returned malformed payload",
+            detail=(
+                f"Branch CI runs query was truncated ({total_note} runs); "
+                "refusing to assume full CI state"
+            ),
             workflow_id=workflow_id,
         )
     current = time.time() if now is None else now
@@ -2001,12 +2120,6 @@ def inspect_branch_ci_dispatch_state(
         )
     if active_matches:
         return max(active_matches, key=lambda item: item[0])[1]
-    total_count = payload.get("total_count")
-    is_truncated = (
-        isinstance(total_count, int)
-        and not isinstance(total_count, bool)
-        and total_count > len(runs)
-    )
     latest_terminal: tuple[int, float | None, int | None, str, str] | None = None
     terminal_timestamps_complete = True
     if terminal_matches:
@@ -2083,18 +2196,6 @@ def inspect_branch_ci_dispatch_state(
                 run_status=latest_status,
                 run_conclusion=latest_conclusion,
             )
-        if is_truncated:
-            return FullCiDispatchState(
-                status=FULL_CI_STATUS_UNKNOWN,
-                detail=(
-                    f"Branch CI runs query returned {len(runs)} of {total_count} runs; "
-                    "refusing to assume not_dispatched"
-                ),
-                workflow_id=workflow_id,
-                run_id=latest_run_id,
-                run_status=latest_status,
-                run_conclusion=latest_conclusion,
-            )
         return FullCiDispatchState(
             status=FULL_CI_STATUS_NOT_DISPATCHED,
             detail=(
@@ -2106,15 +2207,6 @@ def inspect_branch_ci_dispatch_state(
             run_id=latest_run_id,
             run_status=latest_status,
             run_conclusion=latest_conclusion,
-        )
-    if is_truncated:
-        return FullCiDispatchState(
-            status=FULL_CI_STATUS_UNKNOWN,
-            detail=(
-                f"Branch CI runs query returned {len(runs)} of {total_count} runs; "
-                "refusing to assume not_dispatched"
-            ),
-            workflow_id=workflow_id,
         )
     return FullCiDispatchState(
         status=FULL_CI_STATUS_NOT_DISPATCHED,
@@ -2188,6 +2280,19 @@ def dispatch_branch_ci_if_needed(
             },
         )
     except GitHubReviewBridgeError as exc:
+        incompatible_reason = _incompatible_branch_ci_dispatch_reason(exc)
+        if incompatible_reason is not None:
+            return FullCiDispatchOutcome(
+                status=FULL_CI_OUTCOME_INCOMPATIBLE_HEAD,
+                dispatched=False,
+                detail=(
+                    f"PR #{normalized.pr} ({normalized.head_sha[:12]}) head branch "
+                    f"{normalized.head_branch!r} carries an incompatible legacy "
+                    f".github/workflows/branch-ci.yml ({incompatible_reason}, HTTP 422); "
+                    f"refresh the PR branch from {normalized.base}, push a new head, "
+                    "and re-handoff for review."
+                ),
+            )
         return FullCiDispatchOutcome(
             status="dispatch_failed",
             dispatched=False,
@@ -2231,6 +2336,10 @@ def _dispatch_branch_ci_workflow(
         return False
     if outcome.status in {"dispatched", "dispatched_now"}:
         return True
+    if outcome.status == FULL_CI_OUTCOME_INCOMPATIBLE_HEAD:
+        if required:
+            raise IncompatibleBranchCiWorkflowError(outcome.detail)
+        return False
     if required:
         raise GitHubReviewBridgeError(outcome.detail)
     return False
@@ -2763,7 +2872,11 @@ def main(argv: Sequence[str] | None = None) -> int:
                 sort_keys=True,
             )
         )
-        if outcome.status in {"unknown", "dispatch_failed"}:
+        if outcome.status in {
+            "unknown",
+            "dispatch_failed",
+            FULL_CI_OUTCOME_INCOMPATIBLE_HEAD,
+        }:
             print(f"::error::{outcome.detail}", file=sys.stderr)
             return 1
         return 0
