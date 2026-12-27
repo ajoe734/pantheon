@@ -18,10 +18,10 @@
     "ordered_ids_sha256": "32cac2cbc3199dace2b7138babf6f46c69ba259f4cc4eff526145ccdbe8f4960",
     "collection_seconds": {
       "before": 78.22,
-      "first_candidate": 39.45,
-      "final": 48.57
+      "pre_review": 48.57,
+      "revision": 43.19
     },
-    "coverage": "Check JUnit file, class and name against every collected ID. Repeat interrupted and outstanding whole files in four shards with the same deadlines and fresh PostgreSQL. Use the full repeat in place of overlapping cases. Exclude anonymous interruption records. Digests cover sorted-key JSON with one-space indentation and a final newline.",
+    "coverage": "Compare the full ordered collection with the baseline digest. Match each named JUnit result to a collected ID. Repeat interrupted and outstanding whole files in four shards with the same deadlines and fresh PostgreSQL. Use complete files in place of overlapping cases. Exclude anonymous interruption records. Digests cover sorted-key JSON with one-space indentation and a final newline.",
     "existing_skip_reasons": {
       "set SOURCE_INGEST_ADMISSION_CAPACITY_BENCHMARK=1 for the legacy comparison": 1,
       "set SOURCE_INGEST_ADMISSION_SCALING_BENCHMARK=1 for scaling measurements": 1,
@@ -42,77 +42,50 @@
       "source": "316aca58246dd67d45c2901569b32506c13e3b14",
       "elapsed_including_collection_and_shutdown": 1429.982,
       "runner_exit": 1,
-      "shard_exits": [
-        2,
-        2,
-        2,
-        2
-      ],
-      "shard_seconds": [
-        1316.8,
-        1325.0,
-        1318.1,
-        1315.4
-      ],
+      "shard_exits": [2, 2, 2, 2],
+      "shard_seconds": [1316.8, 1325.0, 1318.1, 1315.4],
       "shard_wall_seconds": 1344.3,
       "collected": 6053,
       "named_results": 4292,
       "anonymous_interrupt_rows": 3,
       "skips": 7,
-      "unfinished_shards": [
-        0,
-        1,
-        2,
-        3
-      ]
+      "unfinished_shards": [0, 1, 2, 3]
     },
     "first_candidate": {
       "source": "0a93e1ddcbf1d20c8340964fdcc12dd42f1bcfaf",
       "elapsed_including_collection_and_shutdown": 1408.949,
       "runner_exit": 1,
-      "shard_exits": [
-        2,
-        2,
-        2,
-        2
-      ],
-      "shard_seconds": [
-        1358.9,
-        1359.1,
-        1360.0,
-        1358.9
-      ],
+      "shard_exits": [2, 2, 2, 2],
+      "shard_seconds": [1358.9, 1359.1, 1360.0, 1358.9],
       "shard_wall_seconds": 1367.5,
       "collected": 6053,
       "named_results": 4857,
       "anonymous_interrupt_rows": 3,
       "skips": 8,
-      "unfinished_shards": [
-        0,
-        1,
-        2,
-        3
-      ]
+      "unfinished_shards": [0, 1, 2, 3]
     },
-    "interpretation": "Both attempts reached the unchanged overall deadline. Neither passed. The first candidate also took 310.261s for journal reproduction. The final fixture change below was tested in the follow-up batch."
+    "interpretation": "All three local whole-step attempts reached the unchanged 1400 second deadline. None passed. Separate replays measure remaining work and verify coverage.",
+    "revision": {
+      "source": "eacae24e663aadcae78e3ac4914da43a8bd5fad9",
+      "elapsed_including_collection_and_shutdown": 1409.19,
+      "runner_exit": 1,
+      "shard_exits": [2, 2, 2, 2],
+      "shard_seconds": [1362.0, 1362.3, 1361.9, 1361.9],
+      "shard_wall_seconds": 1370.7,
+      "collected": 6053,
+      "named_results": 4930,
+      "anonymous_interrupt_rows": 3,
+      "skips": 8,
+      "unfinished_shards": [0, 1, 2, 3]
+    }
   },
   "supplemental_runs": {
     "before": {
       "files": 72,
       "over_limit": "432.072s for the 300 MB compaction case",
       "runner_exit": 1,
-      "shard_exits": [
-        0,
-        0,
-        0,
-        0
-      ],
-      "shard_seconds": [
-        968.7,
-        1011.8,
-        836.4,
-        1034.5
-      ],
+      "shard_exits": [0, 0, 0, 0],
+      "shard_seconds": [968.7, 1011.8, 836.4, 1034.5],
       "shard_wall_seconds": 1040.3,
       "collected": 2436,
       "named_results": 2436,
@@ -125,24 +98,31 @@
       "over_limit": "331.061s for full market append including fixture setup. Compaction fell to 284.269s and journal reproduction to 266.333s.",
       "source": "d13a1e3552905cd3ae3dfc3d3bf82473a1cedf93",
       "runner_exit": 1,
-      "shard_exits": [
-        0,
-        0,
-        0,
-        0
-      ],
-      "shard_seconds": [
-        705.2,
-        754.9,
-        716.7,
-        751.1
-      ],
+      "shard_exits": [0, 0, 0, 0],
+      "shard_seconds": [705.2, 754.9, 716.7, 751.1],
       "shard_wall_seconds": 760.0,
       "collected": 2022,
       "named_results": 2022,
       "anonymous_interrupt_rows": 0,
       "skips": 2,
       "unfinished_shards": []
+    },
+    "revision": {
+      "source": "eacae24e663aadcae78e3ac4914da43a8bd5fad9",
+      "files": 52,
+      "selection": "All files with fewer named results than collected, including every case in interrupted files.",
+      "elapsed_including_collection_and_shutdown": 519.143,
+      "runner_exit": 0,
+      "shard_exits": [0, 0, 0, 0],
+      "shard_seconds": [502.2, 426.7, 450.7, 419.0],
+      "shard_wall_seconds": 503.5,
+      "collected": 1144,
+      "named_results": 1144,
+      "overlapping_ids": 21,
+      "anonymous_interrupt_rows": 0,
+      "skips": 2,
+      "unfinished_shards": [],
+      "over_limit": []
     }
   },
   "combined_case_profiles": {
@@ -152,21 +132,13 @@
       "case_times_sha256": "3d2ea275cdc4eafbb24bcf8d48b7e7959cb706d0eb0fd91e8cc215e1ac45cb59",
       "per_file_sha256": "91ec7d37a000a30b3b10fb4a3d3be424120e5c54cc0959f60a78d1c16fc44814",
       "summed_case_seconds": 7911.8,
-      "case_seconds_by_original_shard": [
-        2078.2,
-        1981.6,
-        1778.8,
-        2073.2
-      ],
+      "case_seconds_by_original_shard": [2078.2, 1981.6, 1778.8, 2073.2],
       "slowest_cases": {
         "test_snapshot_read_lock_free.py::test_reader_does_not_wait_during_in_place_compaction_of_300mb": 432.072,
         "test_snapshot_read_lock_free.py::test_reader_does_not_wait_during_full_market_append": 275.145,
         "test_snapshot_current_record_store.py::test_every_key_of_the_hosted_shaped_copy_equals_the_journal": 273.469,
         "test_snapshot_current_record_store.py::test_journal_reproduction_line_size_growth_and_compaction_block": 245.871,
-        "test_snapshot_current_record_store.py::test_full_day_replacement_keeps_one_row_per_key_and_never_blocks_readers": 162.79,
-        "test_daily_bars_store.py::test_budget_bytes_at_the_measured_listing_size_and_bytes_per_row": 122.017,
-        "test_history_availability.py::test_p95_50_symbols_on_hosted_shaped_data_and_no_stored_bytes": 114.688,
-        "test_collector_market_provenance_bound.py::test_real_pg_30_day_controller_backfill": 92.361
+        "test_snapshot_current_record_store.py::test_full_day_replacement_keeps_one_row_per_key_and_never_blocks_readers": 162.79
       }
     },
     "candidate": {
@@ -174,96 +146,58 @@
       "case_times_sha256": "9b0171506f9ac2f410390e4502f7c5d7666190872da8cec7e17aeb5b6a2737bc",
       "per_file_sha256": "9ee99916dddcba560e9746722e280a2d55950a2c2f7000efb63befdd700a7be0",
       "summed_case_seconds": 6502.7,
-      "case_seconds_by_original_shard": [
-        1582.4,
-        1701.0,
-        1567.2,
-        1652.1
-      ],
+      "case_seconds_by_original_shard": [1582.4, 1701.0, 1567.2, 1652.1],
       "slowest_cases": {
         "test_snapshot_read_lock_free.py::test_reader_does_not_wait_during_full_market_append": 331.061,
         "test_snapshot_read_lock_free.py::test_reader_does_not_wait_during_in_place_compaction_of_300mb": 284.269,
         "test_snapshot_current_record_store.py::test_every_key_of_the_hosted_shaped_copy_equals_the_journal": 275.618,
         "test_snapshot_current_record_store.py::test_journal_reproduction_line_size_growth_and_compaction_block": 266.333,
-        "test_daily_bars_store.py::test_budget_bytes_at_the_measured_listing_size_and_bytes_per_row": 176.161,
-        "test_collector_market_provenance_bound.py::test_real_pg_30_day_controller_backfill": 127.47,
-        "test_snapshot_current_record_store.py::test_full_day_replacement_keeps_one_row_per_key_and_never_blocks_readers": 121.62,
-        "test_history_availability.py::test_p95_50_symbols_on_hosted_shaped_data_and_no_stored_bytes": 112.623
+        "test_daily_bars_store.py::test_budget_bytes_at_the_measured_listing_size_and_bytes_per_row": 176.161
       }
     },
     "largest_files_seconds_before_then_candidate": {
-      "test_snapshot_read_lock_free.py": [
-        712.1,
-        620.1
-      ],
-      "test_snapshot_current_record_store.py": [
-        707.0,
-        683.6
-      ],
-      "test_intraday_official_market_identity.py": [
-        686.0,
-        571.9
-      ],
-      "test_retention.py": [
-        444.3,
-        533.2
-      ],
-      "test_intraday_snapshot_symbol_identity.py": [
-        415.2,
-        356.1
-      ],
-      "test_finmind_fundamentals_gate_coverage.py": [
-        258.5,
-        233.9
-      ],
-      "test_ingest_receipt_snapshot_refs_bounded.py": [
-        238.9,
-        187.5
-      ],
-      "test_scheduled_connector.py": [
-        233.0,
-        218.3
-      ],
-      "test_daily_bars_store.py": [
-        189.3,
-        229.8
-      ],
-      "test_collector_market_provenance_bound.py": [
-        163.8,
-        188.0
-      ],
-      "test_hypothesis_extraction.py": [
-        175.8,
-        94.8
-      ],
-      "test_collector_bundle_connector.py": [
-        174.2,
-        127.8
-      ],
-      "test_industry_classification_storage_guard.py": [
-        139.3,
-        104.9
-      ],
-      "test_controller_worker.py": [
-        138.0,
-        48.9
-      ],
-      "test_distillation_controller.py": [
-        137.3,
-        110.4
-      ],
-      "test_history_availability.py": [
-        126.0,
-        121.1
-      ],
-      "test_intraday_pending_official_recheck.py": [
-        122.0,
-        88.8
-      ],
-      "test_snapshot_min_closes_window.py": [
-        119.3,
-        108.8
-      ]
+      "test_snapshot_read_lock_free.py": [712.1, 620.1],
+      "test_snapshot_current_record_store.py": [707.0, 683.6],
+      "test_intraday_official_market_identity.py": [686.0, 571.9],
+      "test_retention.py": [444.3, 533.2],
+      "test_intraday_snapshot_symbol_identity.py": [415.2, 356.1],
+      "test_finmind_fundamentals_gate_coverage.py": [258.5, 233.9],
+      "test_ingest_receipt_snapshot_refs_bounded.py": [238.9, 187.5],
+      "test_scheduled_connector.py": [233.0, 218.3],
+      "test_daily_bars_store.py": [189.3, 229.8],
+      "test_collector_market_provenance_bound.py": [163.8, 188.0]
+    },
+    "revision": {
+      "named_results": 6053,
+      "passed": 6043,
+      "skipped": 10,
+      "case_times_sha256": "6771a111e371bde501275496b32a74d3c14378d3e1696a596ef93b89f768e69c",
+      "digest_input": "Object mapping each node ID to [JUnit seconds, skip reason or null], with replayed files replacing their partial results.",
+      "summed_case_seconds": 6080.9,
+      "slowest_cases": {
+        "test_snapshot_read_lock_free.py::test_reader_does_not_wait_during_full_market_append": 220.002,
+        "test_snapshot_current_record_store.py::test_journal_reproduction_line_size_growth_and_compaction_block": 209.279,
+        "test_snapshot_read_lock_free.py::test_reader_does_not_wait_during_in_place_compaction_of_300mb": 201.45,
+        "test_snapshot_current_record_store.py::test_every_key_of_the_hosted_shaped_copy_equals_the_journal": 162.204,
+        "test_history_availability.py::test_p95_50_symbols_on_hosted_shaped_data_and_no_stored_bytes": 140.447,
+        "test_snapshot_current_record_store.py::test_full_day_replacement_keeps_one_row_per_key_and_never_blocks_readers": 111.493,
+        "test_daily_bars_store.py::test_budget_bytes_at_the_measured_listing_size_and_bytes_per_row": 106.313,
+        "test_collector_market_provenance_bound.py::test_real_pg_30_day_controller_backfill": 79.153
+      },
+      "slowest_files_seconds": {
+        "test_snapshot_current_record_store.py": 501.5,
+        "test_snapshot_read_lock_free.py": 425.9,
+        "test_intraday_official_market_identity.py": 415.2,
+        "test_retention.py": 382.8,
+        "test_intraday_snapshot_symbol_identity.py": 376.9,
+        "test_finmind_fundamentals_gate_coverage.py": 284.1,
+        "test_scheduled_connector.py": 237.9,
+        "test_ingest_receipt_snapshot_refs_bounded.py": 200.2,
+        "test_distillation_queue_lifetime.py": 161.0,
+        "test_history_availability.py": 158.5,
+        "test_daily_bars_store.py": 156.1,
+        "test_distillation_controller.py": 149.7
+      }
     }
   },
   "changes": [
@@ -273,7 +207,9 @@
     "Read the 10700-key journal once for parity and replacement, retaining original values before writes. Independently seed SQLite. Retain 60 closes per key and 500-record batches.",
     "Share one 17500-key append with compaction. Each operation has its own reader measurements with the original 2000-call minimum, 10 ms interval and 50 ms bound.",
     "Generate each v1 input shape from a real snapshot, changing prices, references, lineage and IDs per key. Compare each encoded line with the original journal from the baseline replay.",
-    "Estimate LPT weights from baseline plus replay, discounting up to 0.18 seconds per case of setup and allowing for the four fixture changes. Estimated shard loads are 1670, 1670, 1669, 1669 seconds."
+    "Initial local LPT estimates used the baseline plus replay, discounting up to 0.18 seconds per case of setup. Estimated shard loads were 1670, 1670, 1669, 1669 seconds.",
+    "Revision replaces 483 additional initial writes using fixed DAY and the real writer's cached bytes. Other dates and actual refetches still run. All 3345 pre-existing assertion ASTs in the official market test match. Compared both files and 271 verified rows against fresh writes for 2330, 6488, 00631L and 2330.TWSE at 104 and 120. Quarantining one copy left its sibling unchanged.",
+    "Check the startup live key count instead of reloading the 537880200 byte journal again. The constructor already loads the file. The extra reload verified the consumed prefix, so the full observed timing change cannot be attributed to that removal alone."
   ],
   "original_and_final_journal_bytes": [
     {
@@ -287,6 +223,84 @@
       "sha256": "13f885967bbbc38ac9a267464213b02e1de3ba6ba66c017c53eebcbf96c132e4"
     }
   ],
-  "runner_validation": "python3 -m unittest scripts.test_ci_source_ingestion_test_shards scripts.test_branch_ci_gate_selection (41 passed)",
-  "pr_validation": "Read Run source ingestion tests in Branch CI for the submitted head. The 900 second target, required checks and independent Claude review are separate from these local measurements."
+  "runner_validation": "python3 -m unittest scripts.test_ci_source_ingestion_test_shards scripts.test_branch_ci_gate_selection (41 passed), python3 scripts/ci_test_inventory.py check and python3 scripts/check_test_wall_clock.py check (both exit 0).",
+  "pr_validation": {
+    "workflow": "Branch CI / Smoke acceptance / Run source ingestion tests, Ubuntu 24.04, Python 3.12, PostgreSQL 16. Step durations include collection. GitHub allocates separate runners.",
+    "base": {
+      "sha": "1c0f69fc9c6f1869e6a21709be0df7bd716d3bf7",
+      "job": "https://github.com/ajoe734/pantheon/actions/runs/52132413775/job/161220020551",
+      "started_at": "2026-12-27T16:38:56Z",
+      "completed_at": "2026-12-27T16:55:59Z",
+      "seconds": 1023,
+      "result": "success",
+      "shard_seconds": [956, 919, 979, 930],
+      "ran": 6053,
+      "skipped": 11
+    },
+    "pr_9438_before_revision": {
+      "sha": "e5789fb5b68fee80fdfd571319d0f8e36d76475a",
+      "job": "https://github.com/ajoe734/pantheon/actions/runs/52141562078/job/161236796614",
+      "started_at": "2026-12-27T17:34:29Z",
+      "completed_at": "2026-12-27T17:49:27Z",
+      "seconds": 898,
+      "result": "success"
+    },
+    "interpretation": "The pre-revision PR was 125 seconds faster than its dev base and 2 seconds under the 900 second target. The 300 second saving is unproven. #9390 ran only 6047 cases and is excluded from the comparison. Record the new head's actual run in the canonical handoff to avoid changing that head after CI."
+  },
+  "revision_lock_free": {
+    "build_seconds": 44.1,
+    "keys": 17500,
+    "journal_bytes": 537880200,
+    "append_writer_seconds": 106.23,
+    "append_bytes_written": 536975800,
+    "append": {
+      "get": {
+        "calls": 8254,
+        "longest_call_ms": 0.59
+      },
+      "journal_stats": {
+        "calls": 8284,
+        "longest_call_ms": 0.16
+      },
+      "live_symbols": {
+        "calls": 8064,
+        "longest_call_ms": 8.96
+      },
+      "host_load_avg": [6.310546875, 6.95263671875, 7.27294921875]
+    },
+    "compaction_writer_seconds": 200.91,
+    "compaction_bytes": {
+      "before": 1074856000,
+      "after": 536975800
+    },
+    "compaction": {
+      "get": {
+        "calls": 14911,
+        "longest_call_ms": 0.65
+      },
+      "journal_stats": {
+        "calls": 14928,
+        "longest_call_ms": 0.32
+      },
+      "live_symbols": {
+        "calls": 14522,
+        "longest_call_ms": 11.06
+      },
+      "host_load_avg": [7.2548828125, 6.91748046875, 7.1767578125]
+    },
+    "partial_batch": {
+      "keys": 1500,
+      "reads": 16985,
+      "third_states": 0
+    },
+    "bytes_sha256_25_keys": "03443914d0a10cdac2692663bc63aca7631c0a0e4f3330aa43e3ea502031a67b"
+  },
+  "residual_findings": [
+    {
+      "file": "services/source_ingestion/tests/test_retention.py",
+      "owner": "SOURCE-RETENTION-ENABLE-ENFORCE-20261226",
+      "seconds_in_local_profiles": [444.3, 533.2, 382.8],
+      "disposition": "Repeated world setup remains outside this change. Report timing to the existing owner."
+    }
+  ]
 }
