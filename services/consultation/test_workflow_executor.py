@@ -2099,3 +2099,309 @@ def test_cancelled_frozen_close_wait_is_never_revived(parked_chair, monkeypatch)
     assert len(memos) == 1 and memos[0]["status"] == "submitted"
     assert len(scopes) == 1
     assert _chair_tick(stack)["completed"] == 0
+
+
+def _prepare_cutoff_wait_meeting(
+    parked_chair,
+    *,
+    late: bool = False,
+) -> tuple[dict[str, Any], str, list[str], dict[str, Any], dict[str, Any], str, str, str]:
+    from datetime import datetime, timedelta, timezone
+
+    stack, mid, scopes = parked_chair
+    stack["cfg"] = replace(stack["cfg"], batch_size=1, retry_after_seconds=0)
+    cfg = stack["cfg"]
+    store = consultation_main.store
+    state = WorkflowStateStore(cfg.state_path)
+    key = dict(tenant_id=cfg.tenant_id, request_id=mid)
+    now = datetime.now(timezone.utc)
+    deadline = now - timedelta(seconds=1)
+    submitted = deadline + timedelta(seconds=1) if late else deadline - timedelta(milliseconds=120)
+    deadline_iso = deadline.isoformat().replace("+00:00", "Z")
+    submitted_iso = submitted.isoformat().replace("+00:00", "Z")
+    meeting = store.get_meeting(mid)
+    meeting["created_at"] = (now - timedelta(seconds=20)).isoformat().replace("+00:00", "Z")
+    meeting["prior_actions"] = [{"action_id": _WAIT_TICKET, "state": "returned", "revision": 4}]
+    meeting["wait_state"].update(
+        started_at=(now - timedelta(seconds=10)).isoformat().replace("+00:00", "Z"),
+        deadline_at=deadline_iso,
+    )
+    store.put_meeting(meeting)
+    wf._EXHAUSTION_RECORDED.clear()
+    wf._record_recovery_exhausted(cfg, state.get(**key))
+    assert wf._api_get(cfg, f"/api/consult/requests/{mid}")["status"] == "failed"
+    return stack, mid, scopes, key, meeting, deadline_iso, submitted_iso, "note-v5"
+
+
+def _make_v5_owner_transport(
+    meeting: dict[str, Any],
+    *,
+    tenant_id: str,
+    mid: str,
+    submitted_iso: str,
+    note_id: str,
+    checksum: str,
+):
+    def owner(method, path, tenant, **kwargs):
+        assert method == "GET" and tenant == tenant_id
+        if path == "/api/research/tickets/" + _WAIT_TICKET:
+            return {
+                "tenant_id": tenant,
+                "ticket_id": _WAIT_TICKET,
+                "meeting_action": {
+                    **meeting["meeting_series"],
+                    "meeting_id": mid,
+                    "acceptance_criterion": "Cite both alternatives",
+                    "deliverable": "Comparison note",
+                },
+                "action_state": "submitted",
+                "revision": 5,
+                "owner": "persona-alpha",
+                "submitted_at": submitted_iso,
+                "evidence_refs": [
+                    {
+                        "kind": "research_note",
+                        "artifact_id": note_id,
+                        "checksum": checksum,
+                        "tenant_id": tenant,
+                    }
+                ],
+            }
+        assert path == f"/api/research/notes/{note_id}"
+        return {
+            "title": "Comparison v5",
+            "body": "A completed 10 days. B completed 20. See sources X and Y.",
+            "source_refs": [],
+            "_meeting_binding": {"tenant_id": tenant, "ticket_id": _WAIT_TICKET},
+            "_meeting_digest": checksum,
+        }
+
+    return owner
+
+
+def _raise_transient_read_fault(kind: str, mo: Any) -> None:
+    if kind == "http_503":
+        raise mo.MeetingOutputRoutingError("research_owner_http_503", status_code=503)
+    if kind == "url_error":
+        raise urllib.error.URLError(ConnectionResetError(104, "Connection reset by peer"))
+    if kind == "timeout":
+        raise TimeoutError("timed out")
+    raise AssertionError(f"unexpected fault kind: {kind}")
+
+
+@pytest.mark.parametrize(
+    ("target", "fault", "late"),
+    [
+        ("ticket", "http_503", False),
+        ("note", "http_503", False),
+        ("ticket", "url_error", False),
+        ("note", "timeout", False),
+        ("ticket", "http_503", True),
+        ("note", "http_503", True),
+    ],
+)
+def test_waited_ticket_transient_read_fault_recovers_after_deadline(
+    parked_chair, monkeypatch, target, fault, late
+):
+    from services.consultation import meeting_outputs as mo
+
+    stack, mid, scopes, key, meeting, deadline_iso, submitted_iso, note_id = (
+        _prepare_cutoff_wait_meeting(parked_chair, late=late)
+    )
+    cfg = stack["cfg"]
+    store = consultation_main.store
+    state = WorkflowStateStore(cfg.state_path)
+    original_rounds = json.loads(json.dumps(meeting["rounds"]))
+    checksum = "c" * 64
+    owner = _make_v5_owner_transport(
+        meeting,
+        tenant_id=cfg.tenant_id,
+        mid=mid,
+        submitted_iso=submitted_iso,
+        note_id=note_id,
+        checksum=checksum,
+    )
+    suffix = "/" + (_WAIT_TICKET if target == "ticket" else note_id)
+    injected: list[str] = []
+
+    def flaky_owner(method, path, tenant, **kwargs):
+        if method == "GET" and not injected and path.endswith(suffix):
+            injected.append(path)
+            _raise_transient_read_fault(fault, mo)
+        return owner(method, path, tenant, **kwargs)
+
+    monkeypatch.setattr(mo, "_action_request", flaky_owner)
+
+    first = _chair_tick(stack)
+    assert len(injected) == 1
+    assert first["blocked"] == 1 and first["dead_lettered"] == 0 and first["completed"] == 0, first
+    during = store.get_meeting(mid)
+    assert during["status"] == "waiting_for_evidence"
+    assert during["wait_state"]["status"] == "waiting"
+    assert during["wait_state"]["resumed_once"] is False
+    assert during["wait_state"]["deadline_at"] == deadline_iso
+    assert not scopes
+
+    second = _chair_tick(stack)
+    assert second["completed"] == 1 and second["dead_lettered"] == 0, second
+    closed = store.get_meeting(mid)
+    assert closed["status"] == "closed"
+    assert closed["wait_state"]["resumed_once"] is True
+    assert closed["wait_state"]["deadline_at"] == deadline_iso
+    assert closed["rounds"][:2] == original_rounds
+    assert not any(":round1" in s or ":round2" in s for s in scopes)
+    assert sum(":synthesis" in s for s in scopes) == 1
+    assert wf._api_get(cfg, f"/api/consult/requests/{mid}")["status"] == "published"
+    assert len(_chair_api_memos(stack, mid)) == 2
+    assert state.get(**key)["status"] == "completed"
+    if late:
+        assert closed["wait_state"]["status"] == "timed_out"
+        assert closed["round"] == 2
+        assert not any(":round3" in s for s in scopes)
+        assert not closed["new_evidence"]
+    else:
+        assert closed["wait_state"]["status"] == "resumed"
+        assert [r["round"] for r in closed["rounds"]] == [1, 2, 3]
+        assert sum(":round3" in s for s in scopes) == len(meeting["participants"]) == 3
+        assert [item["checksum"] for item in closed["new_evidence"]] == [checksum]
+        assert closed["new_evidence"][0]["revision"] == 5
+    assert _chair_tick(stack)["completed"] == 0
+
+
+@pytest.mark.parametrize(
+    ("target", "fault"),
+    [
+        ("ticket", "http_503"),
+        ("note", "http_503"),
+        ("ticket", "url_error"),
+    ],
+)
+def test_waited_ticket_sustained_transient_fault_exhausts_to_execution_failed(
+    parked_chair, monkeypatch, target, fault
+):
+    from services.consultation import meeting_outputs as mo
+
+    stack, mid, scopes, key, meeting, deadline_iso, submitted_iso, note_id = (
+        _prepare_cutoff_wait_meeting(parked_chair, late=False)
+    )
+    cfg = stack["cfg"]
+    store = consultation_main.store
+    state = WorkflowStateStore(cfg.state_path)
+    owner = _make_v5_owner_transport(
+        meeting,
+        tenant_id=cfg.tenant_id,
+        mid=mid,
+        submitted_iso=submitted_iso,
+        note_id=note_id,
+        checksum="d" * 64,
+    )
+    suffix = "/" + (_WAIT_TICKET if target == "ticket" else note_id)
+    reads: list[str] = []
+
+    def failing_owner(method, path, tenant, **kwargs):
+        reads.append(path)
+        if method == "GET" and path.endswith(suffix):
+            _raise_transient_read_fault(fault, mo)
+        return owner(method, path, tenant, **kwargs)
+
+    monkeypatch.setattr(mo, "_action_request", failing_owner)
+
+    for _ in range(2):
+        res = _chair_tick(stack)
+        assert res["blocked"] == 1 and res["dead_lettered"] == 0 and res["completed"] == 0, res
+        still = store.get_meeting(mid)
+        assert still["status"] == "waiting_for_evidence"
+        assert still["wait_state"]["status"] == "waiting"
+        assert still["wait_state"]["resumed_once"] is False
+        assert still["wait_state"]["deadline_at"] == deadline_iso
+
+    third = _chair_tick(stack)
+    assert third["dead_lettered"] == 1 and third["completed"] == 0, third
+    row = state.get(**key)
+    assert row["status"] == "dead_letter"
+    assert row["blocked_count"] == 3
+    assert str(row["last_error"] or "").startswith("waited_ticket_verification_unavailable:")
+    assert recovery_exhausted(row) is True
+
+    base = "/api/consult/meetings"
+    detail = wf._api_get(cfg, f"{base}/{mid}")
+    assert detail["status"] == "waiting_for_evidence"
+    assert detail["effective_status"] == "execution_failed"
+    upcoming = wf._api_get(cfg, base + "?status=upcoming")
+    assert upcoming["items"] == []
+    assert upcoming["summary"]["dead_letter_count"] == 1
+    assert [it["meeting_id"] for it in wf._api_get(cfg, base + "?status=execution_failed")["items"]] == [mid]
+    assert not scopes
+    assert not _chair_api_memos(stack, mid)
+
+    fourth = _chair_tick(stack)
+    assert fourth["recovery"]["redriven"] == []
+    assert mid in fourth["recovery"]["exhausted"]
+    assert wf._api_get(cfg, f"/api/consult/requests/{mid}")["status"] == "failed"
+
+    reads_after_exhaust = len(reads)
+    for _ in range(2):
+        tick = _chair_tick(stack)
+        assert tick["recovery"]["redriven"] == [] and tick["completed"] == 0
+    assert len(reads) == reads_after_exhaust
+
+
+@pytest.mark.parametrize(
+    ("target", "error"),
+    [
+        ("ticket", 404),
+        ("note", 404),
+        ("ticket", 401),
+        ("ticket", 403),
+        ("note", 403),
+        ("note", "digest_mismatch"),
+        ("ticket", "foreign_receipt"),
+    ],
+)
+def test_waited_ticket_permanent_read_errors_time_out_safely(
+    parked_chair, monkeypatch, target, error
+):
+    from services.consultation import meeting_outputs as mo
+
+    stack, mid, scopes, key, meeting, _deadline_iso, submitted_iso, note_id = (
+        _prepare_cutoff_wait_meeting(parked_chair, late=False)
+    )
+    cfg = stack["cfg"]
+    store = consultation_main.store
+    owner = _make_v5_owner_transport(
+        meeting,
+        tenant_id=cfg.tenant_id,
+        mid=mid,
+        submitted_iso=submitted_iso,
+        note_id=note_id,
+        checksum="e" * 64,
+    )
+    suffix = "/" + (_WAIT_TICKET if target == "ticket" else note_id)
+    target_reads: list[str] = []
+
+    def bad_owner(method, path, tenant, **kwargs):
+        if method == "GET" and path.endswith(suffix):
+            target_reads.append(path)
+            if isinstance(error, int):
+                raise mo.MeetingOutputRoutingError(f"research_owner_http_{error}", status_code=error)
+            if error == "digest_mismatch":
+                data = owner(method, path, tenant, **kwargs)
+                return {**data, "_meeting_digest": "f" * 64}
+            if error == "foreign_receipt":
+                data = owner(method, path, tenant, **kwargs)
+                return {**data, "tenant_id": "foreign-tenant"}
+        return owner(method, path, tenant, **kwargs)
+
+    monkeypatch.setattr(mo, "_action_request", bad_owner)
+
+    res = _chair_tick(stack)
+    assert res["completed"] == 1 and res["blocked"] == 0 and res["dead_lettered"] == 0, res
+    assert len(target_reads) == 1
+    closed = store.get_meeting(mid)
+    assert closed["status"] == "closed"
+    assert closed["wait_state"]["status"] == "timed_out"
+    assert closed["wait_state"]["resumed_once"] is True
+    assert closed["round"] == 2
+    assert not any(":round1" in s or ":round2" in s or ":round3" in s for s in scopes)
+    assert sum(":synthesis" in s for s in scopes) == 1
+    assert wf._api_get(cfg, f"/api/consult/requests/{mid}")["status"] == "published"

@@ -18,6 +18,12 @@
       "closed_replay_recovery": "Added _is_closed_chair_wait_replay accepting closed + action_decision_frozen=true + closed_at + outcome==synthesis.outcome + minutes.memo_id with request status==published (completed_at optional), used identically by _execute_meeting_claim and recover_dead_letters. Allows replay of final sync/completion after transient or sustained outages without reopening a request or repeating rounds/synthesis; cancelled, foreign, unresumed, completed-frozen, and mismatched rows remain refused.",
       "dns_transport_allowlist": "Added exact container name-resolution error strings ([Errno -2] Name or service not known and [Errno -3] Temporary failure in name resolution, with and without '<urlopen error ...>') to _WAIT_TRANSPORT_ERRORS in workflow_state.py. Exact-match frozenset only; wrapped errors remain exhausted.",
       "regressions": "Added test_resumed_wait_close_outage_recovers_once covering all 8 close interruption points (save1 before/reply-lost, publish1 reply-lost, save2 before, publish2 reply-lost, persist_closed reply-lost, final before/reply-lost; transient via batch_size=1 and sustained to dead_letter), test_cancelled_frozen_close_wait_is_never_revived, 4 DNS allowlist assertions (plus wrapped refusals), and 9 negative tuples in test_wait_probe_never_revives_ineligible_rows_or_spends_budget_offline."
+    },
+    "57348a6035_reopen": {
+      "reopened_head": "57348a6035957d31e6d764ff6c1ae07b3cc3b8fe",
+      "base_synced": "e16db5cb65 (merged via e9ff94477a)",
+      "transient_wait_verification": "Added WaitVerificationUnavailableError and _is_transient_waited_ticket_error in services/consultation/meetings.py. Past deadline, transient waited-ticket/note read failures (exact transport exceptions or HTTP 5xx/408/429) raise instead of marking timed_out, retrying boundedly through existing executor state.block while preserving original deadline_at and evaluating timeliness by submitted_at <= deadline_at. Sustained faults exhaust to dead_letter -> effective_status=execution_failed and request status=failed with zero infinite polling; 404/401/403/digest/foreign/late outcomes remain safe.",
+      "regressions": "Added 3 formal regressions (16 parametrized cases) in services/consultation/test_workflow_executor.py: test_waited_ticket_transient_read_fault_recovers_after_deadline (6 cases: ticket/note x 503/URLError/TimeoutError, timely & late), test_waited_ticket_sustained_transient_fault_exhausts_to_execution_failed (3 cases), and test_waited_ticket_permanent_read_errors_time_out_safely (7 cases). Re-ran Claude PG16 repro test_cutoff_transient.py (sha256 da4383bfb0a34ec658b3637ef03b42615f80a29e17423146fc39194a77a2edac): 3/3 passed."
     }
   },
   "incident": {
@@ -34,29 +40,29 @@
     "before": "Two regressions failed before the fix. Detail still reported waiting_for_evidence and the failed request completed zero times.",
     "after": [
       {
-        "command": "pytest -q -p no:cacheprovider /tmp/pantheon-chair-verify-20261227.eaXVRzq4/test_original_meeting.py -k \"test_resume_close_failure or test_interrupted_again or test_stored_dead_wait or test_visible_parked or test_return_deadline\"",
-        "passed": 17,
-        "note": "Coordinator diagnostic SHA256 d8481e9b205c605137e2ca88dc316bd20f659bdbf19f9e50d04868dcab434d7a (not copied into repo). 8/8 test_resume_close_failure pass; 0 failures."
+        "command": "RESEARCH_MEETING_TEST_DSN=<disposable-pg16> .venv-pantheon/bin/python3 -m pytest -v -p no:cacheprovider /tmp/pantheon-chair-verify-20261227.eaXVRzq4/test_cutoff_transient.py",
+        "passed": 3,
+        "note": "Claude reopen repro (sha256 da4383bfb0a34ec658b3637ef03b42615f80a29e17423146fc39194a77a2edac) on disposable postgres:16-alpine (cleaned up). 3/3 passed (none, ticket, note), 0 failed in 28.48s."
       },
       {
-        "command": "pytest -q -p no:cacheprovider services/consultation/test_workflow_executor.py services/consultation/test_request_idempotency.py services/consultation/tests/test_persona_meeting_routes.py services/consultation/tests/test_meeting_list_conclusion.py",
-        "passed": 135,
-        "note": "All 74 executor tests (including 8/8 close-outage, cancelled-frozen, DNS, negative tuples) plus idempotency, routes, and list conclusion."
+        "command": ".venv-pantheon/bin/python3 -m pytest -q -p no:cacheprovider services/consultation/test_workflow_executor.py services/consultation/test_request_idempotency.py services/consultation/tests/test_persona_meeting_routes.py services/consultation/tests/test_meeting_list_conclusion.py",
+        "passed": 151,
+        "note": "All 90 executor tests (including 16 new parametrized transient/sustained/permanent waited-ticket read-fault cases, 8/8 close-outage, cancelled-frozen, DNS, negative tuples) plus idempotency, routes, and list conclusion. 151 passed, 0 failed in 189.78s."
       },
       {
-        "command": "pytest -q -p no:cacheprovider services/consultation/test_workflow_executor.py services/consultation/tests/test_persona_meetings.py -k \"test_parked_failure_visibility or test_two_meetings_adoption_actual_round_inputs_review_same_ticket or test_paged_research_ticket_source_is_unresolved_without_owner_lookup or test_data_aware_chair_three_personas_normal_engine or test_mt2_meeting_held_with_slow_gateway_and_concurrent_persona_ensure or test_in_round_wait\"",
-        "passed": 20,
-        "note": "Co-invocation isolation check; 269 deselected, 0 failures."
+        "command": ".venv-pantheon/bin/python3 -m pytest -q -p no:cacheprovider services/consultation/test_workflow_executor.py services/consultation/tests/test_persona_meetings.py -k \"test_parked_failure_visibility or test_waited_ticket_transient_read_fault_recovers_after_deadline or test_in_round_wait\"",
+        "passed": 7,
+        "note": "Co-invocation isolation check; 298 deselected, 0 failed in 25.86s."
       },
       {
-        "command": "pytest -q -p no:cacheprovider services/control-plane/bff/meetings/test_client_execution_state.py services/control-plane/bff/tests/test_meetings_views.py tests/test_pytest_import_isolation.py",
+        "command": ".venv-pantheon/bin/python3 -m pytest -q -p no:cacheprovider services/control-plane/bff/meetings/test_client_execution_state.py services/control-plane/bff/tests/test_meetings_views.py tests/test_pytest_import_isolation.py",
         "passed": 64,
-        "note": "50 BFF tests + 14 import isolation tests."
+        "note": "50 BFF tests + 14 import isolation tests. 64 passed, 0 failed in 39.13s."
       },
       {
-        "command": "DATABASE_URL=postgresql://postgres@127.0.0.1:<port>/consultation_test pytest -q -p no:cacheprovider services/consultation",
-        "passed": 648,
-        "note": "Disposable postgres:16-alpine container (35c38c63b8ef, removed via trap after exit); rankings.rankings bootstrapped. 648 passed, 18 skipped, 0 failed in 807.26s."
+        "command": "RESEARCH_MEETING_TEST_DSN=<disposable-pg16> .venv-pantheon/bin/python3 -m pytest -q -p no:cacheprovider services/consultation/tests/test_persona_meetings.py services/consultation/tests/test_persona_meeting_action_loop.py",
+        "passed": 296,
+        "note": "Disposable postgres:16-alpine container (removed via trap after exit). 296 passed, 0 failed in 411.62s."
       },
       {
         "command": "python3 scripts/git/diff_budget.py --base origin/dev",
@@ -69,7 +75,7 @@
         "note": "406 entries, 0 failures."
       },
       {
-        "command": "python3 scripts/check_staged_generated_files.py $(git diff --name-only origin/dev)",
+        "command": "python3 scripts/check_staged_generated_files.py $(git diff --name-only origin/dev...HEAD)",
         "passed": true
       }
     ],
@@ -130,6 +136,7 @@
   "residuals": [
     "Serialized manifest sync required. Existing whole-writer retention tracked under RC3 WP3.1.",
     "Hosted readback belongs to the coordinator. No natural event required for deterministic review.",
+    "list_meetings_view does not project wait_state details and shape_meeting_detail whitelist omits wait_state for UI display (operators cannot see waited assignee, question/ticket, or deadline).",
     "Baseline PR #9403 run 52010970854 Test sweep (shard 1) had an unrelated 600s timeout in scripts/test_dev_tw_market_refresh.py."
   ]
 }

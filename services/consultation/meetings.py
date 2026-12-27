@@ -4836,6 +4836,47 @@ def _wait_deadline_reached(deadline_at: Any) -> bool:
     return deadline is None or deadline <= datetime.now(timezone.utc)
 
 
+class WaitVerificationUnavailableError(RuntimeError):
+    """Raised when a waited ticket cannot be verified due to a transient owner/transport failure."""
+
+
+_TRANSIENT_WAITED_READ_EXCEPTIONS: frozenset[str] = frozenset(
+    {
+        "URLError",
+        "TimeoutError",
+        "timeout",
+        "ConnectionError",
+        "ConnectionRefusedError",
+        "ConnectionResetError",
+        "ConnectionAbortedError",
+        "BrokenPipeError",
+        "OSError",
+        "gaierror",
+        "herror",
+        "RemoteDisconnected",
+        "IncompleteRead",
+        "BadStatusLine",
+        "HTTPException",
+        "SSLError",
+        "SSLEOFError",
+    }
+)
+
+
+def _is_transient_waited_ticket_error(result: Any) -> bool:
+    if not isinstance(result, Mapping) or result.get("status") != "unavailable":
+        return False
+    reason = str(result.get("reason") or "").strip()
+    if reason in _TRANSIENT_WAITED_READ_EXCEPTIONS:
+        return True
+    if reason.startswith("research_owner_http_"):
+        suffix = reason[len("research_owner_http_") :]
+        if suffix.isdigit():
+            code = int(suffix)
+            return 500 <= code <= 599 or code in {408, 429}
+    return False
+
+
 def _timely_wait_return(meeting: Mapping[str, Any], result: Mapping[str, Any]) -> bool:
     """Research verifies the tenant, series, ticket and evidence digest on read.
     After an outage its submission time, not the time of the poll, determines eligibility.
@@ -5070,6 +5111,7 @@ def execute_persona_meeting(
     if resuming_wait:
         waited_tid = str(wait_state.get("ticket_id") or "").strip()
         waited_evidence_arrived = False
+        waited_read: Optional[Mapping[str, Any]] = None
         if waited_tid:
             from .meeting_outputs import read_same_meeting_waited_ticket
             waited_read = read_same_meeting_waited_ticket(meeting, waited_tid)
@@ -5118,6 +5160,11 @@ def execute_persona_meeting(
             # Unchanged poll: return the stored record so the executor sync is an idempotent
             # no-op (store.put_meeting dedupes equal records) instead of a new ~14KB lifecycle upsert.
             return store.get_meeting(meeting_id) or meeting
+        if not has_new_ev and waited_tid and _is_transient_waited_ticket_error(waited_read):
+            reason = str((waited_read or {}).get("reason") or "unavailable")
+            raise WaitVerificationUnavailableError(
+                f"waited_ticket_verification_unavailable:{reason}"
+            )
         meeting["wait_state"] = {
             **dict(wait_state),
             "status": "resumed" if has_new_ev else "timed_out",
