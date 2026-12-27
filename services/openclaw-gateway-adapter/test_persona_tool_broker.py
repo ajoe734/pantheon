@@ -12005,6 +12005,49 @@ def test_r1_read_action_evidence_segment_and_sessions_spawn_camelcase_depth_cap_
 
 
 
+def test_r1_p1b_governed_mcp_raw_readback_and_worker_gate(tmp_path, monkeypatch):
+    import main as adapter
+    from fastapi.testclient import TestClient
+    from integrations.openclaw import persona_agent_sync as sync
+    from integrations.openclaw.test_governed_mcp_registration import ON
+
+    monkeypatch.setattr(adapter, "_OPENCLAW_AGENT_STATE_DIR", tmp_path)
+    monkeypatch.setattr(adapter, "_ASSISTANT_SERVICE_TOKEN", "fixture-service")
+    path = tmp_path / "openclaw.json"
+    sid = "pantheon-market-data-mcp"
+    servers = {sid: sync.build_governed_mcp_server_entry(sid, ON)}
+    config = {"agents": {"list": []}, "mcp": {"servers": servers}}
+    path.write_text(json.dumps(config))
+    read = ["openclaw", "config", "get", "mcp.servers", "--json"]
+    client = TestClient(adapter.app)
+    url = "/api/openclaw-adapter/agents/mcp/governed-servers"
+    headers = {"X-Pantheon-Service-Token": "fixture-service"}
+    assert json.loads(adapter._gateway_state_agent_runner(read).stdout) == servers
+    assert client.get(url, headers=headers).json()["registered"] == servers
+    servers[sid]["env"]["PERSONA_TOOL_BROKER_TOKEN"] = "fixture-expanded"
+    path.write_text(json.dumps(config))
+    response = client.get(url, headers=headers)
+    assert response.status_code == 503 and "fixture-expanded" not in response.text
+    with pytest.raises(RuntimeError, match="invalid_governed_mcp_server"):
+        adapter._gateway_state_agent_runner(read)
+
+    broker = PersonaToolBroker(BrokerConfig(enabled=True, token="fixture-only", state_path=str(tmp_path / "gate.db")),
+                               agent_lookup=lambda _: None, memory_get=lambda *_: {})
+    monkeypatch.setattr(adapter, "_PERSONA_TOOL_BROKER", broker)
+    monkeypatch.setattr(broker, "research_worker_descriptor", lambda: pytest.fail("unexpected owner call"))
+    url = "/internal/persona-tools/v1/research-worker-descriptor"
+    switches = (sync.MCP_REGISTRATION_ENABLED_ENV, "PERSONA_RESEARCH_AUTHORITY_OWNER_APPROVED",
+                "PERSONA_RESEARCH_WORKER_MCP_ENABLED")
+    for name in switches:
+        monkeypatch.setenv(name, "true")
+    assert client.post(url).status_code == 403
+    assert client.post(url, headers={"Authorization": "Bearer wrong"}).status_code == 403
+    for name in switches:
+        monkeypatch.setenv(name, "false")
+        assert client.post(url, headers={"Authorization": "Bearer fixture-only"}).status_code == 404
+        monkeypatch.setenv(name, "true")
+
+
 def test_r1_p1b_adapter_direct_readback_merges_verified_sidecar_and_fails_closed(tmp_path, monkeypatch):
     """Tool-profile + governed-servers GET read openclaw.json and the sidecar directly (no CLI spawn)."""
     from unittest.mock import patch
