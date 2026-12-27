@@ -6,6 +6,16 @@ x-pantheon-compose-contract:
   topology: dev-single-vm-baseline
   execution_boundary: co-located-dev-only
 
+# Callers and verifiers must agree on all three signing settings.
+x-runtime-jwt: &runtime-jwt
+  PANTHEON_RUNTIME_JWT_SECRET: ${PANTHEON_RUNTIME_JWT_SECRET:-${PANTHEON_BFF_JWT_SECRET:-${PANTHEON_DEV_BFF_JWT_SECRET:-}}}
+  PANTHEON_RUNTIME_JWT_ISSUER: ${PANTHEON_RUNTIME_JWT_ISSUER:-${PANTHEON_BFF_JWT_ISSUER:-${PANTHEON_DEV_BFF_JWT_ISSUER:-}}}
+  PANTHEON_RUNTIME_JWT_AUDIENCE: ${PANTHEON_RUNTIME_JWT_AUDIENCE:-${PANTHEON_BFF_JWT_AUDIENCE:-${PANTHEON_DEV_BFF_JWT_AUDIENCE:-}}}
+x-deployment-jwt: &deployment-jwt
+  PANTHEON_DEPLOYMENT_JWT_SECRET: ${PANTHEON_DEPLOYMENT_JWT_SECRET:-${PANTHEON_BFF_JWT_SECRET:-${PANTHEON_DEV_BFF_JWT_SECRET:-}}}
+  PANTHEON_DEPLOYMENT_JWT_ISSUER: ${PANTHEON_DEPLOYMENT_JWT_ISSUER:-${PANTHEON_BFF_JWT_ISSUER:-${PANTHEON_DEV_BFF_JWT_ISSUER:-}}}
+  PANTHEON_DEPLOYMENT_JWT_AUDIENCE: ${PANTHEON_DEPLOYMENT_JWT_AUDIENCE:-${PANTHEON_BFF_JWT_AUDIENCE:-${PANTHEON_DEV_BFF_JWT_AUDIENCE:-}}}
+
 services:
   dev-paper-principal-issuer:
     profiles: ["dev-paper-principals"]
@@ -1285,7 +1295,8 @@ services:
       OPENCLAW_ALLOWED_TOOLS: ${OPENCLAW_ALLOWED_TOOLS:-assistant.command,assistant.provider.reauth,assistant.provider.register,assistant.openclaw.ask,assistant.control_mode.status,assistant.transcript.resync}
       OPENCLAW_BROKER_SIDECAR_URL: http://broker:8102
       OPENCLAW_RUNTIME_MANAGER_URL: http://runtime-manager:8081
-      PANTHEON_RUNTIME_MANAGER_TOKEN: runtime-control-internal
+      <<: *runtime-jwt
+      PANTHEON_RUNTIME_MANAGER_TENANT_ID: ${PANTHEON_TENANT_ID:-${PANTHEON_BFF_TENANT_ID:-${PANTHEON_DEV_BFF_TENANT_ID:-default}}}
       PANTHEON_ASSISTANT_CODEX_WORKSPACE: ${PANTHEON_ASSISTANT_CODEX_WORKSPACE:-/workspace}
       PANTHEON_ASSISTANT_CODEX_HOST_HOME: ${PANTHEON_ASSISTANT_CODEX_HOST_HOME:-/srv/pantheon-assistant/.codex}
       PANTHEON_ASSISTANT_CODEX_CONTAINER_HOME: ${PANTHEON_ASSISTANT_CODEX_CONTAINER_HOME:-/home/pantheon-assistant/.codex}
@@ -1428,7 +1439,6 @@ services:
       # for audit cross-references; the runtime-manager itself does not write
       # to the governance service from this path.
       PANTHEON_DEPLOYMENT_API_URL: http://deployment:8095
-      PANTHEON_DEPLOYMENT_SERVICE_TOKEN: ${PANTHEON_DEPLOYMENT_SERVICE_TOKEN:-runtime-manager:service}
       # Retirement telemetry: same service-token pattern as other producers.
       # The tenant must be one telemetry's service token is scoped to.
       PANTHEON_TELEMETRY_API_URL: http://telemetry:8083
@@ -1439,12 +1449,8 @@ services:
       PANTHEON_GOVERNANCE_APPROVAL_API_URL: http://governance:8082
       PANTHEON_REGISTRY_API_URL: http://registry:8087
       PANTHEON_CAPITAL_API_URL: http://capital:8092
-      # Normal service tokens remain compatible in permissive mode, while the
-      # stage-promotion route independently requires a verified JWT MFA claim.
-      PANTHEON_RUNTIME_AUTH_MODE: ${PANTHEON_RUNTIME_AUTH_MODE:-permissive}
-      PANTHEON_RUNTIME_JWT_SECRET: ${PANTHEON_RUNTIME_JWT_SECRET:-${PANTHEON_BFF_JWT_SECRET:-${PANTHEON_DEV_BFF_JWT_SECRET:-}}}
-      PANTHEON_RUNTIME_JWT_ISSUER: ${PANTHEON_BFF_JWT_ISSUER:-}
-      PANTHEON_RUNTIME_JWT_AUDIENCE: ${PANTHEON_BFF_JWT_AUDIENCE:-}
+      PANTHEON_RUNTIME_AUTH_MODE: ${PANTHEON_RUNTIME_AUTH_MODE:-strict}
+      <<: [*runtime-jwt, *deployment-jwt]
       PANTHEON_RUNTIME_ROLE_CLAIMS: ${PANTHEON_BFF_ROLE_CLAIMS:-roles,role}
       PANTHEON_RUNTIME_MFA_CLAIMS: ${PANTHEON_BFF_MFA_CLAIMS:-amr,acr,mfa,mfa_verified,firebase.sign_in_second_factor}
       PANTHEON_RUNTIME_MFA_VALUES: ${PANTHEON_BFF_MFA_VALUES:-true,1,yes,mfa,otp,totp,webauthn}
@@ -1553,7 +1559,9 @@ services:
       TELEMETRY_STORAGE_DIR: /data/telemetry
       TELEMETRY_DB_DSN: ${TELEMETRY_DB_DSN:-postgresql://pantheon_app:pantheon_app@postgres:5432/pantheon}
       PANTHEON_RUNTIME_MANAGER_URL: http://runtime-manager:8081
-      PANTHEON_RUNTIME_MANAGER_TOKEN: runtime-control-internal
+      <<: *runtime-jwt
+      PANTHEON_RUNTIME_MANAGER_TENANT_ID: ${PANTHEON_TENANT_ID:-${PANTHEON_BFF_TENANT_ID:-${PANTHEON_DEV_BFF_TENANT_ID:-default}}}
+      PANTHEON_RUNTIME_MANAGER_ACTOR_ID: telemetry
       PANTHEON_TELEMETRY_SERVICE_TOKEN: ${PANTHEON_TELEMETRY_SERVICE_TOKEN:-telemetry-service-internal}
       PANTHEON_TELEMETRY_SERVICE_TENANTS: ${PANTHEON_TELEMETRY_SERVICE_TENANTS:-${PANTHEON_TENANT_ID:-${PANTHEON_BFF_TENANT_ID:-default}}}
       PANTHEON_TELEMETRY_AUTH_MODE: ${PANTHEON_TELEMETRY_AUTH_MODE:-strict}
@@ -1592,7 +1600,8 @@ services:
       PORT: "8090"
       INCIDENTS_DATA_DIR: /data/incidents
       PANTHEON_RUNTIME_MANAGER_URL: http://runtime-manager:8081
-      PANTHEON_RUNTIME_MANAGER_TOKEN: runtime-control-internal
+      <<: *runtime-jwt
+      PANTHEON_RUNTIME_MANAGER_ACTOR_ID: incidents
       PANTHEON_TELEMETRY_URL: http://telemetry:8083
       PANTHEON_TELEMETRY_SERVICE_TOKEN: ${PANTHEON_TELEMETRY_SERVICE_TOKEN:-telemetry-service-internal}
       PANTHEON_TELEMETRY_TIMEOUT_SECONDS: ${PANTHEON_TELEMETRY_TIMEOUT_SECONDS:-45}
@@ -1639,7 +1648,8 @@ services:
       POSTMORTEMS_DATA_DIR: /data/incidents
       INCIDENTS_DATA_DIR: /data/incidents
       PANTHEON_RUNTIME_MANAGER_URL: http://runtime-manager:8081
-      PANTHEON_RUNTIME_MANAGER_TOKEN: runtime-control-internal
+      <<: *runtime-jwt
+      PANTHEON_RUNTIME_MANAGER_ACTOR_ID: postmortems
       PANTHEON_TELEMETRY_URL: http://telemetry:8083
       PANTHEON_TELEMETRY_SERVICE_TOKEN: ${PANTHEON_TELEMETRY_SERVICE_TOKEN:-telemetry-service-internal}
       PANTHEON_TENANT_ID: ${PANTHEON_TENANT_ID:-${PANTHEON_BFF_TENANT_ID:-default}}
@@ -1902,7 +1912,9 @@ services:
       PANTHEON_TRADE_JOURNAL_COMMAND_OWNER_URL: ${PANTHEON_TRADE_JOURNAL_COMMAND_OWNER_URL:-}
       PANTHEON_INTERNAL_API_URL: http://runtime-manager:8081
       PANTHEON_RUNTIME_MANAGER_URL: http://runtime-manager:8081
-      PANTHEON_RUNTIME_MANAGER_TOKEN: runtime-control-internal
+      <<: *runtime-jwt
+      PANTHEON_RUNTIME_MANAGER_TENANT_ID: ${PANTHEON_TENANT_ID:-${PANTHEON_BFF_TENANT_ID:-${PANTHEON_DEV_BFF_TENANT_ID:-default}}}
+      PANTHEON_RUNTIME_MANAGER_ACTOR_ID: operator-bff
       PANTHEON_PAPER_FLEET_RECONCILER_URL: ${PANTHEON_PAPER_FLEET_RECONCILER_URL:-http://paper-fleet-reconciler:8011}
       PANTHEON_GOVERNANCE_APPROVAL_API_URL: http://governance:8082
       # Wire approval read path directly to the real approval producer.
@@ -2711,7 +2723,9 @@ services:
       CAPITAL_GOVERNANCE_SERVICE_TOKEN: ${CAPITAL_GOVERNANCE_SERVICE_TOKEN:-}
       CAPITAL_GOVERNANCE_SERVICE_TOKEN_FILE: ${CAPITAL_GOVERNANCE_SERVICE_TOKEN_FILE:-}
       PANTHEON_RUNTIME_MANAGER_URL: http://runtime-manager:8081
-      PANTHEON_RUNTIME_MANAGER_TOKEN: runtime-control-internal
+      <<: *runtime-jwt
+      PANTHEON_RUNTIME_MANAGER_TENANT_ID: ${PANTHEON_TENANT_ID:-${PANTHEON_BFF_TENANT_ID:-${PANTHEON_DEV_BFF_TENANT_ID:-default}}}
+      PANTHEON_RUNTIME_MANAGER_ACTOR_ID: capital
       DATABASE_URL: ${DATABASE_URL:-postgresql://pantheon_app:pantheon_app@postgres:5432/pantheon}
       RANKING_STORE_DSN: ${RANKING_STORE_DSN:-${DATABASE_URL:-postgresql://pantheon_app:pantheon_app@postgres:5432/pantheon}}
       RANKING_STORE_TABLE: ${RANKING_STORE_TABLE:-rankings.rankings}
@@ -2778,10 +2792,8 @@ services:
       PANTHEON_CAPITAL_POOL_STORE_PATH: /data/capital/capital_pools.json
       PANTHEON_PERSONA_BINDING_STORE_PATH: /data/capital/persona_capital_bindings.json
       PANTHEON_RUNTIME_BINDING_STORE_PATH: /data/runtime/runtime_bindings.json
-      PANTHEON_DEPLOYMENT_AUTH_MODE: ${PANTHEON_DEPLOYMENT_AUTH_MODE:-permissive}
-      PANTHEON_DEPLOYMENT_JWT_SECRET: ${PANTHEON_DEPLOYMENT_JWT_SECRET:-${PANTHEON_BFF_JWT_SECRET:-${PANTHEON_DEV_BFF_JWT_SECRET:-}}}
-      PANTHEON_DEPLOYMENT_JWT_ISSUER: ${PANTHEON_DEPLOYMENT_JWT_ISSUER:-${PANTHEON_BFF_JWT_ISSUER:-${PANTHEON_DEV_BFF_JWT_ISSUER:-}}}
-      PANTHEON_DEPLOYMENT_JWT_AUDIENCE: ${PANTHEON_DEPLOYMENT_JWT_AUDIENCE:-${PANTHEON_BFF_JWT_AUDIENCE:-${PANTHEON_DEV_BFF_JWT_AUDIENCE:-}}}
+      PANTHEON_DEPLOYMENT_AUTH_MODE: ${PANTHEON_DEPLOYMENT_AUTH_MODE:-strict}
+      <<: *deployment-jwt
       PANTHEON_DEPLOYMENT_JWKS_URI: ${PANTHEON_DEPLOYMENT_JWKS_URI:-${PANTHEON_BFF_JWKS_URI:-${PANTHEON_DEV_BFF_JWKS_URI:-}}}
     volumes:
       - dev-paper-deployment-tokens:/run/pantheon-principals:ro
@@ -2832,8 +2844,8 @@ services:
       # isolate a single saga without racing unrelated pending aggregates.
       DEPLOYMENT_OUTBOX_CONSUMER_AGGREGATE_ID: ${DEPLOYMENT_OUTBOX_CONSUMER_AGGREGATE_ID:-}
       PANTHEON_RUNTIME_MANAGER_URL: http://runtime-manager:8081
-      PANTHEON_RUNTIME_MANAGER_TOKEN: ${PANTHEON_RUNTIME_MANAGER_TOKEN:-runtime-control-internal}
-      PANTHEON_DEPLOYMENT_SERVICE_TOKEN: ${PANTHEON_DEPLOYMENT_SERVICE_TOKEN:-deployment-outbox-consumer:deployment_consumer}
+      <<: [*runtime-jwt, *deployment-jwt]
+      PANTHEON_RUNTIME_MANAGER_ACTOR_ID: deployment-outbox-consumer
       # Chain tenant default through PANTHEON_TENANT_ID/PANTHEON_BFF_TENANT_ID for dev tenant match.
       PANTHEON_DEPLOYMENT_TENANT_ID: ${PANTHEON_DEPLOYMENT_TENANT_ID:-${PANTHEON_TENANT_ID:-${PANTHEON_BFF_TENANT_ID:-${PANTHEON_DEV_BFF_TENANT_ID:-default}}}}
       PANTHEON_REGISTRY_API_URL: http://registry:8087
@@ -3128,11 +3140,8 @@ services:
       # every worker subprocess environment.
       RECONCILER_LOOP_CONTROLLER_DSN: ${DATABASE_URL:-postgresql://pantheon_app:pantheon_app@postgres:5432/pantheon}
       PANTHEON_RUNTIME_MANAGER_URL: http://runtime-manager:8081
-      PANTHEON_RUNTIME_MANAGER_TOKEN: ${PANTHEON_RUNTIME_MANAGER_TOKEN:-runtime-control-internal}
+      <<: *runtime-jwt
       PANTHEON_RUNTIME_MANAGER_TOKEN_FILE: ${PANTHEON_RUNTIME_MANAGER_TOKEN_FILE:-}
-      PANTHEON_RUNTIME_JWT_SECRET: ${PANTHEON_RUNTIME_JWT_SECRET:-}
-      PANTHEON_RUNTIME_JWT_ISSUER: ${PANTHEON_RUNTIME_JWT_ISSUER:-}
-      PANTHEON_RUNTIME_JWT_AUDIENCE: ${PANTHEON_RUNTIME_JWT_AUDIENCE:-}
       PANTHEON_RUNTIME_MANAGER_ACTOR_ID: ${PANTHEON_RUNTIME_MANAGER_ACTOR_ID:-paper-fleet-reconciler}
       PANTHEON_RUNTIME_MANAGER_ROLES: ${PANTHEON_RUNTIME_MANAGER_ROLES:-operator}
       PANTHEON_TELEMETRY_SERVICE_TOKEN: ${PANTHEON_TELEMETRY_SERVICE_TOKEN:-telemetry-service-internal}
@@ -3198,11 +3207,8 @@ services:
       SIGNAL_STORE_URL: redis://signal-store:6379
       TELEMETRY_DB_DSN: ${TELEMETRY_DB_DSN:-postgresql://pantheon_app:pantheon_app@postgres:5432/pantheon}
       PANTHEON_RUNTIME_MANAGER_URL: http://runtime-manager:8081
-      PANTHEON_RUNTIME_MANAGER_TOKEN: ${PANTHEON_RUNTIME_MANAGER_TOKEN:-runtime-control-internal}
+      <<: *runtime-jwt
       PANTHEON_RUNTIME_MANAGER_TOKEN_FILE: ${PANTHEON_RUNTIME_MANAGER_TOKEN_FILE:-}
-      PANTHEON_RUNTIME_JWT_SECRET: ${PANTHEON_RUNTIME_JWT_SECRET:-}
-      PANTHEON_RUNTIME_JWT_ISSUER: ${PANTHEON_RUNTIME_JWT_ISSUER:-}
-      PANTHEON_RUNTIME_JWT_AUDIENCE: ${PANTHEON_RUNTIME_JWT_AUDIENCE:-}
       PANTHEON_RUNTIME_MANAGER_ACTOR_ID: ${PANTHEON_RUNTIME_MANAGER_ACTOR_ID:-paper-signal-producer}
       PANTHEON_RUNTIME_MANAGER_ROLES: ${PANTHEON_RUNTIME_MANAGER_ROLES:-operator}
       PANTHEON_TELEMETRY_SERVICE_TOKEN: ${PANTHEON_TELEMETRY_SERVICE_TOKEN:-telemetry-service-internal}
@@ -3280,7 +3286,8 @@ services:
       PANTHEON_PAPER_BROKER_URL: http://broker:8102
       PANTHEON_LINEAGE_READ_URL: http://lineage-read:8094
       PANTHEON_RUNTIME_MANAGER_URL: http://runtime-manager:8081
-      PANTHEON_RUNTIME_MANAGER_TOKEN: runtime-control-internal
+      <<: *runtime-jwt
+      PANTHEON_RUNTIME_MANAGER_ACTOR_ID: reconciliation-drift-svc
       PANTHEON_EVOLUTION_API_URL: http://evolution:8093
       PANTHEON_INCIDENTS_API_URL: http://incidents:8090
       PANTHEON_INCIDENTS_API_TIMEOUT_SECONDS: ${PANTHEON_INCIDENTS_API_TIMEOUT_SECONDS:-110}
@@ -3327,7 +3334,8 @@ services:
     environment:
       RECONCILIATION_DRIFT_URL: http://reconciliation-drift-svc:8102
       PANTHEON_RUNTIME_MANAGER_URL: http://runtime-manager:8081
-      PANTHEON_RUNTIME_MANAGER_TOKEN: runtime-control-internal
+      <<: *runtime-jwt
+      PANTHEON_RUNTIME_MANAGER_ACTOR_ID: reconciliation-drift-consumer
       PANTHEON_TELEMETRY_API_URL: http://telemetry:8083
       PANTHEON_TELEMETRY_SERVICE_TOKEN: ${PANTHEON_TELEMETRY_SERVICE_TOKEN:-telemetry-service-internal}
       PANTHEON_TENANT_ID: ${PANTHEON_TENANT_ID:-${PANTHEON_BFF_TENANT_ID:-default}}
@@ -3528,6 +3536,8 @@ services:
     environment:
       GOVERNANCE_URL: http://governance:8082
       RUNTIME_MANAGER_URL: http://runtime-manager:8081
+      <<: *runtime-jwt
+      PANTHEON_RUNTIME_MANAGER_TENANT_ID: ${PANTHEON_TENANT_ID:-${PANTHEON_BFF_TENANT_ID:-${PANTHEON_DEV_BFF_TENANT_ID:-default}}}
       TELEMETRY_URL: http://telemetry:8083
       INCIDENTS_URL: http://incidents:8090
       POSTMORTEMS_URL: http://postmortems:8091
@@ -3838,7 +3848,7 @@ services:
       PANTHEON_INCIDENTS_API_URL: http://incidents:8090
       PANTHEON_OPENCLAW_GATEWAY_ADAPTER_URL: http://openclaw-gateway-adapter:8104
       PANTHEON_OPENCLAW_ADAPTER_SERVICE_TOKEN: ${PANTHEON_OPENCLAW_ADAPTER_SERVICE_TOKEN:-}
-      PANTHEON_RUNTIME_MANAGER_TOKEN: ${PANTHEON_RUNTIME_MANAGER_TOKEN:-runtime-control-internal}
+      <<: *runtime-jwt
       PANTHEON_TELEMETRY_SERVICE_TOKEN: ${PANTHEON_TELEMETRY_SERVICE_TOKEN:-telemetry-service-internal}
       PANTHEON_TENANT_ID: ${PANTHEON_TENANT_ID:-${PANTHEON_BFF_TENANT_ID:-default}}
       MONITOR_AGENT_INTERVAL_SECONDS: ${MONITOR_AGENT_INTERVAL_SECONDS:-900}
