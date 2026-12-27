@@ -1175,11 +1175,23 @@ def _record_replaces(record: Mapping[str, Any], other: Mapping[str, Any]) -> boo
 
 
 def _account_days(current: Mapping[str, Any]) -> dict[str, dict[str, Any]]:
-    """The retained publications of the current runtime binding; another binding's are never read."""
+    """The retained publications of the current runtime binding; another binding's are never read.
+
+    A republication of the newest facts only advances ACCOUNT_OBSERVED_AT_KEY; it is read back here.
+    """
     stored = current.get(ACCOUNT_DAYS_KEY)
     if not isinstance(stored, Mapping) or stored.get("binding") != _current_runtime_binding_id(current):
         return {}
-    return dict(stored.get("days") or {})
+    days = dict(stored.get("days") or {})
+    at = current.get(ACCOUNT_OBSERVED_AT_KEY)
+    observed_day = _taipei_date(at)
+    record = days.get(observed_day.isoformat()) if observed_day is not None else None
+    cached = current.get(ACCOUNT_KEY) or {}
+    if (record is not None and _ts_is_older(record["at"], at)
+            and record["revision"] == current.get(ACCOUNT_REVISION_KEY)
+            and all(record[k] == cached.get(k) for k in ("initial_cash", "cash", "fill_count"))):
+        days[record["day"]] = {**record, "at": at}
+    return days
 
 
 def _record_account(current: dict[str, Any], record: Optional[dict[str, Any]]) -> Optional[str]:
@@ -1188,8 +1200,14 @@ def _record_account(current: dict[str, Any], record: Optional[dict[str, Any]]) -
         return None
     days = _account_days(current)
     day = record["day"]
-    if day in days and (days[day] == record or not _record_replaces(record, days[day])):
-        return None
+    if day in days:
+        if days[day] == record or not _record_replaces(record, days[day]):
+            return None
+        republished = all(record[k] == days[day][k] for k in record if k != "at")
+        if republished and _taipei_date(current.get(ACCOUNT_OBSERVED_AT_KEY)) == date.fromisoformat(day) \
+                and days[day]["cash"] is not None:
+            current[ACCOUNT_OBSERVED_AT_KEY] = record["at"]
+            return day
     days[day] = record
     days = {d: days[d] for d in sorted(days)[-RETENTION_TRADING_DAYS:]}
     current[ACCOUNT_DAYS_KEY] = {"binding": _current_runtime_binding_id(current), "days": days}
