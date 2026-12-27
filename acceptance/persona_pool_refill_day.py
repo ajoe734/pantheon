@@ -1015,7 +1015,8 @@ def _admitted_gate_results_valid(att: Mapping[str, Any], gate: Mapping[str, Any]
     if not ok:
         return False
     for cid, row in indexed.items():
-        is_optional = (
+        # A receipt cannot downgrade a criterion required by the replication gate.
+        is_optional = cid not in REQUIRED_GATE_CRITERIA and (
             (cid in OPTIONAL_GATE_CRITERIA and row.get("required") is not True)
             or row.get("required") is False
         )
@@ -1354,6 +1355,37 @@ def _top_reason(counts: Mapping[str, int]) -> str:
     return sorted(counts.items(), key=lambda kv: (-kv[1], kv[0]))[0][0]
 
 
+def _reused_gate_consistent(attempt: Mapping[str, Any], source: Mapping[str, Any]) -> bool:
+    """A compact reuse normally omits the gate. Any supplied gate must describe the source rejection."""
+    gate = attempt.get("gate")
+    if gate is None:
+        return True
+    if not isinstance(gate, dict):
+        return False
+    status = attempt["status"]
+    expected = _EXPECTED_REPLICATION_STATUS[status]
+    if (gate.get("gate_run_id") != source["gate_run_id"]
+            or gate.get("candidate_id", source["attempt_id"]) != source["attempt_id"]
+            or gate.get("admission_status", status) != status
+            or gate.get("replication_status", expected) != expected
+            or gate.get("passed", False) is not False
+            or gate.get("paper_only", True) is not True):
+        return False
+    meta = gate.get("metadata", {})
+    if (not isinstance(meta, dict) or meta.get("paper_only", True) is not True
+            or meta.get("passed_all_required", False) is not False
+            or meta.get("candidate_id", source["attempt_id"]) != source["attempt_id"]
+            or meta.get("family_id", attempt["family_id"]) != attempt["family_id"]
+            or any(meta.get(k, source["demand_id"]) != source["demand_id"]
+                   for k in ("source_task_id", "demand_ref"))):
+        return False
+    if "results" in gate:
+        ok, results = _index_gate_results(gate["results"])
+        if not ok or all(row["passed"] for row in results.values()):
+            return False
+    return True
+
+
 def _extract_demand_attempts(row: Mapping[str, Any], *, tenant_id: str, persona_id: str,
                              latest_day: date, ref_day: date,
                              now: Optional[datetime],
@@ -1455,7 +1487,10 @@ def _extract_demand_attempts(row: Mapping[str, Any], *, tenant_id: str, persona_
             )
         if "reused_from" in attempt:
             reused_total += 1
-            rday = _parse_day(attempt.get("attempt_day"))
+            dates = _normalize_attempt_date(
+                attempt, created_at=created_at, ref_day=ref_day, now=now, snapshot_at=snapshot_at,
+            )
+            rday = dates["attempt_day"]
             if rday == latest_day:
                 reused_latest += 1
             rf = attempt.get("reused_from")
@@ -1480,28 +1515,17 @@ def _extract_demand_attempts(row: Mapping[str, Any], *, tenant_id: str, persona_
                 and isinstance(dataset_id, str) and bool(dataset_id.strip())
                 and ("artifact" not in attempt or attempt.get("artifact") is None)
             )
-            reused_gate = attempt.get("gate")
-            reused_gate_ok = True
-            if "gate" in attempt and reused_gate is not None:
-                reused_gate_ok = (
-                    isinstance(reused_gate, dict)
-                    and reused_gate.get("gate_run_id") == rf_gate_run_id
-                    and reused_gate.get("admission_status", reused_status) == reused_status
-                    and reused_gate.get("passed") is not True
-                )
             if (not ts_paper_only_invalid
                     and isinstance(aid, str) and ID_RE.fullmatch(aid)
                     and attempt.get("tenant_id") == tenant_id
                     and attempt.get("persona_id") == persona_id
                     and attempt.get("demand_ref") == did
-                    and attempt.get("paper_only") is not False
+                    and attempt.get("paper_only", True) is True
                     and rf_ok
                     and reused_meta_ok
-                    and reused_gate_ok
+                    and _reused_gate_consistent(attempt, rf)
                     and rday is not None
-                    and created_at.date() <= rday <= ref_day
-                    and (now is None or rday <= now.date())
-                    and (snapshot_at is None or rday <= (snapshot_at + CLOCK_SKEW).date())):
+                    and dates["claim_dates_consistent"]):
                 verified_reused_total += 1
             else:
                 unverified_attempts += 1
@@ -1576,6 +1600,9 @@ def _extract_demand_attempts(row: Mapping[str, Any], *, tenant_id: str, persona_
                 unverified_attempts += 1
                 continue
         if status == "admitted" and not _admitted_gate_results_valid(attempt, gate):
+            unverified_attempts += 1
+            continue
+        if status != "admitted" and all(row["passed"] for row in indexed_results.values()):
             unverified_attempts += 1
             continue
         if (status == "insufficient_history"

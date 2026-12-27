@@ -3720,6 +3720,10 @@ def test_r8_distinct_passing_criterion_alongside_rbv_rejection_accepted(reversed
      lambda g: g["results"][0]["details"].update(checks={"oos_sharpe_positive_after_costs": False})),
     ("required_schema_validity_false",
      lambda g: g["results"].append({"criterion_id": "schema_validity", "passed": False, "details": {}})),
+    ("schema_cannot_be_downgraded",
+     lambda g: g["results"].append({"criterion_id": "schema_validity", "passed": False, "required": False})),
+    ("backtest_cannot_be_downgraded",
+     lambda g: g["results"][0].update(passed=False, required=False, details={})),
     ("required_mechanism_stage_false",
      lambda g: g["results"].append({"criterion_id": "mechanism_stage", "passed": False, "details": {}})),
 ])
@@ -4036,6 +4040,40 @@ def test_r9_non_terminal_or_self_reused_attempt_never_lifts_no_search_attempt(ca
     assert st["values"]["weekday_cycles"] == 3 and st["values"]["budget"] == 2, (case, st)
     ev = stage(report, "p1", "registered")["values"]["owner_evidence"]
     assert ev["unverified_attempts"] == 1 and ev["fresh_total"] == 0, (case, ev)
+
+
+@pytest.mark.parametrize("gate_fields", [
+    {"replication_status": "pending"}, {"paper_only": False}, {"passed": "false"},
+    {"metadata": {"passed_all_required": True}}, {"metadata": {"paper_only": False}},
+    {"metadata": {"source_task_id": "rd-1"}}, {"candidate_id": "r1"},
+    {"timestamp": "2026-12-26T10:00:00Z"},
+    {"results": [{"criterion_id": "real_backtest_validation", "passed": True}]},
+])
+def test_r9_contradictory_reuse_gate_cannot_prove_search(gate_fields):
+    attempt = _reused_attempt("r1", "t:1", "rd-1")
+    attempt["gate"] = {"gate_run_id": "gate-src-r1", **gate_fields}
+    report = _r9_no_search_attempt_case({"r1": attempt})
+    assert stage(report, "p1", "search_attempted")["reason"] == "stalled:no_search_attempt"
+    ev = stage(report, "p1", "registered")["values"]["owner_evidence"]
+    assert (ev["unverified_attempts"], ev["fresh_total"]) == (1, 0)
+
+
+def test_r9_reuse_with_consistent_source_gate_only_proves_search():
+    attempt = _reused_attempt("r1", "t:1", "rd-1")
+    attempt["gate"] = _fresh_attempt("src-r1", "t:1", "rd-src",
+                                     gate_metadata={"source_task_id": "rd-src"})["gate"]
+    report = _r9_no_search_attempt_case({"r1": attempt})
+    assert stage(report, "p1", "search_attempted")["status"] == "passed"
+    ev = stage(report, "p1", "registered")["values"]["owner_evidence"]
+    assert (ev["unverified_attempts"], ev["fresh_total"]) == (0, 0)
+
+
+def test_r9_all_passing_results_cannot_prove_rejection():
+    attempt = _fresh_attempt("a1", "t:1", "rd-1")
+    attempt["gate"]["results"] = [{"criterion_id": "real_backtest_validation", "passed": True}]
+    report = _r9_no_search_attempt_case({"a1": attempt})
+    assert stage(report, "p1", "search_attempted")["reason"] == "stalled:no_search_attempt"
+    assert stage(report, "p1", "registered")["values"]["owner_evidence"]["unverified_attempts"] == 1
 
 
 def test_r9_valid_terminal_and_valid_reuse_controls_lift_no_search_attempt():
