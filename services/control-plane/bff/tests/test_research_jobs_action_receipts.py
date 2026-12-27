@@ -373,6 +373,125 @@ def test_job_command_adapter_orchestrator_retry_receipt() -> None:
     assert receipt["new_job_id"] == "job-orchestrator-rrun-test-002"
 
 
+@pytest.mark.parametrize("late_commit", [False, True])
+def test_jobs_retry_recovers_committed_attempt_after_timeout(
+    research_client: TestClient, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, late_commit: bool,
+) -> None:
+    from urllib.parse import parse_qs, urlsplit
+
+    from fastapi import FastAPI
+
+    from services.control_plane.bff.auth.policy import (
+        bff_error, extract_identity, require_operator_role, require_read_role,
+    )
+    from services.control_plane.bff.command_adapters import registry
+    from services.control_plane.bff.command_adapters.service import CommandAdapterService
+    from services.control_plane.bff.command_queue import CommandStore
+    from services.control_plane.bff.jobs.router import create_jobs_router
+    from services.control_plane.bff.models import CommandType, ObjectType, utc_now
+    from services.control_plane.bff.research import client
+    from services.control_plane.bff.tests.test_research_commands_retry_identity import (
+        _configure_shared_strict_jwt, _mint_jwt,
+    )
+
+    _configure_shared_strict_jwt(monkeypatch)
+    tenant = "tenant-dev"
+    auth = "Bearer " + _mint_jwt(sub="operator-a", tenant_id=tenant)
+    headers = {"Authorization": auth, "X-Tenant-Id": tenant}
+    root = "/api/research-orchestrator"
+    task = research_client.post(f"{root}/tasks", json={
+        "title": "Retry readback", "objective": "Isolated retry", "constraints": {"tenant_id": tenant},
+    }).json()
+    task_id = task["task_id"]
+    parent = research_client.post(f"{root}/tasks/{task_id}/runs", json={
+        "adapter": "stub", "requested_mode": "stub", "dispatch_mode": "stub",
+        "parameters": {"tenant_id": tenant},
+    }).json()["run_id"]
+    parent_path = f"{root}/runs/{parent}"
+    assert research_client.post(f"{parent_path}/cancel").status_code == 200
+    posts, pages, children = [], [], []
+
+    def deliver_post():
+        response = research_client.post(f"{parent_path}/retry", json=posts[0], headers=headers)
+        assert response.status_code == 201
+        children.append(response.json())
+
+    def transport(method, url, payload=None, headers=None):
+        parsed = urlsplit(url)
+        assert headers == {"Authorization": auth, "X-Tenant-Id": tenant}
+        if method == "POST":
+            assert parsed.path == f"{parent_path}/retry"
+            assert payload["idempotency_key"] == "retry-key"
+            posts.append(payload)
+            if not late_commit:
+                deliver_post()
+            # Shared Research transport maps a lost POST response to 503.
+            return 503, {"detail": "timed out"}
+        assert method == "GET" and payload is None
+        response = research_client.get(url, headers=headers)
+        assert response.status_code == 200
+        if parsed.path == f"{root}/runs":
+            query = parse_qs(parsed.query)
+            assert query["task_id"] == [task_id]
+            assert 0 < int(query["limit"][0]) <= 200
+            pages.append(response.json())
+            if late_commit and len(pages) == 1:
+                # Finish the single pending POST after the first snapshot.
+                deliver_post()
+        else:
+            assert parsed.path == parent_path
+        return response.status_code, response.json()
+
+    monkeypatch.setenv("PANTHEON_RESEARCH_ORCHESTRATOR_API_URL", "http://testserver")
+    monkeypatch.setattr(client, "default_http_request", transport)
+    monkeypatch.setattr(registry, "_DEFAULT_ADAPTERS", [JobCommandAdapter()])
+
+    class Reads:
+        def get_job_bff(self, jid):
+            return {"job_id": jid, **research_client.get(parent_path).json()}
+
+    reads = Reads()
+    store = CommandStore(str(tmp_path / "commands.jsonl"))
+    service = CommandAdapterService(command_store=store, read_surface=reads, extract_identity=extract_identity)
+    app = FastAPI()
+    app.include_router(create_jobs_router(
+        read_surface=reads, extract_identity=extract_identity, require_read_role=require_read_role,
+        require_operator_role=require_operator_role, bff_error=bff_error, utc_now=utc_now,
+        page_slice=lambda rows, token, size: (rows, None), read_surface_meta=lambda *a, **k: {},
+        dataset_surface_status=lambda *a, **k: {"status": "ok"},
+        raise_if_read_surface_unavailable=lambda *a, **k: None,
+        reject_body_idempotency_key=lambda body: None, resolve_final_idempotency_key=lambda key: key,
+        submit_job_action=lambda jid, action, key, ident, body, **ctx: service.submit_resource_action(
+            ObjectType.JOB, jid, action, key, ident, body, CommandType.JOB_ACTION, **ctx
+        ),
+    ))
+    bff = TestClient(app)
+    path = f"/bff/jobs/job-orchestrator-{parent}/actions/retry"
+    request = {"json": {"reason": "retry once"}, "headers": {**headers, "Idempotency-Key": "retry-key"}}
+    accepted = bff.post(path, **request)
+    assert accepted.status_code == 202
+    command_id = accepted.json()["data"]["command_id"]
+    lookup = service.get_command_status(command_id, identity=extract_identity(auth))
+    assert lookup.status == "executed", lookup.error
+    assert len(pages) == (2 if late_commit else 1)
+    child, = children
+    assert child["created_by"] == "operator-a"
+    assert child["parent_run_id"] == parent
+    assert child["idempotency_key"] == "retry-key"
+    assert lookup.result["domain_receipt"] == child
+    assert lookup.result["status"] == child["status"]
+    assert lookup.result["new_job_id"] == f"job-orchestrator-{child['run_id']}"
+    assert lookup.result["authoritative_readback"] == {
+        "job_id": lookup.result["new_job_id"], "status": child["status"],
+        "attempt_number": 2, "parent_run_id": parent,
+    }
+    replay = bff.post(path, **request)
+    assert replay.status_code == 202
+    assert replay.json()["data"]["command_id"] == command_id
+    assert len(posts) == 1
+    assert [r for r in pages[-1]["items"] if r.get("parent_run_id") == parent] == [child]
+
+
 def test_job_command_adapter_orchestrator_archive_fails_closed_409() -> None:
     adapter = JobCommandAdapter()
     with pytest.raises(ActionUnavailableError) as excinfo:
