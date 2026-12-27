@@ -39,7 +39,10 @@ def board(tmp_path):
     return config, gate, task
 
 
-@pytest.mark.parametrize("run", ["absent", "queued", "in_progress", "unknown", "success"])
+@pytest.mark.parametrize(
+    "run",
+    ["absent", "queued", "in_progress"] + (["unknown", "success"] if SPLIT_CI else []),
+)
 def test_unreported_full_checks_across_integration_passes(board, run):
     config, gate, task = board
     original = deepcopy(gate.state)
@@ -50,6 +53,10 @@ def test_unreported_full_checks_across_integration_passes(board, run):
         check for check in pr["statusCheckRollup"]
         if check["name"] not in {"Smoke acceptance", "Service suites"}
     ]
+    if run in {"queued", "in_progress"}:
+        pr["statusCheckRollup"].append(
+            {"name": "Smoke acceptance", "status": run.upper(), "conclusion": None}
+        )
     runs = []
     if run in {"queued", "in_progress", "success"}:
         runs.append({
@@ -69,7 +76,7 @@ def test_unreported_full_checks_across_integration_passes(board, run):
     } if SPLIT_CI else {}
     runner = FakeRunner(pr=pr, **options)
 
-    for _ in range(3):
+    for attempt in range(3):
         assert not planner_decision(config, task)["eligible"]
         assert supervisor.task_execution_dispatch_candidate(
             config, task, task["owner"], {task["id"]: task}
@@ -81,6 +88,12 @@ def test_unreported_full_checks_across_integration_passes(board, run):
         )
         assert result.action == "waiting", result.detail
         assert "checks are pending" in result.detail
+        if SPLIT_CI:
+            assert len(runner.branch_ci_dispatches) == int(run == "absent")
+            if run == "unknown":
+                assert "unknown" in result.detail
+            if run == "absent" and attempt > 0:
+                assert "queued" in result.detail
         assert gate.state == original
 
     assert not runner.dispatches  # No second canonical review.
@@ -96,6 +109,24 @@ def test_unreported_full_checks_across_integration_passes(board, run):
         assert runner.branch_ci_dispatches == ([expected] if run == "absent" else [])
     else:
         assert not any("/dispatches" in " ".join(cmd) for cmd in runner.commands)
+
+
+def test_failed_service_suites_is_reported_not_missing(board):
+    config, gate, task = board
+    pr = green_pr()
+    for check in pr["statusCheckRollup"]:
+        if check["name"] == "Service suites":
+            check["conclusion"] = "FAILURE"
+    runner = FakeRunner(pr=pr)
+    candidate, = auto_integrator.integration_candidates(gate.state, config=config)
+    result = auto_integrator.integrate_candidate(
+        candidate, auto_integrator.Settings(), runner, execute=True,
+        open_unblock=False, gate=gate, config=config,
+    )
+    assert result.action == "blocked"
+    assert "Service suites" in result.detail
+    assert not any("/dispatches" in " ".join(cmd) for cmd in runner.commands)
+    assert not planner_decision(config, task)["eligible"]
 
 
 def test_only_current_receipt_releases_owner_closeout(board):
