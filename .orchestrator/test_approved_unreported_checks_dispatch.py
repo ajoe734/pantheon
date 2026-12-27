@@ -111,12 +111,21 @@ def test_unreported_full_checks_across_integration_passes(board, run):
         assert not any("/dispatches" in " ".join(cmd) for cmd in runner.commands)
 
 
-def test_failed_service_suites_is_reported_not_missing(board):
+@pytest.mark.parametrize("failed_check", ["Service suites", "Test sweep (shard 1)"])
+def test_reported_failure_prevents_missing_check_recovery(board, failed_check):
     config, gate, task = board
     pr = green_pr()
-    for check in pr["statusCheckRollup"]:
-        if check["name"] == "Service suites":
-            check["conclusion"] = "FAILURE"
+    pr["mergeStateStatus"] = "BLOCKED"
+    checks = pr["statusCheckRollup"]
+    suites = next(check for check in checks if check["name"] == "Service suites")
+    if failed_check == "Service suites":
+        suites["conclusion"] = "FAILURE"
+    else:
+        # PR #9435 had a failed shard before the aggregate job ran.
+        suites.update(status="QUEUED", conclusion=None)
+        checks.append(
+            {"name": failed_check, "status": "COMPLETED", "conclusion": "FAILURE"}
+        )
     runner = FakeRunner(pr=pr)
     candidate, = auto_integrator.integration_candidates(gate.state, config=config)
     result = auto_integrator.integrate_candidate(
@@ -124,7 +133,7 @@ def test_failed_service_suites_is_reported_not_missing(board):
         open_unblock=False, gate=gate, config=config,
     )
     assert result.action == "blocked"
-    assert "Service suites" in result.detail
+    assert f"failing checks: {failed_check}." in result.detail
     assert not any("/dispatches" in " ".join(cmd) for cmd in runner.commands)
     assert not planner_decision(config, task)["eligible"]
 
