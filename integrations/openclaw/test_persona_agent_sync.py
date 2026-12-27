@@ -1634,15 +1634,21 @@ def test_verified_profile_sync_grants_and_revokes_without_moving_digests(grant_g
     assert entry["subagents"] == {"thinking": "low"}
 
 
+def _mcp_pin(tool):
+    broker = importlib.import_module("services.openclaw-gateway-adapter.persona_tool_broker")
+    server, version, digest = broker.MCP_CONTRACTS[tool]
+    return {"server_id": server, "tool_version": version, "schema_digest": digest,
+            "governance_decision_id": f"fixture-{tool}"}
+
+
 @_pytest_chain.mark.parametrize("change", [
     {"server_id": "pantheon-research-authority-mcp"}, {"tool_version": "unknown"},
-    {"schema_digest": "unknown"}, {"governance_decision_id": ""},
+    {"schema_digest": "unknown"}, {"schema_digest": "sha256:" + "a" * 64}, {"governance_decision_id": ""},
     {"expires_at": "2000-01-01T00:00:00Z"}, {"expires_at": "invalid"},
 ])
 def test_mcp_publication_requires_a_current_matching_grant(change):
     tool = "market_data_get_snapshot"
-    pin = {"server_id": "pantheon-market-data-mcp", "tool_version": "1.0.0",
-           "schema_digest": "sha256:" + "a" * 64, "governance_decision_id": "fixture", **change}
+    pin = {**_mcp_pin(tool), **change}
     profile = sync.build_governed_persona_tool_profile(extra_granted_tools=[tool], enable_native_search_and_subagent=True)
     for grants in ({}, {tool: pin}):
         with _pytest_chain.raises(ValueError, match="mcp_grant"):
@@ -1651,8 +1657,7 @@ def test_mcp_publication_requires_a_current_matching_grant(change):
 
 def test_granted_mcp_alias_drift_and_revocation(grant_gateway):
     tool = "research_run_backtest"
-    pin = {"server_id": "pantheon-research-authority-mcp", "tool_version": "1.0.0",
-           "schema_digest": "sha256:" + "a" * 64, "governance_decision_id": "fixture"}
+    pin = _mcp_pin(tool)
     profile = sync.build_governed_persona_tool_profile(
         extra_granted_tools=[tool], enable_native_search_and_subagent=True)
     runner = grant_gateway["runner"]

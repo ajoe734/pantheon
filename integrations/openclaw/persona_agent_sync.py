@@ -20,11 +20,13 @@ from __future__ import annotations
 import contextlib
 import fcntl
 import hashlib
+import importlib
 import json
 import logging
 import os
 import re
 import subprocess
+import sys
 import threading
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
@@ -66,6 +68,7 @@ class SyncReport:
     unchanged: List[str] = field(default_factory=list)
     memory_materialized: List[str] = field(default_factory=list)
     failed: List[Dict[str, str]] = field(default_factory=list)
+    unpublished_mcp: Dict[str, Dict[str, str]] = field(default_factory=dict)
 
     def to_dict(self) -> Dict[str, Any]:
         return {
@@ -74,6 +77,7 @@ class SyncReport:
             "unchanged": self.unchanged,
             "memory_materialized": self.memory_materialized,
             "failed": self.failed,
+            **({"unpublished_mcp": self.unpublished_mcp} if self.unpublished_mcp else {}),
             "counts": {
                 "created": len(self.created),
                 "updated": len(self.updated),
@@ -1052,6 +1056,7 @@ GOVERNANCE_METADATA_KEYS = (
     "profile_revision",
     "tenant_id",
     "pantheon_tool_grants",
+    "unpublished_mcp",
     "profile_scope",
     "parent_persona_id",
 )
@@ -1167,10 +1172,21 @@ def _publish_granted_mcp(tool: str, grants: Any) -> str:
     expires = _parse_iso_utc(pin.get("expires_at"))
     if pin.get("expires_at") and (expires is None or expires <= datetime.now(timezone.utc)):
         raise ValueError("mcp_grant_expired")
-    if (pin.get("server_id") != MCP_TOOL_SERVERS[tool]
-            or (pin.get("tool_version") or pin.get("version")) != "1.0.0"
-            or not re.fullmatch(r"sha256:[0-9a-f]{64}", str(pin.get("schema_digest") or ""))):
+    # The Broker imports this module for profile validation. Resolve its contracts
+    # only at publication, including when sync runs outside the adapter process.
+    try:
+        broker = sys.modules.get("persona_tool_broker") or importlib.import_module(
+            "services.openclaw-gateway-adapter.persona_tool_broker")
+    except ImportError as exc:
+        raise ValueError("mcp_contract_unavailable") from exc
+    contract = broker.MCP_CONTRACTS.get(tool)
+    if not contract or contract[0] != MCP_TOOL_SERVERS[tool]:
+        raise ValueError("mcp_contract_unavailable")
+    server, version, digest = contract
+    if pin.get("server_id") != server or (pin.get("tool_version") or pin.get("version")) != version:
         raise ValueError("mcp_grant_identity_invalid")
+    if pin.get("schema_digest") != digest:
+        raise ValueError("mcp_grant_schema_digest_mismatch")
     return MCP_PUBLISHED_NAMES[tool]
 
 
@@ -1211,10 +1227,13 @@ def merge_agent_governance_metadata(
     return merged, None
 
 
-def _split_runtime_policy(policy_extra: Mapping[str, Any]) -> tuple[Dict[str, Any], Dict[str, Any], Optional[Dict[str, Any]]]:
+def _split_runtime_policy(
+    policy_extra: Mapping[str, Any], *, strict_mcp: bool = True,
+) -> tuple[Dict[str, Any], Dict[str, Any], Optional[Dict[str, Any]]]:
     """Split into (agents.list-safe extras, governance fields, toolSearch)."""
     entry = json.loads(json.dumps(dict(policy_extra)))
     gov = {k: entry.pop(k) for k in GOVERNANCE_METADATA_KEYS if k in entry}
+    gov.pop("unpublished_mcp", None)
     tool_search = None
     if isinstance(entry.get("tools"), dict):
         tools = entry["tools"]
@@ -1222,7 +1241,15 @@ def _split_runtime_policy(policy_extra: Mapping[str, Any]) -> tuple[Dict[str, An
         # V2 has no Tool Search catalog. Leave its historical canonical allow
         # unchanged, including incomplete legacy pins that cannot be published.
         if isinstance(tools.get("allow"), list) and "tool_search" in tools["allow"]:
-            tools["allow"] = [_publish_granted_mcp(name, gov.get("pantheon_tool_grants")) for name in tools["allow"]]
+            published = []
+            for name in tools["allow"]:
+                try:
+                    published.append(_publish_granted_mcp(name, gov.get("pantheon_tool_grants")))
+                except ValueError as exc:
+                    if strict_mcp:
+                        raise
+                    gov.setdefault("unpublished_mcp", {})[name] = str(exc)
+            tools["allow"] = published
             if isinstance(tools.get("deny"), list):
                 tools["deny"] = [MCP_PUBLISHED_NAMES.get(name, name) for name in tools["deny"]]
         tool_search = dict(raw) if isinstance(raw, Mapping) else None
@@ -1292,6 +1319,8 @@ def _reconcile_agent_model_policy(
     persona: Optional[Mapping[str, Any]] = None,
     profile_scope: str = "ordinary",
     served_chain: Optional[Sequence[str]] = None,
+    report: SyncReport,
+    strict_mcp: bool,
 ) -> Optional[Dict[str, str]]:
     """Persist `{primary, fallbacks}` into `agents.list` via the existing config owner."""
 
@@ -1346,7 +1375,9 @@ def _reconcile_agent_model_policy(
         )
     else:
         policy_extra = json.loads(json.dumps(dict(runtime_policy))) if runtime_policy else {}
-    entry_extra, gov, tool_search = _split_runtime_policy(policy_extra)
+    entry_extra, gov, tool_search = _split_runtime_policy(policy_extra, strict_mcp=strict_mcp)
+    if gov.get("unpublished_mcp"):
+        report.unpublished_mcp[spec.persona_id] = gov["unpublished_mcp"]
     want_tools = isinstance(entry_extra.get("tools"), Mapping)
     if want_tools:
         entry_extra["tools"] = deny_tool_search_controls(entry_extra["tools"])
@@ -1869,6 +1900,7 @@ def _sync_persona_agents_locked(
     route_policy_resolver: Optional[Callable[[Mapping[str, Any]], Optional[Mapping[str, Any]]]] = None,
     runtime_policy: Optional[Mapping[str, Any]] = None,
     profile_scope: str = "ordinary",
+    strict_mcp: bool = False,
 ) -> SyncReport:
     """Reconcile each persona into an OpenClaw agent (create missing) + write its
     SOUL.md. Idempotent: existing agents keep their id; the SOUL is rewritten so
@@ -1917,7 +1949,7 @@ def _sync_persona_agents_locked(
                         continue
                 policy_failure = _reconcile_agent_model_policy(
                     run, spec, runtime_policy, persona=persona, profile_scope=profile_scope,
-                    served_chain=gateway_chain,
+                    served_chain=gateway_chain, report=report, strict_mcp=strict_mcp,
                 )
                 if policy_failure is not None:
                     report.failed.append(policy_failure)
@@ -1943,7 +1975,7 @@ def _sync_persona_agents_locked(
                     continue
                 policy_failure = _reconcile_agent_model_policy(
                     run, spec, runtime_policy, persona=persona, profile_scope=profile_scope,
-                    served_chain=gateway_chain,
+                    served_chain=gateway_chain, report=report, strict_mcp=strict_mcp,
                 )
                 if policy_failure is not None:
                     report.failed.append(policy_failure)
@@ -2012,6 +2044,7 @@ def readback_agent_tool_profile_from_agents(
         "config_digest": persona_tool_profile_config_digest(tools_copy),
         "tools": tools_copy,
         "pantheon_tool_grants": grants,
+        **({"unpublished_mcp": target["unpublished_mcp"]} if target.get("unpublished_mcp") else {}),
     }
 
 
@@ -2091,6 +2124,7 @@ def sync_and_verify_persona_tool_profile(
             route_policy_resolver=route_policy_resolver,
             runtime_policy=runtime_policy,
             profile_scope="ordinary",
+            strict_mcp=not excluded_set,
         )
         agent_failures = [
             item for item in report.failed
@@ -2099,8 +2133,16 @@ def sync_and_verify_persona_tool_profile(
         if agent_failures:
             raise RuntimeError(f"gateway_sync_failed:{agent_failures[0].get('error', 'unknown')}")
         readback = readback_agent_tool_profile(run, pid)
-        desired_digest = persona_tool_profile_config_digest(tool_profile)
-        if readback["config_digest"] != desired_digest:
+        # Revocation/rollback verifies the owner's entire configured policy.
+        # Withheld entries must be accounted for by the bound sidecar and absent
+        # from the runtime allow list. Never add them to the Broker's profile.
+        withheld = readback.get("unpublished_mcp", {})
+        if withheld != report.unpublished_mcp.get(pid, {}):
+            raise RuntimeError("gateway_readback_unpublished_mcp_mismatch")
+        configured = dict(readback["tools"])
+        configured["allow"] = [*configured["allow"], *withheld]
+        configured_digest = persona_tool_profile_config_digest(configured)
+        if configured_digest != persona_tool_profile_config_digest(tool_profile):
             raise RuntimeError("gateway_readback_profile_digest_mismatch")
         if readback["profile_revision"] != clean_rev:
             raise RuntimeError("gateway_readback_revision_mismatch")
@@ -2117,8 +2159,10 @@ def sync_and_verify_persona_tool_profile(
             "agent_id": pid,
             "tenant_id": clean_tenant,
             "profile_revision": readback["profile_revision"],
-            "config_digest": readback["config_digest"],
-            "allowed_tools": sorted(rb_allow),
+            "config_digest": configured_digest,
+            "allowed_tools": sorted(configured["allow"]),
+            **({"unpublished_mcp": withheld, "runtime_allowed_tools": sorted(rb_allow),
+                "runtime_config_digest": readback["config_digest"]} if withheld else {}),
             "denied_tools": sorted(str(t) for t in (readback["tools"].get("deny") or [])),
             "pantheon_tool_grants": readback["pantheon_tool_grants"],
             "excluded_tools_verified": sorted(excluded_set),

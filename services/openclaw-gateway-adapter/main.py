@@ -4341,6 +4341,11 @@ def _sync_trading_persona_agent(req: OpenClawTradingPersonaEnsureRequest) -> Dic
         "profile_revision": runtime_policy.get("profile_revision") or persona_tool_profile_revision(runtime_policy["tools"]),
         "memory": memory,
     }
+    withheld = report.get("unpublished_mcp", {}).get(spec.persona_id)
+    if withheld:
+        tools = runtime_policy["tools"]
+        out["tool_profile"] = {**tools, "allow": [name for name in tools["allow"] if name not in withheld]}
+        out["unpublished_mcp"] = withheld
     if ensured_child_id:
         out["research_child_agent_id"] = ensured_child_id
     if is_research_readonly:
