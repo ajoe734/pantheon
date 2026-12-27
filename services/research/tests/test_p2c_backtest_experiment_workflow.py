@@ -343,8 +343,13 @@ def test_cold_start_setting_is_local_to_research_http_command() -> None:
     lines = (REPO_ROOT / "services/research/Dockerfile").read_text().splitlines()
     cmd = json.loads(next(line[4:] for line in lines if line.startswith("CMD ")))
     assert cmd[:2] == ["sh", "-c"]
-    assert cmd[2].startswith("NUMBA_DISABLE_JIT=1 exec uvicorn main:app ")
-    assert not any("NUMBA_DISABLE_JIT" in line for line in lines if not line.startswith(("CMD ", "#")))
+    launcher = "/opt/research-http/uvicorn"
+    assert cmd[2].startswith(f"exec {launcher} main:app --app-dir services/research ")
+    start = lines.index(f"COPY --chmod=755 <<'SH' {launcher}")
+    assert lines[start + 1:start + 5] == [
+        "#!/bin/sh", "export NUMBA_DISABLE_JIT=1", 'exec uvicorn "$@"', "SH",
+    ]
+    assert not any("NUMBA_DISABLE_JIT" in line for line in lines[:start] + lines[start + 5:])
 
 
 def test_vectorbt_worker_strict_mode_refuses_sample_stub_and_reproduces_real_backtest(tmp_path: Path) -> None:
