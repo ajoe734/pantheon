@@ -1089,7 +1089,7 @@ def test_taifex_preflight_does_not_skip_on_fresh_twse_snapshot_when_ssf_missing_
             "latest_source_record": {
                 "source_id": "tw-taifex:taifex_ssf_contracts:QFF:202611:abc",
                 "status": "normalized",
-                "metadata": {"date": session, "dataset": "taifex_ssf_contracts", "schema_hash": "tw_taifex_ssf_contracts.v1"},
+                "metadata": {"underlying_code": "2330", "date": session, "dataset": "taifex_ssf_contracts", "schema_hash": "tw_taifex_ssf_contracts.v1"},
                 "provenance": {"dataset": "taifex_ssf_contracts", "schema_hash": "tw_taifex_ssf_contracts.v1"},
             },
         }
@@ -1130,7 +1130,7 @@ def test_taifex_preflight_does_not_skip_on_fresh_twse_snapshot_when_ssf_missing_
         "latest_source_record": {
             "source_id": "tw-taifex:taifex_ssf_contracts:QFF:202611:abc",
             "status": "normalized",
-            "metadata": {"date": "2026-11-06", "dataset": "taifex_ssf_contracts", "schema_hash": "tw_taifex_ssf_contracts.v1"},
+            "metadata": {"underlying_code": "2330", "date": "2026-11-06", "dataset": "taifex_ssf_contracts", "schema_hash": "tw_taifex_ssf_contracts.v1"},
             "provenance": {"dataset": "taifex_ssf_contracts", "schema_hash": "tw_taifex_ssf_contracts.v1"},
         },
     }
@@ -1156,6 +1156,7 @@ def test_taifex_preflight_skips_weekend_holiday_and_recovers_latest_closed_sessi
                 "status": "normalized",
                 "metadata": {
                     "date": session_date,
+                    "underlying_code": "2330",
                     "dataset": "taifex_ssf_contracts",
                     "schema_hash": "tw_taifex_ssf_contracts.v1",
                 },

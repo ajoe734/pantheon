@@ -133,6 +133,14 @@ def test_run_date_is_not_used_as_row_session_for_full_market_profiles(
     assert {r.metadata["date"] for r in records} == {session}
 
 
+@pytest.mark.parametrize("fetched", ["2028-06-15T08:25:00+08:00", "2026-02-11T03:00:00+08:00"])
+def test_dateless_rows_without_governed_calendar_proof_are_refused(fetched: str) -> None:
+    with pytest.raises(SourceEvidenceError, match=f"{TWSE_MARGIN}.*no governed calendar"):
+        _adapter(TWSE_MARGIN).records_from_payload(
+            "tw_margin_short_balance", "TWSE", _margin_rows(2), fetch_time=datetime.fromisoformat(fetched), trace_id="t"
+        )
+
+
 def test_provider_supplied_date_is_kept() -> None:
     records = _adapter(TPEX_INST).records_from_payload(
         "tw_institutional_flow", "TPEx", _inst_rows(2, "1151118"), fetch_time=FETCH_1850, trace_id="t"

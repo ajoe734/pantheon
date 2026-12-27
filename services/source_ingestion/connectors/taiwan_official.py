@@ -1751,7 +1751,10 @@ class TaiwanOfficialMarketDatasetAdapter(SourceConnectorProvider):
         published-session helper applied to the fetch time. A row whose session cannot be decided fails the
         run naming the profile; the fetch date is never used as a fallback.
         """
-        from ..chip_publication_schedule import ChipSessionUndecidable, resolve_chip_row_session
+        from ..chip_publication_schedule import (
+            ChipSessionUndecidable, governed_chip_session_day, is_governed_calendar_session_day,
+            resolve_chip_row_session,
+        )
 
         listing_filter = self.listing_filter
         if listing_filter is not None and getattr(listing_filter, "enabled", True):
@@ -1760,8 +1763,15 @@ class TaiwanOfficialMarketDatasetAdapter(SourceConnectorProvider):
             ]
 
         def _is_session_day(day: Any) -> bool:
+            # A session inferred for a dateless row needs governed calendar proof for every day it walks.
             calendar = governed_taiwan_calendar_evidence(venue="TWSE", trade_date=day.isoformat())
-            return day.weekday() < 5 and not (calendar and day.isoformat() in (calendar.get("holidays") or {}))
+            if calendar is None:
+                raise ChipSessionUndecidable(
+                    f"{self.connector_id}: no governed calendar covers {day.isoformat()}; refusing to date a row"
+                )
+            return is_governed_calendar_session_day(day, calendar)
+
+        _is_session_day.authoritative_weekends = True  # type: ignore[attr-defined]
 
         when = fetch_time or datetime.now(timezone.utc)
         if when.tzinfo is None:
@@ -1778,7 +1788,8 @@ class TaiwanOfficialMarketDatasetAdapter(SourceConnectorProvider):
             else:
                 try:
                     session = resolve_chip_row_session(
-                        self.connector_id, provided, when, is_session_day=_is_session_day
+                        self.connector_id, provided, when,
+                        is_session_day=governed_chip_session_day if provided else _is_session_day,
                     ).isoformat()
                 except ChipSessionUndecidable as exc:
                     raise SourceEvidenceError(f"{self.connector_id} {dataset}: {exc}") from exc

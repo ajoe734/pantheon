@@ -876,12 +876,8 @@ def _latest_eligible_session(connector_id: str, now: datetime | None) -> Any:
         return None
     from datetime import time as _time, timedelta
 
+    from .chip_publication_schedule import governed_chip_session_day as is_session_day
     from .connectors.finmind_taiwan import latest_published_broker_session
-    from .connectors.taiwan_official import governed_taiwan_calendar_evidence
-
-    def is_session_day(day: Any) -> bool:
-        evidence = governed_taiwan_calendar_evidence(venue="TWSE", trade_date=day.isoformat())
-        return day.weekday() < 5 and (not evidence or day.isoformat() not in (evidence.get("holidays") or {}))
 
     current = now or datetime.now(timezone.utc)
     if connector_id == "tw-finmind-broker-daily-report":

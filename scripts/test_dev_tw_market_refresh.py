@@ -852,6 +852,16 @@ def _handle_stub_docker_call(
     return 0, "", ""
 
 
+_STUB_TEARDOWNS: list[Any] = []
+
+
+@pytest.fixture(autouse=True)
+def _close_refresh_stubs():
+    yield
+    while _STUB_TEARDOWNS:
+        _STUB_TEARDOWNS.pop()()
+
+
 def _setup_refresh_stub_docker(
     tmp_path: Path, initial_state: dict[str, Any], *, start_server: bool = True
 ) -> tuple[Path, Path, Path, Path, int]:
@@ -862,7 +872,15 @@ def _setup_refresh_stub_docker(
     if start_server:
         server = HTTPServer(("127.0.0.1", 0), _MockSourceIngestHandler)
         port = server.server_address[1]
-        threading.Thread(target=server.serve_forever, daemon=True).start()
+        api_thread = threading.Thread(target=server.serve_forever, daemon=True)
+        api_thread.start()
+
+        def _stop_api(server=server, thread=api_thread):
+            server.shutdown()
+            server.server_close()
+            thread.join(timeout=5)
+
+        _STUB_TEARDOWNS.append(_stop_api)
 
     bin_dir = tmp_path / "bin"
     bin_dir.mkdir(exist_ok=True)
@@ -954,14 +972,29 @@ def _setup_refresh_stub_docker(
                 except OSError:
                     pass
 
-    threading.Thread(target=_serve_docker_stub, daemon=True).start()
+    docker_thread = threading.Thread(target=_serve_docker_stub, daemon=True)
+    docker_thread.start()
+
+    def _stop_docker_stub():
+        docker_sock.shutdown(socket.SHUT_RDWR)  # wakes the blocked accept()
+        docker_sock.close()
+        docker_thread.join(timeout=5)
+        shutil.rmtree(calls_dir, ignore_errors=True)
+
+    _STUB_TEARDOWNS.append(_stop_docker_stub)
 
     calls_dir_sh = str(calls_dir).replace("'", "'\"'\"'")
     docker_script = f"""#!/usr/bin/env bash
 p='{calls_dir_sh}'"/c.${{BASHPID}}.${{RANDOM}}.${{EPOCHREALTIME}}"
 if (( $# )); then printf '%s\\0' "$@" > "$p.args"; else : > "$p.args"; fi
 case "${{1:-}}" in
-  compose|exec) env -0 > "$p.env" ;;
+  compose|exec)
+    for v in $(compgen -e); do
+      case "$v" in
+        PANTHEON_*|SOURCE_INGEST_*|COMPOSE_*|DOCKER_*|BOUNDED_*|FINMIND_*|TW_*|PYTHON*|PATH|HOME|GIT_SHA|BUILD_TIME)
+          printf '%s=%s\\0' "$v" "${{!v}}" ;;
+      esac
+    done > "$p.env" ;;
 esac
 if [[ "${{1:-}}" == "exec" && " $* " == *" -i "* ]] || [[ "${{1:-}}" == "compose" && " $* " == *" runtime-manager "* ]]; then
   cat > "$p.in"
@@ -972,6 +1005,7 @@ IFS= read -r rc <&3 || rc=1
 exec 3<&- 3>&-
 [[ -s "$p.out" ]] && cat "$p.out"
 [[ -s "$p.err" ]] && cat "$p.err" >&2
+rm -f "$p".*
 exit "${{rc:-0}}"
 """
     (bin_dir / "docker").write_text(docker_script)
@@ -1413,7 +1447,7 @@ def _preflight_readback(profile, session="2026-11-12", *, observed_at=None):
             "source_id": f"tw-taifex:{dataset}:test" if profile == CHIP_PROFILES[0] else "finmind:test",
             "status": "normalized",
             "provenance": {"dataset": dataset, "trade_date": session},
-            "metadata": {"date": session},
+            "metadata": {"date": session, **({"underlying_code": "2330"} if profile == CHIP_PROFILES[0] else {})},
         },
         "freshness": {"last_success_at": observed_at or f"{session}T11:00:00Z"},
     }]}
@@ -3284,6 +3318,7 @@ def test_refresh_entrypoint_taifex_weekend_skip_records_outcome_without_containe
                         "dataset": "taifex_ssf_contracts",
                         "schema_hash": "tw_taifex_ssf_contracts.v1",
                         "date": "2026-11-06",
+                        "underlying_code": "2330",
                     },
                     "provenance": {
                         "dataset": "taifex_ssf_contracts",
@@ -3788,6 +3823,7 @@ def test_chip_terminal_verifier_binds_dataset_schema_venue_run_and_source_sessio
         default_date = (
             '2026-10-31' if dataset == 'tw_monthly_revenue'
             else '2026-09-30' if dataset == 'tw_financial_statement'
+            else '2026-11-12' if cid == 'tw-official-twse-margin-balances'
             else '2026-11-13'
         )
         stale_date = (
@@ -3799,7 +3835,7 @@ def test_chip_terminal_verifier_binds_dataset_schema_venue_run_and_source_sessio
         record = {'source_id': f'{prefix}:{dataset}:recorded',
                   'metadata': {'dataset': dataset, 'schema_hash': profile['schema_hash'],
                                'date': default_date, 'venue': profile.get('venues', ['TAIFEX'])[0],
-                               'provider_listed_count': 1000},
+                               'provider_listed_count': 1000, 'ingest_time': '2026-11-13T11:00:30Z'},
                   'provenance': {'dataset': dataset, 'source_ingest_run_id': 'chip-run'}}
         receipts = {'receipts': [{'connector_id': cid, 'status': 'completed', 'typed_failure': None,
                                  'source_timestamp': '2026-11-13T10:00:00Z', 'source_timestamp_status': 'valid',
@@ -7274,6 +7310,8 @@ def _chip_readback_record(
         "date": session,
         "provider_listed_count": 1321 if cid == "tw-official-twse-margin-balances" else 931,
     }
+    if cid == "tw-taifex-futures-options-chip":
+        meta["underlying_code"] = "2330"
     if meta_extra:
         meta.update(meta_extra)
     prov: dict[str, Any] = {
@@ -7469,49 +7507,118 @@ def test_chip_multiday_holiday_and_makeup_workday_preflight() -> None:
         res_ok = _run_preflight_script(False, dt, snap, profile=profile, readback=rb_ok)
         assert (res_ok["status"], res_ok["reason"], res_ok["session_date"]) == ("skipped", "holiday", expected_session)
 
-    # 2. Non-trading Saturday makeup workday (2026-10-03 not in trading_days): stays closed on Sun 2026-10-04.
-    snap_closed, dig_closed = _make_synthetic_calendar_snapshot(
-        "2026-10-02",
-        coverage_start="2026-10-01",
-        coverage_end="2026-10-05",
-        holidays={},
-        trading_days=["2026-10-01", "2026-10-02", "2026-10-05"],
-    )
-    with patch.dict(msa.TW_GOVERNED_CALENDAR_PINS, {"twse-synthetic-makeup-v1": dig_closed}):
-        rb_fri = _chip_readback_record(
-            profile[0], profile[1], "tw-official", "tw_margin_short_balance.v1", "TWSE",
-            "2026-10-02", observed_at="2026-10-03T00:25:00Z",
-        )
-        res_closed = _run_preflight_script(
-            False, datetime.fromisoformat("2026-10-04T08:25:00+08:00"), snap_closed, profile=profile, readback=rb_fri
-        )
-        assert (res_closed["status"], res_closed["reason"], res_closed["session_date"]) == ("skipped", "weekend", "2026-10-02")
+    # 2/3. 10/03 makeup Saturday: the governed calendar alone decides, identically for preflight, scheduler and writer.
+    from datetime import date
 
-    # 3. Calendar-declared Saturday trading makeup day (2026-10-03 in trading_days): Sun expects 2026-10-03, Sat fresh is noop.
-    snap_open, dig_open = _make_synthetic_calendar_snapshot(
-        "2026-10-03",
-        coverage_start="2026-10-01",
-        coverage_end="2026-10-05",
-        holidays={},
-        trading_days=["2026-10-01", "2026-10-02", "2026-10-03", "2026-10-05"],
-    )
-    with patch.dict(msa.TW_GOVERNED_CALENDAR_PINS, {"twse-synthetic-makeup-v1": dig_open}):
+    from services.source_ingestion import controller_worker
+    from services.source_ingestion.chip_publication_schedule import governed_chip_session_day
+    from services.source_ingestion.connectors import taiwan_official
+    from services.source_ingestion.connectors.finmind_taiwan import latest_published_broker_session
+
+    sunday = datetime.fromisoformat("2026-10-04T08:25:00+08:00")
+    original = taiwan_official.governed_taiwan_calendar_evidence
+    for trading_days, expected in (
+        (["2026-10-01", "2026-10-02", "2026-10-05"], "2026-10-02"),
+        (["2026-10-01", "2026-10-02", "2026-10-03", "2026-10-05"], "2026-10-03"),
+    ):
+        snap, digest = _make_synthetic_calendar_snapshot(
+            "2026-10-02", coverage_start="2026-10-01", coverage_end="2026-10-05", holidays={}, trading_days=trading_days
+        )
+
+        def calendar(*, venue: str, trade_date: str, _cal=snap["calendar_evidence"]):
+            covered = "2026-10-01" <= trade_date <= "2026-10-05"
+            return _cal if covered else original(venue=venue, trade_date=trade_date)
+
         rb_fri = _chip_readback_record(
             profile[0], profile[1], "tw-official", "tw_margin_short_balance.v1", "TWSE",
             "2026-10-02", observed_at="2026-10-03T00:25:00Z",
         )
-        res_sun_stale = _run_preflight_script(
-            False, datetime.fromisoformat("2026-10-04T08:25:00+08:00"), snap_open, profile=profile, readback=rb_fri
-        )
-        assert (res_sun_stale["status"], res_sun_stale["reason"], res_sun_stale["session_date"]) == (
-            "proceed", "closed_session_missing", "2026-10-03"
-        )
-        res_sat_fresh = _run_preflight_script(
-            False, datetime.fromisoformat("2026-10-03T08:25:00+08:00"), snap_open, profile=profile, readback=rb_fri
-        )
-        assert (res_sat_fresh["status"], res_sat_fresh["reason"], res_sat_fresh["session_date"]) == (
-            "noop", "already_fresh", "2026-10-02"
-        )
+        with patch.dict(msa.TW_GOVERNED_CALENDAR_PINS, {"twse-synthetic-makeup-v1": digest}), \
+             patch.object(taiwan_official, "governed_taiwan_calendar_evidence", calendar):
+            res = _run_preflight_script(False, sunday, snap, profile=profile, readback=rb_fri)
+            assert res["session_date"] == expected
+            assert res["status"] == ("skipped" if expected == "2026-10-02" else "proceed")
+            assert controller_worker._latest_eligible_session("tw-taifex-futures-options-chip", sunday) == date.fromisoformat(expected)
+            assert latest_published_broker_session(sunday, is_session_day=governed_chip_session_day) == date.fromisoformat(expected)
+            rows = taiwan_official.TaiwanOfficialMarketDatasetAdapter(
+                connector_id=profile[0]
+            )._stamp_full_market_sessions(profile[1], [{"symbol": "2330"}], sunday)
+            assert [row["date"] for row in rows] == [expected]
+
+
+@pytest.mark.parametrize("cid,ds,prefix,schema_hash,venue", _ALL_CATCHUP_CHIP_PROFILES[:1])
+def test_emergency_closure_is_not_shadowed_by_older_snapshot_calendar(
+    cid: str, ds: str, prefix: str, schema_hash: str, venue: str
+) -> None:
+    # 10/26 08:25 with a 10/21 year-calendar snapshot: the 10/23 typhoon closure still applies.
+    snap = _preflight_snapshot("2026-10-21", calendar_day="2026-10-21")
+    for target in ((cid, ds), ("tw-official-twse-margin-balances", "tw_margin_short_balance")):
+        res = _run_preflight_script(False, datetime.fromisoformat("2026-10-26T08:25:00+08:00"), snap, profile=target)
+        assert (res["status"], res["session_date"]) == ("proceed", "2026-10-22")
+
+
+@pytest.mark.parametrize(
+    ("meta", "complete"),
+    [
+        ({"snapshot_scope": ["2317", "2330"]}, True),
+        ({"snapshot_scope": ["9999"]}, False),
+        ({"snapshot_scope": ["2330"]}, False),
+        ({"underlying_code": "9999"}, False),
+        ({"normalized_row": {"date": "2026-12-23"}}, False),
+    ],
+)
+def test_ssf_skip_requires_active_scope_and_consistent_dates(meta: dict[str, Any], complete: bool) -> None:
+    cid, ds, prefix, schema_hash, venue = next(p for p in _ALL_CATCHUP_CHIP_PROFILES if p[0] == "tw-taifex-futures-options-chip")
+    rb = _chip_readback_record(
+        cid, ds, prefix, schema_hash, venue, "2026-12-24", observed_at="2026-12-25T00:25:00Z", meta_extra=meta
+    )
+    res = _run_preflight_script(
+        False, datetime.fromisoformat("2026-12-25T08:25:00+08:00"),
+        _preflight_snapshot("2026-12-24", calendar_day="2026-12-25"), profile=(cid, ds), readback=rb,
+    )
+    assert (res["status"], res["session_date"]) == ("skipped" if complete else "proceed", "2026-12-24")
+
+
+@pytest.mark.parametrize(
+    "failure",
+    [TimeoutError("readback timed out"), urllib.error.URLError("reset"), {"connectors": "garbled"}],
+    ids=["timeout", "connection", "unparseable"],
+)
+def test_unknown_readback_state_is_an_error_not_a_missing_dataset(failure: Any) -> None:
+    res = _run_preflight_script(
+        False, datetime.fromisoformat("2026-12-25T08:25:00+08:00"),
+        _preflight_snapshot("2026-12-24", calendar_day="2026-12-25"), profile=CHIP_PROFILES[0],
+        **({"readback": failure} if isinstance(failure, dict) else {"readback_error": failure}),
+    )
+    assert (res["status"], res["reason"]) == ("error", "readback_lookup_failed")
+
+
+@pytest.mark.parametrize(
+    ("meta", "complete"),
+    [
+        ({"ingest_time": "2026-12-25T00:25:00Z"}, True),
+        ({"ingest_time": "2026-12-24T12:00:00Z"}, False),  # 12/24 20:00 Taipei: 12/24 not yet published
+        ({"ingest_time": "2026-12-24T21:30:00Z"}, False),  # 12/25 05:30 Taipei: provider rebuilding
+        ({"ingest_time": "2026-12-24T12:00:00Z", "raw_row": {"Date": "1151224"}}, True),  # provider-dated early release
+        ({"session_chain": {"connector_id": "tw-official-twse-margin-balances", "session": "2026-12-24",
+                            "status": "chain_verified", "matched_count": 1321, "mismatched_count": 0}}, True),
+        ({"session_chain": {"connector_id": "tw-official-tpex-margin-balances", "session": "2026-12-24",
+                            "status": "chain_verified", "matched_count": 1321, "mismatched_count": 0}}, False),
+        ({"session_chain": {"connector_id": "tw-official-twse-margin-balances", "session": "2026-12-24",
+                            "status": "chain_verified", "matched_count": 0, "mismatched_count": 1321}}, False),
+    ],
+)
+def test_dateless_margin_date_needs_matching_acquisition_time_and_chain(meta: dict[str, Any], complete: bool) -> None:
+    cid, ds = "tw-official-twse-margin-balances", "tw_margin_short_balance"
+    rb = _chip_readback_record(
+        cid, ds, "tw-official", "tw_margin_short_balance.v1", "TWSE", "2026-12-24",
+        observed_at="2026-12-25T00:25:00Z", meta_extra=meta,
+    )
+    res = _run_preflight_script(
+        False, datetime.fromisoformat("2026-12-25T08:25:00+08:00"),
+        _preflight_snapshot("2026-12-24", calendar_day="2026-12-25"), profile=(cid, ds), readback=rb,
+    )
+    assert (res["status"], res["session_date"]) == ("skipped" if complete else "proceed", "2026-12-24")
 
 
 @pytest.mark.parametrize(

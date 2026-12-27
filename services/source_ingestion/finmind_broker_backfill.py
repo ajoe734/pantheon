@@ -927,7 +927,8 @@ CURSOR_MAX_BYTES = 262144
 def broker_completion_due(trade_date: str, is_session_day: Any = None) -> datetime:
     day = date.fromisoformat(trade_date) + timedelta(days=1)
     for _ in range(30):
-        if day.weekday() < 5 and (is_session_day is None or is_session_day(day)):
+        weekend_decided = getattr(is_session_day, "authoritative_weekends", False)
+        if (weekend_decided or day.weekday() < 5) and (is_session_day is None or is_session_day(day)):
             return datetime.combine(day, datetime.min.time(), timezone.utc).replace(hour=9, minute=45)
         day += timedelta(days=1)
     raise ValueError("no next trading session within 30 days")
