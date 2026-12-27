@@ -81,6 +81,7 @@ from services.foundation.reliable_delivery import (
     _is_stale_temp_candidate,
     _open_regular_readonly,
     _read_exact,
+    atomic_write_guard,
     atomic_write_text,
     classify_json_object_file,
     extract_stale_temp_target,
@@ -548,8 +549,18 @@ class FileFencedLeaderStore:
             lock_handle.close()
 
     def validate(self, holder: str, token: int) -> bool:
-        lock_handle = self._locked()
+        self._lock_path.parent.mkdir(parents=True, exist_ok=True)
+        lock_handle = self._lock_path.open("a+", encoding="utf-8")
+        locked = False
         try:
+            try:
+                fcntl.flock(lock_handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                locked = True
+            except BlockingIOError:
+                # Avoid AB-BA deadlock when the leader file shares a directory
+                # with a cleaner holding atomic_write_guard; _write() uses
+                # atomic_write_text rename so direct read is atomic.
+                pass
             data = self._read()
             return (
                 str(data.get("holder") or "") == holder
@@ -557,7 +568,8 @@ class FileFencedLeaderStore:
                 and int(data.get("expires_at_ms") or 0) > int(time.time() * 1000)
             )
         finally:
-            fcntl.flock(lock_handle.fileno(), fcntl.LOCK_UN)
+            if locked:
+                fcntl.flock(lock_handle.fileno(), fcntl.LOCK_UN)
             lock_handle.close()
 
     def release(self, holder: str, token: int) -> bool:
@@ -1679,40 +1691,45 @@ class PaperFleetReconciler:
                             info.st_size,
                         )
                     continue
-                if not self._cleanup_fence_valid(
-                    require_fence=require_fence,
-                    expected_fence=effective_expected_fence,
-                ):
-                    kept_cache.pop(temp_key, None)
-                    kept.extend(sorted_candidates[idx:])
-                    break
-                if self._lstat_file_state(target) != pre_target_state:
-                    kept_cache.pop(temp_key, None)
-                    kept.extend(sorted_candidates[idx:])
-                    break
-                try:
-                    current = os.lstat(temp_path)
-                    if (
-                        stat.S_ISREG(current.st_mode)
-                        and self._stat_identity_sig(current) == temp_sig
-                    ):
-                        os.unlink(temp_path)
+                with atomic_write_guard(target, blocking=False) as acquired:
+                    if not acquired:
                         kept_cache.pop(temp_key, None)
-                        removed.append(temp_path)
-                        log.warning(
-                            "removed %s retired temp file for %s: %s (%d bytes)",
-                            reason,
-                            target,
-                            temp_path,
-                            info.st_size,
-                        )
-                    else:
+                        kept.extend(sorted_candidates[idx:])
+                        break
+                    if not self._cleanup_fence_valid(
+                        require_fence=require_fence,
+                        expected_fence=effective_expected_fence,
+                    ):
+                        kept_cache.pop(temp_key, None)
+                        kept.extend(sorted_candidates[idx:])
+                        break
+                    if self._lstat_file_state(target) != pre_target_state:
+                        kept_cache.pop(temp_key, None)
+                        kept.extend(sorted_candidates[idx:])
+                        break
+                    try:
+                        current = os.lstat(temp_path)
+                        if (
+                            stat.S_ISREG(current.st_mode)
+                            and self._stat_identity_sig(current) == temp_sig
+                        ):
+                            os.unlink(temp_path)
+                            kept_cache.pop(temp_key, None)
+                            removed.append(temp_path)
+                            log.warning(
+                                "removed %s retired temp file for %s: %s (%d bytes)",
+                                reason,
+                                target,
+                                temp_path,
+                                info.st_size,
+                            )
+                        else:
+                            kept_cache.pop(temp_key, None)
+                            kept.append(temp_path)
+                    except OSError:
                         kept_cache.pop(temp_key, None)
                         kept.append(temp_path)
-                except OSError:
-                    kept_cache.pop(temp_key, None)
-                    kept.append(temp_path)
-                    continue
+                        continue
         finally:
             if lock_fd is not None:
                 with contextlib.suppress(OSError):
@@ -1833,89 +1850,92 @@ class PaperFleetReconciler:
                     any_kept = True
             if any_kept:
                 continue
-            if not self._cleanup_fence_valid(
-                require_fence=require_fence,
-                expected_fence=effective_expected_fence,
-            ):
-                return removed_for
-            post_state_status, post_state_sig = self._snapshot_retired_file_state(
-                state, ("pending_fill_publications", "pending_performance_pair")
-            )
-            post_outbox_status, post_outbox_sig = self._snapshot_retired_file_state(
-                outbox, ("pending",)
-            )
-            if (post_state_status, post_state_sig) != (
-                pre_state_status,
-                pre_state_sig,
-            ) or (post_outbox_status, post_outbox_sig) != (
-                pre_outbox_status,
-                pre_outbox_sig,
-            ):
-                continue
-            post_outbox_temps = self._list_temp_sibling_entries(outbox)
-            post_state_temps = self._list_temp_sibling_entries(state)
-            if post_outbox_temps is None or post_state_temps is None:
-                continue
-            if post_outbox_temps:
-                continue
-            if state in targets:
-                if post_state_temps:
+            with atomic_write_guard(outbox, blocking=False) as acquired:
+                if not acquired:
                     continue
-            elif any(
-                name not in pre_state_temps or pre_state_temps[name] != sig
-                for name, sig in post_state_temps.items()
-            ):
-                continue
-            if any(
-                self._lstat_file_state(lp) != pre_lock_state
-                for lp, pre_lock_state in pre_locks.items()
-            ):
-                continue
-            target_pre = {
-                outbox: (pre_outbox_status, pre_outbox_sig),
-                state: (pre_state_status, pre_state_sig),
-            }
-            binding_aborted = False
-            for target in targets:
-                pre_status, pre_sig = target_pre[target]
-                if pre_status == "clean":
-                    if not self._cleanup_fence_valid(
-                        require_fence=require_fence,
-                        expected_fence=effective_expected_fence,
-                    ):
-                        return removed_for
-                    if self._lstat_file_state(target) != ("regular", pre_sig):
-                        binding_aborted = True
-                        break
-                    try:
-                        os.unlink(target)
-                    except OSError:
-                        log.warning("retired state cleanup failed for %s", target)
-                        binding_aborted = True
-                        break
-                for lp in (
-                    target.with_name(f".{target.name}.lock"),
-                    target.with_name(f"{target.name}.lock"),
+                if not self._cleanup_fence_valid(
+                    require_fence=require_fence,
+                    expected_fence=effective_expected_fence,
                 ):
-                    lk_kind, lk_sig = pre_locks[lp]
-                    if lk_kind != "regular":
+                    return removed_for
+                post_state_status, post_state_sig = self._snapshot_retired_file_state(
+                    state, ("pending_fill_publications", "pending_performance_pair")
+                )
+                post_outbox_status, post_outbox_sig = self._snapshot_retired_file_state(
+                    outbox, ("pending",)
+                )
+                if (post_state_status, post_state_sig) != (
+                    pre_state_status,
+                    pre_state_sig,
+                ) or (post_outbox_status, post_outbox_sig) != (
+                    pre_outbox_status,
+                    pre_outbox_sig,
+                ):
+                    continue
+                post_outbox_temps = self._list_temp_sibling_entries(outbox)
+                post_state_temps = self._list_temp_sibling_entries(state)
+                if post_outbox_temps is None or post_state_temps is None:
+                    continue
+                if post_outbox_temps:
+                    continue
+                if state in targets:
+                    if post_state_temps:
                         continue
-                    if not self._cleanup_fence_valid(
-                        require_fence=require_fence,
-                        expected_fence=effective_expected_fence,
+                elif any(
+                    name not in pre_state_temps or pre_state_temps[name] != sig
+                    for name, sig in post_state_temps.items()
+                ):
+                    continue
+                if any(
+                    self._lstat_file_state(lp) != pre_lock_state
+                    for lp, pre_lock_state in pre_locks.items()
+                ):
+                    continue
+                target_pre = {
+                    outbox: (pre_outbox_status, pre_outbox_sig),
+                    state: (pre_state_status, pre_state_sig),
+                }
+                binding_aborted = False
+                for target in targets:
+                    pre_status, pre_sig = target_pre[target]
+                    if pre_status == "clean":
+                        if not self._cleanup_fence_valid(
+                            require_fence=require_fence,
+                            expected_fence=effective_expected_fence,
+                        ):
+                            return removed_for
+                        if self._lstat_file_state(target) != ("regular", pre_sig):
+                            binding_aborted = True
+                            break
+                        try:
+                            os.unlink(target)
+                        except OSError:
+                            log.warning("retired state cleanup failed for %s", target)
+                            binding_aborted = True
+                            break
+                    for lp in (
+                        target.with_name(f".{target.name}.lock"),
+                        target.with_name(f"{target.name}.lock"),
                     ):
-                        return removed_for
-                    if self._lstat_file_state(lp) != ("regular", lk_sig):
-                        binding_aborted = True
+                        lk_kind, lk_sig = pre_locks[lp]
+                        if lk_kind != "regular":
+                            continue
+                        if not self._cleanup_fence_valid(
+                            require_fence=require_fence,
+                            expected_fence=effective_expected_fence,
+                        ):
+                            return removed_for
+                        if self._lstat_file_state(lp) != ("regular", lk_sig):
+                            binding_aborted = True
+                            break
+                        try:
+                            os.unlink(lp)
+                        except OSError:
+                            log.warning("retired state cleanup failed for %s", lp)
+                    if binding_aborted:
                         break
-                    try:
-                        os.unlink(lp)
-                    except OSError:
-                        log.warning("retired state cleanup failed for %s", lp)
-                if binding_aborted:
-                    break
-            if not binding_aborted:
-                removed_for.append(binding_id)
+                if not binding_aborted:
+                    removed_for.append(binding_id)
         return removed_for
 
     def _sweep_inactive_binding_stale_temps(

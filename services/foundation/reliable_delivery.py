@@ -1638,33 +1638,102 @@ def sweep_locked_stale_temp_siblings(
         os.close(descriptor)
 
 
+@contextmanager
+def _atomic_write_dir_guard(
+    directory: Path,
+    *,
+    blocking: bool,
+) -> Iterator[int | None]:
+    """Acquire an advisory flock on ``directory`` for atomic write/cleanup exclusion.
+
+    Separate ``os.open`` calls produce distinct open file descriptions so
+    ``fcntl.flock`` serializes both separate processes and separate threads in
+    the same process without creating any extra file or inode on disk.
+    """
+    if not blocking and fcntl is None:
+        yield None
+        return
+    open_flags = (
+        os.O_RDONLY
+        | getattr(os, "O_DIRECTORY", 0)
+        | getattr(os, "O_CLOEXEC", 0)
+    )
+    directory_fd: int | None = None
+    locked = False
+    try:
+        try:
+            directory_fd = os.open(directory, open_flags)
+        except OSError:
+            if blocking:
+                raise
+            yield None
+            return
+        if fcntl is not None:
+            mode = fcntl.LOCK_EX | (0 if blocking else fcntl.LOCK_NB)
+            try:
+                fcntl.flock(directory_fd, mode)
+                locked = True
+            except OSError:
+                if blocking:
+                    raise
+                yield None
+                return
+        yield directory_fd
+    finally:
+        if directory_fd is not None:
+            if locked and fcntl is not None:
+                try:
+                    fcntl.flock(directory_fd, fcntl.LOCK_UN)
+                except OSError:
+                    pass
+            os.close(directory_fd)
+
+
+@contextmanager
+def atomic_write_guard(
+    target: str | Path,
+    *,
+    blocking: bool = False,
+) -> Iterator[bool]:
+    """Serialize destructive cleanup against ``atomic_write_text`` for ``target``.
+
+    Yields ``True`` when cross-process write exclusion is held for
+    ``Path(target).parent``, or ``False`` when unavailable/contended in
+    non-blocking mode so callers can fail closed and preserve files.
+    """
+    with _atomic_write_dir_guard(Path(target).parent, blocking=blocking) as directory_fd:
+        yield directory_fd is not None
+
+
 def atomic_write_text(target: str | Path, text: str, *, encoding: str = "utf-8") -> None:
     """Durably replace ``target`` through one deterministic temp file.
 
     The temp file is removed on every exit path, so a failed write leaves no
     orphan; a hard kill leaves at most the single deterministic temp, which
-    ``sweep_stale_temp_siblings`` removes on the owner's next start.
+    ``sweep_stale_temp_siblings`` removes on the owner's next start.  A
+    cross-process directory flock spans opening the temp file through
+    ``os.replace`` and ``finally`` cleanup so cooperating cleaners using
+    ``atomic_write_guard`` cannot unlink in-flight writes or newly committed
+    targets.
     """
 
     target = Path(target)
     target.parent.mkdir(parents=True, exist_ok=True)
     temporary = atomic_temp_path(target)
-    directory_fd = os.open(target.parent, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
-    try:
+    with _atomic_write_dir_guard(target.parent, blocking=True) as directory_fd:
         try:
             with temporary.open("w", encoding=encoding) as handle:
                 handle.write(text)
                 handle.flush()
                 os.fsync(handle.fileno())
             os.replace(temporary, target)
-            os.fsync(directory_fd)
+            if directory_fd is not None:
+                os.fsync(directory_fd)
         finally:
             try:
                 temporary.unlink(missing_ok=True)
             except OSError:
                 pass
-    finally:
-        os.close(directory_fd)
 
 
 class AtomicJsonRecordStore:

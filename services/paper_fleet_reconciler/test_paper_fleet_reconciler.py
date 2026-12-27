@@ -1622,6 +1622,467 @@ class TestPaperFleetReconcilerEnvBuilder(unittest.TestCase):
             self.assertTrue(account_path.exists())
             self.assertTrue(recon.is_leader)
 
+    def test_retired_cleanup_and_atomic_write_text_mutual_exclusion_interleavings(self) -> None:
+        import inspect
+        import shutil
+        import sys
+        import threading
+        import paper_fleet_reconciler as pfr_mod
+        from paper_fleet_reconciler import (
+            FileFencedLeaderStore,
+            InMemoryFencedLeaderStore,
+            PaperFleetReconciler,
+            _binding_state_filename,
+        )
+        from services.execution.lean_runtime.paper_runtime import LifecycleTelemetryOutbox
+        from services.foundation import reliable_delivery as rd_mod
+        from services.trade_journey.correlation_envelope import mint_trade_envelope
+
+        pfr_file = os.path.abspath(pfr_mod.__file__)
+        rd_file = os.path.abspath(rd_mod.__file__)
+
+        def _func_line(fn: Any, needle: str) -> int:
+            lines, start = inspect.getsourcelines(fn)
+            for offset, text in enumerate(lines):
+                if needle in text:
+                    return start + offset
+            raise AssertionError(f"line {needle!r} not found in {fn.__name__}")
+
+        l_cleanup_guard = _func_line(
+            PaperFleetReconciler._cleanup_retired_state_files,
+            "with atomic_write_guard(outbox, blocking=False) as acquired:",
+        )
+        l_cleanup_unlink = _func_line(
+            PaperFleetReconciler._cleanup_retired_state_files,
+            "os.unlink(target)",
+        )
+        l_sweep_guard = _func_line(
+            PaperFleetReconciler._sweep_safe_retired_temp_siblings,
+            "with atomic_write_guard(target, blocking=False) as acquired:",
+        )
+        l_sweep_unlink = _func_line(
+            PaperFleetReconciler._sweep_safe_retired_temp_siblings,
+            "os.unlink(temp_path)",
+        )
+        l_rd_replace = _func_line(
+            rd_mod.atomic_write_text,
+            "os.replace(temporary, target)",
+        )
+        # `_atomic_write_dir_guard` is wrapped by @contextmanager.
+        l_rd_flock = _func_line(
+            rd_mod._atomic_write_dir_guard.__wrapped__,
+            "fcntl.flock(directory_fd, mode)",
+        )
+
+        old_ns = time.time_ns() - 48 * 3600 * 10**9
+
+        def _setup_outbox(root: Path, bid: str) -> tuple[Path, Path, LifecycleTelemetryOutbox]:
+            outbox = root / f"{_binding_state_filename(bid)}.lifecycle-outbox.json"
+            ob = LifecycleTelemetryOutbox(outbox)
+            ob.verify_writable()
+            tmp = outbox.with_name(f"{outbox.name}.tmp")
+            shutil.copyfile(outbox, tmp)
+            os.utime(tmp, ns=(old_ns, old_ns))
+            return (outbox, tmp, ob)
+
+        def _admit_one(ob: LifecycleTelemetryOutbox, note: str) -> dict:
+            env = mint_trade_envelope(
+                {"tenant_id": "default", "environment": "paper"},
+                producer="paper_runtime",
+                now="2026-12-27T00:00:00Z",
+            )
+            ob.admit(
+                payload={
+                    "event_id": env["event_id"],
+                    "aggregate_type": "trade_journey",
+                    "aggregate_id": env["journey_id"],
+                    "sequence_no": 1,
+                    "causal_parent_id": env["causation_event_id"],
+                    "correlation_envelope": env,
+                    "note": note,
+                },
+                journey_id=env["journey_id"],
+                checkpoint={
+                    "sequence_no": 1,
+                    "event_id": env["event_id"],
+                    "correlation_envelope": env,
+                },
+            )
+            return env
+
+        def _assert_reloaded_event(outbox: Path, env: dict) -> None:
+            reloaded = LifecycleTelemetryOutbox(outbox)
+            pending = reloaded.pending()
+            self.assertEqual(len(pending), 1)
+            self.assertEqual(pending[0]["event_id"], env["event_id"])
+            self.assertEqual(pending[0]["journey_id"], env["journey_id"])
+
+        def _make_recon(root: Path, rid: str, leader_store: Any = None) -> PaperFleetReconciler:
+            return PaperFleetReconciler(
+                performance_state_root=str(root),
+                poll_interval_seconds=999,
+                leader_store=leader_store if leader_store is not None else InMemoryFencedLeaderStore(),
+                reconciler_id=rid,
+            )
+
+        # A1: cleaner paused inside atomic_write_guard right before os.unlink(target);
+        # writer must block on directory flock until cleaner finishes, then commit cleanly.
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            bid = "mutex-a1"
+            outbox, tmp, ob = _setup_outbox(root, bid)
+            recon = _make_recon(root, "mutex-a1")
+            c_paused = threading.Event()
+            c_resume = threading.Event()
+            w_at_flock = threading.Event()
+            w_done = threading.Event()
+            c_hit = {"done": False}
+            w_hit = {"done": False}
+            c_errs: list[BaseException] = []
+            w_errs: list[BaseException] = []
+            w_env: dict = {}
+
+            def _c_trace(frame, event, _arg):
+                if (
+                    event == "line"
+                    and not c_hit["done"]
+                    and os.path.abspath(frame.f_code.co_filename) == pfr_file
+                    and frame.f_lineno == l_cleanup_unlink
+                ):
+                    c_hit["done"] = True
+                    c_paused.set()
+                    c_resume.wait(timeout=10.0)
+                return _c_trace
+
+            def _w_trace(frame, event, _arg):
+                if (
+                    event == "line"
+                    and not w_hit["done"]
+                    and os.path.abspath(frame.f_code.co_filename) == rd_file
+                    and frame.f_lineno == l_rd_flock
+                ):
+                    w_hit["done"] = True
+                    w_at_flock.set()
+                return _w_trace
+
+            def _cleaner() -> None:
+                sys.settrace(_c_trace)
+                try:
+                    with patch.object(
+                        recon,
+                        "_fetch_fleet_state",
+                        return_value=([], {bid}, [_make_binding(bid, status="retired")]),
+                    ):
+                        recon.reconcile_once()
+                except BaseException as exc:  # noqa: BLE001
+                    c_errs.append(exc)
+                finally:
+                    sys.settrace(None)
+
+            def _writer() -> None:
+                sys.settrace(_w_trace)
+                try:
+                    w_env["env"] = _admit_one(ob, "a1")
+                except BaseException as exc:  # noqa: BLE001
+                    w_errs.append(exc)
+                finally:
+                    w_done.set()
+                    sys.settrace(None)
+
+            ct = threading.Thread(target=_cleaner)
+            wt = threading.Thread(target=_writer)
+            ct.start()
+            try:
+                self.assertTrue(c_paused.wait(timeout=10.0))
+                wt.start()
+                self.assertTrue(w_at_flock.wait(timeout=10.0))
+                self.assertFalse(w_done.wait(timeout=0.1))
+            finally:
+                c_resume.set()
+                ct.join(timeout=15.0)
+                if wt.ident is not None:
+                    wt.join(timeout=15.0)
+            self.assertFalse(ct.is_alive())
+            self.assertFalse(wt.is_alive())
+            self.assertEqual(c_errs, [])
+            self.assertEqual(w_errs, [])
+            self.assertTrue(c_hit["done"] and w_hit["done"])
+            self.assertTrue(outbox.exists())
+            self.assertFalse(tmp.exists())
+            _assert_reloaded_event(outbox, w_env["env"])
+
+        # A2: cleaner paused right before acquiring atomic_write_guard in _cleanup_retired_state_files;
+        # writer completes full admit() first -> cleaner sees mutation under guard and keeps outbox.
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            bid = "mutex-a2"
+            outbox, tmp, ob = _setup_outbox(root, bid)
+            recon = _make_recon(root, "mutex-a2")
+            c_paused = threading.Event()
+            c_resume = threading.Event()
+            c_hit = {"done": False}
+            c_errs: list[BaseException] = []
+
+            def _c_trace(frame, event, _arg):
+                if (
+                    event == "line"
+                    and not c_hit["done"]
+                    and os.path.abspath(frame.f_code.co_filename) == pfr_file
+                    and frame.f_lineno == l_cleanup_guard
+                ):
+                    c_hit["done"] = True
+                    c_paused.set()
+                    c_resume.wait(timeout=10.0)
+                return _c_trace
+
+            def _cleaner() -> None:
+                sys.settrace(_c_trace)
+                try:
+                    with patch.object(
+                        recon,
+                        "_fetch_fleet_state",
+                        return_value=([], {bid}, [_make_binding(bid, status="retired")]),
+                    ):
+                        recon.reconcile_once()
+                except BaseException as exc:  # noqa: BLE001
+                    c_errs.append(exc)
+                finally:
+                    sys.settrace(None)
+
+            ct = threading.Thread(target=_cleaner)
+            ct.start()
+            try:
+                self.assertTrue(c_paused.wait(timeout=10.0))
+                old_ino = outbox.stat().st_ino
+                env = _admit_one(ob, "a2")
+                new_ino = outbox.stat().st_ino
+                self.assertNotEqual(old_ino, new_ino)
+                self.assertEqual(len(json.loads(outbox.read_text(encoding="utf-8"))["pending"]), 1)
+            finally:
+                c_resume.set()
+                ct.join(timeout=15.0)
+            self.assertFalse(ct.is_alive())
+            self.assertEqual(c_errs, [])
+            self.assertTrue(c_hit["done"])
+            self.assertTrue(outbox.exists())
+            self.assertEqual(outbox.stat().st_ino, new_ino)
+            self.assertFalse(tmp.exists())
+            _assert_reloaded_event(outbox, env)
+
+        # B1: cleaner paused right before acquiring atomic_write_guard in _sweep_safe_retired_temp_siblings;
+        # writer writes & fsyncs pending=1 into same tmp and pauses before os.replace -> cleaner must
+        # fail to acquire guard and leave tmp intact so writer's os.replace succeeds cleanly.
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            bid = "mutex-b1"
+            outbox, tmp, ob = _setup_outbox(root, bid)
+            recon = _make_recon(root, "mutex-b1")
+            c_paused = threading.Event()
+            c_resume = threading.Event()
+            w_paused = threading.Event()
+            w_resume = threading.Event()
+            c_hit = {"done": False}
+            w_hit = {"done": False}
+            c_errs: list[BaseException] = []
+            w_errs: list[BaseException] = []
+            w_env: dict = {}
+
+            def _c_trace(frame, event, _arg):
+                if (
+                    event == "line"
+                    and not c_hit["done"]
+                    and os.path.abspath(frame.f_code.co_filename) == pfr_file
+                    and frame.f_lineno == l_sweep_guard
+                ):
+                    c_hit["done"] = True
+                    c_paused.set()
+                    c_resume.wait(timeout=10.0)
+                return _c_trace
+
+            def _w_trace(frame, event, _arg):
+                if (
+                    event == "line"
+                    and not w_hit["done"]
+                    and os.path.abspath(frame.f_code.co_filename) == rd_file
+                    and frame.f_lineno == l_rd_replace
+                ):
+                    w_hit["done"] = True
+                    w_paused.set()
+                    w_resume.wait(timeout=10.0)
+                return _w_trace
+
+            def _cleaner() -> None:
+                sys.settrace(_c_trace)
+                try:
+                    with patch.object(
+                        recon,
+                        "_fetch_fleet_state",
+                        return_value=([], {bid}, [_make_binding(bid, status="retired")]),
+                    ):
+                        recon.reconcile_once()
+                except BaseException as exc:  # noqa: BLE001
+                    c_errs.append(exc)
+                finally:
+                    sys.settrace(None)
+
+            def _writer() -> None:
+                sys.settrace(_w_trace)
+                try:
+                    w_env["env"] = _admit_one(ob, "b1")
+                except BaseException as exc:  # noqa: BLE001
+                    w_errs.append(exc)
+                finally:
+                    sys.settrace(None)
+
+            ct = threading.Thread(target=_cleaner)
+            wt = threading.Thread(target=_writer)
+            ct.start()
+            try:
+                self.assertTrue(c_paused.wait(timeout=10.0))
+                wt.start()
+                self.assertTrue(w_paused.wait(timeout=10.0))
+                self.assertEqual(len(json.loads(tmp.read_text(encoding="utf-8"))["pending"]), 1)
+                c_resume.set()
+                ct.join(timeout=15.0)
+                self.assertFalse(ct.is_alive())
+                self.assertTrue(tmp.exists())
+                self.assertEqual(len(json.loads(tmp.read_text(encoding="utf-8"))["pending"]), 1)
+                self.assertTrue(outbox.exists())
+            finally:
+                c_resume.set()
+                w_resume.set()
+                if ct.is_alive():
+                    ct.join(timeout=15.0)
+                if wt.ident is not None:
+                    wt.join(timeout=15.0)
+            self.assertFalse(wt.is_alive())
+            self.assertEqual(c_errs, [])
+            self.assertEqual(w_errs, [])
+            self.assertTrue(c_hit["done"] and w_hit["done"])
+            self.assertTrue(outbox.exists())
+            self.assertFalse(tmp.exists())
+            _assert_reloaded_event(outbox, w_env["env"])
+
+        # B2: cleaner paused inside atomic_write_guard right before os.unlink(temp_path);
+        # writer blocks on directory flock until cleaner finishes temp unlink, then commits cleanly.
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            bid = "mutex-b2"
+            outbox, tmp, ob = _setup_outbox(root, bid)
+            recon = _make_recon(root, "mutex-b2")
+            c_paused = threading.Event()
+            c_resume = threading.Event()
+            w_at_flock = threading.Event()
+            w_done = threading.Event()
+            c_hit = {"done": False}
+            w_hit = {"done": False}
+            c_errs: list[BaseException] = []
+            w_errs: list[BaseException] = []
+            w_env: dict = {}
+
+            def _c_trace(frame, event, _arg):
+                if (
+                    event == "line"
+                    and not c_hit["done"]
+                    and os.path.abspath(frame.f_code.co_filename) == pfr_file
+                    and frame.f_lineno == l_sweep_unlink
+                ):
+                    c_hit["done"] = True
+                    c_paused.set()
+                    c_resume.wait(timeout=10.0)
+                return _c_trace
+
+            def _w_trace(frame, event, _arg):
+                if (
+                    event == "line"
+                    and not w_hit["done"]
+                    and os.path.abspath(frame.f_code.co_filename) == rd_file
+                    and frame.f_lineno == l_rd_flock
+                ):
+                    w_hit["done"] = True
+                    w_at_flock.set()
+                return _w_trace
+
+            def _cleaner() -> None:
+                sys.settrace(_c_trace)
+                try:
+                    with patch.object(
+                        recon,
+                        "_fetch_fleet_state",
+                        return_value=([], {bid}, [_make_binding(bid, status="retired")]),
+                    ):
+                        recon.reconcile_once()
+                except BaseException as exc:  # noqa: BLE001
+                    c_errs.append(exc)
+                finally:
+                    sys.settrace(None)
+
+            def _writer() -> None:
+                sys.settrace(_w_trace)
+                try:
+                    w_env["env"] = _admit_one(ob, "b2")
+                except BaseException as exc:  # noqa: BLE001
+                    w_errs.append(exc)
+                finally:
+                    w_done.set()
+                    sys.settrace(None)
+
+            ct = threading.Thread(target=_cleaner)
+            wt = threading.Thread(target=_writer)
+            ct.start()
+            try:
+                self.assertTrue(c_paused.wait(timeout=10.0))
+                wt.start()
+                self.assertTrue(w_at_flock.wait(timeout=10.0))
+                self.assertFalse(w_done.wait(timeout=0.1))
+            finally:
+                c_resume.set()
+                ct.join(timeout=15.0)
+                if wt.ident is not None:
+                    wt.join(timeout=15.0)
+            self.assertFalse(ct.is_alive())
+            self.assertFalse(wt.is_alive())
+            self.assertEqual(c_errs, [])
+            self.assertEqual(w_errs, [])
+            self.assertTrue(c_hit["done"] and w_hit["done"])
+            self.assertTrue(outbox.exists())
+            self.assertFalse(tmp.exists())
+            _assert_reloaded_event(outbox, w_env["env"])
+
+        # Control: no contention removes both stale tmp and empty outbox.
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            bid = "mutex-control"
+            outbox, tmp, _ob = _setup_outbox(root, bid)
+            recon = _make_recon(root, "mutex-control")
+            with patch.object(
+                recon,
+                "_fetch_fleet_state",
+                return_value=([], {bid}, [_make_binding(bid, status="retired")]),
+            ):
+                recon.reconcile_once()
+            self.assertFalse(tmp.exists())
+            self.assertFalse(outbox.exists())
+            self.assertTrue(recon.is_leader)
+
+        # Control: FileFencedLeaderStore in the same directory as performance_state_root
+        # completes retired cleanup without deadlock.
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            bid = "mutex-same-dir-leader"
+            outbox, tmp, _ob = _setup_outbox(root, bid)
+            leader_store = FileFencedLeaderStore(root / "leader.json")
+            recon = _make_recon(root, "mutex-same-dir-leader", leader_store=leader_store)
+            with patch.object(
+                recon,
+                "_fetch_fleet_state",
+                return_value=([], {bid}, [_make_binding(bid, status="retired")]),
+            ):
+                recon.reconcile_once()
+            self.assertFalse(tmp.exists())
+            self.assertFalse(outbox.exists())
+            self.assertTrue(recon.is_leader)
+
     def test_retirement_keeps_legacy_ledger_until_successor_adopts(self) -> None:
         from paper_fleet_reconciler import PaperFleetReconciler, _binding_state_filename
 

@@ -12,6 +12,7 @@ from unittest import mock
 from services.foundation.reliable_delivery import (
     ORPHAN_STALE_TEMP_MIN_AGE_SECONDS,
     atomic_temp_path,
+    atomic_write_guard,
     atomic_write_text,
     build_record_store,
     classify_json_object_file,
@@ -43,6 +44,127 @@ class AtomicStateFileTest(unittest.TestCase):
                     atomic_write_text(target, "new")
             self.assertEqual(target.read_text(), "old")
             self.assertEqual(sorted(p.name for p in Path(d).iterdir()), ["state.json"])
+
+    def test_atomic_write_guard_excludes_threads_and_processes_without_extra_files(self):
+        import inspect
+        import subprocess
+        import sys
+        import threading
+        import services.foundation.reliable_delivery as rd_mod
+
+        rd_file = os.path.abspath(rd_mod.__file__)
+
+        def _func_line(fn, needle: str) -> int:
+            lines, start = inspect.getsourcelines(fn)
+            for offset, text in enumerate(lines):
+                if needle in text:
+                    return start + offset
+            raise AssertionError(f"line {needle!r} not found in {fn.__name__}")
+
+        l_replace = _func_line(atomic_write_text, "os.replace(temporary, target)")
+        l_unlink = _func_line(atomic_write_text, "temporary.unlink(missing_ok=True)")
+
+        # Cross-thread exclusion across os.replace and finally unlink
+        with tempfile.TemporaryDirectory() as d:
+            target = Path(d) / "state.json"
+            replace_paused = threading.Event()
+            replace_resume = threading.Event()
+            unlink_paused = threading.Event()
+            unlink_resume = threading.Event()
+            errors: list[BaseException] = []
+            seen = {"replace": False, "unlink": False}
+
+            def _trace(frame, event, _arg):
+                if (
+                    event == "line"
+                    and os.path.abspath(frame.f_code.co_filename) == rd_file
+                ):
+                    if frame.f_lineno == l_replace and not seen["replace"]:
+                        seen["replace"] = True
+                        replace_paused.set()
+                        replace_resume.wait(timeout=10.0)
+                    elif frame.f_lineno == l_unlink and not seen["unlink"]:
+                        seen["unlink"] = True
+                        unlink_paused.set()
+                        unlink_resume.wait(timeout=10.0)
+                return _trace
+
+            def _writer() -> None:
+                sys.settrace(_trace)
+                try:
+                    atomic_write_text(target, "v1")
+                except BaseException as exc:  # noqa: BLE001
+                    errors.append(exc)
+                finally:
+                    sys.settrace(None)
+
+            t = threading.Thread(target=_writer)
+            t.start()
+            try:
+                self.assertTrue(replace_paused.wait(timeout=10.0))
+                with atomic_write_guard(target, blocking=False) as acquired:
+                    self.assertFalse(acquired)
+                replace_resume.set()
+
+                self.assertTrue(unlink_paused.wait(timeout=10.0))
+                with atomic_write_guard(target, blocking=False) as acquired:
+                    self.assertFalse(acquired)
+                unlink_resume.set()
+            finally:
+                replace_resume.set()
+                unlink_resume.set()
+                t.join(timeout=15.0)
+            self.assertFalse(t.is_alive())
+            self.assertEqual(errors, [])
+            self.assertTrue(seen["replace"] and seen["unlink"])
+            with atomic_write_guard(target, blocking=False) as acquired:
+                self.assertTrue(acquired)
+            self.assertEqual(target.read_text(encoding="utf-8"), "v1")
+            self.assertEqual(sorted(p.name for p in Path(d).iterdir()), ["state.json"])
+
+        # Cross-process exclusion via real child subprocess
+        with tempfile.TemporaryDirectory() as d:
+            target = Path(d) / "proc.json"
+            holder_code = (
+                "import sys\n"
+                "from services.foundation.reliable_delivery import atomic_write_guard\n"
+                f"with atomic_write_guard({str(target)!r}, blocking=True) as ok:\n"
+                "    assert ok\n"
+                "    sys.stdout.write('LOCKED\\n')\n"
+                "    sys.stdout.flush()\n"
+                "    sys.stdin.readline()\n"
+            )
+            proc = subprocess.Popen(
+                [sys.executable, "-c", holder_code],
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+            )
+            try:
+                assert proc.stdout is not None and proc.stdin is not None
+                line = proc.stdout.readline().strip()
+                self.assertEqual(line, "LOCKED")
+                with atomic_write_guard(target, blocking=False) as acquired:
+                    self.assertFalse(acquired)
+                proc.stdin.write("\n")
+                proc.stdin.flush()
+                rc = proc.wait(timeout=10.0)
+                self.assertEqual(rc, 0, proc.stderr.read() if proc.stderr else "")
+            finally:
+                if proc.poll() is None:
+                    proc.kill()
+                    proc.wait(timeout=5.0)
+            with atomic_write_guard(target, blocking=False) as acquired:
+                self.assertTrue(acquired)
+            self.assertEqual(list(Path(d).iterdir()), [])
+
+        # Missing parent directory fails closed without creating it
+        with tempfile.TemporaryDirectory() as d:
+            missing_dir = Path(d) / "does-not-exist"
+            with atomic_write_guard(missing_dir / "x.json", blocking=False) as acquired:
+                self.assertFalse(acquired)
+            self.assertFalse(missing_dir.exists())
 
     def test_kill_leaves_one_temp_per_target_and_sweep_removes_only_own(self):
         with tempfile.TemporaryDirectory() as d:
