@@ -352,6 +352,7 @@ class PostgresPersonaProvisioningStore:
         *,
         schema: str = "bff",
         connect: Optional[Callable[..., Any]] = None,
+        bootstrap: bool = True,
     ) -> None:
         if not dsn:
             raise ValueError("Persona provisioning Postgres DSN is required")
@@ -368,7 +369,10 @@ class PostgresPersonaProvisioningStore:
         self._directory_cache: OrderedDict[str | None, tuple[int, list[ProvisioningRecord] | None, int]] = OrderedDict()
         self._directory_cache_bytes = 0
         self._directory_oversized_stamp: int | None = None
-        self._bootstrap()
+        # Standalone directory readers require an existing ledger and revision.
+        # The BFF remains responsible for schema and trigger installation.
+        if bootstrap:
+            self._bootstrap()
 
     @property
     def table(self) -> str:
@@ -799,6 +803,8 @@ class PostgresPersonaProvisioningStore:
 
 def make_persona_provisioning_store(
     env: Optional[Mapping[str, str]] = None,
+    *,
+    bootstrap: bool = True,
 ) -> PersonaProvisioningStore:
     values = os.environ if env is None else env
     backend = values.get("PANTHEON_PERSONA_PROVISIONING_STORE_BACKEND", "memory").lower()
@@ -830,5 +836,6 @@ def make_persona_provisioning_store(
         return PostgresPersonaProvisioningStore(
             str(dsn),
             schema=values.get("PANTHEON_PERSONA_PROVISIONING_STORE_SCHEMA", "bff"),
+            bootstrap=bootstrap,
         )
     raise ValueError("PANTHEON_PERSONA_PROVISIONING_STORE_BACKEND must be memory or postgres")

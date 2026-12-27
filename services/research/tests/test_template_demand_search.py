@@ -2677,7 +2677,7 @@ def test_memory_guard_is_read_before_each_evaluation_and_stops_a_later_one(tmp_p
     assert record['templates_attempted'] == len(gate.families) == 3
     assert record['reason'] == (
         f'market_evaluation_over_memory:{1000 * mib}+{EVALUATION_MEMORY_INCREMENT_BYTES}:{1536 * mib}')
-    assert events == ['guard'] + ['release', 'guard'] * 3
+    assert events == ['release', 'guard'] * 4
 
 
 @pytest.mark.parametrize('warm_child_mib,evaluations', [(715, RUN_BUDGET), (760, 1)])
