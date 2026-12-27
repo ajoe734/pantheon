@@ -682,6 +682,9 @@ class CollectorRunner:
         allow_disabled: bool = False,
         collect_kwargs: Mapping[str, Any] | None = None,
     ) -> RunOutcome:
+        if run_id.startswith(VOLUME_COMPONENTS_RUN_PREFIX):  # before any request, on success and failure alike
+            raise CollectorConfigError(
+                f"run_id {run_id!r} is reserved: {VOLUME_COMPONENTS_RUN_PREFIX!r} runs are volume components only")
         started_iso = started_at if isinstance(started_at, str) else utc_iso(started_at)
         finished_iso = finished_at if isinstance(finished_at, str) else utc_iso(finished_at)
         policy, current_state = self._admit_source(source_id, started_iso, allow_disabled=allow_disabled)

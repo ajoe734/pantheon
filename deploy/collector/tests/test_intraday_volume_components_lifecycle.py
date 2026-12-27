@@ -746,3 +746,34 @@ def test_recovery_never_indexes_a_row_that_differs_from_its_digest_or_raw(tmp_pa
 
     assert outcome == "failed:BundleIntegrityError" and bundle.is_dir()
     assert not (host / "bundles" / "index.json").exists() or RUN_ID not in index(host)
+
+
+@pytest.mark.parametrize("price_fails", [False, True])
+def test_no_other_entry_takes_or_overwrites_a_components_run_id(tmp_path, test_hasher, monkeypatch, price_fails):
+    """A price run under the reserved id used to replace the day's bundle with a partial one of 0 rows."""
+    host, transport, runner = setup(tmp_path, test_hasher)
+    assert capture(runner, "18:00") == "captured"
+    (bundle,) = bundle_dirs(host)
+    stored = {p: p.read_bytes() for p in [*bundle.rglob("*"), host / "bundles" / "index.json"] if p.is_file()}
+    requests = len(transport.calls)
+    if price_fails:
+        transport = FixtureTransport()  # every price request fails
+        runner = make_runner(host, transport, test_hasher)
+        requests = 0
+
+    for run_id in (RUN_ID, "volume-components-20261222T100000Z"):
+        with pytest.raises(CollectorConfigError, match="reserved"):
+            runner.run_source(SOURCE, run_id=run_id)
+    monkeypatch.setattr(cli, "CollectorRunner", lambda *_args, **_kwargs: runner)
+    salt = tmp_path / "salt"
+    salt.write_bytes(b"host-local-test-salt-9f8e7d6c5b4a3210-never-committed")
+    with pytest.raises(CollectorConfigError, match="reserved"):
+        cli.main(["--root-dir", str(host), "--salt-file", str(salt), "run", "--source", SOURCE, "--run-id", RUN_ID])
+    with pytest.raises(ValueError, match="not overwritten"):
+        BundleWriter(host).write_bundle(
+            policy=runner.config.get_source(SOURCE), run_id=RUN_ID, items=(), status="partial",
+            started_at=at("18:10"), finished_at=at("18:10"), run_date=bundle.parent.name)
+
+    assert len(transport.calls) == requests
+    assert {p: p.read_bytes() for p in stored} == stored and bundle_dirs(host) == [bundle]
+    assert capture(runner, "18:20") == "already_captured"

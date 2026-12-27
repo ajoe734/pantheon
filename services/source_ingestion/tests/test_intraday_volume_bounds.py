@@ -31,7 +31,10 @@ from services.source_ingestion.tests.test_intraday_volume_basis import (
     _publish_components,
 )
 from services.source_ingestion.connectors.collector_bundle import LocalDirectoryBundleTransport
-from services.source_ingestion.tests.test_collector_priority_latest_boundary_verify import _PriceWorld
+from services.source_ingestion.tests.test_collector_priority_latest_boundary_verify import (
+    _make_price_bundle,
+    _PriceWorld,
+)
 
 ENV = "SOURCE_INGEST_ACTIVE_PAPER_SYMBOLS"
 OTHERS = ("1101", "2317", "6669")
@@ -757,8 +760,10 @@ def _first_only(change):
     lambda item: item.pop("raw_path"),
     lambda item: item.update(bytes="many"),
     lambda item: item.update(bytes=None),
+    lambda item: item.pop("bytes"),
+    lambda item: item.update(bytes=0),
     lambda item: item.update(content_sha256=7),
-], ids=["no-sha", "no-raw-path", "text-bytes", "null-bytes", "number-sha"])
+], ids=["no-sha", "no-raw-path", "text-bytes", "null-bytes", "missing-bytes", "zero-bytes", "number-sha"])
 def test_a_structurally_broken_consumed_bundle_is_reported_and_holds_nothing_back(
         tmp_path, monkeypatch, cadence, price_first, fault):
     root, host, adapter, cursor = _consumed_twice_then_restarted(tmp_path, monkeypatch, price=price_first)
@@ -930,3 +935,88 @@ def test_references_beyond_the_read_budget_are_checked_by_later_pulls(tmp_path, 
     monkeypatch.setattr(collector_bundle, "VOLUME_COMPONENTS_REFERENCE_SCAN_BYTES", 1)
     second = _deliver(adapter, root, cursor=cursor, run="checked")
     assert second.observed["health_state"] == "healthy", second.observed["reasons"]
+
+
+# ---- the cap counts the cache manifest as it is written --------------------------------------------
+
+
+@pytest.mark.parametrize("lost_raw", [0, 20])
+def test_completing_a_cache_reserves_the_manifest_as_it_is_written(tmp_path, monkeypatch, lost_raw):
+    symbols = ",".join(("2330", "0050", *OTHERS))
+    root, host, adapter, cursor = _setup_after_price(tmp_path, monkeypatch, symbols)
+    with deferred_collector_acknowledgement():
+        assert len(_ingest(adapter, root, cursor=cursor, run="components-1").records) == 20
+    gc.collect()  # releases the store lock, as the stopped process would
+    (cache,) = _cache_dirs(root)
+    written = (cache / "manifest.json").stat().st_size
+    raws = sorted(p for p in cache.iterdir() if p.name != "manifest.json")[:lost_raw]
+    absent = sum(p.stat().st_size for p in raws)
+    for path in (cache / "manifest.json", *raws):
+        path.unlink()
+    (path,) = (host / "bundles").rglob("volume-components-20261222T100000Z")
+    producer = json.loads((path / "manifest.json").read_text(encoding="utf-8"))
+    base = collector_bundle.volume_components_usage(root)["total_bytes"]
+    adapter = _adapter(host, root)
+
+    # Room for the raw files and the producer's manifest, but not for the longer one the cache holds.
+    short = base + absent + len(json.dumps(producer, sort_keys=True).encode())
+    assert short < base + absent + written
+    for limit in (short, base + absent + written - 1):
+        monkeypatch.setattr(collector_bundle, "VOLUME_COMPONENTS_MAX_BYTES", limit)
+        refused = _deliver(adapter, root, cursor=cursor, run=f"full-{limit}")
+        assert collector_bundle.volume_components_usage(root)["total_bytes"] <= limit
+        assert not (cache / "manifest.json").exists() and refused.observed["health_state"] == "degraded"
+
+    limit = base + absent + written + 4096  # the receipt and the queue
+    monkeypatch.setattr(collector_bundle, "VOLUME_COMPONENTS_MAX_BYTES", limit)
+    _deliver(adapter, root, cursor=cursor, run="room")
+    assert collector_bundle.sealed_component_cache(cache)
+    assert (cache / "manifest.json").stat().st_size == written
+    assert collector_bundle.volume_components_usage(root)["total_bytes"] <= limit
+
+
+# ---- only the source that stores components checks them --------------------------------------------
+
+
+@pytest.mark.parametrize("source", ["collector-tw-tpex-price-history", "collector-tw-twse-price-history"])
+@pytest.mark.parametrize("fault", ["unreadable_run_file", "no_read_budget"])
+def test_only_the_components_source_is_degraded_by_unchecked_references(tmp_path, monkeypatch, source, fault):
+    world = _PriceWorld(tmp_path, monkeypatch, source, cadence_seconds=1800)
+    files, entry = _make_price_bundle(
+        source, run_id="close-2026-12-02-1500", entry_date="2026-12-02", trade_date="2026-12-02",
+        finished_at="2026-12-02T07:05:00Z", count=8)
+    world.publish(files, entry)
+    day = world.raw_root / "normalized" / "tw_price_daily_volume_components" / "date=2026-12-02"
+    day.mkdir(parents=True)
+    (day / "ingest-1.jsonl").write_bytes(b"not json\n" if fault == "unreadable_run_file" else b"{}\n")
+    if fault == "no_read_budget":
+        collector_bundle._COMPONENT_CITATIONS.clear()
+        monkeypatch.setattr(collector_bundle, "VOLUME_COMPONENTS_REFERENCE_SCAN_BYTES", 0)
+
+    assert world.run_tick().run.raw_count == 8
+    observed = world.fetch_state()["collector_outcome"]["observed"]
+
+    if source == collector_bundle.VOLUME_COMPONENT_SOURCE_ID:
+        assert observed["health_state"] == "degraded"
+        assert "collector_volume_components_references_unchecked:1" in observed["reasons"]
+    else:
+        assert observed["health_state"] == "healthy", observed["reasons"]
+
+
+# ---- consumer, retention and restore judge the same exact connector --------------------------------
+
+
+def test_a_receipt_naming_another_spelling_of_the_connector_is_unverified_everywhere(tmp_path, monkeypatch):
+    root, host, adapter, cursor, cache = _sealed_then_price(tmp_path, monkeypatch)
+    path = cache / "persisted_boundary.json"
+    receipt = json.loads(path.read_bytes())
+    other = receipt["connector_id"].upper()
+    assert other != receipt["connector_id"] and collector_bundle._slug(other) == cache.parents[2].name
+    path.write_text(json.dumps({**receipt, "connector_id": other}))
+
+    assert not collector_bundle.sealed_component_cache(cache)
+    _degraded_while_prices_flow(root, host, adapter, cursor)
+    renamed = cache.with_name(collector_bundle.VOLUME_COMPONENTS_PRUNING_PREFIX + cache.name)
+    cache.rename(renamed)
+    collector_bundle.restore_component_leftovers(root)  # not sealed, and nothing asks for it
+    assert renamed.is_dir() and not cache.exists()

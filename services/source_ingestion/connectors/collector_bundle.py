@@ -462,6 +462,8 @@ CORPORATE_ACTION_DATASET = "tw_corporate_action"
 VOLUME_COMPONENT_DATASET = "tw_price_daily_volume_components"
 # Bundles of those rows are not price sessions: they are skipped by the newest-close paths.
 VOLUME_COMPONENT_RUN_PREFIX = "volume-components-"
+# The one source whose bundles carry components, so the one that checks and reports their copies.
+VOLUME_COMPONENT_SOURCE_ID = "collector-tw-twse-price-history"
 _VOLUME_COMPONENT_REPORTS = {  # category: (report, path, unit, selectType)
     "intraday_odd": ("TWTC7U", "/rwd/zh/afterTrading/TWTC7U", "shares", None),
     "afterhours_odd": ("TWT53U", "/rwd/zh/afterTrading/TWT53U", "shares", None),
@@ -649,7 +651,9 @@ def sealed_component_cache(bundle: Path, *, source_id: str | None = None,
     """A cached components bundle whose receipt binds it and that holds exactly its listed files.
 
     The receipt must name the manifest, source, connector and whole cursor of this very copy; the
-    consumer also passes the source and connector it expects.
+    consumer also passes the source and connector it expects. The connector is compared exactly with
+    the one the hashed manifest names, so retention and restore judge it as the consumer does (the
+    directory name alone folds case and punctuation).
     """
     try:
         receipt = json.loads((bundle / "persisted_boundary.json").read_bytes())
@@ -663,6 +667,7 @@ def sealed_component_cache(bundle: Path, *, source_id: str | None = None,
                 or receipt["manifest_sha256"] != manifest["producer_manifest_sha256"]
                 or receipt["source_id"] != manifest["source_id"]
                 or receipt["cursor"] != _cursor_key(_utc(manifest["finished_at"], "finished_at"), run_id)
+                or receipt["connector_id"] != manifest["cache_connector_id"]
                 or _slug(receipt["connector_id"]) != bundle.parents[2].name
                 or source_id not in (None, receipt["source_id"])
                 or connector_id not in (None, receipt["connector_id"])):
@@ -976,9 +981,9 @@ def verify_bundle(
     if run_id.startswith(VOLUME_COMPONENT_RUN_PREFIX):
         # These fields are also used without reading the raw file (capacity, cache completion).
         for item_id, item in manifest_items.items():
-            size = item.get("bytes", 0)
+            size = item.get("bytes")  # required: room for a missing size must not be reserved as zero
             if not (isinstance(item.get("content_sha256"), str) and isinstance(item.get("raw_path"), str)
-                    and type(size) is int and size >= 0):
+                    and type(size) is int and size > 0):
                 raise SourceEvidenceError(f"collector bundle manifest item is malformed: {item_id}")
             _safe_raw_path(item["raw_path"])
 
@@ -2633,7 +2638,9 @@ class CollectorBundleAdapter:
         stuck = waiting - hold.refused  # waiting for a reason other than this pull's capacity check
         waiting |= hold.refused
         unqueued: set[str] = set()
-        if self.source_type == "market":
+        # Another source never judges, or is degraded by, the component copies of this one.
+        owns_components = self.source_type == "market" and self.source_id == VOLUME_COMPONENT_SOURCE_ID
+        if owns_components:
             unqueued = self._unqueued_components(
                 transport, source_entries, base_cursor,
                 waiting | hold.refused | hold.damaged | {b.cursor for b in verified}, hold, deadline)
@@ -2652,8 +2659,8 @@ class CollectorBundleAdapter:
         unsealed, unverified = (self._unsealed_caches(hold.claimed, {f"bundle-{b.run_id}"
                                                                      for b in stored_bundles
                                                                      if b.cursor not in hold.unmatched})
-                                if self.source_type == "market" else (set(), set()))
-        missing_caches, unchecked = self._missing_cited_caches() if self.source_type == "market" else (set(), 0)
+                                if owns_components else (set(), set()))
+        missing_caches, unchecked = self._missing_cited_caches() if owns_components else (set(), 0)
         unverified |= missing_caches
         unverified -= {self._raw_bundle_path(b).name for b in verified if b.cursor in unfinished | hold.damaged}
         if unchecked:
@@ -3373,7 +3380,7 @@ class CollectorBundleAdapter:
 
         category = row.get("category")
         spec = _VOLUME_COMPONENT_REPORTS.get(category) if isinstance(category, str) else None
-        if self.source_id != "collector-tw-twse-price-history" or spec is None:
+        if self.source_id != VOLUME_COMPONENT_SOURCE_ID or spec is None:
             raise SourceEvidenceError(f"collector item {item_id} is not a governed volume component")
         report, path, unit, select = spec
         url = urlsplit(str(row.get("url") or ""))
@@ -4073,6 +4080,8 @@ class CollectorBundleAdapter:
             if manifest_path.exists():
                 manifest = json.loads(manifest_path.read_bytes())
                 producer = manifest.pop("producer_manifest_sha256", None)
+                if manifest.pop("cache_connector_id", None) not in (None, self.connector_id):
+                    return False
                 if producer not in (None, _manifest_sha(bundle.manifest)) or {
                         **manifest, "items": None} != {**bundle.manifest, "items": None} or any(
                         bundle.manifest_items.get(i["item_id"]) != i for i in manifest["items"]):
@@ -4459,7 +4468,7 @@ class CollectorBundleAdapter:
             for row in rows
         )
         # The cache manifest is rewritten whole beside the old one, whatever the number of new rows.
-        needed_bytes += len(json.dumps(dict(view.manifest), sort_keys=True).encode()) + VOLUME_COMPONENTS_TEMP_RESERVE_BYTES
+        needed_bytes += len(self._cache_manifest_text(view, rows).encode()) + VOLUME_COMPONENTS_TEMP_RESERVE_BYTES
         if page_cap and page_cap > 0:
             first = max(first_page_cap or page_cap, 1)
             chunks = [rows[:first], *(rows[i:i + page_cap] for i in range(first, len(rows), page_cap))]
@@ -4510,8 +4519,9 @@ class CollectorBundleAdapter:
             items = {str(row["id"]): bundle.manifest_items[str(row["id"])] for row in listed}
             absent = [row for row in listed
                       if not (cache / PurePosixPath(items[str(row["id"])]["raw_path"]).name).exists()]
-            missing = sum(int(items[str(row["id"])].get("bytes") or 0) for row in absent)
-            missing += len(json.dumps(dict(bundle.manifest), sort_keys=True).encode())
+            missing = sum(int(items[str(row["id"])]["bytes"]) for row in absent)
+            # The new manifest is written beside the old one, which the usage already counts.
+            missing += len(self._cache_manifest_text(bundle, listed).encode())
             if self._components_fit(missing):
                 wanted = tuple(absent[:max(page_cap - hold.raw_reads, 0)])
                 raw: Mapping[str, bytes] = {}
@@ -4800,20 +4810,10 @@ class CollectorBundleAdapter:
             manifest_path = target / "manifest.json"
             component = bundle.run_id.startswith(VOLUME_COMPONENT_RUN_PREFIX)
             if component or not manifest_path.exists():
-                manifest = bundle.manifest
-                if component:
-                    # Lists exactly the cached rows of every page so far; bundle_sha256 stays the producer's.
-                    items = {}
-                    if manifest_path.exists():
-                        items = {i["item_id"]: i for i in json.loads(manifest_path.read_text(encoding="utf-8"))["items"]}
-                    for row in bundle.items:
-                        item = bundle.manifest_items[str(row["id"]).strip()]
-                        if (target / PurePosixPath(item["raw_path"]).name).exists():
-                            items[item["item_id"]] = item
-                    manifest = {**manifest, "items": list(items.values()),
-                                "producer_manifest_sha256": _manifest_sha(bundle.manifest)}
+                text = (self._cache_manifest_text(bundle, bundle.items, written_only=True) if component
+                        else json.dumps(bundle.manifest, sort_keys=True))
                 tmp = manifest_path.with_name(f".manifest.{os.getpid()}.tmp")
-                tmp.write_text(json.dumps(manifest, sort_keys=True), encoding="utf-8")
+                tmp.write_text(text, encoding="utf-8")
                 os.replace(tmp, manifest_path)
         # Verification/raw caching is not accepted-ingest authority. In
         # particular, do not publish corporate actions here or from the delivery
@@ -4822,6 +4822,26 @@ class CollectorBundleAdapter:
         if self.dataset == CORPORATE_ACTION_DATASET:
             protected = {self._raw_bundle_path(bundle).resolve() for bundle, _ in plan}
             self._prune_corporate_action_raw_bundles(protected)
+
+    def _cache_manifest_text(self, bundle: VerifiedBundle, rows: Sequence[Mapping[str, Any]], *,
+                             written_only: bool = False) -> str:
+        """The manifest of the component cache once ``rows`` are in it, exactly as it is written.
+
+        It lists the cached rows of every page so far; ``bundle_sha256`` stays the producer's. With
+        ``written_only`` a row whose raw file is not there is left out; capacity counts them all.
+        """
+        target = self._raw_bundle_path(bundle)
+        path = target / "manifest.json"
+        items = {}
+        if path.exists():
+            items = {i["item_id"]: i for i in json.loads(path.read_text(encoding="utf-8"))["items"]}
+        for row in rows:
+            item = bundle.manifest_items[str(row["id"]).strip()]
+            if not written_only or (target / PurePosixPath(item["raw_path"]).name).exists():
+                items[item["item_id"]] = item
+        return json.dumps({**bundle.manifest, "items": list(items.values()),
+                           "producer_manifest_sha256": _manifest_sha(bundle.manifest),
+                           "cache_connector_id": self.connector_id}, sort_keys=True)
 
     @staticmethod
     def _measure_raw_bundle_dir(bundle_dir: Path) -> tuple[int, int, bool]:
