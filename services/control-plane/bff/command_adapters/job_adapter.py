@@ -37,6 +37,7 @@ try:
         ResearchCommandNotFoundError,
         ResearchCommandUnavailableError,
         ResearchCommandsPort,
+        ResearchRetryUnconfirmedError,
         create_research_commands_port,
     )
 except (ImportError, ValueError):
@@ -47,6 +48,7 @@ except (ImportError, ValueError):
         ResearchCommandNotFoundError,
         ResearchCommandUnavailableError,
         ResearchCommandsPort,
+        ResearchRetryUnconfirmedError,
         create_research_commands_port,
     )
 
@@ -393,6 +395,20 @@ class JobCommandAdapter(DomainCommandAdapter):
             err.job_id = job_id  # type: ignore[attr-defined]
             err.source = "research_orchestrator"  # type: ignore[attr-defined]
             err.reason = "owner_operation_unsupported"  # type: ignore[attr-defined]
+            raise err from exc
+        except ResearchRetryUnconfirmedError as exc:
+            err = ActionUnavailableError(
+                f"Retry outcome for {job_id!r} is unconfirmed.",
+                action_id=action_id,
+                entity_type="Job",
+                error_code="UNCONFIRMED_COMMAND_RECEIPT",
+                suggestion="Check the original retry in Research before issuing another command.",
+                retryable=True,
+                downstream_status=503,
+            )
+            err.job_id = job_id
+            err.source = "research_orchestrator"
+            err.reason = "owner_receipt_unconfirmed"
             raise err from exc
         except ResearchCommandUnavailableError as exc:
             err = ActionUnavailableError(

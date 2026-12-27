@@ -48,7 +48,11 @@ from .meeting_outputs import (
     shared_owner_reads,
     validate_public_meeting_item,
 )
-from .workflow_state import recovery_exhausted
+from .workflow_state import (
+    WAITED_TICKET_VERIFICATION_UNAVAILABLE_PREFIX,
+    is_transient_waited_read_reason,
+    recovery_exhausted,
+)
 from .models import (
     ActorRef,
     AuthorType,
@@ -3293,6 +3297,7 @@ def record_chair_new_evidence(
     meeting_id: str,
     chair_persona_id: str,
     evidence_items: Sequence[Mapping[str, Any]],
+    verified_wait_return: bool = False,
 ) -> Dict[str, Any]:
     """Allow the chair to record new evidence so Round 3 may run (AC2 & M3d).
 
@@ -3404,7 +3409,10 @@ def record_chair_new_evidence(
             status_code=409,
             meeting_id=meeting_id,
         )
-    if meeting.get("evidence_cutoff"):
+    wait = meeting.get("wait_state") or {}
+    if meeting.get("evidence_cutoff") or (
+        wait and not verified_wait_return and _wait_deadline_reached(wait.get("deadline_at"))
+    ):
         raise MeetingRefusedError(
             "evidence_cutoff_passed",
             "the meeting already fixed the evidence it discussed; keep this item on the existing "
@@ -4819,17 +4827,76 @@ def _screen_formal_case_for_prompts(
 MAX_WAIT_DEADLINE_SECONDS = 86400
 
 
-def _wait_deadline_reached(deadline_at: Any) -> bool:
-    raw = str(deadline_at or "").strip()
-    if not raw:
-        return True
+def _wait_instant(value: Any) -> Optional[datetime]:
     try:
-        parsed = datetime.fromisoformat(raw.replace("Z", "+00:00"))
-        if parsed.tzinfo is None:
-            parsed = parsed.replace(tzinfo=timezone.utc)
-        return parsed <= datetime.now(timezone.utc)
+        parsed = datetime.fromisoformat(str(value or "").strip().replace("Z", "+00:00"))
+        return parsed if parsed.tzinfo else parsed.replace(tzinfo=timezone.utc)
     except ValueError:
-        return True
+        return None
+
+
+def _wait_deadline_reached(deadline_at: Any) -> bool:
+    deadline = _wait_instant(deadline_at)
+    return deadline is None or deadline <= datetime.now(timezone.utc)
+
+
+class WaitVerificationUnavailableError(RuntimeError):
+    """Raised when a waited ticket cannot be verified due to a transient owner/transport failure."""
+
+
+def _is_transient_waited_ticket_error(result: Any) -> bool:
+    if not isinstance(result, Mapping) or result.get("status") != "unavailable":
+        return False
+    return is_transient_waited_read_reason(result.get("reason"))
+
+
+def _timely_wait_return(meeting: Mapping[str, Any], result: Mapping[str, Any]) -> bool:
+    """Research verifies the tenant, series, ticket and evidence digest on read.
+    After an outage its submission time, not the time of the poll, determines eligibility.
+    """
+    wait = meeting["wait_state"]
+    tid = wait["ticket_id"]
+    snapshot = result.get("snapshot") or {}
+    revision = result.get("revision")
+    if (result.get("status") != "ok" or result.get("ticket_id") != tid
+            or snapshot.get("action_id") != tid or snapshot.get("state") != "submitted"
+            or type(revision) is not int or revision < 1 or snapshot.get("revision") != revision
+            or not result.get("evidence_items")):
+        return False
+    for prior in meeting.get("prior_actions") or []:
+        if prior.get("action_id") == tid and type(prior.get("revision")) is int:
+            if prior["revision"] > revision:
+                return False
+            if prior.get("state") == "submitted" and prior["revision"] == revision:
+                return False
+    existing = {entry.get("item_id"): entry for entry in meeting.get("new_evidence") or []}
+    for item in result["evidence_items"]:
+        item_id = item.get("item_id")
+        if (not item_id or item_id in (meeting.get("opening_item_ids") or [])
+                or item.get("tenant_id") != meeting.get("tenant_id")
+                or item.get("ticket_id") != tid or item.get("revision") != revision):
+            return False
+        if item_id in existing and _evidence_body(existing[item_id]) != _evidence_body(item):
+            return False
+    deadline = _wait_instant(wait.get("deadline_at"))
+    started = _wait_instant(wait.get("started_at"))
+    created = _wait_instant(meeting.get("created_at"))
+    in_round_ids = {
+        str(a.get("ticket_id") or "")
+        for a in (meeting.get("in_round_actions") or [])
+        if isinstance(a, Mapping) and a.get("ticket_id")
+    }
+    if tid in in_round_ids:
+        floor = started
+    elif created and started:
+        floor = min(created, started)
+    else:
+        floor = created or started
+    submitted = _wait_instant(snapshot.get("submitted_at"))
+    if submitted is None:
+        # Legacy receipts without a timestamp are usable only while observed live.
+        return "submitted_at" not in snapshot and not _wait_deadline_reached(wait.get("deadline_at"))
+    return bool(deadline and submitted <= deadline and (not floor or submitted >= floor))
 
 
 def _resolve_wait_deadline(wait_for: Mapping[str, Any]) -> str:
@@ -4947,6 +5014,31 @@ def _build_in_round_wait_state(
     }
 
 
+def is_parked_chair_wait(meeting: Any, tenant_id: str, meeting_id: str) -> bool:
+    """Require the original pre-cutoff checkpoint, never infer a wait from a workflow error."""
+    if not isinstance(meeting, Mapping):
+        return False
+    wait = meeting.get("wait_state")
+    rounds = meeting.get("rounds")
+    return bool(
+        meeting.get("tenant_id") == tenant_id and meeting.get("meeting_id") == meeting_id
+        and meeting.get("status") == "waiting_for_evidence" and meeting.get("round") == 2
+        and not any(meeting.get(k) for k in (
+            "closed_at", "outcome", "action_decision_frozen", "evidence_cutoff",
+        ))
+        and not (meeting.get("synthesis") or {}).get("outcome")
+        and not (meeting.get("minutes") or {}).get("memo_id")
+        and isinstance(wait, Mapping) and wait.get("meeting_id") == meeting_id
+        and wait.get("status") == "waiting" and wait.get("resumed_once") is False
+        and isinstance(wait.get("ticket_id"), str) and wait["ticket_id"].strip()
+        and _wait_instant(wait.get("deadline_at")) and wait.get("completed_rounds") == [1, 2]
+        and isinstance(rounds, list) and len(rounds) == 2
+        and all(isinstance(r, Mapping) and r.get("round") == n
+                and isinstance(r.get("positions"), list) and r["positions"]
+                for n, r in enumerate(rounds, 1))
+    )
+
+
 def execute_persona_meeting(
     *,
     store: Any,
@@ -4992,10 +5084,13 @@ def execute_persona_meeting(
     if resuming_wait:
         waited_tid = str(wait_state.get("ticket_id") or "").strip()
         waited_evidence_arrived = False
+        waited_read: Optional[Mapping[str, Any]] = None
         if waited_tid:
             from .meeting_outputs import read_same_meeting_waited_ticket
             waited_read = read_same_meeting_waited_ticket(meeting, waited_tid)
-            if waited_read.get("status") == "ok":
+            if _timely_wait_return(meeting, waited_read):
+                if renew_lease:
+                    renew_lease()
                 waited_evidence_arrived = True
                 existing_ids = {
                     str(i.get("item_id") or i.get("id") or "")
@@ -5015,6 +5110,7 @@ def execute_persona_meeting(
                         meeting_id=meeting_id,
                         chair_persona_id=chair_persona_id,
                         evidence_items=missing_evidence_items,
+                        verified_wait_return=True,
                     )
                 prior_list = [
                     a for a in (meeting.get("prior_actions") or [])
@@ -5037,11 +5133,18 @@ def execute_persona_meeting(
             # Unchanged poll: return the stored record so the executor sync is an idempotent
             # no-op (store.put_meeting dedupes equal records) instead of a new ~14KB lifecycle upsert.
             return store.get_meeting(meeting_id) or meeting
+        if not has_new_ev and waited_tid and _is_transient_waited_ticket_error(waited_read):
+            reason = str((waited_read or {}).get("reason") or "").strip()
+            raise WaitVerificationUnavailableError(
+                f"{WAITED_TICKET_VERIFICATION_UNAVAILABLE_PREFIX}{reason}"
+            )
         meeting["wait_state"] = {
             **dict(wait_state),
             "status": "resumed" if has_new_ev else "timed_out",
             "resumed_once": True,
             "resumed_at": utc_now(),
+            "evidence_item_ids": [i["item_id"] for i in waited_read["evidence_items"]]
+            if waited_evidence_arrived else [],
         }
 
     # Step 1: Ensure every participant's consultation-only deny-all agent
@@ -5433,18 +5536,17 @@ def execute_persona_meeting(
         dict(r) for r in (meeting.get("rounds") or [])
         if isinstance(r, Mapping) and r.get("round") in (1, 2)
     ]
-    if resuming_wait and any(r.get("round") == 1 for r in persisted_rounds) and any(
-        r.get("round") == 2 for r in persisted_rounds
-    ):
+    resumed = meeting.get("wait_state") or {}
+    saved_third = None
+    if resumed.get("resumed_once"):
+        if [r["round"] for r in persisted_rounds] != [1, 2]:
+            raise ValueError("incomplete saved chair rounds")
+        saved_third = next((r for r in meeting["rounds"] if r.get("round") == 3), None)
         # Single resume after explicit wait: reuse persisted Rounds 1-2 verbatim without
         # re-running paid turns or overwriting Round 2 with Round 1.
-        r1_positions = list(next(r.get("positions") or [] for r in persisted_rounds if r.get("round") == 1))
-        r2_positions = list(next(r.get("positions") or [] for r in persisted_rounds if r.get("round") == 2))
-        rounds_recorded = [
-            {"round": 1, "positions": r1_positions},
-            {"round": 2, "positions": r2_positions},
-        ]
-        calls_made = int((meeting.get("wait_state") or {}).get("calls_made") or (len(r1_positions) + len(r2_positions)))
+        rounds_recorded = persisted_rounds
+        r2_positions = rounds_recorded[1]["positions"]
+        calls_made = int(resumed.get("calls_made") or 2 * len(participants))
         meeting["round"] = 2
         meeting["rounds"] = rounds_recorded
     else:
@@ -5496,6 +5598,13 @@ def execute_persona_meeting(
     if isinstance(fresh, Mapping):
         merge_owner_chair_evidence(fresh, meeting)
     raw_new_evidence = list(meeting.get("new_evidence") or [])
+    if resumed.get("resumed_once") and resumed.get("ticket_id"):
+        # Other chair items cannot turn a timed-out explicit wait into Round 3.
+        raw_new_evidence = [
+            item for item in raw_new_evidence
+            if resumed["status"] == "resumed" and item.get("ticket_id") == resumed["ticket_id"]
+            and item.get("item_id") in resumed.get("evidence_item_ids", [])
+        ]
     raw_new_by_id: Dict[str, Dict[str, Any]] = {
         str(i.get("item_id")): dict(i)
         for i in raw_new_evidence
@@ -5684,11 +5793,17 @@ def execute_persona_meeting(
                 _recompute_group_status(ev_grp)
                 groups_copy["evidence"] = ev_grp
                 prompt_case_file["groups"] = groups_copy
-        r3_positions = _run_round(3, prior_positions=r2_positions, round_new_evidence=new_evidence)
-        rounds_recorded.append({"round": 3, "positions": r3_positions})
+        if saved_third is None:
+            r3_positions = _run_round(3, prior_positions=r2_positions, round_new_evidence=new_evidence)
+            rounds_recorded.append({"round": 3, "positions": r3_positions})
+            meeting["round"] = 3
+            meeting["rounds"] = rounds_recorded
+            store.put_meeting(meeting)
+    if saved_third is not None:
+        rounds_recorded.append(saved_third)
+        calls_made += len(participants)
         meeting["round"] = 3
         meeting["rounds"] = rounds_recorded
-        store.put_meeting(meeting)
 
     # Step 7: Chair Synthesis (No vote)
     calls_made += 1
@@ -6133,7 +6248,9 @@ def _format_participant_summary(p: Mapping[str, Any]) -> Dict[str, Any]:
 
 
 _DEFAULT_MAX_ATTEMPTS = 3
-_ACTIVE_MEETING_STATUSES = {"triggered", "convened", "in_round", "open", "in_progress"}
+_ACTIVE_MEETING_STATUSES = {
+    "triggered", "convened", "in_round", "open", "in_progress", "waiting_for_evidence",
+}
 
 
 def _max_attempts() -> int:
@@ -6159,6 +6276,8 @@ def _execution_state_from_row(row: Optional[Mapping[str, Any]]) -> Optional[Dict
         "status": str(row.get("status") or ""),
         "attempt_count": int(row.get("attempt_count") or row.get("blocked_count") or 0),
         "max_attempts": _max_attempts(),
+        "blocked_count": int(row.get("blocked_count") or 0),
+        "replay_count": int(row.get("replay_count") or 0),
         "last_error": row.get("last_error"),
         "updated_at": _iso_from_epoch(row.get("updated_at")),
     }
@@ -6255,10 +6374,13 @@ def list_meetings_view(
         ]
     if status:
         st = status.strip().lower()
-        if st in {"open", "upcoming"}:
+        if st in {"open", "upcoming", "waiting_for_evidence"}:
             kept = []
             for m in rows:
-                if str(m.get("status") or "").lower() not in _ACTIVE_MEETING_STATUSES:
+                stored = str(m.get("status") or "").lower()
+                if stored not in _ACTIVE_MEETING_STATUSES:
+                    continue
+                if st == "waiting_for_evidence" and stored != st:
                     continue
                 if (
                     _effective_status(m, exec_states.get(str(m.get("meeting_id")))) == "execution_failed"
@@ -6268,6 +6390,11 @@ def list_meetings_view(
                     continue
                 kept.append(m)
             rows = kept
+        elif st == "execution_failed":
+            rows = [
+                m for m in rows
+                if _effective_status(m, exec_states.get(str(m.get("meeting_id")))) == st
+            ]
         elif st in {"closed", "completed", "history"}:
             rows = [
                 m
