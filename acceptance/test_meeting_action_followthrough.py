@@ -2313,3 +2313,137 @@ def test_legacy_projection_without_tenant_id_still_passes_while_foreign_and_dupl
         res = _run_maf_replay_cli(tmp_path, json.dumps(bad))
         out = json.loads(res.stdout)
         assert res.returncode == 1 and out["passed"] is False and out["failed"], (label, out)
+
+
+@pytest.mark.parametrize("scenario,expected_verdict,expected_bucket", [
+    ("valid", "passed", None),
+    ("drop_v3_receipt_h4_accept", "violation", "failed"),
+    ("drop_v3_receipt_h4_start", "violation", "failed"),
+    ("h4_accept_with_accept_decision", "violation", "failed"),
+    ("h4_submit", "violation", "failed"),
+    ("h4_request_input", "violation", "failed"),
+    ("h8_return_while_accepted", "violation", "failed"),
+    ("h3_timestamp_after_v4_return", "violation", "failed"),
+    ("h4_timestamp_before_v3_submit", "violation", "failed"),
+    ("h4_reviewed_at_mismatch", "violation", "failed"),
+    ("h3_invalid_timestamp", "violation", "failed"),
+    ("h3_missing_timestamp", "unavailable", "unavailable"),
+])
+def test_lifecycle_flow_and_timestamp_order_replay_regressions(tmp_path, scenario, expected_verdict, expected_bucket):
+    bundle = json.loads(json.dumps(_resumed_human_replay_bundle()))
+    t = bundle["operator_responses"][TP]
+    h = t["lifecycle_history"]
+    if scenario == "drop_v3_receipt_h4_accept":
+        t["historical_evidence_receipts"] = [r for r in t["historical_evidence_receipts"] if r["revision"] != 3]
+        h[4]["action"] = "accept"
+    elif scenario == "drop_v3_receipt_h4_start":
+        t["historical_evidence_receipts"] = [r for r in t["historical_evidence_receipts"] if r["revision"] != 3]
+        h[4]["action"] = "start"
+    elif scenario == "h4_accept_with_accept_decision":
+        h[4]["action"] = "accept"
+        h[4]["review_decision"]["decision"] = "accept"
+    elif scenario == "h4_submit":
+        h[4]["action"] = "submit"
+    elif scenario == "h4_request_input":
+        h[4]["action"] = "request_input"
+    elif scenario == "h8_return_while_accepted":
+        h[8]["action"] = "return"
+    elif scenario == "h3_timestamp_after_v4_return":
+        h[3]["transitioned_at"] = "2099-01-01T00:00:00Z"
+    elif scenario == "h4_timestamp_before_v3_submit":
+        h[4]["transitioned_at"] = "2020-01-01T00:00:00Z"
+    elif scenario == "h4_reviewed_at_mismatch":
+        h[4]["review_decision"]["reviewed_at"] = "2099-01-01T00:00:00Z"
+    elif scenario == "h3_invalid_timestamp":
+        h[3]["transitioned_at"] = "not-a-timestamp"
+    elif scenario == "h3_missing_timestamp":
+        h[3].pop("transitioned_at")
+
+    proc = _run_maf_replay_cli(tmp_path, json.dumps(bundle))
+    result = json.loads(proc.stdout)
+    assert result["verification_boundary"]["hosted_acceptance_claim"] is False
+    assert "Measured component result" not in proc.stdout
+    assert "Component report" not in proc.stdout
+    if expected_verdict == "passed":
+        assert proc.returncode == 0 and result["passed"] is True and result["verdict"] == "passed", result
+        assert result["failed"] == [] and result["unavailable"] == []
+    else:
+        assert proc.returncode == 1 and result["passed"] is False and result["verdict"] == expected_verdict, (scenario, result)
+        assert result[expected_bucket], (scenario, result)
+
+
+@pytest.mark.parametrize("scenario,expected_error", [
+    ("omitted_legacy", None),
+    ("matching_explicit", None),
+    ("prior_wrong_ticket_id", f"prior_action_wrong_origin:{TID}"),
+    ("prior_empty_ticket_id", f"prior_action_wrong_origin:{TID}"),
+    ("prior_null_ticket_id", f"prior_action_wrong_origin:{TID}"),
+    ("review_wrong_ticket_id", f"m2_review_invalid:{TID}"),
+])
+def test_check_next_meeting_explicit_ticket_id_replay_regressions(tmp_path, scenario, expected_error):
+    bundle = json.loads(json.dumps(_resumed_human_replay_bundle()))
+    m2 = bundle["operator_responses"][maf.MEETING_PATH.format(M2)]["data"]
+    if scenario == "omitted_legacy":
+        m2["prior_actions"][0].pop("ticket_id", None)
+        m2["prior_action_reviews"][0].pop("ticket_id", None)
+    elif scenario == "matching_explicit":
+        m2["prior_actions"][0]["ticket_id"] = TID
+        m2["prior_action_reviews"][0]["ticket_id"] = TID
+    elif scenario == "prior_wrong_ticket_id":
+        m2["prior_actions"][0]["ticket_id"] = "rt-action-other"
+    elif scenario == "prior_empty_ticket_id":
+        m2["prior_actions"][0]["ticket_id"] = ""
+    elif scenario == "prior_null_ticket_id":
+        m2["prior_actions"][0]["ticket_id"] = None
+    elif scenario == "review_wrong_ticket_id":
+        m2["prior_action_reviews"][0]["ticket_id"] = "rt-action-other"
+
+    proc = _run_maf_replay_cli(tmp_path, json.dumps(bundle))
+    result = json.loads(proc.stdout)
+    assert result["verification_boundary"]["hosted_acceptance_claim"] is False
+    assert "Measured component result" not in proc.stdout
+    assert "Component report" not in proc.stdout
+    if expected_error is None:
+        assert proc.returncode == 0 and result["passed"] is True and result["verdict"] == "passed", result
+        assert result["failed"] == [] and result["unavailable"] == []
+    else:
+        assert proc.returncode == 1 and result["passed"] is False and result["verdict"] == "violation", (scenario, result)
+        assert expected_error in result["failed"], (scenario, result)
+
+
+@pytest.mark.parametrize("scenario,should_pass", [
+    ("duplicate_human_ref", False),
+    ("conflicting_checksum_human_ref", False),
+    ("extra_non_human_source", True),
+    ("duplicate_non_human_source", False),
+])
+def test_observe_runnable_projection_evidence_refs_duplicate_replay_regressions(tmp_path, scenario, should_pass):
+    bundle = json.loads(json.dumps(_resumed_human_replay_bundle()))
+    row = bundle["operator_responses"][PP]["data"]["persona_cycle"]["observe_bundle"]["meeting_actions"]["runnable"][0]
+    other_source = {
+        "kind": "meeting_case_item",
+        "artifact_id": "facts:pool@9",
+        "checksum": "e" * 64,
+        "meeting_id": M1,
+        "case_file_id": "case-other",
+    }
+    if scenario == "duplicate_human_ref":
+        row["evidence_refs"] *= 2
+    elif scenario == "conflicting_checksum_human_ref":
+        row["evidence_refs"].append({**copy.deepcopy(row["evidence_refs"][0]), "checksum": "0" * 64})
+    elif scenario == "extra_non_human_source":
+        row["evidence_refs"].append(other_source)
+    elif scenario == "duplicate_non_human_source":
+        row["evidence_refs"].extend([copy.deepcopy(other_source), copy.deepcopy(other_source)])
+
+    proc = _run_maf_replay_cli(tmp_path, json.dumps(bundle))
+    result = json.loads(proc.stdout)
+    assert result["verification_boundary"]["hosted_acceptance_claim"] is False
+    assert "Measured component result" not in proc.stdout
+    assert "Component report" not in proc.stdout
+    if should_pass:
+        assert proc.returncode == 0 and result["passed"] is True and result["verdict"] == "passed", result
+        assert result["failed"] == [] and result["unavailable"] == []
+    else:
+        assert proc.returncode == 1 and result["passed"] is False and result["verdict"] == "violation", (scenario, result)
+        assert result["failed"], (scenario, result)

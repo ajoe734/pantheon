@@ -68,7 +68,7 @@
     "root_cause": "ResearchWriteOwner._meeting_ticket_detail only resolved current evidence_refs/human_input note records into evidence_notes, so after multiple submit/return cycles on the same original ticket, acceptance/meeting_action_followthrough.py could not verify earlier chair-reviewed revisions (v1, v3) once superseded by v5. Additionally, check_next_meeting matched submit events with loose revision <= snap_rev instead of strict exact snapshot/submission revision binding, and check_return_feedback skipped checking prior returned evidence.",
     "fix_summary": [
       "services/research/write_owner.py: added _meeting_note_digest() and updated _meeting_ticket_detail() to fetch current + bounded historical research_note records in a single SQL query (WHERE record_id = ANY(%s)). Kept detail.evidence_notes strictly current-only (unchanged 8-key schema, preserving current authorized title/body/source_refs permissions). Added read-time-only detail.historical_evidence_receipts containing strictly 13 metadata/verification keys (note_id, revision, action, current=False, tenant_id, ticket_id, actor_id, checksum, source_refs_count, source_refs_digest, body_present, body_bytes, digest_verified) with NO body, NO title, and NO source_refs. Removed _ACTION_SOURCE_REFS_MAX_BYTES and the 4 KiB source_refs copy branch (PR #9405 review reopen on baa667238f). _create_meeting_note storage format unchanged; never persisted to research_tickets and never exposed in list_research_tickets. Lost-reply provide_input recovery continues to slice lifecycle_history[:index+1].",
-      "acceptance/meeting_action_followthrough.py: added _latest_action_revision(), _is_sha256(), _ref_tuples(), _refs_match(), _append_unique(), and _check_lifecycle_history() (removing superseded _bound_ref_tuples()). Updated _evidence() to reject duplicate refs, enforce lowercase 64-hex SHA-256 checksum and source_refs_digest format on historical receipts, and validate current refs strictly via evidence_notes (current_body_digest) vs historical refs via 13-key metadata-only historical_evidence_receipts (historical_owner_receipt_metadata_only, no body/title/source_refs). Updated check_ticket() and check_next_meeting() to validate full lifecycle revision continuity/uniqueness, ticket.revision match, accountable_owner consistency, exact submit/return/accept/snapshot ref tenant+multiplicity equality (including last-approval refs), and metadata-only reviewed_revisions. Hardened _human_observed() to track monotonic revisions across all actions, require strict submit revision > provide_input revision, and cross-check current t.human_input with _ref_tuples(). Updated _cycles(), _result_use(), and check_return_feedback() to use _refs_match() (preserving legacy Persona observe projections omitting tenant_id, legacy recover_input_recipient without revision, and waiting_for_input) and enforce submit-before-return ordering. Updated check_return_sources() to cross-check plan.note against metadata-only receipts without exposing raw source_refs."
+      "acceptance/meeting_action_followthrough.py: added _LIFECYCLE_ALLOWED, _projection_refs_ok(), _latest_action_revision(), _is_sha256(), _ref_tuples(), _refs_match(), _append_unique(), and _check_lifecycle_history() (removing superseded _bound_ref_tuples()). _check_lifecycle_history() now enforces the full lifecycle transition state machine (matching ResearchWriteOwner._ACTION_STATES), forbids any transition after terminal accept/retire_duplicate, binds every submit to its immediate review/decision/evidence/actors, enforces chronological transitioned_at and reviewed_at monotonicity, checks final action_state, optional status, and top-level review_decision, and preserves legacy open/recover_input_recipient/return-without-review_decision compatibility. Updated _evidence() to reject duplicate refs, enforce lowercase 64-hex SHA-256 checksum and source_refs_digest format on historical receipts, and validate current refs strictly via evidence_notes (current_body_digest) vs historical refs via 13-key metadata-only historical_evidence_receipts (historical_owner_receipt_metadata_only, no body/title/source_refs). Updated check_ticket() to verify non-persona historical submits, check_next_meeting() and _result_use() to enforce explicit ticket_id matching while preserving legacy omission, and _cycles() + check_return_feedback() to reject duplicate/foreign-tenant refs in Persona observe runnable projections via _projection_refs_ok() (preserving legitimate non-human sources) and enforce submit-before-return timestamp ordering. Updated check_return_sources() to cross-check plan.note against metadata-only receipts without exposing raw source_refs."
     ],
     "unchanged_boundaries": [
       "services/consultation/* (not modified)",
@@ -87,7 +87,7 @@
       "observed": "Ticket without historical_evidence_receipts (evidence_notes holding only v5) produces verdict='unavailable' with Research:evidence_notes:{tid}:note-v1 for mtg-m2a and Research:evidence_notes:{tid}:note-v3 for mtg-m2b."
     },
     "after_fix": {
-      "acceptance_replay": "Both mtg-m2a (rev 1) and mtg-m2b (rev 3) return failed=[] and unavailable=[], reviewed_revisions reports scope='historical' and proof_scope='historical_owner_receipt_metadata_only', while latest v5 remains state='submitted', accepted=false, verdict='pending'. Acceptance at mtg-m2c (rev 5) verifies scope='current', proof_scope='current_body_digest'. Sensitive plain string and nested extra.body markers in historical source_refs never appear in reports, --replay stdout, or receipts; leaked source_refs on historical receipts fail closed with evidence_unresolved. Multi-round human-input --replay from _resumed_human_replay_bundle() passes on valid, preserves legitimate waiting_for_input (exit 77), retry_persona, operator_input, and legacy Persona observe projections omitting tenant_id, and exits 1 with non-empty failed/unavailable across all prior negative cases plus the 14-scenario full-receipt-chain CLI counterexample matrix (foreign-return, foreign-replacement, duplicate-replacement, duplicate-return, reorder, overlap, drop-request-and-reply, other-owner, not-sha256, wrong-revision, last-approval, current-duplicate, different-actor) and foreign/duplicate projection negatives. All 27 external AC2 checks (14 test_chain_scope.py + 13 test_second_human.py) pass.",
+      "acceptance_replay": "Both mtg-m2a (rev 1) and mtg-m2b (rev 3) return failed=[] and unavailable=[], reviewed_revisions reports scope='historical' and proof_scope='historical_owner_receipt_metadata_only', while latest v5 remains state='submitted', accepted=false, verdict='pending'. Acceptance at mtg-m2c (rev 5) verifies scope='current', proof_scope='current_body_digest'. Sensitive plain string and nested extra.body markers in historical source_refs never appear in reports, --replay stdout, or receipts; leaked source_refs on historical receipts fail closed with evidence_unresolved. Multi-round human-input --replay from _resumed_human_replay_bundle() passes on valid, preserves legitimate waiting_for_input (exit 77), retry_persona, operator_input, legacy Persona observe projections omitting tenant_id, legacy omitted ticket_id, and legitimate non-human sources alongside human_ref, and exits 1 across all prior negative cases, the 14-scenario full-receipt-chain matrix, and 22 new CLI regressions (12 lifecycle/terminal/timestamp cases, 6 explicit ticket_id cases, and 4 runnable evidence_refs duplicate/other-source cases). All 27 external AC2 checks (14 test_chain_scope.py + 13 test_second_human.py) pass.",
       "real_http_postgres16": "services/research/tests/test_meeting_action_tickets.py drives FastAPI + Postgres 16 through inline evidence_note v1 submit -> v2 return -> v3 submit -> v4 return -> v5 submit with sensitive string and nested extra.body markers in v1/v3/v5 source_refs, verifies operator and owner GET detail return exact 13-key metadata-only historical receipts with zero historical marker leakage while preserving full v5 current visibility, verifies human-input historical receipt isolation, verifies real HTTP + follow-through probe + viewer 404 denial, and verifies foreign-tenant 404 denial."
     }
   },
@@ -154,25 +154,25 @@
   "source_sha256": {
     "services/research/write_owner.py": "998327ad1b3625652c153c2d7b67cf7475de080e5560ca1bba497af70465cf92",
     "services/research/tests/test_meeting_action_tickets.py": "ef35b74567cee88e4914bf54ee792b825a03d45f00940e7022749d9c24297b40",
-    "acceptance/meeting_action_followthrough.py": "e8cca254d731e722a00ca882dabc9a7848c36a4cd38c28a025b65a35da2fdeb5",
-    "acceptance/test_meeting_action_followthrough.py": "6493ee09e1f1f39ce1ac1fb0516e01674553683ba0f7df5a87b0e4a775286772",
+    "acceptance/meeting_action_followthrough.py": "1a9f33151732add6207c4be347d8354af24099275a5da27f10fe45c18ccb8104",
+    "acceptance/test_meeting_action_followthrough.py": "5efac888ec582671e93c577bd11da535e72d01101638c4468b3b2be5662aaa34",
     "acceptance/probes/meeting-action-followthrough": "856d1210019302c3f4d12034834e902054cc1c599968c826b946bf68fa6e5b30"
   },
   "verification": [
     {
       "command": ".venv-pantheon/bin/python3 -m pytest -q acceptance/test_meeting_action_followthrough.py",
       "exit_code": 0,
-      "summary": "304 passed in 50.20s (adds 14-scenario full-receipt-chain CLI counterexample matrix + legacy observe projection tenant_id compatibility test over the 289-test baseline)"
+      "summary": "326 passed in 72.69s (0:01:12) (adds 22 CLI regressions covering lifecycle flow/terminal/timestamp order, explicit ticket_id on prior_actions/prior_action_reviews, and runnable evidence_refs duplicate/other-source handling over the 304-test baseline)"
     },
     {
       "command": ".venv-pantheon/bin/python3 -m pytest -v <AC2>/test_chain_scope.py <AC2>/test_second_human.py",
       "exit_code": 0,
-      "summary": "27 passed in 6.54s (14/14 test_chain_scope.py + 13/13 test_second_human.py from check-20261226-PyhrFe70)"
+      "summary": "27 passed, 1 warning in 9.26s (14/14 test_chain_scope.py + 13/13 test_second_human.py from check-20261226-PyhrFe70; warning is pre-existing PytestCacheWarning on read-only directory)"
     },
     {
       "command": ".venv-pantheon/bin/python3 -m pytest -q --disable-warnings services/control-plane/bff/tests/test_meeting_action_human_response.py",
       "exit_code": 0,
-      "summary": "187 passed, 3 skipped, 3 warnings in 73.68s; skips are pre-existing optional dependencies"
+      "summary": "187 passed, 3 skipped, 3 warnings in 96.27s (0:01:36); skips are pre-existing optional dependencies"
     },
     {
       "command": "python3 scripts/check_storage_manifest.py && git diff --check",
@@ -182,7 +182,7 @@
     {
       "command": "python3 scripts/git/diff_budget.py --base origin/dev --head HEAD",
       "exit_code": 0,
-      "summary": "Verified on commit after merge of origin/dev (5f9ac7b7bd); evidence.json remains well below the 400-line cap."
+      "summary": "Verified after merge of origin/dev (e16db5cb65); evidence.json remains well below the 400-line cap."
     },
     {
       "command": "RESEARCH_MEETING_TEST_DSN=<disposable-pg16> timeout 600s .venv-pantheon/bin/python3 -m pytest -q -s --disable-warnings services/research/tests/test_meeting_action_tickets.py",
@@ -240,6 +240,11 @@
         "reopened_head_sha": "07587f472388d492e27b8f305604bd8ce441f2c4",
         "finding": "AC2: 12/14 test_chain_scope.py scenarios misclassified as passed. P1 (1) _refs ignored tenant_id and multiplicity across submit/return/accept/projections. P1 (2) _human_observed did not validate cross-action revision uniqueness/continuity, ticket.revision match, submit-before-return order, or accountable_owner consistency; historical research_note checksum accepted non-SHA-256 ('x').",
         "resolution": "Added _is_sha256, _ref_tuples, _refs_match, _append_unique, and _check_lifecycle_history (removing _bound_ref_tuples); enforced duplicate-ref rejection and 64-hex lowercase SHA-256 format in _evidence; enforced tenant+multiplicity ref equality across check_ticket (including last approval), check_next_meeting, _cycles, _result_use, and check_return_feedback (with submit-before-return ordering and legacy projection compatibility when tenant_id is omitted); tracked revisions across all actions in _human_observed and tightened submit rev > ev_rev. Added 14-scenario full-receipt-chain CLI matrix and legacy projection compatibility test (304 acceptance + 27/27 AC2 checks + 187 BFF human-response tests passed)."
+      },
+      {
+        "reopened_head_sha": "764bbdd2f5076150b9593c70ac7a6c8c9d954bdc",
+        "finding": "AC2 P1 (1) Removing rev=3 submit receipt and changing h[4]['action'] from return to accept or start bypassed _check_lifecycle_history and check_return_feedback (exit 0 passed, not_applicable); setting h[3]['transitioned_at']='2099-01-01T00:00:00Z' later than v4 return also passed. AC2 P1 (2) check_next_meeting only matched action_id, allowing explicit prior_actions[0]['ticket_id']='rt-action-other'. AC2 P1 (3) Duplicating runnable[0]['evidence_refs'] *= 2 in Persona observe projection passed.",
+        "resolution": "Enforced _LIFECYCLE_ALLOWED transition state machine, terminal accept/retire_duplicate guard, submit-to-review/decision/evidence/actor binding, chronological transitioned_at/reviewed_at ordering, final action_state/optional status/top-level review_decision checks, and non-persona historical submit checks; added explicit ticket_id checks in check_next_meeting (prior_actions, prior_action_reviews) and _result_use keeping legacy omission compatibility; added _projection_refs_ok() duplicate/tenant validation on Persona observe runnable evidence_refs in _cycles and check_return_feedback preserving legitimate non-human sources. Added 22 CLI regressions (326 acceptance + 27/27 AC2 + 187 BFF human-response tests passed)."
       }
     ]
   }
