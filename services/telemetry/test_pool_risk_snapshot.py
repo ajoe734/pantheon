@@ -14,6 +14,7 @@ import pytest
 
 from services.telemetry import pool_risk_snapshot as prs
 from services.telemetry.runtime_summary import RuntimeSummaryProjectionStore
+from services.telemetry.test_runtime_summary_ledger_book import REFUSED
 from services.telemetry.test_runtime_summary_projection import (
     _RECORDED_2330_CALENDAR_EVIDENCE as CALENDAR,
     _event,
@@ -3782,3 +3783,110 @@ def test_r13_later_flat_book_never_vouches_for_an_earlier_held_or_unreadable_day
     health, verdict = _eval_served_verdict(served, dec24)
     assert health["drawdown_utilisation"]["status"] == "unknown"
     assert verdict["status"] == "pending", verdict
+
+
+def _r14_book(day: date, clock: str, event_id: str, *, cash: float, revision: int, fills: int, held: bool = False):
+    ev = _r12_event(day, clock, event_id, cash=cash, revision=revision)
+    facts = ev["metadata"]["account_facts"]
+    facts["fill_count"] = fills
+    if held:
+        facts["positions"] = [{"symbol": "2330.TW", "quantity": 10.0, "average_cost": 1000.0}]
+    return ev
+
+
+def _r14_refusal(day: date, clock: str, event_id: str):
+    ev = _r12_event(day, clock, event_id, cash=100000.0, revision=1)
+    ev["metadata"]["account_facts"] = copy.deepcopy(REFUSED)
+    return ev
+
+
+@pytest.mark.parametrize("rising", [False, True])
+@pytest.mark.parametrize("first", ["held", "flat"])
+@pytest.mark.parametrize("order", ["".join(p) for p in itertools.permutations("HEB")])
+def test_r14_unrelieved_refusal_is_conservative_in_every_order(tmp_path, order, first, rising):
+    """An older version never lifts a refusal, whatever it arrives after."""
+    days = _trading_days_nov27_dec24()
+    dec23, dec24 = days[-2], days[-1]
+    path = _r13_history(tmp_path, days[:-2])
+    events = {
+        "H": _r14_book(dec23, "05:29:00", "h", cash=90000.0 if first == "held" else 94000.0,
+                       revision=21, fills=1, held=first == "held"),
+        "E": _r14_refusal(dec23, "06:00:00", "e"),
+        "B": _r14_book(dec23, "06:30:00", "b", cash=100000.0, revision=20, fills=2 if rising else 1),
+    }
+    later = _r14_book(dec24, "06:00:00", "c", cash=100000.0, revision=22, fills=2 if rising else 1)
+    served = _r13_replay(path, [later] + [events[name] for name in order])
+    by_day = {r["as_of"]: r for r in served["pool_risk_snapshots"]}
+    assert dec23.isoformat() not in by_day
+    assert len(by_day) == 19
+    health, verdict = _eval_served_verdict(served, dec24)
+    assert health["drawdown_utilisation"]["status"] == "unknown"
+    assert verdict["status"] == "pending", verdict
+
+
+@pytest.mark.parametrize("rising", [False, True])
+@pytest.mark.parametrize("later_first", [False, True])
+@pytest.mark.parametrize("order", ["AB", "BA"])
+def test_r14_close_projected_before_the_proving_book_is_rebuilt(tmp_path, order, later_first, rising):
+    """A held older book at the close, then the newer pre-close flat book: both orders serve the same row."""
+    days = _trading_days_nov27_dec24()
+    dec23, dec24 = days[-2], days[-1]
+    path = _r13_history(tmp_path, days[:-2])
+    events = {
+        "A": _r14_book(dec23, "05:29:00", "a", cash=94000.0, revision=21, fills=2 if rising else 1),
+        "B": _r14_book(dec23, "06:30:00", "b", cash=90000.0, revision=20, fills=1, held=True),
+    }
+    later = _r14_book(dec24, "06:00:00", "c", cash=100000.0, revision=22, fills=2 if rising else 1)
+    sequence = [events[name] for name in order]
+    served = _r13_replay(path, [later] + sequence if later_first else sequence + [later])
+    by_day = {r["as_of"]: r for r in served["pool_risk_snapshots"]}
+    assert len(by_day) == 20
+    row = by_day[dec23.isoformat()]
+    assert (row["equity"], row["ladder_state"]) == (94000.0, "reduce_only")
+    assert row["drawdown_pct"] == pytest.approx(0.06)
+    health, verdict = _eval_served_verdict(served, dec24)
+    assert health["drawdown_utilisation"]["value"] == pytest.approx(0.06)
+    assert verdict["status"] == "passed", verdict
+
+
+def test_r14_pre_close_book_alone_never_creates_a_day(tmp_path):
+    days = _trading_days_nov27_dec24()
+    dec23 = days[-2]
+    path = _r13_history(tmp_path, days[:-2])
+    served = _r13_replay(path, [_r14_book(dec23, "05:29:00", "a", cash=94000.0, revision=21, fills=1)])
+    assert dec23.isoformat() not in {r["as_of"] for r in served["pool_risk_snapshots"]}
+
+
+@pytest.mark.parametrize("order", list(itertools.permutations(["22", "23", "24"])))
+def test_r14_backfill_never_vouches_for_a_refused_day(tmp_path, order):
+    """Zero-fill backfill and a late refusal: the refused day stays unserved in every order."""
+    days = _trading_days_nov27_dec24()
+    dec22, dec23, dec24 = days[-3:]
+    path = str(tmp_path / "s.json")
+
+    def flat(day, event_id):
+        return _v3_idle_snapshot(day, created=f"{day.isoformat()}T06:00:00Z", event_id=event_id,
+                                 effective_at="2026-11-27T00:00:00Z")
+
+    refusal = _r14_refusal(dec23, "06:00:00", "e")
+    events = {"22": flat(dec22, "d22"), "23": refusal, "24": flat(dec24, "d24")}
+    served = _r13_replay(path, [events[name] for name in order])
+    by_day = {r["as_of"]: r for r in served["pool_risk_snapshots"]}
+    assert dec23.isoformat() not in by_day
+    assert dec22.isoformat() in by_day and dec24.isoformat() in by_day
+    _, verdict = _eval_served_verdict(served, dec24)
+    assert verdict["status"] == "pending", verdict
+
+
+@pytest.mark.parametrize("order", ["ER", "RE"])
+def test_r14_newer_publication_measured_after_a_refusal_lifts_it(tmp_path, order):
+    days = _trading_days_nov27_dec24()
+    dec23 = days[-2]
+    path = _r13_history(tmp_path, days[:-2])
+    events = {
+        "E": _r14_refusal(dec23, "06:00:00", "e"),
+        "R": _r14_book(dec23, "06:30:00", "r", cash=94000.0, revision=21, fills=1),
+    }
+    served = _r13_replay(path, [events[name] for name in order])
+    row = {r["as_of"]: r for r in served["pool_risk_snapshots"]}[dec23.isoformat()]
+    assert (row["equity"], row["ladder_state"]) == (94000.0, "reduce_only")

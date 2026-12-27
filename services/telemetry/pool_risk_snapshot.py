@@ -1158,6 +1158,8 @@ def _account_record(facts: Any, at: Any) -> Optional[dict[str, Any]]:
     initial_cash, cash = _finite(facts.get("initial_cash")), _finite(facts.get("cash"))
     fills, revision = _nonneg_int(facts.get("fill_count")), _nonneg_int(facts.get("ledger_revision"))
     reason = facts.get("unavailable_reason")
+    if reason and revision is None:  # a refusal has no book version, so it can never rank against one
+        return {"day": day.isoformat(), "at": at, "refused": True}
     readable = initial_cash is not None and initial_cash > 0 and cash is not None and fills is not None
     if not readable and revision is None and not reason:
         return None
@@ -1174,15 +1176,30 @@ def _record_replaces(record: Mapping[str, Any], other: Mapping[str, Any]) -> boo
     return order > 0 if order else _ts_replaces(record["at"], other["at"])
 
 
+def _account_store(current: Mapping[str, Any]) -> dict[str, Any]:
+    """The current runtime binding's ``days`` (newest version), ``refused`` (newest unversioned refusal
+    time) and ``closed`` (a post-close event was projected), each keyed by Taipei day."""
+    binding = _current_runtime_binding_id(current)
+    stored = current.get(ACCOUNT_DAYS_KEY)
+    if not isinstance(stored, Mapping) or stored.get("binding") != binding:
+        return {"binding": binding, "days": {}}
+    return dict(stored)
+
+
+def _save_account_entry(current: dict[str, Any], section: str, day: str, value: Any) -> dict[str, Any]:
+    store = _account_store(current)
+    entries = {**(store.get(section) or {}), day: value}
+    entries = {d: entries[d] for d in sorted(entries)[-RETENTION_TRADING_DAYS:]}
+    current[ACCOUNT_DAYS_KEY] = {**store, section: entries}
+    return entries
+
+
 def _account_days(current: Mapping[str, Any]) -> dict[str, dict[str, Any]]:
     """The retained publications of the current runtime binding; another binding's are never read.
 
     A republication of the newest facts only advances ACCOUNT_OBSERVED_AT_KEY; it is read back here.
     """
-    stored = current.get(ACCOUNT_DAYS_KEY)
-    if not isinstance(stored, Mapping) or stored.get("binding") != _current_runtime_binding_id(current):
-        return {}
-    days = dict(stored.get("days") or {})
+    days = dict(_account_store(current).get("days") or {})
     at = current.get(ACCOUNT_OBSERVED_AT_KEY)
     observed_day = _taipei_date(at)
     record = days.get(observed_day.isoformat()) if observed_day is not None else None
@@ -1198,8 +1215,14 @@ def _record_account(current: dict[str, Any], record: Optional[dict[str, Any]]) -
     """Keep ``record`` if it is the newest publication of its day. Returns the day when that changed."""
     if record is None:
         return None
-    days = _account_days(current)
     day = record["day"]
+    if record.get("refused"):
+        previous = (_account_store(current).get("refused") or {}).get(day)
+        if previous is not None and not _ts_is_older(previous, record["at"]):
+            return None
+        _save_account_entry(current, "refused", day, record["at"])
+        return day
+    days = _account_days(current)
     if day in days:
         if days[day] == record or not _record_replaces(record, days[day]):
             return None
@@ -1208,10 +1231,7 @@ def _record_account(current: dict[str, Any], record: Optional[dict[str, Any]]) -
                 and days[day]["cash"] is not None:
             current[ACCOUNT_OBSERVED_AT_KEY] = record["at"]
             return day
-    days[day] = record
-    days = {d: days[d] for d in sorted(days)[-RETENTION_TRADING_DAYS:]}
-    current[ACCOUNT_DAYS_KEY] = {"binding": _current_runtime_binding_id(current), "days": days}
-    _publish_latest_account(current, days)
+    _publish_latest_account(current, _save_account_entry(current, "days", day, record))
     return day
 
 
@@ -1251,7 +1271,7 @@ def _record_stored_book(current: dict[str, Any]) -> list[Optional[str]]:
     changed = []
     cached = current.get(ACCOUNT_KEY)
     if record is not None and not _account_days(current) and isinstance(cached, Mapping) and cached.get("as_of") \
-            and all(cached.get(k) == record[k] for k in ("initial_cash", "cash", "fill_count")):
+            and all(cached.get(k) == record.get(k) for k in ("initial_cash", "cash", "fill_count")):
         at = current.get(ACCOUNT_OBSERVED_AT_KEY)
         day = _taipei_date(at)
         if day is None or day.isoformat() != cached["as_of"]:
@@ -1266,13 +1286,24 @@ def _select_account(current: Mapping[str, Any], day: date) -> Optional[dict[str,
 
     Cash, position state, measurement time, revision and fill count all come from that one publication,
     so neither a later state nor an older republished one can vouch for ``day``.
+
+    A refusal stays in force until that publication was measured after it (an older version never is
+    selected, so it cannot lift it); until then the book is returned as not provably flat.
     """
     days = _account_days(current)
     chosen: Optional[dict[str, Any]] = None
     for key in sorted(days):
         if key <= day.isoformat() and (chosen is None or _record_replaces(days[key], chosen)):
             chosen = days[key]
-    return chosen
+    refused_at: Any = None
+    for key, at in (_account_store(current).get("refused") or {}).items():
+        if key <= day.isoformat() and (refused_at is None or _ts_is_older(refused_at, at)):
+            refused_at = at
+    if refused_at is None or (chosen is not None and _ts_is_older(refused_at, chosen["at"])):
+        return chosen
+    empty = {"day": day.isoformat(), "at": refused_at, "revision": None, "fill_count": None,
+             "initial_cash": None, "cash": None}
+    return {**(chosen or empty), "flat": None, "refused": True}
 
 
 def _is_flat(record: Optional[Mapping[str, Any]]) -> bool:
@@ -1295,13 +1326,16 @@ def _reconcile_account_rows(
         day = date.fromisoformat(row["as_of"])
         record = _select_account(current, day)
         row_at = row.get("_observed_at")
-        # A row stored without its measurement time is only corrected by a publication of its own day.
-        if record is None or (row_at is None and record["day"] != row["as_of"]):
+        if record is None:
             continue
-        order = _account_order(record["revision"], record["fill_count"],
-                               row.get("_account_revision"), row.get("_account_fill_count"))
-        if order < 0 or (order == 0 and row_at is not None and not _ts_is_older(row_at, record["at"])):
-            continue
+        if not record.get("refused"):
+            # A row stored without its measurement time is only corrected by a publication of its own day.
+            if row_at is None and record["day"] != row["as_of"]:
+                continue
+            order = _account_order(record["revision"], record["fill_count"],
+                                   row.get("_account_revision"), row.get("_account_fill_count"))
+            if order < 0 or (order == 0 and row_at is not None and not _ts_is_older(row_at, record["at"])):
+                continue
         history = {"previous_digest": row.get("digest"), "revision": int(row.get("revision") or 1) + 1}
         if not _is_flat(record) or (record["cash"] <= 0):
             placeholder = _base_row(day, {}, {}, row["pool_id"], row.get("persona_capital_binding_id"),
@@ -1860,6 +1894,139 @@ def _reconcile_policy_rows(
     return reconciled
 
 
+def _idle_measurement(
+    current: Mapping[str, Any], day: date,
+) -> tuple[bool, Optional[dict[str, Any]], Any, Optional[int], Optional[int]]:
+    """``(never_filled, valuation, measured_at, fill_count, revision)`` of ``day``'s flat book.
+
+    ``valuation`` is None unless the book is provably flat on ``day``.
+    """
+    known = [o for o in current.get("quarter_equity_observations") or [] if o.get("status") == "known"]
+    valuation = known[-1] if known else None
+    account = current.get(ACCOUNT_KEY) if isinstance(current.get(ACCOUNT_KEY), Mapping) else None
+    raw_lfc = current.get("ledger_fill_count")
+    acc_fc = account.get("fill_count") if account is not None else None
+    fill_counts = [
+        c for c in (raw_lfc, acc_fc)
+        if isinstance(c, int) and not isinstance(c, bool) and c >= 0
+    ]
+    effective_lfc = max(fill_counts) if fill_counts else None
+    executed_fills = int(current.get("executed_trade_count") or 0)
+    never_filled = (
+        executed_fills == 0
+        and (effective_lfc == 0 or (effective_lfc is None and valuation is not None))
+    )
+    selected = _select_account(current, day)
+    book_flat = (current.get("positions_status") != "unavailable" and isinstance(current.get("positions"), list)
+                 and current.get("position_count") == 0 and len(current["positions"]) == 0)
+    if never_filled:
+        # No fill ever: the account held nothing on any day, unless that day's own publication says otherwise.
+        flat = book_flat and (selected is None or _is_flat(selected))
+    else:
+        # The newest publication is the current state, so the projected book must agree it is flat.
+        flat = _is_flat(selected) and (book_flat or selected != _select_account(current, date.max))
+
+    idle_valuation: Optional[dict[str, Any]] = None
+    idle_meas_at: Any = None
+    idle_meas_fc: Optional[int] = None
+    idle_meas_rev: Optional[int] = None
+    if flat:
+        if never_filled:
+            init_cash = _finite((account or {}).get("initial_cash"))
+            if init_cash is not None and init_cash > 0:
+                idle_valuation = {
+                    **(valuation or {}),
+                    "initial_cash": init_cash,
+                    "cash": init_cash,
+                    "equity": init_cash,
+                }
+                measured = selected or {}
+                idle_meas_at, idle_meas_rev = measured.get("at"), measured.get("revision")
+                idle_meas_fc = measured.get("fill_count", (account or {}).get("fill_count"))
+            else:
+                init_cash = _finite((valuation or {}).get("initial_cash"))
+                if init_cash is not None and init_cash > 0:
+                    idle_valuation = {
+                        **(valuation or {}),
+                        "initial_cash": init_cash,
+                        "cash": init_cash,
+                        "equity": init_cash,
+                    }
+                    val_as_of_raw = (valuation or {}).get("as_of")
+                    val_as_of_day = _taipei_date(val_as_of_raw)
+                    if val_as_of_raw and (val_as_of_day is None or val_as_of_day <= day):
+                        idle_meas_at = val_as_of_raw
+                    val_raw_fc = (valuation or {}).get("fill_count")
+                    if isinstance(val_raw_fc, int) and not isinstance(val_raw_fc, bool) and val_raw_fc >= 0:
+                        idle_meas_fc = val_raw_fc
+        else:
+            val_as_of = _parse(valuation.get("as_of")) if valuation else None
+            val_day = val_as_of.astimezone(ZoneInfo(_CLOSES[_DEFAULT_MARKET][0])).date() if val_as_of else None
+            usable_val = valuation if (valuation is not None and (val_day is None or val_day <= day)) else None
+            usable_acc = selected
+            if usable_val is not None or usable_acc is not None:
+                cand: dict[str, Any] = dict(usable_val or {})
+                used_acc = False
+                if usable_acc is not None:
+                    val_fc = usable_val.get("fill_count") if isinstance(usable_val, Mapping) else None
+                    if usable_val is None or not isinstance(val_fc, int) or usable_acc["fill_count"] >= val_fc:
+                        cand["initial_cash"] = usable_acc["initial_cash"]
+                        cand["cash"] = usable_acc["cash"]
+                        cand["equity"] = usable_acc["cash"]
+                        used_acc = True
+                if _finite(cand.get("equity")) is not None and _finite(cand.get("equity")) > 0:
+                    idle_valuation = cand
+                    if used_acc:
+                        idle_meas_fc = usable_acc["fill_count"]
+                        idle_meas_rev = usable_acc["revision"]
+                        idle_meas_at = usable_acc["at"]
+                    elif usable_val is not None:
+                        idle_meas_at = usable_val.get("as_of")
+                        val_raw_fc = usable_val.get("fill_count")
+                        if isinstance(val_raw_fc, int) and not isinstance(val_raw_fc, bool) and val_raw_fc >= 0:
+                            idle_meas_fc = val_raw_fc
+    return never_filled, idle_valuation, idle_meas_at, idle_meas_fc, idle_meas_rev
+
+
+def _rebuild_closed_days(
+    current: Mapping[str, Any], rows: list[dict[str, Any]], *, pool_id: Any, binding: Any, from_day: str,
+    metadata: Mapping[str, Any], holidays: set[date], resolved_day: Optional[str],
+) -> tuple[list[dict[str, Any]], list[tuple[str, str]]]:
+    """Add the flat row of a day whose close was projected before the publication that proves it flat.
+
+    A day without a post-close event is never created, and a valued row (rank 1 or 2) is left alone.
+    """
+    outcomes: list[tuple[str, str]] = []
+    for day_iso in sorted(d for d in _account_store(current).get("closed") or {} if d >= from_day):
+        if any(r["as_of"] == day_iso and r["pool_id"] == str(pool_id) and r.get("_rank", 0) >= 1
+               and _row_matches_current_binding(r, current) for r in rows):
+            continue
+        day = date.fromisoformat(day_iso)
+        never_filled, valuation, at, fills, revision = _idle_measurement(current, day)
+        if valuation is None:
+            continue
+        policy, unavail_at, policy_at, policy_direct, policy_absent = _idle_policy_facts(
+            current, day, rows=rows, pool_id=pool_id, legacy_resolved_day=resolved_day)
+        meta = {k: v for k, v in (metadata or {}).items() if k != "risk_policy_facts"}
+        if policy is not None:
+            meta["risk_policy_facts"] = policy
+        base, _ = build_idle_base(day=day, valuation=valuation, metadata=meta, pool_id=pool_id,
+                                  binding=binding, holidays=holidays, never_filled=never_filled)
+        if base is None:
+            continue
+        rows, outcome = upsert(
+            rows, base, rank=1, observed_at=at, account_fill_count=fills, account_revision=revision,
+            policy_observed_at=policy_at, policy_direct=policy_direct, policy_absent=policy_absent,
+            policy_failed_at=unavail_at if _policy_unavailable(base) and not policy_absent else None,
+            existing_policy_resolved_day=resolved_day,
+            runtime_binding_id=_current_runtime_binding_id(current),
+            retired_binding_ids=current.get("_retired_binding_ids"),
+        )
+        if outcome in ("inserted", "replaced"):
+            outcomes.append((day_iso, outcome))
+    return rows, outcomes
+
+
 def apply_event(current: dict[str, Any], event: Mapping[str, Any], *, observation: Optional[Mapping[str, Any]],
                 metadata: Mapping[str, Any]) -> None:
     """Fold one event into the summary's snapshot rows. Never raises into the projection path."""
@@ -1947,11 +2114,12 @@ def _apply_event(current, event, *, observation, metadata) -> None:
             current["pool_risk_snapshot_last_skip"] = reason
 
     day = _taipei_day_after_close(event.get("created_at"))
-    if day is not None and pool_id and is_trading_day(day, holidays) and not any(
+    closing = day is not None and bool(pool_id) and is_trading_day(day, holidays)
+    if closing and day.isoformat() not in (_account_store(current).get("closed") or {}):
+        _save_account_entry(current, "closed", day.isoformat(), 1)
+    if closing and not any(
             r["as_of"] == day.isoformat() and r["pool_id"] == str(pool_id) and r.get("_rank", 0) >= 2
             and _row_matches_current_binding(r, current) for r in rows):
-        known = [o for o in current.get("quarter_equity_observations") or [] if o.get("status") == "known"]
-        valuation = known[-1] if known else None
         account = current.get(ACCOUNT_KEY) if isinstance(current.get(ACCOUNT_KEY), Mapping) else None
         raw_event_policy = (metadata or {}).get("risk_policy_facts")
         idle_policy, idle_unavail_at, idle_policy_at, idle_policy_direct, idle_policy_absent = _idle_policy_facts(
@@ -1975,89 +2143,8 @@ def _apply_event(current, event, *, observation, metadata) -> None:
             idle_meta["risk_policy_facts"] = idle_policy
         else:
             idle_meta.pop("risk_policy_facts", None)
-        raw_lfc = current.get("ledger_fill_count")
-        acc_fc = account.get("fill_count") if account is not None else None
-        fill_counts = [
-            c for c in (raw_lfc, acc_fc)
-            if isinstance(c, int) and not isinstance(c, bool) and c >= 0
-        ]
-        effective_lfc = max(fill_counts) if fill_counts else None
-        executed_fills = int(current.get("executed_trade_count") or 0)
-        never_filled = (
-            executed_fills == 0
-            and (effective_lfc == 0 or (effective_lfc is None and valuation is not None))
-        )
-        selected = _select_account(current, day)
-        book_flat = (current.get("positions_status") != "unavailable" and isinstance(current.get("positions"), list)
-                     and current.get("position_count") == 0 and len(current["positions"]) == 0)
-        if never_filled:
-            # No fill ever: the account held nothing on any day, unless that day's own publication says otherwise.
-            flat = book_flat and (selected is None or _is_flat(selected))
-        else:
-            # The newest publication is the current state, so the projected book must agree it is flat.
-            flat = _is_flat(selected) and (book_flat or selected != _select_account(current, date.max))
-
-        idle_valuation: Optional[dict[str, Any]] = None
-        idle_meas_at: Any = None
-        idle_meas_fc: Optional[int] = None
-        idle_meas_rev: Optional[int] = None
-        if flat:
-            if never_filled:
-                init_cash = _finite((account or {}).get("initial_cash"))
-                if init_cash is not None and init_cash > 0:
-                    idle_valuation = {
-                        **(valuation or {}),
-                        "initial_cash": init_cash,
-                        "cash": init_cash,
-                        "equity": init_cash,
-                    }
-                    measured = selected or {}
-                    idle_meas_at, idle_meas_rev = measured.get("at"), measured.get("revision")
-                    idle_meas_fc = measured.get("fill_count", (account or {}).get("fill_count"))
-                else:
-                    init_cash = _finite((valuation or {}).get("initial_cash"))
-                    if init_cash is not None and init_cash > 0:
-                        idle_valuation = {
-                            **(valuation or {}),
-                            "initial_cash": init_cash,
-                            "cash": init_cash,
-                            "equity": init_cash,
-                        }
-                        val_as_of_raw = (valuation or {}).get("as_of")
-                        val_as_of_day = _taipei_date(val_as_of_raw)
-                        if val_as_of_raw and (val_as_of_day is None or val_as_of_day <= day):
-                            idle_meas_at = val_as_of_raw
-                        val_raw_fc = (valuation or {}).get("fill_count")
-                        if isinstance(val_raw_fc, int) and not isinstance(val_raw_fc, bool) and val_raw_fc >= 0:
-                            idle_meas_fc = val_raw_fc
-            else:
-                val_as_of = _parse(valuation.get("as_of")) if valuation else None
-                val_day = val_as_of.astimezone(ZoneInfo(_CLOSES[_DEFAULT_MARKET][0])).date() if val_as_of else None
-                usable_val = valuation if (valuation is not None and (val_day is None or val_day <= day)) else None
-                usable_acc = selected
-                if usable_val is not None or usable_acc is not None:
-                    cand: dict[str, Any] = dict(usable_val or {})
-                    used_acc = False
-                    if usable_acc is not None:
-                        val_fc = usable_val.get("fill_count") if isinstance(usable_val, Mapping) else None
-                        if usable_val is None or not isinstance(val_fc, int) or usable_acc["fill_count"] >= val_fc:
-                            cand["initial_cash"] = usable_acc["initial_cash"]
-                            cand["cash"] = usable_acc["cash"]
-                            cand["equity"] = usable_acc["cash"]
-                            used_acc = True
-                    if _finite(cand.get("equity")) is not None and _finite(cand.get("equity")) > 0:
-                        idle_valuation = cand
-                        if used_acc:
-                            idle_meas_fc = usable_acc["fill_count"]
-                            idle_meas_rev = usable_acc["revision"]
-                            idle_meas_at = usable_acc["at"]
-                        elif usable_val is not None:
-                            idle_meas_at = usable_val.get("as_of")
-                            val_raw_fc = usable_val.get("fill_count")
-                            if isinstance(val_raw_fc, int) and not isinstance(val_raw_fc, bool) and val_raw_fc >= 0:
-                                idle_meas_fc = val_raw_fc
-
-        if flat and (idle_valuation is not None):
+        never_filled, idle_valuation, idle_meas_at, idle_meas_fc, idle_meas_rev = _idle_measurement(current, day)
+        if idle_valuation is not None:
             base, _ = build_idle_base(day=day, valuation=idle_valuation, metadata=idle_meta, pool_id=pool_id,
                                       binding=binding, holidays=holidays, never_filled=never_filled)
             rank = 1
@@ -2087,6 +2174,9 @@ def _apply_event(current, event, *, observation, metadata) -> None:
                         and (not existing_past.get("_backfilled") or _policy_resolved(existing_past))
                     ):
                         continue
+                    past_book = _select_account(current, b_day)
+                    if past_book is not None and not _is_flat(past_book):
+                        continue  # that day's own publication (or refusal) outranks a later flat book
                     back_policy, _, _, _, back_policy_absent = _idle_policy_facts(
                         current, b_day, rows=rows, pool_id=pool_id, allow_future_backfill=True,
                         legacy_resolved_day=prior_resolved_day,
@@ -2164,6 +2254,10 @@ def _apply_event(current, event, *, observation, metadata) -> None:
     changed_days = [d for d in account_days_changed if d is not None]
     if pool_id and changed_days:
         outcomes.extend(_reconcile_account_rows(current, rows, pool_id=pool_id, from_day=min(changed_days)))
+        rows, rebuilt = _rebuild_closed_days(
+            current, rows, pool_id=pool_id, binding=binding, from_day=min(changed_days),
+            metadata=metadata, holidays=holidays, resolved_day=prior_resolved_day)
+        outcomes.extend(rebuilt)
 
     if pool_id and policy_event_day is not None:
         outcomes.extend(
