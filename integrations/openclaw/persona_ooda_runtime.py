@@ -83,7 +83,7 @@ def build_brokered_cycle_prompt(persona: Mapping[str, Any], observe: Mapping[str
         "(bank \"own\") at least once; bank \"facts\" and persona_mental_model_read may be called optionally as "
         "often as you judge useful. Submit proposals via persona_proposal_submit (kind, reason, evidence_refs, "
         "parameters, case_file_item_ids or none_applicable_reason); reply-text proposals are ignored. "
-        "Cite only exact relied-on CaseFile item_id or verified owner canonical_ref/canonical_ids from this run's "
+        "Cite only exact relied-on CaseFile item_id or verified owner canonical_ref/canonical_ids from this cycle's "
         "successful memory, segment, or authorized research calls (never inputs, tool names, other tickets, "
         "failed/unused outputs, or dummy calls/citations). End with one-line summary.\n"
         "Capabilities: if persona_capability_snapshot is offered, consult it instead of assuming tools/permissions "

@@ -925,11 +925,13 @@ def test_brokered_prompt_guides_verified_tool_citations_and_removes_sessions_yie
         "Cite only CaseFile item_id or memory canonical_ref values",
         "returned to you by the memory tools",
         "citing only item_id values from that proposal's own case file",
+        "from this run's",
         "sessions_yield",
     )
     for name, text in prompts.items():
         for phrase in forbidden_legacy:
             assert phrase not in text, f"{name} still contains {phrase!r}"
+        assert "from this cycle's" in text, name
         assert "canonical_ref/canonical_ids" in text, name
         assert "authorized research calls" in text, name
         assert "none_applicable_reason" in text, name
@@ -942,5 +944,7 @@ def test_brokered_prompt_guides_verified_tool_citations_and_removes_sessions_yie
     assert len(prompts["brokered_raw"].encode("utf-8")) <= 6000
     assert len(prompts["brokered_proj"].encode("utf-8")) <= 6000
     for name in ("rev_raw", "rev_proj"):
+        assert prompts[name].count("from this cycle's") >= 3, name
+        assert "from that proposal's case file" in prompts[name], name
         assert "this cycle's successful draft/revision calls" in prompts[name], name
-
+        assert "none_applicable_reason" in prompts[name], name

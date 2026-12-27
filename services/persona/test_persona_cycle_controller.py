@@ -5766,7 +5766,7 @@ def _neutral_turn(day):
     return {"persona_id": text(30)}, observe, case
 
 
-@pytest.mark.parametrize("day,raw,case_size", [(11, 115467, 32592), (14, 115682, 32434)])
+@pytest.mark.parametrize("day,raw,case_size", [(11, 115471, 32592), (14, 115686, 32434)])
 @pytest.mark.parametrize("revision", [False, True])
 def test_neutral_turn_decision_view_and_floor(day, raw, case_size, revision):
     c = regime_consumer
@@ -6149,9 +6149,11 @@ def test_same_cycle_verified_tool_citations_accepted_in_draft_and_revision(syste
             "Cite only CaseFile item_id or memory canonical_ref values",
             "returned to you by the memory tools",
             "citing only item_id values from that proposal's own case file",
+            "from this run's",
             "sessions_yield",
         ):
             assert legacy not in prompt
+        assert "from this cycle's" in prompt
         if "ProposalCaseFiles: " in prompt:
             rev_case = json.loads(prompt.split("ProposalCaseFiles: ", 1)[1])["0"]
             rev_ids = [
@@ -6215,7 +6217,26 @@ def test_same_cycle_verified_tool_citations_accepted_in_draft_and_revision(syste
     assert cycle["failure_reason"] is None, cycle["failure_reason"]
     assert len(prompts) == 2
     assert "canonical_ref/canonical_ids" in prompts[0]
+    assert "from this cycle's" in prompts[0]
+    assert prompts[1].count("from this cycle's") >= 3
+    assert "from that proposal's case file" in prompts[1]
     assert "this cycle's successful draft/revision calls" in prompts[1]
+    # Per-proposal case-file restriction and empty-citation reason mutual exclusion stay enforced.
+    prop_0_case = {"case_file_id": "cf-p0", "digest": "d-p0", "groups": {"facts": {"status": "ok", "items": [{"item_id": "facts:p0"}]}}}
+    prop_1_only_id = "facts:p1-only"
+    with pytest.raises(regime_consumer.CaseFileCitationError):
+        regime_consumer.check_proposal_citations(
+            CaseFileProposal(kind="no_action", reason="Cross-proposal leak", evidence_refs=[],
+                             case_file_item_ids=[prop_1_only_id]),
+            prop_0_case, (),
+        )
+    for bad_ids, bad_reason in (([], ""), (["facts:p0"], "Also gave reason")):
+        with pytest.raises(regime_consumer.CaseFileCitationError):
+            regime_consumer.check_proposal_citations(
+                CaseFileProposal(kind="no_action", reason="Mutual exclusion", evidence_refs=[],
+                                 case_file_item_ids=bad_ids, none_applicable_reason=bad_reason),
+                prop_0_case, (),
+            )
     use = cycle["tool_use"]
     assert sorted(use["cited_tools"]) == [pricing, segment]
     assert market not in use["cited_tools"]
@@ -6361,6 +6382,8 @@ def test_updated_guidance_preserves_65536_budget_across_draft_preview_and_revisi
     for label, text in (("draft", draft_prompt), ("preview", preview_prompt), ("revision", rev_prompt)):
         assert len(text.encode("utf-8")) <= c.TURN_INPUT_BYTES_BUDGET, label
         assert "sessions_yield" not in text, label
+        assert "from this run's" not in text, label
+        assert "from this cycle's" in text, label
         assert "canonical_ref/canonical_ids" in text, label
         assert "authorized research calls" in text, label
         view = json.loads(text.split("Observe:\n", 1)[1].split("\nCaseFile", 1)[0])
@@ -6371,5 +6394,278 @@ def test_updated_guidance_preserves_65536_budget_across_draft_preview_and_revisi
             assert len(row["evidence_refs"]) == len(original["evidence_refs"]), label
 
     assert "ProposalCaseFiles: " in rev_prompt
+    assert rev_prompt.count("from this cycle's") >= 3
+    assert "from that proposal's case file" in rev_prompt
     assert "this cycle's successful draft/revision calls" in rev_prompt
+    assert "none_applicable_reason" in rev_prompt
+    proj_rev_prompt = (
+        c._render_case_file_prompt(persona, bounded, proj_case, projected=True)
+        + c._revision_prompt_suffix(draft, {"0": proposal}, projected=True)
+    )
+    assert "from this run's" not in proj_rev_prompt
+    assert proj_rev_prompt.count("from this cycle's") >= 3
+    assert "from that proposal's case file" in proj_rev_prompt
+    assert "none_applicable_reason" in proj_rev_prompt
 
+
+def test_meeting_action_segment_citation_requires_per_proposal_ticket_pairing(tmp_path):
+    import importlib.util
+    import sys
+    from pathlib import Path
+    from acceptance.persona_day import _tool_capabilities
+    from integrations.openclaw.persona_agent_sync import PERSONA_NATIVE_AGENT_TOOL_PROFILE
+
+    mod_name = "_persona_tool_broker_for_cycle_ctrl_test"
+    broker_mod = sys.modules.get(mod_name)
+    if broker_mod is None:
+        broker_path = (
+            Path(__file__).resolve().parents[2]
+            / "services" / "openclaw-gateway-adapter" / "persona_tool_broker.py"
+        )
+        spec = importlib.util.spec_from_file_location(mod_name, broker_path)
+        assert spec is not None and spec.loader is not None
+        broker_mod = importlib.util.module_from_spec(spec)
+        sys.modules[mod_name] = broker_mod
+        spec.loader.exec_module(broker_mod)
+
+    pid = "persona-pairing-test"
+    tenant = "tenant-dev"
+    auth = "Bearer tok-pair-test"
+    agents = {
+        pid: {
+            "id": pid,
+            "tenant_id": tenant,
+            "profile_revision": "ptp-test:rev1",
+            "tools": copy.deepcopy(PERSONA_NATIVE_AGENT_TOOL_PROFILE),
+        }
+    }
+
+    def reader(persona_id, *, tenant_id, ticket_id, kind, artifact_id, checksum=None,
+               expected_revision=None, offset_bytes=0, max_bytes=1200):
+        return {
+            "ticket_id": ticket_id,
+            "kind": kind,
+            "artifact_id": artifact_id,
+            "checksum": checksum or "a" * 64,
+            "revision": expected_revision if expected_revision is not None else 1,
+            "excerpt": "bounded segment excerpt",
+        }
+
+    broker = broker_mod.PersonaToolBroker(
+        broker_mod.BrokerConfig(
+            enabled=True,
+            token="tok-pair-test",
+            state_path=str(tmp_path / "broker.sqlite3"),
+            registry_ttl_seconds=0.0,
+            run_ttl_seconds=3600,
+        ),
+        agent_lookup=lambda aid: agents.get(aid),
+        memory_get=lambda *a, **kw: {"hits": []},
+        capability_get=lambda pid_arg, *, tenant_id, run_purpose, snapshot_id=None: {
+            "persona_id": pid_arg,
+            "tenant_id": tenant_id,
+            "run_purpose": run_purpose,
+            "status": "allowed",
+            "executable": True,
+            "access_status": "active",
+            "snapshot_id": snapshot_id or "snap-pair-1",
+            "effective_tools": list(PERSONA_NATIVE_AGENT_TOOL_PROFILE["allow"]),
+        },
+        action_evidence_get=reader,
+    )
+
+    def invoke(session_key, run_id, tool_call_id, tool, params, *, authorize_only=False):
+        return broker.handle(
+            authorization=auth,
+            authorize_only=authorize_only,
+            body={
+                "tool": tool,
+                "agent_id": pid,
+                "run_id": run_id,
+                "session_key": session_key,
+                "tool_call_id": tool_call_id,
+                "params": params,
+            },
+        )
+
+    def replay(tag, proposals, seg_call=None):
+        run_info = broker.register_run(pid, broker_mod.PURPOSE_DAILY_CYCLE, tag, tenant_id=tenant)
+        sk = f"agent:{pid}:openresponses-user:{tag}"
+        gw_run = f"gw-{tag}"
+        assert invoke(sk, gw_run, f"{tag}-mem", "persona_memory_recall",
+                      {"bank": "own", "query": "check tickets"}, authorize_only=True).status_code == 200
+        assert invoke(sk, gw_run, f"{tag}-mem", "persona_memory_recall",
+                      {"bank": "own", "query": "check tickets"}).status_code == 200
+        if seg_call is not None:
+            seg_params = {
+                "ticket_id": seg_call[0],
+                "kind": "research_note",
+                "artifact_id": seg_call[1],
+                "checksum": "a" * 64,
+            }
+            assert invoke(sk, gw_run, f"{tag}-tc", "tool_call",
+                          {"id": "read_action_evidence_segment", "args": seg_params},
+                          authorize_only=True).status_code == 200
+            assert invoke(sk, gw_run, f"{tag}-seg", "read_action_evidence_segment",
+                          seg_params, authorize_only=True).status_code == 200
+            assert invoke(sk, gw_run, f"{tag}-seg", "read_action_evidence_segment",
+                          seg_params).status_code == 200
+        for idx, prop in enumerate(proposals):
+            assert invoke(sk, gw_run, f"{tag}-sub-{idx}", "persona_proposal_submit",
+                          prop, authorize_only=True).status_code == 200
+            assert invoke(sk, gw_run, f"{tag}-sub-{idx}", "persona_proposal_submit",
+                          prop).status_code == 200
+        record = broker.run_record(run_info["run_ref"])
+        case = {
+            "case_file_id": f"cf-{tag}",
+            "digest": f"d-{tag}",
+            "groups": {"facts": {"status": "ok", "items": [
+                {"item_id": "facts:meeting_action_ticket:target"},
+                {"item_id": "facts:meeting_action_ticket:different"},
+            ]}},
+        }
+        output, returned = regime_consumer.output_from_tool_record(record, pid, run_info["run_ref"])
+        regime_consumer.check_case_file_citations(output, case, returned)
+        use, sources = {}, {}
+        regime_consumer._record_tool_use(use, record, record["calls"], sources)
+        use["memory_recall_ok"] = sum(
+            1 for c in record["calls"] if c.get("tool") == "persona_memory_recall" and c.get("outcome") == "ok"
+        )
+        use["proposals_recorded"] = sum(
+            1 for c in record["calls"] if c.get("tool") == "persona_proposal_submit" and c.get("outcome") == "recorded"
+        )
+        regime_consumer._record_tool_citations(use, output, sources)
+        caps = _tool_capabilities({"tool_use": use, "output": output.model_dump(mode="json")})
+        return use, sources, caps
+
+    full_note_a = {
+        "kind": "research_note",
+        "artifact_id": "a",
+        "checksum": "a" * 64,
+        "meeting_id": "mtg-target",
+        "case_file_id": "cf-target",
+    }
+
+    # 1. Four negative cases: read (different, unrelated), submit target with full note a,
+    #    append research_note:unrelated or research_ticket:different to case_file_item_ids or evidence_refs.
+    for idx, (field, bad_ref) in enumerate((
+        ("case_file_item_ids", "research_note:unrelated"),
+        ("case_file_item_ids", "research_ticket:different"),
+        ("evidence_refs", "research_note:unrelated"),
+        ("evidence_refs", "research_ticket:different"),
+    )):
+        prop = {
+            "kind": "meeting_action",
+            "reason": f"neg-{idx}",
+            "evidence_refs": [bad_ref] if field == "evidence_refs" else [],
+            "case_file_item_ids": (
+                ["facts:meeting_action_ticket:target", bad_ref]
+                if field == "case_file_item_ids"
+                else ["facts:meeting_action_ticket:target"]
+            ),
+            "parameters": {"ticket_id": "target", "action": "submit", "evidence_refs": [full_note_a]},
+        }
+        use, _, caps = replay(f"neg-{idx}", [prop], seg_call=("different", "unrelated"))
+        assert use["cited_tools"] == [], (field, bad_ref)
+        assert use["cited_native_targets"] == [], (field, bad_ref)
+        assert caps["read_action_evidence_segment"] == {
+            "offered": True, "used": True, "effective": False, "verdict": "failed",
+        }, (field, bad_ref)
+        assert caps["v3_tool_search"] == {
+            "offered": True, "used": True, "effective": False, "verdict": "failed",
+        }, (field, bad_ref)
+
+    # 2. Cross-proposal non-leakage: target+unrelated paired with an unrelated proposal for different.
+    use_cross, _, caps_cross = replay(
+        "cross-prop",
+        [
+            {
+                "kind": "meeting_action",
+                "reason": "target with unrelated ref",
+                "evidence_refs": ["research_note:unrelated"],
+                "case_file_item_ids": ["facts:meeting_action_ticket:target"],
+                "parameters": {"ticket_id": "target", "action": "submit", "evidence_refs": [full_note_a]},
+            },
+            {
+                "kind": "meeting_action",
+                "reason": "different without ref",
+                "evidence_refs": [],
+                "case_file_item_ids": ["facts:meeting_action_ticket:different"],
+                "parameters": {"ticket_id": "different", "action": "submit", "evidence_refs": []},
+            },
+        ],
+        seg_call=("different", "unrelated"),
+    )
+    assert use_cross["cited_tools"] == [] and use_cross["cited_native_targets"] == []
+    assert caps_cross["read_action_evidence_segment"]["verdict"] == "failed"
+    assert caps_cross["v3_tool_search"]["verdict"] == "failed"
+
+    # 3. Four matching-ticket positive top-level cases + structured full note a submit.
+    pos_cases = [
+        ("case_file_item_ids", "research_note:a", []),
+        ("case_file_item_ids", "research_ticket:target", []),
+        ("evidence_refs", "research_note:a", []),
+        ("evidence_refs", "research_ticket:target", []),
+        ("structured", "", [full_note_a]),
+    ]
+    for idx, (field, good_ref, struct_refs) in enumerate(pos_cases):
+        prop = {
+            "kind": "meeting_action",
+            "reason": f"pos-{idx}",
+            "evidence_refs": [good_ref] if field == "evidence_refs" else [],
+            "case_file_item_ids": (
+                ["facts:meeting_action_ticket:target", good_ref]
+                if field == "case_file_item_ids"
+                else ["facts:meeting_action_ticket:target"]
+            ),
+            "parameters": {"ticket_id": "target", "action": "submit", "evidence_refs": struct_refs},
+        }
+        use, _, caps = replay(f"pos-{idx}", [prop], seg_call=("target", "a"))
+        assert use["cited_tools"] == ["read_action_evidence_segment"], (field, good_ref)
+        assert use["cited_native_targets"] == ["read_action_evidence_segment"], (field, good_ref)
+        assert caps["read_action_evidence_segment"] == {
+            "offered": True, "used": True, "effective": True, "verdict": "passed",
+        }, (field, good_ref)
+        assert caps["v3_tool_search"] == {
+            "offered": True, "used": True, "effective": True, "verdict": "passed",
+        }, (field, good_ref)
+
+    # 4. Non-meeting_action direct citation remains credited, and revision removal clears citation.
+    use_dir, sources_dir, caps_dir = replay(
+        "direct-no-action",
+        [{
+            "kind": "no_action",
+            "reason": "Direct non-meeting citation",
+            "evidence_refs": [],
+            "case_file_item_ids": ["research_note:unrelated"],
+            "parameters": {},
+        }],
+        seg_call=("different", "unrelated"),
+    )
+    assert use_dir["cited_tools"] == ["read_action_evidence_segment"]
+    assert caps_dir["read_action_evidence_segment"]["verdict"] == "passed"
+    rev_out = regime_consumer.CaseFileTurnOutput(proposals=[CaseFileProposal(
+        kind="no_action", reason="Removed in revision", evidence_refs=[],
+        case_file_item_ids=[], none_applicable_reason="Not relied on after revision",
+    )])
+    regime_consumer._record_tool_citations(use_dir, rev_out, sources_dir)
+    assert use_dir["read_action_evidence_segment_ok"] == 1
+    assert use_dir["cited_tools"] == [] and use_dir["cited_native_targets"] == []
+    rev_caps = _tool_capabilities({"tool_use": use_dir, "output": rev_out.model_dump(mode="json")})
+    assert rev_caps["read_action_evidence_segment"]["verdict"] == "failed"
+
+    # 5. Autonomous non-invocation stays not_exercised.
+    use_none, _, caps_none = replay(
+        "no-seg",
+        [{
+            "kind": "no_action",
+            "reason": "No segment needed",
+            "evidence_refs": [],
+            "case_file_item_ids": [],
+            "none_applicable_reason": "No research segment needed this cycle.",
+            "parameters": {},
+        }],
+        seg_call=None,
+    )
+    assert use_none["cited_tools"] == []
+    assert caps_none["read_action_evidence_segment"]["verdict"] == "not_exercised"
