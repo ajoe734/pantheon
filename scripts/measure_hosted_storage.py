@@ -1737,6 +1737,56 @@ _STORE_LOCKS = {
                    "consultation_handoffs.json"},
 }
 
+_RECONCILIATION_DRIFT_STORES = frozenset({
+    "drift_evaluations.json",
+    "alert_handoffs.json",
+    "reconciliation_records.json",
+    "drift_reports.json",
+    "work_claims.json",
+    "worker_states.json",
+})
+
+
+def _stat_identity(info) -> tuple[int, ...]:
+    """Compare durable file identity and timestamps while ignoring read-induced atime."""
+    return (
+        info.st_dev,
+        info.st_ino,
+        info.st_mode,
+        info.st_nlink,
+        info.st_uid,
+        info.st_gid,
+        info.st_size,
+        info.st_mtime_ns,
+        info.st_ctime_ns,
+    )
+
+
+def _is_safe_drift_local_temp(
+    candidate: Path,
+    target: Path,
+    *,
+    allow_concatenated_objects: bool,
+) -> bool:
+    """Return True only when a drift temp sibling is corrupt/truncated or byte-identical."""
+    repo_root = str(REPO_ROOT)
+    if repo_root not in sys.path:
+        sys.path.insert(0, repo_root)
+    from services.foundation.reliable_delivery import (
+        classify_json_object_file,
+        files_byte_identical,
+    )
+
+    if (
+        classify_json_object_file(
+            candidate,
+            allow_concatenated_objects=allow_concatenated_objects,
+        )
+        == "invalid"
+    ):
+        return True
+    return bool(files_byte_identical(candidate, target))
+
 
 def _writer_lock(target: Path) -> str | None:
     directory, name = target.parent.name, target.name
@@ -1768,12 +1818,14 @@ def sweep_local_temp(target: Path, sibling: str, *, apply: bool = False) -> str:
     else:
         pattern = rf"\.?{name}(?:\.[0-9a-f]{{32}})?\.tmp"
     if target.parent.name == "reconciliation-drift":
-        # Releases before the deterministic name used Python's 8-character suffix.
+        # Covers legacy 8-character suffixes and bounded fallback slots (fallback, fallbk02).
         pattern += rf"|\.{name}\.[a-z0-9_]{{8}}\.tmp"
     if not re.fullmatch(pattern, sibling):
         return "unknown_sibling"
     candidate = target.with_name(sibling)
     lock_path = target.with_name(lock)
+    is_drift = target.parent.name == "reconciliation-drift"
+    allow_concat = target.name in _RECONCILIATION_DRIFT_STORES
     try:
         with os.fdopen(os.open(lock_path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as guard:
             fcntl.flock(guard, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -1785,15 +1837,40 @@ def sweep_local_temp(target: Path, sibling: str, *, apply: bool = False) -> str:
                 return "recent"
             if temp.st_mtime_ns >= real.st_mtime_ns:
                 return "possible_recovery"
+            temp_id = _stat_identity(temp)
+            snapshots = (
+                (lock_path, _stat_identity(owner)),
+                (target, _stat_identity(real)),
+                (candidate, temp_id),
+            )
             if not apply:
+                if is_drift:
+                    if not _is_safe_drift_local_temp(
+                        candidate,
+                        target,
+                        allow_concatenated_objects=allow_concat,
+                    ):
+                        return "possible_recovery"
+                    if any(_stat_identity(path.lstat()) != snap for path, snap in snapshots):
+                        return "changed"
                 return "eligible"
             with os.fdopen(os.open(candidate, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as handle:
                 fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                if os.fstat(handle.fileno()) != temp or any(
-                    path.lstat() != snapshot for path, snapshot in
-                    ((lock_path, owner), (target, real), (candidate, temp))
+                if _stat_identity(os.fstat(handle.fileno())) != temp_id or any(
+                    _stat_identity(path.lstat()) != snap for path, snap in snapshots
                 ):
                     return "changed"
+                if is_drift:
+                    if not _is_safe_drift_local_temp(
+                        candidate,
+                        target,
+                        allow_concatenated_objects=allow_concat,
+                    ):
+                        return "possible_recovery"
+                    if _stat_identity(os.fstat(handle.fileno())) != temp_id or any(
+                        _stat_identity(path.lstat()) != snap for path, snap in snapshots
+                    ):
+                        return "changed"
                 candidate.unlink()
             return "removed"
     except OSError:

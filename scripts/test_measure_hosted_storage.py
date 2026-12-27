@@ -1765,5 +1765,72 @@ class OpenClawSessions(unittest.TestCase):
         self.assertEqual(legacy["findings"], [])
 
 
+class SweepLocalTempDriftSafeguards(unittest.TestCase):
+    def test_all_four_drift_slots_enforce_content_and_existing_gates(self):
+        import fcntl
+        import time
+
+        now_ns = time.time_ns()
+        hour_ns = 3600 * 10**9
+        slots = (
+            "drift_evaluations.json.tmp",
+            ".drift_evaluations.json.tmp",
+            ".drift_evaluations.json.fallback.tmp",
+            ".drift_evaluations.json.fallbk02.tmp",
+        )
+        real_bytes = b'{"e0":{"evaluation_id":"e0"},"e5":{"evaluation_id":"e5"}}\n'
+        diff_single = b'{"e0":{"evaluation_id":"e0"},"e3":{"evaluation_id":"e3"}}\n'
+        diff_concat = b'{"e0":{"evaluation_id":"e0"}}\n{"e4":{"evaluation_id":"e4"}}\n'
+        lone_surrogate = b'{"e0":{"v":"\\ud800"}}'
+        deep_nested = ('{"e0":' + ("[" * 260) + ("]" * 260) + "}").encode("utf-8")
+        corrupt = b'{"e0":{"evaluation_id":"e0"'
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            for idx, name in enumerate(slots):
+                drift_dir = root / f"case_{idx}" / "reconciliation-drift"
+                drift_dir.mkdir(parents=True)
+                target = drift_dir / "drift_evaluations.json"
+                lock_path = drift_dir / ".drift_evaluations.json.lock"
+                temp = drift_dir / name
+                target.write_bytes(real_bytes)
+                lock_path.touch()
+
+                def age(temp_h: int, real_h: int = 1) -> None:
+                    os.utime(target, ns=(now_ns - real_h * hour_ns, now_ns - real_h * hour_ns))
+                    os.utime(temp, ns=(now_ns - temp_h * hour_ns, now_ns - temp_h * hour_ns))
+
+                for protected in (diff_single, diff_concat, lone_surrogate, deep_nested):
+                    temp.write_bytes(protected)
+                    age(48)
+                    self.assertEqual(mhs.sweep_local_temp(target, name, apply=False), "possible_recovery")
+                    self.assertEqual(mhs.sweep_local_temp(target, name, apply=True), "possible_recovery")
+                    self.assertEqual(temp.read_bytes(), protected)
+
+                temp.write_bytes(corrupt)
+                age(1, real_h=0)
+                self.assertEqual(mhs.sweep_local_temp(target, name, apply=False), "recent")
+                age(48, real_h=72)
+                self.assertEqual(mhs.sweep_local_temp(target, name, apply=False), "possible_recovery")
+                age(48, real_h=1)
+                with lock_path.open("r+b") as lock_fh:
+                    fcntl.flock(lock_fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    self.assertEqual(mhs.sweep_local_temp(target, name, apply=False), "busy_or_unavailable")
+                self.assertEqual(mhs.main(["sweep-local", str(target), name]), 0)
+                self.assertTrue(temp.exists())
+                self.assertEqual(mhs.main(["sweep-local", str(target), name, "--apply"]), 0)
+                self.assertFalse(temp.exists())
+
+                temp.write_bytes(real_bytes)
+                age(48, real_h=1)
+                self.assertEqual(mhs.sweep_local_temp(target, name, apply=False), "eligible")
+                self.assertEqual(mhs.sweep_local_temp(target, name, apply=True), "removed")
+                self.assertFalse(temp.exists())
+
+                temp.symlink_to(target)
+                self.assertEqual(mhs.sweep_local_temp(target, name, apply=False), "unsafe_identity")
+                self.assertTrue(temp.is_symlink())
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -1485,3 +1485,273 @@ def test_reconciliation_drift_fifo_target_and_lock_do_not_block_and_preserve_can
     assert rep_target.read_text(encoding="utf-8") == '{"d1":{"id":"d1"}}'
     assert _stat.S_ISFIFO(os.lstat(worker_lock_fifo).st_mode)
     assert worker_tmp.read_text(encoding="utf-8") == '{"w1":{"id":"w1"}}'
+
+
+def test_sweep_local_temp_preserves_differing_and_unverifiable_drift_slots_across_all_four_names(
+    tmp_path,
+):
+    import fcntl
+    import subprocess
+    import time
+    from scripts.measure_hosted_storage import sweep_local_temp
+
+    now_ns = time.time_ns()
+    hour_ns = 3600 * 10**9
+    store_file = SERVICE_DIR / "store.py"
+    slot_names = (
+        "drift_evaluations.json.tmp",
+        ".drift_evaluations.json.tmp",
+        ".drift_evaluations.json.fallback.tmp",
+        ".drift_evaluations.json.fallbk02.tmp",
+    )
+
+    def _crash_before_replace(case_dir: Path, eval_id: str) -> None:
+        script = (
+            "import importlib.util, os, sys\n"
+            "for entry in (sys.argv[1], sys.argv[2]):\n"
+            "    if entry not in sys.path:\n"
+            "        sys.path.insert(0, entry)\n"
+            "spec = importlib.util.spec_from_file_location('rd_child_local', sys.argv[3])\n"
+            "mod = importlib.util.module_from_spec(spec)\n"
+            "sys.modules[spec.name] = mod\n"
+            "spec.loader.exec_module(mod)\n"
+            "mod.os.replace = lambda _src, _dst: os._exit(99)\n"
+            "s = mod.ReconciliationDriftStore(sys.argv[4])\n"
+            "s.put_evaluation({'evaluation_id': sys.argv[5]})\n"
+        )
+        proc = subprocess.run(
+            [
+                sys.executable,
+                "-c",
+                script,
+                str(SERVICE_DIR),
+                str(REPO_ROOT),
+                str(store_file),
+                str(case_dir),
+                eval_id,
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert proc.returncode == 99, (proc.returncode, proc.stdout, proc.stderr)
+
+    # 1. Exact Codex repro across all 4 slots:
+    #    put e0, crash before replace adding e1..eN, age selected slot 48h,
+    #    write e5 via a free slot (for slot 4, first make slot 1 an aged identical copy).
+    #    Store sweep keeps differing {e0, eN}; sweep_local_temp dry-run AND apply must also keep it.
+    for idx, selected_name in enumerate(slot_names, start=1):
+        case_dir = tmp_path / f"slot_{idx}" / "reconciliation-drift"
+        case_dir.mkdir(parents=True)
+        store = store_mod.ReconciliationDriftStore(case_dir)
+        target = store.evaluations_path
+        store.put_evaluation({"evaluation_id": "e0"})
+        for crash_i in range(1, idx + 1):
+            _crash_before_replace(case_dir, f"e{crash_i}")
+        selected = case_dir / selected_name
+        assert selected.is_file()
+        expected_ids = {"e0", f"e{idx}"}
+        raw_selected = selected.read_bytes()
+        assert set(json.loads(raw_selected.decode("utf-8"))) == expected_ids
+
+        # Age selected temp to 48h; for slot 4 make slot 1 an aged byte-identical copy so e5 has a free slot.
+        aged_mtime_ns = now_ns - 48 * hour_ns
+        if idx == 4:
+            slot1 = case_dir / slot_names[0]
+            slot1.write_bytes(target.read_bytes())
+            os.utime(slot1, ns=(aged_mtime_ns, aged_mtime_ns))
+        os.utime(selected, ns=(aged_mtime_ns, aged_mtime_ns))
+
+        store.put_evaluation({"evaluation_id": "e5"})
+        assert set(json.loads(target.read_text(encoding="utf-8"))) == {"e0", "e5"}
+        assert selected.lstat().st_mtime_ns < target.lstat().st_mtime_ns
+
+        assert selected not in store.sweep_stale_temps(now_ns=now_ns)
+        assert sweep_local_temp(target, selected_name, apply=False) == "possible_recovery"
+        assert selected.read_bytes() == raw_selected
+        assert sweep_local_temp(target, selected_name, apply=True) == "possible_recovery"
+        assert selected.read_bytes() == raw_selected
+        assert set(json.loads(target.read_text(encoding="utf-8"))) == {"e0", "e5"}
+
+    # 2. Concatenated maps, unverifiable data, safe removals, and preserved gates across all 4 slots
+    #    (plus legacy 8-char and 32-hex siblings).
+    check_names = (
+        *slot_names,
+        ".drift_evaluations.json.ab12_c34.tmp",
+        f".drift_evaluations.json.{HEX}.tmp",
+    )
+    deep_json = ("[" * 260) + ("]" * 260)
+    deep_payload = ('{"e0":' + deep_json + "}").encode("utf-8")
+    lone_surrogate = b'{"e0":{"v":"\\ud800"}}'
+    concat_diff = b'{"e0":{"evaluation_id":"e0"}}\n{"e9":{"evaluation_id":"e9"}}\n'
+    concat_same = b'{"e0":{"evaluation_id":"e0"}}\n{"e5":{"evaluation_id":"e5"}}\n'
+    trunc_single = b'{"e0":{"evaluation_id":"e0"'
+    trunc_second = b'{"e0":{"evaluation_id":"e0"}}\n{"e1":'
+
+    for name in check_names:
+        case_dir = tmp_path / ("gates_" + name.replace(".", "_")) / "reconciliation-drift"
+        case_dir.mkdir(parents=True)
+        store = store_mod.ReconciliationDriftStore(case_dir)
+        target = store.evaluations_path
+        target.write_bytes(concat_same)
+        lock_path = case_dir / ".drift_evaluations.json.lock"
+        lock_path.touch()
+        temp = case_dir / name
+
+        def _age_temp(hours_ago: int, real_hours_ago: int = 1) -> None:
+            os.utime(target, ns=(now_ns - real_hours_ago * hour_ns, now_ns - real_hours_ago * hour_ns))
+            os.utime(temp, ns=(now_ns - hours_ago * hour_ns, now_ns - hours_ago * hour_ns))
+
+        # Differing concatenated map & unverifiable content must be rejected in dry-run AND apply
+        for payload in (concat_diff, lone_surrogate, deep_payload):
+            temp.write_bytes(payload)
+            _age_temp(48)
+            assert sweep_local_temp(target, name, apply=False) == "possible_recovery"
+            assert temp.read_bytes() == payload
+            assert sweep_local_temp(target, name, apply=True) == "possible_recovery"
+            assert temp.read_bytes() == payload
+
+        # Unreadable candidate (non-root only) fails closed and stays intact
+        if os.geteuid() != 0:
+            temp.write_bytes(trunc_single)
+            _age_temp(48)
+            temp.chmod(0o000)
+            try:
+                assert sweep_local_temp(target, name, apply=False) == "possible_recovery"
+                assert sweep_local_temp(target, name, apply=True) == "busy_or_unavailable"
+                assert temp.exists()
+            finally:
+                temp.chmod(0o644)
+
+        # Preserved age, mtime, lock, and identity gates even for corrupt/identical payloads
+        temp.write_bytes(trunc_single)
+        _age_temp(1, real_hours_ago=0)
+        assert sweep_local_temp(target, name, apply=False) == "recent"
+        assert sweep_local_temp(target, name, apply=True) == "recent"
+
+        _age_temp(48, real_hours_ago=72)
+        assert sweep_local_temp(target, name, apply=False) == "possible_recovery"
+        assert sweep_local_temp(target, name, apply=True) == "possible_recovery"
+
+        _age_temp(48, real_hours_ago=1)
+        with lock_path.open("r+b") as lock_fh:
+            fcntl.flock(lock_fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            assert sweep_local_temp(target, name, apply=False) == "busy_or_unavailable"
+            assert sweep_local_temp(target, name, apply=True) == "busy_or_unavailable"
+
+        with temp.open("rb") as temp_fh:
+            fcntl.flock(temp_fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            assert sweep_local_temp(target, name, apply=True) == "busy_or_unavailable"
+
+        hardlink = case_dir / "hardlink.keep"
+        os.link(temp, hardlink)
+        try:
+            assert sweep_local_temp(target, name, apply=False) == "unsafe_identity"
+            assert sweep_local_temp(target, name, apply=True) == "unsafe_identity"
+        finally:
+            hardlink.unlink()
+
+        target.write_bytes(b"")
+        _age_temp(48, real_hours_ago=1)
+        assert sweep_local_temp(target, name, apply=False) == "unsafe_identity"
+        assert sweep_local_temp(target, name, apply=True) == "unsafe_identity"
+        target.write_bytes(concat_same)
+
+        temp.unlink()
+        temp.symlink_to(target)
+        assert sweep_local_temp(target, name, apply=False) == "unsafe_identity"
+        assert sweep_local_temp(target, name, apply=True) == "unsafe_identity"
+        temp.unlink()
+
+        # Safe removals: 48h truncated single/concat and 48h byte-identical single/concat
+        single_bytes = b'{"e0":{"evaluation_id":"e0"}}\n'
+        for target_bytes, temp_bytes in (
+            (single_bytes, trunc_single),
+            (single_bytes, trunc_second),
+            (single_bytes, single_bytes),
+            (concat_same, concat_same),
+        ):
+            target.write_bytes(target_bytes)
+            temp.write_bytes(temp_bytes)
+            _age_temp(48, real_hours_ago=1)
+            assert sweep_local_temp(target, name, apply=False) == "eligible"
+            assert temp.read_bytes() == temp_bytes
+            assert sweep_local_temp(target, name, apply=True) == "removed"
+            assert not temp.exists()
+            assert target.read_bytes() == target_bytes
+
+    # 3. Single-object drift state (consumer-worker-state.json): differing kept, corrupt/identical removed
+    cs_dir = tmp_path / "consumer_case" / "reconciliation-drift"
+    cs_dir.mkdir(parents=True)
+    cs_target = cs_dir / "consumer-worker-state.json"
+    cs_lock = cs_dir / ".consumer-worker-state.json.lock"
+    cs_target.write_bytes(b'{"cursor":10}\n')
+    cs_lock.touch()
+    cs_temp = cs_dir / ".consumer-worker-state.json.gdh71twj.tmp"
+    cs_temp.write_bytes(b'{"cursor":11}\n')
+    os.utime(cs_target, ns=(now_ns - 1 * hour_ns, now_ns - 1 * hour_ns))
+    os.utime(cs_temp, ns=(now_ns - 48 * hour_ns, now_ns - 48 * hour_ns))
+    assert sweep_local_temp(cs_target, cs_temp.name, apply=False) == "possible_recovery"
+    assert sweep_local_temp(cs_target, cs_temp.name, apply=True) == "possible_recovery"
+    assert cs_temp.read_bytes() == b'{"cursor":11}\n'
+
+    cs_temp.write_bytes(b'{"cursor":10}\n{"extra":1}\n')
+    os.utime(cs_temp, ns=(now_ns - 48 * hour_ns, now_ns - 48 * hour_ns))
+    assert sweep_local_temp(cs_target, cs_temp.name, apply=False) == "eligible"
+    assert sweep_local_temp(cs_target, cs_temp.name, apply=True) == "removed"
+
+    cs_temp.write_bytes(cs_target.read_bytes())
+    os.utime(cs_temp, ns=(now_ns - 48 * hour_ns, now_ns - 48 * hour_ns))
+    assert sweep_local_temp(cs_target, cs_temp.name, apply=False) == "eligible"
+    assert sweep_local_temp(cs_target, cs_temp.name, apply=True) == "removed"
+
+    # 4. Standalone CLI under /usr/bin/python3 with empty PYTHONPATH and foreign cwd
+    cli_dir = tmp_path / "cli_case" / "reconciliation-drift"
+    cli_dir.mkdir(parents=True)
+    cli_target = cli_dir / "drift_evaluations.json"
+    cli_lock = cli_dir / ".drift_evaluations.json.lock"
+    cli_fb = cli_dir / ".drift_evaluations.json.fallback.tmp"
+    cli_target.write_bytes(b'{"e0":{"evaluation_id":"e0"},"e5":{"evaluation_id":"e5"}}\n')
+    cli_lock.touch()
+    cli_fb.write_bytes(b'{"e0":{"evaluation_id":"e0"},"e3":{"evaluation_id":"e3"}}\n')
+    os.utime(cli_target, ns=(now_ns - 1 * hour_ns, now_ns - 1 * hour_ns))
+    os.utime(cli_fb, ns=(now_ns - 48 * hour_ns, now_ns - 48 * hour_ns))
+    cli_env = {"PATH": os.environ.get("PATH", "")}
+    cli_script = str(REPO_ROOT / "scripts" / "measure_hosted_storage.py")
+
+    for extra_args in ([], ["--apply"]):
+        proc = subprocess.run(
+            ["/usr/bin/python3", cli_script, "sweep-local", str(cli_target), cli_fb.name, *extra_args],
+            cwd=str(tmp_path),
+            env=cli_env,
+            capture_output=True,
+            text=True,
+            timeout=15,
+            check=False,
+        )
+        assert proc.returncode == 1, (proc.returncode, proc.stdout, proc.stderr)
+        assert proc.stdout.strip() == "possible_recovery"
+        assert cli_fb.exists()
+
+    cli_fb.write_bytes(b'{"e0":{"evaluation_id":"e0"')
+    os.utime(cli_fb, ns=(now_ns - 48 * hour_ns, now_ns - 48 * hour_ns))
+    dry = subprocess.run(
+        ["/usr/bin/python3", cli_script, "sweep-local", str(cli_target), cli_fb.name],
+        cwd=str(tmp_path),
+        env=cli_env,
+        capture_output=True,
+        text=True,
+        timeout=15,
+        check=False,
+    )
+    assert dry.returncode == 0 and dry.stdout.strip() == "eligible" and cli_fb.exists()
+    rem = subprocess.run(
+        ["/usr/bin/python3", cli_script, "sweep-local", str(cli_target), cli_fb.name, "--apply"],
+        cwd=str(tmp_path),
+        env=cli_env,
+        capture_output=True,
+        text=True,
+        timeout=15,
+        check=False,
+    )
+    assert rem.returncode == 0 and rem.stdout.strip() == "removed" and not cli_fb.exists()
