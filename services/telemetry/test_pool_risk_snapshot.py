@@ -4536,3 +4536,493 @@ def test_r19_dangling_pre_ladder_policy_history_and_superseded_placeholder_fail_
     report_ph, exit_code_ph = _run_daily_main(monkeypatch, daily_check, served_placeholder, health_ph, days[-1])
     assert report_ph["verdict"] == "failed"
     assert exit_code_ph == 1
+
+
+def _trading_days_from(start, count):
+    days = []
+    cursor = start
+    while len(days) < count:
+        if prs.is_trading_day(cursor, set()):
+            days.append(cursor)
+        cursor += timedelta(days=1)
+    return days
+
+
+def _r21_event(
+    mode,
+    rt,
+    idx,
+    day,
+    *,
+    binding="rtb-paper-001",
+    created=None,
+    event_id=None,
+    effective_at=None,
+    risk_policy_id="rp-paper-low-v2",
+    version="3.0",
+    digest="3" * 64,
+    risk_off=None,
+    warn=None,
+    fill_count=1,
+    limit=0.15,
+    include_policy=True,
+):
+    ts = created or f"{day.isoformat()}T06:00:00Z"
+    if mode == "idle":
+        ev = _idle_state_snapshot(
+            day,
+            runtime=rt,
+            binding=binding,
+            created=ts,
+            limit=limit,
+            risk_off=risk_off,
+            digest=digest,
+            fill_count=fill_count,
+            effective_at=effective_at,
+        )
+        ev["event_id"] = event_id or f"r21-rss-{binding}-{day.isoformat()}-{version}"
+        if not include_policy:
+            ev["metadata"].pop("risk_policy_facts", None)
+        else:
+            rpf = ev["metadata"]["risk_policy_facts"]
+            rpf["risk_policy_id"] = risk_policy_id
+            rpf["risk_policy_version"] = version
+            rpf["risk_policy_digest"] = digest
+            if warn is not None:
+                rpf["drawdown_warn"] = warn
+            else:
+                rpf.pop("drawdown_warn", None)
+            if risk_off is not None:
+                rpf["drawdown_risk_off"] = risk_off
+            else:
+                rpf.pop("drawdown_risk_off", None)
+        return ev
+    ev = valuation(
+        day,
+        100000.0 - idx * 50.0,
+        notional=10000.0,
+        limit=limit,
+        runtime=rt,
+        binding=binding,
+        created=ts,
+        fills=fill_count,
+        risk_off=risk_off,
+        warn=warn,
+        version=version,
+        digest=digest,
+    )
+    ev["event_id"] = event_id or f"r21-pnl-{binding}-{day.isoformat()}-{version}"
+    if effective_at:
+        ev["metadata"]["runtime_binding_effective_at"] = effective_at
+    if not include_policy:
+        ev["metadata"].pop("risk_policy_facts", None)
+    else:
+        rpf = ev["metadata"]["risk_policy_facts"]
+        rpf["risk_policy_id"] = risk_policy_id
+        if risk_off is None:
+            rpf.pop("drawdown_risk_off", None)
+        if warn is None:
+            rpf.pop("drawdown_warn", None)
+    return ev
+
+
+@pytest.mark.parametrize("mode", ["idle", "valuation"])
+@pytest.mark.parametrize("order", ["forward", "reverse"])
+def test_r21_same_day_pre_close_ladder_read_survives_overwrite_and_fails_closed(
+    tmp_path, monkeypatch, mode, order
+):
+    """Codex2 PR #9365 reopen on 72a5139f35 (case 1): 12/08 04Z ladder read + 06Z missing read fails closed."""
+    pool_policy = _pool_health_module()
+    policy = pool_policy.load_policy()
+    daily_check = _load_daily_check()
+
+    days = _trading_days_from(date(2026, 12, 8), 20)
+    assert days[0] == date(2026, 12, 8)
+    assert days[6] == date(2026, 12, 16)
+    assert days[-1] == date(2027, 1, 6)
+
+    rt = "rt-3252fa75" if mode == "idle" else "rt-paper-001"
+    rpid = "rp-paper-low-v2" if mode == "idle" else "pol-1"
+    store_path = tmp_path / f"r21-sameday-{mode}-{order}.json"
+    store = RuntimeSummaryProjectionStore(path=str(store_path))
+
+    pre_close = _r21_event(
+        "idle",
+        rt,
+        0,
+        days[0],
+        created="2026-12-08T04:00:00Z",
+        event_id="r21-preclose-1208-04z",
+        risk_policy_id=rpid,
+        version="3.0",
+        digest="3" * 64,
+        risk_off=0.05,
+        warn=0.025,
+        fill_count=1,
+    )
+    day0_06z = _r21_event(
+        mode,
+        rt,
+        0,
+        days[0],
+        created="2026-12-08T06:00:00Z",
+        event_id="r21-day0-1208-06z",
+        risk_policy_id=rpid,
+        version="3.0",
+        digest="3" * 64,
+        risk_off=None,
+        warn=None,
+        fill_count=1,
+    )
+    pair = (pre_close, day0_06z) if order == "forward" else (day0_06z, pre_close)
+    for ev in pair:
+        store.project_event(copy.deepcopy(ev))
+    store.close()
+    store = RuntimeSummaryProjectionStore(path=str(store_path))
+
+    for i, d in enumerate(days[1:], start=1):
+        if i < 6:
+            ev = _r21_event(
+                mode, rt, i, d, risk_policy_id=rpid, version="3.0", digest="3" * 64,
+                risk_off=None, warn=None, fill_count=1,
+            )
+        else:
+            ev = _r21_event(
+                mode, rt, i, d, risk_policy_id=rpid, version="4.0", digest="4" * 64,
+                risk_off=0.05, warn=0.025, fill_count=1,
+            )
+        store.project_event(ev)
+    store.close()
+    store = RuntimeSummaryProjectionStore(path=str(store_path))
+
+    served = store.get(rt)
+    assert prs.LADDER_EVIDENCE_KEY not in served
+    by_day = {r["as_of"]: r for r in served["pool_risk_snapshots"]}
+    assert by_day["2026-12-08"]["drawdown_limit"] is None
+    hist = served["pool_drawdown_ladder_history"]
+    assert hist["first_ladder_day"] == "2026-12-08"
+    assert hist["retained_days"] == 20
+
+    health = pool_policy.pool_health([], {}, served["pool_observations"], policy)
+    assert health["drawdown_utilisation"]["status"] == "unknown"
+    report, exit_code = _run_daily_main(monkeypatch, daily_check, served, health, days[-1])
+    assert report["verdict"] == "failed"
+    assert exit_code == 1
+    assert report["pools"][0]["passed"] is False
+    assert report["pools"][0]["failures"] == ["pool_health_unknown:rows=20"]
+    assert report["pools"][0]["pending"] == []
+
+
+@pytest.mark.parametrize("mode", ["idle", "valuation"])
+def test_r21_binding_rollover_preserves_ladder_evidence_and_fails_closed(
+    tmp_path, monkeypatch, mode
+):
+    """Codex2 PR #9365 reopen on 72a5139f35 (case 2): 12/07 04Z read survives 12/16 01Z rollover."""
+    pool_policy = _pool_health_module()
+    policy = pool_policy.load_policy()
+    daily_check = _load_daily_check()
+
+    days = _trading_days_from(date(2026, 12, 7), 21)
+    assert days[0] == date(2026, 12, 7)
+    assert days[1] == date(2026, 12, 8)
+    assert days[6] == date(2026, 12, 15)
+    assert days[7] == date(2026, 12, 16)
+    assert days[-1] == date(2027, 1, 6)
+
+    rt = "rt-3252fa75" if mode == "idle" else "rt-paper-001"
+    rpid = "rp-paper-low-v2" if mode == "idle" else "pol-1"
+    store_path = tmp_path / f"r21-rollover-{mode}.json"
+    store = RuntimeSummaryProjectionStore(path=str(store_path))
+
+    pre_close = _r21_event(
+        "idle",
+        rt,
+        0,
+        days[0],
+        binding="rtb-paper-001",
+        created="2026-12-07T04:00:00Z",
+        event_id="r21-preclose-1207-04z",
+        risk_policy_id=rpid,
+        version="3.0",
+        digest="3" * 64,
+        risk_off=0.05,
+        warn=0.025,
+        fill_count=1,
+    )
+    store.project_event(pre_close)
+
+    for i, d in enumerate(days[1:7]):
+        store.project_event(
+            _r21_event(
+                mode, rt, i, d, binding="rtb-paper-001", risk_policy_id=rpid,
+                version="3.0", digest="3" * 64, risk_off=None, warn=None, fill_count=1,
+            )
+        )
+    store.close()
+    store = RuntimeSummaryProjectionStore(path=str(store_path))
+    served_1215 = store.get(rt)
+    assert prs.LADDER_EVIDENCE_KEY not in served_1215
+    assert served_1215["pool_drawdown_ladder_history"]["first_ladder_day"] == "2026-12-07"
+
+    # Rollover at 12/16 01Z on the same runtime/pool with no policy facts; old POLICY_KEY/POLICY_HISTORY_KEY cleared.
+    eff_at = "2026-12-16T01:00:00Z"
+    rollover_hb = _flat_binding_heartbeat(
+        days[7],
+        created=eff_at,
+        event_id="r21-rollover-hb-1216-01z",
+        binding="rtb-paper-002",
+        effective_at=eff_at,
+        fill_count=1,
+    )
+    rollover_hb["runtime_id"] = rt
+    raw_roll = store.project_event(rollover_hb)
+    assert raw_roll["runtime_binding_id"] == "rtb-paper-002"
+    assert "rtb-paper-001" in (raw_roll.get("_retired_binding_ids") or [])
+    assert prs.POLICY_KEY not in raw_roll
+    assert prs.POLICY_HISTORY_KEY not in raw_roll
+
+    for i, d in enumerate(days[7:], start=6):
+        store.project_event(
+            _r21_event(
+                mode, rt, i, d, binding="rtb-paper-002", effective_at=eff_at,
+                risk_policy_id=rpid, version="4.0", digest="4" * 64,
+                risk_off=0.05, warn=0.025, fill_count=1,
+            )
+        )
+    store.close()
+    store = RuntimeSummaryProjectionStore(path=str(store_path))
+
+    served = store.get(rt)
+    assert prs.LADDER_EVIDENCE_KEY not in served
+    hist = served["pool_drawdown_ladder_history"]
+    assert hist["first_ladder_day"] == "2026-12-07"
+    assert hist["retained_days"] == 20
+    health = pool_policy.pool_health([], {}, served["pool_observations"], policy)
+    assert health["drawdown_utilisation"]["status"] == "unknown"
+    report, exit_code = _run_daily_main(monkeypatch, daily_check, served, health, days[-1])
+    assert report["verdict"] == "failed"
+    assert exit_code == 1
+    assert report["pools"][0]["passed"] is False
+    assert report["pools"][0]["failures"] == ["pool_health_unknown:rows=20"]
+    assert report["pools"][0]["pending"] == []
+
+
+@pytest.mark.parametrize("mode", ["idle", "valuation"])
+def test_r21_genuine_v2_to_v3_rollover_stays_pending_without_policy_carryover(
+    tmp_path, monkeypatch, mode
+):
+    """Genuine v2 (rtb-paper-001) -> rollover (no carryover) -> v3 (rtb-paper-002) stays pending 14/20."""
+    pool_policy = _pool_health_module()
+    policy = pool_policy.load_policy()
+    daily_check = _load_daily_check()
+
+    days = _trading_days_from(date(2026, 12, 8), 20)
+    rt = "rt-3252fa75" if mode == "idle" else "rt-paper-001"
+    rpid = "rp-paper-low-v2" if mode == "idle" else "pol-1"
+    store_path = tmp_path / f"r21-genuine-roll-{mode}.json"
+    store = RuntimeSummaryProjectionStore(path=str(store_path))
+
+    for i, d in enumerate(days[:6]):
+        store.project_event(
+            _r21_event(
+                mode, rt, i, d, binding="rtb-paper-001", risk_policy_id=rpid,
+                version="2.0", digest="2" * 64, risk_off=None, warn=None, fill_count=1,
+            )
+        )
+    eff_at = "2026-12-16T01:00:00Z"
+    # Policy-less rollover heartbeat at 12/16 01Z and post-close check that limits do not carry over.
+    rollover_hb = _flat_binding_heartbeat(
+        days[6], created=eff_at, event_id="r21-gen-roll-01z", binding="rtb-paper-002",
+        effective_at=eff_at, fill_count=1,
+    )
+    rollover_hb["runtime_id"] = rt
+    raw_roll = store.project_event(rollover_hb)
+    assert prs.POLICY_KEY not in raw_roll
+    assert prs.POLICY_HISTORY_KEY not in raw_roll
+
+    post_close_hb = _flat_binding_heartbeat(
+        days[6], created="2026-12-16T06:00:00Z", event_id="r21-gen-roll-06z", binding="rtb-paper-002",
+        effective_at=eff_at, fill_count=1,
+    )
+    post_close_hb["runtime_id"] = rt
+    store.project_event(post_close_hb)
+    served_mid = store.get(rt)
+    dec16_mid = {r["as_of"]: r for r in served_mid["pool_risk_snapshots"]}[days[6].isoformat()]
+    assert dec16_mid["gross_limit"] is None
+    assert dec16_mid["drawdown_limit"] is None
+
+    for i, d in enumerate(days[6:], start=6):
+        store.project_event(
+            _r21_event(
+                mode, rt, i, d, binding="rtb-paper-002", effective_at=eff_at,
+                risk_policy_id=rpid, version="3.0", digest="3" * 64,
+                risk_off=0.05, warn=0.025, fill_count=1,
+            )
+        )
+    store.close()
+    store = RuntimeSummaryProjectionStore(path=str(store_path))
+
+    served = store.get(rt)
+    assert prs.LADDER_EVIDENCE_KEY not in served
+    hist = served["pool_drawdown_ladder_history"]
+    assert hist["history_complete"] is True
+    assert hist["first_ladder_day"] == "2026-12-16"
+    assert hist["pre_ladder_policy_errors"] is False
+    health = pool_policy.pool_health([], {}, served["pool_observations"], policy)
+    report, exit_code = _run_daily_main(monkeypatch, daily_check, served, health, days[-1])
+    assert report["verdict"] == "pending"
+    assert exit_code == 0
+    assert report["pools"][0]["pending"] == ["pool_health_drawdown_limit_pending:rows=14/20"]
+    assert report["pools"][0]["failures"] == []
+
+
+def test_r21_untracked_retired_binding_and_harvested_error_and_sameday_ref_fail_closed(
+    tmp_path, monkeypatch
+):
+    """Missing retired-binding evidence, unresolved pre-rollover error, and same-day ref overwrite fail closed."""
+    pool_policy = _pool_health_module()
+    policy = pool_policy.load_policy()
+    daily_check = _load_daily_check()
+
+    days = _trading_days_from(date(2026, 12, 8), 20)
+    rt = "rt-3252fa75"
+    eff_at = "2026-12-16T01:00:00Z"
+
+    # (a) Stripped LADDER_EVIDENCE_KEY with a retired binding fails closed (history_complete=False).
+    s_a = RuntimeSummaryProjectionStore(path=str(tmp_path / "r21-untracked.json"))
+    for i, d in enumerate(days[:6]):
+        s_a.project_event(_r21_event("idle", rt, i, d, version="2.0", digest="2" * 64, risk_off=None, warn=None))
+    roll_a = _flat_binding_heartbeat(
+        days[6], created=eff_at, event_id="r21-a-roll", binding="rtb-paper-002", effective_at=eff_at, fill_count=1
+    )
+    roll_a["runtime_id"] = rt
+    s_a.project_event(roll_a)
+    for i, d in enumerate(days[6:], start=6):
+        s_a.project_event(
+            _r21_event(
+                "idle", rt, i, d, binding="rtb-paper-002", effective_at=eff_at,
+                version="3.0", digest="3" * 64, risk_off=0.05, warn=0.025,
+            )
+        )
+    skey_a = next(iter(s_a._summaries))
+    raw_a = copy.deepcopy(s_a._summaries[skey_a])
+    raw_a.pop(prs.LADDER_EVIDENCE_KEY, None)
+    served_a = prs.served_view(raw_a)
+    assert served_a["pool_drawdown_ladder_history"]["history_complete"] is False
+    health_a = pool_policy.pool_health([], {}, served_a["pool_observations"], policy)
+    report_a, exit_a = _run_daily_main(monkeypatch, daily_check, served_a, health_a, days[-1])
+    assert report_a["verdict"] == "failed" and exit_a == 1
+
+    # (b) Unresolved pre-rollover RiskPolicyError on 12/07 04Z harvested into first_error_day.
+    s_b = RuntimeSummaryProjectionStore(path=str(tmp_path / "r21-harvest-err.json"))
+    err_1207 = _r21_event("idle", rt, 0, date(2026, 12, 7), created="2026-12-07T04:00:00Z", event_id="r21-b-err")
+    err_1207["metadata"]["risk_policy_facts"] = {"unavailable_reason": "RiskPolicyError"}
+    s_b.project_event(err_1207)
+    for i, d in enumerate(days[:6]):
+        s_b.project_event(_r21_event("idle", rt, i, d, version="2.0", digest="2" * 64, risk_off=None, warn=None))
+    roll_b = _flat_binding_heartbeat(
+        days[6], created=eff_at, event_id="r21-b-roll", binding="rtb-paper-002", effective_at=eff_at, fill_count=1
+    )
+    roll_b["runtime_id"] = rt
+    s_b.project_event(roll_b)
+    for i, d in enumerate(days[6:], start=6):
+        s_b.project_event(
+            _r21_event(
+                "idle", rt, i, d, binding="rtb-paper-002", effective_at=eff_at,
+                version="3.0", digest="3" * 64, risk_off=0.05, warn=0.025,
+            )
+        )
+    served_b = s_b.get(rt)
+    assert served_b["pool_drawdown_ladder_history"]["pre_ladder_policy_errors"] is True
+    health_b = pool_policy.pool_health([], {}, served_b["pool_observations"], policy)
+    report_b, exit_b = _run_daily_main(monkeypatch, daily_check, served_b, health_b, days[-1])
+    assert report_b["verdict"] == "failed" and exit_b == 1
+
+    # (c) Same-day pre-ladder ref overwrite (12/08 04Z v3 missing + 06Z v2 missing) keeps v3 in refs.
+    for order in ("v3_then_v2", "v2_then_v3"):
+        s_c = RuntimeSummaryProjectionStore(path=str(tmp_path / f"r21-ref-{order}.json"))
+        ev_v3_miss = _r21_event(
+            "idle", rt, 0, days[0], created="2026-12-08T04:00:00Z", event_id="r21-c-v3-04z",
+            version="3.0", digest="9" * 64, risk_off=None, warn=None,
+        )
+        ev_v2_miss = _r21_event(
+            "idle", rt, 0, days[0], created="2026-12-08T06:00:00Z", event_id="r21-c-v2-06z",
+            version="2.0", digest="2" * 64, risk_off=None, warn=None,
+        )
+        for ev in ((ev_v3_miss, ev_v2_miss) if order == "v3_then_v2" else (ev_v2_miss, ev_v3_miss)):
+            s_c.project_event(copy.deepcopy(ev))
+        for i, d in enumerate(days[1:], start=1):
+            if i < 6:
+                s_c.project_event(_r21_event("idle", rt, i, d, version="2.0", digest="2" * 64, risk_off=None, warn=None))
+            else:
+                s_c.project_event(_r21_event("idle", rt, i, d, version="3.0", digest="3" * 64, risk_off=0.05, warn=0.025))
+        served_c = s_c.get(rt)
+        refs_c = served_c["pool_drawdown_ladder_history"]["pre_ladder_policy_refs"]
+        assert any(r["risk_policy_version"] == "3.0" and r["risk_policy_digest"] == "9" * 64 for r in refs_c), order
+        health_c = pool_policy.pool_health([], {}, served_c["pool_observations"], policy)
+        report_c, exit_c = _run_daily_main(monkeypatch, daily_check, served_c, health_c, days[-1])
+        assert report_c["verdict"] == "failed" and exit_c == 1, order
+
+
+def test_r21_ladder_evidence_caps_bound_growth_and_fail_closed():
+    """Caps on non_ladder_refs, tracked_bindings, and pool count stay bounded and fail closed."""
+    current = {"capital_pool_id": "pool-0", "runtime_binding_id": "rtb-cur"}
+    for i in range(prs._MAX_PRE_LADDER_POLICY_REFS + 5):
+        prs._record_ladder_evidence(
+            current,
+            "pool-0",
+            {
+                "risk_policy_id": "rp-1",
+                "risk_policy_version": f"1.{i}",
+                "risk_policy_digest": f"{i:064x}",
+                "gross_limit": 0.15,
+            },
+            f"2026-12-01T0{i % 9}:00:00Z",
+            binding_id=f"rtb-{i}",
+        )
+    for i in range(prs._MAX_TRACKED_BINDINGS + 5):
+        prs._record_ladder_evidence(
+            current,
+            "pool-0",
+            {"risk_policy_id": "rp-1", "risk_policy_version": "1.0", "risk_policy_digest": "0" * 64},
+            "2026-12-01T01:00:00Z",
+            binding_id=f"rtb-b-{i}",
+        )
+    entry = current[prs.LADDER_EVIDENCE_KEY]["pool-0"]
+    assert len(entry["non_ladder_refs"]) == prs._MAX_PRE_LADDER_POLICY_REFS
+    assert entry["non_ladder_refs_capped"] is True
+    assert len(entry["tracked_bindings"]) == prs._MAX_TRACKED_BINDINGS
+    assert entry["tracked_bindings_capped"] is True
+
+    current_pools = {"capital_pool_id": f"pool-{prs._MAX_LADDER_EVIDENCE_POOLS + 2}"}
+    for p in range(prs._MAX_LADDER_EVIDENCE_POOLS + 3):
+        prs._record_ladder_evidence(
+            current_pools,
+            f"pool-{p}",
+            {"risk_policy_id": "rp-1", "risk_policy_version": "2.0", "risk_policy_digest": "a" * 64},
+            "2026-12-01T01:00:00Z",
+            binding_id="rtb-0",
+        )
+    assert len(current_pools[prs.LADDER_EVIDENCE_KEY]) == prs._MAX_LADDER_EVIDENCE_POOLS
+    assert current_pools["capital_pool_id"] in current_pools[prs.LADDER_EVIDENCE_KEY]
+
+    # Capped refs and capped tracked bindings fail closed in drawdown_ladder_history.
+    summary_capped = {
+        "capital_pool_id": "pool-0",
+        "runtime_binding_id": "rtb-cur",
+        "_retired_binding_ids": ["rtb-old"],
+        prs.ROWS_KEY: [
+            {
+                "as_of": "2026-12-16",
+                "pool_id": "pool-0",
+                "equity": 100000.0,
+                "drawdown_limit": 0.05,
+                "drawdown_warn_limit": 0.025,
+                "ladder_state": "normal",
+            }
+        ],
+        prs.LADDER_EVIDENCE_KEY: {"pool-0": entry},
+    }
+    hist_capped = prs.drawdown_ladder_history(summary_capped)
+    assert hist_capped["history_complete"] is False
+    assert hist_capped["pre_ladder_policy_refs"] is None
