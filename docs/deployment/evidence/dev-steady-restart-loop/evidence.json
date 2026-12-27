@@ -2,8 +2,8 @@
   "schema_version": 1,
   "task_id": "DEV-FIX-0C8804CE2FFDCE85",
   "shared_issue": "dev-steady-restart-loop",
-  "phase": "diagnosis_and_reproduction_pending_artifact_contract",
-  "recorded_at_utc": "2026-12-27T12:47:02Z",
+  "phase": "fix_implemented_ready_for_review",
+  "recorded_at_utc": "2026-12-27T18:11:17Z",
   "originating_task": {
     "task_id": "OPS-MGMT-CROSS-PAGE-INVARIANT-PROBE-20261226",
     "pr": 9434,
@@ -129,12 +129,36 @@
       "sample_gap_seconds": 93,
       "steady_service_restart_loop": {}
     },
-    "current_origin_dev_sha": "f4272c0db8172c3a1569a8ea9e08d1e9d7375c94",
+    "current_origin_dev_sha": "5315764898cc80fc6b2aff7c9a87c3c23392d626",
     "openclaw_or_steady_diff_since_5f9ac7b7_to_51462e21": [],
     "openclaw_or_steady_diff_since_51462e21_to_origin_dev": [],
     "in_flight_pr_or_task": null,
     "checked_open_prs_count": 17,
-    "defect_still_present_on_dev": true
+    "defect_still_present_on_dev": false,
+    "latest_completed_nonprod_deploy_run_id": 52115169118,
+    "latest_completed_nonprod_deploy": {
+      "run_id": 52115169118,
+      "created_at": "2026-12-27T13:24:28Z",
+      "updated_at": "2026-12-27T14:47:55Z",
+      "conclusion": "success",
+      "backend_sha": "b9672a7477c6f9f4eabbe8cbcb8bbcc8c2ca300a",
+      "frontend_sha": "91e071b93186dc932bc6e6c7d22c42aea69dd845",
+      "openclaw_gateway_before_configure_peak_bytes": 667492352,
+      "openclaw_gateway_after_configure_peak_bytes": 469123072,
+      "sample_gap_seconds": 93,
+      "steady_service_restart_loop": {},
+      "interpretation": "Intermittent load-dependent OOM under 1280m limit; did not fix DEV_MEM_LIMIT_OPENCLAW_GATEWAY."
+    },
+    "latest_queued_nonprod_deploy_run_id": 52143275687,
+    "latest_queued_nonprod_deploy": {
+      "run_id": 52143275687,
+      "created_at": "2026-12-27T17:13:26Z",
+      "status": "queued",
+      "backend_sha": "1c0f69fc9c6f1869e6a21709be0df7bd716d3bf7",
+      "frontend_sha": "91e071b93186dc932bc6e6c7d22c42aea69dd845"
+    },
+    "defect_still_present_on_dev_before_fix": true,
+    "defect_status_note": "DEV_MEM_LIMIT_OPENCLAW_GATEWAY was still 1280m on origin/dev (5315764898cc80fc6b2aff7c9a87c3c23392d626) with no competing open PR; fixed on task/DEV-FIX-0C8804CE2FFDCE85 pending review and merge."
   },
   "hosted_storage_budget_measurements": [
     {
@@ -314,6 +338,76 @@
   ],
   "handoff_for_originating_task": {
     "task_id": "OPS-MGMT-CROSS-PAGE-INVARIANT-PROBE-20261226",
-    "instruction": "Retain PR #9434 (merge f4272c0db8172c3a1569a8ea9e08d1e9d7375c94) untouched. After DEV-FIX-0C8804CE2FFDCE85 receives artifact-contract approval, lands on dev, and is included in the next dev release cut, resume the hosted verdict for OPS-MGMT-CROSS-PAGE-INVARIANT-PROBE-20261226 on that release."
+    "instruction": "Retain PR #9434 (merge f4272c0db8172c3a1569a8ea9e08d1e9d7375c94) untouched. After DEV-FIX-0C8804CE2FFDCE85 merges to dev and is included in the next dev release cut, resume the hosted verdict for OPS-MGMT-CROSS-PAGE-INVARIANT-PROBE-20261226 on that release."
+  },
+  "base_dev_sha": "5315764898cc80fc6b2aff7c9a87c3c23392d626",
+  "limit": {
+    "service": "openclaw-gateway",
+    "env_var": "DEV_MEM_LIMIT_OPENCLAW_GATEWAY",
+    "old_limit": "1280m",
+    "old_limit_mib": 1280,
+    "limit": "2g",
+    "limit_mib": 2048,
+    "added_mib": 768,
+    "min_ratio": 1.5,
+    "measured_post_pr9317_max_peak_bytes": 1109975040,
+    "measured_post_pr9317_max_peak_mib": 1058.55,
+    "measured_post_pr9317_run_id": 51905079269,
+    "second_measured_post_pr9317_peak_bytes": 1090088960,
+    "second_measured_post_pr9317_peak_mib": 1039.59,
+    "second_measured_post_pr9317_run_id": 52093452108,
+    "hosted_available_bytes": 18264584192,
+    "hosted_available_mib": 17418.46,
+    "effective_root_sum_limits_mib": 88832,
+    "host_total_mib": 32086,
+    "overcommit_ratio": "2.77x"
+  },
+  "fix_applied": {
+    "summary": "Raised DEV_MEM_LIMIT_OPENCLAW_GATEWAY default in docker-compose.yml from 1280m to 2g (2048 MiB, 1.93x post-PR-#9317 max peak of 1058.55 MiB), updated dev-container-memory-budget.md (effective root sum 88832 MiB = 2.77x host RAM), added compose memory-limit and steady restart-loop regression tests, and kept the historic 2026-11-17 evidence JSON immutable.",
+    "steady_check_relaxed": false,
+    "hosted_mutated": false,
+    "all_compose_occurrences_checked": [
+      "docker-compose.yml (updated 1280m -> 2g)",
+      "docker-compose.staging-full.yml (extends docker-compose.yml, no DEV_MEM_LIMIT_ override, untouched)"
+    ],
+    "modified_files": [
+      "docker-compose.yml",
+      "docs/deployment/dev-container-memory-budget.md",
+      "scripts/test_compose_memory_limits.py",
+      "scripts/test_dev_steady_state_rows.py",
+      "docs/deployment/evidence/DEV-FIX-0C8804CE2FFDCE85/evidence.json",
+      "docs/deployment/evidence/dev-steady-restart-loop/evidence.json"
+    ]
+  },
+  "verification": {
+    "status": "passed",
+    "recorded_at_utc": "2026-12-27T18:12:25Z",
+    "commands": [
+      {
+        "command": "python3 scripts/dev/provision_python_distribution.py",
+        "exit_code": 0,
+        "result": "provisioned .venv-pantheon/bin/python3 from $PANTHEON_DEPENDENCY_PYTHON"
+      },
+      {
+        "command": ".venv-pantheon/bin/python3 -m pytest -q scripts/test_compose_memory_limits.py scripts/test_dev_steady_state_rows.py scripts/test_current_l12_compose_wiring.py scripts/test_deploy_nonprod_env_parity.py scripts/test_persona_tool_mcp_runtime_compose_contract.py",
+        "exit_code": 0,
+        "result": "58 passed in 15.55s"
+      },
+      {
+        "command": "docker compose -f docker-compose.yml --profile root config --quiet",
+        "exit_code": 0,
+        "result": "valid"
+      },
+      {
+        "command": "docker compose -f docker-compose.yml --profile root config --format json (openclaw-gateway mem_limit)",
+        "exit_code": 0,
+        "result": "2147483648 bytes (2g)"
+      },
+      {
+        "command": "git diff --check",
+        "exit_code": 0,
+        "result": "clean"
+      }
+    ]
   }
 }
