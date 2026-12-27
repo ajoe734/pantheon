@@ -1286,6 +1286,7 @@ ACTION_PAGE_SIZE = 8
 ACTION_REVIEW_PAGE_SIZE = 1
 ACTION_EVIDENCE_REFS = 8
 ACTION_SNAPSHOT_MAX_BYTES = 8192
+ACTION_ASSIGNMENT_MAX_BYTES = 16384
 ACTION_STATES = frozenset({"open", "in_progress", "waiting_for_input", "submitted", "returned", "accepted", "superseded"})
 
 
@@ -1336,7 +1337,65 @@ def _ticket_receipt(reply: Mapping[str, Any], tenant: str, *, origin: Mapping[st
     return dict(reply)
 
 
-def action_snapshot(ticket: Mapping[str, Any]) -> dict[str, Any]:
+def _action_ticket_downstream(ticket_id: str) -> dict[str, str]:
+    """Build the bounded downstream pointer for an already-verified ticket identity."""
+    if not isinstance(ticket_id, str) or not ticket_id.strip() or len(ticket_id) > 256:
+        raise MeetingOutputRoutingError("research_owner_missing_or_invalid_ticket_receipt", status_code=502)
+    return {
+        "target": "research_tickets",
+        "id": ticket_id,
+        "href": "/api/v1/research/tickets/" + urllib.parse.quote(ticket_id, safe=""),
+    }
+
+
+def _snapshot_bytes(payload: Any) -> int:
+    return len(json.dumps(payload, ensure_ascii=True).encode())
+
+
+def _compact_action_snapshot(row: dict[str, Any]) -> dict[str, Any]:
+    if _snapshot_bytes(row) > ACTION_SNAPSHOT_MAX_BYTES:
+        # Omit non-essential long prose first so legal review/request text cannot
+        # hide complete evidence_refs on immutable tickets.
+        candidates: list[tuple[int, int, str]] = []
+        review = row.get("review_decision")
+        if isinstance(review, Mapping) and "reason" in review:
+            candidates.append((-_snapshot_bytes(review["reason"]), 0, "review_decision_reason"))
+        request = row.get("input_request")
+        if isinstance(request, Mapping) and "reason" in request:
+            candidates.append((-_snapshot_bytes(request["reason"]), 1, "input_request_reason"))
+        if row.get("deliverable"):
+            candidates.append((-_snapshot_bytes(row["deliverable"]), 2, "deliverable"))
+        for _, _, field in sorted(candidates):
+            if _snapshot_bytes(row) <= ACTION_SNAPSHOT_MAX_BYTES:
+                break
+            next_row = copy.deepcopy(row)
+            if field == "review_decision_reason":
+                next_row["review_decision"].pop("reason", None)
+                next_row["review_decision"]["reason_omitted"] = True
+            elif field == "input_request_reason":
+                next_row["input_request"].pop("reason", None)
+                next_row["input_request"]["reason_omitted"] = True
+            elif field == "deliverable":
+                next_row["deliverable"] = None
+                next_row["deliverable_omitted"] = True
+            if _snapshot_bytes(next_row) < _snapshot_bytes(row):
+                row = next_row
+    if _snapshot_bytes(row) > ACTION_SNAPSHOT_MAX_BYTES:
+        # Preserve identity, criteria and continuation link; never pretend omitted evidence was read.
+        row.update(evidence_refs=[], review_decision=None, input_request=None, evidence_omitted=True)
+        if "evidence_available" in row:
+            row["evidence_available"] = False
+    if _snapshot_bytes(row) > ACTION_SNAPSHOT_MAX_BYTES:
+        raise MeetingOutputRoutingError("research_ticket_projection_exceeds_budget", status_code=502)
+    return row
+
+
+def action_snapshot(
+    ticket: Mapping[str, Any],
+    *,
+    named_original: bool = False,
+    evidence_available: bool | None = None,
+) -> dict[str, Any]:
     """Bound the minutes projection; full history and evidence stay at Research."""
     origin = dict(ticket.get("meeting_action") or {})
     tid = str(ticket["ticket_id"])
@@ -1348,19 +1407,18 @@ def action_snapshot(ticket: Mapping[str, Any]) -> dict[str, Any]:
            "revision": ticket.get("revision"), "required_actor": ticket.get("required_actor"),
            "updated_at": ticket.get("updated_at"), "submitted_at": ticket.get("submitted_at"),
            "reviewed_at": ticket.get("reviewed_at"), "evidence_refs": list(ticket.get("evidence_refs") or [])[:ACTION_EVIDENCE_REFS],
-           "review_decision": ticket.get("review_decision"), "input_request": ticket.get("input_request"),
-           "downstream": {"target": "research_tickets", "id": tid,
-                          "href": "/api/v1/research/tickets/" + urllib.parse.quote(tid, safe="")}}
+           "review_decision": copy.deepcopy(ticket.get("review_decision")),
+           "input_request": copy.deepcopy(ticket.get("input_request")),
+           "downstream": _action_ticket_downstream(tid)}
     if "required_data" in origin:
         row["required_data"] = copy.deepcopy(origin["required_data"])
     due = origin.get("due_at")
     row["overdue"] = bool(due and str(due) < _iso(_utc_now()) and row["state"] not in {"accepted", "superseded"})
-    if len(json.dumps(row, ensure_ascii=True).encode()) > ACTION_SNAPSHOT_MAX_BYTES:
-        # Preserve identity, criteria and continuation link; never pretend omitted evidence was read.
-        row.update(evidence_refs=[], review_decision=None, input_request=None, evidence_omitted=True)
-    if len(json.dumps(row, ensure_ascii=True).encode()) > ACTION_SNAPSHOT_MAX_BYTES:
-        raise MeetingOutputRoutingError("research_ticket_projection_exceeds_budget", status_code=502)
-    return row
+    if named_original:
+        row["named_original"] = True
+    if evidence_available is not None:
+        row["evidence_available"] = bool(evidence_available)
+    return _compact_action_snapshot(row)
 
 
 SOURCE_IDENTITY_FIELDS = ("kind", "artifact_id", "checksum", "meeting_id", "case_file_id")
@@ -1784,7 +1842,18 @@ def read_same_meeting_waited_ticket(
     if expected_revision is not None and rev != expected_revision:
         return {"status": "unavailable", "reason": "waited_ticket_revision_mismatch", "revision": rev, "ticket_id": clean_tid}
 
-    snapshot = action_snapshot(ticket)
+    try:
+        snapshot = action_snapshot(ticket, evidence_available=True)
+    except Exception as exc:
+        reason = str(exc) if isinstance(exc, MeetingOutputRoutingError) else type(exc).__name__
+        return {"status": "unavailable", "reason": reason, "revision": rev, "ticket_id": clean_tid}
+    if snapshot.get("evidence_omitted"):
+        return {
+            "status": "unavailable",
+            "reason": "research_ticket_projection_exceeds_budget",
+            "revision": rev,
+            "ticket_id": clean_tid,
+        }
     refs = snapshot.get("evidence_refs") or []
     if not refs:
         return {"status": "unavailable", "reason": "waited_ticket_no_submitted_evidence", "revision": rev, "ticket_id": clean_tid}
@@ -1834,7 +1903,6 @@ def read_same_meeting_waited_ticket(
             "checksum": checksum,
             "tenant_id": tenant,
         })
-    snapshot["evidence_available"] = True
     return {
         "status": "ok",
         "ticket_id": clean_tid,
@@ -1873,8 +1941,16 @@ def _read_named_original(meeting: Mapping[str, Any], series: Mapping[str, Any], 
     elif expected is not None and ticket.get("revision") != expected:
         receipt.update(status="unavailable", reason="named_original_revision_changed")
     else:
-        snapshot = action_snapshot(ticket)
-        snapshot["named_original"] = True
+        try:
+            snapshot = action_snapshot(
+                ticket,
+                named_original=True,
+                evidence_available=bool(ticket.get("evidence_refs")),
+            )
+        except Exception as exc:
+            reason = str(exc) if isinstance(exc, MeetingOutputRoutingError) else type(exc).__name__
+            receipt.update(status="unavailable", reason=reason)
+            return receipt
         receipt.update(status="ok", _snapshot=snapshot)
     return receipt
 
@@ -1892,15 +1968,26 @@ def read_meeting_actions(meeting: Mapping[str, Any], *, transport: HttpTransport
         return {"status": "unavailable", "reason": "stable_series_unavailable", "items": [], "pages": {}}
     tenant = str(meeting["tenant_id"])
     pages, items, failures = {}, [], []
+    item_lanes: dict[int, str] = {}
     scan = meeting.get("action_review_scan") or {}
-    tokens = scan.get("page_tokens") or {}
+    raw_tokens = scan.get("page_tokens") if isinstance(scan.get("page_tokens"), Mapping) else {}
+    tokens: dict[str, Any] = {}
+    for independent_lane in ("outstanding", "submitted"):
+        if raw_tokens.get(independent_lane) is not None:
+            tokens[independent_lane] = raw_tokens[independent_lane]
     started_at = scan.get("started_at")
-    if not started_at:
-        # A legacy/external cursor has no safe scan boundary. Restart it rather
-        # than advancing a watermark past updates behind that cursor.
-        tokens = {}
+    if started_at:
+        if raw_tokens.get("reviewed") is not None:
+            tokens["reviewed"] = raw_tokens["reviewed"]
+        prior_evidence_failed = bool(scan.get("evidence_failed"))
+    else:
+        # A legacy/external reviewed cursor has no safe scan boundary. Restart
+        # the reviewed lane rather than advancing a watermark past updates
+        # behind that cursor; independent lanes carry no watermark.
         started_at = _iso(_utc_now())
-    completed = set(scan.get("completed_lanes") or []) if scan.get("started_at") else set()
+        prior_evidence_failed = False
+    # Ignore any legacy persisted completed_lanes: a lane that was empty in an
+    # earlier meeting can receive new submissions/returns before the next one.
     named_original = _read_named_original(meeting, series, tenant, transport)
     named_id = None
     if named_original:
@@ -1911,16 +1998,13 @@ def read_meeting_actions(meeting: Mapping[str, Any], *, transport: HttpTransport
             failures.append(str(named_original.get("reason") or "named_original_unavailable"))
     for lane, states in (("outstanding", "open,in_progress,waiting_for_input,returned"),
                          ("submitted", "submitted"), ("reviewed", "accepted")):
-        if lane in completed:
-            pages[lane] = {"status": "ok", "has_more": False, "returned": 0}
-            continue
         query = {"meeting_linked": "true", "meeting_type": series["meeting_type"],
                  "subject_ref": series["subject_ref"], "action_state": states, "page_size": ACTION_REVIEW_PAGE_SIZE}
         if lane == "reviewed" and meeting.get("previous_action_review_at"):
             query["updated_after"] = meeting["previous_action_review_at"]
-        if isinstance(tokens, Mapping) and tokens.get(lane):
-            if not isinstance(tokens[lane], str) or len(tokens[lane]) > 128:
-                pages[lane] = {"status": "unavailable", "reason": "invalid_continuation_token"}
+        if tokens.get(lane) is not None:
+            if not isinstance(tokens[lane], str) or not tokens[lane] or len(tokens[lane]) > 128:
+                pages[lane] = {"status": "unavailable", "reason": "invalid_continuation_token", "reset_cursor": True}
                 failures.append("invalid_continuation_token")
                 continue
             query["page_token"] = tokens[lane]
@@ -1933,30 +2017,106 @@ def read_meeting_actions(meeting: Mapping[str, Any], *, transport: HttpTransport
             next_token = info.get("next_page_token")
             if next_token is not None and (not isinstance(next_token, str) or not next_token or len(next_token) > 128):
                 raise MeetingOutputRoutingError("research_owner_invalid_continuation_token", status_code=502)
+            validated_tickets = [_ticket_receipt(raw, tenant, origin=series) for raw in rows]
             page_items = []
-            for raw in rows:
-                ticket = _ticket_receipt(raw, tenant, origin=series)
+            unread_tickets = []
+            for ticket in validated_tickets:
                 if (ticket["meeting_action"].get("meeting_id") != meeting.get("meeting_id")
                         and ticket["ticket_id"] != named_id):
-                    page_items.append(action_snapshot(ticket))
+                    try:
+                        snapshot = action_snapshot(
+                            ticket,
+                            evidence_available=bool(ticket.get("evidence_refs")),
+                        )
+                        item_lanes[id(snapshot)] = lane
+                        page_items.append(snapshot)
+                    except MeetingOutputRoutingError as exc:
+                        if str(exc) != "research_ticket_projection_exceeds_budget":
+                            raise
+                        reason = str(exc)
+                        unread_tickets.append({
+                            "ticket_id": ticket["ticket_id"],
+                            "state": ticket["action_state"],
+                            "revision": ticket["revision"],
+                            "reason": reason,
+                        })
+                        failures.append(reason)
             items.extend(page_items)
-            pages[lane] = {"status": "ok", "next_page_token": info.get("next_page_token"),
-                           "has_more": bool(info.get("next_page_token")), "returned": len(page_items),
-                           "owner_query": query}
+            page_entry: dict[str, Any] = {
+                "status": "degraded" if unread_tickets else "ok",
+                "next_page_token": next_token,
+                "has_more": bool(next_token),
+                "returned": len(page_items),
+                "owner_query": query,
+            }
+            if unread_tickets:
+                page_entry["reason"] = unread_tickets[0]["reason"]
+                page_entry["unread_tickets"] = unread_tickets
+            pages[lane] = page_entry
         except Exception as exc:
+            status_code = getattr(exc, "status_code", None)
             reason = str(exc) if isinstance(exc, MeetingOutputRoutingError) else type(exc).__name__
             failures.append(reason)
-            pages[lane] = {"status": "denied" if getattr(exc, "status_code", None) in {401, 403} else "unavailable",
-                           "reason": reason, "owner_query": query}
+            page_error: dict[str, Any] = {
+                "status": "denied" if status_code in {401, 403} else "unavailable",
+                "reason": reason,
+                "owner_query": query,
+            }
+            if query.get("page_token") and status_code == 400:
+                page_error["reset_cursor"] = True
+            pages[lane] = page_error
+    def _mark_evidence_unavailable(item: dict[str, Any]) -> bool:
+        item["evidence_available"] = False
+        if _snapshot_bytes(item) <= ACTION_SNAPSHOT_MAX_BYTES:
+            return True
+        try:
+            compacted = _compact_action_snapshot(copy.deepcopy(item))
+        except MeetingOutputRoutingError as exc:
+            if str(exc) != "research_ticket_projection_exceeds_budget":
+                raise
+            return False
+        item.clear()
+        item.update(compacted)
+        return True
+
+    def _isolate_overflow_item(
+        item: dict[str, Any],
+        *,
+        reason: str = "research_ticket_projection_exceeds_budget",
+    ) -> None:
+        items[:] = [row for row in items if row is not item]
+        failures.append(reason)
+        if item.get("named_original"):
+            if isinstance(named_original, dict) and named_original.get("status") == "ok":
+                named_original.update(status="unavailable", reason=reason)
+            return
+        item_lane = item_lanes.get(id(item))
+        if item_lane and isinstance(pages.get(item_lane), dict):
+            page_entry = pages[item_lane]
+            page_entry["status"] = "degraded"
+            page_entry.setdefault("reason", reason)
+            page_entry["returned"] = max(0, int(page_entry.get("returned") or 0) - 1)
+            unread = list(page_entry.get("unread_tickets") or [])
+            unread.append({
+                "ticket_id": item["ticket_id"],
+                "state": item["state"],
+                "revision": item["revision"],
+                "reason": reason,
+            })
+            page_entry["unread_tickets"] = unread
+
     # Each lane has an independent eight-read allocation. No ticket is deferred
     # merely because another lane used its allocation; at most 24 owner reads.
     evidence = []
     source_meetings, source_tickets = {}, {}
+    overflow_items: list[dict[str, Any]] = []
     for item in sorted(items, key=lambda a: (not a.get("named_original"), a["state"] != "submitted")):
-        refs = item.get("evidence_refs") or []
-        item["evidence_available"] = bool(refs)
+        refs = list(item.get("evidence_refs") or [])
+        if not refs or item.get("evidence_omitted"):
+            item["evidence_available"] = False
         if item["state"] not in {"submitted", "accepted", "returned"}:
             continue
+        evidence_failed = False
         for ref in refs:
             status = "unavailable"
             record = {"action_id": item["action_id"], "artifact_id": ref.get("artifact_id"), "status": status}
@@ -2004,24 +2164,93 @@ def read_meeting_actions(meeting: Mapping[str, Any], *, transport: HttpTransport
                     record["source_evidence"] = sources
                     record["source_status"] = "ok" if all(r["status"] == "ok" for r in sources) else "partial"
             except Exception as exc:
+                evidence_failed = True
                 item["evidence_available"] = False
+                if record.get("status") == "ok" and "source_status" not in record:
+                    record["source_status"] = "unavailable"
                 record["reason"] = str(exc) if isinstance(exc, MeetingOutputRoutingError) else type(exc).__name__
             evidence.append(record)
+        if evidence_failed and not _mark_evidence_unavailable(item):
+            overflow_items.append(item)
+    for item in overflow_items:
+        _isolate_overflow_item(item)
     result = {"status": "degraded" if failures and items else "unavailable" if failures else "ok",
               "items": items, "pages": pages, "evidence": evidence,
               **({"named_original": named_original} if named_original else {}),
-              "scan": {"started_at": started_at, "page_tokens": dict(tokens),
-                       "completed_lanes": sorted(completed),
-                       "evidence_failed": bool(scan.get("evidence_failed")) if scan.get("started_at") else False}}
-    if len(json.dumps(result).encode()) > _SHARED_ACTION_CONTEXT_BUDGET_BYTES:
+              "scan": {"started_at": started_at,
+                       "page_tokens": {lane: tok for lane, tok in tokens.items() if tok is not None},
+                       "completed_lanes": [],
+                       "evidence_failed": prior_evidence_failed}}
+    def _strip_evidence_record_for_budget(record: dict[str, Any]) -> bool:
+        if (
+            "content" not in record
+            and "source_evidence" not in record
+            and record.get("status") != "ok"
+        ):
+            return False
+        had_source = ("source_evidence" in record) or ("source_status" in record)
+        record.pop("content", None)
+        record.pop("source_evidence", None)
+        if had_source:
+            record["source_status"] = "unavailable"
+        record["status"] = "unavailable"
+        if not record.get("reason"):
+            record["reason"] = "shared_action_context_byte_budget"
+        return True
+
+    def _item_degrade_order(item: Mapping[str, Any]) -> tuple[int, int]:
+        if item.get("named_original"):
+            return (3 if item.get("state") == "submitted" else 2, 0)
+        if item.get("state") == "submitted":
+            return (1, 0)
+        if item.get("state") == "returned":
+            return (0, 1)
+        return (0, 0)
+
+    def _sync_degraded_status() -> None:
+        result["status"] = "degraded" if items else "unavailable"
+
+    if _snapshot_bytes(result) > _SHARED_ACTION_CONTEXT_BUDGET_BYTES:
+        _sync_degraded_status()
+        # Stage 1: reclaim bytes from orphan records of already-isolated items.
+        live_action_ids = {row["action_id"] for row in items}
         for record in evidence:
-            record.pop("content", None)
-            record.update(status="unavailable", reason="shared_action_context_byte_budget")
-        for item in items:
-            item["evidence_available"] = False
-        if isinstance(named_original, dict) and named_original.get("status") == "ok":
-            named_original.update(status="unavailable", reason="shared_action_context_byte_budget")
-        result["status"] = "degraded"
+            if record.get("action_id") not in live_action_ids:
+                _strip_evidence_record_for_budget(record)
+        # Stage 2: progressively degrade lowest-priority tickets first.
+        for item in sorted(list(items), key=_item_degrade_order):
+            if _snapshot_bytes(result) <= _SHARED_ACTION_CONTEXT_BUDGET_BYTES:
+                break
+            stripped = False
+            for record in evidence:
+                if record.get("action_id") == item["action_id"]:
+                    if _strip_evidence_record_for_budget(record):
+                        stripped = True
+            if not stripped:
+                continue
+            if not _mark_evidence_unavailable(item):
+                _isolate_overflow_item(item, reason="shared_action_context_byte_budget")
+                _sync_degraded_status()
+            if (
+                item.get("named_original")
+                and isinstance(named_original, dict)
+                and named_original.get("status") == "ok"
+            ):
+                named_original.update(status="unavailable", reason="shared_action_context_byte_budget")
+        # Stage 3: final total-size safety enforcement.
+        if _snapshot_bytes(result) > _SHARED_ACTION_CONTEXT_BUDGET_BYTES:
+            for record in evidence:
+                _strip_evidence_record_for_budget(record)
+            for item in sorted(list(items), key=_item_degrade_order):
+                if _snapshot_bytes(result) <= _SHARED_ACTION_CONTEXT_BUDGET_BYTES:
+                    break
+                item_aid = item["action_id"]
+                evidence[:] = [r for r in evidence if r.get("action_id") != item_aid]
+                _isolate_overflow_item(item, reason="shared_action_context_byte_budget")
+                _sync_degraded_status()
+        if _snapshot_bytes(result) > _SHARED_ACTION_CONTEXT_BUDGET_BYTES and evidence:
+            evidence.clear()
+        _sync_degraded_status()
     return result
 
 
@@ -2047,6 +2276,281 @@ def action_source_identity_error(source: Any, meeting: Mapping[str, Any]) -> str
     return None
 
 
+def is_visible_meeting_case_item(
+    item: Mapping[str, Any],
+    case_file: Mapping[str, Any],
+    tenant: Any,
+    *,
+    allow_meeting_action: bool = False,
+) -> bool:
+    """Return True iff a case-file item may be echoed under tenant, privacy, and status rules."""
+    if not isinstance(item, Mapping):
+        return False
+    if str(item.get("status") or "").strip().lower() in {"unavailable", "denied", "missing", "error"}:
+        return False
+    subject = case_file.get("subject") if isinstance(case_file.get("subject"), Mapping) else {}
+    subject_fields = item.get("subject_fields") if isinstance(item.get("subject_fields"), Mapping) else {}
+    for value in (case_file, subject, item, subject_fields):
+        if not isinstance(value, Mapping):
+            continue
+        if tenant is not None and value.get("tenant_id", tenant) != tenant:
+            return False
+        if (
+            value.get("memory_layer") == "persona_private"
+            or value.get("relevance_scope") == "persona_private"
+            or value.get("visibility") == "private"
+            or value.get("visibility_scope") == "private"
+            or value.get("private") is True
+            or value.get("is_test") is True
+            or value.get("test_only") is True
+            or value.get("data_origin") in {"test", "fixture", "synthetic"}
+        ):
+            return False
+    if (
+        item.get("source_owner") == "memory"
+        and item.get("memory_layer") != "institutional"
+        and item.get("relevance_scope") != "persona_and_committee"
+    ):
+        return False
+    if not allow_meeting_action and (
+        item.get("kind") in {"meeting_action_ticket", "meeting_action_result"}
+        or item.get("source_kind") == "meeting_action"
+        or str(item.get("item_id") or "").strip().startswith(
+            ("meeting_action:", "facts:meeting_action_ticket:", "facts:meeting_action_result:")
+        )
+    ):
+        return False
+    return True
+
+
+def _prior_work_refusal_refs(meeting: Mapping[str, Any]) -> tuple[set[str], set[str]]:
+    """Return all prior-action case item IDs and ticket/action IDs for strict refusal detection."""
+    prior_identities = {
+        row[key]
+        for row in meeting.get("prior_actions") or []
+        if isinstance(row, Mapping)
+        for key in ("action_id", "ticket_id")
+        if isinstance(row.get(key), str) and row[key]
+    }
+    prior_action_item_ids: set[str] = set()
+    case_file = meeting.get("case_file")
+    if isinstance(case_file, Mapping) and isinstance(case_file.get("groups"), Mapping):
+        for group in case_file["groups"].values():
+            if not isinstance(group, Mapping):
+                continue
+            for item in group.get("items") or []:
+                if not isinstance(item, Mapping):
+                    continue
+                raw_iid = item.get("item_id")
+                if not isinstance(raw_iid, str) or not raw_iid.strip():
+                    continue
+                if (
+                    item.get("kind") in {"meeting_action_ticket", "meeting_action_result"}
+                    or item.get("source_kind") == "meeting_action"
+                ):
+                    prior_action_item_ids.add(raw_iid)
+                    prior_action_item_ids.add(raw_iid.strip())
+    return prior_action_item_ids, prior_identities
+
+
+def prior_work_visible_refs(
+    meeting: Mapping[str, Any],
+    *,
+    screened_case_file: Mapping[str, Any] | None = None,
+    blocked_aliases: set[str] | frozenset[str] | None = None,
+) -> tuple[set[str], set[str]]:
+    """Return screened prior-action case item IDs and legal ticket/action IDs safe to echo."""
+    tenant = meeting.get("tenant_id")
+    blocked = set(blocked_aliases or ())
+    prior_identities: set[str] = set()
+    for row in meeting.get("prior_actions") or []:
+        if not isinstance(row, Mapping):
+            continue
+        if tenant is not None and row.get("tenant_id", tenant) != tenant:
+            continue
+        if str(row.get("status") or "").strip().lower() in {"unavailable", "denied", "missing", "error"}:
+            continue
+        if (
+            row.get("visibility") == "private"
+            or row.get("visibility_scope") == "private"
+            or row.get("private") is True
+            or row.get("memory_layer") == "persona_private"
+            or row.get("relevance_scope") == "persona_private"
+            or row.get("is_test") is True
+            or row.get("test_only") is True
+            or row.get("data_origin") in {"test", "fixture", "synthetic"}
+        ):
+            continue
+        for key in ("action_id", "ticket_id"):
+            val = row.get(key)
+            if isinstance(val, str) and val and val not in blocked:
+                prior_identities.add(val)
+    prior_action_item_ids: set[str] = set()
+    effective_case = screened_case_file if screened_case_file is not None else meeting.get("case_file")
+    if isinstance(effective_case, Mapping) and isinstance(effective_case.get("groups"), Mapping):
+        counts: dict[str, int] = {}
+        items_by_id: dict[str, Mapping[str, Any]] = {}
+        for group in effective_case["groups"].values():
+            if not isinstance(group, Mapping):
+                continue
+            for item in group.get("items") or []:
+                if not isinstance(item, Mapping):
+                    continue
+                raw_iid = item.get("item_id")
+                if not isinstance(raw_iid, str) or not raw_iid.strip():
+                    continue
+                counts[raw_iid] = counts.get(raw_iid, 0) + 1
+                items_by_id[raw_iid] = item
+        for raw_iid, count in counts.items():
+            if count != 1 or raw_iid in blocked or raw_iid.strip() in blocked:
+                continue
+            item = items_by_id[raw_iid]
+            if (
+                (
+                    item.get("kind") in {"meeting_action_ticket", "meeting_action_result"}
+                    or item.get("source_kind") == "meeting_action"
+                )
+                and is_visible_meeting_case_item(item, effective_case, tenant, allow_meeting_action=True)
+            ):
+                prior_action_item_ids.add(raw_iid)
+    return prior_action_item_ids, prior_identities
+
+
+def partition_action_source_refs(refs: Any, meeting: Mapping[str, Any]) -> tuple[list[str], list[str]]:
+    """Split source_refs into ordered, deduplicated ``(prior_work_refs, non_prior_refs)``."""
+    if not isinstance(refs, list):
+        return [], []
+    prior_action_item_ids, prior_identities = _prior_work_refusal_refs(meeting)
+    exact_case_item_ids: set[str] = set()
+    case_file = meeting.get("case_file")
+    if isinstance(case_file, Mapping) and isinstance(case_file.get("groups"), Mapping):
+        for group in case_file["groups"].values():
+            if not isinstance(group, Mapping):
+                continue
+            for item in group.get("items") or []:
+                if not isinstance(item, Mapping):
+                    continue
+                raw_iid = item.get("item_id")
+                if isinstance(raw_iid, str) and raw_iid.strip():
+                    exact_case_item_ids.add(raw_iid)
+    prior_refs: list[str] = []
+    non_prior_refs: list[str] = []
+    seen: set[str] = set()
+    for raw_ref in refs:
+        if not isinstance(raw_ref, str):
+            continue
+        stripped = raw_ref.strip()
+        if not stripped:
+            continue
+        is_prior = (
+            stripped.startswith(("meeting_action:", "facts:meeting_action_ticket:", "facts:meeting_action_result:"))
+            or raw_ref in prior_action_item_ids
+            or stripped in prior_action_item_ids
+            or stripped in prior_identities
+            or bool(re.fullmatch(r"rt-action-[0-9a-f]{32}", stripped))
+        )
+        ref = raw_ref if raw_ref in exact_case_item_ids else stripped
+        if ref in seen:
+            continue
+        seen.add(ref)
+        if is_prior:
+            prior_refs.append(ref)
+        else:
+            non_prior_refs.append(ref)
+    return prior_refs, non_prior_refs
+
+
+def action_source_refs_error(refs: Any, meeting: Mapping[str, Any]) -> str | None:
+    """Reject prior meeting-action / ticket references used as new-action source support.
+
+    Prior work remains citable for discussion, relation tracking, and
+    ``action_reviews`` corroboration. New executable Research tickets require
+    independent shared case-file items because ``public_meeting_source`` refuses
+    prior work with ``prior_submission_not_source_support``.
+    """
+    prior_refs, _ = partition_action_source_refs(refs, meeting)
+    return "prior_submission_not_source_support" if prior_refs else None
+
+
+def build_meeting_action_ticket_body(
+    action: Mapping[str, Any],
+    meeting: Mapping[str, Any],
+) -> dict[str, Any]:
+    """Build the exact Research ticket POST payload for an adopted meeting action."""
+    mid = str(meeting.get("meeting_id") or "")
+    source = action["source_action_id"]
+    series = meeting.get("meeting_series") or {}
+    origin = {
+        "meeting_id": mid,
+        "source_action_id": source,
+        **series,
+        "assignee_kind": action["assignee_kind"],
+        "deliverable": action["deliverable"],
+        "acceptance_criterion": action["acceptance_criterion"],
+        "reviewer_id": "consultation-svc",
+        "source_refs": action["source_refs"],
+    }
+    for field in ("due_at", "next_review", "required_data"):
+        if action.get(field) or (field == "required_data" and field in action):
+            origin[field] = copy.deepcopy(action[field])
+    # Keep the reason in the existing ticket description for the normal
+    # owner list -> BFF Human Inbox path. Criterion/deliverable retain their
+    # structured origin fields; no separate human-task store is involved.
+    description = (
+        action["human_requirement"]
+        if action["assignee_kind"] == "human"
+        else action["acceptance_criterion"]
+    )
+    subject = action.get("subject")
+    title = (
+        subject.strip()
+        if isinstance(subject, str) and subject.strip() and len(subject) <= 120
+        else action["deliverable"][:256]
+    )
+    return {
+        "title": title,
+        "description": description,
+        "priority": "normal",
+        "owner": action["assignee"],
+        "meeting_action": origin,
+    }
+
+
+def action_assignment_body_size_bytes(
+    body: Mapping[str, Any],
+    tenant_id: str,
+) -> int:
+    """Return the Research 16 KiB assignment size after stripping ``title``.
+
+    ``_validate_adopted_actions`` already normalizes action fields before
+    freezing, while ``deliverable[:256]`` can still expose trailing whitespace
+    that Research strips in ``write_owner._create_meeting_ticket``. Keep the
+    wire POST ``body`` and legacy ledger ``request`` untouched.
+    """
+    title = body.get("title")
+    stripped_title = title.strip() if isinstance(title, str) else title
+    return len(json.dumps({**body, "tenant_id": str(tenant_id or ""), "title": stripped_title}).encode())
+
+
+def action_assignment_size_bytes(
+    action: Mapping[str, Any],
+    meeting: Mapping[str, Any],
+) -> int:
+    """Return the Research-normalized JSON-encoded assignment size including tenant_id."""
+    body = build_meeting_action_ticket_body(action, meeting)
+    return action_assignment_body_size_bytes(body, str(meeting.get("tenant_id") or ""))
+
+
+def action_assignment_budget_error(
+    action: Mapping[str, Any],
+    meeting: Mapping[str, Any],
+) -> str | None:
+    """Reject assignments whose exact Research create payload exceeds 16 KiB."""
+    if action_assignment_size_bytes(action, meeting) > ACTION_ASSIGNMENT_MAX_BYTES:
+        return "assignment_exceeds_budget"
+    return None
+
+
 def dispatch_meeting_actions(meeting: dict[str, Any], *, store_path: str | Path | None = None,
                              transport: HttpTransport | None = None) -> list[dict[str, Any]]:
     """Reserve work at its existing owner, with an unchanged source on ambiguous retries."""
@@ -2058,7 +2562,9 @@ def dispatch_meeting_actions(meeting: dict[str, Any], *, store_path: str | Path 
     results = []
     for action in actions:
         source = action.get("source_action_id")
-        error = action_source_identity_error(source, meeting)
+        error = action_source_identity_error(source, meeting) or action_source_refs_error(
+            action.get("source_refs"), meeting
+        )
         key = f"meeting-action:{tenant}:{mid}:{source}"
         saved = ledger.get(key) or {}
         if error and saved.get("receipt"):
@@ -2093,7 +2599,7 @@ def dispatch_meeting_actions(meeting: dict[str, Any], *, store_path: str | Path 
                     if ticket.get("owner") != saved["request"].get("owner"):
                         raise MeetingOutputRoutingError("research_owner_assignment_mismatch", status_code=502)
                     receipt = {"action_id": tid, "ticket_id": tid, "state": ticket["action_state"],
-                               "downstream": action_snapshot(ticket)["downstream"], "dispatch_error": None}
+                               "downstream": _action_ticket_downstream(tid), "dispatch_error": None}
                     ledger.put(key, {"request": saved["request"], "receipt": receipt})
                     action.update(receipt)
                     results.append(action)
@@ -2129,26 +2635,16 @@ def dispatch_meeting_actions(meeting: dict[str, Any], *, store_path: str | Path 
             action.update(copy.deepcopy(saved["receipt"]))
             results.append(action)
             continue
-        origin = {"meeting_id": mid, "source_action_id": source, **meeting["meeting_series"],
-                  "assignee_kind": action["assignee_kind"], "deliverable": action["deliverable"],
-                  "acceptance_criterion": action["acceptance_criterion"], "reviewer_id": "consultation-svc",
-                  "source_refs": action["source_refs"]}
-        for field in ("due_at", "next_review", "required_data"):
-            if action.get(field) or (field == "required_data" and field in action):
-                origin[field] = copy.deepcopy(action[field])
-        # Keep the reason in the existing ticket description for the normal
-        # owner list -> BFF Human Inbox path. Criterion/deliverable retain their
-        # structured origin fields; no separate human-task store is involved.
-        description = (action["human_requirement"] if action["assignee_kind"] == "human"
-                       else action["acceptance_criterion"])
-        subject = action.get("subject")
-        title = (subject.strip() if isinstance(subject, str) and subject.strip() and len(subject) <= 120
-                 else action["deliverable"][:256])
-        body = {"title": title, "description": description,
-                "priority": "normal", "owner": action["assignee"], "meeting_action": origin}
+        body = build_meeting_action_ticket_body(action, meeting)
+        origin = body["meeting_action"]
+        description = body["description"]
         # Keep the original request even after a process restart; divergent replay must fail at the owner.
         if saved.get("request") is not None and saved["request"] != body:
             raise ValueError("adopted action changed after dispatch attempt")
+        if action_assignment_body_size_bytes(body, tenant) > ACTION_ASSIGNMENT_MAX_BYTES:
+            action.update(state="rejected", rejection_reason="assignment_exceeds_budget", dispatch_error=None)
+            results.append(action)
+            continue
         ledger.put(key, {"request": body})
         try:
             ticket = _ticket_receipt(_action_request("POST", "/api/research/tickets", tenant, body,
@@ -2158,7 +2654,7 @@ def dispatch_meeting_actions(meeting: dict[str, Any], *, store_path: str | Path 
             if action["assignee_kind"] == "human" and ticket.get("description") != description:
                 raise MeetingOutputRoutingError("research_owner_human_requirement_mismatch", status_code=502)
             receipt = {"action_id": ticket["ticket_id"], "ticket_id": ticket["ticket_id"],
-                       "state": ticket["action_state"], "downstream": action_snapshot(ticket)["downstream"],
+                       "state": ticket["action_state"], "downstream": _action_ticket_downstream(ticket["ticket_id"]),
                        "dispatch_error": None}
             ledger.put(key, {"request": body, "receipt": receipt})
             action.update(receipt)

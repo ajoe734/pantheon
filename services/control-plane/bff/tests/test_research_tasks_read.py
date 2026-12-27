@@ -11,10 +11,11 @@ import base64
 from copy import deepcopy
 import hashlib
 import hmac
+import http.client
 import io
 import json
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Sequence, Tuple, Union
 import urllib.error
 import urllib.request
 
@@ -316,11 +317,18 @@ def _build_client(store: Optional[_FakeExperimentReadStore] = None) -> TestClien
     return TestClient(app)
 
 
+def _http_message(pairs: Sequence[Tuple[str, str]]) -> http.client.HTTPMessage:
+    message = http.client.HTTPMessage()
+    for key, value in pairs:
+        message.add_header(key, value)
+    return message
+
+
 def _install_owner_urllib_stub(
     monkeypatch: pytest.MonkeyPatch,
     *,
     tasks: Optional[List[Dict[str, Any]]] = None,
-    task_headers: Optional[Dict[str, str]] = None,
+    task_headers: Optional[Union[Dict[str, str], http.client.HTTPMessage]] = None,
     runs: Optional[List[Dict[str, Any]]] = None,
     fail_tasks: bool = False,
     fail_runs: bool = False,
@@ -346,7 +354,7 @@ def _install_owner_urllib_stub(
     class _Resp:
         def __init__(self, payload: Any, status: int = 200) -> None:
             self.status = status
-            self.headers: Dict[str, str] = {"Content-Type": "application/json"}
+            self.headers: Union[Dict[str, str], http.client.HTTPMessage] = {"Content-Type": "application/json"}
             self._raw = json.dumps(payload).encode("utf-8")
 
         def read(self) -> bytes:
@@ -372,7 +380,15 @@ def _install_owner_urllib_stub(
             if fail_tasks:
                 raise urllib.error.HTTPError(url, 503, "Service Unavailable", hdrs=None, fp=io.BytesIO(b"{}"))
             response = _Resp(task_records)
-            response.headers.update(task_headers or {})
+            if isinstance(task_headers, http.client.HTTPMessage):
+                msg = http.client.HTTPMessage()
+                if not any(k.lower() == "content-type" for k, _ in task_headers.items()):
+                    msg.add_header("Content-Type", "application/json")
+                for key, value in task_headers.items():
+                    msg.add_header(key, value)
+                response.headers = msg
+            else:
+                response.headers.update(task_headers or {})
             return response
 
         if "/api/research-orchestrator/tasks/" in url:
@@ -604,6 +620,269 @@ def test_authenticated_empty_list_with_foreign_rows_does_not_infer_exclusions(mo
     body = count_client.get("/bff/research-tasks", headers=_auth_headers()).json()
     assert body["meta"]["status"] == "ok"
     assert body["meta"]["excluded_unscoped_count"] == body["page_info"]["total"] == 0
+
+
+def _scoped_task_rows(count: int) -> List[Dict[str, Any]]:
+    return [
+        {"task_id": f"mine-{i:02}", "tenant_id": "tenant-dev", "task_type": "research", "data_scope": "real"}
+        for i in range(count)
+    ]
+
+
+@pytest.mark.parametrize("pairs,target_lower", [
+    ([("X-Total-Count", "25"), ("X-Export-Total-Count", "27"),
+      ("X-Excluded-Unscoped-Count", "2"), ("X-Excluded-Unscoped-Count", "1")], "x-excluded-unscoped-count"),
+    ([("X-Total-Count", "25"), ("X-Export-Total-Count", "27"),
+      ("X-Excluded-Unscoped-Count", "0"), ("X-Excluded-Unscoped-Count", "1"),
+      ("X-Excluded-Unscoped-Count", "0")], "x-excluded-unscoped-count"),
+    ([("X-Total-Count", "25"), ("X-Export-Total-Count", "26"),
+      ("X-Excluded-Unscoped-Count", "1"), ("X-Excluded-Unscoped-Count", "1")], "x-excluded-unscoped-count"),
+    ([("X-Total-Count", "25"), ("X-Export-Total-Count", "25"),
+      ("X-Excluded-Unscoped-Count", "0"), ("X-Excluded-Unscoped-Count", "0")], "x-excluded-unscoped-count"),
+    ([("X-Total-Count", "25"), ("X-Export-Total-Count", "26"),
+      ("X-Excluded-Unscoped-Count", "1"), ("x-excluded-unscoped-count", "1")], "x-excluded-unscoped-count"),
+    ([("X-Total-Count", "25"), ("X-Export-Total-Count", "27"),
+      ("X-Excluded-Unscoped-Count", "2"), ("x-excluded-unscoped-count", "1")], "x-excluded-unscoped-count"),
+    ([("X-Total-Count", "25"), ("X-Total-Count", "25"),
+      ("X-Export-Total-Count", "26"), ("X-Excluded-Unscoped-Count", "1")], "x-total-count"),
+    ([("X-Total-Count", "25"), ("x-total-count", "24"),
+      ("X-Export-Total-Count", "26"), ("X-Excluded-Unscoped-Count", "1")], "x-total-count"),
+    ([("X-Total-Count", "25"), ("X-Export-Total-Count", "26"),
+      ("X-Export-Total-Count", "26"), ("X-Excluded-Unscoped-Count", "1")], "x-export-total-count"),
+    ([("X-Total-Count", "25"), ("X-Export-Total-Count", "26"),
+      ("x-export-total-count", "27"), ("X-Excluded-Unscoped-Count", "1")], "x-export-total-count"),
+])
+def test_http_request_json_with_headers_rejects_duplicate_count_headers(
+    monkeypatch: pytest.MonkeyPatch,
+    pairs: Sequence[Tuple[str, str]],
+    target_lower: str,
+) -> None:
+    from services.control_plane.bff.command_adapters import base
+
+    class _FakeResp:
+        def __init__(self, headers: Any) -> None:
+            self.status = 200
+            self.headers = headers
+
+        def read(self) -> bytes:
+            return b"[]"
+
+        def __enter__(self) -> "_FakeResp":
+            return self
+
+        def __exit__(self, *exc: Any) -> bool:
+            return False
+
+    monkeypatch.setattr(base.urllib.request, "urlopen", lambda *a, **kw: _FakeResp(_http_message(pairs)))
+    with pytest.raises(ValueError) as exc_info:
+        base.http_request_json_with_headers("http://isolated.invalid/tasks")
+    assert target_lower in str(exc_info.value)
+    assert "27" not in str(exc_info.value) and "25" not in str(exc_info.value)
+
+
+@pytest.mark.parametrize("mapping,target_lower", [
+    ({"X-Total-Count": "25", "x-total-count": "25", "X-Export-Total-Count": "26",
+      "X-Excluded-Unscoped-Count": "1"}, "x-total-count"),
+    ({"X-Total-Count": "25", "X-Export-Total-Count": "26", "x-export-total-count": "27",
+      "X-Excluded-Unscoped-Count": "1"}, "x-export-total-count"),
+    ({"X-Total-Count": "25", "X-Export-Total-Count": "26",
+      "X-Excluded-Unscoped-Count": "1", "x-excluded-unscoped-count": "0"}, "x-excluded-unscoped-count"),
+])
+def test_http_request_json_with_headers_rejects_mixed_case_dict_duplicates(
+    monkeypatch: pytest.MonkeyPatch,
+    mapping: Dict[str, str],
+    target_lower: str,
+) -> None:
+    from services.control_plane.bff.command_adapters import base
+
+    class _FakeResp:
+        def __init__(self, headers: Any) -> None:
+            self.status = 200
+            self.headers = headers
+
+        def read(self) -> bytes:
+            return b"[]"
+
+        def __enter__(self) -> "_FakeResp":
+            return self
+
+        def __exit__(self, *exc: Any) -> bool:
+            return False
+
+    monkeypatch.setattr(base.urllib.request, "urlopen", lambda *a, **kw: _FakeResp(mapping))
+    with pytest.raises(ValueError) as exc_info:
+        base.http_request_json_with_headers("http://isolated.invalid/tasks")
+    assert target_lower in str(exc_info.value)
+
+
+@pytest.mark.parametrize("include_counts", [True, False])
+def test_http_request_json_with_headers_preserves_repeated_unrelated_headers(
+    monkeypatch: pytest.MonkeyPatch,
+    include_counts: bool,
+) -> None:
+    from services.control_plane.bff.command_adapters import base
+
+    pairs: List[Tuple[str, str]] = [
+        ("Set-Cookie", "a=1"),
+        ("Set-Cookie", "b=2"),
+        ("Cache-Control", "no-store"),
+        ("Cache-Control", "private"),
+        ("X-Custom", "first"),
+        ("x-custom", "second"),
+    ]
+    if include_counts:
+        pairs.extend([
+            ("X-Total-Count", "25"),
+            ("X-Export-Total-Count", "26"),
+            ("X-Excluded-Unscoped-Count", "1"),
+        ])
+
+    class _FakeResp:
+        def __init__(self, headers: Any) -> None:
+            self.status = 200
+            self.headers = headers
+
+        def read(self) -> bytes:
+            return b'{"ok":true}'
+
+        def __enter__(self) -> "_FakeResp":
+            return self
+
+        def __exit__(self, *exc: Any) -> bool:
+            return False
+
+    monkeypatch.setattr(base.urllib.request, "urlopen", lambda *a, **kw: _FakeResp(_http_message(pairs)))
+    status, headers, body = base.http_request_json_with_headers("http://isolated.invalid/other")
+    assert status == 200 and body == {"ok": True}
+    assert headers["Set-Cookie"] == "b=2"
+    assert headers["Cache-Control"] == "private"
+    assert headers["X-Custom"] == "first"
+    assert headers["x-custom"] == "second"
+    if include_counts:
+        assert headers["X-Total-Count"] == "25"
+        assert headers["X-Export-Total-Count"] == "26"
+        assert headers["X-Excluded-Unscoped-Count"] == "1"
+
+
+@pytest.mark.parametrize("header_spec", [
+    [("X-Total-Count", "25"), ("X-Export-Total-Count", "27"),
+     ("X-Excluded-Unscoped-Count", "2"), ("X-Excluded-Unscoped-Count", "1")],
+    [("X-Total-Count", "25"), ("X-Export-Total-Count", "27"),
+     ("X-Excluded-Unscoped-Count", "0"), ("X-Excluded-Unscoped-Count", "1"),
+     ("X-Excluded-Unscoped-Count", "0")],
+    [("X-Total-Count", "25"), ("X-Export-Total-Count", "26"),
+     ("X-Excluded-Unscoped-Count", "1"), ("X-Excluded-Unscoped-Count", "1")],
+    [("X-Total-Count", "25"), ("X-Export-Total-Count", "25"),
+     ("X-Excluded-Unscoped-Count", "0"), ("X-Excluded-Unscoped-Count", "0")],
+    [("X-Total-Count", "25"), ("X-Export-Total-Count", "26"),
+     ("X-Excluded-Unscoped-Count", "1"), ("x-excluded-unscoped-count", "1")],
+    [("X-Total-Count", "25"), ("X-Export-Total-Count", "27"),
+     ("X-Excluded-Unscoped-Count", "2"), ("x-excluded-unscoped-count", "1")],
+    [("X-Total-Count", "25"), ("X-Total-Count", "25"),
+     ("X-Export-Total-Count", "26"), ("X-Excluded-Unscoped-Count", "1")],
+    [("X-Total-Count", "25"), ("x-total-count", "24"),
+     ("X-Export-Total-Count", "26"), ("X-Excluded-Unscoped-Count", "1")],
+    [("X-Total-Count", "25"), ("X-Export-Total-Count", "26"),
+     ("X-Export-Total-Count", "26"), ("X-Excluded-Unscoped-Count", "1")],
+    [("X-Total-Count", "25"), ("X-Export-Total-Count", "26"),
+     ("x-export-total-count", "27"), ("X-Excluded-Unscoped-Count", "1")],
+    {"X-Total-Count": "25", "x-total-count": "25", "X-Export-Total-Count": "26",
+     "X-Excluded-Unscoped-Count": "1"},
+    {"X-Total-Count": "25", "X-Export-Total-Count": "26", "x-export-total-count": "27",
+     "X-Excluded-Unscoped-Count": "1"},
+    {"X-Total-Count": "25", "X-Export-Total-Count": "26",
+     "X-Excluded-Unscoped-Count": "1", "x-excluded-unscoped-count": "0"},
+    [("X-Total-Count", "25"), ("X-Export-Total-Count", "27"), ("X-Excluded-Unscoped-Count", "2, 1")],
+    [("X-Total-Count", "25"), ("X-Export-Total-Count", "26"), ("X-Excluded-Unscoped-Count", "1, 1")],
+    [("X-Total-Count", "25"), ("X-Export-Total-Count", "27"), ("X-Excluded-Unscoped-Count", "0, 1, 0")],
+    [("X-Total-Count", "25"), ("X-Export-Total-Count", "26"), ("X-Excluded-Unscoped-Count", "+1")],
+    [("X-Total-Count", "25"), ("X-Export-Total-Count", "26"), ("X-Excluded-Unscoped-Count", "-1")],
+    [("X-Total-Count", "25"), ("X-Export-Total-Count", "25"), ("X-Excluded-Unscoped-Count", "-0")],
+    [("X-Total-Count", "25"), ("X-Export-Total-Count", "25"), ("X-Excluded-Unscoped-Count", "+0")],
+    [("X-Total-Count", "25"), ("X-Export-Total-Count", "26"), ("X-Excluded-Unscoped-Count", " 1")],
+    [("X-Total-Count", "25"), ("X-Export-Total-Count", "26"), ("X-Excluded-Unscoped-Count", "1 ")],
+    [("X-Total-Count", "25"), ("X-Export-Total-Count", "26"), ("X-Excluded-Unscoped-Count", "1_0")],
+    [("X-Total-Count", "25"), ("X-Export-Total-Count", "26"), ("X-Excluded-Unscoped-Count", "1.0")],
+    [("X-Total-Count", "25"), ("X-Export-Total-Count", "27"), ("X-Excluded-Unscoped-Count", "\u0662")],
+    [("X-Total-Count", "25"), ("X-Export-Total-Count", "27"), ("X-Excluded-Unscoped-Count", "\uff12")],
+    [("X-Total-Count", "25"), ("X-Export-Total-Count", "26"), ("X-Excluded-Unscoped-Count", "")],
+    [("X-Total-Count", "25"), ("X-Export-Total-Count", "26"), ("X-Excluded-Unscoped-Count", "2")],
+])
+def test_duplicate_or_malformed_http_message_counts_are_unavailable(
+    monkeypatch: pytest.MonkeyPatch,
+    count_client: TestClient,
+    header_spec: Any,
+) -> None:
+    task_headers = _http_message(header_spec) if isinstance(header_spec, list) else header_spec
+    calls = _install_owner_urllib_stub(
+        monkeypatch, tasks=_scoped_task_rows(25), runs=[], task_headers=task_headers
+    )
+    response = count_client.get("/bff/research-tasks", headers=_auth_headers())
+    assert response.status_code == 200
+    assert len(calls) == 1 and calls[0]["url"].endswith("/api/research-orchestrator/tasks")
+    body = response.json()
+    assert body["items"] == body["data"] == body["tasks"] == []
+    meta = body["meta"]
+    assert meta["status"] == meta["surfaces"]["research_tasks"]["status"] == "unavailable"
+    lowered_text = response.text.lower()
+    for leaked in ("x-total-count", "x-export-total-count", "x-excluded-unscoped-count", "2, 1", "0, 1, 0"):
+        assert leaked not in lowered_text
+
+
+@pytest.mark.parametrize("task_count,export_total,excluded", [
+    (25, 26, 1),
+    (25, 25, 0),
+    (0, 0, 0),
+])
+def test_valid_single_http_message_counts_with_repeated_unrelated_headers(
+    monkeypatch: pytest.MonkeyPatch,
+    count_client: TestClient,
+    task_count: int,
+    export_total: int,
+    excluded: int,
+) -> None:
+    headers = _http_message([
+        ("Cache-Control", "no-store"),
+        ("Cache-Control", "private"),
+        ("Set-Cookie", "a=1"),
+        ("Set-Cookie", "b=2"),
+        ("X-Total-Count", str(task_count)),
+        ("X-Export-Total-Count", str(export_total)),
+        ("X-Excluded-Unscoped-Count", str(excluded)),
+    ])
+    calls = _install_owner_urllib_stub(
+        monkeypatch, tasks=_scoped_task_rows(task_count), runs=[], task_headers=headers
+    )
+    response = count_client.get("/bff/research-tasks", headers=_auth_headers())
+    assert response.status_code == 200
+    assert len(calls) == 2
+    body = response.json()
+    meta = body["meta"]
+    assert meta["status"] == meta["surfaces"]["research_tasks"]["status"] == "ok"
+    assert meta["excluded_unscoped_count"] == excluded
+    assert meta["surfaces"]["research_tasks"]["excluded_unscoped_count"] == excluded
+    assert body["page_info"]["total"] == task_count
+
+
+def test_legacy_absent_count_headers_in_http_message_preserves_body_count(
+    monkeypatch: pytest.MonkeyPatch,
+    count_client: TestClient,
+) -> None:
+    headers = _http_message([
+        ("Cache-Control", "no-store"),
+        ("Cache-Control", "private"),
+        ("X-Custom", "one"),
+        ("x-custom", "two"),
+    ])
+    tasks = [HOSTED_TASK_CONSTRAINTS_TENANT, HOSTED_TASK_UNSCOPED_NEITHER_TENANT]
+    _install_owner_urllib_stub(monkeypatch, tasks=tasks, runs=[], task_headers=headers)
+    response = count_client.get("/bff/research-tasks", headers=_auth_headers())
+    assert response.status_code == 200
+    body = response.json()
+    assert body["meta"]["status"] == body["meta"]["surfaces"]["research_tasks"]["status"] == "ok"
+    assert body["meta"]["excluded_unscoped_count"] == 1
+    assert body["meta"]["surfaces"]["research_tasks"]["excluded_unscoped_count"] == 1
+    assert body["page_info"]["total"] == 1
 
 
 def test_unauthorized_task_reads_never_contact_owner(monkeypatch, count_client):

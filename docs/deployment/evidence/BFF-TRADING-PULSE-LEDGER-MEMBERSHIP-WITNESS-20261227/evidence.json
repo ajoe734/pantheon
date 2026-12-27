@@ -1,0 +1,123 @@
+{
+  "schema_version": "pantheon.task-review-evidence.v1",
+  "task_id": "BFF-TRADING-PULSE-LEDGER-MEMBERSHIP-WITNESS-20261227",
+  "owner": "Antigravity2",
+  "reviewer": "Codex",
+  "recorded_at": "2026-12-27T07:26:30+00:00",
+  "base_dev_sha": "673399504f3a3febd4a12092cd10746806a8aea1",
+  "code_commit": "47906da714146c756c7db1cb54eef734c46af749",
+  "problem_register": {
+    "root_cause_class": "RC6",
+    "work_package": "WP6.5",
+    "row": "WP6.1–6.5 Trading Pulse",
+    "path": "docs/operations/problem-register.md",
+    "line": 2006
+  },
+  "delivery": {
+    "source": "ready_for_independent_review",
+    "hosted": "pending merge of this task and companion FE-TRADING-PULSE-LEDGER-MEMBERSHIP-QA-20261227 in ajoe734/execute-plans, followed by exact paired Dev release browser QA; no hosted acceptance claimed"
+  },
+  "composes_with": "FE-TRADING-PULSE-LEDGER-MEMBERSHIP-QA-20261227 (ajoe734/execute-plans)",
+  "observed_release": {
+    "root_run_id": "52054260720",
+    "attempt": 2,
+    "artifact_id": "17960778265",
+    "exact_pair": {
+      "bff": "5f9ac7b7bd98c175c846807ac557bb5977e80bcc",
+      "fe": "c7601590f5f5774d3cbb5b6e527c80c073c69bd3"
+    },
+    "cli_exit_code": 2,
+    "stderr": "invalid input: group denominator",
+    "reason_code": "cli_invalid_input_or_runtime",
+    "observed_ledger_cohort": {
+      "stage": "paper",
+      "currency": "TWD",
+      "pnl_definition": "fill_cash_ledger_mark_to_market",
+      "member_count": 3,
+      "starts": [
+        "2026-11-10T07:01:46Z",
+        "2026-11-10T07:01:47Z",
+        "2026-11-10T07:01:48Z"
+      ],
+      "marks": [
+        "2026-12-07T23:35:59Z",
+        "2026-12-07T23:35:59Z",
+        "2026-12-17T23:35:23Z"
+      ],
+      "aggregate_total_twd": 17978.114634249985
+    }
+  },
+  "changes": [
+    "acceptance/trading_pulse_facts.py: add keyword-only include_members=False parameter to pnl_groups; when include_members=True and definition is fill_cash_ledger_mark_to_market, emit sorted unique member_runtime_ids across all scoped cohort members (including eligible members with missing PnL), reading fact['runtime_id'] with fallback to fact['raw']['runtime_id']. Keep default callers, non-ledger groups, flat/open Taipei valuation-day cohort keys, earliest-start/latest-end bounds, value sum, covered_persona_count, and stage-wide eligible_persona_count unchanged (stdlib only).",
+    "scripts/run_dev_trading_pulse_readonly_qa.py: pass include_members=True to pnl_groups in Caller.build_sources with zero extra HTTP requests, preserving independent source scope, raw provenance digests, per-row periods, and existing bounded evidence budget.",
+    "acceptance/test_trading_pulse_operator.py: add import math and 3 focused tests covering Root 52054260720 three-member cohort (TWD 17978.114634249985) and legacy default omission/dedup/top-level runtime_id precedence, eligible member with missing PnL excluded from covered_persona_count and stale row excluded from cohort bounds, and open-day Taipei cohort separation with non-ledger omission.",
+    "scripts/test_run_dev_trading_pulse_readonly_qa.py: update exact pnl_groups dict assertions for the browser witness and add 2 focused tests reproducing Root 52054260720 (verifying BFF _pulse_pnl_groups omits member_runtime_ids, per-row periods stay intact, bounded 3 telemetry GETs, and no extra evidence files) plus eligible missing-PnL membership and open-day/non-ledger separation."
+  ],
+  "unchanged_sha256": {
+    "acceptance/probes/trading-pulse-operator": "176c31e3f51b761a81fcb62853572c878b6a11aedf61e7030e057d74a13873b3",
+    "services/control-plane/bff/management_read_models/service.py": "3f302dbf71163ae3d459168fbbbff6685cbe0061cba93f9eebc4c67d80c1ce1d"
+  },
+  "changed_sha256": {
+    "acceptance/trading_pulse_facts.py": "9395e3fd76e3a9f3466f818dbf6797b9cf42c454697f2fc73a3712f8f5d0274c",
+    "acceptance/test_trading_pulse_operator.py": "6caa20eb38a0be7613099a492221ad96b2379bbf435457082e3145045c9233af",
+    "scripts/run_dev_trading_pulse_readonly_qa.py": "af97c06c4d0998070ea0463a669c32b6a6058693bc4382f37221914b2a8eebec",
+    "scripts/test_run_dev_trading_pulse_readonly_qa.py": "804d32aab381d8112761653752cb19f6d9d8058169860bc5e6889d6e0c61f2c7"
+  },
+  "validation": [
+    {
+      "command": ".venv-pantheon/bin/python3 -m pytest -q acceptance/test_trading_pulse_operator.py scripts/test_run_dev_trading_pulse_readonly_qa.py",
+      "exit_code": 0,
+      "result": "298 passed in 42.77s (on rebased code commit 47906da714146c756c7db1cb54eef734c46af749 over origin/dev 673399504f3a3febd4a12092cd10746806a8aea1)"
+    },
+    {
+      "command": ".venv-pantheon/bin/python3 -m pytest -q scripts/test_dev_acceptance_stage.py -k \"trading_pulse\"",
+      "exit_code": 0,
+      "result": "6 passed, 513 deselected in 18.78s (prior to rebase onto disjoint PR #9415)"
+    },
+    {
+      "command": ".venv-pantheon/bin/python3 -m pytest -q scripts/test_cross_repo_release_controller.py::test_trading_pulse_readonly_qa_step_is_supplementary_and_secret_safe",
+      "exit_code": 0,
+      "result": "1 passed in 0.93s (prior to rebase onto disjoint PR #9415)"
+    },
+    {
+      "command": ".venv-pantheon/bin/python3 scripts/check_storage_manifest.py",
+      "exit_code": 0,
+      "result": "passed=true, entries=406, waivers=4, failures=[] (bounded=53, unbounded=17, unreviewed=336)"
+    },
+    {
+      "command": "cd \"$TMPDIR\" && env -u PYTHONPATH /usr/bin/python3 -I -c \"import sys; sys.path.insert(0, '<worktree>'); from acceptance.trading_pulse_facts import pnl_groups; print(pnl_groups([], include_members=True))\"",
+      "exit_code": 0,
+      "result": "[]"
+    },
+    {
+      "command": "git diff --check",
+      "exit_code": 0,
+      "result": "clean (empty output on rebased code commit 47906da714146c756c7db1cb54eef734c46af749)"
+    }
+  ],
+  "runtime_budget": {
+    "manifest_sync_required": false,
+    "new_persistent_writers": 0,
+    "new_recurring_jobs": 0,
+    "new_deployment_gates": 0,
+    "business_runtime_writes": 0,
+    "extra_http_requests": 0,
+    "cadence": "Existing supplementary non-gating read-only Dev release QA; no new recurring job.",
+    "hosted_scale": "At most 200 runtime bindings using the same direct Registry, Telemetry summary, and Strategy-Spec GETs already fetched.",
+    "retained_evidence": "Existing single bounded per-release evidence bundle (sanitized summary + at most 2 masked screenshots, <= 5 MiB total); 0 B/day routine growth outside releases; existing cleanup and retention unchanged.",
+    "task_artifact": "One manually committed review evidence manifest under 16 KiB; no automated growth."
+  },
+  "residual_findings": [
+    {
+      "class": "RC6 WP6.5",
+      "owning_work_package": "FE-TRADING-PULSE-LEDGER-MEMBERSHIP-QA-20261227 (ajoe734/execute-plans) and Trading Pulse hosted acceptance",
+      "finding": "This Pantheon task supplies the QA-only member_runtime_ids witness field; consuming it in scripts/accept-trading-pulse-hosted-readonly.mjs is owned by companion task FE-TRADING-PULSE-LEDGER-MEMBERSHIP-QA-20261227, and hosted browser verification requires both changes merged and executed on the exact paired Dev release.",
+      "disposition": "Tracked under RC6 WP6.5 Trading Pulse; no hosted acceptance claimed here."
+    }
+  ],
+  "review": {
+    "status": "pending",
+    "assigned_reviewer": "Codex",
+    "family_independence": "Antigravity2 owner, Codex reviewer; distinct model families."
+  }
+}

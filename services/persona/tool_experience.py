@@ -68,6 +68,52 @@ MAX_TOOL_EXPERIENCE_OUTBOX_ENTRIES = 40
 MAX_TOOL_EXPERIENCE_DELIVERED_LEDGER_ENTRIES = 128
 MAX_TOOL_EXPERIENCE_EVENTS = 40
 MAX_TOOL_EXPERIENCE_BYTES = 8192
+_TOOL_EXPERIENCE_V1_REQUIRED_FIELDS = (
+    "schema_version",
+    "hypothesis_class",
+    "tool_id",
+    "tool_version",
+    "profile_revision",
+    "applicable_data",
+    "observation_window",
+    "work_count",
+    "success_count",
+    "failure_count",
+    "cost_summary",
+    "latency_summary",
+    "replay_distribution",
+    "quality_distribution",
+    "confounders",
+    "recommendation",
+    "source_refs",
+)
+_TOOL_EXPERIENCE_V1_REQUIRED_TEXT_FIELDS = (
+    "hypothesis_class",
+    "tool_id",
+    "tool_version",
+    "profile_revision",
+    "recommendation",
+)
+_TOOL_EXPERIENCE_V1_REQUIRED_MAPPING_FIELDS = (
+    "applicable_data",
+    "observation_window",
+    "cost_summary",
+    "latency_summary",
+    "replay_distribution",
+    "quality_distribution",
+)
+_TOOL_EXPERIENCE_FORBIDDEN_PERMISSION_KEYS = frozenset({
+    "guardrails",
+    "allowed_tools",
+    "tool_allow",
+    "profile_patch",
+    "permission_grant",
+    "permissions",
+    "live_permissions",
+    "runtime_binding",
+    "execution_authority",
+    "auto_promote_preference",
+})
 MAX_OBSERVED_TOOL_EXPERIENCES = 5
 MAX_EXPERIENCE_SUMMARY_CHARS = 512
 MAX_OBSERVED_TOOL_EXPERIENCES_BYTES = 6144
@@ -1607,6 +1653,7 @@ class PersistentToolExperienceOwner:
                     "attempts": row.get("attempts", 0),
                     "error": row.get("error"),
                     "memory_receipt": row.get("receipt"),
+                    "expires_at": payload.get("expires_at"),
                     "outcome": payload.get("outcome"),
                     "summary": payload.get("summary"),
                     "tool_experience": payload.get("tool_experience"),
@@ -1649,6 +1696,267 @@ def _select_http_reader_roles(auth_token: str, actor_roles: Sequence[str] | None
         if role in token_roles:
             return (role,)
     return ("persona_memory_reader",)
+
+
+def _build_memory_retrieve_url_and_roles(
+    *,
+    memory_api_url: str,
+    auth_token: str,
+    scope: str,
+    actor_id: str | None = None,
+    actor_roles: Sequence[str] | None = None,
+    session_id: str,
+    persona_id: str = "",
+    session_persona_id: str = "",
+    default_actor_prefix: str = "reader",
+    query: str = "",
+    limit: int = 20,
+    read_only: bool = False,
+) -> tuple[str, tuple[str, ...]]:
+    """Build a bounded Memory retrieve URL reusing the canonical role-selection policy."""
+    base = str(memory_api_url or "").strip().rstrip("/")
+    token = str(auth_token or "").strip()
+    resolved_roles = _select_http_reader_roles(token, actor_roles)
+    resolved_actor = (
+        str(actor_id or "").strip()
+        or _jwt_sub_hint(token)
+        or (f"{default_actor_prefix}:{persona_id}" if persona_id else default_actor_prefix)
+    )
+    params: list[tuple[str, str]] = [("scope", scope)]
+    if scope in {"persona", "both"}:
+        if persona_id:
+            params.append(("persona_id", persona_id))
+        if session_persona_id:
+            params.append(("session_persona_id", session_persona_id))
+    params.extend([
+        ("actor_id", resolved_actor),
+        ("session_id", session_id),
+        ("tags", TOOL_EXPERIENCE_KIND),
+        ("limit", str(max(1, min(int(limit), 50)))),
+    ])
+    if read_only is True:
+        params.append(("read_only", "true"))
+    if query.strip():
+        params.append(("query", query.strip()))
+    for role in resolved_roles:
+        if str(role).strip():
+            params.append(("actor_roles", str(role).strip()))
+    return f"{base}/api/memory/retrieve?{urllib.parse.urlencode(params)}", resolved_roles
+
+
+def _validate_memory_retrieve_hits(
+    data: Any,
+    *,
+    expected_hit_type: str = "persona",
+    strict_hit_type: bool = False,
+    strict_envelope: bool = False,
+    expected_scope: str | None = None,
+    max_hits: int | None = None,
+    require_read_only: bool = False,
+) -> list[dict[str, Any]]:
+    """Validate Memory retrieve JSON shape and return matching hit entry dicts."""
+    if not isinstance(data, Mapping) or "hits" not in data or not isinstance(data.get("hits"), list):
+        raise ValueError("memory_response_malformed")
+    if require_read_only and data.get("read_only") is not True:
+        raise ValueError("memory_read_only_unconfirmed")
+    hits = data["hits"]
+    if strict_envelope:
+        raw_count = data.get("count")
+        if not isinstance(raw_count, int) or isinstance(raw_count, bool) or raw_count != len(hits):
+            raise ValueError("memory_response_malformed")
+        if expected_scope is not None:
+            raw_scope = data.get("scope")
+            if not isinstance(raw_scope, str) or raw_scope != expected_scope:
+                raise ValueError("memory_response_malformed")
+        if max_hits is not None and len(hits) > max_hits:
+            raise ValueError("memory_response_malformed")
+        raw_authz = data.get("authz")
+        if not isinstance(raw_authz, Mapping) or raw_authz.get("allowed") is not True:
+            raise ValueError("memory_response_malformed")
+    entries: list[dict[str, Any]] = []
+    for hit in hits:
+        if not isinstance(hit, Mapping):
+            raise ValueError("memory_response_malformed")
+        hit_type = hit.get("type")
+        if not isinstance(hit_type, str) or not hit_type.strip():
+            raise ValueError("memory_response_malformed")
+        if strict_hit_type and hit_type != expected_hit_type:
+            raise ValueError("memory_response_malformed")
+        if hit_type == expected_hit_type:
+            entry = hit.get("entry")
+            if not isinstance(entry, Mapping):
+                raise ValueError("memory_response_malformed")
+            entries.append(dict(entry))
+    return entries
+
+
+def _safe_http_get_json(
+    url: str,
+    headers: Mapping[str, str],
+    timeout_seconds: float,
+) -> dict[str, Any]:
+    """Perform one bounded HTTP GET expecting JSON without mutating process-local state."""
+    try:
+        req = urllib.request.Request(url, headers=dict(headers), method="GET")
+    except (ValueError, http.client.HTTPException) as exc:
+        return {
+            "ok": False,
+            "status": None,
+            "body": None,
+            "error": f"request_invalid:{type(exc).__name__}",
+        }
+    resp_status: int | None = None
+    try:
+        with urllib.request.urlopen(req, timeout=float(timeout_seconds)) as resp:
+            resp_status = int(getattr(resp, "status", 200) or 200)
+            raw_text = resp.read().decode("utf-8")
+        if not raw_text.strip():
+            return {
+                "ok": False,
+                "status": resp_status,
+                "body": None,
+                "error": "response_malformed",
+            }
+        parsed = json.loads(raw_text)
+    except urllib.error.HTTPError as exc:
+        try:
+            err_raw = exc.read().decode("utf-8")
+            err_body: Any = json.loads(err_raw) if err_raw.strip() else {}
+        except Exception:
+            err_body = {}
+        return {
+            "ok": False,
+            "status": int(exc.code),
+            "body": err_body,
+            "error": f"http_error:{int(exc.code)}",
+        }
+    except TimeoutError:
+        return {
+            "ok": False,
+            "status": None,
+            "body": None,
+            "error": "read_timeout",
+        }
+    except http.client.HTTPException as exc:
+        return {
+            "ok": False,
+            "status": resp_status,
+            "body": None,
+            "error": f"http_protocol_error:{type(exc).__name__}",
+        }
+    except (urllib.error.URLError, OSError) as exc:
+        err = (
+            "read_timeout"
+            if isinstance(getattr(exc, "reason", None), TimeoutError)
+            else f"transport_unavailable:{type(exc).__name__}"
+        )
+        return {
+            "ok": False,
+            "status": None,
+            "body": None,
+            "error": err,
+        }
+    except (ValueError, json.JSONDecodeError):
+        return {
+            "ok": False,
+            "status": resp_status,
+            "body": None,
+            "error": "response_malformed",
+        }
+    if resp_status != 200:
+        return {
+            "ok": False,
+            "status": resp_status,
+            "body": parsed,
+            "error": f"http_error:{resp_status}",
+        }
+    return {
+        "ok": True,
+        "status": resp_status,
+        "body": parsed,
+        "error": None,
+    }
+
+
+def _http_get_memory_retrieve(
+    *,
+    memory_url: str,
+    auth_token: str,
+    tenant_id: str,
+    scope: str,
+    actor_id: str,
+    actor_roles: Sequence[str] | None,
+    session_id: str,
+    persona_id: str = "",
+    session_persona_id: str = "",
+    query: str = "",
+    limit: int = 20,
+    timeout_seconds: float = 5.0,
+    read_only: bool = True,
+) -> dict[str, Any]:
+    """Bounded read-only Memory retrieve helper shared by the probe (zero cache mutations)."""
+    base = str(memory_url or "").strip().rstrip("/")
+    token = str(auth_token or "").strip()
+    url_err = _validate_memory_api_url(base)
+    if url_err:
+        return {
+            "ok": False,
+            "status": None,
+            "body": None,
+            "entries": [],
+            "error": url_err,
+            "resolved_roles": _select_http_reader_roles(token, actor_roles),
+        }
+    effective_limit = max(1, min(int(limit), 50))
+    url, resolved_roles = _build_memory_retrieve_url_and_roles(
+        memory_api_url=base,
+        auth_token=token,
+        scope=scope,
+        actor_id=actor_id,
+        actor_roles=actor_roles,
+        session_id=session_id,
+        persona_id=persona_id,
+        session_persona_id=session_persona_id,
+        default_actor_prefix="probe",
+        query=query,
+        limit=effective_limit,
+        read_only=read_only,
+    )
+    headers: dict[str, str] = {"Accept": "application/json", "X-Tenant-Id": tenant_id}
+    if token:
+        headers["Authorization"] = f"Bearer {token}"
+    res = _safe_http_get_json(url, headers, timeout_seconds)
+    entries: list[dict[str, Any]] = []
+    if res["ok"]:
+        expected_type = "institutional" if scope == "institutional" else "persona"
+        try:
+            entries = _validate_memory_retrieve_hits(
+                res["body"],
+                expected_hit_type=expected_type,
+                strict_hit_type=True,
+                strict_envelope=True,
+                expected_scope=scope,
+                max_hits=effective_limit,
+                require_read_only=read_only,
+            )
+        except ValueError as exc:
+            err_code = str(exc) if str(exc) == "memory_read_only_unconfirmed" else "memory_response_malformed"
+            return {
+                "ok": False,
+                "status": res["status"],
+                "body": res["body"],
+                "entries": [],
+                "error": err_code,
+                "resolved_roles": resolved_roles,
+            }
+    return {
+        "ok": res["ok"],
+        "status": res["status"],
+        "body": res["body"],
+        "entries": entries,
+        "error": res["error"],
+        "resolved_roles": resolved_roles,
+    }
 
 
 def read_canonical_tool_experiences_http(
@@ -1708,22 +2016,19 @@ def read_canonical_tool_experiences_http(
             url_err,
         )
         raise ValueError(url_err)
-    resolved_roles = _select_http_reader_roles(token, actor_roles)
-    params: list[tuple[str, str]] = [
-        ("scope", "persona"),
-        ("persona_id", persona_id),
-        ("session_persona_id", persona_id),
-        ("actor_id", actor_id or _jwt_sub_hint(token) or f"reader:{persona_id}"),
-        ("session_id", session_id),
-        ("tags", TOOL_EXPERIENCE_KIND),
-        ("limit", str(max(1, min(int(limit), 50)))),
-    ]
-    if query.strip():
-        params.append(("query", query.strip()))
-    for role in resolved_roles:
-        if str(role).strip():
-            params.append(("actor_roles", str(role).strip()))
-    url = f"{base}/api/memory/retrieve?{urllib.parse.urlencode(params)}"
+    url, _resolved_roles = _build_memory_retrieve_url_and_roles(
+        memory_api_url=base,
+        auth_token=token,
+        scope="persona",
+        actor_id=actor_id,
+        actor_roles=actor_roles,
+        session_id=session_id,
+        persona_id=persona_id,
+        session_persona_id=persona_id,
+        default_actor_prefix="reader",
+        query=query,
+        limit=limit,
+    )
     headers = {
         "Accept": "application/json",
         "Authorization": f"Bearer {token}",
@@ -1838,7 +2143,9 @@ def read_canonical_tool_experiences_http(
             reason,
         )
         raise
-    if not isinstance(data, Mapping) or "hits" not in data or not isinstance(data.get("hits"), list):
+    try:
+        entries = _validate_memory_retrieve_hits(data, expected_hit_type="persona")
+    except ValueError:
         _record_tool_experience_readback_status(
             persona_id=persona_id,
             tenant_id=tenant_id,
@@ -1851,56 +2158,7 @@ def read_canonical_tool_experiences_http(
             persona_id,
             tenant_id,
         )
-        raise ValueError("memory_response_malformed")
-    hits = data["hits"]
-    entries: list[dict[str, Any]] = []
-    for hit in hits:
-        if not isinstance(hit, Mapping):
-            _record_tool_experience_readback_status(
-                persona_id=persona_id,
-                tenant_id=tenant_id,
-                status="unavailable",
-                reason="memory_response_malformed",
-                http_status=resp_status,
-            )
-            _LOGGER.warning(
-                "tool_experience_readback_unavailable persona_id=%s tenant_id=%s reason=memory_response_malformed",
-                persona_id,
-                tenant_id,
-            )
-            raise ValueError("memory_response_malformed")
-        hit_type = hit.get("type")
-        if not isinstance(hit_type, str) or not hit_type.strip():
-            _record_tool_experience_readback_status(
-                persona_id=persona_id,
-                tenant_id=tenant_id,
-                status="unavailable",
-                reason="memory_response_malformed",
-                http_status=resp_status,
-            )
-            _LOGGER.warning(
-                "tool_experience_readback_unavailable persona_id=%s tenant_id=%s reason=memory_response_malformed",
-                persona_id,
-                tenant_id,
-            )
-            raise ValueError("memory_response_malformed")
-        if hit_type == "persona":
-            entry = hit.get("entry")
-            if not isinstance(entry, Mapping):
-                _record_tool_experience_readback_status(
-                    persona_id=persona_id,
-                    tenant_id=tenant_id,
-                    status="unavailable",
-                    reason="memory_response_malformed",
-                    http_status=resp_status,
-                )
-                _LOGGER.warning(
-                    "tool_experience_readback_unavailable persona_id=%s tenant_id=%s reason=memory_response_malformed",
-                    persona_id,
-                    tenant_id,
-                )
-                raise ValueError("memory_response_malformed")
-            entries.append(dict(entry))
+        raise
     _record_tool_experience_readback_status(
         persona_id=persona_id,
         tenant_id=tenant_id,
@@ -2814,6 +3072,138 @@ def _compact_projected_tool_experience(
     return None
 
 
+def _validate_tool_experience_shape(te: Any) -> dict[str, Any]:
+    """Side-effect-free structural and inner-scope validation shared by OODA projection and probe."""
+    if not isinstance(te, Mapping):
+        raise TypeError("tool_experience must be a mapping")
+    if "relevance_scope" in te and (
+        not isinstance(te.get("relevance_scope"), str)
+        or te["relevance_scope"].strip() != "persona_private"
+    ):
+        raise ValueError("tool_experience.relevance_scope must be persona_private")
+    if "persona_only" in te and te.get("persona_only") is not True:
+        raise ValueError("tool_experience.persona_only must be True")
+
+    raw_app_data = te.get("applicable_data")
+    if raw_app_data is not None and not isinstance(raw_app_data, Mapping):
+        raise TypeError("applicable_data must be a mapping")
+    app_data = dict(raw_app_data) if isinstance(raw_app_data, Mapping) else {}
+    raw_dataset_refs = app_data.get("dataset_refs")
+    if raw_dataset_refs is not None and not isinstance(raw_dataset_refs, (list, tuple, set, frozenset)):
+        raise TypeError("applicable_data.dataset_refs must be a sequence")
+
+    mapping_fields: dict[str, dict[str, Any]] = {}
+    for field_name in (
+        "observation_window",
+        "cost_summary",
+        "latency_summary",
+        "replay_distribution",
+        "quality_distribution",
+    ):
+        raw_val = te.get(field_name)
+        if raw_val is not None and not isinstance(raw_val, Mapping):
+            raise TypeError(f"{field_name} must be a mapping")
+        mapping_fields[field_name] = dict(raw_val or {})
+
+    raw_confounders = te.get("confounders")
+    if raw_confounders is not None and not isinstance(raw_confounders, (list, tuple)):
+        raise TypeError("confounders must be a list")
+    raw_source_refs = te.get("source_refs")
+    if raw_source_refs is not None and not isinstance(raw_source_refs, (list, tuple)):
+        raise TypeError("source_refs must be a list")
+
+    confounders = list(raw_confounders or [])[:6]
+    source_refs = list(raw_source_refs or [])[:MAX_EXPERIENCE_SOURCE_REFS]
+    _json_utf8_bytes({
+        "applicable_data": app_data,
+        "observation_window": mapping_fields["observation_window"],
+        "work_count": te.get("work_count"),
+        "success_count": te.get("success_count"),
+        "failure_count": te.get("failure_count"),
+        "retry_count": te.get("retry_count", 0),
+        "cost_summary": mapping_fields["cost_summary"],
+        "latency_summary": mapping_fields["latency_summary"],
+        "replay_distribution": mapping_fields["replay_distribution"],
+        "quality_distribution": mapping_fields["quality_distribution"],
+        "confounders": confounders,
+        "source_refs": source_refs,
+    })
+    return {
+        "applicable_data": app_data,
+        "dataset_refs": tuple(raw_dataset_refs) if raw_dataset_refs is not None else (),
+        "mapping_fields": mapping_fields,
+        "confounders": confounders,
+        "source_refs": source_refs,
+    }
+
+
+def _scan_forbidden_permission_keys(value: Any, *, path: str = "") -> list[str]:
+    """Recursively scan for forbidden permission/grant keys matching Memory v1 writeback rules."""
+    violations: list[str] = []
+    if isinstance(value, Mapping):
+        for k, v in value.items():
+            clean_k = str(k).strip().lower()
+            loc = f"{path}.{clean_k}" if path else clean_k
+            if clean_k in _TOOL_EXPERIENCE_FORBIDDEN_PERMISSION_KEYS:
+                violations.append(loc)
+            violations.extend(_scan_forbidden_permission_keys(v, path=loc))
+    elif isinstance(value, (list, tuple)):
+        for idx, item in enumerate(value):
+            violations.extend(_scan_forbidden_permission_keys(item, path=f"{path}[{idx}]"))
+    return violations
+
+
+def _validate_tool_experience_v1_contract(te: Any) -> dict[str, Any]:
+    """Validate full persona_tool_experience.v1 contract matching learn_feedback_writeback."""
+    if not isinstance(te, Mapping):
+        raise TypeError("tool_experience must be a mapping")
+    if _scan_forbidden_privacy_keys(te):
+        raise ValueError("tool_experience contains forbidden privacy key")
+    if _scan_forbidden_permission_keys(te):
+        raise ValueError("tool_experience contains forbidden permission key")
+    missing = [k for k in _TOOL_EXPERIENCE_V1_REQUIRED_FIELDS if k not in te or te.get(k) is None]
+    if missing:
+        raise ValueError(f"tool_experience missing required field(s): {', '.join(missing)}")
+    schema_version = te.get("schema_version")
+    if not isinstance(schema_version, str) or schema_version != TOOL_EXPERIENCE_SCHEMA_VERSION:
+        raise ValueError(f"tool_experience.schema_version must be {TOOL_EXPERIENCE_SCHEMA_VERSION!r}")
+    for text_key in _TOOL_EXPERIENCE_V1_REQUIRED_TEXT_FIELDS:
+        val = te.get(text_key)
+        if not isinstance(val, str) or not val.strip():
+            raise ValueError(f"tool_experience.{text_key} must be a non-empty string")
+    for obj_key in _TOOL_EXPERIENCE_V1_REQUIRED_MAPPING_FIELDS:
+        if not isinstance(te.get(obj_key), Mapping):
+            raise TypeError(f"tool_experience.{obj_key} must be an object")
+    if not isinstance(te.get("confounders"), list):
+        raise TypeError("tool_experience.confounders must be a list")
+    source_refs = te.get("source_refs")
+    if not isinstance(source_refs, list) or not source_refs:
+        raise ValueError("tool_experience.source_refs must be a non-empty list")
+
+    work_count = te.get("work_count")
+    success_count = te.get("success_count")
+    failure_count = te.get("failure_count")
+    for count_name, val in (
+        ("work_count", work_count),
+        ("success_count", success_count),
+        ("failure_count", failure_count),
+    ):
+        if type(val) is not int or val < 0:
+            raise ValueError(f"tool_experience.{count_name} must be a non-negative integer")
+    if work_count < 1:
+        raise ValueError("tool_experience.work_count must be >= 1")
+    if success_count + failure_count > work_count:
+        raise ValueError("tool_experience success_count + failure_count cannot exceed work_count")
+
+    validated = _validate_tool_experience_shape(te)
+    encoded_bytes = _tool_experience_utf8_bytes(te)
+    if encoded_bytes > MAX_TOOL_EXPERIENCE_BYTES:
+        raise ValueError(
+            f"tool_experience exceeds maximum size of {MAX_TOOL_EXPERIENCE_BYTES} UTF-8 bytes"
+        )
+    return validated
+
+
 def project_relevant_tool_experiences(
     raw_entries: Sequence[Mapping[str, Any]],
     *,
@@ -2886,6 +3276,13 @@ def project_relevant_tool_experiences(
             sp = content.get("structured_payload") if isinstance(content.get("structured_payload"), Mapping) else {}
             if sp.get("experience_kind") != TOOL_EXPERIENCE_KIND:
                 continue
+            if "relevance_scope" in sp and (
+                not isinstance(sp.get("relevance_scope"), str)
+                or sp["relevance_scope"].strip() != "persona_private"
+            ):
+                continue
+            if "persona_only" in sp and sp.get("persona_only") is not True:
+                continue
             te = sp.get("tool_experience")
             if not isinstance(te, Mapping):
                 malformed_count += 1
@@ -2908,34 +3305,12 @@ def project_relevant_tool_experiences(
                 exp_profile_rev = str(te.get("profile_revision") or "unknown").strip()
                 hyp = str(te.get("hypothesis_class") or "").strip()
 
-                raw_app_data = te.get("applicable_data")
-                if raw_app_data is not None and not isinstance(raw_app_data, Mapping):
-                    raise TypeError("applicable_data must be a mapping")
-                app_data = raw_app_data if isinstance(raw_app_data, Mapping) else {}
-                raw_dataset_refs = app_data.get("dataset_refs")
-                if raw_dataset_refs is not None and not isinstance(raw_dataset_refs, (list, tuple, set, frozenset)):
-                    raise TypeError("applicable_data.dataset_refs must be a sequence")
-                dataset_refs = raw_dataset_refs if raw_dataset_refs is not None else ()
-
-                mapping_fields: dict[str, dict[str, Any]] = {}
-                for field_name in (
-                    "observation_window",
-                    "cost_summary",
-                    "latency_summary",
-                    "replay_distribution",
-                    "quality_distribution",
-                ):
-                    raw_val = te.get(field_name)
-                    if raw_val is not None and not isinstance(raw_val, Mapping):
-                        raise TypeError(f"{field_name} must be a mapping")
-                    mapping_fields[field_name] = dict(raw_val or {})
-
-                raw_confounders = te.get("confounders")
-                if raw_confounders is not None and not isinstance(raw_confounders, (list, tuple)):
-                    raise TypeError("confounders must be a list")
-                raw_source_refs = te.get("source_refs")
-                if raw_source_refs is not None and not isinstance(raw_source_refs, (list, tuple)):
-                    raise TypeError("source_refs must be a list")
+                validated = _validate_tool_experience_shape(te)
+                app_data = validated["applicable_data"]
+                dataset_refs = validated["dataset_refs"]
+                mapping_fields = validated["mapping_fields"]
+                raw_confounders = validated["confounders"]
+                raw_source_refs = validated["source_refs"]
 
                 # Compute relevance score against current cycle work / data scope.
                 rel_score = 1
@@ -3462,7 +3837,7 @@ def _jwt_sub_hint(token: str) -> str:
 
 
 def _jwt_roles_hint(token: str) -> set[str]:
-    """Best-effort extract JWT 'roles' claim for query binding (never used for trust)."""
+    """Best-effort extract JWT 'roles' (or fallback 'role') claim for query binding (never used for trust)."""
     import base64
     parts = str(token or "").strip().split(".")
     if len(parts) != 3:
@@ -3470,7 +3845,11 @@ def _jwt_roles_hint(token: str) -> set[str]:
     try:
         padded = parts[1] + "=" * (-len(parts[1]) % 4)
         claims = json.loads(base64.urlsafe_b64decode(padded.encode("ascii")).decode("utf-8"))
-        raw_roles = claims.get("roles") if isinstance(claims, Mapping) else None
+        if not isinstance(claims, Mapping):
+            return set()
+        raw_roles = claims.get("roles")
+        if raw_roles is None:
+            raw_roles = claims.get("role")
         if isinstance(raw_roles, list):
             return {str(r).strip() for r in raw_roles if str(r or "").strip()}
         if isinstance(raw_roles, str) and raw_roles.strip():
@@ -3478,6 +3857,229 @@ def _jwt_roles_hint(token: str) -> set[str]:
         return set()
     except Exception:
         return set()
+
+
+def _parse_optional_utc_expires_at(raw_expires_at: Any) -> tuple[bool, datetime | None]:
+    """Parse an optional timezone-aware ISO-8601 expires_at into (valid, utc_datetime_or_none)."""
+    if raw_expires_at is None:
+        return True, None
+    if not isinstance(raw_expires_at, str) or not raw_expires_at.strip():
+        return False, None
+    candidate = raw_expires_at.strip()
+    if candidate.endswith(("Z", "z")):
+        candidate = candidate[:-1] + "+00:00"
+    try:
+        parsed = datetime.fromisoformat(candidate)
+    except ValueError:
+        return False, None
+    if parsed.tzinfo is None:
+        return False, None
+    return True, parsed.astimezone(timezone.utc)
+
+
+def _is_valid_unexpired_expires_at(raw_expires_at: Any, *, now_dt: datetime) -> bool:
+    """Return True when expires_at is omitted or is a valid timezone-aware future timestamp."""
+    valid, parsed_utc = _parse_optional_utc_expires_at(raw_expires_at)
+    return valid and (parsed_utc is None or parsed_utc > now_dt)
+
+
+def _is_valid_owner_delivered_receipt(
+    receipt: Any,
+    *,
+    expected_event_id: str,
+    expected_persona_id: str,
+) -> set[str] | None:
+    """Validate an owner row's memory_receipt against learn_feedback_writeback._result."""
+    if not isinstance(receipt, Mapping):
+        return None
+    if not isinstance(receipt.get("created"), bool):
+        return None
+    raw_eid = receipt.get("source_event_id")
+    raw_etype = receipt.get("source_event_type")
+    raw_sponsor = receipt.get("sponsor_persona_id")
+    if not isinstance(raw_eid, str) or raw_eid.strip() != expected_event_id:
+        return None
+    if not isinstance(raw_etype, str) or raw_etype.strip() != "harness_experience":
+        return None
+    if not isinstance(raw_sponsor, str) or raw_sponsor.strip() != expected_persona_id:
+        return None
+    contrib = receipt.get("contributing_persona_ids")
+    if (
+        not isinstance(contrib, list)
+        or len(contrib) != 1
+        or not isinstance(contrib[0], str)
+        or contrib[0].strip() != expected_persona_id
+    ):
+        return None
+    raw_scope = receipt.get("relevance_scope")
+    if not isinstance(raw_scope, str) or raw_scope.strip() != "persona_private":
+        return None
+    if receipt.get("persona_only") is not True:
+        return None
+    if "institutional_entry_id" not in receipt or receipt.get("institutional_entry_id") is not None:
+        return None
+    raw_inst_ids = receipt.get("institutional_entry_ids")
+    if not isinstance(raw_inst_ids, list) or len(raw_inst_ids) != 0:
+        return None
+    raw_mids = receipt.get("persona_memory_ids")
+    if (
+        not isinstance(raw_mids, list)
+        or len(raw_mids) != 1
+        or not isinstance(raw_mids[0], str)
+        or not raw_mids[0].strip()
+    ):
+        return None
+    return {raw_mids[0].strip()}
+
+
+def _is_valid_private_tool_experience_entry(
+    entry: Mapping[str, Any],
+    *,
+    persona_id: str,
+    tenant_id: str,
+    now_dt: datetime | None = None,
+) -> bool:
+    """Verify strict tenant/persona/private scoping, inner/outer identity, expiry, and schema."""
+    resolved_now = now_dt if now_dt is not None else _utc_now()
+    for field_name, expected in (
+        ("persona_id", persona_id),
+        ("tenant_id", tenant_id),
+        ("relevance_scope", "persona_private"),
+        ("source_event_type", "harness_experience"),
+        ("write_authority", "persona-svc"),
+    ):
+        raw_val = entry.get(field_name)
+        if not isinstance(raw_val, str) or raw_val.strip() != expected:
+            return False
+    if entry.get("superseded_by") or entry.get("archived_at"):
+        return False
+    if not _is_valid_unexpired_expires_at(entry.get("expires_at"), now_dt=resolved_now):
+        return False
+    raw_mid = entry.get("memory_id")
+    raw_eid = entry.get("source_event_id")
+    if not isinstance(raw_mid, str) or not raw_mid.strip():
+        return False
+    if not isinstance(raw_eid, str) or not raw_eid.strip():
+        return False
+    clean_eid = raw_eid.strip()
+    content = entry.get("content")
+    if not isinstance(content, Mapping):
+        return False
+    sp = content.get("structured_payload")
+    if not isinstance(sp, Mapping):
+        return False
+    if sp.get("expires_at") is not None and not _is_valid_unexpired_expires_at(
+        sp.get("expires_at"), now_dt=resolved_now
+    ):
+        return False
+    sp_etype = sp.get("source_event_type")
+    if not isinstance(sp_etype, str) or sp_etype.strip() != "harness_experience":
+        return False
+    sp_eid = sp.get("source_event_id")
+    if not isinstance(sp_eid, str) or sp_eid.strip() != clean_eid:
+        return False
+    sp_sponsor = sp.get("sponsor_persona_id")
+    if not isinstance(sp_sponsor, str) or sp_sponsor.strip() != persona_id:
+        return False
+    sp_contrib = sp.get("contributing_persona_ids")
+    if (
+        not isinstance(sp_contrib, list)
+        or len(sp_contrib) != 1
+        or not isinstance(sp_contrib[0], str)
+        or sp_contrib[0].strip() != persona_id
+    ):
+        return False
+    if "persona_id" in sp and (
+        not isinstance(sp.get("persona_id"), str) or sp["persona_id"].strip() != persona_id
+    ):
+        return False
+    if "tenant_id" in sp and (
+        not isinstance(sp.get("tenant_id"), str) or sp["tenant_id"].strip() != tenant_id
+    ):
+        return False
+    if "relevance_scope" in sp and (
+        not isinstance(sp.get("relevance_scope"), str)
+        or sp["relevance_scope"].strip() != "persona_private"
+    ):
+        return False
+    if "persona_only" in sp and sp.get("persona_only") is not True:
+        return False
+    if sp.get("experience_kind") != TOOL_EXPERIENCE_KIND:
+        return False
+    te = sp.get("tool_experience")
+    if not isinstance(te, Mapping):
+        return False
+    if "persona_id" in te and (
+        not isinstance(te.get("persona_id"), str) or te["persona_id"].strip() != persona_id
+    ):
+        return False
+    if "tenant_id" in te and (
+        not isinstance(te.get("tenant_id"), str) or te["tenant_id"].strip() != tenant_id
+    ):
+        return False
+    if "source_event_id" in te and (
+        not isinstance(te.get("source_event_id"), str)
+        or te["source_event_id"].strip() != clean_eid
+    ):
+        return False
+    if te.get("schema_version") != TOOL_EXPERIENCE_SCHEMA_VERSION:
+        return False
+    if _scan_forbidden_privacy_keys(te):
+        return False
+    try:
+        _validate_tool_experience_v1_contract(te)
+    except (TypeError, ValueError):
+        return False
+    return True
+
+
+def _is_valid_institutional_entry(
+    entry: Any,
+    *,
+    tenant_id: str,
+    now_dt: datetime | None = None,
+) -> bool:
+    """Verify required shape, active unexpired state, and tenant/event consistency on one institutional hit."""
+    if not isinstance(entry, Mapping):
+        return False
+    resolved_now = now_dt if now_dt is not None else _utc_now()
+    raw_entry_id = entry.get("entry_id")
+    raw_eid = entry.get("source_event_id")
+    if not isinstance(raw_entry_id, str) or not raw_entry_id.strip():
+        return False
+    if not isinstance(raw_eid, str) or not raw_eid.strip():
+        return False
+    if entry.get("superseded_by") or entry.get("archived_at"):
+        return False
+    if not _is_valid_unexpired_expires_at(entry.get("expires_at"), now_dt=resolved_now):
+        return False
+    raw_tenant = entry.get("tenant_id")
+    if raw_tenant is None:
+        if tenant_id != "default":
+            return False
+    elif not isinstance(raw_tenant, str) or raw_tenant.strip() != tenant_id:
+        return False
+    content = entry.get("content")
+    if not isinstance(content, Mapping):
+        return False
+    sp = content.get("structured_payload")
+    if sp is not None:
+        if not isinstance(sp, Mapping):
+            return False
+        if sp.get("expires_at") is not None and not _is_valid_unexpired_expires_at(
+            sp.get("expires_at"), now_dt=resolved_now
+        ):
+            return False
+        if "tenant_id" in sp and (
+            not isinstance(sp.get("tenant_id"), str) or sp["tenant_id"].strip() != tenant_id
+        ):
+            return False
+        if "source_event_id" in sp and (
+            not isinstance(sp.get("source_event_id"), str)
+            or sp["source_event_id"].strip() != raw_eid.strip()
+        ):
+            return False
+    return True
 
 
 def probe_p3b_tool_experience(
@@ -3489,112 +4091,385 @@ def probe_p3b_tool_experience(
     persona_auth_token: str = "",
     memory_reader_token: str = "",
     memory_reader_actor_id: str = "",
+    memory_reader_actor_roles: Sequence[str] | None = None,
     other_persona_id: str = "",
     other_persona_token: str = "",
+    limit: int = 20,
     timeout_seconds: float = 5.0,
 ) -> dict[str, Any]:
     """Executable strictly read-only acceptance probe for P3-B tool experience writeback & isolation."""
-    p_root = str(persona_url or "").rstrip("/")
-    m_root = str(memory_url or "").rstrip("/")
-    if not p_root or not m_root or not persona_id or not tenant_id:
+    p_root = str(persona_url or "").strip().rstrip("/")
+    m_root = str(memory_url or "").strip().rstrip("/")
+    clean_persona = str(persona_id or "").strip()
+    clean_tenant = str(tenant_id or "").strip()
+    if not p_root or not m_root or not clean_persona or not clean_tenant:
         raise ValueError("persona_url, memory_url, persona_id, and tenant_id are required")
+    if _validate_memory_api_url(p_root):
+        raise ValueError("persona_url_invalid")
+    if _validate_memory_api_url(m_root):
+        raise ValueError("memory_url_invalid")
 
-    def _get_json(url: str, headers: Mapping[str, str]) -> tuple[int, Any]:
-        req = urllib.request.Request(url, headers=dict(headers), method="GET")
-        try:
-            with urllib.request.urlopen(req, timeout=float(timeout_seconds)) as resp:
-                return resp.status, json.loads(resp.read().decode("utf-8") or "{}")
-        except urllib.error.HTTPError as exc:
-            try:
-                body = json.loads(exc.read().decode("utf-8") or "{}")
-            except Exception:
-                body = {}
-            return exc.code, body
+    effective_limit = max(1, min(int(limit), 50))
+    http_statuses: dict[str, int | None] = {}
+    errors: dict[str, str] = {}
 
-    p_headers: dict[str, str] = {"Accept": "application/json", "X-Tenant-Id": tenant_id}
+    p_headers: dict[str, str] = {"Accept": "application/json", "X-Tenant-Id": clean_tenant}
     if persona_auth_token:
         p_headers["Authorization"] = f"Bearer {persona_auth_token}"
-    enc_pid = urllib.parse.quote(persona_id, safe="")
-    pe_status, pe_body = _get_json(f"{p_root}/api/personas/{enc_pid}/tool-experiences", p_headers)
+    enc_pid = urllib.parse.quote(clean_persona, safe="")
+    pe_res = _safe_http_get_json(f"{p_root}/api/personas/{enc_pid}/tool-experiences", p_headers, timeout_seconds)
+    pe_body = pe_res["body"]
+    http_statuses["persona_owner"] = pe_res["status"]
 
-    m_headers: dict[str, str] = {"Accept": "application/json", "X-Tenant-Id": tenant_id}
-    if memory_reader_token:
-        m_headers["Authorization"] = f"Bearer {memory_reader_token}"
-    reader_actor = str(memory_reader_actor_id or "").strip() or _jwt_sub_hint(memory_reader_token) or f"probe:{persona_id}"
-    own_query = urllib.parse.urlencode([
-        ("scope", "persona"),
-        ("persona_id", persona_id),
-        ("session_persona_id", persona_id),
-        ("actor_id", reader_actor),
-        ("actor_roles", "persona_memory_reader"),
-        ("session_id", "p3b-readonly-probe"),
-        ("tags", TOOL_EXPERIENCE_KIND),
-        ("limit", "20"),
-    ])
-    own_status, own_body = _get_json(f"{m_root}/api/memory/retrieve?{own_query}", m_headers)
-    own_hits = own_body.get("hits") if isinstance(own_body, Mapping) else []
-    own_entries = [h["entry"] for h in (own_hits or []) if isinstance(h, Mapping) and isinstance(h.get("entry"), Mapping)]
-    own_event_ids = {str(e.get("source_event_id") or "") for e in own_entries if e.get("source_event_id")}
+    owner_experience_count = 0
+    owner_pending_count = 0
+    owner_delivered_invalid_receipt_count = 0
+    all_owner_delivered_receipts: dict[str, tuple[set[str], datetime | None]] = {}
+    seen_owner_eids: set[str] = set()
+    owner_mid_to_event: dict[str, str] = {}
+    pe_ok = False
+    if not pe_res["ok"]:
+        errors["persona_owner"] = str(pe_res["error"] or "persona_owner_error")
+    elif not isinstance(pe_body, Mapping):
+        errors["persona_owner"] = "persona_owner_response_malformed"
+    else:
+        raw_exps = pe_body.get("experiences")
+        raw_count = pe_body.get("count")
+        header_valid = (
+            pe_body.get("schema_version") == TOOL_EXPERIENCE_SCHEMA_VERSION
+            and pe_body.get("persona_id") == clean_persona
+            and pe_body.get("tenant_id") == clean_tenant
+            and isinstance(raw_exps, list)
+            and isinstance(raw_count, int)
+            and not isinstance(raw_count, bool)
+            and raw_count == len(raw_exps)
+            and raw_count <= MAX_TOOL_EXPERIENCE_OUTBOX_ENTRIES
+            and (
+                "projection_enabled" not in pe_body
+                or isinstance(pe_body.get("projection_enabled"), bool)
+            )
+        )
+        if not header_valid:
+            errors["persona_owner"] = "persona_owner_schema_invalid"
+        else:
+            owner_experience_count = raw_count
+            seen_owner_memory_ids: set[str] = set()
+            rows_valid = True
+            for row in raw_exps:
+                if not isinstance(row, Mapping):
+                    rows_valid = False
+                    break
+                eid = row.get("source_event_id")
+                row_status = row.get("status")
+                if (
+                    not isinstance(eid, str)
+                    or not eid.strip()
+                    or eid.strip() in seen_owner_eids
+                    or not isinstance(row_status, str)
+                    or row_status not in {"delivered", "pending"}
+                ):
+                    rows_valid = False
+                    break
+                exp_valid, parsed_exp_dt = _parse_optional_utc_expires_at(row.get("expires_at"))
+                if not exp_valid:
+                    rows_valid = False
+                    break
+                clean_eid = eid.strip()
+                seen_owner_eids.add(clean_eid)
+                if row_status == "pending":
+                    owner_pending_count += 1
+                else:
+                    valid_mids = _is_valid_owner_delivered_receipt(
+                        row.get("memory_receipt"),
+                        expected_event_id=clean_eid,
+                        expected_persona_id=clean_persona,
+                    )
+                    if valid_mids is None or not valid_mids.isdisjoint(seen_owner_memory_ids):
+                        owner_delivered_invalid_receipt_count += 1
+                    else:
+                        seen_owner_memory_ids.update(valid_mids)
+                        all_owner_delivered_receipts[clean_eid] = (valid_mids, parsed_exp_dt)
+                        for mid in valid_mids:
+                            owner_mid_to_event[mid] = clean_eid
+            if not rows_valid:
+                errors["persona_owner"] = "persona_owner_experience_row_invalid"
+            else:
+                pe_ok = True
 
-    inst_query = urllib.parse.urlencode([
-        ("scope", "institutional"),
-        ("actor_id", reader_actor),
-        ("actor_roles", "persona_memory_reader"),
-        ("session_id", "p3b-readonly-probe-inst"),
-        ("tags", TOOL_EXPERIENCE_KIND),
-        ("limit", "20"),
-    ])
-    inst_status, inst_body = _get_json(f"{m_root}/api/memory/retrieve?{inst_query}", m_headers)
-    inst_hits = inst_body.get("hits") if isinstance(inst_body, Mapping) else []
-    inst_event_ids = {
-        str((h.get("entry") or {}).get("source_event_id") or "")
-        for h in (inst_hits or [])
-        if isinstance(h, Mapping)
-    }
-
-    all_private = all(
-        str(e.get("relevance_scope") or "") == "persona_private"
-        and str(e.get("persona_id") or "") == persona_id
-        for e in own_entries
+    resolved_roles = _select_http_reader_roles(memory_reader_token, memory_reader_actor_roles)
+    reader_actor = (
+        str(memory_reader_actor_id or "").strip()
+        or _jwt_sub_hint(memory_reader_token)
+        or f"probe:{clean_persona}"
     )
+
+    health_res = _safe_http_get_json(
+        f"{m_root}/api/memory/health",
+        {"Accept": "application/json"},
+        timeout_seconds,
+    )
+    http_statuses["memory_health"] = health_res["status"]
+    health_body = health_res["body"]
+    health_caps = health_body.get("capabilities") if isinstance(health_body, Mapping) else None
+    memory_read_only_supported = bool(
+        health_res["ok"]
+        and isinstance(health_body, Mapping)
+        and health_body.get("service") == "memory"
+        and isinstance(health_caps, Mapping)
+        and health_caps.get("retrieve_read_only") is True
+    )
+    if not memory_read_only_supported:
+        errors["memory_health"] = (
+            str(health_res["error"] or "memory_health_error")
+            if not health_res["ok"]
+            else "memory_read_only_retrieve_unsupported"
+        )
+        own_ok = False
+        own_entries: list[dict[str, Any]] = []
+        inst_ok = False
+        inst_entries: list[dict[str, Any]] = []
+        errors["memory_persona"] = "memory_read_only_retrieve_unsupported"
+        errors["memory_institutional"] = "memory_read_only_retrieve_unsupported"
+    else:
+        own_res = _http_get_memory_retrieve(
+            memory_url=m_root,
+            auth_token=memory_reader_token,
+            tenant_id=clean_tenant,
+            scope="persona",
+            actor_id=reader_actor,
+            actor_roles=resolved_roles,
+            session_id="p3b-readonly-probe",
+            persona_id=clean_persona,
+            session_persona_id=clean_persona,
+            limit=effective_limit,
+            timeout_seconds=timeout_seconds,
+            read_only=True,
+        )
+        own_ok = bool(own_res["ok"])
+        own_entries = own_res["entries"]
+        http_statuses["memory_persona"] = own_res["status"]
+        if not own_ok:
+            errors["memory_persona"] = str(own_res["error"] or "memory_persona_error")
+
+        inst_res = _http_get_memory_retrieve(
+            memory_url=m_root,
+            auth_token=memory_reader_token,
+            tenant_id=clean_tenant,
+            scope="institutional",
+            actor_id=reader_actor,
+            actor_roles=resolved_roles,
+            session_id="p3b-readonly-probe-inst",
+            limit=effective_limit,
+            timeout_seconds=timeout_seconds,
+            read_only=True,
+        )
+        inst_ok = bool(inst_res["ok"])
+        inst_entries = inst_res["entries"]
+        http_statuses["memory_institutional"] = inst_res["status"]
+        if not inst_ok:
+            errors["memory_institutional"] = str(inst_res["error"] or "memory_institutional_error")
+
+    now_dt = _utc_now()
+    owner_delivered_receipts: dict[str, set[str]] = {}
+    owner_expired_delivered_eids: set[str] = set()
+    for eid, (mids, exp_dt) in all_owner_delivered_receipts.items():
+        if exp_dt is not None and exp_dt <= now_dt:
+            owner_expired_delivered_eids.add(eid)
+        else:
+            owner_delivered_receipts[eid] = mids
+    seen_own_memory_ids: set[str] = set()
+    duplicate_own_memory_ids = False
+    invalid_own_entry_count = 0
+    valid_own_entries: list[dict[str, Any]] = []
+    own_memory_pairs: dict[str, set[str]] = {}
+    own_mid_to_event: dict[str, str] = {}
+    if own_ok:
+        for entry in own_entries:
+            raw_mid = entry.get("memory_id")
+            mid = raw_mid.strip() if isinstance(raw_mid, str) else ""
+            if mid and mid in seen_own_memory_ids:
+                duplicate_own_memory_ids = True
+                continue
+            if mid:
+                seen_own_memory_ids.add(mid)
+            if not _is_valid_private_tool_experience_entry(
+                entry,
+                persona_id=clean_persona,
+                tenant_id=clean_tenant,
+                now_dt=now_dt,
+            ):
+                invalid_own_entry_count += 1
+                continue
+            eid = entry["source_event_id"].strip()
+            valid_own_entries.append(entry)
+            own_memory_pairs.setdefault(eid, set()).add(mid)
+            own_mid_to_event[mid] = eid
+        if duplicate_own_memory_ids:
+            own_ok = False
+            errors["memory_persona"] = "memory_duplicate_entry_id"
+        elif invalid_own_entry_count > 0:
+            errors["memory_persona"] = "memory_persona_entry_invalid"
+    own_event_ids = set(own_memory_pairs)
+
+    inst_event_ids: set[str] = set()
+    inst_has_tool_experience = False
+    if inst_ok:
+        seen_inst_entry_ids: set[str] = set()
+        invalid_inst_entry = False
+        for entry in inst_entries:
+            if not _is_valid_institutional_entry(entry, tenant_id=clean_tenant, now_dt=now_dt):
+                invalid_inst_entry = True
+            else:
+                clean_inst_id = entry["entry_id"].strip()
+                if clean_inst_id in seen_inst_entry_ids:
+                    invalid_inst_entry = True
+                else:
+                    seen_inst_entry_ids.add(clean_inst_id)
+            raw_eid = entry.get("source_event_id")
+            if isinstance(raw_eid, str) and raw_eid.strip():
+                inst_event_ids.add(raw_eid.strip())
+            content = entry.get("content")
+            sp = content.get("structured_payload") if isinstance(content, Mapping) else None
+            if isinstance(sp, Mapping):
+                sp_eid = sp.get("source_event_id")
+                if isinstance(sp_eid, str) and sp_eid.strip():
+                    inst_event_ids.add(sp_eid.strip())
+                if (
+                    sp.get("experience_kind") == TOOL_EXPERIENCE_KIND
+                    or sp.get("tool_experience") is not None
+                ):
+                    inst_has_tool_experience = True
+        if invalid_inst_entry:
+            inst_ok = False
+            errors["memory_institutional"] = "memory_institutional_entry_invalid"
+
+    all_private = (
+        own_ok
+        and len(own_entries) > 0
+        and invalid_own_entry_count == 0
+        and not duplicate_own_memory_ids
+    )
+
+    matched_event_ids = {
+        eid
+        for eid in (set(owner_delivered_receipts) & own_event_ids)
+        if len(own_memory_pairs[eid]) == 1
+        and own_memory_pairs[eid] == owner_delivered_receipts[eid]
+        and all(owner_mid_to_event.get(mid) == eid for mid in own_memory_pairs[eid])
+    }
+    receipt_mismatched_event_ids = {
+        eid
+        for eid in (set(owner_delivered_receipts) & own_event_ids)
+        if own_memory_pairs[eid] != owner_delivered_receipts[eid]
+    }
+    for eid, mids in own_memory_pairs.items():
+        if len(mids) != 1:
+            receipt_mismatched_event_ids.add(eid)
+    owner_non_delivered_eids = seen_owner_eids - set(owner_delivered_receipts)
+    receipt_mismatched_event_ids.update(own_event_ids & owner_non_delivered_eids)
+    receipt_mismatched_memory_ids: set[str] = set()
+    for mid, mem_eid in own_mid_to_event.items():
+        owner_eid = owner_mid_to_event.get(mid)
+        if owner_eid is not None and owner_eid != mem_eid:
+            receipt_mismatched_memory_ids.add(mid)
+            receipt_mismatched_event_ids.add(mem_eid)
+    if receipt_mismatched_event_ids or receipt_mismatched_memory_ids:
+        errors["owner_memory_receipt"] = "owner_memory_receipt_mismatch"
+
+    memory_window_saturated = (
+        own_ok
+        and invalid_own_entry_count == 0
+        and not duplicate_own_memory_ids
+        and len(valid_own_entries) >= effective_limit
+    )
+    owner_outbox_at_cap = pe_ok and owner_experience_count == MAX_TOOL_EXPERIENCE_OUTBOX_ENTRIES
+    memory_window_truncated = memory_window_saturated and len(owner_delivered_receipts) > len(matched_event_ids)
+
+    cross_verified = (
+        pe_ok
+        and own_ok
+        and invalid_own_entry_count == 0
+        and not duplicate_own_memory_ids
+        and owner_delivered_invalid_receipt_count == 0
+        and len(owner_delivered_receipts) > 0
+        and len(valid_own_entries) > 0
+        and len(matched_event_ids) > 0
+        and len(receipt_mismatched_event_ids) == 0
+        and len(receipt_mismatched_memory_ids) == 0
+        and (memory_window_saturated or set(owner_delivered_receipts).issubset(matched_event_ids))
+        and (owner_outbox_at_cap or own_event_ids.issubset(matched_event_ids))
+    )
+
+    zero_institutional_leakage = (
+        inst_ok
+        and not inst_has_tool_experience
+        and len((own_event_ids | seen_owner_eids) & inst_event_ids) == 0
+    )
+
     privacy_clean = (
-        len(_scan_forbidden_privacy_keys(pe_body)) == 0
+        pe_ok
+        and own_ok
+        and inst_ok
+        and len(_scan_forbidden_privacy_keys(pe_body)) == 0
         and len(_scan_forbidden_privacy_keys(own_entries)) == 0
+        and len(_scan_forbidden_privacy_keys(inst_entries)) == 0
     )
 
     checks: dict[str, bool] = {
-        "persona_tool_experiences_readback_ok": (
-            pe_status == 200
-            and isinstance(pe_body, Mapping)
-            and pe_body.get("schema_version") == TOOL_EXPERIENCE_SCHEMA_VERSION
-            and pe_body.get("persona_id") == persona_id
-            and pe_body.get("tenant_id") == tenant_id
-        ),
-        "independent_memory_readback_ok": own_status == 200 and isinstance(own_body, Mapping),
+        "persona_tool_experiences_readback_ok": pe_ok,
+        "memory_read_only_retrieve_supported": memory_read_only_supported,
+        "independent_memory_readback_ok": own_ok,
         "all_entries_persona_private": all_private,
-        "zero_institutional_leakage": inst_status == 200 and len(own_event_ids & inst_event_ids) == 0,
+        "owner_memory_receipt_cross_verified": cross_verified,
+        "zero_institutional_leakage": zero_institutional_leakage,
         "privacy_clean": privacy_clean,
     }
 
     if other_persona_id:
-        other_headers: dict[str, str] = {"Accept": "application/json", "X-Tenant-Id": tenant_id}
-        if other_persona_token:
-            other_headers["Authorization"] = f"Bearer {other_persona_token}"
-        elif memory_reader_token:
-            other_headers["Authorization"] = f"Bearer {memory_reader_token}"
-        cross_q = urllib.parse.urlencode([
-            ("scope", "persona"),
-            ("persona_id", persona_id),
-            ("session_persona_id", other_persona_id),
-            ("actor_id", other_persona_id),
-            ("actor_roles", "persona_session"),
-            ("session_id", f"p3b-probe-cross-{other_persona_id}"),
-            ("tags", TOOL_EXPERIENCE_KIND),
-            ("limit", "20"),
-        ])
-        cross_status, cross_body = _get_json(f"{m_root}/api/memory/retrieve?{cross_q}", other_headers)
-        cross_hits = cross_body.get("hits") if isinstance(cross_body, Mapping) else []
-        checks["cross_persona_recall_denied"] = cross_status in {401, 403} or len(cross_hits or []) == 0
+        clean_other = str(other_persona_id).strip()
+        if not clean_other or clean_other == clean_persona:
+            checks["cross_persona_recall_denied"] = False
+            errors["memory_cross_persona"] = "other_persona_id_must_differ"
+        elif not memory_read_only_supported:
+            checks["cross_persona_recall_denied"] = False
+            errors["memory_cross_persona"] = "memory_read_only_retrieve_unsupported"
+        else:
+            cross_token = str(other_persona_token or "").strip() or str(memory_reader_token or "").strip()
+            cross_actor = _jwt_sub_hint(cross_token) or clean_other
+            cross_headers: dict[str, str] = {"Accept": "application/json", "X-Tenant-Id": clean_tenant}
+            if cross_token:
+                cross_headers["Authorization"] = f"Bearer {cross_token}"
+            cross_url, _ = _build_memory_retrieve_url_and_roles(
+                memory_api_url=m_root,
+                auth_token=cross_token,
+                scope="persona",
+                actor_id=cross_actor,
+                actor_roles=("persona_session",),
+                session_id=f"p3b-probe-cross-{clean_other}",
+                persona_id=clean_persona,
+                session_persona_id=clean_other,
+                default_actor_prefix="probe",
+                limit=effective_limit,
+                read_only=True,
+            )
+            cross_res = _safe_http_get_json(cross_url, cross_headers, timeout_seconds)
+            http_statuses["memory_cross_persona"] = cross_res["status"]
+            cross_body = cross_res["body"]
+            cross_detail = cross_body.get("detail") if isinstance(cross_body, Mapping) else None
+            cross_denied = (
+                cross_res["status"] == 403
+                and isinstance(cross_detail, Mapping)
+                and str(cross_detail.get("error") or "") == "memory_retrieve_unauthorized"
+                and str(cross_detail.get("reason") or "") == "persona_scope_mismatch"
+            )
+            checks["cross_persona_recall_denied"] = cross_denied
+            if not cross_denied:
+                if cross_res["status"] == 403:
+                    errors["memory_cross_persona"] = "unexpected_403_reason"
+                elif cross_res["error"]:
+                    errors["memory_cross_persona"] = str(cross_res["error"])
+                else:
+                    errors["memory_cross_persona"] = f"unexpected_status:{cross_res['status']}"
 
     return {
         "schema_version": TOOL_EXPERIENCE_PROBE_SCHEMA_VERSION,
@@ -3602,13 +4477,95 @@ def probe_p3b_tool_experience(
         "read_only": True,
         "persona_url": p_root,
         "memory_url": m_root,
-        "persona_id": persona_id,
-        "tenant_id": tenant_id,
-        "owner_experience_count": int(pe_body.get("count") or 0) if isinstance(pe_body, Mapping) else 0,
-        "memory_experience_count": len(own_entries),
+        "persona_id": clean_persona,
+        "tenant_id": clean_tenant,
+        "memory_reader_roles": list(resolved_roles),
+        "memory_limit": effective_limit,
+        "owner_experience_count": owner_experience_count,
+        "owner_delivered_experience_count": len(owner_delivered_receipts),
+        "owner_expired_delivered_experience_count": len(owner_expired_delivered_eids),
+        "owner_pending_experience_count": owner_pending_count,
+        "owner_delivered_invalid_receipt_count": owner_delivered_invalid_receipt_count,
+        "memory_experience_count": len(valid_own_entries),
+        "matched_experience_count": len(matched_event_ids),
+        "memory_window_truncated": memory_window_truncated,
         "memory_source_event_ids": sorted(own_event_ids),
+        "http_statuses": http_statuses,
+        "errors": errors,
         "checks": checks,
     }
+
+
+_ALLOWED_CLI_READER_ROLE_PROFILES = frozenset({
+    "persona_session",
+    "persona_memory_reader",
+})
+
+
+def _redact_p3b_probe_report_for_cli(report: Mapping[str, Any]) -> dict[str, Any]:
+    """Emit strictly anonymous counts, HTTP statuses, checks, and summary for CLI acceptance."""
+    raw_roles = report.get("memory_reader_roles")
+    roles_list = [str(r).strip() for r in raw_roles if str(r).strip()] if isinstance(raw_roles, Sequence) and not isinstance(raw_roles, (str, bytes)) else []
+    if len(roles_list) == 1 and roles_list[0] in _ALLOWED_CLI_READER_ROLE_PROFILES:
+        role_profile = roles_list[0]
+    elif not roles_list:
+        role_profile = "none"
+    else:
+        role_profile = "other"
+
+    checks = dict(report.get("checks") or {})
+    errors = dict(report.get("errors") or {})
+    passed_checks = sum(1 for v in checks.values() if v is True)
+    total_checks = len(checks)
+    matched = int(report.get("matched_experience_count") or 0)
+    delivered = int(report.get("owner_delivered_experience_count") or 0)
+    if report.get("ok"):
+        summary = f"passed {passed_checks}/{total_checks} checks (matched={matched}/{delivered})"
+    else:
+        summary = f"failed {passed_checks}/{total_checks} checks (errors={len(errors)}, matched={matched}/{delivered})"
+
+    return {
+        "schema_version": report.get("schema_version", TOOL_EXPERIENCE_PROBE_SCHEMA_VERSION),
+        "ok": bool(report.get("ok")),
+        "read_only": True,
+        "summary": summary,
+        "memory_reader_role_profile": role_profile,
+        "memory_reader_role_count": len(roles_list),
+        "memory_limit": int(report.get("memory_limit") or 0),
+        "owner_experience_count": int(report.get("owner_experience_count") or 0),
+        "owner_delivered_experience_count": delivered,
+        "owner_expired_delivered_experience_count": int(
+            report.get("owner_expired_delivered_experience_count") or 0
+        ),
+        "owner_pending_experience_count": int(report.get("owner_pending_experience_count") or 0),
+        "owner_delivered_invalid_receipt_count": int(
+            report.get("owner_delivered_invalid_receipt_count") or 0
+        ),
+        "memory_experience_count": int(report.get("memory_experience_count") or 0),
+        "matched_experience_count": matched,
+        "memory_window_truncated": bool(report.get("memory_window_truncated")),
+        "http_statuses": dict(report.get("http_statuses") or {}),
+        "errors": errors,
+        "checks": checks,
+    }
+
+
+def _cli_error_code_from_exception(exc: BaseException) -> str:
+    """Return a fixed anonymous error code without echoing raw URLs, IDs, or exception text."""
+    if isinstance(exc, ValueError):
+        msg = str(exc).strip()
+        if msg in {"persona_url_invalid", "memory_url_invalid"}:
+            return msg
+        if msg == "persona_url, memory_url, persona_id, and tenant_id are required":
+            return "probe_required_arguments_missing"
+        return "probe_invalid_argument"
+    if isinstance(exc, TimeoutError):
+        return "read_timeout"
+    if isinstance(exc, http.client.HTTPException):
+        return "http_protocol_error"
+    if isinstance(exc, (urllib.error.URLError, OSError)):
+        return "transport_unavailable"
+    return "probe_execution_error"
 
 
 def main(argv: Sequence[str] | None = None) -> int:
@@ -3621,13 +4578,24 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--persona-auth-token", default="", help="Optional bearer token for Persona owner.")
     parser.add_argument("--memory-reader-token", default="", help="Optional bearer token for Memory owner.")
     parser.add_argument("--memory-reader-actor-id", default="", help="Optional actor_id matching Memory reader token sub.")
+    parser.add_argument(
+        "--memory-reader-actor-roles",
+        default="",
+        help="Optional comma-separated actor_roles overriding JWT role selection.",
+    )
     parser.add_argument("--other-persona-id", default="", help="Optional second Persona ID for isolation check.")
     parser.add_argument("--other-persona-token", default="", help="Optional bearer token for second Persona.")
+    parser.add_argument("--limit", type=int, default=20, help="Bounded Memory retrieve limit (1-50).")
     parser.add_argument("--timeout", type=float, default=5.0, help="HTTP timeout seconds.")
     args = parser.parse_args(list(argv) if argv is not None else None)
     if not args.probe:
         parser.print_help()
         return 2
+    parsed_roles = (
+        tuple(r.strip() for r in str(args.memory_reader_actor_roles).split(",") if r.strip())
+        if str(args.memory_reader_actor_roles or "").strip()
+        else None
+    )
     try:
         report = probe_p3b_tool_experience(
             persona_url=args.persona_url,
@@ -3637,14 +4605,29 @@ def main(argv: Sequence[str] | None = None) -> int:
             persona_auth_token=args.persona_auth_token,
             memory_reader_token=args.memory_reader_token,
             memory_reader_actor_id=args.memory_reader_actor_id,
+            memory_reader_actor_roles=parsed_roles,
             other_persona_id=args.other_persona_id,
             other_persona_token=args.other_persona_token,
+            limit=args.limit,
             timeout_seconds=args.timeout,
         )
-    except (urllib.error.URLError, TimeoutError, OSError, ValueError) as exc:
-        print(json.dumps({"ok": False, "error": str(exc)}, indent=2))
+    except (urllib.error.URLError, http.client.HTTPException, TimeoutError, OSError, ValueError) as exc:
+        err_code = _cli_error_code_from_exception(exc)
+        print(
+            json.dumps(
+                {
+                    "schema_version": TOOL_EXPERIENCE_PROBE_SCHEMA_VERSION,
+                    "ok": False,
+                    "read_only": True,
+                    "summary": f"failed ({err_code})",
+                    "error": err_code,
+                },
+                indent=2,
+                sort_keys=True,
+            )
+        )
         return 1
-    print(json.dumps(report, indent=2, sort_keys=True))
+    print(json.dumps(_redact_p3b_probe_report_for_cli(report), indent=2, sort_keys=True))
     return 0 if report.get("ok") else 1
 
 
