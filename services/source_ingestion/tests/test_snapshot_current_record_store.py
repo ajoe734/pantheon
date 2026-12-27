@@ -16,6 +16,7 @@ import hashlib
 import json
 import os
 import random
+import shutil
 import sqlite3
 import statistics
 import subprocess
@@ -140,22 +141,24 @@ def hosted(tmp_path_factory):
     """A journal shaped like the hosted one: HOSTED_KEYS live keys of 60 closes (v1 lines, one per key)."""
     root = tmp_path_factory.mktemp("hosted-shaped")
     journal = root / "latest_market_snapshots.jsonl"
-    snapshots = {}
+    # Retain exactly the independent expectations used for each key. Keeping
+    # all 642,000 point objects alive also taxes GC during unrelated tests.
+    expected = {}
     started = time.monotonic()
     with journal.open("w", encoding="utf-8") as handle:
         for index in range(HOSTED_KEYS):
             snap = _snapshot(index)
-            snapshots[(snap.symbol, snap.dataset)] = snap
+            expected[(snap.symbol, snap.dataset)] = (snap.closes, snap.snapshot_id)
             handle.write(rs.LatestMarketSnapshotStore._envelope_line(snap.to_dict()) + "\n")
     MEASURED["build_seconds"] = round(time.monotonic() - started, 1)
-    return SimpleNamespace(root=root, journal=journal, snapshots=snapshots)
+    return SimpleNamespace(journal=journal, expected=expected)
 
 
 @pytest.fixture(scope="module")
 def sqlite_copy(hosted, tmp_path_factory):
     """sqlite-mode store that adopted a copy of the hosted-shaped journal (S0 seeding)."""
     root = tmp_path_factory.mktemp("sqlite-copy")
-    (root / hosted.journal.name).write_bytes(hosted.journal.read_bytes())
+    shutil.copyfile(hosted.journal, root / hosted.journal.name)
     started = time.monotonic()
     store = LatestMarketSnapshotStore(root / hosted.journal.name, store_mode="sqlite", export_min_interval_seconds=10**9)
     MEASURED["seed_seconds"] = round(time.monotonic() - started, 1)
@@ -181,9 +184,9 @@ def _write_measurements():
 def test_journal_reproduction_line_size_growth_and_compaction_block(hosted, tmp_path):
     """Acceptance 1: size of one 60-close line, file before/after one full day of replacements, lock time."""
     path = tmp_path / hosted.journal.name
-    path.write_bytes(hosted.journal.read_bytes())
+    shutil.copyfile(hosted.journal, path)
     store = LatestMarketSnapshotStore(path, store_mode="journal", compact_min_bytes=10**12)
-    sample = next(iter(hosted.snapshots.values()))
+    sample = _snapshot(0)
     line_bytes = len(rs.LatestMarketSnapshotStore._envelope_line(sample.to_dict()).encode()) + 1
     record_bytes = len(rs._snapshot_row(sample)[1])
     before = path.stat().st_size
@@ -224,19 +227,20 @@ def test_every_key_of_the_hosted_shaped_copy_equals_the_journal(hosted, sqlite_c
     sql = sqlite_copy.store
     assert sql.snapshot_current_stats()["record_count"] == HOSTED_KEYS
     mismatches = 0
-    for (symbol, dataset), expected in hosted.snapshots.items():
+    for (symbol, dataset), (closes, snapshot_id) in hosted.expected.items():
         stored = sql.get(symbol)
         jrnl = journal_store.get(symbol)
         same = (
-            stored.closes == jrnl.closes == expected.closes
+            stored.closes == jrnl.closes == closes
             and stored.points == jrnl.points
             and stored.lineage == jrnl.lineage
             and stored.calendar_evidence == jrnl.calendar_evidence
-            and stored.snapshot_id == jrnl.snapshot_id == expected.snapshot_id
+            and stored.snapshot_id == jrnl.snapshot_id == snapshot_id
             and stored.to_public_dict() == jrnl.to_public_dict()
         )
         mismatches += 0 if same else 1
-    MEASURED["equality"] = {"keys_compared": len(hosted.snapshots), "mismatches": mismatches}
+    MEASURED["equality"] = {"keys_compared": len(hosted.expected), "mismatches": mismatches}
+    assert len(hosted.expected) == HOSTED_KEYS
     assert mismatches == 0
     assert len(sql.reload()) == HOSTED_KEYS
 
@@ -431,7 +435,7 @@ def test_full_day_replacement_keeps_one_row_per_key_and_never_blocks_readers(sql
     stop, warm = threading.Event(), threading.Event()
     read_ms: list[float] = []
     failures: list[str] = []
-    # The fixture keeps ~640k point objects alive; a full interpreter GC pass over them is not store blocking.
+    # Exclude process-wide GC pauses from the store blocking measurement.
     gc.collect()
     gc.freeze()
 
