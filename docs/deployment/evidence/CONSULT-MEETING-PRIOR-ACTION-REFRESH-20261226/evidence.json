@@ -5,16 +5,21 @@
   "register_class": "RC2 / WP2.3 W47 MT-1",
   "delivery_state": "source_verified_pending_review",
   "target_base": "origin/dev",
-  "review_round": 2,
+  "review_round": 3,
   "previous_review": {
     "pr": 9408,
-    "reviewed_head": "04ef2e81f8a206c4883b034a820886fa438fcabb",
+    "reviewed_head": "223e1491ddbf594f08c8324bc56ef16a71d70ebf",
     "decision": "reopen",
     "findings_resolved": [
-      "1. Fixed test_w51_to_w52_resubmission_v5_and_source_ref_executability_real_owner with distinct note/command keys, explicit HTTP 409 conflicting-replay assertion, full v1->v2->v3->v4->W51->v5->W52->v6 lifecycle (legacy_cursor=False/True), old-revision/wrong-ref/mixed-action rejection, and single-PATCH retry safety; verified 83/83 passed on isolated PG16 via scripts.disposable_container.postgres_container.",
-      "2. Extracted partition_action_source_refs/prior_work_visible_refs in meeting_outputs.py and _build_prior_source_rejection_entry in meetings.py to keep index, explicit reason, source_action_id, screened valid_source_refs exact provenance, prior_work_refs, and leak-free unscreened_ref_count without auto-stripping, changing assignee/ticket, or adding action_id; added source_action_id to wait_decision_rejected; fixed execute_persona_meeting so outcome=='actions_adopted' with zero adopted actions records completed_no_proposal (proposals_issued if proposals exist, no_testable_hypothesis for MT-4) while preserving valid same-round action_reviews and sibling actions.",
-      "3. Added #9404 residual to existing RC2 WP2.3 W47 row in docs/operations/problem-register.md and separated read bounds (3x8=24 paginated vs 4x8=32 with named original) plus existing writer volumes/growth/caps/cleanup and RC3 WP3.1 unverified whole-store cleanup boundaries below."
-    ]
+      "1. Finding 1 (sticky evidence_failed on source-verification ticket GET failure): meetings.py now checks _prior_action_evidence_complete (record status, source_status, reason, and item evidence_available is False when evidence_refs nonempty) instead of only record['status'], and meeting_outputs.py sets source_status='unavailable' on exception when note content was read. Preserves note content and other lanes' continuation tokens while holding the old watermark across both tail-page and multi-page 403 failures until a clean recovery pass completes.",
+      "2. Finding 2 (separate refusal detection from echo authorization for prior_work_refs): meeting_outputs.py adds shared is_visible_meeting_case_item and private _prior_work_refusal_refs (for strict refusal detection) while prior_work_visible_refs screens tenant, privacy, status, test flags, uniqueness, screened_case_file, and blocked_aliases for echo authorization. meetings.py removes the unscreened allowed_citations fallback and facts:meeting_action_* stripping in _build_prior_source_rejection_entry, threads screened_case_file and blocked_aliases through _validate_adopted_actions and _build_in_round_wait_state in both execute_persona_meeting call sites, and imports the helpers at module top level. Private/foreign/denied/unloaded prior refs now count strictly in unscreened_ref_count without echoing IDs.",
+      "3. Finding 3 (Research GET upper bounds accounting): updated runtime_budget.research_read_bounds_per_meeting to separate selection, evidence, source-verification detail GET (meeting_outputs.py:2004-2016), and total Research GETs (<=30 for 3 lanes; <=40 with named original), backed by deterministic test_read_meeting_actions_get_upper_bounds_include_source_detail_gets."
+    ],
+    "prior_round_2_resolved": {
+      "reviewed_head": "04ef2e81f8a206c4883b034a820886fa438fcabb",
+      "decision": "reopen",
+      "summary": "Fixed PG16 v1->v6 resubmission test with HTTP 409 check, structured rejection provenance preserving distinct valid_source_refs and completed_no_proposal outcome when all actions are rejected, and recorded #9404 residual in problem-register.md."
+    }
   },
   "hosted_readonly_baseline": {
     "source": "read-only hosted receipts (no hosted mutation, deploy, or live model turn)",
@@ -107,7 +112,7 @@
   },
   "reproducible_tests": {
     "status": "passed",
-    "note": "Local deterministic and isolated PG16 tests are reported separately from read-only hosted baseline receipts above.",
+    "note": "Local deterministic and isolated PG16 tests are reported separately from read-only hosted baseline receipts above. All suites ran cleanly on the final round-3 head before commit.",
     "suites": {
       "pg16_real_owner_action_loop": {
         "command": ".venv-pantheon/bin/python3 -m pytest -q services/consultation/tests/test_persona_meeting_action_loop.py (isolated RESEARCH_MEETING_TEST_DSN via scripts.disposable_container.postgres_container)",
@@ -115,28 +120,21 @@
         "passed": 83,
         "failed": 0,
         "skipped": 0,
-        "duration": "152.61s",
+        "duration": "124.16s",
         "notes": "Includes both legacy_cursor=False and legacy_cursor=True of test_w51_to_w52_resubmission_v5_and_source_ref_executability_real_owner with explicit HTTP 409 conflicting note replay check, full v1->v2->v3->v4->W51->v5->W52->v6 lifecycle, old-revision/wrong-ref/mixed-action rejection, and single-PATCH retry safety."
       },
-      "outputs_review_binding_list_conclusion_adapter": {
-        "command": ".venv-pantheon/bin/python3 -m pytest -q services/consultation/tests/test_meeting_outputs.py services/consultation/tests/test_meeting_action_review_evidence_binding.py services/consultation/tests/test_meeting_list_conclusion.py services/openclaw-gateway-adapter/tests/test_consultation_meeting_rounds.py",
+      "consultation_and_adapter_combined": {
+        "command": ".venv-pantheon/bin/python3 -m pytest -q services/consultation/tests/test_meeting_outputs.py services/consultation/tests/test_meeting_action_review_evidence_binding.py services/consultation/tests/test_meeting_list_conclusion.py services/openclaw-gateway-adapter/tests/test_consultation_meeting_rounds.py services/consultation/tests/test_persona_meetings.py",
         "exit_code": 0,
-        "passed": 153,
+        "passed": 386,
         "failed": 0,
         "skipped": 0,
-        "duration": "80.55s"
-      },
-      "persona_meetings_full": {
-        "command": ".venv-pantheon/bin/python3 -m pytest -q services/consultation/tests/test_persona_meetings.py (then -k rerun of the 2 new tests after removing duplicate bad import line)",
-        "exit_code": 0,
-        "passed": 229,
-        "failed": 0,
-        "skipped": 0,
-        "details": "Full run: 227 passed / 2 failed (ModuleNotFoundError from duplicate import of HttpContributionProvider, already imported at module line 40) in 218.46s; after removing those 2 lines, rerun passed: 2 passed, 227 deselected in 9.73s."
+        "duration": "375.86s",
+        "notes": "Includes tail_page and multi_page source-detail 403 sticky evidence_failed/watermark recovery tests, formal adoption and Round-2 wait screening tests (private/foreign/denied/visible prior refs), prior_work_visible_refs vs refusal-ref separation test, and Research GET upper-bound tests (30 / 40)."
       },
       "repo_guards": {
-        "runtime_mirror_guard": "git diff --name-status origin/dev | python3 scripts/check_staged_generated_files.py --diff-name-status -> exit 0 (RUNTIME_MIRROR_GUARD_OK)",
-        "diff_budget_pre_final_commit": "python3 scripts/git/diff_budget.py --base origin/dev -> exit 0 (production +150, test +601, docs/evidence +159 on bc2ce5d354)"
+        "runtime_mirror_guard": "git diff --name-status origin/dev | python3 scripts/check_staged_generated_files.py --diff-name-status -> exit 0",
+        "diff_budget_pre_commit": "python3 scripts/git/diff_budget.py --base origin/dev -> exit 0 (production +308, test +1039, docs/evidence +211 vs origin/dev)"
       }
     }
   },
@@ -146,14 +144,18 @@
     "hosted_scale": "3 enrolled trading personas, <=3 meetings/persona/ISO week (<=9 scheduled meetings/week, ~1.3 meetings/day)",
     "research_read_bounds_per_meeting": {
       "three_lane_paginated_reads": {
-        "list_queries": "<=3 (outstanding, submitted, reviewed at ACTION_REVIEW_PAGE_SIZE=1; legacy completed_lanes ignored)",
-        "evidence_reads": "<=24 (3 lanes x ACTION_EVIDENCE_REFS=8)"
+        "selection_list_gets": "<=3 GET /api/research/tickets?... (outstanding, submitted, reviewed at ACTION_REVIEW_PAGE_SIZE=1; legacy completed_lanes ignored)",
+        "evidence_gets": "<=24 GET /api/research/notes/{id} or /artifacts/{id} (3 tickets x ACTION_EVIDENCE_REFS=8)",
+        "source_verification_detail_gets": "<=3 GET /api/research/tickets/{tid} (meeting_outputs.py:2004-2016; at most 1 cached detail GET per selected ticket whose research_note cites meeting_case_item)",
+        "total_research_gets": "<=30 (3 list + 24 evidence + 3 source-verification detail; verified by test_read_meeting_actions_get_upper_bounds_include_source_detail_gets)"
       },
       "with_named_original_ticket": {
-        "ticket_gets": "+1 optional GET via _read_named_original when continue_ticket_id is explicitly named (pre-existing bound, unchanged)",
-        "total_queries": "<=4 (1 named original + 3 paginated lanes)",
-        "evidence_reads": "<=32 (4 tickets x ACTION_EVIDENCE_REFS=8)"
+        "selection_gets": "<=4 (3 paginated lane list GETs + 1 optional GET /api/research/tickets/{continue_ticket_id} via _read_named_original; pre-existing bound, unchanged)",
+        "evidence_gets": "<=32 (4 distinct tickets x ACTION_EVIDENCE_REFS=8)",
+        "source_verification_detail_gets": "<=4 GET /api/research/tickets/{tid} (meeting_outputs.py:2004-2016; at most 1 cached detail GET per selected ticket whose research_note cites meeting_case_item)",
+        "total_research_gets": "<=40 (3 list + 1 named original + 32 evidence + 4 source-verification detail; verified by test_read_meeting_actions_get_upper_bounds_include_source_detail_gets)"
       },
+      "consultation_source_meeting_readback_cache_cap": "<=8 cached GETs per meeting via _source_meeting (pre-existing bound, unchanged)",
       "byte_caps": {
         "shared_action_context_cap_bytes": 524288,
         "case_file_cap_bytes": 262144,

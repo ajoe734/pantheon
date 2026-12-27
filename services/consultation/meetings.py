@@ -43,8 +43,13 @@ import uuid
 from services.persona import consult_triggers
 
 from .meeting_outputs import (
+    action_source_identity_error,
+    action_source_refs_error,
     is_search_case_item,
+    is_visible_meeting_case_item,
     normalize_public_source_error,
+    partition_action_source_refs,
+    prior_work_visible_refs,
     shared_owner_reads,
     validate_public_meeting_item,
 )
@@ -2491,7 +2496,7 @@ def _participant_action_capability(tenant_id: str, persona_id: str,
         return {**result, "reason": f"persona_owner_{type(exc).__name__}"}
 
 
-def _executable_action_source_ids(case_file: Mapping[str, Any]) -> set[str]:
+def _executable_action_source_ids(case_file: Mapping[str, Any], *, tenant: Any = None) -> set[str]:
     """Return unique screened shared case-file item IDs eligible as new-action source_refs.
 
     Excludes prior-work items (``meeting_action:*`` / ``facts:meeting_action_*``),
@@ -2503,6 +2508,7 @@ def _executable_action_source_ids(case_file: Mapping[str, Any]) -> set[str]:
     groups = case_file.get("groups") if isinstance(case_file, Mapping) else None
     if not isinstance(groups, Mapping):
         return set()
+    effective_tenant = tenant if tenant is not None else case_file.get("tenant_id")
     for group in groups.values():
         if not isinstance(group, Mapping):
             continue
@@ -2525,6 +2531,8 @@ def _executable_action_source_ids(case_file: Mapping[str, Any]) -> set[str]:
             or item.get("source_kind") == "meeting_action"
         ):
             continue
+        if not _is_safe_rejected_ref_case_item(item, case_file, effective_tenant):
+            continue
         eligible.add(iid)
     return eligible
 
@@ -2534,38 +2542,7 @@ def _is_safe_rejected_ref_case_item(
     case_file: Mapping[str, Any],
     tenant: Any,
 ) -> bool:
-    if not isinstance(item, Mapping):
-        return False
-    if tenant is not None and (
-        case_file.get("tenant_id", tenant) != tenant or item.get("tenant_id", tenant) != tenant
-    ):
-        return False
-    if str(item.get("status") or "").strip().lower() in {"unavailable", "denied", "missing", "error"}:
-        return False
-    subject = case_file.get("subject") if isinstance(case_file.get("subject"), Mapping) else {}
-    subject_fields = item.get("subject_fields") if isinstance(item.get("subject_fields"), Mapping) else {}
-    for value in (case_file, subject, item, subject_fields):
-        if not isinstance(value, Mapping):
-            continue
-        if tenant is not None and value.get("tenant_id", tenant) != tenant:
-            return False
-        if (
-            value.get("memory_layer") == "persona_private"
-            or value.get("relevance_scope") == "persona_private"
-            or value.get("visibility") == "private"
-            or value.get("visibility_scope") == "private"
-            or value.get("private") is True
-            or value.get("is_test") is True
-            or value.get("test_only") is True
-            or value.get("data_origin") in {"test", "fixture", "synthetic"}
-        ):
-            return False
-    if (
-        item.get("kind") in {"meeting_action_ticket", "meeting_action_result"}
-        or item.get("source_kind") == "meeting_action"
-    ):
-        return False
-    return True
+    return is_visible_meeting_case_item(item, case_file, tenant, allow_meeting_action=False)
 
 
 def _build_prior_source_rejection_entry(
@@ -2575,18 +2552,24 @@ def _build_prior_source_rejection_entry(
     refs: Sequence[str],
     meeting: Mapping[str, Any],
     allowed_citations: set[str],
+    screened_case_file: Optional[Mapping[str, Any]] = None,
+    blocked_aliases: Optional[set[str]] = None,
 ) -> Dict[str, Any]:
     """Preserve explicit rejection cause, action identity, and screened provenance."""
-    from .meeting_outputs import partition_action_source_refs, prior_work_visible_refs
-
+    blocked = set(blocked_aliases or ())
     prior_refs, non_prior_refs = partition_action_source_refs(list(refs), meeting)
-    known_prior_items, known_prior_ids = prior_work_visible_refs(meeting)
-    case_file = meeting.get("case_file")
+    visible_prior_items, visible_prior_ids = prior_work_visible_refs(
+        meeting,
+        screened_case_file=screened_case_file,
+        blocked_aliases=blocked,
+    )
+    raw_case_file = meeting.get("case_file")
+    effective_case = screened_case_file if screened_case_file is not None else raw_case_file
     tenant = meeting.get("tenant_id")
-    has_case_groups = isinstance(case_file, Mapping) and isinstance(case_file.get("groups"), Mapping)
+    has_case_groups = isinstance(effective_case, Mapping) and isinstance(effective_case.get("groups"), Mapping)
     case_items_by_id: Dict[str, List[Mapping[str, Any]]] = {}
     if has_case_groups:
-        for group in case_file["groups"].values():
+        for group in effective_case["groups"].values():
             if not isinstance(group, Mapping):
                 continue
             for citem in group.get("items") or []:
@@ -2601,36 +2584,45 @@ def _build_prior_source_rejection_entry(
             if ev_id:
                 new_ev_by_id.setdefault(ev_id, []).append(ev)
 
+    prov_case = effective_case if isinstance(effective_case, Mapping) else raw_case_file
     valid_source_refs: List[Dict[str, Any]] = []
     prior_work_refs: List[str] = []
     unscreened_ref_count = 0
     for r in non_prior_refs:
-        if r not in allowed_citations:
+        if r in blocked or r not in allowed_citations:
             unscreened_ref_count += 1
             continue
         if has_case_groups:
             matches = case_items_by_id.get(r)
             if matches is None:
                 matches = new_ev_by_id.get(r)
-            if not matches or len(matches) != 1 or not _is_safe_rejected_ref_case_item(matches[0], case_file, tenant):
+            if not matches or len(matches) != 1 or not _is_safe_rejected_ref_case_item(matches[0], effective_case, tenant):
                 unscreened_ref_count += 1
                 continue
         prov: Dict[str, Any] = {"kind": "meeting_case_item", "artifact_id": r}
         if meeting.get("meeting_id"):
             prov["meeting_id"] = str(meeting["meeting_id"])
-        if isinstance(case_file, Mapping):
-            if case_file.get("case_file_id"):
-                prov["case_file_id"] = str(case_file["case_file_id"])
-            if case_file.get("digest"):
-                prov["checksum"] = str(case_file["digest"])
+        if isinstance(prov_case, Mapping):
+            case_file_id = prov_case.get("case_file_id") or (
+                raw_case_file.get("case_file_id") if isinstance(raw_case_file, Mapping) else None
+            )
+            digest = prov_case.get("digest") or (
+                raw_case_file.get("digest") if isinstance(raw_case_file, Mapping) else None
+            )
+            if case_file_id:
+                prov["case_file_id"] = str(case_file_id)
+            if digest:
+                prov["checksum"] = str(digest)
         valid_source_refs.append(prov)
     for r in prior_refs:
-        stripped = (
-            r.removeprefix("meeting_action:")
-            .removeprefix("facts:meeting_action_ticket:")
-            .removeprefix("facts:meeting_action_result:")
+        ticket_ref_id = r.removeprefix("meeting_action:") if r.startswith("meeting_action:") else r
+        is_valid_prior_identity = (
+            (r in visible_prior_ids or (r.startswith("meeting_action:") and ticket_ref_id in visible_prior_ids))
+            and r not in blocked
+            and ticket_ref_id not in blocked
         )
-        if r in known_prior_items or stripped in known_prior_ids or r in allowed_citations:
+        is_visible_prior_item = r in visible_prior_items and r not in blocked
+        if is_visible_prior_item or is_valid_prior_identity:
             prior_work_refs.append(r)
         else:
             unscreened_ref_count += 1
@@ -2647,7 +2639,9 @@ def _build_prior_source_rejection_entry(
 
 
 def _validate_adopted_actions(raw: Mapping[str, Any], meeting: Mapping[str, Any],
-                             allowed_citations: set[str], *, recheck_capabilities: bool = False
+                             allowed_citations: set[str], *, recheck_capabilities: bool = False,
+                             screened_case_file: Optional[Mapping[str, Any]] = None,
+                             blocked_aliases: Optional[set[str]] = None
                              ) -> Tuple[List[Dict], List[Dict], List[Dict]]:
     """Only an explicit chair adoption produces work; rounds remain advisory."""
     actions, reviews, rejected = [], [], []
@@ -2682,7 +2676,6 @@ def _validate_adopted_actions(raw: Mapping[str, Any], meeting: Mapping[str, Any]
             subject = " ".join(subject.split())
             if len(subject) <= 120:
                 action["subject"] = subject
-        from .meeting_outputs import action_source_identity_error, action_source_refs_error
         identity_error = action_source_identity_error(action["source_action_id"], meeting)
         if identity_error:
             rejected.append({"index": idx, "reason": identity_error})
@@ -2716,6 +2709,8 @@ def _validate_adopted_actions(raw: Mapping[str, Any], meeting: Mapping[str, Any]
                             refs=refs,
                             meeting=meeting,
                             allowed_citations=allowed_citations,
+                            screened_case_file=screened_case_file,
+                            blocked_aliases=blocked_aliases,
                         )
                     )
                 else:
@@ -5029,6 +5024,8 @@ def _build_in_round_wait_state(
     allowed_case_ids: set[str],
     calls_made: int,
     max_calls: int,
+    screened_case_file: Optional[Mapping[str, Any]] = None,
+    blocked_aliases: Optional[set[str]] = None,
 ) -> Optional[Dict[str, Any]]:
     """Validate and bind an explicit round-2 chair wait_for_evidence decision."""
     if chair_decision.get("decision") != "wait_for_evidence":
@@ -5062,6 +5059,8 @@ def _build_in_round_wait_state(
             {"actions": [action_spec]},
             meeting,
             allowed_case_ids,
+            screened_case_file=screened_case_file,
+            blocked_aliases=blocked_aliases,
         )
         if not valid_actions or rejected:
             meeting.setdefault("wait_decision_rejected", []).append(
@@ -5654,9 +5653,11 @@ def execute_persona_meeting(
                 built_wait = _build_in_round_wait_state(
                     meeting=meeting,
                     chair_decision=chair_round2_decision,
-                    allowed_case_ids=_executable_action_source_ids(prompt_case_file),
+                    allowed_case_ids=_executable_action_source_ids(prompt_case_file, tenant=tenant_id),
                     calls_made=calls_made,
                     max_calls=max_calls,
+                    screened_case_file=prompt_case_file,
+                    blocked_aliases=blocked_case_aliases,
                 )
                 if built_wait is not None:
                     meeting["wait_state"] = built_wait
@@ -6031,8 +6032,10 @@ def execute_persona_meeting(
         chair_preread_ids=preread_ids_by_persona.get(chair_persona_id, set()),
     )
     actions, reviews, rejected_actions = _validate_adopted_actions(
-        raw_synthesis or {}, meeting, _executable_action_source_ids(prompt_case_file),
-        recheck_capabilities=True)
+        raw_synthesis or {}, meeting, _executable_action_source_ids(prompt_case_file, tenant=tenant_id),
+        recheck_capabilities=True,
+        screened_case_file=prompt_case_file,
+        blocked_aliases=blocked_case_aliases)
     # A malformed/REVIEW synthesis cannot become a new source of work.
     if synthesis["outcome"] == "REVIEW":
         actions, reviews = [], []
@@ -6063,6 +6066,30 @@ def execute_persona_meeting(
         memory_url=memory_url,
         default_case_id=default_case_id,
     )
+
+
+def _prior_action_evidence_complete(meeting: Mapping[str, Any]) -> bool:
+    """Return True only when every fetched prior-action evidence and source verification succeeded."""
+    for record in meeting.get("prior_action_evidence") or []:
+        if not isinstance(record, Mapping):
+            return False
+        if record.get("status") != "ok":
+            return False
+        source_status = record.get("source_status")
+        if source_status is not None and source_status != "ok":
+            return False
+        if record.get("reason"):
+            return False
+    for item in meeting.get("prior_actions") or []:
+        if not isinstance(item, Mapping):
+            continue
+        if (
+            item.get("state") in {"submitted", "accepted", "returned"}
+            and bool(item.get("evidence_refs"))
+            and item.get("evidence_available") is False
+        ):
+            return False
+    return True
 
 
 def _close_persona_meeting(*, store: Any, meeting: Dict[str, Any], spec: Mapping[str, Any],
@@ -6247,7 +6274,7 @@ def _close_persona_meeting(*, store: Any, meeting: Dict[str, Any], spec: Mapping
     next_due = compute_next_due_at(now_closed, cadence)
     source = meeting.get("prior_actions_source") or {}
     pages = source.get("pages") or {}
-    evidence_read = all(e.get("status") == "ok" for e in meeting.get("prior_action_evidence") or [])
+    evidence_read = _prior_action_evidence_complete(meeting)
     scan = source.get("scan") or {}
     all_lanes_ok = (
         source.get("status") == "ok"

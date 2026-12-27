@@ -2094,3 +2094,167 @@ def test_partition_action_source_refs_preserves_order_and_deduplicates() -> None
     )
     assert prior == [f"meeting_action:{tid}", "facts:custom-prior", tid]
     assert non_prior == ["facts:pool:p1@1", "facts:registry:r1"]
+
+
+def test_prior_work_visible_refs_excludes_hidden_foreign_denied_while_refusal_keeps_all() -> None:
+    from services.consultation.meeting_outputs import (
+        action_source_refs_error,
+        partition_action_source_refs,
+        prior_work_visible_refs,
+    )
+
+    valid_tid = "rt-action-02c80692d05b699eefcffe7e2a8ee4dc"
+    foreign_tid = "rt-action-11111111111111111111111111111111"
+    denied_tid = "rt-action-22222222222222222222222222222222"
+    meeting = {
+        "tenant_id": "tenant-a",
+        "prior_actions": [
+            {"action_id": valid_tid, "ticket_id": valid_tid, "tenant_id": "tenant-a"},
+            {"action_id": foreign_tid, "ticket_id": foreign_tid, "tenant_id": "tenant-b"},
+            {"action_id": denied_tid, "ticket_id": denied_tid, "tenant_id": "tenant-a", "status": "denied"},
+        ],
+        "case_file": {
+            "tenant_id": "tenant-a",
+            "groups": {
+                "facts": {
+                    "items": [
+                        {"item_id": "facts:meeting_action_result:visible-ok", "kind": "meeting_action_result", "excerpt": "ok"},
+                        {"item_id": "facts:meeting_action_result:private-hidden", "kind": "meeting_action_result", "visibility": "private", "excerpt": "secret"},
+                        {"item_id": "facts:meeting_action_result:foreign-item", "kind": "meeting_action_result", "tenant_id": "tenant-b", "excerpt": "foreign"},
+                        {"item_id": "facts:meeting_action_result:denied-item", "kind": "meeting_action_result", "status": "denied", "excerpt": "denied"},
+                        {"item_id": "facts:meeting_action_result:unavail-item", "kind": "meeting_action_result", "status": "unavailable", "excerpt": "unavail"},
+                        {"item_id": "facts:meeting_action_result:test-item", "kind": "meeting_action_result", "is_test": True, "excerpt": "test"},
+                        {"item_id": "facts:meeting_action_result:priv-layer", "kind": "meeting_action_result", "memory_layer": "persona_private", "excerpt": "priv"},
+                        {"item_id": "facts:meeting_action_result:dup-item", "kind": "meeting_action_result", "excerpt": "dup1"},
+                        {"item_id": "facts:meeting_action_result:dup-item", "kind": "meeting_action_result", "excerpt": "dup2"},
+                    ]
+                }
+            },
+        },
+    }
+    visible_items, visible_ids = prior_work_visible_refs(meeting)
+    assert visible_items == {"facts:meeting_action_result:visible-ok"}
+    assert visible_ids == {valid_tid}
+
+    stripped_case = {"tenant_id": "tenant-a", "groups": {"facts": {"items": []}}}
+    assert prior_work_visible_refs(meeting, screened_case_file=stripped_case) == (set(), {valid_tid})
+    assert prior_work_visible_refs(meeting, blocked_aliases={valid_tid}) == (
+        {"facts:meeting_action_result:visible-ok"},
+        set(),
+    )
+
+    all_prior_refs = [
+        "facts:meeting_action_result:visible-ok",
+        "facts:meeting_action_result:private-hidden",
+        "facts:meeting_action_result:foreign-item",
+        "facts:meeting_action_result:denied-item",
+        "facts:meeting_action_result:unavail-item",
+        "facts:meeting_action_result:test-item",
+        "facts:meeting_action_result:priv-layer",
+        "facts:meeting_action_result:dup-item",
+        f"meeting_action:{foreign_tid}",
+        f"meeting_action:{denied_tid}",
+        "facts:pool:p1@1",
+    ]
+    prior, non_prior = partition_action_source_refs(all_prior_refs, meeting)
+    assert prior == all_prior_refs[:-1]
+    assert non_prior == ["facts:pool:p1@1"]
+    assert action_source_refs_error(all_prior_refs, meeting) == "prior_submission_not_source_support"
+
+
+def test_read_meeting_actions_get_upper_bounds_include_source_detail_gets(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from services.consultation import meeting_outputs as mo
+
+    monkeypatch.setenv("PANTHEON_RESEARCH_JWT_SECRET", "test-action-secret-with-enough-length")
+    monkeypatch.setattr(mo, "_note_meeting_sources", lambda *args, **kwargs: [{"status": "ok"}])
+    series = {"meeting_type": "MT-1", "subject_ref": "pool:p1"}
+
+    def make_ticket(tid: str, state: str, mid: str) -> dict[str, Any]:
+        refs = [
+            {"kind": "research_note", "artifact_id": f"note-{tid}-{i}", "checksum": f"chk-{tid}-{i}"}
+            for i in range(8)
+        ]
+        return {
+            "ticket_id": tid,
+            "action_id": tid,
+            "tenant_id": "tenant-a",
+            "owner": "p1",
+            "assignee": "p1",
+            "reviewer_id": "consultation-svc",
+            "action_state": state,
+            "revision": 2,
+            "meeting_action": {
+                "meeting_id": mid,
+                "source_action_id": f"src-{tid}",
+                "meeting_type": "MT-1",
+                "subject_ref": "pool:p1",
+                "assignee_kind": "persona",
+                "deliverable": "D",
+                "acceptance_criterion": "C",
+                "reviewer_id": "consultation-svc",
+            },
+            "evidence_refs": refs,
+            "lifecycle_history": [],
+        }
+
+    tickets = {
+        "rt-out": make_ticket("rt-out", "returned", "mtg-prev-1"),
+        "rt-sub": make_ticket("rt-sub", "submitted", "mtg-prev-2"),
+        "rt-acc": make_ticket("rt-acc", "accepted", "mtg-prev-3"),
+        "rt-named": make_ticket("rt-named", "submitted", "mtg-prev-4"),
+    }
+
+    def run_case(include_named: bool) -> dict[str, int]:
+        counts = {"list": 0, "named": 0, "note": 0, "detail": 0, "total": 0}
+
+        def transport(method: str, url: str, headers: Mapping[str, str], body: Any) -> tuple[int, dict[str, Any]]:
+            assert method == "GET"
+            counts["total"] += 1
+            parsed = urllib.parse.urlsplit(url)
+            if parsed.path == "/api/research/tickets":
+                counts["list"] += 1
+                state = urllib.parse.parse_qs(parsed.query)["action_state"][0]
+                if "returned" in state:
+                    return 200, {"data": [tickets["rt-out"]], "page_info": {"next_page_token": None}}
+                if state == "submitted":
+                    return 200, {"data": [tickets["rt-sub"]], "page_info": {"next_page_token": None}}
+                return 200, {"data": [tickets["rt-acc"]], "page_info": {"next_page_token": None}}
+            if parsed.path.startswith("/api/research/tickets/"):
+                tid = parsed.path.rsplit("/", 1)[1]
+                if include_named and tid == "rt-named" and counts["named"] == 0:
+                    counts["named"] += 1
+                else:
+                    counts["detail"] += 1
+                return 200, tickets[tid]
+            if parsed.path.startswith("/api/research/notes/"):
+                counts["note"] += 1
+                nid = parsed.path.rsplit("/", 1)[1]
+                tid = nid.split("-")[1] + "-" + nid.split("-")[2]
+                idx = nid.split("-")[3]
+                return 200, {
+                    "note_id": nid,
+                    "title": "N",
+                    "body": "Body",
+                    "source_refs": [{"kind": "meeting_case_item", "artifact_id": "facts:pool:p1@1"}],
+                    "_meeting_digest": f"chk-{tid}-{idx}",
+                    "_meeting_binding": {"tenant_id": "tenant-a", "ticket_id": tid},
+                }
+            raise AssertionError(f"unexpected GET {url}")
+
+        meeting: dict[str, Any] = {
+            "tenant_id": "tenant-a",
+            "meeting_id": "mtg-cur",
+            "meeting_series": series,
+        }
+        if include_named:
+            meeting["continue_ticket_id"] = "rt-named"
+            meeting["submission_revision"] = 2
+        res = mo.read_meeting_actions(meeting, transport=transport)
+        assert res["status"] == "ok"
+        assert all(ev["status"] == "ok" and ev["source_status"] == "ok" for ev in res["evidence"])
+        return counts
+
+    assert run_case(False) == {"list": 3, "named": 0, "note": 24, "detail": 3, "total": 30}
+    assert run_case(True) == {"list": 3, "named": 1, "note": 32, "detail": 4, "total": 40}

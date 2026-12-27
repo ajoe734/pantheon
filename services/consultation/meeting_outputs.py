@@ -2019,6 +2019,8 @@ def read_meeting_actions(meeting: Mapping[str, Any], *, transport: HttpTransport
                     record["source_status"] = "ok" if all(r["status"] == "ok" for r in sources) else "partial"
             except Exception as exc:
                 item["evidence_available"] = False
+                if record.get("status") == "ok" and "source_status" not in record:
+                    record["source_status"] = "unavailable"
                 record["reason"] = str(exc) if isinstance(exc, MeetingOutputRoutingError) else type(exc).__name__
             evidence.append(record)
     result = {"status": "degraded" if failures and items else "unavailable" if failures else "ok",
@@ -2062,8 +2064,55 @@ def action_source_identity_error(source: Any, meeting: Mapping[str, Any]) -> str
     return None
 
 
-def prior_work_visible_refs(meeting: Mapping[str, Any]) -> tuple[set[str], set[str]]:
-    """Return prior-action case item IDs and ticket/action IDs visible in this meeting."""
+def is_visible_meeting_case_item(
+    item: Mapping[str, Any],
+    case_file: Mapping[str, Any],
+    tenant: Any,
+    *,
+    allow_meeting_action: bool = False,
+) -> bool:
+    """Return True iff a case-file item may be echoed under tenant, privacy, and status rules."""
+    if not isinstance(item, Mapping):
+        return False
+    if str(item.get("status") or "").strip().lower() in {"unavailable", "denied", "missing", "error"}:
+        return False
+    subject = case_file.get("subject") if isinstance(case_file.get("subject"), Mapping) else {}
+    subject_fields = item.get("subject_fields") if isinstance(item.get("subject_fields"), Mapping) else {}
+    for value in (case_file, subject, item, subject_fields):
+        if not isinstance(value, Mapping):
+            continue
+        if tenant is not None and value.get("tenant_id", tenant) != tenant:
+            return False
+        if (
+            value.get("memory_layer") == "persona_private"
+            or value.get("relevance_scope") == "persona_private"
+            or value.get("visibility") == "private"
+            or value.get("visibility_scope") == "private"
+            or value.get("private") is True
+            or value.get("is_test") is True
+            or value.get("test_only") is True
+            or value.get("data_origin") in {"test", "fixture", "synthetic"}
+        ):
+            return False
+    if (
+        item.get("source_owner") == "memory"
+        and item.get("memory_layer") != "institutional"
+        and item.get("relevance_scope") != "persona_and_committee"
+    ):
+        return False
+    if not allow_meeting_action and (
+        item.get("kind") in {"meeting_action_ticket", "meeting_action_result"}
+        or item.get("source_kind") == "meeting_action"
+        or str(item.get("item_id") or "").strip().startswith(
+            ("meeting_action:", "facts:meeting_action_ticket:", "facts:meeting_action_result:")
+        )
+    ):
+        return False
+    return True
+
+
+def _prior_work_refusal_refs(meeting: Mapping[str, Any]) -> tuple[set[str], set[str]]:
+    """Return all prior-action case item IDs and ticket/action IDs for strict refusal detection."""
     prior_identities = {
         row[key]
         for row in meeting.get("prior_actions") or []
@@ -2089,11 +2138,74 @@ def prior_work_visible_refs(meeting: Mapping[str, Any]) -> tuple[set[str], set[s
     return prior_action_item_ids, prior_identities
 
 
+def prior_work_visible_refs(
+    meeting: Mapping[str, Any],
+    *,
+    screened_case_file: Mapping[str, Any] | None = None,
+    blocked_aliases: set[str] | frozenset[str] | None = None,
+) -> tuple[set[str], set[str]]:
+    """Return screened prior-action case item IDs and legal ticket/action IDs safe to echo."""
+    tenant = meeting.get("tenant_id")
+    blocked = set(blocked_aliases or ())
+    prior_identities: set[str] = set()
+    for row in meeting.get("prior_actions") or []:
+        if not isinstance(row, Mapping):
+            continue
+        if tenant is not None and row.get("tenant_id", tenant) != tenant:
+            continue
+        if str(row.get("status") or "").strip().lower() in {"unavailable", "denied", "missing", "error"}:
+            continue
+        if (
+            row.get("visibility") == "private"
+            or row.get("visibility_scope") == "private"
+            or row.get("private") is True
+            or row.get("memory_layer") == "persona_private"
+            or row.get("relevance_scope") == "persona_private"
+            or row.get("is_test") is True
+            or row.get("test_only") is True
+            or row.get("data_origin") in {"test", "fixture", "synthetic"}
+        ):
+            continue
+        for key in ("action_id", "ticket_id"):
+            val = row.get(key)
+            if isinstance(val, str) and val and val not in blocked:
+                prior_identities.add(val)
+    prior_action_item_ids: set[str] = set()
+    effective_case = screened_case_file if screened_case_file is not None else meeting.get("case_file")
+    if isinstance(effective_case, Mapping) and isinstance(effective_case.get("groups"), Mapping):
+        counts: dict[str, int] = {}
+        items_by_id: dict[str, Mapping[str, Any]] = {}
+        for group in effective_case["groups"].values():
+            if not isinstance(group, Mapping):
+                continue
+            for item in group.get("items") or []:
+                if not isinstance(item, Mapping):
+                    continue
+                iid = str(item.get("item_id") or "").strip()
+                if not iid:
+                    continue
+                counts[iid] = counts.get(iid, 0) + 1
+                items_by_id[iid] = item
+        for iid, count in counts.items():
+            if count != 1 or iid in blocked:
+                continue
+            item = items_by_id[iid]
+            if (
+                (
+                    item.get("kind") in {"meeting_action_ticket", "meeting_action_result"}
+                    or item.get("source_kind") == "meeting_action"
+                )
+                and is_visible_meeting_case_item(item, effective_case, tenant, allow_meeting_action=True)
+            ):
+                prior_action_item_ids.add(iid)
+    return prior_action_item_ids, prior_identities
+
+
 def partition_action_source_refs(refs: Any, meeting: Mapping[str, Any]) -> tuple[list[str], list[str]]:
     """Split source_refs into ordered, deduplicated ``(prior_work_refs, non_prior_refs)``."""
     if not isinstance(refs, list):
         return [], []
-    prior_action_item_ids, prior_identities = prior_work_visible_refs(meeting)
+    prior_action_item_ids, prior_identities = _prior_work_refusal_refs(meeting)
     prior_refs: list[str] = []
     non_prior_refs: list[str] = []
     seen: set[str] = set()
