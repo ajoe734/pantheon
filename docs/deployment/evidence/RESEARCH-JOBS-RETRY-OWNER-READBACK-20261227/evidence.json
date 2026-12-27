@@ -1,0 +1,60 @@
+{
+  "task_id": "RESEARCH-JOBS-RETRY-OWNER-READBACK-20261227",
+  "class": "RC2 WP2.1 Research Jobs",
+  "predecessor": "RESEARCH-JOBS-ACTIONS-CLOSURE-CORRECTIVE-001 (#5857, archived done)",
+  "base": "e16db5cb65f77eef7d25de47d42f7e8f01f601e5",
+  "prior_hosted_evidence": {
+    "source": "Dispatch incident and DEC27_RETRY_KEY_AND_VIEWER_READBACK, 2026-12-27 UTC. No hosted calls in this implementation.",
+    "dev_root": "52015633712",
+    "bff": "1edac031",
+    "parent": "rrun-20261225-116",
+    "command_id": "cmd-5373bdb70ef94d6090ebfb6b889a0b1e",
+    "admission": "One Jobs retry returned 202 at 01:05:41.426Z.",
+    "lookup": "Failed with RESEARCH_ORCHESTRATOR_UNAVAILABLE at 01:05:44.561Z after the three-second POST deadline.",
+    "owner": "One child rrun-20261227-120 retained the original key, tenant-dev, operator-a, parent, root and demand. Running at 01:05:46Z and terminal at 01:07:37Z.",
+    "viewer": "GET /bff/jobs/job-orchestrator-rrun-20261227-120 returned completed with paper receipt vbt-real-22fd9e3d8b33."
+  },
+  "affected_call_sites": [
+    "POST /bff/jobs/{job_id}/actions/retry via jobs.router, CommandAdapterService and JobCommandAdapter._execute_orchestrator_retry",
+    "ResearchCommandsPort.retry_run sends a single POST /api/research-orchestrator/runs/{run_id}/retry. research.client.default_http_request maps transport errors to 503.",
+    "Research main._create_retry_run persists the child before subsequent execution can finish. Its replay scope is task, parent, created_by and exact idempotency_key.",
+    "GET /api/research-orchestrator/runs/{run_id} supplies parent lineage only after the returned run ID and tenant stamp match. GET /api/research-orchestrator/runs?task_id=...&limit=20 returns the authenticated tenant page.",
+    "The existing build_domain_receipt and GET /api/v1/operator/commands/{command_id} carry the native child, current status and linked job ID or a retryable UNCONFIRMED_COMMAND_RECEIPT."
+  ],
+  "decision": "Follow strategy's scoped owner confirmation and capital's caller-bound GET pattern. Use the same verified bearer and bound tenant. The actor comes from extract_identity. Require one matching native child including retry actor, parent, root and key. Audit fields cannot choose the actor. Explicit POST rejections keep their original mapping.",
+  "bounds": {
+    "trigger": "A lost reply, 408/502/503/504 or an incomplete success response, with a nonblank retry key and verified caller.",
+    "post_count": 1,
+    "additional_get_max": 4,
+    "confirmation_budget_seconds": 3,
+    "page_delays_seconds": [0, 0.5, 1.25],
+    "page_limit": 20,
+    "limitations": "The existing transport honors the earlier caller deadline. One parent read and at most three newest-page reads, no cursor walk. Missing tenant stamps, ambiguous matches, invisible or late attempts beyond this window remain unconfirmed. No automatic POST replay.",
+    "persistence": "Only GETs are added. Existing command and Research writers, cadence, record count, retention and cleanup are unchanged. No new recurring job, emitter, cache or persistent store."
+  },
+  "manifest_sync_required": false,
+  "isolated_verification": {
+    "setup": "Use scripts/dev/provision_python_distribution.py --venv-dir under mktemp -d and run the commands with its Python. TestClient uses isolated tmp_path stores and strict test JWTs.",
+    "before": {
+      "commit": "480056264c59687d824db93886f03ea30190d80e",
+      "command": "python -m pytest -q services/control-plane/bff/tests/test_research_jobs_action_receipts.py -k recovers_committed --tb=short --disable-warnings",
+      "exit": 1,
+      "result": "Both cases reproduced failed / RESEARCH_ORCHESTRATOR_UNAVAILABLE. The immediate case persisted the owner child before the simulated 503. The late case received no confirmation GET to release the pending delivery."
+    },
+    "after": [
+      {
+        "command": "python -m pytest -q services/control-plane/bff/tests/test_research_jobs_action_receipts.py services/control-plane/bff/tests/test_research_commands_retry_identity.py services/control-plane/bff/tests/test_jobs_source_owner_contract.py --tb=short --disable-warnings",
+        "exit": 0,
+        "passed": 100,
+        "coverage": "Real Jobs 202 and HTTP tracking URL, real native retry and scoped page. Transport simulates timeout after commit or delivers the single pending POST after the first snapshot. Same-key replay returns the same command. Unknown outcome remains retryable. Covers identity mismatches, duplicate or malformed rows, progressed child alongside sibling, deadlines, 401/403/404/409, normal success, unsupported sources, cancellation and eligibility."
+      },
+      {
+        "command": "python -m pytest -q services/research/tests/test_research_orchestrator_http_service.py services/research/tests/test_research_single_owner_routes.py services/research/tests/test_template_demand_search.py -k 'retry or cancel' --tb=short --disable-warnings",
+        "exit": 0,
+        "passed": 27,
+        "coverage": "Native parent and actor replay scope, concurrent same-key creation, strict authorization, cancellation fencing and retry execution."
+      }
+    ]
+  },
+  "hosted_follow_up": "DISCOVERY-W3-HOSTED-ACCEPTANCE-20261110 remains separate. Use the existing Dev release path and independently authorized new paper evidence only. Never retry or modify the cited runs. No hosted acceptance claimed."
+}
