@@ -44,6 +44,7 @@ def test_soul_is_persona_specific_not_management():
     assert "NOT the Management AI" in soul
     assert "Paper unless a live capital binding" in soul
     assert "繁體中文" in soul
+    assert "Never invoke `sessions_yield` via `tool_call`" in soul
 
 
 def test_soul_includes_rich_traits_when_present():

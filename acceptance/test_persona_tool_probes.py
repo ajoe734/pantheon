@@ -462,9 +462,10 @@ def test_v3_profile_probe_checks_missing_native_before_grant_skip(monkeypatch, l
             persona_id=_pid, tenant_id=T, governance_get=lambda _: gov,
             persona_get=_routes({f"/api/personas/{pid}/tool-profile": state,
                                  f"/api/personas/{pid}/action-capability": daily}),
-            gateway_get=lambda _: {"profile": {"profile_revision": "r4", "tools": gateway}},
+            gateway_get=lambda _: {"profile": {"profile_revision": "r4", "tools": gateway, **profile}},
         )
 
+    profile = _market_contract_fixture(rev, daily, gov) if granted else {}
     cfg = {"persona_ids": [pid]}
     assert support.run_per_persona("p", cfg, verify)[0] == (0 if granted else support.SKIP_EXIT)
     rows = {"active_revision": rev["allowed_tools"], "daily_cycle": daily["effective_tools"], "gateway": gateway["allow"]}
@@ -474,9 +475,67 @@ def test_v3_profile_probe_checks_missing_native_before_grant_skip(monkeypatch, l
         assert code == 1
         assert f"{layer}_missing_v3_tools:{tool}" in report["reports"][0]["failures"]
         rows[layer].append(tool)
-    daily["tool_pins"] = {"tool_call": {"pin_conflict": "schema_digest_mismatch"}}
+    daily.setdefault("tool_pins", {})["tool_call"] = {"pin_conflict": "schema_digest_mismatch"}
     assert "daily_cycle_missing_v3_tools:tool_call" in verify(pid)["failures"]
-    daily.pop("tool_pins")
+    daily["tool_pins"].pop("tool_call")
     monkeypatch.setenv("PANTHEON_PERSONA_NATIVE_V3_ENABLED", "false")
     rows[layer].remove("tool_call")
     assert support.run_per_persona("p", cfg, verify)[0] == (0 if granted else support.SKIP_EXIT)
+
+MARKET = "market_data_get_snapshot"
+CURRENT = "sha256:da5479fc3d5b048dabca0817689b9c8b036fb8e1feb2bfcbe57f145d9f02438c"
+STALE = "sha256:ec7ac0d1c62a1ee4374b44e051e85445139402d0f87e4e5c9096f4b3df6039d4"
+
+
+def _market_contract_fixture(rev, daily, gov, digest=CURRENT, scope="market_daily"):
+    identity = {"server_id": "pantheon-market-data-mcp", "tool_version": "1.0.0", "schema_digest": digest}
+    grant = {**identity, "data_classes": [scope], "read_write_behavior": "read_only"}
+    gov["metadata"] = {"grant_scope": {**grant, "granted_tools": [MARKET]}}
+    pin = {**grant, "governance_decision_id": D, "expires_at": "2099-01-01T00:00:00Z"}
+    rev["active_grants"] = {MARKET: dict(pin)}
+    daily.update(executable=True, active_grants={MARKET: dict(pin)}, tool_pins={
+        MARKET: {**identity, "governance_decision_id": D, "expires_at": pin["expires_at"]}})
+    return {"pantheon_tool_grants": {MARKET: dict(pin)}, "mcp_contracts": {MARKET: {
+        **identity, "schema_digest": CURRENT, "required_any_scope": ["market_daily", "tw_price_daily", "official_reference"],
+        "prohibited_scopes": ["revoked"], "connector_enabled": True}}}
+
+
+@pytest.mark.parametrize("digest,scope,expected", [
+    (STALE, "governed_market_bars", ["schema_digest_mismatch", "data_entitlement_denied"]),
+    (CURRENT, "governed_market_bars", ["data_entitlement_denied"]),
+    (CURRENT, "market_daily", []),
+])
+def test_profile_success_does_not_certify_invocation(digest, scope, expected):
+    rev = {"state": "effective", "revision_id": "r2", "allowed_tools": [MARKET],
+           "grant_binding": {"decision_id": D}, "approved_delta": {"added_tools": [MARKET]}}
+    daily = {"active_profile_revision": "r2", "effective_tools": [MARKET]}
+    gov = {"decision_id": D, "tenant_id": T, "persona_id": P, "target_type": "tool_capability_request",
+           "decision_state": "decided", "decision": "approved"}
+    profile = {"profile_revision": "r2", "tools": {"allow": [MARKET]},
+               **_market_contract_fixture(rev, daily, gov, digest, scope)}
+
+    def verify():
+        return verify_profile_revision_readback(tenant_id=T, persona_id=P,
+            persona_get=_routes({
+                f"/api/personas/{P}/tool-profile": {"tenant_id": T, "persona_id": P, "active_revision": "r2",
+                                                    "revisions": [rev]},
+                f"/api/personas/{P}/action-capability": daily}),
+            governance_get=lambda _: gov, gateway_get=lambda _: {"profile": profile})
+
+    report = verify()
+    assert report["profile_readback_passed"] and report["passed"] == (not expected)
+    check = report["mcp_tools"][MARKET]
+    assert check["invocable"] is (False if expected else None)
+    assert {r.split(":")[-1] for r in check["reasons"]} == set(expected)
+    if not expected:
+        assert check["invocation_status"] == "session_unverified"
+        for pin in (daily["active_grants"][MARKET], profile["pantheon_tool_grants"][MARKET],
+                    rev["active_grants"][MARKET], gov["metadata"]["grant_scope"]):
+            pin["schema_digest"] = STALE
+            assert not verify()["passed"]
+            pin["schema_digest"] = CURRENT
+        saved = daily.pop("tool_pins")
+        assert "snapshot:grant_missing" in verify()["mcp_tools"][MARKET]["reasons"]
+        daily["tool_pins"] = saved
+        del profile["mcp_contracts"]
+        assert "broker_contract_unavailable" in verify()["mcp_tools"][MARKET]["reasons"]
