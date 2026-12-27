@@ -164,11 +164,59 @@ def test_consultation_provider_and_functional_health_are_explicit() -> None:
     assert "dead_letter_count" not in healthcheck
 
 
+def _jwt_fallback(key: str, field: str) -> str:
+    return (
+        "${" + key + ":-${PANTHEON_BFF_JWT_" + field
+        + ":-${PANTHEON_DEV_BFF_JWT_" + field + ":-}}}"
+    )
+
+
+def test_runtime_clients_share_strict_verifier_settings() -> None:
+    runtime = _env("runtime-manager")
+    assert runtime["PANTHEON_RUNTIME_AUTH_MODE"] == "${PANTHEON_RUNTIME_AUTH_MODE:-strict}"
+    clients = (
+        "openclaw-gateway-adapter", "telemetry", "incidents", "postmortems",
+        "operator-bff", "capital", "deployment-outbox-consumer", "paper-fleet-reconciler",
+        "paper-signal-producer", "reconciliation-drift-svc", "reconciliation-drift-consumer",
+        "smoke-stack", "monitor-agent",
+    )
+    for caller in clients:
+        env = _env(caller)
+        assert "PANTHEON_RUNTIME_MANAGER_TOKEN" not in env, caller
+        for field in ("SECRET", "ISSUER", "AUDIENCE"):
+            key = f"PANTHEON_RUNTIME_JWT_{field}"
+            assert env[key] == runtime[key] == _jwt_fallback(key, field), caller
+    for caller in ("paper-fleet-reconciler", "paper-signal-producer"):
+        env = _env(caller)
+        assert _default(env["PANTHEON_RUNTIME_MANAGER_ACTOR_ID"]) == caller
+        assert _default(env["PANTHEON_RUNTIME_MANAGER_ROLES"]) == "operator"
+        assert _default(env["PANTHEON_RUNTIME_MANAGER_TOKEN_FILE"]) == ""
+
+
+def test_exec_runtime_clients_use_execution_signing_settings() -> None:
+    services = yaml.safe_load((ROOT / "docker-compose.exec.yml").read_text())["services"]
+    runtime = services["runtime-manager"]["environment"]
+    assert runtime["PANTHEON_RUNTIME_AUTH_MODE"] == "${PANTHEON_RUNTIME_AUTH_MODE:-strict}"
+    for caller in ("broker-adapter", "exchange-adapter", "pantheon-paper-runtime", "pantheon-lean-live"):
+        env = services[caller]["environment"]
+        assert "PANTHEON_RUNTIME_MANAGER_TOKEN" not in env
+        for field in ("SECRET", "ISSUER", "AUDIENCE"):
+            key = f"PANTHEON_RUNTIME_JWT_{field}"
+            assert env[key] == runtime[key] == "${" + key + ":-}"
+
+
 def test_deployment_capital_and_evolution_use_component_contracts() -> None:
     deployment = SERVICES["deployment-outbox-consumer"]
-    assert _env("deployment-outbox-consumer")[
-        "PANTHEON_DEPLOYMENT_SERVICE_TOKEN"
-    ] == "${PANTHEON_DEPLOYMENT_SERVICE_TOKEN:-deployment-outbox-consumer:deployment_consumer}"
+    assert _env("deployment")["PANTHEON_DEPLOYMENT_AUTH_MODE"] == (
+        "${PANTHEON_DEPLOYMENT_AUTH_MODE:-strict}"
+    )
+    for caller in ("runtime-manager", "deployment-outbox-consumer"):
+        env = _env(caller)
+        assert "PANTHEON_DEPLOYMENT_SERVICE_TOKEN" not in env
+        assert env["PANTHEON_DEPLOYMENT_TENANT_ID"]
+        for field in ("SECRET", "ISSUER", "AUDIENCE"):
+            key = f"PANTHEON_DEPLOYMENT_JWT_{field}"
+            assert env[key] == _env("deployment")[key] == _jwt_fallback(key, field)
     assert deployment["healthcheck"]["test"] == [
         "CMD",
         "python",
