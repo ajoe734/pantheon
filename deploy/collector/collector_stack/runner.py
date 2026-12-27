@@ -18,6 +18,7 @@ from typing import Any, Callable, Iterable, Iterator, Mapping, Sequence
 
 from .bundle import (
     _PRUNING_PREFIX,
+    PUBLISHING_MARKER,
     BundleIntegrityError,
     BundleRawReader,
     BundleWriter,
@@ -112,6 +113,7 @@ VOLUME_COMPONENTS_MAX_BYTES = 1024 * 1024 * 1024
 VOLUME_COMPONENTS_MAX_BYTES_PER_DATE = 4 * 1024 * 1024  # every stored bundle of one trade date together
 VOLUME_COMPONENTS_MAX_REQUESTS_PER_DAY = 24  # per Taipei calendar day, manual and scheduled runs together
 VOLUME_COMPONENTS_LOCK = Path("state") / "volume-components.lock"
+_DATE_RE = re.compile(r"\d{4}-\d{2}-\d{2}")
 
 
 @contextmanager
@@ -139,26 +141,41 @@ def _volume_components_usage(root: Path) -> tuple[int, int, int]:
 
 
 def _volume_components_date_bytes(root: Path) -> dict[str, int]:
-    """Stored bytes per trade date. A bundle of several dates is shared out by its item count.
+    """Upper bound of stored bytes per trade date, leftovers of stopped runs included.
 
-    A bundle whose manifest cannot be read counts for the day of the directory it lies in.
+    A loose raw file named for one date counts for that date only. Every other byte of a bundle (rows,
+    manifest, archive, interrupted copies) counts in full for each date the bundle holds. A bundle
+    whose dates cannot be read counts for the day of the directory it lies in.
     """
     totals: dict[str, int] = {}
     for bundle_dir in (root / "bundles" / VOLUME_COMPONENTS_SOURCE).glob(f"*/*{VOLUME_COMPONENTS_RUN_PREFIX}*"):
-        size = sum(os.lstat(os.path.join(directory, name)).st_size
-                   for directory, _dirs, names in os.walk(bundle_dir) for name in names)
+        size, own, days = 0, {}, set()
+        for directory, _dirs, names in os.walk(bundle_dir):
+            for name in names:
+                path = os.path.join(directory, name)
+                bytes_ = os.lstat(path).st_size
+                size += bytes_
+                if found := _DATE_RE.search(name):
+                    own[found.group(0)] = own.get(found.group(0), 0) + bytes_
         try:
             items = json.loads((bundle_dir / "manifest.json").read_text(encoding="utf-8"))["items"]
-            days = [re.search(r"\d{4}-\d{2}-\d{2}", str(item["item_id"])).group(0) for item in items]
+            for item in items:
+                day = _DATE_RE.search(str(item["item_id"])).group(0)
+                days.add(day)
+                raw = bundle_dir / str(item["raw_path"])
+                if not _DATE_RE.search(raw.name) and raw.is_file():  # content-addressed raw file
+                    own[day] = own.get(day, 0) + raw.stat().st_size
         except (OSError, ValueError, KeyError, TypeError, AttributeError):
-            days = []
-        for day in set(days) or {bundle_dir.parent.name}:
-            share = size * days.count(day) // len(days) if days else size
-            totals[day] = totals.get(day, 0) + share
+            pass
+        days |= set(own)
+        attributed = sum(own.values())
+        for day in days or {bundle_dir.parent.name}:
+            totals[day] = totals.get(day, 0) + size - attributed + own.get(day, 0)
     return totals
 
 
-def _indexed_component_runs(root: Path) -> set[tuple[str, str]]:
+def _indexed_component_runs(root: Path) -> set[tuple[str, str]] | None:
+    """Published runs listed in the index; None when there is no index to judge by."""
     try:
         entries = json.loads((root / "bundles" / "index.json").read_text(encoding="utf-8"))["bundles"]
         return {
@@ -167,26 +184,32 @@ def _indexed_component_runs(root: Path) -> set[tuple[str, str]]:
             if e.get("source_id") == VOLUME_COMPONENTS_SOURCE
         }
     except FileNotFoundError:
-        return set()
+        return None
 
 
 def _remove_unpublished_component_bundles(root: Path) -> None:
     """Drop directories a stopped run left without a manifest. Only call while holding the publish lock.
 
-    The manifest is written before the index entry, so a directory the index lists was published and stays.
+    A directory goes only when it is proven unpublished: it still carries the writer's publishing marker
+    (removed once the index lists it), and neither the index nor the day ledger names its run. Anything
+    else without a manifest is kept as evidence.
     """
-    indexed = _indexed_component_runs(root)
+    indexed = _indexed_component_runs(root) or set()
+    recorded = {str(e.get("run_id")) for e in _load(_ledger_path(root, VOLUME_COMPONENTS_LEDGER)).values()}
     for bundle_dir in (root / "bundles" / VOLUME_COMPONENTS_SOURCE).glob(f"*/{VOLUME_COMPONENTS_RUN_PREFIX}*"):
         if not bundle_dir.is_dir() or (bundle_dir / "manifest.json").is_file():
             continue
-        if (bundle_dir.parent.name, bundle_dir.name) in indexed:
-            logger.error("published components bundle has no manifest, kept as evidence: %s", bundle_dir)
-        else:
+        if ((bundle_dir / PUBLISHING_MARKER).is_file() and (bundle_dir.parent.name, bundle_dir.name) not in indexed
+                and bundle_dir.name not in recorded):
             shutil.rmtree(bundle_dir)
+        else:
+            logger.error("components bundle without manifest is kept as evidence: %s", bundle_dir)
 
 
 class _ComponentsBundleWriter(BundleWriter):
     """Components share the price source's id; its host status entry belongs to the price runs."""
+
+    publishing_marker = PUBLISHING_MARKER
 
     def update_host_status(self, **kwargs: Any) -> dict[str, Any]:
         return {}
@@ -548,10 +571,11 @@ class CollectorRunner:
         """
         if re.fullmatch(rf"{VOLUME_COMPONENTS_RUN_PREFIX}\d{{4}}-\d{{2}}-\d{{2}}", run_id):
             raise CollectorConfigError(f"run_id {run_id!r} is reserved for the scheduled daily run")
+        entered = time.monotonic()  # ``finished_at`` is stamped now; scans and requests come after it
         with _volume_components_lock(self.root_dir):
             return self._run_volume_components_locked(
                 run_id=run_id, dates=dates, symbols_filter=symbols_filter,
-                started_at=started_at, finished_at=finished_at)
+                started_at=started_at, finished_at=finished_at, clock_start=entered)
 
     def _run_volume_components_locked(
         self,
@@ -561,11 +585,14 @@ class CollectorRunner:
         symbols_filter: Sequence[str] | None,
         started_at: datetime | str | None,
         finished_at: datetime | str | None,
+        clock_start: float,
         on_request: Callable[[], None] = lambda: None,
     ) -> RunOutcome:
         """Admission, request, publish and refusal accounting; the caller holds the publish lock.
 
         ``on_request`` runs once every check has passed, right before the first request.
+        ``clock_start`` is the monotonic reading at the moment ``finished_at`` names, so a refusal is
+        dated when it arrived, after any earlier work of the same tick.
         """
         symbols = [str(s).strip() for s in symbols_filter or () if str(s).strip()]
         if not symbols:
@@ -609,13 +636,12 @@ class CollectorRunner:
             raise VolumeComponentsCapacityError(
                 f"volume components are at today's request cap of {VOLUME_COMPONENTS_MAX_REQUESTS_PER_DAY}")
         on_request()
-        sent = time.monotonic()
         try:
             items = self.build_collector(policy).collect_volume_components(
                 dates=days, symbols_filter=symbols, fetched_at=finished_iso)
         except FetchAccessBlockedError as blocked:
             refused = datetime.fromisoformat(finished_iso.replace("Z", "+00:00")) + timedelta(
-                seconds=time.monotonic() - sent)
+                seconds=time.monotonic() - clock_start)
             self.state_store.record_run_outcome(
                 source_id=VOLUME_COMPONENTS_STATE_KEY, run_id=run_id, finished_at=utc_iso(refused),
                 policy_hash=policy.policy_hash, block_reason=blocked.block_reason,
@@ -625,15 +651,16 @@ class CollectorRunner:
         if not items:
             raise VolumeComponentsEmptyError(f"no volume component rows for {symbols} on {list(dates)}")
         # raw file + items.jsonl row + manifest entry per item, plus manifest envelope.
-        per_date: dict[str, int] = {}
+        raw_by_date: dict[str, int] = {}
+        shared = 1024  # manifest envelope; rows and manifest entries count for every date of the bundle
         for item in items:
             day = str(item.extra_fields.get("trade_date"))
-            row_bytes = len(json.dumps(item.to_jsonl_dict(), sort_keys=True, ensure_ascii=False).encode("utf-8")) + 1
-            manifest_bytes = len(item.item_id.encode("utf-8")) + len(item.url.encode("utf-8")) + 360
-            per_date[day] = per_date.get(day, 0) + len(item.raw_bytes) + row_bytes + manifest_bytes
-        incoming = sum(per_date.values()) + 1024
-        if (any(stored.get(day, 0) + size + 1024 > VOLUME_COMPONENTS_MAX_BYTES_PER_DATE
-                for day, size in per_date.items())
+            shared += len(json.dumps(item.to_jsonl_dict(), sort_keys=True, ensure_ascii=False).encode("utf-8")) + 1
+            shared += len(item.item_id.encode("utf-8")) + len(item.url.encode("utf-8")) + 360
+            raw_by_date[day] = raw_by_date.get(day, 0) + len(item.raw_bytes)
+        incoming = sum(raw_by_date.values()) + shared
+        if (any(stored.get(day, 0) + size + shared > VOLUME_COMPONENTS_MAX_BYTES_PER_DATE
+                for day, size in raw_by_date.items())
                 or used + incoming + max(largest, incoming) > VOLUME_COMPONENTS_MAX_BYTES):
             raise VolumeComponentsCapacityError(f"{full} incoming={incoming}")
         writer = _ComponentsBundleWriter(
@@ -1274,6 +1301,7 @@ def _recover_volume_bundle(runner: CollectorRunner, run_id: str, trade_date: str
             finished_at=manifest["finished_at"], status=manifest["status"],
             bundle_sha256=manifest["bundle_sha256"],
         )
+        (bundle_dir / PUBLISHING_MARKER).unlink(missing_ok=True)
         with runner.state_store.transaction():
             state = runner.state_store.get_source_state(
                 VOLUME_COMPONENTS_STATE_KEY, now=_utc(manifest["finished_at"]))
@@ -1288,7 +1316,7 @@ def _recover_volume_bundle(runner: CollectorRunner, run_id: str, trade_date: str
 
 def _recover_earlier_volume_bundles(runner: CollectorRunner, trade_date: str) -> None:
     """Index earlier days' complete bundles whose publish was cut off with no later tick that day."""
-    indexed = _indexed_component_runs(runner.root_dir)
+    indexed = _indexed_component_runs(runner.root_dir) or set()
     source_dir = runner.bundle_writer.bundles_dir / VOLUME_COMPONENTS_SOURCE
     for bundle_dir in sorted(source_dir.glob(f"*/{VOLUME_COMPONENTS_RUN_PREFIX}????-??-??")):
         day = bundle_dir.name.removeprefix(VOLUME_COMPONENTS_RUN_PREFIX)
@@ -1306,8 +1334,10 @@ def capture_volume_components(
     *,
     now: datetime,
     holidays: Iterable[str] = TW_EXCHANGE_HOLIDAYS,
+    clock_start: float | None = None,
 ) -> CloseCaptureResult:
     """Publish trading day D's volume components at most once, retrying on later ticks."""
+    clock_start = time.monotonic() if clock_start is None else clock_start
     local = now.astimezone(TAIPEI)
     trade_date = local.date().isoformat()
     clock = dtime(local.hour, local.minute)
@@ -1320,13 +1350,15 @@ def capture_volume_components(
     try:
         # Decision, reservation, request, publish, refusal and accounting are one critical section.
         with _volume_components_lock(runner.root_dir):
-            _capture_volume_components_locked(runner, result, now=now)
+            _capture_volume_components_locked(runner, result, now=now, clock_start=clock_start)
     except VolumeComponentsBusyError:
         result.sources[VOLUME_COMPONENTS_STATE_KEY] = "retry:busy"
     return result
 
 
-def _capture_volume_components_locked(runner: CollectorRunner, result: CloseCaptureResult, *, now: datetime) -> None:
+def _capture_volume_components_locked(
+    runner: CollectorRunner, result: CloseCaptureResult, *, now: datetime, clock_start: float
+) -> None:
     local = now.astimezone(TAIPEI)
     trade_date = result.trade_date
     clock = dtime(local.hour, local.minute)
@@ -1382,7 +1414,7 @@ def _capture_volume_components_locked(runner: CollectorRunner, result: CloseCapt
             return done("gave_up", "gave_up", snapshot.get("last_reason"))
         runner._run_volume_components_locked(
             run_id=run_id, dates=[trade_date], symbols_filter=symbols, started_at=now, finished_at=now,
-            on_request=count_attempt)
+            clock_start=clock_start, on_request=count_attempt)
     except SourceDisabledError:
         return done("disabled", "disabled", "source_disabled")
     except FetchAccessBlockedError as blocked:

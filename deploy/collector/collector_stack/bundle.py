@@ -29,6 +29,9 @@ VALID_BUNDLE_STATUSES = frozenset({"complete", "partial", "paused"})
 RAW_ARCHIVE_NAME = "raw.zip"
 _RAW_ARCHIVE_PARTIAL = ".raw.zip.partial"
 _PRUNING_PREFIX = ".pruning-"
+_COMPONENT_RUN_PREFIX = "volume-components-"
+# Present from before the first file until the index lists the bundle.
+PUBLISHING_MARKER = ".publishing"
 _REPORT_LIMIT = 50
 # A zip of blocks/<n> members plus index.json. Raw files are ~1 KB each, so one zip member per file saves
 # almost nothing (1.2x on a full TWSE page); whole files concatenated into blocks compress 8x or better and
@@ -131,6 +134,8 @@ def _atomic_write_json(path: Path, payload: Mapping[str, Any]) -> None:
 class BundleWriter:
     """Writes collector bundles and maintains bundles/index.json and status.json."""
 
+    publishing_marker: str | None = None  # set by writers whose interrupted directories may be removed
+
     def __init__(self, root_dir: Path | str, *, collector_version: str = "1.0.0",
                  policies: Mapping[str, SourceFetchPolicy] | None = None,
                  state_store: CollectorStateStore | None = None) -> None:
@@ -166,6 +171,9 @@ class BundleWriter:
 
         bundle_dir = self.bundles_dir / policy.source_id / date_str / run_id
         raw_dir = bundle_dir / "raw"
+        bundle_dir.mkdir(parents=True, exist_ok=True)
+        if self.publishing_marker:
+            (bundle_dir / self.publishing_marker).touch()
         raw_dir.mkdir(parents=True, exist_ok=True)
 
         manifest_items: list[dict[str, Any]] = []
@@ -237,6 +245,8 @@ class BundleWriter:
             status=status,
             bundle_sha256=bundle_hash,
         )
+        if self.publishing_marker:
+            (bundle_dir / self.publishing_marker).unlink(missing_ok=True)
         self.update_host_status(
             source_id=policy.source_id,
             status=status,
@@ -820,7 +830,10 @@ def prune_bundles(
 
     for source_dir in sorted(bundles_dir.iterdir()):
         for day, date_dir in _dated_dirs(source_dir, before=cutoff_date):
-            if source_dir.name not in archive_sources:
+            archived = source_dir.name in archive_sources
+            components = [p for p in date_dir.iterdir() if p.name.removeprefix(_PRUNING_PREFIX).startswith(
+                _COMPONENT_RUN_PREFIX)]
+            if not archived and not components:
                 shutil.rmtree(date_dir)
                 result.removed.append(date_dir)
                 continue
@@ -828,8 +841,15 @@ def prune_bundles(
             for leftover in date_dir.glob(f"{_PRUNING_PREFIX}*"):
                 shutil.rmtree(leftover)
             for bdir in _run_dirs(date_dir):
-                if is_packed(bdir) and not (bdir / "manifest.json").is_file():
+                component = bdir.name.startswith(_COMPONENT_RUN_PREFIX)
+                if not archived and not component:  # other runs of an unlisted source expire as before
+                    shutil.rmtree(bdir)
+                    result.removed.append(bdir)
+                elif is_packed(bdir) and not (bdir / "manifest.json").is_file():
                     logger.error("packed bundle has no manifest, kept as evidence: %s", bdir)
+                    result.damaged.append(bdir)
+                elif component and is_packed(bdir) and day < archive_cutoff and not _verifies(bdir):
+                    logger.error("expired components bundle does not verify, kept as evidence: %s", bdir)
                     result.damaged.append(bdir)
                 elif not is_packed(bdir):
                     result.unpacked_retained.append(bdir)
@@ -861,7 +881,7 @@ def _drop_pruned_component_entries(root: Path) -> list[Path]:
             entries = json.loads(index_path.read_text(encoding="utf-8"))["bundles"]
             kept = []
             for e in entries:
-                if str(e.get("run_id") or "").startswith("volume-components-"):
+                if str(e.get("run_id") or "").startswith(_COMPONENT_RUN_PREFIX):
                     bdir = bundles_dir / str(e["source_id"]) / str(e["date"]) / str(e["run_id"])
                     if not bdir.is_dir():
                         continue
@@ -874,6 +894,14 @@ def _drop_pruned_component_entries(root: Path) -> list[Path]:
         if len(kept) != len(entries):
             _atomic_write_json(index_path, {"bundles": kept})
     return damaged
+
+
+def _verifies(bundle_dir: Path) -> bool:
+    try:
+        verify_bundle_directory(bundle_dir)
+    except (OSError, ValueError, KeyError, TypeError):
+        return False
+    return True
 
 
 def prune_expired_bundles(

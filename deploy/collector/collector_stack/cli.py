@@ -8,6 +8,7 @@ import json
 import logging
 import os
 import sys
+import time
 from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
@@ -344,6 +345,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             parser.error(str(exc))
         if now_dt.tzinfo is None:
             now_dt = now_dt.replace(tzinfo=timezone.utc)
+        tick_start = time.monotonic()  # ``now_dt`` names this moment
         runner = CollectorRunner(config, root_dir=args.root_dir, hasher=AuthorHasher.from_file(args.salt_file))
         with _close_capture_running(args.root_dir):
             result = capture_same_day_close(runner, now=now_dt)
@@ -363,7 +365,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 }
                 suspension_retry = True
             try:
-                components = capture_volume_components(runner, now=now_dt)
+                components = capture_volume_components(runner, now=now_dt, clock_start=tick_start)
                 components_payload = components.to_dict()
                 components_retry = components.retry_needed
             except Exception as exc:  # noqa: BLE001 - same rule as above

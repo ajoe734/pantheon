@@ -504,10 +504,11 @@ def test_recovery_does_not_clear_a_newer_refusal_and_counts_from_its_arrival(tmp
         assert capture(runner, "18:00") == "failed:OSError"
     transport.register(component_url("intraday_odd"), "slow down", http_status=429,
                        headers={"Retry-After": "259200"})
-    monkeypatch.setattr(runner_module.time, "monotonic", iter([100.0, 130.0]).__next__)
-    with pytest.raises(FetchAccessBlockedError):
-        runner.run_volume_components(run_id="volume-components-manual", dates=[DAY], symbols_filter=SYMBOLS,
-                                     started_at=at("18:05"), finished_at=at("18:05"))
+    with monkeypatch.context() as patch:
+        patch.setattr(runner_module.time, "monotonic", iter([100.0, 130.0]).__next__)
+        with pytest.raises(FetchAccessBlockedError):
+            runner.run_volume_components(run_id="volume-components-manual", dates=[DAY], symbols_filter=SYMBOLS,
+                                         started_at=at("18:05"), finished_at=at("18:05"))
     refused = runner.state_store.get_source_state(KEY, now=at("18:06")).to_dict()
     assert refused["retry_at"] == "2026-12-25T10:05:30Z"
 
@@ -572,3 +573,85 @@ def test_manual_and_scheduled_runs_share_one_daily_request_cap(tmp_path, test_ha
     assert len(transport.calls) == 24 and status(host)["attempt_count"] == 0
     quota = json.loads((host / "state" / "collector-state.json").read_text())["quotas"][KEY]
     assert quota == {DAY: 24}
+
+
+@pytest.mark.parametrize("lost", [("index",), ("manifest",), ("index", "manifest")])
+def test_a_published_day_that_lost_files_is_never_removed(tmp_path, test_hasher, lost):
+    host, _, runner = setup(tmp_path, test_hasher)
+    assert capture(runner, "18:00") == "captured"
+    (bundle,) = bundle_dirs(host)
+    if "manifest" in lost:
+        (bundle / "manifest.json").unlink()
+    if "index" in lost:
+        (host / "bundles" / "index.json").unlink()
+    run(runner, run_id="volume-components-manual")
+    assert list((bundle / "raw").iterdir())
+
+
+def test_only_a_directory_proven_unpublished_is_removed(tmp_path, test_hasher):
+    host, _, runner = setup(tmp_path, test_hasher)
+    source = host / "bundles" / SOURCE / DAY
+    stopped, unknown = source / "volume-components-stopped", source / "volume-components-unknown"
+    for directory in (stopped, unknown):
+        (directory / "raw").mkdir(parents=True)
+    (stopped / ".publishing").touch()
+    run(runner, run_id="volume-components-manual")
+    assert not stopped.exists() and unknown.exists()
+    assert not list(source.glob("volume-components-manual/.publishing"))
+
+
+@pytest.mark.parametrize("archived", [False, True])
+def test_prune_removes_only_expired_packed_and_verifiable_components(tmp_path, test_hasher, archived):
+    host, _, runner = setup(tmp_path, test_hasher)
+    for run_id in ("volume-components-good", "volume-components-torn", "volume-components-loose"):
+        run(runner, run_id=run_id)
+    good, loose, torn = bundle_dirs(host)
+    pack_bundles(host, sources=[SOURCE], min_age_days=0, max_bundles=10, max_seconds=60,
+                 now=at("18:00", "2027-02-01"))
+    for bundle in (loose,):  # as if never packed
+        shutil.rmtree(bundle)
+    run(runner, run_id="volume-components-loose")
+    (torn / "raw.zip").write_bytes(b"damaged")
+    other = good.parent / "close-run"
+    other.mkdir()
+    sources = (SOURCE,) if archived else ()
+
+    prune_bundles(host, max_age_days=90, archive_sources=sources, now=at("18:00", "2027-04-01"))
+    assert good.exists() and torn.exists() and loose.exists()
+    assert other.exists() is archived  # other runs keep their own rule
+
+    result = prune_bundles(host, max_age_days=90, archive_sources=sources, now=at("18:00", "2029-01-02"))
+    assert not good.exists() and torn.exists() and loose.exists()
+    assert torn in result.damaged
+
+
+def test_a_two_date_bundle_is_charged_to_each_date_at_least_its_real_bytes(tmp_path, test_hasher):
+    host = tmp_path / "host"
+    bundle = host / "bundles" / SOURCE / "2026-12-23" / "volume-components-two"
+    (bundle / "raw").mkdir(parents=True)
+    items = []
+    for name, day, size in (("a", DAY, 5000), ("b", "2026-12-23", 10)):
+        (bundle / "raw" / f"{name}.json").write_bytes(b"x" * size)
+        items.append({"item_id": f"row-{day}-{name}", "raw_path": f"raw/{name}.json"})
+    (bundle / "manifest.json").write_text(json.dumps({"items": items}))
+    manifest = (bundle / "manifest.json").stat().st_size
+    assert runner_module._volume_components_date_bytes(host) == {DAY: 5000 + manifest, "2026-12-23": 10 + manifest}
+
+
+def test_a_refusal_late_in_a_tick_waits_the_full_retry_after_from_its_arrival(tmp_path, test_hasher, monkeypatch):
+    transport = transport_with()
+    transport.register(component_url("intraday_odd"), "slow down", http_status=429,
+                       headers={"Retry-After": "86400"})
+    host, _, runner = setup(tmp_path, test_hasher, transport)
+    elapsed = [500.0]
+    monkeypatch.setattr(runner_module.time, "monotonic", lambda: elapsed[0])
+    scan = runner_module._volume_components_usage
+
+    def slow_scan(root):
+        elapsed[0] += 120.0  # price, suspension and capacity work before the request
+        return scan(root)
+
+    monkeypatch.setattr(runner_module, "_volume_components_usage", slow_scan)
+    assert capture(runner, "18:00") == "gave_up"
+    state = runner.state_store.get_source_state(KEY, now=at("18:03"))
+    assert state.retry_at == "2026-12-23T10:02:00Z"
