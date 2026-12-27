@@ -2822,6 +2822,16 @@ test("R1-20261212: native tool_call id/toolId/args/input refusals stay scoped an
   );
   assert.equal(await hook({ toolName: "read", params: { path: "SOUL.md" }, toolCallId: "tc-read-ok" }, HOOK_CTX), undefined);
 
+  const beforeWrongOwner = calls.length;
+  for (const toolName of ["pantheon-market-data-mcp__research_run_backtest",
+                          "pantheon-research-authority-mc__quant_research_run_diagnostics",
+                          "foreign__market_data_get_snapshot"]) {
+    const denied = await hook({ toolName, params: {}, toolCallId: "tc-foreign" }, HOOK_CTX);
+    assert.equal(denied?.block, true);
+    assert.match(denied?.blockReason, /unauthorized_tool_namespace/);
+  }
+  assert.equal(calls.length, beforeWrongOwner);
+
   // 3. OpenClaw 2026.7.1 30-char truncated MCP prefixes normalize cleanly and inject signed _meta.
   const btOut = await hook(
     { toolName: "pantheon-research-authority-mc__research_run_backtest", params: { purpose: "p" }, toolCallId: "tc-bt-30" },
@@ -3144,4 +3154,17 @@ test("a child's own answer names the artifact sent with its subagent_ended; othe
   assert.deepEqual(await finish("run-4", [`${answer} artifact_id: art-43`]), none); // two artifacts are ambiguous
   assert.deepEqual(await finish("run-5", ["artifact_id: art-42, checksum: abc"]), none);
   assert.deepEqual(await finish("run-6", [answer], false), none); // not a correlated child
+});
+
+test("stdio requires the resolved broker pair and the fixed internal route", async () => {
+  const { stdioBrokerConfig } = await import("../src/market_data_mcp.js");
+  const env = { PERSONA_TOOL_BROKER_TOKEN: "fixture", PERSONA_TOOL_BROKER_URL_SECRET:
+    "http://127.0.0.1:12345/internal/persona-tools/v1" };
+  assert.equal(stdioBrokerConfig(env).brokerToken, "fixture");
+  for (const invalid of [
+    {}, { ...env, PERSONA_TOOL_BROKER_TOKEN: "${PERSONA_TOOL_BROKER_TOKEN}" },
+    { ...env, PERSONA_TOOL_BROKER_TOKEN: "__OPENCLAW_REDACTED__" },
+    { ...env, PERSONA_TOOL_BROKER_URL_SECRET: "https://foreign.invalid/internal/persona-tools/v1" },
+    { ...env, PERSONA_TOOL_BROKER_URL_SECRET: env.PERSONA_TOOL_BROKER_URL_SECRET + "/other" },
+  ]) assert.deepEqual(stdioBrokerConfig(invalid), { brokerUrl: "", brokerToken: "" });
 });
