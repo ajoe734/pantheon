@@ -187,16 +187,22 @@
   "live_pr_proof": {
     "pr_number": 9399,
     "pr_url": "https://github.com/ajoe734/pantheon/pull/9399",
-    "proof_head_sha": "d3ed20b3de9ace9c417d02cd42833df06d540a42",
-    "base_sha_at_proof": "1b3d5f591ca74dd74ac1d58704fceee22ba516d3",
-    "triggered_workflows_on_proof_head": [{"workflow": "PR Fast CI", "path": ".github/workflows/pr-fast-ci.yml", "jobs": ["Commit trailers (QUEUED)", "Runtime mirror guard (COMPLETED/SUCCESS)", "PR fast checks (QUEUED)"]}, {"workflow": "Canonical Review Gate", "path": ".github/workflows/canonical-review-gate.yml", "jobs": ["Publish canonical review status (COMPLETED/SUCCESS)", "Pantheon canonical review gate (FAILURE expected pre-approval)"]}],
+    "proof_head_sha": "33ac5cee4b0c0b3e642e4e4114d090b7bd280231",
+    "base_sha_at_proof": "bb119806bf753d6768a02de5cce6270425b2d23b",
+    "persona_owner_contract_modified_in_proof_head": true,
+    "triggered_workflows_on_proof_head": [
+      {"workflow": "PR Fast CI", "path": ".github/workflows/pr-fast-ci.yml", "run_id": 52051853908, "status": "queued", "jobs": ["Commit trailers (QUEUED)", "Runtime mirror guard (QUEUED)", "PR fast checks (QUEUED)"]},
+      {"workflow": "Canonical Review Gate", "path": ".github/workflows/canonical-review-gate.yml", "run_id": 52051853912, "status": "queued", "jobs": ["Publish canonical review status (QUEUED)"]}
+    ],
+    "total_actions_runs_for_proof_head": 2,
     "branch_ci_workflow_runs_for_proof_head": 0,
+    "persona_owner_contract_workflow_runs_for_proof_head": 0,
     "smoke_acceptance_reported": false,
     "service_suites_reported": false,
     "github_mergeable": "MERGEABLE",
     "github_merge_state_status": "BLOCKED",
-    "auto_integrator_live_rollup_check": {"with_simulated_canonical_gate_success": true, "state": "pending", "failing": [], "missing_full_ci_contexts": ["Smoke acceptance", "Service suites"], "has_full_ci_check_in_rollup": false, "never_ci_red": true},
-    "note": "Proof captured after pushing d3ed20b3de; final evidence-only commit keeps identical workflow/code behavior."
+    "auto_integrator_live_rollup_check": {"with_simulated_canonical_gate_success": true, "state": "pending", "failing": [], "missing_full_ci_contexts": ["Smoke acceptance", "Service suites"], "fast_ok_plus_gate_success_pending": ["Smoke acceptance", "Service suites"], "has_full_ci_check_in_rollup": false, "never_ci_red": true},
+    "note": "Proof captured on 33ac5cee4b0c0b3e642e4e4114d090b7bd280231 (which itself modifies .github/workflows/persona-owner-contract.yml, one of the 39 paths); total Actions runs=2 (PR Fast CI + Canonical Review Gate only), 0 Branch CI Gate, 0 Persona Owner Contract. Final evidence-only commit keeps identical workflow/code behavior."
   },
   "first_introduction_rollout": {
     "current_command_runtime_sha": "4ae1b11f637f14ac5b9db0e8b69f97c378769405",
