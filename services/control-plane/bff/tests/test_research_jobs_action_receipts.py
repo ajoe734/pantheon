@@ -373,6 +373,255 @@ def test_job_command_adapter_orchestrator_retry_receipt() -> None:
     assert receipt["new_job_id"] == "job-orchestrator-rrun-test-002"
 
 
+@pytest.mark.parametrize("commit", ["immediate", "late", "unknown"])
+def test_jobs_retry_recovers_committed_attempt_after_timeout(
+    research_client: TestClient, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, commit: str,
+) -> None:
+    from urllib.parse import parse_qs, urlsplit
+
+    from fastapi import FastAPI
+
+    from services.control_plane.bff.auth.policy import (
+        bff_error, extract_identity, require_operator_role, require_read_role,
+    )
+    from services.control_plane.bff.command_adapters import registry
+    from services.control_plane.bff.command_adapters.router import create_command_adapters_router
+    from services.control_plane.bff.command_adapters.service import CommandAdapterService
+    from services.control_plane.bff.command_queue import CommandStore
+    from services.control_plane.bff.jobs.router import create_jobs_router
+    from services.control_plane.bff.models import CommandType, ObjectType, utc_now
+    from services.control_plane.bff.research import client
+    from services.control_plane.bff.tests.test_research_commands_retry_identity import (
+        _configure_shared_strict_jwt, _mint_jwt,
+    )
+
+    _configure_shared_strict_jwt(monkeypatch)
+    tenant = "tenant-dev"
+    auth = "Bearer " + _mint_jwt(sub="operator-a", tenant_id=tenant)
+    headers = {"Authorization": auth, "X-Tenant-Id": tenant}
+    root = "/api/research-orchestrator"
+    task = research_client.post(f"{root}/tasks", json={
+        "title": "Retry readback", "objective": "Isolated retry", "constraints": {"tenant_id": tenant},
+    }).json()
+    task_id = task["task_id"]
+    parent = research_client.post(f"{root}/tasks/{task_id}/runs", json={
+        "adapter": "stub", "requested_mode": "stub", "dispatch_mode": "stub",
+        "parameters": {"tenant_id": tenant},
+    }).json()["run_id"]
+    parent_path = f"{root}/runs/{parent}"
+    assert research_client.post(f"{parent_path}/cancel").status_code == 200
+    posts, pages, children = [], [], []
+
+    def deliver_post():
+        response = research_client.post(f"{parent_path}/retry", json=posts[0], headers=headers)
+        assert response.status_code == 201
+        children.append(response.json())
+
+    def transport(method, url, payload=None, headers=None):
+        parsed = urlsplit(url)
+        assert headers == {"Authorization": auth, "X-Tenant-Id": tenant}
+        if method == "POST":
+            assert parsed.path == f"{parent_path}/retry"
+            assert payload["idempotency_key"] == "retry-key"
+            posts.append(payload)
+            if commit == "immediate":
+                deliver_post()
+            # Shared Research transport maps a lost POST response to 503.
+            return 503, {"detail": "timed out"}
+        assert method == "GET" and payload is None
+        response = research_client.get(url, headers=headers)
+        assert response.status_code == 200
+        if parsed.path == f"{root}/runs":
+            query = parse_qs(parsed.query)
+            assert query["task_id"] == [task_id]
+            assert 0 < int(query["limit"][0]) <= 200
+            pages.append(response.json())
+            if commit == "late" and len(pages) == 1:
+                # Finish the single pending POST after the first snapshot.
+                deliver_post()
+        else:
+            assert parsed.path == parent_path
+        return response.status_code, response.json()
+
+    monkeypatch.setenv("PANTHEON_RESEARCH_ORCHESTRATOR_API_URL", "http://testserver")
+    monkeypatch.setattr(client, "default_http_request", transport)
+    monkeypatch.setattr(registry, "_DEFAULT_ADAPTERS", [JobCommandAdapter()])
+
+    class Reads:
+        def get_job_bff(self, jid):
+            return {"job_id": jid, **research_client.get(parent_path).json()}
+
+    reads = Reads()
+    store = CommandStore(str(tmp_path / "commands.jsonl"))
+    service = CommandAdapterService(command_store=store, read_surface=reads, extract_identity=extract_identity)
+    app = FastAPI()
+    app.include_router(create_jobs_router(
+        read_surface=reads, extract_identity=extract_identity, require_read_role=require_read_role,
+        require_operator_role=require_operator_role, bff_error=bff_error, utc_now=utc_now,
+        page_slice=lambda rows, token, size: (rows, None), read_surface_meta=lambda *a, **k: {},
+        dataset_surface_status=lambda *a, **k: {"status": "ok"},
+        raise_if_read_surface_unavailable=lambda *a, **k: None,
+        reject_body_idempotency_key=lambda body: None, resolve_final_idempotency_key=lambda key: key,
+        submit_job_action=lambda jid, action, key, ident, body, **ctx: service.submit_resource_action(
+            ObjectType.JOB, jid, action, key, ident, body, CommandType.JOB_ACTION, **ctx
+        ),
+    ))
+    app.include_router(create_command_adapters_router(service=service))
+    bff = TestClient(app)
+    path = f"/bff/jobs/job-orchestrator-{parent}/actions/retry"
+    request = {"json": {"reason": "retry once"}, "headers": {**headers, "Idempotency-Key": "retry-key"}}
+    accepted = bff.post(path, **request)
+    assert accepted.status_code == 202
+    command_id = accepted.json()["data"]["command_id"]
+    lookup = bff.get(accepted.json()["data"]["tracking_url"], headers=headers)
+    assert lookup.status_code == 200
+    record = lookup.json()
+    assert record["command_id"] == command_id
+    if commit == "unknown":
+        assert len(posts) == 1 and len(pages) == 3
+        assert record["status"] == "failed" and record["result"] is None
+        assert record["error"]["code"] == "UNCONFIRMED_COMMAND_RECEIPT"
+        assert record["error"]["retryable"] is True
+        return
+    assert record["status"] == "executed", record["error"]
+    result = record["result"]
+    assert len(pages) == (2 if commit == "late" else 1)
+    child, = children
+    assert child["created_by"] == "operator-a"
+    assert child["parent_run_id"] == parent
+    assert child["idempotency_key"] == "retry-key"
+    assert result["domain_receipt"] == child
+    assert result["status"] == child["status"]
+    assert result["new_job_id"] == f"job-orchestrator-{child['run_id']}"
+    assert result["authoritative_readback"] == {
+        "job_id": result["new_job_id"], "status": child["status"],
+        "attempt_number": 2, "parent_run_id": parent,
+    }
+    replay = bff.post(path, **request)
+    assert replay.status_code == 202
+    assert replay.json()["data"]["command_id"] == command_id
+    assert len(posts) == 1
+    assert [r for r in pages[-1]["items"] if r.get("parent_run_id") == parent] == [child]
+
+
+@pytest.mark.parametrize("case", [
+    "caller", "tenant", "parent", "key", "task", "root", "retry_actor", "duplicate",
+    "page_tenant", "parent_tenant", "missing_status", "missing_key", "denied", "expired",
+    "unavailable", "progressed", "bad_id", "no_attempt",
+])
+def test_retry_readback_requires_one_scoped_attempt(monkeypatch: pytest.MonkeyPatch, case: str) -> None:
+    from services.control_plane.bff.core.owner_reads import management_read_deadline
+    from services.control_plane.bff.ports import research_commands
+    from services.control_plane.bff.research import client
+    from services.control_plane.bff.tests.test_research_commands_retry_identity import (
+        _configure_shared_strict_jwt, _mint_jwt,
+    )
+
+    _configure_shared_strict_jwt(monkeypatch)
+    token = _mint_jwt(sub="caller")
+    parent = {"run_id": "parent", "root_run_id": "root", "task_id": "task", "tenant_id": "tenant-dev"}
+    child = {
+        **parent, "run_id": "child", "parent_run_id": "parent", "created_by": "caller",
+        "idempotency_key": "key", "status": "running", "attempt_number": 3,
+        "retry": {"actor": "caller", "parent_run_id": "parent", "code": "run_retried"},
+    }
+    if case == "caller":
+        child["created_by"] = child["retry"]["actor"] = "spoofed"
+    elif case == "retry_actor":
+        child["retry"]["actor"] = "spoofed"
+    elif case in {"tenant", "task", "key", "root", "parent"}:
+        field = {"key": "idempotency_key", "parent": "parent_run_id", "root": "root_run_id"}.get(case, case + "_id")
+        child[field] = "another"
+    elif case == "bad_id":
+        child["id"] = "other"
+    elif case == "no_attempt":
+        child.pop("attempt_number")
+    elif case == "missing_status":
+        child.pop("status")
+    elif case == "parent_tenant":
+        parent["tenant_id"] = "another"
+
+    page = {"tenant_id": "another" if case == "page_tenant" else "tenant-dev", "items": [child]}
+    if case == "duplicate":
+        page["items"].append({**child, "run_id": "duplicate"})
+    if case == "progressed":
+        page["items"].insert(0, {**child, "run_id": "sibling", "idempotency_key": "other-key"})
+    calls = []
+
+    def transport(method, url, payload=None, headers=None):
+        calls.append(method)
+        if method == "POST":
+            if case == "missing_status":
+                return 201, None
+            raise TimeoutError("lost reply")
+        assert management_read_deadline.get() is not None
+        if url.endswith("/runs/parent"):
+            return 200, parent
+        if case == "denied":
+            return 403, {"detail": "denied"}
+        if case == "unavailable":
+            return 503, None
+        return 200, page
+
+    monkeypatch.setattr(client, "default_http_request", transport)
+    monkeypatch.setattr(research_commands, "_RETRY_READ_DELAYS", (0, 0, 0))
+    adapter = JobCommandAdapter(research_commands_port=ResearchCommandsPort(base_url="http://testserver"))
+    params = {
+        "action_id": "retry", "job_id": "job-orchestrator-parent", "reason": "retry",
+        "actor_id": "spoofed", "on_behalf_of": "spoofed",
+        "idempotency_key": None if case == "missing_key" else "key",
+    }
+    outer = 0.0 if case == "expired" else None
+    binding = management_read_deadline.set(outer)
+    try:
+        if case == "progressed":
+            result = adapter.execute("cmd", "JobAction", params, auth_token=token)
+            assert result["domain_receipt"] == child
+            assert result["status"] == result["authoritative_readback"]["status"] == "running"
+        else:
+            with pytest.raises(ActionUnavailableError) as error:
+                adapter.execute("cmd", "JobAction", params, auth_token=token)
+            assert error.value.error_code == "UNCONFIRMED_COMMAND_RECEIPT"
+            assert error.value.retryable and error.value.downstream_status == 503
+            assert error.value.domain_receipt is None
+        assert management_read_deadline.get() == outer
+    finally:
+        management_read_deadline.reset(binding)
+    assert calls.count("POST") == 1
+    assert calls.count("GET") <= 4
+    if case in {"missing_key", "expired"}:
+        assert calls == ["POST"]
+    if case == "unavailable":
+        assert calls == ["POST", "GET", "GET", "GET", "GET"]
+
+
+@pytest.mark.parametrize(("status", "code"), [
+    (401, "JOB_RETRY_UNAUTHORIZED"), (403, "JOB_RETRY_FORBIDDEN"),
+    (404, "JOB_NOT_FOUND"), (409, "JOB_NOT_RETRYABLE"),
+])
+def test_retry_explicit_rejection_does_not_read_back(monkeypatch, status, code):
+    from services.control_plane.bff.research import client
+    from services.control_plane.bff.tests.test_research_commands_retry_identity import _mint_jwt
+
+    calls = []
+
+    def reject(method, url, payload=None, headers=None):
+        calls.append(method)
+        return status, {"detail": "owner rejection"}
+
+    monkeypatch.setattr(client, "default_http_request", reject)
+    adapter = JobCommandAdapter(research_commands_port=ResearchCommandsPort(base_url="http://testserver"))
+    with pytest.raises(ActionUnavailableError) as error:
+        adapter.execute("cmd", "JobAction", {
+            "action_id": "retry", "job_id": "job-orchestrator-parent",
+            "reason": "retry", "idempotency_key": "key",
+        }, auth_token=_mint_jwt())
+    assert error.value.error_code == code
+    assert error.value.downstream_status == status
+    assert not error.value.retryable
+    assert calls == ["POST"]
+
+
 def test_job_command_adapter_orchestrator_archive_fails_closed_409() -> None:
     adapter = JobCommandAdapter()
     with pytest.raises(ActionUnavailableError) as excinfo:
