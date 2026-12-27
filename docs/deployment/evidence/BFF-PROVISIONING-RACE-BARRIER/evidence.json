@@ -1,0 +1,184 @@
+{
+  "schema_version": 1,
+  "task_id": "DEV-FIX-83D9E5D48283F430",
+  "shared_problem": "bff-provisioning-race-barrier",
+  "register_class": "RC1",
+  "originating_task_id": "CI-FAST-BEFORE-REVIEW-FULL-AFTER-APPROVAL-20261227",
+  "originating_pr": 9399,
+  "owner": "Antigravity",
+  "reviewer": "Codex2",
+  "base_dev_sha": "6be3b8c0cc3992babb20caf3fdd76a83ec4eec5d",
+  "scope": "Test synchronization fix and evidence only in services/control-plane/bff/tests/test_persona_provisioning_reconcile.py. No edits to PR #9399 branch/files, no CI cancellation or re-dispatch on #9399, no hosted changes, and no product-code changes.",
+  "reintegration_note": "After this PR merges into dev, originating task CI-FAST-BEFORE-REVIEW-FULL-AFTER-APPROVAL-20261227 (PR #9399) must re-verify full checks on the dev merge tree containing this fix (RC1 CI class).",
+  "ci_failure_investigation": {
+    "run_id": 52053256628,
+    "run_attempt": 1,
+    "run_url": "https://github.com/ajoe734/pantheon/actions/runs/52053256628",
+    "head_branch": "task/CI-FAST-BEFORE-REVIEW-FULL-AFTER-APPROVAL-20261227",
+    "head_sha": "e8da3ba0d244cb4aceeb8838c24a1fc95c1eee3f",
+    "workflow_name": "Branch CI Gate PR#9399 e8da3ba0d244cb4aceeb8838c24a1fc95c1eee3f",
+    "conclusion": "failure",
+    "failed_jobs": [
+      {
+        "id": 160982179274,
+        "name": "Test sweep (shard 1)",
+        "html_url": "https://github.com/ajoe734/pantheon/actions/runs/52053256628/job/160982179274",
+        "started_at": "2026-12-27T06:59:16Z",
+        "completed_at": "2026-12-27T07:09:13Z",
+        "failed_step": {
+          "number": 6,
+          "name": "Run sweep shard",
+          "conclusion": "failure"
+        }
+      },
+      {
+        "id": 161017751496,
+        "name": "Service suites",
+        "html_url": "https://github.com/ajoe734/pantheon/actions/runs/52053256628/job/161017751496",
+        "started_at": "2026-12-27T08:11:49Z",
+        "completed_at": "2026-12-27T08:11:53Z",
+        "failed_step": {
+          "number": 2,
+          "name": "Require every leg to succeed",
+          "conclusion": "failure"
+        }
+      }
+    ],
+    "failing_test": "services/control-plane/bff/tests/test_persona_provisioning_reconcile.py::test_route_and_background_pass_race_to_terminal_write_without_error",
+    "failure_summary": "1 failed, 41 passed, 3 warnings in 19.09s; line 1470: assert 'route_error' not in out and 'bg_error' not in out -> AssertionError: {'bg': 0, 'route_error': BrokenBarrierError()}"
+  },
+  "reproduction_before_fix": {
+    "trigger_paths": [
+      {
+        "path": "background_delayed_0.05s_and_10.3s",
+        "observed_0_05s": "out={'bg': 0, 'route_error': 'BrokenBarrierError()'}, recorder.errors=['BrokenBarrierError()'], owner={'state': 'draft', 'ok': 0, 'rej': 0}, read_store='provisioning'",
+        "observed_10_3s": "out={'route_error': 'BrokenBarrierError()', 'bg': 0}, recorder.errors=['BrokenBarrierError()'], owner={'state': 'draft', 'ok': 0, 'rej': 0}, read_store='provisioning'; only route sent GET/PATCH/PATCH /lifecycle (at 0.024s)",
+        "root_cause": "route committed record.state='succeeded' into _PERSONA_PROVISIONING_STORE and waited on owner.barrier.wait(timeout=10) inside PATCH /lifecycle. background then called _list_persona_records(), which overlaid lifecycle_state='paper_running' and metadata['provisioning_state']='succeeded'; _is_persona_provisioning_record_actionable returned False, so _reconcile_persona_provisioning_once() returned 0 without calling update_persona or PATCH /lifecycle."
+      },
+      {
+        "path": "route_delayed_10.3s",
+        "observed": "out={'bg': 0, 'route_error': 'BrokenBarrierError()'}, recorder.errors=['BrokenBarrierError()', 'BrokenBarrierError()'], owner={'state': 'draft', 'ok': 0, 'rej': 0}, read_store='provisioning'; bg reached PATCH /lifecycle at 0.019s, timed out at 10s (swallowed by _reconcile_persona_provisioning_once -> bg=0), then route arrived at 10.316s and hit the broken barrier.",
+        "root_cause": "Fixed 10s barrier timeout in _FakePersonaOwnerHttp aborted the barrier before the delayed route thread entered PATCH /lifecycle."
+      },
+      {
+        "path": "store_lease_overlap_during_checkpoint",
+        "observed": "out={'bg': 0, 'route_error': 'BrokenBarrierError()'}, recorder.errors=['BrokenBarrierError()'], owner={'state': 'draft', 'ok': 0, 'rej': 0}, read_store='provisioning'",
+        "root_cause": "When route held the provisioning store lease inside _checkpoint_persona_provisioning_readback and background called store.acquire(), acquire returned None, causing background to return 'provisioning' and skip PATCH /lifecycle."
+      }
+    ],
+    "terminal_state_skip_confirmation": {
+      "location": "services/control-plane/bff/ports/persona_write_owner.py (PersonaRegistryHttpWritePort.update_persona)",
+      "condition": "if target_lifecycle == 'research_only' and current.get('lifecycle_state') == 'draft':",
+      "behavior": "Confirmed that when current['lifecycle_state'] is already 'research_only', PATCH /lifecycle is skipped (metadata PATCH still executes). Covered by new unit test test_terminal_transition_skips_lifecycle_patch_when_owner_already_terminal."
+    }
+  },
+  "same_file_audit": {
+    "file": "services/control-plane/bff/tests/test_persona_provisioning_reconcile.py",
+    "items": [
+      {
+        "symbol": "_FakePersonaOwnerHttp + test_route_and_background_pass_race_to_terminal_write_without_error",
+        "previous_sync": "threading.Barrier(2) with hardcoded timeout=10 and unchecked t.join(30); no coordination around actionable pre-check or checkpoint lease",
+        "disposition": "fixed",
+        "change": "Parameterized barrier_timeout (default 30.0s) and tracked lifecycle_patch_calls under lock; extracted _run_route_and_background_terminal_write_race coordinating background entry past _list_persona_records and serializing _checkpoint_persona_provisioning_readback; added barrier.abort() on exception or early exit without 2 lifecycle PATCH calls; asserted thread exit after join(60.0) and added strict assertions (bg == 1, lifecycle_ok == 1, lifecycle_rejected == 1, lifecycle_patch_count() == 2). Added parameterized test_route_and_background_pass_race_handles_delayed_peer_start for both route and background delays."
+      },
+      {
+        "symbol": "test_lifespan_background_loop_promotes_when_worker_session_appears_later",
+        "previous_sync": "Two fixed polling loops: for _ in range(100): await asyncio.sleep(0.05) (5s) and for _ in range(120): await asyncio.sleep(0.1) (12s)",
+        "disposition": "fixed",
+        "change": "Replaced both polling loops with asyncio.Event waiters (startup_complete and promoted, signalled via loop.call_soon_threadsafe from _reconcile_persona_provisioning_pass wrapper) bounded by asyncio.wait_for(..., timeout=30.0), with task done callback to wake waiters immediately on early crash."
+      },
+      {
+        "symbol": "test_lifespan_starts_and_stops_provisioning_reconciler",
+        "previous_sync": "Mock fake_loop awaits asyncio.sleep(3600) until cancelled by shutdown; single-tick await asyncio.sleep(0)",
+        "disposition": "kept",
+        "reason": "Deterministic coroutine cancellation test; no cross-thread race or fixed timeout polling."
+      },
+      {
+        "symbol": "_background_pass_in_worker_thread",
+        "previous_sync": "Single-thread unconditional worker.join()",
+        "disposition": "kept",
+        "reason": "Deterministic single-worker handoff with no barrier or fixed sleep."
+      }
+    ]
+  },
+  "changes": [
+    "Parameterized _FakePersonaOwnerHttp.barrier_timeout (default 30.0s) and added lifecycle_patch_calls / lifecycle_patch_count() tracking under lock.",
+    "Extracted _run_route_and_background_terminal_write_race synchronizing background entry past actionable pre-check and serializing _checkpoint_persona_provisioning_readback so both controllers concurrently reach PATCH /lifecycle with owner.state == 'draft', while failing fast with barrier.abort() on early exit or exception and checking thread exit after join.",
+    "Preserved all original assertions and added assertions proving concurrent race execution (out['bg'] == 1, owner.lifecycle_ok == 1, owner.lifecycle_rejected == 1, owner.lifecycle_patch_count() == 2).",
+    "Added test_terminal_transition_skips_lifecycle_patch_when_owner_already_terminal and parameterized test_route_and_background_pass_race_handles_delayed_peer_start (route and background).",
+    "Replaced fixed asyncio.sleep polling loops in test_lifespan_background_loop_promotes_when_worker_session_appears_later with asyncio.Event + asyncio.wait_for(..., timeout=30.0) using loop.call_soon_threadsafe."
+  ],
+  "verification": [
+    {
+      "command": ".venv-pantheon/bin/python3 -m pytest -q services/control-plane/bff/tests/test_persona_provisioning_reconcile.py",
+      "passed": 45,
+      "failed": 0,
+      "warnings": 3,
+      "duration_seconds": 57.01,
+      "exit_code": 0
+    },
+    {
+      "command": "PANTHEON_BFF_AUTH_STUB=true PANTHEON_BFF_AUTH_MODE=permissive PANTHEON_BFF_STUB_LEGACY_BARE_TOKENS=true PANTHEON_PERSONA_GOVERNANCE_ACTOR_ID=pantheon-persona-provisioner .venv-pantheon/bin/python3 <inline controlled >10.5s delay calling _run_route_and_background_terminal_write_race>",
+      "route_delayed_10_5s": "PASS (elapsed=12.45s)",
+      "background_delayed_10_5s": "PASS (elapsed=11.72s)",
+      "exit_code": 0
+    },
+    {
+      "command": "for i in $(seq 1 20); do .venv-pantheon/bin/python3 -m pytest -q services/control-plane/bff/tests/test_persona_provisioning_reconcile.py -k \"race or lifespan_background_loop\" || exit 1; done",
+      "iterations": 20,
+      "passed_per_iteration": 6,
+      "failed": 0,
+      "duration_range_seconds": "7.54-14.78",
+      "exit_code": 0
+    },
+    {
+      "command": ".venv-pantheon/bin/python3 -m pytest -q services/control-plane/bff/tests/test_persona_provisioning_read_surface_mutation.py services/control-plane/bff/tests/test_persona_provisioning_terminal_cleanup.py",
+      "passed": 6,
+      "failed": 0,
+      "warnings": 3,
+      "duration_seconds": 7.03,
+      "exit_code": 0
+    },
+    {
+      "command": ".venv-pantheon/bin/python3 -m pytest -q services/control-plane/bff/test_persona_provisioning_reconcile_orphan_skip.py",
+      "passed": 11,
+      "failed": 0,
+      "duration_seconds": 10.97,
+      "exit_code": 0
+    },
+    {
+      "command": ".venv-pantheon/bin/python3 -m pytest -q services/control-plane/bff/test_persona_provisioning_coordinator.py",
+      "passed": 150,
+      "failed": 0,
+      "warnings": 3,
+      "duration_seconds": 57.22,
+      "exit_code": 0
+    },
+    {
+      "command": ".venv-pantheon/bin/python3 -m pytest -q services/control-plane/bff/tests/test_bff_test_architecture.py services/control-plane/bff/test_persona_provisioning_readback.py services/control-plane/bff/test_persona_provisioning_store.py",
+      "passed": 126,
+      "failed": 0,
+      "warnings": 3,
+      "duration_seconds": 93.87,
+      "exit_code": 0
+    },
+    {
+      "command": "git diff --check origin/dev...HEAD",
+      "exit_code": 0
+    }
+  ],
+  "runtime_budget": {
+    "new_recurring_jobs": 0,
+    "new_persistent_runtime_writers": 0,
+    "additional_daily_storage_bytes": 0
+  },
+  "manifest_sync_required": false,
+  "residual_findings": [
+    {
+      "path": "services/control-plane/bff/personas/service.py",
+      "lines": "6763-6766, 6904-6920, 7480-7481",
+      "class": "out_of_scope_follow_up",
+      "summary": "If _checkpoint_persona_provisioning_readback commits record.state='succeeded' to _PERSONA_PROVISIONING_STORE and the subsequent Persona owner update_persona fails or crashes before writing paper_running/research_only, _list_persona_records() overlays lifecycle_state='paper_running' and metadata['provisioning_state']='succeeded' from the ledger (line 7481). Both _has_actionable_persona_provisioning_store_records and _is_persona_provisioning_record_actionable (line 6765) then skip the persona, so _reconcile_persona_provisioning_once() returns 0 and never replays _materialize_terminal_persona_provisioning_ledger to finish the owner write; only explicit operator POST /bff/personas/{id}/provisioning/reconcile still calls persist_terminal_transition. Recommend attaching to the owning provisioning reconciliation class so background recovery replays unmaterialized owner writes."
+    }
+  ]
+}

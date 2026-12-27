@@ -375,7 +375,7 @@ def _flat_book(raw, binding_id):
     return equity is not None and cash is not None and abs(equity - cash) < 1e-6
 
 
-def pnl_groups(facts):
+def pnl_groups(facts, *, include_members=False):
     """Comparable economic scope; coverage denominator is every operator in the stage.
 
     facts is independently read registry identity + raw telemetry, never Pulse.
@@ -383,6 +383,9 @@ def pnl_groups(facts):
     persona without making totals incomparable. Open books must share a Taipei
     mark day; a flat book's total no longer moves and joins the latest open day.
     Other definitions require the exact same interval.
+    When include_members is True, ledger cohorts also emit sorted unique
+    member_runtime_ids across all scoped cohort members (including eligible
+    members with missing PnL); non-ledger groups and default callers stay unchanged.
     Historical row PnL stays numeric even when its source is no longer current.
     """
     scoped = []
@@ -407,11 +410,17 @@ def pnl_groups(facts):
         if definition == _LEDGER_DEFINITION:
             key = (stage, currency, definition, day or latest_open_day.get((stage, currency)))
         group = groups.setdefault(key, {"stage": stage, "currency": currency, "start": start, "end": end,
-                                        "definition": definition, "value": None, "covered": set()})
+                                        "definition": definition, "value": None, "covered": set(),
+                                        "members": set()})
         if _time(start) < _time(group["start"]):
             group["start"] = start
         if _time(end) > _time(group["end"]):
             group["end"] = end
+        rid = fact.get("runtime_id")
+        if not (isinstance(rid, str) and rid.strip()):
+            rid = fact["raw"].get("runtime_id")
+        if isinstance(rid, str) and rid.strip():
+            group["members"].add(rid.strip())
         value = number(fact["raw"].get("pnl"))
         if value is not None:
             group["value"] = (group["value"] or 0) + value
@@ -419,7 +428,9 @@ def pnl_groups(facts):
     return [{"stage": g["stage"], "currency": g["currency"], "period": g["start"], "period_start_at": g["start"],
              "period_end_at": g["end"], "as_of": g["end"], "pnl_definition": g["definition"], "value": g["value"],
              "covered_persona_count": len(g["covered"]),
-             "eligible_persona_count": len({f["persona_id"] for f in facts if f["stage"] == g["stage"]})}
+             "eligible_persona_count": len({f["persona_id"] for f in facts if f["stage"] == g["stage"]}),
+             **({"member_runtime_ids": sorted(g["members"])}
+                if include_members and g["definition"] == _LEDGER_DEFINITION else {})}
             for g in sorted(groups.values(), key=lambda g: (
                 g["stage"], g["currency"], g["start"], g["end"], g["definition"]))]
 

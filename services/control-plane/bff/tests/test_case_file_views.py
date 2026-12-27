@@ -7,6 +7,7 @@ Consultation transcript), then read back through the BFF routes.
 from __future__ import annotations
 
 import copy
+import json
 from pathlib import Path
 from uuid import uuid4
 
@@ -838,6 +839,1480 @@ def test_declined_meeting_action_decisions_publish_their_own_recorded_reason(see
     assert mismatched.status_code == 200
     assert mismatched.json()["data"]["case_file_view"] == {
         "status": "unavailable", "reason": "case_file_invalid", "case_file": None}
+
+
+# --- no_action citing meeting_action_result (BFF-MEETING-RESULT-DECISION-REASON-20261226)
+
+def _rehashed_case(case: dict, extra_items_by_group: dict[str, list[dict]], *, facts_status: str = "ok") -> dict:
+    updated = copy.deepcopy(case)
+    for group_name, extra_items in extra_items_by_group.items():
+        group = updated["groups"].setdefault(
+            group_name,
+            {"status": "ok", "reason": None, "items": [], "unavailable": [], "truncated": False},
+        )
+        group["items"].extend(copy.deepcopy(extra_items))
+        if group_name == "facts":
+            group["status"] = facts_status
+        elif group.get("status") == "empty" and extra_items:
+            group["status"] = "ok"
+    body = {k: v for k, v in updated.items() if k not in {"digest", "case_file_id"}}
+    digest = cf._digest(body)
+    return {"case_file_id": f"casefile-{digest[:24]}", "digest": digest, **body}
+
+
+def _meeting_result_item(
+    tid: str,
+    *,
+    persona_id: str = "persona-a",
+    accepted: bool = False,
+    review_status: str = "submitted",
+    group: str = "facts",
+    kind: str = "meeting_action_result",
+    source_owner: str | None = "research-svc",
+    source_id: str | None = None,
+    excerpt: str | None = None,
+    subject_ref: object = ...,
+    meeting_type: object = "MT-1",
+    extra: dict | None = None,
+    subject_fields_extra: dict | None = None,
+) -> dict:
+    sid = tid if source_id is None else source_id
+    sf = {
+        "ticket_id": tid,
+        "revision": 1,
+        "state": review_status,
+        "review_status": review_status,
+        "accepted": accepted,
+        "owner": persona_id,
+        "assignee": persona_id,
+        "assignee_kind": "persona",
+        "awaiting_chair_review": bool(review_status == "submitted" and not accepted),
+        "subject_ref": f"pool:{persona_id}" if subject_ref is ... else subject_ref,
+        "meeting_type": meeting_type,
+    }
+    if subject_fields_extra:
+        sf.update(subject_fields_extra)
+    item = {
+        "item_id": f"facts:meeting_action_result:{tid}",
+        "group": group,
+        "kind": kind,
+        "source_owner": source_owner,
+        "source_id": sid,
+        "excerpt": (
+            f"[{review_status}; persona:{persona_id}] research_note"
+            if excerpt is None else excerpt
+        ),
+        "retrieval_score": None,
+        "retrieval_mode": "owner_link",
+        "subject_fields": sf,
+    }
+    if extra:
+        item.update(extra)
+    return item
+
+
+def _bound_no_action(
+    case: dict,
+    cited_ids: list[str],
+    reason: object = "NO_ACTION_REASON_DEFAULT",
+    *,
+    status: str = "no_action",
+    scope: str = "cycle",
+    digest_override: object = ...,
+    omit_reason: bool = False,
+    none_applicable_reason: str | None = None,
+) -> dict:
+    row: dict = {
+        "kind": "no_action",
+        "status": status,
+        "case_file_id": case["case_file_id"],
+        "case_file_digest": case["digest"] if digest_override is ... else digest_override,
+        "case_file_scope": scope,
+        "cited_case_file_item_ids": list(cited_ids),
+        "none_applicable_reason": none_applicable_reason,
+    }
+    if not omit_reason:
+        row["reason"] = reason
+    return row
+
+
+def test_no_action_citing_meeting_action_result_projects_bounded_reason(seeded, tmp_path, monkeypatch):
+    base_case = compose("persona-a")
+    shared = [i for i in items(base_case) if i.get("relevance_scope") != "persona_private"]
+    assert len(shared) >= 2
+
+    tid_q1 = "rt-action-978778a2e816de5292558b64c31fb79e"
+    tid_q2 = "rt-action-c8c0934c075a98f5d94f4bf7f44faacd"
+    tid_mt2 = "rt-action-ac71eba28b4007b1941a4c4adceab910"
+    tid_hy = "rt-action-16f4b51de06f6629684a6ab4402dbc5a"
+    tid_ac2 = "rt-action-2bebc64659c5aa1913b5e06bea047e92"
+    tid_acc = "rt-action-accepted-0001"
+    extra_evidence = [
+        {
+            "item_id": f"evidence:search_excerpt:extra-{idx}",
+            "group": "evidence",
+            "kind": "search_excerpt",
+            "source_owner": "search",
+            "source_id": f"extra-{idx}",
+            "excerpt": f"Shared public market excerpt {idx}",
+            "retrieval_mode": "hybrid",
+            "retrieval_score": 0.6,
+        }
+        for idx in range(8)
+    ]
+    extra_facts = [
+        _meeting_result_item(tid_q1, accepted=True, review_status="accepted"),
+        _meeting_result_item(tid_q2, accepted=False, review_status="submitted"),
+        _meeting_result_item(tid_mt2, accepted=False, review_status="submitted"),
+        _meeting_result_item(tid_hy, accepted=False, review_status="submitted"),
+        _meeting_result_item(tid_ac2, accepted=False, review_status="submitted"),
+        _meeting_result_item(tid_acc, accepted=True, review_status="accepted"),
+    ]
+    case = _rehashed_case(base_case, {"facts": extra_facts, "evidence": extra_evidence})
+    ev_ids = [e["item_id"] for e in extra_evidence]
+
+    reason_dual = (
+        "Reviewed both cited meeting_action_result records and all three supporting items; "
+        + "holding current pool weights pending next review. " * 12
+    ).strip()
+    assert len(reason_dual) > 500
+    reason_mt2 = "MT2 result is submitted and awaiting chair review; no action taken today."
+    reason_accepted = "Accepted meeting result confirms existing exposure; keeping course."
+    reason_same_a = "First decision citing MT2: waiting on chair agenda."
+    reason_same_b = "Second decision citing MT2: liquidity check unchanged."
+    reason_hy_secret = "HENGYUE_6108_PARTIAL_REASON_WITHHELD"
+    reason_ac27_secret = "CHENGCHUAN_AC27_PARTIAL_REASON_WITHHELD"
+    reason_exact_4000 = "z" * 4000
+    reason_over_4001 = "OVER_4001_SECRET_" + ("x" * 3984)
+    assert len(reason_over_4001) == 4001
+
+    decisions = [
+        # 0: Dual simultaneous citations (Qinghe 12/24 345d pattern: 5/5 resolved, 0 missing)
+        _bound_no_action(case, [
+            f"facts:meeting_action_result:{tid_q1}",
+            f"facts:meeting_action_result:{tid_q2}",
+            *ev_ids[:3],
+        ], reason_dual),
+        # 1: Pending chair review MT2 (Chengchuan 12/25 cdfc pattern: 9/9 resolved, 0 missing)
+        _bound_no_action(case, [f"facts:meeting_action_result:{tid_mt2}", *ev_ids[:8]], reason_mt2),
+        # 2: Accepted meeting result
+        _bound_no_action(case, [f"facts:meeting_action_result:{tid_acc}"], reason_accepted),
+        # 3 & 4: Same citation, different reasons keep per-record binding and order
+        _bound_no_action(case, [f"facts:meeting_action_result:{tid_mt2}"], reason_same_a),
+        _bound_no_action(case, [f"facts:meeting_action_result:{tid_mt2}"], reason_same_b),
+        # 5: Hengyue 12/23 6108 pattern (1 valid + 2 missing): conservatively withheld, unresolved preserved
+        _bound_no_action(case, [
+            f"facts:meeting_action_result:{tid_hy}",
+            "facts:ghost-1",
+            "lessons:ghost-2",
+        ], reason_hy_secret),
+        # 6: Chengchuan 12/24 ac27 pattern (2 valid + 1 missing): conservatively withheld, unresolved preserved
+        _bound_no_action(case, [
+            f"facts:meeting_action_result:{tid_ac2}",
+            f"facts:meeting_action_result:{tid_mt2}",
+            "facts:ghost-missing",
+        ], reason_ac27_secret),
+        # 7: Exact 4000-char bound projected verbatim
+        _bound_no_action(case, [f"facts:meeting_action_result:{tid_acc}"], reason_exact_4000),
+        # 8..15: Over-limit, missing, None, blank, and abnormal types -> reason=None
+        _bound_no_action(case, [f"facts:meeting_action_result:{tid_acc}"], reason_over_4001),
+        _bound_no_action(case, [f"facts:meeting_action_result:{tid_acc}"], omit_reason=True),
+        _bound_no_action(case, [f"facts:meeting_action_result:{tid_acc}"], None),
+        _bound_no_action(case, [f"facts:meeting_action_result:{tid_acc}"], "   \t  "),
+        _bound_no_action(case, [f"facts:meeting_action_result:{tid_acc}"], {"text": "dict-reason"}),
+        _bound_no_action(case, [f"facts:meeting_action_result:{tid_acc}"], ["list-reason"]),
+        _bound_no_action(case, [f"facts:meeting_action_result:{tid_acc}"], 12345),
+        _bound_no_action(case, [f"facts:meeting_action_result:{tid_acc}"], True),
+    ]
+
+    pkt = packet_with(
+        case,
+        decisions=decisions,
+        case_file={"case_file_id": case["case_file_id"], "digest": case["digest"]},
+    )
+    pkt["decide"] = {"sponsor_persona_id": "persona-a"}
+    client, store_path, _ = _compose_packet_app(tmp_path, monkeypatch, packets=(pkt,))
+    before_bytes = store_path.read_bytes()
+
+    r = client.get("/bff/ooda/packets/cycle-1", headers=headers())
+    assert r.status_code == 200, r.text
+    assert store_path.read_bytes() == before_bytes
+    view_payload = r.json()["data"]["case_file_view"]
+    view_text = json.dumps(view_payload, ensure_ascii=False)
+    for hidden in ("OVER_4001_SECRET_", reason_hy_secret, reason_ac27_secret):
+        assert hidden not in view_text
+
+    got = view_payload["decisions"]
+    assert len(got) == len(decisions)
+    assert [d["status"] for d in got] == ["no_action"] * len(decisions)
+    assert got[0]["reason"] == reason_dual
+    assert len(got[0]["cited_item_ids"]) == 5 and got[0]["unresolved_item_ids"] == []
+    assert got[1]["reason"] == reason_mt2
+    assert len(got[1]["cited_item_ids"]) == 9 and got[1]["unresolved_item_ids"] == []
+    assert got[2]["reason"] == reason_accepted
+    assert got[3]["reason"] == reason_same_a
+    assert got[4]["reason"] == reason_same_b
+    assert "reason" not in got[5]
+    assert got[5]["cited_item_ids"] == [f"facts:meeting_action_result:{tid_hy}"]
+    assert got[5]["unresolved_item_ids"] == ["facts:ghost-1", "lessons:ghost-2"]
+    assert "reason" not in got[6]
+    assert got[6]["cited_item_ids"] == [
+        f"facts:meeting_action_result:{tid_ac2}",
+        f"facts:meeting_action_result:{tid_mt2}",
+    ]
+    assert got[6]["unresolved_item_ids"] == ["facts:ghost-missing"]
+    assert got[7]["reason"] == reason_exact_4000
+    assert [got[i]["reason"] for i in range(8, 16)] == [None] * 8
+    assert all(d["none_applicable_reason"] is None for d in got)
+
+
+@pytest.mark.parametrize("state", ["submitted", "accepted"])
+def test_no_action_reason_via_real_action_case_file_builder(stack, tmp_path, monkeypatch, state):
+    from services.persona.persona_cycle_controller import _action_case_file
+
+    def obs_row(n: int, row_state: str = "submitted") -> dict:
+        tid = f"rt-action-{n}" + ("0" * 31)
+        return {
+            "ticket_id": tid,
+            "state": row_state,
+            "accepted": row_state == "accepted",
+            "revision": 5 if row_state == "submitted" else 6,
+            "owner": "persona-a",
+            "assignee": "persona-a",
+            "assignee_kind": "persona",
+            "subject_ref": "pool:persona-a",
+            "meeting_id": "mtg-day-1",
+            "meeting_type": "MT-1",
+            "acceptance_criterion": "Compare both periods",
+            "deliverable": "Document both observations",
+            "evidence_refs": [{
+                "kind": "research_note",
+                "artifact_id": f"note-{n}",
+                "checksum": "d" * 64,
+                "excerpt": "Owner submitted text",
+            }],
+        }
+
+    built = _action_case_file(
+        {"subject": {"tenant_id": TENANT, "persona_id": "persona-a", "decision_type": "research_demand"},
+         "groups": {"facts": {"status": "ok", "items": []}},
+         "budgets": {}},
+        {"meeting_actions": {"verified_results": [obs_row(1, state), obs_row(2, "submitted")]}},
+    )
+    c1 = f"facts:meeting_action_result:{'rt-action-1' + ('0' * 31)}"
+    c2 = f"facts:meeting_action_result:{'rt-action-2' + ('0' * 31)}"
+    expected = ["本次不變。\n先等待新的比較結果。", "Evidence for different dates would be needed."]
+    pkt = packet_with(built, decisions=[_bound_no_action(built, [c1, c2], r) for r in expected])
+    client, store_path, _ = _compose_packet_app(tmp_path, monkeypatch, packets=(pkt,))
+    before = store_path.read_bytes()
+    resp = client.get("/bff/ooda/packets/cycle-1", headers=headers())
+    assert resp.status_code == 200, resp.text
+    assert store_path.read_bytes() == before
+    got = resp.json()["data"]["case_file_view"]["decisions"]
+    assert [d.get("reason") for d in got] == expected
+    assert all(d["cited_item_ids"] == [c1, c2] and d["unresolved_item_ids"] == [] for d in got)
+
+
+@pytest.mark.parametrize("collision_mode", ["absent", "wrong_kind", "wrong_source_owner", "private"])
+def test_no_action_reason_never_uses_cross_case_file_known_union_or_colliding_item_id(
+    seeded, tmp_path, monkeypatch, collision_mode
+):
+    base_case = compose("persona-a")
+    tid = "rt-action-shared-collision-01"
+    item_id = f"facts:meeting_action_result:{tid}"
+    valid_item = _meeting_result_item(tid, accepted=True, review_status="accepted")
+    cf_b = _rehashed_case(base_case, {"facts": [valid_item]})
+
+    if collision_mode == "absent":
+        cf_a = _rehashed_case(base_case, {"evidence": [{
+            "item_id": "evidence:search_excerpt:only-a",
+            "group": "evidence",
+            "kind": "search_excerpt",
+            "source_owner": "search",
+            "source_id": "only-a",
+            "excerpt": "Only in case A",
+            "retrieval_mode": "hybrid",
+            "retrieval_score": 0.5,
+        }]})
+    elif collision_mode == "wrong_kind":
+        cf_a = _rehashed_case(base_case, {"facts": [
+            _meeting_result_item(tid, kind="meeting_action_ticket"),
+        ]})
+    elif collision_mode == "wrong_source_owner":
+        cf_a = _rehashed_case(base_case, {"facts": [
+            _meeting_result_item(tid, source_owner="memory"),
+        ]})
+    else:
+        cf_a = _rehashed_case(base_case, {"facts": [
+            _meeting_result_item(tid, extra={"relevance_scope": "persona_private"}),
+        ]})
+
+    assert cf_a["case_file_id"] != cf_b["case_file_id"]
+    only_in_a = "evidence:search_excerpt:only-a"
+    cf_b_plus = _rehashed_case(base_case, {"facts": [valid_item]})
+    if collision_mode == "absent":
+        cf_a_for_mix = cf_a
+        mixed_other_id = only_in_a
+    else:
+        tid_other = "rt-action-only-in-a-99"
+        mixed_other_id = f"facts:meeting_action_result:{tid_other}"
+        cf_a_for_mix = _rehashed_case(cf_a, {"facts": [_meeting_result_item(tid_other)]})
+
+    secret_a = f"CROSS_CASE_SECRET_{collision_mode}"
+    secret_mix = f"MIXED_CASE_SECRET_{collision_mode}"
+    reason_b = f"AUTHORIZED_CASE_B_REASON_{collision_mode}"
+    pkt = {
+        "packet_id": "cycle-cross",
+        "loop_type": "paper_strategy",
+        "status": "decided",
+        "environment": "paper",
+        "tenant_id": TENANT,
+        "persona_ids": ["persona-a"],
+        "created_at": "2026-12-25T10:00:00Z",
+        "updated_at": "2026-12-25T10:00:00Z",
+        "producer": {"cron_run_at_ms": 100},
+        "decide": {"sponsor_persona_id": "persona-a"},
+        "persona_cycle": {
+            "phase": "terminal",
+            "harness_version": 1,
+            "case_files": {
+                cf_a_for_mix["case_file_id"]: cf_a_for_mix,
+                cf_b_plus["case_file_id"]: cf_b_plus,
+            },
+            "decisions": [
+                _bound_no_action(cf_a_for_mix, [item_id], secret_a),
+                _bound_no_action(cf_b_plus, [item_id], reason_b),
+                _bound_no_action(cf_b_plus, [item_id, mixed_other_id], secret_mix),
+            ],
+        },
+    }
+    client, store_path, _ = _compose_packet_app(tmp_path, monkeypatch, packets=(pkt,))
+    before_bytes = store_path.read_bytes()
+    r = client.get("/bff/ooda/packets/cycle-cross", headers=headers())
+    assert r.status_code == 200, r.text
+    assert store_path.read_bytes() == before_bytes
+    view_payload = r.json()["data"]["case_file_view"]
+    view_text = json.dumps(view_payload, ensure_ascii=False)
+    assert secret_a not in view_text
+    assert secret_mix not in view_text
+
+    got = view_payload["decisions"]
+    assert item_id in got[0]["cited_item_ids"]  # cross-case known union preserved for citation list
+    assert "reason" not in got[0]  # NEVER authorized by another case file
+    assert got[1]["reason"] == reason_b
+    assert got[2]["cited_item_ids"] == [item_id, mixed_other_id]
+    assert "reason" not in got[2]  # mixed citation across two case files conservatively withheld
+
+
+def test_no_action_reason_negative_security_and_integrity_boundaries(seeded, tmp_path, monkeypatch):
+    base_case = compose("persona-a")
+    shared = [i for i in items(base_case) if i.get("relevance_scope") != "persona_private"]
+    private = [i for i in items(base_case) if i.get("relevance_scope") == "persona_private"]
+    assert shared and private
+    private_id = private[0]["item_id"]
+
+    tid_ok = "rt-action-valid-001"
+    tid_ticket = "rt-action-ticket-001"
+    tid_mem = "rt-action-mem-owner-001"
+    tid_cons = "rt-action-cons-owner-001"
+    tid_none_owner = "rt-action-none-owner-001"
+    tid_wrong_group = "rt-action-wrong-group-001"
+    tid_bad_sid = "rt-action-bad-sid-001"
+    tid_bad_sf_tid = "rt-action-bad-sftid-001"
+    tid_blank_exc = "rt-action-blank-excerpt-001"
+    tid_dup = "rt-action-dup-001"
+    tid_priv_persona = "rt-action-priv-persona-001"
+    tid_priv_user = "rt-action-priv-user-001"
+    tid_foreign_item = "rt-action-foreign-item-001"
+    tid_foreign_sf = "rt-action-foreign-sf-001"
+
+    case = _rehashed_case(base_case, {
+        "facts": [
+            _meeting_result_item(tid_ok),
+            {
+                **_meeting_result_item(tid_ticket, kind="meeting_action_ticket"),
+                "item_id": f"facts:meeting_action_ticket:{tid_ticket}",
+            },
+            _meeting_result_item(tid_mem, source_owner="memory"),
+            _meeting_result_item(tid_cons, source_owner="consultation"),
+            _meeting_result_item(tid_none_owner, source_owner=None),
+            _meeting_result_item(tid_bad_sid, source_id="rt-action-different"),
+            _meeting_result_item(tid_bad_sf_tid, subject_fields_extra={"ticket_id": "rt-action-other"}),
+            _meeting_result_item(tid_blank_exc, excerpt="   "),
+            _meeting_result_item(tid_dup),
+            _meeting_result_item(tid_dup),
+            _meeting_result_item(tid_priv_persona, extra={"relevance_scope": "persona_private"}),
+            _meeting_result_item(tid_priv_user, extra={"memory_scope": "user_private"}),
+            _meeting_result_item(tid_foreign_item, extra={"tenant_id": "tenant-other"}),
+            _meeting_result_item(tid_foreign_sf, subject_fields_extra={"tenant_id": "tenant-other"}),
+        ],
+        "lessons": [
+            _meeting_result_item(tid_wrong_group, group="lessons"),
+        ],
+    })
+
+    cases_to_check = [
+        ("NO_ACTION_PRIVATE_NOTE", _bound_no_action(
+            case, [], "NO_ACTION_PRIVATE_NOTE", none_applicable_reason="quiet day")),
+        ("SECRET_MEMORY_ONLY", _bound_no_action(case, [shared[0]["item_id"]], "SECRET_MEMORY_ONLY")),
+        ("SECRET_SIMILAR_TICKET", _bound_no_action(
+            case, [f"facts:meeting_action_ticket:{tid_ticket}"], "SECRET_SIMILAR_TICKET")),
+        ("SECRET_UNRESOLVED_PREFIX", _bound_no_action(
+            case, ["facts:meeting_action_result:rt-action-ghost"], "SECRET_UNRESOLVED_PREFIX")),
+        ("SECRET_OWNER_MEMORY", _bound_no_action(
+            case, [f"facts:meeting_action_result:{tid_mem}"], "SECRET_OWNER_MEMORY")),
+        ("SECRET_OWNER_CONSULT", _bound_no_action(
+            case, [f"facts:meeting_action_result:{tid_cons}"], "SECRET_OWNER_CONSULT")),
+        ("SECRET_OWNER_NONE", _bound_no_action(
+            case, [f"facts:meeting_action_result:{tid_none_owner}"], "SECRET_OWNER_NONE")),
+        ("SECRET_WRONG_GROUP", _bound_no_action(
+            case, [f"facts:meeting_action_result:{tid_wrong_group}"], "SECRET_WRONG_GROUP")),
+        ("SECRET_BAD_SOURCE_ID", _bound_no_action(
+            case, [f"facts:meeting_action_result:{tid_bad_sid}"], "SECRET_BAD_SOURCE_ID")),
+        ("SECRET_BAD_SF_TICKET_ID", _bound_no_action(
+            case, [f"facts:meeting_action_result:{tid_bad_sf_tid}"], "SECRET_BAD_SF_TICKET_ID")),
+        ("SECRET_BLANK_EXCERPT", _bound_no_action(
+            case, [f"facts:meeting_action_result:{tid_blank_exc}"], "SECRET_BLANK_EXCERPT")),
+        ("SECRET_DUPLICATE_ITEM", _bound_no_action(
+            case, [f"facts:meeting_action_result:{tid_dup}"], "SECRET_DUPLICATE_ITEM")),
+        ("SECRET_PRIV_RESULT_PERSONA", _bound_no_action(
+            case, [f"facts:meeting_action_result:{tid_priv_persona}"], "SECRET_PRIV_RESULT_PERSONA")),
+        ("SECRET_PRIV_RESULT_USER", _bound_no_action(
+            case, [f"facts:meeting_action_result:{tid_priv_user}"], "SECRET_PRIV_RESULT_USER")),
+        ("SECRET_CITES_PRIVATE_MEM", _bound_no_action(
+            case, [f"facts:meeting_action_result:{tid_ok}", private_id], "SECRET_CITES_PRIVATE_MEM")),
+        ("SECRET_FOREIGN_ITEM_TENANT", _bound_no_action(
+            case, [f"facts:meeting_action_result:{tid_foreign_item}"], "SECRET_FOREIGN_ITEM_TENANT")),
+        ("SECRET_FOREIGN_SF_TENANT", _bound_no_action(
+            case, [f"facts:meeting_action_result:{tid_foreign_sf}"], "SECRET_FOREIGN_SF_TENANT")),
+        ("SECRET_MISSING_DIGEST", _bound_no_action(
+            case, [f"facts:meeting_action_result:{tid_ok}"], "SECRET_MISSING_DIGEST", digest_override=None)),
+        ("SECRET_WRONG_DIGEST", _bound_no_action(
+            case, [f"facts:meeting_action_result:{tid_ok}"], "SECRET_WRONG_DIGEST", digest_override="0" * 64)),
+        ("SECRET_BAD_STATUS", _bound_no_action(
+            case, [f"facts:meeting_action_result:{tid_ok}"], "SECRET_BAD_STATUS", status="staged")),
+        ("SECRET_MIXED_INVALID_FALSE", _bound_no_action(
+            case, [f"facts:meeting_action_result:{tid_ok}", False], "SECRET_MIXED_INVALID_FALSE")),
+        ("SECRET_MIXED_INVALID_NONE", _bound_no_action(
+            case, [f"facts:meeting_action_result:{tid_ok}", None], "SECRET_MIXED_INVALID_NONE")),
+        ("SECRET_MIXED_INVALID_INT", _bound_no_action(
+            case, [f"facts:meeting_action_result:{tid_ok}", 123], "SECRET_MIXED_INVALID_INT")),
+        ("SECRET_MIXED_PARTIAL", _bound_no_action(
+            case, [f"facts:meeting_action_result:{tid_ok}", "facts:ghost-1"], "SECRET_MIXED_PARTIAL")),
+        ("SECRET_MIXED_SPOOFED", _bound_no_action(
+            case, [f"facts:meeting_action_result:{tid_ok}", f"facts:meeting_action_result:{tid_mem}"],
+            "SECRET_MIXED_SPOOFED")),
+    ]
+    main_pkt = packet_with(
+        case,
+        decisions=[d for _, d in cases_to_check],
+        case_file={"case_file_id": case["case_file_id"], "digest": case["digest"]},
+    )
+    main_pkt["decide"] = {"sponsor_persona_id": "persona-a"}
+
+    # Tampered raw case file (injected item without matching SHA-256 digest)
+    tampered_case = copy.deepcopy(base_case)
+    tampered_case["groups"]["facts"]["items"].append(_meeting_result_item(tid_ok))
+    tampered_case["groups"]["facts"]["status"] = "ok"
+    tampered_pkt = packet_with(
+        tampered_case,
+        packet_id="cycle-tampered",
+        decisions=[_bound_no_action(tampered_case, [f"facts:meeting_action_result:{tid_ok}"], "SECRET_TAMPERED")],
+    )
+    tampered_pkt["decide"] = {"sponsor_persona_id": "persona-a"}
+
+    # Mismatched cycle.case_file header
+    header_mismatch_pkt = packet_with(
+        case,
+        packet_id="cycle-header-mismatch",
+        case_file={"case_file_id": "casefile-other", "digest": "f" * 64},
+        decisions=[_bound_no_action(case, [f"facts:meeting_action_result:{tid_ok}"], "SECRET_HEADER_MISMATCH")],
+    )
+    header_mismatch_pkt["decide"] = {"sponsor_persona_id": "persona-a"}
+
+    # cycle.failure_reason set
+    failed_cycle_pkt = packet_with(
+        case,
+        packet_id="cycle-failed",
+        failure_reason="broker_timeout",
+        decisions=[_bound_no_action(case, [f"facts:meeting_action_result:{tid_ok}"], "SECRET_FAILED_CYCLE")],
+    )
+    failed_cycle_pkt["decide"] = {"sponsor_persona_id": "persona-a"}
+
+    # Non-owner persona, multi-persona, and mismatched sponsor_persona_id
+    other_persona_pkt = packet_with(
+        case,
+        persona_ids=("persona-b",),
+        packet_id="cycle-other-persona",
+        decisions=[_bound_no_action(case, [f"facts:meeting_action_result:{tid_ok}"], "SECRET_OTHER_PERSONA")],
+    )
+    multi_persona_pkt = packet_with(
+        case,
+        persona_ids=("persona-a", "persona-b"),
+        packet_id="cycle-multi-persona",
+        decisions=[_bound_no_action(case, [f"facts:meeting_action_result:{tid_ok}"], "SECRET_MULTI_PERSONA")],
+    )
+    bad_sponsor_pkt = packet_with(
+        case,
+        packet_id="cycle-bad-sponsor",
+        decisions=[_bound_no_action(case, [f"facts:meeting_action_result:{tid_ok}"], "SECRET_BAD_SPONSOR")],
+    )
+    bad_sponsor_pkt["decide"] = {"sponsor_persona_id": "persona-b"}
+
+    # Tenant boundaries
+    foreign_pkt = packet_with(
+        case,
+        tenant_id="tenant-b",
+        packet_id="cycle-foreign-tenant",
+        decisions=[_bound_no_action(case, [f"facts:meeting_action_result:{tid_ok}"], "SECRET_FOREIGN_TENANT")],
+    )
+
+    client, store_path, _ = _compose_packet_app(
+        tmp_path,
+        monkeypatch,
+        packets=(
+            main_pkt,
+            tampered_pkt,
+            header_mismatch_pkt,
+            failed_cycle_pkt,
+            other_persona_pkt,
+            multi_persona_pkt,
+            bad_sponsor_pkt,
+            foreign_pkt,
+        ),
+    )
+    before_bytes = store_path.read_bytes()
+
+    r = client.get("/bff/ooda/packets/cycle-1", headers=headers())
+    assert r.status_code == 200, r.text
+    view_payload = r.json()["data"]["case_file_view"]
+    view_text = json.dumps(view_payload, ensure_ascii=False)
+    got = view_payload["decisions"]
+    for idx, (secret, _) in enumerate(cases_to_check):
+        assert "reason" not in got[idx], (idx, secret, got[idx])
+        assert secret not in view_text
+    assert got[0]["none_applicable_reason"] == "quiet day"
+    assert got[3]["unresolved_item_ids"] == ["facts:meeting_action_result:rt-action-ghost"]
+
+    for pid, secret in (
+        ("cycle-tampered", "SECRET_TAMPERED"),
+        ("cycle-header-mismatch", "SECRET_HEADER_MISMATCH"),
+        ("cycle-failed", "SECRET_FAILED_CYCLE"),
+        ("cycle-other-persona", "SECRET_OTHER_PERSONA"),
+        ("cycle-multi-persona", "SECRET_MULTI_PERSONA"),
+        ("cycle-bad-sponsor", "SECRET_BAD_SPONSOR"),
+    ):
+        resp = client.get(f"/bff/ooda/packets/{pid}", headers=headers())
+        assert resp.status_code == 200, (pid, resp.text)
+        pid_view = resp.json()["data"]["case_file_view"]
+        assert secret not in json.dumps(pid_view, ensure_ascii=False)
+        assert "reason" not in pid_view["decisions"][0], pid
+
+    denied = client.get("/bff/ooda/packets/cycle-foreign-tenant", headers=headers())
+    assert denied.status_code == 404 and "SECRET_FOREIGN_TENANT" not in denied.text
+    mismatched = client.get("/bff/ooda/packets/cycle-foreign-tenant", headers=headers("tenant-b"))
+    mismatched_view = mismatched.json()["data"]["case_file_view"]
+    assert mismatched.status_code == 200 and "SECRET_FOREIGN_TENANT" not in json.dumps(mismatched_view, ensure_ascii=False)
+    assert mismatched_view == {
+        "status": "unavailable", "reason": "case_file_invalid", "case_file": None}
+    assert store_path.read_bytes() == before_bytes
+
+
+def test_no_action_reason_subject_ref_attribution_and_peer_rules(seeded, tmp_path, monkeypatch):
+    from services.control_plane.bff.agora.committee.owner import project_packet
+    from services.persona.persona_cycle_controller import _action_case_file
+
+    def obs_row(
+        n: int,
+        *,
+        owner: str = "persona-a",
+        subject_ref: object = None,
+        meeting_type: object = "MT-1",
+        assignee_kind: str = "persona",
+        state: str = "submitted",
+    ) -> dict:
+        tid = f"rt-action-{n}" + ("0" * 31)
+        return {
+            "ticket_id": tid,
+            "state": state,
+            "accepted": state == "accepted",
+            "revision": 5 if state == "submitted" else 6,
+            "owner": owner,
+            "assignee": owner,
+            "assignee_kind": assignee_kind,
+            "subject_ref": f"pool:{owner}" if subject_ref is None else subject_ref,
+            "meeting_id": f"mtg-day-{n}",
+            "meeting_type": meeting_type,
+            "acceptance_criterion": "Compare both periods",
+            "deliverable": "Document both observations",
+            "evidence_refs": [{
+                "kind": "research_note",
+                "artifact_id": f"note-{n}",
+                "checksum": "d" * 64,
+                "excerpt": "Owner submitted text",
+            }],
+        }
+
+    def key(n: int) -> str:
+        return f"facts:meeting_action_result:{'rt-action-' + str(n) + ('0' * 31)}"
+
+    def build_case(rows: list[dict]) -> dict:
+        return _action_case_file(
+            {"subject": {"tenant_id": TENANT, "persona_id": "persona-a", "decision_type": "research_demand"},
+             "groups": {"facts": {"status": "ok", "items": []}},
+             "budgets": {}},
+            {"meeting_actions": {"verified_results": rows}},
+        )
+
+    # Foreign pool:persona-b item rejected alone and in mixed refs; status & citations preserved.
+    foreign_case = build_case([obs_row(1, owner="persona-a"), obs_row(2, owner="persona-b")])
+    foreign_decisions = [
+        _bound_no_action(foreign_case, [key(2)], "SECRET_FOREIGN_POOL_SINGLE"),
+        _bound_no_action(foreign_case, [key(1), key(2)], "SECRET_FOREIGN_POOL_MIXED"),
+        _bound_no_action(foreign_case, [key(1)], "OWN_ITEM_OK"),
+    ]
+    got_foreign = project_packet(packet_with(foreign_case, decisions=foreign_decisions))["decisions"]
+    assert "reason" not in got_foreign[0] and got_foreign[0]["cited_item_ids"] == [key(2)]
+    assert got_foreign[0]["status"] == "no_action"
+    assert "reason" not in got_foreign[1] and got_foreign[1]["cited_item_ids"] == [key(1), key(2)]
+    assert got_foreign[1]["status"] == "no_action"
+    assert got_foreign[2]["reason"] == "OWN_ITEM_OK"
+
+    # Same-pool peer (owner=persona-b, subject_ref=pool:persona-a, meeting_type=MT-1) stays allowed.
+    peer_case = build_case([
+        obs_row(1, owner="persona-a"),
+        obs_row(2, owner="persona-b", subject_ref="pool:persona-a", meeting_type="MT-1"),
+    ])
+    peer_decisions = [
+        _bound_no_action(peer_case, [key(2)], "PEER_POOL_SINGLE_OK"),
+        _bound_no_action(peer_case, [key(1), key(2)], "PEER_POOL_MIXED_OK"),
+    ]
+    got_peer = project_packet(packet_with(peer_case, decisions=peer_decisions))["decisions"]
+    assert [d.get("reason") for d in got_peer] == ["PEER_POOL_SINGLE_OK", "PEER_POOL_MIXED_OK"]
+
+    # Personal scope and malformed subject_ref/meeting_type/subject_fields boundaries.
+    base_case = compose("persona-a")
+    t_self_mt2 = "rt-action-self-mt2-01"
+    t_human_mt2 = "rt-action-human-mt2-01"
+    t_peer_personal = "rt-action-peer-personal-01"
+    t_foreign_personal = "rt-action-foreign-personal-01"
+    t_pool_mt2 = "rt-action-pool-mt2-01"
+    t_bad_sref_list = "rt-action-bad-sref-list-01"
+    t_bad_sref_empty = "rt-action-bad-sref-empty-01"
+    t_bad_sref_none = "rt-action-bad-sref-none-01"
+    t_bad_mtype_list = "rt-action-bad-mtype-list-01"
+    t_bad_sf_list = "rt-action-bad-sf-list-01"
+    extra_items = [
+        _meeting_result_item(t_self_mt2, subject_ref="persona:persona-a", meeting_type="MT-2",
+                             subject_fields_extra={"owner": "persona-a", "assignee_kind": "persona"}),
+        _meeting_result_item(t_human_mt2, accepted=True, review_status="accepted",
+                             subject_ref="persona:persona-a", meeting_type="MT-2",
+                             subject_fields_extra={
+                                 "owner": "operator-1",
+                                 "assignee": "operator-1",
+                                 "assignee_kind": "human",
+                                 "review_decision": {
+                                     "decision": "accept",
+                                     "reviewed_by": "consultation-svc",
+                                     "reason": "Signed report checked",
+                                     "review_source": "mtg-next-mt2",
+                                 },
+                             }),
+        _meeting_result_item(t_peer_personal, subject_ref="persona:persona-a", meeting_type="MT-2",
+                             subject_fields_extra={"owner": "persona-b", "assignee_kind": "persona"}),
+        _meeting_result_item(t_foreign_personal, subject_ref="persona:persona-b", meeting_type="MT-2",
+                             subject_fields_extra={"owner": "persona-b", "assignee_kind": "persona"}),
+        _meeting_result_item(t_pool_mt2, subject_ref="pool:persona-a", meeting_type="MT-2",
+                             subject_fields_extra={"owner": "persona-a", "assignee_kind": "persona"}),
+        _meeting_result_item(t_bad_sref_list, subject_ref=["pool:persona-a"]),
+        _meeting_result_item(t_bad_sref_empty, subject_ref=""),
+        _meeting_result_item(t_bad_sref_none, subject_ref=None),
+        _meeting_result_item(t_bad_mtype_list, subject_ref="pool:persona-a", meeting_type=["MT-1"]),
+        {**_meeting_result_item(t_bad_sf_list), "subject_fields": ["not-a-mapping"]},
+    ]
+    edge_case = _rehashed_case(base_case, {"facts": extra_items})
+    edge_decisions = [
+        _bound_no_action(edge_case, [f"facts:meeting_action_result:{t_self_mt2}"], "SELF_MT2_OK"),
+        _bound_no_action(edge_case, [f"facts:meeting_action_result:{t_human_mt2}"], "HUMAN_MT2_OK"),
+        _bound_no_action(edge_case, [f"facts:meeting_action_result:{t_peer_personal}"], "SECRET_PEER_PERSONAL"),
+        _bound_no_action(edge_case, [f"facts:meeting_action_result:{t_foreign_personal}"], "SECRET_FOREIGN_PERSONAL"),
+        _bound_no_action(edge_case, [f"facts:meeting_action_result:{t_pool_mt2}"], "SECRET_POOL_MT2"),
+        _bound_no_action(edge_case, [f"facts:meeting_action_result:{t_bad_sref_list}"], "SECRET_BAD_SREF_LIST"),
+        _bound_no_action(edge_case, [f"facts:meeting_action_result:{t_bad_sref_empty}"], "SECRET_BAD_SREF_EMPTY"),
+        _bound_no_action(edge_case, [f"facts:meeting_action_result:{t_bad_sref_none}"], "SECRET_BAD_SREF_NONE"),
+        _bound_no_action(edge_case, [f"facts:meeting_action_result:{t_bad_mtype_list}"], "SECRET_BAD_MTYPE_LIST"),
+        _bound_no_action(edge_case, [f"facts:meeting_action_result:{t_bad_sf_list}"], "SECRET_BAD_SF_LIST"),
+    ]
+    pkt = packet_with(edge_case, decisions=edge_decisions)
+    client, _, _ = _compose_packet_app(tmp_path, monkeypatch, packets=(pkt,))
+    resp = client.get("/bff/ooda/packets/cycle-1", headers=headers())
+    assert resp.status_code == 200, resp.text
+    view = resp.json()["data"]["case_file_view"]
+    view_text = json.dumps(view, ensure_ascii=False)
+    got_edge = view["decisions"]
+    assert got_edge[0]["reason"] == "SELF_MT2_OK"
+    assert got_edge[1]["reason"] == "HUMAN_MT2_OK"
+    for idx in range(2, len(edge_decisions)):
+        assert "reason" not in got_edge[idx], (idx, got_edge[idx])
+        assert edge_decisions[idx]["reason"] not in view_text
+
+
+def test_no_action_reason_round3_codex_regressions(stack, tmp_path, monkeypatch):
+    from services.persona.persona_cycle_controller import _action_case_file
+
+    def obs_row(
+        n: int,
+        *,
+        owner: str = "persona-a",
+        assignee: str | None = None,
+        subject_ref: str = "pool:persona-a",
+        meeting_type: str = "MT-1",
+        assignee_kind: str = "persona",
+        state: str = "submitted",
+        review_decision: dict | None = None,
+    ) -> dict:
+        tid = f"rt-action-{n}" + ("0" * 31)
+        row = {
+            "ticket_id": tid,
+            "state": state,
+            "accepted": state == "accepted",
+            "revision": 5 if state == "submitted" else 6,
+            "owner": owner,
+            "assignee": owner if assignee is None else assignee,
+            "assignee_kind": assignee_kind,
+            "subject_ref": subject_ref,
+            "meeting_id": f"mtg-day-{n}",
+            "meeting_type": meeting_type,
+            "acceptance_criterion": "Compare both periods",
+            "deliverable": "Document both observations",
+            "evidence_refs": [{
+                "kind": "research_note",
+                "artifact_id": f"note-{n}",
+                "checksum": "d" * 64,
+                "excerpt": "Owner submitted text",
+            }],
+        }
+        if review_decision is not None:
+            row["review_decision"] = review_decision
+        return row
+
+    def key(n: int) -> str:
+        return f"facts:meeting_action_result:{'rt-action-' + str(n) + ('0' * 31)}"
+
+    def build_case(rows: list[dict]) -> dict:
+        return _action_case_file(
+            {"subject": {"tenant_id": TENANT, "persona_id": "persona-a", "decision_type": "research_demand"},
+             "groups": {"facts": {"status": "ok", "items": []}},
+             "budgets": {}},
+            {"meeting_actions": {"verified_results": rows}},
+        )
+
+    def rehash_replace(case: dict, *, facts_mod=None, evidence_item: dict | None = None) -> dict:
+        updated = copy.deepcopy(case)
+        if facts_mod is not None:
+            facts_mod(updated["groups"]["facts"]["items"])
+        if evidence_item is not None:
+            updated["groups"]["evidence"] = {
+                "status": "ok", "reason": None, "items": [copy.deepcopy(evidence_item)],
+                "unavailable": [], "truncated": False,
+            }
+        body = {k: v for k, v in updated.items() if k not in {"digest", "case_file_id"}}
+        digest = cf._digest(body)
+        return {"case_file_id": f"casefile-{digest[:24]}", "digest": digest, **body}
+
+    def read_view(case: dict, decisions: list[dict], pid: str):
+        pkt = packet_with(case, packet_id=pid, decisions=decisions)
+        client, _, _ = _compose_packet_app(tmp_path, monkeypatch, packets=(pkt,), store_name=f"{pid}-{uuid4()}.json")
+        resp = client.get(f"/bff/ooda/packets/{pid}", headers=headers())
+        assert resp.status_code == 200, (pid, resp.text)
+        return resp.json()["data"]["case_file_view"]
+
+    def ev_item(**over) -> dict:
+        base = {
+            "item_id": "evidence:search_excerpt:item2",
+            "group": "evidence",
+            "kind": "search_excerpt",
+            "source_owner": "search",
+            "source_id": "item2",
+            "excerpt": "Visible public excerpt",
+            "retrieval_mode": "hybrid",
+            "retrieval_score": 0.6,
+        }
+        base.update(over)
+        return base
+
+    base_two = build_case([obs_row(1), obs_row(2)])
+    valid_review = {
+        "decision": "accept",
+        "reviewed_by": "consultation-svc",
+        "reason": "Signed report verified",
+        "review_source": "mtg-next-mt2",
+    }
+
+    # Positive controls: pending Persona MT-2, accepted human MT-2 (via _action_case_file),
+    # and mixed citation with a visible general evidence excerpt.
+    ev_pos_case = rehash_replace(build_case([obs_row(1)]), evidence_item=ev_item())
+    ev_pos_view = read_view(ev_pos_case, [_bound_no_action(ev_pos_case, [key(1), "evidence:search_excerpt:item2"], "EV_POS_OK")], "r3-ev-pos")
+    assert ev_pos_view["decisions"][0]["reason"] == "EV_POS_OK"
+
+    human_ok_case = build_case([obs_row(
+        2, owner="operator-1", subject_ref="persona:persona-a", meeting_type="MT-2",
+        assignee_kind="human", state="accepted", review_decision=valid_review,
+    )])
+    human_ok_view = read_view(human_ok_case, [_bound_no_action(human_ok_case, [key(2)], "HUMAN_REAL_OK")], "r3-human-ok")
+    assert human_ok_view["decisions"][0]["reason"] == "HUMAN_REAL_OK"
+
+    # Finding 1: explicit private flags and missing/blank excerpts on facts & general items.
+    priv_cases = [
+        ("facts-priv-bool", rehash_replace(base_two, facts_mod=lambda xs: xs[1].update(private=True)), [key(1), key(2)], True),
+        ("facts-priv-single", rehash_replace(base_two, facts_mod=lambda xs: xs[1].update(private=True)), [key(2)], True),
+        ("facts-vis-priv", rehash_replace(base_two, facts_mod=lambda xs: xs[1].update(visibility="private")), [key(1), key(2)], True),
+        ("facts-sf-vis-priv", rehash_replace(base_two, facts_mod=lambda xs: xs[1]["subject_fields"].update(visibility="private")), [key(1), key(2)], True),
+        ("ev-vis-priv", rehash_replace(build_case([obs_row(1)]), evidence_item=ev_item(visibility="private")), [key(1), "evidence:search_excerpt:item2"], True),
+        ("ev-priv-bool", rehash_replace(build_case([obs_row(1)]), evidence_item=ev_item(private=True)), [key(1), "evidence:search_excerpt:item2"], True),
+        ("ev-no-excerpt", rehash_replace(build_case([obs_row(1)]), evidence_item={k: v for k, v in ev_item().items() if k != "excerpt"}), [key(1), "evidence:search_excerpt:item2"], False),
+        ("ev-empty-excerpt", rehash_replace(build_case([obs_row(1)]), evidence_item=ev_item(excerpt="")), [key(1), "evidence:search_excerpt:item2"], False),
+        ("ev-blank-excerpt", rehash_replace(build_case([obs_row(1)]), evidence_item=ev_item(excerpt="   ")), [key(1), "evidence:search_excerpt:item2"], False),
+        ("ev-none-excerpt", rehash_replace(build_case([obs_row(1)]), evidence_item=ev_item(excerpt=None)), [key(1), "evidence:search_excerpt:item2"], False),
+    ]
+    for name, case, cites, check_general_kept in priv_cases:
+        secret = f"SECRET_{name}"
+        view = read_view(case, [_bound_no_action(case, cites, secret)], f"r3-{name}")
+        got = view["decisions"][0]
+        assert got["status"] == "no_action" and got["cited_item_ids"] == cites, name
+        assert "reason" not in got and secret not in json.dumps(view, ensure_ascii=False), name
+        if check_general_kept:
+            all_ids = {i["item_id"] for g in view["case_files"][0]["groups"].values() for i in g["items"]}
+            assert cites[-1] in all_ids, (name, "general projection must remain unchanged")
+
+    # Finding 2: missing subject_ref and personal missing meeting_type (single and mixed).
+    def drop_sf(keys: tuple[str, ...], set_sf: dict | None = None):
+        def _mod(xs):
+            for k in keys:
+                xs[1]["subject_fields"].pop(k, None)
+            if set_sf:
+                xs[1]["subject_fields"].update(set_sf)
+        return _mod
+
+    missing_cases = [
+        ("drop-sref", rehash_replace(base_two, facts_mod=drop_sf(("subject_ref",)))),
+        ("drop-sref-all", rehash_replace(base_two, facts_mod=drop_sf(("subject_ref", "owner", "assignee", "assignee_kind", "meeting_type")))),
+        ("personal-drop-mtype", rehash_replace(base_two, facts_mod=drop_sf(("meeting_type",), {"subject_ref": "persona:persona-a"}))),
+        ("personal-none-mtype", rehash_replace(base_two, facts_mod=drop_sf((), {"subject_ref": "persona:persona-a", "meeting_type": None}))),
+    ]
+    for name, case in missing_cases:
+        for suffix, cites in (("single", [key(2)]), ("mixed", [key(1), key(2)])):
+            secret = f"SECRET_{name}_{suffix}"
+            view = read_view(case, [_bound_no_action(case, cites, secret)], f"r3-{name}-{suffix}")
+            got = view["decisions"][0]
+            assert got["status"] == "no_action" and got["cited_item_ids"] == cites, (name, suffix)
+            assert "reason" not in got and secret not in json.dumps(view, ensure_ascii=False), (name, suffix)
+
+    # Finding 3: unaccepted or improperly reviewed personal MT-2 human results.
+    bad_human_rows = [
+        ("submitted", obs_row(2, owner="operator-1", subject_ref="persona:persona-a", meeting_type="MT-2", assignee_kind="human", state="submitted")),
+        ("accepted-no-review", obs_row(2, owner="operator-1", subject_ref="persona:persona-a", meeting_type="MT-2", assignee_kind="human", state="accepted")),
+        ("self-review", obs_row(2, owner="operator-1", subject_ref="persona:persona-a", meeting_type="MT-2", assignee_kind="human", state="accepted", review_decision={**valid_review, "reviewed_by": "operator-1"})),
+        ("return-decision", obs_row(2, owner="operator-1", subject_ref="persona:persona-a", meeting_type="MT-2", assignee_kind="human", state="accepted", review_decision={**valid_review, "decision": "return"})),
+        ("blank-source", obs_row(2, owner="operator-1", subject_ref="persona:persona-a", meeting_type="MT-2", assignee_kind="human", state="accepted", review_decision={**valid_review, "review_source": "  "})),
+        ("blank-reason", obs_row(2, owner="operator-1", subject_ref="persona:persona-a", meeting_type="MT-2", assignee_kind="human", state="accepted", review_decision={**valid_review, "reason": ""})),
+        ("missing-reviewer", obs_row(2, owner="operator-1", subject_ref="persona:persona-a", meeting_type="MT-2", assignee_kind="human", state="accepted", review_decision={k: v for k, v in valid_review.items() if k != "reviewed_by"})),
+        ("human-own-persona-submitted", obs_row(2, owner="persona-a", subject_ref="persona:persona-a", meeting_type="MT-2", assignee_kind="human", state="submitted")),
+    ]
+    for name, bad_row in bad_human_rows:
+        case = build_case([obs_row(1), bad_row])
+        for suffix, cites in (("single", [key(2)]), ("mixed", [key(1), key(2)])):
+            secret = f"SECRET_HUMAN_{name}_{suffix}"
+            view = read_view(case, [_bound_no_action(case, cites, secret)], f"r3-h-{name}-{suffix}")
+            got = view["decisions"][0]
+            assert got["status"] == "no_action" and got["cited_item_ids"] == cites, (name, suffix)
+            assert "reason" not in got and secret not in json.dumps(view, ensure_ascii=False), (name, suffix)
+
+
+def test_no_action_reason_round4_codex_regressions(stack, tmp_path, monkeypatch):
+    from services.persona.persona_cycle_controller import _action_case_file
+
+    def obs_row(
+        n: int,
+        *,
+        owner: str = "persona-a",
+        assignee: str | None = None,
+        subject_ref: str = "pool:persona-a",
+        meeting_type: str = "MT-1",
+        assignee_kind: str = "persona",
+        state: str = "submitted",
+        review_decision: dict | None = None,
+    ) -> dict:
+        tid = f"rt-action-{n}" + ("0" * 31)
+        row = {
+            "ticket_id": tid,
+            "state": state,
+            "accepted": state == "accepted",
+            "revision": 5 if state == "submitted" else 6,
+            "owner": owner,
+            "assignee": owner if assignee is None else assignee,
+            "assignee_kind": assignee_kind,
+            "subject_ref": subject_ref,
+            "meeting_id": f"mtg-day-{n}",
+            "meeting_type": meeting_type,
+            "acceptance_criterion": "Compare both periods",
+            "deliverable": "Document both observations",
+            "evidence_refs": [{
+                "kind": "research_note",
+                "artifact_id": f"note-{n}",
+                "checksum": "d" * 64,
+                "excerpt": "Owner submitted text",
+            }],
+        }
+        if review_decision is not None:
+            row["review_decision"] = review_decision
+        return row
+
+    def key(n: int) -> str:
+        return f"facts:meeting_action_result:{'rt-action-' + str(n) + ('0' * 31)}"
+
+    def build_case(rows: list[dict]) -> dict:
+        return _action_case_file(
+            {"subject": {"tenant_id": TENANT, "persona_id": "persona-a", "decision_type": "research_demand"},
+             "groups": {"facts": {"status": "ok", "items": []}},
+             "budgets": {}},
+            {"meeting_actions": {"verified_results": rows}},
+        )
+
+    def rehash_mod(case: dict, mod) -> dict:
+        updated = copy.deepcopy(case)
+        mod(updated["groups"]["facts"]["items"])
+        body = {k: v for k, v in updated.items() if k not in {"digest", "case_file_id"}}
+        digest = cf._digest(body)
+        return {"case_file_id": f"casefile-{digest[:24]}", "digest": digest, **body}
+
+    def read_packet(pkt: dict, pid: str):
+        pkt = {**pkt, "packet_id": pid}
+        client, store_path, _ = _compose_packet_app(tmp_path, monkeypatch, packets=(pkt,), store_name=f"{pid}-{uuid4()}.json")
+        before = store_path.read_bytes()
+        resp = client.get(f"/bff/ooda/packets/{pid}", headers=headers())
+        assert resp.status_code == 200, (pid, resp.text)
+        assert store_path.read_bytes() == before
+        return resp.json()["data"]["case_file_view"]
+
+    case_a = build_case([obs_row(1)])
+    case_b = build_case([obs_row(2)])
+    assert case_a["case_file_id"] != case_b["case_file_id"]
+    header_a = {"case_file_id": case_a["case_file_id"], "digest": case_a["digest"], "scope": "cycle"}
+
+    # Finding 1: strict cycle scope & unconditional cycle.case_file header check.
+    def _dec_with_scope(case: dict, cites: list[str], reason: str, scope: object = ..., **extra) -> dict:
+        d = _bound_no_action(case, cites, reason)
+        if scope is ...:
+            d.pop("case_file_scope", None)
+        else:
+            d["case_file_scope"] = scope
+        d.update(extra)
+        return d
+
+    f1_header_b_cases = [
+        ("cycle", "cycle"),
+        ("omitted", ...),
+        ("list", []),
+        ("unknown", "unknown"),
+        ("proposal", "proposal"),
+    ]
+    for label, scope_val in f1_header_b_cases:
+        secret = f"SECRET_F1_HEADER_B_{label}"
+        pkt = packet_with(
+            case_a,
+            case_files={case_a["case_file_id"]: case_a, case_b["case_file_id"]: case_b},
+            case_file=header_a,
+            decisions=[_dec_with_scope(case_b, [key(2)], secret, scope=scope_val)],
+        )
+        view = read_packet(pkt, f"r4-f1-hb-{label}")
+        got = view["decisions"][0]
+        assert got["status"] == "no_action" and got["cited_item_ids"] == [key(2)], label
+        assert "reason" not in got and secret not in json.dumps(view, ensure_ascii=False), label
+
+    for label, scope_val in (("omitted", ...), ("list", []), ("unknown", "unknown"), ("proposal", "proposal")):
+        secret = f"SECRET_F1_NOHDR_{label}"
+        pkt = packet_with(case_a, decisions=[_dec_with_scope(case_a, [key(1)], secret, scope=scope_val)])
+        view = read_packet(pkt, f"r4-f1-nh-{label}")
+        got = view["decisions"][0]
+        assert got["status"] == "no_action" and got["cited_item_ids"] == [key(1)], label
+        assert "reason" not in got and secret not in json.dumps(view, ensure_ascii=False), label
+
+    bad_headers = [
+        ("list", []),
+        ("empty", {}),
+        ("missing_digest", {"case_file_id": case_a["case_file_id"], "scope": "cycle"}),
+        ("proposal_scope", {**header_a, "scope": "proposal"}),
+    ]
+    for label, bad_header in bad_headers:
+        secret = f"SECRET_F1_BADHDR_{label}"
+        pkt = packet_with(
+            case_a,
+            case_file=bad_header,
+            decisions=[_bound_no_action(case_a, [key(1)], secret)],
+        )
+        view = read_packet(pkt, f"r4-f1-bh-{label}")
+        got = view["decisions"][0]
+        assert got["status"] == "no_action" and got["cited_item_ids"] == [key(1)], label
+        assert "reason" not in got and secret not in json.dumps(view, ensure_ascii=False), label
+
+    pos_f1 = read_packet(
+        packet_with(case_a, case_file=header_a, decisions=[_bound_no_action(case_a, [key(1)], "F1_POS_OK")]),
+        "r4-f1-pos",
+    )
+    assert pos_f1["decisions"][0]["reason"] == "F1_POS_OK"
+
+    # Finding 2: decision-level privacy and ownership conflicts.
+    f2_bad = [
+        ("tenant_b", {"tenant_id": "tenant-b"}),
+        ("persona_b", {"persona_id": "persona-b"}),
+        ("private_true", {"private": True}),
+        ("visibility_private", {"visibility": "private"}),
+        ("sponsor_b", {"sponsor_persona_id": "persona-b"}),
+        ("owner_b", {"owner": "persona-b"}),
+        ("rel_private", {"relevance_scope": "persona_private"}),
+        ("vis_list", {"visibility": ["private"]}),
+        ("tenant_list", {"tenant_id": ["tenant-a"]}),
+        ("persona_list", {"persona_id": ["persona-a"]}),
+    ]
+    for label, extra in f2_bad:
+        secret = f"SECRET_F2_{label}"
+        d = {**_bound_no_action(case_a, [key(1)], secret), **extra}
+        view = read_packet(packet_with(case_a, case_file=header_a, decisions=[d]), f"r4-f2-{label}")
+        got = view["decisions"][0]
+        assert got["status"] == "no_action" and got["cited_item_ids"] == [key(1)], label
+        assert "reason" not in got and secret not in json.dumps(view, ensure_ascii=False), label
+
+    f2_pos_decisions = [
+        _bound_no_action(case_a, [key(1)], "F2_PLAIN_OK"),
+        {**_bound_no_action(case_a, [key(1)], "F2_MATCH_OK"),
+         "tenant_id": TENANT, "persona_id": "persona-a", "private": False, "visibility": "shared"},
+    ]
+    f2_pos = read_packet(packet_with(case_a, case_file=header_a, decisions=f2_pos_decisions), "r4-f2-pos")
+    assert [d.get("reason") for d in f2_pos["decisions"]] == ["F2_PLAIN_OK", "F2_MATCH_OK"]
+
+    # Finding 3: ambiguous personal MT-2 results lacking explicit owner / assignee_kind.
+    valid_review = {
+        "decision": "accept",
+        "reviewed_by": "consultation-svc",
+        "reason": "Signed report verified",
+        "review_source": "mtg-next-mt2",
+    }
+    base_personal = build_case([
+        obs_row(1),
+        obs_row(2, owner="operator-1", subject_ref="persona:persona-a", meeting_type="MT-2",
+                assignee_kind="human", state="submitted"),
+    ])
+
+    def drop_sf_keys(keys: tuple[str, ...], updates: dict | None = None):
+        def _mod(xs):
+            for k in keys:
+                xs[1]["subject_fields"].pop(k, None)
+            if updates:
+                xs[1]["subject_fields"].update(updates)
+        return _mod
+
+    f3_bad_cases = [
+        ("drop_owner_assignee_kind", rehash_mod(base_personal, drop_sf_keys(("owner", "assignee", "assignee_kind")))),
+        ("drop_kind_only", rehash_mod(base_personal, drop_sf_keys(("assignee_kind",), {"owner": "persona-a", "assignee": "persona-a"}))),
+        ("drop_owner_only", rehash_mod(base_personal, drop_sf_keys(("owner",), {"assignee_kind": "persona", "assignee": "persona-a"}))),
+        ("mismatch_assignee", rehash_mod(base_personal, drop_sf_keys((), {"owner": "persona-a", "assignee_kind": "persona", "assignee": "operator-1"}))),
+    ]
+    for label, case in f3_bad_cases:
+        for suffix, cites in (("single", [key(2)]), ("mixed", [key(1), key(2)])):
+            secret = f"SECRET_F3_{label}_{suffix}"
+            view = read_packet(packet_with(case, decisions=[_bound_no_action(case, cites, secret)]), f"r4-f3-{label}-{suffix}")
+            got = view["decisions"][0]
+            assert got["status"] == "no_action" and got["cited_item_ids"] == cites, (label, suffix)
+            assert "reason" not in got and secret not in json.dumps(view, ensure_ascii=False), (label, suffix)
+
+    f3_positives = [
+        ("persona_mt2_pending", obs_row(2, owner="persona-a", subject_ref="persona:persona-a", meeting_type="MT-2",
+                                        assignee_kind="persona", state="submitted")),
+        ("pool_peer_mt1", obs_row(2, owner="persona-b", subject_ref="pool:persona-a", meeting_type="MT-1",
+                                  assignee_kind="persona", state="submitted")),
+        ("human_mt2_accepted", obs_row(2, owner="operator-1", subject_ref="persona:persona-a", meeting_type="MT-2",
+                                       assignee_kind="human", state="accepted", review_decision=valid_review)),
+    ]
+    for label, row in f3_positives:
+        case = build_case([obs_row(1), row])
+        expected = f"F3_POS_{label}"
+        view = read_packet(
+            packet_with(case, decisions=[_bound_no_action(case, [key(1), key(2)], expected)]),
+            f"r4-f3-pos-{label}",
+        )
+        assert view["decisions"][0]["reason"] == expected, label
+
+
+@pytest.mark.parametrize("case_name,expect_reason", [
+    ("shared-5", True),
+    ("shared-9", True),
+    ("active-ticket", True),
+    ("peer-pool-ticket", True),
+    ("same-pool-peer-mixed", True),
+    ("other-actor", False),
+    ("wrong-person", False),
+    ("ev-unavailable", False),
+    ("ev-empty", False),
+    ("ev-bad-status-list", False),
+    ("other-ticket", False),
+    ("other-ticket-owner-only", False),
+    ("human-foreign-ticket", False),
+    ("ev-subject-ref-other", False),
+    ("ev-accountable-other", False),
+])
+def test_no_action_reason_round5_mixed_scope_regressions(stack, tmp_path, monkeypatch, case_name, expect_reason):
+    from services.persona.persona_cycle_controller import _action_case_file
+
+    def obs_row(n: int, *, owner: str = "persona-a", subject_ref: str = "pool:persona-a",
+                meeting_type: str = "MT-1", assignee_kind: str = "persona", state: str = "submitted",
+                accountable: str | None = ..., evidence_refs: list | None = None) -> dict:
+        tid = f"rt-action-{n}" + ("0" * 31)
+        row = {
+            "ticket_id": tid,
+            "state": state,
+            "accepted": state == "accepted",
+            "revision": 0 if state == "open" else 5,
+            "owner": owner,
+            "assignee": owner,
+            "assignee_kind": assignee_kind,
+            "subject_ref": subject_ref,
+            "meeting_id": f"mtg-day-{n}",
+            "meeting_type": meeting_type,
+            "acceptance_criterion": "Compare both periods",
+            "deliverable": "Document both observations",
+            "evidence_refs": [{"kind": "research_note", "artifact_id": f"note-{n}",
+                               "checksum": "d" * 64, "excerpt": "Owner submitted text"}]
+            if evidence_refs is None else evidence_refs,
+        }
+        if accountable is not ...:
+            row["accountable_persona_id"] = accountable
+        return row
+
+    def record(i: int, group: str, kind: str, source: str, **extra) -> dict:
+        return {"item_id": f"{group}:{kind}:item{i}", "group": group, "kind": kind,
+                "source_owner": source, "source_id": f"item{i}", "excerpt": "Observed variance.",
+                "subject_fields": {}, **extra}
+
+    facts: list[dict] = []
+    evidence = [record(1, "evidence", "search_excerpt", "search")]
+    groups: dict = {"facts": {"status": "ok", "items": facts}, "evidence": {"status": "ok", "items": evidence}}
+    result_rows = [obs_row(1)]
+    runnable: list[dict] = []
+
+    if case_name in {"shared-5", "shared-9"}:
+        facts.extend([record(2, "facts", "strategy_pool", "persona"),
+                      record(3, "facts", "member_virtual_book", "persona")])
+        if case_name == "shared-9":
+            facts.extend([record(i, "facts", "lesson_candidate_status", "persona") for i in range(4, 9)])
+        else:
+            result_rows.append(obs_row(2))
+        result_rows[-1].update(meeting_type="MT-2", subject_ref="persona:persona-a")
+    elif case_name == "same-pool-peer-mixed":
+        facts.append(record(2, "facts", "strategy_pool", "persona"))
+        result_rows = [obs_row(2, owner="persona-b", subject_ref="pool:persona-a", meeting_type="MT-1")]
+    elif case_name == "active-ticket":
+        runnable.append(obs_row(8, owner="persona-a", subject_ref="persona:persona-a", meeting_type="MT-2",
+                                state="open", accountable="persona-a", evidence_refs=[]))
+    elif case_name == "peer-pool-ticket":
+        runnable.append(obs_row(8, owner="persona-a", subject_ref="pool:persona-b", meeting_type="MT-1",
+                                state="open", accountable="persona-a", evidence_refs=[]))
+    elif case_name == "other-actor":
+        evidence[0]["persona_id"] = "persona-b"
+    elif case_name == "wrong-person":
+        evidence[0]["subject_fields"]["persona_id"] = "persona-b"
+    elif case_name == "ev-unavailable":
+        groups["evidence"]["status"] = "unavailable"
+    elif case_name == "ev-empty":
+        groups["evidence"]["status"] = "empty"
+    elif case_name == "ev-bad-status-list":
+        groups["evidence"]["status"] = []
+    elif case_name == "other-ticket":
+        runnable.append(obs_row(8, owner="persona-b", subject_ref="persona:persona-b", meeting_type="MT-2",
+                                state="open", accountable="persona-b", evidence_refs=[]))
+    elif case_name == "other-ticket-owner-only":
+        runnable.append(obs_row(8, owner="persona-b", subject_ref="persona:persona-b", meeting_type="MT-2",
+                                state="open", evidence_refs=[]))
+    elif case_name == "human-foreign-ticket":
+        runnable.append(obs_row(8, owner="persona-a", subject_ref="persona:persona-b", meeting_type="MT-2",
+                                assignee_kind="human", state="open", evidence_refs=[]))
+    elif case_name == "ev-subject-ref-other":
+        evidence[0]["subject_fields"]["subject_ref"] = "persona:persona-b"
+    elif case_name == "ev-accountable-other":
+        evidence[0]["subject_fields"]["accountable_persona_id"] = "persona-b"
+
+    built = _action_case_file(
+        {"subject": {"tenant_id": TENANT, "persona_id": "persona-a", "decision_type": "research_demand"},
+         "groups": groups, "budgets": {}},
+        {"meeting_actions": {"runnable": runnable, "verified_results": result_rows}},
+    )
+    ids = [i["item_id"] for g in built["groups"].values() for i in g["items"]]
+    if case_name.startswith("shared-"):
+        assert len(ids) == int(case_name[-1])
+    secret = f"R5_SCOPE_REASON_{case_name}"
+    header = {"case_file_id": built["case_file_id"], "digest": built["digest"], "scope": "cycle"}
+    pid = f"r5-{case_name}"
+    pkt = packet_with(built, packet_id=pid, case_file=header, decisions=[_bound_no_action(built, ids, secret)])
+    client, store_path, _ = _compose_packet_app(tmp_path, monkeypatch, packets=(pkt,), store_name=f"{pid}-{uuid4()}.json")
+    before = store_path.read_bytes()
+    resp = client.get(f"/bff/ooda/packets/{pid}", headers=headers())
+    assert resp.status_code == 200, (case_name, resp.text)
+    assert store_path.read_bytes() == before
+    view = resp.json()["data"]["case_file_view"]
+    got = view["decisions"][0]
+    assert got["status"] == "no_action" and got["cited_item_ids"] == ids, case_name
+    projected_ids = {i["item_id"] for g in view["case_files"][0]["groups"].values() for i in g["items"]}
+    assert set(ids) <= projected_ids, case_name
+    if expect_reason:
+        assert got["reason"] == secret, case_name
+    else:
+        assert "reason" not in got, case_name
+        assert secret not in json.dumps(view, ensure_ascii=False), case_name
+
+
+@pytest.mark.parametrize("shape_case,expect_reason,check_single", [
+    ("legal-peer", True, False),
+    ("legal-current", True, False),
+    ("legit-accepted", True, False),
+    ("legal-human-pool", True, False),
+    ("legal-human-mt2", True, False),
+    ("legal-persona-mt2", True, False),
+    ("empty-owner", False, True),
+    ("blank-owner", False, True),
+    ("mixed-assignee", False, True),
+    ("blank-assignee", False, True),
+    ("unknown-role", False, True),
+    ("result-sf-sref-only", False, True),
+    ("unbound-ticket", False, True),
+    ("unbound-result", False, True),
+    ("wrong-state", False, True),
+    ("bad-status", False, True),
+    ("bad-approval", False, True),
+    ("inconsistent-approval", False, True),
+    ("bad-awaiting", False, True),
+    ("accepted-awaiting", False, True),
+    ("no-owner", False, False),
+    ("no-source", False, False),
+    ("conflict", False, False),
+    ("mismatched-group", False, False),
+    ("no-group", False, False),
+    ("mismatched-kind", False, False),
+    ("no-ticket-state", False, False),
+    ("no-ticket-whose", False, False),
+    ("no-ticket-key", False, False),
+    ("no-ticket-all-three", False, False),
+])
+def test_no_action_reason_round6_item_shape_regressions(
+    stack, tmp_path, monkeypatch, shape_case, expect_reason, check_single
+):
+    from services.persona.persona_cycle_controller import _action_case_file
+
+    def obs_row(n: int, *, owner: str = "persona-a", state: str = "submitted",
+                subject_ref: str = "pool:persona-a", meeting_type: str = "MT-1",
+                assignee_kind: str = "persona", review_decision: dict | None = None,
+                evidence_refs: list | None = None) -> dict:
+        row = {
+            "ticket_id": f"rt-action-{n}" + ("0" * 31), "state": state, "review_status": state,
+            "accepted": state == "accepted", "revision": 0 if state == "open" else 5,
+            "owner": owner, "assignee": owner, "assignee_kind": assignee_kind,
+            "subject_ref": subject_ref, "meeting_id": f"mtg-day-{n}", "meeting_type": meeting_type,
+            "accountable_persona_id": owner if assignee_kind == "persona" and owner == "persona-a" else None,
+            "acceptance_criterion": "Compare both periods", "deliverable": "Document both observations",
+            "evidence_refs": [{"kind": "research_note", "artifact_id": f"note-{n}",
+                               "checksum": "d" * 64, "excerpt": "Owner submitted text"}]
+            if evidence_refs is None else evidence_refs,
+        }
+        if review_decision is not None:
+            row["review_decision"] = review_decision
+        return row
+
+    t = obs_row(8, state="open", subject_ref="persona:persona-a", meeting_type="MT-2", evidence_refs=[])
+    r = obs_row(1, owner="persona-b", state="accepted" if shape_case in {"legit-accepted", "accepted-awaiting"} else "submitted")
+    valid_review = {"decision": "accept", "reviewed_by": "consultation-svc",
+                    "reason": "Checked supporting evidence", "review_source": "mtg-review"}
+    extra_results: list[dict] = []
+    if shape_case in {"legal-current", "legal-persona-mt2"}:
+        r.update(owner="persona-a", assignee="persona-a", accountable_persona_id="persona-a")
+    if shape_case == "legal-persona-mt2":
+        r.update(subject_ref="persona:persona-a", meeting_type="MT-2")
+    elif shape_case == "legal-human-pool":
+        r.update(owner="operator", assignee="operator", assignee_kind="human")
+    elif shape_case == "legal-human-mt2":
+        r.update(owner="operator", assignee="operator", assignee_kind="human", state="accepted",
+                 review_status="accepted", accepted=True, subject_ref="persona:persona-a",
+                 meeting_type="MT-2", review_decision=valid_review)
+    elif shape_case == "empty-owner":
+        r.update(owner="", assignee="")
+    elif shape_case == "blank-owner":
+        r.update(owner=" ", assignee=" ")
+    elif shape_case == "mixed-assignee":
+        r["assignee"] = "other"
+    elif shape_case == "blank-assignee":
+        r["assignee"] = " "
+    elif shape_case == "unknown-role":
+        r["assignee_kind"] = "unknown"
+    elif shape_case == "wrong-state":
+        r.update(state="returned", review_status="returned")
+    elif shape_case == "bad-status":
+        r["review_status"] = "accepted"
+    elif shape_case == "bad-approval":
+        r["accepted"] = True
+    elif shape_case == "inconsistent-approval":
+        r["review_status"] = "returned"
+    if check_single:
+        extra_results.append(obs_row(2))
+
+    extra = {"item_id": "evidence:search_excerpt:s1", "kind": "search_excerpt", "group": "evidence",
+             "source_owner": "search", "source_id": "s1", "excerpt": "Evidence", "subject_fields": {}}
+    if shape_case == "no-owner":
+        extra.pop("source_owner")
+    elif shape_case == "no-source":
+        extra.pop("source_id")
+    elif shape_case == "conflict":
+        extra["source_id"] = "s2"
+    elif shape_case == "mismatched-group":
+        extra["group"] = "facts"
+    elif shape_case == "no-group":
+        extra.pop("group")
+    elif shape_case == "mismatched-kind":
+        extra["kind"] = "other"
+
+    built = _action_case_file(
+        {"subject": {"tenant_id": TENANT, "persona_id": "persona-a", "decision_type": "research_demand"},
+         "groups": {"facts": {"status": "ok", "items": []}, "evidence": {"status": "ok", "items": [extra]}},
+         "budgets": {}},
+        {"meeting_actions": {"runnable": [t], "verified_results": [r, *extra_results]}},
+    )
+    facts = built["groups"]["facts"]["items"]
+    tt = next(f["subject_fields"] for f in facts if f["kind"] == "meeting_action_ticket")
+    rr = next(f["subject_fields"] for f in facts if f["kind"] == "meeting_action_result")
+    r_id = next(f["item_id"] for f in facts if f["kind"] == "meeting_action_result")
+    mutated = True
+    if shape_case == "result-sf-sref-only":
+        rr.clear()
+        rr["subject_ref"] = "pool:persona-a"
+    elif shape_case == "unbound-result":
+        rr.pop("ticket_id")
+    elif shape_case == "unbound-ticket":
+        rr.pop("state")
+    elif shape_case == "bad-awaiting":
+        rr["awaiting_chair_review"] = False
+    elif shape_case == "accepted-awaiting":
+        rr["awaiting_chair_review"] = True
+    elif shape_case == "no-ticket-state":
+        tt.pop("state")
+    elif shape_case == "no-ticket-whose":
+        tt.pop("subject_ref")
+    elif shape_case == "no-ticket-key":
+        tt.pop("ticket_id")
+    elif shape_case == "no-ticket-all-three":
+        for k in ("state", "subject_ref", "ticket_id"):
+            tt.pop(k)
+    else:
+        mutated = False
+    if mutated:
+        body = {k: v for k, v in built.items() if k not in {"case_file_id", "digest"}}
+        built["digest"] = cf._digest(body)
+        built["case_file_id"] = f"casefile-{built['digest'][:24]}"
+
+    refs = [f["item_id"] for f in facts] + [extra["item_id"]]
+    secret = f"R6_SHAPE_REASON_{shape_case}"
+    decs = [_bound_no_action(built, refs, secret)]
+    if check_single:
+        decs.append(_bound_no_action(built, [r_id], secret + "_SINGLE"))
+    header = {"case_file_id": built["case_file_id"], "digest": built["digest"], "scope": "cycle"}
+    pid = f"r6-{shape_case}"
+    pkt = packet_with(built, packet_id=pid, case_file=header, decisions=decs)
+    client, store_path, _ = _compose_packet_app(tmp_path, monkeypatch, packets=(pkt,), store_name=f"{pid}-{uuid4()}.json")
+    before = store_path.read_bytes()
+    resp = client.get(f"/bff/ooda/packets/{pid}", headers=headers())
+    assert resp.status_code == 200, (shape_case, resp.text)
+    assert store_path.read_bytes() == before
+    view = resp.json()["data"]["case_file_view"]
+    projected_ids = {i["item_id"] for g in view["case_files"][0]["groups"].values() for i in g["items"]}
+    assert set(refs) <= projected_ids, shape_case
+    for idx, got in enumerate(view["decisions"]):
+        assert got["status"] == "no_action" and got["cited_item_ids"] == ([r_id] if idx else refs), shape_case
+        if expect_reason:
+            assert got["reason"] == secret, shape_case
+        else:
+            assert "reason" not in got, (shape_case, idx)
+    if not expect_reason:
+        assert secret not in json.dumps(view, ensure_ascii=False), shape_case
+
+
+@pytest.mark.parametrize("observe_bundle,expect_reason", [
+    ({"persona_id": "persona-b"}, False),
+    ({"persona_id": "persona-a", "tenant_id": "tenant-b"}, False),
+    ({"persona_id": "persona-a", "tenant_id": TENANT}, True),
+    ([], False),
+])
+def test_no_action_reason_rejects_conflicting_observe_bundle_scope(
+    seeded, tmp_path, monkeypatch, observe_bundle, expect_reason
+):
+    from services.persona.persona_cycle_controller import _action_case_file
+
+    tid = "rt-action-1" + ("0" * 31)
+    case = _action_case_file(
+        {"subject": {"tenant_id": TENANT, "persona_id": "persona-a", "decision_type": "research_demand"},
+         "groups": {"facts": {"status": "ok", "items": []}},
+         "budgets": {}},
+        {"meeting_actions": {"verified_results": [{
+            "ticket_id": tid,
+            "state": "submitted",
+            "accepted": False,
+            "revision": 5,
+            "owner": "persona-a",
+            "assignee": "persona-a",
+            "assignee_kind": "persona",
+            "subject_ref": "pool:persona-a",
+            "meeting_id": "mtg-day-1",
+            "meeting_type": "MT-1",
+            "acceptance_criterion": "Compare both periods",
+            "deliverable": "Document both observations",
+            "evidence_refs": [{
+                "kind": "research_note",
+                "artifact_id": "note-1",
+                "checksum": "d" * 64,
+                "excerpt": "Owner submitted text",
+            }],
+        }]}},
+    )
+    cited = f"facts:meeting_action_result:{tid}"
+    secret = "OBSERVE_BUNDLE_SCOPE_REASON"
+    pkt = packet_with(case, decisions=[_bound_no_action(case, [cited], secret)])
+    pkt["persona_cycle"]["observe_bundle"] = observe_bundle
+    client, _, _ = _compose_packet_app(tmp_path, monkeypatch, packets=(pkt,))
+    resp = client.get("/bff/ooda/packets/cycle-1", headers=headers())
+    assert resp.status_code == 200, resp.text
+    view = resp.json()["data"]["case_file_view"]
+    got = view["decisions"][0]
+    assert got["status"] == "no_action"
+    assert got["cited_item_ids"] == [cited]
+    if expect_reason:
+        assert got["reason"] == secret
+    else:
+        assert "reason" not in got
+        assert secret not in json.dumps(view, ensure_ascii=False)
+
+
+@pytest.mark.parametrize("bad_status", [[], {}, "unavailable"])
+def test_no_action_reason_handles_abnormal_facts_status(seeded, tmp_path, monkeypatch, bad_status):
+    tid = "rt-action-bad-status-01"
+    cited = f"facts:meeting_action_result:{tid}"
+    case = _rehashed_case(compose("persona-a"), {"facts": [_meeting_result_item(tid)]}, facts_status=bad_status)
+    secret = "ABNORMAL_FACTS_STATUS_SECRET"
+    pkt = packet_with(case, decisions=[_bound_no_action(case, [cited], secret)])
+    client, _, _ = _compose_packet_app(tmp_path, monkeypatch, packets=(pkt,))
+    resp = client.get("/bff/ooda/packets/cycle-1", headers=headers())
+    assert resp.status_code == 200, resp.text
+    view = resp.json()["data"]["case_file_view"]
+    assert view["status"] == "ok"
+    got = view["decisions"][0]
+    assert got["status"] == "no_action"
+    assert got["cited_item_ids"] == [cited]
+    assert "reason" not in got
+    assert secret not in json.dumps(view, ensure_ascii=False)
 
 
 # --- the case-file research probe reads what the real BFF surfaces return (CASE-FILE-EVIDENCE-REAL-QUESTION-20261210)

@@ -487,11 +487,21 @@ def test_exact_scope_groups_and_stage_wide_eligible_denominator(tmp_path, field,
         assert src["pnl_groups"] == [{"stage": "paper", "currency": "TWD", "period": START,
             "period_start_at": START, "period_end_at": END, "as_of": END,
             "pnl_definition": "fill_cash_ledger_mark_to_market", "value": 3,
-            "covered_persona_count": 2, "eligible_persona_count": 3}]
+            "covered_persona_count": 2, "eligible_persona_count": 3,
+            "member_runtime_ids": ["rt-1", "rt-2"]}]
     else:
         for group in src["pnl_groups"]:
             assert group["covered_persona_count"] == 1
             assert group["eligible_persona_count"] == (1 if group["stage"] == "live" else 2 if field == "stage" else 3)
+            if group["pnl_definition"] == "fill_cash_ledger_mark_to_market":
+                expected_member = ["rt-2"] if (
+                    (field == "pnl_at" and group["as_of"] == "2026-11-24T23:34:52Z")
+                    or (field == "stage" and group["stage"] == "live")
+                ) else ["rt-1"]
+                assert group["member_runtime_ids"] == expected_member
+            else:
+                assert field == "pnl_definition" and group["pnl_definition"] == "net_ledger_pnl"
+                assert "member_runtime_ids" not in group
         if groups == 1:
             assert src["pnl_groups"][0]["value"] == 1  # stale row cannot enter sum
     assert [row["pnl"] for row in src["rows"]] == [1, 2, 3]
@@ -568,6 +578,7 @@ def test_default_classifier_excludes_active_non_trading_binding_before_telemetry
         "stage": "paper", "currency": "TWD", "period": START, "period_start_at": START,
         "period_end_at": END, "as_of": END, "pnl_definition": "fill_cash_ledger_mark_to_market",
         "value": 6.0, "covered_persona_count": 3, "eligible_persona_count": 3,
+        "member_runtime_ids": ["rt-1", "rt-2", "rt-3"],
     }]
     assert payload["history"]["event_id"] == "ev1" and payload["history"]["reason_code"] == "insufficient_cash"
     assert payload["history"]["submitted_to_broker"] is False
@@ -1050,3 +1061,165 @@ def test_mismatched_top_level_runtime_or_pnl_binding_is_unproven(tmp_path, patch
     ev, _, cli = run(tmp_path, net=Net(telemetry=raw))
     assert ev["outcome"] == "unproven" and ev["reason_code"] == "telemetry_scope"
     assert not any("--mode" in argv for argv, _ in cli.calls)
+
+
+def test_root_52054260720_three_ledger_windows_emit_member_runtime_ids_and_preserve_row_periods(tmp_path):
+    from services.control_plane.bff.management_read_models import service as bff
+
+    root_rows = (
+        ("p1", "澄川", "rt-3252fa75", "rb-1", -588.75, "2026-11-10T07:01:47Z", "2026-12-07T23:35:59Z"),
+        ("p2", "青禾", "rt-ad81501b", "rb-2", 1905.276509249985, "2026-11-10T07:01:48Z", "2026-12-07T23:35:59Z"),
+        ("p3", "衡岳", "rt-3b65a843", "rb-3", 16661.588125, "2026-11-10T07:01:46Z", "2026-12-17T23:35:23Z"),
+    )
+    people = [{"persona_id": pid, "tenant_id": T, "name": name} for pid, name, *_ in root_rows] + [
+        {"persona_id": "agora-servant", "tenant_id": T, "name": "Agora Servant",
+         "metadata": {"persona_class": "agora_servant"}},
+    ]
+    bindings = [
+        {"runtime_id": rid, "runtime_binding_id": bid, "persona_id": pid,
+         "deployment_stage": "paper", "tenant_id": T, "strategy_id": "s1"}
+        for pid, _, rid, bid, *_ in root_rows
+    ] + [
+        {"persona_id": "agora-servant", "runtime_id": "rt-servant", "runtime_binding_id": "rb-servant",
+         "status": "active", "deployment_mode": "paper",
+         "metadata": {"tenant_id": T, "book_kind": "trader_servant_paper_book", "paper_only": True}},
+    ]
+    raws = {}
+    bff_rows = []
+    for pid, name, rid, bid, pnl, start, end in root_rows:
+        raws[rid] = {
+            **copy.deepcopy(LEDGER),
+            "runtime_id": rid, "binding_id": bid, "pnl_binding_id": bid, "tenant_id": T,
+            "pnl": pnl, "pnl_period_start_at": start, "pnl_at": end,
+            "positions": [], "initial_cash": 100000.0,
+            "portfolio_value": 100000.0 + pnl, "cash": 100000.0 + pnl,
+        }
+        bff_rows.append({
+            "persona_id": pid, "persona_name": name, "deployment_stage": "paper",
+            "portfolio_value": 100000.0 + pnl, "cash": 100000.0 + pnl,
+            "telemetry_summary": {"metrics": {"pnl": pnl}},
+            "performance_context": {
+                "source_status": "available", "metric_reasons": {},
+                "pnl_currency": "TWD", "pnl_period_start_at": start,
+                "pnl_at": end, "pnl_definition": "fill_cash_ledger_mark_to_market",
+            },
+        })
+
+    class Root52054260720Net(Net):
+        def __call__(self, url, method, headers, body, timeout):
+            path = url.split("mvl-cap.tw", 1)[1]
+            if path == "/api/v1/personas":
+                self.calls.append((method, url))
+                return 200, {"data": people}
+            if path == "/api/v1/runtime-bindings":
+                self.calls.append((method, url))
+                return 200, {"data": bindings}
+            if path.startswith("/api/v1/telemetry/"):
+                self.calls.append((method, url))
+                return 200, {"data": raws[path.split("/")[-2]]}
+            return super().__call__(url, method, headers, body, timeout)
+
+    net, cli = Root52054260720Net(), Cli()
+    ev = qa.Caller(make(tmp_path), ENV, http=net, cli_runner=cli).run()
+    assert ev["outcome"] == "pass", ev
+    assert sum("/api/v1/telemetry/" in url for _, url in net.calls) == 3
+    assert not any("rt-servant" in url for _, url in net.calls)
+    assert not any("trading-pulse" in url for _, url in net.calls)
+    assert sorted(p.name for p in (tmp_path / "ev").iterdir()) == [
+        "trading-pulse-shot0.png", "trading-pulse-summary.json",
+    ]
+
+    src = json.loads(cli.calls[-1][1])["sources"]
+    group, = src["pnl_groups"]
+    assert group["stage"] == "paper"
+    assert group["currency"] == "TWD"
+    assert group["pnl_definition"] == "fill_cash_ledger_mark_to_market"
+    assert group["period"] == group["period_start_at"] == "2026-11-10T07:01:46Z"
+    assert group["period_end_at"] == group["as_of"] == "2026-12-17T23:35:23Z"
+    assert group["value"] == pytest.approx(17978.114634249985, rel=0, abs=1e-12)
+    assert group["covered_persona_count"] == 3
+    assert group["eligible_persona_count"] == 3
+    assert group["member_runtime_ids"] == ["rt-3252fa75", "rt-3b65a843", "rt-ad81501b"]
+
+    rows_by_rid = {r["runtime_id"]: r for r in src["rows"]}
+    for _, _, rid, _, pnl, start, end in root_rows:
+        row = rows_by_rid[rid]
+        assert row["pnl"] == pnl
+        assert row["pnl_period"] == row["pnl_period_start_at"] == start
+        assert row["pnl_period_end_at"] == end
+
+    bff_group, = bff._pulse_pnl_groups(bff_rows)
+    assert "member_runtime_ids" not in bff_group
+    for field in ("stage", "currency", "period_start_at", "period_end_at", "as_of",
+                  "pnl_definition", "covered_persona_count", "eligible_persona_count"):
+        assert group[field] == bff_group[field]
+    assert group["value"] == pytest.approx(bff_group["value"], rel=0, abs=1e-12)
+
+
+def test_browser_witness_member_runtime_ids_includes_eligible_missing_pnl_member_and_respects_open_days(tmp_path):
+    def _run_fleet(subdir, specs):
+        people = [{"persona_id": pid, "tenant_id": T, "name": f"Operator{pid}"} for pid, *_ in specs]
+        bindings = [
+            {"runtime_id": rid, "runtime_binding_id": f"rb-{rid}", "persona_id": pid,
+             "deployment_stage": stage, "tenant_id": T, "strategy_id": "s1"}
+            for pid, rid, stage, *_ in specs
+        ]
+        raws = {rid: raw for _, rid, _, raw in specs}
+
+        class FleetNet(Net):
+            def __call__(self, url, method, headers, body, timeout):
+                path = url.split("mvl-cap.tw", 1)[1]
+                if path == "/api/v1/personas":
+                    self.calls.append((method, url))
+                    return 200, {"data": people}
+                if path == "/api/v1/runtime-bindings":
+                    self.calls.append((method, url))
+                    return 200, {"data": bindings}
+                if path.startswith("/api/v1/telemetry/"):
+                    self.calls.append((method, url))
+                    return 200, {"data": raws[path.split("/")[-2]]}
+                return super().__call__(url, method, headers, body, timeout)
+
+        net, cli = FleetNet(), Cli()
+        ev = qa.Caller(make(tmp_path / subdir), ENV, http=net, cli_runner=cli).run()
+        assert ev["outcome"] == "pass", ev
+        assert sum("/api/v1/telemetry/" in url for _, url in net.calls) == len(specs)
+        return json.loads(cli.calls[-1][1])["sources"]
+
+    def _raw(rid, pnl, start, end, *, cash, definition="fill_cash_ledger_mark_to_market"):
+        nav = 100000.0 + (pnl or 0.0)
+        return {
+            **copy.deepcopy(LEDGER),
+            "runtime_id": rid, "binding_id": f"rb-{rid}", "pnl_binding_id": f"rb-{rid}",
+            "pnl": pnl, "pnl_period_start_at": start, "pnl_at": end,
+            "pnl_definition": definition, "positions": [],
+            "initial_cash": 100000.0, "portfolio_value": nav, "cash": cash,
+        }
+
+    # (a) Flat cohort includes eligible member with missing PnL without inflating covered count.
+    src_missing = _run_fleet("missing", [
+        ("p1", "rt-1", "paper", _raw("rt-1", 10.0, "2026-11-10T07:01:47Z", "2026-12-07T23:35:59Z", cash=100010.0)),
+        ("p2", "rt-2", "paper", _raw("rt-2", 20.0, "2026-11-10T07:01:48Z", "2026-12-17T23:35:23Z", cash=100020.0)),
+        ("p3", "rt-3", "paper", _raw("rt-3", None, "2026-11-09T00:00:00Z", "2026-12-10T00:00:00Z", cash=100000.0)),
+    ])
+    group, = src_missing["pnl_groups"]
+    assert group["member_runtime_ids"] == ["rt-1", "rt-2", "rt-3"]
+    assert group["period_start_at"] == "2026-11-09T00:00:00Z"
+    assert group["period_end_at"] == "2026-12-17T23:35:23Z"
+    assert group["value"] == pytest.approx(30.0)
+    assert group["covered_persona_count"] == 2
+    assert group["eligible_persona_count"] == 3
+
+    # (b) Open books split by Taipei mark day, flat book joins latest open day, non-ledger omits field.
+    src_open = _run_fleet("open", [
+        ("p1", "rt-1", "paper", _raw("rt-1", 1.0, START, "2026-12-23T17:00:00Z", cash=50000.0)),
+        ("p2", "rt-2", "paper", _raw("rt-2", 2.0, START, "2026-12-24T05:30:00Z", cash=50000.0)),
+        ("p3", "rt-3", "paper", _raw("rt-3", 4.0, START, "2026-12-23T05:30:00Z", cash=50000.0)),
+        ("p4", "rt-4", "paper", _raw("rt-4", 8.0, START, "2026-12-01T05:30:00Z", cash=100008.0)),
+        ("p5", "rt-5", "paper", _raw("rt-5", 16.0, START, "2026-12-24T05:30:00Z", cash=100016.0,
+                                     definition="net_ledger_pnl")),
+    ])
+    by_value = {g["value"]: g for g in src_open["pnl_groups"]}
+    assert by_value[11.0]["member_runtime_ids"] == ["rt-1", "rt-2", "rt-4"]
+    assert by_value[4.0]["member_runtime_ids"] == ["rt-3"]
+    assert "member_runtime_ids" not in by_value[16.0]

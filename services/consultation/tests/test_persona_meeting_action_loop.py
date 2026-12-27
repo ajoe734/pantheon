@@ -65,15 +65,36 @@ def test_chair_original_return_collision_with_independent_work_real_owner(
             "can_receive_persona_action": True, "allowed_deliverables": ["research_note"]}])
     citation = "meeting_action:" + tid
     collision = _adopted(tid, original["owner"], "persona", source_refs=[citation])
-    independent = {**collision, "source_action_id": "independent-work"}
+    sole_prior = _adopted("sole-prior", original["owner"], "persona", source_refs=[citation])
+    mixed_prior = _adopted("mixed-prior", original["owner"], "persona", source_refs=["facts:source", citation])
+    independent = _adopted("independent-work", original["owner"], "persona", source_refs=["facts:source"])
     review = {"action_id": tid, "decision": "return", "submitted_revision": submitted["revision"],
               "acceptance_criterion": original["meeting_action"]["acceptance_criterion"],
               "evidence_refs": submitted["evidence_refs"], "reason": "Add the missing baseline measurements."}
     actions, reviews, rejected = _validate_adopted_actions(
-        {"actions": [collision, independent], "action_reviews": [review]}, meeting, {citation})
+        {"actions": [collision, independent, sole_prior, mixed_prior], "action_reviews": [review]},
+        meeting, {"facts:source", citation})
     assert [a["source_action_id"] for a in actions] == ["independent-work"]
     assert reviews == [review]
-    assert rejected == [{"index": 0, "reason": "source_action_id_is_prior_ticket_use_action_reviews"}]
+    assert rejected == [
+        {"index": 0, "reason": "source_action_id_is_prior_ticket_use_action_reviews"},
+        {
+            "index": 2,
+            "reason": "prior_submission_not_source_support",
+            "source_action_id": "sole-prior",
+            "valid_source_refs": [],
+            "prior_work_refs": [citation],
+        },
+        {
+            "index": 3,
+            "reason": "prior_submission_not_source_support",
+            "source_action_id": "mixed-prior",
+            "valid_source_refs": [
+                {"kind": "meeting_case_item", "artifact_id": "facts:source", "meeting_id": "mtg-chair-return"}
+            ],
+            "prior_work_refs": [citation],
+        },
+    ]
     meeting.update(action_decision_frozen=True, synthesis={"actions": actions, "action_reviews": reviews})
     transport, calls = _bridge(world[1])
     lost = False
@@ -112,6 +133,151 @@ def test_chair_original_return_collision_with_independent_work_real_owner(
     assert {r["ticket_id"] for r in [*observed["items"], *next_page["items"]]} == {tid, delivered["ticket_id"]}
     assert len([c for c in calls if c[0] == "POST"]) == (2 if lost_reply == "POST" else 1)
     assert len([c for c in calls if c[0] == "PATCH"]) == (2 if lost_reply == "PATCH" else 1)
+
+
+@pytest.mark.parametrize("legacy_cursor", [False, True])
+def test_w51_to_w52_resubmission_v5_and_source_ref_executability_real_owner(
+        world, tmp_path, monkeypatch, legacy_cursor):
+    """Real Research owner: v1->v2->v3->v4, W51 empty submitted + next page -> v5 resubmit -> W52 reviews v5."""
+    from services.consultation.meetings import _close_persona_meeting, _validate_adopted_actions
+    from services.consultation.store import ConsultationStore
+    monkeypatch.setenv("PANTHEON_RESEARCH_JWT_SECRET", "meeting-action-test-only-secret")
+    monkeypatch.setattr("services.consultation.meetings._write_meeting_memory", lambda **kw: ([], None))
+    t_a, t_b = sorted([create(world, assignment(index="w51-a")), create(world, assignment(index="w51-b"))],
+                      key=lambda t: t["ticket_id"])
+    # Preserve real evidence-note idempotency conflict protection (409 on same key with different body).
+    note_v1 = note(world, t_b, key="analysis-v1", body="Revision 1 baseline evidence")
+    conflict = world[1].post("/api/research/notes", headers=headers("persona-1", ("persona",)), json={
+        "meeting_ticket_id": t_b["ticket_id"], "idempotency_key": "analysis-v1",
+        "title": "Comparison", "body": "Conflicting body for same key", "source_refs": ["source-X"]})
+    assert conflict.status_code == 409 and "Conflicting evidence note replay" in conflict.text
+
+    # Full owner revision path: v1 submit -> v2 return -> v3 submit -> v4 return.
+    t_b_v1 = advance(command(world, t_b, "submit", key="submit-v1", evidence_refs=[note_v1]))
+    assert t_b_v1["revision"] == 1 and t_b_v1["action_state"] == "submitted"
+    t_b_v2 = advance(command(world, t_b_v1, "return", key="return-v2", actor="consultation-svc",
+                             roles=("service",), reason="Add baseline", review_source="mtg-w49"))
+    assert t_b_v2["revision"] == 2 and t_b_v2["action_state"] == "returned"
+    note_v3 = note(world, t_b_v2, key="analysis-v3", body="Revision 3 follow-up evidence")
+    t_b_v3 = advance(command(world, t_b_v2, "submit", key="submit-v3", evidence_refs=[note_v3]))
+    assert t_b_v3["revision"] == 3 and t_b_v3["action_state"] == "submitted"
+    t_b_v4 = advance(command(world, t_b_v3, "return", key="return-v4", actor="consultation-svc",
+                             roles=("service",), reason="Add sensitivity comparison", review_source="mtg-w50"))
+    assert t_b_v4["revision"] == 4 and t_b_v4["action_state"] == "returned"
+
+    transport, calls = _bridge(world[1])
+    store = ConsultationStore(str(tmp_path / "real-w51-w52"))
+    w51 = {
+        "tenant_id": TENANT, "meeting_id": "mtg-w51", "meeting_series": dict(SERIES),
+        "created_at": "2026-12-17T10:03:55Z", "meeting_code": "MT-1", "meeting_type": "MT-1",
+        "topic": "W51", "chair_persona_id": t_a["owner"], "trace_id": "w51",
+        "participants": [{"persona_id": t_a["owner"], "trading": True, "role": "chair"}],
+        "rounds": [], "synthesis": {"summary": "W51", "outcome": "completed_no_proposal", "proposals": []},
+    }
+    r51 = mo.read_meeting_actions(w51, transport=transport)
+    assert r51["status"] == "ok"
+    assert [i["action_id"] for i in r51["items"]] == [t_a["ticket_id"]]
+    assert r51["pages"]["outstanding"]["has_more"] is True
+    assert r51["pages"]["submitted"]["returned"] == 0
+    assert r51["pages"]["submitted"]["has_more"] is False
+    w51.update(prior_actions=r51["items"], prior_action_evidence=r51["evidence"],
+               prior_actions_source={k: v for k, v in r51.items() if k not in {"items", "evidence"}})
+    _close_persona_meeting(store=store, meeting=w51, spec={"cadence": "weekly"}, memory_url="unused")
+
+    sched51 = store.get_meeting_schedule(TENANT, t_a["owner"], "MT-1", meeting_series=SERIES)
+    scan_for_w52 = copy.deepcopy(sched51.get("action_review_scan") or {})
+    assert scan_for_w52.get("completed_lanes") == []
+    assert scan_for_w52.get("page_tokens", {}).get("outstanding")
+    if legacy_cursor:
+        scan_for_w52["completed_lanes"] = ["submitted", "reviewed"]
+
+    # Resubmit the same ticket to v5 after W51 closed.
+    note_v5 = note(world, t_b_v4, key="analysis-v5", body="Revision 5 complete comparison evidence")
+    t_b_v5 = advance(command(world, t_b_v4, "submit", key="submit-v5", evidence_refs=[note_v5]))
+    assert t_b_v5["ticket_id"] == t_b["ticket_id"]
+    assert t_b_v5["revision"] == 5 and t_b_v5["action_state"] == "submitted"
+
+    w52 = {
+        "tenant_id": TENANT, "meeting_id": "mtg-w52", "meeting_series": dict(SERIES),
+        "previous_action_review_at": sched51.get("action_review_watermark"),
+        "action_review_scan": scan_for_w52,
+        "case_file": {
+            "case_file_id": "cf-w52", "digest": "c" * 64, "tenant_id": TENANT,
+            "groups": {"facts": {"items": [{"item_id": "facts:pool-w52@1", "excerpt": "Pool fact"}]}},
+        },
+        "participant_action_capabilities": [{
+            "persona_id": t_b["owner"], "status": "allowed",
+            "can_receive_persona_action": True, "allowed_deliverables": ["research_note"],
+        }],
+    }
+    r52 = mo.read_meeting_actions(w52, transport=transport)
+    assert r52["status"] == "ok" and r52["scan"]["completed_lanes"] == []
+    assert [(i["action_id"], i["state"], i["revision"], i["evidence_available"]) for i in r52["items"]] == [
+        (t_b["ticket_id"], "submitted", 5, True)
+    ]
+    ev_v5 = [e for e in r52["evidence"] if e.get("artifact_id") == note_v5["artifact_id"]]
+    assert len(ev_v5) == 1 and ev_v5[0]["status"] == "ok"
+    assert ev_v5[0]["content"]["body"] == "Revision 5 complete comparison evidence"
+    seen_note_ids = {e.get("artifact_id") for e in r52["evidence"]}
+    assert note_v1["artifact_id"] not in seen_note_ids
+    assert note_v3["artifact_id"] not in seen_note_ids
+
+    w52.update(prior_actions=r52["items"], prior_action_evidence=r52["evidence"],
+               prior_actions_source={k: v for k, v in r52.items() if k not in {"items", "evidence"}})
+    # Reject old revisions (1, 3) and mismatched evidence ref on rev 5.
+    for bad_review in (
+        {"action_id": t_b["ticket_id"], "submitted_revision": 1, "decision": "accept",
+         "reason": "Old v1", "evidence_refs": t_b_v1["evidence_refs"]},
+        {"action_id": t_b["ticket_id"], "submitted_revision": 3, "decision": "accept",
+         "reason": "Old v3", "evidence_refs": t_b_v3["evidence_refs"]},
+        {"action_id": t_b["ticket_id"], "submitted_revision": 5, "decision": "accept",
+         "reason": "Wrong note for v5", "evidence_refs": [{"artifact_id": note_v3["artifact_id"]}]},
+    ):
+        _, bad_reviews, bad_rej = _validate_adopted_actions({"action_reviews": [bad_review]}, w52, set())
+        assert not bad_reviews and len(bad_rej) == 1
+
+    # Reject mixed facts + meeting_action:{t_b} while preserving exact facts provenance.
+    mixed_action = _adopted("mixed-w52", t_b["owner"], "persona",
+                            source_refs=["facts:pool-w52@1", f"meeting_action:{t_b['ticket_id']}"])
+    good_review = {
+        "action_id": t_b["ticket_id"], "submitted_revision": 5, "decision": "accept",
+        "reason": "Verified revision 5 comparison",
+        "acceptance_criterion": t_b_v5["meeting_action"]["acceptance_criterion"],
+        "evidence_refs": t_b_v5["evidence_refs"],
+    }
+    actions, reviews, rejected = _validate_adopted_actions(
+        {"actions": [mixed_action], "action_reviews": [good_review]}, w52, {"facts:pool-w52@1"},
+    )
+    assert actions == [] and len(reviews) == 1 and reviews[0]["submitted_revision"] == 5
+    assert rejected == [{
+        "index": 0,
+        "reason": "prior_submission_not_source_support",
+        "source_action_id": "mixed-w52",
+        "valid_source_refs": [{
+            "kind": "meeting_case_item",
+            "artifact_id": "facts:pool-w52@1",
+            "meeting_id": "mtg-w52",
+            "case_file_id": "cf-w52",
+            "checksum": "c" * 64,
+        }],
+        "prior_work_refs": [f"meeting_action:{t_b['ticket_id']}"],
+    }]
+
+    # Freeze W52, dispatch review exactly once, and confirm retry sends zero duplicate PATCH/POST.
+    w52.update(action_decision_frozen=True, synthesis={"actions": actions, "action_reviews": reviews})
+    ledger = tmp_path / "w52-dispatch.json"
+    calls_before = len(calls)
+    first_rev, = mo.review_meeting_actions(w52, transport=transport, store_path=ledger)
+    assert first_rev["status"] == "recorded"
+    retry_rev, = mo.review_meeting_actions(json.loads(json.dumps(w52)), transport=transport, store_path=ledger)
+    assert retry_rev == first_rev
+    new_calls = calls[calls_before:]
+    assert [c for c in new_calls if c[0] == "PATCH"] == [("PATCH", f"{URL}/{t_b['ticket_id']}")]
+    assert [c for c in new_calls if c[0] == "POST"] == []
+    accepted = advance(world[1].get(f"{URL}/{t_b['ticket_id']}", headers=headers()))
+    assert (accepted["ticket_id"], accepted["revision"], accepted["action_state"]) == (
+        t_b["ticket_id"], 6, "accepted"
+    )
 
 
 @pytest.mark.parametrize("typed", [False, True])
@@ -2901,3 +3067,953 @@ def test_round2_wait_assignment_requires_real_visible_source_refs_and_never_inve
         item = dict(spec) if refs is None else {**spec, "source_refs": refs}
         ok, _r, rej = meetings_mod._validate_adopted_actions({"actions": [item]}, meeting, visible)
         assert not ok and rej[0]["reason"] == "invalid_action_source_refs"
+
+
+def test_evidence_omitted_reviewed_ticket_preserves_watermark_real_owner(world, tmp_path, monkeypatch):
+    """Real PG16 Research owner: long prose omits prose before refs; genuine missing/oversized holds watermark."""
+    from datetime import datetime, timedelta, timezone
+    from services.consultation.meetings import _close_persona_meeting
+    from services.consultation.store import ConsultationStore
+
+    monkeypatch.setenv("PANTHEON_RESEARCH_JWT_SECRET", "meeting-action-test-only-secret")
+    monkeypatch.setattr("services.consultation.meetings._write_meeting_memory", lambda **kw: ([], None))
+    transport, _calls = _bridge(world[1])
+
+    def _run_series(
+        *,
+        series_name: str,
+        reason: str,
+        add_second_page_accepted: bool = False,
+        criterion: str | None = None,
+        notes_count: int = 1,
+    ):
+        series = {"meeting_type": "MT-1", "subject_ref": series_name}
+
+        def _assign(index: str, *, override_criterion: str | None = None) -> dict:
+            payload = assignment(index=index, subject=series_name)
+            payload["meeting_action"]["meeting_id"] = f"mtg-origin-{series_name}"
+            if override_criterion is not None:
+                payload["meeting_action"]["acceptance_criterion"] = override_criterion
+            return payload
+
+        def _submit_and_accept(ticket: dict, tag: str, accept_reason: str, count: int):
+            refs = [
+                note(
+                    world,
+                    ticket,
+                    key=f"{series_name}-note-{tag}-{i}",
+                    body="Baseline note body for watermark test",
+                )
+                for i in range(count)
+            ]
+            sub = advance(command(world, ticket, "submit", key=f"{series_name}-sub-{tag}", evidence_refs=refs))
+            done = advance(command(
+                world, sub, "accept", actor="consultation-svc", roles=("service",),
+                key=f"{series_name}-acc-cmd-{tag}", reason=accept_reason, review_source=f"mtg-prev-{tag}",
+            ))
+            return refs, sub, done
+
+        open_1 = create(world, _assign(f"{series_name}-open-1"))
+        create(world, _assign(f"{series_name}-open-2"))
+        note_ids_by_tag: dict[str, list[str]] = {}
+        accepted_records: dict[str, dict] = {}
+        sub_records: dict[str, dict] = {}
+        if add_second_page_accepted:
+            create(world, _assign(f"{series_name}-open-3"))
+            acc_1, acc_2 = sorted(
+                [
+                    create(world, _assign(f"{series_name}-acc-1", override_criterion=criterion)),
+                    create(world, _assign(f"{series_name}-acc-2")),
+                ],
+                key=lambda t: t["ticket_id"],
+            )
+            refs_1, sub_1, done_1 = _submit_and_accept(acc_1, "1", reason, notes_count)
+            refs_2, sub_2, done_2 = _submit_and_accept(acc_2, "2", "驗" * 8, 1)
+            note_ids_by_tag["1"] = [r["artifact_id"] for r in refs_1]
+            note_ids_by_tag["2"] = [r["artifact_id"] for r in refs_2]
+            accepted_records["1"], accepted_records["2"] = done_1, done_2
+            sub_records["1"], sub_records["2"] = sub_1, sub_2
+            updated_dt = max(
+                datetime.fromisoformat(done_1["updated_at"].replace("Z", "+00:00")),
+                datetime.fromisoformat(done_2["updated_at"].replace("Z", "+00:00")),
+            )
+        else:
+            acc_1 = create(world, _assign(f"{series_name}-acc-1", override_criterion=criterion))
+            refs_1, sub_1, done_1 = _submit_and_accept(acc_1, "1", reason, notes_count)
+            note_ids_by_tag["1"] = [r["artifact_id"] for r in refs_1]
+            accepted_records["1"] = done_1
+            sub_records["1"] = sub_1
+            updated_dt = datetime.fromisoformat(done_1["updated_at"].replace("Z", "+00:00"))
+
+        old_wm = (updated_dt - timedelta(days=7)).astimezone(timezone.utc).isoformat().replace("+00:00", "Z")
+        scan_start = (updated_dt + timedelta(days=1)).astimezone(timezone.utc).isoformat().replace("+00:00", "Z")
+        store = ConsultationStore(str(tmp_path / f"wm-{series_name}"))
+        store.put_meeting_schedule({
+            "tenant_id": TENANT, "persona_id": open_1["owner"], "meeting_type": "MT-1",
+            "meeting_series": series, "action_review_watermark": old_wm, "action_review_scan": {},
+        })
+
+        def run_meeting(mid: str, scan_in: dict, wm_in: str | None):
+            m = {
+                "tenant_id": TENANT, "meeting_id": mid, "meeting_code": "MT-1",
+                "meeting_type": "MT-1", "meeting_series": series,
+                "topic": f"WM {series_name}", "chair_persona_id": open_1["owner"],
+                "trace_id": mid,
+                "participants": [{"persona_id": open_1["owner"], "trading": True, "role": "chair"}],
+                "rounds": [], "usage": {"calls": 0},
+                "synthesis": {"summary": "S", "outcome": "completed_no_proposal", "proposals": []},
+                "previous_action_review_at": wm_in,
+                "action_review_scan": scan_in,
+            }
+            read = mo.read_meeting_actions(m, transport=transport)
+            m.update(
+                prior_actions=read["items"],
+                prior_action_evidence=read["evidence"],
+                prior_actions_source={k: v for k, v in read.items() if k not in {"items", "evidence"}},
+            )
+            _close_persona_meeting(store=store, meeting=m, spec={"cadence": "weekly"}, memory_url="unused")
+            sched = store.get_meeting_schedule(TENANT, open_1["owner"], "MT-1", meeting_series=series)
+            return read, sched
+
+        r1, s1 = run_meeting(f"mtg-{series_name}-1", {"started_at": scan_start}, old_wm)
+        return r1, s1, old_wm, scan_start, run_meeting, accepted_records, sub_records, note_ids_by_tag
+
+    # 1. Immutable accepted ticket with 1400-char CJK accept reason: omits only reason, preserves full refs,
+    #    reads the note, advances watermark on meeting 1, and returns 0 reviewed on meetings 2-4.
+    long_reason = "驗" * 1400
+    r1, s1, old_wm, scan_start, run_once, acc_recs, sub_recs, note_ids = _run_series(
+        series_name="pool-prose-accepted", reason=long_reason, add_second_page_accepted=False,
+    )
+    done_1 = acc_recs["1"]
+    sub_1 = sub_recs["1"]
+    n1_id = note_ids["1"][0]
+    assert r1["pages"]["outstanding"]["has_more"] is True
+    assert r1["pages"]["reviewed"]["returned"] == 1
+    rev_item = next(i for i in r1["items"] if i["state"] == "accepted")
+    assert rev_item.get("evidence_omitted") is not True
+    assert rev_item["evidence_available"] is True
+    assert rev_item["evidence_refs"] == done_1["evidence_refs"]
+    assert rev_item["revision"] == done_1["revision"]
+    assert rev_item["acceptance_criterion"] == done_1["meeting_action"]["acceptance_criterion"]
+    assert "reason" not in rev_item["review_decision"]
+    assert rev_item["review_decision"]["reason_omitted"] is True
+    assert rev_item["review_decision"]["decision"] == "accept"
+    assert rev_item["review_decision"]["submission_revision"] == sub_1["revision"]
+    assert len(json.dumps(rev_item, ensure_ascii=True).encode()) <= mo.ACTION_SNAPSHOT_MAX_BYTES
+    assert len(r1["evidence"]) == 1
+    assert r1["evidence"][0]["status"] == "ok"
+    assert r1["evidence"][0]["artifact_id"] == n1_id
+    assert r1["evidence"][0]["content"]["body"] == "Baseline note body for watermark test"
+    assert s1["action_review_watermark"] == scan_start
+    assert s1["action_review_scan"]["page_tokens"]["outstanding"]
+    # Direct Research owner readback confirms immutable original still holds 1400-char reason.
+    live_status, live_ticket = transport(
+        "GET", f"{URL}/{done_1['ticket_id']}",
+        headers(actor="consultation-svc", roles=("service",)), None,
+    )
+    assert live_status == 200
+    assert live_ticket["review_decision"]["reason"] == long_reason
+    assert live_ticket["revision"] == done_1["revision"]
+    assert live_ticket["meeting_action"]["acceptance_criterion"] == done_1["meeting_action"]["acceptance_criterion"]
+    # Meetings 2-4 must not livelock.
+    cur_scan = s1["action_review_scan"]
+    cur_wm = s1["action_review_watermark"]
+    base_scan_dt = datetime.fromisoformat(scan_start.replace("Z", "+00:00"))
+    for idx in (2, 3, 4):
+        next_start = (base_scan_dt + timedelta(hours=idx)).astimezone(timezone.utc).isoformat().replace("+00:00", "Z")
+        rn, sn = run_once(f"mtg-pool-prose-accepted-{idx}", {**cur_scan, "started_at": next_start}, cur_wm)
+        assert rn["pages"]["reviewed"]["returned"] == 0
+        assert sn["action_review_watermark"] == next_start
+        cur_scan = sn["action_review_scan"]
+        cur_wm = sn["action_review_watermark"]
+
+    # 2. Genuine missing evidence multi-page sticky failure: page 1 note returns HTTP 404, page 2 succeeds.
+    missing_setup_series = "pool-missing-multi"
+    # Pre-create using a custom wrapper after ticket creation so creation/accept succeed first.
+    m_series = {"meeting_type": "MT-1", "subject_ref": missing_setup_series}
+
+    def _m_assign(index: str) -> dict:
+        payload = assignment(index=index, subject=missing_setup_series)
+        payload["meeting_action"]["meeting_id"] = f"mtg-origin-{missing_setup_series}"
+        return payload
+
+    m_open_1 = create(world, _m_assign(f"{missing_setup_series}-open-1"))
+    create(world, _m_assign(f"{missing_setup_series}-open-2"))
+    create(world, _m_assign(f"{missing_setup_series}-open-3"))
+    m_acc_1, m_acc_2 = sorted(
+        [
+            create(world, _m_assign(f"{missing_setup_series}-acc-1")),
+            create(world, _m_assign(f"{missing_setup_series}-acc-2")),
+        ],
+        key=lambda t: t["ticket_id"],
+    )
+    mn1 = note(world, m_acc_1, key=f"{missing_setup_series}-note-1", body="Page 1 accepted note")
+    msub_1 = advance(command(world, m_acc_1, "submit", key=f"{missing_setup_series}-sub-1", evidence_refs=[mn1]))
+    mdone_1 = advance(command(
+        world, msub_1, "accept", actor="consultation-svc", roles=("service",),
+        key=f"{missing_setup_series}-acc-cmd-1", reason="驗" * 8, review_source="mtg-prev-1",
+    ))
+    mn2 = note(world, m_acc_2, key=f"{missing_setup_series}-note-2", body="Page 2 accepted note")
+    msub_2 = advance(command(world, m_acc_2, "submit", key=f"{missing_setup_series}-sub-2", evidence_refs=[mn2]))
+    mdone_2 = advance(command(
+        world, msub_2, "accept", actor="consultation-svc", roles=("service",),
+        key=f"{missing_setup_series}-acc-cmd-2", reason="驗" * 8, review_source="mtg-prev-2",
+    ))
+    m_updated = max(
+        datetime.fromisoformat(mdone_1["updated_at"].replace("Z", "+00:00")),
+        datetime.fromisoformat(mdone_2["updated_at"].replace("Z", "+00:00")),
+    )
+    mold_wm = (m_updated - timedelta(days=7)).astimezone(timezone.utc).isoformat().replace("+00:00", "Z")
+    mstart = (m_updated + timedelta(days=1)).astimezone(timezone.utc).isoformat().replace("+00:00", "Z")
+    mstore = ConsultationStore(str(tmp_path / f"wm-{missing_setup_series}"))
+    mstore.put_meeting_schedule({
+        "tenant_id": TENANT, "persona_id": m_open_1["owner"], "meeting_type": "MT-1",
+        "meeting_series": m_series, "action_review_watermark": mold_wm, "action_review_scan": {},
+    })
+
+    def mrun_once(mid: str, scan_in: dict, wm_in: str | None, *, simulate_missing: bool):
+        def _t(method, url, hdrs, body, **kw):
+            if simulate_missing and method == "GET" and urllib.parse.urlsplit(url).path == f"/api/research/notes/{mn1['artifact_id']}":
+                return 404, {"detail": "simulated missing note"}
+            return transport(method, url, hdrs, body, **kw)
+
+        m = {
+            "tenant_id": TENANT, "meeting_id": mid, "meeting_code": "MT-1",
+            "meeting_type": "MT-1", "meeting_series": m_series,
+            "topic": f"WM {missing_setup_series}", "chair_persona_id": m_open_1["owner"],
+            "trace_id": mid,
+            "participants": [{"persona_id": m_open_1["owner"], "trading": True, "role": "chair"}],
+            "rounds": [], "usage": {"calls": 0},
+            "synthesis": {"summary": "S", "outcome": "completed_no_proposal", "proposals": []},
+            "previous_action_review_at": wm_in,
+            "action_review_scan": scan_in,
+        }
+        read = mo.read_meeting_actions(m, transport=_t)
+        m.update(
+            prior_actions=read["items"],
+            prior_action_evidence=read["evidence"],
+            prior_actions_source={k: v for k, v in read.items() if k not in {"items", "evidence"}},
+        )
+        _close_persona_meeting(store=mstore, meeting=m, spec={"cadence": "weekly"}, memory_url="unused")
+        return read, mstore.get_meeting_schedule(TENANT, m_open_1["owner"], "MT-1", meeting_series=m_series)
+
+    mr1, ms1 = mrun_once("mtg-pool-missing-multi-1", {"started_at": mstart}, mold_wm, simulate_missing=True)
+    assert mr1["pages"]["outstanding"]["has_more"] is True
+    assert mr1["pages"]["reviewed"]["has_more"] is True
+    mrev1 = next(i for i in mr1["items"] if i["state"] == "accepted")
+    assert mrev1["evidence_available"] is False
+    assert mr1["evidence"][0]["status"] == "unavailable"
+    assert ms1["action_review_watermark"] == mold_wm
+    assert ms1["action_review_scan"]["evidence_failed"] is True
+    assert ms1["action_review_scan"]["page_tokens"]["reviewed"]
+    mout_tok = ms1["action_review_scan"]["page_tokens"]["outstanding"]
+    mr2, ms2 = mrun_once("mtg-pool-missing-multi-2", ms1["action_review_scan"], ms1["action_review_watermark"], simulate_missing=True)
+    assert mr2["pages"]["outstanding"]["has_more"] is True
+    mout_tok_2 = mr2["pages"]["outstanding"]["next_page_token"]
+    assert mout_tok_2 and mout_tok_2 != mout_tok
+    assert mr2["pages"]["reviewed"]["has_more"] is False
+    assert mr2["pages"]["reviewed"]["returned"] == 1
+    mrev2 = next(i for i in mr2["items"] if i["state"] == "accepted")
+    assert mrev2["evidence_available"] is True
+    assert mr2["evidence"][0]["status"] == "ok"
+    assert ms2["action_review_watermark"] == mold_wm
+    assert ms2["action_review_scan"]["evidence_failed"] is False
+    assert ms2["action_review_scan"]["started_at"] is None
+    assert ms2["action_review_scan"]["page_tokens"] == {"outstanding": mout_tok_2}
+    # Restore note readability and verify clean 2-meeting pass advances watermark.
+    mrec_start = (m_updated + timedelta(days=2)).astimezone(timezone.utc).isoformat().replace("+00:00", "Z")
+    mrec1, mrs1 = mrun_once(
+        "mtg-pool-missing-multi-rec-1",
+        {**ms2["action_review_scan"], "started_at": mrec_start},
+        ms2["action_review_watermark"],
+        simulate_missing=False,
+    )
+    assert mrec1["pages"]["reviewed"]["has_more"] is True
+    assert next(i for i in mrec1["items"] if i["state"] == "accepted")["evidence_available"] is True
+    assert mrs1["action_review_watermark"] == mold_wm
+    mrec2, mrs2 = mrun_once(
+        "mtg-pool-missing-multi-rec-2",
+        mrs1["action_review_scan"],
+        mrs1["action_review_watermark"],
+        simulate_missing=False,
+    )
+    assert mrec2["pages"]["reviewed"]["has_more"] is False
+    assert next(i for i in mrec2["items"] if i["state"] == "accepted")["evidence_available"] is True
+    assert mrs2["action_review_watermark"] == mrec_start
+
+    # 3. Genuine still-over-8192-B ticket: long acceptance_criterion + 8 notes falls back to evidence_omitted=True.
+    or1, os1, oold_wm, _ostart, _orun_once, oacc_recs, _osub_recs, _onote_ids = _run_series(
+        series_name="pool-omit-criterion",
+        reason="驗" * 8,
+        add_second_page_accepted=False,
+        criterion="條" * 1100,
+        notes_count=8,
+    )
+    assert or1["pages"]["outstanding"]["has_more"] is True
+    assert or1["pages"]["reviewed"]["returned"] == 1
+    orev = next(i for i in or1["items"] if i["state"] == "accepted")
+    assert orev["evidence_omitted"] is True
+    assert orev["evidence_refs"] == []
+    assert orev["evidence_available"] is False
+    assert or1["evidence"] == []
+    assert orev["acceptance_criterion"] == "條" * 1100
+    assert len(json.dumps(orev, ensure_ascii=True).encode()) <= mo.ACTION_SNAPSHOT_MAX_BYTES
+    assert os1["action_review_watermark"] == oold_wm
+    assert os1["action_review_scan"]["page_tokens"]["outstanding"]
+    assert oacc_recs["1"]["meeting_action"]["acceptance_criterion"] == "條" * 1100
+
+    # 4. Clean 8-char control: keeps full reason & evidence_refs, reads 1 note, and advances watermark cleanly.
+    cr1, cs1, _cold_wm, cstart, _crun_once, _cacc_recs, _csub_recs, _cnote_ids = _run_series(
+        series_name="pool-omit-clean", reason="驗" * 8, add_second_page_accepted=False,
+    )
+    assert cr1["pages"]["outstanding"]["has_more"] is True
+    assert cr1["pages"]["reviewed"]["returned"] == 1
+    crev = next(i for i in cr1["items"] if i["state"] == "accepted")
+    assert crev.get("evidence_omitted") is not True
+    assert "reason_omitted" not in crev["review_decision"]
+    assert crev["review_decision"]["reason"] == "驗" * 8
+    assert crev["evidence_available"] is True
+    assert len(cr1["evidence"]) == 1
+    assert cs1["action_review_watermark"] == cstart
+
+
+@pytest.mark.parametrize(
+    "lane,named,chars",
+    [
+        ("submitted", False, 8),
+        ("submitted", False, 1280),
+        ("submitted", True, 1280),
+        ("reviewed", False, 1280),
+        ("outstanding", False, 1280),
+    ],
+)
+def test_projection_overflow_never_starves_following_ticket_real_owner(
+    world, tmp_path, monkeypatch, lane, named, chars
+):
+    """AC2 PG16 regression: oversized first ticket in any lane or named_original never starves second ticket."""
+    from services.consultation.meetings import _close_persona_meeting, _restore_action_review_state
+    from services.consultation.store import ConsultationStore
+
+    monkeypatch.setattr("services.consultation.meetings._write_meeting_memory", lambda **kw: ([], None))
+    transport, calls = _bridge(world[1])
+    store = ConsultationStore(str(tmp_path / f"consult-{lane}-{named}-{chars}"))
+    tickets = []
+    for n, index in enumerate(sorted(["a", "b"], key=lambda i: world[2]._action_digest([TENANT, "mtg-week-47", i]))):
+        p = assignment(index=index)
+        p["description"] = p["meeting_action"]["acceptance_criterion"] = "核" * (chars if not n else 8)
+        p["title"] = p["meeting_action"]["deliverable"]
+        p["meeting_action"]["source_refs"] = ["facts:source"]
+        t = create(world, p)
+        if lane != "outstanding":
+            ref = note(world, t, key=f"note-{index}", body="Series measurement with sources")
+            t = advance(command(world, t, "submit", key=f"submit-{index}", evidence_refs=[ref]))
+            if lane == "reviewed":
+                t = advance(command(
+                    world, t, "accept", key=f"accept-{index}",
+                    actor="consultation-svc", roles=("service",),
+                    reason="Both alternatives measured", review_source="mtg-last",
+                ))
+        tickets.append(t)
+    first, second = tickets
+    assert first["ticket_id"] < second["ticket_id"]
+    prev = "2026-11-01T00:00:00Z"
+    store.put_meeting_schedule({
+        "tenant_id": TENANT, "persona_id": first["owner"], "meeting_type": "MT-1",
+        "meeting_series": SERIES, "action_review_watermark": prev, "action_review_scan": {},
+    })
+    seen: list[list[str]] = []
+    for j in range(4):
+        mid = f"mtg-overflow-reading-{j}"
+        m = {
+            "tenant_id": TENANT, "meeting_id": mid, "meeting_code": "MT-1",
+            "meeting_type": "MT-1", "meeting_series": SERIES,
+            "topic": "monthly outcomes", "chair_persona_id": first["owner"],
+            "trace_id": mid, "participants": [{"persona_id": first["owner"], "trading": True, "role": "chair"}],
+            "rounds": [], "usage": {"calls": 0},
+            "synthesis": {"summary": "Findings", "outcome": "completed_no_proposal", "proposals": []},
+        }
+        if named:
+            m.update(continue_ticket_id=first["ticket_id"], submission_revision=first["revision"])
+        _restore_action_review_state(store, m)
+        view = mo.read_meeting_actions(m, transport=transport)
+        assert set(view["pages"]) == {"outstanding", "submitted", "reviewed"}
+        for item in view["items"]:
+            assert len(json.dumps(item, ensure_ascii=True).encode()) <= mo.ACTION_SNAPSHOT_MAX_BYTES
+        if named:
+            named_receipt = view["named_original"]
+            assert named_receipt["ticket_id"] == first["ticket_id"]
+            assert named_receipt["status"] == "unavailable"
+            assert named_receipt["reason"] == "research_ticket_projection_exceeds_budget"
+            assert not any(i.get("named_original") for i in view["items"])
+        if chars == 1280 and j in (0, 2):
+            assert view["status"] != "ok"
+            assert view["pages"][lane]["status"] == "degraded"
+            assert view["pages"][lane]["reason"] == "research_ticket_projection_exceeds_budget"
+            assert view["pages"][lane]["unread_tickets"] == [{
+                "ticket_id": first["ticket_id"],
+                "state": first["action_state"],
+                "revision": first["revision"],
+                "reason": "research_ticket_projection_exceeds_budget",
+            }]
+        visible = [i for i in view["items"] if lane == "outstanding" or i.get("evidence_available")]
+        seen.append([i["ticket_id"] for i in visible])
+        m.update(
+            prior_actions=view["items"],
+            prior_action_evidence=view["evidence"],
+            prior_actions_source={k: v for k, v in view.items() if k not in ("items", "evidence")},
+        )
+        _close_persona_meeting(store=store, meeting=m, spec={"cadence": "weekly"}, memory_url="unused")
+        saved = store.get_meeting_schedule(TENANT, first["owner"], "MT-1", meeting_series=SERIES)
+        if lane == "reviewed" and chars == 1280:
+            assert saved["action_review_watermark"] == prev
+    assert second["ticket_id"] in seen[1] and second["ticket_id"] in seen[3]
+    if chars == 8:
+        assert first["ticket_id"] in seen[0] and first["ticket_id"] in seen[2]
+    assert all(method == "GET" for method, _path in calls)
+
+
+@pytest.mark.parametrize("chars", [8, 1280, 1600, 2000])
+def test_waited_ticket_overflow_returns_unavailable_real_owner(world, monkeypatch, chars):
+    """AC2 PG16 regression: read_same_meeting_waited_ticket returns unavailable on >8192 B projection."""
+    monkeypatch.setenv("PANTHEON_RESEARCH_JWT_SECRET", "meeting-action-test-only-secret")
+    tr, _calls = _bridge(world[1])
+    p = assignment(index="wait-ovf")
+    p["meeting_action"]["acceptance_criterion"] = "核" * chars
+    t = create(world, p)
+    m = {"tenant_id": TENANT, "meeting_series": SERIES, "meeting_id": t["meeting_action"]["meeting_id"]}
+    tid = t["ticket_id"]
+    for r in range(1, 6):
+        if r % 2:
+            f = note(world, t, key=f"wn-{r}")
+            t = advance(command(world, t, "submit", key=f"ws-{r}", evidence_refs=[f]))
+        else:
+            t = advance(command(
+                world, t, "return", key=f"wr-{r}", actor="consultation-svc", roles=("service",),
+                review_source=f"mtg-old-{r}", reason="Compare independent data",
+            ))
+    assert mo.read_same_meeting_waited_ticket(m, tid, expected_revision=3, transport=tr)["reason"] == "waited_ticket_revision_mismatch"
+    got = mo.read_same_meeting_waited_ticket(m, tid, expected_revision=5, transport=tr)
+    assert got["ticket_id"] == tid and got["revision"] == 5
+    if chars == 8:
+        assert got["status"] == "ok"
+        assert got["snapshot"]["evidence_available"] is True and len(got["evidence_records"]) == 1
+    else:
+        assert got["status"] == "unavailable"
+        assert got["reason"] == "research_ticket_projection_exceeds_budget"
+        assert "snapshot" not in got and "evidence_records" not in got and "evidence_items" not in got
+
+
+@pytest.mark.parametrize("chars", [8, 1280])
+@pytest.mark.parametrize("owner,kind", [("persona-1", "persona"), ("operator", "human")])
+@pytest.mark.parametrize("lost", [False, True])
+def test_large_valid_receipts_and_lost_reply_reconstruct_real_owner(
+    world, tmp_path, monkeypatch, chars, owner, kind, lost
+):
+    """AC2 PG16 regression: verified receipts build bounded downstream without projecting the whole ticket."""
+    from services.consultation.meetings import _validate_adopted_actions
+
+    monkeypatch.setenv("PANTHEON_RESEARCH_JWT_SECRET", "meeting-action-test-only-secret")
+    meeting = {
+        "tenant_id": TENANT,
+        "meeting_id": "mtg-receipt-pg",
+        "meeting_series": dict(SERIES),
+        "participant_action_capabilities": [{
+            "persona_id": owner, "status": "allowed",
+            "can_receive_persona_action": True, "allowed_deliverables": ["research_note"],
+        }],
+    }
+    raw = _adopted("baseline-study", owner, kind, acceptance_criterion="核" * chars)
+    if kind == "human":
+        raw["human_requirement"] = "Please verify findings with the independent operator."
+    actions, _reviews, errors = _validate_adopted_actions({"actions": [raw]}, meeting, {"facts:source"})
+    assert len(actions) == 1 and not errors, errors
+    meeting.update(synthesis={"actions": actions}, action_decision_frozen=True)
+    db = tmp_path / "receipts.json"
+    real, requests = _bridge(world[1])
+    issued: list[str] = []
+
+    def transport(method, *args, **kwargs):
+        code, resp = real(method, *args, **kwargs)
+        if method == "POST":
+            assert code == 200
+            issued.append(resp["ticket_id"])
+            if lost:
+                raise TimeoutError("simulated lost reply after commit")
+        return code, resp
+
+    def send():
+        return mo.dispatch_meeting_actions(copy.deepcopy(meeting), transport=transport, store_path=db)[0]
+
+    first = send()
+    if lost:
+        assert first["state"] == "dispatch_pending" and len(issued) == 1
+        meeting["prior_actions"] = [{"action_id": raw["source_action_id"]}]
+    second = send()
+    third = send()
+    assert len(issued) == 1 and not second.get("dispatch_error") and second.get("ticket_id") == issued[0]
+    assert [m for m, _p in requests] == (["POST", "GET"] if lost else ["POST"])
+    assert second["downstream"] == third["downstream"]
+    assert second["downstream"]["id"] == issued[0] and second["downstream"]["target"] == "research_tickets"
+    persisted = advance(world[1].get(f"{URL}/{issued[0]}", headers=headers()))
+    assert persisted["meeting_action"]["acceptance_criterion"] == raw["acceptance_criterion"]
+    assert persisted["revision"] == 0 and persisted["owner"] == owner
+    if kind == "human":
+        assert persisted["description"] == raw["human_requirement"]
+    with world[2]._tickets_store._connect() as conn:
+        assert conn.execute(f"SELECT count(*) FROM {world[2]._tickets_store.table}").fetchone()[0] == 1
+
+
+@pytest.mark.parametrize("kind", ["persona", "human"])
+def test_excessive_16kib_assignment_rejected_before_adoption_real_owner(world, tmp_path, monkeypatch, kind):
+    """AC2 PG16 regression: >16 KiB assignment is rejected before adoption; compliant sibling dispatches once."""
+    from services.consultation.meetings import _validate_adopted_actions
+
+    monkeypatch.setenv("PANTHEON_RESEARCH_JWT_SECRET", "meeting-action-test-only-secret")
+    tr, _calls = _bridge(world[1])
+    cap = {"persona_id": "persona-1", "status": "allowed",
+           "can_receive_persona_action": True, "allowed_deliverables": ["research_note"]}
+    m = {"tenant_id": TENANT, "meeting_series": dict(SERIES), "meeting_id": "mtg-bulk-check",
+         "participant_action_capabilities": [cap]}
+    act = _adopted("followup", "operator" if kind == "human" else "persona-1", kind, acceptance_criterion="核" * 1600)
+    if kind == "human":
+        act["human_requirement"] = "需" * 1600
+    other = _adopted("next-ok", "persona-1", "persona")
+    actions, _reviews, rejections = _validate_adopted_actions({"actions": [act, other]}, m, {"facts:source"})
+    assert len(actions) == 1 and actions[0]["source_action_id"] == "next-ok"
+    assert rejections == [{"index": 0, "reason": "assignment_exceeds_budget", "source_action_id": "followup"}]
+    m["synthesis"] = {"actions": actions}
+    posted: list[tuple[int, int]] = []
+
+    def transport(method, url, hdrs, body, **kw):
+        status, res = tr(method, url, hdrs, body, **kw)
+        if method == "POST":
+            posted.append((len(json.dumps({**body, "tenant_id": TENANT}).encode()), status))
+        return status, res
+
+    for _ in range(2):
+        got = mo.dispatch_meeting_actions(copy.deepcopy(m), transport=transport, store_path=tmp_path / "transfer.json")
+        assert len(got) == 1 and got[0]["state"] == "open" and not got[0].get("dispatch_error")
+    assert len(posted) == 1 and posted[0][0] <= 16384 and posted[0][1] < 300
+    with world[2]._tickets_store._connect() as conn:
+        assert conn.execute(f"SELECT count(*) FROM {world[2]._tickets_store.table}").fetchone()[0] == 1
+
+
+@pytest.mark.parametrize("char", ["Z", " ", "\t", "\u3000"], ids=["control", "space", "tab", "ideographic"])
+@pytest.mark.parametrize("target", [16383, 16384, 16385])
+def test_assignment_16kib_cutoff_normalization_and_legacy_lost_reply_real_owner(
+    world, monkeypatch, tmp_path, char, target
+):
+    """AC2 PG16 regression: normalized 16 KiB sizing matches Research and replays legacy lost-reply ledgers."""
+    from services.consultation.meetings import _validate_adopted_actions
+
+    monkeypatch.setenv("PANTHEON_RESEARCH_JWT_SECRET", "meeting-action-test-only-secret")
+    payload = "A" * 255 + char + "deliver"
+    more = target - 16384 - (len(json.dumps(char)) - 3) - int(not char.isspace())
+    desc = "需" * 900 + "x" * (760 + more)
+    act = _adopted(
+        "followup", "operator", "human",
+        deliverable=payload, acceptance_criterion="核" * 1550, human_requirement=desc,
+    )
+    m = {"tenant_id": TENANT, "meeting_id": "mtg-boundary", "meeting_series": dict(SERIES), "synthesis": {"actions": [act]}}
+    body = mo.build_meeting_action_ticket_body(act, m)
+    tr, calls = _bridge(world[1])
+    key = f"meeting-action:{TENANT}:mtg-boundary:followup"
+    ledger = tmp_path / "legacy-before.json"
+    mo._DispatchLedger(ledger).put(key, {"request": copy.deepcopy(body)})
+    history: list[tuple[int, str | None]] = []
+
+    def dropped(method, url, hdrs, req_body, **kw):
+        assert method == "POST"
+        code, resp = tr(method, url, hdrs, req_body, **kw)
+        history.append((code, resp.get("ticket_id")))
+        raise TimeoutError("reply not received")
+
+    with pytest.raises(TimeoutError):
+        mo._action_request("POST", "/api/research/tickets", TENANT, body, transport=dropped, key=key)
+    assert len(history) == 1
+    code, tid = history[0]
+    assert code == (200 if target <= 16384 else 400)
+    assert mo._DispatchLedger(ledger).get(key)["request"] == body
+
+    actions, _reviews, rejects = _validate_adopted_actions(m["synthesis"], m, {"facts:source"})
+    retry = mo.dispatch_meeting_actions(copy.deepcopy(m), transport=tr, store_path=ledger)[0]
+    again = mo.dispatch_meeting_actions(copy.deepcopy(m), transport=tr, store_path=ledger)[0]
+    assert retry == again
+    assert mo._DispatchLedger(ledger).get(key)["request"] == body
+    if code == 200:
+        assert tid and retry.get("ticket_id") == tid and retry.get("state") == "open"
+        assert retry.get("dispatch_error") is None
+        assert len(actions) == 1 and not rejects
+        now = advance(world[1].get(f"{URL}/{tid}", headers=headers()))
+        assert now["description"] == desc
+        assert now["meeting_action"]["deliverable"] == payload
+        assert now["meeting_action"]["acceptance_criterion"] == act["acceptance_criterion"]
+        assert len([c for c in calls if c[0] == "POST"]) == 2
+    else:
+        assert not actions and rejects[0]["reason"] == "assignment_exceeds_budget" and not tid
+        assert retry.get("state") == "rejected"
+        assert retry.get("rejection_reason") == "assignment_exceeds_budget"
+        assert retry.get("dispatch_error") is None
+        assert "ticket_id" not in retry
+        assert len([c for c in calls if c[0] == "POST"]) == 1
+    with world[2]._tickets_store._connect() as conn:
+        assert conn.execute(f"SELECT count(*) FROM {world[2]._tickets_store.table}").fetchone()[0] == int(code == 200)
+
+
+@pytest.mark.parametrize("letters,tail", [
+    (8, 0), (1192, 4), (1192, 5), (1192, 6), (1196, 4), (1196, 5), (1196, 6), (1201, 3),
+])
+def test_projected_snapshot_final_flags_and_403_boundary_real_owner(
+    world, monkeypatch, tmp_path, letters, tail
+):
+    """AC2 PG16 regression: final named/evidence_available flags stay <=8192 B without over-reserving."""
+    from services.consultation.meetings import _validate_adopted_actions
+
+    monkeypatch.setenv("PANTHEON_RESEARCH_JWT_SECRET", "meeting-action-test-only-secret")
+    tr, _hits = _bridge(world[1])
+    cap = {
+        "persona_id": "persona-1", "status": "allowed",
+        "can_receive_persona_action": True, "allowed_deliverables": ["research_note"],
+    }
+    m = {"tenant_id": TENANT, "meeting_id": "mtg-bound", "meeting_series": dict(SERIES),
+         "participant_action_capabilities": [cap]}
+    criterion = "核" * letters + "x" * tail
+    raw = _adopted("followup", "persona-1", "persona", deliverable="A" * 200, acceptance_criterion=criterion)
+    actions, _, rejected = _validate_adopted_actions({"actions": [raw]}, m, {"facts:source"})
+    assert len(actions) == 1 and not rejected
+    m["synthesis"] = {"actions": actions}
+    tid = mo.dispatch_meeting_actions(m, store_path=tmp_path / "dispatch.json", transport=tr)[0]["ticket_id"]
+    t = advance(world[1].get(f"{URL}/{tid}", headers=headers()))
+    proof = note(world, t)
+    result = advance(command(world, t, "submit", evidence_refs=[proof]))
+    assert result["revision"] == 1
+
+    def deny_note(method, url, *args, **kw):
+        return (403, {}) if "/notes/" in url else tr(method, url, *args, **kw)
+
+    def _size(obj: Any) -> int:
+        return len(json.dumps(obj, ensure_ascii=True).encode())
+
+    for denied in (False, True):
+        transport = deny_note if denied else tr
+        lanes: dict[str, dict[str, Any]] = {}
+        for named in (False, True):
+            next_m = {"tenant_id": TENANT, "meeting_id": "mtg-next", "meeting_series": dict(SERIES)}
+            if named:
+                next_m.update(continue_ticket_id=tid, submission_revision=1)
+            view = mo.read_meeting_actions(next_m, transport=transport)
+            assert len(view["items"]) == 1
+            lanes["named" if named else "plain"] = view["items"][0]
+        wait = mo.read_same_meeting_waited_ticket(m, tid, expected_revision=1, transport=transport)
+        if wait["status"] == "ok":
+            assert not denied and (letters, tail) <= (1196, 5)
+            lanes["wait"] = wait["snapshot"]
+        else:
+            assert "snapshot" not in wait
+            if denied:
+                assert wait["reason"] != ""
+            else:
+                assert (letters, tail) >= (1196, 6)
+                assert wait["reason"] == "research_ticket_projection_exceeds_budget"
+        for mode, o in lanes.items():
+            assert o["ticket_id"] == tid and o["revision"] == 1 and o["acceptance_criterion"] == criterion
+            assert (mode == "named") == bool(o.get("named_original"))
+            assert _size(o) <= mo.ACTION_SNAPSHOT_MAX_BYTES, (denied, mode, _size(o))
+            if denied:
+                assert o.get("evidence_available") is False
+                if (letters, tail) <= ((1192, 4) if mode == "named" else (1196, 4)):
+                    assert o["evidence_refs"] and o.get("evidence_omitted") is not True
+                else:
+                    assert o.get("evidence_omitted") is True and o["evidence_refs"] == []
+            else:
+                limit = (1192, 5) if mode == "named" else (1196, 5)
+                if (letters, tail) <= limit:
+                    assert o.get("evidence_available") is True and o["evidence_refs"]
+                    if (letters, tail) == limit:
+                        assert _size(o) == mo.ACTION_SNAPSHOT_MAX_BYTES
+                else:
+                    assert o.get("evidence_omitted") is True and o["evidence_refs"] == []
+                    assert o.get("evidence_available") is False
+
+
+@pytest.mark.parametrize("mode", ["short_reason", "long_reason"])
+def test_shared_action_context_budget_nested_source_evidence_real_owner(
+    world, monkeypatch, tmp_path, mode
+):
+    """AC2 PG16 regression: real 524288 B cap with 3 lanes x 8 notes x 8 nested source_evidence entries."""
+    from services.consultation.meetings import _close_persona_meeting, _validate_adopted_actions
+    from services.consultation.store import ConsultationStore
+
+    monkeypatch.setenv("PANTHEON_RESEARCH_JWT_SECRET", "meeting-action-test-only-secret")
+    monkeypatch.setattr("services.consultation.meetings._write_meeting_memory", lambda **kw: ([], None))
+    case_items = [
+        {
+            "item_id": "evidence:" + ("核" * 72) + str(i),
+            "kind": "chair_new_evidence",
+            "excerpt": ("觀測結果" * 90) + str(i),
+        }
+        for i in range(8)
+    ]
+    source_meeting = {
+        "meeting_id": "mtg-week-47",
+        "tenant_id": TENANT,
+        "status": "closed",
+        "meeting_series": dict(SERIES),
+        "case_file": {
+            "case_file_id": "cf-" + ("4" * 30),
+            "digest": "d" * 64,
+            "tenant_id": TENANT,
+            "groups": {"evidence": {"items": case_items}},
+        },
+    }
+    source_refs = [
+        mo.source_identity(mo.public_meeting_source(source_meeting, it["item_id"], TENANT))
+        for it in case_items
+    ]
+    monkeypatch.setattr(mo, "_source_meeting", lambda mid, tenant, cache: source_meeting)
+
+    created = []
+    for idx in range(4):
+        body = assignment(index=f"budget-{idx}")
+        body["meeting_action"]["source_refs"] = [it["item_id"] for it in case_items]
+        created.append(create(world, body))
+    tickets = sorted(created, key=lambda t: t["ticket_id"])
+    t_open, t_ret, t_sub, t_acc = tickets
+
+    tr, calls = _bridge(world[1])
+    store = ConsultationStore(str(tmp_path / f"shared-budget-{mode}"))
+    old_wm = "2026-12-10T00:00:00Z"
+    store.put_meeting_schedule({
+        "tenant_id": TENANT, "persona_id": "persona-1", "meeting_type": "MT-1",
+        "meeting_series": dict(SERIES), "action_review_watermark": old_wm, "action_review_scan": {},
+    })
+    w51 = {
+        "tenant_id": TENANT, "meeting_id": "mtg-w51-budget", "meeting_series": dict(SERIES),
+        "meeting_code": "MT-1", "meeting_type": "MT-1", "topic": "W51",
+        "chair_persona_id": "persona-1", "trace_id": "tr-w51",
+        "participants": [{"persona_id": "persona-1", "trading": True}],
+        "rounds": [], "synthesis": {"summary": "S", "outcome": "completed_no_proposal", "proposals": []},
+    }
+    r51 = mo.read_meeting_actions(w51, transport=tr)
+    assert r51["status"] == "ok" and r51["pages"]["outstanding"]["has_more"] is True
+    out_tok = r51["pages"]["outstanding"]["next_page_token"]
+    assert isinstance(out_tok, str) and out_tok
+    w51.update(
+        prior_actions=r51["items"],
+        prior_action_evidence=r51["evidence"],
+        prior_actions_source={k: v for k, v in r51.items() if k not in {"items", "evidence"}},
+    )
+    _close_persona_meeting(store=store, meeting=w51, spec={"cadence": "weekly"}, memory_url="unused")
+
+    def _submit_eight_notes(ticket: dict, tag: str) -> dict:
+        refs = []
+        for j in range(8):
+            resp = world[1].post(
+                "/api/research/notes",
+                headers=headers("persona-1", ("persona",)),
+                json={
+                    "meeting_ticket_id": ticket["ticket_id"],
+                    "idempotency_key": f"note-{tag}-{j}",
+                    "title": f"Note {tag}-{j}",
+                    "body": f"Verified observation {tag}-{j}",
+                    "source_refs": copy.deepcopy(source_refs),
+                },
+            )
+            assert resp.status_code == 200, resp.text
+            refs.append({"kind": "research_note", "artifact_id": resp.json()["note_id"]})
+        return advance(command(world, ticket, "submit", key=f"submit-{tag}", evidence_refs=refs))
+
+    reason = "Review outcome" if mode == "short_reason" else ("驗" * 1400)
+    t_ret_s = _submit_eight_notes(t_ret, "ret")
+    advance(command(world, t_ret_s, "return", key="return-ret", actor="consultation-svc",
+                    roles=("service",), reason=reason, review_source="mtg-w51-rev"))
+    t_sub_s = _submit_eight_notes(t_sub, "sub")
+    t_acc_s = _submit_eight_notes(t_acc, "acc")
+    advance(command(world, t_acc_s, "accept", key="accept-acc", actor="consultation-svc",
+                    roles=("service",), reason=reason, review_source="mtg-w51-rev"))
+
+    scan_w52 = {
+        "started_at": "2026-12-26T00:00:00Z",
+        "page_tokens": {"outstanding": out_tok},
+        "completed_lanes": ["submitted", "reviewed"] if mode == "short_reason" else [],
+        "evidence_failed": False,
+    }
+    w52 = {
+        "tenant_id": TENANT, "meeting_id": "mtg-w52-budget", "meeting_series": dict(SERIES),
+        "previous_action_review_at": old_wm, "action_review_scan": scan_w52,
+        "meeting_code": "MT-1", "meeting_type": "MT-1", "topic": "W52",
+        "chair_persona_id": "persona-1", "trace_id": "tr-w52",
+        "participants": [{"persona_id": "persona-1", "trading": True}],
+        "rounds": [], "synthesis": {"summary": "S", "outcome": "completed_no_proposal", "proposals": []},
+    }
+    calls_before = len(calls)
+    r52 = mo.read_meeting_actions(w52, transport=tr)
+    gets_w52 = len(calls) - calls_before
+    total_bytes = len(json.dumps(r52, ensure_ascii=True).encode())
+
+    assert gets_w52 <= 30, gets_w52
+    assert total_bytes <= mo._SHARED_ACTION_CONTEXT_BUDGET_BYTES, total_bytes
+    assert r52["status"] == "degraded"
+    by_id = {i["ticket_id"]: i for i in r52["items"]}
+    assert set(by_id) == {t_ret["ticket_id"], t_sub["ticket_id"], t_acc["ticket_id"]}
+    for item in by_id.values():
+        assert len(json.dumps(item, ensure_ascii=True).encode()) <= mo.ACTION_SNAPSHOT_MAX_BYTES
+    assert t_open["ticket_id"] not in by_id
+
+    sub_item = by_id[t_sub["ticket_id"]]
+    assert sub_item["evidence_available"] is True
+    sub_ev = [e for e in r52["evidence"] if e["action_id"] == t_sub["ticket_id"]]
+    assert len(sub_ev) == 8 and all(
+        e["status"] == "ok" and e["source_status"] == "ok" and len(e["source_evidence"]) == 8 and "content" in e
+        for e in sub_ev
+    )
+
+    acc_item = by_id[t_acc["ticket_id"]]
+    assert acc_item["evidence_available"] is False
+    acc_ev = [e for e in r52["evidence"] if e["action_id"] == t_acc["ticket_id"]]
+    assert len(acc_ev) == 8 and all(
+        e["status"] == "unavailable"
+        and e["source_status"] == "unavailable"
+        and e["reason"] == "shared_action_context_byte_budget"
+        and "content" not in e
+        and "source_evidence" not in e
+        for e in acc_ev
+    )
+
+    if mode == "long_reason":
+        assert (by_id[t_ret["ticket_id"]].get("review_decision") or {}).get("reason_omitted") is True
+        assert (acc_item.get("review_decision") or {}).get("reason_omitted") is True
+
+    # Chair can still validate and accept the preserved submitted ticket.
+    w52.update(
+        prior_actions=r52["items"],
+        prior_action_evidence=r52["evidence"],
+        prior_actions_source={k: v for k, v in r52.items() if k not in {"items", "evidence"}},
+    )
+    chair_review = {
+        "action_id": t_sub["ticket_id"],
+        "submitted_revision": t_sub_s["revision"],
+        "decision": "accept",
+        "acceptance_criterion": t_sub_s["meeting_action"]["acceptance_criterion"],
+        "evidence_refs": t_sub_s["evidence_refs"],
+        "reason": "All 8 verified notes satisfy the criterion.",
+    }
+    _, reviews, rejected = _validate_adopted_actions({"actions": [], "action_reviews": [chair_review]}, w52, set())
+    assert len(reviews) == 1 and not rejected
+
+    _close_persona_meeting(store=store, meeting=w52, spec={"cadence": "weekly"}, memory_url="unused")
+    sched52 = store.get_meeting_schedule(TENANT, "persona-1", "MT-1", meeting_series=SERIES)
+    assert sched52["action_review_watermark"] == old_wm
+    assert sched52["action_review_scan"] == {}
+    assert r52["pages"]["reviewed"]["has_more"] is False
+
+
+@pytest.mark.parametrize("target_bytes", [524287, 524288, 524289, 524294])
+def test_shared_action_context_budget_status_bytes_exact_boundary_real_owner(
+    world, monkeypatch, target_bytes
+):
+    """AC2 PG16 regression: real 524288 B cap accounts for 'ok'->'degraded' (+6 B) across exact boundaries."""
+    monkeypatch.setenv("PANTHEON_RESEARCH_JWT_SECRET", "meeting-action-test-only-secret")
+    case_items = [
+        {
+            "item_id": "evidence:" + ("核" * 72) + str(i),
+            "kind": "chair_new_evidence",
+            "excerpt": ("觀測結果" * 90) + str(i),
+        }
+        for i in range(8)
+    ]
+    source_meeting = {
+        "meeting_id": "mtg-week-47",
+        "tenant_id": TENANT,
+        "status": "closed",
+        "meeting_series": dict(SERIES),
+        "case_file": {
+            "case_file_id": "cf-" + ("4" * 30),
+            "digest": "d" * 64,
+            "tenant_id": TENANT,
+            "groups": {"evidence": {"items": case_items}},
+        },
+    }
+    source_refs = [
+        mo.source_identity(mo.public_meeting_source(source_meeting, it["item_id"], TENANT))
+        for it in case_items
+    ]
+    monkeypatch.setattr(mo, "_source_meeting", lambda mid, tenant, cache: source_meeting)
+
+    def _run_series(subject_ref: str, extra: int) -> dict:
+        ser = {"meeting_type": "MT-1", "subject_ref": subject_ref}
+        tr, _calls = _bridge(world[1])
+        created = []
+        for idx in range(4):
+            body = assignment(index=f"sb-{subject_ref}-{idx}")
+            body["meeting_action"]["subject_ref"] = subject_ref
+            body["meeting_action"]["source_refs"] = [it["item_id"] for it in case_items]
+            created.append(create(world, body))
+        tickets = sorted(created, key=lambda t: t["ticket_id"])
+        prev = mo.read_meeting_actions(
+            {"tenant_id": TENANT, "meeting_id": "mtg-w51", "meeting_series": ser},
+            transport=tr,
+        )
+        cursor = prev["pages"]["outstanding"]["next_page_token"]
+        assert cursor
+        for n_ticket, t in enumerate(tickets[1:]):
+            notes = []
+            for i in range(8):
+                pad = "a" * (extra // 16 + int(n_ticket * 8 + i < extra % 16))
+                resp = world[1].post(
+                    "/api/research/notes",
+                    headers=headers("persona-1", ("persona",)),
+                    json={
+                        "meeting_ticket_id": t["ticket_id"],
+                        "idempotency_key": f"sb-{subject_ref}-{n_ticket}-{i}",
+                        "title": "Measured",
+                        "body": f"Compare alternatives {n_ticket}-{i} under independent scenarios.{pad}",
+                        "source_refs": copy.deepcopy(source_refs),
+                    },
+                )
+                assert resp.status_code == 200, resp.text
+                notes.append({"kind": "research_note", "artifact_id": resp.json()["note_id"]})
+            sub = advance(command(world, t, "submit", key=f"sub-{subject_ref}-{n_ticket}", evidence_refs=notes))
+            action = {0: "return", 1: None, 2: "accept"}[n_ticket]
+            if action:
+                advance(command(
+                    world, sub, action, actor="consultation-svc", roles=("service",),
+                    key=f"rev-{subject_ref}-{n_ticket}", review_source="mtg-judge", reason="Review outcome",
+                ))
+        return mo.read_meeting_actions(
+            {
+                "tenant_id": TENANT,
+                "meeting_id": "mtg-w52",
+                "meeting_series": ser,
+                "action_review_scan": {
+                    "started_at": prev["scan"]["started_at"],
+                    "page_tokens": {"outstanding": cursor},
+                    "completed_lanes": ["submitted", "reviewed"],
+                },
+            },
+            transport=tr,
+        )
+
+    base = _run_series("pool:p1", 0)
+    assert base["status"] == "degraded"
+    base_sz = len(json.dumps(base, ensure_ascii=True).encode())
+    # subject_ref length stays identical ("pool:p1" vs "pool:p2") so byte delta equals extra exactly.
+    extra = target_bytes - base_sz
+    got = _run_series("pool:p2", extra)
+    sz = len(json.dumps(got, ensure_ascii=True).encode())
+    assert sz <= mo._SHARED_ACTION_CONTEXT_BUDGET_BYTES, (target_bytes, sz)
+    assert got["status"] == "degraded"
+    by_state = {i["state"]: i for i in got["items"]}
+    assert set(by_state) == {"returned", "submitted", "accepted"}
+    assert by_state["accepted"]["evidence_available"] is False
+    assert by_state["submitted"]["evidence_available"] is True
+    sub_ev = [r for r in got["evidence"] if r["action_id"] == by_state["submitted"]["ticket_id"]]
+    assert len(sub_ev) == 8 and all(r["status"] == "ok" and r.get("content") for r in sub_ev)
+    ret_ev = [r for r in got["evidence"] if r["action_id"] == by_state["returned"]["ticket_id"]]
+    if target_bytes <= 524288:
+        assert sz == target_bytes
+        assert by_state["returned"]["evidence_available"] is True
+        assert len(ret_ev) == 8 and all(r["status"] == "ok" and r.get("content") for r in ret_ev)
+    else:
+        assert by_state["returned"]["evidence_available"] is False
+        assert all(r["status"] == "unavailable" and r["reason"] == "shared_action_context_byte_budget" for r in ret_ev)

@@ -1240,28 +1240,43 @@ def test_lifespan_background_loop_promotes_when_worker_session_appears_later(mon
 
         async def drive():
             # Drive the lifespan scope through the real middleware stack.
+            loop = asyncio.get_running_loop()
             queue: asyncio.Queue = asyncio.Queue()
             sent: list = []
+            startup_complete = asyncio.Event()
+            promoted = asyncio.Event()
+            real_pass = _persona_service_module._reconcile_persona_provisioning_pass
+
+            def pass_notifying_promotion():
+                result = real_pass()
+                if _state.read_store.get_persona(persona_id)["lifecycle_state"] == "paper_running":
+                    loop.call_soon_threadsafe(promoted.set)
+                return result
+
+            monkeypatch.setattr(
+                _persona_service_module,
+                "_reconcile_persona_provisioning_pass",
+                pass_notifying_promotion,
+            )
 
             async def receive():
                 return await queue.get()
 
             async def send(message):
                 sent.append(message["type"])
+                if message["type"] == "lifespan.startup.complete":
+                    startup_complete.set()
 
             task = asyncio.create_task(app({"type": "lifespan", "asgi": {}}, receive, send))
+            task.add_done_callback(lambda _t: (startup_complete.set(), promoted.set()))
             await queue.put({"type": "lifespan.startup"})
-            for _ in range(100):
-                if "lifespan.startup.complete" in sent:
-                    break
-                await asyncio.sleep(0.05)
+            await asyncio.wait_for(startup_complete.wait(), timeout=30.0)
+            if task.done() and "lifespan.startup.complete" not in sent:
+                await task
             assert "lifespan.startup.complete" in sent
-            for _ in range(120):
-                if _state.read_store.get_persona(persona_id)["lifecycle_state"] == "paper_running":
-                    break
-                await asyncio.sleep(0.1)
+            await asyncio.wait_for(promoted.wait(), timeout=30.0)
             await queue.put({"type": "lifespan.shutdown"})
-            await task
+            await asyncio.wait_for(task, timeout=30.0)
 
         asyncio.run(drive())
 
@@ -1297,15 +1312,27 @@ class _Resp:
 class _FakePersonaOwnerHttp:
     """Persona owner HTTP double with the real same-state/undeclared guard."""
 
-    def __init__(self, persona_id: str, *, barrier: Optional[threading.Barrier] = None) -> None:
+    def __init__(
+        self,
+        persona_id: str,
+        *,
+        barrier: Optional[threading.Barrier] = None,
+        barrier_timeout: float = 30.0,
+    ) -> None:
         self.persona_id = persona_id
         self.lock = threading.Lock()
         self.state = "draft"
         self.metadata: Dict[str, Any] = {}
         self.lifecycle_ok = 0
         self.lifecycle_rejected = 0
+        self.lifecycle_patch_calls = 0
         self.barrier = barrier
+        self.barrier_timeout = barrier_timeout
         self.force_reject_with_state: Optional[str] = None
+
+    def lifecycle_patch_count(self) -> int:
+        with self.lock:
+            return self.lifecycle_patch_calls
 
     def _persona(self) -> Dict[str, Any]:
         return {
@@ -1327,8 +1354,10 @@ class _FakePersonaOwnerHttp:
             with self.lock:
                 return _Resp(self._persona())
         if path.endswith("/lifecycle"):
+            with self.lock:
+                self.lifecycle_patch_calls += 1
             if self.barrier is not None:
-                self.barrier.wait(timeout=10)
+                self.barrier.wait(timeout=self.barrier_timeout)
             with self.lock:
                 target = body["target_state"]
                 if self.force_reject_with_state is not None:
@@ -1397,6 +1426,18 @@ def test_terminal_transition_propagates_rejection_when_not_the_race() -> None:
         port.update_persona("p1", lifecycle_state="paper_running", metadata={})
 
 
+def test_terminal_transition_skips_lifecycle_patch_when_owner_already_terminal() -> None:
+    owner = _FakePersonaOwnerHttp("p1")
+    owner.state = "research_only"
+    port = _http_port(owner)
+    result = port.update_persona("p1", lifecycle_state="paper_running", metadata={"k": "v"})
+    assert result is not None and result["lifecycle_state"] == "research_only"
+    assert owner.metadata["k"] == "v"
+    assert owner.lifecycle_patch_calls == 0
+    assert owner.lifecycle_ok == 0
+    assert owner.lifecycle_rejected == 0
+
+
 def test_route_returns_200_when_owner_rejects_same_state_transition() -> None:
     with tempfile.TemporaryDirectory() as td:
         client = _fresh_client(td)
@@ -1421,34 +1462,102 @@ def test_route_returns_200_when_owner_rejects_same_state_transition() -> None:
         assert _state.read_store.get_persona(persona_id)["lifecycle_state"] == "paper_running"
 
 
-def test_route_and_background_pass_race_to_terminal_write_without_error() -> None:
+def _run_route_and_background_terminal_write_race(
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    key: str,
+    before_route: Optional[Any] = None,
+    before_background: Optional[Any] = None,
+    barrier_timeout: float = 30.0,
+    join_timeout: float = 60.0,
+) -> None:
     with tempfile.TemporaryDirectory() as td:
         client = _fresh_client(td)
-        persona_id, data, meta = _create_persona(client, "idem-race")
+        persona_id, data, meta = _create_persona(client, key)
         _install_authoritative_readback(
             persona_id=persona_id,
             plan_id=data["deploymentPlanId"],
             saga_id=meta["deployment_saga_id"],
             persona_capital_binding_id=meta["persona_capital_binding_id"],
         )
-        owner = _FakePersonaOwnerHttp(persona_id, barrier=threading.Barrier(2))
+        barrier = threading.Barrier(2)
+        owner = _FakePersonaOwnerHttp(
+            persona_id, barrier=barrier, barrier_timeout=barrier_timeout
+        )
         recorder = _RaiseRecordingPort(_http_port(owner))
         _state.http_owner = recorder
         out: Dict[str, Any] = {}
 
+        # Coordinate pre-write entry so neither controller exits before the
+        # concurrent PATCH /lifecycle race (via ledger overlay short-circuit
+        # or store lease busy dropout).
+        bg_entered_eval = threading.Event()
+        bg_exited_before_eval = threading.Event()
+        checkpoint_lock = threading.Lock()
+        bg_thread_id: Dict[str, Optional[int]] = {"ident": None}
+        real_eval = _persona_service_module._evaluate_persona_provisioning_status
+        real_checkpoint = _persona_service_module._checkpoint_persona_provisioning_readback
+
+        def synchronized_eval(*args: Any, **kwargs: Any) -> Any:
+            if threading.get_ident() == bg_thread_id["ident"]:
+                bg_entered_eval.set()
+            return real_eval(*args, **kwargs)
+
+        def synchronized_checkpoint(*args: Any, **kwargs: Any) -> Any:
+            if threading.get_ident() != bg_thread_id["ident"]:
+                if not bg_entered_eval.wait(timeout=barrier_timeout):
+                    barrier.abort()
+                    raise TimeoutError(
+                        "background reconciler did not enter evaluation before timeout"
+                    )
+                if bg_exited_before_eval.is_set():
+                    barrier.abort()
+                    raise RuntimeError(
+                        "background reconciler exited before entering evaluation"
+                    )
+            with checkpoint_lock:
+                return real_checkpoint(*args, **kwargs)
+
+        monkeypatch.setattr(
+            _persona_service_module,
+            "_evaluate_persona_provisioning_status",
+            synchronized_eval,
+        )
+        monkeypatch.setattr(
+            _persona_service_module,
+            "_checkpoint_persona_provisioning_readback",
+            synchronized_checkpoint,
+        )
+
         def route() -> None:
             try:
+                if before_route is not None:
+                    before_route()
                 out["route"] = client.post(
                     f"/bff/personas/{persona_id}/provisioning/reconcile", headers=HEADERS
                 )
             except BaseException as exc:  # noqa: BLE001
                 out["route_error"] = exc
+                barrier.abort()
+            finally:
+                if owner.lifecycle_patch_count() < 2:
+                    barrier.abort()
 
         def background() -> None:
+            bg_thread_id["ident"] = threading.get_ident()
             try:
+                if before_background is not None:
+                    before_background()
                 out["bg"] = _persona_service_module._reconcile_persona_provisioning_once()
             except BaseException as exc:  # noqa: BLE001
                 out["bg_error"] = exc
+                barrier.abort()
+            finally:
+                if not bg_entered_eval.is_set():
+                    bg_exited_before_eval.set()
+                    bg_entered_eval.set()
+                if owner.lifecycle_patch_count() < 2:
+                    barrier.abort()
 
         previous = _persona_service_module._composed_persona_service
         try:
@@ -1459,20 +1568,48 @@ def test_route_and_background_pass_race_to_terminal_write_without_error() -> Non
                 get_write_owner=lambda: _persona_service_module.persona_write_owner,
                 get_command_store=lambda: None,
             )
-            threads = [threading.Thread(target=route), threading.Thread(target=background)]
+            threads = [
+                threading.Thread(target=route, name="route"),
+                threading.Thread(target=background, name="background"),
+            ]
             for t in threads:
                 t.start()
             for t in threads:
-                t.join(30)
+                t.join(join_timeout)
+                assert not t.is_alive(), f"thread {t.name} timed out after {join_timeout}s"
         finally:
             _persona_service_module._composed_persona_service = previous
             _state.http_owner = None
         assert "route_error" not in out and "bg_error" not in out, out
         assert out["route"].status_code == 200, out["route"].text
+        assert out["bg"] == 1, out
         assert recorder.errors == []
         assert owner.state == "research_only"
         assert owner.lifecycle_ok == 1
+        assert owner.lifecycle_rejected == 1
+        assert owner.lifecycle_patch_count() == 2
         assert _state.read_store.get_persona(persona_id)["lifecycle_state"] == "paper_running"
+
+
+def test_route_and_background_pass_race_to_terminal_write_without_error(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _run_route_and_background_terminal_write_race(monkeypatch, key="idem-race")
+
+
+@pytest.mark.parametrize("delayed_side", ["route", "background"])
+def test_route_and_background_pass_race_handles_delayed_peer_start(
+    monkeypatch: pytest.MonkeyPatch,
+    delayed_side: str,
+) -> None:
+    import time
+
+    _run_route_and_background_terminal_write_race(
+        monkeypatch,
+        key=f"idem-race-delay-{delayed_side}",
+        before_route=(lambda: time.sleep(0.2)) if delayed_side == "route" else None,
+        before_background=(lambda: time.sleep(0.2)) if delayed_side == "background" else None,
+    )
 
 
 # --- BFF-PERSONA-PAPER-ADVISORY-20261106 ---

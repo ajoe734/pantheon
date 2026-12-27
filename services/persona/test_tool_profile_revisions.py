@@ -57,7 +57,7 @@ from services.persona.write_owner import (
 _ADAPTER_DIR = str(Path(__file__).resolve().parents[1] / "openclaw-gateway-adapter")
 if _ADAPTER_DIR not in sys.path:
     sys.path.insert(0, _ADAPTER_DIR)
-from persona_tool_broker import BrokerConfig, PersonaToolBroker  # noqa: E402
+from persona_tool_broker import MCP_CONTRACTS, BrokerConfig, PersonaToolBroker  # noqa: E402
 
 
 JWT_SECRET = "test-p1b-jwt-secret-0123456789abcdef"
@@ -441,6 +441,15 @@ def _make_grant_scope(
         "server_id": "openclaw-gateway-core",
         "data_classes": ["market_ohlcv"],
         "read_write_behavior": "read_only",
+    }
+
+
+def _current_mcp_grant_scope(req_rec: dict[str, Any], tool: str) -> dict[str, Any]:
+    server, version, digest = MCP_CONTRACTS[tool]
+    return {
+        **_make_grant_scope(req_rec, tools=[tool], tool_version=version),
+        "server_id": server,
+        "schema_digest": digest,
     }
 
 
@@ -1608,7 +1617,7 @@ def test_r3_p1b_strict_allowlist_capability_binding_and_lifecycle_repros(
     # 6. Post-sync Governance outage reconciles Gateway back to owner's previous active revision!
     req_po = _submit("r3-po-1", "market_data_get_snapshot", reason="Need governed market snapshot.")
     assert _approve_in_governance(
-        env, req_po, grant_scope=_make_grant_scope(req_po, tools=["market_data_get_snapshot"])
+        env, req_po, grant_scope=_current_mcp_grant_scope(req_po, "market_data_get_snapshot")
     ).status_code == 200
     pre_po_active = sync_c2.json()["active_revision"]
     r_po_id = _apply(req_po, pre_po_active, "r3-po-a1").json()["revision_id"]
@@ -3417,7 +3426,7 @@ def test_p03_inherited_terminal_bypass_rollback_retry_apply_and_chain_invalidati
     req_owner = env["profile_owner"].requests
     orig_syncer = env["profile_owner"]._gateway_syncer
 
-    def _create_and_approve(tool_name: str, tool_ver: str, run_ref: str, idem: str) -> tuple[str, str]:
+    def _create_and_approve(tool_name: str, tool_ver: str | None, run_ref: str, idem: str) -> tuple[str, str]:
         body = _valid_tcr_body(
             gap_type="existing_tool_permission",
             requested_op=tool_name,
@@ -3432,7 +3441,8 @@ def test_p03_inherited_terminal_bypass_rollback_retry_apply_and_chain_invalidati
         )
         assert tcr.status_code == 201, tcr.text
         tcr_doc = tcr.json()
-        gs = _make_grant_scope(tcr_doc, tools=[tool_name], tool_version=tool_ver)
+        gs = (_current_mcp_grant_scope(tcr_doc, tool_name) if tool_ver is None
+              else _make_grant_scope(tcr_doc, tools=[tool_name], tool_version=tool_ver))
         gs["data_classes"] = ["market_daily"]
         assert _approve_in_governance(env, tcr_doc, grant_scope=gs).status_code == 200
         return tcr_doc["request_id"], tcr_doc["governance_decision_id"]
@@ -3544,7 +3554,7 @@ def test_p03_inherited_terminal_bypass_rollback_retry_apply_and_chain_invalidati
     assert rev_b2_ok
 
     # Subcase C: Gateway TimeoutError (lost response after Gateway write) when A became terminal during B sync.
-    req_a3, dec_a3 = _create_and_approve("pricing_run_analytics", "1.0.0", "ptr-byp-a3", "p03-byp-a3")
+    req_a3, dec_a3 = _create_and_approve("pricing_run_analytics", None, "ptr-byp-a3", "p03-byp-a3")
     req_b3, dec_b3 = _create_and_approve("tool_search", "1.0.0", "ptr-byp-b3", "p03-byp-b3")
     # Clear pending rev_b2_ok first by bypassing req_b2? Better: sync onto clean base via rollback first.
     rb_clean = env["profile_owner"].rollback_to_safe_revision(
@@ -5264,7 +5274,7 @@ def test_v3_r4_daily_offer_after_profile_transition(tmp_path, monkeypatch, trans
         assert result.status_code == 201, result.text
         req = result.json()
         decision = req["governance_decision_id"]
-        assert _approve_in_governance(env, req, grant_scope=_make_grant_scope(req, tools=[tool])).status_code == 200
+        assert _approve_in_governance(env, req, grant_scope=_current_mcp_grant_scope(req, tool)).status_code == 200
         applied, _ = owner.apply_approved_decision(
             **write, request_id=req["request_id"], decision_id=decision, expected_base_revision=base,
         )

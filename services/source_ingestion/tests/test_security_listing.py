@@ -2,15 +2,20 @@
 from __future__ import annotations
 
 import json
+import subprocess
+import sys
+from datetime import date, timedelta
 from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
 
 from services.source_ingestion.connectors import SourceConnector, SourceRecord
+from services.source_ingestion.connectors.taiwan_official import governed_taiwan_calendar_evidence
 from services.source_ingestion.market_data_storage import MarketDataStorageWriter
 from services.source_ingestion.security_listing import (
     ListingFilter, ListingParseError, ListingState, ListingUnavailable, bare_symbol, parse_isin_page, refresh_listing,
+    trading_sessions_between,
 )
 
 FIX = Path(__file__).parent / "fixtures" / "security_listing"
@@ -110,6 +115,39 @@ def test_fail_closed_status_and_no_expiry_while_unreadable():
     s.allowlist["030001"]["is_warrant"] = True
     assert "030001" in s.expired_warrants("2026-11-16")
     assert s.expired_warrants("2026-11-18") == frozenset()
+
+
+def test_listing_ages_match_every_governed_date_and_count_unknown_weekdays():
+    start, end = date(2026, 2, 11), date(2027, 12, 31)
+    expected = 0
+    for offset in range((end - start).days + 1):
+        day = start + timedelta(days=offset)
+        evidence = governed_taiwan_calendar_evidence(venue="TWSE", trade_date=day.isoformat())
+        assert evidence, day
+        session = day.weekday() < 5 and day.isoformat() not in evidence["holidays"]
+        assert trading_sessions_between(day - timedelta(days=1), day) == int(session), day
+        expected += session
+    assert trading_sessions_between(start - timedelta(days=1), end) == expected
+    assert trading_sessions_between(end, start) == trading_sessions_between(end, end) == 0
+    assert governed_taiwan_calendar_evidence(venue="TWSE", trade_date="2025-12-25") is None
+    assert ListingState(last_success_date="2025-12-24").staleness_days("2025-12-25") == 1
+
+
+def test_standalone_collector_counts_weekdays_without_source_package(tmp_path):
+    # Test both Collector loader paths with no installed services package.
+    module = Path(__file__).parents[1] / "security_listing.py"
+    dest = tmp_path / "services" / "source_ingestion" / module.name
+    dest.parent.mkdir(parents=True)
+    dest.write_bytes(module.read_bytes())
+    subprocess.run([sys.executable, "-IS", "-c", """
+import sys
+sys.path[:0] = [".", "services/source_ingestion"]
+import security_listing
+from services.source_ingestion import security_listing as packaged
+for module in (security_listing, packaged):
+    state = module.ListingState(last_success_date="2026-12-24")
+    assert state.staleness_days("2026-12-28") == 2
+"""], cwd=tmp_path, check=True, timeout=10)
 
 
 def test_refresh_failure_keeps_previous_allowlist(tmp_path):

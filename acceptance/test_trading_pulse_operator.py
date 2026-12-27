@@ -6,6 +6,7 @@ import importlib.util
 from importlib.machinery import SourceFileLoader
 import io
 import json
+import math
 import os
 import subprocess
 from pathlib import Path
@@ -1385,3 +1386,87 @@ def test_only_the_reconciling_ledger_sample_supplies_cash_for_the_open_book_day(
         sample(other, 50000.0, valuation_method="net_ledger_pnl")])
     group, = pnl_groups([other, open_book])
     assert group["value"] == 3.0
+
+
+def test_pnl_groups_member_runtime_ids_reproduces_root_52054260720_and_preserves_legacy_default():
+    root_rows = (
+        ("p1", "rt-3252fa75", -588.75, "2026-11-10T07:01:47Z", "2026-12-07T23:35:59Z"),
+        ("p2", "rt-ad81501b", 1905.276509249985, "2026-11-10T07:01:48Z", "2026-12-07T23:35:59Z"),
+        ("p3", "rt-3b65a843", 16661.588125, "2026-11-10T07:01:46Z", "2026-12-17T23:35:23Z"),
+    )
+    assert math.isclose(sum(r[2] for r in root_rows), 17978.114634249985, rel_tol=0, abs_tol=1e-12)
+    facts = []
+    for pid, rid, pnl, start, end in root_rows:
+        fact = _book(pid, pnl, start, end)
+        fact["raw"]["runtime_id"] = rid
+        facts.append(fact)
+
+    default_group, = _oracle_and_bff_groups(facts)
+    assert "member_runtime_ids" not in default_group
+
+    with_members, = pnl_groups(facts, include_members=True)
+    assert with_members["period"] == "2026-11-10T07:01:46Z"
+    assert with_members["period_start_at"] == "2026-11-10T07:01:46Z"
+    assert with_members["period_end_at"] == "2026-12-17T23:35:23Z"
+    assert with_members["as_of"] == "2026-12-17T23:35:23Z"
+    assert with_members["value"] == pytest.approx(17978.114634249985, rel=0, abs=1e-12)
+    assert with_members["covered_persona_count"] == 3
+    assert with_members["eligible_persona_count"] == 3
+    assert with_members["member_runtime_ids"] == ["rt-3252fa75", "rt-3b65a843", "rt-ad81501b"]
+
+    # Reversed order and duplicate runtime_id still yield unique sorted member_runtime_ids;
+    # top-level fact["runtime_id"] takes precedence when raw omits runtime_id.
+    reversed_with_dup = []
+    for fact in reversed(facts):
+        no_raw_rid = copy.deepcopy(fact)
+        rid = no_raw_rid["raw"].pop("runtime_id")
+        no_raw_rid["runtime_id"] = rid
+        reversed_with_dup.append(no_raw_rid)
+    dup = copy.deepcopy(reversed_with_dup[0])
+    dup["raw"]["pnl"] = 0.0
+    reversed_with_dup.append(dup)
+    deduped, = pnl_groups(reversed_with_dup, include_members=True)
+    assert deduped["member_runtime_ids"] == ["rt-3252fa75", "rt-3b65a843", "rt-ad81501b"]
+
+
+def test_pnl_groups_member_runtime_ids_includes_scoped_missing_pnl_member_without_inflating_coverage():
+    b1 = _book("p1", 100.0, "2026-11-10T07:01:47Z", "2026-12-07T23:35:59Z")
+    b2 = _book("p2", 200.0, "2026-11-10T07:01:48Z", "2026-12-17T23:35:23Z")
+    b3 = _book("p3", None, "2026-11-09T00:00:00Z", "2026-12-10T00:00:00Z", cash=100000.0)
+    b3["raw"].update(portfolio_value=100000.0)
+    b4_stale = _book("p4", 500.0, "2026-11-01T00:00:00Z", "2026-12-17T23:35:23Z")
+    b4_stale["raw"]["staleness"] = {"is_stale": True}
+    facts = [b1, b2, b3, b4_stale]
+
+    default_group, = pnl_groups(facts)
+    assert "member_runtime_ids" not in default_group
+
+    group, = pnl_groups(facts, include_members=True)
+    assert group["member_runtime_ids"] == ["r-p1", "r-p2", "r-p3"]
+    assert group["period_start_at"] == "2026-11-09T00:00:00Z"
+    assert group["period_end_at"] == "2026-12-17T23:35:23Z"
+    assert group["value"] == pytest.approx(300.0)
+    assert group["covered_persona_count"] == 2
+    assert group["eligible_persona_count"] == 4
+
+
+def test_pnl_groups_member_runtime_ids_respects_open_day_scope_and_omits_non_ledger_groups():
+    start = "2026-11-10T07:01:46Z"
+    facts = [
+        _book("p1", 1.0, start, "2026-12-23T17:00:00Z", cash=50000.0),
+        _book("p2", 2.0, start, "2026-12-24T05:30:00Z", cash=50000.0),
+        _book("p3", 4.0, start, "2026-12-23T05:30:00Z", cash=50000.0),
+        _book("p4", 8.0, start, "2026-12-01T05:30:00Z"),
+        _book("p5", 16.0, start, "2026-12-24T05:30:00Z", currency="USD"),
+        _book("p6", 32.0, start, "2026-12-24T05:30:00Z", stage="live"),
+        _book("p7", 64.0, start, "2026-12-24T05:30:00Z", definition="net_ledger_pnl"),
+        _book("p8", 128.0, "2026-11-11T00:00:00Z", "2026-12-24T05:30:00Z", definition="net_ledger_pnl"),
+    ]
+    groups = pnl_groups(facts, include_members=True)
+    by_value = {g["value"]: g for g in groups}
+    assert by_value[11.0]["member_runtime_ids"] == ["r-p1", "r-p2", "r-p4"]
+    assert by_value[4.0]["member_runtime_ids"] == ["r-p3"]
+    assert by_value[16.0]["member_runtime_ids"] == ["r-p5"]
+    assert by_value[32.0]["member_runtime_ids"] == ["r-p6"]
+    assert "member_runtime_ids" not in by_value[64.0]
+    assert "member_runtime_ids" not in by_value[128.0]
