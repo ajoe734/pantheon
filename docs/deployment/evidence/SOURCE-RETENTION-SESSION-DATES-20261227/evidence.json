@@ -1,0 +1,137 @@
+{
+  "task_id": "SOURCE-RETENTION-SESSION-DATES-20261227",
+  "work_package": "RC3 WP3.1 market data retention sweeper",
+  "scope": "Offline deterministic verification on disposable stores. No hosted data access, deploy, trading action or change to enforcement.",
+  "baseline": {
+    "git_commit": "0e15db92e5c1750ccb15c51560272dcc998d0533",
+    "replay": "Saved a local ListingState dated 2026-12-24 and a report with the same run_date. On 2026-12-28 HostedListing.health returned stale_ok with age 2, RetentionSweeper._read_listing rejected it as 2 trading days old and health raised retention_not_run_for_2_trading_days.",
+    "governed_chip_session_day_dec_25_through_29": [
+      false,
+      false,
+      false,
+      true,
+      true
+    ]
+  },
+  "calendar": {
+    "source": "Source chip_publication_schedule.governed_chip_session_day with the existing digest-checked local TWSE evidence. The count excludes the start, includes the end and counts weekdays with missing evidence conservatively.",
+    "range_inclusive": [
+      "2026-02-11",
+      "2027-12-31"
+    ],
+    "daily_checks": 689,
+    "open": 456,
+    "weekend": 196,
+    "weekday_closures": 37,
+    "dates_by_evidence_version": {
+      "twse-2026-lny-v1": 13,
+      "twse-2026-schedule-v1": 300,
+      "twse-2026-emergency-closure-20261023-v2": 7,
+      "twse-2026-2027-year-boundary-v1": 4,
+      "twse-2027-schedule-v1": 365
+    },
+    "cost": "One date walk per count, independent of listing row count. Two consecutive full-range counts in a fresh process returned 456 each. The first had 689 cache misses and the second had 689 hits with no additional misses. No downloads.",
+    "collector": "The tracked vendor file is byte-identical. When loaded by path or as a namespace package with no Source calendar module, it counts weekdays. Tests isolate both layouts under Python -IS. Calendar validation errors propagate."
+  },
+  "configured_path": {
+    "wiring": "The observability router authenticates first, checks the cached session verdict using the sweeper's Taipei clock, then delegates eligible dates to run_if_due. Its trading_days_between injection is the same trading_sessions_between default used for listing age and expiry. An explicitly supplied listing counter still takes priority.",
+    "isolated_default": "A directly constructed RetentionSweeper without trading_days_between still counts weekdays and its run_if_due only skips weekends. The closure guard belongs to the hosted router. Neither retention.py nor the controller changed.",
+    "fixture": "Temporary SourceIngestionRuntime, TestClient, real security-listing.jsonl, PinSource.from_env, daily bars and lineage, dual snapshot store. Test clocks vary the Taipei date. The previous report is dated Dec 24.",
+    "dec_25_to_27": "Unauthorized requests returned 401. Authorized requests returned not_a_trading_day, kept the previous report and counted zero sessions.",
+    "dec_28": "One session, fresh, no alarm. One expired warrant, one pinned run kept. Would remove one unpinned bar and one snapshot row. No store deletions, rewritten partitions or changes to bar files. The snapshot remained readable. A second call returned already_ran_today without replacing the report.",
+    "dec_29_without_intervening_run": "Two sessions, retention_not_run_for_2_trading_days. Listing age 2 blocks daily bars, snapshot and warrant expiry. Listing collection still allows age 3 and refuses age 4.",
+    "missing_inputs": "An unreadable or missing listing blocked listing-dependent steps. Unconfigured pins blocked the entire sweep including keyed data.",
+    "guards": "Existing dry_run default, 20% delete-share limit, two-session alarm and listing thresholds unchanged.",
+    "probe": "Existing retention and snapshot checks ran on local results. The separate acceptance suite exercises the read-only probe on loopback. Hosted acceptance remains separate."
+  },
+  "manifest_sync_required": true,
+  "runtime_budget": {
+    "registered_writer": "Existing retention-last-run.jsonl entry. Reconcile cadence wording at serialized sync without adding a duplicate.",
+    "hosted_count": 1,
+    "hosted_shape_report_bytes": 1950,
+    "hosted_shape_reference": "docs/deployment/evidence/SOURCE-RETENTION-SWEEPER-20261118-R2/evidence.json budget_rows.retention_report (500-day simulation)",
+    "local_dry_run_report_bytes": 1764,
+    "growth_per_day_bytes": 0,
+    "cap_bytes": 65536,
+    "temporary_replacement_cap_bytes": 65536,
+    "memory_only": "LRU of up to 1024 date-to-boolean entries per process, evicted at capacity and cleared on exit. No persistent calendar cache.",
+    "proposed_manifest_entry": {
+      "owner": "source_ingestion",
+      "kind": "jsonl",
+      "name": "retention-last-run.jsonl",
+      "pattern": "SOURCE_INGEST_DATA_DIR/retention-last-run.jsonl",
+      "growth_driver": "At most one report per eligible Taiwan session via the existing controller. Known closures and same-day repeats produce none.",
+      "growth_per_day": "0 accumulating bytes, one replaced compact JSON line",
+      "cap": "One file up to 65536 bytes. Oversize is refused before writing.",
+      "bound_status": "bounded",
+      "bound_proof": {
+        "file": "services/source_ingestion/retention.py",
+        "contains": "REPORT_MAX_BYTES = 64 * 1024"
+      },
+      "cleanup": "The next run atomically replaces the previous report via the same .tmp sibling and os.replace. No history retained."
+    }
+  },
+  "validation": {
+    "environment": "Checkout-scoped Python from scripts/dev/provision_python_distribution.py --venv-dir under TMPDIR. All test data local.",
+    "ci_return": {
+      "job": "https://github.com/ajoe734/pantheon/actions/runs/52060705883/job/161008670994",
+      "previous_head": "33d621af5e72535b4d8d503f82197f6aeb3582f9",
+      "failure": "actions/checkout@v6 failed after three github.com:443 connection timeouts (git fetch exit 128). Python setup, dependency installation, provisioning and contract tests were skipped.",
+      "refreshed_base": "b9672a7477c6f9f4eabbe8cbcb8bbcc8c2ca300a",
+      "local_packaging_check": "Provisioned the checkout and verified imports outside the repository. python -m pytest -q scripts/dev/test_provision_python_distribution.py passed 20 tests and 8 subtests.",
+      "scope": "No change to Source, Collector or CI for this retry. Packaging tests are separate from the product test count. The refreshed PR still requires normal CI and independent review."
+    },
+    "passed_tests_excluding_repeats": 183,
+    "passed_batches": [
+      {
+        "command": "python -m pytest -q services/source_ingestion/tests/test_retention_sessions.py",
+        "passed": 5
+      },
+      {
+        "command": "python -m pytest -q services/source_ingestion/tests/test_security_listing.py services/source_ingestion/tests/test_listing_hosted_state.py",
+        "passed": 36
+      },
+      {
+        "command": "python -m pytest -q services/source_ingestion/tests/test_retention.py -k 'unreadable_or_stale or unresolved_pins or runs_at_most_once or alarm_field or source_ingest_health_payload or report_is_one or oversized_report or controller_calls or compose_keeps or daily_run_on_hosted'",
+        "passed": 12,
+        "deselected": 24
+      },
+      {
+        "command": "python -m pytest -q services/source_ingestion/tests/test_intraday_snapshot_symbol_identity.py::test_dual_busy_cross_instance_live_symbols_and_retention_consistency services/source_ingestion/tests/test_chip_publication_schedule.py",
+        "passed": 77
+      },
+      {
+        "command": "python -m pytest -q services/source_ingestion/tests/test_pin_source.py",
+        "passed": 25
+      },
+      {
+        "command": "python -m pytest -q acceptance/test_retention_dry_run.py",
+        "passed": 17
+      },
+      {
+        "command": "cd deploy/collector && python -m pytest -q tests/test_security_listing_module_shipped.py tests/test_collector_host_layout_build.py",
+        "passed": 11
+      }
+    ],
+    "other_checks": [
+      "python scripts/check_storage_manifest.py (406 entries, 0 failures)",
+      "cmp services/source_ingestion/security_listing.py deploy/collector/vendor/security_listing.py",
+      "git diff --check origin/dev"
+    ],
+    "incomplete_batches_excluded": [
+      {
+        "command": "timeout 360 python -m pytest -q -rs services/source_ingestion/tests/test_retention.py services/source_ingestion/tests/test_retention_sessions.py services/source_ingestion/tests/test_intraday_snapshot_symbol_identity.py services/source_ingestion/tests/test_chip_publication_schedule.py --tb=short",
+        "exit": 124
+      },
+      {
+        "command": "timeout 200 python -m pytest -q -rs services/source_ingestion/tests/test_intraday_snapshot_symbol_identity.py services/source_ingestion/tests/test_chip_publication_schedule.py --tb=short",
+        "exit": 124
+      },
+      {
+        "command": "timeout 120 python -m pytest -q --tb=short services/source_ingestion/tests/test_retention.py -k 'not hosted_shape_sweep_of_300 and not snapshot_delete_uses_bounded_transactions'",
+        "exit": 124
+      }
+    ],
+    "limits": "Full local retention and intraday suites exceeded their respective batch windows. Only the focused reruns above are counted. Independent review and ordinary CI remain required."
+  }
+}
