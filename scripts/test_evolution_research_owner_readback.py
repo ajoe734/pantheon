@@ -803,14 +803,34 @@ def _bootstrap(world, url, tmp_path, *, inject=""):
     return result.returncode, json.loads(result.stdout)
 
 
-def test_only_served_bootstrap_proves_real_links_and_separate_controls(served, tmp_path):
+CHECK_CONTROL_IO = """
+controls = _projection_controls
+def _projection_controls(research):
+    events = []
+    active = True
+    def audit(name, args):
+        if not active:
+            return
+        if name.startswith(("socket.", "subprocess.", "sqlite3.connect", "os.mkdir", "os.rename", "os.remove")) or (
+                name == "open" and args[2] & (os.O_WRONLY | os.O_RDWR | os.O_CREAT)):
+            events.append(name)
+            raise RuntimeError("unexpected control I/O")
+    sys.addaudithook(audit)
+    counts = controls(research)
+    active = False
+    assert not events and "services.control_plane.bff.main" not in sys.modules
+    return counts
+"""
+
+
+def test_only_served_bootstrap_proves_document_links_and_separate_controls(served, tmp_path):
     world, url = served
     _documents(world)
     _, row, strict = _run(url, _env(url, world, tmp_path))
     assert row["exit_code"] == 1 and strict["items"]["AC2"]["codes"] == ["alpha.empty_sample"]
     requests = [call for call in world.calls if call[1] not in ("/deployment.json", "/bff/version")]
     world.calls.clear()
-    code, report = _bootstrap(world, url, tmp_path)
+    code, report = _bootstrap(world, url, tmp_path, inject=CHECK_CONTROL_IO)
     assert code == 0 and _statuses(report) == dict.fromkeys(ITEMS, "passed"), report
     assert world.calls == requests and strict["requests"] == report["requests"]
     assert report["items"]["AC2"]["counts"] == dict(
@@ -821,6 +841,7 @@ def test_only_served_bootstrap_proves_real_links_and_separate_controls(served, t
 
 @pytest.mark.parametrize("inject", [
     'def _served_projection(): raise ImportError("private")',
+    'p = _served_projection()\np.__file__ = "/unrelated/alpha_factory.py"',
     '_projection_controls = lambda research: None',
     '_projection_controls = lambda research: dict(control_replicated=2, control_document_checked=5, '
     'control_scaffolded=True)',
@@ -880,3 +901,28 @@ def test_served_comparison_cannot_be_replaced_by_controls(served, tmp_path, chan
     code, report = _bootstrap(world, url, tmp_path)
     assert code == 1 and report["items"]["AC2"]["status"] != "passed", report
     assert "control_replicated" not in report["items"]["AC2"].get("counts", {})
+
+
+@pytest.mark.parametrize("queued", [False, True])
+def test_empty_or_scaffold_only_exact_board_never_qualifies(served, tmp_path, queued):
+    world, url = served
+    _documents(world)
+    entries = world.research["entries"]
+    board = world.alpha_page["data"]
+    cards = board.pop("document_checked")
+    board["document_checked"] = []
+    if queued:
+        for entry, card in zip(entries["body"], cards):
+            entry["queue_status"] = card["queue_status"] = "pending"
+            card["lane"] = "scaffolded"
+            card.pop("document_check_reason")
+        board["scaffolded"] = board["lanes"][1]["items"] = cards
+        world.alpha_page["items"] = board["items"] = cards
+        world.alpha_page["page_info"]["total"] = len(cards)
+    else:
+        entries.update(body=[], total=0)
+    code, report = _bootstrap(world, url, tmp_path)
+    ac2 = report["items"]["AC2"]
+    assert code == 1 and ac2["status"] == "failed" and ac2["codes"][0] == "alpha.empty_sample", report
+    assert ac2["counts"]["admission_cards"] == (4 if queued else 0)
+    assert "control_replicated" not in ac2["counts"]

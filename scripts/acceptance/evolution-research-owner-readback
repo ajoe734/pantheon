@@ -367,7 +367,8 @@ def _projection_controls(research):
     def run(rid, passed, status="completed"):
         return dict(run_id=rid, tenant_id=tenant, status=status, metadata={"replication_gate": {"passed": passed}})
 
-    runs = [run("inner-linked", True), run("unrelated", True), run("outer-authority_only", True),
+    runs = [run("inner-linked", True), dict(run("unrelated", True), task_id="exp-wrong_run",
+                                            strategy_id="wrong_run"), run("outer-authority_only", True),
             run("inner-rejected", False), run("inner-unfinished", True, "failed"),
             dict(run_id="outer-legacy", status="completed", metadata={})]
     cards = [projection._project_alpha_factory_card(entry) for entry in entries.values()]
@@ -384,6 +385,8 @@ def _projection_controls(research):
     columns = research.index_by(data["lanes"], "id", "controls")
     flat = [card for lane in lanes for card in data[lane]]
     research.require(not check.failures and list(columns) == list(lanes)
+                     and research.same(payload["page_info"], {"page": 1, "page_size": 100, "total": 3,
+                                                             "next_page_token": None})
                      and all(research.same(columns[lane]["items"], data[lane]) for lane in lanes)
                      and all(research.same(row["items"], flat) for row in (payload, data))
                      and [c["id"] for c in data["replicated"]] == list(positive)
@@ -496,7 +499,13 @@ def research_alpha(reader: Reader, env, viewer) -> dict:
             and counts.get("admission_cards") == counts.get("entries") and counts.get("entries")):
         try:
             if _served_export(path):
-                classification = research.document_links(snapshot, tenant)
+                live = research.document_links(snapshot, tenant)
+                research.require(research.number(live["live_document_checked"], "alpha.documents") > 0
+                                 and research.number(live["live_authority_runs"], "alpha.links")
+                                 >= live["live_document_checked"]
+                                 and research.same(live["live_replicated"], 0)
+                                 and research.same(live["live_positive_pending"], 1), "alpha.document_proof")
+                classification.update(live)
                 controls = _projection_controls(research)
                 research.require(research.same(controls, {"control_replicated": 2, "control_document_checked": 5,
                                                            "control_scaffolded": 1}), "alpha.controls")
