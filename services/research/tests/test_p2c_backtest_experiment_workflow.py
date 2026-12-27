@@ -338,6 +338,15 @@ def test_exploratory_seed_builder_refuses_stub_and_sample_evidence() -> None:
 # --- Real vectorbt + real research-orchestrator HTTP service integration tests ---
 
 
+def test_cold_start_setting_is_local_to_research_http_command() -> None:
+    # The replication and gateway workers share the image but override CMD.
+    lines = (REPO_ROOT / "services/research/Dockerfile").read_text().splitlines()
+    cmd = json.loads(next(line[4:] for line in lines if line.startswith("CMD ")))
+    assert cmd[:2] == ["sh", "-c"]
+    assert cmd[2].startswith("NUMBA_DISABLE_JIT=1 exec uvicorn main:app ")
+    assert not any("NUMBA_DISABLE_JIT" in line for line in lines if not line.startswith(("CMD ", "#")))
+
+
 def test_vectorbt_worker_strict_mode_refuses_sample_stub_and_reproduces_real_backtest(tmp_path: Path) -> None:
     pytest.importorskip("vectorbt")
     dataset = _governed_tw_dataset()
@@ -398,15 +407,22 @@ def test_vectorbt_worker_strict_mode_refuses_sample_stub_and_reproduces_real_bac
     assert r_stub.returncode == 2
     assert "stub_worker_forbidden" in r_stub.stderr
 
-    # 4. Real governed execution reproduces identically across two runs.
+    # 4. Compare the worker and the HTTP process settings in fresh interpreters.
+    # Short windows force actual buys and sells on the weekly price cycle.
     run_env = {
         **env_no_path,
         "VECTORBT_DATASET_PATH": str(ds_file),
         "PANTHEON_VECTORBT_BACKEND": "real",
         "VECTORBT_SEED": "7",
+        "VECTORBT_SHORT_WINDOW": "2",
+        "VECTORBT_LONG_WINDOW": "5",
     }
     r1 = subprocess.run([sys.executable, str(VECTORBT_WORKER_PATH)], env=run_env, cwd=str(REPO_ROOT), capture_output=True, text=True, timeout=60)
-    r2 = subprocess.run([sys.executable, str(VECTORBT_WORKER_PATH)], env=run_env, cwd=str(REPO_ROOT), capture_output=True, text=True, timeout=60)
+    r2 = subprocess.run(
+        [sys.executable, str(VECTORBT_WORKER_PATH)],
+        env={**run_env, "NUMBA_DISABLE_JIT": "1"},
+        cwd=str(REPO_ROOT), capture_output=True, text=True, timeout=45,
+    )
     assert r1.returncode == 0, r1.stderr
     assert r2.returncode == 0, r2.stderr
     out1 = json.loads(r1.stdout)
@@ -417,6 +433,9 @@ def test_vectorbt_worker_strict_mode_refuses_sample_stub_and_reproduces_real_bac
     assert out1["governance"]["direct_live_influence"] is False
     assert out1["result_digest"] == out2["result_digest"]
     assert out1["input_digest"] == out2["input_digest"]
+    assert out2["dataset_manifest_digest"] == dataset["dataset_manifest_digest"]
+    assert out2["protocol"]["fill_rule"] == "next_open"
+    assert out2["full"]["aggregate_metrics"]["total_transaction_tax_paid"] > 0
     assert out1["backtest_run_id"] != out2["backtest_run_id"]
 
 
