@@ -2,18 +2,18 @@
   "task_id": "DEV-FIX-6A40794426268960",
   "owner": "Antigravity",
   "reviewer": "Codex",
-  "recorded_on": "2026-12-26",
+  "recorded_on": "2026-12-27",
   "problem_id": "runtime-current-binding-read",
   "work_package": "RC2 WP2.1/WP2.3",
   "origin_task": "OPS-MGMT-CROSS-PAGE-INVARIANT-PROBE-20261226",
   "origin_pr": 9387,
   "reattachment_note": "OPS-MGMT-CROSS-PAGE-INVARIANT-PROBE-20261226 and PR #9387 (69e42a56e6, now an ancestor via origin/dev) retain their own delivery and hosted verification responsibility. This task delivers only the pantheon BFF runtime current-binding selection fix for post-deploy read-only comparison on OPS-MGMT-CROSS-PAGE-INVARIANT-PROBE-20261226. No hosted, deployment, or trading actions were performed.",
-  "base_commit": "70f4b924f7698ac5d1c6a6231da7052e2584d620",
-  "prior_base_commit": "3dd3884dc9247546a0d3aa09bba9d6f703902ef8",
+  "base_commit": "5f9ac7b7bd98c175c846807ac557bb5977e80bcc",
+  "prior_base_commit": "12f4d53d93e8fc4f1eb62736ee25de59b824197f",
   "includes_required_ancestor": "0ed4134bc96c47f0841d66d1d4e98122ecc1be07",
-  "prior_reopened_head": "de8a2b778e06ce86617a69bfbf4c6e1f47095f76",
-  "prior_code_commit": "ceab40d20c8f813e6fa6c54104b3849df6b2a45f",
-  "code_commit": "7b2a05eda4599a909b91694fa1f2328ba74b6be8",
+  "prior_reopened_head": "a6f46874a6e0aabe00f324a35251b8e930981f29",
+  "prior_code_commit": "7b2a05eda4599a909b91694fa1f2328ba74b6be8",
+  "code_commit": "ea4bdaf97db7e53e2a0585f59339cd064e83ab1d",
   "cause": [
     "RuntimePort.get_runtime_binding_by_runtime_id() linearly scanned list_runtime_bindings() and returned the first matching row without filtering terminal/historical bindings or detecting conflicts.",
     "Because RT-01 (GET /api/v1/runtime-bindings) intentionally retains retired/failed predecessors before forward replacements, RT-03 (GET /api/v1/runtimes/{runtime_id}/status), BFF detail (GET /bff/runtimes/{runtime_id}), and drift (GET /api/v1/operator/paper-live-drift/{runtime_id} and ReadSurfacePorts.get_paper_live_drift_report) returned the first retired row instead of the single current binding."
@@ -29,16 +29,17 @@
     "Round-4 Finding 1 (owner-read tenant sync & concrete tenant guard): runtime/router.py _resolve_read_tenant_scope rejects literal '*' and missing concrete tenant (multi-tenant/wildcard without primary or env default) with 403 tenant_scope before any source access (avoiding bound_tenant 503 misclassification and never forwarding '*' to Runtime Manager main.py:350), and wraps all 6 read handlers (RT-01, RT-03, RT-02, drift, BFF list, BFF detail) in _scoped_owner_read_tenant(tenant_id) so owner_reads.read_records / deployment / drift receive the policy-selected tenant and restore selected_tenant on exit.",
     "Round-4 Finding 2 (tenant_id & allowed_tenants intersection): ports/persona_capital_runtime.py runtime_binding_matches_tenant() now evaluates both allowed_tenants and tenant_id (intersection) so empty () or disjoint allowed_tenants always fail closed, and rejects literal '*' as a concrete tenant_id.",
     "Round-4 Finding 3 (explicit historical & resolve_binding=False drift scope): ports/read_surface_ports.py get_paper_live_drift_report() enforces empty/disjoint/literal-'*' scope up front, authorizes explicit historical binding_id via _lookup_runtime_binding_for_drift() even when resolve_binding=False (mirroring overridden list_runtime_bindings() scanning when get_runtime_binding is not overridden), guards foreign _default_tenant_id on unauthenticated direct port calls, syncs selected_tenant when authorization is present, and verifies returned report runtime_id, binding_id, and tenant (rejecting tenantless reports when binding_verified_in_scope is False).",
-    "Round-5 Finding 1 (direct-port owner-read tenant sync before first read, AC4): Added shared resolve_runtime_read_tenant_scope() and scoped_authorized_owner_read_tenant() in ports/persona_capital_runtime.py and moved scope validation plus authorized selected_tenant synchronization ahead of the first owner read in RuntimePort.resolve_current_runtime_binding(), ReadSurfacePorts.resolve_current_runtime_binding(), and ReadSurfacePorts.get_paper_live_drift_report() (covering current resolver, explicit historical lookup, resolve_binding=False, and drift read, removing the late selected_tenant.set block). Restores selected_tenant on every early return and exception, leaves unauthenticated direct-port callers unchanged, and rejects empty, disjoint, and literal '*' scopes with source='scope_rejected'/None before issuing owner reads."
+    "Round-5 Finding 1 (direct-port owner-read tenant sync before first read, AC4): Added shared resolve_runtime_read_tenant_scope() and scoped_authorized_owner_read_tenant() in ports/persona_capital_runtime.py and moved scope validation plus authorized selected_tenant synchronization ahead of the first owner read in RuntimePort.resolve_current_runtime_binding(), ReadSurfacePorts.resolve_current_runtime_binding(), and ReadSurfacePorts.get_paper_live_drift_report() (covering current resolver, explicit historical lookup, resolve_binding=False, and drift read, removing the late selected_tenant.set block). Restores selected_tenant on every early return and exception, leaves unauthenticated direct-port callers unchanged, and rejects empty, disjoint, and literal '*' scopes with source='scope_rejected'/None before issuing owner reads.",
+    "Round-6 Finding 1 (RuntimePort cache-level error mapping regression, AC3/AC4): Restored RuntimePort._get_raw_bindings() to delegate to _cached_port_records(...) and wrapped RuntimePort._get_raw_bindings_with_error() in try/except Exception matching _cached_port_records (mapping _is_unconfigured(exc) to ('missing', [], None) and other exceptions to ('unavailable', [], exc) with note_narrow_port_unavailable('pcr_runtime_bindings', exc)). Prevents errors raised by cached_owner_call() before _load (e.g. exhausted management_read_deadline TimeoutError or cached unconfigured errors) from escaping as unhandled exceptions or 500 Internal Server Error. CapitalPoolPort, DeploymentPlanPort, and _cached_port_records_with_error remain unchanged."
   ],
   "change": [
-    "services/control-plane/bff/ports/persona_capital_runtime.py: Added resolve_runtime_read_tenant_scope() and scoped_authorized_owner_read_tenant(); RuntimePort.resolve_current_runtime_binding() validates scope first and syncs authorized concrete tenant before the first owner read; legacy get_runtime_binding_by_runtime_id/get_runtime_binding remain unchanged; runtime_binding_matches_tenant enforces intersection of tenant_id and allowed_tenants and rejects literal '*' as tenant_id.",
+    "services/control-plane/bff/ports/persona_capital_runtime.py: Added resolve_runtime_read_tenant_scope() and scoped_authorized_owner_read_tenant(); restored RuntimePort._get_raw_bindings() to _cached_port_records(...) and added cache-level exception mapping in RuntimePort._get_raw_bindings_with_error() (preserving missing vs unavailable, exc retention, and note_narrow_port_unavailable); RuntimePort.resolve_current_runtime_binding() validates scope first and syncs authorized concrete tenant before the first owner read; legacy get_runtime_binding_by_runtime_id/get_runtime_binding remain unchanged; runtime_binding_matches_tenant enforces intersection of tenant_id and allowed_tenants and rejects literal '*' as tenant_id.",
     "services/control-plane/bff/ports/read_surface_ports.py: Imported resolve_runtime_read_tenant_scope and scoped_authorized_owner_read_tenant; wrapped ReadSurfacePorts.resolve_current_runtime_binding() and the full body of get_paper_live_drift_report() (explicit historical lookup, current resolution, unauthenticated _default_tenant_id guard, drift read, and report checks) in scoped_authorized_owner_read_tenant(owner_tenant) after up-front scope validation, removing the late selected_tenant.set block.",
-    "services/control-plane/bff/runtime/router.py: Added _scoped_owner_read_tenant context manager and wrapped all 6 read routes (RT-01, RT-03, RT-02, drift, BFF list, BFF detail); _resolve_read_tenant_scope rejects literal '*' and missing concrete tenant with 403 tenant_scope before any source access (unchanged in Round 5).",
-    "services/control-plane/bff/test_bff_runtimes_contract.py: Added test_direct_ports_sync_authorized_owner_read_tenant_before_first_read() verifying real RuntimePort + owner_reads.read_records + mocked urlopen + ReconciliationDriftReadsPort with JWT primary=a/allowed=[a,b] querying tenant b across selected_tenant in (None, a, b), current/historical/resolve_binding=False, direct resolve_current_runtime_binding, single-concrete allowed_tenants=('b',), unauthorized/empty/disjoint/wildcard/JWT-rejected scopes, foreign binding ID early return, RM URLError early return, and drift HTTPException(403) propagation with context restoration."
+    "services/control-plane/bff/runtime/router.py: Added _scoped_owner_read_tenant context manager and wrapped all 6 read routes (RT-01, RT-03, RT-02, drift, BFF list, BFF detail); _resolve_read_tenant_scope rejects literal '*' and missing concrete tenant with 403 tenant_scope before any source access (unchanged in Rounds 5-6).",
+    "services/control-plane/bff/test_bff_runtimes_contract.py: Added test_direct_ports_sync_authorized_owner_read_tenant_before_first_read() and test_runtime_port_and_routes_map_exhausted_deadline_and_cache_errors() covering direct RuntimePort/ReadSurfacePorts under exhausted management_read_deadline, narrow-port unavailability capture, cache-level unconfigured->missing mapping (sink==[]), mounted routes (RT-03, BFF detail, RT-02, drift, RT-01, BFF list) returning 503 DEPENDENCY_UNAVAILABLE / unavailable lists instead of 500, and context-token restoration with follow-up 200 recovery."
   ],
   "caller_audit": {
-    "services/control-plane/bff/ports/persona_capital_runtime.py": "resolve_runtime_read_tenant_scope (line 587); scoped_authorized_owner_read_tenant (line 631); resolve_current_runtime_binding (lines 860, 1441); legacy get_runtime_binding_by_runtime_id (lines 897, 1454) unchanged.",
+    "services/control-plane/bff/ports/persona_capital_runtime.py": "resolve_runtime_read_tenant_scope (line 587); scoped_authorized_owner_read_tenant (line 631); RuntimePort._get_raw_bindings_with_error (line 780); RuntimePort._get_raw_bindings (line 791); resolve_current_runtime_binding (lines 867, 1448); legacy get_runtime_binding_by_runtime_id (lines 904, 1461) unchanged.",
     "services/control-plane/bff/ports/read_surface_ports.py": "resolve_current_runtime_binding (line 407); legacy get_runtime_binding_by_runtime_id (line 491); _lookup_runtime_binding_for_drift (line 1587); fail-closed get_paper_live_drift_report (line 1642).",
     "services/control-plane/bff/runtime/router.py": "RT-01, RT-02, RT-03, BFF list/detail, and paper-live drift call _resolve_read_tenant_scope (line 305) backed by bff_me_tenant_payload and wrap all reads in _scoped_owner_read_tenant (line 295); RT-03/BFF detail/drift call _resolve_current_runtime_binding_for_request (line 413).",
     "services/control-plane/bff/management_read_models/service.py": "Unchanged (outside scope); line 1926 inherits fail-closed ReadSurfacePorts.get_paper_live_drift_report.",
@@ -83,28 +84,39 @@
     "round_5_reopen_post_fix": {
       "direct_port_owner_read_sync": "ROUND5_REPRO_PASS 9/9: JWT primary=a allowed=[a,b], RuntimePort wired to owner_reads.read_records + mocked urlopen inspecting X-Tenant-Id, ReconciliationDriftReadsPort(default_tenant_id='a'). Across initial selected_tenant in (None, 'a', 'b'), direct get_paper_live_drift_report('r', tenant_id='b', allowed_tenants=('a','b')) returns active-b (rm=['b']), explicit binding_id='retired-b' returns retired-b (rm=['b','b']), and binding_id='retired-b' with resolve_binding=False returns retired-b (rm=['b','b']); selected_tenant is restored in all 9/9 cases. Prior head de8a2b778e failed 6/6 when selected_tenant was None or 'a'.",
       "scope_rejection_and_restoration": "Covered by test_direct_ports_sync_authorized_owner_read_tenant_before_first_read: single-concrete allowed_tenants=('b',) syncs 'b'; empty/disjoint/wildcard and JWT-rejected tenant 'c' make 0 RM/drift calls and restore selected_tenant; foreign binding ID early return, RM URLError early return, and drift HTTPException(403) all restore selected_tenant."
+    },
+    "round_6_reopen_pre_fix": {
+      "head": "a6f46874a6e0aabe00f324a35251b8e930981f29",
+      "setup": "Isolated RuntimePort + _real_port_runtime_bff with owner_reads.request_read_cache.set({}) and owner_reads.management_read_deadline.set(time.monotonic() - 0.5), restoring both tokens in finally.",
+      "direct_ports": "get_surface_status, list_runtime_bindings, get_runtime_binding, get_runtime_binding_by_runtime_id, and resolve_current_runtime_binding all raised TimeoutError('owner read budget exhausted').",
+      "http_routes": "GET /api/v1/runtimes/r/status, GET /bff/runtimes/r, GET /api/v1/runtime-bindings/b, and GET /api/v1/operator/paper-live-drift/r all returned 500 Internal Server Error."
+    },
+    "round_6_reopen_post_fix": {
+      "direct_ports": "get_surface_status -> unavailable/unavailable; list_runtime_bindings -> []; get_runtime_binding / get_runtime_binding_by_runtime_id -> None; resolve_current_runtime_binding -> unavailable/unavailable with error='owner read budget exhausted'; get_paper_live_drift_report -> None with 0 drift calls and 0 provider calls; capture_narrow_port_unavailable records ('pcr_runtime_bindings', TimeoutError).",
+      "cache_unconfigured": "Cached RuntimeError('runtime-manager unconfigured') maps to source='missing' with capture_narrow_port_unavailable sink==[] and error mentioning 'unconfigured'.",
+      "http_routes": "GET /api/v1/runtimes/r/status, /bff/runtimes/r, /api/v1/runtime-bindings/b, and /api/v1/operator/paper-live-drift/r return 503 DEPENDENCY_UNAVAILABLE (0 drift/provider calls); GET /api/v1/runtime-bindings and /bff/runtimes return 200 empty lists with surface status='unavailable'; after resetting context tokens, follow-up GET /api/v1/runtimes/r/status returns 200 with binding 'b'."
     }
   },
   "tests": {
     "targeted_runtime_contract": {
       "command": ".venv-pantheon/bin/python3 -m pytest -q services/control-plane/bff/test_bff_runtimes_contract.py",
-      "result": "66 passed, 1 warning in 27.71s (exit 0, pre-merge code commit 7b2a05eda4)"
+      "result": "67 passed, 1 warning in 71.46s (exit 0, pre-merge Round-6 fix)"
     },
     "batch_1_runtime_and_ports": {
       "command": ".venv-pantheon/bin/python3 -m pytest -q services/control-plane/bff/test_bff_runtimes_contract.py services/control-plane/bff/tests/test_persona_capital_runtime_ports.py services/control-plane/bff/tests/test_runtime_router.py services/control-plane/bff/tests/test_read_surface_port_cutover.py services/control-plane/bff/test_read_store_service_clients.py",
-      "result": "120 passed, 3 warnings in 143.15s (0:02:23) (exit 0, post-merge 45e31cc495)"
+      "result": "121 passed, 3 warnings in 47.33s (exit 0, post-merge cf04c5ca90)"
     },
     "batch_2_drift_owner_reads_incidents": {
       "command": ".venv-pantheon/bin/python3 -m pytest -q services/control-plane/bff/test_pkt014_paper_live_drift_contract.py services/control-plane/bff/test_pkt010_runtime_state_board_contract.py services/control-plane/bff/tests/test_owner_read_wiring.py services/control-plane/bff/tests/test_risk_runtime_capability.py services/control-plane/bff/tests/test_incident_router.py",
-      "result": "61 passed, 3 warnings in 170.61s (0:02:50) (exit 0, post-merge 45e31cc495)"
+      "result": "61 passed, 3 warnings in 71.04s (0:01:11) (exit 0, post-merge cf04c5ca90)"
     },
     "batch_3_command_targets_incidents_ci_bff_gates": {
       "command": ".venv-pantheon/bin/python3 -m pytest -q services/control-plane/bff/tests/test_command_target_binding_entry_points.py services/control-plane/bff/tests/test_incidents_real_source.py services/control-plane/bff/tests/test_bff_test_architecture.py services/control-plane/bff/tests/test_tenant_fallback_audit.py",
-      "result": "233 passed, 1 skipped, 3 warnings in 423.26s (0:07:03) (exit 0, post-merge 45e31cc495)"
+      "result": "233 passed, 1 skipped, 3 warnings in 280.45s (0:04:40) (exit 0, post-merge cf04c5ca90)"
     },
     "syntax_and_gates": {
       "command": "py_compile (4 files) && git diff --check origin/dev...HEAD && python3 scripts/git/check_commit_trailers.py --range origin/dev..HEAD && python3 scripts/git/diff_budget.py --base origin/dev && python3 scripts/dev/provision_python_distribution.py --check-only",
-      "result": "exit 0 (production +1012, test +2310, docs/evidence +168 pre-Round-5-evidence)"
+      "result": "exit 0 (production +1019, test +2461, docs/evidence +173 pre-Round-6-evidence)"
     }
   },
   "ci_prior_failure_analysis": {
