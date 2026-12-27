@@ -48,6 +48,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 from copy import deepcopy
+import errno
 import hashlib
 import importlib
 import json
@@ -115,6 +116,8 @@ _RETIRED_BINDING_STORE_RE = re.compile(
     r"^[A-Za-z0-9._-]+-[0-9a-f]{12}\.json(?:\.lifecycle-outbox\.json(?:\.member-books\.json)?)?$"
 )
 _KEPT_RETIRED_TEMP_CACHE_MAX_ENTRIES = 1024
+_INACTIVE_TEMP_SWEEP_MAX_RETRIES = 5
+_INACTIVE_TEMP_SWEEP_MAX_DEFERRED_TARGETS = 1024
 
 _LOOP_CONTROLLER_NAME = "paper-fleet-reconciler"
 _LOOP_DEFAULT_ID = "capital_pool_execution"
@@ -817,6 +820,9 @@ class PaperFleetReconciler:
         if self._monitoring_session_store_path is not None:
             sweep_stale_temp_siblings(self._monitoring_session_store_path)
         self._inactive_temp_sweep_fence: Optional[int] = None
+        self._inactive_temp_sweep_retry_fence: Optional[int] = None
+        self._inactive_temp_sweep_retries: int = 0
+        self._inactive_temp_sweep_deferred_targets: Set[str] = set()
         self._kept_retired_temp_cache: Dict[str, tuple[Any, ...]] = {}
         stale_after = (
             monitoring_heartbeat_stale_after_seconds
@@ -926,6 +932,9 @@ class PaperFleetReconciler:
     def _demote_and_stop_workers(self) -> None:
         with self._lock:
             self._is_leader = False
+            self._inactive_temp_sweep_retry_fence = None
+            self._inactive_temp_sweep_retries = 0
+            self._inactive_temp_sweep_deferred_targets.clear()
             for binding_id in list(self._workers):
                 self._terminate_worker(
                     binding_id,
@@ -1368,12 +1377,25 @@ class PaperFleetReconciler:
                             or str(b.get("binding_id") or "") not in removed_retired_ids
                         )
                     }
+                    if self._inactive_temp_sweep_retry_fence != fence_key:
+                        self._inactive_temp_sweep_retry_fence = fence_key
+                        self._inactive_temp_sweep_retries = 0
+                        self._inactive_temp_sweep_deferred_targets.clear()
+                    is_retry = bool(self._inactive_temp_sweep_deferred_targets)
+                    retry_targets = (
+                        set(self._inactive_temp_sweep_deferred_targets)
+                        if is_retry
+                        else None
+                    )
+                    next_deferred_targets: Set[str] = set()
                     self._sweep_inactive_binding_stale_temps(
                         desired_bindings=desired,
                         active_ids=active_worker_ids,
                         protected_ids=excluded_protected_ids,
                         require_fence=True,
                         expected_fence=original_fence,
+                        only_targets=retry_targets,
+                        deferred_targets=next_deferred_targets,
                     )
                     if not self._cleanup_fence_valid(
                         require_fence=True,
@@ -1383,7 +1405,38 @@ class PaperFleetReconciler:
                         self._cycle_count += 1
                         self._last_reconcile_at = _iso_now()
                         return self._snapshot()
-                    self._inactive_temp_sweep_fence = fence_key
+                    if next_deferred_targets:
+                        if is_retry:
+                            self._inactive_temp_sweep_retries += 1
+                        max_retries = max(
+                            int(
+                                getattr(
+                                    self,
+                                    "_inactive_temp_sweep_max_retries",
+                                    _INACTIVE_TEMP_SWEEP_MAX_RETRIES,
+                                )
+                            ),
+                            0,
+                        )
+                        if self._inactive_temp_sweep_retries < max_retries:
+                            self._inactive_temp_sweep_deferred_targets = set(
+                                sorted(next_deferred_targets)[
+                                    :_INACTIVE_TEMP_SWEEP_MAX_DEFERRED_TARGETS
+                                ]
+                            )
+                        else:
+                            log.warning(
+                                "inactive temp sweep retry cap reached (%d) for fence %d; %d target(s) deferred",
+                                max_retries,
+                                fence_key,
+                                len(next_deferred_targets),
+                            )
+                            self._inactive_temp_sweep_deferred_targets.clear()
+                            self._inactive_temp_sweep_fence = fence_key
+                    else:
+                        self._inactive_temp_sweep_deferred_targets.clear()
+                        self._inactive_temp_sweep_retries = 0
+                        self._inactive_temp_sweep_fence = fence_key
                 self._last_error = None
                 self._publish_snapshot()
                 self._publish_loop_truth(desired)
@@ -1528,6 +1581,7 @@ class PaperFleetReconciler:
         now_ns: Optional[int] = None,
         require_fence: bool = False,
         expected_fence: Optional[int] = None,
+        deferred: Optional[List[Path]] = None,
     ) -> tuple[List[Path], List[Path]]:
         """Sweep temp siblings of a retired/inactive target without mtime bypass.
 
@@ -1589,10 +1643,19 @@ class PaperFleetReconciler:
                 if not stat.S_ISREG(os.fstat(lock_fd).st_mode):
                     os.close(lock_fd)
                     return ([], unverifiable_entries + candidates)
-                fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
             except OSError:
                 if lock_fd is not None:
                     os.close(lock_fd)
+                return ([], unverifiable_entries + candidates)
+            try:
+                fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except OSError as exc:
+                os.close(lock_fd)
+                if deferred is not None and (
+                    isinstance(exc, BlockingIOError)
+                    or exc.errno in (errno.EAGAIN, errno.EWOULDBLOCK)
+                ):
+                    deferred.extend(candidates)
                 return ([], unverifiable_entries + candidates)
 
         effective_now_ns = time.time_ns() if now_ns is None else int(now_ns)
@@ -1695,6 +1758,8 @@ class PaperFleetReconciler:
                     if not acquired:
                         kept_cache.pop(temp_key, None)
                         kept.extend(sorted_candidates[idx:])
+                        if deferred is not None:
+                            deferred.extend(sorted_candidates[idx:])
                         break
                     if not self._cleanup_fence_valid(
                         require_fence=require_fence,
@@ -1706,6 +1771,8 @@ class PaperFleetReconciler:
                     if self._lstat_file_state(target) != pre_target_state:
                         kept_cache.pop(temp_key, None)
                         kept.extend(sorted_candidates[idx:])
+                        if deferred is not None:
+                            deferred.extend(sorted_candidates[idx:])
                         break
                     try:
                         current = os.lstat(temp_path)
@@ -1726,6 +1793,8 @@ class PaperFleetReconciler:
                         else:
                             kept_cache.pop(temp_key, None)
                             kept.append(temp_path)
+                            if deferred is not None and stat.S_ISREG(current.st_mode):
+                                deferred.append(temp_path)
                     except OSError:
                         kept_cache.pop(temp_key, None)
                         kept.append(temp_path)
@@ -1948,11 +2017,16 @@ class PaperFleetReconciler:
         now_ns: Optional[int] = None,
         require_fence: bool = False,
         expected_fence: Optional[int] = None,
+        only_targets: Optional[Set[str]] = None,
+        deferred_targets: Optional[Set[str]] = None,
     ) -> List[Path]:
         """Sweep stale temp siblings for retired/inactive per-binding JSON files.
 
         Runs once per leadership epoch over a single non-recursive scandir of
-        ``_performance_state_root``. Active, desired, and non-retired excluded
+        ``_performance_state_root``; when ``only_targets`` is provided (bounded
+        same-epoch retry after transient contention), re-checks only those
+        targets against the live protection list without re-scanning unrelated
+        permanently kept files. Active, desired, and non-retired excluded
         (e.g. paused) bindings plus shared ``paper-account-*`` ledgers are never
         touched. Also discovers orphan ``.tmp`` siblings whose real file is
         already absent. Delegates every target to
@@ -1970,20 +2044,6 @@ class PaperFleetReconciler:
         ):
             return []
         root = self._performance_state_root
-        try:
-            entries = list(os.scandir(root))
-        except OSError:
-            return []
-        regular_entries = []
-        for entry in entries:
-            try:
-                if entry.is_file(follow_symlinks=False):
-                    regular_entries.append(entry)
-            except OSError:
-                continue
-        tmp_names = [e.name for e in regular_entries if e.name.endswith(".tmp")]
-        if not tmp_names:
-            return []
         active_targets: Set[str] = set()
         for bid in set(desired_bindings) | set(active_ids) | set(protected_ids or ()):
             base = _binding_state_filename(bid)
@@ -1997,26 +2057,53 @@ class PaperFleetReconciler:
                 except (KeyError, ValueError, TypeError):
                     continue
         candidate_targets: Set[str] = set()
-        for entry in regular_entries:
-            name = entry.name
-            if (
-                name in active_targets
-                or name.startswith(".")
-                or name.startswith("paper-account-")
-                or not _RETIRED_BINDING_STORE_RE.fullmatch(name)
-                or not any(name in t for t in tmp_names)
-            ):
-                continue
-            candidate_targets.add(name)
-        for tmp_name in tmp_names:
-            extracted = extract_stale_temp_target(tmp_name, _RETIRED_BINDING_STORE_RE)
-            if (
-                extracted is None
-                or extracted in active_targets
-                or extracted.startswith("paper-account-")
-            ):
-                continue
-            candidate_targets.add(extracted)
+        if only_targets is not None:
+            for name in only_targets:
+                if (
+                    name
+                    and name not in active_targets
+                    and not name.startswith(".")
+                    and not name.startswith("paper-account-")
+                    and _RETIRED_BINDING_STORE_RE.fullmatch(name) is not None
+                ):
+                    candidate_targets.add(name)
+            if not candidate_targets:
+                return []
+        else:
+            try:
+                entries = list(os.scandir(root))
+            except OSError:
+                return []
+            regular_entries = []
+            for entry in entries:
+                try:
+                    if entry.is_file(follow_symlinks=False):
+                        regular_entries.append(entry)
+                except OSError:
+                    continue
+            tmp_names = [e.name for e in regular_entries if e.name.endswith(".tmp")]
+            if not tmp_names:
+                return []
+            for entry in regular_entries:
+                name = entry.name
+                if (
+                    name in active_targets
+                    or name.startswith(".")
+                    or name.startswith("paper-account-")
+                    or not _RETIRED_BINDING_STORE_RE.fullmatch(name)
+                    or not any(name in t for t in tmp_names)
+                ):
+                    continue
+                candidate_targets.add(name)
+            for tmp_name in tmp_names:
+                extracted = extract_stale_temp_target(tmp_name, _RETIRED_BINDING_STORE_RE)
+                if (
+                    extracted is None
+                    or extracted in active_targets
+                    or extracted.startswith("paper-account-")
+                ):
+                    continue
+                candidate_targets.add(extracted)
 
         effective_now_ns = time.time_ns() if now_ns is None else int(now_ns)
         removed: List[Path] = []
@@ -2027,13 +2114,17 @@ class PaperFleetReconciler:
             ):
                 break
             target = root / name
+            target_deferred: List[Path] = []
             target_removed, _ = self._sweep_safe_retired_temp_siblings(
                 target,
                 min_age_seconds=min_age_seconds,
                 now_ns=effective_now_ns,
                 require_fence=require_fence,
                 expected_fence=effective_expected_fence,
+                deferred=target_deferred,
             )
+            if target_deferred and deferred_targets is not None:
+                deferred_targets.add(name)
             removed.extend(target_removed)
         return removed
 
