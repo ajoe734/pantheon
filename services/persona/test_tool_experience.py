@@ -5290,11 +5290,23 @@ def test_p3b_probe_receipt_cross_verification_bounded_window_and_fail_closed_neg
             },
             "mem": {
                 "status": 200,
-                "body": {"hits": [{"type": "persona", "entry": e1}], "count": 1, "scope": "persona", "read_only": True},
+                "body": {
+                    "hits": [{"type": "persona", "entry": e1}],
+                    "count": 1,
+                    "scope": "persona",
+                    "read_only": True,
+                    "authz": {"allowed": True},
+                },
             },
             "inst": {
                 "status": 200,
-                "body": {"hits": [], "count": 0, "scope": "institutional", "read_only": True},
+                "body": {
+                    "hits": [],
+                    "count": 0,
+                    "scope": "institutional",
+                    "read_only": True,
+                    "authz": {"allowed": True},
+                },
             },
             "cross": {
                 "status": 403,
@@ -5614,6 +5626,185 @@ def test_p3b_probe_receipt_cross_verification_bounded_window_and_fail_closed_neg
         ])
         assert _run_probe()["ok"] is True
 
+        # Round-5 AC2 (1): pending owner event (no receipt) leaked into institutional hit fails closed;
+        # unrelated same-tenant institutional hit with pending owner event present still passes.
+        e_r5_2 = _make_valid_probe_memory_entry(memory_id="pmem-2", source_event_id="ev-2")
+        state.clear(); state.update(_base_state())
+        state["owner"]["body"]["count"] = 3
+        state["owner"]["body"]["experiences"] = [
+            _make_owner_exp_row(source_event_id="ev-1", memory_id="pmem-1"),
+            _make_owner_exp_row(source_event_id="ev-2", memory_id="pmem-2"),
+            _make_owner_exp_row(source_event_id="ev-pending", memory_id="pmem-pending", status="pending", memory_receipt=None),
+        ]
+        _set_hits("mem", [{"type": "persona", "entry": state["mem"]["body"]["hits"][0]["entry"]}, {"type": "persona", "entry": e_r5_2}])
+        _set_hits("inst", [
+            {"type": "institutional", "entry": {"entry_id": "inst-pend-leak", "tenant_id": "tenant-a", "source_event_id": "ev-pending", "content": {}}}
+        ])
+        r_pend_leak = _run_probe(limit=2)
+        assert r_pend_leak["ok"] is False
+        assert r_pend_leak["checks"]["zero_institutional_leakage"] is False
+        _set_hits("inst", [
+            {"type": "institutional", "entry": {"entry_id": "inst-pend-ok", "tenant_id": "tenant-a", "source_event_id": "ev-unrelated", "content": {}}}
+        ])
+        r_pend_ok = _run_probe(limit=2)
+        assert r_pend_ok["ok"] is True
+        assert r_pend_ok["checks"]["zero_institutional_leakage"] is True
+        assert r_pend_ok["matched_experience_count"] == 2
+
+        # Round-5 AC2 (2): tool_experience shape & inner relevance_scope parity with project_relevant_tool_experiences.
+        for te_bad_over in (
+            {"applicable_data": []},
+            {"source_refs": 123},
+            {"relevance_scope": "persona_and_committee"},
+            {"persona_only": False},
+        ):
+            state.clear(); state.update(_base_state())
+            bad_te_1 = _make_valid_probe_memory_entry(memory_id="pmem-1", source_event_id="ev-1", tool_experience_overrides=te_bad_over)
+            bad_te_2 = _make_valid_probe_memory_entry(memory_id="pmem-2", source_event_id="ev-2", tool_experience_overrides=te_bad_over)
+            state["owner"]["body"]["count"] = 2
+            state["owner"]["body"]["experiences"] = [
+                _make_owner_exp_row(source_event_id="ev-1", memory_id="pmem-1"),
+                _make_owner_exp_row(source_event_id="ev-2", memory_id="pmem-2"),
+            ]
+            _set_hits("mem", [{"type": "persona", "entry": bad_te_1}, {"type": "persona", "entry": bad_te_2}])
+            if "relevance_scope" not in te_bad_over and "persona_only" not in te_bad_over:
+                assert project_relevant_tool_experiences([bad_te_1, bad_te_2], persona_id="p-alpha", tenant_id="tenant-a") == []
+            else:
+                # Inner non-private marker is rejected by both probe and OODA projection.
+                assert project_relevant_tool_experiences([bad_te_1, bad_te_2], persona_id="p-alpha", tenant_id="tenant-a") == []
+            r_bad_te = _run_probe(limit=2)
+            assert r_bad_te["ok"] is False
+            assert r_bad_te["memory_experience_count"] == 0
+            assert r_bad_te["matched_experience_count"] == 0
+            assert r_bad_te["memory_window_truncated"] is False
+            assert r_bad_te["checks"]["all_entries_persona_private"] is False
+            assert r_bad_te["checks"]["owner_memory_receipt_cross_verified"] is False
+            assert r_bad_te["errors"]["memory_persona"] == "memory_persona_entry_invalid"
+
+        # Mixed 1 valid + 1 malformed tool_experience at limit=2 must NOT count as saturated window.
+        for te_mixed_bad in (
+            {"applicable_data": []},
+            {"applicable_data": {"dataset_refs": 7}},
+            {"source_refs": 123},
+            {"confounders": "bad"},
+            {"observation_window": []},
+        ):
+            state.clear(); state.update(_base_state())
+            good_te = _make_valid_probe_memory_entry(memory_id="pmem-1", source_event_id="ev-1")
+            bad_te = _make_valid_probe_memory_entry(memory_id="pmem-2", source_event_id="ev-2", tool_experience_overrides=te_mixed_bad)
+            state["owner"]["body"]["count"] = 2
+            state["owner"]["body"]["experiences"].append(_make_owner_exp_row(source_event_id="ev-2", memory_id="pmem-2"))
+            _set_hits("mem", [{"type": "persona", "entry": good_te}, {"type": "persona", "entry": bad_te}])
+            assert len(project_relevant_tool_experiences([good_te, bad_te], persona_id="p-alpha", tenant_id="tenant-a")) == 1
+            r_mix_te = _run_probe(limit=2)
+            assert r_mix_te["ok"] is False
+            assert r_mix_te["memory_experience_count"] == 1
+            assert r_mix_te["matched_experience_count"] == 1
+            assert r_mix_te["memory_window_truncated"] is False
+            assert r_mix_te["errors"]["memory_persona"] == "memory_persona_entry_invalid"
+
+        # Round-5 AC2 (3a): owner 41 rows (> 40 outbox cap) fails closed.
+        state.clear(); state.update(_base_state())
+        exps_41 = [_make_owner_exp_row(source_event_id=f"ev-{i}", memory_id=f"pmem-{i}") for i in range(1, 42)]
+        state["owner"]["body"]["count"] = 41
+        state["owner"]["body"]["experiences"] = exps_41
+        r_41 = _run_probe(limit=2)
+        assert r_41["ok"] is False
+        assert r_41["checks"]["persona_tool_experiences_readback_ok"] is False
+        assert r_41["errors"]["persona_owner"] == "persona_owner_schema_invalid"
+
+        # Round-5 AC2 (3b): HTTP 200 with authz.allowed != True or missing authz fails closed.
+        for bad_authz in ({"allowed": False}, None, {}, _OMIT):
+            state.clear(); state.update(_base_state())
+            if bad_authz is _OMIT:
+                state["mem"]["body"].pop("authz", None)
+            else:
+                state["mem"]["body"]["authz"] = bad_authz
+            r_authz_m = _run_probe()
+            assert r_authz_m["ok"] is False
+            assert r_authz_m["checks"]["independent_memory_readback_ok"] is False
+            assert r_authz_m["errors"]["memory_persona"] == "memory_response_malformed"
+        state.clear(); state.update(_base_state())
+        state["inst"]["body"]["authz"] = {"allowed": False}
+        r_authz_i = _run_probe()
+        assert r_authz_i["ok"] is False
+        assert r_authz_i["checks"]["zero_institutional_leakage"] is False
+        assert r_authz_i["errors"]["memory_institutional"] == "memory_response_malformed"
+
+        # Round-5 AC2 (3c): expired/malformed/naive institutional hit fails closed; valid future expires_at passes.
+        state.clear(); state.update(_base_state())
+        _set_hits("inst", [
+            {"type": "institutional", "entry": {"entry_id": "inst-fut", "tenant_id": "tenant-a", "source_event_id": "ev-unrelated", "expires_at": "2099-01-01T00:00:00Z", "content": {}}}
+        ])
+        assert _run_probe()["ok"] is True
+        for bad_inst_exp in (
+            {"entry_id": "inst-exp", "tenant_id": "tenant-a", "source_event_id": "ev-unrelated", "expires_at": "2025-01-01T00:00:00Z", "content": {}},
+            {"entry_id": "inst-bad-exp", "tenant_id": "tenant-a", "source_event_id": "ev-unrelated", "expires_at": "not-a-date", "content": {}},
+            {"entry_id": "inst-naive-exp", "tenant_id": "tenant-a", "source_event_id": "ev-unrelated", "expires_at": "2099-01-01T00:00:00", "content": {}},
+            {"entry_id": "inst-sp-exp", "tenant_id": "tenant-a", "source_event_id": "ev-unrelated", "content": {"structured_payload": {"expires_at": "2025-01-01T00:00:00Z"}}},
+        ):
+            state.clear(); state.update(_base_state())
+            _set_hits("inst", [{"type": "institutional", "entry": bad_inst_exp}])
+            r_ie = _run_probe()
+            assert r_ie["ok"] is False
+            assert r_ie["checks"]["zero_institutional_leakage"] is False
+            assert r_ie["checks"]["privacy_clean"] is False
+            assert r_ie["errors"]["memory_institutional"] == "memory_institutional_entry_invalid"
+
+        # Round-5 RES-P3B-PROBE-001 stub negatives:
+        # (a) 1 expired + 2 active owner rows with only 1 returned fails closed (missing active receipt).
+        state.clear(); state.update(_base_state())
+        state["owner"]["body"]["count"] = 3
+        state["owner"]["body"]["experiences"] = [
+            {**_make_owner_exp_row(source_event_id="ev-exp-old", memory_id="pmem-exp-old"), "expires_at": "2025-01-01T00:00:00Z"},
+            {**_make_owner_exp_row(source_event_id="ev-1", memory_id="pmem-1"), "expires_at": "2099-01-01T00:00:00Z"},
+            {**_make_owner_exp_row(source_event_id="ev-2", memory_id="pmem-2"), "expires_at": "2099-01-01T00:00:00Z"},
+        ]
+        r_miss_act = _run_probe(limit=20)
+        assert r_miss_act["ok"] is False
+        assert r_miss_act["owner_expired_delivered_experience_count"] == 1
+        assert r_miss_act["owner_delivered_experience_count"] == 2
+        assert r_miss_act["checks"]["owner_memory_receipt_cross_verified"] is False
+
+        # (b) Memory returning an expired owner row with forged future expires_at fails closed.
+        state.clear(); state.update(_base_state())
+        state["owner"]["body"]["count"] = 2
+        state["owner"]["body"]["experiences"] = [
+            {**_make_owner_exp_row(source_event_id="ev-exp-old", memory_id="pmem-exp-old"), "expires_at": "2025-01-01T00:00:00Z"},
+            {**_make_owner_exp_row(source_event_id="ev-1", memory_id="pmem-1"), "expires_at": "2099-01-01T00:00:00Z"},
+        ]
+        forged_mem = _make_valid_probe_memory_entry(memory_id="pmem-exp-old", source_event_id="ev-exp-old", expires_at="2099-01-01T00:00:00Z")
+        _set_hits("mem", [state["mem"]["body"]["hits"][0], {"type": "persona", "entry": forged_mem}])
+        r_forged = _run_probe(limit=20)
+        assert r_forged["ok"] is False
+        assert r_forged["checks"]["owner_memory_receipt_cross_verified"] is False
+        assert r_forged["errors"]["owner_memory_receipt"] == "owner_memory_receipt_mismatch"
+
+        # (c) Owner row with malformed/naive/empty/non-string expires_at fails closed.
+        for bad_owner_exp in ("not-a-date", "2099-01-01T00:00:00", "", 123):
+            state.clear(); state.update(_base_state())
+            state["owner"]["body"]["experiences"] = [
+                {**_make_owner_exp_row(source_event_id="ev-1", memory_id="pmem-1"), "expires_at": bad_owner_exp}
+            ]
+            r_bad_oexp = _run_probe()
+            assert r_bad_oexp["ok"] is False
+            assert r_bad_oexp["checks"]["persona_tool_experiences_readback_ok"] is False
+            assert r_bad_oexp["errors"]["persona_owner"] == "persona_owner_experience_row_invalid"
+
+        # (d) Institutional hit carrying an expired owner row's source_event_id fails closed.
+        state.clear(); state.update(_base_state())
+        state["owner"]["body"]["count"] = 2
+        state["owner"]["body"]["experiences"] = [
+            {**_make_owner_exp_row(source_event_id="ev-exp-old", memory_id="pmem-exp-old"), "expires_at": "2025-01-01T00:00:00Z"},
+            {**_make_owner_exp_row(source_event_id="ev-1", memory_id="pmem-1"), "expires_at": "2099-01-01T00:00:00Z"},
+        ]
+        _set_hits("inst", [
+            {"type": "institutional", "entry": {"entry_id": "inst-exp-leak", "tenant_id": "tenant-a", "source_event_id": "ev-exp-old", "content": {}}}
+        ])
+        r_exp_leak = _run_probe(limit=20)
+        assert r_exp_leak["ok"] is False
+        assert r_exp_leak["checks"]["zero_institutional_leakage"] is False
+
         # Institutional leakage (matching event id, inner source_event_id, experience_kind, or mislabelled persona hit) fails closed.
         for bad_inst_hit in (
             {"type": "institutional", "entry": {"entry_id": "inst-1", "tenant_id": "tenant-a", "source_event_id": "ev-1", "content": {}}},
@@ -5645,9 +5836,9 @@ def test_p3b_probe_receipt_cross_verification_bounded_window_and_fail_closed_neg
 
         # Defect 3: institutional wrong scope / wrong count / empty entry fail closed.
         for bad_inst_body, expect_err in (
-            ({"hits": [], "count": 0, "scope": "persona", "read_only": True}, "memory_response_malformed"),
-            ({"hits": [], "count": 1, "scope": "institutional", "read_only": True}, "memory_response_malformed"),
-            ({"hits": [{"type": "institutional", "entry": {}}], "count": 1, "scope": "institutional", "read_only": True}, "memory_institutional_entry_invalid"),
+            ({"hits": [], "count": 0, "scope": "persona", "read_only": True, "authz": {"allowed": True}}, "memory_response_malformed"),
+            ({"hits": [], "count": 1, "scope": "institutional", "read_only": True, "authz": {"allowed": True}}, "memory_response_malformed"),
+            ({"hits": [{"type": "institutional", "entry": {}}], "count": 1, "scope": "institutional", "read_only": True, "authz": {"allowed": True}}, "memory_institutional_entry_invalid"),
         ):
             state.clear(); state.update(_base_state())
             state["inst"] = {"status": 200, "body": bad_inst_body}
@@ -5710,18 +5901,18 @@ def test_p3b_probe_receipt_cross_verification_bounded_window_and_fail_closed_neg
                 assert r["ok"] is False and r["checks"]["privacy_clean"] is False
 
         for bad_mem_body in (
-            {"read_only": True},
-            {"hits": "not-a-list", "count": 0, "scope": "persona", "read_only": True},
-            {"hits": [{"type": "institutional", "entry": _make_valid_probe_memory_entry(memory_id="pmem-1", source_event_id="ev-1")}], "count": 1, "scope": "persona", "read_only": True},
-            {"hits": [{"type": "persona", "entry": _make_valid_probe_memory_entry(memory_id="pmem-1", source_event_id="ev-1")}], "count": 1, "scope": "institutional", "read_only": True},
-            {"hits": [{"type": "persona", "entry": _make_valid_probe_memory_entry(memory_id="pmem-1", source_event_id="ev-1")}], "count": 1, "read_only": True},
-            {"hits": [{"type": "persona", "entry": _make_valid_probe_memory_entry(memory_id="pmem-1", source_event_id="ev-1")}], "count": 0, "scope": "persona", "read_only": True},
-            {"hits": [{"type": "persona", "entry": _make_valid_probe_memory_entry(memory_id="pmem-1", source_event_id="ev-1")}], "scope": "persona", "read_only": True},
-            {"hits": [{"type": "persona", "entry": _make_valid_probe_memory_entry(memory_id="pmem-1", source_event_id="ev-1")}], "count": True, "scope": "persona", "read_only": True},
+            {"read_only": True, "authz": {"allowed": True}},
+            {"hits": "not-a-list", "count": 0, "scope": "persona", "read_only": True, "authz": {"allowed": True}},
+            {"hits": [{"type": "institutional", "entry": _make_valid_probe_memory_entry(memory_id="pmem-1", source_event_id="ev-1")}], "count": 1, "scope": "persona", "read_only": True, "authz": {"allowed": True}},
+            {"hits": [{"type": "persona", "entry": _make_valid_probe_memory_entry(memory_id="pmem-1", source_event_id="ev-1")}], "count": 1, "scope": "institutional", "read_only": True, "authz": {"allowed": True}},
+            {"hits": [{"type": "persona", "entry": _make_valid_probe_memory_entry(memory_id="pmem-1", source_event_id="ev-1")}], "count": 1, "read_only": True, "authz": {"allowed": True}},
+            {"hits": [{"type": "persona", "entry": _make_valid_probe_memory_entry(memory_id="pmem-1", source_event_id="ev-1")}], "count": 0, "scope": "persona", "read_only": True, "authz": {"allowed": True}},
+            {"hits": [{"type": "persona", "entry": _make_valid_probe_memory_entry(memory_id="pmem-1", source_event_id="ev-1")}], "scope": "persona", "read_only": True, "authz": {"allowed": True}},
+            {"hits": [{"type": "persona", "entry": _make_valid_probe_memory_entry(memory_id="pmem-1", source_event_id="ev-1")}], "count": True, "scope": "persona", "read_only": True, "authz": {"allowed": True}},
             {"hits": [
                 {"type": "persona", "entry": _make_valid_probe_memory_entry(memory_id="pmem-1", source_event_id="ev-1")},
                 {"type": "persona", "entry": _make_valid_probe_memory_entry(memory_id="pmem-2", source_event_id="ev-2")},
-            ], "count": 2, "scope": "persona", "read_only": True},
+            ], "count": 2, "scope": "persona", "read_only": True, "authz": {"allowed": True}},
         ):
             state.clear(); state.update(_base_state())
             state["mem"] = {"status": 200, "body": bad_mem_body}
@@ -6017,12 +6208,12 @@ def test_p3b_probe_is_strictly_read_only_and_guards_against_old_memory_server(
                 return
             stub_state["retrieve_hits"].append(self.path)
             if "session_id=p3b-readonly-probe-inst" in self.path:
-                body: dict[str, Any] = {"hits": [], "count": 0, "scope": "institutional"}
+                body: dict[str, Any] = {"hits": [], "count": 0, "scope": "institutional", "authz": {"allowed": True}}
                 if stub_state["inst_ro"] is not None:
                     body["read_only"] = stub_state["inst_ro"]
             else:
                 e1 = _make_valid_probe_memory_entry(memory_id="pmem-1", source_event_id="ev-1")
-                body = {"hits": [{"type": "persona", "entry": e1}], "count": 1, "scope": "persona"}
+                body = {"hits": [{"type": "persona", "entry": e1}], "count": 1, "scope": "persona", "authz": {"allowed": True}}
                 if stub_state["mem_ro"] is not None:
                     body["read_only"] = stub_state["mem_ro"]
             payload = json.dumps(body).encode("utf-8")
@@ -6140,7 +6331,7 @@ def test_p3b_probe_cli_redacts_inputs_on_success_failure_and_exception(monkeypat
                 }
                 status = 200
             elif "session_id=p3b-readonly-probe-inst" in self.path:
-                body = {"hits": [], "count": 0, "scope": "institutional", "read_only": True}
+                body = {"hits": [], "count": 0, "scope": "institutional", "read_only": True, "authz": {"allowed": True}}
                 status = 200
             elif f"session_persona_id={s_other}" in self.path:
                 status = state["cross_status"]
@@ -6154,7 +6345,7 @@ def test_p3b_probe_cli_redacts_inputs_on_success_failure_and_exception(monkeypat
                         persona_id=s_persona,
                         tenant_id=s_tenant,
                     )
-                    body = {"hits": [{"type": "persona", "entry": entry}], "count": 1, "scope": "persona", "read_only": True}
+                    body = {"hits": [{"type": "persona", "entry": entry}], "count": 1, "scope": "persona", "read_only": True, "authz": {"allowed": True}}
                 else:
                     body = {"detail": {"error": "memory_retrieve_unauthorized", "reason": s_reason}}
             payload = json.dumps(body).encode("utf-8")
@@ -6321,3 +6512,225 @@ def test_p3b_probe_cli_redacts_inputs_on_success_failure_and_exception(monkeypat
         srv.shutdown()
         th.join(timeout=5.0)
         srv.server_close()
+
+
+def test_p3b_probe_ttl_expiry_parity_real_http_and_negatives(tmp_path, monkeypatch):
+    """RES-P3B-PROBE-001: owner authoritative expires_at keeps probe and Memory expiry sets in lockstep."""
+    from datetime import timedelta
+    from services.memory import institutional_memory_store as im_mod
+    from services.memory import persona_memory_store as pm_mod
+    from services.persona import tool_experience as te_mod
+
+    monkeypatch.setenv("PERSONA_AUTH_MODE", "strict")
+    monkeypatch.setenv("PERSONA_JWT_SECRET", TEST_SECRET)
+    monkeypatch.setenv("PANTHEON_MEMORY_AUTH_MODE", "strict")
+    monkeypatch.setenv("PANTHEON_MEMORY_JWT_SECRET", TEST_SECRET)
+    monkeypatch.setenv("PANTHEON_MEMORY_AUTHZ_MODE", "local")
+    monkeypatch.setenv("PANTHEON_TOOL_EXPERIENCE_PROJECTION_ENABLED", "true")
+
+    personas_path = tmp_path / "personas.json"
+    pm_path = tmp_path / "persona_memory.json"
+    im_path = tmp_path / "institutional_memory.json"
+    persona_owner = PersistentPersonaOwner.from_json_path(personas_path)
+    cap_owner = PersistentCapabilitySnapshotOwner.from_json_path(tmp_path / "caps.json")
+    harness_owner = PersistentHarnessOwner(persona_owner)
+    measurement_owner = PersistentToolMeasurementOwner(persona_owner)
+    for pid in ("p-alpha", "p-beta"):
+        persona_owner.create(
+            CreatePersonaRequest(
+                actor_id="owner-actor",
+                persona_id=pid,
+                name=pid,
+                mandate="Paper research",
+                tenant_id="tenant-a",
+                strategy_family="momentum_stat_test",
+                metadata={"profile_revision": "rev-1", "market": "TW"},
+            )
+        )
+        raw = persona_owner._records.get(pid)
+        assert persona_owner._records.compare_and_set(
+            pid, raw, {**raw, "lifecycle_state": "paper_owner"}
+        )[0]
+        harness_owner.initialize(
+            pid, HarnessSurface.model_validate(BASE_HARNESS_SURFACE), "owner-actor"
+        )
+
+    pm_store = PersonaMemoryStore(pm_path)
+    im_store = InstitutionalMemoryStore(im_path)
+    monkeypatch.setattr(memory_main, "_persona_store", lambda: pm_store)
+    monkeypatch.setattr(memory_main, "_store", lambda: im_store)
+    persona_app = create_persona_app(
+        owner=persona_owner,
+        capability_owner=cap_owner,
+        harness_owner=harness_owner,
+        tool_measurement_owner=measurement_owner,
+    )
+    write_token = _jwt(
+        sub="persona-svc",
+        roles=["persona-svc", "persona.admin", "memory-writer"],
+        tenant_id="tenant-a",
+    )
+    read_token = _jwt(
+        sub="persona_cycle_controller",
+        roles=["persona_session"],
+        tenant_id="tenant-a",
+    )
+    beta_token = _jwt(sub="p-beta", roles=["persona_session"], tenant_id="tenant-a")
+
+    with _serve_uvicorn(memory_main.app) as memory_url, _serve_uvicorn(persona_app) as persona_url:
+        monkeypatch.setenv("PANTHEON_MEMORY_API_URL", memory_url)
+        monkeypatch.setenv("PANTHEON_MEMORY_AUTH_TOKEN", write_token)
+
+        measurement_owner.record_receipts(
+            persona_id="p-alpha",
+            tenant_id="tenant-a",
+            actor_id="openclaw-tool-broker",
+            receipts=[
+                _make_receipt(source_event_id="ttl-a1", attempt_id="ta1", work_ref="tw-a1", tool="research.statsmodels.ols"),
+                _make_receipt(source_event_id="ttl-a2", attempt_id="ta2", work_ref="tw-a2", tool="research.statsmodels.ols"),
+                _make_receipt(source_event_id="ttl-a3", attempt_id="ta3", work_ref="tw-a3", tool="research.quantlib.vol"),
+                _make_receipt(source_event_id="ttl-a4", attempt_id="ta4", work_ref="tw-a4", tool="research.quantlib.vol"),
+            ],
+        )
+
+        st1, body1 = _http_json(
+            "POST",
+            f"{persona_url}/api/personas/p-alpha/tool-experiences/synthesize",
+            headers={
+                "Authorization": f"Bearer {write_token}",
+                "X-Tenant-Id": "tenant-a",
+                "Idempotency-Key": "ttl-syn-ols",
+            },
+            body={"hypothesis_class": "momentum_stat_test", "target_tool": "research.statsmodels.ols", "min_real_works": 2},
+        )
+        assert st1 == 201 and body1["delivery_status"] == "delivered"
+
+        orig_utc_now = te_mod._utc_now
+        with monkeypatch.context() as mp_offset:
+            mp_offset.setattr(
+                te_mod,
+                "_utc_now",
+                lambda now_fn=None: orig_utc_now(now_fn) + timedelta(seconds=12),
+            )
+            st2, body2 = _http_json(
+                "POST",
+                f"{persona_url}/api/personas/p-alpha/tool-experiences/synthesize",
+                headers={
+                    "Authorization": f"Bearer {write_token}",
+                    "X-Tenant-Id": "tenant-a",
+                    "Idempotency-Key": "ttl-syn-vol",
+                },
+                body={"hypothesis_class": "momentum_stat_test", "target_tool": "research.quantlib.vol", "min_real_works": 2},
+            )
+        assert st2 == 201 and body2["delivery_status"] == "delivered"
+
+        # Verify owner endpoint exposes authoritative expires_at matching Memory entries.
+        pe_st, pe_body = _http_json(
+            "GET",
+            f"{persona_url}/api/personas/p-alpha/tool-experiences",
+            headers={"Authorization": f"Bearer {write_token}", "X-Tenant-Id": "tenant-a"},
+        )
+        assert pe_st == 200 and pe_body["count"] == 2
+        owner_exp_by_eid = {row["source_event_id"]: row["expires_at"] for row in pe_body["experiences"]}
+        mem_entries = pm_store.list(persona_id="p-alpha", active_only=True, read_only=True)
+        mem_exp_by_eid = {entry.source_event_id: entry.expires_at for entry in mem_entries}
+        assert owner_exp_by_eid == mem_exp_by_eid
+        ts = sorted(
+            datetime.fromisoformat(exp.replace("Z", "+00:00"))
+            for exp in mem_exp_by_eid.values()
+            if exp
+        )
+        assert len(ts) == 2 and (ts[1] - ts[0]).total_seconds() >= 11.0
+
+        files_before = {
+            p.name: p.read_bytes()
+            for p in (personas_path, pm_path, im_path)
+            if p.exists()
+        }
+        assert {"personas.json", "persona_memory.json"}.issubset(files_before)
+
+        def _run(limit: int) -> dict[str, Any]:
+            return probe_p3b_tool_experience(
+                persona_url=persona_url,
+                memory_url=memory_url,
+                persona_id="p-alpha",
+                tenant_id="tenant-a",
+                persona_auth_token=write_token,
+                memory_reader_token=read_token,
+                other_persona_id="p-beta",
+                other_persona_token=beta_token,
+                limit=limit,
+            )
+
+        # Baseline now.
+        rep_now = _run(20)
+        assert rep_now["ok"] is True
+        assert rep_now["owner_experience_count"] == 2
+        assert rep_now["owner_delivered_experience_count"] == 2
+        assert rep_now["owner_expired_delivered_experience_count"] == 0
+        assert rep_now["memory_experience_count"] == 2
+        assert rep_now["matched_experience_count"] == 2
+
+        midpoint = ts[0] + (ts[1] - ts[0]) / 2
+        for label, point in (
+            ("before_first", ts[0] - timedelta(seconds=1)),
+            ("first_at_deadline", ts[0]),
+            ("between", midpoint),
+            ("both_expired", ts[1] + timedelta(seconds=1)),
+        ):
+            class _FixedClock(datetime):
+                @classmethod
+                def now(cls, tz=None):
+                    return point.astimezone(tz) if tz is not None else point.replace(tzinfo=None)
+
+            with monkeypatch.context() as mp_clock:
+                mp_clock.setattr(pm_mod, "datetime", _FixedClock)
+                mp_clock.setattr(im_mod, "datetime", _FixedClock)
+                mp_clock.setattr(te_mod, "datetime", _FixedClock)
+                if label == "before_first":
+                    r = _run(20)
+                    assert r["ok"] is True
+                    assert r["owner_delivered_experience_count"] == 2
+                    assert r["owner_expired_delivered_experience_count"] == 0
+                    assert r["matched_experience_count"] == 2
+                elif label == "first_at_deadline":
+                    r = _run(20)
+                    assert r["ok"] is True
+                    assert r["owner_experience_count"] == 2
+                    assert r["owner_delivered_experience_count"] == 1
+                    assert r["owner_expired_delivered_experience_count"] == 1
+                    assert r["memory_experience_count"] == 1
+                    assert r["matched_experience_count"] == 1
+                elif label == "between":
+                    for lim in (20, 1):
+                        r = _run(lim)
+                        assert r["ok"] is True
+                        assert r["owner_experience_count"] == 2
+                        assert r["owner_delivered_experience_count"] == 1
+                        assert r["owner_expired_delivered_experience_count"] == 1
+                        assert r["memory_experience_count"] == 1
+                        assert r["matched_experience_count"] == 1
+                        assert r["memory_window_truncated"] is False
+                elif label == "both_expired":
+                    for lim in (20, 1):
+                        r = _run(lim)
+                        assert r["ok"] is False
+                        assert r["owner_experience_count"] == 2
+                        assert r["owner_delivered_experience_count"] == 0
+                        assert r["owner_expired_delivered_experience_count"] == 2
+                        assert r["memory_experience_count"] == 0
+                        assert r["matched_experience_count"] == 0
+
+        # Clock back to real now: both active again.
+        rep_back = _run(20)
+        assert rep_back["ok"] is True
+        assert rep_back["owner_delivered_experience_count"] == 2
+        assert rep_back["owner_expired_delivered_experience_count"] == 0
+        assert rep_back["matched_experience_count"] == 2
+
+        files_after = {
+            p.name: p.read_bytes()
+            for p in (personas_path, pm_path, im_path)
+            if p.exists()
+        }
+        assert files_after == files_before

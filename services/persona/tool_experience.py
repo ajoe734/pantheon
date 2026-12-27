@@ -1607,6 +1607,7 @@ class PersistentToolExperienceOwner:
                     "attempts": row.get("attempts", 0),
                     "error": row.get("error"),
                     "memory_receipt": row.get("receipt"),
+                    "expires_at": payload.get("expires_at"),
                     "outcome": payload.get("outcome"),
                     "summary": payload.get("summary"),
                     "tool_experience": payload.get("tool_experience"),
@@ -1722,6 +1723,9 @@ def _validate_memory_retrieve_hits(
             if not isinstance(raw_scope, str) or raw_scope != expected_scope:
                 raise ValueError("memory_response_malformed")
         if max_hits is not None and len(hits) > max_hits:
+            raise ValueError("memory_response_malformed")
+        raw_authz = data.get("authz")
+        if not isinstance(raw_authz, Mapping) or raw_authz.get("allowed") is not True:
             raise ValueError("memory_response_malformed")
     entries: list[dict[str, Any]] = []
     for hit in hits:
@@ -3022,6 +3026,71 @@ def _compact_projected_tool_experience(
     return None
 
 
+def _validate_tool_experience_shape(te: Any) -> dict[str, Any]:
+    """Side-effect-free structural and inner-scope validation shared by OODA projection and probe."""
+    if not isinstance(te, Mapping):
+        raise TypeError("tool_experience must be a mapping")
+    if "relevance_scope" in te and (
+        not isinstance(te.get("relevance_scope"), str)
+        or te["relevance_scope"].strip() != "persona_private"
+    ):
+        raise ValueError("tool_experience.relevance_scope must be persona_private")
+    if "persona_only" in te and te.get("persona_only") is not True:
+        raise ValueError("tool_experience.persona_only must be True")
+
+    raw_app_data = te.get("applicable_data")
+    if raw_app_data is not None and not isinstance(raw_app_data, Mapping):
+        raise TypeError("applicable_data must be a mapping")
+    app_data = dict(raw_app_data) if isinstance(raw_app_data, Mapping) else {}
+    raw_dataset_refs = app_data.get("dataset_refs")
+    if raw_dataset_refs is not None and not isinstance(raw_dataset_refs, (list, tuple, set, frozenset)):
+        raise TypeError("applicable_data.dataset_refs must be a sequence")
+
+    mapping_fields: dict[str, dict[str, Any]] = {}
+    for field_name in (
+        "observation_window",
+        "cost_summary",
+        "latency_summary",
+        "replay_distribution",
+        "quality_distribution",
+    ):
+        raw_val = te.get(field_name)
+        if raw_val is not None and not isinstance(raw_val, Mapping):
+            raise TypeError(f"{field_name} must be a mapping")
+        mapping_fields[field_name] = dict(raw_val or {})
+
+    raw_confounders = te.get("confounders")
+    if raw_confounders is not None and not isinstance(raw_confounders, (list, tuple)):
+        raise TypeError("confounders must be a list")
+    raw_source_refs = te.get("source_refs")
+    if raw_source_refs is not None and not isinstance(raw_source_refs, (list, tuple)):
+        raise TypeError("source_refs must be a list")
+
+    confounders = list(raw_confounders or [])[:6]
+    source_refs = list(raw_source_refs or [])[:MAX_EXPERIENCE_SOURCE_REFS]
+    _json_utf8_bytes({
+        "applicable_data": app_data,
+        "observation_window": mapping_fields["observation_window"],
+        "work_count": te.get("work_count"),
+        "success_count": te.get("success_count"),
+        "failure_count": te.get("failure_count"),
+        "retry_count": te.get("retry_count", 0),
+        "cost_summary": mapping_fields["cost_summary"],
+        "latency_summary": mapping_fields["latency_summary"],
+        "replay_distribution": mapping_fields["replay_distribution"],
+        "quality_distribution": mapping_fields["quality_distribution"],
+        "confounders": confounders,
+        "source_refs": source_refs,
+    })
+    return {
+        "applicable_data": app_data,
+        "dataset_refs": tuple(raw_dataset_refs) if raw_dataset_refs is not None else (),
+        "mapping_fields": mapping_fields,
+        "confounders": confounders,
+        "source_refs": source_refs,
+    }
+
+
 def project_relevant_tool_experiences(
     raw_entries: Sequence[Mapping[str, Any]],
     *,
@@ -3094,6 +3163,13 @@ def project_relevant_tool_experiences(
             sp = content.get("structured_payload") if isinstance(content.get("structured_payload"), Mapping) else {}
             if sp.get("experience_kind") != TOOL_EXPERIENCE_KIND:
                 continue
+            if "relevance_scope" in sp and (
+                not isinstance(sp.get("relevance_scope"), str)
+                or sp["relevance_scope"].strip() != "persona_private"
+            ):
+                continue
+            if "persona_only" in sp and sp.get("persona_only") is not True:
+                continue
             te = sp.get("tool_experience")
             if not isinstance(te, Mapping):
                 malformed_count += 1
@@ -3116,34 +3192,12 @@ def project_relevant_tool_experiences(
                 exp_profile_rev = str(te.get("profile_revision") or "unknown").strip()
                 hyp = str(te.get("hypothesis_class") or "").strip()
 
-                raw_app_data = te.get("applicable_data")
-                if raw_app_data is not None and not isinstance(raw_app_data, Mapping):
-                    raise TypeError("applicable_data must be a mapping")
-                app_data = raw_app_data if isinstance(raw_app_data, Mapping) else {}
-                raw_dataset_refs = app_data.get("dataset_refs")
-                if raw_dataset_refs is not None and not isinstance(raw_dataset_refs, (list, tuple, set, frozenset)):
-                    raise TypeError("applicable_data.dataset_refs must be a sequence")
-                dataset_refs = raw_dataset_refs if raw_dataset_refs is not None else ()
-
-                mapping_fields: dict[str, dict[str, Any]] = {}
-                for field_name in (
-                    "observation_window",
-                    "cost_summary",
-                    "latency_summary",
-                    "replay_distribution",
-                    "quality_distribution",
-                ):
-                    raw_val = te.get(field_name)
-                    if raw_val is not None and not isinstance(raw_val, Mapping):
-                        raise TypeError(f"{field_name} must be a mapping")
-                    mapping_fields[field_name] = dict(raw_val or {})
-
-                raw_confounders = te.get("confounders")
-                if raw_confounders is not None and not isinstance(raw_confounders, (list, tuple)):
-                    raise TypeError("confounders must be a list")
-                raw_source_refs = te.get("source_refs")
-                if raw_source_refs is not None and not isinstance(raw_source_refs, (list, tuple)):
-                    raise TypeError("source_refs must be a list")
+                validated = _validate_tool_experience_shape(te)
+                app_data = validated["applicable_data"]
+                dataset_refs = validated["dataset_refs"]
+                mapping_fields = validated["mapping_fields"]
+                raw_confounders = validated["confounders"]
+                raw_source_refs = validated["source_refs"]
 
                 # Compute relevance score against current cycle work / data scope.
                 rel_score = 1
@@ -3692,22 +3746,28 @@ def _jwt_roles_hint(token: str) -> set[str]:
         return set()
 
 
-def _is_valid_unexpired_expires_at(raw_expires_at: Any, *, now_dt: datetime) -> bool:
-    """Return True when expires_at is omitted or is a valid timezone-aware future timestamp."""
+def _parse_optional_utc_expires_at(raw_expires_at: Any) -> tuple[bool, datetime | None]:
+    """Parse an optional timezone-aware ISO-8601 expires_at into (valid, utc_datetime_or_none)."""
     if raw_expires_at is None:
-        return True
+        return True, None
     if not isinstance(raw_expires_at, str) or not raw_expires_at.strip():
-        return False
+        return False, None
     candidate = raw_expires_at.strip()
     if candidate.endswith(("Z", "z")):
         candidate = candidate[:-1] + "+00:00"
     try:
         parsed = datetime.fromisoformat(candidate)
     except ValueError:
-        return False
+        return False, None
     if parsed.tzinfo is None:
-        return False
-    return parsed.astimezone(timezone.utc) > now_dt
+        return False, None
+    return True, parsed.astimezone(timezone.utc)
+
+
+def _is_valid_unexpired_expires_at(raw_expires_at: Any, *, now_dt: datetime) -> bool:
+    """Return True when expires_at is omitted or is a valid timezone-aware future timestamp."""
+    valid, parsed_utc = _parse_optional_utc_expires_at(raw_expires_at)
+    return valid and (parsed_utc is None or parsed_utc > now_dt)
 
 
 def _is_valid_owner_delivered_receipt(
@@ -3849,13 +3909,27 @@ def _is_valid_private_tool_experience_entry(
         or te["source_event_id"].strip() != clean_eid
     ):
         return False
-    return te.get("schema_version") == TOOL_EXPERIENCE_SCHEMA_VERSION
+    if te.get("schema_version") != TOOL_EXPERIENCE_SCHEMA_VERSION:
+        return False
+    if _scan_forbidden_privacy_keys(te):
+        return False
+    try:
+        _validate_tool_experience_shape(te)
+    except (TypeError, ValueError):
+        return False
+    return True
 
 
-def _is_valid_institutional_entry(entry: Any, *, tenant_id: str) -> bool:
-    """Verify required shape, active state, and tenant/event consistency on one institutional hit."""
+def _is_valid_institutional_entry(
+    entry: Any,
+    *,
+    tenant_id: str,
+    now_dt: datetime | None = None,
+) -> bool:
+    """Verify required shape, active unexpired state, and tenant/event consistency on one institutional hit."""
     if not isinstance(entry, Mapping):
         return False
+    resolved_now = now_dt if now_dt is not None else _utc_now()
     raw_entry_id = entry.get("entry_id")
     raw_eid = entry.get("source_event_id")
     if not isinstance(raw_entry_id, str) or not raw_entry_id.strip():
@@ -3863,6 +3937,8 @@ def _is_valid_institutional_entry(entry: Any, *, tenant_id: str) -> bool:
     if not isinstance(raw_eid, str) or not raw_eid.strip():
         return False
     if entry.get("superseded_by") or entry.get("archived_at"):
+        return False
+    if not _is_valid_unexpired_expires_at(entry.get("expires_at"), now_dt=resolved_now):
         return False
     raw_tenant = entry.get("tenant_id")
     if raw_tenant is None:
@@ -3876,6 +3952,10 @@ def _is_valid_institutional_entry(entry: Any, *, tenant_id: str) -> bool:
     sp = content.get("structured_payload")
     if sp is not None:
         if not isinstance(sp, Mapping):
+            return False
+        if sp.get("expires_at") is not None and not _is_valid_unexpired_expires_at(
+            sp.get("expires_at"), now_dt=resolved_now
+        ):
             return False
         if "tenant_id" in sp and (
             not isinstance(sp.get("tenant_id"), str) or sp["tenant_id"].strip() != tenant_id
@@ -3931,7 +4011,7 @@ def probe_p3b_tool_experience(
     owner_experience_count = 0
     owner_pending_count = 0
     owner_delivered_invalid_receipt_count = 0
-    owner_delivered_receipts: dict[str, set[str]] = {}
+    all_owner_delivered_receipts: dict[str, tuple[set[str], datetime | None]] = {}
     seen_owner_eids: set[str] = set()
     owner_mid_to_event: dict[str, str] = {}
     pe_ok = False
@@ -3950,6 +4030,7 @@ def probe_p3b_tool_experience(
             and isinstance(raw_count, int)
             and not isinstance(raw_count, bool)
             and raw_count == len(raw_exps)
+            and raw_count <= MAX_TOOL_EXPERIENCE_OUTBOX_ENTRIES
             and (
                 "projection_enabled" not in pe_body
                 or isinstance(pe_body.get("projection_enabled"), bool)
@@ -3976,6 +4057,10 @@ def probe_p3b_tool_experience(
                 ):
                     rows_valid = False
                     break
+                exp_valid, parsed_exp_dt = _parse_optional_utc_expires_at(row.get("expires_at"))
+                if not exp_valid:
+                    rows_valid = False
+                    break
                 clean_eid = eid.strip()
                 seen_owner_eids.add(clean_eid)
                 if row_status == "pending":
@@ -3990,7 +4075,7 @@ def probe_p3b_tool_experience(
                         owner_delivered_invalid_receipt_count += 1
                     else:
                         seen_owner_memory_ids.update(valid_mids)
-                        owner_delivered_receipts[clean_eid] = valid_mids
+                        all_owner_delivered_receipts[clean_eid] = (valid_mids, parsed_exp_dt)
                         for mid in valid_mids:
                             owner_mid_to_event[mid] = clean_eid
             if not rows_valid:
@@ -4072,6 +4157,13 @@ def probe_p3b_tool_experience(
             errors["memory_institutional"] = str(inst_res["error"] or "memory_institutional_error")
 
     now_dt = _utc_now()
+    owner_delivered_receipts: dict[str, set[str]] = {}
+    owner_expired_delivered_eids: set[str] = set()
+    for eid, (mids, exp_dt) in all_owner_delivered_receipts.items():
+        if exp_dt is not None and exp_dt <= now_dt:
+            owner_expired_delivered_eids.add(eid)
+        else:
+            owner_delivered_receipts[eid] = mids
     seen_own_memory_ids: set[str] = set()
     duplicate_own_memory_ids = False
     invalid_own_entry_count = 0
@@ -4112,7 +4204,7 @@ def probe_p3b_tool_experience(
         seen_inst_entry_ids: set[str] = set()
         invalid_inst_entry = False
         for entry in inst_entries:
-            if not _is_valid_institutional_entry(entry, tenant_id=clean_tenant):
+            if not _is_valid_institutional_entry(entry, tenant_id=clean_tenant, now_dt=now_dt):
                 invalid_inst_entry = True
             else:
                 clean_inst_id = entry["entry_id"].strip()
@@ -4177,7 +4269,7 @@ def probe_p3b_tool_experience(
         and not duplicate_own_memory_ids
         and len(valid_own_entries) >= effective_limit
     )
-    owner_outbox_at_cap = pe_ok and owner_experience_count >= MAX_TOOL_EXPERIENCE_OUTBOX_ENTRIES
+    owner_outbox_at_cap = pe_ok and owner_experience_count == MAX_TOOL_EXPERIENCE_OUTBOX_ENTRIES
     memory_window_truncated = memory_window_saturated and len(owner_delivered_receipts) > len(matched_event_ids)
 
     cross_verified = (
@@ -4198,7 +4290,7 @@ def probe_p3b_tool_experience(
     zero_institutional_leakage = (
         inst_ok
         and not inst_has_tool_experience
-        and len((own_event_ids | set(owner_delivered_receipts)) & inst_event_ids) == 0
+        and len((own_event_ids | seen_owner_eids) & inst_event_ids) == 0
     )
 
     privacy_clean = (
@@ -4278,6 +4370,7 @@ def probe_p3b_tool_experience(
         "memory_limit": effective_limit,
         "owner_experience_count": owner_experience_count,
         "owner_delivered_experience_count": len(owner_delivered_receipts),
+        "owner_expired_delivered_experience_count": len(owner_expired_delivered_eids),
         "owner_pending_experience_count": owner_pending_count,
         "owner_delivered_invalid_receipt_count": owner_delivered_invalid_receipt_count,
         "memory_experience_count": len(valid_own_entries),
@@ -4328,6 +4421,9 @@ def _redact_p3b_probe_report_for_cli(report: Mapping[str, Any]) -> dict[str, Any
         "memory_limit": int(report.get("memory_limit") or 0),
         "owner_experience_count": int(report.get("owner_experience_count") or 0),
         "owner_delivered_experience_count": delivered,
+        "owner_expired_delivered_experience_count": int(
+            report.get("owner_expired_delivered_experience_count") or 0
+        ),
         "owner_pending_experience_count": int(report.get("owner_pending_experience_count") or 0),
         "owner_delivered_invalid_receipt_count": int(
             report.get("owner_delivered_invalid_receipt_count") or 0
