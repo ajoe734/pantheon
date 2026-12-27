@@ -5484,6 +5484,7 @@ def _chip_readback_entry(
         "date": session_date,
         "underlying_code": underlying_code,
         "available_time": event_time or last_success_at,
+        "provider_listed_count": 1,
         "normalized_row": {"date": session_date, "venue": venue, "underlying_code": underlying_code},
     }
     provenance: dict[str, Any] = {
@@ -5497,7 +5498,7 @@ def _chip_readback_entry(
         "connector_id": connector_id,
         "freshness": {
             "last_success_at": last_success_at,
-            "latest_receipt": {"ingest_run_id": run_id, "source_timestamp": event_time or last_success_at},
+            "latest_receipt": {"ingest_run_id": run_id, "source_timestamp": event_time or last_success_at, "normalized_count": 1},
             "source_timestamp": event_time or last_success_at,
             "source_timestamp_status": "valid",
             "status": "fresh",

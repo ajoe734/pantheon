@@ -4042,6 +4042,7 @@ def test_twse_margin_stored_empty_date_and_finmind_broker_stored_shape_readback(
                         "source_timestamp": "2026-11-18T23:53:58Z",
                         "source_timestamp_status": "valid",
                         "finished_at": "2026-11-18T23:53:58Z",
+                        "normalized_count": 1310,
                     },
                 },
                 "latest_source_record": {
@@ -5933,7 +5934,8 @@ def test_non_cash_profile_does_not_read_monitored_cash_snapshots_or_bind_cash_sy
     test_env["SOURCE_INGEST_ACTIVE_PAPER_SYMBOLS"] = "2330.TWSE"
     test_env["PANTHEON_REMOTE_DIR"] = str(ROOT)
     test_env["PYTHONPATH"] = str(ROOT)
-    test_env["PANTHEON_REFRESH_PREFLIGHT_NOW"] = "2026-06-23T23:30:00Z"
+    # After the pinned governed calendar was fetched; catch-up connectors refuse an unattested day.
+    test_env["PANTHEON_REFRESH_PREFLIGHT_NOW"] = "2026-11-12T23:30:00Z"
 
     proc = subprocess.run(
         ["bash", str(patched_script), "--refresh-only", "--output", str(output_file)],
