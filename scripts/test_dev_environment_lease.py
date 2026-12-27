@@ -2198,6 +2198,91 @@ class HeartbeatQuotaWaitTests(unittest.TestCase):
         response.read.return_value = json.dumps(payload).encode("utf-8")
         return response
 
+    def test_root_52003185391_quota_recovery_preserves_expiry_for_verify(self) -> None:
+        # The verify log shows the 403, not its reset header. Model reset as
+        # the observed extended expiry minus the 120s buffer.
+        reset = datetime(2026, 12, 26, 20, 49, 12, tzinfo=timezone.utc)
+        client = FakeClient()
+        client.state = state_for(
+            mode="deployment",
+            owner="pantheon:ajoe734/pantheon:52003185391:1",
+            heartbeat=reset.replace(minute=38, second=30),
+        )
+        client.content_sha = "initial"
+        mgr = manager(client)
+        local = lease.public_state(client.state, content_sha=client.content_sha)
+        for minute, second, remaining in [(39, 31, 1499), (40, 33, 1501), (41, 35, 1501)]:
+            client.now = reset.replace(minute=minute, second=second)
+            client.scripted_content = [
+                lease.RemoteContent(
+                    state=client.state,
+                    content_sha=client.content_sha,
+                    server_now=client.now,
+                    rate_limit_remaining=remaining,
+                    rate_limit_reset_at=reset,
+                )
+            ]
+            renewed, sha, _ = mgr.heartbeat(local, ttl_seconds=300, min_remaining_quota=1500)
+            local = lease.public_state(renewed, content_sha=sha)
+            with self.subTest(heartbeat=local["heartbeatAt"]):
+                self.assertEqual(local["expiresAt"], "2026-12-26T20:51:12Z")
+
+        client.scripted_content.clear()
+        client.now = reset.replace(minute=42, second=26)
+        quota = lease.GitHubRateLimitError(
+            403, "API rate limit exceeded", rate_limit_kind="primary",
+            remaining=0, reset_at=reset, server_now=client.now,
+        )
+
+        def advance(seconds: float) -> None:
+            client.now += timedelta(seconds=seconds)
+            client.content_sha = "fresh-after-reset"
+
+        with mock.patch.object(
+            client, "get_content", wraps=client.get_content, side_effect=[quota, mock.DEFAULT]
+        ), mock.patch.object(client, "sleep", create=True, side_effect=advance) as sleep:
+            verified = mgr.verify(local, max_heartbeat_age_seconds=120)
+        sleep.assert_called_once_with(408.0)  # 406s to reset + fixed jitter
+        self.assertEqual(verified["status"], "verified")
+        self.assertEqual(verified["heartbeatAt"], "2026-12-26T20:49:14Z")
+        self.assertEqual(verified["expiresAt"], "2026-12-26T20:54:14Z")
+        self.assertEqual(
+            client.put_expected_shas, ["initial", "blob-1", "blob-2", "fresh-after-reset"]
+        )
+
+    def test_renewal_preserves_only_live_remote_expiry_within_ttl_cap(self) -> None:
+        for caller in ("heartbeat", "verify"):
+            for remaining in (0, 180, 600, 3700):
+                with self.subTest(caller=caller, remaining=remaining):
+                    client = FakeClient()
+                    client.state = state_for(
+                        mode="deployment",
+                        heartbeat=NOW - timedelta(seconds=60),
+                        expires=NOW + timedelta(seconds=remaining),
+                    )
+                    client.content_sha = "current"
+                    local = lease.public_state(client.state, content_sha="old")
+                    local["expiresAt"] = lease.utc_iso(NOW + timedelta(seconds=1800))
+                    mgr = manager(client)
+
+                    def renew():
+                        if caller == "heartbeat":
+                            return mgr.heartbeat(local, ttl_seconds=300)[0]
+                        return mgr.verify(
+                            local, max_heartbeat_age_seconds=120, require_heartbeat_after=NOW
+                        )
+
+                    if remaining == 0:
+                        with self.assertRaises(lease.LeaseLost):
+                            renew()
+                        self.assertEqual(client.put_expected_shas, [])
+                    else:
+                        expected = min(3600, max(300, remaining))
+                        self.assertEqual(
+                            renew()["expiresAt"], lease.utc_iso(NOW + timedelta(seconds=expected))
+                        )
+                        self.assertEqual(client.put_expected_shas, ["current"])
+
     def test_root_47959867093_unextended_primary_403_12min_reset_still_fails_closed(
         self,
     ) -> None:
