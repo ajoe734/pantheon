@@ -5,8 +5,10 @@
   "reviewer": "Codex2",
   "target_repo": "pantheon",
   "base_branch": "dev",
-  "base_dev_sha": "0e15db92e5c1750ccb15c51560272dcc998d0533",
-  "problem_register_classes": ["R1"],
+  "base_dev_sha": "b9672a7477c6f9f4eabbe8cbcb8bbcc8c2ca300a",
+  "problem_register_classes": [
+    "R1"
+  ],
   "delivery_states": {
     "merged": false,
     "deployed": false,
@@ -36,9 +38,17 @@
     "license": "Apache-2.0",
     "added_rule_count": 1,
     "added_rule": {
-      "names": ["unshare"],
+      "names": [
+        "unshare"
+      ],
       "action": "SCMP_ACT_ALLOW",
-      "args": [{"index": 0, "value": 1342177280, "op": "SCMP_CMP_EQ"}],
+      "args": [
+        {
+          "index": 0,
+          "value": 1342177280,
+          "op": "SCMP_CMP_EQ"
+        }
+      ],
       "flag_meaning": "CLONE_NEWUSER (0x10000000) | CLONE_NEWNET (0x40000000) == 0x50000000 (1342177280)"
     },
     "other_syscalls_flags_caps_modified": false,
@@ -46,15 +56,29 @@
   },
   "governed_market_store_wiring": {
     "service_modified": "research-worker-gateway-compute-svc",
-    "environment_added": {"GOVERNED_MARKET_STORE_ROOT": "${GOVERNED_MARKET_STORE_ROOT:-/data/source-ingest/market_data_store}"},
-    "volumes_added": [{"type": "volume", "source": "source-ingest-data", "target": "/data/source-ingest/market_data_store", "read_only": true, "volume": {"subpath": "market_data_store"}}],
+    "environment_added": {
+      "GOVERNED_MARKET_STORE_ROOT": "${GOVERNED_MARKET_STORE_ROOT:-/data/source-ingest/market_data_store}"
+    },
+    "volumes_added": [
+      {
+        "type": "volume",
+        "source": "source-ingest-data",
+        "target": "/data/source-ingest/market_data_store",
+        "read_only": true,
+        "volume": {
+          "subpath": "market_data_store"
+        }
+      }
+    ],
     "whole_volume_mount_removed": true,
     "tokens_or_new_volumes_added": false,
     "source_ingest_controller_token_env_present": false,
     "other_services_modified": [],
     "parent_and_child_isolation_proof": {
       "parent_uid": 0,
-      "parent_ls_data_source_ingest": ["market_data_store"],
+      "parent_ls_data_source_ingest": [
+        "market_data_store"
+      ],
       "parent_controller_token_0600_fabricated": "ENOENT",
       "parent_other_source_secret_0644_fabricated": "ENOENT",
       "parent_market_store_write": "denied:30 (EROFS)",
@@ -62,7 +86,9 @@
       "child_euid": 65534,
       "child_gid": 65534,
       "child_cap_eff": "0000000000000000",
-      "child_ls_data_source_ingest": ["market_data_store"],
+      "child_ls_data_source_ingest": [
+        "market_data_store"
+      ],
       "child_controller_token_0600_fabricated": "ENOENT",
       "child_other_source_secret_0644_fabricated": "ENOENT",
       "child_market_store_write": "denied:30 (EROFS)",
@@ -82,13 +108,29 @@
     "docker_compose_version": "v5.5.0",
     "total_services_origin_dev": 73,
     "total_services_current": 73,
-    "changed_services": ["research-worker-gateway-compute-svc"],
-    "changed_keys_on_compute": ["environment", "security_opt", "volumes"],
+    "changed_services": [
+      "research-worker-gateway-compute-svc"
+    ],
+    "changed_keys_on_compute": [
+      "environment",
+      "security_opt",
+      "volumes"
+    ],
     "top_level_volumes_count": 51,
     "top_level_volumes_identical_to_origin_dev": true,
-    "security_opt": ["seccomp=./services/research-worker-gateway/seccomp-compute-sandbox.json"],
+    "security_opt": [
+      "seccomp=./services/research-worker-gateway/seccomp-compute-sandbox.json"
+    ],
     "governed_market_store_root": "${GOVERNED_MARKET_STORE_ROOT:-/data/source-ingest/market_data_store}",
-    "source_ingest_mount": {"type": "volume", "source": "source-ingest-data", "target": "/data/source-ingest/market_data_store", "read_only": true, "volume": {"subpath": "market_data_store"}},
+    "source_ingest_mount": {
+      "type": "volume",
+      "source": "source-ingest-data",
+      "target": "/data/source-ingest/market_data_store",
+      "read_only": true,
+      "volume": {
+        "subpath": "market_data_store"
+      }
+    },
     "stock_gateway_has_security_opt": false,
     "stock_gateway_has_source_ingest": false,
     "orchestrator_has_security_opt": false,
@@ -108,10 +150,18 @@
       "snapshot_id": "gmd-2026-11-24-103b4bd484112f9760ee1b76b7cdff5d604843c6",
       "dataset_manifest_digest": "sha256:7eb94501e7c2b22fd6861983242baabc7ab55e1f878982e2ddc94ae7e6233026",
       "as_of": "2026-11-25T12:00:00Z",
-      "analysis_paths": ["cointegration", "var_vecm", "markov_switching"],
+      "analysis_paths": [
+        "cointegration",
+        "var_vecm",
+        "markov_switching"
+      ],
       "seed": 42
     },
-    "limits": {"docker_memory": "1536m", "RESEARCH_WORKER_GATEWAY_MAX_ACTIVE_JOBS": 1, "RESEARCH_WORKER_GATEWAY_SANDBOX_MEMORY_MB": 1024},
+    "limits": {
+      "docker_memory": "1536m",
+      "RESEARCH_WORKER_GATEWAY_MAX_ACTIVE_JOBS": 1,
+      "RESEARCH_WORKER_GATEWAY_SANDBOX_MEMORY_MB": 1024
+    },
     "reproducible_commands": {
       "staging_note": "Stage services/research-worker-gateway/ (dirs 0755, files 0644) into $STAGE/gw so both uid=0 and uid=1000 can read it; create temporary Docker volumes $V_EMPTY (empty), $V_EMPTY_DIR (empty market_data_store/ + fake controller_token 0600 + fake other_source_secret.json 0644), and $V_INIT (120-day DailyBarsStore in market_data_store/ + same fake volume-root files). Remove all temporary volumes in finally.",
       "case_e1": "python3 scripts/disposable_container.py rwg-iso-case-e1 1 --rm --memory 1536m --security-opt \"seccomp=$PWD/services/research-worker-gateway/seccomp-compute-sandbox.json\" --mount \"type=volume,source=$V_EMPTY,target=/data/source-ingest/market_data_store,readonly,volume-subpath=market_data_store\" rc3-ac1-test:local python -c \"print('SHOULD_NOT_START')\"",
@@ -130,11 +180,21 @@
     "case_e2_empty_market_store_dir": {
       "passed": true,
       "verifier_stubbed": false,
-      "parent_visibility": {"uid": 0, "ls_parent": ["market_data_store"], "read_controller_token": "ENOENT", "read_other_source_secret.json": "ENOENT", "market_store_write": "denied:30"},
+      "parent_visibility": {
+        "uid": 0,
+        "ls_parent": [
+          "market_data_store"
+        ],
+        "read_controller_token": "ENOENT",
+        "read_other_source_secret.json": "ENOENT",
+        "market_store_write": "denied:30"
+      },
       "child_visibility": {
         "uid": 65534,
         "cap_eff": "0000000000000000",
-        "ls_parent": ["market_data_store"],
+        "ls_parent": [
+          "market_data_store"
+        ],
         "read_controller_token": "ENOENT",
         "read_other_source_secret.json": "ENOENT",
         "market_store_write": "denied:30",
@@ -145,7 +205,10 @@
       },
       "child_limits_input_mount_mode": "read_only_0440_dir_0550",
       "workspace_cleaned": true,
-      "empty_store_call": [503, "governed_dataset_unverifiable"],
+      "empty_store_call": [
+        503,
+        "governed_dataset_unverifiable"
+      ],
       "jobs_created": 0,
       "cgroup_memory_peak_bytes": 65511424,
       "cgroup_memory_peak_mib": 62.48
@@ -153,7 +216,15 @@
     "case_a_default_seccomp_subpath": {
       "passed": true,
       "verifier_stubbed": false,
-      "parent_visibility": {"uid": 0, "ls_parent": ["market_data_store"], "read_controller_token": "ENOENT", "read_other_source_secret.json": "ENOENT", "market_store_write": "denied:30"},
+      "parent_visibility": {
+        "uid": 0,
+        "ls_parent": [
+          "market_data_store"
+        ],
+        "read_controller_token": "ENOENT",
+        "read_other_source_secret.json": "ENOENT",
+        "market_store_write": "denied:30"
+      },
       "sandbox_isolation": {
         "available": false,
         "network_isolation": "unavailable",
@@ -161,12 +232,27 @@
         "unshare_path": "/usr/bin/unshare",
         "reason": "unshare_netns_denied:unshare: unshare failed: Operation not permitted"
       },
-      "mcp_facade": {"statsmodels_mcp_enabled": true, "statsmodels_real_backend_enabled": true, "statsmodels_invocable": false, "invocable_tools": [], "reason": "sandbox_isolation_unavailable"},
+      "mcp_facade": {
+        "statsmodels_mcp_enabled": true,
+        "statsmodels_real_backend_enabled": true,
+        "statsmodels_invocable": false,
+        "invocable_tools": [],
+        "reason": "sandbox_isolation_unavailable"
+      },
       "tools_list": [],
       "checks": {
-        "statsmodels_call": [503, "sandbox_isolation_unavailable"],
-        "qlib_call": [403, "activation_deferred"],
-        "stub_call": [403, "stub_worker_forbidden"],
+        "statsmodels_call": [
+          503,
+          "sandbox_isolation_unavailable"
+        ],
+        "qlib_call": [
+          403,
+          "activation_deferred"
+        ],
+        "stub_call": [
+          403,
+          "stub_worker_forbidden"
+        ],
         "missing_auth": 401,
         "wrong_auth": 403,
         "jobs_created": 0
@@ -177,8 +263,19 @@
     "case_b2_narrow_seccomp_mcp_disabled": {
       "passed": true,
       "verifier_stubbed": false,
-      "sandbox_isolation": {"available": true, "network_isolation": "linux_unshare_unprivileged_user_netns", "rlimit_isolation": true, "reason": "ok"},
-      "mcp_facade": {"statsmodels_mcp_enabled": false, "statsmodels_real_backend_enabled": true, "statsmodels_invocable": false, "invocable_tools": [], "reason": "research_worker_connector_disabled"},
+      "sandbox_isolation": {
+        "available": true,
+        "network_isolation": "linux_unshare_unprivileged_user_netns",
+        "rlimit_isolation": true,
+        "reason": "ok"
+      },
+      "mcp_facade": {
+        "statsmodels_mcp_enabled": false,
+        "statsmodels_real_backend_enabled": true,
+        "statsmodels_invocable": false,
+        "invocable_tools": [],
+        "reason": "research_worker_connector_disabled"
+      },
       "tools_list": [],
       "cgroup_memory_peak_bytes": 45621248,
       "cgroup_memory_peak_mib": 43.51
@@ -186,7 +283,13 @@
     "case_c_narrow_seccomp_subpath_unstubbed": {
       "passed": true,
       "verifier_stubbed": false,
-      "container_proc_posture": {"apparmor": "docker-default (enforce)", "Seccomp": "2", "Seccomp_filters": "1", "CapEff": "00000000a80425fb", "cap_sys_admin_bit": 0},
+      "container_proc_posture": {
+        "apparmor": "docker-default (enforce)",
+        "Seccomp": "2",
+        "Seccomp_filters": "1",
+        "CapEff": "00000000a80425fb",
+        "cap_sys_admin_bit": 0
+      },
       "negative_unshare_flags_denied": {
         "user_only": "rc=1 unshare: unshare failed: Operation not permitted",
         "net_only": "rc=1 unshare: unshare failed: Operation not permitted",
@@ -202,7 +305,15 @@
         "unshare --mount true -> rc=1 unshare: unshare failed: Operation not permitted",
         "unshare --user true -> rc=1 unshare: unshare failed: Operation not permitted"
       ],
-      "parent_visibility": {"uid": 0, "ls_parent": ["market_data_store"], "read_controller_token": "ENOENT", "read_other_source_secret.json": "ENOENT", "market_store_write": "denied:30"},
+      "parent_visibility": {
+        "uid": 0,
+        "ls_parent": [
+          "market_data_store"
+        ],
+        "read_controller_token": "ENOENT",
+        "read_other_source_secret.json": "ENOENT",
+        "market_store_write": "denied:30"
+      },
       "sandbox_security_checks": {
         "uid": 65534,
         "euid": 65534,
@@ -216,7 +327,9 @@
         "input_read_ok": true,
         "input_write": "readonly_ok:13",
         "input_chmod": "readonly_ok:1",
-        "ls_parent": ["market_data_store"],
+        "ls_parent": [
+          "market_data_store"
+        ],
         "read_controller_token": "ENOENT",
         "read_other_source_secret.json": "ENOENT",
         "market_store_write": "denied:30",
@@ -224,29 +337,84 @@
         "public_egress": "blocked:101",
         "metadata_egress": "blocked:101",
         "leaked_secrets": [],
-        "rlimits": {"RLIMIT_AS": [1073741824, 1073741824], "RLIMIT_CPU": [30, 30], "RLIMIT_FSIZE": [10485760, 10485760], "RLIMIT_NOFILE": [256, 256]},
+        "rlimits": {
+          "RLIMIT_AS": [
+            1073741824,
+            1073741824
+          ],
+          "RLIMIT_CPU": [
+            30,
+            30
+          ],
+          "RLIMIT_FSIZE": [
+            10485760,
+            10485760
+          ],
+          "RLIMIT_NOFILE": [
+            256,
+            256
+          ]
+        },
         "timeout_outcome": "timeout",
         "output_cap_outcome": "output_limit_exceeded",
         "workspace_cleaned": true
       },
-      "probe": {"passed": true, "read_only": true, "reason": null},
+      "probe": {
+        "passed": true,
+        "read_only": true,
+        "reason": null
+      },
       "mcp_and_statsmodels_checks": {
-        "versions": {"numpy": "2.4.6", "pandas": "3.0.6", "python": "3.11.18", "statsmodels": "0.15.0"},
-        "result_keys": ["cointegration", "markov_switching", "var_vecm"],
+        "versions": {
+          "numpy": "2.4.6",
+          "pandas": "3.0.6",
+          "python": "3.11.18",
+          "statsmodels": "0.15.0"
+        },
+        "result_keys": [
+          "cointegration",
+          "markov_switching",
+          "var_vecm"
+        ],
         "result_digest": "sha256:15e060df92f322c37051d113e1e1ffd33877ee322a42b705c6c36f323acf5da2",
-        "reproducible": {"reproducible": true, "exact_result_digest_match": true, "abs_tol": 1e-09, "rel_tol": 1e-07, "max_abs_diff": 0.0, "mismatches": []},
+        "reproducible": {
+          "reproducible": true,
+          "exact_result_digest_match": true,
+          "abs_tol": 1e-09,
+          "rel_tol": 1e-07,
+          "max_abs_diff": 0.0,
+          "mismatches": []
+        },
         "duration_ms_a": 8238,
         "duration_ms_b": 7648,
         "owner_readback_status": 200,
         "cross_tenant_readback_status": 403,
         "unscoped_readback_status": 403,
         "negatives": {
-          "wrong_digest": [403, "governed_dataset_mismatch"],
-          "tampered_price_series": [403, "governed_series_mismatch"],
-          "unbound_factor_series": [403, "governed_series_unbound"],
-          "missing_governance_decision_id": [403, "host_context_required"],
-          "qlib_deferred": [403, "activation_deferred"],
-          "stub_forbidden": [403, "stub_worker_forbidden"],
+          "wrong_digest": [
+            403,
+            "governed_dataset_mismatch"
+          ],
+          "tampered_price_series": [
+            403,
+            "governed_series_mismatch"
+          ],
+          "unbound_factor_series": [
+            403,
+            "governed_series_unbound"
+          ],
+          "missing_governance_decision_id": [
+            403,
+            "host_context_required"
+          ],
+          "qlib_deferred": [
+            403,
+            "activation_deferred"
+          ],
+          "stub_forbidden": [
+            403,
+            "stub_worker_forbidden"
+          ],
           "missing_auth": 401,
           "wrong_auth": 403
         },
@@ -256,8 +424,14 @@
       "cgroup_memory_peak_mib": 258.81,
       "container_limit_mib": 1536
     },
-    "container_pytest_root": {"returncode": 0, "summary": "15 passed, 1 warning in 47.65s"},
-    "container_pytest_non_root_1000": {"returncode": 0, "summary": "15 passed, 1 warning in 45.24s"},
+    "container_pytest_root": {
+      "returncode": 0,
+      "summary": "15 passed, 1 warning in 47.65s"
+    },
+    "container_pytest_non_root_1000": {
+      "returncode": 0,
+      "summary": "15 passed, 1 warning in 45.24s"
+    },
     "leftover_temp_volumes": []
   },
   "focused_tests": {
@@ -280,12 +454,71 @@
   "prior_ci_investigation": {
     "pr_number": 9411,
     "runs": [
-      {"run_id": 52018240273, "workflow": "Branch CI Gate", "attempt": 1, "head_sha": "abbbe4d9f18764db023b855c931b8c23ef217a22", "conclusion": "cancelled", "created_at": "2026-12-26T22:28:58Z", "updated_at": "2026-12-26T23:57:44Z", "first_failing_job": "Service suites (job 160860548375)", "first_failing_step": "step 2: Require every leg to succeed", "cause": "Concurrency cancellation when commit 09b3230336 triggered run 52025831226 at 2026-12-26T23:36:00Z; LEG_RESULTS='cancelled cancelled cancelled cancelled success cancelled success cancelled' (Test inventory guard and Python packaging provision passed; remaining legs cancelled at 23:36:00Z)."},
-      {"run_id": 52025831226, "workflow": "Branch CI Gate", "attempt": 1, "head_sha": "09b323033687fafb6851130bfc28afa3e83ff306", "conclusion": "cancelled", "created_at": "2026-12-26T23:36:00Z", "updated_at": "2026-12-26T23:36:53Z", "cause": "Concurrency cancellation when merge commit 3bf1888fe2 triggered run 52025926182 at 2026-12-26T23:36:52Z."},
-      {"run_id": 52025926182, "workflow": "Branch CI Gate", "attempt": 1, "head_sha": "3bf1888fe2a178eb41140e4468cf4dde81a2eaa1", "status_at_inspection": "queued_with_running_legs", "created_at": "2026-12-26T23:36:52Z", "completed_passed_jobs": ["Runtime mirror guard", "Commit trailers", "Classify docs-only change", "Test inventory guard"], "in_progress_jobs_at_inspection": ["Smoke acceptance", "Service suites (heavy installs)"], "note": "No test failure observed before pushing the new candidate head."},
-      {"run_id": 52018240192, "workflow": "Canonical Review Gate", "attempt": 1, "head_sha": "abbbe4d9f18764db023b855c931b8c23ef217a22", "conclusion": "success", "commit_status_posted": "failure (no approve review-proof tag)"},
-      {"run_id": 52022048610, "workflow": "Canonical Review Gate", "attempt": 1, "head_sha": "3dd3884dc9247546a0d3aa09bba9d6f703902ef8", "conclusion": "success", "commit_status_posted": "failure (review changes requested / reopened for head abbbe4d9f187)"},
-      {"run_id": 52025926178, "workflow": "Canonical Review Gate", "attempt": 1, "head_sha": "3bf1888fe2a178eb41140e4468cf4dde81a2eaa1", "conclusion": "success", "commit_status_posted": "failure (no approve review-proof tag)"}
+      {
+        "run_id": 52018240273,
+        "workflow": "Branch CI Gate",
+        "attempt": 1,
+        "head_sha": "abbbe4d9f18764db023b855c931b8c23ef217a22",
+        "conclusion": "cancelled",
+        "created_at": "2026-12-26T22:28:58Z",
+        "updated_at": "2026-12-26T23:57:44Z",
+        "first_failing_job": "Service suites (job 160860548375)",
+        "first_failing_step": "step 2: Require every leg to succeed",
+        "cause": "Concurrency cancellation when commit 09b3230336 triggered run 52025831226 at 2026-12-26T23:36:00Z; LEG_RESULTS='cancelled cancelled cancelled cancelled success cancelled success cancelled' (Test inventory guard and Python packaging provision passed; remaining legs cancelled at 23:36:00Z)."
+      },
+      {
+        "run_id": 52025831226,
+        "workflow": "Branch CI Gate",
+        "attempt": 1,
+        "head_sha": "09b323033687fafb6851130bfc28afa3e83ff306",
+        "conclusion": "cancelled",
+        "created_at": "2026-12-26T23:36:00Z",
+        "updated_at": "2026-12-26T23:36:53Z",
+        "cause": "Concurrency cancellation when merge commit 3bf1888fe2 triggered run 52025926182 at 2026-12-26T23:36:52Z."
+      },
+      {
+        "run_id": 52025926182,
+        "workflow": "Branch CI Gate",
+        "attempt": 1,
+        "head_sha": "3bf1888fe2a178eb41140e4468cf4dde81a2eaa1",
+        "status_at_inspection": "queued_with_running_legs",
+        "created_at": "2026-12-26T23:36:52Z",
+        "completed_passed_jobs": [
+          "Runtime mirror guard",
+          "Commit trailers",
+          "Classify docs-only change",
+          "Test inventory guard"
+        ],
+        "in_progress_jobs_at_inspection": [
+          "Smoke acceptance",
+          "Service suites (heavy installs)"
+        ],
+        "note": "No test failure observed before pushing the new candidate head."
+      },
+      {
+        "run_id": 52018240192,
+        "workflow": "Canonical Review Gate",
+        "attempt": 1,
+        "head_sha": "abbbe4d9f18764db023b855c931b8c23ef217a22",
+        "conclusion": "success",
+        "commit_status_posted": "failure (no approve review-proof tag)"
+      },
+      {
+        "run_id": 52022048610,
+        "workflow": "Canonical Review Gate",
+        "attempt": 1,
+        "head_sha": "3dd3884dc9247546a0d3aa09bba9d6f703902ef8",
+        "conclusion": "success",
+        "commit_status_posted": "failure (review changes requested / reopened for head abbbe4d9f187)"
+      },
+      {
+        "run_id": 52025926178,
+        "workflow": "Canonical Review Gate",
+        "attempt": 1,
+        "head_sha": "3bf1888fe2a178eb41140e4468cf4dde81a2eaa1",
+        "conclusion": "success",
+        "commit_status_posted": "failure (no approve review-proof tag)"
+      }
     ],
     "ci_return_20261227": {
       "pr": 9411,
@@ -295,10 +528,49 @@
       "refresh_base": "0e15db92e5c1750ccb15c51560272dcc998d0533",
       "actions_run_52035727186": "job 160919585493 (Test sweep shard 1): shard 1/3 331 passed, 1 failed (scripts/test_dev_tw_market_refresh.py TIMEOUT after 600s, wall 870s); all other completed legs (Smoke acceptance, Research suite, Service suites runtime/postgres/misc/heavy, shards 0 & 2, Packaging, Inventory guard, Commit trailers, Runtime mirror guard, Persona Owner Contract, Canonical Review Gate, Dependency Alert Reachability) passed; aggregator Service suites queued after shard 1 failure.",
       "control_run_52032895821": "dev push run 52032895821 (completed/success) on exact merge base 5f9ac7b7bd: job 160906977931 passed scripts/test_dev_tw_market_refresh.py (297 passed, 1 warning in 536.14s, wall 537.1s).",
-      "unchanged_blobs": {"scripts/test_dev_tw_market_refresh.py": "e4c03dd64b6f54b6c3c4d38327c0036cea651881", ".github/workflows/dev-tw-market-refresh.yml": "18b3b93a98fef511cab2119ce093c41693664e7d", "scripts/deploy_nonprod_vm.sh": "d52580d334cd241f2eb8dfca2e6a6a726adc943d", "scripts/ci_test_inventory.py": "0ce3fe78430a826bab00034cb2ea7568987fb8f8"},
-      "local_reproduction": {"command": "timeout -k 10 600 .venv-pantheon/bin/python3 -m pytest -q -p no:cacheprovider -rfE --tb=short scripts/test_dev_tw_market_refresh.py --durations=5", "tree_sha": "9af574383e3b91654e91a97b38e809bc537b5e5e", "start_utc": "2026-12-27T04:09:06Z", "end_utc": "2026-12-27T04:19:07Z", "rc": 124, "outcome": "TIMEOUT after 600s (not_counted_as_passed); 102/297 tests reached under host load avg 8.6-18.2 (12 cores), 1 failure at test #22 (test_exact_restore_readiness_failure_is_not_nonblocking_connector_success, which has a 30s subprocess timeout and passed when rerun in isolation in 17.31s)."},
-      "post_sync_replay": {"zero_product_diff_vs_9b46611e0f": true, "compose_config_quiet_9af574383e": "exit 0", "suite1_12_files_9af574383e": "104 passed, 3 warnings in 276.84s (exit 0)", "suite2_restore_up_deadline_9af574383e": "1 passed, 252 deselected in 26.20s (exit 0)", "suite3_p2b_quant_diagnostics_9af574383e": "2 passed, 113 deselected, 1 warning in 27.20s (exit 0)", "post_merge_0e15db92e5_head": "b81532d39d54f72457bbf44569a495014b81c1f3", "post_merge_0e15db92e5_overlap": "0 files overlap our 7 artifacts; 0 imports from modified BFF modules", "post_merge_0e15db92e5_compose_config_quiet": "exit 0", "post_merge_0e15db92e5_compose_contract": "5 passed in 1.89s (exit 0)"},
+      "unchanged_blobs": {
+        "scripts/test_dev_tw_market_refresh.py": "e4c03dd64b6f54b6c3c4d38327c0036cea651881",
+        ".github/workflows/dev-tw-market-refresh.yml": "18b3b93a98fef511cab2119ce093c41693664e7d",
+        "scripts/deploy_nonprod_vm.sh": "d52580d334cd241f2eb8dfca2e6a6a726adc943d",
+        "scripts/ci_test_inventory.py": "0ce3fe78430a826bab00034cb2ea7568987fb8f8"
+      },
+      "local_reproduction": {
+        "command": "timeout -k 10 600 .venv-pantheon/bin/python3 -m pytest -q -p no:cacheprovider -rfE --tb=short scripts/test_dev_tw_market_refresh.py --durations=5",
+        "tree_sha": "9af574383e3b91654e91a97b38e809bc537b5e5e",
+        "start_utc": "2026-12-27T04:09:06Z",
+        "end_utc": "2026-12-27T04:19:07Z",
+        "rc": 124,
+        "outcome": "TIMEOUT after 600s (not_counted_as_passed); 102/297 tests reached under host load avg 8.6-18.2 (12 cores), 1 failure at test #22 (test_exact_restore_readiness_failure_is_not_nonblocking_connector_success, which has a 30s subprocess timeout and passed when rerun in isolation in 17.31s)."
+      },
+      "post_sync_replay": {
+        "zero_product_diff_vs_9b46611e0f": true,
+        "compose_config_quiet_9af574383e": "exit 0",
+        "suite1_12_files_9af574383e": "104 passed, 3 warnings in 276.84s (exit 0)",
+        "suite2_restore_up_deadline_9af574383e": "1 passed, 252 deselected in 26.20s (exit 0)",
+        "suite3_p2b_quant_diagnostics_9af574383e": "2 passed, 113 deselected, 1 warning in 27.20s (exit 0)",
+        "post_merge_0e15db92e5_head": "b81532d39d54f72457bbf44569a495014b81c1f3",
+        "post_merge_0e15db92e5_overlap": "0 files overlap our 7 artifacts; 0 imports from modified BFF modules",
+        "post_merge_0e15db92e5_compose_config_quiet": "exit 0",
+        "post_merge_0e15db92e5_compose_contract": "5 passed in 1.89s (exit 0)"
+      },
       "policy_note": "No timeout extension, market-refresh edit, or empty commit; refresh test owned by TW-CHIP-REFRESH-NONTRADING-DAY-CATCHUP-20261227; fresh Codex2 exact-head review requested for new head."
+    },
+    "dirty_return_20261227": {
+      "returned_head": "165d5d8b92e9b3b4ca20dfd7b5cdc33a8bb246b9",
+      "returned_state": "all CI checks green + Codex2 approved, returned with mergeStateStatus=DIRTY (mergeable=CONFLICTING)",
+      "refresh_base": "b9672a7477c6f9f4eabbe8cbcb8bbcc8c2ca300a",
+      "merge_commit": "d66d23eeb361402c416ef974278e6fd4f947a6cd",
+      "conflict_file": "docs/operations/problem-register.md",
+      "conflict_detail": "R1 table row (L1536) collision with merged PR #9418 (PERSONA-TOOL-R1-P2C-BACKTEST-COLD-START-20261226); resolved by preserving both R1 entries verbatim (outside-backtick pipe delimiters unchanged: 4)",
+      "dockerfile_check": "origin/dev services/research/Dockerfile /opt/research-http/uvicorn CMD change does not affect research-worker-gateway-compute-svc (compose overrides command to exec uvicorn main:app --app-dir services/research-worker-gateway)",
+      "zero_product_diff_vs_165d5d8b92": true,
+      "compose_73_service_diff": "73/73 services identical to origin/dev except research-worker-gateway-compute-svc (environment, security_opt, volumes); 51/51 top-level volumes identical",
+      "post_merge_replay": {
+        "compose_config_quiet": "exit 0",
+        "suite1_12_files": "104 passed, 3 warnings in 93.86s",
+        "suite2_restore_up_deadline": "1 passed, 252 deselected in 15.89s",
+        "suite3_p2b_quant_diagnostics": "2 passed, 113 deselected, 1 warning in 18.60s"
+      }
     }
   },
   "runtime_budget_and_storage": {
@@ -308,7 +580,16 @@
     "new_persistent_writers": 0,
     "new_volumes": 0,
     "manifest_sync_required": false,
-    "existing_compute_limits_unchanged": {"mem_limit": "1536m", "sandbox_memory_mb": 1024, "max_active_jobs": 1, "profiles": ["root", "research"], "statsmodels_mcp_enabled_default": "false"}
+    "existing_compute_limits_unchanged": {
+      "mem_limit": "1536m",
+      "sandbox_memory_mb": 1024,
+      "max_active_jobs": 1,
+      "profiles": [
+        "root",
+        "research"
+      ],
+      "statsmodels_mcp_enabled_default": "false"
+    }
   },
   "rollback_plan": "Revert this task PR commit (or deploy the previous commit); research-worker-gateway-compute-svc immediately returns to Docker's default seccomp profile (fail-closed sandbox_isolation_unavailable) and removes the read-only market_data_store subpath mount. No host sysctl, AppArmor profile, volume schema, or external service state requires unwinding.",
   "open_risks_and_hosted_acceptance": [
