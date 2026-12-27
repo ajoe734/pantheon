@@ -622,3 +622,73 @@ def test_twse_margin_top_level_payload_date_roundtrip_and_tamper_rejection() -> 
             is_session_day=governed_chip_session_day,
         )
         assert sess is None and err, tampered
+
+
+def test_margin_chain_replay_rejects_missing_balances_and_zero_overlap_gap_bridge(tmp_path: Path) -> None:
+    import json
+    from services.source_ingestion.chip_publication_schedule import margin_chain_wiring
+
+    def _write_partition(root: Path, session: str, records) -> None:
+        part = root / "normalized" / "tw_margin_short_balance" / f"date={session}"
+        part.mkdir(parents=True, exist_ok=True)
+        with (part / "run.jsonl").open("w", encoding="utf-8") as fh:
+            for rec in records:
+                fh.write(json.dumps({"connector_id": rec.connector_id, "metadata": rec.metadata}) + "\n")
+
+    fetch_1224 = datetime(2026, 12, 24, 8, 25, tzinfo=TAIPEI_TZ)
+    fetch_1225 = datetime(2026, 12, 25, 8, 25, tzinfo=TAIPEI_TZ)
+
+    # 1. 10 symbols: 9 missing all margin/short balances + 1 numeric.
+    #    12/24 08:25 stores 12/23 (first load); resending exact same batch at 12/25 08:25 must fail closed.
+    root_10 = tmp_path / "ten_symbols"
+    payload_10 = [{"股票代號": f"{1000 + i}", "股票名稱": f"S{i}"} for i in range(10)]
+    payload_10[0].update({"融資前日餘額": "50", "融資今日餘額": "100", "融券前日餘額": "10", "融券今日餘額": "20"})
+    adapter_10 = TaiwanOfficialMarketDatasetAdapter(connector_id=TWSE_MARGIN, **margin_chain_wiring(TWSE_MARGIN, root=root_10))
+    recs_1223 = adapter_10.records_from_payload("tw_margin_short_balance", "TWSE", payload_10, fetch_time=fetch_1224, trace_id="t1")
+    assert {r.metadata["date"] for r in recs_1223} == {"2026-12-23"}
+    assert recs_1223[0].metadata["normalized_row"]["session_chain"]["status"] == "first_load_accepted"
+    _write_partition(root_10, "2026-12-23", recs_1223)
+    with pytest.raises(SourceEvidenceError, match="uncomparable 9"):
+        adapter_10.records_from_payload("tw_margin_short_balance", "TWSE", payload_10, fetch_time=fetch_1225, trace_id="t2")
+
+    # 2. All-missing 2-symbol batch: first load 12/23, resend at 12/25 08:25 must fail closed.
+    root_2 = tmp_path / "two_missing"
+    payload_2 = [{"股票代號": "2330", "股票名稱": "TSMC"}, {"股票代號": "2317", "股票名稱": "HH"}]
+    adapter_2 = TaiwanOfficialMarketDatasetAdapter(connector_id=TWSE_MARGIN, **margin_chain_wiring(TWSE_MARGIN, root=root_2))
+    recs_2 = adapter_2.records_from_payload("tw_margin_short_balance", "TWSE", payload_2, fetch_time=fetch_1224, trace_id="t1")
+    assert {r.metadata["date"] for r in recs_2} == {"2026-12-23"}
+    _write_partition(root_2, "2026-12-23", recs_2)
+    with pytest.raises(SourceEvidenceError, match="uncomparable 2"):
+        adapter_2.records_from_payload("tw_margin_short_balance", "TWSE", payload_2, fetch_time=fetch_1225, trace_id="t2")
+
+    # 3. Gap bridge: 12/23 absent, 12/22 holds only 2330 with numeric balances.
+    root_gap = tmp_path / "gap"
+    gap_part = root_gap / "normalized" / "tw_margin_short_balance" / "date=2026-12-22"
+    gap_part.mkdir(parents=True, exist_ok=True)
+    (gap_part / "run.jsonl").write_text(
+        json.dumps({"connector_id": TWSE_MARGIN, "metadata": {"date": "2026-12-22", "normalized_row": {
+            "symbol": "2330", "date": "2026-12-22", "margin_balance": 100, "short_balance": 20}}}) + "\n",
+        encoding="utf-8",
+    )
+    adapter_gap = TaiwanOfficialMarketDatasetAdapter(connector_id=TWSE_MARGIN, **margin_chain_wiring(TWSE_MARGIN, root=root_gap))
+    with pytest.raises(SourceEvidenceError, match="no comparable numeric"):
+        adapter_gap.records_from_payload(
+            "tw_margin_short_balance", "TWSE",
+            [{"股票代號": "1101", "股票名稱": "TCC", "融資前日餘額": "10", "融資今日餘額": "12",
+              "融券前日餘額": "1", "融券今日餘額": "2"}],
+            fetch_time=fetch_1225, trace_id="g1",
+        )
+    with pytest.raises(SourceEvidenceError, match="no comparable numeric"):
+        adapter_gap.records_from_payload(
+            "tw_margin_short_balance", "TWSE", [{"股票代號": "2330", "股票名稱": "TSMC"}],
+            fetch_time=fetch_1225, trace_id="g2",
+        )
+    bridged = adapter_gap.records_from_payload(
+        "tw_margin_short_balance", "TWSE",
+        [{"股票代號": "2330", "股票名稱": "TSMC", "融資前日餘額": "0", "融資今日餘額": "150",
+          "融券前日餘額": "0", "融券今日餘額": "30"}],
+        fetch_time=fetch_1225, trace_id="g3",
+    )
+    assert {r.metadata["date"] for r in bridged} == {"2026-12-24"}
+    chain = bridged[0].metadata["normalized_row"]["session_chain"]
+    assert chain["status"] == "gap_bridged" and chain["compared_session"] == "2026-12-22"

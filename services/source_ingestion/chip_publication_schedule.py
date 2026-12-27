@@ -38,6 +38,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from datetime import date, datetime, time, timedelta, timezone
+import math
 from pathlib import Path
 from typing import Any, Callable, Mapping, Sequence
 
@@ -1202,6 +1203,37 @@ def margin_chain_wiring(connector_id: str, *, root: str | Path | None = None) ->
     return {"previous_session_lookup": lookup, "accept_first_load": True}
 
 
+def _numeric_balance(value: Any) -> int | float | None:
+    if value is None or isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        return value
+    if isinstance(value, float) and math.isfinite(value):
+        return value
+    return None
+
+
+def _compare_balance_pair(
+    row: Mapping[str, Any],
+    prev: Mapping[str, Any],
+    margin_key: str,
+    short_key: str,
+    *,
+    strict_one_sided: bool,
+) -> bool | None:
+    rm = _numeric_balance(row.get(margin_key))
+    pm = _numeric_balance(prev.get("margin_balance"))
+    rs = _numeric_balance(row.get(short_key))
+    ps = _numeric_balance(prev.get("short_balance"))
+    m_both = rm is not None and pm is not None
+    s_both = rs is not None and ps is not None
+    if not m_both and not s_both:
+        return None
+    if strict_one_sided and ((rm is None) != (pm is None) or (rs is None) != (ps is None)):
+        return False
+    return (not m_both or rm == pm) and (not s_both or rs == ps)
+
+
 def verify_margin_session_chain(
     connector_id: str,
     inferred_session: date,
@@ -1232,28 +1264,30 @@ def verify_margin_session_chain(
     if compared_session is not None:
         return _verify_gap_bridge(connector_id, inferred_session, rows, stored_previous, compared_session,
                                   missing_sessions)
-    matched = mismatched = 0
+    matched = mismatched = uncomparable = 0
     mismatched_symbols: list[str] = []
     for row in rows:
         symbol = str(row.get("symbol") or "").strip().upper()
         prev = stored_previous.get(symbol)
         if prev is None:
             continue
-        same = (
-            row.get("margin_previous_balance") == prev.get("margin_balance")
-            and row.get("short_previous_balance") == prev.get("short_balance")
+        verdict = _compare_balance_pair(
+            row, prev, "margin_previous_balance", "short_previous_balance", strict_one_sided=True
         )
-        if same:
+        if verdict is None:
+            uncomparable += 1
+        elif verdict:
             matched += 1
         else:
             mismatched += 1
             if len(mismatched_symbols) < MARGIN_CHAIN_MAX_MISMATCH_SYMBOLS:
                 mismatched_symbols.append(symbol)
-    total = matched + mismatched
+    total = matched + mismatched + uncomparable
     if not matched or matched < MARGIN_CHAIN_MIN_MATCH_RATIO * total:
+        uncomparable_note = f", uncomparable {uncomparable}" if uncomparable else ""
         raise ChipSessionUndecidable(
             f"{connector_id}: inferred session {inferred_session.isoformat()} fails the provider balance chain "
-            f"(matched {matched}, mismatched {mismatched}; need at least {MARGIN_CHAIN_MIN_MATCH_RATIO:.0%}); "
+            f"(matched {matched}, mismatched {mismatched}{uncomparable_note}; need at least {MARGIN_CHAIN_MIN_MATCH_RATIO:.0%}); "
             "refusing to store"
         )
     return {"connector_id": connector_id, "session": inferred_session.isoformat(), "status": "chain_verified",
@@ -1262,17 +1296,20 @@ def verify_margin_session_chain(
 
 
 def _balance_match(rows: Sequence[Mapping[str, Any]], stored: Mapping[str, Mapping[str, Any]],
-                   margin_key: str, short_key: str) -> tuple[int, int]:
-    matched = mismatched = 0
+                   margin_key: str, short_key: str) -> tuple[int, int, int]:
+    matched = mismatched = uncomparable = 0
     for row in rows:
         prev = stored.get(str(row.get("symbol") or "").strip().upper())
         if prev is None:
             continue
-        if row.get(margin_key) == prev.get("margin_balance") and row.get(short_key) == prev.get("short_balance"):
+        verdict = _compare_balance_pair(row, prev, margin_key, short_key, strict_one_sided=False)
+        if verdict is None:
+            uncomparable += 1
+        elif verdict:
             matched += 1
         else:
             mismatched += 1
-    return matched, mismatched
+    return matched, mismatched, uncomparable
 
 
 def _verify_gap_bridge(connector_id, inferred_session, rows, stored, compared_session, missing_sessions):
@@ -1282,10 +1319,20 @@ def _verify_gap_bridge(connector_id, inferred_session, rows, stored, compared_se
         ("previous", ("margin_previous_balance", "short_previous_balance"), "payload is an earlier session"),
         ("own", ("margin_balance", "short_balance"), "payload repeats the stored session"),
     ):
-        matched, mismatched = _balance_match(rows, stored, *keys)
-        if matched and matched >= MARGIN_CHAIN_MIN_MATCH_RATIO * (matched + mismatched):
+        matched, mismatched, uncomparable = _balance_match(rows, stored, *keys)
+        comparable = matched + mismatched
+        if comparable == 0:
+            raise ChipSessionUndecidable(
+                f"{label} (no comparable numeric {kind} balances; uncomparable {uncomparable}); refusing to store"
+            )
+        if matched and matched >= MARGIN_CHAIN_MIN_MATCH_RATIO * comparable:
             raise ChipSessionUndecidable(
                 f"{label} ({why}: {kind} balances matched {matched}, mismatched {mismatched}); refusing to store"
+            )
+        if comparable < MARGIN_CHAIN_MIN_MATCH_RATIO * (comparable + uncomparable):
+            raise ChipSessionUndecidable(
+                f"{label} (insufficient comparable numeric {kind} balances: comparable {comparable}, "
+                f"uncomparable {uncomparable}; need at least {MARGIN_CHAIN_MIN_MATCH_RATIO:.0%}); refusing to store"
             )
     return {"connector_id": connector_id, "session": inferred_session.isoformat(), "status": "gap_bridged",
             "compared_session": compared_session.isoformat(),

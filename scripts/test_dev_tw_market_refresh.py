@@ -7981,3 +7981,71 @@ def test_full_market_batch_falsy_and_payload_date_end_to_end_roundtrip(tmp_path:
             label="verify_top_level_tampered",
         )
         assert proc_t.returncode != 0, (tampered, proc_t.stdout)
+
+
+def test_margin_chain_none_replay_keeps_weekend_preflight_proceeding(tmp_path: Path) -> None:
+    from services.source_ingestion.chip_publication_schedule import TAIPEI_TZ, margin_chain_wiring
+    from services.source_ingestion.connectors import SourceEvidenceError
+    from services.source_ingestion.connectors.taiwan_official import TaiwanOfficialMarketDatasetAdapter
+
+    cid, ds = "tw-official-twse-margin-balances", "tw_margin_short_balance"
+    dt_1224 = datetime(2026, 12, 24, 8, 25, tzinfo=TAIPEI_TZ)
+    dt_1225 = datetime(2026, 12, 25, 8, 25, tzinfo=TAIPEI_TZ)
+    dt_1226 = datetime(2026, 12, 26, 8, 25, tzinfo=TAIPEI_TZ)
+
+    def _write_part(root: Path, session: str, records: Any) -> None:
+        part = root / "normalized" / ds / f"date={session}"
+        part.mkdir(parents=True, exist_ok=True)
+        with (part / "run.jsonl").open("w", encoding="utf-8") as fh:
+            for rec in records:
+                fh.write(json.dumps({"connector_id": rec.connector_id, "metadata": rec.metadata}) + "\n")
+
+    # 1. Replaying 9 missing-balance + 1 numeric rows on 12/25 must be refused; stored latest stays 12/23,
+    #    so the 12/26 weekend preflight must proceed for 2026-12-24 instead of skipping as weekend.
+    root_bad = tmp_path / "missing"
+    payload_bad = [{"股票代號": f"{1000 + i}", "股票名稱": f"S{i}"} for i in range(10)]
+    payload_bad[0].update({"融資前日餘額": "50", "融資今日餘額": "100", "融券前日餘額": "10", "融券今日餘額": "20"})
+    adapter_bad = TaiwanOfficialMarketDatasetAdapter(connector_id=cid, **margin_chain_wiring(cid, root=root_bad))
+    recs_1223 = adapter_bad.records_from_payload(ds, "TWSE", payload_bad, fetch_time=dt_1224, trace_id="r1")
+    assert {r.metadata["date"] for r in recs_1223} == {"2026-12-23"}
+    _write_part(root_bad, "2026-12-23", recs_1223)
+    with pytest.raises(SourceEvidenceError, match="uncomparable 9"):
+        adapter_bad.records_from_payload(ds, "TWSE", payload_bad, fetch_time=dt_1225, trace_id="r2")
+    rb_1223 = _chip_readback_record(
+        cid, ds, "tw-official", f"{ds}.v1", "TWSE", "2026-12-23",
+        observed_at="2026-12-24T00:25:00Z", meta_extra=dict(recs_1223[0].metadata),
+    )
+    snap_1224 = _preflight_snapshot("2026-12-24", calendar_day="2026-12-26")
+    pf_bad = _run_preflight_script(False, dt_1226, snap_1224, profile=(cid, ds), readback=rb_1223)
+    assert (pf_bad["status"], pf_bad["session_date"]) == ("proceed", "2026-12-24"), pf_bad
+
+    # 2. Valid 12/24 batch (9/10 matched including legitimate zeros + 1 mismatched) passes chain_verified
+    #    and lets the 12/26 weekend preflight return skipped/weekend for 2026-12-24.
+    root_ok = tmp_path / "valid_zeros"
+    payload_1223_ok = [
+        {"股票代號": f"{1000 + i}", "股票名稱": f"S{i}",
+         "融資前日餘額": "0", "融資今日餘額": "0" if i < 4 else str(100 + i),
+         "融券前日餘額": "0", "融券今日餘額": "0" if i < 6 else str(10 + i)}
+        for i in range(10)
+    ]
+    adapter_ok = TaiwanOfficialMarketDatasetAdapter(connector_id=cid, **margin_chain_wiring(cid, root=root_ok))
+    ok_1223 = adapter_ok.records_from_payload(ds, "TWSE", payload_1223_ok, fetch_time=dt_1224, trace_id="v1")
+    _write_part(root_ok, "2026-12-23", ok_1223)
+    payload_1224_ok = [
+        {"股票代號": f"{1000 + i}", "股票名稱": f"S{i}",
+         "融資前日餘額": "999" if i == 9 else ("0" if i < 4 else str(100 + i)),
+         "融資今日餘額": str(200 + i),
+         "融券前日餘額": "0" if i < 6 else str(10 + i),
+         "融券今日餘額": str(20 + i)}
+        for i in range(10)
+    ]
+    ok_1224 = adapter_ok.records_from_payload(ds, "TWSE", payload_1224_ok, fetch_time=dt_1225, trace_id="v2")
+    chain_ok = ok_1224[0].metadata["normalized_row"]["session_chain"]
+    assert chain_ok["status"] == "chain_verified" and chain_ok["matched_count"] == 9 and chain_ok["mismatched_count"] == 1
+    rb_1224 = _chip_readback_record(
+        cid, ds, "tw-official", f"{ds}.v1", "TWSE", "2026-12-24",
+        observed_at="2026-12-25T00:25:00Z", meta_extra=dict(ok_1224[0].metadata),
+        freshness_extra={"latest_receipt": {"ingest_run_id": "run-2026-12-24", "finished_at": "2026-12-25T00:25:00Z", "normalized_count": 10}},
+    )
+    pf_ok = _run_preflight_script(False, dt_1226, snap_1224, profile=(cid, ds), readback=rb_1224)
+    assert (pf_ok["status"], pf_ok["reason"], pf_ok["session_date"]) == ("skipped", "weekend", "2026-12-24"), pf_ok

@@ -689,3 +689,120 @@ def test_dateless_mi_margn_rebuild_window_and_session_basis_guards() -> None:
     assert verify_margin_session_chain(twse, date(2026, 12, 24), good_1224, stored_1223)["status"] == "chain_verified"
     with pytest.raises(ChipSessionUndecidable, match="refusing to store"):
         verify_margin_session_chain(twse, date(2026, 12, 24), stale_1223, stored_1223)
+
+
+def test_margin_chain_requires_comparable_numeric_evidence() -> None:
+    from services.source_ingestion.chip_publication_schedule import ChipSessionUndecidable, verify_margin_session_chain
+
+    twse = "tw-official-twse-margin-balances"
+    # 10 overlapping symbols: 9 missing both balances (None) + 1 numeric mismatched -> must NOT count None == None.
+    stored_9_none = {f"{1000 + i}": {"margin_balance": None, "short_balance": None} for i in range(10)}
+    stored_9_none["1000"] = {"margin_balance": 100, "short_balance": 20}
+    rows_9_none_mismatch = [
+        {"symbol": f"{1000 + i}", "margin_previous_balance": None, "short_previous_balance": None}
+        for i in range(10)
+    ]
+    rows_9_none_mismatch[0] = {"symbol": "1000", "margin_previous_balance": 999, "short_previous_balance": 20}
+    with pytest.raises(ChipSessionUndecidable, match="matched 0, mismatched 1, uncomparable 9"):
+        verify_margin_session_chain(twse, date(2026, 12, 24), rows_9_none_mismatch, stored_9_none)
+
+    # 9 missing + 1 numeric matched: 1/10 < 90% threshold -> refused.
+    rows_9_none_match = [dict(r) for r in rows_9_none_mismatch]
+    rows_9_none_match[0] = {"symbol": "1000", "margin_previous_balance": 100, "short_previous_balance": 20}
+    with pytest.raises(ChipSessionUndecidable, match="matched 1, mismatched 0, uncomparable 9"):
+        verify_margin_session_chain(twse, date(2026, 12, 24), rows_9_none_match, stored_9_none)
+
+    # All missing 2/2 -> refused.
+    stored_2_none = {"2330": {"margin_balance": None, "short_balance": None},
+                     "2317": {"margin_balance": None, "short_balance": None}}
+    rows_2_none = [{"symbol": "2330", "margin_previous_balance": None, "short_previous_balance": None},
+                   {"symbol": "2317", "margin_previous_balance": None, "short_previous_balance": None}]
+    with pytest.raises(ChipSessionUndecidable, match="matched 0, mismatched 0, uncomparable 2"):
+        verify_margin_session_chain(twse, date(2026, 12, 24), rows_2_none, stored_2_none)
+
+    # Boolean False/True must never be treated as numeric 0/1.
+    stored_bool = {"2330": {"margin_balance": 0, "short_balance": 1}}
+    rows_bool = [{"symbol": "2330", "margin_previous_balance": False, "short_previous_balance": True}]
+    with pytest.raises(ChipSessionUndecidable, match="matched 0, mismatched 0, uncomparable 1"):
+        verify_margin_session_chain(twse, date(2026, 12, 24), rows_bool, stored_bool)
+
+    # Legitimate zero balances match and preserve the 90% threshold (9/10 accepted, 8/10 refused).
+    stored_10 = {f"{1000 + i}": {"margin_balance": 0 if i < 3 else 100 + i, "short_balance": 0 if i < 5 else 10 + i}
+                 for i in range(10)}
+    rows_10_9match = [
+        {"symbol": f"{1000 + i}",
+         "margin_previous_balance": 999 if i == 9 else (0 if i < 3 else 100 + i),
+         "short_previous_balance": 0 if i < 5 else 10 + i}
+        for i in range(10)
+    ]
+    res = verify_margin_session_chain(twse, date(2026, 12, 24), rows_10_9match, stored_10)
+    assert res["status"] == "chain_verified" and res["matched_count"] == 9 and res["mismatched_count"] == 1
+    rows_10_8match = [dict(r) for r in rows_10_9match]
+    rows_10_8match[8]["margin_previous_balance"] = 888
+    with pytest.raises(ChipSessionUndecidable, match="matched 8, mismatched 2"):
+        verify_margin_session_chain(twse, date(2026, 12, 24), rows_10_8match, stored_10)
+
+    # Single-side numeric equal (other side None on both) is accepted; one-sided missing is rejected.
+    stored_single = {"2330": {"margin_balance": 100, "short_balance": None}}
+    rows_single_ok = [{"symbol": "2330", "margin_previous_balance": 100, "short_previous_balance": None}]
+    assert verify_margin_session_chain(twse, date(2026, 12, 24), rows_single_ok, stored_single)["matched_count"] == 1
+    stored_both = {"2330": {"margin_balance": 100, "short_balance": 50}}
+    rows_one_missing = [{"symbol": "2330", "margin_previous_balance": 100, "short_previous_balance": None}]
+    with pytest.raises(ChipSessionUndecidable, match="matched 0, mismatched 1"):
+        verify_margin_session_chain(twse, date(2026, 12, 24), rows_one_missing, stored_both)
+
+
+def test_gap_bridge_requires_comparable_numeric_evidence() -> None:
+    from services.source_ingestion.chip_publication_schedule import ChipSessionUndecidable, verify_margin_session_chain
+
+    twse = "tw-official-twse-margin-balances"
+    kw = {"compared_session": date(2026, 12, 22), "missing_sessions": (date(2026, 12, 23),)}
+    stored_2330 = {"2330": {"margin_balance": 100, "short_balance": 20}}
+
+    # Zero symbol overlap, missing incoming balances, missing stored balances, missing only prev/own -> refused.
+    for _label, rows, stored in (
+        ("zero_overlap", [{"symbol": "1101", "margin_previous_balance": 10, "short_previous_balance": 1,
+                           "margin_balance": 20, "short_balance": 2}], stored_2330),
+        ("incoming_none", [{"symbol": "2330", "margin_previous_balance": None, "short_previous_balance": None,
+                            "margin_balance": None, "short_balance": None}], stored_2330),
+        ("stored_none", [{"symbol": "2330", "margin_previous_balance": 10, "short_previous_balance": 1,
+                          "margin_balance": 20, "short_balance": 2}],
+         {"2330": {"margin_balance": None, "short_balance": None}}),
+        ("missing_prev_only", [{"symbol": "2330", "margin_previous_balance": None, "short_previous_balance": None,
+                                "margin_balance": 20, "short_balance": 2}], stored_2330),
+        ("missing_own_only", [{"symbol": "2330", "margin_previous_balance": 10, "short_previous_balance": 1,
+                               "margin_balance": None, "short_balance": None}], stored_2330),
+    ):
+        with pytest.raises(ChipSessionUndecidable, match="no comparable numeric"):
+            verify_margin_session_chain(twse, date(2026, 12, 24), rows, stored, **kw)
+
+    # 9/10 missing balances -> insufficient comparable numeric balances (< 90%).
+    stored_10 = {f"{1000 + i}": {"margin_balance": 100 + i, "short_balance": 10 + i} for i in range(10)}
+    rows_9_missing = [
+        {"symbol": f"{1000 + i}", "margin_previous_balance": None, "short_previous_balance": None,
+         "margin_balance": None, "short_balance": None}
+        for i in range(10)
+    ]
+    rows_9_missing[0] = {"symbol": "1000", "margin_previous_balance": 500, "short_previous_balance": 50,
+                         "margin_balance": 600, "short_balance": 60}
+    with pytest.raises(ChipSessionUndecidable, match="insufficient comparable numeric"):
+        verify_margin_session_chain(twse, date(2026, 12, 24), rows_9_missing, stored_10, **kw)
+
+    # Valid numeric gap bridge including legitimate zero balances succeeds.
+    stored_zero = {"2330": {"margin_balance": 0, "short_balance": 0}}
+    rows_valid = [{"symbol": "2330", "margin_previous_balance": 50, "short_previous_balance": 0,
+                   "margin_balance": 60, "short_balance": 0}]
+    bridged = verify_margin_session_chain(twse, date(2026, 12, 24), rows_valid, stored_zero, **kw)
+    assert bridged["status"] == "gap_bridged" and bridged["compared_session"] == "2026-12-22"
+
+    # Earlier session and repeated session (including zero balances and dropped short_balance) are refused.
+    for match, rows, stored in (
+        ("earlier session", [{"symbol": "2330", "margin_previous_balance": 0, "short_previous_balance": 0,
+                              "margin_balance": 60, "short_balance": 10}], stored_zero),
+        ("repeats the stored session", [{"symbol": "2330", "margin_previous_balance": 50, "short_previous_balance": 5,
+                                         "margin_balance": 0, "short_balance": 0}], stored_zero),
+        ("repeats the stored session", [{"symbol": "2330", "margin_previous_balance": 50, "short_previous_balance": 5,
+                                         "margin_balance": 100, "short_balance": None}], stored_2330),
+    ):
+        with pytest.raises(ChipSessionUndecidable, match=match):
+            verify_margin_session_chain(twse, date(2026, 12, 24), rows, stored, **kw)
