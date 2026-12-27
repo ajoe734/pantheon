@@ -846,7 +846,7 @@ def test_news_refusal_reopens_once_through_real_search_gate_and_registration(tmp
 
 
 def test_top_three_refusals_yield_only_to_untried_supported_tickets(tmp_path):
-    from services.research.tests.test_template_demand_search import setup_search
+    from services.research.tests.test_template_demand_search import entries, setup_search
 
     world = World(tmp_path, [])
     world.registry_specs = [_news_ticket("a", ["volatility"]), _news_ticket("b", ["tw_price_daily.close"]),
@@ -856,7 +856,7 @@ def test_top_three_refusals_yield_only_to_untried_supported_tickets(tmp_path):
     demand = only_demand(world)
     first = demand["discovery"]["last_run"]["match_requests"]
     assert [r["matched_object_id"] for r in first] == ["a", "b", "c"]
-    search, _, _, _ = setup_search(tmp_path / "search", templates=[])
+    search, _, _, context = setup_search(tmp_path / "search", templates=[], run_budget=1)
     search.store = world.demands
     refused = search.run(demand)["discovery"]["template_search"]["match_evaluations"]
     assert [refused[r["match_id"]]["reason"] for r in first] == [
@@ -871,6 +871,16 @@ def test_top_three_refusals_yield_only_to_untried_supported_tickets(tmp_path):
     assert len(after["discovery"]["actions"]) == 4
     assert after["discovery"]["template_search"]["match_evaluations"] == refused
     assert world.http.count(("POST", "research", "/api/research/tickets")) == 4
+
+    # The fourth ticket must own the actual trial, even though a refused ticket left the top three.
+    context["templates"] = entries("qlib_alpha158:CORR5")
+    result = search.run(after)["discovery"]["template_search"]
+    mid = second[0]["match_id"]
+    aid, = result["match_evaluations"][mid]["attempts"]
+    assert result["templates_attempted"] == 1
+    assert result["attempts"][aid]["match_ids"] == [mid]
+    assert result["attempts"][aid]["family_id"] == "template:qlib_alpha158:volume"
+    assert all(result["match_evaluations"][key] == row for key, row in refused.items())
 
     # No promotion when all libraries for the family are spent, or when the declaration overrides the hint.
     def requests(tried):
