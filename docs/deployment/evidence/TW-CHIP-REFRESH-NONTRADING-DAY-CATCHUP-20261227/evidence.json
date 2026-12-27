@@ -3,11 +3,11 @@
   "task_id": "TW-CHIP-REFRESH-NONTRADING-DAY-CATCHUP-20261227",
   "owner": "Antigravity",
   "reviewer": "Codex2",
-  "delivery_state": "review_round_4_fixes_ready_for_codex2",
+  "delivery_state": "review_round_4_dev_synced_ready_for_codex2",
   "branch": "task/TW-CHIP-REFRESH-NONTRADING-DAY-CATCHUP-20261227",
   "anchor_commit": "141bb1fb40",
-  "base_dev_sha": "f0e1576d4e",
-  "merge_commit_with_dev": "f40044e2e5",
+  "base_dev_sha": "b5b6e11827",
+  "merge_commit_with_dev": "81e3872246",
   "register_attachment": {
     "file": "docs/operations/problem-register.md",
     "lines": "see docs/operations/problem-register.md rows carried from the previous round; not edited in this round",
@@ -120,7 +120,7 @@
     "5_dateless_twse_margin_reliable_session_basis_fail_closed": "is_dateless_chip_rebuild_window + preflight/readback checks reject date-only, timezone-naive timestamps, ambiguous overnight rebuild window [05:23:16, 05:40) Taipei, non-session holiday/weekend dates, invalid/mismatched session_chain, and uncovered calendar dates; covered by test_dateless_mi_margn_rebuild_window_and_session_basis_guards and test_dateless_twse_margin_rejects_unreliable_session_basis",
     "6_all_chip_and_taifex_sources_inventoried_and_fixed": "All 7 CHIP_PUBLICATION_SCHEDULES plus tw-finmind-broker-daily-report (8 total) unified under CATCHUP_CHIP_CONNECTORS; non-catchup profiles explicitly retain early skip (test_non_chip_profiles_keep_nontrading_day_skip)",
     "7_no_new_schedules_or_writers_and_external_caps_documented": "See runtime_budget_and_external_request_caps; workflow retains exact 4 crons and 1 job (test_mixed_nontrading_day_catchup_and_skip_outcomes_pass_without_new_schedules)",
-    "8_independent_review_and_required_ci": "Awaiting Codex2 exact-head review and required CI on the new round 4 head"
+    "8_independent_review_and_required_ci": "Synced latest origin/dev (b5b6e11827) and completed Branch CI run 52159703488 triage (unrelated out-of-scope services/execution unmocked telemetry DNS hang); awaiting Codex2 exact-head review and required CI on the synced head"
   },
   "runtime_budget_and_external_request_caps": {
     "new_scheduled_jobs": 0,
@@ -246,6 +246,12 @@
       "location": "scripts/deploy_nonprod_vm.sh preflight coverage_readback_unavailable",
       "summary": "Unavailable FinMind source-records readback (a second internal read, broker coverage only) still proceeds; behaviour and its test predate this round and were not part of the review finding.",
       "disposition": "recorded_for_reviewer"
+    },
+    {
+      "id": "RESIDUAL-EXECUTION-TEST-UNMOCKED-TELEMETRY-DNS",
+      "location": "services/execution/lean_runtime/test_paper_signal_producer.py:2485,2958,3247,3268; services/execution/lean_runtime/paper_runtime.py:9437",
+      "summary": "TestInstrumentCounterfactualWriter inherits PANTHEON_TELEMETRY_API_URL=http://telemetry:8083 without mocking emit_payload or urllib.request.urlopen, causing live socket.getaddrinfo('telemetry', 8083) lookups that ignore urllib's socket timeout; in PR #9427 Branch CI run 52159703488 job 161293296595 this hung >3m per test and tripped the 810s services/execution suite timeout (exit 124, 813s). Outside this task's artifact scope.",
+      "disposition": "deferred_out_of_scope_record_for_coordinator"
     }
   ],
   "review_round_2": {
@@ -354,6 +360,55 @@
       {
         "command": "post-merge (f40044e2e5): bash -n scripts/deploy_nonprod_vm.sh && git diff --check origin/dev && pytest scripts/test_deploy_script_size_bounds.py services/source_ingestion/tests/test_tw_official_chip_full_market.py",
         "result": "exit 0; 32 passed in 4.85s"
+      }
+    ]
+  },
+  "ci_run_52159703488_triage_and_dev_sync": {
+    "previous_head": "c1345defd92d90823d6897015bab199712f03001",
+    "ci_run_id": 52159703488,
+    "failed_job_id": 161293296595,
+    "failed_job_name": "Service suites (misc)",
+    "aggregator_job_id": 161311423712,
+    "aggregator_job_name": "Service suites",
+    "passing_ci_jobs_on_previous_head": [
+      "13/15 Branch CI jobs passed on c1345defd92d90823d6897015bab199712f03001",
+      "scripts/test_dev_tw_market_refresh.py: 394 passed in 233.5s (pytest 232.51s), job 161293296735",
+      "scripts/test_dev_tw_market_refresh_workflow.py: 110 passed in 148.1s (pytest 147.12s), job 161293296632",
+      "scripts/test_source_ingest_deploy_diagnostics_contract.py: 56 passed in 77.9s, job 161293296809"
+    ],
+    "root_cause": "services/execution hit the 810s suite timeout (exit 124, 813s) due to unmocked live socket.getaddrinfo(\"telemetry\", 8083) hangs (>3m each) in TestInstrumentCounterfactualWriter::test_a_decision_is_graded_once_across_repeat_and_restart and test_failed_enqueue_leaves_the_decision_pending_for_the_next_attempt (PANTHEON_TELEMETRY_API_URL=http://telemetry:8083). Unrelated to this task's diff (0 files touched under services/execution/; dev run 52157628254 job 161292386178 at base f0e1576d4e passed services/execution in 279s).",
+    "synced_origin_dev_sha": "b5b6e118271b4b630adb221cf4a5e0af2438c268",
+    "merge_commit_sha": "81e387224603bb3c9a71a3f3fb3661836b631aca",
+    "post_sync_verification": [
+      {
+        "batch": "1_syntax_diff_size_bounds",
+        "command": "bash -n scripts/deploy_nonprod_vm.sh && git diff --check origin/dev && .venv-pantheon/bin/python3 -m pytest -q -s -p no:cacheprovider scripts/test_deploy_script_size_bounds.py",
+        "result": "exit 0; 6 passed in 1.52s (transport bytes=500865 limit=524288 left=23423; restore memory_llm_bridge_env left=23311)"
+      },
+      {
+        "batch": "2_services_execution",
+        "command": ".venv-pantheon/bin/python3 -m pytest -q -p no:cacheprovider services/execution/lean_runtime/test_paper_signal_producer.py services/execution/lean_runtime/test_expression_policy.py services/execution/lean_runtime/test_futures_session_inputs.py services/execution/lean_runtime/test_instrument_candidates.py services/execution/test_market_snapshot_admission.py",
+        "result": "exit 0; 335 passed, 3 warnings, 25 subtests passed in 68.78s (wall=71s, load 2.85 -> 2.74)"
+      },
+      {
+        "batch": "3_source_ingestion",
+        "command": ".venv-pantheon/bin/python3 -m pytest -q -p no:cacheprovider services/source_ingestion/tests/{test_tw_official_chip_full_market,test_tw_margin_session_chain_wired,test_chip_publication_schedule,test_taiwan_official_connectors,test_finmind_taiwan_connectors,test_controller_worker,test_finmind_broker_whole_market_per_symbol}.py",
+        "result": "exit 0; 571 passed, 1 skipped, 1 warning in 155.75s (wall=158s, load 2.62 -> 2.07)"
+      },
+      {
+        "batch": "4a_deploy_nonprod_vm",
+        "command": ".venv-pantheon/bin/python3 -m pytest -q -p no:cacheprovider scripts/test_deploy_nonprod_vm.py -k \"taiwan or preflight or chip or refresh or margin or ssf or taifex or finmind or broker\"",
+        "result": "exit 0; 118 passed, 247 deselected in 549.65s (wall=551s, load 1.99 -> 5.47)"
+      },
+      {
+        "batch": "4b_workflow_diagnostics_contract",
+        "command": ".venv-pantheon/bin/python3 -m pytest -q -p no:cacheprovider scripts/test_dev_tw_market_refresh_workflow.py scripts/test_source_ingest_deploy_diagnostics_contract.py",
+        "result": "exit 0; 166 passed in 467.00s (wall=468s, load 5.47 -> 2.85)"
+      },
+      {
+        "batch": "5_refresh_solo",
+        "command": ".venv-pantheon/bin/python3 -m pytest -q -p no:cacheprovider scripts/test_dev_tw_market_refresh.py",
+        "result": "exit 0; 394 passed, 1 warning in 382.62s (wall=383s, load 2.78 -> 2.66; 217.38s headroom under 600s CI cap)"
       }
     ]
   }
