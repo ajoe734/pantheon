@@ -12940,3 +12940,83 @@ def test_native_audit_rows_and_overflow_survive_restart_and_expire(tmp_path, sto
     now[0] += 3600
     assert broker.run_record(ref) is None
     assert broker._store.count(ref, "tool_search") == 0
+
+
+def test_mcp_snapshot_needs_session_registration_and_current_grant(tmp_path):
+    import persona_tool_broker as ptb
+    from integrations.openclaw.persona_agent_sync import MCP_PUBLISHED_NAMES
+
+    market = ptb.PERSONA_MARKET_DATA_SNAPSHOT_TOOL
+    pricing = ptb.PERSONA_PRICING_ANALYTICS_TOOL
+    schemas = {market: ptb.MARKET_DATA_SNAPSHOT_PARAMETERS_SCHEMA, pricing: ptb.PRICING_ANALYTICS_PARAMETERS_SCHEMA}
+    grants, catalog, registrations = {}, [], []
+    for name, schema in schemas.items():
+        server, version, digest = ptb.MCP_CONTRACTS[name]
+        grants[name] = {"governance_decision_id": "d-" + name, "tool_version": version,
+                        "server_id": server, "schema_digest": digest, "data_classes": ["market_daily"],
+                        "read_write_behavior": "read_only", "expires_at": "2099-01-01T00:00:00Z"}
+        catalog.append({"name": MCP_PUBLISHED_NAMES[name], "source": "mcp", "server_id": "bundle-mcp",
+                        "plugin_id": "bundle-mcp", "version": "unknown", "schema_digest": "unknown",
+                        "registered_server": server})
+        registrations.append({"name": name, "server_id": server, "version": version,
+                              "schema_digest": digest, "parameters": schema})
+    config = BrokerConfig(enabled=True, token=TOKEN, state_path=str(tmp_path / "readback.db"),
+                          market_data_connector_enabled=True, quantlib_pricing_connector_enabled=True)
+    broker = PersonaToolBroker(config, agent_lookup=lambda _: None, memory_get=Memory(),
+                               market_data_get=lambda **_: pytest.fail("unexpected read"),
+                               pricing_analytics_call=lambda **_: pytest.fail("unexpected job"),
+                               gateway_catalog_get=_ok_gateway_catalog(catalog))
+    agent = {"profile": {"allow": [market, pricing]}, "pantheon_tool_grants": grants}
+    run = {"run_ref": "ptr-alpha", "tenant_id": "tenant-a", "snapshot_id": "snap", "purpose": "daily_cycle"}
+    owner = {"persona_id": ALPHA, "snapshot_id": "snap", "status": "allowed", "executable": True,
+             "effective_tools": [market, pricing], "tool_pins": copy.deepcopy(grants)}
+    shared = {"agent_id": ALPHA, "session_key": SESSION_KEY, "plugin_id": ptb.PLUGIN_ID,
+              "plugin_version": "1.0.0", "observed_at_ms": time.time() * 1000, "tools": []}
+    hook = dict(shared, provenance="llm_input_observed", run_id="r1")
+    factory = dict(shared, provenance="tool_factory_registered", mcp_registrations=registrations)
+
+    def snapshot():
+        result, _, _ = broker._capability_snapshot(
+            {}, ALPHA, run, agent=agent, session_key=SESSION_KEY, run_id="r1", prefetched_owner_data=owner,
+            hook_runtime=hook, call_runtime=factory)
+        return {row["name"]: row for group in ("effective", "unknown_or_degraded") for row in result[group]}
+
+    def refused(reason):
+        rows = snapshot()
+        assert rows[pricing]["invocable"] is True
+        assert not rows[market]["invocable"] and rows[market]["reason"] == reason
+
+    assert snapshot()[market]["invocable"]
+    for target, patch, reason in [
+        (catalog[0], {"source": "plugin"}, "server_identity_mismatch"),
+        (catalog[0], {"plugin_id": "other"}, "runtime_identity_unverified"),
+        (catalog[0], {"registered_server": None}, "runtime_identity_unverified"),
+        (catalog[0], {"version": "2.0.0"}, "tool_version_mismatch"),
+        (registrations[0], {"server_id": "other"}, "server_identity_mismatch"),
+        (registrations[0], {"version": "1.0.1"}, "tool_version_mismatch"),
+        (registrations[0], {"schema_digest": "sha256:" + "0" * 64}, "schema_digest_mismatch"),
+        (registrations[0], {"parameters": {"type": "object"}}, "schema_digest_mismatch"),
+        (registrations[0], {"parameters": None}, "schema_digest_mismatch"),
+        (owner, {"revoked_tools": [market]}, "capability_access_revoked"),
+        (owner, {"active_grants": {**grants, market: dict(grants[market], data_classes=["governed_market_bars"])}},
+         "data_entitlement_denied"),
+        (owner, {"revoked_decisions": ["d-" + market]}, "capability_access_revoked"),
+        (owner["tool_pins"][market], {"schema_digest": "sha256:" + "e" * 64}, "schema_digest_mismatch"),
+        (grants[market], {"data_classes": ["governed_market_bars"]}, "data_entitlement_denied"),
+        (grants[market], {"expires_at": "2020-01-01T00:00:00Z"}, "capability_expired"),
+    ]:
+        original = dict(target)
+        target.update(patch)
+        refused(reason)
+        target.clear()
+        target.update(original)
+    registrations.append(dict(registrations[0]))
+    refused("runtime_identity_unverified")
+    registrations.pop()
+    catalog.append(dict(catalog[0], source="plugin"))
+    refused("server_identity_mismatch")
+    catalog.pop()
+    registrations.pop(0)
+    refused("runtime_identity_unverified")
+    hook["run_id"] = "another"
+    assert not snapshot()[pricing]["invocable"]
