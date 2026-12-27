@@ -324,6 +324,33 @@ def evolution_owner_request(
         raise
 
 
+_UNIQUE_COUNT_HEADERS = frozenset({
+    "x-total-count",
+    "x-export-total-count",
+    "x-excluded-unscoped-count",
+})
+
+
+def _fold_response_headers(raw_headers: Any) -> Dict[str, str]:
+    """Fold response headers to a dict while rejecting duplicate Research count headers."""
+    # Check type(raw_headers) so unittest.mock.MagicMock uses its configured items().
+    pairs = (
+        raw_headers.multi_items()
+        if callable(getattr(type(raw_headers), "multi_items", None))
+        else raw_headers.items()
+    )
+    folded: Dict[str, str] = {}
+    seen_counts: set[str] = set()
+    for key, value in pairs:
+        lowered = key.lower() if isinstance(key, str) else ""
+        if lowered in _UNIQUE_COUNT_HEADERS:
+            if lowered in seen_counts:
+                raise ValueError(f"Duplicate response count header: {lowered}")
+            seen_counts.add(lowered)
+        folded[key] = value
+    return folded
+
+
 def http_request_json_with_headers(
     url: str,
     method: str = "GET",
@@ -342,7 +369,7 @@ def http_request_json_with_headers(
             status_code = int(resp.status)
             raw = resp.read()
             body = json.loads(raw.decode("utf-8")) if raw else None
-            response_headers = {key: value for key, value in resp.headers.items()}
+            response_headers = _fold_response_headers(resp.headers)
             record_downstream_outcome(url, ok=True, status_code=status_code)
             return status_code, response_headers, body
     except urllib.error.HTTPError as exc:

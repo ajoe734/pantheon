@@ -1,6 +1,7 @@
 """Only synthetic reads. DEV-4's fixture builds the DEV-3 sample in a child process."""
 from copy import deepcopy
 from datetime import datetime, timedelta, timezone
+import http.client
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 from pathlib import Path
@@ -1402,3 +1403,275 @@ def test_three_way_service_read_export_and_verifier_match_on_legacy_unstamped_pa
     zero_report = verify_snapshot(zero_snap, tenant)
     assert not zero_report["passed"]
     assert any("unknown_task" in failure for failure in zero_report["failures"])
+
+
+def _http_message(pairs):
+    message = http.client.HTTPMessage()
+    for key, value in pairs:
+        message.add_header(key, value)
+    return message
+
+
+def _count_rows(count):
+    return [{"task_id": f"mine-{i:02}", "tenant_id": "tenant-dev"} for i in range(count)]
+
+
+@pytest.mark.parametrize("pairs,target,reason_suffix", [
+    ([("X-Total-Count", "25"), ("X-Export-Total-Count", "27"),
+      ("X-Excluded-Unscoped-Count", "2"), ("X-Excluded-Unscoped-Count", "1")],
+     "X-Excluded-Unscoped-Count", "_duplicate"),
+    ([("X-Total-Count", "25"), ("X-Export-Total-Count", "27"),
+      ("X-Excluded-Unscoped-Count", "0"), ("X-Excluded-Unscoped-Count", "1"),
+      ("X-Excluded-Unscoped-Count", "0")],
+     "X-Excluded-Unscoped-Count", "_duplicate"),
+    ([("X-Total-Count", "25"), ("X-Export-Total-Count", "26"),
+      ("X-Excluded-Unscoped-Count", "1"), ("X-Excluded-Unscoped-Count", "1")],
+     "X-Excluded-Unscoped-Count", "_duplicate"),
+    ([("X-Total-Count", "25"), ("X-Export-Total-Count", "25"),
+      ("X-Excluded-Unscoped-Count", "0"), ("X-Excluded-Unscoped-Count", "0")],
+     "X-Excluded-Unscoped-Count", "_duplicate"),
+    ([("X-Total-Count", "25"), ("X-Export-Total-Count", "26"),
+      ("X-Excluded-Unscoped-Count", "1"), ("x-excluded-unscoped-count", "1")],
+     "X-Excluded-Unscoped-Count", "_duplicate"),
+    ([("X-Total-Count", "25"), ("X-Export-Total-Count", "27"),
+      ("X-Excluded-Unscoped-Count", "2"), ("x-excluded-unscoped-count", "1")],
+     "X-Excluded-Unscoped-Count", "_duplicate"),
+    ([("X-Total-Count", "25"), ("X-Total-Count", "25"),
+      ("X-Export-Total-Count", "26"), ("X-Excluded-Unscoped-Count", "1")],
+     "X-Total-Count", "_duplicate"),
+    ([("X-Total-Count", "25"), ("x-total-count", "24"),
+      ("X-Export-Total-Count", "26"), ("X-Excluded-Unscoped-Count", "1")],
+     "X-Total-Count", "_duplicate"),
+    ([("X-Total-Count", "25"), ("X-Export-Total-Count", "26"),
+      ("X-Export-Total-Count", "26"), ("X-Excluded-Unscoped-Count", "1")],
+     "X-Export-Total-Count", "_duplicate"),
+    ([("X-Total-Count", "25"), ("X-Export-Total-Count", "26"),
+      ("x-export-total-count", "27"), ("X-Excluded-Unscoped-Count", "1")],
+     "X-Export-Total-Count", "_duplicate"),
+])
+def test_count_header_rejects_duplicate_http_message_declarations(pairs, target, reason_suffix):
+    message = _http_message(pairs)
+    with pytest.raises(builder.check.Invalid) as exc_info:
+        builder._count_header(message, target, "tasks")
+    assert str(exc_info.value) == f"tasks.{target.lower()}{reason_suffix}"
+
+
+@pytest.mark.parametrize("mapping,target", [
+    ({"X-Total-Count": "25", "x-total-count": "25"}, "X-Total-Count"),
+    ({"X-Total-Count": "25", "x-total-count": "24"}, "X-Total-Count"),
+    ({"X-Export-Total-Count": "26", "x-export-total-count": "26"}, "X-Export-Total-Count"),
+    ({"X-Export-Total-Count": "26", "x-export-total-count": "27"}, "X-Export-Total-Count"),
+    ({"X-Excluded-Unscoped-Count": "1", "x-excluded-unscoped-count": "1"}, "X-Excluded-Unscoped-Count"),
+    ({"X-Excluded-Unscoped-Count": "2", "x-excluded-unscoped-count": "1"}, "X-Excluded-Unscoped-Count"),
+])
+def test_count_header_rejects_mixed_case_dict_duplicates(mapping, target):
+    with pytest.raises(builder.check.Invalid) as exc_info:
+        builder._count_header(mapping, target, "tasks")
+    assert str(exc_info.value) == f"tasks.{target.lower()}_duplicate"
+
+
+@pytest.mark.parametrize("bad_value", [
+    "2, 1", "1, 1", "0, 1, 0", "+1", "-1", "-0", "+0",
+    " 1", "1 ", "1_0", "1.0", "\u0662", "\uff12", "",
+    1, True, None, "9" * 5000,
+])
+def test_count_header_enforces_strict_non_negative_ascii_decimal(bad_value):
+    with pytest.raises(builder.check.Invalid) as exc_info:
+        builder._count_header({"X-Excluded-Unscoped-Count": bad_value}, "X-Excluded-Unscoped-Count", "tasks")
+    message = str(exc_info.value)
+    assert message == "tasks.x-excluded-unscoped-count"
+    if isinstance(bad_value, str) and bad_value:
+        assert bad_value not in message
+
+
+def test_collect_reads_rejects_duplicates_on_all_three_sources_without_extra_requests():
+    cases = [
+        ("tasks", [
+            ("X-Total-Count", "25"), ("X-Export-Total-Count", "27"),
+            ("X-Excluded-Unscoped-Count", "2"), ("X-Excluded-Unscoped-Count", "1"),
+        ], "tasks.x-excluded-unscoped-count_duplicate", 1),
+        ("tasks", [
+            ("X-Total-Count", "25"), ("X-Export-Total-Count", "27"),
+            ("X-Excluded-Unscoped-Count", "0"), ("X-Excluded-Unscoped-Count", "1"),
+            ("X-Excluded-Unscoped-Count", "0"),
+        ], "tasks.x-excluded-unscoped-count_duplicate", 1),
+        ("tasks", [
+            ("X-Total-Count", "25"), ("X-Export-Total-Count", "26"),
+            ("X-Excluded-Unscoped-Count", "2"),
+        ], "tasks.excluded_unscoped_count", 1),
+        ("runs", [
+            ("X-Total-Count", "0"), ("X-Total-Count", "0"), ("X-Export-Total-Count", "0"),
+        ], "runs.x-total-count_duplicate", 2),
+        ("runs", [
+            ("X-Total-Count", "0"), ("X-Export-Total-Count", "0"), ("x-export-total-count", "1"),
+        ], "runs.x-export-total-count_duplicate", 2),
+        ("entries", [
+            ("X-Total-Count", "0"), ("x-total-count", "0"),
+        ], "entries.x-total-count_duplicate", 3),
+    ]
+    for failing_source, bad_pairs, expected_err, expected_calls in cases:
+        seen = []
+
+        def fetch(url, token, tenant):
+            del token, tenant
+            path = url[len("https://research.internal"):]
+            seen.append(path)
+            if path == builder.SOURCES[failing_source]:
+                rows = _count_rows(25) if failing_source == "tasks" else []
+                return 200, _http_message(bad_pairs), rows
+            if path == builder.SOURCES["tasks"]:
+                return 200, _http_message([
+                    ("X-Total-Count", "25"), ("X-Export-Total-Count", "26"), ("X-Excluded-Unscoped-Count", "1"),
+                ]), _count_rows(25)
+            return 200, _http_message([
+                ("X-Total-Count", "0"), ("X-Export-Total-Count", "0"),
+            ]), []
+
+        with pytest.raises(builder.check.Invalid) as exc_info:
+            builder.collect_reads("https://research.internal", "read-token", "tenant-dev", fetch=fetch)
+        assert str(exc_info.value) == expected_err
+        assert len(seen) == expected_calls
+
+
+@pytest.mark.parametrize("task_count,export_total,excluded", [
+    (25, 26, 1),
+    (25, 25, 0),
+    (0, 0, 0),
+])
+def test_two_end_wire_agreement_for_valid_single_counts(task_count, export_total, excluded):
+    from services.control_plane.bff.command_adapters import base
+    from services.control_plane.bff.research.routes.tasks import _scoped_tasks
+    from services.research.tests.test_research_orchestrator_http_service import _strict_retry_jwt
+
+    tasks_body = _count_rows(task_count)
+    served_paths = []
+    jwt_token = _strict_retry_jwt(
+        secret="two-end-wire-count-header-secret-0123456789",
+        sub="reader",
+        roles=["viewer"],
+        tenant_id="tenant-dev",
+    )
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_GET(self):
+            path = self.path.split("?")[0]
+            served_paths.append(path)
+            if path == builder.SOURCES["tasks"]:
+                data = json.dumps(tasks_body).encode()
+                extra = [
+                    ("Cache-Control", "no-store"),
+                    ("Cache-Control", "private"),
+                    ("X-Custom", "first"),
+                    ("x-custom", "second"),
+                    ("X-Total-Count", str(task_count)),
+                    ("X-Export-Total-Count", str(export_total)),
+                    ("X-Excluded-Unscoped-Count", str(excluded)),
+                ]
+            else:
+                data = b"[]"
+                extra = [("X-Total-Count", "0"), ("X-Export-Total-Count", "0")]
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(data)))
+            for key, value in extra:
+                self.send_header(key, value)
+            self.end_headers()
+            self.wfile.write(data)
+
+        def log_message(self, *_):
+            pass
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        base_url = f"http://127.0.0.1:{server.server_port}"
+        reads = builder.collect_reads(base_url, jwt_token, "tenant-dev", fetch=builder._http_get)
+        assert reads["tasks"]["total"] == task_count
+        assert reads["tasks"]["source_total"] == export_total
+        assert reads["tasks"]["excluded_unscoped_count"] == excluded
+        assert len(served_paths) == 3
+
+        served_paths.clear()
+        status, headers, body = base.http_request_json_with_headers(
+            base_url + builder.SOURCES["tasks"],
+            auth_token=jwt_token,
+            tenant_id="tenant-dev",
+        )
+        assert status == 200 and len(served_paths) == 1
+        scoped, viewer_excluded = _scoped_tasks(body, headers, "tenant-dev")
+        assert len(scoped) == reads["tasks"]["total"] == task_count
+        assert viewer_excluded == reads["tasks"]["excluded_unscoped_count"] == excluded
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+@pytest.mark.parametrize("bad_pairs,target_lower", [
+    ([("X-Total-Count", "25"), ("X-Export-Total-Count", "27"),
+      ("X-Excluded-Unscoped-Count", "2"), ("X-Excluded-Unscoped-Count", "1")],
+     "x-excluded-unscoped-count"),
+    ([("X-Total-Count", "25"), ("X-Export-Total-Count", "27"),
+      ("X-Excluded-Unscoped-Count", "0"), ("X-Excluded-Unscoped-Count", "1"),
+      ("X-Excluded-Unscoped-Count", "0")],
+     "x-excluded-unscoped-count"),
+    ([("X-Total-Count", "25"), ("X-Export-Total-Count", "26"),
+      ("X-Excluded-Unscoped-Count", "1"), ("x-excluded-unscoped-count", "1")],
+     "x-excluded-unscoped-count"),
+    ([("X-Total-Count", "25"), ("X-Total-Count", "25"),
+      ("X-Export-Total-Count", "26"), ("X-Excluded-Unscoped-Count", "1")],
+     "x-total-count"),
+    ([("X-Total-Count", "25"), ("X-Export-Total-Count", "26"),
+      ("x-export-total-count", "26"), ("X-Excluded-Unscoped-Count", "1")],
+     "x-export-total-count"),
+])
+def test_two_end_wire_rejection_for_duplicate_count_headers(bad_pairs, target_lower):
+    from services.control_plane.bff.command_adapters import base
+    from services.research.tests.test_research_orchestrator_http_service import _strict_retry_jwt
+
+    tasks_body = _count_rows(25)
+    served_paths = []
+    jwt_token = _strict_retry_jwt(
+        secret="two-end-wire-count-header-secret-0123456789",
+        sub="reader",
+        roles=["viewer"],
+        tenant_id="tenant-dev",
+    )
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_GET(self):
+            served_paths.append(self.path.split("?")[0])
+            data = json.dumps(tasks_body).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(data)))
+            for key, value in bad_pairs:
+                self.send_header(key, value)
+            self.end_headers()
+            self.wfile.write(data)
+
+        def log_message(self, *_):
+            pass
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        base_url = f"http://127.0.0.1:{server.server_port}"
+        with pytest.raises(builder.check.Invalid) as export_exc:
+            builder.collect_reads(base_url, jwt_token, "tenant-dev", fetch=builder._http_get)
+        assert str(export_exc.value) == f"tasks.{target_lower}_duplicate"
+        assert served_paths == [builder.SOURCES["tasks"]]
+
+        served_paths.clear()
+        with pytest.raises(ValueError) as bff_exc:
+            base.http_request_json_with_headers(
+                base_url + builder.SOURCES["tasks"],
+                auth_token=jwt_token,
+                tenant_id="tenant-dev",
+            )
+        assert str(bff_exc.value) == f"Duplicate response count header: {target_lower}"
+        assert served_paths == [builder.SOURCES["tasks"]]
+    finally:
+        server.shutdown()
+        server.server_close()

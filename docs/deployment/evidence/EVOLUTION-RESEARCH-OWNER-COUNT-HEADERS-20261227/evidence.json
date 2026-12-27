@@ -1,0 +1,68 @@
+{
+  "task_id": "EVOLUTION-RESEARCH-OWNER-COUNT-HEADERS-20261227",
+  "owner": "Antigravity",
+  "reviewer": "Codex",
+  "problem_register": "RC2 WP2.1, docs/operations/problem-register.md:1346 (EVOLUTION-RESEARCH-OWNER-TOTALS-20261222), AC1 follow-up residual from PR #9412 (fd135b685780d1e9e57f5e3ddaea94cf6ddb0824), base origin/dev 673399504f3a3febd4a12092cd10746806a8aea1 after PR #9415.",
+  "verification_environment": "Local isolated Python HTTPMessage, dict, and loopback HTTP/1.1 ThreadingHTTPServer fixtures with the real BFF router, command_adapters.base.http_request_json_with_headers, research.routes.tasks._scoped_tasks, and scripts/build_research_alpha_owner_export.collect_reads/_count_header. No hosted reads, writes, credentials, or raw owner data used.",
+  "reproduction": {
+    "base_commit": "673399504f3a3febd4a12092cd10746806a8aea1",
+    "note": "Reproduced offline contract defect from PR #9412 residual (not an assertion of live duplicate headers).",
+    "observed_before_fix": {
+      "case_1_2_then_1": "With X-Total-Count=25, X-Export-Total-Count=27, and X-Excluded-Unscoped-Count emitted twice (2 then 1): exporter _count_header returned 2 while BFF http_request_json_with_headers folded dict kept 1.",
+      "case_2_0_1_0": "With X-Total-Count=25, X-Export-Total-Count=27, and X-Excluded-Unscoped-Count emitted three times (0, 1, 0): exporter returned 0 and BFF folded dict kept 0.",
+      "exporter_non_strict_parsing": "Raw values '+1' -> 1, '-0' -> 0, ' 1 ' -> 1, '1_0' -> 10, and non-ASCII decimal '\\u0662' -> 2 were accepted by exporter int() parsing."
+    }
+  },
+  "contract_changes": [
+    "services/control-plane/bff/command_adapters/base.py: added _UNIQUE_COUNT_HEADERS (exact three lowercase names: x-total-count, x-export-total-count, x-excluded-unscoped-count) and _fold_response_headers(raw_headers), wired into http_request_json_with_headers. Uses multi_items() only when callable(getattr(type(raw_headers), 'multi_items', None)) so unittest.mock.MagicMock continues to use items(). Duplicate declarations (same spelling, mixed case, equal or unequal values) raise ValueError containing only the static lowercase header name (no raw values). job_read._default_http_get returns (False, None) and GET /bff/research-tasks takes the existing unavailable path after 1 owner request. Unrelated repeated headers, header_value(), and legacy absence behavior remain unchanged.",
+    "scripts/build_research_alpha_owner_export.py: updated _count_header(headers, header, name) to inspect raw pairs from multi_items() (when defined on type(headers)) or items(), match case-insensitively, reject missing (<1) with _missing and duplicate (>1) with _duplicate, and enforce strict non-negative ASCII decimal parsing (str, isascii(), isdecimal(), digit-limit ValueError guard, >= 0) without exposing raw header values."
+  ],
+  "verification_matrix": {
+    "positive_cases": [
+      "Genuine HTTPMessage and loopback HTTP/1.1 wire: single 25 scoped of 26 export total with 1 excluded agrees across BFF viewer (meta and meta.surfaces.research_tasks) and owner export (total=25, source_total=26, excluded_unscoped_count=1).",
+      "Legitimate zero: 25/25/0 and 0/0/0 succeed and agree across both ends.",
+      "Repeated unrelated headers (Cache-Control, Set-Cookie, X-Custom/x-custom) preserve existing folded dict behavior with or without the 3 count headers.",
+      "Legacy absence of all 3 count headers in a genuine HTTPMessage preserves BFF body-derived excluded_unscoped_count."
+    ],
+    "negative_cases": [
+      "Genuine HTTPMessage duplicates: 2 then 1; 0, 1, 0; equal 1/1 and 0/0; mixed-case equal and unequal; and each of X-Total-Count, X-Export-Total-Count, X-Excluded-Unscoped-Count repeated individually.",
+      "Plain dict mappings with differently cased duplicate keys for each of the 3 count headers.",
+      "Malformed values: comma-joined ('2, 1', '1, 1', '0, 1, 0'), signed ('+1', '-1', '-0', '+0'), whitespace (' 1', '1 '), underscore ('1_0'), decimal ('1.0'), non-ASCII decimal ('\\u0662', '\\uff12'), empty '', non-string (1, True, None), excessive digits ('9' * 5000), and contradictory counts (25/26/2).",
+      "Loopback HTTP/1.1 wire duplicates via send_header rejected identically by both collect_reads(..., fetch=_http_get) and http_request_json_with_headers.",
+      "Duplicate count headers on runs and entries rejected by collect_reads without issuing follow-up requests. BFF stops after 1 /tasks request without calling /runs or /demands. No raw values or count header names leak in BFF responses or raised errors."
+    ]
+  },
+  "runtime_budget": {
+    "change": "Read-only, in-memory header validation only. No new requests, jobs, emitters, files, caches, tables, or persistent writers.",
+    "additional_daily_bytes": 0,
+    "manifest_sync_required": false
+  },
+  "local_validation": [
+    {
+      "command": ".venv-pantheon/bin/python3 -m pytest -q -p no:cacheprovider --tb=short --disable-warnings services/control-plane/bff/tests/test_research_tasks_read.py services/control-plane/bff/tests/test_bff_research_tasks_reason.py services/control-plane/bff/tests/test_capital_owner_forwarding.py::test_headers_transport_preserves_timeout services/control-plane/bff/tests/test_job_read_bounded_owner_list.py",
+      "passed": 122,
+      "exit_code": 0
+    },
+    {
+      "command": ".venv-pantheon/bin/python3 -m pytest -q -p no:cacheprovider --tb=short --disable-warnings scripts/test_build_research_alpha_owner_export.py scripts/test_verify_research_alpha_owner_reads.py",
+      "passed": 303,
+      "exit_code": 0
+    },
+    {
+      "command": ".venv-pantheon/bin/python3 -m pytest -q -p no:cacheprovider --tb=short --disable-warnings services/research/tests/test_research_owner_totals.py scripts/test_evolution_research_owner_readback.py && .venv-pantheon/bin/python3 -m pytest -q -p no:cacheprovider --tb=short --disable-warnings services/research/tests/test_research_orchestrator_http_service.py -k \"independent_totals or legacy\"",
+      "passed": 126,
+      "exit_code": 0
+    },
+    {
+      "command": ".venv-pantheon/bin/python3 -m pytest -q -p no:cacheprovider --tb=short --disable-warnings services/control-plane/bff/tests/test_research_router.py services/control-plane/bff/research/test_router.py",
+      "passed": 57,
+      "exit_code": 0
+    }
+  ],
+  "local_validation_note": "608 passed across the four exit-0 batches above. Additionally, services/control-plane/bff/tests/test_bff_alpha_factory_contract.py and services/control-plane/bff/tests/test_command_adapters_router.py passed inside a broader 707-passed, 1-skipped run whose only 11 failures were the unrelated CapitalBffAuthorityHarness cases in test_capital_owner_forwarding.py recorded in residual_findings. git diff --check exited 0.",
+  "residual_findings": [
+    "Hosted AC1/AC2 retest on the deployed exact version remains owned separately by the coordinator and EVOLUTION-RESEARCH-HOSTED-ACCEPT-20261104; no hosted reads or writes were performed in this task.",
+    "Outside-scope defect observed while running services/control-plane/bff/tests/test_capital_owner_forwarding.py: 11 of 15 tests using CapitalBffAuthorityHarness fail in isolation and in batch with TENANT_MISMATCH ('Caller tenant_id is not the verified caller tenant.') or HTTP 403 ('X-Pantheon-Service does not match the verified token'). CapitalBffAuthorityHarness does not call http_request_json_with_headers; test_headers_transport_preserves_timeout (the only test exercising http_request_json_with_headers) passed. Needs coordinator classification under its owning register class.",
+    "Unrelated header_value() helper in services/control-plane/bff/command_adapters/base.py and non-count response headers are intentionally unchanged."
+  ]
+}
