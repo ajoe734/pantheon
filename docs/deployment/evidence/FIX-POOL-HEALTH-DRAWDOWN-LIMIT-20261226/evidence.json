@@ -361,6 +361,15 @@
         "Runtime budget lists policy history, account days, row metadata and delta cost; shared manifest unchanged (manifest_sync_required)."
       ],
       "verification": "test_pool_risk_snapshot.py 180 tests; ledger_book, runtime summary projection, pool_policy and acceptance tests 244 passed, 72 subtests"
+    },
+    "round_15": {
+      "reviewed_head": "2b7f186fb7cc49a05b0cb454c29993bfebd46cb3",
+      "findings_addressed": [
+        "A backfilled row carries a later day's book, so the selection for its own day (refused, unreadable or held) now replaces it in every arrival order.",
+        "The latest republication time of a day is saved to its day record before the account cache moves to another day, so it still lifts an earlier refusal; an older version does not."
+      ],
+      "verification": "test_pool_risk_snapshot.py 246 passed; runtime summary tests, pool_policy and acceptance 326 passed, 1 skipped, 127 subtests passed",
+      "runtime_budget": "No new writer, job, table or key. A republication on the same day still leaves _pool_risk_account_days untouched; its time is saved there once, when another day's publication is recorded."
     }
   },
   "review_independence": {

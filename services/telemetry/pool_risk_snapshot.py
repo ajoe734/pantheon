@@ -1197,7 +1197,8 @@ def _save_account_entry(current: dict[str, Any], section: str, day: str, value: 
 def _account_days(current: Mapping[str, Any]) -> dict[str, dict[str, Any]]:
     """The retained publications of the current runtime binding; another binding's are never read.
 
-    A republication of the newest facts only advances ACCOUNT_OBSERVED_AT_KEY; it is read back here.
+    A republication of the newest facts only advances ACCOUNT_OBSERVED_AT_KEY; it is read back here and
+    saved to its day once another day's publication is recorded.
     """
     days = dict(_account_store(current).get("days") or {})
     at = current.get(ACCOUNT_OBSERVED_AT_KEY)
@@ -1231,6 +1232,11 @@ def _record_account(current: dict[str, Any], record: Optional[dict[str, Any]]) -
                 and days[day]["cash"] is not None:
             current[ACCOUNT_OBSERVED_AT_KEY] = record["at"]
             return day
+    # The cache is about to move on: keep the republished time of the day it was holding.
+    observed_day = _taipei_date(current.get(ACCOUNT_OBSERVED_AT_KEY))
+    held = observed_day.isoformat() if observed_day is not None else None
+    if held in days and held != day:
+        _save_account_entry(current, "days", held, days[held])
     _publish_latest_account(current, _save_account_entry(current, "days", day, record))
     return day
 
@@ -1328,7 +1334,8 @@ def _reconcile_account_rows(
         row_at = row.get("_observed_at")
         if record is None:
             continue
-        if not record.get("refused"):
+        # A backfilled row carries a later day's book, so it never outranks the selection for its own day.
+        if not record.get("refused") and not row.get("_backfilled"):
             # A row stored without its measurement time is only corrected by a publication of its own day.
             if row_at is None and record["day"] != row["as_of"]:
                 continue
