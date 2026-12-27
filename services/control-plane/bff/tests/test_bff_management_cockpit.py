@@ -1369,3 +1369,226 @@ def test_operator_health_empty_kill_switch_read_is_unknown_not_armed() -> None:
     assert health["safe_mode_state"]["active"] is None
     assert health["safe_mode_state"]["status"] == "unknown"
     assert health["overall_status"] != "ok"
+
+
+def test_trading_pulse_sources_coalesce_across_management_service_instances(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Two distinct ManagementService instances sharing one read store coalesce _get_trading_pulse_sources."""
+    import threading
+    from concurrent.futures import ThreadPoolExecutor
+
+    from services.control_plane.bff.core import owner_reads as reads
+
+    reads.cockpit_snapshots.clear()
+    store = create_in_memory_read_surface_ports()
+    calls = {"n": 0}
+    lock = threading.Lock()
+    entered = threading.Event()
+    release = threading.Event()
+
+    svc_a = ManagementService(read_store=store)
+    svc_b = ManagementService(read_store=store)
+
+    def _compute(*, store: Any, snapshot_at: Any, include_outcomes: bool) -> dict[str, Any]:
+        with lock:
+            calls["n"] += 1
+        entered.set()
+        assert release.wait(timeout=5.0)
+        return {
+            "runtime_bindings": [],
+            "personas": {},
+            "operator_scope": {"status": "verified", "tenant_id": "tenant-test", "persona_count": 0, "runtime_count": 0},
+            "monitoring_by_binding_id": {},
+            "strategies": {},
+            "enriched": {},
+            "batch_rollbacks": False,
+            "rollbacks_by_runtime": {},
+        }
+
+    monkeypatch.setattr(svc_a, "_compute_trading_pulse_sources", _compute)
+    monkeypatch.setattr(svc_b, "_compute_trading_pulse_sources", _compute)
+
+    def _call(svc: ManagementService) -> dict[str, Any]:
+        t_reuse = reads.cockpit_read_reuse.set(True)
+        t_auth = reads.authorization.set("Bearer test-token-coalesce")
+        try:
+            return svc._get_trading_pulse_sources(snapshot_at="2026-12-27T00:00:00Z", include_outcomes=True)
+        finally:
+            reads.authorization.reset(t_auth)
+            reads.cockpit_read_reuse.reset(t_reuse)
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        fa = pool.submit(_call, svc_a)
+        assert entered.wait(timeout=5.0)
+        fb = pool.submit(_call, svc_b)
+        time_end = __import__("time").monotonic() + 2.0
+        while __import__("time").monotonic() < time_end:
+            with reads.cockpit_snapshots.lock:
+                if reads.cockpit_snapshots.inflight:
+                    break
+            __import__("time").sleep(0.01)
+        release.set()
+        ra = fa.result(timeout=5.0)
+        rb = fb.result(timeout=5.0)
+
+    assert calls["n"] == 1
+    assert ra["operator_scope"]["status"] == "verified"
+    assert rb["operator_scope"]["status"] == "verified"
+
+    # Partial/unavailable operator_scope is never retained across calls.
+    reads.cockpit_snapshots.clear()
+    unretainable_calls = {"n": 0}
+
+    def _compute_partial(*, store: Any, snapshot_at: Any, include_outcomes: bool) -> dict[str, Any]:
+        unretainable_calls["n"] += 1
+        return {
+            "runtime_bindings": [],
+            "personas": {},
+            "operator_scope": {"status": "partial", "tenant_id": "tenant-test", "reason": "binding_identity_unverified"},
+            "monitoring_by_binding_id": {},
+            "strategies": {},
+            "enriched": {},
+            "batch_rollbacks": False,
+            "rollbacks_by_runtime": {},
+        }
+
+    monkeypatch.setattr(svc_a, "_compute_trading_pulse_sources", _compute_partial)
+    monkeypatch.setattr(svc_b, "_compute_trading_pulse_sources", _compute_partial)
+    _call(svc_a)
+    _call(svc_b)
+    assert unretainable_calls["n"] == 2
+    reads.cockpit_snapshots.clear()
+
+
+def test_shared_fleet_cycle_health_coalesces_order_independently_and_never_caches_unavailable(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """_shared_fleet_cycle_health coalesces concurrent reversed ID lists and never retains cycle_owner_unavailable."""
+    import threading
+    from concurrent.futures import ThreadPoolExecutor
+
+    from services.control_plane.bff.core import owner_reads as reads
+    from services.control_plane.bff.management_read_models.service import _shared_fleet_cycle_health
+    from services.control_plane.bff.personas import cycle_views
+
+    reads.cockpit_snapshots.clear()
+    store = create_in_memory_read_surface_ports()
+    calls: list[list[str]] = []
+    entered = threading.Event()
+    release = threading.Event()
+    lock = threading.Lock()
+
+    def _fake_read(read_store: Any, tenant_id: str, persona_ids: list[str]) -> dict[str, dict[str, Any]]:
+        with lock:
+            calls.append(list(persona_ids))
+        entered.set()
+        assert release.wait(timeout=5.0)
+        return {
+            pid: {"status": "completed", "last_packet_id": f"pkt-{pid}", "stage": "closed", "failure_reason": None}
+            for pid in persona_ids
+        }
+
+    monkeypatch.setattr(cycle_views, "read_fleet_cycle_health", _fake_read)
+
+    def _call(ids: list[str]) -> dict[str, dict[str, Any]]:
+        t_reuse = reads.cockpit_read_reuse.set(True)
+        t_auth = reads.authorization.set("Bearer test-token-cycle")
+        t_tenant = reads.selected_tenant.set("tenant-test")
+        try:
+            return _shared_fleet_cycle_health(store, "tenant-test", ids)
+        finally:
+            reads.selected_tenant.reset(t_tenant)
+            reads.authorization.reset(t_auth)
+            reads.cockpit_read_reuse.reset(t_reuse)
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        f1 = pool.submit(_call, ["p-2", "p-1", "p-3"])
+        assert entered.wait(timeout=5.0)
+        f2 = pool.submit(_call, ["p-3", "p-1", "p-2"])
+        time_end = __import__("time").monotonic() + 2.0
+        while __import__("time").monotonic() < time_end:
+            with reads.cockpit_snapshots.lock:
+                if reads.cockpit_snapshots.inflight:
+                    break
+            __import__("time").sleep(0.01)
+        release.set()
+        r1 = f1.result(timeout=5.0)
+        r2 = f2.result(timeout=5.0)
+
+    assert len(calls) == 1
+    assert calls[0] == ["p-1", "p-2", "p-3"]
+    assert r1["p-1"]["last_packet_id"] == "pkt-p-1"
+    # Mutating caller copy does not corrupt the cached value.
+    r1["p-1"]["status"] = "mutated"
+    assert r2["p-1"]["status"] == "completed"
+    assert _call(["p-1", "p-2", "p-3"])["p-1"]["status"] == "completed"
+    assert len(calls) == 1
+
+    # cycle_owner_unavailable is never retained.
+    reads.cockpit_snapshots.clear()
+    fail_calls = {"n": 0}
+
+    def _fake_unavailable(read_store: Any, tenant_id: str, persona_ids: list[str]) -> dict[str, dict[str, Any]]:
+        fail_calls["n"] += 1
+        return {pid: cycle_views.unavailable_health("cycle_owner_unavailable") for pid in persona_ids}
+
+    monkeypatch.setattr(cycle_views, "read_fleet_cycle_health", _fake_unavailable)
+    u1 = _call(["p-1", "p-2"])
+    u2 = _call(["p-2", "p-1"])
+    assert fail_calls["n"] == 2
+    assert u1["p-1"]["failure_reason"] == "cycle_owner_unavailable"
+    assert u2["p-2"]["failure_reason"] == "cycle_owner_unavailable"
+    reads.cockpit_snapshots.clear()
+
+
+def test_risk_radar_overlaps_owner_reads_and_skips_redundant_per_runtime_telemetry_on_port(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """get_risk_radar overlaps independent owner reads and skips per-runtime get_telemetry_summary on unpatched ports."""
+    import threading
+
+    store = create_in_memory_read_surface_ports(
+        persona_capital_runtime_kwargs={
+            "personas": [{"persona_id": "p-1", "id": "p-1", "name": "Trader 1", "tenant_id": "tenant-test"}],
+            "capital_pools": [{"pool_id": "pool-1", "id": "pool-1", "name": "Pool 1", "tenant_id": "tenant-test"}],
+            "bindings": [{"binding_id": "b-1", "id": "b-1", "persona_id": "p-1", "capital_pool_id": "pool-1"}],
+            "deployment_plans": [{"plan_id": "plan-1", "id": "plan-1", "persona_id": "p-1", "capital_pool_id": "pool-1"}],
+            "runtime_bindings": [
+                {"runtime_id": "rt-active", "binding_id": "rb-active", "persona_id": "p-1", "plan_id": "plan-1", "status": "running", "tenant_id": "tenant-test"},
+                {"runtime_id": "rt-retired", "binding_id": "rb-retired", "persona_id": "p-1", "plan_id": "plan-1", "status": "retired", "tenant_id": "tenant-test"},
+            ],
+        }
+    )
+    # Seed telemetry summary for rt-active only; rt-retired is absent from the bulk list.
+    store.lifecycle_telemetry_governance.telemetry._telemetry_summaries = [
+        {"runtime_id": "rt-active", "drawdown": 0.02, "metrics": {"max_drawdown": 0.02}}
+    ]
+
+    barrier = threading.Barrier(2, timeout=5.0)
+    passed: list[bool] = []
+    orig_rb = type(store).list_runtime_bindings
+    orig_cp = type(store).list_capital_pools
+    per_runtime_calls: list[str] = []
+    orig_get_tel = type(store).get_telemetry_summary
+
+    def _wrapped_rb(self, **kw):
+        if barrier.wait() == 0:
+            passed.append(True)
+        return orig_rb(self, **kw)
+
+    def _wrapped_cp(self, **kw):
+        if barrier.wait() == 0:
+            passed.append(True)
+        return orig_cp(self, **kw)
+
+    def _wrapped_get_tel(self, runtime_id: str):
+        per_runtime_calls.append(runtime_id)
+        return orig_get_tel(self, runtime_id)
+
+    monkeypatch.setattr(type(store), "list_runtime_bindings", _wrapped_rb)
+    monkeypatch.setattr(type(store), "list_capital_pools", _wrapped_cp)
+    monkeypatch.setattr(type(store), "get_telemetry_summary", _wrapped_get_tel)
+
+    radar = ManagementService(read_store=store).get_risk_radar(tenant_id="tenant-test")
+    assert passed == [True]
+    assert per_runtime_calls == []
+    assert radar["data"]["summary"]["indicator_count"] >= 1
