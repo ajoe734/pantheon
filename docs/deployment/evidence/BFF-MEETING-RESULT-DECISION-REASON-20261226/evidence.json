@@ -127,6 +127,16 @@
     "cap": "4000 chars per decision.reason (matches CycleProposal.reason max_length=4000)",
     "cleanup": "N/A (ephemeral per-request in-memory projection)"
   },
+  "ci_red_recheck": {
+    "previous_head": "a0355fe74e3d30dd10aa5b0cc811a832c99b386b",
+    "ci_run_id": "52051522936",
+    "failed_job_id": "160969591308",
+    "failed_check": "Smoke acceptance",
+    "external_failure": "services/source_ingestion/tests/test_pg_store_bootstrap_ddl.py::test_late_attempt_is_clamped_to_the_remaining_budget (1.491s vs 1.35s limit; 1381 other tests passed; services/source_ingestion untouched by this task)",
+    "coordinator_isolated_pg16_proof": "/home/chloe_ong_dev_cctech_support_com/pantheon-acceptance-evidence/meeting-followthrough-20261130.1uo81kGt/check-20261226-PyhrFe70/isolate-source-bootstrap-a0355fe74e.log (11/11 test_pg_store_bootstrap_ddl.py passed + 3/3 reruns passed on a0355fe74e)",
+    "synced_origin_dev_sha": "4c3ee1b4ddf095bda11aa99393fde4c9760b0a3f",
+    "ddl_or_assertion_changes": false
+  },
   "verification": {
     "commands": [
       "PYTHONPATH=\"/home/chloe_ong_dev_cctech_support_com/pantheon-acceptance-evidence/meeting-followthrough-20261130.1uo81kGt/check-20261226-PyhrFe70:.\" .venv-pantheon/bin/python3 -m pytest -q /home/chloe_ong_dev_cctech_support_com/pantheon-acceptance-evidence/meeting-followthrough-20261130.1uo81kGt/check-20261226-PyhrFe70/test_item_shape.py /home/chloe_ong_dev_cctech_support_com/pantheon-acceptance-evidence/meeting-followthrough-20261130.1uo81kGt/check-20261226-PyhrFe70/test_mixed_scope.py /home/chloe_ong_dev_cctech_support_com/pantheon-acceptance-evidence/meeting-followthrough-20261130.1uo81kGt/check-20261226-PyhrFe70/test_decision_read.py /home/chloe_ong_dev_cctech_support_com/pantheon-acceptance-evidence/meeting-followthrough-20261130.1uo81kGt/check-20261226-PyhrFe70/test_reason_header.py /home/chloe_ong_dev_cctech_support_com/pantheon-acceptance-evidence/meeting-followthrough-20261130.1uo81kGt/check-20261226-PyhrFe70/test_reason_attribution.py",
@@ -135,9 +145,9 @@
       "python3 -m py_compile services/control-plane/bff/agora/committee/owner.py services/control-plane/bff/tests/test_case_file_views.py && python3 -m json.tool docs/deployment/evidence/BFF-MEETING-RESULT-DECISION-REASON-20261226/evidence.json >/dev/null && git diff --check"
     ],
     "results": [
-      "106 passed, 1 warning in 6.00s (exit 0; PytestCacheWarning on read-only evidence dir; includes test_item_shape.py 21/21)",
-      "233 passed in 52.12s (exit 0)",
-      "109 passed, 3 warnings in 196.58s (0:03:16) (exit 0)",
+      "106 passed, 1 warning in 7.98s (exit 0; PytestCacheWarning on read-only evidence dir; includes test_item_shape.py 21/21)",
+      "233 passed in 43.25s (exit 0)",
+      "109 passed, 3 warnings in 154.21s (0:02:34) (exit 0)",
       "STATIC_AND_DIFF_CHECK_OK (exit 0)"
     ]
   },
