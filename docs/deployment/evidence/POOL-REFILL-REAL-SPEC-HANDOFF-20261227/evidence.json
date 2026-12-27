@@ -129,8 +129,32 @@
     ]
   },
   "residual_findings": [
-    "Existing cumulative receipt and ticket retention has no verified global size limit. Track under RC3 WP3.1 with serialized manifest sync. No manifest edit in this task."
+    "Existing cumulative receipt and ticket retention has no verified global size limit. Track under RC3 WP3.1 with serialized manifest sync. No manifest edit in this task.",
+    "RC1 required-check timing, problem-register.md:1205. The refresh suite timeout remains unclassified. TW-CHIP-REFRESH-NONTRADING-DAY-CATCHUP-20261227 already owns the file. No workflow, refresh, gate or timeout changes here."
   ],
+  "ci_return_20261227": {
+    "pr": 9406,
+    "returned_head": "b6416a24b82bb19f55ade33ac719434af812f70c",
+    "returned_base": "9a8d2ecedcae8c84c2b2c44abf0e6e1e475c3a36",
+    "actions": "Run 52014040536 job 160836254512 step 5, shard 1 of 3. 331 files passed. Only scripts/test_dev_tw_market_refresh.py timed out at 600.0 s. The runner replaces captured output on timeout. No failing test node or assertion was reported.",
+    "controls": "The same file passed all 297 tests in job 160833149427 (#9400, 522.5 s) and job 160834218901 (#9407, 456.6 s). Their heads, the returned base and head, and the refreshed candidate have identical blobs for that test, deploy_nonprod_vm.sh, ci_test_inventory.py, branch-ci.yml and dev-tw-market-refresh.yml. Timing alone cannot establish the cause.",
+    "local_comparison": {
+      "setup": "Separate git archives and provisioned Python 3.12 environments for returned_base and returned_head, running concurrently on the same worker. Initial 85 s setup deadlines expired before pytest started. Provisioning succeeded on retry.",
+      "command": "timeout -k 10 600 python -m pytest -q -p no:cacheprovider -rfE --tb=short scripts/test_dev_tw_market_refresh.py --durations=5",
+      "base": "00:06:18 to 00:16:18 UTC, exit 124",
+      "head": "00:06:19 to 00:16:19 UTC, exit 124",
+      "result": "Both timed out on 2026-12-27 with no assertion reported before termination. Neither counts as passed. The symptom reproduces without this patch. Full shard verification belongs to the new GitHub Actions run."
+    },
+    "refresh_base": "12f4d53d93e8fc4f1eb62736ee25de59b824197f",
+    "tested_source": "7fbb518aabc57e3fed0d062266f367926af07a4c",
+    "composition": "Includes #9396 from dev. No further product changes from the returned head. The fourth-ticket test now runs a one-trial search with qlib_alpha158:CORR5, checks that only the promoted match owns the trial and compares all three refusal records including the displaced one.",
+    "offline_comparison": "Reused the captured hints, persona ids and nine match ids above with two refusal fixtures (empty families and the legacy token actual). For each persona and fixture, the returned base kept three refusals. The refreshed candidate made only the listed UDN 9902955 volume match pending and retained both other refusals. Both runs exited 0. No new hosted reads or writes.",
+    "focused_replay": [
+      "timeout -k 15 720 python -m pytest -q services/persona/test_persona_demand_discovery.py services/persona/test_pool_autonomy_cycle.py --tb=short --disable-warnings --durations=5 (163 passed, 230.58 s, exit 0)",
+      "timeout -k 15 720 python -m pytest -q services/control-plane/persona/test_persona_strategy_discovery.py services/research/tests/test_research_demand.py services/research/tests/test_persona_demand_routes_auth.py services/research/tests/test_template_match_receipts.py --tb=short --disable-warnings --durations=4 (87 passed, 197.30 s, exit 0)",
+      "timeout -k 15 300 python -m pytest -q services/research/tests/test_template_demand_search.py -k 'reopened_refusal or newly_supplied_family or search_in_flight or scored_seed_match or match_that_fails or match_without_a_registered' --tb=short --disable-warnings (16 passed, 110 deselected, 17.50 s, exit 0)"
+    ]
+  },
   "verification": {
     "interpreter": "Checkout provisioned under mktemp -d with scripts/dev/provision_python_distribution.py --venv-dir. All commands below used its python. Exit 0 on each.",
     "batches": [
