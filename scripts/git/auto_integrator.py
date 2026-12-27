@@ -130,6 +130,7 @@ _PR_DETAIL_REQUIRED_KEYS = frozenset(
         "autoMergeRequest",
     }
 )
+PR_LIST_ROLLUP_PAGE_SIZE = 100
 
 
 def missing_pr_safety_fields(pr: Mapping[str, Any]) -> tuple[str, ...]:
@@ -2379,6 +2380,26 @@ def is_versioned_task_branch(base_branch: str, head_ref: str) -> bool:
     return re.fullmatch(re.escape(base_branch) + r"-v[0-9]+", head_ref or "") is not None
 
 
+def _pr_list_item_needs_view(item: Mapping[str, Any], *, bypass_cache: bool) -> bool:
+    """Return True when a ``gh pr list`` item cannot replace ``gh pr view``.
+
+    ``gh pr list`` queries ``statusCheckRollup { contexts(first: 100) }``
+    without pagination or a truncation indicator, whereas ``gh pr view``
+    paginates all check contexts via ``preloadPrChecks``. Pre-merge
+    revalidation (``bypass_cache=True``) always uses ``gh pr view``; normal
+    fetches also fall back to ``gh pr view`` if any required safety key is
+    missing or ``statusCheckRollup`` has >= 100 items (truncation boundary).
+    """
+    if bypass_cache:
+        return True
+    if not _PR_DETAIL_REQUIRED_KEYS.issubset(item.keys()):
+        return True
+    rollup = item.get("statusCheckRollup")
+    if not isinstance(rollup, list) or len(rollup) >= PR_LIST_ROLLUP_PAGE_SIZE:
+        return True
+    return False
+
+
 def fetch_pr_for_task(
     candidate: TaskCandidate,
     settings: Settings,
@@ -2398,6 +2419,7 @@ def fetch_pr_for_task(
             return dict(cached["pr"])
 
     head_branch = resolve_authoritative_head_branch(candidate)
+    list_fields = "number" if bypass_cache else PR_DETAIL_FIELDS
     listing = gh_json(
         runner,
         [
@@ -2410,7 +2432,7 @@ def fetch_pr_for_task(
             "--state",
             state,
             "--json",
-            PR_DETAIL_FIELDS,
+            list_fields,
             "--limit",
             "10",
         ],
@@ -2429,7 +2451,7 @@ def fetch_pr_for_task(
                 "--state",
                 state,
                 "--json",
-                PR_DETAIL_FIELDS,
+                list_fields,
                 "--limit",
                 "10",
             ],
@@ -2445,7 +2467,7 @@ def fetch_pr_for_task(
     first = listing[0]
     if not isinstance(first, Mapping):
         return None
-    if _PR_DETAIL_REQUIRED_KEYS.issubset(first.keys()):
+    if not _pr_list_item_needs_view(first, bypass_cache=bypass_cache):
         details: Any = dict(first)
     else:
         number = first.get("number")

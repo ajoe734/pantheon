@@ -438,6 +438,53 @@ class AnalyzerTests(unittest.TestCase):
             self.assertEqual(unloc["graphql"], 0)
             self.assertEqual(unloc["total"], 1)
 
+    def test_activity_log_fractional_second_boundary_and_malformed_inputs(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "status"
+            ds = Path(tmp) / "dev-sup"
+            rollout = Path(tmp) / "rollout"
+            win_start = datetime(2026, 12, 27, 0, 0, 0, tzinfo=timezone.utc)
+            win_end = datetime(2026, 12, 27, 1, 0, 0, tzinfo=timezone.utc)
+
+            # Fractional-second timestamp at window_start + 0.5s MUST be included
+            # (ASCII '.' < 'Z' previously broke full-string lexical comparison).
+            # window_end + 0.5s MUST be excluded.
+            act_lines = [
+                json.dumps({"ts": "2026-12-27T00:00:00.500Z", "type": "handoff"}),
+                json.dumps({"ts": "2026-12-27T01:00:00.500Z", "type": "handoff"}),
+                json.dumps({"ts": "2026-12-27T01:00:00.000Z", "type": "done"}),
+            ]
+            _write(root / "ai-activity-log.jsonl", "\n".join(act_lines))
+            act_result = tool.analyze_activity_log(root, win_start, win_end)
+            self.assertEqual(act_result["ai_status"]["observed_events"], 2)
+            self.assertEqual(act_result["ai_status"]["by_event_type"], {"handoff": 1, "done": 1})
+
+            # dev_supervisor safely skips boolean ts and handles unhashable prs entries.
+            hist_lines = [
+                json.dumps({"ts": True, "github": {"prs": [1], "revisions": [{}]}}),
+                json.dumps(
+                    {
+                        "ts": (win_start + timedelta(minutes=10)).timestamp(),
+                        "github": {
+                            "prs": [{"number": 9422}, {"number": 9422}, 9423],
+                            "revisions": [{}, {}, {}],
+                            "acceptance": {},
+                        },
+                    }
+                ),
+            ]
+            _write(ds / "history.jsonl", "\n".join(hist_lines) + "\n")
+            ds_result = tool.analyze_dev_supervisor(ds, win_start, win_end)
+            self.assertEqual(ds_result["runs"], 1)
+            self.assertEqual(ds_result["unique_prs_sum"], 2)
+            self.assertEqual(ds_result["duplicate_pr_reads_in_cycle"], 1)
+
+            # native_rollout safely skips boolean and overflow timestamps.
+            _write(rollout / "status.json", json.dumps({"checked_at": True}))
+            _write(rollout / "last-verified.json", json.dumps({"verified_at": 1e30}))
+            ro_result = tool.analyze_native_rollout(rollout, win_start, win_end)
+            self.assertEqual(ro_result["verifications_in_window"], 0)
+
 
 if __name__ == "__main__":
     unittest.main()

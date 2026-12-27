@@ -124,10 +124,12 @@ POLLING_SOURCES_AND_FOLLOWUP_PROPOSALS: list[dict[str, str]] = [
         ),
         "scope_status": "in_scope_this_task",
         "proposal": (
-            "Single-call gh pr list with PR_DETAIL_FIELDS, targeted diagnostic-only "
-            "isRequired enrichment, bounded ETag (304 Not Modified) cache for waiting "
-            "PRs, workflow_id cache, skip operator-accept tag when approve tag is valid, "
-            "and always bypass cache for final merge revalidation."
+            "Single-call gh pr list with PR_DETAIL_FIELDS (falling back to gh pr view "
+            "when required safety keys are missing or statusCheckRollup >= 100 contexts), "
+            "targeted diagnostic-only isRequired enrichment, bounded ETag (304 Not Modified) "
+            "cache for waiting PRs, workflow_id cache, skip operator-accept tag when approve "
+            "tag is valid, and always bypass cache with unconditional gh pr view for final "
+            "merge revalidation."
         ),
     },
     {
@@ -822,7 +824,9 @@ def analyze_activity_log(
                 if not _ISO_PREFIX_RE.match(raw_ts):
                     continue
                 # Fast lexical pre-filter before full parse for Z timestamps.
-                if raw_ts.endswith("Z") and (raw_ts < start_iso or raw_ts > end_iso):
+                if raw_ts.endswith("Z") and (
+                    raw_ts[:19] < start_iso[:19] or raw_ts[:19] > end_iso[:19]
+                ):
                     continue
                 try:
                     dt = parse_iso_utc(raw_ts)
@@ -908,7 +912,7 @@ def analyze_dev_supervisor(
                 except json.JSONDecodeError:
                     continue
                 ts = row.get("ts")
-                if not isinstance(ts, (int, float)):
+                if not isinstance(ts, (int, float)) or isinstance(ts, bool):
                     continue
                 if ts < start_epoch or ts > end_epoch:
                     continue
@@ -918,12 +922,17 @@ def analyze_dev_supervisor(
                     continue
                 prs = gh_info.get("prs") or []
                 revisions = gh_info.get("revisions") or []
+                unique_prs: set[Any] = set()
                 if isinstance(prs, list):
-                    unique_prs_sum += len(set(prs))
+                    unique_prs = {
+                        json.dumps(p, sort_keys=True) if isinstance(p, (dict, list)) else p
+                        for p in prs
+                    }
+                    unique_prs_sum += len(unique_prs)
                 if isinstance(revisions, list):
                     revision_reads += len(revisions)
-                    if isinstance(prs, list) and len(revisions) > len(set(prs)):
-                        duplicate_pr_reads += len(revisions) - len(set(prs))
+                    if isinstance(prs, list) and len(revisions) > len(unique_prs):
+                        duplicate_pr_reads += len(revisions) - len(unique_prs)
                 acc = gh_info.get("acceptance")
                 if isinstance(acc, Mapping):
                     for items in acc.values():
@@ -995,8 +1004,11 @@ def analyze_native_rollout(
             continue
         for key in ("checked_at", "verified_at", "ts", "updated_at"):
             val = payload.get(key)
-            if isinstance(val, (int, float)):
-                dt = datetime.fromtimestamp(val, tz=timezone.utc)
+            if isinstance(val, (int, float)) and not isinstance(val, bool):
+                try:
+                    dt = datetime.fromtimestamp(val, tz=timezone.utc)
+                except (OSError, OverflowError, ValueError):
+                    continue
             elif isinstance(val, str) and _ISO_PREFIX_RE.match(val):
                 try:
                     dt = parse_iso_utc(val)

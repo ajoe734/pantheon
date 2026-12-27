@@ -7669,6 +7669,9 @@ class GitHubApiQuotaBudgetTests(unittest.TestCase):
                             self.list_calls += 1
                             payload = full_green if self.list_calls == 1 else bad_pr
                             return completed(command, stdout=json.dumps([payload]))
+                        if command[:3] == ["gh", "pr", "view"]:
+                            self.commands.append(command)
+                            return completed(command, stdout=json.dumps(bad_pr))
                         return super().run(args, **kwargs)
 
                 bad_runner = RevalBadRunner()
@@ -7872,6 +7875,9 @@ class GitHubApiQuotaBudgetTests(unittest.TestCase):
             self.assertEqual(sum(1 for c in r3.commands if c[:3] == ["gh", "api", "-i"]), 1)
             self.assertGreaterEqual(
                 sum(1 for c in r3.commands if c[:3] == ["gh", "pr", "list"]), 2
+            )
+            self.assertEqual(
+                sum(1 for c in r3.commands if c[:3] == ["gh", "pr", "view"]), 1
             )
             self.assertTrue(any(c[:3] == ["gh", "api", "graphql"] for c in r3.commands))
             self.assertIsNone(cache2.get_waiting_entry(candidate))
@@ -8464,6 +8470,131 @@ class GitHubApiQuotaBudgetTests(unittest.TestCase):
             saved = json.loads(cache_path.read_text(encoding="utf-8"))
             self.assertEqual(saved["schema"], auto_integrator.PR_CACHE_SCHEMA)
             self.assertEqual(saved["workflow_ids"]["ajoe734/pantheon"]["workflow_id"], "12345")
+
+    def test_101_check_contexts_pre_merge_and_list_boundary_use_pr_view(self) -> None:
+        """gh v2.45.0 pr list truncates statusCheckRollup at 100 contexts without warning."""
+        candidate = self._candidate()
+        base_pr = green_pr(number=44)
+        base_pr["url"] = "https://github.com/ajoe734/pantheon/pull/44"
+        base_pr["state"] = "OPEN"
+
+        rollup_101 = [
+            *[{**item, "isRequired": True} for item in base_pr["statusCheckRollup"]],
+            *[
+                {
+                    "__typename": "CheckRun",
+                    "name": f"Check {idx:03d}",
+                    "workflowName": "Branch CI Gate",
+                    "status": "COMPLETED",
+                    "conclusion": "SUCCESS",
+                    "isRequired": False,
+                }
+                for idx in range(1, 96)
+            ],
+            {
+                "__typename": "CheckRun",
+                "name": "Check 101",
+                "workflowName": "Branch CI Gate",
+                "status": "COMPLETED",
+                "conclusion": "FAILURE",
+                "isRequired": True,
+            },
+        ]
+        self.assertEqual(len(rollup_101), 101)
+        full_101_pr = {**base_pr, "statusCheckRollup": rollup_101}
+        truncated_100_pr = {**base_pr, "statusCheckRollup": rollup_101[:100]}
+        small_99_pr = {**base_pr, "statusCheckRollup": rollup_101[:99]}
+
+        class TruncatingListRunner(FakeRunner):
+            def __init__(self, list_pr: Mapping[str, Any], view_pr: Mapping[str, Any]) -> None:
+                super().__init__(pr=view_pr)
+                self.list_pr = list_pr
+                self.view_pr = view_pr
+
+            def run(self, args: Sequence[str], **kwargs: Any):  # type: ignore[override]
+                command = [str(arg) for arg in args]
+                if command[:3] == ["gh", "pr", "list"]:
+                    self.commands.append(command)
+                    fields = command[command.index("--json") + 1]
+                    if fields == "number":
+                        return completed(command, stdout=json.dumps([{"number": self.list_pr["number"]}]))
+                    return completed(command, stdout=json.dumps([self.list_pr]))
+                if command[:3] == ["gh", "pr", "view"]:
+                    self.commands.append(command)
+                    return completed(command, stdout=json.dumps(self.view_pr))
+                return super().run(args, **kwargs)
+
+        # 1. bypass_cache=True always calls gh pr list --json number + gh pr view and sees #101.
+        r_bypass = TruncatingListRunner(truncated_100_pr, full_101_pr)
+        fetched_bypass = auto_integrator.fetch_pr_for_task(
+            candidate, auto_integrator.Settings(), r_bypass, bypass_cache=True
+        )
+        assert fetched_bypass is not None
+        self.assertEqual(len(fetched_bypass["statusCheckRollup"]), 101)
+        self.assertEqual(fetched_bypass["statusCheckRollup"][-1]["conclusion"], "FAILURE")
+        list_cmd = next(c for c in r_bypass.commands if c[:3] == ["gh", "pr", "list"])
+        self.assertEqual(list_cmd[list_cmd.index("--json") + 1], "number")
+        self.assertEqual(sum(1 for c in r_bypass.commands if c[:3] == ["gh", "pr", "view"]), 1)
+
+        # 2. bypass_cache=False with 100-item list rollup falls back to gh pr view and sees #101.
+        r_boundary = TruncatingListRunner(truncated_100_pr, full_101_pr)
+        fetched_boundary = auto_integrator.fetch_pr_for_task(
+            candidate, auto_integrator.Settings(), r_boundary, bypass_cache=False
+        )
+        assert fetched_boundary is not None
+        self.assertEqual(len(fetched_boundary["statusCheckRollup"]), 101)
+        self.assertEqual(sum(1 for c in r_boundary.commands if c[:3] == ["gh", "pr", "view"]), 1)
+
+        # 3. bypass_cache=False with 99-item rollup still skips gh pr view.
+        r_small = TruncatingListRunner(small_99_pr, small_99_pr)
+        fetched_small = auto_integrator.fetch_pr_for_task(
+            candidate, auto_integrator.Settings(), r_small, bypass_cache=False
+        )
+        assert fetched_small is not None
+        self.assertEqual(len(fetched_small["statusCheckRollup"]), 99)
+        self.assertEqual(sum(1 for c in r_small.commands if c[:3] == ["gh", "pr", "view"]), 0)
+
+        # 4. End-to-end integrate_candidate with 101 contexts blocks merge (0 PUT).
+        r_e2e = TruncatingListRunner(truncated_100_pr, full_101_pr)
+        res_e2e = auto_integrator.integrate_candidate(
+            candidate,
+            auto_integrator.Settings(smoke_commands=("true",)),
+            r_e2e,
+            execute=True,
+            gate=approved_gate(),
+        )
+        self.assertEqual(res_e2e.action, "blocked")
+        self.assertIn("Check 101", res_e2e.detail)
+        self.assertFalse(any(c[:4] == ["gh", "api", "--method", "PUT"] for c in r_e2e.commands))
+
+        # 5. Initial pass sees small passing PR (skips pr view), then revalidate_before_merge
+        #    encounters 101 contexts where pr list truncates #101 FAILURE -> pr view aborts merge.
+        small_passing_pr = {**base_pr, "statusCheckRollup": rollup_101[:5]}
+
+        class RaceTo101Runner(TruncatingListRunner):
+            def __init__(self) -> None:
+                super().__init__(small_passing_pr, full_101_pr)
+                self.list_calls = 0
+
+            def run(self, args: Sequence[str], **kwargs: Any):  # type: ignore[override]
+                command = [str(arg) for arg in args]
+                if command[:3] == ["gh", "pr", "list"]:
+                    self.list_calls += 1
+                    self.list_pr = small_passing_pr if self.list_calls == 1 else truncated_100_pr
+                return super().run(args, **kwargs)
+
+        r_race = RaceTo101Runner()
+        res_race = auto_integrator.integrate_candidate(
+            candidate,
+            auto_integrator.Settings(smoke_commands=("true",)),
+            r_race,
+            execute=True,
+            gate=approved_gate(),
+        )
+        self.assertEqual(res_race.action, "blocked")
+        self.assertIn("Check 101", res_race.detail)
+        self.assertEqual(sum(1 for c in r_race.commands if c[:3] == ["gh", "pr", "view"]), 1)
+        self.assertFalse(any(c[:4] == ["gh", "api", "--method", "PUT"] for c in r_race.commands))
 
 
 class MakeIntegratorTagLookupTests(unittest.TestCase):
