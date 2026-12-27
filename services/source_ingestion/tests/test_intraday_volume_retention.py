@@ -39,6 +39,7 @@ from services.source_ingestion.tests.test_intraday_volume_bounds import (  # noq
     _items,
     _setup_after_price,
     _deliver,
+    _host_status,
     _setup,
     _status_clock,
     _stored,
@@ -332,7 +333,7 @@ def test_an_interrupted_delete_is_judged_again(env):
     left = [p.rename(p.with_name(f".pruning-{p.name}")) for p in paths]
     env.pin(trade_date=OLD)
     env.run()
-    assert all(p.exists() for p in left)
+    assert all(p.exists() for p in paths) and not any(p.exists() for p in left)
 
 
 def test_a_sweep_leaves_the_store_alone_while_a_writer_holds_it(env):
@@ -368,7 +369,7 @@ def test_identical_republished_bundles_are_one_cache_and_one_set_of_rows(tmp_pat
     assert len(first.records) == 8 and not second.records and second.complete
     assert len(_stored(root)) == 8
     (cache,) = _cache_dirs(root)
-    assert ret._sealed_bundle(cache)
+    assert cb.sealed_component_cache(cache)
 
 
 def test_capacity_counts_every_date_of_a_bundle(tmp_path, monkeypatch):
@@ -400,7 +401,7 @@ def test_paged_delivery_seals_the_finished_cache(tmp_path, monkeypatch):
         if result.complete:
             break
     (cache,) = _cache_dirs(root)
-    assert result.complete and len(_stored(root)) == 8 and ret._sealed_bundle(cache)
+    assert result.complete and len(_stored(root)) == 8 and cb.sealed_component_cache(cache)
 
 
 def _publish_later_price(host: Path) -> str:
@@ -425,10 +426,11 @@ def test_refused_rows_are_replayed_and_later_prices_still_flow(tmp_path, monkeyp
     root, host, adapter, cursor = _setup_after_price(tmp_path, monkeypatch)
     monkeypatch.setattr(cb, "VOLUME_COMPONENTS_MAX_BUNDLES", 0)
     refused = _deliver(adapter, root, cursor=cursor, run="components-1")
-    assert not refused.records and not refused.no_new_data and refused.next_cursor != cursor
+    # A verified traversal the scheduler may acknowledge, still reported as degraded.
+    assert not refused.records and refused.no_new_data and refused.next_cursor != cursor
     assert refused.observed["health_state"] == "degraded"
     idle = _deliver(adapter, root, cursor=refused.next_cursor, run="components-2")
-    assert not idle.no_new_data and idle.observed["health_state"] == "degraded"
+    assert idle.no_new_data and idle.observed["health_state"] == "degraded"
     assert idle.next_cursor == refused.next_cursor
 
     # Publish a later price bundle while components capacity is still full: prices must still flow.
@@ -440,7 +442,7 @@ def test_refused_rows_are_replayed_and_later_prices_still_flow(tmp_path, monkeyp
     monkeypatch.setattr(cb, "VOLUME_COMPONENTS_MAX_BUNDLES", 5)
     replayed = _deliver(adapter, root, cursor=later_price.next_cursor, run="components-3")
     assert len(replayed.records) == 8 and replayed.next_cursor == later_price.next_cursor
-    assert len(_stored(root)) == 8 and ret._sealed_bundle(_cache_dirs(root)[0])
+    assert len(_stored(root)) == 8 and cb.sealed_component_cache(_cache_dirs(root)[0])
     settled = _deliver(adapter, root, cursor=replayed.next_cursor, run="components-4")
     assert not settled.records and settled.no_new_data and settled.observed["health_state"] == "healthy"
     # Re-delivering from the original pre-component cursor also completes without FileNotFoundError
@@ -487,7 +489,7 @@ def test_paged_delivery_reserves_run_files_across_all_pages(tmp_path, monkeypatc
         if result.complete:
             break
     (cache,) = _cache_dirs(root)
-    assert result.complete and len(_stored(root)) == 8 and ret._sealed_bundle(cache)
+    assert result.complete and len(_stored(root)) == 8 and cb.sealed_component_cache(cache)
 
 
 def test_two_independent_sweeper_instances_do_not_overlap(env, monkeypatch):
@@ -514,7 +516,7 @@ def test_unexpired_pruning_leftover_is_not_deleted(env):
     leftovers = [p.rename(p.with_name(f".pruning-{p.name}")) for p in paths]
     out = env.run()
     assert out["deleted_partitions"] == 0
-    assert all(p.exists() for p in leftovers)
+    assert all(p.exists() for p in paths) and not any(p.exists() for p in leftovers)
 
 
 @pytest.mark.parametrize("pin", ["run_id", "date", "unresolved"])
@@ -522,7 +524,8 @@ def test_unexpired_pruning_leftover_is_not_deleted(env):
 def test_a_pin_written_between_two_deletes_keeps_the_rest(env, monkeypatch, pin, interrupted):
     paths = _run_files(env.root, OLD)
     if interrupted:
-        paths = [p.rename(p.with_name(f".pruning-{p.name}")) for p in paths]
+        for p in paths:
+            p.rename(p.with_name(f".pruning-{p.name}"))
     remove = ret._remove_copy
 
     def then_pin(path, *args):
@@ -574,7 +577,7 @@ def test_a_paged_replay_after_no_match_stores_every_row(tmp_path, monkeypatch, l
 
     first = page(0)
     assert len(first.records) == 3 and not first.complete and first.next_cursor == cursor
-    assert not ret._sealed_bundle(_cache_dirs(root)[0])
+    assert not cb.sealed_component_cache(_cache_dirs(root)[0])
     if later_price:
         _publish_later_price(host)
         price = page(1)
@@ -582,9 +585,9 @@ def test_a_paged_replay_after_no_match_stores_every_row(tmp_path, monkeypatch, l
         assert price.observed["health_state"] == "degraded"
         cursor = price.next_cursor
     second = page(2)
-    assert len(second.records) == 3 and not ret._sealed_bundle(_cache_dirs(root)[0])
+    assert len(second.records) == 3 and not cb.sealed_component_cache(_cache_dirs(root)[0])
     third = page(3)
-    assert len(third.records) == 2 and len(_stored(root)) == 8 and ret._sealed_bundle(_cache_dirs(root)[0])
+    assert len(third.records) == 2 and len(_stored(root)) == 8 and cb.sealed_component_cache(_cache_dirs(root)[0])
     settled = page(4)
     assert not settled.records and settled.no_new_data and settled.observed["health_state"] == "healthy"
 
@@ -625,7 +628,7 @@ def test_a_bundle_indexed_behind_the_cursor_is_still_stored(tmp_path, monkeypatc
     adapter = _adapter(host, root)
     found = _deliver(adapter, root, cursor=cursor, run="components-1")
     assert len(found.records) == 8 and found.next_cursor == cursor
-    assert ret._sealed_bundle(_cache_dirs(root)[0])
+    assert cb.sealed_component_cache(_cache_dirs(root)[0])
     settled = _deliver(adapter, root, cursor=cursor, run="components-2")
     assert not settled.records and settled.no_new_data and settled.observed["health_state"] == "healthy"
 
@@ -643,13 +646,13 @@ def test_a_replay_stopped_before_its_acknowledgement_is_sealed_after_restart(tmp
     root, host, adapter, cursor = _refused_then_price(tmp_path, monkeypatch)
     with deferred_collector_acknowledgement():
         stopped = _ingest(adapter, root, cursor=cursor, run="components-2")  # rows written, no acknowledgement
-    assert len(_stored(root)) == 8 and not ret._sealed_bundle(_cache_dirs(root)[0])
+    assert len(_stored(root)) == 8 and not cb.sealed_component_cache(_cache_dirs(root)[0])
     del stopped, adapter  # the process dies and its store lock goes with it
     gc.collect()
 
     adapter = _adapter(host, root)
     resumed = _deliver(adapter, root, cursor=cursor, run="components-3")
-    assert not resumed.records and len(_stored(root)) == 8 and ret._sealed_bundle(_cache_dirs(root)[0])
+    assert not resumed.records and len(_stored(root)) == 8 and cb.sealed_component_cache(_cache_dirs(root)[0])
     assert not adapter._deferred_components()
     settled = _deliver(adapter, root, cursor=cursor, run="components-4")
     assert settled.no_new_data and settled.observed["health_state"] == "healthy"
@@ -696,3 +699,146 @@ def test_stopped_temporary_writes_are_counted_and_do_not_accumulate(tmp_path, mo
     assert len(list(root.glob(".volume-components-deferred-*"))) == 1
     adapter._save_deferred_components({"a"})
     assert not list(root.glob(".volume-components-deferred-*"))
+
+
+# Review of b7fd5329: tampered caches, caps on every write, the queue, restored names, cut-off writes.
+def _sealed_after_one_delivery(tmp_path, monkeypatch):
+    root, host, adapter, cursor = _setup_after_price(tmp_path, monkeypatch)
+    first = _deliver(adapter, root, cursor=cursor, run="components-1")
+    (cache,) = _cache_dirs(root)
+    assert cb.sealed_component_cache(cache)
+    return root, host, adapter, first.next_cursor, cache
+
+
+@pytest.mark.parametrize("damage", ["emptied_manifest", "extra_file", "changed_raw", "wrong_receipt"])
+def test_an_idle_pull_never_signs_a_changed_cache_again(tmp_path, monkeypatch, env, damage):
+    root, _, adapter, cursor, cache = _sealed_after_one_delivery(tmp_path, monkeypatch)
+    raw = next(p for p in cache.glob("*.json") if p.name not in ("manifest.json", "persisted_boundary.json"))
+    if damage == "emptied_manifest":
+        (cache / "manifest.json").write_text('{"items":[]}', encoding="utf-8")
+    elif damage == "extra_file":
+        (cache / "unlisted.json").write_text("{}", encoding="utf-8")
+    elif damage == "changed_raw":
+        raw.write_text("{}", encoding="utf-8")
+    else:
+        receipt = json.loads((cache / "persisted_boundary.json").read_text())
+        (cache / "persisted_boundary.json").write_text(json.dumps({**receipt, "source_id": "other"}))
+    kept = {p.name: p.read_bytes() for p in cache.iterdir()}
+
+    with cb.lock_volume_components(root):  # another writer holds the store: the idle pull must not need it
+        idle = _deliver(adapter, root, cursor=cursor, run="components-2")
+
+    assert not idle.no_new_data and idle.observed["health_state"] == "degraded"
+    assert {p.name: p.read_bytes() for p in cache.iterdir()} == kept
+    if damage != "wrong_receipt":  # retention cannot judge the source; the consumer does
+        assert not cb.sealed_component_cache(cache)
+
+
+def _republished_twice(tmp_path, monkeypatch, cap):
+    """A is refused and queued, then B with the same content is stored."""
+    root, host, adapter, cursor = _setup_after_price(tmp_path, monkeypatch)
+    monkeypatch.setattr(cb, "VOLUME_COMPONENTS_MAX_BUNDLES", 0)
+    refused = _deliver(adapter, root, cursor=cursor, run="components-1")
+    monkeypatch.setattr(cb, "VOLUME_COMPONENTS_MAX_BUNDLES", cap)
+    _publish_components(host, _items(), run_id=LATER)
+    _host_status(host)
+    return root, adapter, refused.next_cursor
+
+
+def test_settling_a_queued_copy_creates_no_cache_beyond_the_cap(tmp_path, monkeypatch):
+    root, adapter, cursor = _republished_twice(tmp_path, monkeypatch, 1)
+    stored = _deliver(adapter, root, cursor=cursor, run="components-2")
+    assert len(stored.records) == 8 and len(_cache_dirs(root)) == 1
+    settled = _deliver(adapter, root, cursor=stored.next_cursor, run="components-3")
+    assert len(_cache_dirs(root)) == 1 and len(_stored(root)) == 8
+    assert settled.observed["health_state"] == "healthy" and not adapter._deferred_components()
+
+
+def test_a_full_store_takes_no_queue_receipt_or_temporary_bytes(tmp_path, monkeypatch):
+    root, _, adapter, cursor = _setup_after_price(tmp_path, monkeypatch)
+    _run_files(root, OLD)
+    full = volume_components_usage(root)["total_bytes"]
+    monkeypatch.setattr(cb, "VOLUME_COMPONENTS_MAX_BYTES", full)
+
+    refused = _deliver(adapter, root, cursor=cursor, run="components-1")
+    again = _deliver(adapter, root, cursor=refused.next_cursor, run="components-2")
+
+    assert volume_components_usage(root)["total_bytes"] == full
+    assert not list(root.glob("*volume-components-deferred-*"))
+    for result in (refused, again):
+        assert result.no_new_data and result.observed["health_state"] == "degraded"
+
+
+def test_a_full_queue_never_stops_later_bundles_and_expired_entries_leave_it(tmp_path, monkeypatch):
+    root, host, adapter, cursor = _setup_after_price(tmp_path, monkeypatch)
+    monkeypatch.setattr(cb, "VOLUME_COMPONENTS_MAX_DEFERRED", 1)
+    monkeypatch.setattr(cb, "VOLUME_COMPONENTS_MAX_BUNDLES", 0)
+    refused = _deliver(adapter, root, cursor=cursor, run="components-1")
+    queue = adapter._deferred_components_path()
+    ghost = "2026-12-22T10:00:30Z#volume-components-gone"  # absent from the index for now: kept
+    queue.write_text(json.dumps({"cursors": [ghost]}))
+    _publish_components(host, _items(), run_id=LATER)
+    _host_status(host)
+    later_price_run = _publish_later_price(host)
+
+    flowed = _deliver(adapter, root, cursor=refused.next_cursor, run="price-2")
+
+    assert flowed.records and flowed.next_cursor.endswith(later_price_run) and not flowed.paused_reasons
+    assert adapter._deferred_components() == {ghost}
+    queue.write_text(json.dumps({"cursors": ["2020-01-02T10:00:00Z#volume-components-gone"]}))
+    assert adapter._deferred_components() == set()
+    monkeypatch.setattr(cb, "VOLUME_COMPONENTS_MAX_BUNDLES", 5)
+    replayed = _deliver(adapter, root, cursor=flowed.next_cursor, run="components-3")
+    assert len(replayed.records) == 8 and len(_stored(root)) == 8
+
+
+@pytest.mark.parametrize("copy", ["partition", "bundle"])
+@pytest.mark.parametrize("killed", [False, True])
+def test_a_copy_that_lost_nothing_keeps_its_name_when_pins_become_unreadable(env, monkeypatch, copy, killed):
+    paths = _run_files(env.root, OLD) if copy == "partition" else [_bundle(env.root, OLD)]
+    _bundle(env.root, CUTOFF)  # the newest boundary, kept anyway
+    env.pin(note="nothing pinned")
+    if killed:  # the earlier run stopped right after the rename, and the pins cannot be read now
+        for p in paths:
+            p.rename(p.with_name(f".pruning-{p.name}"))
+        (env.evidence / "pin.json").write_text("{")
+    else:
+        rename = Path.rename
+
+        def then_unreadable(self, target):
+            done = rename(self, target)
+            if Path(target).name.startswith(".pruning-"):
+                (env.evidence / "pin.json").write_text("{")
+            return done
+
+        monkeypatch.setattr(Path, "rename", then_unreadable)
+
+    out = env.run()
+
+    assert out["blocked"].startswith("pins_unresolved") and out["deleted_partitions"] == 0
+    assert all(p.exists() for p in paths) and not list(env.root.rglob(".pruning-*"))
+
+
+@pytest.mark.parametrize("cut", ["torn_normalized", "torn_raw", "raw_only"])
+def test_a_cut_off_write_is_set_aside_and_replayed_once(tmp_path, monkeypatch, cut):
+    root, _, adapter, cursor = _setup_after_price(tmp_path, monkeypatch)
+    with deferred_collector_acknowledgement():
+        _ingest(adapter, root, cursor=cursor, run="components-1")  # never acknowledged
+    gc.collect()
+    (raw,) = root.glob(f"raw/*/{DATASET}/date=*/*.jsonl")
+    (normalized,) = root.glob(f"normalized/{DATASET}/date=*/*.jsonl")
+    if cut == "raw_only":
+        normalized.unlink()
+    else:
+        torn = normalized if cut == "torn_normalized" else raw
+        torn.write_bytes(torn.read_bytes()[:-10])
+    evidence = {p.read_bytes() for p in (raw, normalized) if p.exists()}
+
+    again = _deliver(_adapter(root.parent / "host", root), root, cursor=cursor, run="components-2")
+
+    assert len(again.records) == 8 and len(_stored(root)) == 8
+    assert sum(len(p.read_text().splitlines()) for p in root.glob(f"raw/*/{DATASET}/date=*/*.jsonl")) == 8
+    damaged = [p for p in root.rglob("*.damaged")]
+    assert {p.read_bytes() for p in damaged} == evidence
+    assert cb.sealed_component_cache(_cache_dirs(root)[0])
+    assert all(ret._sealed_run_file(p) for p in damaged)  # evidence ages out with its date

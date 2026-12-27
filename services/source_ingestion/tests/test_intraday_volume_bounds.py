@@ -29,6 +29,8 @@ from services.source_ingestion.tests.test_intraday_volume_basis import (
     _odd_lot_case,
     _publish_components,
 )
+from services.source_ingestion.connectors.collector_bundle import LocalDirectoryBundleTransport
+from services.source_ingestion.tests.test_collector_priority_latest_boundary_verify import _PriceWorld
 
 ENV = "SOURCE_INGEST_ACTIVE_PAPER_SYMBOLS"
 OTHERS = ("1101", "2317", "6669")
@@ -423,3 +425,32 @@ def test_observation_requires_an_independent_complete_price_bundle(tmp_path, mon
         verified_bundle=boundary, host_run_bundle=price, delivery_complete=True, cadence_seconds=86400)
     assert observed["health_state"] == "degraded"
     assert "collector_price_bundle_unverified" in observed["reasons"]
+
+
+def test_the_scheduler_acknowledges_a_capacity_refusal_and_replays_it_later(tmp_path, monkeypatch):
+    """Formal scheduled path: ConfiguredConnectorFetcher + IngestionScheduler, hosted price cadence."""
+    monkeypatch.setenv(ENV, "2330.TWSE")
+    bundle, _, reports = _collector_modules()
+    host = tmp_path / "host"
+    world = _PriceWorld(tmp_path, monkeypatch, reports.SOURCE, cadence_seconds=1800)
+    world.transport = LocalDirectoryBundleTransport(host)
+    object.__setattr__(world.transport, "reads", [])  # frozen; the world clears it each tick
+    world.now = datetime(2026, 12, 22, 11, 0, tzinfo=timezone.utc)
+
+    def tick():
+        done = world.run_tick()
+        assert done.run.status.value == "completed" and not world.dlq_entries()
+        return done, world.fetch_state()["collector_outcome"]["observed"]["health_state"]
+
+    _publish_price(host)
+    assert tick()[1] == "healthy"
+    monkeypatch.setattr(collector_bundle, "VOLUME_COMPONENTS_MAX_BUNDLES", 0)
+    _publish_components_after_price(host)
+    for _ in range(2):  # the refusal, then an idle tick while still full
+        done, health = tick()
+        assert done.run.raw_count == 0 and health == "degraded"
+        assert done.watermark.value.endswith("volume-components-20261222T100000Z")
+    monkeypatch.setattr(collector_bundle, "VOLUME_COMPONENTS_MAX_BUNDLES", 5)
+    done, health = tick()
+    assert done.run.raw_count == 4 and done.watermark.value.endswith("volume-components-20261222T100000Z")
+    assert tick()[1] == "healthy"

@@ -32,7 +32,6 @@ The only thing it persists is ONE report file, replaced each run (temp file then
 from __future__ import annotations
 
 import gzip
-import hashlib
 import json
 import os
 import re
@@ -266,6 +265,10 @@ class RetentionSweeper:
             report["warrant_step"] = {"status": "blocked", "reason": report["reason"]}
             for name in ("daily_bars", "snapshot_current", "keyed", "volume_components"):
                 stores[name]["blocked"] = report["reason"]
+            lock = components_store.lock_volume_components(self.keyed_root) if real else None
+            if lock is not None:
+                with lock:
+                    self._restore_components()
             return
 
         # 2. listing: unreadable or older than the last trading day -> no bars, no snapshot records
@@ -479,14 +482,17 @@ class RetentionSweeper:
             return
         with lock:
             doomed = self._plan_components(out, today, pin_dates, pin_runs)
-            if out.get("blocked") or not real:
+            if not real:
                 return
-            if not override and out.get("delete_share", 0.0) > MAX_DELETE_SHARE:
-                out["refused"] = (f"would delete {out['delete_share']:.1%} of the store in one run, over the stated "
-                                  f"limit {MAX_DELETE_SHARE:.0%}; set {ALLOW_LARGE_ENV}=1 to override")
-                report["status"] = "partial" if report["status"] == "completed" else report["status"]
-                return
-            self._apply_components(doomed, out)
+            cut: set[Path] = set()
+            if not out.get("blocked"):
+                if not override and out.get("delete_share", 0.0) > MAX_DELETE_SHARE:
+                    out["refused"] = (f"would delete {out['delete_share']:.1%} of the store in one run, over the stated "
+                                      f"limit {MAX_DELETE_SHARE:.0%}; set {ALLOW_LARGE_ENV}=1 to override")
+                    report["status"] = "partial" if report["status"] == "completed" else report["status"]
+                else:
+                    cut = self._apply_components(doomed, out)
+            self._restore_components(cut)
 
     def _held_by_minute_store(self, day: str) -> bool:
         """A session whose 1-minute bars, quarantine or verdict still exist may still cite its components."""
@@ -509,13 +515,15 @@ class RetentionSweeper:
                 days = _bundle_days(path)
                 if days is None or name.removeprefix("bundle-") in pin_runs:
                     return True
-                if not interrupted and not _sealed_bundle(path):
+                if not interrupted and not components_store.sealed_component_cache(path):
                     return True
                 days = days or {path.parent.name.removeprefix("date=")}
             else:
                 days = {name.removeprefix("date=")}
                 for file in path.iterdir():
-                    if file.name.endswith(".jsonl.gz"):
+                    if file.name.endswith(".damaged"):  # set-aside evidence of a cut-off write
+                        run = file.name.rsplit(".", 2)[0]
+                    elif file.name.endswith(".jsonl.gz"):
                         run = file.name.removesuffix(".jsonl.gz")
                     elif file.name.endswith(".jsonl"):
                         run = file.name.removesuffix(".jsonl")
@@ -528,6 +536,27 @@ class RetentionSweeper:
             return any(d in pin_dates or self._held_by_minute_store(d) for d in days)
         except OSError:
             return True
+
+    def _restore_components(self, cut: set[Path] = frozenset()) -> None:
+        """Name back every renamed copy that is still whole, except those this run removed files of.
+
+        Call under the store lock; nothing is deleted. This covers a delete stopped or blocked before
+        its first unlink, also by a killed run. A cached bundle proves it with its receipt; every file
+        left in a partition is whole.
+        """
+        for copy in components_store.volume_component_leftovers(self.keyed_root):
+            if copy in cut:
+                continue
+            name = copy.name.removeprefix(components_store.VOLUME_COMPONENTS_PRUNING_PREFIX)
+            path = copy.with_name(name)
+            if path.exists():
+                continue
+            if name.startswith("bundle-"):
+                whole = components_store.sealed_component_cache(copy)
+            else:
+                whole = all(_sealed_run_file(file) for file in copy.iterdir())
+            if whole:
+                copy.rename(path)
 
     def _plan_components(self, out: dict[str, Any], today: str, pin_dates: frozenset[str],
                          pin_runs: frozenset[str]) -> list[Path]:
@@ -543,7 +572,7 @@ class RetentionSweeper:
         if self.intraday_root is None or not (self.intraday_root / "normalized" / "tw_price_1m").is_dir():
             out["blocked"] = "protection_unavailable: the 1-minute store (INTRADAY_STORE_ROOT) cannot be read"
             return []
-        newest = next((b for b in reversed(bundles) if _sealed_bundle(b)), None)  # proves the consumer's cursor
+        newest = next((b for b in reversed(bundles) if components_store.sealed_component_cache(b)), None)  # proves the consumer's cursor
         old = [p for p in partitions if _COMPONENT_DAY_RE.fullmatch(p.name.removeprefix("date="))
                and p.name.removeprefix("date=") < cutoff]
         old += [b for b in bundles if _COMPONENT_DAY_RE.fullmatch(b.parent.name.removeprefix("date="))
@@ -556,7 +585,9 @@ class RetentionSweeper:
                    delete_share=(len(doomed) / items) if items else 0.0)
         return doomed
 
-    def _apply_components(self, doomed: list[Path], out: dict[str, Any]) -> None:
+    def _apply_components(self, doomed: list[Path], out: dict[str, Any]) -> set[Path]:
+        """Delete ``doomed`` and the leftovers; the returned copies lost files but are still there."""
+        cut: set[Path] = set()
         root = self.keyed_root
         cutoff = str(out["cutoff"])
         prefix = components_store.VOLUME_COMPONENTS_PRUNING_PREFIX
@@ -569,18 +600,19 @@ class RetentionSweeper:
                 return not self._component_protected(
                     copy, pins.trade_dates, pins.run_ids, cutoff=cutoff, interrupted=started)
 
+            size = components_store.tree_size(path)
             try:  # judged again right before each delete; anything that cannot be confirmed stays
                 removed = still_free(path, interrupted)
                 if removed:
-                    size = components_store.tree_size(path)
                     if not interrupted:
                         path.rename(target)
                     removed = _remove_copy(target, still_free)
-                    if not removed and not interrupted and components_store.tree_size(target) == size:
-                        target.rename(path)  # nothing was removed: the evidence keeps its readable name
             except PinSourceUnavailable as exc:
                 out["blocked"] = f"pins_unresolved: {exc}"[:300]
                 break
+            finally:
+                if target.exists() and components_store.tree_size(target) != size:
+                    cut.add(target)
             if not removed:
                 out["kept_at_delete"] = out.get("kept_at_delete", 0) + 1
                 continue
@@ -590,6 +622,7 @@ class RetentionSweeper:
             if "bundle-" in target.name and not any(target.parent.iterdir()):
                 target.parent.rmdir()
         out.update(components_store.volume_components_usage(root))
+        return cut
 
     # ----- report ------------------------------------------------------------------------------------
     def _fill_plan_report(self, stores: dict[str, Any], bars: dict[str, Any] | None, snap: dict[str, Any] | None,
@@ -631,7 +664,9 @@ class RetentionSweeper:
 
 
 def _sealed_run_file(path: Path) -> bool:
-    """A complete run file: a .jsonl[.gz] of JSON objects whose last line ends."""
+    """A complete run file: a .jsonl[.gz] of JSON objects whose last line ends, or evidence set aside."""
+    if path.name.endswith(".damaged"):
+        return True
     try:
         if path.name.endswith(".jsonl.gz"):
             with gzip.open(path, "rb") as handle:
@@ -642,27 +677,6 @@ def _sealed_run_file(path: Path) -> bool:
             return False
         return data.endswith(b"\n") and all(isinstance(json.loads(line), dict) for line in data.splitlines())
     except (OSError, EOFError, ValueError, zlib.error):
-        return False
-
-
-def _sealed_bundle(bundle: Path) -> bool:
-    """A cached components bundle whose receipt matches its manifest and whose every raw file matches."""
-    try:
-        receipt = json.loads((bundle / "persisted_boundary.json").read_bytes())
-        manifest = (bundle / "manifest.json").read_bytes()
-        manifest_doc = json.loads(manifest)
-        if (not isinstance(receipt, dict)
-                or not isinstance(manifest_doc, dict)
-                or not isinstance(manifest_doc.get("items"), list)
-                or receipt["cache_manifest_sha256"] != hashlib.sha256(manifest).hexdigest()
-                or not str(receipt["cursor"]).endswith(f"#{bundle.name.removeprefix('bundle-')}")
-                or any(p.name.endswith(".tmp") for p in bundle.iterdir())):
-            return False
-        return all(
-            hashlib.sha256((bundle / Path(item["raw_path"]).name).read_bytes()).hexdigest()
-            == str(item["content_sha256"]).lower()
-            for item in manifest_doc["items"])
-    except (OSError, ValueError, KeyError, TypeError, AttributeError):
         return False
 
 
