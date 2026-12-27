@@ -14127,7 +14127,7 @@ class RuntimeAndFailureSemanticsTests(unittest.TestCase):
                 ("continue_or_skip_empty", {"return_value": None}),
                 ("prefetch_task_state_projection", {"return_value": None}),
                 ("apply_post_dispatch_maintenance", {"side_effect": fake_maintenance}),
-                ("_run_reserved_worktree_prunes", {"return_value": False}),
+                ("_run_reserved_worktree_prunes", {"side_effect": lambda *a: events.append("prune")}),
                 ("_finalize_runtime_cycle_locked", {"return_value": False}),
                 ("_run_reserved_runtime_phase", {"side_effect": fake_reserved}),
                 ("_run_with_deferred_dispatch_status_syncs", {"side_effect": lambda _c, fn, **_kw: fn()}),
@@ -14148,7 +14148,7 @@ class RuntimeAndFailureSemanticsTests(unittest.TestCase):
         ])
         self.assertEqual(events, [
             "process_queue:1", "probe:codex", "commit:codex",
-            "process_queue:2", "process_queue:3", "maintenance",
+            "process_queue:2", "process_queue:3", "maintenance", "prune",
             "probe:codex2", "commit:codex2",
         ])
 
@@ -17184,6 +17184,7 @@ class SupervisorCycleLatencyRecoveryTests(unittest.TestCase):
         with ExitStack() as stack:
             clock = stack.enter_context(mock.patch.object(supervisor, "datetime", wraps=datetime))
             clock.now.side_effect = lambda tz: now
+            stack.enter_context(mock.patch.object(dispatch_policy, "datetime", clock))
             stack.enter_context(mock.patch.object(supervisor.rewrite_provider_health, "_utc_now", lambda: now))
             stack.enter_context(mock.patch.object(supervisor, "utc_now", lambda: now.isoformat()))
             for name in (
@@ -17198,6 +17199,7 @@ class SupervisorCycleLatencyRecoveryTests(unittest.TestCase):
             for name, kw in (
                 ("inspect_command_runtime_health", {"return_value": {"healthy": True}}),
                 ("load_status", {"return_value": self.status}),
+                ("recent_governance_activity_events", {"return_value": []}),
                 ("scan_live_worker_pids_by_agent", {"return_value": {}}),
                 ("probe_provider_auth", {"side_effect": probe}),
                 ("prune_orphan_worktrees", {"side_effect": prune}),
@@ -17214,8 +17216,10 @@ class SupervisorCycleLatencyRecoveryTests(unittest.TestCase):
     def test_run_once_slow_prune_preserves_next_plan_evidence(self) -> None:
         events, (first, second) = self._slow_prune_cycles()
         self.assertEqual(supervisor.queue_events(first), [])
-        self.assertEqual([e["task_id"] for e in supervisor.queue_events(second)], ["TASK-1"],
-                         (events, first["delivery_health"]["endpoints"]["codex"]))
+        self.assertEqual(
+            [e["task_id"] for e in supervisor.queue_events(second)], ["TASK-1"],
+            (events, first["delivery_health"]["endpoints"]["codex"]),
+        )
         self.assertEqual(events, [
             "prune", "cleanup", "disk", "probe:codex", "finalize",
             "prune", "cleanup", "disk", "finalize",
@@ -17223,6 +17227,73 @@ class SupervisorCycleLatencyRecoveryTests(unittest.TestCase):
         entry = first["delivery_health"]["endpoints"]["codex"]
         self.assertEqual(entry["observed_at"], "2026-12-27T00:11:48Z")
         self.assertEqual(entry["valid_until"], "2026-12-27T00:16:48Z")
+
+    def test_deferred_refresh_preserves_one_shot_authority_only_for_original_health(self) -> None:
+        self.state["delivery_health"]["accounts"]["codex_account"] = {
+            "state": "retry_after", "retry_at": "2999-01-01T00:00:00Z",
+        }
+        supervisor.request_delivery_health_refresh(self.state)
+        targets = supervisor.authorized_delivery_health_refresh_targets(self.config, self.state)
+        self.assertEqual(targets, [{"scope": "endpoint", "id": "codex"}])
+        current = copy.deepcopy(self.state)
+        supervisor.record_delivery_health_refresh_authority_consumed(self.config, current)
+        targets[0]["check_capacity"] = True
+        self.assertEqual(
+            supervisor._revalidate_deferred_health_targets(self.config, targets, self.state, current),
+            targets,
+        )
+        current["delivery_health"]["accounts"]["codex_account"]["retry_at"] = "2999-02-01T00:00:00Z"
+        self.assertEqual(
+            supervisor._revalidate_deferred_health_targets(self.config, targets, self.state, current),
+            [],
+        )
+
+    def test_run_once_slow_prune_respects_concurrent_cooldown(self) -> None:
+        cooldown = {"state": "retry_after", "retry_at": "2026-12-27T01:00:00Z"}
+        for bucket, key in (("accounts", "codex_account"), ("endpoints", "codex")):
+            with self.subTest(bucket=bucket):
+                def concurrent_update(config, scratch):
+                    # A different runtime writer wins the prune reservation's CAS.
+                    with runtime_state.runtime_state_update(config) as current:
+                        current["delivery_health"][bucket][key] = cooldown
+
+                events, snapshots = self._slow_prune_cycles(during_prune=concurrent_update)
+                self.assertEqual(events, ["prune", "cleanup", "disk", "finalize"] * 2)
+                for state in snapshots:
+                    self.assertEqual(state["delivery_health"][bucket][key], cooldown)
+                    self.assertEqual(supervisor.queue_events(state), [])
+
+    def test_run_once_slow_prune_probe_error_keeps_queue_closed(self) -> None:
+        events, snapshots = self._slow_prune_cycles(probe_error=True)
+        self.assertEqual(events, [
+            "prune", "cleanup", "disk", "probe:codex", "finalize",
+            "prune", "cleanup", "disk", "finalize",
+        ])
+        for state in snapshots:
+            self.assertEqual(supervisor.queue_events(state), [])
+            account = state["delivery_health"]["accounts"]["codex_account"]
+            self.assertEqual(account["state"], "retry_after")
+            self.assertEqual(account["retry_at"], "2026-12-27T00:12:48Z")
+
+    def test_run_once_slow_prune_failure_discards_scratch_health(self) -> None:
+        def fail_prune(config, scratch):
+            scratch["delivery_health"] = healthy_delivery_health(config)
+            raise OSError("prune failed")
+
+        events, snapshots = self._slow_prune_cycles(during_prune=fail_prune, probe_error=True)
+        self.assertEqual(events, ["prune", "probe:codex", "finalize", "prune", "finalize"])
+        for state in snapshots:
+            self.assertEqual(supervisor.queue_events(state), [])
+            self.assertFalse(state["supervisor"].get("runtime_phase_reservations"))
+
+    def test_run_once_slow_prune_rechecks_task_before_queueing(self) -> None:
+        def hold_task(config, scratch):
+            self.status["tasks"][0]["status"] = "blocked"
+
+        events, snapshots = self._slow_prune_cycles(during_prune=hold_task)
+        self.assertEqual(events.count("probe:codex"), 1)
+        for state in snapshots:
+            self.assertEqual(supervisor.queue_events(state), [])
 
     def test_poll_workers_skips_worktree_cleanup_on_dispatch_critical_path(self) -> None:
         """poll_workers on the pre-plan path must not perform unbounded worktree removal."""
