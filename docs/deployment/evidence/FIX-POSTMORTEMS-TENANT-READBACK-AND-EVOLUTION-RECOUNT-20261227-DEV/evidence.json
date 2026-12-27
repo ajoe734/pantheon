@@ -20,6 +20,17 @@
     "additional_bytes_per_day": 0,
     "manifest_sync_required": false
   },
+  "ci_return": {
+    "pr": 9446,
+    "previous_head": "ddcdf92ad206bdf876913e4a53b7d989b0e734c4",
+    "job": "https://github.com/ajoe734/pantheon/actions/runs/52169586976/job/161326739539",
+    "result": "Test sweep (shard 1) reported 332 passed and one timeout after 600s in scripts/test_dev_tw_market_refresh.py. Service suites failed as a consequence.",
+    "refreshed_base": "b5b6e118271b4b630adb221cf4a5e0af2438c268",
+    "revalidation": "Re-ran all three verification commands below at 373cce49a82daf083044a3fff1fa43bcb30c7005 with the recorded results. git diff --exit-code ddcdf92ad2 HEAD -- services/incident exited 0. A fresh CI run and independent review are required."
+  },
+  "residual_findings": [
+    "RC1 required-check timing, market-data owner: the same scripts/test_dev_tw_market_refresh.py timeout occurred on PR #9439 (run 52154777463). No market refresh scripts or CI limits changed here."
+  ],
   "verification": {
     "environment": "Checkout-scoped interpreter provisioned with scripts/dev/provision_python_distribution.py --venv-dir under mktemp -d. PYTHONDONTWRITEBYTECODE=1 and PYTEST_ADDOPTS='-p no:cacheprovider'.",
     "tests": [
