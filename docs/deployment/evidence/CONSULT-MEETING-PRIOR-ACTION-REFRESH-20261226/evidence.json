@@ -5,44 +5,46 @@
   "register_class": "RC2 / WP2.3 W47 MT-1",
   "delivery_state": "source_verified_pending_review",
   "target_base": "origin/dev",
-  "review_round": 8,
+  "review_round": 9,
   "previous_review": {
     "pr": 9408,
-    "reviewed_head": "fb242115dfd77940dfbe6fa60dfbc9eb8e5ffa6e",
+    "reviewed_head": "0c5bc0f7f84e15164a177b2c813f64432021c113",
     "decision": "reopen",
     "findings_resolved": [
-      "1. AC2 16 KiB assignment budget normalization mismatch (meeting_outputs.py sized raw title=deliverable[:256] while Research write_owner.py:362,503-508 strips title before the 16384 B check; _validate_adopted_actions and _meeting_series already normalize all other action/series fields across all three production callers at meetings.py:5165,5256,6372): added minimal action_assignment_body_size_bytes(body, tenant_id) reusing the already-normalized wire body + tenant_id and applying only title.strip() (no duplicate field/date/text normalizer, avoiding drift with _validate_adopted_actions). Switched action_assignment_size_bytes and dispatch_meeting_actions to it while keeping build_meeting_action_ticket_body, wire POST payload, and legacy ledger request entries unchanged. Research, 16384 B cap, and 8192 B projection cap untouched. Added 12-case cutoff unit test (test_meeting_outputs.py) and 12-case PG16 legacy lost-reply test (test_persona_meeting_action_loop.py) over ['Z',' ','\\t','\\u3000'] x [16383,16384,16385].",
-      "2. #9403 (_timely_wait_return) test fixture conflict in services/consultation/tests/test_persona_meetings.py::test_waited_ticket_projection_overflow_stays_waiting_then_closes_once_at_deadline[8] (fake_action_request returned submitted v5 without submitted_at after deadline advance): recorded fixed UTC submitted_at once when ticket_ready flips True (before advancing deadline) and returned it from GET without computing inside GET or relaxing production deadline checks. Merged origin/dev de2b309fbc (PR #9403) cleanly as c84c479f25 and verified 2/2 passing ([8] resumed, [1280] timed_out)."
+      "1. AC2 final-flag 8192 B projection overflow (meeting_outputs.py:1404 checked 8192 B before callers added named_original, evidence_available, or flipped evidence_available true->false +1 B): extracted _snapshot_bytes and _compact_action_snapshot (setting evidence_available=False before the final 8192 B check when evidence_omitted=True), added backward-compatible named_original and evidence_available kwargs to action_snapshot, passed final flags from read_same_meeting_waited_ticket, _read_named_original, and read_meeting_actions, and added _mark_evidence_unavailable (in-place clear/update after re-compacting) + _isolate_overflow_item for both evidence failures and _SHARED_ACTION_CONTEXT_BUDGET_BYTES downgrade. Exact 8192 B success cases ((1192,5) named, (1196,5) plain & wait) keep evidence_available=True and evidence_refs without blanket -1 B pre-deduction. Added unit, PG16 8-case final-flag/403, and reviewed 403 sticky-watermark recovery tests; no extra queries, cap changes, or Research edits."
     ],
-    "prior_round_7_resolved": {
-      "reviewed_head": "5a5160a760a711eca1d84b474567d361e3fa750a",
-      "decision": "reopen",
-      "summary": "Caught projection overflow in read_same_meeting_waited_ticket as status=unavailable; added _action_ticket_downstream for verified receipts without full projection; added ACTION_ASSIGNMENT_MAX_BYTES=16384 pre-adoption/pre-POST checks preserving compliant siblings and saved receipts."
-    },
-    "prior_round_6_resolved": {
-      "reviewed_head": "9ac27a21f812c90509bbe437ebbe611f3c3c252b",
-      "decision": "reopen",
-      "summary": "Isolated per-ticket 8192 B projection overflow in _read_named_original (unavailable receipt) and read_meeting_actions (degraded unread_tickets preserving validated next_page_token and holding watermark until all 3 lanes validate)."
-    },
-    "prior_round_5_resolved": {
-      "reviewed_head": "0ff6f211e1704d15b427739a8336146205721280",
-      "decision": "reopen",
-      "summary": "Omitted non-essential long prose (review_decision.reason, input_request.reason, deliverable) before falling back to evidence_omitted=True at 8192 B, deep-copying caller dicts and keeping full evidence_refs and watermark progression on immutable accepted tickets."
-    },
-    "prior_round_4_resolved": {
-      "reviewed_head": "f00a778c9c390dcbdddfad042ab9d77bbaf4fc36",
-      "decision": "reopen",
-      "summary": "Fixed high-watermark leak on evidence_omitted=True at 8192 B cap and exact frozen item_id matching across formal adoption, Round-2 wait, mixed rejection, and partition/visible-refs helpers."
-    },
-    "prior_round_3_resolved": {
-      "reviewed_head": "223e1491ddbf594f08c8324bc56ef16a71d70ebf",
-      "decision": "reopen",
-      "summary": "Fixed sticky evidence_failed on source-verification ticket GET 403, separated refusal detection from echo authorization for prior_work_refs, and updated Research GET upper-bound accounting (30 / 40)."
-    },
-    "prior_round_2_resolved": {
-      "reviewed_head": "04ef2e81f8a206c4883b034a820886fa438fcabb",
-      "decision": "reopen",
-      "summary": "Fixed PG16 v1->v6 resubmission test with HTTP 409 check, structured rejection provenance preserving distinct valid_source_refs and completed_no_proposal outcome when all actions are rejected, and recorded #9404 residual in problem-register.md."
+    "prior_rounds_resolved": {
+      "round_8": "Reused normalized wire body + tenant_id with title.strip() only via action_assignment_body_size_bytes; fixed #9403 test fixture submitted_at; merged origin/dev de2b309fbc (reviewed head 0c5bc0f7f84e15164a177b2c813f64432021c113 reopened for final-flag 8192 B check).",
+      "round_7": {
+        "reviewed_head": "5a5160a760a711eca1d84b474567d361e3fa750a",
+        "decision": "reopen",
+        "summary": "Caught projection overflow in read_same_meeting_waited_ticket as status=unavailable; added _action_ticket_downstream for verified receipts without full projection; added ACTION_ASSIGNMENT_MAX_BYTES=16384 pre-adoption/pre-POST checks preserving compliant siblings and saved receipts."
+      },
+      "round_6": {
+        "reviewed_head": "9ac27a21f812c90509bbe437ebbe611f3c3c252b",
+        "decision": "reopen",
+        "summary": "Isolated per-ticket 8192 B projection overflow in _read_named_original (unavailable receipt) and read_meeting_actions (degraded unread_tickets preserving validated next_page_token and holding watermark until all 3 lanes validate)."
+      },
+      "round_5": {
+        "reviewed_head": "0ff6f211e1704d15b427739a8336146205721280",
+        "decision": "reopen",
+        "summary": "Omitted non-essential long prose (review_decision.reason, input_request.reason, deliverable) before falling back to evidence_omitted=True at 8192 B, deep-copying caller dicts and keeping full evidence_refs and watermark progression on immutable accepted tickets."
+      },
+      "round_4": {
+        "reviewed_head": "f00a778c9c390dcbdddfad042ab9d77bbaf4fc36",
+        "decision": "reopen",
+        "summary": "Fixed high-watermark leak on evidence_omitted=True at 8192 B cap and exact frozen item_id matching across formal adoption, Round-2 wait, mixed rejection, and partition/visible-refs helpers."
+      },
+      "round_3": {
+        "reviewed_head": "223e1491ddbf594f08c8324bc56ef16a71d70ebf",
+        "decision": "reopen",
+        "summary": "Fixed sticky evidence_failed on source-verification ticket GET 403, separated refusal detection from echo authorization for prior_work_refs, and updated Research GET upper-bound accounting (30 / 40)."
+      },
+      "round_2": {
+        "reviewed_head": "04ef2e81f8a206c4883b034a820886fa438fcabb",
+        "decision": "reopen",
+        "summary": "Fixed PG16 v1->v6 resubmission test with HTTP 409 check, structured rejection provenance preserving distinct valid_source_refs and completed_no_proposal outcome when all actions are rejected, and recorded #9404 residual in problem-register.md."
+      }
     }
   },
   "hosted_readonly_baseline": {
@@ -68,18 +70,37 @@
     "bug1_w51_to_w52_v5_resubmission": {
       "before": {
         "w51_schedule_scan": {
-          "completed_lanes": ["reviewed", "submitted"],
+          "completed_lanes": [
+            "reviewed",
+            "submitted"
+          ],
           "evidence_failed": false,
-          "page_tokens": {"outstanding": "scope:rt-action-02c80692d05b699eefcffe7e2a8ee4dc", "reviewed": null, "submitted": null},
+          "page_tokens": {
+            "outstanding": "scope:rt-action-02c80692d05b699eefcffe7e2a8ee4dc",
+            "reviewed": null,
+            "submitted": null
+          },
           "started_at": "2026-12-17T10:04:35Z"
         },
         "w52_read": {
           "status": "ok",
           "items": [],
           "pages": {
-            "outstanding": {"has_more": false, "returned": 0, "status": "ok"},
-            "reviewed": {"has_more": false, "returned": 0, "status": "ok"},
-            "submitted": {"has_more": false, "returned": 0, "status": "ok"}
+            "outstanding": {
+              "has_more": false,
+              "returned": 0,
+              "status": "ok"
+            },
+            "reviewed": {
+              "has_more": false,
+              "returned": 0,
+              "status": "ok"
+            },
+            "submitted": {
+              "has_more": false,
+              "returned": 0,
+              "status": "ok"
+            }
           }
         }
       },
@@ -87,26 +108,67 @@
         "w51_schedule_scan": {
           "completed_lanes": [],
           "evidence_failed": false,
-          "page_tokens": {"outstanding": "scope:rt-action-02c80692d05b699eefcffe7e2a8ee4dc"},
+          "page_tokens": {
+            "outstanding": "scope:rt-action-02c80692d05b699eefcffe7e2a8ee4dc"
+          },
           "started_at": null
         },
         "w52_read": {
           "status": "ok",
-          "items": [{"id": "rt-action-978778a2e816de5292558b64c31fb79e", "state": "submitted", "revision": 5, "evidence_available": true}],
+          "items": [
+            {
+              "id": "rt-action-978778a2e816de5292558b64c31fb79e",
+              "state": "submitted",
+              "revision": 5,
+              "evidence_available": true
+            }
+          ],
           "pages": {
-            "outstanding": {"has_more": false, "returned": 0, "status": "ok"},
-            "reviewed": {"has_more": false, "returned": 0, "status": "ok"},
-            "submitted": {"has_more": false, "returned": 1, "status": "ok"}
+            "outstanding": {
+              "has_more": false,
+              "returned": 0,
+              "status": "ok"
+            },
+            "reviewed": {
+              "has_more": false,
+              "returned": 0,
+              "status": "ok"
+            },
+            "submitted": {
+              "has_more": false,
+              "returned": 1,
+              "status": "ok"
+            }
           },
-          "chair_accept_result": {"revision": 6, "state": "accepted", "patches_sent": 1, "posts_sent": 0}
+          "chair_accept_result": {
+            "revision": 6,
+            "state": "accepted",
+            "patches_sent": 1,
+            "posts_sent": 0
+          }
         }
       }
     },
     "bug2_prior_work_in_action_source_refs": {
       "before_04ef2e81f8": {
         "sole_mixed_adoption_outcome": "actions_adopted (with actions=[])",
-        "rejected": [{"index": 0, "reason": "prior_submission_not_source_support"}],
-        "wait_decision_rejected": [{"reason": "invalid_wait_action", "rejected": [{"index": 0, "reason": "prior_submission_not_source_support"}]}],
+        "rejected": [
+          {
+            "index": 0,
+            "reason": "prior_submission_not_source_support"
+          }
+        ],
+        "wait_decision_rejected": [
+          {
+            "reason": "invalid_wait_action",
+            "rejected": [
+              {
+                "index": 0,
+                "reason": "prior_submission_not_source_support"
+              }
+            ]
+          }
+        ],
         "defect": "Dropped source_action_id and screened valid facts provenance; two distinct legal facts paired with the same prior ticket left identical rejection records."
       },
       "after": {
@@ -116,15 +178,25 @@
           "reason": "prior_submission_not_source_support",
           "source_action_id": "sole-mixed-op",
           "valid_source_refs": [
-            {"kind": "meeting_case_item", "artifact_id": "facts:...", "meeting_id": "...", "case_file_id": "...", "checksum": "..."}
+            {
+              "kind": "meeting_case_item",
+              "artifact_id": "facts:...",
+              "meeting_id": "...",
+              "case_file_id": "...",
+              "checksum": "..."
+            }
           ],
-          "prior_work_refs": ["meeting_action:rt-action-978778a2e816de5292558b64c31fb79e"],
+          "prior_work_refs": [
+            "meeting_action:rt-action-978778a2e816de5292558b64c31fb79e"
+          ],
           "unscreened_ref_count": 2
         },
         "wait_decision_rejected_shape": {
           "reason": "invalid_wait_action",
           "source_action_id": "wait-mix-a",
-          "rejected": ["same structured entry distinguishing valid_source_refs provenance per legal fact"]
+          "rejected": [
+            "same structured entry distinguishing valid_source_refs provenance per legal fact"
+          ]
         },
         "guarantees": "No auto-stripping or dispatch of rejected action, no assignee/ticket switch, no action_id collision with store._extract_failed_chair_review_refs, and no echoing of private/unauthorized/foreign refs."
       }
@@ -143,79 +215,61 @@
   },
   "reproducible_tests": {
     "status": "passed",
-    "note": "Local deterministic and isolated PG16 tests reported separately from read-only hosted baseline receipts. Merged origin/dev de2b309fbc (PR #9403) cleanly as c84c479f25.",
+    "note": "Local deterministic and isolated PG16 tests reported separately from read-only hosted baseline receipts. Merged origin/dev 4c3ee1b4dd cleanly as bbc04ee50e.",
     "suites": {
       "pg16_real_owner_action_loop": {
         "command": ".venv-pantheon/bin/python3 -m pytest -q services/consultation/tests/test_persona_meeting_action_loop.py (isolated RESEARCH_MEETING_TEST_DSN via scripts.disposable_container.postgres_container)",
         "exit_code": 0,
-        "passed": 115,
+        "passed": 123,
         "failed": 0,
         "skipped": 0,
-        "duration": "237.26s",
-        "notes": "Includes all prior regressions plus 12-case test_assignment_16kib_cutoff_normalization_and_legacy_lost_reply_real_owner."
+        "duration": "184.00s",
+        "notes": "Includes 8-case test_projected_snapshot_final_flags_and_403_boundary_real_owner and 12-case 16 KiB cutoff/legacy lost-reply regressions."
       },
-      "test_meeting_outputs": {
-        "command": ".venv-pantheon/bin/python3 -m pytest -q services/consultation/tests/test_meeting_outputs.py",
+      "consultation_and_adapter_five_suites": {
+        "command": ".venv-pantheon/bin/python3 -m pytest -q services/consultation/tests/test_meeting_outputs.py services/consultation/tests/test_persona_meetings.py services/consultation/tests/test_meeting_action_review_evidence_binding.py services/consultation/tests/test_meeting_list_conclusion.py services/openclaw-gateway-adapter/tests/test_consultation_meeting_rounds.py",
         "exit_code": 0,
-        "passed": 42,
+        "passed": 428,
         "failed": 0,
         "skipped": 0,
-        "duration": "82.82s",
-        "notes": "Re-verified post-fixture-fix (SERIES=pool-1, due_at=2026-11-20T00:00:00Z matching _adopted) for exact 16383/16384/16385 byte counts."
-      },
-      "consultation_and_adapter_remaining_four_suites": {
-        "command": "combined run of test_meeting_outputs.py, test_persona_meetings.py, test_meeting_action_review_evidence_binding.py, test_meeting_list_conclusion.py, test_consultation_meeting_rounds.py (426 total; 414 passed, 12 pre-fix test_meeting_outputs.py cases re-verified 42/42 above)",
-        "remaining_four_passed": 384,
-        "remaining_four_failed": 0,
-        "combined_all_five_passed": 426,
-        "duration": "328.94s"
-      },
-      "post_merge_9403_wait_overflow": {
-        "command": ".venv-pantheon/bin/python3 -m pytest -q services/consultation/tests/test_persona_meetings.py -k test_waited_ticket_projection_overflow_stays_waiting_then_closes_once_at_deadline (on c84c479f25 merged with origin/dev de2b309fbc)",
-        "exit_code": 0,
-        "passed": 2,
-        "deselected": 247,
-        "failed": 0,
-        "duration": "12.71s",
-        "notes": "Also verified on isolated dependency python merged tree with HAS_TIMELY=True (2 passed in 11.48s)."
+        "duration": "361.43s",
+        "notes": "Includes test_final_flag_snapshot_compaction_and_evidence_unavailable_fallback and test_reviewed_exact_8192_403_degrades_pins_watermark_then_recovers."
       },
       "external_pg16_repro_scripts": {
+        "dir": "/home/chloe_ong_dev_cctech_support_com/pantheon-acceptance-evidence/meeting-followthrough-20261130.1uo81kGt/check-20261226-PyhrFe70",
+        "test_projected_size.py": {
+          "sha256": "64b82c08c16bec847070b3afd58b40a07ed396f08c399951e6fd7696f3b16b65",
+          "passed": 8,
+          "failed": 0,
+          "duration": "29.03s",
+          "exit_code": 0
+        },
         "test_cutoff.py": {
-          "path": "/home/chloe_ong_dev_cctech_support_com/pantheon-acceptance-evidence/meeting-followthrough-20261130.1uo81kGt/check-20261226-PyhrFe70/test_cutoff.py",
           "sha256": "7bf6356c3273d7215f131cc117dc7570815c9afdc8f52451fae6241c2d02c077",
           "passed": 12,
           "failed": 0,
-          "skipped": 0,
-          "duration": "24.23s",
+          "duration": "22.09s",
           "exit_code": 0
         },
         "test_valid_receipts.py": {
-          "path": "/home/chloe_ong_dev_cctech_support_com/pantheon-acceptance-evidence/meeting-followthrough-20261130.1uo81kGt/check-20261226-PyhrFe70/test_valid_receipts.py",
           "sha256": "04bd7e44f7099c45b45891768af4392f9b237ed1cd29c39d686d032507768383",
           "passed": 10,
           "failed": 0,
-          "skipped": 0,
-          "duration": "25.28s",
+          "duration": "22.83s",
           "exit_code": 0
         },
         "test_compact_neighbor.py": {
-          "path": "/home/chloe_ong_dev_cctech_support_com/pantheon-acceptance-evidence/meeting-followthrough-20261130.1uo81kGt/check-20261226-PyhrFe70/test_compact_neighbor.py",
           "sha256": "b6f03f2260e490b1b26866656d09111bbb9e401b91a1c32d5d981b998956abfa",
           "passed": 5,
           "failed": 0,
-          "skipped": 0,
-          "duration": "24.35s",
+          "duration": "77.95s",
           "exit_code": 0
         },
-        "test_resume_and_receipt_dispatch_and_reconstruct": {
-          "path": "/tmp/pantheon-chair-verify-20261227.eaXVRzq4/test_resume_and_receipt.py",
-          "sha256": "12000230d3d3ca6a98cd1f8463a241fb8bf288798dc6ecb40aaf260f78ecdcf7",
-          "command": "pytest -q test_resume_and_receipt.py -k test_dispatch_and_reconstruct",
-          "passed": 8,
-          "deselected": 3,
+        "test_followup_v5.py": {
+          "sha256": "72b73fb79a64cc0d7f4930a3966e0eecadbfa6b8c2a61457b7aef11e59a6b903",
+          "passed": 2,
           "failed": 0,
-          "skipped": 0,
-          "duration": "23.96s",
+          "duration": "46.10s",
           "exit_code": 0
         }
       },
@@ -223,13 +277,6 @@
         "diff_check": "git diff --check -> exit 0",
         "runtime_mirror_guard": "git diff --name-status origin/dev | python3 scripts/check_staged_generated_files.py --diff-name-status -> exit 0",
         "diff_budget": "python3 scripts/git/diff_budget.py --base origin/dev -> exit 0"
-      },
-      "post_simplification_recheck": {
-        "test_meeting_outputs": {"passed": 42, "failed": 0, "duration": "36.31s", "exit_code": 0},
-        "test_persona_meetings_targeted": {"passed": 5, "deselected": 244, "failed": 0, "duration": "14.74s", "exit_code": 0},
-        "pg16_action_loop_subset": {"passed": 26, "deselected": 89, "failed": 0, "duration": "47.27s", "exit_code": 0},
-        "pg16_test_cutoff": {"passed": 12, "failed": 0, "duration": "24.33s", "exit_code": 0},
-        "pg16_test_valid_receipts": {"passed": 10, "failed": 0, "duration": "28.49s", "exit_code": 0}
       }
     }
   },
@@ -288,10 +335,26 @@
       }
     },
     "prompt_byte_delta_unchanged_from_04ef2e81f8": {
-      "round_1": {"before": 7161, "after": 7467, "delta": 306},
-      "round_2": {"before": 8465, "after": 8912, "delta": 447},
-      "round_3": {"before": 7407, "after": 7713, "delta": 306},
-      "synthesis": {"before": 12588, "after": 13742, "delta": 1154}
+      "round_1": {
+        "before": 7161,
+        "after": 7467,
+        "delta": 306
+      },
+      "round_2": {
+        "before": 8465,
+        "after": 8912,
+        "delta": 447
+      },
+      "round_3": {
+        "before": 7407,
+        "after": 7713,
+        "delta": 306
+      },
+      "synthesis": {
+        "before": 12588,
+        "after": 13742,
+        "delta": 1154
+      }
     }
   },
   "review_independence": {

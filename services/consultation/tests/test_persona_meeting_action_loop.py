@@ -3658,3 +3658,79 @@ def test_assignment_16kib_cutoff_normalization_and_legacy_lost_reply_real_owner(
         assert len([c for c in calls if c[0] == "POST"]) == 1
     with world[2]._tickets_store._connect() as conn:
         assert conn.execute(f"SELECT count(*) FROM {world[2]._tickets_store.table}").fetchone()[0] == int(code == 200)
+
+
+@pytest.mark.parametrize("letters,tail", [
+    (8, 0), (1192, 4), (1192, 5), (1192, 6), (1196, 4), (1196, 5), (1196, 6), (1201, 3),
+])
+def test_projected_snapshot_final_flags_and_403_boundary_real_owner(
+    world, monkeypatch, tmp_path, letters, tail
+):
+    """AC2 PG16 regression: final named/evidence_available flags stay <=8192 B without over-reserving."""
+    from services.consultation.meetings import _validate_adopted_actions
+
+    monkeypatch.setenv("PANTHEON_RESEARCH_JWT_SECRET", "meeting-action-test-only-secret")
+    tr, _hits = _bridge(world[1])
+    cap = {
+        "persona_id": "persona-1", "status": "allowed",
+        "can_receive_persona_action": True, "allowed_deliverables": ["research_note"],
+    }
+    m = {"tenant_id": TENANT, "meeting_id": "mtg-bound", "meeting_series": dict(SERIES),
+         "participant_action_capabilities": [cap]}
+    criterion = "核" * letters + "x" * tail
+    raw = _adopted("followup", "persona-1", "persona", deliverable="A" * 200, acceptance_criterion=criterion)
+    actions, _, rejected = _validate_adopted_actions({"actions": [raw]}, m, {"facts:source"})
+    assert len(actions) == 1 and not rejected
+    m["synthesis"] = {"actions": actions}
+    tid = mo.dispatch_meeting_actions(m, store_path=tmp_path / "dispatch.json", transport=tr)[0]["ticket_id"]
+    t = advance(world[1].get(f"{URL}/{tid}", headers=headers()))
+    proof = note(world, t)
+    result = advance(command(world, t, "submit", evidence_refs=[proof]))
+    assert result["revision"] == 1
+
+    def deny_note(method, url, *args, **kw):
+        return (403, {}) if "/notes/" in url else tr(method, url, *args, **kw)
+
+    def _size(obj: Any) -> int:
+        return len(json.dumps(obj, ensure_ascii=True).encode())
+
+    for denied in (False, True):
+        transport = deny_note if denied else tr
+        lanes: dict[str, dict[str, Any]] = {}
+        for named in (False, True):
+            next_m = {"tenant_id": TENANT, "meeting_id": "mtg-next", "meeting_series": dict(SERIES)}
+            if named:
+                next_m.update(continue_ticket_id=tid, submission_revision=1)
+            view = mo.read_meeting_actions(next_m, transport=transport)
+            assert len(view["items"]) == 1
+            lanes["named" if named else "plain"] = view["items"][0]
+        wait = mo.read_same_meeting_waited_ticket(m, tid, expected_revision=1, transport=transport)
+        if wait["status"] == "ok":
+            assert not denied and (letters, tail) <= (1196, 5)
+            lanes["wait"] = wait["snapshot"]
+        else:
+            assert "snapshot" not in wait
+            if denied:
+                assert wait["reason"] != ""
+            else:
+                assert (letters, tail) >= (1196, 6)
+                assert wait["reason"] == "research_ticket_projection_exceeds_budget"
+        for mode, o in lanes.items():
+            assert o["ticket_id"] == tid and o["revision"] == 1 and o["acceptance_criterion"] == criterion
+            assert (mode == "named") == bool(o.get("named_original"))
+            assert _size(o) <= mo.ACTION_SNAPSHOT_MAX_BYTES, (denied, mode, _size(o))
+            if denied:
+                assert o.get("evidence_available") is False
+                if (letters, tail) <= ((1192, 4) if mode == "named" else (1196, 4)):
+                    assert o["evidence_refs"] and o.get("evidence_omitted") is not True
+                else:
+                    assert o.get("evidence_omitted") is True and o["evidence_refs"] == []
+            else:
+                limit = (1192, 5) if mode == "named" else (1196, 5)
+                if (letters, tail) <= limit:
+                    assert o.get("evidence_available") is True and o["evidence_refs"]
+                    if (letters, tail) == limit:
+                        assert _size(o) == mo.ACTION_SNAPSHOT_MAX_BYTES
+                else:
+                    assert o.get("evidence_omitted") is True and o["evidence_refs"] == []
+                    assert o.get("evidence_available") is False

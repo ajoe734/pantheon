@@ -2762,3 +2762,260 @@ def test_assignment_budget_matches_research_title_strip_and_replays_legacy_ledge
         assert out["rejection_reason"] == "assignment_exceeds_budget"
         assert out["dispatch_error"] is None
         assert "ticket_id" not in out
+
+
+def test_final_flag_snapshot_compaction_and_evidence_unavailable_fallback(monkeypatch):
+    """Final flags are sized during compaction; +1 B false degrades without over-reserving true."""
+    from services.consultation import meeting_outputs as mo
+
+    monkeypatch.setenv("PANTHEON_RESEARCH_JWT_SECRET", "test-final-flag-secret-12345")
+    series = {"meeting_type": "MT-1", "subject_ref": "pool:persona-1"}
+    tid = "rt-action-" + "e" * 32
+    ref = {
+        "kind": "research_note",
+        "artifact_id": "note-boundary",
+        "checksum": "a" * 64,
+        "tenant_id": "tenant-a",
+    }
+
+    def _size(obj: Any) -> int:
+        return len(json.dumps(obj, ensure_ascii=True).encode())
+
+    def _make_ticket(criterion: str, *, deliverable: str | None = "A" * 200,
+                     review_reason: str | None = None, refs: list[dict[str, Any]] | None = None) -> dict[str, Any]:
+        return {
+            "ticket_id": tid,
+            "tenant_id": "tenant-a",
+            "owner": "persona-1",
+            "action_state": "submitted",
+            "revision": 1,
+            "required_actor": "consultation-svc",
+            "evidence_refs": [copy.deepcopy(ref)] if refs is None else copy.deepcopy(refs),
+            "updated_at": "2026-12-27T00:00:00Z",
+            "submitted_at": "2026-12-27T00:00:00Z",
+            "reviewed_at": None,
+            "review_decision": (
+                None if review_reason is None else {
+                    "decision": "return",
+                    "reason": review_reason,
+                    "review_source": "mtg-prev",
+                    "reviewed_by": "consultation-svc",
+                    "reviewed_at": "2026-12-26T00:00:00Z",
+                    "submission_revision": 1,
+                }
+            ),
+            "input_request": None,
+            "meeting_action": {
+                "meeting_id": "mtg-origin",
+                "source_action_id": "followup",
+                **series,
+                "assignee_kind": "persona",
+                "deliverable": deliverable,
+                "acceptance_criterion": criterion,
+                "reviewer_id": "consultation-svc",
+                "next_review": "next weekly review",
+                "source_refs": ["facts:source"],
+            },
+        }
+
+    def _fit_criterion(*, named: bool, deliverable: str | None = "A" * 200,
+                       review_reason: str | None = None, target: int = mo.ACTION_SNAPSHOT_MAX_BYTES) -> str:
+        base_len = _size(mo.action_snapshot(
+            _make_ticket("", deliverable=deliverable, review_reason=review_reason),
+            named_original=named,
+            evidence_available=True,
+        ))
+        probe = _make_ticket("x", deliverable=deliverable, review_reason=review_reason)
+        if deliverable is not None and base_len == _size(mo.action_snapshot(probe, named_original=named, evidence_available=True)):
+            # Deliverable already omitted; measure delta directly on a copy with deliverable=None.
+            base_len = _size(mo.action_snapshot(
+                _make_ticket("", deliverable=None, review_reason=review_reason),
+                named_original=named,
+                evidence_available=True,
+            ))
+        # Account for deliverable_omitted=True (+22 B) when deliverable="A"*200 is dropped.
+        pad = target - base_len
+        if deliverable == "A" * 200:
+            # Find exact ASCII criterion length where action_snapshot(..., evidence_available=True) == target.
+            lo, hi = 0, 10000
+            while lo < hi:
+                mid = (lo + hi + 1) // 2
+                try:
+                    snap = mo.action_snapshot(
+                        _make_ticket("x" * mid, deliverable=deliverable, review_reason=review_reason),
+                        named_original=named,
+                        evidence_available=True,
+                    )
+                except mo.MeetingOutputRoutingError:
+                    hi = mid - 1
+                    continue
+                if not snap.get("evidence_omitted") and _size(snap) <= target:
+                    lo = mid
+                else:
+                    hi = mid - 1
+            return "x" * lo
+        return "x" * max(0, pad)
+
+    def _note_reply() -> dict[str, Any]:
+        return {
+            "_meeting_binding": {"tenant_id": "tenant-a", "ticket_id": tid},
+            "_meeting_digest": "a" * 64,
+            "title": "Note",
+            "body": "Body",
+            "source_refs": [],
+        }
+
+    # 1. Plain and named exact 8192 B keep evidence_refs on 200, degrade cleanly on 403.
+    for named in (False, True):
+        crit = _fit_criterion(named=named)
+        t = _make_ticket(crit)
+        snap_ok = mo.action_snapshot(t, named_original=named, evidence_available=True)
+        assert _size(snap_ok) == mo.ACTION_SNAPSHOT_MAX_BYTES
+        assert snap_ok["evidence_available"] is True and snap_ok["evidence_refs"]
+        assert snap_ok.get("evidence_omitted") is not True
+        assert bool(snap_ok.get("named_original")) is named
+
+        def _transport(method, url, headers, body, *, _t=t, _deny=False):
+            if "/notes/" in url:
+                return (403, {}) if _deny else (200, _note_reply())
+            if url.endswith(f"/tickets/{tid}"):
+                return 200, copy.deepcopy(_t)
+            if "action_state=submitted" in url:
+                return 200, {"data": [copy.deepcopy(_t)], "page_info": {"next_page_token": None}}
+            return 200, {"data": [], "page_info": {"next_page_token": None}}
+
+        m = {"tenant_id": "tenant-a", "meeting_id": "mtg-next", "meeting_series": dict(series)}
+        if named:
+            m.update(continue_ticket_id=tid, submission_revision=1)
+        ok_view = mo.read_meeting_actions(m, transport=lambda *a: _transport(*a, _deny=False))
+        assert len(ok_view["items"]) == 1
+        assert _size(ok_view["items"][0]) == mo.ACTION_SNAPSHOT_MAX_BYTES
+        assert ok_view["items"][0]["evidence_available"] is True
+        assert ok_view["items"][0]["evidence_refs"]
+
+        deny_view = mo.read_meeting_actions(m, transport=lambda *a: _transport(*a, _deny=True))
+        assert len(deny_view["items"]) == 1
+        assert _size(deny_view["items"][0]) <= mo.ACTION_SNAPSHOT_MAX_BYTES
+        assert deny_view["items"][0]["evidence_available"] is False
+        assert deny_view["items"][0]["evidence_omitted"] is True
+        assert deny_view["items"][0]["evidence_refs"] == []
+
+    # 2. When un-omitted prose remains, +1 B false omits prose first and keeps evidence_refs.
+    crit_prose = _fit_criterion(named=False, deliverable=None, review_reason="long review prose " * 8)
+    t_prose = _make_ticket(crit_prose, deliverable=None, review_reason="long review prose " * 8)
+    assert _size(mo.action_snapshot(t_prose, evidence_available=True)) == mo.ACTION_SNAPSHOT_MAX_BYTES
+
+    def _prose_403(method, url, headers, body):
+        if "/notes/" in url:
+            return 403, {}
+        if "action_state=submitted" in url:
+            return 200, {"data": [copy.deepcopy(t_prose)], "page_info": {"next_page_token": None}}
+        return 200, {"data": [], "page_info": {"next_page_token": None}}
+
+    prose_view = mo.read_meeting_actions(
+        {"tenant_id": "tenant-a", "meeting_id": "mtg-next", "meeting_series": dict(series)},
+        transport=_prose_403,
+    )
+    assert len(prose_view["items"]) == 1
+    pitem = prose_view["items"][0]
+    assert _size(pitem) <= mo.ACTION_SNAPSHOT_MAX_BYTES
+    assert pitem["evidence_available"] is False
+    assert pitem.get("evidence_omitted") is not True
+    assert pitem["evidence_refs"]
+    assert pitem["review_decision"]["reason_omitted"] is True
+
+    # 3. _SHARED_ACTION_CONTEXT_BUDGET_BYTES downgrade on exact-8192-B item stays <= 8192 B.
+    monkeypatch.setattr(mo, "_SHARED_ACTION_CONTEXT_BUDGET_BYTES", 1024)
+    crit_shared = _fit_criterion(named=False)
+    t_shared = _make_ticket(crit_shared)
+
+    def _shared_200(method, url, headers, body):
+        if "/notes/" in url:
+            return 200, _note_reply()
+        if "action_state=submitted" in url:
+            return 200, {"data": [copy.deepcopy(t_shared)], "page_info": {"next_page_token": None}}
+        return 200, {"data": [], "page_info": {"next_page_token": None}}
+
+    shared_view = mo.read_meeting_actions(
+        {"tenant_id": "tenant-a", "meeting_id": "mtg-next", "meeting_series": dict(series)},
+        transport=_shared_200,
+    )
+    assert shared_view["status"] == "degraded"
+    assert len(shared_view["items"]) == 1
+    assert _size(shared_view["items"][0]) <= mo.ACTION_SNAPSHOT_MAX_BYTES
+    assert shared_view["items"][0]["evidence_available"] is False
+    assert shared_view["items"][0]["evidence_omitted"] is True
+    monkeypatch.undo()
+    monkeypatch.setenv("PANTHEON_RESEARCH_JWT_SECRET", "test-final-flag-secret-12345")
+
+    # 4. read_same_meeting_waited_ticket: exact 8192 B succeeds; 8193 B returns unavailable with 0 note GETs.
+    crit_wait_ok = _fit_criterion(named=False)
+    crit_wait_over = crit_wait_ok + "x"
+    for crit_w, expect_ok in ((crit_wait_ok, True), (crit_wait_over, False)):
+        note_gets = 0
+        t_w = _make_ticket(crit_w)
+
+        def _wait_tr(method, url, headers, body, *, _tw=t_w):
+            nonlocal note_gets
+            if "/notes/" in url:
+                note_gets += 1
+                return 200, _note_reply()
+            return 200, copy.deepcopy(_tw)
+
+        got = mo.read_same_meeting_waited_ticket(
+            {"tenant_id": "tenant-a", "meeting_id": "mtg-origin", "meeting_series": dict(series)},
+            tid, expected_revision=1, transport=_wait_tr,
+        )
+        if expect_ok:
+            assert got["status"] == "ok" and note_gets == 1
+            assert _size(got["snapshot"]) == mo.ACTION_SNAPSHOT_MAX_BYTES
+            assert got["snapshot"]["evidence_available"] is True
+        else:
+            assert got["status"] == "unavailable" and note_gets == 0
+            assert got["reason"] == "research_ticket_projection_exceeds_budget"
+            assert "snapshot" not in got
+
+    # 5. Adversarial tiny ref where flipping true->false overflows even after evidence_omitted=True:
+    #    isolate into unread_tickets / named_original unavailable so items never exceeds 8192 B.
+    tiny_ref = {"k": "n"}
+    for named in (False, True):
+        lo, hi = 0, 10000
+        while lo < hi:
+            mid = (lo + hi + 1) // 2
+            try:
+                snap = mo.action_snapshot(
+                    _make_ticket("x" * mid, deliverable=None, refs=[tiny_ref]),
+                    named_original=named,
+                    evidence_available=True,
+                )
+            except mo.MeetingOutputRoutingError:
+                hi = mid - 1
+                continue
+            if not snap.get("evidence_omitted") and _size(snap) <= mo.ACTION_SNAPSHOT_MAX_BYTES:
+                lo = mid
+            else:
+                hi = mid - 1
+        t_tiny = _make_ticket("x" * lo, deliverable=None, refs=[tiny_ref])
+        assert _size(mo.action_snapshot(t_tiny, named_original=named, evidence_available=True)) == mo.ACTION_SNAPSHOT_MAX_BYTES
+
+        def _tiny_403(method, url, headers, body, *, _tt=t_tiny):
+            if url.endswith(f"/tickets/{tid}"):
+                return 200, copy.deepcopy(_tt)
+            if "action_state=submitted" in url:
+                return 200, {"data": [copy.deepcopy(_tt)], "page_info": {"next_page_token": None}}
+            return 200, {"data": [], "page_info": {"next_page_token": None}}
+
+        m_tiny = {"tenant_id": "tenant-a", "meeting_id": "mtg-next", "meeting_series": dict(series)}
+        if named:
+            m_tiny.update(continue_ticket_id=tid, submission_revision=1)
+        tiny_view = mo.read_meeting_actions(m_tiny, transport=_tiny_403)
+        assert tiny_view["items"] == []
+        assert tiny_view["status"] == "unavailable"
+        if named:
+            assert tiny_view["named_original"]["status"] == "unavailable"
+            assert tiny_view["named_original"]["reason"] == "research_ticket_projection_exceeds_budget"
+        else:
+            assert tiny_view["pages"]["submitted"]["status"] == "degraded"
+            assert tiny_view["pages"]["submitted"]["returned"] == 0
+            assert tiny_view["pages"]["submitted"]["unread_tickets"][0]["ticket_id"] == tid
+            assert tiny_view["pages"]["submitted"]["unread_tickets"][0]["reason"] == "research_ticket_projection_exceeds_budget"

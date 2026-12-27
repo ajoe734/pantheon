@@ -7794,3 +7794,150 @@ def test_close_persona_meeting_sole_oversized_action_closes_completed_no_proposa
     assert closed['synthesis']['rejected_actions'] == [
         {'index': 0, 'reason': 'assignment_exceeds_budget', 'source_action_id': 'sole-big'},
     ]
+
+
+def test_reviewed_exact_8192_403_degrades_pins_watermark_then_recovers(tmp_path, monkeypatch):
+    """Exact 8192 B reviewed ticket hitting 403 degrades cleanly, advances cursor, pins watermark, then recovers."""
+    from datetime import datetime, timezone
+    from services.consultation import meeting_outputs as outputs
+
+    monkeypatch.setenv('PANTHEON_RESEARCH_JWT_SECRET', 'test-action-secret-with-enough-length')
+    monkeypatch.setattr(meetings_mod, '_write_meeting_memory', lambda **kwargs: ([], None))
+    series = {'meeting_type': 'MT-1', 'subject_ref': 'pool:persona-alpha'}
+    old_wm = '2026-12-20T00:00:00Z'
+    next_tok = 'scope:rt-action-' + 'd' * 32
+    tid_edge = 'rt-action-' + '7' * 32
+    tid_next = 'rt-action-' + '8' * 32
+    ref_edge = {
+        'kind': 'research_note', 'artifact_id': 'note-edge',
+        'checksum': 'chk-note-edge', 'tenant_id': TENANT,
+    }
+    ref_next = {
+        'kind': 'research_note', 'artifact_id': 'note-next',
+        'checksum': 'chk-note-next', 'tenant_id': TENANT,
+    }
+
+    def _size(obj: Any) -> int:
+        return len(json.dumps(obj, ensure_ascii=True).encode())
+
+    def _make_ticket(tid: str, criterion: str, ref: dict[str, Any]) -> dict[str, Any]:
+        return {
+            'ticket_id': tid, 'action_id': tid, 'tenant_id': TENANT,
+            'owner': 'persona-alpha', 'assignee': 'persona-alpha',
+            'reviewer_id': 'consultation-svc', 'action_state': 'accepted',
+            'revision': 2, 'updated_at': '2026-12-27T10:00:00Z',
+            'meeting_action': {
+                'meeting_id': 'mtg-src-1', 'source_action_id': f'src-{tid}',
+                'meeting_type': 'MT-1', 'subject_ref': 'pool:persona-alpha',
+                'assignee_kind': 'persona', 'deliverable': 'D' * 200,
+                'acceptance_criterion': criterion, 'reviewer_id': 'consultation-svc',
+            },
+            'evidence_refs': [ref],
+            'lifecycle_history': [],
+        }
+
+    lo, hi = 0, 10000
+    while lo < hi:
+        mid = (lo + hi + 1) // 2
+        try:
+            snap = outputs.action_snapshot(_make_ticket(tid_edge, 'x' * mid, ref_edge), evidence_available=True)
+        except outputs.MeetingOutputRoutingError:
+            hi = mid - 1
+            continue
+        if not snap.get('evidence_omitted') and _size(snap) <= outputs.ACTION_SNAPSHOT_MAX_BYTES:
+            lo = mid
+        else:
+            hi = mid - 1
+    t_edge = _make_ticket(tid_edge, 'x' * lo, ref_edge)
+    t_next = _make_ticket(tid_next, 'Short criterion', ref_next)
+    assert _size(outputs.action_snapshot(t_edge, evidence_available=True)) == outputs.ACTION_SNAPSHOT_MAX_BYTES
+
+    deny_edge = True
+
+    def transport(method, url, headers, body):
+        parsed = urllib.parse.urlsplit(url)
+        q = urllib.parse.parse_qs(parsed.query)
+        if parsed.path == '/api/research/tickets':
+            if q['action_state'][0] != 'accepted':
+                return 200, {'data': [], 'page_info': {'next_page_token': None}}
+            tok = q.get('page_token', [None])[0]
+            if tok is None:
+                return 200, {'data': [copy.deepcopy(t_edge)], 'page_info': {'next_page_token': next_tok}}
+            assert tok == next_tok
+            return 200, {'data': [copy.deepcopy(t_next)], 'page_info': {'next_page_token': None}}
+        if parsed.path == '/api/research/notes/note-edge':
+            if deny_edge:
+                return 403, {}
+            return 200, {
+                'note_id': 'note-edge', 'title': 'Edge', 'body': 'Recovered edge body',
+                'source_refs': [], '_meeting_digest': 'chk-note-edge',
+                '_meeting_binding': {'tenant_id': TENANT, 'ticket_id': tid_edge},
+            }
+        if parsed.path == '/api/research/notes/note-next':
+            return 200, {
+                'note_id': 'note-next', 'title': 'Next', 'body': 'Next body',
+                'source_refs': [], '_meeting_digest': 'chk-note-next',
+                '_meeting_binding': {'tenant_id': TENANT, 'ticket_id': tid_next},
+            }
+        raise AssertionError(f'unexpected GET {url}')
+
+    store = ConsultationStore(str(tmp_path / 'reviewed-8192-403'))
+    store.put_meeting_schedule({
+        'tenant_id': TENANT, 'persona_id': 'persona-alpha', 'meeting_type': 'MT-1',
+        'meeting_series': series, 'action_review_watermark': old_wm, 'action_review_scan': {},
+    })
+
+    def run_once(mid: str, hour: int):
+        monkeypatch.setattr(outputs, '_utc_now', lambda: datetime(2026, 12, 28, hour, 0, tzinfo=timezone.utc))
+        m: dict[str, Any] = {
+            'tenant_id': TENANT, 'meeting_id': mid, 'meeting_code': 'MT-1',
+            'meeting_type': 'MT-1', 'meeting_series': series,
+            'topic': 'Reviewed 8192 403 boundary', 'chair_persona_id': 'persona-alpha',
+            'trace_id': f'tr-{mid}', 'participants': [{'persona_id': 'persona-alpha', 'trading': True}],
+            'rounds': [], 'usage': {'calls': 0},
+            'synthesis': {'summary': 'S', 'outcome': 'completed_no_proposal', 'proposals': []},
+        }
+        meetings_mod._restore_action_review_state(store, m)
+        read = outputs.read_meeting_actions(m, transport=transport)
+        m.update(
+            prior_actions=read['items'],
+            prior_action_evidence=read['evidence'],
+            prior_actions_source={k: v for k, v in read.items() if k not in {'items', 'evidence'}},
+        )
+        meetings_mod._close_persona_meeting(
+            store=store, meeting=m, spec={'cadence': 'weekly'}, memory_url='unused',
+        )
+        return read, store.get_meeting_schedule(TENANT, 'persona-alpha', 'MT-1', meeting_series=series)
+
+    # Pass 1: edge hits 403 -> degrades <= 8192 B, advances cursor, pins watermark & sticky evidence_failed.
+    r1, s1 = run_once('m1', 0)
+    assert len(r1['items']) == 1 and r1['items'][0]['ticket_id'] == tid_edge
+    assert _size(r1['items'][0]) <= outputs.ACTION_SNAPSHOT_MAX_BYTES
+    assert r1['items'][0]['evidence_available'] is False
+    assert r1['items'][0]['evidence_omitted'] is True
+    assert r1['items'][0]['evidence_refs'] == []
+    assert s1['action_review_scan']['page_tokens']['reviewed'] == next_tok
+    assert s1['action_review_scan']['evidence_failed'] is True
+    assert s1['action_review_watermark'] == old_wm
+
+    # Pass 2: advances to tid_next, still holds watermark because pass had sticky evidence_failed.
+    r2, s2 = run_once('m2', 1)
+    assert [i['ticket_id'] for i in r2['items']] == [tid_next]
+    assert r2['items'][0]['evidence_available'] is True
+    assert s2['action_review_watermark'] == old_wm
+    assert s2['action_review_scan'] == {}
+
+    # Pass 3 & 4: clean 200 pass restores edge at exact 8192 B with evidence_refs intact and advances watermark.
+    deny_edge = False
+    r3, s3 = run_once('m3', 2)
+    assert len(r3['items']) == 1 and r3['items'][0]['ticket_id'] == tid_edge
+    assert _size(r3['items'][0]) == outputs.ACTION_SNAPSHOT_MAX_BYTES
+    assert r3['items'][0]['evidence_available'] is True
+    assert r3['items'][0].get('evidence_omitted') is not True
+    assert r3['items'][0]['evidence_refs'] == [ref_edge]
+    assert s3['action_review_scan']['evidence_failed'] is False
+
+    r4, s4 = run_once('m4', 3)
+    assert [i['ticket_id'] for i in r4['items']] == [tid_next]
+    assert r4['items'][0]['evidence_available'] is True
+    assert s4['action_review_watermark'] == '2026-12-28T02:00:00Z'
