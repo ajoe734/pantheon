@@ -114,6 +114,24 @@ PR_DETAIL_FIELDS = (
     "reviewDecision,statusCheckRollup,state,mergeCommit,mergedAt,commits,"
     "autoMergeRequest"
 )
+_PR_DETAIL_REQUIRED_KEYS = frozenset(
+    {
+        "number",
+        "headRefOid",
+        "headRefName",
+        "baseRefName",
+        "statusCheckRollup",
+        "mergeStateStatus",
+        "state",
+    }
+)
+PR_CACHE_SCHEMA = "pantheon-auto-integrator-pr-cache/v1"
+DEFAULT_PR_CACHE_FILE = ".orchestrator/auto-integrator-pr-cache.json"
+PR_CACHE_MAX_ENTRIES = 64
+PR_CACHE_MAX_BYTES = 131072
+PR_CACHE_WAITING_TTL_SECONDS = 30 * 60
+PR_CACHE_ENTRY_RETENTION_SECONDS = 6 * 3600
+PR_CACHE_WORKFLOW_ID_TTL_SECONDS = 6 * 3600
 
 
 @dataclass(frozen=True)
@@ -398,6 +416,469 @@ class GitHubJsonCommandRunner:
             return json.loads(text) if text else None
         except (CommandFailure, json.JSONDecodeError) as exc:
             raise github_review_bridge.GitHubReviewBridgeError(str(exc)) from exc
+
+
+def _rollup_fingerprint(rollup: Any) -> str:
+    """Stable digest of a PR statusCheckRollup for cache keying."""
+    try:
+        encoded = json.dumps(rollup, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    except (TypeError, ValueError):
+        encoded = repr(rollup).encode("utf-8", errors="replace")
+    return hashlib.sha256(encoded).hexdigest()
+
+
+def _extract_http_status_and_etag(stdout: str) -> tuple[int | None, str]:
+    """Parse HTTP status code and ETag header from ``gh api -i`` output."""
+    status_code: int | None = None
+    etag = ""
+    for line in (stdout or "").splitlines():
+        if status_code is None:
+            match = re.match(r"^HTTP/\S+\s+(\d{3})\b", line.strip())
+            if match:
+                status_code = int(match.group(1))
+            continue
+        if not line.strip():
+            break
+        if ":" in line:
+            header_name, header_value = line.split(":", 1)
+            if header_name.strip().lower() == "etag":
+                etag = header_value.strip()
+    return status_code, etag
+
+
+def _probe_rest_endpoint_etag(
+    runner: CommandRunner,
+    endpoint: str,
+    *,
+    root: Path = ROOT,
+    etag: str | None = None,
+) -> tuple[str, str]:
+    """Issue a conditional or seeding REST GET via ``gh api -i``.
+
+    Returns ``("not_modified", etag)`` on HTTP 304 (zero GitHub rate-limit cost),
+    ``("modified", new_etag)`` on HTTP 200 with a non-empty ETag, or
+    ``("error", "")`` otherwise. ``gh api -i`` exits 1 on HTTP 304, so we
+    always invoke with ``check=False`` and parse the HTTP status line directly.
+    """
+    command = ["gh", "api", "-i"]
+    if etag:
+        command.extend(["-H", f"If-None-Match: {etag}"])
+    command.append(endpoint)
+    try:
+        proc = runner.run(command, cwd=root, check=False)
+    except subprocess.TimeoutExpired:
+        raise
+    except (CommandFailure, AutoIntegratorError, OSError):
+        return "error", ""
+    status_code, new_etag = _extract_http_status_and_etag(proc.stdout or "")
+    if status_code == 304 and etag:
+        return "not_modified", etag
+    if proc.returncode == 0 and status_code == 200 and new_etag:
+        return "modified", new_etag
+    return "error", ""
+
+
+def _pr_conditional_endpoints(
+    repository_slug: str,
+    head_branch: str,
+    target_branch: str,
+    head_sha: str,
+) -> list[tuple[str, str]]:
+    slug = normalize_github_repo_slug(repository_slug)
+    if "/" not in slug:
+        return []
+    owner, _repo = slug.split("/", 1)
+    if not owner or not head_branch or not target_branch or not head_sha:
+        return []
+    head_param = quote(f"{owner}:{head_branch}", safe=":")
+    base_param = quote(target_branch, safe="")
+    return [
+        (
+            "pulls_list_etag",
+            f"repos/{slug}/pulls?head={head_param}&base={base_param}&state=open&per_page=10",
+        ),
+        (
+            "check_runs_etag",
+            f"repos/{slug}/commits/{head_sha}/check-runs?per_page=100",
+        ),
+        (
+            "commit_status_etag",
+            f"repos/{slug}/commits/{head_sha}/status?per_page=100",
+        ),
+    ]
+
+
+def _probe_cached_pr_unchanged(
+    candidate: "TaskCandidate",
+    entry: Mapping[str, Any],
+    runner: CommandRunner,
+    *,
+    root: Path = ROOT,
+) -> bool:
+    """Return True iff all 3 REST endpoints return HTTP 304 Not Modified."""
+    etags = entry.get("etags")
+    if not isinstance(etags, Mapping):
+        return False
+    head_branch = str(entry.get("head_branch") or "")
+    head_sha = str(entry.get("head_sha") or "")
+    endpoints = _pr_conditional_endpoints(
+        candidate.repository_slug,
+        head_branch,
+        candidate.target_branch,
+        head_sha,
+    )
+    if len(endpoints) != 3:
+        return False
+    for key, endpoint in endpoints:
+        stored_etag = str(etags.get(key) or "").strip()
+        if not stored_etag:
+            return False
+        state, _ = _probe_rest_endpoint_etag(
+            runner, endpoint, root=root, etag=stored_etag
+        )
+        if state != "not_modified":
+            return False
+    return True
+
+
+def _seed_waiting_etags(
+    candidate: "TaskCandidate",
+    pr: Mapping[str, Any],
+    runner: CommandRunner,
+    *,
+    root: Path = ROOT,
+) -> dict[str, str] | None:
+    """Best-effort fetch of initial ETags for a waiting PR."""
+    head_branch = str(pr.get("headRefName") or resolve_authoritative_head_branch(candidate))
+    head_sha = str(pr.get("headRefOid") or "").strip().lower()
+    if not review_gate.OID_RE.fullmatch(head_sha):
+        return None
+    endpoints = _pr_conditional_endpoints(
+        candidate.repository_slug,
+        head_branch,
+        candidate.target_branch,
+        head_sha,
+    )
+    if len(endpoints) != 3:
+        return None
+    seeded: dict[str, str] = {}
+    for key, endpoint in endpoints:
+        state, new_etag = _probe_rest_endpoint_etag(runner, endpoint, root=root)
+        if state != "modified" or not new_etag:
+            return None
+        seeded[key] = new_etag
+    return seeded
+
+
+class PrObservationCache:
+    """Bounded cross-run observation cache for waiting PRs and workflow IDs.
+
+    Safety invariants:
+      - Never used by ``revalidate_before_merge`` (always ``bypass_cache=True``).
+      - A cached waiting PR is reused ONLY when all three REST conditional GETs
+        (pulls list, check-runs, commit status) return HTTP 304 Not Modified.
+      - Any merge invalidates every cached entry targeting the same ``(repo, branch)``.
+      - Never stores tokens or credentials; enforces entry count, byte size, and
+        retention caps before atomic replacement.
+    """
+
+    def __init__(self, path: Path | None = None, *, now_fn: Any = None) -> None:
+        self.path = path
+        self._now_fn = now_fn or time.time
+        self.entries: dict[str, dict[str, Any]] = {}
+        self.workflow_ids: dict[str, dict[str, Any]] = {}
+        self._dirty = False
+        self._last_hit_key: str | None = None
+        if self.path is not None:
+            self._load()
+
+    def _now(self) -> float:
+        return float(self._now_fn())
+
+    def _cache_key(self, candidate: "TaskCandidate") -> str:
+        slug = normalize_github_repo_slug(candidate.repository_slug).casefold()
+        return f"{slug}::{candidate.task_id}"
+
+    @staticmethod
+    def task_fingerprint(candidate: "TaskCandidate") -> str:
+        raw = candidate.raw_task if isinstance(candidate.raw_task, Mapping) else {}
+        delivery = raw.get("delivery_binding") if isinstance(raw.get("delivery_binding"), Mapping) else {}
+        review = raw.get("review_binding") if isinstance(raw.get("review_binding"), Mapping) else {}
+        payload = {
+            "status": str(raw.get("status") or ""),
+            "generation": raw.get("generation", 1),
+            "owner": str(candidate.owner or ""),
+            "reviewer": str(candidate.reviewer or ""),
+            "target_branch": str(candidate.target_branch or ""),
+            "head_branch": resolve_authoritative_head_branch(candidate),
+            "delivery_pr": delivery.get("pr") if "pr" in delivery else delivery.get("pr_number"),
+            "delivery_head": str(delivery.get("head_sha") or "").strip().lower(),
+            "review_pr": review.get("pr") if "pr" in review else review.get("pr_number"),
+            "review_head": str(review.get("head_sha") or "").strip().lower(),
+        }
+        return hashlib.sha256(
+            json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
+        ).hexdigest()
+
+    def _load(self) -> None:
+        if self.path is None or self.path.is_symlink() or not self.path.is_file():
+            return
+        try:
+            raw = json.loads(self.path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            return
+        if not isinstance(raw, Mapping) or raw.get("schema") != PR_CACHE_SCHEMA:
+            return
+        entries = raw.get("entries")
+        if isinstance(entries, Mapping):
+            self.entries = {
+                str(k): dict(v) for k, v in entries.items() if isinstance(v, Mapping)
+            }
+        workflow_ids = raw.get("workflow_ids")
+        if isinstance(workflow_ids, Mapping):
+            self.workflow_ids = {
+                str(k): dict(v) for k, v in workflow_ids.items() if isinstance(v, Mapping)
+            }
+
+    def clear_last_hit(self) -> None:
+        self._last_hit_key = None
+
+    def mark_last_hit(self, candidate: "TaskCandidate") -> None:
+        self._last_hit_key = self._cache_key(candidate)
+
+    def consume_last_hit(self, candidate: "TaskCandidate") -> bool:
+        key = self._cache_key(candidate)
+        hit = self._last_hit_key == key
+        self._last_hit_key = None
+        return hit
+
+    def get_entry(self, candidate: "TaskCandidate") -> dict[str, Any] | None:
+        entry = self.entries.get(self._cache_key(candidate))
+        return dict(entry) if isinstance(entry, Mapping) else None
+
+    def get_waiting_entry(self, candidate: "TaskCandidate") -> dict[str, Any] | None:
+        key = self._cache_key(candidate)
+        entry = self.entries.get(key)
+        if not isinstance(entry, Mapping):
+            return None
+        cached_at = float(entry.get("cached_at") or 0.0)
+        if self._now() - cached_at > PR_CACHE_WAITING_TTL_SECONDS:
+            return None
+        if entry.get("task_fingerprint") != self.task_fingerprint(candidate):
+            return None
+        if entry.get("target_branch") != candidate.target_branch:
+            return None
+        if not isinstance(entry.get("pr"), Mapping):
+            return None
+        if not isinstance(entry.get("etags"), Mapping):
+            return None
+        return dict(entry)
+
+    def record_waiting_entry(
+        self,
+        candidate: "TaskCandidate",
+        pr: Mapping[str, Any],
+        *,
+        etags: Mapping[str, str],
+        waiting_kind: str,
+        gate_checked_at: float | None = None,
+        gate_detail: str = "",
+        is_required_map: Mapping[tuple[str, str], bool] | None = None,
+    ) -> None:
+        head_sha = str(pr.get("headRefOid") or "").strip().lower()
+        head_branch = str(pr.get("headRefName") or resolve_authoritative_head_branch(candidate))
+        serialized_req = None
+        if is_required_map is not None:
+            serialized_req = {
+                f"{t}::{n}": bool(v) for (t, n), v in is_required_map.items()
+            }
+        else:
+            existing = self.entries.get(self._cache_key(candidate))
+            if (
+                isinstance(existing, Mapping)
+                and existing.get("head_sha") == head_sha
+                and isinstance(existing.get("is_required_map"), Mapping)
+            ):
+                serialized_req = dict(existing["is_required_map"])
+        self.entries[self._cache_key(candidate)] = {
+            "repository_slug": normalize_github_repo_slug(candidate.repository_slug),
+            "target_branch": candidate.target_branch,
+            "head_branch": head_branch,
+            "head_sha": head_sha,
+            "task_fingerprint": self.task_fingerprint(candidate),
+            "cached_at": self._now(),
+            "waiting_kind": waiting_kind,
+            "gate_checked_at": gate_checked_at,
+            "gate_detail": gate_detail,
+            "rollup_fingerprint": _rollup_fingerprint(pr.get("statusCheckRollup")),
+            "etags": {str(k): str(v) for k, v in etags.items()},
+            "pr": dict(pr),
+            "is_required_map": serialized_req,
+        }
+        self._dirty = True
+
+    def evict_task(self, candidate: "TaskCandidate") -> None:
+        if self.entries.pop(self._cache_key(candidate), None) is not None:
+            self._dirty = True
+
+    def invalidate_target_branch(self, repository_slug: str, target_branch: str) -> None:
+        slug = normalize_github_repo_slug(repository_slug).casefold()
+        drop_keys = [
+            key
+            for key, entry in self.entries.items()
+            if normalize_github_repo_slug(str(entry.get("repository_slug") or "")).casefold()
+            == slug
+            and str(entry.get("target_branch") or "") == target_branch
+        ]
+        for key in drop_keys:
+            self.entries.pop(key, None)
+            self._dirty = True
+
+    def get_workflow_id(self, repository_slug: str) -> str | None:
+        slug = normalize_github_repo_slug(repository_slug).casefold()
+        rec = self.workflow_ids.get(slug)
+        if not isinstance(rec, Mapping):
+            return None
+        cached_at = float(rec.get("cached_at") or 0.0)
+        if self._now() - cached_at > PR_CACHE_WORKFLOW_ID_TTL_SECONDS:
+            return None
+        wf_id = str(rec.get("workflow_id") or "").strip()
+        return wf_id or None
+
+    def set_workflow_id(self, repository_slug: str, workflow_id: str) -> None:
+        slug = normalize_github_repo_slug(repository_slug).casefold()
+        wf_id = str(workflow_id or "").strip()
+        if not slug or not wf_id:
+            return
+        self.workflow_ids[slug] = {"workflow_id": wf_id, "cached_at": self._now()}
+        self._dirty = True
+
+    def get_is_required_map(
+        self,
+        repository_slug: str,
+        number: int,
+        head_sha: str,
+        rollup_keys: Sequence[tuple[str, str]],
+    ) -> dict[tuple[str, str], bool] | None:
+        slug = normalize_github_repo_slug(repository_slug).casefold()
+        norm_head = str(head_sha or "").strip().lower()
+        for entry in self.entries.values():
+            if not isinstance(entry, Mapping):
+                continue
+            if (
+                normalize_github_repo_slug(str(entry.get("repository_slug") or "")).casefold()
+                != slug
+            ):
+                continue
+            pr = entry.get("pr")
+            if not isinstance(pr, Mapping) or pr_number(pr) != number:
+                continue
+            if str(entry.get("head_sha") or "") != norm_head:
+                continue
+            if self._now() - float(entry.get("cached_at") or 0.0) > PR_CACHE_WAITING_TTL_SECONDS:
+                continue
+            raw_map = entry.get("is_required_map")
+            if not isinstance(raw_map, Mapping):
+                return None
+            parsed: dict[tuple[str, str], bool] = {}
+            for k, v in raw_map.items():
+                if "::" in str(k) and isinstance(v, bool):
+                    t, n = str(k).split("::", 1)
+                    parsed[(t, n)] = v
+            if all(rk in parsed for rk in rollup_keys):
+                return parsed
+        return None
+
+    def set_is_required_map(
+        self,
+        repository_slug: str,
+        number: int,
+        head_sha: str,
+        is_req_map: Mapping[tuple[str, str], bool],
+    ) -> None:
+        if not is_req_map:
+            return
+        slug = normalize_github_repo_slug(repository_slug).casefold()
+        norm_head = str(head_sha or "").strip().lower()
+        serialized = {f"{t}::{n}": bool(v) for (t, n), v in is_req_map.items()}
+        for entry in self.entries.values():
+            if (
+                normalize_github_repo_slug(str(entry.get("repository_slug") or "")).casefold()
+                == slug
+                and isinstance(entry.get("pr"), Mapping)
+                and pr_number(entry["pr"]) == number
+                and str(entry.get("head_sha") or "") == norm_head
+            ):
+                entry["is_required_map"] = serialized
+                self._dirty = True
+
+    def _prune_and_encode(self) -> bytes:
+        now = self._now()
+        self.entries = {
+            k: v
+            for k, v in self.entries.items()
+            if (now - float(v.get("cached_at") or 0.0)) <= PR_CACHE_ENTRY_RETENTION_SECONDS
+        }
+        self.workflow_ids = {
+            k: v
+            for k, v in self.workflow_ids.items()
+            if (now - float(v.get("cached_at") or 0.0)) <= PR_CACHE_WORKFLOW_ID_TTL_SECONDS
+        }
+        if len(self.entries) > PR_CACHE_MAX_ENTRIES:
+            ordered = sorted(
+                self.entries.items(),
+                key=lambda item: float(item[1].get("cached_at") or 0.0),
+                reverse=True,
+            )[:PR_CACHE_MAX_ENTRIES]
+            self.entries = dict(ordered)
+
+        def _dump() -> bytes:
+            payload = {
+                "schema": PR_CACHE_SCHEMA,
+                "updated_at": now,
+                "workflow_ids": self.workflow_ids,
+                "entries": self.entries,
+            }
+            return (
+                json.dumps(payload, sort_keys=True, separators=(",", ":")) + "\n"
+            ).encode("utf-8")
+
+        encoded = _dump()
+        while len(encoded) > PR_CACHE_MAX_BYTES and self.entries:
+            oldest_key = min(
+                self.entries,
+                key=lambda k: float(self.entries[k].get("cached_at") or 0.0),
+            )
+            self.entries.pop(oldest_key, None)
+            encoded = _dump()
+        return encoded
+
+    def save(self) -> None:
+        if self.path is None or not self._dirty:
+            return
+        encoded = self._prune_and_encode()
+        try:
+            self.path.parent.mkdir(parents=True, exist_ok=True)
+            fd, tmp_name = tempfile.mkstemp(
+                prefix=f".{self.path.name}.", suffix=".tmp", dir=self.path.parent
+            )
+            tmp_path = Path(tmp_name)
+            try:
+                with os.fdopen(fd, "wb") as stream:
+                    stream.write(encoded)
+                    stream.flush()
+                    os.fsync(stream.fileno())
+                os.chmod(tmp_path, 0o600)
+                os.replace(tmp_path, self.path)
+            finally:
+                if tmp_path.exists():
+                    tmp_path.unlink()
+            self._dirty = False
+        except OSError as exc:
+            print(
+                f"auto-integrator: PR observation cache write failed: {exc}",
+                file=sys.stderr,
+            )
 
 
 def load_json(path: Path, default: Any) -> Any:
@@ -1014,6 +1495,7 @@ def outstanding_gate_dispatch_wait(
     repository: str,
     head_sha: str,
     now: float | None = None,
+    observation_cache: PrObservationCache | None = None,
 ) -> str | None:
     """Describe an in-flight/recent dispatched gate run for ``head_sha``.
 
@@ -1026,9 +1508,17 @@ def outstanding_gate_dispatch_wait(
 
     current = time.time() if now is None else now
     try:
-        workflow_id = github_review_bridge._canonical_review_gate_workflow_id(
-            json_runner, repository=repository
+        workflow_id = (
+            observation_cache.get_workflow_id(repository)
+            if observation_cache is not None
+            else None
         )
+        if not workflow_id:
+            workflow_id = github_review_bridge._canonical_review_gate_workflow_id(
+                json_runner, repository=repository
+            )
+            if observation_cache is not None:
+                observation_cache.set_workflow_id(repository, workflow_id)
         payload = json_runner.run_json(
             [
                 "gh",
@@ -1289,11 +1779,57 @@ query($owner: String!, $repo: String!, $number: Int!) {
         return {}
 
 
+def _is_ignorable_diagnostic_candidate(item: Mapping[str, Any]) -> bool:
+    """Return True if a non-succeeding check matches a known diagnostic issuer."""
+    values = {
+        normalize_state(item.get("conclusion")),
+        normalize_state(item.get("state")),
+        normalize_state(item.get("status")),
+    } - {""}
+    if values and (values & SUCCESS_VALUES) and not (values & (FAILURE_VALUES | PENDING_VALUES)):
+        return False
+    workflow_name = str(item.get("workflowName") or "").strip()
+    if workflow_name in IGNORABLE_DIAGNOSTIC_WORKFLOWS:
+        return True
+    name = check_name(item)
+    if (
+        name == CANONICAL_REVIEW_PUBLISHER_CHECK
+        and workflow_name in CANONICAL_REVIEW_PUBLISHER_WORKFLOWS
+    ):
+        return True
+    typename = item.get("__typename")
+    explicit_name = str(item.get("name") or "").strip()
+    if (
+        typename == "CheckRun"
+        and explicit_name == BRANCH_CI_DOCS_CLASSIFIER_CHECK
+        and workflow_name in BRANCH_CI_DOCS_CLASSIFIER_WORKFLOWS
+    ):
+        return True
+    return False
+
+
+def _rollup_needs_is_required_enrichment(rollup: Sequence[Any]) -> list[tuple[str, str]]:
+    """Return ``(typename, name)`` keys of non-succeeding diagnostic candidates missing isRequired."""
+    needed: list[tuple[str, str]] = []
+    for item in rollup:
+        if not isinstance(item, Mapping):
+            continue
+        if "isRequired" in item or "is_required" in item:
+            continue
+        if _is_ignorable_diagnostic_candidate(item):
+            typename = str(item.get("__typename") or "").strip()
+            needed.append((typename, check_name(item)))
+    return needed
+
+
 def enrich_pr_status_rollup(
     pr: Mapping[str, Any] | None,
     runner: CommandRunner,
     *,
     root: Path = ROOT,
+    require_diagnostic_candidate: bool = False,
+    observation_cache: PrObservationCache | None = None,
+    bypass_cache: bool = False,
 ) -> Mapping[str, Any] | None:
     if not isinstance(pr, Mapping):
         return pr
@@ -1308,12 +1844,33 @@ def enrich_pr_status_rollup(
     if all_present:
         return pr
 
+    candidate_keys = _rollup_needs_is_required_enrichment(rollup)
+    if require_diagnostic_candidate and not candidate_keys:
+        return pr
+
     number = pr_number(pr)
     url = str(pr.get("url") or "")
     if not number or not url:
         return pr
 
-    is_req_map = fetch_is_required_map(runner, url, number, root=root)
+    repo_slug = github_review_bridge.repository_from_pull_request_url(url) or ""
+    head_sha = str(pr.get("headRefOid") or "").strip().lower()
+    is_req_map: dict[tuple[str, str], bool] | None = None
+    if not bypass_cache and observation_cache is not None and repo_slug and head_sha:
+        lookup_keys = candidate_keys or [
+            (str(item.get("__typename") or "").strip(), check_name(item))
+            for item in rollup
+            if isinstance(item, Mapping)
+            and "isRequired" not in item
+            and "is_required" not in item
+        ]
+        is_req_map = observation_cache.get_is_required_map(
+            repo_slug, number, head_sha, lookup_keys
+        )
+    if is_req_map is None:
+        is_req_map = fetch_is_required_map(runner, url, number, root=root)
+        if not bypass_cache and observation_cache is not None and repo_slug and head_sha and is_req_map:
+            observation_cache.set_is_required_map(repo_slug, number, head_sha, is_req_map)
     if not is_req_map:
         return pr
 
@@ -1347,7 +1904,17 @@ def fetch_pr_for_task(
     *,
     root: Path = ROOT,
     state: str = "open",
+    bypass_cache: bool = False,
+    observation_cache: PrObservationCache | None = None,
 ) -> Mapping[str, Any] | None:
+    if not bypass_cache and state == "open" and observation_cache is not None:
+        cached = observation_cache.get_waiting_entry(candidate)
+        if cached is not None and _probe_cached_pr_unchanged(
+            candidate, cached, runner, root=root
+        ):
+            observation_cache.mark_last_hit(candidate)
+            return dict(cached["pr"])
+
     head_branch = resolve_authoritative_head_branch(candidate)
     listing = gh_json(
         runner,
@@ -1361,7 +1928,7 @@ def fetch_pr_for_task(
             "--state",
             state,
             "--json",
-            "number",
+            PR_DETAIL_FIELDS,
             "--limit",
             "10",
         ],
@@ -1380,7 +1947,7 @@ def fetch_pr_for_task(
                 "--state",
                 state,
                 "--json",
-                "number",
+                PR_DETAIL_FIELDS,
                 "--limit",
                 "10",
             ],
@@ -1393,23 +1960,36 @@ def fetch_pr_for_task(
         # open PR for the same task branch can carry a different head than the
         # one the reviewer approved.
         raise AmbiguousPullRequests(candidate.branch, [item.get("number") for item in listing])
-    number = listing[0].get("number")
-    if number is None:
+    first = listing[0]
+    if not isinstance(first, Mapping):
         return None
-    details = gh_json(
-        runner,
-        [
-            "pr",
-            "view",
-            str(number),
-            "--json",
-            PR_DETAIL_FIELDS,
-        ],
-        cwd=root,
-    )
+    if _PR_DETAIL_REQUIRED_KEYS.issubset(first.keys()):
+        details: Any = dict(first)
+    else:
+        number = first.get("number")
+        if number is None:
+            return None
+        details = gh_json(
+            runner,
+            [
+                "pr",
+                "view",
+                str(number),
+                "--json",
+                PR_DETAIL_FIELDS,
+            ],
+            cwd=root,
+        )
     if not isinstance(details, Mapping):
         return None
-    return enrich_pr_status_rollup(details, runner, root=root)
+    return enrich_pr_status_rollup(
+        details,
+        runner,
+        root=root,
+        require_diagnostic_candidate=not bypass_cache,
+        observation_cache=observation_cache,
+        bypass_cache=bypass_cache,
+    )
 
 
 def validate_pr(candidate: TaskCandidate, pr: Mapping[str, Any], settings: Settings) -> str | None:
@@ -2101,7 +2681,9 @@ def revalidate_before_merge(
         events=prior_gate.events,
     )
     try:
-        fresh_pr = fetch_pr_for_task(candidate, settings, runner, root=root)
+        fresh_pr = fetch_pr_for_task(
+            candidate, settings, runner, root=root, bypass_cache=True
+        )
     except (AmbiguousPullRequests, CommandFailure, AutoIntegratorError, OSError) as exc:
         raise FinalMergeRevalidationError(
             "final-pr-refresh-failed",
@@ -2860,6 +3442,7 @@ def integrate_candidate(
     extra_smoke_commands: Sequence[str] = (),
     gate: ReviewGate | None = None,
     config: Mapping[str, Any] | None = None,
+    observation_cache: PrObservationCache | None = None,
 ) -> IntegrationResult:
     gate = gate or ReviewGate()
     status_root_dir = status_root if status_root is not None else gate.status_root
@@ -2947,8 +3530,20 @@ def integrate_candidate(
             commands=runner.commands[:],
         )
 
+    pr_from_unchanged_cache = False
     try:
-        pr = fetch_pr_for_task(candidate, settings, runner, root=target_root)
+        if observation_cache is not None:
+            observation_cache.clear_last_hit()
+            pr = fetch_pr_for_task(
+                candidate,
+                settings,
+                runner,
+                root=target_root,
+                observation_cache=observation_cache,
+            )
+            pr_from_unchanged_cache = observation_cache.consume_last_hit(candidate)
+        else:
+            pr = fetch_pr_for_task(candidate, settings, runner, root=target_root)
     except AmbiguousPullRequests as exc:
         detail = f"{exc}; refusing to choose a head for {candidate.task_id}."
         unblock = (
@@ -2996,6 +3591,8 @@ def integrate_candidate(
             commands=runner.commands[:],
         )
     if pr is None:
+        if observation_cache is not None:
+            observation_cache.evict_task(candidate)
         merged_pr = fetch_pr_for_task(
             candidate, settings, runner, root=target_root, state="merged"
         )
@@ -3363,6 +3960,8 @@ def integrate_candidate(
         c for c in checks.failing if c != github_review_bridge.CANONICAL_REVIEW_CONTEXT
     ]
     if other_failing:
+        if observation_cache is not None:
+            observation_cache.evict_task(candidate)
         detail = f"PR #{number} has failing checks: {', '.join(checks.failing)}."
         unblock = (
             open_unblock_task(
@@ -3389,6 +3988,28 @@ def integrate_candidate(
         )
 
     if review_bridge_is_required and not is_canonical_review_gate_green(rollup):
+        if pr_from_unchanged_cache and observation_cache is not None:
+            cached_entry = observation_cache.get_entry(candidate)
+            gate_checked_at = (
+                cached_entry.get("gate_checked_at") if cached_entry else None
+            )
+            if (
+                cached_entry is not None
+                and cached_entry.get("waiting_kind") == "canonical_review_gate_waiting"
+                and isinstance(gate_checked_at, (int, float))
+                and (observation_cache._now() - float(gate_checked_at))
+                < GATE_REDISPATCH_MIN_INTERVAL_SECONDS
+                and cached_entry.get("gate_detail")
+            ):
+                return IntegrationResult(
+                    candidate.task_id,
+                    "waiting",
+                    str(cached_entry["gate_detail"]),
+                    number,
+                    url,
+                    dry_run=not execute,
+                    commands=runner.commands[:],
+                )
         repo_slug = (
             github_review_bridge.repository_from_pull_request_url(url)
             or candidate.repository_slug
@@ -3414,12 +4035,18 @@ def integrate_candidate(
             expected_head_sha=decision.head_oid,
             lookup=tag_lookup,
         )
-        operator_inspection = canonical_review_gate_ci.inspect_proof_tag(
-            repository=repo_slug,
-            ref=operator_ref,
-            expected_head_sha=decision.head_oid,
-            lookup=tag_lookup,
-        )
+        if approve_inspection.is_valid:
+            operator_inspection = canonical_review_gate_ci.TagInspection(
+                status="confirmed_absent",
+                detail="skipped because approve proof tag is valid",
+            )
+        else:
+            operator_inspection = canonical_review_gate_ci.inspect_proof_tag(
+                repository=repo_slug,
+                ref=operator_ref,
+                expected_head_sha=decision.head_oid,
+                lookup=tag_lookup,
+            )
         reopen_inspection = canonical_review_gate_ci.inspect_proof_tag(
             repository=repo_slug,
             ref=reopen_ref,
@@ -3439,7 +4066,10 @@ def integrate_candidate(
         if (has_review or has_operator) and reopen_inspection.is_absent:
             dispatch_error: str | None = None
             outstanding_wait = outstanding_gate_dispatch_wait(
-                json_runner, repository=repo_slug, head_sha=decision.head_oid
+                json_runner,
+                repository=repo_slug,
+                head_sha=decision.head_oid,
+                observation_cache=observation_cache,
             )
             if execute and outstanding_wait is None:
                 try:
@@ -3470,6 +4100,17 @@ def integrate_candidate(
                     f"{'re-dispatched' if execute else 'would re-dispatch'} workflow "
                     f"for verified proof tag at {decision.head_oid[:12]} and waiting for check to complete."
                 )
+            if observation_cache is not None and not dispatch_error:
+                seeded = _seed_waiting_etags(candidate, pr, runner, root=target_root)
+                if seeded is not None:
+                    observation_cache.record_waiting_entry(
+                        candidate,
+                        pr,
+                        etags=seeded,
+                        waiting_kind="canonical_review_gate_waiting",
+                        gate_checked_at=observation_cache._now(),
+                        gate_detail=detail,
+                    )
             return IntegrationResult(
                 candidate.task_id,
                 "waiting",
@@ -3557,6 +4198,8 @@ def integrate_candidate(
             )
 
     if checks.state == "red":
+        if observation_cache is not None:
+            observation_cache.evict_task(candidate)
         detail = f"PR #{number} has failing checks: {', '.join(checks.failing)}."
         unblock = (
             open_unblock_task(
@@ -3582,6 +4225,15 @@ def integrate_candidate(
             runner.commands[:],
         )
     if checks.state in {"pending", "empty"}:
+        if observation_cache is not None and not pr_from_unchanged_cache:
+            seeded = _seed_waiting_etags(candidate, pr, runner, root=target_root)
+            if seeded is not None:
+                observation_cache.record_waiting_entry(
+                    candidate,
+                    pr,
+                    etags=seeded,
+                    waiting_kind="checks_pending",
+                )
         detail = f"PR #{number} checks are {checks.state}; not merging."
         detail += ignored_diagnostic_note(checks)
         return IntegrationResult(
@@ -3985,6 +4637,10 @@ def integrate_candidate(
         config=config,
         lock_path=settings.lock_path,
     )
+    if observation_cache is not None:
+        observation_cache.invalidate_target_branch(
+            candidate.repository_slug, candidate.target_branch
+        )
     operator_acceptance = candidate.raw_task.get("operator_acceptance")
     is_operator_exact_head = isinstance(operator_acceptance, Mapping) and str(
         operator_acceptance.get("mode") or ""
@@ -4041,6 +4697,12 @@ def build_parser() -> argparse.ArgumentParser:
         help="Skip the integration lock for isolated dry-run tests only; incompatible with --execute.",
     )
     parser.add_argument("--no-open-unblock", action="store_true", help="Do not create unblock tasks for blockers.")
+    parser.add_argument(
+        "--cache-file",
+        type=Path,
+        default=None,
+        help="Optional PR observation cache file for dry-run testing; rejected with --execute.",
+    )
     parser.add_argument("--json", action="store_true", help="Print JSON result.")
     return parser
 
@@ -4050,9 +4712,13 @@ def main(argv: Sequence[str] | None = None) -> int:
     args = parser.parse_args(argv)
     if args.execute and args.no_lock:
         parser.error("--execute requires the integration lock; --no-lock is dry-run test-only")
-    if args.execute and (args.status_file is not None or args.config_file is not None):
+    if args.execute and (
+        args.status_file is not None
+        or args.config_file is not None
+        or args.cache_file is not None
+    ):
         parser.error(
-            "--execute rejects --status-file/--config-file overrides; live authority comes from the promoted watchdog config"
+            "--execute rejects --status-file/--config-file/--cache-file overrides; live authority comes from the promoted watchdog config"
         )
     if args.execute and (args.skip_smoke or args.smoke_command):
         parser.error(
@@ -4112,6 +4778,14 @@ def main(argv: Sequence[str] | None = None) -> int:
                 status_root=status_root,
             )
             max_tasks = max(1, int(settings.max_tasks_per_run))
+            cache_path: Path | None = None
+            if args.execute:
+                cache_path = status_root / DEFAULT_PR_CACHE_FILE
+            elif args.cache_file is not None:
+                cache_path = args.cache_file.resolve()
+            observation_cache = (
+                PrObservationCache(cache_path) if cache_path is not None else None
+            )
             # The review gate reads canonical state from the same root that supplied
             # the candidates, so status file and audit can never disagree by binding.
             gate = ReviewGate(status_root=status_root, state=state)
@@ -4131,6 +4805,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                     extra_smoke_commands=smoke_commands,
                     gate=gate,
                     config=config_dict,
+                    observation_cache=observation_cache,
                 )
                 results.append(result)
                 if result_consumes_run_capacity(candidate, result):
@@ -4147,6 +4822,8 @@ def main(argv: Sequence[str] | None = None) -> int:
                 open_unblock=not args.no_open_unblock,
                 state=state,
             )
+            if observation_cache is not None:
+                observation_cache.save()
     except IntegrationLockHeld as exc:
         payload = {
             "dry_run": not args.execute,

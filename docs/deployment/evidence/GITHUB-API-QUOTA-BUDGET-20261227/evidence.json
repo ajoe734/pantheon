@@ -1,0 +1,177 @@
+{
+  "schema": "pantheon-task-evidence/v1",
+  "task_id": "GITHUB-API-QUOTA-BUDGET-20261227",
+  "owner": "Antigravity",
+  "reviewer": "Codex",
+  "problem_register_class": "RC1 WP1.3 transient/quota GitHub API (docs/operations/problem-register.md line 1192)",
+  "base_sha": "5f9ac7b7bd98c175c846807ac557bb5977e80bcc",
+  "peer_coordination": {
+    "task_id": "CI-FAST-BEFORE-REVIEW-FULL-AFTER-APPROVAL-20261227",
+    "pr": 9399,
+    "state_checked": "OPEN",
+    "head_sha": "6216d2b369eef7377413f24b2c760144b270cdd0",
+    "hunk_isolation": "Disjoint hunks in scripts/git/auto_integrator.py (PR #9399 touches ~992, ~2209, ~3364, ~3581) and docs/operations/problem-register.md (PR #9399 touches lines 1171, 1206; this task appends to line 1192)."
+  },
+  "measurement_tool_guarantees": {
+    "script": "scripts/measure_github_api_usage.py",
+    "tests": "scripts/test_measure_github_api_usage.py",
+    "min_window_enforced_seconds": 3600,
+    "persistent_writes": 0,
+    "credentials_logged": false,
+    "read_only_verified": true
+  },
+  "live_measurement_2h": {
+    "window_start_utc": "2026-12-26T23:05:31Z",
+    "window_end_utc": "2026-12-27T01:05:31Z",
+    "duration_hours": 2.0,
+    "local_totals": {
+      "estimated_rest_calls": 445,
+      "estimated_rest_per_hour": 222.5,
+      "estimated_graphql_calls": 732,
+      "estimated_graphql_per_hour": 366.0,
+      "estimated_total_calls": 1177,
+      "estimated_total_per_hour": 588.5
+    },
+    "by_tool": {
+      "auto_workers": {
+        "observed_runs": 79,
+        "rest": 138,
+        "graphql": 251,
+        "total": 389,
+        "share_of_local_total_pct": 33.05,
+        "attribution_method": "parsed executed shell commands only (ignores prose/tool output)",
+        "by_agent": {
+          "antigravity": {"runs": 23, "rest": 71, "graphql": 101, "total": 172},
+          "antigravity2": {"runs": 15, "rest": 9, "graphql": 70, "total": 79},
+          "claude": {"runs": 7, "rest": 2, "graphql": 9, "total": 11},
+          "codex": {"runs": 34, "rest": 56, "graphql": 71, "total": 127}
+        },
+        "top_commands": {"pr view": 176, "api rest": 92, "pr checks": 54, "run list": 22, "run view": 20, "pr list": 15}
+      },
+      "auto_integrator": {
+        "observed_runs": 23,
+        "schedule_counts": {
+          "runs": 23,
+          "candidate_evaluations": 105,
+          "waiting_checks_pending": 89,
+          "waiting_canonical_review_gate": 8,
+          "merged": 4,
+          "blocked": 4,
+          "rate_limit_error_lines": 0
+        },
+        "rest_modeled": 44,
+        "graphql_modeled": 327,
+        "total_modeled": 371,
+        "share_of_local_total_pct": 31.52,
+        "attribution_method": "schedule counts observed from auto-integrator-cron.log; API calls modeled from origin/dev 4ae1b11 code paths (not raw HTTP counters)"
+      },
+      "ai_status_and_review_bridge": {
+        "observed_events": 54,
+        "by_event_type": {"handoff": 26, "reopen": 19, "review_approved": 5, "done": 4},
+        "rest_modeled": 153,
+        "graphql_modeled": 85,
+        "total_modeled": 238,
+        "share_of_local_total_pct": 20.22
+      },
+      "dev_supervisor": {
+        "observed_runs": 13,
+        "revision_reads": 69,
+        "unique_prs_sum": 61,
+        "duplicate_pr_reads_in_cycle": 8,
+        "acceptance_entries": 55,
+        "rest_modeled": 110,
+        "graphql_modeled": 69,
+        "total_modeled": 179,
+        "share_of_local_total_pct": 15.21
+      },
+      "pantheon_native_rollout": {"observed_events": 0, "rest": 0, "graphql": 0, "total": 0, "share_of_local_total_pct": 0.0},
+      "supervisor_watchdog": {"observed_events": 41, "rest": 0, "graphql": 0, "total": 0, "share_of_local_total_pct": 0.0}
+    },
+    "account_rate_limit_snapshot": {
+      "captured_at_utc": "2026-12-27T01:05:39Z",
+      "core_rest": {"used": 1146, "limit": 5000, "remaining": 3854, "projected_hourly": 1659.5, "reset_utc": "2026-12-27T01:24:13Z"},
+      "graphql": {"used": 248, "limit": 5000, "remaining": 4752, "projected_hourly": 865.1, "reset_utc": "2026-12-27T01:48:27Z"}
+    },
+    "unattributable": {
+      "rest_gap_per_hour": 1437.0,
+      "rest_gap_share_of_projected_pct": 86.59,
+      "graphql_gap_per_hour": 499.1,
+      "graphql_gap_share_of_projected_pct": 57.69,
+      "sources": [
+        "Peer project hosts sharing GitHub user ID 169176954 (drts, travel, longhao, oday); cross-host read-only rule applies",
+        "GitHub Actions workflows sharing the same user PAT (dev_environment_lease.py heartbeats, cross_repo_release_controller.py, auto_deploy_dev_pair.py)",
+        "Interactive operator/chatbox sessions outside .orchestrator/logs/YYYYMMDDTHHMMSS*.log",
+        "Internal gh CLI multi-call expansion, pagination, and unlogged direct supervisor calls"
+      ]
+    }
+  },
+  "incident_window_8h": {
+    "window_start_utc": "2026-12-26T15:00:00Z",
+    "window_end_utc": "2026-12-26T23:00:00Z",
+    "note": "ai-activity-log.jsonl rotated around 23:00Z (first line is archive manifest pointer), so ai_status events in this window are archived; all other tools covered.",
+    "local_totals": {"estimated_rest_calls": 1040, "estimated_graphql_calls": 2392, "estimated_total_calls": 3432, "estimated_total_per_hour": 429.0},
+    "auto_integrator_schedule_counts": {
+      "runs": 96,
+      "skipped_lock_held": 1,
+      "candidate_evaluations": 396,
+      "waiting_checks_pending": 303,
+      "waiting_canonical_review_gate": 54,
+      "merged": 25,
+      "blocked": 14,
+      "rate_limit_error_lines": 21
+    },
+    "dev_supervisor_errors": {"1": 4}
+  },
+  "auto_integrator_changes_and_cost_model": {
+    "before_per_candidate_4ae1b11": {
+      "first_waiting_pass": "2 GraphQL (pr list + pr view) + 1 GraphQL (isRequired when missing)",
+      "repeated_unchanged_waiting_pass": "2 GraphQL + 1 GraphQL isRequired (full refetch every 5m)",
+      "canonical_gate_waiting_pass": "3 GraphQL + 3 REST proof tags + 1 REST workflows list + 1 REST workflow runs",
+      "merge_pass": "3 GraphQL initial + 3 GraphQL revalidate + 1 REST PUT merge"
+    },
+    "after_this_task": {
+      "first_waiting_pass": "1 GraphQL (pr list with PR_DETAIL_FIELDS; pr view fallback only for partial responses) + 0 GraphQL isRequired unless non-succeeding ignorable diagnostic candidate exists + best-effort ETag seed",
+      "repeated_unchanged_waiting_pass": "3 conditional REST GETs returning HTTP 304 Not Modified (pulls list verified flat 1058->1058 and pulls/9404 verified flat 1024->1024 across 5x probes; check-runs/status return 304 with shared-account background noise during probe); 0 GraphQL; 0 pr list/view",
+      "canonical_gate_waiting_pass": "approve tag checked first (skips operator-accept tag when valid, still checks reopen tag); workflow_id cached 6h; unchanged 304 hit within GATE_REDISPATCH_MIN_INTERVAL_SECONDS skips tag and workflow run re-queries",
+      "merge_pass": "revalidate_before_merge unconditionally calls fetch_pr_for_task(..., bypass_cache=True) with require_diagnostic_candidate=False; merge invalidates all cached entries targeting the same (repo, target_branch)"
+    },
+    "counterexamples_verified": [
+      "#9401: pending PR cached with ETags transitions to green on same SHA (non-304) -> cache bypassed -> full live fetch + uncached revalidate_before_merge -> merges cleanly",
+      "#1265 (e293ce931b2d): same SHA with passing pull_request run 52010522593 and failing push run 52010520665 -> blocked as ci-red, never cached as waiting, never merged"
+    ]
+  },
+  "polling_sources_and_followup_proposals": [
+    {"source": "dev-supervisor ({followup,evidence,tooling_review,recovery_evidence}.py)", "cadence": "~8-10 min", "proposal": "Deduplicate per-cycle PR reads (8 duplicates in 2h), cache completed workflow runs by (run_id, run_attempt), use conditional GETs."},
+    {"source": "auto_workers (antigravity/antigravity2/codex/claude/claude2)", "cadence": "event-driven", "proposal": "Forbid tight gh polling loops in worker skills; reuse batched gh pr view --json and supervisor snapshots."},
+    {"source": "scripts/git/github_review_bridge.py", "cadence": "event-driven", "proposal": "Cache canonical review gate workflow_id across bridge calls after PR #9399 lands."},
+    {"source": "GitHub Actions workflows sharing user PAT (lease heartbeat ~31s, release controller, pair deploy)", "cadence": "during deploys/refreshes", "proposal": "Isolate CI/deploy credentials via dedicated GitHub App installation token; use return_run_details for dispatch discovery."},
+    {"source": "pantheon-native-rollout (rollout.py)", "cadence": "3 min timer (calls API only on new dev dispatch commits)", "proposal": "Cache branch protection required_status_checks with 30-60 min TTL."},
+    {"source": "Peer project hosts (drts, travel, longhao, oday)", "cadence": "unobservable locally", "proposal": "Open cards on each project's own board to isolate tokens and run equivalent read-only measurements."}
+  ],
+  "manifest_sync_required": true,
+  "storage_manifest_note": "docs/operations/storage-manifest.json was left untouched per parallel-task contract (omitted from initial task artifacts).",
+  "runtime_budgets": [
+    {
+      "name": "Auto-integrator PR observation cache (<status_root>/.orchestrator/auto-integrator-pr-cache.json)",
+      "owner": "development-tooling (scripts/git/auto_integrator.py PrObservationCache)",
+      "kind": "development_host_cache_file",
+      "pattern": "<status_root>/.orchestrator/auto-integrator-pr-cache.json",
+      "cadence": "updated at most once per cron --execute run (every 5 min) only when dirty",
+      "hosted_count_and_bytes": "1 file on development host, <= 64 entries, <= 131072 bytes (128 KiB)",
+      "growth_per_day": "0 B steady-state (atomic overwrite in place; bounded LRU + retention prune)",
+      "enforced_cap": "PR_CACHE_MAX_ENTRIES = 64; PR_CACHE_MAX_BYTES = 131072 (128 KiB)",
+      "retention_and_cleanup": "PR_CACHE_WAITING_TTL_SECONDS = 1800s (30 min) active reuse; PR_CACHE_ENTRY_RETENTION_SECONDS = 21600s (6 h) pruned on every save(); PR_CACHE_WORKFLOW_ID_TTL_SECONDS = 21600s (6 h); evicted on blocked/missing/merge target-branch invalidation; mode 0600, atomic replace, no credentials stored",
+      "bound_proof": {"file": "scripts/git/auto_integrator.py", "contains": "PR_CACHE_MAX_BYTES = 131072"}
+    }
+  ],
+  "verification": {
+    "status": "passed",
+    "commands": [
+      "pytest -q scripts/test_measure_github_api_usage.py scripts/git/test_auto_integrator.py scripts/test_run_auto_integrator.py scripts/test_auto_integrator_install.py -> 223 passed, 712 subtests passed in 27.81s (exit 0)",
+      "python3 scripts/check_test_wall_clock.py check -> test wall-clock check: ok (exit 0)",
+      "python3 scripts/measure_github_api_usage.py --window-hours 2.0 --include-rate-limit --json -> exit 0, 0 persistent writes, credentials_logged=false",
+      "python3 scripts/measure_github_api_usage.py --start-ts 2026-12-26T15:00:00Z --end-ts 2026-12-26T23:00:00Z --json -> exit 0",
+      "git diff --check origin/dev -> exit 0"
+    ]
+  }
+}
