@@ -738,3 +738,158 @@ def test_match_requests_declared_family_preserved_when_family_score_is_zero(tmp_
     assert reqs[0]["matched_object_id"] == "spec-carry"
     assert 40 <= reqs[0]["score"] < 65
     assert reqs[0]["families"] == ["carry"]
+
+
+# Strategy ids and whole hints from the bounded tenant-dev read on 2026-12-26.
+_NEWS_HINTS = {
+    "strat-collector:collector-news-rss:news-cna-202611183004-aspx:02ecbe71c911-68fc94100256":
+        ["tw_monthly_revenue.yoy", "tw_monthly_revenue.mom", "tw_monthly_revenue.revenue"],
+    "strat-collector:collector-news-rss:news-udn-9902955:ff0275d51627-8687857763ed":
+        ["tw_price_daily.close", "tw_price_daily.volume", "tw_community_attention.attention_zscore",
+         "tw_industry_classification.industry_code", "tw_monthly_revenue.yoy"],
+    "strat-collector:collector-news-rss:news-udn-9909307:036baec87257-15a2843b7bc7":
+        ["tw_monthly_revenue.mom", "tw_monthly_revenue.yoy", "tw_quarterly_statements.eps"],
+}
+
+
+def _news_ticket(sid, hints, **metadata):
+    return _registry_ticket_spec(sid, "reg-" + sid, title="TWSE equity news", hypothesis="News event",
+                                 metadata={"feature_hints": hints, **metadata},
+                                 venues=("TWSE",), asset_classes=("equity",), cadence="swing")
+
+
+@pytest.mark.parametrize("passing_replay", [False, True])
+def test_news_refusal_reopens_once_through_real_search_gate_and_registration(tmp_path, monkeypatch, passing_replay):
+    from services.research.tests import test_candidate_registration as registration
+
+    env = registration.OwnerEnvironment(tmp_path, monkeypatch)
+    world = World(tmp_path, [])
+    world.demands = env.research.research_demand_store
+    tenant = registration.TENANT
+    persona = {**PERSONA, "tenant_id": tenant, "persona_id": "persona-6507750312870d03a241"}
+    demand = world.demands.open(tenant, dict(persona_id=persona["persona_id"], mandate="TW equity",
+                                           missing_datasets=[], tried_families=[], short_measure="no_live_members",
+                                           pool_version=0))
+    dataset = registration._recorded_dataset()
+    runs = registration.SharedBacktestRunStore(env.data_dir / "backtest_runs.json")
+    gate = registration.SharedReplicationGate(trial_counter_path=tmp_path / "trials.json", backtest_run_store=runs)
+    if passing_replay:
+        # Replay the registration suite's recorded protocol input. The gate and approval decision still run.
+        evaluate = gate.evaluate_candidate
+
+        def with_recorded_backtest(request):
+            recorded = registration._governed_passing_evaluation_for_artifact(
+                request.research_handoff["strategy_artifact"], dataset)
+            runs.record(recorded)
+            request.backtest_evaluation = recorded
+            return evaluate(request)
+
+        monkeypatch.setattr(gate, "evaluate_candidate", with_recorded_backtest)
+    registrar = registration.TemplateCandidateRegistrar(
+        data_dir=env.data_dir, owner_call=env.owner_call, admission_store=env.research.alpha_replication_admission_store,
+        queue_store=env.research.alpha_replication_queue, backtest_run_store=runs)
+    templates = []
+    search = registration.TemplateDemandSearch(
+        store=world.demands, gate=gate, registrar=registrar, run_budget=1, lock_path=tmp_path / "search.lock",
+        context_loader=lambda _: {"dataset": dataset, "universe": ["2330"], "templates": templates})
+
+    def discover():
+        world.ports._spec_reads.clear()
+        result, = world.cycle._discover(persona, {"members": []})
+        assert result["recorded"] and result["matched"] == 3, result
+        return world.demands.list(tenant, persona["persona_id"])[0]["discovery"]
+
+    # Reproduce both the older unsupported family tokens and the subsequent empty requests.
+    legacy = {"strategy_family": "actual"} if passing_replay else {}
+    world.registry_specs = [_news_ticket(sid, [], **legacy) for sid in _NEWS_HINTS]
+    original = discover()
+    mid = "psm-3563eda473e8bfa9"
+    before = search.run(demand)["discovery"]["template_search"]
+    refusal = before["match_evaluations"][mid]
+    assert refusal["status"] == "no_eligible_template"
+    assert refusal["reason"] == ("no_registered_template_for_families:actual" if legacy else "match_without_family")
+    assert not before["attempts"]
+    world.registry_specs = [_news_ticket(sid, hints) for sid, hints in _NEWS_HINTS.items()]
+    updated = discover()
+    assert updated["actions"] == original["actions"]
+    requests = updated["last_run"]["match_requests"]
+    assert [r["families"] for r in requests] == [["volume"], [], []]
+    assert requests[0]["match_id"] == mid
+    assert mid not in updated["template_search"]["match_evaluations"]
+    for r in requests[1:]:
+        assert updated["template_search"]["match_evaluations"][r["match_id"]] == before["match_evaluations"][r["match_id"]]
+
+    templates.extend(registration._template_entries("qlib_alpha158:CORR5"))
+    after = search.run(demand)["discovery"]["template_search"]
+    assert after["templates_attempted"] == 1, after["reason"]
+    outcome = after["match_evaluations"][mid]
+    aid, = outcome["attempts"]
+    attempt = after["attempts"][aid]
+    assert attempt["match_ids"] == [mid] and attempt["family_id"] == "template:qlib_alpha158:volume"
+    assert (attempt["tenant_id"], attempt["persona_id"], attempt["demand_ref"]) == (
+        tenant, persona["persona_id"], demand["demand_id"])
+    if passing_replay:
+        assert outcome["status"] == "registered" and outcome["registered"] == [aid], attempt.get("registration_error")
+        assert attempt["registration"]["status"] == "approved"
+        assert attempt["baseline_ref"] in env.governance.decisions
+    else:
+        assert outcome["status"] == "gate_rejected" and attempt["status"] == "rejected"
+        assert not env.governance.decisions and "registration" not in attempt
+
+    # A different family cannot reset a real trial, or duplicate the audit ticket.
+    world.registry_specs[1]["entry"]["metadata"]["strategy_family"] = "volatility"
+    assert discover()["actions"] == original["actions"]
+    again = search.run(demand)["discovery"]["template_search"]
+    assert again["match_evaluations"] == after["match_evaluations"]
+    assert again["templates_attempted"] == 0 and again["attempts"] == after["attempts"]
+    assert gate.get_family_total_trial_count(attempt["family_id"]) == 1
+
+
+def test_top_three_refusals_yield_only_to_untried_supported_tickets(tmp_path):
+    from services.research.tests.test_template_demand_search import entries, setup_search
+
+    world = World(tmp_path, [])
+    world.registry_specs = [_news_ticket("a", ["volatility"]), _news_ticket("b", ["tw_price_daily.close"]),
+                            _news_ticket("c", ["tw_monthly_revenue.yoy"]), _news_ticket("d", ["tw_price_daily.volume"])]
+    world.registry_specs[-1]["entry"]["metadata"]["strategy_spec"]["execution_profile"]["rebalance_cadence"] = "intraday"
+    world.run()
+    demand = only_demand(world)
+    first = demand["discovery"]["last_run"]["match_requests"]
+    assert [r["matched_object_id"] for r in first] == ["a", "b", "c"]
+    search, _, _, context = setup_search(tmp_path / "search", templates=[], run_budget=1)
+    search.store = world.demands
+    refused = search.run(demand)["discovery"]["template_search"]["match_evaluations"]
+    assert [refused[r["match_id"]]["reason"] for r in first] == [
+        "no_registered_template_for_families:volatility", "match_without_family", "match_without_family"]
+
+    world.run("second")
+    after = only_demand(world)
+    second = after["discovery"]["last_run"]["match_requests"]
+    assert [r["matched_object_id"] for r in second] == ["d", "a", "b"]
+    assert second[0]["families"] == ["volume"] and second[1:] == first[:2]
+    assert 40 <= second[0]["score"] < first[0]["score"]
+    assert len(after["discovery"]["actions"]) == 4
+    assert after["discovery"]["template_search"]["match_evaluations"] == refused
+    assert world.http.count(("POST", "research", "/api/research/tickets")) == 4
+
+    # The fourth ticket must own the actual trial, even though a refused ticket left the top three.
+    context["templates"] = entries("qlib_alpha158:CORR5")
+    result = search.run(after)["discovery"]["template_search"]
+    mid = second[0]["match_id"]
+    aid, = result["match_evaluations"][mid]["attempts"]
+    assert result["templates_attempted"] == 1
+    assert result["attempts"][aid]["match_ids"] == [mid]
+    assert result["attempts"][aid]["family_id"] == "template:qlib_alpha158:volume"
+    assert all(result["match_evaluations"][key] == row for key, row in refused.items())
+
+    # No promotion when all libraries for the family are spent, or when the declaration overrides the hint.
+    def requests(tried):
+        found = world.ports.discover_for_demand(PERSONA, {**after, "tried_families": tried})
+        return PoolAutonomyCycle._match_requests(found["matches"])
+
+    assert requests(["template:qlib_alpha158:volume"]) == second
+    assert requests(["template:qlib_alpha158:volume", "template:alpha101:volume"]) == first
+    assert requests(["volume"]) == first
+    world.registry_specs[-1]["entry"]["metadata"]["strategy_family"] = "carry"
+    world.ports._spec_reads.clear()
+    assert requests([]) == first
