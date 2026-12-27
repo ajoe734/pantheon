@@ -31,14 +31,17 @@ delegate to an injected ``command_api`` callable shaped like
 
 from __future__ import annotations
 
+import contextlib
 import json
+from dataclasses import dataclass
 from datetime import datetime, timezone
-from typing import Any, Callable, Dict, List, Mapping, Optional, Protocol, Tuple
+from typing import Any, Callable, Dict, List, Mapping, Optional, Protocol, Sequence, Tuple
 
 from starlette.exceptions import HTTPException
 
 from services.control_plane.bff.command_adapters.base import ActionUnavailableError
 from services.control_plane.bff.core.owner_reads import (
+    authorization,
     cached_owner_call,
     cockpit_read_reuse,
     note_narrow_port_unavailable,
@@ -512,6 +515,256 @@ class DeploymentPlanPort:
 # Runtime Port (ACG-02-011)
 # ---------------------------------------------------------------------------
 
+TERMINAL_RUNTIME_BINDING_STATUSES = frozenset({"retired", "failed", "failed_inactive"})
+_TERMINAL_RUNTIME_BINDING_TIMESTAMPS = ("retired_at", "ended_at", "terminated_at", "deleted_at")
+
+
+def is_terminal_runtime_binding(record: Mapping[str, Any]) -> bool:
+    """Return True when a RuntimeBinding has reached a terminal lifecycle state.
+
+    Non-terminal operational states (``active``, ``paused``, ``pending_pause``,
+    ``draining``, ``running``, ``idle``, ``stopped``, or absent status) are
+    intentionally treated as non-terminal so callers never drop newly created
+    or paused current bindings.
+    """
+    status = str(record.get("status") or record.get("state") or "").strip().lower()
+    if status in TERMINAL_RUNTIME_BINDING_STATUSES:
+        return True
+    for field in _TERMINAL_RUNTIME_BINDING_TIMESTAMPS:
+        value = record.get(field)
+        if value not in (None, "") and str(value).strip():
+            return True
+    return False
+
+
+def runtime_binding_tenant_id(record: Mapping[str, Any]) -> str:
+    """Extract owning tenant_id from a RuntimeBinding (metadata first)."""
+    metadata = record.get("metadata")
+    meta = metadata if isinstance(metadata, Mapping) else {}
+    for source in (meta, record):
+        for key in ("tenant_id", "tenantId"):
+            value = source.get(key)
+            if value not in (None, ""):
+                cleaned = str(value).strip()
+                if cleaned:
+                    return cleaned
+    return ""
+
+
+def runtime_binding_matches_tenant(
+    record: Mapping[str, Any],
+    *,
+    tenant_id: Optional[str] = None,
+    allowed_tenants: Optional[Sequence[str]] = None,
+) -> bool:
+    """Check whether a RuntimeBinding is visible to the resolved tenant scope.
+
+    When neither ``tenant_id`` nor ``allowed_tenants`` is specified, returns
+    True (unscoped internal/legacy callers). When both are provided, both
+    constraints must hold (intersection). Literal wildcard ``*`` is never
+    accepted as a concrete ``tenant_id``. When a scope is active, a binding
+    without a matching tenant_id is hidden (fail-closed) unless wildcard ``*``
+    is explicitly allowed and no concrete ``tenant_id`` excludes it.
+    """
+    clean_tenant = str(tenant_id or "").strip()
+    if not clean_tenant and allowed_tenants is None:
+        return True
+    rec_tenant = runtime_binding_tenant_id(record)
+    if allowed_tenants is not None:
+        allowed = [str(t).strip() for t in allowed_tenants if str(t).strip()]
+        if not allowed:
+            return False
+        if "*" not in allowed and (not rec_tenant or rec_tenant not in allowed):
+            return False
+    if clean_tenant:
+        if clean_tenant == "*":
+            return False
+        if not rec_tenant or rec_tenant != clean_tenant:
+            return False
+    return True
+
+
+def resolve_runtime_read_tenant_scope(
+    *,
+    tenant_id: Optional[str] = None,
+    allowed_tenants: Optional[Sequence[str]] = None,
+) -> Tuple[bool, Optional[str], Optional[str], bool]:
+    """Validate requested/context tenant scope and pick a concrete owner-read tenant.
+
+    Returns ``(is_valid, effective_tenant, owner_tenant, scope_active)`` where:
+    - ``is_valid`` is ``False`` for empty ``allowed_tenants``, disjoint
+      ``tenant_id``/``allowed_tenants``, or literal wildcard ``"*"`` as a
+      concrete tenant.
+    - ``effective_tenant`` is the explicit ``tenant_id`` (or ``selected_tenant``
+      when ``allowed_tenants`` is ``None``).
+    - ``owner_tenant`` is the single authorized concrete tenant to sync into
+      ``owner_reads.selected_tenant`` before the first owner read (if any).
+    - ``scope_active`` indicates whether tenant filtering is active.
+    """
+    clean_tenant = str(tenant_id or "").strip() or None
+    ctx_tenant = str(selected_tenant.get() or "").strip() or None
+    effective_tenant = clean_tenant or (None if allowed_tenants is not None else ctx_tenant)
+    scope_active = bool(effective_tenant) or (allowed_tenants is not None)
+
+    if allowed_tenants is not None:
+        normalized_allowed = [str(t).strip() for t in allowed_tenants if str(t).strip()]
+        if not normalized_allowed:
+            return False, effective_tenant, None, scope_active
+        has_wildcard = "*" in normalized_allowed
+        if effective_tenant:
+            if effective_tenant == "*" or (not has_wildcard and effective_tenant not in normalized_allowed):
+                return False, effective_tenant, None, scope_active
+            return True, effective_tenant, effective_tenant, scope_active
+        concrete_allowed = tuple(dict.fromkeys(t for t in normalized_allowed if t != "*"))
+        if not has_wildcard and len(concrete_allowed) == 1:
+            return True, effective_tenant, concrete_allowed[0], scope_active
+        if ctx_tenant and ctx_tenant != "*" and (has_wildcard or ctx_tenant in concrete_allowed):
+            return True, effective_tenant, ctx_tenant, scope_active
+        return True, effective_tenant, None, scope_active
+
+    if effective_tenant == "*":
+        return False, effective_tenant, None, scope_active
+    return True, effective_tenant, effective_tenant, scope_active
+
+
+@contextlib.contextmanager
+def scoped_authorized_owner_read_tenant(concrete_tenant: Optional[str]):
+    """Temporarily apply a validated concrete tenant for authenticated owner reads.
+
+    Restores ``selected_tenant`` on every return and exception. No-op when
+    unauthenticated (so unauthenticated direct-port callers keep their
+    default-tenant behavior instead of triggering ``bound_tenant`` 403),
+    when no concrete tenant is given, or when ``selected_tenant`` already
+    matches.
+    """
+    if not authorization.get() or not concrete_tenant or concrete_tenant == "*":
+        yield
+        return
+    if selected_tenant.get() == concrete_tenant:
+        yield
+        return
+    token = selected_tenant.set(concrete_tenant)
+    try:
+        yield
+    finally:
+        selected_tenant.reset(token)
+
+
+class RuntimeBindingConflictError(RuntimeError):
+    """Raised when more than one non-terminal RuntimeBinding exists for a runtime_id."""
+
+    def __init__(self, runtime_id: str, binding_ids: Sequence[str]) -> None:
+        self.runtime_id = runtime_id
+        self.binding_ids = tuple(sorted({str(bid).strip() for bid in binding_ids if str(bid).strip()}))
+        super().__init__(
+            f"Runtime {runtime_id!r} has {len(self.binding_ids)} current bindings: {', '.join(self.binding_ids)}"
+        )
+
+
+@dataclass(frozen=True)
+class CurrentRuntimeBindingResolution:
+    """Structured result of resolving the single current RuntimeBinding.
+
+    ``status`` is one of:
+    - ``"found"``: exactly one non-terminal binding matched ``runtime_id`` (and tenant scope)
+    - ``"not_found"``: no binding matched ``runtime_id`` (within tenant scope)
+    - ``"no_current_binding"``: only terminal/historical bindings matched ``runtime_id``
+    - ``"conflict"``: two or more non-terminal bindings matched ``runtime_id``
+    - ``"unavailable"``: owner read source is unconfigured or raised an error
+    """
+
+    runtime_id: str
+    status: str
+    binding: Optional[Dict[str, Any]] = None
+    current_binding_ids: Tuple[str, ...] = ()
+    historical_count: int = 0
+    source: str = "unknown"
+    error: Optional[str] = None
+
+
+def _binding_identity(record: Mapping[str, Any]) -> str:
+    return str(
+        record.get("binding_id")
+        or record.get("runtime_binding_id")
+        or record.get("id")
+        or record.get("runtime_id")
+        or ""
+    ).strip()
+
+
+def select_current_runtime_binding(
+    records: Sequence[Mapping[str, Any]],
+    runtime_id: Optional[str],
+    *,
+    tenant_id: Optional[str] = None,
+    allowed_tenants: Optional[Sequence[str]] = None,
+    source: str = "service",
+) -> CurrentRuntimeBindingResolution:
+    """Deterministically select the single current RuntimeBinding for ``runtime_id``.
+
+    Order-independent across historical/retired predecessors: never picks the
+    first matching row when multiple non-terminal bindings exist and never
+    returns a terminal binding as current.
+    """
+    clean_id = str(runtime_id or "").strip()
+    if not clean_id:
+        return CurrentRuntimeBindingResolution(
+            runtime_id="",
+            status="not_found",
+            source=source,
+        )
+    matched: List[Dict[str, Any]] = []
+    for raw in records:
+        if not isinstance(raw, Mapping):
+            continue
+        rec_runtime_id = str(raw.get("runtime_id") or raw.get("runtimeId") or "").strip()
+        if rec_runtime_id != clean_id:
+            continue
+        if not runtime_binding_matches_tenant(raw, tenant_id=tenant_id, allowed_tenants=allowed_tenants):
+            continue
+        matched.append(dict(raw))
+
+    if not matched:
+        return CurrentRuntimeBindingResolution(
+            runtime_id=clean_id,
+            status="not_found",
+            source=source,
+        )
+
+    current = [record for record in matched if not is_terminal_runtime_binding(record)]
+    historical_count = len(matched) - len(current)
+    if len(current) == 1:
+        chosen = current[0]
+        chosen_id = _binding_identity(chosen)
+        return CurrentRuntimeBindingResolution(
+            runtime_id=clean_id,
+            status="found",
+            binding=chosen,
+            current_binding_ids=(chosen_id,) if chosen_id else (),
+            historical_count=historical_count,
+            source=source,
+        )
+    if len(current) > 1:
+        conflict_ids = tuple(sorted({_binding_identity(record) for record in current if _binding_identity(record)}))
+        return CurrentRuntimeBindingResolution(
+            runtime_id=clean_id,
+            status="conflict",
+            current_binding_ids=conflict_ids,
+            historical_count=historical_count,
+            source=source,
+            error=(
+                f"Runtime {clean_id} has {len(current)} current bindings"
+                + (f" ({', '.join(conflict_ids)})" if conflict_ids else "")
+            ),
+        )
+    return CurrentRuntimeBindingResolution(
+        runtime_id=clean_id,
+        status="no_current_binding",
+        historical_count=historical_count,
+        source=source,
+    )
+
+
 class RuntimePort:
     """Narrow read port over the Runtime service's binding/roster surface."""
 
@@ -524,8 +777,34 @@ class RuntimePort:
         self._store = store
         self._runtime_bindings_provider = runtime_bindings_provider
 
+    def _get_raw_bindings_with_error(self) -> Tuple[str, List[Dict[str, Any]], Optional[Exception]]:
+        try:
+            return _cached_port_records_with_error(
+                "pcr_runtime_bindings", self, self._store, "list_runtime_bindings", self._runtime_bindings_provider
+            )
+        except Exception as exc:
+            if _is_unconfigured(exc):
+                return "missing", [], None
+            note_narrow_port_unavailable("pcr_runtime_bindings", exc)
+            return "unavailable", [], exc
+
     def _get_raw_bindings(self) -> Tuple[str, List[Dict[str, Any]]]:
-        return _cached_port_records("pcr_runtime_bindings", self, self._store, "list_runtime_bindings", self._runtime_bindings_provider)
+        return _cached_port_records(
+            "pcr_runtime_bindings", self, self._store, "list_runtime_bindings", self._runtime_bindings_provider
+        )
+
+    @staticmethod
+    def _normalize_runtime_binding(record: Mapping[str, Any]) -> Dict[str, Any]:
+        item = _deep_copy(record)
+        # Runtime Manager owns these identities in binding metadata.
+        # Expose the same identities to legacy read DTOs without treating
+        # the binding's id as a strategy id or mutating the owner record.
+        metadata = item.get("metadata")
+        if isinstance(metadata, Mapping):
+            for key in ("strategy_id", "persona_id"):
+                if not item.get(key) and metadata.get(key):
+                    item[key] = metadata[key]
+        return item
 
     def get_surface_status(self) -> Dict[str, Any]:
         source, records = self._get_raw_bindings()
@@ -564,16 +843,7 @@ class RuntimePort:
         composite caller interfaces that layer market defaults separately.
         """
         _, raw = self._get_raw_bindings()
-        items = [_deep_copy(r) for r in raw if self._runtime_id(r)]
-        for item in items:
-            # Runtime Manager owns these identities in binding metadata.
-            # Expose the same identities to legacy read DTOs without treating
-            # the binding's id as a strategy id or mutating the owner record.
-            metadata = item.get("metadata")
-            if isinstance(metadata, Mapping):
-                for key in ("strategy_id", "persona_id"):
-                    if not item.get(key) and metadata.get(key):
-                        item[key] = metadata[key]
+        items = [self._normalize_runtime_binding(r) for r in raw if self._runtime_id(r)]
         if deployment_mode:
             items = [r for r in items if str(r.get("deployment_mode") or "") == deployment_mode]
         if version:
@@ -593,6 +863,43 @@ class RuntimePort:
             if clean_id in candidate_ids and clean_id:
                 return record
         return None
+
+    def resolve_current_runtime_binding(
+        self,
+        runtime_id: Optional[str],
+        *,
+        tenant_id: Optional[str] = None,
+        allowed_tenants: Optional[Sequence[str]] = None,
+    ) -> CurrentRuntimeBindingResolution:
+        """Resolve the single current binding for ``runtime_id`` with explicit state."""
+        clean_id = str(runtime_id or "").strip()
+        is_valid, effective_tenant, owner_tenant, _scope_active = resolve_runtime_read_tenant_scope(
+            tenant_id=tenant_id,
+            allowed_tenants=allowed_tenants,
+        )
+        if not is_valid:
+            return CurrentRuntimeBindingResolution(
+                runtime_id=clean_id,
+                status="not_found",
+                source="scope_rejected",
+            )
+        with scoped_authorized_owner_read_tenant(owner_tenant):
+            source, raw, err = self._get_raw_bindings_with_error()
+            if source in ("missing", "unavailable"):
+                return CurrentRuntimeBindingResolution(
+                    runtime_id=clean_id,
+                    status="unavailable",
+                    source=source,
+                    error=str(err) if err is not None else "Runtime binding store is unavailable or unconfigured.",
+                )
+            items = [self._normalize_runtime_binding(r) for r in raw if self._runtime_id(r)]
+            return select_current_runtime_binding(
+                items,
+                clean_id,
+                tenant_id=effective_tenant,
+                allowed_tenants=allowed_tenants,
+                source=source,
+            )
 
     def get_runtime_binding_by_runtime_id(self, runtime_id: Optional[str]) -> Optional[Dict[str, Any]]:
         clean_id = str(runtime_id or "").strip()
@@ -1138,6 +1445,19 @@ class PersonaCapitalRuntimeDomainPort:
     def get_runtime_binding(self, binding_id: Optional[str]) -> Optional[Dict[str, Any]]:
         return self.runtime.get_runtime_binding(binding_id)
 
+    def resolve_current_runtime_binding(
+        self,
+        runtime_id: Optional[str],
+        *,
+        tenant_id: Optional[str] = None,
+        allowed_tenants: Optional[Sequence[str]] = None,
+    ) -> CurrentRuntimeBindingResolution:
+        return self.runtime.resolve_current_runtime_binding(
+            runtime_id,
+            tenant_id=tenant_id,
+            allowed_tenants=allowed_tenants,
+        )
+
     def get_runtime_binding_by_runtime_id(self, runtime_id: Optional[str]) -> Optional[Dict[str, Any]]:
         return self.runtime.get_runtime_binding_by_runtime_id(runtime_id)
 
@@ -1294,6 +1614,13 @@ __all__ = [
     "CapitalPoolPort",
     "DeploymentPlanPort",
     "RuntimePort",
+    "CurrentRuntimeBindingResolution",
+    "RuntimeBindingConflictError",
+    "TERMINAL_RUNTIME_BINDING_STATUSES",
+    "is_terminal_runtime_binding",
+    "runtime_binding_tenant_id",
+    "runtime_binding_matches_tenant",
+    "select_current_runtime_binding",
     "RankingProjectionPort",
     "EvolutionProjectionPort",
     "PersonaMutationPort",
