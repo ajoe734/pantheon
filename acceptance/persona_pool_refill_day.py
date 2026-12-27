@@ -11,7 +11,7 @@ Read-only, through the BFF with the viewer credential the acceptance stage alrea
   (``pool_autonomy``: orient short measures, open demands, candidate_count and scoped registration receipts; decide; act discovery
   and publication);
 * ``GET /bff/personas/{id}`` at most once per relevant short persona when the
-  cycle packets show ``search_only``, traced no-search, a first Act-created
+  cycle packets show ``search_only``, traced no-search, an Act-created
   demand, or multiple open demands, to read the viewer-authenticated,
   tenant-scoped ``meta.surfaces.open_demands``
   (``status == "ok"``, ``source == "research_owner"``) and
@@ -94,6 +94,12 @@ _EXPECTED_REPLICATION_STATUS = {
     "admitted": "passed",
     "insufficient_history": "insufficient_history",
 }
+_IDENTITY_CORRUPT_REASONS = frozenset({
+    "unreadable:registration_identity_mismatch",
+    "unreadable:open_demands_attempt_scope_mismatch",
+    "unreadable:open_demands_scope_mismatch",
+    "unreadable:open_demands_identity_mismatch",
+})
 
 TICKET_ACTIONS = ("create_research_ticket", "promote_seed_candidate", "run_rapid_eval", "request_data_backfill")
 # Exact numerical check names emitted by services/research/replication/gate.py:1830-1853.
@@ -373,7 +379,8 @@ def judge_persona(persona_id: str, cycles: List[Dict[str, Any]], history: Any, b
     demand, run = _demand_run(cycles)
     decide = _dict(pool.get("decide"))
     act_first_demands: set[str] = set()
-    act_created_order: List[str] = []
+    act_created_order: List[str] = _act_created_demand_ids(latest)
+    act_created_siblings: List[str] = []
     if not demand:
         if any(
             ("persona_id" in c["pool"] and c["pool"].get("persona_id") != persona_id)
@@ -383,7 +390,6 @@ def judge_persona(persona_id: str, cycles: List[Dict[str, Any]], history: Any, b
             stages["demand_open"] = _stage("demand_open", "failed", "unreadable:registration_identity_mismatch", ref)
             return _finish(persona_id, latest, stages)
         opened = decide.get("kind") == "open_demand"
-        act_created_order = _act_created_demand_ids(latest)
         if not act_created_order:
             if opened and cycle_stale:
                 stages["demand_open"] = _stage(
@@ -424,6 +430,8 @@ def judge_persona(persona_id: str, cycles: List[Dict[str, Any]], history: Any, b
         sd = str(raw_d)
         if sd not in latest_open_demands:
             latest_open_demands.append(sd)
+    if not act_first_demands:
+        act_created_siblings = [did for did in act_created_order if did not in latest_open_demands]
     demand_runs: Dict[str, List[Dict[str, Any]]] = {}
     demand_searches: Dict[str, List[Dict[str, Any]]] = {}
     demand_ages: Dict[str, int] = {}
@@ -483,6 +491,7 @@ def judge_persona(persona_id: str, cycles: List[Dict[str, Any]], history: Any, b
     base_code, base_over = _base_reg_info(registration)
     need_detail = fetch_detail is not None and corrupt_trace is None and (
         bool(act_first_demands)
+        or bool(act_created_siblings)
         or (base_code == "search_only" and (has_registration_trace or base_over))
         or (base_code == "not_reached" and has_registration_trace)
         or len(latest_open_demands) > 1
@@ -518,6 +527,7 @@ def judge_persona(persona_id: str, cycles: List[Dict[str, Any]], history: Any, b
                 cycle_stale=cycle_stale, stale_days=stale_days,
                 prior_open_demands=prior_open_demands,
                 act_first_demands=act_first_demands,
+                act_created_siblings=act_created_siblings,
             )
     else:
         registration = _merge_base_demands(demand, latest_open_demands, demand_bases, all_visible_refs)
@@ -532,10 +542,12 @@ def judge_persona(persona_id: str, cycles: List[Dict[str, Any]], history: Any, b
     stages["registered"] = registration
     identity_corrupt = (
         corrupt_trace is not None
-        or registration["reason"] == "unreadable:registration_identity_mismatch"
+        or registration["reason"] in _IDENTITY_CORRUPT_REASONS
     )
     visible = [] if identity_corrupt else registration["values"].get("visible_refs", [])
-    if type(count) is not int or count < len(visible):
+    if identity_corrupt:
+        stages["candidate_visible"] = _stage("candidate_visible", "pending", "not_reached", ref)
+    elif type(count) is not int or count < len(visible):
         stages["candidate_visible"] = _stage("candidate_visible", "failed", "unreadable:candidate_count", ref)
     elif visible:
         unseen_approved = [
@@ -1073,6 +1085,48 @@ def _extract_demand_attempts(row: Mapping[str, Any], *, tenant_id: str, persona_
         if isinstance(gmeta, dict):
             if gmeta.get("tenant_id") not in (None, tenant_id) or gmeta.get("persona_id") not in (None, persona_id):
                 return "unreadable:open_demands_attempt_scope_mismatch", {}
+        reg_obj = attempt.get("registration")
+        if isinstance(reg_obj, dict):
+            if reg_obj.get("tenant_id") not in (None, tenant_id) or reg_obj.get("persona_id") not in (None, persona_id):
+                return "unreadable:open_demands_attempt_scope_mismatch", {}
+        art_obj = attempt.get("artifact")
+        if isinstance(art_obj, dict):
+            if art_obj.get("tenant_id") not in (None, tenant_id) or art_obj.get("persona_id") not in (None, persona_id):
+                return "unreadable:open_demands_attempt_scope_mismatch", {}
+
+    # Fail closed on contradictory rejection/registration or conflicting admitted registration metadata
+    # (services/persona/pool_autonomy_cycle.py:268-280).
+    for aid, attempt in attempts.items():
+        if not isinstance(attempt, dict):
+            continue
+        reg_obj = attempt.get("registration")
+        if reg_obj is not None and not isinstance(reg_obj, dict):
+            return "unreadable:registration_identity_mismatch", {}
+        if attempt.get("status") != "admitted":
+            if (attempt.get("registration") or attempt.get("registration_error")
+                    or attempt.get("registry_id") or attempt.get("baseline_ref")):
+                return "unreadable:registration_identity_mismatch", {}
+        elif isinstance(reg_obj, dict):
+            if attempt.get("registration_error"):
+                return "unreadable:registration_identity_mismatch", {}
+            if "demand_ref" in reg_obj and reg_obj.get("demand_ref") != did:
+                return "unreadable:registration_identity_mismatch", {}
+            if "paper_only" in reg_obj and reg_obj.get("paper_only") is not True:
+                return "unreadable:registration_identity_mismatch", {}
+            if "registry_id" in reg_obj and reg_obj.get("registry_id") != aid:
+                return "unreadable:registration_identity_mismatch", {}
+            if "source_strategy_spec_id" in reg_obj and reg_obj.get("source_strategy_spec_id") != aid:
+                return "unreadable:registration_identity_mismatch", {}
+            if ("approval_decision_id" in reg_obj and "baseline_ref" in reg_obj
+                    and reg_obj.get("approval_decision_id") != reg_obj.get("baseline_ref")):
+                return "unreadable:registration_identity_mismatch", {}
+            if ("registry_id" in attempt and attempt.get("registry_id") is not None
+                    and attempt.get("registry_id") != aid):
+                return "unreadable:registration_identity_mismatch", {}
+            if ("baseline_ref" in attempt and attempt.get("baseline_ref") is not None
+                    and "approval_decision_id" in reg_obj
+                    and attempt.get("baseline_ref") != reg_obj.get("approval_decision_id")):
+                return "unreadable:registration_identity_mismatch", {}
 
     reused_total = 0
     reused_latest = 0
@@ -1704,6 +1758,92 @@ def _is_act_created_sibling(sid: str, row: Mapping[str, Any], *, latest: Mapping
     return True
 
 
+def _traced_owner_attempt_conflict(
+    sid: str, tr: Mapping[str, Any], att: Any, *,
+    tenant_id: str, persona_id: str, ts_paper_only_invalid: bool,
+) -> Optional[str]:
+    """Return an unreadable error reason if an owner attempt conflicts with its trace identity."""
+    mismatch = "unreadable:registration_identity_mismatch"
+    scope_mismatch = "unreadable:open_demands_attempt_scope_mismatch"
+    if not isinstance(att, dict):
+        return mismatch
+    aid = tr.get("attempt_id")
+    if att.get("tenant_id") not in (None, tenant_id) or att.get("persona_id") not in (None, persona_id):
+        return scope_mismatch
+    reg = att.get("registration")
+    if isinstance(reg, dict):
+        if reg.get("tenant_id") not in (None, tenant_id) or reg.get("persona_id") not in (None, persona_id):
+            return scope_mismatch
+    artifact = att.get("artifact")
+    if isinstance(artifact, dict):
+        if artifact.get("tenant_id") not in (None, tenant_id) or artifact.get("persona_id") not in (None, persona_id):
+            return scope_mismatch
+    gate = att.get("gate")
+    gmeta = gate.get("metadata") if isinstance(gate, dict) else None
+    if isinstance(gmeta, dict):
+        if gmeta.get("tenant_id") not in (None, tenant_id) or gmeta.get("persona_id") not in (None, persona_id):
+            return scope_mismatch
+    if ts_paper_only_invalid:
+        return mismatch
+    if "reused_from" in att or att.get("status") != "admitted":
+        return mismatch
+    if "demand_ref" in att and att.get("demand_ref") != sid:
+        return mismatch
+    if "paper_only" in att and att.get("paper_only") is not True:
+        return mismatch
+    if "registry_id" in att and att.get("registry_id") is not None and att.get("registry_id") != aid:
+        return mismatch
+    if "artifact" in att and artifact is not None:
+        if not isinstance(artifact, dict) or ("artifact_id" in artifact and artifact.get("artifact_id") != aid):
+            return mismatch
+    if isinstance(gate, dict):
+        if "candidate_id" in gate and gate.get("candidate_id") != aid:
+            return mismatch
+        if "admission_status" in gate and gate.get("admission_status") != "admitted":
+            return mismatch
+        if "passed" in gate and gate.get("passed") is not True:
+            return mismatch
+        if "paper_only" in gate and gate.get("paper_only") is not True:
+            return mismatch
+        if "replication_status" in gate and gate.get("replication_status") != "passed":
+            return mismatch
+        if isinstance(gmeta, dict):
+            if "paper_only" in gmeta and gmeta.get("paper_only") is not True:
+                return mismatch
+            if "passed_all_required" in gmeta and gmeta.get("passed_all_required") is not True:
+                return mismatch
+            if "source_task_id" in gmeta and gmeta.get("source_task_id") != sid:
+                return mismatch
+            if "demand_ref" in gmeta and gmeta.get("demand_ref") != sid:
+                return mismatch
+            if "candidate_id" in gmeta and gmeta.get("candidate_id") != aid:
+                return mismatch
+    if reg is not None and not isinstance(reg, dict):
+        return mismatch
+    if isinstance(reg, dict):
+        if "demand_ref" in reg and reg.get("demand_ref") != sid:
+            return mismatch
+        if "paper_only" in reg and reg.get("paper_only") is not True:
+            return mismatch
+        if "registry_id" in reg and reg.get("registry_id") != aid:
+            return mismatch
+        if "source_strategy_spec_id" in reg and reg.get("source_strategy_spec_id") != aid:
+            return mismatch
+    if tr.get("status") == "approved":
+        approval = tr.get("approval_decision_id")
+        if bool(att.get("registration_error")):
+            return mismatch
+        if "baseline_ref" in att and att.get("baseline_ref") is not None and att.get("baseline_ref") != approval:
+            return mismatch
+        if not isinstance(reg, dict) or reg.get("status") != "approved":
+            return mismatch
+        if "approval_decision_id" in reg and reg.get("approval_decision_id") != approval:
+            return mismatch
+        if "baseline_ref" in reg and reg.get("baseline_ref") != approval:
+            return mismatch
+    return None
+
+
 def _apply_owner_evidence(open_demands: Dict[str, Dict[str, Any]],
                           latest_open_demands: List[str], *, demand: str,
                           demand_bases: Mapping[str, Dict[str, Any]],
@@ -1717,7 +1857,8 @@ def _apply_owner_evidence(open_demands: Dict[str, Dict[str, Any]],
                           cycle_stale: bool = False,
                           stale_days: int = 0,
                           prior_open_demands: Optional[set[str]] = None,
-                          act_first_demands: Optional[set[str]] = None) -> tuple[
+                          act_first_demands: Optional[set[str]] = None,
+                          act_created_siblings: Optional[List[str]] = None) -> tuple[
                               Dict[str, Any], Dict[str, Any], Dict[str, Dict[str, Any]],
                               Dict[str, Dict[str, Any]], Dict[str, Dict[str, Any]], List[str]]:
     """Refine ``registered`` and ``search_attempted`` using scoped Research owner evidence without suppressing stalls."""
@@ -1733,6 +1874,9 @@ def _apply_owner_evidence(open_demands: Dict[str, Dict[str, Any]],
     for sid in latest_open_demands:
         if sid != demand and sid not in ordered_demands:
             ordered_demands.append(sid)
+    for sid in (act_created_siblings or ()):
+        if sid != demand and sid not in ordered_demands:
+            ordered_demands.append(sid)
     for sid in sorted(open_demands):
         if sid != demand and sid not in ordered_demands:
             ordered_demands.append(sid)
@@ -1746,7 +1890,12 @@ def _apply_owner_evidence(open_demands: Dict[str, Dict[str, Any]],
     }
     extract_errors: Dict[str, str] = {}
     extracted_by_demand: Dict[str, Dict[str, Any]] = {}
+    ts_paper_only_invalid_by_demand: Dict[str, bool] = {}
     for sid in sorted(open_demands):
+        ts_obj = _dict(open_demands[sid].get("discovery")).get("template_search")
+        ts_paper_only_invalid_by_demand[sid] = (
+            isinstance(ts_obj, dict) and "paper_only" in ts_obj and ts_obj.get("paper_only") is not True
+        )
         err, extracted = _extract_demand_attempts(
             open_demands[sid], tenant_id=tenant_id, persona_id=persona_id,
             latest_day=latest_day, ref_day=ref_day, now=now, snapshot_at=snapshot_at,
@@ -1776,11 +1925,16 @@ def _apply_owner_evidence(open_demands: Dict[str, Dict[str, Any]],
     primary_summary: Optional[Dict[str, Any]] = None
     trace_owner_conflict = False
     is_act_first_mode = bool(act_first_demands)
+    act_sibling_set = set(act_created_siblings or ())
 
     for sid in ordered_demands:
         is_primary = sid == demand
         if sid not in open_demands:
-            demand_base_stages.setdefault(sid, _registered([latest], sid, [], 0))
+            if sid in act_sibling_set or is_act_first_mode:
+                demand_base_stages.setdefault(
+                    sid, _stage("registered", "pending", "not_reached", latest["ref"], demand_id=sid, attempts=[]))
+            else:
+                demand_base_stages.setdefault(sid, _registered([latest], sid, [], 0))
             verdicts[sid] = ("failed", "unreadable:open_demand_missing", 0)
             all_summaries.append({
                 "demand_id": sid, "primary": is_primary, "state": "open_demand_missing",
@@ -1830,6 +1984,13 @@ def _apply_owner_evidence(open_demands: Dict[str, Dict[str, Any]],
             base_stage = _registered([latest], sid, [], 0)
             has_packet_search = bool(demand_searches.get(sid))
         demand_base_stages[sid] = base_stage
+        if base_stage["reason"] in _IDENTITY_CORRUPT_REASONS:
+            trace_owner_conflict = True
+        if sid in extract_errors:
+            if extract_errors[sid] in _IDENTITY_CORRUPT_REASONS:
+                trace_owner_conflict = True
+            verdicts[sid] = ("failed", extract_errors[sid], 0)
+            continue
         for tr in _list(base_stage["values"].get("attempts")):
             if not isinstance(tr, dict):
                 continue
@@ -1841,26 +2002,22 @@ def _apply_owner_evidence(open_demands: Dict[str, Dict[str, Any]],
                 trace_owner_conflict = True
                 verdicts[sid] = ("failed", "unreadable:registration_identity_mismatch", 0)
                 break
-            att = owner_attempts_by_demand.get(sid, {}).get(aid)
-            if isinstance(att, dict):
-                if ("reused_from" in att
-                        or att.get("status") != "admitted"
-                        or (tr.get("status") == "approved" and (
-                            bool(att.get("registration_error"))
-                            or (isinstance(att.get("registration"), dict)
-                                and att["registration"].get("status") != "approved")
-                        ))):
+            sid_atts = owner_attempts_by_demand.get(sid, {})
+            if aid in sid_atts:
+                conflict = _traced_owner_attempt_conflict(
+                    sid, tr, sid_atts[aid],
+                    tenant_id=tenant_id, persona_id=persona_id,
+                    ts_paper_only_invalid=ts_paper_only_invalid_by_demand.get(sid, False),
+                )
+                if conflict is not None:
                     trace_owner_conflict = True
-                    verdicts[sid] = ("failed", "unreadable:registration_identity_mismatch", 0)
+                    verdicts[sid] = ("failed", conflict, 0)
                     break
         if sid in verdicts:
             continue
         for vref in base_stage["values"].get("visible_refs", []):
             if vref not in merged_visible_refs:
                 merged_visible_refs.append(vref)
-        if sid in extract_errors:
-            verdicts[sid] = ("failed", extract_errors[sid], 0)
-            continue
         b_code, _ = _base_reg_info(base_stage)
         b_span = _int_value(base_stage["values"].get("weekday_cycles"))
         approved_trace_ids = {

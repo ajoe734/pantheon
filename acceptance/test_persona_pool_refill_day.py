@@ -3230,3 +3230,237 @@ def test_full_gate_py_numerical_checks_and_legacy_row_accepted():
     assert r_leg["verdict"] == "pending" and r_leg["failed_personas"] == []
     ev_leg = stage(r_leg, "p1", "registered")["values"]["owner_evidence"]
     assert ev_leg["fresh_total"] == 1 and ev_leg["legacy_undated_attempt_day"] == 1
+
+
+# ---------------------------------------------------------------------------
+# Codex R7 independent review regressions (POOL-REFILL-OWNER-PROGRESS-20261227).
+# ---------------------------------------------------------------------------
+
+def _r7_dual_approved_cycles(order):
+    cycles, history = candidate_cycles()
+    binding = {"runtime_id": "rt-1", "status": "active", "artifact_id": "env-1", "artifact_version": "v7",
+               "capital_pool_id": "cp-1", "deployment_mode": "paper"}
+    for pk in cycles:
+        pk["pool_autonomy"]["orient"]["open_demands"] = list(order)
+        pk["pool_autonomy"]["orient"]["candidate_count"] = 2
+        pk["pool_autonomy"]["act"]["discovery"].append(
+            {"demand_id": "rd-2", "matched": 0, "reason": SEED, "actions": []}
+        )
+        pk["pool_autonomy"]["orient"]["registration_trace"]["demands"]["rd-2"] = [
+            {"status": "approved", "attempt_id": "art-2", "registry_id": "art-2", "candidate_ref": "art-2",
+             "approval_decision_id": "apv-2", "baseline_ref": "apv-2"}
+        ]
+    return cycles, history, binding
+
+
+@pytest.mark.parametrize("order", [("rd-1", "rd-2"), ("rd-2", "rd-1")])
+@pytest.mark.parametrize("case,mutate,expected_reason,secret", [
+    ("attempt_demand_ref_conflict",
+     lambda att: att.__setitem__("demand_ref", "rd-2"),
+     "unreadable:registration_identity_mismatch", None),
+    ("attempt_paper_only_false",
+     lambda att: att.__setitem__("paper_only", False),
+     "unreadable:registration_identity_mismatch", None),
+    ("registration_foreign_tenant",
+     lambda att: att["registration"].__setitem__("tenant_id", "foreign-secret-t"),
+     "unreadable:open_demands_attempt_scope_mismatch", "foreign-secret-t"),
+    ("registration_foreign_persona",
+     lambda att: att["registration"].__setitem__("persona_id", "foreign-secret-p"),
+     "unreadable:open_demands_attempt_scope_mismatch", "foreign-secret-p"),
+    ("registration_approval_and_baseline_conflict",
+     lambda att: att["registration"].update(approval_decision_id="apv-2", baseline_ref="apv-2"),
+     "unreadable:registration_identity_mismatch", None),
+    ("registration_baseline_ref_conflict",
+     lambda att: att["registration"].__setitem__("baseline_ref", "apv-2"),
+     "unreadable:registration_identity_mismatch", None),
+    ("registration_registry_id_conflict",
+     lambda att: att["registration"].__setitem__("registry_id", "art-2"),
+     "unreadable:registration_identity_mismatch", None),
+    ("registration_paper_only_false",
+     lambda att: att["registration"].__setitem__("paper_only", False),
+     "unreadable:registration_identity_mismatch", None),
+])
+def test_traced_owner_identity_conflicts_fail_closed_both_orders(order, case, mutate, expected_reason, secret):
+    cycles, history, binding = _r7_dual_approved_cycles(order)
+    art1 = _fresh_attempt("art-1", "t:1", "rd-1", "p1", day="2026-12-04",
+                          status="admitted", registration={"status": "approved"})
+    mutate(art1)
+    detail = _detail_body("p1", [
+        _demand_record("rd-1", "p1", created_at="2026-12-01T08:00:00Z", attempts={"art-1": art1}),
+        _demand_record("rd-2", "p1", created_at="2026-12-01T08:00:00Z", attempts={}),
+    ], snapshot_at="2026-12-09T12:00:00Z")
+    report = _run_with_details(cycles, {"p1": detail}, now=NOW,
+                               bindings=bindings_body([binding]), history=history)
+    assert report["verdict"] == "failed" and report["failed_personas"] == ["p1"], (order, case, report)
+    reg = stage(report, "p1", "registered")
+    assert reg["status"] == "failed" and reg["reason"] == expected_reason, (order, case, reg)
+    assert reg["values"].get("visible_refs", []) == [], (order, case, reg)
+    for downstream in ("candidate_visible", "consultation", "operator_decision", "admitted", "published", "running"):
+        assert stage(report, "p1", downstream)["status"] != "passed", (order, case, downstream)
+    if secret:
+        assert secret not in json.dumps(report)
+        assert secret not in probe.render(report)
+
+
+@pytest.mark.parametrize("order", [("rd-1", "rd-2"), ("rd-2", "rd-1")])
+@pytest.mark.parametrize("reg_payload", [
+    {"status": "approved"},
+    {
+        "status": "approved",
+        "tenant_id": "t1",
+        "persona_id": "p1",
+        "demand_ref": "rd-1",
+        "paper_only": True,
+        "registry_id": "art-1",
+        "source_strategy_spec_id": "art-1",
+        "approval_decision_id": "apv-1",
+        "baseline_ref": "apv-1",
+    },
+])
+def test_traced_owner_matching_controls_pass_both_orders(order, reg_payload):
+    cycles, history, binding = _r7_dual_approved_cycles(order)
+    art1 = _fresh_attempt("art-1", "t:1", "rd-1", "p1", day="2026-12-04",
+                          status="admitted", registration=dict(reg_payload))
+    detail = _detail_body("p1", [
+        _demand_record("rd-1", "p1", created_at="2026-12-01T08:00:00Z", attempts={"art-1": art1}),
+        _demand_record("rd-2", "p1", created_at="2026-12-01T08:00:00Z", attempts={}),
+    ], snapshot_at="2026-12-09T12:00:00Z")
+    report = _run_with_details(cycles, {"p1": detail}, now=NOW,
+                               bindings=bindings_body([binding]), history=history)
+    assert report["verdict"] == "passed" and report["failed_personas"] == [], (order, report)
+    assert [s["status"] for s in report["personas"][0]["stages"]] == ["passed"] * 9
+
+
+@pytest.mark.parametrize("case,extra,expected_reason,secret", [
+    ("rejected_with_approved_registration",
+     {"registration": {"status": "approved"}},
+     "unreadable:registration_identity_mismatch", None),
+    ("rejected_with_registration_error",
+     {"registration_error": "TimeoutError:reg"},
+     "unreadable:registration_identity_mismatch", None),
+    ("rejected_with_foreign_registration_tenant",
+     {"registration": {"status": "approved", "tenant_id": "foreign-reg-t"}},
+     "unreadable:open_demands_attempt_scope_mismatch", "foreign-reg-t"),
+])
+def test_rejected_attempt_with_contradictory_registration_never_counts_as_progress(
+    case, extra, expected_reason, secret,
+):
+    packets = [_traced_packet("p1", d) for d in ("2026-12-21", "2026-12-25")]
+    att = _fresh_attempt("a1", "t:1", "rd-1", "p1", day="2026-12-25", **extra)
+    detail = _detail_body("p1", [_demand_record(
+        "rd-1", "p1", created_at="2026-12-21T08:00:00Z", search_reason="run_time_budget_exhausted",
+        attempts={"a1": att},
+    )])
+    report = _run_with_details(packets, {"p1": detail}, now=HOSTED_NOW)
+    assert report["verdict"] == "failed" and report["failed_personas"] == ["p1"], (case, report)
+    reg = stage(report, "p1", "registered")
+    assert reg["status"] == "failed" and reg["reason"] == expected_reason, (case, reg)
+    assert "owner_evidence" not in reg["values"], (case, reg)
+    assert report["personas"][0]["operational_status"]["demand_progress"] == "unreadable"
+    if secret:
+        assert secret not in json.dumps(report)
+        assert secret not in probe.render(report)
+
+    # Positive control: clean rejected attempt stays pending with fresh_total=1.
+    clean_att = _fresh_attempt("a1", "t:1", "rd-1", "p1", day="2026-12-25")
+    clean_detail = _detail_body("p1", [_demand_record(
+        "rd-1", "p1", created_at="2026-12-21T08:00:00Z", search_reason="run_time_budget_exhausted",
+        attempts={"a1": clean_att},
+    )])
+    clean_report = _run_with_details(packets, {"p1": clean_detail}, now=HOSTED_NOW)
+    assert clean_report["verdict"] == "pending"
+    assert stage(clean_report, "p1", "registered")["values"]["owner_evidence"]["fresh_total"] == 1
+
+
+@pytest.mark.parametrize("rd1_trace_row", [
+    {"attempt_id": "art-1", "status": "registration_failed"},
+    {"attempt_id": "art-1", "status": "missing_readback"},
+    {"attempt_id": "art-1", "status": "registration_refused"},
+    {"attempt_id": "art-1", "status": "approved", "registry_id": "art-1",
+     "approval_decision_id": "apv-1", "baseline_ref": "apv-1", "candidate_ref": None},
+])
+def test_act_created_sibling_triggers_bounded_get_across_non_search_orient_states(rd1_trace_row):
+    pk = _act_created_packet(
+        receipt={"route": "research:persona-demands", "demand_id": "rd-2", "created": True},
+    )
+    pk["pool_autonomy"]["orient"]["registration_trace"]["demands"]["rd-1"] = [dict(rd1_trace_row)]
+    rd1_rec = _demand_record("rd-1", "p1", created_at="2026-12-24T08:00:00Z", attempts={})
+
+    for label, rd2_rows, expected_verdict, expected_reason in (
+        ("exhausted",
+         [_demand_record("rd-2", "p1", created_at="2026-12-25T10:10:32Z",
+                         search_reason="search_completed", attempts={}, excluded_by_reason={})],
+         "failed", "stalled:secondary_demand:rd-2:exhausted"),
+        ("expired",
+         [_demand_record("rd-2", "p1", created_at="2026-12-25T10:10:32Z",
+                         expires_at="2026-12-25T11:00:00Z", attempts={})],
+         "failed", "stalled:secondary_demand:rd-2:expired"),
+        ("missing",
+         [],
+         "failed", "unreadable:open_demand_missing"),
+        ("ordinary_new",
+         [_demand_record("rd-2", "p1", created_at="2026-12-25T10:10:32Z",
+                         search_reason="run_time_budget_exhausted", attempts={})],
+         "pending", None),
+    ):
+        report, calls = _run_counting_details([pk], {"p1": _detail_body("p1", [rd1_rec] + rd2_rows)})
+        assert calls == ["p1"], (rd1_trace_row["status"], label, calls)
+        assert report["verdict"] == expected_verdict, (rd1_trace_row["status"], label, report)
+        if expected_reason is not None:
+            reg = stage(report, "p1", "registered")
+            assert reg["status"] == "failed" and reg["reason"] == expected_reason, (
+                rd1_trace_row["status"], label, reg,
+            )
+
+
+def test_act_created_sibling_absent_from_detail_fails_even_with_active_primary_rejection():
+    pk = _act_created_packet(
+        receipt={"route": "research:persona-demands", "demand_id": "rd-2", "created": True},
+    )
+    detail = _detail_body("p1", [
+        _demand_record("rd-1", "p1", created_at="2026-12-24T08:00:00Z",
+                       search_reason="run_time_budget_exhausted",
+                       attempts={"a1": _fresh_attempt("a1", "t:1", "rd-1", "p1", day="2026-12-25")}),
+    ])
+    report, calls = _run_counting_details([pk], {"p1": detail})
+    assert calls == ["p1"]
+    assert report["verdict"] == "failed" and report["failed_personas"] == ["p1"]
+    reg = stage(report, "p1", "registered")
+    assert reg["status"] == "failed" and reg["reason"] == "unreadable:open_demand_missing"
+    by_id = {d["demand_id"]: d for d in reg["values"]["open_demands"]}
+    assert set(by_id) == {"rd-1", "rd-2"}
+    assert by_id["rd-2"]["state"] == "open_demand_missing"
+
+    # Bounded probe.check transport: 1 GET for p1 with Act-created sibling, 0 for registered p-ok.
+    pk_reg = _act_created_packet(
+        receipt={"route": "research:persona-demands", "demand_id": "rd-2", "created": True},
+    )
+    pk_reg["pool_autonomy"]["orient"]["registration_trace"]["demands"]["rd-1"] = [
+        {"attempt_id": "art-1", "status": "registration_failed"},
+    ]
+    app_packets, app_history = candidate_cycles("p-ok")
+    detail_paths = []
+    responses = {
+        probe.PACKETS: body([pk_reg] + app_packets),
+        probe.BINDINGS: bindings_body([{
+            "runtime_id": "rt-1", "status": "active", "artifact_id": "env-1",
+            "artifact_version": "v7", "capital_pool_id": "cp-1", "deployment_mode": "paper",
+        }]),
+        probe.PUBLISH_HISTORY.format(persona_id="p1"): {"data": {"published": {}}},
+        probe.PUBLISH_HISTORY.format(persona_id="p-ok"): app_history,
+        probe.PERSONA_DETAIL.format(persona_id="p1"): _detail_body("p1", [
+            _demand_record("rd-1", "p1", created_at="2026-12-24T08:00:00Z", attempts={}),
+            _demand_record("rd-2", "p1", created_at="2026-12-25T10:10:32Z",
+                           search_reason="search_completed", attempts={}, excluded_by_reason={}),
+        ]),
+    }
+
+    def fetch(path):
+        if path.startswith("/bff/personas/") and "publish-history" not in path:
+            detail_paths.append(path)
+        return responses[path]
+
+    checked = probe.check(fetch, HOSTED_NOW)
+    assert detail_paths == ["/bff/personas/p1"]
+    assert checked["verdict"] == "failed" and checked["failed_personas"] == ["p1"]
+    assert stage(checked, "p1", "registered")["reason"] == "stalled:secondary_demand:rd-2:exhausted"
