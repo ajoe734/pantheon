@@ -3734,3 +3734,175 @@ def test_projected_snapshot_final_flags_and_403_boundary_real_owner(
                 else:
                     assert o.get("evidence_omitted") is True and o["evidence_refs"] == []
                     assert o.get("evidence_available") is False
+
+
+@pytest.mark.parametrize("mode", ["short_reason", "long_reason"])
+def test_shared_action_context_budget_nested_source_evidence_real_owner(
+    world, monkeypatch, tmp_path, mode
+):
+    """AC2 PG16 regression: real 524288 B cap with 3 lanes x 8 notes x 8 nested source_evidence entries."""
+    from services.consultation.meetings import _close_persona_meeting, _validate_adopted_actions
+    from services.consultation.store import ConsultationStore
+
+    monkeypatch.setenv("PANTHEON_RESEARCH_JWT_SECRET", "meeting-action-test-only-secret")
+    monkeypatch.setattr("services.consultation.meetings._write_meeting_memory", lambda **kw: ([], None))
+    case_items = [
+        {
+            "item_id": "evidence:" + ("核" * 72) + str(i),
+            "kind": "chair_new_evidence",
+            "excerpt": ("觀測結果" * 90) + str(i),
+        }
+        for i in range(8)
+    ]
+    source_meeting = {
+        "meeting_id": "mtg-week-47",
+        "tenant_id": TENANT,
+        "status": "closed",
+        "meeting_series": dict(SERIES),
+        "case_file": {
+            "case_file_id": "cf-" + ("4" * 30),
+            "digest": "d" * 64,
+            "tenant_id": TENANT,
+            "groups": {"evidence": {"items": case_items}},
+        },
+    }
+    source_refs = [
+        mo.source_identity(mo.public_meeting_source(source_meeting, it["item_id"], TENANT))
+        for it in case_items
+    ]
+    monkeypatch.setattr(mo, "_source_meeting", lambda mid, tenant, cache: source_meeting)
+
+    created = []
+    for idx in range(4):
+        body = assignment(index=f"budget-{idx}")
+        body["meeting_action"]["source_refs"] = [it["item_id"] for it in case_items]
+        created.append(create(world, body))
+    tickets = sorted(created, key=lambda t: t["ticket_id"])
+    t_open, t_ret, t_sub, t_acc = tickets
+
+    tr, calls = _bridge(world[1])
+    store = ConsultationStore(str(tmp_path / f"shared-budget-{mode}"))
+    old_wm = "2026-12-10T00:00:00Z"
+    store.put_meeting_schedule({
+        "tenant_id": TENANT, "persona_id": "persona-1", "meeting_type": "MT-1",
+        "meeting_series": dict(SERIES), "action_review_watermark": old_wm, "action_review_scan": {},
+    })
+    w51 = {
+        "tenant_id": TENANT, "meeting_id": "mtg-w51-budget", "meeting_series": dict(SERIES),
+        "meeting_code": "MT-1", "meeting_type": "MT-1", "topic": "W51",
+        "chair_persona_id": "persona-1", "trace_id": "tr-w51",
+        "participants": [{"persona_id": "persona-1", "trading": True}],
+        "rounds": [], "synthesis": {"summary": "S", "outcome": "completed_no_proposal", "proposals": []},
+    }
+    r51 = mo.read_meeting_actions(w51, transport=tr)
+    assert r51["status"] == "ok" and r51["pages"]["outstanding"]["has_more"] is True
+    out_tok = r51["pages"]["outstanding"]["next_page_token"]
+    assert isinstance(out_tok, str) and out_tok
+    w51.update(
+        prior_actions=r51["items"],
+        prior_action_evidence=r51["evidence"],
+        prior_actions_source={k: v for k, v in r51.items() if k not in {"items", "evidence"}},
+    )
+    _close_persona_meeting(store=store, meeting=w51, spec={"cadence": "weekly"}, memory_url="unused")
+
+    def _submit_eight_notes(ticket: dict, tag: str) -> dict:
+        refs = []
+        for j in range(8):
+            resp = world[1].post(
+                "/api/research/notes",
+                headers=headers("persona-1", ("persona",)),
+                json={
+                    "meeting_ticket_id": ticket["ticket_id"],
+                    "idempotency_key": f"note-{tag}-{j}",
+                    "title": f"Note {tag}-{j}",
+                    "body": f"Verified observation {tag}-{j}",
+                    "source_refs": copy.deepcopy(source_refs),
+                },
+            )
+            assert resp.status_code == 200, resp.text
+            refs.append({"kind": "research_note", "artifact_id": resp.json()["note_id"]})
+        return advance(command(world, ticket, "submit", key=f"submit-{tag}", evidence_refs=refs))
+
+    reason = "Review outcome" if mode == "short_reason" else ("驗" * 1400)
+    t_ret_s = _submit_eight_notes(t_ret, "ret")
+    advance(command(world, t_ret_s, "return", key="return-ret", actor="consultation-svc",
+                    roles=("service",), reason=reason, review_source="mtg-w51-rev"))
+    t_sub_s = _submit_eight_notes(t_sub, "sub")
+    t_acc_s = _submit_eight_notes(t_acc, "acc")
+    advance(command(world, t_acc_s, "accept", key="accept-acc", actor="consultation-svc",
+                    roles=("service",), reason=reason, review_source="mtg-w51-rev"))
+
+    scan_w52 = {
+        "started_at": "2026-12-26T00:00:00Z",
+        "page_tokens": {"outstanding": out_tok},
+        "completed_lanes": ["submitted", "reviewed"] if mode == "short_reason" else [],
+        "evidence_failed": False,
+    }
+    w52 = {
+        "tenant_id": TENANT, "meeting_id": "mtg-w52-budget", "meeting_series": dict(SERIES),
+        "previous_action_review_at": old_wm, "action_review_scan": scan_w52,
+        "meeting_code": "MT-1", "meeting_type": "MT-1", "topic": "W52",
+        "chair_persona_id": "persona-1", "trace_id": "tr-w52",
+        "participants": [{"persona_id": "persona-1", "trading": True}],
+        "rounds": [], "synthesis": {"summary": "S", "outcome": "completed_no_proposal", "proposals": []},
+    }
+    calls_before = len(calls)
+    r52 = mo.read_meeting_actions(w52, transport=tr)
+    gets_w52 = len(calls) - calls_before
+    total_bytes = len(json.dumps(r52, ensure_ascii=True).encode())
+
+    assert gets_w52 <= 30, gets_w52
+    assert total_bytes <= mo._SHARED_ACTION_CONTEXT_BUDGET_BYTES, total_bytes
+    assert r52["status"] == "degraded"
+    by_id = {i["ticket_id"]: i for i in r52["items"]}
+    assert set(by_id) == {t_ret["ticket_id"], t_sub["ticket_id"], t_acc["ticket_id"]}
+    for item in by_id.values():
+        assert len(json.dumps(item, ensure_ascii=True).encode()) <= mo.ACTION_SNAPSHOT_MAX_BYTES
+    assert t_open["ticket_id"] not in by_id
+
+    sub_item = by_id[t_sub["ticket_id"]]
+    assert sub_item["evidence_available"] is True
+    sub_ev = [e for e in r52["evidence"] if e["action_id"] == t_sub["ticket_id"]]
+    assert len(sub_ev) == 8 and all(
+        e["status"] == "ok" and e["source_status"] == "ok" and len(e["source_evidence"]) == 8 and "content" in e
+        for e in sub_ev
+    )
+
+    acc_item = by_id[t_acc["ticket_id"]]
+    assert acc_item["evidence_available"] is False
+    acc_ev = [e for e in r52["evidence"] if e["action_id"] == t_acc["ticket_id"]]
+    assert len(acc_ev) == 8 and all(
+        e["status"] == "unavailable"
+        and e["source_status"] == "unavailable"
+        and e["reason"] == "shared_action_context_byte_budget"
+        and "content" not in e
+        and "source_evidence" not in e
+        for e in acc_ev
+    )
+
+    if mode == "long_reason":
+        assert (by_id[t_ret["ticket_id"]].get("review_decision") or {}).get("reason_omitted") is True
+        assert (acc_item.get("review_decision") or {}).get("reason_omitted") is True
+
+    # Chair can still validate and accept the preserved submitted ticket.
+    w52.update(
+        prior_actions=r52["items"],
+        prior_action_evidence=r52["evidence"],
+        prior_actions_source={k: v for k, v in r52.items() if k not in {"items", "evidence"}},
+    )
+    chair_review = {
+        "action_id": t_sub["ticket_id"],
+        "submitted_revision": t_sub_s["revision"],
+        "decision": "accept",
+        "acceptance_criterion": t_sub_s["meeting_action"]["acceptance_criterion"],
+        "evidence_refs": t_sub_s["evidence_refs"],
+        "reason": "All 8 verified notes satisfy the criterion.",
+    }
+    _, reviews, rejected = _validate_adopted_actions({"actions": [], "action_reviews": [chair_review]}, w52, set())
+    assert len(reviews) == 1 and not rejected
+
+    _close_persona_meeting(store=store, meeting=w52, spec={"cadence": "weekly"}, memory_url="unused")
+    sched52 = store.get_meeting_schedule(TENANT, "persona-1", "MT-1", meeting_series=SERIES)
+    assert sched52["action_review_watermark"] == old_wm
+    assert sched52["action_review_scan"] == {}
+    assert r52["pages"]["reviewed"]["has_more"] is False

@@ -2924,14 +2924,16 @@ def test_final_flag_snapshot_compaction_and_evidence_unavailable_fallback(monkey
     assert pitem["evidence_refs"]
     assert pitem["review_decision"]["reason_omitted"] is True
 
-    # 3. _SHARED_ACTION_CONTEXT_BUDGET_BYTES downgrade on exact-8192-B item stays <= 8192 B.
-    monkeypatch.setattr(mo, "_SHARED_ACTION_CONTEXT_BUDGET_BYTES", 1024)
+    # 3. _SHARED_ACTION_CONTEXT_BUDGET_BYTES downgrade on exact-8192-B item stays <= 8192 B and <= shared budget.
+    monkeypatch.setattr(mo, "_SHARED_ACTION_CONTEXT_BUDGET_BYTES", 10000)
     crit_shared = _fit_criterion(named=False)
     t_shared = _make_ticket(crit_shared)
 
     def _shared_200(method, url, headers, body):
         if "/notes/" in url:
-            return 200, _note_reply()
+            reply = _note_reply()
+            reply["body"] = "b" * 3000
+            return 200, reply
         if "action_state=submitted" in url:
             return 200, {"data": [copy.deepcopy(t_shared)], "page_info": {"next_page_token": None}}
         return 200, {"data": [], "page_info": {"next_page_token": None}}
@@ -2941,6 +2943,7 @@ def test_final_flag_snapshot_compaction_and_evidence_unavailable_fallback(monkey
         transport=_shared_200,
     )
     assert shared_view["status"] == "degraded"
+    assert _size(shared_view) <= mo._SHARED_ACTION_CONTEXT_BUDGET_BYTES
     assert len(shared_view["items"]) == 1
     assert _size(shared_view["items"][0]) <= mo.ACTION_SNAPSHOT_MAX_BYTES
     assert shared_view["items"][0]["evidence_available"] is False
@@ -3019,3 +3022,238 @@ def test_final_flag_snapshot_compaction_and_evidence_unavailable_fallback(monkey
             assert tiny_view["pages"]["submitted"]["returned"] == 0
             assert tiny_view["pages"]["submitted"]["unread_tickets"][0]["ticket_id"] == tid
             assert tiny_view["pages"]["submitted"]["unread_tickets"][0]["reason"] == "research_ticket_projection_exceeds_budget"
+
+
+def test_shared_action_context_budget_strips_nested_source_evidence_preserves_usable_and_refusals(
+    monkeypatch,
+) -> None:
+    """Real 524288 B cap: strip nested source_evidence lowest-priority first, keep usable & explicit refusals."""
+    from services.consultation import meeting_outputs as mo
+
+    monkeypatch.setenv("PANTHEON_RESEARCH_JWT_SECRET", "test-shared-budget-secret-12345")
+    series = {"meeting_type": "MT-1", "subject_ref": "pool:p1"}
+    case_items = [
+        {
+            "item_id": "evidence:" + ("核" * 72) + str(i),
+            "kind": "chair_new_evidence",
+            "excerpt": ("觀測結果" * 90) + str(i),
+        }
+        for i in range(8)
+    ]
+    source_meeting = {
+        "meeting_id": "mtg-week-47",
+        "tenant_id": "tenant-a",
+        "status": "closed",
+        "meeting_series": dict(series),
+        "case_file": {
+            "case_file_id": "cf-" + ("4" * 30),
+            "digest": "d" * 64,
+            "tenant_id": "tenant-a",
+            "groups": {"evidence": {"items": case_items}},
+        },
+    }
+    source_refs = [
+        mo.source_identity(mo.public_meeting_source(source_meeting, it["item_id"], "tenant-a"))
+        for it in case_items
+    ]
+    monkeypatch.setattr(mo, "_source_meeting", lambda mid, tenant, cache: source_meeting)
+
+    def _size(obj: Any) -> int:
+        return len(json.dumps(obj, ensure_ascii=True).encode())
+
+    def _build_fixture(include_named: bool):
+        lanes = [
+            ("rt-ret", "returned", "mtg-week-47"),
+            ("rt-sub", "submitted", "mtg-week-47"),
+            ("rt-acc", "accepted", "mtg-week-47"),
+        ]
+        if include_named:
+            lanes.append(("rt-named", "submitted", "mtg-week-47"))
+        tickets: dict[str, dict[str, Any]] = {}
+        notes: dict[str, dict[str, Any]] = {}
+        for tid, state, mid in lanes:
+            refs = []
+            history = []
+            for j in range(8):
+                nid = f"note-{tid}-{j}"
+                chk = hashlib.sha256(nid.encode()).hexdigest()
+                refs.append({"kind": "research_note", "artifact_id": nid, "tenant_id": "tenant-a", "checksum": chk})
+                notes[nid] = {
+                    "note_id": nid,
+                    "title": f"Title {j}",
+                    "body": f"Observation {j}",
+                    "source_refs": copy.deepcopy(source_refs),
+                    "_meeting_digest": chk,
+                    "_meeting_binding": {"tenant_id": "tenant-a", "ticket_id": tid},
+                }
+                history.append({
+                    "action": "submit",
+                    "revision": j + 1,
+                    "evidence_refs": [{"artifact_id": nid, "checksum": chk}],
+                })
+            tickets[tid] = {
+                "ticket_id": tid,
+                "action_id": tid,
+                "tenant_id": "tenant-a",
+                "owner": "persona-1",
+                "reviewer_id": "consultation-svc",
+                "action_state": state,
+                "revision": 8,
+                "updated_at": "2026-12-26T00:00:00Z",
+                "meeting_action": {
+                    "meeting_id": mid,
+                    "source_action_id": f"src-{tid}",
+                    **series,
+                    "assignee_kind": "persona",
+                    "deliverable": f"Deliverable {tid}",
+                    "acceptance_criterion": "Verify all observations",
+                    "reviewer_id": "consultation-svc",
+                    "source_refs": [it["item_id"] for it in case_items],
+                },
+                "evidence_refs": refs,
+                "lifecycle_history": history,
+            }
+        return tickets, notes
+
+    # 1. Three-lane overflow at real 524288 B cap preserves submitted (+ returned) and strips accepted.
+    for include_named in (False, True):
+        tickets, notes = _build_fixture(include_named)
+        get_count = 0
+
+        def _transport(method, url, headers, body, *, _t=tickets, _n=notes):
+            nonlocal get_count
+            get_count += 1
+            parsed = urllib.parse.urlsplit(url)
+            q = urllib.parse.parse_qs(parsed.query)
+            if parsed.path == "/api/research/tickets":
+                st = q["action_state"][0]
+                if "returned" in st:
+                    return 200, {"data": [copy.deepcopy(_t["rt-ret"])], "page_info": {"next_page_token": "tok-out"}}
+                if st == "submitted":
+                    return 200, {"data": [copy.deepcopy(_t["rt-sub"])], "page_info": {"next_page_token": "tok-sub"}}
+                return 200, {"data": [copy.deepcopy(_t["rt-acc"])], "page_info": {"next_page_token": "tok-rev"}}
+            if parsed.path.startswith("/api/research/tickets/"):
+                tid = parsed.path.rsplit("/", 1)[1]
+                return 200, copy.deepcopy(_t[tid])
+            if parsed.path.startswith("/api/research/notes/"):
+                nid = parsed.path.rsplit("/", 1)[1]
+                return 200, copy.deepcopy(_n[nid])
+            raise AssertionError(f"unexpected {url}")
+
+        mtg: dict[str, Any] = {"tenant_id": "tenant-a", "meeting_id": "mtg-w52", "meeting_series": dict(series)}
+        if include_named:
+            mtg.update(continue_ticket_id="rt-named", submission_revision=8)
+        res = mo.read_meeting_actions(mtg, transport=_transport)
+        assert res["status"] == "degraded"
+        assert _size(res) <= mo._SHARED_ACTION_CONTEXT_BUDGET_BYTES
+        assert get_count <= (40 if include_named else 30)
+        assert res["pages"]["outstanding"]["next_page_token"] == "tok-out"
+        assert res["pages"]["submitted"]["next_page_token"] == "tok-sub"
+        assert res["pages"]["reviewed"]["next_page_token"] == "tok-rev"
+        by_id = {i["ticket_id"]: i for i in res["items"]}
+        assert by_id["rt-sub"]["evidence_available"] is True
+        sub_ev = [e for e in res["evidence"] if e["action_id"] == "rt-sub"]
+        assert len(sub_ev) == 8 and all(
+            e["status"] == "ok" and e["source_status"] == "ok" and len(e["source_evidence"]) == 8 and "content" in e
+            for e in sub_ev
+        )
+        assert by_id["rt-acc"]["evidence_available"] is False
+        acc_ev = [e for e in res["evidence"] if e["action_id"] == "rt-acc"]
+        assert len(acc_ev) == 8 and all(
+            e["status"] == "unavailable"
+            and e["source_status"] == "unavailable"
+            and e["reason"] == "shared_action_context_byte_budget"
+            and "content" not in e
+            and "source_evidence" not in e
+            for e in acc_ev
+        )
+        if include_named:
+            assert by_id["rt-named"]["evidence_available"] is True
+            assert res["named_original"]["status"] == "ok"
+            named_ev = [e for e in res["evidence"] if e["action_id"] == "rt-named"]
+            assert len(named_ev) == 8 and all(e["status"] == "ok" and e["source_status"] == "ok" for e in named_ev)
+            assert by_id["rt-ret"]["evidence_available"] is False
+            ret_ev = [e for e in res["evidence"] if e["action_id"] == "rt-ret"]
+            assert all(e["reason"] == "shared_action_context_byte_budget" and "source_evidence" not in e for e in ret_ev)
+
+    # 2. Explicit 403 refusal reasons on notes and source detail GETs are preserved across budget degradation.
+    tickets, notes = _build_fixture(True)
+
+    def _refusal_transport(method, url, headers, body):
+        parsed = urllib.parse.urlsplit(url)
+        q = urllib.parse.parse_qs(parsed.query)
+        if parsed.path == "/api/research/tickets":
+            st = q["action_state"][0]
+            if "returned" in st:
+                return 200, {"data": [copy.deepcopy(tickets["rt-ret"])], "page_info": {"next_page_token": None}}
+            if st == "submitted":
+                return 200, {"data": [copy.deepcopy(tickets["rt-sub"])], "page_info": {"next_page_token": None}}
+            return 200, {"data": [copy.deepcopy(tickets["rt-acc"])], "page_info": {"next_page_token": None}}
+        if parsed.path.endswith("/notes/note-rt-acc-0"):
+            return 403, {}
+        if parsed.path.endswith("/tickets/rt-acc"):
+            return 403, {}
+        if parsed.path.startswith("/api/research/tickets/"):
+            return 200, copy.deepcopy(tickets[parsed.path.rsplit("/", 1)[1]])
+        if parsed.path.startswith("/api/research/notes/"):
+            return 200, copy.deepcopy(notes[parsed.path.rsplit("/", 1)[1]])
+        raise AssertionError(f"unexpected {url}")
+
+    refusal_res = mo.read_meeting_actions(
+        {
+            "tenant_id": "tenant-a",
+            "meeting_id": "mtg-w52",
+            "meeting_series": dict(series),
+            "continue_ticket_id": "rt-named",
+            "submission_revision": 8,
+        },
+        transport=_refusal_transport,
+    )
+    assert refusal_res["status"] == "degraded"
+    assert _size(refusal_res) <= mo._SHARED_ACTION_CONTEXT_BUDGET_BYTES
+    acc_ev = {e["artifact_id"]: e for e in refusal_res["evidence"] if e["action_id"] == "rt-acc"}
+    assert acc_ev["note-rt-acc-0"]["status"] == "unavailable"
+    assert acc_ev["note-rt-acc-0"]["reason"] != "shared_action_context_byte_budget"
+    assert acc_ev["note-rt-acc-1"]["status"] == "unavailable"
+    assert acc_ev["note-rt-acc-1"]["source_status"] == "unavailable"
+    assert acc_ev["note-rt-acc-1"]["reason"] != "shared_action_context_byte_budget"
+    assert "content" not in acc_ev["note-rt-acc-1"]
+    assert "source_evidence" not in acc_ev["note-rt-acc-1"]
+    ret_ev = [e for e in refusal_res["evidence"] if e["action_id"] == "rt-ret"]
+    assert all(
+        e["status"] == "unavailable"
+        and e["source_status"] == "unavailable"
+        and e["reason"] == "shared_action_context_byte_budget"
+        and "source_evidence" not in e
+        for e in ret_ev
+    )
+
+    # 3. Stage 3 extreme-budget fallback isolates lowest-priority items with shared_action_context_byte_budget.
+    tickets, notes = _build_fixture(False)
+    monkeypatch.setattr(mo, "_SHARED_ACTION_CONTEXT_BUDGET_BYTES", 8000)
+
+    def _tight_transport(method, url, headers, body):
+        parsed = urllib.parse.urlsplit(url)
+        q = urllib.parse.parse_qs(parsed.query)
+        if parsed.path == "/api/research/tickets":
+            st = q["action_state"][0]
+            if "returned" in st:
+                return 200, {"data": [copy.deepcopy(tickets["rt-ret"])], "page_info": {"next_page_token": "tok-out"}}
+            if st == "submitted":
+                return 200, {"data": [copy.deepcopy(tickets["rt-sub"])], "page_info": {"next_page_token": None}}
+            return 200, {"data": [copy.deepcopy(tickets["rt-acc"])], "page_info": {"next_page_token": None}}
+        if parsed.path.startswith("/api/research/tickets/"):
+            return 200, copy.deepcopy(tickets[parsed.path.rsplit("/", 1)[1]])
+        if parsed.path.startswith("/api/research/notes/"):
+            return 200, copy.deepcopy(notes[parsed.path.rsplit("/", 1)[1]])
+        raise AssertionError(f"unexpected {url}")
+
+    tight_res = mo.read_meeting_actions(
+        {"tenant_id": "tenant-a", "meeting_id": "mtg-w52", "meeting_series": dict(series)},
+        transport=_tight_transport,
+    )
+    assert _size(tight_res) <= 8000
+    assert tight_res["status"] in {"degraded", "unavailable"}
+    assert tight_res["pages"]["reviewed"]["unread_tickets"][0]["ticket_id"] == "rt-acc"
+    assert tight_res["pages"]["reviewed"]["unread_tickets"][0]["reason"] == "shared_action_context_byte_budget"
+    assert tight_res["pages"]["outstanding"]["next_page_token"] == "tok-out"

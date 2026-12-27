@@ -2079,8 +2079,11 @@ def read_meeting_actions(meeting: Mapping[str, Any], *, transport: HttpTransport
         item.update(compacted)
         return True
 
-    def _isolate_overflow_item(item: dict[str, Any]) -> None:
-        reason = "research_ticket_projection_exceeds_budget"
+    def _isolate_overflow_item(
+        item: dict[str, Any],
+        *,
+        reason: str = "research_ticket_projection_exceeds_budget",
+    ) -> None:
         items[:] = [row for row in items if row is not item]
         failures.append(reason)
         if item.get("named_original"):
@@ -2178,15 +2181,69 @@ def read_meeting_actions(meeting: Mapping[str, Any], *, transport: HttpTransport
                        "page_tokens": {lane: tok for lane, tok in tokens.items() if tok is not None},
                        "completed_lanes": [],
                        "evidence_failed": prior_evidence_failed}}
-    if len(json.dumps(result).encode()) > _SHARED_ACTION_CONTEXT_BUDGET_BYTES:
+    def _strip_evidence_record_for_budget(record: dict[str, Any]) -> bool:
+        if (
+            "content" not in record
+            and "source_evidence" not in record
+            and record.get("status") != "ok"
+        ):
+            return False
+        had_source = ("source_evidence" in record) or ("source_status" in record)
+        record.pop("content", None)
+        record.pop("source_evidence", None)
+        if had_source:
+            record["source_status"] = "unavailable"
+        record["status"] = "unavailable"
+        if not record.get("reason"):
+            record["reason"] = "shared_action_context_byte_budget"
+        return True
+
+    def _item_degrade_order(item: Mapping[str, Any]) -> tuple[int, int]:
+        if item.get("named_original"):
+            return (3 if item.get("state") == "submitted" else 2, 0)
+        if item.get("state") == "submitted":
+            return (1, 0)
+        if item.get("state") == "returned":
+            return (0, 1)
+        return (0, 0)
+
+    if _snapshot_bytes(result) > _SHARED_ACTION_CONTEXT_BUDGET_BYTES:
+        # Stage 1: reclaim bytes from orphan records of already-isolated items.
+        live_action_ids = {row["action_id"] for row in items}
         for record in evidence:
-            record.pop("content", None)
-            record.update(status="unavailable", reason="shared_action_context_byte_budget")
-        for item in list(items):
+            if record.get("action_id") not in live_action_ids:
+                _strip_evidence_record_for_budget(record)
+        # Stage 2: progressively degrade lowest-priority tickets first.
+        for item in sorted(list(items), key=_item_degrade_order):
+            if _snapshot_bytes(result) <= _SHARED_ACTION_CONTEXT_BUDGET_BYTES:
+                break
+            stripped = False
+            for record in evidence:
+                if record.get("action_id") == item["action_id"]:
+                    if _strip_evidence_record_for_budget(record):
+                        stripped = True
+            if not stripped:
+                continue
             if not _mark_evidence_unavailable(item):
-                _isolate_overflow_item(item)
-        if isinstance(named_original, dict) and named_original.get("status") == "ok":
-            named_original.update(status="unavailable", reason="shared_action_context_byte_budget")
+                _isolate_overflow_item(item, reason="shared_action_context_byte_budget")
+            if (
+                item.get("named_original")
+                and isinstance(named_original, dict)
+                and named_original.get("status") == "ok"
+            ):
+                named_original.update(status="unavailable", reason="shared_action_context_byte_budget")
+        # Stage 3: final total-size safety enforcement.
+        if _snapshot_bytes(result) > _SHARED_ACTION_CONTEXT_BUDGET_BYTES:
+            for record in evidence:
+                _strip_evidence_record_for_budget(record)
+            for item in sorted(list(items), key=_item_degrade_order):
+                if _snapshot_bytes(result) <= _SHARED_ACTION_CONTEXT_BUDGET_BYTES:
+                    break
+                item_aid = item["action_id"]
+                evidence[:] = [r for r in evidence if r.get("action_id") != item_aid]
+                _isolate_overflow_item(item, reason="shared_action_context_byte_budget")
+        if _snapshot_bytes(result) > _SHARED_ACTION_CONTEXT_BUDGET_BYTES and evidence:
+            evidence.clear()
         result["status"] = "degraded" if items else "unavailable"
     return result
 

@@ -6434,13 +6434,8 @@ def _close_persona_meeting(*, store: Any, meeting: Dict[str, Any], spec: Mapping
         and all(_is_validated_page(p) for p in pages.values())
     )
     reviewed_page = pages.get("reviewed") if isinstance(pages.get("reviewed"), Mapping) else {}
-    reviewed_page_degraded = (
-        reviewed_page.get("status") == "degraded" and bool(reviewed_page.get("unread_tickets"))
-    )
     reviewed_finished = all_lanes_ok and not reviewed_page.get("has_more")
-    reviewed_pass_ended = reviewed_finished or (
-        all_lanes_validated and reviewed_page_degraded and not reviewed_page.get("has_more")
-    )
+    reviewed_pass_ended = all_lanes_validated and not reviewed_page.get("has_more")
     evidence_failed = bool(scan.get("evidence_failed")) or not evidence_read
     # Keyset traversal is not a snapshot: updates behind a cursor must be read
     # again. Advance the reviewed watermark only to the first page's start, never

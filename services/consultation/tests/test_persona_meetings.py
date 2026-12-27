@@ -7941,3 +7941,175 @@ def test_reviewed_exact_8192_403_degrades_pins_watermark_then_recovers(tmp_path,
     assert [i['ticket_id'] for i in r4['items']] == [tid_next]
     assert r4['items'][0]['evidence_available'] is True
     assert s4['action_review_watermark'] == '2026-12-28T02:00:00Z'
+
+
+@pytest.mark.parametrize('mode', ['tail_page', 'multi_page'])
+def test_shared_budget_downgrade_pins_watermark_with_sticky_failure_until_clean_pass(
+        tmp_path, monkeypatch, mode):
+    """Real 524288 B shared-budget downgrade keeps submitted usable, pins watermark, and recovers cleanly."""
+    from datetime import datetime, timezone
+    from services.consultation import meeting_outputs as outputs
+
+    monkeypatch.setenv('PANTHEON_RESEARCH_JWT_SECRET', 'test-action-secret-with-enough-length')
+    monkeypatch.setattr(meetings_mod, '_write_meeting_memory', lambda **kwargs: ([], None))
+    series = {'meeting_type': 'MT-1', 'subject_ref': 'pool:persona-alpha'}
+    old_wm = '2026-12-10T00:00:00Z'
+    out_tok = 'scope:rt-action-' + 'a' * 32
+    rev_tok = 'scope:rt-action-' + 'b' * 32
+    case_items = [
+        {
+            'item_id': 'evidence:' + ('核' * 72) + str(i),
+            'kind': 'chair_new_evidence',
+            'excerpt': ('觀測結果' * 90) + str(i),
+        }
+        for i in range(8)
+    ]
+    source_meeting = {
+        'meeting_id': 'mtg-week-47', 'tenant_id': TENANT, 'status': 'closed',
+        'meeting_series': dict(series),
+        'case_file': {
+            'case_file_id': 'cf-' + ('4' * 30), 'digest': 'd' * 64,
+            'tenant_id': TENANT, 'groups': {'evidence': {'items': case_items}},
+        },
+    }
+    source_refs = [
+        outputs.source_identity(outputs.public_meeting_source(source_meeting, it['item_id'], TENANT))
+        for it in case_items
+    ]
+    monkeypatch.setattr(outputs, '_source_meeting', lambda mid, tenant, cache: source_meeting)
+
+    def make_heavy(tid: str, state: str, updated_at: str):
+        refs, history, notes = [], [], {}
+        for j in range(8):
+            nid = f'note-{tid}-{j}'
+            chk = f'{tid}-{j}'.ljust(64, '0')[:64]
+            refs.append({'kind': 'research_note', 'artifact_id': nid, 'checksum': chk, 'tenant_id': TENANT})
+            notes[nid] = {
+                'note_id': nid, 'title': f'Title {j}', 'body': f'Body {j}',
+                'source_refs': copy.deepcopy(source_refs),
+                '_meeting_digest': chk,
+                '_meeting_binding': {'tenant_id': TENANT, 'ticket_id': tid},
+            }
+            history.append({'action': 'submit', 'revision': j + 1,
+                            'evidence_refs': [{'artifact_id': nid, 'checksum': chk}]})
+        ticket = {
+            'ticket_id': tid, 'action_id': tid, 'tenant_id': TENANT,
+            'owner': 'persona-alpha', 'assignee': 'persona-alpha',
+            'reviewer_id': 'consultation-svc', 'action_state': state,
+            'revision': 8, 'updated_at': updated_at,
+            'meeting_action': {
+                'meeting_id': 'mtg-week-47', 'source_action_id': f'src-{tid}',
+                **series, 'assignee_kind': 'persona',
+                'deliverable': f'Deliverable {tid}', 'acceptance_criterion': 'Criterion',
+                'reviewer_id': 'consultation-svc',
+                'source_refs': [it['item_id'] for it in case_items],
+            },
+            'evidence_refs': refs, 'lifecycle_history': history,
+        }
+        return ticket, notes
+
+    t_ret, n_ret = make_heavy('rt-ret-1', 'returned', '2026-12-17T09:00:00Z')
+    t_sub, n_sub = make_heavy('rt-sub-1', 'submitted', '2026-12-17T09:30:00Z')
+    t_acc, n_acc = make_heavy('rt-acc-1', 'accepted', '2026-12-17T10:00:00Z')
+    t_clean = {
+        'ticket_id': 'rt-acc-2', 'action_id': 'rt-acc-2', 'tenant_id': TENANT,
+        'owner': 'persona-alpha', 'assignee': 'persona-alpha',
+        'reviewer_id': 'consultation-svc', 'action_state': 'accepted',
+        'revision': 2, 'updated_at': '2026-12-19T10:00:00Z',
+        'meeting_action': {
+            'meeting_id': 'mtg-week-47', 'source_action_id': 'src-clean',
+            **series, 'assignee_kind': 'persona',
+            'deliverable': 'Clean', 'acceptance_criterion': 'Criterion',
+            'reviewer_id': 'consultation-svc',
+        },
+        'evidence_refs': [], 'lifecycle_history': [],
+    }
+    all_notes = {**n_ret, **n_sub, **n_acc}
+    all_tickets = {'rt-ret-1': t_ret, 'rt-sub-1': t_sub, 'rt-acc-1': t_acc, 'rt-acc-2': t_clean}
+    state = {'heavy': True}
+
+    def transport(method, url, headers, body):
+        parsed = urllib.parse.urlsplit(url)
+        q = urllib.parse.parse_qs(parsed.query)
+        if parsed.path == '/api/research/tickets':
+            st = q['action_state'][0]
+            if 'returned' in st:
+                return 200, {'data': [copy.deepcopy(t_ret)] if state['heavy'] else [],
+                             'page_info': {'next_page_token': out_tok}}
+            if st == 'submitted':
+                return 200, {'data': [copy.deepcopy(t_sub)] if state['heavy'] else [],
+                             'page_info': {'next_page_token': None}}
+            tok = q.get('page_token', [None])[0]
+            if mode == 'tail_page':
+                return 200, {'data': [copy.deepcopy(t_acc if state['heavy'] else t_clean)],
+                             'page_info': {'next_page_token': None}}
+            if tok is None:
+                return 200, {'data': [copy.deepcopy(t_acc if state['heavy'] else t_clean)],
+                             'page_info': {'next_page_token': rev_tok}}
+            return 200, {'data': [copy.deepcopy(t_clean)], 'page_info': {'next_page_token': None}}
+        if parsed.path.startswith('/api/research/tickets/'):
+            return 200, copy.deepcopy(all_tickets[parsed.path.rsplit('/', 1)[1]])
+        if parsed.path.startswith('/api/research/notes/'):
+            return 200, copy.deepcopy(all_notes[parsed.path.rsplit('/', 1)[1]])
+        raise AssertionError(f'unexpected GET {url}')
+
+    store = ConsultationStore(str(tmp_path / f'shared-wm-{mode}'))
+    store.put_meeting_schedule({
+        'tenant_id': TENANT, 'persona_id': 'persona-alpha', 'meeting_type': 'MT-1',
+        'meeting_series': series, 'action_review_watermark': old_wm, 'action_review_scan': {},
+    })
+
+    def run_once(mid: str, now_ts: datetime):
+        monkeypatch.setattr(outputs, '_utc_now', lambda: now_ts)
+        m = {
+            'tenant_id': TENANT, 'meeting_id': mid, 'meeting_code': 'MT-1',
+            'meeting_type': 'MT-1', 'meeting_series': series,
+            'topic': 'Shared budget watermark test', 'chair_persona_id': 'persona-alpha',
+            'trace_id': f'tr-{mid}', 'participants': [{'persona_id': 'persona-alpha', 'trading': True}],
+            'rounds': [], 'usage': {'calls': 0},
+            'synthesis': {'summary': 'S', 'outcome': 'completed_no_proposal', 'proposals': []},
+        }
+        meetings_mod._restore_action_review_state(store, m)
+        read = outputs.read_meeting_actions(m, transport=transport)
+        m.update(
+            prior_actions=read['items'],
+            prior_action_evidence=read['evidence'],
+            prior_actions_source={k: v for k, v in read.items() if k not in {'items', 'evidence'}},
+        )
+        meetings_mod._close_persona_meeting(
+            store=store, meeting=m, spec={'cadence': 'weekly'}, memory_url='unused',
+        )
+        return read, store.get_meeting_schedule(TENANT, 'persona-alpha', 'MT-1', meeting_series=series)
+
+    r1, s1 = run_once('m1', datetime(2026, 12, 27, 0, 0, tzinfo=timezone.utc))
+    assert len(json.dumps(r1).encode()) <= outputs._SHARED_ACTION_CONTEXT_BUDGET_BYTES
+    assert r1['status'] == 'degraded'
+    by_id = {i['ticket_id']: i for i in r1['items']}
+    assert by_id['rt-sub-1']['evidence_available'] is True
+    assert by_id['rt-acc-1']['evidence_available'] is False
+    assert all(e['reason'] == 'shared_action_context_byte_budget'
+               for e in r1['evidence'] if e['action_id'] == 'rt-acc-1')
+    assert s1['action_review_watermark'] == old_wm
+    assert s1['action_review_scan']['page_tokens']['outstanding'] == out_tok
+
+    if mode == 'multi_page':
+        assert s1['action_review_scan']['evidence_failed'] is True
+        assert s1['action_review_scan']['page_tokens']['reviewed'] == rev_tok
+        _, s2 = run_once('m2', datetime(2026, 12, 27, 1, 0, tzinfo=timezone.utc))
+        assert s2['action_review_watermark'] == old_wm
+        assert s2['action_review_scan']['started_at'] is None
+        assert s2['action_review_scan']['evidence_failed'] is False
+        assert s2['action_review_scan']['page_tokens'] == {'outstanding': out_tok}
+    else:
+        assert s1['action_review_scan']['started_at'] is None
+        assert s1['action_review_scan']['evidence_failed'] is False
+        assert s1['action_review_scan']['page_tokens'] == {'outstanding': out_tok}
+
+    state['heavy'] = False
+    _, s_rec1 = run_once('m-rec-1', datetime(2026, 12, 28, 0, 0, tzinfo=timezone.utc))
+    if mode == 'multi_page':
+        assert s_rec1['action_review_watermark'] == old_wm
+        _, s_final = run_once('m-rec-2', datetime(2026, 12, 28, 1, 0, tzinfo=timezone.utc))
+    else:
+        s_final = s_rec1
+    assert s_final['action_review_watermark'] == '2026-12-28T00:00:00Z'
