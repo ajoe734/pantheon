@@ -2,8 +2,8 @@
   "task_id": "PERSONA-TOOL-R1-P2C-BACKTEST-COLD-START-20261226",
   "date_utc": "2026-12-27",
   "scope": "R1 P2-C isolated verification only. No hosted access or deployment.",
-  "base": "5f9ac7b7bd98c175c846807ac557bb5977e80bcc",
-  "runtime_commit": "bc3c4742ea13039b91d2ace68a1684bbcd76f2d6",
+  "base": "0e15db92e5c1750ccb15c51560272dcc998d0533",
+  "runtime_commit": "d5b2f7a6e580666e0eadf638285f77b45da8ef9f",
   "entry": {
     "compose": "research-orchestrator-svc uses services/research/Dockerfile CMD, 1536 MiB by default. alpha-replication-worker and research-worker-gateway-compute-svc override CMD.",
     "chain": "PersonaToolBroker.handle -> _http_research_compute_call -> authenticated POST /internal/persona-research/v1/backtest -> dispatch_persona_compute_request -> run_governed_persona_backtest -> VectorbtBackend.run -> Portfolio.from_signals",
@@ -13,7 +13,8 @@
       "mcp_authorize": 5
     },
     "cause": "The real backend imports vectorbt lazily. vectorbt 1.1.1 decorates simulate_from_signal_func_nb with @njit without disk caching. The dispatch trace supplied with R1 sampled llvmlite 126 and numba 47 times. The installed lock, owner snapshot, auth and service route were valid. NUMBA_OPT=0 still returned HTTP 503 in 45.055s.",
-    "change": "Set NUMBA_DISABLE_JIT=1 before exec of the default uvicorn command. The same upstream vectorbt kernels run in Python. No warmup, persistent cache, background work, retries, new dependencies or workflow edits."
+    "change": "The default CMD uses exec /opt/research-http/uvicorn. This private launcher exports NUMBA_DISABLE_JIT=1 and replaces itself with the installed uvicorn, forwarding every argument. It is outside PATH. Compose worker overrides bypass it. No new runtime dependencies, warmup, cache, retries or service changes.",
+    "ci_repair": "Reproduced both failures at 37fffcef45 after syncing dev (2 failed, 50 passed, 77 subtests passed). The previous shell assignment before exec prevented Stage 0 from identifying the server and violated the terminal exec convention. No guard changes. The generated import check is byte-for-byte equal to dev and imported main:app successfully in the candidate container. Both worker commands were checked using ci_stage0.effective_argv."
   },
   "isolation": {
     "container": "rc3-ac1-test:local",
@@ -31,7 +32,11 @@
     },
     "limits": "python3 scripts/disposable_container.py p2c-cold 0.25 --rm --network none --memory 1536m --memory-swap 1536m. No CPU quota. 12 logical CPUs. Read-only checkout at /workspace, controlled Source volume at /data/source-ingest:ro. Test state in disposable container. Each timed run starts in a new container without a prior vectorbt import or a mounted compiler cache.",
     "method": "Scoped the supplied r2-isolated/test_ownerpath.py to P2-A and P2-C, omitting P2-B and its receipt assertion. Test identities, grants and Registry entry are controlled inputs. Real Broker authorize and call, loopback HTTP, uvicorn, Source digest verification, Seed store, Authority and vectorbt. Two symbols 2330.TW and 2317.TW, 70 daily bars each, 2026-11-25T06:00:00Z, windows 5/18, seed 42. Broker time includes authorization. Server time wraps the original dispatch. OPENBLAS_NUM_THREADS and OMP_NUM_THREADS set to 1 for both instrumented arms.",
-    "instrumented_harness_sha256": "1a412d0e64f619e0b709a8ad11e109c60895224582c50bed7fc9f03d7812867b"
+    "instrumented_harness_sha256": "e13c265844c02b42c6f1761035b918905e41b4a5fa8a21cbaaace212d7f9c2b8",
+    "pid1_harness_sha256": "9acb30f76b4b76969586bac4c3eb7c23717ae4a6548714dc98d6e095310811ff",
+    "candidate_image_id": "sha256:475698443adeceddd617cfdbf3ca29ba2129fc8569f09dc2c8c862c15115e514",
+    "candidate_build": "Buildx with FROM rc3-ac1-test:local plus all instructions starting at COPY --chmod in services/research/Dockerfile. Network none, provenance disabled. The parent contains the matching /workspace/requirements.lock. Mounted the updated checkout read-only at /workspace for execution.",
+    "excluded_setup_attempts": "One missing test fixture mount and two stopped harnesses with a malformed single-URL loop were excluded. Both probes reran from fresh containers with the supplied r2-isolated/source-ingest fixture mounted read-only and a corrected health URL loop."
   },
   "measurements_seconds": {
     "default_jit": {
@@ -42,83 +47,93 @@
       "dispatch": 63.991,
       "cpu": 63.858,
       "peak_bytes": 471592960,
-      "observation": "After the client timeout the harness observed the original server request finish. No retry."
+      "observation": "After the client timeout the harness observed the original server request finish. No retry.",
+      "source": "Original control before the CMD change, retained from PR #9418 c9f0b7676c."
     },
     "http_setting": [
       {
-        "load_1m": 11.73,
+        "load_1m": 17.38,
         "status": 200,
-        "cold_dispatch": 5.227,
-        "cold_cpu": 5.214,
-        "cold_broker": 5.27,
-        "cold_peak_bytes": 255737856,
-        "formal_dispatch": 0.389,
-        "formal_broker": 0.426,
-        "pricing_broker": 0.234,
-        "replay_max_abs_diff": 0
-      },
-      {
-        "load_1m": 10.67,
-        "status": 200,
-        "cold_dispatch": 5.346,
-        "cold_cpu": 5.336,
-        "cold_broker": 5.399,
-        "cold_peak_bytes": 255025152,
-        "formal_dispatch": 0.541,
-        "formal_broker": 0.622,
-        "pricing_broker": 0.24,
+        "cold_dispatch": 4.936,
+        "cold_cpu": 4.932,
+        "cold_broker": 4.982,
+        "cold_peak_bytes": 252964864,
+        "formal_dispatch": 0.58,
+        "formal_broker": 0.638,
+        "pricing_broker": 0.208,
         "replay_max_abs_diff": 0
       }
     ],
     "separate_process": {
-      "load_1m": 12.4,
-      "launch": "Parsed the actual Dockerfile CMD as JSON and started it in /workspace with a fresh port and isolated stores. No externally supplied NUMBA_DISABLE_JIT or BLAS thread overrides.",
-      "cold_broker": 7.011,
-      "warm_same_exploration_broker": 0.363,
+      "load_1m": 17.71,
+      "launch": "Fresh candidate container, unmodified image CMD, PORT=18119, no externally supplied NUMBA_DISABLE_JIT or BLAS overrides. Broker in a separate process via docker exec. PID 1 was /usr/local/bin/uvicorn main:app with NUMBA_DISABLE_JIT=1. The client did not inherit it. docker stop sent TERM and uvicorn logged application shutdown complete and exited 0.",
+      "cold_broker": 6.705,
+      "warm_same_exploration_broker": 0.403,
       "statuses": [
         200,
         200,
         403
       ],
-      "assertions": "Same digest and draft Seed id on replay. Wrong manifest refused with governed_snapshot_mismatch."
+      "assertions": "Same digest and draft Seed id on replay. Wrong manifest refused with governed_snapshot_mismatch.",
+      "peak_bytes": 361160704
     }
   },
   "parity": {
     "owner_manifest": "sha256:d583d05fcee3c89c56b0ef33587fc7b5b63c91e3a50370d4674d606856425684",
     "jit_and_http_result": "sha256:cc8ef3e58653c1ae08913a2860a585d5fee4355c0b9b97638105f41071439759",
     "governance": "Exploration persisted a draft Seed with zero formal tasks. Approved formal run and independent readback succeeded, with exact replay. Negative controls cover sample input, unsupported asset, forged checksum, unapproved or wrong-tenant Registry entries, owner mismatch and duplicate receipts.",
-    "fill_control": "Offline run_governed_persona_backtest on _governed_tw_dataset(), strict test snapshot and manifest, seed 7, 2/5 windows. Fresh JIT 68.920s and Python 6.148s. Matching input, full/IS/OOS result digest and aggregate values. Next-open, 20 round trips, commission 5475.647545 and transaction tax 5756.599395.",
+    "fill_control": "Original offline comparison at c9f0b7676c. Offline run_governed_persona_backtest on _governed_tw_dataset(), strict test snapshot and manifest, seed 7, 2/5 windows. Fresh JIT 68.920s and Python 6.148s. Matching input, full/IS/OOS result digest and aggregate values. Next-open, 20 round trips, commission 5475.647545 and transaction tax 5756.599395. The strict fee regression passed again in both P2-C suites.",
     "fill_result": "sha256:9cd9dbd24022870e36dbfd973ddbaf7c8d1e510dc4b34fe6096d9b800184e6d4"
   },
-  "manifest_sync_required": false,
+  "manifest_sync_required": true,
   "runtime_budget": {
-    "cadence": "Existing image build and HTTP requests only. Zero new jobs, writers, caches, images, layers or volumes.",
-    "measurement": "Buildx OCI export with identical rc3-ac1-test:local parent and only the old/new CMD, network none and provenance disabled. All 10 layer digests identical, 474553109 compressed layer bytes in each. Manifest 2202 bytes each. Config 8034 to 8074 bytes including history. This isolates the command, excluding routine source COPY differences. No full release build.",
-    "bound": "One fixed CMD per image config, +40 bytes per distinct rebuild in this comparison, zero new files or runtime bytes/day. No additional retained image count. No compiled payload to invalidate. Rebuild on Dockerfile/lock change.",
-    "cleanup": "Existing protected-image and unreferenced image cleanup in scripts/deploy_nonprod_vm.sh. Local OCI exports streamed without tags. Disposable containers use --rm with 15-minute expiry fallback. Supervisor removes task temporary files."
+    "cadence": "Existing Research image build only. One static 55-byte launcher per image shared by three Compose services. No additional image, runtime job, writer, compiled payload, cache or volume.",
+    "measurement": "Buildx OCI exports with the same parent and the dev CMD vs the candidate launcher and CMD. The first 10 layers match (474553109 compressed bytes). One new layer of 211 compressed bytes, config 8034 to 8313 bytes, manifest 2202 to 2390 bytes. Net +678 bytes including metadata in this comparison, excluding routine source COPY differences. No full release build.",
+    "bound": "One fixed file in one layer per image, no extra image count. Zero runtime growth/day. Approximately 678 bytes times distinct builds/day before deduplication and pruning. The measured compressed sizes depend on the builder. Launcher changes invalidate COPY, dependency lock changes rebuild the parent. No versioned JIT data to retain.",
+    "cleanup": "Retained with the existing image until normal protected-image and unused-image cleanup in scripts/deploy_nonprod_vm.sh. OCI exports streamed. Removed the untagged candidate by exact ID. Disposable containers used --rm with 15-minute expiry fallback. Supervisor removes task temporary files.",
+    "proposed_manifest_entry": {
+      "task": "PERSONA-TOOL-R1-P2C-BACKTEST-COLD-START-20261226",
+      "owner": "Research HTTP image",
+      "kind": "image",
+      "pattern": "/opt/research-http/uvicorn",
+      "growth_driver": "Research image rebuild",
+      "growth_per_day": "0 runtime bytes, measured +678 bytes per distinct build before deduplication",
+      "cap": "One static 55-byte file per Research image",
+      "cleanup": "Existing unused image cleanup in scripts/deploy_nonprod_vm.sh",
+      "bound_proof": {
+        "file": "services/research/Dockerfile",
+        "contains": "COPY --chmod=755 <<'SH' /opt/research-http/uvicorn"
+      }
+    }
   },
-  "rollback": "Restore the prior Research CMD or previous image using the normal release flow. No schema, volume or data migration.",
+  "rollback": "Revert the launcher COPY and CMD together or restore the previous image through normal release flow. No schema, volume or data migration.",
   "residual_findings": [
     "The HTTP process uses Python kernels for all vectorbt calls. Large warm workloads may be slower. Batch and gateway commands remain unchanged.",
-    "An intermediate standalone worker control with default JIT exceeded its existing 60s subprocess limit. This failed control is excluded from passing totals. The offline JIT comparison independently measured 68.920s. The strict regression now tests two cold HTTP-mode executions against the JIT fee reference."
+    "An intermediate standalone worker control with default JIT exceeded its existing 60s subprocess limit. This failed control is excluded from passing totals. The offline JIT comparison independently measured 68.920s. The strict regression now tests two cold HTTP-mode executions against the JIT fee reference.",
+    "Human/Ops reported large backtest responses truncated at the outer Gateway. Route to R1 discovery. The Broker and Gateway are unchanged here."
   ],
   "coordinator_followup": "Independent Claude review and CI. After normal rollout verify hosted manifest and all steady services at the exact version, then run acceptance/probes/persona-research-authority-readback for Registry enforcement and the deterministic cold HTTP check in isolation. No hosted claim.",
   "validation": [
     {
-      "env": "rc3-ac1-test:local with checkout mounted read-only as /workspace, REGISTRY_STORE_BACKEND=memory, isolated ALPHA_REPLICATION_DATA_DIR, --network none, 1536 MiB. Executed with default environment and repeated with NUMBA_DISABLE_JIT=1.",
+      "env": "Candidate image with checkout mounted read-only as /workspace, REGISTRY_STORE_BACKEND=memory, isolated ALPHA_REPLICATION_DATA_DIR, --network none, 1536 MiB. Executed with default environment and repeated with NUMBA_DISABLE_JIT=1.",
       "command": "python -m pytest --disable-warnings --tb=short -p no:cacheprovider -q /workspace/services/research/tests/test_p2c_backtest_experiment_workflow.py /workspace/services/research/tests/test_persona_market_data_service.py",
-      "default": "24 passed, 63 warnings in 94.20s (0:01:34)",
-      "http": "24 passed, 63 warnings in 47.51s"
+      "default": "24 passed, 63 warnings in 117.05s",
+      "http": "24 passed, 63 warnings in 52.80s"
     },
     {
-      "env": "Same isolated image, HTTP setting",
+      "env": "rc3-ac1-test:local with current checkout mounted read-only, HTTP setting",
       "command": "NUMBA_DISABLE_JIT=1 python -m pytest --disable-warnings --tb=short -p no:cacheprovider -q /workspace/services/research/vectorbt/test_adapter.py /workspace/services/research/tests/test_vectorbt_intraday.py",
-      "result": "130 passed, 1 warning, 5 subtests passed in 181.67s (0:03:01)"
+      "result": "130 passed, 1 warning, 5 subtests passed in 214.30s"
     },
     {
-      "env": "Worker dependency interpreter with PyYAML. Research runtime lacks yaml so Compose tests were run separately.",
-      "command": "$PANTHEON_DEPENDENCY_PYTHON -m pytest -q -p no:cacheprovider services/research/tests/test_research_orchestrator_compose_activation.py scripts/test_persona_tool_mcp_runtime_compose_contract.py",
-      "result": "4 passed in 1.83s"
+      "env": "Provisioned worker interpreter with PyYAML",
+      "command": "$PANTHEON_PY -m pytest -q -p no:cacheprovider services/research/tests/test_research_orchestrator_compose_activation.py scripts/test_persona_tool_mcp_runtime_compose_contract.py",
+      "result": "4 passed in 2.02s"
+    },
+    {
+      "env": "Provisioned worker interpreter with Docker Compose",
+      "command": "$PANTHEON_PY -m pytest -q -p no:cacheprovider --tb=short scripts/test_ci_stage0.py scripts/test_service_process_signal_contract.py",
+      "result": "51 passed, 78 subtests passed in 16.82s"
     }
   ]
 }
