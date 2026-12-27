@@ -1056,7 +1056,13 @@ def has_full_ci_check_in_rollup(rollup: Any) -> bool:
         if workflow_name in github_review_bridge.BRANCH_CI_WORKFLOW_NAMES and (
             name == "Pin dispatch merge base"
             or name.startswith("Service suites")
-            or name in {"Python packaging provision", "Research suite", "Test inventory guard"}
+            or name in {
+                "Python packaging provision",
+                "Research suite",
+                "Test inventory guard",
+                "Persona provisioning owner contracts",
+            }
+            or name.startswith("Persona Owner Contract")
             or name.startswith("Test sweep")
         ):
             return True
@@ -3524,7 +3530,7 @@ def integrate_candidate(
         if "Pin dispatch merge base" in other_failing:
             detail += (
                 " Full Branch CI merge preparation failed (for example, PR head workflow "
-                "blob drifted from merged dev branch-ci.yml or merge conflicted); refresh "
+                "blob drifted from merged dev branch-ci.yml / persona-owner-contract.yml or merge conflicted); refresh "
                 "the PR branch from dev, push a new head, and re-handoff for review."
             )
         unblock = (

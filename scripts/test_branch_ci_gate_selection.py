@@ -677,6 +677,9 @@ class BranchCiGateSelectionTests(unittest.TestCase):
 
 
 PR_FAST_CI_WORKFLOW_PATH = Path(__file__).resolve().parents[1] / ".github" / "workflows" / "pr-fast-ci.yml"
+PERSONA_OWNER_CONTRACT_WORKFLOW_PATH = (
+    Path(__file__).resolve().parents[1] / ".github" / "workflows" / "persona-owner-contract.yml"
+)
 STAGE0_WORKFLOW_PATH = Path(__file__).resolve().parents[1] / ".github" / "workflows" / "stage-0-ci.yml"
 REQUIRED_DEV_BRANCH_CI_CHECKS = (
     "Commit trailers",
@@ -716,6 +719,7 @@ def _evaluate_job_event_if(
     base_ref: str = "",
     pr_number: str = "",
     docs_only: str = "false",
+    persona_contract_matched: str = "true",
     needs_results: dict[str, str] | None = None,
 ) -> bool:
     """Evaluate a job-level GitHub Actions event/base_ref/docs-only condition."""
@@ -735,6 +739,10 @@ def _evaluate_job_event_if(
     py_expr = py_expr.replace("github.base_ref", repr(base_ref))
     py_expr = py_expr.replace("inputs.pr_number", repr(pr_number))
     py_expr = py_expr.replace("needs.docs-only.outputs.docs_only", repr(docs_only))
+    py_expr = py_expr.replace(
+        "needs.prepare-merge.outputs.persona_owner_contract_matched",
+        repr(persona_contract_matched),
+    )
     py_expr = re.sub(
         r"needs\.([\w-]+)\.result",
         lambda m: repr(results.get(m.group(1), "success")),
@@ -917,6 +925,102 @@ class BranchCiRunnerBudgetAndRequiredChecksTests(unittest.TestCase):
         _workflow_on(mutated_stage0).pop("schedule", None)
         with self.assertRaisesRegex(AssertionError, "no remaining dev push or schedule trigger"):
             _assert_dev_pr_and_moved_job_contract(self.branch_ci, mutated_stage0)
+
+    def test_persona_owner_contract_moved_off_pr_and_called_post_approval_intact(self) -> None:
+        poc = yaml.safe_load(PERSONA_OWNER_CONTRACT_WORKFLOW_PATH.read_text(encoding="utf-8"))
+        poc_on = _workflow_on(poc)
+        self.assertNotIn("pull_request", poc_on)
+        self.assertIn("workflow_call", poc_on)
+        self.assertIn("workflow_dispatch", poc_on)
+        self.assertEqual(poc["name"], "Persona Owner Contract")
+        self.assertEqual(poc["permissions"], {"contents": "read"})
+        contract_job = poc["jobs"]["contract"]
+        self.assertEqual(contract_job["name"], "Persona provisioning owner contracts")
+        self.assertEqual(contract_job["runs-on"], "ubuntu-latest")
+        self.assertEqual(contract_job["timeout-minutes"], 30)
+        self.assertEqual(contract_job["services"]["postgres"]["image"], "postgres:16-alpine")
+        self.assertEqual(
+            contract_job["env"],
+            {
+                "GOV_APPROVAL_TEST_DSN": "postgresql://postgres@127.0.0.1:5432/gov_approval_test",
+                "TEST_DATABASE_URL": "postgresql://postgres@127.0.0.1:5432/gov_approval_test",
+            },
+        )
+        steps = contract_job["steps"]
+        names = [s.get("name") for s in steps]
+        self.assertIn("Prepare merged PR tree", names)
+        self.assertIn("Fetch immutable lease controller for compensation fixtures", names)
+        self.assertLess(
+            names.index("Prepare merged PR tree"),
+            names.index("Fetch immutable lease controller for compensation fixtures"),
+        )
+        self.assertIn("Verify shipped Governance image candidate validators", names)
+        verify_step = next(
+            s for s in steps if s.get("name") == "Verify real owners, paper scope, renewal and durable receipt reload"
+        )
+        expected_targets = [
+            "scripts/test_dev_release_artifacts.py",
+            "scripts/test_dev_release_artifact_driver.py",
+            "scripts/test_capture_dev_artifact_baseline.py",
+            "scripts/test_dev_candidate_receipt.py",
+            "scripts/test_dev_remote_guarded_exec.py",
+            "scripts/test_fetch_dev_artifact_evidence.py",
+            "scripts/test_dev_artifact_compensation_evidence.py",
+            "scripts/test_deploy_nonprod_artifact_restore.py",
+            "scripts/test_nonprod_dev_artifact_workflow.py",
+            "scripts/test_dev_deployment_tenant.py",
+            "scripts/test_dev_paper_release_stimulus.py",
+            "scripts/test_bootstrap_dev_paper_baseline.py",
+            "scripts/test_dev_paper_diagnostics_failure_path.py",
+            "services/control-plane/bff/tests/test_persona_*contract.py",
+            "services/control-plane/bff/test_persona_provisioning_coordinator.py",
+            "tests/persona_capital_write_owner/test_persistent_owners.py",
+            "services/persona-evaluator-agent/test_persona_evaluator_agent.py",
+            "scripts/test_issue_dev_paper_principals.py",
+            "scripts/test_dev_paper_principal_renewal.py",
+            "services/governance/test_paper_approval_scope.py",
+            "services/governance/test_decision_journal.py",
+            "services/control-plane/bff/governance/test_decision_journal_write_owner.py",
+            "tests/agora_write_owner/",
+            "services/governance/test_paper_approval_postgres.py",
+            "services/governance/test_approval_authority_postgres.py",
+            "services/governance/test_governance_api.py",
+            "services/registry/test_paper_scope_registry.py",
+            "services/registry/test_owner_durability.py",
+            "services/deployment/test_paper_scope_service.py",
+            "services/runtime-manager/test_paper_scope_deploy_authority.py",
+        ]
+        self.assertEqual(len(expected_targets), 30)
+        for target in expected_targets:
+            self.assertIn(target, verify_step["run"])
+
+        # Caller job in branch-ci.yml runs ONLY on dev PR workflow_dispatch when path-matched.
+        caller = self.branch_ci["jobs"]["persona-owner-contract"]
+        self.assertTrue(
+            _evaluate_job_event_if(
+                caller["if"], event_name="workflow_dispatch", pr_number="9399", persona_contract_matched="true"
+            )
+        )
+        self.assertFalse(
+            _evaluate_job_event_if(
+                caller["if"], event_name="workflow_dispatch", pr_number="9399", persona_contract_matched="false"
+            )
+        )
+        self.assertFalse(
+            _evaluate_job_event_if(
+                caller["if"], event_name="push", pr_number="", persona_contract_matched="true"
+            )
+        )
+        self.assertFalse(
+            _evaluate_job_event_if(
+                caller["if"], event_name="pull_request", base_ref="master", pr_number="", persona_contract_matched="true"
+            )
+        )
+        self.assertFalse(
+            _evaluate_job_event_if(
+                caller["if"], event_name="workflow_dispatch", pr_number="", persona_contract_matched="true"
+            )
+        )
 
     def test_parallel_service_suites_isolate_shared_stores_and_databases(self) -> None:
         # Heavy leg: incidents and postmortems share /tmp/pantheon/incidents by default,

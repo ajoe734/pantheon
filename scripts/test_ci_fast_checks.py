@@ -2,7 +2,10 @@
 from __future__ import annotations
 
 import json
+import os
+import shutil
 import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -404,10 +407,18 @@ def test_branch_ci_workflow_has_no_duplicate_keys_and_valid_dispatch_inputs() ->
     assert "if" not in pin_job
     assert "needs" not in pin_job
     assert pin_job["permissions"] == {"contents": "read", "pull-requests": "read"}
-    assert set(pin_job["outputs"]) == {"base_sha", "merge_tree"}
+    assert set(pin_job["outputs"]) == {"base_sha", "merge_tree", "persona_owner_contract_matched"}
     pin_step = next(s for s in pin_job["steps"] if s.get("id") == "pin")
     assert "--workflow-path .github/workflows/branch-ci.yml" in pin_step["run"]
-    downstream = [jid for jid in wf["jobs"] if jid not in {"prepare-merge", "service-suites"}]
+    assert (
+        "--persona-contract-workflow-path .github/workflows/persona-owner-contract.yml"
+        in pin_step["run"]
+    )
+    downstream = [
+        jid
+        for jid in wf["jobs"]
+        if jid not in {"prepare-merge", "service-suites", "persona-owner-contract"}
+    ]
     assert len(downstream) == 12
     for jid in downstream:
         job = wf["jobs"][jid]
@@ -415,6 +426,23 @@ def test_branch_ci_workflow_has_no_duplicate_keys_and_valid_dispatch_inputs() ->
         prep_step = next(s for s in job["steps"] if s.get("name") == "Prepare merged PR tree")
         for flag in ("--pinned-base-sha", "--expected-merge-tree", "--require-pinned-base"):
             assert flag in prep_step["run"], f"{jid} missing {flag}"
+
+    caller = wf["jobs"]["persona-owner-contract"]
+    assert caller["uses"] == "./.github/workflows/persona-owner-contract.yml"
+    assert caller["needs"] == ["prepare-merge", "trailers", "generated-files"]
+    assert set(caller["with"]) == {
+        "expected_head_sha",
+        "pr_number",
+        "base_ref",
+        "pinned_base_sha",
+        "expected_merge_tree",
+    }
+    persona_wf = _load_yaml(ROOT / ".github" / "workflows" / "persona-owner-contract.yml")
+    persona_prep = next(
+        s for s in persona_wf["jobs"]["contract"]["steps"] if s.get("name") == "Prepare merged PR tree"
+    )
+    for flag in ("--require-pinned-base", "--workflow-path .github/workflows/persona-owner-contract.yml"):
+        assert flag in persona_prep["run"]
 
     # Per-(PR, head) concurrency isolation & PR# run-name.
     assert "PR#{1}" in wf["run-name"]
@@ -964,3 +992,410 @@ def test_fast_checks_cli_handles_non_ascii_and_quoted_paths_with_quotepath_true(
     assert ok_report["errors"] == []
     assert ok_report["counts"] == {"python": 2, "yaml": 1, "json": 0, "shell": 0, "skipped": 0}
     assert set(ok_report["checked_files"]) == {ok_py, ok_yml, ok_quoted}
+
+
+def test_persona_owner_contract_39_path_equivalence() -> None:
+    expected_39 = (
+        "services/persona/**",
+        "services/capital/**",
+        "services/deployment/**",
+        "services/governance/**",
+        "services/registry/**",
+        "services/runtime-manager/**",
+        "services/control-plane/governance/**",
+        "services/service_token_file.py",
+        "services/dev-paper-principal-issuer/**",
+        "scripts/*dev_paper_principal*.py",
+        "scripts/test_governance_runtime_image.py",
+        "scripts/test_dev_deployment_tenant.py",
+        "scripts/dev_release_artifacts.py",
+        "scripts/test_dev_release_artifacts.py",
+        "scripts/dev_release_artifact_driver.py",
+        "scripts/test_dev_release_artifact_driver.py",
+        "scripts/capture_dev_artifact_baseline.py",
+        "scripts/test_capture_dev_artifact_baseline.py",
+        "scripts/dev_candidate_receipt.py",
+        "scripts/test_dev_candidate_receipt.py",
+        "scripts/dev_remote_guarded_exec.py",
+        "scripts/dev_remote_watchdog.py",
+        "scripts/test_dev_remote_guarded_exec.py",
+        "scripts/fetch_dev_artifact_evidence.py",
+        "scripts/test_fetch_dev_artifact_evidence.py",
+        "scripts/dev_artifact_compensation_evidence.py",
+        "scripts/compensate_cross_repo_release.sh",
+        "scripts/test_dev_artifact_compensation_evidence.py",
+        "scripts/test_deploy_nonprod_artifact_restore.py",
+        "scripts/test_nonprod_dev_artifact_workflow.py",
+        "scripts/run_dev_paper_baseline_with_diagnostics.sh",
+        "scripts/test_dev_paper_release_stimulus.py",
+        "docker-compose.yml",
+        "docker-compose.control.yml",
+        "scripts/deploy_nonprod_vm.sh",
+        ".github/workflows/nonprod-deploy.yml",
+        "services/control-plane/bff/**",
+        "tests/persona_capital_write_owner/**",
+        ".github/workflows/persona-owner-contract.yml",
+    )
+    assert len(expected_39) == 39
+    assert len(fast.PERSONA_OWNER_CONTRACT_PATHS) == 39
+    assert fast.PERSONA_OWNER_CONTRACT_PATHS == expected_39
+
+    # Positive hit for every single one of the 39 patterns.
+    for pat in expected_39:
+        if pat.endswith("/**"):
+            base_dir = pat[:-3]
+            samples = [f"{base_dir}/a.py", f"{base_dir}/sub/b.py", f"{base_dir}/.dotfile"]
+        elif pat == "scripts/*dev_paper_principal*.py":
+            samples = [
+                "scripts/issue_dev_paper_principals.py",
+                "scripts/dev_paper_principal_helper.py",
+                "scripts/dev_paper_principal.py",
+            ]
+        else:
+            samples = [pat, f"./{pat}"]
+        for sample in samples:
+            expected_norm = sample.removeprefix("./")
+            assert fast.match_persona_owner_contract_paths([sample]) == [expected_norm], (
+                f"expected pattern {pat!r} to match {sample!r}"
+            )
+
+    # Negative misses proving '*' does not cross '/' and prefixes require '/'.
+    misses = [
+        "services/persona-evaluator-agent/test_persona_evaluator_agent.py",
+        "services/persona_other/x.py",
+        "services/capital2/x.py",
+        "services/deployment_extra/x.py",
+        "services/control-plane/governance_extra/x.py",
+        "services/control-plane/bff_extra/x.py",
+        "scripts/subdir/issue_dev_paper_principal.py",
+        "scripts/dev_paper_principal.sh",
+        "docs/guide.md",
+        "services/search/main.py",
+        "docker-compose.yml.bak",
+        "scripts/deploy_nonprod_vm.sh.bak",
+        "tests/persona_capital_write_owner_extra/x.py",
+        ".github/workflows/pr-fast-ci.yml",
+    ]
+    assert fast.match_persona_owner_contract_paths(misses) == []
+
+
+def test_prepare_dispatch_merge_persona_contract_match_and_drift(tmp_path: Path) -> None:
+    origin, work = _init_repo_with_origin(tmp_path)
+    persona_wf_rel = ".github/workflows/persona-owner-contract.yml"
+    persona_wf = work / persona_wf_rel
+    persona_wf_v1 = (
+        "name: Persona Owner Contract\n"
+        "jobs:\n"
+        "  contract:\n"
+        "    steps:\n"
+        "      - name: Fetch immutable lease controller for compensation fixtures\n"
+        "        run: |\n"
+        "          git fetch --no-tags --depth=1 origin 40b2926c4ef34a780e0cd4ff761de9966fdc1829\n"
+        "          git cat-file -e 40b2926c4ef34a780e0cd4ff761de9966fdc1829^{commit}\n"
+    )
+    persona_wf.write_text(persona_wf_v1, encoding="utf-8")
+    (work / "services" / "persona").mkdir(parents=True, exist_ok=True)
+    (work / "services" / "persona" / "old.py").write_text("X = 1\n", encoding="utf-8")
+    (work / "services" / "persona" / "keep.py").write_text("K = 1\n", encoding="utf-8")
+    (work / "docs").mkdir(parents=True, exist_ok=True)
+    (work / "docs" / "note.md").write_text("v1\n", encoding="utf-8")
+    _git(work, "add", "-A")
+    _git(work, "commit", "-m", "seed persona contract fixture")
+    seed_dev = _git(work, "rev-parse", "HEAD")
+    _git(work, "push", "origin", "dev")
+
+    def _loader(pr_num: int, head_ref: str, head_sha: str):
+        def _load(repo: str, num: int) -> dict:
+            assert repo == "ajoe734/pantheon"
+            assert num == pr_num
+            return {
+                "state": "open",
+                "base": {"ref": "dev"},
+                "head": {"ref": head_ref, "sha": head_sha},
+            }
+
+        return _load
+
+    # Advance dev with a persona file change to prove PR diff ignores unrelated dev advances.
+    advancer = tmp_path / "advancer_persona"
+    subprocess.run(["git", "clone", str(origin), str(advancer)], check=True, capture_output=True)
+    _git(advancer, "config", "user.email", "ci@example.invalid")
+    _git(advancer, "config", "user.name", "CI")
+    (advancer / "services" / "persona" / "dev_only.py").write_text("D = 1\n", encoding="utf-8")
+    _git(advancer, "add", "services/persona/dev_only.py")
+    _git(advancer, "commit", "-m", "dev advances persona")
+    dev_with_persona = _git(advancer, "rev-parse", "HEAD")
+    _git(advancer, "push", "origin", "dev")
+
+    out_file = tmp_path / "gh_output.txt"
+
+    # Case 1: Unmatched PR touching only docs/note.md -> matched=False even though dev touched persona.
+    _git(work, "checkout", "-b", "task/MISS-DOC", seed_dev)
+    (work / "docs" / "note.md").write_text("v2\n", encoding="utf-8")
+    _git(work, "add", "docs/note.md")
+    _git(work, "commit", "-m", "doc only change")
+    miss_head = _git(work, "rev-parse", "HEAD")
+    _git(work, "checkout", "--detach", miss_head)
+    out_file.write_text("", encoding="utf-8")
+    miss_res = fast.prepare_dispatch_merge(
+        event="workflow_dispatch",
+        expected_head_sha=miss_head,
+        pr_number="101",
+        base_ref="dev",
+        ref_name="task/MISS-DOC",
+        github_sha=miss_head,
+        repo="ajoe734/pantheon",
+        pin_base=True,
+        persona_contract_workflow_path=persona_wf_rel,
+        github_output=str(out_file),
+        root=work,
+        pr_loader=_loader(101, "task/MISS-DOC", miss_head),
+    )
+    assert miss_res["base_sha"] == dev_with_persona
+    assert miss_res["persona_owner_contract_matched"] is False
+    assert miss_res["persona_owner_contract_matched_paths"] == []
+    assert "persona_owner_contract_matched=false" in out_file.read_text(encoding="utf-8").splitlines()
+
+    # Case 2: Matched PRs across add, modify, delete, rename-from-matched, rename-to-matched.
+    cases = [
+        ("add", lambda r: (r / "services" / "capital" / "new.py").parent.mkdir(parents=True, exist_ok=True) or (r / "services" / "capital" / "new.py").write_text("A=1\n", encoding="utf-8"), ["services/capital/new.py"]),
+        ("modify", lambda r: (r / "services" / "persona" / "old.py").write_text("X = 2\n", encoding="utf-8"), ["services/persona/old.py"]),
+        ("delete", lambda r: (r / "services" / "persona" / "old.py").unlink(), ["services/persona/old.py"]),
+        ("rename_from", lambda r: (r / "services" / "persona" / "old.py").rename(r / "docs" / "moved.py"), ["services/persona/old.py"]),
+        ("rename_to", lambda r: (r / "docs" / "note.md").rename(r / "services" / "persona" / "moved.md"), ["services/persona/moved.md"]),
+    ]
+    for label, mutate, expected_paths in cases:
+        branch = f"task/HIT-{label}"
+        _git(work, "checkout", "-b", branch, seed_dev)
+        mutate(work)
+        _git(work, "add", "-A")
+        _git(work, "commit", "-m", f"hit {label}")
+        hit_head = _git(work, "rev-parse", "HEAD")
+        _git(work, "checkout", "--detach", hit_head)
+        out_file.write_text("", encoding="utf-8")
+        res = fast.prepare_dispatch_merge(
+            event="workflow_dispatch",
+            expected_head_sha=hit_head,
+            pr_number="102",
+            base_ref="dev",
+            ref_name=branch,
+            github_sha=hit_head,
+            repo="ajoe734/pantheon",
+            pin_base=True,
+            persona_contract_workflow_path=persona_wf_rel,
+            github_output=str(out_file),
+            root=work,
+            pr_loader=_loader(102, branch, hit_head),
+        )
+        assert res["persona_owner_contract_matched"] is True, label
+        assert res["persona_owner_contract_matched_paths"] == expected_paths, label
+        assert "persona_owner_contract_matched=true" in out_file.read_text(encoding="utf-8").splitlines()
+
+    # Case 3: Simulate #9417 updating controller pin on dev -> drift fails matched PR, passes unmatched PR.
+    persona_wf_v2 = persona_wf_v1.replace(
+        "40b2926c4ef34a780e0cd4ff761de9966fdc1829",
+        "6619ff9c08273afc72fbf1984106b488ba9b2741",
+    )
+    (advancer / persona_wf_rel).write_text(persona_wf_v2, encoding="utf-8")
+    _git(advancer, "add", persona_wf_rel)
+    _git(advancer, "commit", "-m", "dev bumps controller pin (#9417 simulation)")
+    _git(advancer, "push", "origin", "dev")
+
+    _git(work, "checkout", "--detach", miss_head)
+    unmatched_after_pin = fast.prepare_dispatch_merge(
+        event="workflow_dispatch",
+        expected_head_sha=miss_head,
+        pr_number="101",
+        base_ref="dev",
+        ref_name="task/MISS-DOC",
+        github_sha=miss_head,
+        repo="ajoe734/pantheon",
+        pin_base=True,
+        persona_contract_workflow_path=persona_wf_rel,
+        root=work,
+        pr_loader=_loader(101, "task/MISS-DOC", miss_head),
+    )
+    assert unmatched_after_pin["persona_owner_contract_matched"] is False
+
+    _git(work, "checkout", "--detach", "task/HIT-modify")
+    hit_mod_head = _git(work, "rev-parse", "HEAD")
+    with pytest.raises(RuntimeError, match=r"(?s)workflow drift.*persona-owner-contract\.yml"):
+        fast.prepare_dispatch_merge(
+            event="workflow_dispatch",
+            expected_head_sha=hit_mod_head,
+            pr_number="102",
+            base_ref="dev",
+            ref_name="task/HIT-modify",
+            github_sha=hit_mod_head,
+            repo="ajoe734/pantheon",
+            pin_base=True,
+            persona_contract_workflow_path=persona_wf_rel,
+            root=work,
+            pr_loader=_loader(102, "task/HIT-modify", hit_mod_head),
+        )
+
+
+def test_persona_owner_contract_workflow_call_and_manual_dispatch(tmp_path: Path) -> None:
+    origin, work = _init_repo_with_origin(tmp_path)
+    persona_wf_rel = ".github/workflows/persona-owner-contract.yml"
+    (work / persona_wf_rel).write_text("name: Persona Owner Contract\n", encoding="utf-8")
+    (work / "scripts").mkdir(parents=True, exist_ok=True)
+    shutil.copy2(ROOT / "scripts" / "ci_fast_checks.py", work / "scripts" / "ci_fast_checks.py")
+    (work / "services" / "persona").mkdir(parents=True, exist_ok=True)
+    (work / "services" / "persona" / "svc.py").write_text("V = 1\n", encoding="utf-8")
+    _git(work, "add", "-A")
+    _git(work, "commit", "-m", "seed repo")
+    dev_tip = _git(work, "rev-parse", "HEAD")
+    _git(work, "push", "origin", "dev")
+
+    _git(work, "checkout", "-b", "task/CALL-TEST", dev_tip)
+    (work / "services" / "persona" / "svc.py").write_text("V = 2\n", encoding="utf-8")
+    _git(work, "add", "services/persona/svc.py")
+    _git(work, "commit", "-m", "update persona svc")
+    pr_head = _git(work, "rev-parse", "HEAD")
+
+    # workflow_call requires pr_number and expected_head_sha.
+    with pytest.raises(ValueError, match="pr_number is required for workflow_call"):
+        fast.prepare_dispatch_merge(
+            event="workflow_call", expected_head_sha=pr_head, pr_number="", root=work
+        )
+    with pytest.raises(ValueError, match="expected_head_sha is required for workflow_call"):
+        fast.prepare_dispatch_merge(
+            event="workflow_call", expected_head_sha="", pr_number="55", root=work
+        )
+
+    # Pin via branch-ci prepare-merge, then replay workflow_call with exact pinned base/tree.
+    def _loader(_repo: str, num: int) -> dict:
+        assert num == 55
+        return {"state": "open", "base": {"ref": "dev"}, "head": {"ref": "task/CALL-TEST", "sha": pr_head}}
+
+    _git(work, "checkout", "--detach", pr_head)
+    pinned = fast.prepare_dispatch_merge(
+        event="workflow_dispatch",
+        expected_head_sha=pr_head,
+        pr_number="55",
+        base_ref="dev",
+        ref_name="task/CALL-TEST",
+        github_sha=pr_head,
+        repo="ajoe734/pantheon",
+        pin_base=True,
+        persona_contract_workflow_path=persona_wf_rel,
+        root=work,
+        pr_loader=_loader,
+    )
+    assert pinned["persona_owner_contract_matched"] is True
+
+    _git(work, "checkout", "--detach", pr_head)
+    called = fast.prepare_dispatch_merge(
+        event="workflow_call",
+        expected_head_sha=pr_head,
+        pr_number="55",
+        base_ref="dev",
+        github_sha=pr_head,
+        pinned_base_sha=pinned["base_sha"],
+        expected_merge_tree=pinned["merge_tree"],
+        require_pinned_base=True,
+        workflow_path=persona_wf_rel,
+        root=work,
+    )
+    assert called["merged"] is True
+    assert called["merge_tree"] == pinned["merge_tree"]
+
+    # Manual workflow_dispatch with no PR inputs is a no-op (keeps plain branch runs working).
+    manual_noop = fast.prepare_dispatch_merge(
+        event="workflow_dispatch", expected_head_sha="", pr_number="", root=work
+    )
+    assert manual_noop == {"merged": False, "reason": "not a PR workflow_dispatch"}
+
+    # Mismatched expected_merge_tree fails closed on workflow_call.
+    _git(work, "checkout", "--detach", pr_head)
+    with pytest.raises(RuntimeError, match="prepared merge tree mismatch"):
+        fast.prepare_dispatch_merge(
+            event="workflow_call",
+            expected_head_sha=pr_head,
+            pr_number="55",
+            base_ref="dev",
+            github_sha=pr_head,
+            pinned_base_sha=pinned["base_sha"],
+            expected_merge_tree="0" * 40,
+            require_pinned_base=True,
+            workflow_path=persona_wf_rel,
+            root=work,
+        )
+
+    # Replay the actual bash script in persona-owner-contract.yml 'Prepare merged PR tree'.
+    wf_doc = _load_yaml(ROOT / persona_wf_rel)
+    prep_step = next(
+        s for s in wf_doc["jobs"]["contract"]["steps"] if s.get("name") == "Prepare merged PR tree"
+    )
+    py_bin_dir = str(Path(sys.executable).parent)
+
+    def _run_step(**env_overrides: str) -> subprocess.CompletedProcess[str]:
+        env = dict(os.environ)
+        env["PATH"] = py_bin_dir + os.pathsep + env.get("PATH", "")
+        env.update(
+            GH_TOKEN="",
+            REPO="ajoe734/pantheon",
+            EVENT="workflow_dispatch",
+            EXPECTED_HEAD_SHA="",
+            PR_NUMBER="",
+            BASE_REF="dev",
+            PINNED_BASE_SHA="",
+            EXPECTED_MERGE_TREE="",
+            REF_NAME="task/CALL-TEST",
+            HEAD_SHA=pr_head,
+        )
+        env.update(env_overrides)
+        return subprocess.run(
+            ["bash", "-eu", "-c", prep_step["run"]],
+            cwd=work,
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=15,
+        )
+
+    _git(work, "checkout", "--detach", pr_head)
+    r_call = _run_step(
+        EVENT="workflow_call",
+        EXPECTED_HEAD_SHA=pr_head,
+        PR_NUMBER="55",
+        PINNED_BASE_SHA=pinned["base_sha"],
+        EXPECTED_MERGE_TREE=pinned["merge_tree"],
+    )
+    assert r_call.returncode == 0, r_call.stderr
+
+    # GitHub Actions may pass the caller's event_name ('workflow_dispatch') into a
+    # reusable workflow; pinned_base_sha / expected_merge_tree still force the
+    # --require-pinned-base workflow_call path without calling gh api.
+    _git(work, "checkout", "--detach", pr_head)
+    r_call_as_dispatch = _run_step(
+        EVENT="workflow_dispatch",
+        EXPECTED_HEAD_SHA=pr_head,
+        PR_NUMBER="55",
+        PINNED_BASE_SHA=pinned["base_sha"],
+        EXPECTED_MERGE_TREE=pinned["merge_tree"],
+    )
+    assert r_call_as_dispatch.returncode == 0, r_call_as_dispatch.stderr
+
+    # Pinned base without expected_merge_tree must fail closed.
+    _git(work, "checkout", "--detach", pr_head)
+    r_call_missing_tree = _run_step(
+        EVENT="workflow_dispatch",
+        EXPECTED_HEAD_SHA=pr_head,
+        PR_NUMBER="55",
+        PINNED_BASE_SHA=pinned["base_sha"],
+        EXPECTED_MERGE_TREE="",
+    )
+    assert r_call_missing_tree.returncode != 0
+
+    _git(work, "checkout", "--detach", pr_head)
+    r_manual_empty = _run_step(EVENT="workflow_dispatch")
+    assert r_manual_empty.returncode == 0, r_manual_empty.stderr
+    assert "without PR inputs" in r_manual_empty.stdout
+
+    r_manual_sha_ok = _run_step(EVENT="workflow_dispatch", EXPECTED_HEAD_SHA=pr_head)
+    assert r_manual_sha_ok.returncode == 0, r_manual_sha_ok.stderr
+
+    r_manual_sha_bad = _run_step(EVENT="workflow_dispatch", EXPECTED_HEAD_SHA="a" * 40)
+    assert r_manual_sha_bad.returncode != 0

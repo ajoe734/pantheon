@@ -251,7 +251,7 @@ def branch_jobs() -> dict:
 
 def test_every_branch_ci_job_is_classified(branch_jobs):
     assert set(branch_jobs) == (REQUIRED_UNGUARDED | TEST_JOBS_AFTER_GATES | TEST_JOBS_WITHOUT_GATES
-                                | {"prepare-merge", "docs-only", "service-suites", "smoke"})
+                                | {"prepare-merge", "persona-owner-contract", "docs-only", "service-suites", "smoke"})
 
 
 def test_required_trailer_and_mirror_checks_always_run(branch_jobs):
@@ -362,7 +362,7 @@ def run_aggregator(branch_jobs, leg_results: str, docs_only: str) -> int:
 def test_service_suites_accepts_skipped_legs_only_for_docs_only(branch_jobs):
     spec = branch_jobs["service-suites"]
     assert spec["if"] == "${{ always() }}"
-    legs = set(spec["needs"]) - {"docs-only"}
+    legs = set(spec["needs"]) - {"docs-only", "prepare-merge", "persona-owner-contract"}
     leg_expr = spec["steps"][0]["env"]["LEG_RESULTS"]
     assert {f"${{{{ needs.{leg}.result }}}}" for leg in legs} <= set(re.findall(r"\$\{\{[^}]+\}\}", leg_expr))
     assert "needs.*" not in leg_expr and "docs-only.result" not in leg_expr
@@ -399,7 +399,7 @@ def test_service_suites_fails_when_any_required_leg_does_not_succeed(branch_jobs
     assert leg in spec["needs"]
     leg_expr = spec["steps"][0]["env"]["LEG_RESULTS"]
     names = re.findall(r"needs\.([\w-]+)\.result", leg_expr)
-    assert sorted(names) == sorted(set(spec["needs"]) - {"docs-only"})
+    assert sorted(names) == sorted(set(spec["needs"]) - {"docs-only", "prepare-merge", "persona-owner-contract"})
     results = " ".join(result if name == leg else "success" for name in names)
     assert run_aggregator(branch_jobs, results, docs_only) == 1
     assert run_aggregator(branch_jobs, " ".join("success" for _ in names), docs_only) == 0
@@ -420,7 +420,7 @@ def test_prepare_merge_failure_fails_service_suites_and_blocks_old_workflow_gree
     assert "prepare-merge" in docs_job["needs"]
     assert "always()" not in docs_job.get("if", "")
 
-    service_legs = sorted(set(branch_jobs["service-suites"]["needs"]) - {"docs-only"})
+    service_legs = sorted(set(branch_jobs["service-suites"]["needs"]) - {"docs-only", "prepare-merge", "persona-owner-contract"})
     assert len(service_legs) == 8
     failed_pin = {
         "prepare-merge": "failure",
@@ -432,3 +432,43 @@ def test_prepare_merge_failure_fails_service_suites_and_blocks_old_workflow_gree
         assert evaluate(branch_jobs[leg]["if"], failed_pin, "") is False, leg
 
     assert run_aggregator(branch_jobs, " ".join(["skipped"] * len(service_legs)), "") == 1
+
+
+@pytest.mark.parametrize(
+    "event_name,pr_number,prepare_result,matched,contract_result,expected_rc",
+    [
+        ("workflow_dispatch", "9399", "success", "true", "success", 0),
+        ("workflow_dispatch", "9399", "success", "true", "failure", 1),
+        ("workflow_dispatch", "9399", "success", "true", "cancelled", 1),
+        ("workflow_dispatch", "9399", "success", "true", "skipped", 1),
+        ("workflow_dispatch", "9399", "success", "true", "", 1),
+        ("workflow_dispatch", "9399", "success", "false", "skipped", 0),
+        ("workflow_dispatch", "9399", "success", "false", "success", 0),
+        ("workflow_dispatch", "9399", "success", "false", "failure", 1),
+        ("workflow_dispatch", "9399", "success", "", "skipped", 1),
+        ("workflow_dispatch", "9399", "success", "maybe", "skipped", 1),
+        ("workflow_dispatch", "9399", "failure", "false", "skipped", 1),
+        ("push", "", "success", "", "skipped", 0),
+        ("push", "", "success", "", "failure", 1),
+        ("pull_request", "", "success", "", "skipped", 0),
+        ("workflow_dispatch", "", "success", "", "skipped", 0),
+    ],
+)
+def test_service_suites_enforces_persona_owner_contract_step_when_matched(
+    branch_jobs, event_name, pr_number, prepare_result, matched, contract_result, expected_rc
+):
+    step = next(
+        s
+        for s in branch_jobs["service-suites"]["steps"]
+        if s.get("name") == "Require Persona Owner Contract when path-matched"
+    )
+    env = {
+        "EVENT_NAME": event_name,
+        "PR_NUMBER": pr_number,
+        "PREPARE_RESULT": prepare_result,
+        "MATCHED": matched,
+        "CONTRACT_RESULT": contract_result,
+        "PATH": "/usr/bin:/bin",
+    }
+    rc = subprocess.run(["bash", "-c", step["run"]], env=env, capture_output=True).returncode
+    assert rc == expected_rc

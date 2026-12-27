@@ -208,7 +208,8 @@ if [[ $cmd == "$FAIL" ]]; then exit 42; fi
     gate = JOBS["service-suites"]
     assert gate["name"] == "Service suites" and PG_JOB in gate["needs"]
     results = ["failure" if leg == PG_JOB and (setup_rc or suite_rc) else "success"
-               for leg in gate["needs"] if leg != "docs-only"]
+               for leg in gate["needs"]
+               if leg not in {"docs-only", "prepare-merge", "persona-owner-contract"}]
     assert run_aggregator(JOBS, " ".join(results), "") == int(bool(failure))
 
 

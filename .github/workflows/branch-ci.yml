@@ -93,6 +93,7 @@ jobs:
     outputs:
       base_sha: ${{ steps.pin.outputs.base_sha }}
       merge_tree: ${{ steps.pin.outputs.merge_tree }}
+      persona_owner_contract_matched: ${{ steps.pin.outputs.persona_owner_contract_matched }}
     steps:
       - name: Checkout
         if: github.event_name == 'workflow_dispatch' && inputs.pr_number != ''
@@ -122,6 +123,7 @@ jobs:
             --repo "$REPO" \
             --pin-base \
             --workflow-path .github/workflows/branch-ci.yml \
+            --persona-contract-workflow-path .github/workflows/persona-owner-contract.yml \
             --github-output "$GITHUB_OUTPUT"
 
   trailers:
@@ -1552,6 +1554,27 @@ jobs:
           # per-file/batch timeout stays at 600s.
           python3 scripts/ci_test_inventory.py run-shard --shard ${{ matrix.shard }} --of 3 --jobs 4 --batch-size 10 --timeout 600
 
+  # Reusable workflow call executing Persona Owner Contract post-approval on
+  # the exact pinned merged PR tree when any of its 39 path patterns match.
+  persona-owner-contract:
+    name: Persona Owner Contract
+    needs:
+      - prepare-merge
+      - trailers
+      - generated-files
+    if: >-
+      ${{ !cancelled() && github.event_name == 'workflow_dispatch' && inputs.pr_number != ''
+      && needs.prepare-merge.result == 'success' && needs.trailers.result == 'success'
+      && needs.generated-files.result == 'success'
+      && needs.prepare-merge.outputs.persona_owner_contract_matched == 'true' }}
+    uses: ./.github/workflows/persona-owner-contract.yml
+    with:
+      expected_head_sha: ${{ inputs.expected_head_sha }}
+      pr_number: ${{ inputs.pr_number }}
+      base_ref: ${{ inputs.base_ref || 'dev' }}
+      pinned_base_sha: ${{ needs.prepare-merge.outputs.base_sha }}
+      expected_merge_tree: ${{ needs.prepare-merge.outputs.merge_tree }}
+
   # Aggregator: keeps the required check name "Service suites" stable for
   # branch protection and .orchestrator/config.json required_status_checks.
   service-suites:
@@ -1560,6 +1583,8 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     needs:
+      - prepare-merge
+      - persona-owner-contract
       - service-suites-postgres
       - service-suites-heavy
       - service-suites-runtime
@@ -1591,6 +1616,36 @@ jobs:
             [[ "$DOCS_ONLY" == "true" && "$r" == "skipped" ]] && continue
             echo "a Service suites leg did not succeed"; exit 1
           done
+      - name: Require Persona Owner Contract when path-matched
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          PR_NUMBER: ${{ inputs.pr_number || '' }}
+          PREPARE_RESULT: ${{ needs.prepare-merge.result }}
+          MATCHED: ${{ needs.prepare-merge.outputs.persona_owner_contract_matched }}
+          CONTRACT_RESULT: ${{ needs.persona-owner-contract.result }}
+        run: |
+          echo "persona-owner-contract check: event=${EVENT_NAME} pr=${PR_NUMBER:-none} prepare=${PREPARE_RESULT:-missing} matched=${MATCHED:-missing} contract=${CONTRACT_RESULT:-missing}"
+          if [[ "$EVENT_NAME" == "workflow_dispatch" && -n "$PR_NUMBER" ]]; then
+            if [[ "$PREPARE_RESULT" != "success" ]]; then
+              echo "prepare-merge did not succeed; refusing to pass Service suites"; exit 1
+            fi
+            if [[ "$MATCHED" != "true" && "$MATCHED" != "false" ]]; then
+              echo "persona_owner_contract_matched output missing or invalid: ${MATCHED:-<empty>}"; exit 1
+            fi
+            if [[ "$MATCHED" == "true" ]]; then
+              if [[ "$CONTRACT_RESULT" != "success" ]]; then
+                echo "Persona Owner Contract was path-matched but did not succeed (result=${CONTRACT_RESULT:-<empty>})"; exit 1
+              fi
+            else
+              if [[ "$CONTRACT_RESULT" != "skipped" && "$CONTRACT_RESULT" != "success" ]]; then
+                echo "Persona Owner Contract returned unexpected non-skipped result (result=${CONTRACT_RESULT:-<empty>})"; exit 1
+              fi
+            fi
+          else
+            if [[ "$CONTRACT_RESULT" != "skipped" && "$CONTRACT_RESULT" != "success" ]]; then
+              echo "Persona Owner Contract returned unexpected result on non-PR event (result=${CONTRACT_RESULT:-<empty>})"; exit 1
+            fi
+          fi
 
   # Own job (and venv) so the research dependency set (QuantLib, mlflow,
   # vectorbt, each pinned by its own requirements file) never shares an

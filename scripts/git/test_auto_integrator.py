@@ -3298,7 +3298,12 @@ class CheckClassifierTests(unittest.TestCase):
         # Every required Service suites leg uses explicit !cancelled() and empty-output fail-open.
         service_suites = jobs["service-suites"]
         self.assertEqual(service_suites.get("if"), "${{ always() }}")
-        leg_ids = [n for n in service_suites["needs"] if n != "docs-only"]
+        self.assertIn("persona-owner-contract", service_suites["needs"])
+        leg_ids = [
+            n
+            for n in service_suites["needs"]
+            if n not in {"docs-only", "prepare-merge", "persona-owner-contract"}
+        ]
         self.assertTrue(leg_ids)
         for leg_id in leg_ids:
             cond = str(jobs[leg_id].get("if") or "")
@@ -9190,6 +9195,150 @@ class FullCiPostApprovalDispatchTests(unittest.TestCase):
                     )
                 self.assertEqual(ctx.exception.reason, "final-ci-not-green")
                 self.assertTrue(ctx.exception.waiting)
+
+    def test_persona_owner_contract_waiting_failure_drift_and_repush(self) -> None:
+        from datetime import datetime, timedelta, timezone
+
+        ts = lambda age_m: (
+            (datetime.now(timezone.utc) - timedelta(minutes=age_m))
+            .isoformat()
+            .replace("+00:00", "Z")
+        )
+        candidate, base_pr, gate, cfg = self._pr777_fixture(task_id="T-POC-GATE")
+
+        # 1. Active Persona Owner Contract check (queued / in_progress) waits without ci-red.
+        for state in ("QUEUED", "IN_PROGRESS"):
+            with self.subTest(waiting_state=state):
+                pr_waiting = {
+                    **base_pr,
+                    "statusCheckRollup": self._fast_only_rollup()
+                    + [
+                        {
+                            "__typename": "CheckRun",
+                            "name": "Persona Owner Contract / Persona provisioning owner contracts",
+                            "workflowName": "Branch CI Gate",
+                            "status": state,
+                            "conclusion": None,
+                            "isRequired": False,
+                        }
+                    ],
+                }
+                self.assertTrue(auto_integrator.has_full_ci_check_in_rollup(pr_waiting["statusCheckRollup"]))
+                runner = FakeRunner(
+                    pr=pr_waiting,
+                    branch_ci_runs=[
+                        {
+                            "id": 77760,
+                            "event": "workflow_dispatch",
+                            "head_sha": APPROVED_HEAD,
+                            "head_branch": "task/T-POC-GATE",
+                            "display_title": f"Branch CI Gate PR#777 {APPROVED_HEAD}",
+                            "status": "in_progress",
+                            "conclusion": None,
+                            "created_at": ts(10),
+                        }
+                    ],
+                )
+                with mock.patch.object(auto_integrator, "open_unblock_task") as open_unblock:
+                    res = auto_integrator.integrate_candidate(
+                        candidate, auto_integrator.Settings(), runner, execute=True, open_unblock=True, gate=gate, config=cfg
+                    )
+                self.assertEqual(res.action, "waiting")
+                open_unblock.assert_not_called()
+                self.assertEqual(runner.branch_ci_dispatches, [])
+
+        # 2. Failed Persona Owner Contract (with or without failed Service suites) -> ci-red.
+        for extra in (
+            [],
+            [{"__typename": "CheckRun", "name": "Service suites", "workflowName": "Branch CI Gate", "status": "COMPLETED", "conclusion": "FAILURE", "isRequired": True}],
+        ):
+            with self.subTest(extra_checks=len(extra)):
+                pr_failed = {
+                    **base_pr,
+                    "statusCheckRollup": self._fast_only_rollup()
+                    + [
+                        {
+                            "__typename": "CheckRun",
+                            "name": "Persona Owner Contract / Persona provisioning owner contracts",
+                            "workflowName": "Branch CI Gate",
+                            "status": "COMPLETED",
+                            "conclusion": "FAILURE",
+                            "isRequired": False,
+                        },
+                        *extra,
+                    ],
+                }
+                runner = FakeRunner(pr=pr_failed, branch_ci_runs=[])
+                with mock.patch.object(auto_integrator, "open_unblock_task", return_value="UNBLOCK-POC") as open_unblock:
+                    res = auto_integrator.integrate_candidate(
+                        candidate, auto_integrator.Settings(), runner, execute=True, open_unblock=True, gate=gate, config=cfg
+                    )
+                self.assertEqual(res.action, "blocked")
+                open_unblock.assert_called_once()
+                self.assertEqual(open_unblock.call_args.args[1], "ci-red")
+
+        # 3. Pin dispatch merge base failure (e.g. persona-owner-contract.yml drift) -> ci-red with refresh guidance.
+        pr_drift = {
+            **base_pr,
+            "statusCheckRollup": self._fast_only_rollup()
+            + [
+                {
+                    "__typename": "CheckRun",
+                    "name": "Pin dispatch merge base",
+                    "workflowName": "Branch CI Gate",
+                    "status": "COMPLETED",
+                    "conclusion": "FAILURE",
+                    "isRequired": False,
+                },
+                {
+                    "__typename": "CheckRun",
+                    "name": "Service suites",
+                    "workflowName": "Branch CI Gate",
+                    "status": "COMPLETED",
+                    "conclusion": "FAILURE",
+                    "isRequired": True,
+                },
+            ],
+        }
+        drift_runner = FakeRunner(pr=pr_drift, branch_ci_runs=[])
+        with mock.patch.object(auto_integrator, "open_unblock_task", return_value="UNBLOCK-DRIFT") as open_unblock:
+            drift_res = auto_integrator.integrate_candidate(
+                candidate, auto_integrator.Settings(), drift_runner, execute=True, open_unblock=True, gate=gate, config=cfg
+            )
+        self.assertEqual(drift_res.action, "blocked")
+        self.assertIn("persona-owner-contract.yml", drift_res.detail)
+        open_unblock.assert_called_once()
+        self.assertEqual(open_unblock.call_args.args[1], "ci-red")
+
+        # 4. Re-push (new head SHA after approval) invalidates prior approval and full CI run.
+        new_head = "9" * 40
+        pr_repush = {
+            **base_pr,
+            "headRefOid": new_head,
+            "statusCheckRollup": self._fast_only_rollup(),
+        }
+        repush_runner = FakeRunner(
+            pr=pr_repush,
+            branch_ci_runs=[
+                {
+                    "id": 77761,
+                    "event": "workflow_dispatch",
+                    "head_sha": APPROVED_HEAD,
+                    "head_branch": "task/T-POC-GATE",
+                    "display_title": f"Branch CI Gate PR#777 {APPROVED_HEAD}",
+                    "status": "completed",
+                    "conclusion": "success",
+                    "created_at": ts(20),
+                    "updated_at": ts(10),
+                }
+            ],
+        )
+        repush_res = auto_integrator.integrate_candidate(
+            candidate, auto_integrator.Settings(), repush_runner, execute=True, open_unblock=False, gate=gate, config=cfg
+        )
+        self.assertEqual(repush_res.action, "blocked")
+        self.assertIn("review-before-merge", repush_res.detail)
+        self.assertEqual(repush_runner.branch_ci_dispatches, [])
 
 
 if __name__ == "__main__":

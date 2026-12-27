@@ -20,7 +20,7 @@ import re
 import subprocess
 import sys
 from pathlib import Path
-from typing import Any, Callable, Mapping
+from typing import Any, Callable, Mapping, Sequence
 
 import yaml
 
@@ -28,6 +28,51 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 OID_RE = re.compile(r"^[0-9a-f]{40}$")
 SAFE_REF_RE = re.compile(r"^[A-Za-z0-9._/-]+$")
 DEFAULT_DISPATCH_WORKFLOW_PATH = ".github/workflows/branch-ci.yml"
+PERSONA_OWNER_CONTRACT_WORKFLOW_PATH = ".github/workflows/persona-owner-contract.yml"
+# Exact 39-entry path filter migrated from .github/workflows/persona-owner-contract.yml
+# pull_request.paths so post-approval Branch CI Gate calls the contract workflow on the
+# exact same PR-changed paths against the pinned merged tree.
+PERSONA_OWNER_CONTRACT_PATHS: tuple[str, ...] = (
+    "services/persona/**",
+    "services/capital/**",
+    "services/deployment/**",
+    "services/governance/**",
+    "services/registry/**",
+    "services/runtime-manager/**",
+    "services/control-plane/governance/**",
+    "services/service_token_file.py",
+    "services/dev-paper-principal-issuer/**",
+    "scripts/*dev_paper_principal*.py",
+    "scripts/test_governance_runtime_image.py",
+    "scripts/test_dev_deployment_tenant.py",
+    "scripts/dev_release_artifacts.py",
+    "scripts/test_dev_release_artifacts.py",
+    "scripts/dev_release_artifact_driver.py",
+    "scripts/test_dev_release_artifact_driver.py",
+    "scripts/capture_dev_artifact_baseline.py",
+    "scripts/test_capture_dev_artifact_baseline.py",
+    "scripts/dev_candidate_receipt.py",
+    "scripts/test_dev_candidate_receipt.py",
+    "scripts/dev_remote_guarded_exec.py",
+    "scripts/dev_remote_watchdog.py",
+    "scripts/test_dev_remote_guarded_exec.py",
+    "scripts/fetch_dev_artifact_evidence.py",
+    "scripts/test_fetch_dev_artifact_evidence.py",
+    "scripts/dev_artifact_compensation_evidence.py",
+    "scripts/compensate_cross_repo_release.sh",
+    "scripts/test_dev_artifact_compensation_evidence.py",
+    "scripts/test_deploy_nonprod_artifact_restore.py",
+    "scripts/test_nonprod_dev_artifact_workflow.py",
+    "scripts/run_dev_paper_baseline_with_diagnostics.sh",
+    "scripts/test_dev_paper_release_stimulus.py",
+    "docker-compose.yml",
+    "docker-compose.control.yml",
+    "scripts/deploy_nonprod_vm.sh",
+    ".github/workflows/nonprod-deploy.yml",
+    "services/control-plane/bff/**",
+    "tests/persona_capital_write_owner/**",
+    ".github/workflows/persona-owner-contract.yml",
+)
 VALID_WORKFLOW_MODES = frozenset({"100644", "100755"})
 
 
@@ -225,6 +270,97 @@ def _git_workflow_blob(root: Path, rev: str, workflow_path: str) -> tuple[str, s
             f"{mode} {obj_type} {oid} {path}"
         )
     return mode, oid_lower
+
+
+def _compile_github_path_pattern(pattern: str) -> re.Pattern[str]:
+    """Compile a GitHub Actions ``paths:`` glob without letting ``*`` cross ``/``."""
+    parts: list[str] = ["^"]
+    idx = 0
+    length = len(pattern)
+    while idx < length:
+        if pattern[idx : idx + 3] == "/**" and idx + 3 == length:
+            parts.append("/.+")
+            idx += 3
+        elif pattern[idx : idx + 3] == "**/":
+            parts.append("(?:.+/)?")
+            idx += 3
+        elif pattern[idx : idx + 2] == "**":
+            parts.append(".*")
+            idx += 2
+        elif pattern[idx] == "*":
+            parts.append("[^/]*")
+            idx += 1
+        elif pattern[idx] == "?":
+            parts.append("[^/]")
+            idx += 1
+        else:
+            parts.append(re.escape(pattern[idx]))
+            idx += 1
+    parts.append("$")
+    return re.compile("".join(parts))
+
+
+_COMPILED_PERSONA_OWNER_CONTRACT_PATTERNS: tuple[re.Pattern[str], ...] = tuple(
+    _compile_github_path_pattern(pat) for pat in PERSONA_OWNER_CONTRACT_PATHS
+)
+
+
+def match_persona_owner_contract_paths(
+    paths: Sequence[str],
+    patterns: Sequence[str] = PERSONA_OWNER_CONTRACT_PATHS,
+) -> list[str]:
+    """Return sorted unique paths matching any GitHub Actions path pattern."""
+    compiled = (
+        _COMPILED_PERSONA_OWNER_CONTRACT_PATTERNS
+        if tuple(patterns) == PERSONA_OWNER_CONTRACT_PATHS
+        else tuple(_compile_github_path_pattern(pat) for pat in patterns)
+    )
+    matched: list[str] = []
+    seen: set[str] = set()
+    for raw_path in paths:
+        norm = str(raw_path or "")
+        while norm.startswith("./"):
+            norm = norm[2:]
+        if not norm or norm in seen:
+            continue
+        if any(regex.match(norm) for regex in compiled):
+            seen.add(norm)
+            matched.append(norm)
+    return sorted(matched)
+
+
+def _pr_diff_paths(root: Path, base_rev: str, head_rev: str) -> list[str]:
+    """Return all added/modified/deleted/type-changed paths between base and head."""
+    raw_diff = subprocess.run(
+        ["git", "-C", str(root), "diff", "--name-status", "--no-renames", "-z", base_rev, head_rev],
+        capture_output=True,
+        check=False,
+    )
+    if raw_diff.returncode != 0:
+        detail = (raw_diff.stderr or raw_diff.stdout).decode("utf-8", errors="replace").strip()
+        raise RuntimeError(f"git diff --name-status --no-renames -z {base_rev} {head_rev}: {detail}")
+    tokens = [tok.decode("utf-8", errors="surrogateescape") for tok in raw_diff.stdout.split(b"\x00")]
+    if tokens and tokens[-1] == "":
+        tokens.pop()
+    paths: list[str] = []
+    idx = 0
+    while idx < len(tokens):
+        status = tokens[idx]
+        idx += 1
+        if not status:
+            continue
+        if status.startswith(("R", "C")):
+            if idx + 1 >= len(tokens):
+                break
+            paths.append(tokens[idx])
+            paths.append(tokens[idx + 1])
+            idx += 2
+        else:
+            if idx >= len(tokens):
+                break
+            paths.append(tokens[idx])
+            idx += 1
+    return sorted(dict.fromkeys(paths))
 
 
 def resolve_changed_files(
@@ -487,6 +623,7 @@ def prepare_dispatch_merge(
     expected_merge_tree: str = "",
     require_pinned_base: bool = False,
     workflow_path: str = DEFAULT_DISPATCH_WORKFLOW_PATH,
+    persona_contract_workflow_path: str = "",
     github_output: str = "",
     update_submodules: bool = False,
     root: Path = REPO_ROOT,
@@ -495,7 +632,14 @@ def prepare_dispatch_merge(
     """Prepare a detached merge commit ``[base_tip, expected_head_sha]``."""
     event_name = str(event or "").strip()
     pr_num = str(pr_number or "").strip()
-    if event_name != "workflow_dispatch" or not pr_num:
+    if event_name == "workflow_call":
+        if not pr_num:
+            raise ValueError("pr_number is required for workflow_call merge preparation")
+        if not str(expected_head_sha or "").strip():
+            raise ValueError(
+                "expected_head_sha is required for workflow_call merge preparation"
+            )
+    elif event_name != "workflow_dispatch" or not pr_num:
         return {"merged": False, "reason": "not a PR workflow_dispatch"}
 
     head_sha = str(expected_head_sha or "").strip().lower()
@@ -508,6 +652,11 @@ def prepare_dispatch_merge(
     if safe_base != "dev":
         raise ValueError(f"PR workflow_dispatch base_ref must be 'dev', got {base_ref!r}")
     cleaned_workflow_path = _validate_safe_workflow_path(workflow_path)
+    cleaned_persona_wf = (
+        _validate_safe_workflow_path(persona_contract_workflow_path)
+        if str(persona_contract_workflow_path or "").strip()
+        else ""
+    )
 
     if github_sha:
         gh_sha = str(github_sha).strip().lower()
@@ -632,16 +781,38 @@ def prepare_dispatch_merge(
             f"(merge or rebase), push a new head, and re-handoff for independent review."
         )
 
+    persona_matched: bool | None = None
+    persona_matched_paths: list[str] = []
+    if cleaned_persona_wf:
+        pr_changed = _pr_diff_paths(root, base_tip, "HEAD")
+        persona_matched_paths = match_persona_owner_contract_paths(pr_changed)
+        persona_matched = bool(persona_matched_paths)
+        if persona_matched:
+            p_head_mode, p_head_oid = _git_workflow_blob(root, head_sha, cleaned_persona_wf)
+            p_merged_mode, p_merged_oid = _git_workflow_blob(root, "HEAD", cleaned_persona_wf)
+            if (p_head_mode, p_head_oid) != (p_merged_mode, p_merged_oid):
+                raise RuntimeError(
+                    f"workflow drift for PR #{pr_num}: {cleaned_persona_wf} at head "
+                    f"{head_sha[:12]} ({p_head_mode}:{p_head_oid[:12]}) differs from merged "
+                    f"tree {merge_tree[:12]} against {safe_base} {base_tip[:12]} "
+                    f"({p_merged_mode}:{p_merged_oid[:12]}); GitHub Actions loaded the head "
+                    f"workflow definition and cannot run updated {safe_base} workflow "
+                    f"jobs/steps/timeouts. Refresh the PR branch from origin/{safe_base} "
+                    f"(merge or rebase), push a new head, and re-handoff for independent review."
+                )
+
     if update_submodules and (root / ".gitmodules").is_file():
         _git(root, "submodule", "update", "--init", "--recursive")
 
     if github_output:
-        _write_github_output(
-            github_output,
-            {"base_sha": base_tip, "merge_tree": merge_tree},
-        )
+        output_fields = {"base_sha": base_tip, "merge_tree": merge_tree}
+        if persona_matched is not None:
+            output_fields["persona_owner_contract_matched"] = (
+                "true" if persona_matched else "false"
+            )
+        _write_github_output(github_output, output_fields)
 
-    return {
+    result: dict[str, Any] = {
         "merged": True,
         "pr_number": pr_int,
         "base_ref": safe_base,
@@ -654,6 +825,10 @@ def prepare_dispatch_merge(
         "workflow_blob": merged_wf_oid,
         "parents": parents,
     }
+    if persona_matched is not None:
+        result["persona_owner_contract_matched"] = persona_matched
+        result["persona_owner_contract_matched_paths"] = persona_matched_paths
+    return result
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -684,6 +859,7 @@ def build_parser() -> argparse.ArgumentParser:
     merge_p.add_argument("--expected-merge-tree", default="")
     merge_p.add_argument("--require-pinned-base", action="store_true")
     merge_p.add_argument("--workflow-path", default=DEFAULT_DISPATCH_WORKFLOW_PATH)
+    merge_p.add_argument("--persona-contract-workflow-path", default="")
     merge_p.add_argument("--github-output", default="")
     merge_p.add_argument("--update-submodules", action="store_true")
     merge_p.add_argument("--repo-root", default=str(REPO_ROOT))
@@ -712,6 +888,7 @@ def main(argv: list[str] | None = None) -> int:
                 expected_merge_tree=args.expected_merge_tree,
                 require_pinned_base=bool(args.require_pinned_base),
                 workflow_path=args.workflow_path,
+                persona_contract_workflow_path=args.persona_contract_workflow_path,
                 github_output=args.github_output,
                 update_submodules=bool(args.update_submodules),
                 root=Path(args.repo_root),
