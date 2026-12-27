@@ -162,17 +162,17 @@
     {
       "command": ".venv-pantheon/bin/python3 -m pytest -q acceptance/test_meeting_action_followthrough.py",
       "exit_code": 0,
-      "summary": "408 passed in 70.31s (0:01:10) (adds 41 regressions covering explicit plan.note identity fields across fixture/owner-formula IDs and missing return-source unavailable vs violation separation over the 367-test baseline)"
+      "summary": "408 passed in 65.02s (0:01:05) on merged origin/dev b9672a7477 (unchanged source/test SHA-256 vs approved head aef925a627; adds 41 regressions over the 367-test baseline)"
     },
     {
       "command": ".venv-pantheon/bin/python3 -m pytest -v <AC2>/test_declared_binding.py <AC2>/test_submissions_receipt.py <AC2>/test_review_versions.py <AC2>/test_flow_events.py <AC2>/test_chain_scope.py <AC2>/test_second_human.py",
       "exit_code": 0,
-      "summary": "78 passed, 1 warning in 20.88s (16/16 test_declared_binding.py + 10/10 test_submissions_receipt.py + 10/10 test_review_versions.py + 15/15 test_flow_events.py + 14/14 test_chain_scope.py + 13/13 test_second_human.py from check-20261226-PyhrFe70; warning is pre-existing PytestCacheWarning on read-only directory)"
+      "summary": "78 passed, 1 warning in 20.00s on merged origin/dev b9672a7477 (16/16 test_declared_binding.py + 10/10 test_submissions_receipt.py + 10/10 test_review_versions.py + 15/15 test_flow_events.py + 14/14 test_chain_scope.py + 13/13 test_second_human.py from check-20261226-PyhrFe70; warning is pre-existing PytestCacheWarning on read-only directory)"
     },
     {
       "command": ".venv-pantheon/bin/python3 -m pytest -q --disable-warnings services/control-plane/bff/tests/test_meeting_action_human_response.py",
       "exit_code": 0,
-      "summary": "187 passed, 3 skipped, 3 warnings in 93.54s (0:01:33); skips are pre-existing optional dependencies"
+      "summary": "187 passed, 3 skipped, 3 warnings in 124.76s (0:02:04) on merged origin/dev b9672a7477; skips are pre-existing optional dependencies"
     },
     {
       "command": "python3 scripts/check_storage_manifest.py && git diff --check",
@@ -182,7 +182,7 @@
     {
       "command": "python3 scripts/git/diff_budget.py --base origin/dev --head HEAD",
       "exit_code": 0,
-      "summary": "Verified after merge of origin/dev (0e15db92e5) and final commit; evidence.json remains well below the 400-line cap."
+      "summary": "Verified after merge of origin/dev (b9672a7477) and final commit; evidence.json remains well below the 400-line cap."
     },
     {
       "command": "RESEARCH_MEETING_TEST_DSN=<disposable-pg16> timeout 600s .venv-pantheon/bin/python3 -m pytest -q -s --disable-warnings services/research/tests/test_meeting_action_tickets.py",
@@ -215,6 +215,11 @@
       "class": "RC3 WP3.1",
       "owner": "Existing storage retention work package",
       "finding": "Existing full research_tickets / research_notes tables have no global retention/count cap; this change adds zero new writers and retains all existing per-ticket and response caps."
+    },
+    {
+      "class": "CI / Test sweep (shard 1) wall-clock flake (outside RC2 WP2.3 task scope)",
+      "owner": "CI / market-refresh test suite owner (outside this task scope)",
+      "finding": "Branch CI Gate run 52058617669 job 161003801806 (Test sweep (shard 1)) passed 331/332 test files; sole failure was scripts/test_dev_tw_market_refresh.py TIMEOUT after 600s (600.1s), which PR #9405 does not modify. Identical 600s timeout occurred on unrelated PR run 52058828540 job 160984241955 (task/OPS-HEALTH-REFRESH-AFTER-PRUNE-20261227), while passing run 52057402819 completed scripts/test_dev_tw_market_refresh.py in 460.8s (297 passed)."
     }
   ],
   "review_reopen_response": {
@@ -262,6 +267,12 @@
         "reviewer": "Codex2",
         "finding": "AC2 P1: _verify_plan_note ignored explicit meeting_ticket_id, idempotency_key, tenant_id, and actor_id conflicts on plan.note (12/16 test_declared_binding.py cases failed). P2: check_return_sources turned unavailable results from _verify_plan_note into return_source_note_unbound violations even when no explicit contradiction existed.",
         "resolution": "Added _PLAN_NOTE_KEYS and explicit identity validation in _verify_plan_note() (before storage lookup, rejecting unsupported keys and non-empty-string mismatches on meeting_ticket_id, idempotency_key, tenant_id, and actor_id while preserving legacy omission). Updated check_return_sources() to accept optional unavailable (preserving 4-arg compatibility and wired from check_chain) so missing owner notes report Research:evidence_notes:{tid}:{nid} as unavailable without return_source_note_unbound and stay accessible_in_observe, while explicit contradictions remain violations. Added 41 regressions (36 fixture/owner-formula explicit-identity CLI cases + 4 return-source missing-note CLI cases + 1 direct missing-receipt test); all 78 external AC2 checks pass."
+      },
+      {
+        "reopened_head_sha": "aef925a6273e6c4497b2d15dc96a8b558367ca09",
+        "reviewer": "Human/Ops (auto-integrator ci-red return)",
+        "finding": "Branch CI Gate run 52058617669 job 161003801806 (Test sweep (shard 1)) passed 331/332 test files and failed solely on unrelated scripts/test_dev_tw_market_refresh.py TIMEOUT after 600s (600.1s). Same 600s timeout occurred on unrelated PR run 52058828540 job 160984241955; passing run 52057402819 took 460.8s. PR #9405 already had Codex2 approval and Pantheon canonical review gate SUCCESS.",
+        "resolution": "Merged latest origin/dev (b9672a7477) cleanly with zero conflicts and zero product/test code changes (all 5 source/test/probe SHA-256 unchanged from approved head aef925a627), re-verified all deterministic checks on the refreshed base, recorded the shard-1 timeout as an out-of-scope residual finding, and resubmitted the fresh head for exact-head review and clean CI."
       }
     ]
   }
