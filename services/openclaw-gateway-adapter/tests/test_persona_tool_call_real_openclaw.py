@@ -18,6 +18,7 @@ import pytest
 from fastapi import FastAPI
 from fastapi.responses import StreamingResponse
 
+from integrations.openclaw import persona_agent_sync as sync
 from integrations.openclaw.persona_agent_sync import (
     PERSONA_NATIVE_AGENT_TOOL_PROFILE,
     TOP_LEVEL_TOOL_SEARCH,
@@ -39,6 +40,7 @@ from services.persona.persona_cycle_controller import PersonaCycleController, To
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import main as adapter  # noqa: E402
+import persona_tool_broker as ptb  # noqa: E402
 from persona_tool_broker import BrokerConfig, PersonaToolBroker, http_memory_get  # noqa: E402
 
 AGENT = "persona-alpha"
@@ -156,11 +158,14 @@ def plugin(tmp_path):
     shutil.copytree(build / "dist" / "src", extension / "dist" / "src")
     for manifest in ("package.json", "openclaw.plugin.json"):
         shutil.copy2(build / manifest, extension / manifest)
+    # Only fixture assets are mounted. The image runs as a different uid under worker umask 077.
+    for path in (extension, *extension.rglob("*")):
+        path.chmod(0o755 if path.is_dir() else 0o644)
     return extension
 
 
 @contextmanager
-def _gateway(plugin, agents, model_url, broker_url, broker_token):
+def _gateway(plugin, agents, model_url, broker_url, broker_token, *, servers=None):
     port = _free_port()
     url = f"http://127.0.0.1:{port}"
     token = uuid.uuid4().hex
@@ -173,8 +178,10 @@ def _gateway(plugin, agents, model_url, broker_url, broker_token):
             "models": [{"id": "script", "name": "Script"}],
         }}},
         "tools": {"toolSearch": TOP_LEVEL_TOOL_SEARCH},
+        "mcp": {"servers": servers or {}},
         "agents": {"defaults": {"skipBootstrap": True}, "list": agents},
     }))
+    config.chmod(0o644)
     try:
         subprocess.run([
             "docker", "run", "-d", *label_args("persona-tool-call-real-openclaw", 1),
@@ -224,7 +231,7 @@ def _local_memory(tmp_path, monkeypatch):
     monkeypatch.setenv("PANTHEON_PERSONA_MEMORY_STORE", str(tmp_path / "persona.json"))
 
 
-def _formal_sync_agents(tmp_path, monkeypatch):
+def _formal_sync_agents(tmp_path, monkeypatch, *, grants=None):
     """The ``agents.list`` that the adapter's own persona ensure writes for the parent and its research child."""
     config = {
         "agents.list": [{"id": "main"}],
@@ -250,6 +257,15 @@ def _formal_sync_agents(tmp_path, monkeypatch):
         workspace_ref=str(adapter._OPENCLAW_AGENT_WORKSPACE_ROOT / AGENT),
     ))
     assert ensured["research_child_agent_id"] == CHILD
+    if grants:
+        profile = sync.build_governed_persona_tool_profile(
+            enable_native_search_and_subagent=True, extra_granted_tools=list(grants))
+        receipt = sync.sync_and_verify_persona_tool_profile(
+            {"persona_id": AGENT, "tenant_id": "tenant-dev", "name": "Alpha", "mandate": "TW equity"},
+            tool_profile=profile, expected_revision="ptp-alpha-r3", tenant_id="tenant-dev",
+            tool_grants=grants, runner=cli, soul_writer=lambda *_: None, memory_materializer=lambda *_: None)
+        assert receipt["verified"] and receipt["config_digest"] == sync.persona_tool_profile_config_digest(profile)
+        assert sync.readback_agent_tool_profile(cli, AGENT)["tools"] == profile
     return config["agents.list"]
 
 
@@ -388,3 +404,106 @@ def test_research_child_through_tool_call_returns_once(plugin, tmp_path, monkeyp
         print("Synced parent subagents", json.dumps(agents[1]["subagents"]), flush=True)
         print("Spawn event", json.dumps(spawned), flush=True)
         print("Research-child session files (bytes, name):", files, flush=True)
+
+
+def _discover(tool, keyword, observed, market_args):
+    def read(messages):
+        response = next(m["content"] for m in reversed(messages) if m["role"] == "tool")
+        if isinstance(response, list):
+            response = response[0]["text"]
+        return json.loads(response)
+
+    for query in (tool, keyword, "pantheon-"):
+        messages = yield "tool_search", {"query": query}
+        observed.append(read(messages))
+    if observed[0]:
+        target = observed[0][0]["id"]
+        messages = yield "tool_describe", {"id": target}
+        observed.append(read(messages))
+        if market_args:
+            messages = yield "tool_call", {"id": target, "args": market_args}
+            observed.append(read(messages))
+    for target, args in STEPS[:2]:
+        yield "tool_call", {"id": target, "args": args}
+
+
+@pytest.mark.parametrize("tool,keyword,server,version,digest", [
+    (ptb.PERSONA_MARKET_DATA_SNAPSHOT_TOOL, "daily bars", ptb.MARKET_DATA_MCP_SERVER_ID,
+     ptb.MARKET_DATA_TOOL_VERSION, ptb.MARKET_DATA_SCHEMA_DIGEST),
+    (ptb.PERSONA_RESEARCH_BACKTEST_TOOL, "vectorbt", ptb.RESEARCH_BACKTEST_MCP_SERVER_ID,
+     ptb.RESEARCH_BACKTEST_TOOL_VERSION, ptb.RESEARCH_BACKTEST_SCHEMA_DIGEST),
+    (ptb.PERSONA_PRICING_ANALYTICS_TOOL, "QuantLib", ptb.PRICING_ANALYTICS_MCP_SERVER_ID,
+     ptb.PRICING_ANALYTICS_TOOL_VERSION, ptb.PRICING_ANALYTICS_SCHEMA_DIGEST),
+    (ptb.PERSONA_QUANT_DIAGNOSTICS_TOOL, "statsmodels", ptb.QUANT_DIAGNOSTICS_MCP_SERVER_ID,
+     ptb.QUANT_DIAGNOSTICS_TOOL_VERSION, ptb.QUANT_DIAGNOSTICS_SCHEMA_DIGEST),
+])
+def test_granted_mcp_discovery(plugin, tmp_path, monkeypatch, tool, keyword, server, version, digest):
+    from integrations.openclaw.test_governed_mcp_registration import ON
+    from services.research import governed_market_dataset as gmd
+    from test_persona_tool_broker import _p2a_parquet_store
+
+    _local_memory(tmp_path, monkeypatch)
+    pin = {"governance_decision_id": "fixture-grant", "tool_version": version, "server_id": server,
+           "schema_digest": digest, "data_classes": ["market_daily", "official_reference"],
+           "expires_at": "2099-01-01T00:00:00Z", "read_write_behavior": "read_only"}
+    agents = _formal_sync_agents(tmp_path, monkeypatch, grants={tool: pin})
+    env = {**ON, "PERSONA_QUANTLIB_PRICING_ENABLED": "true", "PERSONA_RESEARCH_WORKER_MCP_ENABLED": "true"}
+    servers = {sid: sync.build_governed_mcp_server_entry(sid, env)
+               for sid, enabled in sync.governed_mcp_activation(env).items() if enabled}
+    lookup = adapter._persona_agent_registry_lookup
+    assert lookup(AGENT)["pantheon_tool_grants"] == {tool: pin}
+    assert tool not in lookup(CHILD)["tools"]["allow"]
+
+    def capability(persona_id, *, tenant_id, run_purpose, snapshot_id=None):
+        assert persona_id == AGENT and tenant_id == "tenant-dev"
+        return {"persona_id": AGENT, "status": "allowed", "executable": True, "run_purpose": run_purpose,
+                "snapshot_id": snapshot_id or "fixture-snapshot", "profile_revision": "ptp-alpha-r3",
+                "effective_tools": lookup(AGENT)["tools"]["allow"], "tool_pins": {tool: pin}}
+
+    offered, observed, use = [], [], {}
+    market_args = {}
+    config_args = {}
+    readers = {}
+    if tool == ptb.PERSONA_MARKET_DATA_SNAPSHOT_TOOL:
+        root, days, as_of = _p2a_parquet_store(tmp_path)
+        policy = gmd.MarketPolicy(window_days=30, min_history_days=10, liquidity_days=5, min_liquidity_observations=3)
+        config_args.update(market_data_connector_enabled=True, market_data_store_root=str(root))
+        market_args = {"instruments": ["2330"], "start_date": days[0], "end_date": days[-1],
+                       "as_of": as_of, "purpose": "momentum", "limit": 2}
+    model = _scripted_model(offered, _discover(tool, keyword, observed, market_args))
+    with _serve(memory.app) as memory_url, _serve(model) as model_url:
+        config = BrokerConfig(enabled=True, token=uuid.uuid4().hex, state_path=str(tmp_path / "broker.db"),
+                              memory_api_url=memory_url, memory_auth_token=_make_jwt(),
+                              memory_actor_id="memory-operator-1", memory_actor_roles=("operator",), **config_args)
+        if market_args:
+            reader = ptb.governed_market_data_get(config)
+            readers["market_data_get"] = lambda **kw: reader(policy=policy, **kw)
+        broker = PersonaToolBroker(config, agent_lookup=lookup, memory_get=http_memory_get(config),
+                                   capability_get=capability, **readers)
+        hooks = _observe_hooks(broker, monkeypatch)
+        with _serve(adapter.app) as broker_url, _gateway(
+                plugin, agents, model_url, broker_url, config.token, servers=servers) as runner:
+            controller = PersonaCycleController(None, None, store_path=tmp_path / "cycle.jsonl",
+                                                turn_runner=runner, tool_broker=broker)
+            controller.owners = SimpleNamespace(
+                run_capability_binding=lambda persona, run_purpose: {"tenant_id": "tenant-dev"})
+            controller._brokered_turn({"persona_id": AGENT}, "Check the granted tool.", use)
+    assert use["memory_recall_ok"] == use["proposals_recorded"] == 1
+    assert not [reason for _, reason in hooks if reason]
+    assert all(names == ["tool_call", "tool_describe", "tool_search"] for names in offered)
+    published = f"{server[:30]}__{tool}"
+    for results in observed[:3]:
+        matches = [r for r in results if r["source"] == "mcp"]
+        assert [r["id"] for r in matches] == [f"mcp:bundle-mcp:{published}"], results
+        assert matches[0]["mcp"]["serverName"] == server
+    assert observed[3]["name"] == published
+    assert ptb._schema_digest(observed[3]["parameters"]) == digest
+    if market_args:
+        result = observed[4]["result"]["details"]["structuredContent"]
+        receipt = result["receipt"]
+        assert receipt["persona_id"] == AGENT and receipt["tenant_id"] == "tenant-dev"
+        assert receipt["run_ref"] == use["run_ref"] and receipt["read_only"]
+        assert all(receipt[key] == pin[key] for key in ("server_id", "schema_digest", "tool_version", "governance_decision_id"))
+        assert len(result["rows"]) == 2 and gmd.verify_snapshot(receipt["snapshot_id"], root, policy=policy)
+        calls = broker.run_record(use["run_ref"])["calls"]
+        assert [c["outcome"] for c in calls if c["tool"] == tool or c.get("native_target_id") == tool] == ["ok", "ok"]

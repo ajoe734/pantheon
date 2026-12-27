@@ -6808,47 +6808,11 @@ def _node_apply_auth_failures(responses, failures):
     return out
 
 
-def test_p2a_market_data_mcp_real_http_node_e2e_replay_cross_persona_and_denials(tmp_path, monkeypatch):
-    """P2A-01..05 full service-bound E2E: real DailyBarsStore Parquet + real governed_market_dataset +
-    real SQLite PersonaToolBroker over real HTTP + real compiled Node.js MCP JSON-RPC 2.0 stdio server."""
-    import shutil
-    import subprocess
-    import threading
-    from datetime import date, datetime, timedelta, timezone
-    from http.server import BaseHTTPRequestHandler, HTTPServer
-
-    pytest.importorskip("pyarrow")
-    node_bin = shutil.which("node")
-    if not node_bin:
-        pytest.skip("node runtime unavailable")
-
-    from integrations.openclaw.persona_agent_sync import (
-        PERSONA_AGENT_TOOL_PROFILE,
-        build_governed_persona_tool_profile,
-    )
-    from persona_tool_broker import (
-        MARKET_DATA_MCP_SERVER_ID,
-        MARKET_DATA_SCHEMA_DIGEST,
-        MARKET_DATA_TOOL_VERSION,
-        PERSONA_CAPABILITY_SNAPSHOT_TOOL,
-        PERSONA_MARKET_DATA_SNAPSHOT_TOOL,
-        PERSONA_MEMORY_RECALL_TOOL,
-        PERSONA_MENTAL_MODEL_READ_TOOL,
-        PERSONA_PROPOSAL_TOOL,
-        PURPOSE_DAILY_CYCLE,
-        PURPOSE_PANEL_INTERPRETATION,
-        governed_market_data_get,
-    )
-    from services.research import governed_market_dataset as gmd
+def _p2a_parquet_store(tmp_path):
+    from datetime import date, datetime, timedelta
     from services.source_ingestion import daily_bars_store as dbs
     from services.source_ingestion.corporate_action_reader import persist_verified_actions
     from services.source_ingestion.daily_bars_store import DailyBarsStore
-
-    # Ensure compiled plugin/MCP JS exists.
-    mcp_js = PLUGIN_DIR / "dist" / "src" / "market_data_mcp.js"
-    if not mcp_js.is_file():
-        subprocess.run(["npm", "run", "build"], cwd=str(PLUGIN_DIR), check=True)
-    assert mcp_js.is_file()
 
     # 1. Build a real DailyBarsStore with TW symbols + corporate action store + adversarial lineage string.
     store_dir = tmp_path / "market_store"
@@ -6901,6 +6865,48 @@ def test_p2a_market_data_mcp_real_http_node_e2e_replay_cross_persona_and_denials
             connector_id="collector-tw-twse-price-history",
         )
     persist_verified_actions(store_dir, [])
+
+    return store_dir, days, as_of_iso
+
+
+def test_p2a_market_data_mcp_real_http_node_e2e_replay_cross_persona_and_denials(tmp_path, monkeypatch):
+    """P2A-01..05 full service-bound E2E: real DailyBarsStore Parquet + real governed_market_dataset +
+    real SQLite PersonaToolBroker over real HTTP + real compiled Node.js MCP JSON-RPC 2.0 stdio server."""
+    import shutil
+    import subprocess
+    import threading
+    from http.server import BaseHTTPRequestHandler, HTTPServer
+
+    pytest.importorskip("pyarrow")
+    node_bin = shutil.which("node")
+    if not node_bin:
+        pytest.skip("node runtime unavailable")
+
+    from integrations.openclaw.persona_agent_sync import (
+        PERSONA_AGENT_TOOL_PROFILE,
+        build_governed_persona_tool_profile,
+    )
+    from persona_tool_broker import (
+        MARKET_DATA_MCP_SERVER_ID,
+        MARKET_DATA_SCHEMA_DIGEST,
+        MARKET_DATA_TOOL_VERSION,
+        PERSONA_CAPABILITY_SNAPSHOT_TOOL,
+        PERSONA_MARKET_DATA_SNAPSHOT_TOOL,
+        PERSONA_MEMORY_RECALL_TOOL,
+        PERSONA_MENTAL_MODEL_READ_TOOL,
+        PERSONA_PROPOSAL_TOOL,
+        PURPOSE_DAILY_CYCLE,
+        PURPOSE_PANEL_INTERPRETATION,
+        governed_market_data_get,
+    )
+    from services.research import governed_market_dataset as gmd
+    # Ensure compiled plugin/MCP JS exists.
+    mcp_js = PLUGIN_DIR / "dist" / "src" / "market_data_mcp.js"
+    if not mcp_js.is_file():
+        subprocess.run(["npm", "run", "build"], cwd=str(PLUGIN_DIR), check=True)
+    assert mcp_js.is_file()
+
+    store_dir, days, as_of_iso = _p2a_parquet_store(tmp_path)
 
     # 2. Configure personas: Alpha (granted), Beta (same tenant, own grant), Unapproved (no grant), EvilTenant (tenant-b).
     UNAPPROVED = "persona-unapproved"
