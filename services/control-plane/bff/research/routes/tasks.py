@@ -122,6 +122,47 @@ def _extract_task_tenant(task: Dict[str, Any]) -> Optional[str]:
     return None
 
 
+def _scoped_tasks(
+    tasks: List[Dict[str, Any]], headers: Dict[str, str], tenant: str,
+) -> Tuple[List[Dict[str, Any]], Optional[int]]:
+    """Filter before view selection. A missing result count signals inconsistent owner metadata."""
+    scoped = []
+    unscoped = foreign = 0
+    for task in tasks:
+        if not str(task.get("task_id") or task.get("id") or "").strip():
+            continue
+        owner = _extract_task_tenant(task)
+        if owner is None:
+            unscoped += 1
+        elif owner == tenant:
+            scoped.append(task)
+        else:
+            foreign += 1
+
+    names = ("x-total-count", "x-export-total-count", "x-excluded-unscoped-count")
+    counts: Dict[str, int] = {}
+    for key, value in headers.items():
+        name = key.lower()
+        if name not in names:
+            continue
+        if name in counts or not isinstance(value, str) or not value.isascii() or not value.isdecimal():
+            return [], None
+        try:
+            counts[name] = int(value)
+        except ValueError:  # Python's integer conversion digit limit
+            return [], None
+    if not counts:  # Legacy body-only owner or injected two-value reader.
+        return scoped, unscoped
+    if len(counts) != len(names):
+        return [], None
+    total, exported, excluded = (counts[name] for name in names)
+    # Foreign rows may also contribute to the export. Never infer exclusions
+    # from the difference or add an observed unscoped row a second time.
+    if total != len(scoped) or excluded < unscoped or exported < total + excluded + foreign:
+        return [], None
+    return scoped, excluded
+
+
 def _resolve_task_name(task: Dict[str, Any], task_id: str) -> str:
     for candidate in (task.get("title"), task.get("objective"), task_id):
         text = str(candidate or "").strip()
@@ -523,13 +564,21 @@ def create_research_tasks_router(
                     ),
                 }
 
-            tasks_ok, tasks_payload = http_get(f"{resolved_base_url}/api/research-orchestrator/tasks")
+            tasks_url = f"{resolved_base_url}/api/research-orchestrator/tasks"
+            task_headers: Dict[str, str] = {}
+            if http_get is _default_http_get:
+                tasks_ok, tasks_payload = _default_http_get(tasks_url, response_headers=task_headers)
+            else:
+                tasks_ok, tasks_payload = http_get(tasks_url)
             raw_tasks = (
                 _extract_collection(tasks_payload, ("items", "data", "tasks", "results"))
                 if tasks_ok
                 else None
             )
-            if not tasks_ok or raw_tasks is None:
+            tenant_tasks, excluded_unscoped_count = (
+                _scoped_tasks(raw_tasks, task_headers, caller_tenant) if raw_tasks is not None else ([], None)
+            )
+            if excluded_unscoped_count is None:
                 return {
                     "data": [],
                     "items": [],
@@ -579,7 +628,6 @@ def create_research_tasks_router(
                 else None
             )
 
-            excluded_unscoped_count = 0
             hidden_non_real_count = 0
             runs_by_demand: Dict[str, List[Dict[str, Any]]] = {}
             for raw_run in raw_runs:
@@ -603,16 +651,8 @@ def create_research_tasks_router(
                 return lookup_cache[0]
 
             scoped_items: List[Dict[str, Any]] = []
-            for raw_task in raw_tasks:
+            for raw_task in tenant_tasks:
                 task_id = str(raw_task.get("task_id") or raw_task.get("id") or "").strip()
-                if not task_id:
-                    continue
-                task_tenant = _extract_task_tenant(raw_task)
-                if task_tenant is None:
-                    excluded_unscoped_count += 1
-                    continue
-                if task_tenant != caller_tenant:
-                    continue
                 is_collector_check = raw_task.get("task_type") == _COLLECTOR_QUERY_PLAN
                 if view != "all" and is_collector_check != (view == "collector_checks"):
                     continue
