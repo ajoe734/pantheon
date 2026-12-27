@@ -156,3 +156,18 @@ def test_reference_projection_never_synthesizes_a_target_or_changes_relative_tim
     assert result['actions'][0]['source_refs'] == ['artifact-paper-synthetic', 'pool:persona-unrelated:v3',
         'pool:persona-synthetic-chair-extended:v2', 'artifact-persona-paper-synthetic']
     assert raw == original
+
+
+def test_parked_wait_open_count_uses_effective_failure():
+    failed = dict(_raw("parked", "x"), status="waiting_for_evidence", round=2,
+                  execution_state={**_ES, "attempt_count": 1920, "blocked_count": 3, "replay_count": 0})
+    active = dict(failed, meeting_id="live", effective_status="waiting_for_evidence",
+                  execution_state={"status": "pending", "blocked_count": 0})
+    opts = dict(is_operator=True, caller_user_id="u", snapshot_at="t")
+    visible = shape_meeting_list({"items": [failed, active]}, **opts)
+    assert visible["data"]["summary"]["open_count"] == 1
+    assert visible["items"][0]["execution_state"]["blocked_count"] == 3
+    assert shape_meeting_detail(failed, **opts)["effective_status"] == "execution_failed"
+    hidden = shape_meeting_list({"items": [active], "summary": {"dead_letter_count": 1}}, **opts)
+    assert hidden["data"]["summary"]["dead_letter_count"] == 1
+    assert hidden["data"]["summary"]["open_count"] == 1
