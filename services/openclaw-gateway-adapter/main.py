@@ -5071,6 +5071,9 @@ def readback_persona_tool_profile_http(persona_id: str) -> JSONResponse:
             status_code=status_code,
             content={"status": "error", "error_code": "TOOL_PROFILE_READBACK_FAILED", "message": msg[:300]},
         )
+    contracts = _PERSONA_TOOL_BROKER.mcp_profile_contracts(profile)
+    if contracts:
+        profile["mcp_contracts"] = contracts
     return JSONResponse(status_code=200, content={"status": "ok", "profile": profile})
 
 

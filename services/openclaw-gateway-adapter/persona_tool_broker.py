@@ -8074,6 +8074,27 @@ class PersonaToolBroker:
         schema_summary = dict(raw_schema) if isinstance(raw_schema, Mapping) else None
         return entry, schema_summary
 
+    def mcp_profile_contracts(self, profile: Mapping[str, Any]) -> Dict[str, Any]:
+        """Only contract expectations for this profile. This is not runtime evidence."""
+        checks = {
+            PERSONA_MARKET_DATA_SNAPSHOT_TOOL: (MARKET_DATA_REQUIRED_LICENSED_SCOPES, self.config.market_data_connector_enabled),
+            PERSONA_QUANT_DIAGNOSTICS_TOOL: (QUANT_DIAGNOSTICS_REQUIRED_SCOPES, self.config.research_worker_mcp_enabled),
+            PERSONA_RESEARCH_BACKTEST_TOOL: (RESEARCH_BACKTEST_REQUIRED_SCOPES, self.config.research_backtest_connector_enabled),
+            PERSONA_PRICING_ANALYTICS_TOOL: (PRICING_ANALYTICS_REQUIRED_SCOPES, self.config.quantlib_pricing_connector_enabled),
+        }
+        result = {}
+        for name in profile.get("pantheon_tool_grants") or {}:
+            if name not in checks:
+                continue
+            server, version, digest = MCP_CONTRACTS[name]
+            scopes, enabled = checks[name]
+            result[name] = {
+                "server_id": server, "tool_version": version, "schema_digest": digest,
+                "required_any_scope": sorted(scopes), "prohibited_scopes": sorted(MARKET_DATA_PROHIBITED_SCOPES),
+                "connector_enabled": self.config.enabled and enabled,
+            }
+        return result
+
     def _mcp_snapshot_entry(
         self, tool: str, gw: Mapping[str, Any], registrations: list, *,
         agent: Mapping[str, Any], owner: Mapping[str, Any], run: Mapping[str, Any],
