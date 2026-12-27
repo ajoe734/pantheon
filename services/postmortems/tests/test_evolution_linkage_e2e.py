@@ -8,6 +8,7 @@ Validates that:
 """
 from __future__ import annotations
 
+import time
 import asyncio
 import os
 import sys
@@ -27,6 +28,7 @@ import httpx
 import pytest
 from fastapi.testclient import TestClient
 
+from services.runtime_auth_inbound import encode_jwt_hs256
 from services.evolution import main as evolution_main
 from services.foundation.reliable_delivery import ReliableOutboxRecord
 from services.incident.incident import IncidentCase, Postmortem
@@ -68,6 +70,36 @@ def _clean_stores(tmp_path: Path):
         except Exception:
             pass
     evolution_main.proposal_inbox.clear()
+
+
+_PM_TENANT = "pantheon-default"
+_PM_JWT_SECRET = "synthetic-postmortem-test-secret-0123456789"
+
+
+def _reviewer_headers():
+    now = int(time.time())
+    token = encode_jwt_hs256(
+        {"sub": "synthetic-approver", "roles": ["approver"], "tenant_id": _PM_TENANT,
+         "iat": now, "exp": now + 3600},
+        secret=_PM_JWT_SECRET,
+    )
+    return {"Authorization": f"Bearer {token}", "X-Tenant-Id": _PM_TENANT}
+
+
+def _publish(client, url, **extra):
+    """Walk draft -> review -> approved -> published as a verified reviewer.
+
+    Steps already taken are refused as out of order, so replays publish again.
+    """
+    for status in ("review", "approved"):
+        client.post(url, json={"status": status}, headers=_reviewer_headers())
+    return client.post(url, json={"status": "published", **extra}, headers=_reviewer_headers())
+
+
+@pytest.fixture(autouse=True)
+def _postmortem_auth(monkeypatch):
+    monkeypatch.setenv("PANTHEON_POSTMORTEMS_JWT_SECRET", _PM_JWT_SECRET)
+    monkeypatch.setenv("POSTMORTEMS_DEFAULT_TENANT_ID", _PM_TENANT)
 
 
 @pytest.fixture
@@ -141,6 +173,7 @@ def _seed_incident_and_postmortem(
         runtime_id="runtime-risk-001",
         trace_id="trace-risk-001",
         root_cause="Drawdown threshold breach triggering automatic freeze",
+        tenant_id=_PM_TENANT,
     )
     postmortems_main.store.create_postmortem(pm)
     return inc, pm
@@ -151,10 +184,7 @@ def test_postmortem_publish_outbox_delivery_e2e(clean_postmortem_evolution_env):
     inc, pm = _seed_incident_and_postmortem()
 
     pm_client = TestClient(postmortems_main.app)
-    pub_res = pm_client.post(
-        f"/api/postmortems/{pm.postmortem_id}/status",
-        json={"status": "published"},
-    )
+    pub_res = _publish(pm_client, f"/api/postmortems/{pm.postmortem_id}/status")
     assert pub_res.status_code == 200
     assert pub_res.json()["status"] == "published"
 
@@ -190,10 +220,7 @@ def test_postmortem_publish_fails_closed_without_valid_auth_token(clean_postmort
     )
 
     pm_client = TestClient(postmortems_main.app)
-    pub_res = pm_client.post(
-        f"/api/postmortems/{pm.postmortem_id}/status",
-        json={"status": "published"},
-    )
+    pub_res = _publish(pm_client, f"/api/postmortems/{pm.postmortem_id}/status")
     assert pub_res.status_code == 200
 
     evo_transport = httpx.ASGITransport(app=evolution_main.app)

@@ -1,0 +1,153 @@
+{
+  "task_id": "POSTMORTEM-REVIEW-FLOW-20261227",
+  "owner": "Claude",
+  "reviewer": "Codex2",
+  "implementation_commit": "1957c6ad3c71c522e0ec1b3cb7c5b07abbac703c",
+  "base_commit": "bb119806bf753d6768a02de5cce6270425b2d23b",
+  "data": "synthetic records in isolated JSON/in-memory stores; no hosted data touched, nothing deployed",
+  "contract": {
+    "doc": "services/control-plane/bff/BFF_API_CONTRACT.md",
+    "owner_route": "POST /api/postmortems/{postmortem_id}/status",
+    "bff_route": "POST /api/v1/postmortems/{report_id}/status",
+    "order": "draft -> review -> approved -> published; published replay only",
+    "submit_roles": [
+      "operator",
+      "service",
+      "approver",
+      "admin",
+      "governance_reviewer",
+      "risk_owner",
+      "governance_committee"
+    ],
+    "review_roles": [
+      "approver",
+      "admin",
+      "governance_reviewer",
+      "risk_owner",
+      "governance_committee"
+    ],
+    "trace": "each change appends {ts, actor, description} to postmortem.timeline in the same compare-and-set write",
+    "submit_roles_enforced_by": "both BFF (this route only) and owner",
+    "identity": "owner requires a non-blank actor claim (sub/actor_id/preferred_username, <=256 chars) and a role claim granting a lifecycle role; no default actor or role",
+    "concurrency": "every status write requires the record that passed the tenant and order checks; a change in between is 409 with no timeline entry. review/approved create no delivery intent; a refused publish leaves an inert prepared record that is never delivered (existing EVO-003 behavior)",
+    "bff_confirmation": "the write follows no redirect; 200 only when the owner reply matches the requested postmortem_id, tenant_id and status, else 503 without owner data"
+  },
+  "tests": [
+    {
+      "command": "pytest services/postmortems services/incident services/evolution/tests/test_postmortem_evolution_decision_e2e.py services/foundation/tests/test_control_plane_postgres_owner_stores.py",
+      "result": "338 passed, 7 skipped",
+      "note": "skips include real-Postgres integration; not run",
+      "verified_on": "full run on the tree of 0971757564, which contains dev bb119806bf"
+    },
+    {
+      "command": "python services/incident/smoke_test_incident.py",
+      "result": "59 passed, 0 failed",
+      "verified_on": "run on the tree of a53000c050 (final code and tests)"
+    },
+    {
+      "command": "pytest, one file per run: bff/tests/test_postmortem_router.py, bff/tests/test_postmortem_owner_auth_headers.py, bff/test_loop_auto_bff004_cross_loop_drill.py, scripts/test_verify_e2e_evolution_loop.py, scripts/test_bff_route_diff.py",
+      "result": "50, 38, 5, 15 and 7 passed",
+      "verified_on": "full run on the tree of 0971757564, which contains dev bb119806bf"
+    },
+    {
+      "command": "pytest bff/tests/test_postmortem_owner_read.py",
+      "result": "11 passed, 1 failed (known_failures)",
+      "verified_on": "run on the tree of a53000c050 (final code and tests)"
+    },
+    {
+      "command": "pytest bff/{test_normalized_route_uniqueness,test_route_resolution_no_shadowing,test_architecture_boundaries,test_no_undefined_call_symbols,test_execute_plans_contract_registry}.py bff/tests/{test_lifecycle_telemetry_governance_ports,test_bff_test_architecture}.py",
+      "result": "112 passed, 1 skipped, 3 failed (known_failures)",
+      "verified_on": "run on the tree of a53000c050 (final code and tests)"
+    },
+    {
+      "command": "python scripts/bff_route_diff.py --baseline docs/bff/contract_snapshots/route-diff-baseline.json --check-baseline",
+      "result": "match",
+      "verified_on": "run on the tree of a53000c050 (final code and tests)"
+    }
+  ],
+  "known_failures": [
+    {
+      "test": "test_architecture_boundaries.py::test_mutation_route_ownership_mapping_contract",
+      "cause": "fails on a clean export of dev e16db5cb65 with the same test name (this branch registers its own route in the ownership list)"
+    },
+    {
+      "test": "test_architecture_boundaries.py::test_worker_ownership_and_partition_invariants",
+      "cause": "fails on a clean export of dev e16db5cb65 with the same test name"
+    },
+    {
+      "test": "test_architecture_boundaries.py::test_symbol_dispositions_inventory_contract",
+      "cause": "fails on a clean export of dev e16db5cb65 with the same test name"
+    },
+    {
+      "test": "tests/test_postmortem_owner_read.py::test_ac3_owner_paging_filtering_and_learning_feedback_bridge_compat",
+      "cause": "fails on a clean export of dev e16db5cb65 with the same test name"
+    },
+    {
+      "test": "scripts/bff_route_manifest_backend.py --check",
+      "cause": "3 routes unrelated to this task are missing from the manifest (widget-runtime status GET/POST, strategies paper-results GET); left as found"
+    }
+  ],
+  "deployment_prerequisites_not_applied": [
+    "postmortems must verify the BFF issuer (PANTHEON_POSTMORTEMS_JWT_* or JWKS); strict mode without it refuses every change",
+    "drafts are stamped with POSTMORTEMS_DEFAULT_TENANT_ID (compose default empty); unstamped records, including legacy drafts, cannot be transitioned",
+    "scripts/verify_e2e_evolution_loop.py now needs POSTMORTEMS_AUTH_TOKEN with a review role and tenant claim"
+  ],
+  "residual_risks_outside_scope": [
+    "POST /api/postmortems still accepts any initial status, including published, without authentication",
+    "POST /api/postmortems/{id}/link-evolution-decision has no authentication or tenant check",
+    "BFF postmortem reads still follow redirects with the BFF read credential (pre-existing read path, not changed)"
+  ],
+  "manifest_sync_required": true,
+  "storage_runtime_budget": {
+    "store": "incident.postmortems",
+    "writer": "POST /api/postmortems/{postmortem_id}/status appends to timeline inside the existing row's compare-and-set write",
+    "cadence_or_trigger": "caller-initiated lifecycle step only; no timer, job or automatic caller added",
+    "new_rows": 0,
+    "hosted_count": "from the current manifest entry (not re-measured here): 5479 infrastructure drafts and 103 drift-threshold drafts; records without a tenant stamp cannot be transitioned",
+    "hosted_bytes": "existing table bytes unmeasured; this task adds 0 bytes until a caller changes a status",
+    "max_added_entries_per_postmortem": 3,
+    "bytes_per_entry": "typical about 250 B; bound 2 KiB with tenant_id <= 256 chars (actor capped at 256 chars in code, roles limited to the 7 lifecycle names; tenant_id length is not capped by this task)",
+    "max_added_bytes_at_hosted_count": "5582 records x 3 entries: about 4 MiB typical, about 33 MiB at the 2 KiB bound",
+    "growth_per_day": "at most 3 entries per postmortem that reviewers advance. Infrastructure drafts: 0 new per day per the manifest. Non-infrastructure per-day rate unmeasured",
+    "enforced_cap": "3 appended entries per record (forward-only one-step transitions; published replay appends nothing). No cap on row count",
+    "retention": "kept with the postmortem row, indefinitely",
+    "cleanup": "none: nothing is deleted or rewritten; table-level retention stays open under RC3",
+    "proposed_manifest_entry": {
+      "name": "incident.postmortems",
+      "owner": "schema:incident",
+      "kind": "schema_table",
+      "pattern": "incident.postmortems",
+      "bound_status": "unreviewed",
+      "cap": "no row cap; lifecycle adds at most 3 timeline entries per row",
+      "bound_proof": {
+        "file": "services/incident/incident.py",
+        "contains": "check_postmortem_transition(pm.status, new_status)",
+        "covers": "per-row lifecycle additions only, not row count"
+      }
+    }
+  },
+  "verified_head": "0971757564",
+  "review_rework": {
+    "reviewed_head": "4fe9f36e7c7914cac16bae3e2610d852c7b8fae0",
+    "fix_commit": "f2dc89f9d7",
+    "findings": {
+      "AC1": "owner status route refuses default actor/role; tests assert status, timeline and delivery intent are unchanged",
+      "AC2": "BFF status route role set aligned with the contract; per-role tests; other routes unchanged",
+      "AC3": "storage_runtime_budget completed below"
+    }
+  },
+  "registration_commit": "6399ddf0376daf4a2863efe4662b57d7d4bc2e80",
+  "review_rework_2": {
+    "reviewed_head": "c14936cfeb",
+    "fix_commits": [
+      "f0eb30ea6b",
+      "3603fc980a",
+      "0971757564"
+    ],
+    "findings": {
+      "snapshot": "all owner status writes pass the verified source snapshot; race tests cover draft/review/approved with a content edit and a tenant change",
+      "redirect": "BFF status write uses an opener that refuses redirects; tested for 301/302/303/307/308 across two loopback origins",
+      "reply_check": "BFF rejects empty, non-object, partial or mismatched owner replies with 503"
+    }
+  }
+}
