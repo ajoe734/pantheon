@@ -1755,3 +1755,171 @@ def test_sweep_local_temp_preserves_differing_and_unverifiable_drift_slots_acros
         check=False,
     )
     assert rem.returncode == 0 and rem.stdout.strip() == "removed" and not cli_fb.exists()
+
+
+def test_drift_short_reads_and_premature_eof_across_startup_pg_and_sweep_local(
+    tmp_path,
+):
+    import time
+    from unittest.mock import patch
+    from scripts.measure_hosted_storage import sweep_local_temp
+
+    now_ns = time.time_ns()
+    old_ns = now_ns - 48 * 3600 * 10**9
+    real_ns = now_ns - 1 * 3600 * 10**9
+    real_read = os.read
+
+    def _id(path: Path) -> tuple[int, int]:
+        st = path.lstat()
+        return (st.st_dev, st.st_ino)
+
+    def _make_hook(mode_by_id: dict[tuple[int, int], str]):
+        counts: dict[tuple[int, int], int] = {}
+
+        def _hook(fd: int, n: int) -> bytes:
+            try:
+                st = os.fstat(fd)
+                key = (st.st_dev, st.st_ino)
+            except OSError:
+                key = None
+            mode = mode_by_id.get(key) if key is not None else None
+            if mode is None:
+                return real_read(fd, n)
+            cnt = counts.get(key, 0) + 1
+            counts[key] = cnt
+            if mode == "first_128" and cnt == 1:
+                return real_read(fd, min(n, 128))
+            if mode == "tail_128" and cnt == 2:
+                return real_read(fd, min(n, 128))
+            if mode == "repeat_128":
+                return real_read(fd, min(n, 128))
+            if mode == "repeat_77":
+                return real_read(fd, min(n, 77))
+            if mode == "eof_first" and cnt == 1:
+                return b""
+            return real_read(fd, n)
+
+        return _hook
+
+    def _build_pair(case_name: str, body_len: int):
+        case_dir = tmp_path / case_name / "reconciliation-drift"
+        case_dir.mkdir(parents=True)
+        seed = store_mod.ReconciliationDriftStore(case_dir, _sweep_on_init=False)
+        seed.put_evaluation({"evaluation_id": "e2", "body": "x" * body_len})
+        temp_bytes = seed.evaluations_path.read_bytes()
+        seed.evaluations_path.unlink()
+        seed.put_evaluation({"evaluation_id": "e1"})
+        os.utime(seed.evaluations_path, ns=(real_ns, real_ns))
+        cand = case_dir / "drift_evaluations.json.tmp"
+        cand.write_bytes(temp_bytes)
+        os.utime(cand, ns=(old_ns, old_ns))
+        (case_dir / ".drift_evaluations.json.lock").touch()
+        return case_dir, seed.evaluations_path, cand, temp_bytes
+
+    # 1. Exact Codex ~276 B differing drift temp and >4096 B differing drift temp across
+    #    sweep_local_temp dry-run/apply and JSON startup sweep.
+    for case_name, body_len, mode in (
+        ("small_first_128", 200, "first_128"),
+        ("small_repeat_128", 200, "repeat_128"),
+        ("small_eof", 200, "eof_first"),
+        ("large_tail_128", 5000, "tail_128"),
+        ("large_repeat_128", 5000, "repeat_128"),
+        ("large_eof", 5000, "eof_first"),
+    ):
+        case_dir, target, cand, temp_bytes = _build_pair(case_name, body_len)
+        if body_len == 200:
+            assert len(temp_bytes) == 276
+        else:
+            assert len(temp_bytes) > 4096
+        hooks = {_id(cand): mode}
+        with patch("os.read", side_effect=_make_hook(hooks)):
+            assert sweep_local_temp(target, cand.name, apply=False) == "possible_recovery"
+            assert cand.read_bytes() == temp_bytes
+        with patch("os.read", side_effect=_make_hook(hooks)):
+            assert sweep_local_temp(target, cand.name, apply=True) == "possible_recovery"
+            assert cand.read_bytes() == temp_bytes
+        with patch("os.read", side_effect=_make_hook(hooks)):
+            store_mod.ReconciliationDriftStore(case_dir)
+        assert cand.exists() and cand.read_bytes() == temp_bytes
+
+    # 2. Postgres startup sweep must also preserve differing temp under first-read 128 B cap
+    #    and premature EOF (mock owner store with only e1).
+    class _SimpleOwnerStore:
+        def __init__(self, records: dict[str, dict]):
+            self._records = records
+
+        def get(self, key: str):
+            return self._records.get(key)
+
+    for case_name, body_len, mode in (
+        ("pg_small_128", 200, "first_128"),
+        ("pg_large_eof", 5000, "eof_first"),
+    ):
+        case_dir, _target, cand, temp_bytes = _build_pair(case_name, body_len)
+        fake_owner = _SimpleOwnerStore({"e1": {"evaluation_id": "e1", "id": "e1"}})
+        pg_store = object.__new__(store_mod.PostgresReconciliationDriftStore)
+        pg_store.data_dir = case_dir
+        pg_store.evaluations_path = case_dir / "drift_evaluations.json"
+        pg_store.alerts_path = case_dir / "alert_handoffs.json"
+        pg_store.reconciliation_records_path = case_dir / "reconciliation_records.json"
+        pg_store.drift_reports_path = case_dir / "drift_reports.json"
+        pg_store.work_claims_path = case_dir / "work_claims.json"
+        pg_store.worker_states_path = case_dir / "worker_states.json"
+        pg_store._evaluation_records = fake_owner
+        pg_store._alert_records = _SimpleOwnerStore({})
+        pg_store._reconciliation_records = _SimpleOwnerStore({})
+        pg_store._drift_reports = _SimpleOwnerStore({})
+        pg_store._work_claim_records = _SimpleOwnerStore({})
+        pg_store._worker_state_records = _SimpleOwnerStore({})
+        with patch("os.read", side_effect=_make_hook({_id(cand): mode})):
+            pg_store.sweep_stale_temps(now_ns=now_ns)
+        assert cand.exists() and cand.read_bytes() == temp_bytes
+
+    # 3. Byte-identical 48h temp reclaimed under asymmetric short reads, kept on premature EOF.
+    ident_dir = tmp_path / "ident" / "reconciliation-drift"
+    ident_dir.mkdir(parents=True)
+    ident_target = ident_dir / "drift_evaluations.json"
+    ident_payload = json.dumps({"e1": {"evaluation_id": "e1", "body": "m" * 5000}}).encode("utf-8")
+    ident_target.write_bytes(ident_payload)
+    ident_cand = ident_dir / "drift_evaluations.json.tmp"
+    ident_cand.write_bytes(ident_payload)
+    (ident_dir / ".drift_evaluations.json.lock").touch()
+    os.utime(ident_target, ns=(real_ns, real_ns))
+    os.utime(ident_cand, ns=(old_ns, old_ns))
+
+    with patch(
+        "os.read",
+        side_effect=_make_hook({_id(ident_cand): "eof_first"}),
+    ):
+        assert sweep_local_temp(ident_target, ident_cand.name, apply=True) == "possible_recovery"
+    assert ident_cand.exists()
+
+    with patch(
+        "os.read",
+        side_effect=_make_hook(
+            {_id(ident_cand): "repeat_128", _id(ident_target): "repeat_77"}
+        ),
+    ):
+        assert sweep_local_temp(ident_target, ident_cand.name, apply=False) == "eligible"
+    with patch(
+        "os.read",
+        side_effect=_make_hook(
+            {_id(ident_cand): "repeat_128", _id(ident_target): "repeat_77"}
+        ),
+    ):
+        assert sweep_local_temp(ident_target, ident_cand.name, apply=True) == "removed"
+    assert not ident_cand.exists()
+
+    # 4. Genuinely truncated 48h temp is still reclaimed even under repeated short reads.
+    trunc_dir = tmp_path / "trunc" / "reconciliation-drift"
+    trunc_dir.mkdir(parents=True)
+    trunc_target = trunc_dir / "drift_evaluations.json"
+    trunc_target.write_bytes(b'{"e1":{"evaluation_id":"e1"}}\n')
+    trunc_cand = trunc_dir / "drift_evaluations.json.tmp"
+    trunc_cand.write_bytes(b'{"e2":{"body":"' + b"q" * 200)
+    (trunc_dir / ".drift_evaluations.json.lock").touch()
+    os.utime(trunc_target, ns=(real_ns, real_ns))
+    os.utime(trunc_cand, ns=(old_ns, old_ns))
+    with patch("os.read", side_effect=_make_hook({_id(trunc_cand): "repeat_128"})):
+        assert sweep_local_temp(trunc_target, trunc_cand.name, apply=True) == "removed"
+    assert not trunc_cand.exists()

@@ -1017,6 +1017,147 @@ class TestPaperFleetReconcilerEnvBuilder(unittest.TestCase):
                 self.assertFalse(b2_tmp.exists())
                 self.assertFalse(b2_outbox.exists())
 
+    def test_retired_outbox_short_reads_and_premature_eof_preserve_pending_and_reclaim_truncated(
+        self,
+    ) -> None:
+        from paper_fleet_reconciler import PaperFleetReconciler, _binding_state_filename
+        from services.execution.lean_runtime.paper_runtime import LifecycleTelemetryOutbox
+        from services.trade_journey.correlation_envelope import mint_trade_envelope
+
+        now_ns = time.time_ns()
+        old_ns = now_ns - 48 * 3600 * 10**9
+        real_read = os.read
+
+        def _make_hook(mode_by_id: dict[tuple[int, int], str]):
+            counts: dict[tuple[int, int], int] = {}
+
+            def _hook(fd: int, n: int) -> bytes:
+                try:
+                    st = os.fstat(fd)
+                    key = (st.st_dev, st.st_ino)
+                except OSError:
+                    key = None
+                mode = mode_by_id.get(key) if key is not None else None
+                if mode is None:
+                    return real_read(fd, n)
+                cnt = counts.get(key, 0) + 1
+                counts[key] = cnt
+                if mode == "first_128" and cnt == 1:
+                    return real_read(fd, min(n, 128))
+                if mode == "tail_128" and cnt == 2:
+                    return real_read(fd, min(n, 128))
+                if mode == "eof_first" and cnt == 1:
+                    return b""
+                if mode == "repeat_128":
+                    return real_read(fd, min(n, 128))
+                return real_read(fd, n)
+
+            return _hook
+
+        def _id(path: Path) -> tuple[int, int]:
+            st = path.lstat()
+            return (st.st_dev, st.st_ino)
+
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            seed_path = root / "seed-outbox.json"
+            ob = LifecycleTelemetryOutbox(seed_path)
+            env = mint_trade_envelope(
+                {"tenant_id": "default", "environment": "paper"},
+                producer="paper_runtime",
+                now="2026-12-25T00:00:00Z",
+            )
+            ob.admit(
+                payload={
+                    "event_id": env["event_id"],
+                    "aggregate_type": "trade_journey",
+                    "aggregate_id": env["journey_id"],
+                    "sequence_no": 1,
+                    "causal_parent_id": env["causation_event_id"],
+                    "correlation_envelope": env,
+                },
+                journey_id=env["journey_id"],
+                checkpoint={
+                    "sequence_no": 1,
+                    "event_id": env["event_id"],
+                    "correlation_envelope": env,
+                },
+            )
+            small_pending_bytes = seed_path.read_bytes()
+            seed_path.unlink()
+            small_payload = json.loads(small_pending_bytes.decode("utf-8"))
+            large_payload = dict(small_payload)
+            large_payload["pad"] = "p" * 5000
+            large_pending_bytes = json.dumps(large_payload).encode("utf-8")
+            self.assertGreater(len(large_pending_bytes), 4096)
+
+            bid_small = "retired-short-small"
+            bid_large = "retired-short-large"
+            bid_eof = "retired-short-eof"
+            bid_trunc = "retired-short-trunc"
+
+            tmp_small = root / f"{_binding_state_filename(bid_small)}.lifecycle-outbox.json.{uuid.uuid4().hex}.tmp"
+            tmp_small.write_bytes(small_pending_bytes)
+            os.utime(tmp_small, ns=(old_ns, old_ns))
+
+            tmp_large = root / f"{_binding_state_filename(bid_large)}.lifecycle-outbox.json.{uuid.uuid4().hex}.tmp"
+            tmp_large.write_bytes(large_pending_bytes)
+            os.utime(tmp_large, ns=(old_ns, old_ns))
+
+            tmp_eof = root / f"{_binding_state_filename(bid_eof)}.lifecycle-outbox.json.{uuid.uuid4().hex}.tmp"
+            tmp_eof.write_bytes(small_pending_bytes)
+            os.utime(tmp_eof, ns=(old_ns, old_ns))
+
+            tmp_trunc = root / f"{_binding_state_filename(bid_trunc)}.lifecycle-outbox.json.{uuid.uuid4().hex}.tmp"
+            tmp_trunc.write_bytes(small_pending_bytes[:120])
+            os.utime(tmp_trunc, ns=(old_ns, old_ns))
+
+            hooks = {
+                _id(tmp_small): "first_128",
+                _id(tmp_large): "tail_128",
+                _id(tmp_eof): "eof_first",
+                _id(tmp_trunc): "repeat_128",
+            }
+            recon = PaperFleetReconciler(
+                runtime_manager_url="http://rm:8081",
+                performance_state_root=str(root),
+                poll_interval_seconds=999,
+            )
+            with patch("os.read", side_effect=_make_hook(hooks)):
+                recon._cleanup_retired_state_files(
+                    [
+                        _make_binding(bid_small, status="retired"),
+                        _make_binding(bid_large, status="retired"),
+                        _make_binding(bid_eof, status="retired"),
+                        _make_binding(bid_trunc, status="retired"),
+                    ],
+                    desired_ids=set(),
+                    active_ids=set(),
+                )
+
+            self.assertTrue(tmp_small.exists())
+            self.assertEqual(tmp_small.read_bytes(), small_pending_bytes)
+            self.assertTrue(tmp_large.exists())
+            self.assertEqual(tmp_large.read_bytes(), large_pending_bytes)
+            self.assertTrue(tmp_eof.exists())
+            self.assertEqual(tmp_eof.read_bytes(), small_pending_bytes)
+            self.assertFalse(tmp_trunc.exists())
+
+            # Also verify reconcile_once inactive sweep preserves the small first-128 pending outbox
+            store = _unit_leader_store()
+            recon2 = PaperFleetReconciler(
+                runtime_manager_url="http://rm:8081",
+                performance_state_root=str(root),
+                poll_interval_seconds=999,
+                leader_store=store,
+                reconciler_id="short-read-reconcile",
+            )
+            with patch("os.read", side_effect=_make_hook({_id(tmp_small): "first_128"})), patch.object(
+                recon2, "_fetch_fleet_state", return_value=([], [], [])
+            ):
+                recon2.reconcile_once()
+            self.assertTrue(tmp_small.exists())
+
     def test_retirement_keeps_legacy_ledger_until_successor_adopts(self) -> None:
         from paper_fleet_reconciler import PaperFleetReconciler, _binding_state_filename
 

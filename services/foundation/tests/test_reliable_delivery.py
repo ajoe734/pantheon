@@ -1316,6 +1316,345 @@ class JsonValueEqualityAndBatchVerifyTest(unittest.TestCase):
                 ("unreadable", 0),
             )
 
+    def test_short_reads_premature_eof_oserror_and_mutation_fail_closed(self) -> None:
+        import json
+        import time
+        from unittest import mock
+
+        real_read = os.read
+
+        def _inode_key(path: Path) -> tuple[int, int]:
+            st = path.lstat()
+            return (st.st_dev, st.st_ino)
+
+        def _target_id(fd: int) -> tuple[int, int] | None:
+            try:
+                st = os.fstat(fd)
+                return (st.st_dev, st.st_ino)
+            except OSError:
+                return None
+
+        def _make_read_hook(hooks: dict[tuple[int, int], object]):
+            def _hook(fd: int, n: int) -> bytes:
+                key = _target_id(fd)
+                fn = hooks.get(key) if key is not None else None
+                if fn is not None:
+                    return fn(fd, n)
+                return real_read(fd, n)
+
+            return _hook
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+
+            # Small valid JSON (<= 4096 B) with first os.read capped to 128 B
+            small = root / "small.json"
+            small.write_text(json.dumps({"e1": {"body": "x" * 200}}), encoding="utf-8")
+            seen_first = False
+
+            def _first_128(fd: int, n: int) -> bytes:
+                nonlocal seen_first
+                if not seen_first:
+                    seen_first = True
+                    return real_read(fd, min(n, 128))
+                return real_read(fd, n)
+
+            with mock.patch("os.read", side_effect=_make_read_hook({_inode_key(small): _first_128})):
+                self.assertEqual(inspect_json_object_file(small)["status"], "valid")
+
+            # Large valid JSON (> 4096 B) with tail os.read capped to 128 B
+            large = root / "large.json"
+            large_obj = {"e1": {"body": "a" * 5000, "note": "🚀ok"}}
+            large.write_text(json.dumps(large_obj, ensure_ascii=False), encoding="utf-8")
+            self.assertGreater(large.stat().st_size, 4096)
+            call_idx = 0
+
+            def _tail_128(fd: int, n: int) -> bytes:
+                nonlocal call_idx
+                call_idx += 1
+                if call_idx == 2:
+                    return real_read(fd, min(n, 128))
+                return real_read(fd, n)
+
+            with mock.patch("os.read", side_effect=_make_read_hook({_inode_key(large): _tail_128})):
+                self.assertEqual(inspect_json_object_file(large)["status"], "valid")
+
+            # Repeated short reads (128 B and 7 B splitting 4-byte UTF-8) on inspect & verify
+            concat = root / "concat.json"
+            concat.write_text(
+                json.dumps({"e1": {"v": "🚀a"}}, ensure_ascii=False)
+                + "\n"
+                + json.dumps({"e2": {"v": "漢b"}, "e1": {"v": "🚀c"}}, ensure_ascii=False),
+                encoding="utf-8",
+            )
+            for chunk_cap in (128, 7):
+                cap_fn = lambda fd, n, cap=chunk_cap: real_read(fd, min(n, cap))
+                with mock.patch(
+                    "os.read",
+                    side_effect=_make_read_hook(
+                        {_inode_key(large): cap_fn, _inode_key(concat): cap_fn}
+                    ),
+                ):
+                    self.assertEqual(inspect_json_object_file(large)["status"], "valid")
+                    self.assertEqual(
+                        verify_json_object_entries(large, lambda _b: True),
+                        ("verified", 1),
+                    )
+                    self.assertEqual(
+                        inspect_json_object_file(
+                            concat, allow_concatenated_objects=True
+                        )["status"],
+                        "valid",
+                    )
+                    seen_concat: dict[str, dict] = {}
+
+                    def _collect(batch):
+                        for k, v in batch:
+                            seen_concat[k] = v
+                        return True
+
+                    self.assertEqual(
+                        verify_json_object_entries(
+                            concat, _collect, allow_concatenated_objects=True
+                        ),
+                        ("verified", 2),
+                    )
+                    self.assertEqual(seen_concat["e1"], {"v": "🚀c"})
+
+            # Premature EOF during head, >4096 B tail, streaming body (mid-UTF-8), and verify Pass 1/2
+            def _eof_on_call(target_call: int):
+                count = 0
+
+                def _fn(fd: int, n: int) -> bytes:
+                    nonlocal count
+                    count += 1
+                    if count == target_call:
+                        return b""
+                    return real_read(fd, n)
+
+                return _fn
+
+            with mock.patch("os.read", side_effect=_make_read_hook({_inode_key(small): _eof_on_call(1)})):
+                self.assertEqual(inspect_json_object_file(small)["status"], "unreadable")
+            with mock.patch("os.read", side_effect=_make_read_hook({_inode_key(large): _eof_on_call(2)})):
+                self.assertEqual(inspect_json_object_file(large)["status"], "unreadable")
+
+            # Mid-UTF-8 premature EOF during streaming body must return unreadable, never invalid
+            utf8_doc = root / "utf8.json"
+            utf8_doc.write_text(json.dumps({"k": "🚀" * 10}, ensure_ascii=False), encoding="utf-8")
+            emoji_pos = utf8_doc.read_bytes().index("🚀".encode("utf-8"))
+            utf8_calls = 0
+
+            def _mid_utf8_eof(fd: int, n: int) -> bytes:
+                nonlocal utf8_calls
+                utf8_calls += 1
+                if utf8_calls == 2:
+                    return real_read(fd, emoji_pos + 1)
+                if utf8_calls == 3:
+                    return b""
+                return real_read(fd, n)
+
+            with mock.patch(
+                "os.read",
+                side_effect=_make_read_hook({_inode_key(utf8_doc): _mid_utf8_eof}),
+            ):
+                self.assertEqual(inspect_json_object_file(utf8_doc)["status"], "unreadable")
+            self.assertGreaterEqual(utf8_calls, 3)
+
+            # verify_json_object_entries premature EOF in Pass 1 and Pass 2
+            p1_calls = 0
+
+            def _verify_pass1_eof(fd: int, n: int) -> bytes:
+                nonlocal p1_calls
+                p1_calls += 1
+                if p1_calls == 1:
+                    return real_read(fd, 10)
+                if p1_calls == 2:
+                    return b""
+                return real_read(fd, n)
+
+            with mock.patch("os.read", side_effect=_make_read_hook({_inode_key(concat): _verify_pass1_eof})):
+                self.assertEqual(
+                    verify_json_object_entries(
+                        concat, lambda _b: True, allow_concatenated_objects=True
+                    ),
+                    ("unreadable", 0),
+                )
+            self.assertGreaterEqual(p1_calls, 2)
+
+            p2_calls = 0
+
+            def _verify_pass2_eof(fd: int, n: int) -> bytes:
+                nonlocal p2_calls
+                p2_calls += 1
+                if p2_calls == 3:
+                    return real_read(fd, 10)
+                if p2_calls == 4:
+                    return b""
+                return real_read(fd, n)
+
+            with mock.patch("os.read", side_effect=_make_read_hook({_inode_key(concat): _verify_pass2_eof})):
+                self.assertEqual(
+                    verify_json_object_entries(
+                        concat, lambda _b: True, allow_concatenated_objects=True
+                    ),
+                    ("unreadable", 0),
+                )
+            self.assertGreaterEqual(p2_calls, 4)
+
+            # Premature EOF must preserve aged temp during sweep_stale_temp_siblings
+            now_ns = time.time_ns()
+            old_ns = now_ns - 48 * 3600 * 10**9
+            swept_target = root / "swept.json"
+            swept_target.write_text('{"e0":{}}', encoding="utf-8")
+            swept_tmp = root / "swept.json.tmp"
+            swept_tmp.write_bytes(small.read_bytes())
+            os.utime(swept_tmp, ns=(old_ns, old_ns))
+            with mock.patch(
+                "os.read",
+                side_effect=_make_read_hook({_inode_key(swept_tmp): _eof_on_call(1)}),
+            ):
+                removed = sweep_stale_temp_siblings(
+                    swept_target,
+                    keep_newer=True,
+                    reclaim_corrupt_older_than_seconds=86400.0,
+                    now_ns=now_ns,
+                )
+            self.assertEqual(removed, [])
+            self.assertTrue(swept_tmp.exists())
+
+            # OSError / BlockingIOError during head, tail, and streaming body -> unreadable
+            def _raise_on_call(target_call: int, exc: OSError):
+                count = 0
+
+                def _fn(fd: int, n: int) -> bytes:
+                    nonlocal count
+                    count += 1
+                    if count == target_call:
+                        raise exc
+                    return real_read(fd, n)
+
+                return _fn
+
+            for target_call, exc in (
+                (1, BlockingIOError("EAGAIN")),
+                (2, OSError("EIO")),
+                (3, OSError("EIO")),
+            ):
+                with mock.patch(
+                    "os.read",
+                    side_effect=_make_read_hook({_inode_key(large): _raise_on_call(target_call, exc)}),
+                ):
+                    self.assertEqual(inspect_json_object_file(large)["status"], "unreadable")
+
+            # Concurrent mutation (file grows/changes during read) -> unreadable / changed
+            mut_file = root / "mut.json"
+            orig_bytes = b'{"e1":{"body":"' + (b"y" * 200) + b'"}}'
+            mut_file.write_bytes(orig_bytes)
+            mut_calls = 0
+
+            def _mutate_during_inspect(fd: int, n: int) -> bytes:
+                nonlocal mut_calls
+                mut_calls += 1
+                chunk = real_read(fd, min(n, 16) if mut_calls == 1 else n)
+                if mut_calls == 1:
+                    mut_file.write_bytes(b'{"truncated')
+                return chunk
+
+            with mock.patch(
+                "os.read",
+                side_effect=_make_read_hook({_inode_key(mut_file): _mutate_during_inspect}),
+            ):
+                self.assertEqual(inspect_json_object_file(mut_file)["status"], "unreadable")
+
+            mut_file.write_bytes(orig_bytes)
+            mut_calls = 0
+
+            def _mutate_during_verify(fd: int, n: int) -> bytes:
+                nonlocal mut_calls
+                mut_calls += 1
+                if mut_calls == 1:
+                    mut_file.write_bytes(orig_bytes + b" ")
+                    return b""
+                return real_read(fd, n)
+
+            with mock.patch(
+                "os.read",
+                side_effect=_make_read_hook({_inode_key(mut_file): _mutate_during_verify}),
+            ):
+                self.assertEqual(
+                    verify_json_object_entries(mut_file, lambda _b: True),
+                    ("changed", 0),
+                )
+
+            # files_byte_identical: asymmetric short reads succeed on small & >64 KiB files;
+            # premature EOF, OSError, and concurrent mutation return False.
+            big_a = root / "big_a.bin"
+            big_b = root / "big_b.bin"
+            big_payload = (b"0123456789abcdef" * 5000) + b"TAIL"
+            big_a.write_bytes(big_payload)
+            big_b.write_bytes(big_payload)
+            self.assertGreater(len(big_payload), 65536)
+
+            asym_hooks = {
+                _inode_key(big_a): lambda fd, n: real_read(fd, min(n, 128)),
+                _inode_key(big_b): lambda fd, n: real_read(fd, min(n, 77)),
+            }
+            with mock.patch("os.read", side_effect=_make_read_hook(asym_hooks)):
+                self.assertTrue(files_byte_identical(big_a, big_b))
+
+            for eof_key in (_inode_key(big_a), _inode_key(big_b)):
+                hooks = {eof_key: _eof_on_call(2)}
+                with mock.patch("os.read", side_effect=_make_read_hook(hooks)):
+                    self.assertFalse(files_byte_identical(big_a, big_b))
+
+            with mock.patch(
+                "os.read",
+                side_effect=_make_read_hook({_inode_key(big_a): _eof_on_call(1), _inode_key(big_b): _eof_on_call(1)}),
+            ):
+                self.assertFalse(files_byte_identical(big_a, big_b))
+
+            with mock.patch(
+                "os.read",
+                side_effect=_make_read_hook({_inode_key(big_a): _raise_on_call(1, OSError("EIO"))}),
+            ):
+                self.assertFalse(files_byte_identical(big_a, big_b))
+
+            mut_b = root / "mut_b.bin"
+            mut_a = root / "mut_a.bin"
+            mut_a.write_bytes(b"same-size-123456")
+            mut_b.write_bytes(b"same-size-123456")
+
+            def _grow_after_read(fd: int, n: int) -> bytes:
+                chunk = real_read(fd, n)
+                if chunk:
+                    mut_a.write_bytes(b"same-size-123456-grew")
+                return chunk
+
+            with mock.patch(
+                "os.read",
+                side_effect=_make_read_hook({_inode_key(mut_a): _grow_after_read}),
+            ):
+                self.assertFalse(files_byte_identical(mut_a, mut_b))
+
+            # Genuinely truncated small and >4096 B files remain invalid & reclaimable even under short reads
+            trunc_small = root / "trunc_small.json"
+            trunc_small.write_bytes(b'{"e1":{"body":"' + b"z" * 200)
+            trunc_large = root / "trunc_large.json"
+            trunc_large.write_bytes(b'{"e1":{"body":"' + b"z" * 5000)
+            short_all = lambda fd, n: real_read(fd, min(n, 128))
+            with mock.patch(
+                "os.read",
+                side_effect=_make_read_hook(
+                    {
+                        _inode_key(trunc_small): short_all,
+                        _inode_key(trunc_large): short_all,
+                    }
+                ),
+            ):
+                self.assertEqual(inspect_json_object_file(trunc_small)["status"], "invalid")
+                self.assertEqual(inspect_json_object_file(trunc_large)["status"], "invalid")
+
 
 if __name__ == "__main__":
     unittest.main()

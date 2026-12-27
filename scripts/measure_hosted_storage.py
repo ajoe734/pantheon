@@ -1777,15 +1777,13 @@ def _is_safe_drift_local_temp(
         files_byte_identical,
     )
 
-    if (
-        classify_json_object_file(
-            candidate,
-            allow_concatenated_objects=allow_concatenated_objects,
-        )
-        == "invalid"
-    ):
+    json_status = classify_json_object_file(
+        candidate,
+        allow_concatenated_objects=allow_concatenated_objects,
+    )
+    if json_status == "invalid":
         return True
-    return bool(files_byte_identical(candidate, target))
+    return json_status == "valid" and bool(files_byte_identical(candidate, target))
 
 
 def _writer_lock(target: Path) -> str | None:

@@ -1831,6 +1831,106 @@ class SweepLocalTempDriftSafeguards(unittest.TestCase):
                 self.assertEqual(mhs.sweep_local_temp(target, name, apply=False), "unsafe_identity")
                 self.assertTrue(temp.is_symlink())
 
+    def test_drift_short_reads_and_premature_eof_preserve_temp(self):
+        import time
+        from unittest.mock import patch
+
+        now_ns = time.time_ns()
+        hour_ns = 3600 * 10**9
+        real_read = os.read
+
+        def _id(path: Path) -> tuple[int, int]:
+            st = path.lstat()
+            return (st.st_dev, st.st_ino)
+
+        def _make_hook(mode_by_id: dict[tuple[int, int], str]):
+            counts: dict[tuple[int, int], int] = {}
+
+            def _hook(fd: int, n: int) -> bytes:
+                try:
+                    st = os.fstat(fd)
+                    key = (st.st_dev, st.st_ino)
+                except OSError:
+                    key = None
+                mode = mode_by_id.get(key) if key is not None else None
+                if mode is None:
+                    return real_read(fd, n)
+                cnt = counts.get(key, 0) + 1
+                counts[key] = cnt
+                if mode == "first_128" and cnt == 1:
+                    return real_read(fd, min(n, 128))
+                if mode == "tail_128" and cnt == 2:
+                    return real_read(fd, min(n, 128))
+                if mode == "eof_first" and cnt == 1:
+                    return b""
+                return real_read(fd, n)
+
+            return _hook
+
+        with tempfile.TemporaryDirectory() as td:
+            drift_dir = Path(td) / "reconciliation-drift"
+            drift_dir.mkdir(parents=True)
+            target = drift_dir / "drift_evaluations.json"
+            lock_path = drift_dir / ".drift_evaluations.json.lock"
+            temp = drift_dir / "drift_evaluations.json.tmp"
+            real_bytes = b'{"e1":{"evaluation_id":"e1"}}\n'
+            small_diff = json.dumps({"e2": {"body": "x" * 200}}).encode("utf-8")
+            large_diff = json.dumps({"e2": {"body": "x" * 5000}}).encode("utf-8")
+            corrupt = b'{"e2":{"body":"' + b"z" * 200
+
+            target.write_bytes(real_bytes)
+            lock_path.touch()
+            os.utime(target, ns=(now_ns - hour_ns, now_ns - hour_ns))
+
+            for payload, mode in (
+                (small_diff, "first_128"),
+                (large_diff, "tail_128"),
+                (small_diff, "eof_first"),
+            ):
+                temp.write_bytes(payload)
+                os.utime(temp, ns=(now_ns - 48 * hour_ns, now_ns - 48 * hour_ns))
+                with patch("os.read", side_effect=_make_hook({_id(temp): mode})):
+                    self.assertEqual(
+                        mhs.sweep_local_temp(target, temp.name, apply=False),
+                        "possible_recovery",
+                    )
+                with patch("os.read", side_effect=_make_hook({_id(temp): mode})):
+                    self.assertEqual(
+                        mhs.sweep_local_temp(target, temp.name, apply=True),
+                        "possible_recovery",
+                    )
+                self.assertEqual(temp.read_bytes(), payload)
+
+            # Premature EOF on byte-identical pair must not remove
+            temp.write_bytes(real_bytes)
+            os.utime(temp, ns=(now_ns - 48 * hour_ns, now_ns - 48 * hour_ns))
+            with patch("os.read", side_effect=_make_hook({_id(temp): "eof_first"})):
+                self.assertEqual(
+                    mhs.sweep_local_temp(target, temp.name, apply=False),
+                    "possible_recovery",
+                )
+            with patch("os.read", side_effect=_make_hook({_id(temp): "eof_first"})):
+                self.assertEqual(
+                    mhs.sweep_local_temp(target, temp.name, apply=True),
+                    "possible_recovery",
+                )
+            self.assertTrue(temp.exists())
+
+            # Genuinely truncated temp remains eligible/removed even with first-read 128 B cap
+            temp.write_bytes(corrupt)
+            os.utime(temp, ns=(now_ns - 48 * hour_ns, now_ns - 48 * hour_ns))
+            with patch("os.read", side_effect=_make_hook({_id(temp): "first_128"})):
+                self.assertEqual(
+                    mhs.sweep_local_temp(target, temp.name, apply=False),
+                    "eligible",
+                )
+            with patch("os.read", side_effect=_make_hook({_id(temp): "first_128"})):
+                self.assertEqual(
+                    mhs.sweep_local_temp(target, temp.name, apply=True),
+                    "removed",
+                )
+            self.assertFalse(temp.exists())
+
 
 if __name__ == "__main__":
     unittest.main()

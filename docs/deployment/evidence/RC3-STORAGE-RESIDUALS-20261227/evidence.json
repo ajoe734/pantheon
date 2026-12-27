@@ -60,6 +60,7 @@
     "shared_foundation": {
       "file": "services/foundation/reliable_delivery.py",
       "changes": [
+        "Added _StreamUnreadable, _stat_matches(), _fd_stat_unchanged(), and _read_exact() helpers in services/foundation/reliable_delivery.py. Updated files_byte_identical(), inspect_json_object_file(), and verify_json_object_entries() to loop across short reads until exact expected byte count is satisfied, verify eof and bytes_read == expected_size before calling decoder.decode(b'', final=True) and before returning valid/verified/identical (preventing mid-UTF-8 premature EOF from becoming UnicodeDecodeError -> 'invalid'), check _fd_stat_unchanged() (S_ISREG + dev/ino/mode/mtime_ns/ctime_ns/size, ignoring atime) across all 'invalid' returns and UnicodeDecodeError, and fail closed as 'unreadable'/'changed'/False on premature EOF, OSError, over-read, or concurrent file mutation. Also updated sweep_stale_temp_siblings() and scripts/measure_hosted_storage.py::_is_safe_drift_local_temp() to require json_status == 'valid' before calling files_byte_identical(), matching paper_fleet_reconciler.py so any 'unreadable' classification fails closed without attempting identity fallback.",
         "Added _open_regular_readonly() using O_RDONLY | O_NOFOLLOW | O_NONBLOCK followed by fstat(S_ISREG) so FIFOs and non-regular files never block before rejection; routed files_byte_identical(), inspect_json_object_file(), classify_json_object_file(), and verify_json_object_entries() through it. Also added O_NONBLOCK and fstat(S_ISREG) lock-file checks to sweep_locked_stale_temp_siblings(), PostgresReconciliationDriftStore._sweep_legacy_temps_verified_in_postgres(), and PaperFleetReconciler._sweep_safe_retired_temp_siblings().",
         "Added O(1)-RAM RFC 8259 streaming JSON helpers: inspect_json_object_file() (returns document_count and accepts keyword-only allow_concatenated_objects=False to stream-validate consecutive root {...} maps while keeping single-object default strict; decodes UTF-16 surrogate pairs to scalar Unicode code points before deduplication/byte-accounting, uses errors='surrogatepass' during UTF-8 byte counting, and fails closed as 'unreadable' with pending_empty=False on any complete JSON containing lone surrogates while keeping truncated/invalid \\uZZZZ as 'invalid'; in inspect_outbox_pending mode tracks all top-level keys in document 1 with bounded memory — up to min(max_keys, 1024) distinct keys, 4096-char per-key limit, and 64 KiB total distinct key bytes, failing closed as 'unreadable' if exceeded — setting has_duplicate_keys=True and pending_empty=False on any duplicate top-level key), classify_json_object_file(allow_concatenated_objects=False), files_byte_identical(), and extract_stale_temp_target(). Refuses symlinks (O_NOFOLLOW), non-regular files (O_NONBLOCK + fstat), unescaped control chars, invalid escapes/UTF-8, NaN/Infinity, trailing commas/tokens, and fails closed as 'unreadable' beyond max_depth=256 or max_keys=100000 or on OSError.",
         "Added json_values_equal() (rejects bool/int conflation while preserving 1 == 1.0) and verify_json_object_entries() (bounded batch streaming with max_record_bytes=2 MiB, max_batch_bytes=2 MiB, batch_size=100, max_keys=100000, max_key_index_bytes=4 MiB, max_depth=256, strict duplicate-key/NaN/Infinity rejection at every depth within a document, UTF-16 surrogate-pair merging with lone-surrogate 'unreadable' and invalid \\uZZZZ 'invalid' handling in read_key() plus surrogatepass byte counting, expected_stat + end-of-stream _stat_unchanged() identity check, and O_NOFOLLOW). When allow_concatenated_objects=True, runs a bounded two-pass last-wins check validating every document (including overridden earlier entries) in Pass 1 and verifying only final per-key records in Pass 2.",
@@ -191,8 +192,9 @@
   ],
   "review_remediation": {
     "reopened_pr": 9390,
-    "reopened_head_sha": "e25e57eedba604185b16c5c922f9c7ca4d668007",
+    "reopened_head_sha": "7e799d912bab026dcb7270c9bdbb92cbae3d9e0c",
     "prior_reopened_head_shas": [
+      "e25e57eedba604185b16c5c922f9c7ca4d668007",
       "e6e5f245ae08c68aa348b904d8ea3c06cc769ba3",
       "8b391c0423e25afb985feb0deb1e724fa6b31e73",
       "41d0a1a17f2bd3209f2af6db06a784da3544dde2",
@@ -203,6 +205,7 @@
     ],
     "reviewer": "Codex",
     "addressed": [
+      "Round 9 P1 AC1 (7e799d912b short-read misclassification in inspect_json_object_file boundary reads, streaming EOF/mutation checks, and files_byte_identical): reproduced all three pre-fix failures on 7e799d912b with first os.read(fd, n) capped at min(n, 128) on the target inode only — (1) 48h 1668 B LifecycleTelemetryOutbox.admit pending=1 temp with absent real deleted by PaperFleetReconciler._cleanup_retired_state_files as corrupt (exists_after=False); (2) 48h 276 B differing drift temp (e2 body=200 'x', real e1) returned possible_recovery in normal dry-run sweep_local_temp(apply=False) but returned removed under 128 B first-read cap (exists_after=False); (3) same 276 B temp deleted by ReconciliationDriftStore JSON startup sweep (exists_after=False). Fixed by adding _StreamUnreadable, _stat_matches(), _fd_stat_unchanged(), and _read_exact() in services/foundation/reliable_delivery.py; looping to satisfy expected read length across head/tail/chunk reads in inspect_json_object_file() and files_byte_identical(); enforcing eof + bytes_read == expected_size before decoder.decode(b'', final=True) and before returning valid/verified/identical in inspect_json_object_file() and verify_json_object_entries(); checking _fd_stat_unchanged() (S_ISREG + dev/ino/mode/mtime_ns/ctime_ns/size, ignoring atime) on every 'invalid' and UnicodeDecodeError exit; and requiring json_status == 'valid' before calling files_byte_identical() in both sweep_stale_temp_siblings() and scripts/measure_hosted_storage.py::_is_safe_drift_local_temp() (matching paper_fleet_reconciler.py). Added focused wall-clock-safe regression tests covering small/large (>4096 B) short reads, repeated short reads (128 B, 77 B, 7 B splitting 4-byte UTF-8), premature EOF (head, tail, mid-UTF-8 body, verify Pass 1/2, identical pair), OSError/BlockingIOError, concurrent mutation/growth, and genuinely truncated file reclamation across test_reliable_delivery.py, test_paper_fleet_reconciler.py, services/reconciliation-drift/test_stale_temp_sweep.py, and scripts/test_measure_hosted_storage.py.",
       "Round 8 P1 AC1 (scripts/measure_hosted_storage.py::sweep_local_temp accepted all 4 drift slots and unlinked >24h valid differing recovery files without content checks): added _RECONCILIATION_DRIFT_STORES, _stat_identity (ignores read-induced relatime atime changes while verifying dev/ino/mode/nlink/uid/gid/size/mtime/ctime), and _is_safe_drift_local_temp (lazy-imports reliable_delivery with REPO_ROOT on sys.path for standalone CLI use). Both dry-run and --apply now reject differing or unverifiable reconciliation-drift temps (including concatenated maps, lone surrogates, deep nesting, unreadable files) as 'possible_recovery', removing only >24h proven corrupt/truncated or byte-identical regular files while preserving all existing owner/candidate lock, identity, age, and mtime gates. Added regression coverage for all 4 slot names (exact Codex os._exit(99) + e5 repro, concatenated maps, unverifiable data, safe removals, gates, consumer-worker-state.json, and standalone /usr/bin/python3 CLI) in services/reconciliation-drift/test_stale_temp_sweep.py and scripts/test_measure_hosted_storage.py. Aligned evidence.json (including out-of-scope residual paper_runtime.py:9552) without editing docs/operations/storage-manifest.json (manifest_sync_required=true).",
       "Round 7 P1 AC1 (ReconciliationDriftStore._open_exclusive_temp unlinked valid fallback recovery files without 24h/content checks): replaced direct fallback unlink with pure O_CREAT|O_EXCL|O_WRONLY|O_NOFOLLOW allocation across the 4 bounded slots (<name>.tmp, .<name>.tmp, .<name>.fallback.tmp, .<name>.fallbk02.tmp). When all 4 slots are occupied, runs age-and-content-gated sweep_stale_temp_siblings() (reclaiming only >24h corrupt/truncated or byte-identical regular temps) and retries O_EXCL once; if all 4 bounded slots still hold protected recovery data or non-regular entries, fails closed with FileExistsError leaving every file intact. On os.replace failure, finally unlinks only the newly opened slot. Updated test_reconciliation_drift_fallback_temp_count_is_bounded_across_consecutive_crashes with exact per-file byte/JSON assertions for Codex's e0/e1/e2/e3 + failing/succeeding e4 repro (both fresh and 48h), full 4-slot crash/fail-closed/restart (both fresh and 48h), same-instance safe reclaim of 48h corrupt fallback1 and byte-identical fallback2, two-fixed-slot write success, sweep_local_temp eligibility for both fallback names, and 3-/4-symlink safety. Synced runtime_budget and proposed_manifest_entry to the true upper bound (<=2 fallback files, <=4 total temp siblings per store target; <=12 fallback / <=24 total across 6 stores; 0 steady-state on hosted Postgres) without touching docs/operations/storage-manifest.json (manifest_sync_required=true).",
       "Round 7 P2 (blocking os.open before fstat on FIFO/non-regular files in reliable_delivery.py:143-150,1373 and sibling lock opens): added _open_regular_readonly() using O_RDONLY|O_NOFOLLOW|O_NONBLOCK plus fstat(S_ISREG) and routed files_byte_identical(), inspect_json_object_file(), classify_json_object_file(), and verify_json_object_entries() through it; also added O_NONBLOCK and fstat(S_ISREG) lock-file guards to sweep_locked_stale_temp_siblings(), PostgresReconciliationDriftStore._sweep_legacy_temps_verified_in_postgres(), and PaperFleetReconciler._sweep_safe_retired_temp_siblings(). Added test_reconciliation_drift_fifo_target_and_lock_do_not_block_and_preserve_candidate (bounded subprocess timeout=5 for Codex's alert_handoffs.json FIFO + 48h temp repro, FIFO lock, and subsequent normal reconciliation_records.json / drift_reports.json sweep verification) and test_streaming_helpers_and_sweep_do_not_block_on_fifo in services/foundation/tests/test_reliable_delivery.py.",
@@ -220,66 +223,93 @@
     ]
   },
   "validation": {
+    "checklist_replay": [
+      {
+        "item": "連續中斷與後備槽上界（e6e5f245ae UUID 累積已改為四槽）",
+        "status": "passed",
+        "evidence": "test_reconciliation_drift_fallback_temp_count_is_bounded_across_consecutive_crashes in services/reconciliation-drift/test_stale_temp_sweep.py passed inside 31-test batch (task-148)."
+      },
+      {
+        "item": "後備槽復原內容保全（c430704df0 e3 遺失反例：新鮮/48h/空槽/成功/replace 失敗/重啟）",
+        "status": "passed",
+        "evidence": "Per-file byte/JSON checks in test_reconciliation_drift_fallback_temp_count_is_bounded_across_consecutive_crashes and test_reconciliation_drift_repeated_interruption_and_restart_preserves_both_siblings passed inside 31-test batch (task-148)."
+      },
+      {
+        "item": "Unicode 與非一般檔案（合法代理對、孤立代理碼、等價鍵、未知 schema、FIFO 無寫端及後續候選）",
+        "status": "passed",
+        "evidence": "test_surrogate_pairs_and_lone_surrogates_in_json_helpers and test_streaming_helpers_and_sweep_do_not_block_on_fifo (20 passed, task-128); test_reconcile_once_handles_surrogate_pair_and_lone_surrogate_retired_outbox_temps (120 passed, task-150); test_reconciliation_drift_fifo_target_and_lock_do_not_block_and_preserve_candidate (31 passed, task-148)."
+      },
+      {
+        "item": "四槽及手動清理一致性（sweep_local_temp 乾跑/套用、串接 map、差異與不可讀檔）",
+        "status": "passed",
+        "evidence": "test_sweep_local_temp_preserves_differing_and_unverifiable_drift_slots_across_all_four_names (31 passed, task-148); SweepLocalTempDriftSafeguards (72 passed, 15 subtests passed, task-149)."
+      },
+      {
+        "item": "短讀與串流提前結束（小檔、>4096 B 尾端短讀、重複短讀、提前 EOF、相等比較、真正截斷檔）",
+        "status": "passed",
+        "evidence": "Pre-fix repro confirmed on 7e799d912b (1668 B outbox deleted, 276 B drift sweep_local_temp(apply=True) removed & startup deleted). Fixed and replayed across test_short_reads_premature_eof_oserror_and_mutation_fail_closed (task-128), test_retired_outbox_short_reads_and_premature_eof_preserve_pending_and_reclaim_truncated (task-150), test_drift_short_reads_and_premature_eof_across_startup_pg_and_sweep_local (task-148), and test_drift_short_reads_and_premature_eof_preserve_temp (task-149)."
+      },
+      {
+        "item": "蒸餾佇列收斂、保留作業與冪等性（460 MB + WAL sidecar guard）",
+        "status": "passed",
+        "evidence": "services/source_ingestion/tests/test_distillation_queue_lifetime.py -k '460mb or wal_sidecar' passed (2 passed, 30 deselected, task-150). Prior-head unchanged distillation baseline (f9fae914b3): test_distillation_controller.py 65 passed, benchmark 8 passed, non-benchmark 24 passed (not re-run because distillation_controller.py and distillation_worker.py are unchanged since f9fae914b3)."
+      },
+      {
+        "item": "儲存預算及獨立殘項（manifest_sync_required=true、不改現役清冊、保留 paper_runtime.py:9552）",
+        "status": "passed",
+        "evidence": "runtime_budget.manifest_sync_required=true, storage_manifest_touched=false, check_storage_manifest.py passed (406 entries, 4 waivers, 0 failures), residual_findings retains paper-runtime-outbox-init-fresh-temp-sweep and Run 51905079269 unknown_state_file warnings."
+      },
+      {
+        "item": "環境限制略過項目（明確標註，不計通過）",
+        "status": "skipped_env_gated",
+        "evidence": "test_reconciliation_drift_store.py: 2 skipped (live Postgres TEST_DATABASE_URL not set); test_paper_fleet_reconciler.py: 2 skipped (real Redis proof unavailable); distillation_queue_lifetime.py: 30 deselected (only '460mb or wal_sidecar' re-run)."
+      }
+    ],
     "commands": [
       {
-        "command": "(python3 scripts/dev/provision_python_distribution.py --check-only || python3 scripts/dev/provision_python_distribution.py) && .venv-pantheon/bin/python3 scripts/ci_test_inventory.py check && python3 scripts/check_storage_manifest.py && git diff --check",
+        "command": ".venv-pantheon/bin/python3 -m pytest -q services/foundation/tests/test_reliable_delivery.py",
         "exit_code": 0,
-        "result": "venv verified; test inventory ok; check_storage_manifest.py passed (406 entries, 4 waivers, 0 failures); clean whitespace"
+        "result": "20 passed in 6.60s"
+      },
+      {
+        "command": ".venv-pantheon/bin/python3 -m pytest -q services/reconciliation-drift/test_stale_temp_sweep.py services/incidents/test_stale_temp_sweep.py",
+        "exit_code": 0,
+        "result": "31 passed, 8 warnings in 38.70s"
+      },
+      {
+        "command": ".venv-pantheon/bin/python3 -m pytest -q services/reconciliation-drift/tests/test_reconciliation_drift_store.py services/reconciliation-drift/tests/test_reconciliation_drift_worker_resilience.py",
+        "exit_code": 0,
+        "result": "45 passed, 2 skipped, 1 warning in 17.92s (skips: live Postgres TEST_DATABASE_URL)"
+      },
+      {
+        "command": ".venv-pantheon/bin/python3 -m pytest -q scripts/test_measure_hosted_storage.py scripts/test_dev_storage_budget_workflow.py",
+        "exit_code": 0,
+        "result": "72 passed, 15 subtests passed in 96.41s"
+      },
+      {
+        "command": ".venv-pantheon/bin/python3 -m pytest -q services/paper_fleet_reconciler/test_paper_fleet_reconciler.py",
+        "exit_code": 0,
+        "result": "120 passed, 2 skipped, 13 subtests passed in 24.03s (skips: real Redis proof)"
+      },
+      {
+        "command": ".venv-pantheon/bin/python3 -m pytest -q services/source_ingestion/tests/test_distillation_queue_lifetime.py -k '460mb or wal_sidecar'",
+        "exit_code": 0,
+        "result": "2 passed, 30 deselected in 9.89s"
+      },
+      {
+        "command": ".venv-pantheon/bin/python3 scripts/ci_test_inventory.py check && python3 scripts/check_storage_manifest.py && git diff --check",
+        "exit_code": 0,
+        "result": "test inventory ok; check_storage_manifest.py passed (406 entries, 4 waivers, 0 failures); clean whitespace"
       },
       {
         "command": ".venv-pantheon/bin/python3 scripts/check_test_wall_clock.py check",
         "exit_code": 0,
-        "result": "test wall-clock check: ok (full repo, 1m18s)"
+        "result": "test wall-clock check: ok (full repo)"
       },
       {
         "command": ".venv-pantheon/bin/python3 -c 'check_test_wall_clock.flagged_in_source on 6 changed test files'",
         "exit_code": 0,
         "result": "wall-clock targeted check: ok (6 files, 0 hits)"
-      },
-      {
-        "command": ".venv-pantheon/bin/python3 -m pytest -q scripts/test_measure_hosted_storage.py",
-        "exit_code": 0,
-        "result": "66 passed, 15 subtests passed in 86.91s"
-      },
-      {
-        "command": ".venv-pantheon/bin/python3 -m pytest -q scripts/test_dev_storage_budget_workflow.py",
-        "exit_code": 0,
-        "result": "5 passed in 0.61s"
-      },
-      {
-        "command": ".venv-pantheon/bin/python3 -m pytest -q services/foundation/tests/test_reliable_delivery.py",
-        "exit_code": 0,
-        "result": "19 passed in 4.06s"
-      },
-      {
-        "command": ".venv-pantheon/bin/python3 -m pytest -q services/reconciliation-drift/test_stale_temp_sweep.py services/incidents/test_stale_temp_sweep.py",
-        "exit_code": 0,
-        "result": "30 passed, 8 warnings in 40.08s"
-      },
-      {
-        "command": ".venv-pantheon/bin/python3 -m pytest -q services/reconciliation-drift/tests/test_reconciliation_drift_store.py services/reconciliation-drift/tests/test_reconciliation_drift_worker_resilience.py",
-        "exit_code": 0,
-        "result": "45 passed, 2 skipped, 1 warning in 17.18s"
-      },
-      {
-        "command": ".venv-pantheon/bin/python3 -m pytest -q services/paper_fleet_reconciler/test_paper_fleet_reconciler.py",
-        "exit_code": 0,
-        "result": "119 passed, 2 skipped, 13 subtests passed in 21.30s"
-      },
-      {
-        "command": ".venv-pantheon/bin/python3 -m pytest -q services/source_ingestion/tests/test_distillation_queue_lifetime.py -k '460mb or wal_sidecar'",
-        "exit_code": 0,
-        "result": "2 passed, 30 deselected in 10.73s"
-      },
-      {
-        "command": "prior-head unchanged distillation baseline (f9fae914b3): test_distillation_controller.py (65 passed), test_distillation_queue_lifetime.py benchmark (8 passed) and non-benchmark (24 passed)",
-        "exit_code": 0,
-        "result": "distillation_controller.py and test_distillation_queue_lifetime.py unchanged since f9fae914b3"
-      },
-      {
-        "command": "python3 scripts/git/diff_budget.py --base origin/dev --head HEAD",
-        "exit_code": 0,
-        "result": "pre-commit baseline exit 0 (production +1839, test +3122, docs/evidence +267); re-run after commit to confirm final head"
       }
     ]
   }

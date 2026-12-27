@@ -158,6 +158,57 @@ def _open_regular_readonly(path: str | Path) -> tuple[int, os.stat_result] | Non
     return fd, info
 
 
+class _StreamUnreadable(Exception):
+    """Raised internally when a streaming read hits premature EOF or anomaly."""
+
+
+def _stat_matches(cur: os.stat_result, baseline: os.stat_result) -> bool:
+    """Return True if ``cur`` is a regular file matching ``baseline`` identity/metadata."""
+
+    return (
+        stat.S_ISREG(cur.st_mode)
+        and cur.st_dev == baseline.st_dev
+        and cur.st_ino == baseline.st_ino
+        and cur.st_mode == baseline.st_mode
+        and cur.st_mtime_ns == baseline.st_mtime_ns
+        and cur.st_ctime_ns == baseline.st_ctime_ns
+        and cur.st_size == baseline.st_size
+    )
+
+
+def _fd_stat_unchanged(fd: int, baseline: os.stat_result) -> bool:
+    try:
+        cur = os.fstat(fd)
+    except OSError:
+        return False
+    return _stat_matches(cur, baseline)
+
+
+def _read_exact(fd: int, count: int) -> tuple[str, bytes]:
+    """Read exactly ``count`` bytes from ``fd``, looping across short reads.
+
+    Returns ``("ok", data)`` only when all ``count`` bytes were read,
+    ``("eof", partial)`` on premature EOF, or ``("error", b"")`` on ``OSError``
+    or an impossible over-read.
+    """
+
+    if count <= 0:
+        return ("ok", b"")
+    buf = bytearray()
+    while len(buf) < count:
+        remaining = count - len(buf)
+        try:
+            chunk = os.read(fd, remaining)
+        except OSError:
+            return ("error", b"")
+        if not chunk:
+            return ("eof", bytes(buf))
+        if len(chunk) > remaining:
+            return ("error", b"")
+        buf.extend(chunk)
+    return ("ok", bytes(buf))
+
+
 def files_byte_identical(
     path_a: str | Path,
     path_b: str | Path,
@@ -179,13 +230,17 @@ def files_byte_identical(
         if stat_a.st_size != stat_b.st_size:
             return False
         step = max(4096, int(chunk_size))
-        while True:
-            chunk_a = os.read(fd_a, step)
-            chunk_b = os.read(fd_b, step)
-            if chunk_a != chunk_b:
+        remaining = stat_a.st_size
+        while remaining > 0:
+            to_read = min(step, remaining)
+            status_a, chunk_a = _read_exact(fd_a, to_read)
+            status_b, chunk_b = _read_exact(fd_b, to_read)
+            if status_a != "ok" or status_b != "ok" or chunk_a != chunk_b:
                 return False
-            if not chunk_a:
-                return True
+            remaining -= to_read
+        if os.read(fd_a, 1) != b"" or os.read(fd_b, 1) != b"":
+            return False
+        return _fd_stat_unchanged(fd_a, stat_a) and _fd_stat_unchanged(fd_b, stat_b)
     except OSError:
         return False
     finally:
@@ -248,25 +303,36 @@ def inspect_json_object_file(
         return _result("unreadable")
     fd, info = opened
 
+    def _invalid_if_unchanged() -> dict[str, Any]:
+        if not _fd_stat_unchanged(fd, info):
+            return _result("unreadable")
+        return _result("invalid")
+
     try:
         size = info.st_size
         if size == 0:
-            return _result("invalid")
+            if os.read(fd, 1) != b"":
+                return _result("unreadable")
+            return _invalid_if_unchanged()
 
         # O(1) fast-path boundary check before full streaming validation.
         edge = min(size, 4096)
-        head = os.read(fd, edge)
+        head_status, head = _read_exact(fd, edge)
+        if head_status != "ok":
+            return _result("unreadable")
         head_stripped = head.lstrip(b" \t\r\n")
         if head_stripped and head_stripped[0] != ord("{"):
-            return _result("invalid")
+            return _invalid_if_unchanged()
         if size > edge:
-            os.lseek(fd, max(0, size - edge), os.SEEK_SET)
-            tail = os.read(fd, edge)
+            os.lseek(fd, size - edge, os.SEEK_SET)
+            tail_status, tail = _read_exact(fd, edge)
+            if tail_status != "ok":
+                return _result("unreadable")
         else:
             tail = head
         tail_stripped = tail.rstrip(b" \t\r\n")
         if tail_stripped and tail_stripped[-1] != ord("}"):
-            return _result("invalid")
+            return _invalid_if_unchanged()
 
         os.lseek(fd, 0, os.SEEK_SET)
         step = max(4096, int(chunk_size))
@@ -274,19 +340,27 @@ def inspect_json_object_file(
         buf = ""
         pos = 0
         eof = False
+        bytes_read = 0
 
         def refill() -> bool:
-            nonlocal buf, pos, eof
+            nonlocal buf, pos, eof, bytes_read
             if eof:
                 return False
             while True:
                 raw = os.read(fd, step)
                 if not raw:
+                    if bytes_read != size or not _fd_stat_unchanged(fd, info):
+                        raise _StreamUnreadable()
                     tail_text = decoder.decode(b"", final=True)
                     eof = True
                     buf = buf[pos:] + tail_text
                     pos = 0
                     return bool(tail_text)
+                if len(raw) > step:
+                    raise _StreamUnreadable()
+                bytes_read += len(raw)
+                if bytes_read > size:
+                    raise _StreamUnreadable()
                 text = decoder.decode(raw, final=False)
                 if text:
                     buf = buf[pos:] + text
@@ -464,7 +538,7 @@ def inspect_json_object_file(
 
         skip_ws()
         if not ensure(1) or buf[pos] != "{":
-            return _result("invalid")
+            return _invalid_if_unchanged()
 
         while True:
             pos += 1
@@ -486,7 +560,7 @@ def inspect_json_object_file(
             while stack:
                 skip_ws()
                 if not ensure(1):
-                    return _result("invalid")
+                    return _invalid_if_unchanged()
                 st = stack[-1]
                 ch = buf[pos]
                 depth = len(stack)
@@ -494,19 +568,19 @@ def inspect_json_object_file(
                 if st == 1 or st == 2:  # object expecting key (or '}' if st==1)
                     if ch == "}":
                         if st == 2:
-                            return _result("invalid")  # trailing comma
+                            return _invalid_if_unchanged()  # trailing comma
                         pos += 1
                         stack.pop()
                         if stack:
                             stack[-1] = 5 if stack[-1] > 0 else -3
                         continue
                     if ch != '"':
-                        return _result("invalid")
+                        return _invalid_if_unchanged()
                     if depth == 1 and capture_top_key:
                         if track_doc_keys:
                             ok, key_val, exceeded = read_string(key_limit)
                             if not ok:
-                                return _result("invalid")
+                                return _invalid_if_unchanged()
                             if exceeded or key_val is None:
                                 return _result("unreadable")
                             assert doc_seen_keys is not None
@@ -546,18 +620,18 @@ def inspect_json_object_file(
                         else:
                             ok, _, _ = read_string(0)
                             if not ok:
-                                return _result("invalid")
+                                return _invalid_if_unchanged()
                             current_top_key = None
                     else:
                         ok, _, _ = read_string(0)
                         if not ok:
-                            return _result("invalid")
+                            return _invalid_if_unchanged()
                     stack[-1] = 3
                     continue
 
                 if st == 3:  # object expecting ':'
                     if ch != ":":
-                        return _result("invalid")
+                        return _invalid_if_unchanged()
                     pos += 1
                     stack[-1] = 4
                     continue
@@ -573,7 +647,7 @@ def inspect_json_object_file(
                         if stack:
                             stack[-1] = 5 if stack[-1] > 0 else -3
                         continue
-                    return _result("invalid")
+                    return _invalid_if_unchanged()
 
                 if st == -3:  # array expecting ',' or ']'
                     if ch == ",":
@@ -586,7 +660,7 @@ def inspect_json_object_file(
                         if stack:
                             stack[-1] = 5 if stack[-1] > 0 else -3
                         continue
-                    return _result("invalid")
+                    return _invalid_if_unchanged()
 
                 if st == -1 and ch == "]":  # empty array
                     pos += 1
@@ -625,7 +699,7 @@ def inspect_json_object_file(
                     ):
                         skip_ws()
                         if not ensure(1):
-                            return _result("invalid")
+                            return _invalid_if_unchanged()
                         if buf[pos] == "]":
                             if not has_duplicate_keys and seen_pending == 1:
                                 pending_empty = True
@@ -647,7 +721,7 @@ def inspect_json_object_file(
                     )
                     ok, str_val, exceeded = read_string(128 if want_sv else 0)
                     if not ok:
-                        return _result("invalid")
+                        return _invalid_if_unchanged()
                     if want_sv:
                         if not exceeded and seen_schema_version == 1:
                             schema_version = str_val
@@ -655,18 +729,18 @@ def inspect_json_object_file(
                             schema_version = None
                 elif ch == "t":
                     if not read_literal("true"):
-                        return _result("invalid")
+                        return _invalid_if_unchanged()
                 elif ch == "f":
                     if not read_literal("false"):
-                        return _result("invalid")
+                        return _invalid_if_unchanged()
                 elif ch == "n":
                     if not read_literal("null"):
-                        return _result("invalid")
+                        return _invalid_if_unchanged()
                 elif ch == "-" or "0" <= ch <= "9":
                     if not read_number():
-                        return _result("invalid")
+                        return _invalid_if_unchanged()
                 else:
-                    return _result("invalid")
+                    return _invalid_if_unchanged()
 
                 if depth == 1 and st == 4 and inspect_outbox_pending and document_count == 1:
                     if current_top_key == "pending":
@@ -680,7 +754,10 @@ def inspect_json_object_file(
             if not ensure(1):
                 break
             if not allow_concatenated_objects or buf[pos] != "{":
-                return _result("invalid")
+                return _invalid_if_unchanged()
+
+        if not eof or bytes_read != size or not _fd_stat_unchanged(fd, info):
+            return _result("unreadable")
 
         if has_lone_surrogate:
             return _result(
@@ -706,8 +783,10 @@ def inspect_json_object_file(
             ),
             document_count=document_count,
         )
+    except _StreamUnreadable:
+        return _result("unreadable")
     except UnicodeDecodeError:
-        return _result("invalid")
+        return _invalid_if_unchanged()
     except OSError:
         return _result("unreadable")
     finally:
@@ -804,57 +883,73 @@ def verify_json_object_entries(
         return ("unreadable", 0)
     fd, info = opened
 
-    verified = 0
-    try:
-        if expected_stat is not None and (
-            info.st_dev != expected_stat.st_dev
-            or info.st_ino != expected_stat.st_ino
-            or info.st_mtime_ns != expected_stat.st_mtime_ns
-            or info.st_size != expected_stat.st_size
-        ):
-            return ("changed", 0)
-        if info.st_size == 0:
-            return ("invalid", 0)
-        baseline_stat = expected_stat if expected_stat is not None else info
+    class _StreamChanged(Exception):
+        """Raised internally when the file changes during streaming verification."""
 
-        def _stat_unchanged() -> bool:
-            try:
-                cur = os.fstat(fd)
-            except OSError:
-                return False
-            return (
-                cur.st_dev == baseline_stat.st_dev
-                and cur.st_ino == baseline_stat.st_ino
-                and cur.st_mtime_ns == baseline_stat.st_mtime_ns
-                and cur.st_size == baseline_stat.st_size
-            )
+    verified = 0
+    baseline_stat = expected_stat if expected_stat is not None else info
+
+    def _stat_unchanged() -> bool:
+        return _fd_stat_unchanged(fd, baseline_stat)
+
+    def _invalid_if_unchanged(count: int) -> tuple[str, int]:
+        if not _stat_unchanged():
+            return ("changed", count)
+        return ("invalid", count)
+
+    def _finish_status(status: str, count: int) -> tuple[str, int]:
+        if status == "invalid":
+            return _invalid_if_unchanged(count)
+        return (status, count)
+
+    try:
+        if expected_stat is not None and not _stat_matches(info, expected_stat):
+            return ("changed", 0)
+        expected_size = baseline_stat.st_size
+        if info.st_size == 0:
+            if os.read(fd, 1) != b"":
+                return ("changed", 0)
+            return _invalid_if_unchanged(0)
 
         step = max(4096, int(chunk_size))
         decoder = codecs.getincrementaldecoder("utf-8")(errors="strict")
         buf = ""
         pos = 0
         eof = False
+        bytes_read = 0
 
         def reset_stream() -> None:
-            nonlocal decoder, buf, pos, eof
+            nonlocal decoder, buf, pos, eof, bytes_read
             os.lseek(fd, 0, os.SEEK_SET)
             decoder = codecs.getincrementaldecoder("utf-8")(errors="strict")
             buf = ""
             pos = 0
             eof = False
+            bytes_read = 0
 
         def refill() -> bool:
-            nonlocal buf, pos, eof
+            nonlocal buf, pos, eof, bytes_read
             if eof:
                 return False
             while True:
                 raw = os.read(fd, step)
                 if not raw:
+                    if not _stat_unchanged():
+                        raise _StreamChanged()
+                    if bytes_read != expected_size:
+                        raise _StreamUnreadable()
                     tail_text = decoder.decode(b"", final=True)
                     eof = True
                     buf = buf[pos:] + tail_text
                     pos = 0
                     return bool(tail_text)
+                if len(raw) > step:
+                    raise _StreamUnreadable()
+                bytes_read += len(raw)
+                if bytes_read > expected_size:
+                    if not _stat_unchanged():
+                        raise _StreamChanged()
+                    raise _StreamUnreadable()
                 text = decoder.decode(raw, final=False)
                 if text:
                     buf = buf[pos:] + text
@@ -1097,7 +1192,7 @@ def verify_json_object_entries(
         if not allow_concatenated_objects:
             skip_ws()
             if not ensure(1) or buf[pos] != "{":
-                return ("invalid", 0)
+                return _invalid_if_unchanged(0)
             pos += 1
 
             seen_keys: set[str] = set()
@@ -1107,15 +1202,15 @@ def verify_json_object_entries(
             while True:
                 skip_ws()
                 if not ensure(1):
-                    return ("invalid", verified)
+                    return _invalid_if_unchanged(verified)
                 if buf[pos] == "}":
                     if not expect_first:
-                        return ("invalid", verified)  # trailing comma
+                        return _invalid_if_unchanged(verified)  # trailing comma
                     pos += 1
                     break
                 entry_status, key, raw_obj, raw_len = _parse_entry()
                 if entry_status != "ok" or key is None or raw_obj is None:
-                    return (entry_status, verified)
+                    return _finish_status(entry_status, verified)
                 if key in seen_keys:
                     return ("duplicate_key", verified)
                 key_bytes = len(key.encode("utf-8", errors="surrogatepass"))
@@ -1126,7 +1221,7 @@ def verify_json_object_entries(
 
                 dec_status, parsed_obj = _decode_strict_object(raw_obj)
                 if dec_status != "ok" or parsed_obj is None:
-                    return (dec_status, verified)
+                    return _finish_status(dec_status, verified)
 
                 batch.append((key, parsed_obj))
                 batch_bytes += raw_len
@@ -1137,7 +1232,7 @@ def verify_json_object_entries(
 
                 skip_ws()
                 if not ensure(1):
-                    return ("invalid", verified)
+                    return _invalid_if_unchanged(verified)
                 ch = buf[pos]
                 if ch == ",":
                     pos += 1
@@ -1146,17 +1241,19 @@ def verify_json_object_entries(
                 if ch == "}":
                     pos += 1
                     break
-                return ("invalid", verified)
+                return _invalid_if_unchanged(verified)
 
             skip_ws()
             if ensure(1):
-                return ("invalid", verified)  # trailing content after root object
+                return _invalid_if_unchanged(verified)  # trailing content after root object
 
             err = flush_batch()
             if err is not None:
                 return err
             if not _stat_unchanged():
                 return ("changed", verified)
+            if not eof or bytes_read != expected_size:
+                return ("unreadable", verified)
             return ("verified", verified)
 
         # Bounded two-pass last-wins verification for concatenated JSON maps.
@@ -1164,7 +1261,7 @@ def verify_json_object_entries(
         # entries) and records the last document index for each top-level key.
         skip_ws()
         if not ensure(1) or buf[pos] != "{":
-            return ("invalid", 0)
+            return _invalid_if_unchanged(0)
 
         last_doc_for_key: dict[str, int] = {}
         key_index_bytes = 0
@@ -1176,15 +1273,15 @@ def verify_json_object_entries(
             while True:
                 skip_ws()
                 if not ensure(1):
-                    return ("invalid", 0)
+                    return _invalid_if_unchanged(0)
                 if buf[pos] == "}":
                     if not expect_first:
-                        return ("invalid", 0)  # trailing comma
+                        return _invalid_if_unchanged(0)  # trailing comma
                     pos += 1
                     break
                 entry_status, key, raw_obj, _raw_len = _parse_entry()
                 if entry_status != "ok" or key is None or raw_obj is None:
-                    return (entry_status, 0)
+                    return _finish_status(entry_status, 0)
                 prev_doc = last_doc_for_key.get(key)
                 if prev_doc == doc_idx:
                     return ("duplicate_key", 0)
@@ -1198,12 +1295,12 @@ def verify_json_object_entries(
                     key_index_bytes += key_bytes
                 dec_status, _parsed_obj = _decode_strict_object(raw_obj)
                 if dec_status != "ok":
-                    return (dec_status, 0)
+                    return _finish_status(dec_status, 0)
                 last_doc_for_key[key] = doc_idx
 
                 skip_ws()
                 if not ensure(1):
-                    return ("invalid", 0)
+                    return _invalid_if_unchanged(0)
                 ch = buf[pos]
                 if ch == ",":
                     pos += 1
@@ -1212,18 +1309,20 @@ def verify_json_object_entries(
                 if ch == "}":
                     pos += 1
                     break
-                return ("invalid", 0)
+                return _invalid_if_unchanged(0)
 
             doc_idx += 1
             skip_ws()
             if not ensure(1):
                 break
             if buf[pos] != "{":
-                return ("invalid", 0)
+                return _invalid_if_unchanged(0)
 
         pass1_doc_count = doc_idx
         if not _stat_unchanged():
             return ("changed", 0)
+        if not eof or bytes_read != expected_size:
+            return ("unreadable", 0)
 
         # Pass 2 streams only effective last-wins entries in bounded batches.
         reset_stream()
@@ -1288,9 +1387,15 @@ def verify_json_object_entries(
             or not _stat_unchanged()
         ):
             return ("changed", verified)
+        if not eof or bytes_read != expected_size:
+            return ("unreadable", verified)
         return ("verified", verified)
+    except _StreamChanged:
+        return ("changed", verified)
+    except _StreamUnreadable:
+        return ("unreadable", verified)
     except UnicodeDecodeError:
-        return ("invalid", verified)
+        return _invalid_if_unchanged(verified)
     except OSError:
         return ("unreadable", verified)
     finally:
@@ -1380,15 +1485,13 @@ def sweep_stale_temp_siblings(
                 and (effective_now_ns - info.st_mtime_ns) > min_age_ns
             ):
                 reason: str | None = None
-                if (
-                    classify_json_object_file(
-                        entry.path,
-                        allow_concatenated_objects=allow_concatenated_objects,
-                    )
-                    == "invalid"
-                ):
+                json_status = classify_json_object_file(
+                    entry.path,
+                    allow_concatenated_objects=allow_concatenated_objects,
+                )
+                if json_status == "invalid":
                     reason = "corrupt"
-                elif files_byte_identical(entry.path, target):
+                elif json_status == "valid" and files_byte_identical(entry.path, target):
                     reason = "identical"
                 if reason is not None:
                     try:
