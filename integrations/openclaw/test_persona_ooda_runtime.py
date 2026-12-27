@@ -923,6 +923,7 @@ def test_brokered_prompt_guides_verified_tool_citations_and_removes_sessions_yie
 
     forbidden_legacy = (
         "Cite only CaseFile item_id or memory canonical_ref values",
+        "verified owner canonical_ref/canonical_ids",
         "returned to you by the memory tools",
         "citing only item_id values from that proposal's own case file",
         "from this run's",
@@ -932,19 +933,27 @@ def test_brokered_prompt_guides_verified_tool_citations_and_removes_sessions_yie
         for phrase in forbidden_legacy:
             assert phrase not in text, f"{name} still contains {phrase!r}"
         assert "from this cycle's" in text, name
-        assert "canonical_ref/canonical_ids" in text, name
-        assert "authorized research calls" in text, name
+        assert "memory/segment canonical_ref/canonical_ids" in text, name
+        assert "prefixed owner" in text, name
+        assert "owner_measurement.artifact_refs result IDs" in text, name
         assert "none_applicable_reason" in text, name
-        assert "never inputs, tool names, other tickets" in text, name
-        assert "failed/unused outputs" in text, name
+        assert (
+            "never inputs, approvals, guessed prefixes, tool names, other tickets, "
+            "failed/unused outputs, or dummy calls"
+        ) in text, name
+        assert "from authorized research" in text, name
         assert "sessions_spawn" in text and "native announce" in text, name
         assert "artifact/source/version/checksum/ticket binding" in text, name
         assert len(text.encode("utf-8")) <= rt.TURN_INPUT_BYTES_BUDGET, name
+
+    for name in ("case_raw", "case_proj", "rev_raw", "rev_proj"):
+        assert "no inputs/approvals/guessed prefixes" in prompts[name], name
 
     assert len(prompts["brokered_raw"].encode("utf-8")) <= 6000
     assert len(prompts["brokered_proj"].encode("utf-8")) <= 6000
     for name in ("rev_raw", "rev_proj"):
         assert prompts[name].count("from this cycle's") >= 3, name
+        assert prompts[name].count("owner_measurement.artifact_refs result IDs") >= 3, name
         assert "from that proposal's case file" in prompts[name], name
         assert "this cycle's successful draft/revision calls" in prompts[name], name
         assert "none_applicable_reason" in prompts[name], name
