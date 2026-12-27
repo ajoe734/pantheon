@@ -8,7 +8,7 @@ Env vars:
   OPENCLAW_PAPER_ADAPTER_ENABLED   — "true" enables paper orders (default: false)
   OPENCLAW_BROKER_SIDECAR_URL      — broker sidecar base URL (e.g. http://broker:8102)
   OPENCLAW_RUNTIME_MANAGER_URL     — runtime-manager base URL for active binding checks
-  PANTHEON_RUNTIME_MANAGER_TOKEN   — bearer token for runtime-manager calls
+  PANTHEON_RUNTIME_JWT_* — signing settings for runtime-manager requests
   OPENCLAW_PAPER_BROKER_AUDIT_PATH — override audit log path
 """
 from __future__ import annotations
@@ -21,6 +21,8 @@ import urllib.parse
 import uuid
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional
+
+from services.runtime_auth import resolve_runtime_manager_auth
 
 
 def _utc_now_iso() -> str:
@@ -135,12 +137,10 @@ class PaperBrokerAdapter:
                 os.getenv("OPENCLAW_RUNTIME_MANAGER_URL", "")
                 or os.getenv("PANTHEON_RUNTIME_MANAGER_URL", "")
             )
-        if runtime_manager_token is None:
-            runtime_manager_token = os.getenv("PANTHEON_RUNTIME_MANAGER_TOKEN", "runtime-control-internal")
         self._enabled = enabled
         self._broker_url = (broker_url or "").rstrip("/")
         self._runtime_manager_url = (runtime_manager_url or "").rstrip("/")
-        self._runtime_manager_token = (runtime_manager_token or "").strip()
+        self._runtime_manager_token = runtime_manager_token  # explicit test override only
         self._binding_resolver = binding_resolver
         self._audit = audit_log or PaperBrokerAuditLog()
         self._clock = clock
@@ -422,6 +422,21 @@ class PaperBrokerAdapter:
             )
         return binding
 
+    def _runtime_headers(self) -> Dict[str, str]:
+        auth = resolve_runtime_manager_auth(token=self._runtime_manager_token, env={
+            **os.environ,
+            "PANTHEON_RUNTIME_MANAGER_TOKEN": "",
+            "PANTHEON_RUNTIME_MANAGER_TOKEN_FILE": "",
+            "PANTHEON_RUNTIME_MANAGER_ACTOR_ID": "openclaw-paper-broker",
+            "PANTHEON_RUNTIME_MANAGER_ROLES": "operator",
+        })
+        if self._runtime_manager_token is None and (
+            auth.source != "jwt_mint" or not auth.tenant_id
+            or auth.tenant_id == "*" or "," in auth.tenant_id
+        ):
+            raise ValueError("Runtime JWT signing configuration and tenant are required")
+        return {"Accept": "application/json", **auth.headers()}
+
     def _resolve_active_binding(self, capital_pool_id: str) -> Optional[Dict[str, Any]]:
         if self._binding_resolver is not None:
             try:
@@ -447,9 +462,7 @@ class PaperBrokerAdapter:
             import httpx
 
             encoded_pool_id = urllib.parse.quote(capital_pool_id, safe="")
-            headers = {"Accept": "application/json"}
-            if self._runtime_manager_token:
-                headers["Authorization"] = f"Bearer {self._runtime_manager_token}"
+            headers = self._runtime_headers()
             with httpx.Client(timeout=5) as client:
                 response = client.get(
                     f"{self._runtime_manager_url}/api/runtimes/{encoded_pool_id}/active",

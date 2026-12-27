@@ -19,6 +19,7 @@ import importlib
 import json
 import os
 import sys
+import tempfile
 import types
 import unittest
 from pathlib import Path
@@ -26,6 +27,7 @@ from typing import Any, Dict, Optional
 from unittest.mock import MagicMock, patch
 
 
+_AUDIT_DIR = tempfile.TemporaryDirectory(prefix="live-gate-tests-")
 _ROOT = Path(__file__).resolve().parents[2]
 if str(_ROOT) not in sys.path:
     sys.path.insert(0, str(_ROOT))
@@ -143,7 +145,7 @@ def _make_adapter(
         human_approval_token=token,
         binding_resolver=binding_resolver,
         safe_mode_resolver=safe_mode_resolver,
-        audit_log=LiveGateAuditLog(path=audit_path or "/tmp/test-live-gate-audit.jsonl"),
+        audit_log=LiveGateAuditLog(path=audit_path or f"{_AUDIT_DIR.name}/test-live-gate-audit.jsonl"),
     )
 
 
@@ -412,7 +414,7 @@ class TestDryHandoff(unittest.TestCase):
         )
 
     def test_dry_handoff_returns_correct_fields(self, tmp_path: Optional[Path] = None) -> None:
-        audit_path = "/tmp/test-live-gate-dry-handoff.jsonl"
+        audit_path = f"{_AUDIT_DIR.name}/test-live-gate-dry-handoff.jsonl"
         adapter = self._make_passing_adapter(audit_path)
         result = adapter.dry_handoff(
             capital_pool_id="pool-a",
@@ -439,7 +441,7 @@ class TestDryHandoff(unittest.TestCase):
         self.assertEqual(attestation["safe_mode"], "normal")
 
     def test_dry_handoff_records_audit(self) -> None:
-        audit_path = "/tmp/test-live-gate-audit-record.jsonl"
+        audit_path = f"{_AUDIT_DIR.name}/test-live-gate-audit-record.jsonl"
         # Clear any prior audit
         Path(audit_path).parent.mkdir(parents=True, exist_ok=True)
         try:
@@ -469,7 +471,7 @@ class TestDryHandoff(unittest.TestCase):
             self.assertFalse(entry.get("is_real_order", True))
 
     def test_dry_handoff_denied_records_audit(self) -> None:
-        audit_path = "/tmp/test-live-gate-denied-audit.jsonl"
+        audit_path = f"{_AUDIT_DIR.name}/test-live-gate-denied-audit.jsonl"
         Path(audit_path).parent.mkdir(parents=True, exist_ok=True)
         try:
             Path(audit_path).unlink()
@@ -502,7 +504,7 @@ class TestDryHandoff(unittest.TestCase):
         self.assertEqual(denied_entries[0].get("error_code"), "KILL_SWITCH_UNSAFE_STATE")
 
     def test_dry_handoff_disabled_gate_fails(self) -> None:
-        audit_path = "/tmp/test-live-gate-disabled.jsonl"
+        audit_path = f"{_AUDIT_DIR.name}/test-live-gate-disabled.jsonl"
         adapter = _make_adapter(enabled=False, audit_path=audit_path)
         with self.assertRaises(LiveGateError) as ctx:
             adapter.dry_handoff(
@@ -585,7 +587,7 @@ class TestRuntimeManagerFailures(unittest.TestCase):
             human_approval_token=_VALID_TOKEN,
             binding_resolver=bad_resolver,
             safe_mode_resolver=lambda pool_id: "normal",
-            audit_log=LiveGateAuditLog(path="/tmp/test-live-gate-rm-fail.jsonl"),
+            audit_log=LiveGateAuditLog(path=f"{_AUDIT_DIR.name}/test-live-gate-rm-fail.jsonl"),
         )
         with self.assertRaises(LiveGateError) as ctx:
             adapter.check_all_gates(
@@ -606,7 +608,7 @@ class TestRuntimeManagerFailures(unittest.TestCase):
             human_approval_token=_VALID_TOKEN,
             binding_resolver=lambda pool_id: _ACTIVE_LIVE_BINDING,
             safe_mode_resolver=bad_safe_mode_resolver,
-            audit_log=LiveGateAuditLog(path="/tmp/test-live-gate-sm-fail.jsonl"),
+            audit_log=LiveGateAuditLog(path=f"{_AUDIT_DIR.name}/test-live-gate-sm-fail.jsonl"),
         )
         with self.assertRaises(LiveGateError) as ctx:
             adapter.check_all_gates(
@@ -623,7 +625,7 @@ class TestRuntimeManagerFailures(unittest.TestCase):
             enabled=True,
             human_approval_token=_VALID_TOKEN,
             runtime_manager_url="",
-            audit_log=LiveGateAuditLog(path="/tmp/test-live-gate-no-url.jsonl"),
+            audit_log=LiveGateAuditLog(path=f"{_AUDIT_DIR.name}/test-live-gate-no-url.jsonl"),
         )
         with self.assertRaises(LiveGateError) as ctx:
             adapter.check_all_gates(
@@ -661,7 +663,7 @@ class TestLiveGateRoutes(unittest.TestCase):
             token=_VALID_TOKEN,
             binding=_ACTIVE_LIVE_BINDING,
             safe_mode="normal",
-            audit_path="/tmp/test-live-gate-routes.jsonl",
+            audit_path=f"{_AUDIT_DIR.name}/test-live-gate-routes.jsonl",
         )
         self._orig = self._main._LIVE_GATE
         self._main._LIVE_GATE = self._adapter
@@ -764,7 +766,7 @@ class TestLiveGateRoutes(unittest.TestCase):
     def test_dry_handoff_denied_when_gate_disabled(self) -> None:
         disabled_adapter = _make_adapter(
             enabled=False,
-            audit_path="/tmp/test-live-gate-disabled-route.jsonl",
+            audit_path=f"{_AUDIT_DIR.name}/test-live-gate-disabled-route.jsonl",
         )
         self._main._LIVE_GATE = disabled_adapter
         resp = self._client.post(
@@ -787,6 +789,37 @@ class TestLiveGateRoutes(unittest.TestCase):
         body = resp.json()
         self.assertIn("entries", body)
         self.assertIn("count", body)
+
+
+def test_runtime_reads_refresh_between_active_binding_and_safe_mode():
+    from services.runtime_auth_inbound import validate_request_auth
+
+    env = {
+        "PANTHEON_RUNTIME_AUTH_MODE": "strict",
+        "PANTHEON_RUNTIME_JWT_SECRET": "live-gate-fixture",
+        "PANTHEON_RUNTIME_JWT_ISSUER": "fixture",
+        "PANTHEON_RUNTIME_JWT_AUDIENCE": "runtime",
+        "PANTHEON_RUNTIME_MANAGER_TOKEN": "legacy:admin",
+        "PANTHEON_TENANT_ID": "tenant-a",
+    }
+    with patch.dict(os.environ, env, clear=True), patch("httpx.Client") as client:
+        get = client.return_value.__enter__.return_value.get
+        get.return_value.status_code = 200
+        get.return_value.json.side_effect = [_ACTIVE_LIVE_BINDING, {"safe_mode_state": "normal"}]
+        adapter = LiveGateAdapter(runtime_manager_url="http://runtime.test")
+        with patch("time.time", return_value=1000):
+            assert adapter._call_runtime_manager_active_binding("pool-a") == _ACTIVE_LIVE_BINDING
+        with patch("time.time", return_value=1119):
+            assert adapter._call_runtime_manager_safe_mode("pool-a") == "normal"
+            assert get.call_count == 2
+            for call, issued in zip(get.call_args_list, (1000, 1119)):
+                ctx = validate_request_auth(
+                    authorization=call.kwargs["headers"]["Authorization"],
+                    required_roles=["operator"], env=env,
+                )
+                assert ctx.roles == {"operator"}
+                assert ctx.claims["tenant_id"] == "tenant-a"
+                assert ctx.claims["iat"] == issued and ctx.claims["exp"] == issued + 120
 
 
 if __name__ == "__main__":

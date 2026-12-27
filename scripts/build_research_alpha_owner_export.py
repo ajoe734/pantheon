@@ -19,9 +19,8 @@ if __name__ == "__main__":
     sys.dont_write_bytecode = True
     # Importing the directory predicates initializes a store whose constructor
     # ensures its parent exists. Use the existing cwd, never a runtime data dir.
-    # The served --collect-url path reads the BFF's own persona directory, so it keeps the real data dir.
-    if not any(arg.split("=", 1)[0] == "--collect-url" for arg in sys.argv[1:]):
-        os.environ["BFF_DATA_DIR"] = "."
+    # Served persona inputs come from the HTTP owner and Postgres, never local files.
+    os.environ["BFF_DATA_DIR"] = "."
 
 if not __package__:
     # Direct execution puts scripts/ on the path, but the persona classifiers
@@ -281,20 +280,30 @@ def served_persona_records(tenant):
     This process never composes the BFF app, so the read store is built here from the container's own
     Persona configuration. Any failure is a named refusal, never an empty or partial directory.
     """
+    check.identifier(tenant, "tenant_id")
     try:
+        from types import SimpleNamespace
+
         from services.control_plane.bff.core.owner_reads import selected_tenant
-        from services.control_plane.bff.persona_provisioning import MemoryPersonaProvisioningStore
+        from services.control_plane.bff.persona_provisioning import (
+            PostgresPersonaProvisioningStore, make_persona_provisioning_store,
+        )
         from services.control_plane.bff.personas import service
         from services.control_plane.bff.ports import create_persona_registry_write_owner
 
         # A memory ledger belongs to the BFF process; from here it would only ever look empty.
-        check.require(not isinstance(service._persona_provisioning_store(), MemoryPersonaProvisioningStore),
-                      "persona_directory_not_durable")
+        ledger = make_persona_provisioning_store(bootstrap=False)
+        check.require(isinstance(ledger, PostgresPersonaProvisioningStore), "persona_directory_not_durable")
+        # The directory resolves its ledger through the lazy service singleton. Only bind
+        # an unused slot in this standalone process, exposing just the READ ONLY transaction.
+        check.require(service._PERSONA_PROVISIONING_STORE is None, "persona_directory_already_initialized")
         scope = selected_tenant.set(tenant)
         try:
+            service._PERSONA_PROVISIONING_STORE = SimpleNamespace(list_for_directory=ledger.list_for_directory)
             snapshot = service._get_persona_directory_snapshot(
                 tenant, read_store=_PersonaReadStore(create_persona_registry_write_owner()))
         finally:
+            service._PERSONA_PROVISIONING_STORE = None
             selected_tenant.reset(scope)
     except check.Invalid:
         raise
@@ -309,6 +318,7 @@ def collect_reads(base_url, token, tenant, fetch=_http_get, now=None, personas=N
     Uses only the Research service's own tenant-scoped read credential. A missing or disagreeing server
     total is a failure, never an empty or partial success.
     """
+    check.identifier(tenant, "tenant_id")
     check.require(isinstance(base_url, str) and re.fullmatch(r"https?://[^\s/?#]+(?::\d+)?", base_url.rstrip("/")),
                   "research_url")
     check.require(isinstance(token, str) and token and token == token.strip(), "research_token")
