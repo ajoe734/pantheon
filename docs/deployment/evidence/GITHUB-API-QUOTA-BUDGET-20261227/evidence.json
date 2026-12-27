@@ -4,7 +4,7 @@
   "owner": "Antigravity",
   "reviewer": "Claude",
   "problem_register_class": "RC1 WP1.3 transient/quota GitHub API (docs/operations/problem-register.md line 1192)",
-  "base_sha": "b9672a7477c6f9f4eabbe8cbcb8bbcc8c2ca300a",
+  "base_sha": "6b51c652884635a9cc05ae6ebeba24c349dfcffd",
   "reopen_review_addressed": {
     "pr": 9422,
     "prior_reopen_d509a421929a": "6 fixes: (1) complete pre-merge safety fields (url/isDraft/autoMergeRequest) with gh pr view fallback and fail-closed revalidate_before_merge; (2) body-verified ETag seeding, check-runs-first short-circuit, update_gate_check never extending 30m cached_at TTL; (3) event/run-scoped latest_check_runs + _fetch_rollup_graphql_details covering #1265 both orders and same-event reruns; (4) redacted secret patterns, safe enum dev_supervisor error categories, event-time worker filtering separating unlocatable_boundary_calls, indicative-only snapshot labeling; (5) PR_CACHE_MAX_WORKFLOW_IDS=32, _safe_cache_timestamp, drop-on-load, idle 6h prune, 131072 B cap; (6) _integrate_candidate_body wrapper + test placement for 0-conflict PR #9399 composition.",
@@ -12,7 +12,8 @@
     "ci_red_return_a381259da8c0": "Fixed Smoke acceptance failure in test_supervisor.AutoIntegratorUnblockAuthorityTests (run 52049958074 job 160961864550): mapped non-allowlisted final-pr-incomplete and final-pr-not-open literals in revalidate_before_merge to canonical unblock_contract.REASONS values (final-pr-refresh-failed for incomplete/malformed safety fields or empty state; final-pr-missing for non-OPEN state), synced origin/dev de2b309fbc44, and added unblock_contract.REASONS membership plus end-to-end open_unblock=True assertions in test_auto_integrator.py.",
     "ci_red_return_35557fb9f5d7": "CI run 52067703125 on 35557fb9f5d7 passed Smoke acceptance, Commit trailers, Runtime mirror guard, Test sweep (shard 0/1/2), Service suites (postgres/heavy installs/misc), Research suite, and Pantheon canonical review gate; only Service suites (runtime) (job 161032659563) failed due to an unrelated 1s wall-clock flake in services/telemetry/test_runtime_summary_projection.py:339 (age_seconds 2157355 != 2157354), recorded in residual_findings_outside_scope. Resolved Codex residual finding from 35557fb9f5d7 by moving DEFAULT_PR_CACHE_FILE to .orchestrator/worker-runtime/auto-integrator-pr-cache.json (ignored by .gitignore:35) with unit test coverage. Synced origin/dev b9672a7477c6 and re-verified 0-conflict merge-tree with PR #9399 (e8da3ba0d244).",
     "reopen_review_c7f92a1c975f": "Claude reopen on PR #9422 (head c7f92a1c975f): gh v2.45.0 pr list only returns the first 100 statusCheckRollup contexts without truncation warning, whereas gh pr view paginates all contexts via preloadPrChecks. Superseded in reopen_review_049ccab863c6 by unconditionally using gh pr list --json number + gh pr view --json PR_DETAIL_FIELDS on every cache miss (avoiding the 10-pt pr list cost). Hardened scripts/measure_github_api_usage.py with unit tests.",
-    "reopen_review_049ccab863c6": "Claude reopen on PR #9422 (head 049ccab863c6): GraphQL bills by points (rateLimit.cost by nodeCount), not call count. Verified on gh 2.45.0 via GH_DEBUG=api + rateLimit{cost nodeCount} on PR #9422: gh pr list --json PR_DETAIL_FIELDS --limit 10 = 10 pts (nodeCount=102020) vs gh pr list --json number = 1 pt (nodeCount=10) + gh pr view --json PR_DETAIL_FIELDS = 1 pt (nodeCount=10201, paginated >100 contexts) + _fetch_rollup_graphql_details = 1 pt (nodeCount=100). Reverted fetch_pr_for_task normal path to always run gh pr list --json number + gh pr view --json PR_DETAIL_FIELDS on cache miss, deleted PR_LIST_ROLLUP_PAGE_SIZE and _pr_list_item_needs_view, kept diagnostic-only isRequired and 304 ETag cache (0 pts on hit, 2 pts on miss vs 3 pts base, never exceeding base). Updated quota_cost_model_rest_vs_graphql, problem-register.md, and measure_github_api_usage.py to use measured GraphQL points and flag graphql_points_vs_calls_mismatch (local GraphQL calls cannot be subtracted directly from rate_limit.graphql.used points)."
+    "reopen_review_049ccab863c6": "Claude reopen on PR #9422 (head 049ccab863c6): GraphQL bills by points (rateLimit.cost by nodeCount), not call count. Verified on gh 2.45.0 via GH_DEBUG=api + rateLimit{cost nodeCount} on PR #9422: gh pr list --json PR_DETAIL_FIELDS --limit 10 = 10 pts (nodeCount=102020) vs gh pr list --json number = 1 pt (nodeCount=10) + gh pr view --json PR_DETAIL_FIELDS = 1 pt (nodeCount=10201, paginated >100 contexts) + _fetch_rollup_graphql_details = 1 pt (nodeCount=100). Reverted fetch_pr_for_task normal path to always run gh pr list --json number + gh pr view --json PR_DETAIL_FIELDS on cache miss, deleted PR_LIST_ROLLUP_PAGE_SIZE and _pr_list_item_needs_view, kept diagnostic-only isRequired and 304 ETag cache (0 pts on hit, 2 pts on miss vs 3 pts base, never exceeding base). Updated quota_cost_model_rest_vs_graphql, problem-register.md, and measure_github_api_usage.py to use measured GraphQL points and flag graphql_points_vs_calls_mismatch (local GraphQL calls cannot be subtracted directly from rate_limit.graphql.used points).",
+    "ci_red_return_e75ca94186": "CI run 52092308126 on Claude-approved head e75ca94186356f395b4ccf2219e48457c6cd19c2 passed 15/16 completed checks (all Service suites jobs, Smoke acceptance, Commit trailers, Runtime mirror guard, Research suite, Test sweep shards 0 & 2, and Pantheon canonical review gate; Service suites aggregator was still queued). Only Test sweep (shard 1) (job 161104159441) failed due to an unrelated 600.0s timeout in scripts/test_dev_tw_market_refresh.py (482.4s / 297 passed in prior run 52067703125 job 161032659573), recorded in residual_findings_outside_scope. Synced origin/dev 6b51c6528846 (merge 18daf58bee97), re-verified 0-conflict merge-tree with PR #9399 (e8da3ba0d244), and re-ran local verification with functional code from approved e75ca94186 unchanged."
   },
   "residual_findings_outside_scope": [
     {
@@ -21,6 +22,13 @@
       "test": "TestPaperAccountSummaryCarry.test_replacement_is_refused_unless_the_incoming_book_lineage_proves_the_previous_binding (case='foreign_tenant')",
       "observed_in": "PR #9422 CI run 52067703125 job 161032659563 (head 35557fb9f5d7)",
       "detail": "1-second wall-clock boundary flake: age_seconds ticked from 2157354 to 2157355 between before=store.get(...) and after=store.get(...). Left untouched as outside GITHUB-API-QUOTA-BUDGET-20261227 scope; coordinator should attach to the telemetry test-flakiness/clock-injection class."
+    },
+    {
+      "area": "scripts/dev_tw_market_refresh",
+      "location": "scripts/test_dev_tw_market_refresh.py (6,992 lines / 297 tests in Test sweep shard 1)",
+      "test": "scripts/test_dev_tw_market_refresh.py (600s per-file sweep timeout)",
+      "observed_in": "PR #9422 CI run 52092308126 job 161104159441 (head e75ca9418635)",
+      "detail": "Timed out at 600.0s in Test sweep (shard 1); same file took 482.4s (297 passed) in prior passing run 52067703125 job 161032659573. Unrelated to GITHUB-API-QUOTA-BUDGET-20261227 scope; left untouched for coordinator to attach to the CI test-runtime/sharding class."
     }
   ],
   "peer_coordination": {
@@ -29,7 +37,7 @@
     "state_checked": "review_approved",
     "head_sha": "e8da3ba0d244cb4aceeb8838c24a1fc95c1eee3f",
     "merge_tree_conflicts": 0,
-    "combined_test_verification": "Prior combined merge-tree e20e8dc3e85f (a70d999b1fa9 + b9a037d813): 240 passed, 776 subtests in 29.74s (exit 0); refreshed merge-tree vs e8da3ba0d244 has 0 conflicts (tree updated post-commit in verification note).",
+    "combined_test_verification": "Prior combined merge-tree e20e8dc3e85f (a70d999b1fa9 + b9a037d813): 240 passed, 776 subtests in 29.74s (exit 0); refreshed merge-tree vs e8da3ba0d244 after merging origin/dev 6b51c6528846 (18daf58bee97) is 889a230b4f3f with 0 conflicts.",
     "hunk_isolation": "Disjoint hunks in auto_integrator.py, test_auto_integrator.py, and problem-register.md (line 1192 vs PR #9399 lines 1171, 1206)."
   },
   "measurement_tool_guarantees": {
@@ -269,14 +277,14 @@
   "verification": {
     "status": "passed",
     "commands": [
-      "PYTHONPATH=.orchestrator $PANTHEON_PY -m unittest test_supervisor.AutoIntegratorUnblockAuthorityTests -> Ran 29 tests in 10.268s, OK (exit 0)",
-      "$PANTHEON_PY -m pytest -q scripts/test_measure_github_api_usage.py scripts/git/test_auto_integrator.py scripts/test_run_auto_integrator.py scripts/test_auto_integrator_install.py -> 231 passed, 725 subtests passed in 24.33s (exit 0)",
+      "PYTHONPATH=.orchestrator $PANTHEON_PY -m unittest test_supervisor.AutoIntegratorUnblockAuthorityTests -> Ran 29 tests in 13.726s, OK (exit 0)",
+      "$PANTHEON_PY -m pytest -q scripts/test_measure_github_api_usage.py scripts/git/test_auto_integrator.py scripts/test_run_auto_integrator.py scripts/test_auto_integrator_install.py -> 231 passed, 725 subtests passed in 16.03s (exit 0)",
       "git check-ignore -v .orchestrator/worker-runtime/auto-integrator-pr-cache.json -> .gitignore:35:.orchestrator/worker-runtime/ (exit 0)",
-      "git merge-tree --write-tree e8da3ba0d244cb4aceeb8838c24a1fc95c1eee3f HEAD -> re-verified post-commit (0 conflicts; see handoff)",
+      "git merge-tree --write-tree e8da3ba0d244cb4aceeb8838c24a1fc95c1eee3f HEAD -> 889a230b4f3f24f53bf6964cee789649ee497598 (0 conflicts)",
       "python3 scripts/check_test_wall_clock.py check -> test wall-clock check: ok (exit 0)",
       "git diff --name-status origin/dev | python3 scripts/check_staged_generated_files.py --diff-name-status -> exit 0",
       "git diff --check origin/dev -> exit 0",
-      "evidence.json line count -> 283 lines (<= 400 diff_budget.py cap)",
+      "evidence.json line count -> 291 lines (<= 400 diff_budget.py cap)",
       "python3 scripts/measure_github_api_usage.py --start-ts 2026-12-27T01:05:00Z --end-ts 2026-12-27T02:35:00Z --json -> exit 0, 0 persistent writes, credentials_logged=false"
     ]
   }
