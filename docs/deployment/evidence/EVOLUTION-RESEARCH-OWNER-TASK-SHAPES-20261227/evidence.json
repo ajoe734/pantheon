@@ -12,8 +12,32 @@
   "contract": [
     "Only a missing constraints key can enter the new branch. Require a top-level tenant_id and either rapid_eval with the intake handoff flag, candidate-bound task_id and dataset_lineage object, or collector_query_plan with a tenant-matching collector_query_plan.v1 plan. Check conflicting tenant stamps before reducing.",
     "An empty constraints object in the export represents no constraint fields for DEV-3. Stored rows remain untouched. _pick keeps present scalar fields and _lineage retains persona identifiers without the rest of the metadata. No run adapter, dispatch mode, requested mode, update time or tenant is inferred.",
+    "Check dataset_lineage tenant stamps on tasks and runs, at the top level and under metadata, against the previously resolved owner before dropping those stamps. Never infer ownership from lineage.",
     "Keep the #9394 read-only directory, owner authorization, tenant filtering, five-minute observation window, counts, size limits, Alpha classification and viewer unchanged."
   ],
+  "review_resubmission": {
+    "pr": 9415,
+    "previous_head": "62eac7074a4a97744bd74f33507146702e2c8fb8",
+    "previous_ci": "Run 52026944133, job 160906137789. Shard 1 timed out on scripts/test_dev_tw_market_refresh.py after 600 seconds. The same job passed all 83 offline verifier tests. No retry of the old head or change to CI limits.",
+    "base": "bb119806bf753d6768a02de5cce6270425b2d23b",
+    "source_commit": "cc47374209fe118e7fa50f76dcc94eb6a89b0f6f",
+    "regression": "Before the follow-up, changing just the native run's metadata.dataset_lineage.tenant_id to another tenant did not raise Invalid. The new test requires conflicting_tenant.",
+    "viewer_counts": "The base includes #9412 (e16db5cb65). The mixed CLI test now runs the BFF _scoped_tasks filter on the same scoped owner body and count headers. Both the viewer and export retain nine tasks and one unscoped exclusion. The other tenant does not contribute to that exclusion.",
+    "verification": [
+      {
+        "command": "timeout 840 \"$PY\" -m pytest -q -p no:cacheprovider scripts/test_build_research_alpha_owner_export.py scripts/test_verify_research_alpha_owner_reads.py scripts/test_evolution_research_owner_readback.py services/control-plane/bff/tests/test_research_tasks_read.py --tb=short --disable-warnings",
+        "result": "Exit 0, 382 passed and 15 warnings in 500.14 s using the checkout-specific provisioned Python."
+      },
+      {
+        "command": "timeout 150 \"$PY\" -m pytest -q -p no:cacheprovider scripts/test_build_research_alpha_owner_export.py -k 'native_task or conventional_tasks' --tb=short",
+        "result": "Exit 0, 27 passed in 24.65 s."
+      },
+      {
+        "check": "Separate temporary Python -I -B replay using the Research TestClient in strict mode with local test authorization, intake_imitation_candidate, six weekly QueryPlanStore refreshes, collect_reads, build_export and BFF list/detail projections.",
+        "result": "Exit 0. Of 27 local source tasks, 25 scoped and exported with identical ordered IDs (16 conventional, 3 rapid_eval, 6 collector plans). One unstamped and one foreign task excluded. All three run IDs preserved. Two evaluations visible and one test-only evaluation hidden in both projections. Removing a run's own stamp and introducing a conflicting tenant_id or tenantId in its top-level lineage failed both times against the parent owner."
+      }
+    ]
+  },
   "verification": [
     {
       "command": "timeout 720 \"$PY\" -m pytest -q -p no:cacheprovider scripts/test_build_research_alpha_owner_export.py scripts/test_verify_research_alpha_owner_reads.py scripts/test_evolution_research_owner_readback.py --tb=short",
@@ -45,7 +69,8 @@
   "runtime_budget": "Existing on-demand, in-memory reduction and stdout only. No new or modified persistent writer, emitter, job, network request or directory. Existing 64 MiB capture and 8 MiB export limits unchanged. Added stored objects and growth per day are zero. Test stores are temporary.",
   "manifest_sync_required": false,
   "residual_findings": [
-    "Separate AC1 risk from code inspection. services/control-plane/bff/ports/job_read.py discards response headers and research/routes/tasks.py counts unstamped tasks in the returned body. A tenant-scoped owner body excludes such rows while X-Excluded-Unscoped-Count can be positive. The verifier checks that count against viewer metadata. Route this to the BFF count owner. Local verifier fixtures supply matching counts.",
+    "Previous AC1 viewer count mismatch addressed in source by EVOLUTION-RESEARCH-OWNER-EXCLUDED-COUNT-20261227 (#9412). Hosted verification is still separate.",
+    "Shared market refresh test timing belongs to TW-CHIP-REFRESH-NONTRADING-DAY-CATCHUP-20261227 (#9427). No market, deployment or workflow files changed here. Fresh CI required on the new PR head.",
     "AC2 still requires an actual replicated sample. No change to Alpha evidence, classification or empty-sample checks."
   ],
   "hosted_retest": {
