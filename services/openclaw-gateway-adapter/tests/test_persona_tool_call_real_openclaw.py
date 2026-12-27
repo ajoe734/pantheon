@@ -233,7 +233,7 @@ def _local_memory(tmp_path, monkeypatch):
     monkeypatch.setenv("PANTHEON_PERSONA_MEMORY_STORE", str(tmp_path / "persona.json"))
 
 
-def _formal_sync_agents(tmp_path, monkeypatch, *, grants=None):
+def _formal_sync_agents(tmp_path, monkeypatch, *, grants=None, effective=None):
     """The ``agents.list`` that the adapter's own persona ensure writes for the parent and its research child."""
     config = {
         "agents.list": [{"id": "main"}],
@@ -259,6 +259,19 @@ def _formal_sync_agents(tmp_path, monkeypatch, *, grants=None):
         workspace_ref=str(adapter._OPENCLAW_AGENT_WORKSPACE_ROOT / AGENT),
     ))
     assert ensured["research_child_agent_id"] == CHILD
+    if effective:
+        revision = {"revision_id": "ptp-alpha-r3", "state": "effective", "active_grants": effective}
+        state = {"active_revision": revision["revision_id"], "revisions": [revision]}
+        ensured = adapter._sync_trading_persona_agent(adapter.OpenClawTradingPersonaEnsureRequest(
+            persona={"persona_id": AGENT, "name": "Alpha", "mandate": "TW equity", "tenant_id": "tenant-dev",
+                     "metadata": {"tool_profile_state": state}},
+            workspace_ref=str(adapter._OPENCLAW_AGENT_WORKSPACE_ROOT / AGENT),
+        ))
+        readback = sync.readback_agent_tool_profile(cli, AGENT)
+        assert ensured["status"] == "updated"
+        assert ensured["tool_profile"] == readback["tools"] == PERSONA_NATIVE_AGENT_TOOL_PROFILE
+        assert ensured["unpublished_mcp"] == readback["unpublished_mcp"] == {
+            ptb.PERSONA_MARKET_DATA_SNAPSHOT_TOOL: "mcp_grant_schema_digest_mismatch"}
     if grants:
         profile = sync.build_governed_persona_tool_profile(
             enable_native_search_and_subagent=True, extra_granted_tools=list(grants))
@@ -480,7 +493,12 @@ def test_worker_catalog_requires_isolation_and_digest(worker_owner, tmp_path):
     assert methods[-1] == "tools/list"
 
 
+STALE_MARKET_DIGEST = "sha256:ec7ac0d1c62a1ee4374b44e051e85445139402d0f87e4e5c9096f4b3df6039d4"
+
+
 @pytest.mark.parametrize("tool,keyword,server,version,digest", [
+    pytest.param(ptb.PERSONA_MARKET_DATA_SNAPSHOT_TOOL, "daily bars", ptb.MARKET_DATA_MCP_SERVER_ID,
+                 ptb.MARKET_DATA_TOOL_VERSION, STALE_MARKET_DIGEST, id="stale-market-grant"),
     (ptb.PERSONA_MARKET_DATA_SNAPSHOT_TOOL, "daily bars", ptb.MARKET_DATA_MCP_SERVER_ID,
      ptb.MARKET_DATA_TOOL_VERSION, ptb.MARKET_DATA_SCHEMA_DIGEST),
     (ptb.PERSONA_RESEARCH_BACKTEST_TOOL, "vectorbt", ptb.RESEARCH_BACKTEST_MCP_SERVER_ID,
@@ -499,7 +517,11 @@ def test_granted_mcp_discovery(plugin, tmp_path, monkeypatch, tool, keyword, ser
     pin = {"governance_decision_id": "fixture-grant", "tool_version": version, "server_id": server,
            "schema_digest": digest, "data_classes": ["market_daily", "official_reference"],
            "expires_at": "2099-01-01T00:00:00Z", "read_write_behavior": "read_only"}
-    agents = _formal_sync_agents(tmp_path, monkeypatch, grants={tool: pin})
+    stale = digest == STALE_MARKET_DIGEST
+    if stale:
+        agents = _formal_sync_agents(tmp_path, monkeypatch, effective={tool: pin})
+    else:
+        agents = _formal_sync_agents(tmp_path, monkeypatch, grants={tool: pin})
     env = {**ON, "PERSONA_QUANTLIB_PRICING_ENABLED": "true", "PERSONA_RESEARCH_WORKER_MCP_ENABLED": "true"}
     servers = {sid: sync.build_governed_mcp_server_entry(sid, env)
                for sid, enabled in sync.governed_mcp_activation(env).items() if enabled}
@@ -511,7 +533,7 @@ def test_granted_mcp_discovery(plugin, tmp_path, monkeypatch, tool, keyword, ser
         assert persona_id == AGENT and tenant_id == "tenant-dev"
         return {"persona_id": AGENT, "status": "allowed", "executable": True, "run_purpose": run_purpose,
                 "snapshot_id": snapshot_id or "fixture-snapshot", "profile_revision": "ptp-alpha-r3",
-                "effective_tools": lookup(AGENT)["tools"]["allow"], "tool_pins": {tool: pin}}
+                "effective_tools": sorted(set(lookup(AGENT)["tools"]["allow"]) | {tool}), "tool_pins": {tool: pin}}
 
     offered, observed, use = [], [], {}
     market_args = {}
@@ -555,6 +577,12 @@ def test_granted_mcp_discovery(plugin, tmp_path, monkeypatch, tool, keyword, ser
     assert use["memory_recall_ok"] == use["proposals_recorded"] == 1
     assert not [reason for _, reason in hooks if reason]
     assert all(names == ["tool_call", "tool_describe", "tool_search"] for names in offered)
+    if stale:
+        assert len(observed) == 3 and not any(r["source"] == "mcp" for rows in observed for r in rows)
+        record = broker.run_record(use["run_ref"])
+        assert tool not in record["granted_tools"] and tool not in record["allowed_tools"]
+        assert not any(c["tool"] == tool or c.get("native_target_id") == tool for c in record["calls"])
+        return
     published = f"{server[:30]}__{tool}"
     for results in observed[:3]:
         matches = [r for r in results if r["source"] == "mcp"]
