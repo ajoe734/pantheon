@@ -1207,3 +1207,49 @@ def test_retention_keeps_an_expired_cache_whose_receipt_names_another_spelling(e
         path.write_text(json.dumps({**receipt, "connector_id": CONNECTOR.upper()}), encoding="utf-8")
     env.run()
     assert expired.exists() == bool(mode)
+
+
+# ---- corrupt/unreadable deferred queue is isolated without blocking prices -------------------------
+
+
+@pytest.mark.parametrize("cadence", [0, 1800])
+@pytest.mark.parametrize("damage", ["truncated_last_byte", "bad_structure", "bad_cursor", "non_utf8"])
+def test_corrupt_deferred_queue_preserves_evidence_degrades_and_lets_prices_advance(
+        tmp_path, monkeypatch, cadence, damage):
+    root, host, adapter, cursor = _setup_after_price(tmp_path, monkeypatch)
+    adapter = replace(adapter, cadence_seconds=cadence)
+    with monkeypatch.context() as patch:
+        patch.setattr(cb, "VOLUME_COMPONENTS_MAX_BUNDLES", 0)
+        refused = _deliver(adapter, root, cursor=cursor, run="components-refused")
+    queue = adapter._deferred_components_path()
+    assert queue.is_file()
+    if damage == "truncated_last_byte":
+        queue.write_bytes(queue.read_bytes()[:-1])
+    elif damage == "bad_structure":
+        queue.write_text('{"cursors": "not-a-list"}', encoding="utf-8")
+    elif damage == "bad_cursor":
+        queue.write_text('{"cursors": ["not-a-timestamp"]}', encoding="utf-8")
+    else:
+        queue.write_bytes(b"\xff\xfe\x00")
+    corrupt_bytes = queue.read_bytes()
+
+    later_price_run = _publish_later_price(host)
+    flowed = _deliver(adapter, root, cursor=refused.next_cursor, run="price-after-corrupt")
+
+    assert flowed.records and flowed.next_cursor.endswith(later_price_run)
+    assert flowed.observed["health_state"] == "degraded"
+    assert "collector_volume_components_queue_damaged:1" in flowed.observed["reasons"]
+    assert queue.read_bytes() == corrupt_bytes
+
+    # Replay obligation survives: the refused bundle is still replayed and sealed on the next idle pull.
+    replayed = _deliver(adapter, root, cursor=flowed.next_cursor, run="replay-after-price")
+    assert len(replayed.records) == 8 and len(_stored(root)) == 8
+    assert cb.sealed_component_cache(_cache_dirs(root)[0])
+    assert replayed.observed["health_state"] == "degraded"
+    assert "collector_volume_components_queue_damaged:1" in replayed.observed["reasons"]
+    assert queue.read_bytes() == corrupt_bytes
+
+    # Clearing the damaged file restores healthy idle state.
+    queue.unlink()
+    healthy = _deliver(adapter, root, cursor=replayed.next_cursor, run="settled-after-clear")
+    assert healthy.no_new_data and healthy.observed["health_state"] == "healthy", healthy.observed["reasons"]

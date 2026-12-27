@@ -18,6 +18,7 @@ from typing import Any, Callable, Iterable, Iterator, Mapping, Sequence
 
 from .bundle import (
     _PRUNING_PREFIX,
+    _RAW_ARCHIVE_PARTIAL,
     PUBLISHING_MARKER,
     BundleIntegrityError,
     BundleRawReader,
@@ -141,14 +142,28 @@ def _volume_components_usage(root: Path) -> tuple[int, int, int]:
     return count, total, largest
 
 
-def _volume_components_date_bytes(root: Path) -> dict[str, int]:
-    """Upper bound of stored bytes per trade date, leftovers of stopped runs included.
+def _pack_archive_peak_bytes(loose_sizes: Sequence[tuple[str, int]]) -> int:
+    """Upper bound on raw.zip / .raw.zip.partial bytes for one unpacked bundle."""
+    if not loose_sizes:
+        return 0
+    raw_total = sum(size for _, size in loose_sizes)
+    members = raw_total // (256 * 1024) + 2  # at most 1 block per 256 KiB + 1 tail + index.json
+    index_bytes = 96 + sum(len(name.encode("utf-8")) + 16 for name, _ in loose_sizes)
+    deflate_overhead = 5 * ((raw_total + index_bytes) // 16383 + members) + 16 * members
+    zip_overhead = 128 * members + 64
+    return raw_total + index_bytes + deflate_overhead + zip_overhead
+
+
+def _volume_components_date_usage(root: Path) -> tuple[dict[str, int], dict[str, int]]:
+    """(stored bytes, extra packing peak bytes) per trade date, leftovers of stopped runs included.
 
     A loose raw file named for one date counts for that date only. Every other byte of a bundle (rows,
-    manifest, archive, interrupted copies) counts in full for each date the bundle holds. A bundle
-    whose dates cannot be read counts for the day of the directory it lies in.
+    manifest, archive, interrupted copies) counts in full for each date the bundle holds. Because
+    ``pack_bundles`` holds one lock and overwrites ``.raw.zip.partial`` in place, the extra peak on a
+    date is the largest ``max(0, archive_upper_bound - existing_partial)`` among its unpacked bundles.
     """
     totals: dict[str, int] = {}
+    pack_peaks: dict[str, int] = {}
     for bundle_dir in (root / "bundles" / VOLUME_COMPONENTS_SOURCE).glob(f"*/*{VOLUME_COMPONENTS_RUN_PREFIX}*"):
         sizes: dict[Path, int] = {}
         for directory, _dirs, names in os.walk(bundle_dir):
@@ -167,9 +182,22 @@ def _volume_components_date_bytes(root: Path) -> dict[str, int]:
             pass
         days = days.union(*owners.values())
         shared = sum(sizes.values()) - sum(sizes[path] for path in owners)
+        raw_dir = bundle_dir / "raw"
+        loose = [(f"raw/{path.name}", sizes[path]) for path in sizes if path.parent == raw_dir]
+        extra_peak = 0
+        if loose and not bundle_dir.name.startswith("."):
+            partial_size = sizes.get(bundle_dir / _RAW_ARCHIVE_PARTIAL, 0)
+            extra_peak = max(0, _pack_archive_peak_bytes(loose) - partial_size)
         for day in days or {bundle_dir.parent.name}:
             totals[day] = totals.get(day, 0) + shared + sum(sizes[p] for p, held in owners.items() if day in held)
-    return totals
+            if extra_peak:
+                pack_peaks[day] = max(pack_peaks.get(day, 0), extra_peak)
+    return totals, pack_peaks
+
+
+def _volume_components_date_bytes(root: Path) -> dict[str, int]:
+    """Upper bound of stored bytes per trade date, leftovers of stopped runs included."""
+    return _volume_components_date_usage(root)[0]
 
 
 def _indexed_component_runs(root: Path) -> set[tuple[str, str]] | None:
@@ -622,11 +650,12 @@ class CollectorRunner:
         # One largest bundle stays free: packing holds the loose files and the archive at the same time.
         if count >= VOLUME_COMPONENTS_MAX_BUNDLES or used + largest >= VOLUME_COMPONENTS_MAX_BYTES:
             raise VolumeComponentsCapacityError(full)  # before any request
-        stored = _volume_components_date_bytes(self.root_dir)
+        stored, pack_peaks = _volume_components_date_usage(self.root_dir)
         for day in days:
-            if stored.get(day, 0) >= VOLUME_COMPONENTS_MAX_BYTES_PER_DATE:
+            if stored.get(day, 0) + pack_peaks.get(day, 0) >= VOLUME_COMPONENTS_MAX_BYTES_PER_DATE:
                 raise VolumeComponentsCapacityError(
-                    f"volume components of {day} are at the per date cap: bytes={stored[day]}")
+                    f"volume components of {day} are at the per date cap: "
+                    f"bytes={stored.get(day, 0)} pack_peak={pack_peaks.get(day, 0)}")
         requests = len(days) * len(TWSE_VOLUME_COMPONENT_REPORTS)
         if not self.state_store.reserve_daily_units(
                 VOLUME_COMPONENTS_STATE_KEY, now.astimezone(TAIPEI).date().isoformat(), requests,
@@ -657,7 +686,12 @@ class CollectorRunner:
             shared += len(item.item_id.encode("utf-8")) + len(item.url.encode("utf-8")) + 360
             raw_by_date[day] = raw_by_date.get(day, 0) + len(item.raw_bytes)
         incoming = sum(raw_by_date.values()) + shared
-        if (any(stored.get(day, 0) + size + shared > VOLUME_COMPONENTS_MAX_BYTES_PER_DATE
+        incoming_pack_peak = _pack_archive_peak_bytes([
+            (f"raw/{'0' * 64}.{item.raw_extension}", len(item.raw_bytes))
+            for item in items
+        ])
+        if (any(stored.get(day, 0) + size + shared + max(pack_peaks.get(day, 0), incoming_pack_peak)
+                > VOLUME_COMPONENTS_MAX_BYTES_PER_DATE
                 for day, size in raw_by_date.items())
                 or used + incoming + max(largest, incoming) > VOLUME_COMPONENTS_MAX_BYTES):
             raise VolumeComponentsCapacityError(f"{full} incoming={incoming}")

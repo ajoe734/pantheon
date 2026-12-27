@@ -637,6 +637,8 @@ class _ComponentsHold:
         self.refused: set[str] = set()  # cursor keys refused for capacity
         self.unmatched: set[str] = set()  # deferred bundles with no listed row right now: still waiting
         self.damaged: set[str] = set()  # bundles whose cached copy no longer matches: left as found
+        self.damaged_runs: set[str] = set()  # mismatched runs preserved because committed, protected or unverifiable
+        self.reserved_bytes = 0  # bytes reserved by bundles admitted earlier in this pull, not yet written
         self.rereads = 0  # consumed bundles this pull tried to read again, failures included
         self.raw_reads = 0  # raw files fetched by this pull to complete caches
 
@@ -781,12 +783,106 @@ def _component_run_shas(path: Path) -> list[str] | None:
         return None
 
 
-def set_aside_torn_component_runs(root: Path, days: Iterable[str]) -> None:
-    """Rename both files of a run whose raw and normalized copies are not the same complete rows.
+def _component_run_cache_dirs(root: Path, files: Mapping[str, Path]) -> set[Path] | None:
+    """Resolved cache directories named by every complete line of a run's files; None if unverifiable."""
+    try:
+        root_resolved = root.resolve()
+        caches: set[Path] = set()
+        for path in files.values():
+            data = gzip.decompress(path.read_bytes()) if path.name.endswith(".gz") else path.read_bytes()
+            complete = data[:data.rfind(b"\n") + 1]
+            for line in complete.splitlines():
+                if not line.strip():
+                    continue
+                rec = json.loads(line)
+                if not isinstance(rec, Mapping):
+                    return None
+                raw_uri = (rec.get("metadata") or {}).get("raw_uri")
+                if not isinstance(raw_uri, str) or not raw_uri.strip():
+                    return None
+                cache_dir = (root / PurePosixPath(raw_uri).parent).resolve()
+                cache_dir.relative_to(root_resolved)
+                caches.add(cache_dir)
+        return caches or None
+    except (OSError, EOFError, ValueError, KeyError, TypeError, AttributeError, zlib.error):
+        return None
 
-    Call under the store lock. The bytes stay as ``<run>.<hash>.damaged`` evidence, which no
-    reader opens; the rows count as not stored, so the replay writes them once.
+
+def _is_uncommitted_component_run(root: Path, files: Mapping[str, Path]) -> bool:
+    """True only when every cache backing the run exists and has never been sealed or partly pruned."""
+    caches = _component_run_cache_dirs(root, files)
+    if not caches:
+        return False
+    return all(
+        cache.is_dir()
+        and not (cache / "persisted_boundary.json").exists()
+        and not cache.with_name(VOLUME_COMPONENTS_PRUNING_PREFIX + cache.name).exists()
+        for cache in caches
+    )
+
+
+def _json_references_component_run(node: Any, norm_rel: str | None, run_prefix: str) -> bool:
+    if isinstance(node, str):
+        return (norm_rel is not None and node == norm_rel) or node.startswith(run_prefix)
+    if isinstance(node, list):
+        return any(_json_references_component_run(item, norm_rel, run_prefix) for item in node)
+    if isinstance(node, Mapping):
+        return any(_json_references_component_run(val, norm_rel, run_prefix) for val in node.values())
+    return False
+
+
+def _component_run_protected(root: Path, day: str, run: str, norm_path: Path | None) -> bool:
+    """True if a pin, reconciliation/quarantine verdict, or unreadable protection store guards this run."""
+    from ..pin_source import PIN_PATHS_ENV, PinSource, PinSourceUnavailable
+
+    if os.environ.get(PIN_PATHS_ENV, "").strip():
+        try:
+            pins = PinSource.from_env(run_files_root=root).read()
+        except PinSourceUnavailable:
+            return True
+        if run in pins.run_ids or day in pins.trade_dates:
+            return True
+    roots = [root]
+    intraday_env = os.environ.get("INTRADAY_STORE_ROOT", "").strip()
+    if intraday_env:
+        intraday_root = Path(intraday_env)
+        if not intraday_root.is_dir() or not (intraday_root / "normalized" / "tw_price_1m").is_dir():
+            return True
+        if intraday_root.resolve() != root.resolve():
+            roots.append(intraday_root)
+    run_prefix = f"date={day}/{run}.jsonl"
+    norm_rel = f"date={day}/{norm_path.name}" if norm_path is not None else None
+    for base_root in roots:
+        for subdir in ("tw_price_1m_reconciled", "tw_price_1m_quarantine"):
+            day_dir = base_root / "normalized" / subdir / day
+            if not day_dir.exists():
+                continue
+            if not day_dir.is_dir():
+                return True
+            try:
+                entries = list(day_dir.iterdir())
+            except OSError:
+                return True
+            for entry in entries:
+                if entry.suffix != ".json":
+                    continue
+                try:
+                    doc = json.loads(entry.read_text(encoding="utf-8"))
+                except (OSError, ValueError):
+                    return True
+                if _json_references_component_run(doc, norm_rel, run_prefix):
+                    return True
+    return False
+
+
+def set_aside_torn_component_runs(root: Path, days: Iterable[str]) -> list[str]:
+    """Rename both files of an uncommitted, unprotected cut-off run to ``<run>.<hash>.damaged``.
+
+    Call under the store lock. Committed runs, runs referenced by reconciliation/quarantine or pins,
+    and runs whose protection status cannot be proven are preserved in place and returned so the
+    pull degrades explicitly instead of breaking stored citations.
     """
+    preserved: list[str] = []
     for day in days:
         runs: dict[str, dict[str, Path]] = {}
         for layer, pattern in (("raw", f"raw/*/{VOLUME_COMPONENT_DATASET}/date={day}/*"),
@@ -800,10 +896,18 @@ def set_aside_torn_component_runs(root: Path, days: Iterable[str]) -> None:
                 continue
             if "raw" not in files and shas[1] is not None:
                 continue  # raw is written first, so this is no cut-off write: retention removed the raw copy
+            if not _is_uncommitted_component_run(root, files) or _component_run_protected(
+                    root, day, run, files.get("normalized")):
+                logger.error(
+                    "volume components run %s of %s is mismatched but preserved (committed, protected or unverifiable)",
+                    run, day)
+                preserved.append(f"{day}/{run}")
+                continue
             logger.error("volume components run %s of %s was cut off; its files are set aside", run, day)
             _COMPONENT_VERDICTS.clear()  # rows judged as stored may no longer be
             for path in files.values():
                 path.rename(path.with_name(f"{run}.{_sha256(path.read_bytes())[:12]}.damaged"))  # outside *.jsonl*
+    return sorted(preserved)
 
 
 def volume_components_usage(root: str | Path) -> dict[str, Any]:
@@ -2220,7 +2324,7 @@ class CollectorBundleAdapter:
                 unverified_pending = True
                 break
             skip = partial_skip if key == base_cursor else 0
-            claimed, admitted = set(hold.claimed), set(hold.admitted)  # returned if this bundle cannot be read
+            claimed, admitted, reserved_bytes = set(hold.claimed), set(hold.admitted), hold.reserved_bytes  # returned if this bundle cannot be read
             replayed_component = replay and str(entry.get("run_id") or "").startswith(VOLUME_COMPONENT_RUN_PREFIX)
             hold.rereads += replayed_component  # charged before the first read, so a failed one counts too
             try:
@@ -2434,13 +2538,13 @@ class CollectorBundleAdapter:
                 if replayed_component:  # a slow one must not stay in front of the others
                     self._send_back(self._component_key(transport, entry), failed=True)
                 if replay and deadline is not None and time.monotonic() >= deadline:
-                    hold.claimed, hold.admitted = claimed, admitted
+                    hold.claimed, hold.admitted, hold.reserved_bytes = claimed, admitted, reserved_bytes
                     break
                 # A later bundle cut by the shared deadline before any of its rows verified
                 # keeps the already verified prefix; that bundle stays pending (no skip, no
                 # forged completion). With nothing verified yet, the timeout is not progress.
                 if verified and deadline is not None and time.monotonic() >= deadline:
-                    hold.claimed, hold.admitted = claimed, admitted
+                    hold.claimed, hold.admitted, hold.reserved_bytes = claimed, admitted, reserved_bytes
                     unverified_pending = True
                     break
                 raise
@@ -2449,7 +2553,7 @@ class CollectorBundleAdapter:
                     raise
                 self._send_back(self._component_key(transport, entry), failed=True)
                 logger.error("volume components %s cannot be read again: %s", entry.get("run_id"), exc)
-                hold.claimed, hold.admitted = claimed, admitted  # another copy of these rows may be readable
+                hold.claimed, hold.admitted, hold.reserved_bytes = claimed, admitted, reserved_bytes  # another copy of these rows may be readable
                 unreadable.add(key)
                 continue
             if replayed_component and bundle.raw_bytes:
@@ -2637,7 +2741,8 @@ class CollectorBundleAdapter:
             observed = {**observed, "rejected_items": rejected_items, "rejected_item_count": len(rejected_items)}
         # Another source never judges, or is degraded by, the component copies of this one.
         owns_components = self._owns_components()
-        waiting = self._deferred_components() - hold.admitted if owns_components else set()
+        deferred_now, queue_damaged = self._read_deferred_components() if owns_components else (set(), False)
+        waiting = deferred_now - hold.admitted
         # Judged before rows held back for capacity or a damaged copy are added: those stay degraded,
         # yet the verified traversal past them must still be acknowledged.
         base_healthy = observed["health_state"] == "healthy"
@@ -2682,6 +2787,12 @@ class CollectorBundleAdapter:
         if hold.damaged:
             observed = {**observed, "health_state": "degraded", "reasons": (
                 *observed["reasons"], f"collector_volume_components_cache_unverified:{len(hold.damaged)}")}
+        if hold.damaged_runs:
+            observed = {**observed, "health_state": "degraded", "reasons": (
+                *observed["reasons"], f"collector_volume_components_run_damaged:{len(hold.damaged_runs)}")}
+        if queue_damaged:
+            observed = {**observed, "health_state": "degraded", "reasons": (
+                *observed["reasons"], "collector_volume_components_queue_damaged:1")}
         # Official rows exist that are not stored, or not yet judged: never reported as healthy.
         for reason, keys in (("capacity_full", waiting - unreadable - unjudged), ("unjudged", unjudged),
                              ("unreadable", unreadable)):
@@ -2691,7 +2802,7 @@ class CollectorBundleAdapter:
         no_new_data = bool(verified and boundary is not None
                            and all(b.cursor in acknowledged_only_keys | rejected_keys for b in verified) and complete
                            and not records and not derived_records and not feature_rejected
-                           and not unreadable and base_healthy
+                           and not unreadable and not queue_damaged and base_healthy
                            and (next_cursor != cursor or not stuck))
         if ((unverified_pending or not complete) and verified and any(b.rejected_ids for b in verified)
                 and not records and not derived_records and not feature_rejected
@@ -2715,13 +2826,13 @@ class CollectorBundleAdapter:
                     paused.append(f"{boundary.run_id}:{boundary.manifest.get('paused_reason') or 'paused'}")
                 no_new_data = (
                     boundary.status == "complete" and boundary.cursor == cursor and complete
-                    and base_healthy and not unreadable and not stuck
+                    and base_healthy and not unreadable and not stuck and not queue_damaged
                     and host_run is not None
                     and observed["freshness"]["collector_last_run_at"] == _iso(host_run.finished_at)
                     and not feature_rejected
                     and self._has_verified_boundary(boundary, persisted_only=_DEFER_ACK.get())
                 )
-                if not no_new_data and not waiting:
+                if not no_new_data and not waiting and not queue_damaged:
                     observed = {**observed, "health_state": "degraded",
                                 "reasons": (*observed["reasons"], "collector_consumed_boundary_unverified")}
         if paused:
@@ -2777,10 +2888,11 @@ class CollectorBundleAdapter:
                                 or (cache.is_dir() and not (cache / "persisted_boundary.json").is_file())):
                             unstored.add(bundle.cursor)  # not verified and sealed yet: keeps waiting
                             self._defer_components(bundle.cursor)
+                    deferred_now, queue_damaged = self._read_deferred_components()
                     done = (({b.cursor for b in stored_bundles} - hold.unmatched - unstored)
-                            & self._deferred_components())
-                    if done:
-                        self._save_deferred_components(self._deferred_components() - done)
+                            & deferred_now)
+                    if done and not queue_damaged:
+                        self._save_deferred_components(deferred_now - done)
                     self.save_resume_cursor(result)
                 finally:
                     hold.close()
@@ -4030,7 +4142,7 @@ class CollectorBundleAdapter:
         return {"source_id": self.source_id, "connector_id": self.connector_id, "cursor": bundle.cursor,
                 "manifest_sha256": _manifest_sha(bundle.manifest)}
 
-    def _acknowledge_boundary(self, bundle: VerifiedBundle) -> None:
+    def _acknowledge_boundary(self, bundle: VerifiedBundle, *, reserved: int = 0) -> None:
         # Called only by the native delivery acknowledgement, after the
         # scheduler/pipeline's existing persistence checks. Raw caching and
         # legacy eager pulls never create this receipt.
@@ -4055,7 +4167,7 @@ class CollectorBundleAdapter:
             # lets retention verify the cached copy without the collector
             ack["cache_manifest_sha256"] = _sha256((bundle_dir / "manifest.json").read_bytes())
             ack_text = json.dumps(ack, sort_keys=True)
-            if not self._components_fit(len(ack_text.encode())):
+            if not self._components_fit(len(ack_text.encode()), reserved=reserved):
                 return
         else:
             ack_text = json.dumps(ack, sort_keys=True)
@@ -4448,12 +4560,12 @@ class CollectorBundleAdapter:
         cache = self._raw_bundle_path(bundle)
         if cache.with_name(VOLUME_COMPONENTS_PRUNING_PREFIX + cache.name).exists():
             # A half-removed copy of this cache is the sweep's to finish: nothing is written beside it.
-            self._defer_components(bundle.cursor)
+            self._defer_components(bundle.cursor, reserved=hold.reserved_bytes)
             hold.refused.add(bundle.cursor)
             return replace(bundle, items=())
         if _DEFER_ACK.get():  # only a configured delivery writes its rows while it holds the lock
-            set_aside_torn_component_runs(
-                self._raw_root(), {str(row.get("trade_date") or "") for row in bundle.items})
+            hold.damaged_runs.update(set_aside_torn_component_runs(
+                self._raw_root(), {str(row.get("trade_date") or "") for row in bundle.items}))
         view = self._components_view(bundle)
         rows = tuple(row for row in view.items if self._item_sha(view, row) not in hold.claimed)
         if not self._component_cache_intact(bundle):
@@ -4482,18 +4594,19 @@ class CollectorBundleAdapter:
             needed_run_files = sum(2 * len({str(r.get("trade_date") or "") for r in c}) for c in chunks if c)
         else:
             needed_run_files = 2 * len({str(r.get("trade_date") or "") for r in rows})
-        if (usage["total_bytes"] + needed_bytes > VOLUME_COMPONENTS_MAX_BYTES
+        if (usage["total_bytes"] + hold.reserved_bytes + needed_bytes > VOLUME_COMPONENTS_MAX_BYTES
                 or usage["run_files"] + needed_run_files > VOLUME_COMPONENTS_MAX_RUN_FILES
                 or usage["bundles"] + (not self._raw_bundle_path(bundle).is_dir()) > VOLUME_COMPONENTS_MAX_BUNDLES):
             logger.error("volume components not stored for %s: capacity full %s", bundle.run_id, usage)
-            self._defer_components(bundle.cursor)  # if it does not fit, the missing receipt finds it again
+            self._defer_components(bundle.cursor, reserved=hold.reserved_bytes)  # if it does not fit, the missing receipt finds it again
             hold.refused.add(bundle.cursor)
             return replace(view, items=())
-        if replay and not self._defer_components(bundle.cursor) and not _DEFER_ACK.get():
+        if replay and not self._defer_components(bundle.cursor, reserved=hold.reserved_bytes) and not _DEFER_ACK.get():
             hold.refused.add(bundle.cursor)  # an eager pull could not resume the pages it leaves
             return replace(view, items=())
         hold.claimed.update(self._item_sha(view, row) for row in rows)
         hold.admitted.add(bundle.cursor)
+        hold.reserved_bytes += needed_bytes
         return replace(view, items=rows)
 
     def _settle_components(self, transport: BundleTransport, bundle: VerifiedBundle, hold: "_ComponentsHold",
@@ -4504,7 +4617,7 @@ class CollectorBundleAdapter:
         before its acknowledgement get their cache verified, completed and sealed first. Cached files are
         verified where they are; only missing ones are fetched, a page per pull within its read budget.
         """
-        deferred = self._deferred_components()
+        deferred, queue_damaged = self._read_deferred_components()
         codes = frozenset(_intraday_symbol_codes())
         cache = self._raw_bundle_path(bundle)
         cited = self._cited_files(bundle) if cache.is_dir() else set()
@@ -4517,7 +4630,7 @@ class CollectorBundleAdapter:
         if not listed:
             # A cached copy with rows never stored keeps waiting too, for the list to name them again.
             if bundle.cursor in deferred or (self._cache_unfinished(bundle)
-                                             and self._defer_components(bundle.cursor)):
+                                             and self._defer_components(bundle.cursor, reserved=hold.reserved_bytes)):
                 hold.unmatched.add(bundle.cursor)
             return
         receipt = cache / "persisted_boundary.json"
@@ -4529,7 +4642,7 @@ class CollectorBundleAdapter:
             missing = sum(int(items[str(row["id"])]["bytes"]) for row in absent)
             # The new manifest is written beside the old one, which the usage already counts.
             missing += len(self._cache_manifest_text(bundle, listed).encode())
-            if self._components_fit(missing):
+            if self._components_fit(missing, reserved=hold.reserved_bytes):
                 wanted = tuple(absent[:max(page_cap - hold.raw_reads, 0)])
                 raw: Mapping[str, bytes] = {}
                 if wanted and (deadline is None or time.monotonic() < deadline):
@@ -4540,13 +4653,13 @@ class CollectorBundleAdapter:
                     except TimeoutError:
                         logger.warning("volume components %s: cache completion ran out of time", bundle.run_id)
                 self._write_raw([(replace(bundle, items=listed, raw_bytes=raw), {})], ())
-                self._acknowledge_boundary(bundle)  # seals only a complete, intact and stored copy
+                self._acknowledge_boundary(bundle, reserved=hold.reserved_bytes)  # seals only a complete, intact and stored copy
             if not receipt.is_file():
                 hold.unmatched.add(bundle.cursor)
-                self._defer_components(bundle.cursor)
+                self._defer_components(bundle.cursor, reserved=hold.reserved_bytes)
                 return
-        if bundle.cursor in deferred:
-            self._save_deferred_components(deferred - {bundle.cursor})
+        if not queue_damaged and bundle.cursor in deferred:
+            self._save_deferred_components(deferred - {bundle.cursor}, reserved=hold.reserved_bytes)
 
     def _cache_unfinished(self, bundle: VerifiedBundle) -> bool:
         """An unsealed cache that lacks a file or a listed row, so it cannot be sealed as it is."""
@@ -4584,33 +4697,56 @@ class CollectorBundleAdapter:
     def _deferred_components_path(self) -> Path:
         return self._raw_root() / f"volume-components-deferred-{_slug(self.connector_id)}.json"
 
+    def _read_deferred_components(self) -> tuple[set[str], bool]:
+        """(cursors within replay horizon, damaged). Corrupt/unreadable queue files never abort pulls."""
+        path = self._deferred_components_path()
+        try:
+            doc = json.loads(path.read_text(encoding="utf-8"))
+            if not isinstance(doc, dict) or not isinstance(doc.get("cursors"), list):
+                raise ValueError("deferred queue must be a JSON object with a cursors list")
+            horizon = datetime.now(timezone.utc) - timedelta(days=VOLUME_COMPONENTS_REPLAY_DAYS)
+            out: set[str] = set()
+            for key in doc["cursors"]:
+                if not isinstance(key, str):
+                    raise ValueError("deferred cursor must be a string")
+                ts, sep, run_id = key.partition("#")
+                if not sep or not run_id:
+                    raise ValueError("deferred cursor missing '#run_id'")
+                if _utc(ts, "deferred finished_at") >= horizon:
+                    out.add(key)
+            return out, False
+        except FileNotFoundError:
+            return set(), False
+        except (OSError, ValueError, KeyError, TypeError, AttributeError, SourceEvidenceError) as exc:
+            logger.error("volume components deferred queue %s is unreadable or damaged: %s", path, exc)
+            return set(), True
+
     def _deferred_components(self) -> set[str]:
         """Bundles waiting to be stored, without those past the replay horizon."""
-        try:
-            cursors = json.loads(self._deferred_components_path().read_text(encoding="utf-8"))["cursors"]
-        except FileNotFoundError:
-            return set()
-        horizon = datetime.now(timezone.utc) - timedelta(days=VOLUME_COMPONENTS_REPLAY_DAYS)
-        return {key for key in cursors if _utc(key.partition("#")[0], "deferred finished_at") >= horizon}
+        return self._read_deferred_components()[0]
 
-    def _defer_components(self, cursor: str) -> bool:
-        """Record one waiting bundle; False when the queue or the store has no room for it."""
-        deferred = self._deferred_components()
+    def _defer_components(self, cursor: str, *, reserved: int = 0) -> bool:
+        """Record one waiting bundle; False when the queue is damaged or has no room for it."""
+        deferred, damaged = self._read_deferred_components()
+        if damaged:
+            return False  # preserve corrupt queue evidence untouched
         if cursor in deferred:
             return True
-        return len(deferred) < VOLUME_COMPONENTS_MAX_DEFERRED and self._save_deferred_components(deferred | {cursor})
+        return (len(deferred) < VOLUME_COMPONENTS_MAX_DEFERRED
+                and self._save_deferred_components(deferred | {cursor}, reserved=reserved))
 
-    def _components_fit(self, added_bytes: int) -> bool:
-        return volume_components_usage(self._raw_root())["total_bytes"] + added_bytes <= VOLUME_COMPONENTS_MAX_BYTES
+    def _components_fit(self, added_bytes: int, *, reserved: int = 0) -> bool:
+        return (volume_components_usage(self._raw_root())["total_bytes"] + reserved + added_bytes
+                <= VOLUME_COMPONENTS_MAX_BYTES)
 
-    def _save_deferred_components(self, cursors: set[str]) -> bool:
+    def _save_deferred_components(self, cursors: set[str], *, reserved: int = 0) -> bool:
         path = self._deferred_components_path()
         path.parent.mkdir(parents=True, exist_ok=True)
         # Written only under the store lock, so one fixed name: a stopped write leaves at most one file.
         for leftover in path.parent.glob(f".{path.name}.*tmp"):
             leftover.unlink(missing_ok=True)
         payload = json.dumps({"cursors": sorted(cursors)})
-        if not self._components_fit(len(payload.encode())):  # the new copy sits beside the old one
+        if not self._components_fit(len(payload.encode()), reserved=reserved):  # the new copy sits beside the old one
             logger.error("volume components queue not written: capacity full")
             return False
         tmp = path.with_name(f".{path.name}.tmp")

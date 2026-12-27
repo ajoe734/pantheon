@@ -1060,3 +1060,143 @@ def test_a_receipt_naming_another_spelling_of_the_connector_is_unverified_everyw
     cache.rename(renamed)
     collector_bundle.restore_component_leftovers(root)  # not sealed, and nothing asks for it
     assert renamed.is_dir() and not cache.exists()
+
+
+# ---- committed, protected or unverifiable runs are never renamed to .damaged ------------------------
+
+
+def test_committed_mismatched_run_is_preserved_and_keeps_verdict_refs(tmp_path, monkeypatch):
+    root, host, adapter, _ = _setup_after_price(tmp_path, monkeypatch)
+    first = _deliver(adapter, root, run="accepted")
+    store = _odd_lot_case(root, "2330")
+    verdict = _judge(root, store, "2330")
+    assert verdict.outcome == "pass"
+    refs = [c["ref"] for c in verdict.source_refs["volume_basis"]["components"]]
+    assert len(refs) == 4 and all(r["path"] == "date=2026-12-22/accepted.jsonl" for r in refs)
+    (raw,) = root.glob("raw/*/tw_price_daily_volume_components/date=2026-12-22/accepted.jsonl")
+    norm = root / "normalized" / "tw_price_daily_volume_components" / "date=2026-12-22" / "accepted.jsonl"
+    norm_before = norm.read_bytes()
+    raw.write_bytes(raw.read_bytes()[:-10])
+    raw_before = raw.read_bytes()
+
+    _publish_components(host, _items(), run_id=LATER)
+    _host_status(host)
+    again = _deliver(adapter, root, cursor=first.next_cursor, run="replay")
+
+    assert not list(root.rglob("*.damaged"))
+    assert norm.read_bytes() == norm_before and raw.read_bytes() == raw_before
+    assert len(_stored(root)) == 8 and not again.records
+    assert again.observed["health_state"] == "degraded"
+    assert "collector_volume_components_run_damaged:1" in again.observed["reasons"]
+    lines = norm.read_text(encoding="utf-8").splitlines()
+    for ref in refs:
+        line = lines[ref["line"] - 1]
+        assert hashlib.sha256(line.encode("utf-8")).hexdigest() == ref["line_sha256"]
+
+
+@pytest.mark.parametrize("guard", [
+    "referenced_by_verdict", "pinned", "bad_pins", "bad_intraday_root", "missing_cache",
+])
+def test_uncommitted_run_is_preserved_when_protected_or_unverifiable(tmp_path, monkeypatch, guard):
+    root, host, adapter, cursor = _setup_after_price(tmp_path, monkeypatch)
+    with deferred_collector_acknowledgement():
+        _ingest(adapter, root, cursor=cursor, run="unacked")
+    gc.collect()
+    (raw,) = root.glob("raw/*/tw_price_daily_volume_components/date=2026-12-22/unacked.jsonl")
+    norm = root / "normalized" / "tw_price_daily_volume_components" / "date=2026-12-22" / "unacked.jsonl"
+    norm_before = norm.read_bytes()
+    raw.write_bytes(raw.read_bytes()[:-10])
+    raw_before = raw.read_bytes()
+    if guard == "referenced_by_verdict":
+        store = _odd_lot_case(root, "2330")
+        assert _judge(root, store, "2330").outcome == "pass"
+    elif guard == "pinned":
+        pin = tmp_path / "pin.json"
+        pin.write_text(json.dumps({"ingest_run_id": "unacked"}), encoding="utf-8")
+        monkeypatch.setenv("SOURCE_INGEST_PIN_EVIDENCE_PATHS", str(pin))
+    elif guard == "bad_pins":
+        bad = tmp_path / "bad.json"
+        bad.write_text("{", encoding="utf-8")
+        monkeypatch.setenv("SOURCE_INGEST_PIN_EVIDENCE_PATHS", str(bad))
+    elif guard == "bad_intraday_root":
+        monkeypatch.setenv("INTRADAY_STORE_ROOT", str(tmp_path / "missing-intraday"))
+    elif guard == "missing_cache":
+        for cache in _cache_dirs(root):
+            cache.rename(tmp_path / "moved-cache")
+
+    again = _deliver(_adapter(host, root), root, cursor=cursor, run="retry")
+
+    assert not list(root.rglob("*.damaged"))
+    assert norm.read_bytes() == norm_before and raw.read_bytes() == raw_before
+    assert again.observed["health_state"] == "degraded"
+    assert "collector_volume_components_run_damaged:1" in again.observed["reasons"]
+
+
+# ---- cross-bundle byte reservation within one pull --------------------------------------------------
+
+
+def test_cross_bundle_pull_shares_byte_reservation_across_admit_and_settle(tmp_path, monkeypatch):
+    reports = _collector_modules()[2]
+    codes_b = [str(n) for n in range(1200, 1324)]
+    items_b = []
+    payload_b = {}
+    for category in COMPONENT_CATEGORIES:
+        template = next(r for r in reports.ROWS[category] if r[0] == "2330")
+        payload_b[category] = reports.report_payload(category, rows=[[c, *template[1:]] for c in codes_b])
+    items_b = reports.collect(payload_b)
+    payload_a = {}
+    for category in COMPONENT_CATEGORIES:
+        template = next(r for r in reports.ROWS[category] if r[0] == "2330")
+        payload_a[category] = reports.report_payload(category, rows=[["2330", *template[1:]]])
+    items_a = reports.collect(payload_a)
+
+    root, host = tmp_path / "root", tmp_path / "host"
+    monkeypatch.setenv(ENV, ",".join(["2330", *codes_b]))
+    _publish_components(host, items_b, run_id="volume-components-b")
+    adapter = _adapter(host, root)
+    with deferred_collector_acknowledgement():
+        assert len(_ingest(adapter, root, run="components-b").records) == len(codes_b) * 4
+    gc.collect()
+    cache_b = root / "raw" / "collector-tw-twse-price-history" / "tw_price_daily" / "date=2026-12-22" / "bundle-volume-components-b"
+    assert (cache_b / "manifest.json").is_file()
+    (cache_b / "manifest.json").unlink()
+
+    _publish_components(host, items_a, run_id="volume-components-a")
+    _host_status(host)
+    base = collector_bundle.volume_components_usage(root)["total_bytes"]
+    cap = base + 205_000
+    monkeypatch.setattr(collector_bundle, "VOLUME_COMPONENTS_MAX_BYTES", cap)
+    peak = base
+    real_replace = os.replace
+
+    def spying_replace(src, dst):
+        nonlocal peak
+        peak = max(peak, collector_bundle.volume_components_usage(root)["total_bytes"])
+        return real_replace(src, dst)
+
+    monkeypatch.setattr(os, "replace", spying_replace)
+    adapter = _adapter(host, root)
+    first = _deliver(adapter, root, cursor=None, run="pull-both")
+
+    assert peak <= cap
+    assert collector_bundle.volume_components_usage(root)["total_bytes"] <= cap
+    assert not (cache_b / "persisted_boundary.json").exists()
+    assert first.observed["health_state"] == "degraded"
+
+    # Retrying under the same cap still never overflows.
+    retry = _deliver(adapter, root, cursor=first.next_cursor, run="retry-tight")
+    assert peak <= cap
+    assert collector_bundle.volume_components_usage(root)["total_bytes"] <= cap
+    assert retry.observed["health_state"] == "degraded"
+
+    # Once capacity allows, the deferred cache finishes and seals within the new cap.
+    new_cap = collector_bundle.volume_components_usage(root)["total_bytes"] + 500_000
+    monkeypatch.setattr(collector_bundle, "VOLUME_COMPONENTS_MAX_BYTES", new_cap)
+    peak = collector_bundle.volume_components_usage(root)["total_bytes"]
+    done = _deliver(adapter, root, cursor=retry.next_cursor, run="retry-room")
+    assert peak <= new_cap
+    assert collector_bundle.volume_components_usage(root)["total_bytes"] <= new_cap
+    cache_a = root / "raw" / "collector-tw-twse-price-history" / "tw_price_daily" / "date=2026-12-22" / "bundle-volume-components-a"
+    assert collector_bundle.sealed_component_cache(cache_a)
+    assert collector_bundle.sealed_component_cache(cache_b)
+    assert not any(r.startswith("collector_volume_components_") for r in done.observed["reasons"]), done.observed["reasons"]

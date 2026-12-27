@@ -560,7 +560,8 @@ def test_a_publish_cut_off_on_the_last_tick_is_indexed_the_next_day(tmp_path, te
 
 
 def test_one_trade_date_has_one_byte_cap_across_runs(tmp_path, test_hasher, monkeypatch):
-    monkeypatch.setattr(runner_module, "VOLUME_COMPONENTS_MAX_BYTES_PER_DATE", 25000)
+    # Fits one 8-item bundle plus its worst-case .raw.zip.partial peak (~27 KB), refuses a second (~36 KB).
+    monkeypatch.setattr(runner_module, "VOLUME_COMPONENTS_MAX_BYTES_PER_DATE", 28000)
     host, transport, runner = setup(tmp_path, test_hasher)
     for n in range(7):
         try:
@@ -570,7 +571,7 @@ def test_one_trade_date_has_one_byte_cap_across_runs(tmp_path, test_hasher, monk
     capture(runner, "18:00")
     stored = sum(p.stat().st_size for bundle in bundle_dirs(host) for p in bundle.rglob("*") if p.is_file())
     # A rerun learns its size only after fetching; the shared request cap bounds those fetches.
-    assert len(bundle_dirs(host)) == 1 and stored <= 25000 and len(transport.calls) == 24
+    assert len(bundle_dirs(host)) == 1 and stored <= 28000 and len(transport.calls) == 24
 
 
 def test_manual_and_scheduled_runs_share_one_daily_request_cap(tmp_path, test_hasher):
@@ -792,3 +793,125 @@ def test_no_other_entry_takes_or_overwrites_a_components_run_id(tmp_path, test_h
     assert len(transport.calls) == requests
     assert {p: p.read_bytes() for p in stored} == stored and bundle_dirs(host) == [bundle]
     assert capture(runner, "18:20") == "already_captured"
+
+
+def test_per_date_cap_includes_packing_peak_and_restart_after_partial_archive(tmp_path, test_hasher, monkeypatch):
+    from collector_stack import bundle as bundle_module
+
+    codes = [str(n) for n in range(1200, 1400)]
+    transport = transport_with()
+    for category in CATEGORIES:
+        template = ROWS[category][0]
+        rows = [[code, *template[1:]] for code in codes]
+        transport.register(component_url(category), json.dumps(report_payload(category, rows=rows), ensure_ascii=False))
+    host, _, runner = setup(tmp_path, test_hasher, transport)
+
+    batches = [("volume-components-b1", codes), ("volume-components-b2", codes), ("volume-components-b3", codes[:98])]
+    admitted: list[str] = []
+    refused = False
+    for run_id, batch in batches:
+        try:
+            runner.run_volume_components(run_id=run_id, dates=[DAY], symbols_filter=batch,
+                                         started_at=at("18:00"), finished_at=at("18:00"))
+            admitted.append(run_id)
+        except VolumeComponentsCapacityError:
+            refused = True
+    assert refused and len(admitted) == 2
+
+    cap = runner_module.VOLUME_COMPONENTS_MAX_BYTES_PER_DATE
+    peak = 0
+    real_verify = bundle_module._verify_archive
+
+    def spying_verify(archive_path, manifest, raw_paths, check):
+        nonlocal peak
+        peak = max(peak, runner_module._volume_components_date_bytes(host).get(DAY, 0))
+        return real_verify(archive_path, manifest, raw_paths, check)
+
+    monkeypatch.setattr(bundle_module, "_verify_archive", spying_verify)
+    first_bundle = sorted(bundle_dirs(host))[0]
+    bundle_module.pack_bundle(first_bundle)
+    assert peak <= cap
+    assert runner_module._volume_components_date_bytes(host)[DAY] <= cap
+
+    # Forced interruption leaving .raw.zip.partial on the remaining unpacked bundle, then restart.
+    second_bundle = sorted(bundle_dirs(host))[1]
+    partial = second_bundle / bundle_module._RAW_ARCHIVE_PARTIAL
+    partial.write_bytes(b"p" * 10_000)
+    restarted = make_runner(host, transport, test_hasher)
+    with pytest.raises(VolumeComponentsCapacityError):
+        restarted.run_volume_components(run_id="volume-components-b3", dates=[DAY], symbols_filter=codes[:98],
+                                        started_at=at("18:10"), finished_at=at("18:10"))
+    peak = 0
+    bundle_module.pack_bundle(second_bundle)
+    assert peak <= cap
+    assert not partial.exists()
+    assert runner_module._volume_components_date_bytes(host)[DAY] <= cap
+
+
+def test_multiday_per_date_cap_reserves_whole_bundle_packing_peak(tmp_path, test_hasher, monkeypatch):
+    from collector_stack import bundle as bundle_module
+
+    day2 = "2026-12-23"
+    transport = transport_with()
+    for category in CATEGORIES:
+        transport.register(component_url(category), json.dumps(
+            report_payload(category, rows=[ROWS[category][0]]), ensure_ascii=False))
+        template = ROWS[category][0]
+        rows2 = [[str(n), *template[1:]] for n in range(1200, 1280)]
+        transport.register(component_url(category, day2), json.dumps(
+            report_payload(category, rows=rows2, day=day2), ensure_ascii=False))
+    host, _, runner = setup(tmp_path, test_hasher, transport)
+
+    policy = runner.config.get_source(SOURCE)
+    sample = runner.build_collector(policy).collect_volume_components(
+        dates=[DAY, day2], symbols_filter=[str(n) for n in range(1200, 1280)] + ["2330"],
+        fetched_at=runner_module.utc_iso(at("18:00")))
+    raw_by_date: dict[str, int] = {}
+    shared = 1024
+    for item in sample:
+        d = str(item.extra_fields.get("trade_date"))
+        shared += len(json.dumps(item.to_jsonl_dict(), sort_keys=True, ensure_ascii=False).encode("utf-8")) + 1
+        shared += len(item.item_id.encode("utf-8")) + len(item.url.encode("utf-8")) + 360
+        raw_by_date[d] = raw_by_date.get(d, 0) + len(item.raw_bytes)
+    whole_peak = runner_module._pack_archive_peak_bytes([
+        (f"raw/{'0' * 64}.{item.raw_extension}", len(item.raw_bytes)) for item in sample])
+    day1_only = raw_by_date[DAY] + shared
+    day2_only = raw_by_date[day2] + shared
+    assert day1_only < day1_only + whole_peak and whole_peak > 4096
+    # Cap comfortably holds day2 + whole_peak, and holds prior + day1_only without whole_peak,
+    # so only DAY's whole-bundle packing peak can refuse the run.
+    cap = day2_only + whole_peak + 1024
+    prior = host / "bundles" / SOURCE / DAY / "volume-components-prior"
+    prior.mkdir(parents=True)
+    prior_bytes = day2_only - day1_only + 4096
+    (prior / "raw.zip").write_bytes(b"z" * prior_bytes)
+    assert prior_bytes + day1_only < cap
+    assert day2_only + whole_peak < cap
+    assert prior_bytes + day1_only + whole_peak > cap
+    monkeypatch.setattr(runner_module, "VOLUME_COMPONENTS_MAX_BYTES_PER_DATE", cap)
+    with pytest.raises(VolumeComponentsCapacityError, match="incoming="):
+        runner.run_volume_components(
+            run_id="volume-components-multiday", dates=[DAY, day2],
+            symbols_filter=[str(n) for n in range(1200, 1280)] + ["2330"],
+            started_at=at("18:00"), finished_at=at("18:00"))
+    bdir = host / "bundles" / SOURCE / DAY / "volume-components-multiday"
+    assert prior.is_dir() and not bdir.exists()
+
+    # When admitted with the peak reserved, packing never pushes DAY past the cap.
+    (prior / "raw.zip").write_bytes(b"z" * (day2_only - day1_only))
+    runner.run_volume_components(
+        run_id="volume-components-multiday", dates=[DAY, day2],
+        symbols_filter=[str(n) for n in range(1200, 1280)] + ["2330"],
+        started_at=at("18:00"), finished_at=at("18:00"))
+    assert bdir.is_dir()
+    peak = 0
+    real_verify = bundle_module._verify_archive
+
+    def spying_verify(archive_path, manifest, raw_paths, check):
+        nonlocal peak
+        peak = max(peak, runner_module._volume_components_date_bytes(host).get(DAY, 0))
+        return real_verify(archive_path, manifest, raw_paths, check)
+
+    monkeypatch.setattr(bundle_module, "_verify_archive", spying_verify)
+    bundle_module.pack_bundle(bdir)
+    assert peak <= cap

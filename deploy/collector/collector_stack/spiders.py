@@ -1578,7 +1578,7 @@ class TwseDailyPriceHistorySpider:
     ) -> list[CollectedItem]:
         """One item per (date, symbol, category) from the four official reports.
 
-        Only the manual components run requests these reports. Daily ``collect()`` uses MI_INDEX.
+        Requested by ``run_volume_components`` (scheduled via ``capture_volume_components`` or manual). Daily ``collect()`` uses MI_INDEX.
         A symbol absent from an odd-lot or fixed-price report
         gets no item for that category (never assumed zero); absent from the complete block report
         means zero. Any bad report raises and nothing is returned.
