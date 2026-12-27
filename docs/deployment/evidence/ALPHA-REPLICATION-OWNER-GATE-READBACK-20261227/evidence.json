@@ -1,0 +1,77 @@
+{
+  "task_id": "ALPHA-REPLICATION-OWNER-GATE-READBACK-20261227",
+  "register": ["WP6.4 / RC2 BFF-ALPHA-FACTORY-PIPELINE-TRUTH-20261125", "EVOLUTION-RESEARCH-OWNER-TOTALS-20261222 AC2"],
+  "owner": "Codex",
+  "reviewer": "Claude",
+  "scope": "Research tenant-scoped GET /api/research-orchestrator/alpha-replication/entries",
+  "source_anchor": "95587836c51a9d9f63471956084393be7a7cec19",
+  "rebased_source": "42a7226c21b21cdf0ff2fa7aaa236cd64900c944",
+  "rebase_validation": "Task files unchanged after rebase onto 3dd3884dc9247546a0d3aa09bba9d6f703902ef8. Repeated the first 65 tests with timeout 300 on that base, all passed with exit 0. git diff --check origin/dev passed.",
+  "reproduction": {
+    "base": "550db790cebdb1df3ad0bbc18fd471eb9ceaedbd",
+    "test_anchor": "987d5e82ca",
+    "command": "python -m pytest -q services/research/tests/test_alpha_owner_gate_readback.py services/research/tests/test_persona_cycle_demand_integration.py::test_open_demand_reconcile_template_search_gate_registration_and_pool_cycle_admit_trial --tb=short --disable-warnings",
+    "exit": 1,
+    "observed": "Two failures, one pass. Both passing producer paths returned zero replicated and one document_checked. The rejected experiment stayed rejected."
+  },
+  "read_contract": {
+    "positive": {"replication_gate": {"passed": true}},
+    "negative": "Omit replication_gate. Keep original source identity, queue state and X-Total-Count, including receipt-only legacy projections.",
+    "experiment": "Join the actual completed queue to the worker loop acknowledgement, latest attempt and replay generation, authority task/run and schema-validated ExperimentTask/ExperimentRun. Check approved immutable Registry spec, producer and backend identity, gate results, promotion evidence copies, governed dataset and stored vectorbt artifact binding. The outer manual_record is transport only.",
+    "template": "Require the original admission and completed queue, demand attempt, artifact, approval, owner verdict digest and exact producer-verified Registry proof with an approved resolve_member_baseline result.",
+    "bounded_reads": "One snapshot per needed local source per request. One exact authenticated Registry GET per locally qualified unique spec at most. One second per call within a shared two-second request budget for Registry, with proof omitted if unavailable. No per-entry list scan, gate evaluation or trial charge.",
+    "writer_changes": 0,
+    "recurring_jobs_added": 0,
+    "manifest_sync_required": false,
+    "unmodified": ["BFF", "export builder and verifier", "gate rules and thresholds", "queue and worker writes", "promotion and trading"]
+  },
+  "isolated_validation": {
+    "environment": "Checkout distribution provisioned with scripts/dev/provision_python_distribution.py in a disposable TMPDIR venv. OPENBLAS_NUM_THREADS, OMP_NUM_THREADS and NUMBA_NUM_THREADS set to 1.",
+    "method": "TestClient exercises Research, GET /bff/alpha-factory and Check.alpha on captured responses. Real AlphaRevalidationWorker with ResearchAuthorityHttpClient and real gate decisions. Template search uses the existing isolated Governance and Registry harness. Both positive paths use the repository's synthetic protocol-result fixture with recorded TWSE dataset inputs and aligned test references. These cases establish readback behavior only.",
+    "cases": [
+      "Fresh passing experiment and template each yield one replicated card. A negative OOS run yields no pass. Empty positive samples retain alpha.empty_sample.",
+      "Four isolated completed admissions and nine authority runs carrying eight document criteria without a real backtest yield four document_checked, zero replicated, total four. One task snapshot and one run snapshot. No Registry GET for this legacy case.",
+      "Independently changed tenant, approval, replay, role, task, run, checksum, backend, synthetic marker, backtest, candidate, criterion, Registry proof and baseline fields withhold proof. A synthetic receipt-only queue cannot prove replication."
+    ],
+    "excluded_attempts": "A combined pytest command reached 277 tests but exited 124 during shutdown. Count only successful bounded reruns below. Two preliminary exploratory vectorbt batches also timed out and are excluded.",
+    "market_replay": "Separate local vectorbt protocol replay of recorded template_demand_tw_bars.json through 2026-07-28 (2330, 0050 benchmark, lookback 8, quantity 400) completed with OOS Sharpe -0.490342. No market pass claimed.",
+    "commands": [
+      {"command": "timeout 420 python -m pytest -q services/research/tests/test_alpha_owner_gate_readback.py services/research/tests/test_persona_cycle_demand_integration.py::test_open_demand_reconcile_template_search_gate_registration_and_pool_cycle_admit_trial services/research/alpha_replication/test_replication_entries_read.py services/research/tests/test_research_owner_totals.py services/control-plane/bff/tests/test_bff_alpha_factory_contract.py --tb=short --disable-warnings", "passed": 65, "exit": 0},
+      {"command": "timeout 480 python -m pytest -q scripts/test_verify_research_alpha_owner_reads.py scripts/test_build_research_alpha_owner_export.py --tb=short --disable-warnings", "passed": 212, "exit": 0},
+      {"command": "timeout 300 python -m pytest -q services/research/replication/test_gate.py services/research/tests/test_candidate_registration.py::test_passing_template_attempt_registers_bundle_approves_baseline_and_records_replication_entry --tb=short --disable-warnings", "passed": 44, "exit": 0}
+    ]
+  },
+  "pr_9413_rework": {
+    "review": "https://github.com/ajoe734/pantheon/pull/9413#pullrequestreview-6517935490",
+    "returned_head": "f3bdbe67cbdb6a3d346d5e00830ee513a5992045",
+    "refreshed_base": "0e15db92e5c1750ccb15c51560272dcc998d0533",
+    "tested_source": "810cf54d132094dbab659623a55dcea13047bc6e",
+    "transport": "ALPHA-REPLICATION-OWNER-GATE-TRANSPORT-20261227. The isolated Registry store now serves RegistryEntry via the authenticated GET /api/registry/strategy-specs/{id}. The transport test routes urllib requests in process and frames the real response as HTTP/1.1. No network or hosted credentials.",
+    "reproduction": {
+      "command": "timeout 180 python -m pytest -q services/research/tests/test_alpha_owner_gate_readback.py::test_truncated_registry_read_withholds_only_alpha_proof --tb=short --disable-warnings",
+      "before": "On 1ad3a41e9f with the regression test alone the complete response passed. Removing five bytes triggered http.client.IncompleteRead in response.read() through the entries endpoint, exit 1.",
+      "after": "One passed, exit 0. Complete proof yields replicated. Truncation leaves the same completed row and total with no gate, one document_checked and alpha.empty_sample. The owner capture and board each make one GET. Direct non-Alpha _retrain_call still raises IncompleteRead."
+    },
+    "limits": "Only _alpha_registry_reader handles IncompleteRead. The shared two seconds still start before local snapshot reads. Slow snapshots may exhaust that budget and omit proof. One second maximum per call, no new retries. Full CI and new independent review required.",
+    "ci_comparison": {
+      "returned": "https://github.com/ajoe734/pantheon/actions/runs/52022251265/job/160858765814 recorded scripts/test_dev_tw_market_refresh.py TIMEOUT after 600s, no assertion identified.",
+      "merged_controls": [
+        "https://github.com/ajoe734/pantheon/actions/runs/52030389937/job/160885965792 (#9406, 787a5d67d1) 297 passed in 559.6s including process overhead.",
+        "https://github.com/ajoe734/pantheon/actions/runs/52034129919/job/160910959913 (#9397, 0ab0dd66de) 297 passed in 583.1s including process overhead."
+      ],
+      "comparison": "git ls-tree confirms the same test blob e4c03dd64b6f and inventory 0ce3fe78430a on both controls, returned head, current dev base and tested source. No changes to workflows, CI tests, timeout or acceptance criteria.",
+      "local_command": "timeout 630 python -c 'from scripts.ci_test_inventory import run_one; from pathlib import Path; result=run_one(Path.cwd(), \"scripts/test_dev_tw_market_refresh.py\",600); print(result); raise SystemExit(result[\"rc\"])'",
+      "local_result": "Started after syncing dev at 1ad3a41e9f. Inventory reported TIMEOUT after 600s, rc -9, wrapper exit 247, no failing node reported. Excluded from pass counts."
+    },
+    "regression": "Reran isolated_validation.commands in the same order on 810cf54d13 with timeout -k 15 and --durations=4,3,3 respectively. All exited 0. Owner API, board, legacy and template 66 passed (98.60s), verifier and export 212 passed (228.12s), gate and registration 44 passed (81.46s)."
+  },
+  "hosted": {
+    "verdict": "Not evaluated in this source task. No hosted calls or writes.",
+    "dispatch_context": "The existing four completed hosted admissions have document evidence only. A live positive AC2 verdict cannot be inferred from local tests."
+  },
+  "residual_findings": [
+    "WP2.1 / RC2 (register line 1494), producer follow-up. Research _finish_run still checks a passed boolean for memory enqueue. The isolated worker replay logged Memory enqueue refused despite the admitted nested gate. Leave the memory outbox unchanged for separate producer review.",
+    "WP6.4 (register line 2057), producer provenance follow-up. BacktestRunStore retains a digest and binding fields without the full evaluation or all synthetic flags. The read rejects visible synthetic markers and known fixture dataset IDs and refs. Never infer missing legacy evidence.",
+    "RC1 (register line 1205), required-check timing. Route the unclassified market refresh timeout to its existing owner for comparison with #9406. The new #9413 run must pass full CI."
+  ]
+}

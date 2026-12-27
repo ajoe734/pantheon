@@ -1,13 +1,189 @@
 {
-  "task_id": "OPS-MGMT-CROSS-PAGE-INVARIANT-PROBE-20261226-DEV",
-  "development_for": "OPS-MGMT-CROSS-PAGE-INVARIANT-PROBE-20261226",
-  "owner": "Codex",
-  "reviewer": "Antigravity",
-  "scope": "Source and isolated HTTP verification only. No hosted operations, BFF edits or deployment changes.",
-  "base": "93227ad2b57a1ab9e32d46c002065675db9101b3",
+  "task_id": "OPS-MGMT-CROSS-PAGE-INVARIANT-PROBE-20261226",
+  "owner": "Antigravity",
+  "reviewer": "Claude",
+  "scope": "Source verification on current origin/dev plus hosted read-only evidence from Pantheon Nonprod Deploy run 52054260720 attempt 2. No deployment re-triggered, no new persistent writers or recurring jobs, no acceptance-criteria changes, and zero edits to docs/operations/storage-manifest.json.",
+  "base": "b9672a7477c6f9f4eabbe8cbcb8bbcc8c2ca300a",
   "implementation_commit": "65db10c677cc2049c2f78dff2835fe64b2ec00f8",
   "problem_register": "WP2.1/WP2.3 Cross-page Management truth contradictions",
-  "hosted_verification": "not run",
+  "hosted_verification": {
+    "status": "passed_probe_in_deployed_not_accepted_batch",
+    "workflow_run": {
+      "workflow": "nonprod-deploy.yml",
+      "run_id": 52054260720,
+      "attempt": 2,
+      "url": "https://github.com/ajoe734/pantheon/actions/runs/52054260720/attempts/2",
+      "job_id": 161010166404,
+      "job_name": "Post-deploy acceptance verdict",
+      "job_url": "https://github.com/ajoe734/pantheon/actions/runs/52054260720/job/161010166404",
+      "job_completed_at": "2026-12-27T08:14:43Z",
+      "verdict_generated_at": "2026-12-27T08:14:39Z"
+    },
+    "artifacts": [
+      {
+        "name": "dev-acceptance-verdict-52054260720-2",
+        "id": 17964271726,
+        "size_bytes": 8973,
+        "digest": "sha256:9d8d2a6fd182c903456e95b146599dc9f20515233afe220a1d2f1a21fb66c3e1",
+        "created_at": "2026-12-27T08:14:40Z"
+      },
+      {
+        "name": "pantheon-cross-repo-release-52054260720-2",
+        "id": 17960778265,
+        "size_bytes": 16871,
+        "digest": "sha256:9a7df20517d42bb48d25be50099f2ce9f624a6a4c5bdf99a4ac3855e03ba4e77",
+        "created_at": "2026-12-27T07:02:44Z"
+      },
+      {
+        "name": "pantheon-dev-steady-restart-52054260720-2",
+        "id": 17958229035,
+        "size_bytes": 6650,
+        "digest": "sha256:3ace85fb3e421b4d37de99c5343eeaec1d555aa5940582e4f0d6f87c12e03c7b",
+        "created_at": "2026-12-27T06:01:16Z"
+      },
+      {
+        "name": "pantheon-dev-deployment-posture-52054260720-2",
+        "id": 17959015084,
+        "size_bytes": 699,
+        "digest": "sha256:0c522505cfe91b8c525b5d20086735cd32925ddf6e260eb5d852f40f2e091770",
+        "created_at": "2026-12-27T05:58:42Z"
+      }
+    ],
+    "served_pair": {
+      "frontend_repo": "ajoe734/execute-plans",
+      "frontend_sha": "c7601590f5f5774d3cbb5b6e527c80c073c69bd3",
+      "frontend_url": "https://app.dev.mvl-cap.tw",
+      "frontend_target": "/var/www/pantheon-dev-fe-releases/20261227T065748Z-c7601590f5f5-gate-52045754972-52071612190-1-1240403-operator-live",
+      "frontend_dist_sha256": "ffe5bd1db9df1024bbf432e0c8504b62532ab58da233ead2ed1e6cbc2b2c3ccb",
+      "frontend_manifest_sha256": "81d7788ce583204706c5f48b406d08729ade7254f385e2cab1cfd13570e245ac",
+      "backend_repo": "ajoe734/pantheon",
+      "backend_sha": "5f9ac7b7bd98c175c846807ac557bb5977e80bcc",
+      "bff_url": "https://api.dev.mvl-cap.tw",
+      "release_candidate_id": "92cd05d65fd66720d028969fcf020c97810322db7fc12a310d90a0fc7377fa94",
+      "observed_pair_id": "e73da0e45798b1c2c3fe63cc7b38bb59c0661724be45e691e78fd3a508d5ab8a",
+      "auth_mode": "strict",
+      "deployment_profile": "operator-live",
+      "agora_compatibility_status": "accepted",
+      "release_controller_outcome": "accepted",
+      "proof_state": "IDENTITY_VERIFIED",
+      "served_verified_at": "2026-12-27T07:01:11.331540Z",
+      "check_deployed_pair_identity": {
+        "status": "passed",
+        "seconds": 1.24
+      },
+      "ancestry_verified": {
+        "pr_9387_merge_in_deployed_bff": "69e42a56e699f8a764cac33bd283de07c9f5077f",
+        "pr_9400_merge_in_deployed_bff": "70f4b924f7698ac5d1c6a6231da7052e2584d620",
+        "diff_deployed_to_origin_dev_on_probe_and_stage_files": "empty"
+      }
+    },
+    "steady_services": {
+      "image_readback_verified": true,
+      "baseline_nonsecret_config_verified": true,
+      "protected_owners_unchanged": true,
+      "candidate_images": {
+        "operator-bff": {
+          "image_id": "sha256:87359e26975a616dc7d2a45a6acc7da83653234a6108f923a7bf30ee0044a1c8",
+          "oci_revision": "5f9ac7b7bd98c175c846807ac557bb5977e80bcc"
+        },
+        "agora-interaction-worker": {
+          "image_id": "sha256:562b0c7d6aa74d07ed12e645350811232f1b8f283ecc10fccf4213bb8d19b8fa",
+          "oci_revision": "5f9ac7b7bd98c175c846807ac557bb5977e80bcc"
+        },
+        "loop-run-projector-scheduler": {
+          "image_id": "sha256:e13a762d893138f924fa28b48be1a37792eda7b060008f9ac18c86b7f7e6247f",
+          "oci_revision": "5f9ac7b7bd98c175c846807ac557bb5977e80bcc"
+        }
+      },
+      "protected_owner_restarts": {
+        "capital": 0,
+        "deployment": 0,
+        "deployment-outbox-consumer": 0,
+        "dev-paper-principal-issuer": 0,
+        "governance": 0,
+        "registry": 0,
+        "runtime-manager": 0
+      },
+      "steady_restart_check": {
+        "sample_gap_seconds": 93,
+        "steady_service_restart_loop": {},
+        "total_containers": 62,
+        "running_services": 59,
+        "total_restarts": 0,
+        "oom_killed": 0,
+        "expected_exited_oneshots": [
+          "source-ingest-controller-migrate",
+          "openclaw-data-init",
+          "minio-init"
+        ]
+      }
+    },
+    "cross_page_probe": {
+      "id": "check:management-cross-page-invariants",
+      "kind": "check",
+      "owner": "OPS-MGMT-CROSS-PAGE-INVARIANT-PROBE-20261226",
+      "status": "passed",
+      "required": true,
+      "seconds": 6.44,
+      "within_15s_budget": true,
+      "failures": [],
+      "warnings": [
+        "fleet",
+        "ranking"
+      ],
+      "detail": ">5s warning: fleet, ranking",
+      "endpointSeconds": {
+        "cockpit": 0.9731,
+        "exposure": 2.9706,
+        "fleet": 5.8364,
+        "incidents_investigating": 1.2236,
+        "incidents_open": 3.9353,
+        "login": 0.5742,
+        "personas": 4.6989,
+        "pulse": 4.5598,
+        "ranking": 5.441,
+        "risk": 2.6477,
+        "strategies": 4.7504
+      },
+      "secret_output_check": "PASS: regex scans of acceptance-verdict.json (bearer=0, jwt=0, client_secret_val=0, viewer_client_id=0) and job 161010166404 logs (bearer=0, jwt=0, client_secret_unmasked=0) confirm zero secret or raw payload output."
+    },
+    "five_invariant_categories": {
+      "1_persona_roster_and_ids": "passed (roster: cockpit, persona-fleet, trading-pulse, quarterly-ranking)",
+      "2_pnl_and_currency_0_05_twd": "passed (pnl_currency, pnl: cockpit, trading-pulse, runtime sum, exposure within 0.05 TWD)",
+      "3_strategy_and_persona_buckets": "passed (strategy_buckets, persona_buckets)",
+      "4_quarterly_ranking_evidence_refs": "passed (ranking_evidence: non-empty string ref_id values)",
+      "5_incidents_risk_latencies_and_secrets": "passed (incidents, risk, all 11 endpointSeconds recorded, warnings=[fleet, ranking], total 6.44s < 15s, zero secrets emitted)"
+    },
+    "deployment_verdict": {
+      "acceptance": "failed",
+      "release_delivery_state": "deployed, not accepted",
+      "non_blocking_no_rollback": true,
+      "counts": {
+        "total": 21,
+        "passed": 17,
+        "failed": 1,
+        "skipped": 3
+      },
+      "unrelated_failure": {
+        "id": "probe:paper-ledger-carry-across-bindings",
+        "owner": "PAPER-LEDGER-CARRY-ACROSS-BINDINGS-20261202",
+        "exit_code": 1,
+        "seconds": 4.62,
+        "detail": "{\"status\": \"failed\", \"code\": \"paper_account_ledger_audit_failed\"}"
+      },
+      "skipped_exit_77_probes": [
+        "probe:paper-parked-operator-pause",
+        "probe:persona-member-book-admission",
+        "probe:trade-journey-quantity-adjustment"
+      ],
+      "management_crawl": {
+        "id": "check:management-crawl",
+        "status": "passed",
+        "route_count": 113,
+        "seconds": 300.77
+      }
+    }
+  },
   "contracts": {
     "roster": "Cockpit overview today.items vs trading nonarchived fleet vs verified pulse operator_scope and distinct runtime persona IDs vs quarterly-ranking items. Check advertised totals, reject duplicate identities and empty sets. Exclude test provenance using listScope and fleet data_scope. Trading records may lack a regular data_scope classification.",
     "pnl": "Compare cockpit portfolio_book_summary, pulse summary, sum of pulse runtime telemetry metrics and exposure summary. All must carry TWD. Decimal max minus min must be <= 0.05. Missing totals and missing or conflicting currency fail independently.",
@@ -29,6 +205,25 @@
     "incidents": "Separate GETs for open and investigating send the status filter to the owner before its history limit. Require complete, healthy, status-specific pages with disjoint unique incident IDs. Compare the sum with cockpit runtime_health.groups[incident].details.open_incidents. Verified zero is valid."
   },
   "validation": [
+    {
+      "base_commit": "b9672a7477c6f9f4eabbe8cbcb8bbcc8c2ca300a",
+      "command": "PANTHEON_PY -m pytest -q scripts/test_probe_management_cross_page_invariants.py --tb=short",
+      "result": "100 passed in 28.40s",
+      "exit": 0
+    },
+    {
+      "base_commit": "b9672a7477c6f9f4eabbe8cbcb8bbcc8c2ca300a",
+      "command": "PANTHEON_PY scripts/ci_test_inventory.py check && PANTHEON_PY scripts/check_test_wall_clock.py check",
+      "result": "test inventory ok; test wall-clock check: ok",
+      "exit": 0
+    },
+    {
+      "base_commit": "b9672a7477c6f9f4eabbe8cbcb8bbcc8c2ca300a",
+      "command": "PANTHEON_PY -m pytest -q scripts/test_dev_acceptance_stage.py --tb=short",
+      "result": "519 passed, 1 warning in 236.59s",
+      "seconds": 236.59,
+      "exit": 0
+    },
     {
       "command": "python -m pytest -q scripts/test_probe_management_cross_page_invariants.py scripts/test_dev_acceptance_stage.py -k 'test_probe_management_cross_page_invariants or cross_page or cli_exit_code or cli_internal_crawl or viewer_login or owner_capture' --tb=short --durations=6",
       "passed": 115,
@@ -166,9 +361,13 @@
   },
   "manifest_sync_required": true,
   "residual_findings": [
-    "Base exposure summary has no currency and current pulse may have null total_pnl for split windows. Tracked by BFF-MGMT-PNL-AND-PULSE-CONSISTENCY-20261226. No hosted pass inferred."
+    "BFF-MGMT-PNL-AND-PULSE-CONSISTENCY-20261226 merged in PR #9400 (70f4b924f7) and is included in deployed BFF 5f9ac7b7bd98c175c846807ac557bb5977e80bcc; cross-page pnl and pnl_currency passed on hosted dev.",
+    "Hosted advisory >5s latency warnings on run 52054260720 attempt 2: fleet=5.8364s, ranking=5.441s (total probe elapsed 6.44s < 15s).",
+    "Out-of-scope batch verdict failure on run 52054260720 attempt 2: probe:paper-ledger-carry-across-bindings (owner PAPER-LEDGER-CARRY-ACROSS-BINDINGS-20261202) exited 1 (paper_account_ledger_audit_failed), leaving overall release deployed, not accepted.",
+    "Supplementary non-gating trading-pulse-readonly-qa.json in artifact 17960778265 reported outcome=unproven (exit_code=2, stderr: invalid input: group denominator).",
+    "manifest_sync_required=true: single serialized docs/operations/storage-manifest.json owner to assess proposed entry for existing dev-acceptance-verdict-*/acceptance-verdict.json emitter."
   ],
-  "handoff": "After independent Antigravity review, required CI and supervisor merge, resume OPS-MGMT-CROSS-PAGE-INVARIANT-PROBE-20261226. Verify upstream contract and an idle shared environment, exact served FE/BFF pair and steady-service health before the read-only hosted run. Serialized manifest owner to assess the existing verdict emitter entry.",
+  "handoff": "Hosted read-only evidence from run 52054260720 attempt 2 and full local pytest reruns on origin/dev are recorded. Ready for independent Claude review and required CI. Overall dev release batch remains deployed, not accepted due to unrelated probe:paper-ledger-carry-across-bindings exit_code 1. Serialized manifest owner to assess manifest_sync_required=true entry.",
   "prior_stage_baseline": {
     "commit": "dc04be9d07",
     "command": "python -m pytest -q scripts/test_dev_acceptance_stage.py --tb=short --durations=6",
@@ -176,5 +375,13 @@
     "seconds": 559.74,
     "exit": 0,
     "note": "Before review revisions. Affected cases rerun in the focused suite."
+  },
+  "prior_dev_slice": {
+    "task_id": "OPS-MGMT-CROSS-PAGE-INVARIANT-PROBE-20261226-DEV",
+    "pr_number": 9387,
+    "merge_commit": "69e42a56e699f8a764cac33bd283de07c9f5077f",
+    "head_commit": "e6bde98102133d01a754dfabd8b7ae4611739e59",
+    "owner": "Codex",
+    "reviewer": "Antigravity"
   }
 }

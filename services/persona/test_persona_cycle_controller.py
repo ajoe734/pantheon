@@ -5766,7 +5766,7 @@ def _neutral_turn(day):
     return {"persona_id": text(30)}, observe, case
 
 
-@pytest.mark.parametrize("day,raw,case_size", [(11, 115531, 32592), (14, 115746, 32434)])
+@pytest.mark.parametrize("day,raw,case_size", [(11, 115585, 32592), (14, 115800, 32434)])
 @pytest.mark.parametrize("revision", [False, True])
 def test_neutral_turn_decision_view_and_floor(day, raw, case_size, revision):
     c = regime_consumer
@@ -6131,3 +6131,989 @@ def test_cycle_records_advisory_cuts_and_counts_only_shown_tool_experiences(syst
     assert "xxx" not in json.dumps(cycle["advisory_cuts"])
     assert [row["memory_id"] for row in cycle["tool_experience_decisions"]] == ["m0"]
     assert cycle["observe_bundle"]["tool_experiences"] == experiences  # stored Observe is whole
+
+
+def test_same_cycle_verified_tool_citations_accepted_in_draft_and_revision(system, memory_service):
+    controller, state, owner, _ = system
+    persona = _seed_decision_lessons(controller, owner, memory_service, base=9100)
+    segment = "read_action_evidence_segment"
+    backtest = "research_backtest_run"
+    pricing = "pricing_run_analytics"
+    market = "market_data_get_snapshot"
+    prompts = []
+
+    def answer(pid, prompt):
+        prompts.append(prompt)
+        assert len(prompt.encode("utf-8")) <= regime_consumer.TURN_INPUT_BYTES_BUDGET
+        for legacy in (
+            "Cite only CaseFile item_id or memory canonical_ref values",
+            "verified owner canonical_ref/canonical_ids",
+            "returned to you by the memory tools",
+            "citing only item_id values from that proposal's own case file",
+            "from this run's",
+            "sessions_yield",
+        ):
+            assert legacy not in prompt
+        assert "from this cycle's" in prompt
+        assert "memory/segment canonical_ref/canonical_ids" in prompt
+        assert "owner_measurement.artifact_refs result IDs" in prompt
+        if "ProposalCaseFiles: " in prompt:
+            rev_case = json.loads(prompt.split("ProposalCaseFiles: ", 1)[1])["0"]
+            rev_ids = [
+                i["item_id"] for g in rev_case["groups"].values() for i in g["items"]
+                if isinstance(i.get("excerpt"), str) and "REMOVAL-ONLY" in i["excerpt"]
+            ]
+            assert rev_ids
+            return {
+                "orient": "Revision cites draft, revision, and proposal case evidence.",
+                "proposals": [{
+                    "kind": "remove",
+                    "reason": "Evaluated with verified draft and revision outputs",
+                    "evidence_refs": [],
+                    "parameters": {"artifact_ref": "artifact-cycle"},
+                    "case_file_item_ids": [
+                        rev_ids[0],
+                        "research_note:note-1",
+                        "quantlib_artifact:ql-1",
+                    ],
+                }],
+            }
+        return {
+            "orient": "Draft cites verified segment and backtest outputs.",
+            "proposals": [{
+                "kind": "remove",
+                "reason": "Draft cites verified tool outputs",
+                "evidence_refs": [],
+                "parameters": {"artifact_ref": "artifact-cycle"},
+                "case_file_item_ids": [
+                    "research_note:note-1",
+                    "vectorbt_run:vb-1",
+                ],
+            }],
+        }
+
+    def record_override(record):
+        is_revision = len(prompts) >= 2
+        if not is_revision:
+            extra_calls = [
+                {"tool": "persona_memory_recall", "outcome": "ok", "canonical_ids": ["persona_memory:pm-1"]},
+                {"tool": segment, "outcome": "ok", "canonical_ids": ["research_ticket:rt-1", "research_note:note-1"]},
+                {"tool": "tool_call", "outcome": "ok", "native_target_id": backtest},
+                {"tool": backtest, "outcome": "ok", "canonical_ids": ["vectorbt_run:vb-1", "authority_artifact:art-1"]},
+                {"tool": market, "outcome": "ok", "canonical_ids": ["market_snapshot:unused-1"]},
+            ]
+        else:
+            extra_calls = [
+                {"tool": pricing, "outcome": "ok", "canonical_ids": ["quantlib_artifact:ql-1"]},
+            ]
+        return {
+            **record,
+            "allowed_tools": ["persona_memory_recall", "tool_call", segment, backtest, pricing, market],
+            "granted_tools": [backtest, pricing, market],
+            "calls": [*extra_calls, *record["calls"]],
+        }
+
+    state["answer_fn"] = answer
+    state["record_override"] = record_override
+    packet = controller.consume_run(persona, "job-1", run(77))
+    cycle = packet["persona_cycle"]
+    assert cycle["failure_reason"] is None, cycle["failure_reason"]
+    assert len(prompts) == 2
+    assert "verified owner canonical_ref/canonical_ids" not in prompts[0]
+    assert "memory/segment canonical_ref/canonical_ids" in prompts[0]
+    assert "owner_measurement.artifact_refs result IDs" in prompts[0]
+    assert "no inputs/approvals/guessed prefixes" in prompts[0]
+    assert "from this cycle's" in prompts[0]
+    assert prompts[1].count("from this cycle's") >= 3
+    assert prompts[1].count("owner_measurement.artifact_refs result IDs") >= 3
+    assert "no inputs/approvals/guessed prefixes" in prompts[1]
+    assert "from that proposal's case file" in prompts[1]
+    assert "this cycle's successful draft/revision calls" in prompts[1]
+    # Per-proposal case-file restriction and empty-citation reason mutual exclusion stay enforced.
+    prop_0_case = {"case_file_id": "cf-p0", "digest": "d-p0", "groups": {"facts": {"status": "ok", "items": [{"item_id": "facts:p0"}]}}}
+    prop_1_only_id = "facts:p1-only"
+    with pytest.raises(regime_consumer.CaseFileCitationError):
+        regime_consumer.check_proposal_citations(
+            CaseFileProposal(kind="no_action", reason="Cross-proposal leak", evidence_refs=[],
+                             case_file_item_ids=[prop_1_only_id]),
+            prop_0_case, (),
+        )
+    for bad_ids, bad_reason in (([], ""), (["facts:p0"], "Also gave reason")):
+        with pytest.raises(regime_consumer.CaseFileCitationError):
+            regime_consumer.check_proposal_citations(
+                CaseFileProposal(kind="no_action", reason="Mutual exclusion", evidence_refs=[],
+                                 case_file_item_ids=bad_ids, none_applicable_reason=bad_reason),
+                prop_0_case, (),
+            )
+    use = cycle["tool_use"]
+    assert sorted(use["cited_tools"]) == [pricing, segment]
+    assert market not in use["cited_tools"]
+    assert backtest not in use["cited_tools"]
+    assert use["cited_native_targets"] == []
+    assert cycle["turn_input_bytes"] <= regime_consumer.TURN_INPUT_BYTES_BUDGET
+    assert cycle["revision_turn_input_bytes"] <= regime_consumer.TURN_INPUT_BYTES_BUDGET
+
+
+def test_citation_controls_reject_other_turn_unrelated_ticket_refused_unused_and_tool_names(system):
+    controller, state, owner, _ = system
+    persona = owner.list_json()[0]
+    segment = "read_action_evidence_segment"
+    backtest = "research_backtest_run"
+    market = "market_data_get_snapshot"
+    case = {"case_file_id": "cf-neg", "digest": "d-neg", "groups": {"facts": {"status": "ok", "items": []}}}
+
+    # 1. Refused and quarantined calls never admit canonical_ids into returned ids or cited_tools.
+    record = {
+        "run_ref": "ptr-neg",
+        "run_id": "rid-neg",
+        "persona_id": persona["persona_id"],
+        "purpose": "daily_cycle",
+        "allowed_tools": [segment, backtest, market, "tool_call"],
+        "granted_tools": [backtest, market],
+        "calls": [
+            {"tool": segment, "outcome": "refused", "canonical_ids": ["research_note:refused-1"]},
+            {"tool": backtest, "outcome": "quarantined", "canonical_ids": ["vectorbt_run:quar-1"]},
+            {"tool": market, "outcome": "ok", "canonical_ids": ["market_snapshot:unused-1"]},
+            {"tool": "persona_proposal_submit", "outcome": "recorded", "canonical_ids": []},
+        ],
+        "proposals": [{
+            "kind": "no_action",
+            "reason": "No direct evidence applies",
+            "evidence_refs": [],
+            "case_file_item_ids": [],
+            "none_applicable_reason": "Verified outputs do not apply to this question.",
+            "parameters": {},
+        }],
+    }
+    out, returned = regime_consumer.output_from_tool_record(record, persona["persona_id"], "ptr-neg")
+    assert returned == ["market_snapshot:unused-1"]
+    regime_consumer.check_case_file_citations(out, case, returned)
+    use, sources = {}, {}
+    regime_consumer._record_tool_use(use, record, record["calls"], sources)
+    regime_consumer._record_tool_citations(use, out, sources)
+    assert use["cited_tools"] == []
+
+    # 2. Other-turn, refused, quarantined, tool names, and plain inputs are rejected.
+    for bogus_id in (
+        "research_note:refused-1",
+        "vectorbt_run:quar-1",
+        "vectorbt_run:other-cycle-9",
+        segment,
+        backtest,
+        "plain-input-string",
+    ):
+        bad = CaseFileProposal(kind="no_action", reason="Bad cite", evidence_refs=[], case_file_item_ids=[bogus_id])
+        with pytest.raises(regime_consumer.CaseFileCitationError):
+            regime_consumer.check_proposal_citations(bad, case, returned)
+
+    # 3. Both empty or both populated fail closed.
+    for ids, reason in (([], ""), (["market_snapshot:unused-1"], "Also gave reason")):
+        bad = CaseFileProposal(kind="no_action", reason="Invalid", evidence_refs=[],
+                               case_file_item_ids=ids, none_applicable_reason=reason)
+        with pytest.raises(regime_consumer.CaseFileCitationError):
+            regime_consumer.check_proposal_citations(bad, case, returned)
+
+    # 4. Unrelated ticket segment cannot credit a meeting_action for another ticket.
+    seg_record = {
+        "allowed_tools": [segment],
+        "calls": [{"tool": segment, "outcome": "ok", "canonical_ids": ["research_ticket:rt-other", "research_note:other-1"]}],
+    }
+    use_t, sources_t = {}, {}
+    regime_consumer._record_tool_use(use_t, seg_record, seg_record["calls"], sources_t)
+    wrong_ticket_prop = CaseFileProposal(
+        kind="meeting_action",
+        reason="Wrong ticket evidence",
+        evidence_refs=[],
+        case_file_item_ids=["facts:meeting_action_ticket:rt-target"],
+        parameters={
+            "ticket_id": "rt-target",
+            "action": "submit",
+            "evidence_refs": [{"kind": "research_note", "artifact_id": "other-1"}],
+        },
+    )
+    regime_consumer._record_tool_citations(
+        use_t, regime_consumer.CaseFileTurnOutput(proposals=[wrong_ticket_prop]), sources_t
+    )
+    assert use_t["cited_tools"] == []
+
+    # 5. Controller rejects a proposal citing a prior/other-cycle ID not returned in this run.
+    state["answer"] = {"proposals": [{
+        "kind": "no_action",
+        "reason": "Stale other-cycle ID",
+        "evidence_refs": [],
+        "case_file_item_ids": ["vectorbt_run:other-cycle-9"],
+    }]}
+    packet = controller.consume_run(persona, "job-1", run(78))
+    assert packet["persona_cycle"]["failure_reason"] == "case_file_citation_invalid"
+
+    # 6. Controller rejects meeting_action missing its ticket citation anchor.
+    missing_anchor = CaseFileProposal(
+        kind="meeting_action",
+        reason="Missing ticket anchor",
+        evidence_refs=[],
+        case_file_item_ids=["research_note:other-1"],
+        parameters={"ticket_id": "rt-target", "action": "submit"},
+    )
+    res = controller._execute_meeting_action(
+        persona,
+        {"meeting_actions": {"runnable": [{"ticket_id": "rt-target"}]}},
+        {"persona_cycle": {}},
+        missing_anchor,
+    )
+    assert res == {"status": "rejected", "reason": "assigned_ticket_and_citation_required"}
+
+
+def test_updated_guidance_preserves_65536_budget_across_draft_preview_and_revision():
+    c = regime_consumer
+    persona, obs, case = _neutral_turn(14)
+    draft = c.CaseFileTurnOutput(proposals=[CaseFileProposal(
+        kind="no_action", reason="Wait for verified evidence", evidence_refs=[],
+        case_file_item_ids=[case["groups"]["facts"]["items"][0]["item_id"]])])
+    proposal = copy.deepcopy(case)
+    proposal["groups"]["evidence"]["items"].append(dict(
+        item_id="evidence:revision:near-cap", kind="search_excerpt", source_owner="research",
+        source_id="s" * 36, checksum="b" * 64, excerpt="證" * 4000,
+    ))
+
+    draft_prompt = c.build_case_file_prompt(persona, obs, case)
+    removed = c._removed_members(obs)
+    bounded = c._decision_observe(obs, removed)
+    proj_case = c._project_case_file_for_prompt(c._project_case_history_for_prompt(case, removed=removed), bounded)
+    preview_prompt = c._render_case_file_prompt(
+        persona,
+        c._bound_prior_submission_excerpts(bounded, 0),
+        c._bound_search_excerpts(proj_case, 0),
+        projected=True,
+    )
+    rev_prompt = c.build_proposal_case_prompt(persona, obs, case, draft, {0: proposal})
+
+    for label, text in (("draft", draft_prompt), ("preview", preview_prompt), ("revision", rev_prompt)):
+        assert len(text.encode("utf-8")) <= c.TURN_INPUT_BYTES_BUDGET, label
+        assert "sessions_yield" not in text, label
+        assert "from this run's" not in text, label
+        assert "verified owner canonical_ref/canonical_ids" not in text, label
+        assert "from this cycle's" in text, label
+        assert "memory/segment canonical_ref/canonical_ids" in text, label
+        assert "owner_measurement.artifact_refs result IDs" in text, label
+        assert "no inputs/approvals/guessed prefixes" in text, label
+        assert "from authorized research" in text, label
+        view = json.loads(text.split("Observe:\n", 1)[1].split("\nCaseFile", 1)[0])
+        for row, original in zip(view["meeting_actions"]["runnable"], obs["meeting_actions"]["runnable"]):
+            for field in ("ticket_id", "revision", "acceptance_criterion"):
+                assert row[field] == original[field], (label, field)
+            assert row.get("review_decision") == original.get("review_decision"), label
+            assert len(row["evidence_refs"]) == len(original["evidence_refs"]), label
+
+    assert "ProposalCaseFiles: " in rev_prompt
+    assert rev_prompt.count("from this cycle's") >= 3
+    assert rev_prompt.count("owner_measurement.artifact_refs result IDs") >= 3
+    assert "from that proposal's case file" in rev_prompt
+    assert "this cycle's successful draft/revision calls" in rev_prompt
+    assert "none_applicable_reason" in rev_prompt
+    proj_rev_prompt = (
+        c._render_case_file_prompt(persona, bounded, proj_case, projected=True)
+        + c._revision_prompt_suffix(draft, {"0": proposal}, projected=True)
+    )
+    assert "from this run's" not in proj_rev_prompt
+    assert "verified owner canonical_ref/canonical_ids" not in proj_rev_prompt
+    assert proj_rev_prompt.count("from this cycle's") >= 3
+    assert proj_rev_prompt.count("owner_measurement.artifact_refs result IDs") >= 3
+    assert "from that proposal's case file" in proj_rev_prompt
+    assert "none_applicable_reason" in proj_rev_prompt
+
+
+def test_meeting_action_segment_citation_requires_per_proposal_ticket_pairing(tmp_path):
+    import importlib.util
+    import sys
+    from pathlib import Path
+    from acceptance.persona_day import _tool_capabilities
+    from integrations.openclaw.persona_agent_sync import PERSONA_NATIVE_AGENT_TOOL_PROFILE
+
+    mod_name = "_persona_tool_broker_for_cycle_ctrl_test"
+    broker_mod = sys.modules.get(mod_name)
+    if broker_mod is None:
+        broker_path = (
+            Path(__file__).resolve().parents[2]
+            / "services" / "openclaw-gateway-adapter" / "persona_tool_broker.py"
+        )
+        spec = importlib.util.spec_from_file_location(mod_name, broker_path)
+        assert spec is not None and spec.loader is not None
+        broker_mod = importlib.util.module_from_spec(spec)
+        sys.modules[mod_name] = broker_mod
+        spec.loader.exec_module(broker_mod)
+
+    pid = "persona-pairing-test"
+    tenant = "tenant-dev"
+    auth = "Bearer tok-pair-test"
+    agents = {
+        pid: {
+            "id": pid,
+            "tenant_id": tenant,
+            "profile_revision": "ptp-test:rev1",
+            "tools": copy.deepcopy(PERSONA_NATIVE_AGENT_TOOL_PROFILE),
+        }
+    }
+
+    def reader(persona_id, *, tenant_id, ticket_id, kind, artifact_id, checksum=None,
+               expected_revision=None, offset_bytes=0, max_bytes=1200):
+        return {
+            "ticket_id": ticket_id,
+            "kind": kind,
+            "artifact_id": artifact_id,
+            "checksum": checksum or "a" * 64,
+            "revision": expected_revision if expected_revision is not None else 1,
+            "excerpt": "bounded segment excerpt",
+        }
+
+    broker = broker_mod.PersonaToolBroker(
+        broker_mod.BrokerConfig(
+            enabled=True,
+            token="tok-pair-test",
+            state_path=str(tmp_path / "broker.sqlite3"),
+            registry_ttl_seconds=0.0,
+            run_ttl_seconds=3600,
+        ),
+        agent_lookup=lambda aid: agents.get(aid),
+        memory_get=lambda *a, **kw: {"hits": []},
+        capability_get=lambda pid_arg, *, tenant_id, run_purpose, snapshot_id=None: {
+            "persona_id": pid_arg,
+            "tenant_id": tenant_id,
+            "run_purpose": run_purpose,
+            "status": "allowed",
+            "executable": True,
+            "access_status": "active",
+            "snapshot_id": snapshot_id or "snap-pair-1",
+            "effective_tools": list(PERSONA_NATIVE_AGENT_TOOL_PROFILE["allow"]),
+        },
+        action_evidence_get=reader,
+    )
+
+    def invoke(session_key, run_id, tool_call_id, tool, params, *, authorize_only=False):
+        return broker.handle(
+            authorization=auth,
+            authorize_only=authorize_only,
+            body={
+                "tool": tool,
+                "agent_id": pid,
+                "run_id": run_id,
+                "session_key": session_key,
+                "tool_call_id": tool_call_id,
+                "params": params,
+            },
+        )
+
+    def replay(tag, proposals, seg_call=None):
+        run_info = broker.register_run(pid, broker_mod.PURPOSE_DAILY_CYCLE, tag, tenant_id=tenant)
+        sk = f"agent:{pid}:openresponses-user:{tag}"
+        gw_run = f"gw-{tag}"
+        assert invoke(sk, gw_run, f"{tag}-mem", "persona_memory_recall",
+                      {"bank": "own", "query": "check tickets"}, authorize_only=True).status_code == 200
+        assert invoke(sk, gw_run, f"{tag}-mem", "persona_memory_recall",
+                      {"bank": "own", "query": "check tickets"}).status_code == 200
+        if seg_call is not None:
+            seg_params = {
+                "ticket_id": seg_call[0],
+                "kind": "research_note",
+                "artifact_id": seg_call[1],
+                "checksum": "a" * 64,
+            }
+            assert invoke(sk, gw_run, f"{tag}-tc", "tool_call",
+                          {"id": "read_action_evidence_segment", "args": seg_params},
+                          authorize_only=True).status_code == 200
+            assert invoke(sk, gw_run, f"{tag}-seg", "read_action_evidence_segment",
+                          seg_params, authorize_only=True).status_code == 200
+            assert invoke(sk, gw_run, f"{tag}-seg", "read_action_evidence_segment",
+                          seg_params).status_code == 200
+        for idx, prop in enumerate(proposals):
+            assert invoke(sk, gw_run, f"{tag}-sub-{idx}", "persona_proposal_submit",
+                          prop, authorize_only=True).status_code == 200
+            assert invoke(sk, gw_run, f"{tag}-sub-{idx}", "persona_proposal_submit",
+                          prop).status_code == 200
+        record = broker.run_record(run_info["run_ref"])
+        case = {
+            "case_file_id": f"cf-{tag}",
+            "digest": f"d-{tag}",
+            "groups": {"facts": {"status": "ok", "items": [
+                {"item_id": "facts:meeting_action_ticket:target"},
+                {"item_id": "facts:meeting_action_ticket:different"},
+            ]}},
+        }
+        output, returned = regime_consumer.output_from_tool_record(record, pid, run_info["run_ref"])
+        regime_consumer.check_case_file_citations(output, case, returned)
+        use, sources = {}, {}
+        regime_consumer._record_tool_use(use, record, record["calls"], sources)
+        use["memory_recall_ok"] = sum(
+            1 for c in record["calls"] if c.get("tool") == "persona_memory_recall" and c.get("outcome") == "ok"
+        )
+        use["proposals_recorded"] = sum(
+            1 for c in record["calls"] if c.get("tool") == "persona_proposal_submit" and c.get("outcome") == "recorded"
+        )
+        regime_consumer._record_tool_citations(use, output, sources)
+        caps = _tool_capabilities({"tool_use": use, "output": output.model_dump(mode="json")})
+        return use, sources, caps
+
+    full_note_a = {
+        "kind": "research_note",
+        "artifact_id": "a",
+        "checksum": "a" * 64,
+        "meeting_id": "mtg-target",
+        "case_file_id": "cf-target",
+    }
+
+    # 1. Four negative cases: read (different, unrelated), submit target with full note a,
+    #    append research_note:unrelated or research_ticket:different to case_file_item_ids or evidence_refs.
+    for idx, (field, bad_ref) in enumerate((
+        ("case_file_item_ids", "research_note:unrelated"),
+        ("case_file_item_ids", "research_ticket:different"),
+        ("evidence_refs", "research_note:unrelated"),
+        ("evidence_refs", "research_ticket:different"),
+    )):
+        prop = {
+            "kind": "meeting_action",
+            "reason": f"neg-{idx}",
+            "evidence_refs": [bad_ref] if field == "evidence_refs" else [],
+            "case_file_item_ids": (
+                ["facts:meeting_action_ticket:target", bad_ref]
+                if field == "case_file_item_ids"
+                else ["facts:meeting_action_ticket:target"]
+            ),
+            "parameters": {"ticket_id": "target", "action": "submit", "evidence_refs": [full_note_a]},
+        }
+        use, _, caps = replay(f"neg-{idx}", [prop], seg_call=("different", "unrelated"))
+        assert use["cited_tools"] == [], (field, bad_ref)
+        assert use["cited_native_targets"] == [], (field, bad_ref)
+        assert caps["read_action_evidence_segment"] == {
+            "offered": True, "used": True, "effective": False, "verdict": "failed",
+        }, (field, bad_ref)
+        assert caps["v3_tool_search"] == {
+            "offered": True, "used": True, "effective": False, "verdict": "failed",
+        }, (field, bad_ref)
+
+    # 2. Cross-proposal non-leakage: target+unrelated paired with an unrelated proposal for different.
+    use_cross, _, caps_cross = replay(
+        "cross-prop",
+        [
+            {
+                "kind": "meeting_action",
+                "reason": "target with unrelated ref",
+                "evidence_refs": ["research_note:unrelated"],
+                "case_file_item_ids": ["facts:meeting_action_ticket:target"],
+                "parameters": {"ticket_id": "target", "action": "submit", "evidence_refs": [full_note_a]},
+            },
+            {
+                "kind": "meeting_action",
+                "reason": "different without ref",
+                "evidence_refs": [],
+                "case_file_item_ids": ["facts:meeting_action_ticket:different"],
+                "parameters": {"ticket_id": "different", "action": "submit", "evidence_refs": []},
+            },
+        ],
+        seg_call=("different", "unrelated"),
+    )
+    assert use_cross["cited_tools"] == [] and use_cross["cited_native_targets"] == []
+    assert caps_cross["read_action_evidence_segment"]["verdict"] == "failed"
+    assert caps_cross["v3_tool_search"]["verdict"] == "failed"
+
+    # 3. Four matching-ticket positive top-level cases + structured full note a submit.
+    pos_cases = [
+        ("case_file_item_ids", "research_note:a", []),
+        ("case_file_item_ids", "research_ticket:target", []),
+        ("evidence_refs", "research_note:a", []),
+        ("evidence_refs", "research_ticket:target", []),
+        ("structured", "", [full_note_a]),
+    ]
+    for idx, (field, good_ref, struct_refs) in enumerate(pos_cases):
+        prop = {
+            "kind": "meeting_action",
+            "reason": f"pos-{idx}",
+            "evidence_refs": [good_ref] if field == "evidence_refs" else [],
+            "case_file_item_ids": (
+                ["facts:meeting_action_ticket:target", good_ref]
+                if field == "case_file_item_ids"
+                else ["facts:meeting_action_ticket:target"]
+            ),
+            "parameters": {"ticket_id": "target", "action": "submit", "evidence_refs": struct_refs},
+        }
+        use, _, caps = replay(f"pos-{idx}", [prop], seg_call=("target", "a"))
+        assert use["cited_tools"] == ["read_action_evidence_segment"], (field, good_ref)
+        assert use["cited_native_targets"] == ["read_action_evidence_segment"], (field, good_ref)
+        assert caps["read_action_evidence_segment"] == {
+            "offered": True, "used": True, "effective": True, "verdict": "passed",
+        }, (field, good_ref)
+        assert caps["v3_tool_search"] == {
+            "offered": True, "used": True, "effective": True, "verdict": "passed",
+        }, (field, good_ref)
+
+    # 4. Non-meeting_action direct citation remains credited, and revision removal clears citation.
+    use_dir, sources_dir, caps_dir = replay(
+        "direct-no-action",
+        [{
+            "kind": "no_action",
+            "reason": "Direct non-meeting citation",
+            "evidence_refs": [],
+            "case_file_item_ids": ["research_note:unrelated"],
+            "parameters": {},
+        }],
+        seg_call=("different", "unrelated"),
+    )
+    assert use_dir["cited_tools"] == ["read_action_evidence_segment"]
+    assert caps_dir["read_action_evidence_segment"]["verdict"] == "passed"
+    rev_out = regime_consumer.CaseFileTurnOutput(proposals=[CaseFileProposal(
+        kind="no_action", reason="Removed in revision", evidence_refs=[],
+        case_file_item_ids=[], none_applicable_reason="Not relied on after revision",
+    )])
+    regime_consumer._record_tool_citations(use_dir, rev_out, sources_dir)
+    assert use_dir["read_action_evidence_segment_ok"] == 1
+    assert use_dir["cited_tools"] == [] and use_dir["cited_native_targets"] == []
+    rev_caps = _tool_capabilities({"tool_use": use_dir, "output": rev_out.model_dump(mode="json")})
+    assert rev_caps["read_action_evidence_segment"]["verdict"] == "failed"
+
+    # 5. Autonomous non-invocation stays not_exercised.
+    use_none, _, caps_none = replay(
+        "no-seg",
+        [{
+            "kind": "no_action",
+            "reason": "No segment needed",
+            "evidence_refs": [],
+            "case_file_item_ids": [],
+            "none_applicable_reason": "No research segment needed this cycle.",
+            "parameters": {},
+        }],
+        seg_call=None,
+    )
+    assert use_none["cited_tools"] == []
+    assert caps_none["read_action_evidence_segment"]["verdict"] == "not_exercised"
+
+
+def test_model_visible_mixed_research_receipts_citation_positive_and_negative(tmp_path):
+    """Verify citations extracted strictly from model-visible broker result payloads.
+
+    Mirrors integrations/openclaw/plugins/pantheon-persona-tools/src/index.ts:1793-1794:
+    the model receives only `resp.body["result"]`, never the broker's internal run_record
+    `canonical_ids`. Memory and segment receipts expose `canonical_ref`/`canonical_ids`,
+    whereas exploratory vectorbt, formal vectorbt, and QuantLib receipts expose mixed
+    `owner_measurement.artifact_refs` containing both citable owner result IDs and
+    non-result input/approval refs that must not be copied verbatim.
+    """
+    import importlib.util
+    import sys
+    from pathlib import Path
+    from integrations.openclaw.persona_agent_sync import build_governed_persona_tool_profile
+
+    mod_name = "_persona_tool_broker_for_cycle_ctrl_test"
+    broker_mod = sys.modules.get(mod_name)
+    if broker_mod is None:
+        broker_path = (
+            Path(__file__).resolve().parents[2]
+            / "services" / "openclaw-gateway-adapter" / "persona_tool_broker.py"
+        )
+        spec = importlib.util.spec_from_file_location(mod_name, broker_path)
+        assert spec is not None and spec.loader is not None
+        broker_mod = importlib.util.module_from_spec(spec)
+        sys.modules[mod_name] = broker_mod
+        spec.loader.exec_module(broker_mod)
+
+    pid = "persona-mixed-receipt-test"
+    tenant = "tenant-dev"
+    auth = "Bearer tok-mixed-test"
+    bt_tool = broker_mod.PERSONA_RESEARCH_BACKTEST_TOOL
+    ql_tool = broker_mod.PERSONA_PRICING_ANALYTICS_TOOL
+    seg_tool = "read_action_evidence_segment"
+    mem_tool = broker_mod.PERSONA_MEMORY_RECALL_TOOL
+
+    exp_digest = "sha256:" + "1" * 64
+    formal_digest = "sha256:" + "2" * 64
+    ql_digest = "sha256:" + "3" * 64
+    exp_bt_id = "vbt-exp-001"
+    formal_bt_id = "vbt-formal-002"
+    exp_bundle_id = "evb-exp-001"
+    exp_seed_id = "seed-exp-001"
+    auth_task_id = "etask-formal-002"
+    auth_run_id = "erun-formal-002"
+    auth_art_id = "eart-formal-002"
+    ql_art_id = "ql-art-003"
+    exp_input_ref = "daily_bars:snap-exp-1"
+    formal_approval_ref = "approval_decision:gov-dec-1"
+    ql_input_ref = "daily_bars:snap-ql-1"
+
+    tool_pins = {
+        bt_tool: {
+            "governance_decision_id": "gov-use-bt-1",
+            "read_write_behavior": "draft_write",
+            "schema_digest": broker_mod.RESEARCH_BACKTEST_SCHEMA_DIGEST,
+            "tool_version": broker_mod.RESEARCH_BACKTEST_TOOL_VERSION,
+            "server_id": broker_mod.RESEARCH_BACKTEST_MCP_SERVER_ID,
+            "data_classes": ["market_daily", "governed_research", "backtest_research"],
+        },
+        ql_tool: {
+            "governance_decision_id": "gov-use-ql-1",
+            "read_write_behavior": "read_only",
+            "schema_digest": broker_mod.PRICING_ANALYTICS_SCHEMA_DIGEST,
+            "tool_version": broker_mod.PRICING_ANALYTICS_TOOL_VERSION,
+            "server_id": broker_mod.PRICING_ANALYTICS_MCP_SERVER_ID,
+            "data_classes": ["market_daily", "derivatives_pricing"],
+        },
+    }
+    profile = build_governed_persona_tool_profile(
+        extra_granted_tools=[bt_tool, ql_tool],
+        enable_native_search_and_subagent=True,
+    )
+    agents = {
+        pid: {
+            "id": pid,
+            "persona_id": pid,
+            "tenant_id": tenant,
+            "profile_scope": "ordinary",
+            "profile_revision": "ptp-mixed:rev1",
+            "tools": profile,
+            "pantheon_tool_grants": tool_pins,
+        }
+    }
+
+    def research_backtest_call(*, arguments, tenant_id, persona_id, run_ref, session_key,
+                               governance_decision_id, trace_id):
+        mode = arguments["research_mode"]
+        if mode == "exploratory":
+            return {
+                "status": "completed",
+                "research_path": "exploratory_seed_review",
+                "research_mode": "exploratory",
+                "formal_experiment_created": False,
+                "tenant_id": tenant_id,
+                "persona_id": persona_id,
+                "trace_id": trace_id,
+                "backtest": {
+                    "backtest_run_id": exp_bt_id,
+                    "result_digest": exp_digest,
+                    "real_backend": True,
+                    "stub": False,
+                    "artifact_state": "draft",
+                    "deployment_stage": "none",
+                },
+                "evidence_bundle": {"evidence_bundle_id": exp_bundle_id},
+                "strategy_spec_seed": {"seed_id": exp_seed_id},
+                "governance": {
+                    "artifact_state": "draft",
+                    "deployment_stage": "none",
+                    "direct_live_influence": False,
+                    "mutates_strategy_approval": False,
+                    "mutates_paper_pool": False,
+                    "mutates_runtime_binding": False,
+                    "mutates_orders": False,
+                },
+                "owner_measurement": {
+                    "artifact_refs": [
+                        f"vectorbt_run:{exp_bt_id}",
+                        f"result_digest:{exp_digest}",
+                        f"evidence_bundle:{exp_bundle_id}",
+                        f"strategy_spec_seed:{exp_seed_id}",
+                        exp_input_ref,
+                    ]
+                },
+            }
+        return {
+            "status": "completed",
+            "research_path": "formal_experiment_authority",
+            "research_mode": "formal_experiment",
+            "formal_experiment_created": True,
+            "tenant_id": tenant_id,
+            "persona_id": persona_id,
+            "trace_id": trace_id,
+            "authority_task_id": auth_task_id,
+            "authority_run_id": auth_run_id,
+            "authority_artifact_id": auth_art_id,
+            "backtest": {
+                "backtest_run_id": formal_bt_id,
+                "result_digest": formal_digest,
+                "real_backend": True,
+                "stub": False,
+                "artifact_state": "draft",
+                "deployment_stage": "none",
+            },
+            "governance": {
+                "artifact_state": "draft",
+                "deployment_stage": "none",
+                "direct_live_influence": False,
+                "mutates_strategy_approval": False,
+                "mutates_paper_pool": False,
+                "mutates_runtime_binding": False,
+                "mutates_orders": False,
+            },
+            "owner_measurement": {
+                "artifact_refs": [
+                    f"authority_task:{auth_task_id}",
+                    f"authority_run:{auth_run_id}",
+                    f"authority_artifact:{auth_art_id}",
+                    f"vectorbt_run:{formal_bt_id}",
+                    f"result_digest:{formal_digest}",
+                    formal_approval_ref,
+                ]
+            },
+        }
+
+    def pricing_analytics_call(*, arguments, tenant_id, persona_id, run_ref, session_key,
+                               governance_decision_id, trace_id):
+        return {
+            "status": "completed",
+            "worker": "quantlib",
+            "backend": "quantlib_real",
+            "real_backend": True,
+            "stub": False,
+            "artifact_id": ql_art_id,
+            "artifact_state": "draft",
+            "deployment_stage": "none",
+            "result_digest": ql_digest,
+            "governance": {
+                "direct_live_influence": False,
+                "mutates_strategy_approval": False,
+                "mutates_paper_pool": False,
+                "mutates_runtime_binding": False,
+                "mutates_orders": False,
+            },
+            "owner_measurement": {
+                "artifact_refs": [
+                    f"quantlib_artifact:{ql_art_id}",
+                    f"result_digest:{ql_digest}",
+                    ql_input_ref,
+                ]
+            },
+        }
+
+    broker = broker_mod.PersonaToolBroker(
+        broker_mod.BrokerConfig(
+            enabled=True,
+            token="tok-mixed-test",
+            state_path=str(tmp_path / "broker-mixed.sqlite3"),
+            registry_ttl_seconds=0.0,
+            run_ttl_seconds=3600,
+            research_backtest_connector_enabled=True,
+            quantlib_pricing_connector_enabled=True,
+        ),
+        agent_lookup=lambda aid: agents.get(aid),
+        memory_get=lambda path, params, *, actor_roles=None: {
+            "hits": [{
+                "type": "persona",
+                "relevance_score": 2.0,
+                "entry": {
+                    "memory_id": "pm-mixed-1",
+                    "persona_id": params["persona_id"],
+                    "relevance_scope": "persona_and_committee",
+                    "content": {"summary": "prior lesson", "tags": []},
+                },
+            }],
+            "retrieval_mode": "hindsight",
+        },
+        capability_get=lambda pid_arg, *, tenant_id, run_purpose, snapshot_id=None: {
+            "persona_id": pid_arg,
+            "tenant_id": tenant_id,
+            "run_purpose": run_purpose,
+            "status": "allowed",
+            "executable": True,
+            "access_status": "active",
+            "snapshot_id": snapshot_id or "snap-mixed-1",
+            "profile_revision": "ptp-mixed:rev1",
+            "effective_tools": list(profile["allow"]),
+            "tool_pins": tool_pins,
+        },
+        action_evidence_get=lambda persona_id, *, tenant_id, ticket_id, kind, artifact_id, checksum=None,
+                                   expected_revision=None, offset_bytes=0, max_bytes=1200: {
+            "ticket_id": ticket_id,
+            "kind": kind,
+            "artifact_id": artifact_id,
+            "checksum": checksum or "c" * 64,
+            "revision": expected_revision if expected_revision is not None else 1,
+            "excerpt": "bounded segment excerpt",
+        },
+        research_backtest_call=research_backtest_call,
+        pricing_analytics_call=pricing_analytics_call,
+    )
+
+    run_info = broker.register_run(pid, broker_mod.PURPOSE_DAILY_CYCLE, "mixed-receipts", tenant_id=tenant)
+    run_ref = run_info["run_ref"]
+    sk = f"agent:{pid}:openresponses-user:mixed-receipts"
+    gw_run = "gw-mixed-receipts"
+
+    def call_pair(call_id, tool, params):
+        auth_resp = broker.handle(
+            authorization=auth,
+            authorize_only=True,
+            body={"tool": tool, "agent_id": pid, "run_id": gw_run, "session_key": sk,
+                  "tool_call_id": call_id, "params": params},
+        )
+        assert auth_resp.status_code == 200, (tool, auth_resp.body)
+        exec_resp = broker.handle(
+            authorization=auth,
+            authorize_only=False,
+            body={"tool": tool, "agent_id": pid, "run_id": gw_run, "session_key": sk,
+                  "tool_call_id": call_id, "params": params},
+        )
+        assert exec_resp.status_code == 200, (tool, exec_resp.body)
+        return exec_resp.body["result"]
+
+    mem_res = call_pair("tc-mem", mem_tool, {"bank": "own", "query": "lessons"})
+    seg_params = {"ticket_id": "rt-target", "kind": "research_note", "artifact_id": "note-target", "checksum": "c" * 64}
+    seg_auth = broker.handle(
+        authorization=auth,
+        authorize_only=True,
+        body={"tool": "tool_call", "agent_id": pid, "run_id": gw_run, "session_key": sk,
+              "tool_call_id": "tc-seg-auth", "params": {"id": seg_tool, "args": seg_params}},
+    )
+    assert seg_auth.status_code == 200, seg_auth.body
+    seg_res = call_pair("tc-seg", seg_tool, seg_params)
+    exp_res = call_pair("tc-exp", bt_tool, {
+        "worker": "vectorbt",
+        "research_mode": "exploratory",
+        "purpose": "exploratory hypothesis check",
+        "hypothesis": "test 5/18 crossover",
+        "dataset": {"dataset_id": "ds-exp-1", "source_dataset_refs": [exp_input_ref]},
+        "snapshot_id": "snap-exp-1",
+    })
+    formal_res = call_pair("tc-formal", bt_tool, {
+        "worker": "vectorbt",
+        "research_mode": "formal_experiment",
+        "purpose": "formal approved replay",
+        "dataset": {"dataset_id": "ds-formal-1", "source_dataset_refs": ["daily_bars:snap-formal-1"]},
+        "strategy_spec": {"strategy_id": "strat-1", "spec_version": "1.0.0"},
+        "strategy_spec_id": "strat-spec-formal-1",
+        "strategy_spec_checksum": "d" * 64,
+        "approval_decision_id": "gov-dec-1",
+        "approver": "Human/Ops",
+        "approved_at": "2026-12-20T00:00:00Z",
+        "snapshot_id": "snap-formal-1",
+    })
+    ql_res = call_pair("tc-ql", ql_tool, {
+        "worker": "quantlib",
+        "purpose": "price option and bond",
+        "dataset_id": "ds-ql-1",
+        "source_dataset_refs": [ql_input_ref],
+        "valuation_date": "2026-12-20",
+        "snapshot_id": "snap-ql-1",
+        "option_specs": [{"option_id": "opt-1", "style": "european", "option_type": "call",
+                          "spot": 100.0, "strike": 100.0, "volatility": 0.2,
+                          "risk_free_rate": 0.02, "dividend_yield": 0.0, "maturity_days": 30, "quantity": 1}],
+        "bond_specs": [{"instrument_id": "bnd-1", "face_value": 100.0, "coupon_rate": 0.02,
+                        "market_rate": 0.025, "maturity_years": 5, "payment_frequency": 2}],
+    })
+
+    # Memory and segment expose canonical_ref/canonical_ids directly; research receipts do NOT.
+    assert mem_res["hits"][0]["canonical_ref"] == "persona_memory:pm-mixed-1"
+    assert seg_res["canonical_ref"] == "research_note:note-target"
+    assert seg_res["canonical_ids"] == ["research_ticket:rt-target", "research_note:note-target"]
+    for res, expected_len in ((exp_res, 5), (formal_res, 6), (ql_res, 3)):
+        assert "canonical_ref" not in res
+        assert "canonical_ids" not in res
+        assert len(res["owner_measurement"]["artifact_refs"]) == expected_len
+
+    baseline_prop = {
+        "kind": "no_action",
+        "reason": "Baseline recorded proposal",
+        "evidence_refs": [],
+        "case_file_item_ids": [],
+        "none_applicable_reason": "No direct action required.",
+        "parameters": {},
+    }
+    call_pair("tc-sub", "persona_proposal_submit", baseline_prop)
+    record = broker.run_record(run_ref)
+    _, returned = regime_consumer.output_from_tool_record(record, pid, run_ref)
+    use, sources = {}, {}
+    regime_consumer._record_tool_use(use, record, record["calls"], sources)
+    empty_case = {"case_file_id": "cf-empty", "digest": "d-empty", "groups": {"facts": {"status": "ok", "items": []}}}
+
+    # Positive: memory visible canonical_ref, segment visible canonical_ref/canonical_ids.
+    mem_prop = CaseFileProposal(kind="no_action", reason="Memory ref", evidence_refs=[],
+                                case_file_item_ids=[mem_res["hits"][0]["canonical_ref"]])
+    regime_consumer.check_proposal_citations(mem_prop, empty_case, returned)
+    for seg_id in (seg_res["canonical_ref"], *seg_res["canonical_ids"]):
+        seg_prop = CaseFileProposal(kind="no_action", reason="Segment ref", evidence_refs=[],
+                                    case_file_item_ids=[seg_id])
+        regime_consumer.check_proposal_citations(seg_prop, empty_case, returned)
+        use_seg = dict(use)
+        regime_consumer._record_tool_citations(use_seg, regime_consumer.CaseFileTurnOutput(proposals=[seg_prop]), sources)
+        assert seg_tool in use_seg["cited_tools"], seg_id
+
+    # Positive: every individual result ID extracted from model-visible owner_measurement.artifact_refs.
+    exp_result_ids = [r for r in exp_res["owner_measurement"]["artifact_refs"] if r != exp_input_ref]
+    formal_result_ids = [r for r in formal_res["owner_measurement"]["artifact_refs"] if r != formal_approval_ref]
+    ql_result_ids = [r for r in ql_res["owner_measurement"]["artifact_refs"] if r != ql_input_ref]
+    assert (len(exp_result_ids), len(formal_result_ids), len(ql_result_ids)) == (4, 5, 2)
+
+    for tool_name, ids in ((bt_tool, [*exp_result_ids, *formal_result_ids]), (ql_tool, ql_result_ids)):
+        for rid in ids:
+            prop = CaseFileProposal(kind="no_action", reason=f"Cite {rid}", evidence_refs=[], case_file_item_ids=[rid])
+            regime_consumer.check_proposal_citations(prop, empty_case, returned)
+            use_one = dict(use)
+            regime_consumer._record_tool_citations(use_one, regime_consumer.CaseFileTurnOutput(proposals=[prop]), sources)
+            assert tool_name in use_one["cited_tools"], (tool_name, rid)
+
+    # Positive: empty citation with none_applicable_reason stays valid and credits no tool.
+    empty_prop = CaseFileProposal(kind="no_action", reason="None apply", evidence_refs=[],
+                                  case_file_item_ids=[], none_applicable_reason="Outputs do not apply.")
+    regime_consumer.check_proposal_citations(empty_prop, empty_case, returned)
+    use_empty = dict(use)
+    regime_consumer._record_tool_citations(use_empty, regime_consumer.CaseFileTurnOutput(proposals=[empty_prop]), sources)
+    assert use_empty["cited_tools"] == []
+
+    # Negative: copying full mixed owner_measurement.artifact_refs lists verbatim fails closed.
+    for res in (exp_res, formal_res, ql_res):
+        full_list_prop = CaseFileProposal(kind="no_action", reason="Verbatim mixed list", evidence_refs=[],
+                                          case_file_item_ids=list(res["owner_measurement"]["artifact_refs"]))
+        with pytest.raises(regime_consumer.CaseFileCitationError):
+            regime_consumer.check_proposal_citations(full_list_prop, empty_case, returned)
+
+    # Negative: non-result refs, bare unprefixed IDs, and guessed wrong prefixes fail closed.
+    for bad_id in (
+        exp_input_ref,
+        formal_approval_ref,
+        ql_input_ref,
+        exp_bt_id,
+        formal_bt_id,
+        auth_art_id,
+        ql_art_id,
+        exp_digest,
+        f"backtest_run:{exp_bt_id}",
+        f"quantlib:{ql_art_id}",
+        "approval:gov-dec-1",
+    ):
+        bad_prop = CaseFileProposal(kind="no_action", reason=f"Bad {bad_id}", evidence_refs=[],
+                                    case_file_item_ids=[bad_id])
+        with pytest.raises(regime_consumer.CaseFileCitationError):
+            regime_consumer.check_proposal_citations(bad_prop, empty_case, returned)
+
+    # Negative: unused tool isolation (citing only vectorbt_run does not credit pricing or segment).
+    bt_only = CaseFileProposal(kind="no_action", reason="BT only", evidence_refs=[],
+                               case_file_item_ids=[f"vectorbt_run:{exp_bt_id}"])
+    use_bt = dict(use)
+    regime_consumer._record_tool_citations(use_bt, regime_consumer.CaseFileTurnOutput(proposals=[bt_only]), sources)
+    assert use_bt["cited_tools"] == [bt_tool]
+
+    # Negative: mutual exclusion and per-proposal CaseFile isolation remain enforced.
+    for bad_ids, bad_reason in (([], ""), ([f"vectorbt_run:{exp_bt_id}"], "Also gave reason")):
+        with pytest.raises(regime_consumer.CaseFileCitationError):
+            regime_consumer.check_proposal_citations(
+                CaseFileProposal(kind="no_action", reason="Mutual exclusion", evidence_refs=[],
+                                 case_file_item_ids=bad_ids, none_applicable_reason=bad_reason),
+                empty_case, returned,
+            )
+    prop_0_case = {"case_file_id": "cf-p0", "digest": "d-p0", "groups": {"facts": {"status": "ok", "items": [{"item_id": "facts:p0"}]}}}
+    with pytest.raises(regime_consumer.CaseFileCitationError):
+        regime_consumer.check_proposal_citations(
+            CaseFileProposal(kind="no_action", reason="Cross-proposal leak", evidence_refs=[],
+                             case_file_item_ids=["facts:p1-only"]),
+            prop_0_case, returned,
+        )
+
+    # Negative: original ticket boundary (meeting_action for rt-other cannot credit rt-target's segment).
+    wrong_ticket = CaseFileProposal(
+        kind="meeting_action",
+        reason="Cross-ticket segment ref",
+        evidence_refs=["research_note:note-target"],
+        case_file_item_ids=["facts:meeting_action_ticket:rt-other", "research_ticket:rt-target"],
+        parameters={
+            "ticket_id": "rt-other",
+            "action": "submit",
+            "evidence_refs": [{"kind": "research_note", "artifact_id": "note-target"}],
+        },
+    )
+    use_wrong = dict(use)
+    regime_consumer._record_tool_citations(use_wrong, regime_consumer.CaseFileTurnOutput(proposals=[wrong_ticket]), sources)
+    assert use_wrong["cited_tools"] == []

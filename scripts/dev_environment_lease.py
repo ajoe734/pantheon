@@ -1021,10 +1021,17 @@ class LeaseManager:
         *,
         now: datetime,
         ttl_seconds: int,
+        verified_expires_at: datetime,
         remote: RemoteContent,
         min_remaining_quota: int | None = None,
     ) -> datetime:
-        base_expires_at = now + timedelta(seconds=ttl_seconds)
+        # Quota can recover between reads. Keep the live extension from the
+        # same remote blob used for CAS, without restarting its TTL.
+        max_expires_at = now + timedelta(seconds=MAX_LEASE_TTL_SECONDS)
+        base_expires_at = min(
+            max(verified_expires_at, now + timedelta(seconds=ttl_seconds)),
+            max_expires_at,
+        )
         floor = self._effective_min_remaining_quota(min_remaining_quota)
         if floor <= 0:
             return base_expires_at
@@ -1045,7 +1052,6 @@ class LeaseManager:
         extended_target = reset_at + timedelta(
             seconds=EXTENDED_EXPIRY_RESET_BUFFER_SECONDS
         )
-        max_expires_at = now + timedelta(seconds=MAX_LEASE_TTL_SECONDS)
         extended_expires_at = min(extended_target, max_expires_at)
         return max(base_expires_at, extended_expires_at)
 
@@ -1774,6 +1780,7 @@ class LeaseManager:
                             self._renewal_expires_at(
                                 now=remote.server_now,
                                 ttl_seconds=ttl_seconds,
+                                verified_expires_at=expires_at,
                                 remote=remote,
                                 min_remaining_quota=min_remaining_quota,
                             )
@@ -2146,6 +2153,7 @@ class LeaseManager:
             self._renewal_expires_at(
                 now=now,
                 ttl_seconds=ttl_seconds,
+                verified_expires_at=expires_at,
                 remote=remote,
                 min_remaining_quota=min_remaining_quota,
             )

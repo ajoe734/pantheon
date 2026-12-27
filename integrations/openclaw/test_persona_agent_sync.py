@@ -1632,3 +1632,111 @@ def test_verified_profile_sync_grants_and_revokes_without_moving_digests(grant_g
     revoked = sync.build_governed_persona_tool_profile()
     _, entry = _verified_sync(grant_gateway, V2_PERSONA, revoked, "ptp-persona-other-v2-r5:dd")
     assert entry["subagents"] == {"thinking": "low"}
+
+
+def _mcp_pin(tool):
+    broker = importlib.import_module("services.openclaw-gateway-adapter.persona_tool_broker")
+    server, version, digest = broker.MCP_CONTRACTS[tool]
+    return {"server_id": server, "tool_version": version, "schema_digest": digest,
+            "governance_decision_id": f"fixture-{tool}"}
+
+
+@_pytest_chain.mark.parametrize("change", [
+    {"server_id": "pantheon-research-authority-mcp"}, {"tool_version": "unknown"},
+    {"schema_digest": "unknown"}, {"schema_digest": "sha256:" + "a" * 64}, {"governance_decision_id": ""},
+    {"expires_at": "2000-01-01T00:00:00Z"}, {"expires_at": "invalid"},
+])
+def test_mcp_publication_requires_a_current_matching_grant(change):
+    tool = "market_data_get_snapshot"
+    pin = {**_mcp_pin(tool), **change}
+    profile = sync.build_governed_persona_tool_profile(extra_granted_tools=[tool], enable_native_search_and_subagent=True)
+    for grants in ({}, {tool: pin}):
+        with _pytest_chain.raises(ValueError, match="mcp_grant"):
+            sync._split_runtime_policy({"tools": profile, "pantheon_tool_grants": grants})
+
+
+def test_granted_mcp_alias_drift_and_revocation(grant_gateway):
+    tool = "research_run_backtest"
+    pin = _mcp_pin(tool)
+    profile = sync.build_governed_persona_tool_profile(
+        extra_granted_tools=[tool], enable_native_search_and_subagent=True)
+    runner = grant_gateway["runner"]
+    sync.sync_and_verify_persona_tool_profile(
+        V3_PERSONA, tool_profile=profile, tenant_id="tenant-alpha", expected_revision="fixture-r3",
+        tool_grants={tool: pin}, runner=runner, soul_writer=lambda *_: None)
+    entry = next(a for a in grant_gateway["agents"] if a["id"] == V3_PID)
+    published = "pantheon-research-authority-mc__research_run_backtest"
+    assert published in entry["tools"]["allow"] and tool not in entry["tools"]["allow"]
+    assert sync.readback_agent_tool_profile(runner, V3_PID)["tools"] == profile
+    entry["tools"]["allow"].remove(published)
+    entry["tools"]["allow"].append("pantheon-market-data-mcp__research_run_backtest")
+    with _pytest_chain.raises(RuntimeError, match="digest_mismatch"):
+        sync.readback_agent_tool_profile(runner, V3_PID)
+    sync.sync_and_verify_persona_tool_profile(
+        V3_PERSONA, tool_profile=sync.PERSONA_NATIVE_AGENT_TOOL_PROFILE, tenant_id="tenant-alpha",
+        expected_revision="fixture-r4", must_exclude_tools=[tool], runner=runner, soul_writer=lambda *_: None)
+    assert all(tool not in name for a in grant_gateway["agents"] for name in a["tools"].get("allow", []))
+
+
+@_pytest_chain.mark.parametrize("change,reason", [
+    ({"tool_version": "", "schema_digest": "", "server_id": ""}, "mcp_grant_identity_invalid"),
+    ({"schema_digest": "sha256:" + "a" * 64}, "mcp_grant_schema_digest_mismatch"),
+    ({"server_id": "pantheon-research-authority-mcp"}, "mcp_grant_identity_invalid"),
+    ({"expires_at": "invalid"}, "mcp_grant_expired"),
+])
+def test_v3_ensure_withholds_only_unverified_mcp_and_can_revoke_another(grant_gateway, change, reason):
+    bad, good = "market_data_get_snapshot", "research_run_backtest"
+    grants = {bad: {**_mcp_pin(bad), **change}, good: _mcp_pin(good)}
+    rev = {"revision_id": "fixture-r2", "state": "effective", "active_grants": grants}
+    persona = {**V3_PERSONA, "tenant_id": "tenant-alpha", "metadata": {
+        "tool_profile_state": {"active_revision": rev["revision_id"], "revisions": [rev]}}}
+    runner = grant_gateway["runner"]
+    grant_gateway["ensure"](V3_PERSONA)
+    report = sync.sync_persona_agents(
+        [persona], runner=runner, soul_writer=lambda *_: None, memory_materializer=lambda *_: None,
+        runtime_policy=sync.persona_agent_runtime_policy())
+    assert report.updated == report.memory_materialized == [V3_PID] and not report.failed
+    assert report.to_dict()["unpublished_mcp"] == {V3_PID: {bad: reason}}
+    entry = next(a for a in grant_gateway["agents"] if a["id"] == V3_PID)
+    record = sync.load_governance_metadata()["agents"][V3_PID]
+    assert record["openclaw_tools_digest"] == sync.openclaw_tools_digest(entry["tools"])
+    assert not any(bad in name for name in entry["tools"]["allow"])
+    assert sync.MCP_PUBLISHED_NAMES[good] in entry["tools"]["allow"]
+    expected = sync.build_governed_persona_tool_profile(
+        extra_granted_tools=[good], enable_native_search_and_subagent=True)
+    rb = sync.readback_agent_tool_profile(runner, V3_PID)
+    assert rb["tools"] == expected
+    assert rb["config_digest"] == sync.persona_tool_profile_config_digest(expected)
+    assert rb["unpublished_mcp"] == record["unpublished_mcp"] == {bad: reason}
+    assert rb["pantheon_tool_grants"] == record["pantheon_tool_grants"] == grants
+    assert rb["profile_revision"] == rev["revision_id"]
+    writes = grant_gateway["writes"]
+    grant_gateway["ensure"](V3_PERSONA)  # fallback to the verified sidecar
+    assert grant_gateway["writes"] == writes and sync.readback_agent_tool_profile(runner, V3_PID) == rb
+
+    profile = sync.build_governed_persona_tool_profile(
+        extra_granted_tools=[bad], enable_native_search_and_subagent=True)
+    kwargs = dict(tool_profile=profile, expected_revision="fixture-r3", tenant_id="tenant-alpha",
+                  tool_grants={bad: grants[bad]}, runner=runner, soul_writer=lambda *_: None)
+    with _pytest_chain.raises(RuntimeError, match=reason):
+        sync.sync_and_verify_persona_tool_profile(persona, **kwargs)
+    assert grant_gateway["writes"] == writes
+    receipt = sync.sync_and_verify_persona_tool_profile(persona, must_exclude_tools=[good], **kwargs)
+    rb = sync.readback_agent_tool_profile(runner, V3_PID)
+    assert receipt["verified"] and receipt["excluded_tools_verified"] == [good]
+    assert receipt["config_digest"] == sync.persona_tool_profile_config_digest(profile)
+    assert receipt["runtime_config_digest"] == rb["config_digest"]
+    assert receipt["runtime_allowed_tools"] == sorted(rb["tools"]["allow"])
+    assert rb["tools"] == sync.PERSONA_NATIVE_AGENT_TOOL_PROFILE
+    assert rb["pantheon_tool_grants"] == {bad: grants[bad]}
+    assert rb["unpublished_mcp"] == {bad: reason}
+
+
+def test_ensure_verbatim_expired_grant_does_not_abort_profile_sync(grant_gateway):
+    tool = "market_data_get_snapshot"
+    grants = {tool: {**_mcp_pin(tool), "expires_at": "2000-01-01T00:00:00Z"}}
+    profile = sync.build_governed_persona_tool_profile(extra_granted_tools=[tool], enable_native_search_and_subagent=True)
+    grant_gateway["ensure"](V3_PERSONA, {"profile_revision": "r2", "tools": profile, "pantheon_tool_grants": grants})
+    rb = sync.readback_agent_tool_profile(grant_gateway["runner"], V3_PID)
+    assert rb["tools"] == sync.PERSONA_NATIVE_AGENT_TOOL_PROFILE
+    assert rb["unpublished_mcp"] == {tool: "mcp_grant_expired"}

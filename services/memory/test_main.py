@@ -1462,3 +1462,245 @@ def test_meeting_close_writeback_burst_converges_against_max_concurrency_two_bri
         hs.flush_mirrors()
         hs.DIAGNOSTICS.reset()
         hs.set_hindsight_client(None)
+
+
+def test_memory_health_advertises_retrieve_read_only_capability(memory_client):
+    resp = memory_client.get("/api/memory/health")
+    assert resp.status_code == 200, resp.text
+    body = resp.json()
+    assert body["service"] == "memory"
+    assert body["capabilities"]["retrieve_read_only"] is True
+
+
+def test_retrieve_read_only_preserves_stores_and_authz_while_default_mutates(memory_client, monkeypatch):
+    monkeypatch.setenv("PANTHEON_MEMORY_AUTH_MODE", "strict")
+    monkeypatch.setenv("PANTHEON_MEMORY_JWT_SECRET", JWT_SECRET)
+    monkeypatch.setenv("PANTHEON_MEMORY_AUTHZ_MODE", "local")
+
+    alpha_tok = _make_jwt(sub="persona-session-1", tenant_id="tenant-alpha", roles=["persona_session"])
+    operator_tok = _make_jwt(sub="op-1", tenant_id="tenant-alpha", roles=["operator"])
+    beta_tok = _make_jwt(sub="persona-beta", tenant_id="tenant-alpha", roles=["persona_session"])
+    comm_tok = _make_jwt(sub="comm-1", tenant_id="tenant-alpha", roles=["consultation_session"])
+    other_tenant_tok = _make_jwt(sub="persona-session-1", tenant_id="tenant-beta", roles=["persona_session"])
+
+    p_active = _persona_payload(
+        memory_id="pmem-ro-api-active",
+        tenant_id="tenant-alpha",
+        relevance_scope="persona_private",
+        expires_at="2099-01-01T00:00:00Z",
+        reuse_count=0,
+    )
+    p_committee = _persona_payload(
+        memory_id="pmem-ro-api-comm",
+        source_event_id="PM-ro-comm",
+        tenant_id="tenant-alpha",
+        relevance_scope="persona_and_committee",
+        expires_at="2099-01-01T00:00:00Z",
+        reuse_count=0,
+    )
+    p_expired = _persona_payload(
+        memory_id="pmem-ro-api-exp",
+        source_event_id="PM-ro-exp",
+        tenant_id="tenant-alpha",
+        relevance_scope="persona_private",
+        expires_at="2025-01-01T00:00:00Z",
+        reuse_count=0,
+    )
+    p_archived = _persona_payload(
+        memory_id="pmem-ro-api-arch",
+        source_event_id="PM-ro-arch",
+        tenant_id="tenant-alpha",
+        relevance_scope="persona_private",
+        archived_at="2026-01-02T00:00:00Z",
+        archived_reason="manual_archive",
+        reuse_count=0,
+    )
+    for item in (p_active, p_committee, p_expired, p_archived):
+        r = memory_client.post("/api/memory/persona-entries", json=item, headers={"Authorization": f"Bearer {operator_tok}"})
+        assert r.status_code == 201, r.text
+
+    i_active = _payload(
+        entry_id="mem-00000000-0000-0000-0000-000000000101",
+        tenant_id="tenant-alpha",
+        expires_at="2099-01-01T00:00:00Z",
+        reuse_count=0,
+    )
+    i_expired = _payload(
+        entry_id="mem-00000000-0000-0000-0000-000000000102",
+        source_event_id="rt-ro-exp",
+        tenant_id="tenant-alpha",
+        expires_at="2025-01-01T00:00:00Z",
+        reuse_count=0,
+    )
+    i_archived = _payload(
+        entry_id="mem-00000000-0000-0000-0000-000000000103",
+        source_event_id="rt-ro-arch",
+        tenant_id="tenant-alpha",
+        archived_at="2026-01-02T00:00:00Z",
+        archived_reason="manual_archive",
+        reuse_count=0,
+    )
+    for item in (i_active, i_expired, i_archived):
+        r = memory_client.post("/api/memory/entries", json=item, headers={"Authorization": f"Bearer {operator_tok}"})
+        assert r.status_code == 201, r.text
+
+    inst_path = main._store_path()
+    persona_path = main._persona_store_path()
+    inst_bytes_before = inst_path.read_bytes()
+    persona_bytes_before = persona_path.read_bytes()
+
+    # Repeated read_only=true calls across persona, institutional, and both leave bytes untouched.
+    for _ in range(2):
+        rp = memory_client.get(
+            "/api/memory/retrieve",
+            params={
+                "actor_id": "persona-session-1",
+                "actor_roles": "persona_session",
+                "session_id": "s-ro-p",
+                "persona_id": "persona-alpha",
+                "session_persona_id": "persona-alpha",
+                "scope": "persona",
+                "read_only": "true",
+            },
+            headers={"Authorization": f"Bearer {alpha_tok}"},
+        )
+        assert rp.status_code == 200, rp.text
+        bp = rp.json()
+        assert bp["read_only"] is True
+        assert {h["entry"]["memory_id"] for h in bp["hits"]} == {"pmem-ro-api-active", "pmem-ro-api-comm"}
+        assert all(h["entry"]["reuse_count"] == 0 for h in bp["hits"])
+
+        ri = memory_client.get(
+            "/api/memory/retrieve",
+            params={
+                "actor_id": "persona-session-1",
+                "actor_roles": "persona_session",
+                "session_id": "s-ro-i",
+                "scope": "institutional",
+                "read_only": "true",
+            },
+            headers={"Authorization": f"Bearer {alpha_tok}"},
+        )
+        assert ri.status_code == 200, ri.text
+        bi = ri.json()
+        assert bi["read_only"] is True
+        assert [h["entry"]["entry_id"] for h in bi["hits"]] == ["mem-00000000-0000-0000-0000-000000000101"]
+        assert bi["hits"][0]["entry"]["reuse_count"] == 0
+
+        rb = memory_client.get(
+            "/api/memory/retrieve",
+            params={
+                "actor_id": "op-1",
+                "actor_roles": "operator",
+                "session_id": "s-ro-b",
+                "persona_id": "persona-alpha",
+                "scope": "both",
+                "read_only": "true",
+            },
+            headers={"Authorization": f"Bearer {operator_tok}"},
+        )
+        assert rb.status_code == 200, rb.text
+        bb = rb.json()
+        assert bb["read_only"] is True
+        assert {h["type"] for h in bb["hits"]} == {"persona", "institutional"}
+        assert all(h["entry"]["reuse_count"] == 0 for h in bb["hits"])
+
+    # Authz preserved identically under read_only=true.
+    r_cross = memory_client.get(
+        "/api/memory/retrieve",
+        params={
+            "actor_id": "persona-beta",
+            "actor_roles": "persona_session",
+            "session_id": "s-cross",
+            "persona_id": "persona-alpha",
+            "session_persona_id": "persona-beta",
+            "scope": "persona",
+            "read_only": "true",
+        },
+        headers={"Authorization": f"Bearer {beta_tok}"},
+    )
+    assert r_cross.status_code == 403
+    assert r_cross.json()["detail"]["reason"] == "persona_scope_mismatch"
+
+    r_comm = memory_client.get(
+        "/api/memory/retrieve",
+        params={
+            "actor_id": "comm-1",
+            "actor_roles": "consultation_session",
+            "session_id": "s-comm",
+            "persona_id": "persona-alpha",
+            "session_persona_id": "persona-alpha",
+            "scope": "persona",
+            "read_only": "true",
+        },
+        headers={"Authorization": f"Bearer {comm_tok}"},
+    )
+    assert r_comm.status_code == 200
+    assert [h["entry"]["memory_id"] for h in r_comm.json()["hits"]] == ["pmem-ro-api-comm"]
+
+    r_tenant = memory_client.get(
+        "/api/memory/retrieve",
+        params={
+            "actor_id": "persona-session-1",
+            "actor_roles": "persona_session",
+            "session_id": "s-ten",
+            "persona_id": "persona-alpha",
+            "session_persona_id": "persona-alpha",
+            "scope": "persona",
+            "read_only": "true",
+        },
+        headers={"Authorization": f"Bearer {other_tenant_tok}"},
+    )
+    assert r_tenant.status_code == 200 and r_tenant.json()["hits"] == []
+
+    r_spoof = memory_client.get(
+        "/api/memory/retrieve",
+        params={
+            "actor_id": "someone-else",
+            "actor_roles": "persona_session",
+            "session_id": "s-spoof",
+            "persona_id": "persona-alpha",
+            "session_persona_id": "persona-alpha",
+            "scope": "persona",
+            "read_only": "true",
+        },
+        headers={"Authorization": f"Bearer {alpha_tok}"},
+    )
+    assert r_spoof.status_code == 403
+
+    r_elev = memory_client.get(
+        "/api/memory/retrieve",
+        params={
+            "actor_id": "persona-session-1",
+            "actor_roles": "admin",
+            "session_id": "s-elev",
+            "persona_id": "persona-alpha",
+            "session_persona_id": "persona-alpha",
+            "scope": "persona",
+            "read_only": "true",
+        },
+        headers={"Authorization": f"Bearer {alpha_tok}"},
+    )
+    assert r_elev.status_code == 403
+
+    assert inst_path.read_bytes() == inst_bytes_before
+    assert persona_path.read_bytes() == persona_bytes_before
+
+    # Default read_only=False still increments reuse_count and archives expired entries.
+    r_def = memory_client.get(
+        "/api/memory/retrieve",
+        params={
+            "actor_id": "op-1",
+            "actor_roles": "operator",
+            "session_id": "s-def",
+            "persona_id": "persona-alpha",
+            "scope": "both",
+        },
+        headers={"Authorization": f"Bearer {operator_tok}"},
+    )
+    assert r_def.status_code == 200, r_def.text
+    b_def = r_def.json()
+    assert b_def["read_only"] is False
+    assert all(h["entry"]["reuse_count"] == 1 for h in b_def["hits"])
+    assert main._persona_store().require("pmem-ro-api-exp").archived_reason == "retention_ttl_expired"
+    assert main._store().require("mem-00000000-0000-0000-0000-000000000102").archived_reason == "retention_ttl_expired"
