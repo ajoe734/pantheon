@@ -7002,12 +7002,13 @@ def test_p2a_market_data_mcp_real_http_node_e2e_replay_cross_persona_and_denials
     def gateway_catalog_get(agent_id: str, *, session_key: str):
         tools = [
             {
-                "name": PERSONA_MARKET_DATA_SNAPSHOT_TOOL,
+                "name": f"{MARKET_DATA_MCP_SERVER_ID}__{PERSONA_MARKET_DATA_SNAPSHOT_TOOL}",
                 "server_id": MARKET_DATA_MCP_SERVER_ID,
                 "version": MARKET_DATA_TOOL_VERSION,
                 "schema_digest": MARKET_DATA_SCHEMA_DIGEST,
                 "source": "mcp",
                 "description": "Governed point-in-time Taiwan daily market bars.",
+                **state.get("gateway_override", {}),
             },
         ]
         return {
@@ -7147,6 +7148,18 @@ await serveMarketDataMcpStdio(process.stdin, process.stdout, server);
         assert eff_caps[PERSONA_MARKET_DATA_SNAPSHOT_TOOL]["server_id"] == MARKET_DATA_MCP_SERVER_ID
         assert eff_caps[PERSONA_MARKET_DATA_SNAPSHOT_TOOL]["schema_digest"] == MARKET_DATA_SCHEMA_DIGEST
         assert eff_caps[PERSONA_MARKET_DATA_SNAPSHOT_TOOL]["quota"]["limit_per_run"] == 10
+
+        # tools.effective on 2026.7.1 supplies only bundle-mcp and no schema.
+        # A matching name alone (or an impostor with a matching digest) is insufficient.
+        for override in ({"server_id": "bundle-mcp", "version": "unknown", "schema_digest": "unknown"},
+                         {"server_id": "other"}, {"schema_digest": "unknown"}, {"source": "plugin"}):
+            state["gateway_override"] = override
+            snapshot, _, _ = broker._capability_snapshot(
+                {"query": "market_data"}, ALPHA, broker.run_record(alpha_run["run_ref"]),
+                agent=broker.resolve_agent(ALPHA), session_key=alpha_skey)
+            assert PERSONA_MARKET_DATA_SNAPSHOT_TOOL not in {e["capability_id"] for e in snapshot["effective"]}
+            assert PERSONA_MARKET_DATA_SNAPSHOT_TOOL in {e["capability_id"] for e in snapshot["unknown_or_degraded"]}
+        state.pop("gateway_override")
 
         # P2A-01 + Hypothesis 1 (momentum breakout on 2330.TW) via REAL compiled Node MCP JSON-RPC 2.0 stdio!
         mcp_res = _run_node_mcp(

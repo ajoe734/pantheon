@@ -3130,6 +3130,7 @@ class PersonaToolBroker:
             meta = init["_meta"]
             isolation = meta["isolation"]
             if (init["serverInfo"]["name"] != QUANT_DIAGNOSTICS_MCP_SERVER_ID
+                    or init["serverInfo"]["version"] != "1.0.0"
                     or meta["owner_service"] != "research-worker-gateway"
                     or meta["statsmodels_invocable"] is not True or isolation["available"] is not True
                     or isolation["rlimit_isolation"] is not True
@@ -3142,6 +3143,7 @@ class PersonaToolBroker:
             pin = tool["_meta"]
             if (pin["invocable"] is not True or pin["worker_id"] != "statsmodels"
                     or pin["server_id"] != QUANT_DIAGNOSTICS_MCP_SERVER_ID
+                    or pin["server_version"] != init["serverInfo"]["version"]
                     or pin["tool_version"] != QUANT_DIAGNOSTICS_TOOL_VERSION
                     or pin["schema_digest"] != QUANT_DIAGNOSTICS_SCHEMA_DIGEST
                     or _schema_digest(tool["inputSchema"]) != pin["schema_digest"]):

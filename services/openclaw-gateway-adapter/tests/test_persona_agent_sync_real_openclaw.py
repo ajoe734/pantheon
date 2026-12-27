@@ -136,7 +136,9 @@ def test_mcp_config_roundtrip_never_exposes_resolved_settings(gateway, tmp_path,
             assert not any(v in raw.stdout for v in sample.values())
             raw.stdout = json.dumps(json.loads(raw.stdout).get("mcp", {}).get("servers", {}))
             return raw
-        out = _exec(gateway, ["env", *(f"{k}={v}" for k, v in sample.items()), *args])
+        # The adapter writing the file has no Gateway URL in its environment.
+        env = {k: v for k, v in sample.items() if not raw_read or k.endswith("_TOKEN")}
+        out = _exec(gateway, ["env", *(f"{k}={v}" for k, v in env.items()), *args])
         assert not any(v in out.stdout + out.stderr for v in sample.values())
         return out
 

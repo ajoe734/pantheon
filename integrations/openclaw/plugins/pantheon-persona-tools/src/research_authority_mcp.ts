@@ -612,7 +612,7 @@ export function createResearchAuthorityMcpServer(
   deps: ResearchAuthorityMcpDeps = {},
 ) {
   const doFetch: ResearchAuthorityFetchLike =
-    deps.fetchImpl ?? ((url, init) => fetch(url, init) as ReturnType<ResearchAuthorityFetchLike>);
+    deps.fetchImpl ?? ((url, init) => fetch(url, { ...init, redirect: "error" }) as ReturnType<ResearchAuthorityFetchLike>);
   const brokerUrl = (config.brokerUrl ?? "").trim().replace(/\/+$/, "");
   const brokerToken = (config.brokerToken ?? "").trim();
   const authorizeTimeoutMs = config.authorizeTimeoutMs ?? DEFAULT_AUTHORIZE_TIMEOUT_MS;

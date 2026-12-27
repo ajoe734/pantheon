@@ -268,6 +268,12 @@ def _formal_sync_agents(tmp_path, monkeypatch, *, grants=None):
             tool_grants=grants, runner=cli, soul_writer=lambda *_: None, memory_materializer=lambda *_: None)
         assert receipt["verified"] and receipt["config_digest"] == sync.persona_tool_profile_config_digest(profile)
         assert sync.readback_agent_tool_profile(cli, AGENT)["tools"] == profile
+        # Daily ensure must preserve the grant and leave the child's policy untouched.
+        adapter._sync_trading_persona_agent(adapter.OpenClawTradingPersonaEnsureRequest(
+            persona={"persona_id": AGENT, "name": "Alpha", "mandate": "TW equity", "tenant_id": "tenant-dev"},
+            workspace_ref=str(adapter._OPENCLAW_AGENT_WORKSPACE_ROOT / AGENT),
+        ))
+        assert sync.readback_agent_tool_profile(cli, AGENT)["config_digest"] == receipt["config_digest"]
     return config["agents.list"]
 
 
@@ -538,6 +544,13 @@ def test_granted_mcp_discovery(plugin, tmp_path, monkeypatch, tool, keyword, ser
                                                 turn_runner=runner, tool_broker=broker)
             controller.owners = SimpleNamespace(
                 run_capability_binding=lambda persona, run_purpose: {"tenant_id": "tenant-dev"})
+            live = json.loads(subprocess.check_output([
+                "docker", "exec", runner.container, "node", "-e",
+                "console.log(JSON.stringify(require('/home/node/.openclaw/openclaw.json').agents.list))",
+            ], text=True, timeout=15))
+            readback = sync.readback_agent_tool_profile_from_agents(live, AGENT)
+            assert readback["pantheon_tool_grants"] == {tool: pin}
+            assert readback["config_digest"] == sync.persona_tool_profile_config_digest(lookup(AGENT)["tools"])
             controller._brokered_turn({"persona_id": AGENT}, "Check the granted tool.", use)
     assert use["memory_recall_ok"] == use["proposals_recorded"] == 1
     assert not [reason for _, reason in hooks if reason]
@@ -547,6 +560,7 @@ def test_granted_mcp_discovery(plugin, tmp_path, monkeypatch, tool, keyword, ser
         matches = [r for r in results if r["source"] == "mcp"]
         assert [r["id"] for r in matches] == [f"mcp:bundle-mcp:{published}"], results
         assert matches[0]["mcp"]["serverName"] == server
+        assert matches[0]["mcp"]["toolName"] == tool
     if tool == ptb.PERSONA_QUANT_DIAGNOSTICS_TOOL:
         assert methods == ["initialize", "tools/list"]
     assert observed[3]["name"] == published
@@ -573,4 +587,5 @@ def test_granted_mcp_discovery(plugin, tmp_path, monkeypatch, tool, keyword, ser
         assert all(receipt[key] == pin[key] for key in ("server_id", "schema_digest", "tool_version", "governance_decision_id"))
         assert len(result["rows"]) == 2 and gmd.verify_snapshot(receipt["snapshot_id"], root, policy=policy)
         calls = broker.run_record(use["run_ref"])["calls"]
+        assert receipt["snapshot_ref"] in next(c["canonical_ids"] for c in calls if c["tool"] == tool)
         assert [c["outcome"] for c in calls if c["tool"] == tool or c.get("native_target_id") == tool] == ["ok", "ok"]

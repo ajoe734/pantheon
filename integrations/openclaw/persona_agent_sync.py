@@ -1223,8 +1223,8 @@ def _split_runtime_policy(policy_extra: Mapping[str, Any]) -> tuple[Dict[str, An
         # unchanged, including incomplete legacy pins that cannot be published.
         if isinstance(tools.get("allow"), list) and "tool_search" in tools["allow"]:
             tools["allow"] = [_publish_granted_mcp(name, gov.get("pantheon_tool_grants")) for name in tools["allow"]]
-        if isinstance(tools.get("deny"), list):
-            tools["deny"] = [MCP_PUBLISHED_NAMES.get(name, name) for name in tools["deny"]]
+            if isinstance(tools.get("deny"), list):
+                tools["deny"] = [MCP_PUBLISHED_NAMES.get(name, name) for name in tools["deny"]]
         tool_search = dict(raw) if isinstance(raw, Mapping) else None
     return entry, gov, tool_search
 
@@ -1741,8 +1741,11 @@ def checked_mcp_servers(servers: Any) -> Dict[str, Any]:
     """Only round-trip raw references. Never replay redacted, expanded or foreign launch settings."""
     if not isinstance(servers, dict):
         raise RuntimeError("gateway_mcp_servers_not_object")
+    reserved = {sid[:30] for sid in GOVERNED_MCP_SERVERS}
     for sid, entry in servers.items():
         if sid not in GOVERNED_MCP_SERVERS:
+            if re.sub(r"[^A-Za-z0-9_-]", "-", sid.strip())[:30].lower() in reserved:
+                raise RuntimeError("ambiguous_governed_mcp_prefix")
             continue
         flags = entry.get("env") if isinstance(entry, dict) else None
         if not isinstance(flags, dict):
@@ -1818,11 +1821,14 @@ def ensure_governed_mcp_servers(
         readback = _read_gateway_json(run, "mcp.servers") or {}
         if readback != updated:
             raise RuntimeError("gateway_mcp_servers_readback_mismatch")
-        violations = deny_all_agent_violations(_read_gateway_json(run, "agents.list"))
-        if violations:
+        agents = _read_gateway_json(run, "agents.list")
+        violations = deny_all_agent_violations(agents)
+        if violations or not isinstance(agents, list):
             if updated != current:
                 run(["openclaw", "config", "set", "mcp.servers",
                      json.dumps(current, sort_keys=True, separators=(",", ":")), "--strict-json", "--replace"])
+            if not isinstance(agents, list):
+                raise RuntimeError("gateway_agents_readback_failed")
             raise RuntimeError(f"deny_all_agent_policy_violation:{','.join(violations)[:200]}")
         receipt["servers"] = {sid: readback.get(sid) for sid in GOVERNED_MCP_SERVERS if sid in readback}
     return receipt

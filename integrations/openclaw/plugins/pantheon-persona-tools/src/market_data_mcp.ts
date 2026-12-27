@@ -404,7 +404,7 @@ export function createMarketDataMcpServer(
   config: MarketDataMcpConfig,
   deps: MarketDataMcpDeps = {},
 ) {
-  const doFetch: MarketFetchLike = deps.fetchImpl ?? ((url, init) => fetch(url, init) as ReturnType<MarketFetchLike>);
+  const doFetch: MarketFetchLike = deps.fetchImpl ?? ((url, init) => fetch(url, { ...init, redirect: "error" }) as ReturnType<MarketFetchLike>);
   const brokerUrl = (config.brokerUrl ?? "").trim().replace(/\/+$/, "");
   const brokerToken = (config.brokerToken ?? "").trim();
   const authorizeTimeoutMs = config.authorizeTimeoutMs ?? DEFAULT_AUTHORIZE_TIMEOUT_MS;

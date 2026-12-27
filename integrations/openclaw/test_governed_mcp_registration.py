@@ -170,3 +170,11 @@ def test_registration_refuses_untrusted_commands_and_expanded_readback():
         with pytest.raises(RuntimeError, match="^invalid_governed_mcp_server$"):
             sync.ensure_governed_mcp_servers(gw, env=ON)
         assert not gw.sets
+
+
+def test_reconcile_rejects_a_foreign_owner_with_the_same_published_prefix():
+    foreign = {"pantheon-research-authority-mc-other": {"command": "other"}}
+    gw = FakeGateway(servers=foreign)
+    with pytest.raises(RuntimeError, match="ambiguous_governed_mcp_prefix"):
+        sync.ensure_governed_mcp_servers(gw, env=ON)
+    assert not gw.sets and gw.cfg["mcp.servers"] == foreign

@@ -1647,3 +1647,27 @@ def test_mcp_publication_requires_a_current_matching_grant(change):
     for grants in ({}, {tool: pin}):
         with _pytest_chain.raises(ValueError, match="mcp_grant"):
             sync._split_runtime_policy({"tools": profile, "pantheon_tool_grants": grants})
+
+
+def test_granted_mcp_alias_drift_and_revocation(grant_gateway):
+    tool = "research_run_backtest"
+    pin = {"server_id": "pantheon-research-authority-mcp", "tool_version": "1.0.0",
+           "schema_digest": "sha256:" + "a" * 64, "governance_decision_id": "fixture"}
+    profile = sync.build_governed_persona_tool_profile(
+        extra_granted_tools=[tool], enable_native_search_and_subagent=True)
+    runner = grant_gateway["runner"]
+    sync.sync_and_verify_persona_tool_profile(
+        V3_PERSONA, tool_profile=profile, tenant_id="tenant-alpha", expected_revision="fixture-r3",
+        tool_grants={tool: pin}, runner=runner, soul_writer=lambda *_: None)
+    entry = next(a for a in grant_gateway["agents"] if a["id"] == V3_PID)
+    published = "pantheon-research-authority-mc__research_run_backtest"
+    assert published in entry["tools"]["allow"] and tool not in entry["tools"]["allow"]
+    assert sync.readback_agent_tool_profile(runner, V3_PID)["tools"] == profile
+    entry["tools"]["allow"].remove(published)
+    entry["tools"]["allow"].append("pantheon-market-data-mcp__research_run_backtest")
+    with _pytest_chain.raises(RuntimeError, match="digest_mismatch"):
+        sync.readback_agent_tool_profile(runner, V3_PID)
+    sync.sync_and_verify_persona_tool_profile(
+        V3_PERSONA, tool_profile=sync.PERSONA_NATIVE_AGENT_TOOL_PROFILE, tenant_id="tenant-alpha",
+        expected_revision="fixture-r4", must_exclude_tools=[tool], runner=runner, soul_writer=lambda *_: None)
+    assert all(tool not in name for a in grant_gateway["agents"] for name in a["tools"].get("allow", []))
