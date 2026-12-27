@@ -1,13 +1,13 @@
 {
   "schema_version": "pantheon.task_evidence.v1",
   "task_id": "TW-CHIP-REFRESH-NONTRADING-DAY-CATCHUP-20261227",
-  "owner": "Claude",
-  "reviewer": "Codex",
-  "delivery_state": "review_round_3_fixes_ready_for_codex",
+  "owner": "Antigravity",
+  "reviewer": "Codex2",
+  "delivery_state": "review_round_4_fixes_ready_for_codex2",
   "branch": "task/TW-CHIP-REFRESH-NONTRADING-DAY-CATCHUP-20261227",
-  "anchor_commit": "8c1b73b1f4",
-  "base_dev_sha": "673399504f",
-  "merge_commit_with_dev": "b525ca3b63",
+  "anchor_commit": "141bb1fb40",
+  "base_dev_sha": "f0e1576d4e",
+  "merge_commit_with_dev": "f40044e2e5",
   "register_attachment": {
     "file": "docs/operations/problem-register.md",
     "lines": "see docs/operations/problem-register.md rows carried from the previous round; not edited in this round",
@@ -41,7 +41,7 @@
       ".github/workflows/branch-ci.yml",
       "hosted dev environment (no outbound network calls)"
     ],
-    "image_skew_safety": "running-script helpers import no symbol newer than origin/dev except is_session_day logic kept inline; governed_chip_session_day exists on origin/dev. transport=500852 limit=524288 left=23436 (size test needs 23311 with its padded case)"
+    "image_skew_safety": "running-script helpers import no symbol newer than origin/dev except is_session_day logic kept inline; governed_chip_session_day exists on origin/dev. transport=500865 limit=524288 left=23423 (size test needs 23311 with its padded case)"
   },
   "connector_inventory": {
     "catchup_chip_connectors": [
@@ -120,7 +120,7 @@
     "5_dateless_twse_margin_reliable_session_basis_fail_closed": "is_dateless_chip_rebuild_window + preflight/readback checks reject date-only, timezone-naive timestamps, ambiguous overnight rebuild window [05:23:16, 05:40) Taipei, non-session holiday/weekend dates, invalid/mismatched session_chain, and uncovered calendar dates; covered by test_dateless_mi_margn_rebuild_window_and_session_basis_guards and test_dateless_twse_margin_rejects_unreliable_session_basis",
     "6_all_chip_and_taifex_sources_inventoried_and_fixed": "All 7 CHIP_PUBLICATION_SCHEDULES plus tw-finmind-broker-daily-report (8 total) unified under CATCHUP_CHIP_CONNECTORS; non-catchup profiles explicitly retain early skip (test_non_chip_profiles_keep_nontrading_day_skip)",
     "7_no_new_schedules_or_writers_and_external_caps_documented": "See runtime_budget_and_external_request_caps; workflow retains exact 4 crons and 1 job (test_mixed_nontrading_day_catchup_and_skip_outcomes_pass_without_new_schedules)",
-    "8_independent_review_and_required_ci": "Awaiting Codex exact-head review and required CI on the new head"
+    "8_independent_review_and_required_ci": "Awaiting Codex2 exact-head review and required CI on the new round 4 head"
   },
   "runtime_budget_and_external_request_caps": {
     "new_scheduled_jobs": 0,
@@ -303,5 +303,58 @@
       }
     ],
     "post_merge_check": "after merging origin/dev (no overlapping files): full_market + publication_schedule + size bounds 137 passed; required CI on the new head is not yet verified"
+  },
+  "review_round_4": {
+    "reviewed_head": "4c0fa278380e71b7eeaa512021291a68867ac73f",
+    "reviewer": "Codex2",
+    "fixes": {
+      "1_raw_row_date_parsing_and_consistency": "derive_chip_record_provider_session in scripts/deploy_nonprod_vm.sh now strictly parses raw_row dates (YYYY-MM-DD, YYYY/MM/DD, YYY-MM-DD, YYY/MM/DD, 7-digit ROC YYYMMDD, 8-digit Gregorian YYYYMMDD via non-mixing regex and date(...)) across Date/date/日期/資料日期 in both normalized_row.raw_row and metadata.raw_row, rejecting invalid or conflicting values. Early-release bypass of the acquisition-time check is permitted only when explicit record date dr and valid matching raw provider date(s) are both present.",
+      "2_unified_acquisition_time_validation": "The same acquisition-time check now runs for both dr-empty inferred records and explicit-date records without valid raw dates, checking every non-empty timestamp across metadata.ingest_time, normalized_row.ingest_time, provenance.ingest_time, latest_receipt.finished_at, latest_receipt.created_at, and freshness.last_success_at; rejects missing, naive/date-only, rebuild-window, or mismatched acquisition times identically in preflight and terminal verifier. Tightened er naive check to tzinfo is None or utcoffset() is None.",
+      "3_naive_fetch_time_rejected": "TaiwanOfficialMarketDatasetAdapter._stamp_full_market_sessions in services/source_ingestion/connectors/taiwan_official.py now refuses naive fetch_time (tzinfo is None or utcoffset() is None) with SourceEvidenceError instead of defaulting to UTC.",
+      "size_bounds_preservation": "Compacted derive_chip_record_provider_session cleanly without changing logic or error keywords so deploy_nonprod_vm.sh transport stays at 500865 bytes (left=23423; padded restore memory_llm_bridge_env requirement is 23311)."
+    },
+    "preserved_positive_cases": [
+      "Provider-dated early release (date/trade_date=2026-12-24, ingest_time=2026-12-24T12:00:00Z, raw_row.Date=1151224) passes both preflight (skipped/holiday) and terminal verifier (rc=0).",
+      "Consistent inferred record (date/trade_date empty, provenance.event_time=2026-12-25T00:25:00Z, metadata.ingest_time=2026-12-25T00:25:00Z) passes both preflight (skipped/holiday) and terminal verifier (rc=0)."
+    ],
+    "new_regressions": [
+      "scripts/test_dev_tw_market_refresh.py::test_dateless_margin_date_needs_matching_acquisition_time_and_chain (1151223 mismatch, invalid string, 1151232 invalid calendar date, conflicting metadata.raw_row vs normalized_row.raw_row)",
+      "scripts/test_dev_tw_market_refresh.py::test_dateless_twse_margin_rejects_unreliable_session_basis (preflight proceed + verifier non-zero stderr for raw_date_mismatch, raw_date_invalid, inferred_rebuild_ingest_time, inferred_prepub_ingest_time, inferred_naive_ingest_time; plus both positive cases passing preflight skipped/holiday and verifier rc=0)",
+      "services/source_ingestion/tests/test_tw_official_chip_full_market.py::test_dateless_margin_rows_reject_naive_fetch_time (rejects naive 05:30 and 08:25, rejects aware 05:30+08:00 rebuild window, accepts aware 08:25+08:00 as 2026-12-24)"
+    ],
+    "origin_dev_merges": [
+      "4a3f3d273d (merged origin/dev 4a0d266748 before full Batches A/B/C; 0 conflicts)",
+      "f40044e2e5 (merged latest origin/dev f0e1576d4e, PR #9441 docs-only overlap on problem-register.md; 0 conflicts)"
+    ],
+    "verification": [
+      {
+        "command": "bash -n scripts/deploy_nonprod_vm.sh && git diff --check origin/dev",
+        "result": "exit 0"
+      },
+      {
+        "command": ".venv-pantheon/bin/python3 -m pytest -q -s -p no:cacheprovider scripts/test_deploy_script_size_bounds.py",
+        "result": "6 passed in 2.28s (transport bytes=500865 limit=524288 left=23423; restore memory_llm_bridge_env left=23311)"
+      },
+      {
+        "command": ".venv-pantheon/bin/python3 -m pytest -q -p no:cacheprovider services/source_ingestion/tests/{test_tw_official_chip_full_market,test_tw_margin_session_chain_wired,test_chip_publication_schedule,test_taiwan_official_connectors,test_finmind_taiwan_connectors,test_controller_worker,test_finmind_broker_whole_market_per_symbol}.py",
+        "result": "571 passed, 1 skipped, 1 warning in 165.37s"
+      },
+      {
+        "command": ".venv-pantheon/bin/python3 -m pytest -q -p no:cacheprovider scripts/test_deploy_nonprod_vm.py -k \"taiwan or preflight or chip or refresh or margin or ssf or taifex or finmind or broker\"",
+        "result": "118 passed, 247 deselected in 328.48s"
+      },
+      {
+        "command": ".venv-pantheon/bin/python3 -m pytest -q -p no:cacheprovider scripts/test_dev_tw_market_refresh_workflow.py scripts/test_source_ingest_deploy_diagnostics_contract.py",
+        "result": "166 passed in 502.33s (0 flakes including test_named_component_dump)"
+      },
+      {
+        "command": ".venv-pantheon/bin/python3 -m pytest -q -p no:cacheprovider scripts/test_dev_tw_market_refresh.py (solo)",
+        "result": "394 passed, 1 warning in 365.93s (START_LOAD=6.31 -> END_LOAD=2.68; 234.07s headroom under 600s CI cap)"
+      },
+      {
+        "command": "post-merge (f40044e2e5): bash -n scripts/deploy_nonprod_vm.sh && git diff --check origin/dev && pytest scripts/test_deploy_script_size_bounds.py services/source_ingestion/tests/test_tw_official_chip_full_market.py",
+        "result": "exit 0; 32 passed in 4.85s"
+      }
+    ]
   }
 }
