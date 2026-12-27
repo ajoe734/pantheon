@@ -2594,8 +2594,8 @@ def _persona_gateway_catalog_get(agent_id: str, *, session_key: str = "") -> Dic
     `version`. Those fields intentionally remain `"unknown"` here (never synthesized from
     adapter constants or masked via a dead `tools.catalog` enrichment call). Preserving genuine
     `source` and `plugin_id` lets `PersonaToolBroker` merge verified session-bound runtime
-    metadata strictly for `pantheon-persona-tools` plugin entries while keeping core/MCP and
-    any unverified entries fail-closed as `"unknown"` (`runtime_identity_unverified`).
+    metadata for `pantheon-persona-tools`. Bundle MCP rows also require a checked stdio
+    registration and independent tools/list evidence. Unverified identities remain unknown.
 
     In production, all three read-only RPCs are multiplexed over a single authenticated
     Gateway WS session (`_persona_gateway_ws_batch_call`, `operator.read` scope) so cold

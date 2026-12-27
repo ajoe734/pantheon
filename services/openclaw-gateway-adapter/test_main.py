@@ -3972,3 +3972,24 @@ class TestOpenClawAssistantProvider(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+def test_mcp_catalog_join_requires_exact_stdio_and_unique_source():
+    from integrations.openclaw.persona_agent_sync import MCP_PUBLISHED_NAMES, build_governed_mcp_server_entry
+
+    tool, server = "market_data_get_snapshot", "pantheon-market-data-mcp"
+    entry = build_governed_mcp_server_entry(server, {
+        "PERSONA_MARKET_DATA_OWNER_APPROVED": "true", "PERSONA_MARKET_DATA_MCP_ENABLED": "true"})
+    servers = {server: entry}
+    config = {"mcp": {"servers": servers}}
+    assert adapter_main._registered_mcp_server(config, tool) == server
+    for override in ({"command": "other"}, {"args": ["/foreign.js", "--stdio"]}, {"env": {}}):
+        servers[server] = {**entry, **override}
+        assert adapter_main._registered_mcp_server(config, tool) is None
+    servers[server] = entry
+    servers[server.upper()] = entry
+    assert adapter_main._registered_mcp_server(config, tool) is None
+    row = {"name": MCP_PUBLISHED_NAMES[tool], "source": "mcp", "pluginId": "bundle-mcp"}
+    for conflict in ({"source": "plugin"}, {"serverId": server}, {"version": "1.0.0"}):
+        records = adapter_main._extract_runtime_tool_records({"tools": [row, {**row, **conflict}]})
+        assert records[0]["ambiguous"]

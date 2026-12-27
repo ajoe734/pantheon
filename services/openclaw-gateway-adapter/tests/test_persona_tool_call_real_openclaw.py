@@ -664,9 +664,14 @@ def _exercise_grant(plugin, tmp_path, monkeypatch, tool, keyword, server, versio
         assert receipt["snapshot_ref"] in next(c["canonical_ids"] for c in calls if c["tool"] == tool)
         assert [c["outcome"] for c in calls if c["tool"] == tool or c.get("native_target_id") == tool] == ["ok", "ok"]
 
-    assert len(cap["effective"]) == 1, cap["unknown_or_degraded"]
-    entry, = cap["effective"]
+    # Only Parquet and RWG have a configured owner in this fixture. A listed
+    # schema alone cannot make an unconfigured compute or market route callable.
+    available = snapshot or tool == ptb.PERSONA_QUANT_DIAGNOSTICS_TOOL
+    entry, = cap["effective" if available else "unknown_or_degraded"]
+    if not available:
+        assert entry["reason"] == ("market_data_source_unconfigured" if tool == ptb.PERSONA_MARKET_DATA_SNAPSHOT_TOOL
+                                   else "research_compute_service_unconfigured")
     assert entry["schema_provenance"] == (
         "research_worker_tools_list" if tool == ptb.PERSONA_QUANT_DIAGNOSTICS_TOOL else "gateway_mcp_registration")
-    assert entry["name"] == tool and entry["invocable"] is True
+    assert entry["name"] == tool and entry["invocable"] is available
     assert (entry["server_id"], entry["version"], entry["schema_digest"]) == (server, version, digest)

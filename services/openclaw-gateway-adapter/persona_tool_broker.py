@@ -3087,6 +3087,15 @@ class PersonaToolBroker:
             self._pricing_analytics_call: Optional[PricingAnalyticsCall] = pricing_analytics_call
         else:
             self._pricing_analytics_call = governed_pricing_analytics_call(config)
+        # Do not report an enabled connector without a dispatch target as invocable.
+        compute = bool(config.research_compute_service_url and config.research_compute_service_token)
+        self._mcp_configured = {
+            PERSONA_MARKET_DATA_SNAPSHOT_TOOL: market_data_get is not None or bool(
+                config.market_data_service_token if config.market_data_service_url else config.market_data_store_root),
+            PERSONA_QUANT_DIAGNOSTICS_TOOL: self._research_worker_call is not None,
+            PERSONA_RESEARCH_BACKTEST_TOOL: research_backtest_call is not None or compute,
+            PERSONA_PRICING_ANALYTICS_TOOL: pricing_analytics_call is not None or compute,
+        }
         self._clock = clock
         self._store = _Store(config.state_path, max_runs=config.max_runs, max_calls=config.max_calls)
         self._registry_cache: Dict[str, Any] = {}
@@ -8091,7 +8100,7 @@ class PersonaToolBroker:
             result[name] = {
                 "server_id": server, "tool_version": version, "schema_digest": digest,
                 "required_any_scope": sorted(scopes), "prohibited_scopes": sorted(MARKET_DATA_PROHIBITED_SCOPES),
-                "connector_enabled": self.config.enabled and enabled,
+                "connector_enabled": self.config.enabled and enabled and self._mcp_configured[name],
             }
         return result
 
@@ -8104,9 +8113,12 @@ class PersonaToolBroker:
             raise BrokerRefusal(403, "tool_not_allowed_for_purpose")
         if os.getenv("PANTHEON_PERSONA_TOOL_GRANTS_KILL_SWITCH", "").strip().lower() in {"1", "true", "yes", "on"}:
             raise BrokerRefusal(403, "capability_grant_kill_switch")
-        self._verify_daily_cycle_owner_payload(owner["persona_id"], owner,
-                                              expected_snapshot_id=run["snapshot_id"], required_tool=tool)
-        pin = (owner.get("tool_pins") or {}).get(tool)
+        if owner.get("snapshot_id") != run.get("snapshot_id"):
+            raise BrokerRefusal(403, "owner_snapshot_id_mismatch")
+        self._verify_daily_cycle_owner_payload(
+            owner["persona_id"], owner, expected_snapshot_id=run["snapshot_id"], required_tool=tool)
+        pins = owner.get("tool_pins")
+        pin = pins.get(tool) if isinstance(pins, Mapping) else None
         if not isinstance(pin, Mapping) or not pin.get("governance_decision_id"):
             raise BrokerRefusal(403, "grant_pin_missing")
         if pin["governance_decision_id"] in (owner.get("revoked_decisions") or []):
@@ -8120,6 +8132,16 @@ class PersonaToolBroker:
         verify(owner["persona_id"], agent=agent, run=run, prefetched_owner_data=owner)
         if not self._profile_allows(agent["profile"], tool):
             raise BrokerRefusal(403, "not_in_active_agent_profile")
+        if not agent["pantheon_tool_grants"][tool].get("governance_decision_id"):
+            raise BrokerRefusal(403, "grant_pin_missing")
+        # Snapshot pins can omit data classes. A narrower current grant must also pass.
+        if "active_grants" in owner:
+            active = owner["active_grants"]
+            current = active.get(tool) if isinstance(active, Mapping) else None
+            if not isinstance(current, Mapping):
+                raise BrokerRefusal(403, "grant_pin_missing")
+            verify(owner["persona_id"], agent=agent, run=run,
+                   prefetched_owner_data={**owner, "tool_pins": {tool: current}})
         if not gw:
             raise BrokerRefusal(403, "absent_from_gateway_catalog")
         if gw.get("source") != "mcp" or gw.get("ambiguous"):
@@ -8159,10 +8181,18 @@ class PersonaToolBroker:
                 or gw.get("schema", schema) != schema):
             raise BrokerRefusal(403, "schema_digest_mismatch")
         if tool == PERSONA_RESEARCH_BACKTEST_TOOL:
-            # JSON loses the .0 on number bounds in the P2-C wire canonicalizer.
-            if schema != RESEARCH_BACKTEST_PARAMETERS_SCHEMA:
-                raise BrokerRefusal(403, "schema_digest_mismatch")
-        elif _schema_digest(schema) != observed["schema_digest"]:
+            # P2-C canonicalizes integral bounds of number schemas as floats.
+            def normalize(value):
+                if isinstance(value, list):
+                    return [normalize(v) for v in value]
+                if not isinstance(value, dict):
+                    return value
+                return {k: float(v) if (value.get("type") == "number" and type(v) is int
+                                        and k in ("minimum", "maximum", "exclusiveMinimum", "exclusiveMaximum"))
+                        else normalize(v) for k, v in value.items()}
+
+            schema = normalize(schema)
+        if _schema_digest(schema) != observed["schema_digest"]:
             raise BrokerRefusal(403, "schema_digest_mismatch")
         return {**gw, "server_id": observed["server_id"], "version": observed["version"],
                 "schema_digest": observed["schema_digest"], "schema": schema, "schema_provenance": provenance}
@@ -8364,7 +8394,8 @@ class PersonaToolBroker:
         # 2b. Reconcile verified host-authenticated plugin runtime metadata with tools.effective.
         # Only attests tools owned by pantheon-persona-tools (source=="plugin", plugin_id==PLUGIN_ID)
         # whose post-normalization schema was directly observed on this exact (agent, session, run).
-        # Core/MCP entries and any unverified/stale/split-version metadata stay unknown (fail closed).
+        # MCP registrations are a separate evidence channel, never plugin tools.
+        # They must additionally match a live governed launch and the Broker contract.
         if gateway_status == "ok" and (hook_runtime is not None or call_runtime is not None):
             now_ts = self._clock()
             verified_hook, hook_err = _validate_plugin_runtime(
@@ -8520,10 +8551,15 @@ class PersonaToolBroker:
                         gateway_tools[tool_name] = self._mcp_snapshot_entry(
                             tool_name, gateway_tools.get(tool_name, {}), registrations,
                             agent=agent, owner=owner_data, run=run)
+                        if not self._mcp_configured[tool_name]:
+                            reason = ("market_data_source_unconfigured" if tool_name == PERSONA_MARKET_DATA_SNAPSHOT_TOOL
+                                      else "research_compute_service_unconfigured")
+                            raise BrokerRefusal(503, reason)
                     except BrokerRefusal as exc:
                         entry, summary = self._build_tool_entry(
                             tool_name, category="unknown_or_degraded", invocable=False, discoverable=True,
-                            availability_status="degraded", reason=exc.reason, run_ref=str(run["run_ref"]))
+                            availability_status="degraded", reason=exc.reason, run_ref=str(run["run_ref"]),
+                            gateway_entry=gateway_tools.get(tool_name) if exc.status_code == 503 else None)
                         unknown_items.append(entry)
                         _index_schema(entry, summary)
                         degraded_reasons.append(f"{exc.reason}:{tool_name}")
