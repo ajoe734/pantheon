@@ -5,7 +5,7 @@
   "reviewer": "Codex2",
   "target_repo": "pantheon",
   "base_branch": "dev",
-  "base_dev_sha": "5f9ac7b7bd98c175c846807ac557bb5977e80bcc",
+  "base_dev_sha": "0e15db92e5c1750ccb15c51560272dcc998d0533",
   "problem_register_classes": ["R1"],
   "delivery_states": {
     "merged": false,
@@ -280,64 +280,26 @@
   "prior_ci_investigation": {
     "pr_number": 9411,
     "runs": [
-      {
-        "run_id": 52018240273,
-        "workflow": "Branch CI Gate",
-        "attempt": 1,
-        "head_sha": "abbbe4d9f18764db023b855c931b8c23ef217a22",
-        "conclusion": "cancelled",
-        "created_at": "2026-12-26T22:28:58Z",
-        "updated_at": "2026-12-26T23:57:44Z",
-        "first_failing_job": "Service suites (job 160860548375)",
-        "first_failing_step": "step 2: Require every leg to succeed",
-        "cause": "Concurrency cancellation when commit 09b3230336 triggered run 52025831226 at 2026-12-26T23:36:00Z; LEG_RESULTS='cancelled cancelled cancelled cancelled success cancelled success cancelled' (Test inventory guard and Python packaging provision passed; remaining legs cancelled at 23:36:00Z)."
-      },
-      {
-        "run_id": 52025831226,
-        "workflow": "Branch CI Gate",
-        "attempt": 1,
-        "head_sha": "09b323033687fafb6851130bfc28afa3e83ff306",
-        "conclusion": "cancelled",
-        "created_at": "2026-12-26T23:36:00Z",
-        "updated_at": "2026-12-26T23:36:53Z",
-        "cause": "Concurrency cancellation when merge commit 3bf1888fe2 triggered run 52025926182 at 2026-12-26T23:36:52Z."
-      },
-      {
-        "run_id": 52025926182,
-        "workflow": "Branch CI Gate",
-        "attempt": 1,
-        "head_sha": "3bf1888fe2a178eb41140e4468cf4dde81a2eaa1",
-        "status_at_inspection": "queued_with_running_legs",
-        "created_at": "2026-12-26T23:36:52Z",
-        "completed_passed_jobs": ["Runtime mirror guard", "Commit trailers", "Classify docs-only change", "Test inventory guard"],
-        "in_progress_jobs_at_inspection": ["Smoke acceptance", "Service suites (heavy installs)"],
-        "note": "No test failure observed before pushing the new candidate head."
-      },
-      {
-        "run_id": 52018240192,
-        "workflow": "Canonical Review Gate",
-        "attempt": 1,
-        "head_sha": "abbbe4d9f18764db023b855c931b8c23ef217a22",
-        "conclusion": "success",
-        "commit_status_posted": "failure (no approve review-proof tag)"
-      },
-      {
-        "run_id": 52022048610,
-        "workflow": "Canonical Review Gate",
-        "attempt": 1,
-        "head_sha": "3dd3884dc9247546a0d3aa09bba9d6f703902ef8",
-        "conclusion": "success",
-        "commit_status_posted": "failure (review changes requested / reopened for head abbbe4d9f187)"
-      },
-      {
-        "run_id": 52025926178,
-        "workflow": "Canonical Review Gate",
-        "attempt": 1,
-        "head_sha": "3bf1888fe2a178eb41140e4468cf4dde81a2eaa1",
-        "conclusion": "success",
-        "commit_status_posted": "failure (no approve review-proof tag)"
-      }
-    ]
+      {"run_id": 52018240273, "workflow": "Branch CI Gate", "attempt": 1, "head_sha": "abbbe4d9f18764db023b855c931b8c23ef217a22", "conclusion": "cancelled", "created_at": "2026-12-26T22:28:58Z", "updated_at": "2026-12-26T23:57:44Z", "first_failing_job": "Service suites (job 160860548375)", "first_failing_step": "step 2: Require every leg to succeed", "cause": "Concurrency cancellation when commit 09b3230336 triggered run 52025831226 at 2026-12-26T23:36:00Z; LEG_RESULTS='cancelled cancelled cancelled cancelled success cancelled success cancelled' (Test inventory guard and Python packaging provision passed; remaining legs cancelled at 23:36:00Z)."},
+      {"run_id": 52025831226, "workflow": "Branch CI Gate", "attempt": 1, "head_sha": "09b323033687fafb6851130bfc28afa3e83ff306", "conclusion": "cancelled", "created_at": "2026-12-26T23:36:00Z", "updated_at": "2026-12-26T23:36:53Z", "cause": "Concurrency cancellation when merge commit 3bf1888fe2 triggered run 52025926182 at 2026-12-26T23:36:52Z."},
+      {"run_id": 52025926182, "workflow": "Branch CI Gate", "attempt": 1, "head_sha": "3bf1888fe2a178eb41140e4468cf4dde81a2eaa1", "status_at_inspection": "queued_with_running_legs", "created_at": "2026-12-26T23:36:52Z", "completed_passed_jobs": ["Runtime mirror guard", "Commit trailers", "Classify docs-only change", "Test inventory guard"], "in_progress_jobs_at_inspection": ["Smoke acceptance", "Service suites (heavy installs)"], "note": "No test failure observed before pushing the new candidate head."},
+      {"run_id": 52018240192, "workflow": "Canonical Review Gate", "attempt": 1, "head_sha": "abbbe4d9f18764db023b855c931b8c23ef217a22", "conclusion": "success", "commit_status_posted": "failure (no approve review-proof tag)"},
+      {"run_id": 52022048610, "workflow": "Canonical Review Gate", "attempt": 1, "head_sha": "3dd3884dc9247546a0d3aa09bba9d6f703902ef8", "conclusion": "success", "commit_status_posted": "failure (review changes requested / reopened for head abbbe4d9f187)"},
+      {"run_id": 52025926178, "workflow": "Canonical Review Gate", "attempt": 1, "head_sha": "3bf1888fe2a178eb41140e4468cf4dde81a2eaa1", "conclusion": "success", "commit_status_posted": "failure (no approve review-proof tag)"}
+    ],
+    "ci_return_20261227": {
+      "pr": 9411,
+      "returned_head": "9b46611e0f7a84f64258a2533f8d29b9c1061ab6",
+      "returned_base": "5f9ac7b7bd98c175c846807ac557bb5977e80bcc",
+      "intermediate_sync_base": "bb119806bf753d6768a02de5cce6270425b2d23b",
+      "refresh_base": "0e15db92e5c1750ccb15c51560272dcc998d0533",
+      "actions_run_52035727186": "job 160919585493 (Test sweep shard 1): shard 1/3 331 passed, 1 failed (scripts/test_dev_tw_market_refresh.py TIMEOUT after 600s, wall 870s); all other completed legs (Smoke acceptance, Research suite, Service suites runtime/postgres/misc/heavy, shards 0 & 2, Packaging, Inventory guard, Commit trailers, Runtime mirror guard, Persona Owner Contract, Canonical Review Gate, Dependency Alert Reachability) passed; aggregator Service suites queued after shard 1 failure.",
+      "control_run_52032895821": "dev push run 52032895821 (completed/success) on exact merge base 5f9ac7b7bd: job 160906977931 passed scripts/test_dev_tw_market_refresh.py (297 passed, 1 warning in 536.14s, wall 537.1s).",
+      "unchanged_blobs": {"scripts/test_dev_tw_market_refresh.py": "e4c03dd64b6f54b6c3c4d38327c0036cea651881", ".github/workflows/dev-tw-market-refresh.yml": "18b3b93a98fef511cab2119ce093c41693664e7d", "scripts/deploy_nonprod_vm.sh": "d52580d334cd241f2eb8dfca2e6a6a726adc943d", "scripts/ci_test_inventory.py": "0ce3fe78430a826bab00034cb2ea7568987fb8f8"},
+      "local_reproduction": {"command": "timeout -k 10 600 .venv-pantheon/bin/python3 -m pytest -q -p no:cacheprovider -rfE --tb=short scripts/test_dev_tw_market_refresh.py --durations=5", "tree_sha": "9af574383e3b91654e91a97b38e809bc537b5e5e", "start_utc": "2026-12-27T04:09:06Z", "end_utc": "2026-12-27T04:19:07Z", "rc": 124, "outcome": "TIMEOUT after 600s (not_counted_as_passed); 102/297 tests reached under host load avg 8.6-18.2 (12 cores), 1 failure at test #22 (test_exact_restore_readiness_failure_is_not_nonblocking_connector_success, which has a 30s subprocess timeout and passed when rerun in isolation in 17.31s)."},
+      "post_sync_replay": {"zero_product_diff_vs_9b46611e0f": true, "compose_config_quiet_9af574383e": "exit 0", "suite1_12_files_9af574383e": "104 passed, 3 warnings in 276.84s (exit 0)", "suite2_restore_up_deadline_9af574383e": "1 passed, 252 deselected in 26.20s (exit 0)", "suite3_p2b_quant_diagnostics_9af574383e": "2 passed, 113 deselected, 1 warning in 27.20s (exit 0)", "post_merge_0e15db92e5_head": "b81532d39d54f72457bbf44569a495014b81c1f3", "post_merge_0e15db92e5_overlap": "0 files overlap our 7 artifacts; 0 imports from modified BFF modules", "post_merge_0e15db92e5_compose_config_quiet": "exit 0", "post_merge_0e15db92e5_compose_contract": "5 passed in 1.89s (exit 0)"},
+      "policy_note": "No timeout extension, market-refresh edit, or empty commit; refresh test owned by TW-CHIP-REFRESH-NONTRADING-DAY-CATCHUP-20261227; fresh Codex2 exact-head review requested for new head."
+    }
   },
   "runtime_budget_and_storage": {
     "new_background_jobs": 0,
@@ -354,5 +316,8 @@
     "Fresh empty-volume precondition: volume.subpath=market_data_store requires the market_data_store/ subdirectory to already exist in source-ingest-data before Docker starts research-worker-gateway-compute-svc (verified Case E1 exit 127 lstat no such file or directory). On populated dev volumes this directory already exists; on a brand-new environment, source-ingest or the environment owner must initialize market_data_store/ first without relaxing this compute mount.",
     "If hosted dev VM runs a different kernel/AppArmor/LSM policy that restricts unprivileged user namespaces beyond Docker's default seccomp profile, the service remains fail-closed (sandbox_isolation_unavailable) and requires environment-owner resolution rather than relaxing security.",
     "Docker Engine upgrades that update moby/profiles/seccomp past v0.2.3 should refresh the pinned baseline in seccomp-compute-sandbox.json while keeping only the single unshare(0x50000000) SCMP_CMP_EQ rule."
+  ],
+  "residual_findings": [
+    "RC1 required-check timing (docs/operations/problem-register.md:1205, 1418): scripts/test_dev_tw_market_refresh.py 600s TIMEOUT in PR #9411 run 52035727186 job 160919585493 (and reproduced locally rc=124 in 600s on 9af574383e); file, workflow, deploy_nonprod_vm.sh, and ci_test_inventory.py unchanged from merge base and dev, already owned by TW-CHIP-REFRESH-NONTRADING-DAY-CATCHUP-20261227; no refresh, timeout, or gate changes made in this task."
   ]
 }
