@@ -1056,6 +1056,17 @@ def _postmortem_transition_applied(transition: Dict[str, Any]) -> bool:
     return True
 
 
+def _discard_unwritten_delivery(postmortem_id: str, prepared: ReliableOutboxRecord) -> None:
+    """Drop the intent of a refused publish unless a concurrent twin committed the same event."""
+    try:
+        current = store.get_postmortem(postmortem_id)
+        if current is None or current.published_event_id != prepared.event.event_id:
+            outbox_store.discard_prepared(prepared)
+    except Exception:
+        # The intent stays inert: reconciliation only activates a committed event.
+        log.exception("AUDIT: Could not discard unwritten intent for %s", postmortem_id)
+
+
 def reconcile_postmortems_outbox() -> int:
     return reconcile_prepared(outbox_store, transition_applied=_postmortem_transition_applied)
 
@@ -1277,6 +1288,7 @@ def update_status(
     crosses_published_boundary = pm.status != "published" and body.status == "published"
     prepared: ReliableOutboxRecord | None = None
     published_at = body.published_at or pm.published_at
+    # The record that passed the tenant and lifecycle checks; the write requires it unchanged.
     source_snapshot = pm.to_dict()
     if crosses_published_boundary:
         from services.evolution.postmortem_bridge import PostmortemBridgeError
@@ -1306,13 +1318,15 @@ def update_status(
             body.status,
             published_at=published_at,
             published_event_id=(prepared.event.event_id if prepared is not None else None),
-            expected_snapshot=source_snapshot if prepared is not None else None,
+            expected_snapshot=source_snapshot,
             expected_incident_snapshot=(
                 incident.to_dict() if prepared is not None else None
             ),
             timeline_entry=timeline_entry,
         )
     except IncidentError as exc:
+        if prepared is not None:
+            _discard_unwritten_delivery(postmortem_id, prepared)
         conflict = isinstance(exc, PostmortemTransitionError) or "changed concurrently" in str(exc)
         status_code = 409 if conflict else 400
         raise HTTPException(status_code=status_code, detail=str(exc))

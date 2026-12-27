@@ -4,11 +4,15 @@ from __future__ import annotations
 import pytest
 
 import io
+import json
 import os
 import sys
+import threading
 import time
 import urllib.error
 import urllib.parse
+from contextlib import contextmanager
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from types import SimpleNamespace
 from typing import Any, Dict, List, Optional
 
@@ -530,8 +534,85 @@ def test_status_proxy_reports_unconfirmed_change_without_leaking_token(proxy) ->
     def broken(req: Any, timeout: float) -> Any:
         raise OSError(f"reset while sending {req.header_items()}")
 
-    proxy.port._opener = broken
+    proxy.port._write_opener = broken
     response = _change(proxy, "review", headers)
 
     assert response.status_code == 503
     assert headers["Authorization"].split()[1] not in response.text
+
+
+class _Upstream(BaseHTTPRequestHandler):
+    """One loopback origin: redirects the POST, or records whatever reaches it."""
+
+    def do_POST(self) -> None:
+        self._serve()
+
+    def do_GET(self) -> None:
+        self._serve()
+
+    def _serve(self) -> None:
+        self.server.seen.append(dict(self.headers))  # type: ignore[attr-defined]
+        self.rfile.read(int(self.headers.get("Content-Length") or 0))
+        location = self.server.location  # type: ignore[attr-defined]
+        self.send_response(self.server.code if location else 200)  # type: ignore[attr-defined]
+        if location:
+            self.send_header("Location", location)
+        self.send_header("Content-Length", "2")
+        self.end_headers()
+        self.wfile.write(b"{}")
+
+    def log_message(self, *_: Any) -> None:
+        return None
+
+
+@contextmanager
+def _origin(location: str = "", code: int = 200):
+    server = ThreadingHTTPServer(("127.0.0.1", 0), _Upstream)
+    server.seen, server.location, server.code = [], location, code  # type: ignore[attr-defined]
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        yield server, f"http://127.0.0.1:{server.server_address[1]}"
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join()
+
+
+@pytest.mark.parametrize("code", (301, 302, 303, 307, 308))
+def test_status_write_never_follows_a_redirect_with_the_caller_credential(monkeypatch, code) -> None:
+    monkeypatch.setenv("no_proxy", "127.0.0.1")
+    with _origin() as (other, other_url), _origin(f"{other_url}/elsewhere", code) as (owner, url):
+        port = DomainIncidentPort(postmortems_api_url=url)
+
+        with pytest.raises(PostmortemsUnavailableError):
+            port.update_postmortem_status("pm-1", "review", auth_token="synthetic", tenant_id="tenant-a")
+
+        assert len(owner.seen) == 1
+        assert other.seen == []
+
+
+_CONFIRMED = {"postmortem_id": "pm-1", "tenant_id": "tenant-a", "status": "review"}
+
+
+@pytest.mark.parametrize(
+    "reply",
+    [
+        {},
+        [],
+        *({k: v for k, v in _CONFIRMED.items() if k != missing} for missing in _CONFIRMED),
+        {**_CONFIRMED, "postmortem_id": "pm-2"},
+        {**_CONFIRMED, "tenant_id": "tenant-b"},
+        {**_CONFIRMED, "status": "draft"},
+    ],
+)
+def test_status_proxy_refuses_an_unconfirmed_owner_reply(proxy, reply) -> None:
+    if isinstance(reply, dict) and reply:
+        reply = {**reply, "root_cause": "must-not-leak"}
+    proxy.port._write_opener = lambda req, timeout: _OwnerReply(json.dumps(reply).encode())
+
+    response = _change(proxy, "review", _auth("operator"))
+
+    assert response.status_code == 503, response.text
+    assert "must-not-leak" not in response.text
+    assert "pm-2" not in response.text and "tenant-b" not in response.text

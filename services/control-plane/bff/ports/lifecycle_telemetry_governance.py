@@ -28,6 +28,7 @@ from services.control_plane.bff.core.owner_reads import cached_owner_call, selec
 from services.control_plane.bff.trade_journey_projection_store import (
     configured_projection_reader,
 )
+from services.governance.approval_authority import NoOwnerRedirect
 from services.service_token_file import configured_service_token
 
 
@@ -289,6 +290,7 @@ class DomainIncidentPort:
             else None
         )
         self._opener = opener or urllib.request.urlopen
+        self._write_opener = opener or urllib.request.build_opener(NoOwnerRedirect()).open
         self._last_error = False
 
     def _get_postmortems_api_url(self) -> Optional[str]:
@@ -767,7 +769,9 @@ class DomainIncidentPort:
         """Ask the owner to move a postmortem one lifecycle step, as the caller.
 
         Only the caller's own credential is sent, never the BFF read credential,
-        so the owner authorizes and attributes the real actor.
+        so the owner authorizes and attributes the real actor. Redirects are
+        refused so it never reaches another destination, and only a reply for the
+        requested report, tenant and status counts as confirmation.
         """
         base_url = self._get_postmortems_api_url()
         if not base_url:
@@ -784,7 +788,7 @@ class DomainIncidentPort:
             method="POST",
         )
         try:
-            with self._opener(req, timeout=5.0) as resp:
+            with self._write_opener(req, timeout=5.0) as resp:
                 updated = json.loads(resp.read().decode("utf-8"))
         except urllib.error.HTTPError as exc:
             if exc.code not in (400, 401, 403, 404, 409, 422):
@@ -797,8 +801,9 @@ class DomainIncidentPort:
         except Exception:
             # ``from None``: the upstream error may echo the credential.
             raise PostmortemsUnavailableError("Postmortem status change failed") from None
-        if not isinstance(updated, dict):
-            raise PostmortemsUnavailableError("Postmortem status change returned no record")
+        expected = {"postmortem_id": report_id, "tenant_id": tenant_id, "status": status}
+        if not isinstance(updated, dict) or any(updated.get(k) != v for k, v in expected.items()):
+            raise PostmortemsUnavailableError("Postmortem status change was not confirmed")
         return self._normalize_owner_postmortem(updated, requested_id=report_id)
 
     def get_postmortem_by_incident(self, incident_id: str) -> Optional[Dict[str, Any]]:

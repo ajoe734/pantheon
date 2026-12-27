@@ -530,6 +530,66 @@ def test_status_rejects_out_of_order_before_preparing_delivery(strict_auth, monk
     assert prepared == []
 
 
+@pytest.mark.parametrize(
+    "current,target", [("draft", "review"), ("review", "approved"), ("approved", "published")]
+)
+@pytest.mark.parametrize(
+    "change", [{"root_cause": "edited concurrently"}, {"tenant_id": "tenant-b"}]
+)
+def test_status_refuses_record_changed_after_the_tenant_check(
+    strict_auth, monkeypatch, current, target, change
+):
+    _create_tenant_pm()
+    for step in ("review", "approved"):
+        if current == "draft":
+            break
+        assert _set_status(step).status_code == 200
+        if step == current:
+            break
+    from services.postmortems import main
+
+    lookup = store.get_incident
+    concurrent: list = []
+
+    def change_then_lookup(incident_id):
+        if not concurrent:
+            record = store.get_postmortem(_PM_ID)
+            edited = replace(record, **change)
+            # Only drafts have a public edit; later states are replaced in place.
+            if current == "draft":
+                store.update_postmortem_draft(edited)
+            else:
+                store._postmortems[_PM_ID] = edited
+            concurrent.append(edited.to_dict())
+        return lookup(incident_id)
+
+    monkeypatch.setattr(store, "get_incident", change_then_lookup)
+    outbox_before = [r.to_dict() for r in main.outbox_store.list_all()]
+
+    response = _set_status(target)
+
+    assert response.status_code == 409, response.text
+    assert "edited concurrently" not in response.text
+    assert store.get_postmortem(_PM_ID).to_dict() == concurrent[0]
+    assert [r.to_dict() for r in main.outbox_store.list_all()] == outbox_before
+
+
+@pytest.mark.parametrize("committed_id,discarded", [("event-1", False), ("event-2", True)])
+def test_refused_publish_keeps_the_intent_a_twin_request_committed(monkeypatch, committed_id, discarded):
+    from services.postmortems import main
+
+    dropped: list = []
+    monkeypatch.setattr(
+        main.store, "get_postmortem", lambda _: SimpleNamespace(published_event_id=committed_id)
+    )
+    monkeypatch.setattr(main.outbox_store, "discard_prepared", dropped.append)
+    prepared = SimpleNamespace(event=SimpleNamespace(event_id="event-1"))
+
+    main._discard_unwritten_delivery("pm-1", prepared)
+
+    assert dropped == ([prepared] if discarded else [])
+
+
 def test_status_invalid(strict_auth):
     _create_tenant_pm()
     assert _set_status("invalid").status_code == 400
