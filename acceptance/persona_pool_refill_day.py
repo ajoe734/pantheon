@@ -37,6 +37,7 @@ Exit 0: no short persona failed. 1: at least one failed (or login failed). 77: v
 from __future__ import annotations
 
 import json
+import math
 import os
 import re
 import sys
@@ -136,9 +137,32 @@ def _packet_time(packet: Mapping[str, Any]) -> Optional[datetime]:
     return None
 
 
+def _cycles_scope_mismatch(persona_id: str, cycles: List[Dict[str, Any]]) -> bool:
+    """Return True if contributing cycles have missing, contradictory, or mixed tenant/persona identity."""
+    if not cycles:
+        return False
+    tenants = set()
+    for c in cycles:
+        if c.get("scope_mismatch"):
+            return True
+        tid = c.get("tenant_id")
+        if not isinstance(tid, str) or not tid.strip():
+            return True
+        tenants.add(tid.strip())
+        if c.get("persona_id") not in (None, persona_id):
+            return True
+        pool = c.get("pool")
+        if isinstance(pool, Mapping):
+            if "persona_id" in pool and pool.get("persona_id") != persona_id:
+                return True
+            if "tenant_id" in pool and pool.get("tenant_id") != tid:
+                return True
+    return len(tenants) != 1
+
+
 def persona_cycles(packets: List[Any], persona_id: str) -> List[Dict[str, Any]]:
     """One entry per day (the newest packet that day), oldest first, only packets carrying pool_autonomy."""
-    by_day: Dict[date, Dict[str, Any]] = {}
+    contributing: List[tuple[datetime, Dict[str, Any], Dict[str, Any]]] = []
     for packet in packets:
         if not isinstance(packet, dict) or persona_id not in _list(packet.get("persona_ids")):
             continue
@@ -146,10 +170,28 @@ def persona_cycles(packets: List[Any], persona_id: str) -> List[Dict[str, Any]]:
         moment = _packet_time(packet)
         if not isinstance(pool, dict) or moment is None:
             continue
+        contributing.append((moment, packet, pool))
+    tenants = set()
+    scope_mismatch = False
+    for _moment, packet, pool in contributing:
+        tid = packet.get("tenant_id")
+        if not isinstance(tid, str) or not tid.strip():
+            scope_mismatch = True
+        else:
+            tenants.add(tid.strip())
+        if "persona_id" in pool and pool.get("persona_id") != persona_id:
+            scope_mismatch = True
+        if "tenant_id" in pool and pool.get("tenant_id") != tid:
+            scope_mismatch = True
+    if len(tenants) > 1:
+        scope_mismatch = True
+    by_day: Dict[date, Dict[str, Any]] = {}
+    for moment, packet, pool in contributing:
         day = moment.date()
         if day not in by_day or moment > by_day[day]["at"]:
             by_day[day] = {"day": day, "at": moment, "pool": pool, "tenant_id": packet.get("tenant_id"),
-                           "persona_id": persona_id, "ref": f"packet:{packet.get('packet_id')}"}
+                           "persona_id": persona_id, "ref": f"packet:{packet.get('packet_id')}",
+                           "scope_mismatch": scope_mismatch}
     return [by_day[d] for d in sorted(by_day)]
 
 
@@ -229,10 +271,19 @@ def _route(cycle: Mapping[str, Any], route: str) -> Optional[Dict[str, Any]]:
 
 
 def _episode(cycles: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
-    """Unbroken trailing run of short, completed cycles."""
+    """Unbroken trailing run of short, completed cycles sharing the latest cycle's tenant and persona."""
+    if not cycles:
+        return []
+    latest_tenant = cycles[-1].get("tenant_id")
+    latest_persona = cycles[-1].get("persona_id")
+    if not isinstance(latest_tenant, str) or not latest_tenant.strip():
+        return []
     run: List[Dict[str, Any]] = []
     for cycle in reversed(cycles):
-        if cycle["pool"].get("status") == "completed" and is_short(cycle):
+        if (not cycle.get("scope_mismatch")
+                and cycle.get("tenant_id") == latest_tenant
+                and cycle.get("persona_id") == latest_persona
+                and cycle["pool"].get("status") == "completed" and is_short(cycle)):
             run.append(cycle)
         else:
             break
@@ -282,10 +333,21 @@ def judge_persona(persona_id: str, cycles: List[Dict[str, Any]], history: Any, b
                   now: Optional[datetime] = None) -> Dict[str, Any]:
     """Judge one short persona. ``history``/``bindings`` are parsed bodies or a ReadFailed."""
     now = _utc(now) if now is not None else None
+    if _cycles_scope_mismatch(persona_id, cycles):
+        safe_ref = f"persona:{persona_id}"
+        has_open = any(bool(_list(_orient(c).get("open_demands"))) for c in cycles)
+        stage_name = "registered" if has_open else "demand_open"
+        stages: Dict[str, Dict[str, Any]] = {
+            stage_name: _stage(stage_name, "failed", "unreadable:registration_identity_mismatch", safe_ref)
+        }
+        result = _finish(persona_id, {"ref": safe_ref, "pool": {}}, stages)
+        result["publication"] = {"status": None, "reason": None,
+                                 "operator_decision_id": None, "decision_mode": None}
+        return result
     latest = cycles[-1]
     pool = latest["pool"]
     ref = latest["ref"]
-    stages: Dict[str, Dict[str, Any]] = {}
+    stages = {}
 
     if pool.get("status") != "completed":
         stages["demand_open"] = _stage("demand_open", "failed",
@@ -348,6 +410,7 @@ def judge_persona(persona_id: str, cycles: List[Dict[str, Any]], history: Any, b
          and st["reason"] != "unreadable:registration_readback"),
         None,
     )
+    prior_open_demands = {str(d) for c in cycles for d in _list(_orient(c).get("open_demands"))}
     all_visible_refs: List[str] = []
     if corrupt_trace is None:
         for did in latest_open_demands:
@@ -390,6 +453,7 @@ def judge_persona(persona_id: str, cycles: List[Dict[str, Any]], history: Any, b
                 all_visible_refs=all_visible_refs, tenant_id=latest["tenant_id"],
                 persona_id=persona_id, latest=latest, now=now, snapshot_at=snapshot_at,
                 cycle_stale=cycle_stale, stale_days=stale_days,
+                prior_open_demands=prior_open_demands,
             )
     else:
         registration = _merge_base_demands(demand, latest_open_demands, demand_bases, all_visible_refs)
@@ -454,12 +518,13 @@ def judge_persona(persona_id: str, cycles: List[Dict[str, Any]], history: Any, b
         }
         stages["candidate_visible"] = _merge_candidate_visible(demand, ordered_demands, vis_by_demand)
 
-    stages["consultation"] = _consultation(episode, latest, stages["candidate_visible"])
-    stages["operator_decision"] = _operator(latest, stages["consultation"], fetch_decision)
-    stages["admitted"] = _admitted(episode, stages["candidate_visible"], stages["operator_decision"], ref)
-    member = stages["admitted"]["values"].get("candidate_ref")
-    stages["published"] = _published(persona_id, member, history, stages["admitted"])
-    stages["running"] = _running(member, bindings, stages["published"])
+    if corrupt_trace is None:
+        stages["consultation"] = _consultation(episode, latest, stages["candidate_visible"])
+        stages["operator_decision"] = _operator(latest, stages["consultation"], fetch_decision)
+        stages["admitted"] = _admitted(episode, stages["candidate_visible"], stages["operator_decision"], ref)
+        member = stages["admitted"]["values"].get("candidate_ref")
+        stages["published"] = _published(persona_id, member, history, stages["admitted"])
+        stages["running"] = _running(member, bindings, stages["published"])
     if cycle_stale and not any(s["status"] == "failed" for s in stages.values()):
         first_pending = next((stages[n] for n in STAGES if n in stages and stages[n]["status"] == "pending"), None)
         if first_pending is not None:
@@ -704,6 +769,71 @@ def _rbv_backtest_run_id(gate: Mapping[str, Any]) -> Optional[str]:
     return run_id.strip() if isinstance(run_id, str) and run_id.strip() else None
 
 
+def _finite_number(value: Any) -> Optional[float]:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    num = float(value)
+    return num if math.isfinite(num) else None
+
+
+def _valid_screen_dropped(details: Mapping[str, Any], bt_summary: Mapping[str, Any], run_id: str) -> bool:
+    """Validate substantiated numerical screen_dropped evidence per gate.py:1352-1427,1717."""
+    if "status" in bt_summary and bt_summary.get("status") != "screen_dropped":
+        return False
+    sc = details.get("screen_contribution")
+    if not isinstance(sc, dict):
+        return False
+    if "screen_contribution" in bt_summary:
+        bs_sc = bt_summary.get("screen_contribution")
+        if not isinstance(bs_sc, dict) or bs_sc != sc:
+            return False
+    if sc.get("status") != "screen_dropped":
+        return False
+    if sc.get("screened_backtest_run_id") != run_id:
+        return False
+    ctrl_id = sc.get("control_backtest_run_id")
+    if not isinstance(ctrl_id, str) or not ctrl_id.strip() or ctrl_id.strip() == run_id:
+        return False
+    if "boundary_symbols" in sc:
+        symbols = sc.get("boundary_symbols")
+        if not isinstance(symbols, list) or not symbols or not all(isinstance(s, str) and s.strip() for s in symbols):
+            return False
+    if "re_registration" in sc:
+        re_reg = sc.get("re_registration")
+        if not isinstance(re_reg, dict) or re_reg.get("screen_dropped") is not True:
+            return False
+        if "backtest_run_id" in re_reg and re_reg.get("backtest_run_id") != ctrl_id:
+            return False
+    improvement = _finite_number(sc.get("oos_improvement"))
+    if improvement is None:
+        return False
+    metric = sc.get("comparison_metric")
+    if metric == "oos_sharpe":
+        screened_v = _finite_number(sc.get("screened_oos_sharpe"))
+        control_v = _finite_number(sc.get("control_oos_sharpe"))
+        required = _finite_number(sc.get("required_sharpe_improvement"))
+        if screened_v is None or control_v is None or required is None:
+            return False
+        if abs((screened_v - control_v) - improvement) > 1e-6:
+            return False
+        if "oos_sharpe_improvement" in sc:
+            sh_imp = _finite_number(sc.get("oos_sharpe_improvement"))
+            if sh_imp is None or abs(sh_imp - improvement) > 1e-6:
+                return False
+        return improvement <= required + 1e-9
+    if metric == "oos_total_return":
+        screened_v = _finite_number(sc.get("screened_oos_total_return"))
+        control_v = _finite_number(sc.get("control_oos_total_return"))
+        if screened_v is None or control_v is None:
+            return False
+        if abs((screened_v - control_v) - improvement) > 1e-6:
+            return False
+        if "oos_sharpe_improvement" in sc and sc.get("oos_sharpe_improvement") is not None:
+            return False
+        return improvement <= 1e-9
+    return False
+
+
 def _classify_gate_rejection(attempt: Mapping[str, Any], gate: Mapping[str, Any]) -> tuple[str, bool, List[str]]:
     """Return ``(reason_code, is_numerical_backtest_rejection, failed_checks)``."""
     results = gate.get("results")
@@ -748,10 +878,10 @@ def _classify_gate_rejection(attempt: Mapping[str, Any], gate: Mapping[str, Any]
         if ("reason" in bt_summary and "reason" in details
                 and bt_summary.get("reason") != details.get("reason")):
             return "real_backtest_validation:unverified", False, []
-        if details.get("status") == "screen_dropped" and has_run_id:
-            if "status" in bt_summary and bt_summary.get("status") != "screen_dropped":
-                return "real_backtest_validation:unverified", False, []
-            return "real_backtest_validation:screen_dropped", True, ["screen_dropped"]
+        if details.get("status") == "screen_dropped":
+            if has_run_id and _valid_screen_dropped(details, bt_summary, run_id_clean):
+                return "real_backtest_validation:screen_dropped", True, ["screen_dropped"]
+            return "real_backtest_validation:unverified", False, []
         raw_failed = details.get("failed_checks")
         all_failed = (
             [c.strip() for c in raw_failed if isinstance(c, str) and c.strip()]
@@ -804,35 +934,20 @@ def _top_reason(counts: Mapping[str, int]) -> str:
     return sorted(counts.items(), key=lambda kv: (-kv[1], kv[0]))[0][0]
 
 
-def _summarize_demand(row: Mapping[str, Any], *, tenant_id: str, persona_id: str,
-                      latest_day: date, ref_day: date, ref_time: datetime,
-                      now: Optional[datetime], primary: bool, base_span: int,
-                      trace_approved: bool = False,
-                      approved_trace_ids: Optional[set[str]] = None,
-                      has_packet_search: bool = True,
-                      packet_age: int = 0,
-                      snapshot_at: Optional[datetime] = None) -> tuple[Optional[str], Dict[str, Any]]:
-    """Summarize verified paper gate receipts for one open demand without copying foreign fields."""
-    ref_time = _utc(ref_time)
-    now = _utc(now) if now is not None else None
-    snapshot_at = _utc(snapshot_at) if snapshot_at is not None else None
+def _extract_demand_attempts(row: Mapping[str, Any], *, tenant_id: str, persona_id: str,
+                             latest_day: date, ref_day: date,
+                             now: Optional[datetime],
+                             snapshot_at: Optional[datetime]) -> tuple[Optional[str], Dict[str, Any]]:
+    """Validate and extract scoped attempt receipts for one open demand without cross-scope leaks."""
     did = row["demand_id"]
     created_at = _parse_utc_time(row["created_at"])
-    expires_at = _parse_utc_time(row["expires_at"])
-    assert created_at is not None and expires_at is not None
-    is_expired = expires_at <= ref_time
-    ts_raw = _dict(row.get("discovery")).get("template_search")
-    has_search = isinstance(ts_raw, dict)
-    ts = ts_raw if has_search else {}
-    attempts_raw = ts.get("attempts")
+    assert created_at is not None
+    ts = _dict(row.get("discovery")).get("template_search")
+    ts_dict = ts if isinstance(ts, dict) else {}
+    attempts_raw = ts_dict.get("attempts")
     if attempts_raw is not None and not isinstance(attempts_raw, dict):
         return "unreadable:open_demands_payload_invalid", {}
     attempts = attempts_raw if isinstance(attempts_raw, dict) else {}
-    search_reason = _typed_search_reason(ts.get("reason"), has_search=has_search)
-    excluded_by_reason = {
-        str(k): v for k, v in _dict(ts.get("excluded_by_reason")).items()
-        if isinstance(k, str) and isinstance(v, int) and not isinstance(v, bool) and v >= 0
-    }
 
     # Fail closed before processing any attempt if cross-scope data appears anywhere in attempts.
     for attempt in attempts.values():
@@ -849,7 +964,6 @@ def _summarize_demand(row: Mapping[str, Any], *, tenant_id: str, persona_id: str
     reused_total = 0
     reused_latest = 0
     unverified_attempts = 0
-    duplicate_attempts = 0
     verified_fresh: List[tuple[date, datetime, str, Dict[str, Any], Dict[str, Any], bool]] = []
 
     for aid, attempt in attempts.items():
@@ -940,10 +1054,110 @@ def _summarize_demand(row: Mapping[str, Any], *, tenant_id: str, persona_id: str
             continue
         verified_fresh.append((eval_day, gate_ts, aid, attempt, gate, used_legacy_date))
 
-    verified_fresh.sort(key=lambda item: (item[0], item[1], item[2]))
-    seen_templates = set()
-    seen_gate_runs = set()
+    return None, {
+        "reused_total": reused_total,
+        "reused_latest": reused_latest,
+        "unverified_attempts": unverified_attempts,
+        "verified_fresh": verified_fresh,
+    }
+
+
+def _deduplicate_owner_attempts(extracted_by_demand: Mapping[str, Dict[str, Any]]) -> Dict[str, Dict[str, Any]]:
+    """Enforce distinct gate_run_id and backtest_run_id across all owner demands, order-independently."""
+    resolved: Dict[str, Dict[str, Any]] = {
+        sid: {
+            "accepted_admitted": [],
+            "accepted_rejected": [],
+            "duplicate_attempts": 0,
+            "unverified_attempts": data["unverified_attempts"],
+            "reused_total": data["reused_total"],
+            "reused_latest": data["reused_latest"],
+        }
+        for sid, data in extracted_by_demand.items()
+    }
+    global_entries: List[tuple[date, datetime, str, str, Dict[str, Any], Dict[str, Any], bool]] = []
+    for sid, data in extracted_by_demand.items():
+        for eval_day, gate_ts, aid, attempt, gate, used_legacy_date in data["verified_fresh"]:
+            global_entries.append((eval_day, gate_ts, sid, aid, attempt, gate, used_legacy_date))
+    global_entries.sort(key=lambda item: (item[0], item[1], item[2], item[3]))
+
+    seen_templates: Dict[str, set[str]] = {sid: set() for sid in extracted_by_demand}
+    seen_gate_runs: set[str] = set()
     seen_backtest_runs: set[str] = set()
+
+    for eval_day, gate_ts, sid, aid, attempt, gate, used_legacy_date in global_entries:
+        tid = attempt["template_id"].strip()
+        gid = gate["gate_run_id"].strip()
+        if tid in seen_templates[sid] or gid in seen_gate_runs:
+            resolved[sid]["duplicate_attempts"] += 1
+            continue
+        bt_run_id = _rbv_backtest_run_id(gate)
+        if attempt.get("status") == "admitted":
+            if bt_run_id and bt_run_id in seen_backtest_runs:
+                resolved[sid]["duplicate_attempts"] += 1
+                continue
+            seen_templates[sid].add(tid)
+            seen_gate_runs.add(gid)
+            if bt_run_id:
+                seen_backtest_runs.add(bt_run_id)
+            resolved[sid]["accepted_admitted"].append((eval_day, aid, attempt))
+            continue
+        reason_code, is_numerical, failed_checks = _classify_gate_rejection(attempt, gate)
+        if reason_code in ("real_backtest_validation:unverified", "gate_results_missing"):
+            resolved[sid]["unverified_attempts"] += 1
+            continue
+        if is_numerical and bt_run_id and bt_run_id in seen_backtest_runs:
+            resolved[sid]["duplicate_attempts"] += 1
+            continue
+        seen_templates[sid].add(tid)
+        seen_gate_runs.add(gid)
+        if bt_run_id:
+            seen_backtest_runs.add(bt_run_id)
+        resolved[sid]["accepted_rejected"].append(
+            (eval_day, gate_ts, aid, attempt, gate, used_legacy_date, reason_code, is_numerical, failed_checks)
+        )
+    return resolved
+
+
+def _summarize_demand(row: Mapping[str, Any], *, tenant_id: str, persona_id: str,
+                      latest_day: date, ref_day: date, ref_time: datetime,
+                      now: Optional[datetime], primary: bool, base_span: int,
+                      trace_approved: bool = False,
+                      approved_trace_ids: Optional[set[str]] = None,
+                      has_packet_search: bool = True,
+                      packet_age: int = 0,
+                      snapshot_at: Optional[datetime] = None,
+                      resolved: Optional[Dict[str, Any]] = None) -> tuple[Optional[str], Dict[str, Any]]:
+    """Summarize verified paper gate receipts for one open demand without copying foreign fields."""
+    ref_time = _utc(ref_time)
+    now = _utc(now) if now is not None else None
+    snapshot_at = _utc(snapshot_at) if snapshot_at is not None else None
+    did = row["demand_id"]
+    created_at = _parse_utc_time(row["created_at"])
+    expires_at = _parse_utc_time(row["expires_at"])
+    assert created_at is not None and expires_at is not None
+    is_expired = expires_at <= ref_time
+    ts_raw = _dict(row.get("discovery")).get("template_search")
+    has_search = isinstance(ts_raw, dict)
+    ts = ts_raw if has_search else {}
+    search_reason = _typed_search_reason(ts.get("reason"), has_search=has_search)
+    excluded_by_reason = {
+        str(k): v for k, v in _dict(ts.get("excluded_by_reason")).items()
+        if isinstance(k, str) and isinstance(v, int) and not isinstance(v, bool) and v >= 0
+    }
+    if resolved is None:
+        err, extracted = _extract_demand_attempts(
+            row, tenant_id=tenant_id, persona_id=persona_id,
+            latest_day=latest_day, ref_day=ref_day, now=now, snapshot_at=snapshot_at,
+        )
+        if err:
+            return err, {}
+        resolved = _deduplicate_owner_attempts({did: extracted})[did]
+
+    reused_total = resolved["reused_total"]
+    reused_latest = resolved["reused_latest"]
+    unverified_attempts = resolved["unverified_attempts"]
+    duplicate_attempts = resolved["duplicate_attempts"]
     fresh_total = 0
     fresh_latest = 0
     fresh_window = 0
@@ -959,40 +1173,22 @@ def _summarize_demand(row: Mapping[str, Any], *, tenant_id: str, persona_id: str
     last_qualifying_evidence: Optional[Dict[str, Any]] = None
     last_non_numerical_evidence: Optional[Dict[str, Any]] = None
 
-    for attempt_day, _gate_ts, aid, attempt, gate, used_legacy_date in verified_fresh:
+    for attempt_day, aid, attempt in resolved["accepted_admitted"]:
+        if _dict(attempt.get("registration")).get("status") == "approved":
+            in_trace = (aid in approved_trace_ids) if approved_trace_ids is not None else trace_approved
+            if not in_trace:
+                admitted_approved_missing_trace = True
+        else:
+            admitted_unregistered += 1
+            if first_admitted_day is None or attempt_day < first_admitted_day:
+                first_admitted_day = attempt_day
+            if attempt.get("registration_error"):
+                registration_error = _head(attempt.get("registration_error"))
+
+    for (attempt_day, _gate_ts, aid, attempt, gate, used_legacy_date,
+         reason_code, is_numerical, failed_checks) in resolved["accepted_rejected"]:
         tid = attempt["template_id"].strip()
         gid = gate["gate_run_id"].strip()
-        if tid in seen_templates or gid in seen_gate_runs:
-            duplicate_attempts += 1
-            continue
-        bt_run_id = _rbv_backtest_run_id(gate)
-        if attempt.get("status") == "admitted":
-            seen_templates.add(tid)
-            seen_gate_runs.add(gid)
-            if bt_run_id:
-                seen_backtest_runs.add(bt_run_id)
-            if _dict(attempt.get("registration")).get("status") == "approved":
-                in_trace = (aid in approved_trace_ids) if approved_trace_ids is not None else trace_approved
-                if not in_trace:
-                    admitted_approved_missing_trace = True
-            else:
-                admitted_unregistered += 1
-                if first_admitted_day is None or attempt_day < first_admitted_day:
-                    first_admitted_day = attempt_day
-                if attempt.get("registration_error"):
-                    registration_error = _head(attempt.get("registration_error"))
-            continue
-        reason_code, is_numerical, failed_checks = _classify_gate_rejection(attempt, gate)
-        if reason_code in ("real_backtest_validation:unverified", "gate_results_missing"):
-            unverified_attempts += 1
-            continue
-        if is_numerical and bt_run_id and bt_run_id in seen_backtest_runs:
-            duplicate_attempts += 1
-            continue
-        seen_templates.add(tid)
-        seen_gate_runs.add(gid)
-        if bt_run_id:
-            seen_backtest_runs.add(bt_run_id)
         rejected_by_reason[reason_code] = rejected_by_reason.get(reason_code, 0) + 1
         compact = {
             "attempt_id": aid,
@@ -1342,6 +1538,43 @@ def _merge_base_demands(demand: str, latest_open_demands: List[str],
     )
 
 
+def _is_act_created_sibling(sid: str, row: Mapping[str, Any], *, latest: Mapping[str, Any],
+                            prior_open_demands: set[str], snapshot_at: Optional[datetime],
+                            now: Optional[datetime]) -> bool:
+    """Return True only when ``sid`` was newly created by ``latest`` cycle's Act phase."""
+    if sid in prior_open_demands:
+        return False
+    pool = latest["pool"]
+    if "persona_id" in pool and pool.get("persona_id") != latest["persona_id"]:
+        return False
+    if "tenant_id" in pool and pool.get("tenant_id") != latest.get("tenant_id"):
+        return False
+    trace = _orient(latest).get("registration_trace")
+    if trace is not None:
+        if (not isinstance(trace, dict) or trace.get("error")
+                or not latest.get("tenant_id") or latest["tenant_id"] != trace.get("tenant_id")
+                or pool.get("persona_id") != latest["persona_id"]):
+            return False
+    if _dict(pool.get("decide")).get("kind") != "open_demand":
+        return False
+    if not any(
+        r.get("route") == "research:persona-demands" and r.get("demand_id") == sid and r.get("created") is True
+        for r in _receipts(latest)
+    ):
+        return False
+    created_at = _parse_utc_time(row.get("created_at"))
+    if created_at is None:
+        return False
+    cycle_at = _utc(latest["at"])
+    if created_at < cycle_at - CLOCK_SKEW or created_at > cycle_at + timedelta(hours=24):
+        return False
+    if snapshot_at is not None and created_at > snapshot_at + CLOCK_SKEW:
+        return False
+    if now is not None and created_at > now + CLOCK_SKEW:
+        return False
+    return True
+
+
 def _apply_owner_evidence(open_demands: Dict[str, Dict[str, Any]],
                           latest_open_demands: List[str], *, demand: str,
                           demand_bases: Mapping[str, Dict[str, Any]],
@@ -1353,7 +1586,8 @@ def _apply_owner_evidence(open_demands: Dict[str, Dict[str, Any]],
                           now: Optional[datetime],
                           snapshot_at: Optional[datetime] = None,
                           cycle_stale: bool = False,
-                          stale_days: int = 0) -> tuple[
+                          stale_days: int = 0,
+                          prior_open_demands: Optional[set[str]] = None) -> tuple[
                               Dict[str, Any], Dict[str, Any], Dict[str, Dict[str, Any]],
                               Dict[str, Dict[str, Any]], Dict[str, Dict[str, Any]], List[str]]:
     """Refine ``registered`` and ``search_attempted`` using scoped Research owner evidence without suppressing stalls."""
@@ -1361,6 +1595,7 @@ def _apply_owner_evidence(open_demands: Dict[str, Dict[str, Any]],
     latest_day = latest["day"]
     ref_day = latest_day
     ref_time = now if now is not None else latest["at"]
+    prior_demands = set(latest_open_demands) if prior_open_demands is None else prior_open_demands
     primary_base = demand_bases[demand]
     keep = {k: primary_base["values"][k] for k in ("demand_id", "attempts", "action")
             if k in primary_base["values"]}
@@ -1372,12 +1607,26 @@ def _apply_owner_evidence(open_demands: Dict[str, Dict[str, Any]],
         if sid != demand and sid not in ordered_demands:
             ordered_demands.append(sid)
 
-    # Pre-initialize every open ID before parsing any owner receipt so a corrupt row never drops sibling reporting.
+    # Pre-initialize every open ID and pre-extract valid owner demands before global dedup
+    # so a corrupt row never drops sibling reporting or poisons cross-demand dedup.
     effective_search_stages: Dict[str, Dict[str, Any]] = {
         sid: demand_search_stages[sid] if sid in demand_search_stages
         else _search_attempted(sid, [], 0, ref=ref, cycle_stale=cycle_stale, stale_days=stale_days)
         for sid in ordered_demands
     }
+    extract_errors: Dict[str, str] = {}
+    extracted_by_demand: Dict[str, Dict[str, Any]] = {}
+    for sid in sorted(open_demands):
+        err, extracted = _extract_demand_attempts(
+            open_demands[sid], tenant_id=tenant_id, persona_id=persona_id,
+            latest_day=latest_day, ref_day=ref_day, now=now, snapshot_at=snapshot_at,
+        )
+        if err:
+            extract_errors[sid] = err
+        else:
+            extracted_by_demand[sid] = extracted
+    deduped_by_demand = _deduplicate_owner_attempts(extracted_by_demand)
+
     demand_base_stages: Dict[str, Dict[str, Any]] = dict(demand_bases)
     demand_summaries: Dict[str, Dict[str, Any]] = {}
     all_summaries: List[Dict[str, Any]] = []
@@ -1396,11 +1645,31 @@ def _apply_owner_evidence(open_demands: Dict[str, Dict[str, Any]],
                 "reused_latest": 0, "reused_total": 0, "rejected_by_reason": {}, "last_evidence": None,
             })
             continue
-        base_stage = demand_bases[sid] if sid in demand_bases else _registered([latest], sid, [], 0)
+        if sid in demand_bases:
+            base_stage = demand_bases[sid]
+            has_packet_search = bool(demand_searches.get(sid))
+        elif _is_act_created_sibling(
+            sid, open_demands[sid], latest=latest, prior_open_demands=prior_demands,
+            snapshot_at=snapshot_at, now=now,
+        ):
+            act_searches = _discoveries([latest], sid)
+            effective_search_stages[sid] = _search_attempted(
+                sid, act_searches, 0, ref=latest["ref"], cycle_stale=cycle_stale, stale_days=stale_days)
+            base_stage = _stage(
+                "registered", "pending", "search_only", latest["ref"],
+                demand_id=sid, attempts=[], weekday_cycles=0, budget=SAME_OUTCOME_BUDGET_CYCLES,
+            )
+            has_packet_search = bool(act_searches)
+        else:
+            base_stage = _registered([latest], sid, [], 0)
+            has_packet_search = bool(demand_searches.get(sid))
         demand_base_stages[sid] = base_stage
         for vref in base_stage["values"].get("visible_refs", []):
             if vref not in merged_visible_refs:
                 merged_visible_refs.append(vref)
+        if sid in extract_errors:
+            verdicts[sid] = ("failed", extract_errors[sid], 0)
+            continue
         b_code, _ = _base_reg_info(base_stage)
         b_span = _int_value(base_stage["values"].get("weekday_cycles"))
         approved_trace_ids = {
@@ -1413,9 +1682,10 @@ def _apply_owner_evidence(open_demands: Dict[str, Dict[str, Any]],
             primary=is_primary, base_span=b_span,
             trace_approved=(b_code == "approved"),
             approved_trace_ids=approved_trace_ids,
-            has_packet_search=bool(demand_searches.get(sid)),
+            has_packet_search=has_packet_search,
             packet_age=demand_ages.get(sid, 0),
             snapshot_at=snapshot_at,
+            resolved=deduped_by_demand[sid],
         )
         if err:
             verdicts[sid] = ("failed", err, 0)
@@ -1580,8 +1850,15 @@ def _admit_key(receipt: Optional[Mapping[str, Any]]) -> str:
 
 def _admitted(episode, candidate_stage, operator_stage, ref) -> Dict[str, Any]:
     """Only a persona:strategy-pool/decisions receipt with action admit and status applied is an admission."""
+    if not episode or any(c.get("scope_mismatch") for c in episode):
+        return _stage("admitted", "pending", "not_reached", ref)
+    latest = episode[-1]
+    latest_tenant = latest.get("tenant_id")
+    latest_persona = latest.get("persona_id")
     applied = None
     for cycle in episode:
+        if cycle.get("tenant_id") != latest_tenant or cycle.get("persona_id") != latest_persona:
+            continue
         receipt = _route(cycle, ADMIT_ROUTE)
         if receipt and receipt.get("action") == "admit" and receipt.get("status") == "applied":
             applied = (cycle, receipt)
@@ -1594,7 +1871,6 @@ def _admitted(episode, candidate_stage, operator_stage, ref) -> Dict[str, Any]:
             return _stage("admitted", "failed", "admission_candidate_mismatch", cycle["ref"])
         return _stage("admitted", "passed", "admission_applied", cycle["ref"], candidate_ref=member,
                       pool_version=receipt.get("pool_version"), consultation_memo_id=receipt.get("consultation_memo_id"))
-    latest = episode[-1]
     receipt = _route(latest, ADMIT_ROUTE)
     if receipt and receipt.get("action") == "admit":
         keys = [_admit_key(_route(c, ADMIT_ROUTE)) for c in episode]
@@ -1747,6 +2023,10 @@ def judge(packets: Any, fetch_history: Callable[[str], Any], bindings: Any, now:
     for pid in ids:
         cycles = persona_cycles(rows, pid)
         if not cycles:
+            continue
+        if _cycles_scope_mismatch(pid, cycles):
+            judged.append(judge_persona(pid, cycles, None, bindings, fetch_decision,
+                                        fetch_detail=fetch_detail, now=now))
             continue
         status = cycles[-1]["pool"].get("status")
         if status == "skipped" or (status == "completed" and not is_short(cycles[-1])):

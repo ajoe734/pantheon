@@ -2528,3 +2528,374 @@ def test_reused_backtest_run_id_not_counted_twice_and_matching_refs_accepted():
     assert r_ok["verdict"] == "pending"
     ev_ok = stage(r_ok, "p1", "registered")["values"]["owner_evidence"]
     assert (ev_ok["fresh_total"], ev_ok["fresh_latest"], ev_ok["duplicate_attempts"]) == (2, 2, 0)
+
+
+def _screen_contribution_payload(
+    screened_run_id="bt-a1",
+    control_run_id="bt-a1-entry-only",
+    *,
+    status="screen_dropped",
+    metric="oos_sharpe",
+    screened_value=0.10,
+    control_value=0.25,
+    required=0.05,
+    improvement=None,
+    sharpe_improvement=None,
+    boundary_symbols=("2330.TW", "2883.TW"),
+    re_registration=None,
+):
+    diff = (screened_value - control_value) if improvement is None else improvement
+    sc = {
+        "rule": "screened out-of-sample after-cost result must exceed the same entry/exit rules over the whole boundary",
+        "required_sharpe_improvement": required,
+        "boundary_symbols": list(boundary_symbols),
+        "screened_backtest_run_id": screened_run_id,
+        "control_backtest_run_id": control_run_id,
+        "comparison_metric": metric,
+        "oos_improvement": diff,
+        "status": status,
+    }
+    if metric == "oos_sharpe":
+        sc["screened_oos_sharpe"] = screened_value
+        sc["control_oos_sharpe"] = control_value
+        sc["oos_sharpe_improvement"] = diff if sharpe_improvement is None else sharpe_improvement
+    else:
+        sc["screened_oos_sharpe"] = None
+        sc["control_oos_sharpe"] = None
+        sc["screened_oos_total_return"] = screened_value
+        sc["control_oos_total_return"] = control_value
+        sc["oos_sharpe_improvement"] = sharpe_improvement
+    if re_registration is not None:
+        sc["re_registration"] = re_registration
+    return sc
+
+
+def _screen_dropped_attempt(
+    aid="a1",
+    tid="t:1",
+    did="rd-1",
+    *,
+    day="2026-12-25",
+    run_id="bt-a1",
+    screen_contribution=None,
+    include_screen_contribution=True,
+    summary_screen_contribution=None,
+    include_summary_sc=False,
+):
+    att = _fresh_attempt(
+        aid, tid, did, day=day, backtest_run_id=run_id,
+        rbv_status="screen_dropped", checks=False, failed_checks=None,
+    )
+    if include_screen_contribution and screen_contribution is not None:
+        att["gate"]["results"][0]["details"]["screen_contribution"] = screen_contribution
+    if include_summary_sc:
+        att["gate"]["metadata"] = {
+            "source_task_id": did,
+            "passed_all_required": False,
+            "backtest_summary": {
+                "backtest_run_id": run_id,
+                "status": "screen_dropped",
+                "screen_contribution": summary_screen_contribution,
+            },
+        }
+    return att
+
+
+def test_cross_tenant_applied_packet_fails_closed_without_false_pass_or_leak():
+    # Exact Codex R5 replay 1: Dec 8 applied packet moved to t2 (both packet and trace tenant_id),
+    # followed by Dec 9 t1 packet with approved trace and decide.kind=admit_trial but no applied receipt.
+    cycles, history = candidate_cycles()
+    foreign_dec8 = json.loads(json.dumps(cycles[1]))
+    foreign_dec8["packet_id"] = "foreign-t2-dec8"
+    foreign_dec8["tenant_id"] = "t2"
+    foreign_dec8["pool_autonomy"]["orient"]["registration_trace"]["tenant_id"] = "t2"
+
+    dec9_t1 = packet(
+        "p1", "2026-12-09", count=1,
+        decide={"kind": "admit_trial", "candidate_ref": "art-1"},
+        receipts=[],
+    )
+    dec9_t1["pool_autonomy"]["orient"]["registration_trace"] = {
+        "tenant_id": "t1",
+        "demands": {"rd-1": [
+            {"status": "approved", "attempt_id": "art-1", "registry_id": "art-1", "candidate_ref": "art-1",
+             "approval_decision_id": "apv-1", "baseline_ref": "apv-1"}
+        ]},
+    }
+    binding = {"runtime_id": "rt-1", "status": "active", "artifact_id": "env-1", "artifact_version": "v7",
+               "capital_pool_id": "cp-1", "deployment_mode": "paper"}
+
+    # Dec 9 alone is pending (never passed).
+    alone = run([dec9_t1], history, bindings_body([binding]))
+    assert alone["verdict"] == "pending"
+    assert stage(alone, "p1", "admitted")["status"] == "pending"
+    assert stage(alone, "p1", "published")["status"] == "pending"
+    assert stage(alone, "p1", "running")["status"] == "pending"
+
+    # Adding t2 Dec 8 packet fails closed without leaking t2 or its packet id.
+    mixed = run([foreign_dec8, dec9_t1], history, bindings_body([binding]))
+    assert mixed["verdict"] == "failed" and mixed["failed_personas"] == ["p1"]
+    assert stage(mixed, "p1", "registered")["status"] == "failed"
+    assert stage(mixed, "p1", "registered")["reason"] == "unreadable:registration_identity_mismatch"
+    for downstream in ("candidate_visible", "consultation", "operator_decision", "admitted", "published", "running"):
+        assert stage(mixed, "p1", downstream)["status"] == "pending", downstream
+        assert stage(mixed, "p1", downstream)["reason"] == "not_reached", downstream
+    assert "t2" not in json.dumps(mixed)
+    assert "foreign-t2-dec8" not in json.dumps(mixed)
+    assert "t2" not in probe.render(mixed)
+    assert "foreign-t2-dec8" not in probe.render(mixed)
+
+    # Same-day shadowed foreign packet must also fail closed without leak.
+    shadowed = json.loads(json.dumps(dec9_t1))
+    shadowed["packet_id"] = "foreign-shadowed-t2"
+    shadowed["tenant_id"] = "t2"
+    shadowed["producer"]["cron_run_at_ms"] -= 60_000
+    shadowed["pool_autonomy"]["orient"]["registration_trace"]["tenant_id"] = "t2"
+    r_shadowed = run([shadowed, dec9_t1], history, bindings_body([binding]))
+    assert r_shadowed["verdict"] == "failed" and r_shadowed["failed_personas"] == ["p1"]
+    assert stage(r_shadowed, "p1", "registered")["reason"] == "unreadable:registration_identity_mismatch"
+    assert "foreign-shadowed-t2" not in json.dumps(r_shadowed)
+    assert "t2" not in json.dumps(r_shadowed)
+
+    # Foreign non-short packet cannot hide persona in out_of_scope.
+    foreign_skip = packet("p1", "2026-12-09", short=(), demands=(), members=2)
+    foreign_skip["packet_id"] = "foreign-skip-t2"
+    foreign_skip["tenant_id"] = "t2"
+    r_out = run([cycles[1], foreign_skip], history, bindings_body([binding]))
+    assert r_out["verdict"] == "failed" and r_out["failed_personas"] == ["p1"]
+    assert r_out["out_of_scope"] == []
+    assert "foreign-skip-t2" not in json.dumps(r_out)
+    assert "t2" not in json.dumps(r_out)
+
+    # Corrupt registration_trace must not pass admitted/published/running from prior applied packet.
+    corrupt_dec9 = json.loads(json.dumps(dec9_t1))
+    corrupt_dec9["pool_autonomy"]["orient"]["registration_trace"]["tenant_id"] = "foreign-tenant"
+    r_corrupt = run([cycles[1], corrupt_dec9], history, bindings_body([binding]))
+    assert r_corrupt["verdict"] == "failed" and r_corrupt["failed_personas"] == ["p1"]
+    assert stage(r_corrupt, "p1", "registered")["reason"] == "unreadable:registration_identity_mismatch"
+    for downstream in ("candidate_visible", "consultation", "operator_decision", "admitted", "published", "running"):
+        assert stage(r_corrupt, "p1", downstream)["status"] == "pending", downstream
+    assert "foreign-tenant" not in json.dumps(r_corrupt)
+
+    # Positive control: consistent t1 Dec 8 + Dec 9 packets pass all 9 stages.
+    r_ok = run([cycles[1], dec9_t1], history, bindings_body([binding]))
+    assert r_ok["verdict"] == "passed"
+    assert [s["status"] for s in r_ok["personas"][0]["stages"]] == ["passed"] * 9
+
+
+@pytest.mark.parametrize("order", [("rd-1", "rd-2"), ("rd-2", "rd-1")])
+@pytest.mark.parametrize("gate2,bt2", [
+    ("gate-a1", "bt-a1"),
+    ("gate-a1", "bt-a2"),
+    ("gate-a2", "bt-a1"),
+])
+def test_cross_demand_duplicate_underlying_receipts_fail_order_independently(order, gate2, bt2):
+    # Exact Codex R5 replay 2: Dec 21/25 p1 with two demands created Dec 21 08Z, HOSTED_NOW,
+    # sharing gate_run_id and/or backtest_run_id across demands without reused_from.
+    packets = [_traced_packet("p1", d, demands=order) for d in ("2026-12-21", "2026-12-25")]
+    detail = _detail_body("p1", [
+        _demand_record("rd-1", "p1", created_at="2026-12-21T08:00:00Z", search_reason="run_time_budget_exhausted",
+                       attempts={"a1": _fresh_attempt("a1", "t:1", "rd-1", "p1", day="2026-12-25",
+                                                      gate_run_id="gate-a1", backtest_run_id="bt-a1")}),
+        _demand_record("rd-2", "p1", created_at="2026-12-21T08:00:00Z", search_reason="run_time_budget_exhausted",
+                       attempts={"a2": _fresh_attempt("a2", "t:2", "rd-2", "p1", day="2026-12-25",
+                                                      gate_run_id=gate2, backtest_run_id=bt2)}),
+    ])
+    report = _run_with_details(packets, {"p1": detail}, now=HOSTED_NOW)
+    assert report["verdict"] == "failed" and report["failed_personas"] == ["p1"]
+    by_id = {d["demand_id"]: d for d in stage(report, "p1", "registered")["values"]["open_demands"]}
+    assert sum(d["fresh_total"] for d in by_id.values()) == 1
+    assert (by_id["rd-1"]["fresh_total"], by_id["rd-1"]["duplicate_attempts"]) == (1, 0)
+    assert (by_id["rd-2"]["fresh_total"], by_id["rd-2"]["duplicate_attempts"]) == (0, 1)
+
+
+@pytest.mark.parametrize("order", [("rd-1", "rd-2"), ("rd-2", "rd-1")])
+def test_cross_demand_distinct_underlying_receipts_stay_pending(order):
+    packets = [_traced_packet("p1", d, demands=order) for d in ("2026-12-21", "2026-12-25")]
+    detail = _detail_body("p1", [
+        _demand_record("rd-1", "p1", created_at="2026-12-21T08:00:00Z", search_reason="run_time_budget_exhausted",
+                       attempts={"a1": _fresh_attempt("a1", "t:1", "rd-1", "p1", day="2026-12-25",
+                                                      gate_run_id="gate-a1", backtest_run_id="bt-a1")}),
+        _demand_record("rd-2", "p1", created_at="2026-12-21T08:00:00Z", search_reason="run_time_budget_exhausted",
+                       attempts={"a2": _fresh_attempt("a2", "t:2", "rd-2", "p1", day="2026-12-25",
+                                                      gate_run_id="gate-a2", backtest_run_id="bt-a2")}),
+    ])
+    report = _run_with_details(packets, {"p1": detail}, now=HOSTED_NOW)
+    assert report["verdict"] == "pending" and report["failed_personas"] == []
+    by_id = {d["demand_id"]: d for d in stage(report, "p1", "registered")["values"]["open_demands"]}
+    assert (by_id["rd-1"]["fresh_total"], by_id["rd-1"]["duplicate_attempts"]) == (1, 0)
+    assert (by_id["rd-2"]["fresh_total"], by_id["rd-2"]["duplicate_attempts"]) == (1, 0)
+
+
+@pytest.mark.parametrize("case,attempt", [
+    ("missing_screen_contribution", _screen_dropped_attempt(include_screen_contribution=False)),
+    ("contributes_other_run", _screen_dropped_attempt(
+        screen_contribution={"status": "contributes", "screened_backtest_run_id": "other"},
+    )),
+    ("mismatched_screened_run_id", _screen_dropped_attempt(
+        screen_contribution=_screen_contribution_payload(screened_run_id="bt-other"),
+    )),
+    ("missing_control_run_id", _screen_dropped_attempt(
+        screen_contribution=_screen_contribution_payload(control_run_id=""),
+    )),
+    ("identical_control_run_id", _screen_dropped_attempt(
+        screen_contribution=_screen_contribution_payload(control_run_id="bt-a1"),
+    )),
+    ("improvement_exceeds_required", _screen_dropped_attempt(
+        screen_contribution=_screen_contribution_payload(screened_value=0.40, control_value=0.25, required=0.05),
+    )),
+    ("arithmetic_mismatch", _screen_dropped_attempt(
+        screen_contribution=_screen_contribution_payload(screened_value=0.10, control_value=0.25, improvement=0.01),
+    )),
+    ("bool_metric_value", _screen_dropped_attempt(
+        screen_contribution=_screen_contribution_payload(screened_value=False, control_value=0.25, improvement=-0.25),
+    )),
+    ("nan_metric_value", _screen_dropped_attempt(
+        screen_contribution=_screen_contribution_payload(screened_value=float("nan"), control_value=0.25, improvement=0.0),
+    )),
+    ("contradictory_summary_screen_contribution", _screen_dropped_attempt(
+        screen_contribution=_screen_contribution_payload(),
+        summary_screen_contribution=_screen_contribution_payload(status="contributes"),
+        include_summary_sc=True,
+    )),
+    ("total_return_positive_improvement", _screen_dropped_attempt(
+        screen_contribution=_screen_contribution_payload(
+            metric="oos_total_return", screened_value=0.05, control_value=0.02,
+        ),
+    )),
+    ("re_registration_wrong_flag", _screen_dropped_attempt(
+        screen_contribution=_screen_contribution_payload(
+            re_registration={"screen_dropped": False, "backtest_run_id": "bt-a1-entry-only"},
+        ),
+    )),
+])
+def test_screen_dropped_rejects_missing_or_contradictory_evidence(case, attempt):
+    packets = [_traced_packet("p1", d) for d in ("2026-12-21", "2026-12-25")]
+    detail = _detail_body("p1", [_demand_record(
+        "rd-1", "p1", created_at="2026-12-21T08:00:00Z", search_reason="run_time_budget_exhausted",
+        attempts={"a1": attempt},
+    )])
+    report = _run_with_details(packets, {"p1": detail}, now=HOSTED_NOW)
+    reg = stage(report, "p1", "registered")
+    assert report["verdict"] == "failed", (case, reg)
+    assert reg["status"] == "failed" and reg["reason"] == "stalled:search_only", (case, reg)
+    ev = reg["values"]["owner_evidence"]
+    assert ev["fresh_total"] == 0 and ev["unverified_attempts"] == 1, (case, ev)
+
+
+def test_screen_dropped_accepts_genuine_sharpe_and_total_return_controls():
+    packets = [_traced_packet("p1", d) for d in ("2026-12-21", "2026-12-25")]
+
+    sc_sharpe = _screen_contribution_payload(
+        metric="oos_sharpe", screened_value=0.10, control_value=0.25, required=0.05,
+        re_registration={"candidate_kind": "entry_only", "screen_dropped": True, "backtest_run_id": "bt-a1-entry-only"},
+    )
+    att_sharpe = _screen_dropped_attempt(
+        screen_contribution=sc_sharpe, summary_screen_contribution=sc_sharpe, include_summary_sc=True,
+    )
+    r_sharpe = _run_with_details(
+        packets,
+        {"p1": _detail_body("p1", [_demand_record(
+            "rd-1", "p1", created_at="2026-12-21T08:00:00Z", search_reason="run_time_budget_exhausted",
+            attempts={"a1": att_sharpe},
+        )])},
+        now=HOSTED_NOW,
+    )
+    assert r_sharpe["verdict"] == "pending" and r_sharpe["failed_personas"] == []
+    reg_s = stage(r_sharpe, "p1", "registered")
+    assert reg_s["reason"] == "evaluation_rejected:real_backtest_validation:screen_dropped"
+    assert reg_s["values"]["owner_evidence"]["fresh_total"] == 1
+
+    sc_ret = _screen_contribution_payload(
+        metric="oos_total_return", screened_value=-0.02, control_value=0.03,
+    )
+    att_ret = _screen_dropped_attempt(screen_contribution=sc_ret)
+    r_ret = _run_with_details(
+        packets,
+        {"p1": _detail_body("p1", [_demand_record(
+            "rd-1", "p1", created_at="2026-12-21T08:00:00Z", search_reason="run_time_budget_exhausted",
+            attempts={"a1": att_ret},
+        )])},
+        now=HOSTED_NOW,
+    )
+    assert r_ret["verdict"] == "pending" and r_ret["failed_personas"] == []
+    reg_r = stage(r_ret, "p1", "registered")
+    assert reg_r["reason"] == "evaluation_rejected:real_backtest_validation:screen_dropped"
+    assert reg_r["values"]["owner_evidence"]["fresh_total"] == 1
+
+
+def _act_created_packet(*, decide_kind="open_demand", receipt=None, include_rd2_in_orient=False):
+    pk = _traced_packet("p1", "2026-12-25", demands=("rd-1",))
+    if include_rd2_in_orient:
+        pk["pool_autonomy"]["orient"]["open_demands"] = ["rd-1", "rd-2"]
+    pk["pool_autonomy"]["decide"] = {"kind": decide_kind, "short_measure": "effective_bets"}
+    pk["pool_autonomy"]["act"]["receipts"] = [receipt] if receipt is not None else []
+    pk["pool_autonomy"]["act"]["discovery"] = [
+        {"demand_id": "rd-1", "matched": 0, "reason": None, "actions": []},
+        {"demand_id": "rd-2", "matched": 0, "reason": None, "actions": []},
+    ]
+    return pk
+
+
+def test_act_created_sibling_demand_correlated_inside_budget_without_weakening_trace():
+    # Exact Codex R5 replay 4: Orient has rd-1 traced only; Act creates rd-2 and discovers both.
+    pk = _act_created_packet(
+        receipt={"route": "research:persona-demands", "demand_id": "rd-2", "created": True},
+    )
+    detail = _detail_body("p1", [
+        _demand_record("rd-1", "p1", created_at="2026-12-21T08:00:00Z", search_reason="run_time_budget_exhausted",
+                       attempts={"a1": _fresh_attempt("a1", "t:1", "rd-1", "p1", day="2026-12-25")}),
+        _demand_record("rd-2", "p1", created_at="2026-12-25T10:10:32Z",
+                       search_reason="template_search_unavailable:_RetrainFailure:registry timed out",
+                       attempts={}),
+    ])
+    report = _run_with_details([pk], {"p1": detail}, now=HOSTED_NOW)
+    assert report["verdict"] == "pending" and report["failed_personas"] == []
+    assert stage(report, "p1", "search_attempted")["status"] == "passed"
+    reg = stage(report, "p1", "registered")
+    assert reg["status"] == "pending" and reg["reason"] == "evaluation_rejected:real_backtest_validation"
+    by_id = {d["demand_id"]: d for d in reg["values"]["open_demands"]}
+    assert set(by_id) == {"rd-1", "rd-2"}
+    assert by_id["rd-2"]["search_reason"] == "template_search_unavailable:registry_timeout"
+    assert "rd-2" in probe.render(report) and "registry_timeout" in probe.render(report)
+
+    # Negative controls: missing receipt / created=False / wrong decide / pre-existing / already in orient.
+    for label, bad_pk, rd2_created, rd2_expires, rd2_attempts, expected_reason in (
+        ("missing_receipt",
+         _act_created_packet(receipt=None),
+         "2026-12-25T10:10:32Z", "2027-01-07T10:00:00Z", {}, "unreadable:registration_identity_mismatch"),
+        ("created_false",
+         _act_created_packet(receipt={"route": "research:persona-demands", "demand_id": "rd-2", "created": False}),
+         "2026-12-25T10:10:32Z", "2027-01-07T10:00:00Z", {}, "unreadable:registration_identity_mismatch"),
+        ("decide_not_open_demand",
+         _act_created_packet(decide_kind="no_action",
+                             receipt={"route": "research:persona-demands", "demand_id": "rd-2", "created": True}),
+         "2026-12-25T10:10:32Z", "2027-01-07T10:00:00Z", {}, "unreadable:registration_identity_mismatch"),
+        ("pre_existing_created_at",
+         _act_created_packet(receipt={"route": "research:persona-demands", "demand_id": "rd-2", "created": True}),
+         "2026-12-21T08:00:00Z", "2027-01-07T10:00:00Z", {}, "unreadable:registration_identity_mismatch"),
+        ("present_in_orient_without_trace",
+         _act_created_packet(receipt={"route": "research:persona-demands", "demand_id": "rd-2", "created": True},
+                             include_rd2_in_orient=True),
+         "2026-12-25T10:10:32Z", "2027-01-07T10:00:00Z", {}, "unreadable:registration_identity_mismatch"),
+        ("act_created_claims_untraced_approval",
+         _act_created_packet(receipt={"route": "research:persona-demands", "demand_id": "rd-2", "created": True}),
+         "2026-12-25T10:10:32Z", "2027-01-07T10:00:00Z",
+         {"art-2": _fresh_attempt("art-2", "t:2", "rd-2", "p1", day="2026-12-25",
+                                  status="admitted", registration={"status": "approved"})},
+         "unreadable:registration_readback"),
+        ("act_created_expired",
+         _act_created_packet(receipt={"route": "research:persona-demands", "demand_id": "rd-2", "created": True}),
+         "2026-12-25T10:10:32Z", "2026-12-25T11:00:00Z", {}, "stalled:secondary_demand:rd-2:expired"),
+    ):
+        bad_detail = _detail_body("p1", [
+            _demand_record("rd-1", "p1", created_at="2026-12-21T08:00:00Z", search_reason="run_time_budget_exhausted",
+                           attempts={"a1": _fresh_attempt("a1", "t:1", "rd-1", "p1", day="2026-12-25")}),
+            _demand_record("rd-2", "p1", created_at=rd2_created, expires_at=rd2_expires,
+                           search_reason="template_search_unavailable:_RetrainFailure:registry timed out",
+                           attempts=rd2_attempts),
+        ])
+        bad_report = _run_with_details([bad_pk], {"p1": bad_detail}, now=HOSTED_NOW)
+        bad_reg = stage(bad_report, "p1", "registered")
+        assert bad_report["verdict"] == "failed", (label, bad_reg)
+        assert bad_reg["status"] == "failed" and bad_reg["reason"] == expected_reason, (label, bad_reg)
