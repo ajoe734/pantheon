@@ -1,0 +1,55 @@
+{
+  "schema_version": 1,
+  "shared_issue": "dev-steady-restart-loop",
+  "task_id": "DEV-FIX-0C8804CE2FFDCE85",
+  "recorded_at_utc": "2026-12-27T19:54:09Z",
+  "canonical_task_evidence": {
+    "path": "docs/deployment/evidence/DEV-FIX-0C8804CE2FFDCE85/evidence.json",
+    "sha256": "4133e9d6bbf425f8c8f72c544b201b67783bc887e554a21040256cbdf7dfad91"
+  },
+  "originating_task": {
+    "task_id": "OPS-MGMT-CROSS-PAGE-INVARIANT-PROBE-20261226",
+    "pr": 9434,
+    "merge_commit": "f4272c0db8172c3a1569a8ea9e08d1e9d7375c94",
+    "touched_by_this_task": false
+  },
+  "incident_summary": {
+    "workflow": "nonprod-deploy.yml",
+    "run_id": 52098489825,
+    "attempt": 1,
+    "job_id": 161093658339,
+    "artifact_id": 17975240135,
+    "artifact_sha256": "d5c321158437122fa1b419bf1665bc46a19c980972fea9c64a69ddc30f5cbdff",
+    "failed_step": 27,
+    "exit_code": 76,
+    "affected_service": "openclaw-gateway",
+    "reason": "oom-killed",
+    "detail": "Child-process cgroup OOM killed a child while PID 1 stayed running (restart_count=0, State.OOMKilled=true) across 94s gap; 58/62 running nominal, 3 exited one-shot."
+  },
+  "deploy_and_repo_status": {
+    "snapshot_at_utc": "2026-12-27T19:54:09Z",
+    "origin_dev_sha": "f0e1576d4ed4b2dbc4694beac03359e555eb188b",
+    "newer_completed_runs": [
+      {"run_id": 52115169118, "conclusion": "success", "backend_sha": "b9672a7477c6f9f4eabbe8cbcb8bbcc8c2ca300a", "steady_service_restart_loop": {}, "mem_limit": "1280m"},
+      {"run_id": 52143275687, "conclusion": "success", "backend_sha": "1c0f69fc9c6f1869e6a21709be0df7bd716d3bf7", "artifact_id": 17991682265, "artifact_sha256": "fe60075aa472e2352d87326f99b8522914098b2291bae3f88b3cedcd5097b930", "steady_service_restart_loop": {}, "mem_limit": "1280m"}
+    ],
+    "in_progress_run": {"run_id": 52153219426, "backend_sha": "5315764898cc80fc6b2aff7c9a87c3c23392d626", "mem_limit": "1280m"},
+    "symptom_recurred_in_newer_completed_runs": false,
+    "config_defect_still_present_on_origin_dev": true,
+    "fixed_on_task_branch": true
+  },
+  "fix_summary": {
+    "env_var": "DEV_MEM_LIMIT_OPENCLAW_GATEWAY",
+    "change": "1280m -> 2g (+768 MiB; 1.93x post-PR-#9317 max peak 1058.55 MiB in Run 51905079269; effective root sum 88832 MiB = 2.77x 32086 MiB host)",
+    "steady_check_relaxed": false,
+    "hosted_mutated": false,
+    "manifest_sync_required": false
+  },
+  "isolated_reproduction_summary": "Three disposable-container cases (scripts/disposable_container.py, python:3.11-slim, network=none): 64m child OOM reproduced exit 76 oom-killed (restart_count=0); 256m control exited 0; restart-policy loop exited 76 restarting. 0 containers left.",
+  "ci_return_summary": "PR #9439 (prior Codex2-approved head ffd0ed1b27) failed Branch CI Gate run 52154777463 job 161277723842 (Test sweep shard 1) solely on an unrelated 600s timeout in scripts/test_dev_tw_market_refresh.py (332/333 passed; RC1 timing residual routed to market-data owner alongside PR #9427). Merged origin/dev (f0e1576d4ed4b2dbc4694beac03359e555eb188b) cleanly with functional diff unchanged from ffd0ed1b27.",
+  "residual_findings_summary": "See canonical task evidence for paper-signal-producer (100% peak, max_events=23), strategy-distillation-worker (94.1%), source-ingest-scheduler (84.8%), non-blocking advisories docker_build_cache_cap / persona_agent_model_chain, and unrelated CI shard-1 timeout in scripts/test_dev_tw_market_refresh.py (run 52154777463 job 161277723842).",
+  "handoff_for_originating_task": {
+    "task_id": "OPS-MGMT-CROSS-PAGE-INVARIANT-PROBE-20261226",
+    "instruction": "Retain PR #9434 (merge f4272c0db8172c3a1569a8ea9e08d1e9d7375c94) untouched. After DEV-FIX-0C8804CE2FFDCE85 merges to dev and enters the next dev release cut, resume the hosted verdict on that release."
+  }
+}

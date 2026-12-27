@@ -1160,7 +1160,7 @@ services:
 
   openclaw-gateway:
     profiles: ["management-ai", "openclaw", "root"]
-    mem_limit: ${DEV_MEM_LIMIT_OPENCLAW_GATEWAY:-1280m}
+    mem_limit: ${DEV_MEM_LIMIT_OPENCLAW_GATEWAY:-2g}
     # Governed OpenClaw gateway image with Claude Code and Gemini CLIs.
     build:
       context: .
