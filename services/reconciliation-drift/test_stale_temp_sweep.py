@@ -1149,6 +1149,7 @@ def test_reconciliation_drift_repeated_interruption_and_restart_preserves_both_s
 
 def test_reconciliation_drift_fallback_temp_count_is_bounded_across_consecutive_crashes(
     tmp_path,
+    monkeypatch,
 ):
     import subprocess
     import time
@@ -1190,66 +1191,193 @@ def test_reconciliation_drift_fallback_temp_count_is_bounded_across_consecutive_
         )
         assert proc.returncode == 99, (proc.returncode, proc.stdout, proc.stderr)
 
-    # 1. Exact Codex P1 repro: write e0, crash e1..e6 before os.replace -> temp count 1,2,3,3,3,3
-    case_dir = tmp_path / "bounded_crashes"
-    case_dir.mkdir()
-    target = case_dir / "drift_evaluations.json"
-    tmp1 = case_dir / "drift_evaluations.json.tmp"
-    tmp2 = case_dir / ".drift_evaluations.json.tmp"
-    fallback1 = case_dir / ".drift_evaluations.json.fallback.tmp"
-    fallback2 = case_dir / ".drift_evaluations.json.fallbk02.tmp"
+    def _fail_replace(_src, _dst):
+        raise OSError("replace failed")
 
-    store_mod.ReconciliationDriftStore(case_dir).put_evaluation({"evaluation_id": "e0"})
-    assert set(json.loads(target.read_text(encoding="utf-8"))) == {"e0"}
+    # 1. Exact Codex P1 repro (both fresh and 48h-aged):
+    #    3 crashes occupy tmp1(e1), tmp2(e2), fallback1(e3); fallbk02 stays free.
+    #    A failing write (os.replace raises OSError) must preserve fallback1 (e3)
+    #    and a subsequent healthy write uses fallbk02 while keeping all 3 recovery files.
+    for aged in (False, True):
+        case_dir = tmp_path / ("p1_repro_aged" if aged else "p1_repro_fresh")
+        case_dir.mkdir()
+        target = case_dir / "drift_evaluations.json"
+        tmp1 = case_dir / "drift_evaluations.json.tmp"
+        tmp2 = case_dir / ".drift_evaluations.json.tmp"
+        fallback1 = case_dir / ".drift_evaluations.json.fallback.tmp"
+        fallback2 = case_dir / ".drift_evaluations.json.fallbk02.tmp"
 
-    expected_counts = [1, 2, 3, 3, 3, 3]
-    raw_tmp1: bytes | None = None
-    raw_tmp2: bytes | None = None
-    for idx, expected_count in enumerate(expected_counts, start=1):
+        store_mod.ReconciliationDriftStore(case_dir).put_evaluation({"evaluation_id": "e0"})
+        assert set(json.loads(target.read_text(encoding="utf-8"))) == {"e0"}
+
+        _crash_before_replace(case_dir, "e1")
+        assert sorted(n for n in _files(case_dir) if n.endswith(".tmp")) == [tmp1.name]
+        raw_tmp1 = tmp1.read_bytes()
+        assert set(json.loads(raw_tmp1.decode("utf-8"))) == {"e0", "e1"}
+
+        _crash_before_replace(case_dir, "e2")
+        assert sorted(n for n in _files(case_dir) if n.endswith(".tmp")) == sorted(
+            [tmp1.name, tmp2.name]
+        )
+        raw_tmp2 = tmp2.read_bytes()
+        assert tmp1.read_bytes() == raw_tmp1
+        assert set(json.loads(raw_tmp2.decode("utf-8"))) == {"e0", "e2"}
+
+        _crash_before_replace(case_dir, "e3")
+        assert sorted(n for n in _files(case_dir) if n.endswith(".tmp")) == sorted(
+            [tmp1.name, tmp2.name, fallback1.name]
+        )
+        raw_fb1 = fallback1.read_bytes()
+        assert tmp1.read_bytes() == raw_tmp1
+        assert tmp2.read_bytes() == raw_tmp2
+        assert set(json.loads(raw_fb1.decode("utf-8"))) == {"e0", "e3"}
+        assert not fallback2.exists()
+
+        if aged:
+            os.utime(target, ns=(now_ns - 1 * min_ns, now_ns - 1 * min_ns))
+            for p in (tmp1, tmp2, fallback1):
+                os.utime(p, ns=(now_ns - 48 * hour_ns, now_ns - 48 * hour_ns))
+
+        restarted = store_mod.ReconciliationDriftStore(case_dir)
+        assert restarted.get_evaluation("e0") is not None
+        assert set(json.loads(target.read_text(encoding="utf-8"))) == {"e0"}
+        assert tmp1.read_bytes() == raw_tmp1
+        assert tmp2.read_bytes() == raw_tmp2
+        assert fallback1.read_bytes() == raw_fb1
+        assert not fallback2.exists()
+
+        # Failure path: os.replace raises OSError -> only fallbk02 is unlinked; e3 survives
+        monkeypatch.setattr(store_mod.os, "replace", _fail_replace)
+        try:
+            restarted.put_evaluation({"evaluation_id": "e4"})
+        except OSError as exc:
+            assert "replace failed" in str(exc)
+        else:  # pragma: no cover
+            raise AssertionError("expected OSError from os.replace")
+        monkeypatch.undo()
+
+        assert set(json.loads(target.read_text(encoding="utf-8"))) == {"e0"}
+        assert tmp1.read_bytes() == raw_tmp1
+        assert tmp2.read_bytes() == raw_tmp2
+        assert fallback1.read_bytes() == raw_fb1
+        assert not fallback2.exists()
+        assert sorted(n for n in _files(case_dir) if n.endswith(".tmp")) == sorted(
+            [tmp1.name, tmp2.name, fallback1.name]
+        )
+
+        # Success path after restart: uses fallbk02, consumes it, preserves all 3 recovery files
+        restarted_ok = store_mod.ReconciliationDriftStore(case_dir)
+        restarted_ok.put_evaluation({"evaluation_id": "e4"})
+        assert restarted_ok.sweep_stale_temps() == []
+        assert set(json.loads(target.read_text(encoding="utf-8"))) == {"e0", "e4"}
+        assert tmp1.read_bytes() == raw_tmp1
+        assert tmp2.read_bytes() == raw_tmp2
+        assert fallback1.read_bytes() == raw_fb1
+        assert not fallback2.exists()
+        assert sorted(n for n in _files(case_dir) if n.endswith(".tmp")) == sorted(
+            [tmp1.name, tmp2.name, fallback1.name]
+        )
+
+    # 2. Full 4-slot crash progression (1,2,3,4), fail-closed (fresh & 48h), and safe slot reclaim
+    full_dir = tmp_path / "full_four_slots"
+    full_dir.mkdir()
+    target = full_dir / "drift_evaluations.json"
+    tmp1 = full_dir / "drift_evaluations.json.tmp"
+    tmp2 = full_dir / ".drift_evaluations.json.tmp"
+    fallback1 = full_dir / ".drift_evaluations.json.fallback.tmp"
+    fallback2 = full_dir / ".drift_evaluations.json.fallbk02.tmp"
+    slots = (tmp1, tmp2, fallback1, fallback2)
+
+    store_mod.ReconciliationDriftStore(full_dir).put_evaluation({"evaluation_id": "e0"})
+    raw_slots: dict[Path, bytes] = {}
+    for idx, slot_path in enumerate(slots, start=1):
         eval_id = f"e{idx}"
-        _crash_before_replace(case_dir, eval_id)
-        tmp_names = sorted(n for n in _files(case_dir) if n.endswith(".tmp"))
-        assert len(tmp_names) == expected_count, (eval_id, tmp_names)
-        if idx == 1:
-            assert tmp_names == [tmp1.name]
-            raw_tmp1 = tmp1.read_bytes()
-            assert set(json.loads(raw_tmp1.decode("utf-8"))) == {"e0", "e1"}
-        elif idx == 2:
-            assert tmp_names == sorted([tmp1.name, tmp2.name])
-            raw_tmp2 = tmp2.read_bytes()
-            assert tmp1.read_bytes() == raw_tmp1
-            assert set(json.loads(raw_tmp2.decode("utf-8"))) == {"e0", "e2"}
-        else:
-            assert tmp_names == sorted([tmp1.name, tmp2.name, fallback1.name])
-            assert tmp1.read_bytes() == raw_tmp1
-            assert tmp2.read_bytes() == raw_tmp2
-            assert set(json.loads(fallback1.read_text(encoding="utf-8"))) == {"e0", eval_id}
+        _crash_before_replace(full_dir, eval_id)
+        tmp_names = sorted(n for n in _files(full_dir) if n.endswith(".tmp"))
+        assert len(tmp_names) == idx, (eval_id, tmp_names)
+        assert tmp_names == sorted(p.name for p in slots[:idx])
+        for prev_path, prev_bytes in raw_slots.items():
+            assert prev_path.read_bytes() == prev_bytes
+        raw_slots[slot_path] = slot_path.read_bytes()
+        assert set(json.loads(raw_slots[slot_path].decode("utf-8"))) == {"e0", eval_id}
 
-    # 2. Age all temps to 48h, restart, write e7 and sweep -> fallback consumed, fixed slots preserved
+    # Fresh full slots -> fail closed with FileExistsError, preserving every file
+    fresh_full = store_mod.ReconciliationDriftStore(full_dir)
+    try:
+        fresh_full.put_evaluation({"evaluation_id": "e5"})
+    except FileExistsError:
+        pass
+    else:  # pragma: no cover
+        raise AssertionError("expected FileExistsError when all 4 fresh slots hold recovery files")
+    assert set(json.loads(target.read_text(encoding="utf-8"))) == {"e0"}
+    assert len([n for n in _files(full_dir) if n.endswith(".tmp")]) == 4
+    for slot_path, prev_bytes in raw_slots.items():
+        assert slot_path.read_bytes() == prev_bytes
+
+    # 48h-aged valid differing slots -> restart sweep returns [] and write still fails closed
     os.utime(target, ns=(now_ns - 1 * min_ns, now_ns - 1 * min_ns))
-    for p in (tmp1, tmp2, fallback1):
-        os.utime(p, ns=(now_ns - 48 * hour_ns, now_ns - 48 * hour_ns))
-    restarted = store_mod.ReconciliationDriftStore(case_dir)
-    restarted.put_evaluation({"evaluation_id": "e7"})
-    assert restarted.sweep_stale_temps() == []
-    assert set(json.loads(target.read_text(encoding="utf-8"))) == {"e0", "e7"}
-    assert tmp1.read_bytes() == raw_tmp1
-    assert tmp2.read_bytes() == raw_tmp2
-    assert not fallback1.exists()
-    assert sorted(n for n in _files(case_dir) if n.endswith(".tmp")) == sorted([tmp1.name, tmp2.name])
+    for slot_path in slots:
+        os.utime(slot_path, ns=(now_ns - 48 * hour_ns, now_ns - 48 * hour_ns))
+    aged_full = store_mod.ReconciliationDriftStore(full_dir)
+    assert aged_full.sweep_stale_temps(now_ns=now_ns) == []
+    try:
+        aged_full.put_evaluation({"evaluation_id": "e6"})
+    except FileExistsError:
+        pass
+    else:  # pragma: no cover
+        raise AssertionError("expected FileExistsError when all 4 aged slots hold valid recovery files")
+    assert set(json.loads(target.read_text(encoding="utf-8"))) == {"e0"}
+    assert len([n for n in _files(full_dir) if n.endswith(".tmp")]) == 4
+    for slot_path, prev_bytes in raw_slots.items():
+        assert slot_path.read_bytes() == prev_bytes
 
-    # 3. 48h truncated fallback temp is reclaimed by sweep_stale_temps() and recognized by sweep_local_temp
+    # Safe reclaim on SAME store instance: 48h corrupt fallback1 frees slot; others preserved
+    fallback1.write_text('{"e0":{"evaluation_id":"e0"', encoding="utf-8")
+    os.utime(fallback1, ns=(now_ns - 48 * hour_ns, now_ns - 48 * hour_ns))
+    aged_full.put_evaluation({"evaluation_id": "e7"})
+    assert set(json.loads(target.read_text(encoding="utf-8"))) == {"e0", "e7"}
+    assert not fallback1.exists()
+    for kept_slot in (tmp1, tmp2, fallback2):
+        assert kept_slot.read_bytes() == raw_slots[kept_slot]
+
+    # Safe reclaim on SAME store instance: 48h byte-identical fallback2 frees slot; others preserved
+    target_bytes = target.read_bytes()
+    fallback1.write_bytes(raw_slots[fallback1])
+    fallback2.write_bytes(target_bytes)
+    os.utime(fallback1, ns=(now_ns - 48 * hour_ns, now_ns - 48 * hour_ns))
+    os.utime(fallback2, ns=(now_ns - 48 * hour_ns, now_ns - 48 * hour_ns))
+    aged_full.put_evaluation({"evaluation_id": "e8"})
+    assert set(json.loads(target.read_text(encoding="utf-8"))) == {"e0", "e7", "e8"}
+    assert not fallback2.exists()
+    assert tmp1.read_bytes() == raw_slots[tmp1]
+    assert tmp2.read_bytes() == raw_slots[tmp2]
+    assert fallback1.read_bytes() == raw_slots[fallback1]
+
+    # 3. Two fixed slots occupied -> normal write succeeds via fallback1 and consumes it;
+    #    both fallback names are recognized by sweep_local_temp and >24h corrupt fallback is swept.
     rd_dir = tmp_path / "reconciliation-drift"
     rd_dir.mkdir()
     rd_store = store_mod.ReconciliationDriftStore(rd_dir)
     rd_store.put_evaluation({"evaluation_id": "e0"})
-    rd_fb = rd_dir / ".drift_evaluations.json.fallback.tmp"
-    rd_fb.write_text('{"e0":{"evaluation_id":"e0"', encoding="utf-8")
+    rd_t1 = rd_dir / "drift_evaluations.json.tmp"
+    rd_t2 = rd_dir / ".drift_evaluations.json.tmp"
+    rd_t1.write_text('{"e0":{"evaluation_id":"e0"},"r1":{"evaluation_id":"r1"}}', encoding="utf-8")
+    rd_t2.write_text('{"e0":{"evaluation_id":"e0"},"r2":{"evaluation_id":"r2"}}', encoding="utf-8")
+    rd_store.put_evaluation({"evaluation_id": "e1"})
+    assert set(json.loads(rd_store.evaluations_path.read_text(encoding="utf-8"))) == {"e0", "e1"}
+    assert sorted(n for n in _files(rd_dir) if n.endswith(".tmp")) == sorted([rd_t1.name, rd_t2.name])
+
+    rd_fb1 = rd_dir / ".drift_evaluations.json.fallback.tmp"
+    rd_fb2 = rd_dir / ".drift_evaluations.json.fallbk02.tmp"
+    rd_fb1.write_text('{"e0":{"evaluation_id":"e0"', encoding="utf-8")
+    rd_fb2.write_text('{"e0":{"evaluation_id":"e0"', encoding="utf-8")
     os.utime(rd_store.evaluations_path, ns=(now_ns - 1 * hour_ns, now_ns - 1 * hour_ns))
-    os.utime(rd_fb, ns=(now_ns - 48 * hour_ns, now_ns - 48 * hour_ns))
-    assert sweep_local_temp(rd_store.evaluations_path, rd_fb.name, apply=False) == "eligible"
-    assert rd_store.sweep_stale_temps(now_ns=now_ns) == [rd_fb]
-    assert not rd_fb.exists()
+    os.utime(rd_fb1, ns=(now_ns - 48 * hour_ns, now_ns - 48 * hour_ns))
+    os.utime(rd_fb2, ns=(now_ns - 48 * hour_ns, now_ns - 48 * hour_ns))
+    assert sweep_local_temp(rd_store.evaluations_path, rd_fb1.name, apply=False) == "eligible"
+    assert sweep_local_temp(rd_store.evaluations_path, rd_fb2.name, apply=False) == "eligible"
+    assert sorted(rd_store.sweep_stale_temps(now_ns=now_ns)) == sorted([rd_fb1, rd_fb2])
+    assert not rd_fb1.exists() and not rd_fb2.exists()
 
     # 4. Symlink safety: fixed slots + fallback occupied by symlinks -> uses fallbk02 without touching symlinks
     sym_dir = tmp_path / "three_symlinks"
@@ -1279,3 +1407,81 @@ def test_reconciliation_drift_fallback_temp_count_is_bounded_across_consecutive_
         raise AssertionError("expected FileExistsError when all temp slots are symlinks")
     assert all(sym.is_symlink() for sym in (s1, s2, s3, s4))
     assert keep.read_text(encoding="utf-8") == "keep-me"
+
+
+def test_reconciliation_drift_fifo_target_and_lock_do_not_block_and_preserve_candidate(
+    tmp_path,
+):
+    import stat as _stat
+    import subprocess
+    import time
+
+    now_ns = time.time_ns()
+    hour_ns = 3600 * 10**9
+    case_dir = tmp_path / "fifo_case"
+    case_dir.mkdir()
+
+    # Exact Codex P2 repro: alert_handoffs.json is a FIFO with no writer + 48h regular temp
+    alert_fifo = case_dir / "alert_handoffs.json"
+    os.mkfifo(alert_fifo)
+    alert_tmp = case_dir / "alert_handoffs.json.tmp"
+    alert_tmp.write_text('{"active":{}}', encoding="utf-8")
+    os.utime(alert_tmp, ns=(now_ns - 48 * hour_ns, now_ns - 48 * hour_ns))
+
+    # Subsequent normal store targets must still be swept cleanly
+    rec_target = case_dir / "reconciliation_records.json"
+    rec_target.write_text('{"r1":{"id":"r1"}}', encoding="utf-8")
+    rec_tmp = case_dir / "reconciliation_records.json.tmp"
+    rec_tmp.write_text('{"r1":{"id":', encoding="utf-8")
+    os.utime(rec_target, ns=(now_ns - 1 * hour_ns, now_ns - 1 * hour_ns))
+    os.utime(rec_tmp, ns=(now_ns - 48 * hour_ns, now_ns - 48 * hour_ns))
+
+    rep_target = case_dir / "drift_reports.json"
+    rep_target.write_text('{"d1":{"id":"d1"}}', encoding="utf-8")
+    rep_tmp = case_dir / "drift_reports.json.tmp"
+    rep_tmp.write_text('{"d1":{"id":"d1"}}', encoding="utf-8")
+    os.utime(rep_target, ns=(now_ns - 1 * hour_ns, now_ns - 1 * hour_ns))
+    os.utime(rep_tmp, ns=(now_ns - 48 * hour_ns, now_ns - 48 * hour_ns))
+
+    # Non-regular FIFO lock file must not block or remove its candidate temp
+    worker_lock_fifo = case_dir / ".worker_states.json.lock"
+    os.mkfifo(worker_lock_fifo)
+    worker_tmp = case_dir / "worker_states.json.tmp"
+    worker_tmp.write_text('{"w1":{"id":"w1"}}', encoding="utf-8")
+    os.utime(worker_tmp, ns=(now_ns - 48 * hour_ns, now_ns - 48 * hour_ns))
+
+    script = (
+        "import importlib.util, sys\n"
+        "for entry in (sys.argv[1], sys.argv[2]):\n"
+        "    if entry not in sys.path:\n"
+        "        sys.path.insert(0, entry)\n"
+        "spec = importlib.util.spec_from_file_location('rd_fifo_child', sys.argv[3])\n"
+        "mod = importlib.util.module_from_spec(spec)\n"
+        "sys.modules[spec.name] = mod\n"
+        "spec.loader.exec_module(mod)\n"
+        "mod.ReconciliationDriftStore(sys.argv[4])\n"
+    )
+    proc = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            script,
+            str(SERVICE_DIR),
+            str(REPO_ROOT),
+            str(SERVICE_DIR / "store.py"),
+            str(case_dir),
+        ],
+        capture_output=True,
+        text=True,
+        timeout=5,
+        check=False,
+    )
+    assert proc.returncode == 0, (proc.returncode, proc.stdout, proc.stderr)
+    assert _stat.S_ISFIFO(os.lstat(alert_fifo).st_mode)
+    assert alert_tmp.read_text(encoding="utf-8") == '{"active":{}}'
+    assert not rec_tmp.exists()
+    assert not rep_tmp.exists()
+    assert rec_target.read_text(encoding="utf-8") == '{"r1":{"id":"r1"}}'
+    assert rep_target.read_text(encoding="utf-8") == '{"d1":{"id":"d1"}}'
+    assert _stat.S_ISFIFO(os.lstat(worker_lock_fifo).st_mode)
+    assert worker_tmp.read_text(encoding="utf-8") == '{"w1":{"id":"w1"}}'

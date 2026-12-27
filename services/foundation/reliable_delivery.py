@@ -132,6 +132,32 @@ def extract_stale_temp_target(
     return None
 
 
+def _open_regular_readonly(path: str | Path) -> tuple[int, os.stat_result] | None:
+    """Open ``path`` read-only without blocking on FIFOs or following symlinks.
+
+    Returns ``(fd, stat_result)`` only when ``path`` resolves to a regular file;
+    otherwise closes any opened descriptor and returns ``None``.
+    """
+    open_flags = (
+        os.O_RDONLY
+        | getattr(os, "O_NOFOLLOW", 0)
+        | getattr(os, "O_NONBLOCK", 0)
+    )
+    try:
+        fd = os.open(path, open_flags)
+    except OSError:
+        return None
+    try:
+        info = os.fstat(fd)
+    except OSError:
+        os.close(fd)
+        return None
+    if not stat.S_ISREG(info.st_mode):
+        os.close(fd)
+        return None
+    return fd, info
+
+
 def files_byte_identical(
     path_a: str | Path,
     path_b: str | Path,
@@ -140,15 +166,16 @@ def files_byte_identical(
 ) -> bool:
     """Return True if both paths are regular non-symlink files with identical bytes."""
 
-    open_flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
-    fd_a = fd_b = -1
+    opened_a = _open_regular_readonly(path_a)
+    if opened_a is None:
+        return False
+    fd_a, stat_a = opened_a
+    fd_b = -1
     try:
-        fd_a = os.open(path_a, open_flags)
-        fd_b = os.open(path_b, open_flags)
-        stat_a = os.fstat(fd_a)
-        stat_b = os.fstat(fd_b)
-        if not (stat.S_ISREG(stat_a.st_mode) and stat.S_ISREG(stat_b.st_mode)):
+        opened_b = _open_regular_readonly(path_b)
+        if opened_b is None:
             return False
+        fd_b, stat_b = opened_b
         if stat_a.st_size != stat_b.st_size:
             return False
         step = max(4096, int(chunk_size))
@@ -162,10 +189,9 @@ def files_byte_identical(
     except OSError:
         return False
     finally:
-        if fd_a >= 0:
-            os.close(fd_a)
         if fd_b >= 0:
             os.close(fd_b)
+        os.close(fd_a)
 
 
 def inspect_json_object_file(
@@ -217,16 +243,12 @@ def inspect_json_object_file(
             "document_count": document_count,
         }
 
-    open_flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
-    try:
-        fd = os.open(path, open_flags)
-    except OSError:
+    opened = _open_regular_readonly(path)
+    if opened is None:
         return _result("unreadable")
+    fd, info = opened
 
     try:
-        info = os.fstat(fd)
-        if not stat.S_ISREG(info.st_mode):
-            return _result("unreadable")
         size = info.st_size
         if size == 0:
             return _result("invalid")
@@ -777,17 +799,13 @@ def verify_json_object_entries(
         object_pairs_hook=_reject_duplicate_keys,
     )
 
-    open_flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
-    try:
-        fd = os.open(path, open_flags)
-    except OSError:
+    opened = _open_regular_readonly(path)
+    if opened is None:
         return ("unreadable", 0)
+    fd, info = opened
 
     verified = 0
     try:
-        info = os.fstat(fd)
-        if not stat.S_ISREG(info.st_mode):
-            return ("unreadable", 0)
         if expected_stat is not None and (
             info.st_dev != expected_stat.st_dev
             or info.st_ino != expected_stat.st_ino
@@ -1475,12 +1493,22 @@ def sweep_locked_stale_temp_siblings(
         if lock_path is not None
         else target.with_name(f".{target.name}.lock")
     )
-    open_flags = os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0)
+    open_flags = (
+        os.O_CREAT
+        | os.O_RDWR
+        | getattr(os, "O_NOFOLLOW", 0)
+        | getattr(os, "O_NONBLOCK", 0)
+    )
     try:
         descriptor = os.open(effective_lock, open_flags, 0o600)
     except OSError:
         return []
     try:
+        try:
+            if not stat.S_ISREG(os.fstat(descriptor).st_mode):
+                return []
+        except OSError:
+            return []
         if fcntl is not None:
             mode = fcntl.LOCK_EX | (fcntl.LOCK_NB if nonblocking else 0)
             try:

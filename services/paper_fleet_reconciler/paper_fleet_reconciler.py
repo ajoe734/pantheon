@@ -1388,9 +1388,17 @@ class PaperFleetReconciler:
         lock_fd: Optional[int] = None
         if target.name.endswith(".member-books.json"):
             lock_path = target.with_name(f"{target.name}.lock")
-            open_flags = os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0)
+            open_flags = (
+                os.O_CREAT
+                | os.O_RDWR
+                | getattr(os, "O_NOFOLLOW", 0)
+                | getattr(os, "O_NONBLOCK", 0)
+            )
             try:
                 lock_fd = os.open(lock_path, open_flags, 0o600)
+                if not _stat.S_ISREG(os.fstat(lock_fd).st_mode):
+                    os.close(lock_fd)
+                    return ([], candidates)
                 fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
             except OSError:
                 if lock_fd is not None:

@@ -1216,6 +1216,106 @@ class JsonValueEqualityAndBatchVerifyTest(unittest.TestCase):
                     fname,
                 )
 
+    def test_streaming_helpers_and_sweep_do_not_block_on_fifo(self) -> None:
+        import subprocess
+        import sys
+        import time
+        from services.foundation.reliable_delivery import (
+            classify_json_object_file,
+            files_byte_identical,
+            inspect_json_object_file,
+            sweep_locked_stale_temp_siblings,
+            sweep_stale_temp_siblings,
+            verify_json_object_entries,
+        )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            now_ns = time.time_ns()
+            hour_ns = 3600 * 10**9
+
+            fifo_target = root / "alert_handoffs.json"
+            os.mkfifo(fifo_target)
+            fifo_tmp = root / "alert_handoffs.json.tmp"
+            fifo_tmp.write_text('{"active":{}}', encoding="utf-8")
+            os.utime(fifo_tmp, ns=(now_ns - 48 * hour_ns, now_ns - 48 * hour_ns))
+
+            other_target = root / "other.json"
+            other_target.write_text('{"ok":true}', encoding="utf-8")
+            other_tmp = root / "other.json.tmp"
+            other_tmp.write_text('{"ok":', encoding="utf-8")
+            os.utime(other_target, ns=(now_ns - hour_ns, now_ns - hour_ns))
+            os.utime(other_tmp, ns=(now_ns - 48 * hour_ns, now_ns - 48 * hour_ns))
+
+            fifo_lock = root / ".locked.json.lock"
+            os.mkfifo(fifo_lock)
+            locked_target = root / "locked.json"
+            locked_target.write_text('{"a":1}', encoding="utf-8")
+            locked_tmp = root / "locked.json.tmp"
+            locked_tmp.write_text('{"a":', encoding="utf-8")
+            os.utime(locked_target, ns=(now_ns - hour_ns, now_ns - hour_ns))
+            os.utime(locked_tmp, ns=(now_ns - 48 * hour_ns, now_ns - 48 * hour_ns))
+
+            script = (
+                "import sys\n"
+                "from pathlib import Path\n"
+                "from services.foundation.reliable_delivery import (\n"
+                "    classify_json_object_file,\n"
+                "    files_byte_identical,\n"
+                "    inspect_json_object_file,\n"
+                "    sweep_locked_stale_temp_siblings,\n"
+                "    sweep_stale_temp_siblings,\n"
+                "    verify_json_object_entries,\n"
+                ")\n"
+                "root = Path(sys.argv[1])\n"
+                "now_ns = int(sys.argv[2])\n"
+                "fifo_target = root / 'alert_handoffs.json'\n"
+                "fifo_tmp = root / 'alert_handoffs.json.tmp'\n"
+                "other_target = root / 'other.json'\n"
+                "other_tmp = root / 'other.json.tmp'\n"
+                "fifo_lock = root / '.locked.json.lock'\n"
+                "locked_target = root / 'locked.json'\n"
+                "assert files_byte_identical(fifo_tmp, fifo_target) is False\n"
+                "assert files_byte_identical(fifo_target, fifo_tmp) is False\n"
+                "assert inspect_json_object_file(fifo_target)['status'] == 'unreadable'\n"
+                "assert classify_json_object_file(fifo_target) == 'unreadable'\n"
+                "assert verify_json_object_entries(fifo_target, lambda _b: True) == ('unreadable', 0)\n"
+                "assert sweep_stale_temp_siblings(\n"
+                "    fifo_target, keep_newer=True,\n"
+                "    reclaim_corrupt_older_than_seconds=86400.0, now_ns=now_ns,\n"
+                ") == []\n"
+                "assert sweep_stale_temp_siblings(\n"
+                "    other_target, keep_newer=True,\n"
+                "    reclaim_corrupt_older_than_seconds=86400.0, now_ns=now_ns,\n"
+                ") == [other_tmp]\n"
+                "assert sweep_locked_stale_temp_siblings(\n"
+                "    locked_target, lock_path=fifo_lock, keep_newer=True,\n"
+                "    reclaim_corrupt_older_than_seconds=86400.0, now_ns=now_ns,\n"
+                ") == []\n"
+            )
+            proc = subprocess.run(
+                [sys.executable, "-c", script, str(root), str(now_ns)],
+                capture_output=True,
+                text=True,
+                timeout=5,
+                check=False,
+            )
+            self.assertEqual(proc.returncode, 0, (proc.returncode, proc.stdout, proc.stderr))
+            self.assertTrue(fifo_tmp.exists())
+            self.assertEqual(fifo_tmp.read_text(encoding="utf-8"), '{"active":{}}')
+            self.assertFalse(other_tmp.exists())
+            self.assertTrue(locked_tmp.exists())
+            self.assertEqual(locked_tmp.read_text(encoding="utf-8"), '{"a":')
+
+            # Sanity check direct helper calls return identical non-blocking results.
+            self.assertFalse(files_byte_identical(fifo_tmp, fifo_target))
+            self.assertEqual(inspect_json_object_file(fifo_target)["status"], "unreadable")
+            self.assertEqual(classify_json_object_file(fifo_target), "unreadable")
+            self.assertEqual(
+                verify_json_object_entries(fifo_target, lambda _b: True),
+                ("unreadable", 0),
+            )
+
 
 if __name__ == "__main__":
     unittest.main()
