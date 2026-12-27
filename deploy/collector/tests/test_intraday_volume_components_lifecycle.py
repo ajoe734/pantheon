@@ -915,3 +915,50 @@ def test_multiday_per_date_cap_reserves_whole_bundle_packing_peak(tmp_path, test
     monkeypatch.setattr(bundle_module, "_verify_archive", spying_verify)
     bundle_module.pack_bundle(bdir)
     assert peak <= cap
+
+
+@pytest.mark.parametrize("case", ["quota_cap", "rate_limit_429"])
+@pytest.mark.parametrize("corruption", ["truncated_3_bytes", "non_dict_json", "bad_quota_value"])
+def test_corrupt_collector_state_is_preserved_and_refuses_component_requests(
+        tmp_path, test_hasher, case, corruption):
+    from collector_stack.state import CollectorStateError
+
+    transport = transport_with()
+    if case == "rate_limit_429":
+        transport.register(component_url("intraday_odd"), "slow down", http_status=429,
+                           headers={"Retry-After": "172800"})
+    host, _, runner = setup(tmp_path, test_hasher, transport)
+    runner.state_store.record_run_outcome(
+        source_id=SOURCE, run_id="price-prev", finished_at="2026-12-22T06:40:00Z",
+        policy_hash="price-policy", block_reason=None)
+    if case == "quota_cap":
+        for n in range(6):
+            runner.run_volume_components(
+                run_id=f"volume-components-manual-{n}", dates=[DAY], symbols_filter=SYMBOLS,
+                started_at=at("17:00"), finished_at=at("17:00"))
+        assert len(transport.calls) == 24
+    else:
+        assert capture(runner, "18:00") == "gave_up"
+        assert len(transport.calls) == 1
+    calls_before = len(transport.calls)
+    state_file = host / "state" / "collector-state.json"
+    if corruption == "truncated_3_bytes":
+        state_file.write_bytes(state_file.read_bytes()[:-3])
+    elif corruption == "non_dict_json":
+        state_file.write_text("[]", encoding="utf-8")
+    else:
+        if case != "quota_cap":
+            return  # bad_quota_value applies to quota map
+        data = json.loads(state_file.read_text(encoding="utf-8"))
+        data["quotas"][KEY][DAY] = "corrupt"
+        state_file.write_text(json.dumps(data), encoding="utf-8")
+    corrupt_bytes = state_file.read_bytes()
+
+    restarted = make_runner(host, transport, test_hasher)
+    assert capture(restarted, "18:20") == "failed:CollectorStateError"
+    with pytest.raises(CollectorStateError):
+        restarted.run_volume_components(
+            run_id="volume-components-manual-after", dates=[DAY], symbols_filter=SYMBOLS,
+            started_at=at("18:20"), finished_at=at("18:20"))
+    assert len(transport.calls) == calls_before
+    assert state_file.read_bytes() == corrupt_bytes

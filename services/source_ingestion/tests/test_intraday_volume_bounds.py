@@ -610,6 +610,7 @@ def _restart() -> None:
     collector_bundle._COMPONENT_ROWS.clear()
     collector_bundle._COMPONENT_VERDICTS.clear()
     collector_bundle._COMPONENT_BLOCKED.clear()
+    collector_bundle._COMPONENT_RUN_DIGESTS.clear()
     collector_bundle._METADATA_CACHE.clear()
 
 
@@ -1065,8 +1066,10 @@ def test_a_receipt_naming_another_spelling_of_the_connector_is_unverified_everyw
 # ---- committed, protected or unverifiable runs are never renamed to .damaged ------------------------
 
 
-def test_committed_mismatched_run_is_preserved_and_keeps_verdict_refs(tmp_path, monkeypatch):
+@pytest.mark.parametrize("cadence", [0, 1800])
+def test_committed_mismatched_run_is_preserved_and_keeps_verdict_refs(tmp_path, monkeypatch, cadence):
     root, host, adapter, _ = _setup_after_price(tmp_path, monkeypatch)
+    adapter = replace(adapter, cadence_seconds=cadence)
     first = _deliver(adapter, root, run="accepted")
     store = _odd_lot_case(root, "2330")
     verdict = _judge(root, store, "2330")
@@ -1076,7 +1079,8 @@ def test_committed_mismatched_run_is_preserved_and_keeps_verdict_refs(tmp_path, 
     (raw,) = root.glob("raw/*/tw_price_daily_volume_components/date=2026-12-22/accepted.jsonl")
     norm = root / "normalized" / "tw_price_daily_volume_components" / "date=2026-12-22" / "accepted.jsonl"
     norm_before = norm.read_bytes()
-    raw.write_bytes(raw.read_bytes()[:-10])
+    original_raw = raw.read_bytes()
+    raw.write_bytes(original_raw[:-10])
     raw_before = raw.read_bytes()
 
     _publish_components(host, _items(), run_id=LATER)
@@ -1093,9 +1097,45 @@ def test_committed_mismatched_run_is_preserved_and_keeps_verdict_refs(tmp_path, 
         line = lines[ref["line"] - 1]
         assert hashlib.sha256(line.encode("utf-8")).hexdigest() == ref["line_sha256"]
 
+    # Damage stays visible across idle pulls, later price pulls, and restarts; prices keep flowing.
+    idle = _deliver(adapter, root, cursor=again.next_cursor, run="idle-after-damaged")
+    assert idle.observed["health_state"] == "degraded"
+    assert "collector_volume_components_run_damaged:1" in idle.observed["reasons"]
+
+    _publish_price_again(host)
+    price = _deliver(adapter, root, cursor=idle.next_cursor, run="price-while-damaged")
+    assert price.records and price.next_cursor != idle.next_cursor
+    assert price.observed["health_state"] == "degraded"
+    assert "collector_volume_components_run_damaged:1" in price.observed["reasons"]
+
+    _restart()
+    restarted = replace(_adapter(host, root), cadence_seconds=cadence)
+    after_restart = _deliver(restarted, root, cursor=price.next_cursor, run="idle-after-restart")
+    assert after_restart.observed["health_state"] == "degraded"
+    assert "collector_volume_components_run_damaged:1" in after_restart.observed["reasons"]
+
+    # Restoring the raw copy clears the degradation on the next idle pull.
+    raw.write_bytes(original_raw)
+    healed = _deliver(restarted, root, cursor=price.next_cursor, run="idle-healed")
+    assert healed.observed["health_state"] == "healthy", healed.observed["reasons"]
+
+
+def test_other_source_is_not_degraded_by_damaged_component_run(tmp_path, monkeypatch):
+    world = _PriceWorld(tmp_path, monkeypatch, "collector-tw-tpex-price-history", cadence_seconds=1800)
+    files, entry = _make_price_bundle(
+        "collector-tw-tpex-price-history", run_id="close-2026-12-02-1500",
+        entry_date="2026-12-02", trade_date="2026-12-02", finished_at="2026-12-02T07:05:00Z", count=8)
+    world.publish(files, entry)
+    day = world.raw_root / "normalized" / "tw_price_daily_volume_components" / "date=2026-12-02"
+    day.mkdir(parents=True)
+    (day / "ingest-1.jsonl").write_bytes(b"not json")
+    assert world.run_tick().run.raw_count == 8
+    observed = world.fetch_state()["collector_outcome"]["observed"]
+    assert observed["health_state"] == "healthy", observed["reasons"]
+
 
 @pytest.mark.parametrize("guard", [
-    "referenced_by_verdict", "pinned", "bad_pins", "bad_intraday_root", "missing_cache",
+    "referenced_by_verdict", "pinned", "unset_pins", "bad_pins", "bad_intraday_root", "missing_cache",
 ])
 def test_uncommitted_run_is_preserved_when_protected_or_unverifiable(tmp_path, monkeypatch, guard):
     root, host, adapter, cursor = _setup_after_price(tmp_path, monkeypatch)
@@ -1107,6 +1147,10 @@ def test_uncommitted_run_is_preserved_when_protected_or_unverifiable(tmp_path, m
     norm_before = norm.read_bytes()
     raw.write_bytes(raw.read_bytes()[:-10])
     raw_before = raw.read_bytes()
+    if guard in {"referenced_by_verdict", "bad_intraday_root", "missing_cache"}:
+        no_pin = tmp_path / "no-pins.json"
+        no_pin.write_text(json.dumps({"note": "nothing pinned"}), encoding="utf-8")
+        monkeypatch.setenv("SOURCE_INGEST_PIN_EVIDENCE_PATHS", str(no_pin))
     if guard == "referenced_by_verdict":
         store = _odd_lot_case(root, "2330")
         assert _judge(root, store, "2330").outcome == "pass"
@@ -1114,6 +1158,8 @@ def test_uncommitted_run_is_preserved_when_protected_or_unverifiable(tmp_path, m
         pin = tmp_path / "pin.json"
         pin.write_text(json.dumps({"ingest_run_id": "unacked"}), encoding="utf-8")
         monkeypatch.setenv("SOURCE_INGEST_PIN_EVIDENCE_PATHS", str(pin))
+    elif guard == "unset_pins":
+        monkeypatch.delenv("SOURCE_INGEST_PIN_EVIDENCE_PATHS", raising=False)
     elif guard == "bad_pins":
         bad = tmp_path / "bad.json"
         bad.write_text("{", encoding="utf-8")

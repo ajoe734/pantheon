@@ -499,6 +499,8 @@ _COMPONENT_KEYS = 1500
 _COMPONENT_LOCK = threading.Lock()
 # (run file, size, mtime_ns) -> cache directories its rows name; one entry per stored run file.
 _COMPONENT_CITATIONS: "OrderedDict[tuple, frozenset[str]]" = OrderedDict()
+# (run file, ino, size, mtime_ns, ctime_ns) -> sha256 of sorted item hashes, or None if damaged/cut-off.
+_COMPONENT_RUN_DIGESTS: "OrderedDict[tuple, str | None]" = OrderedDict()
 VOLUME_COMPONENTS_LOCK = "volume-components.lock"
 VOLUME_COMPONENTS_PRUNING_PREFIX = ".pruning-"
 VOLUME_COMPONENTS_PARTLY_PRUNED = ".partly-pruned"  # marks a restored cache that lacks files
@@ -769,6 +771,15 @@ def restore_component_leftovers(root: Path, referenced: Callable[[Path], bool] =
         copy.rename(path)
 
 
+def _component_run_id(name: str) -> str | None:
+    """Strip only the trailing .jsonl or .jsonl.gz extension so dotted run ids stay intact."""
+    if name.endswith(".jsonl.gz"):
+        return name[:-9] or None
+    if name.endswith(".jsonl"):
+        return name[:-6] or None
+    return None
+
+
 def _component_run_shas(path: Path) -> list[str] | None:
     """Item hashes of a components run file; None when a write of it was cut off."""
     try:
@@ -781,6 +792,62 @@ def _component_run_shas(path: Path) -> list[str] | None:
         return []
     except (OSError, EOFError, ValueError, KeyError, TypeError, zlib.error):
         return None
+
+
+def _component_run_digest(path: Path) -> tuple[bool, str | None]:
+    """Return (exists, digest) where digest is sha256 of sorted item hashes or None if damaged."""
+    try:
+        st = path.stat()
+    except FileNotFoundError:
+        return False, None
+    except OSError:
+        return True, None
+    key = (str(path), st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns)
+    with _COMPONENT_LOCK:
+        if key in _COMPONENT_RUN_DIGESTS:
+            _COMPONENT_RUN_DIGESTS.move_to_end(key)
+            return True, _COMPONENT_RUN_DIGESTS[key]
+    try:
+        data = gzip.decompress(path.read_bytes()) if path.name.endswith(".gz") else path.read_bytes()
+        if not data.endswith(b"\n"):
+            digest: str | None = None
+        else:
+            shas = sorted(str(json.loads(line)["metadata"]["normalized_row"]["item_content_sha256"])
+                          for line in data.splitlines())
+            digest = _sha256("\n".join(shas).encode("utf-8"))
+    except FileNotFoundError:
+        return False, None
+    except (OSError, EOFError, ValueError, KeyError, TypeError, zlib.error):
+        digest = None
+    with _COMPONENT_LOCK:
+        _COMPONENT_RUN_DIGESTS[key] = digest
+        while len(_COMPONENT_RUN_DIGESTS) > 2 * VOLUME_COMPONENTS_MAX_RUN_FILES:
+            _COMPONENT_RUN_DIGESTS.popitem(last=False)
+    return True, digest
+
+
+def _damaged_component_runs(root: Path) -> set[str]:
+    """Return ``<day>/<run>`` keys whose stored raw/normalized files are damaged or mismatched."""
+    runs: dict[tuple[str, str], dict[str, Path]] = {}
+    for layer, pattern in (("raw", f"raw/*/{VOLUME_COMPONENT_DATASET}/date=*/*"),
+                           ("normalized", f"normalized/{VOLUME_COMPONENT_DATASET}/date=*/*")):
+        for path in root.glob(pattern):
+            run = _component_run_id(path.name)
+            if run is not None:
+                day = path.parent.name.removeprefix("date=")
+                runs.setdefault((day, run), {})[layer] = path
+    damaged: set[str] = set()
+    for (day, run), files in runs.items():
+        raw_exists, raw_digest = _component_run_digest(files["raw"]) if "raw" in files else (False, None)
+        norm_exists, norm_digest = _component_run_digest(files["normalized"]) if "normalized" in files else (False, None)
+        if not raw_exists and not norm_exists:
+            continue
+        if raw_exists and norm_exists and raw_digest is not None and raw_digest == norm_digest:
+            continue
+        if not raw_exists and norm_exists and norm_digest is not None:
+            continue
+        damaged.add(f"{day}/{run}")
+    return damaged
 
 
 def _component_run_cache_dirs(root: Path, files: Mapping[str, Path]) -> set[Path] | None:
@@ -821,27 +888,36 @@ def _is_uncommitted_component_run(root: Path, files: Mapping[str, Path]) -> bool
     )
 
 
-def _json_references_component_run(node: Any, norm_rel: str | None, run_prefix: str) -> bool:
+def _json_references_component_run(
+    node: Any, actual_rels: frozenset[str], day_prefix: str, run: str
+) -> bool:
     if isinstance(node, str):
-        return (norm_rel is not None and node == norm_rel) or node.startswith(run_prefix)
+        if node in actual_rels:
+            return True
+        if node.startswith(day_prefix):
+            return _component_run_id(node[len(day_prefix):]) == run
+        marker = f"/{day_prefix}"
+        if marker in node:
+            tail = node.rsplit(marker, 1)[1]
+            return f"{day_prefix}{tail}" in actual_rels or _component_run_id(tail) == run
+        return False
     if isinstance(node, list):
-        return any(_json_references_component_run(item, norm_rel, run_prefix) for item in node)
+        return any(_json_references_component_run(item, actual_rels, day_prefix, run) for item in node)
     if isinstance(node, Mapping):
-        return any(_json_references_component_run(val, norm_rel, run_prefix) for val in node.values())
+        return any(_json_references_component_run(val, actual_rels, day_prefix, run) for val in node.values())
     return False
 
 
-def _component_run_protected(root: Path, day: str, run: str, norm_path: Path | None) -> bool:
+def _component_run_protected(root: Path, day: str, run: str, files: Mapping[str, Path]) -> bool:
     """True if a pin, reconciliation/quarantine verdict, or unreadable protection store guards this run."""
-    from ..pin_source import PIN_PATHS_ENV, PinSource, PinSourceUnavailable
+    from ..pin_source import PinSource, PinSourceUnavailable
 
-    if os.environ.get(PIN_PATHS_ENV, "").strip():
-        try:
-            pins = PinSource.from_env(run_files_root=root).read()
-        except PinSourceUnavailable:
-            return True
-        if run in pins.run_ids or day in pins.trade_dates:
-            return True
+    try:
+        pins = PinSource.from_env(run_files_root=root).read()
+    except PinSourceUnavailable:
+        return True
+    if run in pins.run_ids or day in pins.trade_dates:
+        return True
     roots = [root]
     intraday_env = os.environ.get("INTRADAY_STORE_ROOT", "").strip()
     if intraday_env:
@@ -850,8 +926,8 @@ def _component_run_protected(root: Path, day: str, run: str, norm_path: Path | N
             return True
         if intraday_root.resolve() != root.resolve():
             roots.append(intraday_root)
-    run_prefix = f"date={day}/{run}.jsonl"
-    norm_rel = f"date={day}/{norm_path.name}" if norm_path is not None else None
+    day_prefix = f"date={day}/"
+    actual_rels = frozenset(f"{day_prefix}{p.name}" for p in files.values())
     for base_root in roots:
         for subdir in ("tw_price_1m_reconciled", "tw_price_1m_quarantine"):
             day_dir = base_root / "normalized" / subdir / day
@@ -870,7 +946,7 @@ def _component_run_protected(root: Path, day: str, run: str, norm_path: Path | N
                     doc = json.loads(entry.read_text(encoding="utf-8"))
                 except (OSError, ValueError):
                     return True
-                if _json_references_component_run(doc, norm_rel, run_prefix):
+                if _json_references_component_run(doc, actual_rels, day_prefix, run):
                     return True
     return False
 
@@ -888,8 +964,9 @@ def set_aside_torn_component_runs(root: Path, days: Iterable[str]) -> list[str]:
         for layer, pattern in (("raw", f"raw/*/{VOLUME_COMPONENT_DATASET}/date={day}/*"),
                                ("normalized", f"normalized/{VOLUME_COMPONENT_DATASET}/date={day}/*")):
             for path in root.glob(pattern):
-                if path.name.endswith((".jsonl", ".jsonl.gz")):
-                    runs.setdefault(path.name.partition(".jsonl")[0], {})[layer] = path
+                run = _component_run_id(path.name)
+                if run is not None:
+                    runs.setdefault(run, {})[layer] = path
         for run, files in runs.items():
             shas = [_component_run_shas(files[layer]) if layer in files else [] for layer in ("raw", "normalized")]
             if shas[0] is not None and shas[0] == shas[1]:
@@ -897,7 +974,7 @@ def set_aside_torn_component_runs(root: Path, days: Iterable[str]) -> list[str]:
             if "raw" not in files and shas[1] is not None:
                 continue  # raw is written first, so this is no cut-off write: retention removed the raw copy
             if not _is_uncommitted_component_run(root, files) or _component_run_protected(
-                    root, day, run, files.get("normalized")):
+                    root, day, run, files):
                 logger.error(
                     "volume components run %s of %s is mismatched but preserved (committed, protected or unverifiable)",
                     run, day)
@@ -905,6 +982,8 @@ def set_aside_torn_component_runs(root: Path, days: Iterable[str]) -> list[str]:
                 continue
             logger.error("volume components run %s of %s was cut off; its files are set aside", run, day)
             _COMPONENT_VERDICTS.clear()  # rows judged as stored may no longer be
+            with _COMPONENT_LOCK:
+                _COMPONENT_RUN_DIGESTS.clear()
             for path in files.values():
                 path.rename(path.with_name(f"{run}.{_sha256(path.read_bytes())[:12]}.damaged"))  # outside *.jsonl*
     return sorted(preserved)
@@ -944,8 +1023,23 @@ def _bundle_trade_date(entry: Mapping[str, Any], items: Sequence[Mapping[str, An
         raise SourceEvidenceError("price-history bundle has invalid trade_date") from exc
 
 
+_SAFE_COMPONENT_RUN_ID_RE = re.compile(r"^volume-components-[A-Za-z0-9._-]+$")
+
+
 def _cursor_key(finished_at: datetime, run_id: str) -> str:
     return f"{_iso(finished_at)}#{run_id}"
+
+
+def _parse_component_cursor(key: Any) -> datetime:
+    if not isinstance(key, str):
+        raise ValueError("deferred cursor must be a string")
+    ts, sep, run_id = key.partition("#")
+    if not sep or not _SAFE_COMPONENT_RUN_ID_RE.fullmatch(run_id) or ".." in run_id:
+        raise ValueError(f"deferred cursor has invalid component run_id: {key!r}")
+    parsed = _utc(ts, "deferred finished_at")
+    if key != _cursor_key(parsed, run_id):
+        raise ValueError(f"deferred cursor is not canonical: {key!r}")
+    return parsed
 
 
 _PARTIAL_CURSOR_MARK = "|items="
@@ -2279,9 +2373,12 @@ class CollectorBundleAdapter:
             # interrupted before their acknowledgement, or registered late with their original time.
             deferred = self._deferred_components()
             wanted = deferred | self._unstored_components(source_entries, base_cursor)
-            waiting_entries = [(k, e) for k, e in source_entries if k in wanted and (
-                not str(e.get("run_id") or "").startswith(VOLUME_COMPONENT_RUN_PREFIX)
-                or self._replay_needed(transport, k, e, deferred))]
+            waiting_entries = [
+                (k, e) for k, e in source_entries
+                if k in wanted
+                and str(e.get("run_id") or "").startswith(VOLUME_COMPONENT_RUN_PREFIX)
+                and self._replay_needed(transport, k, e, deferred)
+            ]
             blocked = {k: self._turn(transport, e)[0] for k, e in waiting_entries}
             pending = sorted(((_utc(e.get("finished_at"), "index finished_at"), k, e)
                               for k, e in waiting_entries), key=lambda t: (blocked[t[1]], t[1]))
@@ -2787,9 +2884,10 @@ class CollectorBundleAdapter:
         if hold.damaged:
             observed = {**observed, "health_state": "degraded", "reasons": (
                 *observed["reasons"], f"collector_volume_components_cache_unverified:{len(hold.damaged)}")}
-        if hold.damaged_runs:
+        damaged_runs = set(hold.damaged_runs) | (_damaged_component_runs(self._raw_root()) if owns_components else set())
+        if damaged_runs:
             observed = {**observed, "health_state": "degraded", "reasons": (
-                *observed["reasons"], f"collector_volume_components_run_damaged:{len(hold.damaged_runs)}")}
+                *observed["reasons"], f"collector_volume_components_run_damaged:{len(damaged_runs)}")}
         if queue_damaged:
             observed = {**observed, "health_state": "degraded", "reasons": (
                 *observed["reasons"], "collector_volume_components_queue_damaged:1")}
@@ -4497,7 +4595,12 @@ class CollectorBundleAdapter:
     def _stored_component_metadata(self, days: Iterable[str]) -> Iterable[Mapping[str, Any]]:
         """``metadata`` of every complete stored row of the sessions."""
         for day in days:
-            for path in (self._raw_root() / "normalized" / VOLUME_COMPONENT_DATASET / f"date={day}").glob("*.jsonl*"):
+            day_dir = self._raw_root() / "normalized" / VOLUME_COMPONENT_DATASET / f"date={day}"
+            if not day_dir.is_dir():
+                continue
+            for path in day_dir.iterdir():
+                if _component_run_id(path.name) is None:
+                    continue
                 opener = gzip.open if path.suffix == ".gz" else open
                 try:
                     with opener(path, "rb") as handle:
@@ -4702,17 +4805,12 @@ class CollectorBundleAdapter:
         path = self._deferred_components_path()
         try:
             doc = json.loads(path.read_text(encoding="utf-8"))
-            if not isinstance(doc, dict) or not isinstance(doc.get("cursors"), list):
-                raise ValueError("deferred queue must be a JSON object with a cursors list")
+            if not isinstance(doc, dict) or set(doc.keys()) != {"cursors"} or not isinstance(doc.get("cursors"), list):
+                raise ValueError("deferred queue must be a JSON object with only a cursors list")
             horizon = datetime.now(timezone.utc) - timedelta(days=VOLUME_COMPONENTS_REPLAY_DAYS)
             out: set[str] = set()
             for key in doc["cursors"]:
-                if not isinstance(key, str):
-                    raise ValueError("deferred cursor must be a string")
-                ts, sep, run_id = key.partition("#")
-                if not sep or not run_id:
-                    raise ValueError("deferred cursor missing '#run_id'")
-                if _utc(ts, "deferred finished_at") >= horizon:
+                if _parse_component_cursor(key) >= horizon:
                     out.add(key)
             return out, False
         except FileNotFoundError:
@@ -4726,7 +4824,12 @@ class CollectorBundleAdapter:
         return self._read_deferred_components()[0]
 
     def _defer_components(self, cursor: str, *, reserved: int = 0) -> bool:
-        """Record one waiting bundle; False when the queue is damaged or has no room for it."""
+        """Record one waiting bundle; False when invalid, damaged, or out of room."""
+        try:
+            _parse_component_cursor(cursor)
+        except (ValueError, SourceEvidenceError):
+            logger.error("volume components refusing invalid deferred cursor: %r", cursor)
+            return False
         deferred, damaged = self._read_deferred_components()
         if damaged:
             return False  # preserve corrupt queue evidence untouched

@@ -142,6 +142,10 @@ class SourceRuntimeState:
         )
 
 
+class CollectorStateError(RuntimeError):
+    """Persisted collector-state.json exists but is unreadable or corrupt."""
+
+
 class CollectorStateStore:
     """Persists per-source auto-pause and quota state on the collector host."""
 
@@ -170,17 +174,25 @@ class CollectorStateStore:
                     fcntl.flock(lock, fcntl.LOCK_UN)
 
     def _load_all(self) -> dict[str, Any]:
-        if not self.state_file.is_file():
-            return {"sources": {}, "quotas": {}}
         try:
-            loaded = json.loads(self.state_file.read_text(encoding="utf-8"))
-            if isinstance(loaded, dict):
-                loaded.setdefault("sources", {})
-                loaded.setdefault("quotas", {})
-                return loaded
-        except ValueError:
-            pass
-        return {"sources": {}, "quotas": {}}
+            text = self.state_file.read_text(encoding="utf-8")
+        except FileNotFoundError:
+            return {"sources": {}, "quotas": {}}
+        except (OSError, UnicodeDecodeError) as exc:
+            raise CollectorStateError(f"collector state file unreadable: {self.state_file}: {exc}") from exc
+        try:
+            loaded = json.loads(text)
+        except ValueError as exc:
+            raise CollectorStateError(f"collector state file corrupt: {self.state_file}: {exc}") from exc
+        if not isinstance(loaded, dict):
+            raise CollectorStateError(f"collector state file must be a JSON object: {self.state_file}")
+        for section in ("sources", "quotas"):
+            value = loaded.setdefault(section, {})
+            if not isinstance(value, dict):
+                raise CollectorStateError(f"collector state section {section!r} must be a JSON object: {self.state_file}")
+        if "close_capture" in loaded and not isinstance(loaded["close_capture"], dict):
+            raise CollectorStateError(f"collector state section 'close_capture' must be a JSON object: {self.state_file}")
+        return loaded
 
     def _save_all(self, data: Mapping[str, Any]) -> None:
         self.state_file.parent.mkdir(parents=True, exist_ok=True)
@@ -202,8 +214,19 @@ class CollectorStateStore:
         now: datetime | None = None,
     ) -> SourceRuntimeState:
         data = self._load_all()
-        raw = data["sources"].get(source_id) or {}
-        state = SourceRuntimeState.from_dict(source_id, raw)
+        raw = data["sources"].get(source_id)
+        if raw is None:
+            raw = {}
+        elif not isinstance(raw, Mapping):
+            raise CollectorStateError(f"collector state entry for source {source_id!r} must be a JSON object")
+        try:
+            state = SourceRuntimeState.from_dict(source_id, raw)
+            if state.retry_at:
+                _utc(state.retry_at)
+            if state.last_run_at:
+                _utc(state.last_run_at)
+        except (ValueError, TypeError) as exc:
+            raise CollectorStateError(f"collector state entry for source {source_id!r} is corrupt: {exc}") from exc
         now = now or datetime.now(timezone.utc)
         history = state.block_history or []
         rate_limited = bool(history) and all(reason.startswith("http_429:") for reason in history)
@@ -284,7 +307,11 @@ class CollectorStateStore:
 
     @_transaction
     def close_capture_state(self, source_id: str, trade_date: str) -> dict[str, Any]:
-        snapshot = self._load_all().get("close_capture", {}).get(source_id, {})
+        snapshot = self._load_all().get("close_capture", {}).get(source_id)
+        if snapshot is None:
+            return {}
+        if not isinstance(snapshot, Mapping):
+            raise CollectorStateError(f"collector close_capture entry for {source_id!r} must be a JSON object")
         return dict(snapshot) if snapshot.get("trade_date") == trade_date else {}
 
     @_transaction
@@ -297,17 +324,31 @@ class CollectorStateStore:
     def close_capture_status(self) -> dict[str, Any]:
         return dict(self._load_all().get("close_capture", {}))
 
+    @staticmethod
+    def _quota_count(quotas: Mapping[str, Any], quota_key: str, date_str: str) -> int:
+        by_date = quotas.get(quota_key)
+        if by_date is None:
+            return 0
+        if not isinstance(by_date, Mapping):
+            raise CollectorStateError(f"collector quota entry for {quota_key!r} must be a JSON object")
+        raw = by_date.get(date_str)
+        if raw is None:
+            return 0
+        if isinstance(raw, bool) or not isinstance(raw, int) or raw < 0:
+            raise CollectorStateError(f"collector quota count for {quota_key!r}/{date_str!r} is invalid: {raw!r}")
+        return raw
+
     @_transaction
     def get_daily_quota_usage(self, quota_key: str, date_str: str) -> int:
         data = self._load_all()
-        return int((data.get("quotas", {}).get(quota_key) or {}).get(date_str) or 0)
+        return self._quota_count(data["quotas"], quota_key, date_str)
 
     @_transaction
     def reserve_daily_units(self, quota_key: str, date_str: str, units: int, cap: int) -> bool:
         """Reserve ``units`` of one day's ``cap``. Only that day's count is kept, so the entry stays one line."""
         data = self._load_all()
-        quotas = data.setdefault("quotas", {})
-        used = int((quotas.get(quota_key) or {}).get(date_str) or 0)
+        quotas = data["quotas"]
+        used = self._quota_count(quotas, quota_key, date_str)
         if used + units > cap:
             return False
         quotas[quota_key] = {date_str: used + units}
@@ -317,9 +358,10 @@ class CollectorStateStore:
     @_transaction
     def add_daily_quota_usage(self, quota_key: str, date_str: str, units: int) -> int:
         data = self._load_all()
-        quotas = data.setdefault("quotas", {})
+        quotas = data["quotas"]
+        used = self._quota_count(quotas, quota_key, date_str)
         by_date = quotas.setdefault(quota_key, {})
-        updated = int(by_date.get(date_str) or 0) + int(units)
+        updated = used + int(units)
         by_date[date_str] = updated
         self._save_all(data)
         return updated

@@ -827,6 +827,9 @@ def test_a_copy_that_lost_nothing_keeps_its_name_when_pins_become_unreadable(env
 
 @pytest.mark.parametrize("cut", ["torn_normalized", "torn_raw", "raw_only"])
 def test_a_cut_off_write_is_set_aside_and_replayed_once(tmp_path, monkeypatch, cut):
+    pin = tmp_path / "no-pins.json"
+    pin.write_text(json.dumps({"note": "nothing pinned"}), encoding="utf-8")
+    monkeypatch.setenv("SOURCE_INGEST_PIN_EVIDENCE_PATHS", str(pin))
     root, _, adapter, cursor = _setup_after_price(tmp_path, monkeypatch)
     with deferred_collector_acknowledgement():
         _ingest(adapter, root, cursor=cursor, run="components-1")  # never acknowledged
@@ -848,6 +851,57 @@ def test_a_cut_off_write_is_set_aside_and_replayed_once(tmp_path, monkeypatch, c
     assert {p.read_bytes() for p in damaged} == evidence
     assert cb.sealed_component_cache(_cache_dirs(root)[0])
     assert all(ret._sealed_run_file(p) for p in damaged)  # evidence ages out with its date
+
+
+@pytest.mark.parametrize("pinned", [True, False])
+def test_dotted_run_id_preserves_full_id_and_pins_on_torn_write(tmp_path, monkeypatch, pinned):
+    run_id = "sample.jsonl.42"
+    root, host, adapter, cursor = _setup_after_price(tmp_path, monkeypatch)
+    evidence_dir = tmp_path / "evidence"
+    evidence_dir.mkdir()
+    pin_file = evidence_dir / "pin.json"
+    pin_file.write_text(
+        json.dumps({"ingest_run_id": run_id} if pinned else {"note": "nothing pinned"}),
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("SOURCE_INGEST_PIN_EVIDENCE_PATHS", str(pin_file))
+    with deferred_collector_acknowledgement():
+        _ingest(adapter, root, cursor=cursor, run=run_id)
+    gc.collect()
+    (raw,) = root.glob(f"raw/*/{DATASET}/date=2026-12-22/{run_id}.jsonl")
+    norm = root / "normalized" / DATASET / "date=2026-12-22" / f"{run_id}.jsonl"
+    raw.write_bytes(raw.read_bytes()[:-10])
+    raw_before, norm_before = raw.read_bytes(), norm.read_bytes()
+    if pinned:
+        assert run_id in PinSource.from_env(run_files_root=root).read().run_ids
+
+    again = _deliver(_adapter(host, root), root, cursor=cursor, run="retry-after-torn")
+
+    intraday = tmp_path / "intraday"
+    (intraday / "normalized" / "tw_price_1m").mkdir(parents=True)
+    sweeper = RetentionSweeper(
+        daily_bars_store=DailyBarsStore(root), report_path=tmp_path / "retention.jsonl", keyed_root=root,
+        pin_source=PinSource([evidence_dir], run_files_root=root),
+        environ={ret.MODE_ENV: "delete", ret.ALLOW_LARGE_ENV: "1", "INTRADAY_STORE_ROOT": str(intraday)},
+        today=lambda: "2029-01-15",
+    )
+    if pinned:
+        assert not list(root.rglob("*.damaged"))
+        assert raw.read_bytes() == raw_before and norm.read_bytes() == norm_before
+        assert again.observed["health_state"] == "degraded"
+        assert "collector_volume_components_run_damaged:1" in again.observed["reasons"]
+        sweeper.run()
+        assert raw.read_bytes() == raw_before and norm.read_bytes() == norm_before
+    else:
+        damaged = sorted(root.rglob("*.damaged"))
+        assert len(damaged) == 2
+        assert all(p.name.startswith(f"{run_id}.") for p in damaged)
+        assert not any(p.name.startswith("sample.") and not p.name.startswith(f"{run_id}.") for p in damaged)
+        assert len(again.records) == 8 and len(_stored(root)) == 8
+        # Pinning the full run id later still protects the .damaged evidence during retention.
+        pin_file.write_text(json.dumps({"ingest_run_id": run_id}), encoding="utf-8")
+        sweeper.run()
+        assert all(p.is_file() for p in damaged)
 
 
 def _listing(env) -> Path:
@@ -1253,3 +1307,36 @@ def test_corrupt_deferred_queue_preserves_evidence_degrades_and_lets_prices_adva
     queue.unlink()
     healthy = _deliver(adapter, root, cursor=replayed.next_cursor, run="settled-after-clear")
     assert healthy.no_new_data and healthy.observed["health_state"] == "healthy", healthy.observed["reasons"]
+
+
+@pytest.mark.parametrize("cadence", [0, 1800])
+@pytest.mark.parametrize("bad_cursor", [
+    "2026-12-22T06:40:00Z#close-2026-12-22-1440",
+    "2026-12-22T10:00:00Z#volume-components-20261222T100000Z|items=1",
+    "2026-12-22T10:00:00+00:00#volume-components-20261222T100000Z",
+])
+def test_non_component_or_noncanonical_queue_cursor_never_replays_prices(
+        tmp_path, monkeypatch, cadence, bad_cursor):
+    root, host, adapter, cursor = _setup_after_price(tmp_path, monkeypatch)
+    adapter = replace(adapter, cadence_seconds=cadence)
+    consumed = _deliver(adapter, root, cursor=cursor, run="components-ok")
+    assert len(consumed.records) == 8 and len(_stored(root)) == 8
+    queue = adapter._deferred_components_path()
+    payload = json.dumps({"cursors": [bad_cursor]})
+    queue.write_text(payload, encoding="utf-8")
+
+    for i in range(2):
+        idle = _deliver(adapter, root, cursor=consumed.next_cursor, run=f"idle-{i}")
+        assert not idle.records
+        assert idle.observed["health_state"] == "degraded"
+        assert "collector_volume_components_queue_damaged:1" in idle.observed["reasons"]
+        assert not any("capacity_full" in r for r in idle.observed["reasons"]), idle.observed["reasons"]
+        assert queue.read_text(encoding="utf-8") == payload
+
+    later_price_run = _publish_later_price(host)
+    flowed = _deliver(adapter, root, cursor=consumed.next_cursor, run="later-price")
+    assert flowed.records and flowed.next_cursor.endswith(later_price_run)
+    assert flowed.observed["health_state"] == "degraded"
+    assert "collector_volume_components_queue_damaged:1" in flowed.observed["reasons"]
+    assert not any("capacity_full" in r for r in flowed.observed["reasons"]), flowed.observed["reasons"]
+    assert queue.read_text(encoding="utf-8") == payload

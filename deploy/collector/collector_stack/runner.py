@@ -65,7 +65,7 @@ from .spiders import (
     TW_EXCHANGE_HOLIDAYS,
     latest_published_trading_date,
 )
-from .state import CollectorStateStore, SourceRuntimeState, _utc
+from .state import CollectorStateError, CollectorStateStore, SourceRuntimeState, _utc
 
 
 class SourceDisabledError(CollectorConfigError):
@@ -1390,6 +1390,9 @@ def capture_volume_components(
             _capture_volume_components_locked(runner, result, now=now, clock_start=clock_start)
     except VolumeComponentsBusyError:
         result.sources[VOLUME_COMPONENTS_STATE_KEY] = "retry:busy"
+    except CollectorStateError as exc:
+        logger.error("volume components for %s refused: %s", trade_date, exc)
+        result.sources[VOLUME_COMPONENTS_STATE_KEY] = "failed:CollectorStateError"
     return result
 
 
@@ -1454,6 +1457,8 @@ def _capture_volume_components_locked(
             clock_start=clock_start, on_request=count_attempt)
     except SourceDisabledError:
         return done("disabled", "disabled", "source_disabled")
+    except CollectorStateError:
+        raise
     except FetchAccessBlockedError as blocked:
         # A refusal is never retried the same day; two in a row (or a 429) pause later days too.
         return done("gave_up", "gave_up", blocked.block_reason)
