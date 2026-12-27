@@ -401,8 +401,8 @@ class Postmortem:
     published_event_id: Optional[str] = None
     linked_evolution_decision_id: Optional[str] = None  # set after EVO-003
 
-    # Owning tenant, stamped at write time from the verified caller. Records written before
-    # tenant stamping carry None and are never returned by a tenant-scoped read.
+    # The verified writer stamps ownership. Legacy rows stay unstamped even
+    # when a default-tenant page explicitly includes them.
     tenant_id: Optional[str] = None
 
     def __post_init__(self) -> None:
@@ -614,6 +614,16 @@ def is_infrastructure_postmortem(pm: Any) -> bool:
     return is_infrastructure_health_incident(shim) or is_monitor_agent_finding_incident(shim)
 
 
+def _postmortem_tenant_visible(
+    row_tenant: Optional[str], tenant_id: Optional[str], legacy_default_tenant_id: Optional[str],
+) -> bool:
+    if tenant_id is None:
+        return legacy_default_tenant_id is None  # Preserve existing unscoped reads.
+    if row_tenant is not None:
+        return row_tenant == tenant_id
+    return tenant_id == legacy_default_tenant_id and bool(tenant_id.strip())
+
+
 def page_postmortem_index(
     index_rows: Any,
     *,
@@ -624,10 +634,14 @@ def page_postmortem_index(
     offset: int = 0,
     limit: Optional[int] = None,
     tenant_id: Optional[str] = None,
+    legacy_default_tenant_id: Optional[str] = None,
+    matcher: Optional[Any] = None,
 ) -> tuple:
     """Filter, count and page narrow postmortem index rows (dicts).
 
-    With ``tenant_id`` only rows stamped with exactly that tenant are visible (unstamped rows never are).
+    Scoped reads require an exact stamp by default. Pass the configured
+    ``legacy_default_tenant_id`` to include unstamped rows only for that tenant.
+    Passing the option without a caller tenant returns no rows.
 
     Returns ``(page_rows, total, hidden_infrastructure_count)`` where ``total``
     counts the visible rows exactly. Rows only need the fields the filters and
@@ -637,7 +651,9 @@ def page_postmortem_index(
     visible: list = []
     hidden = 0
     for row in index_rows:
-        if tenant_id is not None and row.get("tenant_id") != tenant_id:
+        if not _postmortem_tenant_visible(row.get("tenant_id"), tenant_id, legacy_default_tenant_id):
+            continue
+        if matcher is not None and not matcher(row):
             continue
         if incident_id and row.get("incident_id") != incident_id:
             continue
@@ -1919,16 +1935,15 @@ class IncidentStore:
         limit: Optional[int] = None,
         q_sql_needle: Optional[str] = None,
         tenant_id: Optional[str] = None,
+        legacy_default_tenant_id: Optional[str] = None,
     ) -> tuple:
         """``(page_postmortems, total, hidden_infrastructure_count)``, exact."""
         self._refresh_from_disk()
         rows = [pm.to_dict() for pm in self._postmortems.values()]
-        if matcher is not None:
-            rows = [r for r in rows if matcher(r)]
         page, total, hidden = page_postmortem_index(
             rows, incident_id=incident_id, binding_id=binding_id, statuses=statuses,
             hide_infrastructure=hide_infrastructure, offset=offset, limit=limit,
-            tenant_id=tenant_id,
+            tenant_id=tenant_id, legacy_default_tenant_id=legacy_default_tenant_id, matcher=matcher,
         )
         return [self._postmortems[r["postmortem_id"]] for r in page], total, hidden
 
