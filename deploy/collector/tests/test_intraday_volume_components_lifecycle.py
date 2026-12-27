@@ -312,6 +312,21 @@ def test_prune_finishes_the_index_after_an_interruption(tmp_path, test_hasher):
     assert index(host) == []
 
 
+def test_a_publish_after_an_interrupted_prune_keeps_the_index_within_the_cap(tmp_path, test_hasher, monkeypatch):
+    monkeypatch.setattr(runner_module, "VOLUME_COMPONENTS_MAX_BUNDLES", 1)
+    host, _, runner = setup(tmp_path, test_hasher)
+    assert capture(runner, "18:00") == "captured"
+    runner.bundle_writer._update_index(source_id=SOURCE, date_str="2000-01-01", run_id="close-old",
+                                       finished_at="2000-01-01T00:00:00Z", status="complete",
+                                       bundle_sha256="0" * 64)
+    shutil.rmtree(bundle_dirs(host)[0])  # pruned, then stopped before the index step
+
+    run(runner, SYMBOLS, run_id=f"{RUN_ID}-manual")
+
+    assert [p.name for p in bundle_dirs(host)] == [f"{RUN_ID}-manual"]
+    assert index(host) == ["close-old", f"{RUN_ID}-manual"]
+
+
 def test_capture_close_cli_runs_the_same_step(tmp_path, monkeypatch, capsys):
     salt = tmp_path / "salt"
     salt.write_bytes(b"host-local-test-salt-9f8e7d6c5b4a3210-never-committed")

@@ -295,14 +295,31 @@ class RetentionSweeper:
         for name in ("daily_bars", "snapshot_current", "keyed"):
             share = stores[name]["delete_share"]
             if real and not override and share > MAX_DELETE_SHARE:
-                stores[name]["refused"] = (f"would delete {share:.1%} of the store in one run, over the stated limit "
-                                           f"{MAX_DELETE_SHARE:.0%}; set {ALLOW_LARGE_ENV}=1 to override")
-                if name == "daily_bars":
-                    stores["lineage"]["refused"] = stores[name]["refused"]
-                report["status"] = "partial" if report["status"] == "completed" else report["status"]
-        self._sweep_components(report, today=today, real=real, override=override, pin_dates=pin_dates,
-                               pin_runs=pin_runs)
-        if not real:
+                self._refuse(report, name)
+        try:
+            self._sweep_components(report, today=today, real=real, override=override, pin_dates=pin_dates,
+                                   pin_runs=pin_runs)
+            if not real:
+                return
+            # The component deletes take time: a pin written meanwhile is not in the plan made above.
+            try:
+                pins = self.pin_source.read()
+            except PinSourceUnavailable as exc:
+                raise _PinsLost(str(exc)) from exc
+            if (pins.trade_dates, pins.run_ids) != (pin_dates, pin_runs):
+                pin_dates, pin_runs = pins.trade_dates, pins.run_ids
+                bars_plan = self._plan_bars(today, pin_dates, pin_runs, expired, keep_delisted) if state is not None else None
+                keyed_plan = self._plan_keyed(today, pin_dates)
+                self._fill_plan_report(stores, bars_plan, snap_plan, keyed_plan)
+                for name in ("daily_bars", "keyed"):
+                    if not override and stores[name]["delete_share"] > MAX_DELETE_SHARE:
+                        self._refuse(report, name)
+        except _PinsLost as exc:
+            reason = f"pins_unresolved: {exc}"[:300]
+            report["status"], report["reason"] = "blocked", reason
+            report["pins"] = {"resolved": False, "reason": str(exc)[:300]}
+            for name in ("daily_bars", "snapshot_current", "keyed", "volume_components"):
+                stores[name]["blocked"] = reason
             return
         if bars_plan is not None and "refused" not in stores["daily_bars"]:
             self._apply_bars(bars_plan, stores, pin_dates, pin_runs, expired, keep_delisted, today)
@@ -310,6 +327,15 @@ class RetentionSweeper:
             self._apply_snapshot(snap_plan, stores)
         if keyed_plan and "refused" not in stores["keyed"]:
             self._apply_keyed(keyed_plan, stores)
+
+    @staticmethod
+    def _refuse(report: dict[str, Any], name: str) -> None:
+        stores = report["stores"]
+        stores[name]["refused"] = (f"would delete {stores[name]['delete_share']:.1%} of the store in one run, over the "
+                                   f"stated limit {MAX_DELETE_SHARE:.0%}; set {ALLOW_LARGE_ENV}=1 to override")
+        if name == "daily_bars":
+            stores["lineage"]["refused"] = stores[name]["refused"]
+        report["status"] = "partial" if report["status"] == "completed" else report["status"]
 
     def _read_listing(self, today: str) -> tuple[ListingState | None, str | None]:
         if self.listing_state_path is None:
@@ -493,6 +519,8 @@ class RetentionSweeper:
                 else:
                     cut = self._apply_components(doomed, out)
             self._restore_components(cut)
+            if "pins_lost" in out:
+                raise _PinsLost(out.pop("pins_lost"))
 
     def _held_by_minute_store(self, day: str) -> bool:
         """A session whose 1-minute bars, quarantine or verdict still exist may still cite its components."""
@@ -577,21 +605,25 @@ class RetentionSweeper:
                and p.name.removeprefix("date=") < cutoff]
         old += [b for b in bundles if _COMPONENT_DAY_RE.fullmatch(b.parent.name.removeprefix("date="))
                 and b.parent.name.removeprefix("date=") < cutoff]
-        doomed = [p for p in old if p != newest
-                  and not self._component_protected(p, pin_dates, pin_runs, cutoff=cutoff)]
-        items = len(partitions) + len(bundles)
+        leftovers = components_store.volume_component_leftovers(root)
+        doomed = [p for p in leftovers
+                  if not self._component_protected(p, pin_dates, pin_runs, cutoff=cutoff, interrupted=True)]
+        old += leftovers
+        doomed += [p for p in old if p != newest and p not in leftovers
+                   and not self._component_protected(p, pin_dates, pin_runs, cutoff=cutoff)]
+        items = len(partitions) + len(bundles) + len(leftovers)
         out.update(kept_past_retention=len(old) - len(doomed), would_delete_partitions=len(doomed),
                    would_delete_bytes=sum(components_store.tree_size(p) for p in doomed),
                    delete_share=(len(doomed) / items) if items else 0.0)
         return doomed
 
     def _apply_components(self, doomed: list[Path], out: dict[str, Any]) -> set[Path]:
-        """Delete ``doomed`` and the leftovers; the returned copies lost files but are still there."""
+        """Delete ``doomed``; the returned copies lost files but are still there."""
         cut: set[Path] = set()
         root = self.keyed_root
         cutoff = str(out["cutoff"])
         prefix = components_store.VOLUME_COMPONENTS_PRUNING_PREFIX
-        for path in (*components_store.volume_component_leftovers(root), *doomed):
+        for path in doomed:
             interrupted = path.name.startswith(prefix)
             target = path if interrupted else path.with_name(prefix + path.name)
 
@@ -608,17 +640,18 @@ class RetentionSweeper:
                         path.rename(target)
                     removed = _remove_copy(target, still_free)
             except PinSourceUnavailable as exc:
-                out["blocked"] = f"pins_unresolved: {exc}"[:300]
+                out["pins_lost"] = str(exc)[:300]
                 break
             finally:
-                if target.exists() and components_store.tree_size(target) != size:
+                left = components_store.tree_size(target) if target.exists() else size
+                if target.exists() and left != size:
                     cut.add(target)
+                    out["deleted_bytes"] += size - left
             if not removed:
                 out["kept_at_delete"] = out.get("kept_at_delete", 0) + 1
                 continue
-            if not interrupted:
-                out["deleted_partitions"] += 1
-                out["deleted_bytes"] += size
+            out["deleted_partitions"] += 1
+            out["deleted_bytes"] += size
             if "bundle-" in target.name and not any(target.parent.iterdir()):
                 target.parent.rmdir()
         out.update(components_store.volume_components_usage(root))
@@ -661,6 +694,10 @@ class RetentionSweeper:
                  pinned_dates_kept=len(keyed["pinned_kept"]), pinned_dates_kept_sample=keyed["pinned_kept"][:SAMPLE_LIMIT],
                  datasets={n: {"partitions": len(v["partitions"]), "bytes": v["bytes"]} for n, v in keyed["datasets"].items()},
                  delete_share=(keyed["past"] / keyed["partitions"]) if keyed["partitions"] else 0.0)
+
+
+class _PinsLost(Exception):
+    """The pins could not be read again during a run: nothing more may be deleted in any store."""
 
 
 def _sealed_run_file(path: Path) -> bool:

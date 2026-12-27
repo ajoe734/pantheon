@@ -304,6 +304,8 @@ class BundleWriter:
                         dict(entry)
                         for entry in loaded["bundles"]
                         if isinstance(entry, Mapping)
+                        # a prune stopped before its index step must not let the index outgrow the cap
+                        and not _component_bundle_gone(self.bundles_dir, entry)
                         and not (
                             entry.get("source_id") == source_id
                             and entry.get("date") == date_str
@@ -865,6 +867,12 @@ def prune_bundles(
     return result
 
 
+def _component_bundle_gone(bundles_dir: Path, entry: Mapping[str, Any]) -> bool:
+    """Whether ``entry`` names a volume-components bundle whose directory was removed."""
+    return str(entry.get("run_id") or "").startswith(_COMPONENT_RUN_PREFIX) and not (
+        bundles_dir / str(entry.get("source_id")) / str(entry.get("date")) / str(entry.get("run_id"))).is_dir()
+
+
 def _drop_pruned_component_entries(root: Path) -> list[Path]:
     """Remove index entries of volume-component bundles that no longer exist, so the index stays bounded.
 
@@ -883,7 +891,7 @@ def _drop_pruned_component_entries(root: Path) -> list[Path]:
             for e in entries:
                 if str(e.get("run_id") or "").startswith(_COMPONENT_RUN_PREFIX):
                     bdir = bundles_dir / str(e["source_id"]) / str(e["date"]) / str(e["run_id"])
-                    if not bdir.is_dir():
+                    if _component_bundle_gone(bundles_dir, e):
                         continue
                     if not (bdir / "manifest.json").is_file():
                         logger.error("published bundle has no manifest, kept as evidence: %s", bdir)

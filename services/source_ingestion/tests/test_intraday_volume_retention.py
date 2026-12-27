@@ -27,6 +27,8 @@ from services.source_ingestion.market_data_storage import MarketDataStorageWrite
 from services.source_ingestion.pin_source import PinSource
 from services.source_ingestion.connectors.collector_bundle import volume_components_usage
 from services.source_ingestion.retention import RetentionSweeper
+from services.source_ingestion.security_listing import ListingState
+from services.source_ingestion.tests.test_retention import _row
 from services.source_ingestion.tests.test_intraday_volume_basis import (
     _adapter,
     _collector_modules,
@@ -842,3 +844,120 @@ def test_a_cut_off_write_is_set_aside_and_replayed_once(tmp_path, monkeypatch, c
     assert {p.read_bytes() for p in damaged} == evidence
     assert cb.sealed_component_cache(_cache_dirs(root)[0])
     assert all(ret._sealed_run_file(p) for p in damaged)  # evidence ages out with its date
+
+
+def _listing(env) -> Path:
+    path = env.tmp / "security-listing.jsonl"
+    ListingState(last_success_date=TODAY).save(path)
+    return path
+
+
+@pytest.mark.parametrize("change", ["unreadable_during_component_delete", "written_after_component_delete"])
+def test_a_pin_change_during_the_component_delete_reaches_the_other_stores(env, monkeypatch, change):
+    day = "2018-01-03"
+    store = DailyBarsStore(env.root)
+    store.write_day(day, [_row("2330.TWSE", day, "bars-1")], ingest_run_id="bars-1", connector_id="c")
+    paths = _run_files(env.root, OLD)
+    env.pin(note="nothing pinned")
+    rename = Path.rename
+
+    def then_change(self, target):
+        done = rename(self, target)
+        if Path(target).name.startswith(".pruning-"):
+            if change == "written_after_component_delete":
+                (env.evidence / "late.json").write_text(json.dumps({"trade_date": day}))
+            else:
+                (env.evidence / "pin.json").write_text("{")
+        return done
+
+    monkeypatch.setattr(Path, "rename", then_change)
+
+    report = env.sweeper(listing_state_path=_listing(env)).run()
+
+    assert store.dates() == [day]
+    assert report["stores"]["daily_bars"]["deleted_partitions"] == 0
+    if change == "unreadable_during_component_delete":
+        assert report["status"] == "blocked" and report["reason"].startswith("pins_unresolved")
+        assert not report["pins"]["resolved"] and all(p.exists() for p in paths)
+        assert all(report["stores"][n]["blocked"] for n in ("daily_bars", "snapshot_current", "keyed"))
+    else:
+        assert report["stores"]["daily_bars"]["pinned_dates_kept"] == 1
+
+
+def test_a_renamed_leftover_is_planned_limited_protected_and_counted(env):
+    first, second = _run_files(env.root, OLD)
+    renamed = first.rename(first.with_name(f".pruning-{first.name}"))
+    (second / "stop.tmp").write_text("x")  # unsealed: protected
+    before = volume_components_usage(env.root)["total_bytes"]
+
+    planned = env.run(mode="dry_run")
+    assert planned["would_delete_partitions"] == 1 and planned["would_delete_bytes"] > 0
+    assert planned["delete_share"] == 0.5 and renamed.exists()
+
+    refused = env.run(override=False)
+    assert "refused" in refused and refused["deleted_partitions"] == 0
+    assert first.exists() and second.exists() and volume_components_usage(env.root)["total_bytes"] == before
+
+    first.rename(renamed)
+    out = env.run()
+    assert out["deleted_partitions"] == 1 and out["deleted_bytes"] == planned["would_delete_bytes"]
+    assert not renamed.exists() and second.exists()
+    assert out["total_bytes"] == before - out["deleted_bytes"]
+
+
+@pytest.mark.parametrize("restored_list", [True, False])
+def test_a_cached_copy_that_was_never_stored_is_not_sealed_by_an_unmatched_list(tmp_path, monkeypatch, restored_list):
+    root, host, adapter, cursor = _setup_after_price(tmp_path, monkeypatch)
+    with deferred_collector_acknowledgement():
+        stopped = adapter.pull(cursor=cursor)  # cached, then stopped before write_run and the acknowledgement
+    assert len(stopped.records) == 8 and not _stored(root)
+    del stopped
+    gc.collect()
+
+    monkeypatch.setenv("SOURCE_INGEST_ACTIVE_PAPER_SYMBOLS", "9999.TWSE")
+    adapter = _adapter(host, root)
+    unmatched = _deliver(adapter, root, cursor=cursor, run="components-1")
+    assert not unmatched.records and not cb.sealed_component_cache(_cache_dirs(root)[0])
+    idle = _deliver(adapter, root, cursor=unmatched.next_cursor, run="components-2")
+    assert idle.observed["health_state"] == "degraded" and not cb.sealed_component_cache(_cache_dirs(root)[0])
+
+    monkeypatch.setenv("SOURCE_INGEST_ACTIVE_PAPER_SYMBOLS",
+                       "2330.TWSE,0050.TWSE" if restored_list else "2330.TWSE")
+    found = _deliver(adapter, root, cursor=idle.next_cursor, run="components-3")
+    assert len(found.records) == len(_stored(root)) == (8 if restored_list else 4)
+    assert cb.sealed_component_cache(_cache_dirs(root)[0]) is restored_list
+    settled = _deliver(adapter, root, cursor=found.next_cursor, run="components-4")
+    assert not settled.records
+    if not restored_list:  # the rows still only in the cache keep it waiting and reported
+        assert settled.observed["health_state"] == "degraded"
+        monkeypatch.setenv("SOURCE_INGEST_ACTIVE_PAPER_SYMBOLS", "2330.TWSE,0050.TWSE")
+        assert len(_deliver(adapter, root, cursor=settled.next_cursor, run="components-5").records) == 4
+        assert len(_stored(root)) == 8 and cb.sealed_component_cache(_cache_dirs(root)[0])
+        settled = _deliver(adapter, root, cursor=settled.next_cursor, run="components-6")
+    assert settled.observed["health_state"] == "healthy" and settled.no_new_data
+
+
+@pytest.mark.parametrize("same_content", [True, False])
+def test_an_unreadable_queued_copy_does_not_block_the_next_one(tmp_path, monkeypatch, same_content):
+    root, host, adapter, cursor = _setup_after_price(tmp_path, monkeypatch)
+    items = _items()
+    if not same_content:
+        items = [replace(i, raw_bytes=i.raw_bytes + b" ") for i in items]
+    _publish_components(host, items, run_id=LATER)
+    _host_status(host)
+    with monkeypatch.context() as patch:
+        patch.setattr(cb, "VOLUME_COMPONENTS_MAX_BUNDLES", 0)
+        for run in ("refused-1", "refused-2"):
+            cursor = _deliver(adapter, root, cursor=cursor, run=run).next_cursor
+    _publish_later_price(host)
+    cursor = _deliver(adapter, root, cursor=cursor, run="price-2").next_cursor
+    assert len(adapter._deferred_components()) == 2
+    first = min(adapter._deferred_components()).partition("#")[2]
+    (raw,) = host.glob(f"bundles/*/*/{first}/raw")
+    shutil.rmtree(raw)
+
+    found = _deliver(adapter, root, cursor=cursor, run="components-1")
+
+    assert len(found.records) == len(_stored(root)) == 8
+    settled = _deliver(adapter, root, cursor=cursor, run="components-2")
+    assert not settled.records and len(_stored(root)) == 8

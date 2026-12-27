@@ -1921,6 +1921,7 @@ class CollectorBundleAdapter:
                 unverified_pending = True
                 break
             skip = partial_skip if key == base_cursor else 0
+            claimed, admitted = set(hold.claimed), set(hold.admitted)  # returned if this bundle cannot be read
             try:
                 if self._priority_latest_enabled() and priority_state.get("items") and key < str(priority_state.get("key") or ""):
                     scope = self._metadata_scope(transport)
@@ -2121,6 +2122,7 @@ class CollectorBundleAdapter:
                 # keeps the already verified prefix; that bundle stays pending (no skip, no
                 # forged completion). With nothing verified yet, the timeout is not progress.
                 if verified and deadline is not None and time.monotonic() >= deadline:
+                    hold.claimed, hold.admitted = claimed, admitted
                     unverified_pending = True
                     break
                 raise
@@ -2128,6 +2130,7 @@ class CollectorBundleAdapter:
                 if not (replay and str(entry.get("run_id") or "").startswith(VOLUME_COMPONENT_RUN_PREFIX)):
                     raise
                 logger.error("volume components %s cannot be read again: %s", entry.get("run_id"), exc)
+                hold.claimed, hold.admitted = claimed, admitted  # another copy of these rows may be readable
                 unreadable += 1
                 continue
             verified.append(bundle)
@@ -2395,9 +2398,14 @@ class CollectorBundleAdapter:
                         )
                     ):
                         self._acknowledge_boundary(boundary)
+                    unstored: set[str] = set()
                     for bundle in stored_bundles:
                         self._acknowledge_boundary(bundle)
-                    done = ({b.cursor for b in stored_bundles} - hold.unmatched) & self._deferred_components()
+                        if self._cached_rows_unstored(bundle):
+                            unstored.add(bundle.cursor)  # an earlier pull stopped before storing them
+                            self._defer_components(bundle.cursor)
+                    done = (({b.cursor for b in stored_bundles} - hold.unmatched - unstored)
+                            & self._deferred_components())
                     if done:
                         self._save_deferred_components(self._deferred_components() - done)
                     self.save_resume_cursor(result)
@@ -3667,7 +3675,8 @@ class CollectorBundleAdapter:
         ack = self._boundary_ack(bundle)
         if component:
             # A receipt is written once, by the pull that wrote the copy; local content is never re-signed.
-            if path.exists() or not self._component_cache_intact(bundle, complete=True):
+            if (path.exists() or not self._component_cache_intact(bundle, complete=True)
+                    or self._cached_rows_unstored(bundle)):
                 return
             # lets retention verify the cached copy without the collector
             ack["cache_manifest_sha256"] = _sha256((bundle_dir / "manifest.json").read_bytes())
@@ -3986,8 +3995,12 @@ class CollectorBundleAdapter:
             return row.get("dataset") != VOLUME_COMPONENT_DATASET or not isinstance(symbol, str) or symbol in codes
 
         rows = [row for row in bundle.items if listed(row)]
+        stored = self._stored_component_shas({str(row.get("trade_date") or "") for row in rows})
+        return replace(bundle, items=tuple(row for row in rows if self._item_sha(bundle, row) not in stored))
+
+    def _stored_component_shas(self, days: Iterable[str]) -> set[str]:
         stored: set[str] = set()
-        for day in {str(row.get("trade_date") or "") for row in rows}:
+        for day in days:
             for path in (self._raw_root() / "normalized" / VOLUME_COMPONENT_DATASET / f"date={day}").glob("*.jsonl*"):
                 opener = gzip.open if path.suffix == ".gz" else open
                 try:
@@ -3998,7 +4011,20 @@ class CollectorBundleAdapter:
                                 stored.add(row.get("item_content_sha256"))
                 except (OSError, EOFError, ValueError, AttributeError, zlib.error) as exc:
                     logger.error("volume components run file %s cannot be read: %s", path, exc)
-        return replace(bundle, items=tuple(row for row in rows if self._item_sha(bundle, row) not in stored))
+        return stored
+
+    def _cached_rows_unstored(self, bundle: VerifiedBundle) -> bool:
+        """Whether the cached copy lists a row no run file holds (its pull stopped before storing it)."""
+        try:
+            items = json.loads((self._raw_bundle_path(bundle) / "manifest.json").read_bytes())["items"]
+            days = {match.group(0) for item in items
+                    if (match := re.search(r"\d{4}-\d{2}-\d{2}", str(item["item_id"])))}
+            stored = self._stored_component_shas(days)
+            return any(str(item["content_sha256"]).lower() not in stored for item in items)
+        except FileNotFoundError:
+            return False  # no cached copy
+        except (OSError, ValueError, KeyError, TypeError):
+            return True
 
     @staticmethod
     def _item_sha(bundle: VerifiedBundle, row: Mapping[str, Any]) -> str:
@@ -4085,7 +4111,9 @@ class CollectorBundleAdapter:
         codes = frozenset(_intraday_symbol_codes())
         listed = tuple(row for row in bundle.items if row.get("symbol") in codes)
         if not listed:
-            if bundle.cursor in deferred:
+            # A cached copy with rows never stored keeps waiting too, for the list to name them again.
+            if bundle.cursor in deferred or (self._cached_rows_unstored(bundle)
+                                             and self._defer_components(bundle.cursor)):
                 hold.unmatched.add(bundle.cursor)
             return
         cache = self._raw_bundle_path(bundle)
