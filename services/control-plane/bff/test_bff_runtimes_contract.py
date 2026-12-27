@@ -2592,3 +2592,154 @@ def test_direct_ports_sync_authorized_owner_read_tenant_before_first_read(
                 owner_reads.selected_tenant.reset(sel_tok)
     finally:
         owner_reads.authorization.reset(auth_tok)
+
+
+def test_runtime_port_and_routes_map_exhausted_deadline_and_cache_errors(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import time
+    from services.control_plane.bff.core import owner_reads
+    from services.control_plane.bff.ports.reconciliation_drift_reads import (
+        ReconciliationDriftReadsPort,
+    )
+
+    _clear_default_tenant_env(monkeypatch)
+    monkeypatch.setenv("PANTHEON_BFF_AUTH_STUB", "true")
+    monkeypatch.setenv("PANTHEON_BFF_AUTH_MODE", "permissive")
+
+    records = [
+        {
+            "binding_id": "b",
+            "runtime_binding_id": "b",
+            "runtime_id": "r",
+            "status": "active",
+            "deployment_mode": "paper",
+            "deployment_stage": "paper",
+            "metadata": {"tenant_id": "tenant-a"},
+        }
+    ]
+    provider_calls = 0
+    drift_calls: list[tuple[str | None, str | None]] = []
+
+    def _provider() -> list[dict[str, Any]]:
+        nonlocal provider_calls
+        provider_calls += 1
+        return list(records)
+
+    def _drift_reader(bid: str | None, rid: str | None) -> dict[str, Any] | None:
+        drift_calls.append((bid, rid))
+        return {"runtime_id": rid, "binding_id": bid, "tenant_id": "tenant-a"}
+
+    # 1. Direct RuntimePort and ReadSurfacePorts under exhausted management_read_deadline.
+    rt_port = RuntimePort(runtime_bindings_provider=_provider)
+    ports = ReadSurfacePorts(
+        persona_capital_runtime=PersonaCapitalRuntimeDomainPort(runtime_port=rt_port),
+        reconciliation_drift_reads=ReconciliationDriftReadsPort(
+            records_provider=lambda *, binding_id=None, runtime_id=None, tenant_id=None: (
+                drift_calls.append((binding_id, runtime_id)) or []
+            ),
+            default_tenant_id="tenant-a",
+        ),
+    )
+
+    cache_tok = owner_reads.request_read_cache.set({})
+    dead_tok = owner_reads.management_read_deadline.set(time.monotonic() - 0.5)
+    try:
+        with owner_reads.capture_narrow_port_unavailable() as sink:
+            status = rt_port.get_surface_status()
+            assert status["status"] == "unavailable"
+            assert status["source"] == "unavailable"
+            assert len(sink) == 1 and sink[0][0] == "pcr_runtime_bindings" and isinstance(sink[0][1], TimeoutError)
+
+        assert rt_port.list_runtime_bindings() == []
+
+        with owner_reads.capture_narrow_port_unavailable() as sink:
+            assert rt_port.get_runtime_binding("b") is None
+            assert len(sink) == 1 and sink[0][0] == "pcr_runtime_bindings" and isinstance(sink[0][1], TimeoutError)
+
+        with owner_reads.capture_narrow_port_unavailable() as sink:
+            assert rt_port.get_runtime_binding_by_runtime_id("r") is None
+            assert len(sink) == 1 and sink[0][0] == "pcr_runtime_bindings" and isinstance(sink[0][1], TimeoutError)
+
+        with owner_reads.capture_narrow_port_unavailable() as sink:
+            res_rt = rt_port.resolve_current_runtime_binding("r")
+            assert res_rt.status == "unavailable"
+            assert res_rt.source == "unavailable"
+            assert "owner read budget exhausted" in (res_rt.error or "")
+            assert len(sink) == 1 and sink[0][0] == "pcr_runtime_bindings" and isinstance(sink[0][1], TimeoutError)
+
+        res_ports = ports.resolve_current_runtime_binding("r")
+        assert res_ports.status == "unavailable"
+        assert res_ports.source == "unavailable"
+        assert "owner read budget exhausted" in (res_ports.error or "")
+
+        assert ports.get_paper_live_drift_report("r") is None
+        assert ports.get_paper_live_drift_report("r", tenant_id="tenant-a") is None
+        assert ports.get_paper_live_drift_report("r", binding_id="b", tenant_id="tenant-a") is None
+        assert drift_calls == []
+        assert provider_calls == 0
+    finally:
+        owner_reads.management_read_deadline.reset(dead_tok)
+        owner_reads.request_read_cache.reset(cache_tok)
+
+    # 2. Cache-level unconfigured error maps to 'missing' without recording narrow-port unavailability.
+    unconfigured_key = ("pcr_runtime_bindings", id(rt_port), owner_reads.selected_tenant.get())
+    cache_tok = owner_reads.request_read_cache.set(
+        {unconfigured_key: (False, RuntimeError("runtime-manager unconfigured"))}
+    )
+    try:
+        with owner_reads.capture_narrow_port_unavailable() as sink:
+            status = rt_port.get_surface_status()
+            assert status["status"] == "unavailable"
+            assert status["source"] == "missing"
+            assert rt_port.get_runtime_binding("b") is None
+            assert rt_port.get_runtime_binding_by_runtime_id("r") is None
+            res_missing = rt_port.resolve_current_runtime_binding("r")
+            assert res_missing.status == "unavailable"
+            assert res_missing.source == "missing"
+            assert "unconfigured" in (res_missing.error or "").lower()
+            assert sink == []
+        assert provider_calls == 0
+    finally:
+        owner_reads.request_read_cache.reset(cache_tok)
+
+    # 3. Mounted routes (including drift) return 503 / unavailable list instead of 500 under exhausted deadline.
+    headers = {"Authorization": "Bearer op-a:operator:tenant-a"}
+    provider_calls = 0
+    drift_calls.clear()
+    with _real_port_runtime_bff(_provider, drift_reader=_drift_reader) as (client, _ports):
+        cache_tok = owner_reads.request_read_cache.set({})
+        dead_tok = owner_reads.management_read_deadline.set(time.monotonic() - 0.5)
+        try:
+            for path in (
+                "/api/v1/runtimes/r/status",
+                "/bff/runtimes/r",
+                "/api/v1/runtime-bindings/b",
+                "/api/v1/operator/paper-live-drift/r",
+            ):
+                resp = client.get(path, headers=headers)
+                assert resp.status_code == 503, f"{path}: {resp.status_code} {resp.text}"
+                assert resp.json()["error"]["code"] == "DEPENDENCY_UNAVAILABLE"
+
+            rt01 = client.get("/api/v1/runtime-bindings", headers=headers)
+            assert rt01.status_code == 200, rt01.text
+            assert rt01.json()["data"] == []
+            assert rt01.json()["meta"]["surfaces"]["runtime_binding_list"]["status"] == "unavailable"
+
+            bff_list = client.get("/bff/runtimes", headers=headers)
+            assert bff_list.status_code == 200, bff_list.text
+            assert bff_list.json()["items"] == []
+            assert bff_list.json()["meta"]["surfaces"]["runtimes"]["status"] == "unavailable"
+
+            assert drift_calls == []
+            assert provider_calls == 0
+        finally:
+            owner_reads.management_read_deadline.reset(dead_tok)
+            owner_reads.request_read_cache.reset(cache_tok)
+
+        assert owner_reads.request_read_cache.get() is None
+        assert owner_reads.management_read_deadline.get() is None
+
+        recovered = client.get("/api/v1/runtimes/r/status", headers=headers)
+        assert recovered.status_code == 200, recovered.text
+        assert recovered.json()["data"]["binding_id"] == "b"

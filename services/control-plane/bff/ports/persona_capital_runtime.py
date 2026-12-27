@@ -778,13 +778,20 @@ class RuntimePort:
         self._runtime_bindings_provider = runtime_bindings_provider
 
     def _get_raw_bindings_with_error(self) -> Tuple[str, List[Dict[str, Any]], Optional[Exception]]:
-        return _cached_port_records_with_error(
-            "pcr_runtime_bindings", self, self._store, "list_runtime_bindings", self._runtime_bindings_provider
-        )
+        try:
+            return _cached_port_records_with_error(
+                "pcr_runtime_bindings", self, self._store, "list_runtime_bindings", self._runtime_bindings_provider
+            )
+        except Exception as exc:
+            if _is_unconfigured(exc):
+                return "missing", [], None
+            note_narrow_port_unavailable("pcr_runtime_bindings", exc)
+            return "unavailable", [], exc
 
     def _get_raw_bindings(self) -> Tuple[str, List[Dict[str, Any]]]:
-        source, records, _err = self._get_raw_bindings_with_error()
-        return source, records
+        return _cached_port_records(
+            "pcr_runtime_bindings", self, self._store, "list_runtime_bindings", self._runtime_bindings_provider
+        )
 
     @staticmethod
     def _normalize_runtime_binding(record: Mapping[str, Any]) -> Dict[str, Any]:
