@@ -1147,6 +1147,25 @@ def test_taifex_preflight_does_not_skip_on_fresh_twse_snapshot_when_ssf_missing_
 def test_taifex_preflight_skips_weekend_holiday_and_recovers_latest_closed_session() -> None:
     from services.source_ingestion.connectors.taiwan_official import governed_taiwan_calendar_evidence
 
+    def _complete_ssf_connector(session_date: str, last_success_at: str) -> dict:
+        return {
+            "connector_id": "tw-taifex-futures-options-chip",
+            "freshness": {"last_success_at": last_success_at},
+            "latest_source_record": {
+                "source_id": "tw-taifex:taifex_ssf_contracts:QFF:202611:abc",
+                "status": "normalized",
+                "metadata": {
+                    "date": session_date,
+                    "dataset": "taifex_ssf_contracts",
+                    "schema_hash": "tw_taifex_ssf_contracts.v1",
+                },
+                "provenance": {
+                    "dataset": "taifex_ssf_contracts",
+                    "schema_hash": "tw_taifex_ssf_contracts.v1",
+                },
+            },
+        }
+
     fresh_friday_twse_snapshot = {
         "snapshot_id": "snap-2026-11-06",
         "event_time": "2026-11-06T06:30:00Z",
@@ -1158,29 +1177,46 @@ def test_taifex_preflight_skips_weekend_holiday_and_recovers_latest_closed_sessi
         },
     }
 
-    # 1. Sunday 2026-11-08 (run 42488948670 timestamp) with missing TAIFEX dataset skips with reason=weekend
-    res_sun, paths_sun = _run_embedded_preflight(
+    # 1. Sunday 2026-11-08 (run 42488948670 timestamp) with missing TAIFEX dataset checks internal readback once and proceeds to catch up 2026-11-06.
+    res_sun_missing, paths_sun_missing = _run_embedded_preflight(
         now_utc="2026-11-08T14:21:20Z",
         twse_snapshot=fresh_friday_twse_snapshot,
         taifex_readback_connector=None,
     )
-    assert res_sun["status"] == "skipped"
-    assert res_sun["reason"] == "weekend"
-    assert res_sun["connector_id"] == "tw-taifex-futures-options-chip"
-    assert res_sun["dataset"] == "taifex_ssf_contracts"
-    assert not any("/api/source-ingest/controller/readback" in p for p in paths_sun)
+    assert res_sun_missing["status"] == "proceed"
+    assert res_sun_missing["reason"] == "dataset_missing"
+    assert res_sun_missing["connector_id"] == "tw-taifex-futures-options-chip"
+    assert res_sun_missing["dataset"] == "taifex_ssf_contracts"
+    assert res_sun_missing["session_date"] == "2026-11-06"
+    assert sum(1 for p in paths_sun_missing if "/api/source-ingest/controller/readback" in p) == 1
 
-    # 2. Morning recovery must pull the previous closed session when its dataset is missing.
-    res_open, _ = _run_embedded_preflight(
+    # 2. Sunday 2026-11-08 with complete TAIFEX SSF for 2026-11-06 checks internal readback once and skips with reason=weekend.
+    res_sun_complete, paths_sun_complete = _run_embedded_preflight(
+        now_utc="2026-11-08T14:21:20Z",
+        twse_snapshot=fresh_friday_twse_snapshot,
+        taifex_readback_connector=_complete_ssf_connector("2026-11-06", "2026-11-07T00:05:00Z"),
+    )
+    assert res_sun_complete["status"] == "skipped"
+    assert res_sun_complete["reason"] == "weekend"
+    assert res_sun_complete["connector_id"] == "tw-taifex-futures-options-chip"
+    assert res_sun_complete["dataset"] == "taifex_ssf_contracts"
+    assert res_sun_complete["session_date"] == "2026-11-06"
+    assert sum(1 for p in paths_sun_complete if "/api/source-ingest/controller/readback" in p) == 1
+
+    # 3. Morning recovery must pull the previous closed session when its dataset is missing.
+    res_open, paths_open = _run_embedded_preflight(
         now_utc="2026-11-06T04:00:00Z",
         twse_snapshot=fresh_friday_twse_snapshot,
         taifex_readback_connector=None,
     )
     assert res_open["status"] == "proceed"
     assert res_open["reason"] == "dataset_missing"
+    assert res_open["connector_id"] == "tw-taifex-futures-options-chip"
+    assert res_open["dataset"] == "taifex_ssf_contracts"
     assert res_open["session_date"] == "2026-11-05"
+    assert sum(1 for p in paths_open if "/api/source-ingest/controller/readback" in p) == 1
 
-    # 3. Evidenced Taiwan holiday (2026-10-09 Double Ten observed) skips with reason=holiday
+    # 4. Evidenced Taiwan holiday (2026-10-09 Double Ten observed) with missing TAIFEX dataset checks internal readback once and proceeds to catch up 2026-10-08.
     holiday_prev_snapshot = {
         "snapshot_id": "snap-2026-10-08",
         "event_time": "2026-10-08T06:30:00Z",
@@ -1191,13 +1227,30 @@ def test_taifex_preflight_skips_weekend_holiday_and_recovers_latest_closed_sessi
             "connector_ids": ["tw-twse-tpex-official-market"],
         },
     }
-    res_holiday, _ = _run_embedded_preflight(
+    res_holiday_missing, paths_holiday_missing = _run_embedded_preflight(
         now_utc="2026-10-09T08:00:00Z",
         twse_snapshot=holiday_prev_snapshot,
         taifex_readback_connector=None,
     )
-    assert res_holiday["status"] == "skipped"
-    assert res_holiday["reason"] == "holiday"
+    assert res_holiday_missing["status"] == "proceed"
+    assert res_holiday_missing["reason"] == "dataset_missing"
+    assert res_holiday_missing["connector_id"] == "tw-taifex-futures-options-chip"
+    assert res_holiday_missing["dataset"] == "taifex_ssf_contracts"
+    assert res_holiday_missing["session_date"] == "2026-10-08"
+    assert sum(1 for p in paths_holiday_missing if "/api/source-ingest/controller/readback" in p) == 1
+
+    # 5. Evidenced Taiwan holiday (2026-10-09) with complete TAIFEX SSF for 2026-10-08 checks internal readback once and skips with reason=holiday.
+    res_holiday_complete, paths_holiday_complete = _run_embedded_preflight(
+        now_utc="2026-10-09T08:00:00Z",
+        twse_snapshot=holiday_prev_snapshot,
+        taifex_readback_connector=_complete_ssf_connector("2026-10-08", "2026-10-09T00:05:00Z"),
+    )
+    assert res_holiday_complete["status"] == "skipped"
+    assert res_holiday_complete["reason"] == "holiday"
+    assert res_holiday_complete["connector_id"] == "tw-taifex-futures-options-chip"
+    assert res_holiday_complete["dataset"] == "taifex_ssf_contracts"
+    assert res_holiday_complete["session_date"] == "2026-10-08"
+    assert sum(1 for p in paths_holiday_complete if "/api/source-ingest/controller/readback" in p) == 1
 
 
 def test_prepare_bounded_source_refresh_dataset_wires_ssf_through_scheduler_and_adapter(

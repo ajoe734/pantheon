@@ -1,0 +1,149 @@
+{
+  "schema_version": "pantheon.task_evidence.v1",
+  "task_id": "TW-CHIP-REFRESH-NONTRADING-DAY-CATCHUP-20261227",
+  "owner": "Antigravity",
+  "reviewer": "Codex",
+  "delivery_state": "in_review_pending_codex_approval",
+  "branch": "task/TW-CHIP-REFRESH-NONTRADING-DAY-CATCHUP-20261227",
+  "anchor_commit": "63af88707a016482baf5d265d6ab74b8d00da5f5",
+  "base_dev_sha": "bb119806bf753d6768a02de5cce6270425b2d23b",
+  "merge_commit_with_dev": "bb54324311",
+  "register_attachment": {
+    "file": "docs/operations/problem-register.md",
+    "lines": [1205, 1412, 1418],
+    "incidents": [
+      "2026-12-24 TWSE MI_MARGN published 1321 rows (~05:23 Taipei T+1) while hosted tw_margin_short_balance held only TPEx 931 rows; 12/25 holiday runs 51686593317/51693663095 and 12/26 weekend runs 51864458333/51870530754 skipped before checking readback",
+      "scripts/test_dev_tw_market_refresh.py hit 600s CI timeout in #9406 job 160836254512 and #9413 job 160858765814 (same blob ran 555.3s / 297 passed in 160828006313)"
+    ]
+  },
+  "scope_boundaries": {
+    "changed_files": [
+      "scripts/deploy_nonprod_vm.sh",
+      "scripts/test_dev_tw_market_refresh.py",
+      "scripts/test_dev_tw_market_refresh_workflow.py",
+      "services/source_ingestion/chip_publication_schedule.py",
+      "services/source_ingestion/tests/test_chip_publication_schedule.py",
+      "scripts/test_source_ingest_deploy_diagnostics_contract.py",
+      "docs/operations/problem-register.md",
+      "docs/deployment/evidence/TW-CHIP-REFRESH-NONTRADING-DAY-CATCHUP-20261227/evidence.json"
+    ],
+    "explicitly_unchanged": [
+      "services/source_ingestion/__init__.py",
+      "docs/operations/storage-manifest.json",
+      ".github/workflows/dev-tw-market-refresh.yml",
+      ".github/workflows/branch-ci.yml",
+      "hosted dev environment (no outbound network calls)"
+    ],
+    "image_skew_safety": "scripts/deploy_nonprod_vm.sh adds zero new symbol imports from chip_publication_schedule and lazy-imports TW_CHIP_REFRESH_PROFILES only for direct connectors; transport size=499409 limit=524288 left=24879"
+  },
+  "connector_inventory": {
+    "catchup_chip_connectors": [
+      {"connector_id": "tw-official-twse-margin-balances", "dataset": "tw_margin_short_balance", "pub_taipei": "05:40 T+1", "body_date_field": null, "max_external_requests_per_catchup": 1},
+      {"connector_id": "tw-official-tpex-margin-balances", "dataset": "tw_margin_short_balance", "pub_taipei": "22:15 T+0", "body_date_field": "Date", "max_external_requests_per_catchup": 1},
+      {"connector_id": "tw-official-tpex-institutional-flow", "dataset": "tw_institutional_flow", "pub_taipei": "20:15 T+0", "body_date_field": "Date", "max_external_requests_per_catchup": 1},
+      {"connector_id": "tw-taifex-institutional-positions", "dataset": "taifex_futures_chip", "pub_taipei": "06:50 T+1", "body_date_field": "Date", "max_external_requests_per_catchup": 1},
+      {"connector_id": "tw-taifex-put-call", "dataset": "taifex_options_chip", "pub_taipei": "06:50 T+1", "body_date_field": "Date", "max_external_requests_per_catchup": 1},
+      {"connector_id": "tw-taifex-tx-daily", "dataset": "taifex_tx_daily", "pub_taipei": "06:50 T+1", "body_date_field": "Date", "max_external_requests_per_catchup": 1},
+      {"connector_id": "tw-taifex-futures-options-chip", "dataset": "taifex_ssf_contracts", "pub_taipei": "06:50 T+1", "body_date_field": "Date", "max_external_requests_per_catchup": 5, "endpoints": "4 TAIFEX_SSF_OPENAPI_ENDPOINTS (SingleStockFuturesMargining, SingleStockFuturesETFMargining, DailyMarketReportFut, FinalSettlementPriceSSF) + stockLists"},
+      {"connector_id": "tw-finmind-broker-daily-report", "dataset": "tw_broker_top", "pub_taipei": "18:00 T+0", "body_date_field": "date", "max_external_requests_per_catchup": "bounded by existing FinMindSharedRequestBudget (<=2400/h broker self-limit within 6000/h account cap) and workflow broker window"}
+    ],
+    "non_catchup_early_skip_preserved": [
+      "tw-official-twse-industry-classification (company_profile, tw_industry_classification)",
+      "tw-official-tpex-industry-classification (company_profile, tw_industry_classification)",
+      "tw-finmind-monthly-revenue (tw_monthly_revenue)",
+      "tw-finmind-quarterly-statements (tw_financial_statement)",
+      "tw-finmind-valuation (tw_valuation_bwibbu)",
+      "tw-finmind-kbar-1m (tw_price_1m)"
+    ]
+  },
+  "acceptance_coverage": {
+    "1_missing_published_chip_caught_up_on_weekend_holiday": "scripts/deploy_nonprod_vm.sh checks internal controller/readback before holiday/weekend skip for all 8 CATCHUP_CHIP_CONNECTORS; covered by test_chip_nontrading_day_catchup_dec24_through_weekend_all_profiles, test_refresh_entrypoint_taifex_weekend_missing_session_proceeds_to_catchup, test_taifex_preflight_skips_weekend_holiday_and_recovers_latest_closed_session, and test_mixed_nontrading_day_catchup_and_skip_outcomes_pass_without_new_schedules",
+    "2_complete_dataset_skips_without_external_fetch": "Complete readback returns status=skipped with reason=holiday|weekend after 1 internal controller/readback GET and 0 external provider HTTP requests; verified in test_taifex_preflight_skips_weekend_holiday_and_recovers_latest_closed_session (5 cases, each asserting exactly 1 internal readback call) and test_chip_nontrading_day_catchup_dec24_through_weekend_all_profiles",
+    "3_dec24_holiday_weekend_multiday_and_makeup_days": "Covered by test_dec24_through_dec25_holiday_and_weekend_publication_cutoffs, test_multiday_holiday_resolves_to_last_published_trading_session, test_makeup_workday_non_trading_vs_calendar_declared_saturday_trading, test_chip_nontrading_day_catchup_dec24_through_weekend_all_profiles, and test_chip_multiday_holiday_and_makeup_workday_preflight",
+    "4_prepublication_cutoff_no_fetch_no_misstamp": "Covered by test_chip_nontrading_day_prepublication_cutoff_skips_without_fetch (TWSE margin 05:30, TAIFEX TX 06:40, TAIFEX SSF 06:49 Taipei on 2026-12-25 all return skipped/holiday for 2026-12-23)",
+    "5_dateless_twse_margin_reliable_session_basis_fail_closed": "is_dateless_chip_rebuild_window + preflight/readback checks reject date-only, timezone-naive timestamps, ambiguous overnight rebuild window [05:23:16, 05:40) Taipei, non-session holiday/weekend dates, invalid/mismatched session_chain, and uncovered calendar dates; covered by test_dateless_mi_margn_rebuild_window_and_session_basis_guards and test_dateless_twse_margin_rejects_unreliable_session_basis",
+    "6_all_chip_and_taifex_sources_inventoried_and_fixed": "All 7 CHIP_PUBLICATION_SCHEDULES plus tw-finmind-broker-daily-report (8 total) unified under CATCHUP_CHIP_CONNECTORS; non-catchup profiles explicitly retain early skip (test_non_chip_profiles_keep_nontrading_day_skip)",
+    "7_no_new_schedules_or_writers_and_external_caps_documented": "See runtime_budget_and_external_request_caps; workflow retains exact 4 crons and 1 job (test_mixed_nontrading_day_catchup_and_skip_outcomes_pass_without_new_schedules)",
+    "8_independent_review_and_required_ci": "Handed off to Codex for independent exact-head review; required CI pending PR push"
+  },
+  "runtime_budget_and_external_request_caps": {
+    "new_scheduled_jobs": 0,
+    "new_persistent_writers": 0,
+    "manifest_sync_required": false,
+    "new_storage_growth_bytes_per_day": 0,
+    "external_requests_when_complete_on_nontrading_day": 0,
+    "internal_readback_requests_per_profile": 1,
+    "official_and_taifex_catchup_cap_per_run": 11,
+    "official_and_taifex_breakdown": "6 single-endpoint profiles (<=1 each = 6) + tw-taifex-futures-options-chip/taifex_ssf_contracts (4 OpenAPI tables + stockLists = 5)",
+    "finmind_broker_catchup_cap": "existing FinMindSharedRequestBudget (<=2400/h broker self-limit inside <=6000/h account cap)"
+  },
+  "ci_runtime_budget": {
+    "file": "scripts/test_dev_tw_market_refresh.py",
+    "ci_timeout_seconds": 600,
+    "ci_timeout_modified": false,
+    "tests_skipped": 0,
+    "before": {
+      "ci_job_160828006313": "555.3s (297 passed)",
+      "ci_pr_9406_job_160836254512": "600s TIMEOUT",
+      "ci_pr_9413_job_160858765814": "600s TIMEOUT",
+      "local_baseline": "585.94s (297 passed)"
+    },
+    "after": {
+      "anchor_63af88707a_loaded": "498.87s (346 passed, 1 warning; load 12.34-20.39)",
+      "solo_final_measured": "387.30s (346 passed, 1 warning; load 11.51 -> 10.69; +49 new tests; 212.70s headroom under 600s)"
+    },
+    "in_file_optimizations": [
+      "Cached deploy_nonprod_vm.sh text via _deploy_script_text() and compiled heredocs via _COMPILED_HEREDOCS",
+      "In-process _exec_embedded_python() helper with isolated env, argv, stdio, and optional fixed clock",
+      "In-process /dev/tcp socket docker stub in _setup_refresh_stub_docker() replacing per-call python3 startup",
+      "Shortened steady interval parameter in test_refresh_lease_wait_defaults_to_twice_steady_interval (preserves >= 2x assertion)"
+    ],
+    "slowest_tests_solo_final": [
+      "11.70s test_ordinary_official_cash_refresh_binds_monitored_pending_symbols_unbound_vs_bound_controls",
+      "10.93s test_refresh_entrypoint_taifex_non_force_proceeds_when_twse_fresh_and_enforces_ssf_readback",
+      "10.53s test_refresh_entrypoint_taifex_weekend_missing_session_proceeds_to_catchup",
+      "8.85s test_ordinary_official_refresh_caller_binds_pending_symbols_on_unusable_calendar_evidence[missing]",
+      "8.72s test_bounded_refresh_terminating_signal_restores_and_exits_nonzero[TERM-143]"
+    ]
+  },
+  "diagnostics_contract_update": {
+    "file": "scripts/test_source_ingest_deploy_diagnostics_contract.py",
+    "test": "test_taifex_preflight_skips_weekend_holiday_and_recovers_latest_closed_session",
+    "cases_verified": [
+      "2026-11-08 Sunday + missing SSF -> proceed/dataset_missing for 2026-11-06 (1 internal readback call)",
+      "2026-11-08 Sunday + complete 2026-11-06 SSF -> skipped/weekend for 2026-11-06 (1 internal readback call)",
+      "2026-11-06 morning trading day + missing SSF -> proceed/dataset_missing for 2026-11-05 (1 internal readback call)",
+      "2026-10-09 holiday + missing SSF -> proceed/dataset_missing for 2026-10-08 (1 internal readback call)",
+      "2026-10-09 holiday + complete 2026-10-08 SSF -> skipped/holiday for 2026-10-08 (1 internal readback call)"
+    ]
+  },
+  "verification": [
+    {"command": "bash -n scripts/deploy_nonprod_vm.sh", "exit_code": 0, "result": "OK"},
+    {"command": ".venv-pantheon/bin/python3 -m pytest -q scripts/test_deploy_script_size_bounds.py", "exit_code": 0, "result": "6 passed in 3.25s (transport=499409 limit=524288 left=24879)"},
+    {"command": ".venv-pantheon/bin/python3 -m pytest -q scripts/test_source_ingest_deploy_diagnostics_contract.py", "exit_code": 0, "result": "56 passed in 168.72s (solo; initial contended run at load 27-30 had 2 subprocess.TimeoutExpired 30s in _run_root_failure while Batch B ran concurrently)"},
+    {"command": ".venv-pantheon/bin/python3 -m pytest -q scripts/test_deploy_nonprod_vm.py -k \"taiwan or preflight or chip or refresh or margin\"", "exit_code": 0, "result": "84 passed, 281 deselected in 382.90s"},
+    {"command": ".venv-pantheon/bin/python3 -m pytest -q scripts/test_deploy_nonprod_bootstrap_contract.py -k \"preflight or refresh or profile\"", "exit_code": 0, "result": "27 passed, 43 deselected in 8.55s"},
+    {"command": ".venv-pantheon/bin/python3 -m pytest -q services/source_ingestion/tests/test_chip_publication_schedule.py services/source_ingestion/tests/test_tw_official_chip_full_market.py services/source_ingestion/tests/test_tw_margin_session_chain_wired.py scripts/test_dev_tw_market_refresh_workflow.py", "exit_code": 0, "result": "249 passed in 606.72s (contended with Batch A)"},
+    {"command": ".venv-pantheon/bin/python3 -m pytest --durations=20 scripts/test_dev_tw_market_refresh.py", "exit_code": 0, "result": "346 passed, 1 warning in 387.30s (solo, load 11.51 -> 10.69)"}
+  ],
+  "residual_findings": [
+    {
+      "id": "RESIDUAL-SOURCE-INGESTION-EAGER-INIT",
+      "location": "services/source_ingestion/__init__.py",
+      "summary": "Eager top-level imports add cold-subprocess startup overhead to scripts/test_dev_tw_market_refresh.py and other source_ingestion callers. Left untouched per coordinator scope decision because scripts/test_dev_tw_market_refresh.py now finishes in 387.30s solo (< 600s CI cap).",
+      "disposition": "deferred_out_of_scope_record_for_coordinator"
+    },
+    {
+      "id": "RESIDUAL-WORKFLOW-TEST-REGEX-BACKTRACKING",
+      "location": "scripts/test_dev_tw_market_refresh_workflow.py:1161",
+      "summary": "Pre-existing regex r\"^\\s+\\S+ \\S+ ((?:[a-z0-9.-]+,?)+)$\" exhibits catastrophic backtracking on .github/workflows/dev-tw-market-refresh.yml (0.325s on L91, 0.765s on L142, >2s timeout on later line), burning ~3 min of pure CPU per test run.",
+      "disposition": "deferred_out_of_scope_record_for_coordinator"
+    },
+    {
+      "id": "RESIDUAL-DIAGNOSTICS-CONTRACT-30S-SUBPROCESS-TIMEOUT",
+      "location": "scripts/test_source_ingest_deploy_diagnostics_contract.py:192",
+      "summary": "Pre-existing _run_root_failure hardcoded timeout=30 flaked under heavy host contention (load 27-30 while Batch B ran concurrently), causing 2 subprocess.TimeoutExpired failures; all 56 tests passed cleanly solo (168.72s).",
+      "disposition": "deferred_out_of_scope_record_for_coordinator"
+    }
+  ]
+}
