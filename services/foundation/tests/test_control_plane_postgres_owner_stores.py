@@ -4,6 +4,7 @@ import importlib.util
 import json
 import re
 import sys
+from dataclasses import replace
 import tempfile
 import threading
 from pathlib import Path
@@ -510,6 +511,7 @@ def test_postgres_postmortem_cas_locks_and_checks_parent_snapshot():
         trace_id="trace-1",
         root_cause="pending",
     )
+    postmortem = replace(postmortem, status="approved")
     fake_psycopg = _fake_psycopg()
     with mock.patch.dict(sys.modules, {"psycopg": fake_psycopg}):
         store = PostgresIncidentStore(dsn="postgresql://owner@example/db")
@@ -543,7 +545,7 @@ def test_postgres_postmortem_cas_locks_and_checks_parent_snapshot():
                     expected_incident_snapshot=incident.to_dict(),
                 )
 
-        assert store.require_postmortem("pm-1").status == "draft"
+        assert store.require_postmortem("pm-1").status == "approved"
         assert store.require_incident("inc-1").evidence_summary == "concurrent evidence"
         assert any("FOR SHARE" in statement.upper() for statement in _FakeConnection.statements)
 
