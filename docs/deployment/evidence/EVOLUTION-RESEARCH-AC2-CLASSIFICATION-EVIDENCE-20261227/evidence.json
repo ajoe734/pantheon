@@ -6,7 +6,14 @@
     "docs/operations/problem-register.md#L2057 WP6.4 RC2 BFF-ALPHA-FACTORY-PIPELINE-TRUTH-20261125",
     "AGENTS.md operator decision 2026-12-20 on deterministic verification"
   ],
-  "base": "5f9ac7b7bd98c175c846807ac557bb5977e80bcc",
+  "base": "bb119806bf753d6768a02de5cce6270425b2d23b",
+  "review_refresh": {
+    "prior_head": "56effd28a4c882610c3e8af95ace49c719823efe",
+    "prior_ci": "https://github.com/ajoe734/pantheon/actions/runs/52035031268/job/160899471834",
+    "observation": "At 2026-12-27 02:59 UTC attempt 1 still had Service suites queued. The only failed job was shard 1. Its only failure was scripts/test_dev_tw_market_refresh.py at the 600s timeout. The verifier (104), readback (112), export (129) and acceptance stage (519) passed on that head.",
+    "tested_merge": "a1f813deeb69e80b7ea22ab657bc0c93595d506f",
+    "scope": "Merged dev including #9412. All four AC2 script and test blobs match the prior head. The hosted observations below retain their original revision and window. The refreshed PR requires its own CI and independent review."
+  },
   "owner": "Codex2",
   "reviewer": "Antigravity2",
   "mode": "Source verification, isolated bootstrap replay and read-only AC2 diagnostic inside the served dev BFF. No release acceptance or deployment of this change is claimed.",
@@ -57,11 +64,20 @@
     "The independent production projection exercise requires exact inclusion, exclusion, gate provenance, aliases and pagination. The original strict positive path and counts remain unchanged. No new requests, schema, stage, exit policy or product gate changes."
   ],
   "residual_findings": [
+    "TW-CHIP-REFRESH-NONTRADING-DAY-CATCHUP-20261227 tracks the market refresh timeout. The test, deployment script, inventory and Branch CI workflow match dev. No timeout or gate changes.",
     "A separate attempt at the old combined exporter encountered tasks.constraints on this served image. EVOLUTION-RESEARCH-OWNER-TASK-SHAPES-20261227 (#9415) owns the reduction. EVOLUTION-RESEARCH-OWNER-EXCLUDED-COUNT-20261227 (#9412) owns AC1 excluded counts. The AC2-only diagnostic is not an end-to-end stage pass.",
     "That earlier attempt called the deployed served_persona_records once at 00:49 UTC. Its legacy provisioning store executes PostgreSQL schema initialization, a revision INSERT ON CONFLICT DO NOTHING, and CREATE OR REPLACE function and trigger statements at construction. Excluded from read-only evidence. No Alpha or trading writes requested. EVOLUTION-RESEARCH-OWNER-CAPTURE-20261226 (#9394) already uses bootstrap=False on dev source. Subsequent diagnostics avoided that directory path.",
     "ALPHA-REPLICATION-OWNER-GATE-READBACK-20261227 (#9413) owns producer gate serialization. Observing a future live positive is non-blocking."
   ],
   "verification": [
+    {
+      "command": "timeout 480 $PY -B -m pytest -q -p no:cacheprovider scripts/test_verify_research_alpha_owner_reads.py scripts/test_evolution_research_owner_readback.py scripts/test_build_research_alpha_owner_export.py services/control-plane/bff/tests/test_bff_alpha_factory_contract.py --tb=short --disable-warnings",
+      "result": "On the refreshed base, 388 passed, 63 warnings, exit 0."
+    },
+    {
+      "command": "timeout 300 .venv-pantheon/bin/python3 -B -m pytest -q -p no:cacheprovider scripts/test_dev_acceptance_stage.py -k 'owner_bootstrap or prepared_owner_grants or workflow_owner_inputs' --tb=short --disable-warnings",
+      "result": "On the refreshed base, 27 passed, 492 deselected, exit 0."
+    },
     {
       "command": "timeout 720 $PY -B -m pytest -q -p no:cacheprovider scripts/test_build_research_alpha_owner_export.py scripts/test_verify_research_alpha_owner_reads.py scripts/test_evolution_research_owner_readback.py --tb=short --disable-warnings",
       "result": "299 passed, exit 0. Regression batch launched on the initial implementation before adding the new cases."
