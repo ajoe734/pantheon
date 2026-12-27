@@ -1,13 +1,28 @@
 {
  "task_id": "POOL-REFILL-DAILY-ACTUAL-FLAT-20261227",
  "register_refs": [
-  "docs/operations/problem-register.md:1475",
-  "docs/operations/problem-register.md:1494"
+  "docs/operations/problem-register.md:1477",
+  "docs/operations/problem-register.md:1496"
  ],
  "baseline_commit": "70f4b924f7",
  "manifest_sync_required": false,
  "hosted_writes": "none",
  "delivery_state": "committed on task branch; not reviewed, merged or deployed",
+ "ci_return": {
+  "pr": 9420,
+  "failed_head": "fd8599d53f4886f4f2aa18a73fe649f331788ca8",
+  "failed_check": "Test sweep (shard 1): scripts/test_dev_tw_market_refresh.py exceeded the 600 s limit (run 52051735485, job 160972505636), as recorded by the coordinator; the same file took 568.9 s and passed on PR #9419 at the same base",
+  "disposition": "No product or test change in this task. Current origin/dev (4c3ee1b4dd) merged; the timed-out test is outside this task's scope and its limit was not changed, so it may time out again.",
+  "reverified_head": "e2a1e7fa2f",
+  "reverified_runs": [
+   "test_daily_screen_flat_fills.py: 11 passed",
+   "test_gate_screen_contribution.py: 19 passed",
+   "test_gate_market_fundamentals.py: 42 passed",
+   "vectorbt/test_adapter.py: 80 passed, 5 subtests passed",
+   "test_candidate_pool_parity.py: 11 passed",
+   "test_template_demand_search.py: 126 passed across bounded batches (a single-process run exceeded the 590 s call limit and is not counted)"
+  ]
+ },
  "defect": "Screened daily FLAT exits were sent to vectorbt as a fixed signed quantity: adds left residual inventory and cash-limited entries became undeclared shorts.",
  "fix": "FLAT exits are TargetAmount 0 orders at the next open (existing intraday mechanism); sell tax follows actual flows. Intraday, target-position, non-screen and legacy close-fill sizing unchanged.",
  "recorded_repro_2330_66_days": {
