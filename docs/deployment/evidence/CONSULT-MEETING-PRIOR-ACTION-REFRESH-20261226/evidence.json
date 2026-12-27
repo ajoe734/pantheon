@@ -5,15 +5,19 @@
   "register_class": "RC2 / WP2.3 W47 MT-1",
   "delivery_state": "source_verified_pending_review",
   "target_base": "origin/dev",
-  "review_round": 4,
+  "review_round": 5,
   "previous_review": {
     "pr": 9408,
-    "reviewed_head": "f00a778c9c390dcbdddfad042ab9d77bbaf4fc36",
+    "reviewed_head": "0ff6f211e1704d15b427739a8336146205721280",
     "decision": "reopen",
     "findings_resolved": [
-      "1. Finding 1 (high-watermark leak on evidence_omitted=True at 8192 B cap): meetings.py _prior_action_evidence_complete now returns False when item.get('evidence_omitted') is truthy, and meeting_outputs.py read_meeting_actions sets item['evidence_available'] = bool(refs) and not bool(item.get('evidence_omitted')). Preserves ACTION_SNAPSHOT_MAX_BYTES=8192, retains old watermark and other lanes' continuation tokens across tail-page and multi-page sticky failure, and advances cleanly on a subsequent 8-char pass. Covered by unit tests (tail_page, multi_page) and isolated PG16 real Research owner test (1400-char CJK accept reason, multi-page sticky failure, and 8-char control).",
-      "2. Finding 2 (exact frozen item_id matching without unresolvable stripped/rewritten IDs): meetings.py _executable_action_source_ids keys counts/items by exact item_id string (checks prior-work prefixes on stripped form, emits exact ID), _validate_adopted_actions keeps raw ref when present in allowed_citations before falling back to .strip() and rejects whitespace-only refs, and _build_prior_source_rejection_entry keys case_items_by_id and raw_case_counts by exact ID while removing the new_ev_by_id fallback and checking r.strip() in blocked. meeting_outputs.py _prior_work_refusal_refs keeps both raw and stripped prior IDs for strict refusal, prior_work_visible_refs keys by exact ID, and partition_action_source_refs preserves exact raw_ref when present in case_file groups while keeping refusal checks strict. Formal adoption, Round-2 wait, and mixed rejection valid_source_refs now match unique frozen item_id exactly without rewriting or exposing unresolvable IDs; record_chair_new_evidence and historical data are unchanged."
+      "1. AC2 reopen (action_snapshot 8192 B cap cleared review_decision and evidence_refs on immutable accepted tickets with 1400-char CJK accept reason, stalling watermark indefinitely): meeting_outputs.py action_snapshot now deep-copies review_decision and input_request (never mutating caller ticket dicts) and, when encoded JSON exceeds ACTION_SNAPSHOT_MAX_BYTES (8192 B), omits non-essential long prose first (review_decision.reason, input_request.reason, deliverable) ranked by descending ASCII-JSON byte size with explicit reason_omitted=True / deliverable_omitted=True markers, keeping only omissions that strictly reduce encoded bytes. Essential identity, revision, acceptance_criterion, required_data, downstream link, and complete evidence_refs are preserved without partial truncation. When a snapshot still exceeds 8192 B after omitting long prose (e.g. 1100-char CJK acceptance_criterion + 8 refs), it retains the existing fail-closed fallback (evidence_refs=[], review_decision=None, input_request=None, evidence_omitted=True), holding the old watermark and other lanes' continuation tokens. When still over 8192 B without evidence, it raises MeetingOutputRoutingError('research_ticket_projection_exceeds_budget', status_code=502). Covered by unit tests in test_meeting_outputs.py, watermark/long-prose/sticky-failure tests in test_persona_meetings.py, and isolated PG16 real Research owner tests in test_persona_meeting_action_loop.py (immutable accepted ticket with 1400-char CJK reason across 4 cycles, genuine HTTP 404 missing-note multi-page sticky failure, genuine 1100-char criterion + 8-note evidence_omitted fallback, and clean 8-char control)."
     ],
+    "prior_round_4_resolved": {
+      "reviewed_head": "f00a778c9c390dcbdddfad042ab9d77bbaf4fc36",
+      "decision": "reopen",
+      "summary": "Fixed high-watermark leak on evidence_omitted=True at 8192 B cap and exact frozen item_id matching across formal adoption, Round-2 wait, mixed rejection, and partition/visible-refs helpers."
+    },
     "prior_round_3_resolved": {
       "reviewed_head": "223e1491ddbf594f08c8324bc56ef16a71d70ebf",
       "decision": "reopen",
@@ -116,7 +120,7 @@
   },
   "reproducible_tests": {
     "status": "passed",
-    "note": "Local deterministic and isolated PG16 tests are reported separately from read-only hosted baseline receipts above. All suites ran cleanly on the final round-4 head before commit.",
+    "note": "Local deterministic and isolated PG16 tests are reported separately from read-only hosted baseline receipts above. All suites ran cleanly on the final round-5 head before commit.",
     "suites": {
       "pg16_real_owner_action_loop": {
         "command": ".venv-pantheon/bin/python3 -m pytest -q services/consultation/tests/test_persona_meeting_action_loop.py (isolated RESEARCH_MEETING_TEST_DSN via scripts.disposable_container.postgres_container)",
@@ -124,21 +128,21 @@
         "passed": 84,
         "failed": 0,
         "skipped": 0,
-        "duration": "98.85s",
-        "notes": "Includes both legacy_cursor=False and legacy_cursor=True of test_w51_to_w52_resubmission_v5_and_source_ref_executability_real_owner with explicit HTTP 409 conflicting note replay check, full v1->v2->v3->v4->W51->v5->W52->v6 lifecycle, old-revision/wrong-ref/mixed-action rejection, single-PATCH retry safety, and test_evidence_omitted_reviewed_ticket_preserves_watermark_real_owner (1400-char CJK accept reason tail-page + multi-page sticky failure + 8-char clean control)."
+        "duration": "137.78s",
+        "notes": "Includes both legacy_cursor=False and legacy_cursor=True of test_w51_to_w52_resubmission_v5_and_source_ref_executability_real_owner with explicit HTTP 409 conflicting note replay check, full v1->v2->v3->v4->W51->v5->W52->v6 lifecycle, old-revision/wrong-ref/mixed-action rejection, single-PATCH retry safety, and updated test_evidence_omitted_reviewed_ticket_preserves_watermark_real_owner covering: (1) immutable accepted ticket with 1400-char CJK accept reason omitting only reason (reason_omitted=True) while keeping full refs, reading note body, advancing watermark across 4 monotonic cycles, and preserving raw reason in PG16; (2) genuine HTTP 404 missing-note multi-page sticky failure and recovery; (3) genuine 1100-char CJK criterion + 8-note evidence_omitted=True watermark hold; and (4) clean 8-char control."
       },
       "consultation_and_adapter_combined": {
         "command": ".venv-pantheon/bin/python3 -m pytest -q services/consultation/tests/test_meeting_outputs.py services/consultation/tests/test_meeting_action_review_evidence_binding.py services/consultation/tests/test_meeting_list_conclusion.py services/openclaw-gateway-adapter/tests/test_consultation_meeting_rounds.py services/consultation/tests/test_persona_meetings.py",
         "exit_code": 0,
-        "passed": 390,
+        "passed": 393,
         "failed": 0,
         "skipped": 0,
-        "duration": "248.56s",
-        "notes": "Includes tail_page and multi_page source-detail 403 sticky evidence_failed/watermark recovery tests, tail_page and multi_page evidence_omitted (8192 B cap via 1400-char CJK reason) watermark retention/recovery tests, exact padded chair new_evidence item_id matching across formal adoption, Round-2 wait, mixed rejection, and partition/visible-refs tests, plus Research GET upper-bound tests (30 / 40)."
+        "duration": "247.52s",
+        "notes": "Includes test_action_snapshot_omits_long_prose_before_dropping_evidence_refs (short unchanged, 1400-char CJK review_decision.reason, input_request.reason, both, deliverable, still-over-8192B fallback without bloating short prose, and 502 fatal overflow), test_long_prose_accepted_ticket_preserves_evidence_and_advances_watermark (review_decision and input_request across 4 monotonic meetings), updated test_evidence_omitted_prevents_watermark_advance_until_clean_reread (1100-char CJK criterion + 8 refs tail-page and multi-page sticky failure), source-detail 403 sticky failure tests, exact padded chair new_evidence item_id matching, and Research GET upper-bound tests (30 / 40)."
       },
       "repo_guards": {
         "runtime_mirror_guard": "git diff --name-status origin/dev | python3 scripts/check_staged_generated_files.py --diff-name-status -> exit 0",
-        "diff_budget_pre_commit": "python3 scripts/git/diff_budget.py --base origin/dev -> exit 0 (production +481, test +1973, docs/evidence +217 vs origin/dev)"
+        "diff_budget_pre_commit": "python3 scripts/git/diff_budget.py --base origin/dev -> exit 0 (production +513, test +2413, docs/evidence +221 vs origin/dev)"
       }
     }
   },

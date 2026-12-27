@@ -6739,7 +6739,7 @@ def test_source_detail_403_marks_evidence_failed_and_preserves_old_watermark_unt
 @pytest.mark.parametrize('mode', ['tail_page', 'multi_page'])
 def test_evidence_omitted_prevents_watermark_advance_until_clean_reread(
         tmp_path, monkeypatch, mode):
-    """When action_snapshot drops evidence at 8192 B, watermark stays pinned until a clean pass."""
+    """When action_snapshot still drops evidence at 8192 B, watermark stays pinned until a clean pass."""
     from datetime import datetime, timezone
     from services.consultation import meeting_outputs as outputs
 
@@ -6750,7 +6750,7 @@ def test_evidence_omitted_prevents_watermark_advance_until_clean_reread(
     out_tok = 'scope:rt-action-' + 'c' * 32
     rev_tok = 'scope:rt-action-' + 'd' * 32
 
-    def make_accepted(tid: str, updated_at: str, reason: str) -> dict[str, Any]:
+    def make_accepted(tid: str, updated_at: str, criterion: str, reason: str, refs_count: int = 8) -> dict[str, Any]:
         return {
             'ticket_id': tid, 'action_id': tid, 'tenant_id': TENANT,
             'owner': 'persona-alpha', 'assignee': 'persona-alpha',
@@ -6760,21 +6760,20 @@ def test_evidence_omitted_prevents_watermark_advance_until_clean_reread(
                 'meeting_id': 'mtg-src-1', 'source_action_id': f'src-{tid}',
                 'meeting_type': 'MT-1', 'subject_ref': 'pool:persona-alpha',
                 'assignee_kind': 'persona', 'deliverable': 'Deliverable',
-                'acceptance_criterion': 'Criterion', 'reviewer_id': 'consultation-svc',
+                'acceptance_criterion': criterion, 'reviewer_id': 'consultation-svc',
             },
             'review_decision': {
                 'decision': 'accept', 'reason': reason, 'review_source': 'mtg-prev',
             },
             'evidence_refs': [{
-                'kind': 'research_note', 'artifact_id': f'note-{tid}',
-                'checksum': f'chk-{tid}', 'tenant_id': TENANT,
-            }],
+                'kind': 'research_note', 'artifact_id': f'note-{tid}-{i}',
+                'checksum': f'chk-{tid}-{i}', 'tenant_id': TENANT,
+            } for i in range(refs_count)],
             'lifecycle_history': [],
         }
 
-    t_big = make_accepted('rt-acc-big', '2026-12-27T10:00:00Z', '驗' * 1400)
-    t_small = make_accepted('rt-acc-small', '2026-12-27T11:00:00Z', '驗' * 8)
-    state = {'reason_text': '驗' * 1400, 'seen_after': [], 'seen_out_tokens': []}
+    t_small = make_accepted('rt-acc-small', '2026-12-27T11:00:00Z', 'Criterion', '驗' * 8, refs_count=1)
+    state = {'criterion_text': '條' * 1100, 'seen_after': [], 'seen_out_tokens': []}
 
     def transport(method, url, headers, body):
         parsed = urllib.parse.urlsplit(url)
@@ -6788,7 +6787,9 @@ def test_evidence_omitted_prevents_watermark_advance_until_clean_reread(
                 return 200, {'data': [], 'page_info': {'next_page_token': None}}
             state['seen_after'].append(q.get('updated_after', [None])[0])
             tok = q.get('page_token', [None])[0]
-            first_ticket = make_accepted('rt-acc-big', '2026-12-27T10:00:00Z', state['reason_text'])
+            first_ticket = make_accepted(
+                'rt-acc-big', '2026-12-27T10:00:00Z', state['criterion_text'], '驗' * 8, refs_count=8,
+            )
             if mode == 'tail_page':
                 return 200, {'data': [first_ticket], 'page_info': {'next_page_token': None}}
             if tok is None:
@@ -6796,11 +6797,12 @@ def test_evidence_omitted_prevents_watermark_advance_until_clean_reread(
             return 200, {'data': [t_small], 'page_info': {'next_page_token': None}}
         if parsed.path.startswith('/api/research/notes/'):
             nid = parsed.path.rsplit('/', 1)[1]
-            tid = nid.removeprefix('note-')
+            suffix = nid.removeprefix('note-')
+            tid = suffix.rsplit('-', 1)[0]
             return 200, {
                 'note_id': nid, 'title': 'Note title', 'body': 'Clean note body',
                 'source_refs': [],
-                '_meeting_digest': f'chk-{tid}',
+                '_meeting_digest': f'chk-{suffix}',
                 '_meeting_binding': {'tenant_id': TENANT, 'ticket_id': tid},
             }
         raise AssertionError(f'unexpected GET {url}')
@@ -6840,6 +6842,7 @@ def test_evidence_omitted_prevents_watermark_advance_until_clean_reread(
     assert r1['items'][0]['evidence_refs'] == []
     assert r1['items'][0]['evidence_available'] is False
     assert r1['evidence'] == []
+    assert r1['items'][0]['acceptance_criterion'] == '條' * 1100
     assert len(json.dumps(r1['items'][0], ensure_ascii=True).encode()) <= outputs.ACTION_SNAPSHOT_MAX_BYTES
     assert s1['action_review_watermark'] == old_wm
     assert s1['action_review_scan']['page_tokens']['outstanding'] == out_tok
@@ -6847,7 +6850,7 @@ def test_evidence_omitted_prevents_watermark_advance_until_clean_reread(
     if mode == 'multi_page':
         assert s1['action_review_scan']['evidence_failed'] is True
         assert s1['action_review_scan']['page_tokens']['reviewed'] == rev_tok
-        # Page 2 has a clean 8-char reason, yet sticky evidence_failed MUST still hold old_wm.
+        # Page 2 has a clean criterion and short reason, yet sticky evidence_failed MUST still hold old_wm.
         r2, s2 = run_once('m2', datetime(2026, 12, 28, 1, 0, tzinfo=timezone.utc))
         assert r2['items'][0].get('evidence_omitted') is not True
         assert r2['items'][0]['evidence_available'] is True
@@ -6857,15 +6860,15 @@ def test_evidence_omitted_prevents_watermark_advance_until_clean_reread(
         assert s2['action_review_scan']['evidence_failed'] is False
         assert s2['action_review_scan']['page_tokens'] == {'outstanding': out_tok}
 
-    # Clean re-read with 8-char reason reads 1 item and advances watermark cleanly.
-    state['reason_text'] = '驗' * 8
+    # Clean re-read with normal criterion reads all 8 notes and advances watermark cleanly.
+    state['criterion_text'] = 'Criterion'
     r_rec1, s_rec1 = run_once('m-rec-1', datetime(2026, 12, 29, 0, 0, tzinfo=timezone.utc))
     assert state['seen_after'][-1] == old_wm
     assert state['seen_out_tokens'][-1] == out_tok
     assert r_rec1['pages']['reviewed']['returned'] == 1
     assert r_rec1['items'][0].get('evidence_omitted') is not True
     assert r_rec1['items'][0]['evidence_available'] is True
-    assert len(r_rec1['evidence']) == 1
+    assert len(r_rec1['evidence']) == 8
     if mode == 'multi_page':
         assert s_rec1['action_review_watermark'] == old_wm
         assert s_rec1['action_review_scan']['evidence_failed'] is False
@@ -6873,6 +6876,123 @@ def test_evidence_omitted_prevents_watermark_advance_until_clean_reread(
     else:
         s_final = s_rec1
     assert s_final['action_review_watermark'] == '2026-12-29T00:00:00Z'
+
+
+@pytest.mark.parametrize('prose_field', ['review_decision', 'input_request'])
+def test_long_prose_accepted_ticket_preserves_evidence_and_advances_watermark(
+        tmp_path, monkeypatch, prose_field):
+    """Immutable accepted ticket with 1400-char CJK reason keeps full refs and advances watermark."""
+    from datetime import datetime, timezone
+    from services.consultation import meeting_outputs as outputs
+
+    monkeypatch.setenv('PANTHEON_RESEARCH_JWT_SECRET', 'test-action-secret-with-enough-length')
+    monkeypatch.setattr(meetings_mod, '_write_meeting_memory', lambda **kwargs: ([], None))
+    series = {'meeting_type': 'MT-1', 'subject_ref': 'pool:persona-alpha'}
+    old_wm = '2026-12-20T00:00:00Z'
+    out_tok = 'scope:rt-action-' + 'e' * 32
+    tid = f'rt-acc-{prose_field}'
+    note_id = f'note-{tid}'
+    ref = {'kind': 'research_note', 'artifact_id': note_id, 'checksum': f'chk-{tid}', 'tenant_id': TENANT}
+    ticket = {
+        'ticket_id': tid, 'action_id': tid, 'tenant_id': TENANT,
+        'owner': 'persona-alpha', 'assignee': 'persona-alpha',
+        'reviewer_id': 'consultation-svc', 'action_state': 'accepted',
+        'revision': 2, 'updated_at': '2026-12-27T10:00:00Z',
+        'meeting_action': {
+            'meeting_id': 'mtg-src-1', 'source_action_id': f'src-{tid}',
+            'meeting_type': 'MT-1', 'subject_ref': 'pool:persona-alpha',
+            'assignee_kind': 'persona', 'deliverable': 'Deliverable',
+            'acceptance_criterion': 'Criterion', 'reviewer_id': 'consultation-svc',
+        },
+        'review_decision': {
+            'decision': 'accept',
+            'reason': '驗' * 1400 if prose_field == 'review_decision' else 'ok',
+            'review_source': 'mtg-prev',
+            'submission_revision': 1,
+        },
+        'input_request': (
+            None
+            if prose_field != 'input_request'
+            else {'reason': '缺' * 1400, 'human_actor_id': 'operator', 'requested_at': '2026-12-26T12:00:00Z'}
+        ),
+        'evidence_refs': [ref],
+        'lifecycle_history': [],
+    }
+    def transport(method, url, headers, body):
+        parsed = urllib.parse.urlsplit(url)
+        q = urllib.parse.parse_qs(parsed.query)
+        if parsed.path == '/api/research/tickets':
+            action_state = q['action_state'][0]
+            if 'returned' in action_state:
+                return 200, {'data': [], 'page_info': {'next_page_token': out_tok}}
+            if action_state == 'submitted':
+                return 200, {'data': [], 'page_info': {'next_page_token': None}}
+            updated_after = q.get('updated_after', [None])[0]
+            if updated_after and updated_after > ticket['updated_at']:
+                return 200, {'data': [], 'page_info': {'next_page_token': None}}
+            return 200, {'data': [ticket], 'page_info': {'next_page_token': None}}
+        if parsed.path == f'/api/research/notes/{note_id}':
+            return 200, {
+                'note_id': note_id, 'title': 'Note title', 'body': 'Immutable accepted note body',
+                'source_refs': [],
+                '_meeting_digest': f'chk-{tid}',
+                '_meeting_binding': {'tenant_id': TENANT, 'ticket_id': tid},
+            }
+        raise AssertionError(f'unexpected GET {url}')
+
+    store = ConsultationStore(str(tmp_path / f'wm-prose-{prose_field}'))
+    store.put_meeting_schedule({
+        'tenant_id': TENANT, 'persona_id': 'persona-alpha', 'meeting_type': 'MT-1',
+        'meeting_series': series, 'action_review_watermark': old_wm, 'action_review_scan': {},
+    })
+
+    def run_once(mid: str, now_ts: datetime):
+        monkeypatch.setattr(outputs, '_utc_now', lambda: now_ts)
+        m = {
+            'tenant_id': TENANT, 'meeting_id': mid, 'meeting_code': 'MT-1',
+            'meeting_type': 'MT-1', 'meeting_series': series,
+            'topic': 'Long prose accepted test', 'chair_persona_id': 'persona-alpha',
+            'trace_id': f'tr-{mid}', 'participants': [{'persona_id': 'persona-alpha', 'trading': True}],
+            'rounds': [], 'usage': {'calls': 0},
+            'synthesis': {'summary': 'S', 'outcome': 'completed_no_proposal', 'proposals': []},
+        }
+        meetings_mod._restore_action_review_state(store, m)
+        read = outputs.read_meeting_actions(m, transport=transport)
+        m.update(
+            prior_actions=read['items'],
+            prior_action_evidence=read['evidence'],
+            prior_actions_source={k: v for k, v in read.items() if k not in {'items', 'evidence'}},
+        )
+        meetings_mod._close_persona_meeting(
+            store=store, meeting=m, spec={'cadence': 'weekly'}, memory_url='unused',
+        )
+        sched = store.get_meeting_schedule(TENANT, 'persona-alpha', 'MT-1', meeting_series=series)
+        return read, sched
+
+    r1, s1 = run_once('m1', datetime(2026, 12, 28, 0, 0, tzinfo=timezone.utc))
+    assert r1['status'] == 'ok'
+    assert r1['pages']['reviewed']['returned'] == 1
+    item = r1['items'][0]
+    assert item.get('evidence_omitted') is not True
+    assert item['evidence_available'] is True
+    assert item['evidence_refs'] == [ref]
+    assert len(r1['evidence']) == 1
+    assert r1['evidence'][0]['status'] == 'ok'
+    assert r1['evidence'][0]['content']['body'] == 'Immutable accepted note body'
+    assert 'reason' not in item[prose_field]
+    assert item[prose_field]['reason_omitted'] is True
+    if prose_field == 'input_request':
+        assert item['review_decision']['reason'] == 'ok'
+        assert 'reason_omitted' not in item['review_decision']
+    assert len(json.dumps(item, ensure_ascii=True).encode()) <= outputs.ACTION_SNAPSHOT_MAX_BYTES
+    assert s1['action_review_watermark'] == '2026-12-28T00:00:00Z'
+    assert s1['action_review_scan']['page_tokens'] == {'outstanding': out_tok}
+
+    # Repeated subsequent meetings see 0 reviewed items and keep the watermark steady.
+    for idx in (2, 3, 4):
+        rn, sn = run_once(f'm{idx}', datetime(2026, 12, 28, idx, 0, tzinfo=timezone.utc))
+        assert rn['pages']['reviewed']['returned'] == 0
+        assert sn['action_review_watermark'] == f'2026-12-28T0{idx}:00:00Z'
 
 
 def test_padded_chair_new_evidence_item_id_matches_exact_frozen_id(tmp_path):

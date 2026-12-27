@@ -2298,3 +2298,159 @@ def test_partition_and_visible_refs_preserve_exact_padded_frozen_item_id() -> No
     assert non_prior == [padded_fact, "facts:late", clean_fact]
     assert action_source_refs_error([padded_prior], meeting) == "prior_submission_not_source_support"
     assert action_source_refs_error(["facts:meeting_action_result:padded-prior"], meeting) == "prior_submission_not_source_support"
+
+
+def test_action_snapshot_omits_long_prose_before_dropping_evidence_refs() -> None:
+    from services.consultation.meeting_outputs import (
+        ACTION_SNAPSHOT_MAX_BYTES,
+        MeetingOutputRoutingError,
+        action_snapshot,
+    )
+
+    def _make_refs(count: int) -> list[dict[str, str]]:
+        return [
+            {
+                "kind": "research_note",
+                "artifact_id": f"note-action-{i:032d}",
+                "tenant_id": "tenant-a",
+                "checksum": f"{i:064x}",
+            }
+            for i in range(count)
+        ]
+
+    def _make_ticket(
+        *,
+        deliverable: str = "D",
+        criterion: str = "Criterion",
+        review_reason: str | None = "ok",
+        input_reason: str | None = None,
+        refs_count: int = 1,
+    ) -> dict[str, Any]:
+        ticket: dict[str, Any] = {
+            "ticket_id": "rt-action-" + "a" * 32,
+            "tenant_id": "tenant-a",
+            "owner": "persona-alpha",
+            "action_state": "accepted",
+            "revision": 6,
+            "required_actor": None,
+            "updated_at": "2026-12-27T00:00:00Z",
+            "submitted_at": "2026-12-26T23:00:00Z",
+            "reviewed_at": "2026-12-27T00:00:00Z",
+            "evidence_refs": _make_refs(refs_count),
+            "meeting_action": {
+                "meeting_id": "mtg-origin",
+                "assignee_kind": "persona",
+                "deliverable": deliverable,
+                "acceptance_criterion": criterion,
+            },
+            "review_decision": (
+                None
+                if review_reason is None
+                else {
+                    "decision": "accept",
+                    "reason": review_reason,
+                    "review_source": "mtg-review",
+                    "reviewed_by": "consultation-svc",
+                    "reviewed_at": "2026-12-27T00:00:00Z",
+                    "submission_revision": 5,
+                }
+            ),
+            "input_request": (
+                None
+                if input_reason is None
+                else {
+                    "reason": input_reason,
+                    "human_actor_id": "operator",
+                    "requested_at": "2026-12-26T12:00:00Z",
+                }
+            ),
+        }
+        return ticket
+
+    def _encoded_size(payload: Mapping[str, Any]) -> int:
+        return len(json.dumps(payload, ensure_ascii=True).encode())
+
+    # 1. Short normal ticket: unchanged, no omission flags, caller dict not mutated.
+    short_ticket = _make_ticket(review_reason="驗" * 8)
+    short_before = copy.deepcopy(short_ticket)
+    short_snap = action_snapshot(short_ticket)
+    assert short_ticket == short_before
+    assert _encoded_size(short_snap) <= ACTION_SNAPSHOT_MAX_BYTES
+    assert "evidence_omitted" not in short_snap
+    assert "deliverable_omitted" not in short_snap
+    assert "reason_omitted" not in short_snap["review_decision"]
+    assert short_snap["review_decision"]["reason"] == "驗" * 8
+    assert short_snap["evidence_refs"] == short_ticket["evidence_refs"]
+
+    # 2. 1400-char CJK review_decision.reason: omit only review_decision.reason, preserve refs & metadata.
+    long_reason = "驗" * 1400
+    t_rev = _make_ticket(review_reason=long_reason)
+    t_rev_before = copy.deepcopy(t_rev)
+    s_rev = action_snapshot(t_rev)
+    assert t_rev == t_rev_before
+    assert _encoded_size(s_rev) <= ACTION_SNAPSHOT_MAX_BYTES
+    assert "evidence_omitted" not in s_rev
+    assert "deliverable_omitted" not in s_rev
+    assert s_rev["evidence_refs"] == t_rev["evidence_refs"]
+    assert s_rev["acceptance_criterion"] == "Criterion"
+    assert s_rev["deliverable"] == "D"
+    assert s_rev["revision"] == 6
+    assert "reason" not in s_rev["review_decision"]
+    assert s_rev["review_decision"]["reason_omitted"] is True
+    for k in ("decision", "review_source", "reviewed_by", "reviewed_at", "submission_revision"):
+        assert s_rev["review_decision"][k] == t_rev["review_decision"][k]
+
+    # 3. 1400-char CJK input_request.reason + short review_decision.reason.
+    t_inp = _make_ticket(review_reason="ok", input_reason="缺" * 1400)
+    s_inp = action_snapshot(t_inp)
+    assert _encoded_size(s_inp) <= ACTION_SNAPSHOT_MAX_BYTES
+    assert "evidence_omitted" not in s_inp
+    assert s_inp["evidence_refs"] == t_inp["evidence_refs"]
+    assert s_inp["review_decision"]["reason"] == "ok"
+    assert "reason_omitted" not in s_inp["review_decision"]
+    assert "reason" not in s_inp["input_request"]
+    assert s_inp["input_request"]["reason_omitted"] is True
+    assert s_inp["input_request"]["human_actor_id"] == "operator"
+    assert s_inp["input_request"]["requested_at"] == "2026-12-26T12:00:00Z"
+
+    # 4. Both 1400-char CJK review_decision.reason and input_request.reason.
+    t_both = _make_ticket(review_reason="驗" * 1400, input_reason="缺" * 1400)
+    s_both = action_snapshot(t_both)
+    assert _encoded_size(s_both) <= ACTION_SNAPSHOT_MAX_BYTES
+    assert "evidence_omitted" not in s_both
+    assert "deliverable_omitted" not in s_both
+    assert s_both["deliverable"] == "D"
+    assert s_both["evidence_refs"] == t_both["evidence_refs"]
+    assert s_both["review_decision"]["reason_omitted"] is True and "reason" not in s_both["review_decision"]
+    assert s_both["input_request"]["reason_omitted"] is True and "reason" not in s_both["input_request"]
+
+    # 5. 1400-char CJK deliverable + short review_decision.reason.
+    t_del = _make_ticket(deliverable="交" * 1400, review_reason="ok")
+    s_del = action_snapshot(t_del)
+    assert _encoded_size(s_del) <= ACTION_SNAPSHOT_MAX_BYTES
+    assert "evidence_omitted" not in s_del
+    assert s_del["deliverable"] is None
+    assert s_del["deliverable_omitted"] is True
+    assert s_del["acceptance_criterion"] == "Criterion"
+    assert s_del["review_decision"]["reason"] == "ok"
+    assert "reason_omitted" not in s_del["review_decision"]
+    assert s_del["evidence_refs"] == t_del["evidence_refs"]
+
+    # 6. Still over 8192 B after omitting non-essential prose: fall back to evidence_omitted=True
+    #    without bloating short text or altering acceptance_criterion.
+    t_over = _make_ticket(deliverable="D", criterion="條" * 1100, review_reason="ok", refs_count=8)
+    s_over = action_snapshot(t_over)
+    assert _encoded_size(s_over) <= ACTION_SNAPSHOT_MAX_BYTES
+    assert s_over["evidence_omitted"] is True
+    assert s_over["evidence_refs"] == []
+    assert s_over["review_decision"] is None
+    assert s_over["input_request"] is None
+    assert s_over["acceptance_criterion"] == "條" * 1100
+    assert "deliverable_omitted" not in s_over
+    assert s_over["deliverable"] == "D"
+
+    # 7. Unfit even without evidence: raise 502 research_ticket_projection_exceeds_budget.
+    t_fatal = _make_ticket(criterion="條" * 1400, review_reason="ok", refs_count=1)
+    with pytest.raises(MeetingOutputRoutingError, match="research_ticket_projection_exceeds_budget") as exc_info:
+        action_snapshot(t_fatal)
+    assert exc_info.value.status_code == 502

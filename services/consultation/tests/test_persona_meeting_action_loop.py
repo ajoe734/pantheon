@@ -3070,7 +3070,7 @@ def test_round2_wait_assignment_requires_real_visible_source_refs_and_never_inve
 
 
 def test_evidence_omitted_reviewed_ticket_preserves_watermark_real_owner(world, tmp_path, monkeypatch):
-    """Real PG16 Research owner: 1400-char CJK accept reason hits 8192 B cap without advancing watermark."""
+    """Real PG16 Research owner: long prose omits prose before refs; genuine missing/oversized holds watermark."""
     from datetime import datetime, timedelta, timezone
     from services.consultation.meetings import _close_persona_meeting
     from services.consultation.store import ConsultationStore
@@ -3079,49 +3079,70 @@ def test_evidence_omitted_reviewed_ticket_preserves_watermark_real_owner(world, 
     monkeypatch.setattr("services.consultation.meetings._write_meeting_memory", lambda **kw: ([], None))
     transport, _calls = _bridge(world[1])
 
-    def _run_series(*, series_name: str, reason: str, add_second_page_accepted: bool = False):
+    def _run_series(
+        *,
+        series_name: str,
+        reason: str,
+        add_second_page_accepted: bool = False,
+        criterion: str | None = None,
+        notes_count: int = 1,
+    ):
         series = {"meeting_type": "MT-1", "subject_ref": series_name}
 
-        def _assign(index: str) -> dict:
+        def _assign(index: str, *, override_criterion: str | None = None) -> dict:
             payload = assignment(index=index, subject=series_name)
             payload["meeting_action"]["meeting_id"] = f"mtg-origin-{series_name}"
+            if override_criterion is not None:
+                payload["meeting_action"]["acceptance_criterion"] = override_criterion
             return payload
 
+        def _submit_and_accept(ticket: dict, tag: str, accept_reason: str, count: int):
+            refs = [
+                note(
+                    world,
+                    ticket,
+                    key=f"{series_name}-note-{tag}-{i}",
+                    body="Baseline note body for watermark test",
+                )
+                for i in range(count)
+            ]
+            sub = advance(command(world, ticket, "submit", key=f"{series_name}-sub-{tag}", evidence_refs=refs))
+            done = advance(command(
+                world, sub, "accept", actor="consultation-svc", roles=("service",),
+                key=f"{series_name}-acc-cmd-{tag}", reason=accept_reason, review_source=f"mtg-prev-{tag}",
+            ))
+            return refs, sub, done
+
         open_1 = create(world, _assign(f"{series_name}-open-1"))
-        open_2 = create(world, _assign(f"{series_name}-open-2"))
+        create(world, _assign(f"{series_name}-open-2"))
+        note_ids_by_tag: dict[str, list[str]] = {}
+        accepted_records: dict[str, dict] = {}
+        sub_records: dict[str, dict] = {}
         if add_second_page_accepted:
             create(world, _assign(f"{series_name}-open-3"))
             acc_1, acc_2 = sorted(
                 [
-                    create(world, _assign(f"{series_name}-acc-1")),
+                    create(world, _assign(f"{series_name}-acc-1", override_criterion=criterion)),
                     create(world, _assign(f"{series_name}-acc-2")),
                 ],
                 key=lambda t: t["ticket_id"],
             )
-            n1 = note(world, acc_1, key=f"{series_name}-note-1", body="Baseline note body for watermark test")
-            sub_1 = advance(command(world, acc_1, "submit", key=f"{series_name}-sub-1", evidence_refs=[n1]))
-            done_1 = advance(command(
-                world, sub_1, "accept", actor="consultation-svc", roles=("service",),
-                key=f"{series_name}-acc-cmd-1", reason=reason, review_source="mtg-prev-1",
-            ))
-            n2 = note(world, acc_2, key=f"{series_name}-note-2", body="Second page accepted note body")
-            sub_2 = advance(command(world, acc_2, "submit", key=f"{series_name}-sub-2", evidence_refs=[n2]))
-            done_2 = advance(command(
-                world, sub_2, "accept", actor="consultation-svc", roles=("service",),
-                key=f"{series_name}-acc-cmd-2", reason="驗" * 8, review_source="mtg-prev-2",
-            ))
+            refs_1, sub_1, done_1 = _submit_and_accept(acc_1, "1", reason, notes_count)
+            refs_2, sub_2, done_2 = _submit_and_accept(acc_2, "2", "驗" * 8, 1)
+            note_ids_by_tag["1"] = [r["artifact_id"] for r in refs_1]
+            note_ids_by_tag["2"] = [r["artifact_id"] for r in refs_2]
+            accepted_records["1"], accepted_records["2"] = done_1, done_2
+            sub_records["1"], sub_records["2"] = sub_1, sub_2
             updated_dt = max(
                 datetime.fromisoformat(done_1["updated_at"].replace("Z", "+00:00")),
                 datetime.fromisoformat(done_2["updated_at"].replace("Z", "+00:00")),
             )
         else:
-            acc_1 = create(world, _assign(f"{series_name}-acc-1"))
-            n1 = note(world, acc_1, key=f"{series_name}-note-1", body="Baseline note body for watermark test")
-            sub_1 = advance(command(world, acc_1, "submit", key=f"{series_name}-sub-1", evidence_refs=[n1]))
-            done_1 = advance(command(
-                world, sub_1, "accept", actor="consultation-svc", roles=("service",),
-                key=f"{series_name}-acc-cmd-1", reason=reason, review_source="mtg-prev-1",
-            ))
+            acc_1 = create(world, _assign(f"{series_name}-acc-1", override_criterion=criterion))
+            refs_1, sub_1, done_1 = _submit_and_accept(acc_1, "1", reason, notes_count)
+            note_ids_by_tag["1"] = [r["artifact_id"] for r in refs_1]
+            accepted_records["1"] = done_1
+            sub_records["1"] = sub_1
             updated_dt = datetime.fromisoformat(done_1["updated_at"].replace("Z", "+00:00"))
 
         old_wm = (updated_dt - timedelta(days=7)).astimezone(timezone.utc).isoformat().replace("+00:00", "Z")
@@ -3155,39 +3176,138 @@ def test_evidence_omitted_reviewed_ticket_preserves_watermark_real_owner(world, 
             return read, sched
 
         r1, s1 = run_meeting(f"mtg-{series_name}-1", {"started_at": scan_start}, old_wm)
-        return r1, s1, old_wm, scan_start, run_meeting, {open_1["ticket_id"], open_2["ticket_id"]}
+        return r1, s1, old_wm, scan_start, run_meeting, accepted_records, sub_records, note_ids_by_tag
 
-    # 1. Single-page (tail page) omitted evidence: old watermark retained, outstanding token preserved, next read returns 1.
-    r1, s1, old_wm, scan_start, run_once, _ = _run_series(
-        series_name="pool-omit-tail", reason="驗" * 1400, add_second_page_accepted=False,
+    # 1. Immutable accepted ticket with 1400-char CJK accept reason: omits only reason, preserves full refs,
+    #    reads the note, advances watermark on meeting 1, and returns 0 reviewed on meetings 2-4.
+    long_reason = "驗" * 1400
+    r1, s1, old_wm, scan_start, run_once, acc_recs, sub_recs, note_ids = _run_series(
+        series_name="pool-prose-accepted", reason=long_reason, add_second_page_accepted=False,
     )
+    done_1 = acc_recs["1"]
+    sub_1 = sub_recs["1"]
+    n1_id = note_ids["1"][0]
     assert r1["pages"]["outstanding"]["has_more"] is True
     assert r1["pages"]["reviewed"]["returned"] == 1
     rev_item = next(i for i in r1["items"] if i["state"] == "accepted")
-    assert rev_item["evidence_omitted"] is True
-    assert rev_item["evidence_refs"] == []
-    assert rev_item["evidence_available"] is False
-    assert r1["evidence"] == []
+    assert rev_item.get("evidence_omitted") is not True
+    assert rev_item["evidence_available"] is True
+    assert rev_item["evidence_refs"] == done_1["evidence_refs"]
+    assert rev_item["revision"] == done_1["revision"]
+    assert rev_item["acceptance_criterion"] == done_1["meeting_action"]["acceptance_criterion"]
+    assert "reason" not in rev_item["review_decision"]
+    assert rev_item["review_decision"]["reason_omitted"] is True
+    assert rev_item["review_decision"]["decision"] == "accept"
+    assert rev_item["review_decision"]["submission_revision"] == sub_1["revision"]
     assert len(json.dumps(rev_item, ensure_ascii=True).encode()) <= mo.ACTION_SNAPSHOT_MAX_BYTES
-    assert s1["action_review_watermark"] == old_wm
-    out_tok = s1["action_review_scan"]["page_tokens"]["outstanding"]
-    assert out_tok
-    r2, _s2 = run_once("mtg-pool-omit-tail-2", s1["action_review_scan"], s1["action_review_watermark"])
-    assert r2["pages"]["reviewed"]["returned"] == 1
-
-    # 2. Multi-page sticky failure: page 1 omitted, page 2 clean 8-char reason -> watermark still held at old_wm.
-    mr1, ms1, mold_wm, _mstart, mrun_once, _ = _run_series(
-        series_name="pool-omit-multi", reason="驗" * 1400, add_second_page_accepted=True,
+    assert len(r1["evidence"]) == 1
+    assert r1["evidence"][0]["status"] == "ok"
+    assert r1["evidence"][0]["artifact_id"] == n1_id
+    assert r1["evidence"][0]["content"]["body"] == "Baseline note body for watermark test"
+    assert s1["action_review_watermark"] == scan_start
+    assert s1["action_review_scan"]["page_tokens"]["outstanding"]
+    # Direct Research owner readback confirms immutable original still holds 1400-char reason.
+    live_status, live_ticket = transport(
+        "GET", f"{URL}/{done_1['ticket_id']}",
+        headers(actor="consultation-svc", roles=("service",)), None,
     )
+    assert live_status == 200
+    assert live_ticket["review_decision"]["reason"] == long_reason
+    assert live_ticket["revision"] == done_1["revision"]
+    assert live_ticket["meeting_action"]["acceptance_criterion"] == done_1["meeting_action"]["acceptance_criterion"]
+    # Meetings 2-4 must not livelock.
+    cur_scan = s1["action_review_scan"]
+    cur_wm = s1["action_review_watermark"]
+    base_scan_dt = datetime.fromisoformat(scan_start.replace("Z", "+00:00"))
+    for idx in (2, 3, 4):
+        next_start = (base_scan_dt + timedelta(hours=idx)).astimezone(timezone.utc).isoformat().replace("+00:00", "Z")
+        rn, sn = run_once(f"mtg-pool-prose-accepted-{idx}", {**cur_scan, "started_at": next_start}, cur_wm)
+        assert rn["pages"]["reviewed"]["returned"] == 0
+        assert sn["action_review_watermark"] == next_start
+        cur_scan = sn["action_review_scan"]
+        cur_wm = sn["action_review_watermark"]
+
+    # 2. Genuine missing evidence multi-page sticky failure: page 1 note returns HTTP 404, page 2 succeeds.
+    missing_setup_series = "pool-missing-multi"
+    # Pre-create using a custom wrapper after ticket creation so creation/accept succeed first.
+    m_series = {"meeting_type": "MT-1", "subject_ref": missing_setup_series}
+
+    def _m_assign(index: str) -> dict:
+        payload = assignment(index=index, subject=missing_setup_series)
+        payload["meeting_action"]["meeting_id"] = f"mtg-origin-{missing_setup_series}"
+        return payload
+
+    m_open_1 = create(world, _m_assign(f"{missing_setup_series}-open-1"))
+    create(world, _m_assign(f"{missing_setup_series}-open-2"))
+    create(world, _m_assign(f"{missing_setup_series}-open-3"))
+    m_acc_1, m_acc_2 = sorted(
+        [
+            create(world, _m_assign(f"{missing_setup_series}-acc-1")),
+            create(world, _m_assign(f"{missing_setup_series}-acc-2")),
+        ],
+        key=lambda t: t["ticket_id"],
+    )
+    mn1 = note(world, m_acc_1, key=f"{missing_setup_series}-note-1", body="Page 1 accepted note")
+    msub_1 = advance(command(world, m_acc_1, "submit", key=f"{missing_setup_series}-sub-1", evidence_refs=[mn1]))
+    mdone_1 = advance(command(
+        world, msub_1, "accept", actor="consultation-svc", roles=("service",),
+        key=f"{missing_setup_series}-acc-cmd-1", reason="驗" * 8, review_source="mtg-prev-1",
+    ))
+    mn2 = note(world, m_acc_2, key=f"{missing_setup_series}-note-2", body="Page 2 accepted note")
+    msub_2 = advance(command(world, m_acc_2, "submit", key=f"{missing_setup_series}-sub-2", evidence_refs=[mn2]))
+    mdone_2 = advance(command(
+        world, msub_2, "accept", actor="consultation-svc", roles=("service",),
+        key=f"{missing_setup_series}-acc-cmd-2", reason="驗" * 8, review_source="mtg-prev-2",
+    ))
+    m_updated = max(
+        datetime.fromisoformat(mdone_1["updated_at"].replace("Z", "+00:00")),
+        datetime.fromisoformat(mdone_2["updated_at"].replace("Z", "+00:00")),
+    )
+    mold_wm = (m_updated - timedelta(days=7)).astimezone(timezone.utc).isoformat().replace("+00:00", "Z")
+    mstart = (m_updated + timedelta(days=1)).astimezone(timezone.utc).isoformat().replace("+00:00", "Z")
+    mstore = ConsultationStore(str(tmp_path / f"wm-{missing_setup_series}"))
+    mstore.put_meeting_schedule({
+        "tenant_id": TENANT, "persona_id": m_open_1["owner"], "meeting_type": "MT-1",
+        "meeting_series": m_series, "action_review_watermark": mold_wm, "action_review_scan": {},
+    })
+
+    def mrun_once(mid: str, scan_in: dict, wm_in: str | None, *, simulate_missing: bool):
+        def _t(method, url, hdrs, body, **kw):
+            if simulate_missing and method == "GET" and urllib.parse.urlsplit(url).path == f"/api/research/notes/{mn1['artifact_id']}":
+                return 404, {"detail": "simulated missing note"}
+            return transport(method, url, hdrs, body, **kw)
+
+        m = {
+            "tenant_id": TENANT, "meeting_id": mid, "meeting_code": "MT-1",
+            "meeting_type": "MT-1", "meeting_series": m_series,
+            "topic": f"WM {missing_setup_series}", "chair_persona_id": m_open_1["owner"],
+            "trace_id": mid,
+            "participants": [{"persona_id": m_open_1["owner"], "trading": True, "role": "chair"}],
+            "rounds": [], "usage": {"calls": 0},
+            "synthesis": {"summary": "S", "outcome": "completed_no_proposal", "proposals": []},
+            "previous_action_review_at": wm_in,
+            "action_review_scan": scan_in,
+        }
+        read = mo.read_meeting_actions(m, transport=_t)
+        m.update(
+            prior_actions=read["items"],
+            prior_action_evidence=read["evidence"],
+            prior_actions_source={k: v for k, v in read.items() if k not in {"items", "evidence"}},
+        )
+        _close_persona_meeting(store=mstore, meeting=m, spec={"cadence": "weekly"}, memory_url="unused")
+        return read, mstore.get_meeting_schedule(TENANT, m_open_1["owner"], "MT-1", meeting_series=m_series)
+
+    mr1, ms1 = mrun_once("mtg-pool-missing-multi-1", {"started_at": mstart}, mold_wm, simulate_missing=True)
     assert mr1["pages"]["outstanding"]["has_more"] is True
     assert mr1["pages"]["reviewed"]["has_more"] is True
     mrev1 = next(i for i in mr1["items"] if i["state"] == "accepted")
-    assert mrev1["evidence_omitted"] is True
     assert mrev1["evidence_available"] is False
+    assert mr1["evidence"][0]["status"] == "unavailable"
     assert ms1["action_review_watermark"] == mold_wm
     assert ms1["action_review_scan"]["evidence_failed"] is True
+    assert ms1["action_review_scan"]["page_tokens"]["reviewed"]
     mout_tok = ms1["action_review_scan"]["page_tokens"]["outstanding"]
-    mr2, ms2 = mrun_once("mtg-pool-omit-multi-2", ms1["action_review_scan"], ms1["action_review_watermark"])
+    mr2, ms2 = mrun_once("mtg-pool-missing-multi-2", ms1["action_review_scan"], ms1["action_review_watermark"], simulate_missing=True)
     assert mr2["pages"]["outstanding"]["has_more"] is True
     mout_tok_2 = mr2["pages"]["outstanding"]["next_page_token"]
     assert mout_tok_2 and mout_tok_2 != mout_tok
@@ -3195,19 +3315,63 @@ def test_evidence_omitted_reviewed_ticket_preserves_watermark_real_owner(world, 
     assert mr2["pages"]["reviewed"]["returned"] == 1
     mrev2 = next(i for i in mr2["items"] if i["state"] == "accepted")
     assert mrev2["evidence_available"] is True
+    assert mr2["evidence"][0]["status"] == "ok"
     assert ms2["action_review_watermark"] == mold_wm
     assert ms2["action_review_scan"]["evidence_failed"] is False
     assert ms2["action_review_scan"]["started_at"] is None
     assert ms2["action_review_scan"]["page_tokens"] == {"outstanding": mout_tok_2}
+    # Restore note readability and verify clean 2-meeting pass advances watermark.
+    mrec_start = (m_updated + timedelta(days=2)).astimezone(timezone.utc).isoformat().replace("+00:00", "Z")
+    mrec1, mrs1 = mrun_once(
+        "mtg-pool-missing-multi-rec-1",
+        {**ms2["action_review_scan"], "started_at": mrec_start},
+        ms2["action_review_watermark"],
+        simulate_missing=False,
+    )
+    assert mrec1["pages"]["reviewed"]["has_more"] is True
+    assert next(i for i in mrec1["items"] if i["state"] == "accepted")["evidence_available"] is True
+    assert mrs1["action_review_watermark"] == mold_wm
+    mrec2, mrs2 = mrun_once(
+        "mtg-pool-missing-multi-rec-2",
+        mrs1["action_review_scan"],
+        mrs1["action_review_watermark"],
+        simulate_missing=False,
+    )
+    assert mrec2["pages"]["reviewed"]["has_more"] is False
+    assert next(i for i in mrec2["items"] if i["state"] == "accepted")["evidence_available"] is True
+    assert mrs2["action_review_watermark"] == mrec_start
 
-    # 3. Clean 8-char control: reads 1 reviewed item with evidence_available=True and advances watermark cleanly.
-    cr1, cs1, _cold_wm, cstart, _crun_once, _ = _run_series(
+    # 3. Genuine still-over-8192-B ticket: long acceptance_criterion + 8 notes falls back to evidence_omitted=True.
+    or1, os1, oold_wm, _ostart, _orun_once, oacc_recs, _osub_recs, _onote_ids = _run_series(
+        series_name="pool-omit-criterion",
+        reason="驗" * 8,
+        add_second_page_accepted=False,
+        criterion="條" * 1100,
+        notes_count=8,
+    )
+    assert or1["pages"]["outstanding"]["has_more"] is True
+    assert or1["pages"]["reviewed"]["returned"] == 1
+    orev = next(i for i in or1["items"] if i["state"] == "accepted")
+    assert orev["evidence_omitted"] is True
+    assert orev["evidence_refs"] == []
+    assert orev["evidence_available"] is False
+    assert or1["evidence"] == []
+    assert orev["acceptance_criterion"] == "條" * 1100
+    assert len(json.dumps(orev, ensure_ascii=True).encode()) <= mo.ACTION_SNAPSHOT_MAX_BYTES
+    assert os1["action_review_watermark"] == oold_wm
+    assert os1["action_review_scan"]["page_tokens"]["outstanding"]
+    assert oacc_recs["1"]["meeting_action"]["acceptance_criterion"] == "條" * 1100
+
+    # 4. Clean 8-char control: keeps full reason & evidence_refs, reads 1 note, and advances watermark cleanly.
+    cr1, cs1, _cold_wm, cstart, _crun_once, _cacc_recs, _csub_recs, _cnote_ids = _run_series(
         series_name="pool-omit-clean", reason="驗" * 8, add_second_page_accepted=False,
     )
     assert cr1["pages"]["outstanding"]["has_more"] is True
     assert cr1["pages"]["reviewed"]["returned"] == 1
     crev = next(i for i in cr1["items"] if i["state"] == "accepted")
     assert crev.get("evidence_omitted") is not True
+    assert "reason_omitted" not in crev["review_decision"]
+    assert crev["review_decision"]["reason"] == "驗" * 8
     assert crev["evidence_available"] is True
     assert len(cr1["evidence"]) == 1
     assert cs1["action_review_watermark"] == cstart

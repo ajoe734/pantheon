@@ -1348,17 +1348,49 @@ def action_snapshot(ticket: Mapping[str, Any]) -> dict[str, Any]:
            "revision": ticket.get("revision"), "required_actor": ticket.get("required_actor"),
            "updated_at": ticket.get("updated_at"), "submitted_at": ticket.get("submitted_at"),
            "reviewed_at": ticket.get("reviewed_at"), "evidence_refs": list(ticket.get("evidence_refs") or [])[:ACTION_EVIDENCE_REFS],
-           "review_decision": ticket.get("review_decision"), "input_request": ticket.get("input_request"),
+           "review_decision": copy.deepcopy(ticket.get("review_decision")),
+           "input_request": copy.deepcopy(ticket.get("input_request")),
            "downstream": {"target": "research_tickets", "id": tid,
                           "href": "/api/v1/research/tickets/" + urllib.parse.quote(tid, safe="")}}
     if "required_data" in origin:
         row["required_data"] = copy.deepcopy(origin["required_data"])
     due = origin.get("due_at")
     row["overdue"] = bool(due and str(due) < _iso(_utc_now()) and row["state"] not in {"accepted", "superseded"})
-    if len(json.dumps(row, ensure_ascii=True).encode()) > ACTION_SNAPSHOT_MAX_BYTES:
+
+    def _snapshot_bytes(payload: Any) -> int:
+        return len(json.dumps(payload, ensure_ascii=True).encode())
+
+    if _snapshot_bytes(row) > ACTION_SNAPSHOT_MAX_BYTES:
+        # Omit non-essential long prose first so legal review/request text cannot
+        # hide complete evidence_refs on immutable tickets.
+        candidates: list[tuple[int, int, str]] = []
+        review = row.get("review_decision")
+        if isinstance(review, Mapping) and "reason" in review:
+            candidates.append((-_snapshot_bytes(review["reason"]), 0, "review_decision_reason"))
+        request = row.get("input_request")
+        if isinstance(request, Mapping) and "reason" in request:
+            candidates.append((-_snapshot_bytes(request["reason"]), 1, "input_request_reason"))
+        if row.get("deliverable"):
+            candidates.append((-_snapshot_bytes(row["deliverable"]), 2, "deliverable"))
+        for _, _, field in sorted(candidates):
+            if _snapshot_bytes(row) <= ACTION_SNAPSHOT_MAX_BYTES:
+                break
+            next_row = copy.deepcopy(row)
+            if field == "review_decision_reason":
+                next_row["review_decision"].pop("reason", None)
+                next_row["review_decision"]["reason_omitted"] = True
+            elif field == "input_request_reason":
+                next_row["input_request"].pop("reason", None)
+                next_row["input_request"]["reason_omitted"] = True
+            elif field == "deliverable":
+                next_row["deliverable"] = None
+                next_row["deliverable_omitted"] = True
+            if _snapshot_bytes(next_row) < _snapshot_bytes(row):
+                row = next_row
+    if _snapshot_bytes(row) > ACTION_SNAPSHOT_MAX_BYTES:
         # Preserve identity, criteria and continuation link; never pretend omitted evidence was read.
         row.update(evidence_refs=[], review_decision=None, input_request=None, evidence_omitted=True)
-    if len(json.dumps(row, ensure_ascii=True).encode()) > ACTION_SNAPSHOT_MAX_BYTES:
+    if _snapshot_bytes(row) > ACTION_SNAPSHOT_MAX_BYTES:
         raise MeetingOutputRoutingError("research_ticket_projection_exceeds_budget", status_code=502)
     return row
 
