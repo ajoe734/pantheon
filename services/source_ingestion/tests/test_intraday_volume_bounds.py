@@ -7,7 +7,9 @@
 from __future__ import annotations
 
 import gc
+import hashlib
 import json
+import os
 from dataclasses import replace
 from datetime import datetime, timezone
 from functools import partial
@@ -940,19 +942,36 @@ def test_references_beyond_the_read_budget_are_checked_by_later_pulls(tmp_path, 
 # ---- the cap counts the cache manifest as it is written --------------------------------------------
 
 
-@pytest.mark.parametrize("lost_raw", [0, 20])
-def test_completing_a_cache_reserves_the_manifest_as_it_is_written(tmp_path, monkeypatch, lost_raw):
+@pytest.mark.parametrize("mode", ["rebuild_0", "rebuild_20", "rewrite_10"])
+def test_completing_a_cache_reserves_the_manifest_as_it_is_written(tmp_path, monkeypatch, mode):
     symbols = ",".join(("2330", "0050", *OTHERS))
     root, host, adapter, cursor = _setup_after_price(tmp_path, monkeypatch, symbols)
     with deferred_collector_acknowledgement():
         assert len(_ingest(adapter, root, cursor=cursor, run="components-1").records) == 20
     gc.collect()  # releases the store lock, as the stopped process would
     (cache,) = _cache_dirs(root)
-    written = (cache / "manifest.json").stat().st_size
-    raws = sorted(p for p in cache.iterdir() if p.name != "manifest.json")[:lost_raw]
-    absent = sum(p.stat().st_size for p in raws)
-    for path in (cache / "manifest.json", *raws):
-        path.unlink()
+    full_manifest_bytes = (cache / "manifest.json").read_bytes()
+    written = len(full_manifest_bytes)
+    full_manifest = json.loads(full_manifest_bytes.decode("utf-8"))
+    if mode == "rewrite_10":
+        kept_items = full_manifest["items"][:10]
+        kept_names = {Path(i["raw_path"]).name for i in kept_items}
+        partial_manifest = json.dumps({**full_manifest, "items": kept_items}, sort_keys=True).encode("utf-8")
+        (cache / "manifest.json").write_bytes(partial_manifest)
+        raws = sorted(p for p in cache.iterdir() if p.name != "manifest.json" and p.name not in kept_names)
+        for path in raws:
+            path.unlink()
+        old_manifest_bytes = partial_manifest
+    else:
+        lost_raw = 0 if mode == "rebuild_0" else 20
+        raws = sorted(p for p in cache.iterdir() if p.name != "manifest.json")[:lost_raw]
+        for path in (cache / "manifest.json", *raws):
+            path.unlink()
+        old_manifest_bytes = None
+    absent = sum(
+        int(i["bytes"]) for i in full_manifest["items"]
+        if not (cache / Path(i["raw_path"]).name).exists()
+    )
     (path,) = (host / "bundles").rglob("volume-components-20261222T100000Z")
     producer = json.loads((path / "manifest.json").read_text(encoding="utf-8"))
     base = collector_bundle.volume_components_usage(root)["total_bytes"]
@@ -965,11 +984,25 @@ def test_completing_a_cache_reserves_the_manifest_as_it_is_written(tmp_path, mon
         monkeypatch.setattr(collector_bundle, "VOLUME_COMPONENTS_MAX_BYTES", limit)
         refused = _deliver(adapter, root, cursor=cursor, run=f"full-{limit}")
         assert collector_bundle.volume_components_usage(root)["total_bytes"] <= limit
-        assert not (cache / "manifest.json").exists() and refused.observed["health_state"] == "degraded"
+        if old_manifest_bytes is None:
+            assert not (cache / "manifest.json").exists()
+        else:
+            assert (cache / "manifest.json").read_bytes() == old_manifest_bytes
+        assert refused.observed["health_state"] == "degraded"
 
     limit = base + absent + written + 4096  # the receipt and the queue
     monkeypatch.setattr(collector_bundle, "VOLUME_COMPONENTS_MAX_BYTES", limit)
+    peak = 0
+    real_replace = os.replace
+
+    def spying_replace(src, dst):
+        nonlocal peak
+        peak = max(peak, collector_bundle.volume_components_usage(root)["total_bytes"])
+        return real_replace(src, dst)
+
+    monkeypatch.setattr(os, "replace", spying_replace)
     _deliver(adapter, root, cursor=cursor, run="room")
+    assert peak <= limit
     assert collector_bundle.sealed_component_cache(cache)
     assert (cache / "manifest.json").stat().st_size == written
     assert collector_bundle.volume_components_usage(root)["total_bytes"] <= limit
@@ -1006,12 +1039,19 @@ def test_only_the_components_source_is_degraded_by_unchecked_references(tmp_path
 # ---- consumer, retention and restore judge the same exact connector --------------------------------
 
 
-def test_a_receipt_naming_another_spelling_of_the_connector_is_unverified_everywhere(tmp_path, monkeypatch):
+@pytest.mark.parametrize("both_files", [False, True])
+def test_a_receipt_naming_another_spelling_of_the_connector_is_unverified_everywhere(tmp_path, monkeypatch, both_files):
     root, host, adapter, cursor, cache = _sealed_then_price(tmp_path, monkeypatch)
     path = cache / "persisted_boundary.json"
     receipt = json.loads(path.read_bytes())
     other = receipt["connector_id"].upper()
     assert other != receipt["connector_id"] and collector_bundle._slug(other) == cache.parents[2].name
+    if both_files:
+        manifest_path = cache / "manifest.json"
+        manifest = json.loads(manifest_path.read_bytes())
+        manifest_bytes = json.dumps({**manifest, "cache_connector_id": other}, sort_keys=True).encode("utf-8")
+        manifest_path.write_bytes(manifest_bytes)
+        receipt["cache_manifest_sha256"] = hashlib.sha256(manifest_bytes).hexdigest()
     path.write_text(json.dumps({**receipt, "connector_id": other}))
 
     assert not collector_bundle.sealed_component_cache(cache)

@@ -773,6 +773,21 @@ def test_no_other_entry_takes_or_overwrites_a_components_run_id(tmp_path, test_h
         BundleWriter(host).write_bundle(
             policy=runner.config.get_source(SOURCE), run_id=RUN_ID, items=(), status="partial",
             started_at=at("18:10"), finished_at=at("18:10"), run_date=bundle.parent.name)
+    with pytest.raises(ValueError, match="not overwritten"):
+        BundleWriter(host).write_bundle(
+            policy=runner.config.get_source(SOURCE), run_id=RUN_ID, items=(), status="partial",
+            started_at=at("18:10"), finished_at=at("18:10"), run_date="2026-12-23")
+
+    damaged_id = "volume-components-2026-12-23"
+    damaged_dir = host / "bundles" / SOURCE / "2026-12-23" / damaged_id
+    damaged_dir.mkdir(parents=True)
+    damaged_items = damaged_dir / "items.jsonl"
+    damaged_items.write_bytes(b"damaged\n")
+    with pytest.raises(ValueError, match="not overwritten"):
+        BundleWriter(host).write_bundle(
+            policy=runner.config.get_source(SOURCE), run_id=damaged_id, items=(), status="partial",
+            started_at=at("18:10"), finished_at=at("18:10"), run_date="2026-12-23")
+    assert damaged_items.read_bytes() == b"damaged\n" and not (damaged_dir / "manifest.json").exists()
 
     assert len(transport.calls) == requests
     assert {p: p.read_bytes() for p in stored} == stored and bundle_dirs(host) == [bundle]

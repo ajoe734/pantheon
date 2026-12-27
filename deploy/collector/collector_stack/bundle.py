@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import fcntl
+import glob
 import hashlib
 import json
 import logging
@@ -171,7 +172,9 @@ class BundleWriter:
 
         bundle_dir = self.bundles_dir / policy.source_id / date_str / run_id
         raw_dir = bundle_dir / "raw"
-        if run_id.startswith(_COMPONENT_RUN_PREFIX) and (bundle_dir / "manifest.json").exists():
+        if run_id.startswith(_COMPONENT_RUN_PREFIX) and (
+            bundle_dir.exists() or any((self.bundles_dir / policy.source_id).glob(f"*/{glob.escape(run_id)}"))
+        ):
             raise ValueError(f"volume components bundle {run_id!r} is already stored; not overwritten")
         bundle_dir.mkdir(parents=True, exist_ok=True)
         if self.publishing_marker:

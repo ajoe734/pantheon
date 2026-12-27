@@ -1191,13 +1191,19 @@ def test_a_copy_whose_receipt_does_not_bind_it_stays(env, field, value):
     assert cache.exists() and out["deleted_partitions"] == 0
 
 
-@pytest.mark.parametrize("field", [None, "connector_id"])
-def test_retention_keeps_an_expired_cache_whose_receipt_names_another_spelling(env, field):
+@pytest.mark.parametrize("mode", [None, "receipt_only", "receipt_and_manifest"])
+def test_retention_keeps_an_expired_cache_whose_receipt_names_another_spelling(env, mode):
     expired = _bundle(env.root, OLD)
     _bundle(env.root, CUTOFF)
-    if field:
+    if mode:
         path = expired / "persisted_boundary.json"
         receipt = json.loads(path.read_text(encoding="utf-8"))
-        path.write_text(json.dumps({**receipt, field: CONNECTOR.upper()}), encoding="utf-8")
+        if mode == "receipt_and_manifest":
+            manifest_path = expired / "manifest.json"
+            manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+            manifest_bytes = json.dumps({**manifest, "cache_connector_id": CONNECTOR.upper()}, sort_keys=True).encode("utf-8")
+            manifest_path.write_bytes(manifest_bytes)
+            receipt["cache_manifest_sha256"] = hashlib.sha256(manifest_bytes).hexdigest()
+        path.write_text(json.dumps({**receipt, "connector_id": CONNECTOR.upper()}), encoding="utf-8")
     env.run()
-    assert expired.exists() == bool(field)
+    assert expired.exists() == bool(mode)

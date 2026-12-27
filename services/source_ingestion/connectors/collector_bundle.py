@@ -646,8 +646,8 @@ class _ComponentsHold:
             self.lock = None
 
 
-def sealed_component_cache(bundle: Path, *, source_id: str | None = None,
-                           connector_id: str | None = None) -> bool:
+def sealed_component_cache(bundle: Path, *, source_id: str | None = VOLUME_COMPONENT_SOURCE_ID,
+                           connector_id: str | None = VOLUME_COMPONENT_SOURCE_ID) -> bool:
     """A cached components bundle whose receipt binds it and that holds exactly its listed files.
 
     The receipt must name the manifest, source, connector and whole cursor of this very copy; the
@@ -2149,6 +2149,9 @@ class CollectorBundleAdapter:
             found.add(cache.name)
         return found, unverified
 
+    def _owns_components(self) -> bool:
+        return self.source_type == "market" and self.source_id == VOLUME_COMPONENT_SOURCE_ID
+
     def _pull_ordered_with_hold(
         self,
         *,
@@ -2166,7 +2169,7 @@ class CollectorBundleAdapter:
         hold: _ComponentsHold,
     ) -> CollectorPullResult:
         replay = False
-        if not pending and source_entries and self.source_type == "market":
+        if not pending and source_entries and self._owns_components():
             # Only when nothing new waits: bundles refused for capacity, and components bundles at or
             # behind the cursor that were never stored and sealed. Those were consumed without rows,
             # interrupted before their acknowledgement, or registered late with their original time.
@@ -2597,7 +2600,8 @@ class CollectorBundleAdapter:
                 self._send_back(self._component_key(transport, latest_entry), failed=True)
                 unreadable.add(latest_key)
             if boundary is not None and str(boundary.run_id).startswith(VOLUME_COMPONENT_RUN_PREFIX):
-                boundary = (replace(boundary, items=()) if latest_key in self._deferred_components() | hold.refused
+                boundary = (replace(boundary, items=()) if latest_key in (
+                    self._deferred_components() if self._owns_components() else set()) | hold.refused
                             else self._components_view(boundary))
         # A volume-components run never updates status.json, which keeps naming the newest price run.
         host_run = boundary
@@ -2631,15 +2635,15 @@ class CollectorBundleAdapter:
         rejected_items.extend(self._consumed_rejections(verified, next_cursor, base_cursor, partial_skip))
         if rejected_items:
             observed = {**observed, "rejected_items": rejected_items, "rejected_item_count": len(rejected_items)}
-        waiting = self._deferred_components() - hold.admitted if self.source_type == "market" else set()
+        # Another source never judges, or is degraded by, the component copies of this one.
+        owns_components = self._owns_components()
+        waiting = self._deferred_components() - hold.admitted if owns_components else set()
         # Judged before rows held back for capacity or a damaged copy are added: those stay degraded,
         # yet the verified traversal past them must still be acknowledged.
         base_healthy = observed["health_state"] == "healthy"
         stuck = waiting - hold.refused  # waiting for a reason other than this pull's capacity check
         waiting |= hold.refused
         unqueued: set[str] = set()
-        # Another source never judges, or is degraded by, the component copies of this one.
-        owns_components = self.source_type == "market" and self.source_id == VOLUME_COMPONENT_SOURCE_ID
         if owns_components:
             unqueued = self._unqueued_components(
                 transport, source_entries, base_cursor,
@@ -4050,9 +4054,12 @@ class CollectorBundleAdapter:
                 return
             # lets retention verify the cached copy without the collector
             ack["cache_manifest_sha256"] = _sha256((bundle_dir / "manifest.json").read_bytes())
-            if not self._components_fit(len(json.dumps(ack).encode())):
+            ack_text = json.dumps(ack, sort_keys=True)
+            if not self._components_fit(len(ack_text.encode())):
                 return
-        tmp.write_text(json.dumps(ack, sort_keys=True), encoding="utf-8")
+        else:
+            ack_text = json.dumps(ack, sort_keys=True)
+        tmp.write_text(ack_text, encoding="utf-8")
         os.replace(tmp, path)
 
     def _component_cache_intact(self, bundle: VerifiedBundle, *, complete: bool = False) -> bool:
