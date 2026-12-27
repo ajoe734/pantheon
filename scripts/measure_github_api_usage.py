@@ -124,12 +124,13 @@ POLLING_SOURCES_AND_FOLLOWUP_PROPOSALS: list[dict[str, str]] = [
         ),
         "scope_status": "in_scope_this_task",
         "proposal": (
-            "Single-call gh pr list with PR_DETAIL_FIELDS (falling back to gh pr view "
-            "when required safety keys are missing or statusCheckRollup >= 100 contexts), "
-            "targeted diagnostic-only isRequired enrichment, bounded ETag (304 Not Modified) "
-            "cache for waiting PRs, workflow_id cache, skip operator-accept tag when approve "
-            "tag is valid, and always bypass cache with unconditional gh pr view for final "
-            "merge revalidation."
+            "Keep gh pr list --json number (1 GraphQL pt) + gh pr view --json "
+            "PR_DETAIL_FIELDS (1 GraphQL pt, paginated >100 contexts) on cache miss "
+            "instead of 10-pt gh pr list --json PR_DETAIL_FIELDS; add targeted "
+            "diagnostic-only isRequired enrichment (1 GraphQL pt only when needed), "
+            "bounded ETag (304 Not Modified) cache for waiting PRs (0 GraphQL pts on "
+            "hit), 6h workflow_id cache, approve-first proof-tag check, and uncached "
+            "revalidate_before_merge."
         ),
     },
     {
@@ -1161,11 +1162,20 @@ def build_report(
     unattributable: dict[str, Any] = {
         "comparison_basis": "single_partial_hour_snapshot_extrapolation_vs_local_window_model",
         "is_actual_attribution_share": False,
+        "graphql_unit_mismatch": True,
+        "graphql_unit_note": (
+            "Local modeling counts GraphQL calls whereas GitHub rate_limit.graphql.used "
+            "bills GraphQL points (rateLimit.cost by nodeCount, e.g. 1 pt vs 10 pts); "
+            "modeled local GraphQL calls cannot be subtracted directly from "
+            "rate_limit.graphql.used points."
+        ),
         "caveat": (
             "Single rate_limit snapshot extrapolates the current partial 1h reset "
             "window and differs in time window from the >=1h local model; gap "
             "values are indicative projected-rate differences only and cannot be "
-            "treated as an actual attribution share."
+            "treated as an actual attribution share. For GraphQL, snapshot values "
+            "are billed points/h while local estimates are calls/h, so the two "
+            "quantities are unit-mismatched and cannot be subtracted directly."
         ),
         "sources": [
             (
@@ -1230,6 +1240,13 @@ def build_report(
             "gh api rate_limit reflects only the current partial 1h reset window "
             "extrapolated linearly to 1h, not the >=1h local modeled window; any "
             "gap against local estimates is indicative only, never an actual attribution share."
+        ),
+        "graphql_points_vs_calls_mismatch": (
+            "GitHub's rate_limit.graphql.used tracks GraphQL points (rateLimit.cost "
+            "scaled by nodeCount, e.g. 1 pt for gh pr list --json number or gh pr view "
+            "vs 10 pts for gh pr list --json PR_DETAIL_FIELDS --limit 10), whereas the "
+            "local model counts GraphQL calls; modeled GraphQL call counts cannot be "
+            "directly subtracted from rate_limit.graphql.used points."
         ),
     }
 
@@ -1312,7 +1329,8 @@ def render_text_report(report: Mapping[str, Any]) -> str:
                 ),
                 (
                     f"- GraphQL gap (indicative): {unattr['indicative_hourly_graphql_gap']}/h "
-                    f"({unattr['indicative_graphql_gap_pct_of_snapshot_projection']:.2f}% of snapshot projection)"
+                    f"({unattr['indicative_graphql_gap_pct_of_snapshot_projection']:.2f}% of snapshot projection) "
+                    "[unit-mismatched: snapshot=points/h vs local=calls/h; cannot be directly subtracted]"
                 ),
             ]
         )

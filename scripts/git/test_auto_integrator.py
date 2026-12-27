@@ -7524,32 +7524,40 @@ class GitHubApiQuotaBudgetTests(unittest.TestCase):
             returncode=0,
         )
 
-    def test_single_call_pr_list_skips_pr_view_when_full_fields_returned(self) -> None:
+    def test_fetch_pr_for_task_always_uses_number_list_plus_pr_view(self) -> None:
+        self.assertFalse(hasattr(auto_integrator, "_pr_list_item_needs_view"))
+        self.assertFalse(hasattr(auto_integrator, "PR_LIST_ROLLUP_PAGE_SIZE"))
         pr = green_pr(number=44)
         pr["url"] = "https://github.com/ajoe734/pantheon/pull/44"
         pr["state"] = "OPEN"
+        merged_pr = {**pr, "state": "MERGED"}
 
-        class FullListRunner(FakeRunner):
-            def run(self, args: Sequence[str], **kwargs: Any):  # type: ignore[override]
-                command = [str(arg) for arg in args]
-                if command[:3] == ["gh", "pr", "list"]:
-                    self.commands.append(command)
-                    return completed(command, stdout=json.dumps([pr]))
-                return super().run(args, **kwargs)
-
-        runner = FullListRunner(pr=pr)
-        fetched = auto_integrator.fetch_pr_for_task(
-            self._candidate(), auto_integrator.Settings(), runner
-        )
-        assert fetched is not None
-        self.assertEqual(fetched["number"], 44)
-        self.assertEqual(sum(1 for c in runner.commands if c[:3] == ["gh", "pr", "list"]), 1)
-        self.assertEqual(sum(1 for c in runner.commands if c[:3] == ["gh", "pr", "view"]), 0)
-        list_cmd = next(c for c in runner.commands if c[:3] == ["gh", "pr", "list"])
-        self.assertEqual(list_cmd[list_cmd.index("--json") + 1], auto_integrator.PR_DETAIL_FIELDS)
+        for label, kwargs in (
+            ("normal", {"bypass_cache": False}),
+            ("bypass_cache", {"bypass_cache": True}),
+            ("merged", {"state": "merged"}),
+        ):
+            with self.subTest(mode=label):
+                runner = FakeRunner(pr=pr, merged_pr=merged_pr)
+                fetched = auto_integrator.fetch_pr_for_task(
+                    self._candidate(), auto_integrator.Settings(), runner, **kwargs
+                )
+                assert fetched is not None
+                self.assertEqual(fetched["number"], 44)
+                list_cmds = [c for c in runner.commands if c[:3] == ["gh", "pr", "list"]]
+                view_cmds = [c for c in runner.commands if c[:3] == ["gh", "pr", "view"]]
+                self.assertEqual(len(list_cmds), 1)
+                self.assertEqual(list_cmds[0][list_cmds[0].index("--json") + 1], "number")
+                self.assertEqual(list_cmds[0][list_cmds[0].index("--limit") + 1], "10")
+                self.assertEqual(len(view_cmds), 1)
+                self.assertEqual(view_cmds[0][3], "44")
+                self.assertEqual(
+                    view_cmds[0][view_cmds[0].index("--json") + 1],
+                    auto_integrator.PR_DETAIL_FIELDS,
+                )
 
     def test_pre_merge_revalidation_refuses_omitted_isdraft_and_automerge_fields(self) -> None:
-        """Finding 1: 2nd list omitting isDraft/autoMergeRequest falls back to view and refuses merge."""
+        """Finding 1: pre-merge pr view returning unsafe or incomplete metadata refuses merge."""
         candidate = self._candidate()
         full_green = green_pr(number=44)
         full_green["url"] = "https://github.com/ajoe734/pantheon/pull/44"
@@ -7565,18 +7573,18 @@ class GitHubApiQuotaBudgetTests(unittest.TestCase):
         class RevalOmitRunner(FakeRunner):
             def __init__(self) -> None:
                 super().__init__(pr=full_green)
-                self.list_calls = 0
+                self.view_calls = 0
 
             def run(self, args: Sequence[str], **kwargs: Any):  # type: ignore[override]
                 command = [str(arg) for arg in args]
                 if command[:3] == ["gh", "pr", "list"]:
                     self.commands.append(command)
-                    self.list_calls += 1
-                    payload = full_green if self.list_calls == 1 else omitted_list
-                    return completed(command, stdout=json.dumps([payload]))
+                    return completed(command, stdout=json.dumps([{"number": 44}]))
                 if command[:3] == ["gh", "pr", "view"]:
                     self.commands.append(command)
-                    return completed(command, stdout=json.dumps(view_shows_unsafe))
+                    self.view_calls += 1
+                    payload = full_green if self.view_calls == 1 else view_shows_unsafe
+                    return completed(command, stdout=json.dumps(payload))
                 return super().run(args, **kwargs)
 
         runner = RevalOmitRunner()
@@ -7588,17 +7596,20 @@ class GitHubApiQuotaBudgetTests(unittest.TestCase):
             gate=approved_gate(),
         )
         self.assertEqual(result.action, "blocked")
-        self.assertEqual(sum(1 for c in runner.commands if c[:3] == ["gh", "pr", "list"]), 2)
-        self.assertEqual(sum(1 for c in runner.commands if c[:3] == ["gh", "pr", "view"]), 1)
+        list_cmds = [c for c in runner.commands if c[:3] == ["gh", "pr", "list"]]
+        self.assertEqual(len(list_cmds), 2)
+        for cmd in list_cmds:
+            self.assertEqual(cmd[cmd.index("--json") + 1], "number")
+        self.assertEqual(sum(1 for c in runner.commands if c[:3] == ["gh", "pr", "view"]), 2)
         self.assertFalse(any(c[:4] == ["gh", "api", "--method", "PUT"] for c in runner.commands))
 
-        # Both list and view omit isDraft/autoMergeRequest -> still refused!
+        # pr view omits isDraft/autoMergeRequest -> still refused!
         class AlwaysIncompleteRunner(FakeRunner):
             def run(self, args: Sequence[str], **kwargs: Any):  # type: ignore[override]
                 command = [str(arg) for arg in args]
                 if command[:3] == ["gh", "pr", "list"]:
                     self.commands.append(command)
-                    return completed(command, stdout=json.dumps([omitted_list]))
+                    return completed(command, stdout=json.dumps([{"number": 44}]))
                 if command[:3] == ["gh", "pr", "view"]:
                     self.commands.append(command)
                     return completed(command, stdout=json.dumps(omitted_list))
@@ -7660,18 +7671,18 @@ class GitHubApiQuotaBudgetTests(unittest.TestCase):
                 class RevalBadRunner(FakeRunner):
                     def __init__(self) -> None:
                         super().__init__(pr=full_green)
-                        self.list_calls = 0
+                        self.view_calls = 0
 
                     def run(self, args: Sequence[str], **kwargs: Any):  # type: ignore[override]
                         command = [str(arg) for arg in args]
                         if command[:3] == ["gh", "pr", "list"]:
                             self.commands.append(command)
-                            self.list_calls += 1
-                            payload = full_green if self.list_calls == 1 else bad_pr
-                            return completed(command, stdout=json.dumps([payload]))
+                            return completed(command, stdout=json.dumps([{"number": 44}]))
                         if command[:3] == ["gh", "pr", "view"]:
                             self.commands.append(command)
-                            return completed(command, stdout=json.dumps(bad_pr))
+                            self.view_calls += 1
+                            payload = full_green if self.view_calls == 1 else bad_pr
+                            return completed(command, stdout=json.dumps(payload))
                         return super().run(args, **kwargs)
 
                 bad_runner = RevalBadRunner()
@@ -7697,7 +7708,7 @@ class GitHubApiQuotaBudgetTests(unittest.TestCase):
                     any(c[:4] == ["gh", "api", "--method", "PUT"] for c in bad_runner.commands)
                 )
 
-    def test_single_call_pr_list_preserves_ambiguous_prs_and_partial_fallback(self) -> None:
+    def test_fetch_pr_for_task_preserves_ambiguous_prs_and_uses_pr_view(self) -> None:
         pr = green_pr(number=44)
         pr2 = green_pr(number=45)
 
@@ -7706,21 +7717,27 @@ class GitHubApiQuotaBudgetTests(unittest.TestCase):
                 command = [str(arg) for arg in args]
                 if command[:3] == ["gh", "pr", "list"]:
                     self.commands.append(command)
-                    return completed(command, stdout=json.dumps([pr, pr2]))
+                    return completed(command, stdout=json.dumps([{"number": pr["number"]}, {"number": pr2["number"]}]))
                 return super().run(args, **kwargs)
 
+        multi_runner = MultiRunner(pr=pr)
         with self.assertRaises(auto_integrator.AmbiguousPullRequests):
             auto_integrator.fetch_pr_for_task(
-                self._candidate(), auto_integrator.Settings(), MultiRunner(pr=pr)
+                self._candidate(), auto_integrator.Settings(), multi_runner
             )
+        self.assertEqual(sum(1 for c in multi_runner.commands if c[:3] == ["gh", "pr", "view"]), 0)
 
-        # Partial listing [{"number": 44}] still falls back to gh pr view.
+        # Single-item listing [{"number": 44}] uses pr list --json number + gh pr view --json PR_DETAIL_FIELDS.
         fallback_runner = FakeRunner(pr=pr)
         fetched = auto_integrator.fetch_pr_for_task(
             self._candidate(), auto_integrator.Settings(), fallback_runner
         )
         assert fetched is not None
         self.assertEqual(fetched["number"], 44)
+        list_cmd = next(c for c in fallback_runner.commands if c[:3] == ["gh", "pr", "list"])
+        view_cmd = next(c for c in fallback_runner.commands if c[:3] == ["gh", "pr", "view"])
+        self.assertEqual(list_cmd[list_cmd.index("--json") + 1], "number")
+        self.assertEqual(view_cmd[view_cmd.index("--json") + 1], auto_integrator.PR_DETAIL_FIELDS)
         self.assertEqual(sum(1 for c in fallback_runner.commands if c[:3] == ["gh", "pr", "view"]), 1)
 
     def test_targeted_enrichment_skips_graphql_without_diagnostic_candidate(self) -> None:
@@ -7827,7 +7844,7 @@ class GitHubApiQuotaBudgetTests(unittest.TestCase):
             clock = [1000.0]
             cache = auto_integrator.PrObservationCache(cache_path, now_fn=lambda: clock[0])
 
-            # Pass 1: pending -> full single-call list + seeds 3 verified ETags.
+            # Pass 1: pending -> 2pt list (--json number) + view + seeds 3 verified ETags.
             r1 = EtagRunner(pending_pr, return_304=False)
             res1 = auto_integrator.integrate_candidate(
                 candidate,
@@ -7838,6 +7855,10 @@ class GitHubApiQuotaBudgetTests(unittest.TestCase):
                 observation_cache=cache,
             )
             self.assertEqual(res1.action, "waiting")
+            r1_lists = [c for c in r1.commands if c[:3] == ["gh", "pr", "list"]]
+            self.assertEqual(len(r1_lists), 1)
+            self.assertEqual(r1_lists[0][r1_lists[0].index("--json") + 1], "number")
+            self.assertEqual(sum(1 for c in r1.commands if c[:3] == ["gh", "pr", "view"]), 1)
             cache.save()
             self.assertTrue(cache_path.is_file())
 
@@ -7873,11 +7894,12 @@ class GitHubApiQuotaBudgetTests(unittest.TestCase):
             )
             self.assertEqual(res3.action, "merged")
             self.assertEqual(sum(1 for c in r3.commands if c[:3] == ["gh", "api", "-i"]), 1)
-            self.assertGreaterEqual(
-                sum(1 for c in r3.commands if c[:3] == ["gh", "pr", "list"]), 2
-            )
+            r3_lists = [c for c in r3.commands if c[:3] == ["gh", "pr", "list"]]
+            self.assertGreaterEqual(len(r3_lists), 2)
+            for cmd in r3_lists:
+                self.assertEqual(cmd[cmd.index("--json") + 1], "number")
             self.assertEqual(
-                sum(1 for c in r3.commands if c[:3] == ["gh", "pr", "view"]), 1
+                sum(1 for c in r3.commands if c[:3] == ["gh", "pr", "view"]), 2
             )
             self.assertTrue(any(c[:3] == ["gh", "api", "graphql"] for c in r3.commands))
             self.assertIsNone(cache2.get_waiting_entry(candidate))
@@ -8471,8 +8493,8 @@ class GitHubApiQuotaBudgetTests(unittest.TestCase):
             self.assertEqual(saved["schema"], auto_integrator.PR_CACHE_SCHEMA)
             self.assertEqual(saved["workflow_ids"]["ajoe734/pantheon"]["workflow_id"], "12345")
 
-    def test_101_check_contexts_pre_merge_and_list_boundary_use_pr_view(self) -> None:
-        """gh v2.45.0 pr list truncates statusCheckRollup at 100 contexts without warning."""
+    def test_101_check_contexts_always_use_number_list_and_pr_view(self) -> None:
+        """gh v2.45.0 pr list truncates statusCheckRollup at 100 contexts and costs 10 pts vs 2 pts for list(number)+view."""
         candidate = self._candidate()
         base_pr = green_pr(number=44)
         base_pr["url"] = "https://github.com/ajoe734/pantheon/pull/44"
@@ -8536,23 +8558,28 @@ class GitHubApiQuotaBudgetTests(unittest.TestCase):
         self.assertEqual(list_cmd[list_cmd.index("--json") + 1], "number")
         self.assertEqual(sum(1 for c in r_bypass.commands if c[:3] == ["gh", "pr", "view"]), 1)
 
-        # 2. bypass_cache=False with 100-item list rollup falls back to gh pr view and sees #101.
+        # 2. bypass_cache=False with 101 contexts also calls gh pr list --json number + gh pr view and sees #101.
         r_boundary = TruncatingListRunner(truncated_100_pr, full_101_pr)
         fetched_boundary = auto_integrator.fetch_pr_for_task(
             candidate, auto_integrator.Settings(), r_boundary, bypass_cache=False
         )
         assert fetched_boundary is not None
         self.assertEqual(len(fetched_boundary["statusCheckRollup"]), 101)
+        self.assertEqual(fetched_boundary["statusCheckRollup"][-1]["conclusion"], "FAILURE")
+        boundary_list_cmd = next(c for c in r_boundary.commands if c[:3] == ["gh", "pr", "list"])
+        self.assertEqual(boundary_list_cmd[boundary_list_cmd.index("--json") + 1], "number")
         self.assertEqual(sum(1 for c in r_boundary.commands if c[:3] == ["gh", "pr", "view"]), 1)
 
-        # 3. bypass_cache=False with 99-item rollup still skips gh pr view.
+        # 3. bypass_cache=False with 99-item rollup ALSO uses gh pr list --json number + gh pr view (2 pts vs 10 pts).
         r_small = TruncatingListRunner(small_99_pr, small_99_pr)
         fetched_small = auto_integrator.fetch_pr_for_task(
             candidate, auto_integrator.Settings(), r_small, bypass_cache=False
         )
         assert fetched_small is not None
         self.assertEqual(len(fetched_small["statusCheckRollup"]), 99)
-        self.assertEqual(sum(1 for c in r_small.commands if c[:3] == ["gh", "pr", "view"]), 0)
+        small_list_cmd = next(c for c in r_small.commands if c[:3] == ["gh", "pr", "list"])
+        self.assertEqual(small_list_cmd[small_list_cmd.index("--json") + 1], "number")
+        self.assertEqual(sum(1 for c in r_small.commands if c[:3] == ["gh", "pr", "view"]), 1)
 
         # 4. End-to-end integrate_candidate with 101 contexts blocks merge (0 PUT).
         r_e2e = TruncatingListRunner(truncated_100_pr, full_101_pr)
@@ -8567,20 +8594,20 @@ class GitHubApiQuotaBudgetTests(unittest.TestCase):
         self.assertIn("Check 101", res_e2e.detail)
         self.assertFalse(any(c[:4] == ["gh", "api", "--method", "PUT"] for c in r_e2e.commands))
 
-        # 5. Initial pass sees small passing PR (skips pr view), then revalidate_before_merge
-        #    encounters 101 contexts where pr list truncates #101 FAILURE -> pr view aborts merge.
+        # 5. Initial pass sees small passing PR (via list(number)+view), then revalidate_before_merge
+        #    encounters 101 contexts -> second pr view sees #101 FAILURE and aborts merge.
         small_passing_pr = {**base_pr, "statusCheckRollup": rollup_101[:5]}
 
         class RaceTo101Runner(TruncatingListRunner):
             def __init__(self) -> None:
                 super().__init__(small_passing_pr, full_101_pr)
-                self.list_calls = 0
+                self.view_calls = 0
 
             def run(self, args: Sequence[str], **kwargs: Any):  # type: ignore[override]
                 command = [str(arg) for arg in args]
-                if command[:3] == ["gh", "pr", "list"]:
-                    self.list_calls += 1
-                    self.list_pr = small_passing_pr if self.list_calls == 1 else truncated_100_pr
+                if command[:3] == ["gh", "pr", "view"]:
+                    self.view_calls += 1
+                    self.view_pr = small_passing_pr if self.view_calls == 1 else full_101_pr
                 return super().run(args, **kwargs)
 
         r_race = RaceTo101Runner()
@@ -8593,7 +8620,10 @@ class GitHubApiQuotaBudgetTests(unittest.TestCase):
         )
         self.assertEqual(res_race.action, "blocked")
         self.assertIn("Check 101", res_race.detail)
-        self.assertEqual(sum(1 for c in r_race.commands if c[:3] == ["gh", "pr", "view"]), 1)
+        race_list_cmds = [c for c in r_race.commands if c[:3] == ["gh", "pr", "list"]]
+        for cmd in race_list_cmds:
+            self.assertEqual(cmd[cmd.index("--json") + 1], "number")
+        self.assertEqual(sum(1 for c in r_race.commands if c[:3] == ["gh", "pr", "view"]), 2)
         self.assertFalse(any(c[:4] == ["gh", "api", "--method", "PUT"] for c in r_race.commands))
 
 

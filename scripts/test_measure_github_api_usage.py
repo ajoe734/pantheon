@@ -346,6 +346,7 @@ class AnalyzerTests(unittest.TestCase):
             self.assertAlmostEqual(share_sum, 100.0, delta=0.1)
             # Verify unattributable gap computed against projected account hourly
             self.assertFalse(report["unattributable"]["is_actual_attribution_share"])
+            self.assertTrue(report["unattributable"]["graphql_unit_mismatch"])
             self.assertEqual(
                 report["unattributable"]["comparison_basis"],
                 "single_partial_hour_snapshot_extrapolation_vs_local_window_model",
@@ -355,9 +356,11 @@ class AnalyzerTests(unittest.TestCase):
             self.assertIn("auto_integrator_cron_interpolation", report["methodology_caveats"])
             self.assertIn("incomplete_cycles_at_window_end", report["methodology_caveats"])
             self.assertIn("rate_limit_snapshot_window_mismatch", report["methodology_caveats"])
+            self.assertIn("graphql_points_vs_calls_mismatch", report["methodology_caveats"])
             rendered = tool.render_text_report(report)
             self.assertIn("LOCAL TOTAL", rendered)
             self.assertIn("NOT an actual attribution share", rendered)
+            self.assertIn("points/h vs local=calls/h", rendered)
             self.assertIn("credentials_logged=False persistent_writes=0", rendered)
 
     def test_worker_log_event_time_filtering_and_boundary_separation(self) -> None:
