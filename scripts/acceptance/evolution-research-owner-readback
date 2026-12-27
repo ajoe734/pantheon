@@ -2,8 +2,9 @@
 # acceptance-owner: EVOLUTION-RESEARCH-HOSTED-ACCEPT-20261104
 """Read-only state probe: owner recount for the Evolution and Research/Alpha pages.
 
-Collects data with GET only and hands it to the two existing verifiers in the same
-revision; it judges nothing about the data itself:
+Collects data with GET only and hands it to the two verifiers in the same
+revision. Only the served bootstrap can additionally prove a document-only
+AC2 board by checking every authority link and exercising the image's projection:
   * scripts/verify_evolution_owner_recount.py  verify_http  (AC3, AC4 counts, AC6)
   * scripts/verify_research_alpha_owner_reads.py verify_snapshot  (AC1, AC2)
 
@@ -317,6 +318,81 @@ def _says_unavailable(body: dict, surfaces) -> bool:
     return "unavailable" in states
 
 
+def _served_export(path):
+    # dev_acceptance_stage.OWNER_BOOTSTRAP checks GIT_SHA, clears the environment
+    # and passes the private owner capture on an anonymous fd. Never opt a file
+    # replay or a runner checkout into the served-only classification check.
+    return (sys.flags.isolated and sys.flags.dont_write_bytecode and not os.environ
+            and len(sys.argv) == 2 and re.fullmatch("[0-9a-f]{40}", sys.argv[1])
+            and re.fullmatch(r"/proc/self/fd/[0-9]+", path)
+            and os.readlink(path) == "/memfd:owner (deleted)")
+
+
+def _served_projection():
+    # -I -S -B skips both PYTHONPATH and site. Add the image's dependency
+    # directory without executing .pth files or importing the application.
+    import sysconfig
+
+    root = SCRIPTS.parent
+    original = sys.path[:]
+    try:
+        sys.path.insert(0, str(root))
+        sys.path.append(sysconfig.get_path("purelib"))
+        from services.control_plane.bff.console_gap import alpha_factory
+    finally:
+        sys.path[:] = original
+    bff = root / "services/control-plane/bff"
+    if (Path(alpha_factory.__file__).resolve() != bff / "console_gap/alpha_factory.py"
+            or Path(alpha_factory.discovery_projection.__file__).resolve() != bff / "research/discovery_projection.py"):
+        raise ValueError("projection_revision")
+    return alpha_factory
+
+
+def _projection_controls(research):
+    """Exercise production functions in memory with no viewer or owner inputs."""
+    projection = _served_projection()
+    tenant = "control"
+    positive = ("linked", "embedded")
+    negative = ("wrong_run", "authority_only", "legacy", "rejected", "unfinished")
+    entries = {}
+    for name in (*positive, *negative, "queued"):
+        entries[name] = dict(admission_id=name, tenant_id=tenant, status="admitted",
+                             admission_status="admitted", strategy_id=name, strategy_spec_id="spec-" + name,
+                             approval_decision_id="approval-" + name, queue_status="completed",
+                             experiment_task_id="exp-" + name, experiment_run_ids=["inner-" + name],
+                             authority_task_id="task-" + name, authority_run_ids=["outer-" + name])
+    entries["embedded"]["replication_gate"] = {"passed": True}
+    entries["queued"].update(queue_status="pending", replication_gate={"passed": True})
+
+    def run(rid, passed, status="completed"):
+        return dict(run_id=rid, tenant_id=tenant, status=status, metadata={"replication_gate": {"passed": passed}})
+
+    runs = [run("inner-linked", True), run("unrelated", True), run("outer-authority_only", True),
+            run("inner-rejected", False), run("inner-unfinished", True, "failed"),
+            dict(run_id="outer-legacy", status="completed", metadata={})]
+    cards = [projection._project_alpha_factory_card(entry) for entry in entries.values()]
+    docs = projection._classify_cards(cards, entries, runs)
+    payload = projection._build_alpha_factory_payload(
+        "2026-01-01T00:00:00Z", all_cards=cards, page=1, page_size=100, lane=None,
+        surface={"status": "ok", "source": "research_orchestrator"}, document_checked=docs)
+    data = payload["data"]
+    lanes = ("discovered", "scaffolded", "replicated")
+    expected = {name: ("replicated" if name in positive else "document_checked" if name in negative
+                       else "scaffolded", entry) for name, entry in entries.items()}
+    check = research.Check(tenant)
+    check.cards({k: data[k] for k in (*lanes, "document_checked")}, expected)
+    columns = research.index_by(data["lanes"], "id", "controls")
+    flat = [card for lane in lanes for card in data[lane]]
+    research.require(not check.failures and list(columns) == list(lanes)
+                     and all(research.same(columns[lane]["items"], data[lane]) for lane in lanes)
+                     and all(research.same(row["items"], flat) for row in (payload, data))
+                     and [c["id"] for c in data["replicated"]] == list(positive)
+                     and [c["id"] for c in data["document_checked"]] == list(negative)
+                     and [c["id"] for c in flat] == ["queued", *positive], "alpha.controls")
+    return {"control_replicated": len(data["replicated"]), "control_document_checked": len(docs),
+            "control_scaffolded": len(data["scaffolded"])}
+
+
 def research_alpha(reader: Reader, env, viewer) -> dict:
     base, token, tenant = viewer
     research = _load("verify_research_alpha_owner_reads")
@@ -412,6 +488,24 @@ def research_alpha(reader: Reader, env, viewer) -> dict:
     reader.observed.extend(at for check in checks for at in (check.earliest, check.latest) if at)
     counts = report["counts"]
     failures = report["failures"]
+    classification = {}
+    # Only a *finished*, otherwise exact live comparison is eligible. Keep the
+    # strict verifier's report intact, including its failure on every offline run.
+    if (failures == ["alpha.empty_sample"] and not alpha_lost and not detail_lost
+            and counts.get("expected_replicated") == counts.get("replicated") == counts.get("replicated_lane") == 0
+            and counts.get("admission_cards") == counts.get("entries") and counts.get("entries")):
+        try:
+            if _served_export(path):
+                classification = research.document_links(snapshot, tenant)
+                controls = _projection_controls(research)
+                research.require(research.same(controls, {"control_replicated": 2, "control_document_checked": 5,
+                                                           "control_scaffolded": 1}), "alpha.controls")
+                classification.update(controls)
+                failures = []
+        except research.Invalid as exc:
+            failures = [*failures, str(exc)]
+        except Exception:
+            failures = [*failures, "alpha.controls_unavailable"]
     if detail_lost:  # the unread details were left out here, so their absence is not a difference
         failures = [f for f in failures if not f.startswith("details.missing_expected")]
     own = [f for f in failures if f.startswith(("research", "listed", "details", "detail."))]
@@ -441,7 +535,10 @@ def research_alpha(reader: Reader, env, viewer) -> dict:
         needs = ["research_export"] if incomplete else []
         if down:
             needs, mine = [*needs, "viewer"], [down, *mine]
-        result[name] = item(status, {k: counts.get(k) for k in keys}, mine, needs, _research_code)
+        selected = {k: counts.get(k) for k in keys}
+        if name == "AC2":
+            selected.update(classification)
+        result[name] = item(status, selected, mine, needs, _research_code)
     return result
 
 
