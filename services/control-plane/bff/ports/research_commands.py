@@ -16,11 +16,11 @@ from __future__ import annotations
 import http.client
 import logging
 import os
-import urllib.error
 import time
-from urllib.parse import quote, urlencode
+import urllib.error
 from dataclasses import dataclass, field
 from typing import Any, Callable, Dict, Optional, Tuple
+from urllib.parse import quote, urlencode
 
 try:
     from services.control_plane.bff.command_adapters.base import (
@@ -128,8 +128,10 @@ def _read_retry_attempt(
         status, parent = default_http_request(
             "GET", f"{runs_url}/{quote(parent_id, safe='')}", headers=headers,
         )
-        if (status != 200 or not isinstance(parent, dict)
-                or parent.get("run_id") != parent_id or parent.get("tenant_id") != tenant):
+        if (
+            status != 200 or not isinstance(parent, dict)
+            or parent.get("run_id") != parent_id or parent.get("tenant_id") != tenant
+        ):
             return None
         task_id = parent.get("task_id")
         if not isinstance(task_id, str) or not task_id.strip():
@@ -144,8 +146,10 @@ def _read_retry_attempt(
             status, page = default_http_request("GET", f"{runs_url}?{query}", headers=headers)
             if status in (502, 503, 504):
                 continue
-            if (time.monotonic() >= deadline or status != 200 or not isinstance(page, dict)
-                    or page.get("tenant_id") != tenant):
+            if (
+                time.monotonic() >= deadline or status != 200
+                or not isinstance(page, dict) or page.get("tenant_id") != tenant
+            ):
                 return None
             items = page.get("items")
             if not isinstance(items, list) or len(items) > _RETRY_PAGE_LIMIT:
@@ -162,9 +166,15 @@ def _read_retry_attempt(
                 return None
             child = matches[0]
             retry = child.get("retry")
-            if (isinstance(retry, dict) and retry.get("actor") == actor
-                    and retry.get("parent_run_id") == parent_id and child.get("root_run_id") == root_id
-                    and _has_retry_result(child, parent_id)):
+            attempt = child.get("attempt_number")
+            if (
+                isinstance(retry, dict) and retry.get("code") == "run_retried"
+                and retry.get("actor") == actor and retry.get("parent_run_id") == parent_id
+                and child.get("root_run_id") == root_id
+                and isinstance(attempt, int) and attempt >= 2
+                and child.get("run_id") and child.get("id", child["run_id"]) == child["run_id"]
+                and _has_retry_result(child, parent_id)
+            ):
                 return child
             return None
     except (OSError, http.client.HTTPException):
