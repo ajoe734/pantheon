@@ -320,6 +320,7 @@ def _install_owner_urllib_stub(
     monkeypatch: pytest.MonkeyPatch,
     *,
     tasks: Optional[List[Dict[str, Any]]] = None,
+    task_headers: Optional[Dict[str, str]] = None,
     runs: Optional[List[Dict[str, Any]]] = None,
     fail_tasks: bool = False,
     fail_runs: bool = False,
@@ -360,7 +361,7 @@ def _install_owner_urllib_stub(
     def _fake_urlopen(req: urllib.request.Request, timeout: Optional[float] = None) -> _Resp:
         url = req.full_url
         headers = {k.lower(): v for k, v in req.header_items()}
-        calls.append({"url": url, "headers": headers, "timeout": timeout})
+        calls.append({"url": url, "headers": headers, "method": req.get_method(), "timeout": timeout})
 
         if "/api/research/persona-demands" in url:
             if demands_http_status is not None:
@@ -370,7 +371,9 @@ def _install_owner_urllib_stub(
         if url.endswith("/api/research-orchestrator/tasks"):
             if fail_tasks:
                 raise urllib.error.HTTPError(url, 503, "Service Unavailable", hdrs=None, fp=io.BytesIO(b"{}"))
-            return _Resp(task_records)
+            response = _Resp(task_records)
+            response.headers.update(task_headers or {})
+            return response
 
         if "/api/research-orchestrator/tasks/" in url:
             if fail_tasks:
@@ -489,6 +492,128 @@ def test_list_research_tasks_projects_hosted_shapes_name_fallback_and_stub_runs(
     assert fallback_task["latest_run"]["dispatch_mode"] == "manual"
 
 
+@pytest.fixture(scope="module")
+def count_client():
+    # Responses and caller credentials are still supplied separately for each request.
+    with _build_client() as client:
+        yield client
+
+
+@pytest.mark.parametrize("view,total,hidden", [("research", 8, 11), ("collector_checks", 6, 0), ("all", 14, 11)])
+@pytest.mark.parametrize("foreign,page_size", [(False, 200), (False, 4), (True, 4)])
+def test_scoped_owner_counts_on_every_page(monkeypatch, count_client, view, total, hidden, foreign, page_size):
+    # Stub only urlopen. The real caller binding and http_request_json_with_headers
+    # must see a tenant-filtered body and independent owner totals.
+    scoped = [
+        {"task_id": f"mine-{i:02}", "tenant_id": "tenant-dev",
+         "task_type": "research" if i < 19 else "collector_query_plan",
+         **({"query_plan": {}} if i >= 19 else {}),
+         "data_scope": "test" if 8 <= i < 19 else "real"}
+        for i in range(25)
+    ]
+    source = scoped + [HOSTED_TASK_UNSCOPED_NEITHER_TENANT]
+    if foreign:
+        source.append(HOSTED_TASK_OTHER_TENANT)
+    counts = {"X-Total-Count": "25", "X-Export-Total-Count": str(len(source)), "X-Excluded-Unscoped-Count": "1"}
+    calls = _install_owner_urllib_stub(
+        monkeypatch, tasks=[row for row in source if row.get("tenant_id") == "tenant-dev"], runs=[],
+        task_headers={k.lower(): v for k, v in counts.items()} if foreign else counts,
+    )
+    auth = {"Authorization": "Bearer " + _mint_jwt(roles=("viewer",)), "X-Tenant-Id": "tenant-dev"}
+    params = {"view": view, "include_non_real": "false", "page_size": page_size}
+    listed = []
+    for start in range(0, total, page_size):
+        calls.clear()
+        response = count_client.get("/bff/research-tasks", headers=auth, params=params)
+        assert response.status_code == 200
+        assert sum(c["url"].endswith("/api/research-orchestrator/tasks") for c in calls) == 1
+        assert len(calls) == (3 if view == "research" else 2)
+        for call in calls:
+            assert call["method"] == "GET"
+            assert call["headers"]["authorization"] == auth["Authorization"]
+            assert call["headers"]["x-tenant-id"] == "tenant-dev"
+        body = response.json()
+        meta = body["meta"]
+        surface = meta["surfaces"]["research_tasks"]
+        assert (meta["excluded_unscoped_count"], surface["excluded_unscoped_count"]) == (1, 1)
+        assert meta["hidden_non_real_count"] == surface["hidden_non_real_count"] == hidden
+        assert meta["status"] == surface["status"] == "ok"
+        token = str(start + page_size) if start + page_size < total else None
+        assert body["page_info"] == {"total": total, "page_size": page_size, "next_page_token": token}
+        assert body["next_page_token"] == token
+        assert len(body["items"]) == min(page_size, total - start)
+        listed.extend(item["task_id"] for item in body["items"])
+        for row in source[25:]:
+            assert row["task_id"] not in response.text
+        for key in counts:
+            assert key not in response.headers and key.lower() not in response.text.lower()
+        for key in ("export_total", "source_total", "total_count"):
+            assert key not in response.text.lower()
+        params["page_token"] = token
+    assert len(set(listed)) == total
+
+
+@pytest.mark.parametrize("key,value", [
+    ("X-Total-Count", None), ("X-Export-Total-Count", None), ("X-Excluded-Unscoped-Count", None),
+    ("X-Total-Count", "2"), ("X-Export-Total-Count", "1"), ("X-Export-Total-Count", "bad"),
+    ("X-Excluded-Unscoped-Count", ""), ("X-Excluded-Unscoped-Count", "-1"),
+    ("X-Excluded-Unscoped-Count", "+1"), ("X-Excluded-Unscoped-Count", "1.0"),
+    ("X-Excluded-Unscoped-Count", "1, 2"), ("X-Excluded-Unscoped-Count", "3"),
+    ("x-excluded-unscoped-count", "2"), ("x-total-count", "0"),
+])
+def test_inconsistent_owner_counts_are_unavailable(monkeypatch, count_client, key, value):
+    headers = {"X-Total-Count": "1", "X-Export-Total-Count": "3", "X-Excluded-Unscoped-Count": "1"}
+    if value is None:
+        del headers[key]
+    else:
+        headers[key] = value
+    calls = _install_owner_urllib_stub(monkeypatch, tasks=[HOSTED_TASK_CONSTRAINTS_TENANT], task_headers=headers)
+    response = count_client.get("/bff/research-tasks", headers=_auth_headers())
+    assert response.status_code == 200
+    assert len(calls) == 1 and calls[0]["url"].endswith("/tasks")
+    body = response.json()
+    assert body["items"] == body["data"] == body["tasks"] == []
+    meta = body["meta"]
+    assert meta["status"] == meta["surfaces"]["research_tasks"]["status"] == "unavailable"
+    assert "x-export-total-count" not in response.text.lower()
+
+
+@pytest.mark.parametrize("reported,expected", [(None, 1), ("1", 1), ("2", 2), ("0", None)])
+def test_legacy_body_exclusions_never_add_to_owner_count(monkeypatch, count_client, reported, expected):
+    headers = {} if reported is None else {
+        "X-Total-Count": "1", "X-Export-Total-Count": "4", "X-Excluded-Unscoped-Count": reported,
+    }
+    tasks = [HOSTED_TASK_CONSTRAINTS_TENANT, HOSTED_TASK_UNSCOPED_NEITHER_TENANT, HOSTED_TASK_OTHER_TENANT]
+    _install_owner_urllib_stub(monkeypatch, tasks=tasks, runs=[], task_headers=headers)
+    response = count_client.get("/bff/research-tasks", headers=_auth_headers())
+    body = response.json()
+    meta = body["meta"]
+    for row in tasks[1:]:
+        assert row["task_id"] not in response.text
+    if expected is None:
+        assert meta["status"] == "unavailable" and not body["items"]
+    else:
+        assert meta["status"] == "ok" and body["page_info"]["total"] == 1
+        assert meta["excluded_unscoped_count"] == expected
+        assert meta["surfaces"]["research_tasks"]["excluded_unscoped_count"] == expected
+
+
+def test_authenticated_empty_list_with_foreign_rows_does_not_infer_exclusions(monkeypatch, count_client):
+    headers = {"X-Total-Count": "0", "X-Export-Total-Count": "7", "X-Excluded-Unscoped-Count": "0"}
+    _install_owner_urllib_stub(monkeypatch, tasks=[], runs=[], task_headers=headers)
+    body = count_client.get("/bff/research-tasks", headers=_auth_headers()).json()
+    assert body["meta"]["status"] == "ok"
+    assert body["meta"]["excluded_unscoped_count"] == body["page_info"]["total"] == 0
+
+
+def test_unauthorized_task_reads_never_contact_owner(monkeypatch, count_client):
+    calls = _install_owner_urllib_stub(monkeypatch)
+    for path in ("/bff/research-tasks", "/bff/research-tasks/hidden"):
+        assert count_client.get(path).status_code == 401
+        assert count_client.get(path, headers=_auth_headers(header_tenant_id="tenant-b")).status_code == 403
+    assert not calls
+
+
 def test_two_tenant_isolation_and_unscoped_exclusion(monkeypatch: pytest.MonkeyPatch) -> None:
     _install_owner_urllib_stub(monkeypatch)
     client = _build_client()
@@ -543,14 +668,6 @@ def test_get_research_task_detail_returns_all_runs_and_non_disclosing_404(
     assert task_data["runs"][1]["adapter"] == "vectorbt"
 
     # Missing task, task of another tenant, and unscoped task return the same non-disclosing 404.
-    missing_resp = client.get(
-        "/bff/research-tasks/rtask-20261025-tenant-b",
-        headers=_auth_headers("tenant-dev"),
-    )
-    truly_missing_resp = client.get(
-        "/bff/research-tasks/rtask-20261025-tenant-b",
-        headers=_auth_headers("tenant-dev"),
-    )
     other_tenant_resp = client.get(
         "/bff/research-tasks/rtask-20261025-tenant-b",
         headers=_auth_headers("tenant-dev"),
@@ -563,7 +680,6 @@ def test_get_research_task_detail_returns_all_runs_and_non_disclosing_404(
         "/bff/research-tasks/rtask-20261016-003",
         headers=_auth_headers("tenant-dev"),
     )
-    del missing_resp, truly_missing_resp
 
     assert other_tenant_resp.status_code == 404
     assert nonexistent_resp.status_code == 404
