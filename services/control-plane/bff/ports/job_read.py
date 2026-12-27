@@ -184,8 +184,8 @@ _OWNER_MAX_PAGES = 100
 HttpGetFn = Callable[[str], Tuple[bool, Any]]
 
 
-def _default_http_get(url: str) -> Tuple[bool, Any]:
-    """GET ``url`` and return ``(ok, parsed_json_or_none)`` with verified caller auth and tenant."""
+def _default_http_get(url: str, *, response_headers: Optional[Dict[str, str]] = None) -> Tuple[bool, Any]:
+    """Return (ok, body), optionally capturing headers from the same caller-authenticated GET."""
     auth = (authorization.get() or "").strip()
     caller_token = auth.removeprefix("Bearer ").strip() if auth.startswith("Bearer ") else ""
     if not caller_token:
@@ -216,13 +216,17 @@ def _default_http_get(url: str) -> Tuple[bool, Any]:
             with urllib.request.urlopen(req, timeout=_timeout_seconds()) as resp:
                 raw = resp.read()
                 return True, (json.loads(raw.decode("utf-8")) if raw else None)
-        _, _, body = http_request_json_with_headers(
+        status, headers, body = http_request_json_with_headers(
             url,
             method="GET",
             auth_token=caller_token,
             tenant_id=tenant_id,
             timeout=_timeout_seconds(),
         )
+        if response_headers is not None:
+            if status != 200:
+                return False, None
+            response_headers.update(headers)
         return True, body
     except ActionUnavailableError:
         raise
