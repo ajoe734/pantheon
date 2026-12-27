@@ -3906,3 +3906,114 @@ def test_shared_action_context_budget_nested_source_evidence_real_owner(
     assert sched52["action_review_watermark"] == old_wm
     assert sched52["action_review_scan"] == {}
     assert r52["pages"]["reviewed"]["has_more"] is False
+
+
+@pytest.mark.parametrize("target_bytes", [524287, 524288, 524289, 524294])
+def test_shared_action_context_budget_status_bytes_exact_boundary_real_owner(
+    world, monkeypatch, target_bytes
+):
+    """AC2 PG16 regression: real 524288 B cap accounts for 'ok'->'degraded' (+6 B) across exact boundaries."""
+    monkeypatch.setenv("PANTHEON_RESEARCH_JWT_SECRET", "meeting-action-test-only-secret")
+    case_items = [
+        {
+            "item_id": "evidence:" + ("核" * 72) + str(i),
+            "kind": "chair_new_evidence",
+            "excerpt": ("觀測結果" * 90) + str(i),
+        }
+        for i in range(8)
+    ]
+    source_meeting = {
+        "meeting_id": "mtg-week-47",
+        "tenant_id": TENANT,
+        "status": "closed",
+        "meeting_series": dict(SERIES),
+        "case_file": {
+            "case_file_id": "cf-" + ("4" * 30),
+            "digest": "d" * 64,
+            "tenant_id": TENANT,
+            "groups": {"evidence": {"items": case_items}},
+        },
+    }
+    source_refs = [
+        mo.source_identity(mo.public_meeting_source(source_meeting, it["item_id"], TENANT))
+        for it in case_items
+    ]
+    monkeypatch.setattr(mo, "_source_meeting", lambda mid, tenant, cache: source_meeting)
+
+    def _run_series(subject_ref: str, extra: int) -> dict:
+        ser = {"meeting_type": "MT-1", "subject_ref": subject_ref}
+        tr, _calls = _bridge(world[1])
+        created = []
+        for idx in range(4):
+            body = assignment(index=f"sb-{subject_ref}-{idx}")
+            body["meeting_action"]["subject_ref"] = subject_ref
+            body["meeting_action"]["source_refs"] = [it["item_id"] for it in case_items]
+            created.append(create(world, body))
+        tickets = sorted(created, key=lambda t: t["ticket_id"])
+        prev = mo.read_meeting_actions(
+            {"tenant_id": TENANT, "meeting_id": "mtg-w51", "meeting_series": ser},
+            transport=tr,
+        )
+        cursor = prev["pages"]["outstanding"]["next_page_token"]
+        assert cursor
+        for n_ticket, t in enumerate(tickets[1:]):
+            notes = []
+            for i in range(8):
+                pad = "a" * (extra // 16 + int(n_ticket * 8 + i < extra % 16))
+                resp = world[1].post(
+                    "/api/research/notes",
+                    headers=headers("persona-1", ("persona",)),
+                    json={
+                        "meeting_ticket_id": t["ticket_id"],
+                        "idempotency_key": f"sb-{subject_ref}-{n_ticket}-{i}",
+                        "title": "Measured",
+                        "body": f"Compare alternatives {n_ticket}-{i} under independent scenarios.{pad}",
+                        "source_refs": copy.deepcopy(source_refs),
+                    },
+                )
+                assert resp.status_code == 200, resp.text
+                notes.append({"kind": "research_note", "artifact_id": resp.json()["note_id"]})
+            sub = advance(command(world, t, "submit", key=f"sub-{subject_ref}-{n_ticket}", evidence_refs=notes))
+            action = {0: "return", 1: None, 2: "accept"}[n_ticket]
+            if action:
+                advance(command(
+                    world, sub, action, actor="consultation-svc", roles=("service",),
+                    key=f"rev-{subject_ref}-{n_ticket}", review_source="mtg-judge", reason="Review outcome",
+                ))
+        return mo.read_meeting_actions(
+            {
+                "tenant_id": TENANT,
+                "meeting_id": "mtg-w52",
+                "meeting_series": ser,
+                "action_review_scan": {
+                    "started_at": prev["scan"]["started_at"],
+                    "page_tokens": {"outstanding": cursor},
+                    "completed_lanes": ["submitted", "reviewed"],
+                },
+            },
+            transport=tr,
+        )
+
+    base = _run_series("pool:p1", 0)
+    assert base["status"] == "degraded"
+    base_sz = len(json.dumps(base, ensure_ascii=True).encode())
+    # subject_ref length stays identical ("pool:p1" vs "pool:p2") so byte delta equals extra exactly.
+    extra = target_bytes - base_sz
+    got = _run_series("pool:p2", extra)
+    sz = len(json.dumps(got, ensure_ascii=True).encode())
+    assert sz <= mo._SHARED_ACTION_CONTEXT_BUDGET_BYTES, (target_bytes, sz)
+    assert got["status"] == "degraded"
+    by_state = {i["state"]: i for i in got["items"]}
+    assert set(by_state) == {"returned", "submitted", "accepted"}
+    assert by_state["accepted"]["evidence_available"] is False
+    assert by_state["submitted"]["evidence_available"] is True
+    sub_ev = [r for r in got["evidence"] if r["action_id"] == by_state["submitted"]["ticket_id"]]
+    assert len(sub_ev) == 8 and all(r["status"] == "ok" and r.get("content") for r in sub_ev)
+    ret_ev = [r for r in got["evidence"] if r["action_id"] == by_state["returned"]["ticket_id"]]
+    if target_bytes <= 524288:
+        assert sz == target_bytes
+        assert by_state["returned"]["evidence_available"] is True
+        assert len(ret_ev) == 8 and all(r["status"] == "ok" and r.get("content") for r in ret_ev)
+    else:
+        assert by_state["returned"]["evidence_available"] is False
+        assert all(r["status"] == "unavailable" and r["reason"] == "shared_action_context_byte_budget" for r in ret_ev)

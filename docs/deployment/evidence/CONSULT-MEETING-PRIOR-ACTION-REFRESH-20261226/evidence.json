@@ -5,16 +5,16 @@
   "register_class": "RC2 / WP2.3 W47 MT-1",
   "delivery_state": "source_verified_pending_review",
   "target_base": "origin/dev",
-  "review_round": 10,
+  "review_round": 11,
   "previous_review": {
     "pr": 9408,
-    "reviewed_head": "4576c6cee3b94d17488bcec94c73178ff5e11047",
+    "reviewed_head": "0dde4f7dc1f33241d5d61d552dbece5ea51986ee",
     "decision": "reopen",
     "findings_resolved": [
-      "1. AC2 shared_action_context_byte_budget overflow on nested source_evidence (meeting_outputs.py:2181-2191 only popped content, left 566064 B of source_evidence across 24 notes, skipped total-size re-check, overwrote explicit refusal reasons, and wiped submitted evidence_available): added 3-stage progressive downgrade using _snapshot_bytes(result) <= 524288 (_strip_evidence_record_for_budget strips content & source_evidence, sets source_status='unavailable' when present, status='unavailable', preserves existing refusal reasons; _item_degrade_order degrades accepted -> returned -> submitted -> named_original; Stage 1 reclaims orphan records, Stage 2 degrades lowest-priority tickets until total <= 524288, Stage 3 isolates items with reason='shared_action_context_byte_budget' and clears evidence only as last resort). No extra queries, cap changes, or Research edits.",
-      "2. AC2 degraded tail-page watermark pass end (meetings.py:6437-6443): simplified reviewed_pass_ended to `all_lanes_validated and not reviewed_page.get('has_more')` so tail-page shared-budget degradation ends the pass cleanly while still holding watermark at previous_action_review_at and preserving active outstanding/submitted tokens (multi-page passes still carry sticky evidence_failed=True)."
+      "1. AC2 shared_action_context_byte_budget final status byte accounting (meeting_outputs.py:2210-2254): result['status'] stayed 'ok' (2 B) throughout Stage 1/2/3 size checks and only switched to 'degraded' (8 B, +6 B) or 'unavailable' (11 B, +3 B over 'degraded') at the end, allowing 524289/524294 B outputs (> 524288 B). Added _sync_degraded_status() and called it upon entering the degradation branch, immediately after both _isolate_overflow_item calls in Stage 2 and Stage 3 (so removing the last item accounts for the +3 B 'degraded'->'unavailable' delta before Stage 3's evidence.clear() check), and idempotently at the end. No budget relaxation, no extra queries, and legal <= 524288 B 'ok' and 524287/524288 B degraded ('returned' + 'submitted') responses are preserved while 524289/524294 B degrade 'returned' and keep 'submitted' at 270161 B."
     ],
     "prior_rounds_resolved": {
+      "round_10": "Added 3-stage progressive downgrade stripping nested source_evidence, updating source_status, preserving explicit refusal reasons and actionable submitted/named_original evidence, and simplified reviewed_pass_ended for degraded tail pages (reviewed head 0dde4f7dc1f33241d5d61d552dbece5ea51986ee reopened for +6 B final status byte accounting).",
       "round_9": "Included final named_original and evidence_available flags in action_snapshot compaction without -1 B over-reservation on exact 8192 B success cases (reviewed head 4576c6cee3b94d17488bcec94c73178ff5e11047 reopened for 524288 B nested source_evidence).",
       "round_8": "Reused normalized wire body + tenant_id with title.strip() only via action_assignment_body_size_bytes; fixed #9403 test fixture submitted_at; merged origin/dev de2b309fbc (0c5bc0f7f8 reopened for final-flag 8192 B check).",
       "round_7": "Caught projection overflow in read_same_meeting_waited_ticket; added _action_ticket_downstream; added 16384 B pre-adoption/pre-POST checks preserving compliant siblings and saved receipts.",
@@ -193,61 +193,75 @@
   },
   "reproducible_tests": {
     "status": "passed",
-    "note": "Local deterministic and isolated PG16 tests reported separately from read-only hosted baseline receipts. Merged origin/dev 51462e2151 cleanly as 42219fa1b9.",
+    "note": "Local deterministic and isolated PG16 tests reported separately from read-only hosted baseline receipts. Base origin/dev 673399504f3a3febd4a12092cd10746806a8aea1 cleanly merged as 0dde4f7dc1.",
     "suites": {
       "pg16_real_owner_action_loop": {
         "command": ".venv-pantheon/bin/python3 -m pytest -q services/consultation/tests/test_persona_meeting_action_loop.py (isolated RESEARCH_MEETING_TEST_DSN via scripts.disposable_container.postgres_container)",
         "exit_code": 0,
-        "passed": 125,
+        "passed": 129,
         "failed": 0,
         "skipped": 0,
-        "duration": "187.65s",
-        "notes": "Includes 2-case test_shared_action_context_budget_nested_source_evidence_real_owner (real 524288 B cap), 8-case final-flag/403 boundary, and 12-case 16 KiB cutoff/legacy lost-reply regressions."
+        "duration": "263.81s",
+        "notes": "Includes 4-case test_shared_action_context_budget_status_bytes_exact_boundary_real_owner (524287/524288/524289/524294 B at real 524288 B cap), 2-case nested source_evidence regression, 8-case final-flag/403 boundary, and 12-case 16 KiB cutoff/legacy lost-reply regressions."
       },
       "consultation_and_adapter_suites": {
-        "command": ".venv-pantheon/bin/python3 -m pytest -q services/consultation/tests/{test_meeting_outputs,test_meeting_action_review_evidence_binding,test_meeting_list_conclusion}.py services/openclaw-gateway-adapter/tests/test_consultation_meeting_rounds.py (179 passed, 164.02s); plus test_persona_meetings.py, test_persona_meeting_routes.py, test_meeting_action_review_recovery_http.py (295 passed, 307.57s)",
+        "command": ".venv-pantheon/bin/python3 -m pytest -q services/consultation/tests/{test_meeting_outputs,test_meeting_action_review_evidence_binding,test_meeting_list_conclusion}.py services/openclaw-gateway-adapter/tests/test_consultation_meeting_rounds.py (180 passed, 141.88s); plus test_persona_meetings.py, test_persona_meeting_routes.py, test_meeting_action_review_recovery_http.py (295 passed, 382.42s)",
         "exit_code": 0,
-        "passed": 474,
+        "passed": 475,
         "failed": 0,
         "skipped": 0,
-        "duration": "164.02s + 307.57s",
-        "notes": "Includes test_shared_action_context_budget_strips_nested_source_evidence_preserves_usable_and_refusals and parametrized test_shared_budget_downgrade_pins_watermark_with_sticky_failure_until_clean_pass."
+        "duration": "141.88s + 382.42s",
+        "notes": "Includes test_shared_action_context_budget_accounts_for_final_status_bytes (524287/524288/524289/524294/524295 B degraded, exact 'ok', and Stage 3 'degraded'->'unavailable' +3 B orphan-evidence clear)."
       },
       "external_pg16_repro_scripts": {
         "dir": "/home/chloe_ong_dev_cctech_support_com/pantheon-acceptance-evidence/meeting-followthrough-20261130.1uo81kGt/check-20261226-PyhrFe70",
+        "test_shared_limits.py": {
+          "sha256": "de3efa0175184f92e3dc65f8b0265917b522df4905fee9051fc8fc1164b81909",
+          "passed": 9,
+          "failed": 0,
+          "duration": "145.70s",
+          "exit_code": 0,
+          "boundary_outputs": [
+            "46047 -> 524287 ['returned', 'submitted']",
+            "46048 -> 524288 ['returned', 'submitted']",
+            "46049 -> 270161 ['submitted']",
+            "46054 -> 270161 ['submitted']",
+            "46055 -> 270161 ['submitted']"
+          ]
+        },
         "test_projected_size.py": {
           "sha256": "64b82c08c16bec847070b3afd58b40a07ed396f08c399951e6fd7696f3b16b65",
           "passed": 8,
           "failed": 0,
-          "duration": "26.72s",
+          "duration": "43.15s",
           "exit_code": 0
         },
         "test_cutoff.py": {
           "sha256": "7bf6356c3273d7215f131cc117dc7570815c9afdc8f52451fae6241c2d02c077",
           "passed": 12,
           "failed": 0,
-          "duration": "19.85s",
+          "duration": "29.41s",
           "exit_code": 0
         },
         "test_valid_receipts.py": {
           "sha256": "04bd7e44f7099c45b45891768af4392f9b237ed1cd29c39d686d032507768383",
           "passed": 10,
           "failed": 0,
-          "duration": "23.17s",
+          "duration": "28.01s",
           "exit_code": 0
         },
         "test_compact_neighbor.py": {
           "sha256": "b6f03f2260e490b1b26866656d09111bbb9e401b91a1c32d5d981b998956abfa",
           "passed": 5,
           "failed": 0,
-          "duration": "19.91s",
+          "duration": "46.55s",
           "exit_code": 0
         },
         "test_followup_v5.py": {
           "sha256": "72b73fb79a64cc0d7f4930a3966e0eecadbfa6b8c2a61457b7aef11e59a6b903",
           "passed": 2,
           "failed": 0,
-          "duration": "15.37s",
+          "duration": "55.34s",
           "exit_code": 0
         }
       },

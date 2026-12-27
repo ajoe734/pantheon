@@ -2207,7 +2207,11 @@ def read_meeting_actions(meeting: Mapping[str, Any], *, transport: HttpTransport
             return (0, 1)
         return (0, 0)
 
+    def _sync_degraded_status() -> None:
+        result["status"] = "degraded" if items else "unavailable"
+
     if _snapshot_bytes(result) > _SHARED_ACTION_CONTEXT_BUDGET_BYTES:
+        _sync_degraded_status()
         # Stage 1: reclaim bytes from orphan records of already-isolated items.
         live_action_ids = {row["action_id"] for row in items}
         for record in evidence:
@@ -2226,6 +2230,7 @@ def read_meeting_actions(meeting: Mapping[str, Any], *, transport: HttpTransport
                 continue
             if not _mark_evidence_unavailable(item):
                 _isolate_overflow_item(item, reason="shared_action_context_byte_budget")
+                _sync_degraded_status()
             if (
                 item.get("named_original")
                 and isinstance(named_original, dict)
@@ -2242,9 +2247,10 @@ def read_meeting_actions(meeting: Mapping[str, Any], *, transport: HttpTransport
                 item_aid = item["action_id"]
                 evidence[:] = [r for r in evidence if r.get("action_id") != item_aid]
                 _isolate_overflow_item(item, reason="shared_action_context_byte_budget")
+                _sync_degraded_status()
         if _snapshot_bytes(result) > _SHARED_ACTION_CONTEXT_BUDGET_BYTES and evidence:
             evidence.clear()
-        result["status"] = "degraded" if items else "unavailable"
+        _sync_degraded_status()
     return result
 
 

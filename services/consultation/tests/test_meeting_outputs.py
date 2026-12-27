@@ -3257,3 +3257,284 @@ def test_shared_action_context_budget_strips_nested_source_evidence_preserves_us
     assert tight_res["pages"]["reviewed"]["unread_tickets"][0]["ticket_id"] == "rt-acc"
     assert tight_res["pages"]["reviewed"]["unread_tickets"][0]["reason"] == "shared_action_context_byte_budget"
     assert tight_res["pages"]["outstanding"]["next_page_token"] == "tok-out"
+
+
+def test_shared_action_context_budget_accounts_for_final_status_bytes(monkeypatch) -> None:
+    """Real 524288 B cap: account for 'ok'->'degraded' (+6 B) and 'degraded'->'unavailable' (+3 B)."""
+    from services.consultation import meeting_outputs as mo
+
+    monkeypatch.setenv("PANTHEON_RESEARCH_JWT_SECRET", "test-shared-status-bytes-secret-123")
+    series = {"meeting_type": "MT-1", "subject_ref": "pool:p1"}
+    case_items = [
+        {
+            "item_id": "evidence:" + ("核" * 72) + str(i),
+            "kind": "chair_new_evidence",
+            "excerpt": ("觀測結果" * 90) + str(i),
+        }
+        for i in range(8)
+    ]
+    source_meeting = {
+        "meeting_id": "mtg-week-47",
+        "tenant_id": "tenant-a",
+        "status": "closed",
+        "meeting_series": dict(series),
+        "case_file": {
+            "case_file_id": "cf-" + ("4" * 30),
+            "digest": "d" * 64,
+            "tenant_id": "tenant-a",
+            "groups": {"evidence": {"items": case_items}},
+        },
+    }
+    source_refs = [
+        mo.source_identity(mo.public_meeting_source(source_meeting, it["item_id"], "tenant-a"))
+        for it in case_items
+    ]
+    monkeypatch.setattr(mo, "_source_meeting", lambda mid, tenant, cache: source_meeting)
+
+    def _size(obj: Any) -> int:
+        return len(json.dumps(obj, ensure_ascii=True).encode())
+
+    def _build_padded(extra: int):
+        lanes = [("rt-ret", "returned"), ("rt-sub", "submitted"), ("rt-acc", "accepted")]
+        tickets: dict[str, dict[str, Any]] = {}
+        notes: dict[str, dict[str, Any]] = {}
+        pad_idx = 0
+        for tid, state in lanes:
+            refs, history = [], []
+            for j in range(8):
+                nid = f"note-{tid}-{j}"
+                pad = ""
+                if tid in {"rt-ret", "rt-sub"}:
+                    pad = "a" * (extra // 16 + int(pad_idx < extra % 16))
+                    pad_idx += 1
+                chk = hashlib.sha256(f"{nid}:{pad}".encode()).hexdigest()
+                refs.append({"kind": "research_note", "artifact_id": nid, "tenant_id": "tenant-a", "checksum": chk})
+                notes[nid] = {
+                    "note_id": nid,
+                    "title": f"Title {j}",
+                    "body": f"Observation {j}{pad}",
+                    "source_refs": copy.deepcopy(source_refs),
+                    "_meeting_digest": chk,
+                    "_meeting_binding": {"tenant_id": "tenant-a", "ticket_id": tid},
+                }
+                history.append({
+                    "action": "submit",
+                    "revision": j + 1,
+                    "evidence_refs": [{"artifact_id": nid, "checksum": chk}],
+                })
+            tickets[tid] = {
+                "ticket_id": tid,
+                "action_id": tid,
+                "tenant_id": "tenant-a",
+                "owner": "persona-1",
+                "reviewer_id": "consultation-svc",
+                "action_state": state,
+                "revision": 8,
+                "updated_at": "2026-12-26T00:00:00Z",
+                "meeting_action": {
+                    "meeting_id": "mtg-week-47",
+                    "source_action_id": f"src-{tid}",
+                    **series,
+                    "assignee_kind": "persona",
+                    "deliverable": f"Deliverable {tid}",
+                    "acceptance_criterion": "Verify all observations",
+                    "reviewer_id": "consultation-svc",
+                    "source_refs": [it["item_id"] for it in case_items],
+                },
+                "evidence_refs": refs,
+                "lifecycle_history": history,
+            }
+
+        def _transport(method, url, headers, body):
+            parsed = urllib.parse.urlsplit(url)
+            q = urllib.parse.parse_qs(parsed.query)
+            if parsed.path == "/api/research/tickets":
+                st = q["action_state"][0]
+                if "returned" in st:
+                    return 200, {"data": [copy.deepcopy(tickets["rt-ret"])], "page_info": {"next_page_token": "tok-out"}}
+                if st == "submitted":
+                    return 200, {"data": [copy.deepcopy(tickets["rt-sub"])], "page_info": {"next_page_token": None}}
+                return 200, {"data": [copy.deepcopy(tickets["rt-acc"])], "page_info": {"next_page_token": None}}
+            if parsed.path.startswith("/api/research/tickets/"):
+                return 200, copy.deepcopy(tickets[parsed.path.rsplit("/", 1)[1]])
+            if parsed.path.startswith("/api/research/notes/"):
+                return 200, copy.deepcopy(notes[parsed.path.rsplit("/", 1)[1]])
+            raise AssertionError(f"unexpected {url}")
+
+        return _transport
+
+    mtg = {"tenant_id": "tenant-a", "meeting_id": "mtg-w52", "meeting_series": dict(series)}
+    base = mo.read_meeting_actions(mtg, transport=_build_padded(0))
+    assert base["status"] == "degraded"
+    base_sz = _size(base)
+
+    # 1. Degraded status bytes counted exactly across 524287/524288/524289/524294/524295.
+    for target in (524287, 524288, 524289, 524294, 524295):
+        res = mo.read_meeting_actions(mtg, transport=_build_padded(target - base_sz))
+        sz = _size(res)
+        assert sz <= mo._SHARED_ACTION_CONTEXT_BUDGET_BYTES, (target, sz)
+        assert res["status"] == "degraded"
+        by_id = {i["ticket_id"]: i for i in res["items"]}
+        assert by_id["rt-acc"]["evidence_available"] is False
+        assert by_id["rt-sub"]["evidence_available"] is True
+        sub_ev = [e for e in res["evidence"] if e["action_id"] == "rt-sub"]
+        assert len(sub_ev) == 8 and all(e["status"] == "ok" and e.get("content") for e in sub_ev)
+        if target <= 524288:
+            assert sz == target
+            assert by_id["rt-ret"]["evidence_available"] is True
+            ret_ev = [e for e in res["evidence"] if e["action_id"] == "rt-ret"]
+            assert len(ret_ev) == 8 and all(e["status"] == "ok" and e.get("content") for e in ret_ev)
+        else:
+            assert by_id["rt-ret"]["evidence_available"] is False
+            ret_ev = [e for e in res["evidence"] if e["action_id"] == "rt-ret"]
+            assert all(e["status"] == "unavailable" and e["reason"] == "shared_action_context_byte_budget" for e in ret_ev)
+
+    # 2. Exact 524288 B 'ok' response without overflow stays 'ok' and is not degraded.
+    ok_ticket = {
+        "ticket_id": "rt-ok",
+        "action_id": "rt-ok",
+        "tenant_id": "tenant-a",
+        "owner": "persona-1",
+        "reviewer_id": "consultation-svc",
+        "action_state": "submitted",
+        "revision": 1,
+        "updated_at": "2026-12-26T00:00:00Z",
+        "meeting_action": {
+            "meeting_id": "mtg-week-47",
+            "source_action_id": "src-ok",
+            **series,
+            "assignee_kind": "persona",
+            "deliverable": "D",
+            "acceptance_criterion": "C",
+            "reviewer_id": "consultation-svc",
+            "source_refs": [it["item_id"] for it in case_items],
+        },
+        "evidence_refs": [],
+        "lifecycle_history": [],
+    }
+    monkeypatch.setattr(mo, "_SHARED_ACTION_CONTEXT_BUDGET_BYTES", 524288)
+    # Build a single-ticket 'ok' response with 1 note padded to exactly 524288 B (via real cap override? No, real note cap is 16384 B).
+    # Use a single submitted ticket whose real size equals the budget exactly.
+    def _ok_transport(method, url, headers, body, *, _t=ok_ticket):
+        parsed = urllib.parse.urlsplit(url)
+        q = urllib.parse.parse_qs(parsed.query)
+        if parsed.path == "/api/research/tickets":
+            st = q["action_state"][0]
+            if st == "submitted":
+                return 200, {"data": [copy.deepcopy(_t)], "page_info": {"next_page_token": None}}
+            return 200, {"data": [], "page_info": {"next_page_token": None}}
+        raise AssertionError(f"unexpected {url}")
+
+    ok_probe = mo.read_meeting_actions(mtg, transport=_ok_transport)
+    assert ok_probe["status"] == "ok"
+    monkeypatch.setattr(mo, "_SHARED_ACTION_CONTEXT_BUDGET_BYTES", _size(ok_probe))
+    exact_ok = mo.read_meeting_actions(mtg, transport=_ok_transport)
+    assert exact_ok["status"] == "ok"
+    assert _size(exact_ok) == mo._SHARED_ACTION_CONTEXT_BUDGET_BYTES
+    assert exact_ok["items"][0]["ticket_id"] == "rt-ok"
+
+    # 3. Stage 3 removing the last item ('degraded' -> 'unavailable', +3 B) must re-check size
+    #    before deciding whether to clear leftover orphan evidence records.
+    tiny_ref = {"k": "n"}
+    lo, hi = 0, 10000
+    while lo < hi:
+        mid = (lo + hi + 1) // 2
+        t_cand = {
+            "ticket_id": "rt-orphan",
+            "action_id": "rt-orphan",
+            "tenant_id": "tenant-a",
+            "owner": "persona-1",
+            "reviewer_id": "consultation-svc",
+            "action_state": "returned",
+            "revision": 1,
+            "updated_at": "2026-12-26T00:00:00Z",
+            "meeting_action": {
+                "meeting_id": "mtg-week-47",
+                "source_action_id": "src-orphan",
+                **series,
+                "assignee_kind": "persona",
+                "deliverable": None,
+                "acceptance_criterion": "x" * mid,
+                "reviewer_id": "consultation-svc",
+                "source_refs": ["facts:f1"],
+            },
+            "evidence_refs": [tiny_ref],
+            "lifecycle_history": [],
+        }
+        try:
+            snap = mo.action_snapshot(t_cand, evidence_available=True)
+        except mo.MeetingOutputRoutingError:
+            hi = mid - 1
+            continue
+        if not snap.get("evidence_omitted") and _size(snap) <= mo.ACTION_SNAPSHOT_MAX_BYTES:
+            lo = mid
+        else:
+            hi = mid - 1
+    orphan_ticket = {
+        "ticket_id": "rt-orphan",
+        "action_id": "rt-orphan",
+        "tenant_id": "tenant-a",
+        "owner": "persona-1",
+        "reviewer_id": "consultation-svc",
+        "action_state": "returned",
+        "revision": 1,
+        "updated_at": "2026-12-26T00:00:00Z",
+        "meeting_action": {
+            "meeting_id": "mtg-week-47",
+            "source_action_id": "src-orphan",
+            **series,
+            "assignee_kind": "persona",
+            "deliverable": None,
+            "acceptance_criterion": "x" * lo,
+            "reviewer_id": "consultation-svc",
+            "source_refs": ["facts:f1"],
+        },
+        "evidence_refs": [tiny_ref],
+        "lifecycle_history": [],
+    }
+
+    def _orphan_and_last_transport(method, url, headers, body):
+        parsed = urllib.parse.urlsplit(url)
+        q = urllib.parse.parse_qs(parsed.query)
+        if parsed.path == "/api/research/tickets":
+            st = q["action_state"][0]
+            if "returned" in st:
+                return 200, {"data": [copy.deepcopy(orphan_ticket)], "page_info": {"next_page_token": None}}
+            if st == "submitted":
+                return 200, {"data": [copy.deepcopy(ok_ticket)], "page_info": {"next_page_token": None}}
+            return 200, {"data": [], "page_info": {"next_page_token": None}}
+        raise AssertionError(f"unexpected {url}")
+
+    monkeypatch.setattr(mo, "_SHARED_ACTION_CONTEXT_BUDGET_BYTES", 524288)
+    probe_orphan = mo.read_meeting_actions(mtg, transport=_orphan_and_last_transport)
+    assert len(probe_orphan["items"]) == 1 and probe_orphan["evidence"]
+    # Simulate the post-Stage-3 state where rt-ok was isolated while status was still 'degraded',
+    # leaving the orphan evidence record in place.
+    probe_post = copy.deepcopy(probe_orphan)
+    probe_post["items"] = []
+    probe_post["pages"]["submitted"]["status"] = "degraded"
+    probe_post["pages"]["submitted"]["reason"] = "shared_action_context_byte_budget"
+    probe_post["pages"]["submitted"]["returned"] = 0
+    probe_post["pages"]["submitted"]["unread_tickets"] = [
+        {
+            "ticket_id": "rt-ok",
+            "state": "submitted",
+            "revision": 1,
+            "reason": "shared_action_context_byte_budget",
+        }
+    ]
+    probe_post["evidence"][0]["status"] = "unavailable"
+    probe_post["evidence"][0]["reason"] = "unsupported_evidence_owner"
+    degraded_sz = _size(probe_post)
+    probe_post["status"] = "unavailable"
+    unavailable_sz = _size(probe_post)
+    assert unavailable_sz == degraded_sz + 3
+
+    # Set budget strictly between degraded_sz and unavailable_sz (degraded_sz + 1):
+    # without syncing status before the evidence.clear() check, output would be unavailable_sz (> budget).
+    monkeypatch.setattr(mo, "_SHARED_ACTION_CONTEXT_BUDGET_BYTES", degraded_sz + 1)
+    cleared = mo.read_meeting_actions(mtg, transport=_orphan_and_last_transport)
+    assert cleared["items"] == []
+    assert cleared["status"] == "unavailable"
+    assert cleared["evidence"] == []
+    assert _size(cleared) <= mo._SHARED_ACTION_CONTEXT_BUDGET_BYTES
