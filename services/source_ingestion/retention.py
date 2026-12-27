@@ -502,6 +502,12 @@ class RetentionSweeper:
                           pin_dates: frozenset[str], pin_runs: frozenset[str]) -> None:
         """Plan and delete under the lock the writer holds, so no rows are added in between."""
         out = report["stores"]["volume_components"]
+        root = self.keyed_root
+        if not ((root / components_store.VOLUME_COMPONENTS_LOCK).exists()
+                or components_store.volume_component_partitions(root) or components_store.volume_component_bundles(root)
+                or components_store.volume_component_leftovers(root)):
+            self._plan_components(out, today, pin_dates, pin_runs)  # nothing stored: not even a lock file is written
+            return
         lock = components_store.lock_volume_components(self.keyed_root)
         if lock is None:
             out["blocked"] = "store_busy: rows are being written"
