@@ -153,6 +153,16 @@
       "real_openclaw_granted_or_worker_catalog": 8
     }
   },
+  "ci_return_20261227_repeat": {
+    "pr": 9425,
+    "returned_head": "e42b404e626280cd4336b3a2f7b5b2e6bdbed071",
+    "job": "https://github.com/ajoe734/pantheon/actions/runs/52114950297/job/161161510118",
+    "result": "331 files passed, including all 76 Persona sync tests. Only scripts/test_dev_tw_market_refresh.py timed out at 600 seconds. HEAVY_SOLO_ORDER schedules this file in a separate pytest process. The timeout remains an open CI finding.",
+    "comparison": "Shard 1 passed on PR #9436 (job 161136900899). Its head 7e641372c1 and the returned head have identical blobs for scripts/test_dev_tw_market_refresh.py, scripts/deploy_nonprod_vm.sh, scripts/ci_test_inventory.py and .github/workflows/branch-ci.yml. This comparison does not establish a pass for #9425.",
+    "tested_merge": "aa9d62afd3d30f3428214c3941f558266c98b93b",
+    "base": "d1e74bf109bbb4248e42677a960db06799f87f4a",
+    "focused_replay": "The dev merge brought in #9436's BFF test and evidence only. Repeated the validation commands above for sync, registration and adapter (97), the plugin (44), and real OpenClaw granted or worker_catalog (8). All 149 passed with no skips. Repeats are excluded from the original total."
+  },
   "residual_findings": [
     {
       "class": "CI test sweep",
