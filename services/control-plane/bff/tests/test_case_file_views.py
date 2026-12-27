@@ -1941,6 +1941,132 @@ def test_no_action_reason_round4_codex_regressions(stack, tmp_path, monkeypatch)
         assert view["decisions"][0]["reason"] == expected, label
 
 
+@pytest.mark.parametrize("case_name,expect_reason", [
+    ("shared-5", True),
+    ("shared-9", True),
+    ("active-ticket", True),
+    ("peer-pool-ticket", True),
+    ("same-pool-peer-mixed", True),
+    ("other-actor", False),
+    ("wrong-person", False),
+    ("ev-unavailable", False),
+    ("ev-empty", False),
+    ("ev-bad-status-list", False),
+    ("other-ticket", False),
+    ("other-ticket-owner-only", False),
+    ("human-foreign-ticket", False),
+    ("ev-subject-ref-other", False),
+    ("ev-accountable-other", False),
+])
+def test_no_action_reason_round5_mixed_scope_regressions(stack, tmp_path, monkeypatch, case_name, expect_reason):
+    from services.persona.persona_cycle_controller import _action_case_file
+
+    def obs_row(n: int, *, owner: str = "persona-a", subject_ref: str = "pool:persona-a",
+                meeting_type: str = "MT-1", assignee_kind: str = "persona", state: str = "submitted",
+                accountable: str | None = ..., evidence_refs: list | None = None) -> dict:
+        tid = f"rt-action-{n}" + ("0" * 31)
+        row = {
+            "ticket_id": tid,
+            "state": state,
+            "accepted": state == "accepted",
+            "revision": 0 if state == "open" else 5,
+            "owner": owner,
+            "assignee": owner,
+            "assignee_kind": assignee_kind,
+            "subject_ref": subject_ref,
+            "meeting_id": f"mtg-day-{n}",
+            "meeting_type": meeting_type,
+            "acceptance_criterion": "Compare both periods",
+            "deliverable": "Document both observations",
+            "evidence_refs": [{"kind": "research_note", "artifact_id": f"note-{n}",
+                               "checksum": "d" * 64, "excerpt": "Owner submitted text"}]
+            if evidence_refs is None else evidence_refs,
+        }
+        if accountable is not ...:
+            row["accountable_persona_id"] = accountable
+        return row
+
+    def record(i: int, group: str, kind: str, source: str, **extra) -> dict:
+        return {"item_id": f"{group}:{kind}:item{i}", "group": group, "kind": kind,
+                "source_owner": source, "source_id": f"item{i}", "excerpt": "Observed variance.",
+                "subject_fields": {}, **extra}
+
+    facts: list[dict] = []
+    evidence = [record(1, "evidence", "search_excerpt", "search")]
+    groups: dict = {"facts": {"status": "ok", "items": facts}, "evidence": {"status": "ok", "items": evidence}}
+    result_rows = [obs_row(1)]
+    runnable: list[dict] = []
+
+    if case_name in {"shared-5", "shared-9"}:
+        facts.extend([record(2, "facts", "strategy_pool", "persona"),
+                      record(3, "facts", "member_virtual_book", "persona")])
+        if case_name == "shared-9":
+            facts.extend([record(i, "facts", "lesson_candidate_status", "persona") for i in range(4, 9)])
+        else:
+            result_rows.append(obs_row(2))
+        result_rows[-1].update(meeting_type="MT-2", subject_ref="persona:persona-a")
+    elif case_name == "same-pool-peer-mixed":
+        facts.append(record(2, "facts", "strategy_pool", "persona"))
+        result_rows = [obs_row(2, owner="persona-b", subject_ref="pool:persona-a", meeting_type="MT-1")]
+    elif case_name == "active-ticket":
+        runnable.append(obs_row(8, owner="persona-a", subject_ref="persona:persona-a", meeting_type="MT-2",
+                                state="open", accountable="persona-a", evidence_refs=[]))
+    elif case_name == "peer-pool-ticket":
+        runnable.append(obs_row(8, owner="persona-a", subject_ref="pool:persona-b", meeting_type="MT-1",
+                                state="open", accountable="persona-a", evidence_refs=[]))
+    elif case_name == "other-actor":
+        evidence[0]["persona_id"] = "persona-b"
+    elif case_name == "wrong-person":
+        evidence[0]["subject_fields"]["persona_id"] = "persona-b"
+    elif case_name == "ev-unavailable":
+        groups["evidence"]["status"] = "unavailable"
+    elif case_name == "ev-empty":
+        groups["evidence"]["status"] = "empty"
+    elif case_name == "ev-bad-status-list":
+        groups["evidence"]["status"] = []
+    elif case_name == "other-ticket":
+        runnable.append(obs_row(8, owner="persona-b", subject_ref="persona:persona-b", meeting_type="MT-2",
+                                state="open", accountable="persona-b", evidence_refs=[]))
+    elif case_name == "other-ticket-owner-only":
+        runnable.append(obs_row(8, owner="persona-b", subject_ref="persona:persona-b", meeting_type="MT-2",
+                                state="open", evidence_refs=[]))
+    elif case_name == "human-foreign-ticket":
+        runnable.append(obs_row(8, owner="persona-a", subject_ref="persona:persona-b", meeting_type="MT-2",
+                                assignee_kind="human", state="open", evidence_refs=[]))
+    elif case_name == "ev-subject-ref-other":
+        evidence[0]["subject_fields"]["subject_ref"] = "persona:persona-b"
+    elif case_name == "ev-accountable-other":
+        evidence[0]["subject_fields"]["accountable_persona_id"] = "persona-b"
+
+    built = _action_case_file(
+        {"subject": {"tenant_id": TENANT, "persona_id": "persona-a", "decision_type": "research_demand"},
+         "groups": groups, "budgets": {}},
+        {"meeting_actions": {"runnable": runnable, "verified_results": result_rows}},
+    )
+    ids = [i["item_id"] for g in built["groups"].values() for i in g["items"]]
+    if case_name.startswith("shared-"):
+        assert len(ids) == int(case_name[-1])
+    secret = f"R5_SCOPE_REASON_{case_name}"
+    header = {"case_file_id": built["case_file_id"], "digest": built["digest"], "scope": "cycle"}
+    pid = f"r5-{case_name}"
+    pkt = packet_with(built, packet_id=pid, case_file=header, decisions=[_bound_no_action(built, ids, secret)])
+    client, store_path, _ = _compose_packet_app(tmp_path, monkeypatch, packets=(pkt,), store_name=f"{pid}-{uuid4()}.json")
+    before = store_path.read_bytes()
+    resp = client.get(f"/bff/ooda/packets/{pid}", headers=headers())
+    assert resp.status_code == 200, (case_name, resp.text)
+    assert store_path.read_bytes() == before
+    view = resp.json()["data"]["case_file_view"]
+    got = view["decisions"][0]
+    assert got["status"] == "no_action" and got["cited_item_ids"] == ids, case_name
+    projected_ids = {i["item_id"] for g in view["case_files"][0]["groups"].values() for i in g["items"]}
+    assert set(ids) <= projected_ids, case_name
+    if expect_reason:
+        assert got["reason"] == secret, case_name
+    else:
+        assert "reason" not in got, case_name
+        assert secret not in json.dumps(view, ensure_ascii=False), case_name
+
+
 @pytest.mark.parametrize("observe_bundle,expect_reason", [
     ({"persona_id": "persona-b"}, False),
     ({"persona_id": "persona-a", "tenant_id": "tenant-b"}, False),
