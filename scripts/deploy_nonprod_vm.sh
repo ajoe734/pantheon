@@ -2458,66 +2458,70 @@ def is_governed_cal_session(d, cal):
             if cs and ce and cs <= s <= ce: return False
     return d.weekday() < 5
 def derive_chip_record_provider_session(connector_id, metadata, provenance, latest_receipt=None, freshness=None, *, is_session_day):
-    """Derive a chip record's provider session date identically across preflight and readback."""
-    m = metadata if isinstance(metadata, dict) else {}
-    p = provenance if isinstance(provenance, dict) else {}
-    r = latest_receipt if isinstance(latest_receipt, dict) else {}
-    f = freshness if isinstance(freshness, dict) else {}
-    row = m.get("normalized_row") if isinstance(m.get("normalized_row"), dict) else {}
-    w, dw = f"bounded chip record for {connector_id} ", f"bounded dateless chip record for {connector_id} "
-    dr = next((str(x).strip() for x in (m.get("date"), row.get("date"), p.get("trade_date")) if str(x or "").strip()), "")
-    er = next((str(x).strip() for x in (p.get("event_time"), m.get("event_time"), p.get("available_time"), m.get("available_time"), r.get("source_timestamp"), f.get("source_timestamp")) if str(x or "").strip()), "")
-    if not dr and not er:
-        return None, w + f"is missing both date ({', '.join(CHIP_RECORD_DATE_FIELDS)}) and event_time ({', '.join(CHIP_RECORD_EVENT_TIME_FIELDS)})"
-    sc = _SCHEDS.get(connector_id)
-    dl = sc is not None and sc.body_date_field is None
-    def rebuilding(t):
-        et = t.astimezone(_stz(_std(hours=8)))
-        return is_session_day(et.date() - _std(days=sc.publication_day_offset)) and sc.earliest_observed_publication_time_taipei <= et.time() < sc.publication_time_taipei
-    rsd = None
-    if sc is not None and len({str(x).strip()[:10] for x in (m.get("date"), row.get("date"), p.get("trade_date")) if str(x or "").strip()}) > 1:
-        return None, w + f"has conflicting explicit dates"
-    if dr:
-        try: rsd = _sd.fromisoformat(dr[:10])
-        except ValueError: return None, w + f"has invalid date {dr!r}"
-        if sc is not None and not is_session_day(rsd):
-            return None, w + f"carries non-session date {rsd.isoformat()!r}"
-    if rsd is None and er:
+  """Derive a chip record's provider session date across preflight and readback."""
+  import re as _sre
+  d, s = (lambda x: x if isinstance(x, dict) else {}), (lambda v: str(v or "").strip())
+  m, p, r, f = d(metadata), d(provenance), d(latest_receipt), d(freshness)
+  row = d(m.get("normalized_row"))
+  w, dw = f"bounded chip record for {connector_id} ", f"bounded dateless chip record for {connector_id} "
+  dvals = [s(x) for x in (m.get("date"), row.get("date"), p.get("trade_date")) if s(x)]
+  dr = dvals[0] if dvals else ""
+  er = next((s(x) for x in (p.get("event_time"), m.get("event_time"), p.get("available_time"), m.get("available_time"), r.get("source_timestamp"), f.get("source_timestamp")) if s(x)), "")
+  if not dr and not er:
+    return None, w + f"is missing both date ({', '.join(CHIP_RECORD_DATE_FIELDS)}) and event_time ({', '.join(CHIP_RECORD_EVENT_TIME_FIELDS)})"
+  sc = _SCHEDS.get(connector_id)
+  dl = sc is not None and sc.body_date_field is None
+  def rebuilding(t):
+    et = t.astimezone(_stz(_std(hours=8)))
+    return is_session_day(et.date() - _std(days=sc.publication_day_offset)) and sc.earliest_observed_publication_time_taipei <= et.time() < sc.publication_time_taipei
+  rsd = None
+  if sc is not None and len({x[:10] for x in dvals}) > 1:
+    return None, w + "has conflicting explicit dates"
+  if dr:
+    try: rsd = _sd.fromisoformat(dr[:10])
+    except ValueError: return None, w + f"has invalid date {dr!r}"
+    if sc is not None and not is_session_day(rsd):
+      return None, w + f"carries non-session date {rsd.isoformat()!r}"
+  if rsd is None and er:
+    try:
+      if "T" not in er and len(er) >= 10:
+        if dl: return None, dw + f"has date-only timestamp {er!r} without reliable session basis"
+        rsd = _sd.fromisoformat(er[:10])
+      else:
+        dt = _sdt.fromisoformat(er.replace("Z", "+00:00"))
+        if dl and (dt.tzinfo is None or dt.utcoffset() is None): return None, dw + f"has timezone-naive timestamp {er!r}"
+        if dt.tzinfo is None: dt = dt.replace(tzinfo=_stz.utc)
+        if dl and rebuilding(dt):
+          return None, dw + f"timestamp {er!r} falls inside the ambiguous provider rebuild window without explicit verified date"
+        rsd = _slpcs(connector_id, dt, is_session_day=is_session_day) if sc is not None else dt.astimezone(_stz(_std(hours=8))).date()
+    except ValueError: return None, w + f"has invalid event_time {er!r}"
+  if dl:
+    raw_vals = [s(src.get(k)) for src in (row.get("raw_row"), m.get("raw_row")) if isinstance(src, dict) for k in ("Date", "date", "日期", "資料日期") if s(src.get(k))]
+    for rv in raw_vals:
+      g = _sre.fullmatch(r"(\d{3,4})(?:([-/])(\d{2})\2(\d{2})|(\d{2})(\d{2}))", rv)
+      try:
+        if not g: raise ValueError(rv)
+        pd = _sd(int(g[1]) + (1911 if len(g[1]) == 3 else 0), int(g[3] or g[5]), int(g[4] or g[6]))
+      except ValueError: return None, dw + f"has invalid raw date {rv!r}"
+      if pd != rsd: return None, dw + f"raw date {rv!r} ({pd.isoformat()!r}) conflicts with session {rsd.isoformat()!r}"
+    if not (dr and raw_vals):
+      at_vals = [s(x) for x in (m.get("ingest_time"), row.get("ingest_time"), p.get("ingest_time"), r.get("finished_at"), r.get("created_at"), f.get("last_success_at")) if s(x)]
+      if not at_vals: return None, dw + f"date {rsd.isoformat()!r} is missing acquisition time"
+      for at_raw in at_vals:
         try:
-            if "T" not in er and len(er) >= 10:
-                if dl: return None, dw + f"has date-only timestamp {er!r} without reliable session basis"
-                rsd = _sd.fromisoformat(er[:10])
-            else:
-                dt = _sdt.fromisoformat(er.replace("Z", "+00:00"))
-                if dl and dt.tzinfo is None: return None, dw + f"has timezone-naive timestamp {er!r}"
-                if dt.tzinfo is None: dt = dt.replace(tzinfo=_stz.utc)
-                if dl and rebuilding(dt):
-                    return None, dw + f"timestamp {er!r} falls inside the ambiguous provider rebuild window without explicit verified date"
-                rsd = _slpcs(connector_id, dt, is_session_day=is_session_day) if sc is not None else dt.astimezone(_stz(_std(hours=8))).date()
-        except ValueError: return None, w + f"has invalid event_time {er!r}"
-    if dl:
-        # A dateless payload's stored date is inferred: it must be the session published when it was acquired.
-        raw = row.get("raw_row") or m.get("raw_row") or {}
-        if dr and not any(str(raw.get(k) or "").strip() for k in ("Date", "date", "日期")):
-            at_raw = next((str(x).strip() for x in (m.get("ingest_time"), p.get("ingest_time"), r.get("finished_at"), r.get("created_at"), f.get("last_success_at")) if str(x or "").strip()), "")
-            try:
-                at = _sdt.fromisoformat(at_raw.replace("Z", "+00:00"))
-                if at.tzinfo is None: raise ValueError("naive")
-                published = None if rebuilding(at) else _slpcs(connector_id, at, is_session_day=is_session_day)
-            except ValueError:
-                published = None
-            if published != rsd:
-                return None, dw + f"date {rsd.isoformat()!r} is not the session published at its acquisition time {at_raw!r}"
-        for ch in (x["session_chain"] for x in (m, row) if x.get("session_chain") is not None):
-            ok = isinstance(ch, dict) and ch.get("connector_id") == connector_id and str(ch.get("session") or "")[:10] == rsd.isoformat()
-            if ok and ch.get("status") == "chain_verified":
-                hit, miss = ch.get("matched_count"), ch.get("mismatched_count")
-                ok = type(hit) is int and type(miss) is int and hit > 0 and miss >= 0 and hit >= 0.90 * (hit + miss)
-            elif ok:
-                ok = ch.get("status") in {"first_load_accepted", "gap_bridged"}
-            if not ok:
-                return None, dw + f"has invalid session_chain evidence: {ch!r}"
-    return rsd, None
+          at = _sdt.fromisoformat(at_raw.replace("Z", "+00:00"))
+          if at.tzinfo is None or at.utcoffset() is None: raise ValueError("naive")
+          pub = None if rebuilding(at) else _slpcs(connector_id, at, is_session_day=is_session_day)
+        except ValueError: pub = None
+        if pub != rsd: return None, dw + f"date {rsd.isoformat()!r} is not the session published at its acquisition time {at_raw!r}"
+    for ch in (x["session_chain"] for x in (m, row) if x.get("session_chain") is not None):
+      ok = isinstance(ch, dict) and ch.get("connector_id") == connector_id and s(ch.get("session"))[:10] == rsd.isoformat()
+      if ok and ch.get("status") == "chain_verified":
+        hit, miss = ch.get("matched_count"), ch.get("mismatched_count")
+        ok = type(hit) is int and type(miss) is int and hit > 0 and miss >= 0 and hit >= 0.90 * (hit + miss)
+      elif ok: ok = ch.get("status") in {"first_load_accepted", "gap_bridged"}
+      if not ok: return None, dw + f"has invalid session_chain evidence: {ch!r}"
+  return rsd, None
 
 
 # Full-market chip coverage lives in these helpers (emitted by the running script), not imported from the hosted

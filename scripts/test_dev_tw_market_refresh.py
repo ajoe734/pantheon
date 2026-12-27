@@ -7600,6 +7600,11 @@ def test_unknown_readback_state_is_an_error_not_a_missing_dataset(failure: Any) 
         ({"ingest_time": "2026-12-24T12:00:00Z"}, False),  # 12/24 20:00 Taipei: 12/24 not yet published
         ({"ingest_time": "2026-12-24T21:30:00Z"}, False),  # 12/25 05:30 Taipei: provider rebuilding
         ({"ingest_time": "2026-12-24T12:00:00Z", "raw_row": {"Date": "1151224"}}, True),  # provider-dated early release
+        ({"ingest_time": "2026-12-24T12:00:00Z", "raw_row": {"Date": "1151223"}}, False),  # mismatched raw ROC date
+        ({"ingest_time": "2026-12-24T12:00:00Z", "raw_row": {"Date": "invalid"}}, False),  # invalid raw date
+        ({"ingest_time": "2026-12-24T12:00:00Z", "raw_row": {"Date": "1151232"}}, False),  # invalid calendar date
+        ({"ingest_time": "2026-12-24T12:00:00Z", "raw_row": {"Date": "1151223"},
+          "normalized_row": {"date": "2026-12-24", "raw_row": {"Date": "1151224"}}}, False),  # conflicting raw dates
         ({"session_chain": {"connector_id": "tw-official-twse-margin-balances", "session": "2026-12-24",
                             "status": "chain_verified", "matched_count": 1321, "mismatched_count": 0}}, True),
         ({"session_chain": {"connector_id": "tw-official-tpex-margin-balances", "session": "2026-12-24",
@@ -7658,6 +7663,11 @@ def test_dateless_twse_margin_rejects_unreliable_session_basis(tmp_path: Path) -
         ("inferred_mismatched_chain", {"date": "", "session_chain": {"status": "chain_verified", "session": "2026-12-23"}}, {"trade_date": "", "event_time": "2026-12-25T00:25:00Z"}, {}, "invalid session_chain"),
         ("contradictory_dates", {"date": "2026-12-24", "normalized_row": {"date": "2026-12-23"}}, {"trade_date": "2026-12-23"}, {}, "conflicting explicit dates"),
         ("contradictory_provenance", {"date": "2026-12-24"}, {"trade_date": "2026-12-23"}, {}, "conflicting explicit dates"),
+        ("raw_date_mismatch", {"date": "2026-12-24", "ingest_time": "2026-12-24T12:00:00Z", "raw_row": {"Date": "1151223"}}, {"trade_date": "2026-12-24"}, {}, "conflicts with session"),
+        ("raw_date_invalid", {"date": "2026-12-24", "ingest_time": "2026-12-24T12:00:00Z", "raw_row": {"Date": "invalid"}}, {"trade_date": "2026-12-24"}, {}, "invalid raw date"),
+        ("inferred_rebuild_ingest_time", {"date": "", "normalized_row": {"date": ""}, "ingest_time": "2026-12-24T21:30:00Z"}, {"trade_date": "", "event_time": "2026-12-25T00:25:00Z"}, {}, "acquisition time"),
+        ("inferred_prepub_ingest_time", {"date": "", "normalized_row": {"date": ""}, "ingest_time": "2026-12-24T12:00:00Z"}, {"trade_date": "", "event_time": "2026-12-25T00:25:00Z"}, {}, "acquisition time"),
+        ("inferred_naive_ingest_time", {"date": "", "normalized_row": {"date": ""}, "ingest_time": "2026-12-25T08:25:00"}, {"trade_date": "", "event_time": "2026-12-25T00:25:00Z"}, {}, "acquisition time"),
     ]
     snap_1224 = _preflight_snapshot("2026-12-24", calendar_day="2026-12-25")
     dt_1225 = datetime.fromisoformat("2026-12-25T08:25:00+08:00")
@@ -7696,6 +7706,27 @@ def test_dateless_twse_margin_rejects_unreliable_session_basis(tmp_path: Path) -
             label=f"verify_dateless_{label}",
         )
         assert proc.returncode != 0 and expected_err in proc.stderr, (label, proc.returncode, proc.stderr)
+
+    # Legitimate positives must pass both preflight (skipped/holiday) and terminal verifier (rc=0).
+    for label, meta_extra, prov_extra in (
+        ("early_release_valid_raw_date", {"date": "2026-12-24", "ingest_time": "2026-12-24T12:00:00Z", "raw_row": {"Date": "1151224"}}, {"trade_date": "2026-12-24"}),
+        ("inferred_consistent_ingest_time", {"date": "", "normalized_row": {"date": ""}, "ingest_time": "2026-12-25T00:25:00Z"}, {"trade_date": "", "event_time": "2026-12-25T00:25:00Z"}),
+    ):
+        rb_ok = _chip_readback_record(
+            cid, ds, "tw-official", "tw_margin_short_balance.v1", "TWSE", "2026-12-24",
+            observed_at="2026-12-25T00:25:00Z", meta_extra=meta_extra, prov_extra=prov_extra,
+        )
+        pf_ok = _run_preflight_script(False, dt_1225, snap_1224, profile=(cid, ds), readback=rb_ok)
+        assert (pf_ok["status"], pf_ok["reason"], pf_ok["session_date"]) == ("skipped", "holiday", "2026-12-24"), (label, pf_ok)
+        (tmp_path / "readback.json").write_text(json.dumps(rb_ok), encoding="utf-8")
+        proc_ok = _exec_embedded_python(
+            body,
+            [cid, "2026-12-25T00:25:00Z", str(tmp_path / "receipts.json"),
+             str(tmp_path / "readback.json"), str(tmp_path / "projection.json"), "", ds],
+            env={"TW_REFRESH_SHARED_HELPERS_PY": shared_helpers},
+            label=f"verify_dateless_{label}",
+        )
+        assert proc_ok.returncode == 0, (label, proc_ok.returncode, proc_ok.stderr)
 
     # Outside governed calendar coverage (2028-06-15): both preflight and readback fail closed.
     pf_uncov = _run_preflight_script(False, datetime.fromisoformat("2028-06-15T08:25:00+08:00"), None, profile=(cid, ds))

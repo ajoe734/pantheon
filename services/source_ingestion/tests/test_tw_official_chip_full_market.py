@@ -90,6 +90,24 @@ def test_dateless_margin_rows_fetched_inside_rebuild_window_are_refused() -> Non
             )
 
 
+def test_dateless_margin_rows_reject_naive_fetch_time() -> None:
+    for naive in (datetime(2026, 12, 25, 5, 30), datetime(2026, 12, 25, 8, 25)):
+        with pytest.raises(SourceEvidenceError, match="timezone-aware"):
+            _adapter(TWSE_MARGIN).records_from_payload(
+                "tw_margin_short_balance", "TWSE", _margin_rows(1), fetch_time=naive, trace_id="t"
+            )
+    with pytest.raises(SourceEvidenceError, match="rebuild window"):
+        _adapter(TWSE_MARGIN).records_from_payload(
+            "tw_margin_short_balance", "TWSE", _margin_rows(1),
+            fetch_time=datetime(2026, 12, 25, 5, 30, tzinfo=TAIPEI_TZ), trace_id="t",
+        )
+    records = _adapter(TWSE_MARGIN).records_from_payload(
+        "tw_margin_short_balance", "TWSE", _margin_rows(1),
+        fetch_time=datetime(2026, 12, 25, 8, 25, tzinfo=TAIPEI_TZ), trace_id="t",
+    )
+    assert [r.metadata["date"] for r in records] == ["2026-12-24"]
+
+
 @pytest.mark.parametrize(
     ("fetched_at", "session"),
     [

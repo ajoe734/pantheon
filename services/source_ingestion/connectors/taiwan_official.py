@@ -1773,9 +1773,11 @@ class TaiwanOfficialMarketDatasetAdapter(SourceConnectorProvider):
 
         _is_session_day.authoritative_weekends = True  # type: ignore[attr-defined]
 
-        when = fetch_time or datetime.now(timezone.utc)
-        if when.tzinfo is None:
-            when = when.replace(tzinfo=timezone.utc)
+        when = fetch_time if fetch_time is not None else datetime.now(timezone.utc)
+        if when.tzinfo is None or when.utcoffset() is None:
+            raise SourceEvidenceError(
+                f"{self.connector_id} {dataset}: fetch_time must be timezone-aware (got naive {when.isoformat()!r})"
+            )
         out: list[dict[str, Any]] = []
         session_cache: dict[str, str] = {}
         inferred_rows: list[Mapping[str, Any]] = []
