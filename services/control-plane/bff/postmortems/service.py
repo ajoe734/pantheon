@@ -1,4 +1,4 @@
-"""Postmortem domain read service.
+"""Postmortem domain read and status service.
 
 The service keeps the postmortem list/detail projection independent from the
 FastAPI router.  Persistence remains owned by the injected BFF read store; this
@@ -9,7 +9,10 @@ from __future__ import annotations
 
 from typing import Any, Dict, List, Optional, Protocol
 
-from services.control_plane.bff.ports.lifecycle_telemetry_governance import DomainIncidentPort
+from services.control_plane.bff.ports.lifecycle_telemetry_governance import (
+    DomainIncidentPort,
+    PostmortemsUnavailableError,
+)
 
 
 class PostmortemReadStore(Protocol):
@@ -118,6 +121,19 @@ class PostmortemService:
             page_token=page_token,
         )
         return list(page.get("items") or [])
+
+    def update_postmortem_status(
+        self, report_id: str, status: str, *, auth_token: str, tenant_id: str
+    ) -> Dict[str, Any]:
+        """Forward a status change to the owner; the BFF keeps no lifecycle state."""
+        writer = self.read_store
+        if not hasattr(writer, "update_postmortem_status"):
+            writer = getattr(writer, "lifecycle_telemetry_governance", None)
+        if not hasattr(writer, "update_postmortem_status"):
+            raise PostmortemsUnavailableError("No postmortems owner writer is configured")
+        return writer.update_postmortem_status(
+            str(report_id or "").strip(), status, auth_token=auth_token, tenant_id=tenant_id
+        )
 
     def get_postmortem(self, report_id: str) -> Optional[Dict[str, Any]]:
         """Return postmortem detail enriched with its linked incident."""
