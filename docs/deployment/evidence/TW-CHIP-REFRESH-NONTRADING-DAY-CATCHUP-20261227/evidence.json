@@ -3,9 +3,9 @@
   "task_id": "TW-CHIP-REFRESH-NONTRADING-DAY-CATCHUP-20261227",
   "owner": "Antigravity",
   "reviewer": "Codex2",
-  "delivery_state": "review_round_5_ready_for_codex2",
+  "delivery_state": "review_round_6_ready_for_codex2",
   "branch": "task/TW-CHIP-REFRESH-NONTRADING-DAY-CATCHUP-20261227",
-  "base_dev_sha": "6989c0a2b856315558d7362b1add9707853fb5c7",
+  "base_dev_sha": "683b8e61733abd977bc06fa86efe31bb0d5cbf5c",
   "register_attachment": {
     "file": "docs/operations/problem-register.md",
     "incidents": [
@@ -38,7 +38,7 @@
       ".github/workflows/branch-ci.yml",
       "hosted dev environment (no outbound network calls)"
     ],
-    "image_skew_safety": "running-script helpers import no symbol newer than origin/dev; is_session_day logic is inline and governed_chip_session_day exists on origin/dev; deploy_nonprod_vm.sh transport=500915 limit=524288 left=23373"
+    "image_skew_safety": "running-script helpers import no symbol newer than origin/dev; is_session_day logic is inline and governed_chip_session_day exists on origin/dev; deploy_nonprod_vm.sh transport=500877 limit=524288 left=23411"
   },
   "connector_inventory": {
     "catchup_chip_connectors": [
@@ -68,7 +68,7 @@
     "5_dateless_twse_margin_reliable_session_basis_fail_closed": "Adapter (_extract_strict_chip_raw_date / _parse_strict_tw_date) and preflight/readback (derive_chip_record_provider_session) share strict squashed-key raw-date parsing, reject invalid/mixed-separator/conflicting/non-session dates before emitting records, infer only when all raw dates are absent with aware fetch_time and chain verification, and stamp matching ingest_time.",
     "6_all_chip_and_taifex_sources_inventoried_and_fixed": "All 7 CHIP_PUBLICATION_SCHEDULES plus tw-finmind-broker-daily-report unified under CATCHUP_CHIP_CONNECTORS; non-catchup profiles retain early skip.",
     "7_no_new_schedules_or_writers_and_external_caps_documented": "0 new crons/jobs/writers; manifest_sync_required=false; workflow retains exact 4 crons and 1 job; external request caps documented below.",
-    "8_independent_review_and_required_ci": "Round 5 resolves Codex2 @f4babb4795 findings (strict raw-date parity + evidence.json compacted well under 400-line diff_budget cap); awaiting Codex2 exact-head approval and green Branch CI."
+    "8_independent_review_and_required_ci": "Round 6 resolves Codex2 @70d7b6f9c9 findings (full-market cross-session/mixed batch rejection before emitting records, falsy non-absent Date=0/False rejection before row drop and in readback, top-level payload_raw_dates preservation & round-trip verification); awaiting Codex2 exact-head approval and green Branch CI."
   },
   "runtime_budget_and_external_request_caps": {
     "new_scheduled_jobs": 0,
@@ -99,8 +99,8 @@
       "local_baseline": "585.94s (297 passed)"
     },
     "after": {
-      "local_solo_round_4_sync": "394 passed, 1 warning in 382.62s (load 2.78 -> 2.66; 217.38s headroom under 600s)",
-      "ci_run_52159703488_job_161293296735": "394 passed in 233.5s (pytest 232.51s)",
+      "local_round_6_with_overlap": "395 passed, 1 warning in 390.25s (load ~2.68; 209.75s headroom under 600s; 126 original def test_ preserved, 139 total)",
+      "ci_run_52159703488_job_161293296735": "394 passed in 233.5s (pytest 232.51s; round 4 baseline before +1 round-6 test)",
       "in_file_optimizations": "Cached deploy script & compiled heredocs, in-process _exec_embedded_python(), in-process /dev/tcp socket docker stub, shortened lease wait steady interval"
     }
   },
@@ -108,16 +108,17 @@
     "round_2_dea5e9f686": "Full-market same-run normalized_count >= provider_listed_count skip guard; governed calendar enforcement for catch-up profiles; [05:23:16, 05:40) Taipei rebuild-window skip/refusal; contradictory date and session_chain rejections.",
     "round_3_705d89f29c": "Emergency closures never shadowed by older snapshot calendars; unified governed calendar rule including Saturday makeup sessions; acquisition-time and chain validation on dateless records; SSF active-scope check; readback lookup errors fail closed as error/readback_lookup_failed.",
     "round_4_4c0fa27838": "Strict raw_row date parsing and consistency before early-release bypass in derive_chip_record_provider_session; unified acquisition-time validation for inferred and explicit-without-raw records; naive fetch_time refused in _stamp_full_market_sessions. Branch CI run 52159703488 passed 13/15 jobs (unrelated services/execution unmocked telemetry DNS timeout recorded in residual_findings).",
-    "round_5_f4babb4795": "Unified strict raw-date parsing across taiwan_official.py (_parse_strict_tw_date / _extract_strict_chip_raw_date / tightened _roc_date_to_iso, squashed keys {'date','日期','資料日期','tradedate'}, payload+row validation, deterministic ingest_time=fetch_time UTC ISO, inferred_flags chain attachment) and deploy_nonprod_vm.sh:2499 (same squashed keys). Added test_adapter_strict_raw_date_validation_and_readback_roundtrip covering invalid/mixed/conflicting/holiday negatives and valid/inferred round-trips through derive_chip_record_provider_session. Compacted evidence.json well under the 400-line diff_budget cap."
+    "round_5_f4babb4795": "Unified strict raw-date parsing across taiwan_official.py (_parse_strict_tw_date / _extract_strict_chip_raw_date / tightened _roc_date_to_iso, squashed keys {'date','日期','資料日期','tradedate'}, payload+row validation, deterministic ingest_time=fetch_time UTC ISO, inferred_flags chain attachment) and deploy_nonprod_vm.sh:2499 (same squashed keys). Added test_adapter_strict_raw_date_validation_and_readback_roundtrip covering invalid/mixed/conflicting/holiday negatives and valid/inferred round-trips through derive_chip_record_provider_session. Compacted evidence.json well under the 400-line diff_budget cap.",
+    "round_6_70d7b6f9c9": "taiwan_official.py: added _raw_date_text / _extract_payload_raw_dates, rejected bool/0/False non-absent raw dates in _parse_strict_tw_date and _extract_strict_chip_raw_date, preserved falsy/missing-date full-market tw_institutional_flow rows before _stamp_full_market_sessions, fixed falsy `or trade_date` in _normalize_margin_row, enforced whole-batch same-session and no mixed dated+dateless check before inference/chain lookup, and emitted metadata.payload_raw_dates for top-level dated payloads. deploy_nonprod_vm.sh: fixed derive_chip_record_provider_session `s` helper so 0/False are not treated as absent, validated raw_row and payload_raw_dates across all FULL_MARKET_CHIP_CONNECTOR_IDS, and compacted helper lines so transport=500877 (left=23411). Added regressions in test_tw_official_chip_full_market.py and test_dev_tw_market_refresh.py."
   },
   "verification": [
-    {"command": "bash -n scripts/deploy_nonprod_vm.sh && git diff --check origin/dev && .venv-pantheon/bin/python3 -m pytest -q -s -p no:cacheprovider scripts/test_deploy_script_size_bounds.py", "result": "exit 0; 6 passed in 3.11s (transport bytes=500915 limit=524288 left=23373; restore memory_llm_bridge_env left=23311)"},
-    {"command": ".venv-pantheon/bin/python3 -m pytest -q -p no:cacheprovider scripts/test_dev_tw_market_refresh.py -k 'dateless or margin or chip or preflight'", "result": "146 passed, 248 deselected, 1 warning in 74.41s"},
-    {"command": "source_ingestion suite (7 files)", "result": "572 passed, 1 skipped, 1 warning in 232.12s"},
-    {"command": "scripts/test_source_ingest_deploy_diagnostics_contract.py -k taifex_preflight", "result": "2 passed, 54 deselected in 23.05s"},
-    {"command": "scripts/test_deploy_nonprod_vm.py -k 'taiwan or preflight or chip or refresh or margin or ssf or taifex or finmind or broker'", "result": "118 passed, 247 deselected in 338.36s"},
-    {"command": "scripts/test_deploy_nonprod_bootstrap_contract.py + workflow targeted + chip freshness/DLQ + test_diff_budget.py", "result": "68p/2s + 9p + 59p + 13p all passed"},
-    {"command": "python3 scripts/git/diff_budget.py --base origin/dev --head HEAD", "result": "exit 0 (production +188, test +1238, docs/evidence +154; evidence.json adds 154 lines, cap 400)"}
+    {"command": "bash -n scripts/deploy_nonprod_vm.sh && git diff --check origin/dev && .venv-pantheon/bin/python3 -m pytest -q -s -p no:cacheprovider scripts/test_deploy_script_size_bounds.py", "result": "exit 0; 6 passed in 1.68s (transport bytes=500877 limit=524288 left=23411; restore memory_llm_bridge_env left=23311)"},
+    {"command": ".venv-pantheon/bin/python3 -m pytest -q -p no:cacheprovider services/source_ingestion/tests/test_tw_official_chip_full_market.py services/source_ingestion/tests/test_chip_publication_schedule.py services/source_ingestion/tests/test_tw_margin_session_chain_wired.py services/source_ingestion/tests/test_taiwan_official_connectors.py", "result": "239 passed, 1 skipped, 1 warning in 73.99s"},
+    {"command": ".venv-pantheon/bin/python3 -m pytest -q -p no:cacheprovider scripts/test_dev_tw_market_refresh.py (full file)", "result": "395 passed, 1 warning in 390.25s (126 original def test_ preserved, 139 total; 209.75s under 600s)"},
+    {"command": ".venv-pantheon/bin/python3 -m pytest -q -p no:cacheprovider scripts/test_dev_tw_market_refresh_workflow.py -k mixed_nontrading", "result": "2 passed, 108 deselected in 4.56s"},
+    {"command": ".venv-pantheon/bin/python3 -m pytest -q -p no:cacheprovider scripts/test_source_ingest_deploy_diagnostics_contract.py -k taifex_preflight", "result": "2 passed, 54 deselected in 25.24s"},
+    {"command": ".venv-pantheon/bin/python3 -m pytest -q -p no:cacheprovider scripts/test_deploy_nonprod_vm.py -k 'test_twse_margin_stored_empty_date_shape_shared_helper_and_missing_fields_error or test_chip_entrypoint_published_early_completes_and_future_session_fails or test_chip_preflight_morning_dispatches_proceed_once_and_noop_after_refresh or test_chip_preflight_at_afternoon_timer_dispatches_returns_noop_for_all_six_profiles'", "result": "1 passed (14.16s) + 6 passed (74.03s)"},
+    {"command": ".venv-pantheon/bin/python3 -m pytest -q -p no:cacheprovider scripts/git/test_diff_budget.py && python3 scripts/git/diff_budget.py --base origin/dev --head HEAD", "result": "13 passed, 2 subtests passed in 3.77s; diff_budget exit 0 (production +251, test +1546, evidence.json 155 lines < 400 cap)"}
   ],
   "residual_findings": [
     {
