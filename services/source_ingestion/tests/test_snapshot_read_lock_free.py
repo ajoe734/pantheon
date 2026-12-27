@@ -30,8 +30,8 @@ MEASURED: dict[str, object] = {}
 def _hosted_journal(root: Path) -> Path:
     journal = root / "latest_market_snapshots.jsonl"
     with journal.open("w", encoding="utf-8") as handle:
-        for index in range(HOSTED_KEYS):
-            handle.write(LatestMarketSnapshotStore._envelope_line(base._snapshot(index).to_dict()) + "\n")
+        for state in base._hosted_states(HOSTED_KEYS):
+            handle.write(LatestMarketSnapshotStore._envelope_line(state) + "\n")
     return journal
 
 

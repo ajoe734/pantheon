@@ -111,6 +111,37 @@ def _snapshot(index: int, *, last: int = CLOSES) -> LatestMarketSnapshot:
     )
 
 
+def _hosted_states(count: int):
+    """Stream v1 input without constructing a million points twice.
+
+    The production journal reader still validates and constructs every point.
+    The two shapes differ only in whether the open is present. All keys have
+    their own prices, references, lineage and snapshot ID.
+    """
+    with_open, without_open = _snapshot(0).to_dict(), _snapshot(1).to_dict()
+    for index in range(count):
+        template = with_open if index % 7 == 0 else without_open
+        symbol = _symbol(index)
+        closes = [round(20 + index * 0.01 + n * 0.05, 2) for n in range(CLOSES)]
+        refs = [_ref(symbol, day) for day in DAYS[:CLOSES]]
+        state = {
+            **template,
+            "symbol": symbol,
+            "closes": closes,
+            "lineage": {**template["lineage"], "content_refs": refs},
+            "points": [
+                {**point, "close": close, "content_ref": ref}
+                for point, close, ref in zip(template["points"], closes, refs, strict=True)
+            ],
+        }
+        # The daily v1 ID covers the state except the observation time and ID.
+        identity = {k: v for k, v in state.items() if k not in ("observed_at", "snapshot_id")}
+        state["snapshot_id"] = "mss-" + rs._checksum(identity)[:24]
+        if index in (0, 1, 7, count - 1):
+            assert state == _snapshot(index).to_dict()
+        yield state
+
+
 def _record(index: int, day_index: int):
     symbol, day = _symbol(index), DAYS[day_index]
     return SimpleNamespace(
@@ -146,10 +177,9 @@ def hosted(tmp_path_factory):
     expected = {}
     started = time.monotonic()
     with journal.open("w", encoding="utf-8") as handle:
-        for index in range(HOSTED_KEYS):
-            snap = _snapshot(index)
-            expected[(snap.symbol, snap.dataset)] = (snap.closes, snap.snapshot_id)
-            handle.write(rs.LatestMarketSnapshotStore._envelope_line(snap.to_dict()) + "\n")
+        for state in _hosted_states(HOSTED_KEYS):
+            expected[(state["symbol"], DAILY_SNAPSHOT_DATASET)] = (tuple(state["closes"]), state["snapshot_id"])
+            handle.write(rs.LatestMarketSnapshotStore._envelope_line(state) + "\n")
     MEASURED["build_seconds"] = round(time.monotonic() - started, 1)
     return SimpleNamespace(journal=journal, expected=expected)
 
