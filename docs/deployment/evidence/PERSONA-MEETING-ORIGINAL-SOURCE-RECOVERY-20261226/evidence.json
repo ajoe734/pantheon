@@ -1,0 +1,132 @@
+{
+  "task_id": "PERSONA-MEETING-ORIGINAL-SOURCE-RECOVERY-20261226",
+  "class": "RC2 WP2.3 W47 MT-1, original action follow-through (#7760, #7765, #7766, #7775)",
+  "owner": "Codex2",
+  "independent_review": "Antigravity independently reproduced four failures and reopened PR #9404 at c69e374e0947922f678dd03b015ea648e6494582. New head requires a fresh cross-family decision in TaskStore.",
+  "target": "dev",
+  "tested_base": "550db790cebdb1df3ad0bbc18fd471eb9ceaedbd",
+  "before": {
+    "redacted_receipt": "meeting-followthrough-20261130.1uo81kGt/check-20261226-PyhrFe70/observed.json",
+    "sha256": "0d22c11596176cf29863a6250d159e0d270226367a626a0c71e23b2f02d05bf5",
+    "pair": "51974486158 FE de1ea94c0 / BFF f393f43e8",
+    "observed": "The original 2062 revision 2 correction hit approved_source_unavailable:test_source_forbidden on Dec 17, 18, 21, 22, 24 and 25. The 02c8, 3866, b3e2 and c833 obligations repeatedly showed prior_submission_not_source_support.",
+    "local_reproduction": "On 59c52be5b5 with the two new tests, pytest services/persona/test_meeting_action_execution.py -k 'original_return_with_forbidden or original_prior_action' exited 1 with two expected failures. A verified reviewer citation was rejected as test_source_forbidden. Repeated submit refusals were followed by refusal of request_input as prior_submission_not_source_support.",
+    "mixed_replay": {
+      "fixture": "test_origins_check.py in the same redacted receipt directory, using assigned_meeting and isolated owners",
+      "sha256": "b8d3a116c74f591e35eb45443d9d17124027b33f35bddeec3470771c6288e8d5",
+      "head": "c69e374e0947922f678dd03b015ea648e6494582",
+      "failed": 4,
+      "exit": 1,
+      "observed": "All verified sources were discarded. One, two or three independent sources plus a prior link, including the link first, all forced request_input."
+    }
+  },
+  "after": [
+    "With only a historical link excluded and no replacement, cite_or_request keeps the verified issuing snapshots. A submit requires each selected identity in full. Empty lists and mismatches fail. A correct citation cannot mask an incomplete identity or a prior link. An insufficient set can still prompt a specific operator request. Both plans retain the gap.",
+    "The mixed fixtures cover b3e2 (1 + prior), c833 and 3866 (2 + prior), and 02c8 (3 + prior) by source counts and varied ordering. Missing evidence outranks prior links and test denial outranks both in every permutation. These are isolated simulations, not hosted transactions.",
+    "The original assigned action stays visible with the gap, acceptance criterion and source_recovery. A hard denial or failed read holds both actions. An excluded test item alone never initiates a human request. Only the broker's recorded proposal can request a specific independent observation.",
+    "The isolated 2062 pattern with three verified originals and three forbidden archived Search items rejects request_input, issuing-only citations, empty, prior, forbidden, incomplete and mismatched references. The exact independent return citation submits revision 2 to 3 once. Its stored source identity retains meeting, case and checksum. Submission still awaits the chair.",
+    "The PostgreSQL test follows the original open ticket through request_input to operator, a denied persona reply, authenticated operator provide_input with an inline note and the same persona's cited submission. Replays leave three transitions and the original assignment. A stale request cannot fence the resumed ticket.",
+    "New human replacements require the owner-recorded operator request and actual provider, tenant, artifact identity and checksum. Notes must bind to the provider and ticket and reproduce the canonical digest. Indirect human pointers with unverified source_refs cannot replace excluded evidence. The broker distinguishes top-level strings from parameters.evidence_refs objects."
+  ],
+  "validation": {
+    "environment": "Checkout-scoped provision_python_distribution.py --venv-dir under mktemp. PostgreSQL batches used scripts.disposable_container.postgres_container with postgres:16-alpine, ephemeral loopback port and RESEARCH_MEETING_TEST_DSN. Each world fixture drops its own schema. HTTP and broker doubles isolate all model and hosted traffic.",
+    "commands": [
+      {
+        "command": "PYTHONPATH=\"$PWD\" python -m pytest -p no:cacheprovider -q \"$ORIG\"",
+        "passed": 4,
+        "exit": 0,
+        "coverage": "ORIG points to the SHA-256 verified mixed_replay fixture. Real Observe, rejected prior link, explicit verified submit on the same ticket."
+      },
+      {
+        "command": "python -m pytest -q services/persona/test_meeting_action_execution.py -k \"prior_link_keeps or mixed_prior_gap or original_return_with or original_prior_action or original_gap_cannot or prior_ticket_gap or full_page_preserves\"",
+        "passed": 10,
+        "exit": 0,
+        "skipped": 0,
+        "coverage": "PostgreSQL 16 enabled. Original ticket correction, mixed references, permutations, archived Search, authenticated human response, hard denials, replay and four-return prompt."
+      },
+      {
+        "command": "python -m pytest -q services/persona/test_meeting_action_execution.py",
+        "passed": 145,
+        "exit": 0,
+        "skipped": 0,
+        "coverage": "PostgreSQL 16 enabled. Equivalent full-file reproduction command. The second batch was meant to exclude the focused selection but ran all 145 cases, confirmed by collection count and zero deselections. Includes the 10 focused tests above."
+      },
+      {
+        "command": "python -m pytest -q integrations/openclaw/test_persona_ooda_runtime.py",
+        "passed": 50,
+        "exit": 0
+      },
+      {
+        "command": "python -m pytest -q services/persona/test_persona_cycle_controller.py -k 'advisory_tier or 20261211 or floor or _refused or advisory_cuts or returned or prompt or budget or multi_action'",
+        "passed": 64,
+        "exit": 0
+      },
+      {
+        "command": "python -m pytest -q services/research/tests/test_meeting_action_tickets.py services/consultation/tests/test_persona_meeting_action_loop.py services/control-plane/bff/tests/test_meeting_action_human_response.py acceptance/test_meeting_action_followthrough.py -k 'blocked_persona_human_evidence or inline_human_input or operator_inbox_request_reply or operator_inbox_alias_requires or returned_correction_reaches or return_reviewer_snapshot or operator_inbox_real_research or reachable_operator_request or recovered_operator_input or return_correction_survives or inbox_proof_must_bind'",
+        "passed": 27,
+        "exit": 0,
+        "coverage": "Real Research owner and inbox, independent chair readback, restart/lost response and read-only probe contract."
+      },
+      {
+        "command": "python -m pytest -q acceptance/test_meeting_action_followthrough.py",
+        "passed": 233,
+        "exit": 0,
+        "coverage": "Includes deterministic offline acceptance/probes/meeting-action-followthrough --replay CLI, positive and refusal paths. Overlaps the cross-service selection."
+      }
+    ],
+    "earlier_runs": [
+      "Two combined batches (controller/runtime/action and Research/Consultation/BFF/probe) reached the 435 s subprocess timeout, wrapper exit 1. No partial batch counted. Separate full-file and targeted batches listed here replace them.",
+      "The initial prompt exceeded the 6000-byte base fixture by one byte. Shortened guidance. Four exact pre-projection length assertions then reflected the former wording. Updated their measured raw values by 166 bytes while retaining the 65536-byte limit.",
+      "The first action-file run failed one ordering assertion. Restored source denial before missing legacy feedback. The focused source and return rerun passed all 23 tests."
+    ]
+  },
+  "manifest_sync_required": true,
+  "runtime_budget": {
+    "cadence": "Three enrolled trading personas, one existing cycle per workday each. No extra model call, timer, queue, trading action, writer or historical rewrite. At most four fresh plans plus four retained retries per cycle.",
+    "reads": "Up to four runnable and four result tickets. Up to eight issuing/human refs shown and eight reviewer refs per runnable ticket. Validate all eight possible chair strings even when a human note fills a slot. The shared consultation cache admits at most eight distinct meetings per Observe, with 1 MiB per response. Search stays within 64 lookups per Observe and a 10 s admission window, at most 192 lookups/day. Both caches expire at return.",
+    "prompt": "Raw instruction delta +166 UTF-8 bytes per turn, at most 996 bytes/day for three initial and three revision turns. No change to the 65536-byte per-turn ceiling. Mixed-source guidance has zero additional static bytes relative to the reopened head. The p/m empty Observe fixture measures 5859 bytes.",
+    "proposed_manifest_entries": [
+      {
+        "kind": "compose_path",
+        "owner": "persona",
+        "pattern": "/data/bff/ooda_packets.json",
+        "growth_per_day": "Three packets/day, zero new records per cycle. source_recovery adds up to 39 JSON bytes per affected row per copy. Existing action allocations of 192 KiB Observe and 64 KiB action facts per cycle total at most 768 KiB/day across the three initial views. These limits exclude unrelated packet fields and journal rewrites.",
+        "cap": "30 days and 1000 records by default, with packet ID deduplication and per-job replay watermark.",
+        "cleanup": "Existing write-time pruning and first-start compaction.",
+        "bound_proof": "services/persona/persona_cycle_controller.py MEETING_ACTION_ENVELOPE_BYTES and MEETING_ACTION_CASE_BYTES, services/persona/cron_ooda_closure.py compact_ooda_packet_store"
+      },
+      {
+        "kind": "schema_table",
+        "owner": "research-svc",
+        "pattern": "research.research_tickets",
+        "growth_per_day": "Zero additional tickets. Each successful request, provider reply or submission adds one existing lifecycle event, at most 12 fresh persona transitions/day plus 12 previously uncommitted recoveries/day. Human replies are explicit and event-driven. Each command is at most 16384 bytes, exact retries add zero events.",
+        "cap": "8 tickets per origin, 262144 encoded bytes and 256 history entries per ticket. At most 72 scheduled tickets/week across 9 meetings, unchanged.",
+        "cleanup": "Retain obligations and audit history. No TTL or backfill. Whole-table retention remains RC3 WP3.1.",
+        "bound_proof": "services/research/write_owner.py _ACTION_MAX_BYTES, _ACTION_HISTORY_MAX and _patch_meeting_ticket"
+      },
+      {
+        "kind": "schema_table",
+        "owner": "research-svc",
+        "pattern": "research.research_notes",
+        "growth_per_day": "Zero notes on request. One immutable note per successful correction key, up to 12 fresh plus 12 previously uncreated retry notes/day, at most 393216 stored payload bytes/day. Each inline operator reply can add one note up to 16384 bytes. Exact retries add zero notes.",
+        "cap": "128 notes per ticket, 16384 bytes each. Persona command at most 14000 bytes, 8000 UTF-8 analysis bytes and six citations plus provenance.",
+        "cleanup": "Keep immutable evidence. Existing RC3 WP3.1 whole-table archival obligation remains. No new cleanup job.",
+        "bound_proof": "services/research/write_owner.py _ACTION_NOTES_PER_TICKET_MAX and _create_meeting_note, services/persona/persona_cycle_controller.py meeting_action_plan"
+      }
+    ],
+    "four_return_measurement": {
+      "fixture": "4 returned tickets x (8 issuing + 8 reviewer + 8 prior) refs; 2000 CJK reason",
+      "observe_bytes": 126881,
+      "case_bytes": 65946,
+      "prompt_bytes": 65400,
+      "consultation_reads": 8
+    },
+    "case_measurement_scope": "case_bytes measures the entire case file. The 65536 byte action facts sub-budget and emitted prompt byte ceiling are asserted separately."
+  },
+  "hosted": "No deployment, hosted mutation, real model turn or live action. Existing acceptance/probes/meeting-action-followthrough remains the read-only probe. Future natural outcomes are monitoring only.",
+  "residual_findings": [
+    "CONSULT-MEETING-PRIOR-ACTION-REFRESH-20261226 owns future assignments and problem-register updates.",
+    "Existing Research saved-artifact GET projects metadata without body or summary. Title-only replies remain unusable. The verified operator path uses an inline note.",
+    "Serialized manifest owner to sync the existing records. Research whole-table retention remains RC3 WP3.1."
+  ]
+}
