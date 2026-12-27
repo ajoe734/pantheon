@@ -1,413 +1,54 @@
 {
   "schema_version": 1,
-  "task_id": "DEV-FIX-0C8804CE2FFDCE85",
   "shared_issue": "dev-steady-restart-loop",
-  "phase": "fix_implemented_ready_for_review",
-  "recorded_at_utc": "2026-12-27T18:11:17Z",
+  "task_id": "DEV-FIX-0C8804CE2FFDCE85",
+  "recorded_at_utc": "2026-12-27T18:45:14Z",
+  "canonical_task_evidence": {
+    "path": "docs/deployment/evidence/DEV-FIX-0C8804CE2FFDCE85/evidence.json",
+    "sha256": "fffce510d789e37e65ec97b48a9b0a84b801f42652ef74f13fb66069ea322b58"
+  },
   "originating_task": {
     "task_id": "OPS-MGMT-CROSS-PAGE-INVARIANT-PROBE-20261226",
     "pr": 9434,
     "merge_commit": "f4272c0db8172c3a1569a8ea9e08d1e9d7375c94",
     "touched_by_this_task": false
   },
-  "incident_readback": {
+  "incident_summary": {
     "workflow": "nonprod-deploy.yml",
     "run_id": 52098489825,
     "attempt": 1,
     "job_id": 161093658339,
-    "job_name": "Deploy dev under shared environment lease",
-    "created_at": "2026-12-27T11:00:22Z",
-    "updated_at": "2026-12-27T12:17:34Z",
-    "candidate_backend_sha": "51462e2151f05b2c604917ed9e618f02253d64e9",
-    "candidate_frontend_sha": "9a460889379c62ee11e8a8674799c079d2762185",
-    "workflow_head_sha": "a47201adf4c11f21f5ff2a9f00b4f0ab97ca0861",
-    "failed_step": "Steady stack restart-loop check (two samples, read-only)",
-    "failed_step_number": 27,
+    "artifact_id": 17975240135,
+    "artifact_sha256": "d5c321158437122fa1b419bf1665bc46a19c980972fea9c64a69ddc30f5cbdff",
+    "failed_step": 27,
     "exit_code": 76,
-    "affected_services": [
-      "openclaw-gateway"
+    "affected_service": "openclaw-gateway",
+    "reason": "oom-killed",
+    "detail": "Child-process cgroup OOM killed a child while PID 1 stayed running (restart_count=0, State.OOMKilled=true) across 94s gap; 58/62 running nominal, 3 exited one-shot."
+  },
+  "deploy_and_repo_status": {
+    "snapshot_at_utc": "2026-12-27T18:45:14Z",
+    "origin_dev_sha": "a60098dc5eee0f7489304f5d2a4d7e063b7d7ab4",
+    "newer_completed_runs": [
+      {"run_id": 52115169118, "conclusion": "success", "backend_sha": "b9672a7477c6f9f4eabbe8cbcb8bbcc8c2ca300a", "steady_service_restart_loop": {}, "mem_limit": "1280m"},
+      {"run_id": 52143275687, "conclusion": "success", "backend_sha": "1c0f69fc9c6f1869e6a21709be0df7bd716d3bf7", "artifact_id": 17991682265, "artifact_sha256": "fe60075aa472e2352d87326f99b8522914098b2291bae3f88b3cedcd5097b930", "steady_service_restart_loop": {}, "mem_limit": "1280m"}
     ],
-    "first_error_redacted": [
-      "[dev-artifact] ERROR: steady_service_restart_loop: openclaw-gateway",
-      "{\"sample_gap_seconds\": 94, \"steady_service_restart_loop\": {\"openclaw-gateway\": \"oom-killed\"}}"
-    ],
-    "artifact": {
-      "id": 17975240135,
-      "name": "pantheon-dev-steady-restart-52098489825-1",
-      "size_bytes": 6671,
-      "sha256": "d5c321158437122fa1b419bf1665bc46a19c980972fea9c64a69ddc30f5cbdff",
-      "files": [
-        "result.json",
-        "sample-1.json",
-        "sample-2.json"
-      ],
-      "sample_gap_seconds": 94,
-      "container_counts": {
-        "total_in_each_sample": 62,
-        "running_nominal": 58,
-        "exited_one_shot": 3,
-        "exited_one_shot_services": [
-          "minio-init",
-          "openclaw-data-init",
-          "source-ingest-controller-migrate"
-        ],
-        "failed": 1
-      },
-      "failed_service_rows": {
-        "sample_1": {
-          "service": "openclaw-gateway",
-          "state": "running",
-          "image_id": "sha256:5d2dae3cceed7e4e3c63a3a2a5a93da72e35385e979c170f5959e2a36d24ea7f",
-          "restart_count": 0,
-          "oom_killed": true
-        },
-        "sample_2": {
-          "service": "openclaw-gateway",
-          "state": "running",
-          "image_id": "sha256:5d2dae3cceed7e4e3c63a3a2a5a93da72e35385e979c170f5959e2a36d24ea7f",
-          "restart_count": 0,
-          "oom_killed": true
-        }
-      }
-    },
-    "openclaw_gateway_cgroup_timeline": [
-      {
-        "at": "2026-12-27T11:52:56Z",
-        "event": "before_configure",
-        "memory_peak_bytes": 858476544,
-        "memory_peak_mib": 818.71,
-        "oom_kill": 0
-      },
-      {
-        "at": "2026-12-27T11:57:03Z",
-        "event": "compose_stop_for_session_cleanup"
-      },
-      {
-        "at": "2026-12-27T11:59:17Z",
-        "event": "compose_restart"
-      },
-      {
-        "at": "2026-12-27T12:00:21Z",
-        "event": "after_configure",
-        "memory_peak_bytes": 839860224,
-        "memory_peak_mib": 800.95,
-        "oom_kill": 0
-      },
-      {
-        "at": "2026-12-27T12:05:01Z",
-        "event": "steady_restart_sample_1",
-        "state": "running",
-        "restart_count": 0,
-        "oom_killed": true
-      },
-      {
-        "at": "2026-12-27T12:06:35Z",
-        "event": "steady_restart_sample_2",
-        "state": "running",
-        "restart_count": 0,
-        "oom_killed": true
-      }
-    ],
-    "compensation_readback": {
-      "artifact_id": 17975226686,
-      "operation": "restore",
-      "restored_backend_sha": "5f9ac7b7bd98c175c846807ac557bb5977e80bcc",
-      "restored_frontend_sha": "c7601590f5f5774d3cbb5b6e527c80c073c69bd3",
-      "image_readback_verified": true,
-      "protected_owners_unchanged": true
-    }
+    "in_progress_run": {"run_id": 52153219426, "backend_sha": "5315764898cc80fc6b2aff7c9a87c3c23392d626", "mem_limit": "1280m"},
+    "symptom_recurred_in_newer_completed_runs": false,
+    "config_defect_still_present_on_origin_dev": true,
+    "fixed_on_task_branch": true
   },
-  "latest_deploy_and_repo_comparison": {
-    "latest_nonprod_deploy_run_id": 52098489825,
-    "newer_nonprod_deploy_run_exists": false,
-    "last_successful_nonprod_deploy_run_id": 52054260720,
-    "last_successful_deploy_pair": {
-      "backend_sha": "5f9ac7b7bd98c175c846807ac557bb5977e80bcc",
-      "frontend_sha": "c7601590f5f5774d3cbb5b6e527c80c073c69bd3",
-      "openclaw_gateway_before_configure_peak_bytes": 655601664,
-      "openclaw_gateway_after_configure_peak_bytes": 479510528,
-      "sample_gap_seconds": 93,
-      "steady_service_restart_loop": {}
-    },
-    "current_origin_dev_sha": "5315764898cc80fc6b2aff7c9a87c3c23392d626",
-    "openclaw_or_steady_diff_since_5f9ac7b7_to_51462e21": [],
-    "openclaw_or_steady_diff_since_51462e21_to_origin_dev": [],
-    "in_flight_pr_or_task": null,
-    "checked_open_prs_count": 17,
-    "defect_still_present_on_dev": false,
-    "latest_completed_nonprod_deploy_run_id": 52115169118,
-    "latest_completed_nonprod_deploy": {
-      "run_id": 52115169118,
-      "created_at": "2026-12-27T13:24:28Z",
-      "updated_at": "2026-12-27T14:47:55Z",
-      "conclusion": "success",
-      "backend_sha": "b9672a7477c6f9f4eabbe8cbcb8bbcc8c2ca300a",
-      "frontend_sha": "91e071b93186dc932bc6e6c7d22c42aea69dd845",
-      "openclaw_gateway_before_configure_peak_bytes": 667492352,
-      "openclaw_gateway_after_configure_peak_bytes": 469123072,
-      "sample_gap_seconds": 93,
-      "steady_service_restart_loop": {},
-      "interpretation": "Intermittent load-dependent OOM under 1280m limit; did not fix DEV_MEM_LIMIT_OPENCLAW_GATEWAY."
-    },
-    "latest_queued_nonprod_deploy_run_id": 52143275687,
-    "latest_queued_nonprod_deploy": {
-      "run_id": 52143275687,
-      "created_at": "2026-12-27T17:13:26Z",
-      "status": "queued",
-      "backend_sha": "1c0f69fc9c6f1869e6a21709be0df7bd716d3bf7",
-      "frontend_sha": "91e071b93186dc932bc6e6c7d22c42aea69dd845"
-    },
-    "defect_still_present_on_dev_before_fix": true,
-    "defect_status_note": "DEV_MEM_LIMIT_OPENCLAW_GATEWAY was still 1280m on origin/dev (5315764898cc80fc6b2aff7c9a87c3c23392d626) with no competing open PR; fixed on task/DEV-FIX-0C8804CE2FFDCE85 pending review and merge."
-  },
-  "hosted_storage_budget_measurements": [
-    {
-      "run_id": 51564409221,
-      "created_at": "2026-12-24T10:20:31Z",
-      "relation_to_pr_9317": "before",
-      "limit_bytes": 1342177280,
-      "peak_bytes": 1342185472,
-      "percent": 100.0,
-      "max_events": 14108,
-      "oom_kill": 54,
-      "restarts": 0
-    },
-    {
-      "run_id": 51770675494,
-      "created_at": "2026-12-25T10:29:27Z",
-      "relation_to_pr_9317": "before",
-      "limit_bytes": 1342177280,
-      "peak_bytes": 1342189568,
-      "percent": 100.0,
-      "max_events": 121711,
-      "oom_kill": 7,
-      "restarts": 0
-    },
-    {
-      "run_id": 51905079269,
-      "created_at": "2026-12-26T05:48:19Z",
-      "relation_to_pr_9317": "after",
-      "limit_bytes": 1342177280,
-      "peak_bytes": 1109975040,
-      "peak_mib": 1058.55,
-      "percent": 82.7,
-      "max_events": 0,
-      "oom_kill": 0,
-      "restarts": 0
-    },
-    {
-      "run_id": 51931255798,
-      "created_at": "2026-12-26T09:56:35Z",
-      "relation_to_pr_9317": "after",
-      "limit_bytes": 1342177280,
-      "peak_bytes": 668401664,
-      "peak_mib": 637.44,
-      "percent": 49.8,
-      "max_events": 0,
-      "oom_kill": 0,
-      "restarts": 0
-    },
-    {
-      "run_id": 52093452108,
-      "created_at": "2026-12-27T10:15:12Z",
-      "relation_to_pr_9317": "after",
-      "limit_bytes": 1342177280,
-      "peak_bytes": 1090088960,
-      "peak_mib": 1039.59,
-      "percent": 81.2,
-      "max_events": 0,
-      "oom_kill": 0,
-      "restarts": 0,
-      "host_memory_available_bytes": 18264584192,
-      "host_memory_total_bytes": 33645457408
-    }
-  ],
-  "isolated_reproduction": {
-    "tool": "scripts/disposable_container.py",
-    "image": "mirror.gcr.io/library/python:3.11-slim",
-    "network": "none",
-    "docker_server_version": "29.7.2",
-    "remaining_repro_containers_after_cleanup": 0,
-    "cases": {
-      "case_a_child_cgroup_oom": {
-        "memory_limit": "64m",
-        "child_alloc_bytes": 100663296,
-        "child_rc": -9,
-        "cgroup_memory_events": "low 0 high 0 max 87 oom 1 oom_kill 1 oom_group_kill 0 sock_throttled 0",
-        "cgroup_memory_peak_bytes": 67108864,
-        "sample_1": {
-          "service": "openclaw-gateway",
-          "state": "running",
-          "restart_count": 0,
-          "oom_killed": true
-        },
-        "sample_2": {
-          "service": "openclaw-gateway",
-          "state": "running",
-          "restart_count": 0,
-          "oom_killed": true
-        },
-        "verify_restart_loop_exit_code": 76,
-        "verify_restart_loop_stdout": "{\"sample_gap_seconds\": 94, \"steady_service_restart_loop\": {\"openclaw-gateway\": \"oom-killed\"}}",
-        "verify_restart_loop_stderr": "[dev-artifact] ERROR: steady_service_restart_loop: openclaw-gateway",
-        "matches_run_52098489825_shape": true
-      },
-      "case_b_adequate_headroom_control": {
-        "memory_limit": "256m",
-        "child_alloc_bytes": 100663296,
-        "child_rc": 0,
-        "cgroup_memory_events": "low 0 high 0 max 0 oom 0 oom_kill 0 oom_group_kill 0 sock_throttled 0",
-        "cgroup_memory_peak_bytes": 120123392,
-        "sample_1": {
-          "service": "openclaw-gateway",
-          "state": "running",
-          "restart_count": 0,
-          "oom_killed": false
-        },
-        "sample_2": {
-          "service": "openclaw-gateway",
-          "state": "running",
-          "restart_count": 0,
-          "oom_killed": false
-        },
-        "verify_restart_loop_exit_code": 0,
-        "verify_restart_loop_stdout": "{\"sample_gap_seconds\": 94, \"steady_service_restart_loop\": {}}",
-        "verify_restart_loop_stderr": ""
-      },
-      "case_c_restarting_service_loop": {
-        "restart_policy": "always",
-        "exit_code_in_container": 137,
-        "sample_1": {
-          "service": "openclaw-gateway",
-          "state": "running",
-          "restart_count": 1,
-          "oom_killed": false
-        },
-        "sample_2": {
-          "service": "openclaw-gateway",
-          "state": "restarting",
-          "restart_count": 5,
-          "oom_killed": false
-        },
-        "verify_restart_loop_exit_code": 76,
-        "verify_restart_loop_stdout": "{\"sample_gap_seconds\": 94, \"steady_service_restart_loop\": {\"openclaw-gateway\": \"restarting\"}}",
-        "verify_restart_loop_stderr": "[dev-artifact] ERROR: steady_service_restart_loop: openclaw-gateway"
-      }
-    }
-  },
-  "root_cause_and_proposed_fix": {
-    "defect_kind": "repository_compose_memory_limit_undersized",
-    "summary": "docker-compose.yml:1163 pins DEV_MEM_LIMIT_OPENCLAW_GATEWAY default at 1280m (1342177280 B), originally sized on 2026-11-17 from a 658 MiB peak. Even after PR #9317 (mcp.sessionIdleTtlMs=60000), post-deploy peaks reached 1058.55 MiB (Run 51905079269) and 1039.59 MiB (Run 52093452108), both violating the >=1.5x peak sizing policy (1.5 * 1058.55 = 1587.83 MiB > 1280 MiB). In Run 52098489825, openclaw-gateway hit 800.95 MiB 64s after restart, leaving ~479 MiB headroom; a child-process cgroup OOM killed a child while PID 1 stayed running (restart_count=0, State.OOMKilled=true), failing step 27 with exit 76.",
-    "steady_check_relaxed": false,
-    "proposed_change": {
-      "env_var": "DEV_MEM_LIMIT_OPENCLAW_GATEWAY",
-      "old_default": "1280m",
-      "new_default": "2g",
-      "new_default_mib": 2048,
-      "delta_mib": 768,
-      "ratio_vs_post_pr9317_max_peak": 1.93,
-      "sum_limits_mib_change": "86912 -> 87680 (effective with research replay sizing: 88064 -> 88832 MiB, 2.77x 32086 MiB host)"
-    },
-    "requested_artifacts": [
-      "docker-compose.yml",
-      "docs/deployment/dev-container-memory-budget.md",
-      "docs/deployment/evidence/DEV-COMPOSE-MEMORY-LIMITS-PEAK-SIZED-20261117/evidence.json",
-      "scripts/test_compose_memory_limits.py",
-      "scripts/test_dev_steady_state_rows.py"
-    ],
-    "artifact_overlap_notes": [
-      {
-        "path": "docker-compose.yml",
-        "other_active_tasks": [
-          "SOURCE-RETENTION-ENABLE-ENFORCE-20261226 (todo, Claude)",
-          "PERSONA-TOOL-R1-STATS-MCP-ISOLATION-20261226 (review_approved, Antigravity)"
-        ]
-      }
-    ]
-  },
-  "runtime_budget": {
-    "new_writers_jobs_emitters": false,
-    "manifest_sync_required": false,
-    "memory_ceiling_delta_mib": 768,
-    "notes": "Ceiling only (not reserved); host reported 18264584192 B (17418 MiB) available RAM in Run 52093452108."
-  },
-  "residual_findings": [
-    "paper-signal-producer reached 256.0 MiB / 256.0 MiB (100.0%, max_events=23, oom_kill=0) in Run 52093452108 (2026-12-27) and 255.8 MiB (max_events=3) in Run 51905079269 (2026-12-26); needs anon-vs-page-cache measurement under RC3 WP3.4 before resizing.",
-    "strategy-distillation-worker reached 602.4 MiB / 640.0 MiB (94.1%, oom_kill=0) and source-ingest-scheduler reached 217.1 MiB / 256.0 MiB (84.8%, oom_kill=0) in Run 52093452108; track under RC3 WP3.4 daily memory budget.",
-    "Advisory checks docker_build_cache_cap (prune_timeout_45s, 42302828038 -> 20960737329 B vs 16 GB cap) and persona_agent_model_chain (9_agents_off_chain_unresolved, governance_record_missing) failed as non-blocking advisories in Run 52098489825 (artifact 17974043732)."
-  ],
-  "handoff_for_originating_task": {
-    "task_id": "OPS-MGMT-CROSS-PAGE-INVARIANT-PROBE-20261226",
-    "instruction": "Retain PR #9434 (merge f4272c0db8172c3a1569a8ea9e08d1e9d7375c94) untouched. After DEV-FIX-0C8804CE2FFDCE85 merges to dev and is included in the next dev release cut, resume the hosted verdict for OPS-MGMT-CROSS-PAGE-INVARIANT-PROBE-20261226 on that release."
-  },
-  "base_dev_sha": "5315764898cc80fc6b2aff7c9a87c3c23392d626",
-  "limit": {
-    "service": "openclaw-gateway",
+  "fix_summary": {
     "env_var": "DEV_MEM_LIMIT_OPENCLAW_GATEWAY",
-    "old_limit": "1280m",
-    "old_limit_mib": 1280,
-    "limit": "2g",
-    "limit_mib": 2048,
-    "added_mib": 768,
-    "min_ratio": 1.5,
-    "measured_post_pr9317_max_peak_bytes": 1109975040,
-    "measured_post_pr9317_max_peak_mib": 1058.55,
-    "measured_post_pr9317_run_id": 51905079269,
-    "second_measured_post_pr9317_peak_bytes": 1090088960,
-    "second_measured_post_pr9317_peak_mib": 1039.59,
-    "second_measured_post_pr9317_run_id": 52093452108,
-    "hosted_available_bytes": 18264584192,
-    "hosted_available_mib": 17418.46,
-    "effective_root_sum_limits_mib": 88832,
-    "host_total_mib": 32086,
-    "overcommit_ratio": "2.77x"
-  },
-  "fix_applied": {
-    "summary": "Raised DEV_MEM_LIMIT_OPENCLAW_GATEWAY default in docker-compose.yml from 1280m to 2g (2048 MiB, 1.93x post-PR-#9317 max peak of 1058.55 MiB), updated dev-container-memory-budget.md (effective root sum 88832 MiB = 2.77x host RAM), added compose memory-limit and steady restart-loop regression tests, and kept the historic 2026-11-17 evidence JSON immutable.",
+    "change": "1280m -> 2g (+768 MiB; 1.93x post-PR-#9317 max peak 1058.55 MiB in Run 51905079269; effective root sum 88832 MiB = 2.77x 32086 MiB host)",
     "steady_check_relaxed": false,
     "hosted_mutated": false,
-    "all_compose_occurrences_checked": [
-      "docker-compose.yml (updated 1280m -> 2g)",
-      "docker-compose.staging-full.yml (extends docker-compose.yml, no DEV_MEM_LIMIT_ override, untouched)"
-    ],
-    "modified_files": [
-      "docker-compose.yml",
-      "docs/deployment/dev-container-memory-budget.md",
-      "scripts/test_compose_memory_limits.py",
-      "scripts/test_dev_steady_state_rows.py",
-      "docs/deployment/evidence/DEV-FIX-0C8804CE2FFDCE85/evidence.json",
-      "docs/deployment/evidence/dev-steady-restart-loop/evidence.json"
-    ]
+    "manifest_sync_required": false
   },
-  "verification": {
-    "status": "passed",
-    "recorded_at_utc": "2026-12-27T18:12:25Z",
-    "commands": [
-      {
-        "command": "python3 scripts/dev/provision_python_distribution.py",
-        "exit_code": 0,
-        "result": "provisioned .venv-pantheon/bin/python3 from $PANTHEON_DEPENDENCY_PYTHON"
-      },
-      {
-        "command": ".venv-pantheon/bin/python3 -m pytest -q scripts/test_compose_memory_limits.py scripts/test_dev_steady_state_rows.py scripts/test_current_l12_compose_wiring.py scripts/test_deploy_nonprod_env_parity.py scripts/test_persona_tool_mcp_runtime_compose_contract.py",
-        "exit_code": 0,
-        "result": "58 passed in 15.55s"
-      },
-      {
-        "command": "docker compose -f docker-compose.yml --profile root config --quiet",
-        "exit_code": 0,
-        "result": "valid"
-      },
-      {
-        "command": "docker compose -f docker-compose.yml --profile root config --format json (openclaw-gateway mem_limit)",
-        "exit_code": 0,
-        "result": "2147483648 bytes (2g)"
-      },
-      {
-        "command": "git diff --check",
-        "exit_code": 0,
-        "result": "clean"
-      }
-    ]
+  "isolated_reproduction_summary": "Three disposable-container cases (scripts/disposable_container.py, python:3.11-slim, network=none): 64m child OOM reproduced exit 76 oom-killed (restart_count=0); 256m control exited 0; restart-policy loop exited 76 restarting. 0 containers left.",
+  "residual_findings_summary": "See canonical task evidence for paper-signal-producer (100% peak, max_events=23), strategy-distillation-worker (94.1%), source-ingest-scheduler (84.8%), and non-blocking advisories docker_build_cache_cap / persona_agent_model_chain.",
+  "handoff_for_originating_task": {
+    "task_id": "OPS-MGMT-CROSS-PAGE-INVARIANT-PROBE-20261226",
+    "instruction": "Retain PR #9434 (merge f4272c0db8172c3a1569a8ea9e08d1e9d7375c94) untouched. After DEV-FIX-0C8804CE2FFDCE85 merges to dev and enters the next dev release cut, resume the hosted verdict on that release."
   }
 }
