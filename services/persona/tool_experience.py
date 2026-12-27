@@ -1664,6 +1664,7 @@ def _build_memory_retrieve_url_and_roles(
     default_actor_prefix: str = "reader",
     query: str = "",
     limit: int = 20,
+    read_only: bool = False,
 ) -> tuple[str, tuple[str, ...]]:
     """Build a bounded Memory retrieve URL reusing the canonical role-selection policy."""
     base = str(memory_api_url or "").strip().rstrip("/")
@@ -1686,6 +1687,8 @@ def _build_memory_retrieve_url_and_roles(
         ("tags", TOOL_EXPERIENCE_KIND),
         ("limit", str(max(1, min(int(limit), 50)))),
     ])
+    if read_only is True:
+        params.append(("read_only", "true"))
     if query.strip():
         params.append(("query", query.strip()))
     for role in resolved_roles:
@@ -1702,10 +1705,13 @@ def _validate_memory_retrieve_hits(
     strict_envelope: bool = False,
     expected_scope: str | None = None,
     max_hits: int | None = None,
+    require_read_only: bool = False,
 ) -> list[dict[str, Any]]:
     """Validate Memory retrieve JSON shape and return matching hit entry dicts."""
     if not isinstance(data, Mapping) or "hits" not in data or not isinstance(data.get("hits"), list):
         raise ValueError("memory_response_malformed")
+    if require_read_only and data.get("read_only") is not True:
+        raise ValueError("memory_read_only_unconfirmed")
     hits = data["hits"]
     if strict_envelope:
         raw_count = data.get("count")
@@ -1836,6 +1842,7 @@ def _http_get_memory_retrieve(
     query: str = "",
     limit: int = 20,
     timeout_seconds: float = 5.0,
+    read_only: bool = True,
 ) -> dict[str, Any]:
     """Bounded read-only Memory retrieve helper shared by the probe (zero cache mutations)."""
     base = str(memory_url or "").strip().rstrip("/")
@@ -1863,6 +1870,7 @@ def _http_get_memory_retrieve(
         default_actor_prefix="probe",
         query=query,
         limit=effective_limit,
+        read_only=read_only,
     )
     headers: dict[str, str] = {"Accept": "application/json", "X-Tenant-Id": tenant_id}
     if token:
@@ -1879,14 +1887,16 @@ def _http_get_memory_retrieve(
                 strict_envelope=True,
                 expected_scope=scope,
                 max_hits=effective_limit,
+                require_read_only=read_only,
             )
-        except ValueError:
+        except ValueError as exc:
+            err_code = str(exc) if str(exc) == "memory_read_only_unconfirmed" else "memory_response_malformed"
             return {
                 "ok": False,
                 "status": res["status"],
                 "body": res["body"],
                 "entries": [],
-                "error": "memory_response_malformed",
+                "error": err_code,
                 "resolved_roles": resolved_roles,
             }
     return {
@@ -3920,41 +3930,72 @@ def probe_p3b_tool_experience(
         or _jwt_sub_hint(memory_reader_token)
         or f"probe:{clean_persona}"
     )
-    own_res = _http_get_memory_retrieve(
-        memory_url=m_root,
-        auth_token=memory_reader_token,
-        tenant_id=clean_tenant,
-        scope="persona",
-        actor_id=reader_actor,
-        actor_roles=resolved_roles,
-        session_id="p3b-readonly-probe",
-        persona_id=clean_persona,
-        session_persona_id=clean_persona,
-        limit=effective_limit,
-        timeout_seconds=timeout_seconds,
-    )
-    own_ok = bool(own_res["ok"])
-    own_entries: list[dict[str, Any]] = own_res["entries"]
-    http_statuses["memory_persona"] = own_res["status"]
-    if not own_ok:
-        errors["memory_persona"] = str(own_res["error"] or "memory_persona_error")
 
-    inst_res = _http_get_memory_retrieve(
-        memory_url=m_root,
-        auth_token=memory_reader_token,
-        tenant_id=clean_tenant,
-        scope="institutional",
-        actor_id=reader_actor,
-        actor_roles=resolved_roles,
-        session_id="p3b-readonly-probe-inst",
-        limit=effective_limit,
-        timeout_seconds=timeout_seconds,
+    health_res = _safe_http_get_json(
+        f"{m_root}/api/memory/health",
+        {"Accept": "application/json"},
+        timeout_seconds,
     )
-    inst_ok = bool(inst_res["ok"])
-    inst_entries: list[dict[str, Any]] = inst_res["entries"]
-    http_statuses["memory_institutional"] = inst_res["status"]
-    if not inst_ok:
-        errors["memory_institutional"] = str(inst_res["error"] or "memory_institutional_error")
+    http_statuses["memory_health"] = health_res["status"]
+    health_body = health_res["body"]
+    health_caps = health_body.get("capabilities") if isinstance(health_body, Mapping) else None
+    memory_read_only_supported = bool(
+        health_res["ok"]
+        and isinstance(health_body, Mapping)
+        and health_body.get("service") == "memory"
+        and isinstance(health_caps, Mapping)
+        and health_caps.get("retrieve_read_only") is True
+    )
+    if not memory_read_only_supported:
+        errors["memory_health"] = (
+            str(health_res["error"] or "memory_health_error")
+            if not health_res["ok"]
+            else "memory_read_only_retrieve_unsupported"
+        )
+        own_ok = False
+        own_entries: list[dict[str, Any]] = []
+        inst_ok = False
+        inst_entries: list[dict[str, Any]] = []
+        errors["memory_persona"] = "memory_read_only_retrieve_unsupported"
+        errors["memory_institutional"] = "memory_read_only_retrieve_unsupported"
+    else:
+        own_res = _http_get_memory_retrieve(
+            memory_url=m_root,
+            auth_token=memory_reader_token,
+            tenant_id=clean_tenant,
+            scope="persona",
+            actor_id=reader_actor,
+            actor_roles=resolved_roles,
+            session_id="p3b-readonly-probe",
+            persona_id=clean_persona,
+            session_persona_id=clean_persona,
+            limit=effective_limit,
+            timeout_seconds=timeout_seconds,
+            read_only=True,
+        )
+        own_ok = bool(own_res["ok"])
+        own_entries = own_res["entries"]
+        http_statuses["memory_persona"] = own_res["status"]
+        if not own_ok:
+            errors["memory_persona"] = str(own_res["error"] or "memory_persona_error")
+
+        inst_res = _http_get_memory_retrieve(
+            memory_url=m_root,
+            auth_token=memory_reader_token,
+            tenant_id=clean_tenant,
+            scope="institutional",
+            actor_id=reader_actor,
+            actor_roles=resolved_roles,
+            session_id="p3b-readonly-probe-inst",
+            limit=effective_limit,
+            timeout_seconds=timeout_seconds,
+            read_only=True,
+        )
+        inst_ok = bool(inst_res["ok"])
+        inst_entries = inst_res["entries"]
+        http_statuses["memory_institutional"] = inst_res["status"]
+        if not inst_ok:
+            errors["memory_institutional"] = str(inst_res["error"] or "memory_institutional_error")
 
     now_dt = _utc_now()
     seen_own_memory_ids: set[str] = set()
@@ -4075,6 +4116,7 @@ def probe_p3b_tool_experience(
 
     checks: dict[str, bool] = {
         "persona_tool_experiences_readback_ok": pe_ok,
+        "memory_read_only_retrieve_supported": memory_read_only_supported,
         "independent_memory_readback_ok": own_ok,
         "all_entries_persona_private": all_private,
         "owner_memory_receipt_cross_verified": cross_verified,
@@ -4087,6 +4129,9 @@ def probe_p3b_tool_experience(
         if not clean_other or clean_other == clean_persona:
             checks["cross_persona_recall_denied"] = False
             errors["memory_cross_persona"] = "other_persona_id_must_differ"
+        elif not memory_read_only_supported:
+            checks["cross_persona_recall_denied"] = False
+            errors["memory_cross_persona"] = "memory_read_only_retrieve_unsupported"
         else:
             cross_token = str(other_persona_token or "").strip() or str(memory_reader_token or "").strip()
             cross_actor = _jwt_sub_hint(cross_token) or clean_other
@@ -4104,6 +4149,7 @@ def probe_p3b_tool_experience(
                 session_persona_id=clean_other,
                 default_actor_prefix="probe",
                 limit=effective_limit,
+                read_only=True,
             )
             cross_res = _safe_http_get_json(cross_url, cross_headers, timeout_seconds)
             http_statuses["memory_cross_persona"] = cross_res["status"]
