@@ -46,6 +46,7 @@ from services.incident.incident import (
     ORPHAN_RECOVERED_RESOLUTION_REASON,
     Postmortem,
     PostmortemStatus,
+    PostmortemTransitionError,
     _merge_summary,
     build_incident_timeline,
     canonical_monitor_agent_finding_key,
@@ -514,9 +515,29 @@ class TestIncidentStore(unittest.TestCase):
     def test_update_postmortem_status_to_published_sets_published_at(self):
         self.store.create_incident(_make_incident())
         self.store.create_postmortem(_make_postmortem())
+        self.store.update_postmortem_status("pm-001", "review")
+        self.store.update_postmortem_status("pm-001", "approved")
         updated = self.store.update_postmortem_status("pm-001", "published")
         self.assertIsNotNone(updated.published_at)
         self.assertEqual(updated.status, "published")
+
+    def test_postmortem_status_only_moves_one_step_forward(self):
+        self.store.create_incident(_make_incident())
+        self.store.create_postmortem(_make_postmortem())
+        steps = ("draft", "review", "approved", "published")
+        for index, current in enumerate(steps):
+            allowed = steps[index + 1] if index + 1 < len(steps) else current
+            for target in steps:
+                if target == allowed:
+                    continue
+                with self.assertRaises(PostmortemTransitionError, msg=f"{current}->{target}"):
+                    self.store.update_postmortem_status("pm-001", target)
+                self.assertEqual(self.store.get_postmortem("pm-001").status, current)
+            entry = {"ts": "2026-12-26T00:00:00Z", "actor": "synthetic", "description": allowed}
+            self.store.update_postmortem_status("pm-001", allowed, timeline_entry=entry)
+        # The publish replay above is a no-op and adds no entry.
+        timeline = self.store.get_postmortem("pm-001").timeline
+        self.assertEqual([e["description"] for e in timeline], list(steps[1:]))
 
     def test_link_evolution_decision(self):
         self.store.create_incident(_make_incident())

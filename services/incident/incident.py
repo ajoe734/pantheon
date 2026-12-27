@@ -83,6 +83,15 @@ class PostmortemStatus(str, Enum):
     PUBLISHED = "published"
 
 
+# The only forward step allowed from each status. A published postmortem is terminal;
+# published -> published is an idempotent replay, every other move is out of order.
+POSTMORTEM_NEXT_STATUS = {
+    PostmortemStatus.DRAFT.value: PostmortemStatus.REVIEW.value,
+    PostmortemStatus.REVIEW.value: PostmortemStatus.APPROVED.value,
+    PostmortemStatus.APPROVED.value: PostmortemStatus.PUBLISHED.value,
+}
+
+
 # ---------------------------------------------------------------------------
 # IncidentCase
 # ---------------------------------------------------------------------------
@@ -93,6 +102,29 @@ class IncidentError(ValueError):
 
 class IncidentConcurrencyError(IncidentError):
     """Raised when a guarded mutation loses a durable compare-and-set race."""
+
+
+class PostmortemTransitionError(IncidentError):
+    """Raised when a postmortem status change skips or reverses the lifecycle."""
+
+
+def check_postmortem_transition(current: str, new_status: str) -> None:
+    """Raise unless ``current`` -> ``new_status`` is the next step or a publish replay."""
+    try:
+        PostmortemStatus(new_status)
+    except ValueError:
+        raise IncidentError(f"Invalid postmortem status: {new_status!r}")
+    published = PostmortemStatus.PUBLISHED.value
+    if current == published:
+        if new_status != published:
+            raise PostmortemTransitionError(
+                f"Postmortem is published and cannot transition to {new_status}"
+            )
+    elif POSTMORTEM_NEXT_STATUS.get(current) != new_status:
+        raise PostmortemTransitionError(
+            f"Postmortem cannot transition from {current} to {new_status}; "
+            f"the only allowed next status is {POSTMORTEM_NEXT_STATUS.get(current)}"
+        )
 
 
 def _serialized_store_read(method):
@@ -1994,7 +2026,13 @@ class IncidentStore:
         published_event_id: Optional[str] = None,
         expected_snapshot: Optional[Mapping[str, Any]] = None,
         expected_incident_snapshot: Optional[Mapping[str, Any]] = None,
+        timeline_entry: Optional[Mapping[str, Any]] = None,
     ) -> Postmortem:
+        """Move a Postmortem one lifecycle step.
+
+        ``timeline_entry`` records who made the change; it is stored on the record's
+        timeline in the same compare-and-set write as the new status.
+        """
         pm = self.require_postmortem(postmortem_id)
         if expected_snapshot is not None and pm.to_dict() != dict(expected_snapshot):
             raise IncidentConcurrencyError(
@@ -2010,16 +2048,9 @@ class IncidentStore:
                 "Parent IncidentCase changed concurrently before postmortem status transition: "
                 f"{pm.incident_id}"
             )
-        try:
-            PostmortemStatus(new_status)
-        except ValueError:
-            raise IncidentError(f"Invalid postmortem status: {new_status!r}")
+        check_postmortem_transition(pm.status, new_status)
 
         if pm.status == PostmortemStatus.PUBLISHED.value:
-            if new_status != PostmortemStatus.PUBLISHED.value:
-                raise IncidentError(
-                    f"Postmortem is published and cannot transition to {new_status}"
-                )
             if published_event_id and published_event_id != pm.published_event_id:
                 raise IncidentError(
                     "Published Postmortem cannot be republished with a different event identity"
@@ -2035,6 +2066,8 @@ class IncidentStore:
             updates["published_at"] = published_at or _utc_now()
             if published_event_id:
                 updates["published_event_id"] = published_event_id
+        if timeline_entry is not None:
+            updates["timeline"] = [*pm.timeline, dict(timeline_entry)]
 
         updated = Postmortem(**{**pm.to_dict(), **updates})
         errors = validate_postmortem(updated)
