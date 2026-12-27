@@ -178,14 +178,25 @@ def _write_measurements():
     _dump_measured()
 
 
+@pytest.fixture(scope="module")
+def journal_copy(hosted, tmp_path_factory):
+    """Decode the journal once, before the replacement test modifies its copy."""
+    path = tmp_path_factory.mktemp("journal-copy") / hosted.journal.name
+    shutil.copyfile(hosted.journal, path)
+    store = LatestMarketSnapshotStore(path, store_mode="journal", compact_min_bytes=10**12)
+    # get() returns frozen snapshots. The parity test only reads these original
+    # values, independent of test order. SQLite still seeds from the pristine file.
+    originals = {key: store.get(key[0]) for key in hosted.expected}
+    return store, originals
+
+
 # ---- 1. reproduction on the journal ------------------------------------------------------------------
 
 
-def test_journal_reproduction_line_size_growth_and_compaction_block(hosted, tmp_path):
+def test_journal_reproduction_line_size_growth_and_compaction_block(journal_copy):
     """Acceptance 1: size of one 60-close line, file before/after one full day of replacements, lock time."""
-    path = tmp_path / hosted.journal.name
-    shutil.copyfile(hosted.journal, path)
-    store = LatestMarketSnapshotStore(path, store_mode="journal", compact_min_bytes=10**12)
+    store, _ = journal_copy
+    path = store.path
     sample = _snapshot(0)
     line_bytes = len(rs.LatestMarketSnapshotStore._envelope_line(sample.to_dict()).encode()) + 1
     record_bytes = len(rs._snapshot_row(sample)[1])
@@ -222,14 +233,14 @@ def test_journal_reproduction_line_size_growth_and_compaction_block(hosted, tmp_
 # ---- 2. equality with the journal on every key --------------------------------------------------------
 
 
-def test_every_key_of_the_hosted_shaped_copy_equals_the_journal(hosted, sqlite_copy):
-    journal_store = LatestMarketSnapshotStore(hosted.journal, store_mode="journal", compact_min_bytes=10**12)
+def test_every_key_of_the_hosted_shaped_copy_equals_the_journal(hosted, journal_copy, sqlite_copy):
+    _, originals = journal_copy
     sql = sqlite_copy.store
     assert sql.snapshot_current_stats()["record_count"] == HOSTED_KEYS
     mismatches = 0
     for (symbol, dataset), (closes, snapshot_id) in hosted.expected.items():
         stored = sql.get(symbol)
-        jrnl = journal_store.get(symbol)
+        jrnl = originals[symbol, dataset]
         same = (
             stored.closes == jrnl.closes == closes
             and stored.points == jrnl.points
