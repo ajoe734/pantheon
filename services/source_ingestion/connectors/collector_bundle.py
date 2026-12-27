@@ -497,10 +497,17 @@ _COMPONENT_BLOCKED: OrderedDict[tuple, tuple[int, bool]] = OrderedDict()  # (tur
 _COMPONENT_SEALED: OrderedDict[str, tuple] = OrderedDict()  # file stats of caches last hashed as intact
 _COMPONENT_KEYS = 1500
 _COMPONENT_LOCK = threading.Lock()
-# (run file, size, mtime_ns) -> cache directories its rows name; one entry per stored run file.
-_COMPONENT_CITATIONS: "OrderedDict[tuple, frozenset[str]]" = OrderedDict()
-# (run file, ino, size, mtime_ns, ctime_ns) -> sha256 of sorted item hashes, or None if damaged/cut-off.
-_COMPONENT_RUN_DIGESTS: "OrderedDict[tuple, str | None]" = OrderedDict()
+# (run file, ino, size, mtime_ns, ctime_ns) -> ((rel_file_posix, expected_sha), ...).
+_COMPONENT_CITATIONS: "OrderedDict[tuple, frozenset[tuple[str, str]]]" = OrderedDict()
+# (run file, ino, size, mtime_ns, ctime_ns) -> sha256 of sorted canonical row digests.
+_COMPONENT_RUN_DIGESTS: "OrderedDict[tuple, str]" = OrderedDict()
+# (manifest path, ino, size, mtime_ns, ctime_ns) -> {raw_filename: content_sha256}.
+_COMPONENT_MANIFEST_ITEMS: "OrderedDict[tuple, dict[str, str]]" = OrderedDict()
+_UNSEALED_RECOVERY_INDEX: ContextVar[tuple[Path, dict[str, tuple[str, Mapping[str, Any]]]] | None] = ContextVar(
+    "collector_unsealed_recovery_index", default=None
+)
+_TWSE_COMPONENT_VENUES = frozenset({"TW", "TWSE"})
+_NON_TWSE_COMPONENT_VENUES = frozenset({"TWO", "TPEX"})
 VOLUME_COMPONENTS_LOCK = "volume-components.lock"
 VOLUME_COMPONENTS_PRUNING_PREFIX = ".pruning-"
 VOLUME_COMPONENTS_PARTLY_PRUNED = ".partly-pruned"  # marks a restored cache that lacks files
@@ -588,9 +595,47 @@ def _held_codes(symbols: Sequence[str]) -> tuple[str, ...]:
 
 
 def _intraday_symbol_codes() -> tuple[str, ...]:
-    """Bare codes of the 1-minute capture list, capped like the capture itself; empty = unavailable."""
-    symbols = dict.fromkeys(s.strip() for s in os.environ.get(VOLUME_COMPONENT_SYMBOLS_ENV, "").split(",") if s.strip())
-    return _held_codes(list(symbols)[:INTRADAY_MINUTE_MAX_SYMBOLS_PER_SESSION])
+    """Validated bare TWSE codes of the 1-minute capture list, capped like the capture itself.
+
+    Bare codes and ``.TW``/``.TWSE`` are kept; ``.TWO``/``.TPEX`` are valid non-TWSE entries and
+    are skipped so TWSE component rows are never stored for them. Empty suffixes (e.g. ``2330.``)
+    and unknown or multi-dot suffixes reject the whole list (returning ``()``).
+    """
+    raw_tokens = list(dict.fromkeys(
+        s.strip() for s in os.environ.get(VOLUME_COMPONENT_SYMBOLS_ENV, "").split(",") if s.strip()
+    ))
+    if not raw_tokens:
+        return ()
+    for raw in raw_tokens:
+        code, sep, venue = raw.upper().partition(".")
+        if _COMPONENT_SYMBOL_RE.fullmatch(code) is None:
+            return ()
+        if sep and (not venue or (venue not in _TWSE_COMPONENT_VENUES and venue not in _NON_TWSE_COMPONENT_VENUES)):
+            return ()
+    codes: list[str] = []
+    for raw in raw_tokens[:INTRADAY_MINUTE_MAX_SYMBOLS_PER_SESSION]:
+        code, sep, venue = raw.upper().partition(".")
+        if not sep or venue in _TWSE_COMPONENT_VENUES:
+            codes.append(code)
+    return tuple(sorted(set(codes)))
+
+
+def resolve_component_raw_uri(root: Path, raw_uri: Any) -> tuple[Path, PurePosixPath] | None:
+    """Resolve a relative ``raw_uri`` strictly inside ``root``; return ``(abs_path, rel_posix)`` or None."""
+    if not isinstance(raw_uri, str) or not raw_uri.strip() or "\x00" in raw_uri:
+        return None
+    posix = PurePosixPath(raw_uri)
+    if posix.is_absolute():
+        return None
+    try:
+        root_resolved = root.resolve()
+        target = (root_resolved / posix).resolve()
+        rel = PurePosixPath(target.relative_to(root_resolved).as_posix())
+    except (OSError, ValueError):
+        return None
+    if len(rel.parts) < 2:
+        return None
+    return target, rel
 
 
 def volume_component_partitions(root: Path) -> list[Path]:
@@ -600,7 +645,7 @@ def volume_component_partitions(root: Path) -> list[Path]:
 
 
 def volume_component_bundles(root: Path) -> list[Path]:
-    """Cached component bundles, oldest first."""
+    """Cached component bundles ordered by directory name (not verified cursor order)."""
     return sorted(root.glob(f"raw/*/tw_price_daily/date=*/bundle-{VOLUME_COMPONENT_RUN_PREFIX}*"),
                   key=lambda p: (p.parent.name, p.name))
 
@@ -684,6 +729,37 @@ def sealed_component_cache(bundle: Path, *, source_id: str | None = VOLUME_COMPO
         return False
 
 
+def sealed_component_cache_cursor_key(
+    bundle: Path,
+    *,
+    source_id: str | None = VOLUME_COMPONENT_SOURCE_ID,
+    connector_id: str | None = VOLUME_COMPONENT_SOURCE_ID,
+) -> tuple[datetime, str] | None:
+    """Verified ``(finished_at_utc, run_id)`` cursor key for a sealed cache, or None if unverified."""
+    if not sealed_component_cache(bundle, source_id=source_id, connector_id=connector_id):
+        return None
+    try:
+        receipt = json.loads((bundle / "persisted_boundary.json").read_bytes())
+        cursor = receipt["cursor"]
+        parsed = _parse_component_cursor(cursor)
+        _, _, run_id = cursor.partition("#")
+        return parsed, run_id
+    except (OSError, ValueError, KeyError, TypeError, AttributeError, SourceEvidenceError):
+        return None
+
+
+def newest_sealed_component_cache(root: Path, bundles: Sequence[Path] | None = None) -> Path | None:
+    """Return the sealed component cache with the greatest verified full cursor, or None."""
+    candidates: list[tuple[tuple[datetime, str], Path]] = []
+    for bundle in (bundles if bundles is not None else volume_component_bundles(root)):
+        cursor_key = sealed_component_cache_cursor_key(bundle)
+        if cursor_key is not None:
+            candidates.append((cursor_key, bundle))
+    if not candidates:
+        return None
+    return max(candidates, key=lambda pair: pair[0])[1]
+
+
 def _manifest_sha(manifest: Mapping[str, Any]) -> str:
     return _sha256(json.dumps(dict(manifest), sort_keys=True).encode())
 
@@ -709,74 +785,395 @@ def _still_sealed(cache: Path, source_id: str, connector_id: str) -> bool:
     return True
 
 
-def _cited_component_caches(root: Path, prefix: str) -> tuple[set[str], int]:
-    """Cache directories under ``prefix`` that the ``raw_uri`` of a stored row names, newest days first.
+def _read_cache_manifest_items(
+    cache_dir: Path,
+    *,
+    source_id: str = VOLUME_COMPONENT_SOURCE_ID,
+    connector_id: str = VOLUME_COMPONENT_SOURCE_ID,
+    manifest_memo: dict[Path, dict[str, str] | None] | None = None,
+    read_counter: list[int] | None = None,
+    use_global_cache: bool = False,
+) -> dict[str, str] | None:
+    """Validate ``cache_dir/manifest.json`` and return ``{raw_filename: content_sha256}``, or None."""
+    if manifest_memo is not None and cache_dir in manifest_memo:
+        return manifest_memo[cache_dir]
+    manifest_path = cache_dir / "manifest.json"
+    result: dict[str, str] | None = None
+    stat_key: tuple | None = None
+    try:
+        if use_global_cache:
+            st = manifest_path.stat()
+            stat_key = (str(manifest_path), st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns)
+            with _COMPONENT_LOCK:
+                cached_items = _COMPONENT_MANIFEST_ITEMS.get(stat_key)
+                if cached_items is not None:
+                    _COMPONENT_MANIFEST_ITEMS.move_to_end(stat_key)
+                    if manifest_memo is not None:
+                        manifest_memo[cache_dir] = cached_items
+                    return cached_items
+        data = manifest_path.read_bytes()
+        if read_counter is not None:
+            read_counter[0] += len(data)
+        manifest = json.loads(data)
+        items = manifest.get("items") if isinstance(manifest, Mapping) else None
+        run_id = cache_dir.name.removeprefix("bundle-")
+        if (
+            isinstance(manifest, Mapping)
+            and isinstance(items, list)
+            and manifest.get("source_id") == source_id
+            and manifest.get("run_id") == run_id
+            and manifest.get("cache_connector_id", connector_id) == connector_id
+        ):
+            mapping: dict[str, str] = {}
+            valid = True
+            for item in items:
+                if not isinstance(item, Mapping):
+                    valid = False
+                    break
+                raw_path = item.get("raw_path")
+                content_sha = item.get("content_sha256")
+                if (
+                    not isinstance(raw_path, str) or not raw_path.strip()
+                    or not isinstance(content_sha, str)
+                    or _COMPONENT_SHA256_RE.fullmatch(content_sha.lower()) is None
+                ):
+                    valid = False
+                    break
+                mapping[PurePosixPath(raw_path).name] = content_sha.lower()
+            if valid:
+                result = mapping
+    except (OSError, ValueError, TypeError, AttributeError):
+        result = None
+    if result is not None and use_global_cache and stat_key is not None:
+        with _COMPONENT_LOCK:
+            _COMPONENT_MANIFEST_ITEMS[stat_key] = result
+            while len(_COMPONENT_MANIFEST_ITEMS) > VOLUME_COMPONENTS_MAX_BUNDLES:
+                _COMPONENT_MANIFEST_ITEMS.popitem(last=False)
+    if manifest_memo is not None:
+        manifest_memo[cache_dir] = result
+    return result
 
-    A run file is read again only after it changed, and one call reads a bounded number of bytes.
-    The second value counts the run files whose references are not known yet: over that budget or
-    unreadable.
+
+def _unsealed_bundle_index(
+    bundle: "VerifiedBundle | None", cache_dir: Path | None
+) -> tuple[Path, dict[str, tuple[str, Mapping[str, Any]]]] | None:
+    """Build ``(resolved_cache_dir, {raw_name: (sha256, producer_row)})`` for an unsealed recovery."""
+    if bundle is None or cache_dir is None:
+        return None
+    try:
+        resolved_dir = cache_dir.resolve()
+    except OSError:
+        return None
+    index: dict[str, tuple[str, Mapping[str, Any]]] = {}
+    for row in bundle.items:
+        item_id = str(row.get("id") or "").strip()
+        mi = bundle.manifest_items.get(item_id)
+        if not isinstance(mi, Mapping):
+            continue
+        raw_path = mi.get("raw_path")
+        sha = mi.get("content_sha256")
+        if isinstance(raw_path, str) and isinstance(sha, str):
+            index[PurePosixPath(raw_path).name] = (sha.lower(), row)
+    return resolved_dir, index
+
+
+def _check_cited_cache_entry(
+    root: Path,
+    rel_file: str,
+    expected_sha: str,
+    *,
+    source_id: str = VOLUME_COMPONENT_SOURCE_ID,
+    connector_id: str = VOLUME_COMPONENT_SOURCE_ID,
+    manifest_memo: dict[Path, dict[str, str] | None] | None = None,
+    raw_file_memo: dict[Path, tuple[str, Mapping[str, Any]] | None] | None = None,
+    read_counter: list[int] | None = None,
+) -> bool:
+    """Verify one cited cache file against its cache manifest and bytes (fast path for sealed caches)."""
+    cache_file = root / PurePosixPath(rel_file)
+    cache_dir = cache_file.parent
+    if _still_sealed(cache_dir, source_id, connector_id):
+        manifest_items = _read_cache_manifest_items(
+            cache_dir,
+            source_id=source_id,
+            connector_id=connector_id,
+            manifest_memo=manifest_memo,
+            read_counter=None,  # sealed manifest lookup is stat-cached; must not starve cold scan continuation
+            use_global_cache=True,
+        )
+        return manifest_items is not None and manifest_items.get(cache_file.name) == expected_sha
+    if not cache_file.is_file():
+        return False
+    manifest_items = _read_cache_manifest_items(
+        cache_dir,
+        source_id=source_id,
+        connector_id=connector_id,
+        manifest_memo=manifest_memo,
+        read_counter=read_counter,
+    )
+    if manifest_items is None or manifest_items.get(cache_file.name) != expected_sha:
+        return False
+    cached_entry: tuple[str, Mapping[str, Any]] | None
+    if raw_file_memo is not None and cache_file in raw_file_memo:
+        cached_entry = raw_file_memo[cache_file]
+    else:
+        try:
+            raw_bytes = cache_file.read_bytes()
+            if read_counter is not None:
+                read_counter[0] += len(raw_bytes)
+            parsed = json.loads(raw_bytes)
+            cached_entry = (_sha256(raw_bytes), parsed) if isinstance(parsed, Mapping) else None
+        except (OSError, ValueError, TypeError):
+            cached_entry = None
+        if raw_file_memo is not None:
+            raw_file_memo[cache_file] = cached_entry
+    return cached_entry is not None and cached_entry[0] == expected_sha
+
+
+def _cited_component_caches(root: Path, prefix: str) -> tuple[set[str], int]:
+    """Compatibility wrapper returning ``(missing_cache_names, unchecked_count)``."""
+    missing, unchecked, _ = _inspect_component_runs(root, prefix)
+    return missing, unchecked
+
+
+def _parse_component_lines_for_inspect(
+    data: bytes,
+    *,
+    root: Path,
+    prefix: str,
+    manifest_memo: dict[Path, dict[str, str] | None],
+    raw_file_memo: dict[Path, tuple[str, Mapping[str, Any]] | None],
+    read_counter: list[int],
+    collect_citations: bool,
+) -> tuple[str | None, frozenset[tuple[str, str]], bool, set[str]]:
+    """Parse and validate every line of a component run file in one pass.
+
+    Returns ``(digest_or_none, citations, parse_unreadable, missing_cache_names)``.
     """
-    cited: set[str] = set()
-    unknown = read = 0
-    base = root / "normalized" / VOLUME_COMPONENT_DATASET
-    for path in sorted(base.glob("date=*/*"), key=lambda p: p.parent.name, reverse=True):
-        if not path.name.endswith((".jsonl", ".jsonl.gz")):
+    if not data or not data.endswith(b"\n"):
+        return None, frozenset(), True, set()
+    digests: list[str] = []
+    citations: set[tuple[str, str]] = set()
+    missing_caches: set[str] = set()
+    parse_unreadable = False
+    valid = True
+    for line in data.splitlines():
+        try:
+            rec = json.loads(line)
+        except ValueError:
+            parse_unreadable = True
+            valid = False
+            continue
+        if not isinstance(rec, Mapping):
+            parse_unreadable = True
+            valid = False
+            continue
+        meta = rec.get("metadata")
+        if not isinstance(meta, Mapping):
+            parse_unreadable = True
+            valid = False
+            continue
+        raw_uri = meta.get("raw_uri")
+        resolved = resolve_component_raw_uri(root, raw_uri) if raw_uri is not None else None
+        if raw_uri is not None and resolved is None:
+            parse_unreadable = True
+            valid = False
+            continue
+        validated = _validated_component_meta(
+            meta,
+            root=root,
+            manifest_memo=manifest_memo,
+            raw_file_memo=raw_file_memo,
+            read_counter=read_counter,
+        )
+        if validated is None:
+            valid = False
+            if resolved is not None and collect_citations:
+                cache_file, rel_uri = resolved
+                if rel_uri.as_posix().startswith(prefix) and not cache_file.is_file():
+                    missing_caches.add(rel_uri.parent.name)
+                elif rel_uri.as_posix().startswith(prefix):
+                    norm_row = meta.get("normalized_row")
+                    sha = norm_row.get("item_content_sha256") if isinstance(norm_row, Mapping) else None
+                    if isinstance(sha, str) and _COMPONENT_SHA256_RE.fullmatch(sha) is not None:
+                        manifest_items = _read_cache_manifest_items(
+                            cache_file.parent, manifest_memo=manifest_memo, read_counter=read_counter)
+                        if manifest_items is None or manifest_items.get(cache_file.name) != sha:
+                            missing_caches.add(rel_uri.parent.name)
+            continue
+        sha, content_digest = validated
+        digests.append(content_digest)
+        if resolved is not None and collect_citations:
+            citations.add((resolved[1].as_posix(), sha))
+    if not valid:
+        return None, frozenset(), parse_unreadable, missing_caches
+    digest = _sha256("\n".join(sorted(digests)).encode("utf-8"))
+    return digest, frozenset(citations), False, missing_caches
+
+
+def _inspect_component_runs(
+    root: Path,
+    prefix: str,
+    *,
+    source_id: str = VOLUME_COMPONENT_SOURCE_ID,
+    connector_id: str = VOLUME_COMPONENT_SOURCE_ID,
+    max_bytes: int | None = None,
+) -> tuple[set[str], int, set[str]]:
+    """Unified bounded scan for cited caches, unchecked run files, and damaged/mismatched runs.
+
+    Returns ``(missing_caches, unchecked_count, damaged_run_keys)``. Cold/changed run pairs read
+    at most one normalized + one raw file per pair until ``read_counter >= budget``; remaining
+    pairs are counted in ``unchecked_count`` without calling ``Path.read_bytes()`` and continue on
+    subsequent pulls.
+    """
+    runs: dict[tuple[str, str], dict[str, Path]] = {}
+    for layer, pattern in (
+        ("raw", f"raw/*/{VOLUME_COMPONENT_DATASET}/date=*/*"),
+        ("normalized", f"normalized/{VOLUME_COMPONENT_DATASET}/date=*/*"),
+    ):
+        for path in root.glob(pattern):
+            run = _component_run_id(path.name)
+            if run is not None:
+                day = path.parent.name.removeprefix("date=")
+                runs.setdefault((day, run), {})[layer] = path
+    budget = VOLUME_COMPONENTS_REFERENCE_SCAN_BYTES if max_bytes is None else max_bytes
+    missing_caches: set[str] = set()
+    damaged_runs: set[str] = set()
+    unchecked = 0
+    read_counter = [0]
+    manifest_memo: dict[Path, dict[str, str] | None] = {}
+    raw_file_memo: dict[Path, tuple[str, Mapping[str, Any]] | None] = {}
+
+    for (day, run), files in sorted(runs.items(), reverse=True):
+        raw_path = files.get("raw")
+        norm_path = files.get("normalized")
+        try:
+            raw_st = raw_path.stat() if raw_path is not None else None
+        except FileNotFoundError:
+            raw_path, raw_st = None, None
+        except OSError:
+            unchecked += 1
+            damaged_runs.add(f"{day}/{run}")
             continue
         try:
-            st = path.stat()
-            key = (str(path), st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns)
-            found = None
-            if time.time_ns() - st.st_mtime_ns >= _COMPONENT_RUN_CACHE_GRACE_NS:
-                with _COMPONENT_LOCK:
-                    found = _COMPONENT_CITATIONS.get(key)
-            if found is None:
-                if read >= VOLUME_COMPONENTS_REFERENCE_SCAN_BYTES:
-                    unknown += 1
-                    continue
-                data = path.read_bytes()
-                if path.suffix == ".gz":
-                    data = gzip.decompress(data)
-                read += len(data)
-                # A line a writer has not finished yet is read once the file has grown.
-                uris: list[str] = []
-                bad_line = False
-                for line in data[:data.rfind(b"\n") + 1].splitlines():
-                    try:
-                        rec = json.loads(line)
-                    except ValueError:
-                        bad_line = True
-                        continue
-                    if not isinstance(rec, Mapping):
-                        bad_line = True
-                        continue
-                    meta = rec.get("metadata") if "metadata" in rec else {}
-                    if not isinstance(meta, Mapping):
-                        bad_line = True
-                        continue
-                    uri = meta.get("raw_uri")
-                    if uri is None:
-                        continue
-                    if not isinstance(uri, str):
-                        bad_line = True
-                        continue
-                    if uri.strip():
-                        uris.append(uri)
-                found = frozenset(PurePosixPath(uri).parent.as_posix() for uri in uris)
-                if bad_line:
-                    unknown += 1
-                elif time.time_ns() - st.st_mtime_ns >= _COMPONENT_RUN_CACHE_GRACE_NS:
-                    with _COMPONENT_LOCK:
-                        _COMPONENT_CITATIONS[key] = found
-                        while len(_COMPONENT_CITATIONS) > VOLUME_COMPONENTS_MAX_RUN_FILES:
-                            _COMPONENT_CITATIONS.popitem(last=False)
+            norm_st = norm_path.stat() if norm_path is not None else None
         except FileNotFoundError:
-            continue  # removed by retention since the listing
-        except (OSError, EOFError, ValueError, AttributeError, zlib.error) as exc:
-            logger.error("volume components run file %s cannot be read: %s", path, exc)
-            unknown += 1
+            norm_path, norm_st = None, None
+        except OSError:
+            unchecked += 1
+            damaged_runs.add(f"{day}/{run}")
             continue
-        cited.update(uri for uri in found if uri.startswith(prefix))
-    return cited, unknown
+        if raw_path is None and norm_path is None:
+            continue
+        if norm_path is None:
+            damaged_runs.add(f"{day}/{run}")
+            continue
+
+        norm_key = (str(norm_path), norm_st.st_ino, norm_st.st_size, norm_st.st_mtime_ns, norm_st.st_ctime_ns)
+        raw_key = (
+            (str(raw_path), raw_st.st_ino, raw_st.st_size, raw_st.st_mtime_ns, raw_st.st_ctime_ns)
+            if raw_path is not None and raw_st is not None
+            else None
+        )
+        with _COMPONENT_LOCK:
+            norm_digest = _COMPONENT_RUN_DIGESTS.get(norm_key)
+            norm_citations = _COMPONENT_CITATIONS.get(norm_key)
+            raw_digest = _COMPONENT_RUN_DIGESTS.get(raw_key) if raw_key is not None else None
+
+        warm = (
+            norm_digest is not None
+            and norm_citations is not None
+            and (raw_key is None or raw_digest is not None)
+        )
+        if warm:
+            if raw_key is not None and raw_digest != norm_digest:
+                damaged_runs.add(f"{day}/{run}")
+            citations_ok = True
+            for rel_file, expected_sha in norm_citations:
+                if not _check_cited_cache_entry(
+                    root,
+                    rel_file,
+                    expected_sha,
+                    source_id=source_id,
+                    connector_id=connector_id,
+                    manifest_memo=manifest_memo,
+                    raw_file_memo=raw_file_memo,
+                    read_counter=read_counter,
+                ):
+                    citations_ok = False
+                    if rel_file.startswith(prefix):
+                        missing_caches.add(PurePosixPath(rel_file).parent.name)
+            if not citations_ok:
+                damaged_runs.add(f"{day}/{run}")
+            continue
+
+        if read_counter[0] >= budget:
+            unchecked += 1
+            continue
+
+        norm_parse_bad = False
+        if norm_digest is None or norm_citations is None:
+            try:
+                norm_data = norm_path.read_bytes()
+                if norm_path.suffix == ".gz":
+                    norm_data = gzip.decompress(norm_data)
+                read_counter[0] += len(norm_data)
+                norm_digest, norm_citations, norm_parse_bad, norm_missing = _parse_component_lines_for_inspect(
+                    norm_data,
+                    root=root,
+                    prefix=prefix,
+                    manifest_memo=manifest_memo,
+                    raw_file_memo=raw_file_memo,
+                    read_counter=read_counter,
+                    collect_citations=True,
+                )
+                missing_caches.update(norm_missing)
+            except FileNotFoundError:
+                continue
+            except (OSError, EOFError, ValueError, AttributeError, zlib.error) as exc:
+                logger.error("volume components run file %s cannot be read: %s", norm_path, exc)
+                norm_digest, norm_citations, norm_parse_bad = None, frozenset(), True
+
+        if raw_path is not None and raw_digest is None:
+            try:
+                raw_data = raw_path.read_bytes()
+                if raw_path.suffix == ".gz":
+                    raw_data = gzip.decompress(raw_data)
+                read_counter[0] += len(raw_data)
+                raw_digest, _, raw_parse_bad, raw_missing = _parse_component_lines_for_inspect(
+                    raw_data,
+                    root=root,
+                    prefix=prefix,
+                    manifest_memo=manifest_memo,
+                    raw_file_memo=raw_file_memo,
+                    read_counter=read_counter,
+                    collect_citations=False,
+                )
+                missing_caches.update(raw_missing)
+                if raw_parse_bad:
+                    norm_parse_bad = True
+            except FileNotFoundError:
+                raw_path, raw_key, raw_digest = None, None, None
+            except (OSError, EOFError, ValueError, AttributeError, zlib.error) as exc:
+                logger.error("volume components run file %s cannot be read: %s", raw_path, exc)
+                raw_digest, norm_parse_bad = None, True
+
+        if norm_parse_bad:
+            unchecked += 1
+        if norm_digest is not None and (raw_key is None or raw_digest == norm_digest):
+            with _COMPONENT_LOCK:
+                _COMPONENT_RUN_DIGESTS[norm_key] = norm_digest
+                while len(_COMPONENT_RUN_DIGESTS) > 2 * VOLUME_COMPONENTS_MAX_RUN_FILES:
+                    _COMPONENT_RUN_DIGESTS.popitem(last=False)
+                if raw_key is not None and raw_digest is not None:
+                    _COMPONENT_RUN_DIGESTS[raw_key] = raw_digest
+                    while len(_COMPONENT_RUN_DIGESTS) > 2 * VOLUME_COMPONENTS_MAX_RUN_FILES:
+                        _COMPONENT_RUN_DIGESTS.popitem(last=False)
+                _COMPONENT_CITATIONS[norm_key] = norm_citations
+                while len(_COMPONENT_CITATIONS) > VOLUME_COMPONENTS_MAX_RUN_FILES:
+                    _COMPONENT_CITATIONS.popitem(last=False)
+        else:
+            damaged_runs.add(f"{day}/{run}")
+    return missing_caches, unchecked, damaged_runs
 
 
 def restore_component_leftovers(root: Path, referenced: Callable[[Path], bool] = lambda copy: False) -> None:
@@ -815,11 +1212,24 @@ _COMPONENT_CONSISTENCY_KEYS = (
 )
 
 
-def _validated_component_meta(meta: Any, *, root: Path | None = None) -> tuple[str, str] | None:
+def _validated_component_meta(
+    meta: Any,
+    *,
+    root: Path | None = None,
+    unsealed_index: tuple[Path, dict[str, tuple[str, Mapping[str, Any]]]] | None = None,
+    manifest_memo: dict[Path, dict[str, str] | None] | None = None,
+    raw_file_memo: dict[Path, tuple[str, Mapping[str, Any]] | None] | None = None,
+    read_counter: list[int] | None = None,
+) -> tuple[str, str] | None:
     """Validate persisted component row types, body/normalized consistency, and raw cache provenance.
 
     Returns ``(item_content_sha256, canonical_content_digest)`` or ``None`` if invalid/inconsistent.
     Never raises ``AttributeError`` or ``TypeError`` on malformed persisted data.
+
+    When ``root`` is given, the cited raw file, its cache manifest entry, SHA-256, and content must
+    all exist and agree. Only an active unsealed-cache recovery (``unsealed_index`` matching the
+    cited cache directory) may validate a temporarily missing raw file against the verified
+    producer bundle row while still verifying any file or manifest present on disk.
     """
     from urllib.parse import parse_qs, urlsplit
 
@@ -893,28 +1303,66 @@ def _validated_component_meta(meta: Any, *, root: Path | None = None) -> tuple[s
     avail = meta.get("available_time")
     if avail is not None and not isinstance(avail, str):
         return None
+    canonical_raw_uri = raw_uri
     if root is not None:
-        try:
-            root_resolved = root.resolve()
-            cache_file = (root / PurePosixPath(raw_uri)).resolve()
-            cache_file.relative_to(root_resolved)
-            if cache_file.is_file():
-                raw_bytes = cache_file.read_bytes()
-                if _sha256(raw_bytes) != sha:
-                    return None
-                cached = json.loads(raw_bytes)
-                if not isinstance(cached, Mapping):
-                    return None
-                if isinstance(cached.get("volume"), bool):
-                    return None
-                if any(cached.get(k) != body_dict.get(k) for k in _COMPONENT_CONSISTENCY_KEYS):
-                    return None
-        except (OSError, ValueError, TypeError):
+        resolved = resolve_component_raw_uri(root, raw_uri)
+        if resolved is None:
             return None
+        cache_file, rel_uri = resolved
+        canonical_raw_uri = rel_uri.as_posix()
+        cache_dir = cache_file.parent
+        if not cache_dir.name.startswith(f"bundle-{VOLUME_COMPONENT_RUN_PREFIX}"):
+            return None
+        in_unsealed = unsealed_index is not None and cache_dir == unsealed_index[0]
+        if in_unsealed:
+            expected_entry = unsealed_index[1].get(cache_file.name)
+            if expected_entry is None:
+                return None
+            exp_sha, producer_row = expected_entry
+            if exp_sha != sha or isinstance(producer_row.get("volume"), bool):
+                return None
+            if any(producer_row.get(k) != body_dict.get(k) for k in _COMPONENT_CONSISTENCY_KEYS):
+                return None
+            if (cache_dir / "manifest.json").is_file():
+                manifest_items = _read_cache_manifest_items(
+                    cache_dir, manifest_memo=manifest_memo, read_counter=read_counter)
+                if manifest_items is None or (
+                    cache_file.name in manifest_items and manifest_items[cache_file.name] != sha
+                ):
+                    return None
+        else:
+            if not cache_file.is_file():
+                return None
+            manifest_items = _read_cache_manifest_items(
+                cache_dir, manifest_memo=manifest_memo, read_counter=read_counter)
+            if manifest_items is None or manifest_items.get(cache_file.name) != sha:
+                return None
+        if cache_file.is_file():
+            cached_entry: tuple[str, Mapping[str, Any]] | None
+            if raw_file_memo is not None and cache_file in raw_file_memo:
+                cached_entry = raw_file_memo[cache_file]
+            else:
+                try:
+                    raw_bytes = cache_file.read_bytes()
+                    if read_counter is not None:
+                        read_counter[0] += len(raw_bytes)
+                    parsed = json.loads(raw_bytes)
+                    cached_entry = (_sha256(raw_bytes), parsed) if isinstance(parsed, Mapping) else None
+                except (OSError, ValueError, TypeError):
+                    cached_entry = None
+                if raw_file_memo is not None:
+                    raw_file_memo[cache_file] = cached_entry
+            if cached_entry is None or cached_entry[0] != sha:
+                return None
+            cached = cached_entry[1]
+            if isinstance(cached.get("volume"), bool):
+                return None
+            if any(cached.get(k) != body_dict.get(k) for k in _COMPONENT_CONSISTENCY_KEYS):
+                return None
     canonical = json.dumps(
         {
             "sha": sha,
-            "raw_uri": raw_uri,
+            "raw_uri": canonical_raw_uri,
             "available_time": avail,
             "body": body_dict,
             "normalized_row": norm_dict,
@@ -932,7 +1380,8 @@ def _parse_component_run_line(line: bytes, *, root: Path | None = None) -> tuple
         return None
     if not isinstance(rec, Mapping):
         return None
-    return _validated_component_meta(rec.get("metadata"), root=root)
+    return _validated_component_meta(
+        rec.get("metadata"), root=root, unsealed_index=_UNSEALED_RECOVERY_INDEX.get())
 
 
 def _component_run_shas(path: Path, root: Path | None = None) -> list[str] | None:
@@ -960,12 +1409,10 @@ def _component_run_digest(path: Path, root: Path | None = None) -> tuple[bool, s
     except OSError:
         return True, None
     key = (str(path), st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns)
-    cacheable = time.time_ns() - st.st_mtime_ns >= _COMPONENT_RUN_CACHE_GRACE_NS
-    if cacheable:
-        with _COMPONENT_LOCK:
-            if key in _COMPONENT_RUN_DIGESTS:
-                _COMPONENT_RUN_DIGESTS.move_to_end(key)
-                return True, _COMPONENT_RUN_DIGESTS[key]
+    with _COMPONENT_LOCK:
+        if key in _COMPONENT_RUN_DIGESTS:
+            _COMPONENT_RUN_DIGESTS.move_to_end(key)
+            return True, _COMPONENT_RUN_DIGESTS[key]
     try:
         data = gzip.decompress(path.read_bytes()) if path.name.endswith(".gz") else path.read_bytes()
         if not data or not data.endswith(b"\n"):
@@ -982,7 +1429,7 @@ def _component_run_digest(path: Path, root: Path | None = None) -> tuple[bool, s
     except (OSError, EOFError, ValueError, KeyError, TypeError, AttributeError, zlib.error):
         digest = None
     # Never cache None so repairing a file in place heals immediately on the next pull.
-    if digest is not None and cacheable:
+    if digest is not None:
         with _COMPONENT_LOCK:
             _COMPONENT_RUN_DIGESTS[key] = digest
             while len(_COMPONENT_RUN_DIGESTS) > 2 * VOLUME_COMPONENTS_MAX_RUN_FILES:
@@ -992,32 +1439,13 @@ def _component_run_digest(path: Path, root: Path | None = None) -> tuple[bool, s
 
 def _damaged_component_runs(root: Path) -> set[str]:
     """Return ``<day>/<run>`` keys whose stored raw/normalized files are damaged or mismatched."""
-    runs: dict[tuple[str, str], dict[str, Path]] = {}
-    for layer, pattern in (("raw", f"raw/*/{VOLUME_COMPONENT_DATASET}/date=*/*"),
-                           ("normalized", f"normalized/{VOLUME_COMPONENT_DATASET}/date=*/*")):
-        for path in root.glob(pattern):
-            run = _component_run_id(path.name)
-            if run is not None:
-                day = path.parent.name.removeprefix("date=")
-                runs.setdefault((day, run), {})[layer] = path
-    damaged: set[str] = set()
-    for (day, run), files in runs.items():
-        raw_exists, raw_digest = _component_run_digest(files["raw"], root) if "raw" in files else (False, None)
-        norm_exists, norm_digest = _component_run_digest(files["normalized"], root) if "normalized" in files else (False, None)
-        if not raw_exists and not norm_exists:
-            continue
-        if raw_exists and norm_exists and raw_digest is not None and raw_digest == norm_digest:
-            continue
-        if not raw_exists and norm_exists and norm_digest is not None:
-            continue
-        damaged.add(f"{day}/{run}")
-    return damaged
+    prefix = f"raw/{_slug(VOLUME_COMPONENT_SOURCE_ID)}/tw_price_daily/"
+    return _inspect_component_runs(root, prefix)[2]
 
 
 def _component_run_cache_dirs(root: Path, files: Mapping[str, Path]) -> set[Path] | None:
     """Resolved cache directories named by every complete line of a run's files; None if unverifiable."""
     try:
-        root_resolved = root.resolve()
         caches: set[Path] = set()
         for path in files.values():
             data = gzip.decompress(path.read_bytes()) if path.name.endswith(".gz") else path.read_bytes()
@@ -1031,12 +1459,10 @@ def _component_run_cache_dirs(root: Path, files: Mapping[str, Path]) -> set[Path
                 meta = rec.get("metadata")
                 if not isinstance(meta, Mapping):
                     return None
-                raw_uri = meta.get("raw_uri")
-                if not isinstance(raw_uri, str) or not raw_uri.strip():
+                resolved = resolve_component_raw_uri(root, meta.get("raw_uri"))
+                if resolved is None:
                     return None
-                cache_dir = (root / PurePosixPath(raw_uri).parent).resolve()
-                cache_dir.relative_to(root_resolved)
-                caches.add(cache_dir)
+                caches.add(resolved[0].parent)
         return caches or None
     except (OSError, EOFError, ValueError, KeyError, TypeError, AttributeError, zlib.error):
         return None
@@ -1151,6 +1577,8 @@ def set_aside_torn_component_runs(root: Path, days: Iterable[str]) -> list[str]:
             _COMPONENT_VERDICTS.clear()  # rows judged as stored may no longer be
             with _COMPONENT_LOCK:
                 _COMPONENT_RUN_DIGESTS.clear()
+                _COMPONENT_CITATIONS.clear()
+                _COMPONENT_MANIFEST_ITEMS.clear()
             for path in files.values():
                 path.rename(path.with_name(f"{run}.{_sha256(path.read_bytes())[:12]}.damaged"))  # outside *.jsonl*
     return sorted(preserved)
@@ -2470,21 +2898,29 @@ class CollectorBundleAdapter:
 
         A republished bundle that stored no row is named by none, so it is never missed.
         """
-        root = self._raw_root()
-        cited, unknown = _cited_component_caches(root, f"raw/{_slug(self.connector_id)}/{_slug(self.dataset)}/")
-        return {PurePosixPath(uri).name for uri in cited if not (root / uri).is_dir()}, unknown
+        missing, unchecked, _ = _inspect_component_runs(
+            self._raw_root(),
+            f"raw/{_slug(self.connector_id)}/{_slug(self.dataset)}/",
+            source_id=self.source_id,
+            connector_id=self.connector_id,
+        )
+        return missing, unchecked
 
     def _cited_files(self, bundle: VerifiedBundle) -> set[str]:
         """Files of this bundle's cache that the ``raw_uri`` of a stored row names."""
-        cache = self._raw_bundle_path(bundle).relative_to(self._raw_root()).as_posix()
+        root = self._raw_root()
+        try:
+            cache_rel = self._raw_bundle_path(bundle).resolve().relative_to(root.resolve()).as_posix()
+        except (OSError, ValueError):
+            return set()
         days = {match.group(0) for item_id in bundle.manifest_items
                 if (match := re.search(r"\d{4}-\d{2}-\d{2}", item_id))}
-        uris = (
-            PurePosixPath(raw_uri)
-            for meta in self._stored_component_metadata(days)
-            if isinstance(raw_uri := meta.get("raw_uri"), str) and raw_uri.strip()
-        )
-        return {uri.name for uri in uris if uri.parent.as_posix() == cache}
+        names: set[str] = set()
+        for meta in self._stored_component_metadata(days):
+            resolved = resolve_component_raw_uri(root, meta.get("raw_uri"))
+            if resolved is not None and resolved[1].parent.as_posix() == cache_rel:
+                names.add(resolved[1].name)
+        return names
 
     def _unsealed_caches(self, claimed: set[str], sealing: set[str]) -> tuple[set[str], set[str]]:
         """Caches without a receipt: with rows no run file has, and with all rows stored but not sealed.
@@ -3037,7 +3473,15 @@ class CollectorBundleAdapter:
                                                                      for b in stored_bundles
                                                                      if b.cursor not in hold.unmatched})
                                 if owns_components else (set(), set()))
-        missing_caches, unchecked = self._missing_cited_caches() if owns_components else (set(), 0)
+        if owns_components:
+            missing_caches, unchecked, scanned_damaged_runs = _inspect_component_runs(
+                self._raw_root(),
+                f"raw/{_slug(self.connector_id)}/{_slug(self.dataset)}/",
+                source_id=self.source_id,
+                connector_id=self.connector_id,
+            )
+        else:
+            missing_caches, unchecked, scanned_damaged_runs = set(), 0, set()
         unverified |= missing_caches
         unverified -= {self._raw_bundle_path(b).name for b in verified if b.cursor in unfinished | hold.damaged}
         if unchecked:
@@ -3055,7 +3499,7 @@ class CollectorBundleAdapter:
         if hold.damaged:
             observed = {**observed, "health_state": "degraded", "reasons": (
                 *observed["reasons"], f"collector_volume_components_cache_unverified:{len(hold.damaged)}")}
-        damaged_runs = set(hold.damaged_runs) | (_damaged_component_runs(self._raw_root()) if owns_components else set())
+        damaged_runs = set(hold.damaged_runs) | scanned_damaged_runs
         if damaged_runs:
             observed = {**observed, "health_state": "degraded", "reasons": (
                 *observed["reasons"], f"collector_volume_components_run_damaged:{len(damaged_runs)}")}
@@ -4796,9 +5240,18 @@ class CollectorBundleAdapter:
 
     def _stored_component_shas(self, days: Iterable[str]) -> set[str]:
         root = self._raw_root()
+        unsealed_index = _UNSEALED_RECOVERY_INDEX.get()
         shas: set[str] = set()
+        manifest_memo: dict[Path, dict[str, str] | None] = {}
+        raw_file_memo: dict[Path, tuple[str, Mapping[str, Any]] | None] = {}
         for meta in self._stored_component_metadata(days):
-            validated = _validated_component_meta(meta, root=root)
+            validated = _validated_component_meta(
+                meta,
+                root=root,
+                unsealed_index=unsealed_index,
+                manifest_memo=manifest_memo,
+                raw_file_memo=raw_file_memo,
+            )
             if validated is not None:
                 shas.add(validated[0])
         return shas
@@ -4855,10 +5308,37 @@ class CollectorBundleAdapter:
             self._defer_components(bundle.cursor, reserved=hold.reserved_bytes)
             hold.refused.add(bundle.cursor)
             return replace(bundle, items=())
-        if _DEFER_ACK.get():  # only a configured delivery writes its rows while it holds the lock
-            hold.damaged_runs.update(set_aside_torn_component_runs(
-                self._raw_root(), {str(row.get("trade_date") or "") for row in bundle.items}))
-        view = self._components_view(bundle)
+        unsealed_bundle = (
+            bundle
+            if (cache.is_dir() and not (cache / "persisted_boundary.json").exists()
+                and self._component_cache_intact(bundle, complete=False))
+            else None
+        )
+        unsealed_index = _unsealed_bundle_index(unsealed_bundle, cache)
+        token = _UNSEALED_RECOVERY_INDEX.set(unsealed_index)
+        try:
+            if _DEFER_ACK.get():  # only a configured delivery writes its rows while it holds the lock
+                preserved = set_aside_torn_component_runs(
+                    self._raw_root(), {str(row.get("trade_date") or "") for row in bundle.items})
+                if preserved:
+                    hold.damaged_runs.update(preserved)
+                    # Do not duplicate rows or recreate a cache explicitly referenced by a preserved damaged run.
+                    if not cache.is_dir():
+                        cache_resolved = cache.resolve()
+                        norm_base = self._raw_root() / "normalized" / VOLUME_COMPONENT_DATASET
+                        for key in preserved:
+                            day_p, _, run_p = key.partition("/")
+                            day_dir = norm_base / f"date={day_p}"
+                            if not day_dir.is_dir():
+                                continue
+                            for cand in day_dir.iterdir():
+                                if _component_run_id(cand.name) == run_p:
+                                    dirs = _component_run_cache_dirs(self._raw_root(), {"normalized": cand})
+                                    if dirs and cache_resolved in dirs:
+                                        return replace(bundle, items=())
+            view = self._components_view(bundle)
+        finally:
+            _UNSEALED_RECOVERY_INDEX.reset(token)
         rows = tuple(row for row in view.items if self._item_sha(view, row) not in hold.claimed)
         if not self._component_cache_intact(bundle):
             hold.damaged.add(bundle.cursor)  # nothing is written over it, and it is never sealed again

@@ -1070,3 +1070,71 @@ def test_mixed_market_list_keeps_twse_only_and_caps_at_200_twse(tmp_path, test_h
     assert problem is None
     assert len(capped) == 200
     assert capped == [f"{3000 + n}" for n in range(200)]
+
+
+def test_pure_429_pause_ignores_policy_hash_change_and_rejects_explicit_null_retry_at(
+        tmp_path, test_hasher):
+    from collector_stack.config import DEFAULT_POLICY_PATH, validate_collector_config
+    from collector_stack.runner import CollectorRunner
+    from collector_stack.state import CollectorStateError
+
+    # Case A: explicit retry_at=null after 429 Retry-After=259200 must fail closed (not 24h migration).
+    transport_a = transport_with()
+    transport_a.register(component_url("intraday_odd"), "slow down", http_status=429,
+                         headers={"Retry-After": "259200"})
+    host_a, _, runner_a = setup(tmp_path / "null-retry", test_hasher, transport_a)
+    assert capture(runner_a, "18:00", "2026-12-22") == "gave_up"
+    assert len(transport_a.calls) == 1
+    state_file_a = host_a / "state" / "collector-state.json"
+    data_a = json.loads(state_file_a.read_text(encoding="utf-8"))
+    assert data_a["sources"][KEY]["retry_at"] == "2026-12-25T10:00:00Z"
+    data_a["sources"][KEY]["retry_at"] = None
+    state_file_a.write_text(json.dumps(data_a), encoding="utf-8")
+    corrupt_bytes = state_file_a.read_bytes()
+
+    restarted_a = make_runner(host_a, transport_a, test_hasher)
+    assert capture(restarted_a, "18:20", "2026-12-23") == "failed:CollectorStateError"
+    with pytest.raises(CollectorStateError):
+        restarted_a.run_volume_components(
+            run_id="volume-components-manual-after", dates=["2026-12-23"], symbols_filter=SYMBOLS,
+            started_at=at("18:20", "2026-12-23"), finished_at=at("18:20", "2026-12-23"))
+    assert len(transport_a.calls) == 1
+    assert state_file_a.read_bytes() == corrupt_bytes
+
+    # Case B: changing source raw_config.description (policy_hash) must not unpause pure 429 before retry_at.
+    transport_b = transport_with()
+    transport_b.register(component_url("intraday_odd"), "slow down", http_status=429,
+                         headers={"Retry-After": "259200"})
+    host_b, _, runner_b = setup(tmp_path / "policy-change", test_hasher, transport_b)
+    cfg_b = runner_b.config
+    assert capture(runner_b, "18:00", "2026-12-22") == "gave_up"
+    assert len(transport_b.calls) == 1
+
+    raw_policy = json.loads(DEFAULT_POLICY_PATH.read_text(encoding="utf-8"))
+    raw_policy["sources"][SOURCE]["description"] = "updated description only"
+    updated_cfg = validate_collector_config(raw_policy, env={})
+    assert updated_cfg.get_source(SOURCE).policy_hash != cfg_b.get_source(SOURCE).policy_hash
+    restarted_b = CollectorRunner(updated_cfg, root_dir=host_b, hasher=test_hasher,
+                                  transport=transport_b)
+
+    assert capture(restarted_b, "18:20", "2026-12-23") == "failed:SourcePausedError"
+    with pytest.raises(runner_module.SourcePausedError):
+        restarted_b.run_volume_components(
+            run_id="volume-components-manual-early", dates=["2026-12-23"], symbols_filter=SYMBOLS,
+            started_at=at("18:20", "2026-12-23"), finished_at=at("18:20", "2026-12-23"))
+    assert len(transport_b.calls) == 1
+
+    # Control without policy change also stays paused.
+    control_b = make_runner(host_b, transport_b, test_hasher)
+    assert capture(control_b, "18:20", "2026-12-23") == "failed:SourcePausedError"
+    assert len(transport_b.calls) == 1
+
+    # Once retry_at passes, normal recovery succeeds (2026-12-28 is the next trading day after 2026-12-25).
+    good_transport = transport_with()
+    for category in CATEGORIES:
+        payload = report_payload(category, day="2026-12-28")
+        good_transport.register(component_url(category, "2026-12-28"), json.dumps(payload, ensure_ascii=False))
+    recovered_b = CollectorRunner(updated_cfg, root_dir=host_b, hasher=test_hasher,
+                                  transport=good_transport)
+    assert capture(recovered_b, "18:00", "2026-12-28") == "captured"
+    assert len(good_transport.calls) == 4

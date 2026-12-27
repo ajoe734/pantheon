@@ -75,13 +75,14 @@ def _bundle(root: Path, fetched: str, *, days: tuple[str, ...] | None = None, se
         items.append({"item_id": item_id, "raw_path": f"raw/{item_id}.json",
                       "content_sha256": hashlib.sha256(b"{}").hexdigest()})
     run_id = path.name.removeprefix("bundle-")
+    finished_at = f"{fetched}T00:00:00Z"
     manifest = json.dumps({"items": items, "source_id": CONNECTOR, "run_id": run_id,
-                           "finished_at": "2024-01-01T00:00:00Z", "producer_manifest_sha256": "p",
+                           "finished_at": finished_at, "producer_manifest_sha256": "p",
                            "cache_connector_id": CONNECTOR}).encode()
     (path / "manifest.json").write_bytes(manifest)
     if sealed:
         (path / "persisted_boundary.json").write_text(json.dumps({
-            "cursor": f"2024-01-01T00:00:00Z#{run_id}", "source_id": CONNECTOR, "connector_id": CONNECTOR,
+            "cursor": f"{finished_at}#{run_id}", "source_id": CONNECTOR, "connector_id": CONNECTOR,
             "manifest_sha256": "p",
             "cache_manifest_sha256": hashlib.sha256(manifest).hexdigest()}), encoding="utf-8")
     return path
@@ -1340,3 +1341,79 @@ def test_non_component_or_noncanonical_queue_cursor_never_replays_prices(
     assert "collector_volume_components_queue_damaged:1" in flowed.observed["reasons"]
     assert not any("capacity_full" in r for r in flowed.observed["reasons"]), flowed.observed["reasons"]
     assert queue.read_text(encoding="utf-8") == payload
+
+
+# ---- cc796287e2 regressions: non-canonical/untyped raw_uri and full-cursor newest boundary --------
+
+
+@pytest.mark.parametrize("mutation", ["dotdot", "list", "null", "control"])
+def test_noncanonical_or_untyped_raw_uri_keeps_cache_across_plan_delete_and_restore(
+        env, monkeypatch, mutation):
+    root, cited, sweeper = _pinned_delivery(env, monkeypatch)
+    cache = cited[0].parent
+    assert len(cited) == 8
+
+    for layer in (f"raw/{CONNECTOR}/{DATASET}", f"normalized/{DATASET}"):
+        path = root / layer / "date=2026-12-22" / "ingest-pinned.jsonl"
+        out = []
+        for line in path.read_text(encoding="utf-8").splitlines():
+            rec = json.loads(line)
+            uri = rec["metadata"]["raw_uri"]
+            if mutation == "dotdot":
+                same = root / "raw" / ".." / uri
+                assert same.samefile(root / uri)
+                rec["metadata"]["raw_uri"] = f"raw/../{uri}"
+            elif mutation == "list":
+                rec["metadata"]["raw_uri"] = [uri]
+            elif mutation == "null":
+                rec["metadata"]["raw_uri"] = None
+            out.append(json.dumps(rec, sort_keys=True))
+        path.write_text("\n".join(out) + "\n", encoding="utf-8")
+
+    # Plan (dry_run)
+    dry = sweeper("dry_run").run()["stores"]["volume_components"]
+    assert dry["would_delete_partitions"] == 0
+    if mutation in {"list", "null"}:
+        assert dry["caches_kept"].startswith("references_unreadable")
+    assert all(p.is_file() for p in cited)
+
+    # Delete
+    real = sweeper("delete").run()["stores"]["volume_components"]
+    assert real.get("deleted_partitions", 0) == 0 and real.get("deleted_bytes", 0) == 0
+    if mutation in {"list", "null"}:
+        assert real["caches_kept"].startswith("references_unreadable")
+    assert cache.is_dir() and all(p.is_file() for p in cited)
+
+    # Interrupted recovery (.pruning-* renamed cache)
+    renamed = cache.with_name(cb.VOLUME_COMPONENTS_PRUNING_PREFIX + cache.name)
+    cache.rename(renamed)
+    sweeper("delete").run()
+    assert cache.is_dir() and not renamed.exists()
+    assert all(p.is_file() for p in cited)
+
+
+def test_newest_sealed_bundle_uses_verified_full_cursor_order(env):
+    def sealed_at(fetched: str, run: str, finished_at: str) -> Path:
+        path = _bundle(env.root, fetched, run=run)
+        manifest_data = json.loads((path / "manifest.json").read_bytes())
+        manifest_data["finished_at"] = finished_at
+        raw_manifest = json.dumps(manifest_data).encode("utf-8")
+        (path / "manifest.json").write_bytes(raw_manifest)
+        (path / "persisted_boundary.json").write_text(json.dumps({
+            "cursor": f"{finished_at}#{manifest_data['run_id']}",
+            "source_id": CONNECTOR,
+            "connector_id": CONNECTOR,
+            "manifest_sha256": manifest_data["producer_manifest_sha256"],
+            "cache_manifest_sha256": hashlib.sha256(raw_manifest).hexdigest(),
+        }), encoding="utf-8")
+        return path
+
+    earlier_manual = sealed_at(OLD, "manual", "2024-06-03T10:00:00Z")
+    later_daily = sealed_at(OLD, OLD, "2024-06-03T11:00:00Z")
+    assert earlier_manual.name > later_daily.name  # directory order contradicts cursor order
+    assert cb.newest_sealed_component_cache(env.root) == later_daily
+
+    out = env.run(override=True)
+    assert out["deleted_partitions"] == 1
+    assert not earlier_manual.exists()
+    assert later_daily.exists()

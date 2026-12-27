@@ -172,6 +172,9 @@ class SourceRuntimeState:
         last_run_id = _opt_str("last_run_id")
         last_run_at = _opt_str("last_run_at")
         retry_at = _opt_str("retry_at")
+        rate_limited = bool(block_history) and all(reason.startswith("http_429:") for reason in block_history)
+        if paused and rate_limited and "retry_at" in data and data["retry_at"] is None:
+            raise ValueError("explicit null retry_at on paused 429 state")
         if not paused and (
             paused_reason is not None
             or paused_policy_hash is not None
@@ -282,18 +285,23 @@ class CollectorStateStore:
         now = now or datetime.now(timezone.utc)
         history = state.block_history or []
         rate_limited = bool(history) and all(reason.startswith("http_429:") for reason in history)
-        # Migrate existing 429 pauses without granting an immediate retry before cooldown.
-        if state.paused and rate_limited and not state.retry_at and state.last_run_at:
+        # Migrate existing 429 pauses (where retry_at key is absent) without granting an immediate retry.
+        if state.paused and rate_limited and "retry_at" not in raw and state.last_run_at:
             state.retry_at = rate_limit_retry_at(state.last_run_at)
         missing_gdelt_export = (source_id == "collector-gdelt" and bool(history)
                                 and all(reason.startswith("gdelt_http_404:")
                                         and reason.endswith(".export.CSV.zip") for reason in history))
-        # Authorization/login blocks still need an explicit policy change. Only a
-        # purely transient rate limit (or the old missing-export bug) auto-recovers.
+        # Authorization/login blocks still need an explicit policy change. A pure 429 pause
+        # waits for retry_at and must not resume early on a policy hash change.
+        policy_changed = (
+            not rate_limited
+            and bool(current_policy_hash)
+            and bool(state.paused_policy_hash)
+            and current_policy_hash != state.paused_policy_hash
+        )
         if (
             state.paused
-            and ((current_policy_hash and state.paused_policy_hash
-                  and current_policy_hash != state.paused_policy_hash)
+            and (policy_changed
                  or missing_gdelt_export
                  or (rate_limited and state.retry_at and now >= _utc(state.retry_at)))
         ):

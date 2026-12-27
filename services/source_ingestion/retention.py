@@ -574,21 +574,35 @@ class RetentionSweeper:
                         return None
                     for line in data.splitlines():
                         try:
-                            uri = (json.loads(line).get("metadata") or {}).get("raw_uri")
-                        except (ValueError, AttributeError):
-                            if damaged:
-                                continue
-                            raise
-                        if uri:
-                            cited.add(PurePosixPath(str(uri)).parent.as_posix())
-        except (OSError, EOFError, ValueError, AttributeError, zlib.error):
+                            rec = json.loads(line)
+                        except ValueError:
+                            return None
+                        if not isinstance(rec, Mapping):
+                            return None
+                        if "metadata" not in rec:
+                            continue
+                        meta = rec["metadata"]
+                        if not isinstance(meta, Mapping) or "raw_uri" not in meta:
+                            return None
+                        resolved = components_store.resolve_component_raw_uri(root, meta["raw_uri"])
+                        if resolved is None:
+                            return None
+                        cited.add(resolved[1].parent.as_posix())
+        except (OSError, EOFError, ValueError, TypeError, AttributeError, zlib.error):
             return None
         return frozenset(cited)
 
     def _cache_cited(self, path: Path, cited: frozenset[str] | None) -> bool:
         name = path.name.removeprefix(components_store.VOLUME_COMPONENTS_PRUNING_PREFIX)
-        return name.startswith("bundle-") and (
-            cited is None or path.with_name(name).relative_to(self.keyed_root).as_posix() in cited)
+        if not name.startswith("bundle-"):
+            return False
+        if cited is None:
+            return True
+        try:
+            rel = path.with_name(name).resolve().relative_to(self.keyed_root.resolve()).as_posix()
+        except (OSError, ValueError):
+            return True
+        return rel in cited
 
     def _component_protected(self, path: Path, pin_dates: frozenset[str], pin_runs: frozenset[str],
                              *, cutoff: str, interrupted: bool = False) -> bool:
@@ -662,7 +676,7 @@ class RetentionSweeper:
         if self.intraday_root is None or not (self.intraday_root / "normalized" / "tw_price_1m").is_dir():
             out["blocked"] = "protection_unavailable: the 1-minute store (INTRADAY_STORE_ROOT) cannot be read"
             return []
-        newest = next((b for b in reversed(bundles) if components_store.sealed_component_cache(b)), None)  # proves the consumer's cursor
+        newest = components_store.newest_sealed_component_cache(root, bundles)  # proves the consumer's cursor
         old = [p for p in partitions if _COMPONENT_DAY_RE.fullmatch(p.name.removeprefix("date="))
                and p.name.removeprefix("date=") < cutoff]
         old += [b for b in bundles if _COMPONENT_DAY_RE.fullmatch(b.parent.name.removeprefix("date="))

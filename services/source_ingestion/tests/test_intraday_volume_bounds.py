@@ -1355,3 +1355,194 @@ def test_malformed_field_types_in_normalized_run_degrade_without_blocking_prices
     idle = _deliver(restarted, root, cursor=pull2.next_cursor, run="idle-restarted")
     assert idle.observed["health_state"] == "degraded"
     assert "collector_volume_components_run_damaged:1" in idle.observed["reasons"]
+
+
+# ---- cc796287e2 regressions: missing raw_uri, market-aware symbol list, bounded cold scan ----------
+
+
+def test_missing_raw_uri_and_paired_body_norm_tamper_are_detected_and_not_deduped(tmp_path, monkeypatch):
+    root, host, adapter, cursor = _setup_after_price(tmp_path, monkeypatch)
+    first = _deliver(adapter, root, cursor=cursor, run="accepted")
+    raw = root / "raw" / "collector-tw-twse-price-history" / "tw_price_daily_volume_components" / "date=2026-12-22" / "accepted.jsonl"
+    norm = root / "normalized" / "tw_price_daily_volume_components" / "date=2026-12-22" / "accepted.jsonl"
+    orig_raw, orig_norm = raw.read_bytes(), norm.read_bytes()
+
+    def rewrite_target_row(data: bytes, *, missing_uri: bool, tamper_volume: bool) -> bytes:
+        out = []
+        for line in data.decode("utf-8").splitlines():
+            rec = json.loads(line)
+            meta = rec["metadata"]
+            row = meta["normalized_row"]
+            if row.get("symbol") == "2330" and row.get("category") == "intraday_odd":
+                if missing_uri:
+                    meta["raw_uri"] = str(Path(meta["raw_uri"]).parent / "missing.json")
+                if tamper_volume:
+                    body = json.loads(meta["body"])
+                    body["volume"] = 2112251
+                    row["volume"] = 2112251
+                    meta["body"] = json.dumps(body, sort_keys=True, separators=(",", ":"))
+            out.append(json.dumps(rec, sort_keys=True))
+        return ("\n".join(out) + "\n").encode("utf-8")
+
+    # Case A: missing.json in both raw and normalized.
+    raw_miss = rewrite_target_row(orig_raw, missing_uri=True, tamper_volume=False)
+    norm_miss = rewrite_target_row(orig_norm, missing_uri=True, tamper_volume=False)
+    raw.write_bytes(raw_miss)
+    norm.write_bytes(norm_miss)
+    assert len(adapter._stored_component_shas({"2026-12-22"})) == 7
+
+    _restart()
+    _publish_price_again(host)
+    price = _deliver(_adapter(host, root), root, cursor=first.next_cursor, run="price-miss")
+    assert price.records and price.next_cursor.endswith("close-2026-12-22-1440-later")
+    assert price.observed["health_state"] == "degraded"
+    assert "collector_volume_components_run_damaged:1" in price.observed["reasons"]
+    assert "collector_volume_components_cache_unverified:1" in price.observed["reasons"]
+    assert not list(root.rglob("*.damaged"))
+    assert raw.read_bytes() == raw_miss and norm.read_bytes() == norm_miss
+
+    # Case B: both body and normalized_row changed 1112251 -> 2112251 with original SHA.
+    raw_bad = rewrite_target_row(orig_raw, missing_uri=False, tamper_volume=True)
+    norm_bad = rewrite_target_row(orig_norm, missing_uri=False, tamper_volume=True)
+    raw.write_bytes(raw_bad)
+    norm.write_bytes(norm_bad)
+    assert len(adapter._stored_component_shas({"2026-12-22"})) == 7
+    _restart()
+    tampered = _deliver(_adapter(host, root), root, cursor=price.next_cursor, run="idle-tamper")
+    assert tampered.observed["health_state"] == "degraded"
+    assert "collector_volume_components_run_damaged:1" in tampered.observed["reasons"]
+    assert not list(root.rglob("*.damaged"))
+
+
+def test_uncommitted_missing_raw_uri_is_replayed_and_keeps_5pct_gap_fail(tmp_path, monkeypatch):
+    root, host, adapter, cursor = _setup_after_price(tmp_path, monkeypatch)
+    no_pin = tmp_path / "no-pins.json"
+    no_pin.write_text(json.dumps({"note": "nothing pinned"}), encoding="utf-8")
+    monkeypatch.setenv("SOURCE_INGEST_PIN_EVIDENCE_PATHS", str(no_pin))
+    with deferred_collector_acknowledgement():
+        _ingest(adapter, root, cursor=cursor, run="unacked")
+    gc.collect()
+    for layer in (f"raw/collector-tw-twse-price-history/tw_price_daily_volume_components",
+                  "normalized/tw_price_daily_volume_components"):
+        path = root / layer / "date=2026-12-22" / "unacked.jsonl"
+        out = []
+        for line in path.read_text(encoding="utf-8").splitlines():
+            rec = json.loads(line)
+            meta = rec["metadata"]
+            row = meta["normalized_row"]
+            if row.get("symbol") == "2330" and row.get("category") == "intraday_odd":
+                meta["raw_uri"] = str(Path(meta["raw_uri"]).parent / "missing.json")
+                body = json.loads(meta["body"])
+                body["volume"] = 2112251
+                row["volume"] = 2112251
+                meta["body"] = json.dumps(body, sort_keys=True, separators=(",", ":"))
+            out.append(json.dumps(rec, sort_keys=True))
+        path.write_text("\n".join(out) + "\n", encoding="utf-8")
+
+    replayed = _deliver(_adapter(host, root), root, cursor=cursor, run="replayed")
+    assert len(list(root.rglob("*.damaged"))) == 2
+    assert len(replayed.records) == 8
+    store = _odd_lot_case(root, "2330", minute=20824000)
+    verdict = _judge(root, store, "2330")
+    assert verdict.outcome == "fail"
+    assert verdict.source_refs["volume_basis"]["comparable_volume"] == "21921000"
+
+
+@pytest.mark.parametrize("symbols, expected_count, expected_symbols", [
+    ("2330.TPEX", 0, set()),
+    ("2330.", 0, set()),
+    ("2330.TWO,0050.TWSE", 4, {"0050"}),
+])
+def test_component_receive_and_replay_enforce_market_and_valid_symbols(
+        tmp_path, monkeypatch, symbols, expected_count, expected_symbols):
+    # Price helper keeps original behavior.
+    assert collector_bundle._held_codes(["2330.TPEX", "0050.TWSE"]) == ("0050", "2330")
+
+    root, host, adapter, cursor = _setup_after_price(tmp_path, monkeypatch, symbols)
+    result = _deliver(adapter, root, cursor=cursor, run="recv")
+    assert len(result.records) == expected_count
+    stored = _stored(root)
+    assert len(stored) == expected_count
+    assert {row[0] for row in stored} == expected_symbols
+    if expected_count == 0:
+        assert not result.no_new_data
+        assert result.observed["health_state"] == "degraded"
+        assert any("intraday_symbol_list_unavailable" in r for r in result.observed["reasons"])
+
+    # Replay path: consume under 9999.TWSE, then switch list and replay.
+    root2, host2, adapter2, cursor2 = _setup_after_price(tmp_path / "replay", monkeypatch, "9999.TWSE")
+    consumed = _deliver(adapter2, root2, cursor=cursor2, run="consume")
+    assert not consumed.records and not _stored(root2)
+    monkeypatch.setenv(ENV, symbols)
+    replayed = _deliver(adapter2, root2, cursor=consumed.next_cursor, run="replay")
+    assert len(replayed.records) == expected_count
+    assert {row[0] for row in _stored(root2)} == expected_symbols
+
+    # 200-symbol cap still applies across mixed venues.
+    mixed = [f"{3000 + n}.TWSE" if n % 2 == 0 else f"{3000 + n}.TWO" for n in range(210)]
+    monkeypatch.setenv(ENV, ",".join(mixed))
+    capped = collector_bundle._intraday_symbol_codes()
+    assert len(capped) == 100
+    assert all(int(c) % 2 == 0 and 3000 <= int(c) < 3200 for c in capped)
+
+
+def test_cold_start_reference_and_digest_scan_is_bounded_and_continues(tmp_path, monkeypatch):
+    root, host, adapter, cursor = _setup_after_price(tmp_path, monkeypatch)
+    for page in range(4):
+        with deferred_collector_acknowledgement():
+            result = adapter.pull(cursor=cursor, max_records=2)
+        assert len(result.records) == 2
+        MarketDataStorageWriter(root).write_run(
+            result=SimpleNamespace(records=result.records,
+                                   run=SimpleNamespace(ingest_run_id=f"page-{page}")),
+            connector=adapter.connector())
+        result.delivery.acknowledge()
+        cursor = result.next_cursor
+    assert len(list((root / "normalized" / "tw_price_daily_volume_components").rglob("*.jsonl"))) == 4
+
+    _publish_price_again(host)
+    _restart()
+    collector_bundle._COMPONENT_CITATIONS.clear()
+    collector_bundle._COMPONENT_RUN_DIGESTS.clear()
+    monkeypatch.setattr(collector_bundle, "VOLUME_COMPONENTS_REFERENCE_SCAN_BYTES", 1)
+
+    orig_read_bytes = Path.read_bytes
+    norm_reads: list[str] = []
+    raw_reads: list[str] = []
+
+    def spy_read_bytes(self):
+        s = str(self)
+        if "/normalized/tw_price_daily_volume_components/" in s:
+            norm_reads.append(self.name)
+        elif "/raw/" in s and "/tw_price_daily_volume_components/" in s:
+            raw_reads.append(self.name)
+        return orig_read_bytes(self)
+
+    monkeypatch.setattr(Path, "read_bytes", spy_read_bytes)
+
+    first = _deliver(_adapter(host, root), root, cursor=cursor, run="cold-1")
+    assert first.records and first.next_cursor.endswith("close-2026-12-22-1440-later")
+    assert first.observed["health_state"] == "degraded"
+    assert "collector_volume_components_references_unchecked:3" in first.observed["reasons"]
+    assert len(norm_reads) == 1, norm_reads
+    assert len(raw_reads) == 1, raw_reads
+
+    cursor = first.next_cursor
+    for expected_unchecked in (2, 1, 0):
+        norm_reads.clear()
+        raw_reads.clear()
+        nxt = _deliver(_adapter(host, root), root, cursor=cursor, run=f"cont-{expected_unchecked}")
+        assert len(norm_reads) == 1, norm_reads
+        assert len(raw_reads) == 1, raw_reads
+        if expected_unchecked:
+            assert nxt.observed["health_state"] == "degraded"
+            assert f"collector_volume_components_references_unchecked:{expected_unchecked}" in nxt.observed["reasons"]
+        else:
+            assert nxt.observed["health_state"] == "healthy", nxt.observed["reasons"]
+
+    # Steady-state warm pull reads zero component run files.
+    norm_reads.clear()
+    raw_reads.clear()
+    warm = _deliver(_adapter(host, root), root, cursor=cursor, run="warm")
+    assert warm.observed["health_state"] == "healthy", warm.observed["reasons"]
+    assert norm_reads == [] and raw_reads == []
