@@ -4611,8 +4611,9 @@ def _make_valid_probe_memory_entry(
     relevance_scope: str = "persona_private",
     experience_kind: str = TOOL_EXPERIENCE_KIND,
     schema_version: str = TOOL_EXPERIENCE_SCHEMA_VERSION,
+    expires_at: Any = None,
 ) -> dict[str, Any]:
-    return {
+    entry: dict[str, Any] = {
         "memory_id": memory_id,
         "persona_id": persona_id,
         "tenant_id": tenant_id,
@@ -4634,6 +4635,9 @@ def _make_valid_probe_memory_entry(
             },
         },
     }
+    if expires_at is not None:
+        entry["expires_at"] = expires_at
+    return entry
 
 
 def _make_owner_exp_row(
@@ -5047,7 +5051,7 @@ def test_p3b_probe_matches_cycle_reader_roles_and_rejects_unauthorized_principal
         assert rep_wrong_cross_role["ok"] is False
         assert rep_wrong_cross_role["checks"]["cross_persona_recall_denied"] is False
         assert rep_wrong_cross_role["http_statuses"]["memory_cross_persona"] == 403
-        assert rep_wrong_cross_role["errors"]["memory_cross_persona"].startswith("unexpected_403:")
+        assert rep_wrong_cross_role["errors"]["memory_cross_persona"] == "unexpected_403_reason"
 
 
 def test_p3b_probe_receipt_cross_verification_bounded_window_and_fail_closed_negatives(
@@ -5196,17 +5200,21 @@ def test_p3b_probe_receipt_cross_verification_bounded_window_and_fail_closed_neg
             },
             "mem": {
                 "status": 200,
-                "body": {"hits": [{"type": "persona", "entry": e1}], "count": 1},
+                "body": {"hits": [{"type": "persona", "entry": e1}], "count": 1, "scope": "persona"},
             },
             "inst": {
                 "status": 200,
-                "body": {"hits": [], "count": 0},
+                "body": {"hits": [], "count": 0, "scope": "institutional"},
             },
             "cross": {
                 "status": 403,
                 "body": {"detail": {"error": "memory_retrieve_unauthorized", "reason": "persona_scope_mismatch"}},
             },
         }
+
+    def _set_hits(bucket: str, hits: list[dict[str, Any]]) -> None:
+        state[bucket]["body"]["hits"] = hits
+        state[bucket]["body"]["count"] = len(hits)
 
     def _run_probe(limit: int = 20, timeout: float = 0.2, other: str = "p-beta") -> dict[str, Any]:
         return probe_p3b_tool_experience(
@@ -5230,7 +5238,7 @@ def test_p3b_probe_receipt_cross_verification_bounded_window_and_fail_closed_neg
         state.clear(); state.update(_base_state())
         state["owner"]["body"]["count"] = 0
         state["owner"]["body"]["experiences"] = []
-        state["mem"]["body"]["hits"] = []
+        _set_hits("mem", [])
         r = _run_probe()
         assert r["ok"] is False
         assert r["checks"]["all_entries_persona_private"] is False
@@ -5241,7 +5249,7 @@ def test_p3b_probe_receipt_cross_verification_bounded_window_and_fail_closed_neg
         state["owner"]["body"]["experiences"] = [
             _make_owner_exp_row(source_event_id="ev-1", memory_id="pmem-1", status="pending", memory_receipt=None)
         ]
-        state["mem"]["body"]["hits"] = []
+        _set_hits("mem", [])
         r = _run_probe()
         assert r["ok"] is False and r["owner_pending_experience_count"] == 1
 
@@ -5254,17 +5262,118 @@ def test_p3b_probe_receipt_cross_verification_bounded_window_and_fail_closed_neg
         assert r["ok"] is False and r["owner_delivered_invalid_receipt_count"] == 1
 
         # Mismatched receipt fields fail closed.
-        for bad_receipt in (
-            {"source_event_id": "other-ev", "source_event_type": "harness_experience", "sponsor_persona_id": "p-alpha", "persona_memory_ids": ["pmem-1"], "institutional_entry_ids": []},
-            {"source_event_id": "ev-1", "source_event_type": "harness_experience", "sponsor_persona_id": "p-beta", "persona_memory_ids": ["pmem-1"], "institutional_entry_ids": []},
-            {"source_event_id": "ev-1", "source_event_type": "harness_experience", "sponsor_persona_id": "p-alpha", "persona_memory_ids": ["pmem-wrong"], "institutional_entry_ids": []},
-            {"source_event_id": "ev-1", "source_event_type": "harness_experience", "sponsor_persona_id": "p-alpha", "persona_memory_ids": ["pmem-1"], "institutional_entry_ids": ["inst-1"]},
+        for bad_receipt, expect_invalid_count in (
+            ({"source_event_id": "other-ev", "source_event_type": "harness_experience", "sponsor_persona_id": "p-alpha", "persona_memory_ids": ["pmem-1"], "institutional_entry_ids": []}, 1),
+            ({"source_event_id": "ev-1", "source_event_type": "harness_experience", "sponsor_persona_id": "p-beta", "persona_memory_ids": ["pmem-1"], "institutional_entry_ids": []}, 1),
+            ({"source_event_id": "ev-1", "source_event_type": "harness_experience", "sponsor_persona_id": "p-alpha", "persona_memory_ids": ["pmem-wrong"], "institutional_entry_ids": []}, 0),
+            ({"source_event_id": "ev-1", "source_event_type": "harness_experience", "sponsor_persona_id": "p-alpha", "persona_memory_ids": ["pmem-1"], "institutional_entry_ids": ["inst-1"]}, 1),
+            ({"source_event_id": "ev-1", "source_event_type": "harness_experience", "sponsor_persona_id": "p-alpha", "contributing_persona_ids": ["p-alpha", "p-beta"], "persona_memory_ids": ["pmem-1"], "institutional_entry_ids": []}, 1),
+            ({"source_event_id": "ev-1", "source_event_type": "harness_experience", "sponsor_persona_id": "p-alpha", "persona_only": 1, "persona_memory_ids": ["pmem-1"], "institutional_entry_ids": []}, 1),
         ):
             state.clear(); state.update(_base_state())
             state["owner"]["body"]["experiences"] = [
                 _make_owner_exp_row(source_event_id="ev-1", memory_id="pmem-1", memory_receipt=bad_receipt)
             ]
-            assert _run_probe()["ok"] is False
+            r = _run_probe()
+            assert r["ok"] is False
+            assert r["owner_delivered_invalid_receipt_count"] == expect_invalid_count
+            assert r["checks"]["owner_memory_receipt_cross_verified"] is False
+            if expect_invalid_count == 0:
+                assert r["matched_experience_count"] == 0
+
+        # Extra unreturned memory_id in private receipt rejected (both unsaturated and saturated).
+        state.clear(); state.update(_base_state())
+        state["owner"]["body"]["experiences"] = [
+            _make_owner_exp_row(
+                source_event_id="ev-1",
+                memory_id="pmem-1",
+                memory_receipt={
+                    "source_event_id": "ev-1",
+                    "source_event_type": "harness_experience",
+                    "sponsor_persona_id": "p-alpha",
+                    "relevance_scope": "persona_private",
+                    "persona_only": True,
+                    "persona_memory_ids": ["pmem-1", "pmem-extra"],
+                    "institutional_entry_ids": [],
+                },
+            )
+        ]
+        for lim in (20, 1):
+            r = _run_probe(limit=lim)
+            assert r["ok"] is False
+            assert r["owner_delivered_invalid_receipt_count"] == 1
+            assert r["checks"]["owner_memory_receipt_cross_verified"] is False
+
+        # Two owner rows claiming the same memory_id fail closed.
+        state.clear(); state.update(_base_state())
+        state["owner"]["body"]["count"] = 2
+        state["owner"]["body"]["experiences"] = [
+            _make_owner_exp_row(source_event_id="ev-1", memory_id="pmem-1"),
+            _make_owner_exp_row(source_event_id="ev-2", memory_id="pmem-1"),
+        ]
+        r = _run_probe(limit=20)
+        assert r["ok"] is False and r["owner_delivered_invalid_receipt_count"] == 1
+
+        # Defect 1: expires_at expired / malformed / empty / non-string / naive excluded & rejected.
+        for bad_exp in ("2025-01-01T00:00:00Z", "bad-date", "", 123, "2099-01-01T00:00:00"):
+            state.clear(); state.update(_base_state())
+            bad_entry = _make_valid_probe_memory_entry(
+                memory_id="pmem-1", source_event_id="ev-1", expires_at=bad_exp
+            )
+            _set_hits("mem", [{"type": "persona", "entry": bad_entry}])
+            r = _run_probe()
+            assert r["ok"] is False
+            assert r["memory_experience_count"] == 0
+            assert r["matched_experience_count"] == 0
+            assert r["checks"]["all_entries_persona_private"] is False
+            assert r["checks"]["owner_memory_receipt_cross_verified"] is False
+            assert r["errors"]["memory_persona"] == "memory_persona_entry_invalid"
+            if bad_exp in ("2025-01-01T00:00:00Z", "bad-date"):
+                assert project_relevant_tool_experiences([bad_entry], persona_id="p-alpha", tenant_id="tenant-a") == []
+
+        # Mixed 2 entries (1 valid + 1 expired or bad-date) fail at both limit=20 and limit=2 (no false truncation).
+        for bad_exp in ("2025-01-01T00:00:00Z", "bad-date"):
+            state.clear(); state.update(_base_state())
+            good_e = _make_valid_probe_memory_entry(memory_id="pmem-1", source_event_id="ev-1")
+            bad_e = _make_valid_probe_memory_entry(memory_id="pmem-2", source_event_id="ev-2", expires_at=bad_exp)
+            state["owner"]["body"]["count"] = 2
+            state["owner"]["body"]["experiences"].append(_make_owner_exp_row(source_event_id="ev-2", memory_id="pmem-2"))
+            _set_hits("mem", [{"type": "persona", "entry": good_e}, {"type": "persona", "entry": bad_e}])
+            assert len(project_relevant_tool_experiences([good_e, bad_e], persona_id="p-alpha", tenant_id="tenant-a")) == 1
+            for lim in (20, 2):
+                r = _run_probe(limit=lim)
+                assert r["ok"] is False
+                assert r["memory_experience_count"] == 1
+                assert r["matched_experience_count"] == 1
+                assert r["memory_window_truncated"] is False
+                assert r["checks"]["all_entries_persona_private"] is False
+                assert r["checks"]["owner_memory_receipt_cross_verified"] is False
+                assert r["errors"]["memory_persona"] == "memory_persona_entry_invalid"
+
+        # Valid future expires_at and legitimate 2-event persona pass.
+        state.clear(); state.update(_base_state())
+        e_fut_1 = _make_valid_probe_memory_entry(memory_id="pmem-1", source_event_id="ev-1", expires_at="2099-01-01T00:00:00Z")
+        e_fut_2 = _make_valid_probe_memory_entry(memory_id="pmem-2", source_event_id="ev-2", expires_at="2099-01-01T00:00:00Z")
+        state["owner"]["body"]["count"] = 2
+        state["owner"]["body"]["experiences"].append(_make_owner_exp_row(source_event_id="ev-2", memory_id="pmem-2"))
+        _set_hits("mem", [{"type": "persona", "entry": e_fut_1}, {"type": "persona", "entry": e_fut_2}])
+        r_multi = _run_probe(limit=20)
+        assert r_multi["ok"] is True
+        assert r_multi["matched_experience_count"] == 2
+        assert r_multi["memory_window_truncated"] is False
+
+        # Defect 2: duplicate memory_id causing fake full window (2 delivered, limit=2, [e1, e1]) fails closed.
+        state.clear(); state.update(_base_state())
+        e1_dup = _make_valid_probe_memory_entry(memory_id="pmem-1", source_event_id="ev-1")
+        state["owner"]["body"]["count"] = 2
+        state["owner"]["body"]["experiences"].append(_make_owner_exp_row(source_event_id="ev-2", memory_id="pmem-2"))
+        _set_hits("mem", [{"type": "persona", "entry": e1_dup}, {"type": "persona", "entry": copy.deepcopy(e1_dup)}])
+        r_dup = _run_probe(limit=2)
+        assert r_dup["ok"] is False
+        assert r_dup["checks"]["independent_memory_readback_ok"] is False
+        assert r_dup["checks"]["owner_memory_receipt_cross_verified"] is False
+        assert r_dup["memory_window_truncated"] is False
+        assert r_dup["errors"]["memory_persona"] == "memory_duplicate_entry_id"
 
         # Missing delivered event in unsaturated window fails closed.
         state.clear(); state.update(_base_state())
@@ -5275,7 +5384,7 @@ def test_p3b_probe_receipt_cross_verification_bounded_window_and_fail_closed_neg
         # Extra unrelated Memory entry when outbox < 40 fails closed (both unsaturated and saturated limit=2).
         state.clear(); state.update(_base_state())
         e_extra = _make_valid_probe_memory_entry(memory_id="pmem-x", source_event_id="ev-x")
-        state["mem"]["body"]["hits"].append({"type": "persona", "entry": e_extra})
+        _set_hits("mem", [state["mem"]["body"]["hits"][0], {"type": "persona", "entry": e_extra}])
         assert _run_probe(limit=20)["ok"] is False
         assert _run_probe(limit=2)["ok"] is False
 
@@ -5284,16 +5393,16 @@ def test_p3b_probe_receipt_cross_verification_bounded_window_and_fail_closed_neg
         exps_40 = [_make_owner_exp_row(source_event_id=f"ev-{i}", memory_id=f"pmem-{i}") for i in range(1, 41)]
         state["owner"]["body"]["count"] = 40
         state["owner"]["body"]["experiences"] = exps_40
-        state["mem"]["body"]["hits"] = [
+        _set_hits("mem", [
             {"type": "persona", "entry": _make_valid_probe_memory_entry(memory_id="pmem-1", source_event_id="ev-1")},
             {"type": "persona", "entry": _make_valid_probe_memory_entry(memory_id="pmem-evicted", source_event_id="ev-evicted")},
-        ]
+        ])
         assert _run_probe(limit=2)["ok"] is True
 
-        state["mem"]["body"]["hits"] = [
+        _set_hits("mem", [
             {"type": "persona", "entry": _make_valid_probe_memory_entry(memory_id="pmem-ev1", source_event_id="ev-ev1")},
             {"type": "persona", "entry": _make_valid_probe_memory_entry(memory_id="pmem-ev2", source_event_id="ev-ev2")},
-        ]
+        ])
         assert _run_probe(limit=2)["ok"] is False
 
         # Wrong tenant_id or committee relevance_scope fails all_entries_persona_private.
@@ -5302,20 +5411,47 @@ def test_p3b_probe_receipt_cross_verification_bounded_window_and_fail_closed_neg
             _make_valid_probe_memory_entry(memory_id="pmem-1", source_event_id="ev-1", relevance_scope="persona_and_committee"),
         ):
             state.clear(); state.update(_base_state())
-            state["mem"]["body"]["hits"] = [{"type": "persona", "entry": bad_entry}]
+            _set_hits("mem", [{"type": "persona", "entry": bad_entry}])
             r = _run_probe()
             assert r["ok"] is False and r["checks"]["all_entries_persona_private"] is False
 
         # Institutional leakage (matching event id, experience_kind, or mislabelled persona hit) fails closed.
         for bad_inst_hit in (
-            {"type": "institutional", "entry": {"source_event_id": "ev-1", "content": {}}},
-            {"type": "institutional", "entry": {"source_event_id": "ev-other", "content": {"structured_payload": {"experience_kind": TOOL_EXPERIENCE_KIND}}}},
+            {"type": "institutional", "entry": {"entry_id": "inst-1", "source_event_id": "ev-1", "content": {}}},
+            {"type": "institutional", "entry": {"entry_id": "inst-2", "source_event_id": "ev-other", "content": {"structured_payload": {"experience_kind": TOOL_EXPERIENCE_KIND}}}},
             {"type": "persona", "entry": _make_valid_probe_memory_entry(memory_id="pmem-1", source_event_id="ev-1")},
         ):
             state.clear(); state.update(_base_state())
-            state["inst"]["body"]["hits"] = [bad_inst_hit]
+            _set_hits("inst", [bad_inst_hit])
             r = _run_probe()
             assert r["ok"] is False and r["checks"]["zero_institutional_leakage"] is False
+
+        # Defect 3: institutional wrong scope / wrong count / empty entry fail closed.
+        for bad_inst_body, expect_err in (
+            ({"hits": [], "count": 0, "scope": "persona"}, "memory_response_malformed"),
+            ({"hits": [], "count": 1, "scope": "institutional"}, "memory_response_malformed"),
+            ({"hits": [{"type": "institutional", "entry": {}}], "count": 1, "scope": "institutional"}, "memory_institutional_entry_invalid"),
+        ):
+            state.clear(); state.update(_base_state())
+            state["inst"] = {"status": 200, "body": bad_inst_body}
+            r = _run_probe()
+            assert r["ok"] is False
+            assert r["checks"]["zero_institutional_leakage"] is False
+            assert r["checks"]["privacy_clean"] is False
+            assert r["errors"]["memory_institutional"] == expect_err
+
+        # Defect 3: owner row with non-string status / source_event_id fails safely (no TypeError).
+        for bad_row in (
+            {**_make_owner_exp_row(source_event_id="ev-1", memory_id="pmem-1"), "status": []},
+            {**_make_owner_exp_row(source_event_id="ev-1", memory_id="pmem-1"), "status": {}},
+            {**_make_owner_exp_row(source_event_id="ev-1", memory_id="pmem-1"), "source_event_id": []},
+        ):
+            state.clear(); state.update(_base_state())
+            state["owner"]["body"]["experiences"] = [bad_row]
+            r = _run_probe()
+            assert r["ok"] is False
+            assert r["checks"]["persona_tool_experiences_readback_ok"] is False
+            assert r["errors"]["persona_owner"] == "persona_owner_experience_row_invalid"
 
         # Cross-persona service errors MUST NOT pass as isolation proof.
         for bad_cross in (
@@ -5330,6 +5466,18 @@ def test_p3b_probe_receipt_cross_verification_bounded_window_and_fail_closed_neg
             state["cross"] = bad_cross
             r = _run_probe()
             assert r["ok"] is False and r["checks"]["cross_persona_recall_denied"] is False
+
+        # Defect 3: arbitrary cross-persona 403 reason sentinel MUST NOT be echoed.
+        state.clear(); state.update(_base_state())
+        state["cross"] = {
+            "status": 403,
+            "body": {"detail": {"error": "memory_retrieve_unauthorized", "reason": "ARBITRARY_SECRET_REASON_SENTINEL"}},
+        }
+        r_403 = _run_probe()
+        assert r_403["ok"] is False
+        assert r_403["checks"]["cross_persona_recall_denied"] is False
+        assert r_403["errors"]["memory_cross_persona"] == "unexpected_403_reason"
+        assert "ARBITRARY_SECRET_REASON_SENTINEL" not in json.dumps(r_403)
 
         # Malformed JSON, empty body, missing/non-list hits, wrong hit.type, truncated body, timeout.
         for endpoint in ("owner", "mem", "inst"):
@@ -5346,13 +5494,24 @@ def test_p3b_probe_receipt_cross_verification_bounded_window_and_fail_closed_neg
 
         for bad_mem_body in (
             {},
-            {"hits": "not-a-list"},
-            {"hits": [{"type": "institutional", "entry": _make_valid_probe_memory_entry(memory_id="pmem-1", source_event_id="ev-1")}]},
+            {"hits": "not-a-list", "count": 0, "scope": "persona"},
+            {"hits": [{"type": "institutional", "entry": _make_valid_probe_memory_entry(memory_id="pmem-1", source_event_id="ev-1")}], "count": 1, "scope": "persona"},
+            {"hits": [{"type": "persona", "entry": _make_valid_probe_memory_entry(memory_id="pmem-1", source_event_id="ev-1")}], "count": 1, "scope": "institutional"},
+            {"hits": [{"type": "persona", "entry": _make_valid_probe_memory_entry(memory_id="pmem-1", source_event_id="ev-1")}], "count": 1},
+            {"hits": [{"type": "persona", "entry": _make_valid_probe_memory_entry(memory_id="pmem-1", source_event_id="ev-1")}], "count": 0, "scope": "persona"},
+            {"hits": [{"type": "persona", "entry": _make_valid_probe_memory_entry(memory_id="pmem-1", source_event_id="ev-1")}], "scope": "persona"},
+            {"hits": [{"type": "persona", "entry": _make_valid_probe_memory_entry(memory_id="pmem-1", source_event_id="ev-1")}], "count": True, "scope": "persona"},
+            {"hits": [
+                {"type": "persona", "entry": _make_valid_probe_memory_entry(memory_id="pmem-1", source_event_id="ev-1")},
+                {"type": "persona", "entry": _make_valid_probe_memory_entry(memory_id="pmem-2", source_event_id="ev-2")},
+            ], "count": 2, "scope": "persona"},
         ):
             state.clear(); state.update(_base_state())
             state["mem"] = {"status": 200, "body": bad_mem_body}
-            r = _run_probe()
-            assert r["ok"] is False and r["checks"]["independent_memory_readback_ok"] is False
+            r = _run_probe(limit=1)
+            assert r["ok"] is False
+            assert r["checks"]["independent_memory_readback_ok"] is False
+            assert r["errors"]["memory_persona"] == "memory_response_malformed"
     finally:
         srv.shutdown()
         t.join(timeout=5.0)

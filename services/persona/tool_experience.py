@@ -1699,12 +1699,26 @@ def _validate_memory_retrieve_hits(
     *,
     expected_hit_type: str = "persona",
     strict_hit_type: bool = False,
+    strict_envelope: bool = False,
+    expected_scope: str | None = None,
+    max_hits: int | None = None,
 ) -> list[dict[str, Any]]:
     """Validate Memory retrieve JSON shape and return matching hit entry dicts."""
     if not isinstance(data, Mapping) or "hits" not in data or not isinstance(data.get("hits"), list):
         raise ValueError("memory_response_malformed")
+    hits = data["hits"]
+    if strict_envelope:
+        raw_count = data.get("count")
+        if not isinstance(raw_count, int) or isinstance(raw_count, bool) or raw_count != len(hits):
+            raise ValueError("memory_response_malformed")
+        if expected_scope is not None:
+            raw_scope = data.get("scope")
+            if not isinstance(raw_scope, str) or raw_scope != expected_scope:
+                raise ValueError("memory_response_malformed")
+        if max_hits is not None and len(hits) > max_hits:
+            raise ValueError("memory_response_malformed")
     entries: list[dict[str, Any]] = []
-    for hit in data["hits"]:
+    for hit in hits:
         if not isinstance(hit, Mapping):
             raise ValueError("memory_response_malformed")
         hit_type = hit.get("type")
@@ -1836,6 +1850,7 @@ def _http_get_memory_retrieve(
             "error": url_err,
             "resolved_roles": _select_http_reader_roles(token, actor_roles),
         }
+    effective_limit = max(1, min(int(limit), 50))
     url, resolved_roles = _build_memory_retrieve_url_and_roles(
         memory_api_url=base,
         auth_token=token,
@@ -1847,7 +1862,7 @@ def _http_get_memory_retrieve(
         session_persona_id=session_persona_id,
         default_actor_prefix="probe",
         query=query,
-        limit=limit,
+        limit=effective_limit,
     )
     headers: dict[str, str] = {"Accept": "application/json", "X-Tenant-Id": tenant_id}
     if token:
@@ -1861,6 +1876,9 @@ def _http_get_memory_retrieve(
                 res["body"],
                 expected_hit_type=expected_type,
                 strict_hit_type=True,
+                strict_envelope=True,
+                expected_scope=scope,
+                max_hits=effective_limit,
             )
         except ValueError:
             return {
@@ -3664,24 +3682,55 @@ def _jwt_roles_hint(token: str) -> set[str]:
         return set()
 
 
+def _is_valid_unexpired_expires_at(raw_expires_at: Any, *, now_dt: datetime) -> bool:
+    """Return True when expires_at is omitted or is a valid timezone-aware future timestamp."""
+    if raw_expires_at is None:
+        return True
+    if not isinstance(raw_expires_at, str) or not raw_expires_at.strip():
+        return False
+    candidate = raw_expires_at.strip()
+    if candidate.endswith(("Z", "z")):
+        candidate = candidate[:-1] + "+00:00"
+    try:
+        parsed = datetime.fromisoformat(candidate)
+    except ValueError:
+        return False
+    if parsed.tzinfo is None:
+        return False
+    return parsed.astimezone(timezone.utc) > now_dt
+
+
 def _is_valid_owner_delivered_receipt(
     receipt: Any,
     *,
     expected_event_id: str,
     expected_persona_id: str,
 ) -> set[str] | None:
-    """Validate an owner row's memory_receipt and return persona_memory_ids, or None when invalid."""
+    """Validate an owner row's memory_receipt and return single persona_memory_id set, or None."""
     if not isinstance(receipt, Mapping):
         return None
-    if str(receipt.get("source_event_id") or "").strip() != expected_event_id:
+    raw_eid = receipt.get("source_event_id")
+    raw_etype = receipt.get("source_event_type")
+    raw_sponsor = receipt.get("sponsor_persona_id")
+    if not isinstance(raw_eid, str) or raw_eid.strip() != expected_event_id:
         return None
-    if str(receipt.get("source_event_type") or "").strip() != "harness_experience":
+    if not isinstance(raw_etype, str) or raw_etype.strip() != "harness_experience":
         return None
-    if str(receipt.get("sponsor_persona_id") or "").strip() != expected_persona_id:
+    if not isinstance(raw_sponsor, str) or raw_sponsor.strip() != expected_persona_id:
         return None
+    contrib = receipt.get("contributing_persona_ids")
+    if contrib is not None:
+        if (
+            not isinstance(contrib, list)
+            or len(contrib) != 1
+            or not isinstance(contrib[0], str)
+            or contrib[0].strip() != expected_persona_id
+        ):
+            return None
     if receipt.get("relevance_scope") not in (None, "persona_private"):
         return None
-    if receipt.get("persona_only") not in (None, True):
+    persona_only = receipt.get("persona_only")
+    if persona_only is not None and persona_only is not True:
         return None
     raw_inst_ids = receipt.get("institutional_entry_ids")
     if not (raw_inst_ids is None or (isinstance(raw_inst_ids, list) and len(raw_inst_ids) == 0)):
@@ -3689,14 +3738,14 @@ def _is_valid_owner_delivered_receipt(
     if receipt.get("institutional_entry_id") not in (None, ""):
         return None
     raw_mids = receipt.get("persona_memory_ids")
-    if not isinstance(raw_mids, list) or not raw_mids:
+    if (
+        not isinstance(raw_mids, list)
+        or len(raw_mids) != 1
+        or not isinstance(raw_mids[0], str)
+        or not raw_mids[0].strip()
+    ):
         return None
-    cleaned_mids: set[str] = set()
-    for mid in raw_mids:
-        if not isinstance(mid, str) or not mid.strip():
-            return None
-        cleaned_mids.add(mid.strip())
-    return cleaned_mids
+    return {raw_mids[0].strip()}
 
 
 def _is_valid_private_tool_experience_entry(
@@ -3704,23 +3753,29 @@ def _is_valid_private_tool_experience_entry(
     *,
     persona_id: str,
     tenant_id: str,
+    now_dt: datetime | None = None,
 ) -> bool:
-    """Verify strict tenant/persona/private scoping and schema on one Memory tool-experience entry."""
-    if str(entry.get("persona_id") or "").strip() != persona_id:
-        return False
-    if str(entry.get("tenant_id") or "").strip() != tenant_id:
-        return False
-    if str(entry.get("relevance_scope") or "").strip() != "persona_private":
-        return False
-    if str(entry.get("source_event_type") or "").strip() != "harness_experience":
-        return False
-    if str(entry.get("write_authority") or "").strip() != "persona-svc":
-        return False
+    """Verify strict tenant/persona/private scoping, expiry, and schema on one Memory entry."""
+    resolved_now = now_dt if now_dt is not None else _utc_now()
+    for field_name, expected in (
+        ("persona_id", persona_id),
+        ("tenant_id", tenant_id),
+        ("relevance_scope", "persona_private"),
+        ("source_event_type", "harness_experience"),
+        ("write_authority", "persona-svc"),
+    ):
+        raw_val = entry.get(field_name)
+        if not isinstance(raw_val, str) or raw_val.strip() != expected:
+            return False
     if entry.get("superseded_by") or entry.get("archived_at"):
         return False
-    if not str(entry.get("memory_id") or "").strip():
+    if not _is_valid_unexpired_expires_at(entry.get("expires_at"), now_dt=resolved_now):
         return False
-    if not str(entry.get("source_event_id") or "").strip():
+    raw_mid = entry.get("memory_id")
+    raw_eid = entry.get("source_event_id")
+    if not isinstance(raw_mid, str) or not raw_mid.strip():
+        return False
+    if not isinstance(raw_eid, str) or not raw_eid.strip():
         return False
     content = entry.get("content")
     if not isinstance(content, Mapping):
@@ -3728,12 +3783,29 @@ def _is_valid_private_tool_experience_entry(
     sp = content.get("structured_payload")
     if not isinstance(sp, Mapping):
         return False
+    if sp.get("expires_at") is not None and not _is_valid_unexpired_expires_at(
+        sp.get("expires_at"), now_dt=resolved_now
+    ):
+        return False
     if sp.get("experience_kind") != TOOL_EXPERIENCE_KIND:
         return False
     te = sp.get("tool_experience")
     if not isinstance(te, Mapping):
         return False
     return te.get("schema_version") == TOOL_EXPERIENCE_SCHEMA_VERSION
+
+
+def _is_valid_institutional_entry(entry: Any) -> bool:
+    """Verify minimal required shape on one institutional Memory hit entry."""
+    if not isinstance(entry, Mapping):
+        return False
+    raw_entry_id = entry.get("entry_id")
+    raw_eid = entry.get("source_event_id")
+    if not isinstance(raw_entry_id, str) or not raw_entry_id.strip():
+        return False
+    if not isinstance(raw_eid, str) or not raw_eid.strip():
+        return False
+    return isinstance(entry.get("content"), Mapping)
 
 
 def probe_p3b_tool_experience(
@@ -3795,12 +3867,17 @@ def probe_p3b_tool_experience(
             and isinstance(raw_count, int)
             and not isinstance(raw_count, bool)
             and raw_count == len(raw_exps)
+            and (
+                "projection_enabled" not in pe_body
+                or isinstance(pe_body.get("projection_enabled"), bool)
+            )
         )
         if not header_valid:
             errors["persona_owner"] = "persona_owner_schema_invalid"
         else:
             owner_experience_count = raw_count
             seen_owner_eids: set[str] = set()
+            seen_owner_memory_ids: set[str] = set()
             rows_valid = True
             for row in raw_exps:
                 if not isinstance(row, Mapping):
@@ -3812,6 +3889,7 @@ def probe_p3b_tool_experience(
                     not isinstance(eid, str)
                     or not eid.strip()
                     or eid.strip() in seen_owner_eids
+                    or not isinstance(row_status, str)
                     or row_status not in {"delivered", "pending"}
                 ):
                     rows_valid = False
@@ -3826,9 +3904,10 @@ def probe_p3b_tool_experience(
                         expected_event_id=clean_eid,
                         expected_persona_id=clean_persona,
                     )
-                    if valid_mids is None:
+                    if valid_mids is None or not valid_mids.isdisjoint(seen_owner_memory_ids):
                         owner_delivered_invalid_receipt_count += 1
                     else:
+                        seen_owner_memory_ids.update(valid_mids)
                         owner_delivered_receipts[clean_eid] = valid_mids
             if not rows_valid:
                 errors["persona_owner"] = "persona_owner_experience_row_invalid"
@@ -3877,61 +3956,102 @@ def probe_p3b_tool_experience(
     if not inst_ok:
         errors["memory_institutional"] = str(inst_res["error"] or "memory_institutional_error")
 
+    now_dt = _utc_now()
+    seen_own_memory_ids: set[str] = set()
+    duplicate_own_memory_ids = False
+    invalid_own_entry_count = 0
+    valid_own_entries: list[dict[str, Any]] = []
     own_memory_pairs: dict[str, set[str]] = {}
-    for entry in own_entries:
-        eid = str(entry.get("source_event_id") or "").strip()
-        mid = str(entry.get("memory_id") or "").strip()
-        if eid:
-            bucket = own_memory_pairs.setdefault(eid, set())
+    if own_ok:
+        for entry in own_entries:
+            raw_mid = entry.get("memory_id")
+            mid = raw_mid.strip() if isinstance(raw_mid, str) else ""
+            if mid and mid in seen_own_memory_ids:
+                duplicate_own_memory_ids = True
+                continue
             if mid:
-                bucket.add(mid)
+                seen_own_memory_ids.add(mid)
+            if not _is_valid_private_tool_experience_entry(
+                entry,
+                persona_id=clean_persona,
+                tenant_id=clean_tenant,
+                now_dt=now_dt,
+            ):
+                invalid_own_entry_count += 1
+                continue
+            eid = entry["source_event_id"].strip()
+            valid_own_entries.append(entry)
+            own_memory_pairs.setdefault(eid, set()).add(mid)
+        if duplicate_own_memory_ids:
+            own_ok = False
+            errors["memory_persona"] = "memory_duplicate_entry_id"
+        elif invalid_own_entry_count > 0:
+            errors["memory_persona"] = "memory_persona_entry_invalid"
     own_event_ids = set(own_memory_pairs)
 
     inst_event_ids: set[str] = set()
     inst_has_tool_experience = False
-    for entry in inst_entries:
-        eid = str(entry.get("source_event_id") or "").strip()
-        if eid:
-            inst_event_ids.add(eid)
-        content = entry.get("content")
-        sp = content.get("structured_payload") if isinstance(content, Mapping) else None
-        if isinstance(sp, Mapping) and sp.get("experience_kind") == TOOL_EXPERIENCE_KIND:
-            inst_has_tool_experience = True
+    if inst_ok:
+        seen_inst_entry_ids: set[str] = set()
+        invalid_inst_entry = False
+        for entry in inst_entries:
+            if not _is_valid_institutional_entry(entry):
+                invalid_inst_entry = True
+            else:
+                clean_inst_id = entry["entry_id"].strip()
+                if clean_inst_id in seen_inst_entry_ids:
+                    invalid_inst_entry = True
+                else:
+                    seen_inst_entry_ids.add(clean_inst_id)
+            raw_eid = entry.get("source_event_id")
+            if isinstance(raw_eid, str) and raw_eid.strip():
+                inst_event_ids.add(raw_eid.strip())
+            content = entry.get("content")
+            sp = content.get("structured_payload") if isinstance(content, Mapping) else None
+            if isinstance(sp, Mapping) and (
+                sp.get("experience_kind") == TOOL_EXPERIENCE_KIND
+                or sp.get("tool_experience") is not None
+            ):
+                inst_has_tool_experience = True
+        if invalid_inst_entry:
+            inst_ok = False
+            errors["memory_institutional"] = "memory_institutional_entry_invalid"
 
     all_private = (
         own_ok
         and len(own_entries) > 0
-        and all(
-            _is_valid_private_tool_experience_entry(
-                entry,
-                persona_id=clean_persona,
-                tenant_id=clean_tenant,
-            )
-            for entry in own_entries
-        )
+        and invalid_own_entry_count == 0
+        and not duplicate_own_memory_ids
     )
 
     matched_event_ids = {
         eid
         for eid in (set(owner_delivered_receipts) & own_event_ids)
-        if own_memory_pairs[eid] and own_memory_pairs[eid].issubset(owner_delivered_receipts[eid])
+        if own_memory_pairs[eid] and own_memory_pairs[eid] == owner_delivered_receipts[eid]
     }
     receipt_mismatched_event_ids = {
         eid
         for eid in (set(owner_delivered_receipts) & own_event_ids)
-        if not (own_memory_pairs[eid] and own_memory_pairs[eid].issubset(owner_delivered_receipts[eid]))
+        if own_memory_pairs[eid] != owner_delivered_receipts[eid]
     }
 
-    memory_window_saturated = own_ok and len(own_entries) >= effective_limit
+    memory_window_saturated = (
+        own_ok
+        and invalid_own_entry_count == 0
+        and not duplicate_own_memory_ids
+        and len(valid_own_entries) >= effective_limit
+    )
     owner_outbox_at_cap = pe_ok and owner_experience_count >= MAX_TOOL_EXPERIENCE_OUTBOX_ENTRIES
     memory_window_truncated = memory_window_saturated and len(owner_delivered_receipts) > len(matched_event_ids)
 
     cross_verified = (
         pe_ok
         and own_ok
+        and invalid_own_entry_count == 0
+        and not duplicate_own_memory_ids
         and owner_delivered_invalid_receipt_count == 0
         and len(owner_delivered_receipts) > 0
-        and len(own_entries) > 0
+        and len(valid_own_entries) > 0
         and len(matched_event_ids) > 0
         and len(receipt_mismatched_event_ids) == 0
         and (memory_window_saturated or set(owner_delivered_receipts).issubset(matched_event_ids))
@@ -3997,9 +4117,8 @@ def probe_p3b_tool_experience(
             )
             checks["cross_persona_recall_denied"] = cross_denied
             if not cross_denied:
-                if cross_res["status"] == 403 and isinstance(cross_detail, Mapping):
-                    detail_err = str(cross_detail.get("reason") or cross_detail.get("error") or "forbidden")
-                    errors["memory_cross_persona"] = f"unexpected_403:{_sanitize_text(detail_err, max_chars=80)}"
+                if cross_res["status"] == 403:
+                    errors["memory_cross_persona"] = "unexpected_403_reason"
                 elif cross_res["error"]:
                     errors["memory_cross_persona"] = str(cross_res["error"])
                 else:
@@ -4019,7 +4138,7 @@ def probe_p3b_tool_experience(
         "owner_delivered_experience_count": len(owner_delivered_receipts),
         "owner_pending_experience_count": owner_pending_count,
         "owner_delivered_invalid_receipt_count": owner_delivered_invalid_receipt_count,
-        "memory_experience_count": len(own_entries),
+        "memory_experience_count": len(valid_own_entries),
         "matched_experience_count": len(matched_event_ids),
         "memory_window_truncated": memory_window_truncated,
         "memory_source_event_ids": sorted(own_event_ids),

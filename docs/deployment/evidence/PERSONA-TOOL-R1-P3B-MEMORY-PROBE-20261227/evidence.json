@@ -98,37 +98,40 @@
     ]
   },
   "validation": {
+    "round": 2,
     "commands": [
       {
         "command": ".venv-pantheon/bin/python3 -m pytest -q services/persona/test_tool_experience.py",
         "exit_code": 0,
-        "result": "21 passed in 86.94s (0:01:26)"
+        "result": "21 passed in 80.93s (0:01:20)"
       },
       {
         "command": ".venv-pantheon/bin/python3 -m pytest -q services/memory/test_memory_authz_persona_read.py services/memory/test_main.py services/memory/test_persona_memory_store.py services/memory/test_search_retrieval.py",
         "exit_code": 0,
-        "result": "89 passed, 1 warning, 2 subtests passed in 24.74s"
+        "result": "89 passed, 1 warning, 2 subtests passed in 133.19s (0:02:13)"
       },
       {
         "command": ".venv-pantheon/bin/python3 -m pytest -q services/persona/test_persona_cycle_controller.py services/persona/test_cron_ooda_closure.py services/control-plane/persona/test_main.py",
         "exit_code": 0,
-        "result": "249 passed, 5 warnings, 3 subtests passed in 380.46s (0:06:20)"
+        "result": "249 passed, 5 warnings, 3 subtests passed in 493.32s (0:08:13)"
       },
       {
-        "command": ".venv-pantheon/bin/python3 scripts/check_storage_manifest.py && .venv-pantheon/bin/python3 scripts/ci_test_inventory.py check && .venv-pantheon/bin/python3 scripts/check_test_wall_clock.py check",
+        "command": ".venv-pantheon/bin/python3 scripts/check_storage_manifest.py && .venv-pantheon/bin/python3 scripts/ci_test_inventory.py check && .venv-pantheon/bin/python3 scripts/check_test_wall_clock.py check && .venv-pantheon/bin/python3 scripts/ci_stage0.py validate",
         "exit_code": 0,
-        "result": "storage_manifest passed (entries=406, bounded=53, unbounded=17, unreviewed=336, waivers=4, failures=[]); test inventory ok; test wall-clock check: ok"
-      },
-      {
-        "command": ".venv-pantheon/bin/python3 scripts/ci_stage0.py validate && git diff --check origin/dev",
-        "exit_code": 0,
-        "result": "target_count=22 valid; diff --check clean"
+        "result": "storage_manifest passed (entries=406, bounded=53, unbounded=17, unreviewed=336, waivers=4, failures=[]); test inventory ok; test wall-clock check: ok; ci_stage0 target_count=22 valid"
       }
     ]
   },
   "rollback_and_cleanup": {
     "rollback": "Revert the single task PR commit on dev; no database migration, persistent data change, config change, or credential change is involved.",
     "cleanup": "All local tests used isolated TemporaryDirectory stores and ephemeral loopback uvicorn/HTTPServer instances torn down after each test. Zero hosted dev state was touched."
+  },
+  "review_round_2_fixes": {
+    "reviewed_head": "65425818ba94e008f7b4a1134d73b30558160e2d",
+    "reviewer": "Codex2",
+    "finding_1_expires_at": "Added _is_valid_unexpired_expires_at() checking entry.expires_at and structured_payload.expires_at for valid timezone-aware future timestamps; expired, malformed, empty, non-string, and naive dates are excluded from valid_own_entries, own_memory_pairs, matched_event_ids, memory_experience_count, and window saturation/truncation, failing closed with memory_persona_entry_invalid. Added single and mixed (limit=20 and limit=2) regressions with project_relevant_tool_experiences() parity.",
+    "finding_2_duplicates_and_receipt_ids": "Rejected duplicate memory_id entries in personal Memory hits with memory_duplicate_entry_id (own_ok=False, memory_window_truncated=False). Tightened _is_valid_owner_delivered_receipt() to enforce single-sponsor private writeback constraints (strict str types, persona_only is True, contributing_persona_ids == [persona_id], exact len(persona_memory_ids) == 1), rejected duplicate memory_id across delivered owner rows, and matched exact per-event ID sets (== instead of issubset). Added duplicate fake-full-window, extra-ID receipt (limit=20 and limit=1), and legitimate multi-event/bounded-truncation regressions.",
+    "finding_3_envelope_types_and_403_redaction": "Extended _validate_memory_retrieve_hits() with strict_envelope/expected_scope/max_hits enabled in _http_get_memory_retrieve() (read_canonical_tool_experiences_http unchanged) verifying int count == len(hits), matching scope, and len(hits) <= effective_limit. Added _is_valid_institutional_entry() and duplicate entry_id rejection (failing closed with memory_institutional_entry_invalid), also flagging structured_payload.tool_experience. Added isinstance(..., str) guards on owner row status/source_event_id and bool check on projection_enabled (preventing TypeError on status=[]). Replaced echoed cross-persona 403 reason text with fixed anonymous error code unexpected_403_reason."
   },
   "residual_findings": [
     {
@@ -146,6 +149,14 @@
       "status": "open_post_merge",
       "register_class": "RC2",
       "summary": "Delivery state remains source_verified only (merged=false, deployed=false, accepted=false) pending Codex2 cross-family review, CI, merge, hosted dev deploy, and coordinator read-only rerun on the exact FE/BFF pair."
+    },
+    {
+      "id": "RES-P3B-PROBE-003",
+      "category": "preexisting_memory_get_side_effect",
+      "severity": "low",
+      "status": "open_coordinator_tracked",
+      "register_class": "RC2",
+      "summary": "Pre-existing GET /api/memory/retrieve calls mark_reused() and archive_expired() inside services/memory/main.py and search_retrieval.py (observed during Codex2 review of 65425818ba). Not a new writer introduced by this task; no server-side or auth changes made here."
     }
   ],
   "hosted_followup": "After merge and hosted dev deployment, coordinator reruns official read-only services.persona.tool_experience.probe_p3b_tool_experience on the exact FE/BFF pair and compares anonymous counts/source_event_ids against build_cycle_tool_experience_reader across the 3 enrolled trading personas (zero credential or authorization changes)."
