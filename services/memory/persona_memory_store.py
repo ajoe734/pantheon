@@ -304,8 +304,9 @@ class PersonaMemoryStore:
         memory_type: Optional[str] = None,
         relevance_scope: Optional[str] = None,
         active_only: bool = True,
+        read_only: bool = False,
     ) -> List[PersonaMemoryEntry]:
-        if active_only:
+        if active_only and not read_only:
             self.archive_expired()
         with self._lock:
             entries = list(self._entries.values())
@@ -317,7 +318,14 @@ class PersonaMemoryStore:
         if relevance_scope:
             entries = [entry for entry in entries if entry.relevance_scope == relevance_scope]
         if active_only:
-            entries = [entry for entry in entries if entry.is_active]
+            if read_only:
+                now_utc = datetime.now(timezone.utc)
+                entries = [
+                    entry for entry in entries
+                    if entry.is_active and not entry.is_expired(now=now_utc)
+                ]
+            else:
+                entries = [entry for entry in entries if entry.is_active]
         return sorted(entries, key=_entry_sort_key, reverse=True)
 
     def find_by_source_event(
@@ -416,6 +424,7 @@ class PersonaMemoryStore:
         relevance_scope: Optional[str] = None,
         tags: Optional[Iterable[str]] = None,
         limit: int = 10,
+        read_only: bool = False,
     ) -> List[PersonaRetrievalHit]:
         if limit <= 0:
             return []
@@ -430,6 +439,7 @@ class PersonaMemoryStore:
             memory_type=memory_type,
             relevance_scope=relevance_scope,
             active_only=True,
+            read_only=read_only,
         ):
             haystack_parts = [
                 entry.content.get("summary", ""),
@@ -526,6 +536,7 @@ class PostgresPersonaMemoryStore(PersonaMemoryStore):
         memory_type: Optional[str] = None,
         relevance_scope: Optional[str] = None,
         active_only: bool = True,
+        read_only: bool = False,
     ) -> List[PersonaMemoryEntry]:
         self._refresh_from_postgres()
         return super().list(
@@ -533,6 +544,7 @@ class PostgresPersonaMemoryStore(PersonaMemoryStore):
             memory_type=memory_type,
             relevance_scope=relevance_scope,
             active_only=active_only,
+            read_only=read_only,
         )
 
     def mark_usefulness(self, memory_id: str, mark: dict) -> PersonaMemoryEntry:

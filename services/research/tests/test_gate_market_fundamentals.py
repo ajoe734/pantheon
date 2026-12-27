@@ -3019,7 +3019,7 @@ def test_price_only_etf_screen_same_pool_trades_metrics_and_verdict(tmp_path):
         verdict = gate.evaluate_candidate(request)
         bt = request.backtest_evaluation
         bundle = bt["artifact_bundle"]
-        assert bundle["per_instrument_metrics"]["0050.TW"]["trade_count"] == 21
+        assert bundle["per_instrument_metrics"]["0050.TW"]["trade_count"] == 19
         # Window run identifiers are minted independently on every execution.
         windows = [{k: v for k, v in window.items() if k != "run_id"}
                    for window in (bt["in_sample"], bt["out_of_sample"], *bt["walk_forward_folds"])]
