@@ -7616,11 +7616,13 @@ class GitHubApiQuotaBudgetTests(unittest.TestCase):
         self.assertIn("incomplete", inc_result.detail)
         self.assertFalse(any(c[:4] == ["gh", "api", "--method", "PUT"] for c in inc_runner.commands))
 
-        # Direct revalidate_before_merge refuses missing mergeStateStatus or non-OPEN state.
+        # Direct revalidate_before_merge refuses missing mergeStateStatus or non-OPEN state
+        # using only canonical unblock_contract.REASONS values.
         for bad_override, expected_reason in (
-            ({"mergeStateStatus": ""}, "final-pr-incomplete"),
-            ({"state": "CLOSED"}, "final-pr-not-open"),
-            ({"isDraft": "false"}, "final-pr-incomplete"),
+            ({"mergeStateStatus": ""}, "final-pr-refresh-failed"),
+            ({"state": ""}, "final-pr-refresh-failed"),
+            ({"state": "CLOSED"}, "final-pr-missing"),
+            ({"isDraft": "false"}, "final-pr-refresh-failed"),
         ):
             with self.subTest(bad_override=bad_override):
                 bad_pr = {**full_green, **bad_override}
@@ -7641,6 +7643,56 @@ class GitHubApiQuotaBudgetTests(unittest.TestCase):
                             config={},
                         )
                     self.assertEqual(ctx.exception.reason, expected_reason)
+                    self.assertIn(
+                        ctx.exception.reason, auto_integrator.unblock_contract.REASONS
+                    )
+
+        # End-to-end integrate_candidate publishes a durable unblock request without
+        # ValueError from unblock_contract.validate_reason.
+        for bad_override, expected_reason in (
+            ({"state": "CLOSED"}, "final-pr-missing"),
+            ({"mergeStateStatus": ""}, "final-pr-refresh-failed"),
+        ):
+            with self.subTest(unblock_override=bad_override), tempfile.TemporaryDirectory() as tmp:
+                status_root = Path(tmp)
+                bad_pr = {**full_green, **bad_override}
+
+                class RevalBadRunner(FakeRunner):
+                    def __init__(self) -> None:
+                        super().__init__(pr=full_green)
+                        self.list_calls = 0
+
+                    def run(self, args: Sequence[str], **kwargs: Any):  # type: ignore[override]
+                        command = [str(arg) for arg in args]
+                        if command[:3] == ["gh", "pr", "list"]:
+                            self.commands.append(command)
+                            self.list_calls += 1
+                            payload = full_green if self.list_calls == 1 else bad_pr
+                            return completed(command, stdout=json.dumps([payload]))
+                        return super().run(args, **kwargs)
+
+                bad_runner = RevalBadRunner()
+                bad_result = auto_integrator.integrate_candidate(
+                    candidate,
+                    auto_integrator.Settings(
+                        smoke_commands=("true",),
+                        status_identity_sha256="d" * 64,
+                        command_runtime_sha="b" * 40,
+                    ),
+                    bad_runner,
+                    execute=True,
+                    open_unblock=True,
+                    gate=approved_gate(),
+                    status_root=status_root,
+                )
+                self.assertEqual(bad_result.action, "blocked")
+                self.assertEqual(
+                    bad_result.unblock_task_id,
+                    auto_integrator.unblock_task_id(candidate, expected_reason),
+                )
+                self.assertFalse(
+                    any(c[:4] == ["gh", "api", "--method", "PUT"] for c in bad_runner.commands)
+                )
 
     def test_single_call_pr_list_preserves_ambiguous_prs_and_partial_fallback(self) -> None:
         pr = green_pr(number=44)

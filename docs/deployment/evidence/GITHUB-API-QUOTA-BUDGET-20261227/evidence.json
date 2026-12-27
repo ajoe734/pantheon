@@ -4,19 +4,20 @@
   "owner": "Antigravity",
   "reviewer": "Codex",
   "problem_register_class": "RC1 WP1.3 transient/quota GitHub API (docs/operations/problem-register.md line 1192)",
-  "base_sha": "bb119806bf753d6768a02de5cce6270425b2d23b",
+  "base_sha": "de2b309fbc440222bdbf4b0faf10623ead64ea2f",
   "reopen_review_addressed": {
     "pr": 9422,
     "prior_reopen_d509a421929a": "6 fixes: (1) complete pre-merge safety fields (url/isDraft/autoMergeRequest) with gh pr view fallback and fail-closed revalidate_before_merge; (2) body-verified ETag seeding, check-runs-first short-circuit, update_gate_check never extending 30m cached_at TTL; (3) event/run-scoped latest_check_runs + _fetch_rollup_graphql_details covering #1265 both orders and same-event reruns; (4) redacted secret patterns, safe enum dev_supervisor error categories, event-time worker filtering separating unlocatable_boundary_calls, indicative-only snapshot labeling; (5) PR_CACHE_MAX_WORKFLOW_IDS=32, _safe_cache_timestamp, drop-on-load, idle 6h prune, 131072 B cap; (6) _integrate_candidate_body wrapper + test placement for 0-conflict PR #9399 composition.",
-    "current_reopen_a3d5d5a2de2f": "3 fixes: (1) trimmed evidence.json well under Runtime mirror guard 400-line diff_budget.py cap by compacting historical 2h/8h blocks, merging overlapping cost-model sections, and removing duplicate prose; (2) changed 1,063 local calls wording from 'confirmed' to 'modeled' in problem-register.md and evidence.json; (3) separated REST vs GraphQL quota-cost accounting, explicitly stating checks_pending 304 GraphQL savings do NOT offset the initial +3 REST seed on the REST pool."
+    "current_reopen_a3d5d5a2de2f": "3 fixes: (1) trimmed evidence.json well under Runtime mirror guard 400-line diff_budget.py cap by compacting historical 2h/8h blocks, merging overlapping cost-model sections, and removing duplicate prose; (2) changed 1,063 local calls wording from 'confirmed' to 'modeled' in problem-register.md and evidence.json; (3) separated REST vs GraphQL quota-cost accounting, explicitly stating checks_pending 304 GraphQL savings do NOT offset the initial +3 REST seed on the REST pool.",
+    "ci_red_return_a381259da8c0": "Fixed Smoke acceptance failure in test_supervisor.AutoIntegratorUnblockAuthorityTests (run 52049958074 job 160961864550): mapped non-allowlisted final-pr-incomplete and final-pr-not-open literals in revalidate_before_merge to canonical unblock_contract.REASONS values (final-pr-refresh-failed for incomplete/malformed safety fields or empty state; final-pr-missing for non-OPEN state), synced origin/dev de2b309fbc44, and added unblock_contract.REASONS membership plus end-to-end open_unblock=True assertions in test_auto_integrator.py."
   },
   "peer_coordination": {
     "task_id": "CI-FAST-BEFORE-REVIEW-FULL-AFTER-APPROVAL-20261227",
     "pr": 9399,
-    "state_checked": "REVIEW",
-    "head_sha": "a70d999b1fa9192b4d125c4912e809a45e005351",
+    "state_checked": "review_approved",
+    "head_sha": "e8da3ba0d244cb4aceeb8838c24a1fc95c1eee3f",
     "merge_tree_conflicts": 0,
-    "combined_test_verification": "git merge-tree e20e8dc3e85f (origin/pr-9399 @ a70d999b1fa9 + b9a037d813): 240 passed, 776 subtests in 29.74s (exit 0).",
+    "combined_test_verification": "Prior combined merge-tree e20e8dc3e85f (a70d999b1fa9 + b9a037d813): 240 passed, 776 subtests in 29.74s (exit 0); refreshed merge-tree vs e8da3ba0d244 has 0 conflicts (tree updated post-commit in verification note).",
     "hunk_isolation": "Disjoint hunks in auto_integrator.py, test_auto_integrator.py, and problem-register.md (line 1192 vs PR #9399 lines 1171, 1206)."
   },
   "measurement_tool_guarantees": {
@@ -245,12 +246,13 @@
   "verification": {
     "status": "passed",
     "commands": [
-      "pytest -q scripts/test_measure_github_api_usage.py scripts/git/test_auto_integrator.py scripts/test_run_auto_integrator.py scripts/test_auto_integrator_install.py -> 228 passed, 719 subtests passed in 35.18s (exit 0)",
+      "PYTHONPATH=.orchestrator python3 -m unittest test_supervisor.AutoIntegratorUnblockAuthorityTests -> Ran 29 tests in 10.480s, OK (exit 0)",
+      "pytest -q scripts/test_measure_github_api_usage.py scripts/git/test_auto_integrator.py scripts/test_run_auto_integrator.py scripts/test_auto_integrator_install.py -> 228 passed, 722 subtests passed in 16.29s (exit 0)",
+      "git merge-tree --write-tree e8da3ba0d244cb4aceeb8838c24a1fc95c1eee3f HEAD -> 3e690bed509a81d531b44d3a27cce5ef46275fce (0 conflicts pre-evidence commit)",
       "python3 scripts/check_test_wall_clock.py check -> test wall-clock check: ok (exit 0)",
-      "python3 scripts/git/diff_budget.py --base bb119806bf753d6768a02de5cce6270425b2d23b --head HEAD -> exit 0 (evidence.json 257 lines <= 400 cap)",
       "git diff --name-status origin/dev | python3 scripts/check_staged_generated_files.py --diff-name-status -> exit 0",
       "git diff --check origin/dev -> exit 0",
-      "git merge-tree --write-tree origin/pr-9399 HEAD -> e20e8dc3e85f66b93e0647d87adebf75a3b94b2f (0 conflicts; combined 240 passed, 776 subtests in 29.74s)",
+      "evidence.json line count -> 259 lines (<= 400 diff_budget.py cap)",
       "python3 scripts/measure_github_api_usage.py --start-ts 2026-12-27T01:05:00Z --end-ts 2026-12-27T02:35:00Z --include-rate-limit --json -> exit 0, 0 persistent writes, credentials_logged=false"
     ]
   }

@@ -3195,25 +3195,30 @@ def revalidate_before_merge(
     missing_fields = missing_pr_safety_fields(fresh_pr)
     if missing_fields:
         raise FinalMergeRevalidationError(
-            "final-pr-incomplete",
-            f"PR #{fresh_number} is missing required safety fields at final revalidation: "
+            "final-pr-refresh-failed",
+            f"PR #{fresh_number} metadata is incomplete; missing required safety fields at final revalidation: "
             f"{', '.join(missing_fields)}.",
         )
     if not isinstance(fresh_pr.get("isDraft"), bool):
         raise FinalMergeRevalidationError(
-            "final-pr-incomplete",
-            f"PR #{fresh_number} has non-boolean isDraft at final revalidation.",
+            "final-pr-refresh-failed",
+            f"PR #{fresh_number} metadata is incomplete; non-boolean isDraft at final revalidation.",
         )
     fresh_state = normalize_state(fresh_pr.get("state"))
+    if not fresh_state:
+        raise FinalMergeRevalidationError(
+            "final-pr-refresh-failed",
+            f"PR #{fresh_number} metadata is incomplete; state is missing at final revalidation.",
+        )
     if fresh_state != "OPEN":
         raise FinalMergeRevalidationError(
-            "final-pr-not-open",
-            f"PR #{fresh_number} state is {fresh_state or 'missing'} at final revalidation.",
+            "final-pr-missing",
+            f"PR #{fresh_number} is no longer open (state is {fresh_state}) at final revalidation.",
         )
     if not normalize_state(fresh_pr.get("mergeStateStatus")):
         raise FinalMergeRevalidationError(
-            "final-pr-incomplete",
-            f"PR #{fresh_number} is missing mergeStateStatus at final revalidation.",
+            "final-pr-refresh-failed",
+            f"PR #{fresh_number} metadata is incomplete; missing mergeStateStatus at final revalidation.",
         )
     problem = validate_pr(candidate, fresh_pr, settings)
     if problem:
