@@ -2,13 +2,24 @@
   "schema_version": 1,
   "task_id": "PERSONA-TOOL-R1-QLIB-OFFLINE-IMAGE-20261227",
   "owner": "Antigravity",
-  "reviewer": "Codex",
+  "reviewer": "Codex2",
+  "reviewer_reassignment_note": "Reassigned Codex -> Codex2 on 2026-12-27T13:17:58Z because Codex entered quota_terminal until 2027-01-02T22:23:00Z; Codex2 is cross-family from Antigravity.",
   "problem_register_class": "RC2 R1 Persona tool chain P0 to P3 / OSS-A compatibility (#8196, #8268 P2B-02, OSS-01, PERSONA-TOOL-P2-C RES-P2C-003)",
-  "base_sha": "0e15db92e5c1750ccb15c51560272dcc998d0533",
+  "base_sha": "6b51c652884635a9cc05ae6ebeba24c349dfcffd",
+  "merge_commit": "709af0700eb57361b871003bfc709a9f445f9123",
   "original_dispatch_base_sha": "bb119806bf753d6768a02de5cce6270425b2d23b",
-  "baseline_parity_check": "git diff --stat 8ba7cd39a3 bb119806bf -- services/research/qlib/ returned empty",
+  "baseline_parity_check": "git diff --stat 8ba7cd39a3 bb119806bf -- services/research/qlib/ returned empty; git diff --stat 0e15db92e5..6b51c65288 -- services/research/qlib/ returned empty",
   "code_head": "2ad53076134d763c4f11a5bfb553829dcf13952a",
-  "code_head_note": "Rebased anchor commit containing services/research/qlib/Dockerfile and services/research/qlib/test_adapter.py only; the subsequent commit adds docs/operations/problem-register.md and this evidence manifest.",
+  "code_head_note": "Anchor commit with services/research/qlib/Dockerfile and test_adapter.py only; merged cleanly with origin/dev 6b51c65288 at 709af0700e without adding new docs/operations/problem-register.md content (held by GRANTED-MCP-DISCOVERY; kept only the pre-existing Qlib R1 row alongside origin/dev updates).",
+  "prior_ci_note": {
+    "pr_number": 9428,
+    "prior_head": "bbac42c385a0a300c9900a072c7b0d7fe7316fde",
+    "failed_job_id": 160974548689,
+    "failed_job_name": "Test sweep (shard 1)",
+    "failed_step": "Run sweep shard (step 5, 2026-12-27T06:21:35Z..06:35:50Z)",
+    "tracking_pr": 9427,
+    "note": "Prior shard 1 failed on scripts/test_dev_tw_market_refresh.py 600s timeout (tracked by TW-CHIP-REFRESH-NONTRADING-DAY-CATCHUP-20261227 PR #9427); scripts/test_dev_tw_market_refresh.py was not modified, relaxed, or skipped. All required CI checks must pass before merge."
+  },
   "delivery_state": {
     "merged": false,
     "deployed": false,
@@ -58,17 +69,17 @@
     "buildx_note": "Used BUILDX_CONFIG=$TMPDIR/buildx because ~/.docker/buildx/activity is read-only in the worker sandbox.",
     "fixed_default_image": {
       "build_arg": "PANTHEON_INSTALL_UPSTREAM_DEPS=true (default)",
-      "image_id": "sha256:1a5363b937badd157dddf28d5d16c294ad98c31ac331f390738902293a055f1c",
+      "image_id": "sha256:36a3986cd8af4db04f35725ede4039cf9d1896f7efd28426df3da8ece45b8bb9",
       "image_content_size_bytes": 468254733,
       "container_bounds": "scripts/disposable_container.py --rm --network none --cpus=1 --memory=2g, OMP/OPENBLAS/MKL/NUMEXPR_NUM_THREADS=1, zero host mounts",
       "default_cmd_output": "Qlib activation-ready image: explicit offline gate required; production activation remains closed",
       "verification": {
-        "utc": "2026-12-27T04:26:34.984271+00:00",
+        "utc": "2026-12-27T13:35:47.944356+00:00",
         "python": "3.11.18",
         "libgomp1_pkg": "libgomp1=14.2.0-19 (amd64)",
         "apt_lists_empty": true,
         "ldd_libgomp": [
-          "libgomp.so.1 => /lib/x86_64-linux-gnu/libgomp.so.1 (0x00007752ab262000)"
+          "libgomp.so.1 => /lib/x86_64-linux-gnu/libgomp.so.1 (0x00007d1312002000)"
         ],
         "libgomp_realpath": "/usr/lib/x86_64-linux-gnu/libgomp.so.1.0.0",
         "libgomp_sha256": "6456b504ac347bd50c419667440b691f6966ad8aff5309d2f06c977fe2f9debe",
@@ -88,7 +99,7 @@
         "cases": {
           "closed": {
             "exit_code": 2,
-            "duration_seconds": 0.157,
+            "duration_seconds": 0.094,
             "output_dir_exists": false,
             "file_count": 0,
             "files": [],
@@ -96,7 +107,7 @@
           },
           "no_backend": {
             "exit_code": 3,
-            "duration_seconds": 0.297,
+            "duration_seconds": 0.095,
             "output_dir_exists": false,
             "file_count": 0,
             "files": [],
@@ -104,7 +115,7 @@
           },
           "too_small": {
             "exit_code": 4,
-            "duration_seconds": 13.212,
+            "duration_seconds": 10.063,
             "output_dir_exists": false,
             "file_count": 0,
             "files": [],
@@ -112,7 +123,7 @@
           },
           "proper_size": {
             "exit_code": 0,
-            "duration_seconds": 13.501,
+            "duration_seconds": 10.897,
             "output_dir_exists": true,
             "file_count": 5,
             "files": [
@@ -124,8 +135,9 @@
             ],
             "backend": "qlib_lgbm",
             "registry_id": "qlib-alpha-tw-cross-sectional-equity-alpha-1.0.0",
-            "checksum": "sha256:f8ced22af90b22017b3bd03e5b7015a374c9114e3c7ad6923e594d07ee9e2ec0",
+            "checksum": "sha256:7181ae516664ce98d7e950068d2ead5755a701b9a68b283cf9cf1ae59af43876",
             "checksum_verified": true,
+            "all_ref_checksums_verified": true,
             "artifact_state": "draft",
             "deployment_stage": "none",
             "requested_artifact_state": "candidate",
@@ -151,7 +163,7 @@
     },
     "fixed_dormant_smoke_image": {
       "build_arg": "PANTHEON_INSTALL_UPSTREAM_DEPS=false",
-      "image_id": "sha256:ee68b810241dcc5ad177aa63d01fc8e1a4294d3fce55a9e213edacc5c50d5f12",
+      "image_id": "sha256:3be18f78d54df270b5337f7909bc817effe725473bbfcc682e666fc98250447a",
       "image_content_size_bytes": 46290083,
       "container_bounds": "scripts/disposable_container.py --rm --network none --cpus=1 --memory=2g, zero host mounts",
       "default_cmd_output": "Qlib activation-ready image: explicit offline gate required; production activation remains closed",
@@ -164,43 +176,43 @@
       "stub_smoke_backend": "stub_lgbm",
       "stub_smoke_artifact_state": "draft",
       "stub_smoke_deployment_stage": "none",
-      "stub_smoke_checksum": "sha256:9f0bd3c5ed52d1a4065707ce01ab43ce231a31edf87c507cc82c54bf62bf3048",
+      "stub_smoke_checksum": "sha256:7b666d1af6f1e69f770789dbd4118711a999b4fcf7b5ad2001b3bb4d823466d8",
       "stub_smoke_assertions": "OK",
       "image_removed": true
     }
   },
   "local_test_suites": [
     {
-      "command": "python3 -m unittest services/research/qlib/test_adapter.py -v (pre-patch TDD sanity check)",
-      "result": "Ran 29 tests: 28 ok, 1 expected FAIL (TestQlibDockerfileContract before Dockerfile patch)"
-    },
-    {
-      "command": ".venv-pantheon/bin/python3 -m pytest -q services/research/qlib/ (post-patch, re-run on rebased HEAD 2ad5307613)",
-      "result": "45 passed in 14.59s; exit 0"
+      "command": ".venv-pantheon/bin/python3 -m pytest -q services/research/qlib/",
+      "result": "45 passed in 8.96s; exit 0"
     },
     {
       "command": "python3 services/research/qlib/smoke_test.py --backend stub",
-      "result": "backend=stub_lgbm, artifact_state=draft, deployment_stage=none, assertions: OK; exit 0"
+      "result": "backend=stub_lgbm, artifact_state=draft, deployment_stage=none, checksum=sha256:39e45a128d54639c716f3cac854bde7d580422be3a9705e8a229de29422a25f1, assertions: OK; exit 0"
     },
     {
       "command": ".venv-pantheon/bin/python3 -m pytest -q tests/governance/test_qlib_proof_artifacts.py",
-      "result": "6 passed in 1.90s; exit 0"
+      "result": "6 passed in 0.73s; exit 0"
     },
     {
-      "command": ".venv-pantheon/bin/python3 -m pytest -q services/research-worker-gateway/tests/test_research_worker_gateway_{qlib_activation,compose_activation,rejection_policy,gate_dispatch}.py",
-      "result": "25 passed, 1 warning in 15.56s; exit 0"
-    },
-    {
-      "command": ".venv-pantheon/bin/python3 -m pytest -q services/research-worker-gateway/tests/test_research_worker_gateway_mcp_sandbox.py",
-      "result": "11 passed, 1 warning in 25.73s; exit 0"
+      "command": ".venv-pantheon/bin/python3 -m pytest -q services/research-worker-gateway/tests/test_research_worker_gateway_{qlib_activation,compose_activation,rejection_policy,gate_dispatch,mcp_sandbox}.py",
+      "result": "40 passed, 1 warning in 47.90s; exit 0"
     },
     {
       "command": ".venv-pantheon/bin/python3 -m pytest -q services/research/tests/test_p2c_backtest_experiment_workflow.py",
-      "result": "18 passed, 14 warnings in 112.20s; exit 0"
+      "result": "19 passed, 14 warnings in 53.09s; exit 0"
+    },
+    {
+      "command": ".venv-pantheon/bin/python3 -m pytest -q services/openclaw-gateway-adapter/test_persona_tool_broker.py -k 'test_p2b_quant_diagnostics_broker_governance_denials_revocation_and_quota or test_p2c_broker_backtest_and_quantlib_governance_denials_and_mutations or test_tdb_01_to_05_contract_schema_parity_and_negative_controls_ci_safe or test_r1_native_openclaw_tool_call_targets_namespaces_and_args_input_restrictions'",
+      "result": "4 passed, 111 deselected, 1 warning in 8.36s; exit 0"
     },
     {
       "command": ".venv-pantheon/bin/python3 -m pytest -q scripts/test_dev_environment_lease_deploy_contract.py -k dormant",
-      "result": "2 passed, 316 deselected in 3.41s; exit 0"
+      "result": "2 passed, 316 deselected in 1.57s; exit 0"
+    },
+    {
+      "command": "docker compose --profile dormant-smoke config --services | grep -qx qlib-dormant-smoke (+ negative default compose check)",
+      "result": "DORMANT_PROFILE_OK; DEFAULT_COMPOSE_EXCLUDES_OK; exit 0"
     },
     {
       "command": "python3 scripts/ci_stage0.py validate",
@@ -208,19 +220,11 @@
     },
     {
       "command": "python3 -m unittest scripts/test_ci_stage0.py",
-      "result": "Ran 44 tests in 16.332s: OK; exit 0"
-    },
-    {
-      "command": "docker compose --profile dormant-smoke config --services | grep -x qlib-dormant-smoke (+ negative default compose check)",
-      "result": "present in dormant-smoke profile with PANTHEON_INSTALL_UPSTREAM_DEPS=false; excluded from default compose; exit 0"
-    },
-    {
-      "command": ".venv-pantheon/bin/python3 -m pytest -q services/openclaw-gateway-adapter/test_persona_tool_broker.py -k 'test_p2b_quant_diagnostics_broker_governance_denials_revocation_and_quota or test_p2c_broker_backtest_and_quantlib_governance_denials_and_mutations or test_tdb_01_to_05_contract_schema_parity_and_negative_controls_ci_safe or test_r1_native_openclaw_tool_call_targets_namespaces_and_args_input_restrictions'",
-      "result": "4 passed, 111 deselected, 1 warning in 11.62s; exit 0"
+      "result": "Ran 44 tests in 6.106s: OK; exit 0"
     },
     {
       "command": "python3 scripts/check_storage_manifest.py",
-      "result": "passed=true, failures=0, entries=406; exit 0"
+      "result": "passed=true, failures=0, entries=406, waivers=4; exit 0"
     }
   ],
   "runtime_budget": {
@@ -232,16 +236,14 @@
   },
   "ephemeral_artifacts_cleanup_and_rollback": {
     "disposable_container_purposes": [
-      "qlib-r1-repro-before",
-      "qlib-r1-dormant-cmd",
-      "qlib-r1-dormant-smoke",
-      "qlib-r1-default-cmd",
-      "qlib-r1-default-verify"
+      "qlib-r1-reverify-dormant-cmd",
+      "qlib-r1-reverify-dormant-smoke",
+      "qlib-r1-reverify-default-cmd",
+      "qlib-r1-reverify-default"
     ],
     "temporary_images_removed": [
-      "pantheon-qlib-repro-before:tmp-20261227 (sha256:c1caa5868fe7e4411f7b6668f85e27d6e54205cc11cbdfa693cfbc73e18eb6d2)",
-      "pantheon-qlib-fixed-dormant:tmp-20261227 (sha256:ee68b810241dcc5ad177aa63d01fc8e1a4294d3fce55a9e213edacc5c50d5f12)",
-      "pantheon-qlib-fixed-default:tmp-20261227 (sha256:1a5363b937badd157dddf28d5d16c294ad98c31ac331f390738902293a055f1c)"
+      "pantheon-qlib-fixed-default:tmp-reverify-20261227 (sha256:36a3986cd8af4db04f35725ede4039cf9d1896f7efd28426df3da8ece45b8bb9)",
+      "pantheon-qlib-fixed-dormant:tmp-reverify-20261227 (sha256:3be18f78d54df270b5337f7909bc817effe725473bbfcc682e666fc98250447a)"
     ],
     "pre_existing_host_images_untouched": true,
     "post_cleanup_qlib_containers": "none",
