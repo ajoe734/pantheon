@@ -1139,3 +1139,21 @@ def test_a_partly_removed_cache_named_by_a_pin_returns_and_is_removable_again(en
     env.pin(note="nothing pinned")
     env.run()
     assert not cache.exists() and not renamed.exists()
+
+
+@pytest.mark.parametrize("store", ["tw_price_1m", "tw_price_1m_quarantine", "tw_price_1m_reconciled"])
+def test_a_partly_removed_cache_of_a_session_still_held_returns(env, store):
+    cache = _bundle(env.root, OLD, days=(OLD, BEFORE))
+    _bundle(env.root, CUTOFF)
+    renamed = cache.with_name(cb.VOLUME_COMPONENTS_PRUNING_PREFIX + cache.name)
+    cache.rename(renamed)
+    (renamed / f"twse-volume-component-{OLD}-2330-block.json").unlink()
+    held = env.intraday / "normalized" / store / BEFORE
+    held.mkdir(parents=True)
+
+    env.run()
+    assert (cache / f"twse-volume-component-{BEFORE}-2330-block.json").is_file() and not renamed.exists()
+
+    held.rmdir()
+    env.run()
+    assert not cache.exists() and not renamed.exists()

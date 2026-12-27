@@ -485,7 +485,11 @@ VOLUME_COMPONENTS_MAX_REREADS = 8
 # What a consumed bundle lists, by (scope, index entry): immutable, so it is read once per process.
 _COMPONENT_ROWS: OrderedDict[tuple, tuple[tuple[str | None, str, str], ...]] = OrderedDict()
 _COMPONENT_ROWS_ENTRIES = 256
-_COMPONENT_BLOCKED: OrderedDict[tuple, int] = OrderedDict()  # replays that stored nothing go to the back
+# Small verdicts and attempt order for every consumed bundle of the replay horizon (the collector stores
+# at most VOLUME_COMPONENTS_MAX_DEFERRED), so that judging them all terminates despite the row LRU.
+_COMPONENT_VERDICTS: OrderedDict[tuple, tuple[frozenset[str], str]] = OrderedDict()
+_COMPONENT_BLOCKED: OrderedDict[tuple, tuple[int, bool]] = OrderedDict()  # (turn, last read failed)
+_COMPONENT_KEYS = 1500
 _COMPONENT_LOCK = threading.Lock()
 VOLUME_COMPONENTS_LOCK = "volume-components.lock"
 VOLUME_COMPONENTS_PRUNING_PREFIX = ".pruning-"
@@ -625,7 +629,8 @@ class _ComponentsHold:
         self.refused: set[str] = set()  # cursor keys refused for capacity
         self.unmatched: set[str] = set()  # deferred bundles with no listed row right now: still waiting
         self.damaged: set[str] = set()  # bundles whose cached copy no longer matches: left as found
-        self.rereads = 0  # consumed bundles read again by this pull
+        self.rereads = 0  # consumed bundles this pull tried to read again, failures included
+        self.raw_reads = 0  # raw files fetched by this pull to complete caches
 
     def close(self) -> None:
         if self.lock is not None:
@@ -703,6 +708,7 @@ def set_aside_torn_component_runs(root: Path, days: Iterable[str]) -> None:
             if "raw" not in files and shas[1] is not None:
                 continue  # raw is written first, so this is no cut-off write: retention removed the raw copy
             logger.error("volume components run %s of %s was cut off; its files are set aside", run, day)
+            _COMPONENT_VERDICTS.clear()  # rows judged as stored may no longer be
             for path in files.values():
                 path.rename(path.with_name(f"{run}.{_sha256(path.read_bytes())[:12]}.damaged"))  # outside *.jsonl*
 
@@ -890,7 +896,9 @@ def verify_bundle(
     if run_id.startswith(VOLUME_COMPONENT_RUN_PREFIX):
         # The id names the report row, so an altered row cannot drop out of the symbol filter unseen.
         for row in items:
-            if row.get("dataset") == VOLUME_COMPONENT_DATASET and str(row["id"]) != (
+            if row.get("dataset") != VOLUME_COMPONENT_DATASET:
+                raise SourceEvidenceError(f"collector bundle row of a volume components run has another dataset: {row['id']}")
+            if str(row["id"]) != (
                     f"twse-volume-component-{row.get('trade_date')}-{row.get('symbol')}-{row.get('category')}"):
                 raise SourceEvidenceError(f"collector bundle row differs from its item id: {row['id']}")
 
@@ -935,7 +943,7 @@ def _verify_raw_window(transport: BundleTransport, bundle: VerifiedBundle, *,
         if "bytes" in item and int(item["bytes"]) != len(data):
             raise SourceEvidenceError(f"collector bundle raw size mismatch for item {item_id}")
         row = component_rows.get(item_id)
-        if row is not None and row.get("dataset") == VOLUME_COMPONENT_DATASET:
+        if row is not None:
             record, absent = _loads(data, f"raw record of {item_id}"), object()
             if (not isinstance(record, dict) or row.get("url") != item.get("url") or any(
                     row.get(key, absent) != value
@@ -1923,19 +1931,49 @@ class CollectorBundleAdapter:
             _COMPONENT_ROWS[key] = rows
             while len(_COMPONENT_ROWS) > _COMPONENT_ROWS_ENTRIES:
                 _COMPONENT_ROWS.popitem(last=False)
+        self._listed_rows_state(key)  # keeps the verdict after the rows leave the cache
+
+    @staticmethod
+    def _send_back(key: tuple, *, failed: bool = False) -> None:
+        """Put a bundle that gave nothing behind every other one; a failed read is remembered."""
+        with _COMPONENT_LOCK:
+            turn = next(reversed(_COMPONENT_BLOCKED.values()), (0, False))[0] + 1
+            failed = _COMPONENT_BLOCKED.pop(key, (0, False))[1] or failed
+            _COMPONENT_BLOCKED[key] = (turn, failed)
+            while len(_COMPONENT_BLOCKED) > _COMPONENT_KEYS:
+                _COMPONENT_BLOCKED.popitem(last=False)
+
+    @staticmethod
+    def _read_again(key: tuple) -> None:
+        """Forget a failed read once the bundle was read or refused for another reason."""
+        with _COMPONENT_LOCK:
+            _COMPONENT_BLOCKED.pop(key, None)
+
+    def _turn(self, transport: BundleTransport, entry: Mapping[str, Any]) -> tuple[int, bool]:
+        with _COMPONENT_LOCK:
+            return _COMPONENT_BLOCKED.get(self._component_key(transport, entry), (0, False))
 
     def _listed_rows_state(self, key: tuple) -> str | None:
         """``stored``, ``unlisted`` or ``missing`` from what was already read; None when a read is needed."""
         codes = frozenset(_intraday_symbol_codes())
         with _COMPONENT_LOCK:
             rows = _COMPONENT_ROWS.get(key)
-        if rows is None or not codes:
+            verdict = _COMPONENT_VERDICTS.get(key)
+        if not codes:
             return None
+        if rows is None:
+            return verdict[1] if verdict is not None and verdict[0] == codes else None
         listed = [(sha, day) for symbol, sha, day in rows if symbol is None or symbol in codes]
         if not listed:
-            return "unlisted"
-        stored = self._stored_component_shas({day for _, day in listed})
-        return "stored" if all(sha in stored for sha, _ in listed) else "missing"
+            state = "unlisted"
+        else:
+            stored = self._stored_component_shas({day for _, day in listed})
+            state = "stored" if all(sha in stored for sha, _ in listed) else "missing"
+        with _COMPONENT_LOCK:
+            _COMPONENT_VERDICTS[key] = (codes, state)
+            while len(_COMPONENT_VERDICTS) > _COMPONENT_KEYS:
+                _COMPONENT_VERDICTS.popitem(last=False)
+        return state
 
     def _replay_needed(self, transport: BundleTransport, cursor: str, entry: Mapping[str, Any],
                        deferred: set[str]) -> bool:
@@ -1946,12 +1984,14 @@ class CollectorBundleAdapter:
                  / f"date={entry.get('date')}" / f"bundle-{entry.get('run_id')}")
         return cache.is_dir() and not (cache / "persisted_boundary.json").is_file()  # still to be sealed
 
-    def _unsealed_caches(self, claimed: set[str]) -> set[str]:
-        """Caches without a receipt that hold rows no run file has and this pull does not deliver.
+    def _unsealed_caches(self, claimed: set[str], sealing: set[str]) -> tuple[set[str], set[str]]:
+        """Caches without a receipt: with rows no run file has, and with all rows stored but not sealed.
 
-        Local files only, so it holds with a full store, a full queue and no transport reads.
+        Rows this pull delivers (``claimed``) and caches its acknowledgement seals (``sealing``) are not
+        reported. Local files only, so it holds with a full store, a full queue and no transport reads.
         """
         found: set[str] = set()
+        unverified: set[str] = set()
         base = self._raw_root() / "raw" / _slug(self.connector_id) / _slug(self.dataset)
         for cache in base.glob(f"date=*/bundle-{VOLUME_COMPONENT_RUN_PREFIX}*"):
             if (cache / "persisted_boundary.json").is_file() or (cache / VOLUME_COMPONENTS_PARTLY_PRUNED).is_file():
@@ -1960,13 +2000,16 @@ class CollectorBundleAdapter:
                 items = json.loads((cache / "manifest.json").read_bytes())["items"]
                 days = {match.group(0) for item in items
                         if (match := re.search(r"\d{4}-\d{2}-\d{2}", str(item["item_id"])))}
-                shas = {str(item["content_sha256"]).lower() for item in items} - claimed
-                if shas <= self._stored_component_shas(days):
+                shas = {str(item["content_sha256"]).lower() for item in items}
+                if shas - claimed <= self._stored_component_shas(days):
+                    # Only a configured delivery writes receipts, so only it can miss one.
+                    if _DEFER_ACK.get() and not shas & claimed and cache.name not in sealing:
+                        unverified.add(cache.name)
                     continue
             except (OSError, ValueError, KeyError, TypeError):
                 pass  # cut off before its manifest: what it should hold is not known to be stored
             found.add(cache.name)
-        return found
+        return found, unverified
 
     def _pull_ordered_with_hold(
         self,
@@ -1994,8 +2037,7 @@ class CollectorBundleAdapter:
             waiting_entries = [(k, e) for k, e in source_entries if k in wanted and (
                 not str(e.get("run_id") or "").startswith(VOLUME_COMPONENT_RUN_PREFIX)
                 or self._replay_needed(transport, k, e, deferred))]
-            with _COMPONENT_LOCK:
-                blocked = {k: _COMPONENT_BLOCKED.get(self._component_key(transport, e), 0) for k, e in waiting_entries}
+            blocked = {k: self._turn(transport, e)[0] for k, e in waiting_entries}
             pending = sorted(((_utc(e.get("finished_at"), "index finished_at"), k, e)
                               for k, e in waiting_entries), key=lambda t: (blocked[t[1]], t[1]))
             replay = bool(pending)
@@ -2022,7 +2064,7 @@ class CollectorBundleAdapter:
         remaining = max(total_cap, 1)
         unverified_pending = False
         closures: list[dict[str, Any]] = []
-        unreadable = 0
+        unreadable: set[str] = set()
         deadline = _OP_DEADLINE.get()
         if deadline is None and self.read_budget_seconds is not None:
             deadline = time.monotonic() + max(self.read_budget_seconds, 0.0)
@@ -2038,6 +2080,8 @@ class CollectorBundleAdapter:
                 break
             skip = partial_skip if key == base_cursor else 0
             claimed, admitted = set(hold.claimed), set(hold.admitted)  # returned if this bundle cannot be read
+            replayed_component = replay and str(entry.get("run_id") or "").startswith(VOLUME_COMPONENT_RUN_PREFIX)
+            hold.rereads += replayed_component  # charged before the first read, so a failed one counts too
             try:
                 if self._priority_latest_enabled() and priority_state.get("items") and key < str(priority_state.get("key") or ""):
                     scope = self._metadata_scope(transport)
@@ -2156,7 +2200,6 @@ class CollectorBundleAdapter:
                     metadata_bundle = metadata_bundle or self._verified_metadata(transport, entry)
                     component_key = self._component_key(transport, entry)
                     self._remember_component_rows(component_key, metadata_bundle)
-                    hold.rereads += replay
                     metadata_bundle = self._components_to_store(
                         metadata_bundle,
                         hold,
@@ -2164,13 +2207,12 @@ class CollectorBundleAdapter:
                         replay=replay,
                         first_page_cap=remaining,
                         page_cap=total_cap,
+                        deadline=deadline,
                     )
+                    if key in hold.refused:
+                        self._read_again(component_key)
                     if replay and (metadata_bundle is not None and not metadata_bundle.items):
-                        with _COMPONENT_LOCK:
-                            _COMPONENT_BLOCKED.pop(component_key, None)
-                            _COMPONENT_BLOCKED[component_key] = next(reversed(_COMPONENT_BLOCKED.values()), 0) + 1
-                            while len(_COMPONENT_BLOCKED) > _COMPONENT_ROWS_ENTRIES:
-                                _COMPONENT_BLOCKED.popitem(last=False)
+                        self._send_back(component_key)
                     if metadata_bundle is None:
                         unverified_pending = True
                         break
@@ -2244,6 +2286,8 @@ class CollectorBundleAdapter:
                         raw_read_concurrency=self.history_raw_read_concurrency if self.source_type == "market" else 1,
                     )
             except TimeoutError:
+                if replayed_component:  # a slow one must not stay in front of the others
+                    self._send_back(self._component_key(transport, entry), failed=True)
                 if replay and deadline is not None and time.monotonic() >= deadline:
                     hold.claimed, hold.admitted = claimed, admitted
                     break
@@ -2256,12 +2300,15 @@ class CollectorBundleAdapter:
                     break
                 raise
             except (SourceEvidenceError, OSError) as exc:
-                if not (replay and str(entry.get("run_id") or "").startswith(VOLUME_COMPONENT_RUN_PREFIX)):
+                if not replayed_component:
                     raise
+                self._send_back(self._component_key(transport, entry), failed=True)
                 logger.error("volume components %s cannot be read again: %s", entry.get("run_id"), exc)
                 hold.claimed, hold.admitted = claimed, admitted  # another copy of these rows may be readable
-                unreadable += 1
+                unreadable.add(key)
                 continue
+            if replayed_component and bundle.raw_bytes:
+                self._read_again(self._component_key(transport, entry))
             verified.append(bundle)
             window_stops[bundle.cursor] = skip + remaining
             if bundle.rejected_ids and all(str(row["id"]).strip() in bundle.rejected_ids
@@ -2447,7 +2494,25 @@ class CollectorBundleAdapter:
                 transport, source_entries, base_cursor,
                 waiting | hold.refused | hold.damaged | {b.cursor for b in verified}, hold, deadline)
         waiting |= unqueued
-        unsealed = self._unsealed_caches(hold.claimed) if self.source_type == "market" else set()
+        unjudged: set[str] = set()
+        if waiting:
+            # A bundle whose last read failed, or one not read yet, is not a capacity refusal.
+            for key, entry in source_entries:
+                if key not in waiting or key in hold.refused:
+                    continue
+                if self._turn(transport, entry)[1]:
+                    unreadable.add(key)
+                elif key in unqueued and self._listed_rows_state(self._component_key(transport, entry)) is None \
+                        and _intraday_symbol_codes():
+                    unjudged.add(key)
+        unsealed, unverified = (self._unsealed_caches(hold.claimed, {f"bundle-{b.run_id}"
+                                                                     for b in stored_bundles
+                                                                     if b.cursor not in hold.unmatched})
+                                if self.source_type == "market" else (set(), set()))
+        unverified -= {self._raw_bundle_path(b).name for b in verified if b.cursor in unfinished | hold.damaged}
+        if unverified:
+            observed = {**observed, "health_state": "degraded", "reasons": (
+                *observed["reasons"], f"collector_volume_components_cache_unverified:{len(unverified)}")}
         if unsealed:
             observed = {**observed, "health_state": "degraded", "reasons": (
                 *observed["reasons"], f"collector_volume_components_rows_unstored:{len(unsealed)}")}
@@ -2457,13 +2522,12 @@ class CollectorBundleAdapter:
         if hold.damaged:
             observed = {**observed, "health_state": "degraded", "reasons": (
                 *observed["reasons"], f"collector_volume_components_cache_unverified:{len(hold.damaged)}")}
-        if waiting:
-            # Official rows exist that are not stored: never reported as healthy.
-            observed = {**observed, "health_state": "degraded",
-                        "reasons": (*observed["reasons"], f"collector_volume_components_capacity_full:{len(waiting)}")}
-        if unreadable:
-            observed = {**observed, "health_state": "degraded",
-                        "reasons": (*observed["reasons"], f"collector_volume_components_unreadable:{unreadable}")}
+        # Official rows exist that are not stored, or not yet judged: never reported as healthy.
+        for reason, keys in (("capacity_full", waiting - unreadable - unjudged), ("unjudged", unjudged),
+                             ("unreadable", unreadable)):
+            if keys:
+                observed = {**observed, "health_state": "degraded",
+                            "reasons": (*observed["reasons"], f"collector_volume_components_{reason}:{len(keys)}")}
         no_new_data = bool(verified and boundary is not None
                            and all(b.cursor in acknowledged_only_keys | rejected_keys for b in verified) and complete
                            and not records and not derived_records and not feature_rejected
@@ -4192,6 +4256,7 @@ class CollectorBundleAdapter:
         replay: bool = False,
         first_page_cap: int | None = None,
         page_cap: int | None = None,
+        deadline: float | None = None,
     ) -> VerifiedBundle | None:
         """The rows of ``bundle`` this pull may store; None leaves the bundle for the next pull.
 
@@ -4223,7 +4288,8 @@ class CollectorBundleAdapter:
             return replace(view, items=())
         if not rows:
             if not view.items:  # otherwise another bundle of this pull is about to store them
-                self._settle_components(transport, bundle, hold)
+                self._settle_components(transport, bundle, hold, deadline=deadline,
+                                        page_cap=page_cap or self.max_records)
             return replace(view, items=())
         if hold.claimed:
             return None  # one bundle's rows per pull, so the next one is judged against what is stored
@@ -4257,11 +4323,13 @@ class CollectorBundleAdapter:
         hold.admitted.add(bundle.cursor)
         return replace(view, items=rows)
 
-    def _settle_components(self, transport: BundleTransport, bundle: VerifiedBundle, hold: "_ComponentsHold") -> None:
+    def _settle_components(self, transport: BundleTransport, bundle: VerifiedBundle, hold: "_ComponentsHold",
+                           *, deadline: float | None, page_cap: int) -> None:
         """No row of ``bundle`` is left to store: stop waiting for it only when that is because they are stored.
 
         A list that matches nothing right now keeps the bundle deferred. Stored rows whose pull stopped
-        before its acknowledgement get their cache verified, completed and sealed first.
+        before its acknowledgement get their cache verified, completed and sealed first. Cached files are
+        verified where they are; only missing ones are fetched, a page per pull within its read budget.
         """
         deferred = self._deferred_components()
         codes = frozenset(_intraday_symbol_codes())
@@ -4276,14 +4344,23 @@ class CollectorBundleAdapter:
         receipt = cache / "persisted_boundary.json"
         # Without a cache, another bundle stored these rows: there is nothing to complete.
         if _DEFER_ACK.get() and cache.is_dir() and not receipt.is_file():
-            missing = sum(int(item.get("bytes") or 0) for item in bundle.manifest_items.values()
-                          if not (cache / PurePosixPath(item["raw_path"]).name).exists())
+            items = {str(row["id"]): bundle.manifest_items[str(row["id"])] for row in listed}
+            absent = [row for row in listed
+                      if not (cache / PurePosixPath(items[str(row["id"])]["raw_path"]).name).exists()]
+            missing = sum(int(items[str(row["id"])].get("bytes") or 0) for row in absent)
             missing += len(json.dumps(dict(bundle.manifest), sort_keys=True).encode())
             if self._components_fit(missing):
-                proven = _verify_raw_window(transport, replace(bundle, items=listed), item_window=None,
-                                            deadline=None, raw_read_concurrency=1)
-                self._write_raw([(proven, {})], ())
-                self._acknowledge_boundary(proven)
+                wanted = tuple(absent[:max(page_cap - hold.raw_reads, 0)])
+                raw: Mapping[str, bytes] = {}
+                if wanted and (deadline is None or time.monotonic() < deadline):
+                    hold.raw_reads += len(wanted)
+                    try:
+                        raw = _verify_raw_window(transport, replace(bundle, items=wanted), item_window=None,
+                                                 deadline=deadline, raw_read_concurrency=1).raw_bytes
+                    except TimeoutError:
+                        logger.warning("volume components %s: cache completion ran out of time", bundle.run_id)
+                self._write_raw([(replace(bundle, items=listed, raw_bytes=raw), {})], ())
+                self._acknowledge_boundary(bundle)  # seals only a complete, intact and stored copy
             if not receipt.is_file():
                 hold.unmatched.add(bundle.cursor)
                 self._defer_components(bundle.cursor)
@@ -4307,9 +4384,8 @@ class CollectorBundleAdapter:
         """
         wanted = self._unstored_components(source_entries, base_cursor) - known
         missing: set[str] = set()
-        for key, entry in source_entries:
-            if key not in wanted:
-                continue
+        for key, entry in sorted((pair for pair in source_entries if pair[0] in wanted),
+                                 key=lambda pair: (self._turn(transport, pair[1])[0], pair[0])):
             memo = self._component_key(transport, entry)
             state = self._listed_rows_state(memo)
             if (state is None and _intraday_symbol_codes() and hold.rereads < VOLUME_COMPONENTS_MAX_REREADS
@@ -4319,6 +4395,7 @@ class CollectorBundleAdapter:
                     self._remember_component_rows(memo, self._verified_metadata(transport, entry))
                 except (SourceEvidenceError, OSError) as exc:
                     logger.error("volume components %s cannot be judged: %s", entry.get("run_id"), exc)
+                    self._send_back(memo, failed=True)
                 state = self._listed_rows_state(memo)
             if state not in {"stored", "unlisted"}:
                 missing.add(key)

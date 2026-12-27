@@ -622,12 +622,16 @@ class RetentionSweeper:
                 cited.append(self._cited_caches())
             if self._cache_cited(copy, cited[0]):
                 return True
+            days = _bundle_days(copy)
+            # Bars, quarantine or a verdict of one of its sessions; unknown sessions are kept too.
+            if days is None or any(self._held_by_minute_store(d) for d in days):
+                return True
             try:
                 pins = self.pin_source.read() if self.pin_source is not None else None
             except PinSourceUnavailable:
                 return False
             run = copy.name.removeprefix(components_store.VOLUME_COMPONENTS_PRUNING_PREFIX).removeprefix("bundle-")
-            return pins is not None and (run in pins.run_ids or bool((_bundle_days(copy) or set()) & pins.trade_dates))
+            return pins is not None and (run in pins.run_ids or bool(days & pins.trade_dates))
 
         components_store.restore_component_leftovers(self.keyed_root, referenced)
 

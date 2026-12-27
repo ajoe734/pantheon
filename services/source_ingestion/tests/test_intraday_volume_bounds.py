@@ -482,6 +482,7 @@ def _alter_row(bundle: Path, change: dict, *, legacy: bool) -> None:
     (True, {"volume": 42}, "raw response"),
     (True, {"market": "TPEX"}, "raw response"),
     (True, {"symbol": "9999"}, "item id"),  # would otherwise drop out of the symbol filter unseen
+    (True, {"dataset": "tw_price_daily"}, "another dataset"),  # would otherwise pass as a daily close
 ])
 def test_an_altered_items_row_is_neither_published_nor_acknowledged(tmp_path, monkeypatch, legacy, change, reason):
     root, host, adapter, cursor = _setup_after_price(tmp_path, monkeypatch)
@@ -587,3 +588,130 @@ def test_consumed_bundles_without_listed_rows_are_reread_in_bounded_steps_once(t
     # Two more reads: the newest consumed bundle is the boundary an idle pull re-verifies.
     assert max(reads) <= per_pull + 2, reads
     assert reads[-1] <= 2 and result.observed["health_state"] == "healthy", reads
+
+
+# ---- failed reads, cache completion and unsealed caches stay inside their limits -------------------
+
+
+def _publish_many(host: Path, count: int) -> list[str]:
+    runs = [f"volume-components-20261222T10{minute:02d}00Z" for minute in range(1, count + 1)]
+    for run in runs:
+        _publish_components(host, _items(), run_id=run)
+    _host_status(host)
+    return runs
+
+
+def _restart() -> None:
+    collector_bundle._COMPONENT_ROWS.clear()
+    collector_bundle._COMPONENT_VERDICTS.clear()
+    collector_bundle._COMPONENT_BLOCKED.clear()
+    collector_bundle._METADATA_CACHE.clear()
+
+
+def _clocked(adapter, host: Path, monkeypatch, budget: float):
+    clock = [0.0]
+    monkeypatch.setattr(collector_bundle.time, "monotonic", lambda: clock[0])
+    transport = _ClockedTransport(host, clock)
+    return replace(adapter, transport=transport, read_budget_seconds=budget), transport
+
+
+def test_failed_rereads_are_charged_to_the_read_limit(tmp_path, monkeypatch):
+    root, host, adapter, cursor = _setup_after_price(tmp_path, monkeypatch, "9999.TWSE")
+    _publish_many(host, 11)
+    cursor = _deliver(adapter, root, cursor=cursor, run="consume").next_cursor
+    _publish_price_again(host)
+    cursor = _deliver(adapter, root, cursor=cursor, run="price-2").next_cursor
+    _restart()
+    for items in (host / "bundles").rglob("volume-components-*/items.jsonl"):
+        items.write_bytes(b"")
+    adapter, transport = _clocked(adapter, host, monkeypatch, 15)
+
+    result = _deliver(adapter, root, cursor=cursor, run="idle")
+
+    assert len(transport.component_reads) <= 2 * collector_bundle.VOLUME_COMPONENTS_MAX_REREADS
+    assert result.observed["health_state"] == "degraded"
+    assert any("volume_components_unreadable" in r for r in result.observed["reasons"])
+
+
+def test_unreadable_bundles_do_not_hold_back_a_complete_one(tmp_path, monkeypatch):
+    root, host, adapter, cursor = _setup_after_price(tmp_path, monkeypatch, "9999.TWSE")
+    runs = _publish_many(host, 8)
+    cursor = _deliver(adapter, root, cursor=cursor, run="consume").next_cursor
+    for run in ("volume-components-20261222T100000Z", *runs[:-1]):
+        (bundle,) = (host / "bundles").rglob(run)
+        for raw in (bundle / "raw").iterdir():
+            raw.unlink()
+    monkeypatch.setenv(ENV, "2330.TWSE")
+
+    pulls = [_deliver(adapter, root, cursor=cursor, run=f"pull-{i}") for i in range(3)]
+
+    assert "collector_volume_components_unreadable:8" in pulls[0].observed["reasons"]
+    # Unreadable ones are never called a capacity refusal; the ninth waits its turn in the first pull only.
+    assert not any("capacity_full" in r for p in pulls[1:] for r in p.observed["reasons"])
+    assert _stored(root) == _expected("2330")  # the ninth, complete one got its turn
+
+
+def test_more_consumed_bundles_than_the_row_cache_are_all_judged(tmp_path, monkeypatch):
+    monkeypatch.setattr(collector_bundle, "_COMPONENT_ROWS_ENTRIES", 4)
+    root, host, adapter, cursor = _setup_after_price(tmp_path, monkeypatch, "9999.TWSE")
+    _publish_many(host, 19)
+    cursor = _deliver(adapter, root, cursor=cursor, run="consume").next_cursor
+    _publish_price_again(host)
+    cursor = _deliver(adapter, root, cursor=cursor, run="price-2").next_cursor
+    _restart()
+
+    pulls = [_deliver(adapter, root, cursor=cursor, run=f"idle-{i}") for i in range(4)]
+
+    assert any("volume_components_unjudged" in r for r in pulls[0].observed["reasons"])
+    assert not any("capacity_full" in r for p in pulls for r in p.observed["reasons"])
+    assert pulls[-1].observed["health_state"] == "healthy", pulls[-1].observed["reasons"]
+
+
+def _stopped_before_ack(tmp_path, monkeypatch):
+    root, host, adapter, cursor = _setup_after_price(tmp_path, monkeypatch)
+    with deferred_collector_acknowledgement():
+        assert len(_ingest(adapter, root, cursor=cursor, run="components-1").records) == 8
+    gc.collect()  # releases the store lock, as the stopped process would
+    (cache,) = _cache_dirs(root)
+    return root, host, _adapter(host, root), cursor, cache
+
+
+@pytest.mark.parametrize("lost", [0, 8])
+def test_completing_a_cache_shares_the_read_budget(tmp_path, monkeypatch, lost):
+    root, host, adapter, cursor, cache = _stopped_before_ack(tmp_path, monkeypatch)
+    for path in sorted(p for p in cache.iterdir() if p.name != "manifest.json")[:lost]:
+        path.unlink()
+    adapter, transport = _clocked(adapter, host, monkeypatch, 3)
+
+    raw_reads = []
+    for i in range(8):
+        transport.component_reads = []
+        collector_bundle._METADATA_CACHE.clear()
+        cursor = _deliver(adapter, root, cursor=cursor, run=f"seal-{i}").next_cursor
+        raw_reads.append(sum("/raw/" in path for path in transport.component_reads))
+        if collector_bundle.sealed_component_cache(cache):
+            break
+
+    assert collector_bundle.sealed_component_cache(cache), raw_reads
+    assert sum(raw_reads) == lost and max(raw_reads) <= 3, raw_reads
+
+
+def test_a_cache_that_cannot_be_sealed_stays_degraded_while_prices_flow(tmp_path, monkeypatch):
+    root, host, adapter, cursor, cache = _stopped_before_ack(tmp_path, monkeypatch)
+    limit = collector_bundle.VOLUME_COMPONENTS_MAX_BYTES
+    monkeypatch.setattr(collector_bundle, "VOLUME_COMPONENTS_MAX_BYTES",
+                        collector_bundle.volume_components_usage(root)["total_bytes"])
+    first = _deliver(adapter, root, cursor=cursor, run="full")
+    _publish_price_again(host)
+    price = _deliver(adapter, root, cursor=first.next_cursor, run="price-2")
+    idle = [_deliver(adapter, root, cursor=price.next_cursor, run=f"idle-{i}") for i in (1, 2)]
+
+    assert price.records and price.next_cursor != first.next_cursor
+    assert not (cache / "persisted_boundary.json").exists()
+    for pull in (first, price, *idle):
+        assert pull.observed["health_state"] == "degraded", pull.observed["reasons"]
+
+    monkeypatch.setattr(collector_bundle, "VOLUME_COMPONENTS_MAX_BYTES", limit)
+    _deliver(adapter, root, cursor=price.next_cursor, run="room")
+    assert collector_bundle.sealed_component_cache(cache)
+    assert _deliver(adapter, root, cursor=price.next_cursor, run="settled").observed["health_state"] == "healthy"
