@@ -1268,23 +1268,36 @@ def _traced_packet(pid, day, *, demands=("rd-1",), tenant="t1", count=0, publica
     return pk
 
 
+_UNSET = object()
+
+
 def _fresh_attempt(aid, tid, did, pid="p1", *, day="2026-12-25", gate_ts=None, tenant="t1",
                    family="template:qlib_alpha158:beta", dataset="gmd-2026-12-24-abc",
-                   gate_run_id=None, status="rejected", failed_checks=("oos_sharpe_positive_after_costs",),
+                   gate_run_id=None, status="rejected", failed_checks=_UNSET,
                    paper_only=True, include_attempt_day=True, backtest_run_id=None, checks=None,
                    registration=None, registration_error=None, criterion_id="real_backtest_validation",
-                   rbv_status="failed", rbv_reason=None, gate_metadata=None, rbv_family_id=None,
+                   rbv_status=None, rbv_reason=None, gate_metadata=None, rbv_family_id=None,
                    replication_status=None, artifact_ref=None):
     ts = gate_ts or f"{day}T10:15:00Z"
-    details = {"status": rbv_status}
+    is_admitted = status == "admitted"
+    eff_rbv_status = ("passed" if is_admitted else "failed") if rbv_status is None else rbv_status
+    eff_checks = (
+        {"oos_sharpe_positive_after_costs": is_admitted}
+        if checks is None else checks
+    )
+    eff_failed_checks = (
+        ([] if is_admitted else ("oos_sharpe_positive_after_costs",))
+        if failed_checks is _UNSET else failed_checks
+    )
+    details = {"status": eff_rbv_status}
     if backtest_run_id is not False:
         details["backtest_run_id"] = backtest_run_id or f"bt-{aid}"
     if artifact_ref is not None:
         details["artifact_ref"] = artifact_ref
-    if checks is not False:
-        details["checks"] = checks if checks is not None else {"oos_sharpe_positive_after_costs": False}
-    if failed_checks is not None:
-        details["failed_checks"] = list(failed_checks)
+    if eff_checks is not False:
+        details["checks"] = eff_checks
+    if eff_failed_checks is not None:
+        details["failed_checks"] = list(eff_failed_checks)
     if rbv_reason is not None:
         details["reason"] = rbv_reason
     if rbv_family_id is not None:
@@ -1294,8 +1307,8 @@ def _fresh_attempt(aid, tid, did, pid="p1", *, day="2026-12-25", gate_ts=None, t
         "candidate_id": aid,
         "admission_status": status,
         "timestamp": ts,
-        "summary": "Real backtest failed admission conditions",
-        "results": [{"criterion_id": criterion_id, "passed": status == "admitted", "details": details}],
+        "summary": "Real Taiwan backtest passed" if is_admitted else "Real backtest failed admission conditions",
+        "results": [{"criterion_id": criterion_id, "passed": is_admitted, "details": details}],
     }
     if replication_status is not False:
         default_rep = "passed" if status == "admitted" else ("failed" if status == "rejected" else status)
@@ -3669,3 +3682,400 @@ def test_r8_distinct_passing_criterion_alongside_rbv_rejection_accepted(reversed
     assert report["verdict"] == "pending" and report["failed_personas"] == []
     ev = stage(report, "p1", "registered")["values"]["owner_evidence"]
     assert ev["fresh_total"] == 1 and ev["unverified_attempts"] == 0
+
+
+# ---------------------------------------------------------------------------
+# Codex R9 independent review regressions (POOL-REFILL-OWNER-PROGRESS-20261227).
+# ---------------------------------------------------------------------------
+
+@pytest.mark.parametrize("order", [("rd-1", "rd-2"), ("rd-2", "rd-1")])
+@pytest.mark.parametrize("case,mutate", [
+    ("rbv_passed_false_failed_status",
+     lambda g: g["results"][0].update(
+         passed=False,
+         details={
+             "status": "failed",
+             "backtest_run_id": "bt-art-1",
+             "checks": {"oos_sharpe_positive_after_costs": False},
+             "failed_checks": ["oos_sharpe_positive_after_costs"],
+         },
+     )),
+    ("duplicate_pass_then_fail_rbv",
+     lambda g: g["results"].append({
+         "criterion_id": "real_backtest_validation",
+         "passed": False,
+         "details": {"status": "failed", "backtest_run_id": "bt-art-1"},
+     })),
+    ("duplicate_fail_then_pass_rbv",
+     lambda g: g["results"].insert(0, {
+         "criterion_id": "real_backtest_validation",
+         "passed": False,
+         "details": {"status": "failed", "backtest_run_id": "bt-art-1"},
+     })),
+    ("rbv_passed_true_but_details_failed",
+     lambda g: g["results"][0]["details"].update(status="failed")),
+    ("rbv_passed_true_with_non_empty_failed_checks",
+     lambda g: g["results"][0]["details"].update(failed_checks=["oos_sharpe_positive_after_costs"])),
+    ("rbv_passed_true_with_false_check",
+     lambda g: g["results"][0]["details"].update(checks={"oos_sharpe_positive_after_costs": False})),
+    ("required_schema_validity_false",
+     lambda g: g["results"].append({"criterion_id": "schema_validity", "passed": False, "details": {}})),
+    ("required_mechanism_stage_false",
+     lambda g: g["results"].append({"criterion_id": "mechanism_stage", "passed": False, "details": {}})),
+])
+def test_r9_traced_admitted_gate_result_conflicts_fail_closed_both_orders(order, case, mutate):
+    cycles, history, binding = _r7_dual_approved_cycles(order)
+    art1 = _fresh_attempt("art-1", "t:1", "rd-1", "p1", day="2026-12-04",
+                          status="admitted", registration={"status": "approved"})
+    mutate(art1["gate"])
+    detail = _detail_body("p1", [
+        _demand_record("rd-1", "p1", created_at="2026-12-01T08:00:00Z", attempts={"art-1": art1}),
+        _demand_record("rd-2", "p1", created_at="2026-12-01T08:00:00Z", attempts={}),
+    ], snapshot_at="2026-12-09T12:00:00Z")
+    report = _run_with_details(cycles, {"p1": detail}, now=NOW,
+                               bindings=bindings_body([binding]), history=history)
+    assert report["verdict"] == "failed" and report["failed_personas"] == ["p1"], (order, case, report)
+    reg = stage(report, "p1", "registered")
+    assert reg["status"] == "failed" and reg["reason"] == "unreadable:registration_identity_mismatch", (
+        order, case, reg,
+    )
+    assert reg["values"].get("visible_refs", []) == [], (order, case, reg)
+    for downstream in ("candidate_visible", "consultation", "operator_decision", "admitted", "published", "running"):
+        assert stage(report, "p1", downstream)["status"] != "passed", (order, case, downstream)
+
+
+@pytest.mark.parametrize("order", [("rd-1", "rd-2"), ("rd-2", "rd-1")])
+def test_r9_traced_admitted_consistent_and_optional_criterion_controls_pass(order):
+    cycles, history, binding = _r7_dual_approved_cycles(order)
+    art1 = _fresh_attempt("art-1", "t:1", "rd-1", "p1", day="2026-12-04",
+                          status="admitted", registration={"status": "approved"})
+    art1["gate"]["results"].extend([
+        {"criterion_id": "schema_validity", "passed": True, "details": {}},
+        {"criterion_id": "replication_notes_present", "passed": False, "details": {"has_notes": False}},
+        {"criterion_id": "confidence_score", "passed": False, "details": {"score": 0.5}},
+    ])
+    assert art1["gate"]["results"][0]["passed"] is True
+    assert art1["gate"]["results"][0]["details"]["status"] == "passed"
+    assert art1["gate"]["results"][0]["details"]["failed_checks"] == []
+    detail = _detail_body("p1", [
+        _demand_record("rd-1", "p1", created_at="2026-12-01T08:00:00Z", attempts={"art-1": art1}),
+        _demand_record("rd-2", "p1", created_at="2026-12-01T08:00:00Z", attempts={}),
+    ], snapshot_at="2026-12-09T12:00:00Z")
+    report = _run_with_details(cycles, {"p1": detail}, now=NOW,
+                               bindings=bindings_body([binding]), history=history)
+    assert report["verdict"] == "passed" and report["failed_personas"] == [], (order, report)
+    assert [s["status"] for s in report["personas"][0]["stages"]] == ["passed"] * 9
+
+
+@pytest.mark.parametrize("order", [("rd-1", "rd-2"), ("rd-2", "rd-1")])
+def test_r9_contradictory_admitted_dates_never_shorten_overdue_registration(order):
+    cycles, history, binding = _r7_dual_approved_cycles(order)
+    art1 = _fresh_attempt("art-1", "t:1", "rd-1", "p1", day="2026-12-04",
+                          status="admitted", registration={"status": "approved"})
+    rd2_rec = _demand_record("rd-2", "p1", created_at="2026-12-01T08:00:00Z", attempts={})
+
+    def _run_case(art3):
+        detail = _detail_body("p1", [
+            _demand_record("rd-1", "p1", created_at="2026-12-01T08:00:00Z",
+                           attempts={"art-1": art1, "art-3": art3}),
+            rd2_rec,
+        ], snapshot_at="2026-12-09T12:00:00Z")
+        return _run_with_details(cycles, {"p1": detail}, now=NOW,
+                                 bindings=bindings_body([binding]), history=history)
+
+    expected_unreg = (
+        "stalled:admitted_without_registration"
+        if order[0] == "rd-1"
+        else "stalled:secondary_demand:rd-1:admitted_unregistered"
+    )
+    # Dec 1 gate.timestamp with attempt_day shifted to Dec 8 -> still 5-cycle overdue, running proof kept.
+    # Also reverse: Dec 8 gate.timestamp with attempt_day Dec 1 -> still 5-cycle overdue, running proof kept.
+    for att_day, gate_ts in (
+        ("2026-12-08", "2026-12-01T10:15:00Z"),
+        ("2026-12-01", "2026-12-08T10:15:00Z"),
+    ):
+        art3 = _fresh_attempt("art-3", "t:3", "rd-1", "p1", day=att_day, gate_ts=gate_ts,
+                              status="admitted", registration_error="TimeoutError:registry")
+        rep = _run_case(art3)
+        assert rep["verdict"] == "failed" and rep["failed_personas"] == ["p1"], (order, att_day, gate_ts, rep)
+        reg = stage(rep, "p1", "registered")
+        assert reg["status"] == "failed" and reg["reason"] == expected_unreg, (order, att_day, gate_ts, reg)
+        assert reg["values"]["weekday_cycles"] == 5 and reg["values"]["budget"] == 3
+        for downstream in ("candidate_visible", "consultation", "operator_decision", "admitted", "published", "running"):
+            assert stage(rep, "p1", downstream)["status"] == "passed", (order, downstream)
+
+    # Non-overdue contradictory dates (Dec 5 gate.timestamp vs Dec 8 attempt_day) -> unreadable_readback, running kept.
+    art3_short = _fresh_attempt("art-3", "t:3", "rd-1", "p1", day="2026-12-08", gate_ts="2026-12-05T10:15:00Z",
+                                status="admitted", registration_error="TimeoutError:registry")
+    rep_short = _run_case(art3_short)
+    assert rep_short["verdict"] == "failed" and rep_short["failed_personas"] == ["p1"]
+    assert stage(rep_short, "p1", "registered")["reason"] == "unreadable:registration_readback"
+    for downstream in ("candidate_visible", "consultation", "operator_decision", "admitted", "published", "running"):
+        assert stage(rep_short, "p1", downstream)["status"] == "passed", (order, downstream)
+
+    # Positive control: consistent in-budget Dec 8 attempt_day & gate.timestamp stays pending, running kept.
+    art3_ok = _fresh_attempt("art-3", "t:3", "rd-1", "p1", day="2026-12-08", gate_ts="2026-12-08T10:15:00Z",
+                             status="admitted", registration_error="TimeoutError:registry")
+    rep_ok = _run_case(art3_ok)
+    assert rep_ok["verdict"] == "pending" and rep_ok["failed_personas"] == []
+    reg_ok = stage(rep_ok, "p1", "registered")
+    expected_pend = (
+        "admitted_without_registration"
+        if order[0] == "rd-1"
+        else "secondary_demand:rd-1:admitted_without_registration"
+    )
+    assert reg_ok["status"] == "pending" and reg_ok["reason"] == expected_pend
+    for downstream in ("candidate_visible", "consultation", "operator_decision", "admitted", "published", "running"):
+        assert stage(rep_ok, "p1", downstream)["status"] == "passed", (order, downstream)
+
+
+@pytest.mark.parametrize("swap_packets", [False, True])
+@pytest.mark.parametrize("gate2,bt2", [
+    ("gate-shared", "bt-shared"),
+    ("gate-shared", "bt-2"),
+    ("gate-2", "bt-shared"),
+])
+def test_r9_cross_persona_duplicate_receipts_fail_without_extra_gets(swap_packets, gate2, bt2):
+    # Exact Codex R9 #3: p1/rd-1 and p2/rd-2 same tenant t1, created Dec 21 08Z, HOSTED_NOW,
+    # different aid sharing gate_run_id and/or backtest_run_id without reused_from.
+    p1_pkts = [_traced_packet("p1", d, demands=("rd-1",)) for d in ("2026-12-21", "2026-12-25")]
+    p2_pkts = [_traced_packet("p2", d, demands=("rd-2",)) for d in ("2026-12-21", "2026-12-25")]
+    packets = (p2_pkts + p1_pkts) if swap_packets else (p1_pkts + p2_pkts)
+    details = {
+        "p1": _detail_body("p1", [
+            _demand_record("rd-1", "p1", created_at="2026-12-21T08:00:00Z", search_reason="run_time_budget_exhausted",
+                           attempts={"a1": _fresh_attempt("a1", "t:1", "rd-1", "p1", day="2026-12-25",
+                                                          gate_run_id="gate-shared", backtest_run_id="bt-shared")}),
+        ]),
+        "p2": _detail_body("p2", [
+            _demand_record("rd-2", "p2", created_at="2026-12-21T08:00:00Z", search_reason="run_time_budget_exhausted",
+                           attempts={"a2": _fresh_attempt("a2", "t:2", "rd-2", "p2", day="2026-12-25",
+                                                          gate_run_id=gate2, backtest_run_id=bt2)}),
+        ]),
+    }
+    report, calls = _run_counting_details(packets, details, now=HOSTED_NOW)
+    assert sorted(calls) == ["p1", "p2"] and len(calls) == 2
+    assert report["verdict"] == "failed" and report["failed_personas"] == ["p2"]
+    ev1 = stage(report, "p1", "registered")["values"]["owner_evidence"]
+    ev2 = stage(report, "p2", "registered")["values"]["owner_evidence"]
+    assert (ev1["fresh_latest"], ev1["duplicate_attempts"]) == (1, 0)
+    assert (ev2["fresh_latest"], ev2["duplicate_attempts"]) == (0, 1)
+    assert ev1["fresh_latest"] + ev2["fresh_latest"] == 1
+    assert "rd-2" not in json.dumps(ev1) and "rd-1" not in json.dumps(ev2)
+
+
+@pytest.mark.parametrize("order", [("rd-1", "rd-2"), ("rd-2", "rd-1")])
+def test_r9_same_attempt_id_across_demands_and_personas_counted_once(order):
+    # Same persona, two demands, same attempt key/candidate_id "a1" with different gate/backtest IDs.
+    pkts_same = [_traced_packet("p1", d, demands=order) for d in ("2026-12-21", "2026-12-25")]
+    detail_same = _detail_body("p1", [
+        _demand_record("rd-1", "p1", created_at="2026-12-21T08:00:00Z", search_reason="run_time_budget_exhausted",
+                       attempts={"a1": _fresh_attempt("a1", "t:1", "rd-1", "p1", day="2026-12-25",
+                                                      gate_run_id="gate-1", backtest_run_id="bt-1")}),
+        _demand_record("rd-2", "p1", created_at="2026-12-21T08:00:00Z", search_reason="run_time_budget_exhausted",
+                       attempts={"a1": _fresh_attempt("a1", "t:2", "rd-2", "p1", day="2026-12-25",
+                                                      gate_run_id="gate-2", backtest_run_id="bt-2")}),
+    ])
+    rep_same = _run_with_details(pkts_same, {"p1": detail_same}, now=HOSTED_NOW)
+    assert rep_same["verdict"] == "failed" and rep_same["failed_personas"] == ["p1"]
+    by_id = {d["demand_id"]: d for d in stage(rep_same, "p1", "registered")["values"]["open_demands"]}
+    assert (by_id["rd-1"]["fresh_latest"], by_id["rd-1"]["duplicate_attempts"]) == (1, 0)
+    assert (by_id["rd-2"]["fresh_latest"], by_id["rd-2"]["duplicate_attempts"]) == (0, 1)
+
+    # Across two personas in the same tenant, both packet orders.
+    p1_pkts = [_traced_packet("p1", d, demands=("rd-1",)) for d in ("2026-12-21", "2026-12-25")]
+    p2_pkts = [_traced_packet("p2", d, demands=("rd-2",)) for d in ("2026-12-21", "2026-12-25")]
+    pkts_x = (p2_pkts + p1_pkts) if order[0] == "rd-2" else (p1_pkts + p2_pkts)
+    details_x = {
+        "p1": _detail_body("p1", [
+            _demand_record("rd-1", "p1", created_at="2026-12-21T08:00:00Z", search_reason="run_time_budget_exhausted",
+                           attempts={"a1": _fresh_attempt("a1", "t:1", "rd-1", "p1", day="2026-12-25",
+                                                          gate_run_id="gate-1", backtest_run_id="bt-1")}),
+        ]),
+        "p2": _detail_body("p2", [
+            _demand_record("rd-2", "p2", created_at="2026-12-21T08:00:00Z", search_reason="run_time_budget_exhausted",
+                           attempts={"a1": _fresh_attempt("a1", "t:2", "rd-2", "p2", day="2026-12-25",
+                                                          gate_run_id="gate-2", backtest_run_id="bt-2")}),
+        ]),
+    }
+    rep_x, calls_x = _run_counting_details(pkts_x, details_x, now=HOSTED_NOW)
+    assert len(calls_x) == 2
+    assert rep_x["verdict"] == "failed" and rep_x["failed_personas"] == ["p2"]
+    assert stage(rep_x, "p2", "registered")["reason"] == "stalled:search_only"
+    ev1 = stage(rep_x, "p1", "registered")["values"]["owner_evidence"]
+    ev2 = stage(rep_x, "p2", "registered")["values"]["owner_evidence"]
+    assert (ev1["fresh_latest"], ev1["duplicate_attempts"]) == (1, 0)
+    assert (ev2["fresh_latest"], ev2["duplicate_attempts"]) == (0, 1)
+
+
+def test_r9_cross_persona_positive_controls_distinct_tenants_reuse_and_redaction():
+    # 1. Distinct aid, gate_run_id, backtest_run_id across p1/rd-1 and p2/rd-2 -> both pending.
+    p1_pkts = [_traced_packet("p1", d, demands=("rd-1",)) for d in ("2026-12-21", "2026-12-25")]
+    p2_pkts = [_traced_packet("p2", d, demands=("rd-2",)) for d in ("2026-12-21", "2026-12-25")]
+    r_dist, calls_dist = _run_counting_details(p1_pkts + p2_pkts, {
+        "p1": _detail_body("p1", [_demand_record(
+            "rd-1", "p1", created_at="2026-12-21T08:00:00Z", search_reason="run_time_budget_exhausted",
+            attempts={"a1": _fresh_attempt("a1", "t:1", "rd-1", "p1", day="2026-12-25",
+                                           gate_run_id="gate-1", backtest_run_id="bt-1")},
+        )]),
+        "p2": _detail_body("p2", [_demand_record(
+            "rd-2", "p2", created_at="2026-12-21T08:00:00Z", search_reason="run_time_budget_exhausted",
+            attempts={"a2": _fresh_attempt("a2", "t:2", "rd-2", "p2", day="2026-12-25",
+                                           gate_run_id="gate-2", backtest_run_id="bt-2")},
+        )]),
+    }, now=HOSTED_NOW)
+    assert len(calls_dist) == 2 and r_dist["verdict"] == "pending"
+    assert stage(r_dist, "p1", "registered")["values"]["owner_evidence"]["fresh_latest"] == 1
+    assert stage(r_dist, "p2", "registered")["values"]["owner_evidence"]["fresh_latest"] == 1
+
+    # 2. Same IDs across two DIFFERENT tenants (t1 vs t2) stay isolated -> both pending.
+    p2_t2 = [_traced_packet("p2", d, demands=("rd-2",), tenant="t2") for d in ("2026-12-21", "2026-12-25")]
+    r_tenants = _run_with_details(p1_pkts + p2_t2, {
+        "p1": _detail_body("p1", [_demand_record(
+            "rd-1", "p1", tenant="t1", created_at="2026-12-21T08:00:00Z", search_reason="run_time_budget_exhausted",
+            attempts={"a1": _fresh_attempt("a1", "t:1", "rd-1", "p1", tenant="t1", day="2026-12-25",
+                                           gate_run_id="gate-same", backtest_run_id="bt-same")},
+        )], tenant="t1"),
+        "p2": _detail_body("p2", [_demand_record(
+            "rd-2", "p2", tenant="t2", created_at="2026-12-21T08:00:00Z", search_reason="run_time_budget_exhausted",
+            attempts={"a1": _fresh_attempt("a1", "t:1", "rd-2", "p2", tenant="t2", day="2026-12-25",
+                                           gate_run_id="gate-same", backtest_run_id="bt-same")},
+        )], tenant="t2"),
+    }, now=HOSTED_NOW)
+    assert r_tenants["verdict"] == "pending"
+    assert stage(r_tenants, "p1", "registered")["values"]["owner_evidence"]["fresh_latest"] == 1
+    assert stage(r_tenants, "p2", "registered")["values"]["owner_evidence"]["fresh_latest"] == 1
+
+    # 3. Explicit valid reused_from on p2/rd-2 credited only as reuse (never fresh).
+    r_reuse = _run_with_details(p1_pkts + p2_pkts, {
+        "p1": _detail_body("p1", [_demand_record(
+            "rd-1", "p1", created_at="2026-12-21T08:00:00Z", search_reason="run_time_budget_exhausted",
+            attempts={"a1": _fresh_attempt("a1", "t:1", "rd-1", "p1", day="2026-12-25",
+                                           gate_run_id="gate-1", backtest_run_id="bt-1")},
+        )]),
+        "p2": _detail_body("p2", [_demand_record(
+            "rd-2", "p2", created_at="2026-12-21T08:00:00Z", search_reason="run_time_budget_exhausted",
+            attempts={"reuse-1": {
+                **_reused_attempt("reuse-1", "t:1", "rd-2", "p2", day="2026-12-25", source_did="rd-1"),
+                "reused_from": {"demand_id": "rd-1", "attempt_id": "a1", "gate_run_id": "gate-1"},
+            }},
+        )]),
+    }, now=HOSTED_NOW)
+    assert r_reuse["failed_personas"] == ["p2"]
+    ev2 = stage(r_reuse, "p2", "registered")["values"]["owner_evidence"]
+    assert (ev2["fresh_latest"], ev2["reused_latest"], ev2["unverified_attempts"]) == (0, 1, 0)
+
+    # 4. Corrupt/foreign attempt on p1 does not poison p2 or leak foreign tenant ID.
+    r_red = _run_with_details(p1_pkts + p2_pkts, {
+        "p1": _detail_body("p1", [_demand_record(
+            "rd-1", "p1", created_at="2026-12-21T08:00:00Z", search_reason="run_time_budget_exhausted",
+            attempts={"a1": _fresh_attempt("a1", "t:1", "rd-1", "p1", tenant="foreign-secret-t9",
+                                           day="2026-12-25", gate_run_id="gate-1", backtest_run_id="bt-1")},
+        )]),
+        "p2": _detail_body("p2", [_demand_record(
+            "rd-2", "p2", created_at="2026-12-21T08:00:00Z", search_reason="run_time_budget_exhausted",
+            attempts={"a1": _fresh_attempt("a1", "t:1", "rd-2", "p2", day="2026-12-25",
+                                           gate_run_id="gate-1", backtest_run_id="bt-1")},
+        )]),
+    }, now=HOSTED_NOW)
+    assert r_red["failed_personas"] == ["p1"]
+    assert stage(r_red, "p1", "registered")["reason"] == "unreadable:open_demands_attempt_scope_mismatch"
+    assert stage(r_red, "p2", "registered")["status"] == "pending"
+    assert stage(r_red, "p2", "registered")["values"]["owner_evidence"]["fresh_latest"] == 1
+    assert "foreign-secret-t9" not in json.dumps(r_red)
+    assert "foreign-secret-t9" not in probe.render(r_red)
+
+
+def _r9_no_search_attempt_case(attempts):
+    pk = _traced_packet("p1", "2026-12-25", demands=("rd-1",))
+    pk["pool_autonomy"]["act"]["discovery"] = []
+    rec = _demand_record("rd-1", "p1", created_at="2026-12-22T09:00:00Z", has_search=False)
+    rec["discovery"] = {"template_search": {"attempts": attempts}}
+    return _run_with_details([pk], {"p1": _detail_body("p1", [rec])}, now=HOSTED_NOW)
+
+
+def _r9_missing_status_fresh():
+    att = _fresh_attempt("a1", "t:1", "rd-1", "p1", day="2026-12-25")
+    att.pop("status")
+    att["gate"].pop("admission_status")
+    return {"a1": att}
+
+
+def _r9_pending_fresh():
+    att = _fresh_attempt("a1", "t:1", "rd-1", "p1", day="2026-12-25")
+    att["status"] = "pending"
+    att["gate"]["admission_status"] = "pending"
+    att["gate"]["replication_status"] = "pending"
+    return {"a1": att}
+
+
+def _r9_self_reused(source_did="rd-1", source_aid="r1", status="rejected"):
+    att = _reused_attempt("r1", "t:1", "rd-1", "p1", day="2026-12-25", source_did=source_did)
+    att["reused_from"]["attempt_id"] = source_aid
+    if status is None:
+        att.pop("status")
+    else:
+        att["status"] = status
+    return {"r1": att}
+
+
+@pytest.mark.parametrize("case,attempts", [
+    ("fresh_status_and_admission_deleted", _r9_missing_status_fresh()),
+    ("fresh_all_pending", _r9_pending_fresh()),
+    ("reused_self_same_demand_and_aid", _r9_self_reused(source_did="rd-1", source_aid="r1")),
+    ("reused_self_same_demand_only", _r9_self_reused(source_did="rd-1", source_aid="src-other")),
+    ("reused_self_same_aid_only", _r9_self_reused(source_did="rd-src", source_aid="r1")),
+    ("reused_pending_status", _r9_self_reused(source_did="rd-src", source_aid="src-other", status="pending")),
+    ("reused_deleted_status", _r9_self_reused(source_did="rd-src", source_aid="src-other", status=None)),
+])
+def test_r9_non_terminal_or_self_reused_attempt_never_lifts_no_search_attempt(case, attempts):
+    report = _r9_no_search_attempt_case(attempts)
+    assert report["verdict"] == "failed" and report["failed_personas"] == ["p1"], (case, report)
+    st = stage(report, "p1", "search_attempted")
+    assert st["status"] == "failed" and st["reason"] == "stalled:no_search_attempt", (case, st)
+    assert st["values"]["weekday_cycles"] == 3 and st["values"]["budget"] == 2, (case, st)
+    ev = stage(report, "p1", "registered")["values"]["owner_evidence"]
+    assert ev["unverified_attempts"] == 1 and ev["fresh_total"] == 0, (case, ev)
+
+
+def test_r9_valid_terminal_and_valid_reuse_controls_lift_no_search_attempt():
+    # 1. Valid terminal rejected fresh attempt lifts no_search_attempt.
+    r_rej = _r9_no_search_attempt_case({"a1": _fresh_attempt("a1", "t:1", "rd-1", "p1", day="2026-12-25")})
+    assert r_rej["verdict"] == "pending" and r_rej["failed_personas"] == []
+    assert stage(r_rej, "p1", "search_attempted")["status"] == "passed"
+    ev_rej = stage(r_rej, "p1", "registered")["values"]["owner_evidence"]
+    assert (ev_rej["fresh_total"], ev_rej["unverified_attempts"]) == (1, 0)
+
+    # 2. Valid terminal insufficient_history fresh attempt lifts no_search_attempt.
+    r_ins = _r9_no_search_attempt_case({
+        "a1": _fresh_attempt("a1", "t:1", "rd-1", "p1", day="2026-12-25",
+                             status="insufficient_history", replication_status="insufficient_history"),
+    })
+    assert r_ins["verdict"] == "pending" and r_ins["failed_personas"] == []
+    assert stage(r_ins, "p1", "search_attempted")["status"] == "passed"
+    reg_ins = stage(r_ins, "p1", "registered")
+    assert reg_ins["reason"] == "gate_rejected:insufficient_history"
+    assert reg_ins["values"]["owner_evidence"]["unverified_attempts"] == 0
+
+    # 3. Valid reused attempt from distinct demand/attempt lifts no_search_attempt (3 <= 3 pending).
+    r_reuse = _r9_no_search_attempt_case({
+        "r1": _reused_attempt("r1", "t:1", "rd-1", "p1", day="2026-12-25", source_did="rd-src"),
+    })
+    assert r_reuse["verdict"] == "pending" and r_reuse["failed_personas"] == []
+    assert stage(r_reuse, "p1", "search_attempted")["status"] == "passed"
+    reg_reuse = stage(r_reuse, "p1", "registered")
+    assert reg_reuse["status"] == "pending" and reg_reuse["reason"] == "search_only"
+    ev_reuse = reg_reuse["values"]["owner_evidence"]
+    assert (ev_reuse["reused_total"], ev_reuse["fresh_total"], ev_reuse["unverified_attempts"]) == (1, 0, 0)
+
+    # 4. Same valid reuse on older demand (created Dec 18, past 3 cycles) still fails stalled:search_only.
+    pk = _traced_packet("p1", "2026-12-25", demands=("rd-1",))
+    pk["pool_autonomy"]["act"]["discovery"] = []
+    old_rec = _demand_record("rd-1", "p1", created_at="2026-12-18T09:00:00Z", has_search=False)
+    old_rec["discovery"] = {"template_search": {
+        "attempts": {"r1": _reused_attempt("r1", "t:1", "rd-1", "p1", day="2026-12-25", source_did="rd-src")},
+    }}
+    r_old = _run_with_details([pk], {"p1": _detail_body("p1", [old_rec])}, now=HOSTED_NOW)
+    assert r_old["verdict"] == "failed"
+    assert stage(r_old, "p1", "search_attempted")["status"] == "passed"
+    assert stage(r_old, "p1", "registered")["reason"] == "stalled:search_only"

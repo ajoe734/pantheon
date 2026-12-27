@@ -94,6 +94,22 @@ _EXPECTED_REPLICATION_STATUS = {
     "admitted": "passed",
     "insufficient_history": "insufficient_history",
 }
+_VALID_TERMINAL_ATTEMPT_STATUSES = frozenset(_EXPECTED_REPLICATION_STATUS.keys())
+_VALID_REUSED_ATTEMPT_STATUSES = frozenset({"rejected", "insufficient_history"})
+REQUIRED_GATE_CRITERIA = frozenset({
+    "schema_validity",
+    "lineage_complete",
+    "governance_context",
+    "no_live_bypass",
+    "real_backtest_validation",
+    "mechanism_stage",
+})
+OPTIONAL_GATE_CRITERIA = frozenset({
+    "confidence_score",
+    "replication_notes_present",
+    "evaluation_hypotheses",
+    "implementation_ready",
+})
 _IDENTITY_CORRUPT_REASONS = frozenset({
     "unreadable:registration_identity_mismatch",
     "unreadable:open_demands_attempt_scope_mismatch",
@@ -357,40 +373,22 @@ def _budget_for_reason(reason: str) -> int:
     return SEARCH_BUDGET_CYCLES if "no_search_attempt" in reason else SAME_OUTCOME_BUDGET_CYCLES
 
 
-def judge_persona(persona_id: str, cycles: List[Dict[str, Any]], history: Any, bindings: Any,
-                  fetch_decision: Optional[Callable[[str], Any]] = None,
-                  fetch_detail: Optional[Callable[[str], Any]] = None,
-                  now: Optional[datetime] = None) -> Dict[str, Any]:
-    """Judge one short persona. ``history``/``bindings`` are parsed bodies or a ReadFailed."""
-    now = _utc(now) if now is not None else None
+def _persona_preflight(persona_id: str, cycles: List[Dict[str, Any]],
+                       now: Optional[datetime]) -> Optional[Dict[str, Any]]:
+    """Compute demand/trace/search state and detail-fetch decision shared by judge() and judge_persona()."""
     if _cycles_scope_mismatch(persona_id, cycles):
-        safe_ref = f"persona:{persona_id}"
-        has_open = any(bool(_list(_orient(c).get("open_demands"))) for c in cycles)
-        stage_name = "registered" if has_open else "demand_open"
-        stages: Dict[str, Dict[str, Any]] = {
-            stage_name: _stage(stage_name, "failed", "unreadable:registration_identity_mismatch", safe_ref)
-        }
-        result = _finish(persona_id, {"ref": safe_ref, "pool": {}}, stages)
-        result["publication"] = {"status": None, "reason": None,
-                                 "operator_decision_id": None, "decision_mode": None}
-        return result
+        return None
     latest = cycles[-1]
     pool = latest["pool"]
-    ref = latest["ref"]
-    stages = {}
-
     if pool.get("status") != "completed":
-        stages["demand_open"] = _stage("demand_open", "failed",
-                                       f"pool_cycle_{pool.get('status')}:{str(pool.get('reason'))[:100]}", ref)
-        return _finish(persona_id, latest, stages)
-
+        return None
+    ref = latest["ref"]
     episode = _episode(cycles)
     cycle_stale = now is not None and (
         latest["day"] > now.date() or weekday_cycles(latest["day"], now.date()) > SEARCH_BUDGET_CYCLES
     )
     stale_days = weekday_cycles(latest["day"], now.date()) if (now is not None and latest["day"] <= now.date()) else 0
     demand, run = _demand_run(cycles)
-    decide = _dict(pool.get("decide"))
     act_first_demands: set[str] = set()
     act_created_order: List[str] = _act_created_demand_ids(latest)
     act_created_siblings: List[str] = []
@@ -400,44 +398,16 @@ def judge_persona(persona_id: str, cycles: List[Dict[str, Any]], history: Any, b
             or ("tenant_id" in c["pool"] and c["pool"].get("tenant_id") != c.get("tenant_id"))
             for c in cycles
         ):
-            stages["demand_open"] = _stage("demand_open", "failed", "unreadable:registration_identity_mismatch", ref)
-            return _finish(persona_id, latest, stages)
-        opened = decide.get("kind") == "open_demand"
+            return None
         if not act_created_order:
-            if opened and cycle_stale:
-                stages["demand_open"] = _stage(
-                    "demand_open", "failed", "stalled:stale_cycle", ref,
-                    weekday_cycles=stale_days, budget=SEARCH_BUDGET_CYCLES)
-            else:
-                stages["demand_open"] = _stage("demand_open", "pending" if opened else "failed",
-                                               "demand_opened_this_cycle" if opened else "short_pool_without_open_demand", ref)
-            stages["consultation"] = _consultation(
-                episode, latest, _stage("candidate_visible", "pending", "not_reached", ref))
-            stages["operator_decision"] = _operator(latest, stages["consultation"], fetch_decision)
-            result = _finish(persona_id, latest, stages)
-            pub = _dict(_dict(pool.get("act")).get("publication"))
-            result["publication"] = {
-                "status": pub.get("status"), "reason": pub.get("reason") or pub.get("consultation_reason"),
-                "operator_decision_id": pub.get("operator_decision_id"), "decision_mode": pub.get("decision_mode"),
-            }
-            return result
+            return None
         demand = act_created_order[0]
         act_first_demands = set(act_created_order)
         run = [latest]
-        if cycle_stale:
-            stages["demand_open"] = _stage(
-                "demand_open", "failed", "stalled:stale_cycle", ref,
-                demand_id=demand, weekday_cycles=stale_days, budget=SEARCH_BUDGET_CYCLES)
-        else:
-            stages["demand_open"] = _stage(
-                "demand_open", "pending", "demand_opened_this_cycle", ref, demand_id=demand)
         age = 0
     else:
         age = weekday_cycles(run[0]["day"], latest["day"])
-        stages["demand_open"] = _stage("demand_open", "passed", "demand_open", ref, demand_id=demand,
-                                       age_weekday_cycles=age, since=str(run[0]["day"]))
 
-    count = _orient(latest).get("candidate_count")
     latest_open_demands: List[str] = []
     for raw_d in (act_created_order if act_first_demands else _list(_orient(latest).get("open_demands"))):
         sd = str(raw_d)
@@ -502,13 +472,133 @@ def judge_persona(persona_id: str, cycles: List[Dict[str, Any]], history: Any, b
     registration = demand_bases[demand]
     has_registration_trace = _orient(latest).get("registration_trace") is not None
     base_code, base_over = _base_reg_info(registration)
-    need_detail = fetch_detail is not None and corrupt_trace is None and (
+    need_detail = corrupt_trace is None and (
         bool(act_first_demands)
         or bool(act_created_siblings)
         or (base_code == "search_only" and (has_registration_trace or base_over))
         or (base_code == "not_reached" and has_registration_trace)
         or len(latest_open_demands) > 1
     )
+    return {
+        "latest": latest,
+        "ref": ref,
+        "episode": episode,
+        "cycle_stale": cycle_stale,
+        "stale_days": stale_days,
+        "demand": demand,
+        "run": run,
+        "age": age,
+        "act_first_demands": act_first_demands,
+        "act_created_siblings": act_created_siblings,
+        "latest_open_demands": latest_open_demands,
+        "demand_runs": demand_runs,
+        "demand_searches": demand_searches,
+        "demand_ages": demand_ages,
+        "demand_search_stages": demand_search_stages,
+        "demand_bases": demand_bases,
+        "corrupt_trace": corrupt_trace,
+        "prior_open_demands": prior_open_demands,
+        "all_visible_refs": all_visible_refs,
+        "need_detail": need_detail,
+    }
+
+
+def judge_persona(persona_id: str, cycles: List[Dict[str, Any]], history: Any, bindings: Any,
+                  fetch_decision: Optional[Callable[[str], Any]] = None,
+                  fetch_detail: Optional[Callable[[str], Any]] = None,
+                  now: Optional[datetime] = None,
+                  prefetched_detail: Optional[tuple[str, Optional[Dict[str, Dict[str, Any]]], Optional[datetime]]] = None,
+                  prefetched_deduped: Optional[Dict[str, Dict[str, Any]]] = None,
+                  preflight: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+    """Judge one short persona. ``history``/``bindings`` are parsed bodies or a ReadFailed."""
+    now = _utc(now) if now is not None else None
+    if _cycles_scope_mismatch(persona_id, cycles):
+        safe_ref = f"persona:{persona_id}"
+        has_open = any(bool(_list(_orient(c).get("open_demands"))) for c in cycles)
+        stage_name = "registered" if has_open else "demand_open"
+        stages: Dict[str, Dict[str, Any]] = {
+            stage_name: _stage(stage_name, "failed", "unreadable:registration_identity_mismatch", safe_ref)
+        }
+        result = _finish(persona_id, {"ref": safe_ref, "pool": {}}, stages)
+        result["publication"] = {"status": None, "reason": None,
+                                 "operator_decision_id": None, "decision_mode": None}
+        return result
+    latest = cycles[-1]
+    pool = latest["pool"]
+    ref = latest["ref"]
+    stages = {}
+
+    if pool.get("status") != "completed":
+        stages["demand_open"] = _stage("demand_open", "failed",
+                                       f"pool_cycle_{pool.get('status')}:{str(pool.get('reason'))[:100]}", ref)
+        return _finish(persona_id, latest, stages)
+
+    pf = preflight if preflight is not None else _persona_preflight(persona_id, cycles, now)
+    if pf is None:
+        episode = _episode(cycles)
+        cycle_stale = now is not None and (
+            latest["day"] > now.date() or weekday_cycles(latest["day"], now.date()) > SEARCH_BUDGET_CYCLES
+        )
+        stale_days = weekday_cycles(latest["day"], now.date()) if (now is not None and latest["day"] <= now.date()) else 0
+        if any(
+            ("persona_id" in c["pool"] and c["pool"].get("persona_id") != persona_id)
+            or ("tenant_id" in c["pool"] and c["pool"].get("tenant_id") != c.get("tenant_id"))
+            for c in cycles
+        ):
+            stages["demand_open"] = _stage("demand_open", "failed", "unreadable:registration_identity_mismatch", ref)
+            return _finish(persona_id, latest, stages)
+        opened = _dict(pool.get("decide")).get("kind") == "open_demand"
+        if opened and cycle_stale:
+            stages["demand_open"] = _stage(
+                "demand_open", "failed", "stalled:stale_cycle", ref,
+                weekday_cycles=stale_days, budget=SEARCH_BUDGET_CYCLES)
+        else:
+            stages["demand_open"] = _stage("demand_open", "pending" if opened else "failed",
+                                           "demand_opened_this_cycle" if opened else "short_pool_without_open_demand", ref)
+        stages["consultation"] = _consultation(
+            episode, latest, _stage("candidate_visible", "pending", "not_reached", ref))
+        stages["operator_decision"] = _operator(latest, stages["consultation"], fetch_decision)
+        result = _finish(persona_id, latest, stages)
+        pub = _dict(_dict(pool.get("act")).get("publication"))
+        result["publication"] = {
+            "status": pub.get("status"), "reason": pub.get("reason") or pub.get("consultation_reason"),
+            "operator_decision_id": pub.get("operator_decision_id"), "decision_mode": pub.get("decision_mode"),
+        }
+        return result
+
+    episode = pf["episode"]
+    cycle_stale = pf["cycle_stale"]
+    stale_days = pf["stale_days"]
+    demand = pf["demand"]
+    run = pf["run"]
+    age = pf["age"]
+    act_first_demands = pf["act_first_demands"]
+    act_created_siblings = pf["act_created_siblings"]
+    latest_open_demands = pf["latest_open_demands"]
+    demand_runs = pf["demand_runs"]
+    demand_searches = pf["demand_searches"]
+    demand_ages = pf["demand_ages"]
+    demand_search_stages = pf["demand_search_stages"]
+    demand_bases = pf["demand_bases"]
+    corrupt_trace = pf["corrupt_trace"]
+    prior_open_demands = pf["prior_open_demands"]
+    all_visible_refs = pf["all_visible_refs"]
+
+    if act_first_demands:
+        if cycle_stale:
+            stages["demand_open"] = _stage(
+                "demand_open", "failed", "stalled:stale_cycle", ref,
+                demand_id=demand, weekday_cycles=stale_days, budget=SEARCH_BUDGET_CYCLES)
+        else:
+            stages["demand_open"] = _stage(
+                "demand_open", "pending", "demand_opened_this_cycle", ref, demand_id=demand)
+    else:
+        stages["demand_open"] = _stage("demand_open", "passed", "demand_open", ref, demand_id=demand,
+                                       age_weekday_cycles=age, since=str(run[0]["day"]))
+
+    count = _orient(latest).get("candidate_count")
+    registration = demand_bases[demand]
+    need_detail = pf["need_detail"] and (prefetched_detail is not None or fetch_detail is not None)
     merged_search = _merge_search_stages(demand, latest_open_demands, demand_search_stages)
     demand_base_stages: Dict[str, Dict[str, Any]] = demand_bases
     demand_reg_stages: Dict[str, Dict[str, Any]] = demand_bases
@@ -517,12 +607,16 @@ def judge_persona(persona_id: str, cycles: List[Dict[str, Any]], history: Any, b
     if corrupt_trace is not None:
         registration = corrupt_trace
     elif need_detail:
-        try:
-            raw_detail: Any = fetch_detail(persona_id)
-        except ReadFailed as exc:
-            raw_detail = exc
-        status, open_demands, snapshot_at = _parse_open_demands(
-            raw_detail, tenant_id=latest.get("tenant_id"), persona_id=persona_id, latest=latest, now=now)
+        if prefetched_detail is not None:
+            status, open_demands, snapshot_at = prefetched_detail
+        else:
+            assert fetch_detail is not None
+            try:
+                raw_detail: Any = fetch_detail(persona_id)
+            except ReadFailed as exc:
+                raw_detail = exc
+            status, open_demands, snapshot_at = _parse_open_demands(
+                raw_detail, tenant_id=latest.get("tenant_id"), persona_id=persona_id, latest=latest, now=now)
         if status != "ok":
             keep = {k: registration["values"][k] for k in ("demand_id", "attempts", "action")
                     if k in registration["values"]}
@@ -541,6 +635,7 @@ def judge_persona(persona_id: str, cycles: List[Dict[str, Any]], history: Any, b
                 prior_open_demands=prior_open_demands,
                 act_first_demands=act_first_demands,
                 act_created_siblings=act_created_siblings,
+                prefetched_deduped=prefetched_deduped,
             )
     else:
         registration = _merge_base_demands(demand, latest_open_demands, demand_bases, all_visible_refs)
@@ -914,6 +1009,172 @@ def _index_gate_results(results: Any) -> tuple[bool, Dict[str, Dict[str, Any]]]:
     return True, indexed
 
 
+def _admitted_gate_results_valid(att: Mapping[str, Any], gate: Mapping[str, Any]) -> bool:
+    """Validate that an admitted attempt's gate results contain no duplicate, conflicting, or failing required rows."""
+    ok, indexed = _index_gate_results(gate.get("results"))
+    if not ok:
+        return False
+    for cid, row in indexed.items():
+        is_optional = (
+            (cid in OPTIONAL_GATE_CRITERIA and row.get("required") is not True)
+            or row.get("required") is False
+        )
+        if not is_optional and row["passed"] is not True:
+            return False
+    rbv = indexed.get("real_backtest_validation")
+    raw_details: Any = None
+    attempt_family = str(att.get("family_id") or "").strip()
+    run_id_clean = ""
+    if rbv is not None:
+        raw_details = rbv.get("details")
+        if "details" in rbv and raw_details is not None:
+            if not isinstance(raw_details, dict):
+                return False
+            if "status" in raw_details and raw_details.get("status") not in (None, "passed"):
+                return False
+            if "failed_checks" in raw_details and raw_details.get("failed_checks") is not None:
+                fc = raw_details.get("failed_checks")
+                if not isinstance(fc, list) or len(fc) > 0:
+                    return False
+            if "checks" in raw_details and raw_details.get("checks") is not None:
+                checks = raw_details.get("checks")
+                if not isinstance(checks, dict) or not all(v is True for v in checks.values()):
+                    return False
+            sc = raw_details.get("screen_contribution")
+            if isinstance(sc, dict) and sc.get("status") == "screen_dropped":
+                return False
+            if (attempt_family and "family_id" in raw_details
+                    and raw_details.get("family_id") is not None
+                    and raw_details.get("family_id") != attempt_family):
+                return False
+            if "backtest_run_id" in raw_details and raw_details.get("backtest_run_id") is not None:
+                rid = raw_details.get("backtest_run_id")
+                if not isinstance(rid, str) or not rid.strip():
+                    return False
+                run_id_clean = rid.strip()
+            if (run_id_clean and "artifact_ref" in raw_details
+                    and raw_details.get("artifact_ref") is not None
+                    and not _artifact_ref_matches_run_id(raw_details["artifact_ref"], run_id_clean)):
+                return False
+    gmeta = gate.get("metadata")
+    if isinstance(gmeta, dict):
+        if gmeta.get("mechanism_status") == "mechanism_contradicted":
+            return False
+        if "backtest_summary" in gmeta and gmeta.get("backtest_summary") is not None:
+            bt_summary = gmeta.get("backtest_summary")
+            if not isinstance(bt_summary, dict):
+                return False
+            if "status" in bt_summary and bt_summary.get("status") not in (None, "passed"):
+                return False
+            if "failed_checks" in bt_summary and bt_summary.get("failed_checks") is not None:
+                bs_fc = bt_summary.get("failed_checks")
+                if not isinstance(bs_fc, list) or len(bs_fc) > 0:
+                    return False
+            if "checks" in bt_summary and bt_summary.get("checks") is not None:
+                bs_checks = bt_summary.get("checks")
+                if not isinstance(bs_checks, dict) or not all(v is True for v in bs_checks.values()):
+                    return False
+            if (isinstance(raw_details, dict)
+                    and "checks" in raw_details and raw_details.get("checks") is not None
+                    and "checks" in bt_summary and bt_summary.get("checks") is not None
+                    and bt_summary["checks"] != raw_details["checks"]):
+                return False
+            if (attempt_family and "family_id" in bt_summary
+                    and bt_summary.get("family_id") is not None
+                    and bt_summary.get("family_id") != attempt_family):
+                return False
+            if (isinstance(raw_details, dict)
+                    and "backtest_run_id" in raw_details and "backtest_run_id" in bt_summary
+                    and bt_summary.get("backtest_run_id") != raw_details.get("backtest_run_id")):
+                return False
+            bs_rid = bt_summary.get("backtest_run_id")
+            eff_run_id = run_id_clean or (bs_rid.strip() if isinstance(bs_rid, str) else "")
+            if (eff_run_id and "artifact_ref" in bt_summary
+                    and bt_summary.get("artifact_ref") is not None):
+                if not _artifact_ref_matches_run_id(bt_summary["artifact_ref"], eff_run_id):
+                    return False
+                if (isinstance(raw_details, dict) and raw_details.get("artifact_ref") is not None
+                        and bt_summary["artifact_ref"] != raw_details["artifact_ref"]):
+                    return False
+            bs_sc = bt_summary.get("screen_contribution")
+            if isinstance(bs_sc, dict) and bs_sc.get("status") == "screen_dropped":
+                return False
+    return True
+
+
+def _normalize_attempt_date(
+    attempt: Mapping[str, Any], *, created_at: datetime, ref_day: date,
+    now: Optional[datetime], snapshot_at: Optional[datetime],
+) -> Dict[str, Any]:
+    """Parse and validate attempt_day and gate.timestamp in UTC with conservative claim-date fallback."""
+    raw_gate = attempt.get("gate")
+    has_attempt_day = "attempt_day" in attempt and attempt["attempt_day"] is not None
+    attempt_day = _parse_day(attempt["attempt_day"]) if has_attempt_day else None
+    has_gate_ts = isinstance(raw_gate, dict) and "timestamp" in raw_gate and raw_gate["timestamp"] is not None
+    gate_ts = _parse_utc_time(raw_gate["timestamp"]) if has_gate_ts else None
+
+    def _day_in_window(d: date) -> bool:
+        if d < created_at.date() or d > ref_day:
+            return False
+        if now is not None and d > now.date():
+            return False
+        if snapshot_at is not None and d > (snapshot_at + CLOCK_SKEW).date():
+            return False
+        return True
+
+    def _ts_in_window(ts: datetime) -> bool:
+        if ts < created_at - CLOCK_SKEW or ts.date() < created_at.date() or ts.date() > ref_day:
+            return False
+        if now is not None and (ts.date() > now.date() or ts > now + CLOCK_SKEW):
+            return False
+        if snapshot_at is not None and ts > snapshot_at + CLOCK_SKEW:
+            return False
+        return True
+
+    fresh_dates_ok = False
+    eval_day: Optional[date] = None
+    used_legacy_date = False
+    if gate_ts is not None and _ts_in_window(gate_ts):
+        if has_attempt_day:
+            if (attempt_day is not None and 0 <= (gate_ts.date() - attempt_day).days <= 1
+                    and _day_in_window(attempt_day)):
+                eval_day = min(attempt_day, gate_ts.date())
+                if _day_in_window(eval_day):
+                    fresh_dates_ok = True
+        else:
+            eval_day = gate_ts.date()
+            used_legacy_date = True
+            if _day_in_window(eval_day):
+                fresh_dates_ok = True
+
+    claim_dates_consistent = (
+        (not has_attempt_day or (attempt_day is not None and _day_in_window(attempt_day)))
+        and (not has_gate_ts or (gate_ts is not None and _ts_in_window(gate_ts)))
+        and (attempt_day is None or gate_ts is None or 0 <= (gate_ts.date() - attempt_day).days <= 1)
+    )
+    if claim_dates_consistent and (attempt_day is not None or gate_ts is not None):
+        candidates = [d for d in (attempt_day, gate_ts.date() if gate_ts is not None else None) if d is not None]
+        conservative_claim_day = min(candidates)
+    elif (attempt_day is not None and _day_in_window(attempt_day)
+          and gate_ts is not None and _ts_in_window(gate_ts)):
+        conservative_claim_day = min(attempt_day, gate_ts.date())
+    else:
+        conservative_claim_day = created_at.date()
+
+    return {
+        "attempt_day": attempt_day,
+        "gate_ts": gate_ts,
+        "has_attempt_day": has_attempt_day,
+        "has_gate_ts": has_gate_ts,
+        "fresh_dates_ok": fresh_dates_ok,
+        "eval_day": eval_day,
+        "used_legacy_date": used_legacy_date,
+        "claim_dates_consistent": claim_dates_consistent,
+        "claim_date_invalid": not claim_dates_consistent,
+        "conservative_claim_day": conservative_claim_day,
+    }
+
+
 def _rbv_backtest_run_id(gate: Mapping[str, Any]) -> Optional[str]:
     ok, indexed = _index_gate_results(gate.get("results"))
     if not ok:
@@ -1079,11 +1340,11 @@ def _classify_gate_rejection(attempt: Mapping[str, Any], gate: Mapping[str, Any]
         if details.get("status") and details.get("status") != "failed":
             return f"real_backtest_validation:{_head(details.get('status'))}", False, []
         return "real_backtest_validation:unverified", False, []
+    if attempt.get("status") == "insufficient_history" or gate.get("replication_status") == "insufficient_history":
+        return "insufficient_history", False, []
     for cid in sorted(indexed):
         if indexed[cid]["passed"] is False:
             return _head(cid), False, []
-    if attempt.get("status") == "insufficient_history" or gate.get("replication_status") == "insufficient_history":
-        return "insufficient_history", False, []
     return _head(attempt.get("status") or gate.get("summary") or "gate_rejected"), False, []
 
 
@@ -1179,38 +1440,55 @@ def _extract_demand_attempts(row: Mapping[str, Any], *, tenant_id: str, persona_
     verified_reused_total = 0
     unverified_attempts = 0
     verified_fresh: List[tuple[date, datetime, str, Dict[str, Any], Dict[str, Any], bool]] = []
-    owner_admitted_claims: List[tuple[date, str, Dict[str, Any]]] = []
+    owner_admitted_claims: List[tuple[date, str, Dict[str, Any], bool]] = []
 
     for aid, attempt in attempts.items():
         if not isinstance(attempt, dict):
             unverified_attempts += 1
             continue
         if attempt.get("status") == "admitted":
-            raw_gate = attempt.get("gate")
-            raw_gate_ts = _parse_utc_time(raw_gate.get("timestamp")) if isinstance(raw_gate, dict) else None
-            raw_day = _parse_day(attempt.get("attempt_day"))
-            if raw_day is not None and raw_gate_ts is not None and 0 <= (raw_gate_ts.date() - raw_day).days <= 1:
-                claim_day = min(raw_day, raw_gate_ts.date())
-            elif raw_day is not None:
-                claim_day = raw_day
-            elif raw_gate_ts is not None:
-                claim_day = raw_gate_ts.date()
-            else:
-                claim_day = created_at.date()
-            if claim_day > ref_day:
-                claim_day = created_at.date()
-            owner_admitted_claims.append((claim_day, str(aid), attempt))
+            date_info = _normalize_attempt_date(
+                attempt, created_at=created_at, ref_day=ref_day, now=now, snapshot_at=snapshot_at,
+            )
+            owner_admitted_claims.append(
+                (date_info["conservative_claim_day"], str(aid), attempt, date_info["claim_date_invalid"])
+            )
         if "reused_from" in attempt:
             reused_total += 1
             rday = _parse_day(attempt.get("attempt_day"))
             if rday == latest_day:
                 reused_latest += 1
             rf = attempt.get("reused_from")
+            rf_demand_id = rf.get("demand_id") if isinstance(rf, dict) else None
+            rf_attempt_id = rf.get("attempt_id") if isinstance(rf, dict) else None
+            rf_gate_run_id = rf.get("gate_run_id") if isinstance(rf, dict) else None
             rf_ok = (
                 isinstance(rf, dict)
-                and all(isinstance(rf.get(k), str) and bool(rf.get(k).strip())
-                        for k in ("demand_id", "attempt_id", "gate_run_id"))
+                and isinstance(rf_demand_id, str) and bool(ID_RE.fullmatch(rf_demand_id)) and rf_demand_id != did
+                and isinstance(rf_attempt_id, str) and bool(ID_RE.fullmatch(rf_attempt_id))
+                and rf_attempt_id != aid and rf_attempt_id not in attempts
+                and isinstance(rf_gate_run_id, str) and bool(rf_gate_run_id.strip())
             )
+            reused_status = attempt.get("status")
+            template_id = attempt.get("template_id")
+            family_id = attempt.get("family_id")
+            dataset_id = attempt.get("dataset_id")
+            reused_meta_ok = (
+                isinstance(reused_status, str) and reused_status in _VALID_REUSED_ATTEMPT_STATUSES
+                and isinstance(template_id, str) and bool(template_id.strip())
+                and isinstance(family_id, str) and bool(family_id.strip())
+                and isinstance(dataset_id, str) and bool(dataset_id.strip())
+                and ("artifact" not in attempt or attempt.get("artifact") is None)
+            )
+            reused_gate = attempt.get("gate")
+            reused_gate_ok = True
+            if "gate" in attempt and reused_gate is not None:
+                reused_gate_ok = (
+                    isinstance(reused_gate, dict)
+                    and reused_gate.get("gate_run_id") == rf_gate_run_id
+                    and reused_gate.get("admission_status", reused_status) == reused_status
+                    and reused_gate.get("passed") is not True
+                )
             if (not ts_paper_only_invalid
                     and isinstance(aid, str) and ID_RE.fullmatch(aid)
                     and attempt.get("tenant_id") == tenant_id
@@ -1218,16 +1496,24 @@ def _extract_demand_attempts(row: Mapping[str, Any], *, tenant_id: str, persona_
                     and attempt.get("demand_ref") == did
                     and attempt.get("paper_only") is not False
                     and rf_ok
+                    and reused_meta_ok
+                    and reused_gate_ok
                     and rday is not None
                     and created_at.date() <= rday <= ref_day
                     and (now is None or rday <= now.date())
                     and (snapshot_at is None or rday <= (snapshot_at + CLOCK_SKEW).date())):
                 verified_reused_total += 1
+            else:
+                unverified_attempts += 1
             continue
         if ts_paper_only_invalid:
             unverified_attempts += 1
             continue
         if not isinstance(aid, str) or not ID_RE.fullmatch(aid):
+            unverified_attempts += 1
+            continue
+        status = attempt.get("status")
+        if not isinstance(status, str) or status not in _VALID_TERMINAL_ATTEMPT_STATUSES:
             unverified_attempts += 1
             continue
         if (attempt.get("tenant_id") != tenant_id or attempt.get("persona_id") != persona_id
@@ -1248,18 +1534,18 @@ def _extract_demand_attempts(row: Mapping[str, Any], *, tenant_id: str, persona_
         gate = attempt["gate"]
         gate_run_id = gate.get("gate_run_id")
         results = gate.get("results")
+        results_ok, indexed_results = _index_gate_results(results)
         if (not isinstance(gate_run_id, str) or not gate_run_id.strip()
                 or gate.get("candidate_id") != aid
-                or gate.get("admission_status") != attempt.get("status")
-                or not _index_gate_results(results)[0]):
+                or gate.get("admission_status") != status
+                or not results_ok):
             unverified_attempts += 1
             continue
-        expected_rep = _EXPECTED_REPLICATION_STATUS.get(str(attempt.get("status") or ""))
-        if (expected_rep is not None and "replication_status" in gate
-                and gate.get("replication_status") != expected_rep):
+        expected_rep = _EXPECTED_REPLICATION_STATUS[status]
+        if "replication_status" in gate and gate.get("replication_status") != expected_rep:
             unverified_attempts += 1
             continue
-        expected_passed = attempt.get("status") == "admitted"
+        expected_passed = status == "admitted"
         if "passed" in gate and gate.get("passed") is not expected_passed:
             unverified_attempts += 1
             continue
@@ -1289,34 +1575,24 @@ def _extract_demand_attempts(row: Mapping[str, Any], *, tenant_id: str, persona_
             if "family_id" in raw_meta and raw_meta.get("family_id") != family_id.strip():
                 unverified_attempts += 1
                 continue
-        gate_ts = _parse_utc_time(gate.get("timestamp"))
-        if gate_ts is None:
+        if status == "admitted" and not _admitted_gate_results_valid(attempt, gate):
             unverified_attempts += 1
             continue
-        if "attempt_day" in attempt and attempt["attempt_day"] is not None:
-            attempt_day = _parse_day(attempt["attempt_day"])
-            if attempt_day is None or not (0 <= (gate_ts.date() - attempt_day).days <= 1):
-                unverified_attempts += 1
-                continue
-            used_legacy_date = False
-        else:
-            attempt_day = gate_ts.date()
-            used_legacy_date = True
-        eval_day = min(attempt_day, gate_ts.date())
-        if (attempt_day > ref_day or eval_day > ref_day
-                or (now is not None and (attempt_day > now.date() or eval_day > now.date() or gate_ts > now + CLOCK_SKEW))):
+        if (status == "insufficient_history"
+                and "real_backtest_validation" in indexed_results
+                and indexed_results["real_backtest_validation"]["passed"] is True):
             unverified_attempts += 1
             continue
-        if snapshot_at is not None and (
-            gate_ts > snapshot_at + CLOCK_SKEW
-            or attempt_day > (snapshot_at + CLOCK_SKEW).date()
-        ):
+        date_info = _normalize_attempt_date(
+            attempt, created_at=created_at, ref_day=ref_day, now=now, snapshot_at=snapshot_at,
+        )
+        if not date_info["fresh_dates_ok"]:
             unverified_attempts += 1
             continue
-        if gate_ts < created_at - CLOCK_SKEW or eval_day < created_at.date():
-            unverified_attempts += 1
-            continue
-        verified_fresh.append((eval_day, gate_ts, aid, attempt, gate, used_legacy_date))
+        eval_day = date_info["eval_day"]
+        gate_ts = date_info["gate_ts"]
+        assert eval_day is not None and gate_ts is not None
+        verified_fresh.append((eval_day, gate_ts, aid, attempt, gate, date_info["used_legacy_date"]))
 
     return None, {
         "reused_total": reused_total,
@@ -1328,10 +1604,10 @@ def _extract_demand_attempts(row: Mapping[str, Any], *, tenant_id: str, persona_
     }
 
 
-def _deduplicate_owner_attempts(extracted_by_demand: Mapping[str, Dict[str, Any]]) -> Dict[str, Dict[str, Any]]:
-    """Enforce distinct gate_run_id and backtest_run_id across all owner demands, order-independently."""
-    resolved: Dict[str, Dict[str, Any]] = {
-        sid: {
+def _deduplicate_owner_attempts(extracted_by_scope: Mapping[Any, Dict[str, Any]]) -> Dict[Any, Dict[str, Any]]:
+    """Enforce distinct attempt_id, gate_run_id, and backtest_run_id across tenant scopes, order-independently."""
+    resolved: Dict[Any, Dict[str, Any]] = {
+        skey: {
             "accepted_admitted": [],
             "accepted_rejected": [],
             "owner_admitted_claims": list(data.get("owner_admitted_claims", [])),
@@ -1341,47 +1617,51 @@ def _deduplicate_owner_attempts(extracted_by_demand: Mapping[str, Dict[str, Any]
             "reused_latest": data["reused_latest"],
             "verified_reused_total": data.get("verified_reused_total", 0),
         }
-        for sid, data in extracted_by_demand.items()
+        for skey, data in extracted_by_scope.items()
     }
-    global_entries: List[tuple[date, datetime, str, str, Dict[str, Any], Dict[str, Any], bool]] = []
-    for sid, data in extracted_by_demand.items():
+    global_entries: List[tuple[date, datetime, Any, str, Dict[str, Any], Dict[str, Any], bool]] = []
+    for skey, data in extracted_by_scope.items():
         for eval_day, gate_ts, aid, attempt, gate, used_legacy_date in data["verified_fresh"]:
-            global_entries.append((eval_day, gate_ts, sid, aid, attempt, gate, used_legacy_date))
+            global_entries.append((eval_day, gate_ts, skey, aid, attempt, gate, used_legacy_date))
     global_entries.sort(key=lambda item: (item[0], item[1], item[2], item[3]))
 
-    seen_templates: Dict[str, set[str]] = {sid: set() for sid in extracted_by_demand}
+    seen_templates: Dict[Any, set[str]] = {skey: set() for skey in extracted_by_scope}
+    seen_attempt_ids: set[str] = set()
     seen_gate_runs: set[str] = set()
     seen_backtest_runs: set[str] = set()
 
-    for eval_day, gate_ts, sid, aid, attempt, gate, used_legacy_date in global_entries:
+    for eval_day, gate_ts, skey, aid, attempt, gate, used_legacy_date in global_entries:
+        aid_clean = aid.strip()
         tid = attempt["template_id"].strip()
         gid = gate["gate_run_id"].strip()
-        if tid in seen_templates[sid] or gid in seen_gate_runs:
-            resolved[sid]["duplicate_attempts"] += 1
+        if tid in seen_templates[skey] or aid_clean in seen_attempt_ids or gid in seen_gate_runs:
+            resolved[skey]["duplicate_attempts"] += 1
             continue
         bt_run_id = _rbv_backtest_run_id(gate)
         if attempt.get("status") == "admitted":
             if bt_run_id and bt_run_id in seen_backtest_runs:
-                resolved[sid]["duplicate_attempts"] += 1
+                resolved[skey]["duplicate_attempts"] += 1
                 continue
-            seen_templates[sid].add(tid)
+            seen_templates[skey].add(tid)
+            seen_attempt_ids.add(aid_clean)
             seen_gate_runs.add(gid)
             if bt_run_id:
                 seen_backtest_runs.add(bt_run_id)
-            resolved[sid]["accepted_admitted"].append((eval_day, aid, attempt))
+            resolved[skey]["accepted_admitted"].append((eval_day, aid, attempt))
             continue
         reason_code, is_numerical, failed_checks = _classify_gate_rejection(attempt, gate)
         if reason_code in ("real_backtest_validation:unverified", "gate_results_missing"):
-            resolved[sid]["unverified_attempts"] += 1
+            resolved[skey]["unverified_attempts"] += 1
             continue
         if is_numerical and bt_run_id and bt_run_id in seen_backtest_runs:
-            resolved[sid]["duplicate_attempts"] += 1
+            resolved[skey]["duplicate_attempts"] += 1
             continue
-        seen_templates[sid].add(tid)
+        seen_templates[skey].add(tid)
+        seen_attempt_ids.add(aid_clean)
         seen_gate_runs.add(gid)
         if bt_run_id:
             seen_backtest_runs.add(bt_run_id)
-        resolved[sid]["accepted_rejected"].append(
+        resolved[skey]["accepted_rejected"].append(
             (eval_day, gate_ts, aid, attempt, gate, used_legacy_date, reason_code, is_numerical, failed_checks)
         )
     return resolved
@@ -1444,6 +1724,7 @@ def _summarize_demand(row: Mapping[str, Any], *, tenant_id: str, persona_id: str
     non_numerical_total = 0
     admitted_unregistered = 0
     admitted_approved_missing_trace = False
+    admitted_date_conflict = False
     first_admitted_day: Optional[date] = None
     registration_error: Optional[str] = None
     rejected_by_reason: Dict[str, int] = {}
@@ -1452,7 +1733,7 @@ def _summarize_demand(row: Mapping[str, Any], *, tenant_id: str, persona_id: str
     last_qualifying_evidence: Optional[Dict[str, Any]] = None
     last_non_numerical_evidence: Optional[Dict[str, Any]] = None
 
-    for claim_day, aid, attempt in resolved.get("owner_admitted_claims", []):
+    for claim_day, aid, attempt, claim_date_invalid in resolved.get("owner_admitted_claims", []):
         if _dict(attempt.get("registration")).get("status") == "approved":
             in_trace = (aid in approved_trace_ids) if approved_trace_ids is not None else trace_approved
             if not in_trace:
@@ -1462,6 +1743,8 @@ def _summarize_demand(row: Mapping[str, Any], *, tenant_id: str, persona_id: str
             if trace_approved and refused_trace_ids and aid in refused_trace_ids:
                 continue
             admitted_unregistered += 1
+            if claim_date_invalid:
+                admitted_date_conflict = True
             if first_admitted_day is None or claim_day < first_admitted_day:
                 first_admitted_day = claim_day
             if attempt.get("registration_error"):
@@ -1533,7 +1816,12 @@ def _summarize_demand(row: Mapping[str, Any], *, tenant_id: str, persona_id: str
         state = "stalled_expired"
     elif admitted_unregistered > 0:
         assert admit_span is not None
-        state = "stalled_admitted_unregistered" if _stalled(admit_span, SAME_OUTCOME_BUDGET_CYCLES) else "admitted_unregistered"
+        if _stalled(admit_span, SAME_OUTCOME_BUDGET_CYCLES):
+            state = "stalled_admitted_unregistered"
+        elif admitted_date_conflict:
+            state = "unreadable_readback"
+        else:
+            state = "admitted_unregistered"
     elif trace_approved:
         state = "registered"
     elif exhausted:
@@ -1920,7 +2208,11 @@ def _traced_owner_attempt_conflict(
     if "artifact" in att and artifact is not None:
         if not isinstance(artifact, dict) or ("artifact_id" in artifact and artifact.get("artifact_id") != aid):
             return mismatch
+    if "gate" in att and gate is not None and not isinstance(gate, dict):
+        return mismatch
     if isinstance(gate, dict):
+        if "metadata" in gate and gate.get("metadata") is not None and not isinstance(gate.get("metadata"), dict):
+            return mismatch
         if "candidate_id" in gate and gate.get("candidate_id") != aid:
             return mismatch
         if "admission_status" in gate and gate.get("admission_status") != "admitted":
@@ -1942,6 +2234,21 @@ def _traced_owner_attempt_conflict(
                 return mismatch
             if "candidate_id" in gmeta and gmeta.get("candidate_id") != aid:
                 return mismatch
+            if "family_id" in gmeta and att.get("family_id") and gmeta.get("family_id") != str(att.get("family_id")).strip():
+                return mismatch
+        if "results" in gate and not _admitted_gate_results_valid(att, gate):
+            return mismatch
+    has_att_day = "attempt_day" in att and att["attempt_day"] is not None
+    parsed_att_day = _parse_day(att["attempt_day"]) if has_att_day else None
+    if has_att_day and parsed_att_day is None:
+        return mismatch
+    has_gate_ts = isinstance(gate, dict) and "timestamp" in gate and gate["timestamp"] is not None
+    parsed_gate_ts = _parse_utc_time(gate["timestamp"]) if has_gate_ts else None
+    if has_gate_ts and parsed_gate_ts is None:
+        return mismatch
+    if parsed_att_day is not None and parsed_gate_ts is not None:
+        if not (0 <= (parsed_gate_ts.date() - parsed_att_day).days <= 1):
+            return mismatch
     if reg is not None and not isinstance(reg, dict):
         return mismatch
     if isinstance(reg, dict):
@@ -1988,7 +2295,8 @@ def _apply_owner_evidence(open_demands: Dict[str, Dict[str, Any]],
                           stale_days: int = 0,
                           prior_open_demands: Optional[set[str]] = None,
                           act_first_demands: Optional[set[str]] = None,
-                          act_created_siblings: Optional[List[str]] = None) -> tuple[
+                          act_created_siblings: Optional[List[str]] = None,
+                          prefetched_deduped: Optional[Mapping[str, Dict[str, Any]]] = None) -> tuple[
                               Dict[str, Any], Dict[str, Any], Dict[str, Dict[str, Any]],
                               Dict[str, Dict[str, Any]], Dict[str, Dict[str, Any]], List[str]]:
     """Refine ``registered`` and ``search_attempted`` using scoped Research owner evidence without suppressing stalls."""
@@ -2034,7 +2342,11 @@ def _apply_owner_evidence(open_demands: Dict[str, Dict[str, Any]],
             extract_errors[sid] = err
         else:
             extracted_by_demand[sid] = extracted
-    deduped_by_demand = _deduplicate_owner_attempts(extracted_by_demand)
+    deduped_by_demand = (
+        dict(prefetched_deduped)
+        if prefetched_deduped is not None
+        else _deduplicate_owner_attempts(extracted_by_demand)
+    )
     owner_attempts_by_demand: Dict[str, Dict[str, Any]] = {}
     owner_attempt_owners: Dict[str, set[str]] = {}
     for sid in sorted(open_demands):
@@ -2524,13 +2836,17 @@ def judge(packets: Any, fetch_history: Callable[[str], Any], bindings: Any, now:
         return failed("unreadable:no_pool_cycle_packets_in_ooda_packets")
     judged: List[Dict[str, Any]] = []
     out_of_scope: List[str] = []
+    # Pass 1: collect persona preflights and fetch each persona's history/detail at most once,
+    # grouping valid extracted receipts by tenant for cross-persona deduplication without extra GETs.
+    persona_entries: List[tuple[str, str, List[Dict[str, Any]], Any, Optional[Dict[str, Any]],
+                                Optional[tuple[str, Optional[Dict[str, Dict[str, Any]]], Optional[datetime]]]]] = []
+    tenant_extracted: Dict[str, Dict[tuple[str, str], Dict[str, Any]]] = {}
     for pid in ids:
         cycles = persona_cycles(rows, pid)
         if not cycles:
             continue
         if _cycles_scope_mismatch(pid, cycles):
-            judged.append(judge_persona(pid, cycles, None, bindings, fetch_decision,
-                                        fetch_detail=fetch_detail, now=now))
+            persona_entries.append(("mismatch", pid, cycles, None, None, None))
             continue
         status = cycles[-1]["pool"].get("status")
         if status == "skipped" or (status == "completed" and not is_short(cycles[-1])):
@@ -2540,8 +2856,55 @@ def judge(packets: Any, fetch_history: Callable[[str], Any], bindings: Any, now:
             history: Any = fetch_history(pid)
         except ReadFailed as exc:
             history = exc
-        judged.append(judge_persona(pid, cycles, history, bindings, fetch_decision,
-                                    fetch_detail=fetch_detail, now=now))
+        pf = _persona_preflight(pid, cycles, now)
+        detail_entry: Optional[tuple[str, Optional[Dict[str, Dict[str, Any]]], Optional[datetime]]] = None
+        if fetch_detail is not None and pf is not None and pf["need_detail"]:
+            try:
+                raw_detail: Any = fetch_detail(pid)
+            except ReadFailed as exc:
+                raw_detail = exc
+            d_status, open_demands, snapshot_at = _parse_open_demands(
+                raw_detail, tenant_id=pf["latest"].get("tenant_id"),
+                persona_id=pid, latest=pf["latest"], now=now,
+            )
+            detail_entry = (d_status, open_demands, snapshot_at)
+            if d_status == "ok" and open_demands is not None:
+                tid = pf["latest"]["tenant_id"]
+                latest_day = pf["latest"]["day"]
+                for sid in sorted(open_demands):
+                    err, extracted = _extract_demand_attempts(
+                        open_demands[sid], tenant_id=tid, persona_id=pid,
+                        latest_day=latest_day, ref_day=latest_day, now=now, snapshot_at=snapshot_at,
+                    )
+                    if not err:
+                        tenant_extracted.setdefault(tid, {})[(pid, sid)] = extracted
+        persona_entries.append(("normal", pid, cycles, history, pf, detail_entry))
+
+    # Pass 2: deduplicate strictly within each tenant across all fetched personas/demands,
+    # then judge each persona in original sorted order without leaking foreign IDs.
+    tenant_deduped = {
+        tid: _deduplicate_owner_attempts(scope_map)
+        for tid, scope_map in tenant_extracted.items()
+    }
+    for kind, pid, cycles, history, pf, detail_entry in persona_entries:
+        if kind == "mismatch":
+            judged.append(judge_persona(pid, cycles, None, bindings, fetch_decision,
+                                        fetch_detail=fetch_detail, now=now))
+            continue
+        p_deduped: Optional[Dict[str, Dict[str, Any]]] = None
+        if pf is not None and detail_entry is not None and detail_entry[0] == "ok":
+            tid = pf["latest"]["tenant_id"]
+            p_deduped = {
+                sid: row for (epid, sid), row in tenant_deduped.get(tid, {}).items()
+                if epid == pid
+            }
+        judged.append(judge_persona(
+            pid, cycles, history, bindings, fetch_decision,
+            fetch_detail=fetch_detail, now=now,
+            prefetched_detail=detail_entry,
+            prefetched_deduped=p_deduped,
+            preflight=pf,
+        ))
     failed_ids = [p["persona_id"] for p in judged if p["verdict"] == "failed"]
     verdict = "failed" if failed_ids else ("pending" if any(p["verdict"] == "pending" for p in judged) else "passed")
     return {"owner": OWNER, "judged_at": _iso(now), "verdict": verdict, "failed_personas": failed_ids,
