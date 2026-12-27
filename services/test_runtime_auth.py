@@ -6,6 +6,7 @@ import json
 import os
 import tempfile
 import unittest
+from functools import partial
 from pathlib import Path
 from unittest import mock
 
@@ -183,7 +184,7 @@ class TestRuntimeManagerDynamicAuth(unittest.TestCase):
                 )
                 self.assertEqual(ctx_v3.actor_id, "file-caller-v3")
 
-    def test_explicit_static_token_and_permissive_fallbacks_preserved(self) -> None:
+    def test_static_tokens_require_explicit_local_overrides(self) -> None:
         # 1. Explicit token argument overrides env secret/file.
         arg_auth = resolve_runtime_manager_auth(
             token="local-test-actor:operator",
@@ -214,20 +215,92 @@ class TestRuntimeManagerDynamicAuth(unittest.TestCase):
         )
         self.assertEqual(ctx_env.actor_id, "env-operator")
 
-        # 3. Default token fallback when env is empty.
-        def_auth = resolve_runtime_manager_auth(env={})
-        self.assertEqual(def_auth.source, "default")
-        self.assertTrue(def_auth.used_default)
-        self.assertEqual(
-            def_auth.headers(),
-            {"Authorization": "Bearer runtime-control-internal"},
+    def test_missing_signing_settings_never_create_an_unsigned_bearer(self) -> None:
+        for env in ({}, {
+            "PANTHEON_RUNTIME_MANAGER_ACTOR_ID": "paper-signal-producer",
+            "PANTHEON_RUNTIME_MANAGER_ROLES": "operator",
+            "PANTHEON_RUNTIME_JWT_SECRET": "  ",
+        }):
+            with self.subTest(keys=list(env)):
+                auth = resolve_runtime_manager_auth(env=env)
+                self.assertFalse(auth.configured)
+                self.assertEqual(auth.token, "")
+                with self.assertRaisesRegex(ValueError, "not configured"):
+                    auth.headers()
+
+    def test_strict_rejects_unsigned_bearers(self) -> None:
+        for token in ("runtime-control-internal", "local-test-actor:operator"):
+            with self.subTest(token=token), self.assertRaises(AuthError) as rejected:
+                validate_request_auth(
+                    authorization=f"Bearer {token}",
+                    required_roles=("operator",),
+                    env=self.strict_inbound_env,
+                    allow_shared_secret=True,
+                )
+            self.assertEqual(rejected.exception.status_code, 401)
+            self.assertEqual(rejected.exception.code, "AUTH_TOKEN_FORMAT")
+
+    def test_paper_requests_refresh_signed_bearers_at_default_expiry(self) -> None:
+        from services.execution.lean_runtime.paper_signal_producer import (
+            fetch_eligible_paper_bindings,
         )
-        ctx_def = validate_request_auth(
-            authorization=def_auth.headers()["Authorization"],
-            required_roles=("operator",),
-            env={"PANTHEON_RUNTIME_AUTH_MODE": "permissive"},
+        from services.paper_fleet_reconciler.paper_fleet_reconciler import (
+            InMemoryFencedLeaderStore,
+            PaperFleetReconciler,
         )
-        self.assertEqual(ctx_def.actor_id, "runtime-control-internal")
+
+        def verify(header: str):
+            return validate_request_auth(
+                authorization=header,
+                required_roles=("operator",),
+                env=self.strict_inbound_env,
+                allow_shared_secret=True,
+            )
+
+        url = "http://runtime-manager.invalid"
+        for actor in ("paper-fleet-reconciler", "paper-signal-producer"):
+            env = {
+                **self.strict_inbound_env,
+                "PANTHEON_RUNTIME_MANAGER_ACTOR_ID": actor,
+                "PANTHEON_RUNTIME_MANAGER_ROLES": "operator",
+                "PANTHEON_TENANT_ID": "tenant-dev",
+            }
+            with (
+                self.subTest(actor=actor),
+                mock.patch.dict(os.environ, env, clear=True),
+                mock.patch("time.time", return_value=1_700_000_000) as clock,
+                mock.patch("urllib.request.urlopen") as transport,
+            ):
+                response = transport.return_value.__enter__.return_value
+                response.status = 200
+                response.read.return_value = b'{"bindings": [], "excluded": []}'
+                if actor == "paper-fleet-reconciler":
+                    fetch = PaperFleetReconciler(
+                        runtime_manager_url=url, leader_store=InMemoryFencedLeaderStore()
+                    )._fetch_fleet_state
+                else:
+                    fetch = partial(
+                        fetch_eligible_paper_bindings,
+                        url,
+                        auth=resolve_runtime_manager_auth(),
+                        raise_on_error=True,
+                    )
+
+                self.assertIsNotNone(fetch())
+                first = transport.call_args.args[0].get_header("Authorization")
+                ctx = verify(first)
+                self.assertEqual(ctx.actor_id, actor)
+                self.assertEqual(ctx.roles, {"operator"})
+                self.assertEqual(ctx.claims["allowed_tenants"], ["tenant-dev"])
+                self.assertEqual(ctx.claims["exp"] - ctx.claims["iat"], 120)
+                clock.return_value = ctx.claims["exp"]
+                with self.assertRaises(AuthError) as expired:
+                    verify(first)
+                self.assertEqual(expired.exception.code, "AUTH_JWT_EXPIRED")
+                self.assertIsNotNone(fetch())
+                renewed = verify(transport.call_args.args[0].get_header("Authorization"))
+                self.assertEqual(renewed.actor_id, actor)
+                self.assertEqual(renewed.claims["iat"], ctx.claims["exp"])
 
     def test_status_dict_and_repr_never_expose_secret_or_bearer_token(self) -> None:
         auth = resolve_runtime_manager_auth(
