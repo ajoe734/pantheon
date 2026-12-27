@@ -1,0 +1,291 @@
+{
+  "schema": "pantheon-task-evidence/v1",
+  "task_id": "GITHUB-API-QUOTA-BUDGET-20261227",
+  "owner": "Antigravity",
+  "reviewer": "Claude",
+  "problem_register_class": "RC1 WP1.3 transient/quota GitHub API (docs/operations/problem-register.md line 1192)",
+  "base_sha": "6b51c652884635a9cc05ae6ebeba24c349dfcffd",
+  "reopen_review_addressed": {
+    "pr": 9422,
+    "prior_reopen_d509a421929a": "6 fixes: (1) complete pre-merge safety fields (url/isDraft/autoMergeRequest) with gh pr view fallback and fail-closed revalidate_before_merge; (2) body-verified ETag seeding, check-runs-first short-circuit, update_gate_check never extending 30m cached_at TTL; (3) event/run-scoped latest_check_runs + _fetch_rollup_graphql_details covering #1265 both orders and same-event reruns; (4) redacted secret patterns, safe enum dev_supervisor error categories, event-time worker filtering separating unlocatable_boundary_calls, indicative-only snapshot labeling; (5) PR_CACHE_MAX_WORKFLOW_IDS=32, _safe_cache_timestamp, drop-on-load, idle 6h prune, 131072 B cap; (6) _integrate_candidate_body wrapper + test placement for 0-conflict PR #9399 composition.",
+    "current_reopen_a3d5d5a2de2f": "3 fixes: (1) trimmed evidence.json well under Runtime mirror guard 400-line diff_budget.py cap by compacting historical 2h/8h blocks, merging overlapping cost-model sections, and removing duplicate prose; (2) changed 1,063 local calls wording from 'confirmed' to 'modeled' in problem-register.md and evidence.json; (3) separated REST vs GraphQL quota-cost accounting, explicitly stating checks_pending 304 GraphQL savings do NOT offset the initial +3 REST seed on the REST pool.",
+    "ci_red_return_a381259da8c0": "Fixed Smoke acceptance failure in test_supervisor.AutoIntegratorUnblockAuthorityTests (run 52049958074 job 160961864550): mapped non-allowlisted final-pr-incomplete and final-pr-not-open literals in revalidate_before_merge to canonical unblock_contract.REASONS values (final-pr-refresh-failed for incomplete/malformed safety fields or empty state; final-pr-missing for non-OPEN state), synced origin/dev de2b309fbc44, and added unblock_contract.REASONS membership plus end-to-end open_unblock=True assertions in test_auto_integrator.py.",
+    "ci_red_return_35557fb9f5d7": "CI run 52067703125 on 35557fb9f5d7 passed Smoke acceptance, Commit trailers, Runtime mirror guard, Test sweep (shard 0/1/2), Service suites (postgres/heavy installs/misc), Research suite, and Pantheon canonical review gate; only Service suites (runtime) (job 161032659563) failed due to an unrelated 1s wall-clock flake in services/telemetry/test_runtime_summary_projection.py:339 (age_seconds 2157355 != 2157354), recorded in residual_findings_outside_scope. Resolved Codex residual finding from 35557fb9f5d7 by moving DEFAULT_PR_CACHE_FILE to .orchestrator/worker-runtime/auto-integrator-pr-cache.json (ignored by .gitignore:35) with unit test coverage. Synced origin/dev b9672a7477c6 and re-verified 0-conflict merge-tree with PR #9399 (e8da3ba0d244).",
+    "reopen_review_c7f92a1c975f": "Claude reopen on PR #9422 (head c7f92a1c975f): gh v2.45.0 pr list only returns the first 100 statusCheckRollup contexts without truncation warning, whereas gh pr view paginates all contexts via preloadPrChecks. Superseded in reopen_review_049ccab863c6 by unconditionally using gh pr list --json number + gh pr view --json PR_DETAIL_FIELDS on every cache miss (avoiding the 10-pt pr list cost). Hardened scripts/measure_github_api_usage.py with unit tests.",
+    "reopen_review_049ccab863c6": "Claude reopen on PR #9422 (head 049ccab863c6): GraphQL bills by points (rateLimit.cost by nodeCount), not call count. Verified on gh 2.45.0 via GH_DEBUG=api + rateLimit{cost nodeCount} on PR #9422: gh pr list --json PR_DETAIL_FIELDS --limit 10 = 10 pts (nodeCount=102020) vs gh pr list --json number = 1 pt (nodeCount=10) + gh pr view --json PR_DETAIL_FIELDS = 1 pt (nodeCount=10201, paginated >100 contexts) + _fetch_rollup_graphql_details = 1 pt (nodeCount=100). Reverted fetch_pr_for_task normal path to always run gh pr list --json number + gh pr view --json PR_DETAIL_FIELDS on cache miss, deleted PR_LIST_ROLLUP_PAGE_SIZE and _pr_list_item_needs_view, kept diagnostic-only isRequired and 304 ETag cache (0 pts on hit, 2 pts on miss vs 3 pts base, never exceeding base). Updated quota_cost_model_rest_vs_graphql, problem-register.md, and measure_github_api_usage.py to use measured GraphQL points and flag graphql_points_vs_calls_mismatch (local GraphQL calls cannot be subtracted directly from rate_limit.graphql.used points).",
+    "ci_red_return_e75ca94186": "CI run 52092308126 on Claude-approved head e75ca94186356f395b4ccf2219e48457c6cd19c2 passed 15/16 completed checks (all Service suites jobs, Smoke acceptance, Commit trailers, Runtime mirror guard, Research suite, Test sweep shards 0 & 2, and Pantheon canonical review gate; Service suites aggregator was still queued). Only Test sweep (shard 1) (job 161104159441) failed due to an unrelated 600.0s timeout in scripts/test_dev_tw_market_refresh.py (482.4s / 297 passed in prior run 52067703125 job 161032659573), recorded in residual_findings_outside_scope. Synced origin/dev 6b51c6528846 (merge 18daf58bee97), re-verified 0-conflict merge-tree with PR #9399 (e8da3ba0d244), and re-ran local verification with functional code from approved e75ca94186 unchanged."
+  },
+  "residual_findings_outside_scope": [
+    {
+      "area": "services/telemetry",
+      "location": "services/telemetry/test_runtime_summary_projection.py:339 (age_seconds computed at services/telemetry/runtime_summary.py:3081)",
+      "test": "TestPaperAccountSummaryCarry.test_replacement_is_refused_unless_the_incoming_book_lineage_proves_the_previous_binding (case='foreign_tenant')",
+      "observed_in": "PR #9422 CI run 52067703125 job 161032659563 (head 35557fb9f5d7)",
+      "detail": "1-second wall-clock boundary flake: age_seconds ticked from 2157354 to 2157355 between before=store.get(...) and after=store.get(...). Left untouched as outside GITHUB-API-QUOTA-BUDGET-20261227 scope; coordinator should attach to the telemetry test-flakiness/clock-injection class."
+    },
+    {
+      "area": "scripts/dev_tw_market_refresh",
+      "location": "scripts/test_dev_tw_market_refresh.py (6,992 lines / 297 tests in Test sweep shard 1)",
+      "test": "scripts/test_dev_tw_market_refresh.py (600s per-file sweep timeout)",
+      "observed_in": "PR #9422 CI run 52092308126 job 161104159441 (head e75ca9418635)",
+      "detail": "Timed out at 600.0s in Test sweep (shard 1); same file took 482.4s (297 passed) in prior passing run 52067703125 job 161032659573. Unrelated to GITHUB-API-QUOTA-BUDGET-20261227 scope; left untouched for coordinator to attach to the CI test-runtime/sharding class."
+    }
+  ],
+  "peer_coordination": {
+    "task_id": "CI-FAST-BEFORE-REVIEW-FULL-AFTER-APPROVAL-20261227",
+    "pr": 9399,
+    "state_checked": "review_approved",
+    "head_sha": "e8da3ba0d244cb4aceeb8838c24a1fc95c1eee3f",
+    "merge_tree_conflicts": 0,
+    "combined_test_verification": "Prior combined merge-tree e20e8dc3e85f (a70d999b1fa9 + b9a037d813): 240 passed, 776 subtests in 29.74s (exit 0); refreshed merge-tree vs e8da3ba0d244 after merging origin/dev 6b51c6528846 (18daf58bee97) is 889a230b4f3f with 0 conflicts.",
+    "hunk_isolation": "Disjoint hunks in auto_integrator.py, test_auto_integrator.py, and problem-register.md (line 1192 vs PR #9399 lines 1171, 1206)."
+  },
+  "measurement_tool_guarantees": {
+    "script": "scripts/measure_github_api_usage.py",
+    "tests": "scripts/test_measure_github_api_usage.py",
+    "min_window_enforced_seconds": 3600,
+    "persistent_writes": 0,
+    "credentials_logged": false,
+    "read_only_verified": true,
+    "error_output_policy": "safe fixed enum categories only (rate_limit, timeout, unavailable, auth_error, not_found, http_error, other_error)"
+  },
+  "live_measurement_unrotated_90m": {
+    "window_start_utc": "2026-12-27T01:05:00Z",
+    "window_end_utc": "2026-12-27T02:35:00Z",
+    "duration_hours": 1.5,
+    "note": "Primary >=1h unrotated window after ai-activity-log.jsonl rotated at 2026-12-27T01:02:57Z; covers all 6 local sources. Counts are modeled estimates from local logs, not confirmed GitHub billing records.",
+    "local_totals": {
+      "estimated_graphql_calls": 633,
+      "estimated_graphql_per_hour": 422.0,
+      "estimated_rest_calls": 430,
+      "estimated_rest_per_hour": 286.7,
+      "estimated_total_calls": 1063,
+      "estimated_total_per_hour": 708.7
+    },
+    "by_tool": {
+      "auto_integrator": {
+        "observed_events": 18,
+        "rest": 147,
+        "graphql": 336,
+        "total": 483,
+        "share_of_local_total_pct": 45.44,
+        "detail": "18 cron_5m_interpolated runs (boundary_interpolated_runs=2); 110 candidate_evaluations (77 waiting_checks_pending, 29 waiting_canonical_review_gate, 2 merged, 2 blocked, 0 rate_limit_error_lines)."
+      },
+      "ai_status_and_review_bridge": {
+        "observed_events": 51,
+        "rest": 168,
+        "graphql": 81,
+        "total": 249,
+        "share_of_local_total_pct": 23.42,
+        "detail": "handoff=22, reopen=21, review_approved=8."
+      },
+      "auto_workers": {
+        "observed_events": 59,
+        "rest": 43,
+        "graphql": 170,
+        "total": 213,
+        "share_of_local_total_pct": 20.04,
+        "detail": "38 fully in-window + 21 boundary-straddling runs (4 out-of-window excluded). By agent: codex=82 (35R/47G, 19r), antigravity2=60 (3R/57G, 5r), antigravity=50 (2R/48G, 10r), claude=21 (3R/18G, 7r). By cmd: pr view=103, pr checks=65, api rest=37, run list=5, pr list=2, run view=1.",
+        "unlocatable_boundary_calls": "101 at 02:44Z capture (52R/49G across 14 runs; replay sees 126 as straddling worker logs continue appending); excluded from modeled in-window totals."
+      },
+      "dev_supervisor": {
+        "observed_events": 10,
+        "rest": 72,
+        "graphql": 46,
+        "total": 118,
+        "share_of_local_total_pct": 11.1,
+        "detail": "10 runs, unique_prs_sum=41, revision_reads=46, duplicate_pr_reads_in_cycle=5, acceptance_entries=36, error_categories={}."
+      },
+      "pantheon_native_rollout": {
+        "observed_events": 0,
+        "rest": 0,
+        "graphql": 0,
+        "total": 0,
+        "share_of_local_total_pct": 0.0
+      },
+      "supervisor_watchdog": {
+        "observed_events": 40,
+        "rest": 0,
+        "graphql": 0,
+        "total": 0,
+        "share_of_local_total_pct": 0.0
+      }
+    },
+    "account_rate_limit_snapshot": {
+      "captured_at_utc": "2026-12-27T02:44:39Z",
+      "core": { "limit": 5000, "used": 445, "remaining": 4555, "reset_utc": "2026-12-27T03:24:17Z", "reset_window_elapsed_seconds": 1222.5, "projected_account_hourly": 1310.4 },
+      "graphql": { "limit": 5000, "used": 788, "remaining": 4212, "reset_utc": "2026-12-27T02:48:29Z", "reset_window_elapsed_seconds": 3370.5, "projected_account_hourly": 841.7 },
+      "search": { "limit": 30, "used": 0, "remaining": 30, "reset_utc": "2026-12-27T02:45:39Z", "reset_window_elapsed_seconds": 3540.5, "projected_account_hourly": 0.0 }
+    },
+    "unattributable": {
+      "is_actual_attribution_share": false,
+      "graphql_unit_mismatch": true,
+      "graphql_unit_note": "Local modeling counts GraphQL calls whereas GitHub rate_limit.graphql.used bills GraphQL points (rateLimit.cost by nodeCount, e.g. 1 pt vs 10 pts); modeled local GraphQL calls (422.0 calls/h) cannot be directly subtracted from rate_limit.graphql.used points (841.7 points/h projected).",
+      "comparison_basis": "single_partial_hour_snapshot_extrapolation_vs_local_window_model",
+      "estimated_local_hourly_rest": 286.7,
+      "projected_account_hourly_rest": 1310.4,
+      "indicative_hourly_rest_gap": 1023.7,
+      "indicative_rest_gap_pct_of_snapshot_projection": 78.12,
+      "estimated_local_hourly_graphql": 422.0,
+      "projected_account_hourly_graphql": 841.7,
+      "indicative_hourly_graphql_gap": 419.7,
+      "indicative_graphql_gap_pct_of_snapshot_projection": 49.86,
+      "caveat": "Single rate_limit snapshot extrapolates the current partial 1h reset window and differs in time window from the >=1h local model; gap values are indicative projected-rate differences only and cannot be treated as an actual attribution share. For GraphQL, snapshot values are billed points/h while local estimates are calls/h, so the two quantities are unit-mismatched and cannot be subtracted directly.",
+      "sources": [
+        "Peer project hosts sharing GitHub user ID 169176954 (drts, travel, longhao, oday): GitHub's user rate_limit endpoint does not attribute calls by host, repository, or token.",
+        "GitHub Actions workflows authenticating with the same user PAT (dev_environment_lease.py heartbeats, cross_repo_release_controller.py, auto_deploy_dev_pair.py).",
+        "Interactive operator/chatbox sessions outside .orchestrator/logs/YYYYMMDDTHHMMSS*.log.",
+        "Internal gh CLI multi-call expansion, pagination, and unlogged direct calls from supervisor auto_commit_archive / task_contract."
+      ]
+    },
+    "methodology_caveats": {
+      "auto_integrator_cron_interpolation": "Runs without embedded UTC timestamps are interpolated backward from log mtime at 300s cron steps; re-measuring later can shift boundary runs by +/-1-2 ticks (boundary_interpolated_runs=2).",
+      "incomplete_cycles_at_window_end": "In-flight dev_supervisor cycles emit history.jsonl on completion and active workers keep appending after window_end; prefer windows ending >=10 min in the past.",
+      "rate_limit_snapshot_window_mismatch": "gh api rate_limit reflects only the current partial 1h reset window extrapolated linearly to 1h, not the >=1h local modeled window; gap vs local estimates is indicative only.",
+      "graphql_points_vs_calls_mismatch": "GitHub rate_limit.graphql.used bills GraphQL points (rateLimit.cost scaled by nodeCount), whereas local modeling counts GraphQL calls; modeled local GraphQL call counts cannot be directly subtracted from rate_limit.graphql.used points.",
+      "worker_boundary_unlocatable": "Untimestamped commands in 21 boundary-straddling worker logs are excluded from modeled in-window totals and reported separately under unlocatable_boundary_calls (52R/49G=101 at capture; replays grow while active logs append, e.g. 126)."
+    }
+  },
+  "historical_windows_summary": {
+    "2h_rerun_20261226T230531Z_to_20261227T010531Z": "Modeled 832 in-window calls (416.0/h: 235R/597G), plus 154 worker unlocatable_boundary_calls (72R/82G, 14 runs) and 16 out-of-window excluded; auto_integrator=24 runs/110 evals/93 checks_pending/9 gate/4 merged/4 blocked/0 rate_limit. ai-activity-log.jsonl rotated at 01:02:57Z (only 1 handoff retained). Drift vs original run (1,177) and Codex rerun (1,236) stems from appending worker logs, cron boundary interpolation, in-flight supervisor completion, and log rotation.",
+    "8h_incident_20261226T150000Z_to_20261226T230000Z": "Modeled 3,264 in-window calls (408.0/h: 995R/2,269G), plus 123 worker unlocatable_boundary_calls (40R/83G, 7 runs) and 45 out-of-window excluded; ai_status archived by 01:02:57Z rotation. auto_integrator=96 runs/396 evals/303 checks_pending/54 gate/25 merged/14 blocked/1 lock_held/21 rate_limit_error_lines; dev_supervisor error_categories={unavailable: 4}."
+  },
+  "quota_cost_model_rest_vs_graphql": {
+    "separate_pools": "GitHub enforces REST (5,000 requests/h) and GraphQL (5,000 points/h) independently; GraphQL point savings NEVER offset REST additions on the REST pool.",
+    "measured_graphql_points_gh_2_45_0": {
+      "probe": "GH_DEBUG=api capture + rateLimit{cost nodeCount} replay on PR #9422 (2026-12-27)",
+      "pr_list_number_limit_10": "1 pt (nodeCount=10)",
+      "pr_view_detail_fields": "1 pt (nodeCount=10201; natively paginates >100 contexts via preloadPrChecks)",
+      "fetch_rollup_graphql_details": "1 pt (nodeCount=100; diagnostic-only isRequired + workflowRun.event)",
+      "retired_pr_list_detail_fields_limit_10": "10 pts (nodeCount=102020; removed because it inflated every cache miss, uncacheable candidate, state transition, and state=merged query from 2-3 pts to 10 pts)"
+    },
+    "baseline_4ae1b11": "First/unchanged checks_pending wait: 2 GraphQL pts (pr list --json number [1] + pr view [1]) + 1 GraphQL pt isRequired when missing (total 3 pts/tick, 18 pts/30m). canonical_review_gate wait: 3 GraphQL pts + 3 REST proof tags + 1 REST workflows list + 1 REST workflow runs. Merge: 3 GraphQL pts initial + 3 GraphQL pts revalidate + 1 REST PUT.",
+    "per_candidate_pass_deltas_vs_4ae1b11": {
+      "first_waiting_pass": {
+        "rest_delta": "+3 (body-verified ETag seed: check-runs, status, pulls list; one-time per unique head transition)",
+        "graphql_points_delta": "-1 pt (2 pts: pr list --json number [1] + pr view [1], 0 speculative isRequired vs 3 pts base; never exceeds base)"
+      },
+      "checks_pending_unchanged_304": {
+        "rest_delta": "0 (3x HTTP 304 Not Modified; zero rate-limit charge, does NOT recover the initial +3 REST seed)",
+        "graphql_points_delta": "-3 pts (0 pr list, 0 pr view, 0 isRequired; 30m steady waiting PR uses 2 pts vs 18 pts on base)"
+      },
+      "canonical_gate_unchanged_304_within_600s": {
+        "rest_delta": "-5 (skips 3 proof tag GETs + 1 workflows list + 1 workflow runs GET; offsets +3 REST seed on the REST pool after 1 waiting gate tick)",
+        "graphql_points_delta": "-3 pts"
+      },
+      "canonical_gate_unchanged_304_at_600s_recheck": {
+        "rest_delta": "-2 (approve tag checked first skips operator-accept tag; workflow_id cached 6h; update_gate_check never extends 30m cached_at TTL)",
+        "graphql_points_delta": "-3 pts"
+      },
+      "state_transition_and_merge": {
+        "rest_delta": "+1 probe miss (check-runs probed first short-circuits on CI change); +0 re-seed if green/red, +3 if still waiting; merge PUT unchanged",
+        "graphql_points_delta": "-1 pt on non-cacheable/waiting re-fetch (2 pts list[number]+view vs 3 pts base, 0 speculative isRequired); 0 pts on merge (revalidate_before_merge sets bypass_cache=True, runs gh pr list --json number [1] + gh pr view --json PR_DETAIL_FIELDS [1] + uncached GraphQL enrichment [1], identical to 4ae1b11)"
+      }
+    },
+    "pool_accounting_summary": "On checks_pending waits, the +3 REST seed is a net REST cost per unique head transition because 304 hits only save GraphQL points (-3 pts/tick, 2 pts vs 18 pts per 30m steady waiting PR) and charge 0 REST. On canonical_review_gate waits, unchanged 304 ticks directly save REST (-5 within 600s, -2 at 600s recheck), breaking even on the REST pool after the first waiting gate tick. Cache misses and non-cacheable fetches (red/blocked/behind/seed mismatch/state=merged) use 2 GraphQL pts (list[number]+view), never exceeding base (2-3 pts) and eliminating the 10-pt pr list regression.",
+    "counterexamples_verified": [
+      "#9401: pending PR with body-verified ETags turns green on same SHA (short-circuits on 1st REST probe) -> live list[number]+view + uncached revalidate_before_merge -> merges.",
+      "#1265 (e293ce931b2d): passing pull_request run 52010522593 + failing push run 52010520665 -> blocked ci-red in both timestamp orders (with/without event); same-event/run reruns collapse to green.",
+      "Finding 1 synthetic: 2nd pre-merge pr view shows draft+auto-merge or omits safety fields -> merge refused (0 PUT); non-OPEN/missing mergeStateStatus emit canonical unblock_contract.REASONS values.",
+      "Finding 2 synthetic: GraphQL pending vs REST green race refuses ETag seeding; canonical-gate 304 ticks 0..4200s refetch after 1800s TTL.",
+      "Finding 5 synthetic: idle save() after 21601s prunes expired entries/workflow_ids; 2200 workflow_ids capped <=32 and <=131072 B; bad cached_at JSON fails open.",
+      "PR #9422 101-context & 2pt path: bypass_cache=True, bypass_cache=False (101 and 99 contexts), state=merged, and race-to-101 all run gh pr list --json number (1 pt) + gh pr view --json PR_DETAIL_FIELDS (1 pt), seeing Check 101 FAILURE and blocking merge (0 PUT); _pr_list_item_needs_view and PR_LIST_ROLLUP_PAGE_SIZE removed."
+    ]
+  },
+  "polling_sources_and_followup_proposals": [
+    {
+      "source": "scripts/git/auto_integrator.py (cron */5)",
+      "api_type": "GraphQL + REST",
+      "cadence": "every 5 min (12 runs/hr)",
+      "scope_status": "in_scope_this_task",
+      "current_behavior": "On 4ae1b11 each candidate calls pr list + pr view + isRequired every run; canonical gate re-reads 3 proof tags + workflows + runs; merge re-reads PR.",
+      "proposal": "Keep gh pr list --json number (1 GraphQL pt) + gh pr view --json PR_DETAIL_FIELDS (1 GraphQL pt, paginated >100 contexts) on cache miss instead of 10-pt pr list --json PR_DETAIL_FIELDS; diagnostic-only isRequired (1 pt only when needed), bounded ETag (304) cache (0 pts on hit), 6h workflow_id cache, approve-first tag check, and uncached revalidate_before_merge."
+    },
+    {
+      "source": "~/.local/share/development-supervisor/active/{followup.py,evidence.py,tooling_review.py,recovery_evidence.py}",
+      "api_type": "GraphQL + REST",
+      "cadence": "every ~8-10 min (6-8 runs/hr, dev-supervisor.service)",
+      "scope_status": "out_of_scope_followup",
+      "current_behavior": "followup.read_pr runs gh pr view per tracked PR (duplicate reads in cycle); evidence/tooling_review/recovery_evidence query runs, jobs, artifacts, commits/pulls, up to 8 linked PRs.",
+      "proposal": "Open dev-supervisor card to dedupe PR reads per cycle, cache completed runs/jobs by (run_id, run_attempt), and use conditional REST GETs (If-None-Match)."
+    },
+    {
+      "source": "Auto-workers (antigravity, antigravity2, codex, claude, claude2)",
+      "api_type": "GraphQL + REST",
+      "cadence": "event-driven (~15-35 worker runs/hr under load)",
+      "scope_status": "out_of_scope_followup",
+      "current_behavior": "Ad-hoc gh pr view / gh pr checks / gh run list / gh api polling loops for CI and PR state.",
+      "proposal": "Open worker-skills card to forbid tight gh polling loops, batch gh pr view --json calls, and expose supervisor-cached CI/PR snapshots at wakeup."
+    },
+    {
+      "source": "scripts/git/github_review_bridge.py",
+      "api_type": "REST",
+      "cadence": "event-driven on approve/reopen/self-heal",
+      "scope_status": "out_of_scope_followup",
+      "current_behavior": "_canonical_review_gate_workflow_id fetches /actions/workflows?per_page=100 every call; tag/review/dispatch calls uncached.",
+      "proposal": "Open focused card (after PR #9399 lands) to cache workflow IDs and share tag/run lookup state with auto_integrator."
+    },
+    {
+      "source": "GitHub Actions workflows sharing user PAT (dev_environment_lease.py, cross_repo_release_controller.py, auto_deploy_dev_pair.py)",
+      "api_type": "REST",
+      "cadence": "heartbeat ~31s during deploys/refreshes; deploy/cut polling",
+      "scope_status": "out_of_scope_followup",
+      "current_behavior": "Shares user ID 169176954 5,000/h quota; lease heartbeats abort running deploys on 403.",
+      "proposal": "Isolate CI/deploy quota via a dedicated GitHub App installation token and switch release controller dispatch discovery to return_run_details."
+    },
+    {
+      "source": "~/.local/share/pantheon-native-rollout/current/rollout.py (timer every 3 min)",
+      "api_type": "GraphQL + REST",
+      "cadence": "every 3 min (20 ticks/hr; API calls only on new dev dispatch commits)",
+      "scope_status": "out_of_scope_followup",
+      "current_behavior": "Calls gh pr view + branch protection required_status_checks on each dispatch-affecting dev commit.",
+      "proposal": "Cache branch protection required_status_checks with a 30-60 min TTL."
+    },
+    {
+      "source": "Peer project hosts sharing user ID 169176954 (drts, travel, longhao, oday)",
+      "api_type": "REST + GraphQL (shared account quota)",
+      "cadence": "unobservable from Pantheon host (cross-host read-only rule)",
+      "scope_status": "out_of_scope_followup",
+      "current_behavior": "GitHub user rate_limit endpoint exposes aggregate usage only, not per-host or per-token attribution.",
+      "proposal": "Coordinate via each project's own board to isolate per-project tokens (GitHub App / service accounts) and measure locally on each host."
+    }
+  ],
+  "manifest_sync_required": true,
+  "storage_manifest_sync_coordination": {
+    "manifest_sync_required": true,
+    "note": "docs/operations/storage-manifest.json left untouched per parallel-task contract (omitted from initial task artifacts).",
+    "current_sole_authorized_writer_task": "SOURCE-RETENTION-ENABLE-ENFORCE-20261226",
+    "current_writer_status": "todo",
+    "current_writer_owner": "Claude",
+    "current_writer_reviewer": "Antigravity",
+    "serialized_registration_plan": "After merge, coordinator/Human/Ops serializes registration of the runtime_budgets entry via sole writer SOURCE-RETENTION-ENABLE-ENFORCE-20261226 or a dedicated sync task once released."
+  },
+  "runtime_budgets": [
+    {
+      "name": "Auto-integrator PR observation cache (<status_root>/.orchestrator/worker-runtime/auto-integrator-pr-cache.json)",
+      "owner": "development-tooling (scripts/git/auto_integrator.py PrObservationCache)",
+      "kind": "development_host_cache_file",
+      "pattern": "<status_root>/.orchestrator/worker-runtime/auto-integrator-pr-cache.json",
+      "cadence": "updated at most once per cron --execute run (every 5 min) when dirty OR expired/over-cap (incl. idle runs after 21601s)",
+      "hosted_count_and_bytes": "1 file on dev host, <= 64 PR entries, <= 32 workflow_id entries, <= 131072 bytes (128 KiB)",
+      "growth_per_day": "0 B steady-state (atomic overwrite in place; bounded LRU + retention prune + byte cap)",
+      "enforced_cap": "PR_CACHE_MAX_ENTRIES = 64; PR_CACHE_MAX_WORKFLOW_IDS = 32; PR_CACHE_MAX_BYTES = 131072 (128 KiB)",
+      "retention_and_cleanup": "Lives under git-ignored .orchestrator/worker-runtime/ (.gitignore:35); PR_CACHE_WAITING_TTL_SECONDS = 1800s (never extended by 304); PR_CACHE_ENTRY_RETENTION_SECONDS = 21600s and PR_CACHE_WORKFLOW_ID_TTL_SECONDS = 21600s pruned every save() incl. idle runs; bad JSON/cached_at dropped on load (fail open); evicted on blocked/missing/target-branch change; mode 0600, atomic replace, no credentials",
+      "bound_proof": { "file": "scripts/git/auto_integrator.py", "contains": "PR_CACHE_MAX_BYTES = 131072" }
+    }
+  ],
+  "verification": {
+    "status": "passed",
+    "commands": [
+      "PYTHONPATH=.orchestrator $PANTHEON_PY -m unittest test_supervisor.AutoIntegratorUnblockAuthorityTests -> Ran 29 tests in 13.726s, OK (exit 0)",
+      "$PANTHEON_PY -m pytest -q scripts/test_measure_github_api_usage.py scripts/git/test_auto_integrator.py scripts/test_run_auto_integrator.py scripts/test_auto_integrator_install.py -> 231 passed, 725 subtests passed in 16.03s (exit 0)",
+      "git check-ignore -v .orchestrator/worker-runtime/auto-integrator-pr-cache.json -> .gitignore:35:.orchestrator/worker-runtime/ (exit 0)",
+      "git merge-tree --write-tree e8da3ba0d244cb4aceeb8838c24a1fc95c1eee3f HEAD -> 889a230b4f3f24f53bf6964cee789649ee497598 (0 conflicts)",
+      "python3 scripts/check_test_wall_clock.py check -> test wall-clock check: ok (exit 0)",
+      "git diff --name-status origin/dev | python3 scripts/check_staged_generated_files.py --diff-name-status -> exit 0",
+      "git diff --check origin/dev -> exit 0",
+      "evidence.json line count -> 291 lines (<= 400 diff_budget.py cap)",
+      "python3 scripts/measure_github_api_usage.py --start-ts 2026-12-27T01:05:00Z --end-ts 2026-12-27T02:35:00Z --json -> exit 0, 0 persistent writes, credentials_logged=false"
+    ]
+  }
+}
