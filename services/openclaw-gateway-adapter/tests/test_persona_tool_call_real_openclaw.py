@@ -1083,7 +1083,7 @@ def test_p2_mcp_result_readback_real_owners_through_gateway(plugin, tmp_path, mo
             sizes_table.append({
                 "label": label, "tool": tool,
                 "broker_result_bytes": b_info["bytes"],
-                "mcp_jsonrpc_bytes": b_info["mcp_bytes"],
+                "estimated_mcp_jsonrpc_bytes": b_info["estimated_mcp_bytes"],
                 "gateway_model_chars": len(raw),
                 "json_parse_ok": True,
             })
@@ -1232,9 +1232,12 @@ def test_p2_mcp_result_readback_real_owners_through_gateway(plugin, tmp_path, mo
                 if not kw.get("authorize_only") and isinstance(res.body.get("result"), dict):
                     payload = res.body["result"]
                     b_sz = len(json.dumps(payload, separators=(",", ":")).encode("utf-8"))
+                    # broker_result_bytes and gateway_model_chars are directly measured.
+                    # estimated_mcp_bytes is a Python fixed id=1 reconstruction of the compact post-fix
+                    # MCP tools/call JSON-RPC envelope (without structuredContent), not a raw stdio capture.
                     mcp_res = {"content": [{"type": "text", "text": json.dumps(payload, separators=(",", ":"))}], "isError": False}
-                    m_sz = len(json.dumps({"jsonrpc": "2.0", "id": 1, "result": mcp_res}, separators=(",", ":")).encode("utf-8"))
-                    broker_sizes.append({"bytes": b_sz, "mcp_bytes": m_sz})
+                    est_m_sz = len(json.dumps({"jsonrpc": "2.0", "id": 1, "result": mcp_res}, separators=(",", ":")).encode("utf-8"))
+                    broker_sizes.append({"bytes": b_sz, "estimated_mcp_bytes": est_m_sz})
                 return res
 
             monkeypatch.setattr(broker, "handle", tap)

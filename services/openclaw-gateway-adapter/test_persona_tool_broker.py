@@ -13085,14 +13085,42 @@ def test_p2_mcp_readback_page_cap_canonical_ids_and_seed_readback_parity(tmp_pat
     bt_mode = {"kind": "match"}
 
     def fake_bt(**kw):
-        seed = {"seed_id": "seed-rb-1", "status": "draft", "note": "x" * 200}
-        if bt_mode["kind"] == "match":
-            readback = dict(seed)
-        elif bt_mode["kind"] == "mismatch":
-            readback = {"seed_id": "seed-other", "status": "draft"}
-        elif bt_mode["kind"] == "status_mismatch":
-            readback = {"seed_id": "seed-rb-1", "status": "approved"}
+        seed = {
+            "seed_id": "seed-rb-1",
+            "status": "draft",
+            "metadata": {
+                "backtest_result_digest": "sha256:" + "b" * 64,
+                "note": "x" * 200,
+            },
+        }
+        kind = bt_mode["kind"]
+        if kind == "match":
+            seed_out = copy.deepcopy(seed)
+            readback = copy.deepcopy(seed)
+        elif kind == "prepared_draft":
+            seed_out = copy.deepcopy(seed)
+            readback = None
+        elif kind == "mismatch":
+            seed_out = copy.deepcopy(seed)
+            readback = {**copy.deepcopy(seed), "seed_id": "seed-other"}
+        elif kind == "status_mismatch":
+            seed_out = copy.deepcopy(seed)
+            readback = {**copy.deepcopy(seed), "status": "approved"}
+        elif kind == "metadata_digest_mismatch":
+            seed_out = copy.deepcopy(seed)
+            readback = copy.deepcopy(seed)
+            readback["metadata"]["backtest_result_digest"] = "sha256:" + "f" * 64
+        elif kind == "seed_none":
+            seed_out = None
+            readback = copy.deepcopy(seed)
+        elif kind == "both_empty":
+            seed_out = {}
+            readback = {}
+        elif kind == "blank_seed_id":
+            seed_out = {"seed_id": "  ", "status": "draft"}
+            readback = {"seed_id": "  ", "status": "draft"}
         else:
+            seed_out = copy.deepcopy(seed)
             readback = "not-a-mapping"
         return {
             "status": "completed",
@@ -13110,7 +13138,8 @@ def test_p2_mcp_readback_page_cap_canonical_ids_and_seed_readback_parity(tmp_pat
                 "artifact_state": "draft",
                 "deployment_stage": "none",
             },
-            "strategy_spec_seed": seed,
+            "strategy_spec_seed": seed_out,
+            "seed_review_inbox_status": "prepared_draft" if kind == "prepared_draft" else "persisted_draft",
             "seed_readback": readback,
             "evidence_bundle": {"evidence_bundle_id": "evb-rb-1"},
             "governance": {
@@ -13175,7 +13204,7 @@ def test_p2_mcp_readback_page_cap_canonical_ids_and_seed_readback_parity(tmp_pat
     broker = PersonaToolBroker(
         BrokerConfig(
             enabled=True, token=TOKEN, state_path=str(tmp_path / "rb.db"),
-            limits={**DEFAULT_RUN_LIMITS, PERSONA_RESEARCH_BACKTEST_TOOL: 10},
+            limits={**DEFAULT_RUN_LIMITS, PERSONA_RESEARCH_BACKTEST_TOOL: 20},
             market_data_connector_enabled=True,
             research_worker_mcp_enabled=True,
             quantlib_pricing_connector_enabled=True,
@@ -13283,14 +13312,36 @@ def test_p2_mcp_readback_page_cap_canonical_ids_and_seed_readback_parity(tmp_pat
         "evidence_bundle:evb-rb-1",
     ]
 
-    # 3. seed_readback mismatch or non-mapping fails closed (502 result_unverified).
-    for bad_kind in ("mismatch", "status_mismatch", "not_mapping"):
+    # 2b. prepared_draft path (seed_readback=None) stays intact without false verification.
+    bt_mode["kind"] = "prepared_draft"
+    r_prep = call_tool(PERSONA_RESEARCH_BACKTEST_TOOL, "bt-prepared", {
+        "research_mode": "exploratory", "purpose": "p", "hypothesis": "h",
+        "dataset": {"source_dataset_refs": [d1["snapshot_ref"]], "records": []},
+    })
+    assert r_prep.status_code == 200
+    prep_res = r_prep.body["result"]
+    assert prep_res["seed_review_inbox_status"] == "prepared_draft"
+    assert prep_res["seed_readback"] is None
+    assert prep_res["seed_readback_verified"] is False
+    assert prep_res["strategy_spec_seed"]["seed_id"] == "seed-rb-1"
+    assert "strategy_spec_seed:seed-rb-1" in prep_res["receipt"]["canonical_ids"]
+
+    # 3. seed_readback mismatch, missing/empty seed, blank id, or non-mapping fails closed (502 result_unverified).
+    for bad_kind in (
+        "mismatch",
+        "status_mismatch",
+        "metadata_digest_mismatch",
+        "seed_none",
+        "both_empty",
+        "blank_seed_id",
+        "not_mapping",
+    ):
         bt_mode["kind"] = bad_kind
         r_bad = call_tool(PERSONA_RESEARCH_BACKTEST_TOOL, f"bt-{bad_kind}", {
             "research_mode": "exploratory", "purpose": "p", "hypothesis": "h",
             "dataset": {"source_dataset_refs": [d1["snapshot_ref"]], "records": []},
         })
-        assert r_bad.status_code == 502 and r_bad.body["reason"] == "result_unverified"
+        assert r_bad.status_code == 502 and r_bad.body["reason"] == "result_unverified", bad_kind
 
     # 4. Mutation/forged, expired, and cross-tenant denials remain enforced.
     r_mut = call_tool(PERSONA_RESEARCH_BACKTEST_TOOL, "bt-mut", {

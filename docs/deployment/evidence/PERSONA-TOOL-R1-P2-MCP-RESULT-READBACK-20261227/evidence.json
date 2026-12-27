@@ -38,7 +38,7 @@
         "tool": "market_data_get_snapshot",
         "broker_status": 200,
         "broker_result_bytes": 30547,
-        "mcp_jsonrpc_bytes": 64900,
+        "estimated_mcp_jsonrpc_bytes": 64900,
         "gateway_model_chars": 63974,
         "json_parse_ok": false,
         "parse_error": "JSONDecodeError@63901",
@@ -50,7 +50,7 @@
         "tool": "market_data_get_snapshot",
         "broker_status": 200,
         "broker_result_bytes": 13247,
-        "mcp_jsonrpc_bytes": 28142,
+        "estimated_mcp_jsonrpc_bytes": 28142,
         "gateway_model_chars": 43539,
         "json_parse_ok": true,
         "parse_error": null,
@@ -62,7 +62,7 @@
         "tool": "market_data_get_snapshot",
         "broker_status": 200,
         "broker_result_bytes": 13313,
-        "mcp_jsonrpc_bytes": 28274,
+        "estimated_mcp_jsonrpc_bytes": 28274,
         "gateway_model_chars": 43679,
         "json_parse_ok": true,
         "parse_error": null,
@@ -74,7 +74,7 @@
         "tool": "market_data_get_snapshot",
         "broker_status": 200,
         "broker_result_bytes": 11169,
-        "mcp_jsonrpc_bytes": 23744,
+        "estimated_mcp_jsonrpc_bytes": 23744,
         "gateway_model_chars": 36819,
         "json_parse_ok": true,
         "parse_error": null,
@@ -86,7 +86,7 @@
         "tool": "quant_research_run_diagnostics",
         "broker_status": 200,
         "broker_result_bytes": 3008,
-        "mcp_jsonrpc_bytes": 6390,
+        "estimated_mcp_jsonrpc_bytes": 6390,
         "gateway_model_chars": 9252,
         "json_parse_ok": true,
         "parse_error": null,
@@ -106,7 +106,7 @@
         "tool": "pricing_run_analytics",
         "broker_status": 200,
         "broker_result_bytes": 5832,
-        "mcp_jsonrpc_bytes": 12232,
+        "estimated_mcp_jsonrpc_bytes": 12232,
         "gateway_model_chars": 17359,
         "json_parse_ok": true,
         "parse_error": null,
@@ -118,7 +118,7 @@
         "tool": "research_run_backtest",
         "broker_status": 200,
         "broker_result_bytes": 25415,
-        "mcp_jsonrpc_bytes": 52997,
+        "estimated_mcp_jsonrpc_bytes": 52997,
         "gateway_model_chars": 63975,
         "json_parse_ok": false,
         "parse_error": "JSONDecodeError@59859",
@@ -132,7 +132,7 @@
         "tool": "research_run_backtest",
         "broker_status": 200,
         "broker_result_bytes": 25408,
-        "mcp_jsonrpc_bytes": 52983,
+        "estimated_mcp_jsonrpc_bytes": 52983,
         "gateway_model_chars": 63963,
         "json_parse_ok": false,
         "parse_error": "JSONDecodeError@59847",
@@ -147,13 +147,13 @@
   "root_causes_fixed": [
     "OpenClaw 2026.7.1 toAgentToolResult + tool_call jsonResult duplicated and pretty-printed MCP structuredContent (~3.3x wire amplification). Omitted structuredContent from both success and error MCP tool results in market_data_mcp.ts and research_authority_mcp.ts, preserving single-copy JSON in content[0].text.",
     "market_data_get_snapshot allowed single-page limit=140 (up to 200), overflowing the 64,000-char Gateway budget. Added MAX_MARKET_DATA_MODEL_PAGE_LIMIT = DEFAULT_MARKET_DATA_PAGE_LIMIT (50) in PersonaToolBroker while keeping MAX_MARKET_DATA_PAGE_LIMIT = 200 and the pinned JSON Schema unchanged; broker reports requested_limit, limit, page_limit_capped, and (when capped) page_limit_cap_reason='gateway_tool_result_budget' with existing cursor pagination.",
-    "research_run_backtest duplicated seed_readback (~3,325 B) alongside strategy_spec_seed. PersonaToolBroker now verifies seed_readback is a mapping matching strategy_spec_seed (seed_id and status, failing closed with 502 result_unverified on mismatch), omits duplicate seed_readback from the projected result, and sets seed_readback_verified (bool) for exploratory runs while preserving owner_measurement, strategy_spec_seed, evidence_bundle, backtest, governance, and receipt.",
+    "research_run_backtest duplicated seed_readback (~3,325 B) alongside strategy_spec_seed. PersonaToolBroker now verifies seed_readback and strategy_spec_seed are both mappings with non-empty string seed_id and status and match under strict canonical JSON equality (failing closed with 502 result_unverified on missing/non-mapping counterpart, empty {}, blank/non-string seed_id or status, non-JSON values, or any nested difference such as metadata.backtest_result_digest). Duplicate seed_readback is omitted only after full parity verification with seed_readback_verified=true; prepared_draft runs (seed_readback=None) keep HTTP 200 and owner fields intact with seed_readback_verified=false.",
     "All four P2 tools now expose prefixed citable IDs in projected.receipt.canonical_ids directly inside the provider-visible tool message (no top-level canonical_ids key added, preserving persona_cycle_controller contract). Exact prefixes: market_data_get_snapshot -> [snapshot_ref, market_manifest:<manifest_digest>]; quant_research_run_diagnostics -> [rwg_job:<job_id>, statsmodels_artifact:<artifact_id>, result_digest:<result_digest>, source_dataset_ref]; pricing_run_analytics -> [quantlib_artifact:<artifact_id>, result_digest:<result_digest>]; research_run_backtest -> [vectorbt_run:<backtest_run_id>, result_digest:<result_digest>, plus authority_task:/authority_run:/authority_artifact: for formal experiments or strategy_spec_seed:/evidence_bundle: for exploratory runs]."
   ],
   "measurement_scope": {
-    "broker_result_bytes": "UTF-8 byte length of compact JSON serialized from PersonaToolBroker response result.",
-    "mcp_jsonrpc_bytes": "UTF-8 byte length of JSON-RPC tools/call response envelope returned by the stdio MCP transport.",
-    "gateway_model_chars": "Character length of the tool message content delivered to the OpenAI-compatible provider by pinned OpenClaw 2026.7.1 Gateway.",
+    "broker_result_bytes": "Directly measured UTF-8 byte length of compact JSON serialized from PersonaToolBroker response result.",
+    "estimated_mcp_jsonrpc_bytes": "Python-reconstructed estimate (not a raw stdio wire capture): UTF-8 byte length of the compact JSON-RPC tools/call response envelope built from the measured Broker result using fixed id=1. Before-baseline reconstruction includes duplicated structuredContent matching pre-fix TS MCP servers; after-fix reconstruction omits structuredContent and includes content[0].text only. Actual stdio wire bytes may vary slightly with Gateway request id length.",
+    "gateway_model_chars": "Directly measured character length of the provider-received role='tool' message content delivered by pinned OpenClaw 2026.7.1 Gateway.",
     "citation_verification": "Same-turn proposal citing only prefixed canonical_ids returned directly in provider tool messages passed persona_cycle_controller.check_case_file_citations."
   },
   "size_comparison": [
@@ -162,7 +162,7 @@
       "before": {
         "pages": [140],
         "broker_result_bytes": 30547,
-        "mcp_jsonrpc_bytes": 64900,
+        "estimated_mcp_jsonrpc_bytes": 64900,
         "gateway_model_chars": 63974,
         "json_parse_ok": false,
         "truncation_notice": true,
@@ -174,7 +174,7 @@
         "page_limit_capped": true,
         "page_limit_cap_reason": "gateway_tool_result_budget",
         "broker_result_bytes": [13495, 13561, 11417],
-        "mcp_jsonrpc_bytes": [15136, 15202, 12816],
+        "estimated_mcp_jsonrpc_bytes": [15136, 15202, 12816],
         "gateway_model_chars": [15919, 15989, 13643],
         "json_parse_ok": [true, true, true],
         "truncation_notice": [false, false, false],
@@ -186,7 +186,7 @@
       "scenario": "quant_research_run_diagnostics",
       "before": {
         "broker_result_bytes": 3008,
-        "mcp_jsonrpc_bytes": 6390,
+        "estimated_mcp_jsonrpc_bytes": 6390,
         "gateway_model_chars": 9252,
         "json_parse_ok": true,
         "prefixed_ids_in_wire": false,
@@ -194,7 +194,7 @@
       },
       "after": {
         "broker_result_bytes": 3268,
-        "mcp_jsonrpc_bytes": 3631,
+        "estimated_mcp_jsonrpc_bytes": 3631,
         "gateway_model_chars": 4634,
         "json_parse_ok": true,
         "prefixed_ids_in_wire": true,
@@ -205,14 +205,14 @@
       "scenario": "pricing_run_analytics",
       "before": {
         "broker_result_bytes": 5832,
-        "mcp_jsonrpc_bytes": 12232,
+        "estimated_mcp_jsonrpc_bytes": 12232,
         "gateway_model_chars": 17359,
         "json_parse_ok": true,
         "has_structured_content_in_wire": true
       },
       "after": {
         "broker_result_bytes": 5987,
-        "mcp_jsonrpc_bytes": 6540,
+        "estimated_mcp_jsonrpc_bytes": 6540,
         "gateway_model_chars": 7411,
         "json_parse_ok": true,
         "has_structured_content_in_wire": false
@@ -222,7 +222,7 @@
       "scenario": "research_run_backtest_2x70",
       "before": {
         "broker_result_bytes": 25415,
-        "mcp_jsonrpc_bytes": 52997,
+        "estimated_mcp_jsonrpc_bytes": 52997,
         "gateway_model_chars": 63975,
         "json_parse_ok": false,
         "truncation_notice": true,
@@ -231,7 +231,7 @@
       },
       "after": {
         "broker_result_bytes": 23048,
-        "mcp_jsonrpc_bytes": 24982,
+        "estimated_mcp_jsonrpc_bytes": 24982,
         "gateway_model_chars": 25884,
         "json_parse_ok": true,
         "truncation_notice": false,
@@ -244,7 +244,7 @@
       "scenario": "research_run_backtest_2x30",
       "before": {
         "broker_result_bytes": 25408,
-        "mcp_jsonrpc_bytes": 52983,
+        "estimated_mcp_jsonrpc_bytes": 52983,
         "gateway_model_chars": 63963,
         "json_parse_ok": false,
         "truncation_notice": true,
@@ -253,7 +253,7 @@
       },
       "after": {
         "broker_result_bytes": 23039,
-        "mcp_jsonrpc_bytes": 24973,
+        "estimated_mcp_jsonrpc_bytes": 24973,
         "gateway_model_chars": 25875,
         "json_parse_ok": true,
         "truncation_notice": false,
@@ -272,7 +272,7 @@
   },
   "denials_and_regressions": [
     "market_data_get_snapshot limit=50 remains uncapped (page_limit_capped=false, page_limit_cap_reason omitted).",
-    "research_run_backtest seed_readback mismatch, status_mismatch, and non-mapping fail closed with HTTP 502 result_unverified.",
+    "research_run_backtest full canonical JSON parity guard rejects seed_id mismatch, status mismatch, nested metadata.backtest_result_digest mismatch, missing/non-mapping strategy_spec_seed=None, both empty {}, blank/non-string seed_id/status, and non-mapping seed_readback with HTTP 502 result_unverified; prepared_draft (seed_readback=None) remains HTTP 200 with seed_readback=None and seed_readback_verified=false.",
     "Passing full diagnostics object containing deployment_stage='none' into research_run_backtest is refused by before_tool_call with forbidden_capability; explicit subset {real_backend, stub, artifact_id, result_digest, trace_id} succeeds.",
     "Expired capability pin fails closed with HTTP 403 capability_expired; cross-tenant mismatch fails closed with HTTP 403 tenant_mismatch; mutation param deployment_stage='paper' fails closed with HTTP 403 forbidden_capability.",
     "Missing host identity, forged identity params, schema_digest_mismatch, tool_version_mismatch, server_identity_mismatch, missing_owner_receipt, and invalid HMAC signatures remain rejected in TS plugin tests with structuredContent omitted from error envelopes too.",
@@ -296,7 +296,7 @@
         "failed": 0,
         "skipped": 4,
         "skip_reason": "Optional Hindsight and Postgres probes disabled.",
-        "duration": "129.76s"
+        "duration": "111.12s"
       },
       {
         "suite": "persona_cycle_controller citation/owner_measurement/tool_record",
@@ -305,7 +305,7 @@
         "failed": 0,
         "skipped": 0,
         "deselected": 212,
-        "duration": "30.29s"
+        "duration": "32.21s"
       },
       {
         "suite": "persona tool usage measurements",
@@ -321,7 +321,7 @@
         "passed": 19,
         "failed": 0,
         "skipped": 0,
-        "duration": "49.66s"
+        "duration": "43.49s"
       },
       {
         "suite": "real OpenClaw 2026.7.1 P2 readback (no_optional_deps + real_owners, full deps)",
@@ -330,7 +330,7 @@
         "failed": 0,
         "skipped": 0,
         "deselected": 11,
-        "duration": "151.91s"
+        "duration": "91.60s"
       },
       {
         "suite": "real OpenClaw 2026.7.1 CI simulation without optional research deps",
@@ -345,5 +345,7 @@
     ],
     "prior_full_gateway_run_note": "Full test_persona_tool_call_real_openclaw.py (task-283, prior to adding the 2-line worker_owner fixture wiring in test_p2_mcp_result_readback_through_gateway_no_optional_deps) passed 12/13 including all discovery, research-child, worker-catalog, Parquet, and real_owners tests."
   },
-  "residual_findings": []
+  "residual_findings": [
+    "Unrelated CI flake/timeout observed on PR #9440 run 52151027691 (head 9c6c586b55): Branch CI Gate/Test sweep (shard 1) job 161261943016 timed out after 600s in scripts/test_dev_tw_market_refresh.py (332 passed, 1 failed); outside this task's persona-tool scope."
+  ]
 }

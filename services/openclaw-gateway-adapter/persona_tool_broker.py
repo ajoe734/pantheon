@@ -2620,6 +2620,26 @@ def _sanitize_rfc8259_json(value: Any) -> Any:
     return value
 
 
+def _normalize_strict_json_value(value: Any) -> Any:
+    """Normalize Mapping/tuple containers for exact canonical JSON comparison; reject non-finite floats and non-string keys."""
+    if value is None or isinstance(value, (bool, int, str)):
+        return value
+    if isinstance(value, float):
+        if not math.isfinite(value):
+            raise ValueError("non-finite float")
+        return value
+    if isinstance(value, Mapping):
+        out: Dict[str, Any] = {}
+        for k, v in value.items():
+            if not isinstance(k, str):
+                raise TypeError("mapping keys must be strings")
+            out[k] = _normalize_strict_json_value(v)
+        return out
+    if isinstance(value, (list, tuple)):
+        return [_normalize_strict_json_value(v) for v in value]
+    raise TypeError(f"unsupported JSON value type: {type(value).__name__}")
+
+
 def _is_forbidden_capability(name: str, extra: str = "") -> bool:
     combined = f"{name} {extra}".lower()
     return any(marker in combined for marker in _FORBIDDEN_CAPABILITY_MARKERS)
@@ -7212,6 +7232,7 @@ class PersonaToolBroker:
 
         seed_readback = owner_resp.get("seed_readback")
         seed_obj = owner_resp.get("strategy_spec_seed")
+        seed_readback_verified = False
         if seed_readback is not None:
             if not isinstance(seed_readback, Mapping):
                 raise ResearchWorkerCallError(
@@ -7219,19 +7240,55 @@ class PersonaToolBroker:
                     "result_unverified",
                     "exploratory seed_readback must be an object",
                 )
-            if isinstance(seed_obj, Mapping) and (
-                seed_readback.get("seed_id") != seed_obj.get("seed_id")
-                or seed_readback.get("status") != seed_obj.get("status")
-            ):
+            if not isinstance(seed_obj, Mapping):
+                raise ResearchWorkerCallError(
+                    502,
+                    "result_unverified",
+                    "exploratory strategy_spec_seed must be an object when seed_readback is present",
+                )
+            seed_id = seed_obj.get("seed_id")
+            seed_status = seed_obj.get("status")
+            if not (isinstance(seed_id, str) and seed_id.strip() and isinstance(seed_status, str) and seed_status.strip()):
+                raise ResearchWorkerCallError(
+                    502,
+                    "result_unverified",
+                    "exploratory strategy_spec_seed must contain non-empty string seed_id and status",
+                )
+            try:
+                seed_canon = json.dumps(
+                    _normalize_strict_json_value(seed_obj),
+                    sort_keys=True,
+                    separators=(",", ":"),
+                    allow_nan=False,
+                )
+                readback_canon = json.dumps(
+                    _normalize_strict_json_value(seed_readback),
+                    sort_keys=True,
+                    separators=(",", ":"),
+                    allow_nan=False,
+                )
+            except (TypeError, ValueError) as exc:
+                raise ResearchWorkerCallError(
+                    502,
+                    "result_unverified",
+                    "exploratory strategy_spec_seed or seed_readback is not valid JSON",
+                ) from exc
+            if seed_canon != readback_canon:
                 raise ResearchWorkerCallError(
                     502,
                     "result_unverified",
                     "exploratory seed_readback does not match strategy_spec_seed",
                 )
+            seed_readback_verified = True
 
-        # Omit duplicate seed_readback body after verifying parity; retain verification flag.
+        # Omit duplicate seed_readback body only after full canonical parity verification.
+        omit_seed_readback = seed_readback_verified and not owner_resp.get("formal_experiment_created")
         projected: Dict[str, Any] = {
-            **{k: v for k, v in owner_resp.items() if k != "seed_readback"},
+            **{
+                k: v
+                for k, v in owner_resp.items()
+                if not (omit_seed_readback and k == "seed_readback")
+            },
             "result_digest": result_digest,
             "receipt": {
                 "trace_id": _sanitize_data_text(owner_resp.get("trace_id") or trace_id, max_chars=120),
@@ -7257,7 +7314,7 @@ class PersonaToolBroker:
             ),
         }
         if not owner_resp.get("formal_experiment_created"):
-            projected["seed_readback_verified"] = seed_readback is not None
+            projected["seed_readback_verified"] = seed_readback_verified
         canonical_ids = [
             f"vectorbt_run:{backtest_run_id}",
             f"result_digest:{result_digest}",
