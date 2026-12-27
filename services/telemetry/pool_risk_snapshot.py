@@ -2432,7 +2432,17 @@ def drawdown_ladder_history(
         return None
     ordered = sorted(source, key=lambda r: r["as_of"])
     first_row_day = ordered[0]["as_of"] if ordered else None
+    raw_rows = summary.get(ROWS_KEY)
+    pool = summary.get("capital_pool_id")
+    raw_pool_rows = (
+        [r for r in raw_rows if isinstance(r, Mapping) and (not pool or r.get("pool_id") == str(pool))]
+        if isinstance(raw_rows, list)
+        else []
+    )
     ladder_days: list[str] = [r["as_of"] for r in ordered if _row_has_ladder_evidence(r)]
+    for r in raw_pool_rows:
+        if isinstance(r.get("as_of"), str) and _row_has_ladder_evidence(r):
+            ladder_days.append(r["as_of"])
     history_days_count = 0
     policies_map: Mapping[str, Any] = {}
     days_map: Mapping[str, Any] = {}
@@ -2453,7 +2463,11 @@ def drawdown_ladder_history(
                 ):
                     ladder_days.append(d_iso)
     first_ladder_day = min(ladder_days) if ladder_days else None
-    history_complete = len(ordered) < RETENTION_TRADING_DAYS and history_days_count < RETENTION_TRADING_DAYS
+    history_complete = (
+        len(ordered) < RETENTION_TRADING_DAYS
+        and len(raw_pool_rows) < RETENTION_TRADING_DAYS
+        and history_days_count < RETENTION_TRADING_DAYS
+    )
     pre_refs_seen: list[dict[str, str]] = []
     pre_refs_keys: set[tuple[str, str, str]] = set()
     pre_refs_capped = False
@@ -2503,7 +2517,12 @@ def drawdown_ladder_history(
                         pre_ladder_policy_errors = True
                     if isinstance(entry.get("p"), str):
                         pol = policies_map.get(entry["p"])
-                        if isinstance(pol, Mapping) and not pol.get("unavailable_reason"):
+                        if not isinstance(pol, Mapping):
+                            pre_ladder_policy_errors = True
+                        elif pol.get("unavailable_reason"):
+                            if pol.get("unavailable_reason") != "risk_policy_facts_missing":
+                                pre_ladder_policy_errors = True
+                        else:
                             _add_pre_ref(pol)
 
     return {
@@ -2534,5 +2553,8 @@ def served_view(summary: Mapping[str, Any]) -> dict[str, Any]:
     out["pool_risk_snapshots"] = [{k: v for k, v in r.items() if not k.startswith("_")} for r in tail]
     out["pool_observations"] = observations(rows)
     out["pool_risk_snapshot_retained_days"] = len(rows)
-    out["pool_drawdown_ladder_history"] = drawdown_ladder_history(summary, rows)
+    out.pop("pool_drawdown_ladder_history", None)
+    ladder_hist = drawdown_ladder_history(summary, rows)
+    if ladder_hist is not None and ladder_hist.get("first_ladder_day") is not None:
+        out["pool_drawdown_ladder_history"] = ladder_hist
     return out

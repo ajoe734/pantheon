@@ -50,7 +50,7 @@
     "services/telemetry/pool_risk_snapshot.py": [
       "Unified 5-state policy provenance (_PROV_DIRECT, _PROV_LEGACY_UNKNOWN, _PROV_CARRIED, _PROV_FAILED, _PROV_ABSENT) with bounded 400-day POLICY_HISTORY_KEY, POLICY_RESOLVED_DAY_KEY, and POLICY_RESOLVED_AT_KEY; prevented out-of-order regressions, future-policy leakage, and cross-binding carryover; separated measurement (_observed_at), resolution (_policy_observed_at), and failure (_policy_failed_at) timestamps.",
       "Per-binding per-Taipei-day _pool_risk_account_days.{days,refused,closed} (400-day cap) is the single source of close-row cash, flat state, measurement time, ledger revision, and fill count ordered by (ledger_revision, fill_count, measured_at). Unversioned refusals stay conservative per day, closed days rebuild on later proving publications, backfills never outrank day-own refusal/held/unreadable books, and republication time survives day rollover.",
-      "served_view strips all internal _pool_risk_* bookkeeping keys on both populated and empty-row paths, and attaches read-time derived pool_drawdown_ladder_history (retained_days, history_complete, first_row_day, first_ladder_day, pre_ladder_policy_refs, pre_ladder_policy_errors) computed from retained rows and POLICY_HISTORY_KEY/POLICY_KEY with zero persisted state."
+      "served_view strips all internal _pool_risk_* bookkeeping keys on both populated and empty-row paths, and attaches read-time derived pool_drawdown_ladder_history (retained_days, history_complete, first_row_day, first_ladder_day, pre_ladder_policy_refs, pre_ladder_policy_errors) only when first_ladder_day is not None (zero persisted state). Preserves byte-identical legacy served JSON when no drawdown ladder exists while acceptance fails closed on missing history. Also checks same-pool raw rows (including superseded placeholders) for ladder evidence and retention completeness, and marks malformed/dangling/unavailable pre-ladder POLICY_HISTORY_KEY entries (except legacy risk_policy_facts_missing) as pre_ladder_policy_errors."
     ],
     "services/telemetry/runtime_summary.py": [
       "Passes prior_book=(prior_summary or {}).get('ledger_book') into pool_risk_snapshot.apply_event before replacing ledger_book so stored version, standing refusal, and timestamp survive upgrade. No policy, trading, capital, or ledger-write rule changed."
@@ -105,21 +105,30 @@
         "class": "post_ladder_missing_cross_version_acceptance",
         "prior_rounds": "19 (14437f6c6c)",
         "summary": "Codex2 P1 reopen: version/digest comparison on the 20-day served tail alone let a post-ladder drop (3d v3.0 ladder -> 6d v3.0 missing -> 14d v4.0 ladder) pass as pending 14/20. Added read-time drawdown_ladder_history() in pool_risk_snapshot.served_view (0 persisted bytes) and required untruncated single-runtime proof in acceptance/pool_risk_snapshot_day.py (first_ladder_day == suffix[0].as_of, history_complete, retained_days match, pre_ladder_policy_errors False, and all pre_ladder_policy_refs strictly earlier/distinct). Added idle/valuation cross-version replay, pre-close POLICY_HISTORY_KEY, and legacy risk_policy_facts_missing tests."
+      },
+      {
+        "class": "served_view_ci_parity_and_ladder_guards",
+        "prior_rounds": "20 (34d02e5640, CI run 52157155982)",
+        "summary": "CI job 161286238846 (Service suites (runtime), telemetry) failed 4 RecordedBookReplay SHA-256 subtests because served_view attached pool_drawdown_ladder_history even when first_ladder_day was None. Gated served_view emission on first_ladder_day is not None (restoring legacy parity while keeping acceptance fail-closed), included same-pool raw rows (superseded placeholders) in ladder/completeness checks, failed closed on dangling/unavailable pre-ladder POLICY_HISTORY_KEY entries, merged origin/dev f0e1576d4e, and added 5 regression cases (285 total)."
       }
     ]
   },
   "tests": {
-    "base_merged": "origin/dev 4a0d266748677d1b0a219ac1e07a4400c15b4512",
+    "base_merged": "origin/dev f0e1576d4ed4b2dbc4694beac03359e555eb188b",
     "key_tests": [
-      "services/telemetry/test_pool_risk_snapshot.py (280 tests across 3 disjoint slices, incl. r17 and r19 cross-version replay)",
+      "services/telemetry/test_runtime_summary_facts_without_recompute.py (RecordedBookReplay SHA-256 parity across 4 hosted accounts)",
+      "services/telemetry/test_pool_risk_snapshot.py (285 tests across 3 disjoint slices, incl. r17, r19 cross-version replay, no-ladder omission, full 20d pass, dangling history, and superseded placeholder)",
       "services/control-plane/persona/test_pool_policy.py::test_pool_health_idle_and_active_resolved_limits_and_explicit_missing_refusal",
       "acceptance/test_pool_risk_snapshot_day.py (warmup, provenance, pool_drawdown_ladder_history, and fail-closed regression tests)",
       "services/telemetry/test_runtime_summary_ledger_book.py (public read hides internal bookkeeping + revision propagation)"
     ],
     "results": {
-      "batch_a_policy_acceptance_ledger_diff_budget": "86 passed, 3 warnings, 6 subtests passed in 41.85s (test_pool_risk_snapshot_day.py 30, test_pool_policy.py 21, test_runtime_summary_ledger_book.py 22, test_diff_budget.py 13; exit 0)",
+      "facts_without_recompute": "76 passed, 55 subtests passed in 83.85s (all 4 RecordedBookReplay SHA-256 subtests passed; exit 0)",
+      "batch_a_policy_acceptance_ledger_diff_budget": "86 passed, 3 warnings, 6 subtests passed in 51.89s (test_pool_risk_snapshot_day.py 30, test_pool_policy.py 21, test_runtime_summary_ledger_book.py 22, test_diff_budget.py 13; exit 0)",
+      "paper_pool_drawdown_ladder": "44 passed in 6.57s (acceptance/test_paper_pool_drawdown_ladder.py; exit 0)",
       "storage_manifest": "check_storage_manifest.py passed (entries=406, failures=[], waivers=4; exit 0)",
-      "pool_risk_snapshot_slices": "280/280 passed (0 skipped) across 3 disjoint slices: base-r7 77 passed (128.96s), r8-r13 62 passed (121.30s), r14-r19 141 passed (134.37s); exit 0",
+      "ci_test_inventory": "scripts/ci_test_inventory.py check passed (test inventory ok; exit 0)",
+      "pool_risk_snapshot_slices": "285/285 passed (0 failed, 0 skipped; missing=[], overlap=[]) across 3 disjoint slices: base-r7 77 passed (216.30s), r8-r13 62 passed (209.48s), r14-r19 146 passed (229.34s); exit 0",
       "prior_telemetry_31_file_total_on_857536ad90": "1075 passed, 3 skipped, 216 subtests passed (all 31 pytest modules in services/telemetry; exit 0; unchanged outside pool_risk_snapshot.py and test_pool_risk_snapshot.py)",
       "real_bb119806bf_upgrade_replay_on_857536ad90": "12/12 _R16_CASES passed in 42s (bb119806bf stored format without _pool_risk_account_days -> current candidate reopened per event; exit 0)"
     },

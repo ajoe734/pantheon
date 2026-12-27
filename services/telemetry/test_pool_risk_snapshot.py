@@ -4397,3 +4397,142 @@ def test_r19_real_hosted_shape_missing_pre_window_policy_facts_stays_pending(tmp
     assert report["verdict"] == "pending"
     assert exit_code == 0
     assert report["pools"][0]["pending"] == ["pool_health_drawdown_limit_pending:rows=14/20"]
+
+
+@pytest.mark.parametrize("row_count", [1, 20])
+def test_r19_served_view_omits_ladder_history_without_ladder_evidence(tmp_path, monkeypatch, row_count):
+    """Summaries without drawdown ladder evidence omit pool_drawdown_ladder_history and fail 20d acceptance."""
+    pool_policy = _pool_health_module()
+    policy = pool_policy.load_policy()
+    daily_check = _load_daily_check()
+
+    days = []
+    cursor = date(2026, 11, 27)
+    while len(days) < row_count:
+        if prs.is_trading_day(cursor, set()):
+            days.append(cursor)
+        cursor += timedelta(days=1)
+
+    rt = "rt-3252fa75"
+    store = RuntimeSummaryProjectionStore(path=str(tmp_path / f"no-ladder-{row_count}.json"))
+    for i, d in enumerate(days):
+        ev = _idle_state_snapshot(
+            d,
+            runtime=rt,
+            created=f"{d.isoformat()}T06:00:00Z",
+            limit=0.15,
+            risk_off=None,
+            digest="2" * 64,
+        )
+        ev["event_id"] = f"pre-{d.isoformat()}"
+        if row_count == 1:
+            ev["metadata"].pop("risk_policy_facts", None)
+        else:
+            ev["metadata"]["risk_policy_facts"]["risk_policy_version"] = "2.0"
+            ev["metadata"]["risk_policy_facts"].pop("drawdown_risk_off", None)
+            ev["metadata"]["risk_policy_facts"].pop("drawdown_warn", None)
+        store.project_event(ev)
+
+    raw_summary = next(iter(store._summaries.values()))
+    assert prs.drawdown_ladder_history(raw_summary)["first_ladder_day"] is None
+    served = store.get(rt)
+    assert "pool_drawdown_ladder_history" not in served
+    if row_count == 20:
+        health = pool_policy.pool_health([], {}, served["pool_observations"], policy)
+        assert health["drawdown_utilisation"]["status"] == "unknown"
+        report, exit_code = _run_daily_main(monkeypatch, daily_check, served, health, days[-1])
+        assert report["verdict"] == "failed"
+        assert exit_code == 1
+        assert report["pools"][0]["failures"] == ["pool_health_unknown:rows=20"]
+
+
+@pytest.mark.parametrize("mode", ["idle", "valuation"])
+def test_r19_complete_20_day_ladder_window_passes_and_emits_history(tmp_path, monkeypatch, mode):
+    """A full 20-day post-ladder window emits pool_drawdown_ladder_history and passes acceptance."""
+    pool_policy = _pool_health_module()
+    policy = pool_policy.load_policy()
+    daily_check = _load_daily_check()
+
+    days = []
+    cursor = date(2026, 12, 7)
+    while len(days) < 20:
+        if prs.is_trading_day(cursor, set()):
+            days.append(cursor)
+        cursor += timedelta(days=1)
+
+    rt = "rt-3252fa75" if mode == "idle" else "rt-paper-001"
+    store = RuntimeSummaryProjectionStore(path=str(tmp_path / f"full20-{mode}.json"))
+    for i, d in enumerate(days):
+        _emit_versioned_day(store, mode, rt, i, d, version="3.0", digest="3" * 64, risk_off=0.05, warn=0.025)
+
+    served = store.get(rt)
+    assert "pool_drawdown_ladder_history" in served
+    hist = served["pool_drawdown_ladder_history"]
+    assert hist["retained_days"] == 20
+    assert hist["history_complete"] is True
+    assert hist["first_ladder_day"] == days[0].isoformat()
+    assert hist["pre_ladder_policy_errors"] is False
+    health = pool_policy.pool_health([], {}, served["pool_observations"], policy)
+    assert health["drawdown_utilisation"]["status"] == "known"
+    report, exit_code = _run_daily_main(monkeypatch, daily_check, served, health, days[-1])
+    assert report["verdict"] == "passed"
+    assert exit_code == 0
+    assert report["pools"][0]["failures"] == []
+    assert report["pools"][0]["pending"] == []
+
+
+def test_r19_dangling_pre_ladder_policy_history_and_superseded_placeholder_fail_closed(tmp_path, monkeypatch):
+    """Dangling pre-ladder POLICY_HISTORY_KEY entries and superseded ladder placeholders fail closed."""
+    pool_policy = _pool_health_module()
+    policy = pool_policy.load_policy()
+    daily_check = _load_daily_check()
+
+    days = []
+    cursor = date(2026, 11, 27)
+    while len(days) < 20:
+        if prs.is_trading_day(cursor, set()):
+            days.append(cursor)
+        cursor += timedelta(days=1)
+
+    rt = "rt-3252fa75"
+    store = RuntimeSummaryProjectionStore(path=str(tmp_path / "dangling-r19.json"))
+    for i, d in enumerate(days):
+        if i < 6:
+            _emit_versioned_day(store, "idle", rt, i, d, version="2.0", digest="2" * 64, risk_off=None, warn=None)
+        else:
+            _emit_versioned_day(store, "idle", rt, i, d, version="3.0", digest="3" * 64, risk_off=0.05, warn=0.025)
+
+    summary_key = next(iter(store._summaries))
+    raw_dangling = copy.deepcopy(store._summaries[summary_key])
+    raw_dangling[prs.POLICY_HISTORY_KEY]["days"][days[0].isoformat()]["p"] = "missing-policy-key"
+    hist_dangling = prs.drawdown_ladder_history(raw_dangling)
+    assert hist_dangling["pre_ladder_policy_errors"] is True
+    served_dangling = prs.served_view(raw_dangling)
+    assert served_dangling["pool_drawdown_ladder_history"]["pre_ladder_policy_errors"] is True
+    health = pool_policy.pool_health([], {}, served_dangling["pool_observations"], policy)
+    report, exit_code = _run_daily_main(monkeypatch, daily_check, served_dangling, health, days[-1])
+    assert report["verdict"] == "failed"
+    assert exit_code == 1
+
+    raw_placeholder = copy.deepcopy(store._summaries[summary_key])
+    raw_placeholder.pop(prs.POLICY_HISTORY_KEY, None)
+    earlier_day = (days[0] - timedelta(days=1)).isoformat()
+    pool_id = raw_placeholder["capital_pool_id"]
+    raw_placeholder[prs.ROWS_KEY].insert(
+        0,
+        {
+            "as_of": earlier_day,
+            "pool_id": pool_id,
+            "equity": None,
+            "gross_exposure": None,
+            "drawdown_limit": 0.05,
+            "drawdown_warn_limit": 0.025,
+            "ladder_state": "normal",
+        },
+    )
+    served_placeholder = prs.served_view(raw_placeholder)
+    assert served_placeholder["pool_drawdown_ladder_history"]["first_ladder_day"] == earlier_day
+    health_ph = pool_policy.pool_health([], {}, served_placeholder["pool_observations"], policy)
+    report_ph, exit_code_ph = _run_daily_main(monkeypatch, daily_check, served_placeholder, health_ph, days[-1])
+    assert report_ph["verdict"] == "failed"
+    assert exit_code_ph == 1
