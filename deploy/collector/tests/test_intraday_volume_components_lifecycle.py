@@ -655,3 +655,24 @@ def test_a_refusal_late_in_a_tick_waits_the_full_retry_after_from_its_arrival(tm
     assert capture(runner, "18:00") == "gave_up"
     state = runner.state_store.get_source_state(KEY, now=at("18:03"))
     assert state.retry_at == "2026-12-23T10:02:00Z"
+
+
+def test_two_date_runs_never_put_more_than_the_date_cap_on_one_date(tmp_path, test_hasher):
+    transport = transport_with()
+    day2 = "2026-12-23"
+    transport.register(component_url("block"), json.dumps(
+        report_payload("block", rows=ROWS["block"] * 2100), ensure_ascii=False))
+    for category in CATEGORIES:
+        transport.register(component_url(category, day2), json.dumps(
+            report_payload(category, day=day2), ensure_ascii=False))
+    host, _, runner = setup(tmp_path, test_hasher, transport)
+    refused = 0
+    for n in range(3):
+        try:
+            runner.run_volume_components(run_id=f"volume-components-{n}", dates=[DAY, day2],
+                                         symbols_filter=SYMBOLS, started_at=at("18:00"), finished_at=at("18:00"))
+        except VolumeComponentsCapacityError:
+            refused += 1
+    first_day = sum(item["bytes"] for bundle in bundle_dirs(host)
+                    for item in json.loads((bundle / "manifest.json").read_text())["items"] if DAY in item["item_id"])
+    assert refused and first_day <= runner_module.VOLUME_COMPONENTS_MAX_BYTES_PER_DATE

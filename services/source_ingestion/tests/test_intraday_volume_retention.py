@@ -4,6 +4,7 @@
 
 from __future__ import annotations
 
+import gc
 import gzip
 import hashlib
 import json
@@ -586,3 +587,112 @@ def test_a_paged_replay_after_no_match_stores_every_row(tmp_path, monkeypatch, l
     assert len(third.records) == 2 and len(_stored(root)) == 8 and ret._sealed_bundle(_cache_dirs(root)[0])
     settled = page(4)
     assert not settled.records and settled.no_new_data and settled.observed["health_state"] == "healthy"
+
+
+@pytest.mark.parametrize("pin", ["date", "run_id"])
+def test_a_pin_written_before_the_first_unlink_keeps_a_cached_bundle(env, monkeypatch, pin):
+    cache = _bundle(env.root, OLD, run="older")
+    _bundle(env.root, CUTOFF)
+    before = sorted(p.name for p in cache.iterdir())
+    remove = ret._remove_copy
+
+    def pinned_after_rename(path, *args):
+        env.pin(**({"trade_date": OLD} if pin == "date" else {"ingest_run_id": "volume-components-older"}))
+        return remove(path, *args)
+
+    monkeypatch.setattr(ret, "_remove_copy", pinned_after_rename)
+    out = env.run()
+    assert out["kept_at_delete"] == 1 and out["deleted_partitions"] == 0
+    assert sorted(p.name for p in cache.iterdir()) == before
+
+
+def _late_component_entry(host: Path) -> tuple[Path, dict]:
+    index = host / "bundles" / "index.json"
+    entries = json.loads(index.read_text())["bundles"]
+    (late,) = [e for e in entries if e["run_id"].startswith(cb.VOLUME_COMPONENT_RUN_PREFIX)]
+    index.write_text(json.dumps({"bundles": [e for e in entries if e is not late]}))
+    return index, late
+
+
+def test_a_bundle_indexed_behind_the_cursor_is_still_stored(tmp_path, monkeypatch):
+    root, host, adapter, cursor = _setup_after_price(tmp_path, monkeypatch)
+    index, late = _late_component_entry(host)  # manifest written, index not: the publish stopped
+    _publish_later_price(host)
+    cursor = _deliver(adapter, root, cursor=cursor, run="price-2").next_cursor
+    entries = json.loads(index.read_text())["bundles"]
+    index.write_text(json.dumps({"bundles": [*entries, late]}))  # recovery keeps the original time
+
+    adapter = _adapter(host, root)
+    found = _deliver(adapter, root, cursor=cursor, run="components-1")
+    assert len(found.records) == 8 and found.next_cursor == cursor
+    assert ret._sealed_bundle(_cache_dirs(root)[0])
+    settled = _deliver(adapter, root, cursor=cursor, run="components-2")
+    assert not settled.records and settled.no_new_data and settled.observed["health_state"] == "healthy"
+
+
+def _refused_then_price(tmp_path, monkeypatch):
+    root, host, adapter, cursor = _setup_after_price(tmp_path, monkeypatch)
+    with monkeypatch.context() as patch:
+        patch.setattr(cb, "VOLUME_COMPONENTS_MAX_BUNDLES", 0)
+        cursor = _deliver(adapter, root, cursor=cursor, run="components-1").next_cursor
+    _publish_later_price(host)
+    return root, host, adapter, _deliver(adapter, root, cursor=cursor, run="price-2").next_cursor
+
+
+def test_a_replay_stopped_before_its_acknowledgement_is_sealed_after_restart(tmp_path, monkeypatch):
+    root, host, adapter, cursor = _refused_then_price(tmp_path, monkeypatch)
+    with deferred_collector_acknowledgement():
+        stopped = _ingest(adapter, root, cursor=cursor, run="components-2")  # rows written, no acknowledgement
+    assert len(_stored(root)) == 8 and not ret._sealed_bundle(_cache_dirs(root)[0])
+    del stopped, adapter  # the process dies and its store lock goes with it
+    gc.collect()
+
+    adapter = _adapter(host, root)
+    resumed = _deliver(adapter, root, cursor=cursor, run="components-3")
+    assert not resumed.records and len(_stored(root)) == 8 and ret._sealed_bundle(_cache_dirs(root)[0])
+    assert not adapter._deferred_components()
+    settled = _deliver(adapter, root, cursor=cursor, run="components-4")
+    assert settled.no_new_data and settled.observed["health_state"] == "healthy"
+
+
+def test_a_refused_bundle_keeps_waiting_while_the_list_matches_nothing(tmp_path, monkeypatch):
+    root, _, adapter, cursor = _refused_then_price(tmp_path, monkeypatch)
+    monkeypatch.setenv("SOURCE_INGEST_ACTIVE_PAPER_SYMBOLS", "9999.TWSE")
+    for run in ("unmatched-1", "unmatched-2"):
+        waiting = _deliver(adapter, root, cursor=cursor, run=run)
+        assert not waiting.records and not waiting.no_new_data and waiting.observed["health_state"] == "degraded"
+    monkeypatch.setenv("SOURCE_INGEST_ACTIVE_PAPER_SYMBOLS", "2330.TWSE,0050.TWSE")
+    assert len(_deliver(adapter, root, cursor=cursor, run="matched").records) == 8
+
+
+def test_the_cap_covers_the_manifest_rewrite_of_the_last_row(tmp_path, monkeypatch):
+    root, _, adapter = _setup(tmp_path, monkeypatch)
+    listed = [row for row in adapter.pull().records]
+    assert len(listed) == 8
+    shutil.rmtree(root)
+    rows = 8 * cb.VOLUME_COMPONENTS_ROW_RESERVE_BYTES
+    monkeypatch.setattr(cb, "VOLUME_COMPONENTS_MAX_BYTES", rows + cb.VOLUME_COMPONENTS_TEMP_RESERVE_BYTES)
+    refused = _deliver(adapter, root, run="components-1")  # no room for the manifest beside its old copy
+    assert not refused.records and refused.observed["health_state"] == "degraded"
+
+
+def test_stopped_temporary_writes_are_counted_and_do_not_accumulate(tmp_path, monkeypatch):
+    root, _, adapter = _setup(tmp_path, monkeypatch)
+    root.mkdir(parents=True)
+    old = [root / f".volume-components-deferred-{CONNECTOR}.json.{pid}.tmp" for pid in (1, 2, 3)]
+    for path in old:
+        path.write_text("x" * 100)
+    assert volume_components_usage(root)["total_bytes"] == 300
+    adapter._save_deferred_components({"a"})
+
+    def stopped(*_args):
+        raise OSError("stopped")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(cb.os, "replace", stopped)
+        for _ in range(3):
+            with pytest.raises(OSError):
+                adapter._save_deferred_components({"a", "b"})
+    assert len(list(root.glob(".volume-components-deferred-*"))) == 1
+    adapter._save_deferred_components({"a"})
+    assert not list(root.glob(".volume-components-deferred-*"))

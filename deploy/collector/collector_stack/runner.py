@@ -149,28 +149,25 @@ def _volume_components_date_bytes(root: Path) -> dict[str, int]:
     """
     totals: dict[str, int] = {}
     for bundle_dir in (root / "bundles" / VOLUME_COMPONENTS_SOURCE).glob(f"*/*{VOLUME_COMPONENTS_RUN_PREFIX}*"):
-        size, own, days = 0, {}, set()
+        sizes: dict[Path, int] = {}
         for directory, _dirs, names in os.walk(bundle_dir):
             for name in names:
-                path = os.path.join(directory, name)
-                bytes_ = os.lstat(path).st_size
-                size += bytes_
-                if found := _DATE_RE.search(name):
-                    own[found.group(0)] = own.get(found.group(0), 0) + bytes_
+                sizes[Path(directory, name)] = os.lstat(os.path.join(directory, name)).st_size
+        owners = {path: {found.group(0)} for path in sizes if (found := _DATE_RE.search(path.name))}
+        days: set[str] = set()
         try:
-            items = json.loads((bundle_dir / "manifest.json").read_text(encoding="utf-8"))["items"]
-            for item in items:
+            for item in json.loads((bundle_dir / "manifest.json").read_text(encoding="utf-8"))["items"]:
                 day = _DATE_RE.search(str(item["item_id"])).group(0)
                 days.add(day)
                 raw = bundle_dir / str(item["raw_path"])
-                if not _DATE_RE.search(raw.name) and raw.is_file():  # content-addressed raw file
-                    own[day] = own.get(day, 0) + raw.stat().st_size
+                if raw in sizes:  # raw files are content addressed; the manifest says whose they are
+                    owners.setdefault(raw, set()).add(day)
         except (OSError, ValueError, KeyError, TypeError, AttributeError):
             pass
-        days |= set(own)
-        attributed = sum(own.values())
+        days = days.union(*owners.values())
+        shared = sum(sizes.values()) - sum(sizes[path] for path in owners)
         for day in days or {bundle_dir.parent.name}:
-            totals[day] = totals.get(day, 0) + size - attributed + own.get(day, 0)
+            totals[day] = totals.get(day, 0) + shared + sum(sizes[p] for p, held in owners.items() if day in held)
     return totals
 
 

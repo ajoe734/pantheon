@@ -576,6 +576,8 @@ class RetentionSweeper:
                     if not interrupted:
                         path.rename(target)
                     removed = _remove_copy(target, still_free)
+                    if not removed and not interrupted and components_store.tree_size(target) == size:
+                        target.rename(path)  # nothing was removed: the evidence keeps its readable name
             except PinSourceUnavailable as exc:
                 out["blocked"] = f"pins_unresolved: {exc}"[:300]
                 break
@@ -667,15 +669,16 @@ def _sealed_bundle(bundle: Path) -> bool:
 def _remove_copy(path: Path, still_free: Callable[[], bool] = lambda: True) -> bool:
     """Remove a renamed copy, its manifest last so an interrupted removal can still be judged.
 
-    ``still_free`` is asked before every run file of a date partition, each of which can be pinned on its
-    own; a cached bundle is pinned only as a whole. False leaves the rest for a later run.
+    ``still_free`` is asked before every file and before the directory itself, so a pin, a reference or
+    lost protection information written after the plan keeps whatever is left, for a later run.
     """
-    partition = path.name.removeprefix(components_store.VOLUME_COMPONENTS_PRUNING_PREFIX).startswith("date=")
-    for child in path.iterdir():
+    for child in sorted(path.iterdir()):
         if child.name != "manifest.json" and child.is_file():
-            if partition and not still_free():
+            if not still_free():
                 return False
             child.unlink()
+    if not still_free():
+        return False
     shutil.rmtree(path)
     return True
 
