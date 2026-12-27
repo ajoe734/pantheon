@@ -24,6 +24,13 @@ import plugin, {
 
 type Handler = (event: any, ctx: any) => Promise<any>;
 
+function parseMcpToolResult(result: any): any {
+  assert.equal("structuredContent" in result, false, "MCP result must omit structuredContent");
+  assert.equal(Array.isArray(result.content), true);
+  assert.equal(result.content[0]?.type, "text");
+  return JSON.parse(result.content[0].text);
+}
+
 const CONFIG = { brokerUrl: "http://adapter:8104/internal/persona-tools/v1/", brokerToken: "secret-1" };
 
 interface Call {
@@ -1820,7 +1827,7 @@ test("P2-A: market_data_get_snapshot native MCP JSON-RPC handshake, fail-closed 
     params: { name: TOOL_MARKET_DATA_SNAPSHOT, arguments: { instruments: ["2330.TW"], purpose: "test" } },
   });
   assert.equal((unapprovedCall?.result as any).isError, true);
-  assert.equal((unapprovedCall?.result as any).structuredContent.reason, "owner_approval_required");
+  assert.equal(parseMcpToolResult(unapprovedCall?.result).reason, "owner_approval_required");
 
   // 2. Enabled + ownerApproved MCP server handles initialize, tools/list, forged-key refusal, and broker /authorize -> /call.
   const posted: { path: string; body: any }[] = [];
@@ -1870,7 +1877,7 @@ test("P2-A: market_data_get_snapshot native MCP JSON-RPC handshake, fail-closed 
     },
   });
   assert.equal((forged?.result as any).isError, true);
-  assert.equal((forged?.result as any).structuredContent.reason, "forged_identity_parameter");
+  assert.equal(parseMcpToolResult(forged?.result).reason, "forged_identity_parameter");
   assert.equal(posted.length, 0);
 
   // No per-turn host binding (no _meta) => refused locally; the server never invents or reuses an identity.
@@ -1880,7 +1887,7 @@ test("P2-A: market_data_get_snapshot native MCP JSON-RPC handshake, fail-closed 
     method: "tools/call",
     params: { name: TOOL_MARKET_DATA_SNAPSHOT_ALIAS, arguments: { instruments: ["2330.TW"], purpose: "test" } },
   });
-  assert.equal((noMeta?.result as any).structuredContent.reason, "missing_host_identity");
+  assert.equal(parseMcpToolResult(noMeta?.result).reason, "missing_host_identity");
   assert.equal(posted.length, 0);
 
   // Valid call over stdio transport hits ONLY /call (the hook already authorized this toolCallId).
@@ -1904,7 +1911,7 @@ test("P2-A: market_data_get_snapshot native MCP JSON-RPC handshake, fail-closed 
   const stdioResp = JSON.parse(lines.join("").trim());
   assert.equal(stdioResp.id, 4);
   assert.equal(stdioResp.result.isError, false);
-  assert.equal(stdioResp.result.structuredContent.snapshot_id, "gmd-2026-11-24-abc");
+  assert.equal(parseMcpToolResult(stdioResp.result).snapshot_id, "gmd-2026-11-24-abc");
   assert.equal(posted.length, 1);
   assert.ok(posted.every((c) => c.path === "call"), "facade must never self-authorize");
   assert.equal(posted[0]?.body.tool, TOOL_MARKET_DATA_SNAPSHOT);
@@ -2136,7 +2143,7 @@ test("TOOL-DEV-B: pantheon-research-authority-mcp handshake/list/describe/call, 
       params: { name: "backtest.run", arguments: args },
     });
     assert.equal((bad?.result as any).isError, true);
-    assert.equal((bad?.result as any).structuredContent.reason, expectedReason);
+    assert.equal(parseMcpToolResult(bad?.result).reason, expectedReason);
   }
   // Disabled pricing tool refuses before hitting broker.
   const disabledPricing = await server.handleMessage({
@@ -2146,7 +2153,7 @@ test("TOOL-DEV-B: pantheon-research-authority-mcp handshake/list/describe/call, 
     params: { name: "pricing.run_analytics", arguments: { purpose: "p" } },
   });
   assert.equal((disabledPricing?.result as any).isError, true);
-  assert.equal((disabledPricing?.result as any).structuredContent.reason, "quantlib_pricing_connector_disabled");
+  assert.equal(parseMcpToolResult(disabledPricing?.result).reason, "quantlib_pricing_connector_disabled");
   assert.equal(posted.length, 0);
 
   // 5. Stdio transport executes valid backtest.run alias -> forwards canonical research_run_backtest with host identity.
@@ -2170,7 +2177,7 @@ test("TOOL-DEV-B: pantheon-research-authority-mcp handshake/list/describe/call, 
   const stdioResp = JSON.parse(outChunks.join("").trim());
   assert.equal(stdioResp.id, 10);
   assert.equal(stdioResp.result.isError, false);
-  assert.equal(stdioResp.result.structuredContent.receipt.schema_digest, RESEARCH_BACKTEST_SCHEMA_DIGEST);
+  assert.equal(parseMcpToolResult(stdioResp.result).receipt.schema_digest, RESEARCH_BACKTEST_SCHEMA_DIGEST);
   assert.equal(posted.length, 1);
   assert.ok(posted.every((c) => c.path === "call"), "facade must never self-authorize");
   assert.equal(posted[0]?.body.tool, TOOL_RESEARCH_BACKTEST);
@@ -2183,7 +2190,7 @@ test("TOOL-DEV-B: pantheon-research-authority-mcp handshake/list/describe/call, 
     method: "tools/call",
     params: { name: TOOL_RESEARCH_BACKTEST, arguments: { research_mode: "exploratory", purpose: "p", dataset: {} } },
   });
-  assert.equal((unbound?.result as any).structuredContent.reason, "missing_host_identity");
+  assert.equal(parseMcpToolResult(unbound?.result).reason, "missing_host_identity");
   assert.equal(posted.length, 1);
 
   // 6. Receipt schema/version/server drift and missing receipt fail closed on tools/call.
@@ -2195,7 +2202,7 @@ test("TOOL-DEV-B: pantheon-research-authority-mcp handshake/list/describe/call, 
     params: { name: TOOL_RESEARCH_BACKTEST, arguments: { research_mode: "exploratory", purpose: "p", dataset: {} }, _meta: hostMeta("persona-alpha", "agent:persona-alpha:openai-user:u-tdb", "run-tdb-1", "tc-ra-9") },
   });
   assert.equal((driftSchema?.result as any).isError, true);
-  assert.equal((driftSchema?.result as any).structuredContent.reason, "schema_digest_mismatch");
+  assert.equal(parseMcpToolResult(driftSchema?.result).reason, "schema_digest_mismatch");
 
   receiptOverride = { tool_version: "2.0.0-drifted" };
   const driftVer = await server.handleMessage({
@@ -2205,7 +2212,7 @@ test("TOOL-DEV-B: pantheon-research-authority-mcp handshake/list/describe/call, 
     params: { name: TOOL_RESEARCH_BACKTEST, arguments: { research_mode: "exploratory", purpose: "p", dataset: {} }, _meta: hostMeta("persona-alpha", "agent:persona-alpha:openai-user:u-tdb", "run-tdb-1", "tc-ra-9") },
   });
   assert.equal((driftVer?.result as any).isError, true);
-  assert.equal((driftVer?.result as any).structuredContent.reason, "tool_version_mismatch");
+  assert.equal(parseMcpToolResult(driftVer?.result).reason, "tool_version_mismatch");
 
   receiptOverride = { server_id: "wrong-mcp-server" };
   const driftSrv = await server.handleMessage({
@@ -2215,7 +2222,7 @@ test("TOOL-DEV-B: pantheon-research-authority-mcp handshake/list/describe/call, 
     params: { name: TOOL_RESEARCH_BACKTEST, arguments: { research_mode: "exploratory", purpose: "p", dataset: {} }, _meta: hostMeta("persona-alpha", "agent:persona-alpha:openai-user:u-tdb", "run-tdb-1", "tc-ra-9") },
   });
   assert.equal((driftSrv?.result as any).isError, true);
-  assert.equal((driftSrv?.result as any).structuredContent.reason, "server_identity_mismatch");
+  assert.equal(parseMcpToolResult(driftSrv?.result).reason, "server_identity_mismatch");
 
   receiptOverride = null;
   omitReceipt = true;
@@ -2226,7 +2233,7 @@ test("TOOL-DEV-B: pantheon-research-authority-mcp handshake/list/describe/call, 
     params: { name: TOOL_RESEARCH_BACKTEST, arguments: { research_mode: "exploratory", purpose: "p", dataset: {} }, _meta: hostMeta("persona-alpha", "agent:persona-alpha:openai-user:u-tdb", "run-tdb-1", "tc-ra-9") },
   });
   assert.equal((missingRec?.result as any).isError, true);
-  assert.equal((missingRec?.result as any).structuredContent.reason, "missing_owner_receipt");
+  assert.equal(parseMcpToolResult(missingRec?.result).reason, "missing_owner_receipt");
   omitReceipt = false;
 
   // 7. Enabled read-only probe passes with both tools listed and exact pinned digests.
@@ -2559,7 +2566,7 @@ test("R1: before_tool_call strips model _meta and injects HMAC-SHA256 host bindi
     },
   });
   assert.equal((mktUnsigned?.result as any).isError, true);
-  assert.equal((mktUnsigned?.result as any).structuredContent.reason, "invalid_host_signature");
+  assert.equal(parseMcpToolResult(mktUnsigned?.result).reason, "invalid_host_signature");
 
   // 2c. Tampered agentId with real signature -> refused (invalid_host_signature) without hitting broker.
   const mktTampered = await mktServer.handleMessage({
@@ -2581,7 +2588,7 @@ test("R1: before_tool_call strips model _meta and injects HMAC-SHA256 host bindi
     },
   });
   assert.equal((mktTampered?.result as any).isError, true);
-  assert.equal((mktTampered?.result as any).structuredContent.reason, "invalid_host_signature");
+  assert.equal(parseMcpToolResult(mktTampered?.result).reason, "invalid_host_signature");
 
   // 2d. Wrong-token signature -> refused (invalid_host_signature).
   const wrongTokenSig = computeHostMetaSignature("wrong-broker-token", {
@@ -2612,7 +2619,7 @@ test("R1: before_tool_call strips model _meta and injects HMAC-SHA256 host bindi
     },
   });
   assert.equal((mktWrongTok?.result as any).isError, true);
-  assert.equal((mktWrongTok?.result as any).structuredContent.reason, "invalid_host_signature");
+  assert.equal(parseMcpToolResult(mktWrongTok?.result).reason, "invalid_host_signature");
 
   // 2e. Top-level params._meta with invalid signature also fails closed.
   const mktBadTopSig = await mktServer.handleMessage({
@@ -2634,7 +2641,7 @@ test("R1: before_tool_call strips model _meta and injects HMAC-SHA256 host bindi
     },
   });
   assert.equal((mktBadTopSig?.result as any).isError, true);
-  assert.equal((mktBadTopSig?.result as any).structuredContent.reason, "invalid_host_signature");
+  assert.equal(parseMcpToolResult(mktBadTopSig?.result).reason, "invalid_host_signature");
   assert.equal(mktPosted.length, 1);
 
   // 3. End-to-end bundle-mcp arguments._meta verification in research_authority_mcp.ts.
@@ -2717,7 +2724,7 @@ test("R1: before_tool_call strips model _meta and injects HMAC-SHA256 host bindi
       },
     });
     assert.equal((badRa?.result as any).isError, true);
-    assert.equal((badRa?.result as any).structuredContent.reason, "invalid_host_signature");
+    assert.equal(parseMcpToolResult(badRa?.result).reason, "invalid_host_signature");
   }
   assert.equal(raPosted.length, 1);
 });

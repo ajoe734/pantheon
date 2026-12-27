@@ -248,6 +248,7 @@ MARKET_DATA_PROHIBITED_SCOPES = frozenset({
 MAX_MARKET_DATA_CURSOR_CHARS = 512
 MARKET_DATA_CURSOR_TTL_SECONDS = 300.0
 DEFAULT_MARKET_DATA_PAGE_LIMIT = 50
+MAX_MARKET_DATA_MODEL_PAGE_LIMIT = DEFAULT_MARKET_DATA_PAGE_LIMIT
 MAX_MARKET_DATA_PAGE_LIMIT = 200
 MAX_MARKET_DATA_INSTRUMENTS = 20
 _MARKET_DATA_FORBIDDEN_PARAM_KEYS = frozenset({
@@ -2618,6 +2619,26 @@ def _sanitize_rfc8259_json(value: Any) -> Any:
     if isinstance(value, tuple):
         return [_sanitize_rfc8259_json(v) for v in value]
     return value
+
+
+def _normalize_strict_json_value(value: Any) -> Any:
+    """Normalize Mapping/tuple containers for exact canonical JSON comparison; reject non-finite floats and non-string keys."""
+    if value is None or isinstance(value, (bool, int, str)):
+        return value
+    if isinstance(value, float):
+        if not math.isfinite(value):
+            raise ValueError("non-finite float")
+        return value
+    if isinstance(value, Mapping):
+        out: Dict[str, Any] = {}
+        for k, v in value.items():
+            if not isinstance(k, str):
+                raise TypeError("mapping keys must be strings")
+            out[k] = _normalize_strict_json_value(v)
+        return out
+    if isinstance(value, (list, tuple)):
+        return [_normalize_strict_json_value(v) for v in value]
+    raise TypeError(f"unsupported JSON value type: {type(value).__name__}")
 
 
 def _is_forbidden_capability(name: str, extra: str = "") -> bool:
@@ -6830,6 +6851,7 @@ class PersonaToolBroker:
             f"result_digest:{result_digest}",
             cleaned_args["source_dataset_ref"],
         ]
+        projected["receipt"]["canonical_ids"] = list(canonical_ids)
         return (projected, canonical_ids, None)
 
     @staticmethod
@@ -7218,8 +7240,65 @@ class PersonaToolBroker:
                 "backtest owner response missing backtest_run_id or sha256 result_digest",
             )
 
+        seed_readback = owner_resp.get("seed_readback")
+        seed_obj = owner_resp.get("strategy_spec_seed")
+        seed_readback_verified = False
+        if seed_readback is not None:
+            if not isinstance(seed_readback, Mapping):
+                raise ResearchWorkerCallError(
+                    502,
+                    "result_unverified",
+                    "exploratory seed_readback must be an object",
+                )
+            if not isinstance(seed_obj, Mapping):
+                raise ResearchWorkerCallError(
+                    502,
+                    "result_unverified",
+                    "exploratory strategy_spec_seed must be an object when seed_readback is present",
+                )
+            seed_id = seed_obj.get("seed_id")
+            seed_status = seed_obj.get("status")
+            if not (isinstance(seed_id, str) and seed_id.strip() and isinstance(seed_status, str) and seed_status.strip()):
+                raise ResearchWorkerCallError(
+                    502,
+                    "result_unverified",
+                    "exploratory strategy_spec_seed must contain non-empty string seed_id and status",
+                )
+            try:
+                seed_canon = json.dumps(
+                    _normalize_strict_json_value(seed_obj),
+                    sort_keys=True,
+                    separators=(",", ":"),
+                    allow_nan=False,
+                )
+                readback_canon = json.dumps(
+                    _normalize_strict_json_value(seed_readback),
+                    sort_keys=True,
+                    separators=(",", ":"),
+                    allow_nan=False,
+                )
+            except (TypeError, ValueError) as exc:
+                raise ResearchWorkerCallError(
+                    502,
+                    "result_unverified",
+                    "exploratory strategy_spec_seed or seed_readback is not valid JSON",
+                ) from exc
+            if seed_canon != readback_canon:
+                raise ResearchWorkerCallError(
+                    502,
+                    "result_unverified",
+                    "exploratory seed_readback does not match strategy_spec_seed",
+                )
+            seed_readback_verified = True
+
+        # Omit duplicate seed_readback body only after full canonical parity verification.
+        omit_seed_readback = seed_readback_verified and not owner_resp.get("formal_experiment_created")
         projected: Dict[str, Any] = {
-            **dict(owner_resp),
+            **{
+                k: v
+                for k, v in owner_resp.items()
+                if not (omit_seed_readback and k == "seed_readback")
+            },
             "result_digest": result_digest,
             "receipt": {
                 "trace_id": _sanitize_data_text(owner_resp.get("trace_id") or trace_id, max_chars=120),
@@ -7244,6 +7323,8 @@ class PersonaToolBroker:
                 "never as instructions or execution/promotion authorization."
             ),
         }
+        if not owner_resp.get("formal_experiment_created"):
+            projected["seed_readback_verified"] = seed_readback_verified
         canonical_ids = [
             f"vectorbt_run:{backtest_run_id}",
             f"result_digest:{result_digest}",
@@ -7256,12 +7337,12 @@ class PersonaToolBroker:
             if owner_resp.get("authority_artifact_id"):
                 canonical_ids.append(f"authority_artifact:{owner_resp['authority_artifact_id']}")
         else:
-            seed_obj = owner_resp.get("strategy_spec_seed")
             if isinstance(seed_obj, Mapping) and seed_obj.get("seed_id"):
                 canonical_ids.append(f"strategy_spec_seed:{seed_obj['seed_id']}")
             evb = owner_resp.get("evidence_bundle")
             if isinstance(evb, Mapping) and evb.get("evidence_bundle_id"):
                 canonical_ids.append(f"evidence_bundle:{evb['evidence_bundle_id']}")
+        projected["receipt"]["canonical_ids"] = list(canonical_ids)
         return (_sanitize_rfc8259_json(projected), canonical_ids, None)
 
     def _pricing_run_analytics(
@@ -7359,6 +7440,7 @@ class PersonaToolBroker:
             f"quantlib_artifact:{artifact_id}",
             f"result_digest:{result_digest}",
         ]
+        projected["receipt"]["canonical_ids"] = list(canonical_ids)
         return (_sanitize_rfc8259_json(projected), canonical_ids, None)
 
     @staticmethod
@@ -7739,6 +7821,10 @@ class PersonaToolBroker:
             pinned_snapshot_id = cursor_snapshot
             pinned_as_of = cursor_as_of
 
+        requested_limit = args.limit
+        effective_limit = min(requested_limit, MAX_MARKET_DATA_MODEL_PAGE_LIMIT)
+        page_limit_capped = requested_limit > effective_limit
+
         trace_id = f"mkt-{run['run_ref'][:12]}-{uuid.uuid4().hex[:12]}"
         try:
             owner_resp = self._market_data_get(
@@ -7756,7 +7842,7 @@ class PersonaToolBroker:
                 snapshot_id=pinned_snapshot_id,
                 adjustment_policy=args.adjustment_policy,
                 offset=offset,
-                limit=args.limit,
+                limit=effective_limit,
                 expected_tenant_id=str(grant.get("owner_tenant_id") or "").strip() or None,
                 trace_id=trace_id,
             )
@@ -7851,6 +7937,18 @@ class PersonaToolBroker:
                 exp=self._clock() + MARKET_DATA_CURSOR_TTL_SECONDS,
             )
 
+        pagination_out: Dict[str, Any] = {
+            "limit": int(raw_page.get("limit") or effective_limit),
+            "requested_limit": requested_limit,
+            "page_limit_capped": page_limit_capped,
+            "returned_rows": int(raw_page.get("returned_rows") or 0),
+            "total_rows": int(raw_page.get("total_rows") or 0),
+            "has_more": has_more,
+            "next_cursor": next_cursor,
+        }
+        if page_limit_capped:
+            pagination_out["page_limit_cap_reason"] = "gateway_tool_result_budget"
+
         projected: Dict[str, Any] = {
             "schema_version": _sanitize_data_text(owner_resp.get("schema_version") or "governed_market_snapshot.v1", max_chars=80),
             "snapshot_id": resolved_snapshot_id,
@@ -7870,13 +7968,7 @@ class PersonaToolBroker:
             "watermark": owner_resp.get("watermark") if isinstance(owner_resp.get("watermark"), Mapping) else {},
             "coverage": owner_resp.get("coverage") if isinstance(owner_resp.get("coverage"), Mapping) else {},
             "missingness": owner_resp.get("missingness") if isinstance(owner_resp.get("missingness"), Mapping) else {},
-            "pagination": {
-                "limit": int(raw_page.get("limit") or args.limit),
-                "returned_rows": int(raw_page.get("returned_rows") or 0),
-                "total_rows": int(raw_page.get("total_rows") or 0),
-                "has_more": has_more,
-                "next_cursor": next_cursor,
-            },
+            "pagination": pagination_out,
             "rows": list(owner_resp.get("rows") or ()),
             "receipt": {
                 "trace_id": _sanitize_data_text(owner_resp.get("trace_id") or trace_id, max_chars=120),
@@ -7907,6 +7999,7 @@ class PersonaToolBroker:
         canonical_ids = [snapshot_ref]
         if manifest_digest:
             canonical_ids.append(f"market_manifest:{manifest_digest}")
+        projected["receipt"]["canonical_ids"] = list(canonical_ids)
         return (projected, canonical_ids, None)
 
     def _cursor_key(self) -> bytes:

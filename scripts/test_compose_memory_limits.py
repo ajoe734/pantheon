@@ -12,6 +12,7 @@ PATTERN = re.compile(r"^\$\{([A-Z0-9_]+):-(\d+)([mg])\}$")
 REGISTRY_EVIDENCE = ROOT / "docs/deployment/evidence/REGISTRY-MEMORY-LIMIT-PEAK-SIZED-20261125/evidence.json"
 SEARCH_EVIDENCE = ROOT / "docs/deployment/evidence/TEMPLATE-SEARCH-HOSTED-REFUSALS-20261129/evidence.json"
 REPLAY_EVIDENCE = ROOT / "docs/deployment/evidence/TEMPLATE-SEARCH-SCREEN-REPLAY-LINEAR-20261202/evidence.json"
+OPENCLAW_GATEWAY_EVIDENCE = ROOT / "docs/deployment/evidence/DEV-FIX-0C8804CE2FFDCE85/evidence.json"
 HOST_MIB = 32086
 
 
@@ -54,6 +55,15 @@ class ComposeMemoryLimits(unittest.TestCase):
         cls.evidence["sum_limits_mib"] += budget["limit_mib"] - research["limit_mib"]
         research.update(limit_mib=budget["limit_mib"],
                         peak_mib=budget["measured_eval2_peak_rss_bytes"] / 1024**2)
+        cls.openclaw_gateway_evidence = json.loads(OPENCLAW_GATEWAY_EVIDENCE.read_text())
+        gw_budget = cls.openclaw_gateway_evidence["limit"]
+        gateway = next(r for r in cls.evidence["services"] if r["service"] == "openclaw-gateway")
+        cls.evidence["sum_limits_mib"] += gw_budget["limit_mib"] - gateway["limit_mib"]
+        gateway.update(
+            limit=gw_budget["limit"],
+            limit_mib=gw_budget["limit_mib"],
+            peak_mib=gw_budget["measured_post_pr9317_max_peak_bytes"] / 1024**2,
+        )
 
     def test_every_root_service_has_env_overridable_limit(self):
         missing = [n for n, s in self.root.items() if not PATTERN.match(str(s.get("mem_limit", "")))]
@@ -80,6 +90,7 @@ class ComposeMemoryLimits(unittest.TestCase):
 
     def test_minimum_limits_from_incident(self):
         floors = {
+            "openclaw-gateway": 2048,
             "openclaw-gateway-adapter": 3072, "postgres": 8192,
             "paper-fleet-reconciler": 1280, "alpha-replication-worker": 1024,
             "hindsight": 8192, "persona": 512, "postmortems": 512,
@@ -181,6 +192,30 @@ class ComposeMemoryLimits(unittest.TestCase):
         self.assertIn(str(budget["added_mib"]), doc)
         self.assertIn(f'{h_budget["limit_mib"]}m', doc)
         self.assertIn(str(h_budget["added_mib"]), doc)
+
+    def test_openclaw_gateway_limit_covers_post_pr9317_peak(self):
+        gw_budget = self.openclaw_gateway_evidence["limit"]
+        measurements = self.openclaw_gateway_evidence["hosted_storage_budget_measurements"]
+        post_pr9317_peaks = [
+            m["peak_bytes"]
+            for m in measurements
+            if m.get("relation_to_pr_9317") == "after"
+        ]
+        self.assertTrue(post_pr9317_peaks)
+        max_peak = max(post_pr9317_peaks)
+        self.assertEqual(max_peak, gw_budget["measured_post_pr9317_max_peak_bytes"])
+        self.assertEqual(gw_budget["min_ratio"], 1.5)
+        old_cap = gw_budget["old_limit_mib"] * 1024**2
+        self.assertLess(old_cap, int(gw_budget["min_ratio"] * max_peak))
+        cap = _mib(self.root["openclaw-gateway"]["mem_limit"]) * 1024**2
+        self.assertEqual(cap, gw_budget["limit_mib"] * 1024**2)
+        self.assertGreaterEqual(cap, int(gw_budget["min_ratio"] * max_peak))
+        self.assertEqual(gw_budget["added_mib"], gw_budget["limit_mib"] - gw_budget["old_limit_mib"])
+        self.assertLess(gw_budget["added_mib"], gw_budget["hosted_available_mib"])
+        doc = (ROOT / "docs/deployment/dev-container-memory-budget.md").read_text()
+        self.assertIn("DEV-FIX-0C8804CE2FFDCE85", doc)
+        self.assertIn("DEV_MEM_LIMIT_OPENCLAW_GATEWAY", doc)
+        self.assertIn("2g", doc)
 
     def test_search_svc_above_measured_peak(self):
         self.assertGreater(_mib(self.root["search-svc"]["mem_limit"]), int(11.5 * 1024))
