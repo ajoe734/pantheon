@@ -73,6 +73,14 @@
   },
   "validation": {
     "environment": "Checkout-scoped Python from scripts/dev/provision_python_distribution.py --venv-dir under TMPDIR. All test data local.",
+    "ci_return": {
+      "job": "https://github.com/ajoe734/pantheon/actions/runs/52060705883/job/161008670994",
+      "previous_head": "33d621af5e72535b4d8d503f82197f6aeb3582f9",
+      "failure": "actions/checkout@v6 failed after three github.com:443 connection timeouts (git fetch exit 128). Python setup, dependency installation, provisioning and contract tests were skipped.",
+      "refreshed_base": "b9672a7477c6f9f4eabbe8cbcb8bbcc8c2ca300a",
+      "local_packaging_check": "Provisioned the checkout and verified imports outside the repository. python -m pytest -q scripts/dev/test_provision_python_distribution.py passed 20 tests and 8 subtests.",
+      "scope": "No change to Source, Collector or CI for this retry. Packaging tests are separate from the product test count. The refreshed PR still requires normal CI and independent review."
+    },
     "passed_tests_excluding_repeats": 183,
     "passed_batches": [
       {
@@ -117,6 +125,10 @@
       },
       {
         "command": "timeout 200 python -m pytest -q -rs services/source_ingestion/tests/test_intraday_snapshot_symbol_identity.py services/source_ingestion/tests/test_chip_publication_schedule.py --tb=short",
+        "exit": 124
+      },
+      {
+        "command": "timeout 120 python -m pytest -q --tb=short services/source_ingestion/tests/test_retention.py -k 'not hosted_shape_sweep_of_300 and not snapshot_delete_uses_bounded_transactions'",
         "exit": 124
       }
     ],
