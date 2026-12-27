@@ -132,11 +132,23 @@ class PersonaToolMcpRuntimeCompose(unittest.TestCase):
         orch_env = self.services["research-orchestrator-svc"]["environment"]
         self.assertEqual(env.get("GOVERNED_MARKET_STORE_ROOT"), expected_root)
         self.assertEqual(orch_env.get("GOVERNED_MARKET_STORE_ROOT"), expected_root)
-        self.assertIn("source-ingest-data:/data/source-ingest:ro", svc["volumes"])
+        expected_mount = {
+            "type": "volume",
+            "source": "source-ingest-data",
+            "target": DEFAULT_STORE_ROOT,
+            "read_only": True,
+            "volume": {"subpath": "market_data_store"},
+        }
         source_mounts = [v for v in svc["volumes"] if "source-ingest-data" in str(v)]
-        self.assertTrue(source_mounts)
-        for mount in source_mounts:
-            self.assertTrue(str(mount).endswith(":ro"), f"compute mount must be read-only: {mount}")
+        self.assertEqual(len(source_mounts), 1, f"expected single subpath mount: {source_mounts}")
+        self.assertIsInstance(
+            source_mounts[0],
+            dict,
+            f"compute must not mount whole source-ingest-data volume: {source_mounts[0]}",
+        )
+        self.assertEqual(source_mounts[0], expected_mount)
+        self.assertNotIn("source-ingest-data:/data/source-ingest:ro", svc["volumes"])
+        self.assertNotIn("source-ingest-data:/data/source-ingest", svc["volumes"])
         self.assertIn("source-ingest-data", self.volumes)
         self.assertNotIn("SOURCE_INGEST_CONTROLLER_TOKEN", env)
         self.assertNotIn("SOURCE_INGEST_CONTROLLER_TOKEN_FILE", env)

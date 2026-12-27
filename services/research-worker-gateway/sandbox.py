@@ -18,6 +18,7 @@ import os
 import selectors
 import shutil
 import signal
+import stat
 import subprocess
 import sys
 import tempfile
@@ -92,8 +93,13 @@ class SandboxLimits:
             max_open_files=max(64, min(int(self.max_open_files), MAX_OPEN_FILES_CAP)),
         )
 
-    def to_dict(self) -> Dict[str, Any]:
+    def to_dict(self, *, input_mount_mode: Optional[str] = None) -> Dict[str, Any]:
         b = self.bounded()
+        resolved_mode = (
+            input_mount_mode
+            if input_mount_mode is not None
+            else _input_mount_mode_for_drop(_drop_to_unprivileged_if_root())
+        )
         return {
             "cpu_seconds": b.cpu_seconds,
             "wall_timeout_seconds": b.wall_timeout_seconds,
@@ -103,7 +109,7 @@ class SandboxLimits:
             "max_child_processes": b.max_child_processes,
             "max_open_files": b.max_open_files,
             "outbound_network": "default_denied_netns",
-            "input_mount_mode": "read_only_0400_dir_0500",
+            "input_mount_mode": resolved_mode,
             "workspace_policy": "ephemeral_removed_in_finally",
         }
 
@@ -153,6 +159,10 @@ def _drop_to_unprivileged_if_root() -> Optional[tuple[int, int]]:
     if hasattr(os, "geteuid") and os.geteuid() == 0:
         return (_UNPRIVILEGED_SANDBOX_UID, _UNPRIVILEGED_SANDBOX_GID)
     return None
+
+
+def _input_mount_mode_for_drop(drop_ids: Optional[tuple[int, int]]) -> str:
+    return "read_only_0440_dir_0550" if drop_ids is not None else "read_only_0400_dir_0500"
 
 
 def _apply_privilege_drop(drop_ids: Optional[tuple[int, int]]) -> None:
@@ -387,6 +397,10 @@ def execute_isolated_worker(
             os.chmod(input_file, 0o400)
             os.chmod(inputs_dir, 0o500)
 
+        actual_file_mode = stat.S_IMODE(input_file.stat().st_mode)
+        actual_dir_mode = stat.S_IMODE(inputs_dir.stat().st_mode)
+        actual_input_mount_mode = f"read_only_{actual_file_mode:04o}_dir_{actual_dir_mode:04o}"
+
         # Secret-free allowlist environment only.
         env: Dict[str, str] = {}
         for key in _SAFE_HOST_ENV_KEYS:
@@ -545,7 +559,7 @@ def execute_isolated_worker(
         duration_ms=duration_ms,
         workspace_cleaned=workspace_cleaned,
         isolation=probe.to_dict(),
-        limits=bounded_limits.to_dict(),
+        limits=bounded_limits.to_dict(input_mount_mode=actual_input_mount_mode),
         error_code=error_code,
         error_detail=error_detail,
     )

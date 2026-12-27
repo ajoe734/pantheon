@@ -20,7 +20,10 @@ import importlib.util
 import io
 import json
 import math
+import os
+import shutil
 import socket
+import stat
 import sys
 import tempfile
 import threading
@@ -437,6 +440,40 @@ def test_mcp_facade_fails_closed_when_unshare_syscall_is_denied_eperm() -> None:
         assert call_stub["structuredContent"]["reason"] == "stub_worker_forbidden"
 
 
+@pytest.fixture
+def sandbox_script_dir(tmp_path: Path):
+    """Provide a read-only-for-worker directory for temporary test scripts only.
+
+    When pytest runs as root (uid=0), its private tmp_path is mode 0700 so the dropped
+    sandbox child (uid=65534) cannot traverse into it to execute test entrypoints.
+    Keep tmp_path and all gateway/private data directories private; stage ONLY the
+    temporary Python test scripts into a separate 0755 ephemeral dir and remove it
+    in teardown.
+    """
+    is_root = hasattr(os, "geteuid") and os.geteuid() == 0
+    if not is_root:
+        script_dir = tmp_path / "sandbox_scripts"
+        script_dir.mkdir(exist_ok=True)
+        yield script_dir
+        return
+
+    base_tmp = Path("/tmp") if os.access("/tmp", os.X_OK) else Path(tempfile.gettempdir())
+    script_dir = Path(tempfile.mkdtemp(prefix="rwg-test-scripts-", dir=str(base_tmp)))
+    try:
+        os.chmod(script_dir, 0o755)
+        yield script_dir
+    finally:
+        shutil.rmtree(script_dir, ignore_errors=True)
+
+
+def _write_worker_script(script_dir: Path, name: str, content: str) -> Path:
+    path = script_dir / name
+    path.write_text(content, encoding="utf-8")
+    if hasattr(os, "geteuid") and os.geteuid() == 0:
+        os.chmod(path, 0o644)
+    return path
+
+
 def test_sandbox_root_privilege_drop_enforces_unprivileged_user_and_readonly_group_perms() -> None:
     import sandbox as sandbox_mod
 
@@ -449,6 +486,7 @@ def test_sandbox_root_privilege_drop_enforces_unprivileged_user_and_readonly_gro
     ):
         drop_ids = sandbox_mod._drop_to_unprivileged_if_root()
         assert drop_ids == (65534, 65534)
+        assert SandboxLimits().to_dict()["input_mount_mode"] == "read_only_0440_dir_0550"
         sandbox_mod._apply_privilege_drop(drop_ids)
         assert call_order == [("setgroups", []), ("setgid", 65534), ("setuid", 65534)]
 
@@ -461,6 +499,7 @@ def test_sandbox_root_privilege_drop_enforces_unprivileged_user_and_readonly_gro
     ):
         drop_ids = sandbox_mod._drop_to_unprivileged_if_root()
         assert drop_ids is None
+        assert SandboxLimits().to_dict()["input_mount_mode"] == "read_only_0400_dir_0500"
         sandbox_mod._apply_privilege_drop(drop_ids)
         assert call_order == []
 
@@ -679,16 +718,25 @@ def test_mcp_stdio_transport_handshake_list_and_describe() -> None:
 
 def test_real_sandbox_denies_outbound_network_readonly_input_secrets_timeout_output_and_cleans_workspace(
     tmp_path: Path,
+    sandbox_script_dir: Path,
 ) -> None:
     probe = probe_sandbox_isolation()
     if not probe.available:
         pytest.skip(f"kernel unshare -rn isolation unavailable in this runner: {probe.reason}")
 
-    # Script 1: verifies outbound network is blocked, input file is read-only, and host secrets are absent.
-    probe_script = tmp_path / "probe_sandbox.py"
-    probe_script.write_text(
+    is_root = hasattr(os, "geteuid") and os.geteuid() == 0
+    private_sentinel = tmp_path / "private_sentinel.txt"
+    private_sentinel.write_text("private-do-not-read", encoding="utf-8")
+    os.chmod(private_sentinel, 0o600)
+
+    # Script 1: verifies outbound network is blocked, input file is read-only, actual modes match
+    # limits["input_mount_mode"], private data in tmp_path stays unreadable under root drop, and
+    # host secrets are absent.
+    probe_script = _write_worker_script(
+        sandbox_script_dir,
+        "probe_sandbox.py",
         """
-import json, os, socket, sys
+import json, os, socket, stat, sys
 from pathlib import Path
 
 out = {}
@@ -704,15 +752,26 @@ for label, target in (("public", ("1.1.1.1", 80)), ("metadata", ("169.254.169.25
     finally:
         s.close()
 
-# 2) Input file must be read-only.
+# 2) Input file must be read-only and report actual permission bits.
 inp = Path(os.environ["TEST_INPUT_PATH"])
+out["input_file_mode"] = stat.S_IMODE(inp.stat().st_mode)
+out["input_dir_mode"] = stat.S_IMODE(inp.parent.stat().st_mode)
 try:
     inp.write_text("tamper", encoding="utf-8")
     out["input_write"] = "WRITABLE_UNEXPECTEDLY"
 except PermissionError:
     out["input_write"] = "readonly_ok"
 
-# 3) Host secrets must not leak into worker env.
+# 3) Private sentinel in pytest tmp_path (checked when outer process drops root -> nobody).
+sentinel_path = os.environ.get("TEST_PRIVATE_SENTINEL", "")
+if sentinel_path:
+    try:
+        Path(sentinel_path).read_text(encoding="utf-8")
+        out["private_sentinel_read"] = "READ_UNEXPECTEDLY"
+    except PermissionError:
+        out["private_sentinel_read"] = "denied_eperm"
+
+# 4) Host secrets must not leak into worker env.
 out["leaked_secrets"] = [
     k for k in ("DATABASE_URL", "PANTHEON_MEMORY_AUTH_TOKEN", "AWS_SECRET_ACCESS_KEY")
     if k in os.environ
@@ -720,7 +779,6 @@ out["leaked_secrets"] = [
 out["workspace_dir"] = str(inp.parent.parent)
 print(json.dumps(out))
 """,
-        encoding="utf-8",
     )
 
     with mock.patch.dict(
@@ -737,6 +795,7 @@ print(json.dumps(out))
             job_id="sbx-sec-1",
             input_payload={"governed": True},
             input_env_var="TEST_INPUT_PATH",
+            worker_env={"TEST_PRIVATE_SENTINEL": str(private_sentinel)} if is_root else None,
             limits=SandboxLimits(cpu_seconds=10, wall_timeout_seconds=10.0),
         )
     assert res.outcome == "completed", res.stderr
@@ -745,12 +804,20 @@ print(json.dumps(out))
     assert body["public"].startswith("blocked:"), body
     assert body["metadata"].startswith("blocked:"), body
     assert body["input_write"] == "readonly_ok"
+    assert (body["input_file_mode"] & 0o222) == 0, body
+    assert (body["input_dir_mode"] & 0o222) == 0, body
+    expected_mode = f"read_only_{body['input_file_mode']:04o}_dir_{body['input_dir_mode']:04o}"
+    assert res.limits["input_mount_mode"] == expected_mode
+    if is_root:
+        assert res.limits["input_mount_mode"] == "read_only_0440_dir_0550"
+        assert body["private_sentinel_read"] == "denied_eperm"
+    else:
+        assert res.limits["input_mount_mode"] == "read_only_0400_dir_0500"
     assert body["leaked_secrets"] == []
     assert not Path(body["workspace_dir"]).exists()
 
     # Script 2: wall-clock timeout kills process group and cleans workspace.
-    sleep_script = tmp_path / "sleep_worker.py"
-    sleep_script.write_text("import time; time.sleep(30)\n", encoding="utf-8")
+    sleep_script = _write_worker_script(sandbox_script_dir, "sleep_worker.py", "import time; time.sleep(30)\n")
     res_to = execute_isolated_worker(
         entrypoint=sleep_script,
         repo_root=REPO_ROOT,
@@ -764,8 +831,11 @@ print(json.dumps(out))
     assert res_to.workspace_cleaned is True
 
     # Script 3: output cap terminates worker and cleans workspace.
-    flood_script = tmp_path / "flood_worker.py"
-    flood_script.write_text("import sys; sys.stdout.write('X' * 65536); sys.stdout.flush()\n", encoding="utf-8")
+    flood_script = _write_worker_script(
+        sandbox_script_dir,
+        "flood_worker.py",
+        "import sys; sys.stdout.write('X' * 65536); sys.stdout.flush()\n",
+    )
     res_out = execute_isolated_worker(
         entrypoint=flood_script,
         repo_root=REPO_ROOT,
@@ -1051,7 +1121,10 @@ def test_store_concurrent_updates_are_thread_safe_and_atomic(tmp_path: Path) -> 
     assert not list((tmp_path / "rwg-store-concurrency").glob("*.tmp"))
 
 
-def test_real_uvicorn_http_midflight_cancel_preserves_metadata_and_cleans_workspace(tmp_path: Path) -> None:
+def test_real_uvicorn_http_midflight_cancel_preserves_metadata_and_cleans_workspace(
+    tmp_path: Path,
+    sandbox_script_dir: Path,
+) -> None:
     """Real uvicorn HTTP mid-flight POST /jobs/{job_id}/cancel against both /mcp and /isolated-jobs.
 
     Proves:
@@ -1070,8 +1143,9 @@ def test_real_uvicorn_http_midflight_cancel_preserves_metadata_and_cleans_worksp
         pytest.skip(f"kernel unshare -rn isolation unavailable in this runner: {probe.reason}")
 
     # Slow sandboxed worker that emits its ephemeral workspace path then sleeps for 30s.
-    slow_worker = tmp_path / "slow_isolated_worker.py"
-    slow_worker.write_text(
+    slow_worker = _write_worker_script(
+        sandbox_script_dir,
+        "slow_isolated_worker.py",
         """
 import os, sys, time
 from pathlib import Path
@@ -1081,7 +1155,6 @@ sys.stdout.write(f"WORKSPACE_DIR={workspace_dir}\\n")
 sys.stdout.flush()
 time.sleep(30.0)
 """,
-        encoding="utf-8",
     )
 
     auth_token = "rwg-live-cancel-token"
