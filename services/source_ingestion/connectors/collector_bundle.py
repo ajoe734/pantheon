@@ -2502,7 +2502,7 @@ class CollectorBundleAdapter:
             # persistence owner must also have committed this exact boundary.
             try:
                 boundary = self._verify_ordered_bundle(transport, expected_source_id=self.source_id,
-                                         entry=latest_entry, item_window=(0, 0))
+                    entry=latest_entry, item_window=(0, 0))
             except (SourceEvidenceError, OSError) as exc:
                 if not str(latest_entry.get("run_id") or "").startswith(VOLUME_COMPONENT_RUN_PREFIX):
                     raise

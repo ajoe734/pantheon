@@ -118,5 +118,47 @@
   "consumed_bundle_reread_fetch": {"cadence": "inside existing price-history pulls only (no new timer); only for consumed component bundles without a cache receipt", "size": "measured offline at 200 symbols/800 rows: manifest 335,024 + items.jsonl 684,596 = 1,019,620 B, 2 GETs per bundle", "cap": "8 bundle read attempts per pull, charged before the first read so failures count (16 GETs, about 8.2 MB at 200 symbols), within read_budget_seconds; the newest-boundary check is outside this cap", "count_and_growth": "consumed bundles are judged once per process (verdicts and turn order for 1500, more than the 600 the collector stores); failed or missing ones go behind the others and are retried under the same cap, at most 384 bundle reads (about 392 MB) per day at a 1800 s cadence", "cleanup": "memo is in memory only; nothing is written", "cache_completion": "cached raw files are verified locally and not fetched again; only missing ones are fetched, at most one page (max_records) per pull within the read budget, each attempt counted; a file that stays unfetchable is retried once per bundle attempt"},
   "verification_ac9f787cb8_fixes": {"results": ["deploy/collector/tests: 703 passed, 8 skipped", "test_intraday_volume_bounds, basis, retention: 186 passed", "test_retention, market_data_storage, pin_source, intraday_reconcil*: 208 passed, 1 skipped", "acceptance/test_intraday_hosted* with test_collector_partial*/paused*: 629 passed; test_collector_bundle_connector, priority*: 217 passed, 1 skipped; whole_market_day: 15 passed; newest*/raw*: 38 passed; outcome/empty/market/source/index/held/provisional: 204 passed, 3 skipped", "test_scheduled_connector*, test_scheduler, test_source_observed_from_runs: 168 passed, 1 skipped", "larger combined batches hit their time bound (exit 143) and are not counted; rerun split above", "new regressions fail on ac9f787cb8 and pass here (the volume=42 recovery case already held there)"], "hosted": "Not run."},
   "review_findings_7ee7973f7d": [{"finding": "1 only rows naming themselves components were checked", "fix": "the run id binds every row's dataset at metadata verification"}, {"finding": "2 reads were counted after success and cache completion had no deadline", "fix": "charge before the first read; completion reuses cached files and pages missing ones within the deadline"}, {"finding": "3 failed or evicted bundles starved the rest", "fix": "turn order for failures, bounded verdicts, unjudged and unreadable reported apart from capacity_full"}, {"finding": "4 stored but unsealed cache reported healthy", "fix": "cache_unverified until sealed; prices continue"}, {"finding": "5 restore ignored bars, quarantine and verdicts", "fix": "restore also for sessions the 1-minute store holds or unknown sessions"}],
-  "verification_7ee7973f7d_fixes": {"results": ["deploy/collector/tests: 703 passed, 8 skipped", "test_collector_[a-l]*: 273 passed, 1 skipped; test_collector_[m-z]*: 308 passed, 3 skipped", "acceptance/test_intraday_hosted*.py and test_retention_dry_run.py: 522 passed", "test_retention*.py and volume retention with acceptance/test_retention_dry_run.py: 156 passed, 1 skipped", "volume bounds and basis: passed inside a 235 passed, 1 failed batch; the failure (origin/dev test_retention_sessions, dry run created a lock file) is fixed and passes in the batch above", "volume bounds also with cadence_seconds=1800: 50 passed", "one combined batch hit its time bound (exit 124) and is not counted", "the new regressions fail on 7ee7973f7d and pass here"], "hosted": "Not run."}
+  "verification_7ee7973f7d_fixes": {"results": ["deploy/collector/tests: 703 passed, 8 skipped", "test_collector_[a-l]*: 273 passed, 1 skipped; test_collector_[m-z]*: 308 passed, 3 skipped", "acceptance/test_intraday_hosted*.py and test_retention_dry_run.py: 522 passed", "test_retention*.py and volume retention with acceptance/test_retention_dry_run.py: 156 passed, 1 skipped", "volume bounds and basis: passed inside a 235 passed, 1 failed batch; the failure (origin/dev test_retention_sessions, dry run created a lock file) is fixed and passes in the batch above", "volume bounds also with cadence_seconds=1800: 50 passed", "one combined batch hit its time bound (exit 124) and is not counted", "the new regressions fail on 7ee7973f7d and pass here"], "hosted": "Not run."},
+ "review_findings_cb426ccbfc": [
+  {
+   "finding": "1 a missing manifest field raised KeyError and aborted the whole pull",
+   "fix": "malformed fields are SourceEvidenceError; component manifest items are type checked; an unreadable newest components bundle no longer aborts an idle pull",
+   "proof": [
+    "a_structurally_broken_consumed_bundle_is_reported_and_holds_nothing_back",
+    "a_broken_newest_components_bundle_does_not_abort_an_idle_pull"
+   ]
+  },
+  {
+   "finding": "2 invalid row evidence raised after the loop, so later bundles never got a turn",
+   "fix": "replayed rows are judged inside the per-bundle guard: claim released, rotated, reported unreadable. Once a valid copy stores the same rows the bad one has nothing missing and is no longer reported",
+   "proof": [
+    "a_replayed_bundle_with_invalid_row_evidence_releases_its_claim",
+    "a_replayed_bundle_with_invalid_row_evidence_is_never_stored"
+   ]
+  },
+  {
+   "finding": "3 a damaged receipted cache turned healthy after a price pull",
+   "fix": "a receipted cache that no longer matches is cache_unverified until repaired; local reads only, rehashed only after file stats change",
+   "proof": [
+    "a_damaged_sealed_cache_stays_degraded_while_prices_flow"
+   ]
+  },
+  {
+   "finding": "4 a dry run over rows stored before the lock existed created the lock file",
+   "fix": "a dry run without a lock file plans without one; real deletes still lock",
+   "proof": [
+    "a_dry_run_over_rows_stored_before_the_lock_existed_writes_nothing"
+   ]
+  }
+ ],
+ "verification_cb426ccbfc_fixes": {
+  "results": [
+   "deploy/collector/tests: 703 passed, 8 skipped",
+   "test_collector_[a-l]*: 273 passed, 1 skipped; test_collector_[m-z]*: 308 passed, 3 skipped",
+   "test_retention*, volume bounds/basis/retention, acceptance/test_retention_dry_run: 278 passed, 1 skipped",
+   "acceptance/test_intraday_hosted*: 505 passed; test_scheduled_connector*, test_scheduler*, source_observed_from_runs, pin_source, market_data_storage: 207 passed, 1 skipped",
+   "one combined batch was terminated at its time bound and is not counted; rerun alone above"
+  ],
+  "hosted": "Not run."
+ }
 }
