@@ -13,13 +13,14 @@ Mirrors the pattern established in ``ports/job_read.py``:
 """
 from __future__ import annotations
 
-import json
+import http.client
 import logging
 import os
+import time
 import urllib.error
-import urllib.request
 from dataclasses import dataclass, field
 from typing import Any, Callable, Dict, Optional, Tuple
+from urllib.parse import quote, urlencode
 
 try:
     from services.control_plane.bff.command_adapters.base import (
@@ -28,6 +29,7 @@ try:
     )
     from services.control_plane.bff.core.owner_reads import (
         authorization as owner_authorization,
+        management_read_deadline,
         selected_tenant as owner_selected_tenant,
     )
 except (ImportError, ValueError):
@@ -37,6 +39,7 @@ except (ImportError, ValueError):
     )
     from ..core.owner_reads import (
         authorization as owner_authorization,
+        management_read_deadline,
         selected_tenant as owner_selected_tenant,
     )
 
@@ -66,6 +69,10 @@ class ResearchCommandUnavailableError(ResearchCommandError):
         super().__init__(message, status_code=503)
 
 
+class ResearchRetryUnconfirmedError(ResearchCommandUnavailableError):
+    """The owner may have committed the retry despite a missing reply."""
+
+
 class ResearchCommandNotFoundError(ResearchCommandError):
     """Raised when the target run or task does not exist (404)."""
 
@@ -85,6 +92,107 @@ class ResearchCommandAuthError(ResearchCommandError):
 
     def __init__(self, message: str, *, status_code: int = 401) -> None:
         super().__init__(message, status_code=status_code)
+
+
+_RETRY_PAGE_LIMIT = 20
+_RETRY_READ_DELAYS = (0.0, 0.5, 1.25)
+_RETRY_READ_SECONDS = 3.0
+
+
+def _read_retry_attempt(
+    runs_url: str, parent_id: str, headers: Dict[str, str], key: Optional[str],
+) -> Optional[Dict[str, Any]]:
+    """Confirm one native attempt without resubmitting the mutation."""
+    from starlette.exceptions import HTTPException
+    from services.control_plane.bff.auth.policy import extract_identity
+    from services.control_plane.bff.research.client import default_http_request
+
+    if not isinstance(key, str) or not key.strip():
+        return None
+    try:
+        # The request's on_behalf_of is audit metadata, not the authenticated actor.
+        actor = extract_identity(headers["Authorization"]).operator_id
+    except HTTPException:
+        return None
+    tenant = headers["X-Tenant-Id"]
+    deadline = time.monotonic() + _RETRY_READ_SECONDS
+    outer = management_read_deadline.get()
+    if outer is not None:
+        deadline = min(deadline, outer)
+    if not actor or time.monotonic() >= deadline:
+        return None
+    token = management_read_deadline.set(deadline)
+    try:
+        # Detail supplies only the parent lineage. It is not a tenant-filtered
+        # endpoint, so require its own tenant stamp before using its task ID.
+        status, parent = default_http_request(
+            "GET", f"{runs_url}/{quote(parent_id, safe='')}", headers=headers,
+        )
+        if (
+            status != 200 or not isinstance(parent, dict)
+            or parent.get("run_id") != parent_id or parent.get("tenant_id") != tenant
+        ):
+            return None
+        task_id = parent.get("task_id")
+        if not isinstance(task_id, str) or not task_id.strip():
+            return None
+        root_id = parent.get("root_run_id") or parent_id
+        query = urlencode({"task_id": task_id, "limit": _RETRY_PAGE_LIMIT})
+        for delay in _RETRY_READ_DELAYS:
+            if time.monotonic() + delay >= deadline:
+                break
+            if delay:
+                time.sleep(delay)
+            status, page = default_http_request("GET", f"{runs_url}?{query}", headers=headers)
+            if status in (502, 503, 504):
+                continue
+            if (
+                time.monotonic() >= deadline or status != 200
+                or not isinstance(page, dict) or page.get("tenant_id") != tenant
+            ):
+                return None
+            items = page.get("items")
+            if not isinstance(items, list) or len(items) > _RETRY_PAGE_LIMIT:
+                return None
+            matches = [
+                row for row in items if isinstance(row, dict)
+                and row.get("tenant_id") == tenant and row.get("task_id") == task_id
+                and row.get("parent_run_id") == parent_id and row.get("created_by") == actor
+                and row.get("idempotency_key") == key
+            ]
+            if not matches:
+                continue  # The POST may still be committing.
+            if len(matches) != 1:
+                return None
+            child = matches[0]
+            retry = child.get("retry")
+            attempt = child.get("attempt_number")
+            if (
+                isinstance(retry, dict) and retry.get("code") == "run_retried"
+                and retry.get("actor") == actor and retry.get("parent_run_id") == parent_id
+                and child.get("root_run_id") == root_id
+                and isinstance(attempt, int) and attempt >= 2
+                and child.get("run_id") and child.get("id", child["run_id"]) == child["run_id"]
+                and _has_retry_result(child, parent_id)
+            ):
+                return child
+            return None
+    except (OSError, http.client.HTTPException):
+        return None
+    finally:
+        management_read_deadline.reset(token)
+    return None
+
+
+def _has_retry_result(body: Optional[Dict[str, Any]], parent_id: str) -> bool:
+    if not isinstance(body, dict):
+        return False
+    child_id = body.get("run_id") or body.get("id")
+    status = body.get("status")
+    return bool(
+        isinstance(child_id, str) and child_id.strip() and child_id != parent_id
+        and isinstance(status, str) and status.strip()
+    )
 
 
 def _resolve_orchestrator_base_url() -> Optional[str]:
@@ -219,7 +327,8 @@ class ResearchCommandsPort:
             raise ResearchCommandAuthError(exc.message, status_code=exc.downstream_status) from exc
 
         base = self._get_base_url()
-        url = f"{base}/api/research-orchestrator/runs/{clean_run_id}/retry"
+        runs_url = f"{base}/api/research-orchestrator/runs"
+        url = f"{runs_url}/{quote(clean_run_id, safe='')}/retry"
         effective_on_behalf_of = str(
             on_behalf_of if on_behalf_of is not None else (actor_id or "")
         ).strip() or None
@@ -235,7 +344,12 @@ class ResearchCommandsPort:
             "Authorization": bearer_header,
             "X-Tenant-Id": trusted_tenant,
         }
-        status_code, body = self.http_post(url, payload, headers)
+        try:
+            status_code, body = self.http_post(url, payload, headers)
+        except urllib.error.HTTPError as exc:
+            status_code, body = exc.code, None
+        except (OSError, http.client.HTTPException):
+            status_code, body = 503, None
         if status_code in (401, 403):
             detail = (body or {}).get("detail") or f"Research run retry rejected with HTTP {status_code}."
             raise ResearchCommandAuthError(detail, status_code=status_code)
@@ -245,9 +359,13 @@ class ResearchCommandsPort:
         if status_code == 409:
             detail = (body or {}).get("detail") or f"Research run '{clean_run_id}' is not eligible for retry."
             raise ResearchCommandConflictError(detail)
-        if status_code in (502, 503, 504):
-            detail = (body or {}).get("detail") or "Research orchestrator service unreachable."
-            raise ResearchCommandUnavailableError(detail)
+        if status_code in (408, 502, 503, 504) or (
+            status_code in (200, 201, 202) and not _has_retry_result(body, clean_run_id)
+        ):
+            attempt = _read_retry_attempt(runs_url, clean_run_id, headers, idempotency_key)
+            if attempt is not None:
+                return attempt
+            raise ResearchRetryUnconfirmedError("Research retry outcome could not be confirmed.")
         if status_code not in (200, 201, 202):
             detail = (body or {}).get("detail") or f"Research run retry failed with HTTP {status_code}."
             raise ResearchCommandError(detail, status_code=status_code)
