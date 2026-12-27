@@ -6135,7 +6135,7 @@ def test_cycle_records_advisory_cuts_and_counts_only_shown_tool_experiences(syst
 
 def test_same_cycle_verified_tool_citations_accepted_in_draft_and_revision(system, memory_service):
     controller, state, owner, _ = system
-    persona = _seed_decision_lessons(controller, owner, memory_service, base=120)
+    persona = _seed_decision_lessons(controller, owner, memory_service, base=9100)
     segment = "read_action_evidence_segment"
     backtest = "research_backtest_run"
     pricing = "pricing_run_analytics"
