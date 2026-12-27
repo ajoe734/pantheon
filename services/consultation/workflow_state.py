@@ -35,9 +35,13 @@ _WAIT_TRANSPORT_ERRORS = frozenset({
     "<urlopen error [Errno 111] Connection refused>",
     "<urlopen error [Errno 104] Connection reset by peer>",
     "<urlopen error [Errno 110] Connection timed out>",
+    "<urlopen error [Errno -2] Name or service not known>",
+    "<urlopen error [Errno -3] Temporary failure in name resolution>",
     "<urlopen error timed out>",
     "timed out",
     "[Errno 104] Connection reset by peer",
+    "[Errno -2] Name or service not known",
+    "[Errno -3] Temporary failure in name resolution",
     "Remote end closed connection without response",
 })
 

@@ -1746,6 +1746,14 @@ def test_wait_probe_never_revives_ineligible_rows_or_spends_budget_offline(parke
     key = dict(tenant_id=config.tenant_id, request_id=mid)
     row = state.get(**key)
     assert not recovery_exhausted(row)
+    for dns_error in (
+        "<urlopen error [Errno -2] Name or service not known>",
+        "<urlopen error [Errno -3] Temporary failure in name resolution>",
+        "[Errno -2] Name or service not known",
+        "[Errno -3] Temporary failure in name resolution",
+    ):
+        assert not recovery_exhausted({**row, "last_error": dns_error})
+        assert recovery_exhausted({**row, "last_error": "wrapped: " + dns_error})
     assert recovery_exhausted({**row, "phase": "pending"})
     assert recovery_exhausted({**row, "last_error": "validation: " + _REFUSED})
     assert recovery_exhausted({**row, "last_error": "http_error=403 Forbidden"})
@@ -1799,9 +1807,24 @@ def test_wait_probe_never_revives_ineligible_rows_or_spends_budget_offline(parke
         assert recovery_exhausted(state.get(**key)) and state.get(**key)["replay_count"] == 0
         restore_row()
 
+        resumed_wait = {**meeting["wait_state"], "resumed_once": True, "status": "timed_out"}
+        frozen_mtg = {
+            "status": "in_round",
+            "action_decision_frozen": True,
+            "synthesis": {"outcome": "REVIEW"},
+            "outcome": "REVIEW",
+            "wait_state": resumed_wait,
+        }
+        closed_mtg = {
+            **frozen_mtg,
+            "status": "closed",
+            "closed_at": "2026-01-01T12:00:00Z",
+            "minutes": {"memo_id": f"mem-summary-{mid}"},
+        }
         for req, mtg, expect_sync in [
             ({"status": "cancelled"}, {}, False),
             ({"status": "published"}, {}, False),
+            ({"status": "memo_pending"}, {}, True),
             ({"status": "failed", "canceled_at": "2026-01-01T00:00:00Z"}, {}, False),
             ({"consultation_type": "panel"}, {}, True),
             ({"request_id": "other"}, {}, False),
@@ -1813,9 +1836,15 @@ def test_wait_probe_never_revives_ineligible_rows_or_spends_budget_offline(parke
             ({}, {"action_decision_frozen": True}, True),
             ({}, {"wait_state": {**meeting["wait_state"], "resumed_once": True}}, True),
             ({}, {"wait_state": {**meeting["wait_state"], "meeting_id": "other"}}, True),
-            ({"status": "failed"}, {"status": "in_round", "wait_state": {
-                **meeting["wait_state"], "resumed_once": True, "status": "timed_out",
-            }}, False),
+            ({"status": "failed"}, {"status": "in_round", "wait_state": resumed_wait}, False),
+            ({"status": "published"}, {"status": "in_round", "wait_state": resumed_wait}, False),
+            ({"status": "published", "completed_at": "2026-01-01T12:00:00Z"}, frozen_mtg, False),
+            ({"status": "failed"}, frozen_mtg, False),
+            ({"status": "cancelled"}, frozen_mtg, False),
+            ({"status": "cancelled"}, closed_mtg, False),
+            ({"status": "in_progress"}, closed_mtg, False),
+            ({"status": "published"}, {**closed_mtg, "tenant_id": "foreign"}, False),
+            ({"status": "published"}, {**frozen_mtg, "tenant_id": "foreign"}, False),
         ]:
             posts.clear()
             gets: list[str] = []
@@ -1875,3 +1904,198 @@ def test_wait_redrive_rechecks_cancel_and_rejects_stale_sync(parked_chair):
     assert cancelled.value.code == 409
     assert wf._api_get(config, path)["status"] == "cancelled"
     assert not scopes and not _chair_api_memos(stack, mid)
+
+
+@pytest.mark.parametrize(
+    "target,after,burst",
+    [
+        ("save1", False, False),
+        ("save1", True, True),
+        ("publish1", True, False),
+        ("save2", False, True),
+        ("publish2", True, True),
+        ("persist_closed", True, False),
+        ("final", False, False),
+        ("final", True, True),
+    ],
+)
+def test_resumed_wait_close_outage_recovers_once(parked_chair, monkeypatch, target, after, burst):
+    stack, mid, scopes = parked_chair
+    cfg = stack["cfg"]
+    key = dict(tenant_id=cfg.tenant_id, request_id=mid)
+    store = consultation_main.store
+    state = WorkflowStateStore(cfg.state_path)
+    orig = store.get_meeting(mid)
+    orig["wait_state"].update(started_at="2026-01-01T10:00:00Z", deadline_at="2026-01-01T11:00:00Z")
+    orig_rounds = json.loads(json.dumps(orig["rounds"]))
+    store.put_meeting(orig)
+
+    wf._EXHAUSTION_RECORDED.clear()
+    wf._record_recovery_exhausted(cfg, state.get(**key))
+    req_path = f"/api/consult/requests/{mid}"
+    assert wf._api_get(cfg, req_path)["status"] == "failed"
+
+    real_post = wf._api_post
+    real_get = wf._api_get
+    cut: list[str] = []
+    counts = {"save": 0, "publish": 0}
+
+    def refuse() -> None:
+        raise urllib.error.URLError(ConnectionRefusedError(111, "Connection refused"))
+
+    def post_fail(config, path, payload):
+        if cut and burst:
+            refuse()
+        name = ""
+        if path == "/api/consult/memos":
+            counts["save"] += 1
+            name = f"save{counts['save']}"
+        elif path.startswith("/api/consult/memos/") and path.endswith("/publish"):
+            counts["publish"] += 1
+            name = f"publish{counts['publish']}"
+        elif path.endswith("/sync") and payload.get("request_status") == "published":
+            name = "final"
+        elif path.endswith("/sync") and (payload.get("meeting") or {}).get("status") == "closed":
+            name = "persist_closed"
+        if name == target and not cut and not after:
+            cut.append(name)
+            refuse()
+        response = real_post(config, path, payload)
+        if name == target and not cut and after:
+            cut.append(name)
+            refuse()
+        return response
+
+    def get_fail(config, path):
+        if cut and burst:
+            refuse()
+        return real_get(config, path)
+
+    with monkeypatch.context() as offline:
+        offline.setattr(wf, "_api_post", post_fail)
+        offline.setattr(wf, "_api_get", get_fail)
+        if burst:
+            _chair_tick(stack)
+            for _ in range(3):
+                if state.get(**key)["status"] == "dead_letter":
+                    break
+                _chair_tick(stack)
+        else:
+            run_tick(config=replace(cfg, batch_size=1))
+
+    assert cut == [target]
+    mid_meeting = store.get_meeting(mid)
+    mid_req = real_get(cfg, req_path)
+    mid_memos = _chair_api_memos(stack, mid)
+    mid_row = state.get(**key)
+
+    expected_req = {
+        ("save1", False): "in_progress",
+        ("save1", True): "memo_pending",
+    }.get((target, after), "published")
+    expected_memos = {
+        ("save1", False): 0,
+        ("save1", True): 1,
+        ("publish1", True): 1,
+        ("save2", False): 1,
+    }.get((target, after), 2)
+    assert mid_req["status"] == expected_req
+    assert len(mid_memos) == expected_memos
+    if target in {"save1", "publish1", "save2", "publish2"}:
+        assert mid_meeting["status"] == "in_round"
+        assert mid_meeting["action_decision_frozen"] is True
+    else:
+        assert mid_meeting["status"] == "closed"
+    if burst:
+        assert mid_row["status"] == "dead_letter"
+        assert mid_row["replay_count"] == 1
+        assert mid_row["last_error"] == _REFUSED
+        assert not wf.recovery_exhausted(mid_row)
+        if target in {"save1", "save2", "publish2"}:
+            assert real_get(cfg, f"/api/consult/meetings/{mid}")["effective_status"] == "execution_failed"
+        consultation_main.store = ConsultationStore(str(store.data_dir))
+        state = WorkflowStateStore(cfg.state_path)
+
+    for _ in range(4):
+        if state.get(**key)["status"] == "completed":
+            break
+        _chair_tick(stack)
+
+    final = consultation_main.store.get_meeting(mid)
+    row = state.get(**key)
+    req = real_get(cfg, req_path)
+    memos = _chair_api_memos(stack, mid)
+    assert final["status"] == "closed"
+    assert row["status"] == "completed"
+    assert req["status"] == "published" and bool(req.get("completed_at"))
+    assert len(scopes) == 1 and ":synthesis" in scopes[0]
+    assert len(memos) == 2 and len({m["memo_id"] for m in memos}) == 2
+    assert all(m["status"] == "published" for m in memos)
+    assert final["rounds"] == orig_rounds
+    assert final["wait_state"]["ticket_id"] == _WAIT_TICKET
+    assert _chair_tick(stack)["completed"] == 0
+    assert len(scopes) == 1 and len(_chair_api_memos(stack, mid)) == 2
+
+
+def test_cancelled_frozen_close_wait_is_never_revived(parked_chair, monkeypatch):
+    stack, mid, scopes = parked_chair
+    cfg = stack["cfg"]
+    key = dict(tenant_id=cfg.tenant_id, request_id=mid)
+    store = consultation_main.store
+    state = WorkflowStateStore(cfg.state_path)
+    orig = store.get_meeting(mid)
+    orig["wait_state"].update(started_at="2026-01-01T10:00:00Z", deadline_at="2026-01-01T11:00:00Z")
+    store.put_meeting(orig)
+
+    wf._EXHAUSTION_RECORDED.clear()
+    wf._record_recovery_exhausted(cfg, state.get(**key))
+    real_post = wf._api_post
+    real_get = wf._api_get
+    cut = False
+
+    def refuse() -> None:
+        raise urllib.error.URLError(ConnectionRefusedError(111, "Connection refused"))
+
+    def post_fail(config, path, payload):
+        nonlocal cut
+        if cut:
+            refuse()
+        response = real_post(config, path, payload)
+        if path == "/api/consult/memos" and not cut:
+            cut = True
+            refuse()
+        return response
+
+    def get_fail(config, path):
+        if cut:
+            refuse()
+        return real_get(config, path)
+
+    with monkeypatch.context() as offline:
+        offline.setattr(wf, "_api_post", post_fail)
+        offline.setattr(wf, "_api_get", get_fail)
+        _chair_tick(stack)
+        for _ in range(3):
+            if state.get(**key)["status"] == "dead_letter":
+                break
+            _chair_tick(stack)
+
+    assert cut
+    req_path = f"/api/consult/requests/{mid}"
+    assert store.get_meeting(mid)["status"] == "in_round"
+    assert store.get_meeting(mid)["action_decision_frozen"] is True
+    assert real_get(cfg, req_path)["status"] == "memo_pending"
+    assert state.get(**key)["status"] == "dead_letter"
+    assert state.get(**key)["replay_count"] == 1
+    assert len(_chair_api_memos(stack, mid)) == 1
+
+    real_post(cfg, req_path + "/cancel", {"actor_ref": {"actor_type": "operator", "actor_id": "ops"}})
+    assert _chair_tick(stack)["completed"] == 0
+    row = state.get(**key)
+    assert recovery_exhausted(row) and row["replay_count"] == 1
+    assert real_get(cfg, req_path)["status"] == "cancelled"
+    assert store.get_meeting(mid)["status"] == "in_round"
+    memos = _chair_api_memos(stack, mid)
+    assert len(memos) == 1 and memos[0]["status"] == "submitted"
+    assert len(scopes) == 1
+    assert _chair_tick(stack)["completed"] == 0

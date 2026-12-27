@@ -568,23 +568,24 @@ def _dispatch_handoff(
 
 
 def _wait_request_matches(request: Any, tenant: str, mid: str) -> bool:
+    if not isinstance(request, Mapping):
+        return False
+    status = request.get("status")
     return (
-        isinstance(request, Mapping)
-        and request.get("request_id") == mid and request.get("tenant_id") == tenant
+        request.get("request_id") == mid
+        and request.get("tenant_id") == tenant
         and request.get("consultation_type") == "persona_meeting"
-        and request.get("status") in {"submitted", "assigned", "in_progress", "failed"}
+        and status in {"submitted", "assigned", "in_progress", "memo_pending", "published", "failed"}
         and not request.get("canceled_at")
-        and (request.get("status") == "failed" or not request.get("completed_at"))
+        and (status in {"failed", "published"} or not request.get("completed_at"))
         and ((request.get("metadata") or {}).get("meeting") or {}).get("meeting_id", mid) == mid
     )
 
 
-def _is_continuing_chair_wait(
-    request: Any, meeting: Any, tenant_id: str, meeting_id: str
+def _has_resumed_wait_checkpoint(
+    meeting: Any, tenant_id: str, meeting_id: str
 ) -> bool:
-    if not isinstance(request, Mapping) or not isinstance(meeting, Mapping):
-        return False
-    if request.get("status") == "failed":
+    if not isinstance(meeting, Mapping):
         return False
     wait = meeting.get("wait_state")
     rounds = meeting.get("rounds")
@@ -592,11 +593,7 @@ def _is_continuing_chair_wait(
     return bool(
         meeting.get("tenant_id") == tenant_id
         and meeting.get("meeting_id") == meeting_id
-        and meeting.get("status") == "in_round"
         and round_no in (2, 3)
-        and not any(meeting.get(k) for k in ("closed_at", "outcome", "action_decision_frozen"))
-        and not (meeting.get("synthesis") or {}).get("outcome")
-        and not (meeting.get("minutes") or {}).get("memo_id")
         and isinstance(wait, Mapping)
         and wait.get("meeting_id") == meeting_id
         and wait.get("resumed_once") is True
@@ -616,14 +613,79 @@ def _is_continuing_chair_wait(
     )
 
 
+def _is_continuing_chair_wait(
+    request: Any, meeting: Any, tenant_id: str, meeting_id: str
+) -> bool:
+    return bool(
+        isinstance(request, Mapping)
+        and _has_resumed_wait_checkpoint(meeting, tenant_id, meeting_id)
+        and request.get("status") in {"submitted", "assigned", "in_progress"}
+        and not request.get("completed_at")
+        and meeting.get("status") == "in_round"
+        and not any(meeting.get(k) for k in ("closed_at", "outcome", "action_decision_frozen"))
+        and not (meeting.get("synthesis") or {}).get("outcome")
+        and not (meeting.get("minutes") or {}).get("memo_id")
+    )
+
+
+def _is_frozen_close_chair_wait(
+    request: Any, meeting: Any, tenant_id: str, meeting_id: str
+) -> bool:
+    if not isinstance(request, Mapping) or not _has_resumed_wait_checkpoint(
+        meeting, tenant_id, meeting_id
+    ):
+        return False
+    synthesis = meeting.get("synthesis")
+    synth_outcome = synthesis.get("outcome") if isinstance(synthesis, Mapping) else None
+    return bool(
+        request.get("status") in {"submitted", "assigned", "in_progress", "memo_pending", "published"}
+        and not request.get("completed_at")
+        and meeting.get("status") == "in_round"
+        and meeting.get("action_decision_frozen") is True
+        and bool(synth_outcome)
+        and meeting.get("outcome") in (None, synth_outcome)
+        and not meeting.get("closed_at")
+        and not (meeting.get("minutes") or {}).get("memo_id")
+    )
+
+
+def _is_closed_chair_wait_replay(
+    request: Any, meeting: Any, tenant_id: str, meeting_id: str
+) -> bool:
+    if not isinstance(request, Mapping) or not _has_resumed_wait_checkpoint(
+        meeting, tenant_id, meeting_id
+    ):
+        return False
+    synthesis = meeting.get("synthesis")
+    synth_outcome = synthesis.get("outcome") if isinstance(synthesis, Mapping) else None
+    minutes = meeting.get("minutes")
+    return bool(
+        request.get("status") == "published"
+        and meeting.get("status") == "closed"
+        and meeting.get("action_decision_frozen") is True
+        and bool(meeting.get("closed_at"))
+        and bool(synth_outcome)
+        and meeting.get("outcome") == synth_outcome
+        and isinstance(minutes, Mapping)
+        and bool(minutes.get("memo_id"))
+    )
+
+
 def _wait_checkpoint_eligible(
     request: Any, meeting: Any, tenant_id: str, meeting_id: str
 ) -> bool:
     from .meetings import is_parked_chair_wait
 
-    return _wait_request_matches(request, tenant_id, meeting_id) and (
-        is_parked_chair_wait(meeting, tenant_id, meeting_id)
-        or _is_continuing_chair_wait(request, meeting, tenant_id, meeting_id)
+    if not _wait_request_matches(request, tenant_id, meeting_id):
+        return False
+    if request.get("status") in {"submitted", "assigned", "in_progress", "failed"} and is_parked_chair_wait(
+        meeting, tenant_id, meeting_id
+    ):
+        return True
+    return (
+        _is_continuing_chair_wait(request, meeting, tenant_id, meeting_id)
+        or _is_frozen_close_chair_wait(request, meeting, tenant_id, meeting_id)
+        or _is_closed_chair_wait_replay(request, meeting, tenant_id, meeting_id)
     )
 
 
@@ -2108,7 +2170,7 @@ def _execute_meeting_claim(
     proxy_store = _HttpMeetingStoreProxy(config, claim.request_id, trace_id)
     if claim.phase == "waiting_for_evidence":
         meeting = proxy_store.get_meeting(claim.request_id)
-        # The owner may have persisted the resume or Round 3 just before a crash.
+        # The owner may have persisted resume, Round 3, frozen close, or closed replay just before a crash.
         if not _wait_checkpoint_eligible(request, meeting, claim.tenant_id, claim.request_id):
             raise WorkflowBlocked("parked meeting checkpoint no longer eligible")
         if request.get("status") == "failed":
