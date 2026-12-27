@@ -2,7 +2,7 @@
   "task_id": "RC3-STORAGE-RESIDUALS-20261227",
   "branch": "task/RC3-STORAGE-RESIDUALS-20261227",
   "owner": "Antigravity",
-  "reviewer": "Codex",
+  "reviewer": "Claude",
   "register_classes": [
     "RC3 WP3.1 L1795 (STORAGE-STALE-TEMPS-SOURCE-INGEST-SCAN-20261222 / JSON-STORE-STALE-TEMP-SWEEP-20261125)",
     "RC3 WP3.1 L1806 (distill_job_queue.jsonl / RC3-DISTILL-QUEUE-BOUNDED-COMPACT-20261221)"
@@ -197,12 +197,19 @@
       "register_class": "Required check that fails under CI load (market-data owner) — docs/operations/problem-register.md:1205",
       "owner": "market-data / CI owner",
       "summary": "Branch CI Gate run 52059246678 (job 161006391498) on approved head dc0cba7e43b8133d97add055a7c9adc6c4914c63 failed solely on Test sweep (shard 1) with 'FAIL  600.0s scripts/test_dev_tw_market_refresh.py  TIMEOUT after 600s' (shard 1/3: 331 passed, 1 failed, wall 870s; scripts/test_measure_hosted_storage.py passed 67 tests inside the same shard; all other CI checks on PR #9390 were green). Transitive import probe of scripts/test_dev_tw_market_refresh.py and its services.source_ingestion.* imports loads zero PR-modified modules ([]). Three unrelated PRs on 2026-12-27 hit the exact same 600s timeout on scripts/test_dev_tw_market_refresh.py in Test sweep (shard 1): runs 52058828540 (job 160984241955), 52056749908 (job 160974548689), and 52056373585 (job 160988316818); passing baseline runs took 448.9s (52057267256) and 460.8s (52057402819). Out of scope for RC3-STORAGE-RESIDUALS-20261227; recorded for coordinator attachment."
+    },
+    {
+      "id": "ci-smoke-acceptance-55m-timeout-mixed-delivery-product",
+      "register_class": "Required check that fails under CI load (CI / delivery pipeline owner) — docs/operations/problem-register.md:1205",
+      "owner": "CI / delivery pipeline owner",
+      "summary": "Branch CI Gate run 52084576982 (job 161088642314) on Claude-approved head c5fa77fe8cae06ac163fc00e974377124af1e679 concluded Smoke acceptance CANCELLED after 55m15s (11:38:54Z-12:34:09Z), hitting timeout-minutes: 55 at 12:34:07.594Z — 7s after './scripts/run-acceptance.sh smoke' logged '✓ acceptance mode=smoke complete' (12:34:00.436Z) — during the final post-smoke pytest (services/trade_journey/test_hosted_lifecycle_probe.py scripts/test_backfill_hosted_chain_persona_scope.py). Zero test failures occurred across Smoke acceptance (serial breakdown: setup/gates 6m34s, Run source ingestion tests 20m34s 6047/6047 passed, Run lean runtime/reconciliation drift/service tests 4m46s passed, Run delivery diagnostics 7m27s 1444/1444 passed triggered by services/paper_fleet_reconciler/test_paper_fleet_reconciler.py mapping to domain=delivery, Run product or mixed smoke gate 15m54s cancelled after smoke complete). Identical product/test code on dc0cba7e43 (run 52059246678, job 161004424783) passed Smoke acceptance in 49m40s (source ingestion 17m28s, services 4m06s, delivery diagnostics 6m50s, product smoke 15m26s). All other completed jobs in run 52084576982 passed (Commit trailers, Runtime mirror guard, Python packaging provision, Test inventory guard, Service suites heavy/runtime/postgres/misc, Test sweep shard 0/1/2, Research suite; Service suites aggregator 161119683969 was still queued at inspection). Out of scope for RC3-STORAGE-RESIDUALS-20261227; recorded for coordinator attachment."
     }
   ],
   "review_remediation": {
     "reopened_pr": 9390,
-    "reopened_head_sha": "dc0cba7e43b8133d97add055a7c9adc6c4914c63",
+    "reopened_head_sha": "c5fa77fe8cae06ac163fc00e974377124af1e679",
     "prior_reopened_head_shas": [
+      "dc0cba7e43b8133d97add055a7c9adc6c4914c63",
       "703f99a67c4d87f659dc5b084bead6eee39971fb",
       "b1084e8dd8971262614ff5d97b005569e6b6b163",
       "d01f07cc1cf0a383bcda3c4696704da4b751faa3",
@@ -216,8 +223,9 @@
       "f9fae914b38995bc3cc2a895da88a41ac29a77d7",
       "c430704df036a325d2d4fd457d9844b6f635dce2"
     ],
-    "reviewer": "Codex",
+    "reviewer": "Claude",
     "addressed": [
+      "Auto-integrator ci-red return on Claude-approved head c5fa77fe8cae06ac163fc00e974377124af1e679 (Branch CI Gate run 52084576982 / job 161088642314): Smoke acceptance concluded CANCELLED after 55m15s (11:38:54Z-12:34:09Z), hitting timeout-minutes: 55 at 12:34:07.594Z — 7s after '✓ acceptance mode=smoke complete' (12:34:00.436Z) — with zero test failures across all steps (Run source ingestion tests 6047/6047 in 20m34s, lean_runtime/service tests in 4m46s, Run delivery diagnostics 1444/1444 in 7m27s, run-acceptance.sh smoke passed). All other completed jobs in run 52084576982 passed (including every Service suites leg, Test sweep shard 0/1/2, Research suite, Commit trailers, Runtime mirror guard; Service suites aggregator 161119683969 was still queued at inspection). Identical product/test code on dc0cba7e43 (run 52059246678 / job 161004424783) passed Smoke acceptance in 49m40s. Synced PR #9390 cleanly with origin/dev f4272c0db8172c3a1569a8ea9e08d1e9d7375c94 (merge commit 407ed0d1327bc292c802025b2cac0c7fc9d227ad, zero file overlap), logged residual finding ci-smoke-acceptance-55m-timeout-mixed-delivery-product under docs/operations/problem-register.md:1205, preserved manifest_sync_required=true (storage_manifest_touched=false) and Claude's non-blocking post-deploy observation notes (hosted temp content check via scheduled reports, drift fallback slot manifest registration, and atomic_write_text directory-flock observation), and re-ran post-merge verification suites and repo guards.",
       "Auto-integrator ci-red return on approved head dc0cba7e43b8133d97add055a7c9adc6c4914c63 (Branch CI Gate run 52059246678 / job 161006391498): failed only Test sweep (shard 1) with 'FAIL  600.0s scripts/test_dev_tw_market_refresh.py  TIMEOUT after 600s' (331/332 passed including scripts/test_measure_hosted_storage.py 67 passed; all other checks green). Confirmed unrelated to all 12 PR-modified files (transitive import probe loads [] matching modules; identical 600s timeout hit 3 unrelated PRs on 2026-12-27: 52058828540/job 160984241955, 52056749908/job 160974548689, 52056373585/job 160988316818; passing baselines 448.9s-460.8s in 52057267256/52057402819). Synced PR #9390 cleanly with origin/dev b9672a7477c6f9f4eabbe8cbcb8bbcc8c2ca300a (merge commit 80a331741110ef2af1b600a3b0d9e3f29ee5deab, zero file overlap), logged residual finding ci-shard1-test-dev-tw-market-refresh-600s-timeout under docs/operations/problem-register.md:1205, kept docs/operations/storage-manifest.json untouched (manifest_sync_required=true), and re-ran post-merge verification suites and repo guards.",
       "Round 12 P1 AC1 (703f99a67c paper_fleet_reconciler.py:1694-1698,2030,1386 directory-lock contention safely skipped the orphan temp, but _sweep_inactive_binding_stale_temps discarded the skip status and _reconcile_once still set _inactive_temp_sweep_fence, preventing retry within the same leader epoch): reproduced on 703f99a67c with InMemoryFencedLeaderStore, empty fleet, no real outbox, 48h truncated .<binding>.json.lifecycle-outbox.json.12345678.tmp, and a concurrent thread pausing atomic_write_text(paper-account-other.json) at os.replace — PRE_FIX_R1 token=1 sweep_fence=1 sweep_calls=1 orphan_exists=True; PRE_FIX_R4 (after writer commit + 3 cycles) token=1 sweep_fence=1 sweep_calls=1 orphan_exists=True w_errs=[] other_exists=True; DIRECT_SWEEP removed=1 orphan_exists=False. Fixed by distinguishing transient skips (deferred list: .member-books.json flock EAGAIN/EWOULDBLOCK, unacquired atomic_write_guard, target lstat change, regular temp identity change) from definite keeps (non-regular/unverifiable/recent/pending/unknown-schema/unreadable/differing/unlink-OSError), adding only_targets/deferred_targets to _sweep_inactive_binding_stale_temps(), adding bounded in-memory same-epoch retry state (_INACTIVE_TEMP_SWEEP_MAX_RETRIES=5, _INACTIVE_TEMP_SWEEP_MAX_DEFERRED_TARGETS=1024; cleared on demotion, completion, or epoch advance) in _reconcile_once() so retries re-verify only deferred targets against the live protection list, file identity, content, and leadership fence without re-scanning unrelated permanently kept files. Added test_inactive_temp_sweep_retries_bounded_after_contention_without_rescanning_kept_files covering exact Codex contention-then-release repro (same token==1), no-contention control, definite-keep-only directory, bounded 5-retry cap under persistent dir flock + fresh token==2 recovery, retry re-verification of desired/paused protection list, content/identity mutation to definite keep, and mid-retry leadership fence loss.",
       "Round 11 P1 AC1 (b1084e8dd8 paper_fleet_reconciler.py:1887-1891,1694-1699 final lstat and path-based os.unlink lacked a common cross-process write-exclusion lock with reliable_delivery.py:1659 atomic_write_text): reproduced both Codex interleavings on b1084e8dd8 with InMemoryFencedLeaderStore + reconcile_once() + LifecycleTelemetryOutbox.verify_writable() + 48h empty v1 <outbox>.tmp using real sys.settrace + Event pauses and no filesystem mocks — Scenario A (paused before os.unlink(target), full mint_trade_envelope + admit completed with new inode pending=1): hit=True old_ino_ne_new=True mid_pending=1 outbox_exists_after=False tmp_exists_after=False errs=[]; Scenario B (paused before os.unlink(temp_path), writer paused before os.replace with fsync'd tmp pending=1): c_hit=True w_hit=True mid_tmp_pending=1 tmp_exists_after_clean=False c_errs=[] w_errs=['LifecycleTelemetryOutboxError(... FileNotFoundError ...)']. Fixed by adding _atomic_write_dir_guard() and atomic_write_guard(target, *, blocking=False) using advisory fcntl.flock on the containing directory fd (O_RDONLY | O_DIRECTORY | O_CLOEXEC; 0 extra files/bytes/inodes, serializes both threads and processes), wrapping atomic_write_text() from before temp open through os.replace, os.fsync(directory_fd), and finally temporary.unlink(missing_ok=True), wrapping final verification-through-unlink in both _sweep_safe_retired_temp_siblings() and _cleanup_retired_state_files() with non-blocking atomic_write_guard (failing closed when contended/unavailable without caching transient skips), and updating FileFencedLeaderStore.validate() to use LOCK_EX|LOCK_NB with atomic self._read() fallback on BlockingIOError to avoid same-directory AB-BA deadlock. Added test_atomic_write_guard_excludes_threads_and_processes_without_extra_files (cross-thread os.replace + finally unlink, real subprocess cross-process exclusion, missing parent fail-closed) and test_retired_cleanup_and_atomic_write_text_mutual_exclusion_interleavings (A1, A2, B1, B2, no-contention control, same-dir FileFencedLeaderStore control; all reloaded events preserve pending=1 with exact event_id/journey_id and zero FileNotFoundError).",
@@ -301,32 +309,32 @@
       {
         "command": ".venv-pantheon/bin/python3 -m pytest -q services/paper_fleet_reconciler/test_paper_fleet_reconciler.py",
         "exit_code": 0,
-        "result": "123 passed, 2 skipped, 13 subtests passed in 37.19s (skips: real Redis proof; post-merge sync with origin/dev b9672a7477)"
+        "result": "123 passed, 2 skipped, 13 subtests passed in 32.58s (skips: real Redis proof; post-merge sync with origin/dev f4272c0db8)"
       },
       {
         "command": ".venv-pantheon/bin/python3 -m pytest -q services/foundation/tests/test_reliable_delivery.py services/reconciliation-drift/test_stale_temp_sweep.py services/incidents/test_stale_temp_sweep.py",
         "exit_code": 0,
-        "result": "52 passed, 8 warnings in 59.84s (post-merge sync with origin/dev b9672a7477)"
+        "result": "52 passed, 8 warnings in 54.08s (post-merge sync with origin/dev f4272c0db8)"
       },
       {
         "command": ".venv-pantheon/bin/python3 -m pytest -q scripts/test_measure_hosted_storage.py",
         "exit_code": 0,
-        "result": "67 passed, 15 subtests passed in 121.41s (0:02:01) (post-merge sync with origin/dev b9672a7477)"
+        "result": "67 passed, 15 subtests passed in 78.84s (0:01:18) (post-merge sync with origin/dev f4272c0db8)"
       },
       {
         "command": ".venv-pantheon/bin/python3 -m pytest -q services/source_ingestion/tests/test_distillation_queue_lifetime.py -k '460mb or wal_sidecar'",
         "exit_code": 0,
-        "result": "2 passed, 30 deselected in 14.52s (post-merge sync with origin/dev b9672a7477)"
+        "result": "2 passed, 30 deselected in 6.98s (post-merge sync with origin/dev f4272c0db8)"
       },
       {
         "command": "prior-head unchanged baselines (703f99a67c/d01f07cc1c/f9fae914b3): paper_ledger_published_book + member_virtual_book (70 passed, 6 subtests); test_reconciliation_drift_store.py + worker_resilience (45 passed, 2 skipped: live Postgres TEST_DATABASE_URL); test_dev_storage_budget_workflow.py (5 passed); test_distillation_controller.py (65 passed)",
         "exit_code": 0,
-        "result": "unchanged files not re-run in post-merge CI-flake sync"
+        "result": "unchanged files not re-run in post-merge CI-timeout sync"
       },
       {
         "command": "python3 scripts/check_storage_manifest.py && .venv-pantheon/bin/python3 scripts/ci_test_inventory.py check && .venv-pantheon/bin/python3 scripts/check_test_wall_clock.py check && git diff --check",
         "exit_code": 0,
-        "result": "check_storage_manifest.py passed (406 entries, 4 waivers, 0 failures); test inventory ok; test wall-clock check: ok (full repo); clean whitespace"
+        "result": "check_storage_manifest.py passed (406 entries, 4 waivers, 0 failures); test inventory ok; test wall-clock check: ok; clean whitespace"
       }
     ]
   }
