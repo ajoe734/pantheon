@@ -547,59 +547,210 @@ def check_next_meeting(tickets, m1, m2, unavailable, fetch):
             "reviewed_revisions": reviewed_revisions}, fails
 
 
+def _bound_ref_tuples(refs):
+    out = []
+    for r in _rows(refs):
+        vals = tuple(r.get(k) for k in ("kind", "artifact_id", "checksum", "tenant_id"))
+        if not all(isinstance(v, str) and v for v in vals):
+            return None
+        out.append(vals)
+    return sorted(out)
+
+
 def _human_observed(t, fails, unavailable, fetch):
     if (t.get("meeting_action") or {}).get("assignee_kind") == "human":
         return bool(_event(t, "submit"))
     events = _rows(t.get("lifecycle_history"))
+    aid = t["ticket_id"]
+    owner = t.get("owner")
+    internal_actors = {"consultation-svc", "persona-pool-cycle", owner}
+    fails_start, unavail_start = len(fails), len(unavailable)
     observed = False
+    open_request = None
+    last_human_rev = 0
     last_provide_rev = 0
+    last_provide = None
     ticket_rev = t.get("revision")
-    for i, request in enumerate(events):
-        if request.get("action") != "request_input":
-            continue
-        req = request.get("input_request") or {}
-        # A recovery is neither a human response nor a review. Use its effective
-        # recipient only for the same original request; retain the old event.
-        recovery = next((e for e in events[i + 1:] if e.get("action") in
-                         {"request_input", "recover_input_recipient"}), {})
-        if recovery.get("action") == "recover_input_recipient":
-            if (recovery.get("recipient_recovery") or {}).get("resolution") == "retry_persona":
+
+    for idx, event in enumerate(events):
+        action = event.get("action")
+        if action == "request_input":
+            if open_request is not None:
+                fails.append(f"human_request_unanswered:{aid}")
+            req_rev = event.get("revision")
+            rev_ok = (
+                type(req_rev) is int
+                and req_rev >= 1
+                and req_rev > last_human_rev
+                and (type(ticket_rev) is not int or req_rev <= ticket_rev)
+            )
+            if not rev_ok:
+                fails.append(f"human_input_revision_unbound:{aid}")
+            else:
+                last_human_rev = req_rev
+            req = event.get("input_request")
+            req_ok = isinstance(req, dict) and bool(req.get("human_actor_id")) and bool(req.get("reason"))
+            if not req_ok:
+                fails.append(f"human_request_unbound:{aid}")
+            open_request = {
+                "req": req if isinstance(req, dict) else {},
+                "eff_rev": req_rev if rev_ok else None,
+                "recovered": False,
+                "valid": rev_ok and req_ok,
+            }
+        elif action == "recover_input_recipient":
+            if open_request is None or open_request["recovered"]:
+                fails.append(f"human_recovery_unbound:{aid}")
                 continue
-            req = recovery.get("input_request") or {}
-        human = req.get("human_actor_id")
-        if not human or not req.get("reason"):
-            fails.append(f"human_request_unbound:{t['ticket_id']}")
-            continue
-        req_rev = request.get("revision")
-        for j in range(i + 1, len(events)):
-            event = events[j]
-            if event.get("action") == "request_input":
-                break
-            if event.get("action") != "provide_input":
+            open_request["recovered"] = True
+            rev_ok = True
+            if "revision" in event and event["revision"] is not None:
+                ev_rev = event["revision"]
+                eff_rev = open_request["eff_rev"]
+                rev_ok = (
+                    type(ev_rev) is int
+                    and ev_rev >= 1
+                    and ev_rev > last_human_rev
+                    and (eff_rev is None or ev_rev > eff_rev)
+                    and (type(ticket_rev) is not int or ev_rev <= ticket_rev)
+                )
+                if not rev_ok:
+                    fails.append(f"human_input_revision_unbound:{aid}")
+                    open_request["valid"] = False
+                else:
+                    open_request["eff_rev"] = ev_rev
+                    last_human_rev = ev_rev
+            rec = event.get("recipient_recovery")
+            resolution = rec.get("resolution") if isinstance(rec, dict) else None
+            former = open_request["req"].get("human_actor_id")
+            actor_bad = (
+                event.get("transitioned_by") is not None
+                and (not event.get("transitioned_by") or event.get("transitioned_by") in internal_actors)
+            )
+            from_bad = (
+                isinstance(rec, dict)
+                and rec.get("from_actor") is not None
+                and rec.get("from_actor") != former
+            )
+            if (
+                resolution not in {"retry_persona", "operator_input"}
+                or former not in internal_actors
+                or actor_bad
+                or from_bad
+            ):
+                fails.append(f"human_recovery_unbound:{aid}")
+                open_request["valid"] = False
+                if resolution == "retry_persona":
+                    open_request = None
                 continue
+            if resolution == "retry_persona":
+                if rec.get("to_actor") is not None and rec.get("to_actor") != owner:
+                    fails.append(f"human_recovery_unbound:{aid}")
+                open_request = None
+                continue
+            new_req = event.get("input_request")
+            if (
+                not isinstance(new_req, dict)
+                or new_req.get("human_actor_id") != "operator"
+                or not new_req.get("reason")
+                or (rec.get("to_actor") is not None and rec.get("to_actor") != "operator")
+            ):
+                fails.append(f"human_recovery_unbound:{aid}")
+                open_request["valid"] = False
+                continue
+            open_request["req"] = new_req
+            open_request["valid"] = open_request["valid"] and rev_ok
+        elif action == "provide_input":
+            had_request = open_request is not None
+            req_valid = open_request["valid"] if had_request else False
+            eff_rev = open_request["eff_rev"] if had_request else None
+            human = open_request["req"].get("human_actor_id") if had_request else None
+            open_request = None
+            if not had_request:
+                fails.append(f"human_input_without_request:{aid}")
             ev_rev = event.get("revision")
-            if (type(ev_rev) is not int or ev_rev < 1
-                    or (type(req_rev) is int and ev_rev <= req_rev)
-                    or ev_rev <= last_provide_rev
-                    or (type(ticket_rev) is int and ev_rev > ticket_rev)):
-                fails.append(f"human_input_revision_unbound:{t['ticket_id']}")
-                continue
-            last_provide_rev = ev_rev
-            supplied = event.get("human_input") or {}
+            rev_ok = (
+                type(ev_rev) is int
+                and ev_rev >= 1
+                and ev_rev > last_provide_rev
+                and ev_rev > last_human_rev
+                and (eff_rev is None or ev_rev > eff_rev)
+                and (type(ticket_rev) is not int or ev_rev <= ticket_rev)
+            )
+            if not rev_ok:
+                fails.append(f"human_input_revision_unbound:{aid}")
+            else:
+                last_provide_rev = ev_rev
+                last_human_rev = ev_rev
+            supplied = event.get("human_input")
             provider = event.get("transitioned_by")
-            if (not provider or supplied.get("provided_by") != provider
-                    or (human != "operator" and provider != human)
-                    or provider in {"consultation-svc", "persona-pool-cycle", t.get("owner")}):
-                fails.append(f"human_input_actor_mismatch:{t['ticket_id']}")
-                continue
-            fails_before, unavail_before = len(fails), len(unavailable)
-            _evidence(t, supplied.get("evidence_refs"), provider, fails, unavailable, fetch,
-                      expected_revision=ev_rev, expected_action="provide_input")
-            if (len(fails) == fails_before and len(unavailable) == unavail_before
-                    and any(e.get("action") == "submit" and e.get("accountable_owner") == t.get("owner")
-                            for e in events[j + 1:])):
-                observed = True
-    return observed
+            actor_ok = (
+                isinstance(supplied, dict)
+                and bool(provider)
+                and supplied.get("provided_by") == provider
+                and provider not in internal_actors
+                and (human is None or human == "operator" or provider == human)
+            )
+            if not actor_ok:
+                fails.append(f"human_input_actor_mismatch:{aid}")
+            last_provide = (ev_rev, provider, supplied)
+            if rev_ok and actor_ok:
+                fails_before, unavail_before = len(fails), len(unavailable)
+                _evidence(
+                    t, supplied.get("evidence_refs"), provider, fails, unavailable, fetch,
+                    expected_revision=ev_rev, expected_action="provide_input",
+                )
+                if (
+                    had_request
+                    and req_valid
+                    and len(fails) == fails_before
+                    and len(unavailable) == unavail_before
+                    and any(
+                        e.get("action") == "submit"
+                        and e.get("accountable_owner") == owner
+                        and (type(e.get("revision")) is not int or e["revision"] > ev_rev)
+                        for e in events[idx + 1:]
+                    )
+                ):
+                    observed = True
+        elif action is not None and open_request is not None:
+            fails.append(f"human_request_unanswered:{aid}")
+            open_request = None
+
+    if open_request is not None and t.get("action_state") != "waiting_for_input":
+        fails.append(f"human_request_unanswered:{aid}")
+
+    current_human = t.get("human_input")
+    if current_human is not None:
+        proj_ok = False
+        if last_provide is not None and isinstance(current_human, dict):
+            _last_rev, last_actor, last_supplied = last_provide
+            if isinstance(last_supplied, dict):
+                current_refs = current_human.get("evidence_refs")
+                last_refs = last_supplied.get("evidence_refs")
+                if (
+                    bool(current_human.get("provided_by"))
+                    and current_human.get("provided_by") == last_actor
+                    and current_human.get("provided_by") == last_supplied.get("provided_by")
+                    and isinstance(current_refs, list)
+                    and 1 <= len(current_refs) <= 8
+                    and len(_rows(current_refs)) == len(current_refs)
+                    and isinstance(last_refs, list)
+                    and len(current_refs) == len(last_refs)
+                ):
+                    cur_tuples = _bound_ref_tuples(current_refs)
+                    last_tuples = _bound_ref_tuples(last_refs)
+                    times_ok = (
+                        current_human.get("provided_at") is None
+                        or last_supplied.get("provided_at") is None
+                        or current_human.get("provided_at") == last_supplied.get("provided_at")
+                    )
+                    if cur_tuples is not None and last_tuples is not None and cur_tuples == last_tuples and times_ok:
+                        proj_ok = True
+        if not proj_ok:
+            fails.append(f"human_input_projection_mismatch:{aid}")
+
+    return observed and len(fails) == fails_start and len(unavailable) == unavail_start
 
 
 def check_pending_recipient(t, fetch, fails, unavailable):

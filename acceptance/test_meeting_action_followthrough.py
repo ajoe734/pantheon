@@ -684,6 +684,8 @@ def resumed_return_chain(human=True):
             "transitioned_by": "human-1", "transitioned_at": "2026-11-26T09:05:15Z",
             "idempotency_key": "component-provide",
             "human_input": {"provided_by": "human-1", "evidence_refs": [human_ref]}})
+        t["input_request"] = copy.deepcopy(intermediates[0]["input_request"])
+        t["human_input"] = copy.deepcopy(intermediates[-1]["human_input"])
     added = len(intermediates)
     t["lifecycle_history"][5:5] = intermediates
     for event in t["lifecycle_history"][5 + added:]:
@@ -1967,6 +1969,215 @@ def test_multi_round_human_input_replay_rejects_later_and_earlier_round_defects(
     assert expected in out[bucket], (bucket, expected, out)
     assert "Measured component result" not in res.stdout
     assert "Component report" not in res.stdout
+
+
+@pytest.mark.parametrize("mutate,expected_failed,expected_unavailable", [
+    (
+        lambda d: (d[TP]["historical_evidence_receipts"].pop(0), d[TP]["lifecycle_history"].pop(1)),
+        [f"human_input_without_request:{TID}"],
+        [f"Research:evidence_notes:{TID}:note-input"],
+    ),
+    (
+        lambda d: d[TP]["lifecycle_history"].pop(1),
+        [f"human_input_without_request:{TID}"],
+        [],
+    ),
+    (
+        lambda d: d[TP]["lifecycle_history"].pop(2),
+        [f"human_request_unanswered:{TID}"],
+        [],
+    ),
+    (
+        lambda d: d[TP]["human_input"].update(provided_by="other-human"),
+        [f"human_input_projection_mismatch:{TID}"],
+        [],
+    ),
+    (
+        lambda d: d[TP]["human_input"]["evidence_refs"][0].update(checksum="0" * 64),
+        [f"human_input_projection_mismatch:{TID}"],
+        [],
+    ),
+    (
+        lambda d: d[TP]["human_input"]["evidence_refs"][0].update(tenant_id="foreign"),
+        [f"human_input_projection_mismatch:{TID}"],
+        [],
+    ),
+    (
+        lambda d: d[TP].update(human_input={}),
+        [f"human_input_projection_mismatch:{TID}"],
+        [],
+    ),
+    (
+        lambda d: d[TP]["lifecycle_history"].insert(2, {
+            "action": "request_input", "transitioned_by": "persona-pool-cycle", "revision": 2,
+            "input_request": {"human_actor_id": "human-component", "reason": "Second overlapping ask"},
+        }),
+        [f"human_request_unanswered:{TID}", f"human_input_revision_unbound:{TID}"],
+        [],
+    ),
+    (
+        lambda d: d[TP]["lifecycle_history"].__setitem__(2, {
+            "action": "recover_input_recipient", "transitioned_by": "operator", "revision": 2,
+            "recipient_recovery": {"from_actor": "human-component", "to_actor": d[TP]["owner"],
+                                   "resolution": "retry_persona", "reason": "Invalid non-internal recovery"},
+        }),
+        [f"human_recovery_unbound:{TID}"],
+        [],
+    ),
+    (
+        lambda d: d[TP]["lifecycle_history"].insert(1, {
+            "action": "recover_input_recipient", "transitioned_by": "operator", "revision": 1,
+            "recipient_recovery": {"from_actor": "consultation-svc", "to_actor": "operator",
+                                   "resolution": "operator_input", "reason": "Orphan recovery"},
+            "input_request": {"human_actor_id": "operator", "reason": "Orphan"},
+        }),
+        [f"human_recovery_unbound:{TID}"],
+        [],
+    ),
+    (
+        lambda d: (
+            d[TP]["lifecycle_history"][1]["input_request"].update(human_actor_id="consultation-svc"),
+            d[TP]["lifecycle_history"].insert(2, {
+                "action": "recover_input_recipient", "transitioned_by": "operator", "revision": 1,
+                "recipient_recovery": {"from_actor": "consultation-svc", "to_actor": "human-other",
+                                       "resolution": "operator_input", "reason": "Bad target and revision"},
+                "input_request": {"human_actor_id": "human-other", "reason": "Bad target"},
+            }),
+        ),
+        [f"human_input_revision_unbound:{TID}", f"human_recovery_unbound:{TID}"],
+        [],
+    ),
+])
+def test_multi_round_human_input_replay_rejects_orphan_gap_projection_and_recovery_tampering(
+    tmp_path, mutate, expected_failed, expected_unavailable
+):
+    bundle = _resumed_human_replay_bundle()
+    mutate(bundle["operator_responses"])
+    res = _run_maf_replay_cli(tmp_path, json.dumps(bundle))
+    out = json.loads(res.stdout)
+    assert res.returncode == 1, out
+    assert out["passed"] is False and out["verdict"] == "violation", out
+    for err in expected_failed:
+        assert err in out["failed"], (err, out)
+    for err in expected_unavailable:
+        assert err in out["unavailable"], (err, out)
+    assert "Measured component result" not in res.stdout
+    assert "Component report" not in res.stdout
+
+
+def test_human_observed_preserves_waiting_recovery_and_rejects_unanswered_non_waiting(tmp_path):
+    # Valid retry_persona recovery on internal recipient in round 1 + valid round 2 human input.
+    retry_bundle = _resumed_human_replay_bundle()
+    t = retry_bundle["operator_responses"][TP]
+    t["lifecycle_history"][1]["input_request"]["human_actor_id"] = "consultation-svc"
+    t["lifecycle_history"][2] = {
+        "action": "recover_input_recipient", "transitioned_by": "operator", "revision": 2,
+        "recipient_recovery": {"from_actor": "consultation-svc", "to_actor": t["owner"],
+                               "resolution": "retry_persona", "reason": "Owner source restored"},
+    }
+    t["historical_evidence_receipts"] = [
+        r for r in t["historical_evidence_receipts"] if r["note_id"] != "note-input"
+    ]
+    res_retry = _run_maf_replay_cli(tmp_path, json.dumps(retry_bundle))
+    out_retry = json.loads(res_retry.stdout)
+    assert res_retry.returncode == 0, out_retry
+    assert out_retry["passed"] is True and out_retry["verdict"] == "passed"
+    assert "Measured component result" not in res_retry.stdout
+    assert "Component report" not in res_retry.stdout
+
+    # Valid operator_input recovery on internal recipient in round 1 + human provide_input.
+    op_bundle = json.loads(json.dumps(_resumed_human_replay_bundle()))
+    t = op_bundle["operator_responses"][TP]
+    t["lifecycle_history"][1]["input_request"]["human_actor_id"] = "consultation-svc"
+    t["lifecycle_history"].insert(2, {
+        "action": "recover_input_recipient", "transitioned_by": "operator", "revision": 2,
+        "recipient_recovery": {"from_actor": "consultation-svc", "to_actor": "operator",
+                               "resolution": "operator_input", "reason": "Route to operator inbox"},
+        "input_request": {"human_actor_id": "operator", "reason": "Supply missing supplement"},
+    })
+    for ev in t["lifecycle_history"][3:]:
+        if type(ev.get("revision")) is int:
+            ev["revision"] += 1
+        if isinstance(ev.get("review_decision"), dict) and type(ev["review_decision"].get("submission_revision")) is int:
+            ev["review_decision"]["submission_revision"] += 1
+    t["revision"] += 1
+    t["review_decision"]["submission_revision"] += 1
+    for rec in t["historical_evidence_receipts"]:
+        rec["revision"] += 1
+    m2 = op_bundle["operator_responses"][maf.MEETING_PATH.format(M2)]["data"]
+    m2["prior_actions"][0]["revision"] += 1
+    p1_row = op_bundle["operator_responses"][PP]["data"]["persona_cycle"]["observe_bundle"]["meeting_actions"]["runnable"][0]
+    p1_row["revision"] += 1
+    p1_row["prior_submission"]["revision"] += 1
+    p1_row["review_decision"]["submission_revision"] += 1
+    p1_plan = op_bundle["operator_responses"][PP]["data"]["persona_cycle"]["meeting_action_attempts"][0]
+    p1_plan["command"]["expected_revision"] += 1
+    p1_plan["result"]["revision"] += 1
+    later_row = op_bundle["operator_responses"][RPP]["data"]["persona_cycle"]["observe_bundle"]["meeting_actions"]["verified_results"][0]
+    later_row["revision"] += 1
+    later_row["review_decision"]["submission_revision"] += 1
+    res_op = _run_maf_replay_cli(tmp_path, json.dumps(op_bundle))
+    out_op = json.loads(res_op.stdout)
+    assert res_op.returncode == 0, out_op
+    assert out_op["passed"] is True and out_op["verdict"] == "passed"
+    assert "Measured component result" not in res_op.stdout
+    assert "Component report" not in res_op.stdout
+
+    # Legitimate waiting_for_input with request_input (and with operator_input recovery) stays pending exit 77.
+    wait_docs, inbox_path = pending_ticket("operator")
+    wait_docs[TP]["lifecycle_history"].append({
+        "action": "request_input", "transitioned_by": "persona-pool-cycle", "revision": 1,
+        "input_request": copy.deepcopy(wait_docs[TP]["input_request"]),
+    })
+    h = hosted()
+    list_path = "/api/v1/research/tickets?meeting_linked=true&meeting_type=MT-1&subject_ref=pool%3Apersona-6507750312870d03a241&page_size=24"
+    viewer_responses = {**h["viewer"], list_path: {"data": [], "page_info": {"next_page_token": None}}}
+    wait_bundle = {
+        "input_source": "synthetic_waiting_operator_replay",
+        "m1": M1, "m2": None, "scope": list(SCOPE), "packet_ids": [PID],
+        "operator_responses": wait_docs, "viewer_responses": viewer_responses,
+    }
+    res_wait = _run_maf_replay_cli(tmp_path, json.dumps(wait_bundle))
+    out_wait = json.loads(res_wait.stdout)
+    assert res_wait.returncode == 77, out_wait
+    assert out_wait["verdict"] == "pending" and out_wait["failed"] == [] and out_wait["unavailable"] == []
+
+    # Same waiting ticket with valid operator_input recovery remains pending exit 77.
+    wait_docs[TP]["lifecycle_history"][1]["input_request"]["human_actor_id"] = "consultation-svc"
+    wait_docs[TP]["lifecycle_history"].append({
+        "action": "recover_input_recipient", "transitioned_by": "operator", "revision": 2,
+        "recipient_recovery": {"from_actor": "consultation-svc", "to_actor": "operator",
+                               "resolution": "operator_input", "reason": "Route to operator"},
+        "input_request": copy.deepcopy(wait_docs[TP]["input_request"]),
+    })
+    wait_docs[TP]["revision"] = 2
+    wait_docs[inbox_path]["revision"] = 2
+    res_wait_rec = _run_maf_replay_cli(tmp_path, json.dumps(wait_bundle))
+    out_wait_rec = json.loads(res_wait_rec.stdout)
+    assert res_wait_rec.returncode == 77, out_wait_rec
+    assert out_wait_rec["verdict"] == "pending" and out_wait_rec["failed"] == [] and out_wait_rec["unavailable"] == []
+
+    # Trailing unanswered request_input when action_state != waiting_for_input must fail.
+    bad_wait = hosted()["operator"]
+    bad_wait[TP].update(action_state="in_progress", revision=1, lifecycle_history=[
+        bad_wait[TP]["lifecycle_history"][0],
+        {"action": "request_input", "transitioned_by": "persona-pool-cycle", "revision": 1,
+         "input_request": {"human_actor_id": "operator", "reason": "Unanswered trailing ask"}},
+    ])
+    fails, unavail = [], []
+    assert not maf._human_observed(bad_wait[TP], fails, unavail, fetch(bad_wait))
+    assert f"human_request_unanswered:{TID}" in fails and unavail == []
+
+    # Present t["human_input"] with no provide_input in lifecycle_history must fail.
+    ghost = hosted()["operator"]
+    ghost[TP]["human_input"] = {
+        "provided_by": "human-1",
+        "evidence_refs": [{"kind": "research_note", "artifact_id": "note-ghost",
+                           "tenant_id": SCOPE[0], "checksum": "a" * 64}],
+    }
+    fails, unavail = [], []
+    assert not maf._human_observed(ghost[TP], fails, unavail, fetch(ghost))
+    assert f"human_input_projection_mismatch:{TID}" in fails and unavail == []
 
 
 def test_check_return_feedback_research_artifact_http_get_budget_and_negatives():
