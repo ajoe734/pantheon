@@ -309,6 +309,7 @@ def judge_persona(persona_id: str, cycles: List[Dict[str, Any]], history: Any, b
         sd = str(raw_d)
         if sd not in latest_open_demands:
             latest_open_demands.append(sd)
+    demand_runs: Dict[str, List[Dict[str, Any]]] = {}
     demand_searches: Dict[str, List[Dict[str, Any]]] = {}
     demand_ages: Dict[str, int] = {}
     demand_search_stages: Dict[str, Dict[str, Any]] = {}
@@ -317,12 +318,12 @@ def judge_persona(persona_id: str, cycles: List[Dict[str, Any]], history: Any, b
         d_run = run if did == demand else _demand_run_for(cycles, did)
         d_searches = _discoveries(d_run, did)
         d_age = age if did == demand else weekday_cycles(d_run[0]["day"], latest["day"])
+        demand_runs[did] = d_run
         demand_searches[did] = d_searches
         demand_ages[did] = d_age
         demand_search_stages[did] = _search_attempted(
             did, d_searches, d_age, ref=ref, cycle_stale=cycle_stale, stale_days=stale_days)
         demand_bases[did] = _registered(d_run, did, d_searches, d_age)
-    searches = demand_searches[demand]
     any_search = any(bool(demand_searches[did]) for did in latest_open_demands)
     corrupt_trace = next(
         (st for st in demand_bases.values()
@@ -344,6 +345,10 @@ def judge_persona(persona_id: str, cycles: List[Dict[str, Any]], history: Any, b
         or len(latest_open_demands) > 1
     )
     merged_search = _merge_search_stages(demand, latest_open_demands, demand_search_stages)
+    demand_base_stages: Dict[str, Dict[str, Any]] = demand_bases
+    demand_reg_stages: Dict[str, Dict[str, Any]] = demand_bases
+    demand_summaries: Dict[str, Dict[str, Any]] = {}
+    ordered_demands: List[str] = latest_open_demands
     if corrupt_trace is not None:
         registration = corrupt_trace
     elif need_detail:
@@ -358,7 +363,10 @@ def judge_persona(persona_id: str, cycles: List[Dict[str, Any]], history: Any, b
                     if k in registration["values"]}
             registration = _stage("registered", "failed", status, f"persona-detail:{persona_id}", **keep)
         else:
-            registration, merged_search = _apply_owner_evidence(
+            (
+                registration, merged_search, demand_base_stages,
+                demand_reg_stages, demand_summaries, ordered_demands,
+            ) = _apply_owner_evidence(
                 open_demands, latest_open_demands, demand=demand, demand_bases=demand_bases,
                 demand_searches=demand_searches, demand_ages=demand_ages,
                 demand_search_stages=demand_search_stages,
@@ -384,49 +392,19 @@ def judge_persona(persona_id: str, cycles: List[Dict[str, Any]], history: Any, b
         stages["candidate_visible"] = _stage("candidate_visible", "passed", "candidate_visible", ref,
                                              candidate_count=count, visible_refs=visible)
     else:
-        keys = [_head(e.get("reason")) for e in searches]
-        primary_search_span = _span([e["_cycle"] for e in searches], keys)
-        all_summaries = [s for s in _list(registration["values"].get("open_demands")) if isinstance(s, dict)]
-        if all_summaries:
-            non_active_spans = [
-                int(s["span_weekday_cycles"]) for s in all_summaries
-                if s.get("state") != "active_evaluation"
-                and isinstance(s.get("span_weekday_cycles"), int)
-                and not isinstance(s.get("span_weekday_cycles"), bool)
-            ]
-            span = max(non_active_spans) if non_active_spans else primary_search_span
-        else:
-            d_spans = [
-                _span([e["_cycle"] for e in demand_searches[did]], [_head(e.get("reason")) for e in demand_searches[did]])
-                for did in latest_open_demands if demand_searches[did]
-            ]
-            span = max(d_spans) if d_spans else primary_search_span
-        over = _stalled(span, SAME_OUTCOME_BUDGET_CYCLES)
-        owner_ev = _dict(registration["values"].get("owner_evidence"))
-        any_approved = registration["status"] == "passed" or any(
-            _base_reg_info(demand_bases[did])[0] == "approved" for did in latest_open_demands
-        )
-        if not count and registration["status"] == "pending" and registration["reason"].startswith("evaluation_rejected:"):
-            eval_span = owner_ev.get("eval_outcome_span")
-            eval_span = eval_span if isinstance(eval_span, int) and not isinstance(eval_span, bool) else span
-            stages["candidate_visible"] = _stage(
-                "candidate_visible", "pending", "candidate_count_0", ref,
-                candidate_count=count, outcome=registration["reason"], weekday_cycles=eval_span,
-                budget=SAME_OUTCOME_BUDGET_CYCLES)
-        else:
-            if any_approved:
-                reason = "registered_not_visible"
-                outcome = keys[-1] if keys else None
-            elif count:
-                reason = "candidate_not_linked"
-                outcome = keys[-1] if keys else None
-            else:
-                reason = "no_candidate" if over else "candidate_count_0"
-                outcome = registration["reason"] if owner_ev else (keys[-1] if keys else None)
-            stages["candidate_visible"] = _stage(
-                "candidate_visible", "failed" if over else "pending", "stalled:" + reason if over else reason, ref,
-                candidate_count=count, outcome=outcome, weekday_cycles=span,
-                budget=SAME_OUTCOME_BUDGET_CYCLES)
+        vis_by_demand = {
+            sid: _candidate_visible_for_demand(
+                sid, count=count, ref=ref,
+                d_run=demand_runs.get(sid, [latest]),
+                d_searches=demand_searches.get(sid, []),
+                base_stage=demand_base_stages.get(sid),
+                reg_stage=demand_reg_stages.get(sid),
+                d_summary=demand_summaries.get(sid),
+                corrupt_trace=corrupt_trace is not None,
+            )
+            for sid in ordered_demands
+        }
+        stages["candidate_visible"] = _merge_candidate_visible(demand, ordered_demands, vis_by_demand)
 
     stages["consultation"] = _consultation(episode, latest, stages["candidate_visible"])
     stages["operator_decision"] = _operator(latest, stages["consultation"], fetch_decision)
@@ -945,10 +923,10 @@ def _summarize_demand(row: Mapping[str, Any], *, tenant_id: str, persona_id: str
     has_any_search = has_search or has_packet_search
     exhausted = (search_reason == "search_completed" and not admitted_unregistered and not trace_approved)
 
-    if trace_approved:
-        state = "registered"
-    elif admitted_approved_missing_trace:
+    if admitted_approved_missing_trace:
         state = "unreadable_readback"
+    elif trace_approved:
+        state = "registered"
     elif is_expired:
         state = "stalled_expired"
     elif admitted_unregistered > 0:
@@ -1076,42 +1054,185 @@ def _combine_demand_verdict(base_stage: Mapping[str, Any], summary: Dict[str, An
     return "pending", b_reason, b_span
 
 
+def _int_value(raw: Any, default: int = 0) -> int:
+    return raw if isinstance(raw, int) and not isinstance(raw, bool) else default
+
+
+def _candidate_visible_for_demand(
+    sid: str, *, count: int, ref: str,
+    d_run: List[Dict[str, Any]], d_searches: List[Dict[str, Any]],
+    base_stage: Optional[Mapping[str, Any]],
+    reg_stage: Optional[Mapping[str, Any]],
+    d_summary: Optional[Mapping[str, Any]],
+    corrupt_trace: bool,
+) -> Dict[str, Any]:
+    """Judge ``candidate_visible`` for one demand before any cross-demand presentation selection."""
+    d_keys = [_head(e.get("reason")) for e in d_searches]
+    d_search_span = _span([e["_cycle"] for e in d_searches], d_keys)
+    summary_span = _int_value(d_summary.get("span_weekday_cycles") if isinstance(d_summary, Mapping) else None)
+    is_approved = (
+        not corrupt_trace
+        and base_stage is not None
+        and (
+            base_stage["status"] == "passed"
+            or any(isinstance(r, dict) and r.get("status") == "approved"
+                   for r in _list(base_stage["values"].get("attempts")))
+        )
+    )
+    if is_approved:
+        approved_results = [_registration_result(c, sid)[0] for c in d_run]
+        approved_span = _span(d_run, approved_results) if approved_results and approved_results[-1] == "approved" else 0
+        span = max(d_search_span, approved_span, summary_span)
+        over = _stalled(span, SAME_OUTCOME_BUDGET_CYCLES)
+        return _stage("candidate_visible", "failed" if over else "pending",
+                      "stalled:registered_not_visible" if over else "registered_not_visible", ref,
+                      candidate_count=count, outcome=d_keys[-1] if d_keys else None,
+                      weekday_cycles=span, budget=SAME_OUTCOME_BUDGET_CYCLES)
+    if count:
+        is_active = isinstance(d_summary, Mapping) and d_summary.get("state") == "active_evaluation"
+        span = d_search_span if is_active else max(d_search_span, summary_span)
+        over = _stalled(span, SAME_OUTCOME_BUDGET_CYCLES)
+        return _stage("candidate_visible", "failed" if over else "pending",
+                      "stalled:candidate_not_linked" if over else "candidate_not_linked", ref,
+                      candidate_count=count, outcome=d_keys[-1] if d_keys else None,
+                      weekday_cycles=span, budget=SAME_OUTCOME_BUDGET_CYCLES)
+    if (reg_stage is not None and reg_stage["status"] == "pending"
+            and str(reg_stage.get("reason") or "").startswith("evaluation_rejected:")):
+        eval_span = _int_value(
+            d_summary.get("eval_outcome_span") if isinstance(d_summary, Mapping) else None,
+            default=d_search_span,
+        )
+        return _stage("candidate_visible", "pending", "candidate_count_0", ref,
+                      candidate_count=count, outcome=reg_stage["reason"],
+                      weekday_cycles=eval_span, budget=SAME_OUTCOME_BUDGET_CYCLES)
+    span = max(d_search_span, summary_span)
+    over = _stalled(span, SAME_OUTCOME_BUDGET_CYCLES)
+    outcome = (reg_stage["reason"] if (d_summary is not None and reg_stage is not None)
+               else (d_keys[-1] if d_keys else None))
+    return _stage("candidate_visible", "failed" if over else "pending",
+                  "stalled:no_candidate" if over else "candidate_count_0", ref,
+                  candidate_count=count, outcome=outcome,
+                  weekday_cycles=span, budget=SAME_OUTCOME_BUDGET_CYCLES)
+
+
+def _merge_candidate_visible(demand: str, ordered_demands: List[str],
+                             vis_by_demand: Mapping[str, Dict[str, Any]]) -> Dict[str, Any]:
+    """Select the order-independent worst ``candidate_visible`` stage across open demands."""
+    failed = [vis_by_demand[sid] for sid in ordered_demands if vis_by_demand[sid]["status"] == "failed"]
+    if failed:
+        for reason in ("stalled:registered_not_visible", "stalled:candidate_not_linked"):
+            matches = [st for st in failed if st["reason"] == reason]
+            if matches:
+                return max(matches, key=lambda st: _int_value(st["values"].get("weekday_cycles")))
+        if vis_by_demand[demand]["status"] == "failed":
+            return vis_by_demand[demand]
+        return max(failed, key=lambda st: _int_value(st["values"].get("weekday_cycles")))
+    for reason in ("registered_not_visible", "candidate_not_linked"):
+        matches = [vis_by_demand[sid] for sid in ordered_demands if vis_by_demand[sid]["reason"] == reason]
+        if matches:
+            return max(matches, key=lambda st: _int_value(st["values"].get("weekday_cycles")))
+    return vis_by_demand[demand]
+
+
+def _unreadable_priority(reason: str) -> int:
+    if reason == "unreadable:registration_readback":
+        return 2
+    if reason == "unreadable:open_demand_missing":
+        return 1
+    return 0
+
+
+def _secondary_failed_suffix(reason: str, summary: Optional[Mapping[str, Any]]) -> str:
+    if reason in ("stalled:registration_refused", "stalled:registration_failed",
+                  "stalled:registration_failed:register_candidate", "stalled:ticket_request_failed"):
+        return reason.removeprefix("stalled:")
+    if isinstance(summary, Mapping) and str(summary.get("state") or "").startswith("stalled_"):
+        return str(summary["state"]).removeprefix("stalled_")
+    return reason.removeprefix("stalled:")
+
+
+def _merge_demand_registrations(
+    demand: str,
+    ordered_demands: List[str],
+    demand_stages: Mapping[str, Dict[str, Any]],
+    *,
+    base_values: Mapping[str, Any],
+    all_visible_refs: List[str],
+    summaries: Optional[Mapping[str, Dict[str, Any]]] = None,
+    primary_override: Optional[Dict[str, Any]] = None,
+    owner_ref: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Merge per-demand ``registered`` stages independently of ``open_demands`` ordering."""
+    primary = demand_stages[demand]
+    merged_vals = {k: v for k, v in base_values.items() if k != "visible_refs"}
+    if all_visible_refs:
+        merged_vals["visible_refs"] = all_visible_refs
+    stripped_vals = {k: v for k, v in merged_vals.items() if k not in ("weekday_cycles", "budget")}
+
+    unreadable = [
+        (sid, demand_stages[sid]) for sid in ordered_demands
+        if demand_stages[sid]["status"] == "failed" and demand_stages[sid]["reason"].startswith("unreadable:")
+    ]
+    if unreadable:
+        _, st = min(unreadable, key=lambda item: (_unreadable_priority(item[1]["reason"]), item[1]["reason"], item[0]))
+        vals = dict(stripped_vals)
+        if "weekday_cycles" in st["values"]:
+            vals["weekday_cycles"] = st["values"]["weekday_cycles"]
+            vals["budget"] = st["values"].get("budget", SAME_OUTCOME_BUDGET_CYCLES)
+        elif "budget" in st["values"]:
+            vals["budget"] = st["values"]["budget"]
+        return _stage("registered", "failed", st["reason"], owner_ref or st["evidence_ref"], **vals)
+
+    def _with_span(vals: Dict[str, Any], st: Mapping[str, Any], reason: str) -> Dict[str, Any]:
+        if owner_ref is not None:
+            return {**vals, "weekday_cycles": _int_value(st["values"].get("weekday_cycles")),
+                    "budget": _budget_for_reason(reason)}
+        return vals
+
+    if primary["status"] == "failed":
+        return _stage("registered", "failed", primary["reason"], owner_ref or primary["evidence_ref"],
+                      **_with_span(stripped_vals if owner_ref is not None else merged_vals, primary, primary["reason"]))
+
+    for sid in ordered_demands[1:]:
+        st = demand_stages[sid]
+        if st["status"] == "failed":
+            suffix = _secondary_failed_suffix(st["reason"], summaries.get(sid) if summaries else None)
+            sec_reason = f"stalled:secondary_demand:{sid}:{suffix}"
+            return _stage("registered", "failed", sec_reason, owner_ref or st["evidence_ref"],
+                          **_with_span(stripped_vals, st, sec_reason))
+
+    if primary["status"] == "pending":
+        return _stage("registered", "pending", primary["reason"], owner_ref or primary["evidence_ref"],
+                      **_with_span(stripped_vals if owner_ref is not None else merged_vals, primary, primary["reason"]))
+
+    for sid in ordered_demands[1:]:
+        st = demand_stages[sid]
+        if st["status"] == "pending":
+            reason = st["reason"] if st["reason"].startswith("unreadable:") else f"secondary_demand:{sid}:{st['reason']}"
+            return _stage("registered", "pending", reason, owner_ref or st["evidence_ref"],
+                          **_with_span(stripped_vals, st, reason))
+
+    if primary_override is not None:
+        return _stage(
+            "registered", "passed", "registration_approved", primary_override["evidence_ref"],
+            **{k: v for k, v in primary_override["values"].items() if k not in merged_vals and k != "visible_refs"},
+            **merged_vals,
+        )
+    return _stage("registered", primary["status"], primary["reason"], primary["evidence_ref"], **merged_vals)
+
+
 def _merge_base_demands(demand: str, latest_open_demands: List[str],
                         demand_bases: Mapping[str, Dict[str, Any]],
                         all_visible_refs: List[str]) -> Dict[str, Any]:
     """Combine per-demand packet/trace stages independently of ``open_demands`` ordering."""
-    primary = demand_bases[demand]
     if len(latest_open_demands) <= 1:
-        return primary
-    base_vals = {k: v for k, v in primary["values"].items() if k != "visible_refs"}
-    extra_visible = {"visible_refs": all_visible_refs} if all_visible_refs else {}
+        return demand_bases[demand]
     ordered = [demand] + [sid for sid in latest_open_demands if sid != demand]
-    for sid in ordered:
-        st = demand_bases[sid]
-        if st["status"] == "failed" and st["reason"].startswith("unreadable:"):
-            vals = {k: v for k, v in base_vals.items() if k not in ("weekday_cycles", "budget")}
-            if "weekday_cycles" in st["values"]:
-                vals["weekday_cycles"] = st["values"]["weekday_cycles"]
-            if "budget" in st["values"]:
-                vals["budget"] = st["values"]["budget"]
-            return _stage("registered", "failed", st["reason"], st["evidence_ref"], **vals, **extra_visible)
-    if primary["status"] == "failed":
-        return _stage("registered", "failed", primary["reason"], primary["evidence_ref"], **base_vals, **extra_visible)
-    for sid in ordered[1:]:
-        st = demand_bases[sid]
-        if st["status"] == "failed":
-            suffix = st["reason"].removeprefix("stalled:")
-            vals = {k: v for k, v in base_vals.items() if k not in ("weekday_cycles", "budget")}
-            return _stage("registered", "failed", f"stalled:secondary_demand:{sid}:{suffix}",
-                          st["evidence_ref"], **vals, **extra_visible)
-    if primary["status"] == "pending":
-        return _stage("registered", "pending", primary["reason"], primary["evidence_ref"], **base_vals, **extra_visible)
-    for sid in ordered[1:]:
-        st = demand_bases[sid]
-        if st["status"] == "pending":
-            reason = st["reason"] if st["reason"].startswith("unreadable:") else f"secondary_demand:{sid}:{st['reason']}"
-            return _stage("registered", "pending", reason, st["evidence_ref"], **base_vals, **extra_visible)
-    return _stage("registered", primary["status"], primary["reason"], primary["evidence_ref"], **base_vals, **extra_visible)
+    return _merge_demand_registrations(
+        demand, ordered, demand_bases,
+        base_values=demand_bases[demand]["values"],
+        all_visible_refs=all_visible_refs,
+    )
 
 
 def _apply_owner_evidence(open_demands: Dict[str, Dict[str, Any]],
@@ -1125,7 +1246,9 @@ def _apply_owner_evidence(open_demands: Dict[str, Dict[str, Any]],
                           now: Optional[datetime],
                           snapshot_at: Optional[datetime] = None,
                           cycle_stale: bool = False,
-                          stale_days: int = 0) -> tuple[Dict[str, Any], Dict[str, Any]]:
+                          stale_days: int = 0) -> tuple[
+                              Dict[str, Any], Dict[str, Any], Dict[str, Dict[str, Any]],
+                              Dict[str, Dict[str, Any]], Dict[str, Dict[str, Any]], List[str]]:
     """Refine ``registered`` and ``search_attempted`` using scoped Research owner evidence without suppressing stalls."""
     ref = f"persona-detail:{persona_id}"
     latest_day = latest["day"]
@@ -1142,63 +1265,37 @@ def _apply_owner_evidence(open_demands: Dict[str, Dict[str, Any]],
         if sid != demand and sid not in ordered_demands:
             ordered_demands.append(sid)
 
+    # Pre-initialize every open ID before parsing any owner receipt so a corrupt row never drops sibling reporting.
+    effective_search_stages: Dict[str, Dict[str, Any]] = {
+        sid: demand_search_stages[sid] if sid in demand_search_stages
+        else _search_attempted(sid, [], 0, ref=ref, cycle_stale=cycle_stale, stale_days=stale_days)
+        for sid in ordered_demands
+    }
+    demand_base_stages: Dict[str, Dict[str, Any]] = dict(demand_bases)
+    demand_summaries: Dict[str, Dict[str, Any]] = {}
     all_summaries: List[Dict[str, Any]] = []
-    verdicts: Dict[str, tuple[str, str, int, Optional[Dict[str, Any]]]] = {}
-    effective_search_stages: Dict[str, Dict[str, Any]] = {}
+    verdicts: Dict[str, tuple[str, str, int]] = {}
     merged_visible_refs = list(all_visible_refs)
     primary_summary: Optional[Dict[str, Any]] = None
-    missing_primary = demand not in open_demands
-    missing_secondary = False
 
     for sid in ordered_demands:
         is_primary = sid == demand
-        if sid in demand_search_stages:
-            effective_search_stages[sid] = demand_search_stages[sid]
-        else:
-            effective_search_stages[sid] = _search_attempted(
-                sid, [], 0, ref=ref, cycle_stale=cycle_stale, stale_days=stale_days)
         if sid not in open_demands:
-            if not is_primary:
-                missing_secondary = True
+            demand_base_stages.setdefault(sid, _registered([latest], sid, [], 0))
+            verdicts[sid] = ("failed", "unreadable:open_demand_missing", 0)
             all_summaries.append({
                 "demand_id": sid, "primary": is_primary, "state": "open_demand_missing",
                 "search_reason": "open_demand_missing", "fresh_latest": 0, "fresh_total": 0,
                 "reused_latest": 0, "reused_total": 0, "rejected_by_reason": {}, "last_evidence": None,
             })
             continue
-        if sid in demand_bases:
-            base_stage = demand_bases[sid]
-        else:
-            sec_trace_code, sec_attempts = _registration_result(latest, sid)
-            if sec_trace_code.startswith("unreadable:"):
-                base_stage = _stage("registered", "failed", sec_trace_code, ref,
-                                    demand_id=sid, attempts=sec_attempts)
-            elif sec_trace_code == "approved":
-                sec_visible = [r["candidate_ref"] for r in sec_attempts
-                               if r["status"] == "approved" and r["candidate_ref"]]
-                for vref in sec_visible:
-                    if vref not in merged_visible_refs:
-                        merged_visible_refs.append(vref)
-                if any(r["status"] == "missing_readback" for r in sec_attempts):
-                    base_stage = _stage("registered", "pending", "unreadable:registration_readback", ref,
-                                        demand_id=sid, attempts=sec_attempts, visible_refs=sec_visible,
-                                        weekday_cycles=0, budget=SAME_OUTCOME_BUDGET_CYCLES)
-                else:
-                    base_stage = _stage("registered", "passed", "registration_approved", ref,
-                                        demand_id=sid, attempts=sec_attempts, visible_refs=sec_visible)
-            elif sec_trace_code in ("missing_readback", "registration_refused", "registration_failed"):
-                base_reason = "unreadable:registration_readback" if sec_trace_code == "missing_readback" else sec_trace_code
-                base_stage = _stage("registered", "pending", base_reason, ref,
-                                    demand_id=sid, attempts=sec_attempts,
-                                    weekday_cycles=0, budget=SAME_OUTCOME_BUDGET_CYCLES)
-            else:
-                base_stage = _stage("registered", "pending", "search_only", ref,
-                                    demand_id=sid, attempts=sec_attempts,
-                                    weekday_cycles=0, budget=SAME_OUTCOME_BUDGET_CYCLES)
+        base_stage = demand_bases[sid] if sid in demand_bases else _registered([latest], sid, [], 0)
+        demand_base_stages[sid] = base_stage
+        for vref in base_stage["values"].get("visible_refs", []):
+            if vref not in merged_visible_refs:
+                merged_visible_refs.append(vref)
         b_code, _ = _base_reg_info(base_stage)
-        b_span = base_stage["values"].get("weekday_cycles", 0)
-        if not isinstance(b_span, int) or isinstance(b_span, bool):
-            b_span = 0
+        b_span = _int_value(base_stage["values"].get("weekday_cycles"))
         approved_trace_ids = {
             r["attempt_id"] for r in _list(base_stage["values"].get("attempts"))
             if isinstance(r, dict) and r.get("status") == "approved" and isinstance(r.get("attempt_id"), str)
@@ -1214,10 +1311,8 @@ def _apply_owner_evidence(open_demands: Dict[str, Dict[str, Any]],
             snapshot_at=snapshot_at,
         )
         if err:
-            return (
-                _stage("registered", "failed", err, ref, **keep),
-                _merge_search_stages(demand, ordered_demands, effective_search_stages),
-            )
+            verdicts[sid] = ("failed", err, 0)
+            continue
         if summary["state"] == "stalled_no_search_attempt":
             effective_search_stages[sid] = _stage(
                 "search_attempted", "failed", "stalled:no_search_attempt", ref,
@@ -1232,66 +1327,33 @@ def _apply_owner_evidence(open_demands: Dict[str, Dict[str, Any]],
             )
         d_status, d_reason, d_span = _combine_demand_verdict(base_stage, summary)
         all_summaries.append(summary)
-        verdicts[sid] = (d_status, d_reason, d_span, summary)
+        demand_summaries[sid] = summary
+        verdicts[sid] = (d_status, d_reason, d_span)
         if is_primary:
             primary_summary = summary
 
     merged_search = _merge_search_stages(demand, ordered_demands, effective_search_stages)
+    demand_reg_stages: Dict[str, Dict[str, Any]] = {
+        sid: _stage(
+            "registered", verdicts[sid][0], verdicts[sid][1], ref,
+            weekday_cycles=verdicts[sid][2],
+            budget=(SAME_OUTCOME_BUDGET_CYCLES if verdicts[sid][1].startswith("unreadable:")
+                    else _budget_for_reason(verdicts[sid][1])),
+        )
+        for sid in ordered_demands
+    }
     extra: Dict[str, Any] = {**keep, "open_demands": all_summaries}
-    if merged_visible_refs:
-        extra["visible_refs"] = merged_visible_refs
     if primary_summary is not None:
         extra["owner_evidence"] = primary_summary
-
-    if missing_primary:
-        return _stage("registered", "failed", "unreadable:open_demand_missing", ref, **extra), merged_search
-
-    # Order-independent unreadable failures (including secondary missing_readback) always surface.
-    for sid in ordered_demands:
-        if sid not in verdicts:
-            continue
-        d_status, d_reason, d_span, _ = verdicts[sid]
-        if d_status == "failed" and d_reason.startswith("unreadable:"):
-            return _stage("registered", "failed", d_reason, ref,
-                          weekday_cycles=d_span, budget=SAME_OUTCOME_BUDGET_CYCLES, **extra), merged_search
-
-    if missing_secondary:
-        return _stage("registered", "failed", "unreadable:open_demand_missing", ref, **extra), merged_search
-
-    p_status, p_reason, p_span, _ = verdicts[demand]
-    if p_status == "failed":
-        return _stage("registered", "failed", p_reason, ref,
-                      weekday_cycles=p_span, budget=_budget_for_reason(p_reason), **extra), merged_search
-
-    for sid in ordered_demands[1:]:
-        d_status, d_reason, d_span, d_summary = verdicts[sid]
-        if d_status == "failed":
-            assert d_summary is not None
-            if d_reason in ("stalled:registration_refused", "stalled:registration_failed",
-                            "stalled:registration_failed:register_candidate", "stalled:ticket_request_failed"):
-                suffix = d_reason.removeprefix("stalled:")
-            elif d_summary["state"].startswith("stalled_"):
-                suffix = d_summary["state"].removeprefix("stalled_")
-            else:
-                suffix = d_reason.removeprefix("stalled:")
-            sec_reason = f"stalled:secondary_demand:{sid}:{suffix}"
-            return _stage("registered", "failed", sec_reason, ref,
-                          weekday_cycles=d_span, budget=_budget_for_reason(sec_reason), **extra), merged_search
-
-    if p_status == "pending":
-        return _stage("registered", "pending", p_reason, ref,
-                      weekday_cycles=p_span, budget=_budget_for_reason(p_reason), **extra), merged_search
-
-    for sid in ordered_demands[1:]:
-        d_status, d_reason, d_span, _ = verdicts[sid]
-        if d_status == "pending":
-            reason = d_reason if d_reason.startswith("unreadable:") else f"secondary_demand:{sid}:{d_reason}"
-            return _stage("registered", "pending", reason, ref,
-                          weekday_cycles=d_span, budget=_budget_for_reason(reason), **extra), merged_search
-
-    return _stage("registered", "passed", "registration_approved", primary_base["evidence_ref"],
-                  **{k: v for k, v in primary_base["values"].items() if k not in keep and k != "visible_refs"},
-                  **extra), merged_search
+    registration = _merge_demand_registrations(
+        demand, ordered_demands, demand_reg_stages,
+        base_values=extra,
+        all_visible_refs=merged_visible_refs,
+        summaries=demand_summaries,
+        primary_override=primary_base,
+        owner_ref=ref,
+    )
+    return registration, merged_search, demand_base_stages, demand_reg_stages, demand_summaries, ordered_demands
 
 
 def _consultation(episode, latest, candidate_stage) -> Dict[str, Any]:

@@ -2195,3 +2195,125 @@ def test_stale_cycle_fails_incomplete_approved_chain_but_preserves_completed_run
     done = probe.judge(body(cycles), lambda pid: history, bindings_body([binding]), HOSTED_NOW)
     assert done["verdict"] == "passed"
     assert [s["status"] for s in done["personas"][0]["stages"]] == ["passed"] * 9
+
+
+@pytest.mark.parametrize("order", [("rd-1", "rd-2"), ("rd-2", "rd-1")])
+def test_approved_not_visible_demand_fails_order_independently_against_active_rejection(order):
+    # Over-budget: Dec 21 -> Dec 25 (4 weekday cycles > 3); rd-1 has fresh Dec 25 rejection,
+    # rd-2 is approved with candidate_ref=None and count=0.
+    packets = [_traced_packet("p1", d, demands=order, count=0) for d in ("2026-12-21", "2026-12-25")]
+    for pk in packets:
+        pk["pool_autonomy"]["orient"]["registration_trace"]["demands"]["rd-2"] = [
+            {"status": "approved", "attempt_id": "art-2", "registry_id": "art-2", "candidate_ref": None,
+             "approval_decision_id": "apv-2", "baseline_ref": "apv-2"}
+        ]
+    details = {"p1": _detail_body("p1", [
+        _demand_record("rd-1", "p1", created_at="2026-12-21T08:00:00Z", search_reason="run_time_budget_exhausted",
+                       attempts={"a1": _fresh_attempt("a1", "t:1", "rd-1", "p1", day="2026-12-25")}),
+        _demand_record("rd-2", "p1", created_at="2026-12-21T08:00:00Z", attempts={}),
+    ])}
+    report = _run_with_details(packets, details, now=HOSTED_NOW)
+    assert report["verdict"] == "failed" and report["failed_personas"] == ["p1"]
+    assert stage(report, "p1", "registered")["status"] == "pending"
+    vis = stage(report, "p1", "candidate_visible")
+    assert vis["status"] == "failed" and vis["reason"] == "stalled:registered_not_visible"
+    assert vis["values"]["weekday_cycles"] == 4 and vis["values"]["budget"] == 3
+    assert report["personas"][0]["first_stalled_stage"] == "candidate_visible"
+
+    # Within-budget control: started Dec 22 -> Dec 25 (3 weekday cycles <= 3) stays pending in both orders.
+    short_packets = [_traced_packet("p1", d, demands=order, count=0) for d in ("2026-12-22", "2026-12-25")]
+    for pk in short_packets:
+        pk["pool_autonomy"]["orient"]["registration_trace"]["demands"]["rd-2"] = [
+            {"status": "approved", "attempt_id": "art-2", "registry_id": "art-2", "candidate_ref": None,
+             "approval_decision_id": "apv-2", "baseline_ref": "apv-2"}
+        ]
+    short_details = {"p1": _detail_body("p1", [
+        _demand_record("rd-1", "p1", created_at="2026-12-22T08:00:00Z", search_reason="run_time_budget_exhausted",
+                       attempts={"a1": _fresh_attempt("a1", "t:1", "rd-1", "p1", day="2026-12-25")}),
+        _demand_record("rd-2", "p1", created_at="2026-12-22T08:00:00Z", attempts={}),
+    ])}
+    short_report = _run_with_details(short_packets, short_details, now=HOSTED_NOW)
+    assert short_report["verdict"] == "pending" and short_report["failed_personas"] == []
+    short_vis = stage(short_report, "p1", "candidate_visible")
+    assert short_vis["status"] == "pending" and short_vis["reason"] == "registered_not_visible"
+    assert short_vis["values"]["weekday_cycles"] == 3 and short_vis["values"]["budget"] == 3
+
+
+@pytest.mark.parametrize("order", [("rd-1", "rd-2"), ("rd-2", "rd-1")])
+def test_untraced_owner_approval_on_approved_demand_fails_readback_preserving_running_proof(order):
+    cycles, history = candidate_cycles()
+    for pk in cycles:
+        pk["pool_autonomy"]["orient"]["open_demands"] = list(order)
+        pk["pool_autonomy"]["orient"]["candidate_count"] = 2
+        pk["pool_autonomy"]["orient"]["registration_trace"]["demands"]["rd-2"] = [
+            {"status": "approved", "attempt_id": "art-2", "registry_id": "art-2", "candidate_ref": "art-2",
+             "approval_decision_id": "apv-2", "baseline_ref": "apv-2"}
+        ]
+    binding = {"runtime_id": "rt-1", "status": "active", "artifact_id": "env-1", "artifact_version": "v7",
+               "capital_pool_id": "cp-1", "deployment_mode": "paper"}
+    detail = _detail_body("p1", [
+        _demand_record("rd-1", "p1", created_at="2026-12-01T08:00:00Z", attempts={
+            "art-3": _fresh_attempt("art-3", "t:3", "rd-1", "p1", day="2026-12-01",
+                                    status="admitted", registration={"status": "approved"}),
+        }),
+        _demand_record("rd-2", "p1", created_at="2026-12-01T08:00:00Z", attempts={}),
+    ], snapshot_at="2026-12-09T12:00:00Z")
+    report = _run_with_details(cycles, {"p1": detail}, now=NOW,
+                               bindings=bindings_body([binding]), history=history)
+    assert report["verdict"] == "failed" and report["failed_personas"] == ["p1"]
+    reg = stage(report, "p1", "registered")
+    assert reg["status"] == "failed" and reg["reason"] == "unreadable:registration_readback"
+    assert "art-1" in reg["values"]["visible_refs"]
+    for downstream in ("candidate_visible", "consultation", "operator_decision", "admitted", "published", "running"):
+        assert stage(report, "p1", downstream)["status"] == "passed", (order, downstream)
+    ops = report["personas"][0]["operational_status"]
+    assert ops["registration"] == "failed" and ops["candidate_visibility"] == "passed"
+    assert ops["final_membership"] == "passed"
+
+    # Positive control: once art-3 is also approved and visible in rd-1 trace, all 9 stages pass.
+    traced_cycles = json.loads(json.dumps(cycles))
+    for pk in traced_cycles:
+        pk["pool_autonomy"]["orient"]["candidate_count"] = 3
+        pk["pool_autonomy"]["orient"]["registration_trace"]["demands"]["rd-1"].append(
+            {"status": "approved", "attempt_id": "art-3", "registry_id": "art-3", "candidate_ref": "art-3",
+             "approval_decision_id": "apv-3", "baseline_ref": "apv-3"}
+        )
+    passed = _run_with_details(traced_cycles, {"p1": detail}, now=NOW,
+                               bindings=bindings_body([binding]), history=history)
+    assert passed["verdict"] == "passed"
+    assert [s["status"] for s in passed["personas"][0]["stages"]] == ["passed"] * 9
+
+
+@pytest.mark.parametrize("order", [("rd-1", "rd-2"), ("rd-2", "rd-1")])
+@pytest.mark.parametrize("bad_attempts,expected_reason", [
+    ([], "unreadable:open_demands_payload_invalid"),
+    ({"a-f": _fresh_attempt("a-f", "t:f", "rd-1", "p1", day="2026-12-25", tenant="foreign-secret-tenant")},
+     "unreadable:open_demands_attempt_scope_mismatch"),
+])
+def test_corrupt_demand_payload_or_foreign_attempt_fails_redacted_order_independently_across_personas(
+    order, bad_attempts, expected_reason,
+):
+    packets = [
+        _traced_packet("p1", "2026-12-25", demands=order),
+        _traced_packet("p2", "2026-12-25"),
+    ]
+    details = {
+        "p1": _detail_body("p1", [
+            _demand_record("rd-1", "p1", attempts=bad_attempts),
+            _demand_record("rd-2", "p1", attempts={}),
+        ]),
+        "p2": _detail_body("p2", [
+            _demand_record("rd-1", "p2", search_reason="run_time_budget_exhausted",
+                           attempts={"a2": _fresh_attempt("a2", "t:2", "rd-1", "p2", day="2026-12-25")}),
+        ]),
+    }
+    report = _run_with_details(packets, details, now=HOSTED_NOW)
+    assert report["verdict"] == "failed" and report["failed_personas"] == ["p1"]
+    reg_p1 = stage(report, "p1", "registered")
+    assert reg_p1["status"] == "failed" and reg_p1["reason"] == expected_reason
+    assert len(next(p for p in report["personas"] if p["persona_id"] == "p1")["stages"]) == 9
+    p2 = next(p for p in report["personas"] if p["persona_id"] == "p2")
+    assert p2["verdict"] == "pending"
+    assert stage(report, "p2", "registered")["reason"] == "evaluation_rejected:real_backtest_validation"
+    assert "foreign-secret-tenant" not in json.dumps(report)
+    assert "foreign-secret-tenant" not in probe.render(report)
