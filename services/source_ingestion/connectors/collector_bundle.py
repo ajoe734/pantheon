@@ -2256,6 +2256,11 @@ class CollectorBundleAdapter:
             and b.cursor not in hold.refused | hold.damaged and reached is not None and b.cursor <= reached
             and not (b.cursor == reached and reached_skip)
         ]
+        # A cache this pull could not complete (cut off earlier, the list shrank since) is not sealed.
+        unfinished = {
+            b.cursor for b in stored_bundles
+            if self._raw_bundle_path(b).is_dir() and not self._component_cache_intact(b, complete=True)
+        }
         if replay:
             next_cursor = cursor  # a replay never moves the cursor backwards
         latest_key, latest_entry = max(source_entries, key=lambda pair: pair[0]) if source_entries else (None, None)
@@ -2307,6 +2312,15 @@ class CollectorBundleAdapter:
         base_healthy = observed["health_state"] == "healthy"
         stuck = waiting - hold.refused  # waiting for a reason other than this pull's capacity check
         waiting |= hold.refused
+        unqueued: set[str] = set()
+        if self.source_type == "market":
+            unqueued = self._unqueued_components(
+                transport, source_entries, base_cursor,
+                waiting | hold.refused | hold.damaged | {b.cursor for b in verified})
+        waiting |= unqueued
+        if unfinished - hold.damaged:
+            observed = {**observed, "health_state": "degraded", "reasons": (
+                *observed["reasons"], f"collector_volume_components_cache_unverified:{len(unfinished - hold.damaged)}")}
         if hold.damaged:
             observed = {**observed, "health_state": "degraded", "reasons": (
                 *observed["reasons"], f"collector_volume_components_cache_unverified:{len(hold.damaged)}")}
@@ -2401,8 +2415,10 @@ class CollectorBundleAdapter:
                     unstored: set[str] = set()
                     for bundle in stored_bundles:
                         self._acknowledge_boundary(bundle)
-                        if self._cached_rows_unstored(bundle):
-                            unstored.add(bundle.cursor)  # an earlier pull stopped before storing them
+                        cache = self._raw_bundle_path(bundle)
+                        if (self._cached_rows_unstored(bundle)
+                                or (cache.is_dir() and not (cache / "persisted_boundary.json").is_file())):
+                            unstored.add(bundle.cursor)  # not verified and sealed yet: keeps waiting
                             self._defer_components(bundle.cursor)
                     done = (({b.cursor for b in stored_bundles} - hold.unmatched - unstored)
                             & self._deferred_components())
@@ -4112,7 +4128,7 @@ class CollectorBundleAdapter:
         listed = tuple(row for row in bundle.items if row.get("symbol") in codes)
         if not listed:
             # A cached copy with rows never stored keeps waiting too, for the list to name them again.
-            if bundle.cursor in deferred or (self._cached_rows_unstored(bundle)
+            if bundle.cursor in deferred or (self._cache_unfinished(bundle)
                                              and self._defer_components(bundle.cursor)):
                 hold.unmatched.add(bundle.cursor)
             return
@@ -4130,9 +4146,37 @@ class CollectorBundleAdapter:
                 self._acknowledge_boundary(proven)
             if not receipt.is_file():
                 hold.unmatched.add(bundle.cursor)
+                self._defer_components(bundle.cursor)
                 return
         if bundle.cursor in deferred:
             self._save_deferred_components(deferred - {bundle.cursor})
+
+    def _cache_unfinished(self, bundle: VerifiedBundle) -> bool:
+        """An unsealed cache that lacks a file or a listed row, so it cannot be sealed as it is."""
+        cache = self._raw_bundle_path(bundle)
+        return (cache.is_dir() and not (cache / "persisted_boundary.json").is_file()
+                and (not self._component_cache_intact(bundle, complete=True) or self._cached_rows_unstored(bundle)))
+
+    def _unqueued_components(self, transport: BundleTransport, source_entries: Sequence[tuple[str, Mapping[str, Any]]],
+                             base_cursor: str | None, known: set[str]) -> set[str]:
+        """Consumed bundles with rows still missing that no queue entry names (a full store takes none).
+
+        Read from what is stored, so a refusal stays visible on every pull without writing anything.
+        """
+        wanted = self._unstored_components(source_entries, base_cursor) - known
+        missing: set[str] = set()
+        for key, entry in source_entries:
+            if key not in wanted:
+                continue
+            try:
+                view = self._components_view(self._verified_metadata(transport, entry))
+            except (SourceEvidenceError, OSError) as exc:
+                logger.error("volume components %s cannot be judged: %s", entry.get("run_id"), exc)
+            else:
+                if view.status == "complete" and not view.items:
+                    continue  # every listed row is stored
+            missing.add(key)
+        return missing
 
     def _deferred_components_path(self) -> Path:
         return self._raw_root() / f"volume-components-deferred-{_slug(self.connector_id)}.json"

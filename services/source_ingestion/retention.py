@@ -40,8 +40,8 @@ import threading
 import time
 import zlib
 from datetime import date, datetime, timedelta, timezone
-from pathlib import Path
-from typing import Any, Callable, Iterable, Mapping
+from pathlib import Path, PurePosixPath
+from typing import Any, Callable, Iterable, Mapping, Sequence
 
 from .connectors import collector_bundle as components_store
 from .daily_bars_store import KEYED_DATASETS, DailyBarsStore, KeyedDatasetStore
@@ -530,6 +530,54 @@ class RetentionSweeper:
         return any((base / name / day).exists()
                    for name in ("tw_price_1m", "tw_price_1m_quarantine", "tw_price_1m_reconciled"))
 
+    def _cited_caches(self, ignore: Sequence[Path] = ()) -> frozenset[str] | None:
+        """Cache directories (relative to the store) that the ``raw_uri`` of a stored row names.
+
+        Run files under ``ignore`` are about to be deleted and cite nothing. None when a run file
+        cannot be read: then no cache is proven unreferenced.
+        """
+        root = self.keyed_root
+        partitions = components_store.volume_component_partitions(root)
+        partitions += [p for p in components_store.volume_component_leftovers(root)
+                       if p.parent.name == components_store.VOLUME_COMPONENT_DATASET]
+        cited: set[str] = set()
+        try:
+            for partition in set(partitions) - set(ignore):
+                for file in partition.iterdir():
+                    name = file.name
+                    damaged = name.endswith(".damaged")  # set aside: only its complete rows can name a cache
+                    if not (damaged or name.endswith((".jsonl", ".jsonl.gz"))):
+                        continue
+                    data = file.read_bytes()
+                    if data[:2] == b"\x1f\x8b":
+                        try:
+                            data = gzip.decompress(data)
+                        except (OSError, EOFError, zlib.error):
+                            if damaged:
+                                continue
+                            raise
+                    if damaged:
+                        data = data[:data.rfind(b"\n") + 1]
+                    elif not data.endswith(b"\n"):
+                        return None
+                    for line in data.splitlines():
+                        try:
+                            uri = (json.loads(line).get("metadata") or {}).get("raw_uri")
+                        except (ValueError, AttributeError):
+                            if damaged:
+                                continue
+                            raise
+                        if uri:
+                            cited.add(PurePosixPath(str(uri)).parent.as_posix())
+        except (OSError, EOFError, ValueError, AttributeError, zlib.error):
+            return None
+        return frozenset(cited)
+
+    def _cache_cited(self, path: Path, cited: frozenset[str] | None) -> bool:
+        name = path.name.removeprefix(components_store.VOLUME_COMPONENTS_PRUNING_PREFIX)
+        return name.startswith("bundle-") and (
+            cited is None or path.with_name(name).relative_to(self.keyed_root).as_posix() in cited)
+
     def _component_protected(self, path: Path, pin_dates: frozenset[str], pin_runs: frozenset[str],
                              *, cutoff: str, interrupted: bool = False) -> bool:
         """True unless this copy is proven unpinned, unreferenced and (before a delete starts) sealed.
@@ -611,6 +659,12 @@ class RetentionSweeper:
         old += leftovers
         doomed += [p for p in old if p != newest and p not in leftovers
                    and not self._component_protected(p, pin_dates, pin_runs, cutoff=cutoff)]
+        # Rows that stay keep their cache, whatever pinned or protected them. Partitions go first,
+        # so that a cache is judged against the rows that are really left.
+        cited = self._cited_caches(ignore=[p for p in doomed if not _is_cache(p)])
+        if cited is None:
+            out["caches_kept"] = "references_unreadable: a stored run file cannot be read"
+        doomed = sorted((p for p in doomed if not self._cache_cited(p, cited)), key=_is_cache)
         items = len(partitions) + len(bundles) + len(leftovers)
         out.update(kept_past_retention=len(old) - len(doomed), would_delete_partitions=len(doomed),
                    would_delete_bytes=sum(components_store.tree_size(p) for p in doomed),
@@ -623,11 +677,17 @@ class RetentionSweeper:
         root = self.keyed_root
         cutoff = str(out["cutoff"])
         prefix = components_store.VOLUME_COMPONENTS_PRUNING_PREFIX
+        cited: list[frozenset[str] | None] = []  # read once, after the last partition; the lock is held
         for path in doomed:
             interrupted = path.name.startswith(prefix)
             target = path if interrupted else path.with_name(prefix + path.name)
 
             def still_free(copy: Path = target, started: bool = True) -> bool:
+                if _is_cache(copy):
+                    if not cited:
+                        cited.append(self._cited_caches())
+                    if self._cache_cited(copy, cited[0]):
+                        return False
                 pins = self.pin_source.read()  # never a list read earlier: a pin may have just been written
                 return not self._component_protected(
                     copy, pins.trade_dates, pins.run_ids, cutoff=cutoff, interrupted=started)
@@ -694,6 +754,11 @@ class RetentionSweeper:
                  pinned_dates_kept=len(keyed["pinned_kept"]), pinned_dates_kept_sample=keyed["pinned_kept"][:SAMPLE_LIMIT],
                  datasets={n: {"partitions": len(v["partitions"]), "bytes": v["bytes"]} for n, v in keyed["datasets"].items()},
                  delete_share=(keyed["past"] / keyed["partitions"]) if keyed["partitions"] else 0.0)
+
+
+def _is_cache(path: Path) -> bool:
+    """A cached bundle directory (also while it is being removed), not a run file partition."""
+    return path.name.removeprefix(components_store.VOLUME_COMPONENTS_PRUNING_PREFIX).startswith("bundle-")
 
 
 class _PinsLost(Exception):

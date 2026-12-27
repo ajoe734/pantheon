@@ -230,10 +230,10 @@ class BundleWriter:
             manifest["source_url"] = source_url
 
         items_path = bundle_dir / "items.jsonl"
-        items_path.write_text(
-            ("\n".join(jsonl_lines) + "\n") if jsonl_lines else "",
-            encoding="utf-8",
-        )
+        items_text = ("\n".join(jsonl_lines) + "\n") if jsonl_lines else ""
+        items_path.write_text(items_text, encoding="utf-8")
+        if run_id.startswith(_COMPONENT_RUN_PREFIX):  # checked before the archived bundle expires
+            manifest["items_sha256"] = sha256_hex(items_text.encode("utf-8"))
         manifest_path = bundle_dir / "manifest.json"
         _atomic_write_json(manifest_path, manifest)
 
@@ -799,6 +799,10 @@ def pack_bundles(
     return result
 
 
+# Proof columns a volume-component raw record carries and its items.jsonl row does not.
+_RAW_ONLY_KEYS = frozenset({"fields", "source_rows", "report_total_row"})
+
+
 @dataclass
 class PruneResult:
     removed: list[Path] = field(default_factory=list)
@@ -905,9 +909,28 @@ def _drop_pruned_component_entries(root: Path) -> list[Path]:
 
 
 def _verifies(bundle_dir: Path) -> bool:
+    """Whether a components bundle still is complete: manifest, raw and items.jsonl.
+
+    Every row must be there once and say what its own raw record says. Bundles written with
+    ``items_sha256`` must also match it byte for byte.
+    """
     try:
-        verify_bundle_directory(bundle_dir)
-    except (OSError, ValueError, KeyError, TypeError):
+        manifest = verify_bundle_directory(bundle_dir)
+        data = (bundle_dir / "items.jsonl").read_bytes()
+        if "items_sha256" in manifest and manifest["items_sha256"] != sha256_hex(data):
+            return False
+        rows = [json.loads(line) for line in data.splitlines()]
+        items = {item["item_id"]: item for item in manifest["items"]}
+        if sorted(row["id"] for row in rows) != sorted(item["item_id"] for item in manifest["items"]):
+            return False
+        with BundleRawReader(bundle_dir) as raw:
+            for row in rows:
+                item = items[row["id"]]
+                record = json.loads(raw.read(item["raw_path"]))
+                if row["url"] != item["url"] or any(
+                        row[key] != value for key, value in record.items() if key not in _RAW_ONLY_KEYS):
+                    return False
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
         return False
     return True
 

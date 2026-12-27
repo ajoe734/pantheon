@@ -961,3 +961,121 @@ def test_an_unreadable_queued_copy_does_not_block_the_next_one(tmp_path, monkeyp
     assert len(found.records) == len(_stored(root)) == 8
     settled = _deliver(adapter, root, cursor=cursor, run="components-2")
     assert not settled.records and len(_stored(root)) == 8
+
+
+# ---- a kept row keeps the cache its raw_uri names --------------------------------------------------
+
+
+def _pinned_delivery(env, monkeypatch):
+    """Eight real rows stored by the pinned run; only its run id is pinned, clock past retention."""
+    root, _, adapter, cursor = _setup_after_price(env.tmp, monkeypatch)
+    env.root = root
+    _deliver(adapter, root, cursor=cursor, run="ingest-pinned")
+    for day in ("2028-06-01", "2028-06-02", "2028-06-05"):
+        _bundle(root, day)
+    (env.intraday / "normalized" / "tw_price_1m").mkdir(parents=True, exist_ok=True)
+    env.pin(ingest_run_id="ingest-pinned")
+    rows = [json.loads(line) for file in root.glob(f"normalized/{DATASET}/date=*/*.jsonl")
+            for line in file.read_text(encoding="utf-8").splitlines()]
+    cited = [root / row["metadata"]["raw_uri"] for row in rows]
+    assert len(cited) == 8 and all(path.is_file() for path in cited)
+    sweeper = lambda mode="delete": replace_today(env.sweeper(mode=mode, override=False), root)
+    return root, cited, sweeper
+
+
+def replace_today(sweeper, root):
+    sweeper._today = lambda: "2029-01-02"
+    sweeper.pin_source = PinSource(sweeper.pin_source.paths, run_files_root=root)
+    return sweeper
+
+
+@pytest.mark.parametrize("mode", ["dry_run", "delete"])
+def test_the_cache_cited_by_a_pinned_run_stays(env, monkeypatch, mode):
+    _, cited, sweeper = _pinned_delivery(env, monkeypatch)
+    out = sweeper(mode).run()["stores"]["volume_components"]
+    assert out["would_delete_partitions"] == 0 and out.get("deleted_bytes", 0) == 0
+    assert all(path.is_file() for path in cited)
+
+
+def test_the_citation_is_read_again_before_the_delete(env, monkeypatch):
+    root, cited, sweeper = _pinned_delivery(env, monkeypatch)
+    plan = RetentionSweeper._plan_components
+    cache = cited[0].parent
+
+    def forgets_citations(self, out, *args):
+        doomed = plan(self, out, *args)
+        return [*doomed, cache]  # as if planned before the rows naming it were known
+
+    monkeypatch.setattr(RetentionSweeper, "_plan_components", forgets_citations)
+    out = sweeper().run()["stores"]["volume_components"]
+    assert out["kept_at_delete"] == 1 and all(path.is_file() for path in cited)
+
+
+def test_a_cited_cache_renamed_by_a_stopped_delete_is_restored(env, monkeypatch):
+    _, cited, sweeper = _pinned_delivery(env, monkeypatch)
+    cache = cited[0].parent
+    cache.rename(cache.with_name(cb.VOLUME_COMPONENTS_PRUNING_PREFIX + cache.name))
+    sweeper().run()
+    assert all(path.is_file() for path in cited)
+
+
+@pytest.mark.parametrize("damage", [b'{"a": 1', b"not json\n", b"[1]\n"])
+def test_an_unreadable_run_file_keeps_every_cache(env, damage):
+    expired = _bundle(env.root, OLD)
+    _bundle(env.root, CUTOFF)
+    torn = _run_files(env.root, CUTOFF)[1] / "ingest-1.jsonl"
+    torn.write_bytes(damage)
+    out = env.run()
+    assert expired.exists() and out["caches_kept"].startswith("references_unreadable")
+
+
+# ---- an unfinished cache and an unqueued refusal stay visible --------------------------------------
+
+
+@pytest.mark.parametrize("shrunk", ["2330.TWSE", "9999.TWSE"])
+def test_a_cache_cut_off_before_its_manifest_waits_until_it_is_sealed(tmp_path, monkeypatch, shrunk):
+    root, host, adapter, cursor = _refused_then_price(tmp_path, monkeypatch)
+    real = cb.os.replace
+
+    def stopped(src, dst):
+        if Path(dst).name == "manifest.json":
+            raise OSError("killed")
+        real(src, dst)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(cb.os, "replace", stopped)
+        with pytest.raises(OSError, match="killed"):
+            _deliver(adapter, root, cursor=cursor, run="components-2")
+    del adapter
+    gc.collect()
+
+    adapter = _adapter(host, root)
+    monkeypatch.setenv("SOURCE_INGEST_ACTIVE_PAPER_SYMBOLS", shrunk)
+    for run in ("shrunk-1", "shrunk-2", "shrunk-3"):
+        waiting = _deliver(adapter, root, cursor=cursor, run=run)
+        assert waiting.observed["health_state"] == "degraded", run
+        assert adapter._deferred_components()
+
+    monkeypatch.setenv("SOURCE_INGEST_ACTIVE_PAPER_SYMBOLS", "2330.TWSE,0050.TWSE")
+    _deliver(adapter, root, cursor=cursor, run="restored")
+    (cache,) = _cache_dirs(root)
+    assert cb.sealed_component_cache(cache) and not adapter._deferred_components()
+    stored = _stored(root)
+    assert len(stored) == len(set(stored)) == 8
+    assert _deliver(adapter, root, cursor=cursor, run="settled").observed["health_state"] == "healthy"
+
+
+def test_an_unqueued_refusal_stays_visible_while_prices_flow(tmp_path, monkeypatch):
+    root, host, adapter, cursor = _setup_after_price(tmp_path, monkeypatch)
+    _run_files(root, OLD)
+    full = volume_components_usage(root)["total_bytes"]
+    monkeypatch.setattr(cb, "VOLUME_COMPONENTS_MAX_BYTES", full)
+    cursor = _deliver(adapter, root, cursor=cursor, run="components-1").next_cursor
+    _publish_later_price(host)
+
+    price = _deliver(adapter, root, cursor=cursor, run="price-2")
+    pulls = [price, _deliver(adapter, root, cursor=price.next_cursor, run="idle")]
+
+    assert price.records and price.next_cursor != cursor
+    assert [p.observed["health_state"] for p in pulls] == ["degraded", "degraded"]
+    assert volume_components_usage(root)["total_bytes"] == full

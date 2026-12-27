@@ -691,3 +691,40 @@ def test_two_date_runs_never_put_more_than_the_date_cap_on_one_date(tmp_path, te
     first_day = sum(item["bytes"] for bundle in bundle_dirs(host)
                     for item in json.loads((bundle / "manifest.json").read_text())["items"] if DAY in item["item_id"])
     assert refused and first_day <= runner_module.VOLUME_COMPONENTS_MAX_BYTES_PER_DATE
+
+
+def _lose_row(path):
+    path.write_bytes(b"".join(path.read_bytes().splitlines(keepends=True)[1:]))
+
+
+def _change_row(path):
+    rows = [json.loads(line) for line in path.read_bytes().splitlines()]
+    rows[0]["volume"] += 1
+    path.write_text("".join(json.dumps(row) + "\n" for row in rows), encoding="utf-8")
+
+
+@pytest.mark.parametrize("damage", [
+    lambda path: path.unlink(), _lose_row, _change_row,
+    lambda path: path.write_bytes(path.read_bytes()[:-20])])
+@pytest.mark.parametrize("run_id", [None, "volume-components-manual"])
+@pytest.mark.parametrize("digest", [True, False])  # bundles written before items_sha256 are judged by their raw
+def test_prune_keeps_and_reports_components_whose_items_are_lost(tmp_path, test_hasher, damage, run_id, digest):
+    host, _, runner = setup(tmp_path, test_hasher)
+    if run_id:
+        run(runner, run_id=run_id)
+    else:
+        assert capture(runner, "18:00") == "captured"
+    (bundle,) = bundle_dirs(host)
+    if not digest:
+        manifest = json.loads((bundle / "manifest.json").read_text())
+        del manifest["items_sha256"]
+        (bundle / "manifest.json").write_text(json.dumps(manifest))
+    pack_bundles(host, sources=(SOURCE,), min_age_days=0, max_bundles=10, max_seconds=60,
+                 now=at("18:00", "2027-02-01"))
+    listed = index(host)
+    damage(bundle / "items.jsonl")
+
+    result = prune_bundles(host, archive_sources=(SOURCE,), now=at("18:00", "2029-01-02"))
+
+    assert result.damaged == [bundle] and result.removed == [] and bundle.is_dir()
+    assert index(host) == listed
