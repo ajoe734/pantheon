@@ -63,7 +63,7 @@
     ]
   },
   "review_revisions": {
-    "reviewer": "Codex",
+    "reviewer": "Codex2",
     "reopen_diff_budget_reproduction": {
       "range": "4c3ee1b4ddf095bda11aa99393fde4c9760b0a3f..2a8ab6993cc803c92ce480da623d5e29c88f1dcc",
       "command": "python3 scripts/git/diff_budget.py --base 4c3ee1b4ddf095bda11aa99393fde4c9760b0a3f --head 2a8ab6993cc803c92ce480da623d5e29c88f1dcc",
@@ -95,30 +95,28 @@
         "class": "evidence_budget_and_test_batching",
         "prior_rounds": "17 (2a8ab6993c)",
         "summary": "Consolidated review_revisions by defect class under the 400-line diff_budget cap, merged latest origin/dev, and partitioned telemetry tests into bounded foreground groups with exact counts and timings."
+      },
+      {
+        "class": "backfill_future_policy_and_same_day_failure",
+        "prior_rounds": "18 (857536ad90)",
+        "summary": "Removed allow_future_backfill and strip_unavailable (plus back.pop('policy_unavailable', None)) so zero-fill backfills never borrow future policy limits (both orders report risk_policy_facts_missing/None and fail 20d health) and preserve each backfilled day's own later policy_unavailable while excluding other days' errors. Added same-day direct read preservation on backfilled rows and guarded policy_failed_at to _PROV_FAILED rows; added r17 regression tests."
       }
     ]
   },
   "tests": {
-    "base_merged": "origin/dev 673399504f3a3febd4a12092cd10746806a8aea1",
+    "base_merged": "origin/dev 5315764898cc80fc6b2aff7c9a87c3c23392d626",
     "key_tests": [
-      "services/telemetry/test_pool_risk_snapshot.py (270 tests across 3 disjoint slices: 77 + 62 + 131)",
+      "services/telemetry/test_pool_risk_snapshot.py (272 tests across 3 disjoint slices: 77 + 62 + 133, incl. r17)",
       "services/control-plane/persona/test_pool_policy.py::test_pool_health_idle_and_active_resolved_limits_and_explicit_missing_refusal",
       "acceptance/test_pool_risk_snapshot_day.py (3 warmup/provenance/fail-closed regression tests + existing suite)",
       "services/telemetry/test_runtime_summary_ledger_book.py (public read hides internal bookkeeping + revision propagation)"
     ],
     "results": {
-      "pool_policy": "21 passed, 1 warning in 9.42s (exit 0)",
-      "acceptance": "74 passed, 2 warnings in 78.62s (test_pool_risk_snapshot_day.py + test_paper_pool_drawdown_ladder.py; exit 0)",
-      "storage_manifest": "scripts.test_check_storage_manifest 11 passed in 10.87s + check_storage_manifest.py passed (entries=406, failures=[], waivers=4; exit 0)",
-      "diff_budget_tests": "scripts/git/test_diff_budget.py 13 passed in 7.67s (exit 0)",
-      "pool_risk_snapshot_slices": "270/270 passed (0 skipped) across 3 disjoint slices: base-r7 77 passed (305.63s), r8-r13 62 passed (293.29s), r14-r16 131 passed (282.84s); exit 0",
-      "runtime_summary_5_files": "275 passed, 1 skipped, 127 subtests passed in 243.16s (ledger_book, projection, positions_from_ledger, facts_without_recompute, persist_cost; exit 0)",
-      "telemetry_group_1_8_files": "203 passed, 44 warnings, 20 subtests passed in 485.55s (capture..infrastructure_health_ingest; exit 0)",
-      "telemetry_group_2_8_files": "211 passed, 1 skipped, 5 warnings, 69 subtests passed in 145.04s (ingest_evidence..main_routes; exit 0)",
-      "telemetry_group_3_7_files": "79 passed, 1 skipped in 59.28s (paper_runtime_ingest..trade_journal_contracts; exit 0)",
-      "telemetry_lineage_read_2_files": "37 passed in 5.62s (lazy_ingest_import, service; exit 0)",
-      "telemetry_31_file_total": "1075 passed, 3 skipped, 216 subtests passed (all 31 pytest modules in services/telemetry; exit 0)",
-      "real_bb119806bf_upgrade_replay": "12/12 _R16_CASES passed in 42s (bb119806bf stored format without _pool_risk_account_days -> current candidate reopened per event; exit 0)"
+      "batch_a_policy_acceptance_ledger_diff_budget": "86 passed, 3 warnings, 6 subtests passed in 38.36s (test_pool_policy.py 21, test_pool_risk_snapshot_day.py 30, test_runtime_summary_ledger_book.py 22, test_diff_budget.py 13; exit 0)",
+      "storage_manifest": "check_storage_manifest.py passed (entries=406, failures=[], waivers=4; exit 0)",
+      "pool_risk_snapshot_slices": "272/272 passed (0 skipped) across 3 disjoint slices: base-r7 77 passed (111.47s), r8-r13 62 passed (105.50s), r14-r17 133 passed (110.84s); exit 0",
+      "prior_telemetry_31_file_total_on_857536ad90": "1075 passed, 3 skipped, 216 subtests passed (all 31 pytest modules in services/telemetry; exit 0; unchanged outside pool_risk_snapshot.py and test_pool_risk_snapshot.py)",
+      "real_bb119806bf_upgrade_replay_on_857536ad90": "12/12 _R16_CASES passed in 42s (bb119806bf stored format without _pool_risk_account_days -> current candidate reopened per event; exit 0)"
     },
     "timeout_localization": [
       "Prior broad combined runs timed out (180s/300s) due to concurrent heavy test clusters, not failures; split execution passed every test with exit 0.",
@@ -196,7 +194,7 @@
   "rollback_recovery": "Revert PR #9365 to restore prior pool_risk_snapshot.py, runtime_summary.py, and acceptance/pool_risk_snapshot_day.py behavior. Risk policy (pool_policy.py), trading logic, capital, and ledger write rules are unchanged; internal _pool_risk_* keys are stripped from served views and ignored by older readers.",
   "review_independence": {
     "owner": "Antigravity",
-    "reviewer": "Codex",
+    "reviewer": "Codex2",
     "cross_family": true,
     "prior_owners": [
       "Antigravity",
@@ -206,6 +204,7 @@
   "residuals": [
     "Code residual outside scoped artifacts: services/telemetry/runtime_summary.py rollover keys_to_clear clears POLICY_KEY and ACCOUNT_KEY but does not explicitly clear POLICY_RESOLVED_DAY_KEY, POLICY_RESOLVED_AT_KEY, POLICY_HISTORY_KEY, or ACCOUNT_OBSERVED_AT_KEY (mitigated inside pool_risk_snapshot._reset_stale_policy_meta_if_cleared whenever POLICY_KEY or ACCOUNT_KEY is absent).",
     "Non-blocking hosted monitoring: once 6 additional TWSE trading days elapse (~2027-01-05), pre-v3.0 rows (2026-11-27..2026-12-04) roll out of the 20-day window and drawdown_utilisation transitions to known naturally without any manual backfill.",
-    "A summary stored before this change has day records only from its stored ledger book (version, time and standing refusal), its cached account and later events; a delayed publication for an older day corrects a stored row without a measurement time only when it is that day's own publication."
+    "A summary stored before this change has day records only from its stored ledger book (version, time and standing refusal), its cached account and later events; a delayed publication for an older day corrects a stored row without a measurement time only when it is that day's own publication.",
+    "Out-of-scope CI residual (PR #9365 run 52076287598 shard 1): scripts/test_dev_tw_market_refresh.py hit a 600s timeout causing Service suites red; needs coordinator classification."
   ]
 }

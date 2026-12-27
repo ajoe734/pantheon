@@ -432,12 +432,19 @@ def test_never_filled_backfill_from_binding_start_and_retention_bound(tmp_path):
 
     rows = rows_of(store, "rt-3252fa75")
     assert [r["as_of"] for r in rows] == [d.isoformat() for d in days]
-    for r in rows:
+    for r in rows[:-1]:
         assert r["equity"] == 100000.0
         assert r["equity_basis"] == "flat_never_filled_initial_cash"
         assert r["gross_exposure"] == 0.0
-        assert r["gross_limit"] == 0.10
-        assert r["policy_ref"]["basis"] == "runtime_state_snapshot"
+        assert r["gross_limit"] is None
+        assert r["drawdown_limit"] is None
+        assert r["policy_ref"] == {"unavailable_reason": "risk_policy_facts_missing"}
+    assert rows[-1]["equity"] == 100000.0
+    assert rows[-1]["equity_basis"] == "flat_never_filled_initial_cash"
+    assert rows[-1]["gross_exposure"] == 0.0
+    assert rows[-1]["gross_limit"] == 0.10
+    assert rows[-1]["drawdown_limit"] == 0.10
+    assert rows[-1]["policy_ref"]["basis"] == "runtime_state_snapshot"
 
     # Backfill from >400 trading days ago is bounded by RETENTION_TRADING_DAYS (400).
     capped_store = RuntimeSummaryProjectionStore(path=str(tmp_path / "capped.json"))
@@ -784,7 +791,9 @@ def test_idle_backfill_does_not_stamp_todays_policy_unavailable_on_past_days(tmp
     store_no_res.project_event(copy.deepcopy(bad2))
     rows_no_res = store_no_res.get("rt-3252fa75")["pool_risk_snapshots"]
     assert [r["as_of"] for r in rows_no_res] == [d.isoformat() for d in days]
-    assert rows_no_res[0].get("policy_unavailable") is None and rows_no_res[0]["drawdown_limit"] == 0.10
+    assert rows_no_res[0].get("policy_unavailable") is None
+    assert rows_no_res[0]["drawdown_limit"] is None and rows_no_res[0]["gross_limit"] is None
+    assert rows_no_res[0]["policy_ref"] == {"unavailable_reason": "risk_policy_facts_missing"}
     assert rows_no_res[1].get("policy_unavailable") is None and rows_no_res[1]["drawdown_limit"] == 0.10
     assert rows_no_res[2]["drawdown_limit"] is None and rows_no_res[2]["gross_limit"] is None
     assert rows_no_res[2]["policy_ref"] == {"unavailable_reason": "CapitalPoolReadError"}
@@ -3984,3 +3993,180 @@ def test_r16_upgrade_keeps_stored_ledger_version_refusal_and_time(tmp_path, case
     assert row["drawdown_pct"] == pytest.approx(0.06)
     assert health["drawdown_utilisation"]["value"] == pytest.approx(0.06)
     assert verdict["status"] == "passed", verdict
+
+
+def test_r17_zero_fill_backfill_never_borrows_future_policy_in_either_order(tmp_path):
+    """Codex2 PR #9365 P1 #1: zero-fill backfill never borrows future policy limits in any order."""
+    days = _trading_days_nov27_dec24()
+    nov27_to_dec4 = days[:6]
+    dec4 = days[5]
+    v3_days = days[6:]
+    dec24 = days[-1]
+    eff = "2026-11-27T00:00:00Z"
+
+    hb_dec4 = _plain_hb(dec4, created=f"{dec4.isoformat()}T06:30:00Z", event_id="hb-dec4-0630")
+    snap_dec24 = _v3_idle_snapshot(
+        dec24, created=f"{dec24.isoformat()}T06:00:00Z", event_id="rss-dec24-v3", effective_at=eff
+    )
+
+    def _strip_lineage(rows):
+        return [{k: v for k, v in r.items() if k not in ("previous_digest", "revision")} for r in rows]
+
+    # Case A: H=_plain_hb(12/04 06:30Z) and S=_v3_idle_snapshot(12/24 06:00Z).
+    results_a = {}
+    for name, stream in (
+        ("H_then_S", [hb_dec4, snap_dec24]),
+        ("S_then_H", [snap_dec24, hb_dec4]),
+        ("S_only", [snap_dec24]),
+    ):
+        served = _r13_replay(str(tmp_path / f"a_{name}.json"), stream)
+        by_day = {r["as_of"]: r for r in served["pool_risk_snapshots"]}
+        assert len(by_day) == 20, name
+        for d in days[:-1]:
+            row = by_day[d.isoformat()]
+            assert row["equity"] == 100000.0, (name, d)
+            assert row["equity_basis"] == "flat_never_filled_initial_cash", (name, d)
+            assert row["drawdown_limit"] is None, (name, d)
+            assert row["gross_limit"] is None, (name, d)
+            assert row["policy_ref"] == {"unavailable_reason": "risk_policy_facts_missing"}, (name, d)
+            assert "policy_unavailable" not in row, (name, d)
+        row_dec24 = by_day[dec24.isoformat()]
+        assert row_dec24["policy_ref"]["risk_policy_version"] == "3.0", name
+        assert row_dec24["drawdown_limit"] == 0.05, name
+        health, verdict = _eval_served_verdict(served, dec24)
+        assert health["drawdown_utilisation"]["status"] == "unknown", (name, health)
+        assert verdict["status"] == "failed", (name, verdict)
+        results_a[name] = (
+            _strip_lineage(served["pool_risk_snapshots"]),
+            served["pool_observations"],
+            health,
+            verdict,
+        )
+    assert results_a["H_then_S"] == results_a["S_then_H"] == results_a["S_only"]
+
+    # Case B: Replace S with 14 daily v3 snapshots on 12/07..12/24 (06:00Z).
+    v3_14 = [
+        _v3_idle_snapshot(d, created=f"{d.isoformat()}T06:00:00Z", event_id=f"rss-{d}-v3", effective_at=eff)
+        for d in v3_days
+    ]
+    assert len(v3_14) == 14
+    results_b = {}
+    for name, stream in (
+        ("H_then_v3_14", [hb_dec4, *v3_14]),
+        ("v3_14_then_H", [*v3_14, hb_dec4]),
+        ("rev_v3_14_then_H", [*reversed(v3_14), hb_dec4]),
+    ):
+        served = _r13_replay(str(tmp_path / f"b_{name}.json"), stream)
+        by_day = {r["as_of"]: r for r in served["pool_risk_snapshots"]}
+        assert len(by_day) == 20, name
+        for d in nov27_to_dec4:
+            row = by_day[d.isoformat()]
+            assert row["equity"] == 100000.0, (name, d)
+            assert row["equity_basis"] == "flat_never_filled_initial_cash", (name, d)
+            assert row["drawdown_limit"] is None, (name, d)
+            assert row["gross_limit"] is None, (name, d)
+            assert row["policy_ref"] == {"unavailable_reason": "risk_policy_facts_missing"}, (name, d)
+            assert "policy_unavailable" not in row, (name, d)
+        for d in v3_days:
+            row = by_day[d.isoformat()]
+            assert row["policy_ref"]["risk_policy_version"] == "3.0", (name, d)
+            assert row["drawdown_limit"] == 0.05, (name, d)
+            assert "policy_unavailable" not in row, (name, d)
+        health, verdict = _eval_served_verdict(served, dec24)
+        assert health["drawdown_utilisation"]["status"] == "unknown", (name, health)
+        assert verdict["status"] == "failed", (name, verdict)
+        results_b[name] = (
+            _strip_lineage(served["pool_risk_snapshots"]),
+            served["pool_observations"],
+            health,
+            verdict,
+        )
+    assert results_b["H_then_v3_14"] == results_b["v3_14_then_H"] == results_b["rev_v3_14_then_H"]
+
+
+def test_r17_backfilled_day_preserves_own_later_policy_unavailable_in_all_orders(tmp_path):
+    """Codex2 PR #9365 P1 #2: backfilled days retain their own later failure and exclude other days' errors."""
+    days = _trading_days_nov27_dec24()
+    nov27, dec4, dec7, dec24 = days[0], days[5], days[6], days[-1]
+    eff = "2026-11-27T00:00:00Z"
+
+    ev_nov27 = _v2_idle_snapshot(nov27, created=f"{nov27.isoformat()}T06:00:00Z", event_id="nov27-v2", effective_at=eff)
+    ev_dec4_v2 = _v2_idle_snapshot(dec4, created=f"{dec4.isoformat()}T01:00:00Z", event_id="dec4-v2", effective_at=eff)
+    ev_dec4_err = _unavail(
+        ev_dec4_v2,
+        "CapitalPoolReadError",
+        created=f"{dec4.isoformat()}T04:00:00Z",
+        event_id="dec4-err",
+    )
+    ev_dec7 = _v3_idle_snapshot(dec7, created=f"{dec7.isoformat()}T06:00:00Z", event_id="dec7-v3", effective_at=eff)
+    ev_dec24 = _v3_idle_snapshot(dec24, created=f"{dec24.isoformat()}T06:00:00Z", event_id="dec24-v3", effective_at=eff)
+    hb_dec4 = _plain_hb(dec4, created=f"{dec4.isoformat()}T06:30:00Z", event_id="hb-dec4-0630")
+
+    expected_unavail = {
+        "reason": "CapitalPoolReadError",
+        "observed_at": f"{dec4.isoformat()}T04:00:00Z",
+    }
+    base = [ev_nov27, ev_dec4_v2, ev_dec4_err, ev_dec7, ev_dec24]
+    streams = {
+        "forward": base,
+        "reverse": list(reversed(base)),
+        "delayed_err": [ev_nov27, ev_dec4_v2, ev_dec7, ev_dec24, ev_dec4_err],
+        "err_then_v2_after_bf": [ev_nov27, ev_dec7, ev_dec24, ev_dec4_err, ev_dec4_v2],
+        "hb_prepended": [hb_dec4, *base],
+        "hb_appended": [*base, hb_dec4],
+        "rev_hb_appended": [*reversed(base), hb_dec4],
+    }
+    results = {}
+    for name, stream in streams.items():
+        served = _r13_replay(str(tmp_path / f"err_{name}.json"), stream)
+        by_day = {r["as_of"]: r for r in served["pool_risk_snapshots"]}
+        assert len(by_day) == 20, name
+        row_dec4 = by_day[dec4.isoformat()]
+        assert row_dec4["policy_ref"]["risk_policy_version"] == "2.0", name
+        assert row_dec4["drawdown_limit"] is None, name
+        assert row_dec4["policy_unavailable"] == expected_unavail, (name, row_dec4)
+        for d in days:
+            if d != dec4:
+                assert "policy_unavailable" not in by_day[d.isoformat()], (name, d, by_day[d.isoformat()])
+        health, verdict = _eval_served_verdict(served, dec24)
+        assert health["drawdown_utilisation"]["status"] == "unknown", (name, health)
+        assert verdict["status"] == "failed", (name, verdict)
+        results[name] = (
+            [{k: v for k, v in r.items() if k not in ("previous_digest", "revision")}
+             for r in served["pool_risk_snapshots"]],
+            served["pool_observations"],
+            health,
+            verdict,
+        )
+    ref = results["forward"]
+    for name, value in results.items():
+        assert value == ref, name
+
+    # Without 12/04 01Z v2, 12/04 stays fail-closed (CapitalPoolReadError, failed) in both orders.
+    no_v2 = [ev_nov27, ev_dec4_err, ev_dec7, ev_dec24]
+    for name, stream in (("no_v2_fwd", no_v2), ("no_v2_rev", list(reversed(no_v2)))):
+        served = _r13_replay(str(tmp_path / f"{name}.json"), stream)
+        by_day = {r["as_of"]: r for r in served["pool_risk_snapshots"]}
+        row_dec4 = by_day[dec4.isoformat()]
+        assert row_dec4["drawdown_limit"] is None, name
+        assert row_dec4["gross_limit"] is None, name
+        assert row_dec4["policy_ref"] == {"unavailable_reason": "CapitalPoolReadError"}, name
+        assert "policy_unavailable" not in row_dec4, name
+        _, verdict = _eval_served_verdict(served, dec24)
+        assert verdict["status"] == "failed", (name, verdict)
+
+    # A failure on 12/24 never leaks onto 11/27..12/23.
+    ev_dec24_err = _unavail(
+        ev_dec24,
+        "RiskPolicyError",
+        created=f"{dec24.isoformat()}T07:00:00Z",
+        event_id="dec24-err",
+    )
+    served_dec24_err = _r13_replay(str(tmp_path / "dec24_err.json"), [ev_nov27, ev_dec7, ev_dec24, ev_dec24_err])
+    by_day = {r["as_of"]: r for r in served_dec24_err["pool_risk_snapshots"]}
+    assert by_day[dec24.isoformat()]["policy_unavailable"] == {
+        "reason": "RiskPolicyError",
+        "observed_at": f"{dec24.isoformat()}T07:00:00Z",
+    }
+    for d in days[:-1]:
+        assert "policy_unavailable" not in by_day[d.isoformat()], d

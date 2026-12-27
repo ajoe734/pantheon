@@ -560,7 +560,14 @@ def upsert(
         eff_policy_absent = False
         if backfilled:
             eff_policy_at = None if policy_observed_at is _UNSET else policy_observed_at
-            eff_policy_direct = False
+            eff_policy_direct = bool(policy_direct) if policy_direct is not None else False
+            eff_p_day = _taipei_date(eff_policy_at)
+            if (
+                eff_p_day is not None
+                and isinstance(base_stored.get("as_of"), str)
+                and eff_p_day.isoformat() != base_stored["as_of"]
+            ):
+                eff_policy_direct = False
         else:
             if policy_direct is not None:
                 eff_policy_direct = bool(policy_direct)
@@ -1085,14 +1092,14 @@ def _row_policy_read_day(row: Mapping[str, Any]) -> Optional[str]:
 
 def _row_policy_provenance(row: Mapping[str, Any], *, resolved_day: Optional[str] = None) -> str:
     if _policy_resolved(row):
-        if row.get("_backfilled"):
-            return _PROV_CARRIED
         as_of = row.get("as_of")
         read_day = _row_policy_read_day(row)
         if isinstance(as_of, str) and as_of and read_day is not None and read_day != as_of:
             return _PROV_CARRIED
         if "_policy_direct" in row:
             return _PROV_DIRECT if bool(row["_policy_direct"]) else _PROV_CARRIED
+        if row.get("_backfilled"):
+            return _PROV_CARRIED
         if isinstance(resolved_day, str) and bool(resolved_day) and as_of == resolved_day:
             return _PROV_DIRECT
         return _PROV_LEGACY_UNKNOWN
@@ -1599,7 +1606,6 @@ def _idle_policy_facts(
     event_created_at: Any = None,
     rows: Optional[Sequence[Mapping[str, Any]]] = None,
     pool_id: Any = None,
-    allow_future_backfill: bool = False,
     legacy_resolved_day: Optional[str] = None,
 ) -> tuple[Optional[dict[str, Any]], Optional[Any], Optional[Any], Optional[bool], bool]:
     """Policy facts and provenance for an idle row on ``day``.
@@ -1609,8 +1615,8 @@ def _idle_policy_facts(
     Uses actual same-day resolution (from ``event_policy``, rows, ``POLICY_KEY``, or
     ``POLICY_HISTORY_KEY``) ahead of carryover. An explicit same-day failure without an actual
     same-day resolution fails closed. A legacy row with unknown provenance is preserved on
-    indirect/absent events without being promoted to a direct read. A heartbeat or backfill
-    never applies a future upgrade across an earlier known policy boundary.
+    indirect/absent events without being promoted to a direct read. Backfilled days never borrow
+    a future policy and preserve their own same-day failures while excluding other days' errors.
     """
     eff_resolved_day = legacy_resolved_day if legacy_resolved_day is not None else _current_resolved_day(current)
     stored = current.get(POLICY_KEY)
@@ -1659,7 +1665,7 @@ def _idle_policy_facts(
     if same_day is not None:
         same_pol, same_at = same_day
         pol_copy = dict(same_pol)
-        if not allow_future_backfill and day_u is not None and (
+        if day_u is not None and (
             same_at is None or _ts_is_older(same_at, day_u.get("observed_at"))
         ):
             pol_copy["_unavailable"] = dict(day_u)
@@ -1675,7 +1681,7 @@ def _idle_policy_facts(
             False,
         )
 
-    if not allow_future_backfill and POLICY_KEY in current and rows is not None and pool_id:
+    if POLICY_KEY in current and rows is not None and pool_id:
         pool_str = str(pool_id)
         for row in rows:
             if (
@@ -1713,12 +1719,6 @@ def _idle_policy_facts(
         clean["_basis"] = stored.get("_basis") or "last_valuation_event"
         return clean, None, current.get(POLICY_RESOLVED_AT_KEY), False, False
 
-    if allow_future_backfill:
-        if direct_days:
-            early_pol, _ = direct_days[min(direct_days)]
-            return dict(early_pol), None, None, False, False
-        return None, None, None, False, True
-
     if isinstance(stored, Mapping) and not stored.get("risk_policy_digest"):
         unavail = stored.get("_unavailable") if isinstance(stored.get("_unavailable"), Mapping) else None
         if unavail is None or _taipei_date(unavail.get("observed_at")) is None:
@@ -1735,7 +1735,6 @@ def _apply_policy_to_row(
     policy_direct: Optional[bool],
     policy_absent: bool,
     policy_failed_at: Any = None,
-    strip_unavailable: bool = False,
 ) -> dict[str, Any]:
     ref, gross_limit, dd_limit, dd_warn, policy_nulls, unavail = _extract_policy_fields(policy_facts)
     updated = {
@@ -1751,14 +1750,19 @@ def _apply_policy_to_row(
     nulls = {k: v for k, v in (row.get("nulls_base") or {}).items() if k not in _POLICY_NULL_KEYS}
     nulls.update(policy_nulls)
     updated["nulls_base"] = nulls
+    resolved = _policy_resolved(updated)
     _write_policy_meta(
         updated,
         policy_observed_at=policy_observed_at,
         policy_direct=policy_direct,
         policy_absent=policy_absent,
-        policy_failed_at=policy_failed_at,
+        policy_failed_at=(
+            policy_failed_at
+            if (not resolved and not policy_absent and _policy_unavailable(updated))
+            else None
+        ),
     )
-    if _policy_resolved(updated) and not strip_unavailable and unavail is not None:
+    if resolved and unavail is not None:
         updated["policy_unavailable"] = unavail
     return updated
 
@@ -1835,22 +1839,17 @@ def _reconcile_policy_rows(
             else:
                 continue
         elif row_rank == 1:
-            is_backfilled = bool(row.get("_backfilled"))
             if not is_same_day:
-                if not has_resolved or row_prov in (_PROV_DIRECT, _PROV_LEGACY_UNKNOWN):
+                if not has_resolved or row_prov in (_PROV_DIRECT, _PROV_LEGACY_UNKNOWN, _PROV_FAILED):
                     continue
-                if not is_backfilled:
-                    if policy_day_iso is not None and row_as_of < policy_day_iso:
-                        continue
-                    if row_prov == _PROV_FAILED:
-                        continue
+                if policy_day_iso is not None and row_as_of < policy_day_iso:
+                    continue
             row_day = date.fromisoformat(row_as_of)
             t_pol, t_unavail_at, t_at, t_direct, t_absent = _idle_policy_facts(
                 current,
                 row_day,
                 rows=rows,
                 pool_id=pool_id,
-                allow_future_backfill=is_backfilled,
                 legacy_resolved_day=eff_resolved_day,
             )
             if is_same_day and row_prov == _PROV_DIRECT:
@@ -1877,7 +1876,6 @@ def _reconcile_policy_rows(
                 policy_direct=t_direct,
                 policy_absent=t_absent,
                 policy_failed_at=t_unavail_at if not t_absent else None,
-                strip_unavailable=is_backfilled,
             )
         else:
             continue
@@ -2193,8 +2191,8 @@ def _apply_event(current, event, *, observation, metadata, prior_book) -> None:
                     past_book = _select_account(current, b_day)
                     if past_book is not None and not _is_flat(past_book):
                         continue  # that day's own publication (or refusal) outranks a later flat book
-                    back_policy, _, _, _, back_policy_absent = _idle_policy_facts(
-                        current, b_day, rows=rows, pool_id=pool_id, allow_future_backfill=True,
+                    back_policy, back_unavail_at, back_policy_at, back_policy_direct, back_policy_absent = _idle_policy_facts(
+                        current, b_day, rows=rows, pool_id=pool_id,
                         legacy_resolved_day=prior_resolved_day,
                     )
                     back_meta = dict(idle_meta)
@@ -2206,7 +2204,6 @@ def _apply_event(current, event, *, observation, metadata, prior_book) -> None:
                                               pool_id=pool_id, binding=binding, holidays=holidays,
                                               never_filled=True)
                     if back is not None:
-                        back.pop("policy_unavailable", None)  # today's failed read says nothing about a past day
                         rows, outcome = upsert(
                             rows,
                             back,
@@ -2215,10 +2212,14 @@ def _apply_event(current, event, *, observation, metadata, prior_book) -> None:
                             account_fill_count=idle_meas_fc,
                             account_revision=idle_meas_rev,
                             backfilled=True,
-                            policy_observed_at=None,
-                            policy_direct=False,
+                            policy_observed_at=back_policy_at,
+                            policy_direct=back_policy_direct,
                             policy_absent=back_policy_absent,
-                            policy_failed_at=None,
+                            policy_failed_at=(
+                                back_unavail_at
+                                if (_policy_unavailable(back) and not back_policy_absent)
+                                else None
+                            ),
                             existing_policy_resolved_day=prior_resolved_day,
                             runtime_binding_id=runtime_binding_id,
                             retired_binding_ids=retired_binding_ids,
