@@ -6082,6 +6082,12 @@ def execute_persona_meeting(
 
 def _prior_action_evidence_complete(meeting: Mapping[str, Any]) -> bool:
     """Return True only when every fetched prior-action evidence and source verification succeeded."""
+    source = meeting.get("prior_actions_source")
+    pages = source.get("pages") if isinstance(source, Mapping) else None
+    if isinstance(pages, Mapping):
+        for page in pages.values():
+            if isinstance(page, Mapping) and page.get("unread_tickets"):
+                return False
     for record in meeting.get("prior_action_evidence") or []:
         if not isinstance(record, Mapping):
             return False
@@ -6290,12 +6296,29 @@ def _close_persona_meeting(*, store: Any, meeting: Dict[str, Any], spec: Mapping
     pages = source.get("pages") or {}
     evidence_read = _prior_action_evidence_complete(meeting)
     scan = source.get("scan") or {}
+    def _is_validated_page(page: Any) -> bool:
+        return isinstance(page, Mapping) and (
+            page.get("status") == "ok"
+            or (page.get("status") == "degraded" and bool(page.get("unread_tickets")))
+        )
+
     all_lanes_ok = (
         source.get("status") == "ok"
         and set(pages) == {"outstanding", "submitted", "reviewed"}
-        and all(p.get("status") == "ok" for p in pages.values())
+        and all(isinstance(p, Mapping) and p.get("status") == "ok" for p in pages.values())
     )
-    reviewed_finished = all_lanes_ok and not pages["reviewed"].get("has_more")
+    all_lanes_validated = (
+        set(pages) == {"outstanding", "submitted", "reviewed"}
+        and all(_is_validated_page(p) for p in pages.values())
+    )
+    reviewed_page = pages.get("reviewed") if isinstance(pages.get("reviewed"), Mapping) else {}
+    reviewed_page_degraded = (
+        reviewed_page.get("status") == "degraded" and bool(reviewed_page.get("unread_tickets"))
+    )
+    reviewed_finished = all_lanes_ok and not reviewed_page.get("has_more")
+    reviewed_pass_ended = reviewed_finished or (
+        all_lanes_validated and reviewed_page_degraded and not reviewed_page.get("has_more")
+    )
     evidence_failed = bool(scan.get("evidence_failed")) or not evidence_read
     # Keyset traversal is not a snapshot: updates behind a cursor must be read
     # again. Advance the reviewed watermark only to the first page's start, never
@@ -6307,14 +6330,14 @@ def _close_persona_meeting(*, store: Any, meeting: Dict[str, Any], spec: Mapping
     tokens: Dict[str, str] = {}
     for lane in ("outstanding", "submitted", "reviewed"):
         page = pages.get(lane) if isinstance(pages.get(lane), Mapping) else {}
-        if page.get("status") == "ok":
+        if _is_validated_page(page):
             nxt = page.get("next_page_token")
             if nxt:
                 tokens[lane] = nxt
         elif not page.get("reset_cursor") and prev_tokens.get(lane):
             tokens[lane] = prev_tokens[lane]
     continuation: Dict[str, Any] = {}
-    if reviewed_finished:
+    if reviewed_pass_ended:
         # Watermark pass completed (advanced if clean, held at old watermark if
         # evidence_failed). Keep active independent outstanding/submitted cursors
         # so neither lane starves, while clearing started_at and evidence_failed

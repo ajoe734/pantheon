@@ -3375,3 +3375,98 @@ def test_evidence_omitted_reviewed_ticket_preserves_watermark_real_owner(world, 
     assert crev["evidence_available"] is True
     assert len(cr1["evidence"]) == 1
     assert cs1["action_review_watermark"] == cstart
+
+
+@pytest.mark.parametrize(
+    "lane,named,chars",
+    [
+        ("submitted", False, 8),
+        ("submitted", False, 1280),
+        ("submitted", True, 1280),
+        ("reviewed", False, 1280),
+        ("outstanding", False, 1280),
+    ],
+)
+def test_projection_overflow_never_starves_following_ticket_real_owner(
+    world, tmp_path, monkeypatch, lane, named, chars
+):
+    """AC2 PG16 regression: oversized first ticket in any lane or named_original never starves second ticket."""
+    from services.consultation.meetings import _close_persona_meeting, _restore_action_review_state
+    from services.consultation.store import ConsultationStore
+
+    monkeypatch.setattr("services.consultation.meetings._write_meeting_memory", lambda **kw: ([], None))
+    transport, calls = _bridge(world[1])
+    store = ConsultationStore(str(tmp_path / f"consult-{lane}-{named}-{chars}"))
+    tickets = []
+    for n, index in enumerate(sorted(["a", "b"], key=lambda i: world[2]._action_digest([TENANT, "mtg-week-47", i]))):
+        p = assignment(index=index)
+        p["description"] = p["meeting_action"]["acceptance_criterion"] = "核" * (chars if not n else 8)
+        p["title"] = p["meeting_action"]["deliverable"]
+        p["meeting_action"]["source_refs"] = ["facts:source"]
+        t = create(world, p)
+        if lane != "outstanding":
+            ref = note(world, t, key=f"note-{index}", body="Series measurement with sources")
+            t = advance(command(world, t, "submit", key=f"submit-{index}", evidence_refs=[ref]))
+            if lane == "reviewed":
+                t = advance(command(
+                    world, t, "accept", key=f"accept-{index}",
+                    actor="consultation-svc", roles=("service",),
+                    reason="Both alternatives measured", review_source="mtg-last",
+                ))
+        tickets.append(t)
+    first, second = tickets
+    assert first["ticket_id"] < second["ticket_id"]
+    prev = "2026-11-01T00:00:00Z"
+    store.put_meeting_schedule({
+        "tenant_id": TENANT, "persona_id": first["owner"], "meeting_type": "MT-1",
+        "meeting_series": SERIES, "action_review_watermark": prev, "action_review_scan": {},
+    })
+    seen: list[list[str]] = []
+    for j in range(4):
+        mid = f"mtg-overflow-reading-{j}"
+        m = {
+            "tenant_id": TENANT, "meeting_id": mid, "meeting_code": "MT-1",
+            "meeting_type": "MT-1", "meeting_series": SERIES,
+            "topic": "monthly outcomes", "chair_persona_id": first["owner"],
+            "trace_id": mid, "participants": [{"persona_id": first["owner"], "trading": True, "role": "chair"}],
+            "rounds": [], "usage": {"calls": 0},
+            "synthesis": {"summary": "Findings", "outcome": "completed_no_proposal", "proposals": []},
+        }
+        if named:
+            m.update(continue_ticket_id=first["ticket_id"], submission_revision=first["revision"])
+        _restore_action_review_state(store, m)
+        view = mo.read_meeting_actions(m, transport=transport)
+        assert set(view["pages"]) == {"outstanding", "submitted", "reviewed"}
+        for item in view["items"]:
+            assert len(json.dumps(item, ensure_ascii=True).encode()) <= mo.ACTION_SNAPSHOT_MAX_BYTES
+        if named:
+            named_receipt = view["named_original"]
+            assert named_receipt["ticket_id"] == first["ticket_id"]
+            assert named_receipt["status"] == "unavailable"
+            assert named_receipt["reason"] == "research_ticket_projection_exceeds_budget"
+            assert not any(i.get("named_original") for i in view["items"])
+        if chars == 1280 and j in (0, 2):
+            assert view["status"] != "ok"
+            assert view["pages"][lane]["status"] == "degraded"
+            assert view["pages"][lane]["reason"] == "research_ticket_projection_exceeds_budget"
+            assert view["pages"][lane]["unread_tickets"] == [{
+                "ticket_id": first["ticket_id"],
+                "state": first["action_state"],
+                "revision": first["revision"],
+                "reason": "research_ticket_projection_exceeds_budget",
+            }]
+        visible = [i for i in view["items"] if lane == "outstanding" or i.get("evidence_available")]
+        seen.append([i["ticket_id"] for i in visible])
+        m.update(
+            prior_actions=view["items"],
+            prior_action_evidence=view["evidence"],
+            prior_actions_source={k: v for k, v in view.items() if k not in ("items", "evidence")},
+        )
+        _close_persona_meeting(store=store, meeting=m, spec={"cadence": "weekly"}, memory_url="unused")
+        saved = store.get_meeting_schedule(TENANT, first["owner"], "MT-1", meeting_series=SERIES)
+        if lane == "reviewed" and chars == 1280:
+            assert saved["action_review_watermark"] == prev
+    assert second["ticket_id"] in seen[1] and second["ticket_id"] in seen[3]
+    if chars == 8:
+        assert first["ticket_id"] in seen[0] and first["ticket_id"] in seen[2]
+    assert all(method == "GET" for method, _path in calls)

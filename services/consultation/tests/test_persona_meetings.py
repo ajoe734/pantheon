@@ -7212,3 +7212,325 @@ def test_padded_chair_new_evidence_item_id_matches_exact_frozen_id(tmp_path):
     assert res_exact is not None and res_exact['ticket_id'] == 'rt-wait-exact-1'
     assert seen_dispatches[0]['source_refs'] == [padded_id]
     assert outputs.public_meeting_source(updated, seen_dispatches[0]['source_refs'][0], TENANT)['artifact_id'] == padded_id
+
+
+@pytest.mark.parametrize('lane,named', [
+    ('submitted', False),
+    ('submitted', True),
+    ('outstanding', False),
+    ('reviewed', False),
+])
+def test_projection_overflow_preserves_continuation_and_holds_watermark(
+        tmp_path, monkeypatch, lane, named):
+    """Per-ticket 8192 B projection overflow must not starve following tickets or advance watermark."""
+    from datetime import datetime, timezone
+    from services.consultation import meeting_outputs as outputs
+
+    monkeypatch.setenv('PANTHEON_RESEARCH_JWT_SECRET', 'test-action-secret-with-enough-length')
+    monkeypatch.setattr(meetings_mod, '_write_meeting_memory', lambda **kwargs: ([], None))
+    series = {'meeting_type': 'MT-1', 'subject_ref': 'pool:persona-alpha'}
+    old_wm = '2026-12-20T00:00:00Z'
+    state_map = {
+        'outstanding': 'open',
+        'submitted': 'submitted',
+        'reviewed': 'accepted',
+    }
+    ticket_state = state_map[lane]
+    tid_big = 'rt-action-' + '1' * 32
+    tid_small = 'rt-action-' + '2' * 32
+    next_tok = f'scope:{tid_small}'
+
+    def make_ticket(tid: str, criterion: str, note_id: str | None) -> dict[str, Any]:
+        refs = [] if note_id is None else [{
+            'kind': 'research_note', 'artifact_id': note_id,
+            'checksum': f'chk-{note_id}', 'tenant_id': TENANT,
+        }]
+        return {
+            'ticket_id': tid, 'action_id': tid, 'tenant_id': TENANT,
+            'owner': 'persona-alpha', 'assignee': 'persona-alpha',
+            'reviewer_id': 'consultation-svc', 'action_state': ticket_state,
+            'revision': 1 if lane == 'outstanding' else 2,
+            'updated_at': '2026-12-27T10:00:00Z',
+            'meeting_action': {
+                'meeting_id': 'mtg-src-1', 'source_action_id': f'src-{tid}',
+                'meeting_type': 'MT-1', 'subject_ref': 'pool:persona-alpha',
+                'assignee_kind': 'persona', 'deliverable': 'deliverable',
+                'acceptance_criterion': criterion, 'reviewer_id': 'consultation-svc',
+            },
+            'evidence_refs': refs,
+            'lifecycle_history': [],
+        }
+
+    t_big = make_ticket(tid_big, '核' * 1280, None if lane == 'outstanding' else 'note-big')
+    t_small = make_ticket(tid_small, '核' * 8, None if lane == 'outstanding' else 'note-small')
+    lane_states_seen: list[str] = []
+
+    def transport(method, url, headers, body):
+        parsed = urllib.parse.urlsplit(url)
+        q = urllib.parse.parse_qs(parsed.query)
+        if parsed.path == f'/api/research/tickets/{tid_big}':
+            return 200, copy.deepcopy(t_big)
+        if parsed.path == '/api/research/tickets':
+            action_state = q['action_state'][0]
+            lane_states_seen.append(action_state)
+            target = (
+                'outstanding' if 'returned' in action_state
+                else 'submitted' if action_state == 'submitted'
+                else 'reviewed'
+            )
+            if target != lane:
+                return 200, {'data': [], 'page_info': {'next_page_token': None}}
+            tok = q.get('page_token', [None])[0]
+            if tok is None:
+                return 200, {'data': [copy.deepcopy(t_big)], 'page_info': {'next_page_token': next_tok}}
+            assert tok == next_tok
+            return 200, {'data': [copy.deepcopy(t_small)], 'page_info': {'next_page_token': None}}
+        if parsed.path == '/api/research/notes/note-small':
+            return 200, {
+                'note_id': 'note-small', 'title': 'Small', 'body': 'Compact evidence body',
+                'source_refs': [], '_meeting_digest': 'chk-note-small',
+                '_meeting_binding': {'tenant_id': TENANT, 'ticket_id': tid_small},
+            }
+        raise AssertionError(f'unexpected GET {url}')
+
+    store = ConsultationStore(str(tmp_path / f'proj-overflow-{lane}-{named}'))
+    store.put_meeting_schedule({
+        'tenant_id': TENANT, 'persona_id': 'persona-alpha', 'meeting_type': 'MT-1',
+        'meeting_series': series, 'action_review_watermark': old_wm, 'action_review_scan': {},
+    })
+
+    def run_once(mid: str, hour: int):
+        monkeypatch.setattr(outputs, '_utc_now', lambda: datetime(2026, 12, 28, hour, 0, tzinfo=timezone.utc))
+        m: dict[str, Any] = {
+            'tenant_id': TENANT, 'meeting_id': mid, 'meeting_code': 'MT-1',
+            'meeting_type': 'MT-1', 'meeting_series': series,
+            'topic': 'Overflow neighbor test', 'chair_persona_id': 'persona-alpha',
+            'trace_id': f'tr-{mid}', 'participants': [{'persona_id': 'persona-alpha', 'trading': True}],
+            'rounds': [], 'usage': {'calls': 0},
+            'synthesis': {'summary': 'S', 'outcome': 'completed_no_proposal', 'proposals': []},
+        }
+        if named:
+            m.update(continue_ticket_id=tid_big, submission_revision=t_big['revision'])
+        meetings_mod._restore_action_review_state(store, m)
+        lane_states_seen.clear()
+        read = outputs.read_meeting_actions(m, transport=transport)
+        assert len(lane_states_seen) == 3
+        m.update(
+            prior_actions=read['items'],
+            prior_action_evidence=read['evidence'],
+            prior_actions_source={k: v for k, v in read.items() if k not in {'items', 'evidence'}},
+        )
+        meetings_mod._close_persona_meeting(
+            store=store, meeting=m, spec={'cadence': 'weekly'}, memory_url='unused',
+        )
+        sched = store.get_meeting_schedule(TENANT, 'persona-alpha', 'MT-1', meeting_series=series)
+        return read, sched
+
+    r1, s1 = run_once('m1', 0)
+    assert r1['status'] != 'ok'
+    assert r1['pages'][lane]['status'] == 'degraded'
+    assert r1['pages'][lane]['reason'] == 'research_ticket_projection_exceeds_budget'
+    assert r1['pages'][lane]['has_more'] is True
+    assert r1['pages'][lane]['next_page_token'] == next_tok
+    assert r1['pages'][lane]['returned'] == 0
+    assert r1['pages'][lane]['unread_tickets'] == [{
+        'ticket_id': tid_big,
+        'state': ticket_state,
+        'revision': t_big['revision'],
+        'reason': 'research_ticket_projection_exceeds_budget',
+    }]
+    assert '核' not in json.dumps(r1['pages'][lane]['unread_tickets'], ensure_ascii=False)
+    assert r1['items'] == []
+    assert s1['action_review_scan']['page_tokens'][lane] == next_tok
+    if lane == 'reviewed':
+        assert s1['action_review_watermark'] == old_wm
+        assert s1['action_review_scan']['evidence_failed'] is True
+    if named:
+        assert r1['named_original'] == {
+            'ticket_id': tid_big,
+            'expected_revision': t_big['revision'],
+            'revision': t_big['revision'],
+            'status': 'unavailable',
+            'reason': 'research_ticket_projection_exceeds_budget',
+        }
+    # Chair cannot review or accept the unread oversized ticket.
+    if lane == 'submitted':
+        _, revs, rej = meetings_mod._validate_adopted_actions(
+            {'action_reviews': [{
+                'action_id': tid_big, 'decision': 'accept', 'reason': 'Must fail',
+                'submitted_revision': t_big['revision'],
+                'evidence_refs': t_big['evidence_refs'],
+            }]},
+            {'prior_actions': r1['items'], 'prior_action_evidence': r1['evidence']},
+            set(),
+        )
+        assert not revs
+        assert rej[0]['detail'] == 'not_the_submitted_revision'
+
+    r2, s2 = run_once('m2', 1)
+    assert r2['pages'][lane]['status'] == 'ok'
+    assert [i['ticket_id'] for i in r2['items']] == [tid_small]
+    if lane != 'outstanding':
+        assert r2['items'][0]['evidence_available'] is True
+    assert len(json.dumps(r2['items'][0], ensure_ascii=True).encode()) <= outputs.ACTION_SNAPSHOT_MAX_BYTES
+    assert lane not in (s2.get('action_review_scan', {}).get('page_tokens') or {})
+    if lane == 'reviewed':
+        assert s2['action_review_watermark'] == old_wm
+        assert s2['action_review_scan'] == {}
+    if named:
+        assert r2['named_original']['status'] == 'unavailable'
+        assert r2['named_original']['reason'] == 'research_ticket_projection_exceeds_budget'
+        assert r2['named_original']['ticket_id'] == tid_big
+        assert not any(i.get('named_original') for i in r2['items'])
+        assert r2['status'] == 'degraded'
+        assert s2['action_review_watermark'] == old_wm
+
+    r3, s3 = run_once('m3', 2)
+    assert r3['pages'][lane]['status'] == 'degraded'
+    assert s3['action_review_scan']['page_tokens'][lane] == next_tok
+    r4, s4 = run_once('m4', 3)
+    assert [i['ticket_id'] for i in r4['items']] == [tid_small]
+    if lane == 'reviewed':
+        assert s3['action_review_watermark'] == old_wm
+        assert s4['action_review_watermark'] == old_wm
+
+
+@pytest.mark.parametrize('other_lane_error', [False, True])
+def test_degraded_reviewed_tail_page_resets_pass_only_when_other_lanes_validated(
+        tmp_path, monkeypatch, other_lane_error):
+    """Tail-page degraded reviewed holds watermark; resets scan only if other lanes returned valid pages."""
+    from datetime import datetime, timezone
+    from services.consultation import meeting_outputs as outputs
+
+    monkeypatch.setenv('PANTHEON_RESEARCH_JWT_SECRET', 'test-action-secret-with-enough-length')
+    monkeypatch.setattr(meetings_mod, '_write_meeting_memory', lambda **kwargs: ([], None))
+    series = {'meeting_type': 'MT-1', 'subject_ref': 'pool:persona-alpha'}
+    old_wm = '2026-12-20T00:00:00Z'
+    out_tok = 'scope:rt-action-' + 'c' * 32
+    tid_big = 'rt-action-' + '9' * 32
+    t_big = {
+        'ticket_id': tid_big, 'action_id': tid_big, 'tenant_id': TENANT,
+        'owner': 'persona-alpha', 'assignee': 'persona-alpha',
+        'reviewer_id': 'consultation-svc', 'action_state': 'accepted',
+        'revision': 2, 'updated_at': '2026-12-27T10:00:00Z',
+        'meeting_action': {
+            'meeting_id': 'mtg-src-1', 'source_action_id': 'src-big',
+            'meeting_type': 'MT-1', 'subject_ref': 'pool:persona-alpha',
+            'assignee_kind': 'persona', 'deliverable': 'deliverable',
+            'acceptance_criterion': '核' * 1280, 'reviewer_id': 'consultation-svc',
+        },
+        'evidence_refs': [],
+        'lifecycle_history': [],
+    }
+
+    def transport(method, url, headers, body):
+        parsed = urllib.parse.urlsplit(url)
+        q = urllib.parse.parse_qs(parsed.query)
+        action_state = q['action_state'][0]
+        if 'returned' in action_state:
+            if other_lane_error:
+                return 503, {}
+            return 200, {'data': [], 'page_info': {'next_page_token': out_tok}}
+        if action_state == 'submitted':
+            return 200, {'data': [], 'page_info': {'next_page_token': None}}
+        return 200, {'data': [copy.deepcopy(t_big)], 'page_info': {'next_page_token': None}}
+
+    store = ConsultationStore(str(tmp_path / f'tail-deg-{other_lane_error}'))
+    store.put_meeting_schedule({
+        'tenant_id': TENANT, 'persona_id': 'persona-alpha', 'meeting_type': 'MT-1',
+        'meeting_series': series, 'action_review_watermark': old_wm,
+        'action_review_scan': {'started_at': '2026-12-27T00:00:00Z', 'page_tokens': {'outstanding': out_tok},
+                               'completed_lanes': [], 'evidence_failed': False},
+    })
+    monkeypatch.setattr(outputs, '_utc_now', lambda: datetime(2026, 12, 28, 0, 0, tzinfo=timezone.utc))
+    m: dict[str, Any] = {
+        'tenant_id': TENANT, 'meeting_id': 'm-tail-deg', 'meeting_code': 'MT-1',
+        'meeting_type': 'MT-1', 'meeting_series': series,
+        'topic': 'Tail degraded', 'chair_persona_id': 'persona-alpha',
+        'trace_id': 'tr-tail-deg', 'participants': [{'persona_id': 'persona-alpha', 'trading': True}],
+        'rounds': [], 'usage': {'calls': 0},
+        'synthesis': {'summary': 'S', 'outcome': 'completed_no_proposal', 'proposals': []},
+    }
+    meetings_mod._restore_action_review_state(store, m)
+    read = outputs.read_meeting_actions(m, transport=transport)
+    m.update(
+        prior_actions=read['items'],
+        prior_action_evidence=read['evidence'],
+        prior_actions_source={k: v for k, v in read.items() if k not in {'items', 'evidence'}},
+    )
+    meetings_mod._close_persona_meeting(
+        store=store, meeting=m, spec={'cadence': 'weekly'}, memory_url='unused',
+    )
+    sched = store.get_meeting_schedule(TENANT, 'persona-alpha', 'MT-1', meeting_series=series)
+    assert sched['action_review_watermark'] == old_wm
+    if other_lane_error:
+        assert sched['action_review_scan']['started_at'] == '2026-12-27T00:00:00Z'
+        assert sched['action_review_scan']['evidence_failed'] is True
+        assert sched['action_review_scan']['page_tokens'] == {'outstanding': out_tok}
+    else:
+        assert sched['action_review_scan']['started_at'] is None
+        assert sched['action_review_scan']['evidence_failed'] is False
+        assert sched['action_review_scan']['page_tokens'] == {'outstanding': out_tok}
+
+
+@pytest.mark.parametrize('failure_mode', ['http_503', 'foreign_tenant_receipt'])
+def test_whole_page_failure_never_advances_cursor_or_emits_unread_tickets(
+        tmp_path, monkeypatch, failure_mode):
+    """Whole-page transport or tenant receipt failures must not trust next_page_token."""
+    from services.consultation import meeting_outputs as outputs
+
+    monkeypatch.setenv('PANTHEON_RESEARCH_JWT_SECRET', 'test-action-secret-with-enough-length')
+    monkeypatch.setattr(meetings_mod, '_write_meeting_memory', lambda **kwargs: ([], None))
+    series = {'meeting_type': 'MT-1', 'subject_ref': 'pool:persona-alpha'}
+    old_wm = '2026-12-20T00:00:00Z'
+    prev_tok = 'scope:rt-action-' + 'a' * 32
+    bad_next_tok = 'scope:rt-action-' + 'b' * 32
+
+    def transport(method, url, headers, body):
+        parsed = urllib.parse.urlsplit(url)
+        q = urllib.parse.parse_qs(parsed.query)
+        if q['action_state'][0] != 'submitted':
+            return 200, {'data': [], 'page_info': {'next_page_token': None}}
+        if failure_mode == 'http_503':
+            return 503, {}
+        return 200, {
+            'data': [{
+                'ticket_id': 'rt-action-' + 'f' * 32, 'tenant_id': 'foreign-tenant',
+                'owner': 'persona-alpha', 'action_state': 'submitted', 'revision': 1,
+                'meeting_action': {**series, 'meeting_id': 'mtg-foreign', 'assignee_kind': 'persona'},
+            }],
+            'page_info': {'next_page_token': bad_next_tok},
+        }
+
+    store = ConsultationStore(str(tmp_path / f'whole-fail-{failure_mode}'))
+    store.put_meeting_schedule({
+        'tenant_id': TENANT, 'persona_id': 'persona-alpha', 'meeting_type': 'MT-1',
+        'meeting_series': series, 'action_review_watermark': old_wm,
+        'action_review_scan': {'started_at': '2026-12-27T00:00:00Z',
+                               'page_tokens': {'submitted': prev_tok},
+                               'completed_lanes': [], 'evidence_failed': False},
+    })
+    m: dict[str, Any] = {
+        'tenant_id': TENANT, 'meeting_id': 'm-whole-fail', 'meeting_code': 'MT-1',
+        'meeting_type': 'MT-1', 'meeting_series': series,
+        'topic': 'Whole page failure', 'chair_persona_id': 'persona-alpha',
+        'trace_id': 'tr-whole-fail', 'participants': [{'persona_id': 'persona-alpha', 'trading': True}],
+        'rounds': [], 'usage': {'calls': 0},
+        'synthesis': {'summary': 'S', 'outcome': 'completed_no_proposal', 'proposals': []},
+    }
+    meetings_mod._restore_action_review_state(store, m)
+    read = outputs.read_meeting_actions(m, transport=transport)
+    assert read['pages']['submitted']['status'] == 'unavailable'
+    assert 'unread_tickets' not in read['pages']['submitted']
+    assert 'next_page_token' not in read['pages']['submitted']
+    m.update(
+        prior_actions=read['items'],
+        prior_action_evidence=read['evidence'],
+        prior_actions_source={k: v for k, v in read.items() if k not in {'items', 'evidence'}},
+    )
+    meetings_mod._close_persona_meeting(
+        store=store, meeting=m, spec={'cadence': 'weekly'}, memory_url='unused',
+    )
+    sched = store.get_meeting_schedule(TENANT, 'persona-alpha', 'MT-1', meeting_series=series)
+    assert sched['action_review_watermark'] == old_wm
+    assert sched['action_review_scan']['page_tokens']['submitted'] == prev_tok

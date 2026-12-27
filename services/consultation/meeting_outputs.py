@@ -1905,7 +1905,12 @@ def _read_named_original(meeting: Mapping[str, Any], series: Mapping[str, Any], 
     elif expected is not None and ticket.get("revision") != expected:
         receipt.update(status="unavailable", reason="named_original_revision_changed")
     else:
-        snapshot = action_snapshot(ticket)
+        try:
+            snapshot = action_snapshot(ticket)
+        except Exception as exc:
+            reason = str(exc) if isinstance(exc, MeetingOutputRoutingError) else type(exc).__name__
+            receipt.update(status="unavailable", reason=reason)
+            return receipt
         snapshot["named_original"] = True
         receipt.update(status="ok", _snapshot=snapshot)
     return receipt
@@ -1972,16 +1977,37 @@ def read_meeting_actions(meeting: Mapping[str, Any], *, transport: HttpTransport
             next_token = info.get("next_page_token")
             if next_token is not None and (not isinstance(next_token, str) or not next_token or len(next_token) > 128):
                 raise MeetingOutputRoutingError("research_owner_invalid_continuation_token", status_code=502)
+            validated_tickets = [_ticket_receipt(raw, tenant, origin=series) for raw in rows]
             page_items = []
-            for raw in rows:
-                ticket = _ticket_receipt(raw, tenant, origin=series)
+            unread_tickets = []
+            for ticket in validated_tickets:
                 if (ticket["meeting_action"].get("meeting_id") != meeting.get("meeting_id")
                         and ticket["ticket_id"] != named_id):
-                    page_items.append(action_snapshot(ticket))
+                    try:
+                        page_items.append(action_snapshot(ticket))
+                    except MeetingOutputRoutingError as exc:
+                        if str(exc) != "research_ticket_projection_exceeds_budget":
+                            raise
+                        reason = str(exc)
+                        unread_tickets.append({
+                            "ticket_id": ticket["ticket_id"],
+                            "state": ticket["action_state"],
+                            "revision": ticket["revision"],
+                            "reason": reason,
+                        })
+                        failures.append(reason)
             items.extend(page_items)
-            pages[lane] = {"status": "ok", "next_page_token": info.get("next_page_token"),
-                           "has_more": bool(info.get("next_page_token")), "returned": len(page_items),
-                           "owner_query": query}
+            page_entry: dict[str, Any] = {
+                "status": "degraded" if unread_tickets else "ok",
+                "next_page_token": next_token,
+                "has_more": bool(next_token),
+                "returned": len(page_items),
+                "owner_query": query,
+            }
+            if unread_tickets:
+                page_entry["reason"] = unread_tickets[0]["reason"]
+                page_entry["unread_tickets"] = unread_tickets
+            pages[lane] = page_entry
         except Exception as exc:
             status_code = getattr(exc, "status_code", None)
             reason = str(exc) if isinstance(exc, MeetingOutputRoutingError) else type(exc).__name__
