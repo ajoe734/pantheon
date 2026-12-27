@@ -2238,3 +2238,78 @@ def test_check_return_feedback_research_artifact_http_get_budget_and_negatives()
     fails, unavailable = [], []
     maf.check_return_feedback({}, {}, [tampered_docs[TP]], SCOPE, fails, unavailable, fetch=fetch(tampered_docs))
     assert f"evidence_unresolved:{TID}:art-v3" in fails and unavailable == []
+
+
+@pytest.mark.parametrize("scenario", [
+    "valid", "foreign-return", "foreign-replacement", "duplicate-replacement", "duplicate-return",
+    "reorder", "overlap", "drop-request-and-reply", "other-owner", "not-sha256",
+    "wrong-revision", "last-approval", "current-duplicate", "different-actor",
+])
+def test_full_receipt_chain_replay_rejects_tenant_duplicate_order_and_revision_tampering(tmp_path, scenario):
+    bundle = json.loads(json.dumps(_resumed_human_replay_bundle()))
+    t = bundle["operator_responses"][TP]
+    h = t["lifecycle_history"]
+    first_receipt = t["historical_evidence_receipts"][0]
+    if scenario == "foreign-return":
+        h[4]["evidence_refs"][0]["tenant_id"] = "foreign"
+    elif scenario == "foreign-replacement":
+        h[7]["evidence_refs"][0]["tenant_id"] = "foreign"
+    elif scenario == "duplicate-replacement":
+        h[7]["evidence_refs"] *= 2
+    elif scenario == "duplicate-return":
+        h[4]["evidence_refs"] *= 2
+    elif scenario == "reorder":
+        h[3], h[4] = h[4], h[3]
+    elif scenario == "overlap":
+        h[2]["revision"] = first_receipt["revision"] = 3
+    elif scenario == "drop-request-and-reply":
+        del h[1:3]
+        t["historical_evidence_receipts"].remove(first_receipt)
+    elif scenario == "other-owner":
+        h[2]["accountable_owner"] = "other-owner"
+    elif scenario == "not-sha256":
+        h[2]["human_input"]["evidence_refs"][0]["checksum"] = first_receipt["checksum"] = "x"
+    elif scenario == "wrong-revision":
+        t["revision"] += 1
+    elif scenario == "last-approval":
+        h[8]["evidence_refs"][0]["tenant_id"] = "foreign"
+    elif scenario == "current-duplicate":
+        t["evidence_refs"] *= 2
+    elif scenario == "different-actor":
+        h[6]["transitioned_by"] = "wrong-actor"
+    proc = _run_maf_replay_cli(tmp_path, json.dumps(bundle))
+    result = json.loads(proc.stdout)
+    assert not result["verification_boundary"]["hosted_acceptance_claim"]
+    assert "Measured component result" not in proc.stdout
+    assert "Component report" not in proc.stdout
+    if scenario == "valid":
+        assert proc.returncode == 0 and result["passed"] is True
+        assert result["failed"] == [] and result["unavailable"] == []
+    else:
+        assert proc.returncode == 1 and result["passed"] is False and result["failed"], (scenario, result)
+
+
+def test_legacy_projection_without_tenant_id_still_passes_while_foreign_and_duplicate_fail(tmp_path):
+    base = json.loads(json.dumps(_resumed_human_replay_bundle()))
+    p1 = base["operator_responses"][PP]["data"]["persona_cycle"]
+    p1["observe_bundle"]["meeting_actions"]["runnable"][0]["prior_submission"]["evidence_refs"][0].pop("tenant_id")
+    p1["meeting_action_attempts"][0]["result"]["evidence_refs"][0].pop("tenant_id")
+    rpp = base["operator_responses"][RPP]["data"]["persona_cycle"]
+    rpp["observe_bundle"]["meeting_actions"]["verified_results"][0]["evidence_refs"][0].pop("tenant_id")
+    ok = _run_maf_replay_cli(tmp_path, json.dumps(base))
+    ok_out = json.loads(ok.stdout)
+    assert ok.returncode == 0 and ok_out["passed"] is True, ok_out
+
+    for label, mutate in (
+        ("prior_foreign", lambda b: b["operator_responses"][PP]["data"]["persona_cycle"]["observe_bundle"]["meeting_actions"]["runnable"][0]["prior_submission"]["evidence_refs"][0].__setitem__("tenant_id", "foreign")),
+        ("prior_duplicate", lambda b: b["operator_responses"][PP]["data"]["persona_cycle"]["observe_bundle"]["meeting_actions"]["runnable"][0]["prior_submission"].__setitem__("evidence_refs", b["operator_responses"][PP]["data"]["persona_cycle"]["observe_bundle"]["meeting_actions"]["runnable"][0]["prior_submission"]["evidence_refs"] * 2)),
+        ("attempt_foreign", lambda b: b["operator_responses"][PP]["data"]["persona_cycle"]["meeting_action_attempts"][0]["result"]["evidence_refs"][0].__setitem__("tenant_id", "foreign")),
+        ("attempt_duplicate", lambda b: b["operator_responses"][PP]["data"]["persona_cycle"]["meeting_action_attempts"][0]["result"].__setitem__("evidence_refs", b["operator_responses"][PP]["data"]["persona_cycle"]["meeting_action_attempts"][0]["result"]["evidence_refs"] * 2)),
+        ("result_foreign", lambda b: b["operator_responses"][RPP]["data"]["persona_cycle"]["observe_bundle"]["meeting_actions"]["verified_results"][0]["evidence_refs"][0].__setitem__("tenant_id", "foreign")),
+        ("result_duplicate", lambda b: b["operator_responses"][RPP]["data"]["persona_cycle"]["observe_bundle"]["meeting_actions"]["verified_results"][0].__setitem__("evidence_refs", b["operator_responses"][RPP]["data"]["persona_cycle"]["observe_bundle"]["meeting_actions"]["verified_results"][0]["evidence_refs"] * 2)),
+    ):
+        bad = json.loads(json.dumps(base))
+        mutate(bad)
+        res = _run_maf_replay_cli(tmp_path, json.dumps(bad))
+        out = json.loads(res.stdout)
+        assert res.returncode == 1 and out["passed"] is False and out["failed"], (label, out)
