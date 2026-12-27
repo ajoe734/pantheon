@@ -23,7 +23,7 @@
     "state_checked": "REVIEW",
     "head_sha": "a70d999b1fa9192b4d125c4912e809a45e005351",
     "merge_tree_conflicts": 0,
-    "combined_test_verification": "PENDING_UPDATE",
+    "combined_test_verification": "Materialized git merge-tree e20e8dc3e85f66b93e0647d87adebf75a3b94b2f (origin/pr-9399 @ a70d999b1fa9 + b9a037d813): 240 passed, 776 subtests passed in 29.74s (exit 0), including #9401 and PR-bound full CI waiting + live pre-merge checks.",
     "hunk_isolation": "Disjoint hunks in scripts/git/auto_integrator.py, scripts/git/test_auto_integrator.py (GitHubApiQuotaBudgetTests placed before MakeIntegratorTagLookupTests), and docs/operations/problem-register.md (line 1192 vs PR #9399 lines 1171, 1206)."
   },
   "measurement_tool_guarantees": {
@@ -508,9 +508,9 @@
       "python3 scripts/measure_github_api_usage.py --start-ts 2026-12-27T01:05:00Z --end-ts 2026-12-27T02:35:00Z --include-rate-limit --json -> exit 0, 0 persistent writes, credentials_logged=false",
       "python3 scripts/measure_github_api_usage.py --start-ts 2026-12-26T23:05:31Z --end-ts 2026-12-27T01:05:31Z --json -> exit 0",
       "python3 scripts/measure_github_api_usage.py --start-ts 2026-12-26T15:00:00Z --end-ts 2026-12-26T23:00:00Z --json -> exit 0",
-      "git diff --check origin/dev -> PENDING_UPDATE",
-      "git merge-tree --write-tree origin/pr-9399 HEAD -> PENDING_UPDATE",
-      "isolated merged PR #9399 + #9422 pytest -q scripts/git/test_auto_integrator.py -> PENDING_UPDATE"
+      "git diff --check origin/dev -> exit 0",
+      "git merge-tree --write-tree origin/pr-9399 HEAD -> e20e8dc3e85f66b93e0647d87adebf75a3b94b2f (exit 0, 0 conflicts)",
+      "isolated merged PR #9399 + #9422 pytest -q scripts/git/test_auto_integrator.py scripts/test_measure_github_api_usage.py scripts/test_run_auto_integrator.py scripts/test_auto_integrator_install.py -> 240 passed, 776 subtests passed in 29.74s (exit 0)"
     ]
   }
 }
