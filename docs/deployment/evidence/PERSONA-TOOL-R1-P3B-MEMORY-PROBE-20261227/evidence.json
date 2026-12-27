@@ -1,0 +1,152 @@
+{
+  "task_id": "PERSONA-TOOL-R1-P3B-MEMORY-PROBE-20261227",
+  "owner": "Antigravity",
+  "reviewer": "Codex2",
+  "review_independence": {
+    "independent": true,
+    "owner_family": "Antigravity",
+    "reviewer_family": "Codex"
+  },
+  "problem_register_class": "RC2 'Same persona tool chain (R1)' (docs/operations/problem-register.md existing P3 row L1536; continuing PERSONA-TOOL-P3-B-20261201 and PERSONA-TOOL-P02-EXPERIENCE-WIRING-20261221 #9112)",
+  "delivery_state": {
+    "source_verified": true,
+    "merged": false,
+    "deployed": false,
+    "accepted": false
+  },
+  "git_identity": {
+    "branch": "task/PERSONA-TOOL-R1-P3B-MEMORY-PROBE-20261227",
+    "base_ref": "origin/dev",
+    "base_commit": "bb119806bf753d6768a02de5cce6270425b2d23b"
+  },
+  "manifest_sync_required": false,
+  "runtime_budget": {
+    "new_services": 0,
+    "new_settings": 0,
+    "new_readers": 0,
+    "new_recurring_jobs": 0,
+    "new_persistent_writers": 0,
+    "new_storage_tables_files_queues_or_caches": 0,
+    "cache_mutations_during_probe": 0,
+    "note": "Read-only probe reuses existing GET routes and existing _select_http_reader_roles; _safe_http_get_json does not touch _LAST_READBACK_STATUS. limit is clamped to [1, 50]."
+  },
+  "hosted_incident_context": {
+    "date_utc": "2026-12-27",
+    "hosted_dev_fe_commit": "a8a3269cf207",
+    "hosted_dev_bff_commit": "1edac0310b65",
+    "observed_at_0120_0123_probe": {
+      "owner_get_statuses": [200, 200, 200],
+      "owner_experience_counts": [13, 11, 8],
+      "owner_experience_total": 32,
+      "memory_personal_and_institutional_statuses": [403, 403, 403, 403, 403, 403],
+      "cause": "probe_p3b_tool_experience hardcoded actor_roles=persona_memory_reader while production build_cycle_tool_experience_reader selects roles via _select_http_reader_roles matching verified JWT claims."
+    },
+    "observed_at_0121_cycle_reader": {
+      "statuses": [200, 200, 200],
+      "matched_source_event_ids": "32/32 private and disjoint across the 3 trading personas"
+    }
+  },
+  "reproduction_before_fix": {
+    "method": "Isolated local strict-JWT uvicorn instances of real create_persona_app and memory_main.app (PERSONA_AUTH_MODE=strict, PANTHEON_MEMORY_AUTH_MODE=strict, PANTHEON_MEMORY_AUTHZ_MODE=local, TemporaryDirectory stores, 2 delivered experiences on p-alpha, 0 on p-empty, split persona_session reader token and persona-svc writer token).",
+    "results": {
+      "cycle_reader_count": 2,
+      "probe_cycle_token": {
+        "ok": false,
+        "owner_count": 2,
+        "memory_count": 0,
+        "independent_memory_readback_ok": false,
+        "zero_institutional_leakage": false,
+        "all_entries_persona_private": true
+      },
+      "probe_empty_reader_token": {
+        "ok": true,
+        "owner_count": 0,
+        "memory_count": 0,
+        "defect": "vacuous pass on empty owner and empty Memory responses"
+      },
+      "probe_cross_persona_500": {
+        "ok": true,
+        "cross_persona_recall_denied": true,
+        "defect": "HTTP 500 treated as isolation denial proof"
+      }
+    }
+  },
+  "changes": {
+    "services/persona/tool_experience.py": [
+      "Added shared _build_memory_retrieve_url_and_roles() reusing _select_http_reader_roles() and _jwt_sub_hint() with limit clamped to [1, 50], shared by both read_canonical_tool_experiences_http() and probe_p3b_tool_experience().",
+      "Added _validate_memory_retrieve_hits() with optional strict_hit_type (kept False in read_canonical_tool_experiences_http for full backward compatibility; True in probe_p3b_tool_experience to fail closed on misrouted hit types).",
+      "Added _safe_http_get_json() and _http_get_memory_retrieve() with zero process-local cache mutations and fail-closed handling for HTTPError, TimeoutError, http.client.HTTPException (incl. IncompleteRead), URLError/OSError, empty body, and malformed JSON.",
+      "Updated _jwt_roles_hint() to fall back to singular JWT 'role' claim when 'roles' is absent (matching services/runtime_auth_inbound.py _DEFAULT_ROLE_CLAIMS; hint only, never used for trust).",
+      "Updated probe_p3b_tool_experience() with optional memory_reader_actor_roles and limit parameters, strict owner response and memory_receipt validation (_is_valid_owner_delivered_receipt), strict private Memory entry validation (_is_valid_private_tool_experience_entry), non-empty owner-to-Memory receipt cross-verification with bounded-window and saturated-outbox handling, strict institutional leakage check, strict privacy_clean requiring all 3 GETs ok, cross-persona check requiring exact HTTP 403 memory_retrieve_unauthorized/persona_scope_mismatch (rejecting 500/503/401/200/timeout/governance_authz_unavailable/wrong-role-403), and anonymous diagnostic fields (memory_reader_roles, memory_limit, counts, memory_window_truncated, http_statuses, errors).",
+      "Updated main() CLI with optional --memory-reader-actor-roles and --limit, and caught http.client.HTTPException."
+    ],
+    "services/persona/test_tool_experience.py": [
+      "Added test_p3b_probe_matches_cycle_reader_roles_and_rejects_unauthorized_principals covering strict-JWT real Persona + Memory parity between build_cycle_tool_experience_reader and probe_p3b_tool_experience (persona_session with and without other_persona_token, singular 'role' claim, dedicated persona_memory_reader), CLI pass/fail, secret/summary non-leakage, and fail-closed negatives (write-only persona-svc, admin role override, mismatched actor_id, consultation_session default and explicit, wrong tenant, missing token, same other_persona_id, dedicated_reader_token without persona_session cross token).",
+      "Added test_p3b_probe_receipt_cross_verification_bounded_window_and_fail_closed_negatives covering real Persona + Memory bounded-window truncation (4 delivered, limit=2), empty sets, pending-only rows, omitted and mismatched memory_receipts, missing delivered event in unsaturated window, extra unrelated Memory entry under cap=40, saturated outbox (count=40) with limit=2 (1 match vs 0 matches), wrong tenant_id/committee relevance_scope, institutional leakage (matching event id, experience_kind, mislabelled persona hit), cross-persona errors (500, 503, 401, 200 empty, 403 governance_authz_unavailable, timeout), and malformed/empty/truncated/timeout responses across owner/mem/inst."
+    ],
+    "docs/operations/problem-register.md": [
+      "Appended 2026-12-27 hosted dev instance and PERSONA-TOOL-R1-P3B-MEMORY-PROBE-20261227 repair summary to existing R1 P3 row (L1536); no new row or work package created."
+    ],
+    "forbidden_files_untouched": [
+      "docs/operations/storage-manifest.json",
+      "services/memory/*",
+      "services/governance/*",
+      "services/persona/persona_cycle_controller.py",
+      "services/control-plane/persona/main.py",
+      "docker-compose.yml",
+      "scripts/issue_dev_paper_principals.py"
+    ]
+  },
+  "validation": {
+    "commands": [
+      {
+        "command": ".venv-pantheon/bin/python3 -m pytest -q services/persona/test_tool_experience.py",
+        "exit_code": 0,
+        "result": "21 passed in 86.94s (0:01:26)"
+      },
+      {
+        "command": ".venv-pantheon/bin/python3 -m pytest -q services/memory/test_memory_authz_persona_read.py services/memory/test_main.py services/memory/test_persona_memory_store.py services/memory/test_search_retrieval.py",
+        "exit_code": 0,
+        "result": "89 passed, 1 warning, 2 subtests passed in 24.74s"
+      },
+      {
+        "command": ".venv-pantheon/bin/python3 -m pytest -q services/persona/test_persona_cycle_controller.py services/persona/test_cron_ooda_closure.py services/control-plane/persona/test_main.py",
+        "exit_code": 0,
+        "result": "249 passed, 5 warnings, 3 subtests passed in 380.46s (0:06:20)"
+      },
+      {
+        "command": ".venv-pantheon/bin/python3 scripts/check_storage_manifest.py && .venv-pantheon/bin/python3 scripts/ci_test_inventory.py check && .venv-pantheon/bin/python3 scripts/check_test_wall_clock.py check",
+        "exit_code": 0,
+        "result": "storage_manifest passed (entries=406, bounded=53, unbounded=17, unreviewed=336, waivers=4, failures=[]); test inventory ok; test wall-clock check: ok"
+      },
+      {
+        "command": ".venv-pantheon/bin/python3 scripts/ci_stage0.py validate && git diff --check origin/dev",
+        "exit_code": 0,
+        "result": "target_count=22 valid; diff --check clean"
+      }
+    ]
+  },
+  "rollback_and_cleanup": {
+    "rollback": "Revert the single task PR commit on dev; no database migration, persistent data change, config change, or credential change is involved.",
+    "cleanup": "All local tests used isolated TemporaryDirectory stores and ephemeral loopback uvicorn/HTTPServer instances torn down after each test. Zero hosted dev state was touched."
+  },
+  "residual_findings": [
+    {
+      "id": "RES-P3B-PROBE-001",
+      "category": "ttl_expiration_parity",
+      "severity": "low",
+      "status": "open_followup",
+      "register_class": "RC2",
+      "summary": "list_experiences() in services/persona/tool_experience.py does not filter outbox rows whose 90-day TTL (expires_at) has elapsed, whereas Memory retrieve filters them via archive_expired(). If an expired delivered row remains in the outbox below the 40-entry cap, owner_memory_receipt_cross_verified will fail closed."
+    },
+    {
+      "id": "RES-P3B-PROBE-002",
+      "category": "hosted_post_deploy_acceptance",
+      "severity": "delivery_state",
+      "status": "open_post_merge",
+      "register_class": "RC2",
+      "summary": "Delivery state remains source_verified only (merged=false, deployed=false, accepted=false) pending Codex2 cross-family review, CI, merge, hosted dev deploy, and coordinator read-only rerun on the exact FE/BFF pair."
+    }
+  ],
+  "hosted_followup": "After merge and hosted dev deployment, coordinator reruns official read-only services.persona.tool_experience.probe_p3b_tool_experience on the exact FE/BFF pair and compares anonymous counts/source_event_ids against build_cycle_tool_experience_reader across the 3 enrolled trading personas (zero credential or authorization changes)."
+}
