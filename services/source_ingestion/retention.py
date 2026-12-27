@@ -510,15 +510,14 @@ class RetentionSweeper:
             doomed = self._plan_components(out, today, pin_dates, pin_runs)
             if not real:
                 return
-            cut: set[Path] = set()
             if not out.get("blocked"):
                 if not override and out.get("delete_share", 0.0) > MAX_DELETE_SHARE:
                     out["refused"] = (f"would delete {out['delete_share']:.1%} of the store in one run, over the stated "
                                       f"limit {MAX_DELETE_SHARE:.0%}; set {ALLOW_LARGE_ENV}=1 to override")
                     report["status"] = "partial" if report["status"] == "completed" else report["status"]
                 else:
-                    cut = self._apply_components(doomed, out)
-            self._restore_components(cut)
+                    self._apply_components(doomed, out)
+            self._restore_components()
             if "pins_lost" in out:
                 raise _PinsLost(out.pop("pins_lost"))
 
@@ -591,7 +590,8 @@ class RetentionSweeper:
                 days = _bundle_days(path)
                 if days is None or name.removeprefix("bundle-") in pin_runs:
                     return True
-                if not interrupted and not components_store.sealed_component_cache(path):
+                if (not interrupted and not (path / components_store.VOLUME_COMPONENTS_PARTLY_PRUNED).is_file()
+                        and not components_store.sealed_component_cache(path)):
                     return True
                 days = days or {path.parent.name.removeprefix("date=")}
             else:
@@ -613,26 +613,23 @@ class RetentionSweeper:
         except OSError:
             return True
 
-    def _restore_components(self, cut: set[Path] = frozenset()) -> None:
-        """Name back every renamed copy that is still whole, except those this run removed files of.
+    def _restore_components(self) -> None:
+        """Return the original name to every renamed copy still needed, also by a killed run."""
+        cited: list[frozenset[str] | None] = []
 
-        Call under the store lock; nothing is deleted. This covers a delete stopped or blocked before
-        its first unlink, also by a killed run. A cached bundle proves it with its receipt; every file
-        left in a partition is whole.
-        """
-        for copy in components_store.volume_component_leftovers(self.keyed_root):
-            if copy in cut:
-                continue
-            name = copy.name.removeprefix(components_store.VOLUME_COMPONENTS_PRUNING_PREFIX)
-            path = copy.with_name(name)
-            if path.exists():
-                continue
-            if name.startswith("bundle-"):
-                whole = components_store.sealed_component_cache(copy)
-            else:
-                whole = all(_sealed_run_file(file) for file in copy.iterdir())
-            if whole:
-                copy.rename(path)
+        def referenced(copy: Path) -> bool:
+            if not cited:
+                cited.append(self._cited_caches())
+            if self._cache_cited(copy, cited[0]):
+                return True
+            try:
+                pins = self.pin_source.read() if self.pin_source is not None else None
+            except PinSourceUnavailable:
+                return False
+            run = copy.name.removeprefix(components_store.VOLUME_COMPONENTS_PRUNING_PREFIX).removeprefix("bundle-")
+            return pins is not None and (run in pins.run_ids or bool((_bundle_days(copy) or set()) & pins.trade_dates))
+
+        components_store.restore_component_leftovers(self.keyed_root, referenced)
 
     def _plan_components(self, out: dict[str, Any], today: str, pin_dates: frozenset[str],
                          pin_runs: frozenset[str]) -> list[Path]:
@@ -664,16 +661,16 @@ class RetentionSweeper:
         cited = self._cited_caches(ignore=[p for p in doomed if not _is_cache(p)])
         if cited is None:
             out["caches_kept"] = "references_unreadable: a stored run file cannot be read"
-        doomed = sorted((p for p in doomed if not self._cache_cited(p, cited)), key=_is_cache)
+        # Raw partitions before normalized ones: a delete stopped between them leaves the readable rows.
+        doomed = sorted((p for p in doomed if not self._cache_cited(p, cited)),
+                        key=lambda p: (_is_cache(p), p.parent.parent.name == "normalized"))
         items = len(partitions) + len(bundles) + len(leftovers)
         out.update(kept_past_retention=len(old) - len(doomed), would_delete_partitions=len(doomed),
                    would_delete_bytes=sum(components_store.tree_size(p) for p in doomed),
                    delete_share=(len(doomed) / items) if items else 0.0)
         return doomed
 
-    def _apply_components(self, doomed: list[Path], out: dict[str, Any]) -> set[Path]:
-        """Delete ``doomed``; the returned copies lost files but are still there."""
-        cut: set[Path] = set()
+    def _apply_components(self, doomed: list[Path], out: dict[str, Any]) -> None:
         root = self.keyed_root
         cutoff = str(out["cutoff"])
         prefix = components_store.VOLUME_COMPONENTS_PRUNING_PREFIX
@@ -705,7 +702,6 @@ class RetentionSweeper:
             finally:
                 left = components_store.tree_size(target) if target.exists() else size
                 if target.exists() and left != size:
-                    cut.add(target)
                     out["deleted_bytes"] += size - left
             if not removed:
                 out["kept_at_delete"] = out.get("kept_at_delete", 0) + 1
@@ -715,7 +711,6 @@ class RetentionSweeper:
             if "bundle-" in target.name and not any(target.parent.iterdir()):
                 target.parent.rmdir()
         out.update(components_store.volume_components_usage(root))
-        return cut
 
     # ----- report ------------------------------------------------------------------------------------
     def _fill_plan_report(self, stores: dict[str, Any], bars: dict[str, Any] | None, snap: dict[str, Any] | None,

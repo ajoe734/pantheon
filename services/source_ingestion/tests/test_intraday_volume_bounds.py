@@ -6,6 +6,7 @@
 
 from __future__ import annotations
 
+import gc
 import json
 from dataclasses import replace
 from datetime import datetime, timezone
@@ -454,3 +455,135 @@ def test_the_scheduler_acknowledges_a_capacity_refusal_and_replays_it_later(tmp_
     done, health = tick()
     assert done.run.raw_count == 4 and done.watermark.value.endswith("volume-components-20261222T100000Z")
     assert tick()[1] == "healthy"
+
+
+# ---- source consistency: the digest, the item id and the raw response all have to agree ------------
+
+
+def _component_bundle(host: Path) -> Path:
+    (path,) = (host / "bundles").rglob("volume-components-20261222T100000Z")
+    return path
+
+
+def _alter_row(bundle: Path, change: dict, *, legacy: bool) -> None:
+    """Change the published 2330 odd-lot row only; ``legacy`` drops the digest older bundles lack."""
+    items = bundle / "items.jsonl"
+    rows = [json.loads(line) for line in items.read_text(encoding="utf-8").splitlines()]
+    next(r for r in rows if r["symbol"] == "2330" and r["category"] == "intraday_odd").update(change)
+    items.write_text("".join(json.dumps(r, sort_keys=True, ensure_ascii=False) + "\n" for r in rows), encoding="utf-8")
+    manifest = json.loads((bundle / "manifest.json").read_text(encoding="utf-8"))
+    if legacy:
+        manifest.pop("items_sha256", None)
+    (bundle / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
+
+
+@pytest.mark.parametrize("legacy, change, reason", [
+    (False, {"volume": 42}, "items_sha256"),
+    (True, {"volume": 42}, "raw response"),
+    (True, {"market": "TPEX"}, "raw response"),
+    (True, {"symbol": "9999"}, "item id"),  # would otherwise drop out of the symbol filter unseen
+])
+def test_an_altered_items_row_is_neither_published_nor_acknowledged(tmp_path, monkeypatch, legacy, change, reason):
+    root, host, adapter, cursor = _setup_after_price(tmp_path, monkeypatch)
+    _alter_row(_component_bundle(host), change, legacy=legacy)
+
+    with pytest.raises(SourceEvidenceError, match=reason):
+        _deliver(adapter, root, cursor=cursor, run="components-1")
+
+    assert not _lines(root, "normalized") and not _lines(root, "raw")
+    assert not _cache_dirs(root)
+
+
+# ---- unstored cached rows stay visible -------------------------------------------------------------
+
+
+@pytest.mark.parametrize("queue", [600, 0])
+def test_cached_rows_the_shrunk_list_leaves_unstored_stay_degraded_until_sealed(tmp_path, monkeypatch, queue):
+    monkeypatch.setattr(collector_bundle, "VOLUME_COMPONENTS_MAX_DEFERRED", queue)
+    root, host, adapter, cursor = _setup_after_price(tmp_path, monkeypatch)
+    with deferred_collector_acknowledgement():
+        assert len(adapter.pull(cursor=cursor).records) == 8  # cached, stopped before write_run
+    del adapter
+    gc.collect()
+
+    adapter = _adapter(host, root)
+    monkeypatch.setenv(ENV, "2330.TWSE")
+    first = _deliver(adapter, root, cursor=cursor, run="shrunk")
+    _publish_price_again(host)
+    price = _deliver(adapter, root, cursor=first.next_cursor, run="price-2")
+    idle = [_deliver(adapter, root, cursor=price.next_cursor, run=f"idle-{i}") for i in (1, 2)]
+
+    assert len(first.records) == 4 and price.records and price.next_cursor != first.next_cursor
+    for pull in (first, price, *idle):
+        assert pull.observed["health_state"] == "degraded"
+        assert "collector_volume_components_rows_unstored:1" in pull.observed["reasons"]
+
+    monkeypatch.setenv(ENV, "2330.TWSE,0050.TWSE")
+    _deliver(adapter, root, cursor=price.next_cursor, run="restored")
+    (cache,) = _cache_dirs(root)
+    assert collector_bundle.sealed_component_cache(cache) and _stored(root) == _expected("0050", "2330")
+    assert _deliver(adapter, root, cursor=price.next_cursor, run="settled").observed["health_state"] == "healthy"
+
+
+def _publish_price_again(host: Path) -> None:
+    """A later complete price run, so a price pull follows the consumed components bundle."""
+    bundle, config, reports = _collector_modules()
+    (first,) = [p for p in (host / "bundles").rglob("manifest.json") if p.parent.name == PRICE_RUN]
+    policy = config.load_collector_config(config.DEFAULT_POLICY_PATH, env={}).get_source(reports.SOURCE)
+    spider, transport, _ = reports.make_spider({})
+    fields = ["證券代號", "證券名稱", "成交股數", "開盤價", "最高價", "最低價", "收盤價"]
+    table = {"fields": fields, "data": [["2330", "台積電", "23,081,444", "2,145", "2,180", "2,135", "2,150"]]}
+    transport.register(spider.build_date_url(reports.DAY),
+                       json.dumps({"stat": "OK", "date": "20261222", "tables": [table]}))
+    bundle.BundleWriter(host, policies={reports.SOURCE: policy}).write_bundle(
+        policy=policy, run_id=PRICE_RUN + "-later", items=spider.collect(dates=(reports.DAY,), fetched_at=PRICE_AT),
+        started_at="2026-12-22T10:30:00Z", finished_at="2026-12-22T10:30:00Z")
+    _host_status(host, last_run_id=PRICE_RUN + "-later", last_run_at="2026-12-22T10:30:00Z")
+
+
+# ---- consumed bundles are read again within one bounded budget -------------------------------------
+
+
+class _ClockedTransport(LocalDirectoryBundleTransport):
+    """Every read of a components file takes one second of a fixed clock."""
+
+    def __init__(self, host: Path, clock: list[float]):
+        super().__init__(host)
+        self.clock, self.component_reads = clock, []
+
+    def read(self, relative_path: str, *, max_bytes: int) -> bytes:
+        if "volume-components" in relative_path:
+            self.clock[0] += 1.0
+            self.component_reads.append(relative_path)
+        return super().read(relative_path, max_bytes=max_bytes)
+
+
+def test_consumed_bundles_without_listed_rows_are_reread_in_bounded_steps_once(tmp_path, monkeypatch):
+    root, host, adapter, cursor = _setup_after_price(tmp_path, monkeypatch, "9999.TWSE")
+    for minute in range(1, 19):
+        _publish_components(host, _items(), run_id=f"volume-components-20261222T10{minute:02d}00Z")
+    _host_status(host)
+    cursor = _deliver(adapter, root, cursor=cursor, run="consume").next_cursor
+    collector_bundle._COMPONENT_ROWS.clear()  # as after a restart
+    collector_bundle._METADATA_CACHE.clear()
+
+    clock = [0.0]
+    monkeypatch.setattr(collector_bundle.time, "monotonic", lambda: clock[0])
+    transport = _ClockedTransport(host, clock)
+    adapter = replace(adapter, transport=transport, read_budget_seconds=15)
+    reads = []
+    for i in range(6):
+        if i == 0:
+            _publish_price_again(host)
+        transport.component_reads = []
+        collector_bundle._METADATA_CACHE.clear()  # only the judged rows may spare a read
+        result = _deliver(adapter, root, cursor=cursor, run=f"pull-{i}")
+        if i == 0:
+            assert result.records  # the price run is not held back
+        cursor = result.next_cursor
+        reads.append(len(transport.component_reads))
+
+    per_pull = 2 * collector_bundle.VOLUME_COMPONENTS_MAX_REREADS
+    # Two more reads: the newest consumed bundle is the boundary an idle pull re-verifies.
+    assert max(reads) <= per_pull + 2, reads
+    assert reads[-1] <= 2 and result.observed["health_state"] == "healthy", reads

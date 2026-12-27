@@ -1079,3 +1079,63 @@ def test_an_unqueued_refusal_stays_visible_while_prices_flow(tmp_path, monkeypat
     assert price.records and price.next_cursor != cursor
     assert [p.observed["health_state"] for p in pulls] == ["degraded", "degraded"]
     assert volume_components_usage(root)["total_bytes"] == full
+
+
+# ---- a stopped delete never costs a later writer or a new pin its evidence paths -------------------
+
+
+def _evidence_paths(root: Path) -> list[Path]:
+    """The exact raw and normalized files stored now; each must still be a file at this path later."""
+    return [p for layer in (f"raw/{CONNECTOR}/{DATASET}", f"normalized/{DATASET}")
+            for p in sorted(root.glob(f"{layer}/date=*/ingest-pinned.jsonl*"))]
+
+
+@pytest.mark.parametrize("layer", [f"raw/{CONNECTOR}/{DATASET}", f"normalized/{DATASET}"])
+def test_a_replay_before_the_next_sweep_restores_the_renamed_partition_first(tmp_path, monkeypatch, layer):
+    env = Env(tmp_path)
+    root, host, adapter, cursor = _setup_after_price(tmp_path, monkeypatch)
+    cursor = _deliver(adapter, root, cursor=cursor, run="ingest-pinned").next_cursor
+    paths = _evidence_paths(root)
+    assert len(paths) == 2
+    partition = root / layer / "date=2026-12-22"
+    partition.rename(partition.with_name(cb.VOLUME_COMPONENTS_PRUNING_PREFIX + partition.name))
+    env.pin(ingest_run_id="ingest-pinned")
+
+    _publish_components(host, _items(), run_id=LATER)
+    _host_status(host)
+    replay = _deliver(adapter, root, cursor=cursor, run="replay")
+
+    assert not replay.records and all(path.is_file() for path in paths)
+    assert not list(root.rglob("*.damaged")) and len(_stored(root)) == 8
+
+
+def test_a_pin_after_the_first_file_of_a_partition_brings_the_rest_back(env, monkeypatch):
+    partition = [_run_files(env.root, OLD, run) for run in ("run-a", "run-b")][0][0]  # raw goes first
+    unlink = Path.unlink
+
+    def pinned_after_the_first(path, *args, **kwargs):
+        unlink(path, *args, **kwargs)
+        if path.name == "run-a.jsonl":
+            env.pin(ingest_run_id="run-b")
+
+    monkeypatch.setattr(Path, "unlink", pinned_after_the_first)
+    env.run()
+
+    assert not (partition / "run-a.jsonl").exists() and (partition / "run-b.jsonl").is_file()
+
+
+def test_a_partly_removed_cache_named_by_a_pin_returns_and_is_removable_again(env):
+    cache = _bundle(env.root, OLD, days=(OLD, BEFORE))
+    _bundle(env.root, CUTOFF)
+    renamed = cache.with_name(cb.VOLUME_COMPONENTS_PRUNING_PREFIX + cache.name)
+    cache.rename(renamed)
+    (renamed / f"twse-volume-component-{OLD}-2330-block.json").unlink()
+    kept = cache / f"twse-volume-component-{BEFORE}-2330-block.json"
+    env.pin(ingest_run_id=cache.name.removeprefix("bundle-"))
+
+    env.run()
+    assert kept.is_file()
+
+    env.pin(note="nothing pinned")
+    env.run()
+    assert not cache.exists() and not renamed.exists()

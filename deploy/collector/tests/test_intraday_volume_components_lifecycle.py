@@ -728,3 +728,21 @@ def test_prune_keeps_and_reports_components_whose_items_are_lost(tmp_path, test_
 
     assert result.damaged == [bundle] and result.removed == [] and bundle.is_dir()
     assert index(host) == listed
+
+
+@pytest.mark.parametrize("field, value", [("market", "TPEX"), ("volume", 42)])
+def test_recovery_never_indexes_a_row_that_differs_from_its_digest_or_raw(tmp_path, test_hasher, monkeypatch,
+                                                                          field, value):
+    host, _, runner = setup(tmp_path, test_hasher)
+    with monkeypatch.context() as patch:
+        patch.setattr(BundleWriter, "_update_index", _index_fails)
+        capture(runner, "18:00")
+    (bundle,) = bundle_dirs(host)
+    lines = (bundle / "items.jsonl").read_text(encoding="utf-8").splitlines()
+    first = {**json.loads(lines[0]), field: value}
+    (bundle / "items.jsonl").write_text("\n".join([json.dumps(first), *lines[1:]]) + "\n", encoding="utf-8")
+
+    outcome = capture(runner, "18:20")
+
+    assert outcome == "failed:BundleIntegrityError" and bundle.is_dir()
+    assert not (host / "bundles" / "index.json").exists() or RUN_ID not in index(host)

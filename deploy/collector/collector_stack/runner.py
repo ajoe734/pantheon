@@ -27,6 +27,7 @@ from .bundle import (
     _atomic_write_json,
     utc_iso,
     verify_bundle_directory,
+    _verifies,
 )
 from .config import CollectorConfig, CollectorConfigError, SourceFetchPolicy
 from .fetchers import FetchAccessBlockedError, FetchBackendUnavailableError, FetchTransport, LiveScraplingTransport
@@ -1263,6 +1264,8 @@ def _verify_daily_component_bundle(bundle_dir: Path, run_id: str, trade_date: st
     """The manifest, when the stored bundle is this day's complete run: every row present and equal to its raw."""
     try:
         manifest = verify_bundle_directory(bundle_dir)
+        if not _verifies(bundle_dir):  # items_sha256 and every source column against its raw response
+            raise BundleIntegrityError("items.jsonl differs from its digest or raw responses")
         lines = (bundle_dir / "items.jsonl").read_text(encoding="utf-8").splitlines()
         rows = {row["id"]: row for row in map(json.loads, lines)}
         ids = [item["item_id"] for item in manifest["items"]]
