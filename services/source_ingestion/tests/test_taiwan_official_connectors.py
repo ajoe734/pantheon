@@ -2612,11 +2612,11 @@ def test_recorded_chip_profiles_dispatch_existing_adapters_and_store_raw_values(
     from datetime import datetime as _dt
     from services.source_ingestion.connectors import taiwan_official as tw
 
-    # One second before MI_MARGN publishes the 12/28 session: a second clock read could cross the boundary.
+    # One second before MI_MARGN starts rebuilding for 12/28: a second clock read could cross the boundary.
     class PinnedClock(_dt):
         @classmethod
         def now(cls, tz=None):
-            return _dt.fromisoformat('2026-12-29T05:39:59+08:00').astimezone(tz)
+            return _dt.fromisoformat('2026-12-29T05:23:15+08:00').astimezone(tz)
 
     monkeypatch.setattr(tw, 'datetime', PinnedClock)
     evidence = json.loads((Path(__file__).parents[3] / 'docs/deployment/evidence/REGIME-DATA-TW-CHIP-SCHEDULE-20261114/evidence.json').read_text())

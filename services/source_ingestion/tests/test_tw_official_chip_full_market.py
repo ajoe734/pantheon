@@ -81,12 +81,21 @@ def test_twse_margin_rows_without_date_get_published_session_not_fetch_date() ->
     assert records[0].metadata["date"] == "2026-11-19"
 
 
+def test_dateless_margin_rows_fetched_inside_rebuild_window_are_refused() -> None:
+    for fetched_at in ("2026-12-29T05:23:16+08:00", "2026-12-29T05:39:59+08:00"):
+        with pytest.raises(SourceEvidenceError, match="rebuild window"):
+            _adapter(TWSE_MARGIN).records_from_payload(
+                "tw_margin_short_balance", "TWSE", _margin_rows(1),
+                fetch_time=datetime.fromisoformat(fetched_at), trace_id="t",
+            )
+
+
 @pytest.mark.parametrize(
     ("fetched_at", "session"),
     [
         ("2026-12-25T12:00:00+08:00", "2026-12-24"),  # weekday market holiday
         ("2026-12-27T12:00:00+08:00", "2026-12-24"),  # weekend after the holiday
-        ("2026-12-29T05:39:59+08:00", "2026-12-24"),  # just before MI_MARGN publishes 12/28
+        ("2026-12-29T05:23:15+08:00", "2026-12-24"),  # before MI_MARGN starts rebuilding for 12/28
         ("2026-12-29T05:40:00+08:00", "2026-12-28"),  # publication time
     ],
 )

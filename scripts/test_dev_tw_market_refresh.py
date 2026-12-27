@@ -1561,8 +1561,14 @@ def test_preflight_calendar_pin_and_equity_admission_stay_enforced():
     now = datetime.fromisoformat("2026-11-13T00:39:00+00:00")
     snap = _preflight_snapshot()
     snap["calendar_evidence"]["checksum"] = "0" * 64
+    # An unusable snapshot calendar is never a pass: the pinned governed calendar decides instead.
     res = _run_preflight_script(False, now, snap, profile=CHIP_PROFILES[0])
-    assert (res["status"], res["reason"]) == ("proceed", "calendar_evidence_refresh_needed")
+    assert (res["status"], res["reason"], res["session_date"]) == ("proceed", "dataset_missing", "2026-11-12")
+    uncovered = datetime.fromisoformat("2028-06-15T08:25:00+08:00")
+    for forced in (False, True):
+        for evidence in (snap, None):
+            res = _run_preflight_script(forced, uncovered, evidence, profile=CHIP_PROFILES[0])
+            assert (res["status"], res["reason"]) == ("error", "calendar_evidence_missing")
     snap = _preflight_snapshot()
     snap["lineage"] = {"connector_ids": ["unofficial"]}
     res = _run_preflight_script(False, now, snap)
@@ -7278,7 +7284,8 @@ def _chip_readback_record(
         prov.update(prov_extra)
     freshness: dict[str, Any] = {
         "last_success_at": observed_at,
-        "latest_receipt": {"ingest_run_id": f"run-{session}", "finished_at": observed_at},
+        "latest_receipt": {"ingest_run_id": f"run-{session}", "finished_at": observed_at,
+                           "normalized_count": meta["provider_listed_count"]},
         "source_timestamp_status": "valid",
         "status": "fresh",
     }
@@ -7372,7 +7379,7 @@ def test_chip_nontrading_day_catchup_dec24_through_weekend_all_profiles(
 @pytest.mark.parametrize(
     ("cid", "ds", "prefix", "schema_hash", "venue", "now_taipei"),
     [
-        ("tw-official-twse-margin-balances", "tw_margin_short_balance", "tw-official", "tw_margin_short_balance.v1", "TWSE", "2026-12-25T05:30:00+08:00"),
+        ("tw-official-twse-margin-balances", "tw_margin_short_balance", "tw-official", "tw_margin_short_balance.v1", "TWSE", "2026-12-25T05:00:00+08:00"),
         ("tw-taifex-tx-daily", "taifex_tx_daily", "tw-taifex", "tw_taifex_tx_daily.v1", "TAIFEX", "2026-12-25T06:40:00+08:00"),
         ("tw-taifex-futures-options-chip", "taifex_ssf_contracts", "tw-taifex", "tw_taifex_ssf_contracts.v1", "TAIFEX", "2026-12-25T06:49:00+08:00"),
     ],
@@ -7385,6 +7392,59 @@ def test_chip_nontrading_day_prepublication_cutoff_skips_without_fetch(
     rb_1223 = _chip_readback_record(cid, ds, prefix, schema_hash, venue, "2026-12-23", observed_at="2026-12-24T00:25:00Z")
     res = _run_preflight_script(False, dt, snap, profile=(cid, ds), readback=rb_1223)
     assert (res["status"], res["reason"], res["session_date"]) == ("skipped", "holiday", "2026-12-23")
+
+
+_FULL_MARKET_PROFILES = [p for p in _ALL_CATCHUP_CHIP_PROFILES if p[0] in {
+    "tw-official-twse-margin-balances", "tw-official-tpex-margin-balances", "tw-official-tpex-institutional-flow"}]
+
+
+@pytest.mark.parametrize("cid,ds,prefix,schema_hash,venue", _FULL_MARKET_PROFILES)
+@pytest.mark.parametrize(
+    ("receipt_extra", "listed", "complete"),
+    [
+        ({"normalized_count": 1}, 1321, False),
+        ({"normalized_count": 1320}, 1321, False),
+        ({"normalized_count": 1321}, 1321, True),
+        ({"normalized_count": None}, 1321, False),
+        ({"normalized_count": 1321}, None, False),
+        ({"normalized_count": 1321, "ingest_run_id": "run-other"}, 1321, False),
+    ],
+)
+def test_full_market_skip_requires_same_run_complete_coverage(
+    cid: str, ds: str, prefix: str, schema_hash: str, venue: str,
+    receipt_extra: dict[str, Any], listed: int | None, complete: bool,
+) -> None:
+    observed = "2026-12-25T00:25:00Z"
+    receipt = {"ingest_run_id": "run-2026-12-24", "finished_at": observed, **receipt_extra}
+    rb = _chip_readback_record(
+        cid, ds, prefix, schema_hash, venue, "2026-12-24", observed_at=observed,
+        meta_extra={"provider_listed_count": listed}, freshness_extra={"latest_receipt": receipt},
+    )
+    res = _run_preflight_script(
+        False, datetime.fromisoformat("2026-12-25T08:25:00+08:00"),
+        _preflight_snapshot("2026-12-24", calendar_day="2026-12-25"), profile=(cid, ds), readback=rb,
+    )
+    expected = ("skipped", "holiday") if complete else ("proceed", "coverage_incomplete")
+    assert (res["status"], res["reason"], res["session_date"]) == (*expected, "2026-12-24")
+
+
+@pytest.mark.parametrize("force", [False, True])
+@pytest.mark.parametrize(("clock", "outcome"), [
+    ("05:23:15", ("proceed", "2026-12-23")),
+    ("05:23:16", ("skipped", None)),
+    ("05:30:00", ("skipped", None)),
+    ("05:39:59", ("skipped", None)),
+    ("05:40:00", ("proceed", "2026-12-24")),
+])
+def test_dateless_margin_rebuild_window_never_fetches(force: bool, clock: str, outcome: tuple[str, str | None]) -> None:
+    res = _run_preflight_script(
+        force, datetime.fromisoformat(f"2026-12-25T{clock}+08:00"),
+        _preflight_snapshot("2026-12-24", calendar_day="2026-12-25"),
+        profile=("tw-official-twse-margin-balances", "tw_margin_short_balance"),
+    )
+    assert (res["status"], res.get("session_date")) == outcome
+    if outcome[0] == "skipped":
+        assert res["reason"] == "provider_rebuild_window"
 
 
 def test_chip_multiday_holiday_and_makeup_workday_preflight() -> None:
@@ -7485,6 +7545,10 @@ def test_dateless_twse_margin_rejects_unreliable_session_basis(tmp_path: Path) -
         ("weekend_date", {"date": "2026-12-26"}, {"trade_date": "2026-12-26"}, {}, "non-session date"),
         ("bad_chain_status", {"date": "2026-12-24", "session_chain": {"status": "unverified", "session": "2026-12-24"}}, {"trade_date": "2026-12-24"}, {}, "invalid session_chain"),
         ("mismatched_chain_session", {"date": "2026-12-24", "session_chain": {"status": "chain_verified", "session": "2026-12-23"}}, {"trade_date": "2026-12-24"}, {}, "invalid session_chain"),
+        ("inferred_bad_chain", {"date": "", "normalized_row": {"date": "", "session_chain": {"status": "unverified", "session": "2026-12-23"}}}, {"trade_date": "", "event_time": "2026-12-25T00:25:00Z"}, {}, "invalid session_chain"),
+        ("inferred_mismatched_chain", {"date": "", "session_chain": {"status": "chain_verified", "session": "2026-12-23"}}, {"trade_date": "", "event_time": "2026-12-25T00:25:00Z"}, {}, "invalid session_chain"),
+        ("contradictory_dates", {"date": "2026-12-24", "normalized_row": {"date": "2026-12-23"}}, {"trade_date": "2026-12-23"}, {}, "conflicting explicit dates"),
+        ("contradictory_provenance", {"date": "2026-12-24"}, {"trade_date": "2026-12-23"}, {}, "conflicting explicit dates"),
     ]
     snap_1224 = _preflight_snapshot("2026-12-24", calendar_day="2026-12-25")
     dt_1225 = datetime.fromisoformat("2026-12-25T08:25:00+08:00")

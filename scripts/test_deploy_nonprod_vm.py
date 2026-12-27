@@ -6238,6 +6238,7 @@ def test_twse_margin_stored_empty_date_shape_shared_helper_and_missing_fields_er
             "source_timestamp_status": "valid",
             "status": "fresh",
             "latest_receipt": {
+                "normalized_count": 1310,
                 "ingest_run_id": "ingest-2f56b4efe47f",
                 "connector_id": "tw-official-twse-margin-balances",
                 "status": "completed",
@@ -6706,6 +6707,7 @@ def test_preflight_and_readback_take_shared_helpers_from_running_script_not_host
             "source_timestamp_status": "valid",
             "status": "fresh",
             "latest_receipt": {
+                "normalized_count": 1310,
                 "ingest_run_id": twse_margin_run_id,
                 "connector_id": "tw-official-twse-margin-balances",
                 "status": "completed",

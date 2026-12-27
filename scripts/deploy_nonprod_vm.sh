@@ -2479,17 +2479,13 @@ def derive_chip_record_provider_session(connector_id, metadata, provenance, late
     sc = _SCHEDS.get(connector_id)
     dl = sc is not None and sc.body_date_field is None
     rsd = None
+    if sc is not None and len({str(x).strip()[:10] for x in (m.get("date"), row.get("date"), p.get("trade_date")) if str(x or "").strip()}) > 1:
+        return None, f"bounded chip record for {connector_id} has conflicting explicit dates"
     if dr:
         try: rsd = _sd.fromisoformat(dr[:10])
         except ValueError: return None, f"bounded chip record for {connector_id} has invalid date {dr!r}"
         if sc is not None and not is_session_day(rsd):
             return None, f"bounded chip record for {connector_id} carries non-session date {rsd.isoformat()!r}"
-        if dl:
-            ch = m.get("session_chain") if "session_chain" in m else row.get("session_chain")
-            if ch is not None:
-                cs = str(ch.get("session") or "")[:10] if isinstance(ch, dict) else ""
-                if not isinstance(ch, dict) or ch.get("status") not in {"chain_verified", "first_load_accepted", "gap_bridged"} or (cs and cs != rsd.isoformat()):
-                    return None, f"bounded dateless chip record for {connector_id} has invalid session_chain evidence: {ch!r}"
     if rsd is None and er:
         try:
             if "T" not in er and len(er) >= 10:
@@ -2505,6 +2501,11 @@ def derive_chip_record_provider_session(connector_id, metadata, provenance, late
                         return None, f"bounded dateless chip record for {connector_id} timestamp {er!r} falls inside the ambiguous provider rebuild window without explicit verified date"
                 rsd = _slpcs(connector_id, dt, is_session_day=is_session_day) if sc is not None else dt.astimezone(_stz(_std(hours=8))).date()
         except ValueError: return None, f"bounded chip record for {connector_id} has invalid event_time {er!r}"
+    if dl:
+        for ch in (x["session_chain"] for x in (m, row) if x.get("session_chain") is not None):
+            cs = str(ch.get("session") or "")[:10] if isinstance(ch, dict) else ""
+            if not isinstance(ch, dict) or ch.get("status") not in {"chain_verified", "first_load_accepted", "gap_bridged"} or (cs and cs != rsd.isoformat()):
+                return None, f"bounded dateless chip record for {connector_id} has invalid session_chain evidence: {ch!r}"
     return rsd, None
 
 
@@ -3169,7 +3170,7 @@ from services.source_ingestion.chip_publication_schedule import (
 CATCHUP_CHIP_CONNECTORS = set(CHIP_PUBLICATION_SCHEDULES) | {"tw-finmind-broker-daily-report"}
 is_dateless_chip = connector_id in CHIP_PUBLICATION_SCHEDULES and CHIP_PUBLICATION_SCHEDULES[connector_id].body_date_field is None
 holidays, trading_days, cal_ranges, calendars = {}, set(), [], {}
-def _dl_cal_err(d): emit("error", reason="calendar_evidence_missing_for_dateless_chip", detail=str(d), connector_id=connector_id, dataset=bounded_dataset)
+def _cal_err(d): emit("error", reason="calendar_evidence_missing_for_dateless_chip" if is_dateless_chip else "calendar_evidence_missing", detail=str(d), connector_id=connector_id, dataset=bounded_dataset)
 def _merge_cal(n):
     if not isinstance(n, dict): return
     holidays.update(n.get("holidays") or {})
@@ -3186,7 +3187,7 @@ def _cal_ok(iso):
 if connector_id in CHIP_CONNECTORS and all(snap is None for _, snap in snaps):
     ok_cov, err_cov = _cal_ok(d_str)
     if not ok_cov:
-        if is_dateless_chip: _dl_cal_err(err_cov)
+        if connector_id in CATCHUP_CHIP_CONNECTORS: _cal_err(err_cov)
         emit("proceed", reason="calendar_evidence_refresh_needed", detail=str(err_cov), connector_id=connector_id, dataset=bounded_dataset)
 else:
     first_calendar_err = None
@@ -3199,12 +3200,14 @@ else:
             continue
         calendars[symbol] = cal
         _merge_cal(c_norm)
-    if first_calendar_err is not None:
+    if first_calendar_err is not None and connector_id not in CATCHUP_CHIP_CONNECTORS:
         print(f"refresh needed: existing snapshot calendar evidence unusable: {first_calendar_err}", file=sys.stderr)
         emit("proceed", reason="calendar_evidence_refresh_needed", detail=first_calendar_err, **_official_cash_recovery_fields(holidays))
     if connector_id in CHIP_CONNECTORS:
         ok_cov, err_cov = _cal_ok(d_str)
-        if not ok_cov and is_dateless_chip: _dl_cal_err(err_cov)
+        if not ok_cov and connector_id in CATCHUP_CHIP_CONNECTORS: _cal_err(err_cov)
+if connector_id in CATCHUP_CHIP_CONNECTORS:
+    for back in range(1, 21): _cal_ok(str(now_t.date() - timedelta(days=back)))
 def is_session_day(day):
     iso = day.isoformat()
     return False if iso in holidays else (True if iso in trading_days else day.weekday() < 5)
@@ -3221,9 +3224,14 @@ if connector_id == "tw-finmind-broker-daily-report" or is_finmind_fundamental:
 elif connector_id in CHIP_PUBLICATION_SCHEDULES:
     session_date = latest_published_chip_session(connector_id, now_u, is_session_day=is_session_day)
     session_close = datetime(session_date.year, session_date.month, session_date.day, 13, 30, tzinfo=tz).astimezone(timezone.utc)
-    if is_dateless_chip:
-        ok_sd, err_sd = _cal_ok(session_date.isoformat())
-        if not ok_sd: _dl_cal_err(err_sd)
+if connector_id in CATCHUP_CHIP_CONNECTORS:
+    ok_sd, err_sd = _cal_ok(session_date.isoformat())
+    if not ok_sd: _cal_err(err_sd)
+# (2) a dateless payload fetched while the provider rebuilds cannot be assigned to a session.
+if is_dateless_chip:
+    sch = CHIP_PUBLICATION_SCHEDULES[connector_id]
+    if is_session_day(now_t.date() - timedelta(days=sch.publication_day_offset)) and sch.earliest_observed_publication_time_taipei <= now_t.time() < sch.publication_time_taipei:
+        emit("skipped", reason="provider_rebuild_window", connector_id=connector_id, dataset=bounded_dataset, checked_at=now_u.isoformat())
 if force:
     if d_str in holidays and connector_id not in CATCHUP_CHIP_CONNECTORS: emit("skipped", reason="holiday", checked_at=now_u.isoformat())
     if connector_id in CATCHUP_CHIP_CONNECTORS: emit("proceed", connector_id=connector_id, dataset=bounded_dataset, session_date=str(session_date))
@@ -3356,6 +3364,12 @@ if connector_id in CHIP_CONNECTORS:
         )
         if verdict.status not in {"published", "published_early"} or obs_dt is None or obs_dt < effective_close:
             emit("proceed", reason="closed_session_missing", connector_id=connector_id, dataset=bounded_dataset, session_date=str(session_date))
+        if connector_id in FULL_MARKET_CHIP_CONNECTOR_IDS:
+            run_id, stored = latest_receipt.get("ingest_run_id"), latest_receipt.get("normalized_count")
+            if not run_id or provenance.get("source_ingest_run_id") != run_id or type(stored) is not int:
+                stored = 0
+            if chip_row_coverage_outcome(connector_id, metadata, stored, record_session_date, record_session_date)["status"] != "complete":
+                emit("proceed", reason="coverage_incomplete", connector_id=connector_id, dataset=bounded_dataset, session_date=str(session_date))
     elif record_session_date != session_date or obs_dt is None or obs_dt < session_close:
         emit("proceed", reason="closed_session_missing", connector_id=connector_id, dataset=bounded_dataset, session_date=str(session_date))
     if connector_id == "tw-finmind-broker-daily-report":

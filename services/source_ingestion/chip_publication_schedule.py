@@ -1007,8 +1007,8 @@ def resolve_chip_row_session(
     A provider-supplied row date wins. A row without one (TWSE ``MI_MARGN`` and TPEx margin carry none) gets
     the latest session the profile's schedule has published at the fetch time - the same
     ``latest_published_chip_session`` rule the refresh preflight and readback use. Raises
-    ``ChipSessionUndecidable`` naming the profile when no session can be decided; never falls back to the
-    fetch date.
+    ``ChipSessionUndecidable`` naming the profile when no session can be decided, including a dateless
+    profile fetched inside its rebuild window; never falls back to the fetch date.
     """
     text = str(row_date or "").strip()
     if text:
@@ -1020,6 +1020,11 @@ def resolve_chip_row_session(
             raise ChipSessionUndecidable(f"{connector_id}: row date {parsed.isoformat()!r} is not a trading session day")
         return parsed
     try:
+        if is_dateless_chip_rebuild_window(connector_id, fetch_time, is_session_day=is_session_day):
+            raise ChipSessionUndecidable(
+                f"{connector_id}: a row without a date fetched at {fetch_time.isoformat()} falls inside the "
+                "ambiguous provider rebuild window"
+            )
         return latest_published_chip_session(connector_id, fetch_time, is_session_day=is_session_day)
     except (ValueError, KeyError) as exc:
         raise ChipSessionUndecidable(f"{connector_id}: cannot decide session for a row without a date: {exc}") from exc
