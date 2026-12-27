@@ -519,9 +519,10 @@ function makeError(
 }
 
 function makeToolErrorResult(payload: Json) {
+  // Omit structuredContent so OpenClaw 2026.7.1 toAgentToolResult + tool_call jsonResult
+  // do not duplicate and pretty-print the payload (~3.3x wire amplification).
   return {
     content: [{ type: "text", text: JSON.stringify(payload) }],
-    structuredContent: payload,
     isError: true,
   };
 }
@@ -1034,12 +1035,12 @@ export function createResearchAuthorityMcpServer(
           };
         }
 
+        // Omit structuredContent so OpenClaw 2026.7.1 forwards compact single-copy JSON.
         return {
           jsonrpc: "2.0",
           id,
           result: {
             content: [{ type: "text", text: JSON.stringify(toolResult) }],
-            structuredContent: toolResult,
             isError: false,
           },
         };
