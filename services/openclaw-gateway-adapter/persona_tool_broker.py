@@ -6821,7 +6821,7 @@ class PersonaToolBroker:
             f"result_digest:{result_digest}",
             cleaned_args["source_dataset_ref"],
         ]
-        projected["canonical_ids"] = list(canonical_ids)
+        projected["receipt"]["canonical_ids"] = list(canonical_ids)
         return (projected, canonical_ids, None)
 
     @staticmethod
@@ -7275,7 +7275,7 @@ class PersonaToolBroker:
             evb = owner_resp.get("evidence_bundle")
             if isinstance(evb, Mapping) and evb.get("evidence_bundle_id"):
                 canonical_ids.append(f"evidence_bundle:{evb['evidence_bundle_id']}")
-        projected["canonical_ids"] = list(canonical_ids)
+        projected["receipt"]["canonical_ids"] = list(canonical_ids)
         return (_sanitize_rfc8259_json(projected), canonical_ids, None)
 
     def _pricing_run_analytics(
@@ -7373,7 +7373,7 @@ class PersonaToolBroker:
             f"quantlib_artifact:{artifact_id}",
             f"result_digest:{result_digest}",
         ]
-        projected["canonical_ids"] = list(canonical_ids)
+        projected["receipt"]["canonical_ids"] = list(canonical_ids)
         return (_sanitize_rfc8259_json(projected), canonical_ids, None)
 
     @staticmethod
@@ -7932,7 +7932,7 @@ class PersonaToolBroker:
         canonical_ids = [snapshot_ref]
         if manifest_digest:
             canonical_ids.append(f"market_manifest:{manifest_digest}")
-        projected["canonical_ids"] = list(canonical_ids)
+        projected["receipt"]["canonical_ids"] = list(canonical_ids)
         return (projected, canonical_ids, None)
 
     def _cursor_key(self) -> bytes:
