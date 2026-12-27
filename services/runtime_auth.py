@@ -15,7 +15,7 @@ from services.runtime_auth_inbound import _looks_like_jwt, encode_jwt_hs256
 
 _TOKEN_ENV = "PANTHEON_RUNTIME_MANAGER_TOKEN"
 _TOKEN_FILE_ENV = "PANTHEON_RUNTIME_MANAGER_TOKEN_FILE"
-_DEFAULT_TOKEN = "runtime-control-internal"
+_DEFAULT_ACTOR = "runtime-control-internal"
 _DEFAULT_ROLE = "operator"
 _DEFAULT_JWT_TTL_SECONDS = 120
 _MAX_JWT_TTL_SECONDS = 604800
@@ -153,7 +153,7 @@ class RuntimeManagerAuthConfig:
         jwt_secret: str | None = None,
         jwt_issuer: str | None = None,
         jwt_audience: str | None = None,
-        actor_id: str = _DEFAULT_TOKEN,
+        actor_id: str = _DEFAULT_ACTOR,
         roles: tuple[str, ...] | list[str] = (_DEFAULT_ROLE,),
         tenant_id: str | None = None,
         ttl_seconds: int = _DEFAULT_JWT_TTL_SECONDS,
@@ -169,7 +169,7 @@ class RuntimeManagerAuthConfig:
         self._jwt_secret = (jwt_secret or "").strip() or None
         self.jwt_issuer = (jwt_issuer or "").strip() or None
         self.jwt_audience = (jwt_audience or "").strip() or None
-        self.actor_id = (actor_id or "").strip() or _DEFAULT_TOKEN
+        self.actor_id = (actor_id or "").strip() or _DEFAULT_ACTOR
         normalized_roles = tuple(str(r).strip() for r in (roles or ()) if str(r).strip())
         self.roles: tuple[str, ...] = normalized_roles or (_DEFAULT_ROLE,)
         self.tenant_id = (tenant_id or "").strip() or None
@@ -300,7 +300,7 @@ class RuntimeManagerAuthConfig:
         if not current:
             raise ValueError(
                 "runtime-manager bearer token is not configured. "
-                f"Set {self.env_key} or {self.token_file_env_key}."
+                f"Set PANTHEON_RUNTIME_JWT_SECRET, {self.env_key} or {self.token_file_env_key}."
             )
         return {"Authorization": f"Bearer {current}"}
 
@@ -318,7 +318,7 @@ def resolve_runtime_manager_auth(
     env: Mapping[str, str] | None = None,
     token_env_key: str = _TOKEN_ENV,
     token_file_env_key: str = _TOKEN_FILE_ENV,
-    default_token: str = _DEFAULT_TOKEN,
+    default_token: str = "",
     clock: Callable[[], float] | None = None,
 ) -> RuntimeManagerAuthConfig:
     """Resolve runtime-manager bearer auth from arg, token_file, HS256 JWT mint, env, or default."""
@@ -373,7 +373,7 @@ def resolve_runtime_manager_auth(
                 or _clean_env_value(env_map.get("PANTHEON_RUNTIME_ID", ""))
                 or _clean_env_value(env_map.get("PANTHEON_PAPER_RUNTIME_ID", ""))
                 or _clean_env_value(env_map.get("PANTHEON_RUNTIME_ROLE", ""))
-                or _DEFAULT_TOKEN
+                or _DEFAULT_ACTOR
             )
 
             raw_roles = _first_env(env_map, _ROLE_ENV_KEYS)
@@ -440,23 +440,7 @@ def resolve_runtime_manager_auth(
             clock=clock,
         )
 
-    if token_env_key == _TOKEN_ENV:
-        explicit_actor = _first_env(env_map, _ACTOR_ENV_KEYS)
-        explicit_roles = _split_roles(_first_env(env_map, _ROLE_ENV_KEYS))
-        if explicit_actor or explicit_roles:
-            actor_val = explicit_actor or _DEFAULT_TOKEN
-            roles_val = explicit_roles or (_DEFAULT_ROLE,)
-            return RuntimeManagerAuthConfig(
-                token=f"{actor_val}:{','.join(roles_val)}",
-                source="env",
-                env_key=token_env_key,
-                token_file_env_key=token_file_env_key,
-                used_default=False,
-                actor_id=actor_val,
-                roles=roles_val,
-                clock=clock,
-            )
-
+    # Actor and role settings are claims, never unsigned credentials.
     return RuntimeManagerAuthConfig(
         token=default_token,
         source="default",
