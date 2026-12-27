@@ -498,6 +498,8 @@ STALE_MARKET_DIGEST = "sha256:ec7ac0d1c62a1ee4374b44e051e85445139402d0f87e4e5c90
 
 @pytest.mark.parametrize("tool,keyword,server,version,digest", [
     pytest.param(ptb.PERSONA_MARKET_DATA_SNAPSHOT_TOOL, "daily bars", ptb.MARKET_DATA_MCP_SERVER_ID,
+                 ptb.MARKET_DATA_TOOL_VERSION, None, id="incomplete-market-grant"),
+    pytest.param(ptb.PERSONA_MARKET_DATA_SNAPSHOT_TOOL, "daily bars", ptb.MARKET_DATA_MCP_SERVER_ID,
                  ptb.MARKET_DATA_TOOL_VERSION, STALE_MARKET_DIGEST, id="stale-market-grant"),
     (ptb.PERSONA_MARKET_DATA_SNAPSHOT_TOOL, "daily bars", ptb.MARKET_DATA_MCP_SERVER_ID,
      ptb.MARKET_DATA_TOOL_VERSION, ptb.MARKET_DATA_SCHEMA_DIGEST),
@@ -509,16 +511,28 @@ STALE_MARKET_DIGEST = "sha256:ec7ac0d1c62a1ee4374b44e051e85445139402d0f87e4e5c90
      ptb.QUANT_DIAGNOSTICS_TOOL_VERSION, ptb.QUANT_DIAGNOSTICS_SCHEMA_DIGEST),
 ])
 def test_granted_mcp_discovery(plugin, tmp_path, monkeypatch, tool, keyword, server, version, digest, request):
+    _exercise_grant(plugin, tmp_path, monkeypatch, tool, keyword, server, version, digest, request)
+
+
+def test_granted_market_snapshot_parquet(tmp_path, monkeypatch, request):
+    """Only the owner readback needs Arrow. Always exercise market discovery above."""
+    pytest.importorskip("pyarrow", reason="Real Parquet snapshot requires the full market data dependencies")
+    _exercise_grant(request.getfixturevalue("plugin"), tmp_path, monkeypatch,
+                    ptb.PERSONA_MARKET_DATA_SNAPSHOT_TOOL, "daily bars", ptb.MARKET_DATA_MCP_SERVER_ID,
+                    ptb.MARKET_DATA_TOOL_VERSION, ptb.MARKET_DATA_SCHEMA_DIGEST, request, snapshot=True)
+
+
+def _exercise_grant(plugin, tmp_path, monkeypatch, tool, keyword, server, version, digest, request, *, snapshot=False):
     from integrations.openclaw.test_governed_mcp_registration import ON
-    from services.research import governed_market_dataset as gmd
-    from test_persona_tool_broker import _p2a_parquet_store
 
     _local_memory(tmp_path, monkeypatch)
     pin = {"governance_decision_id": "fixture-grant", "tool_version": version, "server_id": server,
            "schema_digest": digest, "data_classes": ["market_daily", "official_reference"],
            "expires_at": "2099-01-01T00:00:00Z", "read_write_behavior": "read_only"}
-    stale = digest == STALE_MARKET_DIGEST
-    if stale:
+    if digest is None:
+        del pin["schema_digest"]
+    withheld = digest in (None, STALE_MARKET_DIGEST)
+    if withheld:
         agents = _formal_sync_agents(tmp_path, monkeypatch, effective={tool: pin})
     else:
         agents = _formal_sync_agents(tmp_path, monkeypatch, grants={tool: pin})
@@ -544,9 +558,14 @@ def test_granted_mcp_discovery(plugin, tmp_path, monkeypatch, tool, keyword, ser
         for key, value in env.items():
             monkeypatch.setenv(key, value)
     if tool == ptb.PERSONA_MARKET_DATA_SNAPSHOT_TOOL:
+        config_args["market_data_connector_enabled"] = True
+    if snapshot:
+        from services.research import governed_market_dataset as gmd
+        from test_persona_tool_broker import _p2a_parquet_store
+
         root, days, as_of, _, _ = _p2a_parquet_store(tmp_path)
         policy = gmd.MarketPolicy(window_days=30, min_history_days=10, liquidity_days=5, min_liquidity_observations=3)
-        config_args.update(market_data_connector_enabled=True, market_data_store_root=str(root))
+        config_args["market_data_store_root"] = str(root)
         market_args = {"instruments": ["2330"], "start_date": days[0], "end_date": days[-1],
                        "as_of": as_of, "purpose": "momentum", "limit": 2}
     model = _scripted_model(offered, _discover(tool, keyword, observed, market_args))
@@ -577,12 +596,13 @@ def test_granted_mcp_discovery(plugin, tmp_path, monkeypatch, tool, keyword, ser
     assert use["memory_recall_ok"] == use["proposals_recorded"] == 1
     assert not [reason for _, reason in hooks if reason]
     assert all(names == ["tool_call", "tool_describe", "tool_search"] for names in offered)
-    if stale:
+    record = broker.run_record(use["run_ref"])
+    if withheld:
         assert len(observed) == 3 and not any(r["source"] == "mcp" for rows in observed for r in rows)
-        record = broker.run_record(use["run_ref"])
         assert tool not in record["granted_tools"] and tool not in record["allowed_tools"]
         assert not any(c["tool"] == tool or c.get("native_target_id") == tool for c in record["calls"])
         return
+    assert record["granted_tools"] == [tool] and tool in record["allowed_tools"]
     published = f"{server[:30]}__{tool}"
     for results in observed[:3]:
         matches = [r for r in results if r["source"] == "mcp"]
@@ -607,13 +627,13 @@ def test_granted_mcp_discovery(plugin, tmp_path, monkeypatch, tool, keyword, ser
     else:
         measured = ptb._schema_digest(parameters)
     assert measured == digest
-    if market_args:
+    if snapshot:
         result = observed[4]["result"]["details"]["structuredContent"]
         receipt = result["receipt"]
         assert receipt["persona_id"] == AGENT and receipt["tenant_id"] == "tenant-dev"
         assert receipt["run_ref"] == use["run_ref"] and receipt["read_only"]
         assert all(receipt[key] == pin[key] for key in ("server_id", "schema_digest", "tool_version", "governance_decision_id"))
         assert len(result["rows"]) == 2 and gmd.verify_snapshot(receipt["snapshot_id"], root, policy=policy)
-        calls = broker.run_record(use["run_ref"])["calls"]
+        calls = record["calls"]
         assert receipt["snapshot_ref"] in next(c["canonical_ids"] for c in calls if c["tool"] == tool)
         assert [c["outcome"] for c in calls if c["tool"] == tool or c.get("native_target_id") == tool] == ["ok", "ok"]
