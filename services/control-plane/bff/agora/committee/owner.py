@@ -112,6 +112,9 @@ def _bounded_reason(d: Mapping[str, Any]) -> dict:
 
 
 def _single_owner_persona(packet: Mapping[str, Any]) -> Optional[str]:
+    tenant_id = packet.get("tenant_id")
+    if not isinstance(tenant_id, str) or not tenant_id.strip() or tenant_id != tenant_id.strip():
+        return None
     raw = packet.get("persona_ids")
     if not isinstance(raw, (list, tuple)) or len(raw) != 1:
         return None
@@ -119,11 +122,71 @@ def _single_owner_persona(packet: Mapping[str, Any]) -> Optional[str]:
     if not isinstance(persona_id, str) or not persona_id.strip() or persona_id != persona_id.strip():
         return None
     decide = packet.get("decide")
-    if isinstance(decide, Mapping):
-        sponsor = decide.get("sponsor_persona_id")
-        if sponsor is not None and (not isinstance(sponsor, str) or sponsor != persona_id):
+    if decide is not None:
+        if not isinstance(decide, Mapping):
             return None
+        for key in ("sponsor_persona_id", "persona_id"):
+            val = decide.get(key)
+            if val is not None and (not isinstance(val, str) or val != persona_id):
+                return None
+        d_tenant = decide.get("tenant_id")
+        if d_tenant is not None and (not isinstance(d_tenant, str) or d_tenant != tenant_id):
+            return None
+    cycle = packet.get("persona_cycle")
+    if isinstance(cycle, Mapping):
+        for scope_map in (cycle, cycle.get("observe_bundle")):
+            if scope_map is None:
+                continue
+            if not isinstance(scope_map, Mapping):
+                return None
+            s_persona = scope_map.get("persona_id")
+            if s_persona is not None and (not isinstance(s_persona, str) or s_persona != persona_id):
+                return None
+            s_tenant = scope_map.get("tenant_id")
+            if s_tenant is not None and (not isinstance(s_tenant, str) or s_tenant != tenant_id):
+                return None
     return persona_id
+
+
+def _result_attribution_ok(raw_item: Mapping[str, Any], sf: Any, owner_persona_id: str) -> bool:
+    if sf is not None and not isinstance(sf, Mapping):
+        return False
+    sf_map = sf if isinstance(sf, Mapping) else {}
+    for container in (raw_item, sf_map):
+        pid = container.get("persona_id")
+        if pid is not None and pid != owner_persona_id:
+            return False
+    accountable = sf_map.get("accountable_persona_id")
+    if accountable is not None and accountable != owner_persona_id:
+        return False
+    in_sf, in_raw = "subject_ref" in sf_map, "subject_ref" in raw_item
+    if in_sf and in_raw and raw_item["subject_ref"] != sf_map["subject_ref"]:
+        return False
+    if not (in_sf or in_raw):
+        item_owner = sf_map.get("owner")
+        return item_owner is None or item_owner == owner_persona_id
+    sref = sf_map["subject_ref"] if in_sf else raw_item.get("subject_ref")
+    if not isinstance(sref, str):
+        return False
+    mtype = sf_map.get("meeting_type")
+    if mtype is not None and not isinstance(mtype, str):
+        return False
+    if sref == f"pool:{owner_persona_id}":
+        return mtype in {None, "MT-1"}
+    if sref == f"persona:{owner_persona_id}":
+        item_owner = sf_map.get("owner")
+        assignee_kind = sf_map.get("assignee_kind")
+        if item_owner is not None and not isinstance(item_owner, str):
+            return False
+        if assignee_kind is not None and not isinstance(assignee_kind, str):
+            return False
+        if mtype is None:
+            return item_owner in {None, owner_persona_id} or assignee_kind == "human"
+        return (
+            (mtype in {"MT-1", "MT-2", "MT-4"} and item_owner in {None, owner_persona_id})
+            or (mtype == "MT-2" and assignee_kind == "human")
+        )
+    return False
 
 
 def _bound_case_file_result_state(
@@ -169,7 +232,8 @@ def _bound_case_file_result_state(
              if isinstance(i, Mapping) and isinstance(i.get("item_id"), str)}
             if isinstance(proj_group, Mapping) else set()
         )
-        facts_ok = group_name == "facts" and raw_group.get("status") in {"ok", "partial"}
+        raw_status = raw_group.get("status")
+        facts_ok = group_name == "facts" and isinstance(raw_status, str) and raw_status in {"ok", "partial"}
         for raw_item in raw_group["items"]:
             if not isinstance(raw_item, Mapping):
                 continue
@@ -202,7 +266,8 @@ def _bound_case_file_result_state(
                         and isinstance(sid, str) and bool(sid) and sid.strip() == sid
                         and item_id == f"facts:meeting_action_result:{sid}"
                         and isinstance(excerpt, str) and bool(excerpt.strip())
-                        and (ticket_id is None or ticket_id == sid)):
+                        and (ticket_id is None or ticket_id == sid)
+                        and _result_attribution_ok(raw_item, sf, owner_persona_id)):
                     visible_ok.add(item_id)
                     verified_results.add(item_id)
                 else:
