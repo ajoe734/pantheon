@@ -1157,3 +1157,18 @@ def test_a_partly_removed_cache_of_a_session_still_held_returns(env, store):
     held.rmdir()
     env.run()
     assert not cache.exists() and not renamed.exists()
+
+
+def _tree(root: Path) -> list[tuple[str, int]]:
+    return sorted((str(p.relative_to(root)), p.stat().st_mtime_ns) for p in root.rglob("*"))
+
+
+def test_a_dry_run_over_rows_stored_before_the_lock_existed_writes_nothing(env):
+    _run_files(env.root, OLD)
+    before = _tree(env.root)
+
+    out = env.run(mode="dry_run")
+
+    assert out["would_delete_partitions"] == 2 and _tree(env.root) == before
+    assert env.run()["deleted_partitions"] == 2  # a real delete still takes the lock
+    assert (env.root / cb.VOLUME_COMPONENTS_LOCK).is_file()

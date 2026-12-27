@@ -508,6 +508,13 @@ class RetentionSweeper:
                 or components_store.volume_component_leftovers(root)):
             self._plan_components(out, today, pin_dates, pin_runs)  # nothing stored: not even a lock file is written
             return
+        if not real and not (root / components_store.VOLUME_COMPONENTS_LOCK).exists():
+            # Rows stored before the lock existed: a dry run deletes nothing, so it plans without creating one.
+            try:
+                self._plan_components(out, today, pin_dates, pin_runs)
+            except FileNotFoundError:
+                out["blocked"] = "store_busy: rows are being written"
+            return
         lock = components_store.lock_volume_components(self.keyed_root)
         if lock is None:
             out["blocked"] = "store_busy: rows are being written"

@@ -715,3 +715,130 @@ def test_a_cache_that_cannot_be_sealed_stays_degraded_while_prices_flow(tmp_path
     _deliver(adapter, root, cursor=price.next_cursor, run="room")
     assert collector_bundle.sealed_component_cache(cache)
     assert _deliver(adapter, root, cursor=price.next_cursor, run="settled").observed["health_state"] == "healthy"
+
+
+# ---- a consumed bundle that turned invalid: controlled, rotated, reported, nothing else held back ----
+
+
+def _alter_manifest_items(host: Path, run: str, change) -> None:
+    (path,) = (host / "bundles").rglob(run)
+    manifest = json.loads((path / "manifest.json").read_text(encoding="utf-8"))
+    for item in manifest["items"]:
+        change(item)
+    (path / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
+
+
+def _consumed_twice_then_restarted(tmp_path, monkeypatch, *, price: bool):
+    """Two components bundles consumed while no row of them was listed, then a restart."""
+    root, host, adapter, cursor = _setup_after_price(tmp_path, monkeypatch, "9999.TWSE")
+    _publish_components(host, _items(), run_id=LATER)
+    _host_status(host)
+    cursor = _deliver(adapter, root, cursor=cursor, run="consume").next_cursor
+    if price:
+        _publish_price_again(host)
+        cursor = _deliver(adapter, root, cursor=cursor, run="price-2").next_cursor
+    _restart()
+    return root, host, _adapter(host, root), cursor
+
+
+def _first_only(change):
+    done = []
+
+    def apply(item):
+        if not done:
+            done.append(change(item))
+    return apply
+
+
+@pytest.mark.parametrize("cadence", [0, 1800])
+@pytest.mark.parametrize("price_first", [False, True])
+@pytest.mark.parametrize("fault", [
+    lambda item: item.pop("content_sha256"),
+    lambda item: item.pop("raw_path"),
+    lambda item: item.update(bytes="many"),
+    lambda item: item.update(bytes=None),
+    lambda item: item.update(content_sha256=7),
+], ids=["no-sha", "no-raw-path", "text-bytes", "null-bytes", "number-sha"])
+def test_a_structurally_broken_consumed_bundle_is_reported_and_holds_nothing_back(
+        tmp_path, monkeypatch, cadence, price_first, fault):
+    root, host, adapter, cursor = _consumed_twice_then_restarted(tmp_path, monkeypatch, price=price_first)
+    adapter = replace(adapter, cadence_seconds=cadence)
+    _alter_manifest_items(host, "volume-components-20261222T100000Z", _first_only(fault))
+    if not price_first:
+        _publish_price_again(host)
+        price = _deliver(adapter, root, cursor=cursor, run="price-2")
+        assert price.records and "collector_volume_components_unreadable:1" in price.observed["reasons"]
+        cursor = price.next_cursor
+    monkeypatch.setenv(ENV, "2330.TWSE")
+
+    pulls = []
+    for i in range(3):
+        pulls.append(_deliver(adapter, root, cursor=cursor, run=f"idle-{i}"))
+        cursor = pulls[-1].next_cursor
+
+    assert _stored(root) == _expected("2330")
+    assert all("collector_volume_components_unreadable:1" in p.observed["reasons"] for p in pulls)
+    assert all(p.observed["health_state"] == "degraded" for p in pulls)
+
+
+def test_a_broken_newest_components_bundle_does_not_abort_an_idle_pull(tmp_path, monkeypatch):
+    root, host, adapter, cursor = _consumed_twice_then_restarted(tmp_path, monkeypatch, price=False)
+    _alter_manifest_items(host, LATER, lambda item: item.pop("content_sha256"))
+
+    idle = _deliver(adapter, root, cursor=cursor, run="idle")
+
+    assert not idle.records and not idle.no_new_data and idle.observed["health_state"] == "degraded"
+    assert "collector_volume_components_unreadable:1" in idle.observed["reasons"]
+
+
+def test_a_replayed_bundle_with_invalid_row_evidence_releases_its_claim(tmp_path, monkeypatch):
+    root, host, adapter, cursor = _consumed_twice_then_restarted(tmp_path, monkeypatch, price=True)
+    _alter_manifest_items(host, "volume-components-20261222T100000Z", lambda item: item.update(http_status=500))
+    monkeypatch.setenv(ENV, "2330.TWSE")
+
+    pulls = []
+    for i in range(3):
+        pulls.append(_deliver(adapter, root, cursor=cursor, run=f"idle-{i}"))
+        cursor = pulls[-1].next_cursor
+
+    assert _stored(root) == _expected("2330")  # from the other copy of the same rows
+    assert "collector_volume_components_unreadable:1" in pulls[0].observed["reasons"]
+    assert pulls[0].observed["health_state"] == "degraded"
+
+
+def test_a_replayed_bundle_with_invalid_row_evidence_is_never_stored(tmp_path, monkeypatch):
+    root, host, adapter, cursor = _setup_after_price(tmp_path, monkeypatch, "9999.TWSE")
+    cursor = _deliver(adapter, root, cursor=cursor, run="consume").next_cursor
+    _publish_price_again(host)
+    cursor = _deliver(adapter, root, cursor=cursor, run="price-2").next_cursor
+    _restart()
+    _alter_manifest_items(host, "volume-components-20261222T100000Z", lambda item: item.update(http_status=500))
+    monkeypatch.setenv(ENV, "2330.TWSE")
+
+    for i in range(3):
+        pull = _deliver(adapter, root, cursor=cursor, run=f"idle-{i}")
+        cursor = pull.next_cursor
+        assert "collector_volume_components_unreadable:1" in pull.observed["reasons"]
+        assert pull.observed["health_state"] == "degraded"
+    assert not _stored(root) and not _cache_dirs(root)
+
+
+def test_a_damaged_sealed_cache_stays_degraded_while_prices_flow(tmp_path, monkeypatch):
+    root, host, adapter, cursor = _setup_after_price(tmp_path, monkeypatch)
+    cursor = _deliver(adapter, root, cursor=cursor, run="components-1").next_cursor
+    (cache,) = _cache_dirs(root)
+    raw = next(p for p in sorted(cache.iterdir()) if p.name not in {"manifest.json", "persisted_boundary.json"})
+    original = raw.read_bytes()
+    raw.write_text("{}")
+    _publish_price_again(host)
+
+    price = _deliver(adapter, root, cursor=cursor, run="price-2")
+    idle = [_deliver(adapter, root, cursor=price.next_cursor, run=f"idle-{i}") for i in (1, 2)]
+
+    assert price.records and price.next_cursor != cursor
+    for pull in (price, *idle):
+        assert pull.observed["health_state"] == "degraded", pull.observed["reasons"]
+        assert "collector_volume_components_cache_unverified:1" in pull.observed["reasons"]
+    raw.write_bytes(original)
+    repaired = _deliver(adapter, root, cursor=price.next_cursor, run="repaired")
+    assert repaired.observed["health_state"] == "healthy", repaired.observed["reasons"]

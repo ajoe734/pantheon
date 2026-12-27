@@ -46,6 +46,7 @@ from contextlib import contextmanager, nullcontext
 from contextvars import ContextVar, copy_context
 from dataclasses import dataclass, field, replace
 from datetime import date, datetime, timedelta, timezone
+from functools import wraps
 from pathlib import Path, PurePosixPath
 from threading import RLock
 from typing import Any, Callable, Collection, Iterable, Mapping, Sequence
@@ -489,6 +490,7 @@ _COMPONENT_ROWS_ENTRIES = 256
 # at most VOLUME_COMPONENTS_MAX_DEFERRED), so that judging them all terminates despite the row LRU.
 _COMPONENT_VERDICTS: OrderedDict[tuple, tuple[frozenset[str], str]] = OrderedDict()
 _COMPONENT_BLOCKED: OrderedDict[tuple, tuple[int, bool]] = OrderedDict()  # (turn, last read failed)
+_COMPONENT_SEALED: OrderedDict[str, tuple] = OrderedDict()  # file stats of caches last hashed as intact
 _COMPONENT_KEYS = 1500
 _COMPONENT_LOCK = threading.Lock()
 VOLUME_COMPONENTS_LOCK = "volume-components.lock"
@@ -656,6 +658,27 @@ def sealed_component_cache(bundle: Path) -> bool:
         return False
 
 
+def _still_sealed(cache: Path) -> bool:
+    """``sealed_component_cache``, hashing again only after a file of an intact copy changed."""
+    try:
+        signature = tuple(sorted(
+            (entry.name, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns)
+            for entry in os.scandir(cache) for st in (entry.stat(follow_symlinks=False),)))
+    except OSError:
+        return False
+    key = str(cache)
+    with _COMPONENT_LOCK:
+        if _COMPONENT_SEALED.get(key) == signature:
+            return True
+    if not sealed_component_cache(cache):
+        return False
+    with _COMPONENT_LOCK:
+        _COMPONENT_SEALED[key] = signature
+        while len(_COMPONENT_SEALED) > _COMPONENT_KEYS:
+            _COMPONENT_SEALED.popitem(last=False)
+    return True
+
+
 def restore_component_leftovers(root: Path, referenced: Callable[[Path], bool] = lambda copy: False) -> None:
     """Name back what a stopped delete renamed, so stored ``raw_uri`` paths resolve again.
 
@@ -797,6 +820,20 @@ def _read_whole_file(transport: BundleTransport, path: str, *, max_bytes: int) -
     return data
 
 
+def _reports_malformed(function: Callable[..., Any]) -> Callable[..., Any]:
+    """A missing or mistyped bundle field is a source error like any other, never a crash."""
+    @wraps(function)
+    def guarded(*args: Any, **kwargs: Any) -> Any:
+        try:
+            return function(*args, **kwargs)
+        except SourceEvidenceError:
+            raise
+        except (KeyError, TypeError, ValueError, AttributeError, OverflowError) as exc:
+            raise SourceEvidenceError(f"collector bundle is malformed: {exc!r}") from exc
+    return guarded
+
+
+@_reports_malformed
 def verify_bundle(
     transport: BundleTransport,
     *,
@@ -871,6 +908,14 @@ def verify_bundle(
         if not item_id or item_id in manifest_items:
             raise SourceEvidenceError("collector bundle manifest.items need unique item_id values")
         manifest_items[item_id] = item
+    if run_id.startswith(VOLUME_COMPONENT_RUN_PREFIX):
+        # These fields are also used without reading the raw file (capacity, cache completion).
+        for item_id, item in manifest_items.items():
+            size = item.get("bytes", 0)
+            if not (isinstance(item.get("content_sha256"), str) and isinstance(item.get("raw_path"), str)
+                    and type(size) is int and size >= 0):
+                raise SourceEvidenceError(f"collector bundle manifest item is malformed: {item_id}")
+            _safe_raw_path(item["raw_path"])
 
     if compute_bundle_sha256([str(i["content_sha256"]).lower() for i in manifest_items.values()]) != str(
         manifest.get("bundle_sha256") or ""
@@ -920,6 +965,7 @@ def verify_bundle(
                               raw_read_concurrency=raw_read_concurrency)
 
 
+@_reports_malformed
 def _verify_raw_window(transport: BundleTransport, bundle: VerifiedBundle, *,
                        item_window: tuple[int, int] | None, deadline: float | None,
                        raw_read_concurrency: int) -> VerifiedBundle:
@@ -1988,13 +2034,18 @@ class CollectorBundleAdapter:
         """Caches without a receipt: with rows no run file has, and with all rows stored but not sealed.
 
         Rows this pull delivers (``claimed``) and caches its acknowledgement seals (``sealing``) are not
-        reported. Local files only, so it holds with a full store, a full queue and no transport reads.
+        reported. A sealed cache that no longer matches its receipt is unverified until it is repaired.
+        Local files only, so it holds with a full store, a full queue and no transport reads.
         """
         found: set[str] = set()
         unverified: set[str] = set()
         base = self._raw_root() / "raw" / _slug(self.connector_id) / _slug(self.dataset)
         for cache in base.glob(f"date=*/bundle-{VOLUME_COMPONENT_RUN_PREFIX}*"):
-            if (cache / "persisted_boundary.json").is_file() or (cache / VOLUME_COMPONENTS_PARTLY_PRUNED).is_file():
+            if (cache / VOLUME_COMPONENTS_PARTLY_PRUNED).is_file():
+                continue
+            if (cache / "persisted_boundary.json").is_file():
+                if not _still_sealed(cache):
+                    unverified.add(cache.name)
                 continue
             try:
                 items = json.loads((cache / "manifest.json").read_bytes())["items"]
@@ -2285,6 +2336,10 @@ class CollectorBundleAdapter:
                         deadline=deadline,
                         raw_read_concurrency=self.history_raw_read_concurrency if self.source_type == "market" else 1,
                     )
+                if replayed_component:
+                    # Rows are built after this loop; a bad one there would abort every later pull.
+                    for row in bundle.items:
+                        self._record(bundle, row, trace_id=trace_id)
             except TimeoutError:
                 if replayed_component:  # a slow one must not stay in front of the others
                     self._send_back(self._component_key(transport, entry), failed=True)
@@ -2445,9 +2500,16 @@ class CollectorBundleAdapter:
         if not records and not derived_records and not verified and cursor == latest_key and cursor and not partial_cursor:
             # The cache alone cannot acknowledge a configured delivery; the
             # persistence owner must also have committed this exact boundary.
-            boundary = self._verify_ordered_bundle(transport, expected_source_id=self.source_id,
-                                     entry=latest_entry, item_window=(0, 0))
-            if str(boundary.run_id).startswith(VOLUME_COMPONENT_RUN_PREFIX):
+            try:
+                boundary = self._verify_ordered_bundle(transport, expected_source_id=self.source_id,
+                                         entry=latest_entry, item_window=(0, 0))
+            except (SourceEvidenceError, OSError) as exc:
+                if not str(latest_entry.get("run_id") or "").startswith(VOLUME_COMPONENT_RUN_PREFIX):
+                    raise
+                logger.error("volume components %s cannot be read again: %s", latest_entry.get("run_id"), exc)
+                self._send_back(self._component_key(transport, latest_entry), failed=True)
+                unreadable.add(latest_key)
+            if boundary is not None and str(boundary.run_id).startswith(VOLUME_COMPONENT_RUN_PREFIX):
                 boundary = (replace(boundary, items=()) if latest_key in self._deferred_components() | hold.refused
                             else self._components_view(boundary))
         # A volume-components run never updates status.json, which keeps naming the newest price run.
@@ -2550,7 +2612,7 @@ class CollectorBundleAdapter:
             # Revalidate the exact consumed boundary over the guarded transport. No raw
             # rows are fetched here: the acknowledged cursor represents their previous
             # consumption; manifest hashes and item coverage are verified again.
-            if cursor == latest_key:
+            if cursor == latest_key and boundary is not None:
                 if boundary.status == "paused":
                     paused.append(f"{boundary.run_id}:{boundary.manifest.get('paused_reason') or 'paused'}")
                 no_new_data = (
@@ -2965,6 +3027,7 @@ class CollectorBundleAdapter:
                          if self._nonmarket_pit_rejection(row) is not None)
 
     # -- mapping ---------------------------------------------------------------
+    @_reports_malformed
     def _record(self, bundle: VerifiedBundle, row: Mapping[str, Any], *, trace_id: str) -> SourceRecord:
         item_id = str(row["id"]).strip()
         manifest_item = bundle.manifest_items[item_id]
