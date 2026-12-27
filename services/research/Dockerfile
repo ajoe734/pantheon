@@ -14,4 +14,6 @@ COPY . .
 ENV PORT=8101
 EXPOSE 8101
 
-CMD ["sh", "-c", "exec uvicorn main:app --app-dir services/research --host 0.0.0.0 --port ${PORT:-8101}"]
+# Run vectorbt's Python kernels in the HTTP process. Cold Numba compilation
+# alone can exceed the Broker's 45s budget. Batch workers override this CMD.
+CMD ["sh", "-c", "NUMBA_DISABLE_JIT=1 exec uvicorn main:app --app-dir services/research --host 0.0.0.0 --port ${PORT:-8101}"]
