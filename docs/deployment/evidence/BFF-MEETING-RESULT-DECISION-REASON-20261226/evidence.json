@@ -1,0 +1,166 @@
+{
+  "task_id": "BFF-MEETING-RESULT-DECISION-REASON-20261226",
+  "title": "補上 Persona 引用會議成果後未採取行動的已授權決策理由",
+  "owner": "Antigravity2",
+  "reviewer": "Codex",
+  "register_work_package": "RC6 WP6.3 W48 meeting work in the Persona decision case file (follow-up to BFF/FE-MEETING-ACTION-DECISION-REASON-20261130)",
+  "manifest_sync_required": false,
+  "incident_context": {
+    "hosted_pair": {
+      "root_run_id": "51974486158",
+      "fe_sha": "de1ea94c0b7dcbcda800ab38ce8f4a586646fe8d",
+      "bff_sha": "f393f43e8122830e827b88e06913344cfa84309a"
+    },
+    "receipt": {
+      "path": "/home/chloe_ong_dev_cctech_support_com/pantheon-acceptance-evidence/meeting-followthrough-20261130.1uo81kGt/check-20261226-PyhrFe70/decision-proof-51974486158.json",
+      "sha256": "94c68577230e8f8aa5aab1e1f3606dc47be703520719344217135dc5ad8e54c0",
+      "verified_locally": true
+    },
+    "affected_no_action_packets": [
+      {
+        "packet_id": "ooda-persona-6ae4f0008d27b93dbce2850bae7c46104655f846af960f2c8ad037a4f9046108",
+        "at": "2026-12-23T10:06:01Z",
+        "owner": "persona-ee7112a829d38b9135ac",
+        "decision_index": 1,
+        "citations": 8,
+        "missing": 2,
+        "action_result_count": 1,
+        "cites": [
+          "facts:meeting_action_result:rt-action-16f4b51de06f6629684a6ab4402dbc5a"
+        ],
+        "reason_recorded": true,
+        "projected_before": false
+      },
+      {
+        "packet_id": "ooda-persona-fdb6bccba793171d57911c877df27fd33efc374886dd43d7ca9ca38efcf7345d",
+        "at": "2026-12-24T10:01:15Z",
+        "owner": "persona-2448c7053e33ea48da47",
+        "decision_index": 1,
+        "citations": 5,
+        "missing": 0,
+        "action_result_count": 2,
+        "cites": [
+          "facts:meeting_action_result:rt-action-978778a2e816de5292558b64c31fb79e",
+          "facts:meeting_action_result:rt-action-c8c0934c075a98f5d94f4bf7f44faacd"
+        ],
+        "reason_recorded": true,
+        "projected_before": false
+      },
+      {
+        "packet_id": "ooda-persona-4e0d455c84ad3d611408c65556e95fc50818641e899dddc003c980ab8801ac27",
+        "at": "2026-12-24T10:04:07Z",
+        "owner": "persona-6507750312870d03a241",
+        "decision_index": 3,
+        "citations": 6,
+        "missing": 1,
+        "action_result_count": 2,
+        "cites": [
+          "facts:meeting_action_result:rt-action-2bebc64659c5aa1913b5e06bea047e92",
+          "facts:meeting_action_result:rt-action-ac71eba28b4007b1941a4c4adceab910"
+        ],
+        "reason_recorded": true,
+        "projected_before": false
+      },
+      {
+        "packet_id": "ooda-persona-1e0c2085888078b202ec23c07bc6718f6019682eb7322a04515197bd0fb9cdfc",
+        "at": "2026-12-25T10:05:57Z",
+        "owner": "persona-6507750312870d03a241",
+        "decision_index": 1,
+        "citations": 9,
+        "missing": 0,
+        "action_result_count": 1,
+        "cites": [
+          "facts:meeting_action_result:rt-action-ac71eba28b4007b1941a4c4adceab910"
+        ],
+        "reason_recorded": true,
+        "projected_before": false
+      }
+    ],
+    "root_cause": "project_packet._decision_reason in services/control-plane/bff/agora/committee/owner.py only projected decision.reason when kind == 'meeting_action', omitting recorded reasons on no_action decisions that cite verified meeting_action_result items."
+  },
+  "reproduction": {
+    "before": {
+      "BEFORE_P1": "[{\"kind\": \"no_action\", \"status\": \"no_action\", \"case_file_id\": \"casefile-d505870e2139e2fb136fccbf\", \"case_file_scope\": \"cycle\", \"none_applicable_reason\": null, \"cited_item_ids\": [\"facts:meeting_action_result:rt-action-978778a2e816de5292558b64c31fb79e\", \"facts:meeting_action_result:rt-action-c8c0934c075a98f5d94f4bf7f44faacd\"], \"unresolved_item_ids\": []}]",
+      "BEFORE_P2": "[{\"kind\": \"no_action\", \"status\": \"no_action\", \"case_file_id\": \"casefile-59aff15182b5dfaa11e96dd3\", \"case_file_scope\": \"cycle\", \"none_applicable_reason\": null, \"cited_item_ids\": [\"facts:meeting_action_result:rt-action-ac71eba28b4007b1941a4c4adceab910\"], \"unresolved_item_ids\": []}]"
+    },
+    "after": {
+      "AFTER_P1": "[{\"kind\": \"no_action\", \"status\": \"no_action\", \"case_file_id\": \"casefile-d505870e2139e2fb136fccbf\", \"case_file_scope\": \"cycle\", \"none_applicable_reason\": null, \"reason\": \"Reviewed both verified meeting action results; keeping current weights.\", \"cited_item_ids\": [\"facts:meeting_action_result:rt-action-978778a2e816de5292558b64c31fb79e\", \"facts:meeting_action_result:rt-action-c8c0934c075a98f5d94f4bf7f44faacd\"], \"unresolved_item_ids\": []}]",
+      "AFTER_P2": "[{\"kind\": \"no_action\", \"status\": \"no_action\", \"case_file_id\": \"casefile-59aff15182b5dfaa11e96dd3\", \"case_file_scope\": \"cycle\", \"none_applicable_reason\": null, \"reason\": \"MT2 result awaiting chair review; no portfolio action taken.\", \"cited_item_ids\": [\"facts:meeting_action_result:rt-action-ac71eba28b4007b1941a4c4adceab910\"], \"unresolved_item_ids\": []}]"
+    },
+    "round5_mixed_scope": {
+      "before_ca895cdf17": "test_mixed_scope.py: 4 failed (other-actor, wrong-person, unavailable, other-ticket), 3 passed (shared-5, shared-9, active-ticket)",
+      "after": "test_mixed_scope.py: 7 passed (included in 85 passed across all 4 evidence replay files)"
+    },
+    "round6_item_shape": {
+      "before_16074073d4": "test_item_shape.py: 16 failed, 5 passed (empty-owner, mixed-assignee, blank-assignee, unknown-role, unbound-ticket, unbound-result, bad-status, bad-approval, inconsistent-approval, no-ticket-state, no-ticket-whose, no-ticket-key, no-owner, no-source, conflict, mismatched-kind)",
+      "after": "test_item_shape.py: 21 passed (included in 106 passed across all 5 evidence replay files)"
+    }
+  },
+  "owned_layer": "BFF OODA packet case_file_view projection (project_packet / _decision_reason), route-level tests, RC6 WP6.3 W48 problem-register entry, and task evidence",
+  "not_changed": [
+    "meeting_action decision reason projection semantics and W48 tests",
+    "GET /bff/ooda/packets/{id} route, redact_ooda_packet, tenant scoping, and private-memory withholding",
+    "Cross-case known union used by _citations (preserved for citation resolution only, never used to authorize no_action reason disclosure)",
+    "Frontend code or types (ajoe734/execute-plans PR #1270 reuses existing case_file_view.decisions[].reason)",
+    "Persona cycle producer, historical packets, acceptance probes, persistent writers, scheduled jobs, or live trading"
+  ],
+  "changes": [
+    "services/control-plane/bff/agora/committee/owner.py: extracted _bounded_reason (4000-char max, verbatim, else null), hardened _single_owner_persona across decide/persona_cycle/observe_bundle, added _reason_item_private without changing _private/project_case_file, kept _human_personal_result_accepted aligned with persona_cycle_controller.py:4056-4061,4092-4099, and for round-6 Codex PR #9414 (head 16074073d4) simplified single-pass validation with _CASE_FILE_GROUPS, _TICKET_STATES, _RESULT_STATES, _ASSIGNEE_KINDS, _nonblank_id, and shared _action_fact_fields across both meeting_action_ticket and meeting_action_result: every cited item must belong to a valid case-file group with string status in {'ok','partial'}, matching raw_item.group, non-blank kind (no ':'), source_owner, source_id, and item_id == f'{group}:{kind}:{source_id}' (case_file.schema.json:94-104, case_file.py:317-318); both tickets and results require matching ticket_id == source_id, valid state, non-blank owner, valid assignee_kind, non-blank subject_ref, and consistent explicit assignee/review_status/accepted/awaiting_chair_review; preserves W48 meeting_action, same-pool peer/human MT-1, pending Persona MT-2, accepted personal human MT-2, general projection, _citations, and cross-case known union.",
+    "services/control-plane/bff/tests/test_case_file_views.py: updated _meeting_result_item with realistic owner/assignee/assignee_kind defaults, retained rounds 1-5 regressions, and added test_no_action_reason_round6_item_shape_regressions (30 parametrized route-level cases via _action_case_file -> packet_with -> GET /bff/ooda/packets/{id}, including single and mixed checks for malformed peer results, verifying general projection and store bytes unchanged).",
+    "docs/operations/problem-register.md: updated only the existing RC6 WP6.3 W48 row with round 2-6 hardening summary and exact test counts."
+  ],
+  "contract": {
+    "location": "data.case_file_view.decisions[i].reason",
+    "meeting_action": "unchanged (present for kind == 'meeting_action', verbatim <=4000 chars or null)",
+    "no_action": "present only when kind == 'no_action', status == 'no_action', case_file_scope == 'cycle', cycle has no failure_reason, decision itself is non-private and has no conflicting explicit tenant_id/persona/owner keys, single-owner tenant-matched packet (no conflicting explicit persona_id/tenant_id in decide, persona_cycle, or observe_bundle) with SHA-256-verified bound case file matching decision case_file_id/case_file_digest (and cycle.case_file header whenever present, optional scope=='cycle'), cited_case_file_item_ids is a non-empty list where EVERY entry is a str resolving to a unique item in a _CASE_FILE_GROUPS group with string status in {'ok','partial'}, matching raw_item.group, non-blank kind (no ':'), source_owner, source_id, and item_id == f'{group}:{kind}:{source_id}', non-private/same-tenant raw_item and subject_fields free of conflicting explicit persona/scope/subject_ref values, and non-blank string excerpt in both raw and projected items of THIS bound case file (withholding Hengyue 6108 and Chengchuan ac27 while preserving status, qualified cited_item_ids, and unresolved_item_ids); every meeting_action_ticket and meeting_action_result must pass shared _action_fact_fields (facts, research-svc, ticket_id==source_id, valid state, non-blank owner, valid assignee_kind, non-blank subject_ref, and consistent explicit assignee/review_status/accepted/awaiting_chair_review) plus attribution rules (own active ticket or peer-pool MT-1; same-pool peer/human MT-1, own persona MT-1/MT-2/MT-4, or independently accepted personal human MT-2); >=1 cited item must be a verified meeting_action_result; value is verbatim non-blank string <=4000 chars or null; omitted otherwise.",
+    "fe_consumer": "ajoe734/execute-plans PR #1270 (OPEN, FE-MEETING-RESULT-DECISION-REASON-20261226) reuses existing case_file_view.decisions[].reason without BFF or type changes."
+  },
+  "runtime_budget": {
+    "manifest_sync_required": false,
+    "new_persistent_writers": 0,
+    "new_recurring_jobs_or_emitters": 0,
+    "new_http_or_db_queries": 0,
+    "hosted_scale": "3 trading personas x 1 daily cycle per trading day = 3 packets/trading day",
+    "response_size_increment": "At most 4000 chars verbatim per eligible no_action decision citing a verified meeting_action_result; 0 bytes for ineligible no_action decisions.",
+    "cpu_overhead_measured": "avg 1.068 ms per project_packet call under concurrent pytest load (0.617 ms idle; 100-iteration benchmark on a 7117-byte case file with 10 meeting_action_result items and a 4000-char reason); single-pass group validation and SHA-256 verification run lazily and at most once per bound case_file_id per packet.",
+    "growth_per_day": "0 persisted bytes/day",
+    "cap": "4000 chars per decision.reason (matches CycleProposal.reason max_length=4000)",
+    "cleanup": "N/A (ephemeral per-request in-memory projection)"
+  },
+  "ci_red_recheck": {
+    "previous_head": "a0355fe74e3d30dd10aa5b0cc811a832c99b386b",
+    "ci_run_id": "52051522936",
+    "failed_job_id": "160969591308",
+    "failed_check": "Smoke acceptance",
+    "external_failure": "services/source_ingestion/tests/test_pg_store_bootstrap_ddl.py::test_late_attempt_is_clamped_to_the_remaining_budget (1.491s vs 1.35s limit; 1381 other tests passed; services/source_ingestion untouched by this task)",
+    "coordinator_isolated_pg16_proof": "/home/chloe_ong_dev_cctech_support_com/pantheon-acceptance-evidence/meeting-followthrough-20261130.1uo81kGt/check-20261226-PyhrFe70/isolate-source-bootstrap-a0355fe74e.log (11/11 test_pg_store_bootstrap_ddl.py passed + 3/3 reruns passed on a0355fe74e)",
+    "synced_origin_dev_sha": "4c3ee1b4ddf095bda11aa99393fde4c9760b0a3f",
+    "ddl_or_assertion_changes": false
+  },
+  "verification": {
+    "commands": [
+      "PYTHONPATH=\"/home/chloe_ong_dev_cctech_support_com/pantheon-acceptance-evidence/meeting-followthrough-20261130.1uo81kGt/check-20261226-PyhrFe70:.\" .venv-pantheon/bin/python3 -m pytest -q /home/chloe_ong_dev_cctech_support_com/pantheon-acceptance-evidence/meeting-followthrough-20261130.1uo81kGt/check-20261226-PyhrFe70/test_item_shape.py /home/chloe_ong_dev_cctech_support_com/pantheon-acceptance-evidence/meeting-followthrough-20261130.1uo81kGt/check-20261226-PyhrFe70/test_mixed_scope.py /home/chloe_ong_dev_cctech_support_com/pantheon-acceptance-evidence/meeting-followthrough-20261130.1uo81kGt/check-20261226-PyhrFe70/test_decision_read.py /home/chloe_ong_dev_cctech_support_com/pantheon-acceptance-evidence/meeting-followthrough-20261130.1uo81kGt/check-20261226-PyhrFe70/test_reason_header.py /home/chloe_ong_dev_cctech_support_com/pantheon-acceptance-evidence/meeting-followthrough-20261130.1uo81kGt/check-20261226-PyhrFe70/test_reason_attribution.py",
+      ".venv-pantheon/bin/python3 -m pytest -q acceptance/test_meeting_action_followthrough.py",
+      ".venv-pantheon/bin/python3 -m pytest -q services/control-plane/bff/tests/test_case_file_views.py",
+      "python3 -m py_compile services/control-plane/bff/agora/committee/owner.py services/control-plane/bff/tests/test_case_file_views.py && python3 -m json.tool docs/deployment/evidence/BFF-MEETING-RESULT-DECISION-REASON-20261226/evidence.json >/dev/null && git diff --check"
+    ],
+    "results": [
+      "106 passed, 1 warning in 7.98s (exit 0; PytestCacheWarning on read-only evidence dir; includes test_item_shape.py 21/21)",
+      "233 passed in 43.25s (exit 0)",
+      "109 passed, 3 warnings in 154.21s (0:02:34) (exit 0)",
+      "STATIC_AND_DIFF_CHECK_OK (exit 0)"
+    ]
+  },
+  "independent_review": {
+    "owner": "Antigravity2",
+    "reviewer": "Codex",
+    "cross_family": true,
+    "status": "pending"
+  },
+  "residuals": [
+    "Hosted read-only verification on the deployed exact BFF + execute-plans PR #1270 pair remains pending deployment (this task performs no deployment or host writes).",
+    "Future natural no_action decisions citing meeting_action_result are non-blocking operational observation only (per 2026-12-20 operator rule).",
+    "Open PRs #9411, #9408, #9403, and #9399 also edit other sections of docs/operations/problem-register.md; this task edits only the existing RC6 WP6.3 W48 line.",
+    "No other defects found in scope."
+  ]
+}

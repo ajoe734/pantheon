@@ -28,6 +28,68 @@ CLAIMABLE_STATUSES = frozenset({"pending", "blocked"})
 AUTO_REDRIVE_MAX_PER_ITEM = 3
 AUTO_REDRIVE_PER_TICK = 3
 
+REDRIVE_WAIT = "wait_transport"
+# Old workers persisted str(URLError) without the exception type. Match only
+# known transport failures on a parked row, never arbitrary provider text.
+_WAIT_TRANSPORT_ERRORS = frozenset({
+    "<urlopen error [Errno 111] Connection refused>",
+    "<urlopen error [Errno 104] Connection reset by peer>",
+    "<urlopen error [Errno 110] Connection timed out>",
+    "<urlopen error [Errno -2] Name or service not known>",
+    "<urlopen error [Errno -3] Temporary failure in name resolution>",
+    "<urlopen error timed out>",
+    "timed out",
+    "[Errno 104] Connection reset by peer",
+    "[Errno -2] Name or service not known",
+    "[Errno -3] Temporary failure in name resolution",
+    "Remote end closed connection without response",
+})
+
+WAITED_TICKET_VERIFICATION_UNAVAILABLE_PREFIX = "waited_ticket_verification_unavailable:"
+TRANSIENT_WAITED_READ_EXCEPTIONS: frozenset[str] = frozenset({
+    "URLError",
+    "TimeoutError",
+    "timeout",
+    "ConnectionError",
+    "ConnectionRefusedError",
+    "ConnectionResetError",
+    "ConnectionAbortedError",
+    "BrokenPipeError",
+    "OSError",
+    "gaierror",
+    "herror",
+    "RemoteDisconnected",
+    "IncompleteRead",
+    "BadStatusLine",
+    "HTTPException",
+    "SSLError",
+    "SSLEOFError",
+})
+
+
+def is_transient_waited_read_reason(reason: Any) -> bool:
+    if not isinstance(reason, str):
+        return False
+    clean = reason.strip()
+    if clean in TRANSIENT_WAITED_READ_EXCEPTIONS:
+        return True
+    if clean.startswith("research_owner_http_"):
+        suffix = clean[len("research_owner_http_"):]
+        if len(suffix) == 3 and suffix.isdigit():
+            code = int(suffix)
+            return 500 <= code <= 599 or code in {408, 429}
+    return False
+
+
+def is_waited_ticket_verification_unavailable(reason: Any) -> bool:
+    if (not isinstance(reason, str)
+            or not reason.startswith(WAITED_TICKET_VERIFICATION_UNAVAILABLE_PREFIX)):
+        return False
+    suffix = reason[len(WAITED_TICKET_VERIFICATION_UNAVAILABLE_PREFIX):]
+    if not suffix or suffix != suffix.strip():
+        return False
+    return is_transient_waited_read_reason(suffix)
+
 REDRIVE_AUTH = "auth"
 REDRIVE_ENSURE = "ensure"
 REDRIVE_WRITEBACK = "writeback"  # learn-feedback refused 401/403
@@ -48,6 +110,17 @@ def recoverable_kind(reason: str | None) -> str | None:
     return None
 
 
+def redrive_kind(row: Mapping[str, Any]) -> str | None:
+    reason = row.get("last_error")
+    if (row.get("phase") == "waiting_for_evidence"
+            and (reason in _WAIT_TRANSPORT_ERRORS
+                 or is_waited_ticket_verification_unavailable(reason))
+            and not row.get("memo_id") and not row.get("handoff_id")
+            and not row.get("acknowledged_at")):
+        return REDRIVE_WAIT
+    return recoverable_kind(reason)
+
+
 def recovery_exhausted(row: Mapping[str, Any]) -> bool:
     """A dead letter recovery will never redrive: not recoverable, or budget spent.
 
@@ -57,7 +130,7 @@ def recovery_exhausted(row: Mapping[str, Any]) -> bool:
     if str(row.get("status") or "") != "dead_letter":
         return False
     return (
-        recoverable_kind(row.get("last_error")) is None
+        redrive_kind(row) is None
         or int(row.get("replay_count") or 0) >= AUTO_REDRIVE_MAX_PER_ITEM
     )
 
@@ -107,6 +180,8 @@ class WorkflowStateStore:
         self.path = Path(path)
         self.path.parent.mkdir(parents=True, exist_ok=True)
         self._now = now
+        # Round-robin the bounded owner checks even if earlier rows are ineligible.
+        self.wait_probe_offset = 0
         self._bootstrap()
 
     def _connect(self) -> sqlite3.Connection:
@@ -440,6 +515,7 @@ class WorkflowStateStore:
             UPDATE consultation_work_items
                SET status = 'pending',
                    phase = ?,
+                   blocked_count = 0,
                    available_at = ?,
                    lease_owner = NULL,
                    lease_token = NULL,
@@ -534,6 +610,7 @@ class WorkflowStateStore:
         tenant_id: str,
         request_id: str,
         max_redrives: int = AUTO_REDRIVE_MAX_PER_ITEM,
+        expected_epoch: int | None = None,
     ) -> bool:
         """Automatic, budgeted redrive of one dead letter; same row, same request id.
 
@@ -558,8 +635,40 @@ class WorkflowStateStore:
                    AND request_id = ?
                    AND status = 'dead_letter'
                    AND replay_count < ?
+                   AND (? IS NULL OR lease_epoch = ?)
                 """,
-                (now, now, tenant_id, request_id, int(max_redrives)),
+                (now, now, tenant_id, request_id, int(max_redrives), expected_epoch, expected_epoch),
+            ).rowcount
+        return changed == 1
+
+    def exhaust_dead_letter(
+        self,
+        *,
+        tenant_id: str,
+        request_id: str,
+        reason: str,
+        expected_epoch: int | None = None,
+    ) -> bool:
+        """Mark a dead_letter item permanently ineligible under lease-epoch fencing.
+
+        Preserves status='dead_letter', phase, and truthful replay_count while
+        recording a non-recoverable reason so recovery_exhausted(row) becomes True
+        and future recovery ticks stop probing the row.
+        """
+        now = self._now()
+        clean_reason = str(reason or "wait_recovery_ineligible")[:500]
+        with self._connect() as connection:
+            changed = connection.execute(
+                """
+                UPDATE consultation_work_items
+                   SET last_error = ?,
+                       updated_at = ?
+                 WHERE tenant_id = ?
+                   AND request_id = ?
+                   AND status = 'dead_letter'
+                   AND (? IS NULL OR lease_epoch = ?)
+                """,
+                (clean_reason, now, tenant_id, request_id, expected_epoch, expected_epoch),
             ).rowcount
         return changed == 1
 

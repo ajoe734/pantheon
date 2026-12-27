@@ -803,11 +803,14 @@ def test_normal_chair_provider_schema_carries_explicit_adoption_and_prior_result
     assert 'zero proposals is valid' in prompt and 'can_receive_persona_action' in prompt
     assert 'decision=return' in prompt and 'correction required' in prompt
     assert 'Never repeat a prior action_id or ticket_id' in prompt
-    assert 'same assignee' in prompt and 'prior research as cited support' in prompt
+    assert 'same assignee' in prompt and 'distinct new work' in prompt
     assert 'reserved even when their prior_actions page is not loaded' in prompt
     assert 'never invent an action_review from an unloaded reference' in prompt
     assert 'prior_actions_source.named_original' in prompt and 'never substitute another ticket' in prompt
     assert 'execution_authority=none' in prompt
+    assert 'prior_submission_not_source_support' in prompt
+    assert 'discussion, relation tracking' in prompt
+    assert 'neither alone nor mixed with facts:*' in prompt
     schema = _extract_prompt_schema(prompt)['properties']['event_content']
     jsonschema.validate(event, schema)
     returned = reply.json()['contribution']['event_content']['synthesis']
@@ -1013,5 +1016,6 @@ def test_round_2_chair_prompt_requires_real_source_refs_for_new_research(tmp_pat
         assert resp.status_code in (200, 502), resp.text
         prompts[rnd] = double.prompts[0] if double.prompts else ""
     assert "source_refs" in prompts[2] and "never invent a reference" in prompts[2]
+    assert "never meeting_action:* or prior ticket references, alone or mixed" in prompts[2]
     assert "original ticket_id and create nothing new" in prompts[2]
     assert "never invent a reference" not in prompts[3]

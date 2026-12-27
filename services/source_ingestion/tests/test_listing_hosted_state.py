@@ -264,6 +264,23 @@ def test_listing_older_than_the_last_trading_day_is_reported_with_its_age(tmp_pa
     assert hosted.filter_for_run() is not None  # three trading day rule: still usable
 
 
+def test_hosted_calendar_and_explicit_counter_cover_staleness_and_expiry(tmp_path):
+    state = _small_state("2026-12-24")
+    state.allowlist["030002"]["last_seen"] = "2026-12-23"
+    path = tmp_path / HOSTED_STATE_FILENAME
+    state.save(path)
+    for day, age, status in [("2026-12-28", 1, "fresh"), ("2026-12-30", 3, "stale_ok"),
+                             ("2026-12-31", 4, "listing_unavailable")]:
+        hosted = HostedListing(path, mode="shadow", today=lambda: day)
+        health = hosted.health()
+        assert (health["age_trading_days"], health["status"]) == (age, status)
+        assert health["expired_warrant_count"] == int(age == 1)
+        assert (hosted.filter_for_run() is None) == (age > 3)
+    injected = HostedListing(path, today=lambda: "2026-12-28", trading_days_between=lambda start, end: 2)
+    health = injected.health()
+    assert health["age_trading_days"] == 2 and health["status"] == "stale_ok" and health["expired_warrant_count"] == 0
+
+
 def test_enforce_applies_the_three_trading_day_rule(tmp_path):
     hosted = _hosted(tmp_path, "enforce", today="2026-11-19")  # 3 trading days
     assert hosted.health()["status"] == "stale_ok" and hosted.filter_for_run() is not None

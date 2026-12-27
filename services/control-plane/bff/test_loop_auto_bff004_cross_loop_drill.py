@@ -356,7 +356,8 @@ class TestDrill2RuntimeToIncidentToEvolutionProposal:
         assert pm_result.postmortem.status == "draft"
 
         # ---- Step 4: Postmortem published ----
-        shared_store.update_postmortem_status(pm_id, "published")
+        for status in ("review", "approved", "published"):
+            shared_store.update_postmortem_status(pm_id, status)
         published_pm = shared_store.get_postmortem(pm_id)
         assert published_pm is not None
         assert published_pm.status == "published"
@@ -413,7 +414,8 @@ class TestDrill2RuntimeToIncidentToEvolutionProposal:
         pm_consumer = ResolvedIncidentPostmortemDraftConsumer(incident_store=shared_store)
         pm_result = pm_consumer.consume({"incident_id": incident_id})
         pm_id = pm_result.postmortem.postmortem_id
-        shared_store.update_postmortem_status(pm_id, "published")
+        for status in ("review", "approved", "published"):
+            shared_store.update_postmortem_status(pm_id, status)
 
         evo_client = TestClient(evo_main.app, raise_server_exceptions=False)
 

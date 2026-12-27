@@ -369,7 +369,7 @@ class Caller:
         people_after, bindings_after = self._roster(bff)
         if people_after != people or bindings_after != bindings:
             raise Unproven("roster_changed_during_read", "registry roster changed while the witness was read")
-        groups = pnl_groups([{**r, "raw": pnl_ledger[r["runtime_id"]]} for r in rows])
+        groups = pnl_groups([{**r, "raw": pnl_ledger[r["runtime_id"]]} for r in rows], include_members=True)
         return {
             "tenant_id": tenant, "captured_at": self.now().isoformat(),
             "provenance": [
