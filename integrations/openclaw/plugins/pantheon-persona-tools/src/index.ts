@@ -30,6 +30,8 @@ import {
 } from "./market_data_mcp.js";
 import {
   RESEARCH_AUTHORITY_MCP_SERVER_ID,
+  RESEARCH_WORKER_GATEWAY_MCP_SERVER_ID,
+  TOOL_QUANT_DIAGNOSTICS,
   RESEARCH_AUTHORITY_TOOL_ALIAS_MAP,
   TOOL_PRICING_ANALYTICS,
   TOOL_RESEARCH_BACKTEST,
@@ -115,7 +117,6 @@ export {
   type ResearchAuthorityJsonRpcResponse,
 } from "./research_authority_mcp.js";
 
-const TOOL_QUANT_DIAGNOSTICS = "quant_research_run_diagnostics";
 const TOOL_QUANT_DIAGNOSTICS_ALIAS = "quant_research.run_diagnostics";
 
 export const GOVERNED_MCP_TOOLS = new Set<string>([
@@ -125,15 +126,12 @@ export const GOVERNED_MCP_TOOLS = new Set<string>([
   TOOL_QUANT_DIAGNOSTICS,
 ]);
 
-const RESEARCH_WORKER_GATEWAY_MCP_SERVER_ID = "pantheon-research-worker-gateway-mcp";
-
-const GOVERNED_MCP_SERVER_PREFIXES = [
-  `${MARKET_DATA_MCP_SERVER_ID}__`,
-  `${RESEARCH_AUTHORITY_MCP_SERVER_ID}__`,
-  `${RESEARCH_AUTHORITY_MCP_SERVER_ID.slice(0, 30)}__`,
-  `${RESEARCH_WORKER_GATEWAY_MCP_SERVER_ID}__`,
-  `${RESEARCH_WORKER_GATEWAY_MCP_SERVER_ID.slice(0, 30)}__`,
-] as const;
+const MCP_OWNER: Readonly<Record<string, string>> = {
+  [TOOL_MARKET_DATA_SNAPSHOT]: MARKET_DATA_MCP_SERVER_ID,
+  [TOOL_RESEARCH_BACKTEST]: RESEARCH_AUTHORITY_MCP_SERVER_ID,
+  [TOOL_PRICING_ANALYTICS]: RESEARCH_AUTHORITY_MCP_SERVER_ID,
+  [TOOL_QUANT_DIAGNOSTICS]: RESEARCH_WORKER_GATEWAY_MCP_SERVER_ID,
+};
 
 const CANONICAL_DYNAMIC_TOOL_ALIASES: Readonly<Record<string, string>> = {
   [TOOL_MARKET_DATA_SNAPSHOT_ALIAS]: TOOL_MARKET_DATA_SNAPSHOT,
@@ -141,15 +139,15 @@ const CANONICAL_DYNAMIC_TOOL_ALIASES: Readonly<Record<string, string>> = {
   ...RESEARCH_AUTHORITY_TOOL_ALIAS_MAP,
 };
 
-function normalizeDynamicToolName(raw: string): string {
-  let clean = raw;
-  for (const prefix of GOVERNED_MCP_SERVER_PREFIXES) {
-    if (clean.startsWith(prefix)) {
-      clean = clean.slice(prefix.length);
-      break;
-    }
-  }
-  return CANONICAL_DYNAMIC_TOOL_ALIASES[clean] ?? clean;
+function normalizeDynamicToolName(raw: string): string | null {
+  const split = raw.lastIndexOf("__");
+  const name = split < 0 ? raw : raw.slice(split + 2);
+  const canonical = CANONICAL_DYNAMIC_TOOL_ALIASES[name] ?? name;
+  if (split < 0) return canonical;
+  if (!GOVERNED_MCP_TOOLS.has(canonical)) return raw;
+  const owner = MCP_OWNER[canonical];
+  const prefix = raw.slice(0, split);
+  return owner && (prefix === owner || prefix === owner.slice(0, 30)) ? canonical : null;
 }
 
 // Keep explicit symbol references so consumers know canonical research authority tool IDs.
@@ -1472,6 +1470,9 @@ export function createPlugin(deps: PluginDeps = {}) {
             const isObservedPersona = isObservedPersonaSession || isMissingIdentityForObservedPersona;
             const isNativeGoverned = NATIVE_GOVERNED_TOOLS.has(tool);
             const canonicalTool = normalizeDynamicToolName(tool);
+            if (canonicalTool === null) {
+              return { block: true, blockReason: "persona tool blocked: unauthorized_tool_namespace" };
+            }
             const isGovernedMcpTool = GOVERNED_MCP_TOOLS.has(canonicalTool);
             if (!known && !isObservedPersona && !isGovernedMcpTool) {
               return undefined;
