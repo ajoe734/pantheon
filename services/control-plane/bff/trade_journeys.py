@@ -715,7 +715,11 @@ def _current_stage(snapshot: Mapping[str, Any]) -> Optional[str]:
     for stage in reversed(STAGES):
         if stage in stages:
             info = stages.get(stage)
-            if isinstance(info, Mapping) and info.get("status") == "not_submitted":
+            if isinstance(info, Mapping) and (
+                info.get("status") == "not_submitted"
+                # A hold records risk/order as skipped: no order was ever sent.
+                or (stage in ("risk_evaluation", "order_submission") and info.get("status") == "skipped")
+            ):
                 continue
             return stage
     for stage in reversed(STAGES):

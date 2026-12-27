@@ -921,7 +921,8 @@ def test_chair_string_citations_resolve_real_content_and_private_memory_is_refus
     item["memory_layer"] = "persona_private"
     research["tickets"][tid].update(action_state="returned", revision=2, required_actor=persona["persona_id"])
     observed = controller.owners.observe_meeting_actions(persona, {})
-    # The verified ticket stays visible (request_input only); the private source is never exposed.
+    # The obligation stays visible, but the private source cannot prompt a human workaround.
+    assert observed["runnable"][0]["source_recovery"] == "hold"
     assert [r["source_unavailable"] for r in observed["runnable"]] == ["private_source_forbidden"]
     assert observed["runnable"][0]["evidence_refs"] == []
     assert observed["unavailable"][0]["reason"] == "private_source_forbidden"
@@ -2680,3 +2681,288 @@ def test_observe_meeting_actions_batch_reads_failed_chair_reviews_into_observe_a
     assert not degraded["unavailable"]
     assert degraded["chair_review_readback"]["status"] == "unavailable"
     assert len(degraded["verified_results"]) == 3
+
+
+@pytest.mark.parametrize("count,position", [(1, 1), (2, 1), (3, 3), (2, 0)])
+def test_prior_link_keeps_independent_issued_snapshots(action_system, assigned_meeting, count, position):
+    from types import SimpleNamespace
+    from services.consultation.meeting_outputs import source_identity
+
+    controller, gateway, owner, _, research = action_system
+    persona = owner.list_json()[0]
+    tid, mid, refs = assigned_meeting
+    case = research["meetings"][mid]["case_file"]
+    case["case_file_id"] = "case-original"
+    prior = "meeting_action:rt-action-" + "a" * 32
+    case["groups"]["facts"]["items"].append(
+        {"item_id": prior, "kind": "meeting_action_result", "excerpt": "Ineligible prior body"})
+    raw = research["tickets"][tid]
+    origins = raw["meeting_action"]["source_refs"] = refs[:count]
+    origins.insert(position, prior)
+    current, = controller.owners.observe_meeting_actions(persona, {})["runnable"]
+    assert current["source_recovery"] == "cite_or_request" and not current.get("source_unavailable")
+    assert [r["artifact_id"] for r in current["evidence_refs"]] == refs[:count]
+    assert current["missing_sources"] == [{"source_ref": None, "source_index": position,
+        "origin": "meeting_action", "reason": "prior_submission_not_source_support"}]
+    exact = source_identity(current["evidence_refs"][0])
+    packet = {"packet_id": "test", "persona_cycle": {"tool_use": {"run_id": "r", "run_ref": "r"}}}
+    for field in ("meeting_id", "case_file_id", "checksum"):
+        partial = {k: v for k, v in exact.items() if k != field}
+        for citations in ([], [partial], [exact, partial], [dict(exact, **{field: "other"})]):
+            proposal = SimpleNamespace(parameters={"action": "submit", "title": "Baseline",
+                "analysis": "Compare the supplied snapshots.", "evidence_refs": citations})
+            with pytest.raises(ValueError, match="approved_source_unavailable|unapproved_analysis_reference|analysis_must_link"):
+                controller.owners.meeting_action_plan(persona, current, proposal, packet)
+    propose(gateway, tid, evidence_refs=[exact, dict(exact, artifact_id=prior)])
+    failed = controller.consume_run(persona, "job-1", run(1))
+    assert failed["persona_cycle"]["decisions"][0]["status"] == "rejected"
+    assert raw["action_state"] == "open" and not research["commands"] and not research["notes"]
+    prompt = gateway["prompts"][persona["persona_id"]]
+    assert "Ineligible prior body" not in prompt and "cite_or_request" in prompt
+    assert all(r["excerpt"] in prompt for r in current["evidence_refs"])
+    propose(gateway, tid, evidence_refs=[exact])
+    submitted = controller.consume_run(persona, "job-1", run(2))
+    plan, = submitted["persona_cycle"]["meeting_action_attempts"]
+    assert plan["result"]["status"] == raw["action_state"] == "submitted"
+    assert plan["note"]["source_refs"][:-1] == [exact]
+    assert plan["missing_sources"] == current["missing_sources"]
+    assert plan["original_source_unavailable"] == "prior_submission_not_source_support"
+
+
+def test_mixed_prior_gap_precedence_and_operator_request(action_system, assigned_meeting):
+    from itertools import permutations
+
+    controller, gateway, owner, _, research = action_system
+    persona = owner.list_json()[0]
+    tid, mid, refs = assigned_meeting
+    prior, missing, test = "meeting_action:older", "facts:missing", "facts:test"
+    research["meetings"][mid]["case_file"]["groups"]["facts"]["items"].extend([
+        {"item_id": prior, "kind": "meeting_action_ticket", "excerpt": "Earlier work"},
+        {"item_id": test, "is_test": True, "excerpt": "Excluded data"},
+    ])
+    action = research["tickets"][tid]["meeting_action"]
+    for gaps, reason, recovery in (
+        ([prior, missing], "meeting_source_not_resolved", "request_input"),
+        ([prior, missing, test], "test_source_forbidden", "hold"),
+    ):
+        for order in permutations(gaps):
+            action["source_refs"] = [refs[0], *order]
+            row, = controller.owners.observe_meeting_actions(persona, {})["runnable"]
+            assert row["source_unavailable"] == row["original_source_unavailable"] == reason
+            assert row["source_recovery"] == recovery and not row["evidence_refs"]
+    action["source_refs"] = [prior, refs[0]]
+    requirement = "Provide the missing dated baseline for comparison."
+    propose(gateway, tid, "request_input", missing_requirement=requirement)
+    packet = controller.consume_run(persona, "job-1", run(1))
+    plan, = packet["persona_cycle"]["meeting_action_attempts"]
+    assert plan["result"]["status"] == "waiting_for_input" and not research["notes"]
+    assert plan["command"]["human_actor_id"] == "operator" and plan["command"]["reason"] == requirement
+    assert plan["original_source_unavailable"] == "prior_submission_not_source_support"
+
+
+def test_original_return_with_forbidden_search_requires_exact_reviewer(action_system, archived_search_owner):
+    from services.consultation.meeting_outputs import source_identity
+
+    controller, gateway, owner, _, research = action_system
+    persona = owner.list_json()[0]
+    raw, _ = returned_ticket(research, persona["persona_id"])
+    old, new = local_review_sources(research, persona, raw)
+    tid = raw["ticket_id"]
+    controller.owners.env.update(archived_search_owner.env)
+    denied = [dict(item, excerpt="Forbidden test payload") for item in archived_search_owner.items[:3]]
+    old["case_file"]["groups"]["evidence"] = {"items": denied}
+    raw["meeting_action"]["source_refs"].extend(item["item_id"] for item in denied)
+    original = copy.deepcopy(raw)
+    current, = controller.owners.observe_meeting_actions(persona, {})["runnable"]
+    issued = [source_identity(r) for r in current["evidence_refs"] if r["meeting_id"] == old["meeting_id"]]
+    assert len(issued) == 3
+    assert [r["reason"] for r in current["missing_sources"]] == ["test_source_forbidden"] * 3
+    reviewer = source_identity(next(r for r in current["evidence_refs"] if r["artifact_id"].endswith("@14")))
+    assert reviewer["meeting_id"] == new["meeting_id"]
+    propose(gateway, tid, "request_input", missing_requirement="Supply a baseline.")
+    request = controller.consume_run(persona, "job-1", run(1))
+    assert request["persona_cycle"]["decisions"][0]["status"] == "rejected"
+    for n, refs in enumerate((
+        [], issued, raw["evidence_refs"], [{"kind": "meeting_case_item", "artifact_id": denied[0]["item_id"]}],
+        [dict(reviewer, checksum=old["case_file"]["digest"])],
+        [dict(reviewer, case_file_id="wrong")], [dict(reviewer, meeting_id=old["meeting_id"])],
+        [{"kind": reviewer["kind"], "artifact_id": reviewer["artifact_id"]}],
+    ), 2):
+        propose(gateway, tid, evidence_refs=refs)
+        rejected = controller.consume_run(persona, "job-1", run(n))
+        assert rejected["persona_cycle"]["decisions"][0]["status"] == "rejected"
+    assert raw == original and not research["commands"] and len(research["notes"]) == 1
+    propose(gateway, tid, evidence_refs=[reviewer])
+    packet = controller.consume_run(persona, "job-1", run(n + 1))
+    decision, = packet["persona_cycle"]["decisions"]
+    assert decision["status"] == "submitted", decision
+    plan, = packet["persona_cycle"]["meeting_action_attempts"]
+    assert plan["command"]["expected_revision"] == 2 and raw["revision"] == 3
+    assert plan["original_source_unavailable"] == "test_source_forbidden"
+    assert plan["note"]["source_refs"][:-1] == [reviewer]
+    assert current["source_recovery"] == "cite_replacement"
+    assert "Forbidden test payload" not in json.dumps(packet)
+    assert "parameters.evidence_refs" in gateway["prompts"][persona["persona_id"]]
+    assert controller.owners.meeting_action_execute(persona, plan)["status"] == "submitted"
+    assert len(research["commands"]) == 1 and len(research["notes"]) == 2
+
+
+def test_original_prior_action_operator_reply_pg(world, action_system, monkeypatch):
+    from urllib.error import HTTPError
+    from services.research.tests.test_meeting_action_tickets import (
+        URL, advance, assignment, command, create, headers,
+    )
+
+    controller, gateway, owner, _, research = action_system
+    persona = owner.list_json()[0]
+    pid = persona["persona_id"]
+    prior = "meeting_action:rt-action-outdated"
+    payload = assignment(owner=pid, subject="pool:" + pid)
+    payload["meeting_action"]["source_refs"] = [prior]
+    original = create(world, payload)
+    tid = original["ticket_id"]
+    mid = original["meeting_action"]["meeting_id"]
+    research["meetings"][mid] = {
+        "meeting_id": mid, "tenant_id": persona["tenant_id"],
+        "case_file": {"digest": "origin", "groups": {"facts": {"items": [
+            {"item_id": prior, "kind": "meeting_action_result", "excerpt": "Ineligible prior body"}
+        ]}}},
+    }
+
+    def research_http(p, path, *, method="GET", body=None):
+        response = world[1].request(method, path, json=body,
+                                    headers=headers("persona-pool-cycle", ("service",), p["tenant_id"]))
+        if response.status_code >= 400:
+            raise HTTPError(path, response.status_code, "owner failure", None, None)
+        return response.json()
+
+    monkeypatch.setattr(controller.owners, "_action_http", research_http)
+    propose(gateway, tid)
+    for n in (1, 2):
+        packet = controller.consume_run(persona, "job-1", run(n))
+        assert packet["persona_cycle"]["decisions"][0]["reason"] == (
+            "approved_source_unavailable:prior_submission_not_source_support")
+    missing = "Supply a dated, authorized drawdown sample for the baseline comparison."
+    propose(gateway, tid, "request_input", missing_requirement=missing, human_actor_id="invented")
+    request = controller.consume_run(persona, "job-1", run(3))
+    decision, = request["persona_cycle"]["decisions"]
+    assert decision["status"] == "waiting_for_input", decision
+    prompt = gateway["prompts"][pid]
+    assert "source_recovery" in prompt and "request_input" in prompt and "Ineligible prior body" not in prompt
+    plan, = request["persona_cycle"]["meeting_action_attempts"]
+    assert controller.owners.meeting_action_execute(persona, plan)["status"] == "waiting_for_input"
+    waiting = advance(world[1].get(f"{URL}/{tid}", headers=headers("staff", ("operator",))))
+    assert waiting["required_actor"] == "operator" and waiting["input_request"]["reason"] == missing
+    assert waiting["revision"] == 1 and not waiting["evidence_refs"]
+    assert controller.owners.observe_meeting_actions(persona, {})["runnable"] == []
+    reply = {"title": "Baseline", "body": "Dated desk observation of drawdown was 0.08."}
+    assert command(world, waiting, "provide_input", actor=pid, evidence_note=reply).status_code == 403
+    resumed = advance(command(world, waiting, "provide_input", actor="staff", roles=("operator",),
+                              evidence_note=reply))
+    assert resumed["required_actor"] == pid and resumed["revision"] == 2
+    stale = controller.owners.meeting_action_execute(persona, plan)
+    assert stale["status"] == "rejected" and stale["reason"] == "stale_execution_revision"
+    refs = resumed["human_input"]["evidence_refs"]
+    propose(gateway, tid, evidence_refs=[{"kind": "meeting_case_item", "artifact_id": prior}])
+    refused = controller.consume_run(persona, "job-1", run(4))
+    assert refused["persona_cycle"]["decisions"][0]["status"] == "rejected"
+    propose(gateway, tid, evidence_refs=refs)
+    corrected = controller.consume_run(persona, "job-1", run(5))
+    plan, = corrected["persona_cycle"]["meeting_action_attempts"]
+    assert plan["original_source_unavailable"] == "prior_submission_not_source_support"
+    assert plan["result"]["status"] == "submitted" and reply["body"] in gateway["prompts"][pid]
+    assert controller.owners.meeting_action_execute(persona, plan)["status"] == "submitted"
+    final = advance(world[1].get(f"{URL}/{tid}", headers=headers()))
+    assert final["meeting_action"] == original["meeting_action"] and final["owner"] == pid
+    assert final["required_actor"] == "consultation-svc" and final["revision"] == 3
+    assert [e["action"] for e in final["lifecycle_history"][1:]] == ["request_input", "provide_input", "submit"]
+    assert plan["note"]["source_refs"][0]["checksum"] == refs[0]["checksum"]
+
+
+def test_original_gap_cannot_mask_hard_denials_or_invalid_review(action_system, archived_search_owner):
+    from types import SimpleNamespace
+
+    controller, _, owner, _, research = action_system
+    ports = controller.owners
+    persona = owner.list_json()[0]
+    raw, _ = returned_ticket(research, persona["persona_id"])
+    old, review = local_review_sources(research, persona, raw)
+    ports.env.update(archived_search_owner.env)
+    forbidden = dict(archived_search_owner.items[0], excerpt="Never expose test content")
+    other = dict(archived_search_owner.items[-1], excerpt="Never expose failed owner content")
+    old["case_file"]["groups"]["evidence"] = {"items": [forbidden, other]}
+    raw["meeting_action"]["source_refs"] = [forbidden["item_id"]]
+    packet = {"packet_id": "test", "persona_cycle": {"tool_use": {"run_id": "r", "run_ref": "r"}}}
+
+    def check_hold():
+        observed = ports.observe_meeting_actions(persona, {})
+        row, = observed["runnable"]
+        assert row["source_recovery"] == "hold" and not row["evidence_refs"]
+        assert "Never expose" not in json.dumps(observed)
+        for action in ("submit", "request_input"):
+            proposal = SimpleNamespace(parameters={"action": action, "missing_requirement": "Supply baseline.",
+                                                   "analysis": "Correction", "title": "Baseline"})
+            with pytest.raises(ValueError, match="approved_source_unavailable"):
+                ports.meeting_action_plan(persona, row, proposal, packet)
+
+    snapshot, = review["prior_actions"]
+    snapshot["revision"] += 1
+    check_hold()
+    snapshot["revision"] -= 1
+    raw["meeting_action"]["source_refs"].append(other["item_id"])
+    for code in (401, 403, 404, 503):
+        archived_search_owner.faults["http"] = code
+        check_hold()
+    archived_search_owner.faults.clear()
+    other["visibility"] = "private"
+    check_hold()
+    other.pop("visibility")
+    other["tenant_id"] = "foreign"
+    check_hold()
+    other.pop("tenant_id")
+    other["status"] = "denied"
+    check_hold()
+    assert not research["commands"]
+
+
+def test_prior_ticket_gap_rejects_unverified_human_evidence(action_system):
+    from types import SimpleNamespace
+
+    controller, _, owner, _, research = action_system
+    persona = owner.list_json()[0]
+    raw, = research["tickets"].values()
+    tid = raw["ticket_id"]
+    prior = "meeting_action:older"
+    raw["meeting_action"]["source_refs"] = [prior]
+    research["meetings"]["meeting-origin"] = {
+        "meeting_id": "meeting-origin", "tenant_id": "tenant-a",
+        "case_file": {"digest": "original", "groups": {"facts": {"items": [
+            {"item_id": prior, "kind": "meeting_action_ticket", "excerpt": "Previous action"}
+        ]}}},
+    }
+    nid = "human-note"
+    note = {"id": nid, "note_id": nid, "title": "Evidence", "body": "Unverified replacement body",
+            "source_refs": [], "_meeting_binding": {"ticket_id": tid, "tenant_id": "tenant-a", "actor_id": "staff"}}
+    ref = {"kind": "research_note", "artifact_id": nid, "tenant_id": "tenant-a", "checksum": digest(note)}
+    raw.update(action_state="in_progress", revision=2, input_request={"human_actor_id": "operator"},
+               human_input={"provided_by": "staff", "provided_at": "2026-12-25T12:00:00Z", "evidence_refs": [ref]})
+    packet = {"packet_id": "test", "persona_cycle": {"tool_use": {"run_id": "r", "run_ref": "r"}}}
+    for changes in (
+        {"is_test": True}, {"metadata": {"test_only": True}}, {"visibility_scope": "private"},
+        {"tenant_id": "other"}, {"note_id": "wrong"}, {"body": "Changed without updating digest"},
+        {"_meeting_binding": {**note["_meeting_binding"], "actor_id": "someone-else"}},
+        {"_meeting_binding": {**note["_meeting_binding"], "ticket_id": "foreign"}},
+        {"source_refs": [prior]},
+    ):
+        saved = {**note, **changes}
+        ref["checksum"] = digest(note if "body" in changes else saved)
+        research["notes"][nid] = {**saved, "_meeting_digest": ref["checksum"]}
+        observed = controller.owners.observe_meeting_actions(persona, {})
+        row, = observed["runnable"]
+        assert row["source_recovery"] == "hold" and not row["evidence_refs"]
+        assert saved["body"] not in json.dumps(observed)
+        for action in ("request_input", "submit"):
+            proposal = SimpleNamespace(parameters={"action": action, "missing_requirement": "Supply baseline.",
+                                                   "analysis": "Correction", "title": "Baseline", "evidence_refs": [ref]})
+            with pytest.raises(ValueError, match="approved_source_unavailable"):
+                controller.owners.meeting_action_plan(persona, row, proposal, packet)
