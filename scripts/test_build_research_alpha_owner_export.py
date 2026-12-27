@@ -613,7 +613,7 @@ def native_rows(tmp_path):
 def test_native_task_reduction(native_rows, index):
     task = native_rows[index]
     assert "constraints" not in task
-    reduced = builder._research_row(task, task=True)
+    reduced = builder._research_row(task, task=True, owner="tenant-a")
     assert reduced["constraints"] == {}
     for key in ("id", "task_id", "tenant_id", "task_type", "status", "created_at"):
         assert reduced[key] == task[key]
@@ -629,7 +629,7 @@ def test_native_task_reduction(native_rows, index):
 ])
 def test_native_task_requires_owner_shape(native_rows, index, changes):
     with pytest.raises(builder.check.Invalid):
-        builder._research_row({**native_rows[index], **changes}, task=True)
+        builder._research_row({**native_rows[index], **changes}, task=True, owner="tenant-a")
 
 
 def test_conventional_tasks_still_require_constraints(raw):
@@ -639,7 +639,7 @@ def test_conventional_tasks_still_require_constraints(raw):
         with pytest.raises(builder.check.Invalid, match="tasks.constraints"):
             builder.build_export(raw, "tenant-a")
         task["constraints"] = {"data_scope": "test", "tenant_id": "tenant-a"}
-        assert builder._research_row(task, task=True)["constraints"] == task["constraints"]
+        assert builder._research_row(task, task=True, owner="tenant-a")["constraints"] == task["constraints"]
 
 
 @pytest.fixture
@@ -664,6 +664,7 @@ def test_native_task_missing_required_field(mixed_raw, native_rows, index, field
     (0, "metadata.dataset_lineage.tenant_id", "other", "conflicting_tenant"),
     (1, "query_plan.tenant_id", "other", "tasks.constraints"),
     (2, "tenant_id", "other", "ownership"),
+    (2, "metadata.dataset_lineage.tenant_id", "other", "conflicting_tenant"),
     (2, "metadata.dataset_lineage.persona_ids", ["unknown"], "missing_lineage"),
     (0, "metadata.dataset_lineage.persona_ids", "test", "persona_ids"),
     (1, "tenant_id", "other", "tasks.total"),
@@ -679,6 +680,8 @@ def test_native_task_rejects_invalid_capture(mixed_raw, native_rows, index, path
 
 
 def test_collect_cli_mixed_native_tasks(owners, mixed_raw, snapshot, tmp_path):
+    from services.control_plane.bff.research.routes.tasks import _scoped_tasks
+
     url, _, seen, tenants = owners
     raw = mixed_raw
     original = deepcopy(raw)
@@ -696,7 +699,13 @@ def test_collect_cli_mixed_native_tasks(owners, mixed_raw, snapshot, tmp_path):
     reads = builder.collect_reads("https://research.internal", "read-token", "tenant-a",
                                   fetch=_scoped_fetch(raw)[0])
     assert raw == original
-    assert export["tasks"]["excluded_unscoped_count"] == 1
+    # The viewer receives the scoped body without the legacy or foreign row.
+    # It must agree with the export using the owner's headers alone.
+    _, headers, body = _scoped_fetch(raw)[0](
+        "https://research.internal" + builder.SOURCES["tasks"], "read-token", "tenant-a")
+    viewer_tasks, excluded_count = _scoped_tasks(body, headers, "tenant-a")
+    assert viewer_tasks == reads["tasks"]["body"]
+    assert excluded_count == export["tasks"]["excluded_unscoped_count"] == 1
     for section, key, excluded in (("tasks", "task_id", {"unscoped", "external"}),
                                    ("runs", "run_id", {"outside"})):
         source = raw[section]
@@ -719,6 +728,8 @@ def test_collect_cli_mixed_native_tasks(owners, mixed_raw, snapshot, tmp_path):
     for page in snapshot["research_pages"]:
         meta = page["body"]["meta"]
         meta["hidden_non_real_count"] = meta["surfaces"]["research_tasks"]["hidden_non_real_count"] = 5
+        for level in (meta, meta["surfaces"]["research_tasks"]):
+            level["excluded_unscoped_count"] = excluded_count
     for page in snapshot["alpha_pages"]:
         page["body"]["meta"]["surfaces"]["alpha_factory_runs"]["runs_used"] = 2
     report = verify_snapshot({**snapshot, **export}, "tenant-a")
