@@ -77,7 +77,8 @@
     "services/telemetry/pool_risk_snapshot.py (Codex PR #9365 round-7 fix): unified 5-state policy provenance (_PROV_DIRECT, _PROV_LEGACY_UNKNOWN, _PROV_CARRIED, _PROV_FAILED, _PROV_ABSENT) via _row_policy_provenance, _prov_direct_flag, _write_policy_meta, and _ts_replaces across upsert, _collect_direct_policy_days, _idle_policy_facts, _apply_policy_to_row, and _reconcile_policy_rows; removed rank>=2 direct-read shortcut, default _policy_direct=True in upsert, valuation/rank-wins policy overrides, and same-digest provenance downgrades; kept _policy_direct omitted and _policy_observed_at=None when measurement _observed_at is written onto legacy unknown rows so policy-free heartbeats never overwrite or downgrade legacy boundaries while preserving genuine same-day updates, explicit failure refusal, and rollover isolation.",
     "services/telemetry/pool_risk_snapshot.py (Codex PR #9365 round-8 fix 1): separated failure timestamp (_policy_failed_at) from measurement (_observed_at) and resolution (_policy_observed_at) timestamps across _INTERNAL_TRANSIENT_KEYS, _write_policy_meta, _row_policy_failed_at, upsert (all _PROV_FAILED branches and equal-key _ts_replaces measurement comparison), _day_failure_from_history, _apply_policy_to_row, _reconcile_policy_rows, and all three _apply_event upsert calls; removed idle_obs_at = idle_unavail_at substitution so pre-resolution RiskPolicyError never falsely stamps measurement time (e.g. 06:30Z) as failure time while retaining genuine later failures and missing-limit refusal.",
     "services/telemetry/pool_risk_snapshot.py (Codex PR #9365 round-8 fix 2): added sibling summary key ACCOUNT_OBSERVED_AT_KEY (_pool_risk_account_observed_at, ~58 B in-place, leaving ACCOUNT_KEY schema unchanged), cleared it in _reset_stale_policy_meta_if_cleared when ACCOUNT_KEY is absent, prevented delayed equal-fill events from regressing ACCOUNT_KEY cash/initial_cash in _apply_event, and used event_account for usable_acc when the event carries account_facts.",
-    "services/telemetry/pool_risk_snapshot.py (Codex PR #9365 round-9 P1 fix): tracked actual measurement freshness separately from heartbeat created_at when reusing cached account facts. Added internal _account_fill_count (~25-29 B/row on rank=1 rows, stripped from served_view, excluded from _digest and _merge_policy) and _cached_account_observed_at(current, day) (returns None if missing or future-dated); updated _apply_event to record idle_meas_at/idle_meas_fc from event_account, cached account, or valuation and pass them into backfill and rank=1 upsert calls; updated upsert equal-key rank=1 measurement comparison to order by _account_fill_count before _observed_at so plain heartbeats reusing cached cash never beat fresh increased-fill or equal-fill account observations."
+    "services/telemetry/pool_risk_snapshot.py (Codex PR #9365 round-9 P1 fix): tracked actual measurement freshness separately from heartbeat created_at when reusing cached account facts. Added internal _account_fill_count (~25-29 B/row on rank=1 rows, stripped from served_view, excluded from _digest and _merge_policy) and _cached_account_observed_at(current, day) (returns None if missing or future-dated); updated _apply_event to record idle_meas_at/idle_meas_fc from event_account, cached account, or valuation and pass them into backfill and rank=1 upsert calls; updated upsert equal-key rank=1 measurement comparison to order by _account_fill_count before _observed_at so plain heartbeats reusing cached cash never beat fresh increased-fill or equal-fill account observations.",
+    "services/telemetry/pool_risk_snapshot.py (round 13): one publication per runtime binding and Taipei day (_pool_risk_account_days) is the only source of a close row's cash, flat state, measurement time, ledger revision and fill count (_select_account). It replaces _usable_account, _chosen_revision, _upgrade_account_from_book, the day-publication key and the separate delayed-close correction with _reconcile_account_rows. A later day's or the latest global flat book no longer vouches for an earlier day."
   ],
   "tests": {
     "new": [
@@ -128,8 +129,13 @@
     "new_writers": 0,
     "new_jobs": 0,
     "new_tables": 0,
-    "manifest_sync_required": false,
-    "notes": "In-place POLICY_RESOLVED_AT_KEY (~35 B per runtime summary), ACCOUNT_OBSERVED_AT_KEY (~58 B per runtime summary, leaving ACCOUNT_KEY schema unchanged), POLICY_HISTORY_KEY (bounded at RETENTION_TRADING_DAYS=400 days with deduplicated policy catalog GC; measured 38,280 B single-policy / 140,823 B worst-case 400 unique policies; stripped from served_view), and internal per-row _observed_at (~30 B), _backfilled, _policy_observed_at (~30 B), _policy_direct, _policy_absent, _policy_failed_at (~45 B on _PROV_FAILED rows only), _runtime_binding_id (~39 B), and _account_fill_count (~25-29 B on rank=1 rows only), all stripped from served_view and capped at 400 rows per pool."
+    "manifest_sync_required": true,
+    "notes": "In-place POLICY_RESOLVED_AT_KEY (~35 B per runtime summary), ACCOUNT_OBSERVED_AT_KEY (~58 B per runtime summary, leaving ACCOUNT_KEY schema unchanged), POLICY_HISTORY_KEY (bounded at RETENTION_TRADING_DAYS=400 days with deduplicated policy catalog GC; measured 38,280 B single-policy / 140,823 B worst-case 400 unique policies; stripped from served_view), and internal per-row _observed_at (~30 B), _backfilled, _policy_observed_at (~30 B), _policy_direct, _policy_absent, _policy_failed_at (~45 B on _PROV_FAILED rows only), _runtime_binding_id (~39 B), and _account_fill_count (~25-29 B on rank=1 rows only), all stripped from served_view and capped at 400 rows per pool. Round 13 adds _pool_risk_account_days (400-day cap, 68,036 B measured at the cap, hidden from served reads).",
+    "manifest_suggested_entry": {
+      "name": "PoolRiskSnapshot account day records (key _pool_risk_account_days inside runtime_summaries.json)",
+      "owner": "telemetry (services/telemetry/pool_risk_snapshot.py)",
+      "cap": "RETENTION_TRADING_DAYS = 400 Taipei days per runtime binding, oldest deleted on write; 68,036 B measured at the cap; same-day republication of the newest facts does not rewrite it"
+    }
   },
   "review_revisions": {
     "reopened_head": "f4509ca90694f8600415149db8e93d1be8ed8677",
@@ -275,6 +281,27 @@
         "hosted": "not run"
       },
       "runtime_budget": "No new writer, job or table. _pool_risk_account_day_publication is an in-place runtime summary key, under 150 B, present only while the cached measurement is later than its as_of day, stripped from served_view."
+    },
+    "round_13": {
+      "reopened_head": "347199cabe671a4c219e209b7f47ec78a0fee30f",
+      "state": "complete; ready for exact-head review",
+      "reproduced_before_change": [
+        "18-day revision baseline, events A=12/23 05:29Z rev21 94000, B=06:30Z rev20 100000, C=12/24 06:00Z rev22 100000, store reopened per event: orders ACB and CAB served 12/23 as 100000/normal",
+        "12/24 rev22 flat book before 12/23 rev21 held or unreadable book: a 20th row for 12/23 was fabricated at 90000 and the verdict passed"
+      ],
+      "after_change": "all six orders serve 12/23 as 94000, drawdown .06, reduce_only; both held/unreadable orders give 19 rows, drawdown_utilisation unknown, verdict pending",
+      "verification": {
+        "test_pool_risk_snapshot": "139 passed (includes six orders x fill_count 1/2, and held / unreadable / unreadable-without-revision x both orders x with and without an earlier carried row)",
+        "runtime_summary_ledger_book_projection_positions_facts_persist_main_routes_pool_policy_acceptance_drawdown_ladder_paper_results": "488 passed, 1 skipped, 142 subtests passed",
+        "test_persona_cycle_controller": "227 passed",
+        "test_heartbeat_retention": "31 passed",
+        "other_services_telemetry_files": "each other file passed, run per file, before the final same-day republication change; not rerun after it",
+        "test_mgmt_strategy_meeting_research_readable": "36 passed",
+        "storage_manifest": "passed",
+        "diff_budget_vs_origin_dev": "production net +1559, test net +3059, docs/evidence +291 (measured before this evidence update)",
+        "hosted": "not run"
+      },
+      "runtime_budget": "No new writer, job or table. _pool_risk_account_days is an in-place runtime summary key replacing _pool_risk_account_day_publication, at most 400 Taipei days per runtime binding, measured 68,036 B at 400 days, hidden from served reads. A republication of the newest facts does not rewrite it."
     }
   },
   "review_independence": {
@@ -286,6 +313,6 @@
   "residuals": [
     "Code residual outside scoped artifacts: services/telemetry/runtime_summary.py rollover keys_to_clear clears POLICY_KEY and ACCOUNT_KEY but does not explicitly clear POLICY_RESOLVED_DAY_KEY, POLICY_RESOLVED_AT_KEY, POLICY_HISTORY_KEY, or ACCOUNT_OBSERVED_AT_KEY (mitigated inside pool_risk_snapshot._reset_stale_policy_meta_if_cleared whenever POLICY_KEY or ACCOUNT_KEY is absent).",
     "Non-blocking hosted monitoring: once 6 additional TWSE trading days elapse (~2027-01-05), pre-v3.0 rows (2026-11-27..2026-12-04) roll out of the 20-day window and drawdown_utilisation transitions to known naturally without any manual backfill.",
-    "A delayed account fact for day D that arrives after a later day's close row was written corrects only D's row; the later row keeps the facts it was built from until another event for that day is projected."
+    "A summary stored before this change has day records only from its current ledger book and later events; a delayed publication for an older day corrects a stored row without a measurement time only when it is that day's own publication."
   ]
 }
