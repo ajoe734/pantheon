@@ -30,6 +30,8 @@ import {
 } from "./market_data_mcp.js";
 import {
   RESEARCH_AUTHORITY_MCP_SERVER_ID,
+  RESEARCH_WORKER_GATEWAY_MCP_SERVER_ID,
+  TOOL_QUANT_DIAGNOSTICS,
   RESEARCH_AUTHORITY_TOOL_ALIAS_MAP,
   TOOL_PRICING_ANALYTICS,
   TOOL_RESEARCH_BACKTEST,
@@ -115,7 +117,6 @@ export {
   type ResearchAuthorityJsonRpcResponse,
 } from "./research_authority_mcp.js";
 
-const TOOL_QUANT_DIAGNOSTICS = "quant_research_run_diagnostics";
 const TOOL_QUANT_DIAGNOSTICS_ALIAS = "quant_research.run_diagnostics";
 
 export const GOVERNED_MCP_TOOLS = new Set<string>([
@@ -125,7 +126,6 @@ export const GOVERNED_MCP_TOOLS = new Set<string>([
   TOOL_QUANT_DIAGNOSTICS,
 ]);
 
-const RESEARCH_WORKER_GATEWAY_MCP_SERVER_ID = "pantheon-research-worker-gateway-mcp";
 
 const MCP_OWNER: Readonly<Record<string, string>> = {
   [TOOL_MARKET_DATA_SNAPSHOT]: MARKET_DATA_MCP_SERVER_ID,

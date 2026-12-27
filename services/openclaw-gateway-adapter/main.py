@@ -2741,6 +2741,17 @@ _PERSONA_TOOL_BROKER = PersonaToolBroker(
 _PERSONA_TOOLS_INTERNAL_PREFIX = "/internal/persona-tools/v1"
 
 
+@app.post(f"{_PERSONA_TOOLS_INTERNAL_PREFIX}/research-worker-descriptor", include_in_schema=False)
+def persona_research_worker_descriptor(authorization: Optional[str] = Header(default=None)) -> JSONResponse:
+    """Read-only stdio discovery, restricted to the enabled broker and its single RWG owner."""
+    if not _PERSONA_TOOL_BROKER._authenticated(authorization):
+        return JSONResponse(status_code=403, content={"error": "refused"})
+    if not governed_mcp_activation()["pantheon-research-worker-gateway-mcp"]:
+        return JSONResponse(status_code=404, content={"error": "disabled"})
+    tool = _PERSONA_TOOL_BROKER.research_worker_descriptor()
+    return JSONResponse(status_code=200, content={"tool": tool})
+
+
 @app.post(f"{_PERSONA_TOOLS_INTERNAL_PREFIX}/call")
 async def persona_tool_call(request: Request, authorization: Optional[str] = Header(default=None)) -> JSONResponse:
     """Internal endpoint for the gateway `pantheon-persona-tools` plugin (design H9).

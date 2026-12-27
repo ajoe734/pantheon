@@ -1203,8 +1203,7 @@ def test_r1_p0c_default_v3_activation_for_dev_cohort_rollback_and_p1b_grant_pres
     monkeypatch.delenv("PANTHEON_PERSONA_NATIVE_V3_ENABLED", raising=False)
     granted_profile = sync.build_governed_persona_tool_profile(extra_granted_tools=["market_data_get_snapshot"])
     rev_id = "ptp-persona-other-v2-r2:112233445566"
-    grants = {"market_data_get_snapshot": {"governance_decision_id": "toolcap-md-1", "tool_version": "1.0.0",
-                                           "server_id": "pantheon-market-data-mcp", "schema_digest": "sha256:" + "a" * 64}}
+    grants = {"market_data_get_snapshot": {"governance_decision_id": "toolcap-md-1", "tool_version": "1.0.0"}}
     receipt = sync.sync_and_verify_persona_tool_profile(
         non_cohort,
         tool_profile=granted_profile,
@@ -1644,7 +1643,7 @@ def test_mcp_publication_requires_a_current_matching_grant(change):
     tool = "market_data_get_snapshot"
     pin = {"server_id": "pantheon-market-data-mcp", "tool_version": "1.0.0",
            "schema_digest": "sha256:" + "a" * 64, "governance_decision_id": "fixture", **change}
-    profile = sync.build_governed_persona_tool_profile(extra_granted_tools=[tool])
+    profile = sync.build_governed_persona_tool_profile(extra_granted_tools=[tool], enable_native_search_and_subagent=True)
     for grants in ({}, {tool: pin}):
         with _pytest_chain.raises(ValueError, match="mcp_grant"):
             sync._split_runtime_policy({"tools": profile, "pantheon_tool_grants": grants})

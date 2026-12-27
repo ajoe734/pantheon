@@ -1219,7 +1219,9 @@ def _split_runtime_policy(policy_extra: Mapping[str, Any]) -> tuple[Dict[str, An
     if isinstance(entry.get("tools"), dict):
         tools = entry["tools"]
         raw = tools.pop("toolSearch", None)
-        if isinstance(tools.get("allow"), list):
+        # V2 has no Tool Search catalog. Leave its historical canonical allow
+        # unchanged, including incomplete legacy pins that cannot be published.
+        if isinstance(tools.get("allow"), list) and "tool_search" in tools["allow"]:
             tools["allow"] = [_publish_granted_mcp(name, gov.get("pantheon_tool_grants")) for name in tools["allow"]]
         if isinstance(tools.get("deny"), list):
             tools["deny"] = [MCP_PUBLISHED_NAMES.get(name, name) for name in tools["deny"]]
@@ -1691,6 +1693,12 @@ GOVERNED_MCP_SERVERS: Dict[str, Dict[str, Any]] = {
         "activation_envs": ("PERSONA_MARKET_DATA_MCP_ENABLED",),
         "owner_approval_env": "PERSONA_MARKET_DATA_OWNER_APPROVED",
     },
+    "pantheon-research-worker-gateway-mcp": {
+        "entry": "research_authority_mcp.js",
+        "mode": "--worker-stdio",
+        "activation_envs": ("PERSONA_RESEARCH_WORKER_MCP_ENABLED",),
+        "owner_approval_env": "PERSONA_RESEARCH_AUTHORITY_OWNER_APPROVED",
+    },
     "pantheon-research-authority-mcp": {
         "entry": "research_authority_mcp.js",
         "activation_envs": ("PERSONA_RESEARCH_BACKTEST_ENABLED", "PERSONA_QUANTLIB_PRICING_ENABLED"),
@@ -1726,7 +1734,7 @@ def build_governed_mcp_server_entry(server_id: str, env: Optional[Mapping[str, s
     if dist != DEFAULT_PERSONA_MCP_PLUGIN_DIST:
         raise ValueError("untrusted_persona_mcp_plugin_dist")
     flags = {name: "true" for name in (*spec["activation_envs"], spec["owner_approval_env"]) if _env_true(env, name)}
-    return {"command": "node", "args": [f"{dist}/{spec['entry']}", "--stdio"], "env": {**flags, **MCP_BROKER_REFS}}
+    return {"command": "node", "args": [f"{dist}/{spec['entry']}", spec.get("mode", "--stdio")], "env": {**flags, **MCP_BROKER_REFS}}
 
 
 def checked_mcp_servers(servers: Any) -> Dict[str, Any]:

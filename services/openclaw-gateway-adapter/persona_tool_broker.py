@@ -48,6 +48,8 @@ from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from integrations.openclaw.persona_agent_sync import (
+    MCP_CANONICAL_NAMES,
+    MCP_TOOL_SERVERS,
     NATIVE_PERSONA_GOVERNED_TOOLS,
     NATIVE_SUBAGENT_TOOLS,
     NATIVE_TOOL_SEARCH_TOOLS,
@@ -2615,23 +2617,8 @@ def _is_forbidden_capability(name: str, extra: str = "") -> bool:
 
 
 # OpenClaw 2026.7.1 agent-bundle-mcp-names.ts caps sanitized MCP server prefixes at 30 chars.
-_GOVERNED_MCP_TOOL_SERVERS: Dict[str, tuple[str, tuple[str, ...]]] = {
-    PERSONA_MARKET_DATA_SNAPSHOT_TOOL: (
-        MARKET_DATA_MCP_SERVER_ID,
-        (MARKET_DATA_MCP_SERVER_ID,),
-    ),
-    PERSONA_QUANT_DIAGNOSTICS_TOOL: (
-        QUANT_DIAGNOSTICS_MCP_SERVER_ID,
-        (QUANT_DIAGNOSTICS_MCP_SERVER_ID, QUANT_DIAGNOSTICS_MCP_SERVER_ID[:30]),
-    ),
-    PERSONA_RESEARCH_BACKTEST_TOOL: (
-        RESEARCH_BACKTEST_MCP_SERVER_ID,
-        (RESEARCH_BACKTEST_MCP_SERVER_ID, RESEARCH_BACKTEST_MCP_SERVER_ID[:30]),
-    ),
-    PERSONA_PRICING_ANALYTICS_TOOL: (
-        PRICING_ANALYTICS_MCP_SERVER_ID,
-        (PRICING_ANALYTICS_MCP_SERVER_ID, PRICING_ANALYTICS_MCP_SERVER_ID[:30]),
-    ),
+_GOVERNED_MCP_TOOL_SERVERS = {
+    tool: (server, (server, server[:30])) for tool, server in MCP_TOOL_SERVERS.items()
 }
 
 
@@ -3109,6 +3096,59 @@ class PersonaToolBroker:
         if scheme.lower() != "bearer" or not presented.strip() or not self.config.token:
             return False
         return hmac.compare_digest(presented.strip().encode(), self.config.token.encode())
+
+    def research_worker_descriptor(self) -> Optional[Dict[str, Any]]:
+        """Only the broker contacts RWG. No job or caller-supplied RPC is accepted here."""
+        import http.client
+        from urllib.parse import urlsplit
+
+        cfg = self.config
+        if not (cfg.enabled and cfg.research_worker_mcp_enabled and cfg.research_worker_gateway_token):
+            return None
+        base = cfg.research_worker_gateway_url.rstrip("/")
+        if not re.fullmatch(r"http://(?:research-worker-gateway-compute-svc:8103|127\.0\.0\.1:[1-9][0-9]{0,4})", base):
+            return None
+
+        def read(method: str) -> dict:
+            # Fixed same-owner destination, no redirects or ambient proxies.
+            conn = http.client.HTTPConnection(urlsplit(base).netloc, timeout=3)
+            try:
+                conn.request("POST", "/mcp", json.dumps({"jsonrpc": "2.0", "id": 1, "method": method}),
+                             {"Content-Type": "application/json", "Authorization": f"Bearer {cfg.research_worker_gateway_token}"})
+                response = conn.getresponse()
+                if response.status != 200:
+                    return {}
+                rpc = json.loads(response.read(65536))
+                if rpc["jsonrpc"] != "2.0" or rpc["id"] != 1 or "error" in rpc:
+                    return {}
+                return rpc["result"]
+            finally:
+                conn.close()
+
+        try:
+            init = read("initialize")
+            meta = init["_meta"]
+            isolation = meta["isolation"]
+            if (init["serverInfo"]["name"] != QUANT_DIAGNOSTICS_MCP_SERVER_ID
+                    or meta["owner_service"] != "research-worker-gateway"
+                    or meta["statsmodels_invocable"] is not True or isolation["available"] is not True
+                    or isolation["rlimit_isolation"] is not True
+                    or isolation["network_isolation"] != "linux_unshare_unprivileged_user_netns"):
+                return None
+            tools = [t for t in read("tools/list")["tools"] if t["name"] == PERSONA_QUANT_DIAGNOSTICS_TOOL]
+            if len(tools) != 1:
+                return None
+            tool = tools[0]
+            pin = tool["_meta"]
+            if (pin["invocable"] is not True or pin["worker_id"] != "statsmodels"
+                    or pin["server_id"] != QUANT_DIAGNOSTICS_MCP_SERVER_ID
+                    or pin["tool_version"] != QUANT_DIAGNOSTICS_TOOL_VERSION
+                    or pin["schema_digest"] != QUANT_DIAGNOSTICS_SCHEMA_DIGEST
+                    or _schema_digest(tool["inputSchema"]) != pin["schema_digest"]):
+                return None
+            return tool
+        except (KeyError, TypeError, ValueError, OSError, http.client.HTTPException):
+            return None
 
     # -- persona agent registry --
     def invalidate_registry_cache(self, agent_id: Optional[str] = None) -> None:
@@ -5099,6 +5139,7 @@ class PersonaToolBroker:
                     self._verify_market_data_grant(
                         persona_id,
                         agent=agent,
+                        envelope_only=True,
                         run=run,
                         prefetched_owner_data=prefetched_owner_data,
                     )
@@ -6512,17 +6553,17 @@ class PersonaToolBroker:
             if not isinstance(src, Mapping):
                 continue
             pin_digest = str(src.get("schema_digest") or "").strip()
-            if pin_digest and pin_digest.lower() != "unknown" and pin_digest != QUANT_DIAGNOSTICS_SCHEMA_DIGEST:
+            if pin_digest != QUANT_DIAGNOSTICS_SCHEMA_DIGEST:
                 raise BrokerRefusal(
                     403, "schema_digest_mismatch", "quant_research_run_diagnostics schema_digest mismatch"
                 )
             pin_ver = str(src.get("tool_version") or src.get("version") or "").strip()
-            if pin_ver and pin_ver.lower() != "unknown" and pin_ver != QUANT_DIAGNOSTICS_TOOL_VERSION:
+            if pin_ver != QUANT_DIAGNOSTICS_TOOL_VERSION:
                 raise BrokerRefusal(
                     403, "tool_version_mismatch", "quant_research_run_diagnostics tool_version mismatch"
                 )
             pin_srv = str(src.get("server_id") or "").strip()
-            if pin_srv and pin_srv.lower() != "unknown" and pin_srv != QUANT_DIAGNOSTICS_MCP_SERVER_ID:
+            if pin_srv != QUANT_DIAGNOSTICS_MCP_SERVER_ID:
                 raise BrokerRefusal(
                     403, "server_identity_mismatch", "quant_research_run_diagnostics server_id mismatch"
                 )
@@ -6942,13 +6983,13 @@ class PersonaToolBroker:
             if not isinstance(src, Mapping):
                 continue
             pin_digest = str(src.get("schema_digest") or "").strip()
-            if pin_digest and pin_digest.lower() != "unknown" and pin_digest != expected_schema_digest:
+            if pin_digest != expected_schema_digest:
                 raise BrokerRefusal(403, "schema_digest_mismatch", f"{tool_name} schema_digest mismatch")
             pin_ver = str(src.get("tool_version") or src.get("version") or "").strip()
-            if pin_ver and pin_ver.lower() != "unknown" and pin_ver != expected_tool_version:
+            if pin_ver != expected_tool_version:
                 raise BrokerRefusal(403, "tool_version_mismatch", f"{tool_name} tool_version mismatch")
             pin_srv = str(src.get("server_id") or "").strip()
-            if pin_srv and pin_srv.lower() != "unknown" and pin_srv != expected_server_id:
+            if pin_srv != expected_server_id:
                 raise BrokerRefusal(403, "server_identity_mismatch", f"{tool_name} server_id mismatch")
 
         def _clean_scopes(raw: Any) -> Optional[set[str]]:
@@ -7318,6 +7359,7 @@ class PersonaToolBroker:
         agent: Mapping[str, Any],
         run: Mapping[str, Any],
         prefetched_owner_data: Optional[Mapping[str, Any]],
+        envelope_only: bool = False,
     ) -> Dict[str, Any]:
         if not self.config.market_data_connector_enabled:
             raise BrokerRefusal(
@@ -7404,18 +7446,19 @@ class PersonaToolBroker:
                 except ValueError as exc:
                     raise BrokerRefusal(403, "capability_expired", "invalid grant expires_at") from exc
 
-        # Enforce pinned runtime identity (schema_digest, tool_version, server_id) when declared.
+        # Older tool_call envelopes may lack a digest. An envelope never authorizes an
+        # MCP invocation. The inner hook and /call both require the complete identity.
         for src in (owner_pin, agent_grant):
             if not isinstance(src, Mapping):
                 continue
             pin_digest = str(src.get("schema_digest") or "").strip()
-            if pin_digest and pin_digest.lower() != "unknown" and pin_digest != MARKET_DATA_SCHEMA_DIGEST:
+            if (not envelope_only or "schema_digest" in src) and pin_digest != MARKET_DATA_SCHEMA_DIGEST:
                 raise BrokerRefusal(403, "schema_digest_mismatch", "market_data_get_snapshot schema_digest mismatch")
             pin_ver = str(src.get("tool_version") or src.get("version") or "").strip()
-            if pin_ver and pin_ver.lower() != "unknown" and pin_ver != MARKET_DATA_TOOL_VERSION:
+            if pin_ver != MARKET_DATA_TOOL_VERSION:
                 raise BrokerRefusal(403, "tool_version_mismatch", "market_data_get_snapshot tool_version mismatch")
             pin_srv = str(src.get("server_id") or "").strip()
-            if pin_srv and pin_srv.lower() != "unknown" and pin_srv != MARKET_DATA_MCP_SERVER_ID:
+            if pin_srv != MARKET_DATA_MCP_SERVER_ID:
                 raise BrokerRefusal(403, "server_identity_mismatch", "market_data_get_snapshot server_id mismatch")
 
         # Enforce licensed data scopes: narrowest intersection of live owner pin and agent grant.
@@ -8200,6 +8243,12 @@ class PersonaToolBroker:
                                     gateway_tools[name] = {"name": name}
                             elif isinstance(item, Mapping):
                                 name = str(item.get("name") or item.get("id") or "").strip()
+                                # Match the published name only with its own server's evidence.
+                                # Never derive a version, digest or server_id from the prefix.
+                                canonical = MCP_CANONICAL_NAMES.get(name)
+                                if (canonical and item.get("source") == "mcp"
+                                        and item.get("server_id") == MCP_TOOL_SERVERS[canonical]):
+                                    name = canonical
                                 if name and not _is_forbidden_capability(name, str(item.get("side_effects") or "")):
                                     gateway_tools[name] = item
             except GatewayCatalogError as exc:

@@ -1,6 +1,7 @@
 """Exercise Tool Search through the provider boundary of the pinned Gateway."""
 from __future__ import annotations
 
+import importlib.util
 import json
 import os
 import re
@@ -15,7 +16,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
-from fastapi import FastAPI
+from fastapi import FastAPI, Header
 from fastapi.responses import StreamingResponse
 
 from integrations.openclaw import persona_agent_sync as sync
@@ -209,9 +210,10 @@ def _gateway(plugin, agents, model_url, broker_url, broker_token, *, servers=Non
         run = partial(run_persona_ooda_turn, gateway_url=url, token=token, timeout_seconds=90)
         run.container = name
         yield run
-    except BaseException:
-        subprocess.run(["docker", "logs", "--tail", "40", name], timeout=10)
-        raise
+        if servers:
+            logs = subprocess.run(["docker", "logs", name], capture_output=True, text=True, timeout=10)
+            assert logs.returncode == 0
+            assert not any(value in logs.stdout + logs.stderr for value in (broker_url, broker_token))
     finally:
         subprocess.run(["docker", "rm", "-f", "-v", name], capture_output=True, timeout=20)
 
@@ -427,6 +429,51 @@ def _discover(tool, keyword, observed, market_args):
         yield "tool_call", {"id": target, "args": args}
 
 
+@pytest.fixture
+def worker_owner(monkeypatch):
+    """Real owner MCP facade with controlled readiness. Never execute a research job."""
+    path = Path(__file__).resolve().parents[2] / "research-worker-gateway" / "mcp_facade.py"
+    spec = importlib.util.spec_from_file_location("fixture_rwg_mcp", path)
+    module = importlib.util.module_from_spec(spec)
+    monkeypatch.setitem(sys.modules, spec.name, module)
+    spec.loader.exec_module(module)
+    state = {"statsmodels_invocable": True, "isolation": {
+        "available": True, "rlimit_isolation": True, "network_isolation": "linux_unshare_unprivileged_user_netns"}}
+    facade = module.ResearchWorkerMcpFacade(readiness_fn=lambda: state, worker_registry_fn=dict,
+                                            execute_diagnostics_fn=lambda *_: pytest.fail("unexpected job"))
+    app = FastAPI()
+    token = uuid.uuid4().hex
+    methods = []
+
+    @app.post("/mcp")
+    def rpc(body: dict, authorization: str = Header()):
+        assert authorization == f"Bearer {token}"
+        methods.append(body["method"])
+        assert body["method"] in {"initialize", "tools/list"}
+        result = facade.handle_jsonrpc(body, host_context=None)
+        if body["method"] == "tools/list" and state.get("bad_digest"):
+            result["result"]["tools"][0]["_meta"]["schema_digest"] = "unknown"
+        return result
+
+    with _serve(app) as url:
+        yield {"research_worker_mcp_enabled": True, "research_worker_gateway_url": url,
+               "research_worker_gateway_token": token}, state, methods
+
+
+def test_worker_catalog_requires_isolation_and_digest(worker_owner, tmp_path):
+    kwargs, state, methods = worker_owner
+    broker = PersonaToolBroker(BrokerConfig(enabled=True, token=uuid.uuid4().hex,
+                                            state_path=str(tmp_path / "broker.db"), **kwargs),
+                               agent_lookup=lambda _: None, memory_get=lambda *_: {})
+    state["isolation"]["available"] = False
+    assert broker.research_worker_descriptor() is None
+    assert methods == ["initialize"]
+    state["isolation"]["available"] = True
+    state["bad_digest"] = True
+    assert broker.research_worker_descriptor() is None
+    assert methods[-1] == "tools/list"
+
+
 @pytest.mark.parametrize("tool,keyword,server,version,digest", [
     (ptb.PERSONA_MARKET_DATA_SNAPSHOT_TOOL, "daily bars", ptb.MARKET_DATA_MCP_SERVER_ID,
      ptb.MARKET_DATA_TOOL_VERSION, ptb.MARKET_DATA_SCHEMA_DIGEST),
@@ -437,7 +484,7 @@ def _discover(tool, keyword, observed, market_args):
     (ptb.PERSONA_QUANT_DIAGNOSTICS_TOOL, "statsmodels", ptb.QUANT_DIAGNOSTICS_MCP_SERVER_ID,
      ptb.QUANT_DIAGNOSTICS_TOOL_VERSION, ptb.QUANT_DIAGNOSTICS_SCHEMA_DIGEST),
 ])
-def test_granted_mcp_discovery(plugin, tmp_path, monkeypatch, tool, keyword, server, version, digest):
+def test_granted_mcp_discovery(plugin, tmp_path, monkeypatch, tool, keyword, server, version, digest, request):
     from integrations.openclaw.test_governed_mcp_registration import ON
     from services.research import governed_market_dataset as gmd
     from test_persona_tool_broker import _p2a_parquet_store
@@ -464,8 +511,12 @@ def test_granted_mcp_discovery(plugin, tmp_path, monkeypatch, tool, keyword, ser
     market_args = {}
     config_args = {}
     readers = {}
+    if tool == ptb.PERSONA_QUANT_DIAGNOSTICS_TOOL:
+        config_args, _, methods = request.getfixturevalue("worker_owner")
+        for key, value in env.items():
+            monkeypatch.setenv(key, value)
     if tool == ptb.PERSONA_MARKET_DATA_SNAPSHOT_TOOL:
-        root, days, as_of = _p2a_parquet_store(tmp_path)
+        root, days, as_of, _, _ = _p2a_parquet_store(tmp_path)
         policy = gmd.MarketPolicy(window_days=30, min_history_days=10, liquidity_days=5, min_liquidity_observations=3)
         config_args.update(market_data_connector_enabled=True, market_data_store_root=str(root))
         market_args = {"instruments": ["2330"], "start_date": days[0], "end_date": days[-1],
@@ -496,6 +547,8 @@ def test_granted_mcp_discovery(plugin, tmp_path, monkeypatch, tool, keyword, ser
         matches = [r for r in results if r["source"] == "mcp"]
         assert [r["id"] for r in matches] == [f"mcp:bundle-mcp:{published}"], results
         assert matches[0]["mcp"]["serverName"] == server
+    if tool == ptb.PERSONA_QUANT_DIAGNOSTICS_TOOL:
+        assert methods == ["initialize", "tools/list"]
     assert observed[3]["name"] == published
     parameters = observed[3]["parameters"]
     if tool == ptb.PERSONA_RESEARCH_BACKTEST_TOOL:

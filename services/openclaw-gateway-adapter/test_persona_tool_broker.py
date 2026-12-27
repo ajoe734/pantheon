@@ -6866,7 +6866,7 @@ def _p2a_parquet_store(tmp_path):
         )
     persist_verified_actions(store_dir, [])
 
-    return store_dir, days, as_of_iso
+    return store_dir, days, as_of_iso, store, _bar
 
 
 def test_p2a_market_data_mcp_real_http_node_e2e_replay_cross_persona_and_denials(tmp_path, monkeypatch):
@@ -6906,7 +6906,7 @@ def test_p2a_market_data_mcp_real_http_node_e2e_replay_cross_persona_and_denials
         subprocess.run(["npm", "run", "build"], cwd=str(PLUGIN_DIR), check=True)
     assert mcp_js.is_file()
 
-    store_dir, days, as_of_iso = _p2a_parquet_store(tmp_path)
+    store_dir, days, as_of_iso, store, _bar = _p2a_parquet_store(tmp_path)
 
     # 2. Configure personas: Alpha (granted), Beta (same tenant, own grant), Unapproved (no grant), EvilTenant (tenant-b).
     UNAPPROVED = "persona-unapproved"
@@ -8351,6 +8351,8 @@ def test_p2b_quant_diagnostics_broker_governance_denials_revocation_and_quota(tm
     assert _auth_and_call("tc-dig", _p2b_sample_params()).body["reason"] == "schema_digest_mismatch"
     state["owner_pin"] = {**base_pin, "tool_version": "9.9.9"}
     assert _auth_and_call("tc-ver", _p2b_sample_params()).body["reason"] == "tool_version_mismatch"
+    state["owner_pin"] = {**base_pin, "schema_digest": "unknown"}
+    assert _auth_and_call("tc-unknown", _p2b_sample_params()).body["reason"] == "schema_digest_mismatch"
     state["owner_pin"] = {**base_pin, "server_id": "other-mcp"}
     assert _auth_and_call("tc-srv", _p2b_sample_params()).body["reason"] == "server_identity_mismatch"
     state["owner_pin"] = {**base_pin, "governance_decision_id": ""}
@@ -12051,16 +12053,20 @@ def test_r1_native_openclaw_tool_call_targets_namespaces_and_args_input_restrict
     from persona_tool_broker import (
         BrokerConfig,
         MARKET_DATA_MCP_SERVER_ID,
+        MARKET_DATA_SCHEMA_DIGEST,
         PERSONA_MARKET_DATA_SNAPSHOT_TOOL,
         PERSONA_PRICING_ANALYTICS_TOOL,
         PERSONA_QUANT_DIAGNOSTICS_TOOL,
         PERSONA_RESEARCH_BACKTEST_TOOL,
         PRICING_ANALYTICS_MCP_SERVER_ID,
+        PRICING_ANALYTICS_SCHEMA_DIGEST,
         PURPOSE_DAILY_CYCLE,
         PURPOSE_PANEL_INTERPRETATION,
         PURPOSE_RESEARCH_CHILD,
         QUANT_DIAGNOSTICS_MCP_SERVER_ID,
+        QUANT_DIAGNOSTICS_SCHEMA_DIGEST,
         RESEARCH_BACKTEST_MCP_SERVER_ID,
+        RESEARCH_BACKTEST_SCHEMA_DIGEST,
         PersonaToolBroker,
     )
 
@@ -12084,24 +12090,28 @@ def test_r1_native_openclaw_tool_call_targets_namespaces_and_args_input_restrict
                 PERSONA_MARKET_DATA_SNAPSHOT_TOOL: {
                     "governance_decision_id": "dec-md-1",
                     "server_id": MARKET_DATA_MCP_SERVER_ID,
+                    "schema_digest": MARKET_DATA_SCHEMA_DIGEST,
                     "tool_version": "1.0.0",
                     "data_classes": ["market_daily", "tw_price_daily", "official_reference"],
                 },
                 PERSONA_QUANT_DIAGNOSTICS_TOOL: {
                     "governance_decision_id": "dec-qd-1",
                     "server_id": QUANT_DIAGNOSTICS_MCP_SERVER_ID,
+                    "schema_digest": QUANT_DIAGNOSTICS_SCHEMA_DIGEST,
                     "tool_version": "1.0.0",
                     "data_classes": ["market_daily", "tw_price_daily", "official_reference", "governed_research", "econometrics_diagnostics"],
                 },
                 PERSONA_RESEARCH_BACKTEST_TOOL: {
                     "governance_decision_id": "dec-bt-1",
                     "server_id": RESEARCH_BACKTEST_MCP_SERVER_ID,
+                    "schema_digest": RESEARCH_BACKTEST_SCHEMA_DIGEST,
                     "tool_version": "1.0.0",
                     "data_classes": ["market_daily", "tw_price_daily", "official_reference", "governed_research", "backtest_research"],
                 },
                 PERSONA_PRICING_ANALYTICS_TOOL: {
                     "governance_decision_id": "dec-pr-1",
                     "server_id": PRICING_ANALYTICS_MCP_SERVER_ID,
+                    "schema_digest": PRICING_ANALYTICS_SCHEMA_DIGEST,
                     "tool_version": "1.0.0",
                     "data_classes": ["market_daily", "tw_price_daily", "official_reference", "governed_research", "derivatives_pricing"],
                 },
