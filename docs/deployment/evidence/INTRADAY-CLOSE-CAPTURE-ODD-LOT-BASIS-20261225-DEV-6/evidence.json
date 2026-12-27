@@ -226,9 +226,17 @@
     {"finding": "CI 193c0be0 acceptance/test_retention_dry_run.py lines 91 and 96", "fix": "probe checks and reports volume_components like the other stores (GET only); the sweeper no longer reports an empty component store as blocked when the 1-minute store is unreadable, a non-empty one still is", "proof": ["an_empty_store_is_not_blocked_by_a_missing_minute_store", "missing_protection_information_deletes_nothing", "acceptance/test_retention_dry_run.py"]}
   ],
   "verification": {
-    "head_tested": "2c2ef4e0cc plus the review fix commit",
+    "head_tested": "9573dcd9e5 (review fixes) and merge edddfc5872",
     "results": [
-      "VERIFY_PLACEHOLDER"
+      "merged head edddfc5872: pytest deploy/collector/tests/test_intraday_volume_components*.py services/source_ingestion/tests/test_intraday_volume_*.py acceptance/test_retention_dry_run.py: 251 passed",
+      "pytest deploy/collector/tests: 675 passed, 8 skipped",
+      "pytest source_ingestion test_collector_[a-l]* + acceptance/test_retention_dry_run.py: 290 passed, 1 skipped; test_collector_[o-z]*: 260 passed",
+      "pytest test_collector_market_* + test_collector_newest_*: 47 passed, 3 skipped, 1 failed under host load > 20 (hosted_throughput); that test alone then passed",
+      "pytest test_retention.py in four batches: 35 passed, 1 skipped",
+      "pytest acceptance/test_intraday_hosted*.py test_tw_close_reconcile.py test_scheduled_connector.py: 526 passed, 1 skipped",
+      "pytest other source_ingestion and discovery acceptance files that import the two modules: 557 + 192 + 127 + 120 passed, 1 skipped",
+      "partial only (full files exceeded the 10 min limit, not counted as passed): test_controller_worker.py -k 'collector or bundle' 17 passed; test_feature_catalogue.py -k same 8 passed",
+      "python3 scripts/check_storage_manifest.py, scripts/git/diff_budget.py --base origin/dev, git diff --check: exit 0"
     ],
     "covered": "2330 and 0050 2026-12-22 pass, 5% missing bars fail, 2% tolerance, one-time re-judgement unchanged; offline only.",
     "hosted": "Not run. No hosted read or write, no live exchange request, no collector install."
