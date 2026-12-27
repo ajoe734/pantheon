@@ -2812,3 +2812,230 @@ def test_original_submit_note_lost_reply_and_continuation_copies_replay(
         if variant == "missing_v3_receipt":
             assert result["failed"] == [], result
             assert f"Research:evidence_notes:{TID}:note-result" in result["unavailable"], result
+
+
+@pytest.mark.parametrize("note_id_mode", ["fixture", "owner_formula"])
+@pytest.mark.parametrize("target", ["current", "historical"])
+@pytest.mark.parametrize("variant", [
+    "as_is",
+    "explicit",
+    "wrong_order",
+    "wrong_meeting",
+    "other_actor",
+    "other_tenant",
+    "empty_key",
+    "actor_type",
+    "unsupported_field",
+])
+def test_plan_note_explicit_identity_fields_replay(tmp_path, note_id_mode, target, variant):
+    bundle = json.loads(json.dumps(_resumed_human_replay_bundle()))
+    d = bundle["operator_responses"]
+    t = d[TP]
+    h = t["lifecycle_history"]
+    old = json.loads(json.dumps(component_chain()))
+    old_pkt = old[PP]["data"]
+    old_pkt.update(packet_id="first-submit", created_at="2026-11-26T09:02:00Z")
+    old_plan = old_pkt["persona_cycle"]["meeting_action_attempts"][0]
+    old_plan["result"]["packet_id"] = old_plan["packet_id"] = old_pkt["packet_id"]
+    bundle["packet_ids"].insert(0, old_pkt["packet_id"])
+    d["/bff/ooda/packets/" + old_pkt["packet_id"]] = old[PP]
+
+    v3_note = next(n for n in old[TP]["evidence_notes"] if n["note_id"] == "note-result")
+    v7_note = next(n for n in t["evidence_notes"] if n["note_id"] == "note-corrected")
+
+    if note_id_mode == "owner_formula":
+        def replace_id_and_chk(obj, old_id, new_id, old_chk, new_chk):
+            if isinstance(obj, dict):
+                if obj.get("artifact_id") == old_id:
+                    obj["artifact_id"] = new_id
+                    if obj.get("checksum") == old_chk:
+                        obj["checksum"] = new_chk
+                if obj.get("note_id") == old_id:
+                    obj["note_id"] = new_id
+                    if obj.get("checksum") == old_chk:
+                        obj["checksum"] = new_chk
+                if obj.get("id") == old_id:
+                    obj["id"] = new_id
+                for val in obj.values():
+                    replace_id_and_chk(val, old_id, new_id, old_chk, new_chk)
+            elif isinstance(obj, list):
+                for item in obj:
+                    replace_id_and_chk(item, old_id, new_id, old_chk, new_chk)
+
+        for rev_idx, note_obj in ((3, v3_note), (7, v7_note)):
+            old_id, old_chk = note_obj["note_id"], note_obj["checksum"]
+            new_id = "note-action-" + maf._digest([
+                t["tenant_id"], t["ticket_id"], h[rev_idx]["transitioned_by"], h[rev_idx]["idempotency_key"]
+            ])[:32]
+            payload = {
+                "note_id": new_id,
+                "id": new_id,
+                "title": note_obj["title"],
+                "body": note_obj["body"],
+                "source_refs": note_obj["source_refs"],
+                "_meeting_binding": {
+                    "tenant_id": t["tenant_id"],
+                    "ticket_id": t["ticket_id"],
+                    "actor_id": h[rev_idx]["transitioned_by"],
+                },
+            }
+            new_chk = maf._digest(payload)
+            replace_id_and_chk(bundle, old_id, new_id, old_chk, new_chk)
+            note_obj.update(note_id=new_id, id=new_id, checksum=new_chk)
+
+    if target == "historical":
+        item = v3_note
+        plan = old_plan
+        rev, other = 3, 7
+    else:
+        item = v7_note
+        plan = d[PP]["data"]["persona_cycle"]["meeting_action_attempts"][0]
+        rev, other = 7, 3
+
+    note = plan["note"] = {k: item[k] for k in ("title", "body", "source_refs")}
+    if variant != "as_is":
+        note.update(
+            meeting_ticket_id=t["ticket_id"],
+            idempotency_key=h[rev]["idempotency_key"],
+            tenant_id=t["tenant_id"],
+            actor_id=h[rev]["transitioned_by"],
+        )
+    if variant == "wrong_order":
+        note["idempotency_key"] = h[other]["idempotency_key"]
+    elif variant == "wrong_meeting":
+        note["meeting_ticket_id"] = "rt-action-other"
+    elif variant == "other_actor":
+        note["actor_id"] = "different-author"
+    elif variant == "other_tenant":
+        note["tenant_id"] = "different-scope"
+    elif variant == "empty_key":
+        note["idempotency_key"] = ""
+    elif variant == "actor_type":
+        note["actor_id"] = [note["actor_id"]]
+    elif variant == "unsupported_field":
+        note["ticket_id"] = t["ticket_id"]
+
+    proc = _run_maf_replay_cli(tmp_path, json.dumps(bundle))
+    result = json.loads(proc.stdout)
+    assert result["verification_boundary"]["hosted_acceptance_claim"] is False
+    assert "Measured component result" not in proc.stdout
+    assert "Component report" not in proc.stdout
+    if variant in ("as_is", "explicit"):
+        assert proc.returncode == 0 and result["passed"] is True and result["verdict"] == "passed", result
+        assert result["failed"] == [] and result["unavailable"] == []
+    else:
+        assert proc.returncode == 1 and result["passed"] is False and result["verdict"] == "violation", result
+        assert result["failed"], result
+
+
+@pytest.mark.parametrize("variant", [
+    "present",
+    "missing_note_only",
+    "missing_note_bad_source",
+    "missing_note_wrong_ticket",
+])
+def test_check_return_sources_missing_note_reports_unavailable_not_violation(tmp_path, variant):
+    d, ref = return_source_chain()
+    p = d[PP]["data"]
+    plan = p["persona_cycle"]["meeting_action_attempts"][0]
+    t = d[TP]
+    saved = next(n for n in t["evidence_notes"] if n["note_id"] == "note-corrected")
+    saved.update(title="Corrected snapshot comparison", body="Use exact reviewing evidence.", source_refs=[ref])
+    plan["note"] = {k: saved[k] for k in ("title", "body", "source_refs")}
+    payload = {
+        "note_id": saved["note_id"],
+        "id": saved["note_id"],
+        **plan["note"],
+        "_meeting_binding": {k: saved[k] for k in ("tenant_id", "ticket_id", "actor_id")},
+    }
+    previous = saved["checksum"]
+    saved["checksum"] = maf._digest(payload)
+
+    def replace_refs(value):
+        if isinstance(value, dict):
+            if value.get("artifact_id") == saved["note_id"] and value.get("checksum") == previous:
+                value["checksum"] = saved["checksum"]
+            for child in value.values():
+                replace_refs(child)
+        elif isinstance(value, list):
+            for child in value:
+                replace_refs(child)
+
+    replace_refs(d)
+    if variant != "present":
+        t["evidence_notes"] = [n for n in t["evidence_notes"] if n["note_id"] != "note-corrected"]
+    if variant == "missing_note_bad_source":
+        plan["note"]["source_refs"] = [{**ref, "checksum": "swapped"}]
+    elif variant == "missing_note_wrong_ticket":
+        plan["note"]["meeting_ticket_id"] = "rt-action-other"
+
+    h = hosted()
+    list_path = "/api/v1/research/tickets?meeting_linked=true&meeting_type=MT-1&subject_ref=pool%3Apersona-6507750312870d03a241&page_size=24"
+    viewer_responses = {**h["viewer"], list_path: {"data": [], "page_info": {"next_page_token": None}}}
+    bundle = {
+        "input_source": "synthetic_return_source_missing_note_replay",
+        "m1": M1,
+        "m2": M2,
+        "scope": list(SCOPE),
+        "packet_ids": [PID] + ([RPID] if RPP in d else []),
+        "operator_responses": d,
+        "viewer_responses": viewer_responses,
+    }
+    proc = _run_maf_replay_cli(tmp_path, json.dumps(bundle))
+    result = json.loads(proc.stdout)
+    assert result["verification_boundary"]["hosted_acceptance_claim"] is False
+    assert "Use exact reviewing evidence." not in proc.stdout
+    if variant == "present":
+        assert proc.returncode == 0 and result["passed"] is True and result["verdict"] == "passed", result
+        assert result["return_sources"][0]["status"] == "resubmitted_with_review_sources"
+    elif variant == "missing_note_only":
+        assert proc.returncode == 1 and result["passed"] is False and result["verdict"] == "unavailable", result
+        assert result["failed"] == [], result
+        assert f"Research:evidence_notes:{TID}:note-corrected" in result["unavailable"], result
+        assert result["return_sources"][0]["status"] == "accessible_in_observe"
+        assert result["return_sources"][0]["resubmitted_packets"] == []
+    else:
+        assert proc.returncode == 1 and result["passed"] is False and result["verdict"] == "violation", result
+        assert any(f.startswith("return_source_note_unbound:") for f in result["failed"]), result
+        assert result["return_sources"][0]["status"] == "accessible_in_observe"
+        assert result["return_sources"][0]["resubmitted_packets"] == []
+
+
+def test_check_return_sources_direct_missing_historical_receipt_unavailable():
+    d, ref = return_source_chain()
+    t = d[TP]
+    p = d[PP]["data"]
+    plan = p["persona_cycle"]["meeting_action_attempts"][0]
+    saved = next(n for n in t["evidence_notes"] if n["note_id"] == "note-corrected")
+    saved.update(title="Corrected v5", body="Body referencing review source.", source_refs=[ref])
+    plan["note"] = {k: saved[k] for k in ("title", "body", "source_refs")}
+    payload = {
+        "note_id": saved["note_id"],
+        "id": saved["note_id"],
+        **plan["note"],
+        "_meeting_binding": {k: saved[k] for k in ("tenant_id", "ticket_id", "actor_id")},
+    }
+    old_chk = saved["checksum"]
+    new_chk = maf._digest(payload)
+    saved["checksum"] = new_chk
+
+    def swap(value):
+        if isinstance(value, dict):
+            if value.get("artifact_id") == saved["note_id"] and value.get("checksum") == old_chk:
+                value["checksum"] = new_chk
+            for child in value.values():
+                swap(child)
+        elif isinstance(value, list):
+            for child in value:
+                swap(child)
+
+    swap(d)
+    t["evidence_notes"] = [n for n in t["evidence_notes"] if n["note_id"] != "note-corrected"]
+    t["historical_evidence_receipts"] = []
+    feedback = [{"ticket_id": TID, "returns": [{"returned_revision": 4, "seen_packets": [PID], "resubmitted_packets": [PID]}]}]
+    fails, unavailable = [], []
+    out = maf.check_return_sources({PID: p}, [t], feedback, fails, unavailable)
+    assert fails == []
+    assert f"Research:evidence_notes:{TID}:note-corrected" in unavailable
+    assert out[0]["status"] == "accessible_in_observe"
+    assert out[0]["resubmitted_packets"] == []

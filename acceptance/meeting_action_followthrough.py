@@ -254,13 +254,38 @@ def _submission_result_revision_ok(ticket, submit_event, result, tenant):
     )
 
 
+_PLAN_NOTE_KEYS = frozenset({
+    "meeting_ticket_id", "idempotency_key", "title", "body", "source_refs", "tenant_id", "actor_id",
+})
+
+
 def _verify_plan_note(ticket, submit_event, result_refs, note, *, allow_historical_fallback=False):
     if not isinstance(note, dict) or not isinstance(submit_event, dict) or submit_event.get("action") != "submit":
         return "mismatch", None
     submit_rev = submit_event.get("revision")
     submit_actor = submit_event.get("transitioned_by")
-    if type(submit_rev) is not int or submit_rev < 1 or not isinstance(submit_actor, str) or not submit_actor.strip():
+    tenant = ticket.get("tenant_id")
+    tid = ticket.get("ticket_id")
+    if (type(submit_rev) is not int or submit_rev < 1
+            or not isinstance(submit_actor, str) or not submit_actor.strip()
+            or not isinstance(tenant, str) or not tenant.strip()
+            or not isinstance(tid, str) or not tid.strip()):
         return "mismatch", None
+    if set(note) - _PLAN_NOTE_KEYS:
+        return "mismatch", None
+    submit_key = submit_event.get("idempotency_key")
+    for field, expected in (
+        ("meeting_ticket_id", tid),
+        ("idempotency_key", submit_key),
+        ("tenant_id", tenant),
+        ("actor_id", submit_actor),
+    ):
+        if field in note:
+            actual = note[field]
+            if (not isinstance(actual, str) or not actual.strip()
+                    or not isinstance(expected, str) or not expected.strip()
+                    or actual != expected):
+                return "mismatch", None
     note_title = note.get("title")
     note_body = note.get("body")
     note_srefs = note.get("source_refs")
@@ -268,8 +293,6 @@ def _verify_plan_note(ticket, submit_event, result_refs, note, *, allow_historic
             or not isinstance(note_body, str) or not note_body.strip()
             or not isinstance(note_srefs, list) or len(note_srefs) > 8):
         return "mismatch", None
-    tenant = ticket.get("tenant_id")
-    tid = ticket.get("ticket_id")
     result_tuples = _refs(result_refs)
     candidates = [
         (r.get("artifact_id"), r.get("checksum"))
@@ -1755,7 +1778,7 @@ def check_return_feedback(packets, submission_packets, tickets, scope, fails, un
     return outcomes
 
 
-def check_return_sources(packets, tickets, feedback, fails):
+def check_return_sources(packets, tickets, feedback, fails, unavailable=None):
     """Observe availability separately from an owner-verified natural resubmission.
 
     Historical packets lack reviewer_sources: unknown is neither inaccessible
@@ -1801,8 +1824,8 @@ def check_return_sources(packets, tickets, feedback, fails):
                 for plan in _rows(cycle.get("meeting_action_attempts")):
                     if plan.get("ticket_id") != tid or (plan.get("result") or {}).get("status") != "submitted":
                         continue
-                    note = plan.get("note") or {}
-                    if not note:
+                    note = plan.get("note")
+                    if note is None or note == {}:
                         continue  # Historical packets did not expose a note/source selection.
                     command = plan.get("command") or {}
                     submit_event = next(
@@ -1812,13 +1835,22 @@ def check_return_sources(packets, tickets, feedback, fails):
                          and e.get("transitioned_by") == "persona-pool-cycle"),
                         {},
                     )
-                    note_status, _missing = _verify_plan_note(
+                    note_status, missing_nid = _verify_plan_note(
                         t, submit_event, (plan.get("result") or {}).get("evidence_refs"),
                         note, allow_historical_fallback=True,
                     )
-                    selected = [r for r in _rows(note.get("source_refs")) if r.get("kind") == "meeting_case_item"]
+                    selected = [
+                        r for r in _rows(note.get("source_refs"))
+                        if r.get("kind") == "meeting_case_item"
+                    ] if isinstance(note, dict) else []
+                    if note_status == "unavailable":
+                        if unavailable is not None and missing_nid:
+                            _append_unique(unavailable, f"Research:evidence_notes:{tid}:{missing_nid}")
+                        if any(identity(r) not in approved for r in selected):
+                            _append_unique(fails, f"return_source_note_unbound:{tid}:{pid}")
+                        continue
                     if note_status != "ok" or any(identity(r) not in approved for r in selected):
-                        fails.append(f"return_source_note_unbound:{tid}:{pid}")
+                        _append_unique(fails, f"return_source_note_unbound:{tid}:{pid}")
                         continue
                     if reviewer & {identity(r) for r in selected}:
                         item["resubmitted_packets"].append(pid)
@@ -1916,7 +1948,7 @@ def check_chain(fetch: Fetch, m1_id: str | None, m2_id: str | None, *, expected_
         fetch, packet_ids, tickets, expected_scope, fails, unavailable)
     report["return_feedback"] = check_return_feedback(
         packets, submission_packets, tickets, expected_scope, fails, unavailable, fetch=fetch)
-    report["return_sources"] = check_return_sources(packets, tickets, report["return_feedback"], fails)
+    report["return_sources"] = check_return_sources(packets, tickets, report["return_feedback"], fails, unavailable)
     for outcome in report["return_feedback"]:
         if outcome["status"] in {"pending", "seen"}:
             pending.append(f"persona_return_correction:{outcome['ticket_id']}:{outcome['status']}")
