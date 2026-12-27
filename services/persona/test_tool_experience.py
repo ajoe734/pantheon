@@ -4640,18 +4640,39 @@ def _make_valid_probe_memory_entry(
     structured_payload_overrides: dict[str, Any] | None = None,
     tool_experience_overrides: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
+    tool_exp: dict[str, Any] = {
+        "schema_version": schema_version,
+        "hypothesis_class": "momentum_stat_test",
+        "tool_id": "research.statsmodels.ols",
+        "tool_version": "1.0.0",
+        "profile_revision": "rev-1",
+        "applicable_data": {"market": "TW", "timeframe": "1d", "dataset_refs": ["ds-tw-daily"]},
+        "observation_window": {"from": "2026-12-26T00:00:00Z", "to": "2026-12-27T00:00:00Z"},
+        "work_count": 2,
+        "success_count": 2,
+        "failure_count": 0,
+        "cost_summary": {"measured_attempts": 2, "total_usd": 0.02},
+        "latency_summary": {"measured_attempts": 2, "median_ms": 120},
+        "replay_distribution": {"verified": 2},
+        "quality_distribution": {"helped": 2},
+        "confounders": [],
+        "outcome": "helped",
+        "recommendation": "retain_as_verified_tool",
+        "source_refs": [f"work_ref:{source_event_id}:1", f"work_ref:{source_event_id}:2"],
+    }
+    if tool_experience_overrides:
+        for k, v in tool_experience_overrides.items():
+            if v is _OMIT:
+                tool_exp.pop(k, None)
+            else:
+                tool_exp[k] = v
     sp: dict[str, Any] = {
         "source_event_type": "harness_experience",
         "source_event_id": source_event_id,
         "sponsor_persona_id": persona_id,
         "contributing_persona_ids": [persona_id],
         "experience_kind": experience_kind,
-        "tool_experience": {
-            "schema_version": schema_version,
-            "tool_id": "research.statsmodels.ols",
-            "outcome": "helped",
-            **(tool_experience_overrides or {}),
-        },
+        "tool_experience": tool_exp,
     }
     if structured_payload_overrides:
         for k, v in structured_payload_overrides.items():
@@ -6734,3 +6755,204 @@ def test_p3b_probe_ttl_expiry_parity_real_http_and_negatives(tmp_path, monkeypat
             if p.exists()
         }
         assert files_after == files_before
+
+
+def test_p3b_probe_enforces_v1_writeback_contract_and_boundaries():
+    """Round-6 AC2: probe matches Memory v1 writeback contract in single and mixed capped windows."""
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+    from services.memory import learn_feedback_writeback as wf
+    from services.persona import tool_experience as te_mod
+    from services.persona.tool_usage_measurements import FORBIDDEN_PRIVACY_KEYS
+
+    # Exact constant parity with Memory's canonical v1 writeback validator.
+    assert te_mod._TOOL_EXPERIENCE_V1_REQUIRED_FIELDS == wf._TOOL_EXPERIENCE_REQUIRED_FIELDS
+    assert te_mod._TOOL_EXPERIENCE_FORBIDDEN_PERMISSION_KEYS == wf._TOOL_EXPERIENCE_FORBIDDEN_PERMISSION_KEYS
+    assert FORBIDDEN_PRIVACY_KEYS == wf._TOOL_EXPERIENCE_FORBIDDEN_PRIVACY_KEYS
+
+    def _owner_valid(te_obj: Any) -> bool:
+        try:
+            wf._validate_tool_experience(
+                te_obj,
+                source_event_type=wf.SourceEventType.HARNESS_EXPERIENCE.value,
+                write_authority=wf.WriteAuthority.PERSONA_SVC.value,
+                relevance_scope=wf.PersonaRelevanceScope.PERSONA_PRIVATE.value,
+                persona_only=True,
+                tenant_id="tenant-a",
+            )
+            return True
+        except (wf.LearnFeedbackWritebackError, TypeError, ValueError):
+            return False
+
+    base_entry = _make_valid_probe_memory_entry(memory_id="pmem-1", source_event_id="ev-1")
+    base_te = copy.deepcopy(base_entry["content"]["structured_payload"]["tool_experience"])
+    assert _owner_valid(base_te) is True
+
+    # Daily OODA projection keeps accepting legacy partial entries (no regression for existing callers).
+    partial_legacy = _make_valid_probe_memory_entry(
+        memory_id="pmem-legacy",
+        source_event_id="ev-legacy",
+        tool_experience_overrides={
+            "tool_version": _OMIT,
+            "profile_revision": _OMIT,
+            "applicable_data": _OMIT,
+            "observation_window": _OMIT,
+            "success_count": _OMIT,
+            "failure_count": _OMIT,
+            "cost_summary": _OMIT,
+            "latency_summary": _OMIT,
+            "replay_distribution": _OMIT,
+            "quality_distribution": _OMIT,
+            "confounders": _OMIT,
+        },
+    )
+    assert len(project_relevant_tool_experiences([partial_legacy], persona_id="p-alpha", tenant_id="tenant-a")) == 1
+
+    # Build exhaustive v1 contract variants (invalid + boundary-valid).
+    variants: list[tuple[str, dict[str, Any], bool]] = [
+        ("baseline", copy.deepcopy(base_te), True),
+        ("only_schema", {"schema_version": TOOL_EXPERIENCE_SCHEMA_VERSION}, False),
+        ("forbidden_permission_key", {**base_te, "allowed_tools": ["x"]}, False),
+    ]
+    for key in wf._TOOL_EXPERIENCE_REQUIRED_FIELDS:
+        variants.append((f"omit_{key}", {k: v for k, v in base_te.items() if k != key}, False))
+        variants.append((f"null_{key}", {**base_te, key: None}, False))
+    for key in ("hypothesis_class", "tool_id", "tool_version", "profile_revision", "recommendation"):
+        for label, bad_val in (("blank", "  "), ("list", []), ("int", 2)):
+            variants.append((f"{label}_{key}", {**base_te, key: bad_val}, False))
+    for key in (
+        "applicable_data",
+        "observation_window",
+        "cost_summary",
+        "latency_summary",
+        "replay_distribution",
+        "quality_distribution",
+    ):
+        variants.append((f"list_{key}", {**base_te, key: []}, False))
+    for label, bad_val in (("str", "bad"), ("obj", {})):
+        variants.append((f"{label}_confounders", {**base_te, "confounders": bad_val}, False))
+    for label, bad_val in (("empty", []), ("str", "a"), ("obj", {})):
+        variants.append((f"{label}_source_refs", {**base_te, "source_refs": bad_val}, False))
+    for key in ("work_count", "success_count", "failure_count"):
+        for label, bad_val in (("neg", -1), ("true", True), ("false", False), ("float", 1.0), ("str", "1")):
+            variants.append((f"{label}_{key}", {**base_te, key: bad_val}, False))
+    for label, wc, sc, fc, expected in (
+        ("zero_work", 0, 0, 0, False),
+        ("too_many_success", 2, 3, 0, False),
+        ("too_many_failures", 2, 0, 3, False),
+        ("sum_exceeds_work", 3, 2, 2, False),
+        ("exact_sum", 3, 1, 2, True),
+        ("incomplete_counts", 2, 0, 0, True),
+    ):
+        variants.append((label, {**base_te, "work_count": wc, "success_count": sc, "failure_count": fc}, expected))
+    for cap, expected in ((8191, True), (8192, True), (8193, False)):
+        sized = dict(base_te, recommendation="")
+        pad_bytes = cap - te_mod._tool_experience_utf8_bytes(sized)
+        assert pad_bytes > 0
+        sized["recommendation"] = "驗" * (pad_bytes // 3) + "a" * (pad_bytes % 3)
+        assert te_mod._tool_experience_utf8_bytes(sized) == cap
+        variants.append((f"utf8_{cap}", sized, expected))
+
+    state: dict[str, Any] = {}
+
+    class _V1Handler(BaseHTTPRequestHandler):
+        def log_message(self, *args):
+            return
+
+        def do_GET(self):
+            if self.path.startswith("/api/memory/health"):
+                body: dict[str, Any] = {"status": "ok", "service": "memory", "capabilities": {"retrieve_read_only": True}}
+            elif "/api/personas/" in self.path:
+                body = state["owner"]
+            elif "session_id=p3b-readonly-probe-inst" in self.path:
+                body = {"hits": [], "count": 0, "scope": "institutional", "read_only": True, "authz": {"allowed": True}}
+            else:
+                body = state["mem"]
+            payload = json.dumps(body).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.end_headers()
+            self.wfile.write(payload)
+
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), _V1Handler)
+    th = threading.Thread(target=srv.serve_forever, daemon=True)
+    th.start()
+    url = f"http://127.0.0.1:{srv.server_address[1]}"
+    w_tok = _jwt(sub="persona-svc", roles=["persona-svc"], tenant_id="tenant-a")
+    r_tok = _jwt(sub="persona_cycle_controller", roles=["persona_session"], tenant_id="tenant-a")
+    try:
+        for scope in ("one", "mixed"):
+            for label, te_obj, expected in variants:
+                assert _owner_valid(te_obj) is expected, f"oracle mismatch for {label}"
+                mutated = copy.deepcopy(base_entry)
+                mutated["content"]["structured_payload"]["tool_experience"] = te_obj
+                if scope == "one":
+                    state["owner"] = {
+                        "schema_version": TOOL_EXPERIENCE_SCHEMA_VERSION,
+                        "persona_id": "p-alpha",
+                        "tenant_id": "tenant-a",
+                        "count": 1,
+                        "experiences": [_make_owner_exp_row(source_event_id="ev-1", memory_id="pmem-1")],
+                    }
+                    state["mem"] = {
+                        "hits": [{"type": "persona", "entry": mutated}],
+                        "count": 1,
+                        "scope": "persona",
+                        "read_only": True,
+                        "authz": {"allowed": True},
+                    }
+                else:
+                    good_first = _make_valid_probe_memory_entry(memory_id="pmem-0", source_event_id="ev-0")
+                    mutated["memory_id"] = "pmem-1"
+                    mutated["source_event_id"] = "ev-1"
+                    state["owner"] = {
+                        "schema_version": TOOL_EXPERIENCE_SCHEMA_VERSION,
+                        "persona_id": "p-alpha",
+                        "tenant_id": "tenant-a",
+                        "count": 3,
+                        "experiences": [
+                            _make_owner_exp_row(source_event_id="ev-0", memory_id="pmem-0"),
+                            _make_owner_exp_row(source_event_id="ev-1", memory_id="pmem-1"),
+                            _make_owner_exp_row(source_event_id="ev-2", memory_id="pmem-2"),
+                        ],
+                    }
+                    state["mem"] = {
+                        "hits": [
+                            {"type": "persona", "entry": good_first},
+                            {"type": "persona", "entry": mutated},
+                        ],
+                        "count": 2,
+                        "scope": "persona",
+                        "read_only": True,
+                        "authz": {"allowed": True},
+                    }
+                rep = probe_p3b_tool_experience(
+                    persona_url=url,
+                    memory_url=url,
+                    persona_id="p-alpha",
+                    tenant_id="tenant-a",
+                    persona_auth_token=w_tok,
+                    memory_reader_token=r_tok,
+                    limit=2,
+                )
+                assert rep["ok"] is expected, f"{scope}_{label}: {rep}"
+                if expected:
+                    if scope == "one":
+                        assert rep["matched_experience_count"] == 1
+                        assert rep["memory_experience_count"] == 1
+                        assert rep["memory_window_truncated"] is False
+                    else:
+                        assert rep["matched_experience_count"] == 2
+                        assert rep["memory_experience_count"] == 2
+                        assert rep["memory_window_truncated"] is True
+                else:
+                    assert rep["checks"]["all_entries_persona_private"] is False
+                    assert rep["checks"]["owner_memory_receipt_cross_verified"] is False
+                    assert rep["errors"]["memory_persona"] == "memory_persona_entry_invalid"
+                    assert rep["memory_window_truncated"] is False
+                    expected_kept = 0 if scope == "one" else 1
+                    assert rep["matched_experience_count"] == expected_kept
+                    assert rep["memory_experience_count"] == expected_kept
+    finally:
+        srv.shutdown()
+        th.join(timeout=5.0)
+        srv.server_close()

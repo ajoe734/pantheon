@@ -68,6 +68,52 @@ MAX_TOOL_EXPERIENCE_OUTBOX_ENTRIES = 40
 MAX_TOOL_EXPERIENCE_DELIVERED_LEDGER_ENTRIES = 128
 MAX_TOOL_EXPERIENCE_EVENTS = 40
 MAX_TOOL_EXPERIENCE_BYTES = 8192
+_TOOL_EXPERIENCE_V1_REQUIRED_FIELDS = (
+    "schema_version",
+    "hypothesis_class",
+    "tool_id",
+    "tool_version",
+    "profile_revision",
+    "applicable_data",
+    "observation_window",
+    "work_count",
+    "success_count",
+    "failure_count",
+    "cost_summary",
+    "latency_summary",
+    "replay_distribution",
+    "quality_distribution",
+    "confounders",
+    "recommendation",
+    "source_refs",
+)
+_TOOL_EXPERIENCE_V1_REQUIRED_TEXT_FIELDS = (
+    "hypothesis_class",
+    "tool_id",
+    "tool_version",
+    "profile_revision",
+    "recommendation",
+)
+_TOOL_EXPERIENCE_V1_REQUIRED_MAPPING_FIELDS = (
+    "applicable_data",
+    "observation_window",
+    "cost_summary",
+    "latency_summary",
+    "replay_distribution",
+    "quality_distribution",
+)
+_TOOL_EXPERIENCE_FORBIDDEN_PERMISSION_KEYS = frozenset({
+    "guardrails",
+    "allowed_tools",
+    "tool_allow",
+    "profile_patch",
+    "permission_grant",
+    "permissions",
+    "live_permissions",
+    "runtime_binding",
+    "execution_authority",
+    "auto_promote_preference",
+})
 MAX_OBSERVED_TOOL_EXPERIENCES = 5
 MAX_EXPERIENCE_SUMMARY_CHARS = 512
 MAX_OBSERVED_TOOL_EXPERIENCES_BYTES = 6144
@@ -3091,6 +3137,73 @@ def _validate_tool_experience_shape(te: Any) -> dict[str, Any]:
     }
 
 
+def _scan_forbidden_permission_keys(value: Any, *, path: str = "") -> list[str]:
+    """Recursively scan for forbidden permission/grant keys matching Memory v1 writeback rules."""
+    violations: list[str] = []
+    if isinstance(value, Mapping):
+        for k, v in value.items():
+            clean_k = str(k).strip().lower()
+            loc = f"{path}.{clean_k}" if path else clean_k
+            if clean_k in _TOOL_EXPERIENCE_FORBIDDEN_PERMISSION_KEYS:
+                violations.append(loc)
+            violations.extend(_scan_forbidden_permission_keys(v, path=loc))
+    elif isinstance(value, (list, tuple)):
+        for idx, item in enumerate(value):
+            violations.extend(_scan_forbidden_permission_keys(item, path=f"{path}[{idx}]"))
+    return violations
+
+
+def _validate_tool_experience_v1_contract(te: Any) -> dict[str, Any]:
+    """Validate full persona_tool_experience.v1 contract matching learn_feedback_writeback."""
+    if not isinstance(te, Mapping):
+        raise TypeError("tool_experience must be a mapping")
+    if _scan_forbidden_privacy_keys(te):
+        raise ValueError("tool_experience contains forbidden privacy key")
+    if _scan_forbidden_permission_keys(te):
+        raise ValueError("tool_experience contains forbidden permission key")
+    missing = [k for k in _TOOL_EXPERIENCE_V1_REQUIRED_FIELDS if k not in te or te.get(k) is None]
+    if missing:
+        raise ValueError(f"tool_experience missing required field(s): {', '.join(missing)}")
+    schema_version = te.get("schema_version")
+    if not isinstance(schema_version, str) or schema_version != TOOL_EXPERIENCE_SCHEMA_VERSION:
+        raise ValueError(f"tool_experience.schema_version must be {TOOL_EXPERIENCE_SCHEMA_VERSION!r}")
+    for text_key in _TOOL_EXPERIENCE_V1_REQUIRED_TEXT_FIELDS:
+        val = te.get(text_key)
+        if not isinstance(val, str) or not val.strip():
+            raise ValueError(f"tool_experience.{text_key} must be a non-empty string")
+    for obj_key in _TOOL_EXPERIENCE_V1_REQUIRED_MAPPING_FIELDS:
+        if not isinstance(te.get(obj_key), Mapping):
+            raise TypeError(f"tool_experience.{obj_key} must be an object")
+    if not isinstance(te.get("confounders"), list):
+        raise TypeError("tool_experience.confounders must be a list")
+    source_refs = te.get("source_refs")
+    if not isinstance(source_refs, list) or not source_refs:
+        raise ValueError("tool_experience.source_refs must be a non-empty list")
+
+    work_count = te.get("work_count")
+    success_count = te.get("success_count")
+    failure_count = te.get("failure_count")
+    for count_name, val in (
+        ("work_count", work_count),
+        ("success_count", success_count),
+        ("failure_count", failure_count),
+    ):
+        if type(val) is not int or val < 0:
+            raise ValueError(f"tool_experience.{count_name} must be a non-negative integer")
+    if work_count < 1:
+        raise ValueError("tool_experience.work_count must be >= 1")
+    if success_count + failure_count > work_count:
+        raise ValueError("tool_experience success_count + failure_count cannot exceed work_count")
+
+    validated = _validate_tool_experience_shape(te)
+    encoded_bytes = _tool_experience_utf8_bytes(te)
+    if encoded_bytes > MAX_TOOL_EXPERIENCE_BYTES:
+        raise ValueError(
+            f"tool_experience exceeds maximum size of {MAX_TOOL_EXPERIENCE_BYTES} UTF-8 bytes"
+        )
+    return validated
+
+
 def project_relevant_tool_experiences(
     raw_entries: Sequence[Mapping[str, Any]],
     *,
@@ -3914,7 +4027,7 @@ def _is_valid_private_tool_experience_entry(
     if _scan_forbidden_privacy_keys(te):
         return False
     try:
-        _validate_tool_experience_shape(te)
+        _validate_tool_experience_v1_contract(te)
     except (TypeError, ValueError):
         return False
     return True
