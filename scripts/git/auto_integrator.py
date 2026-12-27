@@ -29,6 +29,7 @@ import argparse
 import errno
 import fcntl
 import json
+import math
 import os
 import re
 import shlex
@@ -37,6 +38,7 @@ import sys
 import tempfile
 import time
 import hashlib
+from collections import Counter
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -117,17 +119,29 @@ PR_DETAIL_FIELDS = (
 _PR_DETAIL_REQUIRED_KEYS = frozenset(
     {
         "number",
+        "url",
         "headRefOid",
         "headRefName",
         "baseRefName",
-        "statusCheckRollup",
+        "isDraft",
         "mergeStateStatus",
+        "statusCheckRollup",
         "state",
+        "autoMergeRequest",
     }
 )
+
+
+def missing_pr_safety_fields(pr: Mapping[str, Any]) -> tuple[str, ...]:
+    """Return sorted safety-critical PR fields missing from ``pr``."""
+    return tuple(sorted(_PR_DETAIL_REQUIRED_KEYS - set(pr.keys())))
+
+
+_CHECK_RUN_ID_RE = re.compile(r"/actions/runs/(\d+)(?:/|$)")
 PR_CACHE_SCHEMA = "pantheon-auto-integrator-pr-cache/v1"
 DEFAULT_PR_CACHE_FILE = ".orchestrator/auto-integrator-pr-cache.json"
 PR_CACHE_MAX_ENTRIES = 64
+PR_CACHE_MAX_WORKFLOW_IDS = 32
 PR_CACHE_MAX_BYTES = 131072
 PR_CACHE_WAITING_TTL_SECONDS = 30 * 60
 PR_CACHE_ENTRY_RETENTION_SECONDS = 6 * 3600
@@ -427,38 +441,62 @@ def _rollup_fingerprint(rollup: Any) -> str:
     return hashlib.sha256(encoded).hexdigest()
 
 
-def _extract_http_status_and_etag(stdout: str) -> tuple[int | None, str]:
-    """Parse HTTP status code and ETag header from ``gh api -i`` output."""
+def _safe_cache_timestamp(value: Any) -> float | None:
+    """Return a validated finite non-negative float epoch timestamp or None."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    ts = float(value)
+    if not math.isfinite(ts) or ts < 0.0:
+        return None
+    return ts
+
+
+def _extract_http_response_parts(stdout: str) -> tuple[int | None, str, str]:
+    """Split ``gh api -i`` output into ``(status_code, etag, body_text)``."""
     status_code: int | None = None
     etag = ""
-    for line in (stdout or "").splitlines():
+    raw = stdout or ""
+    lines = raw.splitlines(keepends=True)
+    body_start = len(raw)
+    offset = 0
+    for line in lines:
+        stripped = line.rstrip("\r\n")
+        offset += len(line)
         if status_code is None:
-            match = re.match(r"^HTTP/\S+\s+(\d{3})\b", line.strip())
+            match = re.match(r"^HTTP/\S+\s+(\d{3})\b", stripped.strip())
             if match:
                 status_code = int(match.group(1))
             continue
-        if not line.strip():
+        if not stripped.strip():
+            body_start = offset
             break
-        if ":" in line:
-            header_name, header_value = line.split(":", 1)
+        if ":" in stripped:
+            header_name, header_value = stripped.split(":", 1)
             if header_name.strip().lower() == "etag":
                 etag = header_value.strip()
+    body_text = raw[body_start:] if status_code is not None else ""
+    return status_code, etag, body_text
+
+
+def _extract_http_status_and_etag(stdout: str) -> tuple[int | None, str]:
+    """Parse HTTP status code and ETag header from ``gh api -i`` output."""
+    status_code, etag, _body = _extract_http_response_parts(stdout)
     return status_code, etag
 
 
-def _probe_rest_endpoint_etag(
+def _probe_rest_endpoint_with_body(
     runner: CommandRunner,
     endpoint: str,
     *,
     root: Path = ROOT,
     etag: str | None = None,
-) -> tuple[str, str]:
+    parse_json_body: bool = False,
+) -> tuple[str, str, Any]:
     """Issue a conditional or seeding REST GET via ``gh api -i``.
 
-    Returns ``("not_modified", etag)`` on HTTP 304 (zero GitHub rate-limit cost),
-    ``("modified", new_etag)`` on HTTP 200 with a non-empty ETag, or
-    ``("error", "")`` otherwise. ``gh api -i`` exits 1 on HTTP 304, so we
-    always invoke with ``check=False`` and parse the HTTP status line directly.
+    Returns ``(state, etag, body)`` where ``state`` is ``"not_modified"`` on
+    HTTP 304, ``"modified"`` on HTTP 200 with a non-empty ETag (and valid JSON
+    body when ``parse_json_body=True``), or ``"error"`` otherwise.
     """
     command = ["gh", "api", "-i"]
     if etag:
@@ -469,13 +507,33 @@ def _probe_rest_endpoint_etag(
     except subprocess.TimeoutExpired:
         raise
     except (CommandFailure, AutoIntegratorError, OSError):
-        return "error", ""
-    status_code, new_etag = _extract_http_status_and_etag(proc.stdout or "")
+        return "error", "", None
+    status_code, new_etag, body_text = _extract_http_response_parts(proc.stdout or "")
     if status_code == 304 and etag:
-        return "not_modified", etag
+        return "not_modified", etag, None
     if proc.returncode == 0 and status_code == 200 and new_etag:
-        return "modified", new_etag
-    return "error", ""
+        parsed_body: Any = None
+        if parse_json_body:
+            try:
+                parsed_body = json.loads(body_text)
+            except json.JSONDecodeError:
+                return "error", "", None
+        return "modified", new_etag, parsed_body
+    return "error", "", None
+
+
+def _probe_rest_endpoint_etag(
+    runner: CommandRunner,
+    endpoint: str,
+    *,
+    root: Path = ROOT,
+    etag: str | None = None,
+) -> tuple[str, str]:
+    """Issue a conditional or seeding REST GET via ``gh api -i``."""
+    state, new_etag, _body = _probe_rest_endpoint_with_body(
+        runner, endpoint, root=root, etag=etag, parse_json_body=False
+    )
+    return state, new_etag
 
 
 def _pr_conditional_endpoints(
@@ -484,6 +542,11 @@ def _pr_conditional_endpoints(
     target_branch: str,
     head_sha: str,
 ) -> list[tuple[str, str]]:
+    """Return the 3 conditional REST endpoints ordered for fastest mismatch exit.
+
+    Check-runs change most frequently on waiting PRs, so probing them first
+    short-circuits on 1 REST call when CI advances.
+    """
     slug = normalize_github_repo_slug(repository_slug)
     if "/" not in slug:
         return []
@@ -494,10 +557,6 @@ def _pr_conditional_endpoints(
     base_param = quote(target_branch, safe="")
     return [
         (
-            "pulls_list_etag",
-            f"repos/{slug}/pulls?head={head_param}&base={base_param}&state=open&per_page=10",
-        ),
-        (
             "check_runs_etag",
             f"repos/{slug}/commits/{head_sha}/check-runs?per_page=100",
         ),
@@ -505,7 +564,125 @@ def _pr_conditional_endpoints(
             "commit_status_etag",
             f"repos/{slug}/commits/{head_sha}/status?per_page=100",
         ),
+        (
+            "pulls_list_etag",
+            f"repos/{slug}/pulls?head={head_param}&base={base_param}&state=open&per_page=10",
+        ),
     ]
+
+
+def _rest_bodies_match_pr(
+    candidate: "TaskCandidate",
+    pr: Mapping[str, Any],
+    pulls_body: Any,
+    check_runs_body: Any,
+    status_body: Any,
+) -> bool:
+    """Verify all 3 REST response bodies match the GraphQL ``pr`` snapshot.
+
+    Prevents caching a stale GraphQL PR snapshot bound to newer REST ETags
+    when PR or CI state changes between the GraphQL fetch and ETag seeding.
+    """
+    del candidate
+    # 1. Verify pulls list matches exact open PR identity & safety flags.
+    if not isinstance(pulls_body, list) or len(pulls_body) != 1:
+        return False
+    item = pulls_body[0]
+    if not isinstance(item, Mapping):
+        return False
+    if pr_number(item) != pr_number(pr):
+        return False
+    if normalize_state(item.get("state")) != "OPEN":
+        return False
+    head_obj = item.get("head") if isinstance(item.get("head"), Mapping) else {}
+    base_obj = item.get("base") if isinstance(item.get("base"), Mapping) else {}
+    expected_sha = str(pr.get("headRefOid") or "").strip().lower()
+    if not expected_sha or str(head_obj.get("sha") or "").strip().lower() != expected_sha:
+        return False
+    if str(head_obj.get("ref") or "") != str(pr.get("headRefName") or ""):
+        return False
+    if str(base_obj.get("ref") or "") != str(pr.get("baseRefName") or ""):
+        return False
+    if not isinstance(item.get("draft"), bool) or item["draft"] != bool(pr.get("isDraft")):
+        return False
+    if (item.get("auto_merge") is not None) != has_auto_merge_request(pr):
+        return False
+
+    # 2. Verify check-runs match GraphQL CheckRun rollup exactly (no truncation).
+    if not isinstance(check_runs_body, Mapping):
+        return False
+    raw_runs = check_runs_body.get("check_runs")
+    total_count = check_runs_body.get("total_count")
+    if (
+        not isinstance(raw_runs, list)
+        or isinstance(total_count, bool)
+        or not isinstance(total_count, int)
+        or total_count > len(raw_runs)
+    ):
+        return False
+    rest_check_counts: Counter[tuple[str, str, str]] = Counter()
+    for run in raw_runs:
+        if not isinstance(run, Mapping):
+            return False
+        rest_check_counts[
+            (
+                str(run.get("name") or "").strip(),
+                normalize_state(run.get("status")),
+                normalize_state(run.get("conclusion")),
+            )
+        ] += 1
+
+    rollup = pr.get("statusCheckRollup")
+    if not isinstance(rollup, list):
+        return False
+    gql_check_counts: Counter[tuple[str, str, str]] = Counter()
+    status_rollup_items: list[Mapping[str, Any]] = []
+    for entry in rollup:
+        if not isinstance(entry, Mapping):
+            return False
+        typename = str(entry.get("__typename") or "").strip()
+        if typename == "StatusContext" or ("context" in entry and typename != "CheckRun"):
+            status_rollup_items.append(entry)
+        elif typename == "CheckRun" or ("context" not in entry and "name" in entry):
+            gql_check_counts[
+                (
+                    str(entry.get("name") or "").strip(),
+                    normalize_state(entry.get("status")),
+                    normalize_state(entry.get("conclusion")),
+                )
+            ] += 1
+        else:
+            return False
+    if rest_check_counts != gql_check_counts:
+        return False
+
+    # 3. Verify combined commit status matches latest StatusContext states.
+    if not isinstance(status_body, Mapping):
+        return False
+    raw_statuses = status_body.get("statuses")
+    if not isinstance(raw_statuses, list):
+        return False
+    rest_statuses: dict[str, str] = {}
+    for st in raw_statuses:
+        if not isinstance(st, Mapping):
+            return False
+        ctx = str(st.get("context") or "").strip()
+        if not ctx:
+            return False
+        if ctx not in rest_statuses:
+            rest_statuses[ctx] = normalize_state(st.get("state"))
+    gql_statuses: dict[str, str] = {}
+    for st in latest_check_runs(status_rollup_items):
+        if not isinstance(st, Mapping):
+            return False
+        ctx = str(st.get("context") or st.get("name") or "").strip()
+        if not ctx:
+            return False
+        gql_statuses[ctx] = normalize_state(st.get("state") or st.get("conclusion"))
+    if rest_statuses != gql_statuses:
+        return False
+
+    return True
 
 
 def _probe_cached_pr_unchanged(
@@ -548,7 +725,9 @@ def _seed_waiting_etags(
     *,
     root: Path = ROOT,
 ) -> dict[str, str] | None:
-    """Best-effort fetch of initial ETags for a waiting PR."""
+    """Fetch initial ETags and verify REST bodies match the GraphQL PR snapshot."""
+    if missing_pr_safety_fields(pr):
+        return None
     head_branch = str(pr.get("headRefName") or resolve_authoritative_head_branch(candidate))
     head_sha = str(pr.get("headRefOid") or "").strip().lower()
     if not review_gate.OID_RE.fullmatch(head_sha):
@@ -562,11 +741,23 @@ def _seed_waiting_etags(
     if len(endpoints) != 3:
         return None
     seeded: dict[str, str] = {}
+    bodies: dict[str, Any] = {}
     for key, endpoint in endpoints:
-        state, new_etag = _probe_rest_endpoint_etag(runner, endpoint, root=root)
+        state, new_etag, body = _probe_rest_endpoint_with_body(
+            runner, endpoint, root=root, parse_json_body=True
+        )
         if state != "modified" or not new_etag:
             return None
         seeded[key] = new_etag
+        bodies[key] = body
+    if not _rest_bodies_match_pr(
+        candidate,
+        pr,
+        bodies.get("pulls_list_etag"),
+        bodies.get("check_runs_etag"),
+        bodies.get("commit_status_etag"),
+    ):
+        return None
     return seeded
 
 
@@ -576,10 +767,13 @@ class PrObservationCache:
     Safety invariants:
       - Never used by ``revalidate_before_merge`` (always ``bypass_cache=True``).
       - A cached waiting PR is reused ONLY when all three REST conditional GETs
-        (pulls list, check-runs, commit status) return HTTP 304 Not Modified.
+        (check-runs, commit status, pulls list) return HTTP 304 Not Modified,
+        AND initial ETag seeding verified REST response bodies matched the PR.
+      - Conditional 304 hits never extend the original snapshot ``cached_at`` TTL.
       - Any merge invalidates every cached entry targeting the same ``(repo, branch)``.
-      - Never stores tokens or credentials; enforces entry count, byte size, and
-        retention caps before atomic replacement.
+      - Never stores tokens or credentials; enforces entry count, workflow-ID
+        count, byte size, and retention caps before atomic replacement (including
+        on idle ``save()`` calls).
     """
 
     def __init__(self, path: Path | None = None, *, now_fn: Any = None) -> None:
@@ -589,6 +783,7 @@ class PrObservationCache:
         self.workflow_ids: dict[str, dict[str, Any]] = {}
         self._dirty = False
         self._last_hit_key: str | None = None
+        self._pass_states: dict[str, dict[str, Any]] = {}
         if self.path is not None:
             self._load()
 
@@ -625,26 +820,124 @@ class PrObservationCache:
             return
         try:
             raw = json.loads(self.path.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError):
+        except (OSError, json.JSONDecodeError, ValueError):
             return
         if not isinstance(raw, Mapping) or raw.get("schema") != PR_CACHE_SCHEMA:
             return
+        dropped = False
         entries = raw.get("entries")
         if isinstance(entries, Mapping):
-            self.entries = {
-                str(k): dict(v) for k, v in entries.items() if isinstance(v, Mapping)
-            }
+            cleaned_entries: dict[str, dict[str, Any]] = {}
+            for k, v in entries.items():
+                if (
+                    isinstance(v, Mapping)
+                    and _safe_cache_timestamp(v.get("cached_at")) is not None
+                    and isinstance(v.get("pr"), Mapping)
+                    and isinstance(v.get("etags"), Mapping)
+                ):
+                    cleaned_entries[str(k)] = dict(v)
+                else:
+                    dropped = True
+            self.entries = cleaned_entries
+        elif entries is not None:
+            dropped = True
         workflow_ids = raw.get("workflow_ids")
         if isinstance(workflow_ids, Mapping):
-            self.workflow_ids = {
-                str(k): dict(v) for k, v in workflow_ids.items() if isinstance(v, Mapping)
-            }
+            cleaned_wfs: dict[str, dict[str, Any]] = {}
+            for k, v in workflow_ids.items():
+                wf_id = str(v.get("workflow_id") or "").strip() if isinstance(v, Mapping) else ""
+                if (
+                    isinstance(v, Mapping)
+                    and wf_id
+                    and _safe_cache_timestamp(v.get("cached_at")) is not None
+                ):
+                    cleaned_wfs[str(k)] = {"workflow_id": wf_id, "cached_at": float(v["cached_at"])}
+                else:
+                    dropped = True
+            self.workflow_ids = cleaned_wfs
+        elif workflow_ids is not None:
+            dropped = True
+        if dropped:
+            self._dirty = True
+
+    def begin_candidate_pass(self, candidate: "TaskCandidate") -> None:
+        self._pass_states[self._cache_key(candidate)] = {
+            "from_cache": False,
+            "live_pr": None,
+            "already_recorded": False,
+        }
+
+    def record_live_observation(self, candidate: "TaskCandidate", pr: Mapping[str, Any]) -> None:
+        state = self._pass_states.get(self._cache_key(candidate))
+        if state is not None:
+            state["live_pr"] = dict(pr)
+
+    def mark_waiting_recorded(self, candidate: "TaskCandidate") -> None:
+        state = self._pass_states.get(self._cache_key(candidate))
+        if state is not None:
+            state["already_recorded"] = True
+
+    def finalize_candidate_pass(
+        self,
+        candidate: "TaskCandidate",
+        result: "IntegrationResult",
+        runner: CommandRunner,
+        *,
+        root: Path,
+    ) -> None:
+        """Seed waiting ETags on fresh waiting returns (including PR #9399 full-CI waits)."""
+        state = self._pass_states.pop(self._cache_key(candidate), None)
+        if not state or result.action != "waiting":
+            return
+        if state["from_cache"] or state["already_recorded"]:
+            return
+        if result.behind_route is not None:
+            return
+        live_pr = state.get("live_pr")
+        if not isinstance(live_pr, Mapping):
+            return
+        detail = str(result.detail or "")
+        safe_wait = any(
+            token in detail
+            for token in (
+                "checks are pending",
+                "checks are empty",
+                "Branch CI Gate",
+                "full Branch CI",
+            )
+        )
+        unsafe_wait = any(
+            token in detail
+            for token in (
+                "failed to dispatch",
+                "failed to re-dispatch",
+                "failed final merge revalidation",
+                "state is unknown",
+                "cannot verify",
+                "needs a refreshed head",
+                "was refused",
+            )
+        )
+        if not safe_wait or unsafe_wait:
+            return
+        seeded = _seed_waiting_etags(candidate, live_pr, runner, root=root)
+        if seeded is not None:
+            self.record_waiting_entry(
+                candidate,
+                live_pr,
+                etags=seeded,
+                waiting_kind="checks_pending",
+            )
 
     def clear_last_hit(self) -> None:
         self._last_hit_key = None
 
     def mark_last_hit(self, candidate: "TaskCandidate") -> None:
-        self._last_hit_key = self._cache_key(candidate)
+        key = self._cache_key(candidate)
+        self._last_hit_key = key
+        state = self._pass_states.get(key)
+        if state is not None:
+            state["from_cache"] = True
 
     def consume_last_hit(self, candidate: "TaskCandidate") -> bool:
         key = self._cache_key(candidate)
@@ -661,18 +954,38 @@ class PrObservationCache:
         entry = self.entries.get(key)
         if not isinstance(entry, Mapping):
             return None
-        cached_at = float(entry.get("cached_at") or 0.0)
+        cached_at = _safe_cache_timestamp(entry.get("cached_at"))
+        if cached_at is None:
+            return None
         if self._now() - cached_at > PR_CACHE_WAITING_TTL_SECONDS:
             return None
         if entry.get("task_fingerprint") != self.task_fingerprint(candidate):
             return None
         if entry.get("target_branch") != candidate.target_branch:
             return None
-        if not isinstance(entry.get("pr"), Mapping):
+        pr_obj = entry.get("pr")
+        if not isinstance(pr_obj, Mapping) or missing_pr_safety_fields(pr_obj):
             return None
         if not isinstance(entry.get("etags"), Mapping):
             return None
         return dict(entry)
+
+    def update_gate_check(
+        self,
+        candidate: "TaskCandidate",
+        *,
+        gate_checked_at: float,
+        gate_detail: str,
+    ) -> None:
+        """Update canonical gate wait metadata without extending ``cached_at`` TTL."""
+        key = self._cache_key(candidate)
+        entry = self.entries.get(key)
+        if not isinstance(entry, Mapping):
+            return
+        entry["gate_checked_at"] = float(gate_checked_at)
+        entry["gate_detail"] = gate_detail
+        self._dirty = True
+        self.mark_waiting_recorded(candidate)
 
     def record_waiting_entry(
         self,
@@ -716,6 +1029,7 @@ class PrObservationCache:
             "is_required_map": serialized_req,
         }
         self._dirty = True
+        self.mark_waiting_recorded(candidate)
 
     def evict_task(self, candidate: "TaskCandidate") -> None:
         if self.entries.pop(self._cache_key(candidate), None) is not None:
@@ -739,7 +1053,9 @@ class PrObservationCache:
         rec = self.workflow_ids.get(slug)
         if not isinstance(rec, Mapping):
             return None
-        cached_at = float(rec.get("cached_at") or 0.0)
+        cached_at = _safe_cache_timestamp(rec.get("cached_at"))
+        if cached_at is None:
+            return None
         if self._now() - cached_at > PR_CACHE_WORKFLOW_ID_TTL_SECONDS:
             return None
         wf_id = str(rec.get("workflow_id") or "").strip()
@@ -775,7 +1091,8 @@ class PrObservationCache:
                 continue
             if str(entry.get("head_sha") or "") != norm_head:
                 continue
-            if self._now() - float(entry.get("cached_at") or 0.0) > PR_CACHE_WAITING_TTL_SECONDS:
+            cached_at = _safe_cache_timestamp(entry.get("cached_at"))
+            if cached_at is None or self._now() - cached_at > PR_CACHE_WAITING_TTL_SECONDS:
                 continue
             raw_map = entry.get("is_required_map")
             if not isinstance(raw_map, Mapping):
@@ -812,25 +1129,59 @@ class PrObservationCache:
                 entry["is_required_map"] = serialized
                 self._dirty = True
 
+    def _has_expired_or_over_cap(self) -> bool:
+        now = self._now()
+        if len(self.entries) > PR_CACHE_MAX_ENTRIES:
+            return True
+        if len(self.workflow_ids) > PR_CACHE_MAX_WORKFLOW_IDS:
+            return True
+        for v in self.entries.values():
+            ts = _safe_cache_timestamp(v.get("cached_at")) if isinstance(v, Mapping) else None
+            if ts is None or (now - ts) > PR_CACHE_ENTRY_RETENTION_SECONDS:
+                return True
+        for v in self.workflow_ids.values():
+            ts = _safe_cache_timestamp(v.get("cached_at")) if isinstance(v, Mapping) else None
+            if ts is None or (now - ts) > PR_CACHE_WORKFLOW_ID_TTL_SECONDS:
+                return True
+        if self.path is not None and not self.path.is_symlink() and self.path.is_file():
+            try:
+                if self.path.stat().st_size > PR_CACHE_MAX_BYTES:
+                    return True
+            except OSError:
+                pass
+        return False
+
     def _prune_and_encode(self) -> bytes:
         now = self._now()
-        self.entries = {
-            k: v
-            for k, v in self.entries.items()
-            if (now - float(v.get("cached_at") or 0.0)) <= PR_CACHE_ENTRY_RETENTION_SECONDS
-        }
-        self.workflow_ids = {
-            k: v
-            for k, v in self.workflow_ids.items()
-            if (now - float(v.get("cached_at") or 0.0)) <= PR_CACHE_WORKFLOW_ID_TTL_SECONDS
-        }
+        valid_entries: dict[str, dict[str, Any]] = {}
+        for k, v in self.entries.items():
+            ts = _safe_cache_timestamp(v.get("cached_at")) if isinstance(v, Mapping) else None
+            if ts is not None and (now - ts) <= PR_CACHE_ENTRY_RETENTION_SECONDS:
+                valid_entries[k] = v
+        self.entries = valid_entries
+
+        valid_wfs: dict[str, dict[str, Any]] = {}
+        for k, v in self.workflow_ids.items():
+            ts = _safe_cache_timestamp(v.get("cached_at")) if isinstance(v, Mapping) else None
+            if ts is not None and (now - ts) <= PR_CACHE_WORKFLOW_ID_TTL_SECONDS:
+                valid_wfs[k] = v
+        self.workflow_ids = valid_wfs
+
         if len(self.entries) > PR_CACHE_MAX_ENTRIES:
             ordered = sorted(
                 self.entries.items(),
-                key=lambda item: float(item[1].get("cached_at") or 0.0),
+                key=lambda item: _safe_cache_timestamp(item[1].get("cached_at")) or 0.0,
                 reverse=True,
             )[:PR_CACHE_MAX_ENTRIES]
             self.entries = dict(ordered)
+
+        if len(self.workflow_ids) > PR_CACHE_MAX_WORKFLOW_IDS:
+            ordered_wfs = sorted(
+                self.workflow_ids.items(),
+                key=lambda item: _safe_cache_timestamp(item[1].get("cached_at")) or 0.0,
+                reverse=True,
+            )[:PR_CACHE_MAX_WORKFLOW_IDS]
+            self.workflow_ids = dict(ordered_wfs)
 
         def _dump() -> bytes:
             payload = {
@@ -847,14 +1198,23 @@ class PrObservationCache:
         while len(encoded) > PR_CACHE_MAX_BYTES and self.entries:
             oldest_key = min(
                 self.entries,
-                key=lambda k: float(self.entries[k].get("cached_at") or 0.0),
+                key=lambda k: _safe_cache_timestamp(self.entries[k].get("cached_at")) or 0.0,
             )
             self.entries.pop(oldest_key, None)
+            encoded = _dump()
+        while len(encoded) > PR_CACHE_MAX_BYTES and self.workflow_ids:
+            oldest_wf = min(
+                self.workflow_ids,
+                key=lambda k: _safe_cache_timestamp(self.workflow_ids[k].get("cached_at")) or 0.0,
+            )
+            self.workflow_ids.pop(oldest_wf, None)
             encoded = _dump()
         return encoded
 
     def save(self) -> None:
-        if self.path is None or not self._dirty:
+        if self.path is None:
+            return
+        if not self._dirty and not self._has_expired_or_over_cap():
             return
         encoded = self._prune_and_encode()
         try:
@@ -1310,14 +1670,66 @@ def check_start_time(item: Mapping[str, Any]) -> str:
     return "" if raw.startswith("0001") else raw
 
 
+def _check_run_event(item: Mapping[str, Any]) -> str:
+    """Return normalized GitHub Actions event name for a CheckRun, or ''."""
+    for key in ("event", "workflowEvent"):
+        raw = item.get(key)
+        if isinstance(raw, str) and raw.strip():
+            return raw.strip().lower()
+    suite = item.get("checkSuite")
+    if isinstance(suite, Mapping):
+        wf_run = suite.get("workflowRun")
+        if isinstance(wf_run, Mapping):
+            raw = wf_run.get("event")
+            if isinstance(raw, str) and raw.strip():
+                return raw.strip().lower()
+    return ""
+
+
+def _check_run_workflow_run_id(item: Mapping[str, Any]) -> str:
+    """Return GitHub Actions workflow run database ID for a CheckRun, or ''."""
+    suite = item.get("checkSuite")
+    if isinstance(suite, Mapping):
+        wf_run = suite.get("workflowRun")
+        if isinstance(wf_run, Mapping):
+            raw_id = wf_run.get("databaseId")
+            if isinstance(raw_id, int) and not isinstance(raw_id, bool) and raw_id > 0:
+                return str(raw_id)
+            if isinstance(raw_id, str) and raw_id.strip().isdigit():
+                return raw_id.strip()
+    url = str(item.get("detailsUrl") or "")
+    match = _CHECK_RUN_ID_RE.search(url)
+    return match.group(1) if match else ""
+
+
 def latest_check_runs(rollup: Sequence[Any]) -> list[Any]:
-    """Keep only the newest run per check identity; undatable or tied runs stay."""
+    """Keep only the newest run per check identity and event/run scope.
+
+    Different triggering events on the same SHA (e.g. ``push`` vs
+    ``pull_request``) stay in separate groups so a later success on one event
+    never masks an earlier failure on the other. When event metadata is absent
+    but distinct workflow run IDs are present, each run ID keeps its own group
+    (fail-closed). Undatable or tied runs within a group all stay.
+    """
 
     groups: dict[tuple[str, ...], list[Any]] = {}
     for index, item in enumerate(rollup):
         key = (f"malformed-{index}",)
         if isinstance(item, Mapping):
-            key = (str(item.get("__typename")), str(item.get("workflowName")), check_name(item))
+            event = _check_run_event(item)
+            run_id = _check_run_workflow_run_id(item)
+            if event:
+                scope = f"event:{event}"
+            elif run_id:
+                scope = f"run:{run_id}"
+            else:
+                scope = ""
+            key = (
+                str(item.get("__typename")),
+                str(item.get("workflowName")),
+                check_name(item),
+                scope,
+            )
         groups.setdefault(key, []).append(item)
     latest: list[Any] = []
     for runs in groups.values():
@@ -1683,21 +2095,21 @@ def gh_json(runner: CommandRunner, args: Sequence[str], *, cwd: Path = ROOT) -> 
     return json.loads(text)
 
 
-def fetch_is_required_map(
+def _fetch_rollup_graphql_details(
     runner: CommandRunner,
     url: str,
     number: int,
     *,
     root: Path = ROOT,
-) -> dict[tuple[str, str], bool]:
-    """Fetch isRequired for PR status checks via GraphQL.
+) -> tuple[dict[tuple[str, str], bool], dict[str, str]]:
+    """Fetch ``isRequired`` and CheckRun ``workflowRun.event`` via GraphQL.
 
-    Returns a mapping of (typename, name_or_context) -> is_required boolean.
-    Fails closed (returns empty dict) if GraphQL request fails.
+    Returns ``(is_required_map, run_id_to_event_map)``. Fails closed (empty
+    mappings) if the GraphQL request fails.
     """
     repository = github_review_bridge.repository_from_pull_request_url(url)
     if not repository or "/" not in repository:
-        return {}
+        return {}, {}
     owner, repo = repository.split("/", 1)
     query = """
 query($owner: String!, $repo: String!, $number: Int!) {
@@ -1709,7 +2121,14 @@ query($owner: String!, $repo: String!, $number: Int!) {
             __typename
             ... on CheckRun {
               name
+              detailsUrl
               isRequired(pullRequestNumber: $number)
+              checkSuite {
+                workflowRun {
+                  event
+                  databaseId
+                }
+              }
             }
             ... on StatusContext {
               context
@@ -1740,27 +2159,28 @@ query($owner: String!, $repo: String!, $number: Int!) {
             cwd=root,
         )
         if not isinstance(payload, Mapping):
-            return {}
+            return {}, {}
         data = payload.get("data")
         if not isinstance(data, Mapping):
-            return {}
+            return {}, {}
         repo_obj = data.get("repository")
         if not isinstance(repo_obj, Mapping):
-            return {}
+            return {}, {}
         pr_obj = repo_obj.get("pullRequest")
         if not isinstance(pr_obj, Mapping):
-            return {}
+            return {}, {}
         rollup_obj = pr_obj.get("statusCheckRollup")
         if not isinstance(rollup_obj, Mapping):
-            return {}
+            return {}, {}
         contexts_obj = rollup_obj.get("contexts")
         if not isinstance(contexts_obj, Mapping):
-            return {}
+            return {}, {}
         nodes = contexts_obj.get("nodes")
         if not isinstance(nodes, list):
-            return {}
+            return {}, {}
 
         result: dict[tuple[str, str], bool] = {}
+        events_by_run_id: dict[str, str] = {}
         for node in nodes:
             if not isinstance(node, Mapping):
                 continue
@@ -1770,13 +2190,34 @@ query($owner: String!, $repo: String!, $number: Int!) {
             if typename and name_key and isinstance(is_req, bool):
                 key = (typename, name_key)
                 result[key] = result.get(key, False) or is_req
-        return result
+            if typename == "CheckRun":
+                run_id = _check_run_workflow_run_id(node)
+                ev = _check_run_event(node)
+                if run_id and ev:
+                    events_by_run_id[run_id] = ev
+        return result, events_by_run_id
     except subprocess.TimeoutExpired:
         # A final authority-window timeout must abort the merge, never be
         # downgraded to "requiredness unavailable".
         raise
     except Exception:
-        return {}
+        return {}, {}
+
+
+def fetch_is_required_map(
+    runner: CommandRunner,
+    url: str,
+    number: int,
+    *,
+    root: Path = ROOT,
+) -> dict[tuple[str, str], bool]:
+    """Fetch isRequired for PR status checks via GraphQL.
+
+    Returns a mapping of (typename, name_or_context) -> is_required boolean.
+    Fails closed (returns empty dict) if GraphQL request fails.
+    """
+    is_req_map, _events = _fetch_rollup_graphql_details(runner, url, number, root=root)
+    return is_req_map
 
 
 def _is_ignorable_diagnostic_candidate(item: Mapping[str, Any]) -> bool:
@@ -1822,6 +2263,37 @@ def _rollup_needs_is_required_enrichment(rollup: Sequence[Any]) -> list[tuple[st
     return needed
 
 
+def _rollup_needs_event_enrichment(rollup: Sequence[Any]) -> bool:
+    """True if a check has >=2 distinct workflow runs, missing event, and a non-success."""
+    groups: dict[tuple[str, str, str], list[Mapping[str, Any]]] = {}
+    for item in rollup:
+        if not isinstance(item, Mapping):
+            continue
+        typename = str(item.get("__typename") or "").strip()
+        if typename not in {"", "CheckRun"}:
+            continue
+        run_id = _check_run_workflow_run_id(item)
+        if not run_id:
+            continue
+        key = (typename, str(item.get("workflowName") or "").strip(), check_name(item))
+        groups.setdefault(key, []).append(item)
+    for items in groups.values():
+        run_ids = {_check_run_workflow_run_id(it) for it in items}
+        if len(run_ids) < 2:
+            continue
+        if not any(not _check_run_event(it) for it in items):
+            continue
+        for it in items:
+            values = {
+                normalize_state(it.get("conclusion")),
+                normalize_state(it.get("state")),
+                normalize_state(it.get("status")),
+            } - {""}
+            if values & (FAILURE_VALUES | PENDING_VALUES):
+                return True
+    return False
+
+
 def enrich_pr_status_rollup(
     pr: Mapping[str, Any] | None,
     runner: CommandRunner,
@@ -1841,11 +2313,12 @@ def enrich_pr_status_rollup(
         isinstance(item, Mapping) and ("isRequired" in item or "is_required" in item)
         for item in rollup
     )
-    if all_present:
+    needs_events = _rollup_needs_event_enrichment(rollup)
+    if all_present and not needs_events:
         return pr
 
     candidate_keys = _rollup_needs_is_required_enrichment(rollup)
-    if require_diagnostic_candidate and not candidate_keys:
+    if require_diagnostic_candidate and not candidate_keys and not needs_events:
         return pr
 
     number = pr_number(pr)
@@ -1856,7 +2329,8 @@ def enrich_pr_status_rollup(
     repo_slug = github_review_bridge.repository_from_pull_request_url(url) or ""
     head_sha = str(pr.get("headRefOid") or "").strip().lower()
     is_req_map: dict[tuple[str, str], bool] | None = None
-    if not bypass_cache and observation_cache is not None and repo_slug and head_sha:
+    events_by_run_id: dict[str, str] = {}
+    if not bypass_cache and not needs_events and observation_cache is not None and repo_slug and head_sha:
         lookup_keys = candidate_keys or [
             (str(item.get("__typename") or "").strip(), check_name(item))
             for item in rollup
@@ -1867,11 +2341,15 @@ def enrich_pr_status_rollup(
         is_req_map = observation_cache.get_is_required_map(
             repo_slug, number, head_sha, lookup_keys
         )
-    if is_req_map is None:
-        is_req_map = fetch_is_required_map(runner, url, number, root=root)
+    if is_req_map is None or needs_events:
+        fetched_req_map, events_by_run_id = _fetch_rollup_graphql_details(
+            runner, url, number, root=root
+        )
+        if is_req_map is None:
+            is_req_map = fetched_req_map
         if not bypass_cache and observation_cache is not None and repo_slug and head_sha and is_req_map:
             observation_cache.set_is_required_map(repo_slug, number, head_sha, is_req_map)
-    if not is_req_map:
+    if not is_req_map and not events_by_run_id:
         return pr
 
     new_rollup: list[dict[str, Any]] = []
@@ -1880,12 +2358,16 @@ def enrich_pr_status_rollup(
             new_rollup.append(item)
             continue
         item_dict = dict(item)
-        if "isRequired" not in item_dict and "is_required" not in item_dict:
+        if is_req_map and "isRequired" not in item_dict and "is_required" not in item_dict:
             typename = str(item_dict.get("__typename") or "").strip()
             name_key = check_name(item_dict)
             key = (typename, name_key)
             if key in is_req_map:
                 item_dict["isRequired"] = is_req_map[key]
+        if events_by_run_id and not _check_run_event(item_dict):
+            run_id = _check_run_workflow_run_id(item_dict)
+            if run_id in events_by_run_id:
+                item_dict["event"] = events_by_run_id[run_id]
         new_rollup.append(item_dict)
 
     return {**pr, "statusCheckRollup": new_rollup}
@@ -1982,7 +2464,14 @@ def fetch_pr_for_task(
         )
     if not isinstance(details, Mapping):
         return None
-    return enrich_pr_status_rollup(
+    if state == "open" and bypass_cache:
+        missing = missing_pr_safety_fields(details)
+        if missing:
+            raise AutoIntegratorError(
+                f"PR #{details.get('number', first.get('number'))} metadata is incomplete; "
+                f"missing required safety fields: {', '.join(missing)}"
+            )
+    enriched = enrich_pr_status_rollup(
         details,
         runner,
         root=root,
@@ -1990,6 +2479,9 @@ def fetch_pr_for_task(
         observation_cache=observation_cache,
         bypass_cache=bypass_cache,
     )
+    if state == "open" and observation_cache is not None and isinstance(enriched, Mapping):
+        observation_cache.record_live_observation(candidate, enriched)
+    return enriched
 
 
 def validate_pr(candidate: TaskCandidate, pr: Mapping[str, Any], settings: Settings) -> str | None:
@@ -2699,6 +3191,29 @@ def revalidate_before_merge(
         raise FinalMergeRevalidationError(
             "final-pr-changed",
             f"Task PR changed from #{prior_pr_number} to #{fresh_number} during integration.",
+        )
+    missing_fields = missing_pr_safety_fields(fresh_pr)
+    if missing_fields:
+        raise FinalMergeRevalidationError(
+            "final-pr-incomplete",
+            f"PR #{fresh_number} is missing required safety fields at final revalidation: "
+            f"{', '.join(missing_fields)}.",
+        )
+    if not isinstance(fresh_pr.get("isDraft"), bool):
+        raise FinalMergeRevalidationError(
+            "final-pr-incomplete",
+            f"PR #{fresh_number} has non-boolean isDraft at final revalidation.",
+        )
+    fresh_state = normalize_state(fresh_pr.get("state"))
+    if fresh_state != "OPEN":
+        raise FinalMergeRevalidationError(
+            "final-pr-not-open",
+            f"PR #{fresh_number} state is {fresh_state or 'missing'} at final revalidation.",
+        )
+    if not normalize_state(fresh_pr.get("mergeStateStatus")):
+        raise FinalMergeRevalidationError(
+            "final-pr-incomplete",
+            f"PR #{fresh_number} is missing mergeStateStatus at final revalidation.",
         )
     problem = validate_pr(candidate, fresh_pr, settings)
     if problem:
@@ -3428,7 +3943,7 @@ def _record_merge_integration_receipt(
         )
 
 
-def integrate_candidate(
+def _integrate_candidate_body(
     candidate: TaskCandidate,
     settings: Settings,
     runner: CommandRunner,
@@ -4101,16 +4616,23 @@ def integrate_candidate(
                     f"for verified proof tag at {decision.head_oid[:12]} and waiting for check to complete."
                 )
             if observation_cache is not None and not dispatch_error:
-                seeded = _seed_waiting_etags(candidate, pr, runner, root=target_root)
-                if seeded is not None:
-                    observation_cache.record_waiting_entry(
+                if pr_from_unchanged_cache:
+                    observation_cache.update_gate_check(
                         candidate,
-                        pr,
-                        etags=seeded,
-                        waiting_kind="canonical_review_gate_waiting",
                         gate_checked_at=observation_cache._now(),
                         gate_detail=detail,
                     )
+                else:
+                    seeded = _seed_waiting_etags(candidate, pr, runner, root=target_root)
+                    if seeded is not None:
+                        observation_cache.record_waiting_entry(
+                            candidate,
+                            pr,
+                            etags=seeded,
+                            waiting_kind="canonical_review_gate_waiting",
+                            gate_checked_at=observation_cache._now(),
+                            gate_detail=detail,
+                        )
             return IntegrationResult(
                 candidate.task_id,
                 "waiting",
@@ -4225,15 +4747,6 @@ def integrate_candidate(
             runner.commands[:],
         )
     if checks.state in {"pending", "empty"}:
-        if observation_cache is not None and not pr_from_unchanged_cache:
-            seeded = _seed_waiting_etags(candidate, pr, runner, root=target_root)
-            if seeded is not None:
-                observation_cache.record_waiting_entry(
-                    candidate,
-                    pr,
-                    etags=seeded,
-                    waiting_kind="checks_pending",
-                )
         detail = f"PR #{number} checks are {checks.state}; not merging."
         detail += ignored_diagnostic_note(checks)
         return IntegrationResult(
@@ -4670,6 +5183,48 @@ def integrate_candidate(
         dry_run=False,
         commands=runner.commands[:],
     )
+
+
+def integrate_candidate(
+    candidate: TaskCandidate,
+    settings: Settings,
+    runner: CommandRunner,
+    *,
+    root: Path | None = None,
+    status_root: Path | None = None,
+    canonical_state_file: Path | None = None,
+    execute: bool = False,
+    require_dedicated_integration_path: bool = False,
+    open_unblock: bool = True,
+    extra_smoke_commands: Sequence[str] = (),
+    gate: ReviewGate | None = None,
+    config: Mapping[str, Any] | None = None,
+    observation_cache: PrObservationCache | None = None,
+) -> IntegrationResult:
+    """Wrapper ensuring fresh waiting returns (incl. early full-CI waits) seed ETags."""
+    target_root = root if root is not None else candidate.repository_root
+    if observation_cache is not None:
+        observation_cache.begin_candidate_pass(candidate)
+    result = _integrate_candidate_body(
+        candidate,
+        settings,
+        runner,
+        root=root,
+        status_root=status_root,
+        canonical_state_file=canonical_state_file,
+        execute=execute,
+        require_dedicated_integration_path=require_dedicated_integration_path,
+        open_unblock=open_unblock,
+        extra_smoke_commands=extra_smoke_commands,
+        gate=gate,
+        config=config,
+        observation_cache=observation_cache,
+    )
+    if observation_cache is not None:
+        observation_cache.finalize_candidate_pass(
+            candidate, result, runner, root=target_root
+        )
+    return result
 
 
 def build_parser() -> argparse.ArgumentParser:

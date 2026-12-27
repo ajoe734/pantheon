@@ -128,7 +128,12 @@ class FakeRunner(auto_integrator.CommandRunner):
             number = command[3]
             for pr in (self.pr, self.merged_pr):
                 if pr is not None and str(pr.get("number")) == number:
-                    pr_payload = {"state": "OPEN", **dict(pr)}
+                    pr_payload = {
+                        "state": "OPEN",
+                        "isDraft": False,
+                        "autoMergeRequest": None,
+                        **dict(pr),
+                    }
                     return completed(command, stdout=auto_integrator.json.dumps(pr_payload))
             return completed(command, stdout="{}")
         if command[:3] == ["gh", "api", "graphql"]:
@@ -391,6 +396,8 @@ def green_pr(number: int = 44, *, task_id: str = "ABC-001") -> dict[str, Any]:
         "headRefOid": APPROVED_HEAD,
         "baseRefName": "dev",
         "isDraft": False,
+        "autoMergeRequest": None,
+        "state": "OPEN",
         "mergeStateStatus": "CLEAN",
         "reviewDecision": "APPROVED",
         "commits": [{"oid": APPROVED_HEAD, "committedDate": "2026-06-12T00:30:00Z"}],
@@ -4189,6 +4196,8 @@ def green_ep_pr(number: int = 99, *, task_id: str = "FE-001") -> dict[str, Any]:
         "headRefOid": APPROVED_HEAD,
         "baseRefName": "dev",
         "isDraft": False,
+        "autoMergeRequest": None,
+        "state": "OPEN",
         "mergeStateStatus": "CLEAN",
         "reviewDecision": "APPROVED",
         "commits": [{"oid": APPROVED_HEAD, "committedDate": "2026-06-12T00:30:00Z"}],
@@ -7423,69 +7432,6 @@ class GateOnlyRedSourceReturnTests(unittest.TestCase):
         )
 
 
-class MakeIntegratorTagLookupTests(unittest.TestCase):
-    def test_lookup_returns_none_on_404(self) -> None:
-        class NotFoundRunner:
-            def run_json(self, args: Sequence[str], **kwargs: Any) -> Any:
-                raise auto_integrator.github_review_bridge.GitHubReviewBridgeError("Not Found (HTTP 404)")
-
-        lookup = auto_integrator.make_integrator_tag_lookup(NotFoundRunner())
-        result = lookup("ajoe734/pantheon", "refs/tags/pantheon-review/approve/xyz")
-        self.assertIsNone(result)
-
-    def test_lookup_returns_malformed_payload_on_none_response(self) -> None:
-        class NoneRunner:
-            def run_json(self, args: Sequence[str], **kwargs: Any) -> Any:
-                return None
-
-        lookup = auto_integrator.make_integrator_tag_lookup(NoneRunner())
-        result = lookup("ajoe734/pantheon", "refs/tags/pantheon-review/approve/xyz")
-        self.assertIsInstance(result, auto_integrator.canonical_review_gate_ci.MalformedPayload)
-        self.assertIsNone(result.raw)
-
-    def test_lookup_returns_empty_mapping_without_collapsing_to_none(self) -> None:
-        class EmptyDictRunner:
-            def run_json(self, args: Sequence[str], **kwargs: Any) -> Any:
-                return {}
-
-        lookup = auto_integrator.make_integrator_tag_lookup(EmptyDictRunner())
-        result = lookup("ajoe734/pantheon", "refs/tags/pantheon-review/approve/xyz")
-        self.assertEqual(result, {})
-
-    def test_lookup_returns_empty_list_without_collapsing_to_none(self) -> None:
-        class EmptyListRunner:
-            def run_json(self, args: Sequence[str], **kwargs: Any) -> Any:
-                return []
-
-        lookup = auto_integrator.make_integrator_tag_lookup(EmptyListRunner())
-        result = lookup("ajoe734/pantheon", "refs/tags/pantheon-review/approve/xyz")
-        self.assertEqual(result, [])
-
-    def test_lookup_raises_on_non_404_error(self) -> None:
-        class ServerErrorRunner:
-            def run_json(self, args: Sequence[str], **kwargs: Any) -> Any:
-                raise auto_integrator.github_review_bridge.GitHubReviewBridgeError("HTTP 500 Internal Server Error")
-
-        lookup = auto_integrator.make_integrator_tag_lookup(ServerErrorRunner())
-        with self.assertRaisesRegex(auto_integrator.github_review_bridge.GitHubReviewBridgeError, "500 Internal Server Error"):
-            lookup("ajoe734/pantheon", "refs/tags/pantheon-review/approve/xyz")
-
-    def test_integrator_http_503_is_not_absence_even_when_head_contains_404(self) -> None:
-        head = "404" + "a" * 37
-        repo = "ajoe734/pantheon"
-        ref = f"refs/tags/{auto_integrator.github_review_bridge.review_proof_tag_name(decision='reopen', head_sha=head)}"
-        runner = auto_integrator.CommandRunner()
-        client = auto_integrator.GitHubJsonCommandRunner(runner, root=Path.cwd())
-        with mock.patch.object(auto_integrator.subprocess, "run", return_value=subprocess.CompletedProcess(args=[], returncode=1, stdout="", stderr="gh: Service Unavailable (HTTP 503)")):
-            result = auto_integrator.canonical_review_gate_ci.inspect_proof_tag(
-                repository=repo,
-                ref=ref,
-                expected_head_sha=head,
-                lookup=auto_integrator.make_integrator_tag_lookup(client),
-            )
-        self.assertEqual(result.status, "api_error")
-
-
 class GitHubApiQuotaBudgetTests(unittest.TestCase):
     """Tests for single-query PR fetch, targeted enrichment, and bounded ETag cache."""
 
@@ -7496,12 +7442,14 @@ class GitHubApiQuotaBudgetTests(unittest.TestCase):
         generation: int = 1,
         repo_slug: str = "ajoe734/pantheon",
         target_branch: str = "dev",
+        owner: str = "Codex",
+        reviewer: str = "Claude",
     ) -> auto_integrator.TaskCandidate:
         return auto_integrator.TaskCandidate(
             task_id=task_id,
             title="Quota budget test task",
-            owner="Codex",
-            reviewer="Claude",
+            owner=owner,
+            reviewer=reviewer,
             branch=f"task/{task_id}",
             repository_slug=repo_slug,
             target_branch=target_branch,
@@ -7510,6 +7458,70 @@ class GitHubApiQuotaBudgetTests(unittest.TestCase):
                 "generation": generation,
                 "delivery_binding": {"pr": 44, "head_sha": APPROVED_HEAD, "base": target_branch},
             },
+        )
+
+    @staticmethod
+    def _rest_response_for_pr(
+        command: Sequence[str], pr_obj: Mapping[str, Any], *, etag_tag: str = "v1"
+    ) -> Any:
+        endpoint = str(command[-1])
+        if "/check-runs" in endpoint:
+            runs = []
+            for item in pr_obj.get("statusCheckRollup") or []:
+                if not isinstance(item, Mapping):
+                    continue
+                typename = str(item.get("__typename") or "")
+                if typename == "StatusContext" or ("context" in item and typename != "CheckRun"):
+                    continue
+                runs.append(
+                    {
+                        "name": str(item.get("name") or ""),
+                        "status": str(item.get("status") or "").lower() or "completed",
+                        "conclusion": str(item.get("conclusion") or "").lower() or None,
+                    }
+                )
+            body = {"total_count": len(runs), "check_runs": runs}
+            return completed(
+                command,
+                stdout=f'HTTP/2.0 200 OK\nEtag: "{etag_tag}-checks"\n\n{json.dumps(body)}',
+                returncode=0,
+            )
+        if "/status" in endpoint:
+            statuses = []
+            for item in pr_obj.get("statusCheckRollup") or []:
+                if not isinstance(item, Mapping):
+                    continue
+                typename = str(item.get("__typename") or "")
+                if typename == "StatusContext" or ("context" in item and typename != "CheckRun"):
+                    statuses.append(
+                        {
+                            "context": str(item.get("context") or item.get("name") or ""),
+                            "state": str(item.get("state") or item.get("conclusion") or "").lower(),
+                        }
+                    )
+            body = {"statuses": statuses}
+            return completed(
+                command,
+                stdout=f'HTTP/2.0 200 OK\nEtag: "{etag_tag}-status"\n\n{json.dumps(body)}',
+                returncode=0,
+            )
+        body = [
+            {
+                "number": pr_obj.get("number"),
+                "state": str(pr_obj.get("state") or "OPEN").lower(),
+                "draft": bool(pr_obj.get("isDraft")),
+                "auto_merge": pr_obj.get("autoMergeRequest"),
+                "head": {
+                    "sha": pr_obj.get("headRefOid"),
+                    "ref": pr_obj.get("headRefName"),
+                },
+                "base": {"ref": pr_obj.get("baseRefName")},
+            }
+        ]
+        return completed(
+            command,
+            stdout=f'HTTP/2.0 200 OK\nEtag: "{etag_tag}-pulls"\n\n{json.dumps(body)}',
+            returncode=0,
         )
 
     def test_single_call_pr_list_skips_pr_view_when_full_fields_returned(self) -> None:
@@ -7535,6 +7547,100 @@ class GitHubApiQuotaBudgetTests(unittest.TestCase):
         self.assertEqual(sum(1 for c in runner.commands if c[:3] == ["gh", "pr", "view"]), 0)
         list_cmd = next(c for c in runner.commands if c[:3] == ["gh", "pr", "list"])
         self.assertEqual(list_cmd[list_cmd.index("--json") + 1], auto_integrator.PR_DETAIL_FIELDS)
+
+    def test_pre_merge_revalidation_refuses_omitted_isdraft_and_automerge_fields(self) -> None:
+        """Finding 1: 2nd list omitting isDraft/autoMergeRequest falls back to view and refuses merge."""
+        candidate = self._candidate()
+        full_green = green_pr(number=44)
+        full_green["url"] = "https://github.com/ajoe734/pantheon/pull/44"
+        omitted_list = {
+            k: v for k, v in full_green.items() if k not in {"isDraft", "autoMergeRequest"}
+        }
+        view_shows_unsafe = {
+            **full_green,
+            "isDraft": True,
+            "autoMergeRequest": {"enabledAt": "2026-12-27T01:00:00Z"},
+        }
+
+        class RevalOmitRunner(FakeRunner):
+            def __init__(self) -> None:
+                super().__init__(pr=full_green)
+                self.list_calls = 0
+
+            def run(self, args: Sequence[str], **kwargs: Any):  # type: ignore[override]
+                command = [str(arg) for arg in args]
+                if command[:3] == ["gh", "pr", "list"]:
+                    self.commands.append(command)
+                    self.list_calls += 1
+                    payload = full_green if self.list_calls == 1 else omitted_list
+                    return completed(command, stdout=json.dumps([payload]))
+                if command[:3] == ["gh", "pr", "view"]:
+                    self.commands.append(command)
+                    return completed(command, stdout=json.dumps(view_shows_unsafe))
+                return super().run(args, **kwargs)
+
+        runner = RevalOmitRunner()
+        result = auto_integrator.integrate_candidate(
+            candidate,
+            auto_integrator.Settings(smoke_commands=("true",)),
+            runner,
+            execute=True,
+            gate=approved_gate(),
+        )
+        self.assertEqual(result.action, "blocked")
+        self.assertEqual(sum(1 for c in runner.commands if c[:3] == ["gh", "pr", "list"]), 2)
+        self.assertEqual(sum(1 for c in runner.commands if c[:3] == ["gh", "pr", "view"]), 1)
+        self.assertFalse(any(c[:4] == ["gh", "api", "--method", "PUT"] for c in runner.commands))
+
+        # Both list and view omit isDraft/autoMergeRequest -> still refused!
+        class AlwaysIncompleteRunner(FakeRunner):
+            def run(self, args: Sequence[str], **kwargs: Any):  # type: ignore[override]
+                command = [str(arg) for arg in args]
+                if command[:3] == ["gh", "pr", "list"]:
+                    self.commands.append(command)
+                    return completed(command, stdout=json.dumps([omitted_list]))
+                if command[:3] == ["gh", "pr", "view"]:
+                    self.commands.append(command)
+                    return completed(command, stdout=json.dumps(omitted_list))
+                return super().run(args, **kwargs)
+
+        inc_runner = AlwaysIncompleteRunner(pr=omitted_list)
+        inc_result = auto_integrator.integrate_candidate(
+            candidate,
+            auto_integrator.Settings(smoke_commands=("true",)),
+            inc_runner,
+            execute=True,
+            gate=approved_gate(),
+        )
+        self.assertEqual(inc_result.action, "blocked")
+        self.assertIn("incomplete", inc_result.detail)
+        self.assertFalse(any(c[:4] == ["gh", "api", "--method", "PUT"] for c in inc_runner.commands))
+
+        # Direct revalidate_before_merge refuses missing mergeStateStatus or non-OPEN state.
+        for bad_override, expected_reason in (
+            ({"mergeStateStatus": ""}, "final-pr-incomplete"),
+            ({"state": "CLOSED"}, "final-pr-not-open"),
+            ({"isDraft": "false"}, "final-pr-incomplete"),
+        ):
+            with self.subTest(bad_override=bad_override):
+                bad_pr = {**full_green, **bad_override}
+                with mock.patch.object(auto_integrator, "fetch_pr_for_task", return_value=bad_pr):
+                    with self.assertRaises(auto_integrator.FinalMergeRevalidationError) as ctx:
+                        auto_integrator.revalidate_before_merge(
+                            candidate,
+                            auto_integrator.Settings(),
+                            FakeRunner(pr=bad_pr),
+                            root=auto_integrator.ROOT,
+                            status_root=auto_integrator.ROOT,
+                            canonical_state_file=None,
+                            prior_gate=approved_gate(),
+                            prior_decision=approved_gate().decide(
+                                candidate, full_green, auto_integrator.Settings()
+                            ),
+                            prior_pr_number=44,
+                            config={},
+                        )
+                    self.assertEqual(ctx.exception.reason, expected_reason)
 
     def test_single_call_pr_list_preserves_ambiguous_prs_and_partial_fallback(self) -> None:
         pr = green_pr(number=44)
@@ -7638,6 +7744,8 @@ class GitHubApiQuotaBudgetTests(unittest.TestCase):
         passing_pr["url"] = "https://github.com/ajoe734/pantheon/pull/44"
         passing_pr["state"] = "OPEN"
 
+        tests_cls = self
+
         class EtagRunner(FakeRunner):
             def __init__(self, pr_obj: Mapping[str, Any], *, return_304: bool) -> None:
                 super().__init__(pr=pr_obj)
@@ -7651,11 +7759,8 @@ class GitHubApiQuotaBudgetTests(unittest.TestCase):
                     has_inm = "-H" in command
                     if has_inm and self.return_304:
                         return completed(command, stdout="HTTP/2.0 304 Not Modified\n\n", returncode=1)
-                    tag = "v2" if has_inm else "v1"
-                    return completed(
-                        command,
-                        stdout=f'HTTP/2.0 200 OK\nEtag: "{tag}"\n\n{{}}',
-                        returncode=0,
+                    return tests_cls._rest_response_for_pr(
+                        command, self.current_pr, etag_tag="v2" if has_inm else "v1"
                     )
                 if command[:3] == ["gh", "pr", "list"]:
                     self.commands.append(command)
@@ -7667,7 +7772,7 @@ class GitHubApiQuotaBudgetTests(unittest.TestCase):
             clock = [1000.0]
             cache = auto_integrator.PrObservationCache(cache_path, now_fn=lambda: clock[0])
 
-            # Pass 1: pending -> full single-call list + seeds 3 ETags.
+            # Pass 1: pending -> full single-call list + seeds 3 verified ETags.
             r1 = EtagRunner(pending_pr, return_304=False)
             res1 = auto_integrator.integrate_candidate(
                 candidate,
@@ -7700,7 +7805,7 @@ class GitHubApiQuotaBudgetTests(unittest.TestCase):
             self.assertEqual(sum(1 for c in r2.commands if c[:3] == ["gh", "api", "-i"]), 3)
 
             # Pass 3 (#9401): same SHA transitions from pending to green (200 OK instead of 304).
-            # Must bypass cache, re-fetch live, AND revalidate_before_merge must bypass cache unconditionally!
+            # Check-runs is probed first, so mismatch short-circuits on 1 REST probe!
             clock[0] += 300.0
             r3 = EtagRunner(passing_pr, return_304=False)
             res3 = auto_integrator.integrate_candidate(
@@ -7712,17 +7817,215 @@ class GitHubApiQuotaBudgetTests(unittest.TestCase):
                 observation_cache=cache2,
             )
             self.assertEqual(res3.action, "merged")
-            # At least 2 fresh gh pr list calls: initial live fetch + uncached revalidate_before_merge
+            self.assertEqual(sum(1 for c in r3.commands if c[:3] == ["gh", "api", "-i"]), 1)
             self.assertGreaterEqual(
                 sum(1 for c in r3.commands if c[:3] == ["gh", "pr", "list"]), 2
             )
-            # Revalidation ran uncached GraphQL as well (require_diagnostic_candidate=False).
             self.assertTrue(any(c[:3] == ["gh", "api", "graphql"] for c in r3.commands))
-            # Merge invalidated cached entries for same target branch.
             self.assertIsNone(cache2.get_waiting_entry(candidate))
 
-    def test_counterexample_1265_same_sha_mixed_pass_and_fail_never_skips_or_caches(self) -> None:
-        """Counterexample #1265 (e293ce931b2d): passing pull_request + failing push on same SHA blocks."""
+    def test_etag_seed_race_same_sha_red_and_revocation_fail_closed(self) -> None:
+        """Finding 2: REST-vs-GraphQL race refuses seeding; same-SHA red & revocation bypass cache."""
+        candidate = self._candidate()
+        pending_pr = green_pr(number=44)
+        pending_pr["url"] = "https://github.com/ajoe734/pantheon/pull/44"
+        pending_pr["statusCheckRollup"] = [
+            {
+                "__typename": "CheckRun",
+                "name": "Smoke acceptance",
+                "workflowName": "Branch CI Gate",
+                "status": "IN_PROGRESS",
+                "conclusion": "",
+            },
+            {
+                "__typename": "StatusContext",
+                "context": "Pantheon canonical review gate",
+                "state": "SUCCESS",
+            },
+        ]
+        red_pr = {
+            **pending_pr,
+            "statusCheckRollup": [
+                {
+                    "__typename": "CheckRun",
+                    "name": "Smoke acceptance",
+                    "workflowName": "Branch CI Gate",
+                    "status": "COMPLETED",
+                    "conclusion": "FAILURE",
+                },
+                {
+                    "__typename": "StatusContext",
+                    "context": "Pantheon canonical review gate",
+                    "state": "SUCCESS",
+                },
+            ],
+        }
+        green_on_rest = green_pr(number=44)
+        green_on_rest["url"] = "https://github.com/ajoe734/pantheon/pull/44"
+        tests_cls = self
+
+        class RaceRunner(FakeRunner):
+            def __init__(self, gql_pr: Mapping[str, Any], rest_pr: Mapping[str, Any], *, return_304: bool = False) -> None:
+                super().__init__(pr=gql_pr)
+                self.gql_pr = gql_pr
+                self.rest_pr = rest_pr
+                self.return_304 = return_304
+
+            def run(self, args: Sequence[str], **kwargs: Any):  # type: ignore[override]
+                command = [str(arg) for arg in args]
+                if command[:3] == ["gh", "api", "-i"]:
+                    self.commands.append(command)
+                    if "-H" in command and self.return_304:
+                        return completed(command, stdout="HTTP/2.0 304 Not Modified\n\n", returncode=1)
+                    return tests_cls._rest_response_for_pr(command, self.rest_pr)
+                if command[:3] == ["gh", "pr", "list"]:
+                    self.commands.append(command)
+                    return completed(command, stdout=json.dumps([self.gql_pr]))
+                return super().run(args, **kwargs)
+
+        # 1. Race: GraphQL reads pending, REST already turned green -> DO NOT cache stale pending!
+        cache_race = auto_integrator.PrObservationCache(now_fn=lambda: 1000.0)
+        res_race = auto_integrator.integrate_candidate(
+            candidate,
+            auto_integrator.Settings(),
+            RaceRunner(pending_pr, green_on_rest),
+            execute=False,
+            gate=approved_gate(),
+            observation_cache=cache_race,
+        )
+        self.assertEqual(res_race.action, "waiting")
+        self.assertIsNone(cache_race.get_waiting_entry(candidate))
+
+        # 2. Same-SHA pending -> red transitions on non-304, evicts cache, blocks as ci-red.
+        clock = [2000.0]
+        cache_red = auto_integrator.PrObservationCache(now_fn=lambda: clock[0])
+        auto_integrator.integrate_candidate(
+            candidate,
+            auto_integrator.Settings(),
+            RaceRunner(pending_pr, pending_pr),
+            execute=False,
+            gate=approved_gate(),
+            observation_cache=cache_red,
+        )
+        self.assertIsNotNone(cache_red.get_waiting_entry(candidate))
+        clock[0] += 300.0
+        res_red = auto_integrator.integrate_candidate(
+            candidate,
+            auto_integrator.Settings(),
+            RaceRunner(red_pr, red_pr),
+            execute=True,
+            gate=approved_gate(),
+            observation_cache=cache_red,
+        )
+        self.assertEqual(res_red.action, "blocked")
+        self.assertIn("Smoke acceptance", res_red.detail)
+        self.assertIsNone(cache_red.get_waiting_entry(candidate))
+
+        # 3. Revocation / generation change bypasses cache even if REST would return 304.
+        cache_rev = auto_integrator.PrObservationCache(now_fn=lambda: 3000.0)
+        auto_integrator.integrate_candidate(
+            candidate,
+            auto_integrator.Settings(),
+            RaceRunner(pending_pr, pending_pr),
+            execute=False,
+            gate=approved_gate(),
+            observation_cache=cache_rev,
+        )
+        bumped = self._candidate(generation=2)
+        revoked_runner = RaceRunner(pending_pr, pending_pr, return_304=True)
+        auto_integrator.integrate_candidate(
+            bumped,
+            auto_integrator.Settings(),
+            revoked_runner,
+            execute=False,
+            gate=approved_gate(),
+            observation_cache=cache_rev,
+        )
+        self.assertEqual(sum(1 for c in revoked_runner.commands if c[:3] == ["gh", "pr", "list"]), 1)
+
+    def test_canonical_gate_304_does_not_extend_30m_snapshot_ttl(self) -> None:
+        """Finding 2: simulating 300s runs up to 4200s must refetch after 1800s TTL."""
+        candidate = self._candidate()
+        pr = green_pr(number=44)
+        pr["url"] = "https://github.com/ajoe734/pantheon/pull/44"
+        pr["state"] = "OPEN"
+        pr["statusCheckRollup"] = [
+            {
+                "__typename": "CheckRun",
+                "name": "Smoke acceptance",
+                "workflowName": "Branch CI Gate",
+                "status": "COMPLETED",
+                "conclusion": "SUCCESS",
+            },
+            {
+                "__typename": "StatusContext",
+                "context": "Pantheon canonical review gate",
+                "state": "PENDING",
+            },
+        ]
+        approve_ref = (
+            "refs/tags/"
+            + auto_integrator.github_review_bridge.review_proof_tag_name(
+                decision=auto_integrator.github_review_bridge.APPROVE,
+                head_sha=APPROVED_HEAD,
+            )
+        )
+        tests_cls = self
+
+        class Gate304Runner(FakeRunner):
+            def run(self, args: Sequence[str], **kwargs: Any):  # type: ignore[override]
+                command = [str(arg) for arg in args]
+                if command[:3] == ["gh", "api", "-i"]:
+                    self.commands.append(command)
+                    if "-H" in command:
+                        return completed(command, stdout="HTTP/2.0 304 Not Modified\n\n", returncode=1)
+                    return tests_cls._rest_response_for_pr(command, pr)
+                if command[:3] == ["gh", "pr", "list"]:
+                    self.commands.append(command)
+                    return completed(command, stdout=json.dumps([pr]))
+                return super().run(args, **kwargs)
+
+        clock = [10000.0]
+        cache = auto_integrator.PrObservationCache(now_fn=lambda: clock[0])
+        total_pr_lists = 0
+        initial_cached_at = None
+        for step_sec in range(0, 4201, 300):
+            clock[0] = 10000.0 + step_sec
+            runner = Gate304Runner(pr=pr)
+            runner.tag_refs.add(approve_ref)
+            runner.tag_objects["1" * 40] = {
+                "sha": "1" * 40,
+                "tag": approve_ref.removeprefix("refs/tags/"),
+                "message": "approve",
+                "object": {"sha": APPROVED_HEAD, "type": "commit"},
+            }
+            runner.tag_payloads[approve_ref] = {
+                "ref": approve_ref,
+                "object": {"sha": "1" * 40, "type": "tag"},
+            }
+            res = auto_integrator.integrate_candidate(
+                candidate,
+                auto_integrator.Settings(),
+                runner,
+                execute=False,
+                gate=approved_gate(),
+                observation_cache=cache,
+            )
+            self.assertEqual(res.action, "waiting")
+            total_pr_lists += sum(1 for c in runner.commands if c[:3] == ["gh", "pr", "list"])
+            if step_sec == 0:
+                entry = cache.get_entry(candidate)
+                assert entry is not None
+                initial_cached_at = entry["cached_at"]
+            elif step_sec <= 1800:
+                entry = cache.get_entry(candidate)
+                assert entry is not None
+                self.assertEqual(entry["cached_at"], initial_cached_at)
+        # Expect at least 3 fresh pr lists across 0..4200s with 1800s TTL (0s, 2100s, 4200s).
+        self.assertGreaterEqual(total_pr_lists, 3)
+
+    def test_counterexample_1265_same_sha_mixed_pass_and_fail_both_orders_and_reruns(self) -> None:
+        """Finding 3: different events never mask each other regardless of order; same-event reruns collapse."""
         head = "e293ce931b2d" + "0" * 28
         candidate = auto_integrator.TaskCandidate(
             task_id="FE-MGMT-ZERO-TOKEN-TIER1-GATE-20261226-DEV",
@@ -7739,35 +8042,6 @@ class GitHubApiQuotaBudgetTests(unittest.TestCase):
                 "delivery_binding": {"pr": 1265, "head_sha": head, "base": "dev"},
             },
         )
-        pr = green_pr(number=1265, task_id=candidate.task_id)
-        pr["url"] = "https://github.com/ajoe734/execute-plans/pull/1265"
-        pr["headRefOid"] = head
-        pr["commits"] = [{"oid": head, "committedDate": "2026-12-26T22:00:00Z"}]
-        pr["statusCheckRollup"] = [
-            {
-                "__typename": "CheckRun",
-                "name": "Component merge gate",
-                "workflowName": "Frontend CI",
-                "status": "COMPLETED",
-                "conclusion": "SUCCESS",
-                "startedAt": "2026-12-26T22:05:00Z",
-                "detailsUrl": "https://github.com/ajoe734/execute-plans/actions/runs/52010522593/job/1",
-            },
-            {
-                "__typename": "CheckRun",
-                "name": "Component merge gate",
-                "workflowName": "Frontend CI",
-                "status": "COMPLETED",
-                "conclusion": "FAILURE",
-                "startedAt": "2026-12-26T22:05:00Z",
-                "detailsUrl": "https://github.com/ajoe734/execute-plans/actions/runs/52010520665/job/2",
-            },
-            {
-                "__typename": "StatusContext",
-                "context": "Pantheon canonical review gate",
-                "state": "SUCCESS",
-            },
-        ]
         gate = auto_integrator.ReviewGate(
             state={
                 "tasks": [
@@ -7796,22 +8070,141 @@ class GitHubApiQuotaBudgetTests(unittest.TestCase):
                 }
             ],
         )
-        cache = auto_integrator.PrObservationCache()
-        runner = FakeRunner(pr=pr, origin_remote_slug="ajoe734/execute-plans")
-        result = auto_integrator.integrate_candidate(
-            candidate,
-            auto_integrator.Settings(),
-            runner,
-            execute=True,
-            gate=gate,
-            observation_cache=cache,
+
+        # Case A (original timestamps) & Case B (swapped: push FAILURE earlier, PR SUCCESS later)
+        # Tested both WITH explicit event field and WITHOUT event field (distinct run IDs).
+        for label, pr_ts, push_ts, include_event in (
+            ("orig_with_event", "2026-12-26T21:46:18Z", "2026-12-26T21:46:23Z", True),
+            ("swapped_with_event", "2026-12-26T21:46:23Z", "2026-12-26T21:46:18Z", True),
+            ("orig_no_event", "2026-12-26T21:46:18Z", "2026-12-26T21:46:23Z", False),
+            ("swapped_no_event", "2026-12-26T21:46:23Z", "2026-12-26T21:46:18Z", False),
+        ):
+            with self.subTest(case=label):
+                ok_item: dict[str, Any] = {
+                    "__typename": "CheckRun",
+                    "name": "Component merge gate",
+                    "workflowName": "Frontend CI",
+                    "status": "COMPLETED",
+                    "conclusion": "SUCCESS",
+                    "startedAt": pr_ts,
+                    "detailsUrl": "https://github.com/ajoe734/execute-plans/actions/runs/52010522593/job/1",
+                }
+                fail_item: dict[str, Any] = {
+                    "__typename": "CheckRun",
+                    "name": "Component merge gate",
+                    "workflowName": "Frontend CI",
+                    "status": "COMPLETED",
+                    "conclusion": "FAILURE",
+                    "startedAt": push_ts,
+                    "detailsUrl": "https://github.com/ajoe734/execute-plans/actions/runs/52010520665/job/2",
+                }
+                if include_event:
+                    ok_item["event"] = "pull_request"
+                    fail_item["event"] = "push"
+                pr = green_pr(number=1265, task_id=candidate.task_id)
+                pr["url"] = "https://github.com/ajoe734/execute-plans/pull/1265"
+                pr["headRefOid"] = head
+                pr["commits"] = [{"oid": head, "committedDate": "2026-12-26T21:40:00Z"}]
+                pr["statusCheckRollup"] = [
+                    ok_item,
+                    fail_item,
+                    {
+                        "__typename": "StatusContext",
+                        "context": "Pantheon canonical review gate",
+                        "state": "SUCCESS",
+                    },
+                ]
+                cache = auto_integrator.PrObservationCache()
+                runner = FakeRunner(pr=pr, origin_remote_slug="ajoe734/execute-plans")
+                result = auto_integrator.integrate_candidate(
+                    candidate,
+                    auto_integrator.Settings(),
+                    runner,
+                    execute=True,
+                    gate=gate,
+                    observation_cache=cache,
+                )
+                self.assertEqual(result.action, "blocked")
+                self.assertIn("Component merge gate", result.detail)
+                self.assertIsNone(cache.get_waiting_entry(candidate))
+                self.assertFalse(
+                    any(c[:4] == ["gh", "api", "--method", "PUT"] for c in runner.commands)
+                )
+
+        # Case C: same-event rerun (both pull_request, enriched via GraphQL) collapses to green.
+        rerun_pr = green_pr(number=1265, task_id=candidate.task_id)
+        rerun_pr["url"] = "https://github.com/ajoe734/execute-plans/pull/1265"
+        rerun_pr["headRefOid"] = head
+        rerun_pr["statusCheckRollup"] = [
+            {
+                "__typename": "CheckRun",
+                "name": "Component merge gate",
+                "workflowName": "Frontend CI",
+                "status": "COMPLETED",
+                "conclusion": "FAILURE",
+                "startedAt": "2026-12-26T21:46:18Z",
+                "detailsUrl": "https://github.com/ajoe734/execute-plans/actions/runs/100/job/1",
+            },
+            {
+                "__typename": "CheckRun",
+                "name": "Component merge gate",
+                "workflowName": "Frontend CI",
+                "status": "COMPLETED",
+                "conclusion": "SUCCESS",
+                "startedAt": "2026-12-26T21:46:23Z",
+                "detailsUrl": "https://github.com/ajoe734/execute-plans/actions/runs/200/job/2",
+            },
+        ]
+        gql_runner = FakeRunner(
+            pr=rerun_pr,
+            requiredness_nodes=[
+                {
+                    "__typename": "CheckRun",
+                    "name": "Component merge gate",
+                    "detailsUrl": "https://github.com/ajoe734/execute-plans/actions/runs/100/job/1",
+                    "isRequired": True,
+                    "checkSuite": {"workflowRun": {"event": "pull_request", "databaseId": 100}},
+                },
+                {
+                    "__typename": "CheckRun",
+                    "name": "Component merge gate",
+                    "detailsUrl": "https://github.com/ajoe734/execute-plans/actions/runs/200/job/2",
+                    "isRequired": True,
+                    "checkSuite": {"workflowRun": {"event": "pull_request", "databaseId": 200}},
+                },
+            ],
         )
-        self.assertEqual(result.action, "blocked")
-        self.assertIn("Component merge gate", result.detail)
-        self.assertIsNone(cache.get_waiting_entry(candidate))
-        self.assertFalse(
-            any(c[:4] == ["gh", "api", "--method", "PUT"] for c in runner.commands)
+        enriched = auto_integrator.enrich_pr_status_rollup(
+            rerun_pr, gql_runner, require_diagnostic_candidate=True
         )
+        assert enriched is not None
+        self.assertEqual(
+            auto_integrator.summarize_status_rollup(enriched["statusCheckRollup"]).state,
+            "green",
+        )
+
+        # Case D: same workflow run ID rerun (no event) collapses to green.
+        same_run_rollup = [
+            {
+                "__typename": "CheckRun",
+                "name": "Component merge gate",
+                "workflowName": "Frontend CI",
+                "status": "COMPLETED",
+                "conclusion": "FAILURE",
+                "startedAt": "2026-12-26T21:46:18Z",
+                "detailsUrl": "https://github.com/ajoe734/execute-plans/actions/runs/300/job/1",
+            },
+            {
+                "__typename": "CheckRun",
+                "name": "Component merge gate",
+                "workflowName": "Frontend CI",
+                "status": "COMPLETED",
+                "conclusion": "SUCCESS",
+                "startedAt": "2026-12-26T21:46:23Z",
+                "detailsUrl": "https://github.com/ajoe734/execute-plans/actions/runs/300/job/2",
+            },
+        ]
+        self.assertEqual(auto_integrator.summarize_status_rollup(same_run_rollup).state, "green")
 
     def test_valid_approve_proof_tag_skips_operator_tag_but_checks_reopen_and_caches_workflow_id(self) -> None:
         candidate = self._candidate()
@@ -7839,6 +8232,7 @@ class GitHubApiQuotaBudgetTests(unittest.TestCase):
                 head_sha=APPROVED_HEAD,
             )
         )
+        tests_cls = self
 
         class GateRunner(FakeRunner):
             def run(self, args: Sequence[str], **kwargs: Any):  # type: ignore[override]
@@ -7847,7 +8241,7 @@ class GitHubApiQuotaBudgetTests(unittest.TestCase):
                     self.commands.append(command)
                     if "-H" in command:
                         return completed(command, stdout="HTTP/2.0 304 Not Modified\n\n", returncode=1)
-                    return completed(command, stdout='HTTP/2.0 200 OK\nEtag: "e1"\n\n{}', returncode=0)
+                    return tests_cls._rest_response_for_pr(command, pr)
                 if command[:3] == ["gh", "pr", "list"]:
                     self.commands.append(command)
                     return completed(command, stdout=json.dumps([pr]))
@@ -7898,7 +8292,8 @@ class GitHubApiQuotaBudgetTests(unittest.TestCase):
         self.assertFalse(any("git/refs/tags/" in " ".join(c) for c in runner2.commands))
         self.assertFalse(any("actions/workflows" in " ".join(c) for c in runner2.commands))
 
-    def test_cache_bounds_invalidation_ttl_and_corrupt_fail_open(self) -> None:
+    def test_cache_bounds_idle_cleanup_workflow_cap_and_bad_cached_at(self) -> None:
+        """Finding 5: idle save() cleans expired items; 2200 workflow_ids capped <= 128 KiB; bad cached_at fails open."""
         with tempfile.TemporaryDirectory() as tmp:
             cache_path = Path(tmp) / "cache.json"
             cache_path.write_text("{corrupt json", encoding="utf-8")
@@ -7921,22 +8316,143 @@ class GitHubApiQuotaBudgetTests(unittest.TestCase):
             saved = json.loads(cache_path.read_text(encoding="utf-8"))
             self.assertLessEqual(len(saved["entries"]), auto_integrator.PR_CACHE_MAX_ENTRIES)
             self.assertLessEqual(cache_path.stat().st_size, auto_integrator.PR_CACHE_MAX_BYTES)
-            # Invalidate target branch drops all matching dev entries.
-            cache.invalidate_target_branch("ajoe734/pantheon", "dev")
-            self.assertEqual(cache.entries, {})
 
-            # TTL expiry & generation change invalidate waiting entry.
+            # Idle cleanup after 21601s with NO mutation (_dirty == False) MUST prune disk!
+            clock[0] += auto_integrator.PR_CACHE_ENTRY_RETENTION_SECONDS + 1.0
+            idle_cache = auto_integrator.PrObservationCache(cache_path, now_fn=lambda: clock[0])
+            idle_cache.set_workflow_id("ajoe734/old-repo", "999")
+            # Save once so workflow_id is persisted, then expire it too.
+            idle_cache.save()
+            clock[0] += auto_integrator.PR_CACHE_WORKFLOW_ID_TTL_SECONDS + 1.0
+            idle_cache2 = auto_integrator.PrObservationCache(cache_path, now_fn=lambda: clock[0])
+            self.assertFalse(idle_cache2._dirty)
+            idle_cache2.save()
+            after_idle = json.loads(cache_path.read_text(encoding="utf-8"))
+            self.assertEqual(after_idle["entries"], {})
+            self.assertEqual(after_idle["workflow_ids"], {})
+
+            # Stress test: 2200 workflow_ids MUST stay <= PR_CACHE_MAX_WORKFLOW_IDS and <= 131072 B.
+            stress_cache = auto_integrator.PrObservationCache(cache_path, now_fn=lambda: clock[0])
+            for idx in range(2200):
+                clock[0] += 0.01
+                stress_cache.set_workflow_id(f"org/repo-{idx:04d}", str(100000 + idx))
+            stress_cache.save()
+            saved_stress = json.loads(cache_path.read_text(encoding="utf-8"))
+            self.assertLessEqual(
+                len(saved_stress["workflow_ids"]), auto_integrator.PR_CACHE_MAX_WORKFLOW_IDS
+            )
+            self.assertLessEqual(cache_path.stat().st_size, auto_integrator.PR_CACHE_MAX_BYTES)
+
+            # Valid JSON with bad cached_at MUST NOT raise ValueError/TypeError and MUST fail open.
+            bad_payload = {
+                "schema": auto_integrator.PR_CACHE_SCHEMA,
+                "entries": {
+                    "ajoe734/pantheon::BAD-1": {
+                        "cached_at": "not-a-number",
+                        "pr": green_pr(number=1),
+                        "etags": {"pulls_list_etag": '"a"'},
+                    },
+                    "ajoe734/pantheon::BAD-2": {
+                        "cached_at": True,
+                        "pr": green_pr(number=2),
+                        "etags": {"pulls_list_etag": '"a"'},
+                    },
+                    "ajoe734/pantheon::BAD-3": {
+                        "cached_at": None,
+                        "pr": green_pr(number=3),
+                        "etags": {"pulls_list_etag": '"a"'},
+                    },
+                },
+                "workflow_ids": {
+                    "ajoe734/pantheon": {"workflow_id": "123", "cached_at": "oops"},
+                },
+            }
+            cache_path.write_text(json.dumps(bad_payload), encoding="utf-8")
+            bad_cache = auto_integrator.PrObservationCache(cache_path, now_fn=lambda: clock[0])
+            self.assertEqual(bad_cache.entries, {})
+            self.assertEqual(bad_cache.workflow_ids, {})
+            self.assertIsNone(bad_cache.get_waiting_entry(self._candidate(task_id="BAD-1")))
+            self.assertIsNone(bad_cache.get_workflow_id("ajoe734/pantheon"))
+            bad_cache.save()
+            cleaned = json.loads(cache_path.read_text(encoding="utf-8"))
+            self.assertEqual(cleaned["entries"], {})
+            self.assertEqual(cleaned["workflow_ids"], {})
+
+            # Invalidate target branch drops all matching dev entries.
             cand = self._candidate(task_id="TTL-001", generation=1)
-            cache.record_waiting_entry(
+            bad_cache.record_waiting_entry(
                 cand,
                 green_pr(number=9, task_id="TTL-001"),
                 etags={"pulls_list_etag": '"a"', "check_runs_etag": '"b"', "commit_status_etag": '"c"'},
                 waiting_kind="checks_pending",
             )
-            self.assertIsNotNone(cache.get_waiting_entry(cand))
-            self.assertIsNone(cache.get_waiting_entry(self._candidate(task_id="TTL-001", generation=2)))
-            clock[0] += auto_integrator.PR_CACHE_WAITING_TTL_SECONDS + 1.0
-            self.assertIsNone(cache.get_waiting_entry(cand))
+            self.assertIsNotNone(bad_cache.get_waiting_entry(cand))
+            self.assertIsNone(bad_cache.get_waiting_entry(self._candidate(task_id="TTL-001", generation=2)))
+            bad_cache.invalidate_target_branch("ajoe734/pantheon", "dev")
+            self.assertEqual(bad_cache.entries, {})
+
+
+class MakeIntegratorTagLookupTests(unittest.TestCase):
+    def test_lookup_returns_none_on_404(self) -> None:
+        class NotFoundRunner:
+            def run_json(self, args: Sequence[str], **kwargs: Any) -> Any:
+                raise auto_integrator.github_review_bridge.GitHubReviewBridgeError("Not Found (HTTP 404)")
+
+        lookup = auto_integrator.make_integrator_tag_lookup(NotFoundRunner())
+        result = lookup("ajoe734/pantheon", "refs/tags/pantheon-review/approve/xyz")
+        self.assertIsNone(result)
+
+    def test_lookup_returns_malformed_payload_on_none_response(self) -> None:
+        class NoneRunner:
+            def run_json(self, args: Sequence[str], **kwargs: Any) -> Any:
+                return None
+
+        lookup = auto_integrator.make_integrator_tag_lookup(NoneRunner())
+        result = lookup("ajoe734/pantheon", "refs/tags/pantheon-review/approve/xyz")
+        self.assertIsInstance(result, auto_integrator.canonical_review_gate_ci.MalformedPayload)
+        self.assertIsNone(result.raw)
+
+    def test_lookup_returns_empty_mapping_without_collapsing_to_none(self) -> None:
+        class EmptyDictRunner:
+            def run_json(self, args: Sequence[str], **kwargs: Any) -> Any:
+                return {}
+
+        lookup = auto_integrator.make_integrator_tag_lookup(EmptyDictRunner())
+        result = lookup("ajoe734/pantheon", "refs/tags/pantheon-review/approve/xyz")
+        self.assertEqual(result, {})
+
+    def test_lookup_returns_empty_list_without_collapsing_to_none(self) -> None:
+        class EmptyListRunner:
+            def run_json(self, args: Sequence[str], **kwargs: Any) -> Any:
+                return []
+
+        lookup = auto_integrator.make_integrator_tag_lookup(EmptyListRunner())
+        result = lookup("ajoe734/pantheon", "refs/tags/pantheon-review/approve/xyz")
+        self.assertEqual(result, [])
+
+    def test_lookup_raises_on_non_404_error(self) -> None:
+        class ServerErrorRunner:
+            def run_json(self, args: Sequence[str], **kwargs: Any) -> Any:
+                raise auto_integrator.github_review_bridge.GitHubReviewBridgeError("HTTP 500 Internal Server Error")
+
+        lookup = auto_integrator.make_integrator_tag_lookup(ServerErrorRunner())
+        with self.assertRaisesRegex(auto_integrator.github_review_bridge.GitHubReviewBridgeError, "500 Internal Server Error"):
+            lookup("ajoe734/pantheon", "refs/tags/pantheon-review/approve/xyz")
+
+    def test_integrator_http_503_is_not_absence_even_when_head_contains_404(self) -> None:
+        head = "404" + "a" * 37
+        repo = "ajoe734/pantheon"
+        ref = f"refs/tags/{auto_integrator.github_review_bridge.review_proof_tag_name(decision='reopen', head_sha=head)}"
+        runner = auto_integrator.CommandRunner()
+        client = auto_integrator.GitHubJsonCommandRunner(runner, root=Path.cwd())
+        with mock.patch.object(auto_integrator.subprocess, "run", return_value=subprocess.CompletedProcess(args=[], returncode=1, stdout="", stderr="gh: Service Unavailable (HTTP 503)")):
+            result = auto_integrator.canonical_review_gate_ci.inspect_proof_tag(
+                repository=repo,
+                ref=ref,
+                expected_head_sha=head,
+                lookup=auto_integrator.make_integrator_tag_lookup(client),
+            )
+        self.assertEqual(result.status, "api_error")
 
 
 if __name__ == "__main__":

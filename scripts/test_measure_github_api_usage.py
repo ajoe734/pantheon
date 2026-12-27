@@ -53,7 +53,10 @@ class SecretRedactionTests(unittest.TestCase):
             "github_pat_11ABCDEFG_0123456789abcdefghij "
             "Bearer eyJhbGciOiJIUzI1NiJ9.abcdef "
             "Authorization: token secretvalue12345 "
-            "GH_TOKEN=topsecretvalue"
+            "GH_TOKEN=topsecretvalue "
+            "GH_TOKEN='single_quoted_secret_123' "
+            'GITHUB_TOKEN="double_quoted_secret_456" '
+            "Bearer 'quoted_bearer_789'"
         )
         redacted = tool.redact_secrets(raw)
         for leaked in (
@@ -62,9 +65,48 @@ class SecretRedactionTests(unittest.TestCase):
             "eyJhbGciOiJIUzI1NiJ9.abcdef",
             "secretvalue12345",
             "topsecretvalue",
+            "single_quoted_secret_123",
+            "double_quoted_secret_456",
+            "quoted_bearer_789",
         ):
             self.assertNotIn(leaked, redacted)
         self.assertIn("[REDACTED]", redacted)
+
+    def test_history_github_errors_emit_only_safe_categories_and_no_secrets(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            ds = Path(tmp) / "dev-sup"
+            start = datetime(2026, 12, 27, 0, 0, 0, tzinfo=timezone.utc)
+            end = datetime(2026, 12, 27, 1, 0, 0, tzinfo=timezone.utc)
+            hist_row = {
+                "ts": (start + timedelta(minutes=15)).timestamp(),
+                "github": {
+                    "prs": [9400],
+                    "revisions": [{}],
+                    "acceptance": {},
+                    "errors": {
+                        "err1": "GH_TOKEN='super_secret_single_999' failed",
+                        "err2": 'GITHUB_TOKEN="super_secret_double_888" HTTP 503',
+                        "budget": 2,
+                        "unavailable": 1,
+                    },
+                },
+            }
+            _write(ds / "history.jsonl", json.dumps(hist_row) + "\n")
+            report = tool.build_report(
+                status_root=Path(tmp) / "empty-status",
+                dev_supervisor_state=ds,
+                rollout_state=Path(tmp) / "empty-rollout",
+                window_start=start,
+                window_end=end,
+            )
+            emitted = json.dumps(report)
+            self.assertNotIn("super_secret_single_999", emitted)
+            self.assertNotIn("super_secret_double_888", emitted)
+            self.assertFalse(report["credentials_logged"])
+            cats = report["tools"]["dev_supervisor"]["error_categories"]
+            self.assertEqual(cats.get("rate_limit"), 2)
+            self.assertEqual(cats.get("unavailable"), 2)
+            self.assertEqual(cats.get("auth_error"), 1)
 
 
 class AnalyzerTests(unittest.TestCase):
@@ -303,10 +345,98 @@ class AnalyzerTests(unittest.TestCase):
             share_sum = sum(t["share_of_local_total_pct"] for t in report["tools"].values())
             self.assertAlmostEqual(share_sum, 100.0, delta=0.1)
             # Verify unattributable gap computed against projected account hourly
-            self.assertGreater(report["unattributable"]["unattributable_hourly_rest_gap"], 0.0)
+            self.assertFalse(report["unattributable"]["is_actual_attribution_share"])
+            self.assertEqual(
+                report["unattributable"]["comparison_basis"],
+                "single_partial_hour_snapshot_extrapolation_vs_local_window_model",
+            )
+            self.assertGreater(report["unattributable"]["indicative_hourly_rest_gap"], 0.0)
+            self.assertIn("worker_boundary_unlocatable", report["methodology_caveats"])
+            self.assertIn("auto_integrator_cron_interpolation", report["methodology_caveats"])
+            self.assertIn("incomplete_cycles_at_window_end", report["methodology_caveats"])
+            self.assertIn("rate_limit_snapshot_window_mismatch", report["methodology_caveats"])
             rendered = tool.render_text_report(report)
             self.assertIn("LOCAL TOTAL", rendered)
+            self.assertIn("NOT an actual attribution share", rendered)
             self.assertIn("credentials_logged=False persistent_writes=0", rendered)
+
+    def test_worker_log_event_time_filtering_and_boundary_separation(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            logs_dir = root / ".orchestrator" / "logs"
+            win_start = datetime(2026, 12, 27, 0, 0, 0, tzinfo=timezone.utc)
+            win_end = datetime(2026, 12, 27, 1, 0, 0, tzinfo=timezone.utc)
+
+            # Claude log straddling boundary: started 00:59, mtime 02:05.
+            # Command at 00:59:30Z IS in window; command at 02:00:00Z IS EXCLUDED!
+            claude_lines = [
+                json.dumps(
+                    {
+                        "type": "assistant",
+                        "timestamp": "2026-12-27T00:59:30Z",
+                        "message": {
+                            "content": [
+                                {"type": "tool_use", "name": "Bash", "input": {"command": "gh pr view 10"}}
+                            ]
+                        },
+                    }
+                ),
+                json.dumps(
+                    {
+                        "type": "assistant",
+                        "timestamp": "2026-12-27T02:00:00Z",
+                        "message": {
+                            "content": [
+                                {"type": "tool_use", "name": "Bash", "input": {"command": "gh pr view 20"}}
+                            ]
+                        },
+                    }
+                ),
+            ]
+            _write(
+                logs_dir / "20261227T005900000000Z-claude-claude-straddle.log",
+                "\n".join(claude_lines),
+                mtime=datetime(2026, 12, 27, 2, 5, 0, tzinfo=timezone.utc),
+            )
+
+            # Untimestamped Antigravity log straddling boundary -> MUST go to unlocatable_boundary_calls.
+            agy_lines = [
+                json.dumps(
+                    {
+                        "step_update": {
+                            "state": "DONE",
+                            "tool_name": "run_command",
+                            "tool_info": {"parameters": {"CommandLine": "gh api repos/ajoe734/pantheon/pulls/30"}},
+                        }
+                    }
+                )
+            ]
+            _write(
+                logs_dir / "20261227T005900000000Z-antigravity-antigravity-straddle.log",
+                "\n".join(agy_lines),
+                mtime=datetime(2026, 12, 27, 2, 5, 0, tzinfo=timezone.utc),
+            )
+
+            # Untimestamped Antigravity log fully inside window -> MUST be confirmed!
+            _write(
+                logs_dir / "20261227T001000000000Z-antigravity-antigravity-inside.log",
+                "\n".join(agy_lines),
+                mtime=datetime(2026, 12, 27, 0, 40, 0, tzinfo=timezone.utc),
+            )
+
+            result = tool.analyze_worker_logs(root, win_start, win_end)
+            self.assertEqual(result["worker_runs_fully_in_window"], 1)
+            self.assertEqual(result["worker_runs_boundary_straddling"], 2)
+            self.assertEqual(result["excluded_out_of_window_events"], 1)
+            # Confirmed: 1 GraphQL (claude 00:59:30Z) + 1 REST (agy fully inside)
+            self.assertEqual(result["estimated_graphql_calls"], 1)
+            self.assertEqual(result["estimated_rest_calls"], 1)
+            self.assertEqual(result["estimated_total_calls"], 2)
+            # Unlocatable boundary: 1 REST (agy straddling)
+            unloc = result["unlocatable_boundary_calls"]
+            self.assertEqual(unloc["rest"], 1)
+            self.assertEqual(unloc["graphql"], 0)
+            self.assertEqual(unloc["total"], 1)
 
 
 if __name__ == "__main__":

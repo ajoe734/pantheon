@@ -37,10 +37,34 @@ AUTO_INTEGRATOR_CRON_SECONDS = 300.0
 SECRET_PATTERNS: tuple[re.Pattern[str], ...] = (
     re.compile(r"\bgh[pousr]_[A-Za-z0-9]{20,}\b"),
     re.compile(r"\bgithub_pat_[A-Za-z0-9_]{20,}\b"),
-    re.compile(r"(?i)\bBearer\s+[A-Za-z0-9._\-+/=]{12,}"),
-    re.compile(r"(?i)(authorization\s*[:=]\s*)(?:token|bearer|basic)?\s*[^\s\"',;}]+"),
-    re.compile(r"(?i)\b((?:GH_TOKEN|GITHUB_TOKEN|GITHUB_PAT|TOKEN)\s*=\s*)[^\s\"';&|]+"),
+    re.compile(r"(?i)\bBearer\s+(?:'[^']+'|\"[^\"]+\"|[A-Za-z0-9._\-+/=]{12,})"),
+    re.compile(
+        r"(?i)(authorization\s*[:=]\s*)(?:token|bearer|basic)?\s*"
+        r"(?:'[^']*'|\"[^\"]*\"|[^\s\"',;}]+)"
+    ),
+    re.compile(
+        r"(?i)\b((?:GH_TOKEN|GITHUB_TOKEN|GITHUB_PAT|ACCESS_TOKEN|AUTH_TOKEN|API_TOKEN|TOKEN)\s*=\s*)"
+        r"(?:'[^']*'|\"[^\"]*\"|[^\s\"';&|]+)"
+    ),
 )
+
+_SAFE_ERROR_CATEGORIES: tuple[tuple[str, re.Pattern[str]], ...] = (
+    ("rate_limit", re.compile(r"rate.?limit|429|secondary|budget|quota", re.IGNORECASE)),
+    ("timeout", re.compile(r"time.?out|timed\s+out|deadline", re.IGNORECASE)),
+    ("unavailable", re.compile(r"unavailable|502|503|504|bad.?gateway|connection", re.IGNORECASE)),
+    ("auth_error", re.compile(r"unauth|401|403|forbidden|credential|token", re.IGNORECASE)),
+    ("not_found", re.compile(r"not.?found|404", re.IGNORECASE)),
+    ("http_error", re.compile(r"\bhttp\b|\b5\d\d\b|\b4\d\d\b", re.IGNORECASE)),
+)
+
+
+def _classify_dev_supervisor_error(key: Any, value: Any) -> str:
+    """Map raw history.github.errors entries strictly to safe enum categories."""
+    combined = f"{key} {value}"
+    for category, pattern in _SAFE_ERROR_CATEGORIES:
+        if pattern.search(combined):
+            return category
+    return "other_error"
 
 # Matches `gh <subcommand>` only at shell command start positions (including
 # chained commands via &&, ||, ;, |, newline, $(, or backtick) and optional
@@ -312,9 +336,25 @@ def _parse_worker_log_start_ts(filename: str) -> tuple[datetime, str] | None:
     return dt, agent
 
 
-def _extract_executed_commands_from_worker_log(path: Path, agent: str) -> list[str]:
-    """Return ONLY executed shell command strings from a worker log."""
-    commands: list[str] = []
+def _try_parse_event_ts(raw: Any) -> datetime | None:
+    if isinstance(raw, (int, float)) and not isinstance(raw, bool):
+        try:
+            return datetime.fromtimestamp(float(raw), tz=timezone.utc)
+        except (OSError, OverflowError, ValueError):
+            return None
+    if isinstance(raw, str) and _ISO_PREFIX_RE.match(raw.strip()):
+        try:
+            return parse_iso_utc(raw)
+        except ValueError:
+            return None
+    return None
+
+
+def _extract_executed_commands_from_worker_log(
+    path: Path, agent: str
+) -> list[tuple[str, datetime | None]]:
+    """Return ``(command_text, event_ts_or_none)`` ONLY for executed shell commands."""
+    commands: list[tuple[str, datetime | None]] = []
     try:
         lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
     except OSError:
@@ -337,7 +377,13 @@ def _extract_executed_commands_from_worker_log(path: Path, agent: str) -> list[s
             if isinstance(params, Mapping):
                 cmd = params.get("CommandLine")
                 if isinstance(cmd, str) and cmd.strip():
-                    commands.append(cmd)
+                    ev_ts = (
+                        _try_parse_event_ts(obj.get("timestamp"))
+                        or _try_parse_event_ts(obj.get("ts"))
+                        or _try_parse_event_ts(su.get("timestamp"))
+                        or _try_parse_event_ts(su.get("ts"))
+                    )
+                    commands.append((cmd, ev_ts))
         return commands
 
     if agent in {"claude", "claude2"}:
@@ -354,6 +400,11 @@ def _extract_executed_commands_from_worker_log(path: Path, agent: str) -> list[s
             content = msg.get("content")
             if not isinstance(content, list):
                 continue
+            ev_ts = (
+                _try_parse_event_ts(obj.get("timestamp"))
+                or _try_parse_event_ts(obj.get("ts"))
+                or _try_parse_event_ts(obj.get("written_at"))
+            )
             for item in content:
                 if (
                     isinstance(item, Mapping)
@@ -362,25 +413,33 @@ def _extract_executed_commands_from_worker_log(path: Path, agent: str) -> list[s
                 ):
                     cmd = (item.get("input") or {}).get("command")
                     if isinstance(cmd, str) and cmd.strip():
-                        commands.append(cmd)
+                        commands.append((cmd, ev_ts))
         return commands
 
     # Codex and fallback plain-text runner logs: only take the command line
     # immediately following an exact `exec` marker.
     expect_exec_cmd = False
+    pending_ts: datetime | None = None
     for line in lines:
+        ts_match = _EMBEDDED_UTC_RE.match(line.strip())
+        if ts_match:
+            pending_ts = _try_parse_event_ts(
+                f"{ts_match.group(1)}T{ts_match.group(2)}Z"
+            )
         if line == "exec":
             expect_exec_cmd = True
             continue
         if expect_exec_cmd:
             expect_exec_cmd = False
+            ev_ts = pending_ts
+            pending_ts = None
             if line.startswith("/usr/bin/bash -lc ") or line.startswith("/bin/bash -lc "):
                 cmd = line.split("-lc ", 1)[1].strip()
                 if len(cmd) >= 2 and cmd[0] == cmd[-1] and cmd[0] in {'"', "'"}:
                     cmd = cmd[1:-1]
-                commands.append(cmd)
+                commands.append((cmd, ev_ts))
             elif line.strip():
-                commands.append(line)
+                commands.append((line, ev_ts))
     return commands
 
 
@@ -390,24 +449,44 @@ def analyze_worker_logs(
     window_end: datetime,
 ) -> dict[str, Any]:
     logs_dir = status_root / ".orchestrator" / "logs"
+    empty_unlocatable = {
+        "runs": 0,
+        "rest": 0,
+        "graphql": 0,
+        "total": 0,
+        "by_agent": {},
+        "by_command": {},
+    }
     if not logs_dir.is_dir():
         return {
             "observed_events": 0,
             "estimated_rest_calls": 0,
             "estimated_graphql_calls": 0,
             "estimated_total_calls": 0,
-            "attribution_method": "parsed_executed_shell_commands_in_worker_logs",
+            "attribution_method": "parsed_executed_shell_commands_with_event_time_filter",
             "note": f"logs directory not found: {logs_dir}",
             "worker_runs_in_window": 0,
+            "worker_runs_fully_in_window": 0,
+            "worker_runs_boundary_straddling": 0,
+            "excluded_out_of_window_events": 0,
             "by_agent": {},
             "by_command": {},
+            "unlocatable_boundary_calls": empty_unlocatable,
         }
 
     runs_in_window = 0
+    runs_fully_in_window = 0
+    runs_boundary_straddling = 0
+    excluded_out_of_window = 0
     rest_calls = 0
     graphql_calls = 0
     by_agent: dict[str, dict[str, int]] = {}
     by_command: Counter[str] = Counter()
+
+    unloc_rest = 0
+    unloc_gql = 0
+    unloc_by_agent: dict[str, dict[str, int]] = {}
+    unloc_by_command: Counter[str] = Counter()
 
     for path in sorted(logs_dir.iterdir()):
         if not path.is_file() or "-native-" in path.name:
@@ -422,36 +501,93 @@ def analyze_worker_logs(
             continue
         if mtime_dt < window_start or start_dt > window_end:
             continue
+        file_fully_inside = start_dt >= window_start and mtime_dt <= window_end
         runs_in_window += 1
-        agent_bucket = by_agent.setdefault(
-            agent, {"runs": 0, "rest": 0, "graphql": 0, "total": 0}
-        )
-        agent_bucket["runs"] += 1
-        for cmd_text in _extract_executed_commands_from_worker_log(path, agent):
-            for label, api_class in extract_gh_commands_from_shell(cmd_text):
-                by_command[label] += 1
-                agent_bucket[api_class] += 1
-                agent_bucket["total"] += 1
-                if api_class == "graphql":
-                    graphql_calls += 1
-                else:
-                    rest_calls += 1
+        if file_fully_inside:
+            runs_fully_in_window += 1
+        else:
+            runs_boundary_straddling += 1
+        file_has_confirmed = False
+        file_has_unlocatable = False
+        for cmd_text, event_ts in _extract_executed_commands_from_worker_log(path, agent):
+            extracted = extract_gh_commands_from_shell(cmd_text)
+            if not extracted:
+                continue
+            if event_ts is not None:
+                if not (window_start <= event_ts <= window_end):
+                    excluded_out_of_window += len(extracted)
+                    continue
+                target = "confirmed"
+            elif file_fully_inside:
+                target = "confirmed"
+            else:
+                target = "unlocatable"
+            if target == "confirmed":
+                file_has_confirmed = True
+                agent_bucket = by_agent.setdefault(
+                    agent, {"runs": 0, "rest": 0, "graphql": 0, "total": 0}
+                )
+                for label, api_class in extracted:
+                    by_command[label] += 1
+                    agent_bucket[api_class] += 1
+                    agent_bucket["total"] += 1
+                    if api_class == "graphql":
+                        graphql_calls += 1
+                    else:
+                        rest_calls += 1
+            else:
+                file_has_unlocatable = True
+                unloc_bucket = unloc_by_agent.setdefault(
+                    agent, {"runs": 0, "rest": 0, "graphql": 0, "total": 0}
+                )
+                for label, api_class in extracted:
+                    unloc_by_command[label] += 1
+                    unloc_bucket[api_class] += 1
+                    unloc_bucket["total"] += 1
+                    if api_class == "graphql":
+                        unloc_gql += 1
+                    else:
+                        unloc_rest += 1
+        if file_has_confirmed or file_fully_inside:
+            by_agent.setdefault(
+                agent, {"runs": 0, "rest": 0, "graphql": 0, "total": 0}
+            )["runs"] += 1
+        if file_has_unlocatable:
+            unloc_by_agent.setdefault(
+                agent, {"runs": 0, "rest": 0, "graphql": 0, "total": 0}
+            )["runs"] += 1
 
     total = rest_calls + graphql_calls
+    unloc_total = unloc_rest + unloc_gql
     return {
         "observed_events": runs_in_window,
         "estimated_rest_calls": rest_calls,
         "estimated_graphql_calls": graphql_calls,
         "estimated_total_calls": total,
-        "attribution_method": "parsed_executed_shell_commands_in_worker_logs",
+        "attribution_method": "parsed_executed_shell_commands_with_event_time_filter",
         "note": (
             "Counts only executed shell commands (Antigravity run_command DONE, "
             "Claude Bash tool_use, Codex exec command lines). Ignores prose and "
-            "tool output. Excludes internal gh expansion/pagination."
+            "tool output. Commands with event timestamps (e.g. Claude JSONL) are "
+            "filtered precisely to [window_start, window_end]; untimestamped "
+            "commands in files fully inside the window are confirmed; untimestamped "
+            "commands in boundary-straddling files are excluded from confirmed totals "
+            "and reported separately under unlocatable_boundary_calls."
         ),
         "worker_runs_in_window": runs_in_window,
+        "worker_runs_fully_in_window": runs_fully_in_window,
+        "worker_runs_boundary_straddling": runs_boundary_straddling,
+        "excluded_out_of_window_events": excluded_out_of_window,
         "by_agent": dict(sorted(by_agent.items())),
         "by_command": dict(by_command.most_common(20)),
+        "unlocatable_boundary_calls": {
+            "runs": sum(v["runs"] for v in unloc_by_agent.values()),
+            "rest": unloc_rest,
+            "graphql": unloc_gql,
+            "total": unloc_total,
+            "by_agent": dict(sorted(unloc_by_agent.items())),
+            "by_command": dict(unloc_by_command.most_common(20)),
+        },
     }
 
 
@@ -565,9 +701,16 @@ def analyze_auto_integrator(
     rest_calls = 0
     graphql_calls = 0
     ts_methods = Counter()
+    boundary_interpolated_runs = 0
 
     for _ts, kind, run in selected:
         ts_methods[kind] += 1
+        if kind == "cron_5m_interpolated":
+            if (
+                abs((_ts - window_start).total_seconds()) <= AUTO_INTEGRATOR_CRON_SECONDS
+                or abs((_ts - window_end).total_seconds()) <= AUTO_INTEGRATOR_CRON_SECONDS
+            ):
+                boundary_interpolated_runs += 1
         counts["runs"] += 1
         if run["header"].startswith("auto-integrator skipped"):
             counts["skipped_lock_held"] += 1
@@ -633,6 +776,7 @@ def analyze_auto_integrator(
             "Runs without embedded timestamps are interpolated at 5-min cron cadence."
         ),
         "timestamp_sources": dict(ts_methods),
+        "boundary_interpolated_runs": boundary_interpolated_runs,
         "schedule_counts": dict(counts),
         "model_assumptions": dict(AUTO_INTEGRATOR_MODEL),
     }
@@ -787,8 +931,14 @@ def analyze_dev_supervisor(
                             acceptance_entries += len(items)
                 errs = gh_info.get("errors")
                 if isinstance(errs, Mapping):
-                    for v in errs.values():
-                        errors[redact_secrets(str(v))] += 1
+                    for k, v in errs.items():
+                        cat = _classify_dev_supervisor_error(k, v)
+                        inc = (
+                            v
+                            if isinstance(v, int) and not isinstance(v, bool) and v > 0
+                            else 1
+                        )
+                        errors[cat] += inc
     except OSError as exc:
         return {
             "observed_events": 0,
@@ -820,6 +970,7 @@ def analyze_dev_supervisor(
         "revision_reads": revision_reads,
         "duplicate_pr_reads_in_cycle": duplicate_pr_reads,
         "acceptance_entries": acceptance_entries,
+        "error_categories": dict(errors),
         "errors": dict(errors),
     }
 
@@ -996,6 +1147,14 @@ def build_report(
     )
 
     unattributable: dict[str, Any] = {
+        "comparison_basis": "single_partial_hour_snapshot_extrapolation_vs_local_window_model",
+        "is_actual_attribution_share": False,
+        "caveat": (
+            "Single rate_limit snapshot extrapolates the current partial 1h reset "
+            "window and differs in time window from the >=1h local model; gap "
+            "values are indicative projected-rate differences only and cannot be "
+            "treated as an actual attribution share."
+        ),
         "sources": [
             (
                 "Peer project hosts sharing GitHub user ID 169176954 "
@@ -1015,7 +1174,7 @@ def build_report(
                 "Internal gh CLI multi-call expansion, pagination, and unlogged "
                 "direct calls from supervisor auto_commit_archive / task_contract."
             ),
-        ]
+        ],
     }
     if rl is not None:
         proj_rest = float(rl["core"]["projected_account_hourly"])
@@ -1024,12 +1183,43 @@ def build_report(
         unattr_gql = round(max(0.0, proj_gql - local_graphql_per_hr), 1)
         unattributable["projected_account_hourly_rest"] = proj_rest
         unattributable["estimated_local_hourly_rest"] = local_rest_per_hr
-        unattributable["unattributable_hourly_rest_gap"] = unattr_rest
-        unattributable["unattributable_rest_share_pct"] = _pct(unattr_rest, proj_rest)
+        unattributable["indicative_hourly_rest_gap"] = unattr_rest
+        unattributable["indicative_rest_gap_pct_of_snapshot_projection"] = _pct(
+            unattr_rest, proj_rest
+        )
         unattributable["projected_account_hourly_graphql"] = proj_gql
         unattributable["estimated_local_hourly_graphql"] = local_graphql_per_hr
-        unattributable["unattributable_hourly_graphql_gap"] = unattr_gql
-        unattributable["unattributable_graphql_share_pct"] = _pct(unattr_gql, proj_gql)
+        unattributable["indicative_hourly_graphql_gap"] = unattr_gql
+        unattributable["indicative_graphql_gap_pct_of_snapshot_projection"] = _pct(
+            unattr_gql, proj_gql
+        )
+
+    methodology_caveats = {
+        "worker_boundary_unlocatable": (
+            f"Untimestamped commands in {workers.get('worker_runs_boundary_straddling', 0)} "
+            "boundary-straddling worker log(s) are excluded from confirmed totals and "
+            "listed separately under tools.auto_workers.unlocatable_boundary_calls "
+            f"(rest={workers['unlocatable_boundary_calls']['rest']}, "
+            f"graphql={workers['unlocatable_boundary_calls']['graphql']}, "
+            f"total={workers['unlocatable_boundary_calls']['total']})."
+        ),
+        "auto_integrator_cron_interpolation": (
+            "Runs without embedded UTC timestamps are interpolated backward from log "
+            "mtime at 300s cron steps; re-measuring the same window later can shift "
+            f"boundary runs by +/-1-2 ticks (boundary_interpolated_runs="
+            f"{auto_int.get('boundary_interpolated_runs', 0)})."
+        ),
+        "incomplete_cycles_at_window_end": (
+            "In-flight dev_supervisor cycles emit history.jsonl on completion and "
+            "active workers keep appending after window_end; prefer windows ending "
+            "at least 10 minutes in the past for repeatable totals."
+        ),
+        "rate_limit_snapshot_window_mismatch": (
+            "gh api rate_limit reflects only the current partial 1h reset window "
+            "extrapolated linearly to 1h, not the >=1h local modeled window; any "
+            "gap against local estimates is indicative only, never an actual attribution share."
+        ),
+    }
 
     return {
         "schema": "pantheon-github-api-usage-report/v1",
@@ -1050,6 +1240,7 @@ def build_report(
         },
         "rate_limit_snapshot": rl,
         "unattributable": unattributable,
+        "methodology_caveats": methodology_caveats,
         "polling_sources_and_followup_proposals": POLLING_SOURCES_AND_FOLLOWUP_PROPOSALS,
         "credentials_logged": False,
         "persistent_writes": 0,
@@ -1098,20 +1289,26 @@ def render_text_report(report: Mapping[str, Any]) -> str:
             ]
         )
     unattr = report["unattributable"]
-    if "unattributable_hourly_rest_gap" in unattr:
+    if "indicative_hourly_rest_gap" in unattr:
         lines.extend(
             [
                 "",
-                "Unattributable gap (account projected vs local Pantheon estimate):",
+                "Indicative projected-rate gap (single partial-hour snapshot vs >=1h local model; NOT an actual attribution share):",
                 (
-                    f"- REST gap: {unattr['unattributable_hourly_rest_gap']}/h "
-                    f"({unattr['unattributable_rest_share_pct']:.2f}%)"
+                    f"- REST gap (indicative): {unattr['indicative_hourly_rest_gap']}/h "
+                    f"({unattr['indicative_rest_gap_pct_of_snapshot_projection']:.2f}% of snapshot projection)"
                 ),
                 (
-                    f"- GraphQL gap: {unattr['unattributable_hourly_graphql_gap']}/h "
-                    f"({unattr['unattributable_graphql_share_pct']:.2f}%)"
+                    f"- GraphQL gap (indicative): {unattr['indicative_hourly_graphql_gap']}/h "
+                    f"({unattr['indicative_graphql_gap_pct_of_snapshot_projection']:.2f}% of snapshot projection)"
                 ),
             ]
+        )
+    workers_unloc = report["tools"]["auto_workers"].get("unlocatable_boundary_calls") or {}
+    if workers_unloc.get("total", 0) > 0:
+        lines.append(
+            f"- Worker boundary-straddling unlocatable calls (excluded from confirmed totals): "
+            f"{workers_unloc['total']} (rest={workers_unloc['rest']}, graphql={workers_unloc['graphql']})"
         )
     lines.extend(["", "Unattributable sources:"])
     for src in unattr["sources"]:
