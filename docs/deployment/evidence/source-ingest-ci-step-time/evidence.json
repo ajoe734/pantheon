@@ -243,7 +243,10 @@
       "started_at": "2026-12-27T17:34:29Z",
       "completed_at": "2026-12-27T17:49:27Z",
       "seconds": 898,
-      "result": "success"
+      "result": "success",
+      "shard_seconds": [868, 836, 750, 868],
+      "ran": 6053,
+      "skipped": 12
     },
     "interpretation": "The pre-revision PR was 125 seconds faster than its dev base and 2 seconds under the 900 second target. The 300 second saving is unproven. #9390 ran only 6047 cases and is excluded from the comparison. Record the new head's actual run in the canonical handoff to avoid changing that head after CI."
   },
@@ -302,5 +305,12 @@
       "seconds_in_local_profiles": [444.3, 533.2, 382.8],
       "disposition": "Repeated world setup remains outside this change. Report timing to the existing owner."
     }
-  ]
+  ],
+  "reweighting": {
+    "source": "Run 52141562078 slowest 40 files. Use measured seconds with the 2 second default elsewhere. For official market identity only, scale 203.5s by the local ratio 415.242/571.9 after seed reuse. Keep the original deterministic LPT and whole files.",
+    "official_market_identity_estimated_seconds": 147.8,
+    "before_estimated_seconds": [850.8, 833.2, 714.7, 860.6],
+    "after_estimated_seconds": [814.5, 814.6, 815.8, 814.4],
+    "limitations": "These sums estimate balance only. They exclude collection and startup. The local replays predate this scheduling update and the unrelated #9425 merge. The CI run for the submitted head tests the final allocation."
+  }
 }
