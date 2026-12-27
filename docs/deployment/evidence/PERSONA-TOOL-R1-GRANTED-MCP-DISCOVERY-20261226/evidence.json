@@ -163,6 +163,22 @@
     "base": "d1e74bf109bbb4248e42677a960db06799f87f4a",
     "focused_replay": "The dev merge brought in #9436's BFF test and evidence only. Repeated the validation commands above for sync, registration and adapter (97), the plugin (44), and real OpenClaw granted or worker_catalog (8). All 149 passed with no skips. Repeats are excluded from the original total."
   },
+  "ci_return_20261227_after_9422": {
+    "pr": 9425,
+    "returned_head": "ba434c84a7c382b0c1df5acf19b14ed40ae74d17",
+    "job": "https://github.com/ajoe734/pantheon/actions/runs/52125457860/job/161190919398",
+    "checks": "Run sweep shard exited 1 on shard 1. The Service suites aggregator failed at Require every leg to succeed. All other legs passed. Check annotations did not identify a test file. The earlier timeout is tracked separately below.",
+    "tested_merge": "f4c4081d5ccb1193aa7b7afebd1730dccc02e17a",
+    "base": "1c0f69fc9c6f1869e6a21709be0df7bd716d3bf7",
+    "composition": "Included #9423, #9428 and #9435. The 13 R1 source and test blobs match the returned head. The register differs from dev by one R1 instance.",
+    "replay": "Reran all six validation.suites on the merged tree, including the Broker suite in a git archive of the tested merge. 355 passed and four opt-in Hindsight/Postgres probes skipped. No hosted checks.",
+    "sweep_replay": {
+      "selection": "Use scripts.ci_test_inventory.sweep_files(), shard_of(path, 3) and plan_batches(files_in_shard, 10). Select every batch intersecting git diff --name-only origin/dev. Run each via run_batch(REPO_ROOT, batch, timeout=120).",
+      "shard_1": "test_persona_agent_sync.py 76 passed and test_persona_memory_bridge.py 6 passed in one batch (9.6 s).",
+      "shard_2": "test_governed_mcp_registration.py 10 passed and test_persona_ooda_runtime.py 51 passed in one batch (15.5 s).",
+      "scope": "Both batches exited 0 without per-file fallback. These overlapping replays are excluded from the suite total. Full CI remains required on the new head."
+    }
+  },
   "residual_findings": [
     {
       "class": "CI test sweep",
