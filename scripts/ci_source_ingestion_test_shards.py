@@ -10,6 +10,8 @@ test and hit its 15 minute timeout.  This runner keeps the same test set but:
   longest-processing-time rule over a checked-in weight table (unknown files get
   a default weight), so the split never depends on timing noise;
 * gives every shard its own SOURCE_INGEST_DATA_DIR (no shared fixed paths);
+* runs only this service's package in each interpreter, without rebuilding
+  cross-service import roots and scanning sys.modules for every test;
 * fails with a clear message when a single test exceeds --max-test-seconds, so
   the next slow test is caught in its own pull request;
 * stops itself after --max-total-seconds, below the 25 minute step limit, so the
@@ -31,6 +33,9 @@ from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 TARGETS = ("services/source_ingestion/tests", "services/source_ingestion/test_*.py")
+# Both phases run in fresh interpreters for a single service. Keep pytest from
+# adding service-local paths to sys.path. Service conftests still apply.
+PYTEST_ARGS = ("-q", "-p", "no:cacheprovider", "--confcutdir=services/source_ingestion", "--import-mode=importlib")
 DEFAULT_SHARDS = 4
 DEFAULT_MAX_TEST_SECONDS = 300.0
 # Whole run, collection included. The CI step is killed at 1500s without output;
@@ -38,89 +43,50 @@ DEFAULT_MAX_TEST_SECONDS = 300.0
 DEFAULT_MAX_TOTAL_SECONDS = 1400.0
 STOP_GRACE_SECONDS = 30.0
 DEFAULT_WEIGHT = 2.0
-# Measured seconds per file (4 shards, DEV-FIX-58633D8AD6292628 evidence). Files
-# under 4s use DEFAULT_WEIGHT. Every run prints its slowest files next to these
-# weights; refresh the table when a heavy file shows up there as "unlisted".
+# The 40 slowest files from PR #9438, Branch CI 52141562078. Adjust only
+# official market identity by its measured local ratio after seed reuse.
+# Refresh from the slowest-files output. Smaller files use DEFAULT_WEIGHT.
 FILE_WEIGHTS: dict[str, float] = {
-    "services/source_ingestion/tests/test_intraday_official_market_identity.py": 419.0,
-    "services/source_ingestion/tests/test_snapshot_current_record_store.py": 374.0,
-    "services/source_ingestion/tests/test_intraday_snapshot_symbol_identity.py": 339.0,
-    "services/source_ingestion/tests/test_snapshot_read_lock_free.py": 319.0,
-    "services/source_ingestion/tests/test_retention.py": 318.0,
-    "services/source_ingestion/tests/test_scheduled_connector.py": 162.0,
-    "services/source_ingestion/tests/test_ingest_receipt_snapshot_refs_bounded.py": 144.0,
-    "services/source_ingestion/tests/test_finmind_fundamentals_gate_coverage.py": 103.0,
-    "services/source_ingestion/tests/test_collector_market_provenance_bound.py": 98.0,
-    "services/source_ingestion/tests/test_intraday_pending_official_recheck.py": 98.0,
-    "services/source_ingestion/tests/test_collector_bundle_connector.py": 84.0,
-    "services/source_ingestion/tests/test_daily_bars_store.py": 82.0,
-    "services/source_ingestion/tests/test_history_availability.py": 80.0,
-    "services/source_ingestion/tests/test_snapshot_min_closes_window.py": 75.0,
-    "services/source_ingestion/tests/test_hypothesis_extraction.py": 74.0,
-    "services/source_ingestion/tests/test_industry_classification_storage_guard.py": 74.0,
-    "services/source_ingestion/tests/test_distillation_controller.py": 65.0,
-    "services/source_ingestion/tests/test_collector_newest_session_hosted_throughput.py": 57.0,
-    "services/source_ingestion/tests/test_distillation_queue_lifetime.py": 57.0,
-    "services/source_ingestion/tests/test_distillation_worker.py": 55.0,
-    "services/source_ingestion/tests/test_refresh_connector_reregistration.py": 51.0,
-    "services/source_ingestion/tests/test_controller_worker.py": 50.0,
-    "services/source_ingestion/tests/test_tw_suspension_holidays_intake.py": 49.0,
-    "services/source_ingestion/tests/test_collector_newest_session_progress.py": 45.0,
-    "services/source_ingestion/tests/test_taiwan_official_connectors.py": 44.0,
-    "services/source_ingestion/tests/test_steady_tick_overhead.py": 42.0,
-    "services/source_ingestion/tests/test_collector_bundle_whole_market_day.py": 41.0,
-    "services/source_ingestion/tests/test_daily_bars_reader.py": 37.0,
-    "services/source_ingestion/tests/test_discovery_summary.py": 30.0,
-    "services/source_ingestion/tests/test_collector_market_early_fetch_pit.py": 28.0,
-    "services/source_ingestion/tests/test_intraday_reconcile.py": 28.0,
-    "services/source_ingestion/tests/test_cold_start_construction_stages.py": 26.0,
-    "services/source_ingestion/test_service.py": 25.0,
-    "services/source_ingestion/tests/test_reconcile_tolerates_newer_state.py": 25.0,
-    "services/source_ingestion/test_postgres_store.py": 24.0,
-    "services/source_ingestion/tests/test_datasets_keyed_write.py": 23.0,
-    "services/source_ingestion/tests/test_finmind_broker_whole_market.py": 21.0,
-    "services/source_ingestion/tests/test_snapshot_universe.py": 20.0,
-    "services/source_ingestion/tests/test_collector_outcome_truth.py": 19.0,
-    "services/source_ingestion/tests/test_intraday_reconciliation_report_bounds.py": 19.0,
-    "services/source_ingestion/tests/test_l12_dist_001_transactional_distillation.py": 19.0,
-    "services/source_ingestion/tests/test_latest_market_snapshot_compaction.py": 18.0,
-    "services/source_ingestion/tests/test_feature_catalogue.py": 17.0,
-    "services/source_ingestion/tests/test_finmind_broker_backfill.py": 17.0,
-    "services/source_ingestion/tests/test_demand_priority.py": 16.0,
-    "services/source_ingestion/tests/test_source_observed_from_runs.py": 16.0,
-    "services/source_ingestion/tests/test_candidate_pool_market_feed.py": 15.0,
-    "services/source_ingestion/tests/test_hypothesis_compiler_wiring.py": 15.0,
-    "services/source_ingestion/tests/test_survivorship_attestation.py": 15.0,
-    "services/source_ingestion/tests/test_hypothesis_compiler.py": 13.0,
-    "services/source_ingestion/tests/test_scheduled_connector_tempdir_cleanup.py": 13.0,
-    "services/source_ingestion/tests/test_source_management_import.py": 13.0,
-    "services/source_ingestion/tests/test_market_snapshot_incremental_read.py": 12.0,
-    "services/source_ingestion/tests/test_pipeline_snapshot_dataset_isolation.py": 12.0,
-    "services/source_ingestion/tests/test_intraday_volume_basis.py": 11.0,
-    "services/source_ingestion/tests/test_daily_bars_completion.py": 10.0,
-    "services/source_ingestion/tests/test_persona_source_reconciler.py": 10.0,
-    "services/source_ingestion/tests/test_tw_corporate_action_intake.py": 10.0,
-    "services/source_ingestion/tests/test_finmind_broker_whole_market_per_symbol.py": 8.0,
-    "services/source_ingestion/tests/test_ready_covers_snapshot_lookup.py": 8.0,
-    "services/source_ingestion/tests/test_collector_partial_bundle_resolution.py": 7.0,
-    "services/source_ingestion/tests/test_intraday_reconciliation_market_result.py": 7.0,
-    "services/source_ingestion/tests/test_management_strategy_seeds.py": 7.0,
-    "services/source_ingestion/tests/test_finmind_fundamentals_freshness.py": 6.0,
-    "services/source_ingestion/tests/test_finmind_kbar.py": 6.0,
-    "services/source_ingestion/tests/test_management_sources_embed_state.py": 6.0,
-    "services/source_ingestion/tests/test_research_store_publish.py": 6.0,
-    "services/source_ingestion/tests/test_collector_empty_attempt_recovery.py": 5.0,
-    "services/source_ingestion/tests/test_ingest_schedule_incremental_replay.py": 5.0,
-    "services/source_ingestion/tests/test_listing_hosted_state.py": 5.0,
-    "services/source_ingestion/tests/test_scheduler.py": 5.0,
-    "services/source_ingestion/tests/test_semantic_extraction.py": 5.0,
-    "services/source_ingestion/tests/test_chip_publication_schedule.py": 4.0,
-    "services/source_ingestion/tests/test_collector_paused_recovery.py": 4.0,
-    "services/source_ingestion/tests/test_controller_worker_dlq_backlog.py": 4.0,
-    "services/source_ingestion/tests/test_external_source_connectors.py": 4.0,
-    "services/source_ingestion/tests/test_intraday_snapshot_projection.py": 4.0,
-    "services/source_ingestion/tests/test_latest_market_snapshot.py": 4.0,
-    "services/source_ingestion/tests/test_research_store_materialize.py": 4.0,
+    "services/source_ingestion/tests/test_snapshot_current_record_store.py": 366.1,
+    "services/source_ingestion/tests/test_intraday_snapshot_symbol_identity.py": 277.3,
+    "services/source_ingestion/tests/test_snapshot_read_lock_free.py": 270.9,
+    "services/source_ingestion/tests/test_retention.py": 206.4,
+    "services/source_ingestion/tests/test_scheduled_connector.py": 162.3,
+    "services/source_ingestion/tests/test_intraday_official_market_identity.py": 147.8,
+    "services/source_ingestion/tests/test_collector_bundle_connector.py": 118.8,
+    "services/source_ingestion/tests/test_finmind_fundamentals_gate_coverage.py": 104.5,
+    "services/source_ingestion/tests/test_daily_bars_store.py": 96.4,
+    "services/source_ingestion/tests/test_ingest_receipt_snapshot_refs_bounded.py": 95.9,
+    "services/source_ingestion/tests/test_collector_market_provenance_bound.py": 88.5,
+    "services/source_ingestion/tests/test_history_availability.py": 81.4,
+    "services/source_ingestion/tests/test_collector_newest_session_hosted_throughput.py": 71.8,
+    "services/source_ingestion/tests/test_collector_bundle_whole_market_day.py": 66.1,
+    "services/source_ingestion/tests/test_taiwan_official_connectors.py": 57.3,
+    "services/source_ingestion/tests/test_collector_newest_session_progress.py": 53.8,
+    "services/source_ingestion/tests/test_steady_tick_overhead.py": 51.2,
+    "services/source_ingestion/tests/test_intraday_pending_official_recheck.py": 50.4,
+    "services/source_ingestion/tests/test_tw_suspension_holidays_intake.py": 50.3,
+    "services/source_ingestion/tests/test_distillation_queue_lifetime.py": 42.7,
+    "services/source_ingestion/tests/test_snapshot_min_closes_window.py": 38.8,
+    "services/source_ingestion/tests/test_refresh_connector_reregistration.py": 35.0,
+    "services/source_ingestion/tests/test_industry_classification_storage_guard.py": 34.4,
+    "services/source_ingestion/tests/test_datasets_keyed_write.py": 33.8,
+    "services/source_ingestion/tests/test_controller_worker.py": 29.8,
+    "services/source_ingestion/tests/test_reconcile_tolerates_newer_state.py": 29.5,
+    "services/source_ingestion/tests/test_daily_bars_reader.py": 28.9,
+    "services/source_ingestion/tests/test_collector_market_early_fetch_pit.py": 28.8,
+    "services/source_ingestion/tests/test_distillation_controller.py": 27.6,
+    "services/source_ingestion/tests/test_hypothesis_extraction.py": 24.3,
+    "services/source_ingestion/tests/test_discovery_summary.py": 23.9,
+    "services/source_ingestion/test_service.py": 23.2,
+    "services/source_ingestion/test_postgres_store.py": 22.7,
+    "services/source_ingestion/tests/test_cold_start_construction_stages.py": 19.2,
+    "services/source_ingestion/tests/test_intraday_reconcile.py": 18.7,
+    "services/source_ingestion/tests/test_intraday_reconciliation_report_bounds.py": 18.0,
+    "services/source_ingestion/tests/test_finmind_broker_whole_market.py": 16.3,
+    "services/source_ingestion/tests/test_distillation_worker.py": 16.1,
+    "services/source_ingestion/tests/test_candidate_pool_market_feed.py": 15.1,
+    "services/source_ingestion/tests/test_evidence_read_cost.py": 13.3,
 }
 
 
@@ -134,12 +100,21 @@ def expand_targets() -> list[str]:
     return [os.path.relpath(p, REPO_ROOT) for p in out]
 
 
+def pytest_env() -> dict[str, str]:
+    # The repo-wide conftest normally scrubs these live worker bindings.
+    # Remove them before even the first plugin or test module is imported.
+    env = os.environ.copy()
+    env.pop("PANTHEON_TASK_STATE_STORE_MODE", None)
+    env.pop("PANTHEON_TASK_STATE_EVENT_LOG", None)
+    return env
+
+
 def collect(python: str, timeout: float | None = None) -> dict[str, int]:
     """Return {test file: collected test count} for the exact step targets."""
     try:
         proc = subprocess.run(
-            [python, "-m", "pytest", "--collect-only", "-q", "-p", "no:cacheprovider", *expand_targets()],
-            cwd=REPO_ROOT, capture_output=True, text=True, timeout=timeout,
+            [python, "-m", "pytest", "--collect-only", *PYTEST_ARGS, *expand_targets()],
+            cwd=REPO_ROOT, env=pytest_env(), capture_output=True, text=True, timeout=timeout,
         )
     except subprocess.TimeoutExpired:
         raise SystemExit(f"collection did not finish within {timeout:.0f}s") from None
@@ -271,10 +246,10 @@ def main(argv: list[str] | None = None) -> int:
                 continue
             data_dir = workdir / f"data-{i}"
             data_dir.mkdir()
-            env = dict(os.environ, SOURCE_INGEST_DATA_DIR=str(data_dir))
+            env = dict(pytest_env(), SOURCE_INGEST_DATA_DIR=str(data_dir))
             junit = workdir / f"junit-{i}.xml"
             logpath = workdir / f"shard-{i}.log"
-            cmd = [args.python, "-m", "pytest", "-q", "-p", "no:cacheprovider", f"--junitxml={junit}", "-o", "junit_family=xunit1",
+            cmd = [args.python, "-m", "pytest", *PYTEST_ARGS, f"--junitxml={junit}", "-o", "junit_family=xunit1",
                    "--durations=10", *args.pytest_args, *files]
             with logpath.open("w") as log:
                 proc = subprocess.Popen(cmd, cwd=REPO_ROOT, env=env, stdout=log, stderr=subprocess.STDOUT,
