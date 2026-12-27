@@ -100,7 +100,7 @@ class StoreRules(unittest.TestCase):
                 self.assertEqual(incoming["ledger_book"]["revision"], rev)
 
     def test_revision_refusal_and_replay_survive_delta_and_full_reload(self):
-        hidden = ("_pool_risk_account_observed_at", "_pool_risk_account_revision")
+        hidden = ("_pool_risk_account_observed_at", "_pool_risk_account_revision", "_pool_risk_account_days")
 
         def assert_public_read(projected):
             read = self.store.get("rt")
@@ -299,7 +299,7 @@ class OnlyBookSourcedKeysDependOnTheBook(unittest.TestCase):
                    "positions_unavailable_reason", "positions_unavailable_error_class",
                    "paper_account_lineage_binding_ids", "positions_source",
                    "ledger_cash", "ledger_cash_fill_count", "ledger_cash_as_of",
-                   "_pool_risk_account_revision")
+                   "_pool_risk_account_revision", "_pool_risk_account_days")
         self.assertEqual(with_book["_pool_risk_account_revision"], 9)
         self.assertNotIn("_pool_risk_account_revision", base)
         self.assertEqual((base["positions_source"], with_book["positions_source"]),

@@ -1968,7 +1968,7 @@ def _reopen_stripped_summary(
     for summary in payload.values():
         if not isinstance(summary, dict):
             continue
-        for key in summary_keys:
+        for key in (*summary_keys, prs.ACCOUNT_DAYS_KEY):  # a stored-before summary has no day records
             summary.pop(key, None)
         for row in summary.get(prs.ROWS_KEY) or []:
             for key in row_keys:
@@ -3616,15 +3616,18 @@ def test_r10_delayed_pre_close_account_fact_never_overrides_owner_valuation_or_l
     for d in (day, nxt):
         store.project_event(_v3_idle_snapshot(
             d, created=f"{d.isoformat()}T06:00:00Z", event_id=f"rss-{d}", cash=100000.0, fill_count=1))
-    late = _v3_idle_snapshot(day, created=f"{day.isoformat()}T05:29:00Z", event_id="late", cash=94000.0, fill_count=2)
+    late = _v3_idle_snapshot(day, created=f"{day.isoformat()}T05:29:00Z", event_id="late", cash=94000.0, fill_count=1)
+    # Saved after that day's 06:00Z publication and before the next day's: newest for ``day`` only.
+    seen = _v3_idle_snapshot(day, created=f"{day.isoformat()}T06:00:00Z", event_id="seen", fill_count=1)
+    late["metadata"]["account_facts"]["ledger_revision"] = seen["metadata"]["account_facts"]["ledger_revision"] + 1
     raw = next(iter(store._summaries.values()))
     owner_rows = copy.deepcopy(raw[prs.ROWS_KEY])
     for r in owner_rows:
         r["_rank"] = 2
-    account = {"initial_cash": 100000.0, "cash": 94000.0, "fill_count": 2}
-    assert prs._correct_close_row_from_delayed_account(
-        raw, owner_rows, pool_id=owner_rows[0]["pool_id"], event_account=account,
-        event_at=late["created_at"]) is None
+    proven = copy.deepcopy(raw)
+    prs._record_account(proven, prs._account_record(late["metadata"]["account_facts"], late["created_at"]))
+    assert prs._reconcile_account_rows(
+        proven, owner_rows, pool_id=owner_rows[0]["pool_id"], from_day=day.isoformat()) == []
     assert [r["cash"] for r in owner_rows] == [100000.0, 100000.0]
 
     store.project_event(late)
@@ -3668,7 +3671,7 @@ def test_r12_legacy_cache_without_revision_is_protected_by_ledger_book(tmp_path,
         store,
         tmp_path / "legacy.json",
         row_keys=("_account_revision", "_account_fill_count"),
-        summary_keys=(prs.ACCOUNT_REVISION_KEY, prs.ACCOUNT_OBSERVED_AT_KEY, prs.ACCOUNT_DAY_KEY),
+        summary_keys=(prs.ACCOUNT_REVISION_KEY, prs.ACCOUNT_OBSERVED_AT_KEY),
     )
     cash, revision = (100000.0, 22) if real_update else (100000.0, 20)
     store.project_event(_r12_event(dec24, "06:30:00", "b", cash=cash, revision=revision))
@@ -3709,3 +3712,73 @@ def test_r12_same_day_book_order_survives_next_day_refresh(tmp_path, order):
         assert row["drawdown_pct"] == pytest.approx(0.06), d
     health, _ = _eval_served_verdict(served, dec24)
     assert health["drawdown_utilisation"]["value"] == pytest.approx(0.12)
+
+
+def _r13_history(tmp_path, days):
+    """Flat book at cash 100000 for each of ``days``; ledger revisions 1..n."""
+    path = str(tmp_path / "s.json")
+    store = RuntimeSummaryProjectionStore(path=path)
+    for i, d in enumerate(days):
+        store.project_event(_r12_event(d, "06:00:00", f"rss-{d}", cash=100000.0, revision=i + 1))
+    return path
+
+
+def _r13_replay(path, events):
+    """Project each event through a store reopened from disk, then read back."""
+    for event in events:
+        RuntimeSummaryProjectionStore(path=path).project_event(copy.deepcopy(event))
+    return RuntimeSummaryProjectionStore(path=path).get("rt-3252fa75")
+
+
+@pytest.mark.parametrize("fills", [1, 2])
+@pytest.mark.parametrize("order", ["".join(p) for p in itertools.permutations("ABC")])
+def test_r13_each_day_takes_its_own_newest_ledger_publication(tmp_path, order, fills):
+    """A later day's cash never vouches for an earlier day, in any arrival order."""
+    days = _trading_days_nov27_dec24()
+    dec23, dec24 = days[-2], days[-1]
+    path = _r13_history(tmp_path, days[:-2])
+    events = {
+        "A": _r12_event(dec23, "05:29:00", "a", cash=94000.0, revision=21),
+        "B": _r12_event(dec23, "06:30:00", "b", cash=100000.0, revision=20),
+        "C": _r12_event(dec24, "06:00:00", "c", cash=100000.0, revision=22),
+    }
+    for event in events.values():
+        event["metadata"]["account_facts"]["fill_count"] = fills
+    served = _r13_replay(path, [events[name] for name in order])
+    by_day = {r["as_of"]: r for r in served["pool_risk_snapshots"]}
+    assert len(by_day) == 20
+    row = by_day[dec23.isoformat()]
+    assert (row["cash"], row["equity"], row["ladder_state"]) == (94000.0, 94000.0, "reduce_only")
+    assert row["drawdown_pct"] == pytest.approx(0.06)
+    assert by_day[dec24.isoformat()]["cash"] == 100000.0
+    health, verdict = _eval_served_verdict(served, dec24)
+    assert health["drawdown_utilisation"]["value"] == pytest.approx(0.06)
+    assert verdict["status"] == "passed", verdict
+
+
+@pytest.mark.parametrize("carried", [False, True])
+@pytest.mark.parametrize("kind", ["position", "unreadable", "unreadable_without_revision"])
+@pytest.mark.parametrize("order", [("flat", "held"), ("held", "flat")])
+def test_r13_later_flat_book_never_vouches_for_an_earlier_held_or_unreadable_day(tmp_path, order, kind, carried):
+    """Dec 23 was not provably flat: 19 rows and pending, even if a heartbeat had already carried a row."""
+    days = _trading_days_nov27_dec24()
+    dec23, dec24 = days[-2], days[-1]
+    path = _r13_history(tmp_path, days[:-2])
+    held = _r12_event(dec23, "06:00:00", "held", cash=90000.0, revision=21)
+    facts = held["metadata"]["account_facts"]
+    if kind == "position":
+        facts["positions"] = [{"symbol": "2330.TW", "quantity": 10.0, "average_cost": 1000.0}]
+    else:
+        facts.update(positions=None, unavailable_reason="ledger_book_unreadable")
+    if kind == "unreadable_without_revision":
+        facts.update(ledger_revision=None, cash=None, fill_count=None)
+    events = {"held": held, "flat": _r12_event(dec24, "06:00:00", "flat", cash=100000.0, revision=22)}
+    # ``carried``: a close row taken from Dec 22's book exists before Dec 23's own publication arrives.
+    before = [_plain_hb(dec23, created=f"{dec23.isoformat()}T05:45:00Z", event_id="hb-carry")] if carried else []
+    served = _r13_replay(path, before + [events[name] for name in order])
+    by_day = {r["as_of"]: r for r in served["pool_risk_snapshots"]}
+    assert dec23.isoformat() not in by_day
+    assert len(by_day) == 19
+    health, verdict = _eval_served_verdict(served, dec24)
+    assert health["drawdown_utilisation"]["status"] == "unknown"
+    assert verdict["status"] == "pending", verdict
