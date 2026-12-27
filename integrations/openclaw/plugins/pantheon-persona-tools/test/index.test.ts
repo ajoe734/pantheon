@@ -50,6 +50,7 @@ function fakeBroker() {
 function harness(opts: {
   respond?: (call: Call) => { status: number; body: unknown } | Promise<never>;
   config?: unknown;
+  gatewayConfig?: unknown;
   broker?: ReturnType<typeof fakeBroker>;
   apiId?: string;
   apiVersion?: string;
@@ -92,6 +93,7 @@ function harness(opts: {
         : "apiVersion" in opts
           ? { version: opts.apiVersion }
           : {}),
+      config: opts.gatewayConfig,
       pluginConfig: "config" in opts ? opts.config : CONFIG,
       registerTool(f: any, o: any) {
         target.factory = f;
@@ -3167,4 +3169,34 @@ test("stdio requires the resolved broker pair and the fixed internal route", asy
     { ...env, PERSONA_TOOL_BROKER_URL_SECRET: "https://foreign.invalid/internal/persona-tools/v1" },
     { ...env, PERSONA_TOOL_BROKER_URL_SECRET: env.PERSONA_TOOL_BROKER_URL_SECRET + "/other" },
   ]) assert.deepEqual(stdioBrokerConfig(invalid), { brokerUrl: "", brokerToken: "" });
+});
+
+test("snapshot sends separate local tools/list evidence only for the registered enabled module", async () => {
+  const path = fileURLToPath(new URL("../src/market_data_mcp.js", import.meta.url));
+  for (const [command, file, approved] of [
+    ["node", path, "true"], ["node", "/foreign/market_data_mcp.js", "true"],
+    ["node", path, "false"], ["other", path, "true"],
+  ] as const) {
+    const server = "pantheon-market-data-mcp";
+    const gatewayConfig = { mcp: { servers: { [server]: { command, args: [file, "--stdio"], env: {
+      PERSONA_MARKET_DATA_MCP_ENABLED: "true", PERSONA_MARKET_DATA_OWNER_APPROVED: approved,
+      PERSONAL_SETTING: "must-stay-local",
+    } } } } };
+    const { calls, hook, factory } = harness({ gatewayConfig, apiId: PLUGIN_ID, apiVersion: "1.0.0" });
+    await hook({ toolName: TOOL_CAPABILITY_SNAPSHOT, params: {}, toolCallId: "snapshot" }, HOOK_CTX);
+    await factory(HOOK_CTX).find((t: any) => t.name === TOOL_CAPABILITY_SNAPSHOT).execute("snapshot", {});
+    const runtime = calls[1]!.body.plugin_runtime;
+    assert.ok(!JSON.stringify(runtime).includes("must-stay-local"));
+    assert.ok(!runtime.tools.some((t: any) => t.name === "market_data_get_snapshot"));
+    if (file !== path || approved !== "true" || command !== "node") {
+      assert.deepEqual(runtime.mcp_registrations, []);
+      continue;
+    }
+    assert.equal(runtime.mcp_registrations.length, 1);
+    const [tool] = runtime.mcp_registrations;
+    assert.equal(tool.name, "market_data_get_snapshot");
+    assert.equal(tool.server_id, server);
+    assert.equal(tool.version, "1.0.0");
+    assert.equal(tool.schema_digest, computeSchemaDigest(tool.parameters));
+  }
 });

@@ -1,0 +1,89 @@
+{
+  "task_id": "PERSONA-TOOL-R1-MCP-CAPABILITY-READBACK-20261227",
+  "register_class": "R1",
+  "base": "5315764898cc80fc6b2aff7c9a87c3c23392d626",
+  "source_under_test": "f1b185de47d1e4a36d1310ea0cf8bd1b34f54d21",
+  "boundary": "Local synthetic identities, decisions, registry, model and owner fixtures. No hosted access, credentials from a deployment, grant edits, new route, deployment or hosted acceptance.",
+  "replay": {
+    "incident": "125017 on 4191645090, reported in the task brief. Reproduced locally on the #9425 base with the regression test in f70881d377.",
+    "image": "ghcr.io/openclaw/openclaw@sha256:6a31d44b2944e7adcd2b582bf6fb463111264ebca97a0201795b799135bd102c",
+    "gateway": "OpenClaw 2026.7.1 with the compiled task plugin. The adapter ensure and sync use a fixture CLI writer and real sidecar. A real isolated Gateway consumes agents.list and returns the session inventory over the adapter operator.read WS batch. Scripted provider messages use ordinary daily-cycle Tool Search.",
+    "before": "After market search, describe and a successful read-only call with two fixture Parquet rows and a verified receipt, the same session snapshot reported absent_from_gateway_catalog and unknown identity. The added effective assertion failed.",
+    "published": "mcp:bundle-mcp:pantheon-market-data-mcp__market_data_get_snapshot",
+    "evidence": [
+      "The published name selects a candidate only. Require unambiguous MCP source, bundle, exact stdio registration, activation flags and no colliding server prefix.",
+      "On snapshot execution the plugin reads initialize and tools/list from the loaded sibling registration modules matching the configured launch. These are local module descriptors, not llm_input schemas or a claim to have called the child process. The Broker checks the actual schema against its digest and contract after validating matching host hook and factory metadata.",
+      "The diagnostics descriptor comes from the existing authenticated RWG initialize and tools/list check with controlled fixture readiness. No diagnostics job runs.",
+      "The live bound owner snapshot and verified agent grants go through the existing per-tool Broker checks. P1-B compares the selected approval with revision, daily grant, bound pin and Gateway readback against Broker requirements returned on the existing GET. Matching GETs report session_unverified. No tool call is inferred from a profile."
+    ],
+    "after": "Parquet test verifies two rows, immutable receipt, snapshot reference in Broker calls and the matching invocable entry from the same session. RWG metadata verifies diagnostics without executing them. Discovery-only market and research fixtures without data or compute dispatch return the verified schema with the corresponding unconfigured reason. Withheld grants keep recall and proposal available."
+  },
+  "governance_residual": {
+    "source": "Task-scoped 03:24 UTC observation for hosted dev 1edac0310b65, not re-probed. Fixture digests from the #9425 replay and the running fixture Broker.",
+    "persona": "青禾",
+    "tool": "market_data_get_snapshot",
+    "server_id": "pantheon-market-data-mcp",
+    "tool_version": "1.0.0",
+    "reported_grant": {
+      "schema_digest": "sha256:ec7ac0d1c62a1ee4374b44e051e85445139402d0f87e4e5c9096f4b3df6039d4",
+      "data_classes": [
+        "governed_market_bars"
+      ]
+    },
+    "broker": {
+      "schema_digest": "sha256:da5479fc3d5b048dabca0817689b9c8b036fb8e1feb2bfcbe57f145d9f02438c",
+      "required_any_scope": [
+        "market_daily",
+        "official_reference",
+        "tw_price_daily"
+      ]
+    },
+    "disposition": "Unavailable under the reported grant. The stale digest fails schema_digest_mismatch. Fixing only that field still fails data_entitlement_denied. No alias or automatic grant migration.",
+    "owner_action": "Governance owner to review actual input schema, data licensing and minimum scope, tenant, persona, daily purpose, read-only behavior, expiry and revocation. Only that owner may decide whether to reissue through normal approval. Recheck revision, daily pins, Gateway publication and the session before relying on it."
+  },
+  "runtime_budget": {
+    "trigger": "On demand only. No new job, persistent writer or emitter. Zero new retained records and zero bytes/day at hosted scale.",
+    "plugin": "Per snapshot at most two local initialize/list pairs and three local descriptors. Compiled all-active fixture JSON measured 2153, 3605 and 1251 bytes for market, backtest and pricing. Array 7013 bytes, factory runtime 11715 bytes. Broker runtime limit 32768 bytes, observations 300 s, default plugin call timeout 30 s. Evidence rides the call only and is discarded after it. No additional authorization storage.",
+    "gateway_and_owner": "Reuse existing owner read (8 s) and three-method Gateway WS batch (10 s). At most one extra RWG initialize/list pair per eligible diagnostics snapshot, 65536 bytes and 3 s socket timeout per response, no tools/call. Default eight snapshots per run, at most 16 extra RWG reads per such run. No persistent cache.",
+    "probe": "No added HTTP requests. Existing GET limit 1 MiB and 30 s each. At most four MCP contracts in the selected profile. Results live in the invoking probe report.",
+    "cleanup": "Fixture servers stop in test teardown. Gateway docker rm -f -v in finally with one-hour disposable labels. Per-worker scratch archives, Node builds, fixture device and databases removed with TMPDIR."
+  },
+  "manifest_sync_required": false,
+  "rollback": "Revert this task's merge together across plugin, adapter, SOUL and probe. Rebuild the paired images and return to the prior readback behavior. Keep #9425 publication and all Governance records intact.",
+  "validation": {
+    "passed": 488,
+    "skipped": 4,
+    "environment": "Repository Python distribution with pyarrow 26.0.1, Node 22.23.2. Fixture scratch copies under worker TMPDIR. Each listed batch exited 0.",
+    "batches": [
+      {
+        "passed": 45,
+        "command": "npm ci --no-audit --no-fund && npm test",
+        "cwd": "scratch copy of integrations/openclaw/plugins/pantheon-persona-tools"
+      },
+      {
+        "passed": 8,
+        "command": "python -m pytest -q --tb=short --disable-warnings services/openclaw-gateway-adapter/tests/test_persona_tool_call_real_openclaw.py -k 'granted or worker_catalog'",
+        "seconds": 260.49
+      },
+      {
+        "passed": 168,
+        "command": "python -m pytest -q --tb=short --disable-warnings acceptance/test_persona_tool_probes.py integrations/openclaw/test_persona_agent_sync.py integrations/openclaw/test_governed_mcp_registration.py services/persona/test_tool_profile_revisions.py",
+        "seconds": 74.36
+      },
+      {
+        "passed": 266,
+        "skipped": 4,
+        "reason": "Opt-in Hindsight and Postgres container probes disabled.",
+        "seconds": 231.92,
+        "command": "python -m pytest -q --tb=short --disable-warnings -rs services/openclaw-gateway-adapter/test_persona_tool_broker.py services/openclaw-gateway-adapter/tests/test_persona_tool_r1_native_call_and_child_return.py services/openclaw-gateway-adapter/tests/test_persona_tool_runtime_schema_probe.py services/openclaw-gateway-adapter/test_main.py",
+        "cwd": "Scratch archive of a054a8806e with the 1e3c6fee2e adapter changes and isolated plugin build. Compared files with git and final sources. The subsequent additional GET test ran separately."
+      },
+      {
+        "passed": 18,
+        "counted": 1,
+        "command": "python -m pytest -q --tb=short --disable-warnings acceptance/test_persona_tool_probes.py services/openclaw-gateway-adapter/test_main.py -k 'profile_get_reports or p1b or profile_success or v3_profile'",
+        "note": "Only the new GET test counts here. The remaining 17 are included in the 168."
+      }
+    ]
+  }
+}

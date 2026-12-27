@@ -19,8 +19,10 @@
  * plugin entry object, so it loads from a path without dependency resolution.
  */
 
+import { fileURLToPath } from "node:url";
 import { createHash } from "node:crypto";
 import {
+  createMarketDataMcpServer,
   MARKET_DATA_HOST_META_KEY,
   MARKET_DATA_MCP_SERVER_ID,
   TOOL_MARKET_DATA_SNAPSHOT,
@@ -29,6 +31,7 @@ import {
   stripMetaKey,
 } from "./market_data_mcp.js";
 import {
+  createResearchAuthorityMcpServer,
   RESEARCH_AUTHORITY_MCP_SERVER_ID,
   RESEARCH_WORKER_GATEWAY_MCP_SERVER_ID,
   TOOL_QUANT_DIAGNOSTICS,
@@ -685,7 +688,48 @@ interface AgentTool {
   execute(toolCallId: string, params: Json, signal?: AbortSignal): Promise<{ content: { type: "text"; text: string }[]; details: unknown }>;
 }
 
+// Read only the two registration modules loaded alongside this plugin. Never
+// execute a configured command or accept a model-provided descriptor. The worker
+// descriptor is checked by the Broker against RWG directly.
+type GatewayConfig = { mcp?: { servers?: Record<string, {
+  command?: string; args?: string[]; env?: Record<string, string>;
+}> } };
+
+async function registrationEvidence(gateway: GatewayConfig | undefined, config: PluginConfig | null) {
+  const registrations: Json[] = [];
+  if (!config) return registrations;
+  for (const [id, module] of [
+    [MARKET_DATA_MCP_SERVER_ID, "market_data_mcp.js"],
+    [RESEARCH_AUTHORITY_MCP_SERVER_ID, "research_authority_mcp.js"],
+  ] as const) {
+    const entry = gateway?.mcp?.servers?.[id];
+    if (entry?.command !== "node" || entry.args?.length !== 2 || entry.args[1] !== "--stdio" ||
+        entry.args[0] !== fileURLToPath(new URL(module, import.meta.url))) continue;
+    const enabled = (key: string) => entry.env?.[key] === "true";
+    const server = id === MARKET_DATA_MCP_SERVER_ID
+      ? createMarketDataMcpServer({ ...config, enabled: enabled("PERSONA_MARKET_DATA_MCP_ENABLED"),
+          ownerApproved: enabled("PERSONA_MARKET_DATA_OWNER_APPROVED") })
+      : createResearchAuthorityMcpServer({ ...config, backtestEnabled: enabled("PERSONA_RESEARCH_BACKTEST_ENABLED"),
+          pricingEnabled: enabled("PERSONA_QUANTLIB_PRICING_ENABLED"),
+          ownerApproved: enabled("PERSONA_RESEARCH_AUTHORITY_OWNER_APPROVED") });
+    const init = await server.handleMessage({ jsonrpc: "2.0", id: 1, method: "initialize" });
+    const info = (init?.result as Json | undefined)?.["serverInfo"] as Json | undefined;
+    if (info?.["name"] !== id || !info["version"]) continue;
+    const list = await server.handleMessage({ jsonrpc: "2.0", id: 2, method: "tools/list" });
+    const tools = (list?.result as Json | undefined)?.["tools"];
+    if (!Array.isArray(tools)) continue;
+    for (const tool of tools) {
+      const meta = tool?._meta;
+      if (meta?.server_id !== id || meta.invocable === false || MCP_OWNER[tool.name] !== id) continue;
+      registrations.push({ name: tool.name, server_id: meta.server_id, version: meta.tool_version ?? meta.version,
+        schema_digest: meta.schema_digest, parameters: tool.inputSchema });
+    }
+  }
+  return registrations;
+}
+
 export interface PluginApi {
+  config?: GatewayConfig;
   id?: string;
   version?: string;
   pluginConfig?: unknown;
@@ -1778,6 +1822,7 @@ export function createPlugin(deps: PluginDeps = {}) {
                   observed_at_ms: now(),
                   ...(activeModel && Object.keys(activeModel).length > 0 ? { active_model: activeModel } : {}),
                   tools: sessionToolSummaries,
+                  mcp_registrations: await registrationEvidence(api.config, config),
                 };
               }
               let result: Json;

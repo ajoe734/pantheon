@@ -209,6 +209,8 @@ def _gateway(plugin, agents, model_url, broker_url, broker_token, *, servers=Non
             pytest.fail("Gateway did not become ready")
         run = partial(run_persona_ooda_turn, gateway_url=url, token=token, timeout_seconds=90)
         run.container = name
+        run.gateway_token = token
+        run.gateway_url = url
         yield run
         if servers:
             logs = subprocess.run(["docker", "logs", name], capture_output=True, text=True, timeout=10)
@@ -444,6 +446,9 @@ def _discover(tool, keyword, observed, market_args):
         if market_args:
             messages = yield "tool_call", {"id": target, "args": market_args}
             observed.append(read(messages))
+    messages = yield "tool_call", {
+        "id": "openclaw:pantheon-persona-tools:persona_capability_snapshot", "args": {"query": tool}}
+    observed.append(read(messages))
     for target, args in STEPS[:2]:
         yield "tool_call", {"id": target, "args": args}
 
@@ -549,9 +554,23 @@ def _exercise_grant(plugin, tmp_path, monkeypatch, tool, keyword, server, versio
                 "snapshot_id": snapshot_id or "fixture-snapshot", "profile_revision": "ptp-alpha-r3",
                 "effective_tools": sorted(set(lookup(AGENT)["tools"]["allow"]) | {tool}), "tool_pins": {tool: pin}}
 
+    # Generate an ephemeral fixture identity for the adapter's normal operator.read batch.
+    device = tmp_path / "device.json"
+    subprocess.run(["node", "-e", """
+        const crypto = require("node:crypto");
+        const {privateKey, publicKey} = crypto.generateKeyPairSync("ed25519");
+        const raw = publicKey.export({type:"spki", format:"der"}).subarray(-32);
+        require("node:fs").writeFileSync(process.argv[1], JSON.stringify({
+          deviceId: crypto.createHash("sha256").update(raw).digest("hex"),
+          privateKeyPem: privateKey.export({type:"pkcs8", format:"pem"}),
+          publicKeyPem: publicKey.export({type:"spki", format:"pem"}),
+        }), {mode:0o600});
+    """, str(device)], check=True, timeout=10)
+    monkeypatch.setenv("OPENCLAW_DEVICE_IDENTITY_PATH", str(device))
+    monkeypatch.setenv("OPENCLAW_NODE_BIN", shutil.which("node"))
     offered, observed, use = [], [], {}
     market_args = {}
-    config_args = {}
+    config_args = {"research_backtest_connector_enabled": True, "quantlib_pricing_connector_enabled": True}
     readers = {}
     if tool == ptb.PERSONA_QUANT_DIAGNOSTICS_TOOL:
         config_args, _, methods = request.getfixturevalue("worker_owner")
@@ -577,10 +596,13 @@ def _exercise_grant(plugin, tmp_path, monkeypatch, tool, keyword, server, versio
             reader = ptb.governed_market_data_get(config)
             readers["market_data_get"] = lambda **kw: reader(policy=policy, **kw)
         broker = PersonaToolBroker(config, agent_lookup=lookup, memory_get=http_memory_get(config),
-                                   capability_get=capability, **readers)
+                                   capability_get=capability, gateway_catalog_get=adapter._persona_gateway_catalog_get, **readers)
         hooks = _observe_hooks(broker, monkeypatch)
         with _serve(adapter.app) as broker_url, _gateway(
                 plugin, agents, model_url, broker_url, config.token, servers=servers) as runner:
+            monkeypatch.setattr(adapter._OPENCLAW_AGENT_PROVIDER, "_token", runner.gateway_token)
+            monkeypatch.setattr(adapter._OPENCLAW_AGENT_PROVIDER, "_gateway_url", runner.gateway_url)
+            assert adapter._can_use_direct_gateway_ws_batch()
             controller = PersonaCycleController(None, None, store_path=tmp_path / "cycle.jsonl",
                                                 turn_runner=runner, tool_broker=broker)
             controller.owners = SimpleNamespace(
@@ -597,7 +619,10 @@ def _exercise_grant(plugin, tmp_path, monkeypatch, tool, keyword, server, versio
     assert not [reason for _, reason in hooks if reason]
     assert all(names == ["tool_call", "tool_describe", "tool_search"] for names in offered)
     record = broker.run_record(use["run_ref"])
+    cap = observed.pop()["result"]["details"]
     if withheld:
+        assert not cap["effective"]
+        assert cap["unknown_or_degraded"][0]["reason"] == "schema_digest_mismatch"
         assert len(observed) == 3 and not any(r["source"] == "mcp" for rows in observed for r in rows)
         assert tool not in record["granted_tools"] and tool not in record["allowed_tools"]
         assert not any(c["tool"] == tool or c.get("native_target_id") == tool for c in record["calls"])
@@ -610,7 +635,8 @@ def _exercise_grant(plugin, tmp_path, monkeypatch, tool, keyword, server, versio
         assert matches[0]["mcp"]["serverName"] == server
         assert matches[0]["mcp"]["toolName"] == tool
     if tool == ptb.PERSONA_QUANT_DIAGNOSTICS_TOOL:
-        assert methods == ["initialize", "tools/list"]
+        # Search, tools.effective and the independent Broker read use only owner metadata.
+        assert len(methods) >= 4 and methods == ["initialize", "tools/list"] * (len(methods) // 2)
     assert observed[3]["name"] == published
     parameters = observed[3]["parameters"]
     if tool == ptb.PERSONA_RESEARCH_BACKTEST_TOOL:
@@ -637,3 +663,15 @@ def _exercise_grant(plugin, tmp_path, monkeypatch, tool, keyword, server, versio
         calls = record["calls"]
         assert receipt["snapshot_ref"] in next(c["canonical_ids"] for c in calls if c["tool"] == tool)
         assert [c["outcome"] for c in calls if c["tool"] == tool or c.get("native_target_id") == tool] == ["ok", "ok"]
+
+    # Only Parquet and RWG have a configured owner in this fixture. A listed
+    # schema alone cannot make an unconfigured compute or market route callable.
+    available = snapshot or tool == ptb.PERSONA_QUANT_DIAGNOSTICS_TOOL
+    entry, = cap["effective" if available else "unknown_or_degraded"]
+    if not available:
+        assert entry["reason"] == ("market_data_source_unconfigured" if tool == ptb.PERSONA_MARKET_DATA_SNAPSHOT_TOOL
+                                   else "research_compute_service_unconfigured")
+    assert entry["schema_provenance"] == (
+        "research_worker_tools_list" if tool == ptb.PERSONA_QUANT_DIAGNOSTICS_TOOL else "gateway_mcp_registration")
+    assert entry["name"] == tool and entry["invocable"] is available
+    assert (entry["server_id"], entry["version"], entry["schema_digest"]) == (server, version, digest)
