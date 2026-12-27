@@ -5766,7 +5766,7 @@ def _neutral_turn(day):
     return {"persona_id": text(30)}, observe, case
 
 
-@pytest.mark.parametrize("day,raw,case_size", [(11, 115531, 32592), (14, 115746, 32434)])
+@pytest.mark.parametrize("day,raw,case_size", [(11, 115467, 32592), (14, 115682, 32434)])
 @pytest.mark.parametrize("revision", [False, True])
 def test_neutral_turn_decision_view_and_floor(day, raw, case_size, revision):
     c = regime_consumer
@@ -6131,3 +6131,245 @@ def test_cycle_records_advisory_cuts_and_counts_only_shown_tool_experiences(syst
     assert "xxx" not in json.dumps(cycle["advisory_cuts"])
     assert [row["memory_id"] for row in cycle["tool_experience_decisions"]] == ["m0"]
     assert cycle["observe_bundle"]["tool_experiences"] == experiences  # stored Observe is whole
+
+
+def test_same_cycle_verified_tool_citations_accepted_in_draft_and_revision(system, memory_service):
+    controller, state, owner, _ = system
+    persona = _seed_decision_lessons(controller, owner, memory_service, base=120)
+    segment = "read_action_evidence_segment"
+    backtest = "research_backtest_run"
+    pricing = "pricing_run_analytics"
+    market = "market_data_get_snapshot"
+    prompts = []
+
+    def answer(pid, prompt):
+        prompts.append(prompt)
+        assert len(prompt.encode("utf-8")) <= regime_consumer.TURN_INPUT_BYTES_BUDGET
+        for legacy in (
+            "Cite only CaseFile item_id or memory canonical_ref values",
+            "returned to you by the memory tools",
+            "citing only item_id values from that proposal's own case file",
+            "sessions_yield",
+        ):
+            assert legacy not in prompt
+        if "ProposalCaseFiles: " in prompt:
+            rev_case = json.loads(prompt.split("ProposalCaseFiles: ", 1)[1])["0"]
+            rev_ids = [
+                i["item_id"] for g in rev_case["groups"].values() for i in g["items"]
+                if isinstance(i.get("excerpt"), str) and "REMOVAL-ONLY" in i["excerpt"]
+            ]
+            assert rev_ids
+            return {
+                "orient": "Revision cites draft, revision, and proposal case evidence.",
+                "proposals": [{
+                    "kind": "remove",
+                    "reason": "Evaluated with verified draft and revision outputs",
+                    "evidence_refs": [],
+                    "parameters": {"artifact_ref": "artifact-cycle"},
+                    "case_file_item_ids": [
+                        rev_ids[0],
+                        "research_note:note-1",
+                        "quantlib_artifact:ql-1",
+                    ],
+                }],
+            }
+        return {
+            "orient": "Draft cites verified segment and backtest outputs.",
+            "proposals": [{
+                "kind": "remove",
+                "reason": "Draft cites verified tool outputs",
+                "evidence_refs": [],
+                "parameters": {"artifact_ref": "artifact-cycle"},
+                "case_file_item_ids": [
+                    "research_note:note-1",
+                    "vectorbt_run:vb-1",
+                ],
+            }],
+        }
+
+    def record_override(record):
+        is_revision = len(prompts) >= 2
+        if not is_revision:
+            extra_calls = [
+                {"tool": "persona_memory_recall", "outcome": "ok", "canonical_ids": ["persona_memory:pm-1"]},
+                {"tool": segment, "outcome": "ok", "canonical_ids": ["research_ticket:rt-1", "research_note:note-1"]},
+                {"tool": "tool_call", "outcome": "ok", "native_target_id": backtest},
+                {"tool": backtest, "outcome": "ok", "canonical_ids": ["vectorbt_run:vb-1", "authority_artifact:art-1"]},
+                {"tool": market, "outcome": "ok", "canonical_ids": ["market_snapshot:unused-1"]},
+            ]
+        else:
+            extra_calls = [
+                {"tool": pricing, "outcome": "ok", "canonical_ids": ["quantlib_artifact:ql-1"]},
+            ]
+        return {
+            **record,
+            "allowed_tools": ["persona_memory_recall", "tool_call", segment, backtest, pricing, market],
+            "granted_tools": [backtest, pricing, market],
+            "calls": [*extra_calls, *record["calls"]],
+        }
+
+    state["answer_fn"] = answer
+    state["record_override"] = record_override
+    packet = controller.consume_run(persona, "job-1", run(77))
+    cycle = packet["persona_cycle"]
+    assert cycle["failure_reason"] is None, cycle["failure_reason"]
+    assert len(prompts) == 2
+    assert "canonical_ref/canonical_ids" in prompts[0]
+    assert "this cycle's successful draft/revision calls" in prompts[1]
+    use = cycle["tool_use"]
+    assert sorted(use["cited_tools"]) == [pricing, segment]
+    assert market not in use["cited_tools"]
+    assert backtest not in use["cited_tools"]
+    assert use["cited_native_targets"] == []
+    assert cycle["turn_input_bytes"] <= regime_consumer.TURN_INPUT_BYTES_BUDGET
+    assert cycle["revision_turn_input_bytes"] <= regime_consumer.TURN_INPUT_BYTES_BUDGET
+
+
+def test_citation_controls_reject_other_turn_unrelated_ticket_refused_unused_and_tool_names(system):
+    controller, state, owner, _ = system
+    persona = owner.list_json()[0]
+    segment = "read_action_evidence_segment"
+    backtest = "research_backtest_run"
+    market = "market_data_get_snapshot"
+    case = {"case_file_id": "cf-neg", "digest": "d-neg", "groups": {"facts": {"status": "ok", "items": []}}}
+
+    # 1. Refused and quarantined calls never admit canonical_ids into returned ids or cited_tools.
+    record = {
+        "run_ref": "ptr-neg",
+        "run_id": "rid-neg",
+        "persona_id": persona["persona_id"],
+        "purpose": "daily_cycle",
+        "allowed_tools": [segment, backtest, market, "tool_call"],
+        "granted_tools": [backtest, market],
+        "calls": [
+            {"tool": segment, "outcome": "refused", "canonical_ids": ["research_note:refused-1"]},
+            {"tool": backtest, "outcome": "quarantined", "canonical_ids": ["vectorbt_run:quar-1"]},
+            {"tool": market, "outcome": "ok", "canonical_ids": ["market_snapshot:unused-1"]},
+            {"tool": "persona_proposal_submit", "outcome": "recorded", "canonical_ids": []},
+        ],
+        "proposals": [{
+            "kind": "no_action",
+            "reason": "No direct evidence applies",
+            "evidence_refs": [],
+            "case_file_item_ids": [],
+            "none_applicable_reason": "Verified outputs do not apply to this question.",
+            "parameters": {},
+        }],
+    }
+    out, returned = regime_consumer.output_from_tool_record(record, persona["persona_id"], "ptr-neg")
+    assert returned == ["market_snapshot:unused-1"]
+    regime_consumer.check_case_file_citations(out, case, returned)
+    use, sources = {}, {}
+    regime_consumer._record_tool_use(use, record, record["calls"], sources)
+    regime_consumer._record_tool_citations(use, out, sources)
+    assert use["cited_tools"] == []
+
+    # 2. Other-turn, refused, quarantined, tool names, and plain inputs are rejected.
+    for bogus_id in (
+        "research_note:refused-1",
+        "vectorbt_run:quar-1",
+        "vectorbt_run:other-cycle-9",
+        segment,
+        backtest,
+        "plain-input-string",
+    ):
+        bad = CaseFileProposal(kind="no_action", reason="Bad cite", evidence_refs=[], case_file_item_ids=[bogus_id])
+        with pytest.raises(regime_consumer.CaseFileCitationError):
+            regime_consumer.check_proposal_citations(bad, case, returned)
+
+    # 3. Both empty or both populated fail closed.
+    for ids, reason in (([], ""), (["market_snapshot:unused-1"], "Also gave reason")):
+        bad = CaseFileProposal(kind="no_action", reason="Invalid", evidence_refs=[],
+                               case_file_item_ids=ids, none_applicable_reason=reason)
+        with pytest.raises(regime_consumer.CaseFileCitationError):
+            regime_consumer.check_proposal_citations(bad, case, returned)
+
+    # 4. Unrelated ticket segment cannot credit a meeting_action for another ticket.
+    seg_record = {
+        "allowed_tools": [segment],
+        "calls": [{"tool": segment, "outcome": "ok", "canonical_ids": ["research_ticket:rt-other", "research_note:other-1"]}],
+    }
+    use_t, sources_t = {}, {}
+    regime_consumer._record_tool_use(use_t, seg_record, seg_record["calls"], sources_t)
+    wrong_ticket_prop = CaseFileProposal(
+        kind="meeting_action",
+        reason="Wrong ticket evidence",
+        evidence_refs=[],
+        case_file_item_ids=["facts:meeting_action_ticket:rt-target"],
+        parameters={
+            "ticket_id": "rt-target",
+            "action": "submit",
+            "evidence_refs": [{"kind": "research_note", "artifact_id": "other-1"}],
+        },
+    )
+    regime_consumer._record_tool_citations(
+        use_t, regime_consumer.CaseFileTurnOutput(proposals=[wrong_ticket_prop]), sources_t
+    )
+    assert use_t["cited_tools"] == []
+
+    # 5. Controller rejects a proposal citing a prior/other-cycle ID not returned in this run.
+    state["answer"] = {"proposals": [{
+        "kind": "no_action",
+        "reason": "Stale other-cycle ID",
+        "evidence_refs": [],
+        "case_file_item_ids": ["vectorbt_run:other-cycle-9"],
+    }]}
+    packet = controller.consume_run(persona, "job-1", run(78))
+    assert packet["persona_cycle"]["failure_reason"] == "case_file_citation_invalid"
+
+    # 6. Controller rejects meeting_action missing its ticket citation anchor.
+    missing_anchor = CaseFileProposal(
+        kind="meeting_action",
+        reason="Missing ticket anchor",
+        evidence_refs=[],
+        case_file_item_ids=["research_note:other-1"],
+        parameters={"ticket_id": "rt-target", "action": "submit"},
+    )
+    res = controller._execute_meeting_action(
+        persona,
+        {"meeting_actions": {"runnable": [{"ticket_id": "rt-target"}]}},
+        {"persona_cycle": {}},
+        missing_anchor,
+    )
+    assert res == {"status": "rejected", "reason": "assigned_ticket_and_citation_required"}
+
+
+def test_updated_guidance_preserves_65536_budget_across_draft_preview_and_revision():
+    c = regime_consumer
+    persona, obs, case = _neutral_turn(14)
+    draft = c.CaseFileTurnOutput(proposals=[CaseFileProposal(
+        kind="no_action", reason="Wait for verified evidence", evidence_refs=[],
+        case_file_item_ids=[case["groups"]["facts"]["items"][0]["item_id"]])])
+    proposal = copy.deepcopy(case)
+    proposal["groups"]["evidence"]["items"].append(dict(
+        item_id="evidence:revision:near-cap", kind="search_excerpt", source_owner="research",
+        source_id="s" * 36, checksum="b" * 64, excerpt="證" * 4000,
+    ))
+
+    draft_prompt = c.build_case_file_prompt(persona, obs, case)
+    removed = c._removed_members(obs)
+    bounded = c._decision_observe(obs, removed)
+    proj_case = c._project_case_file_for_prompt(c._project_case_history_for_prompt(case, removed=removed), bounded)
+    preview_prompt = c._render_case_file_prompt(
+        persona,
+        c._bound_prior_submission_excerpts(bounded, 0),
+        c._bound_search_excerpts(proj_case, 0),
+        projected=True,
+    )
+    rev_prompt = c.build_proposal_case_prompt(persona, obs, case, draft, {0: proposal})
+
+    for label, text in (("draft", draft_prompt), ("preview", preview_prompt), ("revision", rev_prompt)):
+        assert len(text.encode("utf-8")) <= c.TURN_INPUT_BYTES_BUDGET, label
+        assert "sessions_yield" not in text, label
+        assert "canonical_ref/canonical_ids" in text, label
+        assert "authorized research calls" in text, label
+        view = json.loads(text.split("Observe:\n", 1)[1].split("\nCaseFile", 1)[0])
+        for row, original in zip(view["meeting_actions"]["runnable"], obs["meeting_actions"]["runnable"]):
+            for field in ("ticket_id", "revision", "acceptance_criterion"):
+                assert row[field] == original[field], (label, field)
+            assert row.get("review_decision") == original.get("review_decision"), label
+            assert len(row["evidence_refs"]) == len(original["evidence_refs"]), label
+
+    assert "ProposalCaseFiles: " in rev_prompt
+    assert "this cycle's successful draft/revision calls" in rev_prompt
+
