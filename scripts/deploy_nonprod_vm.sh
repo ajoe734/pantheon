@@ -2496,7 +2496,7 @@ def derive_chip_record_provider_session(connector_id, metadata, provenance, late
         rsd = _slpcs(connector_id, dt, is_session_day=is_session_day) if sc is not None else dt.astimezone(_stz(_std(hours=8))).date()
     except ValueError: return None, w + f"has invalid event_time {er!r}"
   if dl:
-    raw_vals = [s(src.get(k)) for src in (row.get("raw_row"), m.get("raw_row")) if isinstance(src, dict) for k in ("Date", "date", "日期", "資料日期") if s(src.get(k))]
+    raw_vals = [s(v) for src in (row.get("raw_row"), m.get("raw_row")) if isinstance(src, dict) for k, v in src.items() if _sre.sub(r"[\s_-]+", "", str(k)).lower() in {"date", "日期", "資料日期", "tradedate"} and s(v)]
     for rv in raw_vals:
       g = _sre.fullmatch(r"(\d{3,4})(?:([-/])(\d{2})\2(\d{2})|(\d{2})(\d{2}))", rv)
       try:

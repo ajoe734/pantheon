@@ -353,3 +353,123 @@ def test_readback_coverage_helper_handles_old_image_record_shape() -> None:
     new = ns["chip_row_coverage_outcome"](TWSE_MARGIN, {"provider_listed_count": 1310}, 500, "2026-11-18", "2026-11-18")
     assert new["status"] == "partial" and new["missing_count"] == 810
     assert ns["chip_row_coverage_outcome"]("tw-official-twse-institutional-flow", {}, 1, "x", "y") is None
+
+
+def _load_shared_derive_helper():
+    from pathlib import Path
+
+    script = (Path(__file__).parents[3] / "scripts" / "deploy_nonprod_vm.sh").read_text(encoding="utf-8")
+    start = script.index("# --- BEGIN_SHARED_TW_REFRESH_HELPERS ---")
+    end = script.index("\nSHARED_TW_REFRESH_HELPERS_PY", start)
+    ns: dict = {}
+    exec(script[start:end], ns)
+    return ns["derive_chip_record_provider_session"]
+
+
+def test_adapter_strict_raw_date_validation_and_readback_roundtrip() -> None:
+    from services.source_ingestion.chip_publication_schedule import governed_chip_session_day
+
+    derive = _load_shared_derive_helper()
+    fetch_1225 = datetime(2026, 12, 25, 8, 25, tzinfo=TAIPEI_TZ)
+    fetch_1224_early = datetime(2026, 12, 24, 20, 0, tzinfo=TAIPEI_TZ)
+    stored_1223 = {"1000": {"margin_balance": 100, "short_balance": 50}}
+
+    bad_rows = [
+        {"Date": "115/12-24"},
+        {"Date": "1151232"},
+        {"日期": "invalid"},
+        {"Date": "1151224", "資料日期": "1151223"},
+        {"Date": "1151224", "日期": "1151223"},
+        {"Date": "1151224", "日期": "115/12-24"},
+        {"日期": "1151225"},  # valid calendar date, but holiday (non-session)
+    ]
+    for bad in bad_rows:
+        calls: list = []
+
+        def _spy_lookup(cid, prev, _c=calls):
+            _c.append((cid, prev.isoformat()))
+            return stored_1223
+
+        with pytest.raises(SourceEvidenceError):
+            _adapter(TWSE_MARGIN).records_from_payload(
+                "tw_margin_short_balance", "TWSE", [{**_margin_rows(1)[0], **bad}],
+                fetch_time=fetch_1225, trace_id="t",
+            )
+        with pytest.raises(SourceEvidenceError):
+            TaiwanOfficialMarketDatasetAdapter(
+                connector_id=TWSE_MARGIN, previous_session_lookup=_spy_lookup
+            ).records_from_payload(
+                "tw_margin_short_balance", "TWSE", [{**_margin_rows(1)[0], **bad}],
+                fetch_time=fetch_1225, trace_id="t",
+            )
+        assert calls == [], bad
+
+    # Mapping payloads: invalid date and payload/row conflict fail closed.
+    for bad_payload in (
+        {"Date": "115/12-24", "data": _margin_rows(1)},
+        {"Date": "1151224", "data": [{**_margin_rows(1)[0], "日期": "1151223"}]},
+    ):
+        with pytest.raises(SourceEvidenceError):
+            _adapter(TWSE_MARGIN).records_from_payload(
+                "tw_margin_short_balance", "TWSE", bad_payload, fetch_time=fetch_1225, trace_id="t"
+            )
+
+    # TPEX_INST rejects mixed-separator and conflicting raw dates.
+    for bad_inst in (
+        {"SecuritiesCompanyCode": "3000", "Date": "115/12-24"},
+        {"SecuritiesCompanyCode": "3000", "Date": "1151224", "資料日期": "1151223"},
+    ):
+        with pytest.raises(SourceEvidenceError):
+            _adapter(TPEX_INST).records_from_payload(
+                "tw_institutional_flow", "TPEx", [bad_inst], fetch_time=fetch_1225, trace_id="t"
+            )
+
+    # Positive adapter -> derive_chip_record_provider_session round-trips.
+    for row_extra, fetch_at, expected in (
+        ({"日期": "1151223"}, fetch_1225, "2026-12-23"),
+        ({"Date": "1151224"}, fetch_1225, "2026-12-24"),
+        ({"Date": "1151224"}, fetch_1224_early, "2026-12-24"),
+        ({"Date": "1151224", "資料日期": "2026-12-24", "日期": "115/12/24"}, fetch_1225, "2026-12-24"),
+        ({"DATE": "1151224"}, fetch_1224_early, "2026-12-24"),
+    ):
+        calls = []
+
+        def _no_call(cid, prev, _c=calls):
+            _c.append((cid, prev.isoformat()))
+            return stored_1223
+
+        recs = TaiwanOfficialMarketDatasetAdapter(
+            connector_id=TWSE_MARGIN, previous_session_lookup=_no_call
+        ).records_from_payload(
+            "tw_margin_short_balance", "TWSE", [{**_margin_rows(1)[0], **row_extra}],
+            fetch_time=fetch_at, trace_id="t",
+        )
+        assert len(recs) == 1 and calls == [], row_extra
+        meta = recs[0].metadata
+        assert meta["date"] == expected, row_extra
+        assert derive(
+            TWSE_MARGIN, meta, {"trade_date": meta["date"]}, is_session_day=governed_chip_session_day
+        ) == (date.fromisoformat(expected), None)
+
+    # All raw dates absent: infers from aware fetch_time, verifies chain, stamps matching ingest_time, passes readback.
+    inferred_calls: list = []
+
+    def _inferred_lookup(cid, prev):
+        inferred_calls.append((cid, prev.isoformat()))
+        return stored_1223
+
+    inferred_recs = TaiwanOfficialMarketDatasetAdapter(
+        connector_id=TWSE_MARGIN, previous_session_lookup=_inferred_lookup
+    ).records_from_payload(
+        "tw_margin_short_balance", "TWSE", _chain_rows(100, 50, count=1),
+        fetch_time=fetch_1225, trace_id="t",
+    )
+    assert inferred_calls == [(TWSE_MARGIN, "2026-12-23")]
+    assert len(inferred_recs) == 1
+    meta = inferred_recs[0].metadata
+    assert meta["date"] == "2026-12-24"
+    assert meta["ingest_time"] == "2026-12-25T00:25:00Z"
+    assert meta["normalized_row"]["session_chain"]["status"] == "chain_verified"
+    assert derive(
+        TWSE_MARGIN, meta, {"trade_date": meta["date"]}, is_session_day=governed_chip_session_day
+    ) == (date(2026, 12, 24), None)
