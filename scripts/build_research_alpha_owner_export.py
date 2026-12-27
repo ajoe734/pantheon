@@ -269,11 +269,27 @@ def _http_get(url, token, tenant):
 
 
 def _count_header(headers, header, name):
+    target = header.lower()
+    if callable(getattr(type(headers), "multi_items", None)):
+        pairs = headers.multi_items()
+    else:
+        items = getattr(headers, "items", None)
+        if not callable(items):
+            raise check.Invalid("%s.%s_missing" % (name, target))
+        pairs = items()
+    matches = [value for key, value in pairs if isinstance(key, str) and key.lower() == target]
+    if not matches:
+        raise check.Invalid("%s.%s_missing" % (name, target))
+    if len(matches) != 1:
+        raise check.Invalid("%s.%s_duplicate" % (name, target))
+    raw_value = matches[0]
+    if not isinstance(raw_value, str) or not raw_value.isascii() or not raw_value.isdecimal():
+        raise check.Invalid("%s.%s" % (name, target))
     try:
-        value = int(headers[header])
-    except (KeyError, TypeError, ValueError):
-        raise check.Invalid("%s.%s_missing" % (name, header.lower())) from None
-    check.require(value >= 0, name + "." + header.lower())
+        value = int(raw_value)
+    except ValueError:
+        raise check.Invalid("%s.%s" % (name, target)) from None
+    check.require(value >= 0, name + "." + target)
     return value
 
 

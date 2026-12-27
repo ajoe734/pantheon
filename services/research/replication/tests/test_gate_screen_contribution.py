@@ -133,27 +133,30 @@ def test_recorded_price_screen_selects_and_trades_0050():
     assert {s["as_of"]: s["members"] for s in snapshots} == expected
 
     etf = bundle["per_instrument_metrics"]["0050.TW"]
-    assert (etf["buy_fill_count"], etf["sell_fill_count"], etf["trade_count"]) == (12, 9, 21)
-    assert etf["total_fees_paid"] == pytest.approx(3957.70728, abs=1e-6)
-    assert etf["total_return"] == pytest.approx(-0.032734, abs=1e-6)
-    assert bundle["aggregate_metrics"]["total_trades"] == 52
+    assert (etf["buy_fill_count"], etf["sell_fill_count"], etf["trade_count"]) == (10, 9, 19)
+    assert etf["total_fees_paid"] == pytest.approx(3620.137139, abs=1e-6)
+    assert etf["total_return"] == pytest.approx(-0.03294, abs=1e-6)
+    assert bundle["aggregate_metrics"]["total_trades"] == 46
     oos = evaluation["out_of_sample"]
-    assert (oos["trade_count"], oos["round_trips"]) == (15, 11)
+    assert (oos["trade_count"], oos["round_trips"]) == (14, 6)
     assert oos["per_instrument_metrics"]["0050.TW"]["trade_count"] == 5
-    assert oos["sharpe_ratio"] == pytest.approx(-3.643227, abs=1e-6)
-    assert oos["total_return"] == pytest.approx(-0.018054, abs=1e-6)
-    assert oos["max_drawdown"] == pytest.approx(0.190173, abs=1e-6)
+    assert oos["sharpe_ratio"] == pytest.approx(-4.831756, abs=1e-6)
+    assert oos["total_return"] == pytest.approx(-0.0319, abs=1e-6)
+    assert oos["max_drawdown"] == pytest.approx(0.04927, abs=1e-6)
 
     # Beating the whole boundary still leaves a negative after-cost Sharpe.
     contribution = result.details["screen_contribution"]
     assert contribution["status"] == "contributes"
-    assert contribution["control_oos_sharpe"] == pytest.approx(-6.390457, abs=1e-6)
-    assert contribution["oos_improvement"] == pytest.approx(2.74723, abs=1e-6)
+    assert contribution["control_oos_sharpe"] == pytest.approx(-9.05793, abs=1e-6)
+    assert contribution["oos_improvement"] == pytest.approx(4.226174, abs=1e-6)
     assert not result.passed and result.details["status"] == "failed"
     assert set(result.details["failed_checks"]) == {
         "oos_sharpe_positive_after_costs",
         "oos_sharpe_exceeds_deflated_threshold",
         "walk_forward_consistent_across_folds",
+        # Buy-and-hold is unchanged (-4.007426); the screened Sharpe no longer beats it once exits settle
+        # actual inventory (the old -3.643227 included a 2330 short no rule declared).
+        "oos_sharpe_beats_buy_and_hold",
     }
     assert response.admission_status.value == "rejected"
 
