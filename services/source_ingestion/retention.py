@@ -558,25 +558,30 @@ class RetentionSweeper:
 
     def _apply_components(self, doomed: list[Path], out: dict[str, Any]) -> None:
         root = self.keyed_root
-        try:  # read again: the plan may have taken a while
-            pins = self.pin_source.read()
-        except PinSourceUnavailable as exc:
-            out["blocked"] = f"pins_unresolved: {exc}"[:300]
-            return
         cutoff = str(out["cutoff"])
         prefix = components_store.VOLUME_COMPONENTS_PRUNING_PREFIX
-        leftovers = components_store.volume_component_leftovers(root)
-        for path in (*leftovers, *doomed):
+        for path in (*components_store.volume_component_leftovers(root), *doomed):
             interrupted = path.name.startswith(prefix)
-            # Judged again right before each delete; anything that cannot be confirmed stays.
-            if self._component_protected(path, pins.trade_dates, pins.run_ids, cutoff=cutoff, interrupted=interrupted):
+            target = path if interrupted else path.with_name(prefix + path.name)
+
+            def still_free(copy: Path = target, started: bool = True) -> bool:
+                pins = self.pin_source.read()  # never a list read earlier: a pin may have just been written
+                return not self._component_protected(
+                    copy, pins.trade_dates, pins.run_ids, cutoff=cutoff, interrupted=started)
+
+            try:  # judged again right before each delete; anything that cannot be confirmed stays
+                removed = still_free(path, interrupted)
+                if removed:
+                    size = components_store.tree_size(path)
+                    if not interrupted:
+                        path.rename(target)
+                    removed = _remove_copy(target, still_free)
+            except PinSourceUnavailable as exc:
+                out["blocked"] = f"pins_unresolved: {exc}"[:300]
+                break
+            if not removed:
                 out["kept_at_delete"] = out.get("kept_at_delete", 0) + 1
                 continue
-            size = components_store.tree_size(path)
-            target = path if interrupted else path.with_name(prefix + path.name)
-            if not interrupted:
-                path.rename(target)
-            _remove_copy(target)
             if not interrupted:
                 out["deleted_partitions"] += 1
                 out["deleted_bytes"] += size
@@ -659,12 +664,20 @@ def _sealed_bundle(bundle: Path) -> bool:
         return False
 
 
-def _remove_copy(path: Path) -> None:
-    """Remove a renamed copy, its manifest last so an interrupted removal can still be judged."""
+def _remove_copy(path: Path, still_free: Callable[[], bool] = lambda: True) -> bool:
+    """Remove a renamed copy, its manifest last so an interrupted removal can still be judged.
+
+    ``still_free`` is asked before every run file of a date partition, each of which can be pinned on its
+    own; a cached bundle is pinned only as a whole. False leaves the rest for a later run.
+    """
+    partition = path.name.removeprefix(components_store.VOLUME_COMPONENTS_PRUNING_PREFIX).startswith("date=")
     for child in path.iterdir():
         if child.name != "manifest.json" and child.is_file():
+            if partition and not still_free():
+                return False
             child.unlink()
     shutil.rmtree(path)
+    return True
 
 
 def _bundle_days(bundle: Path) -> set[str] | None:

@@ -1965,6 +1965,7 @@ class CollectorBundleAdapter:
                     metadata_bundle = self._components_to_store(
                         metadata_bundle or self._verified_metadata(transport, entry),
                         hold,
+                        replay=replay,
                         first_page_cap=remaining,
                         page_cap=total_cap,
                     )
@@ -3875,6 +3876,7 @@ class CollectorBundleAdapter:
         bundle: VerifiedBundle,
         hold: "_ComponentsHold",
         *,
+        replay: bool = False,
         first_page_cap: int | None = None,
         page_cap: int | None = None,
     ) -> VerifiedBundle | None:
@@ -3882,6 +3884,8 @@ class CollectorBundleAdapter:
 
         Capacity is judged and the rows stay reserved under the store lock. A refused bundle is
         consumed without rows, so price bundles behind it flow, and is recorded to be replayed.
+        A replayed bundle does not move the cursor, so it is recorded before its first page too: the
+        acknowledgement of the page that stores its last row removes it.
         """
         if not _intraday_symbol_codes():
             return self._components_view(bundle)
@@ -3922,6 +3926,10 @@ class CollectorBundleAdapter:
                 self._save_deferred_components(deferred | {bundle.cursor})
             hold.refused.add(bundle.cursor)
             return replace(view, items=())
+        if replay and bundle.cursor not in deferred:
+            if len(deferred) >= VOLUME_COMPONENTS_MAX_DEFERRED:
+                return self._paused_components(bundle, "volume_components_capacity_full")
+            self._save_deferred_components(deferred | {bundle.cursor})
         hold.claimed.update(self._item_sha(view, row) for row in rows)
         hold.admitted.add(bundle.cursor)
         return replace(view, items=rows)

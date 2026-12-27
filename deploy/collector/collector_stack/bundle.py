@@ -5,6 +5,7 @@ from __future__ import annotations
 import fcntl
 import hashlib
 import json
+import logging
 import os
 import shutil
 import tempfile
@@ -36,6 +37,9 @@ _RAW_ARCHIVE_SCHEMA = "collector_raw_archive.v1"
 _RAW_BLOCK_BYTES = 256 * 1024
 _ARCHIVE_READ_ERRORS = (
     zipfile.BadZipFile, zlib.error, EOFError, RuntimeError, ValueError, KeyError, TypeError, IndexError)
+
+
+logger = logging.getLogger(__name__)
 
 
 class BundleIntegrityError(ValueError):
@@ -788,6 +792,8 @@ class PruneResult:
     removed: list[Path] = field(default_factory=list)
     # Bundles of archive sources past max_age_days that are not packed: reported, never deleted.
     unpacked_retained: list[Path] = field(default_factory=list)
+    # Bundles whose manifest is gone although they were published: kept as evidence, never deleted.
+    damaged: list[Path] = field(default_factory=list)
 
 
 def prune_bundles(
@@ -822,7 +828,10 @@ def prune_bundles(
             for leftover in date_dir.glob(f"{_PRUNING_PREFIX}*"):
                 shutil.rmtree(leftover)
             for bdir in _run_dirs(date_dir):
-                if not is_packed(bdir):
+                if is_packed(bdir) and not (bdir / "manifest.json").is_file():
+                    logger.error("packed bundle has no manifest, kept as evidence: %s", bdir)
+                    result.damaged.append(bdir)
+                elif not is_packed(bdir):
                     result.unpacked_retained.append(bdir)
                 elif day < archive_cutoff:
                     # Rename first: a half-removed bundle must not look like an unpacked one.
@@ -832,30 +841,39 @@ def prune_bundles(
                     result.removed.append(bdir)
             if not any(date_dir.iterdir()):
                 date_dir.rmdir()
-    _drop_pruned_component_entries(Path(root_dir))
+    result.damaged.extend(p for p in _drop_pruned_component_entries(Path(root_dir)) if p not in result.damaged)
     return result
 
 
-def _drop_pruned_component_entries(root: Path) -> None:
+def _drop_pruned_component_entries(root: Path) -> list[Path]:
     """Remove index entries of volume-component bundles that no longer exist, so the index stays bounded.
 
-    Judged by what is on disk, so a prune stopped before this step is finished by the next one. Entries of
-    other runs are left as they are.
+    Judged by what is on disk, so a prune stopped before this step is finished by the next one. Only a
+    removed directory drops its entry: one that is still there without a manifest is damaged, keeps the
+    entry (which tells it apart from an unpublished directory) and is returned. Entries of other runs are
+    left as they are.
     """
+    damaged: list[Path] = []
     bundles_dir = root / "bundles"
     index_path = bundles_dir / "index.json"
     with CollectorStateStore(root / "state" / "collector-state.json").transaction():
         try:
             entries = json.loads(index_path.read_text(encoding="utf-8"))["bundles"]
-            kept = [
-                e for e in entries
-                if not str(e.get("run_id") or "").startswith("volume-components-")
-                or (bundles_dir / str(e["source_id"]) / str(e["date"]) / str(e["run_id"]) / "manifest.json").is_file()
-            ]
+            kept = []
+            for e in entries:
+                if str(e.get("run_id") or "").startswith("volume-components-"):
+                    bdir = bundles_dir / str(e["source_id"]) / str(e["date"]) / str(e["run_id"])
+                    if not bdir.is_dir():
+                        continue
+                    if not (bdir / "manifest.json").is_file():
+                        logger.error("published bundle has no manifest, kept as evidence: %s", bdir)
+                        damaged.append(bdir)
+                kept.append(e)
         except (OSError, ValueError, KeyError, TypeError, AttributeError):
-            return  # no index, or one this cannot read: leave it
+            return damaged  # no index, or one this cannot read: leave it
         if len(kept) != len(entries):
             _atomic_write_json(index_path, {"bundles": kept})
+    return damaged
 
 
 def prune_expired_bundles(

@@ -482,3 +482,93 @@ def test_manual_429_retry_after_pauses_scheduled_ticks_until_expiry(tmp_path, te
     assert status(host)["attempt_count"] == 0 and len(transport.calls) == 1
     assert capture(runner, "20:00", day2) == "captured"
     assert len(transport.calls) == 5
+
+
+def test_a_published_bundle_without_its_manifest_is_kept_as_evidence(tmp_path, test_hasher):
+    host, _, runner = setup(tmp_path, test_hasher)
+    assert capture(runner, "18:00") == "captured"
+    (bundle,) = bundle_dirs(host)
+    (bundle / "manifest.json").unlink()
+
+    pruned = prune_bundles(host, archive_sources=(SOURCE,), now=at("18:00"))
+    assert (pruned.removed, pruned.damaged, index(host)) == ([], [bundle], [RUN_ID])
+    run(runner, run_id="volume-components-next")  # sweeps unpublished directories only
+    assert list((bundle / "raw").iterdir()) and RUN_ID in index(host)
+
+
+def test_recovery_does_not_clear_a_newer_refusal_and_counts_from_its_arrival(tmp_path, test_hasher, monkeypatch):
+    transport = transport_with()
+    host, _, runner = setup(tmp_path, test_hasher, transport)
+    with monkeypatch.context() as patch:
+        patch.setattr(BundleWriter, "_update_index", _index_fails)
+        assert capture(runner, "18:00") == "failed:OSError"
+    transport.register(component_url("intraday_odd"), "slow down", http_status=429,
+                       headers={"Retry-After": "259200"})
+    monkeypatch.setattr(runner_module.time, "monotonic", iter([100.0, 130.0]).__next__)
+    with pytest.raises(FetchAccessBlockedError):
+        runner.run_volume_components(run_id="volume-components-manual", dates=[DAY], symbols_filter=SYMBOLS,
+                                     started_at=at("18:05"), finished_at=at("18:05"))
+    refused = runner.state_store.get_source_state(KEY, now=at("18:06")).to_dict()
+    assert refused["retry_at"] == "2026-12-25T10:05:30Z"
+
+    assert capture(runner, "18:20") == "captured" and index(host) == [RUN_ID]
+    assert runner.state_store.get_source_state(KEY, now=at("18:21")).to_dict() == refused
+
+
+def _index_fails(*_args, **_kwargs):
+    raise OSError("index not writable")
+
+
+def test_the_last_attempt_is_recovered_without_a_request(tmp_path, test_hasher, monkeypatch):
+    host, transport, runner = setup(tmp_path, test_hasher, symbols="9999")
+    for clock in ("18:00", "18:20", "18:40", "19:00", "19:20"):
+        assert capture(runner, clock) == "failed:VolumeComponentsEmptyError"
+    list_symbols(host)
+    with monkeypatch.context() as patch:
+        patch.setattr(BundleWriter, "_update_index", _index_fails)
+        assert capture(runner, "19:40") == "failed:OSError"
+    assert status(host)["state"] == "gave_up"
+
+    assert capture(make_runner(host, transport, test_hasher), "20:00") == "captured"
+    assert len(transport.calls) == 24 and index(host) == [RUN_ID]
+
+
+def test_a_publish_cut_off_on_the_last_tick_is_indexed_the_next_day(tmp_path, test_hasher, monkeypatch):
+    host, transport, runner = setup(tmp_path, test_hasher)
+    with monkeypatch.context() as patch:
+        patch.setattr(BundleWriter, "_update_index", _index_fails)
+        assert capture(runner, "23:00") == "failed:OSError"
+
+    capture(runner, "18:00", "2026-12-23")  # that day's reports are not registered; only recovery matters
+    assert index(host) == [RUN_ID]
+
+
+def test_one_trade_date_has_one_byte_cap_across_runs(tmp_path, test_hasher, monkeypatch):
+    monkeypatch.setattr(runner_module, "VOLUME_COMPONENTS_MAX_BYTES_PER_DATE", 25000)
+    host, transport, runner = setup(tmp_path, test_hasher)
+    for n in range(7):
+        try:
+            run(runner, run_id=f"volume-components-manual-{n}")
+        except VolumeComponentsCapacityError:
+            pass
+    capture(runner, "18:00")
+    stored = sum(p.stat().st_size for bundle in bundle_dirs(host) for p in bundle.rglob("*") if p.is_file())
+    # A rerun learns its size only after fetching; the shared request cap bounds those fetches.
+    assert len(bundle_dirs(host)) == 1 and stored <= 25000 and len(transport.calls) == 24
+
+
+def test_manual_and_scheduled_runs_share_one_daily_request_cap(tmp_path, test_hasher):
+    host, transport, runner = setup(tmp_path, test_hasher)
+
+    def manual(n: int) -> None:
+        runner.run_volume_components(run_id=f"volume-components-manual-{n}", dates=[DAY], symbols_filter=SYMBOLS,
+                                     started_at=at("17:00"), finished_at=at("17:00"))
+
+    for n in range(6):
+        manual(n)
+    with pytest.raises(VolumeComponentsCapacityError, match="request cap"):
+        manual(6)
+    assert capture(runner, "18:00") == "failed:VolumeComponentsCapacityError"
+    assert len(transport.calls) == 24 and status(host)["attempt_count"] == 0
+    quota = json.loads((host / "state" / "collector-state.json").read_text())["quotas"][KEY]
+    assert quota == {DAY: 24}

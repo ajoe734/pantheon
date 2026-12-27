@@ -256,8 +256,10 @@ def main(argv: Sequence[str] | None = None) -> int:
                 unpacked_retained_count=len(pruned.unpacked_retained),
                 unpacked_retained_paths=[str(p) for p in pruned.unpacked_retained[:50]],
             )
+        if pruned.damaged:
+            report.update(status="damaged_evidence_kept", damaged_paths=[str(p) for p in pruned.damaged[:50]])
         print(json.dumps(report, indent=2))
-        return 0
+        return 2 if pruned.damaged else 0
 
     if args.command == "pack-bundles":
         packed = pack_bundles(

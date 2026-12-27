@@ -12,7 +12,7 @@
     "once_per_day": "Reserved run_id volume-components-<date> plus day ledger. Decision, reservation, fetch, publish, refusal and accounting share one critical section (volume-components.lock). Recovery verifies manifest, items.jsonl, date, source, run_id, dataset, status and raw content; damaged bundles are kept as evidence.",
     "refusals": "Manual and scheduled entries share VOLUME_COMPONENTS_STATE_KEY. 403/login: no same-day retry, 2 consecutive pause until policy change. 429: paused until max(24h, Retry-After). Paused ticks consume 0 attempts. Price source state remains separate.",
     "concurrency": "Collector: non-blocking flock volume-components.lock; index.json under state lock. Pantheon: non-blocking flock volume-components.lock shared by writer and RetentionSweeper; independent sweeper instances fail closed with store_busy.",
-    "capacity": "Collector enforces 600 bundles, 1 GiB (packing peak reserved), 4 MiB/date, .pruning-* counted, no overwrite. Pantheon reserves actual item bytes and run files across all pages/dates under store lock; refused bundles are flagged degraded (not no_new_data), queued in volume-components-deferred-*.json for replay, and never block later price bundles."
+    "capacity": "Collector enforces 600 bundles, 1 GiB (packing peak reserved), 4 MiB per trade date across all stored bundles, .pruning-* counted, no overwrite. Pantheon reserves actual item bytes and run files across all pages/dates under store lock; refused bundles are flagged degraded (not no_new_data), queued in volume-components-deferred-*.json for replay, and never block later price bundles."
   },
   "official_volume_evidence": {
     "copied_from": "anchor 82e441da69, docs/deployment/evidence/INTRADAY-CLOSE-CAPTURE-ODD-LOT-BASIS-20261225/evidence.json (not on dev). Not re-fetched by this task.",
@@ -72,8 +72,9 @@
   },
   "runtime_budget": {
     "measured": "Offline on this branch, 2026-12-26: 200 symbols, 800 rows, FixtureTransport, one date, temporary storage. collector bundle 1,654,292 bytes; Pantheon raw 2,822,612 + normalized 2,752,212 + cache 934,813 = 6,509,637 bytes (2 pulls). 488 trading days: collector 0.81 GB of 1 GiB, Pantheon 3.18 GB of 4 GiB.",
-    "network": "4 requests per successful day, >= 5 s apart, one connection; at most 24 per day. Reports are whole-market; parse limit 8 MiB each. DEV-2 measured 331,738 bytes combined for 2026-12-22.",
+    "network": "4 requests per successful day, >= 5 s apart, one connection; manual and scheduled runs together at most 24 per Taipei calendar day (reserved before the first request; scheduled attempts also <= 6). A rerun over the date cap is refused after fetching, inside the same 24. Reports are whole-market; parse limit 8 MiB each. DEV-2 measured 331,738 bytes combined for 2026-12-22.",
     "writers_ref": "proposed_manifest_entries",
+    "daily_bound": "Manual plus scheduled: <= 24 requests and so <= 6 new bundles per calendar day; each trade date <= 4 MiB, store <= 1 GiB / 600 bundles. Cleanup is the same pack-bundles and prune for both.",
     "note": "Single canonical writer list lives in proposed_manifest_entries to stay under the diff_budget evidence cap."
   },
   "proposed_manifest_entries": [
@@ -82,11 +83,11 @@
       "kind": "bundle directory + pack peak + prune temp",
       "pattern": "bundles/collector-tw-twse-price-history/<date>/volume-components-*/ (raw.zip.part, raw.zip, .pruning-volume-components-*)",
       "writer": "CollectorRunner._run_volume_components_locked / pack_bundle / prune_bundles",
-      "cadence": "at most 1 successful scheduled publish/trading day (18:00-23:00 Taipei, <=6 request-attempts x 4 req; paused ticks consume 0 attempts); plus manual runs with non-reserved run_id",
+      "cadence": "at most 1 successful scheduled publish/trading day (18:00-23:00 Taipei, <=6 request-attempts x 4 req; paused ticks consume 0 attempts); plus manual runs with non-reserved run_id; both share 24 requests per calendar day",
       "size": "1,654,292 B (802 files) at 200 symbols; pack peak <=2x bundle during raw.zip.part verification before loose unlink",
       "count_at_hosted_scale": "488 bundles / 730 days (~807 MB unpacked)",
       "growth_per_day": "1,654,292 B / trading day",
-      "cap": "600 bundles; 1 GiB total reserving max(largest, incoming) for packing peak; 4 MiB checked per trade date; .pruning-* leftovers counted; no overwrite of existing run_id",
+      "cap": "600 bundles; 1 GiB total reserving max(largest, incoming) for packing peak; 4 MiB per trade date summed over all stored bundles; .pruning-* leftovers counted; no overwrite of existing run_id",
       "cleanup": "pack-bundles after 30 days; prune_bundles removes packed copies after 730 days and finishes .pruning-* leftovers; unpacked bundles stay and count toward cap",
       "bound_status": "bounded",
       "bound_proof": {"file": "deploy/collector/collector_stack/runner.py", "contains": "VOLUME_COMPONENTS_MAX_BYTES = 1024 * 1024 * 1024"},
@@ -102,7 +103,7 @@
       "count_at_hosted_scale": "<=600 component entries",
       "growth_per_day": "1 entry / trading day",
       "cap": "follows 600 bundle cap (~200 KB of component entries)",
-      "cleanup": "_drop_pruned_component_entries drops volume-components-* entries missing manifest.json on each prune",
+      "cleanup": "_drop_pruned_component_entries drops volume-components-* entries whose bundle directory is gone; a directory without manifest.json is damaged evidence, kept, listed by prune (exit 2)",
       "bound_status": "bounded",
       "bound_proof": {"file": "deploy/collector/collector_stack/bundle.py", "contains": "def _drop_pruned_component_entries"},
       "task": "INTRADAY-CLOSE-CAPTURE-ODD-LOT-BASIS-20261225-DEV-6"
@@ -140,7 +141,7 @@
     {
       "owner": "collector host",
       "kind": "state/status keys and lock file",
-      "pattern": "state/collector-state.json, status.json, bundles/status.json, state/volume-components.lock",
+      "pattern": "state/collector-state.json (incl. one-day request count), status.json, bundles/status.json, state/volume-components.lock",
       "writer": "runner.capture_volume_components / _run_volume_components_locked",
       "cadence": "every capture-close tick from 18:00 and manual refusals/outcomes",
       "size": "<2 KiB keys; empty lock file",
@@ -206,6 +207,14 @@
     "An operator run on the same day has its own run_id and is not counted by the daily ledger; Pantheon stores each row once.",
     "Collector packing must run for prune to remove anything; an unpacked bundle is never deleted."
   ],
+  "review_findings_2c2ef4e0": [
+    {"finding": "1 prune forgot a published bundle without manifest, next run removed it", "proof": ["a_published_bundle_without_its_manifest_is_kept_as_evidence"]},
+    {"finding": "2 pins read once per sweep", "proof": ["a_pin_written_between_two_deletes_keeps_the_rest", "a_run_file_pinned_while_its_partition_is_being_removed_stays"]},
+    {"finding": "3 paged replay after no match stopped at page one", "proof": ["a_paged_replay_after_no_match_stores_every_row"]},
+    {"finding": "4 recovery cleared a newer refusal; Retry-After counted from run start", "proof": ["recovery_does_not_clear_a_newer_refusal_and_counts_from_its_arrival"]},
+    {"finding": "5 last attempt could not recover without a request", "proof": ["the_last_attempt_is_recovered_without_a_request", "a_publish_cut_off_on_the_last_tick_is_indexed_the_next_day"]},
+    {"finding": "6 per date and per day budgets", "proof": ["one_trade_date_has_one_byte_cap_across_runs", "manual_and_scheduled_runs_share_one_daily_request_cap"]}
+  ],
   "review_findings_b66272b6": [
     {"finding": "1 diff budget / budgets", "fix": "evidence compacted under 400 added lines; per-writer budgets kept in proposed_manifest_entries", "proof": ["scripts/git/diff_budget.py --base origin/dev exit 0"]},
     {"finding": "2 recovery and publish locked separately", "fix": "one critical section; recovery verifies every item and keeps damaged bundles", "proof": ["a_second_tick_cannot_start_between_recovery_and_publish", "recovery_checks_every_row_and_keeps_the_damaged_bundle", "a_manual_run_cannot_take_the_daily_run_id"]},
@@ -217,14 +226,9 @@
     {"finding": "CI 193c0be0 acceptance/test_retention_dry_run.py lines 91 and 96", "fix": "probe checks and reports volume_components like the other stores (GET only); the sweeper no longer reports an empty component store as blocked when the 1-minute store is unreadable, a non-empty one still is", "proof": ["an_empty_store_is_not_blocked_by_a_missing_minute_store", "missing_protection_information_deletes_nothing", "acceptance/test_retention_dry_run.py"]}
   ],
   "verification": {
-    "head_tested": "merge e2ed80b6c3 (origin/dev 9a8d2ecedc) + the probe fix commit",
+    "head_tested": "2c2ef4e0cc plus the review fix commit",
     "results": [
-      "pytest -q acceptance/test_retention_dry_run.py services/source_ingestion/tests/test_intraday_volume_retention.py: 62 passed",
-      "pytest -q deploy/collector/tests/test_intraday_volume_components*.py services/source_ingestion/tests/test_intraday_volume_bounds.py services/source_ingestion/tests/test_intraday_volume_basis.py: 174 passed",
-      "pytest -q services/source_ingestion/tests/test_retention.py (two batches, one batch exceeded 590s and is not counted): 35 passed, 1 skipped",
-      "pytest -q acceptance/test_intraday_hosted.py acceptance/test_intraday_hosted_market_identity.py scripts/git/test_diff_budget.py: 416 passed, 2 subtests passed",
-      "python3 scripts/check_storage_manifest.py: exit 0",
-      "python3 scripts/git/diff_budget.py --base origin/dev: exit 0"
+      "VERIFY_PLACEHOLDER"
     ],
     "covered": "2330 and 0050 2026-12-22 pass, 5% missing bars fail, 2% tolerance, one-time re-judgement unchanged; offline only.",
     "hosted": "Not run. No hosted read or write, no live exchange request, no collector install."

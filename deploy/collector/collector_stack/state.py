@@ -303,6 +303,18 @@ class CollectorStateStore:
         return int((data.get("quotas", {}).get(quota_key) or {}).get(date_str) or 0)
 
     @_transaction
+    def reserve_daily_units(self, quota_key: str, date_str: str, units: int, cap: int) -> bool:
+        """Reserve ``units`` of one day's ``cap``. Only that day's count is kept, so the entry stays one line."""
+        data = self._load_all()
+        quotas = data.setdefault("quotas", {})
+        used = int((quotas.get(quota_key) or {}).get(date_str) or 0)
+        if used + units > cap:
+            return False
+        quotas[quota_key] = {date_str: used + units}
+        self._save_all(data)
+        return True
+
+    @_transaction
     def add_daily_quota_usage(self, quota_key: str, date_str: str, units: int) -> int:
         data = self._load_all()
         quotas = data.setdefault("quotas", {})

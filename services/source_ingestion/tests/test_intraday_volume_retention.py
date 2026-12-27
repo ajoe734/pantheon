@@ -402,17 +402,7 @@ def test_paged_delivery_seals_the_finished_cache(tmp_path, monkeypatch):
     assert result.complete and len(_stored(root)) == 8 and ret._sealed_bundle(cache)
 
 
-def test_refused_rows_are_replayed_and_later_prices_still_flow(tmp_path, monkeypatch):
-    root, host, adapter, cursor = _setup_after_price(tmp_path, monkeypatch)
-    monkeypatch.setattr(cb, "VOLUME_COMPONENTS_MAX_BUNDLES", 0)
-    refused = _deliver(adapter, root, cursor=cursor, run="components-1")
-    assert not refused.records and not refused.no_new_data and refused.next_cursor != cursor
-    assert refused.observed["health_state"] == "degraded"
-    idle = _deliver(adapter, root, cursor=refused.next_cursor, run="components-2")
-    assert not idle.no_new_data and idle.observed["health_state"] == "degraded"
-    assert idle.next_cursor == refused.next_cursor
-
-    # Publish a later price bundle while components capacity is still full: prices must still flow.
+def _publish_later_price(host: Path) -> str:
     bundle_mod, config_mod, reports_mod = _collector_modules()
     source = reports_mod.SOURCE
     policy = config_mod.load_collector_config(config_mod.DEFAULT_POLICY_PATH, env={}).get_source(source)
@@ -427,6 +417,21 @@ def test_refused_rows_are_replayed_and_later_prices_still_flow(tmp_path, monkeyp
         policy=policy, run_id=later_price_run,
         items=spider.collect(dates=(reports_mod.DAY,), fetched_at=later_price_at),
         started_at=later_price_at, finished_at=later_price_at, status="complete")
+    return later_price_run
+
+
+def test_refused_rows_are_replayed_and_later_prices_still_flow(tmp_path, monkeypatch):
+    root, host, adapter, cursor = _setup_after_price(tmp_path, monkeypatch)
+    monkeypatch.setattr(cb, "VOLUME_COMPONENTS_MAX_BUNDLES", 0)
+    refused = _deliver(adapter, root, cursor=cursor, run="components-1")
+    assert not refused.records and not refused.no_new_data and refused.next_cursor != cursor
+    assert refused.observed["health_state"] == "degraded"
+    idle = _deliver(adapter, root, cursor=refused.next_cursor, run="components-2")
+    assert not idle.no_new_data and idle.observed["health_state"] == "degraded"
+    assert idle.next_cursor == refused.next_cursor
+
+    # Publish a later price bundle while components capacity is still full: prices must still flow.
+    later_price_run = _publish_later_price(host)
     later_price = _deliver(adapter, root, cursor=idle.next_cursor, run="price-2")
     assert later_price.records and later_price.next_cursor.endswith(later_price_run)
     assert later_price.observed["health_state"] == "degraded"
@@ -491,9 +496,9 @@ def test_two_independent_sweeper_instances_do_not_overlap(env, monkeypatch):
     nested: list[dict] = []
     real_remove = ret._remove_copy
 
-    def during_remove(path):
+    def during_remove(path, *args):
         nested.append(second.run())
-        real_remove(path)
+        return real_remove(path, *args)
 
     monkeypatch.setattr(ret, "_remove_copy", during_remove)
     out = first.run()
@@ -509,3 +514,75 @@ def test_unexpired_pruning_leftover_is_not_deleted(env):
     out = env.run()
     assert out["deleted_partitions"] == 0
     assert all(p.exists() for p in leftovers)
+
+
+@pytest.mark.parametrize("pin", ["run_id", "date", "unresolved"])
+@pytest.mark.parametrize("interrupted", [False, True])
+def test_a_pin_written_between_two_deletes_keeps_the_rest(env, monkeypatch, pin, interrupted):
+    paths = _run_files(env.root, OLD)
+    if interrupted:
+        paths = [p.rename(p.with_name(f".pruning-{p.name}")) for p in paths]
+    remove = ret._remove_copy
+
+    def then_pin(path, *args):
+        removed = remove(path, *args)
+        if pin == "unresolved":
+            (env.evidence / "pin.json").write_text("{")
+        else:
+            env.pin(**({"ingest_run_id": "ingest-1"} if pin == "run_id" else {"trade_date": OLD}))
+        return removed
+
+    monkeypatch.setattr(ret, "_remove_copy", then_pin)
+    out = env.run()
+    assert sum(p.exists() for p in paths) == 1
+    assert out["blocked"].startswith("pins_unresolved") if pin == "unresolved" else out["kept_at_delete"] == 1
+
+
+def test_a_run_file_pinned_while_its_partition_is_being_removed_stays(env, monkeypatch):
+    partition = _run_files(env.root, OLD)[0]
+    (partition / "ingest-2.jsonl").write_text('{"a": 1}\n', encoding="utf-8")
+    unlink = Path.unlink
+
+    def then_pin(self, *args, **kwargs):
+        unlink(self, *args, **kwargs)
+        if self.name.startswith("ingest-"):
+            env.pin(ingest_run_id="ingest-2" if self.name.startswith("ingest-1") else "ingest-1")
+
+    monkeypatch.setattr(Path, "unlink", then_pin)
+    env.run()
+    assert len([p for p in env.root.rglob("ingest-*") if p.parent.name.endswith(f"date={OLD}")]) >= 1
+
+
+@pytest.mark.parametrize("later_price", [False, True])
+def test_a_paged_replay_after_no_match_stores_every_row(tmp_path, monkeypatch, later_price):
+    root, host, adapter, cursor = _setup_after_price(tmp_path, monkeypatch, "9999")
+    cursor = _deliver(adapter, root, cursor=cursor, run="components-1").next_cursor
+    monkeypatch.setenv("SOURCE_INGEST_ACTIVE_PAPER_SYMBOLS", "2330.TWSE,0050.TWSE")
+
+    def page(n: int):
+        nonlocal adapter
+        adapter = _adapter(host, root)  # a restarted process
+        with deferred_collector_acknowledgement():
+            result = adapter.pull(cursor=cursor, max_records=3)
+        if result.records:
+            MarketDataStorageWriter(root).write_run(
+                result=SimpleNamespace(records=result.records, run=SimpleNamespace(ingest_run_id=f"replay-{n}")),
+                connector=adapter.connector())
+        result.delivery.acknowledge()
+        return result
+
+    first = page(0)
+    assert len(first.records) == 3 and not first.complete and first.next_cursor == cursor
+    assert not ret._sealed_bundle(_cache_dirs(root)[0])
+    if later_price:
+        _publish_later_price(host)
+        price = page(1)
+        assert price.records and price.next_cursor != cursor
+        assert price.observed["health_state"] == "degraded"
+        cursor = price.next_cursor
+    second = page(2)
+    assert len(second.records) == 3 and not ret._sealed_bundle(_cache_dirs(root)[0])
+    third = page(3)
+    assert len(third.records) == 2 and len(_stored(root)) == 8 and ret._sealed_bundle(_cache_dirs(root)[0])
+    settled = page(4)
+    assert not settled.records and settled.no_new_data and settled.observed["health_state"] == "healthy"
