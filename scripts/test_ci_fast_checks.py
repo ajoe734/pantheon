@@ -675,3 +675,292 @@ def test_prepare_dispatch_merge_passes_when_dev_updates_only_non_workflow_files_
     assert pinned2["merged"] is True
     assert pinned2["workflow_blob"] == expected_pr2_blob
     assert (work / "other.py").read_text(encoding="utf-8") == "y = 99\n"
+
+
+def test_unique_key_safe_loader_supports_compose_merges_overrides_and_tags() -> None:
+    sample = (
+        "x-base: &base\n"
+        "  a: base-a\n"
+        "  b: base-b\n"
+        "x-extra: &extra\n"
+        "  b: extra-b\n"
+        "  c: extra-c\n"
+        "x-parent: &parent\n"
+        "  <<: *base\n"
+        "  d: parent-d\n"
+        "services:\n"
+        "  single:\n"
+        "    <<: *base\n"
+        "    a: child-a\n"
+        "  seq:\n"
+        "    <<: [*base, *extra]\n"
+        "    a: seq-a\n"
+        "  nested:\n"
+        "    <<: *parent\n"
+        "    d: child-d\n"
+        "  tagged:\n"
+        "    ports: !override\n"
+        "      - '8080:8080'\n"
+        "    env: !override\n"
+        "      <<: *base\n"
+        "      a: override-a\n"
+        "    scalar: !override foo\n"
+        "    reset_list: !reset []\n"
+        "    reset_map: !reset {}\n"
+        "    reset_null: !reset null\n"
+    )
+    loaded = yaml.load(sample, Loader=fast.UniqueKeySafeLoader)  # noqa: S506
+    assert loaded["services"]["single"] == {"a": "child-a", "b": "base-b"}
+    assert loaded["services"]["seq"] == {"a": "seq-a", "b": "base-b", "c": "extra-c"}
+    assert loaded["services"]["nested"] == {"a": "base-a", "b": "base-b", "d": "child-d"}
+    assert loaded["services"]["tagged"]["ports"] == ["8080:8080"]
+    assert loaded["services"]["tagged"]["env"] == {"a": "override-a", "b": "base-b"}
+    assert loaded["services"]["tagged"]["scalar"] == "foo"
+    assert loaded["services"]["tagged"]["reset_list"] == []
+    assert loaded["services"]["tagged"]["reset_map"] == {}
+    assert loaded["services"]["tagged"]["reset_null"] == "null"
+
+
+def test_fast_checks_validates_all_yaml_documents_in_stream(tmp_path: Path) -> None:
+    _, work = _init_repo_with_origin(tmp_path)
+    _git(work, "checkout", "-b", "task/MULTIDOC-1")
+    (work / "valid_multi.yml").write_text("---\na: 1\n---\na: 2\nb: 3\n", encoding="utf-8")
+    _git(work, "add", "valid_multi.yml")
+    _git(work, "commit", "-m", "valid multi-doc yaml")
+    report = fast.run_fast_checks(root=work, base_ref="dev", head_sha="HEAD")
+    assert report["ok"] is True, report
+
+    (work / "bad_multi.yml").write_text("---\na: 1\n---\nb: 1\nb: 2\n", encoding="utf-8")
+    _git(work, "add", "bad_multi.yml")
+    _git(work, "commit", "-m", "dup key in second yaml doc")
+    bad_report = fast.run_fast_checks(root=work, base_ref="dev", head_sha="HEAD")
+    assert bad_report["ok"] is False
+    assert any("duplicate key" in err and "bad_multi.yml" in err for err in bad_report["errors"]), bad_report
+
+
+@pytest.mark.parametrize(
+    ("label", "content", "expected_snippet"),
+    [
+        (
+            "explicit_dup_with_merge",
+            "x-base: &base\n  a: 1\nchild:\n  <<: *base\n  b: 2\n  b: 3\n",
+            "duplicate key",
+        ),
+        (
+            "dup_inside_anchor",
+            "x-base: &base\n  a: 1\n  a: 2\nchild:\n  <<: *base\n",
+            "duplicate key",
+        ),
+        (
+            "dup_merge_key",
+            "x-a: &a\n  a: 1\nx-b: &b\n  b: 2\nchild:\n  <<: *a\n  <<: *b\n",
+            "duplicate key '<<'",
+        ),
+        (
+            "dup_inside_override_map",
+            "svc:\n  env: !override\n    FOO: 1\n    FOO: 2\n",
+            "duplicate key",
+        ),
+        (
+            "dup_inside_override_seq_map",
+            "svc:\n  items: !override\n    - name: a\n      name: b\n",
+            "duplicate key",
+        ),
+        (
+            "invalid_merge_scalar",
+            "child:\n  <<: 123\n",
+            "expected a mapping or list of mappings",
+        ),
+        (
+            "invalid_merge_seq_item",
+            "child:\n  <<: [123]\n",
+            "expected a mapping for merging",
+        ),
+        (
+            "unknown_tag",
+            "foo: !bogus bar\n",
+            "could not determine a constructor",
+        ),
+        (
+            "unhashable_key",
+            "[1, 2]: value\n",
+            "unhashable key",
+        ),
+        (
+            "bad_syntax",
+            "a: [1, 2\n",
+            "yaml error",
+        ),
+        (
+            "undefined_alias",
+            "child:\n  <<: *missing\n",
+            "found undefined alias",
+        ),
+    ],
+)
+def test_fast_checks_rejects_invalid_compose_yaml_constructs(
+    tmp_path: Path,
+    label: str,
+    content: str,
+    expected_snippet: str,
+) -> None:
+    _, work = _init_repo_with_origin(tmp_path)
+    _git(work, "checkout", "-b", f"task/BAD-YAML-{label}")
+    filename = f"{label}.yml"
+    (work / filename).write_text(content, encoding="utf-8")
+    _git(work, "add", filename)
+    _git(work, "commit", "-m", f"add invalid yaml {label}")
+
+    report = fast.run_fast_checks(root=work, base_ref="dev", head_sha="HEAD")
+    assert report["ok"] is False, report
+    assert any(expected_snippet in err for err in report["errors"]), report
+
+
+def test_fast_checks_cli_accepts_comment_only_edits_on_all_six_compose_files(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    compose_files = [
+        "docker-compose.yml",
+        "docker-compose.exec.yml",
+        "deploy/production/docker-compose.prod-control.yml",
+        "deploy/staging/docker-compose.staging.yml",
+        "docker-compose.control.yml",
+        "docker-compose.staging-full.yml",
+    ]
+    _, work = _init_repo_with_origin(tmp_path)
+    for rel in compose_files:
+        dest = work / rel
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        dest.write_text((ROOT / rel).read_text(encoding="utf-8"), encoding="utf-8")
+    _git(work, "add", *compose_files)
+    _git(work, "commit", "-m", "add compose files")
+    dev_tip = _git(work, "rev-parse", "HEAD")
+    _git(work, "push", "origin", "dev")
+
+    _git(work, "checkout", "-b", "task/COMPOSE-COMMENTS")
+    for rel in compose_files:
+        dest = work / rel
+        dest.write_text(
+            dest.read_text(encoding="utf-8") + "\n# fast-check regression comment\n",
+            encoding="utf-8",
+        )
+    _git(work, "add", *compose_files)
+    _git(work, "commit", "-m", "append comment to compose files")
+    pr_head = _git(work, "rev-parse", "HEAD")
+
+    _git(work, "checkout", "--detach", dev_tip)
+    _git(work, "merge", "--no-ff", "--no-edit", "-m", "synthetic pr merge", pr_head)
+
+    exit_code = fast.main(
+        [
+            "check",
+            "--repo-root",
+            str(work),
+            "--head-sha",
+            "HEAD",
+            "--pr-head-sha",
+            pr_head,
+            "--base-ref",
+            "dev",
+        ]
+    )
+    out = capsys.readouterr().out
+    report = json.loads(out)
+    assert exit_code == 0, report
+    assert report["ok"] is True, report
+    assert report["errors"] == []
+    assert report["counts"] == {"python": 0, "yaml": 6, "json": 0, "shell": 0, "skipped": 0}
+    assert set(report["checked_files"]) == set(compose_files)
+
+
+def test_fast_checks_cli_handles_non_ascii_and_quoted_paths_with_quotepath_true(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    _, work = _init_repo_with_origin(tmp_path)
+    _git(work, "config", "core.quotepath", "true")
+
+    obsolete_path = work / "scripts" / "舊檔.py"
+    obsolete_path.parent.mkdir(parents=True, exist_ok=True)
+    obsolete_path.write_text("VALUE = 1\n", encoding="utf-8")
+    _git(work, "add", "-A")
+    _git(work, "commit", "-m", "add obsolete non-ascii file")
+    dev_tip = _git(work, "rev-parse", "HEAD")
+    _git(work, "push", "origin", "dev")
+
+    # Invalid non-ASCII Python file in a two-parent merge commit must fail CLI.
+    _git(work, "checkout", "-b", "task/UNICODE-BAD", dev_tip)
+    bad_rel = "scripts/測試.py"
+    (work / bad_rel).write_text("def broken(:\n    pass\n", encoding="utf-8")
+    _git(work, "add", "-A")
+    _git(work, "commit", "-m", "add broken non-ascii python")
+    bad_pr_head = _git(work, "rev-parse", "HEAD")
+
+    _git(work, "checkout", "--detach", dev_tip)
+    _git(work, "merge", "--no-ff", "--no-edit", "-m", "merge broken unicode pr", bad_pr_head)
+
+    bad_exit = fast.main(
+        [
+            "check",
+            "--repo-root",
+            str(work),
+            "--head-sha",
+            "HEAD",
+            "--pr-head-sha",
+            bad_pr_head,
+            "--base-ref",
+            "dev",
+        ]
+    )
+    bad_report = json.loads(capsys.readouterr().out)
+    assert bad_exit == 1, bad_report
+    assert bad_report["ok"] is False
+    assert bad_report["checked_files"] == [bad_rel]
+    assert bad_report["counts"] == {"python": 1, "yaml": 0, "json": 0, "shell": 0, "skipped": 0}
+    assert any("python syntax error" in err and bad_rel in err for err in bad_report["errors"]), bad_report
+
+    # Valid non-ASCII, Compose YAML, and quoted/spaced paths + deleted non-ASCII file.
+    _git(work, "checkout", "-b", "task/UNICODE-OK", dev_tip)
+    ok_py = "scripts/測試.py"
+    ok_yml = "configs/設定.yml"
+    ok_quoted = 'scripts/my "quoted" test.py'
+    (work / ok_py).write_text("def ok() -> int:\n    return 1\n", encoding="utf-8")
+    (work / ok_yml).parent.mkdir(parents=True, exist_ok=True)
+    (work / ok_yml).write_text(
+        "x-base: &base\n"
+        "  a: 1\n"
+        "svc:\n"
+        "  <<: *base\n"
+        "  ports: !override\n"
+        "    - '8080:8080'\n",
+        encoding="utf-8",
+    )
+    (work / ok_quoted).write_text("X = 'ok'\n", encoding="utf-8")
+    (work / "scripts" / "舊檔.py").unlink()
+    _git(work, "add", "-A")
+    _git(work, "commit", "-m", "add valid unicode and quoted files")
+    ok_pr_head = _git(work, "rev-parse", "HEAD")
+
+    _git(work, "checkout", "--detach", dev_tip)
+    _git(work, "merge", "--no-ff", "--no-edit", "-m", "merge valid unicode pr", ok_pr_head)
+
+    ok_exit = fast.main(
+        [
+            "check",
+            "--repo-root",
+            str(work),
+            "--head-sha",
+            "HEAD",
+            "--pr-head-sha",
+            ok_pr_head,
+            "--base-ref",
+            "dev",
+        ]
+    )
+    ok_report = json.loads(capsys.readouterr().out)
+    assert ok_exit == 0, ok_report
+    assert ok_report["ok"] is True
+    assert ok_report["errors"] == []
+    assert ok_report["counts"] == {"python": 2, "yaml": 1, "json": 0, "shell": 0, "skipped": 0}
+    assert set(ok_report["checked_files"]) == {ok_py, ok_yml, ok_quoted}

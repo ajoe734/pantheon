@@ -32,41 +32,118 @@ VALID_WORKFLOW_MODES = frozenset({"100644", "100755"})
 
 
 class UniqueKeySafeLoader(yaml.SafeLoader):
-    """Reject duplicate mapping keys just as GitHub Actions does."""
+    """Reject duplicate explicit mapping keys while supporting Compose merges."""
 
+    def __init__(self, stream: Any) -> None:
+        super().__init__(stream)
+        self._active_merge_nodes: set[int] = set()
 
-def _construct_unique_mapping(
-    loader: UniqueKeySafeLoader,
-    node: yaml.nodes.MappingNode,
-    deep: bool = False,
-) -> dict[Any, Any]:
-    mapping: dict[Any, Any] = {}
-    for key_node, value_node in node.value:
-        key = loader.construct_object(key_node, deep=deep)
-        try:
-            seen = key in mapping
-        except TypeError as exc:
+    def construct_mapping(
+        self,
+        node: yaml.nodes.MappingNode,
+        deep: bool = False,
+    ) -> dict[Any, Any]:
+        if not isinstance(node, yaml.nodes.MappingNode):
             raise yaml.constructor.ConstructorError(
-                "while constructing a mapping",
+                None,
+                None,
+                f"expected a mapping node, but found {node.id}",
                 node.start_mark,
-                f"unhashable key: {key!r}",
-                key_node.start_mark,
-            ) from exc
-        if seen:
-            raise yaml.constructor.ConstructorError(
-                "while constructing a mapping",
-                node.start_mark,
-                f"duplicate key {key!r}",
-                key_node.start_mark,
             )
-        mapping[key] = loader.construct_object(value_node, deep=deep)
-    return mapping
+        merged: dict[Any, Any] = {}
+        explicit: dict[Any, Any] = {}
+        seen_merge_key = False
+        for key_node, value_node in node.value:
+            if key_node.tag == "tag:yaml.org,2002:merge":
+                if seen_merge_key:
+                    raise yaml.constructor.ConstructorError(
+                        "while constructing a mapping",
+                        node.start_mark,
+                        "duplicate key '<<'",
+                        key_node.start_mark,
+                    )
+                seen_merge_key = True
+                if isinstance(value_node, yaml.nodes.MappingNode):
+                    merge_nodes = [value_node]
+                elif isinstance(value_node, yaml.nodes.SequenceNode):
+                    merge_nodes = []
+                    for subnode in value_node.value:
+                        if not isinstance(subnode, yaml.nodes.MappingNode):
+                            raise yaml.constructor.ConstructorError(
+                                "while constructing a mapping",
+                                node.start_mark,
+                                f"expected a mapping for merging, but found {subnode.id}",
+                                subnode.start_mark,
+                            )
+                        merge_nodes.append(subnode)
+                else:
+                    raise yaml.constructor.ConstructorError(
+                        "while constructing a mapping",
+                        node.start_mark,
+                        f"expected a mapping or list of mappings for merging, but found {value_node.id}",
+                        value_node.start_mark,
+                    )
+                for merge_node in merge_nodes:
+                    node_id = id(merge_node)
+                    if node_id in self._active_merge_nodes:
+                        raise yaml.constructor.ConstructorError(
+                            "while constructing a mapping",
+                            node.start_mark,
+                            "recursive merge mapping",
+                            merge_node.start_mark,
+                        )
+                    self._active_merge_nodes.add(node_id)
+                    try:
+                        merge_map = self.construct_mapping(merge_node, deep=deep)
+                    finally:
+                        self._active_merge_nodes.discard(node_id)
+                    for m_key, m_val in merge_map.items():
+                        merged.setdefault(m_key, m_val)
+                continue
+            if key_node.tag == "tag:yaml.org,2002:value":
+                key_node.tag = "tag:yaml.org,2002:str"
+            key = self.construct_object(key_node, deep=deep)
+            try:
+                seen = key in explicit
+            except TypeError as exc:
+                raise yaml.constructor.ConstructorError(
+                    "while constructing a mapping",
+                    node.start_mark,
+                    f"unhashable key: {key!r}",
+                    key_node.start_mark,
+                ) from exc
+            if seen:
+                raise yaml.constructor.ConstructorError(
+                    "while constructing a mapping",
+                    node.start_mark,
+                    f"duplicate key {key!r}",
+                    key_node.start_mark,
+                )
+            explicit[key] = self.construct_object(value_node, deep=deep)
+        merged.update(explicit)
+        return merged
 
 
-UniqueKeySafeLoader.add_constructor(
-    yaml.resolver.BaseResolver.DEFAULT_MAPPING_TAG,
-    _construct_unique_mapping,
-)
+def _construct_compose_tag(
+    loader: UniqueKeySafeLoader,
+    node: yaml.nodes.Node,
+) -> Any:
+    if isinstance(node, yaml.nodes.SequenceNode):
+        return loader.construct_sequence(node, deep=True)
+    if isinstance(node, yaml.nodes.MappingNode):
+        return loader.construct_mapping(node, deep=True)
+    if isinstance(node, yaml.nodes.ScalarNode):
+        return loader.construct_scalar(node)
+    raise yaml.constructor.ConstructorError(
+        "while constructing compose tag",
+        node.start_mark,
+        f"unsupported node {node.id}",
+        node.start_mark,
+    )
+
+
+UniqueKeySafeLoader.add_constructor("!override", _construct_compose_tag)
+UniqueKeySafeLoader.add_constructor("!reset", _construct_compose_tag)
 
 
 def _git(root: Path, *args: str, check: bool = True) -> subprocess.CompletedProcess[str]:
@@ -183,20 +260,37 @@ def resolve_changed_files(
     else:
         return [], "none"
 
-    rows = _git(
-        root,
-        "diff",
-        "--name-status",
-        "--no-renames",
-        *diff_args,
-    ).stdout.splitlines()
+    raw_diff = subprocess.run(
+        ["git", "-C", str(root), "diff", "--name-status", "--no-renames", "-z", *diff_args],
+        capture_output=True,
+        check=False,
+    )
+    if raw_diff.returncode != 0:
+        detail = (raw_diff.stderr or raw_diff.stdout).decode("utf-8", errors="replace").strip()
+        raise RuntimeError(f"git diff --name-status --no-renames -z: {detail}")
+    tokens = [tok.decode("utf-8", errors="surrogateescape") for tok in raw_diff.stdout.split(b"\x00")]
+    if tokens and tokens[-1] == "":
+        tokens.pop()
     changed: list[str] = []
-    for row in rows:
-        if not row or "\t" not in row:
+    idx = 0
+    while idx < len(tokens):
+        status = tokens[idx]
+        idx += 1
+        if not status:
             continue
-        status, rel_path = row.split("\t", 1)
-        if status.startswith(("A", "M")):
+        if status.startswith(("R", "C")):
+            if idx + 1 >= len(tokens):
+                break
+            rel_path = tokens[idx + 1]
+            idx += 2
             changed.append(rel_path)
+        else:
+            if idx >= len(tokens):
+                break
+            rel_path = tokens[idx]
+            idx += 1
+            if status.startswith(("A", "M", "T")):
+                changed.append(rel_path)
     return sorted(dict.fromkeys(changed)), spec
 
 
@@ -212,7 +306,7 @@ def _check_python(path: Path, rel_path: str) -> str | None:
 def _check_yaml(path: Path, rel_path: str) -> str | None:
     try:
         source = path.read_text(encoding="utf-8")
-        yaml.load(source, Loader=UniqueKeySafeLoader)  # noqa: S506
+        list(yaml.load_all(source, Loader=UniqueKeySafeLoader))  # noqa: S506
     except (OSError, UnicodeDecodeError, yaml.YAMLError) as exc:
         return f"yaml error in {rel_path}: {exc}"
     return None
