@@ -1,6 +1,8 @@
 """Read fresh Alpha owner evidence through Research, the board and the export check."""
+from http.client import HTTPResponse, IncompleteRead
+import io
 import json
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 from urllib.parse import urlsplit
 
 from fastapi import FastAPI
@@ -9,7 +11,8 @@ import pytest
 
 from scripts.verify_research_alpha_owner_reads import Check
 from services.control_plane.bff.console_gap.alpha_factory import create_alpha_factory_router
-from services.registry.service import _strategy_spec_checksum
+from services.registry.models import RegistryEntry
+from services.registry.service import _strategy_spec_checksum, get_registry_service
 from services.research.alpha_replication.test_revalidation_worker import (
     _queue_payload, _registry_entry, _strategy_spec, _worker,
 )
@@ -92,9 +95,10 @@ def produce_experiment(tmp_path, monkeypatch, *, reject=False):
         strategy_id=spec["strategy_id"], symbols=["2330"])
     spec["backtest_dataset"] = dataset
     payload["checksum"] = _strategy_spec_checksum(spec)
-    entry = dict(_registry_entry(payload, spec), owner_tenant=TENANT)
+    entry = dict(_registry_entry(payload, spec), owner_tenant=TENANT,
+                 storage_ref={"backend": "inline", "path": "$.entry.metadata.strategy_spec"})
+    get_registry_service().store.put(RegistryEntry.from_dict(entry))
     monkeypatch.setattr(worker, "_fetch_strategy_spec_entry", lambda _: entry)
-    monkeypatch.setattr(env.research, "_retrain_call", lambda **kw: {"entry": entry})
 
     def protocol(*, strategy_artifact, dataset, run_id):
         evaluation = _governed_passing_evaluation_for_artifact(strategy_artifact, dataset, run_id=run_id)
@@ -118,8 +122,47 @@ def produce_experiment(tmp_path, monkeypatch, *, reject=False):
 @pytest.mark.parametrize("reject", [False, True])
 def test_worker_authority_to_board_and_export(tmp_path, monkeypatch, reject):
     env = produce_experiment(tmp_path, monkeypatch, reject=reject)
+    monkeypatch.setattr(env.research, "_retrain_call", env.owner_call)
     row, = check_alpha(env.research_client, env.registry_headers(TENANT), passes=int(not reject))
     assert row["queue_status"] == ("rejected" if reject else "completed")
+
+
+def test_truncated_registry_read_withholds_only_alpha_proof(tmp_path, monkeypatch):
+    env = produce_experiment(tmp_path, monkeypatch)
+    headers = env.registry_headers(TENANT)
+    path = "/api/registry/strategy-specs/" + _queue_payload()["strategy_spec_id"]
+    monkeypatch.setenv("PANTHEON_REGISTRY_URL", "http://registry.test")
+    monkeypatch.delenv("RESEARCH_REGISTRY_SERVICE_TOKEN_FILE", raising=False)
+    monkeypatch.setenv("RESEARCH_REGISTRY_SERVICE_TOKEN", headers["Authorization"])
+
+    def registry_response(request, *, timeout):
+        assert request.get_method() == "GET" and request.full_url == "http://registry.test" + path
+        assert 0 < timeout <= 1
+        result = env.registry_client.get(path, headers=dict(request.header_items()))
+        assert result.status_code == 200
+        body = result.content
+        # Let the real HTTPResponse.read detect EOF before the declared length.
+        framing = f"HTTP/1.1 200 OK\r\nContent-Length: {len(body)}\r\n\r\n".encode()
+        sock = Mock()
+        sock.makefile.return_value = io.BytesIO(framing + (body[:-5] if truncate else body))
+        response = HTTPResponse(sock)
+        response.begin()
+        return response
+
+    truncate = False
+    with patch("urllib.request.urlopen", side_effect=registry_response) as opened:
+        proven, = check_alpha(env.research_client, headers, passes=1)
+        truncate = True
+        opened.reset_mock()
+        unproven, = check_alpha(env.research_client, headers, passes=0, documents=1)
+        assert opened.call_count == 2  # One GET each for the owner capture and board.
+        assert unproven == {k: v for k, v in proven.items() if k != "replication_gate"}
+        with pytest.raises(IncompleteRead):
+            env.research._retrain_call(
+                step="family_state", service="registry", method="GET", tenant_id=TENANT,
+                token_variable="RESEARCH_REGISTRY_SERVICE_TOKEN", timeout=1,
+                url="http://registry.test" + path,
+            )
 
 
 def test_wrong_identity_or_incomplete_proof_cannot_be_replayed(tmp_path, monkeypatch):
@@ -139,7 +182,10 @@ def test_wrong_identity_or_incomplete_proof_cannot_be_replayed(tmp_path, monkeyp
     meta = inner["metadata"]
     gate = meta["replication_gate"]
     details = next(r for r in gate["results"] if r["criterion_id"] == "real_backtest_validation")
-    registry = module._retrain_call()["entry"]
+    registry = env.registry_client.get(
+        "/api/registry/strategy-specs/" + queue["strategy_spec_id"], headers=headers
+    ).json()["entry"]
+    monkeypatch.setattr(module, "_retrain_call", lambda **kw: {"entry": registry})
 
     def refused(label):
         response = env.research_client.get(ENTRIES, headers=headers)

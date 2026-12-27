@@ -6,6 +6,7 @@ import copy
 import asyncio
 import hashlib
 import heapq
+import http.client
 import json
 import json as _json
 import logging
@@ -1370,7 +1371,7 @@ def _alpha_registry_reader(tenant_id):
                 token_variable="RESEARCH_REGISTRY_SERVICE_TOKEN", timeout=min(remaining, 1.0),
                 url=f"{base}/api/registry/{resource}/{urllib.parse.quote(registry_id, safe='')}",
             )
-        except (_RetrainFailure, _OwnerRejection):
+        except (_RetrainFailure, _OwnerRejection, http.client.IncompleteRead):
             return {}
         return view.get("entry") if isinstance(view, dict) else {}
 
