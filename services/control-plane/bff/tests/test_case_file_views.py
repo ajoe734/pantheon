@@ -1502,8 +1502,19 @@ def test_no_action_reason_subject_ref_attribution_and_peer_rules(seeded, tmp_pat
     extra_items = [
         _meeting_result_item(t_self_mt2, subject_ref="persona:persona-a", meeting_type="MT-2",
                              subject_fields_extra={"owner": "persona-a", "assignee_kind": "persona"}),
-        _meeting_result_item(t_human_mt2, subject_ref="persona:persona-a", meeting_type="MT-2",
-                             subject_fields_extra={"owner": "operator-1", "assignee_kind": "human"}),
+        _meeting_result_item(t_human_mt2, accepted=True, review_status="accepted",
+                             subject_ref="persona:persona-a", meeting_type="MT-2",
+                             subject_fields_extra={
+                                 "owner": "operator-1",
+                                 "assignee": "operator-1",
+                                 "assignee_kind": "human",
+                                 "review_decision": {
+                                     "decision": "accept",
+                                     "reviewed_by": "consultation-svc",
+                                     "reason": "Signed report checked",
+                                     "review_source": "mtg-next-mt2",
+                                 },
+                             }),
         _meeting_result_item(t_peer_personal, subject_ref="persona:persona-a", meeting_type="MT-2",
                              subject_fields_extra={"owner": "persona-b", "assignee_kind": "persona"}),
         _meeting_result_item(t_foreign_personal, subject_ref="persona:persona-b", meeting_type="MT-2",
@@ -1541,6 +1552,178 @@ def test_no_action_reason_subject_ref_attribution_and_peer_rules(seeded, tmp_pat
     for idx in range(2, len(edge_decisions)):
         assert "reason" not in got_edge[idx], (idx, got_edge[idx])
         assert edge_decisions[idx]["reason"] not in view_text
+
+
+def test_no_action_reason_round3_codex_regressions(stack, tmp_path, monkeypatch):
+    from services.persona.persona_cycle_controller import _action_case_file
+
+    def obs_row(
+        n: int,
+        *,
+        owner: str = "persona-a",
+        assignee: str | None = None,
+        subject_ref: str = "pool:persona-a",
+        meeting_type: str = "MT-1",
+        assignee_kind: str = "persona",
+        state: str = "submitted",
+        review_decision: dict | None = None,
+    ) -> dict:
+        tid = f"rt-action-{n}" + ("0" * 31)
+        row = {
+            "ticket_id": tid,
+            "state": state,
+            "accepted": state == "accepted",
+            "revision": 5 if state == "submitted" else 6,
+            "owner": owner,
+            "assignee": owner if assignee is None else assignee,
+            "assignee_kind": assignee_kind,
+            "subject_ref": subject_ref,
+            "meeting_id": f"mtg-day-{n}",
+            "meeting_type": meeting_type,
+            "acceptance_criterion": "Compare both periods",
+            "deliverable": "Document both observations",
+            "evidence_refs": [{
+                "kind": "research_note",
+                "artifact_id": f"note-{n}",
+                "checksum": "d" * 64,
+                "excerpt": "Owner submitted text",
+            }],
+        }
+        if review_decision is not None:
+            row["review_decision"] = review_decision
+        return row
+
+    def key(n: int) -> str:
+        return f"facts:meeting_action_result:{'rt-action-' + str(n) + ('0' * 31)}"
+
+    def build_case(rows: list[dict]) -> dict:
+        return _action_case_file(
+            {"subject": {"tenant_id": TENANT, "persona_id": "persona-a", "decision_type": "research_demand"},
+             "groups": {"facts": {"status": "ok", "items": []}},
+             "budgets": {}},
+            {"meeting_actions": {"verified_results": rows}},
+        )
+
+    def rehash_replace(case: dict, *, facts_mod=None, evidence_item: dict | None = None) -> dict:
+        updated = copy.deepcopy(case)
+        if facts_mod is not None:
+            facts_mod(updated["groups"]["facts"]["items"])
+        if evidence_item is not None:
+            updated["groups"]["evidence"] = {
+                "status": "ok", "reason": None, "items": [copy.deepcopy(evidence_item)],
+                "unavailable": [], "truncated": False,
+            }
+        body = {k: v for k, v in updated.items() if k not in {"digest", "case_file_id"}}
+        digest = cf._digest(body)
+        return {"case_file_id": f"casefile-{digest[:24]}", "digest": digest, **body}
+
+    def read_view(case: dict, decisions: list[dict], pid: str):
+        pkt = packet_with(case, packet_id=pid, decisions=decisions)
+        client, _, _ = _compose_packet_app(tmp_path, monkeypatch, packets=(pkt,), store_name=f"{pid}-{uuid4()}.json")
+        resp = client.get(f"/bff/ooda/packets/{pid}", headers=headers())
+        assert resp.status_code == 200, (pid, resp.text)
+        return resp.json()["data"]["case_file_view"]
+
+    def ev_item(**over) -> dict:
+        base = {
+            "item_id": "evidence:search_excerpt:item2",
+            "group": "evidence",
+            "kind": "search_excerpt",
+            "source_owner": "search",
+            "source_id": "item2",
+            "excerpt": "Visible public excerpt",
+            "retrieval_mode": "hybrid",
+            "retrieval_score": 0.6,
+        }
+        base.update(over)
+        return base
+
+    base_two = build_case([obs_row(1), obs_row(2)])
+    valid_review = {
+        "decision": "accept",
+        "reviewed_by": "consultation-svc",
+        "reason": "Signed report verified",
+        "review_source": "mtg-next-mt2",
+    }
+
+    # Positive controls: pending Persona MT-2, accepted human MT-2 (via _action_case_file),
+    # and mixed citation with a visible general evidence excerpt.
+    ev_pos_case = rehash_replace(build_case([obs_row(1)]), evidence_item=ev_item())
+    ev_pos_view = read_view(ev_pos_case, [_bound_no_action(ev_pos_case, [key(1), "evidence:search_excerpt:item2"], "EV_POS_OK")], "r3-ev-pos")
+    assert ev_pos_view["decisions"][0]["reason"] == "EV_POS_OK"
+
+    human_ok_case = build_case([obs_row(
+        2, owner="operator-1", subject_ref="persona:persona-a", meeting_type="MT-2",
+        assignee_kind="human", state="accepted", review_decision=valid_review,
+    )])
+    human_ok_view = read_view(human_ok_case, [_bound_no_action(human_ok_case, [key(2)], "HUMAN_REAL_OK")], "r3-human-ok")
+    assert human_ok_view["decisions"][0]["reason"] == "HUMAN_REAL_OK"
+
+    # Finding 1: explicit private flags and missing/blank excerpts on facts & general items.
+    priv_cases = [
+        ("facts-priv-bool", rehash_replace(base_two, facts_mod=lambda xs: xs[1].update(private=True)), [key(1), key(2)], True),
+        ("facts-priv-single", rehash_replace(base_two, facts_mod=lambda xs: xs[1].update(private=True)), [key(2)], True),
+        ("facts-vis-priv", rehash_replace(base_two, facts_mod=lambda xs: xs[1].update(visibility="private")), [key(1), key(2)], True),
+        ("facts-sf-vis-priv", rehash_replace(base_two, facts_mod=lambda xs: xs[1]["subject_fields"].update(visibility="private")), [key(1), key(2)], True),
+        ("ev-vis-priv", rehash_replace(build_case([obs_row(1)]), evidence_item=ev_item(visibility="private")), [key(1), "evidence:search_excerpt:item2"], True),
+        ("ev-priv-bool", rehash_replace(build_case([obs_row(1)]), evidence_item=ev_item(private=True)), [key(1), "evidence:search_excerpt:item2"], True),
+        ("ev-no-excerpt", rehash_replace(build_case([obs_row(1)]), evidence_item={k: v for k, v in ev_item().items() if k != "excerpt"}), [key(1), "evidence:search_excerpt:item2"], False),
+        ("ev-empty-excerpt", rehash_replace(build_case([obs_row(1)]), evidence_item=ev_item(excerpt="")), [key(1), "evidence:search_excerpt:item2"], False),
+        ("ev-blank-excerpt", rehash_replace(build_case([obs_row(1)]), evidence_item=ev_item(excerpt="   ")), [key(1), "evidence:search_excerpt:item2"], False),
+        ("ev-none-excerpt", rehash_replace(build_case([obs_row(1)]), evidence_item=ev_item(excerpt=None)), [key(1), "evidence:search_excerpt:item2"], False),
+    ]
+    for name, case, cites, check_general_kept in priv_cases:
+        secret = f"SECRET_{name}"
+        view = read_view(case, [_bound_no_action(case, cites, secret)], f"r3-{name}")
+        got = view["decisions"][0]
+        assert got["status"] == "no_action" and got["cited_item_ids"] == cites, name
+        assert "reason" not in got and secret not in json.dumps(view, ensure_ascii=False), name
+        if check_general_kept:
+            all_ids = {i["item_id"] for g in view["case_files"][0]["groups"].values() for i in g["items"]}
+            assert cites[-1] in all_ids, (name, "general projection must remain unchanged")
+
+    # Finding 2: missing subject_ref and personal missing meeting_type (single and mixed).
+    def drop_sf(keys: tuple[str, ...], set_sf: dict | None = None):
+        def _mod(xs):
+            for k in keys:
+                xs[1]["subject_fields"].pop(k, None)
+            if set_sf:
+                xs[1]["subject_fields"].update(set_sf)
+        return _mod
+
+    missing_cases = [
+        ("drop-sref", rehash_replace(base_two, facts_mod=drop_sf(("subject_ref",)))),
+        ("drop-sref-all", rehash_replace(base_two, facts_mod=drop_sf(("subject_ref", "owner", "assignee", "assignee_kind", "meeting_type")))),
+        ("personal-drop-mtype", rehash_replace(base_two, facts_mod=drop_sf(("meeting_type",), {"subject_ref": "persona:persona-a"}))),
+        ("personal-none-mtype", rehash_replace(base_two, facts_mod=drop_sf((), {"subject_ref": "persona:persona-a", "meeting_type": None}))),
+    ]
+    for name, case in missing_cases:
+        for suffix, cites in (("single", [key(2)]), ("mixed", [key(1), key(2)])):
+            secret = f"SECRET_{name}_{suffix}"
+            view = read_view(case, [_bound_no_action(case, cites, secret)], f"r3-{name}-{suffix}")
+            got = view["decisions"][0]
+            assert got["status"] == "no_action" and got["cited_item_ids"] == cites, (name, suffix)
+            assert "reason" not in got and secret not in json.dumps(view, ensure_ascii=False), (name, suffix)
+
+    # Finding 3: unaccepted or improperly reviewed personal MT-2 human results.
+    bad_human_rows = [
+        ("submitted", obs_row(2, owner="operator-1", subject_ref="persona:persona-a", meeting_type="MT-2", assignee_kind="human", state="submitted")),
+        ("accepted-no-review", obs_row(2, owner="operator-1", subject_ref="persona:persona-a", meeting_type="MT-2", assignee_kind="human", state="accepted")),
+        ("self-review", obs_row(2, owner="operator-1", subject_ref="persona:persona-a", meeting_type="MT-2", assignee_kind="human", state="accepted", review_decision={**valid_review, "reviewed_by": "operator-1"})),
+        ("return-decision", obs_row(2, owner="operator-1", subject_ref="persona:persona-a", meeting_type="MT-2", assignee_kind="human", state="accepted", review_decision={**valid_review, "decision": "return"})),
+        ("blank-source", obs_row(2, owner="operator-1", subject_ref="persona:persona-a", meeting_type="MT-2", assignee_kind="human", state="accepted", review_decision={**valid_review, "review_source": "  "})),
+        ("blank-reason", obs_row(2, owner="operator-1", subject_ref="persona:persona-a", meeting_type="MT-2", assignee_kind="human", state="accepted", review_decision={**valid_review, "reason": ""})),
+        ("missing-reviewer", obs_row(2, owner="operator-1", subject_ref="persona:persona-a", meeting_type="MT-2", assignee_kind="human", state="accepted", review_decision={k: v for k, v in valid_review.items() if k != "reviewed_by"})),
+        ("human-own-persona-submitted", obs_row(2, owner="persona-a", subject_ref="persona:persona-a", meeting_type="MT-2", assignee_kind="human", state="submitted")),
+    ]
+    for name, bad_row in bad_human_rows:
+        case = build_case([obs_row(1), bad_row])
+        for suffix, cites in (("single", [key(2)]), ("mixed", [key(1), key(2)])):
+            secret = f"SECRET_HUMAN_{name}_{suffix}"
+            view = read_view(case, [_bound_no_action(case, cites, secret)], f"r3-h-{name}-{suffix}")
+            got = view["decisions"][0]
+            assert got["status"] == "no_action" and got["cited_item_ids"] == cites, (name, suffix)
+            assert "reason" not in got and secret not in json.dumps(view, ensure_ascii=False), (name, suffix)
 
 
 @pytest.mark.parametrize("observe_bundle,expect_reason", [
