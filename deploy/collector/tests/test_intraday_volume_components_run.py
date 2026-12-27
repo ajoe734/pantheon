@@ -248,3 +248,23 @@ def test_cli_refuses_non_twse_only_or_empty_suffix_without_fetching(tmp_path, mo
         cli.main(cli_args(tmp_path, "--symbols", symbols, *DATE_ARGS))
     assert refused.value.code == 2
     assert transport.calls == [] and bundle_dirs(tmp_path / "host") == []
+
+
+@pytest.mark.parametrize("bad_run_id", [
+    "volume-components-manual|items=bad",
+    "volume-components-manual test",
+    f"volume-components-{'x' * 160}",
+    "volume-components-a..b",
+])
+def test_invalid_component_run_id_rejected_before_any_request(tmp_path, test_hasher, monkeypatch, bad_run_id):
+    transport = transport_with()
+    runner = make_runner(tmp_path / "host", transport, test_hasher)
+    with pytest.raises(CollectorConfigError):
+        run(runner, run_id=bad_run_id)
+    assert transport.calls == [] and bundle_dirs(tmp_path / "host") == []
+
+    monkeypatch.setattr(runner_module, "LiveScraplingTransport", lambda: transport)
+    with pytest.raises(SystemExit) as refused:
+        cli.main(cli_args(tmp_path, "--symbols", "2330", "--run-id", bad_run_id, *DATE_ARGS))
+    assert refused.value.code == 2
+    assert transport.calls == [] and bundle_dirs(tmp_path / "host") == []

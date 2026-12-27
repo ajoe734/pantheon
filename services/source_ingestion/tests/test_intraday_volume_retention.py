@@ -122,7 +122,9 @@ def env(tmp_path):
 
 def test_only_copies_older_than_the_retention_window_are_deleted(env):
     expired = _run_files(env.root, BEFORE) + [_bundle(env.root, BEFORE)]
-    kept = _run_files(env.root, CUTOFF) + [_bundle(env.root, CUTOFF)]
+    kept_bundle = _bundle(env.root, CUTOFF)
+    kept_rel = f"raw/{CONNECTOR}/tw_price_daily/date={CUTOFF}/{kept_bundle.name}/twse-volume-component-{CUTOFF}-2330-block.json"
+    kept = _run_files(env.root, CUTOFF, text=json.dumps({"metadata": {"raw_uri": kept_rel}}) + "\n") + [kept_bundle]
     out = env.run()
     assert out["deleted_partitions"] == 3 and out["cutoff"] == CUTOFF
     assert not any(p.exists() for p in expired) and all(p.exists() for p in kept)
@@ -832,6 +834,8 @@ def test_a_cut_off_write_is_set_aside_and_replayed_once(tmp_path, monkeypatch, c
     pin.write_text(json.dumps({"note": "nothing pinned"}), encoding="utf-8")
     monkeypatch.setenv("SOURCE_INGEST_PIN_EVIDENCE_PATHS", str(pin))
     root, _, adapter, cursor = _setup_after_price(tmp_path, monkeypatch)
+    (root / "normalized" / "tw_price_1m").mkdir(parents=True, exist_ok=True)
+    monkeypatch.setenv("INTRADAY_STORE_ROOT", str(root))
     with deferred_collector_acknowledgement():
         _ingest(adapter, root, cursor=cursor, run="components-1")  # never acknowledged
     gc.collect()
@@ -858,6 +862,9 @@ def test_a_cut_off_write_is_set_aside_and_replayed_once(tmp_path, monkeypatch, c
 def test_dotted_run_id_preserves_full_id_and_pins_on_torn_write(tmp_path, monkeypatch, pinned):
     run_id = "sample.jsonl.42"
     root, host, adapter, cursor = _setup_after_price(tmp_path, monkeypatch)
+    intraday = tmp_path / "intraday"
+    (intraday / "normalized" / "tw_price_1m").mkdir(parents=True)
+    monkeypatch.setenv("INTRADAY_STORE_ROOT", str(intraday))
     evidence_dir = tmp_path / "evidence"
     evidence_dir.mkdir()
     pin_file = evidence_dir / "pin.json"
@@ -878,8 +885,6 @@ def test_dotted_run_id_preserves_full_id_and_pins_on_torn_write(tmp_path, monkey
 
     again = _deliver(_adapter(host, root), root, cursor=cursor, run="retry-after-torn")
 
-    intraday = tmp_path / "intraday"
-    (intraday / "normalized" / "tw_price_1m").mkdir(parents=True)
     sweeper = RetentionSweeper(
         daily_bars_store=DailyBarsStore(root), report_path=tmp_path / "retention.jsonl", keyed_root=root,
         pin_source=PinSource([evidence_dir], run_files_root=root),
@@ -1417,3 +1422,88 @@ def test_newest_sealed_bundle_uses_verified_full_cursor_order(env):
     assert out["deleted_partitions"] == 1
     assert not earlier_manual.exists()
     assert later_daily.exists()
+
+
+# ---- 412238c3 regressions: conservative citations, run_id & queue byte caps ------------------------
+
+
+@pytest.mark.parametrize("mutation", ["remove_metadata", "root_missing_raw_uri", "cache_missing_raw_uri", "control"])
+def test_pinned_run_missing_metadata_or_raw_uri_keeps_cache_without_override(env, monkeypatch, mutation):
+    root, cited, sweeper = _pinned_delivery(env, monkeypatch)
+    cache = cited[0].parent
+    assert len(cited) == 8
+
+    if mutation != "control":
+        for layer in (f"raw/{CONNECTOR}/{DATASET}", f"normalized/{DATASET}"):
+            path = root / layer / "date=2026-12-22" / "ingest-pinned.jsonl"
+            out = []
+            for line in path.read_text(encoding="utf-8").splitlines():
+                rec = json.loads(line)
+                if mutation == "remove_metadata":
+                    rec.pop("metadata", None)
+                elif mutation == "root_missing_raw_uri":
+                    rec["metadata"]["raw_uri"] = "raw/missing.json"
+                else:
+                    rec["metadata"]["raw_uri"] = str(Path(rec["metadata"]["raw_uri"]).parent / "missing.json")
+                out.append(json.dumps(rec, sort_keys=True))
+            path.write_text("\n".join(out) + "\n", encoding="utf-8")
+
+    dry = sweeper("dry_run").run()["stores"]["volume_components"]
+    assert dry["would_delete_partitions"] == 0
+    if mutation != "control":
+        assert dry["caches_kept"].startswith("references_unreadable")
+    assert all(p.is_file() for p in cited)
+
+    real = sweeper("delete").run()["stores"]["volume_components"]
+    assert real.get("deleted_partitions", 0) == 0 and real.get("deleted_bytes", 0) == 0
+    if mutation != "control":
+        assert real["caches_kept"].startswith("references_unreadable")
+    assert cache.is_dir() and all(p.is_file() for p in cited)
+
+    renamed = cache.with_name(cb.VOLUME_COMPONENTS_PRUNING_PREFIX + cache.name)
+    cache.rename(renamed)
+    sweeper("delete").run()
+    assert cache.is_dir() and not renamed.exists()
+    assert all(p.is_file() for p in cited)
+
+
+def test_deferred_queue_max_length_cursors_and_byte_cap(tmp_path, monkeypatch):
+    root, host, adapter, cursor = _setup_after_price(tmp_path, monkeypatch)
+    pad = cb.VOLUME_COMPONENTS_RUN_ID_MAX_LEN - len(cb.VOLUME_COMPONENT_RUN_PREFIX) - 4
+    assert pad > 0
+    max_cursors = {
+        f"2026-12-22T10:00:00Z#{cb.VOLUME_COMPONENT_RUN_PREFIX}{'x' * pad}{i:04d}"
+        for i in range(cb.VOLUME_COMPONENTS_MAX_DEFERRED)
+    }
+    assert all(len(c.partition("#")[2]) == cb.VOLUME_COMPONENTS_RUN_ID_MAX_LEN for c in max_cursors)
+    assert adapter._save_deferred_components(max_cursors) is True
+    queue_file = adapter._deferred_components_path()
+    assert queue_file.stat().st_size <= cb.VOLUME_COMPONENTS_DEFERRED_MAX_BYTES
+
+    too_long = f"2026-12-22T10:00:00Z#{cb.VOLUME_COMPONENT_RUN_PREFIX}{'x' * 160}"
+    assert adapter._defer_components(too_long) is False
+    # Writing more than 40 KiB fails closed without overwriting the existing queue.
+    before = queue_file.read_bytes()
+    oversized = {f"2026-12-22T10:00:00Z#{cb.VOLUME_COMPONENT_RUN_PREFIX}{'x' * 160}{i:04d}" for i in range(600)}
+    assert adapter._save_deferred_components(oversized) is False
+    assert queue_file.read_bytes() == before
+
+    # Pre-existing abnormal cursor stays untouched, degrades, and prices continue to flow.
+    raw_bad = json.dumps({"cursors": [too_long]})
+    queue_file.write_text(raw_bad, encoding="utf-8")
+    later_price_run = _publish_later_price(host)
+    flowed = _deliver(adapter, root, cursor=cursor, run="price-with-long-queue")
+    assert flowed.records and flowed.next_cursor.endswith(later_price_run)
+    assert flowed.observed["health_state"] == "degraded"
+    assert "collector_volume_components_queue_damaged:1" in flowed.observed["reasons"]
+    assert queue_file.read_text(encoding="utf-8") == raw_bad
+
+
+@pytest.mark.parametrize("bad_run", ["manual test", "x" * 50])
+def test_preexisting_abnormal_component_cache_is_conservatively_kept(env, bad_run):
+    cache = _bundle(env.root, OLD, run=bad_run)
+    assert not cb.sealed_component_cache(cache)
+    assert cb.newest_sealed_component_cache(env.root) is None
+    out = env.run(override=True)
+    assert out["deleted_partitions"] == 0
+    assert cache.is_dir()

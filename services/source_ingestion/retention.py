@@ -572,6 +572,8 @@ class RetentionSweeper:
                         data = data[:data.rfind(b"\n") + 1]
                     elif not data.endswith(b"\n"):
                         return None
+                    if not data:
+                        return None
                     for line in data.splitlines():
                         try:
                             rec = json.loads(line)
@@ -579,15 +581,19 @@ class RetentionSweeper:
                             return None
                         if not isinstance(rec, Mapping):
                             return None
-                        if "metadata" not in rec:
-                            continue
-                        meta = rec["metadata"]
+                        meta = rec.get("metadata")
                         if not isinstance(meta, Mapping) or "raw_uri" not in meta:
                             return None
                         resolved = components_store.resolve_component_raw_uri(root, meta["raw_uri"])
                         if resolved is None:
                             return None
-                        cited.add(resolved[1].parent.as_posix())
+                        target, rel = resolved
+                        pruning_target = target.parent.with_name(
+                            components_store.VOLUME_COMPONENTS_PRUNING_PREFIX + target.parent.name
+                        ) / target.name
+                        if not (target.is_file() or pruning_target.is_file()):
+                            return None
+                        cited.add(rel.parent.as_posix())
         except (OSError, EOFError, ValueError, TypeError, AttributeError, zlib.error):
             return None
         return frozenset(cited)

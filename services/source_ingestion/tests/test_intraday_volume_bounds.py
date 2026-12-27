@@ -24,13 +24,20 @@ from services.source_ingestion.connectors.collector_bundle import deferred_colle
 from services.source_ingestion.market_data_storage import MarketDataStorageWriter
 from services.source_ingestion.tests.test_intraday_volume_basis import (
     COMPONENT_CATEGORIES,
+    DEC22,
+    DEC22_NOW,
     ODD_LOT_CASES,
     _adapter,
+    _bars_total_shares,
+    _closing_report_line,
     _collector_modules,
     _ingest,
     _judge,
     _odd_lot_case,
+    _official_line,
     _publish_components,
+    _store,
+    _write_jsonl,
 )
 from services.source_ingestion.connectors.collector_bundle import LocalDirectoryBundleTransport
 from services.source_ingestion.tests.test_collector_priority_latest_boundary_verify import (
@@ -1135,7 +1142,7 @@ def test_other_source_is_not_degraded_by_damaged_component_run(tmp_path, monkeyp
 
 
 @pytest.mark.parametrize("guard", [
-    "referenced_by_verdict", "pinned", "unset_pins", "bad_pins", "bad_intraday_root", "missing_cache",
+    "referenced_by_verdict", "pinned", "unset_pins", "bad_pins", "bad_intraday_root", "unset_intraday_root", "missing_cache",
 ])
 def test_uncommitted_run_is_preserved_when_protected_or_unverifiable(tmp_path, monkeypatch, guard):
     root, host, adapter, cursor = _setup_after_price(tmp_path, monkeypatch)
@@ -1147,10 +1154,13 @@ def test_uncommitted_run_is_preserved_when_protected_or_unverifiable(tmp_path, m
     norm_before = norm.read_bytes()
     raw.write_bytes(raw.read_bytes()[:-10])
     raw_before = raw.read_bytes()
-    if guard in {"referenced_by_verdict", "bad_intraday_root", "missing_cache"}:
+    if guard in {"referenced_by_verdict", "bad_intraday_root", "unset_intraday_root", "missing_cache"}:
         no_pin = tmp_path / "no-pins.json"
         no_pin.write_text(json.dumps({"note": "nothing pinned"}), encoding="utf-8")
         monkeypatch.setenv("SOURCE_INGEST_PIN_EVIDENCE_PATHS", str(no_pin))
+    if guard in {"referenced_by_verdict", "pinned", "unset_pins", "bad_pins", "missing_cache"}:
+        (root / "normalized" / "tw_price_1m").mkdir(parents=True, exist_ok=True)
+        monkeypatch.setenv("INTRADAY_STORE_ROOT", str(root))
     if guard == "referenced_by_verdict":
         store = _odd_lot_case(root, "2330")
         assert _judge(root, store, "2330").outcome == "pass"
@@ -1166,6 +1176,8 @@ def test_uncommitted_run_is_preserved_when_protected_or_unverifiable(tmp_path, m
         monkeypatch.setenv("SOURCE_INGEST_PIN_EVIDENCE_PATHS", str(bad))
     elif guard == "bad_intraday_root":
         monkeypatch.setenv("INTRADAY_STORE_ROOT", str(tmp_path / "missing-intraday"))
+    elif guard == "unset_intraday_root":
+        monkeypatch.delenv("INTRADAY_STORE_ROOT", raising=False)
     elif guard == "missing_cache":
         for cache in _cache_dirs(root):
             cache.rename(tmp_path / "moved-cache")
@@ -1297,6 +1309,8 @@ def test_body_only_tamper_on_committed_run_is_detected_and_preserved(tmp_path, m
 
 def test_body_only_tamper_on_uncommitted_run_is_replayed_and_keeps_5pct_gap_fail(tmp_path, monkeypatch):
     root, host, adapter, cursor = _setup_after_price(tmp_path, monkeypatch)
+    (root / "normalized" / "tw_price_1m").mkdir(parents=True, exist_ok=True)
+    monkeypatch.setenv("INTRADAY_STORE_ROOT", str(root))
     no_pin = tmp_path / "no-pins.json"
     no_pin.write_text(json.dumps({"note": "nothing pinned"}), encoding="utf-8")
     monkeypatch.setenv("SOURCE_INGEST_PIN_EVIDENCE_PATHS", str(no_pin))
@@ -1416,6 +1430,8 @@ def test_missing_raw_uri_and_paired_body_norm_tamper_are_detected_and_not_dedupe
 
 def test_uncommitted_missing_raw_uri_is_replayed_and_keeps_5pct_gap_fail(tmp_path, monkeypatch):
     root, host, adapter, cursor = _setup_after_price(tmp_path, monkeypatch)
+    (root / "normalized" / "tw_price_1m").mkdir(parents=True, exist_ok=True)
+    monkeypatch.setenv("INTRADAY_STORE_ROOT", str(root))
     no_pin = tmp_path / "no-pins.json"
     no_pin.write_text(json.dumps({"note": "nothing pinned"}), encoding="utf-8")
     monkeypatch.setenv("SOURCE_INGEST_PIN_EVIDENCE_PATHS", str(no_pin))
@@ -1465,9 +1481,13 @@ def test_component_receive_and_replay_enforce_market_and_valid_symbols(
     assert len(stored) == expected_count
     assert {row[0] for row in stored} == expected_symbols
     if expected_count == 0:
-        assert not result.no_new_data
         assert result.observed["health_state"] == "degraded"
-        assert any("intraday_symbol_list_unavailable" in r for r in result.observed["reasons"])
+        if symbols == "2330.TPEX":
+            assert result.no_new_data
+            assert any("collector_volume_components_no_twse_symbols" in r for r in result.observed["reasons"])
+        else:
+            assert not result.no_new_data
+            assert any("intraday_symbol_list_invalid" in r for r in result.observed["reasons"])
 
     # Replay path: consume under 9999.TWSE, then switch list and replay.
     root2, host2, adapter2, cursor2 = _setup_after_price(tmp_path / "replay", monkeypatch, "9999.TWSE")
@@ -1546,3 +1566,222 @@ def test_cold_start_reference_and_digest_scan_is_bounded_and_continues(tmp_path,
     warm = _deliver(_adapter(host, root), root, cursor=cursor, run="warm")
     assert warm.observed["health_state"] == "healthy", warm.observed["reasons"]
     assert norm_reads == [] and raw_reads == []
+
+
+# ---- 412238c3 regressions: intraday root modes, non-TWSE list, scan dedup & non-starving -----------
+
+
+@pytest.mark.parametrize("mode", ["same_root", "separate_root", "unset_root"])
+@pytest.mark.parametrize("has_verdict", [True, False])
+def test_uncommitted_torn_run_intraday_root_modes(tmp_path, monkeypatch, mode, has_verdict):
+    root, host, adapter, cursor = _setup_after_price(tmp_path, monkeypatch)
+    no_pin = tmp_path / "no-pins.json"
+    no_pin.write_text(json.dumps({"note": "nothing pinned"}), encoding="utf-8")
+    monkeypatch.setenv("SOURCE_INGEST_PIN_EVIDENCE_PATHS", str(no_pin))
+    with deferred_collector_acknowledgement():
+        _ingest(adapter, root, cursor=cursor, run="unacked")
+    gc.collect()
+    (raw,) = root.glob("raw/*/tw_price_daily_volume_components/date=2026-12-22/unacked.jsonl")
+    norm = root / "normalized" / "tw_price_daily_volume_components" / "date=2026-12-22" / "unacked.jsonl"
+    norm_before = norm.read_bytes()
+    raw.write_bytes(raw.read_bytes()[:-10])
+    raw_before = raw.read_bytes()
+
+    if mode == "same_root":
+        verdict_root = root
+        (verdict_root / "normalized" / "tw_price_1m").mkdir(parents=True, exist_ok=True)
+        monkeypatch.setenv("INTRADAY_STORE_ROOT", str(verdict_root))
+    else:
+        verdict_root = tmp_path / "intraday_separate"
+        (verdict_root / "normalized" / "tw_price_1m").mkdir(parents=True, exist_ok=True)
+        if mode == "separate_root":
+            monkeypatch.setenv("INTRADAY_STORE_ROOT", str(verdict_root))
+        else:
+            monkeypatch.delenv("INTRADAY_STORE_ROOT", raising=False)
+
+    refs = []
+    if has_verdict:
+        if mode == "same_root":
+            store = _odd_lot_case(verdict_root, "2330")
+        else:
+            case = ODD_LOT_CASES["2330"]
+            _write_jsonl(root, DEC22, [
+                _official_line("2330", DEC22, volume=case["total"]),
+                _closing_report_line("2330", DEC22, volume_shares=case["close"]),
+            ])
+            store = _store(verdict_root, DEC22_NOW)
+            store.put_symbol_day("2330", DEC22, _bars_total_shares("2330", DEC22, case["minute"]))
+        verdict = _judge(root, store, "2330")
+        assert verdict.outcome == "pass"
+        refs = [c["ref"] for c in verdict.source_refs["volume_basis"]["components"]]
+        assert len(refs) == 4 and all(r["path"] == "date=2026-12-22/unacked.jsonl" for r in refs)
+
+    again = _deliver(_adapter(host, root), root, cursor=cursor, run="retry")
+    should_preserve = has_verdict or mode == "unset_root"
+    if should_preserve:
+        assert not list(root.rglob("*.damaged"))
+        assert raw.read_bytes() == raw_before and norm.read_bytes() == norm_before
+        assert not again.records
+        assert again.observed["health_state"] == "degraded"
+        assert "collector_volume_components_run_damaged:1" in again.observed["reasons"]
+        if refs:
+            lines = norm.read_text(encoding="utf-8").splitlines()
+            for ref in refs:
+                assert hashlib.sha256(lines[ref["line"] - 1].encode("utf-8")).hexdigest() == ref["line_sha256"]
+    else:
+        assert len(list(root.rglob("*.damaged"))) == 2
+        assert len(again.records) == 8
+
+
+@pytest.mark.parametrize("cadence", [0, 1800])
+def test_non_twse_only_symbol_list_advances_prices_and_replays_later(tmp_path, monkeypatch, cadence):
+    root, host, adapter, cursor = _setup_after_price(tmp_path, monkeypatch, "2330.TPEX")
+    adapter = replace(adapter, cadence_seconds=cadence)
+    _publish_price_again(host)
+
+    results = []
+    cur = cursor
+    for i in range(3):
+        res = _deliver(adapter, root, cursor=cur, run=f"pull-{i}")
+        results.append(res)
+        cur = res.next_cursor
+
+    assert cur and cur.endswith("close-2026-12-22-1440-later"), [r.next_cursor for r in results]
+    assert any(r.records for r in results)
+    assert not _stored(root) and not _cache_dirs(root)
+    assert all(r.observed["health_state"] == "degraded" for r in results)
+    assert any("collector_volume_components_no_twse_symbols" in r for res in results for r in res.observed["reasons"])
+
+    monkeypatch.setenv(ENV, "2330.TWSE,2330.TPEX")
+    replayed = _deliver(adapter, root, cursor=cur, run="replay-twse")
+    assert len(replayed.records) == 4 and _stored(root) == _expected("2330")
+    assert collector_bundle.sealed_component_cache(_cache_dirs(root)[0])
+    settled = _deliver(adapter, root, cursor=cur, run="settled")
+    assert settled.observed["health_state"] == "healthy", settled.observed["reasons"]
+
+
+def test_damaged_newest_and_oldest_pages_do_not_starve_under_budget_1(tmp_path, monkeypatch):
+    root, host, adapter, cursor = _setup_after_price(tmp_path, monkeypatch)
+    for page in range(4):
+        with deferred_collector_acknowledgement():
+            result = adapter.pull(cursor=cursor, max_records=2)
+        assert len(result.records) == 2
+        MarketDataStorageWriter(root).write_run(
+            result=SimpleNamespace(records=result.records,
+                                   run=SimpleNamespace(ingest_run_id=f"page-{page}")),
+            connector=adapter.connector())
+        result.delivery.acknowledge()
+        cursor = result.next_cursor
+
+    norm_dir = root / "normalized" / "tw_price_daily_volume_components" / "date=2026-12-22"
+    p0, p3 = norm_dir / "page-0.jsonl", norm_dir / "page-3.jsonl"
+    orig_p0, orig_p3 = p0.read_bytes(), p3.read_bytes()
+    p0.write_bytes(orig_p0[:-10])
+    p3.write_bytes(orig_p3[:-10])
+
+    _restart()
+    collector_bundle._COMPONENT_CITATIONS.clear()
+    collector_bundle._COMPONENT_DAMAGED_RUNS.clear()
+    monkeypatch.setattr(collector_bundle, "VOLUME_COMPONENTS_REFERENCE_SCAN_BYTES", 1)
+
+    pulls = [_deliver(_adapter(host, root), root, cursor=cursor, run=f"scan-{i}") for i in range(4)]
+    assert "collector_volume_components_run_damaged:1" in pulls[0].observed["reasons"]
+    assert "collector_volume_components_run_damaged:2" in pulls[3].observed["reasons"]
+
+    _publish_price_again(host)
+    price = _deliver(_adapter(host, root), root, cursor=cursor, run="price-with-2-damaged")
+    assert price.records and price.next_cursor.endswith("close-2026-12-22-1440-later")
+    assert "collector_volume_components_run_damaged:2" in price.observed["reasons"]
+
+    p0.write_bytes(orig_p0)
+    p3.write_bytes(orig_p3)
+    healed = [_deliver(_adapter(host, root), root, cursor=price.next_cursor, run=f"heal-{i}") for i in range(2)]
+    assert healed[-1].observed["health_state"] == "healthy", healed[-1].observed["reasons"]
+
+
+def test_200_symbol_800_row_scan_dedup_and_set_aside_manifest_reads(tmp_path, monkeypatch):
+    reports = _collector_modules()[2]
+    codes = [str(n) for n in range(1200, 1400)]
+    payload = {}
+    for category in COMPONENT_CATEGORIES:
+        template = next(r for r in reports.ROWS[category] if r[0] == "2330")
+        payload[category] = reports.report_payload(category, rows=[[c, *template[1:]] for c in codes])
+    items = reports.collect(payload)
+    root, host = tmp_path / "root", tmp_path / "host"
+    monkeypatch.setenv(ENV, ",".join(codes))
+    _publish_price(host)
+    adapter = _adapter(host, root)
+    cursor = _deliver(adapter, root, run="price-0").next_cursor
+    _publish_components(host, items, run_id="volume-components-20261222T100000Z")
+    _host_status(host)
+
+    for page, cap in enumerate((500, 300)):
+        with deferred_collector_acknowledgement():
+            result = adapter.pull(cursor=cursor, max_records=cap)
+        assert len(result.records) == cap
+        MarketDataStorageWriter(root).write_run(
+            result=SimpleNamespace(records=result.records, run=SimpleNamespace(ingest_run_id=f"bulk-{page}")),
+            connector=adapter.connector())
+        result.delivery.acknowledge()
+        cursor = result.next_cursor
+
+    (cache,) = _cache_dirs(root)
+    assert collector_bundle.sealed_component_cache(cache)
+
+    orig_scandir = os.scandir
+    orig_read_bytes = Path.read_bytes
+    scandir_count = 0
+    manifest_reads = 0
+
+    def spy_scandir(path="."):
+        nonlocal scandir_count
+        if "bundle-volume-components-" in str(path):
+            scandir_count += 1
+        return orig_scandir(path)
+
+    def spy_read_bytes(self):
+        nonlocal manifest_reads
+        if self.name == "manifest.json" and "bundle-volume-components-" in str(self):
+            manifest_reads += 1
+        return orig_read_bytes(self)
+
+    monkeypatch.setattr(os, "scandir", spy_scandir)
+    monkeypatch.setattr(Path, "read_bytes", spy_read_bytes)
+
+    # First idle pull populates run-digest/citation/manifest caches; steady-state warm pull reads 0 manifests.
+    primed = _deliver(adapter, root, cursor=cursor, run="prime-idle")
+    assert primed.observed["health_state"] == "healthy", primed.observed["reasons"]
+    # Warm idle pull: 1 _unsealed_caches + 2 pathlib glob + 1 _has_verified_boundary _still_sealed (4, not 803!) and 0 manifest reads.
+    scandir_count = manifest_reads = 0
+    warm = _deliver(adapter, root, cursor=cursor, run="warm-idle")
+    assert warm.observed["health_state"] == "healthy", warm.observed["reasons"]
+    assert scandir_count <= 4, scandir_count
+    assert manifest_reads == 0, manifest_reads
+
+    # Cold-start bounded _unsealed_caches: publish a later price bundle so _has_verified_boundary
+    # checks the price bundle (not the component bundle), then budget=0 reads 0 manifests.
+    _publish_price_again(host)
+    price_cur = _deliver(adapter, root, cursor=cursor, run="price-after-bulk").next_cursor
+    collector_bundle._COMPONENT_SEALED.clear()
+    collector_bundle._COMPONENT_CITATIONS.clear()
+    collector_bundle._COMPONENT_RUN_DIGESTS.clear()
+    collector_bundle._COMPONENT_MANIFEST_ITEMS.clear()
+    collector_bundle._COMPONENT_UNVERIFIED_CACHES.clear()
+    manifest_reads = 0
+    with monkeypatch.context() as patch:
+        patch.setattr(collector_bundle, "VOLUME_COMPONENTS_REFERENCE_SCAN_BYTES", 0)
+        cold_zero = _deliver(adapter, root, cursor=price_cur, run="cold-zero")
+    assert cold_zero.observed["health_state"] == "degraded"
+    assert any("collector_volume_components_references_unchecked:" in r for r in cold_zero.observed["reasons"])
+    assert manifest_reads == 0, manifest_reads
+    converged = _deliver(adapter, root, cursor=price_cur, run="cold-converged")
+    assert converged.observed["health_state"] == "healthy", converged.observed["reasons"]
+
+    # Cold set_aside_torn_component_runs: reads manifest.json at most once (not 1600!).
+    _restart()
+    collector_bundle._COMPONENT_CITATIONS.clear()
+    collector_bundle._COMPONENT_MANIFEST_ITEMS.clear()
+    collector_bundle._COMPONENT_SEALED.clear()
+    manifest_reads = 0
+    assert collector_bundle.set_aside_torn_component_runs(root, ["2026-12-22"]) == []
+    assert manifest_reads <= 1, manifest_reads

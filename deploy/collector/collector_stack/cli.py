@@ -28,13 +28,14 @@ from .backfill import (
     two_year_range,
 )
 from .bundle import pack_bundles, prune_bundles, utc_iso
-from .config import DEFAULT_POLICY_PATH, CollectorConfig, load_collector_config
+from .config import DEFAULT_POLICY_PATH, CollectorConfig, CollectorConfigError, load_collector_config
 from .privacy import AuthorHasher
 from .runner import (
     VOLUME_COMPONENTS_RUN_PREFIX,
     VOLUME_COMPONENTS_SOURCE,
     CollectorRunner,
     parse_volume_component_symbols,
+    validate_volume_component_run_id,
 )
 from .spiders import TWSE_VOLUME_COMPONENT_REPORTS
 
@@ -121,8 +122,12 @@ def _run_volume_components(parser: argparse.ArgumentParser, args: argparse.Names
     requests = len(dates) * len(TWSE_VOLUME_COMPONENT_REPORTS)
     if requests > cap:
         parser.error(f"{requests} report requests exceed max_requests_per_run={cap}; no request was made")
-    runner = CollectorRunner(config, root_dir=args.root_dir, hasher=AuthorHasher.from_file(args.salt_file))
     run_id = args.run_id or _utcnow().strftime(f"{VOLUME_COMPONENTS_RUN_PREFIX}%Y%m%dT%H%M%SZ")
+    try:
+        validate_volume_component_run_id(run_id)
+    except CollectorConfigError as exc:
+        parser.error(str(exc))
+    runner = CollectorRunner(config, root_dir=args.root_dir, hasher=AuthorHasher.from_file(args.salt_file))
     outcome = runner.run_volume_components(run_id=run_id, dates=dates, symbols_filter=symbols)
     rows = [json.loads(line) for line in outcome.bundle.items_path.read_text(encoding="utf-8").splitlines()]
     print(json.dumps({

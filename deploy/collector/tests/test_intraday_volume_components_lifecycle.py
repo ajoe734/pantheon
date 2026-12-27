@@ -1138,3 +1138,68 @@ def test_pure_429_pause_ignores_policy_hash_change_and_rejects_explicit_null_ret
                                   transport=good_transport)
     assert capture(recovered_b, "18:00", "2026-12-28") == "captured"
     assert len(good_transport.calls) == 4
+
+
+def test_mixed_403_and_429_pause_requires_both_policy_change_and_retry_at(tmp_path, test_hasher):
+    from collector_stack.config import DEFAULT_POLICY_PATH, validate_collector_config
+    from collector_stack.runner import CollectorRunner
+    from collector_stack.state import CollectorStateError
+
+    transport = transport_with()
+    transport.register(component_url("intraday_odd", "2026-12-22"), "denied", http_status=403)
+    transport.register(component_url("intraday_odd", "2026-12-23"), "slow down", http_status=429,
+                       headers={"Retry-After": "259200"})
+    host, _, runner = setup(tmp_path / "mixed", test_hasher, transport)
+    orig_cfg = runner.config
+
+    assert capture(runner, "18:00", "2026-12-22") == "gave_up"
+    assert capture(runner, "18:00", "2026-12-23") == "gave_up"
+    assert len(transport.calls) == 2
+
+    state_file = host / "state" / "collector-state.json"
+    saved = json.loads(state_file.read_text(encoding="utf-8"))
+    assert saved["sources"][KEY]["paused"] is True
+    assert saved["sources"][KEY]["retry_at"] == "2026-12-26T10:00:00Z"
+    assert len(saved["sources"][KEY]["block_history"]) == 2
+
+    # Policy description change before 429 retry_at must not unpause (scheduled or manual).
+    raw_policy = json.loads(DEFAULT_POLICY_PATH.read_text(encoding="utf-8"))
+    raw_policy["sources"][SOURCE]["description"] = "updated description only"
+    updated_cfg = validate_collector_config(raw_policy, env={})
+    assert updated_cfg.get_source(SOURCE).policy_hash != orig_cfg.get_source(SOURCE).policy_hash
+    restarted = CollectorRunner(updated_cfg, root_dir=host, hasher=test_hasher, transport=transport)
+    assert capture(restarted, "18:00", "2026-12-24") == "failed:SourcePausedError"
+    with pytest.raises(runner_module.SourcePausedError):
+        restarted.run_volume_components(
+            run_id="volume-components-manual-early", dates=["2026-12-24"], symbols_filter=SYMBOLS,
+            started_at=at("18:00", "2026-12-24"), finished_at=at("18:00", "2026-12-24"))
+    assert len(transport.calls) == 2
+
+    # After 429 retry_at expires, original policy hash still stays paused (auth pause unsatisfied).
+    orig_after = CollectorRunner(orig_cfg, root_dir=host, hasher=test_hasher, transport=transport)
+    assert capture(orig_after, "18:00", "2026-12-28") == "failed:SourcePausedError"
+    with pytest.raises(runner_module.SourcePausedError):
+        orig_after.run_volume_components(
+            run_id="volume-components-manual-auth", dates=["2026-12-28"], symbols_filter=SYMBOLS,
+            started_at=at("18:00", "2026-12-28"), finished_at=at("18:00", "2026-12-28"))
+    assert len(transport.calls) == 2
+
+    # Both policy change AND retry_at satisfied: succeeds with 4 requests.
+    good_transport = transport_with()
+    for category in CATEGORIES:
+        payload = report_payload(category, day="2026-12-28")
+        good_transport.register(component_url(category, "2026-12-28"), json.dumps(payload, ensure_ascii=False))
+    recovered = CollectorRunner(updated_cfg, root_dir=host, hasher=test_hasher, transport=good_transport)
+    assert capture(recovered, "18:00", "2026-12-28") == "captured"
+    assert len(good_transport.calls) == 4
+
+    # Explicit null retry_at on mixed paused [403, 429] state fails closed (use uncaptured day 2026-12-29).
+    bad_state = json.loads(json.dumps(saved))
+    bad_state["sources"][KEY]["retry_at"] = None
+    state_file.write_text(json.dumps(bad_state), encoding="utf-8")
+    corrupt_runner = CollectorRunner(updated_cfg, root_dir=host, hasher=test_hasher, transport=good_transport)
+    assert capture(corrupt_runner, "18:20", "2026-12-29") == "failed:CollectorStateError"
+    with pytest.raises(CollectorStateError):
+        corrupt_runner.run_volume_components(
+            run_id="volume-components-manual-null", dates=["2026-12-29"], symbols_filter=SYMBOLS,
+            started_at=at("18:20", "2026-12-29"), finished_at=at("18:20", "2026-12-29"))

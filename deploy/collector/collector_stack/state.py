@@ -172,8 +172,8 @@ class SourceRuntimeState:
         last_run_id = _opt_str("last_run_id")
         last_run_at = _opt_str("last_run_at")
         retry_at = _opt_str("retry_at")
-        rate_limited = bool(block_history) and all(reason.startswith("http_429:") for reason in block_history)
-        if paused and rate_limited and "retry_at" in data and data["retry_at"] is None:
+        has_429 = any(reason.startswith("http_429:") for reason in block_history)
+        if paused and has_429 and "retry_at" in data and data["retry_at"] is None:
             raise ValueError("explicit null retry_at on paused 429 state")
         if not paused and (
             paused_reason is not None
@@ -284,27 +284,31 @@ class CollectorStateStore:
             raise CollectorStateError(f"collector state entry for source {source_id!r} is corrupt: {exc}") from exc
         now = now or datetime.now(timezone.utc)
         history = state.block_history or []
-        rate_limited = bool(history) and all(reason.startswith("http_429:") for reason in history)
+        has_429 = any(reason.startswith("http_429:") for reason in history)
+        has_non_429 = any(not reason.startswith("http_429:") for reason in history)
         # Migrate existing 429 pauses (where retry_at key is absent) without granting an immediate retry.
-        if state.paused and rate_limited and "retry_at" not in raw and state.last_run_at:
+        if state.paused and has_429 and "retry_at" not in raw and state.last_run_at:
             state.retry_at = rate_limit_retry_at(state.last_run_at)
         missing_gdelt_export = (source_id == "collector-gdelt" and bool(history)
                                 and all(reason.startswith("gdelt_http_404:")
                                         and reason.endswith(".export.CSV.zip") for reason in history))
-        # Authorization/login blocks still need an explicit policy change. A pure 429 pause
-        # waits for retry_at and must not resume early on a policy hash change.
+        # Authorization/login pauses and 429 retry deadlines must each be satisfied independently.
         policy_changed = (
-            not rate_limited
-            and bool(current_policy_hash)
+            bool(current_policy_hash)
             and bool(state.paused_policy_hash)
             and current_policy_hash != state.paused_policy_hash
         )
-        if (
-            state.paused
-            and (policy_changed
-                 or missing_gdelt_export
-                 or (rate_limited and state.retry_at and now >= _utc(state.retry_at)))
-        ):
+        retry_ready = (
+            (not has_429 and state.retry_at is None)
+            or (state.retry_at is not None and now >= _utc(state.retry_at))
+        )
+        auth_ready = (not has_non_429) or policy_changed
+        can_unpause = (
+            missing_gdelt_export
+            or (bool(history) and auth_ready and retry_ready)
+            or (not history and policy_changed and retry_ready)
+        )
+        if state.paused and can_unpause:
             state.paused = False
             state.paused_reason = None
             state.paused_policy_hash = None
@@ -349,6 +353,14 @@ class CollectorStateStore:
             history.append(block_reason)
             state.block_history = history[-self.auto_pause_threshold :]
             state.consecutive_blocks += 1
+            if block_reason.startswith("http_429:"):
+                computed = rate_limit_retry_at(finished_at, retry_after)
+                if state.retry_at:
+                    earlier = _utc(state.retry_at)
+                    later = _utc(computed)
+                    state.retry_at = state.retry_at if earlier >= later else computed
+                else:
+                    state.retry_at = computed
             if block_reason.startswith("http_429:") or state.consecutive_blocks >= self.auto_pause_threshold:
                 state.paused = True
                 state.paused_reason = (
@@ -357,8 +369,6 @@ class CollectorStateStore:
                 )
                 state.paused_policy_hash = policy_hash
                 state.last_status = "paused"
-                state.retry_at = (rate_limit_retry_at(finished_at, retry_after)
-                                  if all(reason.startswith("http_429:") for reason in history) else None)
             else:
                 state.last_status = "partial"
 

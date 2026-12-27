@@ -105,6 +105,23 @@ LISTING_SOURCE_ID = "collector-tw-security-listing"
 VOLUME_COMPONENTS_SOURCE = "collector-tw-twse-price-history"
 # The connector keeps bundles with this run_id prefix out of the newest-close paths.
 VOLUME_COMPONENTS_RUN_PREFIX = "volume-components-"
+VOLUME_COMPONENTS_RUN_ID_MAX_LEN = 44  # 600 compact cursors <= 40,814 B <= 40 KiB deferred queue cap
+_VOLUME_COMPONENTS_RUN_ID_RE = re.compile(r"^volume-components-[A-Za-z0-9._-]+$")
+
+
+def validate_volume_component_run_id(run_id: Any) -> str:
+    """Validate component run_id charset and length before any lock, quota or HTTP request."""
+    if (
+        not isinstance(run_id, str)
+        or not _VOLUME_COMPONENTS_RUN_ID_RE.fullmatch(run_id)
+        or ".." in run_id
+        or len(run_id) > VOLUME_COMPONENTS_RUN_ID_MAX_LEN
+    ):
+        raise CollectorConfigError(
+            f"volume components run_id must match {_VOLUME_COMPONENTS_RUN_ID_RE.pattern}, "
+            f"exclude '..', and be <= {VOLUME_COMPONENTS_RUN_ID_MAX_LEN} chars: {run_id!r}"
+        )
+    return run_id
 # Own key in the collector state for block/pause and daily outcome, so the price source's are never touched.
 VOLUME_COMPONENTS_STATE_KEY = f"{VOLUME_COMPONENTS_SOURCE}:volume-components"
 VOLUME_COMPONENTS_MAX_SYMBOLS = 200  # same cap as the 1-minute capture and the Pantheon filter
@@ -595,6 +612,7 @@ class CollectorRunner:
         components' own state key, shared with the scheduled run; the price source's run state and
         host status are not updated.
         """
+        validate_volume_component_run_id(run_id)
         if re.fullmatch(rf"{VOLUME_COMPONENTS_RUN_PREFIX}\d{{4}}-\d{{2}}-\d{{2}}", run_id):
             raise CollectorConfigError(f"run_id {run_id!r} is reserved for the scheduled daily run")
         entered = time.monotonic()  # ``finished_at`` is stamped now; scans and requests come after it
@@ -628,8 +646,7 @@ class CollectorRunner:
             raise CollectorConfigError("volume components require an explicit symbol list")
         if len(symbols) > VOLUME_COMPONENTS_MAX_SYMBOLS:
             raise CollectorConfigError(f"volume components accept at most {VOLUME_COMPONENTS_MAX_SYMBOLS} symbols")
-        if not run_id.startswith(VOLUME_COMPONENTS_RUN_PREFIX):
-            raise CollectorConfigError(f"volume components run_id must start with {VOLUME_COMPONENTS_RUN_PREFIX!r}")
+        validate_volume_component_run_id(run_id)
         started_iso = started_at if isinstance(started_at, str) else utc_iso(started_at)
         finished_iso = finished_at if isinstance(finished_at, str) else utc_iso(finished_at)
         policy, state = self._admit_source(VOLUME_COMPONENTS_SOURCE, started_iso)
