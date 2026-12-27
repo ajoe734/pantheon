@@ -87,6 +87,11 @@ CONSULT_ROUTE = "consultation:trial_admission"
 RUNNING_STATUS = "active"
 OPERATOR_OPEN = ("queued", "pending", "awaiting_operator", "open", "proposed", "awaiting_decision")
 OPERATOR_APPROVED = ("approved", "executed")
+_EXPECTED_REPLICATION_STATUS = {
+    "rejected": "failed",
+    "admitted": "passed",
+    "insufficient_history": "insufficient_history",
+}
 
 TICKET_ACTIONS = ("create_research_ticket", "promote_seed_candidate", "run_rapid_eval", "request_data_backfill")
 
@@ -225,6 +230,43 @@ def _episode(cycles: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
     return list(reversed(run))
 
 
+def _search_attempted(did: str, d_searches: List[Dict[str, Any]], d_age: int, *,
+                      ref: str, cycle_stale: bool, stale_days: int) -> Dict[str, Any]:
+    if not d_searches:
+        over = _stalled(d_age, SEARCH_BUDGET_CYCLES)
+        if over:
+            s_status, s_reason, s_span = "failed", "stalled:no_search_attempt", d_age
+        elif cycle_stale:
+            s_status, s_reason, s_span = "failed", "stalled:stale_cycle", stale_days
+        else:
+            s_status, s_reason, s_span = "pending", "no_search_attempt_yet", d_age
+        return _stage("search_attempted", s_status, s_reason, ref,
+                      demand_id=did, age_weekday_cycles=d_age,
+                      weekday_cycles=s_span, budget=SEARCH_BUDGET_CYCLES)
+    last = d_searches[-1]
+    return _stage("search_attempted", "passed", "search_attempted", last["_cycle"]["ref"],
+                  outcome=str(last.get("reason")), matched=last.get("matched"),
+                  attempts=len(d_searches), demand_id=did)
+
+
+def _merge_search_stages(demand: str, ordered_demands: List[str],
+                         search_stages: Mapping[str, Dict[str, Any]]) -> Dict[str, Any]:
+    if len(ordered_demands) <= 1:
+        return search_stages[demand]
+    failed = [search_stages[sid] for sid in ordered_demands if search_stages[sid]["status"] == "failed"]
+    if failed:
+        no_search = next((st for st in failed if st["reason"] == "stalled:no_search_attempt"), None)
+        return no_search if no_search is not None else failed[0]
+    if search_stages[demand]["status"] == "pending":
+        return search_stages[demand]
+    pending = next((search_stages[sid] for sid in ordered_demands if search_stages[sid]["status"] == "pending"), None)
+    return pending if pending is not None else search_stages[demand]
+
+
+def _budget_for_reason(reason: str) -> int:
+    return SEARCH_BUDGET_CYCLES if "no_search_attempt" in reason else SAME_OUTCOME_BUDGET_CYCLES
+
+
 def judge_persona(persona_id: str, cycles: List[Dict[str, Any]], history: Any, bindings: Any,
                   fetch_decision: Optional[Callable[[str], Any]] = None,
                   fetch_detail: Optional[Callable[[str], Any]] = None,
@@ -261,40 +303,27 @@ def judge_persona(persona_id: str, cycles: List[Dict[str, Any]], history: Any, b
     stages["demand_open"] = _stage("demand_open", "passed", "demand_open", ref, demand_id=demand,
                                    age_weekday_cycles=age, since=str(run[0]["day"]))
 
-    # search_attempted
-    searches = _discoveries(run, demand)
-    if not searches:
-        over = _stalled(age, SEARCH_BUDGET_CYCLES)
-        if over:
-            s_status, s_reason, s_span = "failed", "stalled:no_search_attempt", age
-        elif cycle_stale:
-            s_status, s_reason, s_span = "failed", "stalled:stale_cycle", stale_days
-        else:
-            s_status, s_reason, s_span = "pending", "no_search_attempt_yet", age
-        stages["search_attempted"] = _stage("search_attempted", s_status, s_reason, ref,
-                                            demand_id=demand, age_weekday_cycles=age,
-                                            weekday_cycles=s_span, budget=SEARCH_BUDGET_CYCLES)
-    else:
-        last = searches[-1]
-        stages["search_attempted"] = _stage("search_attempted", "passed", "search_attempted", last["_cycle"]["ref"],
-                                            outcome=str(last.get("reason")), matched=last.get("matched"),
-                                            attempts=len(searches))
-
     count = _orient(latest).get("candidate_count")
     latest_open_demands: List[str] = []
     for raw_d in _list(_orient(latest).get("open_demands")):
         sd = str(raw_d)
         if sd not in latest_open_demands:
             latest_open_demands.append(sd)
+    demand_searches: Dict[str, List[Dict[str, Any]]] = {}
+    demand_ages: Dict[str, int] = {}
+    demand_search_stages: Dict[str, Dict[str, Any]] = {}
     demand_bases: Dict[str, Dict[str, Any]] = {}
-    any_search = bool(searches)
     for did in latest_open_demands:
         d_run = run if did == demand else _demand_run_for(cycles, did)
-        d_searches = searches if did == demand else _discoveries(d_run, did)
+        d_searches = _discoveries(d_run, did)
         d_age = age if did == demand else weekday_cycles(d_run[0]["day"], latest["day"])
-        if d_searches:
-            any_search = True
+        demand_searches[did] = d_searches
+        demand_ages[did] = d_age
+        demand_search_stages[did] = _search_attempted(
+            did, d_searches, d_age, ref=ref, cycle_stale=cycle_stale, stale_days=stale_days)
         demand_bases[did] = _registered(d_run, did, d_searches, d_age)
+    searches = demand_searches[demand]
+    any_search = any(bool(demand_searches[did]) for did in latest_open_demands)
     corrupt_trace = next(
         (st for st in demand_bases.values()
          if st["status"] == "failed" and st["reason"].startswith("unreadable:")
@@ -311,9 +340,10 @@ def judge_persona(persona_id: str, cycles: List[Dict[str, Any]], history: Any, b
     has_registration_trace = _orient(latest).get("registration_trace") is not None
     base_code, base_over = _base_reg_info(registration)
     need_detail = any_search and fetch_detail is not None and corrupt_trace is None and (
-        (base_code == "search_only" and (has_registration_trace or base_over or len(latest_open_demands) > 1))
+        (base_code == "search_only" and (has_registration_trace or base_over))
         or len(latest_open_demands) > 1
     )
+    merged_search = _merge_search_stages(demand, latest_open_demands, demand_search_stages)
     if corrupt_trace is not None:
         registration = corrupt_trace
     elif need_detail:
@@ -328,13 +358,17 @@ def judge_persona(persona_id: str, cycles: List[Dict[str, Any]], history: Any, b
                     if k in registration["values"]}
             registration = _stage("registered", "failed", status, f"persona-detail:{persona_id}", **keep)
         else:
-            registration = _apply_owner_evidence(
+            registration, merged_search = _apply_owner_evidence(
                 open_demands, latest_open_demands, demand=demand, demand_bases=demand_bases,
+                demand_searches=demand_searches, demand_ages=demand_ages,
+                demand_search_stages=demand_search_stages,
                 all_visible_refs=all_visible_refs, tenant_id=latest["tenant_id"],
                 persona_id=persona_id, latest=latest, now=now, snapshot_at=snapshot_at,
+                cycle_stale=cycle_stale, stale_days=stale_days,
             )
     else:
         registration = _merge_base_demands(demand, latest_open_demands, demand_bases, all_visible_refs)
+    stages["search_attempted"] = merged_search
     if cycle_stale and stages["search_attempted"]["status"] != "failed" and registration["status"] == "pending":
         stale_values = {k: v for k, v in registration["values"].items()
                         if k not in ("weekday_cycles", "budget")}
@@ -351,9 +385,27 @@ def judge_persona(persona_id: str, cycles: List[Dict[str, Any]], history: Any, b
                                              candidate_count=count, visible_refs=visible)
     else:
         keys = [_head(e.get("reason")) for e in searches]
-        span = _span([e["_cycle"] for e in searches], keys)
+        primary_search_span = _span([e["_cycle"] for e in searches], keys)
+        all_summaries = [s for s in _list(registration["values"].get("open_demands")) if isinstance(s, dict)]
+        if all_summaries:
+            non_active_spans = [
+                int(s["span_weekday_cycles"]) for s in all_summaries
+                if s.get("state") != "active_evaluation"
+                and isinstance(s.get("span_weekday_cycles"), int)
+                and not isinstance(s.get("span_weekday_cycles"), bool)
+            ]
+            span = max(non_active_spans) if non_active_spans else primary_search_span
+        else:
+            d_spans = [
+                _span([e["_cycle"] for e in demand_searches[did]], [_head(e.get("reason")) for e in demand_searches[did]])
+                for did in latest_open_demands if demand_searches[did]
+            ]
+            span = max(d_spans) if d_spans else primary_search_span
         over = _stalled(span, SAME_OUTCOME_BUDGET_CYCLES)
         owner_ev = _dict(registration["values"].get("owner_evidence"))
+        any_approved = registration["status"] == "passed" or any(
+            _base_reg_info(demand_bases[did])[0] == "approved" for did in latest_open_demands
+        )
         if not count and registration["status"] == "pending" and registration["reason"].startswith("evaluation_rejected:"):
             eval_span = owner_ev.get("eval_outcome_span")
             eval_span = eval_span if isinstance(eval_span, int) and not isinstance(eval_span, bool) else span
@@ -362,7 +414,7 @@ def judge_persona(persona_id: str, cycles: List[Dict[str, Any]], history: Any, b
                 candidate_count=count, outcome=registration["reason"], weekday_cycles=eval_span,
                 budget=SAME_OUTCOME_BUDGET_CYCLES)
         else:
-            if registration["status"] == "passed":
+            if any_approved:
                 reason = "registered_not_visible"
                 outcome = keys[-1] if keys else None
             elif count:
@@ -447,6 +499,12 @@ def _registered(run, demand, searches, age) -> Dict[str, Any]:
         return _stage("registered", "failed", code, ref, **evidence)
     if code == "approved":
         visible = [r["candidate_ref"] for r in attempts if r["status"] == "approved" and r["candidate_ref"]]
+        if any(r["status"] == "missing_readback" for r in attempts):
+            over = _stalled(age, SAME_OUTCOME_BUDGET_CYCLES)
+            return _stage("registered", "failed" if over else "pending",
+                          "unreadable:registration_readback", ref,
+                          visible_refs=visible, weekday_cycles=age,
+                          budget=SAME_OUTCOME_BUDGET_CYCLES, **evidence)
         return _stage("registered", "passed", "registration_approved", ref, visible_refs=visible, **evidence)
 
     span = _span(run, [result[0] for result in results])
@@ -596,14 +654,32 @@ def _classify_gate_rejection(attempt: Mapping[str, Any], gate: Mapping[str, Any]
         details = _dict(rbv.get("details"))
         run_id = details.get("backtest_run_id")
         has_run_id = isinstance(run_id, str) and bool(run_id.strip())
-        bt_summary = _dict(_dict(gate.get("metadata")).get("backtest_summary"))
+        attempt_family = str(attempt.get("family_id") or "").strip()
+        raw_meta = gate.get("metadata")
+        meta = raw_meta if isinstance(raw_meta, dict) else {}
+        if meta.get("passed_all_required") is True:
+            return "real_backtest_validation:unverified", False, []
+        raw_bt_summary = meta.get("backtest_summary")
+        if raw_bt_summary is not None and not isinstance(raw_bt_summary, dict):
+            return "real_backtest_validation:unverified", False, []
+        bt_summary = raw_bt_summary if isinstance(raw_bt_summary, dict) else {}
         if "backtest_run_id" in bt_summary and bt_summary.get("backtest_run_id") != run_id:
             return "real_backtest_validation:unverified", False, []
-        if "family_id" in details and details.get("family_id") != str(attempt.get("family_id") or "").strip():
+        if "family_id" in details and details.get("family_id") != attempt_family:
             return "real_backtest_validation:unverified", False, []
-        if details.get("status") == "passed":
+        if "family_id" in bt_summary and bt_summary.get("family_id") != attempt_family:
+            return "real_backtest_validation:unverified", False, []
+        if details.get("status") == "passed" or bt_summary.get("status") == "passed":
+            return "real_backtest_validation:unverified", False, []
+        if ("status" in bt_summary and details.get("status") is not None
+                and bt_summary.get("status") != details.get("status")):
+            return "real_backtest_validation:unverified", False, []
+        if ("reason" in bt_summary and "reason" in details
+                and bt_summary.get("reason") != details.get("reason")):
             return "real_backtest_validation:unverified", False, []
         if details.get("status") == "screen_dropped" and has_run_id:
+            if "status" in bt_summary and bt_summary.get("status") != "screen_dropped":
+                return "real_backtest_validation:unverified", False, []
             return "real_backtest_validation:screen_dropped", True, ["screen_dropped"]
         raw_failed = details.get("failed_checks")
         all_failed = (
@@ -621,6 +697,22 @@ def _classify_gate_rejection(attempt: Mapping[str, Any], gate: Mapping[str, Any]
             and all(checks.get(c) is False for c in all_failed)
         )
         if details.get("status") in (None, "failed") and has_run_id and checks_ok:
+            if "status" in bt_summary and bt_summary.get("status") not in (None, "failed"):
+                return "real_backtest_validation:unverified", False, []
+            if "checks" in bt_summary:
+                bs_checks = bt_summary.get("checks")
+                if (not isinstance(bs_checks, dict) or not bs_checks
+                        or not all(isinstance(v, bool) for v in bs_checks.values())
+                        or bs_checks != checks):
+                    return "real_backtest_validation:unverified", False, []
+            if "failed_checks" in bt_summary:
+                bs_failed = bt_summary.get("failed_checks")
+                bs_all_failed = (
+                    [c.strip() for c in bs_failed if isinstance(c, str) and c.strip()]
+                    if isinstance(bs_failed, list) else None
+                )
+                if bs_all_failed is None or len(bs_all_failed) != len(bs_failed) or bs_all_failed != all_failed:
+                    return "real_backtest_validation:unverified", False, []
             return "real_backtest_validation", True, all_failed[:6]
         if details.get("reason"):
             return f"real_backtest_validation:{_head(details.get('reason'))}", False, []
@@ -643,8 +735,11 @@ def _top_reason(counts: Mapping[str, int]) -> str:
 
 def _summarize_demand(row: Mapping[str, Any], *, tenant_id: str, persona_id: str,
                       latest_day: date, ref_day: date, ref_time: datetime,
-                      now: Optional[datetime], primary: bool, primary_span: int,
+                      now: Optional[datetime], primary: bool, base_span: int,
                       trace_approved: bool = False,
+                      approved_trace_ids: Optional[set[str]] = None,
+                      has_packet_search: bool = True,
+                      packet_age: int = 0,
                       snapshot_at: Optional[datetime] = None) -> tuple[Optional[str], Dict[str, Any]]:
     """Summarize verified paper gate receipts for one open demand without copying foreign fields."""
     did = row["demand_id"]
@@ -720,6 +815,11 @@ def _summarize_demand(row: Mapping[str, Any], *, tenant_id: str, persona_id: str
                 or not isinstance(results, list) or not results):
             unverified_attempts += 1
             continue
+        expected_rep = _EXPECTED_REPLICATION_STATUS.get(str(attempt.get("status") or ""))
+        if (expected_rep is not None and "replication_status" in gate
+                and gate.get("replication_status") != expected_rep):
+            unverified_attempts += 1
+            continue
         raw_meta = gate.get("metadata")
         if raw_meta is not None:
             if not isinstance(raw_meta, dict):
@@ -743,14 +843,16 @@ def _summarize_demand(row: Mapping[str, Any], *, tenant_id: str, persona_id: str
             continue
         if "attempt_day" in attempt and attempt["attempt_day"] is not None:
             attempt_day = _parse_day(attempt["attempt_day"])
-            if attempt_day is None or abs((gate_ts.date() - attempt_day).days) > 1:
+            if attempt_day is None or not (0 <= (gate_ts.date() - attempt_day).days <= 1):
                 unverified_attempts += 1
                 continue
             used_legacy_date = False
         else:
             attempt_day = gate_ts.date()
             used_legacy_date = True
-        if attempt_day > ref_day or (now is not None and (attempt_day > now.date() or gate_ts > now + CLOCK_SKEW)):
+        eval_day = min(attempt_day, gate_ts.date())
+        if (attempt_day > ref_day or eval_day > ref_day
+                or (now is not None and (attempt_day > now.date() or eval_day > now.date() or gate_ts > now + CLOCK_SKEW))):
             unverified_attempts += 1
             continue
         if snapshot_at is not None and (
@@ -759,10 +861,10 @@ def _summarize_demand(row: Mapping[str, Any], *, tenant_id: str, persona_id: str
         ):
             unverified_attempts += 1
             continue
-        if gate_ts < created_at - CLOCK_SKEW or attempt_day < created_at.date():
+        if gate_ts < created_at - CLOCK_SKEW or eval_day < created_at.date():
             unverified_attempts += 1
             continue
-        verified_fresh.append((attempt_day, gate_ts, aid, attempt, gate, used_legacy_date))
+        verified_fresh.append((eval_day, gate_ts, aid, attempt, gate, used_legacy_date))
 
     verified_fresh.sort(key=lambda item: (item[0], item[1], item[2]))
     seen_templates = set()
@@ -792,7 +894,8 @@ def _summarize_demand(row: Mapping[str, Any], *, tenant_id: str, persona_id: str
         seen_gate_runs.add(gid)
         if attempt.get("status") == "admitted":
             if _dict(attempt.get("registration")).get("status") == "approved":
-                if not trace_approved:
+                in_trace = (aid in approved_trace_ids) if approved_trace_ids is not None else trace_approved
+                if not in_trace:
                     admitted_approved_missing_trace = True
             else:
                 admitted_unregistered += 1
@@ -837,7 +940,9 @@ def _summarize_demand(row: Mapping[str, Any], *, tenant_id: str, persona_id: str
     eval_outcome_span = weekday_cycles(first_qualifying_day, ref_day) if first_qualifying_day else None
     since_last_eval = weekday_cycles(last_qualifying_day, ref_day) if last_qualifying_day else None
     demand_age = weekday_cycles(created_at.date(), ref_day)
-    span_for_demand = primary_span if primary else demand_age
+    span_for_demand = max(base_span, demand_age)
+    no_search_span = max(packet_age, demand_age)
+    has_any_search = has_search or has_packet_search
     exhausted = (search_reason == "search_completed" and not admitted_unregistered and not trace_approved)
 
     if trace_approved:
@@ -859,6 +964,8 @@ def _summarize_demand(row: Mapping[str, Any], *, tenant_id: str, persona_id: str
             state = "stalled_evaluation_rejected"
         else:
             state = "active_evaluation"
+    elif not has_any_search:
+        state = "stalled_no_search_attempt" if _stalled(no_search_span, SEARCH_BUDGET_CYCLES) else "no_search_attempt"
     elif search_reason.startswith("template_search_unavailable:"):
         state = "stalled_search_unavailable" if _stalled(span_for_demand, SAME_OUTCOME_BUDGET_CYCLES) else "search_unavailable"
     elif non_numerical_total > 0:
@@ -895,6 +1002,7 @@ def _summarize_demand(row: Mapping[str, Any], *, tenant_id: str, persona_id: str
         "last_qualifying_evidence": last_qualifying_evidence,
         "last_evidence": last_qualifying_evidence or last_non_numerical_evidence,
         "span_weekday_cycles": span_for_demand,
+        "no_search_weekday_cycles": no_search_span,
         "search_run_at": str(ts.get("run_at")) if ts.get("run_at") else None,
     }
     return None, summary
@@ -922,6 +1030,10 @@ def _owner_state_verdict(summary: Mapping[str, Any]) -> tuple[str, str, int]:
         return "failed", f"stalled:evaluation_rejected:{top}", summary["eval_outcome_span"]
     if state == "active_evaluation":
         return "pending", f"evaluation_rejected:{top}", summary["eval_outcome_span"]
+    if state == "stalled_no_search_attempt":
+        return "failed", "stalled:no_search_attempt", summary["no_search_weekday_cycles"]
+    if state == "no_search_attempt":
+        return "pending", "no_search_attempt_yet", summary["no_search_weekday_cycles"]
     if state == "stalled_search_unavailable":
         return "failed", f"stalled:{summary['search_reason']}", span
     if state == "search_unavailable":
@@ -1005,11 +1117,16 @@ def _merge_base_demands(demand: str, latest_open_demands: List[str],
 def _apply_owner_evidence(open_demands: Dict[str, Dict[str, Any]],
                           latest_open_demands: List[str], *, demand: str,
                           demand_bases: Mapping[str, Dict[str, Any]],
+                          demand_searches: Mapping[str, List[Dict[str, Any]]],
+                          demand_ages: Mapping[str, int],
+                          demand_search_stages: Mapping[str, Dict[str, Any]],
                           all_visible_refs: List[str],
                           tenant_id: str, persona_id: str, latest: Mapping[str, Any],
                           now: Optional[datetime],
-                          snapshot_at: Optional[datetime] = None) -> Dict[str, Any]:
-    """Refine ``registered`` using scoped Research owner evidence without suppressing stalls."""
+                          snapshot_at: Optional[datetime] = None,
+                          cycle_stale: bool = False,
+                          stale_days: int = 0) -> tuple[Dict[str, Any], Dict[str, Any]]:
+    """Refine ``registered`` and ``search_attempted`` using scoped Research owner evidence without suppressing stalls."""
     ref = f"persona-detail:{persona_id}"
     latest_day = latest["day"]
     ref_day = latest_day
@@ -1027,12 +1144,19 @@ def _apply_owner_evidence(open_demands: Dict[str, Dict[str, Any]],
 
     all_summaries: List[Dict[str, Any]] = []
     verdicts: Dict[str, tuple[str, str, int, Optional[Dict[str, Any]]]] = {}
+    effective_search_stages: Dict[str, Dict[str, Any]] = {}
+    merged_visible_refs = list(all_visible_refs)
     primary_summary: Optional[Dict[str, Any]] = None
     missing_primary = demand not in open_demands
     missing_secondary = False
 
     for sid in ordered_demands:
         is_primary = sid == demand
+        if sid in demand_search_stages:
+            effective_search_stages[sid] = demand_search_stages[sid]
+        else:
+            effective_search_stages[sid] = _search_attempted(
+                sid, [], 0, ref=ref, cycle_stale=cycle_stale, stale_days=stale_days)
         if sid not in open_demands:
             if not is_primary:
                 missing_secondary = True
@@ -1050,8 +1174,18 @@ def _apply_owner_evidence(open_demands: Dict[str, Dict[str, Any]],
                 base_stage = _stage("registered", "failed", sec_trace_code, ref,
                                     demand_id=sid, attempts=sec_attempts)
             elif sec_trace_code == "approved":
-                base_stage = _stage("registered", "passed", "registration_approved", ref,
-                                    demand_id=sid, attempts=sec_attempts)
+                sec_visible = [r["candidate_ref"] for r in sec_attempts
+                               if r["status"] == "approved" and r["candidate_ref"]]
+                for vref in sec_visible:
+                    if vref not in merged_visible_refs:
+                        merged_visible_refs.append(vref)
+                if any(r["status"] == "missing_readback" for r in sec_attempts):
+                    base_stage = _stage("registered", "pending", "unreadable:registration_readback", ref,
+                                        demand_id=sid, attempts=sec_attempts, visible_refs=sec_visible,
+                                        weekday_cycles=0, budget=SAME_OUTCOME_BUDGET_CYCLES)
+                else:
+                    base_stage = _stage("registered", "passed", "registration_approved", ref,
+                                        demand_id=sid, attempts=sec_attempts, visible_refs=sec_visible)
             elif sec_trace_code in ("missing_readback", "registration_refused", "registration_failed"):
                 base_reason = "unreadable:registration_readback" if sec_trace_code == "missing_readback" else sec_trace_code
                 base_stage = _stage("registered", "pending", base_reason, ref,
@@ -1065,28 +1199,52 @@ def _apply_owner_evidence(open_demands: Dict[str, Dict[str, Any]],
         b_span = base_stage["values"].get("weekday_cycles", 0)
         if not isinstance(b_span, int) or isinstance(b_span, bool):
             b_span = 0
+        approved_trace_ids = {
+            r["attempt_id"] for r in _list(base_stage["values"].get("attempts"))
+            if isinstance(r, dict) and r.get("status") == "approved" and isinstance(r.get("attempt_id"), str)
+        }
         err, summary = _summarize_demand(
             open_demands[sid], tenant_id=tenant_id, persona_id=persona_id,
             latest_day=latest_day, ref_day=ref_day, ref_time=ref_time, now=now,
-            primary=is_primary, primary_span=b_span if is_primary else 0,
-            trace_approved=(b_code == "approved"), snapshot_at=snapshot_at,
+            primary=is_primary, base_span=b_span,
+            trace_approved=(b_code == "approved"),
+            approved_trace_ids=approved_trace_ids,
+            has_packet_search=bool(demand_searches.get(sid)),
+            packet_age=demand_ages.get(sid, 0),
+            snapshot_at=snapshot_at,
         )
         if err:
-            return _stage("registered", "failed", err, ref, **keep)
+            return (
+                _stage("registered", "failed", err, ref, **keep),
+                _merge_search_stages(demand, ordered_demands, effective_search_stages),
+            )
+        if summary["state"] == "stalled_no_search_attempt":
+            effective_search_stages[sid] = _stage(
+                "search_attempted", "failed", "stalled:no_search_attempt", ref,
+                demand_id=sid, age_weekday_cycles=summary["no_search_weekday_cycles"],
+                weekday_cycles=summary["no_search_weekday_cycles"], budget=SEARCH_BUDGET_CYCLES,
+            )
+        elif (effective_search_stages[sid]["status"] == "pending"
+              and summary["search_reason"] != "no_template_search"):
+            effective_search_stages[sid] = _stage(
+                "search_attempted", "passed", "search_attempted", ref,
+                outcome=summary["search_reason"], attempts=0, demand_id=sid,
+            )
         d_status, d_reason, d_span = _combine_demand_verdict(base_stage, summary)
         all_summaries.append(summary)
         verdicts[sid] = (d_status, d_reason, d_span, summary)
         if is_primary:
             primary_summary = summary
 
+    merged_search = _merge_search_stages(demand, ordered_demands, effective_search_stages)
     extra: Dict[str, Any] = {**keep, "open_demands": all_summaries}
-    if all_visible_refs:
-        extra["visible_refs"] = all_visible_refs
+    if merged_visible_refs:
+        extra["visible_refs"] = merged_visible_refs
     if primary_summary is not None:
         extra["owner_evidence"] = primary_summary
 
     if missing_primary:
-        return _stage("registered", "failed", "unreadable:open_demand_missing", ref, **extra)
+        return _stage("registered", "failed", "unreadable:open_demand_missing", ref, **extra), merged_search
 
     # Order-independent unreadable failures (including secondary missing_readback) always surface.
     for sid in ordered_demands:
@@ -1095,15 +1253,15 @@ def _apply_owner_evidence(open_demands: Dict[str, Dict[str, Any]],
         d_status, d_reason, d_span, _ = verdicts[sid]
         if d_status == "failed" and d_reason.startswith("unreadable:"):
             return _stage("registered", "failed", d_reason, ref,
-                          weekday_cycles=d_span, budget=SAME_OUTCOME_BUDGET_CYCLES, **extra)
+                          weekday_cycles=d_span, budget=SAME_OUTCOME_BUDGET_CYCLES, **extra), merged_search
 
     if missing_secondary:
-        return _stage("registered", "failed", "unreadable:open_demand_missing", ref, **extra)
+        return _stage("registered", "failed", "unreadable:open_demand_missing", ref, **extra), merged_search
 
     p_status, p_reason, p_span, _ = verdicts[demand]
     if p_status == "failed":
         return _stage("registered", "failed", p_reason, ref,
-                      weekday_cycles=p_span, budget=SAME_OUTCOME_BUDGET_CYCLES, **extra)
+                      weekday_cycles=p_span, budget=_budget_for_reason(p_reason), **extra), merged_search
 
     for sid in ordered_demands[1:]:
         d_status, d_reason, d_span, d_summary = verdicts[sid]
@@ -1116,23 +1274,24 @@ def _apply_owner_evidence(open_demands: Dict[str, Dict[str, Any]],
                 suffix = d_summary["state"].removeprefix("stalled_")
             else:
                 suffix = d_reason.removeprefix("stalled:")
-            return _stage("registered", "failed", f"stalled:secondary_demand:{sid}:{suffix}", ref,
-                          weekday_cycles=d_span, budget=SAME_OUTCOME_BUDGET_CYCLES, **extra)
+            sec_reason = f"stalled:secondary_demand:{sid}:{suffix}"
+            return _stage("registered", "failed", sec_reason, ref,
+                          weekday_cycles=d_span, budget=_budget_for_reason(sec_reason), **extra), merged_search
 
     if p_status == "pending":
         return _stage("registered", "pending", p_reason, ref,
-                      weekday_cycles=p_span, budget=SAME_OUTCOME_BUDGET_CYCLES, **extra)
+                      weekday_cycles=p_span, budget=_budget_for_reason(p_reason), **extra), merged_search
 
     for sid in ordered_demands[1:]:
         d_status, d_reason, d_span, _ = verdicts[sid]
         if d_status == "pending":
             reason = d_reason if d_reason.startswith("unreadable:") else f"secondary_demand:{sid}:{d_reason}"
             return _stage("registered", "pending", reason, ref,
-                          weekday_cycles=d_span, budget=SAME_OUTCOME_BUDGET_CYCLES, **extra)
+                          weekday_cycles=d_span, budget=_budget_for_reason(reason), **extra), merged_search
 
     return _stage("registered", "passed", "registration_approved", primary_base["evidence_ref"],
                   **{k: v for k, v in primary_base["values"].items() if k not in keep and k != "visible_refs"},
-                  **extra)
+                  **extra), merged_search
 
 
 def _consultation(episode, latest, candidate_stage) -> Dict[str, Any]:

@@ -1273,7 +1273,8 @@ def _fresh_attempt(aid, tid, did, pid="p1", *, day="2026-12-25", gate_ts=None, t
                    gate_run_id=None, status="rejected", failed_checks=("oos_sharpe_positive_after_costs",),
                    paper_only=True, include_attempt_day=True, backtest_run_id=None, checks=None,
                    registration=None, registration_error=None, criterion_id="real_backtest_validation",
-                   rbv_status="failed", rbv_reason=None, gate_metadata=None, rbv_family_id=None):
+                   rbv_status="failed", rbv_reason=None, gate_metadata=None, rbv_family_id=None,
+                   replication_status=None):
     ts = gate_ts or f"{day}T10:15:00Z"
     details = {"status": rbv_status}
     if backtest_run_id is not False:
@@ -1290,11 +1291,13 @@ def _fresh_attempt(aid, tid, did, pid="p1", *, day="2026-12-25", gate_ts=None, t
         "gate_run_id": f"gate-{aid}" if gate_run_id is None else gate_run_id,
         "candidate_id": aid,
         "admission_status": status,
-        "replication_status": "failed" if status == "rejected" else status,
         "timestamp": ts,
         "summary": "Real backtest failed admission conditions",
         "results": [{"criterion_id": criterion_id, "passed": status == "admitted", "details": details}],
     }
+    if replication_status is not False:
+        default_rep = "passed" if status == "admitted" else ("failed" if status == "rejected" else status)
+        gate_obj["replication_status"] = default_rep if replication_status is None else replication_status
     if gate_metadata is not None:
         gate_obj["metadata"] = gate_metadata
     row = {
@@ -1489,9 +1492,10 @@ def test_active_evaluation_never_resets_budget_past_three_weekday_cycles():
     assert stage(r_failed, "p1", "registered")["values"]["owner_evidence"]["eval_outcome_span"] == 4
 
 
-def test_secondary_demand_failure_is_not_suppressed_by_primary_active_or_approved():
-    # Primary active pending evaluation cannot hide secondary stalled registry timeout
-    packets = [_traced_packet("p1", "2026-12-25", demands=("rd-1", "rd-2"))]
+@pytest.mark.parametrize("order", [("rd-1", "rd-2"), ("rd-2", "rd-1")])
+def test_secondary_demand_failure_is_not_suppressed_by_primary_active_or_approved(order):
+    # Primary active pending evaluation cannot hide secondary stalled registry timeout (both orders)
+    packets = [_traced_packet("p1", "2026-12-25", demands=order)]
     details = {"p1": _detail_body("p1", [
         _demand_record("rd-1", "p1", search_reason="run_time_budget_exhausted",
                        attempts={"a1": _fresh_attempt("a1", "t:1", "rd-1", "p1", day="2026-12-25")}),
@@ -1499,23 +1503,32 @@ def test_secondary_demand_failure_is_not_suppressed_by_primary_active_or_approve
                        search_reason="template_search_unavailable:_RetrainFailure:registry timed out", attempts={}),
     ])}
     report = _run_with_details(packets, details)
-    assert report["verdict"] == "failed"
-    assert stage(report, "p1", "registered")["reason"] == "stalled:secondary_demand:rd-2:search_unavailable"
-    assert "rd-2" in probe.render(report)[-2000:] and "registry_timeout" in probe.render(report)[-2000:]
+    assert report["verdict"] == "failed" and report["failed_personas"] == ["p1"]
+    reg = stage(report, "p1", "registered")
+    assert reg["status"] == "failed"
+    if order[0] == "rd-1":
+        assert reg["reason"] == "stalled:secondary_demand:rd-2:search_unavailable"
+    else:
+        assert reg["reason"] == "stalled:template_search_unavailable:registry_timeout"
+    tail = probe.render(report)[-2000:]
+    assert "rd-2" in tail and "registry_timeout" in tail
 
-    # Primary approved registration cannot hide secondary expired open demand
+    # Primary approved registration cannot hide secondary expired open demand (both orders)
     app_packets, app_history = candidate_cycles()
-    app_packets[-1]["pool_autonomy"]["orient"]["open_demands"] = ["rd-1", "rd-2"]
+    app_packets[-1]["pool_autonomy"]["orient"]["open_demands"] = list(order)
     app_packets[-1]["pool_autonomy"]["orient"]["registration_trace"]["demands"]["rd-2"] = []
     app_details = {"p1": _detail_body("p1", [
         _demand_record("rd-1", "p1", attempts={}),
-        _demand_record("rd-2", "p1", created_at="2026-11-20T10:00:00Z", expires_at="2026-12-20T10:00:00Z", attempts={}),
+        _demand_record("rd-2", "p1", created_at="2026-11-20T10:00:00Z", expires_at="2026-12-08T10:00:00Z", attempts={}),
     ], snapshot_at="2026-12-09T12:00:00Z")}
-    # Force expiry relative to NOW=2026-12-09
-    app_details["p1"]["data"]["strategyPool"]["openDemands"][1]["expires_at"] = "2026-12-08T10:00:00Z"
     app_report = _run_with_details(app_packets, app_details, now=NOW, history=app_history)
-    assert app_report["verdict"] == "failed"
-    assert stage(app_report, "p1", "registered")["reason"] == "stalled:secondary_demand:rd-2:expired"
+    assert app_report["verdict"] == "failed" and app_report["failed_personas"] == ["p1"]
+    app_reg = stage(app_report, "p1", "registered")
+    assert app_reg["status"] == "failed"
+    if order[0] == "rd-1":
+        assert app_reg["reason"] == "stalled:secondary_demand:rd-2:expired"
+    else:
+        assert app_reg["reason"] == "stalled:demand_expired"
 
 
 @pytest.mark.parametrize("case,attempts,expected_reason", [
@@ -1776,6 +1789,37 @@ def test_render_tail_preserves_all_stalled_and_verdict_under_many_demands():
     ("contradictory_source_task_id",
      _fresh_attempt("a1", "t:1", "rd-1", day="2026-12-25", gate_metadata={"source_task_id": "rd-OTHER"}),
      None),
+    ("contradictory_replication_status_passed",
+     _fresh_attempt("a1", "t:1", "rd-1", day="2026-12-25", replication_status="passed"),
+     None),
+    ("contradictory_replication_status_pending",
+     _fresh_attempt("a1", "t:1", "rd-1", day="2026-12-25", replication_status="pending"),
+     None),
+    ("contradictory_passed_all_required_true",
+     _fresh_attempt("a1", "t:1", "rd-1", day="2026-12-25", gate_metadata={"passed_all_required": True}),
+     None),
+    ("contradictory_backtest_summary_status_passed",
+     _fresh_attempt("a1", "t:1", "rd-1", day="2026-12-25", backtest_run_id="bt-a1",
+                    gate_metadata={"backtest_summary": {"backtest_run_id": "bt-a1", "status": "passed"}}),
+     None),
+    ("contradictory_backtest_summary_family_id",
+     _fresh_attempt("a1", "t:1", "rd-1", day="2026-12-25", backtest_run_id="bt-a1",
+                    gate_metadata={"backtest_summary": {"backtest_run_id": "bt-a1", "family_id": "template:other"}}),
+     None),
+    ("contradictory_backtest_summary_checks_all_true",
+     _fresh_attempt("a1", "t:1", "rd-1", day="2026-12-25", backtest_run_id="bt-a1",
+                    gate_metadata={"backtest_summary": {
+                        "backtest_run_id": "bt-a1",
+                        "checks": {"oos_sharpe_positive_after_costs": True},
+                    }}),
+     None),
+    ("contradictory_backtest_summary_failed_checks_empty",
+     _fresh_attempt("a1", "t:1", "rd-1", day="2026-12-25", backtest_run_id="bt-a1",
+                    gate_metadata={"backtest_summary": {"backtest_run_id": "bt-a1", "failed_checks": []}}),
+     None),
+    ("attempt_day_shifted_later_than_gate_ts",
+     _fresh_attempt("a1", "t:1", "rd-1", day="2026-12-22", gate_ts="2026-12-21T10:15:00Z"),
+     None),
     ("contradictory_demand_ref",
      _fresh_attempt("a1", "t:1", "rd-1", day="2026-12-25", gate_metadata={"demand_ref": "rd-OTHER"}),
      None),
@@ -1867,9 +1911,10 @@ def test_matching_source_task_id_legacy_and_pre_snapshot_evidence_accepted():
     assert r_ok["verdict"] == "pending"
     assert stage(r_ok, "p1", "registered")["values"]["owner_evidence"]["fresh_latest"] == 1
 
-    # Valid legacy receipt without attempt_day and without gate.metadata still counts
-    att_leg = _fresh_attempt("a-leg", "t:leg", "rd-1", day="2026-12-25", include_attempt_day=False)
-    assert "metadata" not in att_leg["gate"]
+    # Valid legacy receipt without attempt_day, gate.metadata, and gate.replication_status still counts
+    att_leg = _fresh_attempt("a-leg", "t:leg", "rd-1", day="2026-12-25", include_attempt_day=False,
+                             replication_status=False)
+    assert "metadata" not in att_leg["gate"] and "replication_status" not in att_leg["gate"]
     r_leg = _run_with_details(
         packets,
         {"p1": _detail_body("p1", [_demand_record("rd-1", "p1", search_reason="run_time_budget_exhausted",
@@ -1879,6 +1924,158 @@ def test_matching_source_task_id_legacy_and_pre_snapshot_evidence_accepted():
     assert r_leg["verdict"] == "pending"
     ev_leg = stage(r_leg, "p1", "registered")["values"]["owner_evidence"]
     assert ev_leg["fresh_latest"] == 1 and ev_leg["legacy_undated_attempt_day"] == 1
+
+    # Exact writer-mirrored gate.metadata.backtest_summary matching details is accepted
+    att_writer = _fresh_attempt(
+        "a-w", "t:w", "rd-1", day="2026-12-25", backtest_run_id="bt-w",
+        checks={"oos_sharpe_positive_after_costs": False},
+        failed_checks=("oos_sharpe_positive_after_costs",),
+        rbv_family_id="template:qlib_alpha158:beta",
+        replication_status="failed",
+        gate_metadata={
+            "source_task_id": "rd-1",
+            "passed_all_required": False,
+            "backtest_summary": {
+                "backtest_run_id": "bt-w",
+                "status": "failed",
+                "family_id": "template:qlib_alpha158:beta",
+                "checks": {"oos_sharpe_positive_after_costs": False},
+                "failed_checks": ["oos_sharpe_positive_after_costs"],
+            },
+        },
+    )
+    r_writer = _run_with_details(
+        packets,
+        {"p1": _detail_body("p1", [_demand_record("rd-1", "p1", search_reason="run_time_budget_exhausted",
+                                                  attempts={"a-w": att_writer})])},
+        now=HOSTED_NOW,
+    )
+    assert r_writer["verdict"] == "pending"
+    assert stage(r_writer, "p1", "registered")["values"]["owner_evidence"]["fresh_latest"] == 1
+
+
+def test_midnight_rollover_never_moves_stale_attempt_into_budget():
+    packets = [_traced_packet("p1", d) for d in ("2026-12-18", "2026-12-25")]
+    att = _fresh_attempt("a1", "t:1", "rd-1", day="2026-12-21", gate_ts="2026-12-22T00:05:00Z")
+    detail = _detail_body("p1", [_demand_record("rd-1", "p1", search_reason="run_time_budget_exhausted",
+                                                attempts={"a1": att})])
+    report = _run_with_details(packets, {"p1": detail}, now=HOSTED_NOW)
+    reg = stage(report, "p1", "registered")
+    assert report["verdict"] == "failed"
+    assert reg["status"] == "failed" and reg["reason"] == "stalled:no_new_evaluations"
+    assert reg["values"]["owner_evidence"]["last_qualifying_day"] == "2026-12-21"
+
+
+@pytest.mark.parametrize("order", [("rd-1", "rd-2"), ("rd-2", "rd-1")])
+def test_no_search_attempt_budget_is_order_independent_across_open_demands(order):
+    # Dec 22-25: both open, discovery only for rd-1 with one valid Dec 25 rejection,
+    # rd-2 created Dec 22 09Z has_search=False (3 weekday cycles > 2-cycle no-search budget).
+    days = ("2026-12-22", "2026-12-23", "2026-12-24", "2026-12-25")
+    packets = []
+    for day in days:
+        pk = _traced_packet("p1", day, demands=order)
+        pk["pool_autonomy"]["act"]["discovery"] = [
+            {"demand_id": "rd-1", "matched": 0, "reason": None, "actions": []}
+        ]
+        packets.append(pk)
+    detail = _detail_body("p1", [
+        _demand_record("rd-1", "p1", created_at="2026-12-22T09:00:00Z", search_reason="run_time_budget_exhausted",
+                       attempts={"a1": _fresh_attempt("a1", "t:1", "rd-1", "p1", day="2026-12-25")}),
+        _demand_record("rd-2", "p1", created_at="2026-12-22T09:00:00Z", has_search=False),
+    ])
+
+    # With owner detail
+    r_detail = _run_with_details(packets, {"p1": detail}, now=HOSTED_NOW)
+    assert r_detail["verdict"] == "failed" and r_detail["failed_personas"] == ["p1"]
+    s_det = stage(r_detail, "p1", "search_attempted")
+    assert s_det["status"] == "failed" and s_det["reason"] == "stalled:no_search_attempt"
+    assert s_det["values"]["demand_id"] == "rd-2"
+    assert s_det["values"]["weekday_cycles"] == 3 and s_det["values"]["budget"] == 2
+
+    # Without owner detail
+    r_no_detail = probe.judge(
+        body(packets), lambda pid: {"data": {"published": {}}}, bindings_body([]), HOSTED_NOW,
+    )
+    assert r_no_detail["verdict"] == "failed" and r_no_detail["failed_personas"] == ["p1"]
+    s_nod = stage(r_no_detail, "p1", "search_attempted")
+    assert s_nod["status"] == "failed" and s_nod["reason"] == "stalled:no_search_attempt"
+    assert s_nod["values"]["demand_id"] == "rd-2"
+    assert s_nod["values"]["weekday_cycles"] == 3 and s_nod["values"]["budget"] == 2
+
+    # Single Dec 25 packet with owner detail showing rd-2 created Dec 22 09Z and no search
+    r_single = _run_with_details([packets[-1]], {"p1": detail}, now=HOSTED_NOW)
+    assert r_single["verdict"] == "failed" and r_single["failed_personas"] == ["p1"]
+    s_single = stage(r_single, "p1", "search_attempted")
+    assert s_single["status"] == "failed" and s_single["reason"] == "stalled:no_search_attempt"
+    assert s_single["values"]["demand_id"] == "rd-2"
+    assert s_single["values"]["weekday_cycles"] == 3 and s_single["values"]["budget"] == 2
+
+    # Positive control inside 2-cycle no-search budget (Dec 22-24 at 2026-12-24T12:00Z)
+    detail_24 = _detail_body("p1", [
+        _demand_record("rd-1", "p1", created_at="2026-12-22T09:00:00Z", search_reason="run_time_budget_exhausted",
+                       attempts={"a1": _fresh_attempt("a1", "t:1", "rd-1", "p1", day="2026-12-24")}),
+        _demand_record("rd-2", "p1", created_at="2026-12-22T09:00:00Z", has_search=False),
+    ], snapshot_at="2026-12-24T12:00:00Z")
+    r_ok = _run_with_details(packets[:3], {"p1": detail_24}, now=datetime(2026, 12, 24, 12, 0, tzinfo=timezone.utc))
+    assert r_ok["verdict"] == "pending" and r_ok["failed_personas"] == []
+
+
+@pytest.mark.parametrize("with_detail", [False, True])
+def test_same_demand_mixed_approved_and_missing_readback_fails_while_preserving_running_proof(with_detail):
+    cycles, history = candidate_cycles()
+    dec01 = _traced_packet("p1", "2026-12-01", demands=("rd-1",))
+    packets = [dec01] + cycles
+    for pk in packets:
+        pk["pool_autonomy"]["orient"]["registration_trace"]["demands"]["rd-1"] = [
+            {"status": "approved", "attempt_id": "art-1", "registry_id": "art-1", "candidate_ref": "art-1",
+             "approval_decision_id": "apv-1", "baseline_ref": "apv-1"},
+            {"attempt_id": "art-2", "status": "missing_readback"},
+        ]
+    binding = {"runtime_id": "rt-1", "status": "active", "artifact_id": "env-1", "artifact_version": "v7",
+               "capital_pool_id": "cp-1", "deployment_mode": "paper"}
+    if with_detail:
+        detail = _detail_body("p1", [
+            _demand_record("rd-1", "p1", created_at="2026-12-01T10:00:00Z", attempts={}),
+        ], snapshot_at="2026-12-09T12:00:00Z")
+        report = _run_with_details(packets, {"p1": detail}, now=NOW,
+                                   bindings=bindings_body([binding]), history=history)
+    else:
+        report = run(packets, history=history, bindings=bindings_body([binding]))
+    assert report["verdict"] == "failed" and report["failed_personas"] == ["p1"]
+    reg = stage(report, "p1", "registered")
+    assert reg["status"] == "failed" and reg["reason"] == "unreadable:registration_readback"
+    for downstream in ("candidate_visible", "consultation", "operator_decision", "admitted", "published", "running"):
+        assert stage(report, "p1", downstream)["status"] == "passed", (with_detail, downstream)
+    ops = report["personas"][0]["operational_status"]
+    assert ops["registration"] == "failed" and ops["final_membership"] == "passed"
+
+    # Positive control: approved + registration_refused (no missing_readback) -> all 9 pass
+    if not with_detail:
+        refused_packets = [dec01] + [dict(pk) for pk in cycles]
+        refused_packets = json.loads(json.dumps(refused_packets))
+        for pk in refused_packets:
+            pk["pool_autonomy"]["orient"]["registration_trace"]["demands"]["rd-1"] = [
+                {"status": "approved", "attempt_id": "art-1", "registry_id": "art-1", "candidate_ref": "art-1",
+                 "approval_decision_id": "apv-1", "baseline_ref": "apv-1"},
+                {"attempt_id": "art-2", "status": "registration_refused"},
+            ]
+        r_pass = run(refused_packets, history=history, bindings=bindings_body([binding]))
+        assert r_pass["verdict"] == "passed"
+        assert [s["status"] for s in r_pass["personas"][0]["stages"]] == ["passed"] * 9
+
+        # Within-budget control: Dec 4-8 (2 weekday cycles <= 3) stays pending at registered, running passed
+        short_packets = json.loads(json.dumps(cycles))
+        for pk in short_packets:
+            pk["pool_autonomy"]["orient"]["registration_trace"]["demands"]["rd-1"] = [
+                {"status": "approved", "attempt_id": "art-1", "registry_id": "art-1", "candidate_ref": "art-1",
+                 "approval_decision_id": "apv-1", "baseline_ref": "apv-1"},
+                {"attempt_id": "art-2", "status": "missing_readback"},
+            ]
+        r_pend = run(short_packets, history=history, bindings=bindings_body([binding]))
+        assert r_pend["verdict"] == "pending" and r_pend["failed_personas"] == []
+        assert stage(r_pend, "p1", "registered")["status"] == "pending"
+        assert stage(r_pend, "p1", "registered")["reason"] == "unreadable:registration_readback"
+        assert stage(r_pend, "p1", "running")["status"] == "passed"
 
 
 @pytest.mark.parametrize("order", [("rd-1", "rd-2"), ("rd-2", "rd-1")])
