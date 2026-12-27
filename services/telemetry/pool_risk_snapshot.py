@@ -1263,13 +1263,13 @@ def _publish_latest_account(current: dict[str, Any], days: Mapping[str, Mapping[
         current.pop(ACCOUNT_REVISION_KEY, None)
 
 
-def _record_stored_book(current: dict[str, Any]) -> list[Optional[str]]:
-    """Record the same binding's official ledger book, and give a summary stored without day records its cache.
+def _record_stored_book(current: dict[str, Any], book: Any) -> list[Optional[str]]:
+    """Record the same binding's official ledger book and its standing refusal, and give a summary stored
+    without day records its cache.
 
     The cached values are kept only when they are the book's own, which says what positions they had. The
     book's revision belongs to its latest publication, so the cache's earlier ``as_of`` day carries none.
     """
-    book = current.get("ledger_book")
     if not isinstance(book, Mapping) or not book.get("binding_id") or book["binding_id"] != current.get("binding_id"):
         return []
     facts = {**(book.get("account_facts") or {}), "ledger_revision": book.get("revision")}
@@ -1284,6 +1284,10 @@ def _record_stored_book(current: dict[str, Any]) -> list[Optional[str]]:
             at = None
         _record_account(current, {**record, "day": cached["as_of"], "at": at, "revision": None})
     changed.append(_record_account(current, record))
+    refusal = book.get("refusal")
+    if isinstance(refusal, Mapping):
+        refused = {"unavailable_reason": refusal.get("code")}
+        changed.append(_record_account(current, _account_record(refused, refusal.get("at"))))
     return changed
 
 
@@ -2035,15 +2039,18 @@ def _rebuild_closed_days(
 
 
 def apply_event(current: dict[str, Any], event: Mapping[str, Any], *, observation: Optional[Mapping[str, Any]],
-                metadata: Mapping[str, Any]) -> None:
-    """Fold one event into the summary's snapshot rows. Never raises into the projection path."""
+                metadata: Mapping[str, Any], prior_book: Any = None) -> None:
+    """Fold one event into the summary's snapshot rows. Never raises into the projection path.
+
+    ``prior_book`` is the ledger book the summary held before this event replaced it.
+    """
     try:
-        _apply_event(current, event, observation=observation, metadata=metadata)
+        _apply_event(current, event, observation=observation, metadata=metadata, prior_book=prior_book)
     except Exception as exc:  # noqa: BLE001 - measurement must never break telemetry ingest
         current["pool_risk_snapshot_error"] = type(exc).__name__
 
 
-def _apply_event(current, event, *, observation, metadata) -> None:
+def _apply_event(current, event, *, observation, metadata, prior_book) -> None:
     if str(current.get("deployment_stage") or "").lower() != "paper":
         return
     _reset_stale_policy_meta_if_cleared(current)
@@ -2062,7 +2069,9 @@ def _apply_event(current, event, *, observation, metadata) -> None:
 
     account_days_changed: list[Optional[str]] = []
     if event_type in ("runtime_state_snapshot", "heartbeat"):
-        account_days_changed += _record_stored_book(current)
+        # The replaced book first: a summary stored without day records holds its version nowhere else.
+        for book in (prior_book, current.get("ledger_book")):
+            account_days_changed += _record_stored_book(current, book)
         account_days_changed.append(
             _record_account(current, _account_record(metadata.get("account_facts"), event.get("created_at"))))
         raw_policy = metadata.get("risk_policy_facts")

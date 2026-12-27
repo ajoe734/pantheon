@@ -2587,6 +2587,7 @@ class RuntimeSummaryProjectionStore:
             _pool_risk_snapshot.apply_event(
                 current, event, observation=observation,
                 metadata=metadata if isinstance(metadata, dict) else {},
+                prior_book=(prior_summary or {}).get("ledger_book"),
             )
             current["health_summary"] = self._health_summary(current)
             self._summaries[summary_key] = current

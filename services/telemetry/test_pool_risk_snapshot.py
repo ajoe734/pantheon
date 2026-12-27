@@ -3933,3 +3933,54 @@ def test_r14_newer_publication_measured_after_a_refusal_lifts_it(tmp_path, order
     served = _r13_replay(path, [events[name] for name in order])
     row = {r["as_of"]: r for r in served["pool_risk_snapshots"]}[dec23.isoformat()]
     assert (row["equity"], row["ladder_state"]) == (94000.0, "reduce_only")
+
+
+_R16_CASES = (
+    ["A|BC", "A|CB", "AE|BC", "AE|CB", "AE|RC", "AE|CR"]
+    + ["AE|" + "".join(p) for p in itertools.permutations("HCI")]
+)
+
+
+@pytest.mark.parametrize("upgraded", [True, False])
+@pytest.mark.parametrize("case", _R16_CASES)
+def test_r16_upgrade_keeps_stored_ledger_version_refusal_and_time(tmp_path, case, upgraded):
+    """A summary stored without day records keeps its book's version, refusal and time through the upgrade.
+
+    Events left of ``|`` are stored in the earlier format when ``upgraded``; R really republishes rev 21.
+    """
+    days = _trading_days_nov27_dec24()
+    dec23, dec24 = days[-2], days[-1]
+    path = _r13_history(tmp_path, days[:-2])
+    events = {
+        "A": _r14_book(dec23, "05:10:00", "a", cash=94000.0, revision=21, fills=1),
+        "E": _r14_refusal(dec23, "05:20:00", "e"),
+        "B": _r14_book(dec23, "06:30:00", "b", cash=100000.0, revision=20, fills=1),
+        "R": _r14_book(dec23, "06:30:00", "r", cash=94000.0, revision=21, fills=1),
+        "C": _r14_book(dec24, "06:00:00", "c", cash=100000.0, revision=22, fills=1),
+        "H": _plain_hb(dec23, created=f"{dec23.isoformat()}T06:00:00Z", event_id="h"),
+        "I": _plain_hb(dec23, created=f"{dec23.isoformat()}T06:31:00Z", event_id="i"),
+    }
+    before, after = case.split("|")
+    _r13_replay(path, [events[name] for name in before])
+    if upgraded:
+        _reopen_stripped_summary(
+            RuntimeSummaryProjectionStore(path=path),
+            Path(path),
+            row_keys=("_account_revision", "_account_fill_count", "_observed_at"),
+            summary_keys=(prs.ACCOUNT_REVISION_KEY, prs.ACCOUNT_OBSERVED_AT_KEY),
+        )
+    served = _r13_replay(path, [events[name] for name in after])
+    by_day = {r["as_of"]: r for r in served["pool_risk_snapshots"]}
+    health, verdict = _eval_served_verdict(served, dec24)
+    if "E" in before and "R" not in after:
+        assert dec23.isoformat() not in by_day
+        assert len(by_day) == 19
+        assert health["drawdown_utilisation"]["status"] == "unknown"
+        assert verdict["status"] == "pending", verdict
+        return
+    assert len(by_day) == 20
+    row = by_day[dec23.isoformat()]
+    assert (row["equity"], row["ladder_state"]) == (94000.0, "reduce_only")
+    assert row["drawdown_pct"] == pytest.approx(0.06)
+    assert health["drawdown_utilisation"]["value"] == pytest.approx(0.06)
+    assert verdict["status"] == "passed", verdict
