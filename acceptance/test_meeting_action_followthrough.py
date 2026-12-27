@@ -2700,3 +2700,115 @@ def test_direct_human_ticket_shared_input_checks_and_normal_submit_replay(
         assert expected_err in result[expected_bucket], (scenario, expected_err, result)
         if expected_verdict == "unavailable":
             assert result["failed"] == [], (scenario, result)
+
+
+@pytest.mark.parametrize("variant,expected_verdict,expected_bucket", [
+    ("match", "passed", None),
+    ("legacy", "passed", None),
+    ("lost_reply_returned", "passed", None),
+    ("lost_reply_accepted", "passed", None),
+    ("wrong_revision_submitted", "violation", "failed"),
+    ("wrong_revision_returned_state", "violation", "failed"),
+    ("wrong_revision_later_accept", "violation", "failed"),
+    ("tampered_v3_digest", "violation", "failed"),
+    ("tampered_v3_source", "violation", "failed"),
+    ("tampered_v3_body", "violation", "failed"),
+    ("tampered_v3_checksum", "violation", "failed"),
+    ("missing_v3_receipt", "unavailable", "unavailable"),
+    ("copy_review_wrong_sub_rev", "violation", "failed"),
+    ("snapshot_review_wrong_sub_rev", "violation", "failed"),
+    ("current_self_review", "violation", "failed"),
+    ("snapshot_self_review", "violation", "failed"),
+    ("old_human_input", "violation", "failed"),
+    ("review_before_any_return", "violation", "failed"),
+])
+def test_original_submit_note_lost_reply_and_continuation_copies_replay(
+    tmp_path, variant, expected_verdict, expected_bucket
+):
+    if variant == "lost_reply_accepted":
+        d = json.loads(json.dumps(component_chain()))
+        t = d[TP]
+        p = d[PP]["data"]
+        plan = p["persona_cycle"]["meeting_action_attempts"][0]
+        evidence = next(n for n in t["evidence_notes"] if n["note_id"] == "note-result")
+        plan["note"] = {k: evidence[k] for k in ("title", "body", "source_refs")}
+        plan["result"].update(revision=4, owner_state="accepted")
+        h = hosted()
+        list_path = "/api/v1/research/tickets?meeting_linked=true&meeting_type=MT-1&subject_ref=pool%3Apersona-6507750312870d03a241&page_size=24"
+        viewer_responses = {**h["viewer"], list_path: {"data": [], "page_info": {"next_page_token": None}}}
+        bundle = {
+            "input_source": "synthetic_lost_reply_accepted_replay",
+            "m1": M1,
+            "m2": M2,
+            "scope": list(SCOPE),
+            "packet_ids": [PID, RPID],
+            "operator_responses": d,
+            "viewer_responses": viewer_responses,
+        }
+    else:
+        bundle = json.loads(json.dumps(_resumed_human_replay_bundle()))
+        d = bundle["operator_responses"]
+        t = d[TP]
+        h = t["lifecycle_history"]
+        snapshot = d[maf.MEETING_PATH.format(M2)]["data"]["prior_actions"][0]
+        source = json.loads(json.dumps(component_chain()))
+        packet = source[PP]["data"]
+        packet.update(packet_id="original-submit", created_at="2026-11-26T09:02:00Z")
+        plan = packet["persona_cycle"]["meeting_action_attempts"][0]
+        res = plan["result"]
+        res["packet_id"] = plan["packet_id"] = packet["packet_id"]
+        evidence = next(n for n in source[TP]["evidence_notes"] if n["note_id"] == "note-result")
+        if variant != "legacy":
+            plan["note"] = {k: evidence[k] for k in ("title", "body", "source_refs")}
+            for obj in (h[7], snapshot):
+                obj["review_decision"] = copy.deepcopy(h[4]["review_decision"])
+        bundle["packet_ids"].insert(0, packet["packet_id"])
+        d["/bff/ooda/packets/" + packet["packet_id"]] = source[PP]
+
+        if variant == "lost_reply_returned":
+            res.update(revision=4, owner_state="returned")
+        elif variant == "wrong_revision_submitted":
+            res["revision"] = 7
+        elif variant == "wrong_revision_returned_state":
+            res["revision"] = 4
+        elif variant == "wrong_revision_later_accept":
+            res.update(revision=8, owner_state="accepted")
+        elif variant == "tampered_v3_digest":
+            t["historical_evidence_receipts"][1]["source_refs_digest"] = "0" * 64
+        elif variant == "tampered_v3_source":
+            plan["note"]["source_refs"] = ["unmatched"]
+        elif variant == "tampered_v3_body":
+            plan["note"]["body"] = "tampered"
+        elif variant == "tampered_v3_checksum":
+            res["evidence_refs"][0]["checksum"] = "f" * 64
+        elif variant == "missing_v3_receipt":
+            t["historical_evidence_receipts"] = [
+                rec for rec in t["historical_evidence_receipts"] if rec.get("note_id") != "note-result"
+            ]
+        elif variant == "copy_review_wrong_sub_rev":
+            h[7]["review_decision"]["submission_revision"] = 7
+        elif variant == "snapshot_review_wrong_sub_rev":
+            snapshot["review_decision"]["submission_revision"] = 7
+        elif variant == "current_self_review":
+            h[7]["review_decision"]["reviewed_by"] = t["owner"]
+        elif variant == "snapshot_self_review":
+            snapshot["review_decision"]["reviewed_by"] = t["owner"]
+        elif variant == "old_human_input":
+            h[7]["human_input"] = copy.deepcopy(h[2]["human_input"])
+        elif variant == "review_before_any_return":
+            h[3]["review_decision"] = copy.deepcopy(h[4]["review_decision"])
+
+    proc = _run_maf_replay_cli(tmp_path, json.dumps(bundle))
+    result = json.loads(proc.stdout)
+    assert result["verification_boundary"]["hosted_acceptance_claim"] is False
+    assert "Measured component result" not in proc.stdout
+    assert "Component report" not in proc.stdout
+    if expected_verdict == "passed":
+        assert proc.returncode == 0 and result["passed"] is True and result["verdict"] == "passed", result
+        assert result["failed"] == [] and result["unavailable"] == []
+    else:
+        assert proc.returncode == 1 and result["passed"] is False and result["verdict"] == expected_verdict, (variant, result)
+        assert result[expected_bucket], (variant, result)
+        if variant == "missing_v3_receipt":
+            assert result["failed"] == [], result
+            assert f"Research:evidence_notes:{TID}:note-result" in result["unavailable"], result
