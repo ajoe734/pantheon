@@ -26,6 +26,78 @@ ROOT = Path(__file__).resolve().parents[1]
 WORKFLOW_PATH = ROOT / ".github" / "workflows" / "dev-tw-market-refresh.yml"
 DEPLOY_SCRIPT = ROOT / "scripts" / "deploy_nonprod_vm.sh"
 
+_DEPLOY_SCRIPT_TEXT_CACHE: str | None = None
+_COMPILED_HEREDOCS: dict[tuple[str, str], Any] = {}
+
+
+def _deploy_script_text() -> str:
+    global _DEPLOY_SCRIPT_TEXT_CACHE
+    if _DEPLOY_SCRIPT_TEXT_CACHE is None:
+        _DEPLOY_SCRIPT_TEXT_CACHE = DEPLOY_SCRIPT.read_text(encoding="utf-8")
+    return _DEPLOY_SCRIPT_TEXT_CACHE
+
+
+def _exec_embedded_python(
+    code: str,
+    argv: list[str],
+    *,
+    env: dict[str, str] | None = None,
+    label: str = "<embedded>",
+    fixed_now: str | None = None,
+) -> Any:
+    """Execute an embedded heredoc in-process with isolated env, argv, stdio, and optional fixed clock."""
+    import builtins
+    import types
+
+    key = (label, code)
+    compiled = _COMPILED_HEREDOCS.get(key)
+    if compiled is None:
+        compiled = compile(code, label, "exec")
+        _COMPILED_HEREDOCS[key] = compiled
+    stdout_buf = io.StringIO()
+    stderr_buf = io.StringIO()
+    globals_ns: dict[str, Any] = {"__name__": "__main__"}
+    if fixed_now is not None:
+        import datetime as _dt_mod
+
+        fixed_dt = _dt_mod.datetime.fromisoformat(fixed_now.replace("Z", "+00:00"))
+
+        class _FixedDateTime(_dt_mod.datetime):
+            @classmethod
+            def now(cls, tz=None):
+                return fixed_dt.astimezone(tz) if tz is not None else fixed_dt.replace(tzinfo=None)
+
+        dt_proxy = types.ModuleType("datetime")
+        dt_proxy.__dict__.update(_dt_mod.__dict__)
+        dt_proxy.datetime = _FixedDateTime  # type: ignore[attr-defined]
+        orig_import = builtins.__import__
+
+        def _fake_import(name, globs=None, locs=None, fromlist=(), level=0):
+            if name == "datetime" and level == 0:
+                return dt_proxy
+            return orig_import(name, globs, locs, fromlist, level)
+
+        ns_builtins = dict(builtins.__dict__)
+        ns_builtins["__import__"] = _fake_import
+        globals_ns["__builtins__"] = ns_builtins
+
+    rc = 0
+    env_ctx = patch.dict(os.environ, env, clear=False) if env is not None else patch.dict(os.environ, {}, clear=False)
+    with env_ctx, patch.object(sys, "argv", [label, *argv]), redirect_stdout(stdout_buf), patch.object(sys, "stderr", stderr_buf):
+        try:
+            exec(compiled, globals_ns)
+        except SystemExit as exc:
+            if exc.code is None:
+                rc = 0
+            elif isinstance(exc.code, bool):
+                rc = int(exc.code)
+            elif isinstance(exc.code, int):
+                rc = exc.code
+            else:
+                stderr_buf.write(str(exc.code) + "\n")
+                rc = 1
+    return types.SimpleNamespace(returncode=rc, stdout=stdout_buf.getvalue(), stderr=stderr_buf.getvalue())
+
 
 def test_workflow_file_exists_and_parses():
     assert WORKFLOW_PATH.exists(), f"Workflow file missing: {WORKFLOW_PATH}"
@@ -433,17 +505,372 @@ class _MockSourceIngestHandler(BaseHTTPRequestHandler):
         pass
 
 
-def _setup_refresh_stub_docker(tmp_path: Path, initial_state: dict[str, Any]) -> tuple[Path, Path, Path, Path, int]:
-    server = HTTPServer(("127.0.0.1", 0), _MockSourceIngestHandler)
-    port = server.server_address[1]
-    threading.Thread(target=server.serve_forever, daemon=True).start()
+def _handle_stub_docker_call(
+    args: list[str],
+    env: dict[str, str],
+    stdin_text: str,
+    *,
+    state_file: Path,
+    events_file: Path,
+    compose_fixture: Path,
+    real_docker: str | None,
+) -> tuple[int, str, str]:
+    import time
+
+    out_buf: list[str] = []
+    err_buf: list[str] = []
+
+    def out(text: str = "") -> None:
+        out_buf.append(text + "\n")
+
+    def err(text: str = "") -> None:
+        err_buf.append(text + "\n")
+
+    def log_event(name: str, **kwargs: Any) -> None:
+        with events_file.open("a", encoding="utf-8") as f:
+            f.write(json.dumps({"event": name, "t": time.time(), **kwargs}) + "\n")
+
+    if not args:
+        return 0, "", ""
+
+    state = json.loads(state_file.read_text(encoding="utf-8"))
+
+    if args[0] == "compose":
+        sub = args[5:] if len(args) > 5 else []
+        overrides: list[str] = []
+        # The deploy script may add further compose files (-f <override>), e.g. the
+        # source-ingest image pin override; skip them to reach the compose subcommand.
+        while len(sub) > 1 and sub[0] == "-f":
+            overrides.extend(sub[:2])
+            sub = sub[2:]
+        if not sub:
+            return 0, "", ""
+        if sub[0] == "run":
+            if "runtime-manager" in sub:
+                if state.get("runtime_manager_output") is not None:
+                    out(str(state["runtime_manager_output"]))
+                else:
+                    proc = subprocess.run([sys.executable, "-c", stdin_text], capture_output=True, text=True, env=env)
+                    return proc.returncode, proc.stdout, proc.stderr
+            else:
+                if "source-ingest-scheduler" in sub:
+                    changed = False
+                    if "post_run_receipts" in state:
+                        state["receipts"] = state["post_run_receipts"]
+                        changed = True
+                    if "post_run_readback_connectors" in state:
+                        state["readback_connectors"] = state["post_run_readback_connectors"]
+                        changed = True
+                    if changed:
+                        state_file.write_text(json.dumps(state), encoding="utf-8")
+                log_event(
+                    "compose_run",
+                    args=sub,
+                    active_symbols=env.get("SOURCE_INGEST_ACTIVE_PAPER_SYMBOLS"),
+                    interval=env.get("SOURCE_INGEST_CONTROLLER_INTERVAL_SECONDS"),
+                )
+            return 0, "".join(out_buf), "".join(err_buf)
+        elif sub[0] == "ps":
+            target = sub[-1]
+            custom_containers = state.get("compose_service_containers", {}).get(target)
+            if custom_containers is not None:
+                status_filter = sub[sub.index("--status") + 1] if "--status" in sub else None
+                is_all = "-a" in sub or "--all" in sub
+                for c in custom_containers:
+                    c_status = c.get("status", "running")
+                    if status_filter:
+                        if c_status == status_filter:
+                            out(c["id"])
+                    elif is_all or c_status == "running":
+                        out(c["id"])
+                return 0, "".join(out_buf), "".join(err_buf)
+            if target == "source-ingest":
+                out(state.get("source_ingest_cid", "cid-source-ingest"))
+                return 0, "".join(out_buf), "".join(err_buf)
+            out(f"cid-{target}")
+            return 0, "".join(out_buf), "".join(err_buf)
+        elif sub[0] == "images":
+            target_service = sub[-1] if len(sub) > 1 and not sub[-1].startswith("-") else ""
+            if target_service == "source-ingest-agora-projector":
+                projector_compose_id = state.get("projector_container_compose_image_id", "")
+                if projector_compose_id:
+                    out(projector_compose_id)
+                return 0, "".join(out_buf), "".join(err_buf)
+            out(state["compose_image_id"])
+            return 0, "".join(out_buf), "".join(err_buf)
+        elif sub[0] == "config":
+            if "compose_environment_defaults" in state:
+                model = subprocess.check_output(
+                    [real_docker, "compose", "-f", str(compose_fixture), *overrides, "config", "--format", "json"],
+                    env=env,
+                    text=True,
+                )
+                return 0, model + "\n", ""
+            out(json.dumps({"services": {"source-ingest": {"image": "pantheon-source-ingest"}}}))
+            return 0, "".join(out_buf), "".join(err_buf)
+        elif sub[0] == "up":
+            services = sub[4:]
+            log_event(
+                "compose_up",
+                services=services,
+                env={k: env[k] for k in env if k.startswith("PANTHEON_") or k.startswith("SOURCE_INGEST_")},
+            )
+            if "source-ingest" in services:
+                if state.get("mutate_image_on_up"):
+                    state["image_id"] = state["mutate_image_on_up"]
+                # Model Compose interpolation: the recreated container carries the
+                # egress/controller-mode keys the deploy script exported for this up.
+                controlled_keys = ("PANTHEON_EXTERNAL_EGRESS", "PANTHEON_EXTERNAL_EGRESS_ALLOWED_HOSTS", "SOURCE_INGEST_CONTROLLER_MODE")
+                # A restore is egress deny, or the steady collector-host allowlist with a steady
+                # (non-bounded) controller mode; the bounded window is allowlist + reconcile_and_pull.
+                is_restore = env.get("PANTHEON_EXTERNAL_EGRESS") == "deny" or (
+                    env.get("PANTHEON_EXTERNAL_EGRESS") == "allowlist"
+                    and env.get("SOURCE_INGEST_CONTROLLER_MODE") in ("reconcile_only", "collector_steady_pull")
+                )
+                if is_restore:
+                    kept = [e for e in state["container_env"] if e.split("=", 1)[0] not in controlled_keys]
+                    # Real compose passes SOURCE_INGEST_CONTROLLER_MODE only to the scheduler,
+                    # so the source-ingest container carries it only if it did before.
+                    had_mode = any(e.startswith("SOURCE_INGEST_CONTROLLER_MODE=") for e in state["container_env"])
+                    state["container_env"] = kept + [
+                        f"{k}={env[k]}" for k in controlled_keys if k in env and (k != "SOURCE_INGEST_CONTROLLER_MODE" or had_mode)
+                    ]
+                if env.get("PANTHEON_EXTERNAL_EGRESS") == "allowlist" and not is_restore:
+                    state["source_ingest_cid"] = state.get("recreated_source_ingest_cid", "cid-source-ingest-recreated")
+                elif is_restore:
+                    state["source_ingest_cid"] = state.get("restored_source_ingest_cid", "cid-source-ingest-restored")
+                    if "compose_environment_defaults" in state:
+                        model = json.loads(
+                            subprocess.check_output(
+                                [real_docker, "compose", "-f", str(compose_fixture), *overrides, "config", "--format", "json"],
+                                env=env,
+                                text=True,
+                            )
+                        )
+                        service = model["services"]["source-ingest"]
+                        # `config` serializes dollar signs escaped for reloading;
+                        # container creation consumes the resolved literal values.
+                        state["container_env"] = [f"{k}={v.replace('$$', '$')}" for k, v in service["environment"].items()]
+                        state["restored_image_reference"] = service["image"]
+                        state["restored_volumes"] = service["volumes"]
+                    if "mutate_env_on_restore" in state:
+                        state["container_env"] = state["mutate_env_on_restore"]
+                state_file.write_text(json.dumps(state))
+            return 0, "".join(out_buf), "".join(err_buf)
+        elif sub[0] == "rm":
+            services = sub[4:]
+            log_event("compose_rm", services=services)
+            return 0, "".join(out_buf), "".join(err_buf)
+
+    elif args[0] == "ps":
+        filter_arg = next((arg.split("name=^")[-1].rstrip("$") for arg in args if "name=^" in arg), "")
+        out(f"cid-{filter_arg}" if filter_arg else "bounded-container-id")
+        return 0, "".join(out_buf), "".join(err_buf)
+
+    elif args[0] == "rm":
+        log_event("docker_rm", names=args[2:])
+        return 0, "", ""
+
+    elif args[0] == "stop":
+        log_event("docker_stop", names=args[1:])
+        return 0, "", ""
+
+    elif args[0] == "start":
+        log_event("docker_start", names=args[1:])
+        return 0, "", ""
+
+    elif args[0] == "image" and len(args) > 1 and args[1] == "inspect":
+        out(state.get("resolved_compose_image_id", state.get("image_id", "sha256:" + "a" * 64)))
+        return 0, "".join(out_buf), "".join(err_buf)
+
+    elif args[0] == "inspect":
+        fmt = args[2] if len(args) > 2 and args[1] == "--format" else ""
+        target = args[-1]
+        if len(target.splitlines()) > 1:
+            err("Error: No such object: " + str(target))
+            return 1, "", "".join(err_buf)
+        container_map: dict[str, Any] = {}
+        for svc_list in state.get("compose_service_containers", {}).values():
+            for c in svc_list:
+                container_map[c["id"]] = c
+                if "name" in c:
+                    container_map[c["name"].lstrip("/")] = c
+        if target in container_map:
+            c = container_map[target]
+            if "{{.Image}}" in fmt:
+                out(c.get("image", state.get("image_id", "sha256:" + "a" * 64)))
+                return 0, "".join(out_buf), "".join(err_buf)
+            elif "Config.Env" in fmt:
+                if "env" in c:
+                    out(json.dumps(c["env"]))
+                elif c.get("status") == "running":
+                    out(
+                        json.dumps(
+                            [
+                                "PANTHEON_TENANT_ID=tenant-dev",
+                                "PANTHEON_ENV=dev",
+                                "GIT_SHA=abc123",
+                                *state.get(
+                                    "steady_lease_env",
+                                    ["SOURCE_INGEST_CONTROLLER_LEASE_SECONDS=0", "SOURCE_INGEST_CONTROLLER_INTERVAL_SECONDS=1"],
+                                ),
+                            ]
+                        )
+                    )
+                else:
+                    out(json.dumps([]))
+                return 0, "".join(out_buf), "".join(err_buf)
+            elif "State.Status" in fmt:
+                log_event("docker_inspect_status", target=target)
+                out(c.get("status", "running"))
+                return 0, "".join(out_buf), "".join(err_buf)
+        if target == "pantheon-source-ingest-agora-projector:latest":
+            if not state.get("built_projector_image_present", True):
+                err("Error: No such image: " + target)
+                return 1, "", "".join(err_buf)
+            if "{{.Id}}" in fmt:
+                out(state.get("built_projector_image_id", "sha256:" + "b" * 64))
+                return 0, "".join(out_buf), "".join(err_buf)
+        if not target:
+            err("Error: target required")
+            return 1, "", "".join(err_buf)
+        if "{{.Image}}" in fmt:
+            out(state["image_id"])
+            return 0, "".join(out_buf), "".join(err_buf)
+        elif "org.opencontainers.image.revision" in fmt:
+            revisions = state.get("image_revisions", {})
+            if target in revisions:
+                out(revisions[target])
+            else:
+                out(state.get("projector_image_sha", "abc123"))
+            return 0, "".join(out_buf), "".join(err_buf)
+        elif "Config.Env" in fmt and target == "cid-source-ingest-scheduler":
+            out(
+                json.dumps(
+                    [
+                        "PANTHEON_TENANT_ID=tenant-dev",
+                        "PANTHEON_ENV=dev",
+                        "GIT_SHA=abc123",
+                        *state.get(
+                            "steady_lease_env",
+                            ["SOURCE_INGEST_CONTROLLER_LEASE_SECONDS=0", "SOURCE_INGEST_CONTROLLER_INTERVAL_SECONDS=1"],
+                        ),
+                    ]
+                )
+            )
+            return 0, "".join(out_buf), "".join(err_buf)
+        elif "Config.Env" in fmt:
+            out(json.dumps(state["container_env"]))
+            return 0, "".join(out_buf), "".join(err_buf)
+        elif "State.Status" in fmt:
+            log_event("docker_inspect_status", target=target)
+            out("exited")
+            return 0, "".join(out_buf), "".join(err_buf)
+        elif "State.ExitCode" in fmt:
+            state = json.loads(state_file.read_text(encoding="utf-8"))
+            dlq = state.get("dlq_entries") or []
+            unresolved = sum(1 for e in dlq if e.get("status") in ("pending", "replay_failed", "schema_rejected"))
+            if ("source-ingest-scheduler" in target or target == "bounded-container-id") and unresolved > 0:
+                out("1")
+            else:
+                out("0")
+            return 0, "".join(out_buf), "".join(err_buf)
+
+    elif args[0] == "cp":
+        dest = Path(args[2])
+        projection_data = state.get(
+            "agora_projection",
+            {
+                "row1": {
+                    "connectorId": "tw-twse-tpex-official-market",
+                    "ingestRunId": "run-1",
+                    "sourceId": "src-1",
+                    "asOf": "2026-10-06T12:00:00Z",
+                    "freshness": {
+                        "sourceTimestamp": "2026-10-06T12:00:00Z",
+                        "sourceTimeStatus": "valid",
+                        "status": "fresh",
+                        "stale": False,
+                    },
+                }
+            },
+        )
+        dest.write_text(json.dumps(projection_data))
+        return 0, "", ""
+
+    elif args[0] == "exec":
+        target_cid = args[2] if len(args) > 2 and args[1] == "-i" else args[1]
+        cmd_args = args[3:] if len(args) > 2 and args[1] == "-i" else args[2:]
+        cmd_str = " ".join(cmd_args)
+        if "posture" in cmd_args:
+            operation = cmd_args[-1]
+            payload = json.loads(stdin_text) if operation == "apply" else None
+            log_event("posture_" + operation, cid=target_cid, env=payload)
+            state["posture_cleared"] = operation == "clear"
+            state_file.write_text(json.dumps(state), encoding="utf-8")
+            return 0, "", ""
+        log_event("docker_exec", cid=target_cid, cmd=cmd_args)
+        live_source_cid = state.get("source_ingest_cid", "cid-source-ingest")
+        if target_cid != live_source_cid:
+            err(f"Error response from daemon: No such container: {target_cid}")
+            return 1, "", "".join(err_buf)
+        if "controller_token" in cmd_str:
+            if state.get("fail_token_exec"):
+                err("failed reading controller_token")
+                return 1, "", "".join(err_buf)
+            if state.get("empty_token_exec"):
+                return 0, "", ""
+            out(state.get("controller_token", "stub-controller-token-12345"))
+            return 0, "".join(out_buf), "".join(err_buf)
+        if "desired_state.json" in cmd_str:
+            if state.get("fail_desired_state_exec"):
+                err("failed writing desired_state.json")
+                return 1, "", "".join(err_buf)
+            if not stdin_text.strip():
+                return 1, "", ""
+            state["written_desired_state"] = json.loads(stdin_text)
+            state["written_desired_state_cid"] = target_cid
+            state_file.write_text(json.dumps(state))
+            return 0, "", ""
+        if cmd_args[:2] == ["python3", "-"] and state.get("monitored_snapshot_path"):
+            run_env = dict(env)
+            run_env["SOURCE_INGEST_LATEST_MARKET_SNAPSHOT_PATH"] = str(state["monitored_snapshot_path"])
+            if state.get("monitored_snapshot_store_mode"):
+                run_env["SOURCE_INGEST_MARKET_SNAPSHOT_STORE_MODE"] = str(state["monitored_snapshot_store_mode"])
+            if "load_monitored_close_snapshots" in stdin_text:
+                state["monitored_close_exec_count"] = int(state.get("monitored_close_exec_count") or 0) + 1
+                state_file.write_text(json.dumps(state))
+                proc = subprocess.run([sys.executable, "-"], input=stdin_text, text=True, capture_output=True, env=run_env)
+                return proc.returncode, proc.stdout, proc.stderr
+        return 0, "", ""
+
+    elif args[0] == "logs":
+        if state.get("container_logs"):
+            return 0, str(state["container_logs"]), ""
+        return 0, "", ""
+
+    return 0, "", ""
+
+
+def _setup_refresh_stub_docker(
+    tmp_path: Path, initial_state: dict[str, Any], *, start_server: bool = True
+) -> tuple[Path, Path, Path, Path, int]:
+    import socket
+
+    port = 0
+    server = None
+    if start_server:
+        server = HTTPServer(("127.0.0.1", 0), _MockSourceIngestHandler)
+        port = server.server_address[1]
+        threading.Thread(target=server.serve_forever, daemon=True).start()
 
     bin_dir = tmp_path / "bin"
     bin_dir.mkdir(exist_ok=True)
     state_file = tmp_path / "docker_state.json"
-    server.state_file = state_file
     events_file = tmp_path / "docker_events.jsonl"
-    server.events_file = events_file
+    if server is not None:
+        server.state_file = state_file
+        server.events_file = events_file
     output_file = tmp_path / "refresh_output.json"
 
     state_file.write_text(json.dumps(initial_state))
@@ -456,315 +883,96 @@ def _setup_refresh_stub_docker(tmp_path: Path, initial_state: dict[str, Any]) ->
         "volumes": ["source-ingest-data:/data/source-ingest"],
     }}, "volumes": {"source-ingest-data": {}}}))
     real_docker = shutil.which("docker")
+    calls_dir = tmp_path / ".docker_calls"
+    calls_dir.mkdir(exist_ok=True)
 
-    docker_script = f"""#!/usr/bin/env python3
-import json, os, sys, subprocess, time
-from pathlib import Path
+    docker_sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    docker_sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    docker_sock.bind(("127.0.0.1", 0))
+    docker_port = docker_sock.getsockname()[1]
+    docker_sock.listen(64)
 
-state_file = Path({repr(str(state_file))})
-events_file = Path({repr(str(events_file))})
+    def _serve_docker_stub() -> None:
+        while True:
+            try:
+                conn, _ = docker_sock.accept()
+            except OSError:
+                break
+            try:
+                data = b""
+                while b"\n" not in data:
+                    chunk = conn.recv(4096)
+                    if not chunk:
+                        break
+                    data += chunk
+                prefix = data.split(b"\n", 1)[0].decode("utf-8")
+                if not prefix:
+                    conn.sendall(b"1\n")
+                    continue
+                args_raw = Path(f"{prefix}.args").read_bytes()
+                parts = args_raw.split(b"\x00")
+                if parts and parts[-1] == b"":
+                    parts.pop()
+                args = [a.decode("utf-8", "replace") for a in parts]
+                env_path = Path(f"{prefix}.env")
+                if env_path.exists():
+                    call_env: dict[str, str] = {}
+                    for entry in env_path.read_bytes().split(b"\x00"):
+                        if b"=" in entry:
+                            k, v = entry.split(b"=", 1)
+                            call_env[k.decode("utf-8", "replace")] = v.decode("utf-8", "replace")
+                else:
+                    call_env = dict(os.environ)
+                in_path = Path(f"{prefix}.in")
+                stdin_text = in_path.read_text(encoding="utf-8", errors="replace") if in_path.exists() else ""
+                rc, stdout_text, stderr_text = _handle_stub_docker_call(
+                    args,
+                    call_env,
+                    stdin_text,
+                    state_file=state_file,
+                    events_file=events_file,
+                    compose_fixture=compose_fixture,
+                    real_docker=real_docker,
+                )
+                if stdout_text:
+                    Path(f"{prefix}.out").write_text(stdout_text, encoding="utf-8")
+                if stderr_text:
+                    Path(f"{prefix}.err").write_text(stderr_text, encoding="utf-8")
+                conn.sendall(f"{rc}\n".encode("ascii"))
+            except Exception as exc:  # pragma: no cover - defensive stub guard
+                try:
+                    Path(f"{prefix}.err").write_text(f"docker stub error: {exc}\n", encoding="utf-8")
+                except Exception:
+                    pass
+                try:
+                    conn.sendall(b"1\n")
+                except OSError:
+                    pass
+            finally:
+                try:
+                    conn.close()
+                except OSError:
+                    pass
 
-def log_event(name, **kwargs):
-    with events_file.open("a", encoding="utf-8") as f:
-        f.write(json.dumps({{"event": name, "t": time.time(), **kwargs}}) + "\\n")
+    threading.Thread(target=_serve_docker_stub, daemon=True).start()
 
-args = sys.argv[1:]
-if not args:
-    sys.exit(0)
-
-state = json.loads(state_file.read_text(encoding="utf-8"))
-
-if args[0] == "compose":
-    sub = args[5:] if len(args) > 5 else []
-    overrides = []
-    # The deploy script may add further compose files (-f <override>), e.g. the
-    # source-ingest image pin override; skip them to reach the compose subcommand.
-    while len(sub) > 1 and sub[0] == "-f":
-        overrides.extend(sub[:2])
-        sub = sub[2:]
-    if not sub:
-        sys.exit(0)
-    if sub[0] == "run":
-        if "runtime-manager" in sub:
-            if state.get("runtime_manager_output") is not None:
-                print(state["runtime_manager_output"])
-            else:
-                code = sys.stdin.read()
-                proc = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, env=os.environ)
-                sys.stdout.write(proc.stdout)
-                sys.stderr.write(proc.stderr)
-                sys.exit(proc.returncode)
-        else:
-            if "source-ingest-scheduler" in sub:
-                changed = False
-                if "post_run_receipts" in state:
-                    state["receipts"] = state["post_run_receipts"]
-                    changed = True
-                if "post_run_readback_connectors" in state:
-                    state["readback_connectors"] = state["post_run_readback_connectors"]
-                    changed = True
-                if changed:
-                    state_file.write_text(json.dumps(state), encoding="utf-8")
-            log_event(
-                "compose_run",
-                args=sub,
-                active_symbols=os.environ.get("SOURCE_INGEST_ACTIVE_PAPER_SYMBOLS"),
-                interval=os.environ.get("SOURCE_INGEST_CONTROLLER_INTERVAL_SECONDS"),
-            )
-        sys.exit(0)
-    elif sub[0] == "ps":
-        target = sub[-1]
-        custom_containers = state.get("compose_service_containers", {{}}).get(target)
-        if custom_containers is not None:
-            status_filter = None
-            if "--status" in sub:
-                status_filter = sub[sub.index("--status") + 1]
-            is_all = "-a" in sub or "--all" in sub
-            matching = []
-            for c in custom_containers:
-                c_status = c.get("status", "running")
-                if status_filter:
-                    if c_status == status_filter:
-                        matching.append(c["id"])
-                elif is_all:
-                    matching.append(c["id"])
-                elif c_status == "running":
-                    matching.append(c["id"])
-            for mid in matching:
-                print(mid)
-            sys.exit(0)
-        if target == "source-ingest":
-            print(state.get("source_ingest_cid", "cid-source-ingest"))
-            sys.exit(0)
-        print(f"cid-{{target}}")
-        sys.exit(0)
-    elif sub[0] == "images":
-        target_service = sub[-1] if len(sub) > 1 and not sub[-1].startswith("-") else ""
-        if target_service == "source-ingest-agora-projector":
-            projector_compose_id = state.get("projector_container_compose_image_id", "")
-            if projector_compose_id:
-                print(projector_compose_id)
-            sys.exit(0)
-        print(state["compose_image_id"])
-        sys.exit(0)
-    elif sub[0] == "config":
-        if "compose_environment_defaults" in state:
-            model = subprocess.check_output([{real_docker!r}, "compose", "-f", {str(compose_fixture)!r}, *overrides, "config", "--format", "json"], env=os.environ, text=True)
-            print(model)
-            sys.exit(0)
-        print(json.dumps({{"services": {{"source-ingest": {{"image": "pantheon-source-ingest"}}}}}}))
-        sys.exit(0)
-    elif sub[0] == "up":
-        services = sub[4:]
-        log_event("compose_up", services=services, env={{k: os.environ[k] for k in os.environ if k.startswith("PANTHEON_") or k.startswith("SOURCE_INGEST_")}})
-        if "source-ingest" in services:
-            if state.get("mutate_image_on_up"):
-                state["image_id"] = state["mutate_image_on_up"]
-            # Model Compose interpolation: the recreated container carries the
-            # egress/controller-mode keys the deploy script exported for this up.
-            controlled_keys = ("PANTHEON_EXTERNAL_EGRESS", "PANTHEON_EXTERNAL_EGRESS_ALLOWED_HOSTS", "SOURCE_INGEST_CONTROLLER_MODE")
-            # A restore is egress deny, or the steady collector-host allowlist with a steady
-            # (non-bounded) controller mode; the bounded window is allowlist + reconcile_and_pull.
-            is_restore = os.environ.get("PANTHEON_EXTERNAL_EGRESS") == "deny" or (
-                os.environ.get("PANTHEON_EXTERNAL_EGRESS") == "allowlist"
-                and os.environ.get("SOURCE_INGEST_CONTROLLER_MODE") in ("reconcile_only", "collector_steady_pull"))
-            if is_restore:
-                kept = [e for e in state["container_env"] if e.split("=", 1)[0] not in controlled_keys]
-                # Real compose passes SOURCE_INGEST_CONTROLLER_MODE only to the scheduler,
-                # so the source-ingest container carries it only if it did before.
-                had_mode = any(e.startswith("SOURCE_INGEST_CONTROLLER_MODE=") for e in state["container_env"])
-                state["container_env"] = kept + [f"{{k}}={{os.environ[k]}}" for k in controlled_keys if k in os.environ and (k != "SOURCE_INGEST_CONTROLLER_MODE" or had_mode)]
-            if os.environ.get("PANTHEON_EXTERNAL_EGRESS") == "allowlist" and not is_restore:
-                state["source_ingest_cid"] = state.get("recreated_source_ingest_cid", "cid-source-ingest-recreated")
-            elif is_restore:
-                state["source_ingest_cid"] = state.get("restored_source_ingest_cid", "cid-source-ingest-restored")
-                if "compose_environment_defaults" in state:
-                    model = json.loads(subprocess.check_output([{real_docker!r}, "compose", "-f", {str(compose_fixture)!r}, *overrides, "config", "--format", "json"], env=os.environ, text=True))
-                    service = model["services"]["source-ingest"]
-                    # `config` serializes dollar signs escaped for reloading;
-                    # container creation consumes the resolved literal values.
-                    state["container_env"] = [f"{{k}}={{v.replace('$$', '$')}}" for k, v in service["environment"].items()]
-                    state["restored_image_reference"] = service["image"]
-                    state["restored_volumes"] = service["volumes"]
-                if "mutate_env_on_restore" in state:
-                    state["container_env"] = state["mutate_env_on_restore"]
-            state_file.write_text(json.dumps(state))
-        sys.exit(0)
-    elif sub[0] == "rm":
-        services = sub[4:]
-        log_event("compose_rm", services=services)
-        sys.exit(0)
-
-elif args[0] == "ps":
-    filter_arg = next((arg.split("name=^")[-1].rstrip("$") for arg in args if "name=^" in arg), "")
-    if filter_arg:
-        print(f"cid-{{filter_arg}}")
-    else:
-        print("bounded-container-id")
-    sys.exit(0)
-
-elif args[0] == "rm":
-    log_event("docker_rm", names=args[2:])
-    sys.exit(0)
-
-elif args[0] == "stop":
-    log_event("docker_stop", names=args[1:])
-    sys.exit(0)
-
-elif args[0] == "start":
-    log_event("docker_start", names=args[1:])
-    sys.exit(0)
-
-elif args[0] == "image" and len(args) > 1 and args[1] == "inspect":
-    print(state.get("resolved_compose_image_id", state.get("image_id", "sha256:" + "a" * 64)))
-    sys.exit(0)
-
-elif args[0] == "inspect":
-    fmt = args[2] if len(args) > 2 and args[1] == "--format" else ""
-    target = args[-1]
-    if len(target.splitlines()) > 1:
-        print("Error: No such object: " + str(target), file=sys.stderr)
-        sys.exit(1)
-    container_map = {{}}
-    for svc_list in state.get("compose_service_containers", {{}}).values():
-        for c in svc_list:
-            container_map[c["id"]] = c
-            if "name" in c:
-                container_map[c["name"].lstrip("/")] = c
-    if target in container_map:
-        c = container_map[target]
-        if "{{.Image}}" in fmt:
-            print(c.get("image", state.get("image_id", "sha256:" + "a" * 64)))
-            sys.exit(0)
-        elif "Config.Env" in fmt:
-            if "env" in c:
-                print(json.dumps(c["env"]))
-            elif c.get("status") == "running":
-                print(json.dumps(["PANTHEON_TENANT_ID=tenant-dev", "PANTHEON_ENV=dev", "GIT_SHA=abc123", *state.get("steady_lease_env", ["SOURCE_INGEST_CONTROLLER_INTERVAL_SECONDS=1"])]))
-            else:
-                print(json.dumps([]))
-            sys.exit(0)
-        elif "State.Status" in fmt:
-            log_event("docker_inspect_status", target=target)
-            print(c.get("status", "running"))
-            sys.exit(0)
-    if target == "pantheon-source-ingest-agora-projector:latest":
-        if not state.get("built_projector_image_present", True):
-            sys.stderr.write("Error: No such image: " + target + "\\n")
-            sys.exit(1)
-        if "{{.Id}}" in fmt:
-            print(state.get("built_projector_image_id", "sha256:" + "b" * 64))
-            sys.exit(0)
-    if not target:
-        sys.stderr.write("Error: target required\\n")
-        sys.exit(1)
-    if "{{.Image}}" in fmt:
-        print(state["image_id"])
-        sys.exit(0)
-    elif "org.opencontainers.image.revision" in fmt:
-        revisions = state.get("image_revisions", {{}})
-        if target in revisions:
-            print(revisions[target])
-            sys.exit(0)
-        print(state.get("projector_image_sha", "abc123"))
-        sys.exit(0)
-    elif "Config.Env" in fmt and target == "cid-source-ingest-scheduler":
-        print(json.dumps(["PANTHEON_TENANT_ID=tenant-dev", "PANTHEON_ENV=dev", "GIT_SHA=abc123", *state.get("steady_lease_env", ["SOURCE_INGEST_CONTROLLER_INTERVAL_SECONDS=1"])]))
-        sys.exit(0)
-    elif "Config.Env" in fmt:
-        print(json.dumps(state["container_env"]))
-        sys.exit(0)
-    elif "State.Status" in fmt:
-        log_event("docker_inspect_status", target=target)
-        print("exited")
-        sys.exit(0)
-    elif "State.ExitCode" in fmt:
-        state = json.loads(state_file.read_text(encoding="utf-8"))
-        dlq = state.get("dlq_entries") or []
-        unresolved = sum(1 for e in dlq if e.get("status") in ("pending", "replay_failed", "schema_rejected"))
-        if ("source-ingest-scheduler" in target or target == "bounded-container-id") and unresolved > 0:
-            print("1")
-        else:
-            print("0")
-        sys.exit(0)
-
-elif args[0] == "cp":
-    dest = Path(args[2])
-    projection_data = state.get("agora_projection", {{
-        "row1": {{
-            "connectorId": "tw-twse-tpex-official-market",
-            "ingestRunId": "run-1",
-            "sourceId": "src-1",
-            "asOf": "2026-10-06T12:00:00Z",
-            "freshness": {{
-                "sourceTimestamp": "2026-10-06T12:00:00Z",
-                "sourceTimeStatus": "valid",
-                "status": "fresh",
-                "stale": False
-            }}
-        }}
-    }})
-    dest.write_text(json.dumps(projection_data))
-    sys.exit(0)
-
-elif args[0] == "exec":
-    target_cid = args[2] if len(args) > 2 and args[1] == "-i" else args[1]
-    cmd_args = args[3:] if len(args) > 2 and args[1] == "-i" else args[2:]
-    cmd_str = " ".join(cmd_args)
-    if "posture" in cmd_args:
-        operation = cmd_args[-1]
-        payload = json.loads(sys.stdin.read()) if operation == "apply" else None
-        log_event("posture_" + operation, cid=target_cid, env=payload)
-        state["posture_cleared"] = operation == "clear"
-        state_file.write_text(json.dumps(state), encoding="utf-8")
-        sys.exit(0)
-    log_event("docker_exec", cid=target_cid, cmd=cmd_args)
-    live_source_cid = state.get("source_ingest_cid", "cid-source-ingest")
-    if target_cid != live_source_cid:
-        sys.stderr.write(f"Error response from daemon: No such container: {{target_cid}}\\n")
-        sys.exit(1)
-    if "controller_token" in cmd_str:
-        if state.get("fail_token_exec"):
-            sys.stderr.write("failed reading controller_token\\n")
-            sys.exit(1)
-        if state.get("empty_token_exec"):
-            sys.stdout.write("")
-            sys.exit(0)
-        print(state.get("controller_token", "stub-controller-token-12345"))
-        sys.exit(0)
-    if "desired_state.json" in cmd_str:
-        if state.get("fail_desired_state_exec"):
-            sys.stderr.write("failed writing desired_state.json\\n")
-            sys.exit(1)
-        payload_raw = sys.stdin.read()
-        if not payload_raw.strip():
-            sys.exit(1)
-        state["written_desired_state"] = json.loads(payload_raw)
-        state["written_desired_state_cid"] = target_cid
-        state_file.write_text(json.dumps(state))
-        sys.exit(0)
-    if cmd_args[:2] == ["python3", "-"] and state.get("monitored_snapshot_path"):
-        import subprocess as _sp
-        script_src = sys.stdin.read()
-        if "load_monitored_close_snapshots" in script_src:
-            state["monitored_close_exec_count"] = int(state.get("monitored_close_exec_count") or 0) + 1
-            state_file.write_text(json.dumps(state))
-            env = dict(os.environ)
-            env["SOURCE_INGEST_LATEST_MARKET_SNAPSHOT_PATH"] = str(state["monitored_snapshot_path"])
-            if state.get("monitored_snapshot_store_mode"):
-                env["SOURCE_INGEST_MARKET_SNAPSHOT_STORE_MODE"] = str(state["monitored_snapshot_store_mode"])
-            proc = _sp.run([sys.executable, "-"], input=script_src, text=True, capture_output=True, env=env)
-            sys.stdout.write(proc.stdout)
-            sys.stderr.write(proc.stderr)
-            sys.exit(proc.returncode)
-    sys.exit(0)
-
-elif args[0] == "logs":
-    if state.get("container_logs"):
-        sys.stdout.write(str(state["container_logs"]))
-    sys.exit(0)
-
-sys.exit(0)
+    calls_dir_sh = str(calls_dir).replace("'", "'\"'\"'")
+    docker_script = f"""#!/usr/bin/env bash
+p='{calls_dir_sh}'"/c.${{BASHPID}}.${{RANDOM}}.${{EPOCHREALTIME}}"
+if (( $# )); then printf '%s\\0' "$@" > "$p.args"; else : > "$p.args"; fi
+case "${{1:-}}" in
+  compose|exec) env -0 > "$p.env" ;;
+esac
+if [[ "${{1:-}}" == "exec" && " $* " == *" -i "* ]] || [[ "${{1:-}}" == "compose" && " $* " == *" runtime-manager "* ]]; then
+  cat > "$p.in"
+fi
+exec 3<>/dev/tcp/127.0.0.1/{docker_port}
+printf '%s\\n' "$p" >&3
+IFS= read -r rc <&3 || rc=1
+exec 3<&- 3>&-
+[[ -s "$p.out" ]] && cat "$p.out"
+[[ -s "$p.err" ]] && cat "$p.err" >&2
+exit "${{rc:-0}}"
 """
     (bin_dir / "docker").write_text(docker_script)
     (bin_dir / "docker").chmod(0o755)
@@ -779,7 +987,7 @@ def _deploy_script_without_readback(tmp_path: Path) -> Path:
     for entry in DEPLOY_SCRIPT.parent.iterdir():
         if entry != DEPLOY_SCRIPT:
             (scripts / entry.name).symlink_to(entry)
-    content = DEPLOY_SCRIPT.read_text(encoding="utf-8")
+    content = _deploy_script_text()
     needle = '  verify_bounded_source_refresh_readback "${refresh_started_at}" || refresh_rc=$?\n'
     assert needle in content
     content = content.replace(needle, "")
@@ -798,7 +1006,7 @@ def _deploy_script_with_readback(tmp_path: Path) -> Path:
     for entry in DEPLOY_SCRIPT.parent.iterdir():
         if entry != DEPLOY_SCRIPT:
             (scripts / entry.name).symlink_to(entry)
-    content = DEPLOY_SCRIPT.read_text(encoding="utf-8")
+    content = _deploy_script_text()
     preflight_needle = '  preflight_output="$(check_taiwan_refresh_preflight "${force}")"'
     assert preflight_needle in content
     content = content.replace(preflight_needle, '  preflight_output=\'{"status": "proceed"}\'')
@@ -1094,7 +1302,7 @@ CHIP_PROFILES = [
 
 
 def _shared_tw_refresh_helpers_py(script: str | None = None) -> str:
-    text = script if script is not None else DEPLOY_SCRIPT.read_text(encoding="utf-8")
+    text = script if script is not None else _deploy_script_text()
     if "<<'SHARED_TW_REFRESH_HELPERS_PY'\n" not in text:
         return ""
     return text.split("<<'SHARED_TW_REFRESH_HELPERS_PY'\n", 1)[1].split("\nSHARED_TW_REFRESH_HELPERS_PY", 1)[0]
@@ -1121,7 +1329,7 @@ def _run_preflight_script(
     script_text permits a local old/new comparison against a git blob, without
     copying or rewriting the preflight decision logic.
     """
-    content = script_text if script_text is not None else DEPLOY_SCRIPT.read_text(encoding="utf-8")
+    content = script_text if script_text is not None else _deploy_script_text()
     code = content.split("<<'PREFLIGHT_PY'\n", 1)[1].split("\nPREFLIGHT_PY", 1)[0]
     shared_helpers = _shared_tw_refresh_helpers_py(content)
     connector, dataset = profile
@@ -1257,15 +1465,36 @@ def test_preflight_morning_calendar_boundaries(profile, now, session):
 
 
 @pytest.mark.parametrize("profile", CHIP_PROFILES)
-@pytest.mark.parametrize("now,reason", [
-    ("2026-11-14T00:30:00+00:00", "weekend"),
-    ("2026-10-26T00:30:00+00:00", "holiday"),
+@pytest.mark.parametrize("now,session,reason", [
+    ("2026-11-14T00:30:00+00:00", "2026-11-13", "weekend"),
+    ("2026-10-26T00:30:00+00:00", "2026-10-22", "holiday"),
 ])
-def test_preflight_chip_nontrading_day_safety(profile, now, reason):
+def test_preflight_chip_nontrading_day_safety(profile, now, session, reason):
     dt = datetime.fromisoformat(now)
     cal_day = dt.astimezone(timezone(timedelta(hours=8))).date().isoformat()
-    res = _run_preflight_script(False, dt, _preflight_snapshot(calendar_day=cal_day), profile=profile)
-    assert (res["status"], res["reason"]) == ("skipped", reason)
+    # When already complete for the latest published session -> skipped with zero external fetches.
+    complete_res = _run_preflight_script(
+        False,
+        dt,
+        _preflight_snapshot(session, calendar_day=cal_day),
+        profile=profile,
+        readback=_preflight_readback(profile, session),
+        source_records=_preflight_broker_coverage(session),
+    )
+    assert (complete_res["status"], complete_res["reason"]) == ("skipped", reason)
+    # When missing -> proceeds to catch up that published session.
+    missing_res = _run_preflight_script(
+        False,
+        dt,
+        _preflight_snapshot(session, calendar_day=cal_day),
+        profile=profile,
+        readback=None,
+    )
+    assert (missing_res["status"], missing_res["reason"], missing_res["session_date"]) == (
+        "proceed",
+        "dataset_missing",
+        session,
+    )
 
 
 @pytest.mark.parametrize("now,taifex_session,broker_session", [
@@ -1508,7 +1737,9 @@ def test_refresh_lease_wait_defaults_to_twice_steady_interval(tmp_path: Path):
 
 
 def test_bounded_refresh_one_shot_uses_ten_second_controller_interval(tmp_path: Path):
-    proc, events = _run_refresh_with_steady_lease_env(tmp_path, ["SOURCE_INGEST_CONTROLLER_INTERVAL_SECONDS=1"])
+    proc, events = _run_refresh_with_steady_lease_env(
+        tmp_path, ["SOURCE_INGEST_CONTROLLER_LEASE_SECONDS=0", "SOURCE_INGEST_CONTROLLER_INTERVAL_SECONDS=1"]
+    )
     assert proc.returncode == 0, f"Refresh failed: {proc.stderr}\n{proc.stdout}"
     runs = [e for e in events if e["event"] == "compose_run"]
     assert len(runs) == 2
@@ -1558,7 +1789,9 @@ def test_bounded_refresh_controller_writes_the_authoritative_readback_state(tmp_
     from services.source_ingestion.controller_state import read_controller_state
 
     compose = yaml.safe_load((ROOT / "docker-compose.yml").read_text(encoding="utf-8"))
-    proc, events = _run_refresh_with_steady_lease_env(tmp_path, ["SOURCE_INGEST_CONTROLLER_INTERVAL_SECONDS=1"])
+    proc, events = _run_refresh_with_steady_lease_env(
+        tmp_path, ["SOURCE_INGEST_CONTROLLER_LEASE_SECONDS=0", "SOURCE_INGEST_CONTROLLER_INTERVAL_SECONDS=1"]
+    )
     assert proc.returncode == 0, f"Refresh failed: {proc.stderr}\n{proc.stdout}"
     all_runs = [e for e in events if e["event"] == "compose_run"]
     assert len(all_runs) == 2
@@ -3029,7 +3262,31 @@ def test_refresh_entrypoint_taifex_weekend_skip_records_outcome_without_containe
         "compose_image_id": "a" * 64,
         "container_env": ["PANTHEON_EXTERNAL_EGRESS=deny"],
         "snapshots": {"2330.TW": fresh_twse_snapshot},
-        "readback_connectors": [],
+        "readback_connectors": [
+            {
+                "connector_id": "tw-taifex-futures-options-chip",
+                "freshness": {
+                    "last_success_at": "2026-11-07T00:30:00Z",
+                    "latest_receipt": {"ingest_run_id": "run-ssf-20261106"},
+                    "source_timestamp_status": "valid",
+                    "status": "fresh",
+                },
+                "latest_source_record": {
+                    "source_id": "tw-taifex:taifex_ssf_contracts:CDF:202611:20261106",
+                    "status": "normalized",
+                    "metadata": {
+                        "dataset": "taifex_ssf_contracts",
+                        "schema_hash": "tw_taifex_ssf_contracts.v1",
+                        "date": "2026-11-06",
+                    },
+                    "provenance": {
+                        "dataset": "taifex_ssf_contracts",
+                        "schema_hash": "tw_taifex_ssf_contracts.v1",
+                        "trade_date": "2026-11-06",
+                    },
+                },
+            }
+        ],
     }
     bin_dir, _state_file, events_file, output_file, port = _setup_refresh_stub_docker(tmp_path, initial_state)
 
@@ -3341,7 +3598,7 @@ def test_bounded_refresh_terminating_signal_restores_and_exits_nonzero(tmp_path:
         "container_env": ["PANTHEON_EXTERNAL_EGRESS=deny"],
         "steady_lease_env": [
             "SOURCE_INGEST_CONTROLLER_MODE=collector_steady_pull",
-            "SOURCE_INGEST_CONTROLLER_LEASE_SECONDS=1",
+            "SOURCE_INGEST_CONTROLLER_LEASE_SECONDS=0",
             "SOURCE_INGEST_CONTROLLER_INTERVAL_SECONDS=1",
         ],
     }
@@ -3405,7 +3662,7 @@ def _run_taifex_prepare(now: str, selected_at: str | None, expected: str) -> Non
     import http.server
     import threading
 
-    script = (ROOT / "scripts/deploy_nonprod_vm.sh").read_text(encoding="utf-8")
+    script = _deploy_script_text()
     body = script.split("<<'PREPARE_DATASET_PY'\n", 1)[1].split("\nPREPARE_DATASET_PY", 1)[0]
     posted: list[dict] = []
 
@@ -3423,28 +3680,23 @@ def _run_taifex_prepare(now: str, selected_at: str | None, expected: str) -> Non
         def log_message(self, *args) -> None:
             pass
 
-    # Isolated test clock inside the child process only; production has no override.
-    clock = (
-        "import datetime as _dt\n_REAL = _dt.datetime\n"
-        f"_FIX = _dt.datetime.fromisoformat({now!r}.replace('Z', '+00:00'))\n"
-        "class _D(_dt.datetime):\n    @classmethod\n    def now(cls, tz=None):\n"
-        "        return _FIX.astimezone(tz) if tz else _FIX.replace(tzinfo=None)\n"
-        "_dt.datetime = _D\n"
-    )
     server = http.server.HTTPServer(("127.0.0.1", 0), Handler)
     threading.Thread(target=server.serve_forever, daemon=True).start()
     try:
-        proc = subprocess.run(
-            ["python3", "-c", f"import sys\n{clock}exec(compile({body!r}, 'prepare', 'exec'))\n",
-             "tw-taifex-futures-options-chip", "taifex_ssf_contracts", "2330.TW,0050.TW,2317.TW"],
-            cwd=ROOT,
-            env={**os.environ, "PYTHONPATH": str(ROOT), "SOURCE_INGEST_API_URL": f"http://127.0.0.1:{server.server_port}",
-                 "SOURCE_INGEST_CONTROLLER_TOKEN": "t",
-                 **({"SOURCE_INGEST_BOUNDED_SESSION_SELECTED_AT": selected_at} if selected_at else {})},
-            capture_output=True, text=True, check=False,
+        proc = _exec_embedded_python(
+            body,
+            ["tw-taifex-futures-options-chip", "taifex_ssf_contracts", "2330.TW,0050.TW,2317.TW"],
+            env={
+                "SOURCE_INGEST_API_URL": f"http://127.0.0.1:{server.server_port}",
+                "SOURCE_INGEST_CONTROLLER_TOKEN": "t",
+                **({"SOURCE_INGEST_BOUNDED_SESSION_SELECTED_AT": selected_at} if selected_at else {}),
+            },
+            label="prepare",
+            fixed_now=now,
         )
     finally:
         server.shutdown()
+        server.server_close()
     assert proc.returncode == 0, proc.stderr
     schedule = next(item for item in posted if item["path"].endswith("/active-universe/schedule"))
     assert schedule["run_date"] == expected
@@ -3456,8 +3708,8 @@ def _latest_closed_taipei_session(now: datetime) -> str:
     return _latest_eligible_session("tw-taifex-futures-options-chip", now).isoformat()
 
 
-def _run_embedded_readback_verifier(tmp_path: Path, *, started: str, record_meta: dict, symbols: str = "2330.TW", freshness_payload: dict | None = None) -> subprocess.CompletedProcess:
-    script = DEPLOY_SCRIPT.read_text(encoding="utf-8")
+def _run_embedded_readback_verifier(tmp_path: Path, *, started: str, record_meta: dict, symbols: str = "2330.TW", freshness_payload: dict | None = None) -> Any:
+    script = _deploy_script_text()
     start = script.index("<<'PY'\nimport json\nimport math\n", script.index("verify_bounded_source_refresh_readback() {"))
     body = script[start + len("<<'PY'\n"):].split("\nPY\n", 1)[0]
     shared_helpers = _shared_tw_refresh_helpers_py(script)
@@ -3479,12 +3731,19 @@ def _run_embedded_readback_verifier(tmp_path: Path, *, started: str, record_meta
     }]}
     for name, payload in (("receipts", receipts), ("readback", readback), ("projection", {})):
         (tmp_path / f"{name}.json").write_text(json.dumps(payload), encoding="utf-8")
-    return subprocess.run(
-        ["python3", "-I", "-c", f"import sys\nsys.path.insert(0, {str(ROOT)!r})\nexec(compile({body!r}, 'verify', 'exec'))",
-         "tw-taifex-futures-options-chip", started, str(tmp_path / "receipts.json"), str(tmp_path / "readback.json"),
-         str(tmp_path / "projection.json"), symbols, "taifex_ssf_contracts"],
-        env={**os.environ, "TW_REFRESH_SHARED_HELPERS_PY": shared_helpers},
-        capture_output=True, text=True, check=False,
+    return _exec_embedded_python(
+        body,
+        [
+            "tw-taifex-futures-options-chip",
+            started,
+            str(tmp_path / "receipts.json"),
+            str(tmp_path / "readback.json"),
+            str(tmp_path / "projection.json"),
+            symbols,
+            "taifex_ssf_contracts",
+        ],
+        env={"TW_REFRESH_SHARED_HELPERS_PY": shared_helpers},
+        label="verify",
     )
 
 
@@ -3511,7 +3770,7 @@ def test_taifex_terminal_verifier_binds_requested_session_and_scope(tmp_path: Pa
 
 def test_chip_terminal_verifier_binds_dataset_schema_venue_run_and_source_session(tmp_path):
     from services.source_ingestion.connector_definitions import TW_CHIP_REFRESH_PROFILES
-    script_text = DEPLOY_SCRIPT.read_text(encoding="utf-8")
+    script_text = _deploy_script_text()
     body = script_text.split('verify_bounded_source_refresh_readback() {', 1)[1].split("<<'PY'\n", 1)[1].split('\nPY\n', 1)[0]
     shared_helpers = _shared_tw_refresh_helpers_py(script_text)
     for cid, profile in TW_CHIP_REFRESH_PROFILES.items():
@@ -3567,11 +3826,13 @@ def test_chip_terminal_verifier_binds_dataset_schema_venue_run_and_source_sessio
                 'latest_receipt': {'ingest_run_id': 'chip-run'}, 'source_timestamp_status': 'valid', 'status': 'fresh'},
                 'latest_source_record': latest}]}
             (tmp_path / 'readback.json').write_text(json.dumps(readback))
-            proc = subprocess.run([sys.executable, '-c', body, cid, '2026-11-13T11:00:00Z',
-                                   str(tmp_path / 'receipts.json'), str(tmp_path / 'readback.json'),
-                                   str(tmp_path / 'projection.json'), '', dataset],
-                                  cwd=ROOT, env={**os.environ, "TW_REFRESH_SHARED_HELPERS_PY": shared_helpers},
-                                  text=True, capture_output=True, timeout=20)
+            proc = _exec_embedded_python(
+                body,
+                [cid, '2026-11-13T11:00:00Z', str(tmp_path / 'receipts.json'),
+                 str(tmp_path / 'readback.json'), str(tmp_path / 'projection.json'), '', dataset],
+                env={"TW_REFRESH_SHARED_HELPERS_PY": shared_helpers},
+                label="verify_chip",
+            )
             assert (proc.returncode == 0) is accepted, (cid, meta_patch, proc.stderr)
 
 
@@ -3613,7 +3874,7 @@ def test_company_profile_preflight_is_one_fetch_per_venue_and_taipei_day(cid, ve
 
 
 def test_company_profile_terminal_verifier_accepts_unchanged_venue_and_binds_the_run(tmp_path):
-    script_text = DEPLOY_SCRIPT.read_text(encoding="utf-8")
+    script_text = _deploy_script_text()
     body = script_text.split('verify_bounded_source_refresh_readback() {', 1)[1].split("<<'PY'\n", 1)[1].split('\nPY\n', 1)[0]
     shared_helpers = _shared_tw_refresh_helpers_py(script_text)
     cid, ds = "tw-official-tpex-industry-classification", "tw_industry_classification"
@@ -3632,10 +3893,13 @@ def test_company_profile_terminal_verifier_accepts_unchanged_venue_and_binds_the
         (tmp_path / 'readback.json').write_text(json.dumps({'connectors': [{'connector_id': cid, 'freshness': {
             'latest_receipt': {'ingest_run_id': receipt_run}, 'source_timestamp_status': 'valid', 'status': 'fresh'},
             'latest_source_record': record}]}))
-        return subprocess.run([sys.executable, '-c', body, cid, '2026-12-10T02:00:00Z', str(tmp_path / 'receipts.json'),
-                               str(tmp_path / 'readback.json'), str(tmp_path / 'projection.json'), '', ds],
-                              cwd=ROOT, env={**os.environ, "TW_REFRESH_SHARED_HELPERS_PY": shared_helpers},
-                              text=True, capture_output=True, timeout=20).returncode
+        return _exec_embedded_python(
+            body,
+            [cid, '2026-12-10T02:00:00Z', str(tmp_path / 'receipts.json'),
+             str(tmp_path / 'readback.json'), str(tmp_path / 'projection.json'), '', ds],
+            env={"TW_REFRESH_SHARED_HELPERS_PY": shared_helpers},
+            label="verify_company_profile",
+        ).returncode
 
     assert verify('run-new', 'run-new') == 0                 # a changed venue: the record of this run
     assert verify('run-old', 'run-new') == 0                 # unchanged venue: stored record of an earlier run, session date is not judged
@@ -3826,11 +4090,9 @@ def test_twse_margin_stored_empty_date_and_finmind_broker_stored_shape_readback(
         "2026-11-18",
     )
 
-    proc_twse = subprocess.run(
+    proc_twse = _exec_embedded_python(
+        body,
         [
-            sys.executable,
-            "-c",
-            body,
             "tw-official-twse-margin-balances",
             "2026-11-18T23:53:00Z",
             str(tmp_path / "twse_receipts.json"),
@@ -3839,11 +4101,8 @@ def test_twse_margin_stored_empty_date_and_finmind_broker_stored_shape_readback(
             "2330.TW,2317.TWSE,0050.TWSE",
             "tw_margin_short_balance",
         ],
-        cwd=ROOT,
-        env={**os.environ, "TW_REFRESH_SHARED_HELPERS_PY": shared_helpers},
-        text=True,
-        capture_output=True,
-        timeout=20,
+        env={"TW_REFRESH_SHARED_HELPERS_PY": shared_helpers},
+        label="verify_twse_margin",
     )
     assert proc_twse.returncode == 0, proc_twse.stderr
 
@@ -3854,11 +4113,9 @@ def test_twse_margin_stored_empty_date_and_finmind_broker_stored_shape_readback(
     missing_twse["connectors"][0]["freshness"]["source_timestamp"] = ""
     missing_twse["connectors"][0]["freshness"]["latest_receipt"]["source_timestamp"] = ""
     (tmp_path / "twse_missing.json").write_text(json.dumps(missing_twse), encoding="utf-8")
-    proc_missing = subprocess.run(
+    proc_missing = _exec_embedded_python(
+        body,
         [
-            sys.executable,
-            "-c",
-            body,
             "tw-official-twse-margin-balances",
             "2026-11-18T23:53:00Z",
             str(tmp_path / "twse_receipts.json"),
@@ -3867,11 +4124,8 @@ def test_twse_margin_stored_empty_date_and_finmind_broker_stored_shape_readback(
             "2330.TW,2317.TWSE,0050.TWSE",
             "tw_margin_short_balance",
         ],
-        cwd=ROOT,
-        env={**os.environ, "TW_REFRESH_SHARED_HELPERS_PY": shared_helpers},
-        text=True,
-        capture_output=True,
-        timeout=20,
+        env={"TW_REFRESH_SHARED_HELPERS_PY": shared_helpers},
+        label="verify_twse_missing",
     )
     assert proc_missing.returncode != 0
     assert "metadata.date" in proc_missing.stderr and "provenance.event_time" in proc_missing.stderr
@@ -3950,11 +4204,9 @@ def test_twse_margin_stored_empty_date_and_finmind_broker_stored_shape_readback(
     (tmp_path / "fm_readback.json").write_text(json.dumps(fm_readback), encoding="utf-8")
     (tmp_path / "fm_records.json").write_text(json.dumps(fm_records), encoding="utf-8")
 
-    proc_fm = subprocess.run(
+    proc_fm = _exec_embedded_python(
+        body,
         [
-            sys.executable,
-            "-c",
-            body,
             "tw-finmind-broker-daily-report",
             "2026-11-18T23:38:00Z",
             str(tmp_path / "fm_receipts.json"),
@@ -3963,15 +4215,11 @@ def test_twse_margin_stored_empty_date_and_finmind_broker_stored_shape_readback(
             "2330.TW,2317.TWSE,0050.TWSE",
             "tw_broker_top",
         ],
-        cwd=ROOT,
         env={
-            **os.environ,
             "FINMIND_SOURCE_RECORDS_PATH": str(tmp_path / "fm_records.json"),
             "TW_REFRESH_SHARED_HELPERS_PY": shared_helpers,
         },
-        text=True,
-        capture_output=True,
-        timeout=20,
+        label="verify_fm_broker",
     )
     assert proc_fm.returncode == 0, proc_fm.stderr
 
@@ -5359,7 +5607,7 @@ def _deploy_script_real_preflight_without_readback(tmp_path: Path) -> Path:
     for entry in DEPLOY_SCRIPT.parent.iterdir():
         if entry != DEPLOY_SCRIPT:
             (scripts / entry.name).symlink_to(entry)
-    content = DEPLOY_SCRIPT.read_text(encoding="utf-8")
+    content = _deploy_script_text()
     needle = '  verify_bounded_source_refresh_readback "${refresh_started_at}" || refresh_rc=$?\n'
     assert needle in content
     content = content.replace(needle, "")
@@ -6540,7 +6788,7 @@ def test_finmind_prepare_handles_pending_frontier_exists_safely(
 ) -> None:
     import http.server
 
-    script = DEPLOY_SCRIPT.read_text(encoding="utf-8")
+    script = _deploy_script_text()
     body = script.split("<<'PREPARE_DATASET_PY'\n", 1)[1].split("\nPREPARE_DATASET_PY", 1)[0]
     cid, ds = "tw-finmind-monthly-revenue", "tw_monthly_revenue"
     meta_file = tmp_path / "schedule_meta.json"
@@ -6576,34 +6824,24 @@ def test_finmind_prepare_handles_pending_frontier_exists_safely(
         def log_message(self, *args) -> None:
             pass
 
-    clock = (
-        "import datetime as _dt\n"
-        f"_FIX = _dt.datetime.fromisoformat({now!r}.replace('Z', '+00:00'))\n"
-        "class _D(_dt.datetime):\n"
-        "    @classmethod\n"
-        "    def now(cls, tz=None):\n"
-        "        return _FIX.astimezone(tz) if tz else _FIX.replace(tzinfo=None)\n"
-        "_dt.datetime = _D\n"
-    )
     server = http.server.HTTPServer(("127.0.0.1", 0), Handler)
     threading.Thread(target=server.serve_forever, daemon=True).start()
     try:
-        proc = subprocess.run(
-            ["python3", "-c", f"import sys\n{clock}exec(compile({body!r}, 'prepare', 'exec'))\n", cid, ds, "2330.TW"],
-            cwd=ROOT,
+        proc = _exec_embedded_python(
+            body,
+            [cid, ds, "2330.TW"],
             env={
-                **os.environ,
-                "PYTHONPATH": str(ROOT),
                 "SOURCE_INGEST_API_URL": f"http://127.0.0.1:{server.server_port}",
                 "SOURCE_INGEST_CONTROLLER_TOKEN": "t",
                 "BOUNDED_PREPARE_SCHEDULE_META_PATH": str(meta_file),
+                "SOURCE_INGEST_BOUNDED_SESSION_SELECTED_AT": "",
             },
-            capture_output=True,
-            text=True,
-            check=False,
+            label="prepare",
+            fixed_now=now,
         )
     finally:
         server.shutdown()
+        server.server_close()
 
     if expect_rc == 0:
         assert proc.returncode == 0, proc.stderr
@@ -6788,7 +7026,9 @@ def test_execute_bounded_refresh_drains_pending_page_within_single_tick_cap(
         ],
         "post_run_frontier_backlog_by_connector": post_backlog_map,
     }
-    bin_dir, state_file, events_file, output_file, _old_port = _setup_refresh_stub_docker(tmp_path, initial_state)
+    bin_dir, state_file, events_file, output_file, _old_port = _setup_refresh_stub_docker(
+        tmp_path, initial_state, start_server=False
+    )
     sched_calls = {"n": 0}
 
     class DrainMockHandler(_MockSourceIngestHandler):
@@ -6990,3 +7230,391 @@ def test_execute_bounded_refresh_drains_pending_page_within_single_tick_cap(
         elif case == "older_session_preflight_missing_source_id":
             assert outcome["pending_page_drained"] is True, outcome
             assert outcome["current_period_already_fresh"] is False, outcome
+
+
+# --- TW-CHIP-REFRESH-NONTRADING-DAY-CATCHUP-20261227 -------------------------------------------
+
+_ALL_CATCHUP_CHIP_PROFILES = (
+    ("tw-official-twse-margin-balances", "tw_margin_short_balance", "tw-official", "tw_margin_short_balance.v1", "TWSE"),
+    ("tw-official-tpex-margin-balances", "tw_margin_short_balance", "tw-official", "tw_margin_short_balance.v1", "TPEx"),
+    ("tw-official-tpex-institutional-flow", "tw_institutional_flow", "tw-official", "tw_institutional_flow.v1", "TPEx"),
+    ("tw-taifex-institutional-positions", "taifex_futures_chip", "tw-taifex", "tw_taifex_futures_chip.v1", "TAIFEX"),
+    ("tw-taifex-put-call", "taifex_options_chip", "tw-taifex", "tw_taifex_options_chip.v1", "TAIFEX"),
+    ("tw-taifex-tx-daily", "taifex_tx_daily", "tw-taifex", "tw_taifex_tx_daily.v1", "TAIFEX"),
+    ("tw-taifex-futures-options-chip", "taifex_ssf_contracts", "tw-taifex", "tw_taifex_ssf_contracts.v1", "TAIFEX"),
+    ("tw-finmind-broker-daily-report", "tw_broker_top", "finmind", "", "TWSE"),
+)
+
+
+def _chip_readback_record(
+    cid: str,
+    ds: str,
+    prefix: str,
+    schema_hash: str,
+    venue: str,
+    session: str,
+    *,
+    observed_at: str,
+    meta_extra: dict[str, Any] | None = None,
+    prov_extra: dict[str, Any] | None = None,
+    freshness_extra: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    meta: dict[str, Any] = {
+        "dataset": ds,
+        "schema_hash": schema_hash,
+        "venue": venue,
+        "date": session,
+        "provider_listed_count": 1321 if cid == "tw-official-twse-margin-balances" else 931,
+    }
+    if meta_extra:
+        meta.update(meta_extra)
+    prov: dict[str, Any] = {
+        "dataset": ds,
+        "schema_hash": schema_hash,
+        "trade_date": session,
+        "source_ingest_run_id": f"run-{session}",
+    }
+    if prov_extra:
+        prov.update(prov_extra)
+    freshness: dict[str, Any] = {
+        "last_success_at": observed_at,
+        "latest_receipt": {"ingest_run_id": f"run-{session}", "finished_at": observed_at},
+        "source_timestamp_status": "valid",
+        "status": "fresh",
+    }
+    if freshness_extra:
+        freshness.update(freshness_extra)
+    return {
+        "connectors": [
+            {
+                "connector_id": cid,
+                "freshness": freshness,
+                "latest_source_record": {
+                    "source_id": f"{prefix}:{ds}:{venue}:2330:{session}",
+                    "status": "normalized",
+                    "metadata": meta,
+                    "provenance": prov,
+                },
+            }
+        ]
+    }
+
+
+def _make_synthetic_calendar_snapshot(
+    session: str,
+    *,
+    coverage_start: str,
+    coverage_end: str,
+    holidays: dict[str, dict[str, str]],
+    trading_days: list[str],
+) -> tuple[dict[str, Any], str]:
+    import hashlib
+
+    payload = {
+        "authority": "Taiwan Stock Exchange synthetic test calendar",
+        "coverage_end": coverage_end,
+        "coverage_start": coverage_start,
+        "holidays": holidays,
+        "market": "TW",
+        "source_url": "https://openapi.twse.com.tw/v1/holidaySchedule/holidaySchedule",
+        "timezone": "Asia/Taipei",
+        "trading_days": trading_days,
+        "venue": "TWSE",
+        "version": "twse-synthetic-makeup-v1",
+    }
+    canonical = json.dumps(payload, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+    digest = hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+    cal = {**payload, "fetched_at": f"{coverage_start}T00:00:00Z", "checksum": digest}
+    snap = {
+        "snapshot_id": "snap-synth-makeup",
+        "event_time": f"{session}T05:30:00Z",
+        "observed_at": f"{session}T11:00:00Z",
+        "calendar_evidence": cal,
+        "lineage": {"connector_ids": ["tw-twse-tpex-official-market"], "calendar_evidence": cal},
+    }
+    return snap, digest
+
+
+@pytest.mark.parametrize("cid,ds,prefix,schema_hash,venue", _ALL_CATCHUP_CHIP_PROFILES)
+@pytest.mark.parametrize(
+    ("now_taipei", "expected_skip"),
+    [
+        ("2026-12-25T07:30:00+08:00", "holiday"),  # run 51686593317 shape
+        ("2026-12-25T08:25:00+08:00", "holiday"),  # run 51693663095 shape
+        ("2026-12-26T07:30:00+08:00", "weekend"),  # run 51864458333 shape
+        ("2026-12-26T08:25:00+08:00", "weekend"),  # run 51870530754 shape
+        ("2026-12-27T08:25:00+08:00", "weekend"),
+    ],
+)
+def test_chip_nontrading_day_catchup_dec24_through_weekend_all_profiles(
+    cid: str, ds: str, prefix: str, schema_hash: str, venue: str, now_taipei: str, expected_skip: str
+) -> None:
+    dt = datetime.fromisoformat(now_taipei)
+    snap = _preflight_snapshot("2026-12-24", calendar_day=dt.date().isoformat())
+    profile = (cid, ds)
+    broker_cov = _preflight_broker_coverage("2026-12-24") if cid == "tw-finmind-broker-daily-report" else None
+
+    # 1. Missing dataset -> proceed for 2026-12-24 catchup.
+    missing = _run_preflight_script(False, dt, snap, profile=profile, readback=None, source_records=broker_cov)
+    assert (missing["status"], missing["reason"], missing["session_date"]) == ("proceed", "dataset_missing", "2026-12-24")
+
+    # 2. Stale 2026-12-23 record -> proceed for 2026-12-24 catchup.
+    stale_rb = _chip_readback_record(cid, ds, prefix, schema_hash, venue, "2026-12-23", observed_at="2026-12-24T00:25:00Z")
+    stale = _run_preflight_script(False, dt, snap, profile=profile, readback=stale_rb, source_records=broker_cov)
+    assert (stale["status"], stale["reason"], stale["session_date"]) == ("proceed", "closed_session_missing", "2026-12-24")
+
+    # 3. Complete 2026-12-24 record -> skip with exact holiday/weekend reason (zero external calls).
+    fresh_rb = _chip_readback_record(cid, ds, prefix, schema_hash, venue, "2026-12-24", observed_at="2026-12-25T00:25:00Z")
+    complete = _run_preflight_script(False, dt, snap, profile=profile, readback=fresh_rb, source_records=broker_cov)
+    assert (complete["status"], complete["reason"], complete["session_date"]) == ("skipped", expected_skip, "2026-12-24")
+
+
+@pytest.mark.parametrize(
+    ("cid", "ds", "prefix", "schema_hash", "venue", "now_taipei"),
+    [
+        ("tw-official-twse-margin-balances", "tw_margin_short_balance", "tw-official", "tw_margin_short_balance.v1", "TWSE", "2026-12-25T05:30:00+08:00"),
+        ("tw-taifex-tx-daily", "taifex_tx_daily", "tw-taifex", "tw_taifex_tx_daily.v1", "TAIFEX", "2026-12-25T06:40:00+08:00"),
+        ("tw-taifex-futures-options-chip", "taifex_ssf_contracts", "tw-taifex", "tw_taifex_ssf_contracts.v1", "TAIFEX", "2026-12-25T06:49:00+08:00"),
+    ],
+)
+def test_chip_nontrading_day_prepublication_cutoff_skips_without_fetch(
+    cid: str, ds: str, prefix: str, schema_hash: str, venue: str, now_taipei: str
+) -> None:
+    dt = datetime.fromisoformat(now_taipei)
+    snap = _preflight_snapshot("2026-12-24", calendar_day="2026-12-25")
+    rb_1223 = _chip_readback_record(cid, ds, prefix, schema_hash, venue, "2026-12-23", observed_at="2026-12-24T00:25:00Z")
+    res = _run_preflight_script(False, dt, snap, profile=(cid, ds), readback=rb_1223)
+    assert (res["status"], res["reason"], res["session_date"]) == ("skipped", "holiday", "2026-12-23")
+
+
+def test_chip_multiday_holiday_and_makeup_workday_preflight() -> None:
+    from services.execution import market_snapshot_admission as msa
+
+    profile = ("tw-official-twse-margin-balances", "tw_margin_short_balance")
+    # 1. Multi-day holidays: 2026-10-23..26 (fetched_at 2026-10-23) and 2027 Lunar New Year (fetched_at 2026-12-10).
+    for now_taipei, expected_session in (
+        ("2026-10-26T08:25:00+08:00", "2026-10-22"),
+        ("2027-02-05T08:25:00+08:00", "2027-02-01"),
+    ):
+        dt = datetime.fromisoformat(now_taipei)
+        snap = _preflight_snapshot(expected_session, calendar_day=dt.date().isoformat())
+        res_missing = _run_preflight_script(False, dt, snap, profile=profile, readback=None)
+        assert (res_missing["status"], res_missing["session_date"]) == ("proceed", expected_session)
+        rb_ok = _chip_readback_record(
+            profile[0], profile[1], "tw-official", "tw_margin_short_balance.v1", "TWSE",
+            expected_session, observed_at=f"{expected_session}T23:50:00Z",
+        )
+        res_ok = _run_preflight_script(False, dt, snap, profile=profile, readback=rb_ok)
+        assert (res_ok["status"], res_ok["reason"], res_ok["session_date"]) == ("skipped", "holiday", expected_session)
+
+    # 2. Non-trading Saturday makeup workday (2026-10-03 not in trading_days): stays closed on Sun 2026-10-04.
+    snap_closed, dig_closed = _make_synthetic_calendar_snapshot(
+        "2026-10-02",
+        coverage_start="2026-10-01",
+        coverage_end="2026-10-05",
+        holidays={},
+        trading_days=["2026-10-01", "2026-10-02", "2026-10-05"],
+    )
+    with patch.dict(msa.TW_GOVERNED_CALENDAR_PINS, {"twse-synthetic-makeup-v1": dig_closed}):
+        rb_fri = _chip_readback_record(
+            profile[0], profile[1], "tw-official", "tw_margin_short_balance.v1", "TWSE",
+            "2026-10-02", observed_at="2026-10-03T00:25:00Z",
+        )
+        res_closed = _run_preflight_script(
+            False, datetime.fromisoformat("2026-10-04T08:25:00+08:00"), snap_closed, profile=profile, readback=rb_fri
+        )
+        assert (res_closed["status"], res_closed["reason"], res_closed["session_date"]) == ("skipped", "weekend", "2026-10-02")
+
+    # 3. Calendar-declared Saturday trading makeup day (2026-10-03 in trading_days): Sun expects 2026-10-03, Sat fresh is noop.
+    snap_open, dig_open = _make_synthetic_calendar_snapshot(
+        "2026-10-03",
+        coverage_start="2026-10-01",
+        coverage_end="2026-10-05",
+        holidays={},
+        trading_days=["2026-10-01", "2026-10-02", "2026-10-03", "2026-10-05"],
+    )
+    with patch.dict(msa.TW_GOVERNED_CALENDAR_PINS, {"twse-synthetic-makeup-v1": dig_open}):
+        rb_fri = _chip_readback_record(
+            profile[0], profile[1], "tw-official", "tw_margin_short_balance.v1", "TWSE",
+            "2026-10-02", observed_at="2026-10-03T00:25:00Z",
+        )
+        res_sun_stale = _run_preflight_script(
+            False, datetime.fromisoformat("2026-10-04T08:25:00+08:00"), snap_open, profile=profile, readback=rb_fri
+        )
+        assert (res_sun_stale["status"], res_sun_stale["reason"], res_sun_stale["session_date"]) == (
+            "proceed", "closed_session_missing", "2026-10-03"
+        )
+        res_sat_fresh = _run_preflight_script(
+            False, datetime.fromisoformat("2026-10-03T08:25:00+08:00"), snap_open, profile=profile, readback=rb_fri
+        )
+        assert (res_sat_fresh["status"], res_sat_fresh["reason"], res_sat_fresh["session_date"]) == (
+            "noop", "already_fresh", "2026-10-02"
+        )
+
+
+@pytest.mark.parametrize(
+    ("cid", "ds"),
+    [
+        ("tw-official-twse-industry-classification", "tw_industry_classification"),
+        ("tw-official-tpex-industry-classification", "tw_industry_classification"),
+        ("tw-finmind-valuation", "tw_valuation_bwibbu"),
+    ],
+)
+def test_non_chip_profiles_keep_nontrading_day_skip(cid: str, ds: str) -> None:
+    for now_taipei, expected_reason in (
+        ("2026-12-25T08:25:00+08:00", "holiday"),
+        ("2026-12-26T08:25:00+08:00", "weekend"),
+    ):
+        dt = datetime.fromisoformat(now_taipei)
+        snap = _preflight_snapshot("2026-12-24", calendar_day=dt.date().isoformat())
+        res = _run_preflight_script(False, dt, snap, profile=(cid, ds), readback=None)
+        assert (res["status"], res["reason"]) == ("skipped", expected_reason)
+
+
+def test_dateless_twse_margin_rejects_unreliable_session_basis(tmp_path: Path) -> None:
+    cid, ds = "tw-official-twse-margin-balances", "tw_margin_short_balance"
+    script_text = _deploy_script_text()
+    body = script_text.split("verify_bounded_source_refresh_readback() {", 1)[1].split("<<'PY'\n", 1)[1].split("\nPY\n", 1)[0]
+    shared_helpers = _shared_tw_refresh_helpers_py(script_text)
+
+    bad_cases = [
+        ("date_only", {"date": "", "available_time": "2026-12-25", "normalized_row": {"date": ""}}, {"trade_date": "", "event_time": "", "available_time": "2026-12-25"}, {"source_timestamp": "2026-12-25"}, "date-only"),
+        ("naive_ts", {"date": "", "available_time": "2026-12-25T07:30:00", "normalized_row": {"date": ""}}, {"trade_date": "", "event_time": "", "available_time": "2026-12-25T07:30:00"}, {"source_timestamp": "2026-12-25T07:30:00"}, "timezone-naive"),
+        ("rebuild_window", {"date": "", "available_time": "2026-12-24T21:30:00Z", "normalized_row": {"date": ""}}, {"trade_date": "", "event_time": "", "available_time": "2026-12-24T21:30:00Z"}, {"source_timestamp": "2026-12-24T21:30:00Z"}, "ambiguous provider rebuild window"),
+        ("holiday_date", {"date": "2026-12-25"}, {"trade_date": "2026-12-25"}, {}, "non-session date"),
+        ("weekend_date", {"date": "2026-12-26"}, {"trade_date": "2026-12-26"}, {}, "non-session date"),
+        ("bad_chain_status", {"date": "2026-12-24", "session_chain": {"status": "unverified", "session": "2026-12-24"}}, {"trade_date": "2026-12-24"}, {}, "invalid session_chain"),
+        ("mismatched_chain_session", {"date": "2026-12-24", "session_chain": {"status": "chain_verified", "session": "2026-12-23"}}, {"trade_date": "2026-12-24"}, {}, "invalid session_chain"),
+    ]
+    snap_1224 = _preflight_snapshot("2026-12-24", calendar_day="2026-12-25")
+    dt_1225 = datetime.fromisoformat("2026-12-25T08:25:00+08:00")
+    receipts = {
+        "receipts": [
+            {
+                "connector_id": cid,
+                "status": "completed",
+                "typed_failure": None,
+                "source_timestamp": "2026-12-25T00:25:00Z",
+                "source_timestamp_status": "valid",
+                "finished_at": "2026-12-25T00:26:00Z",
+                "ingest_run_id": "run-2026-12-24",
+                "normalized_count": 1321,
+            }
+        ]
+    }
+    (tmp_path / "receipts.json").write_text(json.dumps(receipts), encoding="utf-8")
+    (tmp_path / "projection.json").write_text("{}", encoding="utf-8")
+
+    for label, meta_extra, prov_extra, fresh_extra, expected_err in bad_cases:
+        rb = _chip_readback_record(
+            cid, ds, "tw-official", "tw_margin_short_balance.v1", "TWSE", "2026-12-24",
+            observed_at="2026-12-25T00:25:00Z", meta_extra=meta_extra, prov_extra=prov_extra, freshness_extra=fresh_extra,
+        )
+        # Preflight must never noop/skip on unreliable session basis.
+        pf = _run_preflight_script(False, dt_1225, snap_1224, profile=(cid, ds), readback=rb)
+        assert pf["status"] == "proceed", (label, pf)
+        # Readback verifier must reject with specific error message.
+        (tmp_path / "readback.json").write_text(json.dumps(rb), encoding="utf-8")
+        proc = _exec_embedded_python(
+            body,
+            [cid, "2026-12-25T00:25:00Z", str(tmp_path / "receipts.json"),
+             str(tmp_path / "readback.json"), str(tmp_path / "projection.json"), "", ds],
+            env={"TW_REFRESH_SHARED_HELPERS_PY": shared_helpers},
+            label=f"verify_dateless_{label}",
+        )
+        assert proc.returncode != 0 and expected_err in proc.stderr, (label, proc.returncode, proc.stderr)
+
+    # Outside governed calendar coverage (2028-06-15): both preflight and readback fail closed.
+    pf_uncov = _run_preflight_script(False, datetime.fromisoformat("2028-06-15T08:25:00+08:00"), None, profile=(cid, ds))
+    assert (pf_uncov["status"], pf_uncov["reason"]) == ("error", "calendar_evidence_missing_for_dateless_chip")
+    rb_uncov = _chip_readback_record(
+        cid, ds, "tw-official", "tw_margin_short_balance.v1", "TWSE", "2028-06-14", observed_at="2028-06-15T00:25:00Z"
+    )
+    receipts_uncov = {
+        "receipts": [
+            {
+                **receipts["receipts"][0],
+                "source_timestamp": "2028-06-15T00:25:00Z",
+                "finished_at": "2028-06-15T00:26:00Z",
+                "ingest_run_id": "run-2028-06-14",
+            }
+        ]
+    }
+    (tmp_path / "receipts_uncov.json").write_text(json.dumps(receipts_uncov), encoding="utf-8")
+    (tmp_path / "readback.json").write_text(json.dumps(rb_uncov), encoding="utf-8")
+    proc_uncov = _exec_embedded_python(
+        body,
+        [cid, "2028-06-15T00:25:00Z", str(tmp_path / "receipts_uncov.json"),
+         str(tmp_path / "readback.json"), str(tmp_path / "projection.json"), "", ds],
+        env={"TW_REFRESH_SHARED_HELPERS_PY": shared_helpers},
+        label="verify_dateless_uncovered",
+    )
+    assert proc_uncov.returncode != 0 and "lacks governed calendar evidence" in proc_uncov.stderr
+
+
+def test_refresh_entrypoint_taifex_weekend_missing_session_proceeds_to_catchup(tmp_path: Path) -> None:
+    from services.source_ingestion.connectors.taiwan_official import governed_taiwan_calendar_evidence
+
+    fresh_twse_snapshot = {
+        "snapshot_id": "snap-2026-11-06",
+        "event_time": "2026-11-06T06:30:00Z",
+        "observed_at": "2026-11-06T07:05:00Z",
+        "calendar_evidence": governed_taiwan_calendar_evidence(venue="TWSE", trade_date="2026-11-06"),
+        "lineage": {
+            "source_ids": ["tw-official:tw_price_daily:TWSE:2330:receipt-2026-11-06"],
+            "connector_ids": ["tw-twse-tpex-official-market"],
+        },
+    }
+    initial_state = {
+        "image_id": "sha256:" + "a" * 64,
+        "compose_image_id": "a" * 64,
+        "container_env": ["PANTHEON_EXTERNAL_EGRESS=deny"],
+        "snapshots": {"2330.TW": fresh_twse_snapshot},
+        "readback_connectors": [],
+    }
+    bin_dir, _state_file, events_file, output_file, port = _setup_refresh_stub_docker(tmp_path, initial_state)
+    scripts = tmp_path / "scripts"
+    scripts.mkdir()
+    for entry in DEPLOY_SCRIPT.parent.iterdir():
+        if entry != DEPLOY_SCRIPT:
+            (scripts / entry.name).symlink_to(entry)
+    content = _deploy_script_text()
+    needle = '  verify_bounded_source_refresh_readback "${refresh_started_at}" || refresh_rc=$?\n'
+    assert needle in content
+    patched = scripts / DEPLOY_SCRIPT.name
+    patched.write_text(content.replace(needle, ""), encoding="utf-8")
+
+    test_env = {
+        **os.environ,
+        "PATH": f"{bin_dir}:{os.environ['PATH']}",
+        "SOURCE_INGEST_API_URL": f"http://127.0.0.1:{port}",
+        "SOURCE_INGEST_BOUNDED_RUN_TIMEOUT_SECONDS": "30",
+        "PANTHEON_REMOTE_DIR": str(ROOT),
+        "PANTHEON_REFRESH_PREFLIGHT_NOW": "2026-11-08T14:21:20Z",  # Sunday 22:21 Taipei
+    }
+    proc = subprocess.run(
+        [
+            "bash",
+            str(patched),
+            "--refresh-only",
+            "--non-blocking",
+            "--connector-id",
+            "tw-taifex-futures-options-chip",
+            "--allowed-hosts",
+            "openapi.taifex.com.tw,www.taifex.com.tw",
+            "--dataset",
+            "taifex_ssf_contracts",
+            "--output",
+            str(output_file),
+        ],
+        env=test_env,
+        capture_output=True,
+        text=True,
+        cwd=str(ROOT),
+    )
+    assert proc.returncode == 0, f"Expected weekend TAIFEX catchup to succeed, got:\n{proc.stderr}\n{proc.stdout}"
+    out_data = json.loads(output_file.read_text(encoding="utf-8"))
+    assert out_data["status"] == "completed"
+    events = [json.loads(line) for line in events_file.read_text(encoding="utf-8").splitlines() if line]
+    assert any(e.get("event") == "compose_run" for e in events)
+    assert any(e.get("event") == "posture_clear" for e in events)

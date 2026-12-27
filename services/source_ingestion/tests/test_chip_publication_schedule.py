@@ -545,3 +545,147 @@ def test_2027_year_boundary_and_lunar_new_year_session_days() -> None:
         assert governed_chip_session_day(session) is True, session
     assert latest_closed_trading_session(_taipei_dt(2027, 2, 10, 15, 0)) == date(2027, 2, 1)
     assert latest_closed_trading_session(_taipei_dt(2027, 2, 11, 14, 0)) == date(2027, 2, 11)
+
+
+# --- TW-CHIP-REFRESH-NONTRADING-DAY-CATCHUP-20261227 -------------------------------------------
+
+
+@pytest.mark.parametrize("connector_id", tuple(CHIP_PUBLICATION_SCHEDULES))
+def test_dec24_through_dec25_holiday_and_weekend_publication_cutoffs(connector_id: str) -> None:
+    schedule = get_chip_publication_schedule(connector_id)
+    pub_dec24 = expected_chip_publication_datetime(connector_id, date(2026, 12, 24))
+    # 1 second before publication: still 2026-12-23 (never 2026-12-24 prematurely).
+    assert (
+        latest_published_chip_session(
+            connector_id,
+            (pub_dec24 - timedelta(seconds=1)).astimezone(timezone.utc),
+            is_session_day=_twse_session_day,
+        )
+        == date(2026, 12, 23)
+    )
+    # At publication, holiday morning (12/25 07:30, 08:25 Taipei), and weekend (12/26, 12/27): 2026-12-24.
+    for ts in (
+        pub_dec24,
+        _taipei_dt(2026, 12, 25, 7, 30),
+        _taipei_dt(2026, 12, 25, 8, 25),
+        _taipei_dt(2026, 12, 26, 7, 30),
+        _taipei_dt(2026, 12, 26, 8, 25),
+        _taipei_dt(2026, 12, 27, 20, 0),
+    ):
+        assert (
+            latest_published_chip_session(
+                connector_id, ts.astimezone(timezone.utc), is_session_day=_twse_session_day
+            )
+            == date(2026, 12, 24)
+        ), (connector_id, ts.isoformat())
+    if schedule.publication_day_offset == 1:
+        assert (
+            latest_published_chip_session(
+                connector_id,
+                _taipei_dt(2026, 12, 25, 5, 39, 59).astimezone(timezone.utc),
+                is_session_day=_twse_session_day,
+            )
+            == date(2026, 12, 23)
+        )
+
+
+@pytest.mark.parametrize("connector_id", tuple(CHIP_PUBLICATION_SCHEDULES))
+@pytest.mark.parametrize(
+    ("expected_session", "check_times"),
+    [
+        (
+            date(2026, 2, 11),
+            [_taipei_dt(2026, 2, d, 8, 25) for d in (12, 13, 14, 16, 18, 20, 22)],
+        ),
+        (
+            date(2027, 2, 1),
+            [_taipei_dt(2027, 2, d, 8, 25) for d in (2, 3, 5, 6, 8, 10)],
+        ),
+        (
+            date(2026, 10, 22),
+            [_taipei_dt(2026, 10, d, 8, 25) for d in (23, 24, 25, 26)],
+        ),
+    ],
+)
+def test_multiday_holiday_resolves_to_last_published_trading_session(
+    connector_id: str, expected_session: date, check_times: list[datetime]
+) -> None:
+    from services.source_ingestion.chip_publication_schedule import governed_chip_session_day
+
+    for ts in check_times:
+        assert (
+            latest_published_chip_session(
+                connector_id, ts.astimezone(timezone.utc), is_session_day=governed_chip_session_day
+            )
+            == expected_session
+        ), (connector_id, ts.isoformat())
+
+
+def test_makeup_workday_non_trading_vs_calendar_declared_saturday_trading() -> None:
+    from services.source_ingestion.chip_publication_schedule import (
+        governed_chip_session_day,
+        is_governed_calendar_session_day,
+        latest_closed_trading_session,
+        make_calendar_session_day,
+        previous_chip_session,
+    )
+
+    # 1. Non-trading Saturday makeup workday (not in trading_days): stays closed, never fabricated.
+    non_trading_sat = date(2026, 10, 3)
+    assert governed_chip_session_day(non_trading_sat) is False
+    cal_no_sat = {"coverage_start": "2026-10-01", "coverage_end": "2026-10-05", "holidays": {}, "trading_days": ["2026-10-01", "2026-10-02", "2026-10-05"]}
+    assert is_governed_calendar_session_day(non_trading_sat, cal_no_sat) is False
+    is_closed_sat = make_calendar_session_day({}, trading_days=("2026-10-01", "2026-10-02", "2026-10-05"))
+    assert latest_published_chip_session("tw-official-twse-margin-balances", _taipei_dt(2026, 10, 4, 8, 25), is_session_day=is_closed_sat) == date(2026, 10, 2)
+    assert latest_closed_trading_session(_taipei_dt(2026, 10, 3, 15, 0), is_session_day=is_closed_sat) == date(2026, 10, 2)
+
+    # 2. Calendar-declared Saturday trading makeup day (in trading_days): treated as a real session.
+    cal_with_sat = {"coverage_start": "2026-10-01", "coverage_end": "2026-10-05", "holidays": {}, "trading_days": ["2026-10-01", "2026-10-02", "2026-10-03", "2026-10-05"]}
+    assert is_governed_calendar_session_day(non_trading_sat, cal_with_sat) is True
+    is_trading_sat = make_calendar_session_day({}, trading_days=("2026-10-01", "2026-10-02", "2026-10-03", "2026-10-05"))
+    assert latest_closed_trading_session(_taipei_dt(2026, 10, 3, 15, 0), is_session_day=is_trading_sat) == non_trading_sat
+    assert latest_published_chip_session("tw-official-twse-margin-balances", _taipei_dt(2026, 10, 4, 8, 25), is_session_day=is_trading_sat) == non_trading_sat
+    assert previous_chip_session(date(2026, 10, 5), is_session_day=is_trading_sat) == non_trading_sat
+    verdict = evaluate_chip_provider_session(
+        "tw-official-twse-margin-balances",
+        provider_session="2026-10-03",
+        now=_taipei_dt(2026, 10, 4, 8, 25).astimezone(timezone.utc),
+        is_session_day=is_trading_sat,
+    )
+    assert verdict.status == "published" and verdict.is_failure is False
+
+
+def test_dateless_mi_margn_rebuild_window_and_session_basis_guards() -> None:
+    from services.source_ingestion.chip_publication_schedule import (
+        ChipSessionUndecidable,
+        governed_chip_session_day,
+        is_dateless_chip_rebuild_window,
+        resolve_chip_row_session,
+        verify_margin_session_chain,
+    )
+
+    twse = "tw-official-twse-margin-balances"
+    # Rebuild window on 2026-12-25 morning (after 2026-12-24 trading day): 05:23:16 <= t < 05:40:00 Taipei.
+    assert is_dateless_chip_rebuild_window(twse, _taipei_dt(2026, 12, 25, 5, 23, 15), is_session_day=governed_chip_session_day) is False
+    assert is_dateless_chip_rebuild_window(twse, _taipei_dt(2026, 12, 25, 5, 23, 16), is_session_day=governed_chip_session_day) is True
+    assert is_dateless_chip_rebuild_window(twse, _taipei_dt(2026, 12, 25, 5, 39, 59), is_session_day=governed_chip_session_day) is True
+    assert is_dateless_chip_rebuild_window(twse, _taipei_dt(2026, 12, 25, 5, 40, 0), is_session_day=governed_chip_session_day) is False
+    # 2026-12-26 morning follows holiday 2026-12-25 (no overnight rebuild).
+    assert is_dateless_chip_rebuild_window(twse, _taipei_dt(2026, 12, 26, 5, 30, 0), is_session_day=governed_chip_session_day) is False
+    # Dated profiles never trigger the dateless rebuild window.
+    assert is_dateless_chip_rebuild_window("tw-official-tpex-margin-balances", _taipei_dt(2026, 12, 25, 5, 30, 0), is_session_day=governed_chip_session_day) is False
+    with pytest.raises(ValueError, match="timezone-aware"):
+        is_dateless_chip_rebuild_window(twse, datetime(2026, 12, 25, 5, 30))
+
+    # resolve_chip_row_session rejects non-trading row dates when a calendar predicate is supplied.
+    for bad in ("2026-12-25", "2026-12-26"):
+        with pytest.raises(ChipSessionUndecidable, match="not a trading session day"):
+            resolve_chip_row_session(twse, bad, _taipei_dt(2026, 12, 26, 8, 25), is_session_day=governed_chip_session_day)
+
+    # Chain check on 2026-12-24 catchup accepts matching previous balances and rejects stale 2026-12-23 payload.
+    stored_1223 = {f"{1000 + i}": {"margin_balance": 200 + i, "short_balance": 10 + i} for i in range(20)}
+    good_1224 = [{"symbol": f"{1000 + i}", "margin_previous_balance": 200 + i, "short_previous_balance": 10 + i} for i in range(20)]
+    stale_1223 = [{"symbol": f"{1000 + i}", "margin_previous_balance": 150 + i, "short_previous_balance": 5 + i} for i in range(20)]
+    assert verify_margin_session_chain(twse, date(2026, 12, 24), good_1224, stored_1223)["status"] == "chain_verified"
+    with pytest.raises(ChipSessionUndecidable, match="refusing to store"):
+        verify_margin_session_chain(twse, date(2026, 12, 24), stale_1223, stored_1223)

@@ -360,6 +360,86 @@ def _resolve_connector_and_now(
     return resolved_connector.strip(), resolved_now
 
 
+def is_governed_calendar_session_day(day: date, calendar: Mapping[str, Any] | None) -> bool:
+    """Return whether ``day`` is a trading session under a governed Taiwan calendar payload.
+
+    Explicit ``holidays`` are always closed. Explicit ``trading_days`` admit calendar-declared
+    Saturday makeup trading sessions; inside ``[coverage_start, coverage_end]``, any date absent
+    from a non-empty ``trading_days`` list is closed. Outside coverage (or with no calendar),
+    falls back to weekdays only.
+    """
+    iso = day.isoformat()
+    if isinstance(calendar, Mapping):
+        if iso in (calendar.get("holidays") or {}):
+            return False
+        raw_trading = calendar.get("trading_days")
+        if raw_trading:
+            trading_set = {str(x)[:10] for x in raw_trading if str(x).strip()}
+            if iso in trading_set:
+                return True
+            cov_start = str(calendar.get("coverage_start") or "")[:10]
+            cov_end = str(calendar.get("coverage_end") or "")[:10]
+            if cov_start and cov_end and cov_start <= iso <= cov_end:
+                return False
+    return day.weekday() < 5
+
+
+def make_calendar_session_day(
+    holidays: Mapping[str, Any] | Sequence[str],
+    trading_days: Sequence[str] = (),
+) -> Callable[[date], bool]:
+    """Build a session-day predicate from explicit holidays and optional makeup trading days."""
+    holiday_set = (
+        {str(k)[:10] for k in holidays.keys()}
+        if isinstance(holidays, Mapping)
+        else {str(x)[:10] for x in holidays}
+    )
+    trading_set = {str(x)[:10] for x in trading_days if str(x).strip()}
+
+    def _is_session(day: date) -> bool:
+        iso = day.isoformat()
+        if iso in holiday_set:
+            return False
+        if iso in trading_set:
+            return True
+        return day.weekday() < 5
+
+    _is_session.authoritative_weekends = True  # type: ignore[attr-defined]
+    return _is_session
+
+
+def _is_chip_session_day(
+    day: date,
+    is_session_day: Callable[[date], bool] | None,
+    *,
+    allow_weekend_sessions: bool = False,
+) -> bool:
+    if is_session_day is None:
+        return day.weekday() < 5
+    if allow_weekend_sessions or getattr(is_session_day, "authoritative_weekends", False):
+        return bool(is_session_day(day))
+    return day.weekday() < 5 and bool(is_session_day(day))
+
+
+def is_dateless_chip_rebuild_window(
+    connector_id: str,
+    at_time: datetime,
+    *,
+    is_session_day: Callable[[date], bool] | None = None,
+) -> bool:
+    """True when ``at_time`` falls inside a dateless profile's ambiguous overnight rebuild window."""
+    if not isinstance(at_time, datetime) or at_time.tzinfo is None:
+        raise ValueError("at_time must be timezone-aware")
+    schedule = CHIP_PUBLICATION_SCHEDULES.get(str(connector_id or "").strip())
+    if schedule is None or schedule.body_date_field is not None:
+        return False
+    at_t = at_time.astimezone(TAIPEI_TZ)
+    candidate_session = at_t.date() - timedelta(days=schedule.publication_day_offset)
+    if not _is_chip_session_day(candidate_session, is_session_day):
+        return False
+    return schedule.earliest_observed_publication_time_taipei <= at_t.time() < schedule.publication_time_taipei
+
+
 def latest_published_chip_session(
     connector_id_or_now: str | datetime,
     now_or_connector_id: datetime | str | None = None,
@@ -367,6 +447,7 @@ def latest_published_chip_session(
     connector_id: str | None = None,
     is_session_day: Callable[[date], bool] | None = None,
     max_lookback_days: int = 20,
+    allow_weekend_sessions: bool = False,
 ) -> date:
     """Latest trading session whose dataset for ``connector_id`` is already published at ``now``.
 
@@ -382,7 +463,7 @@ def latest_published_chip_session(
     now_t = resolved_now.astimezone(TAIPEI_TZ)
     cursor = now_t.date()
     for _ in range(max_lookback_days):
-        if cursor.weekday() < 5 and (is_session_day is None or bool(is_session_day(cursor))):
+        if _is_chip_session_day(cursor, is_session_day, allow_weekend_sessions=allow_weekend_sessions):
             if now_t >= schedule.expected_publication_datetime(cursor):
                 return cursor
         cursor -= timedelta(days=1)
@@ -394,6 +475,7 @@ def latest_closed_trading_session(
     *,
     is_session_day: Callable[[date], bool] | None = None,
     max_lookback_days: int = 20,
+    allow_weekend_sessions: bool = False,
 ) -> date:
     """Latest Taiwan trading session whose 13:30 Taipei close is at or before ``now``.
 
@@ -405,7 +487,7 @@ def latest_closed_trading_session(
     now_t = now.astimezone(TAIPEI_TZ)
     cursor = now_t.date()
     for _ in range(max_lookback_days):
-        if cursor.weekday() < 5 and session_day(cursor):
+        if _is_chip_session_day(cursor, session_day, allow_weekend_sessions=allow_weekend_sessions):
             if now_t >= datetime(cursor.year, cursor.month, cursor.day, 13, 30, tzinfo=TAIPEI_TZ):
                 return cursor
         cursor -= timedelta(days=1)
@@ -417,7 +499,10 @@ def governed_chip_session_day(day: date) -> bool:
     from .connectors.taiwan_official import governed_taiwan_calendar_evidence
 
     evidence = governed_taiwan_calendar_evidence(venue="TWSE", trade_date=day.isoformat())
-    return day.weekday() < 5 and not (evidence and day.isoformat() in (evidence.get("holidays") or {}))
+    return is_governed_calendar_session_day(day, evidence)
+
+
+governed_chip_session_day.authoritative_weekends = True  # type: ignore[attr-defined]
 
 
 
@@ -518,6 +603,7 @@ def evaluate_chip_provider_session(
     now: datetime,
     is_session_day: Callable[[date], bool] | None = None,
     max_lookback_days: int = 20,
+    allow_weekend_sessions: bool = False,
 ) -> ChipPublicationVerdict:
     """Compare the session date served by the provider against the expected published session.
 
@@ -545,6 +631,7 @@ def evaluate_chip_provider_session(
         now,
         is_session_day=is_session_day,
         max_lookback_days=max_lookback_days,
+        allow_weekend_sessions=allow_weekend_sessions,
     )
     expected_published_at = schedule.expected_publication_datetime(expected_session)
     now_t = now.astimezone(TAIPEI_TZ)
@@ -585,7 +672,9 @@ def evaluate_chip_provider_session(
     if (
         parsed_provider is not None
         and parsed_provider < expected_session
-        and parsed_provider == previous_chip_session(expected_session, is_session_day=is_session_day)
+        and parsed_provider == previous_chip_session(
+            expected_session, is_session_day=is_session_day, allow_weekend_sessions=allow_weekend_sessions
+        )
     ):
         if delay_seconds <= max_delay_seconds:
             return ChipPublicationVerdict(
@@ -647,7 +736,7 @@ def evaluate_chip_provider_session(
                     f"expected_session={expected_text}, checked_at={now_t.isoformat()})"
                 ),
             )
-        if parsed_provider.weekday() < 5 and (is_session_day is None or bool(is_session_day(parsed_provider))):
+        if _is_chip_session_day(parsed_provider, is_session_day, allow_weekend_sessions=allow_weekend_sessions):
             return ChipPublicationVerdict(
                 connector_id=connector_id,
                 status="published_early",
@@ -831,8 +920,14 @@ __all__ = [
     "expected_chip_publication_datetime",
     "expected_finmind_fundamental_period_ends",
     "get_chip_publication_schedule",
+    "governed_chip_session_day",
+    "is_dateless_chip_rebuild_window",
+    "is_governed_calendar_session_day",
     "latest_published_chip_session",
     "latest_closed_trading_session",
+    "make_calendar_session_day",
+    "previous_chip_session",
+    "resolve_chip_row_session",
 ]
 
 
@@ -918,9 +1013,12 @@ def resolve_chip_row_session(
     text = str(row_date or "").strip()
     if text:
         try:
-            return date.fromisoformat(text[:10])
+            parsed = date.fromisoformat(text[:10])
         except ValueError as exc:
             raise ChipSessionUndecidable(f"{connector_id}: invalid row date {text!r}") from exc
+        if is_session_day is not None and not _is_chip_session_day(parsed, is_session_day):
+            raise ChipSessionUndecidable(f"{connector_id}: row date {parsed.isoformat()!r} is not a trading session day")
+        return parsed
     try:
         return latest_published_chip_session(connector_id, fetch_time, is_session_day=is_session_day)
     except (ValueError, KeyError) as exc:
@@ -963,12 +1061,16 @@ def evaluate_chip_row_coverage(
             "detail": f"{connector_id} stored all {listed} provider rows for {expected}"}
 
 
-def previous_chip_session(session: date, *, is_session_day: Callable[[date], bool] | None = None) -> date:
+def previous_chip_session(
+    session: date,
+    *,
+    is_session_day: Callable[[date], bool] | None = None,
+    allow_weekend_sessions: bool = False,
+) -> date:
     """The session directly before ``session`` (weekday-only when no calendar is given)."""
-    check = is_session_day or (lambda d: d.weekday() < 5)
     cursor = session - timedelta(days=1)
     for _ in range(20):
-        if check(cursor):
+        if _is_chip_session_day(cursor, is_session_day, allow_weekend_sessions=allow_weekend_sessions):
             return cursor
         cursor -= timedelta(days=1)
     raise ChipSessionUndecidable(f"no session found before {session.isoformat()}")

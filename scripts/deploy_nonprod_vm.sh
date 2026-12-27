@@ -1453,7 +1453,6 @@ validate_source_refresh_profile() {
 import sys
 
 from services.external_egress import allowed_hosts
-from services.source_ingestion.connector_definitions import TW_CHIP_REFRESH_PROFILES
 
 hosts = allowed_hosts(
     {
@@ -1464,46 +1463,28 @@ hosts = allowed_hosts(
 if not hosts:
     raise SystemExit("source refresh exact host allowlist is empty")
 dataset = sys.argv[3] if len(sys.argv) > 3 else ""
-profile = TW_CHIP_REFRESH_PROFILES.get(sys.argv[2])
-if profile is not None:
-    required = ({"openapi.taifex.com.tw", "www.taifex.com.tw"}
-                if profile["base"] == "tw-taifex-futures-options-chip"
-                else {"api.finmindtrade.com"} if profile["base"] == "tw-finmind-fundamentals"
-                else {"openapi.twse.com.tw", "www.tpex.org.tw"})
-    if hosts != required:
-        raise SystemExit("chip refresh requires exact hosts: " + ",".join(sorted(required)))
-    if dataset != profile["dataset"]:
-        raise SystemExit(f"chip refresh dataset mismatch: {dataset!r} != {profile['dataset']!r}")
-elif sys.argv[2] == "tw-twse-tpex-official-market":
+if sys.argv[2] == "tw-twse-tpex-official-market":
     required = {"openapi.twse.com.tw", "www.tpex.org.tw"}
     if hosts != required:
-        raise SystemExit(
-            "official TWSE/TPEx refresh requires exact hosts: " + ",".join(sorted(required))
-        )
+        raise SystemExit("official TWSE/TPEx refresh requires exact hosts: " + ",".join(sorted(required)))
     if dataset and dataset != "tw_price_daily":
         raise SystemExit(f"official TWSE/TPEx refresh does not admit dataset: {dataset}")
 elif sys.argv[2] == "tw-taifex-futures-options-chip":
     required = {"openapi.taifex.com.tw", "www.taifex.com.tw"}
     if hosts != required:
-        raise SystemExit(
-            "official TAIFEX refresh requires exact hosts: " + ",".join(sorted(required))
-        )
+        raise SystemExit("official TAIFEX refresh requires exact hosts: " + ",".join(sorted(required)))
     if dataset and dataset != "taifex_ssf_contracts":
         raise SystemExit(f"official TAIFEX refresh requires dataset taifex_ssf_contracts, got: {dataset}")
 elif sys.argv[2] == "tw-finmind-broker-daily-report":
     required = {"api.finmindtrade.com", "storage.googleapis.com"}
     if hosts != required:
-        raise SystemExit(
-            "FinMind broker refresh requires exact hosts: " + ",".join(sorted(required))
-        )
+        raise SystemExit("FinMind broker refresh requires exact hosts: " + ",".join(sorted(required)))
     if dataset and dataset != "tw_broker_top":
         raise SystemExit(f"FinMind broker refresh requires dataset tw_broker_top, got: {dataset}")
 elif sys.argv[2] == "tw-finmind-kbar-1m":
     required = {"api.finmindtrade.com"}
     if hosts != required:
-        raise SystemExit(
-            "FinMind KBar 1m refresh requires exact hosts: " + ",".join(sorted(required))
-        )
+        raise SystemExit("FinMind KBar 1m refresh requires exact hosts: " + ",".join(sorted(required)))
     if dataset and dataset != "tw_price_1m":
         raise SystemExit(f"FinMind KBar 1m refresh requires dataset tw_price_1m, got: {dataset}")
 elif sys.argv[2].startswith("collector-"):
@@ -1513,9 +1494,17 @@ elif sys.argv[2].startswith("collector-"):
     if hosts != {collector}:
         raise SystemExit("collector bundle refresh requires exact host: " + collector)
 else:
-    raise SystemExit(
-        f"unsupported bounded source refresh connector: {sys.argv[2]}"
-    )
+    from services.source_ingestion.connector_definitions import TW_CHIP_REFRESH_PROFILES
+    p = TW_CHIP_REFRESH_PROFILES.get(sys.argv[2])
+    if p is None:
+        raise SystemExit(f"unsupported bounded source refresh connector: {sys.argv[2]}")
+    required = ({"openapi.taifex.com.tw", "www.taifex.com.tw"} if p["base"] == "tw-taifex-futures-options-chip"
+                else {"api.finmindtrade.com"} if p["base"] == "tw-finmind-fundamentals"
+                else {"openapi.twse.com.tw", "www.tpex.org.tw"})
+    if hosts != required:
+        raise SystemExit("chip refresh requires exact hosts: " + ",".join(sorted(required)))
+    if dataset != p["dataset"]:
+        raise SystemExit(f"chip refresh dataset mismatch: {dataset!r} != {p['dataset']!r}")
 print(f"validated {len(hosts)} exact source refresh hosts")
 PY
   # Real official-source pulls plus durable/index readback can exceed the
@@ -2019,9 +2008,14 @@ if profile is not None:
     )
     from services.source_ingestion.connectors.taiwan_official import governed_taiwan_calendar_evidence
 
+    _is_dl = connector_id in CHIP_PUBLICATION_SCHEDULES and CHIP_PUBLICATION_SCHEDULES[connector_id].body_date_field is None
+
     def _is_session_day(day):
-        calendar = governed_taiwan_calendar_evidence(venue="TWSE", trade_date=day.isoformat())
-        return day.weekday() < 5 and not (calendar and day.isoformat() in (calendar.get("holidays") or {}))
+        cal = governed_taiwan_calendar_evidence(venue="TWSE", trade_date=day.isoformat())
+        if _is_dl and cal is None:
+            raise SystemExit(f"bounded dateless chip readback for {connector_id} lacks governed calendar evidence for {day.isoformat()}")
+        return is_governed_cal_session(day, cal)
+    _is_session_day.authoritative_weekends = True
 
     record_session_date, session_err = derive_chip_record_provider_session(
         connector_id,
@@ -2165,8 +2159,8 @@ if connector_id == "tw-taifex-futures-options-chip":
         from services.source_ingestion.connectors.taiwan_official import governed_taiwan_calendar_evidence
 
         def _is_ssf_session_day(day):
-            _ev = governed_taiwan_calendar_evidence(venue="TWSE", trade_date=day.isoformat())
-            return day.weekday() < 5 and not (_ev and day.isoformat() in (_ev.get("holidays") or {}))
+            return is_governed_cal_session(day, governed_taiwan_calendar_evidence(venue="TWSE", trade_date=day.isoformat()))
+        _is_ssf_session_day.authoritative_weekends = True
 
         _row = record_metadata.get("normalized_row") if isinstance(record_metadata.get("normalized_row"), dict) else {}
         _record_date = str(record_metadata.get("date") or _row.get("date") or provenance.get("trade_date") or "")[:10]
@@ -2451,96 +2445,67 @@ ensure_dev_caddy_ingress() (
 emit_taiwan_refresh_shared_helpers() {
   cat <<'SHARED_TW_REFRESH_HELPERS_PY'
 # --- BEGIN_SHARED_TW_REFRESH_HELPERS ---
-from datetime import date as _shared_date, datetime as _shared_datetime, timedelta as _shared_timedelta, timezone as _shared_timezone
+from datetime import date as _sd, datetime as _sdt, timedelta as _std, timezone as _stz
 from services.source_ingestion.chip_publication_schedule import (
-    CHIP_PUBLICATION_SCHEDULES as _SHARED_CHIP_SCHEDULES,
-    latest_published_chip_session as _shared_latest_published_chip_session,
+    CHIP_PUBLICATION_SCHEDULES as _SCHEDS,
+    latest_published_chip_session as _slpcs,
 )
-
-CHIP_RECORD_DATE_FIELDS = (
-    "metadata.date",
-    "metadata.normalized_row.date",
-    "provenance.trade_date",
-)
+CHIP_RECORD_DATE_FIELDS = ("metadata.date", "metadata.normalized_row.date", "provenance.trade_date")
 CHIP_RECORD_EVENT_TIME_FIELDS = (
-    "provenance.event_time",
-    "metadata.event_time",
-    "provenance.available_time",
-    "metadata.available_time",
-    "latest_receipt.source_timestamp",
-    "freshness.source_timestamp",
+    "provenance.event_time", "metadata.event_time", "provenance.available_time",
+    "metadata.available_time", "latest_receipt.source_timestamp", "freshness.source_timestamp",
 )
-
-
-def derive_chip_record_provider_session(
-    connector_id,
-    metadata,
-    provenance,
-    latest_receipt=None,
-    freshness=None,
-    *,
-    is_session_day,
-):
-    """Derive a chip record's provider session date identically across preflight and readback.
-
-    An empty date string is treated like a missing date and falls back to the record's event/available
-    time via latest_published_chip_session. When both date and event_time are missing or invalid,
-    returns (None, message_naming_missing_fields).
-    """
-    metadata = metadata if isinstance(metadata, dict) else {}
-    provenance = provenance if isinstance(provenance, dict) else {}
-    latest_receipt = latest_receipt if isinstance(latest_receipt, dict) else {}
-    freshness = freshness if isinstance(freshness, dict) else {}
-    row = metadata.get("normalized_row") if isinstance(metadata.get("normalized_row"), dict) else {}
-    date_raw = ""
-    for candidate in (metadata.get("date"), row.get("date"), provenance.get("trade_date")):
-        text = str(candidate or "").strip()
-        if text:
-            date_raw = text
-            break
-    ev_raw = ""
-    for candidate in (
-        provenance.get("event_time"),
-        metadata.get("event_time"),
-        provenance.get("available_time"),
-        metadata.get("available_time"),
-        latest_receipt.get("source_timestamp"),
-        freshness.get("source_timestamp"),
-    ):
-        text = str(candidate or "").strip()
-        if text:
-            ev_raw = text
-            break
-    if not date_raw and not ev_raw:
-        return (
-            None,
-            f"bounded chip record for {connector_id} is missing both date "
-            f"({', '.join(CHIP_RECORD_DATE_FIELDS)}) and event_time "
-            f"({', '.join(CHIP_RECORD_EVENT_TIME_FIELDS)})",
-        )
-    record_session_date = None
-    if date_raw:
+def is_governed_cal_session(d, cal):
+    s = d.isoformat()
+    if isinstance(cal, dict):
+        if s in (cal.get("holidays") or {}): return False
+        td = cal.get("trading_days")
+        if td:
+            if s in {str(x)[:10] for x in td if str(x).strip()}: return True
+            cs, ce = str(cal.get("coverage_start") or "")[:10], str(cal.get("coverage_end") or "")[:10]
+            if cs and ce and cs <= s <= ce: return False
+    return d.weekday() < 5
+def derive_chip_record_provider_session(connector_id, metadata, provenance, latest_receipt=None, freshness=None, *, is_session_day):
+    """Derive a chip record's provider session date identically across preflight and readback."""
+    m = metadata if isinstance(metadata, dict) else {}
+    p = provenance if isinstance(provenance, dict) else {}
+    r = latest_receipt if isinstance(latest_receipt, dict) else {}
+    f = freshness if isinstance(freshness, dict) else {}
+    row = m.get("normalized_row") if isinstance(m.get("normalized_row"), dict) else {}
+    dr = next((str(x).strip() for x in (m.get("date"), row.get("date"), p.get("trade_date")) if str(x or "").strip()), "")
+    er = next((str(x).strip() for x in (p.get("event_time"), m.get("event_time"), p.get("available_time"), m.get("available_time"), r.get("source_timestamp"), f.get("source_timestamp")) if str(x or "").strip()), "")
+    if not dr and not er:
+        return None, f"bounded chip record for {connector_id} is missing both date ({', '.join(CHIP_RECORD_DATE_FIELDS)}) and event_time ({', '.join(CHIP_RECORD_EVENT_TIME_FIELDS)})"
+    sc = _SCHEDS.get(connector_id)
+    dl = sc is not None and sc.body_date_field is None
+    rsd = None
+    if dr:
+        try: rsd = _sd.fromisoformat(dr[:10])
+        except ValueError: return None, f"bounded chip record for {connector_id} has invalid date {dr!r}"
+        if sc is not None and not is_session_day(rsd):
+            return None, f"bounded chip record for {connector_id} carries non-session date {rsd.isoformat()!r}"
+        if dl:
+            ch = m.get("session_chain") if "session_chain" in m else row.get("session_chain")
+            if ch is not None:
+                cs = str(ch.get("session") or "")[:10] if isinstance(ch, dict) else ""
+                if not isinstance(ch, dict) or ch.get("status") not in {"chain_verified", "first_load_accepted", "gap_bridged"} or (cs and cs != rsd.isoformat()):
+                    return None, f"bounded dateless chip record for {connector_id} has invalid session_chain evidence: {ch!r}"
+    if rsd is None and er:
         try:
-            record_session_date = _shared_date.fromisoformat(date_raw[:10])
-        except ValueError:
-            return None, f"bounded chip record for {connector_id} has invalid date {date_raw!r}"
-    if record_session_date is None and ev_raw:
-        try:
-            if "T" not in ev_raw and len(ev_raw) >= 10:
-                record_session_date = _shared_date.fromisoformat(ev_raw[:10])
+            if "T" not in er and len(er) >= 10:
+                if dl: return None, f"bounded dateless chip record for {connector_id} has date-only timestamp {er!r} without reliable session basis"
+                rsd = _sd.fromisoformat(er[:10])
             else:
-                ev_dt = _shared_datetime.fromisoformat(ev_raw.replace("Z", "+00:00"))
-                if ev_dt.tzinfo is None:
-                    ev_dt = ev_dt.replace(tzinfo=_shared_timezone.utc)
-                if connector_id in _SHARED_CHIP_SCHEDULES:
-                    record_session_date = _shared_latest_published_chip_session(
-                        connector_id, ev_dt, is_session_day=is_session_day
-                    )
-                else:
-                    record_session_date = ev_dt.astimezone(_shared_timezone(_shared_timedelta(hours=8))).date()
-        except ValueError:
-            return None, f"bounded chip record for {connector_id} has invalid event_time {ev_raw!r}"
-    return record_session_date, None
+                dt = _sdt.fromisoformat(er.replace("Z", "+00:00"))
+                if dl and dt.tzinfo is None: return None, f"bounded dateless chip record for {connector_id} has timezone-naive timestamp {er!r}"
+                if dt.tzinfo is None: dt = dt.replace(tzinfo=_stz.utc)
+                if dl:
+                    et = dt.astimezone(_stz(_std(hours=8)))
+                    if is_session_day(et.date() - _std(days=sc.publication_day_offset)) and sc.earliest_observed_publication_time_taipei <= et.time() < sc.publication_time_taipei:
+                        return None, f"bounded dateless chip record for {connector_id} timestamp {er!r} falls inside the ambiguous provider rebuild window without explicit verified date"
+                rsd = _slpcs(connector_id, dt, is_session_day=is_session_day) if sc is not None else dt.astimezone(_stz(_std(hours=8))).date()
+        except ValueError: return None, f"bounded chip record for {connector_id} has invalid event_time {er!r}"
+    return rsd, None
 
 
 # Full-market chip coverage lives in these helpers (emitted by the running script), not imported from the hosted
@@ -3197,54 +3162,55 @@ if connector_id not in CHIP_CONNECTORS and any(snap is None for _, snap in snaps
         **recovery_fields,
     )
 
-holidays = {}
-calendars = {}
-if connector_id in CHIP_CONNECTORS and all(snap is None for _, snap in snaps):
+from services.source_ingestion.chip_publication_schedule import (
+    CHIP_PUBLICATION_SCHEDULES, company_profile_collected_today, evaluate_chip_provider_session,
+    expected_finmind_fundamental_period_ends, latest_published_chip_session,
+)
+CATCHUP_CHIP_CONNECTORS = set(CHIP_PUBLICATION_SCHEDULES) | {"tw-finmind-broker-daily-report"}
+is_dateless_chip = connector_id in CHIP_PUBLICATION_SCHEDULES and CHIP_PUBLICATION_SCHEDULES[connector_id].body_date_field is None
+holidays, trading_days, cal_ranges, calendars = {}, set(), [], {}
+def _dl_cal_err(d): emit("error", reason="calendar_evidence_missing_for_dateless_chip", detail=str(d), connector_id=connector_id, dataset=bounded_dataset)
+def _merge_cal(n):
+    if not isinstance(n, dict): return
+    holidays.update(n.get("holidays") or {})
+    trading_days.update(str(x)[:10] for x in (n.get("trading_days") or ()) if str(x).strip())
+    cs, ce = str(n.get("coverage_start") or "")[:10], str(n.get("coverage_end") or "")[:10]
+    if cs and ce: cal_ranges.append((cs, ce))
+def _cal_ok(iso):
+    if any(cs <= iso <= ce for cs, ce in cal_ranges): return True, None
     from services.source_ingestion.connectors.taiwan_official import governed_taiwan_calendar_evidence
-    cal = governed_taiwan_calendar_evidence(venue="TWSE", trade_date=d_str)
-    c_ok, c_err, c_norm = validate_taiwan_calendar_evidence(cal, now_dt=now_u)
-    if not c_ok:
-        emit("proceed", reason="calendar_evidence_refresh_needed", detail=str(c_err), connector_id=connector_id, dataset=bounded_dataset)
-    holidays.update(c_norm.get("holidays") or {})
+    c_ok, c_err, c_norm = validate_taiwan_calendar_evidence(governed_taiwan_calendar_evidence(venue="TWSE", trade_date=iso), now_dt=now_u)
+    if not c_ok: return False, str(c_err)
+    _merge_cal(c_norm)
+    return any(cs <= iso <= ce for cs, ce in cal_ranges), f"calendar does not cover {iso}"
+if connector_id in CHIP_CONNECTORS and all(snap is None for _, snap in snaps):
+    ok_cov, err_cov = _cal_ok(d_str)
+    if not ok_cov:
+        if is_dateless_chip: _dl_cal_err(err_cov)
+        emit("proceed", reason="calendar_evidence_refresh_needed", detail=str(err_cov), connector_id=connector_id, dataset=bounded_dataset)
 else:
     first_calendar_err = None
     for symbol, snap in snaps:
-        if snap is None:
-            continue
+        if snap is None: continue
         cal = snap.get("calendar_evidence") or (snap.get("lineage") or {}).get("calendar_evidence")
         c_ok, c_err, c_norm = validate_taiwan_calendar_evidence(cal, now_dt=now_u) if cal else (False, "snapshot missing calendar evidence", None)
         if not c_ok:
-            if first_calendar_err is None:
-                first_calendar_err = str(c_err)
+            if first_calendar_err is None: first_calendar_err = str(c_err)
             continue
         calendars[symbol] = cal
-        holidays.update(c_norm.get("holidays") or {})
+        _merge_cal(c_norm)
     if first_calendar_err is not None:
         print(f"refresh needed: existing snapshot calendar evidence unusable: {first_calendar_err}", file=sys.stderr)
-        recovery_fields = _official_cash_recovery_fields(holidays)
-        emit("proceed", reason="calendar_evidence_refresh_needed", detail=first_calendar_err, **recovery_fields)
-
+        emit("proceed", reason="calendar_evidence_refresh_needed", detail=first_calendar_err, **_official_cash_recovery_fields(holidays))
+    if connector_id in CHIP_CONNECTORS:
+        ok_cov, err_cov = _cal_ok(d_str)
+        if not ok_cov and is_dateless_chip: _dl_cal_err(err_cov)
 def is_session_day(day):
-    return day.weekday() < 5 and day.isoformat() not in holidays
-
-# Latest closed official session: today only after the 13:30 close, otherwise walk back
-# over weekends and evidenced holidays. Never decided from the wall-clock date alone.
+    iso = day.isoformat()
+    return False if iso in holidays else (True if iso in trading_days else day.weekday() < 5)
+is_session_day.authoritative_weekends = True
 session_date = _latest_closed_session(is_session_day)
 session_close = datetime(session_date.year, session_date.month, session_date.day, 13, 30, tzinfo=tz).astimezone(timezone.utc)
-
-if force:
-    if d_str in holidays:
-        emit("skipped", reason="holiday", checked_at=now_u.isoformat())
-    if is_official_cash:
-        emit("proceed", session_date=str(session_date), **_pending_official_extras(session_date))
-    emit("proceed")
-from services.source_ingestion.chip_publication_schedule import (
-    CHIP_PUBLICATION_SCHEDULES,
-    company_profile_collected_today,
-    evaluate_chip_provider_session,
-    expected_finmind_fundamental_period_ends,
-    latest_published_chip_session,
-)
 profile = TW_CHIP_REFRESH_PROFILES.get(connector_id)
 is_finmind_fundamental = profile is not None and profile.get("base") == "tw-finmind-fundamentals"
 is_company_profile = profile is not None and bool(profile.get("company_profile"))
@@ -3255,12 +3221,18 @@ if connector_id == "tw-finmind-broker-daily-report" or is_finmind_fundamental:
 elif connector_id in CHIP_PUBLICATION_SCHEDULES:
     session_date = latest_published_chip_session(connector_id, now_u, is_session_day=is_session_day)
     session_close = datetime(session_date.year, session_date.month, session_date.day, 13, 30, tzinfo=tz).astimezone(timezone.utc)
+    if is_dateless_chip:
+        ok_sd, err_sd = _cal_ok(session_date.isoformat())
+        if not ok_sd: _dl_cal_err(err_sd)
+if force:
+    if d_str in holidays and connector_id not in CATCHUP_CHIP_CONNECTORS: emit("skipped", reason="holiday", checked_at=now_u.isoformat())
+    if connector_id in CATCHUP_CHIP_CONNECTORS: emit("proceed", connector_id=connector_id, dataset=bounded_dataset, session_date=str(session_date))
+    if is_official_cash: emit("proceed", session_date=str(session_date), **_pending_official_extras(session_date))
+    emit("proceed")
 
 if connector_id in CHIP_CONNECTORS:
-    if now_t.weekday() >= 5:
-        emit("skipped", reason="weekend", connector_id=connector_id, dataset=bounded_dataset, checked_at=now_u.isoformat())
-    if d_str in holidays:
-        emit("skipped", reason="holiday", connector_id=connector_id, dataset=bounded_dataset, checked_at=now_u.isoformat())
+    if connector_id not in CATCHUP_CHIP_CONNECTORS and not is_session_day(now_t.date()):
+        emit("skipped", reason="holiday" if d_str in holidays else "weekend", connector_id=connector_id, dataset=bounded_dataset, checked_at=now_u.isoformat())
     # Morning recovery checks the selected CLOSED/PUBLISHED session, not today's
     # open session. Missing prior-session data must reach the bounded refresh;
     # valid complete prior-session data can noop without fetching today's data.
@@ -3457,15 +3429,8 @@ if connector_id in CHIP_CONNECTORS:
             if due_ids: emit("proceed", reason="pending_frontier_page", pending_frontier_ids=due_ids, source_id=source_id, **be)
             if not fut_ids: emit("error", reason="unresolved_frontier_not_runnable", unresolved_frontier_ids=[], backlog_count=b_cnt, **be)
             emit("noop", reason="already_fresh", source_id=source_id, deferred_future_frontier_ids=fut_ids, **be)
-    emit(
-        "noop",
-        reason="already_fresh",
-        connector_id=connector_id,
-        dataset=bounded_dataset,
-        session_date=str(session_date),
-        source_id=source_id,
-        checked_at=now_u.isoformat(),
-    )
+    st, rsn = ("noop", "already_fresh") if is_session_day(now_t.date()) else ("skipped", "holiday" if d_str in holidays else "weekend")
+    emit(st, reason=rsn, connector_id=connector_id, dataset=bounded_dataset, session_date=str(session_date), source_id=source_id, checked_at=now_u.isoformat())
 
 missing = []
 admission_failure = None
@@ -4296,9 +4261,17 @@ if not raw_symbols:
     raise SystemExit("No active Taiwan paper symbols available for the bounded refresh")
 
 def _twse_session_day(day):
-    # Governed TWSE calendar; dates outside its coverage fall back to weekday-only.
-    evidence = governed_taiwan_calendar_evidence(venue="TWSE", trade_date=day.isoformat())
-    return not evidence or day.isoformat() not in (evidence.get("holidays") or {})
+    ev = governed_taiwan_calendar_evidence(venue="TWSE", trade_date=day.isoformat())
+    s = day.isoformat()
+    if isinstance(ev, dict):
+        if s in (ev.get("holidays") or {}): return False
+        td = ev.get("trading_days")
+        if td:
+            if s in {str(x)[:10] for x in td if str(x).strip()}: return True
+            cs, ce = str(ev.get("coverage_start") or "")[:10], str(ev.get("coverage_end") or "")[:10]
+            if cs and ce and cs <= s <= ce: return False
+    return day.weekday() < 5
+_twse_session_day.authoritative_weekends = True
 
 # Real aware current time only; no runtime clock override (tests inject clocks in isolation).
 _now = datetime.now(timezone.utc)
@@ -4329,7 +4302,7 @@ else:
     _taipei = _session_now.astimezone(timezone(timedelta(hours=8)))
     _cursor = _taipei.date() if _taipei.time() >= _time(13, 30) else _taipei.date() - timedelta(days=1)
     for _ in range(20):
-        if _cursor.weekday() < 5 and _twse_session_day(_cursor):
+        if _twse_session_day(_cursor):
             break
         _cursor -= timedelta(days=1)
     run_date = _cursor.isoformat()

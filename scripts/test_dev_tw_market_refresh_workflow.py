@@ -2692,3 +2692,53 @@ def test_workflow_job_timeout_preserves_steady_restore_headroom_after_contention
     assert afternoon_combined == 75 < job_timeout
     assert dedicated_combined == 120 < job_timeout
     assert dedicated_admission_combined == 127 < job_timeout
+
+
+@pytest.mark.parametrize("skip_reason", ["holiday", "weekend"])
+def test_mixed_nontrading_day_catchup_and_skip_outcomes_pass_without_new_schedules(
+    tmp_path: Path, skip_reason: str
+) -> None:
+    """TW-CHIP-REFRESH-NONTRADING-DAY-CATCHUP-20261227: existing schedules stay unchanged (4 crons, 1 job)
+    and mixed catchup (completed) + already-complete (skipped/holiday|weekend) chip outcomes stay green."""
+    wf = _load_workflow()
+    on = wf.get("on") or wf[True]
+    assert len(on["schedule"]) == 4
+    assert list(wf["jobs"]) == ["refresh"]
+
+    env = _layout(
+        tmp_path,
+        """import json, os, sys
+a = sys.argv[1:]
+cid = a[a.index('--connector-id') + 1] if '--connector-id' in a else ('steady' if '--steady-check' in a else 'tw-twse-tpex-official-market')
+out = a[a.index('--output') + 1]
+if '--steady-check' in a:
+    json.dump({'mode': 'collector_steady_pull', 'reason': '', 'status': 'healthy'}, open(out, 'w'))
+elif cid == 'tw-official-twse-margin-balances':
+    json.dump({'connector_id': cid, 'log': '', 'reason': 'refreshed', 'status': 'completed'}, open(out, 'w'))
+else:
+    json.dump({'connector_id': cid, 'log': '', 'reason': os.environ['SKIP_REASON'], 'status': 'skipped'}, open(out, 'w'))
+sys.exit(0)
+""",
+    )
+    env["SKIP_REASON"] = skip_reason
+    env["PANTHEON_RUN_HOSTS"] = "openapi.twse.com.tw,www.tpex.org.tw,openapi.taifex.com.tw,www.taifex.com.tw"
+    env["PANTHEON_RUN_FINMIND"] = "false"
+    env["PANTHEON_RUN_MAX_RECORDS"] = "3000"
+
+    chip_proc = _run(_step("Taiwan chip refresh")["run"], tmp_path, env)
+    assert chip_proc.returncode == 0, chip_proc.stdout + chip_proc.stderr
+    assert not (tmp_path / "heartbeat-failure.json").exists()
+    check_proc = _run(
+        _step("steady source-ingest posture")["run"],
+        tmp_path,
+        {
+            **env,
+            "STEADY_CHECK_OUTPUT_PATH": str(tmp_path / "temp/steady-restore-check.json"),
+            "REFRESH_OUTCOME_PATH": str(tmp_path / "temp/tw-refresh-outcome.json"),
+        },
+    )
+    assert check_proc.returncode == 0, check_proc.stdout + check_proc.stderr
+    rc, out, table = _run_summary(tmp_path / "temp", {"chip_refresh": "success", "steady_check": "success"})
+    assert rc == 0, out
+    assert "tw-official-twse-margin-balances" in table and "completed" in table
+    assert "skipped" in table and skip_reason in table
