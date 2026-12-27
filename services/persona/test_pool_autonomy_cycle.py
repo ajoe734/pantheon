@@ -1948,9 +1948,23 @@ def test_template_family_vocabulary_is_the_time_series_template_catalog():
     import json
     from pathlib import Path
 
-    from services.control_plane.persona.persona_strategy_discovery import TEMPLATE_FAMILIES
+    from services.control_plane.persona.persona_strategy_discovery import TEMPLATE_LIBRARIES
 
     catalog = Path(__file__).resolve().parents[1] / "registry" / "alpha_templates"
-    families = {t["family"] for path in catalog.glob("*.v1.json")
-                for t in json.loads(path.read_text())["templates"] if t["scope"] == "time_series"}
-    assert families == TEMPLATE_FAMILIES
+    templates = [t for path in catalog.glob("*.v1.json")
+                 for t in json.loads(path.read_text())["templates"] if t["scope"] == "time_series"]
+    assert {(t["family"], t["origin"]["library"]) for t in templates} == {
+        (family, library) for family, libraries in TEMPLATE_LIBRARIES.items() for library in libraries}
+    assert {t["origin"]["library"] for t in templates if t["family"] == "volume"
+            and any(i["field"] == "volume" and i["dataset"] == "tw_price_volume" for i in t["inputs"])
+            } == set(TEMPLATE_LIBRARIES["volume"])
+
+
+def test_qualified_hint_is_exact_and_subordinate_to_any_declaration():
+    hints = [" TW_PRICE_DAILY.VOLUME "]
+    assert _requested_families(
+        seeds=[_hinted_seed("seed", hints), _hinted_seed("declared", hints, {"family": "mean_reversion"})],
+        specs=[_news_spec("spec", hints), _news_spec("unsupported", hints, strategy_family="carry"),
+               _news_spec("noise", ["tw_price_daily.close", "tw_monthly_revenue.mom", "tw_price_daily.volume_z",
+                                    "other.volume", "tw_price_daily.volume in news", {"field": "volume"}])],
+    ) == {"seed": ["volume"], "declared": ["reversal"], "spec": ["volume"], "unsupported": ["carry"], "noise": []}
