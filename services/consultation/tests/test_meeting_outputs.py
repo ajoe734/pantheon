@@ -2258,3 +2258,43 @@ def test_read_meeting_actions_get_upper_bounds_include_source_detail_gets(
 
     assert run_case(False) == {"list": 3, "named": 0, "note": 24, "detail": 3, "total": 30}
     assert run_case(True) == {"list": 3, "named": 1, "note": 32, "detail": 4, "total": 40}
+
+
+def test_partition_and_visible_refs_preserve_exact_padded_frozen_item_id() -> None:
+    from services.consultation.meeting_outputs import (
+        action_source_refs_error,
+        partition_action_source_refs,
+        prior_work_visible_refs,
+    )
+
+    padded_fact = " facts:late "
+    padded_prior = " facts:meeting_action_result:padded-prior "
+    clean_fact = "facts:clean"
+    meeting = {
+        "tenant_id": "tenant-a",
+        "prior_actions": [],
+        "case_file": {
+            "tenant_id": "tenant-a",
+            "groups": {
+                "evidence": {
+                    "items": [
+                        {"item_id": padded_fact, "excerpt": "Padded late evidence"},
+                        {"item_id": clean_fact, "excerpt": "Clean evidence"},
+                        {"item_id": padded_prior, "kind": "meeting_action_result", "excerpt": "Padded prior"},
+                    ]
+                }
+            },
+        },
+    }
+    visible_items, visible_ids = prior_work_visible_refs(meeting)
+    assert visible_items == {padded_prior}
+    assert visible_ids == set()
+
+    prior, non_prior = partition_action_source_refs(
+        [padded_fact, "facts:late", f" {clean_fact} ", padded_prior, "facts:meeting_action_result:padded-prior"],
+        meeting,
+    )
+    assert prior == [padded_prior, "facts:meeting_action_result:padded-prior"]
+    assert non_prior == [padded_fact, "facts:late", clean_fact]
+    assert action_source_refs_error([padded_prior], meeting) == "prior_submission_not_source_support"
+    assert action_source_refs_error(["facts:meeting_action_result:padded-prior"], meeting) == "prior_submission_not_source_support"

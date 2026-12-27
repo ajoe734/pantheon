@@ -1968,7 +1968,7 @@ def read_meeting_actions(meeting: Mapping[str, Any], *, transport: HttpTransport
     source_meetings, source_tickets = {}, {}
     for item in sorted(items, key=lambda a: (not a.get("named_original"), a["state"] != "submitted")):
         refs = item.get("evidence_refs") or []
-        item["evidence_available"] = bool(refs)
+        item["evidence_available"] = bool(refs) and not bool(item.get("evidence_omitted"))
         if item["state"] not in {"submitted", "accepted", "returned"}:
             continue
         for ref in refs:
@@ -2129,12 +2129,15 @@ def _prior_work_refusal_refs(meeting: Mapping[str, Any]) -> tuple[set[str], set[
             for item in group.get("items") or []:
                 if not isinstance(item, Mapping):
                     continue
-                iid = str(item.get("item_id") or "").strip()
-                if iid and (
+                raw_iid = item.get("item_id")
+                if not isinstance(raw_iid, str) or not raw_iid.strip():
+                    continue
+                if (
                     item.get("kind") in {"meeting_action_ticket", "meeting_action_result"}
                     or item.get("source_kind") == "meeting_action"
                 ):
-                    prior_action_item_ids.add(iid)
+                    prior_action_item_ids.add(raw_iid)
+                    prior_action_item_ids.add(raw_iid.strip())
     return prior_action_item_ids, prior_identities
 
 
@@ -2181,15 +2184,15 @@ def prior_work_visible_refs(
             for item in group.get("items") or []:
                 if not isinstance(item, Mapping):
                     continue
-                iid = str(item.get("item_id") or "").strip()
-                if not iid:
+                raw_iid = item.get("item_id")
+                if not isinstance(raw_iid, str) or not raw_iid.strip():
                     continue
-                counts[iid] = counts.get(iid, 0) + 1
-                items_by_id[iid] = item
-        for iid, count in counts.items():
-            if count != 1 or iid in blocked:
+                counts[raw_iid] = counts.get(raw_iid, 0) + 1
+                items_by_id[raw_iid] = item
+        for raw_iid, count in counts.items():
+            if count != 1 or raw_iid in blocked or raw_iid.strip() in blocked:
                 continue
-            item = items_by_id[iid]
+            item = items_by_id[raw_iid]
             if (
                 (
                     item.get("kind") in {"meeting_action_ticket", "meeting_action_result"}
@@ -2197,7 +2200,7 @@ def prior_work_visible_refs(
                 )
                 and is_visible_meeting_case_item(item, effective_case, tenant, allow_meeting_action=True)
             ):
-                prior_action_item_ids.add(iid)
+                prior_action_item_ids.add(raw_iid)
     return prior_action_item_ids, prior_identities
 
 
@@ -2206,22 +2209,39 @@ def partition_action_source_refs(refs: Any, meeting: Mapping[str, Any]) -> tuple
     if not isinstance(refs, list):
         return [], []
     prior_action_item_ids, prior_identities = _prior_work_refusal_refs(meeting)
+    exact_case_item_ids: set[str] = set()
+    case_file = meeting.get("case_file")
+    if isinstance(case_file, Mapping) and isinstance(case_file.get("groups"), Mapping):
+        for group in case_file["groups"].values():
+            if not isinstance(group, Mapping):
+                continue
+            for item in group.get("items") or []:
+                if not isinstance(item, Mapping):
+                    continue
+                raw_iid = item.get("item_id")
+                if isinstance(raw_iid, str) and raw_iid.strip():
+                    exact_case_item_ids.add(raw_iid)
     prior_refs: list[str] = []
     non_prior_refs: list[str] = []
     seen: set[str] = set()
     for raw_ref in refs:
         if not isinstance(raw_ref, str):
             continue
-        ref = raw_ref.strip()
-        if not ref or ref in seen:
+        stripped = raw_ref.strip()
+        if not stripped:
+            continue
+        is_prior = (
+            stripped.startswith(("meeting_action:", "facts:meeting_action_ticket:", "facts:meeting_action_result:"))
+            or raw_ref in prior_action_item_ids
+            or stripped in prior_action_item_ids
+            or stripped in prior_identities
+            or bool(re.fullmatch(r"rt-action-[0-9a-f]{32}", stripped))
+        )
+        ref = raw_ref if raw_ref in exact_case_item_ids else stripped
+        if ref in seen:
             continue
         seen.add(ref)
-        if (
-            ref.startswith(("meeting_action:", "facts:meeting_action_ticket:", "facts:meeting_action_result:"))
-            or ref in prior_action_item_ids
-            or ref in prior_identities
-            or re.fullmatch(r"rt-action-[0-9a-f]{32}", ref)
-        ):
+        if is_prior:
             prior_refs.append(ref)
         else:
             non_prior_refs.append(ref)

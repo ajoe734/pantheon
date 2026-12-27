@@ -5,16 +5,20 @@
   "register_class": "RC2 / WP2.3 W47 MT-1",
   "delivery_state": "source_verified_pending_review",
   "target_base": "origin/dev",
-  "review_round": 3,
+  "review_round": 4,
   "previous_review": {
     "pr": 9408,
-    "reviewed_head": "223e1491ddbf594f08c8324bc56ef16a71d70ebf",
+    "reviewed_head": "f00a778c9c390dcbdddfad042ab9d77bbaf4fc36",
     "decision": "reopen",
     "findings_resolved": [
-      "1. Finding 1 (sticky evidence_failed on source-verification ticket GET failure): meetings.py now checks _prior_action_evidence_complete (record status, source_status, reason, and item evidence_available is False when evidence_refs nonempty) instead of only record['status'], and meeting_outputs.py sets source_status='unavailable' on exception when note content was read. Preserves note content and other lanes' continuation tokens while holding the old watermark across both tail-page and multi-page 403 failures until a clean recovery pass completes.",
-      "2. Finding 2 (separate refusal detection from echo authorization for prior_work_refs): meeting_outputs.py adds shared is_visible_meeting_case_item and private _prior_work_refusal_refs (for strict refusal detection) while prior_work_visible_refs screens tenant, privacy, status, test flags, uniqueness, screened_case_file, and blocked_aliases for echo authorization. meetings.py removes the unscreened allowed_citations fallback and facts:meeting_action_* stripping in _build_prior_source_rejection_entry, threads screened_case_file and blocked_aliases through _validate_adopted_actions and _build_in_round_wait_state in both execute_persona_meeting call sites, and imports the helpers at module top level. Private/foreign/denied/unloaded prior refs now count strictly in unscreened_ref_count without echoing IDs.",
-      "3. Finding 3 (Research GET upper bounds accounting): updated runtime_budget.research_read_bounds_per_meeting to separate selection, evidence, source-verification detail GET (meeting_outputs.py:2004-2016), and total Research GETs (<=30 for 3 lanes; <=40 with named original), backed by deterministic test_read_meeting_actions_get_upper_bounds_include_source_detail_gets."
+      "1. Finding 1 (high-watermark leak on evidence_omitted=True at 8192 B cap): meetings.py _prior_action_evidence_complete now returns False when item.get('evidence_omitted') is truthy, and meeting_outputs.py read_meeting_actions sets item['evidence_available'] = bool(refs) and not bool(item.get('evidence_omitted')). Preserves ACTION_SNAPSHOT_MAX_BYTES=8192, retains old watermark and other lanes' continuation tokens across tail-page and multi-page sticky failure, and advances cleanly on a subsequent 8-char pass. Covered by unit tests (tail_page, multi_page) and isolated PG16 real Research owner test (1400-char CJK accept reason, multi-page sticky failure, and 8-char control).",
+      "2. Finding 2 (exact frozen item_id matching without unresolvable stripped/rewritten IDs): meetings.py _executable_action_source_ids keys counts/items by exact item_id string (checks prior-work prefixes on stripped form, emits exact ID), _validate_adopted_actions keeps raw ref when present in allowed_citations before falling back to .strip() and rejects whitespace-only refs, and _build_prior_source_rejection_entry keys case_items_by_id and raw_case_counts by exact ID while removing the new_ev_by_id fallback and checking r.strip() in blocked. meeting_outputs.py _prior_work_refusal_refs keeps both raw and stripped prior IDs for strict refusal, prior_work_visible_refs keys by exact ID, and partition_action_source_refs preserves exact raw_ref when present in case_file groups while keeping refusal checks strict. Formal adoption, Round-2 wait, and mixed rejection valid_source_refs now match unique frozen item_id exactly without rewriting or exposing unresolvable IDs; record_chair_new_evidence and historical data are unchanged."
     ],
+    "prior_round_3_resolved": {
+      "reviewed_head": "223e1491ddbf594f08c8324bc56ef16a71d70ebf",
+      "decision": "reopen",
+      "summary": "Fixed sticky evidence_failed on source-verification ticket GET 403, separated refusal detection from echo authorization for prior_work_refs, and updated Research GET upper-bound accounting (30 / 40)."
+    },
     "prior_round_2_resolved": {
       "reviewed_head": "04ef2e81f8a206c4883b034a820886fa438fcabb",
       "decision": "reopen",
@@ -112,29 +116,29 @@
   },
   "reproducible_tests": {
     "status": "passed",
-    "note": "Local deterministic and isolated PG16 tests are reported separately from read-only hosted baseline receipts above. All suites ran cleanly on the final round-3 head before commit.",
+    "note": "Local deterministic and isolated PG16 tests are reported separately from read-only hosted baseline receipts above. All suites ran cleanly on the final round-4 head before commit.",
     "suites": {
       "pg16_real_owner_action_loop": {
         "command": ".venv-pantheon/bin/python3 -m pytest -q services/consultation/tests/test_persona_meeting_action_loop.py (isolated RESEARCH_MEETING_TEST_DSN via scripts.disposable_container.postgres_container)",
         "exit_code": 0,
-        "passed": 83,
+        "passed": 84,
         "failed": 0,
         "skipped": 0,
-        "duration": "124.16s",
-        "notes": "Includes both legacy_cursor=False and legacy_cursor=True of test_w51_to_w52_resubmission_v5_and_source_ref_executability_real_owner with explicit HTTP 409 conflicting note replay check, full v1->v2->v3->v4->W51->v5->W52->v6 lifecycle, old-revision/wrong-ref/mixed-action rejection, and single-PATCH retry safety."
+        "duration": "98.85s",
+        "notes": "Includes both legacy_cursor=False and legacy_cursor=True of test_w51_to_w52_resubmission_v5_and_source_ref_executability_real_owner with explicit HTTP 409 conflicting note replay check, full v1->v2->v3->v4->W51->v5->W52->v6 lifecycle, old-revision/wrong-ref/mixed-action rejection, single-PATCH retry safety, and test_evidence_omitted_reviewed_ticket_preserves_watermark_real_owner (1400-char CJK accept reason tail-page + multi-page sticky failure + 8-char clean control)."
       },
       "consultation_and_adapter_combined": {
         "command": ".venv-pantheon/bin/python3 -m pytest -q services/consultation/tests/test_meeting_outputs.py services/consultation/tests/test_meeting_action_review_evidence_binding.py services/consultation/tests/test_meeting_list_conclusion.py services/openclaw-gateway-adapter/tests/test_consultation_meeting_rounds.py services/consultation/tests/test_persona_meetings.py",
         "exit_code": 0,
-        "passed": 386,
+        "passed": 390,
         "failed": 0,
         "skipped": 0,
-        "duration": "375.86s",
-        "notes": "Includes tail_page and multi_page source-detail 403 sticky evidence_failed/watermark recovery tests, formal adoption and Round-2 wait screening tests (private/foreign/denied/visible prior refs), prior_work_visible_refs vs refusal-ref separation test, and Research GET upper-bound tests (30 / 40)."
+        "duration": "248.56s",
+        "notes": "Includes tail_page and multi_page source-detail 403 sticky evidence_failed/watermark recovery tests, tail_page and multi_page evidence_omitted (8192 B cap via 1400-char CJK reason) watermark retention/recovery tests, exact padded chair new_evidence item_id matching across formal adoption, Round-2 wait, mixed rejection, and partition/visible-refs tests, plus Research GET upper-bound tests (30 / 40)."
       },
       "repo_guards": {
         "runtime_mirror_guard": "git diff --name-status origin/dev | python3 scripts/check_staged_generated_files.py --diff-name-status -> exit 0",
-        "diff_budget_pre_commit": "python3 scripts/git/diff_budget.py --base origin/dev -> exit 0 (production +308, test +1039, docs/evidence +211 vs origin/dev)"
+        "diff_budget_pre_commit": "python3 scripts/git/diff_budget.py --base origin/dev -> exit 0 (production +481, test +1973, docs/evidence +217 vs origin/dev)"
       }
     }
   },

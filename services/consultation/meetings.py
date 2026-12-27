@@ -2515,25 +2515,25 @@ def _executable_action_source_ids(case_file: Mapping[str, Any], *, tenant: Any =
         for item in group.get("items") or []:
             if not isinstance(item, Mapping):
                 continue
-            iid = str(item.get("item_id") or "").strip()
-            if not iid:
+            raw_iid = item.get("item_id")
+            if not isinstance(raw_iid, str) or not raw_iid.strip():
                 continue
-            counts[iid] = counts.get(iid, 0) + 1
-            items_by_id[iid] = item
+            counts[raw_iid] = counts.get(raw_iid, 0) + 1
+            items_by_id[raw_iid] = item
     eligible: set[str] = set()
-    for iid, count in counts.items():
+    for raw_iid, count in counts.items():
         if count != 1:
             continue
-        item = items_by_id[iid]
+        item = items_by_id[raw_iid]
         if (
-            iid.startswith(("meeting_action:", "facts:meeting_action_ticket:", "facts:meeting_action_result:"))
+            raw_iid.strip().startswith(("meeting_action:", "facts:meeting_action_ticket:", "facts:meeting_action_result:"))
             or item.get("kind") in {"meeting_action_ticket", "meeting_action_result"}
             or item.get("source_kind") == "meeting_action"
         ):
             continue
         if not _is_safe_rejected_ref_case_item(item, case_file, effective_tenant):
             continue
-        eligible.add(iid)
+        eligible.add(raw_iid)
     return eligible
 
 
@@ -2574,29 +2574,37 @@ def _build_prior_source_rejection_entry(
                 continue
             for citem in group.get("items") or []:
                 if isinstance(citem, Mapping):
-                    cid = str(citem.get("item_id") or "").strip()
-                    if cid:
+                    cid = citem.get("item_id")
+                    if isinstance(cid, str) and cid.strip():
                         case_items_by_id.setdefault(cid, []).append(citem)
-    new_ev_by_id: Dict[str, List[Mapping[str, Any]]] = {}
-    for ev in meeting.get("new_evidence") or []:
-        if isinstance(ev, Mapping):
-            ev_id = str(ev.get("item_id") or "").strip()
-            if ev_id:
-                new_ev_by_id.setdefault(ev_id, []).append(ev)
+    raw_case_counts: Optional[Dict[str, int]] = None
+    if isinstance(raw_case_file, Mapping) and isinstance(raw_case_file.get("groups"), Mapping):
+        raw_case_counts = {}
+        for group in raw_case_file["groups"].values():
+            if not isinstance(group, Mapping):
+                continue
+            for citem in group.get("items") or []:
+                if isinstance(citem, Mapping):
+                    cid = citem.get("item_id")
+                    if isinstance(cid, str) and cid.strip():
+                        raw_case_counts[cid] = raw_case_counts.get(cid, 0) + 1
 
     prov_case = effective_case if isinstance(effective_case, Mapping) else raw_case_file
     valid_source_refs: List[Dict[str, Any]] = []
     prior_work_refs: List[str] = []
     unscreened_ref_count = 0
     for r in non_prior_refs:
-        if r in blocked or r not in allowed_citations:
+        if r in blocked or r.strip() in blocked or r not in allowed_citations:
             unscreened_ref_count += 1
             continue
         if has_case_groups:
             matches = case_items_by_id.get(r)
-            if matches is None:
-                matches = new_ev_by_id.get(r)
-            if not matches or len(matches) != 1 or not _is_safe_rejected_ref_case_item(matches[0], effective_case, tenant):
+            if (
+                not matches
+                or len(matches) != 1
+                or (raw_case_counts is not None and raw_case_counts.get(r) != 1)
+                or not _is_safe_rejected_ref_case_item(matches[0], effective_case, tenant)
+            ):
                 unscreened_ref_count += 1
                 continue
         prov: Dict[str, Any] = {"kind": "meeting_case_item", "artifact_id": r}
@@ -2619,9 +2627,10 @@ def _build_prior_source_rejection_entry(
         is_valid_prior_identity = (
             (r in visible_prior_ids or (r.startswith("meeting_action:") and ticket_ref_id in visible_prior_ids))
             and r not in blocked
+            and r.strip() not in blocked
             and ticket_ref_id not in blocked
         )
-        is_visible_prior_item = r in visible_prior_items and r not in blocked
+        is_visible_prior_item = r in visible_prior_items and r not in blocked and r.strip() not in blocked
         if is_visible_prior_item or is_valid_prior_identity:
             prior_work_refs.append(r)
         else:
@@ -2693,9 +2702,12 @@ def _validate_adopted_actions(raw: Mapping[str, Any], meeting: Mapping[str, Any]
             action["required_data"] = datasets
         refs = item.get("source_refs")
         if isinstance(refs, list):
-            refs = [r.strip() if isinstance(r, str) else r for r in refs]
+            refs = [
+                (r if r in allowed_citations else r.strip()) if isinstance(r, str) else r
+                for r in refs
+            ]
         if (not isinstance(refs, list) or not 1 <= len(refs) <= 8
-                or any(not isinstance(r, str) or not r or len(r) > 256 for r in refs)
+                or any(not isinstance(r, str) or not r.strip() or len(r) > 256 for r in refs)
                 or len(json.dumps(refs).encode()) > 4096):
             reason = "invalid_action_source_refs"
         else:
@@ -6083,6 +6095,8 @@ def _prior_action_evidence_complete(meeting: Mapping[str, Any]) -> bool:
     for item in meeting.get("prior_actions") or []:
         if not isinstance(item, Mapping):
             continue
+        if item.get("evidence_omitted"):
+            return False
         if (
             item.get("state") in {"submitted", "accepted", "returned"}
             and bool(item.get("evidence_refs"))

@@ -6734,3 +6734,361 @@ def test_source_detail_403_marks_evidence_failed_and_preserves_old_watermark_unt
     else:
         s_final = s_rec1
     assert s_final['action_review_watermark'] == '2026-12-28T00:00:00Z'
+
+
+@pytest.mark.parametrize('mode', ['tail_page', 'multi_page'])
+def test_evidence_omitted_prevents_watermark_advance_until_clean_reread(
+        tmp_path, monkeypatch, mode):
+    """When action_snapshot drops evidence at 8192 B, watermark stays pinned until a clean pass."""
+    from datetime import datetime, timezone
+    from services.consultation import meeting_outputs as outputs
+
+    monkeypatch.setenv('PANTHEON_RESEARCH_JWT_SECRET', 'test-action-secret-with-enough-length')
+    monkeypatch.setattr(meetings_mod, '_write_meeting_memory', lambda **kwargs: ([], None))
+    series = {'meeting_type': 'MT-1', 'subject_ref': 'pool:persona-alpha'}
+    old_wm = '2026-12-20T00:00:00Z'
+    out_tok = 'scope:rt-action-' + 'c' * 32
+    rev_tok = 'scope:rt-action-' + 'd' * 32
+
+    def make_accepted(tid: str, updated_at: str, reason: str) -> dict[str, Any]:
+        return {
+            'ticket_id': tid, 'action_id': tid, 'tenant_id': TENANT,
+            'owner': 'persona-alpha', 'assignee': 'persona-alpha',
+            'reviewer_id': 'consultation-svc', 'action_state': 'accepted',
+            'revision': 2, 'updated_at': updated_at,
+            'meeting_action': {
+                'meeting_id': 'mtg-src-1', 'source_action_id': f'src-{tid}',
+                'meeting_type': 'MT-1', 'subject_ref': 'pool:persona-alpha',
+                'assignee_kind': 'persona', 'deliverable': 'Deliverable',
+                'acceptance_criterion': 'Criterion', 'reviewer_id': 'consultation-svc',
+            },
+            'review_decision': {
+                'decision': 'accept', 'reason': reason, 'review_source': 'mtg-prev',
+            },
+            'evidence_refs': [{
+                'kind': 'research_note', 'artifact_id': f'note-{tid}',
+                'checksum': f'chk-{tid}', 'tenant_id': TENANT,
+            }],
+            'lifecycle_history': [],
+        }
+
+    t_big = make_accepted('rt-acc-big', '2026-12-27T10:00:00Z', '驗' * 1400)
+    t_small = make_accepted('rt-acc-small', '2026-12-27T11:00:00Z', '驗' * 8)
+    state = {'reason_text': '驗' * 1400, 'seen_after': [], 'seen_out_tokens': []}
+
+    def transport(method, url, headers, body):
+        parsed = urllib.parse.urlsplit(url)
+        q = urllib.parse.parse_qs(parsed.query)
+        if parsed.path == '/api/research/tickets':
+            action_state = q['action_state'][0]
+            if 'returned' in action_state:
+                state['seen_out_tokens'].append(q.get('page_token', [None])[0])
+                return 200, {'data': [], 'page_info': {'next_page_token': out_tok}}
+            if action_state == 'submitted':
+                return 200, {'data': [], 'page_info': {'next_page_token': None}}
+            state['seen_after'].append(q.get('updated_after', [None])[0])
+            tok = q.get('page_token', [None])[0]
+            first_ticket = make_accepted('rt-acc-big', '2026-12-27T10:00:00Z', state['reason_text'])
+            if mode == 'tail_page':
+                return 200, {'data': [first_ticket], 'page_info': {'next_page_token': None}}
+            if tok is None:
+                return 200, {'data': [first_ticket], 'page_info': {'next_page_token': rev_tok}}
+            return 200, {'data': [t_small], 'page_info': {'next_page_token': None}}
+        if parsed.path.startswith('/api/research/notes/'):
+            nid = parsed.path.rsplit('/', 1)[1]
+            tid = nid.removeprefix('note-')
+            return 200, {
+                'note_id': nid, 'title': 'Note title', 'body': 'Clean note body',
+                'source_refs': [],
+                '_meeting_digest': f'chk-{tid}',
+                '_meeting_binding': {'tenant_id': TENANT, 'ticket_id': tid},
+            }
+        raise AssertionError(f'unexpected GET {url}')
+
+    store = ConsultationStore(str(tmp_path / f'wm-omit-{mode}'))
+    store.put_meeting_schedule({
+        'tenant_id': TENANT, 'persona_id': 'persona-alpha', 'meeting_type': 'MT-1',
+        'meeting_series': series, 'action_review_watermark': old_wm, 'action_review_scan': {},
+    })
+
+    def run_once(mid: str, now_ts: datetime):
+        monkeypatch.setattr(outputs, '_utc_now', lambda: now_ts)
+        m = {
+            'tenant_id': TENANT, 'meeting_id': mid, 'meeting_code': 'MT-1',
+            'meeting_type': 'MT-1', 'meeting_series': series,
+            'topic': 'Watermark omitted test', 'chair_persona_id': 'persona-alpha',
+            'trace_id': f'tr-{mid}', 'participants': [{'persona_id': 'persona-alpha', 'trading': True}],
+            'rounds': [], 'usage': {'calls': 0},
+            'synthesis': {'summary': 'S', 'outcome': 'completed_no_proposal', 'proposals': []},
+        }
+        meetings_mod._restore_action_review_state(store, m)
+        read = outputs.read_meeting_actions(m, transport=transport)
+        m.update(
+            prior_actions=read['items'],
+            prior_action_evidence=read['evidence'],
+            prior_actions_source={k: v for k, v in read.items() if k not in {'items', 'evidence'}},
+        )
+        meetings_mod._close_persona_meeting(
+            store=store, meeting=m, spec={'cadence': 'weekly'}, memory_url='unused',
+        )
+        sched = store.get_meeting_schedule(TENANT, 'persona-alpha', 'MT-1', meeting_series=series)
+        return read, sched
+
+    r1, s1 = run_once('m1', datetime(2026, 12, 28, 0, 0, tzinfo=timezone.utc))
+    assert r1['status'] == 'ok'
+    assert r1['items'][0]['evidence_omitted'] is True
+    assert r1['items'][0]['evidence_refs'] == []
+    assert r1['items'][0]['evidence_available'] is False
+    assert r1['evidence'] == []
+    assert len(json.dumps(r1['items'][0], ensure_ascii=True).encode()) <= outputs.ACTION_SNAPSHOT_MAX_BYTES
+    assert s1['action_review_watermark'] == old_wm
+    assert s1['action_review_scan']['page_tokens']['outstanding'] == out_tok
+
+    if mode == 'multi_page':
+        assert s1['action_review_scan']['evidence_failed'] is True
+        assert s1['action_review_scan']['page_tokens']['reviewed'] == rev_tok
+        # Page 2 has a clean 8-char reason, yet sticky evidence_failed MUST still hold old_wm.
+        r2, s2 = run_once('m2', datetime(2026, 12, 28, 1, 0, tzinfo=timezone.utc))
+        assert r2['items'][0].get('evidence_omitted') is not True
+        assert r2['items'][0]['evidence_available'] is True
+        assert len(r2['evidence']) == 1
+        assert s2['action_review_watermark'] == old_wm
+        assert s2['action_review_scan']['started_at'] is None
+        assert s2['action_review_scan']['evidence_failed'] is False
+        assert s2['action_review_scan']['page_tokens'] == {'outstanding': out_tok}
+
+    # Clean re-read with 8-char reason reads 1 item and advances watermark cleanly.
+    state['reason_text'] = '驗' * 8
+    r_rec1, s_rec1 = run_once('m-rec-1', datetime(2026, 12, 29, 0, 0, tzinfo=timezone.utc))
+    assert state['seen_after'][-1] == old_wm
+    assert state['seen_out_tokens'][-1] == out_tok
+    assert r_rec1['pages']['reviewed']['returned'] == 1
+    assert r_rec1['items'][0].get('evidence_omitted') is not True
+    assert r_rec1['items'][0]['evidence_available'] is True
+    assert len(r_rec1['evidence']) == 1
+    if mode == 'multi_page':
+        assert s_rec1['action_review_watermark'] == old_wm
+        assert s_rec1['action_review_scan']['evidence_failed'] is False
+        _, s_final = run_once('m-rec-2', datetime(2026, 12, 29, 1, 0, tzinfo=timezone.utc))
+    else:
+        s_final = s_rec1
+    assert s_final['action_review_watermark'] == '2026-12-29T00:00:00Z'
+
+
+def test_padded_chair_new_evidence_item_id_matches_exact_frozen_id(tmp_path):
+    """Exact frozen item_id with surrounding whitespace stays resolvable; stripped rewrite is refused."""
+    from services.consultation import meeting_outputs as outputs
+
+    padded_id = ' facts:late '
+    stripped_id = 'facts:late'
+    clean_id = 'facts:clean'
+    t_prior = 'rt-action-978778a2e816de5292558b64c31fb79e'
+    store = ConsultationStore(str(tmp_path / 'padded-ev'))
+    digest = 'e' * 64
+    base_meeting = {
+        'meeting_id': 'mtg-padded-ev',
+        'tenant_id': TENANT,
+        'meeting_type': 'MT-1',
+        'meeting_code': 'MT-1',
+        'meeting_series': {'meeting_type': 'MT-1', 'subject_ref': 'pool:persona-alpha'},
+        'chair_persona_id': 'persona-alpha',
+        'status': 'in_round',
+        'round': 2,
+        'rounds': [{'round': 1, 'positions': []}, {'round': 2, 'positions': []}],
+        'case_file': {
+            'case_file_id': 'cf-padded',
+            'digest': digest,
+            'tenant_id': TENANT,
+            'groups': {
+                'facts': {'items': [{'item_id': clean_id, 'excerpt': 'Clean control excerpt'}]},
+                'evidence': {'items': []},
+                'meeting_actions': {'items': [{
+                    'item_id': f'meeting_action:{t_prior}',
+                    'source_id': t_prior,
+                    'source_kind': 'meeting_action',
+                    'excerpt': 'Prior action context',
+                }]},
+            },
+        },
+        'case_file_items': [{'item_id': clean_id, 'excerpt': 'Clean control excerpt'}],
+        'prior_actions': [{'action_id': t_prior, 'ticket_id': t_prior, 'state': 'open'}],
+        'participant_action_capabilities': [{
+            'persona_id': 'persona-alpha', 'status': 'allowed',
+            'can_receive_persona_action': True, 'allowed_deliverables': ['research_note'],
+        }],
+    }
+    store.put_meeting(base_meeting)
+
+    updated = meetings_mod.record_chair_new_evidence(
+        store=store,
+        tenant_id=TENANT,
+        meeting_id='mtg-padded-ev',
+        chair_persona_id='persona-alpha',
+        evidence_items=[{'item_id': padded_id, 'excerpt': 'Late padded evidence excerpt'}],
+    )
+    (
+        screened_case,
+        _screened_items,
+        _elig,
+        _wh_prim,
+        _wh_sec,
+        blocked,
+        _reasons,
+    ) = meetings_mod._screen_formal_case_detailed(
+        case_file=updated['case_file'],
+        case_file_items=updated['case_file_items'],
+        meeting=updated,
+        tenant_id=TENANT,
+        search_cache={},
+    )
+    exec_allowed = meetings_mod._executable_action_source_ids(screened_case, tenant=TENANT)
+    assert padded_id in exec_allowed
+    assert clean_id in exec_allowed
+    assert stripped_id not in exec_allowed
+
+    # Formal adoption: stripped rewrite is refused; exact padded ID and clean control resolve cleanly.
+    raw_actions = [
+        _adopted_action(stripped_id, source='rewritten'),
+        _adopted_action(padded_id, source='exact-padded'),
+        _adopted_action(clean_id, source='clean-control'),
+        {**_adopted_action(stripped_id, source='mixed-rewritten'),
+         'source_refs': [stripped_id, f'meeting_action:{t_prior}']},
+        {**_adopted_action(padded_id, source='mixed-exact-padded'),
+         'source_refs': [padded_id, f'meeting_action:{t_prior}']},
+    ]
+    actions, _reviews, rejected = meetings_mod._validate_adopted_actions(
+        {'actions': raw_actions},
+        updated,
+        exec_allowed,
+        screened_case_file=screened_case,
+        blocked_aliases=blocked,
+    )
+    assert [a['source_action_id'] for a in actions] == ['exact-padded', 'clean-control']
+    assert actions[0]['source_refs'] == [padded_id]
+    assert actions[1]['source_refs'] == [clean_id]
+    for adopted in actions:
+        for ref in adopted['source_refs']:
+            resolved = outputs.public_meeting_source(updated, ref, TENANT, persona_reader=True)
+            assert resolved['artifact_id'] == ref
+    with pytest.raises(ValueError, match='meeting_source_not_resolved'):
+        outputs.public_meeting_source(updated, stripped_id, TENANT, persona_reader=True)
+
+    assert rejected == [
+        {'index': 0, 'reason': 'invalid_action_source_refs'},
+        {
+            'index': 3,
+            'reason': 'prior_submission_not_source_support',
+            'source_action_id': 'mixed-rewritten',
+            'valid_source_refs': [],
+            'prior_work_refs': [f'meeting_action:{t_prior}'],
+            'unscreened_ref_count': 1,
+        },
+        {
+            'index': 4,
+            'reason': 'prior_submission_not_source_support',
+            'source_action_id': 'mixed-exact-padded',
+            'valid_source_refs': [{
+                'kind': 'meeting_case_item',
+                'artifact_id': padded_id,
+                'meeting_id': 'mtg-padded-ev',
+                'case_file_id': 'cf-padded',
+                'checksum': digest,
+            }],
+            'prior_work_refs': [f'meeting_action:{t_prior}'],
+        },
+    ]
+
+    # Round-2 wait: rewritten stripped ID rejected; mixed rewritten yields empty valid_source_refs;
+    # mixed exact padded yields resolvable provenance; exact padded wait dispatches using exact ID.
+    wait_meeting = copy.deepcopy(updated)
+    for label, refs, expected_valid, expected_unscreened in (
+        ('wait-mixed-rewritten', [stripped_id, f'meeting_action:{t_prior}'], [], 1),
+        ('wait-mixed-padded', [padded_id, f'meeting_action:{t_prior}'], [padded_id], None),
+    ):
+        res = meetings_mod._build_in_round_wait_state(
+            meeting=wait_meeting,
+            chair_decision={
+                'decision': 'wait_for_evidence',
+                'reason': f'Wait {label}',
+                'wait_for': {
+                    'source_action_id': label,
+                    'question': f'Q {label}',
+                    'assignee': 'persona-alpha',
+                    'assignee_kind': 'persona',
+                    'acceptance_criterion': 'Crit',
+                    'source_refs': refs,
+                    'wait_seconds': 300,
+                },
+            },
+            allowed_case_ids=exec_allowed,
+            calls_made=2,
+            max_calls=16,
+            screened_case_file=screened_case,
+            blocked_aliases=blocked,
+        )
+        assert res is None
+        entry = wait_meeting['wait_decision_rejected'][-1]['rejected'][0]
+        assert [r['artifact_id'] for r in entry['valid_source_refs']] == expected_valid
+        if expected_unscreened is not None:
+            assert entry['unscreened_ref_count'] == expected_unscreened
+        else:
+            assert 'unscreened_ref_count' not in entry
+            assert outputs.public_meeting_source(updated, entry['valid_source_refs'][0]['artifact_id'], TENANT)['artifact_id'] == padded_id
+
+    res_rewritten = meetings_mod._build_in_round_wait_state(
+        meeting=wait_meeting,
+        chair_decision={
+            'decision': 'wait_for_evidence',
+            'reason': 'Wait rewritten',
+            'wait_for': {
+                'source_action_id': 'wait-rewritten-only',
+                'question': 'Q rewritten',
+                'assignee': 'persona-alpha',
+                'assignee_kind': 'persona',
+                'acceptance_criterion': 'Crit',
+                'source_refs': [stripped_id],
+                'wait_seconds': 300,
+            },
+        },
+        allowed_case_ids=exec_allowed,
+        calls_made=2,
+        max_calls=16,
+        screened_case_file=screened_case,
+        blocked_aliases=blocked,
+    )
+    assert res_rewritten is None
+    assert wait_meeting['wait_decision_rejected'][-1]['rejected'] == [
+        {'index': 0, 'reason': 'invalid_action_source_refs'}
+    ]
+
+    seen_dispatches: list[dict[str, Any]] = []
+    with pytest.MonkeyPatch.context() as mp:
+        def fake_dispatch(view):
+            seen_dispatches.extend(view['synthesis']['actions'])
+            return [{**view['synthesis']['actions'][0], 'ticket_id': 'rt-wait-exact-1'}]
+
+        mp.setattr(outputs, 'dispatch_meeting_actions', fake_dispatch)
+        res_exact = meetings_mod._build_in_round_wait_state(
+            meeting=wait_meeting,
+            chair_decision={
+                'decision': 'wait_for_evidence',
+                'reason': 'Wait exact padded',
+                'wait_for': {
+                    'source_action_id': 'wait-exact-padded',
+                    'question': 'Q exact padded',
+                    'assignee': 'persona-alpha',
+                    'assignee_kind': 'persona',
+                    'acceptance_criterion': 'Crit',
+                    'source_refs': [padded_id],
+                    'wait_seconds': 300,
+                },
+            },
+            allowed_case_ids=exec_allowed,
+            calls_made=2,
+            max_calls=16,
+            screened_case_file=screened_case,
+            blocked_aliases=blocked,
+        )
+    assert res_exact is not None and res_exact['ticket_id'] == 'rt-wait-exact-1'
+    assert seen_dispatches[0]['source_refs'] == [padded_id]
+    assert outputs.public_meeting_source(updated, seen_dispatches[0]['source_refs'][0], TENANT)['artifact_id'] == padded_id
