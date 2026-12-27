@@ -3596,3 +3596,65 @@ def test_excessive_16kib_assignment_rejected_before_adoption_real_owner(world, t
     assert len(posted) == 1 and posted[0][0] <= 16384 and posted[0][1] < 300
     with world[2]._tickets_store._connect() as conn:
         assert conn.execute(f"SELECT count(*) FROM {world[2]._tickets_store.table}").fetchone()[0] == 1
+
+
+@pytest.mark.parametrize("char", ["Z", " ", "\t", "\u3000"], ids=["control", "space", "tab", "ideographic"])
+@pytest.mark.parametrize("target", [16383, 16384, 16385])
+def test_assignment_16kib_cutoff_normalization_and_legacy_lost_reply_real_owner(
+    world, monkeypatch, tmp_path, char, target
+):
+    """AC2 PG16 regression: normalized 16 KiB sizing matches Research and replays legacy lost-reply ledgers."""
+    from services.consultation.meetings import _validate_adopted_actions
+
+    monkeypatch.setenv("PANTHEON_RESEARCH_JWT_SECRET", "meeting-action-test-only-secret")
+    payload = "A" * 255 + char + "deliver"
+    more = target - 16384 - (len(json.dumps(char)) - 3) - int(not char.isspace())
+    desc = "需" * 900 + "x" * (760 + more)
+    act = _adopted(
+        "followup", "operator", "human",
+        deliverable=payload, acceptance_criterion="核" * 1550, human_requirement=desc,
+    )
+    m = {"tenant_id": TENANT, "meeting_id": "mtg-boundary", "meeting_series": dict(SERIES), "synthesis": {"actions": [act]}}
+    body = mo.build_meeting_action_ticket_body(act, m)
+    tr, calls = _bridge(world[1])
+    key = f"meeting-action:{TENANT}:mtg-boundary:followup"
+    ledger = tmp_path / "legacy-before.json"
+    mo._DispatchLedger(ledger).put(key, {"request": copy.deepcopy(body)})
+    history: list[tuple[int, str | None]] = []
+
+    def dropped(method, url, hdrs, req_body, **kw):
+        assert method == "POST"
+        code, resp = tr(method, url, hdrs, req_body, **kw)
+        history.append((code, resp.get("ticket_id")))
+        raise TimeoutError("reply not received")
+
+    with pytest.raises(TimeoutError):
+        mo._action_request("POST", "/api/research/tickets", TENANT, body, transport=dropped, key=key)
+    assert len(history) == 1
+    code, tid = history[0]
+    assert code == (200 if target <= 16384 else 400)
+    assert mo._DispatchLedger(ledger).get(key)["request"] == body
+
+    actions, _reviews, rejects = _validate_adopted_actions(m["synthesis"], m, {"facts:source"})
+    retry = mo.dispatch_meeting_actions(copy.deepcopy(m), transport=tr, store_path=ledger)[0]
+    again = mo.dispatch_meeting_actions(copy.deepcopy(m), transport=tr, store_path=ledger)[0]
+    assert retry == again
+    assert mo._DispatchLedger(ledger).get(key)["request"] == body
+    if code == 200:
+        assert tid and retry.get("ticket_id") == tid and retry.get("state") == "open"
+        assert retry.get("dispatch_error") is None
+        assert len(actions) == 1 and not rejects
+        now = advance(world[1].get(f"{URL}/{tid}", headers=headers()))
+        assert now["description"] == desc
+        assert now["meeting_action"]["deliverable"] == payload
+        assert now["meeting_action"]["acceptance_criterion"] == act["acceptance_criterion"]
+        assert len([c for c in calls if c[0] == "POST"]) == 2
+    else:
+        assert not actions and rejects[0]["reason"] == "assignment_exceeds_budget" and not tid
+        assert retry.get("state") == "rejected"
+        assert retry.get("rejection_reason") == "assignment_exceeds_budget"
+        assert retry.get("dispatch_error") is None
+        assert "ticket_id" not in retry
+        assert len([c for c in calls if c[0] == "POST"]) == 1
+    with world[2]._tickets_store._connect() as conn:
+        assert conn.execute(f"SELECT count(*) FROM {world[2]._tickets_store.table}").fetchone()[0] == int(code == 200)

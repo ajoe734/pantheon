@@ -2679,3 +2679,86 @@ def test_dispatch_meeting_actions_rejects_oversized_assignment_without_posting_a
     assert out[1]["ticket_id"] == saved_tid and out[1]["state"] == "open"
     assert out[2]["state"] == "open" and out[2]["dispatch_error"] is None
     assert len(posts) == 1 and posts[0]["meeting_action"]["source_action_id"] == "ok-short"
+
+
+@pytest.mark.parametrize("char", ["Z", " ", "\t", "\u3000"], ids=["control", "space", "tab", "ideographic"])
+@pytest.mark.parametrize("target", [16383, 16384, 16385])
+def test_assignment_budget_matches_research_title_strip_and_replays_legacy_ledger(
+    tmp_path, monkeypatch, char, target
+):
+    """Normalized sizing matches Research stripping without altering wire body or legacy ledger."""
+    import hashlib
+    from services.consultation.meeting_outputs import (
+        _DispatchLedger,
+        action_assignment_body_size_bytes,
+        action_assignment_budget_error,
+        action_assignment_size_bytes,
+        build_meeting_action_ticket_body,
+        dispatch_meeting_actions,
+    )
+
+    monkeypatch.setenv("PANTHEON_RESEARCH_JWT_SECRET", "test-cutoff-budget-secret-12345")
+    tenant = "tenant-a"
+    mid = "mtg-boundary"
+    source = "followup"
+    payload = "A" * 255 + char + "deliver"
+    more = target - 16384 - (len(json.dumps(char)) - 3) - int(not char.isspace())
+    desc = "需" * 900 + "x" * (760 + more)
+    action = {
+        "source_action_id": source,
+        "assignee": "operator",
+        "assignee_kind": "human",
+        "deliverable": payload,
+        "acceptance_criterion": "核" * 1550,
+        "human_requirement": desc,
+        "source_refs": ["facts:source"],
+        "due_at": "2026-11-20T00:00:00Z",
+        "state": "dispatch_pending",
+    }
+    meeting = {
+        "tenant_id": tenant,
+        "meeting_id": mid,
+        "meeting_series": {"meeting_type": "MT-1", "subject_ref": "pool-1"},
+        "synthesis": {"actions": [action]},
+    }
+    body = build_meeting_action_ticket_body(action, meeting)
+    # Wire body preserves unstripped deliverable slice for legacy ledger equality.
+    assert body["title"] == "A" * 255 + char
+    assert action_assignment_size_bytes(action, meeting) == target
+    assert action_assignment_body_size_bytes(body, tenant) == target
+    expected_err = None if target <= 16384 else "assignment_exceeds_budget"
+    assert action_assignment_budget_error(action, meeting) == expected_err
+
+    ledger_path = tmp_path / "legacy-ledger.json"
+    key = f"meeting-action:{tenant}:{mid}:{source}"
+    _DispatchLedger(ledger_path).put(key, {"request": copy.deepcopy(body)})
+    tid = "rt-action-" + hashlib.sha256(
+        json.dumps([tenant, mid, source], sort_keys=True, separators=(",", ":"), ensure_ascii=True).encode()
+    ).hexdigest()[:32]
+    posts: list[dict[str, Any]] = []
+
+    def transport(method, url, headers, req_body):
+        assert method == "POST"
+        posts.append(copy.deepcopy(req_body))
+        return 200, {
+            "ticket_id": tid,
+            "tenant_id": tenant,
+            "owner": req_body["owner"],
+            "description": req_body["description"],
+            "action_state": "open",
+            "revision": 0,
+            "meeting_action": copy.deepcopy(req_body["meeting_action"]),
+        }
+
+    out = dispatch_meeting_actions(copy.deepcopy(meeting), transport=transport, store_path=ledger_path)[0]
+    assert _DispatchLedger(ledger_path).get(key)["request"] == body
+    if target <= 16384:
+        assert len(posts) == 1
+        assert out["state"] == "open" and out["ticket_id"] == tid and out.get("dispatch_error") is None
+        assert _DispatchLedger(ledger_path).get(key)["receipt"]["ticket_id"] == tid
+    else:
+        assert posts == []
+        assert out["state"] == "rejected"
+        assert out["rejection_reason"] == "assignment_exceeds_budget"
+        assert out["dispatch_error"] is None
+        assert "ticket_id" not in out

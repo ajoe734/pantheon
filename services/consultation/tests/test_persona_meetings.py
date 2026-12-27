@@ -7551,7 +7551,7 @@ def test_waited_ticket_projection_overflow_stays_waiting_then_closes_once_at_dea
     series = {'meeting_type': 'MT-1', 'subject_ref': 'pool:persona-alpha'}
     chk = 'chk-wait-ovf'
     aid = 'note-wait-ovf'
-    ticket_ready = {'value': False}
+    ticket_ready: dict[str, Any] = {'value': False, 'submitted_at': None}
     patched: list[str] = []
 
     def fake_action_request(method, path, tenant, body=None, *, transport=None, key=None):
@@ -7582,6 +7582,7 @@ def test_waited_ticket_projection_overflow_stays_waiting_then_closes_once_at_dea
                 'ticket_id': tid, 'tenant_id': TENANT, 'owner': 'persona-alpha',
                 'action_state': 'submitted' if ticket_ready['value'] else 'open',
                 'revision': 5 if ticket_ready['value'] else 4,
+                'submitted_at': ticket_ready['submitted_at'] if ticket_ready['value'] else None,
                 'required_actor': 'consultation-svc',
                 'evidence_refs': ([{'kind': 'research_note', 'artifact_id': aid, 'checksum': chk, 'tenant_id': TENANT}]
                                   if ticket_ready['value'] else []),
@@ -7644,6 +7645,7 @@ def test_waited_ticket_projection_overflow_stays_waiting_then_closes_once_at_dea
     monkeypatch.setattr(HttpContributionProvider, 'obtain', custom_obtain)
     assert _tick(stack)['waiting'] == 1
     calls_before = len(called)
+    ticket_ready['submitted_at'] = datetime.now(timezone.utc).isoformat().replace('+00:00', 'Z')
     ticket_ready['value'] = True
     stored = consultation_main.store.get_meeting(mid)
     if chars > 8:
