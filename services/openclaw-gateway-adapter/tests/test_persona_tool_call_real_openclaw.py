@@ -497,7 +497,21 @@ def test_granted_mcp_discovery(plugin, tmp_path, monkeypatch, tool, keyword, ser
         assert [r["id"] for r in matches] == [f"mcp:bundle-mcp:{published}"], results
         assert matches[0]["mcp"]["serverName"] == server
     assert observed[3]["name"] == published
-    assert ptb._schema_digest(observed[3]["parameters"]) == digest
+    parameters = observed[3]["parameters"]
+    if tool == ptb.PERSONA_RESEARCH_BACKTEST_TOOL:
+        # JS serializes integral number bounds without .0. Check every field and use
+        # the existing P2-C canonicalizer for the owner-pinned wire digest.
+        assert parameters == ptb.RESEARCH_BACKTEST_PARAMETERS_SCHEMA
+        script = """
+        import {computeResearchAuthoritySchemaDigest} from './dist/src/research_authority_mcp.js';
+        import {readFileSync} from 'node:fs';
+        console.log(computeResearchAuthoritySchemaDigest(JSON.parse(readFileSync(0, 'utf8'))));
+        """
+        measured = subprocess.check_output(["node", "--input-type=module", "-e", script], cwd=plugin,
+                                           input=json.dumps(parameters), text=True, timeout=10).strip()
+    else:
+        measured = ptb._schema_digest(parameters)
+    assert measured == digest
     if market_args:
         result = observed[4]["result"]["details"]["structuredContent"]
         receipt = result["receipt"]

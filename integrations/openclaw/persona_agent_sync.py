@@ -1146,6 +1146,34 @@ def _write_governance_metadata(doc: Mapping[str, Any], path: Optional[str] = Non
     os.replace(tmp, target)
 
 
+# OpenClaw 2026.7.1 agent-bundle-mcp-names caps the server part at 30
+# characters. These four names fit the remaining 32 characters without loss.
+MCP_TOOL_SERVERS = {
+    "market_data_get_snapshot": "pantheon-market-data-mcp",
+    "research_run_backtest": "pantheon-research-authority-mcp",
+    "pricing_run_analytics": "pantheon-research-authority-mcp",
+    "quant_research_run_diagnostics": "pantheon-research-worker-gateway-mcp",
+}
+MCP_PUBLISHED_NAMES = {tool: f"{server[:30]}__{tool}" for tool, server in MCP_TOOL_SERVERS.items()}
+MCP_CANONICAL_NAMES = {published: tool for tool, published in MCP_PUBLISHED_NAMES.items()}
+
+
+def _publish_granted_mcp(tool: str, grants: Any) -> str:
+    if tool not in MCP_TOOL_SERVERS:
+        return tool
+    pin = grants.get(tool) if isinstance(grants, Mapping) else None
+    if not isinstance(pin, Mapping) or not str(pin.get("governance_decision_id") or "").strip():
+        raise ValueError("mcp_grant_missing")
+    expires = _parse_iso_utc(pin.get("expires_at"))
+    if pin.get("expires_at") and (expires is None or expires <= datetime.now(timezone.utc)):
+        raise ValueError("mcp_grant_expired")
+    if (pin.get("server_id") != MCP_TOOL_SERVERS[tool]
+            or (pin.get("tool_version") or pin.get("version")) != "1.0.0"
+            or not re.fullmatch(r"sha256:[0-9a-f]{64}", str(pin.get("schema_digest") or ""))):
+        raise ValueError("mcp_grant_identity_invalid")
+    return MCP_PUBLISHED_NAMES[tool]
+
+
 def merge_agent_governance_metadata(
     agent: Mapping[str, Any],
     *,
@@ -1174,6 +1202,10 @@ def merge_agent_governance_metadata(
     for key in GOVERNANCE_METADATA_KEYS:
         if key in record:
             merged[key] = json.loads(json.dumps(record[key]))
+    # Reverse exact aliases only after validating the digest over the raw Gateway policy.
+    for key in ("allow", "deny"):
+        if isinstance(tools.get(key), list):
+            merged["tools"][key] = [MCP_CANONICAL_NAMES.get(name, name) for name in merged["tools"][key]]
     if isinstance(record.get("tool_search"), Mapping):
         merged["tools"]["toolSearch"] = json.loads(json.dumps(record["tool_search"]))
     return merged, None
@@ -1185,7 +1217,12 @@ def _split_runtime_policy(policy_extra: Mapping[str, Any]) -> tuple[Dict[str, An
     gov = {k: entry.pop(k) for k in GOVERNANCE_METADATA_KEYS if k in entry}
     tool_search = None
     if isinstance(entry.get("tools"), dict):
-        raw = entry["tools"].pop("toolSearch", None)
+        tools = entry["tools"]
+        raw = tools.pop("toolSearch", None)
+        if isinstance(tools.get("allow"), list):
+            tools["allow"] = [_publish_granted_mcp(name, gov.get("pantheon_tool_grants")) for name in tools["allow"]]
+        if isinstance(tools.get("deny"), list):
+            tools["deny"] = [MCP_PUBLISHED_NAMES.get(name, name) for name in tools["deny"]]
         tool_search = dict(raw) if isinstance(raw, Mapping) else None
     return entry, gov, tool_search
 
@@ -1642,6 +1679,12 @@ def agent_registry_lock() -> Any:
 MCP_REGISTRATION_ENABLED_ENV = "PANTHEON_PERSONA_MCP_REGISTRATION_ENABLED"
 PERSONA_MCP_PLUGIN_DIST_ENV = "PANTHEON_PERSONA_MCP_PLUGIN_DIST"
 DEFAULT_PERSONA_MCP_PLUGIN_DIST = "/app/dist/extensions/pantheon-persona-tools/dist/src"
+# Gateway expands these at load time. The URL also needs a sensitive destination key:
+# OpenClaw 2026.7.1 config get otherwise prints the resolved URL.
+MCP_BROKER_REFS = {
+    "PERSONA_TOOL_BROKER_URL_SECRET": "${PERSONA_TOOL_BROKER_URL}",
+    "PERSONA_TOOL_BROKER_TOKEN": "${PERSONA_TOOL_BROKER_TOKEN}",
+}
 GOVERNED_MCP_SERVERS: Dict[str, Dict[str, Any]] = {
     "pantheon-market-data-mcp": {
         "entry": "market_data_mcp.js",
@@ -1676,12 +1719,32 @@ def governed_mcp_activation(env: Optional[Mapping[str, str]] = None) -> Dict[str
 
 
 def build_governed_mcp_server_entry(server_id: str, env: Optional[Mapping[str, str]] = None) -> Dict[str, Any]:
-    """Credential-free ``mcp.servers`` entry: exact node stdio command plus activation flags only."""
+    """Credential-free ``mcp.servers`` entry: fixed stdio command, activation flags and two references."""
     spec = GOVERNED_MCP_SERVERS[server_id]
     env = os.environ if env is None else env
     dist = str(env.get(PERSONA_MCP_PLUGIN_DIST_ENV) or DEFAULT_PERSONA_MCP_PLUGIN_DIST).rstrip("/")
+    if dist != DEFAULT_PERSONA_MCP_PLUGIN_DIST:
+        raise ValueError("untrusted_persona_mcp_plugin_dist")
     flags = {name: "true" for name in (*spec["activation_envs"], spec["owner_approval_env"]) if _env_true(env, name)}
-    return {"command": "node", "args": [f"{dist}/{spec['entry']}", "--stdio"], "env": dict(sorted(flags.items()))}
+    return {"command": "node", "args": [f"{dist}/{spec['entry']}", "--stdio"], "env": {**flags, **MCP_BROKER_REFS}}
+
+
+def checked_mcp_servers(servers: Any) -> Dict[str, Any]:
+    """Only round-trip raw references. Never replay redacted, expanded or foreign launch settings."""
+    if not isinstance(servers, dict):
+        raise RuntimeError("gateway_mcp_servers_not_object")
+    for sid, entry in servers.items():
+        if sid not in GOVERNED_MCP_SERVERS:
+            continue
+        flags = entry.get("env") if isinstance(entry, dict) else None
+        if not isinstance(flags, dict):
+            raise RuntimeError("invalid_governed_mcp_server")
+        expected = build_governed_mcp_server_entry(sid, flags)
+        # The old flags-only form is safe to replace during the first reconcile.
+        legacy = {**expected, "env": {k: v for k, v in expected["env"].items() if k not in MCP_BROKER_REFS}}
+        if entry != expected and entry != legacy:
+            raise RuntimeError("invalid_governed_mcp_server")
+    return servers
 
 
 def _read_gateway_json(run: CliRunner, path: str) -> Any:
@@ -1726,8 +1789,7 @@ def ensure_governed_mcp_servers(
         current = _read_gateway_json(run, "mcp.servers")
         if current is None:
             current = {}
-        if not isinstance(current, dict):
-            raise RuntimeError("gateway_mcp_servers_not_object")
+        checked_mcp_servers(current)
         updated = {name: value for name, value in current.items() if name not in GOVERNED_MCP_SERVERS}
         for server_id, active in desired_active.items():
             if active:
@@ -1739,7 +1801,7 @@ def ensure_governed_mcp_servers(
                             json.dumps(updated, sort_keys=True, separators=(",", ":")),
                             "--strict-json", "--replace"])
             if set_proc.returncode != 0:
-                raise RuntimeError(f"gateway_mcp_servers_write_failed:{(set_proc.stderr or set_proc.stdout or '')[:200]}")
+                raise RuntimeError("gateway_mcp_servers_write_failed")
             for server_id, active in desired_active.items():
                 if active and current.get(server_id) != updated.get(server_id):
                     receipt["registered"].append(server_id)

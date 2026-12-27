@@ -118,3 +118,30 @@ def test_default_model_move_and_tool_search_scope_hold_on_real_openclaw(gateway,
     assert controls <= after[V3]
     for agent in ("main", SERVANT, ORDINARY, "consult-x"):
         assert after[agent] == before[agent] - set(sync.TOOL_SEARCH_CONTROL_TOOLS), agent
+
+
+def test_mcp_config_roundtrip_never_exposes_resolved_settings(gateway, tmp_path, monkeypatch):
+    from integrations.openclaw.test_governed_mcp_registration import ON
+
+    monkeypatch.setenv("PANTHEON_OPENCLAW_AGENT_REGISTRY_LOCK", str(tmp_path / "reg.lock"))
+    sample = {"PERSONA_TOOL_BROKER_TOKEN": uuid.uuid4().hex,
+              "PERSONA_TOOL_BROKER_URL": f"http://fixture-{uuid.uuid4().hex}.invalid"}
+    seed = {"agents": {"list": [{"id": "main"}, {"id": "consult-test", "tools": {"allow": [], "deny": ["*"]}}]}}
+    assert _exec(gateway, ["sh", "-c", f"mkdir -p $(dirname {CONFIG}) && cat > {CONFIG}"],
+                 json.dumps(seed)).returncode == 0
+
+    def cli(args, *, raw_read=True):
+        if raw_read and args[1:4] == ["config", "get", "mcp.servers"]:
+            raw = _exec(gateway, ["cat", CONFIG])
+            assert not any(v in raw.stdout for v in sample.values())
+            raw.stdout = json.dumps(json.loads(raw.stdout).get("mcp", {}).get("servers", {}))
+            return raw
+        out = _exec(gateway, ["env", *(f"{k}={v}" for k, v in sample.items()), *args])
+        assert not any(v in out.stdout + out.stderr for v in sample.values())
+        return out
+
+    receipt = sync.ensure_governed_mcp_servers(cli, env={**ON, **sample})
+    assert len(receipt["registered"]) == 2
+    assert not any(v in json.dumps(receipt) for v in sample.values())
+    read = cli(["openclaw", "config", "get", "mcp.servers", "--json"], raw_read=False)
+    assert read.returncode == 0 and set(json.loads(read.stdout)) == set(receipt["registered"])

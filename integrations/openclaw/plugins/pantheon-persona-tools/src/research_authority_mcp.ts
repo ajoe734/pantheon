@@ -29,6 +29,7 @@ import type { Readable, Writable } from "node:stream";
 import { fileURLToPath } from "node:url";
 import {
   extractVerifiedHostContext,
+  stdioBrokerConfig,
   stripMetaKey,
 } from "./market_data_mcp.js";
 
@@ -1213,8 +1214,7 @@ if (isDirectCli && process.argv.includes("--probe")) {
 if (isDirectCli && process.argv.includes("--stdio")) {
   const flag = (name: string): boolean => (process.env[name] ?? "").trim().toLowerCase() === "true";
   const server = createResearchAuthorityMcpServer({
-    brokerUrl: (process.env["PERSONA_TOOL_BROKER_URL"] ?? "").trim(),
-    brokerToken: (process.env["PERSONA_TOOL_BROKER_TOKEN"] ?? "").trim(),
+    ...stdioBrokerConfig(process.env),
     backtestEnabled: flag(ENV_RESEARCH_BACKTEST_ENABLED),
     pricingEnabled: flag(ENV_PRICING_ANALYTICS_ENABLED),
     ownerApproved: flag("PERSONA_RESEARCH_AUTHORITY_OWNER_APPROVED"),

@@ -137,6 +137,7 @@ from integrations.openclaw.persona_agent_sync import (
     assert_persona_agent_tool_profile,
     assert_persona_research_readonly_tool_profile,
     GOVERNED_MCP_SERVERS,
+    checked_mcp_servers,
     deny_all_agent_violations,
     desired_agent_spec,
     ensure_governed_mcp_servers,
@@ -3800,6 +3801,17 @@ def _try_direct_gateway_state_read(args: List[str]) -> "Optional[subprocess.Comp
 
 
 def _gateway_state_agent_runner(args: List[str]) -> "subprocess.CompletedProcess[str]":
+    if args == ["openclaw", "config", "get", "mcp.servers", "--json"]:
+        # CLI config get resolves and redacts values. Reconciliation must compare the raw
+        # references and preserve unrelated entries without writing back redaction markers.
+        direct_config = _read_gateway_state_config_direct()
+        mcp = direct_config.get("mcp", {}) if direct_config is not None else None
+        if not isinstance(mcp, dict) or "$include" in mcp:
+            raise RuntimeError("gateway_mcp_raw_config_unavailable")
+        servers = checked_mcp_servers(mcp.get("servers", {}))
+        if "$include" in servers:
+            raise RuntimeError("gateway_mcp_raw_config_unavailable")
+        return subprocess.CompletedProcess(args, 0, json.dumps(servers), "")
     direct = _try_direct_gateway_state_read(args)
     if direct is not None:
         return direct
@@ -4868,7 +4880,7 @@ def reconcile_governed_mcp_servers_once(
         receipt = ensure_governed_mcp_servers(runner or _gateway_state_agent_runner, env=env)
         outcome: Dict[str, Any] = {"status": "ok", "receipt": receipt}
     except Exception as exc:  # noqa: BLE001
-        outcome = {"status": "failed", "error": str(exc)[:300]}
+        outcome = {"status": "failed", "error": type(exc).__name__}
     _governed_mcp_reconcile_state["last"] = outcome
     return outcome
 
@@ -4922,7 +4934,7 @@ def ensure_governed_mcp_servers_http() -> JSONResponse:
         return JSONResponse(
             status_code=503,
             content={"status": "upstream_unavailable", "error_code": "GOVERNED_MCP_ENSURE_FAILED",
-                     "message": str(exc)[:300]},
+                     "message": type(exc).__name__},
         )
     return JSONResponse(status_code=200, content={"status": "ok", "receipt": receipt})
 
@@ -4946,7 +4958,6 @@ def readback_governed_mcp_servers_http() -> JSONResponse:
             direct is not None
             and isinstance(direct_agents, list)
             and not _config_requires_openclaw_cli(direct_agents)
-            and not _config_requires_openclaw_cli(direct_servers)
             and "$include" not in direct["agents"]
             and not (isinstance(direct.get("mcp"), dict) and "$include" in direct["mcp"])
         ):
@@ -4960,11 +4971,12 @@ def readback_governed_mcp_servers_http() -> JSONResponse:
             if agents_proc.returncode != 0:
                 raise RuntimeError("agents_list_unreadable")
             agents = json.loads((agents_proc.stdout or "").strip() or "[]")
+        checked_mcp_servers(servers)
     except Exception as exc:  # noqa: BLE001
         return JSONResponse(
             status_code=503,
             content={"status": "upstream_unavailable", "error_code": "GOVERNED_MCP_READBACK_FAILED",
-                     "message": str(exc)[:300]},
+                     "message": type(exc).__name__},
         )
     servers = servers if isinstance(servers, dict) else {}
     return JSONResponse(status_code=200, content={
