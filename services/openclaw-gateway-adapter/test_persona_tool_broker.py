@@ -6786,12 +6786,19 @@ def _node_host_bind(broker, bearer, agent_id, session_key, run_id, requests_list
     return bound, failures
 
 
+def _mcp_result_payload(result):
+    assert "structuredContent" not in result, "MCP result must omit structuredContent"
+    content = result.get("content") or []
+    assert isinstance(content, list) and content and content[0].get("type") == "text"
+    return json.loads(content[0]["text"])
+
+
 def _node_apply_auth_failures(responses, failures):
     out = []
     for resp in responses:
         failure = failures.get(resp.get("id"))
         result = resp.get("result") or {}
-        sc = result.get("structuredContent") or {}
+        sc = _mcp_result_payload(result) if result.get("content") else {}
         if failure is not None and sc.get("reason") == "call_not_authorized_by_hook":
             body = dict(failure.body)
             err = {
@@ -6802,7 +6809,7 @@ def _node_apply_auth_failures(responses, failures):
             }
             resp = {
                 **resp,
-                "result": {"content": [{"type": "text", "text": json.dumps(err)}], "structuredContent": err, "isError": True},
+                "result": {"content": [{"type": "text", "text": json.dumps(err)}], "isError": True},
             }
         out.append(resp)
     return out
@@ -7192,7 +7199,7 @@ await serveMarketDataMcpStdio(process.stdin, process.stdout, server);
         assert mcp_res[0]["result"]["serverInfo"]["name"] == MARKET_DATA_MCP_SERVER_ID
         assert mcp_res[1]["result"]["tools"][0]["name"] == PERSONA_MARKET_DATA_SNAPSHOT_TOOL
         assert mcp_res[1]["result"]["tools"][0]["_meta"]["schema_digest"] == MARKET_DATA_SCHEMA_DIGEST
-        hyp1_page1 = mcp_res[2]["result"]["structuredContent"]
+        hyp1_page1 = _mcp_result_payload(mcp_res[2]["result"])
         assert mcp_res[2]["result"]["isError"] is False
         snap_id = hyp1_page1["snapshot_id"]
         manifest_digest = hyp1_page1["manifest_digest"]
@@ -7256,11 +7263,11 @@ await serveMarketDataMcpStdio(process.stdin, process.stdout, server);
                 },
             ],
         )
-        hyp1_page2 = mcp_res2[0]["result"]["structuredContent"]
+        hyp1_page2 = _mcp_result_payload(mcp_res2[0]["result"])
         assert hyp1_page2["pagination"]["returned_rows"] == 6
         assert hyp1_page2["pagination"]["has_more"] is False
         assert hyp1_page2["snapshot_id"] == snap_id
-        hyp2 = mcp_res2[1]["result"]["structuredContent"]
+        hyp2 = _mcp_result_payload(mcp_res2[1]["result"])
         assert hyp2["snapshot_id"] == snap_id
         assert {r["instrument"] for r in hyp2["rows"]} == {"2317.TW", "2454.TW"}
         assert len(hyp2["rows"]) == 20  # 10 days * 2 instruments
@@ -7301,7 +7308,7 @@ await serveMarketDataMcpStdio(process.stdin, process.stdout, server);
                 },
             ],
         )
-        beta_page1 = beta_mcp[0]["result"]["structuredContent"]
+        beta_page1 = _mcp_result_payload(beta_mcp[0]["result"])
         assert beta_mcp[0]["result"]["isError"] is False
         assert beta_page1["snapshot_id"] == snap_id
         assert beta_page1["manifest_digest"] == manifest_digest
@@ -7364,8 +7371,9 @@ await serveMarketDataMcpStdio(process.stdin, process.stdout, server);
             ],
         )[0]["result"]
         assert evil_cursor["isError"] is True
-        assert evil_cursor["structuredContent"]["reason"] == "cursor_binding_mismatch"
-        assert "rows" not in evil_cursor["structuredContent"]
+        evil_payload = _mcp_result_payload(evil_cursor)
+        assert evil_payload["reason"] == "cursor_binding_mismatch"
+        assert "rows" not in evil_payload
 
         # (b) Un-granted persona refused.
         unapp_res = _run_node_mcp(
@@ -7385,7 +7393,7 @@ await serveMarketDataMcpStdio(process.stdin, process.stdout, server);
             ],
         )[0]["result"]
         assert unapp_res["isError"] is True
-        assert unapp_res["structuredContent"]["reason"] == "tool_outside_profile"
+        assert _mcp_result_payload(unapp_res)["reason"] == "tool_outside_profile"
 
         # (c) Consultation / panel_interpretation session refused.
         panel_res = _run_node_mcp(
@@ -7405,7 +7413,7 @@ await serveMarketDataMcpStdio(process.stdin, process.stdout, server);
             ],
         )[0]["result"]
         assert panel_res["isError"] is True
-        assert panel_res["structuredContent"]["reason"] == "tool_not_allowed_for_purpose"
+        assert _mcp_result_payload(panel_res)["reason"] == "tool_not_allowed_for_purpose"
 
         # (d) Forged tenant_id in arguments refused.
         forged_res = _run_node_mcp(
@@ -7425,7 +7433,7 @@ await serveMarketDataMcpStdio(process.stdin, process.stdout, server);
             ],
         )[0]["result"]
         assert forged_res["isError"] is True
-        assert forged_res["structuredContent"]["reason"] == "forged_identity_parameter"
+        assert _mcp_result_payload(forged_res)["reason"] == "forged_identity_parameter"
 
         # (e) Missing/mismatched licensed data_classes refused.
         state["bad_scope"] = True
@@ -7447,7 +7455,7 @@ await serveMarketDataMcpStdio(process.stdin, process.stdout, server);
             ],
         )[0]["result"]
         assert scope_res["isError"] is True
-        assert scope_res["structuredContent"]["reason"] == "data_entitlement_denied"
+        assert _mcp_result_payload(scope_res)["reason"] == "data_entitlement_denied"
         state["bad_scope"] = False
 
         # (f) Missing owner Governance decision id refused.
@@ -7470,7 +7478,7 @@ await serveMarketDataMcpStdio(process.stdin, process.stdout, server);
             ],
         )[0]["result"]
         assert no_dec_res["isError"] is True
-        assert no_dec_res["structuredContent"]["reason"] == "owner_approval_required"
+        assert _mcp_result_payload(no_dec_res)["reason"] == "owner_approval_required"
         state["missing_decision"] = False
 
         # (g) Expired grant refused.
@@ -7493,7 +7501,7 @@ await serveMarketDataMcpStdio(process.stdin, process.stdout, server);
             ],
         )[0]["result"]
         assert exp_res["isError"] is True
-        assert exp_res["structuredContent"]["reason"] == "capability_expired"
+        assert _mcp_result_payload(exp_res)["reason"] == "capability_expired"
         state["expired"] = False
 
         # (h) Schema digest mismatch refused.
@@ -7516,7 +7524,7 @@ await serveMarketDataMcpStdio(process.stdin, process.stdout, server);
             ],
         )[0]["result"]
         assert dig_res["isError"] is True
-        assert dig_res["structuredContent"]["reason"] == "schema_digest_mismatch"
+        assert _mcp_result_payload(dig_res)["reason"] == "schema_digest_mismatch"
         state["bad_digest"] = False
         broker.invalidate_registry_cache()
 
@@ -7543,10 +7551,11 @@ await serveMarketDataMcpStdio(process.stdin, process.stdout, server);
             ],
         )[0]["result"]
         assert gap_res["isError"] is True
-        assert gap_res["structuredContent"]["reason"] == "source_gap_missing_fields"
-        assert gap_res["structuredContent"]["source_gap"] is True
-        assert gap_res["structuredContent"]["missing_fields"] == ["announcement_time"]
-        assert gap_res["structuredContent"]["recommended_capability_gap_type"] == "source_or_entitlement_gap"
+        gap_payload = _mcp_result_payload(gap_res)
+        assert gap_payload["reason"] == "source_gap_missing_fields"
+        assert gap_payload["source_gap"] is True
+        assert gap_payload["missing_fields"] == ["announcement_time"]
+        assert gap_payload["recommended_capability_gap_type"] == "source_or_entitlement_gap"
 
         # P2A-02 data correction: revising day bar produces new snapshot_id; replaying old snapshot_id fails closed!
         store.write_day(
@@ -7580,7 +7589,7 @@ await serveMarketDataMcpStdio(process.stdin, process.stdout, server);
             ],
         )[0]["result"]
         assert old_replay["isError"] is True
-        assert old_replay["structuredContent"]["reason"] == "snapshot_not_reproducible"
+        assert _mcp_result_payload(old_replay)["reason"] == "snapshot_not_reproducible"
 
         # Live kill switch immediately blocks even active session, and live revocation blocks immediately!
         monkeypatch.setenv("PANTHEON_PERSONA_TOOL_GRANTS_KILL_SWITCH", "true")
@@ -7601,7 +7610,7 @@ await serveMarketDataMcpStdio(process.stdin, process.stdout, server);
             ],
         )[0]["result"]
         assert kill_res["isError"] is True
-        assert kill_res["structuredContent"]["reason"] == "capability_grant_kill_switch"
+        assert _mcp_result_payload(kill_res)["reason"] == "capability_grant_kill_switch"
         monkeypatch.delenv("PANTHEON_PERSONA_TOOL_GRANTS_KILL_SWITCH", raising=False)
 
         state["revoked"] = True
@@ -7622,7 +7631,7 @@ await serveMarketDataMcpStdio(process.stdin, process.stdout, server);
             ],
         )[0]["result"]
         assert rev_res["isError"] is True
-        assert rev_res["structuredContent"]["reason"] == "capability_access_revoked"
+        assert _mcp_result_payload(rev_res)["reason"] == "capability_access_revoked"
     finally:
         httpd.shutdown()
         httpd.server_close()
@@ -9397,7 +9406,7 @@ def test_p2c_all_three_real_tool_types_in_one_persona_run_e2e_replay_and_late_re
                 },
             )
 
-        # === TOOL TYPE 1 (P2-A): Real governed market snapshot ===
+        # === TOOL TYPE 1 (P2-A): Real governed market snapshot (explicitly capped at 50 rows/page) ===
         r_md = _invoke(
             "market_data.get_snapshot",
             "tc-1-md",
@@ -9411,9 +9420,42 @@ def test_p2c_all_three_real_tool_types_in_one_persona_run_e2e_replay_and_late_re
         )
         assert r_md.status_code == 200, r_md.body
         md = r_md.body["result"]
+        assert md["pagination"]["requested_limit"] == 200
+        assert md["pagination"]["limit"] == 50
+        assert md["pagination"]["page_limit_capped"] is True
+        assert md["pagination"]["page_limit_cap_reason"] == "gateway_tool_result_budget"
         snap_id = md["snapshot_id"]
         manifest_digest = md["manifest_digest"]
         assert snap_id and manifest_digest
+        assert md["snapshot_ref"] in md["receipt"]["canonical_ids"]
+        assert f"market_manifest:{manifest_digest}" in md["receipt"]["canonical_ids"]
+        all_rows = list(md["rows"])
+        page_sizes = [len(md["rows"])]
+        cur_cursor = md["pagination"]["next_cursor"]
+        page_idx = 2
+        while cur_cursor:
+            r_pg = _invoke(
+                "market_data.get_snapshot",
+                f"tc-1-md-p{page_idx}",
+                {
+                    "instruments": ["2330.TW", "2317.TW"],
+                    "as_of": as_of_iso,
+                    "window_days": 70,
+                    "limit": 200,
+                    "cursor": cur_cursor,
+                    "purpose": "p2c_e2e_governed_bars",
+                },
+            )
+            assert r_pg.status_code == 200, r_pg.body
+            pg = r_pg.body["result"]
+            assert pg["snapshot_id"] == snap_id and pg["manifest_digest"] == manifest_digest
+            page_sizes.append(len(pg["rows"]))
+            all_rows.extend(pg["rows"])
+            cur_cursor = pg["pagination"]["next_cursor"]
+            page_idx += 1
+        assert page_sizes == [50, 50, 40]
+        assert len({(r["instrument"], r["date"]) for r in all_rows}) == 140
+        md["rows"] = all_rows
         rows_2330 = [r for r in md["rows"] if r["instrument"].startswith("2330")]
         rows_2317 = [r for r in md["rows"] if r["instrument"].startswith("2317")]
         assert len(rows_2330) == 70 and len(rows_2317) == 70
@@ -9446,6 +9488,9 @@ def test_p2c_all_three_real_tool_types_in_one_persona_run_e2e_replay_and_late_re
         assert r_diag.status_code == 200, r_diag.body
         diag = r_diag.body["result"]
         assert diag["real_backend"] is True and diag["stub"] is False and diag["workspace_cleaned"] is True
+        assert f"rwg_job:{diag['job_id']}" in diag["receipt"]["canonical_ids"]
+        assert f"statsmodels_artifact:{diag['artifact_id']}" in diag["receipt"]["canonical_ids"]
+        assert f"result_digest:{diag['result_digest']}" in diag["receipt"]["canonical_ids"]
         # Independent GET readback on RWG for the diagnostics job.
         rwg_req = urllib.request.Request(
             f"{rwg_url}{diag['readback_path']}",
@@ -9500,7 +9545,11 @@ def test_p2c_all_three_real_tool_types_in_one_persona_run_e2e_replay_and_late_re
         assert explore["research_path"] == "exploratory_seed_review"
         assert explore["formal_experiment_created"] is False
         assert explore["seed_review_inbox_status"] == "persisted_draft"
+        assert "seed_readback" not in explore
+        assert explore["seed_readback_verified"] is True
         seed_id = explore["strategy_spec_seed"]["seed_id"]
+        assert f"strategy_spec_seed:{seed_id}" in explore["receipt"]["canonical_ids"]
+        assert f"result_digest:{explore['result_digest']}" in explore["receipt"]["canonical_ids"]
         assert StrategySpecSeedStore(path=seed_store_path).get(seed_id) is not None
         assert orch_mod.store.list_tasks() == []
 
@@ -10881,13 +10930,15 @@ await serveResearchAuthorityMcpStdio(process.stdin, process.stdout, server);
 
         # Verify TDB-02 exploratory + formal vectorbt + QuantLib receipts
         assert by_id[7]["isError"] is False, by_id[7]
-        alpha_exp = by_id[7]["structuredContent"]
+        alpha_exp = _mcp_result_payload(by_id[7])
         assert alpha_exp["research_path"] == "exploratory_seed_review"
         assert alpha_exp["formal_experiment_created"] is False
+        assert "seed_readback" not in alpha_exp
+        assert alpha_exp["seed_readback_verified"] is True
         assert StrategySpecSeedStore(path=seed_store_path).get(alpha_exp["strategy_spec_seed"]["seed_id"]) is not None
 
         assert by_id[8]["isError"] is False, by_id[8]
-        alpha_formal = by_id[8]["structuredContent"]
+        alpha_formal = _mcp_result_payload(by_id[8])
         assert alpha_formal["formal_experiment_created"] is True
         assert alpha_formal["backtest"]["real_backend"] is True
         assert alpha_formal["backtest"]["stub"] is False
@@ -10895,15 +10946,18 @@ await serveResearchAuthorityMcpStdio(process.stdin, process.stdout, server);
         assert alpha_formal["receipt"]["schema_digest"] == RESEARCH_BACKTEST_SCHEMA_DIGEST
         assert alpha_formal["receipt"]["server_id"] == RESEARCH_BACKTEST_MCP_SERVER_ID
         assert alpha_formal["receipt"]["governance_decision_id"] == "gov-use-tdb-alpha-1"
+        assert f"authority_artifact:{alpha_formal['authority_artifact_id']}" in alpha_formal["receipt"]["canonical_ids"]
 
         assert by_id[9]["isError"] is False, by_id[9]
-        alpha_ql = by_id[9]["structuredContent"]
+        alpha_ql = _mcp_result_payload(by_id[9])
         assert alpha_ql["real_backend"] is True and alpha_ql["stub"] is False
         assert alpha_ql["activation_proof_ref"] == QUANTLIB_ACTIVATION_PROOF_REF
         assert alpha_ql["receipt"]["schema_digest"] == PRICING_ANALYTICS_SCHEMA_DIGEST
+        assert f"quantlib_artifact:{alpha_ql['artifact_id']}" in alpha_ql["receipt"]["canonical_ids"]
+        assert f"result_digest:{alpha_ql['result_digest']}" in alpha_ql["receipt"]["canonical_ids"]
 
         assert by_id[10]["isError"] is True
-        assert by_id[10]["structuredContent"]["reason"] in {"strategy_spec_not_approved", "strategy_spec_checksum_mismatch", "strategy_spec_registry_mismatch"}
+        assert _mcp_result_payload(by_id[10])["reason"] in {"strategy_spec_not_approved", "strategy_spec_checksum_mismatch", "strategy_spec_registry_mismatch"}
 
         # === TDB-03: Independent Research owner consumer GET readback & deterministic replay ===
         ind_consumer = ResearchAuthorityHttpClient(orch_url, actor_id="independent-research-consumer")
@@ -11092,7 +11146,7 @@ await serveResearchAuthorityMcpStdio(process.stdin, process.stdout, server);
         )
         beta_by_id = {r["id"]: r["result"] for r in beta_resps}
         assert beta_by_id[3]["isError"] is False, beta_by_id[3]
-        beta_formal = beta_by_id[3]["structuredContent"]
+        beta_formal = _mcp_result_payload(beta_by_id[3])
         assert beta_formal["receipt"]["tenant_id"] == TENANT_B
         assert beta_formal["receipt"]["persona_id"] == BETA
         assert beta_formal["receipt"]["governance_decision_id"] == "gov-use-tdb-beta-2"
@@ -11100,7 +11154,7 @@ await serveResearchAuthorityMcpStdio(process.stdin, process.stdout, server);
         assert beta_formal["receipt"]["schema_digest"] == alpha_formal["receipt"]["schema_digest"]
         assert beta_formal["receipt"]["server_id"] == alpha_formal["receipt"]["server_id"]
         assert beta_formal["backtest"]["versions"]["vectorbt"] == "1.1.1"
-        assert beta_by_id[4]["isError"] is True and beta_by_id[4]["structuredContent"]["reason"] == "forbidden_capability"
+        assert beta_by_id[4]["isError"] is True and _mcp_result_payload(beta_by_id[4])["reason"] == "forbidden_capability"
 
         beta_replay = verify_formal_experiment_replay(
             authority=ind_consumer,
@@ -11138,7 +11192,7 @@ await serveResearchAuthorityMcpStdio(process.stdin, process.stdout, server);
             ],
         )
         assert alpha_rev_resps[0]["result"]["isError"] is True
-        assert alpha_rev_resps[0]["result"]["structuredContent"]["reason"] == "capability_access_revoked"
+        assert _mcp_result_payload(alpha_rev_resps[0]["result"])["reason"] == "capability_access_revoked"
 
         # Schema drift on Beta fails closed!
         gov_state["beta_schema_drift"] = True
@@ -11165,7 +11219,7 @@ await serveResearchAuthorityMcpStdio(process.stdin, process.stdout, server);
             ],
         )
         assert beta_drift_resps[0]["result"]["isError"] is True
-        assert beta_drift_resps[0]["result"]["structuredContent"]["reason"] == "schema_digest_mismatch"
+        assert _mcp_result_payload(beta_drift_resps[0]["result"])["reason"] == "schema_digest_mismatch"
 
         # Consultation (panel_interpretation) stays deny-all through real Node.js MCP stdio!
         gov_state["alpha_revoked"] = False
@@ -11192,7 +11246,7 @@ await serveResearchAuthorityMcpStdio(process.stdin, process.stdout, server);
             ],
         )
         assert panel_resps[0]["result"]["isError"] is True
-        assert panel_resps[0]["result"]["structuredContent"]["reason"] == "tool_not_allowed_for_purpose"
+        assert _mcp_result_payload(panel_resps[0]["result"])["reason"] == "tool_not_allowed_for_purpose"
         # (the host-hook stand-in authorizes every request of a batch up front, so refusals can precede the ok call)
         assert any(c["outcome"] == "ok" for c in broker.run_record(beta_reg["run_ref"])["calls"])
     finally:
@@ -12940,6 +12994,374 @@ def test_native_audit_rows_and_overflow_survive_restart_and_expire(tmp_path, sto
     now[0] += 3600
     assert broker.run_record(ref) is None
     assert broker._store.count(ref, "tool_search") == 0
+
+
+def test_p2_mcp_readback_page_cap_canonical_ids_and_seed_readback_parity(tmp_path: Path):
+    """Focused regressions for PERSONA-TOOL-R1-P2-MCP-RESULT-READBACK-20261227."""
+    from datetime import date, timedelta
+    from persona_tool_broker import (
+        BrokerConfig,
+        DEFAULT_RUN_LIMITS,
+        MARKET_DATA_MCP_SERVER_ID,
+        MARKET_DATA_SCHEMA_DIGEST,
+        MARKET_DATA_TOOL_VERSION,
+        MAX_MARKET_DATA_MODEL_PAGE_LIMIT,
+        PERSONA_MARKET_DATA_SNAPSHOT_TOOL,
+        PERSONA_PRICING_ANALYTICS_TOOL,
+        PERSONA_QUANT_DIAGNOSTICS_TOOL,
+        PERSONA_RESEARCH_BACKTEST_TOOL,
+        PRICING_ANALYTICS_MCP_SERVER_ID,
+        PRICING_ANALYTICS_SCHEMA_DIGEST,
+        PRICING_ANALYTICS_TOOL_VERSION,
+        QUANT_DIAGNOSTICS_MCP_SERVER_ID,
+        QUANT_DIAGNOSTICS_SCHEMA_DIGEST,
+        QUANT_DIAGNOSTICS_TOOL_VERSION,
+        RESEARCH_BACKTEST_MCP_SERVER_ID,
+        RESEARCH_BACKTEST_SCHEMA_DIGEST,
+        RESEARCH_BACKTEST_TOOL_VERSION,
+        PersonaToolBroker,
+        PURPOSE_DAILY_CYCLE,
+    )
+    from integrations.openclaw.persona_agent_sync import build_governed_persona_tool_profile
+
+    assert MAX_MARKET_DATA_MODEL_PAGE_LIMIT == 50
+    all_rows = []
+    cur = date(2026, 9, 1)
+    days = []
+    while len(days) < 70:
+        if cur.weekday() < 5:
+            days.append(cur.isoformat())
+        cur += timedelta(days=1)
+    for sym in ("2330.TW", "2317.TW"):
+        for i, d in enumerate(days):
+            all_rows.append({"instrument": sym, "date": d, "close": 100.0 + i, "available_time": f"{d}T11:00:00Z"})
+
+    def fake_md(**kw):
+        off = int(kw.get("offset") or 0)
+        lim = int(kw.get("limit") or 50)
+        chunk = all_rows[off:off + lim]
+        has_more = (off + len(chunk)) < len(all_rows)
+        return {
+            "snapshot_id": "gmd-2026-11-24-readback01",
+            "snapshot_ref": "daily_bars:gmd-2026-11-24-readback01",
+            "manifest_digest": "sha256:" + "m" * 64,
+            "as_of": "2026-11-25T06:00:00Z",
+            "entitlement": {"tenant_id": kw["tenant_id"], "matched_licensed_scopes": ["market_daily"]},
+            "pagination": {
+                "limit": lim,
+                "returned_rows": len(chunk),
+                "total_rows": len(all_rows),
+                "has_more": has_more,
+                "next_offset": off + len(chunk) if has_more else None,
+            },
+            "rows": chunk,
+        }
+
+    def fake_diag(**kw):
+        return {
+            "job_id": "rwg-job-rb-1",
+            "artifact_id": "sm-art-rb-1",
+            "result_digest": "sha256:" + "d" * 64,
+            "tenant_id": kw["tenant_id"],
+            "real_backend": True,
+            "stub": False,
+            "workspace_cleaned": True,
+            "artifact_state": "draft",
+            "deployment_stage": "none",
+            "governance": {"direct_live_influence": False},
+        }
+
+    def fake_ql(**kw):
+        return {
+            "artifact_id": "ql-art-rb-1",
+            "result_digest": "sha256:" + "q" * 64,
+            "real_backend": True,
+            "stub": False,
+            "artifact_state": "draft",
+            "deployment_stage": "none",
+            "governance": {"direct_live_influence": False},
+        }
+
+    bt_mode = {"kind": "match"}
+
+    def fake_bt(**kw):
+        seed = {
+            "seed_id": "seed-rb-1",
+            "status": "draft",
+            "metadata": {
+                "backtest_result_digest": "sha256:" + "b" * 64,
+                "note": "x" * 200,
+            },
+        }
+        kind = bt_mode["kind"]
+        if kind == "match":
+            seed_out = copy.deepcopy(seed)
+            readback = copy.deepcopy(seed)
+        elif kind == "prepared_draft":
+            seed_out = copy.deepcopy(seed)
+            readback = None
+        elif kind == "mismatch":
+            seed_out = copy.deepcopy(seed)
+            readback = {**copy.deepcopy(seed), "seed_id": "seed-other"}
+        elif kind == "status_mismatch":
+            seed_out = copy.deepcopy(seed)
+            readback = {**copy.deepcopy(seed), "status": "approved"}
+        elif kind == "metadata_digest_mismatch":
+            seed_out = copy.deepcopy(seed)
+            readback = copy.deepcopy(seed)
+            readback["metadata"]["backtest_result_digest"] = "sha256:" + "f" * 64
+        elif kind == "seed_none":
+            seed_out = None
+            readback = copy.deepcopy(seed)
+        elif kind == "both_empty":
+            seed_out = {}
+            readback = {}
+        elif kind == "blank_seed_id":
+            seed_out = {"seed_id": "  ", "status": "draft"}
+            readback = {"seed_id": "  ", "status": "draft"}
+        else:
+            seed_out = copy.deepcopy(seed)
+            readback = "not-a-mapping"
+        return {
+            "status": "completed",
+            "research_path": "exploratory_seed_review",
+            "research_mode": "exploratory",
+            "formal_experiment_created": False,
+            "tenant_id": kw["tenant_id"],
+            "persona_id": kw["persona_id"],
+            "trace_id": kw["trace_id"],
+            "backtest": {
+                "backtest_run_id": "vbt-rb-1",
+                "real_backend": True,
+                "stub": False,
+                "result_digest": "sha256:" + "b" * 64,
+                "artifact_state": "draft",
+                "deployment_stage": "none",
+            },
+            "strategy_spec_seed": seed_out,
+            "seed_review_inbox_status": "prepared_draft" if kind == "prepared_draft" else "persisted_draft",
+            "seed_readback": readback,
+            "evidence_bundle": {"evidence_bundle_id": "evb-rb-1"},
+            "governance": {
+                "artifact_state": "draft",
+                "deployment_stage": "none",
+                "direct_live_influence": False,
+                "mutates_strategy_approval": False,
+                "mutates_paper_pool": False,
+                "mutates_runtime_binding": False,
+                "mutates_orders": False,
+            },
+        }
+
+    pins = {
+        PERSONA_MARKET_DATA_SNAPSHOT_TOOL: {
+            "governance_decision_id": "gov-md", "read_write_behavior": "read_only",
+            "schema_digest": MARKET_DATA_SCHEMA_DIGEST, "tool_version": MARKET_DATA_TOOL_VERSION,
+            "server_id": MARKET_DATA_MCP_SERVER_ID, "data_classes": ["market_daily"],
+            "expires_at": "2099-01-01T00:00:00Z",
+        },
+        PERSONA_QUANT_DIAGNOSTICS_TOOL: {
+            "governance_decision_id": "gov-qd", "read_write_behavior": "read_only",
+            "schema_digest": QUANT_DIAGNOSTICS_SCHEMA_DIGEST, "tool_version": QUANT_DIAGNOSTICS_TOOL_VERSION,
+            "server_id": QUANT_DIAGNOSTICS_MCP_SERVER_ID, "data_classes": ["market_daily", "governed_research"],
+            "expires_at": "2099-01-01T00:00:00Z",
+        },
+        PERSONA_PRICING_ANALYTICS_TOOL: {
+            "governance_decision_id": "gov-ql", "read_write_behavior": "read_only",
+            "schema_digest": PRICING_ANALYTICS_SCHEMA_DIGEST, "tool_version": PRICING_ANALYTICS_TOOL_VERSION,
+            "server_id": PRICING_ANALYTICS_MCP_SERVER_ID, "data_classes": ["market_daily", "derivatives_pricing"],
+            "expires_at": "2099-01-01T00:00:00Z",
+        },
+        PERSONA_RESEARCH_BACKTEST_TOOL: {
+            "governance_decision_id": "gov-bt", "read_write_behavior": "draft_write",
+            "schema_digest": RESEARCH_BACKTEST_SCHEMA_DIGEST, "tool_version": RESEARCH_BACKTEST_TOOL_VERSION,
+            "server_id": RESEARCH_BACKTEST_MCP_SERVER_ID, "data_classes": ["market_daily", "governed_research", "backtest_research"],
+            "expires_at": "2099-01-01T00:00:00Z",
+        },
+    }
+    profile = build_governed_persona_tool_profile(extra_granted_tools=list(pins))
+    state = {"expired": False, "tenant": "tenant-rb"}
+
+    def lookup(agent_id):
+        if agent_id != ALPHA:
+            return None
+        return {
+            "id": ALPHA, "persona_id": ALPHA, "tenant_id": state["tenant"],
+            "profile_scope": "ordinary", "profile_revision": "rev-rb",
+            "tools": profile, "pantheon_tool_grants": copy.deepcopy(pins),
+        }
+
+    def cap_get(persona_id, *, tenant_id, run_purpose, snapshot_id=None):
+        eff = copy.deepcopy(pins)
+        if state["expired"]:
+            eff[PERSONA_MARKET_DATA_SNAPSHOT_TOOL]["expires_at"] = "2020-01-01T00:00:00Z"
+        return {
+            "status": "allowed", "executable": True, "snapshot_id": snapshot_id or "snap-rb",
+            "persona_id": persona_id, "tenant_id": tenant_id, "run_purpose": run_purpose,
+            "profile_revision": "rev-rb", "effective_tools": list(eff), "tool_pins": eff,
+        }
+
+    broker = PersonaToolBroker(
+        BrokerConfig(
+            enabled=True, token=TOKEN, state_path=str(tmp_path / "rb.db"),
+            limits={**DEFAULT_RUN_LIMITS, PERSONA_RESEARCH_BACKTEST_TOOL: 20},
+            market_data_connector_enabled=True,
+            research_worker_mcp_enabled=True,
+            quantlib_pricing_connector_enabled=True,
+            research_backtest_connector_enabled=True,
+        ),
+        agent_lookup=lookup,
+        memory_get=lambda *a, **k: {},
+        capability_get=cap_get,
+        market_data_get=fake_md,
+        research_worker_call=fake_diag,
+        pricing_analytics_call=fake_ql,
+        research_backtest_call=fake_bt,
+    )
+    skey_rb = f"agent:{ALPHA}:openai-user:u-rb"
+    broker.register_run(ALPHA, PURPOSE_DAILY_CYCLE, "u-rb", tenant_id="tenant-rb", snapshot_id="snap-rb")
+
+    def call_tool(tool, tc_id, params):
+        auth = broker.handle(
+            authorization=f"Bearer {TOKEN}", authorize_only=True,
+            body={"tool": tool, "agent_id": ALPHA, "session_key": skey_rb, "run_id": "run-rb",
+                  "tool_call_id": tc_id, "params": params},
+        )
+        if auth.status_code != 200:
+            return auth
+        return broker.handle(
+            authorization=f"Bearer {TOKEN}", authorize_only=False,
+            body={"tool": tool, "agent_id": ALPHA, "session_key": skey_rb, "run_id": "run-rb",
+                  "tool_call_id": tc_id, "params": params},
+        )
+
+    # 1. Explicit page cap 140 -> 50 with 50/50/40 pagination and no duplicates/omissions.
+    p1 = call_tool(PERSONA_MARKET_DATA_SNAPSHOT_TOOL, "md-1",
+                   {"instruments": ["2330.TW", "2317.TW"], "window_days": 70, "limit": 140, "purpose": "cap_test"})
+    assert p1.status_code == 200
+    d1 = p1.body["result"]
+    assert d1["pagination"]["requested_limit"] == 140
+    assert d1["pagination"]["limit"] == 50
+    assert d1["pagination"]["page_limit_capped"] is True
+    assert d1["pagination"]["page_limit_cap_reason"] == "gateway_tool_result_budget"
+    assert "canonical_ids" not in d1
+    assert d1["receipt"]["canonical_ids"] == [d1["snapshot_ref"], f"market_manifest:{d1['manifest_digest']}"]
+    seen = list(d1["rows"])
+    sizes = [len(d1["rows"])]
+    cur_c = d1["pagination"]["next_cursor"]
+    idx = 2
+    while cur_c:
+        px = call_tool(PERSONA_MARKET_DATA_SNAPSHOT_TOOL, f"md-{idx}",
+                       {"instruments": ["2330.TW", "2317.TW"], "window_days": 70, "limit": 140, "cursor": cur_c, "purpose": "cap_test"})
+        assert px.status_code == 200
+        seen.extend(px.body["result"]["rows"])
+        sizes.append(len(px.body["result"]["rows"]))
+        cur_c = px.body["result"]["pagination"]["next_cursor"]
+        idx += 1
+    assert sizes == [50, 50, 40]
+    assert len({(r["instrument"], r["date"]) for r in seen}) == 140
+
+    # limit=50 is uncapped.
+    pu = call_tool(PERSONA_MARKET_DATA_SNAPSHOT_TOOL, "md-uncapped",
+                   {"instruments": ["2330.TW", "2317.TW"], "window_days": 70, "limit": 50, "purpose": "uncap_test"})
+    assert pu.status_code == 200
+    assert pu.body["result"]["pagination"]["requested_limit"] == 50
+    assert pu.body["result"]["pagination"]["page_limit_capped"] is False
+    assert "page_limit_cap_reason" not in pu.body["result"]["pagination"]
+
+    # 2. Direct prefixed canonical_ids on diagnostics, pricing, and exploratory backtest.
+    r_diag = call_tool(PERSONA_QUANT_DIAGNOSTICS_TOOL, "qd-1", {
+        "purpose": "p", "source_dataset_ref": d1["snapshot_ref"],
+        "price_series": {"2330.TW": [float(i) for i in range(10)], "2317.TW": [float(i) for i in range(10)]},
+        "factor_series": {"ret": [0.01] * 10},
+    })
+    assert r_diag.status_code == 200
+    assert "canonical_ids" not in r_diag.body["result"]
+    assert r_diag.body["result"]["receipt"]["canonical_ids"] == [
+        "rwg_job:rwg-job-rb-1",
+        "statsmodels_artifact:sm-art-rb-1",
+        f"result_digest:sha256:{'d' * 64}",
+        d1["snapshot_ref"],
+    ]
+
+    r_ql = call_tool(PERSONA_PRICING_ANALYTICS_TOOL, "ql-1", {
+        "purpose": "p", "dataset_id": "ds:1", "source_dataset_refs": [d1["snapshot_ref"]],
+        "valuation_date": "2026-11-24", "option_specs": [{"id": "o1"}], "bond_specs": [{"id": "b1"}],
+    })
+    assert r_ql.status_code == 200
+    assert "canonical_ids" not in r_ql.body["result"]
+    assert r_ql.body["result"]["receipt"]["canonical_ids"] == [
+        "quantlib_artifact:ql-art-rb-1",
+        f"result_digest:sha256:{'q' * 64}",
+    ]
+
+    r_bt = call_tool(PERSONA_RESEARCH_BACKTEST_TOOL, "bt-ok", {
+        "research_mode": "exploratory", "purpose": "p", "hypothesis": "h",
+        "dataset": {"source_dataset_refs": [d1["snapshot_ref"]], "records": []},
+    })
+    assert r_bt.status_code == 200
+    bt_res = r_bt.body["result"]
+    assert "seed_readback" not in bt_res
+    assert bt_res["seed_readback_verified"] is True
+    assert bt_res["strategy_spec_seed"]["seed_id"] == "seed-rb-1"
+    assert "canonical_ids" not in bt_res
+    assert bt_res["receipt"]["canonical_ids"] == [
+        "vectorbt_run:vbt-rb-1",
+        f"result_digest:sha256:{'b' * 64}",
+        "strategy_spec_seed:seed-rb-1",
+        "evidence_bundle:evb-rb-1",
+    ]
+
+    # 2b. prepared_draft path (seed_readback=None) stays intact without false verification.
+    bt_mode["kind"] = "prepared_draft"
+    r_prep = call_tool(PERSONA_RESEARCH_BACKTEST_TOOL, "bt-prepared", {
+        "research_mode": "exploratory", "purpose": "p", "hypothesis": "h",
+        "dataset": {"source_dataset_refs": [d1["snapshot_ref"]], "records": []},
+    })
+    assert r_prep.status_code == 200
+    prep_res = r_prep.body["result"]
+    assert prep_res["seed_review_inbox_status"] == "prepared_draft"
+    assert prep_res["seed_readback"] is None
+    assert prep_res["seed_readback_verified"] is False
+    assert prep_res["strategy_spec_seed"]["seed_id"] == "seed-rb-1"
+    assert "strategy_spec_seed:seed-rb-1" in prep_res["receipt"]["canonical_ids"]
+
+    # 3. seed_readback mismatch, missing/empty seed, blank id, or non-mapping fails closed (502 result_unverified).
+    for bad_kind in (
+        "mismatch",
+        "status_mismatch",
+        "metadata_digest_mismatch",
+        "seed_none",
+        "both_empty",
+        "blank_seed_id",
+        "not_mapping",
+    ):
+        bt_mode["kind"] = bad_kind
+        r_bad = call_tool(PERSONA_RESEARCH_BACKTEST_TOOL, f"bt-{bad_kind}", {
+            "research_mode": "exploratory", "purpose": "p", "hypothesis": "h",
+            "dataset": {"source_dataset_refs": [d1["snapshot_ref"]], "records": []},
+        })
+        assert r_bad.status_code == 502 and r_bad.body["reason"] == "result_unverified", bad_kind
+
+    # 4. Mutation/forged, expired, and cross-tenant denials remain enforced.
+    r_mut = call_tool(PERSONA_RESEARCH_BACKTEST_TOOL, "bt-mut", {
+        "research_mode": "exploratory", "purpose": "p", "hypothesis": "h",
+        "dataset": {"source_dataset_refs": [d1["snapshot_ref"]], "records": []},
+        "deployment_stage": "paper",
+    })
+    assert r_mut.status_code == 403 and r_mut.body["reason"] == "forbidden_capability"
+
+    state["expired"] = True
+    r_exp = call_tool(PERSONA_MARKET_DATA_SNAPSHOT_TOOL, "md-exp",
+                      {"instruments": ["2330.TW"], "window_days": 10, "purpose": "expired"})
+    assert r_exp.status_code == 403 and r_exp.body["reason"] == "capability_expired"
+    state["expired"] = False
+
+    state["tenant"] = "tenant-other"
+    broker.invalidate_registry_cache()
+    r_xt = call_tool(PERSONA_MARKET_DATA_SNAPSHOT_TOOL, "md-xt",
+                     {"instruments": ["2330.TW"], "window_days": 10, "purpose": "cross_tenant"})
+    assert r_xt.status_code == 403 and r_xt.body["reason"] == "tenant_mismatch"
 
 
 def test_mcp_snapshot_needs_session_registration_and_current_grant(tmp_path):
