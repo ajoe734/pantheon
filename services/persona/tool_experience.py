@@ -3716,8 +3716,10 @@ def _is_valid_owner_delivered_receipt(
     expected_event_id: str,
     expected_persona_id: str,
 ) -> set[str] | None:
-    """Validate an owner row's memory_receipt and return single persona_memory_id set, or None."""
+    """Validate an owner row's memory_receipt against learn_feedback_writeback._result."""
     if not isinstance(receipt, Mapping):
+        return None
+    if not isinstance(receipt.get("created"), bool):
         return None
     raw_eid = receipt.get("source_event_id")
     raw_etype = receipt.get("source_event_type")
@@ -3729,23 +3731,22 @@ def _is_valid_owner_delivered_receipt(
     if not isinstance(raw_sponsor, str) or raw_sponsor.strip() != expected_persona_id:
         return None
     contrib = receipt.get("contributing_persona_ids")
-    if contrib is not None:
-        if (
-            not isinstance(contrib, list)
-            or len(contrib) != 1
-            or not isinstance(contrib[0], str)
-            or contrib[0].strip() != expected_persona_id
-        ):
-            return None
-    if receipt.get("relevance_scope") not in (None, "persona_private"):
+    if (
+        not isinstance(contrib, list)
+        or len(contrib) != 1
+        or not isinstance(contrib[0], str)
+        or contrib[0].strip() != expected_persona_id
+    ):
         return None
-    persona_only = receipt.get("persona_only")
-    if persona_only is not None and persona_only is not True:
+    raw_scope = receipt.get("relevance_scope")
+    if not isinstance(raw_scope, str) or raw_scope.strip() != "persona_private":
+        return None
+    if receipt.get("persona_only") is not True:
+        return None
+    if "institutional_entry_id" not in receipt or receipt.get("institutional_entry_id") is not None:
         return None
     raw_inst_ids = receipt.get("institutional_entry_ids")
-    if not (raw_inst_ids is None or (isinstance(raw_inst_ids, list) and len(raw_inst_ids) == 0)):
-        return None
-    if receipt.get("institutional_entry_id") not in (None, ""):
+    if not isinstance(raw_inst_ids, list) or len(raw_inst_ids) != 0:
         return None
     raw_mids = receipt.get("persona_memory_ids")
     if (
@@ -3765,7 +3766,7 @@ def _is_valid_private_tool_experience_entry(
     tenant_id: str,
     now_dt: datetime | None = None,
 ) -> bool:
-    """Verify strict tenant/persona/private scoping, expiry, and schema on one Memory entry."""
+    """Verify strict tenant/persona/private scoping, inner/outer identity, expiry, and schema."""
     resolved_now = now_dt if now_dt is not None else _utc_now()
     for field_name, expected in (
         ("persona_id", persona_id),
@@ -3787,6 +3788,7 @@ def _is_valid_private_tool_experience_entry(
         return False
     if not isinstance(raw_eid, str) or not raw_eid.strip():
         return False
+    clean_eid = raw_eid.strip()
     content = entry.get("content")
     if not isinstance(content, Mapping):
         return False
@@ -3797,16 +3799,61 @@ def _is_valid_private_tool_experience_entry(
         sp.get("expires_at"), now_dt=resolved_now
     ):
         return False
+    sp_etype = sp.get("source_event_type")
+    if not isinstance(sp_etype, str) or sp_etype.strip() != "harness_experience":
+        return False
+    sp_eid = sp.get("source_event_id")
+    if not isinstance(sp_eid, str) or sp_eid.strip() != clean_eid:
+        return False
+    sp_sponsor = sp.get("sponsor_persona_id")
+    if not isinstance(sp_sponsor, str) or sp_sponsor.strip() != persona_id:
+        return False
+    sp_contrib = sp.get("contributing_persona_ids")
+    if (
+        not isinstance(sp_contrib, list)
+        or len(sp_contrib) != 1
+        or not isinstance(sp_contrib[0], str)
+        or sp_contrib[0].strip() != persona_id
+    ):
+        return False
+    if "persona_id" in sp and (
+        not isinstance(sp.get("persona_id"), str) or sp["persona_id"].strip() != persona_id
+    ):
+        return False
+    if "tenant_id" in sp and (
+        not isinstance(sp.get("tenant_id"), str) or sp["tenant_id"].strip() != tenant_id
+    ):
+        return False
+    if "relevance_scope" in sp and (
+        not isinstance(sp.get("relevance_scope"), str)
+        or sp["relevance_scope"].strip() != "persona_private"
+    ):
+        return False
+    if "persona_only" in sp and sp.get("persona_only") is not True:
+        return False
     if sp.get("experience_kind") != TOOL_EXPERIENCE_KIND:
         return False
     te = sp.get("tool_experience")
     if not isinstance(te, Mapping):
         return False
+    if "persona_id" in te and (
+        not isinstance(te.get("persona_id"), str) or te["persona_id"].strip() != persona_id
+    ):
+        return False
+    if "tenant_id" in te and (
+        not isinstance(te.get("tenant_id"), str) or te["tenant_id"].strip() != tenant_id
+    ):
+        return False
+    if "source_event_id" in te and (
+        not isinstance(te.get("source_event_id"), str)
+        or te["source_event_id"].strip() != clean_eid
+    ):
+        return False
     return te.get("schema_version") == TOOL_EXPERIENCE_SCHEMA_VERSION
 
 
-def _is_valid_institutional_entry(entry: Any) -> bool:
-    """Verify minimal required shape on one institutional Memory hit entry."""
+def _is_valid_institutional_entry(entry: Any, *, tenant_id: str) -> bool:
+    """Verify required shape, active state, and tenant/event consistency on one institutional hit."""
     if not isinstance(entry, Mapping):
         return False
     raw_entry_id = entry.get("entry_id")
@@ -3815,7 +3862,31 @@ def _is_valid_institutional_entry(entry: Any) -> bool:
         return False
     if not isinstance(raw_eid, str) or not raw_eid.strip():
         return False
-    return isinstance(entry.get("content"), Mapping)
+    if entry.get("superseded_by") or entry.get("archived_at"):
+        return False
+    raw_tenant = entry.get("tenant_id")
+    if raw_tenant is None:
+        if tenant_id != "default":
+            return False
+    elif not isinstance(raw_tenant, str) or raw_tenant.strip() != tenant_id:
+        return False
+    content = entry.get("content")
+    if not isinstance(content, Mapping):
+        return False
+    sp = content.get("structured_payload")
+    if sp is not None:
+        if not isinstance(sp, Mapping):
+            return False
+        if "tenant_id" in sp and (
+            not isinstance(sp.get("tenant_id"), str) or sp["tenant_id"].strip() != tenant_id
+        ):
+            return False
+        if "source_event_id" in sp and (
+            not isinstance(sp.get("source_event_id"), str)
+            or sp["source_event_id"].strip() != raw_eid.strip()
+        ):
+            return False
+    return True
 
 
 def probe_p3b_tool_experience(
@@ -3861,6 +3932,8 @@ def probe_p3b_tool_experience(
     owner_pending_count = 0
     owner_delivered_invalid_receipt_count = 0
     owner_delivered_receipts: dict[str, set[str]] = {}
+    seen_owner_eids: set[str] = set()
+    owner_mid_to_event: dict[str, str] = {}
     pe_ok = False
     if not pe_res["ok"]:
         errors["persona_owner"] = str(pe_res["error"] or "persona_owner_error")
@@ -3886,7 +3959,6 @@ def probe_p3b_tool_experience(
             errors["persona_owner"] = "persona_owner_schema_invalid"
         else:
             owner_experience_count = raw_count
-            seen_owner_eids: set[str] = set()
             seen_owner_memory_ids: set[str] = set()
             rows_valid = True
             for row in raw_exps:
@@ -3919,6 +3991,8 @@ def probe_p3b_tool_experience(
                     else:
                         seen_owner_memory_ids.update(valid_mids)
                         owner_delivered_receipts[clean_eid] = valid_mids
+                        for mid in valid_mids:
+                            owner_mid_to_event[mid] = clean_eid
             if not rows_valid:
                 errors["persona_owner"] = "persona_owner_experience_row_invalid"
             else:
@@ -4003,6 +4077,7 @@ def probe_p3b_tool_experience(
     invalid_own_entry_count = 0
     valid_own_entries: list[dict[str, Any]] = []
     own_memory_pairs: dict[str, set[str]] = {}
+    own_mid_to_event: dict[str, str] = {}
     if own_ok:
         for entry in own_entries:
             raw_mid = entry.get("memory_id")
@@ -4023,6 +4098,7 @@ def probe_p3b_tool_experience(
             eid = entry["source_event_id"].strip()
             valid_own_entries.append(entry)
             own_memory_pairs.setdefault(eid, set()).add(mid)
+            own_mid_to_event[mid] = eid
         if duplicate_own_memory_ids:
             own_ok = False
             errors["memory_persona"] = "memory_duplicate_entry_id"
@@ -4036,7 +4112,7 @@ def probe_p3b_tool_experience(
         seen_inst_entry_ids: set[str] = set()
         invalid_inst_entry = False
         for entry in inst_entries:
-            if not _is_valid_institutional_entry(entry):
+            if not _is_valid_institutional_entry(entry, tenant_id=clean_tenant):
                 invalid_inst_entry = True
             else:
                 clean_inst_id = entry["entry_id"].strip()
@@ -4049,11 +4125,15 @@ def probe_p3b_tool_experience(
                 inst_event_ids.add(raw_eid.strip())
             content = entry.get("content")
             sp = content.get("structured_payload") if isinstance(content, Mapping) else None
-            if isinstance(sp, Mapping) and (
-                sp.get("experience_kind") == TOOL_EXPERIENCE_KIND
-                or sp.get("tool_experience") is not None
-            ):
-                inst_has_tool_experience = True
+            if isinstance(sp, Mapping):
+                sp_eid = sp.get("source_event_id")
+                if isinstance(sp_eid, str) and sp_eid.strip():
+                    inst_event_ids.add(sp_eid.strip())
+                if (
+                    sp.get("experience_kind") == TOOL_EXPERIENCE_KIND
+                    or sp.get("tool_experience") is not None
+                ):
+                    inst_has_tool_experience = True
         if invalid_inst_entry:
             inst_ok = False
             errors["memory_institutional"] = "memory_institutional_entry_invalid"
@@ -4068,13 +4148,28 @@ def probe_p3b_tool_experience(
     matched_event_ids = {
         eid
         for eid in (set(owner_delivered_receipts) & own_event_ids)
-        if own_memory_pairs[eid] and own_memory_pairs[eid] == owner_delivered_receipts[eid]
+        if len(own_memory_pairs[eid]) == 1
+        and own_memory_pairs[eid] == owner_delivered_receipts[eid]
+        and all(owner_mid_to_event.get(mid) == eid for mid in own_memory_pairs[eid])
     }
     receipt_mismatched_event_ids = {
         eid
         for eid in (set(owner_delivered_receipts) & own_event_ids)
         if own_memory_pairs[eid] != owner_delivered_receipts[eid]
     }
+    for eid, mids in own_memory_pairs.items():
+        if len(mids) != 1:
+            receipt_mismatched_event_ids.add(eid)
+    owner_non_delivered_eids = seen_owner_eids - set(owner_delivered_receipts)
+    receipt_mismatched_event_ids.update(own_event_ids & owner_non_delivered_eids)
+    receipt_mismatched_memory_ids: set[str] = set()
+    for mid, mem_eid in own_mid_to_event.items():
+        owner_eid = owner_mid_to_event.get(mid)
+        if owner_eid is not None and owner_eid != mem_eid:
+            receipt_mismatched_memory_ids.add(mid)
+            receipt_mismatched_event_ids.add(mem_eid)
+    if receipt_mismatched_event_ids or receipt_mismatched_memory_ids:
+        errors["owner_memory_receipt"] = "owner_memory_receipt_mismatch"
 
     memory_window_saturated = (
         own_ok
@@ -4095,6 +4190,7 @@ def probe_p3b_tool_experience(
         and len(valid_own_entries) > 0
         and len(matched_event_ids) > 0
         and len(receipt_mismatched_event_ids) == 0
+        and len(receipt_mismatched_memory_ids) == 0
         and (memory_window_saturated or set(owner_delivered_receipts).issubset(matched_event_ids))
         and (owner_outbox_at_cap or own_event_ids.issubset(matched_event_ids))
     )
@@ -4194,6 +4290,75 @@ def probe_p3b_tool_experience(
     }
 
 
+_ALLOWED_CLI_READER_ROLE_PROFILES = frozenset({
+    "persona_session",
+    "persona_memory_reader",
+})
+
+
+def _redact_p3b_probe_report_for_cli(report: Mapping[str, Any]) -> dict[str, Any]:
+    """Emit strictly anonymous counts, HTTP statuses, checks, and summary for CLI acceptance."""
+    raw_roles = report.get("memory_reader_roles")
+    roles_list = [str(r).strip() for r in raw_roles if str(r).strip()] if isinstance(raw_roles, Sequence) and not isinstance(raw_roles, (str, bytes)) else []
+    if len(roles_list) == 1 and roles_list[0] in _ALLOWED_CLI_READER_ROLE_PROFILES:
+        role_profile = roles_list[0]
+    elif not roles_list:
+        role_profile = "none"
+    else:
+        role_profile = "other"
+
+    checks = dict(report.get("checks") or {})
+    errors = dict(report.get("errors") or {})
+    passed_checks = sum(1 for v in checks.values() if v is True)
+    total_checks = len(checks)
+    matched = int(report.get("matched_experience_count") or 0)
+    delivered = int(report.get("owner_delivered_experience_count") or 0)
+    if report.get("ok"):
+        summary = f"passed {passed_checks}/{total_checks} checks (matched={matched}/{delivered})"
+    else:
+        summary = f"failed {passed_checks}/{total_checks} checks (errors={len(errors)}, matched={matched}/{delivered})"
+
+    return {
+        "schema_version": report.get("schema_version", TOOL_EXPERIENCE_PROBE_SCHEMA_VERSION),
+        "ok": bool(report.get("ok")),
+        "read_only": True,
+        "summary": summary,
+        "memory_reader_role_profile": role_profile,
+        "memory_reader_role_count": len(roles_list),
+        "memory_limit": int(report.get("memory_limit") or 0),
+        "owner_experience_count": int(report.get("owner_experience_count") or 0),
+        "owner_delivered_experience_count": delivered,
+        "owner_pending_experience_count": int(report.get("owner_pending_experience_count") or 0),
+        "owner_delivered_invalid_receipt_count": int(
+            report.get("owner_delivered_invalid_receipt_count") or 0
+        ),
+        "memory_experience_count": int(report.get("memory_experience_count") or 0),
+        "matched_experience_count": matched,
+        "memory_window_truncated": bool(report.get("memory_window_truncated")),
+        "http_statuses": dict(report.get("http_statuses") or {}),
+        "errors": errors,
+        "checks": checks,
+    }
+
+
+def _cli_error_code_from_exception(exc: BaseException) -> str:
+    """Return a fixed anonymous error code without echoing raw URLs, IDs, or exception text."""
+    if isinstance(exc, ValueError):
+        msg = str(exc).strip()
+        if msg in {"persona_url_invalid", "memory_url_invalid"}:
+            return msg
+        if msg == "persona_url, memory_url, persona_id, and tenant_id are required":
+            return "probe_required_arguments_missing"
+        return "probe_invalid_argument"
+    if isinstance(exc, TimeoutError):
+        return "read_timeout"
+    if isinstance(exc, http.client.HTTPException):
+        return "http_protocol_error"
+    if isinstance(exc, (urllib.error.URLError, OSError)):
+        return "transport_unavailable"
+    return "probe_execution_error"
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="P3-B Tool Usage Experience read-only acceptance probe.")
     parser.add_argument("--probe", action="store_true", help="Run read-only probe against Persona & Memory owners.")
@@ -4238,9 +4403,22 @@ def main(argv: Sequence[str] | None = None) -> int:
             timeout_seconds=args.timeout,
         )
     except (urllib.error.URLError, http.client.HTTPException, TimeoutError, OSError, ValueError) as exc:
-        print(json.dumps({"ok": False, "error": str(exc)}, indent=2))
+        err_code = _cli_error_code_from_exception(exc)
+        print(
+            json.dumps(
+                {
+                    "schema_version": TOOL_EXPERIENCE_PROBE_SCHEMA_VERSION,
+                    "ok": False,
+                    "read_only": True,
+                    "summary": f"failed ({err_code})",
+                    "error": err_code,
+                },
+                indent=2,
+                sort_keys=True,
+            )
+        )
         return 1
-    print(json.dumps(report, indent=2, sort_keys=True))
+    print(json.dumps(_redact_p3b_probe_report_for_cli(report), indent=2, sort_keys=True))
     return 0 if report.get("ok") else 1
 
 

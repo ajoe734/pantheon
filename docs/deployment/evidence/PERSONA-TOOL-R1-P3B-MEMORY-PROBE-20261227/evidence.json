@@ -17,8 +17,8 @@
   "git_identity": {
     "branch": "task/PERSONA-TOOL-R1-P3B-MEMORY-PROBE-20261227",
     "base_ref": "origin/dev",
-    "base_commit": "e29a7a1a11482860d7ae822e23b1482e405aa2b7",
-    "origin_dev_merge_commit": "df1c18e5d86225af9dc5e6d1668419d8722d8845"
+    "base_commit": "de2b309fbc440222bdbf4b0faf10623ead64ea2f",
+    "origin_dev_merge_commit": "f1ba75ac43d6611c6e0a00f9d9a0f9cd320c9597"
   },
   "manifest_sync_required": false,
   "runtime_budget": {
@@ -80,12 +80,14 @@
       "Updated _jwt_roles_hint() to fall back to singular JWT 'role' claim when 'roles' is absent (matching services/runtime_auth_inbound.py _DEFAULT_ROLE_CLAIMS; hint only, never used for trust).",
       "Updated probe_p3b_tool_experience() with optional memory_reader_actor_roles and limit parameters, strict owner response and memory_receipt validation (_is_valid_owner_delivered_receipt), strict private Memory entry validation (_is_valid_private_tool_experience_entry), non-empty owner-to-Memory receipt cross-verification with bounded-window and saturated-outbox handling, strict institutional leakage check, strict privacy_clean requiring all 3 GETs ok, cross-persona check requiring exact HTTP 403 memory_retrieve_unauthorized/persona_scope_mismatch (rejecting 500/503/401/200/timeout/governance_authz_unavailable/wrong-role-403), and anonymous diagnostic fields (memory_reader_roles, memory_limit, counts, memory_window_truncated, http_statuses, errors).",
       "Updated main() CLI with optional --memory-reader-actor-roles and --limit, and caught http.client.HTTPException.",
-      "Round 3 (RES-P3B-PROBE-003): Added optional read_only: bool = False to _build_memory_retrieve_url_and_roles() (read_canonical_tool_experiences_http unchanged), require_read_only: bool = False to _validate_memory_retrieve_hits() raising memory_read_only_unconfirmed when response read_only is not True, read_only: bool = True default to _http_get_memory_retrieve(), and GET /api/memory/health capabilities.retrieve_read_only preflight in probe_p3b_tool_experience() before any /api/memory/retrieve call (including cross-persona). Added checks.memory_read_only_retrieve_supported."
+      "Round 3 (RES-P3B-PROBE-003): Added optional read_only: bool = False to _build_memory_retrieve_url_and_roles() (read_canonical_tool_experiences_http unchanged), require_read_only: bool = False to _validate_memory_retrieve_hits() raising memory_read_only_unconfirmed when response read_only is not True, read_only: bool = True default to _http_get_memory_retrieve(), and GET /api/memory/health capabilities.retrieve_read_only preflight in probe_p3b_tool_experience() before any /api/memory/retrieve call (including cross-persona). Added checks.memory_read_only_retrieve_supported.",
+      "Round 4 (Codex2 PR #9426 @ 8203e3784a AC2): Enforced bidirectional source_event_id <-> memory_id cross-verification (including reverse ID reuse conflicts at cap=40 and non-delivered owner events, while preserving genuine evictions where neither ID is seen on owner); tightened _is_valid_owner_delivered_receipt() to require every private-delivery field from learn_feedback_writeback._result (created bool, contributing_persona_ids=[persona_id], relevance_scope='persona_private', persona_only=True, institutional_entry_id=None present, institutional_entry_ids=[]); enforced inner/outer identity consistency in _is_valid_private_tool_experience_entry() across structured_payload and optional tool_experience fields; enforced active state, strict tenant_id scoping (default-only fallback), and inner structured_payload tenant_id/source_event_id consistency in _is_valid_institutional_entry() (plus inner source_event_id leakage check); added _redact_p3b_probe_report_for_cli() and _cli_error_code_from_exception() so CLI main() emits only anonymous counts, role profile/count, HTTP statuses, errors, checks, and summary on both success and failure/exception paths while preserving programmatic probe_p3b_tool_experience() return fields."
     ],
     "services/persona/test_tool_experience.py": [
       "Added test_p3b_probe_matches_cycle_reader_roles_and_rejects_unauthorized_principals covering strict-JWT real Persona + Memory parity between build_cycle_tool_experience_reader and probe_p3b_tool_experience (persona_session with and without other_persona_token, singular 'role' claim, dedicated persona_memory_reader), CLI pass/fail, secret/summary non-leakage, and fail-closed negatives (write-only persona-svc, admin role override, mismatched actor_id, consultation_session default and explicit, wrong tenant, missing token, same other_persona_id, dedicated_reader_token without persona_session cross token).",
       "Added test_p3b_probe_receipt_cross_verification_bounded_window_and_fail_closed_negatives covering real Persona + Memory bounded-window truncation (4 delivered, limit=2), empty sets, pending-only rows, omitted and mismatched memory_receipts, missing delivered event in unsaturated window, extra unrelated Memory entry under cap=40, saturated outbox (count=40) with limit=2 (1 match vs 0 matches), wrong tenant_id/committee relevance_scope, institutional leakage (matching event id, experience_kind, mislabelled persona hit), cross-persona errors (500, 503, 401, 200 empty, 403 governance_authz_unavailable, timeout), and malformed/empty/truncated/timeout responses across owner/mem/inst.",
-      "Round 3 (RES-P3B-PROBE-003): Updated exact http_statuses assertion to include memory_health: 200 and matrix stub to serve /api/memory/health capability and read_only: True. Added test_p3b_probe_is_strictly_read_only_and_guards_against_old_memory_server verifying 3 consecutive probes leave personal and institutional JSON store bytes, contents, timestamps, reuse_count, expired unarchived entries, and archived entries unchanged with 0 mirror calls and expired entries filtered out; normal OODA reader and default institutional retrieve still increment reuse_count and archive expired; older Memory server / health failures trigger 0 /api/memory/retrieve requests; and unconfirmed read_only retrieve responses fail closed with memory_read_only_unconfirmed."
+      "Round 3 (RES-P3B-PROBE-003): Updated exact http_statuses assertion to include memory_health: 200 and matrix stub to serve /api/memory/health capability and read_only: True. Added test_p3b_probe_is_strictly_read_only_and_guards_against_old_memory_server verifying 3 consecutive probes leave personal and institutional JSON store bytes, contents, timestamps, reuse_count, expired unarchived entries, and archived entries unchanged with 0 mirror calls and expired entries filtered out; normal OODA reader and default institutional retrieve still increment reuse_count and archive expired; older Memory server / health failures trigger 0 /api/memory/retrieve requests; and unconfirmed read_only retrieve responses fail closed with memory_read_only_unconfirmed.",
+      "Round 4 (Codex2 PR #9426 @ 8203e3784a AC2): Updated probe fixture helpers and existing CLI assertions for redacted output (preserving programmatic comparison via direct probe_p3b_tool_experience()), and added regressions for reverse memory_id conflict at cap=40, pending owner event returned at cap=40, split memory_ids on evicted source_event_id, genuine eviction positive case, receipts missing all or individual learn_feedback_writeback._result fields, inner structured_payload/tool_experience identity contradictions, cross-tenant/missing-tenant/archived/inner-contradicting institutional hits, valid same-tenant disjoint institutional hit, and dedicated test_p3b_probe_cli_redacts_inputs_on_success_failure_and_exception with sentinel checks on success, HTTP/check failure with arbitrary passed role & 403 reason, and exception paths."
     ],
     "services/memory/persona_memory_store.py": [
       "Added opt-in read_only: bool = False parameter to PersonaMemoryStore.list(), PersonaMemoryStore.retrieve(), and PostgresPersonaMemoryStore.list(). When active_only=True and read_only=True, skips archive_expired() and filters expired, archived, and superseded entries in memory with zero mutation, _save(), or _mirror()."
@@ -113,7 +115,7 @@
       "Added tests verifying GET /api/memory/health advertises capabilities.retrieve_read_only=True, and GET /api/memory/retrieve?read_only=true across scope=persona/institutional/both preserves store bytes, timestamps, reuse_count, expired unarchived state, and archived state, keeps cross-persona 403 persona_scope_mismatch / consultation committee-only / wrong tenant / actor forgery / role elevation checks intact, while default read_only=False still increments reuse_count and archives expired entries."
     ],
     "docs/operations/problem-register.md": [
-      "Appended 2026-12-27 hosted dev instance, PERSONA-TOOL-R1-P3B-MEMORY-PROBE-20261227 repair summary, and round-3 RES-P3B-PROBE-003 read-only Memory retrieve hardening to existing R1 P3 row (L1536); no new row or work package created."
+      "Appended 2026-12-27 hosted dev instance, PERSONA-TOOL-R1-P3B-MEMORY-PROBE-20261227 repair summary, round-3 RES-P3B-PROBE-003 read-only Memory retrieve hardening, and round-4 AC2 hardening to existing R1 P3 row (L1538); no new row or work package created."
     ],
     "forbidden_files_untouched": [
       "docs/operations/storage-manifest.json",
@@ -125,22 +127,22 @@
     ]
   },
   "validation": {
-    "round": 3,
+    "round": 4,
     "commands": [
       {
         "command": ".venv-pantheon/bin/python3 -m pytest -q services/persona/test_tool_experience.py",
         "exit_code": 0,
-        "result": "22 passed in 137.61s (0:02:17)"
+        "result": "23 passed in 171.71s (0:02:51)"
       },
       {
         "command": ".venv-pantheon/bin/python3 -m pytest -q services/memory/test_main.py services/memory/test_search_retrieval.py services/memory/test_persona_memory_store.py services/memory/test_institutional_memory_store.py services/memory/test_memory_authz_persona_read.py",
         "exit_code": 0,
-        "result": "121 passed, 1 warning, 2 subtests passed in 36.74s"
+        "result": "121 passed, 1 warning, 2 subtests passed in 31.66s"
       },
       {
         "command": ".venv-pantheon/bin/python3 -m pytest -q services/persona/test_persona_cycle_controller.py services/persona/test_cron_ooda_closure.py services/control-plane/persona/test_main.py",
         "exit_code": 0,
-        "result": "249 passed, 5 warnings, 3 subtests passed in 546.86s (0:09:06)"
+        "result": "249 passed, 5 warnings, 3 subtests passed in 412.36s (0:06:52)"
       },
       {
         "command": ".venv-pantheon/bin/python3 scripts/check_storage_manifest.py && .venv-pantheon/bin/python3 scripts/ci_test_inventory.py check && .venv-pantheon/bin/python3 scripts/check_test_wall_clock.py check && .venv-pantheon/bin/python3 scripts/ci_stage0.py validate",
@@ -163,6 +165,13 @@
   "review_round_3_fixes": {
     "artifact_contract_event": "125321 (Human/Ops added services/memory/* and direct tests including test_institutional_memory_store.py)",
     "res_p3b_probe_003_read_only_memory_retrieve": "Implemented opt-in read_only=true on GET /api/memory/retrieve, threaded through search_retrieval.py and both Persona/Institutional stores (incl. Postgres subclasses) so probe reads skip mark_reused() and archive_expired() while still filtering expired/archived/superseded entries and preserving identity, tenant, Persona, committee, and cross-persona 403 persona_scope_mismatch authorization. GET /api/memory/health advertises capabilities.retrieve_read_only=true. probe_p3b_tool_experience() preflights /api/memory/health before ANY /api/memory/retrieve call (including cross-persona) and requires read_only is True in retrieve responses (failing closed with memory_read_only_unconfirmed) so older Memory servers never trigger silent writes. Normal OODA read_canonical_tool_experiences_http() and default GET /api/memory/retrieve keep existing mark_reused()/archive_expired() behavior unchanged. Zero new services, settings, writers, storage, or recurring jobs."
+  },
+  "review_round_4_fixes": {
+    "reviewed_head": "8203e3784a156fc93eab3e685665c61f6a7167f7",
+    "reviewer": "Codex2",
+    "finding_1_bidirectional_id_event_check": "Tracked seen_owner_eids and owner_mid_to_event on owner rows plus own_mid_to_event on valid Memory entries. Rejected reverse memory_id collisions (e.g., cap=40 saturated outbox where Memory pairs an evicted source_event_id with an in-window owner memory_id), non-delivered owner events returned by Memory, and multi-memory_id collisions on evicted events with errors.owner_memory_receipt='owner_memory_receipt_mismatch'. Preserved genuine eviction positives where neither source_event_id nor memory_id appears on the owner.",
+    "finding_2_strict_receipt_inner_identity_and_institutional_tenant": "Tightened _is_valid_owner_delivered_receipt() to require every private-delivery field returned by learn_feedback_writeback._result (created bool, contributing_persona_ids==[persona_id], relevance_scope=='persona_private', persona_only is True, institutional_entry_id key present and None, institutional_entry_ids==[]). Tightened _is_valid_private_tool_experience_entry() to verify required inner structured_payload fields (source_event_type, source_event_id, sponsor_persona_id, contributing_persona_ids) and reject optional contradicting persona_id/tenant_id/relevance_scope/persona_only/source_event_id on structured_payload and tool_experience. Tightened _is_valid_institutional_entry(entry, tenant_id=clean_tenant) to reject superseded/archived hits, wrong/missing/non-string tenant_id (default fallback only for tenant_id='default'), and contradicting structured_payload.tenant_id or source_event_id; also checked structured_payload.source_event_id for leakage.",
+    "finding_3_redacted_cli_output": "Added _redact_p3b_probe_report_for_cli() and _cli_error_code_from_exception() so CLI main() prints only anonymous counts, role profile ('persona_session'/'persona_memory_reader'/'none'/'other'), role count, memory_limit, HTTP statuses, fixed error codes, checks, and summary on both success and failure/exception paths (never printing raw URLs, tenant_id, persona_id, event IDs, arbitrary passed roles, or raw exception text). Preserved full programmatic dict returned by probe_p3b_tool_experience() for in-process comparison. Verified with sentinel assertions across success, HTTP/check failure, and exception paths."
   },
   "residual_findings": [
     {
