@@ -1,0 +1,66 @@
+{
+  "task_id": "OPS-HEALTH-REFRESH-AFTER-PRUNE-20261227",
+  "owner": "Codex",
+  "reviewer": "Antigravity",
+  "work_package": "WP3.1 development-host temporary storage",
+  "incident": {
+    "source": "Read-only 2026-12-27 UTC dispatch-0012-evidence.json and explain-{stats,discovery}-0012.json from the task brief.",
+    "cycle_seconds": 815.659,
+    "prune_worktrees_reserved_seconds": 313.218,
+    "prune_started_at": "00:06:35Z",
+    "last_success": "00:11:50Z",
+    "expired_before_finish": {
+      "codex1_4": "00:11:20Z",
+      "codex2_1": "00:11:33Z"
+    },
+    "fresh_endpoints_at_001141_and_001222": 0,
+    "explain_dispatch": [
+      "PERSONA-TOOL-R1-STATS-MCP-ISOLATION-20261226 was in review. Reviewer Codex2 reported health_refresh_required.",
+      "PERSONA-TOOL-R1-GRANTED-MCP-DISCOVERY-20261226 was todo. Owner Codex2 reported health_refresh_required."
+    ]
+  },
+  "scope": [
+    "Keep the #9355 immediate prefix and same-cycle retry and the #9370 normalized, queue-first shared cap. No refill after filtering.",
+    "Run the remaining probes once after reserved pruning and before finalization. Keep the load_post_maintenance_health_runtime_snapshot metric name. Skip the batch on snapshot read failure.",
+    "Intersect the original targets with configured deliverable endpoints. Recheck changed account and endpoint evidence with health_gate_for_endpoint. Unchanged targets retain one-shot authority consumed by maintenance. Provider I/O stays outside the write lock. Observations use the existing reserved transaction.",
+    "The next ordinary planner and queue reservation re-evaluate admission. No new launcher, TTL change, lease override, cleanup change or live service action."
+  ],
+  "validation": {
+    "baseline": "0e15db92e5c1750ccb15c51560272dcc998d0533",
+    "tested_blobs": {
+      ".orchestrator/supervisor.py": "7f459c3f642798a49a18f14c54894b6f95df2af5",
+      ".orchestrator/test_supervisor.py": "5d36d5a519ce018ca6a007e2d4da1e06dc890d3f"
+    },
+    "environment": "D=$(mktemp -d) and python3 scripts/dev/provision_python_distribution.py --venv-dir \"$D/venv\" --print-python. Test-only shells unset inherited ORCH_* and PANTHEON_* bindings. bwrap maps private scratch and sidecars from the worker TMPDIR. No live provider calls in the replay.",
+    "before": "Run the same tests with git show 0e15db92e5:.orchestrator/supervisor.py saved under D and read-only bound over the module. Select .orchestrator/test_supervisor.py -k run_once_slow_prune_preserves_next_plan_evidence. Exit 1, 1 failed. Two probes, no queue entry. Observed 00:06:35Z, valid until 00:11:35Z. The fixed clock advances 313.218 s during each prune.",
+    "after": "Two run_once calls with real planner, queue reservation, health application, locks and runtime CAS on private files. Mock provider observed at 00:11:48Z with validity until 00:16:48Z. One probe after cleanup and disk refresh, queue lengths 0 then 1. The consumer was stubbed to inspect the reservation.",
+    "focused": "Select .orchestrator/test_supervisor.py -k 'run_once_slow_prune or deferred_refresh_preserves or run_once_refreshes_expired or run_once_shares_health or run_once_merges_planned or run_once_orders_launch'. Exit 0, 10 passed and 2 subtests passed.",
+    "negatives": "Account and endpoint cooldown writers win the prune CAS. A task blocked during prune stays out of the queue. A provider exception puts the account in retry_after for 60 seconds. A failed prune discards its tentative healthy state and releases the reservation. Both failure paths still reach finalize.",
+    "full_command": "timeout 900 bwrap --die-with-parent --ro-bind / / --dev /dev --proc /proc --bind \"$scratch\" /var/tmp --bind \"$sidecars\" /tmp/.orchestrator --setenv TMPDIR /var/tmp --setenv PYTHONDONTWRITEBYTECODE 1 \"$PY\" -m pytest -q -p no:cacheprovider --tb=short .orchestrator/test_supervisor.py .orchestrator/test_runtime_state.py .orchestrator/test_supervisor_*.py .orchestrator/test_sidecar_cleanup.py .orchestrator/rewrite/test_{dispatch_admission,provider_health,host_storage,worker_workspace}.py",
+    "full_result": "Exit 0. 788 passed, 291 subtests passed in 464.14 seconds. Includes supervisor, runtime state, restart, workspace, cleanup, admission and health suites."
+  },
+  "manifest_sync_required": true,
+  "runtime_budget": {
+    "change": "Only the timing and eligibility of existing deferred cache updates change. No new job, emitter, file, schema or persistent writer. Reconcile this entry with #9370 in the serialized manifest sync.",
+    "proposed_manifest_entry": {
+      "owner": "Development tooling / supervisor",
+      "kind": "cache",
+      "pattern": ".orchestrator/worker-runtime/state.json#delivery_health",
+      "cadence": "Demand-driven within the existing 30 s supervisor cycle. TTL 300 s and retry 60 s. At most two batches sharing four endpoint probes per cycle.",
+      "count_at_hosted_scale": "One development-host cache with 12 endpoint and 6 account entries. Zero product-host writers.",
+      "size_at_hosted_scale": "6698 bytes for the delivery_health subtree using json.dumps encoded as UTF-8, sampled read-only on 2026-12-27 around 04:39 UTC.",
+      "growth_per_day": "At 2880 nominal cycles per day, up to 11520 endpoint probes. Zero added retained history rows or files per day. Current evidence size varies.",
+      "cap": "refresh_max_per_cycle distinct endpoints across both batches. Configured endpoints and accounts bound retained identities. No separate byte ceiling.",
+      "cleanup": "Replace current observations by identity. reconcile_delivery_health_topology removes obsolete identities during maintenance. Targets and snapshots are cycle-local.",
+      "bound_proof": {
+        "file": ".orchestrator/supervisor.py",
+        "contains": "if len(targets) >= limit:"
+      }
+    }
+  },
+  "rollback": "Revert the task merge through a reviewed dev PR and use the existing supervisor runtime promotion path. No data or configuration migration.",
+  "activation": "Coordinator to confirm promoted SHA, advancing heartbeat, cleanup and disk phases, dispatch decisions and queue or worker receipts for both original tasks through the existing rollout process. No live activation claimed.",
+  "residual_findings": [
+    "Existing cleanup behavior observed by failure injection: if prune_orphan_worktrees itself raises, the reserved operation exits before inactive cleanup and disk refresh. Its scratch changes are discarded. WP3.1 coordinator to track separately. This change preserves the existing cleanup contract."
+  ]
+}
