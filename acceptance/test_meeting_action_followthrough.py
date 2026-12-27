@@ -2447,3 +2447,256 @@ def test_observe_runnable_projection_evidence_refs_duplicate_replay_regressions(
     else:
         assert proc.returncode == 1 and result["passed"] is False and result["verdict"] == "violation", (scenario, result)
         assert result["failed"], (scenario, result)
+
+
+@pytest.mark.parametrize("scenario,expected_error", [
+    ("v7", None),
+    ("legacy", None),
+    ("old_revision", f"m2_review_invalid:{TID}"),
+    ("bool_revision", f"m2_review_invalid:{TID}"),
+    ("old_note", f"m2_review_invalid:{TID}"),
+    ("bad_digest", f"m2_review_invalid:{TID}"),
+    ("wrong_tenant", f"m2_review_invalid:{TID}"),
+    ("duplicate_refs", f"m2_review_invalid:{TID}"),
+    ("empty_refs", f"m2_review_invalid:{TID}"),
+    ("wrong_criterion", f"m2_review_invalid:{TID}"),
+    ("prior_wrong_criterion", f"prior_action_wrong_origin:{TID}"),
+    ("self_accept_owner", f"submitter_is_verifier:{TID}"),
+    ("self_return_owner", f"lifecycle_review_unbound:{TID}"),
+    ("review_on_open_prior", f"m2_review_invalid:{TID}"),
+])
+def test_explicit_chair_review_fields_and_owner_self_review_replay_regressions(tmp_path, scenario, expected_error):
+    bundle = json.loads(json.dumps(_resumed_human_replay_bundle()))
+    d = bundle["operator_responses"]
+    t = d[TP]
+    h = t["lifecycle_history"]
+    m2 = d[maf.MEETING_PATH.format(M2)]["data"]
+    prior = m2["prior_actions"][0]
+    review = m2["prior_action_reviews"][0]
+    if scenario != "legacy":
+        review.update(
+            submitted_revision=prior["revision"],
+            evidence_refs=copy.deepcopy(prior["evidence_refs"]),
+            acceptance_criterion=t["meeting_action"]["acceptance_criterion"],
+        )
+    if scenario == "old_revision":
+        review["submitted_revision"] = 3
+    elif scenario == "bool_revision":
+        review["submitted_revision"] = True
+    elif scenario == "old_note":
+        review["evidence_refs"] = copy.deepcopy(h[3]["evidence_refs"])
+    elif scenario == "bad_digest":
+        review["evidence_refs"][0]["checksum"] = "d" * 64
+    elif scenario == "wrong_tenant":
+        review["evidence_refs"][0]["tenant_id"] = "other"
+    elif scenario == "duplicate_refs":
+        review["evidence_refs"] *= 2
+    elif scenario == "empty_refs":
+        review["evidence_refs"] = []
+    elif scenario == "wrong_criterion":
+        review["acceptance_criterion"] = "A different condition"
+    elif scenario == "prior_wrong_criterion":
+        prior["acceptance_criterion"] = "A different condition"
+    elif scenario == "self_accept_owner":
+        h[8]["transitioned_by"] = t["owner"]
+        result_row = d[RPP]["data"]["persona_cycle"]["observe_bundle"]["meeting_actions"]["verified_results"][0]
+        for obj in (h[8], t, result_row):
+            obj["review_decision"]["reviewed_by"] = t["owner"]
+    elif scenario == "self_return_owner":
+        h[4]["transitioned_by"] = t["owner"]
+        p1_row = d[PP]["data"]["persona_cycle"]["observe_bundle"]["meeting_actions"]["runnable"][0]
+        for obj in (h[4], h[5], h[6], p1_row):
+            obj["review_decision"]["reviewed_by"] = t["owner"]
+    elif scenario == "review_on_open_prior":
+        prior.update(state="open", revision=0, evidence_refs=[], evidence_available=False)
+
+    proc = _run_maf_replay_cli(tmp_path, json.dumps(bundle))
+    result = json.loads(proc.stdout)
+    assert result["verification_boundary"]["hosted_acceptance_claim"] is False
+    assert "Measured component result" not in proc.stdout
+    assert "Component report" not in proc.stdout
+    if expected_error is None:
+        assert proc.returncode == 0 and result["passed"] is True and result["verdict"] == "passed", result
+        assert result["failed"] == [] and result["unavailable"] == []
+    else:
+        assert proc.returncode == 1 and result["passed"] is False and result["verdict"] == "violation", (scenario, result)
+        assert expected_error in result["failed"], (scenario, result)
+
+
+def _dual_human_replay_bundle(*, with_input_round=True):
+    """Attach a second direct-assigned human ticket from component_chain() to the replay bundle."""
+    bundle = json.loads(json.dumps(_resumed_human_replay_bundle()))
+    d = bundle["operator_responses"]
+    base = component_chain()
+    source2 = "human-followup-source"
+    tid2 = "rt-action-" + maf._digest([SCOPE[0], M1, source2])[:32]
+    assignee = "human-assignee"
+    helper = "human-component"
+    m1 = d[MP]["data"]
+    m2 = d[maf.MEETING_PATH.format(M2)]["data"]
+
+    action2 = copy.deepcopy(base[MP]["data"]["actions"][0])
+    action2.update(action_id=tid2, ticket_id=tid2, source_action_id=source2,
+                   assignee=assignee, assignee_kind="human")
+    m1["actions"].append(action2)
+
+    t2 = copy.deepcopy(base[TP])
+    t2.update(
+        ticket_id=tid2, action_id=tid2, owner=assignee, assignee=assignee,
+        reviewer_id="consultation-svc", evidence_notes=[],
+    )
+    t2["meeting_action"].update(source_action_id=source2, assignee=assignee, assignee_kind="human")
+
+    def add_note2(nid, actor):
+        payload = {
+            "id": nid, "note_id": nid, "title": "Human report", "body": "Direct human supplement",
+            "source_refs": [], "_meeting_binding": {"tenant_id": SCOPE[0], "ticket_id": tid2, "actor_id": actor},
+        }
+        checksum = maf._digest(payload)
+        t2["evidence_notes"].append(
+            {k: payload[k] for k in ("note_id", "title", "body", "source_refs")}
+            | payload["_meeting_binding"]
+            | {"checksum": checksum}
+        )
+        return {"kind": "research_note", "artifact_id": nid, "tenant_id": SCOPE[0], "checksum": checksum}
+
+    n_result = add_note2("note-result", assignee)
+    dec_ts = "2026-11-27T10:09:00Z"
+    if with_input_round:
+        n_input = add_note2("note-input", helper)
+        req = {"human_actor_id": helper, "reason": "Need independent input", "requested_at": "2026-11-26T09:00:00Z"}
+        supplied = {"provided_by": helper, "evidence_refs": [n_input], "provided_at": "2026-11-26T09:01:00Z"}
+        decision = {
+            "decision": "accept", "reason": "Criterion met", "review_source": M2,
+            "reviewed_by": "consultation-svc", "submission_revision": 3, "reviewed_at": dec_ts,
+        }
+        t2.update(action_state="accepted", revision=4, evidence_refs=[n_result],
+                  input_request=req, human_input=supplied, review_decision=decision)
+        t2["lifecycle_history"] = [
+            {"from_status": None, "to_status": "open"},
+            {"action": "request_input", "transitioned_by": assignee, "accountable_owner": assignee,
+             "revision": 1, "from_action_state": "open", "to_action_state": "waiting_for_input",
+             "input_request": copy.deepcopy(req), "transitioned_at": "2026-11-26T09:00:00Z"},
+            {"action": "provide_input", "transitioned_by": helper, "accountable_owner": assignee,
+             "revision": 2, "from_action_state": "waiting_for_input", "to_action_state": "in_progress",
+             "human_input": copy.deepcopy(supplied), "transitioned_at": "2026-11-26T09:01:00Z"},
+            {"action": "submit", "transitioned_by": assignee, "accountable_owner": assignee,
+             "revision": 3, "from_action_state": "in_progress", "to_action_state": "submitted",
+             "evidence_refs": [copy.deepcopy(n_result)], "transitioned_at": "2026-11-26T09:03:00Z"},
+            {"action": "accept", "transitioned_by": "consultation-svc", "accountable_owner": assignee,
+             "revision": 4, "from_action_state": "submitted", "to_action_state": "accepted",
+             "review_decision": copy.deepcopy(decision), "evidence_refs": [copy.deepcopy(n_result)],
+             "transitioned_at": dec_ts},
+        ]
+        submit_rev, accept_rev = 3, 4
+    else:
+        decision = {
+            "decision": "accept", "reason": "Criterion met", "review_source": M2,
+            "reviewed_by": "consultation-svc", "submission_revision": 1, "reviewed_at": dec_ts,
+        }
+        t2.update(action_state="accepted", revision=2, evidence_refs=[n_result],
+                  input_request=None, human_input=None, review_decision=decision)
+        t2["lifecycle_history"] = [
+            {"from_status": None, "to_status": "open"},
+            {"action": "submit", "transitioned_by": assignee, "accountable_owner": assignee,
+             "revision": 1, "from_action_state": "open", "to_action_state": "submitted",
+             "evidence_refs": [copy.deepcopy(n_result)], "transitioned_at": "2026-11-26T09:03:00Z"},
+            {"action": "accept", "transitioned_by": "consultation-svc", "accountable_owner": assignee,
+             "revision": 2, "from_action_state": "submitted", "to_action_state": "accepted",
+             "review_decision": copy.deepcopy(decision), "evidence_refs": [copy.deepcopy(n_result)],
+             "transitioned_at": dec_ts},
+        ]
+        submit_rev, accept_rev = 1, 2
+
+    tp2 = maf.TICKET_PATH.format(tid2)
+    d[tp2] = t2
+    m2["prior_actions"].append({
+        "action_id": tid2, "ticket_id": tid2, "meeting_id": M1, "owner": assignee,
+        "state": "submitted", "revision": submit_rev,
+        "evidence_refs": [copy.deepcopy(n_result)], "evidence_available": True,
+    })
+    m2["prior_action_reviews"].append({
+        "action_id": tid2, "ticket_id": tid2, "decision": "accept", "reason": "Criterion met",
+        "submitted_revision": submit_rev, "evidence_refs": [copy.deepcopy(n_result)],
+        "acceptance_criterion": t2["meeting_action"]["acceptance_criterion"],
+    })
+    rpp_data = d[RPP]["data"]
+    vr2 = {
+        "ticket_id": tid2, "action_id": tid2, "revision": accept_rev, "state": "accepted",
+        "review_status": "accepted", "accepted": True, "owner": assignee, "assignee": assignee,
+        "assignee_kind": "human", "meeting_id": M1, "meeting_type": SCOPE[1], "subject_ref": SCOPE[2],
+        "deliverable": t2["meeting_action"]["deliverable"],
+        "acceptance_criterion": t2["meeting_action"]["acceptance_criterion"],
+        "review_decision": copy.deepcopy(decision), "evidence_refs": [copy.deepcopy(n_result)],
+    }
+    rpp_data["persona_cycle"]["observe_bundle"]["meeting_actions"]["verified_results"].append(vr2)
+    item2_id = "facts:meeting_action_result:" + tid2
+    rpp_data["case_file_view"]["case_files"][0]["groups"]["facts"]["items"].append({
+        "item_id": item2_id, "kind": "meeting_action_result", "excerpt": "Human result",
+        "source_id": tid2, "source_owner": "research-svc", "retrieval_mode": "owner_link",
+    })
+    rpp_data["persona_cycle"]["decisions"][0]["cited_case_file_item_ids"].append(item2_id)
+    bundle["viewer_responses"][tp2] = {"http_error": 404}
+    return bundle, tp2, tid2
+
+
+@pytest.mark.parametrize("scenario,with_input,expected_verdict,expected_bucket,expected_substring", [
+    ("valid_with_input", True, "passed", None, None),
+    ("direct_normal_submit", False, "passed", None, None),
+    ("missing_note_input", True, "unavailable", "unavailable", "Research:evidence_notes:{tid2}:note-input"),
+    ("wrong_provider", True, "violation", "failed", "human_input_actor_mismatch:{tid2}"),
+    ("owner_self_provide", True, "violation", "failed", "human_input_actor_mismatch:{tid2}"),
+    ("bad_checksum", True, "violation", "failed", "evidence_unresolved:{tid2}:note-input"),
+    ("wrong_tenant", True, "violation", "failed", "evidence_not_owner_artifact:{tid2}"),
+    ("human_self_accept", True, "violation", "failed", "submitter_is_verifier:{tid2}"),
+    ("human_recovery_forbidden", True, "violation", "failed", "human_recovery_unbound:{tid2}"),
+])
+def test_direct_human_ticket_shared_input_checks_and_normal_submit_replay(
+    tmp_path, scenario, with_input, expected_verdict, expected_bucket, expected_substring
+):
+    bundle, tp2, tid2 = _dual_human_replay_bundle(with_input_round=with_input)
+    t2 = bundle["operator_responses"][tp2]
+    h2 = t2["lifecycle_history"]
+    if scenario == "missing_note_input":
+        _drop_note(t2, "note-input")
+    elif scenario == "wrong_provider":
+        h2[2]["transitioned_by"] = "other-human"
+    elif scenario == "owner_self_provide":
+        h2[2]["transitioned_by"] = t2["owner"]
+        h2[2]["human_input"]["provided_by"] = t2["owner"]
+        t2["human_input"]["provided_by"] = t2["owner"]
+    elif scenario == "bad_checksum":
+        h2[2]["human_input"]["evidence_refs"][0]["checksum"] = "d" * 64
+    elif scenario == "wrong_tenant":
+        h2[2]["human_input"]["evidence_refs"][0]["tenant_id"] = "other"
+    elif scenario == "human_self_accept":
+        h2[3]["transitioned_by"] = "operator-submitter"
+        h2[4]["transitioned_by"] = t2["owner"]
+        vr2 = bundle["operator_responses"][RPP]["data"]["persona_cycle"]["observe_bundle"]["meeting_actions"]["verified_results"][1]
+        for obj in (h2[4], t2, vr2):
+            obj["review_decision"]["reviewed_by"] = t2["owner"]
+    elif scenario == "human_recovery_forbidden":
+        h2[1]["input_request"]["human_actor_id"] = "consultation-svc"
+        h2[2] = {
+            "action": "recover_input_recipient", "transitioned_by": "operator", "revision": 2,
+            "from_action_state": "waiting_for_input", "to_action_state": "in_progress",
+            "recipient_recovery": {"from_actor": "consultation-svc", "to_actor": t2["owner"],
+                                   "resolution": "retry_persona", "reason": "Forbidden on human ticket"},
+        }
+        t2["human_input"] = None
+
+    proc = _run_maf_replay_cli(tmp_path, json.dumps(bundle))
+    result = json.loads(proc.stdout)
+    assert result["verification_boundary"]["hosted_acceptance_claim"] is False
+    assert "Direct human supplement" not in proc.stdout
+    assert "Human report" not in proc.stdout
+    if expected_verdict == "passed":
+        assert proc.returncode == 0 and result["passed"] is True and result["verdict"] == "passed", result
+        assert result["failed"] == [] and result["unavailable"] == []
+        assert tid2 in result["viewer_negative"]["denied_ticket_ids"]
+    else:
+        assert proc.returncode == 1 and result["passed"] is False and result["verdict"] == expected_verdict, (scenario, result)
+        expected_err = expected_substring.format(tid2=tid2)
+        assert expected_err in result[expected_bucket], (scenario, expected_err, result)
+        if expected_verdict == "unavailable":
+            assert result["failed"] == [], (scenario, result)

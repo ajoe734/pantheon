@@ -269,7 +269,7 @@ def _check_lifecycle_history(t, fails, unavailable=None):
         elif action == "recover_input_recipient":
             rec = e.get("recipient_recovery")
             resolution = rec.get("resolution") if isinstance(rec, dict) else None
-            if state != "waiting_for_input" or resolution not in {"retry_persona", "operator_input"}:
+            if assignee_kind == "human" or state != "waiting_for_input" or resolution not in {"retry_persona", "operator_input"}:
                 _append_unique(fails, f"lifecycle_transition_invalid:{aid}")
             else:
                 next_state = "in_progress" if resolution == "retry_persona" else "waiting_for_input"
@@ -308,7 +308,7 @@ def _check_lifecycle_history(t, fails, unavailable=None):
                         or (type(ev_rev) is int and dec["submission_revision"] != ev_rev - 1)
                         or not verifier
                         or dec.get("reviewed_by") != verifier
-                        or verifier == pending_submit.get("transitioned_by")
+                        or verifier in {owner, pending_submit.get("transitioned_by")}
                         or not isinstance(dec.get("reason"), str) or not dec["reason"].strip()
                         or not isinstance(dec.get("review_source"), str) or not dec["review_source"].strip()
                         or not _refs_match(pending_submit.get("evidence_refs"), e.get("evidence_refs"), tenant)):
@@ -562,7 +562,7 @@ def check_ticket(action, t, meeting, scope, fetch, unavailable):
             summary["verifier"] = verifier
             if not verifier or verifier != decision.get("reviewed_by"):
                 fails.append(f"verifier_missing:{aid}")
-            if verifier and verifier == actor:
+            if verifier and verifier in {actor, t.get("owner")}:
                 fails.append(f"submitter_is_verifier:{aid}")
             if (not decision.get("reason") or not decision.get("review_source")
                     or review.get("review_decision") != decision
@@ -659,7 +659,9 @@ def check_next_meeting(tickets, m1, m2, unavailable, fetch):
         # action_snapshot intentionally omits type/subject; the stable series is
         # bound by M2's recorded owner queries and this canonical M1 ticket.
         if (snap.get("meeting_id") != mid or snap.get("owner") != t.get("owner")
-                or ("ticket_id" in snap and snap.get("ticket_id") != aid)):
+                or ("ticket_id" in snap and snap.get("ticket_id") != aid)
+                or ("acceptance_criterion" in snap
+                    and snap.get("acceptance_criterion") != (t.get("meeting_action") or {}).get("acceptance_criterion"))):
             fails.append(f"prior_action_wrong_origin:{aid}")
         presented.append(aid)
         if snap.get("state") in EVIDENCE_STATES:
@@ -729,19 +731,49 @@ def check_next_meeting(tickets, m1, m2, unavailable, fetch):
                 })
             review = reviews.get(aid)
             if review:
-                if (not review.get("reason") or review.get("decision") not in {"accept", "return"}
-                        or ("ticket_id" in review and review.get("ticket_id") != aid)):
+                criterion = (t.get("meeting_action") or {}).get("acceptance_criterion")
+                review_bad = (
+                    not isinstance(review.get("reason"), str) or not review["reason"].strip()
+                    or review.get("decision") not in {"accept", "return"}
+                    or ("ticket_id" in review and review.get("ticket_id") != aid)
+                    or ("submitted_revision" in review and (
+                        type(review.get("submitted_revision")) is not int
+                        or review["submitted_revision"] != snap_rev
+                        or (submit_event is not None and review["submitted_revision"] != submit_event.get("revision"))
+                    ))
+                    or ("evidence_refs" in review and (
+                        not _refs_match(review.get("evidence_refs"), snap.get("evidence_refs"), t.get("tenant_id"))
+                        or (submit_event is not None
+                            and not _refs_match(review.get("evidence_refs"), submit_event.get("evidence_refs"), t.get("tenant_id")))
+                    ))
+                    or ("acceptance_criterion" in review and (
+                        not isinstance(review.get("acceptance_criterion"), str)
+                        or not review["acceptance_criterion"].strip()
+                        or review["acceptance_criterion"] != criterion
+                        or ("acceptance_criterion" in snap and review["acceptance_criterion"] != snap.get("acceptance_criterion"))
+                    ))
+                )
+                if review_bad:
                     fails.append(f"m2_review_invalid:{aid}")
-                if not any((e.get("review_decision") or {}).get("review_source") == m2id
+                if not any(e.get("action") == review.get("decision")
+                           and (e.get("review_decision") or {}).get("review_source") == m2id
                            and (e.get("review_decision") or {}).get("decision") == review.get("decision")
                            and (e.get("review_decision") or {}).get("reason") == review.get("reason")
                            and (e.get("review_decision") or {}).get("submission_revision") == snap.get("revision")
+                           and (submit_event is None
+                                or (e.get("review_decision") or {}).get("submission_revision") == submit_event.get("revision"))
+                           and _refs_match(e.get("evidence_refs"), snap.get("evidence_refs"), t.get("tenant_id"))
+                           and e.get("transitioned_by") not in {None, "", t.get("owner"),
+                                                                (submit_event or {}).get("transitioned_by")}
+                           and (e.get("review_decision") or {}).get("reviewed_by") == e.get("transitioned_by")
                            for e in _rows(t.get("lifecycle_history"))):
                     fails.append(f"m2_review_not_recorded:{aid}")
             if not review and aid not in citations:
                 fails.append(f"decision_neither_reviews_nor_cites:{aid}")
             else:
                 answered.append(aid)
+        elif aid in reviews:
+            fails.append(f"m2_review_invalid:{aid}")
     if any(p.get("meeting_id") == m2id for p in prior.values()):
         fails.append("prior_actions_include_current_meeting")
     # A valid return does not excuse issuing that same owner identity as new
@@ -784,8 +816,7 @@ def check_next_meeting(tickets, m1, m2, unavailable, fetch):
 
 
 def _human_observed(t, fails, unavailable, fetch):
-    if (t.get("meeting_action") or {}).get("assignee_kind") == "human":
-        return bool(_event(t, "submit"))
+    is_human_assignee = (t.get("meeting_action") or {}).get("assignee_kind") == "human"
     events = _rows(t.get("lifecycle_history"))
     aid = t["ticket_id"]
     owner = t.get("owner")
@@ -860,7 +891,8 @@ def _human_observed(t, fails, unavailable, fetch):
                 and rec.get("from_actor") != former
             )
             if (
-                resolution not in {"retry_persona", "operator_input"}
+                is_human_assignee
+                or resolution not in {"retry_persona", "operator_input"}
                 or former not in internal_actors
                 or actor_bad
                 or from_bad
@@ -983,6 +1015,9 @@ def _human_observed(t, fails, unavailable, fetch):
                         proj_ok = True
         if not proj_ok:
             fails.append(f"human_input_projection_mismatch:{aid}")
+
+    if is_human_assignee and bool(_event(t, "submit")):
+        observed = True
 
     return observed and len(fails) == fails_start and len(unavailable) == unavail_start
 
@@ -1148,7 +1183,7 @@ def _result_use(packets, submission_packets, tickets, scope, m2, fails, unavaila
                 # Missing/open/withheld frozen inputs keep their existing M2
                 # pending/unavailable verdict; current acceptance cannot fill them.
                 continue
-            if (not submit or review.get("transitioned_by") == submit.get("transitioned_by")
+            if (not submit or review.get("transitioned_by") in {t.get("owner"), submit.get("transitioned_by")}
                     or not review.get("transitioned_by")
                     or decision.get("reviewed_by") != review.get("transitioned_by")
                     or ("ticket_id" in snapshot and snapshot.get("ticket_id") != aid)
