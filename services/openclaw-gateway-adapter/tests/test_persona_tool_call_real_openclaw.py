@@ -570,7 +570,7 @@ def _exercise_grant(plugin, tmp_path, monkeypatch, tool, keyword, server, versio
     monkeypatch.setenv("OPENCLAW_NODE_BIN", shutil.which("node"))
     offered, observed, use = [], [], {}
     market_args = {}
-    config_args = {}
+    config_args = {"research_backtest_connector_enabled": True, "quantlib_pricing_connector_enabled": True}
     readers = {}
     if tool == ptb.PERSONA_QUANT_DIAGNOSTICS_TOOL:
         config_args, _, methods = request.getfixturevalue("worker_owner")
@@ -621,6 +621,8 @@ def _exercise_grant(plugin, tmp_path, monkeypatch, tool, keyword, server, versio
     record = broker.run_record(use["run_ref"])
     cap = observed.pop()["result"]["details"]
     if withheld:
+        assert not cap["effective"]
+        assert cap["unknown_or_degraded"][0]["reason"] == "schema_digest_mismatch"
         assert len(observed) == 3 and not any(r["source"] == "mcp" for rows in observed for r in rows)
         assert tool not in record["granted_tools"] and tool not in record["allowed_tools"]
         assert not any(c["tool"] == tool or c.get("native_target_id") == tool for c in record["calls"])
@@ -633,7 +635,8 @@ def _exercise_grant(plugin, tmp_path, monkeypatch, tool, keyword, server, versio
         assert matches[0]["mcp"]["serverName"] == server
         assert matches[0]["mcp"]["toolName"] == tool
     if tool == ptb.PERSONA_QUANT_DIAGNOSTICS_TOOL:
-        assert methods and methods == ["initialize", "tools/list"] * (len(methods) // 2)
+        # Search, tools.effective and the independent Broker read use only owner metadata.
+        assert len(methods) >= 4 and methods == ["initialize", "tools/list"] * (len(methods) // 2)
     assert observed[3]["name"] == published
     parameters = observed[3]["parameters"]
     if tool == ptb.PERSONA_RESEARCH_BACKTEST_TOOL:
@@ -663,5 +666,7 @@ def _exercise_grant(plugin, tmp_path, monkeypatch, tool, keyword, server, versio
 
     assert len(cap["effective"]) == 1, cap["unknown_or_degraded"]
     entry, = cap["effective"]
+    assert entry["schema_provenance"] == (
+        "research_worker_tools_list" if tool == ptb.PERSONA_QUANT_DIAGNOSTICS_TOOL else "gateway_mcp_registration")
     assert entry["name"] == tool and entry["invocable"] is True
     assert (entry["server_id"], entry["version"], entry["schema_digest"]) == (server, version, digest)
