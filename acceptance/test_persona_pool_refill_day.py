@@ -3464,3 +3464,208 @@ def test_act_created_sibling_absent_from_detail_fails_even_with_active_primary_r
     assert detail_paths == ["/bff/personas/p1"]
     assert checked["verdict"] == "failed" and checked["failed_personas"] == ["p1"]
     assert stage(checked, "p1", "registered")["reason"] == "stalled:secondary_demand:rd-2:exhausted"
+
+
+# ---------------------------------------------------------------------------
+# Codex R8 independent review regressions (POOL-REFILL-OWNER-PROGRESS-20261227).
+# ---------------------------------------------------------------------------
+
+@pytest.mark.parametrize("order", [("rd-1", "rd-2"), ("rd-2", "rd-1")])
+def test_r8_untraced_owner_registration_claims_and_expiry_enforced_both_orders(order):
+    # Control passes all 9 stages.
+    cycles, history, binding = _r7_dual_approved_cycles(order)
+    art1 = _fresh_attempt("art-1", "t:1", "rd-1", "p1", day="2026-12-04",
+                          status="admitted", registration={"status": "approved"})
+    rd2_rec = _demand_record("rd-2", "p1", created_at="2026-12-01T08:00:00Z", attempts={})
+
+    def _run_case(pkts, rd1_attempts, *, rd1_expires="2027-01-07T10:00:00Z"):
+        detail = _detail_body("p1", [
+            _demand_record("rd-1", "p1", created_at="2026-12-01T08:00:00Z",
+                           expires_at=rd1_expires, attempts=rd1_attempts),
+            rd2_rec,
+        ], snapshot_at="2026-12-09T12:00:00Z")
+        return _run_with_details(pkts, {"p1": detail}, now=NOW,
+                                 bindings=bindings_body([binding]), history=history)
+
+    ctrl = _run_case(cycles, {"art-1": art1})
+    assert ctrl["verdict"] == "passed" and ctrl["failed_personas"] == []
+    assert [s["status"] for s in ctrl["personas"][0]["stages"]] == ["passed"] * 9
+
+    # Untraced approved art-3 Dec 5 fails unreadable:registration_readback even if gate is removed,
+    # gate_run_id is copied from art-1, or template_id is copied from art-1.
+    for variant in ("distinct", "no_gate", "copied_gate_run_id", "copied_template_id"):
+        art3 = _fresh_attempt("art-3", "t:3", "rd-1", "p1", day="2026-12-05",
+                              status="admitted", registration={"status": "approved"})
+        if variant == "no_gate":
+            art3.pop("gate")
+        elif variant == "copied_gate_run_id":
+            art3["gate"]["gate_run_id"] = art1["gate"]["gate_run_id"]
+        elif variant == "copied_template_id":
+            art3["template_id"] = art1["template_id"]
+        rep = _run_case(cycles, {"art-1": art1, "art-3": art3})
+        assert rep["verdict"] == "failed" and rep["failed_personas"] == ["p1"], (order, variant, rep)
+        reg = stage(rep, "p1", "registered")
+        assert reg["status"] == "failed" and reg["reason"] == "unreadable:registration_readback", (
+            order, variant, reg,
+        )
+        for downstream in ("candidate_visible", "consultation", "operator_decision", "admitted", "published", "running"):
+            assert stage(rep, "p1", downstream)["status"] == "passed", (order, variant, downstream)
+
+    # Untraced admitted art-3 Dec 1 with TimeoutError:registry and no registration (normal and without gate)
+    # fails overdue missing registration while keeping independent running proof.
+    expected_unreg = (
+        "stalled:admitted_without_registration"
+        if order[0] == "rd-1"
+        else "stalled:secondary_demand:rd-1:admitted_unregistered"
+    )
+    for variant in ("with_gate", "no_gate"):
+        art3 = _fresh_attempt("art-3", "t:3", "rd-1", "p1", day="2026-12-01",
+                              status="admitted", registration_error="TimeoutError:registry")
+        if variant == "no_gate":
+            art3.pop("gate")
+        rep = _run_case(cycles, {"art-1": art1, "art-3": art3})
+        assert rep["verdict"] == "failed" and rep["failed_personas"] == ["p1"], (order, variant, rep)
+        reg = stage(rep, "p1", "registered")
+        assert reg["status"] == "failed" and reg["reason"] == expected_unreg, (order, variant, reg)
+        assert reg["values"]["weekday_cycles"] == 5 and reg["values"]["budget"] == 3
+        by_id = {d["demand_id"]: d for d in reg["values"]["open_demands"]}
+        assert by_id["rd-1"]["admitted_unregistered"] == 1
+        for downstream in ("candidate_visible", "consultation", "operator_decision", "admitted", "published", "running"):
+            assert stage(rep, "p1", downstream)["status"] == "passed", (order, variant, downstream)
+
+    # Control alone with rd-1 expired (2026-12-09T10:00:00Z < NOW Dec 9 12Z) fails expiry while keeping running proof.
+    expected_exp = (
+        "stalled:demand_expired"
+        if order[0] == "rd-1"
+        else "stalled:secondary_demand:rd-1:expired"
+    )
+    exp_rep = _run_case(cycles, {"art-1": art1}, rd1_expires="2026-12-09T10:00:00Z")
+    assert exp_rep["verdict"] == "failed" and exp_rep["failed_personas"] == ["p1"], (order, exp_rep)
+    exp_reg = stage(exp_rep, "p1", "registered")
+    assert exp_reg["status"] == "failed" and exp_reg["reason"] == expected_exp, (order, exp_reg)
+    for downstream in ("candidate_visible", "consultation", "operator_decision", "admitted", "published", "running"):
+        assert stage(exp_rep, "p1", downstream)["status"] == "passed", (order, downstream)
+
+    # Legitimate traced refusal control passes all 9 stages.
+    ref_cycles = json.loads(json.dumps(cycles))
+    for pk in ref_cycles:
+        pk["pool_autonomy"]["orient"]["registration_trace"]["demands"]["rd-1"].append(
+            {"attempt_id": "art-ref", "status": "registration_refused"}
+        )
+    art_ref_ok = _fresh_attempt(
+        "art-ref", "t:ref", "rd-1", "p1", day="2026-12-01", status="admitted",
+        registration_error="CandidateRegistrationError:governance_approval_not_decided_approved:not_approved",
+    )
+    ref_ok = _run_case(ref_cycles, {"art-1": art1, "art-ref": art_ref_ok})
+    assert ref_ok["verdict"] == "passed" and ref_ok["failed_personas"] == [], (order, ref_ok)
+    assert [s["status"] for s in ref_ok["personas"][0]["stages"]] == ["passed"] * 9
+
+    # Contradictory traced refusal with TimeoutError:registry fails closed and clears downstream passes.
+    art_ref_bad = _fresh_attempt(
+        "art-ref", "t:ref", "rd-1", "p1", day="2026-12-01", status="admitted",
+        registration_error="TimeoutError:registry",
+    )
+    ref_bad = _run_case(ref_cycles, {"art-1": art1, "art-ref": art_ref_bad})
+    assert ref_bad["verdict"] == "failed" and ref_bad["failed_personas"] == ["p1"], (order, ref_bad)
+    assert stage(ref_bad, "p1", "registered")["reason"] == "unreadable:registration_identity_mismatch"
+    for downstream in ("candidate_visible", "consultation", "operator_decision", "admitted", "published", "running"):
+        assert stage(ref_bad, "p1", downstream)["status"] != "passed", (order, downstream)
+
+
+@pytest.mark.parametrize("case,ts_value", [
+    ("absent", None),
+    ("empty_dict", {}),
+    ("empty_attempts_only", {"attempts": {}}),
+    ("future_run_at_empty_attempts", {"run_at": "2026-12-28T10:20:00Z", "attempts": {}}),
+    ("future_run_at_with_reason", {"run_at": "2026-12-28T10:20:00Z",
+                                   "reason": "run_time_budget_exhausted", "attempts": {}}),
+    ("in_window_run_at_without_reason_or_attempts", {"run_at": "2026-12-25T10:20:00Z", "attempts": {}}),
+    ("paper_only_false", {"paper_only": False, "run_at": "2026-12-25T10:20:00Z",
+                          "reason": "run_time_budget_exhausted", "attempts": {}}),
+])
+def test_r8_empty_or_future_template_search_never_lifts_no_search_attempt(case, ts_value):
+    pk = _traced_packet("p1", "2026-12-25", demands=("rd-1",))
+    pk["pool_autonomy"]["act"]["discovery"] = []
+    rec = _demand_record("rd-1", "p1", created_at="2026-12-22T09:00:00Z", has_search=False)
+    if ts_value is not None:
+        rec["discovery"] = {"template_search": ts_value}
+    report = _run_with_details([pk], {"p1": _detail_body("p1", [rec])}, now=HOSTED_NOW)
+    assert report["verdict"] == "failed" and report["failed_personas"] == ["p1"], (case, report)
+    st = stage(report, "p1", "search_attempted")
+    assert st["status"] == "failed" and st["reason"] == "stalled:no_search_attempt", (case, st)
+    assert st["values"]["weekday_cycles"] == 3 and st["values"]["budget"] == 2, (case, st)
+
+
+def test_r8_valid_scoped_owner_search_and_within_budget_controls():
+    pk = _traced_packet("p1", "2026-12-25", demands=("rd-1",))
+    pk["pool_autonomy"]["act"]["discovery"] = []
+
+    # Valid in-window run_at + reason + Dec 25 rejected fresh attempt lifts no_search_attempt.
+    rec_att = _demand_record("rd-1", "p1", created_at="2026-12-22T09:00:00Z",
+                             search_reason="run_time_budget_exhausted",
+                             attempts={"a1": _fresh_attempt("a1", "t:1", "rd-1", "p1", day="2026-12-25")})
+    r_att = _run_with_details([pk], {"p1": _detail_body("p1", [rec_att])}, now=HOSTED_NOW)
+    assert r_att["verdict"] == "pending" and r_att["failed_personas"] == []
+    assert stage(r_att, "p1", "search_attempted")["status"] == "passed"
+    assert stage(r_att, "p1", "registered")["reason"] == "evaluation_rejected:real_backtest_validation"
+
+    # Valid in-window run_at + typed registry timeout reason with empty attempts (age 3 <= 3) stays pending.
+    rec_to = _demand_record("rd-1", "p1", created_at="2026-12-22T09:00:00Z",
+                            search_reason="template_search_unavailable:_RetrainFailure:registry timed out",
+                            attempts={})
+    r_to = _run_with_details([pk], {"p1": _detail_body("p1", [rec_to])}, now=HOSTED_NOW)
+    assert r_to["verdict"] == "pending" and r_to["failed_personas"] == []
+    assert stage(r_to, "p1", "search_attempted")["status"] == "passed"
+    assert stage(r_to, "p1", "registered")["reason"] == "template_search_unavailable:registry_timeout"
+
+    # Within 2-cycle budget (created Dec 23 -> age 2 <= 2) with empty template_search stays pending.
+    rec_new = _demand_record("rd-1", "p1", created_at="2026-12-23T09:00:00Z", has_search=False)
+    rec_new["discovery"] = {"template_search": {}}
+    r_new = _run_with_details([pk], {"p1": _detail_body("p1", [rec_new])}, now=HOSTED_NOW)
+    assert r_new["verdict"] == "pending" and r_new["failed_personas"] == []
+    s_new = stage(r_new, "p1", "search_attempted")
+    assert s_new["status"] == "pending" and s_new["reason"] == "no_search_attempt_yet"
+    assert s_new["values"]["weekday_cycles"] == 2 and s_new["values"]["budget"] == 2
+
+
+@pytest.mark.parametrize("second_criterion", [
+    {"criterion_id": "real_backtest_validation", "passed": True,
+     "details": {"status": "passed", "backtest_run_id": "bt-a"}},
+    {"criterion_id": "schema_validity", "passed": True, "details": {}},
+])
+@pytest.mark.parametrize("reversed_order", [False, True])
+def test_r8_conflicting_duplicate_gate_criteria_rejected_order_independently(second_criterion, reversed_order):
+    packets = [_traced_packet("p1", d) for d in ("2026-12-21", "2026-12-25")]
+    att = _fresh_attempt("a", "t:a", "rd-1", "p1", day="2026-12-25", backtest_run_id="bt-a")
+    results = list(att["gate"]["results"])
+    if second_criterion["criterion_id"] == "schema_validity":
+        # Add both conflicting schema_validity entries alongside the real_backtest_validation entry.
+        results.append({"criterion_id": "schema_validity", "passed": False, "details": {}})
+    results.append(dict(second_criterion))
+    if reversed_order:
+        results.reverse()
+    att["gate"]["results"] = results
+    detail = _detail_body("p1", [_demand_record("rd-1", "p1", search_reason="run_time_budget_exhausted",
+                                                attempts={"a": att})])
+    report = _run_with_details(packets, {"p1": detail}, now=HOSTED_NOW)
+    assert report["verdict"] == "failed" and report["failed_personas"] == ["p1"], report
+    reg = stage(report, "p1", "registered")
+    assert reg["status"] == "failed" and reg["reason"] == "stalled:search_only", reg
+    ev = reg["values"]["owner_evidence"]
+    assert ev["fresh_total"] == 0 and ev["unverified_attempts"] == 1, ev
+
+
+@pytest.mark.parametrize("reversed_order", [False, True])
+def test_r8_distinct_passing_criterion_alongside_rbv_rejection_accepted(reversed_order):
+    packets = [_traced_packet("p1", d) for d in ("2026-12-21", "2026-12-25")]
+    att = _fresh_attempt("a", "t:a", "rd-1", "p1", day="2026-12-25", backtest_run_id="bt-a")
+    results = list(att["gate"]["results"]) + [{"criterion_id": "schema_validity", "passed": True, "details": {}}]
+    if reversed_order:
+        results.reverse()
+    att["gate"]["results"] = results
+    detail = _detail_body("p1", [_demand_record("rd-1", "p1", search_reason="run_time_budget_exhausted",
+                                                attempts={"a": att})])
+    report = _run_with_details(packets, {"p1": detail}, now=HOSTED_NOW)
+    assert report["verdict"] == "pending" and report["failed_personas"] == []
+    ev = stage(report, "p1", "registered")["values"]["owner_evidence"]
+    assert ev["fresh_total"] == 1 and ev["unverified_attempts"] == 0

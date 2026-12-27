@@ -100,6 +100,19 @@ _IDENTITY_CORRUPT_REASONS = frozenset({
     "unreadable:open_demands_scope_mismatch",
     "unreadable:open_demands_identity_mismatch",
 })
+_REFUSAL_ERROR_REASONS = frozenset({
+    "governance_approval_not_decided_approved",
+    "registry_entry_not_approved",
+    "approved_baseline_unavailable",
+})
+
+
+def _is_registration_refusal_error(error: Any) -> bool:
+    """Match CandidateRegistrationError refusal codes emitted by pool_autonomy_cycle.py:219-225."""
+    if not isinstance(error, str):
+        return False
+    kind, _, detail = error.partition(":")
+    return kind == "CandidateRegistrationError" and detail.partition(":")[0] in _REFUSAL_ERROR_REASONS
 
 TICKET_ACTIONS = ("create_research_ticket", "promote_seed_candidate", "run_rapid_eval", "request_data_backfill")
 # Exact numerical check names emitted by services/research/replication/gate.py:1830-1853.
@@ -882,11 +895,30 @@ def _artifact_ref_matches_run_id(artifact_ref: Any, run_id: str) -> bool:
     return False
 
 
+def _index_gate_results(results: Any) -> tuple[bool, Dict[str, Dict[str, Any]]]:
+    """Validate and index gate results by unique criterion_id, independent of order."""
+    if not isinstance(results, list) or not results:
+        return False, {}
+    indexed: Dict[str, Dict[str, Any]] = {}
+    for row in results:
+        if not isinstance(row, dict):
+            return False, {}
+        cid = row.get("criterion_id")
+        passed = row.get("passed")
+        if not isinstance(cid, str) or not cid.strip() or not isinstance(passed, bool):
+            return False, {}
+        key = cid.strip()
+        if key in indexed:
+            return False, {}
+        indexed[key] = row
+    return True, indexed
+
+
 def _rbv_backtest_run_id(gate: Mapping[str, Any]) -> Optional[str]:
-    results = gate.get("results")
-    if not isinstance(results, list):
+    ok, indexed = _index_gate_results(gate.get("results"))
+    if not ok:
         return None
-    rbv = next((r for r in results if isinstance(r, dict) and r.get("criterion_id") == "real_backtest_validation"), None)
+    rbv = indexed.get("real_backtest_validation")
     run_id = _dict(rbv.get("details")).get("backtest_run_id") if isinstance(rbv, dict) else None
     return run_id.strip() if isinstance(run_id, str) and run_id.strip() else None
 
@@ -961,7 +993,10 @@ def _classify_gate_rejection(attempt: Mapping[str, Any], gate: Mapping[str, Any]
     results = gate.get("results")
     if not isinstance(results, list) or not results:
         return "gate_results_missing", False, []
-    rbv = next((r for r in results if isinstance(r, dict) and r.get("criterion_id") == "real_backtest_validation"), None)
+    ok, indexed = _index_gate_results(results)
+    if not ok:
+        return "real_backtest_validation:unverified", False, []
+    rbv = indexed.get("real_backtest_validation")
     if attempt.get("status") == "rejected" and rbv is not None and rbv.get("passed") is False:
         details = _dict(rbv.get("details"))
         run_id = details.get("backtest_run_id")
@@ -1044,9 +1079,9 @@ def _classify_gate_rejection(attempt: Mapping[str, Any], gate: Mapping[str, Any]
         if details.get("status") and details.get("status") != "failed":
             return f"real_backtest_validation:{_head(details.get('status'))}", False, []
         return "real_backtest_validation:unverified", False, []
-    for row in results:
-        if isinstance(row, dict) and row.get("passed") is False and row.get("criterion_id"):
-            return _head(row["criterion_id"]), False, []
+    for cid in sorted(indexed):
+        if indexed[cid]["passed"] is False:
+            return _head(cid), False, []
     if attempt.get("status") == "insufficient_history" or gate.get("replication_status") == "insufficient_history":
         return "insufficient_history", False, []
     return _head(attempt.get("status") or gate.get("summary") or "gate_rejected"), False, []
@@ -1067,6 +1102,8 @@ def _extract_demand_attempts(row: Mapping[str, Any], *, tenant_id: str, persona_
     created_at = _parse_utc_time(row["created_at"])
     assert created_at is not None
     ts = _dict(row.get("discovery")).get("template_search")
+    if ts is not None and not isinstance(ts, dict):
+        return "unreadable:open_demands_payload_invalid", {}
     ts_dict = ts if isinstance(ts, dict) else {}
     ts_paper_only_invalid = "paper_only" in ts_dict and ts_dict.get("paper_only") is not True
     attempts_raw = ts_dict.get("attempts")
@@ -1106,42 +1143,86 @@ def _extract_demand_attempts(row: Mapping[str, Any], *, tenant_id: str, persona_
             if (attempt.get("registration") or attempt.get("registration_error")
                     or attempt.get("registry_id") or attempt.get("baseline_ref")):
                 return "unreadable:registration_identity_mismatch", {}
-        elif isinstance(reg_obj, dict):
-            if attempt.get("registration_error"):
+        else:
+            if "reused_from" in attempt:
                 return "unreadable:registration_identity_mismatch", {}
-            if "demand_ref" in reg_obj and reg_obj.get("demand_ref") != did:
+            if "demand_ref" in attempt and attempt.get("demand_ref") != did:
                 return "unreadable:registration_identity_mismatch", {}
-            if "paper_only" in reg_obj and reg_obj.get("paper_only") is not True:
+            if "paper_only" in attempt and attempt.get("paper_only") is not True:
                 return "unreadable:registration_identity_mismatch", {}
-            if "registry_id" in reg_obj and reg_obj.get("registry_id") != aid:
-                return "unreadable:registration_identity_mismatch", {}
-            if "source_strategy_spec_id" in reg_obj and reg_obj.get("source_strategy_spec_id") != aid:
-                return "unreadable:registration_identity_mismatch", {}
-            if ("approval_decision_id" in reg_obj and "baseline_ref" in reg_obj
-                    and reg_obj.get("approval_decision_id") != reg_obj.get("baseline_ref")):
-                return "unreadable:registration_identity_mismatch", {}
-            if ("registry_id" in attempt and attempt.get("registry_id") is not None
-                    and attempt.get("registry_id") != aid):
-                return "unreadable:registration_identity_mismatch", {}
-            if ("baseline_ref" in attempt and attempt.get("baseline_ref") is not None
-                    and "approval_decision_id" in reg_obj
-                    and attempt.get("baseline_ref") != reg_obj.get("approval_decision_id")):
-                return "unreadable:registration_identity_mismatch", {}
+            if isinstance(reg_obj, dict):
+                if reg_obj.get("status") != "approved":
+                    return "unreadable:registration_identity_mismatch", {}
+                if attempt.get("registration_error"):
+                    return "unreadable:registration_identity_mismatch", {}
+                if "demand_ref" in reg_obj and reg_obj.get("demand_ref") != did:
+                    return "unreadable:registration_identity_mismatch", {}
+                if "paper_only" in reg_obj and reg_obj.get("paper_only") is not True:
+                    return "unreadable:registration_identity_mismatch", {}
+                if "registry_id" in reg_obj and reg_obj.get("registry_id") != aid:
+                    return "unreadable:registration_identity_mismatch", {}
+                if "source_strategy_spec_id" in reg_obj and reg_obj.get("source_strategy_spec_id") != aid:
+                    return "unreadable:registration_identity_mismatch", {}
+                if ("approval_decision_id" in reg_obj and "baseline_ref" in reg_obj
+                        and reg_obj.get("approval_decision_id") != reg_obj.get("baseline_ref")):
+                    return "unreadable:registration_identity_mismatch", {}
+                if ("registry_id" in attempt and attempt.get("registry_id") is not None
+                        and attempt.get("registry_id") != aid):
+                    return "unreadable:registration_identity_mismatch", {}
+                if ("baseline_ref" in attempt and attempt.get("baseline_ref") is not None
+                        and "approval_decision_id" in reg_obj
+                        and attempt.get("baseline_ref") != reg_obj.get("approval_decision_id")):
+                    return "unreadable:registration_identity_mismatch", {}
 
     reused_total = 0
     reused_latest = 0
+    verified_reused_total = 0
     unverified_attempts = 0
     verified_fresh: List[tuple[date, datetime, str, Dict[str, Any], Dict[str, Any], bool]] = []
+    owner_admitted_claims: List[tuple[date, str, Dict[str, Any]]] = []
 
     for aid, attempt in attempts.items():
         if not isinstance(attempt, dict):
             unverified_attempts += 1
             continue
+        if attempt.get("status") == "admitted":
+            raw_gate = attempt.get("gate")
+            raw_gate_ts = _parse_utc_time(raw_gate.get("timestamp")) if isinstance(raw_gate, dict) else None
+            raw_day = _parse_day(attempt.get("attempt_day"))
+            if raw_day is not None and raw_gate_ts is not None and 0 <= (raw_gate_ts.date() - raw_day).days <= 1:
+                claim_day = min(raw_day, raw_gate_ts.date())
+            elif raw_day is not None:
+                claim_day = raw_day
+            elif raw_gate_ts is not None:
+                claim_day = raw_gate_ts.date()
+            else:
+                claim_day = created_at.date()
+            if claim_day > ref_day:
+                claim_day = created_at.date()
+            owner_admitted_claims.append((claim_day, str(aid), attempt))
         if "reused_from" in attempt:
             reused_total += 1
             rday = _parse_day(attempt.get("attempt_day"))
             if rday == latest_day:
                 reused_latest += 1
+            rf = attempt.get("reused_from")
+            rf_ok = (
+                isinstance(rf, dict)
+                and all(isinstance(rf.get(k), str) and bool(rf.get(k).strip())
+                        for k in ("demand_id", "attempt_id", "gate_run_id"))
+            )
+            if (not ts_paper_only_invalid
+                    and isinstance(aid, str) and ID_RE.fullmatch(aid)
+                    and attempt.get("tenant_id") == tenant_id
+                    and attempt.get("persona_id") == persona_id
+                    and attempt.get("demand_ref") == did
+                    and attempt.get("paper_only") is not False
+                    and rf_ok
+                    and rday is not None
+                    and created_at.date() <= rday <= ref_day
+                    and (now is None or rday <= now.date())
+                    and (snapshot_at is None or rday <= (snapshot_at + CLOCK_SKEW).date())):
+                verified_reused_total += 1
             continue
         if ts_paper_only_invalid:
             unverified_attempts += 1
@@ -1170,7 +1251,7 @@ def _extract_demand_attempts(row: Mapping[str, Any], *, tenant_id: str, persona_
         if (not isinstance(gate_run_id, str) or not gate_run_id.strip()
                 or gate.get("candidate_id") != aid
                 or gate.get("admission_status") != attempt.get("status")
-                or not isinstance(results, list) or not results):
+                or not _index_gate_results(results)[0]):
             unverified_attempts += 1
             continue
         expected_rep = _EXPECTED_REPLICATION_STATUS.get(str(attempt.get("status") or ""))
@@ -1240,8 +1321,10 @@ def _extract_demand_attempts(row: Mapping[str, Any], *, tenant_id: str, persona_
     return None, {
         "reused_total": reused_total,
         "reused_latest": reused_latest,
+        "verified_reused_total": verified_reused_total,
         "unverified_attempts": unverified_attempts,
         "verified_fresh": verified_fresh,
+        "owner_admitted_claims": owner_admitted_claims,
     }
 
 
@@ -1251,10 +1334,12 @@ def _deduplicate_owner_attempts(extracted_by_demand: Mapping[str, Dict[str, Any]
         sid: {
             "accepted_admitted": [],
             "accepted_rejected": [],
+            "owner_admitted_claims": list(data.get("owner_admitted_claims", [])),
             "duplicate_attempts": 0,
             "unverified_attempts": data["unverified_attempts"],
             "reused_total": data["reused_total"],
             "reused_latest": data["reused_latest"],
+            "verified_reused_total": data.get("verified_reused_total", 0),
         }
         for sid, data in extracted_by_demand.items()
     }
@@ -1307,6 +1392,7 @@ def _summarize_demand(row: Mapping[str, Any], *, tenant_id: str, persona_id: str
                       now: Optional[datetime], primary: bool, base_span: int,
                       trace_approved: bool = False,
                       approved_trace_ids: Optional[set[str]] = None,
+                      refused_trace_ids: Optional[set[str]] = None,
                       has_packet_search: bool = True,
                       packet_age: int = 0,
                       snapshot_at: Optional[datetime] = None,
@@ -1321,9 +1407,19 @@ def _summarize_demand(row: Mapping[str, Any], *, tenant_id: str, persona_id: str
     assert created_at is not None and expires_at is not None
     is_expired = expires_at <= ref_time
     ts_raw = _dict(row.get("discovery")).get("template_search")
-    has_search = isinstance(ts_raw, dict)
-    ts = ts_raw if has_search else {}
-    search_reason = _typed_search_reason(ts.get("reason"), has_search=has_search)
+    ts_is_dict = isinstance(ts_raw, dict)
+    ts = ts_raw if ts_is_dict else {}
+    ts_paper_only_invalid = ts_is_dict and "paper_only" in ts and ts.get("paper_only") is not True
+    run_at_dt = _parse_utc_time(ts.get("run_at")) if ts_is_dict else None
+    run_at_valid = (
+        run_at_dt is not None
+        and run_at_dt >= created_at - CLOCK_SKEW
+        and run_at_dt.date() >= created_at.date()
+        and run_at_dt.date() <= ref_day
+        and (now is None or (run_at_dt <= now + CLOCK_SKEW and run_at_dt.date() <= now.date()))
+        and (snapshot_at is None or (run_at_dt <= snapshot_at + CLOCK_SKEW
+                                     and run_at_dt.date() <= (snapshot_at + CLOCK_SKEW).date()))
+    )
     excluded_by_reason = {
         str(k): v for k, v in _dict(ts.get("excluded_by_reason")).items()
         if isinstance(k, str) and isinstance(v, int) and not isinstance(v, bool) and v >= 0
@@ -1356,15 +1452,18 @@ def _summarize_demand(row: Mapping[str, Any], *, tenant_id: str, persona_id: str
     last_qualifying_evidence: Optional[Dict[str, Any]] = None
     last_non_numerical_evidence: Optional[Dict[str, Any]] = None
 
-    for attempt_day, aid, attempt in resolved["accepted_admitted"]:
+    for claim_day, aid, attempt in resolved.get("owner_admitted_claims", []):
         if _dict(attempt.get("registration")).get("status") == "approved":
             in_trace = (aid in approved_trace_ids) if approved_trace_ids is not None else trace_approved
             if not in_trace:
                 admitted_approved_missing_trace = True
         else:
+            # Legitimate traced refusal on an approved demand is already accounted for in trace.
+            if trace_approved and refused_trace_ids and aid in refused_trace_ids:
+                continue
             admitted_unregistered += 1
-            if first_admitted_day is None or attempt_day < first_admitted_day:
-                first_admitted_day = attempt_day
+            if first_admitted_day is None or claim_day < first_admitted_day:
+                first_admitted_day = claim_day
             if attempt.get("registration_error"):
                 registration_error = _head(attempt.get("registration_error"))
 
@@ -1399,25 +1498,44 @@ def _summarize_demand(row: Mapping[str, Any], *, tenant_id: str, persona_id: str
             non_numerical_days.append(attempt_day)
             last_non_numerical_evidence = compact
 
+    raw_reason = ts.get("reason")
+    has_reason = isinstance(raw_reason, str) and bool(raw_reason.strip())
+    has_excluded = any(v > 0 for v in excluded_by_reason.values())
+    has_scoped_attempts = (
+        fresh_total > 0
+        or non_numerical_total > 0
+        or resolved.get("verified_reused_total", 0) > 0
+        or bool(resolved.get("accepted_admitted"))
+    )
+    has_valid_owner_search = (
+        ts_is_dict
+        and not ts_paper_only_invalid
+        and (has_scoped_attempts or (run_at_valid and (has_reason or has_excluded)))
+    )
+    search_reason = _typed_search_reason(
+        ts.get("reason"),
+        has_search=(has_valid_owner_search or (has_packet_search and ts_is_dict)),
+    )
     first_qualifying_day = min(qualifying_days) if qualifying_days else None
     last_qualifying_day = max(qualifying_days) if qualifying_days else None
     eval_outcome_span = weekday_cycles(first_qualifying_day, ref_day) if first_qualifying_day else None
     since_last_eval = weekday_cycles(last_qualifying_day, ref_day) if last_qualifying_day else None
+    admit_span = weekday_cycles(first_admitted_day, ref_day) if first_admitted_day is not None else None
     demand_age = weekday_cycles(created_at.date(), ref_day)
     span_for_demand = max(base_span, demand_age)
     no_search_span = max(packet_age, demand_age)
-    has_any_search = has_search or has_packet_search
+    has_any_search = has_packet_search or has_valid_owner_search
     exhausted = (search_reason == "search_completed" and not admitted_unregistered and not trace_approved)
 
     if admitted_approved_missing_trace:
         state = "unreadable_readback"
-    elif trace_approved:
-        state = "registered"
     elif is_expired:
         state = "stalled_expired"
     elif admitted_unregistered > 0:
-        admit_span = weekday_cycles(first_admitted_day, ref_day) if first_admitted_day else 0
+        assert admit_span is not None
         state = "stalled_admitted_unregistered" if _stalled(admit_span, SAME_OUTCOME_BUDGET_CYCLES) else "admitted_unregistered"
+    elif trace_approved:
+        state = "registered"
     elif exhausted:
         state = "stalled_exhausted"
     elif fresh_total > 0:
@@ -1463,6 +1581,8 @@ def _summarize_demand(row: Mapping[str, Any], *, tenant_id: str, persona_id: str
         "last_qualifying_day": str(last_qualifying_day) if last_qualifying_day else None,
         "eval_outcome_span": eval_outcome_span,
         "since_last_eval": since_last_eval,
+        "admitted_unregistered_span": admit_span,
+        "has_valid_owner_search": has_valid_owner_search,
         "last_qualifying_evidence": last_qualifying_evidence,
         "last_evidence": last_qualifying_evidence or last_non_numerical_evidence,
         "span_weekday_cycles": span_for_demand,
@@ -1483,9 +1603,9 @@ def _owner_state_verdict(summary: Mapping[str, Any]) -> tuple[str, str, int]:
     if state == "stalled_expired":
         return "failed", "stalled:demand_expired", span
     if state == "stalled_admitted_unregistered":
-        return "failed", "stalled:admitted_without_registration", span
+        return "failed", "stalled:admitted_without_registration", _int_value(summary.get("admitted_unregistered_span"), span)
     if state == "admitted_unregistered":
-        return "pending", "admitted_without_registration", span
+        return "pending", "admitted_without_registration", _int_value(summary.get("admitted_unregistered_span"), span)
     if state == "stalled_exhausted":
         return "failed", "stalled:template_search_exhausted", span
     if state == "stalled_no_new_evaluations":
@@ -1529,7 +1649,11 @@ def _combine_demand_verdict(base_stage: Mapping[str, Any], summary: Dict[str, An
         if _stalled(rb_span, SAME_OUTCOME_BUDGET_CYCLES):
             summary["state"] = "unreadable_readback"
             return "failed", "unreadable:registration_readback", rb_span
+    if summary["state"] in ("stalled_expired", "stalled_admitted_unregistered"):
+        return _owner_state_verdict(summary)
     if b_code == "approved":
+        if summary["state"] == "admitted_unregistered":
+            return _owner_state_verdict(summary)
         return "passed", "registration_approved", 0
     if b_code == "search_only" or b_reason == "not_reached":
         return _owner_state_verdict(summary)
@@ -1841,6 +1965,12 @@ def _traced_owner_attempt_conflict(
             return mismatch
         if "baseline_ref" in reg and reg.get("baseline_ref") != approval:
             return mismatch
+    elif reg is not None:
+        return mismatch
+    elif tr.get("status") == "registration_refused":
+        err_text = att.get("registration_error")
+        if err_text is not None and not _is_registration_refusal_error(err_text):
+            return mismatch
     return None
 
 
@@ -2024,12 +2154,17 @@ def _apply_owner_evidence(open_demands: Dict[str, Dict[str, Any]],
             r["attempt_id"] for r in _list(base_stage["values"].get("attempts"))
             if isinstance(r, dict) and r.get("status") == "approved" and isinstance(r.get("attempt_id"), str)
         }
+        refused_trace_ids = {
+            r["attempt_id"] for r in _list(base_stage["values"].get("attempts"))
+            if isinstance(r, dict) and r.get("status") == "registration_refused" and isinstance(r.get("attempt_id"), str)
+        }
         err, summary = _summarize_demand(
             open_demands[sid], tenant_id=tenant_id, persona_id=persona_id,
             latest_day=latest_day, ref_day=ref_day, ref_time=ref_time, now=now,
             primary=is_primary, base_span=b_span,
             trace_approved=(b_code == "approved"),
             approved_trace_ids=approved_trace_ids,
+            refused_trace_ids=refused_trace_ids,
             has_packet_search=has_packet_search,
             packet_age=demand_ages.get(sid, 0),
             snapshot_at=snapshot_at,
@@ -2051,12 +2186,24 @@ def _apply_owner_evidence(open_demands: Dict[str, Dict[str, Any]],
                 demand_id=sid, age_weekday_cycles=summary["no_search_weekday_cycles"],
                 weekday_cycles=summary["no_search_weekday_cycles"], budget=SEARCH_BUDGET_CYCLES,
             )
-        elif (effective_search_stages[sid]["status"] == "pending"
-              and summary["search_reason"] != "no_template_search"):
-            effective_search_stages[sid] = _stage(
-                "search_attempted", "passed", "search_attempted", ref,
-                outcome=summary["search_reason"], attempts=0, demand_id=sid,
-            )
+        elif effective_search_stages[sid]["status"] == "pending":
+            if summary["has_valid_owner_search"] or b_code == "approved":
+                effective_search_stages[sid] = _stage(
+                    "search_attempted", "passed", "search_attempted", ref,
+                    outcome=summary["search_reason"], attempts=0, demand_id=sid,
+                )
+            elif _stalled(summary["no_search_weekday_cycles"], SEARCH_BUDGET_CYCLES):
+                effective_search_stages[sid] = _stage(
+                    "search_attempted", "failed", "stalled:no_search_attempt", ref,
+                    demand_id=sid, age_weekday_cycles=summary["no_search_weekday_cycles"],
+                    weekday_cycles=summary["no_search_weekday_cycles"], budget=SEARCH_BUDGET_CYCLES,
+                )
+            else:
+                effective_search_stages[sid] = _stage(
+                    "search_attempted", "pending", "no_search_attempt_yet", ref,
+                    demand_id=sid, age_weekday_cycles=summary["no_search_weekday_cycles"],
+                    weekday_cycles=summary["no_search_weekday_cycles"], budget=SEARCH_BUDGET_CYCLES,
+                )
         d_status, d_reason, d_span = _combine_demand_verdict(base_stage, summary)
         all_summaries.append(summary)
         demand_summaries[sid] = summary
