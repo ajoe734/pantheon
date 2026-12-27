@@ -435,6 +435,68 @@ def gate_passed(record):
     return gate["passed"]
 
 
+def document_links(snapshot, tenant):
+    """Additional proof for a fully compared board whose only failure is alpha.empty_sample.
+
+    The redacted owner export retains both ordered ID lists on each admission,
+    but only the outer research records. A manual authority receipt is a link,
+    never a gate result. Count even unstamped receipts without adding them to
+    the board's newest 200 stamped runs.
+    """
+    tasks = index_by(snapshot["tasks"]["body"], "task_id", "tasks", owner_ids=True)
+    runs = index_by(snapshot["runs"]["body"], "run_id", "runs", owner_ids=True)
+    by_parent = defaultdict(set)
+    for rid, run in runs.items():
+        by_parent[run["task_id"]].add(rid)
+    seen_authority, seen_experiments = set(), set()
+    completed = set()
+    for i, entry in enumerate(snapshot["entries"]["body"]):
+        if (entry["queue_status"] or "").lower() != "completed":
+            continue
+        loc = f"entries[{i}].document_link"
+        admission = identifier(entry["admission_id"], loc)
+        identifier(entry["approval_decision_id"], loc)
+        parent = identifier(entry["authority_task_id"], loc)
+        experiment = identifier(entry["experiment_task_id"], loc)
+        authority, experiments = entry["authority_run_ids"], entry["experiment_run_ids"]
+        require(parent in tasks and parent != experiment and authority and experiments
+                and len(authority) == len(experiments)
+                and set(authority) == by_parent[parent]
+                and not seen_authority.intersection(authority)
+                and not seen_experiments.intersection(experiments)
+                and not runs.keys() & set(experiments) and not gate_passed(entry), loc)
+        task = tasks[parent]
+        require(tenant_stamp(task, task["constraints"]) == tenant
+                and task.get("task_type") != "collector_query_plan"
+                and not (task.get("title") or "").upper().startswith("ACCEPTANCE TEST"), loc)
+        for rid, eid in zip(authority, experiments):
+            run = runs[rid]
+            params = run.get("parameters")
+            require(isinstance(params, dict) and tenant_stamp(params) == tenant
+                    and run["status"].lower() == "completed"
+                    and not gate_passed(run.get("metadata") or {})
+                    and all((run.get(k) or "").lower() != "stub" for k in ("adapter", "dispatch_mode"))
+                    and all((r.get("data_scope") or "").strip().lower() not in ("test", "acceptance", "synthetic")
+                            for r in (task, task["constraints"], run, params)), loc)
+            # Raw owner diagnostics can also check the inner link before redaction.
+            if "experiment_run" in params:
+                inner = params["experiment_run"]
+                require(isinstance(inner, dict) and inner["run_id"] == eid and inner["task_id"] == experiment
+                        and inner["status"] == "completed" and inner["strategy_spec_id"] == entry["strategy_spec_id"]
+                        and tenant_stamp(inner, params) == tenant, loc)
+        completed.add(admission)
+        seen_authority.update(authority)
+        seen_experiments.update(experiments)
+    board = snapshot["alpha_pages"][0]["body"]["data"]
+    docs = index_by(board["document_checked"], "id", "alpha.document_checked")
+    require(completed and completed == docs.keys() and not board["replicated"], "alpha.document_population")
+    for card in docs.values():
+        require(card.get("document_check_reason") in ("no_passing_gate_result", "retired",
+                                                       "simulation_or_raw_market_seed"), "alpha.document_reason")
+    return {"live_replicated": 0, "live_document_checked": len(docs), "live_positive_pending": 1,
+            "live_authority_runs": len(seen_authority)}
+
+
 def verify_snapshot(snapshot, tenant_id):
     check = Check(tenant_id)
     try:
