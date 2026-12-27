@@ -42,7 +42,7 @@
     {
       "command": "python services/incident/smoke_test_incident.py",
       "result": "59 passed, 0 failed",
-      "verified_on": "full run on the tree of 0971757564, which contains dev bb119806bf"
+      "verified_on": "run on the tree of a53000c050 (final code and tests)"
     },
     {
       "command": "pytest, one file per run: bff/tests/test_postmortem_router.py, bff/tests/test_postmortem_owner_auth_headers.py, bff/test_loop_auto_bff004_cross_loop_drill.py, scripts/test_verify_e2e_evolution_loop.py, scripts/test_bff_route_diff.py",
@@ -52,17 +52,17 @@
     {
       "command": "pytest bff/tests/test_postmortem_owner_read.py",
       "result": "11 passed, 1 failed (known_failures)",
-      "verified_on": "run on the tree of 3603fc980a; the later dev merge touched persona files only"
+      "verified_on": "run on the tree of a53000c050 (final code and tests)"
     },
     {
       "command": "pytest bff/{test_normalized_route_uniqueness,test_route_resolution_no_shadowing,test_architecture_boundaries,test_no_undefined_call_symbols,test_execute_plans_contract_registry}.py bff/tests/{test_lifecycle_telemetry_governance_ports,test_bff_test_architecture}.py",
       "result": "112 passed, 1 skipped, 3 failed (known_failures)",
-      "verified_on": "run on the tree of 3603fc980a; the later dev merge touched persona files only"
+      "verified_on": "run on the tree of a53000c050 (final code and tests)"
     },
     {
       "command": "python scripts/bff_route_diff.py --baseline docs/bff/contract_snapshots/route-diff-baseline.json --check-baseline",
       "result": "match",
-      "verified_on": "run on the tree of 3603fc980a; the later dev merge touched persona files only"
+      "verified_on": "run on the tree of a53000c050 (final code and tests)"
     }
   ],
   "known_failures": [
