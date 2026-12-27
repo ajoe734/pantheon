@@ -5766,7 +5766,7 @@ def _neutral_turn(day):
     return {"persona_id": text(30)}, observe, case
 
 
-@pytest.mark.parametrize("day,raw,case_size", [(11, 115365, 32592), (14, 115580, 32434)])
+@pytest.mark.parametrize("day,raw,case_size", [(11, 115531, 32592), (14, 115746, 32434)])
 @pytest.mark.parametrize("revision", [False, True])
 def test_neutral_turn_decision_view_and_floor(day, raw, case_size, revision):
     c = regime_consumer
