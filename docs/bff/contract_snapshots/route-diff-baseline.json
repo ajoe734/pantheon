@@ -2937,6 +2937,13 @@
       },
       {
         "family": "api-v1",
+        "key": "POST /api/v1/postmortems/{param}/status",
+        "method": "POST",
+        "path": "/api/v1/postmortems/{param}/status",
+        "status": "implemented"
+      },
+      {
+        "family": "api-v1",
         "key": "POST /api/v1/research/tickets",
         "method": "POST",
         "path": "/api/v1/research/tickets",
@@ -4234,9 +4241,9 @@
   },
   "summary": {
     "backend_routes": 729,
-    "failure_count": 598,
+    "failure_count": 599,
     "failures": {
-      "backend_missing_frontend": 597,
+      "backend_missing_frontend": 598,
       "duplicate_backend_keys": 0,
       "duplicate_frontend_keys": 0,
       "frontend_missing_backend": 0,

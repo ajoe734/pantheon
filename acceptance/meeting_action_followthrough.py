@@ -157,18 +157,534 @@ def _refs(refs):
     return {(r.get("kind"), r.get("artifact_id"), r.get("checksum")) for r in _rows(refs)}
 
 
-def _evidence(ticket, refs, actor, fails, unavailable, fetch):
+def _is_sha256(value: Any) -> bool:
+    return isinstance(value, str) and len(value) == 64 and all(c in "0123456789abcdef" for c in value)
+
+
+def _ref_tuples(refs, tenant, *, require_tenant=True, allow_empty=False, max_len=8):
+    if not isinstance(refs, list) or len(refs) > max_len or (not allow_empty and not refs):
+        return None
+    if not isinstance(tenant, str) or not tenant:
+        return None
+    out = []
+    seen = set()
+    for r in refs:
+        if not isinstance(r, dict):
+            return None
+        kind, rid, chk = r.get("kind"), r.get("artifact_id"), r.get("checksum")
+        if kind not in {"research_note", "research_artifact"}:
+            return None
+        if not isinstance(rid, str) or not rid or not isinstance(chk, str) or not chk:
+            return None
+        ref_tenant = r.get("tenant_id") if (require_tenant or "tenant_id" in r) else tenant
+        if not isinstance(ref_tenant, str) or ref_tenant != tenant:
+            return None
+        key = (kind, rid, chk, ref_tenant)
+        if key in seen:
+            return None
+        seen.add(key)
+        out.append(key)
+    return sorted(out)
+
+
+def _refs_match(left, right, tenant, *, left_require_tenant=True, right_require_tenant=True):
+    lt = _ref_tuples(left, tenant, require_tenant=left_require_tenant)
+    rt = _ref_tuples(right, tenant, require_tenant=right_require_tenant)
+    return lt is not None and rt is not None and lt == rt
+
+
+def _human_input_matches(actual, expected, tenant):
+    if not isinstance(actual, dict) or not isinstance(expected, dict):
+        return False
+    provider = actual.get("provided_by")
+    if not provider or provider != expected.get("provided_by"):
+        return False
+    if not _refs_match(actual.get("evidence_refs"), expected.get("evidence_refs"), tenant):
+        return False
+    act_at, exp_at = actual.get("provided_at"), expected.get("provided_at")
+    return act_at is None or exp_at is None or act_at == exp_at
+
+
+def _expected_review_decision_at(events, snap_rev, snap_state):
+    if type(snap_rev) is not int or snap_rev < 1:
+        return None
+    if snap_state in {"accepted", "returned"}:
+        target = "accept" if snap_state == "accepted" else "return"
+        matches = [
+            e for e in events
+            if e.get("action") == target
+            and type(e.get("revision")) is int
+            and e["revision"] == snap_rev
+        ]
+        if len(matches) != 1:
+            return None
+        dec = matches[0].get("review_decision")
+        return dec if isinstance(dec, dict) else None
+    prior_reviews = [
+        e for e in events
+        if e.get("action") in {"return", "accept"}
+        and type(e.get("revision")) is int
+        and e["revision"] < snap_rev
+    ]
+    if not prior_reviews:
+        return None
+    latest = max(prior_reviews, key=lambda e: e["revision"])
+    dec = latest.get("review_decision")
+    return dec if latest.get("action") == "return" and isinstance(dec, dict) else None
+
+
+def _submission_result_revision_ok(ticket, submit_event, result, tenant):
+    submit_rev = submit_event.get("revision") if isinstance(submit_event, dict) else None
+    res_rev = result.get("revision") if isinstance(result, dict) else None
+    if type(submit_rev) is not int or submit_rev < 1 or type(res_rev) is not int or res_rev < 1:
+        return False
+    owner_state = result.get("owner_state")
+    if res_rev == submit_rev:
+        return owner_state is None or owner_state == "submitted"
+    if res_rev <= submit_rev or owner_state not in {"accepted", "returned"}:
+        return False
+    target_action = "accept" if owner_state == "accepted" else "return"
+    return any(
+        e.get("action") == target_action
+        and type(e.get("revision")) is int
+        and e["revision"] == res_rev
+        and (e.get("review_decision") or {}).get("submission_revision") == submit_rev
+        and _refs_match(submit_event.get("evidence_refs"), e.get("evidence_refs"), tenant)
+        for e in _rows(ticket.get("lifecycle_history"))
+    )
+
+
+_PLAN_NOTE_KEYS = frozenset({
+    "meeting_ticket_id", "idempotency_key", "title", "body", "source_refs", "tenant_id", "actor_id",
+})
+
+
+def _verify_plan_note(ticket, submit_event, result_refs, note, *, allow_historical_fallback=False):
+    if not isinstance(note, dict) or not isinstance(submit_event, dict) or submit_event.get("action") != "submit":
+        return "mismatch", None
+    submit_rev = submit_event.get("revision")
+    submit_actor = submit_event.get("transitioned_by")
+    tenant = ticket.get("tenant_id")
+    tid = ticket.get("ticket_id")
+    if (type(submit_rev) is not int or submit_rev < 1
+            or not isinstance(submit_actor, str) or not submit_actor.strip()
+            or not isinstance(tenant, str) or not tenant.strip()
+            or not isinstance(tid, str) or not tid.strip()):
+        return "mismatch", None
+    if set(note) - _PLAN_NOTE_KEYS:
+        return "mismatch", None
+    submit_key = submit_event.get("idempotency_key")
+    for field, expected in (
+        ("meeting_ticket_id", tid),
+        ("idempotency_key", submit_key),
+        ("tenant_id", tenant),
+        ("actor_id", submit_actor),
+    ):
+        if field in note:
+            actual = note[field]
+            if (not isinstance(actual, str) or not actual.strip()
+                    or not isinstance(expected, str) or not expected.strip()
+                    or actual != expected):
+                return "mismatch", None
+    note_title = note.get("title")
+    note_body = note.get("body")
+    note_srefs = note.get("source_refs")
+    if (not isinstance(note_title, str) or not note_title.strip()
+            or not isinstance(note_body, str) or not note_body.strip()
+            or not isinstance(note_srefs, list) or len(note_srefs) > 8):
+        return "mismatch", None
+    result_tuples = _refs(result_refs)
+    candidates = [
+        (r.get("artifact_id"), r.get("checksum"))
+        for r in _rows(submit_event.get("evidence_refs"))
+        if r.get("kind") == "research_note"
+        and r.get("tenant_id") == tenant
+        and ("research_note", r.get("artifact_id"), r.get("checksum")) in result_tuples
+    ]
+    if not candidates:
+        return "mismatch", None
+    latest_submit = _latest_action_revision(ticket, "submit")
+    is_current = latest_submit is not None and submit_rev == latest_submit
+    has_historical = "historical_evidence_receipts" in ticket
+    raw_receipts = ticket.get("historical_evidence_receipts")
+    notes_by_id = {n.get("note_id"): n for n in _rows(ticket.get("evidence_notes"))}
+    srefs_digest = _digest(note_srefs)
+    body_bytes = len(note_body.encode("utf-8"))
+
+    def _check_historical(nid, chk):
+        if not isinstance(raw_receipts, list):
+            return "mismatch", None
+        by_id = [r for r in _rows(raw_receipts) if r.get("note_id") == nid]
+        if not by_id:
+            return "unavailable", nid
+        matched = [
+            r for r in by_id
+            if type(r.get("revision")) is int
+            and r["revision"] == submit_rev
+            and r.get("action") == "submit"
+        ]
+        if len(matched) != 1:
+            return "mismatch", None
+        rec = matched[0]
+        valid = (
+            rec.get("current") is False
+            and rec.get("tenant_id") == tenant
+            and rec.get("ticket_id") == tid
+            and rec.get("actor_id") == submit_actor
+            and _is_sha256(chk)
+            and rec.get("checksum") == chk
+            and rec.get("digest_verified") is True
+            and rec.get("body_present") is True
+            and type(rec.get("body_bytes")) is int
+            and rec["body_bytes"] == body_bytes
+            and "body" not in rec
+            and "title" not in rec
+            and "source_refs" not in rec
+            and type(rec.get("source_refs_count")) is int
+            and rec["source_refs_count"] == len(note_srefs)
+            and _is_sha256(rec.get("source_refs_digest"))
+            and rec["source_refs_digest"] == srefs_digest
+        )
+        if not valid:
+            return "mismatch", None
+        payload = {
+            "note_id": nid,
+            "id": nid,
+            "title": note_title,
+            "body": note_body,
+            "source_refs": note_srefs,
+            "_meeting_binding": {
+                "tenant_id": tenant,
+                "ticket_id": tid,
+                "actor_id": submit_actor,
+            },
+        }
+        return ("ok", None) if _digest(payload) == chk else ("mismatch", None)
+
+    missing_nid = None
+    for nid, chk in candidates:
+        if not isinstance(nid, str) or not nid or not isinstance(chk, str) or not chk:
+            continue
+        if not is_current and has_historical:
+            status, miss = _check_historical(nid, chk)
+            if status == "ok":
+                return "ok", None
+            if status == "unavailable" and missing_nid is None:
+                missing_nid = miss
+            continue
+        stored = notes_by_id.get(nid)
+        if stored is None:
+            if allow_historical_fallback and has_historical:
+                status, miss = _check_historical(nid, chk)
+                if status == "ok":
+                    return "ok", None
+                if status == "unavailable" and missing_nid is None:
+                    missing_nid = miss
+                continue
+            if missing_nid is None:
+                missing_nid = nid
+            continue
+        payload = {
+            "note_id": nid,
+            "id": nid,
+            "title": note_title,
+            "body": note_body,
+            "source_refs": note_srefs,
+            "_meeting_binding": {
+                "tenant_id": tenant,
+                "ticket_id": tid,
+                "actor_id": submit_actor,
+            },
+        }
+        if (stored.get("tenant_id") == tenant
+                and stored.get("ticket_id") == tid
+                and stored.get("actor_id") == submit_actor
+                and stored.get("checksum") == chk
+                and _digest(payload) == chk
+                and all(stored.get(k) == note.get(k) for k in ("title", "body", "source_refs"))):
+            return "ok", None
+    if missing_nid is not None:
+        return "unavailable", missing_nid
+    return "mismatch", None
+
+
+def _append_unique(items, message):
+    if message not in items:
+        items.append(message)
+
+
+_LIFECYCLE_ALLOWED = {
+    "start": ({"open", "returned"}, "in_progress"),
+    "request_input": ({"open", "in_progress", "returned"}, "waiting_for_input"),
+    "provide_input": ({"waiting_for_input"}, "in_progress"),
+    "submit": ({"open", "in_progress", "returned"}, "submitted"),
+    "return": ({"submitted"}, "returned"),
+    "accept": ({"submitted"}, "accepted"),
+    "retire_duplicate": ({"open"}, "superseded"),
+}
+
+
+def _check_lifecycle_history(t, fails, unavailable=None):
+    aid = t["ticket_id"]
+    owner = t.get("owner")
+    tenant = t.get("tenant_id")
+    ticket_rev = t.get("revision")
+    raw_history = t.get("lifecycle_history")
+    if raw_history is None:
+        return
+    if not isinstance(raw_history, list) or any(not isinstance(e, dict) for e in raw_history):
+        _append_unique(fails, f"lifecycle_history_invalid:{aid}")
+        return
+    events = raw_history
+    action_events = [e for e in events if e.get("action") is not None]
+    if not action_events:
+        return
+    assignee_kind = (t.get("meeting_action") or {}).get("assignee_kind")
+    numbered = []
+    bad_rev = False
+    state = "open"
+    terminal = False
+    pending_submit = None
+    last_review = None
+    last_human_input = None
+    prev_ts = None
+    for idx, e in enumerate(events):
+        ev_ts = None
+        if "transitioned_at" in e and e["transitioned_at"] is not None:
+            ev_ts = _time(e["transitioned_at"])
+            if ev_ts is None or (prev_ts is not None and ev_ts < prev_ts):
+                _append_unique(fails, f"lifecycle_timestamp_order_invalid:{aid}")
+            else:
+                prev_ts = ev_ts
+        action = e.get("action")
+        if action is None:
+            if idx > 0:
+                _append_unique(fails, f"lifecycle_transition_invalid:{aid}")
+            if e.get("review_decision") is not None:
+                _append_unique(fails, f"lifecycle_review_unbound:{aid}")
+            if e.get("human_input") is not None:
+                _append_unique(fails, f"human_input_projection_mismatch:{aid}")
+            continue
+        if "accountable_owner" in e and e["accountable_owner"] is not None and e["accountable_owner"] != owner:
+            _append_unique(fails, f"lifecycle_owner_mismatch:{aid}")
+        ev_rev = None
+        if action == "recover_input_recipient" and "revision" not in e:
+            pass
+        else:
+            rev = e.get("revision")
+            if type(rev) is not int or rev < 1:
+                bad_rev = True
+            else:
+                ev_rev = rev
+                numbered.append(rev)
+        if action in {"submit", "return", "accept"}:
+            if _ref_tuples(e.get("evidence_refs"), tenant) is None:
+                _append_unique(fails, f"lifecycle_evidence_refs_invalid:{aid}")
+        elif "evidence_refs" in e and e["evidence_refs"] is not None:
+            if _ref_tuples(e["evidence_refs"], tenant, allow_empty=True) is None:
+                _append_unique(fails, f"lifecycle_evidence_refs_invalid:{aid}")
+        next_state = None
+        if terminal:
+            _append_unique(fails, f"lifecycle_transition_invalid:{aid}")
+        elif action == "recover_input_recipient":
+            rec = e.get("recipient_recovery")
+            resolution = rec.get("resolution") if isinstance(rec, dict) else None
+            if assignee_kind == "human" or state != "waiting_for_input" or resolution not in {"retry_persona", "operator_input"}:
+                _append_unique(fails, f"lifecycle_transition_invalid:{aid}")
+            else:
+                next_state = "in_progress" if resolution == "retry_persona" else "waiting_for_input"
+        elif action in _LIFECYCLE_ALLOWED:
+            allowed_from, target_state = _LIFECYCLE_ALLOWED[action]
+            if state not in allowed_from:
+                _append_unique(fails, f"lifecycle_transition_invalid:{aid}")
+            else:
+                next_state = target_state
+        else:
+            _append_unique(fails, f"lifecycle_transition_invalid:{aid}")
+        if next_state is not None:
+            if "from_action_state" in e and e["from_action_state"] is not None and e["from_action_state"] != state:
+                _append_unique(fails, f"lifecycle_transition_invalid:{aid}")
+            if "to_action_state" in e and e["to_action_state"] is not None and e["to_action_state"] != next_state:
+                _append_unique(fails, f"lifecycle_transition_invalid:{aid}")
+            state = next_state
+            if action in {"accept", "retire_duplicate"}:
+                terminal = True
+        if action == "submit":
+            if not e.get("transitioned_by") or e.get("accountable_owner") != owner:
+                _append_unique(fails, f"lifecycle_submit_unbound:{aid}")
+            pending_submit = e
+        if action in {"return", "accept"}:
+            dec = e.get("review_decision")
+            if action == "return" and dec is None:
+                if unavailable is not None and assignee_kind != "persona":
+                    _append_unique(unavailable, f"Research:lifecycle_history.return.review_decision:{aid}")
+            else:
+                verifier = e.get("transitioned_by")
+                if (not isinstance(dec, dict)
+                        or dec.get("decision") != action
+                        or pending_submit is None
+                        or type(dec.get("submission_revision")) is not int
+                        or dec["submission_revision"] != pending_submit.get("revision")
+                        or (type(ev_rev) is int and dec["submission_revision"] != ev_rev - 1)
+                        or not verifier
+                        or dec.get("reviewed_by") != verifier
+                        or verifier in {owner, pending_submit.get("transitioned_by")}
+                        or not isinstance(dec.get("reason"), str) or not dec["reason"].strip()
+                        or not isinstance(dec.get("review_source"), str) or not dec["review_source"].strip()
+                        or not _refs_match(pending_submit.get("evidence_refs"), e.get("evidence_refs"), tenant)):
+                    _append_unique(fails, f"lifecycle_review_unbound:{aid}")
+            if isinstance(dec, dict) and "reviewed_at" in dec and dec["reviewed_at"] is not None:
+                rev_ts = _time(dec["reviewed_at"])
+                if rev_ts is None or (ev_ts is not None and rev_ts != ev_ts):
+                    _append_unique(fails, f"lifecycle_timestamp_order_invalid:{aid}")
+                elif ev_ts is None:
+                    if prev_ts is not None and rev_ts < prev_ts:
+                        _append_unique(fails, f"lifecycle_timestamp_order_invalid:{aid}")
+                    else:
+                        prev_ts = rev_ts
+            pending_submit = None
+            last_review = e
+        elif "review_decision" in e and e["review_decision"] is not None:
+            if (last_review is None or last_review.get("action") != "return"
+                    or not isinstance(last_review.get("review_decision"), dict)
+                    or e["review_decision"] != last_review["review_decision"]):
+                _append_unique(fails, f"lifecycle_review_unbound:{aid}")
+        if action == "provide_input":
+            last_human_input = e.get("human_input")
+        elif "human_input" in e and e["human_input"] is not None:
+            if last_human_input is None or not _human_input_matches(e["human_input"], last_human_input, tenant):
+                _append_unique(fails, f"human_input_projection_mismatch:{aid}")
+    if bad_rev or (numbered and (
+        numbered != list(range(1, len(numbered) + 1))
+        or type(ticket_rev) is not int
+        or ticket_rev != numbered[-1]
+    )):
+        _append_unique(fails, f"lifecycle_revision_unbound:{aid}")
+    if t.get("action_state") != state:
+        _append_unique(fails, f"lifecycle_final_state_mismatch:{aid}")
+    if t.get("status") is not None:
+        expected_closed = state in {"accepted", "superseded"}
+        if (t["status"] == "closed") != expected_closed:
+            _append_unique(fails, f"lifecycle_final_state_mismatch:{aid}")
+    if last_review is None:
+        if t.get("review_decision") is not None:
+            _append_unique(fails, f"lifecycle_review_unbound:{aid}")
+    elif isinstance(last_review.get("review_decision"), dict):
+        if t.get("review_decision") != last_review["review_decision"]:
+            _append_unique(fails, f"lifecycle_review_unbound:{aid}")
+
+
+def _projection_refs_ok(raw_refs, tenant):
+    if raw_refs is None:
+        return True
+    if not isinstance(raw_refs, list):
+        return False
+    seen = set()
+    for r in raw_refs:
+        if not isinstance(r, dict):
+            return False
+        if "tenant_id" in r and r["tenant_id"] != tenant:
+            return False
+        kind = r.get("kind")
+        if kind in {"research_note", "research_artifact"}:
+            rid, chk = r.get("artifact_id"), r.get("checksum")
+            if not isinstance(rid, str) or not rid or not isinstance(chk, str) or not chk:
+                return False
+            key = (kind, rid)
+        elif kind == "meeting_case_item":
+            key = (kind, r.get("artifact_id"), r.get("meeting_id"), r.get("case_file_id"))
+        elif kind is not None or r.get("artifact_id") is not None:
+            key = (kind, r.get("artifact_id"), r.get("checksum"), r.get("meeting_id"), r.get("case_file_id"), r.get("source_id"))
+        else:
+            key = _digest(r)
+        if key in seen:
+            return False
+        seen.add(key)
+    return True
+
+
+def _latest_action_revision(ticket, action):
+    return max(
+        (e["revision"] for e in _rows(ticket.get("lifecycle_history"))
+         if e.get("action") == action and type(e.get("revision")) is int),
+        default=None,
+    )
+
+
+def _evidence(ticket, refs, actor, fails, unavailable, fetch, *,
+              expected_revision=None, expected_action=None, require_current=False):
     aid, tenant = ticket["ticket_id"], ticket.get("tenant_id")
     if not isinstance(refs, list) or not 1 <= len(refs) <= 8 or len(_rows(refs)) != len(refs) or not actor:
         fails.append(f"evidence_or_actor_missing:{aid}")
-        return
+        return "unresolved", []
+    if require_current or expected_action not in {"submit", "provide_input"} or type(expected_revision) is not int:
+        is_current = True
+    else:
+        latest = _latest_action_revision(ticket, expected_action)
+        is_current = (latest is not None and expected_revision == latest)
     notes = {n.get("note_id"): n for n in _rows(ticket.get("evidence_notes"))}
+    has_historical_receipts = "historical_evidence_receipts" in ticket
+    raw_receipts = ticket.get("historical_evidence_receipts")
+    used_historical_receipt = False
+    used_current_note = False
+    used_owner_artifact = False
+    verified_ids = []
+    seen_refs = set()
     for ref in _rows(refs):
         rid, kind = ref.get("artifact_id"), ref.get("kind")
         if not rid or kind not in {"research_note", "research_artifact"} or ref.get("tenant_id") != tenant:
             fails.append(f"evidence_not_owner_artifact:{aid}")
             continue
+        ref_key = (kind, rid, ref.get("checksum"), ref.get("tenant_id"))
+        if ref_key in seen_refs:
+            fails.append(f"evidence_unresolved:{aid}:{rid}")
+            continue
+        seen_refs.add(ref_key)
         if kind == "research_note":
+            if not is_current and has_historical_receipts:
+                if not isinstance(raw_receipts, list):
+                    fails.append(f"evidence_unresolved:{aid}:{rid}")
+                    continue
+                by_id = [r for r in _rows(raw_receipts) if r.get("note_id") == rid]
+                if not by_id:
+                    unavailable.append(f"Research:evidence_notes:{aid}:{rid}")
+                    continue
+                matched = [
+                    r for r in by_id
+                    if type(r.get("revision")) is int
+                    and r["revision"] == expected_revision
+                    and r.get("action") == expected_action
+                ]
+                if len(matched) != 1:
+                    fails.append(f"evidence_unresolved:{aid}:{rid}")
+                    continue
+                rec = matched[0]
+                src_digest = rec.get("source_refs_digest")
+                src_count = rec.get("source_refs_count")
+                valid = (
+                    rec.get("current") is False
+                    and rec.get("tenant_id") == tenant
+                    and rec.get("ticket_id") == aid
+                    and rec.get("actor_id") == actor
+                    and _is_sha256(ref.get("checksum"))
+                    and rec.get("checksum") == ref["checksum"]
+                    and rec.get("digest_verified") is True
+                    and rec.get("body_present") is True
+                    and type(rec.get("body_bytes")) is int
+                    and rec["body_bytes"] > 0
+                    and "body" not in rec
+                    and "title" not in rec
+                    and "source_refs" not in rec
+                    and type(src_count) is int
+                    and 0 <= src_count <= 8
+                    and _is_sha256(src_digest)
+                )
+                if not valid:
+                    fails.append(f"evidence_unresolved:{aid}:{rid}")
+                else:
+                    used_historical_receipt = True
+                    verified_ids.append(rid)
+                continue
             note = notes.get(rid)
             if not note:
                 unavailable.append(f"Research:evidence_notes:{aid}:{rid}")
@@ -180,7 +696,13 @@ def _evidence(ticket, refs, actor, fails, unavailable, fetch):
                     or not ref.get("checksum") or _digest(payload) != ref["checksum"]
                     or note.get("checksum") != ref["checksum"]):
                 fails.append(f"evidence_unresolved:{aid}:{rid}")
+            else:
+                used_current_note = True
+                verified_ids.append(rid)
         else:
+            if fetch is None:
+                unavailable.append(f"Research:artifact:{aid}:{rid}:read_unavailable")
+                continue
             artifact, err = read(fetch, "/api/v1/research/artifacts/" + quote(str(rid), safe=""))
             if err:
                 unavailable.append(f"Research:artifact:{aid}:{rid}:{err}")
@@ -188,6 +710,18 @@ def _evidence(ticket, refs, actor, fails, unavailable, fetch):
                   or not ref.get("checksum") or artifact.get("checksum") != ref["checksum"]
                   or not any(artifact.get(k) for k in ("summary", "result", "metrics"))):
                 fails.append(f"evidence_unresolved:{aid}:{rid}")
+            else:
+                used_owner_artifact = True
+                verified_ids.append(rid)
+    if used_historical_receipt:
+        proof_scope = "historical_owner_receipt_metadata_only"
+    elif used_current_note:
+        proof_scope = "current_body_digest"
+    elif used_owner_artifact:
+        proof_scope = "owner_artifact_readback"
+    else:
+        proof_scope = "unresolved"
+    return proof_scope, verified_ids
 
 
 def check_ticket(action, t, meeting, scope, fetch, unavailable):
@@ -230,15 +764,22 @@ def check_ticket(action, t, meeting, scope, fetch, unavailable):
     summary = {"ticket_id": aid, "state": state, "owner": t.get("owner"),
                "assignee_kind": origin.get("assignee_kind"), "revision": t.get("revision"),
                "submitted": bool(_event(t, "submit")), "accepted": state == "accepted"}
+    _check_lifecycle_history(t, fails, unavailable)
     if state in EVIDENCE_STATES:
         submit = _event(t, "submit")
         actor = submit.get("transitioned_by")
         summary["submitter"] = actor
         if not actor or submit.get("accountable_owner") != t.get("owner"):
             fails.append(f"submitter_missing_or_unbound:{aid}")
-        if _refs(submit.get("evidence_refs")) != _refs(t.get("evidence_refs")):
+        if not _refs_match(submit.get("evidence_refs"), t.get("evidence_refs"), t.get("tenant_id")):
             fails.append(f"submission_evidence_mismatch:{aid}")
-        _evidence(t, t.get("evidence_refs"), actor, fails, unavailable, fetch)
+        _evidence(t, t.get("evidence_refs"), actor, fails, unavailable, fetch,
+                  expected_revision=submit.get("revision"), expected_action="submit", require_current=True)
+        if origin.get("assignee_kind") != "persona":
+            for ev in _rows(t.get("lifecycle_history")):
+                if ev.get("action") == "submit" and ev.get("revision") != submit.get("revision"):
+                    _evidence(t, ev.get("evidence_refs"), ev.get("transitioned_by"), fails, unavailable, fetch,
+                              expected_revision=ev.get("revision"), expected_action="submit")
         if state in {"accepted", "returned"}:
             review = _event(t, "accept" if state == "accepted" else "return")
             decision = t.get("review_decision") or {}
@@ -246,11 +787,12 @@ def check_ticket(action, t, meeting, scope, fetch, unavailable):
             summary["verifier"] = verifier
             if not verifier or verifier != decision.get("reviewed_by"):
                 fails.append(f"verifier_missing:{aid}")
-            if verifier and verifier == actor:
+            if verifier and verifier in {actor, t.get("owner")}:
                 fails.append(f"submitter_is_verifier:{aid}")
             if (not decision.get("reason") or not decision.get("review_source")
                     or review.get("review_decision") != decision
-                    or decision.get("submission_revision") != submit.get("revision")):
+                    or decision.get("submission_revision") != submit.get("revision")
+                    or not _refs_match(review.get("evidence_refs"), submit.get("evidence_refs"), t.get("tenant_id"))):
                 fails.append(f"review_receipt_unbound:{aid}")
     return summary, fails
 
@@ -329,7 +871,7 @@ def check_next_meeting(tickets, m1, m2, unavailable, fetch):
            or (p.get("owner_query") or {}).get("meeting_type", _series(m2)[0]) != _series(m2)[0]
            for p in pages.values()):
         fails.append("m2_owner_query_wrong_series")
-    presented, answered = [], []
+    presented, answered, reviewed_revisions = [], [], []
     for t in tickets:
         aid = t["ticket_id"]
         snap = prior.get(aid)
@@ -341,38 +883,135 @@ def check_next_meeting(tickets, m1, m2, unavailable, fetch):
             continue
         # action_snapshot intentionally omits type/subject; the stable series is
         # bound by M2's recorded owner queries and this canonical M1 ticket.
-        if snap.get("meeting_id") != mid or snap.get("owner") != t.get("owner"):
+        events = _rows(t.get("lifecycle_history"))
+        snap_rev = snap.get("revision")
+        if (snap.get("meeting_id") != mid or snap.get("owner") != t.get("owner")
+                or ("ticket_id" in snap and snap.get("ticket_id") != aid)
+                or ("acceptance_criterion" in snap
+                    and snap.get("acceptance_criterion") != (t.get("meeting_action") or {}).get("acceptance_criterion"))):
             fails.append(f"prior_action_wrong_origin:{aid}")
+        if "review_decision" in snap and snap["review_decision"] is not None:
+            expected_dec = _expected_review_decision_at(events, snap_rev, snap.get("state"))
+            if expected_dec is None or snap["review_decision"] != expected_dec:
+                _append_unique(fails, f"prior_action_wrong_origin:{aid}")
+        if "human_input" in snap and snap["human_input"] is not None:
+            prior_inputs = (
+                [e for e in events if e.get("action") == "provide_input"
+                 and type(e.get("revision")) is int and e["revision"] <= snap_rev]
+                if type(snap_rev) is int else []
+            )
+            expected_hi = max(prior_inputs, key=lambda e: e["revision"]).get("human_input") if prior_inputs else None
+            if expected_hi is None or not _human_input_matches(snap["human_input"], expected_hi, t.get("tenant_id")):
+                _append_unique(fails, f"prior_action_wrong_origin:{aid}")
         presented.append(aid)
         if snap.get("state") in EVIDENCE_STATES:
-            history = [e for e in _rows(t.get("lifecycle_history")) if e.get("action") == "submit"
-                       and _refs(e.get("evidence_refs")) == _refs(snap.get("evidence_refs"))
-                       and isinstance(e.get("revision"), int) and e["revision"] <= snap.get("revision", -1)]
+            submit_event = None
+            if type(snap_rev) is int and snap_rev >= 1:
+                if snap.get("state") == "submitted":
+                    submits = [
+                        e for e in events
+                        if e.get("action") == "submit"
+                        and type(e.get("revision")) is int
+                        and e["revision"] == snap_rev
+                    ]
+                    if len(submits) == 1:
+                        submit_event = submits[0]
+                else:
+                    target_action = "accept" if snap.get("state") == "accepted" else "return"
+                    reviews_at_rev = [
+                        e for e in events
+                        if e.get("action") == target_action
+                        and type(e.get("revision")) is int
+                        and e["revision"] == snap_rev
+                    ]
+                    if len(reviews_at_rev) == 1:
+                        sub_rev = (reviews_at_rev[0].get("review_decision") or {}).get("submission_revision")
+                        if type(sub_rev) is int and 1 <= sub_rev < snap_rev:
+                            submits = [
+                                e for e in events
+                                if e.get("action") == "submit"
+                                and type(e.get("revision")) is int
+                                and e["revision"] == sub_rev
+                            ]
+                            if (len(submits) == 1
+                                    and _refs_match(reviews_at_rev[0].get("evidence_refs"),
+                                                    submits[0].get("evidence_refs"), t.get("tenant_id"))):
+                                submit_event = submits[0]
             if snap.get("evidence_omitted") or not snap.get("evidence_available"):
                 unavailable.append(f"Consultation:prior_actions.evidence_available:{aid}")
-            if not history or not snap.get("evidence_refs"):
+            if (not submit_event or not snap.get("evidence_refs")
+                    or not _refs_match(submit_event.get("evidence_refs"), snap.get("evidence_refs"), t.get("tenant_id"))
+                    or submit_event.get("accountable_owner") != t.get("owner")):
                 fails.append(f"submitted_evidence_not_presented:{aid}")
             else:
-                submitted_at = _time(history[-1].get("transitioned_at"))
+                submitted_at = _time(submit_event.get("transitioned_at"))
                 if not submitted_at:
                     unavailable.append(f"Research:lifecycle_history.submit.transitioned_at:{aid}")
                 elif _time(m2.get("created_at")) and submitted_at > _time(m2.get("created_at")):
                     fails.append(f"m2_snapshot_from_future:{aid}")
-                _evidence(t, snap["evidence_refs"], history[-1].get("transitioned_by"), fails, unavailable, fetch)
+                proof_scope, verified_ids = _evidence(
+                    t, snap["evidence_refs"], submit_event.get("transitioned_by"), fails, unavailable, fetch,
+                    expected_revision=submit_event["revision"], expected_action="submit",
+                )
+                latest_submit = _latest_action_revision(t, "submit")
+                rev_scope = (
+                    "current"
+                    if latest_submit is not None and submit_event["revision"] == latest_submit
+                    else "historical"
+                )
+                reviewed_revisions.append({
+                    "ticket_id": aid,
+                    "snapshot_revision": snap_rev,
+                    "submission_revision": submit_event["revision"],
+                    "scope": rev_scope,
+                    "proof_scope": proof_scope,
+                    "verified_artifact_ids": verified_ids,
+                })
             review = reviews.get(aid)
             if review:
-                if not review.get("reason") or review.get("decision") not in {"accept", "return"}:
+                criterion = (t.get("meeting_action") or {}).get("acceptance_criterion")
+                review_bad = (
+                    not isinstance(review.get("reason"), str) or not review["reason"].strip()
+                    or review.get("decision") not in {"accept", "return"}
+                    or ("ticket_id" in review and review.get("ticket_id") != aid)
+                    or ("submitted_revision" in review and (
+                        type(review.get("submitted_revision")) is not int
+                        or review["submitted_revision"] != snap_rev
+                        or (submit_event is not None and review["submitted_revision"] != submit_event.get("revision"))
+                    ))
+                    or ("evidence_refs" in review and (
+                        not _refs_match(review.get("evidence_refs"), snap.get("evidence_refs"), t.get("tenant_id"))
+                        or (submit_event is not None
+                            and not _refs_match(review.get("evidence_refs"), submit_event.get("evidence_refs"), t.get("tenant_id")))
+                    ))
+                    or ("acceptance_criterion" in review and (
+                        not isinstance(review.get("acceptance_criterion"), str)
+                        or not review["acceptance_criterion"].strip()
+                        or review["acceptance_criterion"] != criterion
+                        or ("acceptance_criterion" in snap and review["acceptance_criterion"] != snap.get("acceptance_criterion"))
+                    ))
+                )
+                if review_bad:
                     fails.append(f"m2_review_invalid:{aid}")
-                if not any((e.get("review_decision") or {}).get("review_source") == m2id
+                if not any(e.get("action") == review.get("decision")
+                           and (e.get("review_decision") or {}).get("review_source") == m2id
                            and (e.get("review_decision") or {}).get("decision") == review.get("decision")
                            and (e.get("review_decision") or {}).get("reason") == review.get("reason")
                            and (e.get("review_decision") or {}).get("submission_revision") == snap.get("revision")
+                           and (submit_event is None
+                                or (e.get("review_decision") or {}).get("submission_revision") == submit_event.get("revision"))
+                           and _refs_match(e.get("evidence_refs"), snap.get("evidence_refs"), t.get("tenant_id"))
+                           and e.get("transitioned_by") not in {None, "", t.get("owner"),
+                                                                (submit_event or {}).get("transitioned_by")}
+                           and (e.get("review_decision") or {}).get("reviewed_by") == e.get("transitioned_by")
                            for e in _rows(t.get("lifecycle_history"))):
                     fails.append(f"m2_review_not_recorded:{aid}")
             if not review and aid not in citations:
                 fails.append(f"decision_neither_reviews_nor_cites:{aid}")
             else:
                 answered.append(aid)
+        elif aid in reviews:
+            fails.append(f"m2_review_invalid:{aid}")
     if any(p.get("meeting_id") == m2id for p in prior.values()):
         fails.append("prior_actions_include_current_meeting")
     # A valid return does not excuse issuing that same owner identity as new
@@ -410,47 +1049,197 @@ def check_next_meeting(tickets, m1, m2, unavailable, fetch):
         elif collision:
             fails.append(f"m2_new_action_reuses_original_ticket:{aid}:{source}")
         fails.extend(errors)
-    return {"presented": presented, "decision_answered": answered, "new_work": new_work}, fails
+    return {"presented": presented, "decision_answered": answered, "new_work": new_work,
+            "reviewed_revisions": reviewed_revisions}, fails
 
 
 def _human_observed(t, fails, unavailable, fetch):
-    if (t.get("meeting_action") or {}).get("assignee_kind") == "human":
-        return bool(_event(t, "submit"))
+    is_human_assignee = (t.get("meeting_action") or {}).get("assignee_kind") == "human"
     events = _rows(t.get("lifecycle_history"))
-    for i, request in enumerate(events):
-        if request.get("action") != "request_input":
-            continue
-        req = request.get("input_request") or {}
-        # A recovery is neither a human response nor a review. Use its effective
-        # recipient only for the same original request; retain the old event.
-        recovery = next((e for e in events[i + 1:] if e.get("action") in
-                         {"request_input", "recover_input_recipient"}), {})
-        if recovery.get("action") == "recover_input_recipient":
-            if (recovery.get("recipient_recovery") or {}).get("resolution") == "retry_persona":
+    aid = t["ticket_id"]
+    owner = t.get("owner")
+    internal_actors = {"consultation-svc", "persona-pool-cycle", owner}
+    fails_start, unavail_start = len(fails), len(unavailable)
+    _check_lifecycle_history(t, fails)
+    observed = False
+    open_request = None
+    last_action_rev = 0
+    last_provide_rev = 0
+    last_provide = None
+    ticket_rev = t.get("revision")
+
+    for idx, event in enumerate(events):
+        action = event.get("action")
+        if action == "request_input":
+            if open_request is not None:
+                fails.append(f"human_request_unanswered:{aid}")
+            req_rev = event.get("revision")
+            rev_ok = (
+                type(req_rev) is int
+                and req_rev >= 1
+                and req_rev > last_action_rev
+                and (type(ticket_rev) is not int or req_rev <= ticket_rev)
+            )
+            if not rev_ok:
+                fails.append(f"human_input_revision_unbound:{aid}")
+            else:
+                last_action_rev = req_rev
+            req = event.get("input_request")
+            req_ok = isinstance(req, dict) and bool(req.get("human_actor_id")) and bool(req.get("reason"))
+            if not req_ok:
+                fails.append(f"human_request_unbound:{aid}")
+            open_request = {
+                "req": req if isinstance(req, dict) else {},
+                "eff_rev": req_rev if rev_ok else None,
+                "recovered": False,
+                "valid": rev_ok and req_ok,
+            }
+        elif action == "recover_input_recipient":
+            if open_request is None or open_request["recovered"]:
+                fails.append(f"human_recovery_unbound:{aid}")
                 continue
-            req = recovery.get("input_request") or {}
-        human = req.get("human_actor_id")
-        if not human or not req.get("reason"):
-            fails.append(f"human_request_unbound:{t['ticket_id']}")
-            continue
-        for j in range(i + 1, len(events)):
-            event = events[j]
-            if event.get("action") == "request_input":
-                break
-            if event.get("action") != "provide_input":
+            open_request["recovered"] = True
+            rev_ok = True
+            if "revision" in event and event["revision"] is not None:
+                ev_rev = event["revision"]
+                eff_rev = open_request["eff_rev"]
+                rev_ok = (
+                    type(ev_rev) is int
+                    and ev_rev >= 1
+                    and ev_rev > last_action_rev
+                    and (eff_rev is None or ev_rev > eff_rev)
+                    and (type(ticket_rev) is not int or ev_rev <= ticket_rev)
+                )
+                if not rev_ok:
+                    fails.append(f"human_input_revision_unbound:{aid}")
+                    open_request["valid"] = False
+                else:
+                    open_request["eff_rev"] = ev_rev
+                    last_action_rev = ev_rev
+            rec = event.get("recipient_recovery")
+            resolution = rec.get("resolution") if isinstance(rec, dict) else None
+            former = open_request["req"].get("human_actor_id")
+            actor_bad = (
+                event.get("transitioned_by") is not None
+                and (not event.get("transitioned_by") or event.get("transitioned_by") in internal_actors)
+            )
+            from_bad = (
+                isinstance(rec, dict)
+                and rec.get("from_actor") is not None
+                and rec.get("from_actor") != former
+            )
+            if (
+                is_human_assignee
+                or resolution not in {"retry_persona", "operator_input"}
+                or former not in internal_actors
+                or actor_bad
+                or from_bad
+            ):
+                fails.append(f"human_recovery_unbound:{aid}")
+                open_request["valid"] = False
+                if resolution == "retry_persona":
+                    open_request = None
                 continue
-            supplied = event.get("human_input") or {}
+            if resolution == "retry_persona":
+                if rec.get("to_actor") is not None and rec.get("to_actor") != owner:
+                    fails.append(f"human_recovery_unbound:{aid}")
+                open_request = None
+                continue
+            new_req = event.get("input_request")
+            if (
+                not isinstance(new_req, dict)
+                or new_req.get("human_actor_id") != "operator"
+                or not new_req.get("reason")
+                or (rec.get("to_actor") is not None and rec.get("to_actor") != "operator")
+            ):
+                fails.append(f"human_recovery_unbound:{aid}")
+                open_request["valid"] = False
+                continue
+            open_request["req"] = new_req
+            open_request["valid"] = open_request["valid"] and rev_ok
+        elif action == "provide_input":
+            had_request = open_request is not None
+            req_valid = open_request["valid"] if had_request else False
+            eff_rev = open_request["eff_rev"] if had_request else None
+            human = open_request["req"].get("human_actor_id") if had_request else None
+            open_request = None
+            if not had_request:
+                fails.append(f"human_input_without_request:{aid}")
+            ev_rev = event.get("revision")
+            rev_ok = (
+                type(ev_rev) is int
+                and ev_rev >= 1
+                and ev_rev > last_provide_rev
+                and ev_rev > last_action_rev
+                and (eff_rev is None or ev_rev > eff_rev)
+                and (type(ticket_rev) is not int or ev_rev <= ticket_rev)
+            )
+            if not rev_ok:
+                fails.append(f"human_input_revision_unbound:{aid}")
+            else:
+                last_provide_rev = ev_rev
+                last_action_rev = ev_rev
+            supplied = event.get("human_input")
             provider = event.get("transitioned_by")
-            if (not provider or supplied.get("provided_by") != provider
-                    or (human != "operator" and provider != human)
-                    or provider in {"consultation-svc", "persona-pool-cycle", t.get("owner")}):
-                fails.append(f"human_input_actor_mismatch:{t['ticket_id']}")
-                continue
-            _evidence(t, supplied.get("evidence_refs"), provider, fails, unavailable, fetch)
-            if any(e.get("action") == "submit" and e.get("accountable_owner") == t.get("owner")
-                   for e in events[j + 1:]):
-                return True
-    return False
+            actor_ok = (
+                isinstance(supplied, dict)
+                and bool(provider)
+                and supplied.get("provided_by") == provider
+                and provider not in internal_actors
+                and (human is None or human == "operator" or provider == human)
+            )
+            if not actor_ok:
+                fails.append(f"human_input_actor_mismatch:{aid}")
+            last_provide = (ev_rev, provider, supplied)
+            if rev_ok and actor_ok:
+                fails_before, unavail_before = len(fails), len(unavailable)
+                _evidence(
+                    t, supplied.get("evidence_refs"), provider, fails, unavailable, fetch,
+                    expected_revision=ev_rev, expected_action="provide_input",
+                )
+                if (
+                    had_request
+                    and req_valid
+                    and len(fails) == fails_before
+                    and len(unavailable) == unavail_before
+                    and any(
+                        e.get("action") == "submit"
+                        and e.get("accountable_owner") == owner
+                        and type(e.get("revision")) is int
+                        and e["revision"] > ev_rev
+                        for e in events[idx + 1:]
+                    )
+                ):
+                    observed = True
+        elif action is not None:
+            if open_request is not None:
+                fails.append(f"human_request_unanswered:{aid}")
+                open_request = None
+            if type(event.get("revision")) is int:
+                if event["revision"] <= last_action_rev:
+                    _append_unique(fails, f"human_input_revision_unbound:{aid}")
+                else:
+                    last_action_rev = event["revision"]
+
+    if open_request is not None and t.get("action_state") != "waiting_for_input":
+        fails.append(f"human_request_unanswered:{aid}")
+
+    current_human = t.get("human_input")
+    if current_human is not None:
+        proj_ok = False
+        if last_provide is not None and isinstance(current_human, dict):
+            _last_rev, last_actor, last_supplied = last_provide
+            proj_ok = (
+                current_human.get("provided_by") == last_actor
+                and _human_input_matches(current_human, last_supplied, t.get("tenant_id"))
+            )
+        if not proj_ok:
+            fails.append(f"human_input_projection_mismatch:{aid}")
+
+    if is_human_assignee and bool(_event(t, "submit")):
+        observed = True
+
+    return observed and len(fails) == fails_start and len(unavailable) == unavail_start
 
 
 def check_pending_recipient(t, fetch, fails, unavailable):
@@ -506,7 +1295,8 @@ def _cycles(fetch, packet_ids, tickets, scope, fails, unavailable):
             if not assigned:
                 continue
             if (assigned.get("owner") != owner or assigned.get("meeting_id") != t["meeting_action"]["meeting_id"]
-                    or (assigned.get("meeting_type"), assigned.get("subject_ref")) != scope[1:]):
+                    or (assigned.get("meeting_type"), assigned.get("subject_ref")) != scope[1:]
+                    or not _projection_refs_ok(assigned.get("evidence_refs"), scope[0])):
                 fails.append(f"cycle_assignment_mismatch:{aid}")
                 continue
             decisions = [d for d in _rows(cycle.get("decisions")) if d.get("kind") == "meeting_action"
@@ -552,9 +1342,18 @@ def _cycles(fetch, packet_ids, tickets, scope, fails, unavailable):
                         or result.get("run_id") != plan.get("run_id") or not plan.get("run_ref")
                         or result.get("run_ref") != plan.get("run_ref")
                         or event.get("revision") != command.get("expected_revision", -2) + 1
-                        or not event or _refs(event.get("evidence_refs")) != _refs(result.get("evidence_refs"))):
+                        or not _submission_result_revision_ok(t, event, result, scope[0])
+                        or not event or not _refs_match(event.get("evidence_refs"), result.get("evidence_refs"),
+                                                        scope[0], left_require_tenant=True, right_require_tenant=False)):
                     fails.append(f"cycle_submission_unbound:{aid}")
                 else:
+                    plan_note = plan.get("note")
+                    if plan_note is not None and plan_note != {}:
+                        note_status, missing_nid = _verify_plan_note(t, event, result.get("evidence_refs"), plan_note)
+                        if note_status == "unavailable":
+                            _append_unique(unavailable, f"Research:evidence_notes:{aid}:{missing_nid}")
+                        elif note_status != "ok":
+                            _append_unique(fails, f"cycle_submission_unbound:{aid}")
                     submitted.add(aid)
                     submission_packets.setdefault(aid, set()).add(pid)
     return observed, submitted, packets, submission_packets
@@ -612,17 +1411,18 @@ def _result_use(packets, submission_packets, tickets, scope, m2, fails, unavaila
                 # Missing/open/withheld frozen inputs keep their existing M2
                 # pending/unavailable verdict; current acceptance cannot fill them.
                 continue
-            if (not submit or review.get("transitioned_by") == submit.get("transitioned_by")
+            if (not submit or review.get("transitioned_by") in {t.get("owner"), submit.get("transitioned_by")}
                     or not review.get("transitioned_by")
                     or decision.get("reviewed_by") != review.get("transitioned_by")
+                    or ("ticket_id" in snapshot and snapshot.get("ticket_id") != aid)
                     or decision.get("decision") != "accept" or not decision.get("reason")
                     or decision.get("submission_revision") != snapshot.get("revision")
-                    or _refs(snapshot.get("evidence_refs")) != _refs(submit.get("evidence_refs"))
+                    or not _refs_match(submit.get("evidence_refs"), snapshot.get("evidence_refs"), scope[0])
                     or row.get("review_decision") != decision or row.get("revision") != review.get("revision")
                     or row.get("review_status") != "accepted"
-                    or not _refs(row.get("evidence_refs"))
-                    or _refs(row.get("evidence_refs")) != _refs(submit.get("evidence_refs"))
-                    or _refs(review.get("evidence_refs")) != _refs(submit.get("evidence_refs"))
+                    or not _refs_match(submit.get("evidence_refs"), row.get("evidence_refs"), scope[0],
+                                       left_require_tenant=True, right_require_tenant=False)
+                    or not _refs_match(submit.get("evidence_refs"), review.get("evidence_refs"), scope[0])
                     or any(row.get(k) != t["meeting_action"].get(k) for k in ("deliverable", "acceptance_criterion"))):
                 fails.append(f"result_review_or_evidence_unbound:{aid}:{pid}")
                 continue
@@ -671,7 +1471,7 @@ def _result_use(packets, submission_packets, tickets, scope, m2, fails, unavaila
     return outcomes
 
 
-def check_return_feedback(packets, submission_packets, tickets, scope, fails, unavailable):
+def check_return_feedback(packets, submission_packets, tickets, scope, fails, unavailable, fetch=None):
     """Conditionally join each real return to Observe, its cited public case and receipt.
 
     Public cases intentionally omit subject_fields. Validate correction contents
@@ -693,17 +1493,23 @@ def check_return_feedback(packets, submission_packets, tickets, scope, fails, un
                              else "not_applicable", "returns": []})
             continue
         outcome = {"ticket_id": aid, "status": "pending", "returns": []}
-        for returned in returns:
+        for returned_idx, returned in enumerate(events):
+            if returned.get("action") != "return":
+                continue
             rev, review = returned.get("revision"), returned.get("review_decision") or {}
             item = {"returned_revision": rev, "status": "pending", "seen_packets": [], "resubmitted_packets": []}
             outcome["returns"].append(item)
-            prior = next((e for e in events if e.get("action") == "submit"
-                          and e.get("revision") == review.get("submission_revision")), {})
+            prior_idx, prior = next(
+                ((i, e) for i, e in enumerate(events)
+                 if e.get("action") == "submit" and e.get("revision") == review.get("submission_revision")),
+                (None, {}),
+            )
             if not review:
                 unavailable.append(f"Research:lifecycle_history.return.review_decision:{aid}")
                 continue
             if (type(rev) is not int or type(review.get("submission_revision")) is not int
                     or review["submission_revision"] != rev - 1 or not prior
+                    or prior_idx is None or prior_idx >= returned_idx
                     or review.get("decision") != "return"
                     or any(not isinstance(review.get(k), str) or not review[k].strip() or len(review[k]) > cap
                            for k, cap in (("reason", 2000), ("review_source", 256),
@@ -711,13 +1517,16 @@ def check_return_feedback(packets, submission_packets, tickets, scope, fails, un
                     or review.get("reviewed_by") != returned.get("transitioned_by")
                     or review.get("reviewed_by") in {owner, prior.get("transitioned_by")}
                     or prior.get("accountable_owner") != owner
-                    or not _refs(prior.get("evidence_refs"))
-                    or _refs(returned.get("evidence_refs")) != _refs(prior.get("evidence_refs"))):
+                    or not _refs_match(prior.get("evidence_refs"), returned.get("evidence_refs"), scope[0])):
                 fails.append(f"return_review_unbound:{aid}:{rev}")
                 continue
-            # Research detail resolves only current notes, not historical bodies.
-            # Bind prior work through owner-recorded refs/checksums without adding
-            # a privileged historical read. The PG test checks the broker content.
+            prior_ts, ret_ts = _time(prior.get("transitioned_at")), _time(returned.get("transitioned_at"))
+            if not prior_ts or not ret_ts:
+                unavailable.append(f"Research:lifecycle_history.return_order:{aid}:{rev}")
+                continue
+            if ret_ts < prior_ts:
+                fails.append(f"return_review_unbound:{aid}:{rev}")
+                continue
             refs = prior.get("evidence_refs")
             if (not isinstance(refs, list) or not 1 <= len(refs) <= 8 or len(_rows(refs)) != len(refs)
                     or any(r.get("kind") not in {"research_note", "research_artifact"}
@@ -725,12 +1534,14 @@ def check_return_feedback(packets, submission_packets, tickets, scope, fails, un
                            or r.get("tenant_id") != scope[0] for r in _rows(refs))):
                 fails.append(f"return_prior_evidence_unbound:{aid}:{rev}")
                 continue
+            _evidence(t, refs, prior.get("transitioned_by"), fails, unavailable, fetch,
+                      expected_revision=prior.get("revision"), expected_action="submit")
             # The correction remains current across owner start and assigned
             # human input. Bind every intervening owner snapshot, stopping at
             # the first new submission/review; a later return is another loop.
             active = {rev: returned}
             corrected = {}
-            for event in events[events.index(returned) + 1:]:
+            for event in events[returned_idx + 1:]:
                 if event.get("action") == "submit":
                     corrected = event
                     break
@@ -774,7 +1585,7 @@ def check_return_feedback(packets, submission_packets, tickets, scope, fails, un
                         or not _time(event.get("transitioned_at")) or not _time(previous_event.get("transitioned_at"))
                         or _time(event["transitioned_at"]) < _time(previous_event["transitioned_at"])
                         or event.get("review_decision") != review
-                        or _refs(event.get("evidence_refs")) != _refs(refs)
+                        or not _refs_match(refs, event.get("evidence_refs"), scope[0])
                         or event.get("from_action_state") != previous_state
                         or event.get("to_action_state") != expected_state
                         or (action == "start" and previous_state != "returned")
@@ -783,6 +1594,11 @@ def check_return_feedback(packets, submission_packets, tickets, scope, fails, un
                     fails.append(f"return_transition_unbound:{aid}:{rev}")
                     break
                 active[event["revision"]] = event
+            if corrected:
+                corrected_ts = _time(corrected.get("transitioned_at"))
+                latest_ts = _time(active[max(active)].get("transitioned_at"))
+                if corrected_ts and latest_ts and corrected_ts < latest_ts:
+                    fails.append(f"return_transition_unbound:{aid}:{rev}")
             for pid, p in packets.items():
                 cycle = p.get("persona_cycle") or {}
                 obs = cycle.get("observe_bundle") or {}
@@ -820,7 +1636,8 @@ def check_return_feedback(packets, submission_packets, tickets, scope, fails, un
                         or not isinstance(previous_refs, list) or not 1 <= len(previous_refs) <= 8
                         or len(_rows(previous_refs)) != len(previous_refs)
                         or any(r.get("tenant_id", scope[0]) != scope[0] for r in _rows(previous_refs))
-                        or _refs(previous.get("evidence_refs")) != _refs(prior.get("evidence_refs"))
+                        or not _refs_match(prior.get("evidence_refs"), previous.get("evidence_refs"), scope[0],
+                                           left_require_tenant=True, right_require_tenant=False)
                         or _refs(row.get("evidence_refs")) & _refs(previous.get("evidence_refs"))):
                     if row.get("return_feedback_unavailable") or row.get("source_unavailable"):
                         unavailable.append(f"Persona:observe_bundle.return_feedback:{aid}:{pid}")
@@ -828,6 +1645,10 @@ def check_return_feedback(packets, submission_packets, tickets, scope, fails, un
                         fails.append(f"return_feedback_unbound:{aid}:{pid}")
                     continue
                 human_refs = (snapshot.get("human_input") or {}).get("evidence_refs")
+                if not _projection_refs_ok(row.get("evidence_refs"), scope[0]):
+                    fails.append(f"return_human_evidence_unbound:{aid}:{pid}" if human_refs
+                                 else f"return_feedback_unbound:{aid}:{pid}")
+                    continue
                 if human_refs and (row.get("human_input") is not True
                         or not _refs(human_refs) <= _refs(row.get("evidence_refs"))
                         or any(r.get("tenant_id", scope[0]) != scope[0] for r in _rows(row.get("evidence_refs")))):
@@ -931,16 +1752,17 @@ def check_return_feedback(packets, submission_packets, tickets, scope, fails, un
                                    for k in ("meeting_id", "meeting_type", "subject_ref", "deliverable", "acceptance_criterion"))
                             or assigned[0].get("state") != active[max(active)].get("to_action_state", "returned")
                             or _refs(assigned[0].get("evidence_refs")) & _refs(refs)
+                            or not _projection_refs_ok(assigned[0].get("evidence_refs"), scope[0])
                             or any(r.get("tenant_id", scope[0]) != scope[0] for r in _rows(assigned[0].get("evidence_refs")))
                             or not _refs((active[max(active)].get("human_input") or {}).get("evidence_refs"))
                                    <= _refs(assigned[0].get("evidence_refs"))
                             or command.get("expected_revision") != max(active)
                             or corrected.get("revision") != max(active) + 1
-                            or result.get("revision") != corrected.get("revision")
+                            or not _submission_result_revision_ok(t, corrected, result, scope[0])
                             or corrected.get("accountable_owner") != owner
                             or not started_at or not latest_at or not submitted_at
                             or started_at < latest_at or started_at > submitted_at
-                            or not _refs(corrected.get("evidence_refs"))
+                            or _ref_tuples(corrected.get("evidence_refs"), scope[0]) is None
                             or _refs(corrected.get("evidence_refs")) == _refs(prior.get("evidence_refs"))):
                         fails.append(f"return_corrected_receipt_unbound:{aid}:{pid}")
                         continue
@@ -956,7 +1778,7 @@ def check_return_feedback(packets, submission_packets, tickets, scope, fails, un
     return outcomes
 
 
-def check_return_sources(packets, tickets, feedback, fails):
+def check_return_sources(packets, tickets, feedback, fails, unavailable=None):
     """Observe availability separately from an owner-verified natural resubmission.
 
     Historical packets lack reviewer_sources: unknown is neither inaccessible
@@ -1002,16 +1824,33 @@ def check_return_sources(packets, tickets, feedback, fails):
                 for plan in _rows(cycle.get("meeting_action_attempts")):
                     if plan.get("ticket_id") != tid or (plan.get("result") or {}).get("status") != "submitted":
                         continue
-                    note = plan.get("note") or {}
-                    if not note:
+                    note = plan.get("note")
+                    if note is None or note == {}:
                         continue  # Historical packets did not expose a note/source selection.
-                    result_refs = _refs((plan.get("result") or {}).get("evidence_refs"))
-                    stored = next((n for n in _rows(t.get("evidence_notes"))
-                                   if ("research_note", n.get("note_id"), n.get("checksum")) in result_refs), {})
-                    selected = [r for r in _rows(note.get("source_refs")) if r.get("kind") == "meeting_case_item"]
-                    if (not stored or any(stored.get(k) != note.get(k) for k in ("title", "body", "source_refs"))
-                            or any(identity(r) not in approved for r in selected)):
-                        fails.append(f"return_source_note_unbound:{tid}:{pid}")
+                    command = plan.get("command") or {}
+                    submit_event = next(
+                        (e for e in _rows(t.get("lifecycle_history"))
+                         if e.get("action") == "submit"
+                         and e.get("idempotency_key") == command.get("idempotency_key")
+                         and e.get("transitioned_by") == "persona-pool-cycle"),
+                        {},
+                    )
+                    note_status, missing_nid = _verify_plan_note(
+                        t, submit_event, (plan.get("result") or {}).get("evidence_refs"),
+                        note, allow_historical_fallback=True,
+                    )
+                    selected = [
+                        r for r in _rows(note.get("source_refs"))
+                        if r.get("kind") == "meeting_case_item"
+                    ] if isinstance(note, dict) else []
+                    if note_status == "unavailable":
+                        if unavailable is not None and missing_nid:
+                            _append_unique(unavailable, f"Research:evidence_notes:{tid}:{missing_nid}")
+                        if any(identity(r) not in approved for r in selected):
+                            _append_unique(fails, f"return_source_note_unbound:{tid}:{pid}")
+                        continue
+                    if note_status != "ok" or any(identity(r) not in approved for r in selected):
+                        _append_unique(fails, f"return_source_note_unbound:{tid}:{pid}")
                         continue
                     if reviewer & {identity(r) for r in selected}:
                         item["resubmitted_packets"].append(pid)
@@ -1108,8 +1947,8 @@ def check_chain(fetch: Fetch, m1_id: str | None, m2_id: str | None, *, expected_
     report["cycles"], submitted, packets, submission_packets = _cycles(
         fetch, packet_ids, tickets, expected_scope, fails, unavailable)
     report["return_feedback"] = check_return_feedback(
-        packets, submission_packets, tickets, expected_scope, fails, unavailable)
-    report["return_sources"] = check_return_sources(packets, tickets, report["return_feedback"], fails)
+        packets, submission_packets, tickets, expected_scope, fails, unavailable, fetch=fetch)
+    report["return_sources"] = check_return_sources(packets, tickets, report["return_feedback"], fails, unavailable)
     for outcome in report["return_feedback"]:
         if outcome["status"] in {"pending", "seen"}:
             pending.append(f"persona_return_correction:{outcome['ticket_id']}:{outcome['status']}")

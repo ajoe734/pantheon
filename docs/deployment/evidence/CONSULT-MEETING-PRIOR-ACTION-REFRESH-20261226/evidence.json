@@ -1,0 +1,366 @@
+{
+  "task": "CONSULT-MEETING-PRIOR-ACTION-REFRESH-20261226",
+  "owner": "Antigravity",
+  "reviewer": "Codex2",
+  "register_class": "RC2 / WP2.3 W47 MT-1",
+  "delivery_state": "source_verified_pending_review",
+  "target_base": "origin/dev",
+  "review_round": 11,
+  "previous_review": {
+    "pr": 9408,
+    "reviewed_head": "0dde4f7dc1f33241d5d61d552dbece5ea51986ee",
+    "decision": "reopen",
+    "findings_resolved": [
+      "1. AC2 shared_action_context_byte_budget final status byte accounting (meeting_outputs.py:2210-2254): result['status'] stayed 'ok' (2 B) throughout Stage 1/2/3 size checks and only switched to 'degraded' (8 B, +6 B) or 'unavailable' (11 B, +3 B over 'degraded') at the end, allowing 524289/524294 B outputs (> 524288 B). Added _sync_degraded_status() and called it upon entering the degradation branch, immediately after both _isolate_overflow_item calls in Stage 2 and Stage 3 (so removing the last item accounts for the +3 B 'degraded'->'unavailable' delta before Stage 3's evidence.clear() check), and idempotently at the end. No budget relaxation, no extra queries, and legal <= 524288 B 'ok' and 524287/524288 B degraded ('returned' + 'submitted') responses are preserved while 524289/524294 B degrade 'returned' and keep 'submitted' at 270161 B."
+    ],
+    "prior_rounds_resolved": {
+      "round_10": "Added 3-stage progressive downgrade stripping nested source_evidence, updating source_status, preserving explicit refusal reasons and actionable submitted/named_original evidence, and simplified reviewed_pass_ended for degraded tail pages (reviewed head 0dde4f7dc1f33241d5d61d552dbece5ea51986ee reopened for +6 B final status byte accounting).",
+      "round_9": "Included final named_original and evidence_available flags in action_snapshot compaction without -1 B over-reservation on exact 8192 B success cases (reviewed head 4576c6cee3b94d17488bcec94c73178ff5e11047 reopened for 524288 B nested source_evidence).",
+      "round_8": "Reused normalized wire body + tenant_id with title.strip() only via action_assignment_body_size_bytes; fixed #9403 test fixture submitted_at; merged origin/dev de2b309fbc (0c5bc0f7f8 reopened for final-flag 8192 B check).",
+      "round_7": "Caught projection overflow in read_same_meeting_waited_ticket; added _action_ticket_downstream; added 16384 B pre-adoption/pre-POST checks preserving compliant siblings and saved receipts.",
+      "round_6": "Isolated per-ticket 8192 B projection overflow in _read_named_original and read_meeting_actions degraded unread_tickets while holding watermark.",
+      "round_5": "Omitted long prose before evidence_omitted=True at 8192 B, deep-copying caller dicts and keeping evidence_refs on immutable accepted tickets.",
+      "round_4": "Fixed watermark leak on evidence_omitted=True and exact frozen item_id matching across adoption, Round-2 wait, mixed rejection, and visible-refs helpers.",
+      "round_3": "Fixed sticky evidence_failed on source-verification ticket GET 403, separated refusal vs echo auth, updated GET upper bounds (30/40).",
+      "round_2": "Fixed PG16 v1->v6 resubmission test with HTTP 409 check, structured rejection provenance, completed_no_proposal outcome, and #9404 residual."
+    }
+  },
+  "hosted_readonly_baseline": {
+    "source": "read-only hosted receipts (no hosted mutation, deploy, or live model turn)",
+    "root_run_id": "51974486158",
+    "fe_commit": "de1ea94c0b7dcbcda800ab38ce8f4a586646fe8d",
+    "bff_commit": "f393f43e8122830e827b88e06913344cfa84309a",
+    "observed_json": {
+      "path": "/home/chloe_ong_dev_cctech_support_com/pantheon-acceptance-evidence/meeting-followthrough-20261130.1uo81kGt/check-20261226-PyhrFe70/observed.json",
+      "sha256": "0d22c11596176cf29863a6250d159e0d270226367a626a0c71e23b2f02d05bf5"
+    },
+    "series_json": {
+      "path": "/home/chloe_ong_dev_cctech_support_com/pantheon-acceptance-evidence/meeting-followthrough-20261130.1uo81kGt/check-20261226-PyhrFe70/series.json",
+      "sha256": "7fd2c11ecdd32963758a032364f3d107b8073ac3e4f7799f0d73c2a8b0de71f6"
+    },
+    "observed_defects": [
+      "Qinghe W51 mtg-af8a300563933a45 persisted scan.completed_lanes=['reviewed','submitted'] while outstanding had has_more=true; W52 mtg-05a365700d8857c0 skipped submitted and missed rt-action-978778a2e816de5292558b64c31fb79e v5 (submitted 2026-12-22T10:03:25Z), returning status=ok with all 3 lanes returned=0.",
+      "Chengchuan W51 mtg-859ee9b6ebebe335 skipped outstanding (returned) while submitted had another page.",
+      "Four open tickets (rt-action-02c80692d05b699eefcffe7e2a8ee4dc, rt-action-b3e25109423851684165670a92f1b1ee, rt-action-38669f98db72b8a229f1184019a93b39, rt-action-c8339fe7293fd39058934e943e6de3fe) carried mixed facts + meeting_action:* in source_refs and were rejected at execution with prior_submission_not_source_support."
+    ]
+  },
+  "before_after_repro": {
+    "bug1_w51_to_w52_v5_resubmission": {
+      "before": {
+        "w51_schedule_scan": {
+          "completed_lanes": [
+            "reviewed",
+            "submitted"
+          ],
+          "evidence_failed": false,
+          "page_tokens": {
+            "outstanding": "scope:rt-action-02c80692d05b699eefcffe7e2a8ee4dc",
+            "reviewed": null,
+            "submitted": null
+          },
+          "started_at": "2026-12-17T10:04:35Z"
+        },
+        "w52_read": {
+          "status": "ok",
+          "items": [],
+          "pages": {
+            "outstanding": {
+              "has_more": false,
+              "returned": 0,
+              "status": "ok"
+            },
+            "reviewed": {
+              "has_more": false,
+              "returned": 0,
+              "status": "ok"
+            },
+            "submitted": {
+              "has_more": false,
+              "returned": 0,
+              "status": "ok"
+            }
+          }
+        }
+      },
+      "after": {
+        "w51_schedule_scan": {
+          "completed_lanes": [],
+          "evidence_failed": false,
+          "page_tokens": {
+            "outstanding": "scope:rt-action-02c80692d05b699eefcffe7e2a8ee4dc"
+          },
+          "started_at": null
+        },
+        "w52_read": {
+          "status": "ok",
+          "items": [
+            {
+              "id": "rt-action-978778a2e816de5292558b64c31fb79e",
+              "state": "submitted",
+              "revision": 5,
+              "evidence_available": true
+            }
+          ],
+          "pages": {
+            "outstanding": {
+              "has_more": false,
+              "returned": 0,
+              "status": "ok"
+            },
+            "reviewed": {
+              "has_more": false,
+              "returned": 0,
+              "status": "ok"
+            },
+            "submitted": {
+              "has_more": false,
+              "returned": 1,
+              "status": "ok"
+            }
+          },
+          "chair_accept_result": {
+            "revision": 6,
+            "state": "accepted",
+            "patches_sent": 1,
+            "posts_sent": 0
+          }
+        }
+      }
+    },
+    "bug2_prior_work_in_action_source_refs": {
+      "before_04ef2e81f8": {
+        "sole_mixed_adoption_outcome": "actions_adopted (with actions=[])",
+        "rejected": [
+          {
+            "index": 0,
+            "reason": "prior_submission_not_source_support"
+          }
+        ],
+        "wait_decision_rejected": [
+          {
+            "reason": "invalid_wait_action",
+            "rejected": [
+              {
+                "index": 0,
+                "reason": "prior_submission_not_source_support"
+              }
+            ]
+          }
+        ],
+        "defect": "Dropped source_action_id and screened valid facts provenance; two distinct legal facts paired with the same prior ticket left identical rejection records."
+      },
+      "after": {
+        "sole_mixed_adoption_outcome": "completed_no_proposal (with actions=[], valid same-round action_reviews still recorded)",
+        "rejected_entry_shape": {
+          "index": 0,
+          "reason": "prior_submission_not_source_support",
+          "source_action_id": "sole-mixed-op",
+          "valid_source_refs": [
+            {
+              "kind": "meeting_case_item",
+              "artifact_id": "facts:...",
+              "meeting_id": "...",
+              "case_file_id": "...",
+              "checksum": "..."
+            }
+          ],
+          "prior_work_refs": [
+            "meeting_action:rt-action-978778a2e816de5292558b64c31fb79e"
+          ],
+          "unscreened_ref_count": 2
+        },
+        "wait_decision_rejected_shape": {
+          "reason": "invalid_wait_action",
+          "source_action_id": "wait-mix-a",
+          "rejected": [
+            "same structured entry distinguishing valid_source_refs provenance per legal fact"
+          ]
+        },
+        "guarantees": "No auto-stripping or dispatch of rejected action, no assignee/ticket switch, no action_id collision with store._extract_failed_chair_review_refs, and no echoing of private/unauthorized/foreign refs."
+      }
+    },
+    "assignment_size_bytes_vs_research_16384_limit": {
+      "persona_8": 547,
+      "persona_1280": 15811,
+      "persona_1600": 19651,
+      "human_8_short_req": 538,
+      "human_1280_short_req": 8170,
+      "human_1600_short_req": 10101,
+      "human_1600_1600_req": 19648,
+      "historical_persona_1280": 15921,
+      "historical_persona_1600": 19753
+    }
+  },
+  "reproducible_tests": {
+    "status": "passed",
+    "note": "Local deterministic and isolated PG16 tests reported separately from read-only hosted baseline receipts. Base origin/dev 673399504f3a3febd4a12092cd10746806a8aea1 cleanly merged as 0dde4f7dc1.",
+    "suites": {
+      "pg16_real_owner_action_loop": {
+        "command": ".venv-pantheon/bin/python3 -m pytest -q services/consultation/tests/test_persona_meeting_action_loop.py (isolated RESEARCH_MEETING_TEST_DSN via scripts.disposable_container.postgres_container)",
+        "exit_code": 0,
+        "passed": 129,
+        "failed": 0,
+        "skipped": 0,
+        "duration": "263.81s",
+        "notes": "Includes 4-case test_shared_action_context_budget_status_bytes_exact_boundary_real_owner (524287/524288/524289/524294 B at real 524288 B cap), 2-case nested source_evidence regression, 8-case final-flag/403 boundary, and 12-case 16 KiB cutoff/legacy lost-reply regressions."
+      },
+      "consultation_and_adapter_suites": {
+        "command": ".venv-pantheon/bin/python3 -m pytest -q services/consultation/tests/{test_meeting_outputs,test_meeting_action_review_evidence_binding,test_meeting_list_conclusion}.py services/openclaw-gateway-adapter/tests/test_consultation_meeting_rounds.py (180 passed, 141.88s); plus test_persona_meetings.py, test_persona_meeting_routes.py, test_meeting_action_review_recovery_http.py (295 passed, 382.42s)",
+        "exit_code": 0,
+        "passed": 475,
+        "failed": 0,
+        "skipped": 0,
+        "duration": "141.88s + 382.42s",
+        "notes": "Includes test_shared_action_context_budget_accounts_for_final_status_bytes (524287/524288/524289/524294/524295 B degraded, exact 'ok', and Stage 3 'degraded'->'unavailable' +3 B orphan-evidence clear)."
+      },
+      "external_pg16_repro_scripts": {
+        "dir": "/home/chloe_ong_dev_cctech_support_com/pantheon-acceptance-evidence/meeting-followthrough-20261130.1uo81kGt/check-20261226-PyhrFe70",
+        "test_shared_limits.py": {
+          "sha256": "de3efa0175184f92e3dc65f8b0265917b522df4905fee9051fc8fc1164b81909",
+          "passed": 9,
+          "failed": 0,
+          "duration": "145.70s",
+          "exit_code": 0,
+          "boundary_outputs": [
+            "46047 -> 524287 ['returned', 'submitted']",
+            "46048 -> 524288 ['returned', 'submitted']",
+            "46049 -> 270161 ['submitted']",
+            "46054 -> 270161 ['submitted']",
+            "46055 -> 270161 ['submitted']"
+          ]
+        },
+        "test_projected_size.py": {
+          "sha256": "64b82c08c16bec847070b3afd58b40a07ed396f08c399951e6fd7696f3b16b65",
+          "passed": 8,
+          "failed": 0,
+          "duration": "43.15s",
+          "exit_code": 0
+        },
+        "test_cutoff.py": {
+          "sha256": "7bf6356c3273d7215f131cc117dc7570815c9afdc8f52451fae6241c2d02c077",
+          "passed": 12,
+          "failed": 0,
+          "duration": "29.41s",
+          "exit_code": 0
+        },
+        "test_valid_receipts.py": {
+          "sha256": "04bd7e44f7099c45b45891768af4392f9b237ed1cd29c39d686d032507768383",
+          "passed": 10,
+          "failed": 0,
+          "duration": "28.01s",
+          "exit_code": 0
+        },
+        "test_compact_neighbor.py": {
+          "sha256": "b6f03f2260e490b1b26866656d09111bbb9e401b91a1c32d5d981b998956abfa",
+          "passed": 5,
+          "failed": 0,
+          "duration": "46.55s",
+          "exit_code": 0
+        },
+        "test_followup_v5.py": {
+          "sha256": "72b73fb79a64cc0d7f4930a3966e0eecadbfa6b8c2a61457b7aef11e59a6b903",
+          "passed": 2,
+          "failed": 0,
+          "duration": "55.34s",
+          "exit_code": 0
+        }
+      },
+      "repo_guards": {
+        "diff_check": "git diff --check -> exit 0",
+        "runtime_mirror_guard": "git diff --name-status origin/dev | python3 scripts/check_staged_generated_files.py --diff-name-status -> exit 0",
+        "diff_budget": "python3 scripts/git/diff_budget.py --base origin/dev -> exit 0"
+      }
+    }
+  },
+  "runtime_budget": {
+    "manifest_sync_required": false,
+    "new_writers_tables_services_schedules": 0,
+    "hosted_scale": "3 enrolled trading personas, <=3 meetings/persona/ISO week (<=9 scheduled meetings/week, ~1.3 meetings/day)",
+    "research_read_bounds_per_meeting": {
+      "three_lane_paginated_reads": {
+        "selection_list_gets": "<=3 GET /api/research/tickets?... (outstanding, submitted, reviewed at ACTION_REVIEW_PAGE_SIZE=1; legacy completed_lanes ignored)",
+        "evidence_gets": "<=24 GET /api/research/notes/{id} or /artifacts/{id} (3 tickets x ACTION_EVIDENCE_REFS=8)",
+        "source_verification_detail_gets": "<=3 GET /api/research/tickets/{tid} (meeting_outputs.py:2004-2016; at most 1 cached detail GET per selected ticket whose research_note cites meeting_case_item)",
+        "total_research_gets": "<=30 (3 list + 24 evidence + 3 source-verification detail; verified by test_read_meeting_actions_get_upper_bounds_include_source_detail_gets)"
+      },
+      "with_named_original_ticket": {
+        "selection_gets": "<=4 (3 paginated lane list GETs + 1 optional GET /api/research/tickets/{continue_ticket_id} via _read_named_original; pre-existing bound, unchanged)",
+        "evidence_gets": "<=32 (4 distinct tickets x ACTION_EVIDENCE_REFS=8)",
+        "source_verification_detail_gets": "<=4 GET /api/research/tickets/{tid} (meeting_outputs.py:2004-2016; at most 1 cached detail GET per selected ticket whose research_note cites meeting_case_item)",
+        "total_research_gets": "<=40 (3 list + 1 named original + 32 evidence + 4 source-verification detail; verified by test_read_meeting_actions_get_upper_bounds_include_source_detail_gets)"
+      },
+      "consultation_source_meeting_readback_cache_cap": "<=8 cached GETs per meeting via _source_meeting (pre-existing bound, unchanged)",
+      "byte_caps": {
+        "action_assignment_cap_bytes": 16384,
+        "action_snapshot_cap_bytes": 8192,
+        "shared_action_context_cap_bytes": 524288,
+        "case_file_cap_bytes": 262144,
+        "prompt_cap_bytes": 2097152,
+        "action_source_refs_cap": "1-8 items, <=256 chars each, <=4096 bytes"
+      }
+    },
+    "existing_writers": {
+      "overall_retention_boundary": "Whole-writer historical retention and cleanup for all four stores below belong to RC3 WP3.1 and currently lack a verified overall cleanup bound; this task adds zero writers, tables, schedules, or cleanup mechanisms.",
+      "consult_lifecycle_events.jsonl_and_postgres_lifecycle_table": {
+        "cadence": "event-driven persona_meeting upserts (convene, rounds, close, optional operator_review/chair evidence); 0 writes on unchanged waiting polls",
+        "growth_per_day": "whole-writer total unmeasured on hosted (RC3 WP3.3); base ~4-6 full snapshots/meeting x ~15-40 KB (~90-320 KB/day at ~1.3 meetings/day); task delta adds only bounded rejected_actions provenance (<=8 actions x <=8 refs) inside the existing snapshot and clears completed_lanes=[]",
+        "cap": "none verified for whole-writer historical row/byte retention (RC3 WP3.1); per-record operator_review <=16384 B",
+        "cleanup": "none in code for historical rows/lines (replay/dedup only); RC3 WP3.1"
+      },
+      "meeting_output_dispatches.json": {
+        "cadence": "existing meeting close/owner dispatch only; retries reuse source identity",
+        "growth_per_day": "reference allocation ~42.1 KB/day (9/7 meetings/day x 8 refs x 4096 B) plus immutable origin/decision fields; whole-file rewrite amplification unmeasured (RC3 WP3.3)",
+        "cap": "no verified historical row/byte retention cap (RC3 WP3.1); per-assignment <=16 KiB, <=8 refs/4096 B",
+        "cleanup": "atomic os.replace only; no pruning of historical entries (RC3 WP3.1)"
+      },
+      "research.research_tickets": {
+        "cadence": "<=72 scheduled-origin tickets/week (~10.29/day) plus explicit human-convened meetings",
+        "growth_per_day": "local PG16 fixture 3203 JSONB-text B/ticket (~4.12 KB/day at 1/mtg, ~32.95 KB/day at 8/mtg); lifetime payload ceiling 256 KiB/ticket (<=2.58 MiB/day scheduled); WAL/MVCC unmeasured (RC3)",
+        "cap": "ticket <=262144 encoded JSON B, <=256 history entries, <=8 tickets/tenant/origin; no global count/time retention cap",
+        "cleanup": "no deletion or backfill; open obligations retained across periods; full-table maintenance RC3 WP3.1"
+      },
+      "research.research_notes": {
+        "cadence": "explicit immutable meeting-bound note POST or inline submit/provide_input; <=128 notes/ticket",
+        "growth_per_day": "local fixture 539 B/note (~693 B/day at 1 action x 1 note, ~5.54 KB/day at 8 x 1); lifetime ceiling <=20.58 MiB/day scheduled (128 x 16 KiB/ticket)",
+        "cap": "command <=16384 B, body <=12000 chars, <=8 source refs, <=128 notes/tenant/ticket; whole table unbounded",
+        "cleanup": "no automatic pruning of immutable evidence; archival/cleanup RC3 WP3.1"
+      }
+    },
+    "prompt_byte_delta_unchanged_from_04ef2e81f8": {
+      "round_1": {
+        "before": 7161,
+        "after": 7467,
+        "delta": 306
+      },
+      "round_2": {
+        "before": 8465,
+        "after": 8912,
+        "delta": 447
+      },
+      "round_3": {
+        "before": 7407,
+        "after": 7713,
+        "delta": 306
+      },
+      "synthesis": {
+        "before": 12588,
+        "after": 13742,
+        "delta": 1154
+      }
+    }
+  },
+  "review_independence": {
+    "owner": "Antigravity",
+    "reviewer": "Codex2",
+    "distinct_model_families": true
+  },
+  "residual_findings_and_non_claims": [
+    "External repro script test_large_receipts.py:11 passes n=1600 to kind='historical' (which invokes flow.test_older_writer_collision_lost_receipt_resolves_read_only with a persona action -> 19753 B > Research 16384 B limit); left unmodified externally. Legal max historical-1280 (15921 B) verified passing on isolated PG16.",
+    "Residual from #9404: Research._saved_artifact_read_model single-item GET returns catalog metadata only, so a title cannot be treated as a usable observation; the existing human inbox MeetingActionResponseCard submits evidenceNote title and body onto the original ticket without expanding generic artifact read permissions.",
+    "Whole-writer historical retention and cleanup for consult_lifecycle_events.jsonl, the Postgres lifecycle table, meeting_output_dispatches.json, research.research_tickets, and research.research_notes remain open under RC3 WP3.1 with no verified overall cleanup bound.",
+    "Historical hosted open tickets rt-action-02c80692d05b699eefcffe7e2a8ee4dc, rt-action-b3e25109423851684165670a92f1b1ee, rt-action-38669f98db72b8a229f1184019a93b39, and rt-action-c8339fe7293fd39058934e943e6de3fe belong to PERSONA-MEETING-ORIGINAL-SOURCE-RECOVERY-20261226; this task performs no historical data mutation.",
+    "Original ticket revision history proof belongs to MEETING-ACTION-REVISION-READBACK-20261226.",
+    "Post-wait disconnect handling and UI display belong to CONSULT-WAIT-RECOVERY-20261227 (PR #9403 merged into origin/dev de2b309fbc and cleanly merged here as c84c479f25); wait-state behavior is preserved untouched.",
+    "No hosted deployment, write, or live model turn was performed; passive observation of future natural hosted occurrences is non-blocking operational monitoring per the 2026-12-20 rule."
+  ]
+}

@@ -20,9 +20,9 @@ if str(SCRIPTS) not in sys.path:
 import dev_environment_lease as lease
 WORKFLOW = ROOT / ".github" / "workflows" / "nonprod-deploy.yml"
 DEPLOY = ROOT / "scripts" / "deploy_nonprod_vm.sh"
-CONTROLLER_SHA = "40b2926c4ef34a780e0cd4ff761de9966fdc1829"
+CONTROLLER_SHA = "6619ff9c08273afc72fbf1984106b488ba9b2741"
 CONTROLLER_SCRIPT_SHA256 = (
-    "dacba81b70b9197da85f678c7df73b1307c4c11c6d7b8526a4c0542bc4a8dd43"
+    "81dcaf21c3c0751aed5569ce172e2956c5717a625717f5513df22c04ea8f35c6"
 )
 CONTROLLER_WRAPPER_SHA256 = (
     "cd7a574a3690ccc9c3bd58798ca0d7408c79fd30ab42bdfdb1428e7f95c80eb9"

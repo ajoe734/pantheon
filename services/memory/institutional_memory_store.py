@@ -302,8 +302,9 @@ class InstitutionalMemoryStore:
         scope_filter: Optional[str] = None,
         contributing_persona_id: Optional[str] = None,
         active_only: bool = True,
+        read_only: bool = False,
     ) -> List[InstitutionalMemoryEntry]:
-        if active_only:
+        if active_only and not read_only:
             self.archive_expired()
         with self._lock:
             entries = list(self._entries.values())
@@ -321,7 +322,14 @@ class InstitutionalMemoryStore:
                 if contributing_persona_id in entry.contributing_persona_ids
             ]
         if active_only:
-            entries = [entry for entry in entries if entry.is_active]
+            if read_only:
+                now_utc = datetime.now(timezone.utc)
+                entries = [
+                    entry for entry in entries
+                    if entry.is_active and not entry.is_expired(now=now_utc)
+                ]
+            else:
+                entries = [entry for entry in entries if entry.is_active]
         return sorted(entries, key=_entry_sort_key, reverse=True)
 
     def find_by_source_event(
@@ -429,6 +437,7 @@ class InstitutionalMemoryStore:
         scope_filter: Optional[str] = None,
         tags: Optional[Iterable[str]] = None,
         limit: int = 10,
+        read_only: bool = False,
     ) -> List[RetrievalHit]:
         if limit <= 0:
             return []
@@ -441,6 +450,7 @@ class InstitutionalMemoryStore:
             scope=scope,
             scope_filter=scope_filter,
             active_only=True,
+            read_only=read_only,
         ):
             haystack_parts = [
                 entry.content.get("headline", ""),
@@ -538,6 +548,7 @@ class PostgresInstitutionalMemoryStore(InstitutionalMemoryStore):
         scope_filter: Optional[str] = None,
         contributing_persona_id: Optional[str] = None,
         active_only: bool = True,
+        read_only: bool = False,
     ) -> List[InstitutionalMemoryEntry]:
         self._refresh_from_postgres()
         return super().list(
@@ -546,6 +557,7 @@ class PostgresInstitutionalMemoryStore(InstitutionalMemoryStore):
             scope_filter=scope_filter,
             contributing_persona_id=contributing_persona_id,
             active_only=active_only,
+            read_only=read_only,
         )
 
     def mark_usefulness(self, entry_id: str, mark: dict) -> InstitutionalMemoryEntry:

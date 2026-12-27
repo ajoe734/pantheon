@@ -553,6 +553,7 @@ def test_open_demand_reconcile_template_search_gate_registration_and_pool_cycle_
         passing_eval = _governed_passing_evaluation_for_artifact(
             artifact, research_dataset, run_id="bt-" + artifact["artifact_id"][-12:]
         )
+        passing_eval["artifact_ref"] = "vectorbt://backtest-runs/" + passing_eval["backtest_run_id"]
         self.backtest_run_store.record(passing_eval)
         request.backtest_evaluation = copy.deepcopy(passing_eval)
         return orig_eval_cand(self, request)
@@ -749,6 +750,8 @@ def test_open_demand_reconcile_template_search_gate_registration_and_pool_cycle_
     assert attempt_receipt["status"] == "admitted"
     assert attempt_receipt["registration"]["status"] == "approved"
     assert attempt_receipt["registration"]["demand_ref"] == demand_id
+    from services.research.tests.test_alpha_owner_gate_readback import check_template_provenance
+    check_template_provenance(env, research_headers, demand_row, monkeypatch)
     # default-screened template candidate counts as one family trial (#8483), charged once
     assert attempt_receipt["family_trial_count"] == 1
 
