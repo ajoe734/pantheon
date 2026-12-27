@@ -31,6 +31,7 @@ import re
 import threading
 import time
 import uuid
+import weakref
 from contextvars import ContextVar, copy_context
 from copy import deepcopy
 from functools import partial
@@ -80,10 +81,12 @@ from services.control_plane.bff.core.owner_reads import (
     authorization,
     cached_owner_call,
     capture_narrow_port_unavailable,
+    cockpit_read_reuse,
     management_read_deadline,
     referenced_personas_only,
     remaining_management_read_budget,
     request_read_scope,
+    reusable_read_snapshot,
     selected_tenant,
     shared_persona_directory_list,
     verified_caller_tenant,
@@ -258,6 +261,54 @@ def _cockpit_shared_telemetry_summaries(store: Any) -> Any:
         ("cockpit_req_telemetry_summaries", id(store), selected_tenant.get()),
         lambda: stamp_owner_response(store.list_telemetry_summaries()),
     )
+
+
+def _shared_fleet_cycle_health(
+    read_store: Any,
+    tenant_id: str,
+    persona_ids: Sequence[str],
+) -> Dict[str, Dict[str, Any]]:
+    """Bounded in-memory single-flight coalescing for fleet daily-cycle health reads.
+
+    Avoids duplicate multi-MB OODA packet store reads across concurrent
+    cockpit (today) and persona-fleet requests. Failed owner reads are never
+    retained in the snapshot pool.
+    """
+    from services.control_plane.bff.personas.cycle_views import (
+        read_fleet_cycle_health,
+        unavailable_health,
+    )
+
+    clean_ids = [str(pid or "").strip() for pid in persona_ids if str(pid or "").strip()]
+    if not clean_ids:
+        return {}
+    if read_store is None or not cockpit_read_reuse.get() or not authorization.get():
+        return read_fleet_cycle_health(read_store, tenant_id, clean_ids)
+    try:
+        store_ref = weakref.ref(read_store)
+    except TypeError:
+        return read_fleet_cycle_health(read_store, tenant_id, clean_ids)
+    sorted_ids = tuple(sorted(set(clean_ids)))
+
+    def _load() -> Any:
+        raw = read_fleet_cycle_health(read_store, tenant_id, list(sorted_ids))
+        if raw and all(
+            isinstance(v, dict) and v.get("failure_reason") == "cycle_owner_unavailable"
+            for v in raw.values()
+        ):
+            return "unavailable"
+        return raw
+
+    result = reusable_read_snapshot(
+        ("fleet_cycle_health", store_ref, str(tenant_id or "").strip(), sorted_ids),
+        _load,
+    )
+    if result == "unavailable":
+        return {pid: unavailable_health("cycle_owner_unavailable") for pid in clean_ids}
+    return {
+        pid: dict(result[pid]) if isinstance(result.get(pid), dict) else unavailable_health("no_valid_daily_cycle_packet")
+        for pid in clean_ids
+    }
 
 
 class _OwnerList(list):
@@ -4847,12 +4898,30 @@ class ManagementService:
     # 4. Trading Pulse & Rankings
     # -----------------------------------------------------------------------
     @request_read_scope()
-    @read_model_snapshot
     def _get_trading_pulse_sources(self, snapshot_at: Optional[str] = None, *, include_outcomes: bool = True) -> Dict[str, Any]:
+        # Coalesce by underlying read store (not ManagementService instance) so
+        # concurrent cockpit and trading-pulse reads share one fanout.
+        store = self._resolve_store()
+        if store is not None and cockpit_read_reuse.get() and authorization.get():
+            try:
+                store_ref = weakref.ref(store)
+            except TypeError:
+                store_ref = None
+            if store_ref is not None:
+                return reusable_read_snapshot(
+                    ("trading_pulse_sources", store_ref, bool(include_outcomes)),
+                    lambda: self._compute_trading_pulse_sources(
+                        store=store, snapshot_at=snapshot_at, include_outcomes=include_outcomes,
+                    ),
+                )
+        return self._compute_trading_pulse_sources(
+            store=store, snapshot_at=snapshot_at, include_outcomes=include_outcomes,
+        )
+
+    def _compute_trading_pulse_sources(self, *, store: Any, snapshot_at: Optional[str] = None, include_outcomes: bool = True) -> Dict[str, Any]:
         # Borrow only inputs independent of telemetry heartbeats. No runtime
         # row, metric, health, freshness or aggregate is retained here.
         snap = snapshot_at or self._utc_now()
-        store = self._resolve_store()
 
         runtime_bindings: List[Dict[str, Any]] = []
         monitoring_sessions: List[Dict[str, Any]] = []
@@ -6393,9 +6462,7 @@ class ManagementService:
             ooda_port = getattr(ooda_mgmt, "ooda", None) if ooda_mgmt is not None else None
             if ooda_port is not None and tenant_id:
                 try:
-                    from services.control_plane.bff.personas.cycle_views import read_fleet_cycle_health
-
-                    cycle_map = read_fleet_cycle_health(store, tenant_id, persona_ids)
+                    cycle_map = _shared_fleet_cycle_health(store, tenant_id, persona_ids)
                     if cycle_map and all(
                         isinstance(v, dict) and v.get("failure_reason") == "cycle_owner_unavailable"
                         for v in cycle_map.values()
@@ -7195,6 +7262,7 @@ class ManagementService:
     # -----------------------------------------------------------------------
     # 9. Risk Radar
     # -----------------------------------------------------------------------
+    @request_read_scope()
     def get_risk_radar(
         self,
         persona_id: Optional[str] = None,
@@ -7219,71 +7287,62 @@ class ManagementService:
         direct_rows: List[Dict[str, Any]] = []
 
         if store is not None:
+            batch_readers: Dict[str, Callable[[], Any]] = {}
             if hasattr(store, "list_risk_radar_rows"):
-                try:
-                    direct_rows = list(store.list_risk_radar_rows() or [])
-                except Exception:
-                    direct_rows = []
+                batch_readers["direct_rows"] = lambda: list(store.list_risk_radar_rows() or [])
+            if hasattr(store, "list_runtime_bindings"):
+                batch_readers["runtime_bindings"] = lambda: list(store.list_runtime_bindings(include_market_persona_defaults=True) or [])
+            elif hasattr(store, "list_runtimes"):
+                batch_readers["runtime_bindings"] = lambda: list(store.list_runtimes() or [])
+            if hasattr(store, "list_deployment_plans"):
+                batch_readers["deployment_plans"] = lambda: list(store.list_deployment_plans() or [])
+            elif hasattr(store, "list_plans"):
+                batch_readers["deployment_plans"] = lambda: list(store.list_plans() or [])
+            if hasattr(store, "list_bindings"):
+                batch_readers["bindings"] = lambda: list(store.list_bindings(include_market_persona_defaults=True) or [])
+            elif hasattr(store, "list_persona_capital_bindings"):
+                batch_readers["bindings"] = lambda: list(store.list_persona_capital_bindings() or [])
+            if hasattr(store, "list_capital_pools"):
+                batch_readers["capital_pools"] = lambda: list(store.list_capital_pools(include_market_persona_defaults=True) or [])
+            if hasattr(store, "list_personas"):
+                batch_readers["personas"] = lambda: list(store.list_personas(clean_tenant or None) or [])
+            elif hasattr(store, "list_persona_records"):
+                batch_readers["personas"] = lambda: list(store.list_persona_records(clean_tenant or None) or [])
+            if hasattr(store, "list_telemetry_summaries"):
+                batch_readers["telemetry_summaries"] = lambda: list(store.list_telemetry_summaries() or [])
 
-            try:
-                if hasattr(store, "list_runtime_bindings"):
-                    runtime_bindings = list(store.list_runtime_bindings(include_market_persona_defaults=True) or [])
-                elif hasattr(store, "list_runtimes"):
-                    runtime_bindings = list(store.list_runtimes() or [])
-            except Exception:
-                runtime_bindings = []
+            reads = _pulse_read_batch(batch_readers) if batch_readers else {}
 
-            try:
-                if hasattr(store, "list_deployment_plans"):
-                    deployment_plans = list(store.list_deployment_plans() or [])
-                elif hasattr(store, "list_plans"):
-                    deployment_plans = list(store.list_plans() or [])
-            except Exception:
-                deployment_plans = []
+            def _batch_list(key: str) -> List[Dict[str, Any]]:
+                ok, val = reads.get(key, (False, None))
+                return val if ok and isinstance(val, list) else []
 
-            try:
-                if hasattr(store, "list_bindings"):
-                    bindings = list(store.list_bindings(include_market_persona_defaults=True) or [])
-                elif hasattr(store, "list_persona_capital_bindings"):
-                    bindings = list(store.list_persona_capital_bindings() or [])
-            except Exception:
-                bindings = []
+            direct_rows = _batch_list("direct_rows")
+            runtime_bindings = _batch_list("runtime_bindings")
+            deployment_plans = _batch_list("deployment_plans")
+            bindings = _batch_list("bindings")
+            capital_pools = _batch_list("capital_pools")
+            personas = _batch_list("personas")
+            telemetry_ok, telemetry_val = reads.get("telemetry_summaries", (False, None))
+            telemetry_list_loaded = bool(hasattr(store, "list_telemetry_summaries") and telemetry_ok)
+            if telemetry_ok and isinstance(telemetry_val, list):
+                for s in telemetry_val:
+                    if isinstance(s, dict):
+                        rid = _management_record_id(s, "runtime_id", "runtimeId", "execution_runtime_id", "id")
+                        if rid:
+                            telemetry_by_runtime_id[rid] = s
 
-            try:
-                if hasattr(store, "list_capital_pools"):
-                    capital_pools = list(store.list_capital_pools(include_market_persona_defaults=True) or [])
-            except Exception:
-                capital_pools = []
-
-            try:
-                if hasattr(store, "list_personas"):
-                    personas = list(store.list_personas(clean_tenant or None) or [])
-                elif hasattr(store, "list_persona_records"):
-                    personas = list(store.list_persona_records(clean_tenant or None) or [])
-            except Exception:
-                personas = []
-
-            try:
-                if hasattr(store, "list_telemetry_summaries"):
-                    summaries = list(store.list_telemetry_summaries() or [])
-                    for s in summaries:
-                        if isinstance(s, dict):
-                            rid = _management_record_id(s, "runtime_id", "runtimeId", "execution_runtime_id", "id")
-                            if rid:
-                                telemetry_by_runtime_id[rid] = s
-            except Exception:
-                pass
-
-            for rb in runtime_bindings:
-                rid = _management_record_id(rb, "runtime_id", "id", "binding_id")
-                if rid and rid not in telemetry_by_runtime_id:
-                    try:
-                        if hasattr(store, "get_telemetry_summary"):
-                            t = store.get_telemetry_summary(rid)
-                            if isinstance(t, dict):
-                                telemetry_by_runtime_id[rid] = t
-                    except Exception:
-                        pass
+            if not (telemetry_list_loaded and _is_unpatched_port_method(store, "get_telemetry_summary")):
+                for rb in runtime_bindings:
+                    rid = _management_record_id(rb, "runtime_id", "id", "binding_id")
+                    if rid and rid not in telemetry_by_runtime_id:
+                        try:
+                            if hasattr(store, "get_telemetry_summary"):
+                                t = store.get_telemetry_summary(rid)
+                                if isinstance(t, dict):
+                                    telemetry_by_runtime_id[rid] = t
+                        except Exception:
+                            pass
 
         plans_by_id = {
             _management_record_id(p, "plan_id", "id"): p

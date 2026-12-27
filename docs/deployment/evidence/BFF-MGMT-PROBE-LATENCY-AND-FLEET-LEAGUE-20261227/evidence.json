@@ -1,0 +1,234 @@
+{
+  "task_id": "BFF-MGMT-PROBE-LATENCY-AND-FLEET-LEAGUE-20261227",
+  "title": "Fix fleet persona_league surface and concurrent probe latency",
+  "owner": "Antigravity",
+  "reviewer": "Claude2",
+  "delivery_state": "ready_for_review",
+  "base_commit": "f0e1576d4ed4b2dbc4694beac03359e555eb188b",
+  "original_branch_base": "4a0d266748677d1b0a219ac1e07a4400c15b4512",
+  "runtime_budget": {
+    "manifest_sync_required": false,
+    "new_persistent_writers": 0,
+    "new_disk_caches": 0,
+    "new_cron_jobs": 0,
+    "new_background_threads": 0,
+    "notes": "In-memory single-flight coalescing only via existing owner_reads.reusable_read_snapshot (cockpit_snapshots ReadSnapshots: default ttl=10.0s, ttl_limit=30.0s, entries=128, bytes_limit=64 MiB) and existing _PERSONA_FLEET_READ_EXECUTOR. _HEALTH_OWNER_READ_EXECUTOR max_workers remains 16."
+  },
+  "hosted_baseline_before_fix": {
+    "release": "1c0f69fc9c6f",
+    "observed_date": "2026-12-27",
+    "persona_fleet_persona_league_surface": {
+      "endpoint": "GET /bff/management/persona-fleet?purpose=trading&archived=exclude&page_size=200",
+      "observed_status": "unavailable",
+      "contrast_endpoint": "GET /bff/management/quarterly-ranking",
+      "contrast_status": "ok (0.04s)"
+    },
+    "concurrent_probe_warnings_s": {
+      "cockpit_overview": 5.98,
+      "persona_fleet": 6.11,
+      "quarterly_ranking": 5.99,
+      "warning_threshold_s": 5.0,
+      "sequential_warm_range_s": "0.04-1.91"
+    }
+  },
+  "root_causes": [
+    "persona_league surface status: create_owner_domain_ports constructs RankingProjectionPort with persona_league_reader=None (PM-12 league is composed live rather than read from a raw backend table), and ReadSurfacePorts.dataset_source('persona_league') returns 'missing'. _persona_fleet_slim_list_payload passed empty list_persona_league() output to _composed_dataset_surface_status('persona_league', league, ...) instead of resolving surface health from its backing owners when live paper_rankings/league_rows are already composed.",
+    "Fleet/ranking projection fanout & inflight hijack: persona-fleet called _pm12_borrowed_league_rows(..., trading_scope_only=False), projecting all 172 personas (169 retired) under the GIL and registering full_key in _pm12_league_snapshots.inflight, forcing concurrent quarterly-ranking (trading_scope_only=True) to wait on full_key.",
+    "Retired cohort row projection: persona-fleet invoked build_cohort_row(persona, keep_detail=False) for all 169 retired personas even when archived=exclude had no row filters active.",
+    "Trading pulse cross-instance miss: main._build_management_cockpit_payload builds a fresh ManagementService per call while management_read_models/router.py uses another instance for trading-pulse, so @read_model_snapshot keyed on weakref.ref(self) never coalesced _get_trading_pulse_sources between cockpit and trading-pulse.",
+    "Duplicate cycle health reads: cockpit (today section) and persona-fleet (read_persona_cycle_health) independently invoked read_fleet_cycle_health, parsing and deep-copying the ~3.5MB ooda_packets.json store twice per burst.",
+    "Serial evidence refs in quarterly-ranking: _compose_quarterly_ranking_context executed _pm12_public_quarter_evidence_refs serially after league/ranking computation.",
+    "Serial risk-radar fanout: get_risk_radar ran collection owner reads serially and looped over retired runtimes calling get_telemetry_summary(rid) even after loading the full telemetry summaries collection."
+  ],
+  "changes": {
+    "services/control-plane/bff/management_read_models/service.py": "Added top-level _shared_fleet_cycle_health(read_store, tenant_id, persona_ids) using owner_reads.reusable_read_snapshot (only when cockpit_read_reuse and authorization are set; returns 'unavailable' sentinel when all personas fail with cycle_owner_unavailable so failed reads are never cached; returns shallow copies per caller) and wired it into _build_cockpit_today_section. Refactored _get_trading_pulse_sources to delegate to _compute_trading_pulse_sources via reusable_read_snapshot keyed by (weakref.ref(store), bool(include_outcomes)) rather than weakref.ref(self), keeping telemetry freshness outside the snapshot. Decorated get_risk_radar with @request_read_scope(), overlapped its independent owner collection reads via _pulse_read_batch, and skipped redundant per-runtime get_telemetry_summary(rid) fallback loops when telemetry_list_loaded and the port method is unpatched. Preserved _HEALTH_OWNER_READ_EXECUTOR max_workers=16.",
+    "services/control-plane/bff/management_read_models/cockpit_read_model.py": "Verified lock-free during builds; intentionally untouched.",
+    "services/control-plane/bff/personas/service.py": "Wired _shared_fleet_cycle_health into PersonaService.read_persona_cycle_health. In _persona_fleet_slim_list_payload: used trading_scope_only=True when league helpers are defaults so persona-fleet projects only the 3 trading personas and shares the exact rows list with concurrent quarterly-ranking (without hijacking full_key); fetched _routed_strategy_counts_by_persona() once when trading scope is used; counted matching retired personas directly when archived_filter=='exclude' and no row filters are active (preserving archived_cohort_rows + apply_row_filters when filtered and None when unavailable); resolved meta.surfaces.persona_league via _aggregate_group_surface('persona_league', [personas_owner_surface, runtime_bindings_surface], snapshot_at=snapshot_at) when dataset_source=='missing', ranking/league data is non-empty, and backing owners are not unavailable (preserving unavailable when standalone reader reports unavailable, backing owners fail, or no ranking data exists). In _compose_quarterly_ranking_context: submitted _pm12_public_quarter_evidence_refs concurrently on _PERSONA_FLEET_READ_EXECUTOR with safe cancellation/cleanup on error.",
+    "services/control-plane/bff/tests/test_bff_management_cockpit.py": "Added 3 unit tests: test_trading_pulse_sources_coalesce_across_management_service_instances, test_shared_fleet_cycle_health_coalesces_order_independently_and_never_caches_unavailable, and test_risk_radar_overlaps_owner_reads_and_skips_redundant_per_runtime_telemetry_on_port.",
+    "services/control-plane/bff/tests/test_cockpit_hosted_scale_routes.py": "Added 2 hosted-scale integration tests: test_persona_fleet_resolves_persona_league_surface_cleanly_when_ranking_available and test_concurrent_probe_burst_coalesces_fleet_ranking_and_cockpit_fanout."
+  },
+  "local_hosted_scale_before_after": {
+    "fixture": "HostedScaleOwnerServer (172 personas: 3 trading, 169 retired; ~3.5MB ooda_packets.json)",
+    "persona_fleet_persona_league_surface": {
+      "before_task_88": {
+        "status": "unavailable",
+        "source": "missing"
+      },
+      "after_task_493": {
+        "status": "ok",
+        "source": "bff_composed",
+        "snapshot_at": "2026-12-27T19:19:05Z"
+      }
+    },
+    "persona_fleet_filtered_archived_total": {
+      "after_task_493": 169
+    },
+    "concurrent_4_cold_cockpit_fleet_ranking_pulse": {
+      "before_task_131": {
+        "proj_league": 175,
+        "ledger_calls": 1,
+        "rollbacks_owner_calls": 2,
+        "strategy_specs_per_strategy_calls": 2,
+        "route_wall_s": {
+          "cockpit": 1.1101,
+          "fleet": 1.3371,
+          "ranking": 1.3303,
+          "pulse": 1.0607
+        }
+      },
+      "after_task_493_idle": {
+        "total_s": 0.4011,
+        "proj_league": 3,
+        "proj_cohort": 3,
+        "cycle_health": 1,
+        "ledger_calls": 1,
+        "rollbacks_owner_calls": 1,
+        "strategy_specs_per_strategy_calls": 1,
+        "route_wall_s": {
+          "cockpit": 0.3999,
+          "fleet": 0.3975,
+          "ranking": 0.392,
+          "pulse": 0.3731
+        }
+      },
+      "after_task_382_under_pytest_load": {
+        "total_s": 1.1603,
+        "proj_league": 3,
+        "proj_cohort": 3,
+        "cycle_health": 1,
+        "ledger_calls": 1,
+        "rollbacks_owner_calls": 1,
+        "strategy_specs_per_strategy_calls": 1,
+        "route_wall_s": {
+          "cockpit": 0.8653,
+          "fleet": 1.1567,
+          "ranking": 1.0647,
+          "pulse": 0.649
+        }
+      }
+    },
+    "concurrent_10_cold": {
+      "before_task_88": {
+        "total_s": 1.3796,
+        "ledger_calls": 3,
+        "rollbacks_owner_calls": 2,
+        "strategy_specs_per_strategy_calls": 3,
+        "route_wall_s": {
+          "cockpit": 1.0702,
+          "fleet": 1.3683,
+          "ranking": 1.3536,
+          "pulse": 0.8585,
+          "risk": 1.3196
+        }
+      },
+      "after_task_493_idle": {
+        "total_s": 1.276,
+        "proj_league": 3,
+        "proj_cohort": 3,
+        "cycle_health": 1,
+        "ledger_calls": 3,
+        "rollbacks_owner_calls": 1,
+        "strategy_specs_per_strategy_calls": 2,
+        "route_wall_s": {
+          "cockpit": 1.1468,
+          "fleet": 1.2682,
+          "ranking": 1.2577,
+          "pulse": 1.1105,
+          "risk": 1.2231,
+          "exposure": 1.2629,
+          "personas": 1.0077,
+          "incidents_open": 1.1175,
+          "incidents_investigating": 0.6766,
+          "strategies": 1.1777
+        },
+        "note": "strategies returned HTTP 503 identically before and after in the fixture server (not modeled by HostedScaleOwnerServer)."
+      }
+    },
+    "concurrent_10_warm": {
+      "after_task_493_idle": {
+        "total_s": 0.537,
+        "proj_league": 0,
+        "proj_cohort": 0,
+        "cycle_health": 0,
+        "ledger_calls": 2,
+        "route_wall_s": {
+          "cockpit": 0.1705,
+          "fleet": 0.0662,
+          "ranking": 0.1878,
+          "pulse": 0.2778,
+          "risk": 0.486,
+          "exposure": 0.5252,
+          "personas": 0.4752,
+          "incidents_open": 0.3937,
+          "incidents_investigating": 0.2081,
+          "strategies": 0.4783
+        }
+      }
+    }
+  },
+  "verification": [
+    {
+      "name": "cockpit_and_hosted_scale_routes",
+      "command": ".venv-pantheon/bin/python3 -m pytest -q services/control-plane/bff/tests/test_bff_management_cockpit.py services/control-plane/bff/tests/test_cockpit_hosted_scale_routes.py",
+      "result": "48 passed, 11 warnings in 288.21s",
+      "exit_code": 0
+    },
+    {
+      "name": "cockpit_read_model_deadline_and_start_order",
+      "command": ".venv-pantheon/bin/python3 -m pytest -q services/control-plane/bff/tests/test_cockpit_tenant_read_model.py services/control-plane/bff/tests/test_cockpit_shared_read_deadline.py services/control-plane/bff/tests/test_cockpit_section_start_order.py",
+      "result": "60 passed, 3 warnings in 558.81s",
+      "exit_code": 0
+    },
+    {
+      "name": "persona_fleet_league_ranking_and_request_scoped",
+      "command": ".venv-pantheon/bin/python3 -m pytest -q services/control-plane/bff/tests/test_persona_fleet_current_latency.py services/control-plane/bff/tests/test_persona_fleet_shared_read.py services/control-plane/bff/tests/test_persona_league_concurrent_read.py services/control-plane/bff/tests/test_quarterly_ranking_read_latency.py services/control-plane/bff/tests/test_pm12_request_scoped_reads.py services/control-plane/bff/tests/test_bff_b3_persona_fleet.py",
+      "result": "74 passed, 1 skipped, 3 warnings in 116.58s",
+      "exit_code": 0
+    },
+    {
+      "name": "management_router_and_trading_pulse",
+      "command": ".venv-pantheon/bin/python3 -m pytest -q services/control-plane/bff/tests/test_management_read_models_router.py services/control-plane/bff/tests/test_bff_b3_trading_pulse.py services/control-plane/bff/tests/test_trading_pulse_snapshot_freshness.py",
+      "result": "158 passed, 3 warnings in 165.90s",
+      "exit_code": 0
+    },
+    {
+      "name": "control_room_slim_views",
+      "command": ".venv-pantheon/bin/python3 -m pytest -q services/control-plane/bff/tests/test_control_room_slim_views.py",
+      "result": "20 passed, 1 skipped, 3 warnings in 229.14s",
+      "exit_code": 0
+    },
+    {
+      "name": "probe_management_cross_page_invariants",
+      "command": ".venv-pantheon/bin/python3 -m pytest -q scripts/test_probe_management_cross_page_invariants.py",
+      "result": "100 passed in 60.69s",
+      "exit_code": 0
+    },
+    {
+      "name": "trading_pulse_monitoring_session_scope",
+      "command": ".venv-pantheon/bin/python3 -m pytest -q services/control-plane/bff/tests/test_trading_pulse_monitoring_session_scope.py",
+      "result": "12 passed, 2 warnings in 1.75s",
+      "exit_code": 0
+    },
+    {
+      "name": "shared_fleet_cycle_health_targeted_rerun",
+      "command": ".venv-pantheon/bin/python3 -m pytest -q services/control-plane/bff/tests/test_bff_management_cockpit.py -k test_shared_fleet_cycle_health_coalesces_order_independently_and_never_caches_unavailable",
+      "result": "1 passed, 36 deselected, 3 warnings in 1.14s",
+      "exit_code": 0
+    },
+    {
+      "name": "py_compile_and_writer_audit",
+      "command": ".venv-pantheon/bin/python3 -m py_compile services/control-plane/bff/management_read_models/service.py services/control-plane/bff/personas/service.py services/control-plane/bff/tests/test_bff_management_cockpit.py services/control-plane/bff/tests/test_cockpit_hosted_scale_routes.py",
+      "result": "exit 0; zero new persistent writers/disk caches/cron jobs in diff",
+      "exit_code": 0
+    }
+  ],
+  "acceptance_criteria": {
+    "1_persona_fleet_persona_league_surface": "Satisfied locally: HostedScaleOwnerServer returns meta.surfaces.persona_league={status:'ok',source:'bff_composed'} when live ranking/league data is available and backing owners are healthy (previously {status:'unavailable',source:'missing'}); covered by test_persona_fleet_resolves_persona_league_surface_cleanly_when_ranking_available.",
+    "2_concurrent_probe_burst_fanout_and_contention": "Satisfied locally: 4-route concurrent cold burst reduced proj_league 175->3, proj_cohort 172->3, cycle_health 2->1, rollbacks 2->1, strategy-specs 2->1 per strategy, and idle wall time from ~1.34s to 0.40s (3.3x faster); 10-route concurrent cold burst reduced rollbacks 2->1 and strategy-specs 3->2 per strategy; covered by test_concurrent_probe_burst_coalesces_fleet_ranking_and_cockpit_fanout and unit tests.",
+    "3_focused_pytest_and_zero_new_writers": "Satisfied: 472 passed, 2 skipped across the 7 full pytest suites above (plus targeted rerun), exit code 0, zero new persistent writers, disk caches, cron jobs, or background threads.",
+    "4_evidence_json_recorded": "Satisfied by docs/deployment/evidence/BFF-MGMT-PROBE-LATENCY-AND-FLEET-LEAGUE-20261227/evidence.json."
+  },
+  "not_verified": [
+    "Hosted dev deployment and live acceptance probe run after independent review, PR merge, and deployment."
+  ]
+}
