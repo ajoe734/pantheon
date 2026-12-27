@@ -1,0 +1,68 @@
+{
+  "task_id": "EVOLUTION-RESEARCH-OWNER-EXCLUDED-COUNT-20261227",
+  "owner": "Codex",
+  "reviewer": "Antigravity",
+  "scope": "WP2.1 / WP6.4 research task list. EVOLUTION-RESEARCH-HOSTED-ACCEPT-20261104 AC1.",
+  "verification_environment": "Local synthetic owner responses with viewer authentication, real BFF router and http_request_json_with_headers. Only urllib.request.urlopen is stubbed for the task list regression.",
+  "reproduction": {
+    "commit": "67dfe6d30d63b7818d8b18e49fcda3d14f45f3b3",
+    "command": "python3 -m pytest -q --tb=line --disable-warnings services/control-plane/bff/tests/test_research_tasks_read.py -k scoped_owner_counts_on_every_page",
+    "exit_code": 1,
+    "observed": "Six failures. Both metadata levels returned 0 instead of 1 across three views with and without an additional foreign task."
+  },
+  "expected_and_observed": {
+    "scoped_rows": 25,
+    "export_totals": [
+      26,
+      27
+    ],
+    "excluded_unscoped_count": 1,
+    "views": {
+      "research": {
+        "visible": 8,
+        "hidden": 11
+      },
+      "collector_checks": {
+        "visible": 6,
+        "hidden": 0
+      },
+      "all": {
+        "visible": 14,
+        "hidden": 11
+      }
+    },
+    "pagination": "Page size 200 and all pages of size 4. The page total follows view and visibility. Both meta and meta.surfaces.research_tasks retain the same exclusion count.",
+    "privacy": "One caller-authenticated task list GET per page. Foreign and unstamped task IDs and source totals remain private. Missing authorization and tenant mismatches stop before owner reads. Foreign, unstamped and absent detail requests return the same 404 error code and message.",
+    "validation": "Require all three owner counts when any is supplied. Validate decimal values case-insensitively by header name, scoped count, observed exclusions and export bounds. Inconsistent metadata returns unavailable. Without count headers use the legacy body count. Never add the two counts or derive exclusions from a difference."
+  },
+  "runtime": {
+    "change": "Read-only. No new requests, jobs, emitters, files, caches or persistent writers.",
+    "additional_daily_bytes": 0,
+    "manifest_sync_required": false
+  },
+  "pending": [
+    "Independent review by Antigravity and required CI on the frozen PR head.",
+    "Coordinator to rerun hosted AC1 on the deployed version."
+  ],
+  "residual_findings": [
+    "command_adapters/base.py returns a dict, so repeated response headers with identical spelling collapse before the job reader receives them. Conflicting case variants and comma-joined counts reaching the reader are rejected. No shared transport changes in this task."
+  ],
+  "local_validation": [
+    {
+      "command": "python3 -m pytest -q -p no:cacheprovider --tb=line --disable-warnings services/control-plane/bff/tests/test_research_tasks_read.py services/control-plane/bff/tests/test_bff_research_tasks_reason.py",
+      "passed": 58,
+      "exit_code": 0
+    },
+    {
+      "command": "python3 -m pytest -q -p no:cacheprovider --tb=line --disable-warnings services/control-plane/bff/tests/test_job_read_bounded_owner_list.py services/control-plane/bff/tests/test_research_router.py services/control-plane/bff/research/test_router.py services/control-plane/bff/tests/test_owner_read_context_lifespan.py services/control-plane/bff/tests/test_owner_read_wiring.py",
+      "passed": 102,
+      "exit_code": 0
+    },
+    {
+      "command": "python3 -m pytest -q -p no:cacheprovider --tb=line --disable-warnings scripts/test_verify_research_alpha_owner_reads.py scripts/test_build_research_alpha_owner_export.py services/research/tests/test_research_orchestrator_http_service.py::test_tenant_scoped_task_and_run_reads_carry_independent_totals",
+      "passed": 213,
+      "exit_code": 0
+    }
+  ],
+  "local_validation_note": "Only completed batches are counted. An earlier combined run reached its 180 s timeout and was replaced by the first two batches."
+}
