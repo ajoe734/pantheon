@@ -4,7 +4,7 @@
   "owner": "Antigravity",
   "reviewer": "Codex2",
   "target": "dev",
-  "tested_base": "0e15db92e5c1750ccb15c51560272dcc998d0533",
+  "tested_base": "6b51c652884635a9cc05ae6ebeba24c349dfcffd",
   "includes_prerequisite": {
     "task_id": "PERSONA-MEETING-ORIGINAL-SOURCE-RECOVERY-20261226",
     "pr": 9404,
@@ -12,8 +12,8 @@
     "prior_citation_pr": 9361
   },
   "anchor_commit": "4e4b1b5de8e640743d6dd03f3695f247b1f6ea95",
-  "prior_reviewed_head": "85097f928c45dcc4b67ba774cf812d6c3e66da3c",
-  "merge_dev_commit": "ee3d7d32aa452a7a5ca8de2fae6ad7bf29137925",
+  "prior_reviewed_head": "22da62d1f313b61f14828c953a20ae8eecc67bae",
+  "merge_dev_commit": "9849a07f41c0499f5adc3ef0040bbb323c7ad33f",
   "review_fix_commit": "7babfb1142ab310d8e9040dddfcf7017fb426769",
   "before": {
     "reproduced_conflicts_on_base": [
@@ -62,7 +62,7 @@
       "services/persona/persona_cycle_controller.py:1077-1228 (_record_tool_use, _proposal_segment_citations, _record_tool_citations): preserved unchanged from Round 1 (per-proposal ticket-paired segment citation matching; zero broker/plugin/verifier/permission changes).",
       "integrations/openclaw/test_persona_ooda_runtime.py:899+: updated test_brokered_prompt_guides_verified_tool_citations_and_removes_sessions_yield_ambiguity across all 6 prompt variants to forbid \"verified owner canonical_ref/canonical_ids\" and assert source-distinguishing phrases, \"owner_measurement.artifact_refs result IDs\", and \"no inputs/approvals/guessed prefixes\".",
       "services/persona/test_persona_cycle_controller.py: updated exact neutral_turn pins (115585/115800), updated prompt assertions in existing guidance/budget tests, and added real-broker test_model_visible_mixed_research_receipts_citation_positive_and_negative inspecting only model-visible resp.body[\"result\"] payloads (memory, segment via tool_call auth, exploratory vectorbt 4+1, formal vectorbt 5+1, QuantLib 2+1; positive individual result IDs, empty none_applicable_reason, negative verbatim full lists, non-result refs, bare/guessed prefixes, unused-tool isolation, mutual exclusion, cross-proposal leak, and cross-ticket meeting_action boundary).",
-      "docs/operations/problem-register.md: updated R1 row (L1534) concise instance note with source-distinguishing guidance, real-broker mixed-receipt test, and exact 4-return fixture measurement (65415 -> 65472 B, +57 B, 64 B headroom, 8 consultation reads)."
+      "docs/operations/problem-register.md: clean merge only with origin/dev (6b51c652884635a9cc05ae6ebeba24c349dfcffd); zero new content added (GRANTED-MCP-DISCOVERY retains ownership). Preserved all origin/dev updates verbatim plus this task's previously committed 2256-char R1 note."
     ],
     "byte_deltas": {
       "build_brokered_cycle_prompt": 41,
@@ -71,12 +71,13 @@
       "revision_prompt_suffix": 120,
       "full_revision_prompt": 174,
       "four_return_fixture": 57,
-      "note": "Exact deltas vs origin/dev (bb119806bf75 / 0e15db92e5c1). All prompts stay strictly within 6000 B static and 65536 B turn budgets."
+      "note": "Exact deltas vs origin/dev (6b51c652884635a9cc05ae6ebeba24c349dfcffd): zero upstream drift in integrations/openclaw/persona_ooda_runtime.py and services/persona/persona_cycle_controller.py since 0e15db92e5. Static prompts <= 5960/6000 B; turn prompts <= 65536 B."
     },
     "measured_bytes": {
       "build_brokered_cycle_prompt_p_m": 5900,
-      "build_brokered_cycle_prompt_exp_without": 5934,
-      "build_brokered_cycle_prompt_r1_tw": 5960,
+      "build_brokered_cycle_prompt_exp_without": 5952,
+      "build_brokered_cycle_prompt_r1_tw_empty": 5935,
+      "build_brokered_cycle_prompt_r1_tw_pool": 5960,
       "neutral_turn_day_11_raw": 115585,
       "neutral_turn_day_14_raw": 115800,
       "neutral_turn_14_draft_bytes": 65536,
@@ -90,7 +91,8 @@
         "prompt_bytes": 65472,
         "consultation_reads": 8,
         "headroom_bytes": 64
-      }
+      },
+      "note": "Corrected build_brokered_cycle_prompt_exp_without from prior 5934 B typo to exact measured 5952 B (baseline 5911 B, +41 B), and recorded both TW equity empty (5935 B, baseline 5894 B, +41 B) and pool (5960 B, baseline 5919 B, +41 B)."
     }
   },
   "validation": {
@@ -102,15 +104,7 @@
         "failed": 0,
         "skipped": 0,
         "exit": 0,
-        "duration_s": 16.78
-      },
-      {
-        "command": ".venv-pantheon/bin/python3 -m pytest -q services/persona/test_persona_cycle_controller.py -k test_model_visible_mixed_research_receipts_citation_positive_and_negative",
-        "passed": 1,
-        "failed": 0,
-        "deselected": 231,
-        "exit": 0,
-        "duration_s": 12.34
+        "duration_s": 14.64
       },
       {
         "command": ".venv-pantheon/bin/python3 -m pytest -q services/persona/test_persona_cycle_controller.py",
@@ -118,7 +112,7 @@
         "failed": 0,
         "skipped": 0,
         "exit": 0,
-        "duration_s": 364.92
+        "duration_s": 291.7
       },
       {
         "command": "RETURN_SOURCE_BUDGET_REPORT=$TMPDIR/after_budget.json .venv-pantheon/bin/python3 -m pytest -q services/persona/test_meeting_action_execution.py",
@@ -126,7 +120,7 @@
         "failed": 0,
         "skipped": 2,
         "exit": 0,
-        "duration_s": 214.37,
+        "duration_s": 215.25,
         "notes": "2 skipped tests require RESEARCH_MEETING_TEST_DSN (unset). 4-return fixture prompt_bytes=65472/65536 (+57 B vs origin/dev 65415, 64 B headroom), consultation_reads=8."
       },
       {
@@ -135,7 +129,7 @@
         "failed": 0,
         "skipped": 0,
         "exit": 0,
-        "duration_s": 31.59
+        "duration_s": 34.18
       },
       {
         "command": ".venv-pantheon/bin/python3 -m pytest -q services/openclaw-gateway-adapter/test_persona_tool_broker.py -k \"sessions_yield or action_evidence or tdb_01_to_05_contract\"",
@@ -143,16 +137,16 @@
         "failed": 0,
         "deselected": 112,
         "exit": 0,
-        "duration_s": 14.33
+        "duration_s": 14.06
       },
       {
-        "command": ".venv-pantheon/bin/python3 -m pytest -q services/openclaw-gateway-adapter/test_persona_tool_broker.py -k test_tdb_01_to_05_real_node_mcp_oss_vectorbt_quantlib_dual_persona_e2e",
+        "command": "(cd integrations/openclaw/plugins/pantheon-persona-tools && npm ci --no-audit --no-fund && npm run build) && .venv-pantheon/bin/python3 -m pytest -q services/openclaw-gateway-adapter/test_persona_tool_broker.py -k test_tdb_01_to_05_real_node_mcp_oss_vectorbt_quantlib_dual_persona_e2e",
         "passed": 1,
         "failed": 0,
         "deselected": 114,
         "exit": 0,
-        "duration_s": 55.91,
-        "notes": "Real Node MCP + vectorbt 1.1.1 + QuantLib 1.43 dual-persona E2E passed on first run."
+        "duration_s": 39.12,
+        "notes": "Real Node MCP + vectorbt 1.1.1 + QuantLib 1.43 dual-persona E2E passed on first built run (gitignored plugin node_modules/dist built cleanly; initial run skipped before npm ci && npm run build)."
       },
       {
         "command": ".venv-pantheon/bin/python3 scripts/check_test_wall_clock.py check && .venv-pantheon/bin/python3 scripts/ci_test_inventory.py check && git diff --check origin/dev",
@@ -173,7 +167,7 @@
     "new_queues": 0,
     "new_jobs": 0,
     "new_permissions": 0,
-    "prompt_byte_delta": "Small positive delta vs origin/dev (+41 B build_brokered_cycle_prompt, +13 B _render_case_file_prompt header, +120 B _revision_prompt_suffix, +57 B 4-return fixture). Static brokered prompts <= 5960/6000 B; neutral_turn_14 draft/preview/revision = 65536/64462/65532 B; 4-return fixture = 65472/65536 B (64 B headroom).",
+    "prompt_byte_delta": "Small positive delta vs origin/dev 6b51c65288 (+41 B build_brokered_cycle_prompt, +13 B _render_case_file_prompt header, +120 B _revision_prompt_suffix, +57 B 4-return fixture). Static brokered prompts <= 5960/6000 B; neutral_turn_14 draft/preview/revision = 65536/64462/65532 B; 4-return fixture = 65472/65536 B (64 B headroom).",
     "manifest_sync_required": false
   },
   "hosted": "Controlled unit, broker, and controller tests only. These results are NOT hosted real-model acceptance. No hosted mutation, deployment, or live daily cycle was executed.",
@@ -181,5 +175,27 @@
     "integrations/openclaw/persona_agent_sync.py:895 SOUL.md template still mentions sessions_yield alongside sessions_spawn and native announce; outside this task's 6-file artifact scope (coordinate via GRANTED-MCP-DISCOVERY, do not edit in parallel).",
     "services/persona/persona_cycle_controller.py:1069,1074 check_proposal_citations docstring and CaseFileCitationError text still say \"memory tool\" (internal only; outer failure is case_file_citation_invalid); left unchanged to preserve existing verification code and error messages.",
     "Passive observation of future hosted daily cycles after deployment remains non-blocking operational monitoring; controlled tests do not prove live model compliance."
-  ]
+  ],
+  "prior_ci_failure": {
+    "pr": 9423,
+    "head_sha": "22da62d1f313b61f14828c953a20ae8eecc67bae",
+    "codex2_review_approved": true,
+    "workflow_run_id": 52056373585,
+    "failed_jobs": [
+      {
+        "name": "Test sweep (shard 1)",
+        "job_id": 160988316818,
+        "url": "https://github.com/ajoe734/pantheon/actions/runs/52056373585/job/160988316818",
+        "reason": "FAIL  600.0s scripts/test_dev_tw_market_refresh.py  TIMEOUT after 600s"
+      },
+      {
+        "name": "Service suites",
+        "job_id": 161016503554,
+        "url": "https://github.com/ajoe734/pantheon/actions/runs/52056373585/job/161016503554",
+        "reason": "Rollup failed due to Test sweep (shard 1) timeout"
+      }
+    ],
+    "tracked_by_pr": 9427,
+    "tracked_by_note": "TW-CHIP #9427 (OPEN head 4c0fa27838 observed Test sweep (shard 1) and Service suites SUCCESS). No edits made to scripts/test_dev_tw_market_refresh.py, no timeouts relaxed, no tests skipped."
+  }
 }
