@@ -153,6 +153,13 @@ for `--live`):
   supplied, their extracted pinned entries must match).
 
 How the builder verifies the existing Dev SSH key before calling `ssh`:
+- Before **each** Dev SSH connection, the builder re-validates the key file
+  (`O_NOFOLLOW`, regular, non-empty, owner-only permissions), stages a
+  transient `0600` private copy inside a temporary directory (removed on exit)
+  that is passed directly to `ssh -i`, and verifies the derived public key
+  still matches the initially resolved key so mid-run key replacement stops
+  immediately. Expiration checks use full-precision UTC sampled after reading
+  the remote metadata or OS Login profile and immediately before connecting.
 - When effective Dev OS Login is **disabled** or unset (`enable-oslogin` on VM
   takes precedence; otherwise project `commonInstanceMetadata`, defaulting to
   disabled): checks effective `ssh-keys` metadata (VM `ssh-keys`, plus project

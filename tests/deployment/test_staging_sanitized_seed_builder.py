@@ -6,6 +6,7 @@ import os
 from pathlib import Path
 import shlex
 import shutil
+import stat
 import subprocess
 from subprocess import run
 import sys
@@ -15,6 +16,8 @@ import time
 import pytest
 
 from scripts.deploy import staging_build_sanitized_seed as builder
+
+_REAL_NOW = builder.now
 
 CREATED = datetime(2026, 11, 9, tzinfo=timezone.utc)
 NAME = "pantheon-stg-sanitized-seed-20261109-v6"
@@ -30,7 +33,10 @@ FIXTURE_PUBKEY_LINE = f"{FIXTURE_PUBKEY_TYPE} {FIXTURE_PUBKEY_BLOB}"
 ALT_PUBKEY_BLOB = base64.b64encode(
     b"\x00\x00\x00\x0bssh-ed25519\x00\x00\x00\x20" + b"\x22" * 32
 ).decode("ascii")
+ALT_PUBKEY = (FIXTURE_PUBKEY_TYPE, ALT_PUBKEY_BLOB)
 ALT_PUBKEY_LINE = f"{FIXTURE_PUBKEY_TYPE} {ALT_PUBKEY_BLOB}"
+FIXTURE_PRIVATE_KEY_TEXT = "fixture-private-key-placeholder\n"
+ALT_PRIVATE_KEY_TEXT = "alt-private-key-placeholder\n"
 FIXTURE_HOSTKEY_BLOB = base64.b64encode(
     b"\x00\x00\x00\x0bssh-ed25519\x00\x00\x00\x20" + b"\x33" * 32
 ).decode("ascii")
@@ -194,12 +200,17 @@ class Cloud:
         assert "instance/id" in command and str(instance_id) in command
 
     def run_dev_ssh(self, user, key_file, pinned_known_hosts, remote_script, data=b"", timeout=600):
+        key_path = Path(key_file)
+        assert stat.S_IMODE(key_path.stat().st_mode) == 0o600
+        if self.key_file is not None:
+            assert key_path != self.key_file
+        assert key_path.read_text(encoding="utf-8") == FIXTURE_PRIVATE_KEY_TEXT
         assert pinned_known_hosts == [FIXTURE_KNOWN_HOSTS]
         assert "project/project-id" in remote_script and builder.DEV in remote_script
         assert "instance/name" in remote_script and builder.VM in remote_script
         assert "instance/id" in remote_script and builder.VM_ID in remote_script
         assert builder.DEV_EXEC in remote_script
-        call = (user, Path(key_file), list(pinned_known_hosts), remote_script, data)
+        call = (user, key_path, list(pinned_known_hosts), remote_script, data)
         self.dev_ssh_calls.append(call)
         self.calls.append((builder.DEV, ("dev-ssh", user, remote_script)))
         if self.dev_ssh_hook is not None:
@@ -310,9 +321,9 @@ class Cloud:
         return b""
 
 
-def _write_fixture_key(tmp_path, name="dev_fixture_key", mode=0o600):
+def _write_fixture_key(tmp_path, name="dev_fixture_key", mode=0o600, content=FIXTURE_PRIVATE_KEY_TEXT):
     key_file = tmp_path / name
-    key_file.write_text("fixture-private-key-placeholder\n", encoding="utf-8")
+    key_file.write_text(content, encoding="utf-8")
     key_file.chmod(mode)
     return key_file
 
@@ -323,9 +334,18 @@ def fake(monkeypatch, tmp_path):
     monkeypatch.setenv("DEV_DEPLOY_SSH_USER", FIXTURE_SSH_USER)
     monkeypatch.setenv("DEV_DEPLOY_SSH_KEY_FILE", str(key_file))
     monkeypatch.setenv("DEV_DEPLOY_SSH_KNOWN_HOSTS", FIXTURE_KNOWN_HOSTS)
-    monkeypatch.setattr(builder, "read_public_key", lambda p: (
-        FIXTURE_PUBKEY if Path(p) == key_file else pytest.fail(f"unexpected key path: {p}")
-    ))
+
+    def fake_read_public_key(path):
+        key_path = Path(path)
+        assert stat.S_IMODE(key_path.stat().st_mode) == 0o600
+        text = key_path.read_text(encoding="utf-8")
+        if text == FIXTURE_PRIVATE_KEY_TEXT:
+            return FIXTURE_PUBKEY
+        if text == ALT_PRIVATE_KEY_TEXT:
+            return ALT_PUBKEY
+        pytest.fail(f"unexpected key content at {path}")
+
+    monkeypatch.setattr(builder, "read_public_key", fake_read_public_key)
     mock = Cloud(key_file=key_file)
     monkeypatch.setattr(builder, "cloud", mock)
     monkeypatch.setattr(builder, "run_dev_ssh", mock.run_dev_ssh)
@@ -1443,6 +1463,8 @@ def _setup_fake_binaries(
     fail_tunnel=False,
     fail_ssh=False,
     set_user_env=True,
+    swap_key_before_pg_dump_returns=False,
+    swap_key_during_vm_describe=False,
 ):
     key_file = _write_fixture_key(tmp_path)
     monkeypatch.setenv("DEV_DEPLOY_SSH_KEY_FILE", str(key_file))
@@ -1481,6 +1503,9 @@ SCHEMA = {SCHEMA.decode()!r}
 OSLOGIN_PROFILE = {dev_oslogin_profile!r}
 FAIL_TUNNEL = {fail_tunnel!r}
 DRIFT_ON_SSH = {drift_on_ssh!r}
+KEY_FILE = {str(key_file)!r}
+ALT_PRIVATE_KEY_TEXT = {ALT_PRIVATE_KEY_TEXT!r}
+SWAP_KEY_DURING_VM_DESCRIBE = {swap_key_during_vm_describe!r}
 CATALOG = {{EVENTS: {{"event_id": "text"}}, "other.empty": {{"id": "text"}}}}
 ROWS = [{{"event_id": "seed-17"}}]
 
@@ -1516,6 +1541,8 @@ state = json.loads(state_path.read_text())
 if project == DEV:
     if args[:3] == ["compute", "instances", "describe"]:
         entry = next_entry("dev_vm_seq", "dev_vm_idx")
+        if SWAP_KEY_DURING_VM_DESCRIBE and state["dev_vm_idx"] == 1:
+            Path(KEY_FILE).write_text(ALT_PRIVATE_KEY_TEXT, encoding="utf-8")
         if "error" in entry:
             sys.exit(entry["error"])
         doc = dict(entry)
@@ -1607,14 +1634,23 @@ else:
     fake_keygen.write_text(f"""#!{sys.executable}
 import json
 from pathlib import Path
+import stat
 import sys
 
 log_path = Path({str(log_file)!r})
 argv = sys.argv[1:]
 with log_path.open("a", encoding="utf-8") as fh:
     fh.write(json.dumps({{"tool": "ssh-keygen", "argv": argv}}) + "\\n")
-assert argv == ["-y", "-P", "", "-f", {str(key_file)!r}], argv
-sys.stdout.write({FIXTURE_PUBKEY_LINE!r} + "\\n")
+assert len(argv) == 5 and argv[:4] == ["-y", "-P", "", "-f"], argv
+key_path = Path(argv[4])
+assert stat.S_IMODE(key_path.stat().st_mode) == 0o600, stat.S_IMODE(key_path.stat().st_mode)
+text = key_path.read_text(encoding="utf-8")
+if text == {FIXTURE_PRIVATE_KEY_TEXT!r}:
+    sys.stdout.write({FIXTURE_PUBKEY_LINE!r} + "\\n")
+elif text == {ALT_PRIVATE_KEY_TEXT!r}:
+    sys.stdout.write({ALT_PUBKEY_LINE!r} + "\\n")
+else:
+    sys.exit(1)
 """)
     fake_keygen.chmod(0o755)
 
@@ -1635,6 +1671,10 @@ SERVER_HOST_KEY = {server_host_key!r}
 REMOTE_INSTANCE_ID = {remote_instance_id!r}
 DRIFT_ON_SSH = {drift_on_ssh!r}
 FAIL_SSH = {fail_ssh!r}
+KEY_FILE = {str(key_file)!r}
+FIXTURE_PRIVATE_KEY_TEXT = {FIXTURE_PRIVATE_KEY_TEXT!r}
+ALT_PRIVATE_KEY_TEXT = {ALT_PRIVATE_KEY_TEXT!r}
+SWAP_KEY_BEFORE_PG_DUMP_RETURNS = {swap_key_before_pg_dump_returns!r}
 SCHEMA = {SCHEMA.decode()!r}
 EVENTS = {builder.EVENTS!r}
 CATALOG = {{EVENTS: {{"event_id": "text"}}, "other.empty": {{"id": "text"}}}}
@@ -1650,7 +1690,13 @@ with log_path.open("a", encoding="utf-8") as fh:
 
 # Verify hardened OpenSSH options.
 assert "-F" in argv and argv[argv.index("-F") + 1] == "/dev/null", argv
-assert "-i" in argv and argv[argv.index("-i") + 1] == {str(key_file)!r}, argv
+assert "-i" in argv, argv
+staged_key = Path(argv[argv.index("-i") + 1])
+assert staged_key != Path(KEY_FILE), staged_key
+assert stat.S_IMODE(staged_key.stat().st_mode) == 0o600, stat.S_IMODE(staged_key.stat().st_mode)
+if staged_key.read_text(encoding="utf-8") != FIXTURE_PRIVATE_KEY_TEXT:
+    sys.stderr.write("Unverified key passed to ssh\\n")
+    sys.exit(255)
 assert "-T" in argv
 opts = [argv[i + 1] for i, a in enumerate(argv) if a == "-o"]
 for required in (
@@ -1704,6 +1750,8 @@ if FAIL_SSH:
     sys.exit(255)
 
 if "pg_dump" in remote_cmd:
+    if SWAP_KEY_BEFORE_PG_DUMP_RETURNS:
+        Path(KEY_FILE).write_text(ALT_PRIVATE_KEY_TEXT, encoding="utf-8")
     sys.stdout.buffer.write(SCHEMA.encode())
 else:
     assert b"READ ONLY" in stdin_data and b"LIMIT 20" in stdin_data
@@ -1912,6 +1960,200 @@ def test_fake_binaries_enforce_host_identity_and_metadata_fingerprint(
     # Both before and after Dev metadata snapshots must run even on failure.
     assert len(dev_vm_describes) == 2
     assert len(dev_proj_describes) == 2
+    assert not [
+        argv for argv in gcloud_calls
+        if argv[0] == f"--project={builder.STAGING}" and (
+            argv[2:4] == ["compute", "ssh"] or (len(argv) >= 5 and argv[4] == "create")
+        )
+    ]
+
+
+def test_now_preserves_utc_microseconds(monkeypatch):
+    sample = datetime(2026, 11, 9, 0, 0, 0, 800_000, tzinfo=timezone.utc)
+
+    class FixedDatetime(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            assert tz is timezone.utc
+            return sample
+
+    monkeypatch.setattr(builder, "datetime", FixedDatetime)
+    result = _REAL_NOW()
+    assert result == sample
+    assert result.microsecond == 800_000
+    assert result.tzinfo is timezone.utc
+
+
+@pytest.mark.parametrize("expire_on,should_accept", [
+    ("2026-11-09T00:00:00.500+00:00", False),
+    ("2026-11-09T00:00:00.500Z", False),
+    ("2026-11-09T00:00:00.800Z", False),
+    ("2026-11-09T00:00:00.800001Z", True),
+])
+def test_dev_metadata_expire_on_enforces_subsecond_utc_precision(
+    fake, monkeypatch, expire_on, should_accept,
+):
+    clock = datetime(2026, 11, 9, 0, 0, 0, 800_000, tzinfo=timezone.utc)
+    monkeypatch.setattr(builder, "now", lambda: clock)
+    payload = json.dumps({"userName": FIXTURE_SSH_USER, "expireOn": expire_on})
+    fake.dev_project_metadata["commonInstanceMetadata"]["items"] = [{
+        "key": "ssh-keys",
+        "value": f"{FIXTURE_SSH_USER}:{FIXTURE_PUBKEY_LINE} google-ssh {payload}",
+    }]
+    if should_accept:
+        assert builder.dev_schema() == SCHEMA
+        assert len(fake.dev_ssh_calls) == 1
+    else:
+        with pytest.raises(builder.Error, match="Dev SSH key is expired"):
+            builder.dev_schema()
+        assert not fake.dev_ssh_calls
+        assert builder.main(LIVE) == 1
+        assert not fake.dev_ssh_calls
+
+
+def test_dev_oslogin_expiry_sampled_after_describe_profile_with_subsecond_precision(fake, monkeypatch):
+    # Case 1 (exact Codex repro): key expires at 00:00:01; clock starts at 00:00:00.800
+    # and advances to 00:00:02.800 during os-login describe-profile.
+    t_before = datetime(2026, 11, 9, 0, 0, 0, 800_000, tzinfo=timezone.utc)
+    t_after = datetime(2026, 11, 9, 0, 0, 2, 800_000, tzinfo=timezone.utc)
+    current = {"now": t_before}
+    monkeypatch.setattr(builder, "now", lambda: current["now"])
+    fake.vm["metadata"]["items"] = [{"key": "enable-oslogin", "value": "TRUE"}]
+    exp_usec = str(int((CREATED + timedelta(seconds=1)).timestamp()) * 1_000_000)
+    fake.dev_oslogin_profile["sshPublicKeys"] = {
+        "fp1": {"key": FIXTURE_PUBKEY_LINE, "expirationTimeUsec": exp_usec}
+    }
+
+    def advance_on_profile(project, *args, data=b"", **kwargs):
+        out = fake(project, *args, data=data, **kwargs)
+        if project == builder.DEV and args == ("compute", "os-login", "describe-profile", "--format=json"):
+            current["now"] = t_after
+        return out
+
+    monkeypatch.setattr(builder, "cloud", advance_on_profile)
+    with pytest.raises(builder.Error, match="Dev OS Login SSH key is expired"):
+        builder.dev_schema()
+    assert not fake.dev_ssh_calls
+    current["now"] = t_before
+    assert builder.main(LIVE) == 1
+    assert not fake.dev_ssh_calls
+
+    # Case 2: sub-second OS Login expiry evaluated with full microsecond precision.
+    monkeypatch.setattr(builder, "cloud", fake)
+    current["now"] = t_before
+    base_usec = int(CREATED.timestamp()) * 1_000_000
+    for usec in (base_usec + 500_000, base_usec + 800_000):
+        fake.dev_oslogin_profile["sshPublicKeys"] = {
+            "fp1": {"key": FIXTURE_PUBKEY_LINE, "expirationTimeUsec": str(usec)}
+        }
+        with pytest.raises(builder.Error, match="Dev OS Login SSH key is expired"):
+            builder.dev_schema()
+        assert not fake.dev_ssh_calls
+    fake.dev_oslogin_profile["sshPublicKeys"] = {
+        "fp1": {"key": FIXTURE_PUBKEY_LINE, "expirationTimeUsec": str(base_usec + 800_001)}
+    }
+    assert builder.dev_schema() == SCHEMA
+    assert len(fake.dev_ssh_calls) == 1
+
+    # Case 3: OS Login disabled with metadata expireOn at 00:00:01Z; clock advances
+    # from 00:00:00.800 to 00:00:02.800 during project-info describe.
+    fake.dev_ssh_calls.clear()
+    fake.vm["metadata"]["items"] = [{"key": "enable-oslogin", "value": "FALSE"}]
+    payload = json.dumps({"userName": FIXTURE_SSH_USER, "expireOn": "2026-11-09T00:00:01Z"})
+    fake.dev_project_metadata["commonInstanceMetadata"]["items"] = [{
+        "key": "ssh-keys",
+        "value": f"{FIXTURE_SSH_USER}:{FIXTURE_PUBKEY_LINE} google-ssh {payload}",
+    }]
+    current["now"] = t_before
+
+    def advance_on_project_info(project, *args, data=b"", **kwargs):
+        out = fake(project, *args, data=data, **kwargs)
+        if project == builder.DEV and args == ("compute", "project-info", "describe", "--format=json"):
+            current["now"] = t_after
+        return out
+
+    monkeypatch.setattr(builder, "cloud", advance_on_project_info)
+    with pytest.raises(builder.Error, match="Dev SSH key is expired"):
+        builder.dev_schema()
+    assert not fake.dev_ssh_calls
+    current["now"] = t_before
+    assert builder.main(LIVE) == 1
+    assert not fake.dev_ssh_calls
+
+
+@pytest.mark.parametrize("mutation", [
+    "replace_with_alt_key_file",
+    "read_public_key_returns_alt",
+    "chmod_world_readable",
+    "replace_with_symlink",
+    "delete_key_file",
+])
+def test_dev_key_swapped_before_second_ssh_blocks_psql(fake, monkeypatch, tmp_path, mutation):
+    original_read = builder.read_public_key
+    read_calls = []
+    flip_alt = {"value": False}
+
+    def counting_read(path):
+        read_calls.append(Path(path))
+        if flip_alt["value"]:
+            return ALT_PUBKEY
+        return original_read(path)
+
+    monkeypatch.setattr(builder, "read_public_key", counting_read)
+
+    def mutate_before_pg_dump_returns(call):
+        assert "pg_dump" in call[3]
+        if mutation == "replace_with_alt_key_file":
+            fake.key_file.write_text(ALT_PRIVATE_KEY_TEXT, encoding="utf-8")
+        elif mutation == "read_public_key_returns_alt":
+            flip_alt["value"] = True
+        elif mutation == "chmod_world_readable":
+            fake.key_file.chmod(0o644)
+        elif mutation == "replace_with_symlink":
+            target = _write_fixture_key(tmp_path, name="symlink_target_key")
+            fake.key_file.unlink()
+            fake.key_file.symlink_to(target)
+        elif mutation == "delete_key_file":
+            fake.key_file.unlink()
+        return None
+
+    fake.dev_ssh_hook = mutate_before_pg_dump_returns
+    assert builder.main(LIVE) == 1
+    assert len(fake.dev_ssh_calls) == 1
+    assert "pg_dump" in fake.dev_ssh_calls[0][3]
+    assert not _staging_ssh_calls(fake)
+    assert not any(fake.inventory.values())
+    if mutation in ("replace_with_alt_key_file", "read_public_key_returns_alt"):
+        assert len(read_calls) >= 3
+
+
+@pytest.mark.parametrize("swap_mode", [
+    "before_pg_dump_returns",
+    "during_vm_describe",
+])
+def test_dev_key_swapped_during_metadata_check_uses_staged_copy_then_blocks_second_ssh(
+    tmp_path, monkeypatch, swap_mode,
+):
+    _, log_file = _setup_fake_binaries(
+        tmp_path,
+        monkeypatch,
+        dev_vm_seq=[_dev_vm_doc()],
+        dev_project_seq=[_dev_project_doc(items=[
+            {"key": "ssh-keys", "value": f"{FIXTURE_SSH_USER}:{FIXTURE_PUBKEY_LINE}"}
+        ])],
+        swap_key_before_pg_dump_returns=(swap_mode == "before_pg_dump_returns"),
+        swap_key_during_vm_describe=(swap_mode == "during_vm_describe"),
+    )
+
+    assert builder.main(LIVE) == 1
+
+    records = _read_invocations(log_file)
+    ssh_calls = [r["argv"] for r in records if r["tool"] == "ssh"]
+    keygen_calls = [r["argv"] for r in records if r["tool"] == "ssh-keygen"]
+    gcloud_calls = [r["argv"] for r in records if r["tool"] == "gcloud"]
+    assert len(ssh_calls) == 1
+    assert "pg_dump" in ssh_calls[0][-1]
+    assert len(keygen_calls) == 3
     assert not [
         argv for argv in gcloud_calls
         if argv[0] == f"--project={builder.STAGING}" and (

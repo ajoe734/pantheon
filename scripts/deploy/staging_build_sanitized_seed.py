@@ -62,7 +62,7 @@ def require(ok, reason):
 
 
 def now():
-    return datetime.now(timezone.utc).replace(microsecond=0)
+    return datetime.now(timezone.utc)
 
 
 def canonical(value):
@@ -285,6 +285,17 @@ def parse_iso8601_utc(value):
     return dt.astimezone(timezone.utc)
 
 
+def _require_utc(dt):
+    require(isinstance(dt, datetime) and dt.tzinfo is not None, "timestamp must include timezone")
+    return dt.astimezone(timezone.utc)
+
+
+def _utc_epoch_usec(dt):
+    utc = _require_utc(dt)
+    delta = utc - datetime(1970, 1, 1, tzinfo=timezone.utc)
+    return (delta.days * 86400 + delta.seconds) * 1_000_000 + delta.microseconds
+
+
 def _require_regular_path(raw_path, label, *, private=False):
     require(isinstance(raw_path, str) and bool(raw_path)
             and "\n" not in raw_path and "\r" not in raw_path and "\x00" not in raw_path,
@@ -299,6 +310,46 @@ def _require_regular_path(raw_path, label, *, private=False):
         require((stat.S_IMODE(info.st_mode) & 0o077) == 0,
                 f"{label} must not be group/world accessible")
     return path
+
+
+def _read_private_key_bytes(raw_path):
+    text_path = str(raw_path) if isinstance(raw_path, Path) else raw_path
+    require(isinstance(text_path, str) and bool(text_path)
+            and "\n" not in text_path and "\r" not in text_path and "\x00" not in text_path,
+            "invalid Dev SSH key file")
+    path = Path(text_path)
+    require(path.is_absolute(), "Dev SSH key file must be an absolute path")
+    require(not path.is_symlink(), "Dev SSH key file cannot be a symlink")
+    fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+    try:
+        info = os.fstat(fd)
+        require(stat.S_ISREG(info.st_mode), "Dev SSH key file must be a regular file")
+        require(info.st_size > 0, "Dev SSH key file is empty")
+        require(info.st_size <= 1024 * 1024, "Dev SSH key file is too large")
+        require((stat.S_IMODE(info.st_mode) & 0o077) == 0,
+                "Dev SSH key file must not be group/world accessible")
+        chunks = []
+        total = 0
+        while True:
+            chunk = os.read(fd, 65536)
+            if not chunk:
+                break
+            total += len(chunk)
+            require(total <= 1024 * 1024, "Dev SSH key file is too large")
+            chunks.append(chunk)
+    finally:
+        os.close(fd)
+    data = b"".join(chunks)
+    require(len(data) > 0, "Dev SSH key file is empty")
+    return path, data
+
+
+def _write_private_temp_file(directory, name, data):
+    target = Path(directory) / name
+    fd = os.open(target, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    with os.fdopen(fd, "wb") as fh:
+        fh.write(data)
+    return target
 
 
 def read_public_key(key_file):
@@ -334,7 +385,7 @@ def resolve_dev_ssh_config(user=None, key_file=None, known_hosts_file=None):
         require(cli_key == env_key, "conflicting Dev SSH key file")
     resolved_key = cli_key if cli_key is not None else env_key
     require(resolved_key is not None and bool(resolved_key), "missing Dev SSH key file")
-    key_path = _require_regular_path(resolved_key, "Dev SSH key file", private=True)
+    key_path, key_bytes = _read_private_key_bytes(resolved_key)
 
     env_kh_file = os.environ.get("DEV_DEPLOY_SSH_KNOWN_HOSTS_FILE")
     cli_kh_file = str(known_hosts_file) if known_hosts_file is not None else None
@@ -361,7 +412,9 @@ def resolve_dev_ssh_config(user=None, key_file=None, known_hosts_file=None):
     pinned_entries = file_entries if file_entries is not None else env_entries
     require(pinned_entries, "missing pinned Dev host key")
 
-    pubkey = read_public_key(key_path)
+    with tempfile.TemporaryDirectory(prefix="pantheon-dev-key-") as key_dir:
+        staged_key = _write_private_temp_file(key_dir, "id_dev", key_bytes)
+        pubkey = read_public_key(staged_key)
     return {
         "user": resolved_user,
         "key_file": key_path,
@@ -431,9 +484,10 @@ def effective_dev_os_login(snapshot):
     return False
 
 
-def verify_dev_metadata_ssh_key(snapshot, pubkey, user, at):
+def verify_dev_metadata_ssh_key(snapshot, pubkey, user, at=None):
     require(isinstance(user, str) and bool(user) and SSH_USER_RE.fullmatch(user),
             "missing or invalid Dev SSH user")
+    checked_at = _require_utc(now() if at is None else at)
     vm_items = snapshot["vm"]["items"]
     blocked = False
     if "block-project-ssh-keys" in vm_items:
@@ -473,7 +527,7 @@ def verify_dev_metadata_ssh_key(snapshot, pubkey, user, at):
                     expire_dt = parse_iso8601_utc(payload["expireOn"])
                 except Error:
                     continue
-                if expire_dt > at:
+                if expire_dt > checked_at:
                     return user
                 saw_expired = True
                 continue
@@ -483,12 +537,13 @@ def verify_dev_metadata_ssh_key(snapshot, pubkey, user, at):
     raise Error("Dev SSH key is not registered")
 
 
-def verify_dev_os_login_key(pubkey, requested_user, at):
+def verify_dev_os_login_key(pubkey, requested_user, at=None):
     profile = json.loads(cloud(DEV, "compute", "os-login", "describe-profile", "--format=json"))
     require(isinstance(profile, dict), "invalid Dev OS Login profile")
     ssh_keys = profile.get("sshPublicKeys")
     require(isinstance(ssh_keys, dict), "missing Dev OS Login sshPublicKeys")
-    at_usec = int(at.timestamp()) * 1_000_000 + at.microsecond
+    checked_at = now() if at is None else at
+    at_usec = _utc_epoch_usec(checked_at)
     saw_expired = False
     matched_valid = False
     for entry in ssh_keys.values():
@@ -582,19 +637,23 @@ def run_dev_ssh(user, key_file, pinned_known_hosts, remote_script, data=b"", tim
 
 def dev_ssh(command, data=b"", *, config=None):
     cfg = config if config is not None else resolve_dev_ssh_config()
-    before_meta = dev_metadata_snapshot()
-    at = now()
-    if effective_dev_os_login(before_meta):
-        ssh_user = verify_dev_os_login_key(cfg["public_key"], cfg["user"], at)
-    else:
-        ssh_user = verify_dev_metadata_ssh_key(before_meta, cfg["public_key"], cfg["user"], at)
-    guard = remote_identity_guard(DEV, VM, VM_ID)
-    try:
-        return run_dev_ssh(
-            ssh_user, cfg["key_file"], cfg["pinned_known_hosts"], guard + command, data=data
-        )
-    finally:
-        check_dev_metadata_unchanged(before_meta)
+    _, key_bytes = _read_private_key_bytes(cfg["key_file"])
+    with tempfile.TemporaryDirectory(prefix="pantheon-dev-key-") as key_dir:
+        staged_key = _write_private_temp_file(key_dir, "id_dev", key_bytes)
+        current_pubkey = read_public_key(staged_key)
+        require(current_pubkey == cfg["public_key"], "Dev SSH key changed")
+        before_meta = dev_metadata_snapshot()
+        if effective_dev_os_login(before_meta):
+            ssh_user = verify_dev_os_login_key(current_pubkey, cfg["user"])
+        else:
+            ssh_user = verify_dev_metadata_ssh_key(before_meta, current_pubkey, cfg["user"])
+        guard = remote_identity_guard(DEV, VM, VM_ID)
+        try:
+            return run_dev_ssh(
+                ssh_user, staged_key, cfg["pinned_known_hosts"], guard + command, data=data
+            )
+        finally:
+            check_dev_metadata_unchanged(before_meta)
 
 
 def dev_schema(*, config=None):
