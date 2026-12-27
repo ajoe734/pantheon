@@ -1758,6 +1758,26 @@ def test_wait_probe_never_revives_ineligible_rows_or_spends_budget_offline(parke
     assert recovery_exhausted({**row, "last_error": "validation: " + _REFUSED})
     assert recovery_exhausted({**row, "last_error": "http_error=403 Forbidden"})
     assert recovery_exhausted({**row, "replay_count": AUTO_REDRIVE_MAX_PER_ITEM})
+    for transient_reason in (
+        "waited_ticket_verification_unavailable:URLError",
+        "waited_ticket_verification_unavailable:research_owner_http_503",
+        "waited_ticket_verification_unavailable:research_owner_http_429",
+        "waited_ticket_verification_unavailable:TimeoutError",
+    ):
+        assert not recovery_exhausted({**row, "last_error": transient_reason})
+        assert recovery_exhausted({**row, "phase": "pending", "last_error": transient_reason})
+        assert recovery_exhausted({**row, "memo_id": "mem-1", "last_error": transient_reason})
+        assert recovery_exhausted({**row, "replay_count": AUTO_REDRIVE_MAX_PER_ITEM, "last_error": transient_reason})
+    for non_transient_reason in (
+        "waited_ticket_verification_unavailable:research_owner_http_404",
+        "waited_ticket_verification_unavailable:research_owner_http_403",
+        "waited_ticket_verification_unavailable:evidence_changed_or_missing",
+        "wrapped: waited_ticket_verification_unavailable:URLError",
+        "waited_ticket_verification_unavailable:URLError ",
+        "waited_ticket_verification_unavailable: URLError",
+        "waited_ticket_verification_unavailable:",
+    ):
+        assert recovery_exhausted({**row, "last_error": non_transient_reason})
     request = wf._api_get(config, f"/api/consult/requests/{mid}")
     meeting = wf._api_get(config, f"/api/consult/meetings/{mid}")
 
@@ -2320,8 +2340,9 @@ def test_waited_ticket_sustained_transient_fault_exhausts_to_execution_failed(
     row = state.get(**key)
     assert row["status"] == "dead_letter"
     assert row["blocked_count"] == 3
+    assert row["replay_count"] == 1
     assert str(row["last_error"] or "").startswith("waited_ticket_verification_unavailable:")
-    assert recovery_exhausted(row) is True
+    assert recovery_exhausted(row) is False
 
     base = "/api/consult/meetings"
     detail = wf._api_get(cfg, f"{base}/{mid}")
@@ -2334,9 +2355,45 @@ def test_waited_ticket_sustained_transient_fault_exhausts_to_execution_failed(
     assert not scopes
     assert not _chair_api_memos(stack, mid)
 
-    fourth = _chair_tick(stack)
-    assert fourth["recovery"]["redriven"] == []
-    assert mid in fourth["recovery"]["exhausted"]
+    # Sustained outage does not burn remaining replays while the probe still fails.
+    for _ in range(2):
+        still_down = _chair_tick(stack)
+        assert still_down["recovery"]["probe_failed"]
+        assert still_down["recovery"]["redriven"] == []
+        assert still_down["recovery"]["exhausted"] == []
+        assert still_down["completed"] == 0
+        assert state.get(**key)["replay_count"] == 1
+        assert state.get(**key)["status"] == "dead_letter"
+
+    # Flapping outage: probe passes (hit 0), then 3 claim reads fail (hits 1-3),
+    # exhausting the remaining 2 replays up to AUTO_REDRIVE_MAX_PER_ITEM.
+    flap_hits = 0
+
+    def flapping_owner(method, path, tenant, **kwargs):
+        nonlocal flap_hits
+        reads.append(path)
+        if method == "GET" and path.endswith(suffix):
+            hit = flap_hits
+            flap_hits += 1
+            if hit % 4 != 0:
+                _raise_transient_read_fault(fault, mo)
+        return owner(method, path, tenant, **kwargs)
+
+    monkeypatch.setattr(mo, "_action_request", flapping_owner)
+    for expected_replay in range(2, AUTO_REDRIVE_MAX_PER_ITEM + 1):
+        t1 = _chair_tick(stack)
+        assert t1["recovery"]["redriven"] == [mid] and t1["blocked"] == 1, t1
+        t2 = _chair_tick(stack)
+        assert t2["blocked"] == 1, t2
+        t3 = _chair_tick(stack)
+        assert t3["dead_lettered"] == 1, t3
+        cur = state.get(**key)
+        assert cur["status"] == "dead_letter" and cur["replay_count"] == expected_replay
+
+    assert recovery_exhausted(state.get(**key)) is True
+    exhaust_tick = _chair_tick(stack)
+    assert exhaust_tick["recovery"]["redriven"] == []
+    assert mid in exhaust_tick["recovery"]["exhausted"]
     assert wf._api_get(cfg, f"/api/consult/requests/{mid}")["status"] == "failed"
 
     reads_after_exhaust = len(reads)
@@ -2344,6 +2401,273 @@ def test_waited_ticket_sustained_transient_fault_exhausts_to_execution_failed(
         tick = _chair_tick(stack)
         assert tick["recovery"]["redriven"] == [] and tick["completed"] == 0
     assert len(reads) == reads_after_exhaust
+
+
+def _make_live_parked_chair(chair_stack, monkeypatch, *, wait_seconds: int = 600):
+    from services.consultation import meeting_outputs
+
+    mid = _chair_open_meeting(chair_stack, new_evidence=[])
+    scopes = []
+    obtain = HttpContributionProvider.obtain
+
+    def ask(self, *, tenant_id, request, participant_scope=""):
+        scopes.append(participant_scope)
+        result = obtain(self, tenant_id=tenant_id, request=request, participant_scope=participant_scope)
+        if (request.get("meeting") or {}).get("round") == 2 and request["participant"]["persona_id"] == "persona-alpha":
+            return replace(result, event_content={**result.event_content, "chair_decision": {
+                "decision": "wait_for_evidence", "wait_for": {"ticket_id": _WAIT_TICKET, "wait_seconds": wait_seconds},
+            }})
+        return result
+
+    monkeypatch.setattr(HttpContributionProvider, "obtain", ask)
+    monkeypatch.setattr(meeting_outputs, "_action_request", lambda *args, **kw: {})
+    assert _chair_tick(chair_stack)["waiting"] == 1
+    scopes.clear()
+    chair_stack["cfg"] = replace(chair_stack["cfg"], batch_size=1, retry_after_seconds=0)
+    return chair_stack, mid, scopes
+
+
+@pytest.mark.parametrize(
+    ("origin", "target", "fault", "after_recovery"),
+    [
+        ("fresh", "ticket", "http_503", "timely"),
+        ("fresh", "note", "url_error", "timely"),
+        ("fresh", "ticket", "http_503", "late"),
+        ("stranded_redriven", "ticket", "http_503", "timely"),
+        ("stranded_redriven", "ticket", "url_error", "timely"),
+        ("stranded_redriven", "note", "http_503", "timely"),
+        ("stranded_redriven", "ticket", "http_503", "late"),
+        ("fresh", "ticket", "http_503", "http_404"),
+        ("fresh", "note", "http_503", "http_403"),
+        ("fresh", "note", "http_503", "digest_mismatch"),
+        ("stranded_redriven", "ticket", "url_error", "foreign_receipt"),
+    ],
+)
+def test_waited_ticket_outage_dead_letter_recovers_after_health_returns(
+    chair_stack, monkeypatch, origin, target, fault, after_recovery
+):
+    from datetime import datetime, timedelta, timezone
+    from services.consultation import meeting_outputs as mo
+
+    stack, mid, scopes = _make_live_parked_chair(chair_stack, monkeypatch)
+    cfg = stack["cfg"]
+    store = consultation_main.store
+    state = WorkflowStateStore(cfg.state_path)
+    key = dict(tenant_id=cfg.tenant_id, request_id=mid)
+    now = datetime.now(timezone.utc)
+    late = after_recovery == "late"
+    deadline = now - timedelta(seconds=1)
+    submitted = deadline + timedelta(seconds=1) if late else deadline - timedelta(milliseconds=120)
+    deadline_iso = deadline.isoformat().replace("+00:00", "Z")
+    submitted_iso = submitted.isoformat().replace("+00:00", "Z")
+    meeting = store.get_meeting(mid)
+    meeting["created_at"] = (now - timedelta(seconds=20)).isoformat().replace("+00:00", "Z")
+    meeting["prior_actions"] = [{"action_id": _WAIT_TICKET, "state": "returned", "revision": 4}]
+    meeting["wait_state"].update(
+        started_at=(now - timedelta(seconds=10)).isoformat().replace("+00:00", "Z"),
+        deadline_at=deadline_iso,
+    )
+    if origin == "stranded_redriven":
+        for turn in meeting["rounds"]:
+            turn["positions"] = turn["positions"][:2]
+            assert len(turn["positions"]) == 2
+        store.put_meeting(meeting)
+        assert state.wake_waiting(**key)
+        with monkeypatch.context() as offline:
+            def refused(*args):
+                raise urllib.error.URLError(ConnectionRefusedError(111, "Connection refused"))
+            offline.setattr(wf, "_api_get", refused)
+            for _ in range(3):
+                _chair_tick(stack)
+        assert state.get(**key)["status"] == "dead_letter"
+        assert state.get(**key)["last_error"] == _REFUSED
+        assert state.get(**key)["replay_count"] == 0
+        wf._EXHAUSTION_RECORDED.clear()
+        wf._record_recovery_exhausted(cfg, state.get(**key))
+        assert wf._api_get(cfg, f"/api/consult/requests/{mid}")["status"] == "failed"
+        expected_outage_replay = 1
+    else:
+        store.put_meeting(meeting)
+        assert state.wake_waiting(**key)
+        assert wf._api_get(cfg, f"/api/consult/requests/{mid}")["status"] == "in_progress"
+        expected_outage_replay = 0
+
+    original_rounds = json.loads(json.dumps(meeting["rounds"]))
+    checksum = "a" * 64
+    note_id = "note-v5"
+    owner = _make_v5_owner_transport(
+        meeting,
+        tenant_id=cfg.tenant_id,
+        mid=mid,
+        submitted_iso=submitted_iso,
+        note_id=note_id,
+        checksum=checksum,
+    )
+    suffix = "/" + (_WAIT_TICKET if target == "ticket" else note_id)
+
+    def failing_owner(method, path, tenant, **kwargs):
+        if method == "GET" and path.endswith(suffix):
+            _raise_transient_read_fault(fault, mo)
+        return owner(method, path, tenant, **kwargs)
+
+    monkeypatch.setattr(mo, "_action_request", failing_owner)
+
+    for _ in range(2):
+        res = _chair_tick(stack)
+        assert res["blocked"] == 1 and res["dead_lettered"] == 0 and res["completed"] == 0, res
+    third = _chair_tick(stack)
+    assert third["dead_lettered"] == 1 and third["completed"] == 0, third
+
+    dead = state.get(**key)
+    assert dead["status"] == "dead_letter"
+    assert dead["blocked_count"] == 3
+    assert dead["replay_count"] == expected_outage_replay
+    assert str(dead["last_error"] or "").startswith("waited_ticket_verification_unavailable:")
+    assert recovery_exhausted(dead) is False
+
+    base = "/api/consult/meetings"
+    assert wf._api_get(cfg, f"{base}/{mid}")["effective_status"] == "execution_failed"
+    upcoming = wf._api_get(cfg, base + "?status=upcoming")
+    assert upcoming["items"] == []
+    assert upcoming["summary"]["dead_letter_count"] == 1
+    assert [it["meeting_id"] for it in wf._api_get(cfg, base + "?status=execution_failed")["items"]] == [mid]
+
+    # Additional ticks during ongoing outage leave the row untouched and spend zero replays.
+    for _ in range(3):
+        still_down = _chair_tick(stack)
+        assert still_down["recovery"]["probe_failed"]
+        assert still_down["recovery"]["redriven"] == []
+        assert still_down["recovery"]["exhausted"] == []
+        assert state.get(**key)["replay_count"] == expected_outage_replay
+
+    # Restore Research health with the target outcome.
+    def recovered_owner(method, path, tenant, **kwargs):
+        if method == "GET" and path.endswith(suffix):
+            if after_recovery == "http_404":
+                raise mo.MeetingOutputRoutingError("research_owner_http_404", status_code=404)
+            if after_recovery == "http_403":
+                raise mo.MeetingOutputRoutingError("research_owner_http_403", status_code=403)
+            if after_recovery == "digest_mismatch":
+                return {**owner(method, path, tenant, **kwargs), "_meeting_digest": "f" * 64}
+            if after_recovery == "foreign_receipt":
+                return {**owner(method, path, tenant, **kwargs), "tenant_id": "foreign-tenant"}
+        return owner(method, path, tenant, **kwargs)
+
+    monkeypatch.setattr(mo, "_action_request", recovered_owner)
+
+    recovered = _chair_tick(stack)
+    assert recovered["recovery"]["redriven"] == [mid]
+    assert recovered["completed"] == 1 and recovered["dead_lettered"] == 0, recovered
+    final_row = state.get(**key)
+    assert final_row["status"] == "completed"
+    assert final_row["replay_count"] == expected_outage_replay + 1
+    closed = store.get_meeting(mid)
+    assert closed["status"] == "closed"
+    assert closed["rounds"][:2] == original_rounds
+    assert closed["wait_state"]["ticket_id"] == _WAIT_TICKET
+    assert closed["wait_state"]["resumed_once"] is True
+    assert closed["wait_state"]["deadline_at"] == deadline_iso
+    assert not any(":round1" in s or ":round2" in s for s in scopes)
+    assert sum(":synthesis" in s for s in scopes) == 1
+    assert wf._api_get(cfg, f"/api/consult/requests/{mid}")["status"] == "published"
+    assert len(_chair_api_memos(stack, mid)) == 2
+    if after_recovery == "timely":
+        assert closed["wait_state"]["status"] == "resumed"
+        assert [r["round"] for r in closed["rounds"]] == [1, 2, 3]
+        assert sum(":round3" in s for s in scopes) == len(meeting["participants"])
+        assert [item["checksum"] for item in closed["new_evidence"]] == [checksum]
+    else:
+        assert closed["wait_state"]["status"] == "timed_out"
+        assert closed["round"] == 2
+        assert not any(":round3" in s for s in scopes)
+        assert not closed["new_evidence"]
+    assert _chair_tick(stack)["completed"] == 0
+
+
+def test_cancelled_waited_ticket_outage_dead_letter_never_probes_or_revives(chair_stack, monkeypatch):
+    from datetime import datetime, timedelta, timezone
+    from services.consultation import meeting_outputs as mo
+
+    stack, mid, scopes = _make_live_parked_chair(chair_stack, monkeypatch)
+    cfg = stack["cfg"]
+    store = consultation_main.store
+    state = WorkflowStateStore(cfg.state_path)
+    key = dict(tenant_id=cfg.tenant_id, request_id=mid)
+    now = datetime.now(timezone.utc)
+    meeting = store.get_meeting(mid)
+    meeting["wait_state"].update(
+        started_at=(now - timedelta(seconds=10)).isoformat().replace("+00:00", "Z"),
+        deadline_at=(now - timedelta(seconds=1)).isoformat().replace("+00:00", "Z"),
+    )
+    store.put_meeting(meeting)
+    assert state.wake_waiting(**key)
+
+    reads: list[str] = []
+
+    def down_owner(method, path, tenant, **kwargs):
+        reads.append(path)
+        _raise_transient_read_fault("http_503", mo)
+
+    monkeypatch.setattr(mo, "_action_request", down_owner)
+    for _ in range(3):
+        _chair_tick(stack)
+    dead = state.get(**key)
+    assert dead["status"] == "dead_letter" and dead["replay_count"] == 0
+    assert str(dead["last_error"] or "").startswith("waited_ticket_verification_unavailable:")
+
+    req_path = f"/api/consult/requests/{mid}"
+    wf._api_post(cfg, req_path + "/cancel", {"actor_ref": {"actor_type": "operator", "actor_id": "ops"}})
+    reads_before = len(reads)
+    res = _chair_tick(stack)
+    assert res["recovery"]["exhausted"] == [mid]
+    assert res["recovery"]["redriven"] == []
+    assert res["recovery"]["probe_failed"] == []
+    assert res["completed"] == 0
+    assert len(reads) == reads_before
+    assert recovery_exhausted(state.get(**key)) is True
+    assert wf._api_get(cfg, req_path)["status"] == "cancelled"
+    assert store.get_meeting(mid)["status"] == "waiting_for_evidence"
+    assert not scopes
+    assert _chair_tick(stack)["completed"] == 0
+    assert len(reads) == reads_before
+
+
+def test_park_waiting_resets_blocked_count_for_non_consecutive_blips(chair_stack, monkeypatch):
+    stack, mid, scopes = _make_live_parked_chair(chair_stack, monkeypatch, wait_seconds=600)
+    cfg = stack["cfg"]
+    state = WorkflowStateStore(cfg.state_path)
+    key = dict(tenant_id=cfg.tenant_id, request_id=mid)
+
+    def refused(*args):
+        raise urllib.error.URLError(ConnectionRefusedError(111, "Connection refused"))
+
+    for _ in range(3):
+        assert state.wake_waiting(**key)
+        with monkeypatch.context() as offline:
+            offline.setattr(wf, "_api_get", refused)
+            blip = _chair_tick(stack)
+            assert blip["blocked"] == 1 and blip["dead_lettered"] == 0, blip
+        mid_row = state.get(**key)
+        assert mid_row["status"] == "blocked" and mid_row["blocked_count"] == 1
+        healthy = _chair_tick(stack)
+        assert healthy["waiting"] == 1 and healthy["blocked"] == 0, healthy
+        reset_row = state.get(**key)
+        assert reset_row["status"] == "pending"
+        assert reset_row["blocked_count"] == 0
+        assert reset_row["last_error"] is None
+
+    # Three consecutive blips still dead-letter as before.
+    assert state.wake_waiting(**key)
+    with monkeypatch.context() as offline:
+        offline.setattr(wf, "_api_get", refused)
+        for _ in range(2):
+            res = _chair_tick(stack)
+            assert res["blocked"] == 1 and res["dead_lettered"] == 0
+        third = _chair_tick(stack)
+        assert third["dead_lettered"] == 1
+    dead = state.get(**key)
+    assert dead["status"] == "dead_letter" and dead["blocked_count"] == 3
+    assert not scopes
 
 
 @pytest.mark.parametrize(

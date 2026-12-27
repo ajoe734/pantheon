@@ -55,6 +55,8 @@ from .workflow_state import (
     redrive_kind,
     REDRIVE_IDEMPOTENT,
     REDRIVE_WRITEBACK,
+    WAITED_TICKET_VERIFICATION_UNAVAILABLE_PREFIX,
+    is_waited_ticket_verification_unavailable,
     recovery_exhausted,
 )
 
@@ -2550,6 +2552,28 @@ def recover_dead_letters(
                         )
                     summary["exhausted"].append(mid)
                 continue
+            if is_waited_ticket_verification_unavailable(row.get("last_error")):
+                from .meetings import _is_transient_waited_ticket_error, is_parked_chair_wait
+
+                if is_parked_chair_wait(meeting, config.tenant_id, mid):
+                    waited_tid = str((meeting.get("wait_state") or {}).get("ticket_id") or "").strip()
+                    if waited_tid:
+                        from .meeting_outputs import read_same_meeting_waited_ticket
+
+                        try:
+                            waited_read = read_same_meeting_waited_ticket(meeting, waited_tid)
+                        except Exception as exc:
+                            summary["probe_failed"].append(
+                                f"{REDRIVE_WAIT}: {_error_detail(exc)}"[:300]
+                            )
+                            continue
+                        _touch_progress()
+                        if _is_transient_waited_ticket_error(waited_read):
+                            reason = str((waited_read or {}).get("reason") or "unavailable").strip()
+                            summary["probe_failed"].append(
+                                f"{REDRIVE_WAIT}: {WAITED_TICKET_VERIFICATION_UNAVAILABLE_PREFIX}{reason}"[:300]
+                            )
+                            continue
             if state.redrive_dead_letter(
                 tenant_id=config.tenant_id, request_id=mid, expected_epoch=row["lease_epoch"],
             ):

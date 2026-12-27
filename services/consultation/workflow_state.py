@@ -45,6 +45,51 @@ _WAIT_TRANSPORT_ERRORS = frozenset({
     "Remote end closed connection without response",
 })
 
+WAITED_TICKET_VERIFICATION_UNAVAILABLE_PREFIX = "waited_ticket_verification_unavailable:"
+TRANSIENT_WAITED_READ_EXCEPTIONS: frozenset[str] = frozenset({
+    "URLError",
+    "TimeoutError",
+    "timeout",
+    "ConnectionError",
+    "ConnectionRefusedError",
+    "ConnectionResetError",
+    "ConnectionAbortedError",
+    "BrokenPipeError",
+    "OSError",
+    "gaierror",
+    "herror",
+    "RemoteDisconnected",
+    "IncompleteRead",
+    "BadStatusLine",
+    "HTTPException",
+    "SSLError",
+    "SSLEOFError",
+})
+
+
+def is_transient_waited_read_reason(reason: Any) -> bool:
+    if not isinstance(reason, str):
+        return False
+    clean = reason.strip()
+    if clean in TRANSIENT_WAITED_READ_EXCEPTIONS:
+        return True
+    if clean.startswith("research_owner_http_"):
+        suffix = clean[len("research_owner_http_"):]
+        if len(suffix) == 3 and suffix.isdigit():
+            code = int(suffix)
+            return 500 <= code <= 599 or code in {408, 429}
+    return False
+
+
+def is_waited_ticket_verification_unavailable(reason: Any) -> bool:
+    if (not isinstance(reason, str)
+            or not reason.startswith(WAITED_TICKET_VERIFICATION_UNAVAILABLE_PREFIX)):
+        return False
+    suffix = reason[len(WAITED_TICKET_VERIFICATION_UNAVAILABLE_PREFIX):]
+    if not suffix or suffix != suffix.strip():
+        return False
+    return is_transient_waited_read_reason(suffix)
+
 REDRIVE_AUTH = "auth"
 REDRIVE_ENSURE = "ensure"
 REDRIVE_WRITEBACK = "writeback"  # learn-feedback refused 401/403
@@ -68,7 +113,8 @@ def recoverable_kind(reason: str | None) -> str | None:
 def redrive_kind(row: Mapping[str, Any]) -> str | None:
     reason = row.get("last_error")
     if (row.get("phase") == "waiting_for_evidence"
-            and reason in _WAIT_TRANSPORT_ERRORS
+            and (reason in _WAIT_TRANSPORT_ERRORS
+                 or is_waited_ticket_verification_unavailable(reason))
             and not row.get("memo_id") and not row.get("handoff_id")
             and not row.get("acknowledged_at")):
         return REDRIVE_WAIT
@@ -469,6 +515,7 @@ class WorkflowStateStore:
             UPDATE consultation_work_items
                SET status = 'pending',
                    phase = ?,
+                   blocked_count = 0,
                    available_at = ?,
                    lease_owner = NULL,
                    lease_token = NULL,

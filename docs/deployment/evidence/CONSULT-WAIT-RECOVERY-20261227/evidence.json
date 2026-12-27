@@ -24,6 +24,14 @@
       "base_synced": "e16db5cb65 (merged via e9ff94477a)",
       "transient_wait_verification": "Added WaitVerificationUnavailableError and _is_transient_waited_ticket_error in services/consultation/meetings.py. Past deadline, transient waited-ticket/note read failures (exact transport exceptions or HTTP 5xx/408/429) raise instead of marking timed_out, retrying boundedly through existing executor state.block while preserving original deadline_at and evaluating timeliness by submitted_at <= deadline_at. Sustained faults exhaust to dead_letter -> effective_status=execution_failed and request status=failed with zero infinite polling; 404/401/403/digest/foreign/late outcomes remain safe.",
       "regressions": "Added 3 formal regressions (16 parametrized cases) in services/consultation/test_workflow_executor.py: test_waited_ticket_transient_read_fault_recovers_after_deadline (6 cases: ticket/note x 503/URLError/TimeoutError, timely & late), test_waited_ticket_sustained_transient_fault_exhausts_to_execution_failed (3 cases), and test_waited_ticket_permanent_read_errors_time_out_safely (7 cases). Re-ran Claude PG16 repro test_cutoff_transient.py (sha256 da4383bfb0a34ec658b3637ef03b42615f80a29e17423146fc39194a77a2edac): 3/3 passed."
+    },
+    "23f423a041_reopen": {
+      "reopened_head": "23f423a041d50d64de2a388eedbccd65194976cf",
+      "base_synced": "e16db5cb65 (0 commits behind origin/dev)",
+      "redrive_classification": "Added single-source WAITED_TICKET_VERIFICATION_UNAVAILABLE_PREFIX, TRANSIENT_WAITED_READ_EXCEPTIONS, is_transient_waited_read_reason, and is_waited_ticket_verification_unavailable (rejects padded/wrapped strings and non-3-digit HTTP codes) in services/consultation/workflow_state.py, delegated from services/consultation/meetings.py. redrive_kind classifies exact waited_ticket_verification_unavailable:<transient_reason> on phase=waiting_for_evidence (with no memo_id/handoff_id/acknowledged_at) as REDRIVE_WAIT under existing replay_count<=3 and AUTO_REDRIVE_PER_TICK=3 caps.",
+      "pre_redrive_probe": "In recover_dead_letters (services/consultation/workflow_executor.py), after Consultation request/meeting eligibility checks pass (so cancelled/closed/404/foreign rows exhaust immediately without touching Research) and only for waited_ticket_verification_unavailable:* dead letters with is_parked_chair_wait, probe read_same_meeting_waited_ticket(meeting, waited_tid). Transient probe failures leave the row untouched in dead_letter (probe_failed, zero replays spent); permanent 404/401/403/digest/foreign and healthy results proceed through safe existing handling.",
+      "park_waiting_reset": "WorkflowStateStore.park_waiting now resets blocked_count=0 alongside status='pending' and last_error=NULL so isolated non-consecutive blips over a long wait do not accumulate to the 3-strike dead-letter limit while 3 consecutive blips still dead-letter.",
+      "regressions": "Updated test_waited_ticket_sustained_transient_fault_exhausts_to_execution_failed (verifies recovery_exhausted=False at replay_count=1, zero replay burn during ongoing outage, flapping outage exhausting replays to 3 then stopping Research reads). Added _make_live_parked_chair, test_waited_ticket_outage_dead_letter_recovers_after_health_returns (11 cases: fresh & stranded_redriven x ticket/note x http_503/url_error x timely/late/404/403/digest_mismatch/foreign_receipt), test_cancelled_waited_ticket_outage_dead_letter_never_probes_or_revives, test_park_waiting_resets_blocked_count_for_non_consecutive_blips, and exact classification assertions in test_wait_probe_never_revives_ineligible_rows_or_spends_budget_offline."
     }
   },
   "incident": {
@@ -45,24 +53,34 @@
         "note": "Claude reopen repro (sha256 da4383bfb0a34ec658b3637ef03b42615f80a29e17423146fc39194a77a2edac) on disposable postgres:16-alpine (cleaned up). 3/3 passed (none, ticket, note), 0 failed in 28.48s."
       },
       {
-        "command": ".venv-pantheon/bin/python3 -m pytest -q -p no:cacheprovider services/consultation/test_workflow_executor.py services/consultation/test_request_idempotency.py services/consultation/tests/test_persona_meeting_routes.py services/consultation/tests/test_meeting_list_conclusion.py",
-        "passed": 151,
-        "note": "All 90 executor tests (including 16 new parametrized transient/sustained/permanent waited-ticket read-fault cases, 8/8 close-outage, cancelled-frozen, DNS, negative tuples) plus idempotency, routes, and list conclusion. 151 passed, 0 failed in 189.78s."
+        "command": ".venv-pantheon/bin/python3 -m pytest -q -p no:cacheprovider services/consultation/test_workflow_executor.py -k \"test_waited_ticket_ or test_cancelled_waited_ticket_ or test_park_waiting_ or test_wait_probe_never_revives\"",
+        "passed": 30,
+        "note": "Targeted reopen regressions (11 outage-then-health-return, 3 sustained+flapping exhaustion, 6 transient deadline recovery, 7 permanent read errors, 1 cancelled-during-outage, 1 park_waiting non-consecutive blips, 1 probe/classification matrix). 30 passed, 73 deselected, 0 failed in 109.89s."
       },
       {
-        "command": ".venv-pantheon/bin/python3 -m pytest -q -p no:cacheprovider services/consultation/test_workflow_executor.py services/consultation/tests/test_persona_meetings.py -k \"test_parked_failure_visibility or test_waited_ticket_transient_read_fault_recovers_after_deadline or test_in_round_wait\"",
-        "passed": 7,
-        "note": "Co-invocation isolation check; 298 deselected, 0 failed in 25.86s."
+        "command": ".venv-pantheon/bin/python3 -m pytest -q -p no:cacheprovider services/consultation/test_workflow_executor.py -k \"not (test_waited_ticket_ or test_cancelled_waited_ticket_ or test_park_waiting_ or test_wait_probe_never_revives)\"",
+        "passed": 73,
+        "note": "Remaining workflow executor suite (total 103/103 executor tests passing). 73 passed, 30 deselected, 0 failed in 91.98s."
+      },
+      {
+        "command": ".venv-pantheon/bin/python3 -m pytest -q -p no:cacheprovider services/consultation/test_request_idempotency.py services/consultation/tests/test_persona_meeting_routes.py services/consultation/tests/test_meeting_list_conclusion.py",
+        "passed": 61,
+        "note": "Idempotency, meeting routes, and list conclusion. 61 passed, 0 failed in 24.71s."
+      },
+      {
+        "command": ".venv-pantheon/bin/python3 -m pytest -q -p no:cacheprovider services/consultation/test_workflow_executor.py services/consultation/tests/test_persona_meetings.py -k \"test_parked_failure_visibility or test_waited_ticket_ or test_park_waiting_ or test_in_round_wait\"",
+        "passed": 29,
+        "note": "Co-invocation isolation check with test_persona_meetings.py; 289 deselected, 0 failed in 97.28s."
       },
       {
         "command": ".venv-pantheon/bin/python3 -m pytest -q -p no:cacheprovider services/control-plane/bff/meetings/test_client_execution_state.py services/control-plane/bff/tests/test_meetings_views.py tests/test_pytest_import_isolation.py",
         "passed": 64,
-        "note": "50 BFF tests + 14 import isolation tests. 64 passed, 0 failed in 39.13s."
+        "note": "50 BFF tests + 14 import isolation tests. 64 passed, 0 failed in 56.47s."
       },
       {
         "command": "RESEARCH_MEETING_TEST_DSN=<disposable-pg16> .venv-pantheon/bin/python3 -m pytest -q -p no:cacheprovider services/consultation/tests/test_persona_meetings.py services/consultation/tests/test_persona_meeting_action_loop.py",
         "passed": 296,
-        "note": "Disposable postgres:16-alpine container (removed via trap after exit). 296 passed, 0 failed in 411.62s."
+        "note": "Prior head 23f423a041 PG16 run (disposable postgres:16-alpine removed after exit). 296 passed, 0 failed in 411.62s."
       },
       {
         "command": "python3 scripts/git/diff_budget.py --base origin/dev",
@@ -88,7 +106,7 @@
   },
   "runtime_budget": {
     "cadence": "Existing executor tick and retry default 15 s. Wait deadline capped at 86400 s. At most 5760 periodic polls per uninterrupted day per wait, plus explicit wakes. Zero new schedulers, jobs, writers, tables, or schema columns.",
-    "health": "No new owner probes without parked candidates. Up to 3 candidate request and meeting GET pairs per tick, at most 4 direct GETs for the two reported rows. Transient probe failures spend no replay. Permanently ineligible rows are exhausted under lease-epoch fencing and skipped on future ticks with zero GET/POST calls.",
+    "health": "No new owner probes without parked candidates. Up to 3 candidate request and meeting GET pairs per tick (at most 4 direct GETs for the two reported rows), plus one bounded Research waited-ticket/note read probe only for waited_ticket_verification_unavailable:* dead letters that pass Consultation eligibility checks. Transient probe failures spend no replay. Permanently ineligible rows are exhausted under lease-epoch fencing and skipped on future ticks with zero GET/POST calls.",
     "limits": "Shared cap 3 automatic redrives per tick and 3 per item across reasons. Default 3 blocked failures per cycle, up to 9 further such failures per stranded row. Healthy waits release leases without spending failures. Existing 10-claim default batch.",
     "scale": "Two stranded rows. Existing manifest planning scale of 3 personas and up to 9 scheduled meetings/week, about 1.3/day. Byte figures are local JSONL measurements or estimates, not hosted measurements.",
     "local_measurement": "Failed request to timeout close with two positions per round added 18 lifecycle lines (112258 bytes) and 18 outbox lines (124667 bytes), including normal close. Timely return plus lost Round 3 reply added 30 lines each (245434 and 262810 bytes). The request restoration itself wrote 1244 and 2207 bytes. Unchanged wait poll added zero lifecycle bytes.",
