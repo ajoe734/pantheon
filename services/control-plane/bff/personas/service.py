@@ -173,6 +173,7 @@ from services.control_plane.bff.management_read_models.service import (
     _aggregate_group_surface,
     _management_record_id,
     _management_first_non_empty,
+    _shared_fleet_cycle_health,
     _snapshot_meta,
 )
 from services.control_plane.bff.management_read_models.trading_performance import (
@@ -12962,8 +12963,17 @@ def _persona_fleet_slim_list_payload(
     # The league's persona read runs first (rank snapshot precedes broader
     # reads); the directory read then overlaps the league's wait on the
     # in-flight Registry count instead of following it.
+    use_trading_scope_league = (
+        _pm12_borrowed_league_rows is _DEFAULT_PM12_BORROWED_LEAGUE_ROWS
+        and _pm12_persona_league_rows_shared is _DEFAULT_PM12_PERSONA_LEAGUE_ROWS_SHARED
+        and _pm12_persona_league_rows is _DEFAULT_PM12_PERSONA_LEAGUE_ROWS
+    )
     try:
-        league_rows = _pm12_borrowed_league_rows(tenant_id=tenant_id)
+        league_rows = (
+            _pm12_borrowed_league_rows(tenant_id=tenant_id, trading_scope_only=True)
+            if use_trading_scope_league
+            else _pm12_borrowed_league_rows(tenant_id=tenant_id)
+        )
         _persona_fleet_submit_post_rank_reads(directory_future, tenant_id, snapshot_at)
         directory = directory_future[0].result()
     except Exception:
@@ -12991,7 +13001,7 @@ def _persona_fleet_slim_list_payload(
     paper_rankings = {
         str(item.get("persona_id") or item.get("id") or "").strip(): item
         for item in _pm12_quarterly_items_shared(
-            _pm12_trading_scope_rows(league_rows),
+            league_rows if use_trading_scope_league else _pm12_trading_scope_rows(league_rows),
             quarter_window=quarter_window,
             telemetry_cache=telemetry_cache,
         )
@@ -13041,7 +13051,19 @@ def _persona_fleet_slim_list_payload(
     all_personas = personas
     personas = scoped_personas
     try:
-        routed_strategy_counts = {str(r.get("persona_id") or r.get("id") or "").strip(): int(r.get("routed_strategy_count") or 0) for r in league_rows if str(r.get("persona_id") or r.get("id") or "").strip()} if league_rows else (_routed_strategy_counts_by_persona() if personas else {})
+        routed_strategy_counts = (
+            (_routed_strategy_counts_by_persona() if personas else {})
+            if use_trading_scope_league
+            else (
+                {
+                    str(r.get("persona_id") or r.get("id") or "").strip(): int(r.get("routed_strategy_count") or 0)
+                    for r in league_rows
+                    if str(r.get("persona_id") or r.get("id") or "").strip()
+                }
+                if league_rows
+                else (_routed_strategy_counts_by_persona() if personas else {})
+            )
+        )
         league = _fleet_persona_league_with_defaults()
         bindings = _fleet_capital_bindings(include_market_persona_defaults=True)
         runtimes = _fleet_runtime_bindings(include_market_persona_defaults=True)
@@ -13273,22 +13295,48 @@ def _persona_fleet_slim_list_payload(
     # Archived-scope count: retired records matching purpose/data_scope are
     # projected with the cheap cohort row only (never the list row) so the
     # same state/health/stage/market/q predicates can describe them even in
-    # the ordinary archived=exclude view. A failed read yields None, not 0.
+    # the ordinary archived=exclude view. When no row filters are active, count
+    # matching retired personas directly without projecting cohort rows.
+    # A failed read yields None, not 0.
+    has_row_filters = bool(
+        _persona_fleet_query_filter(state)
+        or _persona_fleet_query_filter(health)
+        or _persona_fleet_query_filter(deployment_stage)
+        or (market_scope and any(t.strip() for t in market_scope.split(",")))
+        or str(q or "").strip()
+    )
+    archived_unfiltered_count: Optional[int] = None
     archived_cohort_rows: Optional[List[Dict[str, Any]]] = None
     if archived_filter == "exclude":
-        try:
-            archived_cohort_rows = []
-            for persona in all_personas:
-                if _persona_record_projected_state(persona) != "retired":
-                    continue
-                cls = classifications.get(_persona_id(persona)) or _fleet_cls.persona_classification(persona)
-                if not _fleet_cls.matches_scope(cls, purpose=purpose_filter, data_scope=data_scope_filter):
-                    continue
-                archived_row = build_cohort_row(persona, keep_detail=False)
-                if archived_row is not None:
-                    archived_cohort_rows.append(archived_row)
-        except Exception:
-            archived_cohort_rows = None
+        if not has_row_filters:
+            try:
+                archived_unfiltered_count = sum(
+                    1
+                    for persona in all_personas
+                    if _persona_record_projected_state(persona) == "retired"
+                    and _persona_id(persona)
+                    and _fleet_cls.matches_scope(
+                        classifications.get(_persona_id(persona)) or _fleet_cls.persona_classification(persona),
+                        purpose=purpose_filter,
+                        data_scope=data_scope_filter,
+                    )
+                )
+            except Exception:
+                archived_unfiltered_count = None
+        else:
+            try:
+                archived_cohort_rows = []
+                for persona in all_personas:
+                    if _persona_record_projected_state(persona) != "retired":
+                        continue
+                    cls = classifications.get(_persona_id(persona)) or _fleet_cls.persona_classification(persona)
+                    if not _fleet_cls.matches_scope(cls, purpose=purpose_filter, data_scope=data_scope_filter):
+                        continue
+                    archived_row = build_cohort_row(persona, keep_detail=False)
+                    if archived_row is not None:
+                        archived_cohort_rows.append(archived_row)
+            except Exception:
+                archived_cohort_rows = None
     elif archived_filter == "only":
         archived_cohort_rows = rows
     else:
@@ -13364,11 +13412,18 @@ def _persona_fleet_slim_list_payload(
         source="composed_market_persona_defaults",
         service_surface_rules=True,
     )
-    filtered_archived_total: Optional[int] = (
-        None
-        if archived_cohort_rows is None or personas_owner_surface.get("status") == "unavailable"
-        else len(apply_row_filters(list(archived_cohort_rows)))
-    )
+    if archived_filter == "exclude" and not has_row_filters:
+        filtered_archived_total: Optional[int] = (
+            None
+            if archived_unfiltered_count is None or personas_owner_surface.get("status") == "unavailable"
+            else archived_unfiltered_count
+        )
+    else:
+        filtered_archived_total = (
+            None
+            if archived_cohort_rows is None or personas_owner_surface.get("status") == "unavailable"
+            else len(apply_row_filters(list(archived_cohort_rows)))
+        )
 
     total_personas = len(rows)
     page_items, next_page_token = _page_slice(rows, page_token, page_size)
@@ -13461,6 +13516,31 @@ def _persona_fleet_slim_list_payload(
         "catalog_default_total": catalog_default_total,
         "page_size": page_size,
     }
+    runtime_bindings_surface = _composed_dataset_surface_status(
+        "runtime_bindings",
+        runtimes,
+        snapshot_at=snapshot_at,
+        source="composed_market_persona_defaults",
+        service_surface_rules=True,
+    )
+    persona_league_surface = _composed_dataset_surface_status(
+        "persona_league",
+        league,
+        snapshot_at=snapshot_at,
+        source="composed_market_persona_defaults",
+        service_surface_rules=True,
+    )
+    if (
+        persona_league_surface.get("source") == "missing"
+        and (paper_rankings or league_rows)
+        and personas_owner_surface.get("status") != "unavailable"
+        and runtime_bindings_surface.get("status") != "unavailable"
+    ):
+        persona_league_surface = _aggregate_group_surface(
+            "persona_league",
+            [personas_owner_surface, runtime_bindings_surface],
+            snapshot_at=snapshot_at,
+        )
     return {
         "data": {
             "items": page_items,
@@ -13484,13 +13564,7 @@ def _persona_fleet_slim_list_payload(
                     source="composed_market_persona_defaults",
                     service_surface_rules=True,
                 ),
-                "persona_league": _composed_dataset_surface_status(
-                    "persona_league",
-                    league,
-                    snapshot_at=snapshot_at,
-                    source="composed_market_persona_defaults",
-                    service_surface_rules=True,
-                ),
+                "persona_league": persona_league_surface,
                 "capital_pools": _composed_dataset_surface_status(
                     "capital_pools",
                     pools,
@@ -13498,13 +13572,7 @@ def _persona_fleet_slim_list_payload(
                     source="composed_market_persona_defaults",
                     service_surface_rules=True,
                 ),
-                "runtime_bindings": _composed_dataset_surface_status(
-                    "runtime_bindings",
-                    runtimes,
-                    snapshot_at=snapshot_at,
-                    source="composed_market_persona_defaults",
-                    service_surface_rules=True,
-                ),
+                "runtime_bindings": runtime_bindings_surface,
                 "ooda_control_room_status": _dataset_surface_status("ooda_packets", snapshot_at=snapshot_at, service_surface_rules=True),
             },
             "related": {
@@ -19209,8 +19277,7 @@ class PersonaService:
 
     def read_persona_cycle_health(self, tenant_id, persona_ids):
         """One controller owner read for the authorized Management page."""
-        from .cycle_views import read_fleet_cycle_health
-        return read_fleet_cycle_health(self.get_read_store(), tenant_id, persona_ids)
+        return _shared_fleet_cycle_health(self.get_read_store(), tenant_id, persona_ids)
 
     def _source_ingest_truth_by_connector(self) -> Dict[str, Dict[str, Any]]:
         """Sole implementation of the TTL-cached source-ingest truth read.
@@ -19879,29 +19946,39 @@ class PersonaService:
     ) -> Dict[str, Any]:
         snap = snapshot_at or self._utc_now()
         quarter_window = _pm12_quarter_window(quarter, snap)
-        if (
-            trading_scope_only
-            and _pm12_borrowed_league_rows is _DEFAULT_PM12_BORROWED_LEAGUE_ROWS
-            and _pm12_persona_league_rows_shared is _DEFAULT_PM12_PERSONA_LEAGUE_ROWS_SHARED
-            and _pm12_persona_league_rows is _DEFAULT_PM12_PERSONA_LEAGUE_ROWS
-        ):
-            rows = _pm12_borrowed_league_rows(tenant_id=caller_tenant_id, trading_scope_only=True)
-            all_rows = rows
-        else:
-            all_rows = _pm12_borrowed_league_rows(tenant_id=caller_tenant_id)
-            rows = _pm12_trading_scope_rows(all_rows)
-        ranked_items = _pm12_quarterly_items_shared(rows, quarter_window=quarter_window)
         evidence_source_out: List[str] = []
+        evidence_future = submit_owner_read(
+            _PERSONA_FLEET_READ_EXECUTOR,
+            lambda: _pm12_public_quarter_evidence_refs(
+                identity,
+                quarter_window,
+                source_out=evidence_source_out,
+            ),
+        )
+        try:
+            if (
+                trading_scope_only
+                and _pm12_borrowed_league_rows is _DEFAULT_PM12_BORROWED_LEAGUE_ROWS
+                and _pm12_persona_league_rows_shared is _DEFAULT_PM12_PERSONA_LEAGUE_ROWS_SHARED
+                and _pm12_persona_league_rows is _DEFAULT_PM12_PERSONA_LEAGUE_ROWS
+            ):
+                rows = _pm12_borrowed_league_rows(tenant_id=caller_tenant_id, trading_scope_only=True)
+                all_rows = rows
+            else:
+                all_rows = _pm12_borrowed_league_rows(tenant_id=caller_tenant_id)
+                rows = _pm12_trading_scope_rows(all_rows)
+            ranked_items = _pm12_quarterly_items_shared(rows, quarter_window=quarter_window)
+        except Exception:
+            evidence_future.cancel()
+            if not evidence_future.cancelled():
+                wait([evidence_future], timeout=2.0)
+            raise
         (
             public_evidence_refs,
             canonical_evidence_refs,
             redacted_count,
             evidence_dataset_available,
-        ) = _pm12_public_quarter_evidence_refs(
-            identity,
-            quarter_window,
-            source_out=evidence_source_out,
-        )
+        ) = evidence_future.result()
         ranked_items = _pm12_attach_ranking_evidence(
             ranked_items,
             public_evidence_refs,
