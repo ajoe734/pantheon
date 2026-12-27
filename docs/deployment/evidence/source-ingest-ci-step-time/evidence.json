@@ -1,0 +1,292 @@
+{
+  "task_id": "DEV-FIX-F9CAD398B578FB21",
+  "shared_problem": "source-ingest-ci-step-time",
+  "origin_task": "RC3-STORAGE-RESIDUALS-20261227",
+  "return_point": "After merge, the origin owner syncs dev on #9390, reruns its CI and requests independent review of its new head. No changes here to the origin branch, #9399, branch-ci.yml, test_retention.py or hosted.",
+  "scope": "Tests and the CI runner only. No hosted job or persistent writer changes.",
+  "method": {
+    "environment": "Same 12 CPU worker, Python 3.12.3, pytest 9.2.0, psycopg 3.3.6, pyarrow 26.0.1, separate postgres:16-alpine (16.16) instances via scripts/disposable_container.py. Containers stopped and auto-removed after each batch.",
+    "command": "python3 scripts/ci_source_ingestion_test_shards.py --shards 4 --max-test-seconds 300 --report <temporary-report>",
+    "limits_seconds": {
+      "case": 300,
+      "overall": 1400,
+      "interrupt_grace": 30
+    },
+    "collection": "python3 -m pytest --collect-only -q -p no:cacheprovider services/source_ingestion/tests services/source_ingestion/test_*.py, adding --confcutdir=services/source_ingestion --import-mode=importlib on the candidate. Ordered lines containing :: compared byte for byte.",
+    "identical_ids": 6053,
+    "files": 191,
+    "ordered_ids_sha256": "32cac2cbc3199dace2b7138babf6f46c69ba259f4cc4eff526145ccdbe8f4960",
+    "collection_seconds": {
+      "before": 78.22,
+      "first_candidate": 39.45,
+      "final": 48.57
+    },
+    "coverage": "Check JUnit file, class and name against every collected ID. Repeat interrupted and outstanding whole files in four shards with the same deadlines and fresh PostgreSQL. Use the full repeat in place of overlapping cases. Exclude anonymous interruption records. Digests cover sorted-key JSON with one-space indentation and a final newline.",
+    "existing_skip_reasons": {
+      "set SOURCE_INGEST_ADMISSION_CAPACITY_BENCHMARK=1 for the legacy comparison": 1,
+      "set SOURCE_INGEST_ADMISSION_SCALING_BENCHMARK=1 for scaling measurements": 1,
+      "set SOURCE_INGEST_CHANGE_SHAPE_BENCHMARK=1 for the hosted-mix comparison": 1,
+      "object tenants cannot parent evidence items in either mode": 1,
+      "private native RSS pack not provided": 1,
+      "~10 minute journal growth repro benchmark; opt in with PANTHEON_RUN_COMPACTION_BENCHMARK=1": 1,
+      "set SOURCE_EMBED_STATE_TEST_DSN to an isolated test database": 1,
+      "hosted shape run: set RETENTION_SHAPED=1": 1,
+      "set PANTHEON_CLOSE_TEST_SEQUENTIAL=1": 1,
+      "Set PANTHEON_TW_OFFICIAL_LIVE_SMOKE=1 to run read-only official TWSE/TPEx network smoke.": 1
+    },
+    "identical_skipped_ids_and_reasons": true,
+    "pytest_assertion_failures": 0
+  },
+  "whole_step_attempts": {
+    "before": {
+      "source": "316aca58246dd67d45c2901569b32506c13e3b14",
+      "elapsed_including_collection_and_shutdown": 1429.982,
+      "runner_exit": 1,
+      "shard_exits": [
+        2,
+        2,
+        2,
+        2
+      ],
+      "shard_seconds": [
+        1316.8,
+        1325.0,
+        1318.1,
+        1315.4
+      ],
+      "shard_wall_seconds": 1344.3,
+      "collected": 6053,
+      "named_results": 4292,
+      "anonymous_interrupt_rows": 3,
+      "skips": 7,
+      "unfinished_shards": [
+        0,
+        1,
+        2,
+        3
+      ]
+    },
+    "first_candidate": {
+      "source": "0a93e1ddcbf1d20c8340964fdcc12dd42f1bcfaf",
+      "elapsed_including_collection_and_shutdown": 1408.949,
+      "runner_exit": 1,
+      "shard_exits": [
+        2,
+        2,
+        2,
+        2
+      ],
+      "shard_seconds": [
+        1358.9,
+        1359.1,
+        1360.0,
+        1358.9
+      ],
+      "shard_wall_seconds": 1367.5,
+      "collected": 6053,
+      "named_results": 4857,
+      "anonymous_interrupt_rows": 3,
+      "skips": 8,
+      "unfinished_shards": [
+        0,
+        1,
+        2,
+        3
+      ]
+    },
+    "interpretation": "Both attempts reached the unchanged overall deadline. Neither passed. The first candidate also took 310.261s for journal reproduction. The final fixture change below was tested in the follow-up batch."
+  },
+  "supplemental_runs": {
+    "before": {
+      "files": 72,
+      "over_limit": "432.072s for the 300 MB compaction case",
+      "runner_exit": 1,
+      "shard_exits": [
+        0,
+        0,
+        0,
+        0
+      ],
+      "shard_seconds": [
+        968.7,
+        1011.8,
+        836.4,
+        1034.5
+      ],
+      "shard_wall_seconds": 1040.3,
+      "collected": 2436,
+      "named_results": 2436,
+      "anonymous_interrupt_rows": 0,
+      "skips": 3,
+      "unfinished_shards": []
+    },
+    "candidate": {
+      "files": 56,
+      "over_limit": "331.061s for full market append including fixture setup. Compaction fell to 284.269s and journal reproduction to 266.333s.",
+      "source": "d13a1e3552905cd3ae3dfc3d3bf82473a1cedf93",
+      "runner_exit": 1,
+      "shard_exits": [
+        0,
+        0,
+        0,
+        0
+      ],
+      "shard_seconds": [
+        705.2,
+        754.9,
+        716.7,
+        751.1
+      ],
+      "shard_wall_seconds": 760.0,
+      "collected": 2022,
+      "named_results": 2022,
+      "anonymous_interrupt_rows": 0,
+      "skips": 2,
+      "unfinished_shards": []
+    }
+  },
+  "combined_case_profiles": {
+    "interpretation": "Summed JUnit case durations from multiple batches exclude startup, collection and shutdown. These are estimates of work distribution. No measured five-minute whole-step improvement is claimed.",
+    "before": {
+      "named_results": 6053,
+      "case_times_sha256": "3d2ea275cdc4eafbb24bcf8d48b7e7959cb706d0eb0fd91e8cc215e1ac45cb59",
+      "per_file_sha256": "91ec7d37a000a30b3b10fb4a3d3be424120e5c54cc0959f60a78d1c16fc44814",
+      "summed_case_seconds": 7911.8,
+      "case_seconds_by_original_shard": [
+        2078.2,
+        1981.6,
+        1778.8,
+        2073.2
+      ],
+      "slowest_cases": {
+        "test_snapshot_read_lock_free.py::test_reader_does_not_wait_during_in_place_compaction_of_300mb": 432.072,
+        "test_snapshot_read_lock_free.py::test_reader_does_not_wait_during_full_market_append": 275.145,
+        "test_snapshot_current_record_store.py::test_every_key_of_the_hosted_shaped_copy_equals_the_journal": 273.469,
+        "test_snapshot_current_record_store.py::test_journal_reproduction_line_size_growth_and_compaction_block": 245.871,
+        "test_snapshot_current_record_store.py::test_full_day_replacement_keeps_one_row_per_key_and_never_blocks_readers": 162.79,
+        "test_daily_bars_store.py::test_budget_bytes_at_the_measured_listing_size_and_bytes_per_row": 122.017,
+        "test_history_availability.py::test_p95_50_symbols_on_hosted_shaped_data_and_no_stored_bytes": 114.688,
+        "test_collector_market_provenance_bound.py::test_real_pg_30_day_controller_backfill": 92.361
+      }
+    },
+    "candidate": {
+      "named_results": 6053,
+      "case_times_sha256": "9b0171506f9ac2f410390e4502f7c5d7666190872da8cec7e17aeb5b6a2737bc",
+      "per_file_sha256": "9ee99916dddcba560e9746722e280a2d55950a2c2f7000efb63befdd700a7be0",
+      "summed_case_seconds": 6502.7,
+      "case_seconds_by_original_shard": [
+        1582.4,
+        1701.0,
+        1567.2,
+        1652.1
+      ],
+      "slowest_cases": {
+        "test_snapshot_read_lock_free.py::test_reader_does_not_wait_during_full_market_append": 331.061,
+        "test_snapshot_read_lock_free.py::test_reader_does_not_wait_during_in_place_compaction_of_300mb": 284.269,
+        "test_snapshot_current_record_store.py::test_every_key_of_the_hosted_shaped_copy_equals_the_journal": 275.618,
+        "test_snapshot_current_record_store.py::test_journal_reproduction_line_size_growth_and_compaction_block": 266.333,
+        "test_daily_bars_store.py::test_budget_bytes_at_the_measured_listing_size_and_bytes_per_row": 176.161,
+        "test_collector_market_provenance_bound.py::test_real_pg_30_day_controller_backfill": 127.47,
+        "test_snapshot_current_record_store.py::test_full_day_replacement_keeps_one_row_per_key_and_never_blocks_readers": 121.62,
+        "test_history_availability.py::test_p95_50_symbols_on_hosted_shaped_data_and_no_stored_bytes": 112.623
+      }
+    },
+    "largest_files_seconds_before_then_candidate": {
+      "test_snapshot_read_lock_free.py": [
+        712.1,
+        620.1
+      ],
+      "test_snapshot_current_record_store.py": [
+        707.0,
+        683.6
+      ],
+      "test_intraday_official_market_identity.py": [
+        686.0,
+        571.9
+      ],
+      "test_retention.py": [
+        444.3,
+        533.2
+      ],
+      "test_intraday_snapshot_symbol_identity.py": [
+        415.2,
+        356.1
+      ],
+      "test_finmind_fundamentals_gate_coverage.py": [
+        258.5,
+        233.9
+      ],
+      "test_ingest_receipt_snapshot_refs_bounded.py": [
+        238.9,
+        187.5
+      ],
+      "test_scheduled_connector.py": [
+        233.0,
+        218.3
+      ],
+      "test_daily_bars_store.py": [
+        189.3,
+        229.8
+      ],
+      "test_collector_market_provenance_bound.py": [
+        163.8,
+        188.0
+      ],
+      "test_hypothesis_extraction.py": [
+        175.8,
+        94.8
+      ],
+      "test_collector_bundle_connector.py": [
+        174.2,
+        127.8
+      ],
+      "test_industry_classification_storage_guard.py": [
+        139.3,
+        104.9
+      ],
+      "test_controller_worker.py": [
+        138.0,
+        48.9
+      ],
+      "test_distillation_controller.py": [
+        137.3,
+        110.4
+      ],
+      "test_history_availability.py": [
+        126.0,
+        121.1
+      ],
+      "test_intraday_pending_official_recheck.py": [
+        122.0,
+        88.8
+      ],
+      "test_snapshot_min_closes_window.py": [
+        119.3,
+        108.8
+      ]
+    }
+  },
+  "changes": [
+    "Isolated single-service pytest interpreters use importlib instead of the repository-wide cross-service module scan. Strip both live task-state bindings before collection and execution. Keep service conftests and unique data directories.",
+    "Reuse fixed-clock, real-writer 271-bar inputs as immutable bytes, with exclusive new files per case. Six symbol and close combinations matched fresh writer bytes, verified reads and quarantine isolation.",
+    "Import a fresh app once per instance. Keep actual reopen, busy waits, concurrent reads, export polls, 501-key and 8 MiB boundaries.",
+    "Read the 10700-key journal once for parity and replacement, retaining original values before writes. Independently seed SQLite. Retain 60 closes per key and 500-record batches.",
+    "Share one 17500-key append with compaction. Each operation has its own reader measurements with the original 2000-call minimum, 10 ms interval and 50 ms bound.",
+    "Generate each v1 input shape from a real snapshot, changing prices, references, lineage and IDs per key. Compare each encoded line with the original journal from the baseline replay.",
+    "Estimate LPT weights from baseline plus replay, discounting up to 0.18 seconds per case of setup and allowing for the four fixture changes. Estimated shard loads are 1670, 1670, 1669, 1669 seconds."
+  ],
+  "original_and_final_journal_bytes": [
+    {
+      "keys": 10700,
+      "bytes": 328509480,
+      "sha256": "36afa5e88464442c47971f784be403f0a19a16390d3be5ce6e6cbd7cbf4a4a1c"
+    },
+    {
+      "keys": 17500,
+      "bytes": 537880200,
+      "sha256": "13f885967bbbc38ac9a267464213b02e1de3ba6ba66c017c53eebcbf96c132e4"
+    }
+  ],
+  "runner_validation": "python3 -m unittest scripts.test_ci_source_ingestion_test_shards scripts.test_branch_ci_gate_selection (41 passed)",
+  "pr_validation": "Read Run source ingestion tests in Branch CI for the submitted head. The 900 second target, required checks and independent Claude review are separate from these local measurements."
+}
