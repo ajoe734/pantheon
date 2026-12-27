@@ -139,6 +139,20 @@
     "refresh": "Retained the P2C cold-start report in the parent register row and moved this instance beside the other R1 cases. The task's product and test files are unchanged from the returned head through the dev refresh at 400ac1fd57.",
     "focused_replay": "On 2716a2061d, repeated the sync and registration (97), pinned Gateway grant and worker catalog (8), and Persona profile, request and lifecycle (91) commands above. All 196 passed. These repeat earlier coverage and are excluded from the original total. The first profile batch timed out after 180 s and is excluded. The full rerun finished in 315.57 s with a 480 s limit."
   },
+  "merge_conflict_return_20261227": {
+    "pr": 9425,
+    "returned_head": "752a65a8e41dc51d9630f61932e6d8423ac164ce",
+    "tested_merge": "fd74ce9063590edf1efed673f65b10abb11a17e6",
+    "base": "f4272c0db8172c3a1569a8ea9e08d1e9d7375c94",
+    "resolution": "Moved the Dec 26 R1 instance above Dec 22 to preserve the adjacent Dec 15 update from #9426. Removing the single task row reproduces the dev register byte for byte. All 13 scoped runtime and test files match the returned head.",
+    "focused_replay": "Repeated four validation suites above on the merged tree. All 151 selected tests passed with no skips. These reruns are excluded from the original total.",
+    "passed": {
+      "sync_registration_adapter": 97,
+      "plugin": 44,
+      "real_openclaw_cli": 2,
+      "real_openclaw_granted_or_worker_catalog": 8
+    }
+  },
   "residual_findings": [
     {
       "class": "CI test sweep",
