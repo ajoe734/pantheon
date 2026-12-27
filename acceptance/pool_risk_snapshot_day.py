@@ -21,8 +21,10 @@ monotonically into verified pre-ladder policy rows (same ``risk_policy_id``, str
 and ``drawdown_pct``, ``drawdown_limit``/``drawdown_warn_limit``/``ladder_state`` None with
 ``policy_drawdown_risk_off_missing``, no ``unavailable_reason`` or ``policy_unavailable``) followed by a
 non-empty trailing drawdown-ready suffix ending at the session, all of one pool and matching the health window
-bounds, is pending (exit 0, names the ready row count),
-and any other unknown with 20 or more rows is failed. An unreadable source is failed with its name.
+bounds, AND backed by an untruncated single-runtime ``pool_drawdown_ladder_history`` proving no earlier row
+or policy-history read ever carried ladder thresholds/state, no pre-ladder policy errors, and every
+pre-ladder policy ref strictly earlier in version with a distinct digest, is pending (exit 0, names the ready
+row count), and any other unknown with 20 or more rows is failed. An unreadable source is failed with its name.
 
 Exit: 0 passed or pending, 1 failed, 77 only when ACCEPTANCE_BFF_URL is unset. See acceptance/README.md.
 """
@@ -100,16 +102,19 @@ def pool_health_of(detail: Mapping[str, Any]) -> Optional[Mapping[str, Any]]:
 
 def persona_rows(
     fetch: Callable[[str], Any], persona_id: str, bindings: list
-) -> tuple[dict[str, Mapping[str, Any]], int, bool]:
-    """({as_of: row}, retained row count, one_pool_window) from the persona's paper runtime summaries.
+) -> tuple[dict[str, Mapping[str, Any]], int, bool, Optional[Mapping[str, Any]]]:
+    """({as_of: row}, retained row count, one_pool_window, ladder_history) from paper runtime summaries.
 
     ``one_pool_window`` is False when the merged rows name different pools or two runtimes serve different
-    rows for one day: such a merge is no pool's window.
+    rows for one day: such a merge is no pool's window. ``ladder_history`` is kept only when exactly one
+    runtime contributes snapshot rows.
     """
     rows: dict[str, Mapping[str, Any]] = {}
     count = 0
     pools: set[str] = set()
     conflicting = False
+    contributing_runtimes = 0
+    ladder_history: Optional[Mapping[str, Any]] = None
     for binding in bindings:
         if binding.get("persona_id") != persona_id or binding.get("retired_at"):
             continue
@@ -123,6 +128,10 @@ def persona_rows(
             raise SourceUnreadable("telemetry_summary", "no_data")
         served = summary.get("pool_risk_snapshots")
         served = served if isinstance(served, list) else []
+        if served:
+            contributing_runtimes += 1
+            hist = summary.get("pool_drawdown_ladder_history")
+            ladder_history = hist if (contributing_runtimes == 1 and isinstance(hist, Mapping)) else None
         for row in served:
             if isinstance(row, Mapping) and row.get("as_of"):
                 day = str(row["as_of"])[:10]
@@ -131,7 +140,17 @@ def persona_rows(
                 rows[day] = row
         retained = summary.get("pool_risk_snapshot_retained_days")
         count = max(count, retained if isinstance(retained, int) and not isinstance(retained, bool) else len(served))
-    return rows, count, len(pools) <= 1 and not conflicting
+    return rows, count, len(pools) <= 1 and not conflicting, ladder_history
+
+
+def _iso_day(value: Any) -> Optional[str]:
+    if not isinstance(value, str) or len(value) != 10:
+        return None
+    try:
+        parsed = date.fromisoformat(value)
+    except ValueError:
+        return None
+    return value if parsed.isoformat() == value else None
 
 
 def _finite_num(value: Any) -> Optional[float]:
@@ -176,20 +195,23 @@ def _resolved_policy_ref(row: Mapping[str, Any]) -> Optional[tuple[str, tuple[in
 
 
 def _drawdown_limit_warmup_days(
-    rows: Mapping[str, Mapping[str, Any]], session: Optional[date], health: Mapping[str, Any]
+    rows: Mapping[str, Mapping[str, Any]],
+    session: Optional[date],
+    health: Mapping[str, Any],
+    count: int = HEALTH_WINDOW_ROWS,
+    ladder_history: Optional[Mapping[str, Any]] = None,
 ) -> Optional[int]:
     """Trailing drawdown-ready day count for a monotonic pre-ladder -> post-ladder 20-day window.
 
     Returns ``ready_suffix`` in [1, HEALTH_WINDOW_ROWS - 1] only when every suffix row has a valid
-    ``gross_limit`` and fully resolved ``policy_ref``, and every older prefix row carries verified
-    pre-ladder provenance: valid ``drawdown_pct >= 0`` and ``gross_limit > 0``, ``drawdown_limit``,
-    ``drawdown_warn_limit`` and ``ladder_state`` are None, ``nulls.drawdown_limit`` is
-    ``policy_drawdown_risk_off_missing``, ``nulls.ladder_state`` (when present) is
-    ``policy_drawdown_ladder_missing``, no ``policy_unavailable``, and a resolved ``policy_ref``
-    matching a suffix ``risk_policy_id`` with a strictly earlier numeric version and a digest
-    distinct from all suffix rows, and the window matches the ``window_start``/``window_end`` that health
-    supplies. Returns None otherwise so regressions, outages, missing current
-    limits, unverified same-policy omissions, or unexplained 20/20 unknowns fail closed.
+    ``gross_limit`` and fully resolved ``policy_ref``, every older prefix row carries verified
+    pre-ladder provenance, the window matches the ``window_start``/``window_end`` that health
+    supplies, AND telemetry supplied an untruncated single-runtime ``pool_drawdown_ladder_history``
+    proving that no earlier retained row or policy-history read ever carried drawdown ladder fields,
+    no pre-ladder policy error occurred, and every pre-ladder policy ref matches a suffix
+    ``risk_policy_id`` with a strictly earlier numeric version and distinct digest. Returns None
+    otherwise so regressions, outages, missing current limits, truncated history, or unexplained
+    20/20 unknowns fail closed.
     """
     if session is None:
         return None
@@ -262,12 +284,44 @@ def _drawdown_limit_warmup_days(
             return None
         if not (p_ver < min_suffix_ver_by_id[p_id]):
             return None
+
+    if not isinstance(ladder_history, Mapping):
+        return None
+    if ladder_history.get("history_complete") is not True:
+        return None
+    hist_retained = ladder_history.get("retained_days")
+    if isinstance(hist_retained, bool) or not isinstance(hist_retained, int):
+        return None
+    if hist_retained != count or hist_retained < len(ordered):
+        return None
+    first_row_day = _iso_day(ladder_history.get("first_row_day"))
+    window_first = str(ordered[0].get("as_of") or "")[:10]
+    if first_row_day is None or first_row_day > window_first:
+        return None
+    if hist_retained == len(ordered) and first_row_day != window_first:
+        return None
+    first_ladder_day = _iso_day(ladder_history.get("first_ladder_day"))
+    if first_ladder_day is None or first_ladder_day != str(suffix[0].get("as_of") or "")[:10]:
+        return None
+    if ladder_history.get("pre_ladder_policy_errors") is not False:
+        return None
+    pre_refs = ladder_history.get("pre_ladder_policy_refs")
+    if not isinstance(pre_refs, list):
+        return None
+    for raw_ref in pre_refs:
+        p_ref = _resolved_policy_ref({"policy_ref": raw_ref})
+        if p_ref is None:
+            return None
+        p_id, p_ver, p_digest = p_ref
+        if p_digest in suffix_digests or p_id not in min_suffix_ver_by_id or not (p_ver < min_suffix_ver_by_id[p_id]):
+            return None
     return ready_suffix
 
 
 def judge_persona(persona_id: str, rows: Mapping[str, Mapping[str, Any]], count: int,
                   health: Optional[Mapping[str, Any]], session: Optional[date],
-                  one_pool_window: bool = True) -> dict[str, Any]:
+                  one_pool_window: bool = True,
+                  ladder_history: Optional[Mapping[str, Any]] = None) -> dict[str, Any]:
     failures: list[str] = []
     pending: list[str] = []
     if session is None:
@@ -290,7 +344,10 @@ def judge_persona(persona_id: str, rows: Mapping[str, Mapping[str, Any]], count:
             unknown == ["drawdown_utilisation"]
             and reasons.get("drawdown_utilisation") == "drawdown_or_drawdown_limit_missing"
         ):
-            ready_days = _drawdown_limit_warmup_days(rows, session, health) if one_pool_window else None
+            ready_days = (
+                _drawdown_limit_warmup_days(rows, session, health, count, ladder_history)
+                if one_pool_window else None
+            )
             if ready_days is not None:
                 pending.append(f"pool_health_drawdown_limit_pending:rows={ready_days}/{HEALTH_WINDOW_ROWS}")
             else:
@@ -330,13 +387,13 @@ def run(fetch: Callable[[str], Any], now: Optional[datetime] = None) -> dict[str
     except SourceUnreadable as exc:
         return {**report, "verdict": "failed", "reason": str(exc), "source": exc.source}
     results = []
-    for pid, (rows, count, one_pool_window) in loaded.items():
+    for pid, (rows, count, one_pool_window, ladder_history) in loaded.items():
         session = max(decisions) if decisions else max(
             (d for other, (other_rows, *_) in loaded.items() if other != pid for d in other_rows), default=None)
         session = session if isinstance(session, date) else date.fromisoformat(session) if session else None
         report["last_completed_session"] = session.isoformat() if session else report["last_completed_session"]
         results.append(judge_persona(pid, rows, count, pool_health_of(details[pid]), session,
-                                     one_pool_window))
+                                     one_pool_window, ladder_history))
     verdict = "failed" if any(r["status"] == "failed" for r in results) else \
         "pending" if any(r["status"] == "pending" for r in results) else "passed"
     return {**report, "verdict": verdict, "pools": results,

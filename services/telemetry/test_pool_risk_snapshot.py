@@ -1716,7 +1716,12 @@ def _eval_served_verdict(served: dict, session_day: date):
     health = pool_policy.pool_health([], {}, served["pool_observations"], policy)
     by_day = {r["as_of"]: r for r in served["pool_risk_snapshots"]}
     verdict = daily_check.judge_persona(
-        "persona-0", by_day, served["pool_risk_snapshot_retained_days"], health, session_day
+        "persona-0",
+        by_day,
+        served["pool_risk_snapshot_retained_days"],
+        health,
+        session_day,
+        ladder_history=served.get("pool_drawdown_ladder_history"),
     )
     return health, verdict
 
@@ -4170,3 +4175,225 @@ def test_r17_backfilled_day_preserves_own_later_policy_unavailable_in_all_orders
     }
     for d in days[:-1]:
         assert "policy_unavailable" not in by_day[d.isoformat()], d
+
+
+def _load_daily_check():
+    spec = importlib.util.spec_from_file_location(
+        "pool_risk_snapshot_day_r19",
+        Path(__file__).resolve().parents[2] / "acceptance" / "pool_risk_snapshot_day.py",
+    )
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def _emit_versioned_day(store, mode, rt, idx, day, *, version, digest, risk_off, warn, fill_count=0):
+    if mode == "idle":
+        ev = _idle_state_snapshot(
+            day,
+            runtime=rt,
+            created=f"{day.isoformat()}T06:00:00Z",
+            limit=0.15,
+            risk_off=risk_off,
+            digest=digest,
+            fill_count=fill_count,
+        )
+        ev["event_id"] = f"rss-{day.isoformat()}-{version}"
+        ev["metadata"]["risk_policy_facts"]["risk_policy_version"] = version
+        if warn is not None:
+            ev["metadata"]["risk_policy_facts"]["drawdown_warn"] = warn
+        else:
+            ev["metadata"]["risk_policy_facts"].pop("drawdown_warn", None)
+        if risk_off is None:
+            ev["metadata"]["risk_policy_facts"].pop("drawdown_risk_off", None)
+        store.project_event(ev)
+        return
+    ev = valuation(
+        day,
+        100000.0 - idx * 50.0,
+        notional=10000.0,
+        limit=0.15,
+        runtime=rt,
+        risk_off=risk_off,
+        warn=warn,
+        version=version,
+        digest=digest,
+    )
+    ev["event_id"] = f"pnl-{day.isoformat()}-{version}"
+    if risk_off is None:
+        ev["metadata"]["risk_policy_facts"].pop("drawdown_risk_off", None)
+    if warn is None:
+        ev["metadata"]["risk_policy_facts"].pop("drawdown_warn", None)
+    store.project_event(ev)
+
+
+def _run_daily_main(monkeypatch, daily_check, served, health, session_day):
+    rt = served["runtime_id"]
+
+    def fetch(path):
+        if path.startswith("/bff/personas?"):
+            return {"data": [{"id": "persona-0", "owner_lifecycle_state": "paper_running", "status": "active", "tenant_id": "t"}]}
+        if path == "/api/v1/runtime-bindings":
+            return {"data": [{"persona_id": "persona-0", "runtime_id": rt, "deployment_stage": "paper", "status": "active"}]}
+        if path.startswith("/api/v1/telemetry/"):
+            return {"data": served}
+        if path.startswith("/bff/management/trade-journeys?"):
+            return {"data": {"items": [{"stages": {"trade_decision": {"status": "succeeded", "updated_at": f"{session_day.isoformat()}T06:00:00Z"}}}]}}
+        return {"data": {"strategyPool": {"health": health}}}
+
+    monkeypatch.setenv("ACCEPTANCE_BFF_URL", "http://x")
+    monkeypatch.setenv("ACCEPTANCE_VIEWER_CLIENT_ID", "v")
+    monkeypatch.setenv("ACCEPTANCE_VIEWER_CLIENT_SECRET", "s")
+    monkeypatch.setattr(daily_check.persona_day, "_login", lambda *a: "tok")
+    monkeypatch.setattr(daily_check, "_get_capped", lambda base, path, token: fetch(path))
+    return daily_check.run(fetch), daily_check.main()
+
+
+@pytest.mark.parametrize("mode", ["idle", "valuation"])
+@pytest.mark.parametrize("suffix_v4", [True, False])
+def test_r19_post_ladder_drop_hidden_by_v4_bump_fails_closed(tmp_path, monkeypatch, mode, suffix_v4):
+    """Codex2 PR #9365 reopen on 14437f6c6c: 3d v3.0 (ladder) -> 6d v3.0 (missing) -> 14d v4.0/v3.0 (ladder) fails."""
+    pool_policy = _pool_health_module()
+    policy = pool_policy.load_policy()
+    daily_check = _load_daily_check()
+
+    days = []
+    cursor = date(2026, 12, 7)
+    while len(days) < 23:
+        if prs.is_trading_day(cursor, set()):
+            days.append(cursor)
+        cursor += timedelta(days=1)
+    assert days[0] == date(2026, 12, 7)
+    assert days[3] == date(2026, 12, 10)
+    assert days[-1] == date(2027, 1, 8)
+
+    rt = "rt-3252fa75" if mode == "idle" else "rt-paper-001"
+    store = RuntimeSummaryProjectionStore(path=str(tmp_path / f"{mode}-{suffix_v4}.json"))
+    for i, d in enumerate(days):
+        if i < 3:
+            _emit_versioned_day(store, mode, rt, i, d, version="3.0", digest="3" * 64, risk_off=0.05, warn=0.025)
+        elif i < 9:
+            _emit_versioned_day(store, mode, rt, i, d, version="3.0", digest="3" * 64, risk_off=None, warn=None)
+        elif suffix_v4:
+            _emit_versioned_day(store, mode, rt, i, d, version="4.0", digest="4" * 64, risk_off=0.05, warn=0.025)
+        else:
+            _emit_versioned_day(store, mode, rt, i, d, version="3.0", digest="3" * 64, risk_off=0.05, warn=0.025)
+
+    served = store.get(rt)
+    rows_20 = served["pool_risk_snapshots"]
+    assert len(rows_20) == 20
+    assert rows_20[0]["as_of"] == "2026-12-10" and rows_20[-1]["as_of"] == "2027-01-08"
+    for r in rows_20[:6]:
+        assert r["drawdown_limit"] is None
+    hist = served["pool_drawdown_ladder_history"]
+    assert hist["retained_days"] == 23
+    assert hist["history_complete"] is True
+    assert hist["first_row_day"] == "2026-12-07"
+    assert hist["first_ladder_day"] == "2026-12-07"
+
+    health = pool_policy.pool_health([], {}, served["pool_observations"], policy)
+    assert health["drawdown_utilisation"]["status"] == "unknown"
+    report, exit_code = _run_daily_main(monkeypatch, daily_check, served, health, days[-1])
+    assert report["verdict"] == "failed"
+    assert exit_code == 1
+    assert report["pools"][0]["passed"] is False
+    assert report["pools"][0]["failures"] == ["pool_health_unknown:rows=23"]
+    assert report["pools"][0]["pending"] == []
+
+
+@pytest.mark.parametrize("mode", ["idle", "valuation"])
+def test_r19_pre_close_ladder_read_in_policy_history_fails_closed(tmp_path, monkeypatch, mode):
+    """A pre-close v3.0 ladder read in POLICY_HISTORY_KEY (no row on 12/07) still fails closed."""
+    pool_policy = _pool_health_module()
+    policy = pool_policy.load_policy()
+    daily_check = _load_daily_check()
+
+    days = []
+    cursor = date(2026, 12, 7)
+    while len(days) < 21:
+        if prs.is_trading_day(cursor, set()):
+            days.append(cursor)
+        cursor += timedelta(days=1)
+
+    rt = "rt-3252fa75" if mode == "idle" else "rt-paper-001"
+    store = RuntimeSummaryProjectionStore(path=str(tmp_path / f"preclose-{mode}.json"))
+    pre_close = _idle_state_snapshot(
+        days[0],
+        runtime=rt,
+        created=f"{days[0].isoformat()}T04:00:00Z",
+        limit=0.15,
+        risk_off=0.05,
+        digest="3" * 64,
+        fill_count=1,
+    )
+    pre_close["event_id"] = "preclose-v3"
+    pre_close["metadata"]["risk_policy_facts"]["risk_policy_version"] = "3.0"
+    pre_close["metadata"]["risk_policy_facts"]["drawdown_warn"] = 0.025
+    store.project_event(pre_close)
+
+    for i, d in enumerate(days[1:]):
+        if i < 6:
+            _emit_versioned_day(store, mode, rt, i, d, version="3.0", digest="3" * 64, risk_off=None, warn=None, fill_count=1)
+        else:
+            _emit_versioned_day(store, mode, rt, i, d, version="4.0", digest="4" * 64, risk_off=0.05, warn=0.025, fill_count=1)
+
+    served = store.get(rt)
+    hist = served["pool_drawdown_ladder_history"]
+    assert hist["retained_days"] == 20
+    assert hist["first_row_day"] == days[1].isoformat()
+    assert hist["first_ladder_day"] == "2026-12-07"
+    health = pool_policy.pool_health([], {}, served["pool_observations"], policy)
+    report, exit_code = _run_daily_main(monkeypatch, daily_check, served, health, days[-1])
+    assert report["verdict"] == "failed"
+    assert exit_code == 1
+    assert report["pools"][0]["failures"] == ["pool_health_unknown:rows=20"]
+
+
+@pytest.mark.parametrize("mode", ["idle", "valuation"])
+def test_r19_real_hosted_shape_missing_pre_window_policy_facts_stays_pending(tmp_path, monkeypatch, mode):
+    """3 legacy days (risk_policy_facts_missing) + 6 v2.0 + 14 v3.0 stays pending 14/20 exit 0."""
+    pool_policy = _pool_health_module()
+    policy = pool_policy.load_policy()
+    daily_check = _load_daily_check()
+
+    days = []
+    cursor = date(2026, 11, 24)
+    while len(days) < 23:
+        if prs.is_trading_day(cursor, set()):
+            days.append(cursor)
+        cursor += timedelta(days=1)
+
+    rt = "rt-3252fa75" if mode == "idle" else "rt-paper-001"
+    store = RuntimeSummaryProjectionStore(path=str(tmp_path / f"hosted-{mode}.json"))
+    for i, d in enumerate(days):
+        if i < 3:
+            if mode == "idle":
+                ev = _idle_state_snapshot(d, runtime=rt, created=f"{d.isoformat()}T06:00:00Z", limit=0.15, risk_off=None, digest="2" * 64)
+                ev["event_id"] = f"legacy-{d.isoformat()}"
+                ev["metadata"].pop("risk_policy_facts", None)
+                store.project_event(ev)
+            else:
+                ev = valuation(d, 100000.0 - i * 50.0, notional=10000.0, limit=0.15, runtime=rt, risk_off=None, warn=None, version="2.0", digest="2" * 64)
+                ev["event_id"] = f"legacy-val-{d.isoformat()}"
+                ev["metadata"].pop("risk_policy_facts", None)
+                store.project_event(ev)
+        elif i < 9:
+            _emit_versioned_day(store, mode, rt, i, d, version="2.0", digest="2" * 64, risk_off=None, warn=None)
+        else:
+            _emit_versioned_day(store, mode, rt, i, d, version="3.0", digest="3" * 64, risk_off=0.05, warn=0.025)
+
+    served = store.get(rt)
+    assert served["pool_risk_snapshot_retained_days"] == 23
+    hist = served["pool_drawdown_ladder_history"]
+    assert hist["retained_days"] == 23
+    assert hist["history_complete"] is True
+    assert hist["first_row_day"] == "2026-11-24"
+    assert hist["first_ladder_day"] == "2026-12-07"
+    assert hist["pre_ladder_policy_errors"] is False
+    for r in served["pool_risk_snapshots"][:6]:
+        assert r["drawdown_limit"] is None
+    health = pool_policy.pool_health([], {}, served["pool_observations"], policy)
+    report, exit_code = _run_daily_main(monkeypatch, daily_check, served, health, days[-1])
+    assert report["verdict"] == "pending"
+    assert exit_code == 0
+    assert report["pools"][0]["pending"] == ["pool_health_drawdown_limit_pending:rows=14/20"]

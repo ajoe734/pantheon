@@ -2396,6 +2396,126 @@ def equity_history(summary: Mapping[str, Any]) -> Optional[list[dict[str, Any]]]
             for r in ordered]
 
 
+_MAX_PRE_LADDER_POLICY_REFS = 16
+
+
+def _row_has_ladder_evidence(row: Mapping[str, Any]) -> bool:
+    dd_lim = _finite(row.get("drawdown_limit"))
+    dd_warn = _finite(row.get("drawdown_warn_limit"))
+    return (
+        (dd_lim is not None and dd_lim > 0.0)
+        or (dd_warn is not None and dd_warn > 0.0)
+        or row.get("ladder_state") is not None
+    )
+
+
+def _policy_has_ladder_evidence(policy: Any) -> bool:
+    if not isinstance(policy, Mapping):
+        return False
+    dd_off = _finite(policy.get("drawdown_risk_off"))
+    dd_warn = _finite(policy.get("drawdown_warn"))
+    return (dd_off is not None and dd_off > 0.0) or (dd_warn is not None and dd_warn > 0.0)
+
+
+def drawdown_ladder_history(
+    summary: Mapping[str, Any],
+    rows: Optional[Sequence[Mapping[str, Any]]] = None,
+) -> Optional[dict[str, Any]]:
+    """Read-time summary of the full retained drawdown-ladder history for this pool.
+
+    Derived solely from already-retained rows and POLICY_HISTORY_KEY/POLICY_KEY so acceptance can
+    distinguish a genuine pre-ladder -> post-ladder transition from a post-ladder drop hidden
+    behind a later policy version bump. Adds zero persisted state.
+    """
+    source = served_rows(summary) if rows is None else list(rows)
+    if source is None:
+        return None
+    ordered = sorted(source, key=lambda r: r["as_of"])
+    first_row_day = ordered[0]["as_of"] if ordered else None
+    ladder_days: list[str] = [r["as_of"] for r in ordered if _row_has_ladder_evidence(r)]
+    history_days_count = 0
+    policies_map: Mapping[str, Any] = {}
+    days_map: Mapping[str, Any] = {}
+    if POLICY_KEY in summary:
+        rday = summary.get(POLICY_RESOLVED_DAY_KEY)
+        if isinstance(rday, str) and rday and _policy_has_ladder_evidence(summary.get(POLICY_KEY)):
+            ladder_days.append(rday)
+        history = summary.get(POLICY_HISTORY_KEY)
+        if isinstance(history, Mapping):
+            policies_map = history.get("policies") if isinstance(history.get("policies"), Mapping) else {}
+            days_map = history.get("days") if isinstance(history.get("days"), Mapping) else {}
+            history_days_count = len(days_map)
+            for d_iso, entry in days_map.items():
+                if (
+                    isinstance(entry, Mapping)
+                    and isinstance(entry.get("p"), str)
+                    and _policy_has_ladder_evidence(policies_map.get(entry["p"]))
+                ):
+                    ladder_days.append(d_iso)
+    first_ladder_day = min(ladder_days) if ladder_days else None
+    history_complete = len(ordered) < RETENTION_TRADING_DAYS and history_days_count < RETENTION_TRADING_DAYS
+    pre_refs_seen: list[dict[str, str]] = []
+    pre_refs_keys: set[tuple[str, str, str]] = set()
+    pre_refs_capped = False
+    pre_ladder_policy_errors = False
+
+    def _add_pre_ref(ref_map: Mapping[str, Any]) -> None:
+        nonlocal pre_refs_capped, pre_ladder_policy_errors
+        pid = ref_map.get("risk_policy_id")
+        ver = ref_map.get("risk_policy_version")
+        dig = ref_map.get("risk_policy_digest")
+        if not all(isinstance(v, str) and v.strip() for v in (pid, ver, dig)):
+            pre_ladder_policy_errors = True
+            return
+        key = (pid.strip(), ver.strip(), dig.strip())
+        if key in pre_refs_keys:
+            return
+        if len(pre_refs_seen) >= _MAX_PRE_LADDER_POLICY_REFS:
+            pre_refs_capped = True
+            return
+        pre_refs_keys.add(key)
+        pre_refs_seen.append({
+            "risk_policy_id": key[0],
+            "risk_policy_version": key[1],
+            "risk_policy_digest": key[2],
+        })
+
+    if first_ladder_day is not None:
+        for r in ordered:
+            if r["as_of"] >= first_ladder_day:
+                break
+            if r.get("policy_unavailable"):
+                pre_ladder_policy_errors = True
+            ref = r.get("policy_ref")
+            if isinstance(ref, Mapping):
+                unavail = ref.get("unavailable_reason")
+                if unavail:
+                    if unavail != "risk_policy_facts_missing":
+                        pre_ladder_policy_errors = True
+                else:
+                    _add_pre_ref(ref)
+            else:
+                pre_ladder_policy_errors = True
+        if POLICY_KEY in summary and days_map:
+            for d_iso, entry in days_map.items():
+                if d_iso < first_ladder_day and isinstance(entry, Mapping):
+                    if isinstance(entry.get("u"), Mapping):
+                        pre_ladder_policy_errors = True
+                    if isinstance(entry.get("p"), str):
+                        pol = policies_map.get(entry["p"])
+                        if isinstance(pol, Mapping) and not pol.get("unavailable_reason"):
+                            _add_pre_ref(pol)
+
+    return {
+        "retained_days": len(ordered),
+        "history_complete": history_complete,
+        "first_row_day": first_row_day,
+        "first_ladder_day": first_ladder_day,
+        "pre_ladder_policy_refs": None if pre_refs_capped else pre_refs_seen,
+        "pre_ladder_policy_errors": pre_ladder_policy_errors,
+    }
+
+
 def served_view(summary: Mapping[str, Any]) -> dict[str, Any]:
     """The summary as served: the retained rows are replaced by the last OBSERVATION_ROWS only.
 
@@ -2414,4 +2534,5 @@ def served_view(summary: Mapping[str, Any]) -> dict[str, Any]:
     out["pool_risk_snapshots"] = [{k: v for k, v in r.items() if not k.startswith("_")} for r in tail]
     out["pool_observations"] = observations(rows)
     out["pool_risk_snapshot_retained_days"] = len(rows)
+    out["pool_drawdown_ladder_history"] = drawdown_ladder_history(summary, rows)
     return out

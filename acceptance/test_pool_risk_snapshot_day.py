@@ -316,6 +316,54 @@ def _window_20(pre_count=6, session="2026-12-24"):
     ]
 
 
+def _ladder_history(
+    rows,
+    *,
+    retained_days=None,
+    history_complete=True,
+    first_row_day=None,
+    first_ladder_day=None,
+    pre_ladder_policy_refs=...,
+    pre_ladder_policy_errors=False,
+):
+    ordered = sorted(rows, key=lambda r: r["as_of"])
+    ladder_rows = [
+        r for r in ordered
+        if (isinstance(r.get("drawdown_limit"), (int, float)) and not isinstance(r.get("drawdown_limit"), bool) and r["drawdown_limit"] > 0)
+        or (isinstance(r.get("drawdown_warn_limit"), (int, float)) and not isinstance(r.get("drawdown_warn_limit"), bool) and r["drawdown_warn_limit"] > 0)
+        or r.get("ladder_state") is not None
+    ]
+    inferred_first_ladder = ladder_rows[0]["as_of"] if ladder_rows else None
+    eff_first_ladder = inferred_first_ladder if first_ladder_day is None else first_ladder_day
+    if pre_ladder_policy_refs is ...:
+        seen = []
+        keys = set()
+        for r in ordered:
+            if eff_first_ladder is not None and r["as_of"] >= eff_first_ladder:
+                break
+            ref = r.get("policy_ref")
+            if isinstance(ref, dict) and not ref.get("unavailable_reason"):
+                triple = (ref.get("risk_policy_id"), ref.get("risk_policy_version"), ref.get("risk_policy_digest"))
+                if all(isinstance(v, str) and v for v in triple) and triple not in keys:
+                    keys.add(triple)
+                    seen.append({
+                        "risk_policy_id": triple[0],
+                        "risk_policy_version": triple[1],
+                        "risk_policy_digest": triple[2],
+                    })
+        eff_pre_refs = seen
+    else:
+        eff_pre_refs = pre_ladder_policy_refs
+    return {
+        "retained_days": len(ordered) if retained_days is None else retained_days,
+        "history_complete": history_complete,
+        "first_row_day": (ordered[0]["as_of"] if ordered else None) if first_row_day is None else first_row_day,
+        "first_ladder_day": eff_first_ladder,
+        "pre_ladder_policy_refs": eff_pre_refs,
+        "pre_ladder_policy_errors": pre_ladder_policy_errors,
+    }
+
+
 def _drawdown_only_unknown_health():
     return {
         "gross_utilisation": KNOWN,
@@ -345,7 +393,12 @@ def test_51912494104_three_persona_post_ladder_warmup_is_pending_exit_zero(monke
             ]}
         for _, rt, count in traders:
             if path == f"/api/v1/telemetry/{rt}/summary":
-                return {"data": {"pool_risk_snapshots": rows_20, "pool_risk_snapshot_retained_days": count}}
+                hist = _ladder_history(rows_20, retained_days=count, first_row_day="2026-11-24")
+                return {"data": {
+                    "pool_risk_snapshots": rows_20,
+                    "pool_risk_snapshot_retained_days": count,
+                    "pool_drawdown_ladder_history": hist,
+                }}
         if path.startswith("/bff/management/trade-journeys?"):
             return {"data": {"items": [journey("2026-12-24T06:00:00Z")]}}
         return {"data": {"strategyPool": {"health": _drawdown_only_unknown_health()}}}
@@ -366,7 +419,7 @@ def test_51912494104_three_persona_post_ladder_warmup_is_pending_exit_zero(monke
     assert check.main() == 0
 
 
-def _run_runtimes(served, order, health_map, session):
+def _run_runtimes(served, order, health_map, session, *, ladder_histories=None):
     def fetch(path):
         if path.startswith("/bff/personas?"):
             return {"data": [{"id": "persona-0", "owner_lifecycle_state": "paper_running", "status": "active",
@@ -376,7 +429,16 @@ def _run_runtimes(served, order, health_map, session):
                               "deployment_stage": "paper"} for name in order]}
         if path.startswith("/api/v1/telemetry/"):
             name = path.split("/")[4][len("rt-"):]
-            return {"data": {"pool_risk_snapshots": served[name], "pool_risk_snapshot_retained_days": len(served[name])}}
+            rows = served[name]
+            hist = (
+                ladder_histories[name]
+                if ladder_histories is not None and name in ladder_histories
+                else _ladder_history(rows)
+            )
+            data = {"pool_risk_snapshots": rows, "pool_risk_snapshot_retained_days": len(rows)}
+            if hist is not None:
+                data["pool_drawdown_ladder_history"] = hist
+            return {"data": data}
         if path.startswith("/bff/management/trade-journeys?"):
             return {"data": {"items": [journey(f"{session}T06:00:00Z")]}}
         return {"data": {"strategyPool": {"health": health_map}}}
@@ -388,14 +450,21 @@ def test_post_ladder_warmup_fails_closed_on_invalid_shapes():
     session = "2026-12-24"
     dd_unknown = _drawdown_only_unknown_health()
 
-    def run_with(rows, *, health_map=None, count=23):
+    def run_with(rows, *, health_map=None, count=23, ladder_history=..., include_history=True):
         def fetch(path):
             if path.startswith("/bff/personas?"):
                 return {"data": [{"id": "persona-0", "owner_lifecycle_state": "paper_running", "status": "active", "tenant_id": "t"}]}
             if path == "/api/v1/runtime-bindings":
                 return {"data": [{"persona_id": "persona-0", "runtime_id": "rt-0", "deployment_stage": "paper", "status": "active"}]}
             if path.startswith("/api/v1/telemetry/"):
-                return {"data": {"pool_risk_snapshots": rows, "pool_risk_snapshot_retained_days": count}}
+                data = {"pool_risk_snapshots": rows, "pool_risk_snapshot_retained_days": count}
+                if include_history:
+                    data["pool_drawdown_ladder_history"] = (
+                        _ladder_history(rows, retained_days=count, first_row_day="2026-11-24")
+                        if ladder_history is ...
+                        else ladder_history
+                    )
+                return {"data": data}
             if path.startswith("/bff/management/trade-journeys?"):
                 return {"data": {"items": [journey(f"{session}T06:00:00Z")]}}
             return {"data": {"strategyPool": {"health": health_map or dd_unknown}}}
@@ -430,6 +499,27 @@ def test_post_ladder_warmup_fails_closed_on_invalid_shapes():
     }
     assert run_with(_window_20(pre_count=6, session=session), health_map=both_unknown)["verdict"] == "failed"
 
+    # 6. Missing, incomplete, mismatched, or contradictory ladder history fails closed.
+    valid = _window_20(pre_count=6, session=session)
+    assert run_with(valid)["verdict"] == "pending"
+    assert run_with(valid, include_history=False)["verdict"] == "failed"
+    assert run_with(valid, count=20, include_history=False)["verdict"] == "failed"
+    assert run_with(valid, ladder_history=_ladder_history(valid, retained_days=23, history_complete=False))["verdict"] == "failed"
+    assert run_with(valid, ladder_history=_ladder_history(valid, retained_days=22))["verdict"] == "failed"
+    assert run_with(valid, ladder_history=_ladder_history(valid, retained_days=23, first_ladder_day="2026-11-24"))["verdict"] == "failed"
+    assert run_with(valid, ladder_history=_ladder_history(valid, retained_days=23, pre_ladder_policy_errors=True))["verdict"] == "failed"
+    assert run_with(valid, ladder_history=_ladder_history(valid, retained_days=23, pre_ladder_policy_refs=None))["verdict"] == "failed"
+    assert run_with(valid, count=20, ladder_history=_ladder_history(valid, retained_days=20, first_row_day="2026-11-24"))["verdict"] == "failed"
+    assert run_with(valid, ladder_history=_ladder_history(valid, retained_days=23, first_row_day="bad-date"))["verdict"] == "failed"
+    for bad_pre_ref in (
+        {"risk_policy_id": "rp-pool-persona-paper-1", "risk_policy_version": "2.0", "risk_policy_digest": "3" * 64},
+        {"risk_policy_id": "rp-pool-persona-paper-1", "risk_policy_version": "3.0", "risk_policy_digest": "2" * 64},
+        {"risk_policy_id": "rp-pool-persona-paper-1", "risk_policy_version": "4.0", "risk_policy_digest": "4" * 64},
+        {"risk_policy_id": "rp-other-pool", "risk_policy_version": "2.0", "risk_policy_digest": "2" * 64},
+    ):
+        bad_hist = _ladder_history(valid, retained_days=23, first_row_day="2026-11-24", pre_ladder_policy_refs=[bad_pre_ref])
+        assert run_with(valid, ladder_history=bad_hist)["verdict"] == "failed", bad_pre_ref
+
 
 def test_post_ladder_warmup_rejects_unverified_pre_ladder_provenance():
     """Finding 4: generic null reason without verified earlier policy provenance fails closed."""
@@ -449,6 +539,7 @@ def test_post_ladder_warmup_rejects_unverified_pre_ladder_provenance():
             23,
             dd_unknown,
             datetime.fromisoformat(session).date(),
+            ladder_history=_ladder_history(rows, retained_days=23, first_row_day="2026-11-24"),
         )
 
     # 1. Codex repro: identical v3.0 id/version/digest on all 20 rows, first 6 missing drawdown_limit.
