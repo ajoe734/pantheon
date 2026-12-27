@@ -1,0 +1,715 @@
+{
+ "task_id": "POOL-REFILL-DAILY-ACTUAL-FLAT-20261227",
+ "register_refs": [
+  "docs/operations/problem-register.md:1475",
+  "docs/operations/problem-register.md:1494"
+ ],
+ "baseline_commit": "70f4b924f7",
+ "manifest_sync_required": false,
+ "hosted_writes": "none",
+ "delivery_state": "committed on task branch; not reviewed, merged or deployed",
+ "defect": "Screened daily FLAT exits were sent to vectorbt as a fixed signed quantity: adds left residual inventory and cash-limited entries became undeclared shorts.",
+ "fix": "FLAT exits are TargetAmount 0 orders at the next open (existing intraday mechanism); sell tax follows actual flows. Intraday, target-position, non-screen and legacy close-fill sizing unchanged.",
+ "recorded_repro_2330_66_days": {
+  "fills": "BUY idx62, BUY idx63, FLAT idx64 (next opens)",
+  "before": {
+   "init_cash_100000": {
+    "net_position": 10.0,
+    "total_fees_paid": 78.78375,
+    "total_return": -0.002288
+   },
+   "init_cash_500": {
+    "net_position": -9.539826254499781,
+    "total_fees_paid": 48.501486,
+    "total_return": -0.101605
+   }
+  },
+  "after": {
+   "init_cash_100000": {
+    "net_position": 0.0,
+    "total_fees_paid": 126.57375,
+    "total_return": -0.002766
+   },
+   "init_cash_500": {
+    "net_position": 0.0,
+    "total_fees_paid": 2.910656,
+    "total_return": -0.010423
+   }
+  }
+ },
+ "independent_ledger": {
+  "method": "pure Python next-open settlement (services/research/tests/test_daily_screen_flat_fills.py::ledger): commission 0.001425 on executed notional, sell tax 0.001 for 00* else 0.003, buys capped by cash, close marks, Sharpe mean/std(ddof=1)*sqrt(365)",
+  "after_fix": "36/36 instrument-window-variant runs match every metric",
+  "before_fix": "36 runs with signed quantities: quantities, fees, taxes and returns match; only sharpe_ratio and max_drawdown of 4 runs of 2330 (drawdown above 100% on the undeclared short) differ from vectorbt",
+  "columns": [
+   "fill_date",
+   "size",
+   "price",
+   "commission",
+   "sell_tax",
+   "position_after"
+  ],
+  "0050_screened": {
+   "full": {
+    "before": {
+     "fills": [
+      [
+       "2026-09-03",
+       934.12257,
+       106.9,
+       142.297226,
+       0.0,
+       934.12257
+      ],
+      [
+       "2026-09-08",
+       -1000.0,
+       110.0,
+       156.75,
+       110.0,
+       -65.87743
+      ],
+      [
+       "2026-09-09",
+       996.608482,
+       109.95,
+       156.147371,
+       0.0,
+       930.731053
+      ],
+      [
+       "2026-09-14",
+       -1000.0,
+       106.3,
+       151.4775,
+       106.3,
+       -69.268947
+      ],
+      [
+       "2026-09-15",
+       991.956228,
+       106.75,
+       150.895141,
+       0.0,
+       922.687281
+      ],
+      [
+       "2026-09-18",
+       -1000.0,
+       109.6,
+       156.18,
+       109.6,
+       -77.312719
+      ],
+      [
+       "2026-09-21",
+       993.436219,
+       109.9,
+       155.579563,
+       0.0,
+       916.1235
+      ],
+      [
+       "2026-09-24",
+       -1000.0,
+       112.0,
+       159.6,
+       112.0,
+       -83.8765
+      ],
+      [
+       "2026-09-29",
+       997.93751,
+       111.8,
+       158.986414,
+       0.0,
+       914.061009
+      ],
+      [
+       "2026-10-02",
+       -1000.0,
+       112.85,
+       160.81125,
+       112.85,
+       -85.938991
+      ],
+      [
+       "2026-10-05",
+       971.197803,
+       115.75,
+       160.193008,
+       0.0,
+       885.258813
+      ],
+      [
+       "2026-10-08",
+       -1000.0,
+       115.35,
+       164.37375,
+       115.35,
+       -114.741187
+      ],
+      [
+       "2026-10-12",
+       1000.0,
+       114.2,
+       162.735,
+       0.0,
+       885.258813
+      ],
+      [
+       "2026-10-13",
+       6.277516,
+       112.55,
+       1.006812,
+       0.0,
+       891.536329
+      ],
+      [
+       "2026-10-15",
+       -1000.0,
+       110.15,
+       156.96375,
+       110.15,
+       -108.463671
+      ],
+      [
+       "2026-10-16",
+       1000.0,
+       109.45,
+       155.96625,
+       0.0,
+       891.536329
+      ],
+      [
+       "2026-10-19",
+       2.573531,
+       107.45,
+       0.394049,
+       0.0,
+       894.10986
+      ],
+      [
+       "2026-10-21",
+       -1000.0,
+       108.8,
+       155.04,
+       108.8,
+       -105.89014
+      ],
+      [
+       "2026-10-22",
+       994.783993,
+       108.95,
+       154.443945,
+       0.0,
+       888.893853
+      ],
+      [
+       "2026-10-29",
+       -1000.0,
+       108.65,
+       154.82625,
+       108.65,
+       -111.106147
+      ],
+      [
+       "2026-10-30",
+       1000.0,
+       104.8,
+       149.34,
+       0.0,
+       888.893853
+      ]
+     ],
+     "metrics": {
+      "total_return": -0.032734,
+      "sharpe_ratio": -1.439271,
+      "max_drawdown": 0.081799,
+      "final_portfolio_value": 96726.593661,
+      "net_position": 888.893853,
+      "trade_count": 21,
+      "total_commission_paid": 2964.00728,
+      "total_transaction_tax_paid": 993.7,
+      "total_fees_paid": 3957.70728
+     }
+    },
+    "after": {
+     "fills": [
+      [
+       "2026-09-03",
+       934.12257,
+       106.9,
+       142.297226,
+       0.0,
+       934.12257
+      ],
+      [
+       "2026-09-08",
+       -934.12257,
+       110.0,
+       146.423713,
+       102.753483,
+       0.0
+      ],
+      [
+       "2026-09-09",
+       930.954477,
+       109.95,
+       145.860784,
+       0.0,
+       930.954477
+      ],
+      [
+       "2026-09-14",
+       -930.954477,
+       106.3,
+       141.018657,
+       98.960461,
+       0.0
+      ],
+      [
+       "2026-09-15",
+       923.466092,
+       106.75,
+       140.476508,
+       0.0,
+       923.466092
+      ],
+      [
+       "2026-09-18",
+       -923.466092,
+       109.6,
+       144.226934,
+       101.211884,
+       0.0
+      ],
+      [
+       "2026-09-21",
+       917.404662,
+       109.9,
+       143.672451,
+       0.0,
+       917.404662
+      ],
+      [
+       "2026-09-24",
+       -917.404662,
+       112.0,
+       146.417784,
+       102.749322,
+       0.0
+      ],
+      [
+       "2026-09-29",
+       915.512524,
+       111.8,
+       145.854878,
+       0.0,
+       915.512524
+      ],
+      [
+       "2026-10-02",
+       -915.512524,
+       112.85,
+       147.224713,
+       103.315588,
+       0.0
+      ],
+      [
+       "2026-10-05",
+       889.143752,
+       115.75,
+       146.658705,
+       0.0,
+       889.143752
+      ],
+      [
+       "2026-10-08",
+       -889.143752,
+       115.35,
+       146.151893,
+       102.562732,
+       0.0
+      ],
+      [
+       "2026-10-12",
+       894.644722,
+       114.2,
+       145.590009,
+       0.0,
+       894.644722
+      ],
+      [
+       "2026-10-15",
+       -894.644722,
+       110.15,
+       140.42679,
+       98.545116,
+       0.0
+      ],
+      [
+       "2026-10-16",
+       896.905046,
+       109.45,
+       139.886917,
+       0.0,
+       896.905046
+      ],
+      [
+       "2026-10-21",
+       -896.905046,
+       108.8,
+       139.056158,
+       97.583269,
+       0.0
+      ],
+      [
+       "2026-10-22",
+       892.226783,
+       108.95,
+       138.521554,
+       0.0,
+       892.226783
+      ],
+      [
+       "2026-10-29",
+       -892.226783,
+       108.65,
+       138.140127,
+       96.94044,
+       0.0
+      ],
+      [
+       "2026-10-30",
+       921.448,
+       104.8,
+       137.609044,
+       0.0,
+       921.448
+      ]
+     ],
+     "metrics": {
+      "total_return": -0.03294,
+      "sharpe_ratio": -1.453345,
+      "max_drawdown": 0.081806,
+      "final_portfolio_value": 96705.967552,
+      "net_position": 921.448,
+      "trade_count": 19,
+      "total_commission_paid": 2715.514844,
+      "total_transaction_tax_paid": 904.622295,
+      "total_fees_paid": 3620.137139
+     }
+    }
+   },
+   "out_of_sample": {
+    "before": {
+     "fills": [
+      [
+       "2026-10-14",
+       883.696485,
+       113.0,
+       142.297226,
+       0.0,
+       883.696485
+      ],
+      [
+       "2026-10-19",
+       -1000.0,
+       107.45,
+       153.11625,
+       107.45,
+       -116.303515
+      ],
+      [
+       "2026-10-20",
+       994.304748,
+       107.65,
+       152.527591,
+       0.0,
+       878.001233
+      ],
+      [
+       "2026-10-27",
+       -1000.0,
+       107.1,
+       152.6175,
+       107.1,
+       -121.998767
+      ],
+      [
+       "2026-10-28",
+       984.663145,
+       108.35,
+       152.030759,
+       0.0,
+       862.664378
+      ]
+     ],
+     "metrics": {
+      "total_return": -0.094634,
+      "sharpe_ratio": -12.622295,
+      "max_drawdown": 0.094634,
+      "final_portfolio_value": 90536.626459,
+      "net_position": 862.664378,
+      "trade_count": 5,
+      "total_commission_paid": 752.589326,
+      "total_transaction_tax_paid": 214.55,
+      "total_fees_paid": 967.139326
+     }
+    },
+    "after": {
+     "fills": [
+      [
+       "2026-10-14",
+       883.696485,
+       113.0,
+       142.297226,
+       0.0,
+       883.696485
+      ],
+      [
+       "2026-10-19",
+       -883.696485,
+       107.45,
+       135.308292,
+       94.953187,
+       0.0
+      ],
+      [
+       "2026-10-20",
+       878.663611,
+       107.65,
+       134.788096,
+       0.0,
+       878.663611
+      ],
+      [
+       "2026-10-27",
+       -878.663611,
+       107.1,
+       134.099444,
+       94.104873,
+       0.0
+      ],
+      [
+       "2026-10-28",
+       865.187674,
+       108.35,
+       133.583895,
+       0.0,
+       865.187674
+      ]
+     ],
+     "metrics": {
+      "total_return": -0.091986,
+      "sharpe_ratio": -12.206185,
+      "max_drawdown": 0.091986,
+      "final_portfolio_value": 90801.446418,
+      "net_position": 865.187674,
+      "trade_count": 5,
+      "total_commission_paid": 680.076954,
+      "total_transaction_tax_paid": 189.05806,
+      "total_fees_paid": 869.135014
+     }
+    }
+   }
+  }
+ },
+ "gate_recorded_screen_contribution": {
+  "before": {
+   "is": {
+    "sharpe_ratio": 0.762503,
+    "total_return": -0.230877,
+    "max_drawdown": 0.396857,
+    "trade_count": 32,
+    "round_trips": 27,
+    "total_commission_paid": 17186.737144,
+    "total_transaction_tax_paid": 20181.1,
+    "total_fees_paid": 37367.837144
+   },
+   "oos": {
+    "sharpe_ratio": -3.643227,
+    "total_return": -0.018054,
+    "max_drawdown": 0.190173,
+    "trade_count": 15,
+    "round_trips": 11,
+    "total_commission_paid": 12693.863785,
+    "total_transaction_tax_paid": 16140.05,
+    "total_fees_paid": 28833.913785
+   },
+   "folds": [
+    {
+     "sharpe_ratio": 1.398038,
+     "total_return": 0.006318,
+     "max_drawdown": 0.016211,
+     "trade_count": 7,
+     "round_trips": 4,
+     "total_commission_paid": 1324.960781,
+     "total_transaction_tax_paid": 878.0,
+     "total_fees_paid": 2202.960781
+    },
+    {
+     "sharpe_ratio": 5.209538,
+     "total_return": -0.115479,
+     "max_drawdown": 0.22184,
+     "trade_count": 10,
+     "round_trips": 7,
+     "total_commission_paid": 5460.424334,
+     "total_transaction_tax_paid": 9073.1,
+     "total_fees_paid": 14533.524334
+    },
+    {
+     "sharpe_ratio": -0.126884,
+     "total_return": -0.005078,
+     "max_drawdown": 0.163622,
+     "trade_count": 11,
+     "round_trips": 8,
+     "total_commission_paid": 5978.373979,
+     "total_transaction_tax_paid": 9391.95,
+     "total_fees_paid": 15370.323979
+    }
+   ],
+   "costs": {
+    "in_sample_commission_paid": 17186.737144,
+    "in_sample_transaction_tax_paid": 20181.1,
+    "in_sample_total_fees_paid": 37367.837144,
+    "out_of_sample_commission_paid": 12693.863785,
+    "out_of_sample_transaction_tax_paid": 16140.05,
+    "out_of_sample_total_fees_paid": 28833.913785,
+    "total_commission_paid": 33921.214462,
+    "total_transaction_tax_paid": 37154.2,
+    "total_fees_paid": 71075.414462
+   },
+   "total_trades": 52,
+   "status": "failed",
+   "passed": false,
+   "failed_checks": [
+    "oos_sharpe_exceeds_deflated_threshold",
+    "oos_sharpe_positive_after_costs",
+    "walk_forward_consistent_across_folds"
+   ],
+   "admission": "rejected",
+   "contribution": {
+    "status": "contributes",
+    "screened_oos_sharpe": -3.643227,
+    "control_oos_sharpe": -6.390457,
+    "oos_improvement": 2.7472299999999996
+   }
+  },
+  "after": {
+   "is": {
+    "sharpe_ratio": 0.516473,
+    "total_return": 0.004051,
+    "max_drawdown": 0.032949,
+    "trade_count": 30,
+    "round_trips": 14,
+    "total_commission_paid": 4289.704972,
+    "total_transaction_tax_paid": 3003.307115,
+    "total_fees_paid": 7293.012086
+   },
+   "oos": {
+    "sharpe_ratio": -4.831756,
+    "total_return": -0.0319,
+    "max_drawdown": 0.04927,
+    "trade_count": 14,
+    "round_trips": 6,
+    "total_commission_paid": 1967.924695,
+    "total_transaction_tax_paid": 1396.993055,
+    "total_fees_paid": 3364.91775
+   },
+   "folds": [
+    {
+     "sharpe_ratio": -0.125306,
+     "total_return": -0.001611,
+     "max_drawdown": 0.016133,
+     "trade_count": 6,
+     "round_trips": 2,
+     "total_commission_paid": 863.440602,
+     "total_transaction_tax_paid": 405.280961,
+     "total_fees_paid": 1268.721563
+    },
+    {
+     "sharpe_ratio": 2.419674,
+     "total_return": 0.013571,
+     "max_drawdown": 0.011471,
+     "trade_count": 10,
+     "round_trips": 5,
+     "total_commission_paid": 1442.94804,
+     "total_transaction_tax_paid": 1115.628177,
+     "total_fees_paid": 2558.576218
+    },
+    {
+     "sharpe_ratio": -0.661866,
+     "total_return": -0.004683,
+     "max_drawdown": 0.01823,
+     "trade_count": 11,
+     "round_trips": 5,
+     "total_commission_paid": 1568.637272,
+     "total_transaction_tax_paid": 1100.903818,
+     "total_fees_paid": 2669.54109
+    }
+   ],
+   "costs": {
+    "in_sample_commission_paid": 4289.704972,
+    "in_sample_transaction_tax_paid": 3003.307115,
+    "in_sample_total_fees_paid": 7293.012086,
+    "out_of_sample_commission_paid": 1967.924695,
+    "out_of_sample_transaction_tax_paid": 1396.993055,
+    "out_of_sample_total_fees_paid": 3364.91775,
+    "total_commission_paid": 6522.152525,
+    "total_transaction_tax_paid": 4771.677648,
+    "total_fees_paid": 11293.830173
+   },
+   "total_trades": 46,
+   "status": "failed",
+   "passed": false,
+   "failed_checks": [
+    "oos_sharpe_beats_buy_and_hold",
+    "oos_sharpe_exceeds_deflated_threshold",
+    "oos_sharpe_positive_after_costs",
+    "walk_forward_consistent_across_folds"
+   ],
+   "admission": "rejected",
+   "contribution": {
+    "status": "contributes",
+    "screened_oos_sharpe": -4.831756,
+    "control_oos_sharpe": -9.05793,
+    "oos_improvement": 4.226174
+   }
+  },
+  "buy_and_hold_same_symbols_sharpe_unchanged": -4.007426,
+  "note": "Thresholds unchanged; candidate rejected before and after. oos_sharpe_beats_buy_and_hold is a newly failed check because the corrected screened Sharpe (-4.831756) is below the unchanged benchmark."
+ },
+ "reuse_and_history": "_COMPILE_CONVENTION gains flat_exit_actual_inventory.v1, so pre-fix evaluations are not reused. A demand never retries a template it already attempted (seen by template id). No recorded evaluation, gate outcome or fixture was edited; pre-fix screened results should be read as computed under the old exit sizing. The 38 hosted rejections were not re-run and are not claimed to pass.",
+ "resource_cost": {
+  "recorded_gate_evaluation": {
+   "from_orders_calls": {
+    "before": 36,
+    "after": 36
+   },
+   "median_seconds_of_5": {
+    "before": 2.0,
+    "after": 1.99
+   },
+   "peak_rss_mib": {
+    "before": 358,
+    "after": 360
+   }
+  }
+ },
+ "tests": {
+  "python": "3.12.3",
+  "vectorbt": "1.1.1",
+  "runs": [
+   "test_daily_screen_flat_fills.py: 11 passed",
+   "test_gate_screen_contribution.py + test_gate_market_fundamentals.py: 61 passed",
+   "vectorbt/test_adapter.py + test_candidate_pool_parity.py: 91 passed",
+   "template_demand_search, same_day_reuse, next_open_parity, portfolio_target/envelope_parity, vectorbt_intraday: 201 passed, 20 skipped, 1 failed for missing statsmodels in the local venv; that test passed once installed"
+  ],
+  "failing_before": "test_daily_screen_flat_fills.py on the baseline adapter: 9 failed, 2 passed (the legacy-convention and single short/cover cases, which the old sizing already handled). The two updated 0050 assertions fail on the fixed code with their old values."
+ },
+ "out_of_scope_observed": [
+  "Non-screened daily factor_rule_v1 artifacts still size FLAT exits as a fixed signed quantity."
+ ]
+}
