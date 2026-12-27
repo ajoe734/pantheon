@@ -158,34 +158,25 @@ def _reason_item_private(item: Mapping[str, Any]) -> bool:
     return vis is not None and (not isinstance(vis, str) or vis.strip().lower() in _PRIVATE_SCOPES)
 
 
-def _human_personal_result_accepted(sf: Mapping[str, Any], item_owner: Any) -> bool:
-    if not isinstance(item_owner, str) or not item_owner.strip():
-        return False
-    if sf.get("state") != "accepted":
-        return False
-    if "accepted" in sf and sf["accepted"] is not True:
-        return False
-    if sf.get("awaiting_chair_review") is True:
-        return False
-    review_status = sf.get("review_status")
-    if review_status is not None and review_status != "accepted":
-        return False
+def _human_personal_result_accepted(sf: Mapping[str, Any], item_owner: str) -> bool:
     review = sf.get("review_decision")
     if not isinstance(review, Mapping) or review.get("decision") != "accept":
         return False
     if any(not isinstance(review.get(k), str) or not review[k].strip()
            for k in ("reviewed_by", "reason", "review_source")):
         return False
-    reviewed_by = review["reviewed_by"].strip()
-    if reviewed_by == item_owner.strip():
-        return False
-    assignee = sf.get("assignee")
-    if assignee is not None and (not isinstance(assignee, str) or not assignee.strip() or reviewed_by == assignee.strip()):
-        return False
-    return True
+    return review["reviewed_by"].strip() != item_owner
 
 
+_CASE_FILE_GROUPS = frozenset({"facts", "similar_history", "lessons", "evidence"})
+_TICKET_STATES = frozenset({"open", "in_progress", "returned"})
+_RESULT_STATES = frozenset({"submitted", "accepted"})
+_ASSIGNEE_KINDS = frozenset({"persona", "human"})
 _PERSONA_SCOPE_KEYS = ("persona_id", "owner_persona_id", "sponsor_persona_id", "accountable_persona_id")
+
+
+def _nonblank_id(val: Any) -> Optional[str]:
+    return val if isinstance(val, str) and bool(val) and val.strip() == val else None
 
 
 def _item_subject_ref(raw_item: Mapping[str, Any], sf: Optional[Mapping[str, Any]]) -> tuple[bool, Optional[str]]:
@@ -222,76 +213,98 @@ def _item_scope_ok(
     return True
 
 
-def _meeting_action_fact_ok(
-    raw_item: Mapping[str, Any],
+def _action_fact_fields(
     sf: Any,
+    sref: Optional[str],
     *,
     group_name: str,
-    item_id: str,
-    kind: str,
-) -> bool:
-    if not isinstance(sf, Mapping):
-        return False
-    sid = raw_item.get("source_id")
-    return (
-        group_name == "facts"
-        and raw_item.get("group") == "facts"
-        and raw_item.get("kind") == kind
-        and raw_item.get("source_owner") == "research-svc"
-        and isinstance(sid, str) and bool(sid) and sid.strip() == sid
-        and item_id == f"facts:{kind}:{sid}"
-        and sf.get("ticket_id") in (None, sid)
-    )
-
-
-def _ticket_attribution_ok(sf: Mapping[str, Any], sref: Optional[str], owner_persona_id: str) -> bool:
+    source_owner: str,
+    source_id: str,
+    allowed_states: frozenset[str],
+    allowed_kinds: frozenset[str],
+) -> Optional[tuple[str, str, str, str, Optional[str]]]:
+    if group_name != "facts" or source_owner != "research-svc" or not isinstance(sf, Mapping):
+        return None
+    if sf.get("ticket_id") != source_id:
+        return None
     state = sf.get("state")
-    if state is not None and (not isinstance(state, str) or state not in {"open", "in_progress", "returned"}):
-        return False
-    if sf.get("owner") != owner_persona_id or sf.get("assignee_kind") != "persona":
-        return False
-    assignee = sf.get("assignee")
-    if assignee is not None and (not isinstance(assignee, str) or assignee != owner_persona_id):
-        return False
+    item_owner = _nonblank_id(sf.get("owner"))
+    assignee_kind = sf.get("assignee_kind")
+    valid_sref = _nonblank_id(sref)
+    if (not isinstance(state, str) or state not in allowed_states
+            or item_owner is None
+            or not isinstance(assignee_kind, str) or assignee_kind not in allowed_kinds
+            or valid_sref is None):
+        return None
+    if "assignee" in sf and sf["assignee"] != item_owner:
+        return None
+    if "review_status" in sf and sf["review_status"] != state:
+        return None
+    if "accepted" in sf and sf["accepted"] is not (state == "accepted"):
+        return None
+    if "awaiting_chair_review" in sf and sf["awaiting_chair_review"] is not (state == "submitted"):
+        return None
     mtype = sf.get("meeting_type")
     if mtype is not None and not isinstance(mtype, str):
+        return None
+    return state, item_owner, assignee_kind, valid_sref, mtype
+
+
+def _ticket_attribution_ok(
+    sf: Any,
+    sref: Optional[str],
+    *,
+    group_name: str,
+    source_owner: str,
+    source_id: str,
+    owner_persona_id: str,
+) -> bool:
+    parsed = _action_fact_fields(
+        sf, sref,
+        group_name=group_name,
+        source_owner=source_owner,
+        source_id=source_id,
+        allowed_states=_TICKET_STATES,
+        allowed_kinds=frozenset({"persona"}),
+    )
+    if parsed is None:
         return False
-    if sref is not None:
-        if not sref.strip():
-            return False
-        if sref.startswith("persona:") and sref != f"persona:{owner_persona_id}":
-            return False
-        if sref.startswith("pool:") and mtype not in {None, "MT-1"}:
-            return False
+    _, item_owner, _, valid_sref, mtype = parsed
+    if item_owner != owner_persona_id:
+        return False
+    if valid_sref.startswith("persona:") and valid_sref != f"persona:{owner_persona_id}":
+        return False
+    if valid_sref.startswith("pool:") and mtype not in {None, "MT-1"}:
+        return False
     return True
 
 
-def _result_attribution_ok(sf: Mapping[str, Any], sref: Optional[str], owner_persona_id: str) -> bool:
-    state = sf.get("state")
-    if state is not None and (not isinstance(state, str) or state not in {"submitted", "accepted"}):
+def _result_attribution_ok(
+    sf: Any,
+    sref: Optional[str],
+    *,
+    group_name: str,
+    source_owner: str,
+    source_id: str,
+    owner_persona_id: str,
+) -> bool:
+    parsed = _action_fact_fields(
+        sf, sref,
+        group_name=group_name,
+        source_owner=source_owner,
+        source_id=source_id,
+        allowed_states=_RESULT_STATES,
+        allowed_kinds=_ASSIGNEE_KINDS,
+    )
+    if parsed is None:
         return False
-    if not isinstance(sref, str):
-        return False
-    mtype = sf.get("meeting_type")
-    if mtype is not None and not isinstance(mtype, str):
-        return False
-    if sref == f"pool:{owner_persona_id}":
+    state, item_owner, assignee_kind, valid_sref, mtype = parsed
+    if valid_sref == f"pool:{owner_persona_id}":
         return mtype in {None, "MT-1"}
-    if sref == f"persona:{owner_persona_id}":
-        item_owner = sf.get("owner")
-        assignee_kind = sf.get("assignee_kind")
-        if not isinstance(item_owner, str) or not item_owner.strip():
-            return False
-        if assignee_kind is not None and not isinstance(assignee_kind, str):
-            return False
+    if valid_sref == f"persona:{owner_persona_id}":
         if assignee_kind == "human":
-            return mtype == "MT-2" and _human_personal_result_accepted(sf, item_owner)
-        if assignee_kind == "persona":
-            assignee = sf.get("assignee")
-            if assignee is not None and (not isinstance(assignee, str) or assignee != owner_persona_id):
-                return False
-            return mtype in {"MT-1", "MT-2", "MT-4"} and item_owner == owner_persona_id
-        return False
+            return mtype == "MT-2" and state == "accepted" and _human_personal_result_accepted(sf, item_owner)
+        return mtype in {"MT-1", "MT-2", "MT-4"} and item_owner == owner_persona_id
     return False
 
 
@@ -339,7 +352,11 @@ def _bound_case_file_result_state(
             if isinstance(proj_group, Mapping) else {}
         )
         raw_status = raw_group.get("status")
-        group_ok = isinstance(raw_status, str) and raw_status in {"ok", "partial"}
+        group_ok = (
+            group_name in _CASE_FILE_GROUPS
+            and isinstance(raw_status, str)
+            and raw_status in {"ok", "partial"}
+        )
         for raw_item in raw_group["items"]:
             if not isinstance(raw_item, Mapping):
                 continue
@@ -351,10 +368,16 @@ def _bound_case_file_result_state(
                 continue
             seen.add(item_id)
             sf = raw_item.get("subject_fields")
-            item_group = raw_item.get("group")
+            kind = _nonblank_id(raw_item.get("kind"))
+            source_owner = _nonblank_id(raw_item.get("source_owner"))
+            source_id = _nonblank_id(raw_item.get("source_id"))
             sref_ok, sref = _item_subject_ref(raw_item, sf if isinstance(sf, Mapping) else None)
             if (not group_ok
-                    or (item_group is not None and item_group != group_name)
+                    or raw_item.get("group") != group_name
+                    or kind is None or ":" in kind
+                    or source_owner is None
+                    or source_id is None
+                    or item_id != f"{group_name}:{kind}:{source_id}"
                     or not _item_scope_ok(raw_item, sf, tenant_id=tenant_id, owner_persona_id=owner_persona_id)
                     or not sref_ok):
                 disallowed.add(item_id)
@@ -368,19 +391,26 @@ def _bound_case_file_result_state(
                     or not isinstance(proj_excerpt, str) or not proj_excerpt.strip()):
                 disallowed.add(item_id)
                 continue
-            kind = raw_item.get("kind")
-            if kind == "meeting_action_result" or item_id.startswith("facts:meeting_action_result:"):
-                if (_meeting_action_fact_ok(raw_item, sf, group_name=group_name, item_id=item_id,
-                                            kind="meeting_action_result")
-                        and _result_attribution_ok(sf, sref, owner_persona_id)):
+            if kind == "meeting_action_result":
+                if _result_attribution_ok(
+                    sf, sref,
+                    group_name=group_name,
+                    source_owner=source_owner,
+                    source_id=source_id,
+                    owner_persona_id=owner_persona_id,
+                ):
                     visible_ok.add(item_id)
                     verified_results.add(item_id)
                 else:
                     disallowed.add(item_id)
-            elif kind == "meeting_action_ticket" or item_id.startswith("facts:meeting_action_ticket:"):
-                if (_meeting_action_fact_ok(raw_item, sf, group_name=group_name, item_id=item_id,
-                                            kind="meeting_action_ticket")
-                        and _ticket_attribution_ok(sf, sref, owner_persona_id)):
+            elif kind == "meeting_action_ticket":
+                if _ticket_attribution_ok(
+                    sf, sref,
+                    group_name=group_name,
+                    source_owner=source_owner,
+                    source_id=source_id,
+                    owner_persona_id=owner_persona_id,
+                ):
                     visible_ok.add(item_id)
                 else:
                     disallowed.add(item_id)

@@ -883,6 +883,9 @@ def _meeting_result_item(
         "state": review_status,
         "review_status": review_status,
         "accepted": accepted,
+        "owner": persona_id,
+        "assignee": persona_id,
+        "assignee_kind": "persona",
         "awaiting_chair_review": bool(review_status == "submitted" and not accepted),
         "subject_ref": f"pool:{persona_id}" if subject_ref is ... else subject_ref,
         "meeting_type": meeting_type,
@@ -2065,6 +2068,177 @@ def test_no_action_reason_round5_mixed_scope_regressions(stack, tmp_path, monkey
     else:
         assert "reason" not in got, case_name
         assert secret not in json.dumps(view, ensure_ascii=False), case_name
+
+
+@pytest.mark.parametrize("shape_case,expect_reason,check_single", [
+    ("legal-peer", True, False),
+    ("legal-current", True, False),
+    ("legit-accepted", True, False),
+    ("legal-human-pool", True, False),
+    ("legal-human-mt2", True, False),
+    ("legal-persona-mt2", True, False),
+    ("empty-owner", False, True),
+    ("blank-owner", False, True),
+    ("mixed-assignee", False, True),
+    ("blank-assignee", False, True),
+    ("unknown-role", False, True),
+    ("result-sf-sref-only", False, True),
+    ("unbound-ticket", False, True),
+    ("unbound-result", False, True),
+    ("wrong-state", False, True),
+    ("bad-status", False, True),
+    ("bad-approval", False, True),
+    ("inconsistent-approval", False, True),
+    ("bad-awaiting", False, True),
+    ("accepted-awaiting", False, True),
+    ("no-owner", False, False),
+    ("no-source", False, False),
+    ("conflict", False, False),
+    ("mismatched-group", False, False),
+    ("no-group", False, False),
+    ("mismatched-kind", False, False),
+    ("no-ticket-state", False, False),
+    ("no-ticket-whose", False, False),
+    ("no-ticket-key", False, False),
+    ("no-ticket-all-three", False, False),
+])
+def test_no_action_reason_round6_item_shape_regressions(
+    stack, tmp_path, monkeypatch, shape_case, expect_reason, check_single
+):
+    from services.persona.persona_cycle_controller import _action_case_file
+
+    def obs_row(n: int, *, owner: str = "persona-a", state: str = "submitted",
+                subject_ref: str = "pool:persona-a", meeting_type: str = "MT-1",
+                assignee_kind: str = "persona", review_decision: dict | None = None,
+                evidence_refs: list | None = None) -> dict:
+        row = {
+            "ticket_id": f"rt-action-{n}" + ("0" * 31), "state": state, "review_status": state,
+            "accepted": state == "accepted", "revision": 0 if state == "open" else 5,
+            "owner": owner, "assignee": owner, "assignee_kind": assignee_kind,
+            "subject_ref": subject_ref, "meeting_id": f"mtg-day-{n}", "meeting_type": meeting_type,
+            "accountable_persona_id": owner if assignee_kind == "persona" and owner == "persona-a" else None,
+            "acceptance_criterion": "Compare both periods", "deliverable": "Document both observations",
+            "evidence_refs": [{"kind": "research_note", "artifact_id": f"note-{n}",
+                               "checksum": "d" * 64, "excerpt": "Owner submitted text"}]
+            if evidence_refs is None else evidence_refs,
+        }
+        if review_decision is not None:
+            row["review_decision"] = review_decision
+        return row
+
+    t = obs_row(8, state="open", subject_ref="persona:persona-a", meeting_type="MT-2", evidence_refs=[])
+    r = obs_row(1, owner="persona-b", state="accepted" if shape_case in {"legit-accepted", "accepted-awaiting"} else "submitted")
+    valid_review = {"decision": "accept", "reviewed_by": "consultation-svc",
+                    "reason": "Checked supporting evidence", "review_source": "mtg-review"}
+    extra_results: list[dict] = []
+    if shape_case in {"legal-current", "legal-persona-mt2"}:
+        r.update(owner="persona-a", assignee="persona-a", accountable_persona_id="persona-a")
+    if shape_case == "legal-persona-mt2":
+        r.update(subject_ref="persona:persona-a", meeting_type="MT-2")
+    elif shape_case == "legal-human-pool":
+        r.update(owner="operator", assignee="operator", assignee_kind="human")
+    elif shape_case == "legal-human-mt2":
+        r.update(owner="operator", assignee="operator", assignee_kind="human", state="accepted",
+                 review_status="accepted", accepted=True, subject_ref="persona:persona-a",
+                 meeting_type="MT-2", review_decision=valid_review)
+    elif shape_case == "empty-owner":
+        r.update(owner="", assignee="")
+    elif shape_case == "blank-owner":
+        r.update(owner=" ", assignee=" ")
+    elif shape_case == "mixed-assignee":
+        r["assignee"] = "other"
+    elif shape_case == "blank-assignee":
+        r["assignee"] = " "
+    elif shape_case == "unknown-role":
+        r["assignee_kind"] = "unknown"
+    elif shape_case == "wrong-state":
+        r.update(state="returned", review_status="returned")
+    elif shape_case == "bad-status":
+        r["review_status"] = "accepted"
+    elif shape_case == "bad-approval":
+        r["accepted"] = True
+    elif shape_case == "inconsistent-approval":
+        r["review_status"] = "returned"
+    if check_single:
+        extra_results.append(obs_row(2))
+
+    extra = {"item_id": "evidence:search_excerpt:s1", "kind": "search_excerpt", "group": "evidence",
+             "source_owner": "search", "source_id": "s1", "excerpt": "Evidence", "subject_fields": {}}
+    if shape_case == "no-owner":
+        extra.pop("source_owner")
+    elif shape_case == "no-source":
+        extra.pop("source_id")
+    elif shape_case == "conflict":
+        extra["source_id"] = "s2"
+    elif shape_case == "mismatched-group":
+        extra["group"] = "facts"
+    elif shape_case == "no-group":
+        extra.pop("group")
+    elif shape_case == "mismatched-kind":
+        extra["kind"] = "other"
+
+    built = _action_case_file(
+        {"subject": {"tenant_id": TENANT, "persona_id": "persona-a", "decision_type": "research_demand"},
+         "groups": {"facts": {"status": "ok", "items": []}, "evidence": {"status": "ok", "items": [extra]}},
+         "budgets": {}},
+        {"meeting_actions": {"runnable": [t], "verified_results": [r, *extra_results]}},
+    )
+    facts = built["groups"]["facts"]["items"]
+    tt = next(f["subject_fields"] for f in facts if f["kind"] == "meeting_action_ticket")
+    rr = next(f["subject_fields"] for f in facts if f["kind"] == "meeting_action_result")
+    r_id = next(f["item_id"] for f in facts if f["kind"] == "meeting_action_result")
+    mutated = True
+    if shape_case == "result-sf-sref-only":
+        rr.clear()
+        rr["subject_ref"] = "pool:persona-a"
+    elif shape_case == "unbound-result":
+        rr.pop("ticket_id")
+    elif shape_case == "unbound-ticket":
+        rr.pop("state")
+    elif shape_case == "bad-awaiting":
+        rr["awaiting_chair_review"] = False
+    elif shape_case == "accepted-awaiting":
+        rr["awaiting_chair_review"] = True
+    elif shape_case == "no-ticket-state":
+        tt.pop("state")
+    elif shape_case == "no-ticket-whose":
+        tt.pop("subject_ref")
+    elif shape_case == "no-ticket-key":
+        tt.pop("ticket_id")
+    elif shape_case == "no-ticket-all-three":
+        for k in ("state", "subject_ref", "ticket_id"):
+            tt.pop(k)
+    else:
+        mutated = False
+    if mutated:
+        body = {k: v for k, v in built.items() if k not in {"case_file_id", "digest"}}
+        built["digest"] = cf._digest(body)
+        built["case_file_id"] = f"casefile-{built['digest'][:24]}"
+
+    refs = [f["item_id"] for f in facts] + [extra["item_id"]]
+    secret = f"R6_SHAPE_REASON_{shape_case}"
+    decs = [_bound_no_action(built, refs, secret)]
+    if check_single:
+        decs.append(_bound_no_action(built, [r_id], secret + "_SINGLE"))
+    header = {"case_file_id": built["case_file_id"], "digest": built["digest"], "scope": "cycle"}
+    pid = f"r6-{shape_case}"
+    pkt = packet_with(built, packet_id=pid, case_file=header, decisions=decs)
+    client, store_path, _ = _compose_packet_app(tmp_path, monkeypatch, packets=(pkt,), store_name=f"{pid}-{uuid4()}.json")
+    before = store_path.read_bytes()
+    resp = client.get(f"/bff/ooda/packets/{pid}", headers=headers())
+    assert resp.status_code == 200, (shape_case, resp.text)
+    assert store_path.read_bytes() == before
+    view = resp.json()["data"]["case_file_view"]
+    projected_ids = {i["item_id"] for g in view["case_files"][0]["groups"].values() for i in g["items"]}
+    assert set(refs) <= projected_ids, shape_case
+    for idx, got in enumerate(view["decisions"]):
+        assert got["status"] == "no_action" and got["cited_item_ids"] == ([r_id] if idx else refs), shape_case
+        if expect_reason:
+            assert got["reason"] == secret, shape_case
+        else:
+            assert "reason" not in got, (shape_case, idx)
+    if not expect_reason:
+        assert secret not in json.dumps(view, ensure_ascii=False), shape_case
 
 
 @pytest.mark.parametrize("observe_bundle,expect_reason", [
