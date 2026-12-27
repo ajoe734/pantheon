@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import time
 import asyncio
 from pathlib import Path
 from unittest.mock import patch
@@ -7,6 +8,7 @@ from unittest.mock import patch
 import pytest
 from fastapi.testclient import TestClient
 
+from services.runtime_auth_inbound import encode_jwt_hs256
 from services.evolution import main as evolution_main
 from services.incident.incident import IncidentCase
 from services.incidents import main as incidents_main
@@ -30,6 +32,12 @@ def _remove_record_file(record_store) -> None:
     path = getattr(record_store.impl, "path", None)
     if path is not None and Path(path).exists():
         Path(path).unlink()
+
+
+@pytest.fixture(autouse=True)
+def _postmortem_auth(monkeypatch):
+    monkeypatch.setenv("PANTHEON_POSTMORTEMS_JWT_SECRET", _PM_JWT_SECRET)
+    monkeypatch.setenv("POSTMORTEMS_DEFAULT_TENANT_ID", _PM_TENANT)
 
 
 @pytest.fixture(autouse=True)
@@ -80,6 +88,30 @@ def clean_chain(monkeypatch):
     if evolution_main.store._storage_path and evolution_main.store._storage_path.exists():
         evolution_main.store._storage_path.unlink()
     evolution_main.proposal_inbox.clear()
+
+
+_PM_TENANT = "pantheon-default"
+_PM_JWT_SECRET = "synthetic-postmortem-test-secret-0123456789"
+
+
+def _reviewer_headers():
+    now = int(time.time())
+    token = encode_jwt_hs256(
+        {"sub": "synthetic-approver", "roles": ["approver"], "tenant_id": _PM_TENANT,
+         "iat": now, "exp": now + 3600},
+        secret=_PM_JWT_SECRET,
+    )
+    return {"Authorization": f"Bearer {token}", "X-Tenant-Id": _PM_TENANT}
+
+
+def _publish(client, url, **extra):
+    """Walk draft -> review -> approved -> published as a verified reviewer.
+
+    Steps already taken are refused as out of order, so replays publish again.
+    """
+    for status in ("review", "approved"):
+        client.post(url, json={"status": status}, headers=_reviewer_headers())
+    return client.post(url, json={"status": "published", **extra}, headers=_reviewer_headers())
 
 
 def _seed_incident() -> IncidentCase:
@@ -146,10 +178,7 @@ def test_resolve_publish_chain_creates_one_postmortem_and_one_proposal():
     assert len(postmortem_client.get("/api/postmortems").json()) == 1
     assert len(postmortems_main.inbox_store.impl.list_all()) == 1
 
-    published = postmortem_client.post(
-        f"/api/postmortems/{postmortem_id}/status",
-        json={"status": "published"},
-    )
+    published = _publish(postmortem_client, f"/api/postmortems/{postmortem_id}/status")
     assert published.status_code == 200, published.text
 
     second_hop_requests: list[dict] = []
