@@ -1,0 +1,227 @@
+{
+  "task_id": "PERSONA-TOOL-R1-GRANTED-MCP-DISCOVERY-20261226",
+  "register_class": "R1",
+  "environment": "Isolated local fixtures only. No hosted run, real grants, credential access, deployment or acceptance.",
+  "gateway": {
+    "version": "2026.7.1",
+    "image": "ghcr.io/openclaw/openclaw@sha256:6a31d44b2944e7adcd2b582bf6fb463111264ebca97a0201795b799135bd102c",
+    "provider": "Scripted OpenAI-compatible messages. The actual Gateway compiles its catalog and invokes the compiled plugin and stdio transports. The provider receives only tool_search, tool_describe and tool_call.",
+    "inputs": "The adapter ensure and profile sync use a captured CLI writer and real sidecar. The isolated Gateway loads the resulting agents.list. The test reads it back from the container after startup. Owner capability and tenant bindings are fixtures. A separate test runs config set/get with the pinned CLI."
+  },
+  "reproduction": {
+    "baseline": "First task commit (anchor MCP replay) before runtime changes, originally run on e16db5cb65. Run the provider test below with -k 'granted and market'. Exact-name search returned [] with a verified grant, one recall and one proposal.",
+    "causes": [
+      "The MCP stdio client passes a limited environment. Flags alone left the transports without their Broker settings, so tools/list had no invocable entries. An allow-list edit alone cannot populate the index.",
+      "The searchable name uses the first 30 characters of the server ID plus __ and the canonical name. A bare canonical allow entry cannot select that name. The profile now verifies the raw policy digest before reversing the exact mapping.",
+      "The plugin recognized diagnostics but neither registered catalog published its RWG descriptor. The existing research transport now has a separately gated worker mode. Only the authenticated Broker reads RWG initialize and tools/list. Jobs retain the existing Broker route."
+    ],
+    "settings": "The two settings are references only. CLI readback exposed the synthetic URL under the original destination key. The sensitive destination masks it together with the token. Reconciliation requires mounted raw JSON and rejects expanded or altered governed entries. No child inherits the general environment."
+  },
+  "observations": {
+    "queries": [
+      "canonical name",
+      "keyword",
+      "pantheon-"
+    ],
+    "single_grant_runs": [
+      {
+        "name": "market_data_get_snapshot",
+        "keyword": "daily bars",
+        "server_id": "pantheon-market-data-mcp",
+        "published_id": "mcp:bundle-mcp:pantheon-market-data-mcp__market_data_get_snapshot",
+        "tool_version": "1.0.0",
+        "schema_digest": "sha256:da5479fc3d5b048dabca0817689b9c8b036fb8e1feb2bfcbe57f145d9f02438c",
+        "mcp_matches_per_query": [
+          1,
+          1,
+          1
+        ],
+        "description_schema_verified": true,
+        "called": true
+      },
+      {
+        "name": "research_run_backtest",
+        "keyword": "vectorbt",
+        "server_id": "pantheon-research-authority-mcp",
+        "published_id": "mcp:bundle-mcp:pantheon-research-authority-mc__research_run_backtest",
+        "tool_version": "1.0.0",
+        "schema_digest": "sha256:2dad54a67622289ae9e0e0578e11a962ea48030b9ae372ffa793309841bd8c0c",
+        "mcp_matches_per_query": [
+          1,
+          1,
+          1
+        ],
+        "description_schema_verified": true,
+        "called": false
+      },
+      {
+        "name": "pricing_run_analytics",
+        "keyword": "QuantLib",
+        "server_id": "pantheon-research-authority-mcp",
+        "published_id": "mcp:bundle-mcp:pantheon-research-authority-mc__pricing_run_analytics",
+        "tool_version": "1.0.0",
+        "schema_digest": "sha256:677c377ee175b5a4dd8373512002f0c13d78aee6a5ff1a82e082bf46322ef48c",
+        "mcp_matches_per_query": [
+          1,
+          1,
+          1
+        ],
+        "description_schema_verified": true,
+        "called": false
+      },
+      {
+        "name": "quant_research_run_diagnostics",
+        "keyword": "statsmodels",
+        "server_id": "pantheon-research-worker-gateway-mcp",
+        "published_id": "mcp:bundle-mcp:pantheon-research-worker-gatew__quant_research_run_diagnostics",
+        "tool_version": "1.0.0",
+        "schema_digest": "sha256:4e4189fbfc032707209cf9c4b883642798c6c7ed84eb15fd987b3e901a8c05bb",
+        "mcp_matches_per_query": [
+          1,
+          1,
+          1
+        ],
+        "description_schema_verified": true,
+        "called": false
+      }
+    ],
+    "each_run": "One memory recall and one proposal. Search returned only the granted MCP entry. tool_describe used the returned ID. The backtest test also checks field equality and uses the P2-C JS canonicalizer for integral bounds.",
+    "market_call": "tool_call used the discovered ID. The SQLite Broker recorded successful outer and inner calls and the snapshot reference. The read-only receipt matched tenant, persona, run, decision, version, digest and server. Two rows came from real fixture parquet. governed_market_dataset.verify_snapshot succeeded.",
+    "worker": "The original RWG facade used controlled readiness and a fixture HTTP listener. It received one initialize and one tools/list. No diagnostics job ran. Actual kernel isolation belongs to STATS-MCP-ISOLATION.",
+    "denials": "Covers missing or expired grants, revocation, wrong server, child scope, Consultation deny-all, cross-tenant controls, sessions_yield restrictions, missing settings, version mismatch, inactive switches, invalid authentication, unavailable worker isolation and unknown digest.",
+    "withheld_grants": "An effective market grant with a missing or stale digest stays visible for governance readback with a reason. The runtime policy omits it. Neither the three searches nor the Broker's granted or allowed sets contain it. The ordinary turn still records one recall and one proposal. New explicit grants with a bad pin are rejected. Revocation can remove another grant without publishing the invalid one.",
+    "lifecycle": "Before the fixture correction, test_tool_profile_revisions.py reproduced six failures and 25 passes on 16f4a65170. Only the success fixtures for the post-write outage, terminal ancestor timeout and four v3 transitions now use the current market or pricing contract. Drift, revocation, rollback and Broker offer assertions are unchanged."
+  },
+  "validation": {
+    "setup": "Use the repository Python distribution and worker dependencies (including pyarrow 26.0.1), Node 22, npm and the pinned Docker image. Run Python commands from the repo root. Build and test the plugin in a scratch copy. The final Broker suite ran in a scratch git archive of ac11d2f9e0 with the plugin build and dependencies copied to the package directory.",
+    "passed": 355,
+    "suites": [
+      {
+        "passed": 44,
+        "command": "npm ci --no-audit --no-fund && npm test"
+      },
+      {
+        "passed": 97,
+        "command": "python -m pytest -q --tb=short integrations/openclaw/test_persona_agent_sync.py integrations/openclaw/test_governed_mcp_registration.py integrations/openclaw/test_trading_persona_agent_adapter.py"
+      },
+      {
+        "passed": 2,
+        "command": "python -m pytest -q --tb=short services/openclaw-gateway-adapter/tests/test_persona_agent_sync_real_openclaw.py"
+      },
+      {
+        "passed": 8,
+        "command": "python -m pytest -q --tb=short -rs services/openclaw-gateway-adapter/tests/test_persona_tool_call_real_openclaw.py -k 'granted or worker_catalog'"
+      },
+      {
+        "passed": 91,
+        "command": "python -m pytest -q --tb=short services/persona/test_tool_profile_revisions.py services/persona/test_tool_capability_requests.py services/persona/test_tool_lifecycle_governance.py"
+      },
+      {
+        "passed": 113,
+        "command": "python -m pytest -q --tb=short -rs services/openclaw-gateway-adapter/test_persona_tool_broker.py services/openclaw-gateway-adapter/tests/test_persona_tool_r1_native_call_and_child_return.py",
+        "skipped": 4,
+        "reason": "Optional Hindsight and Postgres container probes disabled."
+      }
+    ],
+    "without_arrow": {
+      "command": "python -c 'import sys,pytest; sys.modules[\"pyarrow\"]=None; raise SystemExit(pytest.main(sys.argv[1:]))' -q -rs --tb=short services/openclaw-gateway-adapter/tests/test_persona_tool_call_real_openclaw.py -k 'granted and market'",
+      "passed": 3,
+      "skipped": 1,
+      "note": "Additional simulation of the runtime shard, excluded from the total. Valid, stale and incomplete market grants run on the pinned Gateway. Only test_granted_market_snapshot_parquet skips. That case passed in the full Gateway run above."
+    },
+    "reruns": "Initial combined sync and profile batches timed out and are excluded. Two Broker tests could not launch npm with NODE_OPTIONS=--preserve-symlinks-main. Both passed without that override. Counts use the subsequent full reruns."
+  },
+  "ci_return_20261227": {
+    "pr": 9425,
+    "returned_head": "161595797ec43bd567ec9247b31382c23c0df9c0",
+    "job": "https://github.com/ajoe734/pantheon/actions/runs/52059862489/job/161001916365",
+    "result": "Shard 1 reported 331 files passed and one timeout. The Persona sync file passed all 76 tests.",
+    "refresh": "Retained the P2C cold-start report in the parent register row and moved this instance beside the other R1 cases. The task's product and test files are unchanged from the returned head through the dev refresh at 400ac1fd57.",
+    "focused_replay": "On 2716a2061d, repeated the sync and registration (97), pinned Gateway grant and worker catalog (8), and Persona profile, request and lifecycle (91) commands above. All 196 passed. These repeat earlier coverage and are excluded from the original total. The first profile batch timed out after 180 s and is excluded. The full rerun finished in 315.57 s with a 480 s limit."
+  },
+  "merge_conflict_return_20261227": {
+    "pr": 9425,
+    "returned_head": "752a65a8e41dc51d9630f61932e6d8423ac164ce",
+    "tested_merge": "fd74ce9063590edf1efed673f65b10abb11a17e6",
+    "base": "f4272c0db8172c3a1569a8ea9e08d1e9d7375c94",
+    "resolution": "Moved the Dec 26 R1 instance above Dec 22 to preserve the adjacent Dec 15 update from #9426. Removing the single task row reproduces the dev register byte for byte. All 13 scoped runtime and test files match the returned head.",
+    "focused_replay": "Repeated four validation suites above on the merged tree. All 151 selected tests passed with no skips. These reruns are excluded from the original total.",
+    "passed": {
+      "sync_registration_adapter": 97,
+      "plugin": 44,
+      "real_openclaw_cli": 2,
+      "real_openclaw_granted_or_worker_catalog": 8
+    }
+  },
+  "ci_return_20261227_repeat": {
+    "pr": 9425,
+    "returned_head": "e42b404e626280cd4336b3a2f7b5b2e6bdbed071",
+    "job": "https://github.com/ajoe734/pantheon/actions/runs/52114950297/job/161161510118",
+    "result": "331 files passed, including all 76 Persona sync tests. Only scripts/test_dev_tw_market_refresh.py timed out at 600 seconds. HEAVY_SOLO_ORDER schedules this file in a separate pytest process. The timeout remains an open CI finding.",
+    "comparison": "Shard 1 passed on PR #9436 (job 161136900899). Its head 7e641372c1 and the returned head have identical blobs for scripts/test_dev_tw_market_refresh.py, scripts/deploy_nonprod_vm.sh, scripts/ci_test_inventory.py and .github/workflows/branch-ci.yml. This comparison does not establish a pass for #9425.",
+    "tested_merge": "aa9d62afd3d30f3428214c3941f558266c98b93b",
+    "base": "d1e74bf109bbb4248e42677a960db06799f87f4a",
+    "focused_replay": "The dev merge brought in #9436's BFF test and evidence only. Repeated the validation commands above for sync, registration and adapter (97), the plugin (44), and real OpenClaw granted or worker_catalog (8). All 149 passed with no skips. Repeats are excluded from the original total."
+  },
+  "ci_return_20261227_after_9422": {
+    "pr": 9425,
+    "returned_head": "ba434c84a7c382b0c1df5acf19b14ed40ae74d17",
+    "job": "https://github.com/ajoe734/pantheon/actions/runs/52125457860/job/161190919398",
+    "checks": "Run sweep shard exited 1 on shard 1. The Service suites aggregator failed at Require every leg to succeed. All other legs passed. Check annotations did not identify a test file. The earlier timeout is tracked separately below.",
+    "tested_merge": "f4c4081d5ccb1193aa7b7afebd1730dccc02e17a",
+    "base": "1c0f69fc9c6f1869e6a21709be0df7bd716d3bf7",
+    "composition": "Included #9423, #9428 and #9435. The 13 R1 source and test blobs match the returned head. The register differs from dev by one R1 instance.",
+    "replay": "Reran all six validation.suites on the merged tree, including the Broker suite in a git archive of the tested merge. 355 passed and four opt-in Hindsight/Postgres probes skipped. No hosted checks.",
+    "sweep_replay": {
+      "selection": "Use scripts.ci_test_inventory.sweep_files(), shard_of(path, 3) and plan_batches(files_in_shard, 10). Select every batch intersecting git diff --name-only origin/dev. Run each via run_batch(REPO_ROOT, batch, timeout=120).",
+      "shard_1": "test_persona_agent_sync.py 76 passed and test_persona_memory_bridge.py 6 passed in one batch (9.6 s).",
+      "shard_2": "test_governed_mcp_registration.py 10 passed and test_persona_ooda_runtime.py 51 passed in one batch (15.5 s).",
+      "scope": "Both batches exited 0 without per-file fallback. These overlapping replays are excluded from the suite total. Full CI remains required on the new head."
+    }
+  },
+  "residual_findings": [
+    {
+      "class": "CI test sweep",
+      "finding": "scripts/test_dev_tw_market_refresh.py exceeded 600 s on shard 1. Local timeout -k 10 600 python3 -m pytest -v --tb=short --durations=8 scripts/test_dev_tw_market_refresh.py also exited 124 at 45% with no assertion failure reported. Neither run counts as a pass.",
+      "comparison": "The test, deploy_nonprod_vm.sh, ci_test_inventory.py and branch-ci.yml have identical blobs at the returned head and the heads of #9418 and #9413. Jobs 160981374335 and 160981262909 ran all 297 tests in 460.8 s and 448.9 s respectively.",
+      "follow_up": "Track duration with the CI sweep owner. Keep the full required checks on the refreshed PR. No sweep or market refresh files changed here."
+    },
+    {
+      "class": "R1",
+      "finding": "OpenClaw 2026.7.1 ToolsEffectiveEntrySchema and tools-effective emit source=mcp and pluginId=bundle-mcp without an independent server identity, version or parameter schema. A real discoverable tool can therefore remain unverified or absent in capability_snapshot. Exact aliases with independent matching evidence are normalized. Names alone confer no effective capability.",
+      "follow_up": "Catalog evidence, backtest truncation and citable results are tracked separately under events 125149 and 125151. Verify independent session-bound owner, version and schema evidence before marking capabilities effective."
+    }
+  ],
+  "manifest_sync_required": true,
+  "runtime_budget": {
+    "new_jobs": 0,
+    "proposed_manifest_entries": [
+      {
+        "owner": "R1 OpenClaw adapter",
+        "kind": "gateway_config",
+        "pattern": "openclaw.json (mcp.servers and agents.list[].tools)",
+        "cadence": "Startup and existing reconciliation every 900 s by default, retry 60 s, minimum interval 30 s, disabled at <=0. Server writes only on drift. Profile sync on ensure or grant change.",
+        "count_at_hosted_scale": "One existing configuration, three ordinary personas.",
+        "size": "All three governed server entries total 1162 B in compact JSON. Four aliases add 122 B per full list, 366 B for three full allow lists. The same bound applies separately to deny lists.",
+        "growth_per_day": "0 B net with stable policy.",
+        "cap": "Three governed entries and four exact tool mappings. No new cap on unrelated configuration.",
+        "cleanup": "Replace in place. Disabled entries are removed on reconcile and revoked grants on sync. Existing Gateway backup retention applies.",
+        "bound_proof": "GOVERNED_MCP_SERVERS, MCP_PUBLISHED_NAMES, ensure_governed_mcp_servers and idempotence and rollback tests."
+      },
+      {
+        "owner": "R1 persona profile sync",
+        "kind": "atomic_json_sidecar",
+        "pattern": "pantheon-agent-governance-metadata.json",
+        "cadence": "Existing profile sync on policy changes, grant, revoke, rollback or drift during ensure. Unchanged ensure writes zero bytes.",
+        "count_at_hosted_scale": "One file and one temporary sibling during replacement, about three persona records.",
+        "size": "The P1-B estimate is under 4 KiB per agent and under 256 KiB total before this change. unpublished_mcp adds 0 to 268 B per ordinary agent, up to 804 B for three agents or 1608 B including a simultaneous temporary copy.",
+        "growth_per_day": "0 B net under stable policy. All three records together can grow by at most 804 B for this field across all updates, with no accumulation across days.",
+        "cap": "One current record per agent. At most four distinct unpublished_mcp keys per record and one fixed reason per key. No byte cap on the whole existing file.",
+        "cleanup": "On sync, recompute from current grants, drop the field when empty and replace the file atomically without history.",
+        "bound_proof": "Event 125084. _split_runtime_policy clears any supplied unpublished_mcp, then _publish_granted_mcp can reject only the four MCP_TOOL_SERVERS keys. The longest reason is mcp_grant_schema_digest_mismatch (32 ASCII bytes). With compact JSON, len(json.dumps({'unpublished_mcp': dict.fromkeys(MCP_TOOL_SERVERS, 'mcp_grant_schema_digest_mismatch')}, separators=(',', ':'))) - 1 = 268 including the separating comma. _write_governance_metadata uses these separators."
+      }
+    ],
+    "existing_broker": "No new ledger. At 3-10 runs/day, one snapshot per run uses two existing audit rows (~1.5 KB each, ~9-30 KB/day before pruning). Limits remain 500 runs, 10000 calls, 32 native rows/run and 8192 B per granted measurement. Default run TTL 3600 s with whole-run eviction. Single-use authorizations expire in 600 s with a cap of 2000.",
+    "worker_transport": "At most one additional worker stdio process per active MCP session when enabled. Gateway idle TTL 60000 ms. Each descriptor lookup uses at most two read-only RPCs, 65536 B per reply and a 3 s socket timeout each. No new durable cache, job or log stream."
+  }
+}

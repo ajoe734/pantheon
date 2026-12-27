@@ -6808,47 +6808,11 @@ def _node_apply_auth_failures(responses, failures):
     return out
 
 
-def test_p2a_market_data_mcp_real_http_node_e2e_replay_cross_persona_and_denials(tmp_path, monkeypatch):
-    """P2A-01..05 full service-bound E2E: real DailyBarsStore Parquet + real governed_market_dataset +
-    real SQLite PersonaToolBroker over real HTTP + real compiled Node.js MCP JSON-RPC 2.0 stdio server."""
-    import shutil
-    import subprocess
-    import threading
-    from datetime import date, datetime, timedelta, timezone
-    from http.server import BaseHTTPRequestHandler, HTTPServer
-
-    pytest.importorskip("pyarrow")
-    node_bin = shutil.which("node")
-    if not node_bin:
-        pytest.skip("node runtime unavailable")
-
-    from integrations.openclaw.persona_agent_sync import (
-        PERSONA_AGENT_TOOL_PROFILE,
-        build_governed_persona_tool_profile,
-    )
-    from persona_tool_broker import (
-        MARKET_DATA_MCP_SERVER_ID,
-        MARKET_DATA_SCHEMA_DIGEST,
-        MARKET_DATA_TOOL_VERSION,
-        PERSONA_CAPABILITY_SNAPSHOT_TOOL,
-        PERSONA_MARKET_DATA_SNAPSHOT_TOOL,
-        PERSONA_MEMORY_RECALL_TOOL,
-        PERSONA_MENTAL_MODEL_READ_TOOL,
-        PERSONA_PROPOSAL_TOOL,
-        PURPOSE_DAILY_CYCLE,
-        PURPOSE_PANEL_INTERPRETATION,
-        governed_market_data_get,
-    )
-    from services.research import governed_market_dataset as gmd
+def _p2a_parquet_store(tmp_path):
+    from datetime import date, datetime, timedelta
     from services.source_ingestion import daily_bars_store as dbs
     from services.source_ingestion.corporate_action_reader import persist_verified_actions
     from services.source_ingestion.daily_bars_store import DailyBarsStore
-
-    # Ensure compiled plugin/MCP JS exists.
-    mcp_js = PLUGIN_DIR / "dist" / "src" / "market_data_mcp.js"
-    if not mcp_js.is_file():
-        subprocess.run(["npm", "run", "build"], cwd=str(PLUGIN_DIR), check=True)
-    assert mcp_js.is_file()
 
     # 1. Build a real DailyBarsStore with TW symbols + corporate action store + adversarial lineage string.
     store_dir = tmp_path / "market_store"
@@ -6901,6 +6865,48 @@ def test_p2a_market_data_mcp_real_http_node_e2e_replay_cross_persona_and_denials
             connector_id="collector-tw-twse-price-history",
         )
     persist_verified_actions(store_dir, [])
+
+    return store_dir, days, as_of_iso, store, _bar
+
+
+def test_p2a_market_data_mcp_real_http_node_e2e_replay_cross_persona_and_denials(tmp_path, monkeypatch):
+    """P2A-01..05 full service-bound E2E: real DailyBarsStore Parquet + real governed_market_dataset +
+    real SQLite PersonaToolBroker over real HTTP + real compiled Node.js MCP JSON-RPC 2.0 stdio server."""
+    import shutil
+    import subprocess
+    import threading
+    from http.server import BaseHTTPRequestHandler, HTTPServer
+
+    pytest.importorskip("pyarrow")
+    node_bin = shutil.which("node")
+    if not node_bin:
+        pytest.skip("node runtime unavailable")
+
+    from integrations.openclaw.persona_agent_sync import (
+        PERSONA_AGENT_TOOL_PROFILE,
+        build_governed_persona_tool_profile,
+    )
+    from persona_tool_broker import (
+        MARKET_DATA_MCP_SERVER_ID,
+        MARKET_DATA_SCHEMA_DIGEST,
+        MARKET_DATA_TOOL_VERSION,
+        PERSONA_CAPABILITY_SNAPSHOT_TOOL,
+        PERSONA_MARKET_DATA_SNAPSHOT_TOOL,
+        PERSONA_MEMORY_RECALL_TOOL,
+        PERSONA_MENTAL_MODEL_READ_TOOL,
+        PERSONA_PROPOSAL_TOOL,
+        PURPOSE_DAILY_CYCLE,
+        PURPOSE_PANEL_INTERPRETATION,
+        governed_market_data_get,
+    )
+    from services.research import governed_market_dataset as gmd
+    # Ensure compiled plugin/MCP JS exists.
+    mcp_js = PLUGIN_DIR / "dist" / "src" / "market_data_mcp.js"
+    if not mcp_js.is_file():
+        subprocess.run(["npm", "run", "build"], cwd=str(PLUGIN_DIR), check=True)
+    assert mcp_js.is_file()
+
+    store_dir, days, as_of_iso, store, _bar = _p2a_parquet_store(tmp_path)
 
     # 2. Configure personas: Alpha (granted), Beta (same tenant, own grant), Unapproved (no grant), EvilTenant (tenant-b).
     UNAPPROVED = "persona-unapproved"
@@ -6996,12 +7002,13 @@ def test_p2a_market_data_mcp_real_http_node_e2e_replay_cross_persona_and_denials
     def gateway_catalog_get(agent_id: str, *, session_key: str):
         tools = [
             {
-                "name": PERSONA_MARKET_DATA_SNAPSHOT_TOOL,
+                "name": f"{MARKET_DATA_MCP_SERVER_ID}__{PERSONA_MARKET_DATA_SNAPSHOT_TOOL}",
                 "server_id": MARKET_DATA_MCP_SERVER_ID,
                 "version": MARKET_DATA_TOOL_VERSION,
                 "schema_digest": MARKET_DATA_SCHEMA_DIGEST,
                 "source": "mcp",
                 "description": "Governed point-in-time Taiwan daily market bars.",
+                **state.get("gateway_override", {}),
             },
         ]
         return {
@@ -7141,6 +7148,18 @@ await serveMarketDataMcpStdio(process.stdin, process.stdout, server);
         assert eff_caps[PERSONA_MARKET_DATA_SNAPSHOT_TOOL]["server_id"] == MARKET_DATA_MCP_SERVER_ID
         assert eff_caps[PERSONA_MARKET_DATA_SNAPSHOT_TOOL]["schema_digest"] == MARKET_DATA_SCHEMA_DIGEST
         assert eff_caps[PERSONA_MARKET_DATA_SNAPSHOT_TOOL]["quota"]["limit_per_run"] == 10
+
+        # tools.effective on 2026.7.1 supplies only bundle-mcp and no schema.
+        # A matching name alone (or an impostor with a matching digest) is insufficient.
+        for override in ({"server_id": "bundle-mcp", "version": "unknown", "schema_digest": "unknown"},
+                         {"server_id": "other"}, {"schema_digest": "unknown"}, {"source": "plugin"}):
+            state["gateway_override"] = override
+            snapshot, _, _ = broker._capability_snapshot(
+                {"query": "market_data"}, ALPHA, broker.run_record(alpha_run["run_ref"]),
+                agent=broker.resolve_agent(ALPHA), session_key=alpha_skey)
+            assert PERSONA_MARKET_DATA_SNAPSHOT_TOOL not in {e["capability_id"] for e in snapshot["effective"]}
+            assert PERSONA_MARKET_DATA_SNAPSHOT_TOOL in {e["capability_id"] for e in snapshot["unknown_or_degraded"]}
+        state.pop("gateway_override")
 
         # P2A-01 + Hypothesis 1 (momentum breakout on 2330.TW) via REAL compiled Node MCP JSON-RPC 2.0 stdio!
         mcp_res = _run_node_mcp(
@@ -8345,6 +8364,8 @@ def test_p2b_quant_diagnostics_broker_governance_denials_revocation_and_quota(tm
     assert _auth_and_call("tc-dig", _p2b_sample_params()).body["reason"] == "schema_digest_mismatch"
     state["owner_pin"] = {**base_pin, "tool_version": "9.9.9"}
     assert _auth_and_call("tc-ver", _p2b_sample_params()).body["reason"] == "tool_version_mismatch"
+    state["owner_pin"] = {**base_pin, "schema_digest": "unknown"}
+    assert _auth_and_call("tc-unknown", _p2b_sample_params()).body["reason"] == "schema_digest_mismatch"
     state["owner_pin"] = {**base_pin, "server_id": "other-mcp"}
     assert _auth_and_call("tc-srv", _p2b_sample_params()).body["reason"] == "server_identity_mismatch"
     state["owner_pin"] = {**base_pin, "governance_decision_id": ""}
@@ -11984,6 +12005,49 @@ def test_r1_read_action_evidence_segment_and_sessions_spawn_camelcase_depth_cap_
 
 
 
+def test_r1_p1b_governed_mcp_raw_readback_and_worker_gate(tmp_path, monkeypatch):
+    import main as adapter
+    from fastapi.testclient import TestClient
+    from integrations.openclaw import persona_agent_sync as sync
+    from integrations.openclaw.test_governed_mcp_registration import ON
+
+    monkeypatch.setattr(adapter, "_OPENCLAW_AGENT_STATE_DIR", tmp_path)
+    monkeypatch.setattr(adapter, "_ASSISTANT_SERVICE_TOKEN", "fixture-service")
+    path = tmp_path / "openclaw.json"
+    sid = "pantheon-market-data-mcp"
+    servers = {sid: sync.build_governed_mcp_server_entry(sid, ON)}
+    config = {"agents": {"list": []}, "mcp": {"servers": servers}}
+    path.write_text(json.dumps(config))
+    read = ["openclaw", "config", "get", "mcp.servers", "--json"]
+    client = TestClient(adapter.app)
+    url = "/api/openclaw-adapter/agents/mcp/governed-servers"
+    headers = {"X-Pantheon-Service-Token": "fixture-service"}
+    assert json.loads(adapter._gateway_state_agent_runner(read).stdout) == servers
+    assert client.get(url, headers=headers).json()["registered"] == servers
+    servers[sid]["env"]["PERSONA_TOOL_BROKER_TOKEN"] = "fixture-expanded"
+    path.write_text(json.dumps(config))
+    response = client.get(url, headers=headers)
+    assert response.status_code == 503 and "fixture-expanded" not in response.text
+    with pytest.raises(RuntimeError, match="invalid_governed_mcp_server"):
+        adapter._gateway_state_agent_runner(read)
+
+    broker = PersonaToolBroker(BrokerConfig(enabled=True, token="fixture-only", state_path=str(tmp_path / "gate.db")),
+                               agent_lookup=lambda _: None, memory_get=lambda *_: {})
+    monkeypatch.setattr(adapter, "_PERSONA_TOOL_BROKER", broker)
+    monkeypatch.setattr(broker, "research_worker_descriptor", lambda: pytest.fail("unexpected owner call"))
+    url = "/internal/persona-tools/v1/research-worker-descriptor"
+    switches = (sync.MCP_REGISTRATION_ENABLED_ENV, "PERSONA_RESEARCH_AUTHORITY_OWNER_APPROVED",
+                "PERSONA_RESEARCH_WORKER_MCP_ENABLED")
+    for name in switches:
+        monkeypatch.setenv(name, "true")
+    assert client.post(url).status_code == 403
+    assert client.post(url, headers={"Authorization": "Bearer wrong"}).status_code == 403
+    for name in switches:
+        monkeypatch.setenv(name, "false")
+        assert client.post(url, headers={"Authorization": "Bearer fixture-only"}).status_code == 404
+        monkeypatch.setenv(name, "true")
+
+
 def test_r1_p1b_adapter_direct_readback_merges_verified_sidecar_and_fails_closed(tmp_path, monkeypatch):
     """Tool-profile + governed-servers GET read openclaw.json and the sidecar directly (no CLI spawn)."""
     from unittest.mock import patch
@@ -12045,16 +12109,20 @@ def test_r1_native_openclaw_tool_call_targets_namespaces_and_args_input_restrict
     from persona_tool_broker import (
         BrokerConfig,
         MARKET_DATA_MCP_SERVER_ID,
+        MARKET_DATA_SCHEMA_DIGEST,
         PERSONA_MARKET_DATA_SNAPSHOT_TOOL,
         PERSONA_PRICING_ANALYTICS_TOOL,
         PERSONA_QUANT_DIAGNOSTICS_TOOL,
         PERSONA_RESEARCH_BACKTEST_TOOL,
         PRICING_ANALYTICS_MCP_SERVER_ID,
+        PRICING_ANALYTICS_SCHEMA_DIGEST,
         PURPOSE_DAILY_CYCLE,
         PURPOSE_PANEL_INTERPRETATION,
         PURPOSE_RESEARCH_CHILD,
         QUANT_DIAGNOSTICS_MCP_SERVER_ID,
+        QUANT_DIAGNOSTICS_SCHEMA_DIGEST,
         RESEARCH_BACKTEST_MCP_SERVER_ID,
+        RESEARCH_BACKTEST_SCHEMA_DIGEST,
         PersonaToolBroker,
     )
 
@@ -12078,24 +12146,28 @@ def test_r1_native_openclaw_tool_call_targets_namespaces_and_args_input_restrict
                 PERSONA_MARKET_DATA_SNAPSHOT_TOOL: {
                     "governance_decision_id": "dec-md-1",
                     "server_id": MARKET_DATA_MCP_SERVER_ID,
+                    "schema_digest": MARKET_DATA_SCHEMA_DIGEST,
                     "tool_version": "1.0.0",
                     "data_classes": ["market_daily", "tw_price_daily", "official_reference"],
                 },
                 PERSONA_QUANT_DIAGNOSTICS_TOOL: {
                     "governance_decision_id": "dec-qd-1",
                     "server_id": QUANT_DIAGNOSTICS_MCP_SERVER_ID,
+                    "schema_digest": QUANT_DIAGNOSTICS_SCHEMA_DIGEST,
                     "tool_version": "1.0.0",
                     "data_classes": ["market_daily", "tw_price_daily", "official_reference", "governed_research", "econometrics_diagnostics"],
                 },
                 PERSONA_RESEARCH_BACKTEST_TOOL: {
                     "governance_decision_id": "dec-bt-1",
                     "server_id": RESEARCH_BACKTEST_MCP_SERVER_ID,
+                    "schema_digest": RESEARCH_BACKTEST_SCHEMA_DIGEST,
                     "tool_version": "1.0.0",
                     "data_classes": ["market_daily", "tw_price_daily", "official_reference", "governed_research", "backtest_research"],
                 },
                 PERSONA_PRICING_ANALYTICS_TOOL: {
                     "governance_decision_id": "dec-pr-1",
                     "server_id": PRICING_ANALYTICS_MCP_SERVER_ID,
+                    "schema_digest": PRICING_ANALYTICS_SCHEMA_DIGEST,
                     "tool_version": "1.0.0",
                     "data_classes": ["market_daily", "tw_price_daily", "official_reference", "governed_research", "derivatives_pricing"],
                 },
@@ -12868,3 +12940,83 @@ def test_native_audit_rows_and_overflow_survive_restart_and_expire(tmp_path, sto
     now[0] += 3600
     assert broker.run_record(ref) is None
     assert broker._store.count(ref, "tool_search") == 0
+
+
+def test_mcp_snapshot_needs_session_registration_and_current_grant(tmp_path):
+    import persona_tool_broker as ptb
+    from integrations.openclaw.persona_agent_sync import MCP_PUBLISHED_NAMES
+
+    market = ptb.PERSONA_MARKET_DATA_SNAPSHOT_TOOL
+    pricing = ptb.PERSONA_PRICING_ANALYTICS_TOOL
+    schemas = {market: ptb.MARKET_DATA_SNAPSHOT_PARAMETERS_SCHEMA, pricing: ptb.PRICING_ANALYTICS_PARAMETERS_SCHEMA}
+    grants, catalog, registrations = {}, [], []
+    for name, schema in schemas.items():
+        server, version, digest = ptb.MCP_CONTRACTS[name]
+        grants[name] = {"governance_decision_id": "d-" + name, "tool_version": version,
+                        "server_id": server, "schema_digest": digest, "data_classes": ["market_daily"],
+                        "read_write_behavior": "read_only", "expires_at": "2099-01-01T00:00:00Z"}
+        catalog.append({"name": MCP_PUBLISHED_NAMES[name], "source": "mcp", "server_id": "bundle-mcp",
+                        "plugin_id": "bundle-mcp", "version": "unknown", "schema_digest": "unknown",
+                        "registered_server": server})
+        registrations.append({"name": name, "server_id": server, "version": version,
+                              "schema_digest": digest, "parameters": schema})
+    config = BrokerConfig(enabled=True, token=TOKEN, state_path=str(tmp_path / "readback.db"),
+                          market_data_connector_enabled=True, quantlib_pricing_connector_enabled=True)
+    broker = PersonaToolBroker(config, agent_lookup=lambda _: None, memory_get=Memory(),
+                               market_data_get=lambda **_: pytest.fail("unexpected read"),
+                               pricing_analytics_call=lambda **_: pytest.fail("unexpected job"),
+                               gateway_catalog_get=_ok_gateway_catalog(catalog))
+    agent = {"profile": {"allow": [market, pricing]}, "pantheon_tool_grants": grants}
+    run = {"run_ref": "ptr-alpha", "tenant_id": "tenant-a", "snapshot_id": "snap", "purpose": "daily_cycle"}
+    owner = {"persona_id": ALPHA, "snapshot_id": "snap", "status": "allowed", "executable": True,
+             "effective_tools": [market, pricing], "tool_pins": copy.deepcopy(grants)}
+    shared = {"agent_id": ALPHA, "session_key": SESSION_KEY, "plugin_id": ptb.PLUGIN_ID,
+              "plugin_version": "1.0.0", "observed_at_ms": time.time() * 1000, "tools": []}
+    hook = dict(shared, provenance="llm_input_observed", run_id="r1")
+    factory = dict(shared, provenance="tool_factory_registered", mcp_registrations=registrations)
+
+    def snapshot():
+        result, _, _ = broker._capability_snapshot(
+            {}, ALPHA, run, agent=agent, session_key=SESSION_KEY, run_id="r1", prefetched_owner_data=owner,
+            hook_runtime=hook, call_runtime=factory)
+        return {row["name"]: row for group in ("effective", "unknown_or_degraded") for row in result[group]}
+
+    def refused(reason):
+        rows = snapshot()
+        assert rows[pricing]["invocable"] is True
+        assert not rows[market]["invocable"] and rows[market]["reason"] == reason
+
+    assert snapshot()[market]["invocable"]
+    for target, patch, reason in [
+        (catalog[0], {"source": "plugin"}, "server_identity_mismatch"),
+        (catalog[0], {"plugin_id": "other"}, "runtime_identity_unverified"),
+        (catalog[0], {"registered_server": None}, "runtime_identity_unverified"),
+        (catalog[0], {"version": "2.0.0"}, "tool_version_mismatch"),
+        (registrations[0], {"server_id": "other"}, "server_identity_mismatch"),
+        (registrations[0], {"version": "1.0.1"}, "tool_version_mismatch"),
+        (registrations[0], {"schema_digest": "sha256:" + "0" * 64}, "schema_digest_mismatch"),
+        (registrations[0], {"parameters": {"type": "object"}}, "schema_digest_mismatch"),
+        (registrations[0], {"parameters": None}, "schema_digest_mismatch"),
+        (owner, {"revoked_tools": [market]}, "capability_access_revoked"),
+        (owner, {"active_grants": {**grants, market: dict(grants[market], data_classes=["governed_market_bars"])}},
+         "data_entitlement_denied"),
+        (owner, {"revoked_decisions": ["d-" + market]}, "capability_access_revoked"),
+        (owner["tool_pins"][market], {"schema_digest": "sha256:" + "e" * 64}, "schema_digest_mismatch"),
+        (grants[market], {"data_classes": ["governed_market_bars"]}, "data_entitlement_denied"),
+        (grants[market], {"expires_at": "2020-01-01T00:00:00Z"}, "capability_expired"),
+    ]:
+        original = dict(target)
+        target.update(patch)
+        refused(reason)
+        target.clear()
+        target.update(original)
+    registrations.append(dict(registrations[0]))
+    refused("runtime_identity_unverified")
+    registrations.pop()
+    catalog.append(dict(catalog[0], source="plugin"))
+    refused("server_identity_mismatch")
+    catalog.pop()
+    registrations.pop(0)
+    refused("runtime_identity_unverified")
+    hook["run_id"] = "another"
+    assert not snapshot()[pricing]["invocable"]

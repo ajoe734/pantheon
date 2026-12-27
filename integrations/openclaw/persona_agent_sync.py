@@ -20,11 +20,13 @@ from __future__ import annotations
 import contextlib
 import fcntl
 import hashlib
+import importlib
 import json
 import logging
 import os
 import re
 import subprocess
+import sys
 import threading
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
@@ -66,6 +68,7 @@ class SyncReport:
     unchanged: List[str] = field(default_factory=list)
     memory_materialized: List[str] = field(default_factory=list)
     failed: List[Dict[str, str]] = field(default_factory=list)
+    unpublished_mcp: Dict[str, Dict[str, str]] = field(default_factory=dict)
 
     def to_dict(self) -> Dict[str, Any]:
         return {
@@ -74,6 +77,7 @@ class SyncReport:
             "unchanged": self.unchanged,
             "memory_materialized": self.memory_materialized,
             "failed": self.failed,
+            **({"unpublished_mcp": self.unpublished_mcp} if self.unpublished_mcp else {}),
             "counts": {
                 "created": len(self.created),
                 "updated": len(self.updated),
@@ -892,7 +896,7 @@ When asked to assess or decide, answer **as this persona**, concretely:
 - **Paper unless a live capital binding is explicitly active** (`is_real_capital=false` by default). You never place real orders or move capital on your own.
 - Stay inside your mandate; don't answer other personas' domains.
 - Be direct and quantitative — no filler, no bare 「在，老闆」 / `NO_REPLY`. Reply in 繁體中文 by default.
-- Your tools are read-only plus `{PERSONA_MEMORY_RECALL_TOOL}` (your own memory and the shared facts), `{PERSONA_MENTAL_MODEL_READ_TOOL}` (your own standing-question answers), `{PERSONA_CAPABILITY_SNAPSHOT_TOOL}` (your session-bound effective and requestable capability summary) and `{PERSONA_PROPOSAL_TOOL}`. When `{PERSONA_ACTION_EVIDENCE_SEGMENT_TOOL}` is offered and a Research ticket excerpt has `excerpt_truncated=true` with `continuation_hint`, call `{PERSONA_ACTION_EVIDENCE_SEGMENT_TOOL}` with the ticket/artifact/offset/checksum/revision from `continuation_hint` to read the next bounded slice instead of guessing. When native Tool Search (`tool_search`, `tool_describe`, `tool_call`) and read-only research child delegation (`sessions_spawn`, `sessions_yield`, native `announce`) are offered in this daily session, inspect schemas and costs before calling read-only tools, delegate only to your approved read-only research child with explicit question/data/budget/deadline/acceptance criteria, and read back verified artifacts/revisions/checksums before submitting through the original Research ticket. You reason yourself; there is no reflect tool. You have no order, broker, capital, lifecycle or runtime tool; you only propose, deterministic gates decide.
+- Your tools are read-only plus `{PERSONA_MEMORY_RECALL_TOOL}` (your own memory and the shared facts), `{PERSONA_MENTAL_MODEL_READ_TOOL}` (your own standing-question answers), `{PERSONA_CAPABILITY_SNAPSHOT_TOOL}` (your session-bound effective and requestable capability summary) and `{PERSONA_PROPOSAL_TOOL}`. When `{PERSONA_ACTION_EVIDENCE_SEGMENT_TOOL}` is offered and a Research ticket excerpt has `excerpt_truncated=true` with `continuation_hint`, call `{PERSONA_ACTION_EVIDENCE_SEGMENT_TOOL}` with the ticket/artifact/offset/checksum/revision from `continuation_hint` to read the next bounded slice instead of guessing. When native Tool Search (`tool_search`, `tool_describe`, `tool_call`) and read-only research child delegation (`sessions_spawn`, native `announce`) are offered in this daily session, inspect schemas and costs before calling read-only tools, delegate only to your approved read-only research child with explicit question/data/budget/deadline/acceptance criteria, and read back verified artifacts/revisions/checksums before submitting through the original Research ticket. Wait for native `announce`. Never invoke `sessions_yield` via `tool_call`. You reason yourself; there is no reflect tool. You have no order, broker, capital, lifecycle or runtime tool; you only propose, deterministic gates decide.
 
 {memory_section}"""
 
@@ -1052,6 +1056,7 @@ GOVERNANCE_METADATA_KEYS = (
     "profile_revision",
     "tenant_id",
     "pantheon_tool_grants",
+    "unpublished_mcp",
     "profile_scope",
     "parent_persona_id",
 )
@@ -1146,6 +1151,45 @@ def _write_governance_metadata(doc: Mapping[str, Any], path: Optional[str] = Non
     os.replace(tmp, target)
 
 
+# OpenClaw 2026.7.1 agent-bundle-mcp-names caps the server part at 30
+# characters. These four names fit the remaining 32 characters without loss.
+MCP_TOOL_SERVERS = {
+    "market_data_get_snapshot": "pantheon-market-data-mcp",
+    "research_run_backtest": "pantheon-research-authority-mcp",
+    "pricing_run_analytics": "pantheon-research-authority-mcp",
+    "quant_research_run_diagnostics": "pantheon-research-worker-gateway-mcp",
+}
+MCP_PUBLISHED_NAMES = {tool: f"{server[:30]}__{tool}" for tool, server in MCP_TOOL_SERVERS.items()}
+MCP_CANONICAL_NAMES = {published: tool for tool, published in MCP_PUBLISHED_NAMES.items()}
+
+
+def _publish_granted_mcp(tool: str, grants: Any) -> str:
+    if tool not in MCP_TOOL_SERVERS:
+        return tool
+    pin = grants.get(tool) if isinstance(grants, Mapping) else None
+    if not isinstance(pin, Mapping) or not str(pin.get("governance_decision_id") or "").strip():
+        raise ValueError("mcp_grant_missing")
+    expires = _parse_iso_utc(pin.get("expires_at"))
+    if pin.get("expires_at") and (expires is None or expires <= datetime.now(timezone.utc)):
+        raise ValueError("mcp_grant_expired")
+    # The Broker imports this module for profile validation. Resolve its contracts
+    # only at publication, including when sync runs outside the adapter process.
+    try:
+        broker = sys.modules.get("persona_tool_broker") or importlib.import_module(
+            "services.openclaw-gateway-adapter.persona_tool_broker")
+    except ImportError as exc:
+        raise ValueError("mcp_contract_unavailable") from exc
+    contract = broker.MCP_CONTRACTS.get(tool)
+    if not contract or contract[0] != MCP_TOOL_SERVERS[tool]:
+        raise ValueError("mcp_contract_unavailable")
+    server, version, digest = contract
+    if pin.get("server_id") != server or (pin.get("tool_version") or pin.get("version")) != version:
+        raise ValueError("mcp_grant_identity_invalid")
+    if pin.get("schema_digest") != digest:
+        raise ValueError("mcp_grant_schema_digest_mismatch")
+    return MCP_PUBLISHED_NAMES[tool]
+
+
 def merge_agent_governance_metadata(
     agent: Mapping[str, Any],
     *,
@@ -1174,18 +1218,40 @@ def merge_agent_governance_metadata(
     for key in GOVERNANCE_METADATA_KEYS:
         if key in record:
             merged[key] = json.loads(json.dumps(record[key]))
+    # Reverse exact aliases only after validating the digest over the raw Gateway policy.
+    for key in ("allow", "deny"):
+        if isinstance(tools.get(key), list):
+            merged["tools"][key] = [MCP_CANONICAL_NAMES.get(name, name) for name in merged["tools"][key]]
     if isinstance(record.get("tool_search"), Mapping):
         merged["tools"]["toolSearch"] = json.loads(json.dumps(record["tool_search"]))
     return merged, None
 
 
-def _split_runtime_policy(policy_extra: Mapping[str, Any]) -> tuple[Dict[str, Any], Dict[str, Any], Optional[Dict[str, Any]]]:
+def _split_runtime_policy(
+    policy_extra: Mapping[str, Any], *, strict_mcp: bool = True,
+) -> tuple[Dict[str, Any], Dict[str, Any], Optional[Dict[str, Any]]]:
     """Split into (agents.list-safe extras, governance fields, toolSearch)."""
     entry = json.loads(json.dumps(dict(policy_extra)))
     gov = {k: entry.pop(k) for k in GOVERNANCE_METADATA_KEYS if k in entry}
+    gov.pop("unpublished_mcp", None)
     tool_search = None
     if isinstance(entry.get("tools"), dict):
-        raw = entry["tools"].pop("toolSearch", None)
+        tools = entry["tools"]
+        raw = tools.pop("toolSearch", None)
+        # V2 has no Tool Search catalog. Leave its historical canonical allow
+        # unchanged, including incomplete legacy pins that cannot be published.
+        if isinstance(tools.get("allow"), list) and "tool_search" in tools["allow"]:
+            published = []
+            for name in tools["allow"]:
+                try:
+                    published.append(_publish_granted_mcp(name, gov.get("pantheon_tool_grants")))
+                except ValueError as exc:
+                    if strict_mcp:
+                        raise
+                    gov.setdefault("unpublished_mcp", {})[name] = str(exc)
+            tools["allow"] = published
+            if isinstance(tools.get("deny"), list):
+                tools["deny"] = [MCP_PUBLISHED_NAMES.get(name, name) for name in tools["deny"]]
         tool_search = dict(raw) if isinstance(raw, Mapping) else None
     return entry, gov, tool_search
 
@@ -1253,6 +1319,8 @@ def _reconcile_agent_model_policy(
     persona: Optional[Mapping[str, Any]] = None,
     profile_scope: str = "ordinary",
     served_chain: Optional[Sequence[str]] = None,
+    report: SyncReport,
+    strict_mcp: bool,
 ) -> Optional[Dict[str, str]]:
     """Persist `{primary, fallbacks}` into `agents.list` via the existing config owner."""
 
@@ -1307,7 +1375,9 @@ def _reconcile_agent_model_policy(
         )
     else:
         policy_extra = json.loads(json.dumps(dict(runtime_policy))) if runtime_policy else {}
-    entry_extra, gov, tool_search = _split_runtime_policy(policy_extra)
+    entry_extra, gov, tool_search = _split_runtime_policy(policy_extra, strict_mcp=strict_mcp)
+    if gov.get("unpublished_mcp"):
+        report.unpublished_mcp[spec.persona_id] = gov["unpublished_mcp"]
     want_tools = isinstance(entry_extra.get("tools"), Mapping)
     if want_tools:
         entry_extra["tools"] = deny_tool_search_controls(entry_extra["tools"])
@@ -1642,11 +1712,23 @@ def agent_registry_lock() -> Any:
 MCP_REGISTRATION_ENABLED_ENV = "PANTHEON_PERSONA_MCP_REGISTRATION_ENABLED"
 PERSONA_MCP_PLUGIN_DIST_ENV = "PANTHEON_PERSONA_MCP_PLUGIN_DIST"
 DEFAULT_PERSONA_MCP_PLUGIN_DIST = "/app/dist/extensions/pantheon-persona-tools/dist/src"
+# Gateway expands these at load time. The URL also needs a sensitive destination key:
+# OpenClaw 2026.7.1 config get otherwise prints the resolved URL.
+MCP_BROKER_REFS = {
+    "PERSONA_TOOL_BROKER_URL_SECRET": "${PERSONA_TOOL_BROKER_URL}",
+    "PERSONA_TOOL_BROKER_TOKEN": "${PERSONA_TOOL_BROKER_TOKEN}",
+}
 GOVERNED_MCP_SERVERS: Dict[str, Dict[str, Any]] = {
     "pantheon-market-data-mcp": {
         "entry": "market_data_mcp.js",
         "activation_envs": ("PERSONA_MARKET_DATA_MCP_ENABLED",),
         "owner_approval_env": "PERSONA_MARKET_DATA_OWNER_APPROVED",
+    },
+    "pantheon-research-worker-gateway-mcp": {
+        "entry": "research_authority_mcp.js",
+        "mode": "--worker-stdio",
+        "activation_envs": ("PERSONA_RESEARCH_WORKER_MCP_ENABLED",),
+        "owner_approval_env": "PERSONA_RESEARCH_AUTHORITY_OWNER_APPROVED",
     },
     "pantheon-research-authority-mcp": {
         "entry": "research_authority_mcp.js",
@@ -1676,12 +1758,35 @@ def governed_mcp_activation(env: Optional[Mapping[str, str]] = None) -> Dict[str
 
 
 def build_governed_mcp_server_entry(server_id: str, env: Optional[Mapping[str, str]] = None) -> Dict[str, Any]:
-    """Credential-free ``mcp.servers`` entry: exact node stdio command plus activation flags only."""
+    """Credential-free ``mcp.servers`` entry: fixed stdio command, activation flags and two references."""
     spec = GOVERNED_MCP_SERVERS[server_id]
     env = os.environ if env is None else env
     dist = str(env.get(PERSONA_MCP_PLUGIN_DIST_ENV) or DEFAULT_PERSONA_MCP_PLUGIN_DIST).rstrip("/")
+    if dist != DEFAULT_PERSONA_MCP_PLUGIN_DIST:
+        raise ValueError("untrusted_persona_mcp_plugin_dist")
     flags = {name: "true" for name in (*spec["activation_envs"], spec["owner_approval_env"]) if _env_true(env, name)}
-    return {"command": "node", "args": [f"{dist}/{spec['entry']}", "--stdio"], "env": dict(sorted(flags.items()))}
+    return {"command": "node", "args": [f"{dist}/{spec['entry']}", spec.get("mode", "--stdio")], "env": {**flags, **MCP_BROKER_REFS}}
+
+
+def checked_mcp_servers(servers: Any) -> Dict[str, Any]:
+    """Only round-trip raw references. Never replay redacted, expanded or foreign launch settings."""
+    if not isinstance(servers, dict):
+        raise RuntimeError("gateway_mcp_servers_not_object")
+    reserved = {sid[:30] for sid in GOVERNED_MCP_SERVERS}
+    for sid, entry in servers.items():
+        if sid not in GOVERNED_MCP_SERVERS:
+            if re.sub(r"[^A-Za-z0-9_-]", "-", sid.strip())[:30].lower() in reserved:
+                raise RuntimeError("ambiguous_governed_mcp_prefix")
+            continue
+        flags = entry.get("env") if isinstance(entry, dict) else None
+        if not isinstance(flags, dict):
+            raise RuntimeError("invalid_governed_mcp_server")
+        expected = build_governed_mcp_server_entry(sid, flags)
+        # The old flags-only form is safe to replace during the first reconcile.
+        legacy = {**expected, "env": {k: v for k, v in expected["env"].items() if k not in MCP_BROKER_REFS}}
+        if entry != expected and entry != legacy:
+            raise RuntimeError("invalid_governed_mcp_server")
+    return servers
 
 
 def _read_gateway_json(run: CliRunner, path: str) -> Any:
@@ -1726,8 +1831,7 @@ def ensure_governed_mcp_servers(
         current = _read_gateway_json(run, "mcp.servers")
         if current is None:
             current = {}
-        if not isinstance(current, dict):
-            raise RuntimeError("gateway_mcp_servers_not_object")
+        checked_mcp_servers(current)
         updated = {name: value for name, value in current.items() if name not in GOVERNED_MCP_SERVERS}
         for server_id, active in desired_active.items():
             if active:
@@ -1739,7 +1843,7 @@ def ensure_governed_mcp_servers(
                             json.dumps(updated, sort_keys=True, separators=(",", ":")),
                             "--strict-json", "--replace"])
             if set_proc.returncode != 0:
-                raise RuntimeError(f"gateway_mcp_servers_write_failed:{(set_proc.stderr or set_proc.stdout or '')[:200]}")
+                raise RuntimeError("gateway_mcp_servers_write_failed")
             for server_id, active in desired_active.items():
                 if active and current.get(server_id) != updated.get(server_id):
                     receipt["registered"].append(server_id)
@@ -1748,11 +1852,14 @@ def ensure_governed_mcp_servers(
         readback = _read_gateway_json(run, "mcp.servers") or {}
         if readback != updated:
             raise RuntimeError("gateway_mcp_servers_readback_mismatch")
-        violations = deny_all_agent_violations(_read_gateway_json(run, "agents.list"))
-        if violations:
+        agents = _read_gateway_json(run, "agents.list")
+        violations = deny_all_agent_violations(agents)
+        if violations or not isinstance(agents, list):
             if updated != current:
                 run(["openclaw", "config", "set", "mcp.servers",
                      json.dumps(current, sort_keys=True, separators=(",", ":")), "--strict-json", "--replace"])
+            if not isinstance(agents, list):
+                raise RuntimeError("gateway_agents_readback_failed")
             raise RuntimeError(f"deny_all_agent_policy_violation:{','.join(violations)[:200]}")
         receipt["servers"] = {sid: readback.get(sid) for sid in GOVERNED_MCP_SERVERS if sid in readback}
     return receipt
@@ -1793,6 +1900,7 @@ def _sync_persona_agents_locked(
     route_policy_resolver: Optional[Callable[[Mapping[str, Any]], Optional[Mapping[str, Any]]]] = None,
     runtime_policy: Optional[Mapping[str, Any]] = None,
     profile_scope: str = "ordinary",
+    strict_mcp: bool = False,
 ) -> SyncReport:
     """Reconcile each persona into an OpenClaw agent (create missing) + write its
     SOUL.md. Idempotent: existing agents keep their id; the SOUL is rewritten so
@@ -1841,7 +1949,7 @@ def _sync_persona_agents_locked(
                         continue
                 policy_failure = _reconcile_agent_model_policy(
                     run, spec, runtime_policy, persona=persona, profile_scope=profile_scope,
-                    served_chain=gateway_chain,
+                    served_chain=gateway_chain, report=report, strict_mcp=strict_mcp,
                 )
                 if policy_failure is not None:
                     report.failed.append(policy_failure)
@@ -1867,7 +1975,7 @@ def _sync_persona_agents_locked(
                     continue
                 policy_failure = _reconcile_agent_model_policy(
                     run, spec, runtime_policy, persona=persona, profile_scope=profile_scope,
-                    served_chain=gateway_chain,
+                    served_chain=gateway_chain, report=report, strict_mcp=strict_mcp,
                 )
                 if policy_failure is not None:
                     report.failed.append(policy_failure)
@@ -1936,6 +2044,7 @@ def readback_agent_tool_profile_from_agents(
         "config_digest": persona_tool_profile_config_digest(tools_copy),
         "tools": tools_copy,
         "pantheon_tool_grants": grants,
+        **({"unpublished_mcp": target["unpublished_mcp"]} if target.get("unpublished_mcp") else {}),
     }
 
 
@@ -2015,6 +2124,7 @@ def sync_and_verify_persona_tool_profile(
             route_policy_resolver=route_policy_resolver,
             runtime_policy=runtime_policy,
             profile_scope="ordinary",
+            strict_mcp=not excluded_set,
         )
         agent_failures = [
             item for item in report.failed
@@ -2023,8 +2133,16 @@ def sync_and_verify_persona_tool_profile(
         if agent_failures:
             raise RuntimeError(f"gateway_sync_failed:{agent_failures[0].get('error', 'unknown')}")
         readback = readback_agent_tool_profile(run, pid)
-        desired_digest = persona_tool_profile_config_digest(tool_profile)
-        if readback["config_digest"] != desired_digest:
+        # Revocation/rollback verifies the owner's entire configured policy.
+        # Withheld entries must be accounted for by the bound sidecar and absent
+        # from the runtime allow list. Never add them to the Broker's profile.
+        withheld = readback.get("unpublished_mcp", {})
+        if withheld != report.unpublished_mcp.get(pid, {}):
+            raise RuntimeError("gateway_readback_unpublished_mcp_mismatch")
+        configured = dict(readback["tools"])
+        configured["allow"] = [*configured["allow"], *withheld]
+        configured_digest = persona_tool_profile_config_digest(configured)
+        if configured_digest != persona_tool_profile_config_digest(tool_profile):
             raise RuntimeError("gateway_readback_profile_digest_mismatch")
         if readback["profile_revision"] != clean_rev:
             raise RuntimeError("gateway_readback_revision_mismatch")
@@ -2041,8 +2159,10 @@ def sync_and_verify_persona_tool_profile(
             "agent_id": pid,
             "tenant_id": clean_tenant,
             "profile_revision": readback["profile_revision"],
-            "config_digest": readback["config_digest"],
-            "allowed_tools": sorted(rb_allow),
+            "config_digest": configured_digest,
+            "allowed_tools": sorted(configured["allow"]),
+            **({"unpublished_mcp": withheld, "runtime_allowed_tools": sorted(rb_allow),
+                "runtime_config_digest": readback["config_digest"]} if withheld else {}),
             "denied_tools": sorted(str(t) for t in (readback["tools"].get("deny") or [])),
             "pantheon_tool_grants": readback["pantheon_tool_grants"],
             "excluded_tools_verified": sorted(excluded_set),

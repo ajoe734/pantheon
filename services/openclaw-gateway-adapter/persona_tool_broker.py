@@ -48,6 +48,9 @@ from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from integrations.openclaw.persona_agent_sync import (
+    MCP_CANONICAL_NAMES,
+    MCP_PUBLISHED_NAMES,
+    MCP_TOOL_SERVERS,
     NATIVE_PERSONA_GOVERNED_TOOLS,
     NATIVE_SUBAGENT_TOOLS,
     NATIVE_TOOL_SEARCH_TOOLS,
@@ -1380,6 +1383,14 @@ QUANT_DIAGNOSTICS_SCHEMA_DIGEST = _schema_digest(QUANT_DIAGNOSTICS_PARAMETERS_SC
 RESEARCH_BACKTEST_SCHEMA_DIGEST = _schema_digest(RESEARCH_BACKTEST_PARAMETERS_SCHEMA)
 PRICING_ANALYTICS_SCHEMA_DIGEST = _schema_digest(PRICING_ANALYTICS_PARAMETERS_SCHEMA)
 
+# Publication checks use the same schema-derived identities as invocation.
+MCP_CONTRACTS = {
+    PERSONA_MARKET_DATA_SNAPSHOT_TOOL: (MARKET_DATA_MCP_SERVER_ID, MARKET_DATA_TOOL_VERSION, MARKET_DATA_SCHEMA_DIGEST),
+    PERSONA_QUANT_DIAGNOSTICS_TOOL: (QUANT_DIAGNOSTICS_MCP_SERVER_ID, QUANT_DIAGNOSTICS_TOOL_VERSION, QUANT_DIAGNOSTICS_SCHEMA_DIGEST),
+    PERSONA_RESEARCH_BACKTEST_TOOL: (RESEARCH_BACKTEST_MCP_SERVER_ID, RESEARCH_BACKTEST_TOOL_VERSION, RESEARCH_BACKTEST_SCHEMA_DIGEST),
+    PERSONA_PRICING_ANALYTICS_TOOL: (PRICING_ANALYTICS_MCP_SERVER_ID, PRICING_ANALYTICS_TOOL_VERSION, PRICING_ANALYTICS_SCHEMA_DIGEST),
+}
+
 
 def _utc_now() -> str:
     return datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
@@ -2615,23 +2626,8 @@ def _is_forbidden_capability(name: str, extra: str = "") -> bool:
 
 
 # OpenClaw 2026.7.1 agent-bundle-mcp-names.ts caps sanitized MCP server prefixes at 30 chars.
-_GOVERNED_MCP_TOOL_SERVERS: Dict[str, tuple[str, tuple[str, ...]]] = {
-    PERSONA_MARKET_DATA_SNAPSHOT_TOOL: (
-        MARKET_DATA_MCP_SERVER_ID,
-        (MARKET_DATA_MCP_SERVER_ID,),
-    ),
-    PERSONA_QUANT_DIAGNOSTICS_TOOL: (
-        QUANT_DIAGNOSTICS_MCP_SERVER_ID,
-        (QUANT_DIAGNOSTICS_MCP_SERVER_ID, QUANT_DIAGNOSTICS_MCP_SERVER_ID[:30]),
-    ),
-    PERSONA_RESEARCH_BACKTEST_TOOL: (
-        RESEARCH_BACKTEST_MCP_SERVER_ID,
-        (RESEARCH_BACKTEST_MCP_SERVER_ID, RESEARCH_BACKTEST_MCP_SERVER_ID[:30]),
-    ),
-    PERSONA_PRICING_ANALYTICS_TOOL: (
-        PRICING_ANALYTICS_MCP_SERVER_ID,
-        (PRICING_ANALYTICS_MCP_SERVER_ID, PRICING_ANALYTICS_MCP_SERVER_ID[:30]),
-    ),
+_GOVERNED_MCP_TOOL_SERVERS = {
+    tool: (server, (server, server[:30])) for tool, server in MCP_TOOL_SERVERS.items()
 }
 
 
@@ -3091,6 +3087,15 @@ class PersonaToolBroker:
             self._pricing_analytics_call: Optional[PricingAnalyticsCall] = pricing_analytics_call
         else:
             self._pricing_analytics_call = governed_pricing_analytics_call(config)
+        # Do not report an enabled connector without a dispatch target as invocable.
+        compute = bool(config.research_compute_service_url and config.research_compute_service_token)
+        self._mcp_configured = {
+            PERSONA_MARKET_DATA_SNAPSHOT_TOOL: market_data_get is not None or bool(
+                config.market_data_service_token if config.market_data_service_url else config.market_data_store_root),
+            PERSONA_QUANT_DIAGNOSTICS_TOOL: self._research_worker_call is not None,
+            PERSONA_RESEARCH_BACKTEST_TOOL: research_backtest_call is not None or compute,
+            PERSONA_PRICING_ANALYTICS_TOOL: pricing_analytics_call is not None or compute,
+        }
         self._clock = clock
         self._store = _Store(config.state_path, max_runs=config.max_runs, max_calls=config.max_calls)
         self._registry_cache: Dict[str, Any] = {}
@@ -3109,6 +3114,61 @@ class PersonaToolBroker:
         if scheme.lower() != "bearer" or not presented.strip() or not self.config.token:
             return False
         return hmac.compare_digest(presented.strip().encode(), self.config.token.encode())
+
+    def research_worker_descriptor(self) -> Optional[Dict[str, Any]]:
+        """Only the broker contacts RWG. No job or caller-supplied RPC is accepted here."""
+        import http.client
+        from urllib.parse import urlsplit
+
+        cfg = self.config
+        if not (cfg.enabled and cfg.research_worker_mcp_enabled and cfg.research_worker_gateway_token):
+            return None
+        base = cfg.research_worker_gateway_url.rstrip("/")
+        if not re.fullmatch(r"http://(?:research-worker-gateway-compute-svc:8103|127\.0\.0\.1:[1-9][0-9]{0,4})", base):
+            return None
+
+        def read(method: str) -> dict:
+            # Fixed same-owner destination, no redirects or ambient proxies.
+            conn = http.client.HTTPConnection(urlsplit(base).netloc, timeout=3)
+            try:
+                conn.request("POST", "/mcp", json.dumps({"jsonrpc": "2.0", "id": 1, "method": method}),
+                             {"Content-Type": "application/json", "Authorization": f"Bearer {cfg.research_worker_gateway_token}"})
+                response = conn.getresponse()
+                if response.status != 200:
+                    return {}
+                rpc = json.loads(response.read(65536))
+                if rpc["jsonrpc"] != "2.0" or rpc["id"] != 1 or "error" in rpc:
+                    return {}
+                return rpc["result"]
+            finally:
+                conn.close()
+
+        try:
+            init = read("initialize")
+            meta = init["_meta"]
+            isolation = meta["isolation"]
+            if (init["serverInfo"]["name"] != QUANT_DIAGNOSTICS_MCP_SERVER_ID
+                    or init["serverInfo"]["version"] != "1.0.0"
+                    or meta["owner_service"] != "research-worker-gateway"
+                    or meta["statsmodels_invocable"] is not True or isolation["available"] is not True
+                    or isolation["rlimit_isolation"] is not True
+                    or isolation["network_isolation"] != "linux_unshare_unprivileged_user_netns"):
+                return None
+            tools = [t for t in read("tools/list")["tools"] if t["name"] == PERSONA_QUANT_DIAGNOSTICS_TOOL]
+            if len(tools) != 1:
+                return None
+            tool = tools[0]
+            pin = tool["_meta"]
+            if (pin["invocable"] is not True or pin["worker_id"] != "statsmodels"
+                    or pin["server_id"] != QUANT_DIAGNOSTICS_MCP_SERVER_ID
+                    or pin["server_version"] != init["serverInfo"]["version"]
+                    or pin["tool_version"] != QUANT_DIAGNOSTICS_TOOL_VERSION
+                    or pin["schema_digest"] != QUANT_DIAGNOSTICS_SCHEMA_DIGEST
+                    or _schema_digest(tool["inputSchema"]) != pin["schema_digest"]):
+                return None
+            return tool
+        except (KeyError, TypeError, ValueError, OSError, http.client.HTTPException):
+            return None
 
     # -- persona agent registry --
     def invalidate_registry_cache(self, agent_id: Optional[str] = None) -> None:
@@ -5099,6 +5159,7 @@ class PersonaToolBroker:
                     self._verify_market_data_grant(
                         persona_id,
                         agent=agent,
+                        envelope_only=True,
                         run=run,
                         prefetched_owner_data=prefetched_owner_data,
                     )
@@ -6512,17 +6573,17 @@ class PersonaToolBroker:
             if not isinstance(src, Mapping):
                 continue
             pin_digest = str(src.get("schema_digest") or "").strip()
-            if pin_digest and pin_digest.lower() != "unknown" and pin_digest != QUANT_DIAGNOSTICS_SCHEMA_DIGEST:
+            if pin_digest != QUANT_DIAGNOSTICS_SCHEMA_DIGEST:
                 raise BrokerRefusal(
                     403, "schema_digest_mismatch", "quant_research_run_diagnostics schema_digest mismatch"
                 )
             pin_ver = str(src.get("tool_version") or src.get("version") or "").strip()
-            if pin_ver and pin_ver.lower() != "unknown" and pin_ver != QUANT_DIAGNOSTICS_TOOL_VERSION:
+            if pin_ver != QUANT_DIAGNOSTICS_TOOL_VERSION:
                 raise BrokerRefusal(
                     403, "tool_version_mismatch", "quant_research_run_diagnostics tool_version mismatch"
                 )
             pin_srv = str(src.get("server_id") or "").strip()
-            if pin_srv and pin_srv.lower() != "unknown" and pin_srv != QUANT_DIAGNOSTICS_MCP_SERVER_ID:
+            if pin_srv != QUANT_DIAGNOSTICS_MCP_SERVER_ID:
                 raise BrokerRefusal(
                     403, "server_identity_mismatch", "quant_research_run_diagnostics server_id mismatch"
                 )
@@ -6942,13 +7003,13 @@ class PersonaToolBroker:
             if not isinstance(src, Mapping):
                 continue
             pin_digest = str(src.get("schema_digest") or "").strip()
-            if pin_digest and pin_digest.lower() != "unknown" and pin_digest != expected_schema_digest:
+            if pin_digest != expected_schema_digest:
                 raise BrokerRefusal(403, "schema_digest_mismatch", f"{tool_name} schema_digest mismatch")
             pin_ver = str(src.get("tool_version") or src.get("version") or "").strip()
-            if pin_ver and pin_ver.lower() != "unknown" and pin_ver != expected_tool_version:
+            if pin_ver != expected_tool_version:
                 raise BrokerRefusal(403, "tool_version_mismatch", f"{tool_name} tool_version mismatch")
             pin_srv = str(src.get("server_id") or "").strip()
-            if pin_srv and pin_srv.lower() != "unknown" and pin_srv != expected_server_id:
+            if pin_srv != expected_server_id:
                 raise BrokerRefusal(403, "server_identity_mismatch", f"{tool_name} server_id mismatch")
 
         def _clean_scopes(raw: Any) -> Optional[set[str]]:
@@ -7318,6 +7379,7 @@ class PersonaToolBroker:
         agent: Mapping[str, Any],
         run: Mapping[str, Any],
         prefetched_owner_data: Optional[Mapping[str, Any]],
+        envelope_only: bool = False,
     ) -> Dict[str, Any]:
         if not self.config.market_data_connector_enabled:
             raise BrokerRefusal(
@@ -7404,18 +7466,19 @@ class PersonaToolBroker:
                 except ValueError as exc:
                     raise BrokerRefusal(403, "capability_expired", "invalid grant expires_at") from exc
 
-        # Enforce pinned runtime identity (schema_digest, tool_version, server_id) when declared.
+        # Older tool_call envelopes may lack a digest. An envelope never authorizes an
+        # MCP invocation. The inner hook and /call both require the complete identity.
         for src in (owner_pin, agent_grant):
             if not isinstance(src, Mapping):
                 continue
             pin_digest = str(src.get("schema_digest") or "").strip()
-            if pin_digest and pin_digest.lower() != "unknown" and pin_digest != MARKET_DATA_SCHEMA_DIGEST:
+            if (not envelope_only or "schema_digest" in src) and pin_digest != MARKET_DATA_SCHEMA_DIGEST:
                 raise BrokerRefusal(403, "schema_digest_mismatch", "market_data_get_snapshot schema_digest mismatch")
             pin_ver = str(src.get("tool_version") or src.get("version") or "").strip()
-            if pin_ver and pin_ver.lower() != "unknown" and pin_ver != MARKET_DATA_TOOL_VERSION:
+            if pin_ver != MARKET_DATA_TOOL_VERSION:
                 raise BrokerRefusal(403, "tool_version_mismatch", "market_data_get_snapshot tool_version mismatch")
             pin_srv = str(src.get("server_id") or "").strip()
-            if pin_srv and pin_srv.lower() != "unknown" and pin_srv != MARKET_DATA_MCP_SERVER_ID:
+            if pin_srv != MARKET_DATA_MCP_SERVER_ID:
                 raise BrokerRefusal(403, "server_identity_mismatch", "market_data_get_snapshot server_id mismatch")
 
         # Enforce licensed data scopes: narrowest intersection of live owner pin and agent grant.
@@ -8020,6 +8083,120 @@ class PersonaToolBroker:
         schema_summary = dict(raw_schema) if isinstance(raw_schema, Mapping) else None
         return entry, schema_summary
 
+    def mcp_profile_contracts(self, profile: Mapping[str, Any]) -> Dict[str, Any]:
+        """Only contract expectations for this profile. This is not runtime evidence."""
+        checks = {
+            PERSONA_MARKET_DATA_SNAPSHOT_TOOL: (MARKET_DATA_REQUIRED_LICENSED_SCOPES, self.config.market_data_connector_enabled),
+            PERSONA_QUANT_DIAGNOSTICS_TOOL: (QUANT_DIAGNOSTICS_REQUIRED_SCOPES, self.config.research_worker_mcp_enabled),
+            PERSONA_RESEARCH_BACKTEST_TOOL: (RESEARCH_BACKTEST_REQUIRED_SCOPES, self.config.research_backtest_connector_enabled),
+            PERSONA_PRICING_ANALYTICS_TOOL: (PRICING_ANALYTICS_REQUIRED_SCOPES, self.config.quantlib_pricing_connector_enabled),
+        }
+        result = {}
+        for name in profile.get("pantheon_tool_grants") or {}:
+            if name not in checks:
+                continue
+            server, version, digest = MCP_CONTRACTS[name]
+            scopes, enabled = checks[name]
+            result[name] = {
+                "server_id": server, "tool_version": version, "schema_digest": digest,
+                "required_any_scope": sorted(scopes), "prohibited_scopes": sorted(MARKET_DATA_PROHIBITED_SCOPES),
+                "connector_enabled": self.config.enabled and enabled and self._mcp_configured[name],
+            }
+        return result
+
+    def _mcp_snapshot_entry(
+        self, tool: str, gw: Mapping[str, Any], registrations: list, *,
+        agent: Mapping[str, Any], owner: Mapping[str, Any], run: Mapping[str, Any],
+    ) -> Dict[str, Any]:
+        """Join session visibility, registration and live authority. Never fill identity from pins."""
+        if run.get("purpose") != PURPOSE_DAILY_CYCLE:
+            raise BrokerRefusal(403, "tool_not_allowed_for_purpose")
+        if os.getenv("PANTHEON_PERSONA_TOOL_GRANTS_KILL_SWITCH", "").strip().lower() in {"1", "true", "yes", "on"}:
+            raise BrokerRefusal(403, "capability_grant_kill_switch")
+        if owner.get("snapshot_id") != run.get("snapshot_id"):
+            raise BrokerRefusal(403, "owner_snapshot_id_mismatch")
+        self._verify_daily_cycle_owner_payload(
+            owner["persona_id"], owner, expected_snapshot_id=run["snapshot_id"], required_tool=tool)
+        pins = owner.get("tool_pins")
+        pin = pins.get(tool) if isinstance(pins, Mapping) else None
+        if not isinstance(pin, Mapping) or not pin.get("governance_decision_id"):
+            raise BrokerRefusal(403, "grant_pin_missing")
+        if pin["governance_decision_id"] in (owner.get("revoked_decisions") or []):
+            raise BrokerRefusal(403, "capability_access_revoked")
+        verify = {
+            PERSONA_MARKET_DATA_SNAPSHOT_TOOL: self._verify_market_data_grant,
+            PERSONA_QUANT_DIAGNOSTICS_TOOL: self._verify_research_worker_grant,
+            PERSONA_RESEARCH_BACKTEST_TOOL: self._verify_research_backtest_grant,
+            PERSONA_PRICING_ANALYTICS_TOOL: self._verify_pricing_analytics_grant,
+        }[tool]
+        verify(owner["persona_id"], agent=agent, run=run, prefetched_owner_data=owner)
+        if not self._profile_allows(agent["profile"], tool):
+            raise BrokerRefusal(403, "not_in_active_agent_profile")
+        if not agent["pantheon_tool_grants"][tool].get("governance_decision_id"):
+            raise BrokerRefusal(403, "grant_pin_missing")
+        # Snapshot pins can omit data classes. A narrower current grant must also pass.
+        if "active_grants" in owner:
+            active = owner["active_grants"]
+            current = active.get(tool) if isinstance(active, Mapping) else None
+            if not isinstance(current, Mapping):
+                raise BrokerRefusal(403, "grant_pin_missing")
+            verify(owner["persona_id"], agent=agent, run=run,
+                   prefetched_owner_data={**owner, "tool_pins": {tool: current}})
+        if not gw:
+            raise BrokerRefusal(403, "absent_from_gateway_catalog")
+        if gw.get("source") != "mcp" or gw.get("ambiguous"):
+            raise BrokerRefusal(403, "server_identity_mismatch")
+        server, version, digest = MCP_CONTRACTS[tool]
+        if gw.get("server_id") != "bundle-mcp":
+            # A future full-fidelity catalog can supply the complete identity directly.
+            if gw.get("server_id") != server or gw.get("plugin_id") not in (None, "", server):
+                raise BrokerRefusal(403, "server_identity_mismatch")
+            if gw.get("schema") is not None and _schema_digest(gw["schema"]) != digest:
+                raise BrokerRefusal(403, "schema_digest_mismatch")
+            return dict(gw)
+        if (gw.get("plugin_id") != "bundle-mcp" or gw.get("name") != MCP_PUBLISHED_NAMES[tool]
+                or gw.get("registered_server") != server):
+            raise BrokerRefusal(403, "runtime_identity_unverified")
+        if tool == PERSONA_QUANT_DIAGNOSTICS_TOOL:
+            descriptor = self.research_worker_descriptor()
+            if not descriptor:
+                raise BrokerRefusal(403, "runtime_identity_unverified")
+            meta = descriptor["_meta"]
+            observed = {"server_id": meta["server_id"], "version": meta["tool_version"],
+                        "schema_digest": meta["schema_digest"], "parameters": descriptor["inputSchema"]}
+            provenance = "research_worker_tools_list"
+        else:
+            matches = [r for r in registrations if isinstance(r, Mapping) and r.get("name") == tool]
+            if len(matches) != 1:
+                raise BrokerRefusal(403, "runtime_identity_unverified")
+            observed = matches[0]
+            provenance = "gateway_mcp_registration"
+        if observed.get("server_id") != server:
+            raise BrokerRefusal(403, "server_identity_mismatch")
+        if observed.get("version") != version or gw.get("version") not in (None, "", "unknown", version):
+            raise BrokerRefusal(403, "tool_version_mismatch")
+        schema = observed.get("parameters")
+        if (not isinstance(schema, dict) or observed.get("schema_digest") != digest
+                or gw.get("schema_digest") not in (None, "", "unknown", digest)
+                or gw.get("schema", schema) != schema):
+            raise BrokerRefusal(403, "schema_digest_mismatch")
+        if tool == PERSONA_RESEARCH_BACKTEST_TOOL:
+            # P2-C canonicalizes integral bounds of number schemas as floats.
+            def normalize(value):
+                if isinstance(value, list):
+                    return [normalize(v) for v in value]
+                if not isinstance(value, dict):
+                    return value
+                return {k: float(v) if (value.get("type") == "number" and type(v) is int
+                                        and k in ("minimum", "maximum", "exclusiveMinimum", "exclusiveMaximum"))
+                        else normalize(v) for k, v in value.items()}
+
+            schema = normalize(schema)
+        if _schema_digest(schema) != observed["schema_digest"]:
+            raise BrokerRefusal(403, "schema_digest_mismatch")
+        return {**gw, "server_id": observed["server_id"], "version": observed["version"],
+                "schema_digest": observed["schema_digest"], "schema": schema, "schema_provenance": provenance}
+
     def _capability_snapshot(
         self,
         params: Dict[str, Any],
@@ -8200,7 +8377,11 @@ class PersonaToolBroker:
                                     gateway_tools[name] = {"name": name}
                             elif isinstance(item, Mapping):
                                 name = str(item.get("name") or item.get("id") or "").strip()
+                                # The name only selects a candidate. Check its source separately.
+                                name = MCP_CANONICAL_NAMES.get(name, name)
                                 if name and not _is_forbidden_capability(name, str(item.get("side_effects") or "")):
+                                    if name in MCP_CONTRACTS and name in gateway_tools:
+                                        item = {"ambiguous": True}
                                     gateway_tools[name] = item
             except GatewayCatalogError as exc:
                 gateway_status = "unavailable"
@@ -8209,10 +8390,12 @@ class PersonaToolBroker:
                 gateway_status = "unavailable"
                 degraded_reasons.append(f"gateway_catalog_unavailable:{type(exc).__name__}")
 
+        registrations = []
         # 2b. Reconcile verified host-authenticated plugin runtime metadata with tools.effective.
         # Only attests tools owned by pantheon-persona-tools (source=="plugin", plugin_id==PLUGIN_ID)
         # whose post-normalization schema was directly observed on this exact (agent, session, run).
-        # Core/MCP entries and any unverified/stale/split-version metadata stay unknown (fail closed).
+        # MCP registrations are a separate evidence channel, never plugin tools.
+        # They must additionally match a live governed launch and the Broker contract.
         if gateway_status == "ok" and (hook_runtime is not None or call_runtime is not None):
             now_ts = self._clock()
             verified_hook, hook_err = _validate_plugin_runtime(
@@ -8246,6 +8429,12 @@ class PersonaToolBroker:
                 ):
                     degraded_reasons.append("plugin_runtime_version_mismatch")
                 else:
+                    # Separate from plugin tools. Only a fresh, same-version hook +
+                    # single-use factory call can supply the registration evidence.
+                    if verified_call is not None and run_id:
+                        rows = call_runtime.get("mcp_registrations")
+                        if isinstance(rows, list) and len(rows) <= len(MCP_CONTRACTS):
+                            registrations = rows
                     for tool_name, gw_entry in list(gateway_tools.items()):
                         if tool_name not in PERSONA_PLUGIN_BROKERED_TOOLS:
                             continue
@@ -8357,6 +8546,24 @@ class PersonaToolBroker:
             owner_set = {t for t in owner_tools if not _is_forbidden_capability(t)}
             candidates = sorted(owner_set & purpose_allowed)
             for tool_name in candidates:
+                if tool_name in MCP_CONTRACTS:
+                    try:
+                        gateway_tools[tool_name] = self._mcp_snapshot_entry(
+                            tool_name, gateway_tools.get(tool_name, {}), registrations,
+                            agent=agent, owner=owner_data, run=run)
+                        if not self._mcp_configured[tool_name]:
+                            reason = ("market_data_source_unconfigured" if tool_name == PERSONA_MARKET_DATA_SNAPSHOT_TOOL
+                                      else "research_compute_service_unconfigured")
+                            raise BrokerRefusal(503, reason)
+                    except BrokerRefusal as exc:
+                        entry, summary = self._build_tool_entry(
+                            tool_name, category="unknown_or_degraded", invocable=False, discoverable=True,
+                            availability_status="degraded", reason=exc.reason, run_ref=str(run["run_ref"]),
+                            gateway_entry=gateway_tools.get(tool_name) if exc.status_code == 503 else None)
+                        unknown_items.append(entry)
+                        _index_schema(entry, summary)
+                        degraded_reasons.append(f"{exc.reason}:{tool_name}")
+                        continue
                 if tool_name not in profile_allowed:
                     entry, summary = self._build_tool_entry(
                         tool_name,

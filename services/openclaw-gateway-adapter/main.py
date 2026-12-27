@@ -137,6 +137,11 @@ from integrations.openclaw.persona_agent_sync import (
     assert_persona_agent_tool_profile,
     assert_persona_research_readonly_tool_profile,
     GOVERNED_MCP_SERVERS,
+    MCP_CANONICAL_NAMES,
+    MCP_TOOL_SERVERS,
+    MCP_BROKER_REFS,
+    build_governed_mcp_server_entry,
+    checked_mcp_servers,
     deny_all_agent_violations,
     desired_agent_spec,
     ensure_governed_mcp_servers,
@@ -2297,6 +2302,11 @@ def _extract_runtime_tool_records(
             by_name[name] = rec
         else:
             existing = by_name[name]
+            if name in MCP_CANONICAL_NAMES or name in MCP_TOOL_SERVERS:
+                # Never assemble a single identity out of conflicting or partial rows.
+                if existing != rec:
+                    existing["ambiguous"] = True
+                return
             for field in ("server_id", "version", "schema_digest", "source"):
                 if existing.get(field) in ("", "unknown") and rec.get(field) not in ("", "unknown"):
                     existing[field] = rec[field]
@@ -2543,6 +2553,32 @@ def _persona_gateway_ws_batch_call(
     return parsed
 
 
+def _registered_mcp_server(config: dict, tool: str) -> Optional[str]:
+    """Verify the stdio launch in the same Gateway's config.get, without exposing env."""
+    mcp = config.get("mcp")
+    servers = mcp.get("servers") if isinstance(mcp, dict) else None
+    if not isinstance(servers, dict):
+        return None
+    server = MCP_TOOL_SERVERS[tool]
+    entry = servers.get(server)
+    flags = entry.get("env") if isinstance(entry, dict) else None
+    if not isinstance(flags, dict):
+        return None
+    # The bundle truncates server names. A colliding registration invalidates this join.
+    if any(key != server and re.sub(r"[^A-Za-z0-9_-]", "-", key.strip())[:30].lower() == server[:30]
+           for key in servers):
+        return None
+    expected = build_governed_mcp_server_entry(server, flags)
+    spec = GOVERNED_MCP_SERVERS[server]
+    if (flags.get(spec["owner_approval_env"]) != "true"
+            or not any(flags.get(flag) == "true" for flag in spec["activation_envs"])
+            or set(flags) != set(expected["env"])
+            or any(flags.get(k) not in (v, "__OPENCLAW_REDACTED__") for k, v in MCP_BROKER_REFS.items())
+            or {**entry, "env": expected["env"]} != expected):
+        return None
+    return server
+
+
 def _persona_gateway_catalog_get(agent_id: str, *, session_key: str = "") -> Dict[str, Any]:
     """Read live Gateway effective tool catalog via authenticated OpenClaw 2026.7.1 RPCs.
 
@@ -2558,8 +2594,8 @@ def _persona_gateway_catalog_get(agent_id: str, *, session_key: str = "") -> Dic
     `version`. Those fields intentionally remain `"unknown"` here (never synthesized from
     adapter constants or masked via a dead `tools.catalog` enrichment call). Preserving genuine
     `source` and `plugin_id` lets `PersonaToolBroker` merge verified session-bound runtime
-    metadata strictly for `pantheon-persona-tools` plugin entries while keeping core/MCP and
-    any unverified entries fail-closed as `"unknown"` (`runtime_identity_unverified`).
+    metadata for `pantheon-persona-tools`. Bundle MCP rows also require a checked stdio
+    registration and independent tools/list evidence. Unverified identities remain unknown.
 
     In production, all three read-only RPCs are multiplexed over a single authenticated
     Gateway WS session (`_persona_gateway_ws_batch_call`, `operator.read` scope) so cold
@@ -2711,6 +2747,11 @@ def _persona_gateway_catalog_get(agent_id: str, *, session_key: str = "") -> Dic
             "version": rec["version"],
             "source": rec["source"],
         }
+        if rec.get("ambiguous"):
+            item_out["ambiguous"] = True
+        canonical = MCP_CANONICAL_NAMES.get(tool_name)
+        if canonical and rec["source"] == "mcp" and plugin_id == "bundle-mcp":
+            item_out["registered_server"] = _registered_mcp_server(config, canonical)
         if plugin_id:
             item_out["plugin_id"] = plugin_id
         if rec.get("description"):
@@ -2738,6 +2779,17 @@ _PERSONA_TOOL_BROKER = PersonaToolBroker(
     gateway_catalog_get=_persona_gateway_catalog_get,
 )
 _PERSONA_TOOLS_INTERNAL_PREFIX = "/internal/persona-tools/v1"
+
+
+@app.post(f"{_PERSONA_TOOLS_INTERNAL_PREFIX}/research-worker-descriptor", include_in_schema=False)
+def persona_research_worker_descriptor(authorization: Optional[str] = Header(default=None)) -> JSONResponse:
+    """Read-only stdio discovery, restricted to the enabled broker and its single RWG owner."""
+    if not _PERSONA_TOOL_BROKER._authenticated(authorization):
+        return JSONResponse(status_code=403, content={"error": "refused"})
+    if not governed_mcp_activation()["pantheon-research-worker-gateway-mcp"]:
+        return JSONResponse(status_code=404, content={"error": "disabled"})
+    tool = _PERSONA_TOOL_BROKER.research_worker_descriptor()
+    return JSONResponse(status_code=200, content={"tool": tool})
 
 
 @app.post(f"{_PERSONA_TOOLS_INTERNAL_PREFIX}/call")
@@ -3800,6 +3852,17 @@ def _try_direct_gateway_state_read(args: List[str]) -> "Optional[subprocess.Comp
 
 
 def _gateway_state_agent_runner(args: List[str]) -> "subprocess.CompletedProcess[str]":
+    if args == ["openclaw", "config", "get", "mcp.servers", "--json"]:
+        # CLI config get resolves and redacts values. Reconciliation must compare the raw
+        # references and preserve unrelated entries without writing back redaction markers.
+        direct_config = _read_gateway_state_config_direct()
+        mcp = direct_config.get("mcp", {}) if direct_config is not None else None
+        if not isinstance(mcp, dict) or "$include" in mcp:
+            raise RuntimeError("gateway_mcp_raw_config_unavailable")
+        servers = checked_mcp_servers(mcp.get("servers", {}))
+        if "$include" in servers:
+            raise RuntimeError("gateway_mcp_raw_config_unavailable")
+        return subprocess.CompletedProcess(args, 0, json.dumps(servers), "")
     direct = _try_direct_gateway_state_read(args)
     if direct is not None:
         return direct
@@ -4318,6 +4381,11 @@ def _sync_trading_persona_agent(req: OpenClawTradingPersonaEnsureRequest) -> Dic
         "profile_revision": runtime_policy.get("profile_revision") or persona_tool_profile_revision(runtime_policy["tools"]),
         "memory": memory,
     }
+    withheld = report.get("unpublished_mcp", {}).get(spec.persona_id)
+    if withheld:
+        tools = runtime_policy["tools"]
+        out["tool_profile"] = {**tools, "allow": [name for name in tools["allow"] if name not in withheld]}
+        out["unpublished_mcp"] = withheld
     if ensured_child_id:
         out["research_child_agent_id"] = ensured_child_id
     if is_research_readonly:
@@ -4868,7 +4936,7 @@ def reconcile_governed_mcp_servers_once(
         receipt = ensure_governed_mcp_servers(runner or _gateway_state_agent_runner, env=env)
         outcome: Dict[str, Any] = {"status": "ok", "receipt": receipt}
     except Exception as exc:  # noqa: BLE001
-        outcome = {"status": "failed", "error": str(exc)[:300]}
+        outcome = {"status": "failed", "error": type(exc).__name__}
     _governed_mcp_reconcile_state["last"] = outcome
     return outcome
 
@@ -4922,7 +4990,7 @@ def ensure_governed_mcp_servers_http() -> JSONResponse:
         return JSONResponse(
             status_code=503,
             content={"status": "upstream_unavailable", "error_code": "GOVERNED_MCP_ENSURE_FAILED",
-                     "message": str(exc)[:300]},
+                     "message": type(exc).__name__},
         )
     return JSONResponse(status_code=200, content={"status": "ok", "receipt": receipt})
 
@@ -4946,7 +5014,6 @@ def readback_governed_mcp_servers_http() -> JSONResponse:
             direct is not None
             and isinstance(direct_agents, list)
             and not _config_requires_openclaw_cli(direct_agents)
-            and not _config_requires_openclaw_cli(direct_servers)
             and "$include" not in direct["agents"]
             and not (isinstance(direct.get("mcp"), dict) and "$include" in direct["mcp"])
         ):
@@ -4960,11 +5027,12 @@ def readback_governed_mcp_servers_http() -> JSONResponse:
             if agents_proc.returncode != 0:
                 raise RuntimeError("agents_list_unreadable")
             agents = json.loads((agents_proc.stdout or "").strip() or "[]")
+        checked_mcp_servers(servers)
     except Exception as exc:  # noqa: BLE001
         return JSONResponse(
             status_code=503,
             content={"status": "upstream_unavailable", "error_code": "GOVERNED_MCP_READBACK_FAILED",
-                     "message": str(exc)[:300]},
+                     "message": type(exc).__name__},
         )
     servers = servers if isinstance(servers, dict) else {}
     return JSONResponse(status_code=200, content={
@@ -5003,6 +5071,9 @@ def readback_persona_tool_profile_http(persona_id: str) -> JSONResponse:
             status_code=status_code,
             content={"status": "error", "error_code": "TOOL_PROFILE_READBACK_FAILED", "message": msg[:300]},
         )
+    contracts = _PERSONA_TOOL_BROKER.mcp_profile_contracts(profile)
+    if contracts:
+        profile["mcp_contracts"] = contracts
     return JSONResponse(status_code=200, content={"status": "ok", "profile": profile})
 
 
