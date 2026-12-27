@@ -17153,6 +17153,77 @@ class SupervisorCycleLatencyRecoveryTests(unittest.TestCase):
         supervisor.write_status(config, status, source="test-outbox-drain")
         return True
 
+    def _slow_prune_cycles(self, *, during_prune=None, probe_error=False):
+        """Run real planning, queue reservation and health transactions on local state."""
+        from contextlib import ExitStack
+
+        now = datetime(2026, 12, 27, 0, 6, 35, tzinfo=timezone.utc)
+        self.state["delivery_health"]["endpoints"]["codex"]["valid_until"] = now.isoformat()
+        supervisor.record_delivery_health_refresh_authority_consumed(self.config, self.state)
+        self.state_file.write_text(json.dumps(self.state), encoding="utf-8")
+        self.status["tasks"] = [task_fixture()]
+        events = []
+        snapshots = []
+
+        def prune(config, state, **kwargs):
+            nonlocal now
+            events.append("prune")
+            now += timedelta(seconds=313.218)
+            if during_prune:
+                during_prune(config, state)
+            return True
+
+        def probe(config, provider, **kwargs):
+            events.append("probe:" + provider)
+            if common._stable_lock_state()[0]:
+                events.append("lock held")
+            if probe_error:
+                raise OSError("provider unavailable")
+            return {"ready": True, "source": "live", "checked_at": now.isoformat()}
+
+        with ExitStack() as stack:
+            clock = stack.enter_context(mock.patch.object(supervisor, "datetime", wraps=datetime))
+            clock.now.side_effect = lambda tz: now
+            stack.enter_context(mock.patch.object(supervisor.rewrite_provider_health, "_utc_now", lambda: now))
+            stack.enter_context(mock.patch.object(supervisor, "utc_now", lambda: now.isoformat()))
+            for name in (
+                "write_supervisor_pid", "materialize_auto_integrator_unblock_requests",
+                "_run_once_locked", "prune_stale_approvals", "poll_workers",
+                "reconcile_review_requeue_materializations", "process_queue",
+                "drain_assistant_dev_packet_inbox", "continue_or_skip_empty",
+                "prefetch_task_state_projection", "apply_post_dispatch_maintenance",
+                "log_runtime_summary", "persist_complete_cycle_metrics",
+            ):
+                stack.enter_context(mock.patch.object(supervisor, name, return_value=False))
+            for name, kw in (
+                ("inspect_command_runtime_health", {"return_value": {"healthy": True}}),
+                ("load_status", {"return_value": self.status}),
+                ("scan_live_worker_pids_by_agent", {"return_value": {}}),
+                ("probe_provider_auth", {"side_effect": probe}),
+                ("prune_orphan_worktrees", {"side_effect": prune}),
+                ("cleanup_inactive_worker_worktrees", {"side_effect": lambda *a, **k: events.append("cleanup")}),
+                ("refresh_host_storage", {"side_effect": lambda *a: events.append("disk")}),
+                ("_finalize_runtime_cycle_locked", {"side_effect": lambda *a, **k: events.append("finalize")}),
+            ):
+                stack.enter_context(mock.patch.object(supervisor, name, **kw))
+            for _ in range(2):
+                supervisor.run_once(self.config, quiet=True)
+                snapshots.append(supervisor.load_runtime_state_snapshot(self.config))
+        return events, snapshots
+
+    def test_run_once_slow_prune_preserves_next_plan_evidence(self) -> None:
+        events, (first, second) = self._slow_prune_cycles()
+        self.assertEqual(supervisor.queue_events(first), [])
+        self.assertEqual([e["task_id"] for e in supervisor.queue_events(second)], ["TASK-1"],
+                         (events, first["delivery_health"]["endpoints"]["codex"]))
+        self.assertEqual(events, [
+            "prune", "cleanup", "disk", "probe:codex", "finalize",
+            "prune", "cleanup", "disk", "finalize",
+        ])
+        entry = first["delivery_health"]["endpoints"]["codex"]
+        self.assertEqual(entry["observed_at"], "2026-12-27T00:11:48Z")
+        self.assertEqual(entry["valid_until"], "2026-12-27T00:16:48Z")
+
     def test_poll_workers_skips_worktree_cleanup_on_dispatch_critical_path(self) -> None:
         """poll_workers on the pre-plan path must not perform unbounded worktree removal."""
         worker = {
