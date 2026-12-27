@@ -1056,17 +1056,6 @@ def _postmortem_transition_applied(transition: Dict[str, Any]) -> bool:
     return True
 
 
-def _discard_unwritten_delivery(postmortem_id: str, prepared: ReliableOutboxRecord) -> None:
-    """Drop the intent of a refused publish unless a concurrent twin committed the same event."""
-    try:
-        current = store.get_postmortem(postmortem_id)
-        if current is None or current.published_event_id != prepared.event.event_id:
-            outbox_store.discard_prepared(prepared)
-    except Exception:
-        # The intent stays inert: reconciliation only activates a committed event.
-        log.exception("AUDIT: Could not discard unwritten intent for %s", postmortem_id)
-
-
 def reconcile_postmortems_outbox() -> int:
     return reconcile_prepared(outbox_store, transition_applied=_postmortem_transition_applied)
 
@@ -1325,8 +1314,6 @@ def update_status(
             timeline_entry=timeline_entry,
         )
     except IncidentError as exc:
-        if prepared is not None:
-            _discard_unwritten_delivery(postmortem_id, prepared)
         conflict = isinstance(exc, PostmortemTransitionError) or "changed concurrently" in str(exc)
         status_code = 409 if conflict else 400
         raise HTTPException(status_code=status_code, detail=str(exc))

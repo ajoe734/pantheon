@@ -571,23 +571,14 @@ def test_status_refuses_record_changed_after_the_tenant_check(
     assert response.status_code == 409, response.text
     assert "edited concurrently" not in response.text
     assert store.get_postmortem(_PM_ID).to_dict() == concurrent[0]
-    assert [r.to_dict() for r in main.outbox_store.list_all()] == outbox_before
-
-
-@pytest.mark.parametrize("committed_id,discarded", [("event-1", False), ("event-2", True)])
-def test_refused_publish_keeps_the_intent_a_twin_request_committed(monkeypatch, committed_id, discarded):
-    from services.postmortems import main
-
-    dropped: list = []
-    monkeypatch.setattr(
-        main.store, "get_postmortem", lambda _: SimpleNamespace(published_event_id=committed_id)
-    )
-    monkeypatch.setattr(main.outbox_store, "discard_prepared", dropped.append)
-    prepared = SimpleNamespace(event=SimpleNamespace(event_id="event-1"))
-
-    main._discard_unwritten_delivery("pm-1", prepared)
-
-    assert dropped == ([prepared] if discarded else [])
+    if target == "published":
+        # EVO-003 stages the intent before the write and leaves a refused one inert.
+        added = [r for r in main.outbox_store.list_all() if r.to_dict() not in outbox_before]
+        assert [r.delivery_ready for r in added] == [False]
+        main.reconcile_postmortems_outbox()
+        assert main.outbox_store.get(added[0].outbox_id).delivery_ready is False
+    else:
+        assert [r.to_dict() for r in main.outbox_store.list_all()] == outbox_before
 
 
 def test_status_invalid(strict_auth):
