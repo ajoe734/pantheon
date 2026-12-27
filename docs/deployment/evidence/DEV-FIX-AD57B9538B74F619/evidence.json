@@ -234,7 +234,29 @@
       ]
     ]
   },
+  "ci_return": {
+    "pr": 9435,
+    "head": "92a21022bb899467773867904b21064ed611dc90",
+    "run": 52102426445,
+    "attempt": 1,
+    "job": 161125223759,
+    "result": "Test sweep (shard 1) reported 332 passed and 1 failed. The recovery tests passed 5/5 in a separate batch. Service suites was still queued when the failure was observed.",
+    "regression": "Replay a failed Test sweep (shard 1) with Service suites queued. Both dev and the #9399 merge tree identify the failed shard, block integration and issue no dispatch.",
+    "source_recheck": "On 2026-12-27 the exact #9399 head still had one Branch CI workflow_dispatch, run 52053256628 attempt 1, completed with failure. No new dispatch."
+  },
   "residual_findings": [
+    {
+      "source": "https://github.com/ajoe734/pantheon/actions/runs/52102426445/job/161125223759",
+      "test": "scripts/test_dev_tw_market_refresh.py",
+      "observed": "The isolated heavy file reached the 600 s limit. Job 161095060756 on 43696305d74c9b1cae4ed987ef51b8acac30c5d3 ran the same test blob e4c03dd64b6f54b6c3c4d38327c0036cea651881 successfully in 563.4 s (297 passed). The timed-out log does not identify an individual failing test.",
+      "local_replay": {
+        "command": "PYTHONPATH=.orchestrator timeout -k 10 600 python -m pytest -q -p no:cacheprovider -rfE --tb=short scripts/test_dev_tw_market_refresh.py --durations=8",
+        "exit": 124,
+        "result": "Timed out after 600 s with 248 progress dots out of 297 collected. No passing verdict."
+      },
+      "related_pr": "TW-CHIP-REFRESH-NONTRADING-DAY-CATCHUP-20261227 (#9427) changes this file. On its separate head 4c0fa278380e71b7eeaa512021291a68867ac73f, job 161064589044 reported 390 passed in 253.1 s. That change is still in review and is excluded from this branch.",
+      "handoff": "Route the timeout to the RC1 required-check timing class and market-data owner for follow-up with #9427. This PR leaves the market refresh suite and its CI limit unchanged."
+    },
     {
       "source": "https://github.com/ajoe734/pantheon/actions/runs/52053256628/job/160982179274",
       "test": "services/control-plane/bff/tests/test_persona_provisioning_reconcile.py::test_route_and_background_pass_race_to_terminal_write_without_error",
@@ -250,27 +272,31 @@
     "limits": "#9399 remains open. The one-POST replay models the run becoming visible by the next query. The original bridge may retry eligible terminal failures. No claim of exactly-once delivery under delayed GitHub visibility or of live activation."
   },
   "verification": {
-    "base_sha": "c360999c9bb68910d2253e73aa6caecf79ed34cd",
-    "merge_tree": "10099169def5cee95347bde640183e8c8ff4b644",
+    "base_sha": "6b51c652884635a9cc05ae6ebeba24c349dfcffd",
+    "merge_tree": "8f1e743e4abc6162eec9ac98307f070928fe2d6f",
     "method": "Use git merge-tree --write-tree with base_sha and branch_ci.runs[0].head_sha, git archive the resulting .orchestrator, scripts, .github and pyproject.toml into an isolated directory, then copy only the new test into .orchestrator. Execute with the provisioned Python from each root. FakeRunner simulates GitHub with the real planner, approval gate, candidate selection, integration and receipt checks.",
     "dev": {
       "command": "python -m pytest -q .orchestrator/test_approved_unreported_checks_dispatch.py .orchestrator/test_dispatch_policy.py .orchestrator/test_supervisor.py::SharedPlannerContractTests::test_planner_and_freshness_agree_across_integration_receipt_states scripts/git/test_auto_integrator.py scripts/git/test_github_review_bridge.py --tb=short",
-      "passed": 354,
+      "passed": 355,
       "subtests_passed": 721,
       "exit": 0
     },
     "merge_tree_replay": {
       "command": "python -m pytest -q .orchestrator/test_approved_unreported_checks_dispatch.py --tb=short -v",
-      "passed": 7,
+      "passed": 8,
       "exit": 0
     },
     "merge_tree_related": {
       "command": "python -m pytest -q .orchestrator/test_approved_unreported_checks_dispatch.py scripts/git/test_auto_integrator.py::FullCiPostApprovalDispatchTests scripts/git/test_github_review_bridge.py -k 'approved_unreported_checks_dispatch or FullCiPostApprovalDispatchTests or full_ci or branch_ci' --tb=short",
-      "passed": 28,
+      "passed": 29,
       "subtests_passed": 74,
       "deselected": 79,
       "exit": 0
     },
-    "controls": "Queued and running checks wait. With split CI, HTTP 503 and an existing successful run suppress dispatch. Service suites failure blocks. A stale receipt keeps integration eligible. Only the matching receipt releases owner closeout and removes the candidate."
+    "additional_checks": [
+      "python scripts/ci_test_inventory.py check (exit 0)",
+      "python -m pytest -q tests/test_pytest_import_isolation.py --tb=short (14 passed, 4 warnings, exit 0)"
+    ],
+    "controls": "Queued and running checks wait. With split CI, HTTP 503 and an existing successful run suppress dispatch. Service suites failure or a failed shard with suites queued blocks. A stale receipt keeps integration eligible. Only the matching receipt releases owner closeout and removes the candidate."
   }
 }
