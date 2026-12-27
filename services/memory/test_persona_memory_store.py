@@ -243,6 +243,104 @@ class TestPersonaMemoryStore(unittest.TestCase):
                 validate_persona_memory_json(make_entry().to_dict())
             self.assertIn("jsonschema is required", str(ctx.exception))
 
+    def test_list_and_retrieve_read_only_filters_expired_without_mutation(self) -> None:
+        import unittest.mock
+        from services.memory import hindsight_index as hs
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            path = Path(tmpdir) / "persona-ro.json"
+            store = PersonaMemoryStore(path=path)
+            active = make_entry(
+                memory_id="pmem-ro-active",
+                source_event_id="PM-ro-1",
+                expires_at="2099-01-01T00:00:00Z",
+                reuse_count=3,
+            )
+            expired = make_entry(
+                memory_id="pmem-ro-expired",
+                source_event_id="PM-ro-2",
+                expires_at="2025-01-01T00:00:00Z",
+                reuse_count=1,
+            )
+            archived = make_entry(
+                memory_id="pmem-ro-archived",
+                source_event_id="PM-ro-3",
+                archived_at="2026-01-02T00:00:00Z",
+                archived_reason="manual_archive",
+                reuse_count=2,
+            )
+            for item in (active, expired, archived):
+                store.create(item)
+            raw_before = path.read_bytes()
+            dict_before = {e.memory_id: e.to_dict() for e in store.list(active_only=False)}
+
+            with (
+                unittest.mock.patch.object(store, "archive_expired", wraps=store.archive_expired) as arch_spy,
+                unittest.mock.patch.object(store, "_save", wraps=store._save) as save_spy,
+                unittest.mock.patch.object(hs, "schedule_mirror") as mirror_spy,
+            ):
+                listed = store.list(active_only=True, read_only=True)
+                hits = store.retrieve(persona_id="persona-alpha", query="momentum", read_only=True)
+
+            self.assertEqual([e.memory_id for e in listed], [active.memory_id])
+            self.assertEqual([h.entry.memory_id for h in hits], [active.memory_id])
+            arch_spy.assert_not_called()
+            save_spy.assert_not_called()
+            mirror_spy.assert_not_called()
+            self.assertEqual(path.read_bytes(), raw_before)
+            dict_after = {e.memory_id: e.to_dict() for e in store.list(active_only=False)}
+            self.assertEqual(dict_after, dict_before)
+            self.assertIsNone(store.require(expired.memory_id).archived_at)
+
+            # Default read_only=False still archives expired entries.
+            default_listed = store.list(active_only=True)
+            self.assertEqual([e.memory_id for e in default_listed], [active.memory_id])
+            self.assertEqual(store.require(expired.memory_id).archived_reason, "retention_ttl_expired")
+            self.assertNotEqual(path.read_bytes(), raw_before)
+
+    def test_postgres_persona_store_list_and_retrieve_read_only_performs_no_writes(self) -> None:
+        from services.memory.persona_memory_store import PostgresPersonaMemoryStore
+
+        active = make_entry(
+            memory_id="pmem-pg-active",
+            source_event_id="PM-pg-1",
+            expires_at="2099-01-01T00:00:00Z",
+        )
+        expired = make_entry(
+            memory_id="pmem-pg-expired",
+            source_event_id="PM-pg-2",
+            expires_at="2025-01-01T00:00:00Z",
+        )
+        rows = [active.to_dict(), expired.to_dict()]
+
+        class _StubRecords:
+            def __init__(self) -> None:
+                self.writes = 0
+
+            def list_all(self):
+                return [dict(r) for r in rows]
+
+            def put(self, *_a, **_k):
+                self.writes += 1
+
+            def compare_and_set(self, *_a, **_k):
+                self.writes += 1
+                return True, None
+
+        stub = _StubRecords()
+        pg_store = PostgresPersonaMemoryStore.__new__(PostgresPersonaMemoryStore)
+        PersonaMemoryStore.__init__(pg_store, path=None)
+        pg_store._records = stub
+        pg_store._refresh_from_postgres()
+
+        self.assertEqual([e.memory_id for e in pg_store.list(active_only=True, read_only=True)], [active.memory_id])
+        self.assertEqual(
+            [h.entry.memory_id for h in pg_store.retrieve(persona_id="persona-alpha", query="momentum", read_only=True)],
+            [active.memory_id],
+        )
+        self.assertEqual(stub.writes, 0)
+        self.assertIsNone(pg_store.require(expired.memory_id).archived_at)
+
 
 if __name__ == "__main__":
     unittest.main()

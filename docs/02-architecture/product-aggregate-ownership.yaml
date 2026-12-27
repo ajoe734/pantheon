@@ -1180,6 +1180,17 @@ mutation_routes:
   readback_projection: management_incident_projection
   legacy_path: null
   legacy_removal_wave: null
+- route: POST /api/v1/postmortems/{param}/status
+  command: update_postmortem_status
+  router: postmortems
+  application_owner: incident_application
+  store_owner: incident_store
+  table_or_stream: incident.postmortems
+  outbox_subject: postmortem.published
+  idempotency_scope: postmortem_id
+  readback_projection: management_incident_projection
+  legacy_path: null
+  legacy_removal_wave: null
 - route: POST /bff/incidents/{param}/append-postmortem
   command: sem_final_generic_id_command_alias
   router: incidents

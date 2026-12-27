@@ -14,6 +14,7 @@ from pathlib import Path
 import httpx
 import pytest
 
+from services.runtime_auth_inbound import encode_jwt_hs256
 from services.incident.incident import IncidentCase, IncidentStore
 
 
@@ -23,6 +24,30 @@ pytestmark = pytest.mark.skipif(
     importlib.util.find_spec("uvicorn") is None,
     reason="real HTTP chain requires the uvicorn service runtime dependency",
 )
+
+
+_PM_TENANT = "pantheon-default"
+_PM_JWT_SECRET = "synthetic-postmortem-test-secret-0123456789"
+
+
+def _reviewer_headers():
+    now = int(time.time())
+    token = encode_jwt_hs256(
+        {"sub": "synthetic-approver", "roles": ["approver"], "tenant_id": _PM_TENANT,
+         "iat": now, "exp": now + 3600},
+        secret=_PM_JWT_SECRET,
+    )
+    return {"Authorization": f"Bearer {token}", "X-Tenant-Id": _PM_TENANT}
+
+
+def _publish(client, url, **extra):
+    """Walk draft -> review -> approved -> published as a verified reviewer.
+
+    Steps already taken are refused as out of order, so replays publish again.
+    """
+    for status in ("review", "approved"):
+        client.post(url, json={"status": status}, headers=_reviewer_headers())
+    return client.post(url, json={"status": "published", **extra}, headers=_reviewer_headers())
 
 
 def _free_port() -> int:
@@ -211,7 +236,11 @@ def test_real_http_resolve_publish_and_replay_chain(tmp_path):
                 postmortem_port,
                 env,
                 # Legacy anonymous-read chain: opt in for the Postmortems subprocess only.
-                extra_env={"POSTMORTEMS_READ_AUTH": "legacy_anonymous"},
+                extra_env={
+                    "POSTMORTEMS_READ_AUTH": "legacy_anonymous",
+                    "POSTMORTEMS_DEFAULT_TENANT_ID": _PM_TENANT,
+                    "PANTHEON_POSTMORTEMS_JWT_SECRET": _PM_JWT_SECRET,
+                },
             )
         )
         processes.append(
@@ -242,10 +271,7 @@ def test_real_http_resolve_publish_and_replay_chain(tmp_path):
         )
         assert first_replay.status_code == 200, first_replay.text
 
-        published = client.post(
-            f"http://127.0.0.1:{postmortem_port}/api/postmortems/{postmortem_id}/status",
-            json={"status": "published"},
-        )
+        published = _publish(client, f"http://127.0.0.1:{postmortem_port}/api/postmortems/{postmortem_id}/status")
         assert published.status_code == 200, published.text
 
         proposals = _wait_for_items(

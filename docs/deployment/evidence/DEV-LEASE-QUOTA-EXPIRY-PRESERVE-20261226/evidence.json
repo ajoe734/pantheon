@@ -1,0 +1,90 @@
+{
+  "task_id": "DEV-LEASE-QUOTA-EXPIRY-PRESERVE-20261226",
+  "owner": "Codex2",
+  "reviewer": "Antigravity2",
+  "problem_register": "RC1 WP1.3 transient GitHub API, follow-up to DEV-LEASE-HEARTBEAT-QUOTA-WAIT-20261208",
+  "observed": {
+    "source": "https://github.com/ajoe734/pantheon/actions/runs/52003185391/job/160788021357",
+    "date_utc": "2026-12-26",
+    "controller": "40b2926c4ef34a780e0cd4ff761de9966fdc1829",
+    "cli_sha256": "dacba81b70b9197da85f678c7df73b1307c4c11c6d7b8526a4c0542bc4a8dd43",
+    "owner": "pantheon:ajoe734/pantheon:52003185391:1",
+    "lease_id": "40a91c64-30d6-4b31-a5fd-18b6ab14e949",
+    "verified_reads": [
+      {
+        "logged": "20:39:25Z",
+        "heartbeatAt": "20:38:30Z",
+        "expiresAt": "20:43:30Z"
+      },
+      {
+        "logged": "20:39:55Z",
+        "heartbeatAt": "20:39:31Z",
+        "expiresAt": "20:51:12Z"
+      },
+      {
+        "logged": "20:40:56Z",
+        "heartbeatAt": "20:40:33Z",
+        "expiresAt": "20:45:33Z"
+      },
+      {
+        "logged": "20:41:56Z",
+        "heartbeatAt": "20:41:35Z",
+        "expiresAt": "20:46:35Z"
+      }
+    ],
+    "verify_error": "20:42:26Z GitHub API 403 API rate limit exceeded. Verification stopped.",
+    "compensation": "At 20:42:29Z the separate rollback owner's acquire logged primary quota reset at 20:49:12Z. Its replacement lease was acquired at 20:49:13Z."
+  },
+  "offline_replay": {
+    "command": "python3 -m pytest -q scripts/test_dev_environment_lease.py -k 52003185391 --tb=short",
+    "inputs": "Model remaining counts of 1499, 1501 and 1501 around a floor of 1500. Infer 20:49:12Z for the verify 403 from 20:51:12Z minus the 120s buffer. Only the separate rollback log directly reports that reset. Model jitter of 2s.",
+    "before": "With the pinned CLI bytes, the test failed at 20:40:33Z and 20:41:35Z with expiries of 20:45:33Z and 20:46:35Z. The verify call raised GitHubRateLimitError instead of waiting beyond the shortened lease.",
+    "after": "Both renewals retain 20:51:12Z. The 408s simulated wait ends at 20:49:14Z, before the 20:50:42Z safety deadline. Verification reads the lease again, uses the fresh blob SHA for CAS and advances expiry to 20:54:14Z.",
+    "boundaries": "Both CAS paths use the unexpired remote lease after identity validation. Tests cover a conflicting local expiry, a remote expiry at server time, a retained later expiry, normal TTL advancement and the 3600s cap. Existing tests reject changed identity, stale heartbeats, resets inside the 30s margin or later, plain 401/403 and lost CAS."
+  },
+  "immutable_controller": {
+    "commit": "6619ff9c08273afc72fbf1984106b488ba9b2741",
+    "cli_sha256": "81dcaf21c3c0751aed5569ce172e2956c5717a625717f5513df22c04ea8f35c6",
+    "unchanged_wrapper_sha256": "cd7a574a3690ccc9c3bd58798ca0d7408c79fd30ab42bdfdb1428e7f95c80eb9",
+    "unchanged_compensator_sha256": "aac86a0b01e41ee29186d506b5c7bffd608a0ed1fb92000d852f6ab87f8cf3e0",
+    "integration": "Use MERGE to keep the controller commit reachable. Five workflows and four test files change only existing pins. The two CLI assertions in test_nonprod_dev_artifact_workflow.py remain on lines 57 and 820."
+  },
+  "runtime_budget": {
+    "cadence": "Existing Dev heartbeat every 60s while held, plus existing post-quota renewal when required.",
+    "count_and_size": "One current lease JSON per resource. The same CAS PUT replaces one fixed-width UTC expiry. No additional requests, fields, files or bytes per renewal.",
+    "additional_daily_bytes": 0,
+    "cap_and_cleanup": "Normal TTL 300s, maximum 3600s from renewal. Release still checks identity and deletes by blob SHA. If the owner dies the retained expiry can delay takeover until that absolute time. No new schedule, writer, retention or cleanup."
+  },
+  "hosted": "Offline verification only. No deployment, active lease change or hosted fault injection. Use the next normal exact Dev release, manifest, steady-service checks and deterministic guard evidence for hosted assessment.",
+  "validation": [
+    {
+      "command": "python3 -m pytest -q --tb=short scripts/test_dev_environment_lease.py scripts/test_dev_environment_lease_guard.py scripts/test_dev_environment_lease_deploy_contract.py scripts/test_compensate_cross_repo_release_rate_limit.py scripts/test_compensation_restores_steady_services.py scripts/test_dev_artifact_compensation_evidence.py scripts/test_nonprod_deploy_pair_contract_precheck.py",
+      "result": "Exit 0 on rerun with a 1200s limit, 551 passed and 90 subtests passed. The first 360s attempt exited 124 and is excluded."
+    },
+    {
+      "command": "python3 -m pytest -q --tb=short scripts/test_dev_tw_market_refresh.py -k lease",
+      "result": "Exit 0, 72 passed and 225 deselected. An exploratory batch including unrelated market refresh tests reached its 1200s limit and is excluded."
+    },
+    {
+      "command": "python3 -m pytest -q -rs --tb=short scripts/test_agora_workshop_restart_persistence_smoke.py scripts/test_cross_repo_release_controller.py scripts/test_deploy_nonprod_artifact_restore.py scripts/test_deploy_nonprod_bootstrap_contract.py scripts/test_dev_finmind_broker_backfill_workflow.py scripts/test_dev_paper_diagnostics_failure_path.py scripts/test_dev_storage_budget_workflow.py scripts/test_dev_tw_market_refresh_workflow.py scripts/test_nonprod_dev_artifact_workflow.py scripts/test_probe_agora_hosted_service_journey.py scripts/test_run_agora_viz_v23_hosted_proof.py services/trade_journey/test_lifecycle_projector_compose.py",
+      "result": "Exit 1, 978 passed, 3 skipped, one BFF readiness import failed without a PostgreSQL DSN. The two database bootstrap skips and one real frontend checkout skip are excluded. See the separate database reruns."
+    },
+    {
+      "command": "python3 -m pytest -q -rs --disable-warnings --tb=short scripts/test_deploy_nonprod_bootstrap_contract.py services/trade_journey/test_lifecycle_projector_compose.py",
+      "result": "Exit 1 with isolated PostgreSQL 16 and CI rankings setup. 75 passed including BFF readiness, two setup errors in the existing bootstrap fixture. Both test bodies passed in a separate diagnostic using the upstream fixture generator, which does not count as pytest success."
+    },
+    {
+      "command": "python3 -m pytest -q -rs --disable-warnings --tb=short services/trade_journey/test_lifecycle_projector_compose.py scripts/test_dev_environment_lease.py scripts/test_dev_environment_lease_deploy_contract.py::test_controller_checksums_match_pinned_controller_files scripts/test_dev_environment_lease_deploy_contract.py::test_compensation_launcher_matches_pinned_and_working_bytes scripts/test_dev_environment_lease_deploy_contract.py::test_compensation_and_other_lease_callers_use_the_repaired_controller scripts/test_dev_tw_market_refresh_workflow.py::test_lease_step_uses_job_token_no_new_secret_and_isolates_token_from_pinned_lease_cli scripts/test_dev_tw_market_refresh_workflow.py::test_workflow_runs_under_dev_environment_lease scripts/test_dev_finmind_broker_backfill_workflow.py::test_workflow_uses_pinned_direct_ssh_and_dev_environment_lease scripts/test_nonprod_dev_artifact_workflow.py::test_workflow_change_leaves_the_lease_controller_pins_and_checksums_intact scripts/test_nonprod_dev_artifact_workflow.py::test_baseline_is_guarded_and_uploaded_before_candidate_mutation",
+      "result": "Exit 0, 88 passed and 90 subtests passed. Disposable PostgreSQL 16 with rankings.rankings initialized by PostgresJsonOwnerStore per branch-ci.yml. Both disposable database containers were stopped after their respective runs."
+    },
+    {
+      "command": "python3 -m pytest -q -rs --tb=short scripts/test_dev_finmind_broker_backfill_workflow.py scripts/test_dev_tw_market_refresh_workflow.py scripts/test_nonprod_dev_artifact_workflow.py",
+      "result": "Exit 0, 301 passed across all three workflow test modules."
+    }
+  ],
+  "residual_findings": [
+    "RC1 compensation contract tests in scripts/test_dev_environment_lease_deploy_contract.py use signal.SIGTERM and signal.SIGKILL in cleanup without importing signal in the test module. The broad exception handlers hid the error. Two mock heartbeat processes survived the successful rerun and were stopped after confirming their fixture paths and PIDs.",
+    "scripts/test_deploy_nonprod_bootstrap_contract.py directly invokes the decorated fresh_bootstrap_database fixture from services/trade_journey/test_projection_migration.py when TEST_DATABASE_ADMIN_URL is set. Pytest rejects setup of both migration cases. Neither test reaches the lease controller.",
+    "The optional Agora real-frontend fixture required a configured execute-plans checkout with node_modules, unavailable here."
+  ]
+}

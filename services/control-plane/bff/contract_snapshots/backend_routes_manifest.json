@@ -3,7 +3,7 @@
     "snapshot_date": "2026-12-08",
     "source": "services/control-plane/bff/main.py",
     "generator": "scripts/bff_route_manifest_backend.py",
-    "total_routes": 729,
+    "total_routes": 730,
     "status_values": [
       "implemented",
       "alias",
@@ -1911,6 +1911,12 @@
     {
       "method": "POST",
       "path": "/api/v1/personas/{param}/strategy-matches/{param}/actions",
+      "family": "api-v1",
+      "status": "implemented"
+    },
+    {
+      "method": "POST",
+      "path": "/api/v1/postmortems/{param}/status",
       "family": "api-v1",
       "status": "implemented"
     },
