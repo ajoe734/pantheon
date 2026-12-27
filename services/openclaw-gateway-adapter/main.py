@@ -137,6 +137,10 @@ from integrations.openclaw.persona_agent_sync import (
     assert_persona_agent_tool_profile,
     assert_persona_research_readonly_tool_profile,
     GOVERNED_MCP_SERVERS,
+    MCP_CANONICAL_NAMES,
+    MCP_TOOL_SERVERS,
+    MCP_BROKER_REFS,
+    build_governed_mcp_server_entry,
     checked_mcp_servers,
     deny_all_agent_violations,
     desired_agent_spec,
@@ -2298,6 +2302,11 @@ def _extract_runtime_tool_records(
             by_name[name] = rec
         else:
             existing = by_name[name]
+            if name in MCP_CANONICAL_NAMES or name in MCP_TOOL_SERVERS:
+                # Never assemble a single identity out of conflicting or partial rows.
+                if existing != rec:
+                    existing["ambiguous"] = True
+                return
             for field in ("server_id", "version", "schema_digest", "source"):
                 if existing.get(field) in ("", "unknown") and rec.get(field) not in ("", "unknown"):
                     existing[field] = rec[field]
@@ -2544,6 +2553,32 @@ def _persona_gateway_ws_batch_call(
     return parsed
 
 
+def _registered_mcp_server(config: dict, tool: str) -> Optional[str]:
+    """Verify the stdio launch in the same Gateway's config.get, without exposing env."""
+    mcp = config.get("mcp")
+    servers = mcp.get("servers") if isinstance(mcp, dict) else None
+    if not isinstance(servers, dict):
+        return None
+    server = MCP_TOOL_SERVERS[tool]
+    entry = servers.get(server)
+    flags = entry.get("env") if isinstance(entry, dict) else None
+    if not isinstance(flags, dict):
+        return None
+    # The bundle truncates server names. A colliding registration invalidates this join.
+    if any(key != server and re.sub(r"[^A-Za-z0-9_-]", "-", key.strip())[:30].lower() == server[:30]
+           for key in servers):
+        return None
+    expected = build_governed_mcp_server_entry(server, flags)
+    spec = GOVERNED_MCP_SERVERS[server]
+    if (flags.get(spec["owner_approval_env"]) != "true"
+            or not any(flags.get(flag) == "true" for flag in spec["activation_envs"])
+            or set(flags) != set(expected["env"])
+            or any(flags.get(k) not in (v, "__OPENCLAW_REDACTED__") for k, v in MCP_BROKER_REFS.items())
+            or {**entry, "env": expected["env"]} != expected):
+        return None
+    return server
+
+
 def _persona_gateway_catalog_get(agent_id: str, *, session_key: str = "") -> Dict[str, Any]:
     """Read live Gateway effective tool catalog via authenticated OpenClaw 2026.7.1 RPCs.
 
@@ -2559,8 +2594,8 @@ def _persona_gateway_catalog_get(agent_id: str, *, session_key: str = "") -> Dic
     `version`. Those fields intentionally remain `"unknown"` here (never synthesized from
     adapter constants or masked via a dead `tools.catalog` enrichment call). Preserving genuine
     `source` and `plugin_id` lets `PersonaToolBroker` merge verified session-bound runtime
-    metadata strictly for `pantheon-persona-tools` plugin entries while keeping core/MCP and
-    any unverified entries fail-closed as `"unknown"` (`runtime_identity_unverified`).
+    metadata for `pantheon-persona-tools`. Bundle MCP rows also require a checked stdio
+    registration and independent tools/list evidence. Unverified identities remain unknown.
 
     In production, all three read-only RPCs are multiplexed over a single authenticated
     Gateway WS session (`_persona_gateway_ws_batch_call`, `operator.read` scope) so cold
@@ -2712,6 +2747,11 @@ def _persona_gateway_catalog_get(agent_id: str, *, session_key: str = "") -> Dic
             "version": rec["version"],
             "source": rec["source"],
         }
+        if rec.get("ambiguous"):
+            item_out["ambiguous"] = True
+        canonical = MCP_CANONICAL_NAMES.get(tool_name)
+        if canonical and rec["source"] == "mcp" and plugin_id == "bundle-mcp":
+            item_out["registered_server"] = _registered_mcp_server(config, canonical)
         if plugin_id:
             item_out["plugin_id"] = plugin_id
         if rec.get("description"):
@@ -5031,6 +5071,9 @@ def readback_persona_tool_profile_http(persona_id: str) -> JSONResponse:
             status_code=status_code,
             content={"status": "error", "error_code": "TOOL_PROFILE_READBACK_FAILED", "message": msg[:300]},
         )
+    contracts = _PERSONA_TOOL_BROKER.mcp_profile_contracts(profile)
+    if contracts:
+        profile["mcp_contracts"] = contracts
     return JSONResponse(status_code=200, content={"status": "ok", "profile": profile})
 
 
