@@ -263,9 +263,10 @@ def test_brokered_and_case_file_prompts_guide_capability_snapshot_and_schema_ref
         # P0-C adds native Tool Search, read-only research child delegation, and long-note continuation
         # while still excluding P2 research-engine-specific tool names.
         lower = caps_line.lower()
-        for required_p0c in ("tool_search", "tool_describe", "tool_call", "sessions_spawn", "sessions_yield",
+        for required_p0c in ("tool_search", "tool_describe", "tool_call", "sessions_spawn",
                              "announce", "excerpt_truncated", "continuation_hint"):
             assert required_p0c in lower
+        assert "sessions_yield" not in lower
         for forbidden in ("backtest", "qlib", "finrl"):
             assert forbidden not in lower
         assert open_ticket_id in prompt
@@ -893,3 +894,66 @@ def test_explicit_prompt_projection_keeps_owner_history_summary_and_current_stat
     prompt = rt.build_brokered_cycle_prompt({"persona_id": "p"}, observe, projected=True)
     assert json.loads(prompt.split("Observe:\n", 1)[1]) == original
     assert observe == original
+
+
+def test_brokered_prompt_guides_verified_tool_citations_and_removes_sessions_yield_ambiguity():
+    from services.persona import persona_cycle_controller as cc
+
+    persona = {"persona_id": "persona-6507750312870d03a241", "mandate": "TW equity"}
+    observe = {"pool": {"digest": "d-1"}}
+    case_file = {
+        "case_file_id": "cf-cite-1",
+        "digest": "dig-1",
+        "groups": {"facts": {"status": "ok", "items": [{"item_id": "facts:pool:1", "kind": "pool"}]}},
+    }
+    draft = cc.CaseFileTurnOutput(proposals=[cc.CaseFileProposal(
+        kind="no_action", reason="Wait", evidence_refs=[], case_file_item_ids=["facts:pool:1"])])
+
+    prompts = {
+        "brokered_raw": rt.build_brokered_cycle_prompt(persona, observe, projected=False),
+        "brokered_proj": rt.build_brokered_cycle_prompt(persona, observe, projected=True),
+        "case_raw": cc._render_case_file_prompt(persona, observe, case_file, projected=False),
+        "case_proj": cc._render_case_file_prompt(persona, observe, case_file, projected=True),
+        "rev_raw": cc.build_proposal_case_prompt(persona, observe, case_file, draft, {0: case_file}),
+        "rev_proj": (
+            cc._render_case_file_prompt(persona, observe, case_file, projected=True)
+            + cc._revision_prompt_suffix(draft, {"0": case_file}, projected=True)
+        ),
+    }
+
+    forbidden_legacy = (
+        "Cite only CaseFile item_id or memory canonical_ref values",
+        "verified owner canonical_ref/canonical_ids",
+        "returned to you by the memory tools",
+        "citing only item_id values from that proposal's own case file",
+        "from this run's",
+        "sessions_yield",
+    )
+    for name, text in prompts.items():
+        for phrase in forbidden_legacy:
+            assert phrase not in text, f"{name} still contains {phrase!r}"
+        assert "from this cycle's" in text, name
+        assert "memory/segment canonical_ref/canonical_ids" in text, name
+        assert "prefixed owner" in text, name
+        assert "owner_measurement.artifact_refs result IDs" in text, name
+        assert "none_applicable_reason" in text, name
+        assert (
+            "never inputs, approvals, guessed prefixes, tool names, other tickets, "
+            "failed/unused outputs, or dummy calls"
+        ) in text, name
+        assert "from authorized research" in text, name
+        assert "sessions_spawn" in text and "native announce" in text, name
+        assert "artifact/source/version/checksum/ticket binding" in text, name
+        assert len(text.encode("utf-8")) <= rt.TURN_INPUT_BYTES_BUDGET, name
+
+    for name in ("case_raw", "case_proj", "rev_raw", "rev_proj"):
+        assert "no inputs/approvals/guessed prefixes" in prompts[name], name
+
+    assert len(prompts["brokered_raw"].encode("utf-8")) <= 6000
+    assert len(prompts["brokered_proj"].encode("utf-8")) <= 6000
+    for name in ("rev_raw", "rev_proj"):
+        assert prompts[name].count("from this cycle's") >= 3, name
+        assert prompts[name].count("owner_measurement.artifact_refs result IDs") >= 3, name
+        assert "from that proposal's case file" in prompts[name], name
+        assert "this cycle's successful draft/revision calls" in prompts[name], name
+        assert "none_applicable_reason" in prompts[name], name

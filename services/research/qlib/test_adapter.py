@@ -322,21 +322,105 @@ class TestActivationReadyGate(unittest.TestCase):
             ActivationReadyGate.require_env()
 
     def test_worker_entrypoint_requires_env_gate(self) -> None:
-        env = {
-            key: value
-            for key, value in os.environ.items()
-            if key != "PANTHEON_QLIB_ACTIVATION_READY_ENABLED"
-        }
-        proc = subprocess.run(
-            [sys.executable, str(SERVICE_DIR / "worker.py")],
-            cwd=str(SERVICE_DIR),
-            env=env,
-            capture_output=True,
-            text=True,
-            check=False,
-        )
-        self.assertEqual(proc.returncode, 2)
-        self.assertIn("disabled by default", proc.stderr)
+        with tempfile.TemporaryDirectory() as tmp:
+            output_dir = Path(tmp) / "out-closed"
+            env = {
+                key: value
+                for key, value in os.environ.items()
+                if key != "PANTHEON_QLIB_ACTIVATION_READY_ENABLED"
+            }
+            env["QLIB_OUTPUT_DIR"] = str(output_dir)
+            proc = subprocess.run(
+                [sys.executable, str(SERVICE_DIR / "worker.py")],
+                cwd=str(SERVICE_DIR),
+                env=env,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(proc.returncode, 2)
+            self.assertIn("disabled by default", proc.stderr)
+            self.assertFalse(output_dir.exists())
+
+    def test_worker_entrypoint_rejects_missing_backend_without_outputs(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            output_dir = Path(tmp) / "out-no-backend"
+            env = dict(
+                os.environ,
+                PANTHEON_QLIB_ACTIVATION_READY_ENABLED="1",
+                QLIB_BACKEND="",
+                QLIB_OUTPUT_DIR=str(output_dir),
+            )
+            proc = subprocess.run(
+                [sys.executable, str(SERVICE_DIR / "worker.py")],
+                cwd=str(SERVICE_DIR),
+                env=env,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(proc.returncode, 3)
+            self.assertIn("QLIB_BACKEND must be explicitly set", proc.stderr)
+            self.assertFalse(output_dir.exists())
+
+    def test_worker_entrypoint_rejects_small_dataset_without_outputs(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            output_dir = Path(tmp) / "out-too-small"
+            env = dict(
+                os.environ,
+                PANTHEON_QLIB_ACTIVATION_READY_ENABLED="1",
+                QLIB_BACKEND="stub",
+                QLIB_ENFORCE_DATA_FLOORS="true",
+                QLIB_DATASET_PATH=str(SERVICE_DIR / "examples" / "equity_dataset_sample.json"),
+                QLIB_OUTPUT_DIR=str(output_dir),
+            )
+            proc = subprocess.run(
+                [sys.executable, str(SERVICE_DIR / "worker.py")],
+                cwd=str(SERVICE_DIR),
+                env=env,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(proc.returncode, 4)
+            self.assertIn("Activation-ready Qlib data gates failed", proc.stderr)
+            self.assertIn("instrument count", proc.stderr)
+            self.assertFalse(output_dir.exists())
+
+
+class TestQlibDockerfileContract(unittest.TestCase):
+    def test_dockerfile_gates_libgomp1_and_upstream_deps_and_keeps_inert_cmd(self) -> None:
+        dockerfile_text = (SERVICE_DIR / "Dockerfile").read_text(encoding="utf-8")
+        # Collapse line continuations so conditional RUN inspection is deterministic.
+        logical_lines = [
+            line.strip()
+            for line in dockerfile_text.replace("\\\n", " ").splitlines()
+            if line.strip() and not line.strip().startswith("#")
+        ]
+        self.assertIn("ARG PANTHEON_INSTALL_UPSTREAM_DEPS=true", logical_lines)
+
+        gated_runs = [
+            line
+            for line in logical_lines
+            if line.startswith("RUN ")
+            and 'if [ "$PANTHEON_INSTALL_UPSTREAM_DEPS" = "true" ]' in line
+        ]
+        self.assertEqual(len(gated_runs), 1)
+        gated_run = gated_runs[0]
+        self.assertIn("apt-get update", gated_run)
+        self.assertIn("apt-get install -y --no-install-recommends libgomp1", gated_run)
+        self.assertIn("rm -rf /var/lib/apt/lists/*", gated_run)
+        self.assertIn("pip install --no-cache-dir -r requirements.txt", gated_run)
+
+        other_lines = "\n".join(line for line in logical_lines if line != gated_run)
+        self.assertNotIn("libgomp1", other_lines)
+        self.assertNotIn("apt-get", other_lines)
+
+        cmd_lines = [line for line in logical_lines if line.startswith("CMD ")]
+        self.assertEqual(len(cmd_lines), 1)
+        self.assertIn("explicit offline gate required", cmd_lines[0])
+        self.assertIn("production activation remains closed", cmd_lines[0])
+        self.assertNotIn("worker.py", cmd_lines[0])
 
 
 def _activation_ready_dataset() -> dict:
