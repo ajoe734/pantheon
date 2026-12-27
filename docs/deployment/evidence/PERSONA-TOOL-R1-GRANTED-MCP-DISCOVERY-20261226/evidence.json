@@ -131,7 +131,21 @@
     },
     "reruns": "Initial combined sync and profile batches timed out and are excluded. Two Broker tests could not launch npm with NODE_OPTIONS=--preserve-symlinks-main. Both passed without that override. Counts use the subsequent full reruns."
   },
+  "ci_return_20261227": {
+    "pr": 9425,
+    "returned_head": "161595797ec43bd567ec9247b31382c23c0df9c0",
+    "job": "https://github.com/ajoe734/pantheon/actions/runs/52059862489/job/161001916365",
+    "result": "Shard 1 reported 331 files passed and one timeout. The Persona sync file passed all 76 tests.",
+    "refresh": "Retained the P2C cold-start report in the parent register row and moved this instance beside the other R1 cases. The task's product and test files are unchanged from the returned head through the dev refresh at 400ac1fd57.",
+    "focused_replay": "On 2716a2061d, repeated the sync and registration (97), pinned Gateway grant and worker catalog (8), and Persona profile, request and lifecycle (91) commands above. All 196 passed. These repeat earlier coverage and are excluded from the original total. The first profile batch timed out after 180 s and is excluded. The full rerun finished in 315.57 s with a 480 s limit."
+  },
   "residual_findings": [
+    {
+      "class": "CI test sweep",
+      "finding": "scripts/test_dev_tw_market_refresh.py exceeded 600 s on shard 1. Local timeout -k 10 600 python3 -m pytest -v --tb=short --durations=8 scripts/test_dev_tw_market_refresh.py also exited 124 at 45% with no assertion failure reported. Neither run counts as a pass.",
+      "comparison": "The test, deploy_nonprod_vm.sh, ci_test_inventory.py and branch-ci.yml have identical blobs at the returned head and the heads of #9418 and #9413. Jobs 160981374335 and 160981262909 ran all 297 tests in 460.8 s and 448.9 s respectively.",
+      "follow_up": "Track duration with the CI sweep owner. Keep the full required checks on the refreshed PR. No sweep or market refresh files changed here."
+    },
     {
       "class": "R1",
       "finding": "OpenClaw 2026.7.1 ToolsEffectiveEntrySchema and tools-effective emit source=mcp and pluginId=bundle-mcp without an independent server identity, version or parameter schema. A real discoverable tool can therefore remain unverified or absent in capability_snapshot. Exact aliases with independent matching evidence are normalized. Names alone confer no effective capability.",
