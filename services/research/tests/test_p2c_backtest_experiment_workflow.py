@@ -338,6 +338,20 @@ def test_exploratory_seed_builder_refuses_stub_and_sample_evidence() -> None:
 # --- Real vectorbt + real research-orchestrator HTTP service integration tests ---
 
 
+def test_cold_start_setting_is_local_to_research_http_command() -> None:
+    # The replication and gateway workers share the image but override CMD.
+    lines = (REPO_ROOT / "services/research/Dockerfile").read_text().splitlines()
+    cmd = json.loads(next(line[4:] for line in lines if line.startswith("CMD ")))
+    assert cmd[:2] == ["sh", "-c"]
+    launcher = "/opt/research-http/uvicorn"
+    assert cmd[2].startswith(f"exec {launcher} main:app --app-dir services/research ")
+    start = lines.index(f"COPY --chmod=755 <<'SH' {launcher}")
+    assert lines[start + 1:start + 5] == [
+        "#!/bin/sh", "export NUMBA_DISABLE_JIT=1", 'exec uvicorn "$@"', "SH",
+    ]
+    assert not any("NUMBA_DISABLE_JIT" in line for line in lines[:start] + lines[start + 5:])
+
+
 def test_vectorbt_worker_strict_mode_refuses_sample_stub_and_reproduces_real_backtest(tmp_path: Path) -> None:
     pytest.importorskip("vectorbt")
     dataset = _governed_tw_dataset()
@@ -398,15 +412,24 @@ def test_vectorbt_worker_strict_mode_refuses_sample_stub_and_reproduces_real_bac
     assert r_stub.returncode == 2
     assert "stub_worker_forbidden" in r_stub.stderr
 
-    # 4. Real governed execution reproduces identically across two runs.
+    # 4. Reproduce the HTTP process settings in two cold interpreters.
+    # Short windows force actual buys and sells on the weekly price cycle.
     run_env = {
         **env_no_path,
         "VECTORBT_DATASET_PATH": str(ds_file),
         "PANTHEON_VECTORBT_BACKEND": "real",
+        "NUMBA_DISABLE_JIT": "1",
         "VECTORBT_SEED": "7",
+        "VECTORBT_SHORT_WINDOW": "2",
+        "VECTORBT_LONG_WINDOW": "5",
     }
-    r1 = subprocess.run([sys.executable, str(VECTORBT_WORKER_PATH)], env=run_env, cwd=str(REPO_ROOT), capture_output=True, text=True, timeout=60)
-    r2 = subprocess.run([sys.executable, str(VECTORBT_WORKER_PATH)], env=run_env, cwd=str(REPO_ROOT), capture_output=True, text=True, timeout=60)
+    r1, r2 = [
+        subprocess.run(
+            [sys.executable, str(VECTORBT_WORKER_PATH)],
+            env=run_env, cwd=str(REPO_ROOT), capture_output=True, text=True, timeout=45,
+        )
+        for _ in range(2)
+    ]
     assert r1.returncode == 0, r1.stderr
     assert r2.returncode == 0, r2.stderr
     out1 = json.loads(r1.stdout)
@@ -417,6 +440,13 @@ def test_vectorbt_worker_strict_mode_refuses_sample_stub_and_reproduces_real_bac
     assert out1["governance"]["direct_live_influence"] is False
     assert out1["result_digest"] == out2["result_digest"]
     assert out1["input_digest"] == out2["input_digest"]
+    assert out2["dataset_manifest_digest"] == dataset["dataset_manifest_digest"]
+    assert out2["protocol"]["fill_rule"] == "next_open"
+    # Reference from the JIT-enabled vectorbt 1.1.1 run on the same bars.
+    metrics = out2["full"]["aggregate_metrics"]
+    assert metrics["total_round_trips"] == 20
+    assert metrics["total_commission_paid"] == pytest.approx(5475.647545, abs=1e-6)
+    assert metrics["total_transaction_tax_paid"] == pytest.approx(5756.599395, abs=1e-6)
     assert out1["backtest_run_id"] != out2["backtest_run_id"]
 
 

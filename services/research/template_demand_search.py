@@ -1057,7 +1057,7 @@ def inputs_available(template: Mapping, universe: list[str], dataset: Mapping) -
 
 
 
-_COMPILE_CONVENTION = ("positive_signal_long_v1", "whole_governed_tw_boundary.v1")
+_COMPILE_CONVENTION = ("positive_signal_long_v1", "whole_governed_tw_boundary.v1", "flat_exit_actual_inventory.v1")
 
 
 def _gate_digest(gate) -> str:

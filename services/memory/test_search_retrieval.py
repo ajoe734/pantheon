@@ -169,3 +169,73 @@ def test_scope_both_issues_recalls_in_parallel(monkeypatch):
         scope_filter=None, tags=None, subject_anchors=None, limit=5, authorization=None))
     assert sorted(seen) == ["inst", "persona"]  # barrier passed only because both ran together
     assert result["retrieval_mode"] == "hindsight"
+    assert result["read_only"] is False
+
+
+def test_retrieve_institutional_read_only_skips_archive_and_filters_expired(monkeypatch):
+    store = InstitutionalMemoryStore()
+    active = inst(mid("inst-active"), expires_at="2099-01-01T00:00:00Z")
+    expired = inst(mid("inst-exp"), expires_at="2025-01-01T00:00:00Z")
+    archived = inst(mid("inst-arch"), archived_at="2026-01-02T00:00:00Z", archived_reason="manual")
+    for item in (active, expired, archived):
+        store.create(item)
+    expired_before = expired.to_dict()
+
+    def _forbid_archive(*_a, **_k):
+        raise AssertionError("archive_expired must not run when read_only=True")
+
+    monkeypatch.setattr(store, "archive_expired", _forbid_archive)
+    # Hindsight recall mode.
+    hits_hs = retrieve_institutional(
+        store,
+        client=Recall([doc(active.entry_id), doc(expired.entry_id), doc(archived.entry_id)]),
+        query="q",
+        tenant_id="t1",
+        read_only=True,
+    )
+    assert [h.entry.entry_id for h in hits_hs] == [active.entry_id]
+    # Keyword fallback mode (no client + empty query).
+    hits_fb = retrieve_institutional(store, client=None, query="", tenant_id="t1", read_only=True)
+    assert [h.entry.entry_id for h in hits_fb] == [active.entry_id]
+    assert store.require(expired.entry_id).to_dict() == expired_before
+
+    # Default read_only=False still archives expired entries.
+    monkeypatch.undo()
+    hits_mut = retrieve_institutional(store, client=None, query="", tenant_id="t1")
+    assert [h.entry.entry_id for h in hits_mut] == [active.entry_id]
+    assert store.require(expired.entry_id).archived_reason == "retention_ttl_expired"
+
+
+def test_retrieve_persona_read_only_skips_archive_and_filters_expired(monkeypatch):
+    store = PersonaMemoryStore()
+    active = pentry(mid("p-active"), expires_at="2099-01-01T00:00:00Z")
+    expired = pentry(mid("p-exp"), expires_at="2025-01-01T00:00:00Z")
+    archived = pentry(mid("p-arch"), archived_at="2026-01-02T00:00:00Z", archived_reason="manual")
+    for item in (active, expired, archived):
+        store.create(item)
+    expired_before = expired.to_dict()
+
+    def _forbid_archive(*_a, **_k):
+        raise AssertionError("archive_expired must not run when read_only=True")
+
+    monkeypatch.setattr(store, "archive_expired", _forbid_archive)
+    # Hindsight recall mode.
+    hits_hs = retrieve_persona(
+        store,
+        "alpha",
+        client=Recall([doc(active.memory_id), doc(expired.memory_id), doc(archived.memory_id)]),
+        query="q",
+        tenant_id="t1",
+        read_only=True,
+    )
+    assert [h.entry.memory_id for h in hits_hs] == [active.memory_id]
+    # Keyword fallback mode (no client + empty query).
+    hits_fb = retrieve_persona(store, "alpha", client=None, query="", tenant_id="t1", read_only=True)
+    assert [h.entry.memory_id for h in hits_fb] == [active.memory_id]
+    assert store.require(expired.memory_id).to_dict() == expired_before
+
+    # Default read_only=False still archives expired entries.
+    monkeypatch.undo()
+    hits_mut = retrieve_persona(store, "alpha", client=None, query="", tenant_id="t1")
+    assert [h.entry.memory_id for h in hits_mut] == [active.memory_id]
+    assert store.require(expired.memory_id).archived_reason == "retention_ttl_expired"

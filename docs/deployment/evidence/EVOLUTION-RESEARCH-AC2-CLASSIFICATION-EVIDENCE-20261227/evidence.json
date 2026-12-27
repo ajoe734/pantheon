@@ -1,0 +1,96 @@
+{
+  "task_id": "EVOLUTION-RESEARCH-AC2-CLASSIFICATION-EVIDENCE-20261227",
+  "parent": "EVOLUTION-RESEARCH-HOSTED-ACCEPT-20261104 AC2",
+  "register": [
+    "docs/operations/problem-register.md#L1346 WP2.1 EVOLUTION-RESEARCH-OWNER-TOTALS-20261222",
+    "docs/operations/problem-register.md#L2057 WP6.4 RC2 BFF-ALPHA-FACTORY-PIPELINE-TRUTH-20261125",
+    "AGENTS.md operator decision 2026-12-20 on deterministic verification"
+  ],
+  "base": "bb119806bf753d6768a02de5cce6270425b2d23b",
+  "review_refresh": {
+    "prior_head": "56effd28a4c882610c3e8af95ace49c719823efe",
+    "prior_ci": "https://github.com/ajoe734/pantheon/actions/runs/52035031268/job/160899471834",
+    "observation": "At 2026-12-27 02:59 UTC attempt 1 still had Service suites queued. The only failed job was shard 1. Its only failure was scripts/test_dev_tw_market_refresh.py at the 600s timeout. The verifier (104), readback (112), export (129) and acceptance stage (519) passed on that head.",
+    "tested_merge": "a1f813deeb69e80b7ea22ab657bc0c93595d506f",
+    "scope": "Merged dev including #9412. All four AC2 script and test blobs match the prior head. The hosted observations below retain their original revision and window. The refreshed PR requires its own CI and independent review."
+  },
+  "owner": "Codex2",
+  "reviewer": "Antigravity2",
+  "mode": "Source verification, isolated bootstrap replay and read-only AC2 diagnostic inside the served dev BFF. No release acceptance or deployment of this change is claimed.",
+  "hosted_ac2_diagnostic": {
+    "backend": "1edac0310b6526342c6c15a70cd34e28200b24e5",
+    "frontend": "a8a3269cf207425d6f21eca19010aca041de7266",
+    "identity": "Dev deployment.json bffCommit, /bff/version source_commit_sha and operator-bff GIT_SHA agreed. This check does not establish stack health.",
+    "window_utc": ["2026-12-27T00:58:02Z", "2026-12-27T00:58:05Z"],
+    "method": "Bounded docker exec in the running operator-bff with python3 -I -S -B. Authenticated dev viewer in tenant-dev. Read Research tasks, runs and alpha-replication/entries directly with the scoped viewer bearer and independently GET /bff/alpha-factory?page=1&page_size=100. Checked owner count headers, task and run ownership, timestamps, redacted run and admission fields, and served Check.alpha over every returned page, alias, lane and card. Ran candidate document_links in memory on raw and reduced runs. Both gave identical counts. No persona reader or Research task detail path in this diagnostic. No token, record IDs or raw payloads retained.",
+    "owner": {
+      "tasks": 25,
+      "runs": 119,
+      "entries": 4,
+      "completed_authority_runs_per_entry": [1, 4, 4, 1],
+      "authority_runs_with_top_level_tenant": 9,
+      "authority_runs_with_parameter_tenant": 10,
+      "raw_inner_id_task_spec_and_completed_status_matches": 10
+    },
+    "strict_alpha": {
+      "alpha_pages": 1,
+      "alpha_runs_used": 118,
+      "admission_cards": 4,
+      "expected_replicated": 0,
+      "replicated": 0,
+      "replicated_lane": 0,
+      "failures": ["alpha.empty_sample"]
+    },
+    "candidate_live_counts": {
+      "live_replicated": 0,
+      "live_document_checked": 4,
+      "live_authority_runs": 10,
+      "live_positive_pending": 1
+    },
+    "separate_deterministic_exercise": {
+      "method": "Candidate control function supplied in memory to the same interpreter after clearing the environment. Imported the image's console_gap/alpha_factory.py and research/discovery_projection.py by local revision. An audit hook rejected socket use, file writes, subprocesses and SQLite connections during the exercise. BFF main was absent. Exit 0.",
+      "control_replicated": 2,
+      "control_document_checked": 5,
+      "control_scaffolded": 1,
+      "inclusion": ["completed run with exact experiment ID and passing gate", "embedded passing gate"],
+      "exclusion": ["wrong run with matching task and strategy", "authority-only pass", "legacy without gate", "rejected gate", "failed run", "queued admission"],
+      "meaning": "Classification controls only. No live positive, backtest success or promotion is inferred."
+    }
+  },
+  "acceptance_boundary": [
+    "The hosted state stage authenticates the independent owner capture and checks the served SHA. Only its isolated, cleared-environment anonymous owner descriptor path can use this additional proof. An ordinary snapshot file and the offline CLI retain alpha.empty_sample.",
+    "Require the entire strict comparison to finish with exactly alpha.empty_sample. Failed, partial or missing reads, extra mismatches and empty or scaffold-only boards cannot qualify. The shared 300 second observation check still runs after both groups.",
+    "Each completed admission needs unique, equally sized domain and authority ID lists and the full set of completed scoped receipts under its actual owner parent. The verifier checks the supplied experiment lineage against the board. The export omits inner payloads, so the direct inner comparison is a separate raw-owner diagnostic. A manual receipt or its outer run ID never proves a passing gate.",
+    "The independent production projection exercise requires exact inclusion, exclusion, gate provenance, aliases and pagination. The original strict positive path and counts remain unchanged. No new requests, schema, stage, exit policy or product gate changes."
+  ],
+  "residual_findings": [
+    "TW-CHIP-REFRESH-NONTRADING-DAY-CATCHUP-20261227 tracks the market refresh timeout. The test, deployment script, inventory and Branch CI workflow match dev. No timeout or gate changes.",
+    "A separate attempt at the old combined exporter encountered tasks.constraints on this served image. EVOLUTION-RESEARCH-OWNER-TASK-SHAPES-20261227 (#9415) owns the reduction. EVOLUTION-RESEARCH-OWNER-EXCLUDED-COUNT-20261227 (#9412) owns AC1 excluded counts. The AC2-only diagnostic is not an end-to-end stage pass.",
+    "That earlier attempt called the deployed served_persona_records once at 00:49 UTC. Its legacy provisioning store executes PostgreSQL schema initialization, a revision INSERT ON CONFLICT DO NOTHING, and CREATE OR REPLACE function and trigger statements at construction. Excluded from read-only evidence. No Alpha or trading writes requested. EVOLUTION-RESEARCH-OWNER-CAPTURE-20261226 (#9394) already uses bootstrap=False on dev source. Subsequent diagnostics avoided that directory path.",
+    "ALPHA-REPLICATION-OWNER-GATE-READBACK-20261227 (#9413) owns producer gate serialization. Observing a future live positive is non-blocking."
+  ],
+  "verification": [
+    {
+      "command": "timeout 480 $PY -B -m pytest -q -p no:cacheprovider scripts/test_verify_research_alpha_owner_reads.py scripts/test_evolution_research_owner_readback.py scripts/test_build_research_alpha_owner_export.py services/control-plane/bff/tests/test_bff_alpha_factory_contract.py --tb=short --disable-warnings",
+      "result": "On the refreshed base, 388 passed, 63 warnings, exit 0."
+    },
+    {
+      "command": "timeout 300 .venv-pantheon/bin/python3 -B -m pytest -q -p no:cacheprovider scripts/test_dev_acceptance_stage.py -k 'owner_bootstrap or prepared_owner_grants or workflow_owner_inputs' --tb=short --disable-warnings",
+      "result": "On the refreshed base, 27 passed, 492 deselected, exit 0."
+    },
+    {
+      "command": "timeout 720 $PY -B -m pytest -q -p no:cacheprovider scripts/test_build_research_alpha_owner_export.py scripts/test_verify_research_alpha_owner_reads.py scripts/test_evolution_research_owner_readback.py --tb=short --disable-warnings",
+      "result": "299 passed, exit 0. Regression batch launched on the initial implementation before adding the new cases."
+    },
+    {
+      "command": "timeout 480 $PY -B -m pytest -q -p no:cacheprovider scripts/test_evolution_research_owner_readback.py scripts/test_verify_research_alpha_owner_reads.py --tb=short --disable-warnings",
+      "result": "213 passed, exit 0. Includes strict offline CLI, same-bootstrap replay and tampering."
+    },
+    {
+      "command": "timeout 300 $PY -B -m pytest -q -p no:cacheprovider scripts/test_evolution_research_owner_readback.py scripts/test_dev_acceptance_stage.py -k 'only_served_bootstrap or served_controls or served_comparison or empty_or_scaffold or owner_bootstrap or prepared_owner_grants or workflow_owner_inputs' --tb=short --disable-warnings",
+      "result": "52 passed, 579 deselected, exit 0. Final focused tests include an I/O audit around real imports, foreign module rejection, exact empty and scaffold-only boards, failed controls, identical HTTP requests and the existing stage identity and credential checks."
+    }
+  ],
+  "runtime": "No new or changed job, persistent writer, service call, or storage. The existing state probe evaluates eight in-memory control admissions once per qualifying run, under its existing deadline and 2000-character output limit.",
+  "manifest_sync_required": false
+}

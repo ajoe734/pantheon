@@ -20,7 +20,10 @@ import importlib.util
 import io
 import json
 import math
+import os
+import shutil
 import socket
+import stat
 import sys
 import tempfile
 import threading
@@ -56,6 +59,16 @@ from sandbox import (  # noqa: E402
     execute_isolated_worker,
     probe_sandbox_isolation,
 )
+
+try:
+    from services.research import governed_market_dataset as _gmd_mod
+
+    _REAL_SNAPSHOT_MANIFEST_DIGEST = _gmd_mod.snapshot_manifest_digest
+    _REAL_VERIFY_SERIES_BOUND_TO_OWNER_BARS = _gmd_mod.verify_series_bound_to_owner_bars
+except Exception:  # pragma: no cover - optional pyarrow absent
+    _gmd_mod = None
+    _REAL_SNAPSHOT_MANIFEST_DIGEST = None
+    _REAL_VERIFY_SERIES_BOUND_TO_OWNER_BARS = None
 
 
 def _load_gateway_module(
@@ -345,6 +358,152 @@ def test_mcp_facade_fail_closed_when_isolation_unavailable_or_backend_not_real()
         assert exc_info.value.code == "sandbox_isolation_unavailable"
 
 
+def test_mcp_facade_fails_closed_when_unshare_syscall_is_denied_eperm() -> None:
+    import subprocess
+
+    mod, env = _load_gateway_module(
+        statsmodels_mcp_enabled="true",
+        statsmodels_backend="real",
+        force_isolation_unavailable="false",
+    )
+    denied = subprocess.CompletedProcess(
+        args=["/usr/bin/unshare", "--user", "--map-current-user", "--net", "true"],
+        returncode=1,
+        stdout="",
+        stderr="unshare: unshare failed: Operation not permitted\n",
+    )
+    with (
+        mock.patch.dict("os.environ", env),
+        mock.patch("sandbox.shutil.which", return_value="/usr/bin/unshare"),
+        mock.patch("sandbox.os.path.isfile", return_value=True),
+        mock.patch("sandbox.subprocess.run", return_value=denied),
+    ):
+        probe = probe_sandbox_isolation()
+        assert probe.available is False
+        assert probe.rlimit_isolation is True
+        assert probe.network_isolation == "unavailable"
+        assert probe.reason.startswith("unshare_netns_denied:")
+
+        client = TestClient(mod.app)
+        caps = client.get("/api/research-worker-gateway/capabilities").json()
+        assert caps["sandbox_isolation"]["available"] is False
+        assert caps["sandbox_isolation"]["rlimit_isolation"] is True
+        assert caps["sandbox_isolation"]["reason"].startswith("unshare_netns_denied:")
+        assert caps["mcp_facade"]["statsmodels_mcp_enabled"] is True
+        assert caps["mcp_facade"]["statsmodels_real_backend_enabled"] is True
+        assert caps["mcp_facade"]["statsmodels_invocable"] is False
+        assert caps["mcp_facade"]["invocable_tools"] == []
+        assert caps["mcp_facade"]["reason"] == "sandbox_isolation_unavailable"
+
+        listed = client.post("/mcp", json={"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {}}).json()
+        assert listed["result"]["tools"] == []
+
+        call_sm = client.post(
+            "/mcp",
+            headers=_host_headers(),
+            json={
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "tools/call",
+                "params": {"name": TOOL_QUANT_DIAGNOSTICS, "arguments": _governed_cointegrated_args()},
+            },
+        ).json()["result"]
+        assert call_sm["isError"] is True
+        assert call_sm["structuredContent"]["status_code"] == 503
+        assert call_sm["structuredContent"]["reason"] == "sandbox_isolation_unavailable"
+        assert mod.store.list_jobs() == []
+
+        call_qlib = client.post(
+            "/mcp",
+            headers=_host_headers(),
+            json={
+                "jsonrpc": "2.0",
+                "id": 3,
+                "method": "tools/call",
+                "params": {"name": "qlib", "arguments": {}},
+            },
+        ).json()["result"]
+        assert call_qlib["isError"] is True
+        assert call_qlib["structuredContent"]["reason"] == "activation_deferred"
+
+        call_stub = client.post(
+            "/mcp",
+            headers=_host_headers(),
+            json={
+                "jsonrpc": "2.0",
+                "id": 4,
+                "method": "tools/call",
+                "params": {"name": "stub", "arguments": {}},
+            },
+        ).json()["result"]
+        assert call_stub["isError"] is True
+        assert call_stub["structuredContent"]["reason"] == "stub_worker_forbidden"
+
+
+@pytest.fixture
+def sandbox_script_dir(tmp_path: Path):
+    """Provide a read-only-for-worker directory for temporary test scripts only.
+
+    When pytest runs as root (uid=0), its private tmp_path is mode 0700 so the dropped
+    sandbox child (uid=65534) cannot traverse into it to execute test entrypoints.
+    Keep tmp_path and all gateway/private data directories private; stage ONLY the
+    temporary Python test scripts into a separate 0755 ephemeral dir and remove it
+    in teardown.
+    """
+    is_root = hasattr(os, "geteuid") and os.geteuid() == 0
+    if not is_root:
+        script_dir = tmp_path / "sandbox_scripts"
+        script_dir.mkdir(exist_ok=True)
+        yield script_dir
+        return
+
+    base_tmp = Path("/tmp") if os.access("/tmp", os.X_OK) else Path(tempfile.gettempdir())
+    script_dir = Path(tempfile.mkdtemp(prefix="rwg-test-scripts-", dir=str(base_tmp)))
+    try:
+        os.chmod(script_dir, 0o755)
+        yield script_dir
+    finally:
+        shutil.rmtree(script_dir, ignore_errors=True)
+
+
+def _write_worker_script(script_dir: Path, name: str, content: str) -> Path:
+    path = script_dir / name
+    path.write_text(content, encoding="utf-8")
+    if hasattr(os, "geteuid") and os.geteuid() == 0:
+        os.chmod(path, 0o644)
+    return path
+
+
+def test_sandbox_root_privilege_drop_enforces_unprivileged_user_and_readonly_group_perms() -> None:
+    import sandbox as sandbox_mod
+
+    call_order: list[tuple[str, Any]] = []
+    with (
+        mock.patch.object(sandbox_mod.os, "geteuid", return_value=0),
+        mock.patch.object(sandbox_mod.os, "setgroups", side_effect=lambda g: call_order.append(("setgroups", list(g)))),
+        mock.patch.object(sandbox_mod.os, "setgid", side_effect=lambda g: call_order.append(("setgid", g))),
+        mock.patch.object(sandbox_mod.os, "setuid", side_effect=lambda u: call_order.append(("setuid", u))),
+    ):
+        drop_ids = sandbox_mod._drop_to_unprivileged_if_root()
+        assert drop_ids == (65534, 65534)
+        assert SandboxLimits().to_dict()["input_mount_mode"] == "read_only_0440_dir_0550"
+        sandbox_mod._apply_privilege_drop(drop_ids)
+        assert call_order == [("setgroups", []), ("setgid", 65534), ("setuid", 65534)]
+
+    call_order.clear()
+    with (
+        mock.patch.object(sandbox_mod.os, "geteuid", return_value=1000),
+        mock.patch.object(sandbox_mod.os, "setgroups", side_effect=lambda g: call_order.append(("setgroups", list(g)))),
+        mock.patch.object(sandbox_mod.os, "setgid", side_effect=lambda g: call_order.append(("setgid", g))),
+        mock.patch.object(sandbox_mod.os, "setuid", side_effect=lambda u: call_order.append(("setuid", u))),
+    ):
+        drop_ids = sandbox_mod._drop_to_unprivileged_if_root()
+        assert drop_ids is None
+        assert SandboxLimits().to_dict()["input_mount_mode"] == "read_only_0400_dir_0500"
+        sandbox_mod._apply_privilege_drop(drop_ids)
+        assert call_order == []
+
+
 def test_mcp_facade_rejects_forged_params_missing_host_context_and_auth() -> None:
     module, env = _load_gateway_module(
         statsmodels_mcp_enabled="true",
@@ -559,16 +718,25 @@ def test_mcp_stdio_transport_handshake_list_and_describe() -> None:
 
 def test_real_sandbox_denies_outbound_network_readonly_input_secrets_timeout_output_and_cleans_workspace(
     tmp_path: Path,
+    sandbox_script_dir: Path,
 ) -> None:
     probe = probe_sandbox_isolation()
     if not probe.available:
         pytest.skip(f"kernel unshare -rn isolation unavailable in this runner: {probe.reason}")
 
-    # Script 1: verifies outbound network is blocked, input file is read-only, and host secrets are absent.
-    probe_script = tmp_path / "probe_sandbox.py"
-    probe_script.write_text(
+    is_root = hasattr(os, "geteuid") and os.geteuid() == 0
+    private_sentinel = tmp_path / "private_sentinel.txt"
+    private_sentinel.write_text("private-do-not-read", encoding="utf-8")
+    os.chmod(private_sentinel, 0o600)
+
+    # Script 1: verifies outbound network is blocked, input file is read-only, actual modes match
+    # limits["input_mount_mode"], private data in tmp_path stays unreadable under root drop, and
+    # host secrets are absent.
+    probe_script = _write_worker_script(
+        sandbox_script_dir,
+        "probe_sandbox.py",
         """
-import json, os, socket, sys
+import json, os, socket, stat, sys
 from pathlib import Path
 
 out = {}
@@ -584,15 +752,26 @@ for label, target in (("public", ("1.1.1.1", 80)), ("metadata", ("169.254.169.25
     finally:
         s.close()
 
-# 2) Input file must be read-only.
+# 2) Input file must be read-only and report actual permission bits.
 inp = Path(os.environ["TEST_INPUT_PATH"])
+out["input_file_mode"] = stat.S_IMODE(inp.stat().st_mode)
+out["input_dir_mode"] = stat.S_IMODE(inp.parent.stat().st_mode)
 try:
     inp.write_text("tamper", encoding="utf-8")
     out["input_write"] = "WRITABLE_UNEXPECTEDLY"
 except PermissionError:
     out["input_write"] = "readonly_ok"
 
-# 3) Host secrets must not leak into worker env.
+# 3) Private sentinel in pytest tmp_path (checked when outer process drops root -> nobody).
+sentinel_path = os.environ.get("TEST_PRIVATE_SENTINEL", "")
+if sentinel_path:
+    try:
+        Path(sentinel_path).read_text(encoding="utf-8")
+        out["private_sentinel_read"] = "READ_UNEXPECTEDLY"
+    except PermissionError:
+        out["private_sentinel_read"] = "denied_eperm"
+
+# 4) Host secrets must not leak into worker env.
 out["leaked_secrets"] = [
     k for k in ("DATABASE_URL", "PANTHEON_MEMORY_AUTH_TOKEN", "AWS_SECRET_ACCESS_KEY")
     if k in os.environ
@@ -600,7 +779,6 @@ out["leaked_secrets"] = [
 out["workspace_dir"] = str(inp.parent.parent)
 print(json.dumps(out))
 """,
-        encoding="utf-8",
     )
 
     with mock.patch.dict(
@@ -617,6 +795,7 @@ print(json.dumps(out))
             job_id="sbx-sec-1",
             input_payload={"governed": True},
             input_env_var="TEST_INPUT_PATH",
+            worker_env={"TEST_PRIVATE_SENTINEL": str(private_sentinel)} if is_root else None,
             limits=SandboxLimits(cpu_seconds=10, wall_timeout_seconds=10.0),
         )
     assert res.outcome == "completed", res.stderr
@@ -625,12 +804,20 @@ print(json.dumps(out))
     assert body["public"].startswith("blocked:"), body
     assert body["metadata"].startswith("blocked:"), body
     assert body["input_write"] == "readonly_ok"
+    assert (body["input_file_mode"] & 0o222) == 0, body
+    assert (body["input_dir_mode"] & 0o222) == 0, body
+    expected_mode = f"read_only_{body['input_file_mode']:04o}_dir_{body['input_dir_mode']:04o}"
+    assert res.limits["input_mount_mode"] == expected_mode
+    if is_root:
+        assert res.limits["input_mount_mode"] == "read_only_0440_dir_0550"
+        assert body["private_sentinel_read"] == "denied_eperm"
+    else:
+        assert res.limits["input_mount_mode"] == "read_only_0400_dir_0500"
     assert body["leaked_secrets"] == []
     assert not Path(body["workspace_dir"]).exists()
 
     # Script 2: wall-clock timeout kills process group and cleans workspace.
-    sleep_script = tmp_path / "sleep_worker.py"
-    sleep_script.write_text("import time; time.sleep(30)\n", encoding="utf-8")
+    sleep_script = _write_worker_script(sandbox_script_dir, "sleep_worker.py", "import time; time.sleep(30)\n")
     res_to = execute_isolated_worker(
         entrypoint=sleep_script,
         repo_root=REPO_ROOT,
@@ -644,8 +831,11 @@ print(json.dumps(out))
     assert res_to.workspace_cleaned is True
 
     # Script 3: output cap terminates worker and cleans workspace.
-    flood_script = tmp_path / "flood_worker.py"
-    flood_script.write_text("import sys; sys.stdout.write('X' * 65536); sys.stdout.flush()\n", encoding="utf-8")
+    flood_script = _write_worker_script(
+        sandbox_script_dir,
+        "flood_worker.py",
+        "import sys; sys.stdout.write('X' * 65536); sys.stdout.flush()\n",
+    )
     res_out = execute_isolated_worker(
         entrypoint=flood_script,
         repo_root=REPO_ROOT,
@@ -931,7 +1121,10 @@ def test_store_concurrent_updates_are_thread_safe_and_atomic(tmp_path: Path) -> 
     assert not list((tmp_path / "rwg-store-concurrency").glob("*.tmp"))
 
 
-def test_real_uvicorn_http_midflight_cancel_preserves_metadata_and_cleans_workspace(tmp_path: Path) -> None:
+def test_real_uvicorn_http_midflight_cancel_preserves_metadata_and_cleans_workspace(
+    tmp_path: Path,
+    sandbox_script_dir: Path,
+) -> None:
     """Real uvicorn HTTP mid-flight POST /jobs/{job_id}/cancel against both /mcp and /isolated-jobs.
 
     Proves:
@@ -950,8 +1143,9 @@ def test_real_uvicorn_http_midflight_cancel_preserves_metadata_and_cleans_worksp
         pytest.skip(f"kernel unshare -rn isolation unavailable in this runner: {probe.reason}")
 
     # Slow sandboxed worker that emits its ephemeral workspace path then sleeps for 30s.
-    slow_worker = tmp_path / "slow_isolated_worker.py"
-    slow_worker.write_text(
+    slow_worker = _write_worker_script(
+        sandbox_script_dir,
+        "slow_isolated_worker.py",
         """
 import os, sys, time
 from pathlib import Path
@@ -961,7 +1155,6 @@ sys.stdout.write(f"WORKSPACE_DIR={workspace_dir}\\n")
 sys.stdout.flush()
 time.sleep(30.0)
 """,
-        encoding="utf-8",
     )
 
     auth_token = "rwg-live-cancel-token"
@@ -1265,3 +1458,296 @@ def test_worker_store_update_job_prunes_when_running_jobs_turn_terminal(tmp_path
     job_ids = {job["job_id"] for job in gateway_store.list_jobs()}
     assert len(job_ids) == 2 and job_ids == {"j2", "j3"}
     assert {o["output_id"] for o in gateway_store.list_outputs()} == {"o2", "o3"}
+
+
+def _build_real_governed_store_and_args(
+    store_root: Path,
+    *,
+    days: int = 120,
+    end: str = "2026-11-24",
+    seed: int = 42,
+) -> tuple[str, str, Dict[str, Any]]:
+    import random
+    from datetime import date, datetime, timedelta, timezone
+
+    from services.source_ingestion import daily_bars_store as dbs
+    from services.source_ingestion.corporate_action_reader import persist_verified_actions
+    from services.source_ingestion.daily_bars_store import DailyBarsStore
+
+    assert _gmd_mod is not None and _REAL_SNAPSHOT_MANIFEST_DIGEST is not None
+
+    trade_days: list[str] = []
+    cursor = date.fromisoformat(end)
+    while len(trade_days) < days:
+        if cursor.weekday() < 5:
+            trade_days.append(cursor.isoformat())
+        cursor -= timedelta(days=1)
+    trade_days.sort()
+
+    rng = random.Random(7)
+    x = 100.0
+    closes_2330: list[float] = []
+    closes_2317: list[float] = []
+    for idx in range(days):
+        x = max(20.0, x + rng.gauss(0.15, 0.8))
+        noise = math.sin(idx * 0.3) * 0.25 + rng.gauss(0.0, 0.15)
+        y = 1.8 * x + 12.0 + noise
+        closes_2330.append(round(x, 6))
+        closes_2317.append(round(y, 6))
+
+    store = DailyBarsStore(store_root)
+    for idx, day in enumerate(trade_days):
+        avail = datetime.fromisoformat(day + "T11:00:00+00:00")
+        rows = []
+        for sym, close_val in (("2330.TW", closes_2330[idx]), ("2317.TW", closes_2317[idx])):
+            ohlcv = {
+                "open": close_val,
+                "high": round(close_val + 1.0, 6),
+                "low": round(close_val - 1.0, 6),
+                "close": close_val,
+                "volume": 1000.0,
+                "adjusted": False,
+                "traded_value": 9_000_000.0,
+                "available_time": avail,
+                "trading_status": "traded",
+            }
+            content_hash = dbs._sha({k: (v.isoformat() if isinstance(v, datetime) else v) for k, v in ohlcv.items()})
+            rows.append(
+                {
+                    "market": "TW",
+                    "symbol": sym,
+                    "trade_date": day,
+                    **ohlcv,
+                    "source_id": "s",
+                    "ingest_run_id": f"r-{day}",
+                    "lineage_ref": "r",
+                    "content_hash": content_hash,
+                }
+            )
+        store.write_day(day, rows, ingest_run_id=f"r-{day}")
+    persist_verified_actions(store_root, [])
+
+    now_dt = datetime(2026, 11, 25, 6, 0, tzinfo=timezone.utc)
+    boundary = _gmd_mod.build_market_boundary(store_root, now=now_dt)
+    digest = _REAL_SNAPSHOT_MANIFEST_DIGEST(boundary.snapshot_id, root=store_root)
+    assert digest is not None
+
+    returns_2330 = [0.0] + [closes_2330[i] / closes_2330[i - 1] - 1.0 for i in range(1, len(closes_2330))]
+    args: Dict[str, Any] = {
+        "worker": "statsmodels",
+        "analysis_paths": ["cointegration", "var_vecm", "markov_switching"],
+        "source_dataset_ref": f"daily_bars:{boundary.snapshot_id}",
+        "dataset_manifest_digest": digest,
+        "snapshot_id": boundary.snapshot_id,
+        "as_of": "2026-11-25T12:00:00Z",
+        "price_series": {"2330.TW": closes_2330, "2317.TW": closes_2317},
+        "factor_series": {"2330_RET": returns_2330},
+        "seed": seed,
+        "purpose": "Unstubbed governed verifier check against real DailyBarsStore snapshot.",
+    }
+    return boundary.snapshot_id, digest, args
+
+
+def test_unstubbed_governed_verifier_fails_closed_without_market_store(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    pytest.importorskip("pyarrow")
+    assert _gmd_mod is not None
+    assert _REAL_SNAPSHOT_MANIFEST_DIGEST is not None and _REAL_SNAPSHOT_MANIFEST_DIGEST.__name__ == "snapshot_manifest_digest"
+    assert (
+        _REAL_VERIFY_SERIES_BOUND_TO_OWNER_BARS is not None
+        and _REAL_VERIFY_SERIES_BOUND_TO_OWNER_BARS.__name__ == "verify_series_bound_to_owner_bars"
+    )
+    monkeypatch.setattr(_gmd_mod, "snapshot_manifest_digest", _REAL_SNAPSHOT_MANIFEST_DIGEST)
+    monkeypatch.setattr(_gmd_mod, "verify_series_bound_to_owner_bars", _REAL_VERIFY_SERIES_BOUND_TO_OWNER_BARS)
+
+    _snapshot_id, _digest, args = _build_real_governed_store_and_args(tmp_path / "seed_store")
+    missing_store = tmp_path / "missing_store"
+    module, env = _load_gateway_module(
+        data_dir=str(tmp_path / "rwg-missing-store"),
+        statsmodels_mcp_enabled="true",
+        statsmodels_backend="real",
+        extra_env={"GOVERNED_MARKET_STORE_ROOT": str(missing_store)},
+    )
+    assert module._governed_verifier is module._default_governed_verifier
+
+    import contextlib
+
+    from sandbox import IsolationProbeResult
+
+    fake_probe = IsolationProbeResult(
+        available=True,
+        network_isolation="linux_unshare_unprivileged_user_netns",
+        rlimit_isolation=True,
+        unshare_path="/usr/bin/unshare",
+        reason="ok",
+    )
+    probe_ctx = (
+        mock.patch.object(module, "probe_sandbox_isolation", return_value=fake_probe)
+        if not probe_sandbox_isolation().available
+        else contextlib.nullcontext()
+    )
+    with mock.patch.dict("os.environ", env), probe_ctx:
+        client = TestClient(module.app)
+        listed = client.post("/mcp", json={"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {}}).json()[
+            "result"
+        ]["tools"]
+        assert [t["name"] for t in listed] == [TOOL_QUANT_DIAGNOSTICS]
+
+        resp = client.post(
+            "/mcp",
+            headers=_host_headers(),
+            json={
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "tools/call",
+                "params": {"name": TOOL_QUANT_DIAGNOSTICS, "arguments": args},
+            },
+        ).json()["result"]
+        assert resp["isError"] is True
+        assert resp["structuredContent"]["status_code"] == 503
+        assert resp["structuredContent"]["reason"] == "governed_dataset_unverifiable"
+        assert module.store.list_jobs() == []
+
+
+def test_unstubbed_governed_verifier_real_store_positive_and_negative_suite(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    pytest.importorskip("pyarrow")
+    pytest.importorskip("statsmodels.tsa.stattools")
+    probe = probe_sandbox_isolation()
+    if not probe.available:
+        pytest.skip(f"kernel unshare -rn isolation unavailable in this runner: {probe.reason}")
+
+    assert _gmd_mod is not None
+    assert _REAL_SNAPSHOT_MANIFEST_DIGEST is not None and _REAL_SNAPSHOT_MANIFEST_DIGEST.__name__ == "snapshot_manifest_digest"
+    assert (
+        _REAL_VERIFY_SERIES_BOUND_TO_OWNER_BARS is not None
+        and _REAL_VERIFY_SERIES_BOUND_TO_OWNER_BARS.__name__ == "verify_series_bound_to_owner_bars"
+    )
+    monkeypatch.setattr(_gmd_mod, "snapshot_manifest_digest", _REAL_SNAPSHOT_MANIFEST_DIGEST)
+    monkeypatch.setattr(_gmd_mod, "verify_series_bound_to_owner_bars", _REAL_VERIFY_SERIES_BOUND_TO_OWNER_BARS)
+
+    store_root = tmp_path / "market_data_store"
+    _snapshot_id, digest, args = _build_real_governed_store_and_args(store_root)
+    module, env = _load_gateway_module(
+        data_dir=str(tmp_path / "rwg-real-store"),
+        statsmodels_mcp_enabled="true",
+        statsmodels_backend="real",
+        extra_env={"GOVERNED_MARKET_STORE_ROOT": str(store_root)},
+    )
+    assert module._governed_verifier is module._default_governed_verifier
+
+    with mock.patch.dict("os.environ", env):
+        client = TestClient(module.app)
+
+        # Positive: real unstubbed manifest digest + owner-bar series binding + isolated statsmodels 0.15.0.
+        pos = client.post(
+            "/mcp",
+            headers=_host_headers(tenant_id="tenant-alpha", persona_id="persona-alpha", run_ref="run-real-1"),
+            json={
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/call",
+                "params": {"name": TOOL_QUANT_DIAGNOSTICS, "arguments": args},
+            },
+        ).json()["result"]
+        assert pos["isError"] is False, pos
+        rec = pos["structuredContent"]
+        assert rec["status"] == "completed"
+        assert rec["real_backend"] is True
+        assert rec["stub"] is False
+        assert rec["workspace_cleaned"] is True
+        assert rec["versions"].get("statsmodels")
+        assert {"cointegration", "var_vecm", "markov_switching"}.issubset(rec["results_summary"].keys())
+
+        assert client.get(rec["readback_path"], headers={"X-Pantheon-Tenant-Id": "tenant-alpha"}).status_code == 200
+        assert client.get(rec["readback_path"], headers={"X-Pantheon-Tenant-Id": "tenant-beta"}).status_code == 403
+        assert client.get(rec["readback_path"]).status_code == 403
+        assert len(module.store.list_jobs()) == 1
+
+        # Negative 1: wrong manifest digest.
+        bad_digest_args = {**args, "dataset_manifest_digest": "sha256:" + ("0" if digest[-1] != "0" else "1") * 64}
+        neg_digest = client.post(
+            "/mcp",
+            headers=_host_headers(),
+            json={
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "tools/call",
+                "params": {"name": TOOL_QUANT_DIAGNOSTICS, "arguments": bad_digest_args},
+            },
+        ).json()["result"]
+        assert neg_digest["isError"] is True
+        assert neg_digest["structuredContent"]["status_code"] == 403
+        assert neg_digest["structuredContent"]["reason"] == "governed_dataset_mismatch"
+
+        # Negative 2: tampered price_series value with valid snapshot_id and digest.
+        tampered_2330 = list(args["price_series"]["2330.TW"])
+        tampered_2330[-1] = round(tampered_2330[-1] + 5.0, 6)
+        bad_price_args = {**args, "price_series": {**args["price_series"], "2330.TW": tampered_2330}}
+        neg_price = client.post(
+            "/mcp",
+            headers=_host_headers(),
+            json={
+                "jsonrpc": "2.0",
+                "id": 3,
+                "method": "tools/call",
+                "params": {"name": TOOL_QUANT_DIAGNOSTICS, "arguments": bad_price_args},
+            },
+        ).json()["result"]
+        assert neg_price["isError"] is True
+        assert neg_price["structuredContent"]["status_code"] == 403
+        assert neg_price["structuredContent"]["reason"] == "governed_series_mismatch"
+
+        # Negative 3: unbound factor_series.
+        bad_factor_args = {**args, "factor_series": {"2330_RET": [0.05] * len(args["factor_series"]["2330_RET"])}}
+        neg_factor = client.post(
+            "/mcp",
+            headers=_host_headers(),
+            json={
+                "jsonrpc": "2.0",
+                "id": 4,
+                "method": "tools/call",
+                "params": {"name": TOOL_QUANT_DIAGNOSTICS, "arguments": bad_factor_args},
+            },
+        ).json()["result"]
+        assert neg_factor["isError"] is True
+        assert neg_factor["structuredContent"]["status_code"] == 403
+        assert neg_factor["structuredContent"]["reason"] == "governed_series_unbound"
+
+        # Negative 4: missing governance decision header.
+        neg_headers = _host_headers()
+        neg_headers.pop("X-Pantheon-Governance-Decision-Id")
+        neg_dec = client.post(
+            "/mcp",
+            headers=neg_headers,
+            json={
+                "jsonrpc": "2.0",
+                "id": 5,
+                "method": "tools/call",
+                "params": {"name": TOOL_QUANT_DIAGNOSTICS, "arguments": args},
+            },
+        ).json()["result"]
+        assert neg_dec["isError"] is True
+        assert neg_dec["structuredContent"]["status_code"] == 403
+        assert neg_dec["structuredContent"]["reason"] == "host_context_required"
+
+        # Negative 5: deferred qlib.
+        neg_qlib = client.post(
+            "/mcp",
+            headers=_host_headers(),
+            json={
+                "jsonrpc": "2.0",
+                "id": 6,
+                "method": "tools/call",
+                "params": {"name": "qlib", "arguments": {}},
+            },
+        ).json()["result"]
+        assert neg_qlib["isError"] is True
+        assert neg_qlib["structuredContent"]["status_code"] == 403
+        assert neg_qlib["structuredContent"]["reason"] == "activation_deferred"
+
+        assert len(module.store.list_jobs()) == 1
