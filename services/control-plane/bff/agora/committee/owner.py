@@ -180,7 +180,7 @@ def _human_personal_result_accepted(sf: Mapping[str, Any], item_owner: Any) -> b
     if reviewed_by == item_owner.strip():
         return False
     assignee = sf.get("assignee")
-    if isinstance(assignee, str) and assignee.strip() and reviewed_by == assignee.strip():
+    if assignee is not None and (not isinstance(assignee, str) or not assignee.strip() or reviewed_by == assignee.strip()):
         return False
     return True
 
@@ -212,17 +212,17 @@ def _result_attribution_ok(raw_item: Mapping[str, Any], sf: Any, owner_persona_i
     if sref == f"persona:{owner_persona_id}":
         item_owner = sf.get("owner")
         assignee_kind = sf.get("assignee_kind")
-        if item_owner is not None and not isinstance(item_owner, str):
+        if not isinstance(item_owner, str) or not item_owner.strip():
             return False
         if assignee_kind is not None and not isinstance(assignee_kind, str):
             return False
         if assignee_kind == "human":
             return mtype == "MT-2" and _human_personal_result_accepted(sf, item_owner)
-        if assignee_kind in {None, "persona"}:
+        if assignee_kind == "persona":
             assignee = sf.get("assignee")
             if assignee is not None and (not isinstance(assignee, str) or assignee != owner_persona_id):
                 return False
-            return mtype in {"MT-1", "MT-2", "MT-4"} and item_owner in {None, owner_persona_id}
+            return mtype in {"MT-1", "MT-2", "MT-4"} and item_owner == owner_persona_id
         return False
     return False
 
@@ -329,8 +329,23 @@ def _no_action_cites_meeting_action_result(
     *,
     cycle: Mapping[str, Any],
     bound_cases: Mapping[str, Optional[tuple[str, frozenset[str], frozenset[str]]]],
+    tenant_id: Any,
+    owner_persona_id: Optional[str],
 ) -> bool:
-    if d.get("kind") != "no_action" or d.get("status") != "no_action" or cycle.get("failure_reason"):
+    if (owner_persona_id is None
+            or d.get("kind") != "no_action"
+            or d.get("status") != "no_action"
+            or cycle.get("failure_reason")
+            or _reason_item_private(d)):
+        return False
+    d_tenant = d.get("tenant_id")
+    if d_tenant is not None and (not isinstance(d_tenant, str) or d_tenant != tenant_id):
+        return False
+    for key in ("persona_id", "sponsor_persona_id", "owner_persona_id", "accountable_persona_id", "owner"):
+        val = d.get(key)
+        if val is not None and (not isinstance(val, str) or val != owner_persona_id):
+            return False
+    if d.get("case_file_scope") != "cycle":
         return False
     cid = d.get("case_file_id")
     state = bound_cases.get(cid) if isinstance(cid, str) and cid else None
@@ -340,11 +355,12 @@ def _no_action_cites_meeting_action_result(
     d_digest = d.get("case_file_digest")
     if not isinstance(d_digest, str) or d_digest != raw_digest:
         return False
-    if d.get("case_file_scope") == "cycle" and isinstance(cycle.get("case_file"), Mapping):
-        header = cycle["case_file"]
-        if header.get("case_file_id") is not None and header.get("case_file_id") != cid:
-            return False
-        if header.get("digest") is not None and header.get("digest") != raw_digest:
+    header = cycle.get("case_file")
+    if header is not None:
+        if (not isinstance(header, Mapping)
+                or header.get("case_file_id") != cid
+                or header.get("digest") != raw_digest
+                or (header.get("scope") is not None and header.get("scope") != "cycle")):
             return False
     refs = d.get("cited_case_file_item_ids")
     if not isinstance(refs, list) or not refs:
@@ -359,13 +375,21 @@ def _decision_reason(
     *,
     cycle: Optional[Mapping[str, Any]] = None,
     bound_cases: Optional[Mapping[str, Optional[tuple[str, frozenset[str], frozenset[str]]]]] = None,
+    tenant_id: Any = None,
+    owner_persona_id: Optional[str] = None,
 ) -> dict:
     """The decision record's own recorded reason, verbatim; nothing derived or truncated."""
     kind = d.get("kind")
     if kind == "meeting_action":
         return _bounded_reason(d)
     if (kind == "no_action" and cycle is not None and bound_cases is not None
-            and _no_action_cites_meeting_action_result(d, cycle=cycle, bound_cases=bound_cases)):
+            and _no_action_cites_meeting_action_result(
+                d,
+                cycle=cycle,
+                bound_cases=bound_cases,
+                tenant_id=tenant_id,
+                owner_persona_id=owner_persona_id,
+            )):
         return _bounded_reason(d)
     return {}
 
@@ -412,7 +436,13 @@ def project_packet(packet: Mapping[str, Any]) -> dict:
         decisions.append({"kind": d.get("kind"), "status": d.get("status"), "case_file_id": d.get("case_file_id"),
                           "case_file_scope": d.get("case_file_scope"),
                           "none_applicable_reason": d.get("none_applicable_reason"),
-                          **_decision_reason(d, cycle=cycle, bound_cases=bound_cases),
+                          **_decision_reason(
+                              d,
+                              cycle=cycle,
+                              bound_cases=bound_cases,
+                              tenant_id=tenant,
+                              owner_persona_id=owner_persona_id,
+                          ),
                           **_citations(d.get("cited_case_file_item_ids"), known)})
     return {"status": "ok", "reason": None, "case_files": out, "decisions": decisions}
 

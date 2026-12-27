@@ -1177,9 +1177,9 @@ def test_no_action_reason_never_uses_cross_case_file_known_union_or_colliding_it
                 cf_b_plus["case_file_id"]: cf_b_plus,
             },
             "decisions": [
-                _bound_no_action(cf_a_for_mix, [item_id], secret_a, scope="proposal"),
-                _bound_no_action(cf_b_plus, [item_id], reason_b, scope="proposal"),
-                _bound_no_action(cf_b_plus, [item_id, mixed_other_id], secret_mix, scope="proposal"),
+                _bound_no_action(cf_a_for_mix, [item_id], secret_a),
+                _bound_no_action(cf_b_plus, [item_id], reason_b),
+                _bound_no_action(cf_b_plus, [item_id, mixed_other_id], secret_mix),
             ],
         },
     }
@@ -1724,6 +1724,221 @@ def test_no_action_reason_round3_codex_regressions(stack, tmp_path, monkeypatch)
             got = view["decisions"][0]
             assert got["status"] == "no_action" and got["cited_item_ids"] == cites, (name, suffix)
             assert "reason" not in got and secret not in json.dumps(view, ensure_ascii=False), (name, suffix)
+
+
+def test_no_action_reason_round4_codex_regressions(stack, tmp_path, monkeypatch):
+    from services.persona.persona_cycle_controller import _action_case_file
+
+    def obs_row(
+        n: int,
+        *,
+        owner: str = "persona-a",
+        assignee: str | None = None,
+        subject_ref: str = "pool:persona-a",
+        meeting_type: str = "MT-1",
+        assignee_kind: str = "persona",
+        state: str = "submitted",
+        review_decision: dict | None = None,
+    ) -> dict:
+        tid = f"rt-action-{n}" + ("0" * 31)
+        row = {
+            "ticket_id": tid,
+            "state": state,
+            "accepted": state == "accepted",
+            "revision": 5 if state == "submitted" else 6,
+            "owner": owner,
+            "assignee": owner if assignee is None else assignee,
+            "assignee_kind": assignee_kind,
+            "subject_ref": subject_ref,
+            "meeting_id": f"mtg-day-{n}",
+            "meeting_type": meeting_type,
+            "acceptance_criterion": "Compare both periods",
+            "deliverable": "Document both observations",
+            "evidence_refs": [{
+                "kind": "research_note",
+                "artifact_id": f"note-{n}",
+                "checksum": "d" * 64,
+                "excerpt": "Owner submitted text",
+            }],
+        }
+        if review_decision is not None:
+            row["review_decision"] = review_decision
+        return row
+
+    def key(n: int) -> str:
+        return f"facts:meeting_action_result:{'rt-action-' + str(n) + ('0' * 31)}"
+
+    def build_case(rows: list[dict]) -> dict:
+        return _action_case_file(
+            {"subject": {"tenant_id": TENANT, "persona_id": "persona-a", "decision_type": "research_demand"},
+             "groups": {"facts": {"status": "ok", "items": []}},
+             "budgets": {}},
+            {"meeting_actions": {"verified_results": rows}},
+        )
+
+    def rehash_mod(case: dict, mod) -> dict:
+        updated = copy.deepcopy(case)
+        mod(updated["groups"]["facts"]["items"])
+        body = {k: v for k, v in updated.items() if k not in {"digest", "case_file_id"}}
+        digest = cf._digest(body)
+        return {"case_file_id": f"casefile-{digest[:24]}", "digest": digest, **body}
+
+    def read_packet(pkt: dict, pid: str):
+        pkt = {**pkt, "packet_id": pid}
+        client, store_path, _ = _compose_packet_app(tmp_path, monkeypatch, packets=(pkt,), store_name=f"{pid}-{uuid4()}.json")
+        before = store_path.read_bytes()
+        resp = client.get(f"/bff/ooda/packets/{pid}", headers=headers())
+        assert resp.status_code == 200, (pid, resp.text)
+        assert store_path.read_bytes() == before
+        return resp.json()["data"]["case_file_view"]
+
+    case_a = build_case([obs_row(1)])
+    case_b = build_case([obs_row(2)])
+    assert case_a["case_file_id"] != case_b["case_file_id"]
+    header_a = {"case_file_id": case_a["case_file_id"], "digest": case_a["digest"], "scope": "cycle"}
+
+    # Finding 1: strict cycle scope & unconditional cycle.case_file header check.
+    def _dec_with_scope(case: dict, cites: list[str], reason: str, scope: object = ..., **extra) -> dict:
+        d = _bound_no_action(case, cites, reason)
+        if scope is ...:
+            d.pop("case_file_scope", None)
+        else:
+            d["case_file_scope"] = scope
+        d.update(extra)
+        return d
+
+    f1_header_b_cases = [
+        ("cycle", "cycle"),
+        ("omitted", ...),
+        ("list", []),
+        ("unknown", "unknown"),
+        ("proposal", "proposal"),
+    ]
+    for label, scope_val in f1_header_b_cases:
+        secret = f"SECRET_F1_HEADER_B_{label}"
+        pkt = packet_with(
+            case_a,
+            case_files={case_a["case_file_id"]: case_a, case_b["case_file_id"]: case_b},
+            case_file=header_a,
+            decisions=[_dec_with_scope(case_b, [key(2)], secret, scope=scope_val)],
+        )
+        view = read_packet(pkt, f"r4-f1-hb-{label}")
+        got = view["decisions"][0]
+        assert got["status"] == "no_action" and got["cited_item_ids"] == [key(2)], label
+        assert "reason" not in got and secret not in json.dumps(view, ensure_ascii=False), label
+
+    for label, scope_val in (("omitted", ...), ("list", []), ("unknown", "unknown"), ("proposal", "proposal")):
+        secret = f"SECRET_F1_NOHDR_{label}"
+        pkt = packet_with(case_a, decisions=[_dec_with_scope(case_a, [key(1)], secret, scope=scope_val)])
+        view = read_packet(pkt, f"r4-f1-nh-{label}")
+        got = view["decisions"][0]
+        assert got["status"] == "no_action" and got["cited_item_ids"] == [key(1)], label
+        assert "reason" not in got and secret not in json.dumps(view, ensure_ascii=False), label
+
+    bad_headers = [
+        ("list", []),
+        ("empty", {}),
+        ("missing_digest", {"case_file_id": case_a["case_file_id"], "scope": "cycle"}),
+        ("proposal_scope", {**header_a, "scope": "proposal"}),
+    ]
+    for label, bad_header in bad_headers:
+        secret = f"SECRET_F1_BADHDR_{label}"
+        pkt = packet_with(
+            case_a,
+            case_file=bad_header,
+            decisions=[_bound_no_action(case_a, [key(1)], secret)],
+        )
+        view = read_packet(pkt, f"r4-f1-bh-{label}")
+        got = view["decisions"][0]
+        assert got["status"] == "no_action" and got["cited_item_ids"] == [key(1)], label
+        assert "reason" not in got and secret not in json.dumps(view, ensure_ascii=False), label
+
+    pos_f1 = read_packet(
+        packet_with(case_a, case_file=header_a, decisions=[_bound_no_action(case_a, [key(1)], "F1_POS_OK")]),
+        "r4-f1-pos",
+    )
+    assert pos_f1["decisions"][0]["reason"] == "F1_POS_OK"
+
+    # Finding 2: decision-level privacy and ownership conflicts.
+    f2_bad = [
+        ("tenant_b", {"tenant_id": "tenant-b"}),
+        ("persona_b", {"persona_id": "persona-b"}),
+        ("private_true", {"private": True}),
+        ("visibility_private", {"visibility": "private"}),
+        ("sponsor_b", {"sponsor_persona_id": "persona-b"}),
+        ("owner_b", {"owner": "persona-b"}),
+        ("rel_private", {"relevance_scope": "persona_private"}),
+        ("vis_list", {"visibility": ["private"]}),
+        ("tenant_list", {"tenant_id": ["tenant-a"]}),
+        ("persona_list", {"persona_id": ["persona-a"]}),
+    ]
+    for label, extra in f2_bad:
+        secret = f"SECRET_F2_{label}"
+        d = {**_bound_no_action(case_a, [key(1)], secret), **extra}
+        view = read_packet(packet_with(case_a, case_file=header_a, decisions=[d]), f"r4-f2-{label}")
+        got = view["decisions"][0]
+        assert got["status"] == "no_action" and got["cited_item_ids"] == [key(1)], label
+        assert "reason" not in got and secret not in json.dumps(view, ensure_ascii=False), label
+
+    f2_pos_decisions = [
+        _bound_no_action(case_a, [key(1)], "F2_PLAIN_OK"),
+        {**_bound_no_action(case_a, [key(1)], "F2_MATCH_OK"),
+         "tenant_id": TENANT, "persona_id": "persona-a", "private": False, "visibility": "shared"},
+    ]
+    f2_pos = read_packet(packet_with(case_a, case_file=header_a, decisions=f2_pos_decisions), "r4-f2-pos")
+    assert [d.get("reason") for d in f2_pos["decisions"]] == ["F2_PLAIN_OK", "F2_MATCH_OK"]
+
+    # Finding 3: ambiguous personal MT-2 results lacking explicit owner / assignee_kind.
+    valid_review = {
+        "decision": "accept",
+        "reviewed_by": "consultation-svc",
+        "reason": "Signed report verified",
+        "review_source": "mtg-next-mt2",
+    }
+    base_personal = build_case([
+        obs_row(1),
+        obs_row(2, owner="operator-1", subject_ref="persona:persona-a", meeting_type="MT-2",
+                assignee_kind="human", state="submitted"),
+    ])
+
+    def drop_sf_keys(keys: tuple[str, ...], updates: dict | None = None):
+        def _mod(xs):
+            for k in keys:
+                xs[1]["subject_fields"].pop(k, None)
+            if updates:
+                xs[1]["subject_fields"].update(updates)
+        return _mod
+
+    f3_bad_cases = [
+        ("drop_owner_assignee_kind", rehash_mod(base_personal, drop_sf_keys(("owner", "assignee", "assignee_kind")))),
+        ("drop_kind_only", rehash_mod(base_personal, drop_sf_keys(("assignee_kind",), {"owner": "persona-a", "assignee": "persona-a"}))),
+        ("drop_owner_only", rehash_mod(base_personal, drop_sf_keys(("owner",), {"assignee_kind": "persona", "assignee": "persona-a"}))),
+        ("mismatch_assignee", rehash_mod(base_personal, drop_sf_keys((), {"owner": "persona-a", "assignee_kind": "persona", "assignee": "operator-1"}))),
+    ]
+    for label, case in f3_bad_cases:
+        for suffix, cites in (("single", [key(2)]), ("mixed", [key(1), key(2)])):
+            secret = f"SECRET_F3_{label}_{suffix}"
+            view = read_packet(packet_with(case, decisions=[_bound_no_action(case, cites, secret)]), f"r4-f3-{label}-{suffix}")
+            got = view["decisions"][0]
+            assert got["status"] == "no_action" and got["cited_item_ids"] == cites, (label, suffix)
+            assert "reason" not in got and secret not in json.dumps(view, ensure_ascii=False), (label, suffix)
+
+    f3_positives = [
+        ("persona_mt2_pending", obs_row(2, owner="persona-a", subject_ref="persona:persona-a", meeting_type="MT-2",
+                                        assignee_kind="persona", state="submitted")),
+        ("pool_peer_mt1", obs_row(2, owner="persona-b", subject_ref="pool:persona-a", meeting_type="MT-1",
+                                  assignee_kind="persona", state="submitted")),
+        ("human_mt2_accepted", obs_row(2, owner="operator-1", subject_ref="persona:persona-a", meeting_type="MT-2",
+                                       assignee_kind="human", state="accepted", review_decision=valid_review)),
+    ]
+    for label, row in f3_positives:
+        case = build_case([obs_row(1), row])
+        expected = f"F3_POS_{label}"
+        view = read_packet(
+            packet_with(case, decisions=[_bound_no_action(case, [key(1), key(2)], expected)]),
+            f"r4-f3-pos-{label}",
+        )
+        assert view["decisions"][0]["reason"] == expected, label
 
 
 @pytest.mark.parametrize("observe_bundle,expect_reason", [
