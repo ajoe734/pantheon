@@ -391,3 +391,108 @@ def test_resolve_run_owners_present_unscoped_and_conflict_rules():
     ):
         with pytest.raises(Invalid, match=pattern):
             resolve_run_owners([bad_run], {}, "tenant-dev", 1)
+
+
+def document_sample():
+    """Four completed admissions, ten manual receipts, one with only a parameter stamp."""
+    snap = sample()
+    entries, tasks, runs = [], snap["tasks"]["body"], snap["runs"]["body"]
+    # Keep the two visible research tasks. The owner-only manual receipts are
+    # hidden in that view, including the legacy one absent from the Alpha page.
+    for i, count in enumerate((1, 4, 4, 1)):
+        tid = f"parent-{i}"
+        tasks.append(dict(task_id=tid, constraints={"tenant_id": TENANT}, status="completed", created_at=NOW))
+        entry = dict(snap["entries"]["body"][0], admission_id=f"doc-{i}", strategy_spec_id=f"spec-{i}",
+                     authority_task_id=tid, experiment_task_id=f"experiment-{i}",
+                     authority_run_ids=[], experiment_run_ids=[])
+        for j in range(count):
+            rid = f"outer-{i}-{j}"
+            entry["authority_run_ids"].append(rid)
+            entry["experiment_run_ids"].append(f"inner-{i}-{j}")
+            run = dict(run_id=rid, task_id=tid, status="completed", created_at=NOW,
+                       adapter="manual", dispatch_mode="manual", parameters={"tenant_id": TENANT})
+            if i:
+                run["tenant_id"] = TENANT
+            runs.append(run)
+        entries.append(entry)
+    snap["tasks"]["total"] = len(tasks)
+    snap["runs"]["total"] = len(runs)
+    snap["entries"] = capture(entries)
+    for page in snap["research_pages"]:
+        meta = page["body"]["meta"]
+        for row in (meta, meta["surfaces"]["research_tasks"]):
+            row["hidden_non_real_count"] += len(entries)
+    cards = [_project_alpha_factory_card(entry) for entry in entries]
+    stamped = [run for run in runs if "tenant_id" in run]
+    docs = _classify_cards(cards, {e["admission_id"]: e for e in entries}, stamped)
+    body = _build_alpha_factory_payload(
+        NOW, all_cards=cards, page=1, page_size=100, lane=None, surface=SOURCE,
+        extra_surfaces={"alpha_factory_runs": dict(SOURCE, runs_used=len(stamped))},
+        document_checked=docs, counts={"passes": dict(value=0, status="ok")})
+    snap["alpha_pages"] = [capture(body, page=1, page_size=100)]
+    return json.loads(json.dumps(snap))
+
+
+def test_document_only_stays_strict_offline(tmp_path):
+    from scripts.verify_research_alpha_owner_reads import document_links
+
+    snap = document_sample()
+    strict = verify_snapshot(snap, TENANT)
+    assert strict["failures"] == ["alpha.empty_sample"]
+    assert strict["counts"]["alpha_runs_used"] == 10  # 9 stamped receipts and one unrelated gate
+    assert document_links(snap, TENANT) == dict(live_document_checked=4, live_positive_pending=1,
+                                                live_replicated=0, live_authority_runs=10)
+    path = tmp_path / "docs.json"
+    path.write_text(json.dumps(snap))
+    result = subprocess.run([sys.executable, "-I", "-S", "-B", str(Path(__file__).with_name(
+        "verify_research_alpha_owner_reads.py")), "--tenant-id", TENANT, "--snapshot", str(path)],
+        capture_output=True, text=True, timeout=10)
+    assert result.returncode == 1 and not result.stderr and json.loads(result.stdout) == strict
+
+
+@pytest.mark.parametrize("path,value", [
+    ("entries.body.0.admission_id", None),
+    ("entries.body.0.approval_decision_id", ""),
+    ("entries.body.0.authority_task_id", "missing"),
+    ("entries.body.0.authority_run_ids", []),
+    ("entries.body.0.authority_run_ids", ["outer-1-0"]),
+    ("entries.body.1.authority_run_ids", ["outer-1-0"]),
+    ("entries.body.0.experiment_task_id", None),
+    ("entries.body.0.experiment_run_ids", []),
+    ("entries.body.0.experiment_run_ids", ["outer-0-0"]),
+    ("entries.body.0.experiment_run_ids", ["inner-1-0"]),
+    ("tasks.body.7.constraints.tenant_id", "other"),
+    ("tasks.body.7.constraints.data_scope", "synthetic"),
+    ("runs.body.3.parameters", {}),
+    ("runs.body.3.parameters.tenant_id", "foreign"),
+    ("runs.body.7.task_id", "parent-3"),
+    ("runs.body.7.status", "failed"),
+    ("runs.body.7.adapter", "stub"),
+    ("runs.body.7.metadata", {"replication_gate": {"passed": True}}),
+    ("alpha_pages.0.body.data.document_checked.1.document_check_reason", "gate_result_unavailable"),
+])
+def test_reject_unproven_document_links(path, value):
+    from scripts.verify_research_alpha_owner_reads import Invalid, document_links
+
+    snap = document_sample()
+    target = snap
+    *parents, field = path.split(".")
+    for key in parents:
+        target = target[int(key) if key.isdigit() else key]
+    target[field] = value
+    with pytest.raises(Invalid):
+        document_links(snap, TENANT)
+
+
+def test_inner_run_identity_when_available_before_redaction():
+    from scripts.verify_research_alpha_owner_reads import Invalid, document_links
+
+    snap = document_sample()
+    inner = dict(run_id="inner-0-0", task_id="experiment-0", status="completed", strategy_spec_id="spec-0")
+    params = snap["runs"]["body"][3]["parameters"]
+    params["experiment_run"] = inner
+    assert document_links(snap, TENANT)["live_authority_runs"] == 10
+    for key in (*inner, "tenant_id"):
+        params["experiment_run"] = dict(inner, **{key: "wrong"})
+        with pytest.raises(Invalid):
+            document_links(snap, TENANT)
