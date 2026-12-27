@@ -3,7 +3,7 @@
   "owner": "Claude",
   "reviewer": "Codex2",
   "implementation_commit": "1957c6ad3c71c522e0ec1b3cb7c5b07abbac703c",
-  "base_commit": "550db790cebdb1df3ad0bbc18fd471eb9ceaedbd",
+  "base_commit": "e16db5cb65f77eef7d25de47d42f7e8f01f601e5",
   "data": "synthetic records in isolated JSON/in-memory stores; no hosted data touched, nothing deployed",
   "contract": {
     "doc": "services/control-plane/bff/BFF_API_CONTRACT.md",
@@ -28,57 +28,59 @@
     ],
     "trace": "each change appends {ts, actor, description} to postmortem.timeline in the same compare-and-set write",
     "submit_roles_enforced_by": "both BFF (this route only) and owner",
-    "identity": "owner requires a non-blank actor claim (sub/actor_id/preferred_username, <=256 chars) and a role claim granting a lifecycle role; no default actor or role"
+    "identity": "owner requires a non-blank actor claim (sub/actor_id/preferred_username, <=256 chars) and a role claim granting a lifecycle role; no default actor or role",
+    "concurrency": "every status write requires the record that passed the tenant and order checks; a change in between is 409 with no timeline entry. review/approved create no delivery intent; a refused publish leaves an inert prepared record that is never delivered (existing EVO-003 behavior)",
+    "bff_confirmation": "the write follows no redirect; 200 only when the owner reply matches the requested postmortem_id, tenant_id and status, else 503 without owner data"
   },
   "tests": [
     {
       "command": "pytest services/postmortems services/incident services/evolution/tests/test_postmortem_evolution_decision_e2e.py services/foundation/tests/test_control_plane_postgres_owner_stores.py",
-      "result": "332 passed, 7 skipped",
+      "result": "338 passed, 7 skipped",
       "note": "skips include real-Postgres integration; not run",
-      "verified_on": "full run on the tree of f2dc89f9d7; origin/dev had no commits missing from the branch at run time"
+      "verified_on": "full run on the tree of 3603fc980a; origin/dev had no commits missing from the branch at run time"
     },
     {
       "command": "python services/incident/smoke_test_incident.py",
       "result": "59 passed, 0 failed",
-      "verified_on": "full run on the tree of f2dc89f9d7; origin/dev had no commits missing from the branch at run time"
+      "verified_on": "full run on the tree of 3603fc980a; origin/dev had no commits missing from the branch at run time"
     },
     {
       "command": "pytest, one file per run: bff/tests/test_postmortem_router.py, bff/tests/test_postmortem_owner_auth_headers.py, bff/test_loop_auto_bff004_cross_loop_drill.py, scripts/test_verify_e2e_evolution_loop.py, scripts/test_bff_route_diff.py",
-      "result": "37, 38, 5, 15 and 7 passed",
-      "verified_on": "full run on the tree of f2dc89f9d7; origin/dev had no commits missing from the branch at run time"
+      "result": "50, 38, 5, 15 and 7 passed",
+      "verified_on": "full run on the tree of 3603fc980a; origin/dev had no commits missing from the branch at run time"
     },
     {
       "command": "pytest bff/tests/test_postmortem_owner_read.py",
       "result": "11 passed, 1 failed (known_failures)",
-      "verified_on": "full run on the tree of f2dc89f9d7; origin/dev had no commits missing from the branch at run time"
+      "verified_on": "full run on the tree of 3603fc980a; origin/dev had no commits missing from the branch at run time"
     },
     {
       "command": "pytest bff/{test_normalized_route_uniqueness,test_route_resolution_no_shadowing,test_architecture_boundaries,test_no_undefined_call_symbols,test_execute_plans_contract_registry}.py bff/tests/{test_lifecycle_telemetry_governance_ports,test_bff_test_architecture}.py",
       "result": "112 passed, 1 skipped, 3 failed (known_failures)",
-      "verified_on": "full run on the tree of f2dc89f9d7; origin/dev had no commits missing from the branch at run time"
+      "verified_on": "full run on the tree of 3603fc980a; origin/dev had no commits missing from the branch at run time"
     },
     {
       "command": "python scripts/bff_route_diff.py --baseline docs/bff/contract_snapshots/route-diff-baseline.json --check-baseline",
       "result": "match",
-      "verified_on": "full run on the tree of f2dc89f9d7; origin/dev had no commits missing from the branch at run time"
+      "verified_on": "full run on the tree of 3603fc980a; origin/dev had no commits missing from the branch at run time"
     }
   ],
   "known_failures": [
     {
       "test": "test_architecture_boundaries.py::test_mutation_route_ownership_mapping_contract",
-      "cause": "fails on dev 44893440e3 with the same test name (66 omissions and 2 extra entries, unchanged by this branch)"
+      "cause": "fails on a clean export of dev e16db5cb65 with the same test name (this branch registers its own route in the ownership list)"
     },
     {
       "test": "test_architecture_boundaries.py::test_worker_ownership_and_partition_invariants",
-      "cause": "fails on dev 44893440e3 with the same test name"
+      "cause": "fails on a clean export of dev e16db5cb65 with the same test name"
     },
     {
       "test": "test_architecture_boundaries.py::test_symbol_dispositions_inventory_contract",
-      "cause": "fails on dev 44893440e3 with the same test name"
+      "cause": "fails on a clean export of dev e16db5cb65 with the same test name"
     },
     {
       "test": "tests/test_postmortem_owner_read.py::test_ac3_owner_paging_filtering_and_learning_feedback_bridge_compat",
-      "cause": "fails on dev 44893440e3 with the same test name"
+      "cause": "fails on a clean export of dev e16db5cb65 with the same test name"
     },
     {
       "test": "scripts/bff_route_manifest_backend.py --check",
@@ -92,7 +94,8 @@
   ],
   "residual_risks_outside_scope": [
     "POST /api/postmortems still accepts any initial status, including published, without authentication",
-    "POST /api/postmortems/{id}/link-evolution-decision has no authentication or tenant check"
+    "POST /api/postmortems/{id}/link-evolution-decision has no authentication or tenant check",
+    "BFF postmortem reads still follow redirects with the BFF read credential (pre-existing read path, not changed)"
   ],
   "manifest_sync_required": true,
   "storage_runtime_budget": {
@@ -123,7 +126,7 @@
       }
     }
   },
-  "verified_head": "f2dc89f9d7",
+  "verified_head": "3603fc980a",
   "review_rework": {
     "reviewed_head": "4fe9f36e7c7914cac16bae3e2610d852c7b8fae0",
     "fix_commit": "f2dc89f9d7",
@@ -133,5 +136,17 @@
       "AC3": "storage_runtime_budget completed below"
     }
   },
-  "registration_commit": "6399ddf0376daf4a2863efe4662b57d7d4bc2e80"
+  "registration_commit": "6399ddf0376daf4a2863efe4662b57d7d4bc2e80",
+  "review_rework_2": {
+    "reviewed_head": "c14936cfeb",
+    "fix_commits": [
+      "f0eb30ea6b",
+      "3603fc980a"
+    ],
+    "findings": {
+      "snapshot": "all owner status writes pass the verified source snapshot; race tests cover draft/review/approved with a content edit and a tenant change",
+      "redirect": "BFF status write uses an opener that refuses redirects; tested for 301/302/303/307/308 across two loopback origins",
+      "reply_check": "BFF rejects empty, non-object, partial or mismatched owner replies with 503"
+    }
+  }
 }
