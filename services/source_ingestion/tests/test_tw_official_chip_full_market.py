@@ -473,3 +473,152 @@ def test_adapter_strict_raw_date_validation_and_readback_roundtrip() -> None:
     assert derive(
         TWSE_MARGIN, meta, {"trade_date": meta["date"]}, is_session_day=governed_chip_session_day
     ) == (date(2026, 12, 24), None)
+
+
+def test_full_market_rejects_cross_session_and_mixed_batches_and_preserves_same_day() -> None:
+    from services.source_ingestion.chip_publication_schedule import governed_chip_session_day
+    from services.source_ingestion.runtime import SourceIngestionRuntime
+
+    derive = _load_shared_derive_helper()
+    fetch_1225 = datetime(2026, 12, 25, 8, 25, tzinfo=TAIPEI_TZ)
+    stored_1223 = {"2330": {"margin_balance": 100, "short_balance": 50}, "2317": {"margin_balance": 80, "short_balance": 40}}
+
+    def _no_call(calls):
+        def _lookup(cid, prev):
+            calls.append((cid, prev.isoformat()))
+            return stored_1223
+        return _lookup
+
+    specs = (
+        (TWSE_MARGIN, "tw_margin_short_balance", "TWSE"),
+        (TPEX_MARGIN, "tw_margin_short_balance", "TPEx"),
+        (TPEX_INST, "tw_institutional_flow", "TPEx"),
+    )
+    for cid, ds, venue in specs:
+        # Cross-session batch fails closed before emitting records or looking up previous session.
+        calls: list = []
+        adapter = TaiwanOfficialMarketDatasetAdapter(connector_id=cid, previous_session_lookup=_no_call(calls))
+        with pytest.raises(SourceEvidenceError, match="mixed session dates"):
+            adapter.records_from_payload(
+                ds, venue, [{"Code": "2330", "Date": "1151224"}, {"Code": "2317", "Date": "1151223"}],
+                fetch_time=fetch_1225, trace_id="t",
+            )
+        assert calls == [], cid
+
+        # Positive same-day 2-row batch keeps provider_listed_count=2 and passes rank/readback/derive.
+        ok_calls: list = []
+        ok_adapter = TaiwanOfficialMarketDatasetAdapter(connector_id=cid, previous_session_lookup=_no_call(ok_calls))
+        recs = ok_adapter.records_from_payload(
+            ds, venue, [{"Code": "2330", "Date": "1151224"}, {"Code": "2317", "Date": "1151224"}],
+            fetch_time=fetch_1225, trace_id="t",
+        )
+        assert ok_calls == [], cid
+        assert len(recs) == 2
+        assert {r.metadata["date"] for r in recs} == {"2026-12-24"}
+        assert {r.metadata["provider_listed_count"] for r in recs} == {2}
+        winner = max(recs, key=lambda r: SourceIngestionRuntime._source_record_rank_key(r, "run-1224", {"2330", "2317"}))
+        rb = SourceIngestionRuntime._source_record_readback(None, winner)
+        assert rb is not None
+        assert derive(
+            cid, rb["metadata"], rb["provenance"], is_session_day=governed_chip_session_day
+        ) == (date(2026, 12, 24), None)
+
+    # Margin mixed dated + dateless batches must fail closed without inferring the dateless row.
+    for cid, venue in ((TWSE_MARGIN, "TWSE"), (TPEX_MARGIN, "TPEx")):
+        for dated in ("1151223", "1151224"):
+            calls = []
+            adapter = TaiwanOfficialMarketDatasetAdapter(connector_id=cid, previous_session_lookup=_no_call(calls))
+            with pytest.raises(SourceEvidenceError, match="mixed provider-dated and dateless"):
+                adapter.records_from_payload(
+                    "tw_margin_short_balance", venue,
+                    [{"Code": "2330", "Date": dated}, {"Code": "2317"}],
+                    fetch_time=fetch_1225, trace_id="t",
+                )
+            assert calls == [], (cid, dated)
+
+    # TPEX_INST rejects missing-date rows instead of silently dropping them.
+    for payload in (
+        [{"Code": "2330", "Date": "1151224"}, {"Code": "2317"}],
+        [{"Code": "2317"}],
+    ):
+        with pytest.raises(SourceEvidenceError, match="missing required provider date"):
+            _adapter(TPEX_INST).records_from_payload(
+                "tw_institutional_flow", "TPEx", payload, fetch_time=fetch_1225, trace_id="t"
+            )
+
+
+@pytest.mark.parametrize("bad_date", [0, False])
+def test_full_market_rejects_falsy_non_absent_dates_zero_and_false(bad_date: int | bool) -> None:
+    from services.source_ingestion.chip_publication_schedule import governed_chip_session_day
+
+    derive = _load_shared_derive_helper()
+    fetch_1225 = datetime(2026, 12, 25, 8, 25, tzinfo=TAIPEI_TZ)
+    stored_1223 = {"2330": {"margin_balance": 100, "short_balance": 50}}
+
+    for cid, ds, venue in (
+        (TWSE_MARGIN, "tw_margin_short_balance", "TWSE"),
+        (TPEX_MARGIN, "tw_margin_short_balance", "TPEx"),
+        (TPEX_INST, "tw_institutional_flow", "TPEx"),
+    ):
+        for payload in (
+            [{"Code": "2330", "Date": bad_date}],
+            [{"Code": "2330", "Date": "1151224"}, {"Code": "2317", "Date": bad_date}],
+            {"Date": bad_date, "data": [{"Code": "2330"}]},
+        ):
+            calls: list = []
+
+            def _spy(c, prev, _calls=calls):
+                _calls.append((c, prev.isoformat()))
+                return stored_1223
+
+            adapter = TaiwanOfficialMarketDatasetAdapter(connector_id=cid, previous_session_lookup=_spy)
+            with pytest.raises(SourceEvidenceError, match="invalid raw date"):
+                adapter.records_from_payload(ds, venue, payload, fetch_time=fetch_1225, trace_id="t")
+            assert calls == [], (cid, bad_date, payload)
+
+        # Readback helper also distinguishes 0 / False from absent and rejects them.
+        for bad_meta, bad_prov in (
+            ({"date": "2026-12-24", "ingest_time": "2026-12-25T00:25:00Z", "raw_row": {"Date": bad_date}},
+             {"trade_date": "2026-12-24"}),
+            ({"date": bad_date, "ingest_time": "2026-12-25T00:25:00Z"}, {"trade_date": ""}),
+            ({"date": "", "normalized_row": {"date": bad_date}, "ingest_time": "2026-12-25T00:25:00Z"},
+             {"trade_date": ""}),
+            ({"date": "", "ingest_time": "2026-12-25T00:25:00Z"}, {"trade_date": bad_date}),
+        ):
+            sess, err = derive(cid, bad_meta, bad_prov, is_session_day=governed_chip_session_day)
+            assert sess is None and err, (cid, bad_date, bad_meta, bad_prov)
+
+
+def test_twse_margin_top_level_payload_date_roundtrip_and_tamper_rejection() -> None:
+    from services.source_ingestion.chip_publication_schedule import governed_chip_session_day
+
+    derive = _load_shared_derive_helper()
+    fetch_1224_early = datetime(2026, 12, 24, 20, 0, tzinfo=TAIPEI_TZ)
+    calls: list = []
+
+    def _spy(cid, prev):
+        calls.append((cid, prev.isoformat()))
+        return {}
+
+    adapter = TaiwanOfficialMarketDatasetAdapter(connector_id=TWSE_MARGIN, previous_session_lookup=_spy)
+    recs = adapter.records_from_payload(
+        "tw_margin_short_balance", "TWSE", {"Date": "1151224", "data": [{"Code": "2330"}]},
+        fetch_time=fetch_1224_early, trace_id="t",
+    )
+    assert calls == []
+    assert len(recs) == 1
+    meta = recs[0].metadata
+    assert meta["date"] == "2026-12-24"
+    assert meta["ingest_time"] == "2026-12-24T12:00:00Z"
+    assert meta["payload_raw_dates"] == {"Date": "1151224"}
+    assert "Date" not in meta["raw_row"]
+    assert derive(
+        TWSE_MARGIN, meta, {"trade_date": meta["date"]}, is_session_day=governed_chip_session_day
+    ) == (date(2026, 12, 24), None)
+
+    for tampered in ({"Date": "1151223"}, {"Date": 0}, {"Date": False}, {"bad": "1151224"}, "1151224"):
+        sess, err = derive(
+            TWSE_MARGIN, {**meta, "payload_raw_dates": tampered}, {"trade_date": meta["date"]},
+            is_session_day=governed_chip_session_day,
+        )
+        assert sess is None and err, tampered

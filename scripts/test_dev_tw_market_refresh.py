@@ -7822,3 +7822,162 @@ def test_refresh_entrypoint_taifex_weekend_missing_session_proceeds_to_catchup(t
     events = [json.loads(line) for line in events_file.read_text(encoding="utf-8").splitlines() if line]
     assert any(e.get("event") == "compose_run" for e in events)
     assert any(e.get("event") == "posture_clear" for e in events)
+
+
+def test_full_market_batch_falsy_and_payload_date_end_to_end_roundtrip(tmp_path: Path) -> None:
+    from services.source_ingestion.connectors import SourceEvidenceError
+    from services.source_ingestion.connectors.taiwan_official import TaiwanOfficialMarketDatasetAdapter
+    from services.source_ingestion.runtime import SourceIngestionRuntime
+
+    script_text = _deploy_script_text()
+    body = script_text.split("verify_bounded_source_refresh_readback() {", 1)[1].split("<<'PY'\n", 1)[1].split("\nPY\n", 1)[0]
+    shared_helpers = _shared_tw_refresh_helpers_py(script_text)
+    snap_1224 = _preflight_snapshot("2026-12-24", calendar_day="2026-12-25")
+    dt_1225 = datetime.fromisoformat("2026-12-25T08:25:00+08:00")
+    dt_1224_early = datetime.fromisoformat("2026-12-24T20:00:00+08:00")
+    (tmp_path / "projection.json").write_text("{}", encoding="utf-8")
+
+    def _wrap_readback(cid: str, rec_rb: dict[str, Any], *, run_id: str, observed_at: str, count: int) -> tuple[dict[str, Any], dict[str, Any]]:
+        rb = {
+            "connectors": [
+                {
+                    "connector_id": cid,
+                    "freshness": {
+                        "last_success_at": observed_at,
+                        "latest_receipt": {
+                            "ingest_run_id": run_id,
+                            "finished_at": observed_at,
+                            "normalized_count": count,
+                        },
+                        "source_timestamp_status": "valid",
+                        "status": "fresh",
+                    },
+                    "latest_source_record": rec_rb,
+                }
+            ]
+        }
+        receipts = {
+            "receipts": [
+                {
+                    "connector_id": cid,
+                    "status": "completed",
+                    "typed_failure": None,
+                    "source_timestamp": observed_at,
+                    "source_timestamp_status": "valid",
+                    "finished_at": observed_at,
+                    "ingest_run_id": run_id,
+                    "normalized_count": count,
+                }
+            ]
+        }
+        return rb, receipts
+
+    # 1. All 3 full-market connectors: same-day 2-row batch passes preflight skip + terminal complete 2/2;
+    #    cross-session 2-row batch fails closed before producing records.
+    specs = (
+        ("tw-official-twse-margin-balances", "tw_margin_short_balance", "TWSE"),
+        ("tw-official-tpex-margin-balances", "tw_margin_short_balance", "TPEx"),
+        ("tw-official-tpex-institutional-flow", "tw_institutional_flow", "TPEx"),
+    )
+    for cid, ds, venue in specs:
+        adapter = TaiwanOfficialMarketDatasetAdapter(connector_id=cid)
+        with pytest.raises(SourceEvidenceError, match="mixed session dates"):
+            adapter.records_from_payload(
+                ds, venue, [{"Code": "2330", "Date": "1151224"}, {"Code": "2317", "Date": "1151223"}],
+                fetch_time=dt_1225, trace_id="t",
+            )
+        recs = adapter.records_from_payload(
+            ds, venue, [{"Code": "2330", "Date": "1151224"}, {"Code": "2317", "Date": "1151224"}],
+            fetch_time=dt_1225, trace_id="t",
+        )
+        run_id = f"run-1224-{cid}"
+        for rec in recs:
+            rec.metadata["source_ingest_run_id"] = run_id
+        winner = max(recs, key=lambda r: SourceIngestionRuntime._source_record_rank_key(r, run_id, {"2330", "2317"}))
+        rec_rb = SourceIngestionRuntime._source_record_readback(None, winner)
+        assert rec_rb is not None
+        rb, receipts = _wrap_readback(cid, rec_rb, run_id=run_id, observed_at="2026-12-25T00:25:00Z", count=2)
+        pf = _run_preflight_script(False, dt_1225, snap_1224, profile=(cid, ds), readback=rb)
+        assert (pf["status"], pf["reason"], pf["session_date"]) == ("skipped", "holiday", "2026-12-24"), (cid, pf)
+        rb_path, rc_path = tmp_path / f"rb_{cid}.json", tmp_path / f"rc_{cid}.json"
+        rb_path.write_text(json.dumps(rb), encoding="utf-8")
+        rc_path.write_text(json.dumps(receipts), encoding="utf-8")
+        proc = _exec_embedded_python(
+            body,
+            [cid, "2026-12-25T00:25:00Z", str(rc_path), str(rb_path), str(tmp_path / "projection.json"), "", ds],
+            env={"TW_REFRESH_SHARED_HELPERS_PY": shared_helpers},
+            label=f"verify_same_day_{cid}",
+        )
+        assert proc.returncode == 0, (cid, proc.stderr, proc.stdout)
+        cov_line = next(line for line in proc.stdout.splitlines() if line.startswith("chip_coverage "))
+        cov = json.loads(cov_line.removeprefix("chip_coverage "))
+        assert (cov["status"], cov["stored_count"], cov["provider_listed_count"]) == ("complete", 2, 2), (cid, cov)
+
+        # 2. Falsy non-absent Date=0 / False in readback makes preflight proceed and verifier reject.
+        for bad_date in (0, False):
+            for meta_patch in ({"raw_row": {"Date": bad_date}}, {"date": bad_date}):
+                bad_rb = _chip_readback_record(
+                    cid, ds, "tw-official", f"{ds}.v1", venue, "2026-12-24",
+                    observed_at="2026-12-25T00:25:00Z",
+                    meta_extra={"provider_listed_count": 2, "ingest_time": "2026-12-25T00:25:00Z", **meta_patch},
+                    freshness_extra={"latest_receipt": {"ingest_run_id": "run-2026-12-24", "finished_at": "2026-12-25T00:25:00Z", "normalized_count": 2}},
+                )
+                pf_bad = _run_preflight_script(False, dt_1225, snap_1224, profile=(cid, ds), readback=bad_rb)
+                assert pf_bad["status"] == "proceed", (cid, bad_date, meta_patch, pf_bad)
+                rb_path.write_text(json.dumps(bad_rb), encoding="utf-8")
+                bad_rc = {
+                    "receipts": [
+                        {
+                            "connector_id": cid, "status": "completed", "typed_failure": None,
+                            "source_timestamp": "2026-12-25T00:25:00Z", "source_timestamp_status": "valid",
+                            "finished_at": "2026-12-25T00:25:00Z", "ingest_run_id": "run-2026-12-24", "normalized_count": 2,
+                        }
+                    ]
+                }
+                rc_path.write_text(json.dumps(bad_rc), encoding="utf-8")
+                proc_bad = _exec_embedded_python(
+                    body,
+                    [cid, "2026-12-25T00:25:00Z", str(rc_path), str(rb_path), str(tmp_path / "projection.json"), "", ds],
+                    env={"TW_REFRESH_SHARED_HELPERS_PY": shared_helpers},
+                    label=f"verify_falsy_{cid}_{bad_date}",
+                )
+                assert proc_bad.returncode != 0, (cid, bad_date, meta_patch, proc_bad.stdout)
+
+    # 3. TWSE_MARGIN top-level payload Date round-trips through readback, terminal verifier, and 12/25 preflight.
+    twse_cid, twse_ds = "tw-official-twse-margin-balances", "tw_margin_short_balance"
+    early_recs = TaiwanOfficialMarketDatasetAdapter(connector_id=twse_cid).records_from_payload(
+        twse_ds, "TWSE", {"Date": "1151224", "data": [{"Code": "2330"}]},
+        fetch_time=dt_1224_early, trace_id="t",
+    )
+    early_run_id = "run-1224-early"
+    early_recs[0].metadata["source_ingest_run_id"] = early_run_id
+    early_rb_rec = SourceIngestionRuntime._source_record_readback(None, early_recs[0])
+    assert early_rb_rec is not None
+    assert early_rb_rec["metadata"]["payload_raw_dates"] == {"Date": "1151224"}
+    early_rb, early_rc = _wrap_readback(twse_cid, early_rb_rec, run_id=early_run_id, observed_at="2026-12-24T12:00:00Z", count=1)
+    rb_e, rc_e = tmp_path / "rb_early.json", tmp_path / "rc_early.json"
+    rb_e.write_text(json.dumps(early_rb), encoding="utf-8")
+    rc_e.write_text(json.dumps(early_rc), encoding="utf-8")
+    proc_e = _exec_embedded_python(
+        body,
+        [twse_cid, "2026-12-24T12:00:00Z", str(rc_e), str(rb_e), str(tmp_path / "projection.json"), "", twse_ds],
+        env={"TW_REFRESH_SHARED_HELPERS_PY": shared_helpers},
+        label="verify_top_level_date_2026-12-24T12:00:00Z",
+    )
+    assert proc_e.returncode == 0, (proc_e.stderr, proc_e.stdout)
+    pf_e = _run_preflight_script(False, dt_1225, snap_1224, profile=(twse_cid, twse_ds), readback=early_rb)
+    assert (pf_e["status"], pf_e["reason"], pf_e["session_date"]) == ("skipped", "holiday", "2026-12-24"), pf_e
+
+    for tampered in ({"Date": "1151223"}, {"Date": 0}, {"Date": False}, "1151224"):
+        bad_early = json.loads(json.dumps(early_rb))
+        bad_early["connectors"][0]["latest_source_record"]["metadata"]["payload_raw_dates"] = tampered
+        pf_t = _run_preflight_script(False, dt_1225, snap_1224, profile=(twse_cid, twse_ds), readback=bad_early)
+        assert pf_t["status"] == "proceed", (tampered, pf_t)
+        rb_e.write_text(json.dumps(bad_early), encoding="utf-8")
+        proc_t = _exec_embedded_python(
+            body,
+            [twse_cid, "2026-12-24T12:00:00Z", str(rc_e), str(rb_e), str(tmp_path / "projection.json"), "", twse_ds],
+            env={"TW_REFRESH_SHARED_HELPERS_PY": shared_helpers},
+            label="verify_top_level_tampered",
+        )
+        assert proc_t.returncode != 0, (tampered, proc_t.stdout)
