@@ -483,6 +483,8 @@ VOLUME_COMPONENTS_REPLAY_DAYS = 730  # consumed bundles older than this are past
 VOLUME_COMPONENTS_MAX_DEFERRED = 600  # refused bundles waiting for room; the collector stores no more than this
 # Consumed bundles one pull may read again (manifest + items.jsonl each), within its read budget.
 VOLUME_COMPONENTS_MAX_REREADS = 8
+# Run files one pull reads for the caches their rows name; the rest is read by later pulls.
+VOLUME_COMPONENTS_REFERENCE_SCAN_BYTES = 128 * 1024 * 1024
 # What a consumed bundle lists, by (scope, index entry): immutable, so it is read once per process.
 _COMPONENT_ROWS: OrderedDict[tuple, tuple[tuple[str | None, str, str], ...]] = OrderedDict()
 _COMPONENT_ROWS_ENTRIES = 256
@@ -493,6 +495,8 @@ _COMPONENT_BLOCKED: OrderedDict[tuple, tuple[int, bool]] = OrderedDict()  # (tur
 _COMPONENT_SEALED: OrderedDict[str, tuple] = OrderedDict()  # file stats of caches last hashed as intact
 _COMPONENT_KEYS = 1500
 _COMPONENT_LOCK = threading.Lock()
+# (run file, size, mtime_ns) -> cache directories its rows name; one entry per stored run file.
+_COMPONENT_CITATIONS: "OrderedDict[tuple, frozenset[str]]" = OrderedDict()
 VOLUME_COMPONENTS_LOCK = "volume-components.lock"
 VOLUME_COMPONENTS_PRUNING_PREFIX = ".pruning-"
 VOLUME_COMPONENTS_PARTLY_PRUNED = ".partly-pruned"  # marks a restored cache that lacks files
@@ -640,25 +644,42 @@ class _ComponentsHold:
             self.lock = None
 
 
-def sealed_component_cache(bundle: Path) -> bool:
-    """A cached components bundle whose receipt matches its manifest and that holds exactly its files."""
+def sealed_component_cache(bundle: Path, *, source_id: str | None = None,
+                           connector_id: str | None = None) -> bool:
+    """A cached components bundle whose receipt binds it and that holds exactly its listed files.
+
+    The receipt must name the manifest, source, connector and whole cursor of this very copy; the
+    consumer also passes the source and connector it expects.
+    """
     try:
         receipt = json.loads((bundle / "persisted_boundary.json").read_bytes())
-        manifest = (bundle / "manifest.json").read_bytes()
-        items = json.loads(manifest)["items"]
+        data = (bundle / "manifest.json").read_bytes()
+        manifest = json.loads(data)
+        items = manifest["items"]
+        run_id = bundle.name.partition("bundle-")[2]
         if (not isinstance(items, list)
-                or receipt["cache_manifest_sha256"] != _sha256(manifest)
-                or not str(receipt["cursor"]).endswith(f"#{bundle.name.partition('bundle-')[2]}")):
+                or manifest["run_id"] != run_id
+                or receipt["cache_manifest_sha256"] != _sha256(data)
+                or receipt["manifest_sha256"] != manifest["producer_manifest_sha256"]
+                or receipt["source_id"] != manifest["source_id"]
+                or receipt["cursor"] != _cursor_key(_utc(manifest["finished_at"], "finished_at"), run_id)
+                or _slug(receipt["connector_id"]) != bundle.parents[2].name
+                or source_id not in (None, receipt["source_id"])
+                or connector_id not in (None, receipt["connector_id"])):
             return False
         files = {Path(item["raw_path"]).name: str(item["content_sha256"]).lower() for item in items}
         if {p.name for p in bundle.iterdir()} != {*files, "manifest.json", "persisted_boundary.json"}:
             return False
         return all(_sha256((bundle / name).read_bytes()) == sha for name, sha in files.items())
-    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+    except (OSError, ValueError, KeyError, TypeError, AttributeError, IndexError):
         return False
 
 
-def _still_sealed(cache: Path) -> bool:
+def _manifest_sha(manifest: Mapping[str, Any]) -> str:
+    return _sha256(json.dumps(dict(manifest), sort_keys=True).encode())
+
+
+def _still_sealed(cache: Path, source_id: str, connector_id: str) -> bool:
     """``sealed_component_cache``, hashing again only after a file of an intact copy changed."""
     try:
         signature = tuple(sorted(
@@ -666,17 +687,61 @@ def _still_sealed(cache: Path) -> bool:
             for entry in os.scandir(cache) for st in (entry.stat(follow_symlinks=False),)))
     except OSError:
         return False
-    key = str(cache)
+    key = (str(cache), source_id, connector_id)
     with _COMPONENT_LOCK:
         if _COMPONENT_SEALED.get(key) == signature:
             return True
-    if not sealed_component_cache(cache):
+    if not sealed_component_cache(cache, source_id=source_id, connector_id=connector_id):
         return False
     with _COMPONENT_LOCK:
         _COMPONENT_SEALED[key] = signature
         while len(_COMPONENT_SEALED) > _COMPONENT_KEYS:
             _COMPONENT_SEALED.popitem(last=False)
     return True
+
+
+def _cited_component_caches(root: Path, prefix: str) -> tuple[set[str], int]:
+    """Cache directories under ``prefix`` that the ``raw_uri`` of a stored row names, newest days first.
+
+    A run file is read again only after it changed, and one call reads a bounded number of bytes.
+    The second value counts the run files whose references are not known yet: over that budget or
+    unreadable.
+    """
+    cited: set[str] = set()
+    unknown = read = 0
+    base = root / "normalized" / VOLUME_COMPONENT_DATASET
+    for path in sorted(base.glob("date=*/*"), key=lambda p: p.parent.name, reverse=True):
+        if not path.name.endswith((".jsonl", ".jsonl.gz")):
+            continue
+        try:
+            st = path.stat()
+            key = (str(path), st.st_size, st.st_mtime_ns)
+            with _COMPONENT_LOCK:
+                found = _COMPONENT_CITATIONS.get(key)
+            if found is None:
+                if read >= VOLUME_COMPONENTS_REFERENCE_SCAN_BYTES:
+                    unknown += 1
+                    continue
+                data = path.read_bytes()
+                if path.suffix == ".gz":
+                    data = gzip.decompress(data)
+                read += len(data)
+                # A line a writer has not finished yet is read once the file has grown.
+                uris = (json.loads(line).get("metadata", {}).get("raw_uri")
+                        for line in data[:data.rfind(b"\n") + 1].splitlines())
+                found = frozenset(PurePosixPath(str(uri)).parent.as_posix() for uri in uris if uri)
+                with _COMPONENT_LOCK:
+                    _COMPONENT_CITATIONS[key] = found
+                    while len(_COMPONENT_CITATIONS) > VOLUME_COMPONENTS_MAX_RUN_FILES:
+                        _COMPONENT_CITATIONS.popitem(last=False)
+        except FileNotFoundError:
+            continue  # removed by retention since the listing
+        except (OSError, EOFError, ValueError, AttributeError, zlib.error) as exc:
+            logger.error("volume components run file %s cannot be read: %s", path, exc)
+            unknown += 1
+            continue
+        cited.update(uri for uri in found if uri.startswith(prefix))
+    return cited, unknown
 
 
 def restore_component_leftovers(root: Path, referenced: Callable[[Path], bool] = lambda copy: False) -> None:
@@ -2030,6 +2095,23 @@ class CollectorBundleAdapter:
                  / f"date={entry.get('date')}" / f"bundle-{entry.get('run_id')}")
         return cache.is_dir() and not (cache / "persisted_boundary.json").is_file()  # still to be sealed
 
+    def _missing_cited_caches(self) -> tuple[set[str], int]:
+        """Caches a stored row still names that are gone, and how many run files are not checked yet.
+
+        A republished bundle that stored no row is named by none, so it is never missed.
+        """
+        root = self._raw_root()
+        cited, unknown = _cited_component_caches(root, f"raw/{_slug(self.connector_id)}/{_slug(self.dataset)}/")
+        return {PurePosixPath(uri).name for uri in cited if not (root / uri).is_dir()}, unknown
+
+    def _cited_files(self, bundle: VerifiedBundle) -> set[str]:
+        """Files of this bundle's cache that the ``raw_uri`` of a stored row names."""
+        cache = self._raw_bundle_path(bundle).relative_to(self._raw_root()).as_posix()
+        days = {match.group(0) for item_id in bundle.manifest_items
+                if (match := re.search(r"\d{4}-\d{2}-\d{2}", item_id))}
+        uris = (PurePosixPath(str(meta.get("raw_uri") or "")) for meta in self._stored_component_metadata(days))
+        return {uri.name for uri in uris if uri.parent.as_posix() == cache}
+
     def _unsealed_caches(self, claimed: set[str], sealing: set[str]) -> tuple[set[str], set[str]]:
         """Caches without a receipt: with rows no run file has, and with all rows stored but not sealed.
 
@@ -2044,7 +2126,7 @@ class CollectorBundleAdapter:
             if (cache / VOLUME_COMPONENTS_PARTLY_PRUNED).is_file():
                 continue
             if (cache / "persisted_boundary.json").is_file():
-                if not _still_sealed(cache):
+                if not _still_sealed(cache, self.source_id, self.connector_id):
                     unverified.add(cache.name)
                 continue
             try:
@@ -2571,7 +2653,12 @@ class CollectorBundleAdapter:
                                                                      for b in stored_bundles
                                                                      if b.cursor not in hold.unmatched})
                                 if self.source_type == "market" else (set(), set()))
+        missing_caches, unchecked = self._missing_cited_caches() if self.source_type == "market" else (set(), 0)
+        unverified |= missing_caches
         unverified -= {self._raw_bundle_path(b).name for b in verified if b.cursor in unfinished | hold.damaged}
+        if unchecked:
+            observed = {**observed, "health_state": "degraded", "reasons": (
+                *observed["reasons"], f"collector_volume_components_references_unchecked:{unchecked}")}
         if unverified:
             observed = {**observed, "health_state": "degraded", "reasons": (
                 *observed["reasons"], f"collector_volume_components_cache_unverified:{len(unverified)}")}
@@ -3930,7 +4017,7 @@ class CollectorBundleAdapter:
 
     def _boundary_ack(self, bundle: VerifiedBundle) -> dict[str, str]:
         return {"source_id": self.source_id, "connector_id": self.connector_id, "cursor": bundle.cursor,
-                "manifest_sha256": _sha256(json.dumps(dict(bundle.manifest), sort_keys=True).encode())}
+                "manifest_sha256": _manifest_sha(bundle.manifest)}
 
     def _acknowledge_boundary(self, bundle: VerifiedBundle) -> None:
         # Called only by the native delivery acknowledgement, after the
@@ -3966,6 +4053,7 @@ class CollectorBundleAdapter:
 
         A receipted copy must hold exactly its listed files. One without a receipt may be cut short
         by a stopped pull, unless ``complete``, but nothing in it may differ from the producer's.
+        A ``complete`` copy also holds every file a stored row names in it.
         """
         cache = self._raw_bundle_path(bundle)
         if not cache.is_dir():
@@ -3975,7 +4063,8 @@ class CollectorBundleAdapter:
             if receipt.exists():
                 stored = json.loads(receipt.read_bytes())
                 stored.pop("cache_manifest_sha256", None)
-                if stored != self._boundary_ack(bundle) or not sealed_component_cache(cache):
+                if stored != self._boundary_ack(bundle) or not sealed_component_cache(
+                        cache, source_id=self.source_id, connector_id=self.connector_id):
                     return False
             expected = {PurePosixPath(i["raw_path"]).name: str(i["content_sha256"]).lower()
                         for i in bundle.manifest_items.values()}
@@ -3983,13 +4072,16 @@ class CollectorBundleAdapter:
             manifest_path = cache / "manifest.json"
             if manifest_path.exists():
                 manifest = json.loads(manifest_path.read_bytes())
-                if {**manifest, "items": None} != {**bundle.manifest, "items": None} or any(
+                producer = manifest.pop("producer_manifest_sha256", None)
+                if producer not in (None, _manifest_sha(bundle.manifest)) or {
+                        **manifest, "items": None} != {**bundle.manifest, "items": None} or any(
                         bundle.manifest_items.get(i["item_id"]) != i for i in manifest["items"]):
                     return False
                 listed = {PurePosixPath(i["raw_path"]).name for i in manifest["items"]}
             names = {p.name for p in cache.iterdir() if not (p.name.startswith(".") and p.name.endswith(".tmp"))}
             names -= {"manifest.json", "persisted_boundary.json"}
-            if complete and (not manifest_path.exists() or names != listed):
+            if complete and (not manifest_path.exists() or names != listed
+                             or not self._cited_files(bundle) <= names):
                 return False
             return all(name in expected and _sha256((cache / name).read_bytes()) == expected[name]
                        for name in names)
@@ -4274,8 +4366,8 @@ class CollectorBundleAdapter:
         stored = self._stored_component_shas({str(row.get("trade_date") or "") for row in rows})
         return replace(bundle, items=tuple(row for row in rows if self._item_sha(bundle, row) not in stored))
 
-    def _stored_component_shas(self, days: Iterable[str]) -> set[str]:
-        stored: set[str] = set()
+    def _stored_component_metadata(self, days: Iterable[str]) -> Iterable[Mapping[str, Any]]:
+        """``metadata`` of every complete stored row of the sessions."""
         for day in days:
             for path in (self._raw_root() / "normalized" / VOLUME_COMPONENT_DATASET / f"date={day}").glob("*.jsonl*"):
                 opener = gzip.open if path.suffix == ".gz" else open
@@ -4283,11 +4375,13 @@ class CollectorBundleAdapter:
                     with opener(path, "rb") as handle:
                         for line in handle:
                             if line.endswith(b"\n"):
-                                row = (json.loads(line).get("metadata") or {}).get("normalized_row") or {}
-                                stored.add(row.get("item_content_sha256"))
+                                yield json.loads(line).get("metadata") or {}
                 except (OSError, EOFError, ValueError, AttributeError, zlib.error) as exc:
                     logger.error("volume components run file %s cannot be read: %s", path, exc)
-        return stored
+
+    def _stored_component_shas(self, days: Iterable[str]) -> set[str]:
+        return {(meta.get("normalized_row") or {}).get("item_content_sha256")
+                for meta in self._stored_component_metadata(days)}
 
     def _cached_rows_unstored(self, bundle: VerifiedBundle) -> bool:
         """Whether the cached copy lists a row no run file holds (its pull stopped before storing it)."""
@@ -4396,14 +4490,20 @@ class CollectorBundleAdapter:
         """
         deferred = self._deferred_components()
         codes = frozenset(_intraday_symbol_codes())
-        listed = tuple(row for row in bundle.items if row.get("symbol") in codes)
+        cache = self._raw_bundle_path(bundle)
+        cited = self._cited_files(bundle) if cache.is_dir() else set()
+
+        def needed(row: Mapping[str, Any]) -> bool:
+            item = bundle.manifest_items[str(row["id"])]
+            return row.get("symbol") in codes or PurePosixPath(item["raw_path"]).name in cited
+
+        listed = tuple(row for row in bundle.items if needed(row))
         if not listed:
             # A cached copy with rows never stored keeps waiting too, for the list to name them again.
             if bundle.cursor in deferred or (self._cache_unfinished(bundle)
                                              and self._defer_components(bundle.cursor)):
                 hold.unmatched.add(bundle.cursor)
             return
-        cache = self._raw_bundle_path(bundle)
         receipt = cache / "persisted_boundary.json"
         # Without a cache, another bundle stored these rows: there is nothing to complete.
         if _DEFER_ACK.get() and cache.is_dir() and not receipt.is_file():
@@ -4710,7 +4810,8 @@ class CollectorBundleAdapter:
                         item = bundle.manifest_items[str(row["id"]).strip()]
                         if (target / PurePosixPath(item["raw_path"]).name).exists():
                             items[item["item_id"]] = item
-                    manifest = {**manifest, "items": list(items.values())}
+                    manifest = {**manifest, "items": list(items.values()),
+                                "producer_manifest_sha256": _manifest_sha(bundle.manifest)}
                 tmp = manifest_path.with_name(f".manifest.{os.getpid()}.tmp")
                 tmp.write_text(json.dumps(manifest, sort_keys=True), encoding="utf-8")
                 os.replace(tmp, manifest_path)

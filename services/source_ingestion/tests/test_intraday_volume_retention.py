@@ -74,11 +74,14 @@ def _bundle(root: Path, fetched: str, *, days: tuple[str, ...] | None = None, se
         (path / f"{item_id}.json").write_text("{}")
         items.append({"item_id": item_id, "raw_path": f"raw/{item_id}.json",
                       "content_sha256": hashlib.sha256(b"{}").hexdigest()})
-    manifest = json.dumps({"items": items}).encode()
+    run_id = path.name.removeprefix("bundle-")
+    manifest = json.dumps({"items": items, "source_id": CONNECTOR, "run_id": run_id,
+                           "finished_at": "2024-01-01T00:00:00Z", "producer_manifest_sha256": "p"}).encode()
     (path / "manifest.json").write_bytes(manifest)
     if sealed:
         (path / "persisted_boundary.json").write_text(json.dumps({
-            "cursor": f"2024-01-01T00:00:00Z#{path.name.removeprefix('bundle-')}",
+            "cursor": f"2024-01-01T00:00:00Z#{run_id}", "source_id": CONNECTOR, "connector_id": CONNECTOR,
+            "manifest_sha256": "p",
             "cache_manifest_sha256": hashlib.sha256(manifest).hexdigest()}), encoding="utf-8")
     return path
 
@@ -1172,3 +1175,16 @@ def test_a_dry_run_over_rows_stored_before_the_lock_existed_writes_nothing(env):
     assert out["would_delete_partitions"] == 2 and _tree(env.root) == before
     assert env.run()["deleted_partitions"] == 2  # a real delete still takes the lock
     assert (env.root / cb.VOLUME_COMPONENTS_LOCK).is_file()
+
+
+@pytest.mark.parametrize("field, value", [
+    ("source_id", "other"), ("connector_id", "other"), ("manifest_sha256", "other"),
+    ("cursor", "2023-12-31T00:00:00Z#volume-components-2024-06-03"),
+])
+def test_a_copy_whose_receipt_does_not_bind_it_stays(env, field, value):
+    cache = _bundle(env.root, OLD)
+    _bundle(env.root, CUTOFF)
+    path = cache / "persisted_boundary.json"
+    path.write_text(json.dumps({**json.loads(path.read_bytes()), field: value}))
+    out = replace_today(env.sweeper(), env.root).run()["stores"]["volume_components"]
+    assert cache.exists() and out["deleted_partitions"] == 0

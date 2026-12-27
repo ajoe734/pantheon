@@ -842,3 +842,91 @@ def test_a_damaged_sealed_cache_stays_degraded_while_prices_flow(tmp_path, monke
     raw.write_bytes(original)
     repaired = _deliver(adapter, root, cursor=price.next_cursor, run="repaired")
     assert repaired.observed["health_state"] == "healthy", repaired.observed["reasons"]
+
+
+# ---- the receipt binds the copy, every cited file is there, a cited cache is not lost ---------------
+
+
+def _sealed_then_price(tmp_path, monkeypatch):
+    root, host, adapter, cursor = _setup_after_price(tmp_path, monkeypatch)
+    cursor = _deliver(adapter, root, cursor=cursor, run="components-1").next_cursor
+    (cache,) = _cache_dirs(root)
+    return root, host, adapter, cursor, cache
+
+
+def _degraded_while_prices_flow(root, host, adapter, cursor):
+    """An idle pull, a later price run and the idle pull after it, all degraded."""
+    first = _deliver(adapter, root, cursor=cursor, run="idle-before")
+    _publish_price_again(host)
+    price = _deliver(adapter, root, cursor=cursor, run="price-2")
+    last = _deliver(adapter, root, cursor=price.next_cursor, run="idle-after")
+    assert price.records and price.next_cursor != cursor
+    for pull in (first, price, last):
+        assert pull.observed["health_state"] == "degraded", pull.observed["reasons"]
+        assert "collector_volume_components_cache_unverified:1" in pull.observed["reasons"]
+    return price.next_cursor
+
+
+@pytest.mark.parametrize("field, value", [
+    ("source_id", "other"), ("connector_id", "other"), ("manifest_sha256", "0" * 64), ("cursor", "time"),
+])
+def test_a_receipt_that_does_not_bind_its_copy_stays_unverified(tmp_path, monkeypatch, field, value):
+    root, host, adapter, cursor, cache = _sealed_then_price(tmp_path, monkeypatch)
+    path = cache / "persisted_boundary.json"
+    receipt = json.loads(path.read_bytes())
+    if field == "cursor":
+        value = "2026-12-22T00:00:00Z#" + receipt["cursor"].partition("#")[2]
+    path.write_text(json.dumps({**receipt, field: value}))
+
+    assert not collector_bundle.sealed_component_cache(cache)
+    _degraded_while_prices_flow(root, host, adapter, cursor)
+
+
+@pytest.mark.parametrize("keep_manifest", [False, True])
+def test_a_cache_is_sealed_only_with_every_file_the_stored_rows_name(tmp_path, monkeypatch, keep_manifest):
+    root, host, adapter, cursor, cache = _stopped_before_ack(tmp_path, monkeypatch)
+    for path in cache.iterdir():
+        if path.name != "manifest.json" or not keep_manifest:
+            path.unlink()
+    adapter, _ = _clocked(adapter, host, monkeypatch, 3)
+    cited = [root / json.loads(line)["metadata"]["raw_uri"] for line in _lines(root, "normalized")]
+    assert len(cited) == 8
+
+    for i in range(10):
+        collector_bundle._METADATA_CACHE.clear()
+        result = _deliver(adapter, root, cursor=cursor, run=f"seal-{i}")
+        cursor = result.next_cursor
+        complete = all(path.is_file() for path in cited)
+        assert complete or not (cache / "persisted_boundary.json").exists()
+        assert complete or result.observed["health_state"] == "degraded", result.observed["reasons"]
+
+    assert collector_bundle.sealed_component_cache(cache)
+    assert all(path.is_file() for path in cited) and result.observed["health_state"] == "healthy"
+
+
+def test_a_cache_the_stored_rows_name_and_that_is_gone_stays_degraded(tmp_path, monkeypatch):
+    root, host, adapter, cursor, cache = _sealed_then_price(tmp_path, monkeypatch)
+    aside = tmp_path / "aside"
+    cache.rename(aside)
+
+    cursor = _degraded_while_prices_flow(root, host, adapter, cursor)
+    _restart()
+    again = _deliver(adapter, root, cursor=cursor, run="restarted")
+    assert "collector_volume_components_cache_unverified:1" in again.observed["reasons"]
+
+    aside.rename(cache)
+    repaired = _deliver(adapter, root, cursor=cursor, run="repaired")
+    assert repaired.observed["health_state"] == "healthy", repaired.observed["reasons"]
+
+
+def test_references_beyond_the_read_budget_are_checked_by_later_pulls(tmp_path, monkeypatch):
+    root, host, adapter, cursor, cache = _sealed_then_price(tmp_path, monkeypatch)
+    collector_bundle._COMPONENT_CITATIONS.clear()
+    monkeypatch.setattr(collector_bundle, "VOLUME_COMPONENTS_REFERENCE_SCAN_BYTES", 0)
+    first = _deliver(adapter, root, cursor=cursor, run="unchecked")
+    assert first.observed["health_state"] == "degraded"
+    assert "collector_volume_components_references_unchecked:1" in first.observed["reasons"]
+
+    monkeypatch.setattr(collector_bundle, "VOLUME_COMPONENTS_REFERENCE_SCAN_BYTES", 1)
+    second = _deliver(adapter, root, cursor=cursor, run="checked")
+    assert second.observed["health_state"] == "healthy", second.observed["reasons"]
