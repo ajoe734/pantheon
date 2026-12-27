@@ -109,7 +109,7 @@ def full_market_append(tmp_path_factory):
     MEASURED["keys"] = HOSTED_KEYS
     MEASURED["journal_bytes"] = path.stat().st_size
     store = LatestMarketSnapshotStore(path, store_mode="journal", compact_min_bytes=10**12)
-    store.reload()
+    assert store.journal_stats()["live_snapshot_count"] == HOSTED_KEYS
     before = path.stat().st_size
     batch = [base._record(i, base.CLOSES) for i in range(HOSTED_KEYS)]
 
