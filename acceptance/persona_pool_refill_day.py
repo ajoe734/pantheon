@@ -11,8 +11,9 @@ Read-only, through the BFF with the viewer credential the acceptance stage alrea
   (``pool_autonomy``: orient short measures, open demands, candidate_count and scoped registration receipts; decide; act discovery
   and publication);
 * ``GET /bff/personas/{id}`` at most once per relevant short persona when the
-  cycle packets show ``search_only`` or multiple open demands, to read the
-  viewer-authenticated, tenant-scoped ``meta.surfaces.open_demands``
+  cycle packets show ``search_only``, traced no-search, a first Act-created
+  demand, or multiple open demands, to read the viewer-authenticated,
+  tenant-scoped ``meta.surfaces.open_demands``
   (``status == "ok"``, ``source == "research_owner"``) and
   ``data.strategyPool.openDemands[].discovery.template_search`` evidence;
 * ``GET /bff/personas/{id}/strategy-pool/publish-history`` per short persona;
@@ -95,6 +96,16 @@ _EXPECTED_REPLICATION_STATUS = {
 }
 
 TICKET_ACTIONS = ("create_research_ticket", "promote_seed_candidate", "run_rapid_eval", "request_data_backfill")
+# Exact numerical check names emitted by services/research/replication/gate.py:1830-1853.
+NUMERICAL_BACKTEST_CHECKS = frozenset({
+    "sharpe_values_finite",
+    "oos_sharpe_positive_after_costs",
+    "oos_sharpe_exceeds_deflated_threshold",
+    "oos_sharpe_beats_buy_and_hold",
+    "oos_max_drawdown_within_mandate",
+    "oos_minimum_round_trips_met",
+    "walk_forward_consistent_across_folds",
+})
 
 
 def _stage(name: str, status: str, reason: str, ref: str = "", **values: Any) -> Dict[str, Any]:
@@ -361,6 +372,8 @@ def judge_persona(persona_id: str, cycles: List[Dict[str, Any]], history: Any, b
     stale_days = weekday_cycles(latest["day"], now.date()) if (now is not None and latest["day"] <= now.date()) else 0
     demand, run = _demand_run(cycles)
     decide = _dict(pool.get("decide"))
+    act_first_demands: set[str] = set()
+    act_created_order: List[str] = []
     if not demand:
         if any(
             ("persona_id" in c["pool"] and c["pool"].get("persona_id") != persona_id)
@@ -370,21 +383,44 @@ def judge_persona(persona_id: str, cycles: List[Dict[str, Any]], history: Any, b
             stages["demand_open"] = _stage("demand_open", "failed", "unreadable:registration_identity_mismatch", ref)
             return _finish(persona_id, latest, stages)
         opened = decide.get("kind") == "open_demand"
-        if opened and cycle_stale:
+        act_created_order = _act_created_demand_ids(latest)
+        if not act_created_order:
+            if opened and cycle_stale:
+                stages["demand_open"] = _stage(
+                    "demand_open", "failed", "stalled:stale_cycle", ref,
+                    weekday_cycles=stale_days, budget=SEARCH_BUDGET_CYCLES)
+            else:
+                stages["demand_open"] = _stage("demand_open", "pending" if opened else "failed",
+                                               "demand_opened_this_cycle" if opened else "short_pool_without_open_demand", ref)
+            stages["consultation"] = _consultation(
+                episode, latest, _stage("candidate_visible", "pending", "not_reached", ref))
+            stages["operator_decision"] = _operator(latest, stages["consultation"], fetch_decision)
+            result = _finish(persona_id, latest, stages)
+            pub = _dict(_dict(pool.get("act")).get("publication"))
+            result["publication"] = {
+                "status": pub.get("status"), "reason": pub.get("reason") or pub.get("consultation_reason"),
+                "operator_decision_id": pub.get("operator_decision_id"), "decision_mode": pub.get("decision_mode"),
+            }
+            return result
+        demand = act_created_order[0]
+        act_first_demands = set(act_created_order)
+        run = [latest]
+        if cycle_stale:
             stages["demand_open"] = _stage(
                 "demand_open", "failed", "stalled:stale_cycle", ref,
-                weekday_cycles=stale_days, budget=SEARCH_BUDGET_CYCLES)
+                demand_id=demand, weekday_cycles=stale_days, budget=SEARCH_BUDGET_CYCLES)
         else:
-            stages["demand_open"] = _stage("demand_open", "pending" if opened else "failed",
-                                           "demand_opened_this_cycle" if opened else "short_pool_without_open_demand", ref)
-        return _finish(persona_id, latest, stages)
-    age = weekday_cycles(run[0]["day"], latest["day"])
-    stages["demand_open"] = _stage("demand_open", "passed", "demand_open", ref, demand_id=demand,
-                                   age_weekday_cycles=age, since=str(run[0]["day"]))
+            stages["demand_open"] = _stage(
+                "demand_open", "pending", "demand_opened_this_cycle", ref, demand_id=demand)
+        age = 0
+    else:
+        age = weekday_cycles(run[0]["day"], latest["day"])
+        stages["demand_open"] = _stage("demand_open", "passed", "demand_open", ref, demand_id=demand,
+                                       age_weekday_cycles=age, since=str(run[0]["day"]))
 
     count = _orient(latest).get("candidate_count")
     latest_open_demands: List[str] = []
-    for raw_d in _list(_orient(latest).get("open_demands")):
+    for raw_d in (act_created_order if act_first_demands else _list(_orient(latest).get("open_demands"))):
         sd = str(raw_d)
         if sd not in latest_open_demands:
             latest_open_demands.append(sd)
@@ -394,22 +430,47 @@ def judge_persona(persona_id: str, cycles: List[Dict[str, Any]], history: Any, b
     demand_search_stages: Dict[str, Dict[str, Any]] = {}
     demand_bases: Dict[str, Dict[str, Any]] = {}
     for did in latest_open_demands:
-        d_run = run if did == demand else _demand_run_for(cycles, did)
-        d_searches = _discoveries(d_run, did)
-        d_age = age if did == demand else weekday_cycles(d_run[0]["day"], latest["day"])
+        if did in act_first_demands:
+            d_run = [latest]
+            d_searches = _discoveries(d_run, did)
+            d_age = 0
+            trace_obj = _orient(latest).get("registration_trace")
+            if trace_obj is not None and (
+                not isinstance(trace_obj, dict) or trace_obj.get("error")
+                or not latest.get("tenant_id") or latest["tenant_id"] != trace_obj.get("tenant_id")
+                or latest["pool"].get("persona_id") != persona_id
+            ):
+                base_st = _stage("registered", "failed", "unreadable:registration_identity_mismatch",
+                                 ref, demand_id=did, attempts=[])
+            elif d_searches:
+                base_st = _stage("registered", "pending", "search_only", ref,
+                                 demand_id=did, attempts=[], weekday_cycles=0,
+                                 budget=SAME_OUTCOME_BUDGET_CYCLES)
+            else:
+                base_st = _stage("registered", "pending", "not_reached", ref,
+                                 demand_id=did, attempts=[])
+        else:
+            d_run = run if did == demand else _demand_run_for(cycles, did)
+            d_searches = _discoveries(d_run, did)
+            d_age = age if did == demand else weekday_cycles(d_run[0]["day"], latest["day"])
+            base_st = _registered(d_run, did, d_searches, d_age)
         demand_runs[did] = d_run
         demand_searches[did] = d_searches
         demand_ages[did] = d_age
         demand_search_stages[did] = _search_attempted(
             did, d_searches, d_age, ref=ref, cycle_stale=cycle_stale, stale_days=stale_days)
-        demand_bases[did] = _registered(d_run, did, d_searches, d_age)
-    any_search = any(bool(demand_searches[did]) for did in latest_open_demands)
+        demand_bases[did] = base_st
     corrupt_trace = next(
         (st for st in demand_bases.values()
          if st["status"] == "failed" and st["reason"].startswith("unreadable:")
          and st["reason"] != "unreadable:registration_readback"),
         None,
     )
+    if corrupt_trace is None and _trace_has_cross_demand_conflict(cycles):
+        corrupt_trace = _stage(
+            "registered", "failed", "unreadable:registration_identity_mismatch",
+            ref, demand_id=demand, attempts=[],
+        )
     prior_open_demands = {str(d) for c in cycles for d in _list(_orient(c).get("open_demands"))}
     all_visible_refs: List[str] = []
     if corrupt_trace is None:
@@ -420,8 +481,10 @@ def judge_persona(persona_id: str, cycles: List[Dict[str, Any]], history: Any, b
     registration = demand_bases[demand]
     has_registration_trace = _orient(latest).get("registration_trace") is not None
     base_code, base_over = _base_reg_info(registration)
-    need_detail = any_search and fetch_detail is not None and corrupt_trace is None and (
-        (base_code == "search_only" and (has_registration_trace or base_over))
+    need_detail = fetch_detail is not None and corrupt_trace is None and (
+        bool(act_first_demands)
+        or (base_code == "search_only" and (has_registration_trace or base_over))
+        or (base_code == "not_reached" and has_registration_trace)
         or len(latest_open_demands) > 1
     )
     merged_search = _merge_search_stages(demand, latest_open_demands, demand_search_stages)
@@ -454,6 +517,7 @@ def judge_persona(persona_id: str, cycles: List[Dict[str, Any]], history: Any, b
                 persona_id=persona_id, latest=latest, now=now, snapshot_at=snapshot_at,
                 cycle_stale=cycle_stale, stale_days=stale_days,
                 prior_open_demands=prior_open_demands,
+                act_first_demands=act_first_demands,
             )
     else:
         registration = _merge_base_demands(demand, latest_open_demands, demand_bases, all_visible_refs)
@@ -466,13 +530,17 @@ def judge_persona(persona_id: str, cycles: List[Dict[str, Any]], history: Any, b
             weekday_cycles=stale_days, budget=SEARCH_BUDGET_CYCLES, **stale_values,
         )
     stages["registered"] = registration
-    visible = registration["values"].get("visible_refs", [])
+    identity_corrupt = (
+        corrupt_trace is not None
+        or registration["reason"] == "unreadable:registration_identity_mismatch"
+    )
+    visible = [] if identity_corrupt else registration["values"].get("visible_refs", [])
     if type(count) is not int or count < len(visible):
         stages["candidate_visible"] = _stage("candidate_visible", "failed", "unreadable:candidate_count", ref)
     elif visible:
         unseen_approved = [
             sid for sid in ordered_demands
-            if corrupt_trace is None
+            if not identity_corrupt
             and isinstance(demand_base_stages.get(sid), Mapping)
             and not demand_base_stages[sid]["values"].get("visible_refs")
             and (
@@ -512,13 +580,13 @@ def judge_persona(persona_id: str, cycles: List[Dict[str, Any]], history: Any, b
                 base_stage=demand_base_stages.get(sid),
                 reg_stage=demand_reg_stages.get(sid),
                 d_summary=demand_summaries.get(sid),
-                corrupt_trace=corrupt_trace is not None,
+                corrupt_trace=identity_corrupt,
             )
             for sid in ordered_demands
         }
         stages["candidate_visible"] = _merge_candidate_visible(demand, ordered_demands, vis_by_demand)
 
-    if corrupt_trace is None:
+    if not identity_corrupt:
         stages["consultation"] = _consultation(episode, latest, stages["candidate_visible"])
         stages["operator_decision"] = _operator(latest, stages["consultation"], fetch_decision)
         stages["admitted"] = _admitted(episode, stages["candidate_visible"], stages["operator_decision"], ref)
@@ -539,6 +607,48 @@ def judge_persona(persona_id: str, cycles: List[Dict[str, Any]], history: Any, b
     result["publication"] = {"status": pub.get("status"), "reason": pub.get("reason") or pub.get("consultation_reason"),
                              "operator_decision_id": pub.get("operator_decision_id"), "decision_mode": pub.get("decision_mode")}
     return result
+
+
+def _trace_has_cross_demand_conflict(cycles: List[Dict[str, Any]]) -> bool:
+    """Return True if two distinct demands claim the same registration attempt or approval identity."""
+    owners: Dict[tuple[str, str], str] = {}
+    fields = ("attempt_id", "registry_id", "candidate_ref", "approval_decision_id", "baseline_ref")
+    for cycle in cycles:
+        trace = _orient(cycle).get("registration_trace")
+        if not isinstance(trace, dict) or trace.get("error"):
+            continue
+        demands = trace.get("demands")
+        if not isinstance(demands, dict):
+            continue
+        for did, rows in demands.items():
+            if not isinstance(did, str) or not isinstance(rows, list):
+                continue
+            for row in rows:
+                if not isinstance(row, dict):
+                    continue
+                for field in fields:
+                    val = row.get(field)
+                    if not isinstance(val, str) or not val:
+                        continue
+                    key = (field, val)
+                    prior = owners.get(key)
+                    if prior is not None and prior != did:
+                        return True
+                    owners[key] = did
+    return False
+
+
+def _act_created_demand_ids(latest: Mapping[str, Any]) -> List[str]:
+    """Return distinct valid demand IDs newly created by ``latest`` cycle's Act phase."""
+    if _dict(latest["pool"].get("decide")).get("kind") != "open_demand":
+        return []
+    found: List[str] = []
+    for receipt in _receipts(latest):
+        if receipt.get("route") == "research:persona-demands" and receipt.get("created") is True:
+            did = receipt.get("demand_id")
+            if isinstance(did, str) and ID_RE.fullmatch(did) and did not in found:
+                found.append(did)
+    return found
 
 
 def _registration_result(cycle, demand):
@@ -892,10 +1002,12 @@ def _classify_gate_rejection(attempt: Mapping[str, Any], gate: Mapping[str, Any]
             isinstance(raw_failed, list)
             and bool(all_failed)
             and len(all_failed) == len(raw_failed)
+            and len(set(all_failed)) == len(all_failed)
             and isinstance(checks, dict)
             and bool(checks)
-            and all(isinstance(v, bool) for v in checks.values())
-            and all(checks.get(c) is False for c in all_failed)
+            and all(isinstance(k, str) and k in NUMERICAL_BACKTEST_CHECKS and isinstance(v, bool)
+                    for k, v in checks.items())
+            and set(all_failed) == {k for k, v in checks.items() if v is False}
         )
         if details.get("status") in (None, "failed") and has_run_id and checks_ok:
             if "status" in bt_summary and bt_summary.get("status") not in (None, "failed"):
@@ -944,6 +1056,7 @@ def _extract_demand_attempts(row: Mapping[str, Any], *, tenant_id: str, persona_
     assert created_at is not None
     ts = _dict(row.get("discovery")).get("template_search")
     ts_dict = ts if isinstance(ts, dict) else {}
+    ts_paper_only_invalid = "paper_only" in ts_dict and ts_dict.get("paper_only") is not True
     attempts_raw = ts_dict.get("attempts")
     if attempts_raw is not None and not isinstance(attempts_raw, dict):
         return "unreadable:open_demands_payload_invalid", {}
@@ -975,6 +1088,9 @@ def _extract_demand_attempts(row: Mapping[str, Any], *, tenant_id: str, persona_
             rday = _parse_day(attempt.get("attempt_day"))
             if rday == latest_day:
                 reused_latest += 1
+            continue
+        if ts_paper_only_invalid:
+            unverified_attempts += 1
             continue
         if not isinstance(aid, str) or not ID_RE.fullmatch(aid):
             unverified_attempts += 1
@@ -1008,9 +1124,22 @@ def _extract_demand_attempts(row: Mapping[str, Any], *, tenant_id: str, persona_
                 and gate.get("replication_status") != expected_rep):
             unverified_attempts += 1
             continue
+        expected_passed = attempt.get("status") == "admitted"
+        if "passed" in gate and gate.get("passed") is not expected_passed:
+            unverified_attempts += 1
+            continue
+        if "paper_only" in gate and gate.get("paper_only") is not True:
+            unverified_attempts += 1
+            continue
         raw_meta = gate.get("metadata")
         if raw_meta is not None:
             if not isinstance(raw_meta, dict):
+                unverified_attempts += 1
+                continue
+            if "paper_only" in raw_meta and raw_meta.get("paper_only") is not True:
+                unverified_attempts += 1
+                continue
+            if "passed_all_required" in raw_meta and raw_meta.get("passed_all_required") is not expected_passed:
                 unverified_attempts += 1
                 continue
             if "source_task_id" in raw_meta and raw_meta.get("source_task_id") != did:
@@ -1587,7 +1716,8 @@ def _apply_owner_evidence(open_demands: Dict[str, Dict[str, Any]],
                           snapshot_at: Optional[datetime] = None,
                           cycle_stale: bool = False,
                           stale_days: int = 0,
-                          prior_open_demands: Optional[set[str]] = None) -> tuple[
+                          prior_open_demands: Optional[set[str]] = None,
+                          act_first_demands: Optional[set[str]] = None) -> tuple[
                               Dict[str, Any], Dict[str, Any], Dict[str, Dict[str, Any]],
                               Dict[str, Dict[str, Any]], Dict[str, Dict[str, Any]], List[str]]:
     """Refine ``registered`` and ``search_attempted`` using scoped Research owner evidence without suppressing stalls."""
@@ -1626,6 +1756,17 @@ def _apply_owner_evidence(open_demands: Dict[str, Dict[str, Any]],
         else:
             extracted_by_demand[sid] = extracted
     deduped_by_demand = _deduplicate_owner_attempts(extracted_by_demand)
+    owner_attempts_by_demand: Dict[str, Dict[str, Any]] = {}
+    owner_attempt_owners: Dict[str, set[str]] = {}
+    for sid in sorted(open_demands):
+        if sid in extract_errors:
+            continue
+        raw_atts = _dict(_dict(open_demands[sid].get("discovery")).get("template_search")).get("attempts")
+        if isinstance(raw_atts, dict):
+            owner_attempts_by_demand[sid] = raw_atts
+            for aid in raw_atts:
+                if isinstance(aid, str) and aid:
+                    owner_attempt_owners.setdefault(aid, set()).add(sid)
 
     demand_base_stages: Dict[str, Dict[str, Any]] = dict(demand_bases)
     demand_summaries: Dict[str, Dict[str, Any]] = {}
@@ -1633,6 +1774,8 @@ def _apply_owner_evidence(open_demands: Dict[str, Dict[str, Any]],
     verdicts: Dict[str, tuple[str, str, int]] = {}
     merged_visible_refs = list(all_visible_refs)
     primary_summary: Optional[Dict[str, Any]] = None
+    trace_owner_conflict = False
+    is_act_first_mode = bool(act_first_demands)
 
     for sid in ordered_demands:
         is_primary = sid == demand
@@ -1645,7 +1788,30 @@ def _apply_owner_evidence(open_demands: Dict[str, Dict[str, Any]],
                 "reused_latest": 0, "reused_total": 0, "rejected_by_reason": {}, "last_evidence": None,
             })
             continue
-        if sid in demand_bases:
+        if is_act_first_mode:
+            if _is_act_created_sibling(
+                sid, open_demands[sid], latest=latest, prior_open_demands=prior_demands,
+                snapshot_at=snapshot_at, now=now,
+            ):
+                act_searches = _discoveries([latest], sid)
+                effective_search_stages[sid] = _search_attempted(
+                    sid, act_searches, 0, ref=latest["ref"], cycle_stale=cycle_stale, stale_days=stale_days)
+                existing_base = demand_bases.get(sid)
+                if existing_base is not None and existing_base["reason"].startswith("unreadable:"):
+                    base_stage = existing_base
+                else:
+                    base_stage = _stage(
+                        "registered", "pending", "search_only", latest["ref"],
+                        demand_id=sid, attempts=[], weekday_cycles=0, budget=SAME_OUTCOME_BUDGET_CYCLES,
+                    )
+                has_packet_search = bool(act_searches)
+            else:
+                base_stage = _stage(
+                    "registered", "failed", "unreadable:registration_identity_mismatch",
+                    latest["ref"], demand_id=sid, attempts=[],
+                )
+                has_packet_search = bool(demand_searches.get(sid))
+        elif sid in demand_bases:
             base_stage = demand_bases[sid]
             has_packet_search = bool(demand_searches.get(sid))
         elif _is_act_created_sibling(
@@ -1664,6 +1830,31 @@ def _apply_owner_evidence(open_demands: Dict[str, Dict[str, Any]],
             base_stage = _registered([latest], sid, [], 0)
             has_packet_search = bool(demand_searches.get(sid))
         demand_base_stages[sid] = base_stage
+        for tr in _list(base_stage["values"].get("attempts")):
+            if not isinstance(tr, dict):
+                continue
+            aid = tr.get("attempt_id")
+            if not isinstance(aid, str) or not aid:
+                continue
+            owners = owner_attempt_owners.get(aid)
+            if owners and any(other != sid for other in owners):
+                trace_owner_conflict = True
+                verdicts[sid] = ("failed", "unreadable:registration_identity_mismatch", 0)
+                break
+            att = owner_attempts_by_demand.get(sid, {}).get(aid)
+            if isinstance(att, dict):
+                if ("reused_from" in att
+                        or att.get("status") != "admitted"
+                        or (tr.get("status") == "approved" and (
+                            bool(att.get("registration_error"))
+                            or (isinstance(att.get("registration"), dict)
+                                and att["registration"].get("status") != "approved")
+                        ))):
+                    trace_owner_conflict = True
+                    verdicts[sid] = ("failed", "unreadable:registration_identity_mismatch", 0)
+                    break
+        if sid in verdicts:
+            continue
         for vref in base_stage["values"].get("visible_refs", []):
             if vref not in merged_visible_refs:
                 merged_visible_refs.append(vref)
@@ -1696,6 +1887,13 @@ def _apply_owner_evidence(open_demands: Dict[str, Dict[str, Any]],
                 demand_id=sid, age_weekday_cycles=summary["no_search_weekday_cycles"],
                 weekday_cycles=summary["no_search_weekday_cycles"], budget=SEARCH_BUDGET_CYCLES,
             )
+        elif (summary["state"] == "no_search_attempt"
+              and effective_search_stages[sid]["status"] == "pending"):
+            effective_search_stages[sid] = _stage(
+                "search_attempted", "pending", "no_search_attempt_yet", ref,
+                demand_id=sid, age_weekday_cycles=summary["no_search_weekday_cycles"],
+                weekday_cycles=summary["no_search_weekday_cycles"], budget=SEARCH_BUDGET_CYCLES,
+            )
         elif (effective_search_stages[sid]["status"] == "pending"
               and summary["search_reason"] != "no_template_search"):
             effective_search_stages[sid] = _stage(
@@ -1709,6 +1907,8 @@ def _apply_owner_evidence(open_demands: Dict[str, Dict[str, Any]],
         if is_primary:
             primary_summary = summary
 
+    if trace_owner_conflict:
+        merged_visible_refs = []
     merged_search = _merge_search_stages(demand, ordered_demands, effective_search_stages)
     demand_reg_stages: Dict[str, Dict[str, Any]] = {
         sid: _stage(
@@ -1727,7 +1927,7 @@ def _apply_owner_evidence(open_demands: Dict[str, Dict[str, Any]],
         base_values=extra,
         all_visible_refs=merged_visible_refs,
         summaries=demand_summaries,
-        primary_override=primary_base,
+        primary_override=None if trace_owner_conflict else primary_base,
         owner_ref=ref,
     )
     return registration, merged_search, demand_base_stages, demand_reg_stages, demand_summaries, ordered_demands

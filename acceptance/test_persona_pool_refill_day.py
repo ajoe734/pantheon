@@ -2899,3 +2899,334 @@ def test_act_created_sibling_demand_correlated_inside_budget_without_weakening_t
         bad_reg = stage(bad_report, "p1", "registered")
         assert bad_report["verdict"] == "failed", (label, bad_reg)
         assert bad_reg["status"] == "failed" and bad_reg["reason"] == expected_reason, (label, bad_reg)
+
+
+# ---------------------------------------------------------------------------
+# Codex R6 independent review regressions (POOL-REFILL-OWNER-PROGRESS-20261227).
+# ---------------------------------------------------------------------------
+
+@pytest.mark.parametrize("order", [("rd-1", "rd-2"), ("rd-2", "rd-1")])
+@pytest.mark.parametrize("with_detail", [True, False])
+def test_cross_demand_copied_approved_trace_fails_closed_both_orders(order, with_detail):
+    # Exact Codex R6 #1: candidate_cycles() + active env-1 v7 + rd-2 with discovery
+    # and rd-1's approved art-1 trace row copied into rd-2 (count stays 1).
+    cycles, history = candidate_cycles()
+    binding = {"runtime_id": "rt-1", "status": "active", "artifact_id": "env-1", "artifact_version": "v7",
+               "capital_pool_id": "cp-1", "deployment_mode": "paper"}
+    copied_cycles = json.loads(json.dumps(cycles))
+    for pk in copied_cycles:
+        pk["pool_autonomy"]["orient"]["open_demands"] = list(order)
+        pk["pool_autonomy"]["act"]["discovery"].append(
+            {"demand_id": "rd-2", "matched": 0, "reason": SEED, "actions": []}
+        )
+        approved_row = dict(pk["pool_autonomy"]["orient"]["registration_trace"]["demands"]["rd-1"][0])
+        pk["pool_autonomy"]["orient"]["registration_trace"]["demands"]["rd-2"] = [approved_row]
+    detail = _detail_body("p1", [
+        _demand_record("rd-1", "p1", created_at="2026-12-01T08:00:00Z", attempts={
+            "art-1": _fresh_attempt("art-1", "t:1", "rd-1", "p1", day="2026-12-04",
+                                    status="admitted", registration={"status": "approved"}),
+        }),
+        _demand_record("rd-2", "p1", created_at="2026-12-01T08:00:00Z", search_reason="run_time_budget_exhausted",
+                       attempts={"a2": _fresh_attempt("a2", "t:2", "rd-2", "p1", day="2026-12-03")}),
+    ], snapshot_at="2026-12-09T12:00:00Z")
+    if with_detail:
+        report = _run_with_details(copied_cycles, {"p1": detail}, now=NOW,
+                                   bindings=bindings_body([binding]), history=history)
+    else:
+        report = run(copied_cycles, history=history, bindings=bindings_body([binding]))
+    assert report["verdict"] == "failed" and report["failed_personas"] == ["p1"]
+    reg = stage(report, "p1", "registered")
+    assert reg["status"] == "failed" and reg["reason"] == "unreadable:registration_identity_mismatch"
+    for downstream in ("candidate_visible", "consultation", "operator_decision", "admitted", "published", "running"):
+        assert stage(report, "p1", downstream)["status"] != "passed", (order, with_detail, downstream)
+
+    # Positive control: removing the copied trace row from rd-2 lets rd-1 stay running while rd-2 is rejected/pending.
+    clean_cycles = json.loads(json.dumps(cycles))
+    for pk in clean_cycles:
+        pk["pool_autonomy"]["orient"]["open_demands"] = list(order)
+        pk["pool_autonomy"]["act"]["discovery"].append(
+            {"demand_id": "rd-2", "matched": 0, "reason": SEED, "actions": []}
+        )
+        pk["pool_autonomy"]["orient"]["registration_trace"]["demands"]["rd-2"] = []
+    ok_detail = _detail_body("p1", [
+        _demand_record("rd-1", "p1", created_at="2026-12-06T08:00:00Z", attempts={
+            "art-1": _fresh_attempt("art-1", "t:1", "rd-1", "p1", day="2026-12-08",
+                                    status="admitted", registration={"status": "approved"}),
+        }),
+        _demand_record("rd-2", "p1", created_at="2026-12-06T08:00:00Z", search_reason="run_time_budget_exhausted",
+                       attempts={"a2": _fresh_attempt("a2", "t:2", "rd-2", "p1", day="2026-12-08")}),
+    ], snapshot_at="2026-12-09T12:00:00Z")
+    ok_report = _run_with_details(clean_cycles, {"p1": ok_detail}, now=NOW,
+                                  bindings=bindings_body([binding]), history=history)
+    assert ok_report["verdict"] == "pending" and ok_report["failed_personas"] == []
+    assert stage(ok_report, "p1", "running")["status"] == "passed"
+    by_id = {d["demand_id"]: d for d in stage(ok_report, "p1", "registered")["values"]["open_demands"]}
+    assert by_id["rd-2"]["state"] == "active_evaluation"
+
+
+def test_owner_vs_trace_cross_demand_attempt_conflict_fails_closed():
+    # Trace claims art-1 on rd-2 only, while owner detail records art-1 under rd-1.
+    cycles, history = candidate_cycles()
+    binding = {"runtime_id": "rt-1", "status": "active", "artifact_id": "env-1", "artifact_version": "v7",
+               "capital_pool_id": "cp-1", "deployment_mode": "paper"}
+    for pk in cycles:
+        pk["pool_autonomy"]["orient"]["open_demands"] = ["rd-1", "rd-2"]
+        pk["pool_autonomy"]["act"]["discovery"].append(
+            {"demand_id": "rd-2", "matched": 0, "reason": SEED, "actions": []}
+        )
+        approved_row = pk["pool_autonomy"]["orient"]["registration_trace"]["demands"]["rd-1"].pop(0)
+        pk["pool_autonomy"]["orient"]["registration_trace"]["demands"]["rd-2"] = [approved_row]
+    detail = _detail_body("p1", [
+        _demand_record("rd-1", "p1", created_at="2026-12-04T08:00:00Z", attempts={
+            "art-1": _fresh_attempt("art-1", "t:1", "rd-1", "p1", day="2026-12-04",
+                                    status="admitted", registration={"status": "approved"}),
+        }),
+        _demand_record("rd-2", "p1", created_at="2026-12-04T08:00:00Z", attempts={}),
+    ], snapshot_at="2026-12-09T12:00:00Z")
+    report = _run_with_details(cycles, {"p1": detail}, now=NOW,
+                               bindings=bindings_body([binding]), history=history)
+    assert report["verdict"] == "failed" and report["failed_personas"] == ["p1"]
+    assert stage(report, "p1", "registered")["reason"] == "unreadable:registration_identity_mismatch"
+    for downstream in ("candidate_visible", "consultation", "operator_decision", "admitted", "published", "running"):
+        assert stage(report, "p1", downstream)["status"] != "passed", downstream
+
+
+def _first_act_created_packet(*, publication=None, receipt=None, discovery=None):
+    pk = packet("p1", "2026-12-25", demands=(), publication=publication,
+                decide={"kind": "open_demand", "short_measure": "no_live_members"},
+                discovery=discovery if discovery is not None else [
+                    {"demand_id": "rd-1", "matched": 0, "reason": None, "actions": []}
+                ],
+                receipts=[receipt] if receipt is not None else [
+                    {"route": "research:persona-demands", "demand_id": "rd-1", "created": True}
+                ])
+    return pk
+
+
+def _run_counting_details(packets, details, *, now=HOSTED_NOW):
+    calls = []
+
+    def detail_fn(pid):
+        calls.append(pid)
+        return details[pid]
+
+    report = probe.judge(
+        body(packets), lambda pid: {"data": {"published": {}}},
+        bindings_body([]), now, lambda did: {"decision_id": did, "status": "queued"},
+        fetch_detail=detail_fn,
+    )
+    return report, calls
+
+
+def test_first_act_created_demand_handles_dead_letter_exhaustion_and_pending():
+    # Exact Codex R6 #2: orient.open_demands=[], decide open_demand, Act research:persona-demands
+    # rd-1 created=True, discovery rd-1, owner created 2026-12-25T10:10:32Z.
+    rd1_created = "2026-12-25T10:10:32Z"
+
+    # 1. publication=DEAD + ordinary run_time_budget_exhausted -> 1 detail call, consultation failed.
+    pk_dead = _first_act_created_packet(publication=DEAD)
+    d_ord = _detail_body("p1", [_demand_record("rd-1", "p1", created_at=rd1_created,
+                                               search_reason="run_time_budget_exhausted", attempts={})])
+    r_dead, c_dead = _run_counting_details([pk_dead], {"p1": d_ord})
+    assert c_dead == ["p1"]
+    assert r_dead["verdict"] == "failed" and r_dead["failed_personas"] == ["p1"]
+    assert stage(r_dead, "p1", "registered")["status"] == "pending"
+    assert stage(r_dead, "p1", "registered")["values"]["owner_evidence"]["demand_id"] == "rd-1"
+    cons = stage(r_dead, "p1", "consultation")
+    assert cons["status"] == "failed" and "consultation_dead_lettered" in cons["reason"]
+
+    # 2. Unchanged publication + empty search_completed -> 1 detail call, exhausted failed.
+    pk_ok = _first_act_created_packet()
+    d_exh = _detail_body("p1", [_demand_record("rd-1", "p1", created_at=rd1_created,
+                                               search_reason="search_completed", attempts={}, excluded_by_reason={})])
+    r_exh, c_exh = _run_counting_details([pk_ok], {"p1": d_exh})
+    assert c_exh == ["p1"]
+    assert r_exh["verdict"] == "failed" and r_exh["failed_personas"] == ["p1"]
+    assert stage(r_exh, "p1", "registered")["reason"] == "stalled:template_search_exhausted"
+
+    # 3. Ordinary new demand (and with 1 fresh rejection) -> 1 detail call, pending.
+    r_pend, c_pend = _run_counting_details([pk_ok], {"p1": d_ord})
+    assert c_pend == ["p1"]
+    assert r_pend["verdict"] == "pending" and r_pend["failed_personas"] == []
+    assert stage(r_pend, "p1", "demand_open")["status"] == "pending"
+    assert stage(r_pend, "p1", "demand_open")["reason"] == "demand_opened_this_cycle"
+
+    d_rej = _detail_body("p1", [_demand_record(
+        "rd-1", "p1", created_at=rd1_created, search_reason="run_time_budget_exhausted",
+        attempts={"a1": _fresh_attempt("a1", "t:1", "rd-1", "p1", day="2026-12-25")},
+    )])
+    r_rej, c_rej = _run_counting_details([pk_ok], {"p1": d_rej})
+    assert c_rej == ["p1"]
+    assert r_rej["verdict"] == "pending"
+    assert stage(r_rej, "p1", "registered")["reason"] == "evaluation_rejected:real_backtest_validation"
+
+    # 4. Negative controls: pre-existing created_at, untraced approval, expired, missing.
+    for label, detail, expected in (
+        ("pre_existing", _detail_body("p1", [_demand_record("rd-1", "p1", created_at="2026-12-21T08:00:00Z")]),
+         "unreadable:registration_identity_mismatch"),
+        ("untraced_approval", _detail_body("p1", [_demand_record(
+            "rd-1", "p1", created_at=rd1_created,
+            attempts={"art-1": _fresh_attempt("art-1", "t:1", "rd-1", "p1", day="2026-12-25",
+                                              status="admitted", registration={"status": "approved"})},
+        )]), "unreadable:registration_readback"),
+        ("expired", _detail_body("p1", [_demand_record(
+            "rd-1", "p1", created_at=rd1_created, expires_at="2026-12-25T11:00:00Z",
+        )]), "stalled:demand_expired"),
+        ("missing", _detail_body("p1", []), "unreadable:open_demand_missing"),
+    ):
+        r_bad, c_bad = _run_counting_details([pk_ok], {"p1": detail})
+        assert c_bad == ["p1"], label
+        assert r_bad["verdict"] == "failed", (label, r_bad)
+        assert stage(r_bad, "p1", "registered")["reason"] == expected, (label, stage(r_bad, "p1", "registered"))
+
+    # 5. publication=DEAD with decide open_demand and no created receipt still fails consultation.
+    pk_no_rcpt = packet("p1", "2026-12-25", demands=(), publication=DEAD,
+                        decide={"kind": "open_demand", "short_measure": "no_live_members"},
+                        discovery=[], receipts=[])
+    r_nr, _ = _run_counting_details([pk_no_rcpt], {"p1": d_ord})
+    assert r_nr["verdict"] == "failed"
+    assert stage(r_nr, "p1", "consultation")["status"] == "failed"
+    assert "consultation_dead_lettered" in stage(r_nr, "p1", "consultation")["reason"]
+
+
+@pytest.mark.parametrize("demands", [("rd-1",), ("rd-1", "rd-2"), ("rd-2", "rd-1")])
+def test_single_traced_packet_empty_discovery_verifies_owner_no_search_age(demands):
+    # Exact Codex R6 #3: single Dec 25 _traced_packet with act.discovery=[], 1 or 2 owner
+    # demands created Dec 22 09Z has_search=False -> 1 bounded GET, stalled:no_search_attempt 3>2.
+    pk = _traced_packet("p1", "2026-12-25", demands=demands)
+    pk["pool_autonomy"]["act"]["discovery"] = []
+    over_detail = _detail_body("p1", [
+        _demand_record(did, "p1", created_at="2026-12-22T09:00:00Z", has_search=False)
+        for did in demands
+    ])
+    r_over, c_over = _run_counting_details([pk], {"p1": over_detail})
+    assert c_over == ["p1"]
+    assert r_over["verdict"] == "failed" and r_over["failed_personas"] == ["p1"]
+    s_over = stage(r_over, "p1", "search_attempted")
+    assert s_over["status"] == "failed" and s_over["reason"] == "stalled:no_search_attempt"
+    assert s_over["values"]["weekday_cycles"] == 3 and s_over["values"]["budget"] == 2
+
+    # Within-budget control: created Dec 23 09Z -> 2 weekday cycles <= 2, stays pending with true age.
+    ok_detail = _detail_body("p1", [
+        _demand_record(did, "p1", created_at="2026-12-23T09:00:00Z", has_search=False)
+        for did in demands
+    ])
+    r_ok, c_ok = _run_counting_details([pk], {"p1": ok_detail})
+    assert c_ok == ["p1"]
+    assert r_ok["verdict"] == "pending" and r_ok["failed_personas"] == []
+    s_ok = stage(r_ok, "p1", "search_attempted")
+    assert s_ok["status"] == "pending" and s_ok["reason"] == "no_search_attempt_yet"
+    assert s_ok["values"]["age_weekday_cycles"] == 2
+    assert s_ok["values"]["weekday_cycles"] == 2 and s_ok["values"]["budget"] == 2
+
+
+def test_single_traced_packet_empty_discovery_bounded_check_transport():
+    # Exercises probe.check to confirm exactly one GET /bff/personas/{pid} is issued.
+    pk = _traced_packet("p1", "2026-12-25", demands=("rd-1",))
+    pk["pool_autonomy"]["act"]["discovery"] = []
+    app_packets, app_history = candidate_cycles("p-ok")
+    detail_paths = []
+    responses = {
+        probe.PACKETS: body([pk] + app_packets),
+        probe.BINDINGS: bindings_body([]),
+        probe.PUBLISH_HISTORY.format(persona_id="p1"): {"data": {"published": {}}},
+        probe.PUBLISH_HISTORY.format(persona_id="p-ok"): app_history,
+        probe.PERSONA_DETAIL.format(persona_id="p1"): _detail_body("p1", [
+            _demand_record("rd-1", "p1", created_at="2026-12-22T09:00:00Z", has_search=False),
+        ]),
+    }
+
+    def fetch(path):
+        if path.startswith("/bff/personas/") and "publish-history" not in path:
+            detail_paths.append(path)
+        return responses[path]
+
+    report = probe.check(fetch, HOSTED_NOW)
+    assert detail_paths == ["/bff/personas/p1"]
+    assert stage(report, "p1", "search_attempted")["reason"] == "stalled:no_search_attempt"
+    assert stage(report, "p1", "search_attempted")["values"]["weekday_cycles"] == 3
+
+
+@pytest.mark.parametrize("case,attempt,ts_paper_only", [
+    ("non_numerical_registry_timeout",
+     _fresh_attempt("a1", "t:1", "rd-1", day="2026-12-25",
+                    checks={"registry_timeout": False}, failed_checks=("registry_timeout",)),
+     None),
+    ("mixed_unknown_check_name",
+     _fresh_attempt("a1", "t:1", "rd-1", day="2026-12-25",
+                    checks={"oos_sharpe_positive_after_costs": False, "registry_timeout": False},
+                    failed_checks=("oos_sharpe_positive_after_costs", "registry_timeout")),
+     None),
+    ("omitted_false_check_in_failed_checks",
+     _fresh_attempt("a1", "t:1", "rd-1", day="2026-12-25",
+                    checks={"oos_sharpe_positive_after_costs": False, "oos_minimum_round_trips_met": False},
+                    failed_checks=("oos_sharpe_positive_after_costs",)),
+     None),
+    ("duplicate_failed_check_entry",
+     _fresh_attempt("a1", "t:1", "rd-1", day="2026-12-25",
+                    checks={"oos_sharpe_positive_after_costs": False},
+                    failed_checks=("oos_sharpe_positive_after_costs", "oos_sharpe_positive_after_costs")),
+     None),
+    ("template_search_paper_only_false",
+     _fresh_attempt("a1", "t:1", "rd-1", day="2026-12-25"),
+     False),
+    ("gate_passed_true_contradiction",
+     None,  # built below
+     None),
+    ("gate_metadata_paper_only_false",
+     _fresh_attempt("a1", "t:1", "rd-1", day="2026-12-25", gate_metadata={"paper_only": False}),
+     None),
+])
+def test_non_numerical_checks_and_contradictory_paper_or_passed_rejected(case, attempt, ts_paper_only):
+    # Exact Codex R6 #4: reject non-gate.py check names, incomplete failed_checks,
+    # explicit template_search.paper_only=False, gate.passed=True, and gate.metadata.paper_only=False.
+    if case == "gate_passed_true_contradiction":
+        attempt = _fresh_attempt("a1", "t:1", "rd-1", day="2026-12-25")
+        attempt["gate"]["passed"] = True
+    packets = [_traced_packet("p1", d) for d in ("2026-12-21", "2026-12-25")]
+    demand = _demand_record("rd-1", "p1", attempts={"a1": attempt})
+    if ts_paper_only is not None:
+        demand["discovery"]["template_search"]["paper_only"] = ts_paper_only
+    report = _run_with_details(packets, {"p1": _detail_body("p1", [demand])}, now=HOSTED_NOW)
+    reg = stage(report, "p1", "registered")
+    assert report["verdict"] == "failed", (case, reg)
+    assert reg["status"] == "failed" and reg["reason"] == "stalled:search_only", (case, reg)
+    ev = reg["values"]["owner_evidence"]
+    assert ev["fresh_total"] == 0 and ev["unverified_attempts"] == 1, (case, ev)
+
+
+def test_full_gate_py_numerical_checks_and_legacy_row_accepted():
+    packets = [_traced_packet("p1", d) for d in ("2026-12-21", "2026-12-25")]
+    full_checks = {
+        "sharpe_values_finite": True,
+        "oos_sharpe_positive_after_costs": False,
+        "oos_sharpe_exceeds_deflated_threshold": False,
+        "oos_sharpe_beats_buy_and_hold": False,
+        "oos_max_drawdown_within_mandate": True,
+        "oos_minimum_round_trips_met": True,
+        "walk_forward_consistent_across_folds": False,
+    }
+    full_failed = [k for k, v in full_checks.items() if not v]
+    att_full = _fresh_attempt(
+        "a-full", "t:full", "rd-1", day="2026-12-25",
+        checks=full_checks, failed_checks=full_failed,
+        gate_metadata={"paper_only": True, "passed_all_required": False, "source_task_id": "rd-1"},
+    )
+    att_full["gate"]["passed"] = False
+    d_full = _demand_record("rd-1", "p1", search_reason="run_time_budget_exhausted", attempts={"a-full": att_full})
+    d_full["discovery"]["template_search"]["paper_only"] = True
+    r_full = _run_with_details(packets, {"p1": _detail_body("p1", [d_full])}, now=HOSTED_NOW)
+    assert r_full["verdict"] == "pending" and r_full["failed_personas"] == []
+    ev_full = stage(r_full, "p1", "registered")["values"]["owner_evidence"]
+    assert ev_full["fresh_total"] == 1 and ev_full["unverified_attempts"] == 0
+
+    # Genuine legacy row omitting template_search.paper_only, gate.passed, attempt_day, metadata, replication_status.
+    att_leg = _fresh_attempt("a-leg", "t:leg", "rd-1", day="2026-12-25",
+                             include_attempt_day=False, replication_status=False)
+    d_leg = _demand_record("rd-1", "p1", search_reason="run_time_budget_exhausted", attempts={"a-leg": att_leg})
+    assert "paper_only" not in d_leg["discovery"]["template_search"]
+    assert "passed" not in att_leg["gate"]
+    r_leg = _run_with_details(packets, {"p1": _detail_body("p1", [d_leg])}, now=HOSTED_NOW)
+    assert r_leg["verdict"] == "pending" and r_leg["failed_personas"] == []
+    ev_leg = stage(r_leg, "p1", "registered")["values"]["owner_evidence"]
+    assert ev_leg["fresh_total"] == 1 and ev_leg["legacy_undated_attempt_day"] == 1
