@@ -281,7 +281,17 @@
       }
     },
     "revision_assessment": "The revised step beat the 900 second target by 82 seconds. It saved 184 seconds against the matching base, falling 116 seconds short of AC3. The slowest file still exercises all 10700 keys and 60 closes through both stores. The CI runs use the same workflow and four-shard command on separate GitHub runners. The subsequent #9443 base refresh changes only the problem register.",
-    "skip_investigation": "Both PR runs report 12 skips and both dev pushes 11. Logs omit individual skip reasons. The extra skip is consistent with test_compacted_journal_passes_capture_probe_and_previous_reader requiring a local dev branch, present on push but absent on a PR merge checkout. That test, the frozen reader fixture and test_datasets_keyed_write.py passed locally at dc88dd5cdd (58 passed). No skip condition was added."
+    "skip_investigation": "Both PR runs report 12 skips and both dev pushes 11. Logs omit individual skip reasons. The extra skip is consistent with test_compacted_journal_passes_capture_probe_and_previous_reader requiring a local dev branch, present on push but absent on a PR merge checkout. That test, the frozen reader fixture and test_datasets_keyed_write.py passed locally at dc88dd5cdd (58 passed). No skip condition was added.",
+    "pr_9438_repeat": {
+      "sha": "ebbf9003c28241343ed2b8ce442610e095ca5ae3",
+      "base": "a60098dc5eee0f7489304f5d2a4d7e063b7d7ab4",
+      "job": "https://github.com/ajoe734/pantheon/actions/runs/52154817224/job/161274896779",
+      "started_at": "2026-12-27T18:58:17Z",
+      "completed_at": "2026-12-27T19:13:21Z",
+      "seconds": 904,
+      "step_result": "success",
+      "interpretation": "Only documentation changed from dc88dd5cdd. The source ingestion step took 86 seconds longer on this repeat, 4 seconds over target. Neither the 300 second improvement nor consistent sub-900 second runs are established. This measurement concerns the step only. The branch requires a fresh CI run after syncing #9442 and #9441."
+    }
   },
   "revision_lock_free": {
     "build_seconds": 44.1,
