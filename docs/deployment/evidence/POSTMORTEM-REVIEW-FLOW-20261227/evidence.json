@@ -3,7 +3,7 @@
   "owner": "Claude",
   "reviewer": "Codex2",
   "implementation_commit": "1957c6ad3c71c522e0ec1b3cb7c5b07abbac703c",
-  "base_commit": "e16db5cb65f77eef7d25de47d42f7e8f01f601e5",
+  "base_commit": "bb119806bf753d6768a02de5cce6270425b2d23b",
   "data": "synthetic records in isolated JSON/in-memory stores; no hosted data touched, nothing deployed",
   "contract": {
     "doc": "services/control-plane/bff/BFF_API_CONTRACT.md",
@@ -37,32 +37,32 @@
       "command": "pytest services/postmortems services/incident services/evolution/tests/test_postmortem_evolution_decision_e2e.py services/foundation/tests/test_control_plane_postgres_owner_stores.py",
       "result": "338 passed, 7 skipped",
       "note": "skips include real-Postgres integration; not run",
-      "verified_on": "full run on the tree of 3603fc980a; origin/dev had no commits missing from the branch at run time"
+      "verified_on": "full run on the tree of 0971757564, which contains dev bb119806bf"
     },
     {
       "command": "python services/incident/smoke_test_incident.py",
       "result": "59 passed, 0 failed",
-      "verified_on": "full run on the tree of 3603fc980a; origin/dev had no commits missing from the branch at run time"
+      "verified_on": "full run on the tree of 0971757564, which contains dev bb119806bf"
     },
     {
       "command": "pytest, one file per run: bff/tests/test_postmortem_router.py, bff/tests/test_postmortem_owner_auth_headers.py, bff/test_loop_auto_bff004_cross_loop_drill.py, scripts/test_verify_e2e_evolution_loop.py, scripts/test_bff_route_diff.py",
       "result": "50, 38, 5, 15 and 7 passed",
-      "verified_on": "full run on the tree of 3603fc980a; origin/dev had no commits missing from the branch at run time"
+      "verified_on": "full run on the tree of 0971757564, which contains dev bb119806bf"
     },
     {
       "command": "pytest bff/tests/test_postmortem_owner_read.py",
       "result": "11 passed, 1 failed (known_failures)",
-      "verified_on": "full run on the tree of 3603fc980a; origin/dev had no commits missing from the branch at run time"
+      "verified_on": "run on the tree of 3603fc980a; the later dev merge touched persona files only"
     },
     {
       "command": "pytest bff/{test_normalized_route_uniqueness,test_route_resolution_no_shadowing,test_architecture_boundaries,test_no_undefined_call_symbols,test_execute_plans_contract_registry}.py bff/tests/{test_lifecycle_telemetry_governance_ports,test_bff_test_architecture}.py",
       "result": "112 passed, 1 skipped, 3 failed (known_failures)",
-      "verified_on": "full run on the tree of 3603fc980a; origin/dev had no commits missing from the branch at run time"
+      "verified_on": "run on the tree of 3603fc980a; the later dev merge touched persona files only"
     },
     {
       "command": "python scripts/bff_route_diff.py --baseline docs/bff/contract_snapshots/route-diff-baseline.json --check-baseline",
       "result": "match",
-      "verified_on": "full run on the tree of 3603fc980a; origin/dev had no commits missing from the branch at run time"
+      "verified_on": "run on the tree of 3603fc980a; the later dev merge touched persona files only"
     }
   ],
   "known_failures": [
@@ -126,7 +126,7 @@
       }
     }
   },
-  "verified_head": "3603fc980a",
+  "verified_head": "0971757564",
   "review_rework": {
     "reviewed_head": "4fe9f36e7c7914cac16bae3e2610d852c7b8fae0",
     "fix_commit": "f2dc89f9d7",
@@ -141,7 +141,8 @@
     "reviewed_head": "c14936cfeb",
     "fix_commits": [
       "f0eb30ea6b",
-      "3603fc980a"
+      "3603fc980a",
+      "0971757564"
     ],
     "findings": {
       "snapshot": "all owner status writes pass the verified source snapshot; race tests cover draft/review/approved with a content edit and a tenant change",
