@@ -31,8 +31,11 @@ GET   /api/postmortems/{postmortem_id}
     Get a single Postmortem.
 
 POST  /api/postmortems/{postmortem_id}/status
-    Transition postmortem status.
+    Transition postmortem status one step: draft -> review -> approved -> published.
     Body: UpdatePostmortemStatusRequest.
+    Requires a signed Bearer token with a tenant claim plus X-Tenant-Id, also when
+    POSTMORTEMS_READ_AUTH=legacy_anonymous. draft->review needs a submit role,
+    approve and publish need a review role. The actor is taken from the token.
     published_at is auto-set when transitioning to published.
 
 POST  /api/postmortems/{postmortem_id}/link-evolution-decision
@@ -75,8 +78,10 @@ from typing import Any, Dict, List, Optional
 from fastapi import Body, Depends, FastAPI, Header, HTTPException, Query, Response
 from fastapi.responses import JSONResponse
 from services.deployment.auth import (
-    AUTHENTICATED_SERVICE_ROLES, AuthError, TenantBoundaryError, authenticate_tenant, claimed_tenants,
+    AUTHENTICATED_SERVICE_ROLES, AuthenticatedTenant, AuthError, TenantBoundaryError,
+    authenticate_tenant, claimed_tenants, service_auth_env,
 )
+from services.runtime_auth_inbound import validate_request_auth
 from services.foundation.health import register_fastapi_health_routes
 from services.foundation.persistence_posture import require_persistence_posture
 import asyncio
@@ -110,6 +115,8 @@ try:
         IncidentStore,
         Postmortem,
         PostmortemStatus,
+        PostmortemTransitionError,
+        check_postmortem_transition,
         is_infrastructure_health_incident,
         is_infrastructure_postmortem,
         is_monitor_agent_finding_incident,
@@ -124,6 +131,8 @@ except ImportError:
         IncidentStore,
         Postmortem,
         PostmortemStatus,
+        PostmortemTransitionError,
+        check_postmortem_transition,
         is_infrastructure_health_incident,
         is_infrastructure_postmortem,
         is_monitor_agent_finding_incident,
@@ -275,6 +284,11 @@ _READ_ROLES = (
 # Writes never accept the read-only roles: a viewer/reviewer token may read but not stamp records.
 _WRITE_ROLES = AUTHENTICATED_SERVICE_ROLES
 
+# Lifecycle changes are narrower than record writes: submitting a draft for review is
+# operator work, approving and publishing are review decisions.
+_REVIEW_ROLES = ("approver", "admin", "governance_reviewer", "risk_owner", "governance_committee")
+_SUBMIT_ROLES = ("operator", "service", *_REVIEW_ROLES)
+
 
 def _read_auth_required() -> bool:
     """Anonymous reads are refused by default. ``POSTMORTEMS_READ_AUTH=legacy_anonymous`` is the explicit,
@@ -282,7 +296,9 @@ def _read_auth_required() -> bool:
     return os.getenv("POSTMORTEMS_READ_AUTH", "").strip().lower() not in {"legacy_anonymous", "legacy", "anonymous"}
 
 
-def _verified_tenant(authorization: Optional[str], x_tenant_id: Optional[str], roles=_READ_ROLES) -> str:
+def _verified_caller(
+    authorization: Optional[str], x_tenant_id: Optional[str], roles
+) -> AuthenticatedTenant:
     try:
         verified = authenticate_tenant(
             authorization=authorization,
@@ -298,7 +314,49 @@ def _verified_tenant(authorization: Optional[str], x_tenant_id: Optional[str], r
         # Covers the permissive mode's unsigned ``actor:role`` bearer: with no tenant claim the
         # tenant would be whatever the caller typed in X-Tenant-Id.
         raise HTTPException(status_code=403, detail="Bearer token carries no tenant claim")
-    return verified.tenant_id
+    return verified
+
+
+# Stands in for the role the shared validator would otherwise invent; it grants nothing.
+_NO_GRANTED_ROLE = "no-granted-role"
+_MAX_ACTOR_CHARS = 256  # bounds the timeline entry each status change appends
+
+
+def _lifecycle_caller(
+    authorization: Optional[str], x_tenant_id: Optional[str]
+) -> tuple[AuthenticatedTenant, frozenset[str]]:
+    """A verified caller of a status change, plus the lifecycle roles its token grants.
+
+    The shared validator fills in a default actor and role for a token that names
+    neither. A status change is attributed and authorized only by what the token says.
+    """
+    caller = _verified_caller(authorization, x_tenant_id, _SUBMIT_ROLES)
+    claims = caller.auth.claims
+    named = {
+        claims[key].strip()
+        for key in ("sub", "actor_id", "preferred_username")
+        if isinstance(claims.get(key), str)
+    }
+    if not caller.actor_id or caller.actor_id not in named or len(caller.actor_id) > _MAX_ACTOR_CHARS:
+        raise HTTPException(
+            status_code=403,
+            detail=f"Bearer token must name its actor in at most {_MAX_ACTOR_CHARS} characters",
+        )
+    granted = validate_request_auth(
+        authorization=authorization,
+        env={**service_auth_env("POSTMORTEMS"), "PANTHEON_RUNTIME_DEFAULT_ROLE": _NO_GRANTED_ROLE},
+        allow_shared_secret=os.getenv("PANTHEON_ENV", "").strip().lower() == "dev",
+    ).roles.intersection(_SUBMIT_ROLES)
+    if not granted:
+        raise HTTPException(
+            status_code=403,
+            detail=f"Bearer token must grant one of the roles {sorted(_SUBMIT_ROLES)}",
+        )
+    return caller, granted
+
+
+def _verified_tenant(authorization: Optional[str], x_tenant_id: Optional[str], roles=_READ_ROLES) -> str:
+    return _verified_caller(authorization, x_tenant_id, roles).tenant_id
 
 
 def read_tenant(
@@ -1169,14 +1227,46 @@ def redrive_postmortem_outbox(
 def update_status(
     postmortem_id: str,
     body: UpdatePostmortemStatusRequest,
+    authorization: Optional[str] = Header(default=None),
+    x_tenant_id: Optional[str] = Header(default=None),
 ) -> PostmortemResponse:
-    """Transition a Postmortem to a new status.
+    """Transition a Postmortem to the next status.
 
     Lifecycle: draft → review → approved → published
 
+    The caller, tenant and role come from the verified token, which must name an
+    actor and grant a role; defaults are never applied. Records of other
+    tenants, and unstamped legacy records, are reported as not found. Each change
+    appends the actor to the postmortem timeline.
+
     published_at is auto-set when transitioning to published.
     """
-    pm = _get_or_404(postmortem_id)
+    # Authenticate before the lookup so an unauthorized caller learns nothing.
+    caller, roles = _lifecycle_caller(authorization, x_tenant_id)
+    pm = _get_or_404(postmortem_id, caller.tenant_id)
+    if body.status in (PostmortemStatus.APPROVED.value, PostmortemStatus.PUBLISHED.value):
+        if not roles.intersection(_REVIEW_ROLES):
+            raise HTTPException(
+                status_code=403,
+                detail=f"Transition to {body.status} requires one of the roles {sorted(_REVIEW_ROLES)}",
+            )
+    # Refuse out-of-order requests before any delivery intent is persisted.
+    try:
+        check_postmortem_transition(pm.status, body.status)
+    except PostmortemTransitionError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    except IncidentError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    timeline_entry = None
+    if pm.status != body.status:
+        timeline_entry = {
+            "ts": _utc_now(),
+            "actor": caller.actor_id,
+            "description": (
+                f"Postmortem status {pm.status} -> {body.status} "
+                f"(tenant={caller.tenant_id}, roles={','.join(sorted(roles))})"
+            ),
+        }
     incident = store.get_incident(pm.incident_id)
     if incident is None:
         raise HTTPException(
@@ -1187,6 +1277,7 @@ def update_status(
     crosses_published_boundary = pm.status != "published" and body.status == "published"
     prepared: ReliableOutboxRecord | None = None
     published_at = body.published_at or pm.published_at
+    # The record that passed the tenant and lifecycle checks; the write requires it unchanged.
     source_snapshot = pm.to_dict()
     if crosses_published_boundary:
         from services.evolution.postmortem_bridge import PostmortemBridgeError
@@ -1195,6 +1286,7 @@ def update_status(
         prospective = pm.to_dict()
         prospective["status"] = "published"
         prospective["published_at"] = published_at
+        prospective["timeline"] = [*pm.timeline, timeline_entry]
         try:
             prepared = _prepare_evolution_delivery(prospective, incident.to_dict())
         except PostmortemBridgeError as exc:
@@ -1215,16 +1307,21 @@ def update_status(
             body.status,
             published_at=published_at,
             published_event_id=(prepared.event.event_id if prepared is not None else None),
-            expected_snapshot=source_snapshot if prepared is not None else None,
+            expected_snapshot=source_snapshot,
             expected_incident_snapshot=(
                 incident.to_dict() if prepared is not None else None
             ),
+            timeline_entry=timeline_entry,
         )
     except IncidentError as exc:
-        status_code = 409 if "changed concurrently" in str(exc) else 400
+        conflict = isinstance(exc, PostmortemTransitionError) or "changed concurrently" in str(exc)
+        status_code = 409 if conflict else 400
         raise HTTPException(status_code=status_code, detail=str(exc))
 
-    log.info("Postmortem %s → status=%s", postmortem_id, body.status)
+    log.info(
+        "AUDIT: Postmortem %s → status=%s actor=%s tenant=%s",
+        postmortem_id, body.status, caller.actor_id, caller.tenant_id,
+    )
 
     if prepared is not None:
         try:

@@ -1,3 +1,4 @@
+import time
 import sys
 import os
 import httpx
@@ -13,6 +14,7 @@ from unittest.mock import MagicMock, patch
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
 from fastapi.testclient import TestClient
+from services.runtime_auth_inbound import encode_jwt_hs256
 from services.incident.incident import (
     IncidentCase,
     IncidentConcurrencyError,
@@ -37,7 +39,36 @@ from services.postmortems.main import (
     store,
 )
 
+_PM_TENANT = "pantheon-default"
+_PM_JWT_SECRET = "synthetic-postmortem-test-secret-0123456789"
+
+
+def _reviewer_headers():
+    now = int(time.time())
+    token = encode_jwt_hs256(
+        {"sub": "synthetic-approver", "roles": ["approver"], "tenant_id": _PM_TENANT,
+         "iat": now, "exp": now + 3600},
+        secret=_PM_JWT_SECRET,
+    )
+    return {"Authorization": f"Bearer {token}", "X-Tenant-Id": _PM_TENANT}
+
+
+def _publish(client, url, **extra):
+    """Walk draft -> review -> approved -> published as a verified reviewer.
+
+    Steps already taken are refused as out of order, so replays publish again.
+    """
+    for status in ("review", "approved"):
+        client.post(url, json={"status": status}, headers=_reviewer_headers())
+    return client.post(url, json={"status": "published", **extra}, headers=_reviewer_headers())
+
+
 client = TestClient(app)
+
+@pytest.fixture(autouse=True)
+def _postmortem_auth(monkeypatch):
+    monkeypatch.setenv("PANTHEON_POSTMORTEMS_JWT_SECRET", _PM_JWT_SECRET)
+
 
 @pytest.fixture(autouse=True)
 def clean_store(monkeypatch):
@@ -116,6 +147,7 @@ def _seed_postmortem(postmortem_id="pm-123", incident_id="inc-123"):
         runtime_id="runtime-123",
         trace_id="trace-123",
         root_cause="some root cause",
+        tenant_id=_PM_TENANT,
     )
     store._postmortems[postmortem_id] = pm
     return pm
@@ -443,7 +475,7 @@ def test_publish_delivery_success():
     }
 
     # 1. Status transition publishes postmortem and writes to outbox
-    r = client.post("/api/postmortems/pm-123/status", json={"status": "published"})
+    r = _publish(client, "/api/postmortems/pm-123/status")
     assert r.status_code == 200
 
     # Verify it is in outbox
@@ -497,7 +529,7 @@ def test_publish_delivery_duplicate_success():
         "source_postmortem_id": "pm-123",
     }
 
-    r = client.post("/api/postmortems/pm-123/status", json={"status": "published"})
+    r = _publish(client, "/api/postmortems/pm-123/status")
     assert r.status_code == 200
 
     records = outbox_store.list_pending_and_failed()
@@ -513,7 +545,7 @@ def test_publish_delivery_failure_retry_and_error():
     _seed_incident()
     _seed_postmortem()
 
-    r = client.post("/api/postmortems/pm-123/status", json={"status": "published"})
+    r = _publish(client, "/api/postmortems/pm-123/status")
     assert r.status_code == 200
 
     # Simulate connection failure
@@ -551,11 +583,11 @@ def test_publish_delivery_precondition_validation_failed():
 
     # Use dataclasses.replace to modify frozen Postmortem instance
     import dataclasses
-    invalid_pm = dataclasses.replace(pm, artifact_id="")
+    invalid_pm = dataclasses.replace(pm, artifact_id="", status="approved")
     store._postmortems[pm.postmortem_id] = invalid_pm
 
     # Should fail synchronously with 422
-    r = client.post("/api/postmortems/pm-123/status", json={"status": "published"})
+    r = _publish(client, "/api/postmortems/pm-123/status")
     assert r.status_code == 422
     assert "Bridge precondition validation failed" in r.json()["detail"]
 
@@ -572,7 +604,7 @@ def test_published_transition_invokes_pure_bridge(monkeypatch):
     bridge_spy = MagicMock(wraps=postmortem_bridge.on_postmortem_published)
     monkeypatch.setattr(postmortem_bridge, "on_postmortem_published", bridge_spy)
 
-    response = client.post("/api/postmortems/pm-123/status", json={"status": "published"})
+    response = _publish(client, "/api/postmortems/pm-123/status")
 
     assert response.status_code == 200
     bridge_spy.assert_called_once()
@@ -588,7 +620,7 @@ def test_low_severity_without_corrective_action_is_audited_noop():
     store._incidents[incident.incident_id] = dataclasses.replace(incident, severity="low")
     _seed_postmortem()
 
-    response = client.post("/api/postmortems/pm-123/status", json={"status": "published"})
+    response = _publish(client, "/api/postmortems/pm-123/status")
     assert response.status_code == 200
     record = outbox_store.list_pending_and_failed()[0]
     assert record.event.payload["proposal"] is None
@@ -603,8 +635,8 @@ def test_duplicate_publish_transition_keeps_one_logical_event():
     _seed_incident()
     _seed_postmortem()
 
-    first = client.post("/api/postmortems/pm-123/status", json={"status": "published"})
-    replay = client.post("/api/postmortems/pm-123/status", json={"status": "published"})
+    first = _publish(client, "/api/postmortems/pm-123/status")
+    replay = _publish(client, "/api/postmortems/pm-123/status")
 
     assert first.status_code == replay.status_code == 200
     assert replay.json()["published_at"] == first.json()["published_at"]
@@ -617,21 +649,16 @@ def test_published_postmortem_cannot_regress_or_replace_publish_identity():
     _seed_incident()
     _seed_postmortem()
 
-    published = client.post(
-        "/api/postmortems/pm-123/status",
-        json={"status": "published"},
-    )
+    published = _publish(client, "/api/postmortems/pm-123/status")
     regressed = client.post(
         "/api/postmortems/pm-123/status",
         json={"status": "draft"},
+        headers=_reviewer_headers(),
     )
-    republished = client.post(
-        "/api/postmortems/pm-123/status",
-        json={"status": "published", "published_at": "2030-01-01T00:00:00Z"},
-    )
+    republished = _publish(client, "/api/postmortems/pm-123/status", published_at="2030-01-01T00:00:00Z")
 
     assert published.status_code == 200
-    assert regressed.status_code == 400
+    assert regressed.status_code == 409
     assert "cannot transition" in regressed.json()["detail"]
     assert republished.status_code == 400
     assert "cannot replace" in republished.json()["detail"]
@@ -645,10 +672,10 @@ def test_prepare_failure_does_not_publish_postmortem(monkeypatch):
     _seed_postmortem()
     monkeypatch.setattr(outbox_store, "prepare", MagicMock(side_effect=OSError("disk full")))
 
-    response = client.post("/api/postmortems/pm-123/status", json={"status": "published"})
+    response = _publish(client, "/api/postmortems/pm-123/status")
 
     assert response.status_code == 503
-    assert store.get_postmortem("pm-123").status == "draft"
+    assert store.get_postmortem("pm-123").status == "approved"
 
 
 def test_activation_failure_leaves_recoverable_postmortem_event(monkeypatch):
@@ -657,7 +684,7 @@ def test_activation_failure_leaves_recoverable_postmortem_event(monkeypatch):
     real_activate = outbox_store.activate
     monkeypatch.setattr(outbox_store, "activate", MagicMock(side_effect=OSError("activation interrupted")))
 
-    response = client.post("/api/postmortems/pm-123/status", json={"status": "published"})
+    response = _publish(client, "/api/postmortems/pm-123/status")
 
     assert response.status_code == 503
     assert store.get_postmortem("pm-123").status == "published"
@@ -674,12 +701,15 @@ def test_activation_failure_leaves_recoverable_postmortem_event(monkeypatch):
 def test_postmortem_save_failure_rolls_back_status_and_keeps_intent_prepared(monkeypatch):
     _seed_incident()
     _seed_postmortem()
+    url = "/api/postmortems/pm-123/status"
+    for status in ("review", "approved"):
+        assert client.post(url, json={"status": status}, headers=_reviewer_headers()).status_code == 200
     monkeypatch.setattr(store, "_save", MagicMock(side_effect=OSError("domain disk full")))
 
     with pytest.raises(OSError, match="domain disk full"):
-        client.post("/api/postmortems/pm-123/status", json={"status": "published"})
+        client.post(url, json={"status": "published"}, headers=_reviewer_headers())
 
-    assert store.get_postmortem("pm-123").status == "draft"
+    assert store.get_postmortem("pm-123").status == "approved"
     assert len(outbox_store.list_prepared()) == 1
     assert outbox_store.list_pending_and_failed() == []
     assert reconcile_postmortems_outbox() == 0
@@ -699,7 +729,8 @@ def test_concurrent_draft_change_cannot_publish_stale_snapshot(monkeypatch):
                 "root_cause": "root cause changed while publish was preparing",
             }
         )
-        store.update_postmortem_draft(changed)
+        store._postmortems["pm-123"] = changed
+        store._save(aggregate_type="postmortem", record_id="pm-123", expected_snapshot=current.to_dict())
         return prepared
 
     monkeypatch.setattr(
@@ -707,13 +738,10 @@ def test_concurrent_draft_change_cannot_publish_stale_snapshot(monkeypatch):
         "_prepare_evolution_delivery",
         prepare_then_change_draft,
     )
-    raced = client.post(
-        "/api/postmortems/pm-123/status",
-        json={"status": "published"},
-    )
+    raced = _publish(client, "/api/postmortems/pm-123/status")
 
     assert raced.status_code == 409
-    assert store.get_postmortem("pm-123").status == "draft"
+    assert store.get_postmortem("pm-123").status == "approved"
     assert "root cause changed" in store.get_postmortem("pm-123").root_cause
     assert outbox_store.list_pending_and_failed() == []
     assert len(outbox_store.list_prepared()) == 1
@@ -726,10 +754,7 @@ def test_concurrent_draft_change_cannot_publish_stale_snapshot(monkeypatch):
         "_prepare_evolution_delivery",
         original_prepare,
     )
-    retried = client.post(
-        "/api/postmortems/pm-123/status",
-        json={"status": "published"},
-    )
+    retried = _publish(client, "/api/postmortems/pm-123/status")
     assert retried.status_code == 200, retried.text
     assert len(outbox_store.list_pending_and_failed()) == 1
     assert len(outbox_store.list_prepared()) == 1
@@ -739,7 +764,7 @@ def test_concurrent_draft_change_cannot_publish_stale_snapshot(monkeypatch):
 def test_postmortem_dlq_redrive_requires_token_and_approval(monkeypatch):
     _seed_incident()
     _seed_postmortem()
-    client.post("/api/postmortems/pm-123/status", json={"status": "published"})
+    _publish(client, "/api/postmortems/pm-123/status")
     record = outbox_store.list_pending_and_failed()[0]
     outbox_store.put(
         record.mark_failed(
@@ -802,10 +827,11 @@ def test_critical_frozen_normalization():
         runtime_id="runtime-123",
         trace_id="trace-123",
         root_cause="some root cause",
+        tenant_id=_PM_TENANT,
     )
     store._postmortems["pm-critical-frozen"] = pm
 
-    r = client.post("/api/postmortems/pm-critical-frozen/status", json={"status": "published"})
+    r = _publish(client, "/api/postmortems/pm-critical-frozen/status")
     assert r.status_code == 200
 
     records = outbox_store.list_pending_and_failed()
