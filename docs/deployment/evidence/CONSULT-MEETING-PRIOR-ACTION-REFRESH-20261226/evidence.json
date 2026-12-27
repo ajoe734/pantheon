@@ -5,14 +5,21 @@
   "register_class": "RC2 / WP2.3 W47 MT-1",
   "delivery_state": "source_verified_pending_review",
   "target_base": "origin/dev",
-  "review_round": 6,
+  "review_round": 7,
   "previous_review": {
     "pr": 9408,
-    "reviewed_head": "9ac27a21f812c90509bbe437ebbe611f3c3c252b",
+    "reviewed_head": "5a5160a760a711eca1d84b474567d361e3fa750a",
     "decision": "reopen",
     "findings_resolved": [
-      "1. AC2 reopen (per-ticket 8192 B projection overflow on legally created 1280-char CJK criterion starved later tickets in submitted, outstanding, and reviewed lanes across 4 meetings, and uncaught 502 in _read_named_original aborted before any lane query): in meeting_outputs.py, _read_named_original now catches action_snapshot errors (returning status='unavailable', exact reason, ticket_id/expected_revision/revision, no substitution, allowing all 3 lanes to run); read_meeting_actions validates every _ticket_receipt on the page before projecting each ticket individually, records research_ticket_projection_exceeds_budget in pages[lane]['unread_tickets'] with status='degraded' (no long prose), preserves validated next_page_token/has_more, and appends the failure so top-level status is never 'ok'. In meetings.py, _prior_action_evidence_complete returns False when any page has unread_tickets; _close_persona_meeting advances next_page_token on validated ok/degraded pages, holds the old watermark on any failure, and resets started_at/evidence_failed on a degraded reviewed tail page only when all three lanes returned validated pages. Whole-page errors (HTTP 4xx/5xx, foreign-tenant receipt) still never trust next_page_token or emit unread_tickets. Added unit tests in test_persona_meetings.py and 5-case isolated PG16 regression in test_persona_meeting_action_loop.py. Verified all 3 external PG16 repro scripts pass (test_compact_neighbor.py 5/5, test_following_ticket_visible.py 5/5, test_long_new_work.py 2/2)."
+      "1. AC2 reopen (read_same_meeting_waited_ticket at meeting_outputs.py:1819 called action_snapshot outside try/except, raising 502 research_ticket_projection_exceeds_budget into meetings.py:5186 and blocking waited meetings past deadline): wrapped action_snapshot(ticket) in try/except and treated evidence_omitted=True as unavailable, returning {status:'unavailable', reason:'research_ticket_projection_exceeds_budget', ticket_id, revision} with no snapshot/evidence_records/evidence_items. Before deadline the meeting stays waiting with zero extra calls; after deadline it closes once as timed_out without round 3 or PATCH. Added unit test (test_meeting_outputs.py), _open_chair_timing_meeting regression (test_persona_meetings.py), and 4-case PG16 regression for 8/1280/1600/2000 CJK chars (test_persona_meeting_action_loop.py). Left execute_persona_meeting wait_state loop untouched for #9403 compatibility.",
+      "2. AC2 reopen (dispatch_meeting_actions at L2369 lost-reply GET reconstruction and L2434 POST receipt called action_snapshot(ticket)['downstream'] solely for the bounded pointer, causing legal Persona 1280-char / Human 1600-char+short-req tickets to fail receipt persistence and re-POST/re-GET): added _action_ticket_downstream(ticket_id) and switched action_snapshot, L2369, and L2434 to it after _ticket_receipt validates identity/origin/owner/human-description. Added unit tests (test_meeting_outputs.py) and PG16 regressions covering normal POST and lost-reply collision GET reconstruction (test_persona_meeting_action_loop.py). Verified test_resume_and_receipt.py -k test_dispatch_and_reconstruct 8/8 passed.",
+      "3. AC2 reopen (Research write_owner.py:503-508 rejects JSON assignment+tenant_id > 16384 B with HTTP 400; Persona 1600 CJK=19651 B and Human 1600+1600 CJK=19648 B passed _validate_adopted_actions and repeatedly POSTed 400): added ACTION_ASSIGNMENT_MAX_BYTES=16384 plus shared build_meeting_action_ticket_body, action_assignment_size_bytes, and action_assignment_budget_error. _validate_adopted_actions rejects oversized assignments before adoption with {index, reason:'assignment_exceeds_budget', source_action_id} while preserving compliant short/boundary actions verbatim (Persona 1280 CJK=15811 B, Human 1600+short=10101 B); sole oversized adoption closes completed_no_proposal. dispatch_meeting_actions also rejects unsaved >16384 B payloads before ledger.put/POST while preserving pre-existing valid saved receipts ahead of the check."
     ],
+    "prior_round_6_resolved": {
+      "reviewed_head": "9ac27a21f812c90509bbe437ebbe611f3c3c252b",
+      "decision": "reopen",
+      "summary": "Isolated per-ticket 8192 B projection overflow in _read_named_original (unavailable receipt) and read_meeting_actions (degraded unread_tickets preserving validated next_page_token and holding watermark until all 3 lanes validate)."
+    },
     "prior_round_5_resolved": {
       "reviewed_head": "0ff6f211e1704d15b427739a8336146205721280",
       "decision": "reopen",
@@ -98,9 +105,7 @@
     "bug2_prior_work_in_action_source_refs": {
       "before_04ef2e81f8": {
         "sole_mixed_adoption_outcome": "actions_adopted (with actions=[])",
-        "rejected": [
-          {"index": 0, "reason": "prior_submission_not_source_support"}
-        ],
+        "rejected": [{"index": 0, "reason": "prior_submission_not_source_support"}],
         "wait_decision_rejected": [{"reason": "invalid_wait_action", "rejected": [{"index": 0, "reason": "prior_submission_not_source_support"}]}],
         "defect": "Dropped source_action_id and screened valid facts provenance; two distinct legal facts paired with the same prior ticket left identical rejection records."
       },
@@ -121,62 +126,98 @@
         },
         "guarantees": "No auto-stripping or dispatch of rejected action, no assignee/ticket switch, no action_id collision with store._extract_failed_chair_review_refs, and no echoing of private/unauthorized/foreign refs."
       }
+    },
+    "assignment_size_bytes_vs_research_16384_limit": {
+      "persona_8": 547,
+      "persona_1280": 15811,
+      "persona_1600": 19651,
+      "human_8_short_req": 538,
+      "human_1280_short_req": 8170,
+      "human_1600_short_req": 10101,
+      "human_1600_1600_req": 19648,
+      "historical_persona_1280": 15921,
+      "historical_persona_1600": 19753
     }
   },
   "reproducible_tests": {
     "status": "passed",
-    "note": "Local deterministic and isolated PG16 tests are reported separately from read-only hosted baseline receipts above. All suites ran cleanly on the final round-5 head before commit.",
+    "note": "Local deterministic and isolated PG16 tests are reported separately from read-only hosted baseline receipts above. All edited files passed after fixing two test-fixture issues (64-char checksums in test_meeting_outputs.py and missing local replace/datetime imports in two new test_persona_meetings.py tests). External test_large_receipts.py[historical-True] failure is explained under external_pg16_repro_scripts.",
     "suites": {
       "pg16_real_owner_action_loop": {
         "command": ".venv-pantheon/bin/python3 -m pytest -q services/consultation/tests/test_persona_meeting_action_loop.py (isolated RESEARCH_MEETING_TEST_DSN via scripts.disposable_container.postgres_container)",
         "exit_code": 0,
-        "passed": 89,
+        "passed": 103,
         "failed": 0,
         "skipped": 0,
-        "duration": "154.65s",
-        "notes": "Includes all prior round-5 tests plus 5-case test_projection_overflow_never_starves_following_ticket_real_owner (submitted 8-char control, submitted 1280-char, submitted 1280-char + named_original, reviewed 1280-char with sticky watermark, outstanding 1280-char) across 4 real Research meetings, asserting GET-only, <=8192 B snapshots, exact unread_tickets and named_original receipts, no substitution, and following ticket visibility."
+        "duration": "190.53s",
+        "notes": "Includes all prior regressions plus test_waited_ticket_overflow_returns_unavailable_real_owner (8/1280/1600/2000 CJK), test_large_valid_receipts_and_lost_reply_reconstruct_real_owner (persona 8/1280, human 8/1280, lost False/True), and test_excessive_16kib_assignment_rejected_before_adoption_real_owner (persona/human 1600 CJK)."
       },
-      "consultation_and_adapter_combined": {
-        "command": ".venv-pantheon/bin/python3 -m pytest -q services/consultation/tests/test_meeting_outputs.py services/consultation/tests/test_meeting_action_review_evidence_binding.py services/consultation/tests/test_meeting_list_conclusion.py services/openclaw-gateway-adapter/tests/test_consultation_meeting_rounds.py services/consultation/tests/test_persona_meetings.py",
+      "pg16_historical_1280_collision": {
+        "command": "isolated PG16 invoking flow.test_older_writer_collision_lost_receipt_resolves_read_only(world, tmp_path, monkeypatch, True) with acceptance_criterion='核'*1280 (15921 B <= 16384 B)",
         "exit_code": 0,
-        "passed": 401,
+        "passed": 1,
         "failed": 0,
         "skipped": 0,
-        "duration": "375.68s",
-        "notes": "Includes all prior round-5 tests plus test_projection_overflow_preserves_continuation_and_holds_watermark (submitted/outstanding/reviewed/named), test_degraded_reviewed_tail_page_resets_pass_only_when_other_lanes_validated, and test_whole_page_failure_never_advances_cursor_or_emits_unread_tickets."
+        "duration": "21.38s"
+      },
+      "test_meeting_outputs": {
+        "command": ".venv-pantheon/bin/python3 -m pytest -q services/consultation/tests/test_meeting_outputs.py",
+        "exit_code": 0,
+        "passed": 30,
+        "failed": 0,
+        "skipped": 0,
+        "duration": "39.50s",
+        "notes": "Verified on final tree after updating criterion2-8-False fixture checksums to 64-char hex so evidence_omitted=True triggers (7379 B <= 8192 B)."
+      },
+      "consultation_and_adapter_remaining_four_suites": {
+        "command": "combined run of test_meeting_action_review_evidence_binding.py, test_meeting_list_conclusion.py, test_consultation_meeting_rounds.py, test_persona_meetings.py (task-77; 414 total across all 5 files, 410 passed / 4 pre-fix test-fixture failures: 1 in test_meeting_outputs.py re-verified 30/30 above + 3 missing local imports in new test_persona_meetings.py tests re-verified 5/5 in task-283)",
+        "unchanged_passed": 379,
+        "unchanged_failed": 0,
+        "new_persona_meetings_reverified": {
+          "command": ".venv-pantheon/bin/python3 -m pytest -q services/consultation/tests/test_persona_meetings.py -k \"test_waited_ticket_projection_overflow_stays_waiting_then_closes_once_at_deadline or test_close_persona_meeting_sole_oversized_action_closes_completed_no_proposal or test_validate_adopted_actions_rejects_assignment_exceeding_16kib\"",
+          "exit_code": 0,
+          "passed": 5,
+          "failed": 0,
+          "skipped": 0,
+          "duration": "15.24s"
+        }
       },
       "external_pg16_repro_scripts": {
+        "test_resume_and_receipt_dispatch_and_reconstruct": {
+          "path": "/tmp/pantheon-chair-verify-20261227.eaXVRzq4/test_resume_and_receipt.py",
+          "sha256": "12000230d3d3ca6a98cd1f8463a241fb8bf288798dc6ecb40aaf260f78ecdcf7",
+          "command": "pytest -q test_resume_and_receipt.py -k test_dispatch_and_reconstruct",
+          "passed": 8,
+          "deselected": 3,
+          "failed": 0,
+          "skipped": 0,
+          "duration": "93.37s",
+          "exit_code": 0
+        },
         "test_compact_neighbor.py": {
           "path": "/home/chloe_ong_dev_cctech_support_com/pantheon-acceptance-evidence/meeting-followthrough-20261130.1uo81kGt/check-20261226-PyhrFe70/test_compact_neighbor.py",
           "sha256": "b6f03f2260e490b1b26866656d09111bbb9e401b91a1c32d5d981b998956abfa",
           "passed": 5,
           "failed": 0,
           "skipped": 0,
-          "duration": "94.11s",
+          "duration": "76.27s",
           "exit_code": 0
         },
-        "test_following_ticket_visible.py": {
-          "path": "/tmp/pantheon-chair-verify-20261227.eaXVRzq4/test_following_ticket_visible.py",
-          "sha256": "575b2bad8f42fdcccc0482761f321fc5751dd2c4f8b329c002fd91fdf9496a4e",
-          "passed": 5,
-          "failed": 0,
+        "test_large_receipts.py": {
+          "path": "/home/chloe_ong_dev_cctech_support_com/pantheon-acceptance-evidence/meeting-followthrough-20261130.1uo81kGt/check-20261226-PyhrFe70/test_large_receipts.py",
+          "sha256": "efcfdb02c3db6d0307f76f3112c847d3ab34bd64e59526d1e646c28561c23858",
+          "passed": 9,
+          "failed": 1,
           "skipped": 0,
-          "duration": "39.91s",
-          "exit_code": 0
-        },
-        "test_long_new_work.py": {
-          "path": "/tmp/pantheon-chair-verify-20261227.eaXVRzq4/test_long_new_work.py",
-          "sha256": "c5b7d8219306d0b57cd8f43902c795cbd6abf08432db59f1b3849493d3286f36",
-          "passed": 2,
-          "failed": 0,
-          "skipped": 0,
-          "duration": "43.27s",
-          "exit_code": 0
+          "duration": "41.55s",
+          "exit_code": 1,
+          "failure_explanation": "Only test_lifecycle[historical-True] failed: test_large_receipts.py:11 sets n=(1280 if kind=='persona' else 1600), so kind='historical' passes acceptance_criterion='核'*1600 to flow.test_older_writer_collision_lost_receipt_resolves_read_only, which creates a persona action (19753 B > Research 16384 B limit). On 5a5160a760, old_attempt's assert 400==200 raised AssertionError caught as truthy dispatch_error, then failed KeyError:'ticket_id' at L396. On this head, dispatch_meeting_actions correctly refuses to POST the 19753 B payload (state='rejected', rejection_reason='assignment_exceeds_budget', dispatch_error=None), so L377 assert fails with None. Legal max historical-1280 (15921 B <= 16384 B) passed above."
         }
       },
       "repo_guards": {
+        "diff_check": "git diff --check -> exit 0",
         "runtime_mirror_guard": "git diff --name-status origin/dev | python3 scripts/check_staged_generated_files.py --diff-name-status -> exit 0",
-        "diff_budget": "python3 scripts/git/diff_budget.py --base origin/dev -> exit 0 (verified on committed round-6 HEAD; evidence.json <= 400 added lines)"
+        "diff_budget": "python3 scripts/git/diff_budget.py --base origin/dev -> exit 0 (verified on committed round-7 HEAD; evidence.json <= 400 added lines)"
       }
     }
   },
@@ -199,6 +240,8 @@
       },
       "consultation_source_meeting_readback_cache_cap": "<=8 cached GETs per meeting via _source_meeting (pre-existing bound, unchanged)",
       "byte_caps": {
+        "action_assignment_cap_bytes": 16384,
+        "action_snapshot_cap_bytes": 8192,
         "shared_action_context_cap_bytes": 524288,
         "case_file_cap_bytes": 262144,
         "prompt_cap_bytes": 2097152,
@@ -245,12 +288,12 @@
     "distinct_model_families": true
   },
   "residual_findings_and_non_claims": [
-    "read_same_meeting_waited_ticket (services/consultation/meeting_outputs.py:1819) calls action_snapshot(ticket) outside try/except; left untouched in this round to respect CONSULT-WAIT-RECOVERY-20261227 and the narrow AC2 scope.",
+    "External repro script test_large_receipts.py:11 passes n=1600 to kind='historical' (which invokes flow.test_older_writer_collision_lost_receipt_resolves_read_only with a persona action -> 19753 B > Research 16384 B limit); left unmodified externally. Legal max historical-1280 (15921 B) verified passing on isolated PG16.",
     "Residual from #9404: Research._saved_artifact_read_model single-item GET returns catalog metadata only, so a title cannot be treated as a usable observation; the existing human inbox MeetingActionResponseCard submits evidenceNote title and body onto the original ticket without expanding generic artifact read permissions.",
     "Whole-writer historical retention and cleanup for consult_lifecycle_events.jsonl, the Postgres lifecycle table, meeting_output_dispatches.json, research.research_tickets, and research.research_notes remain open under RC3 WP3.1 with no verified overall cleanup bound.",
     "Historical hosted open tickets rt-action-02c80692d05b699eefcffe7e2a8ee4dc, rt-action-b3e25109423851684165670a92f1b1ee, rt-action-38669f98db72b8a229f1184019a93b39, and rt-action-c8339fe7293fd39058934e943e6de3fe belong to PERSONA-MEETING-ORIGINAL-SOURCE-RECOVERY-20261226; this task performs no historical data mutation.",
     "Original ticket revision history proof belongs to MEETING-ACTION-REVISION-READBACK-20261226.",
-    "Post-wait disconnect handling and UI display belong to CONSULT-WAIT-RECOVERY-20261227; wait-state behavior is preserved untouched.",
+    "Post-wait disconnect handling and UI display belong to CONSULT-WAIT-RECOVERY-20261227; wait-state behavior is preserved untouched (test_resume_and_receipt.py::test_interruption_around_deadline requires #9403 merged).",
     "No hosted deployment, write, or live model turn was performed; passive observation of future natural hosted occurrences is non-blocking operational monitoring per the 2026-12-20 rule."
   ]
 }

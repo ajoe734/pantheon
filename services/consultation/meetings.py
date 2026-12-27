@@ -43,6 +43,7 @@ import uuid
 from services.persona import consult_triggers
 
 from .meeting_outputs import (
+    action_assignment_budget_error,
     action_source_identity_error,
     action_source_refs_error,
     is_search_case_item,
@@ -2773,11 +2774,17 @@ def _validate_adopted_actions(raw: Mapping[str, Any], meeting: Mapping[str, Any]
                 action["next_review"] = review.strip()
             else:
                 reason = "due_or_explicit_next_review_required"
+        if reason is None:
+            reason = action_assignment_budget_error(
+                {**action, "source_refs": list(refs)}, meeting
+            )
         if reason:
             failure = {"index": idx, "reason": reason}
             if reason == "persona_owner_did_not_allow_assignment":
                 failure.update(required_data=action.get("required_data", []),
                                capability_status=cap.get("status"), capability_reason=cap.get("reason"))
+            elif reason == "assignment_exceeds_budget":
+                failure["source_action_id"] = action["source_action_id"]
             rejected.append(failure)
             continue
         source_ids.add(action["source_action_id"])

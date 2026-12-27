@@ -1286,6 +1286,7 @@ ACTION_PAGE_SIZE = 8
 ACTION_REVIEW_PAGE_SIZE = 1
 ACTION_EVIDENCE_REFS = 8
 ACTION_SNAPSHOT_MAX_BYTES = 8192
+ACTION_ASSIGNMENT_MAX_BYTES = 16384
 ACTION_STATES = frozenset({"open", "in_progress", "waiting_for_input", "submitted", "returned", "accepted", "superseded"})
 
 
@@ -1336,6 +1337,17 @@ def _ticket_receipt(reply: Mapping[str, Any], tenant: str, *, origin: Mapping[st
     return dict(reply)
 
 
+def _action_ticket_downstream(ticket_id: str) -> dict[str, str]:
+    """Build the bounded downstream pointer for an already-verified ticket identity."""
+    if not isinstance(ticket_id, str) or not ticket_id.strip() or len(ticket_id) > 256:
+        raise MeetingOutputRoutingError("research_owner_missing_or_invalid_ticket_receipt", status_code=502)
+    return {
+        "target": "research_tickets",
+        "id": ticket_id,
+        "href": "/api/v1/research/tickets/" + urllib.parse.quote(ticket_id, safe=""),
+    }
+
+
 def action_snapshot(ticket: Mapping[str, Any]) -> dict[str, Any]:
     """Bound the minutes projection; full history and evidence stay at Research."""
     origin = dict(ticket.get("meeting_action") or {})
@@ -1350,8 +1362,7 @@ def action_snapshot(ticket: Mapping[str, Any]) -> dict[str, Any]:
            "reviewed_at": ticket.get("reviewed_at"), "evidence_refs": list(ticket.get("evidence_refs") or [])[:ACTION_EVIDENCE_REFS],
            "review_decision": copy.deepcopy(ticket.get("review_decision")),
            "input_request": copy.deepcopy(ticket.get("input_request")),
-           "downstream": {"target": "research_tickets", "id": tid,
-                          "href": "/api/v1/research/tickets/" + urllib.parse.quote(tid, safe="")}}
+           "downstream": _action_ticket_downstream(tid)}
     if "required_data" in origin:
         row["required_data"] = copy.deepcopy(origin["required_data"])
     due = origin.get("due_at")
@@ -1816,7 +1827,18 @@ def read_same_meeting_waited_ticket(
     if expected_revision is not None and rev != expected_revision:
         return {"status": "unavailable", "reason": "waited_ticket_revision_mismatch", "revision": rev, "ticket_id": clean_tid}
 
-    snapshot = action_snapshot(ticket)
+    try:
+        snapshot = action_snapshot(ticket)
+    except Exception as exc:
+        reason = str(exc) if isinstance(exc, MeetingOutputRoutingError) else type(exc).__name__
+        return {"status": "unavailable", "reason": reason, "revision": rev, "ticket_id": clean_tid}
+    if snapshot.get("evidence_omitted"):
+        return {
+            "status": "unavailable",
+            "reason": "research_ticket_projection_exceeds_budget",
+            "revision": rev,
+            "ticket_id": clean_tid,
+        }
     refs = snapshot.get("evidence_refs") or []
     if not refs:
         return {"status": "unavailable", "reason": "waited_ticket_no_submitted_evidence", "revision": rev, "ticket_id": clean_tid}
@@ -2318,6 +2340,69 @@ def action_source_refs_error(refs: Any, meeting: Mapping[str, Any]) -> str | Non
     return "prior_submission_not_source_support" if prior_refs else None
 
 
+def build_meeting_action_ticket_body(
+    action: Mapping[str, Any],
+    meeting: Mapping[str, Any],
+) -> dict[str, Any]:
+    """Build the exact Research ticket POST payload for an adopted meeting action."""
+    mid = str(meeting.get("meeting_id") or "")
+    source = action["source_action_id"]
+    series = meeting.get("meeting_series") or {}
+    origin = {
+        "meeting_id": mid,
+        "source_action_id": source,
+        **series,
+        "assignee_kind": action["assignee_kind"],
+        "deliverable": action["deliverable"],
+        "acceptance_criterion": action["acceptance_criterion"],
+        "reviewer_id": "consultation-svc",
+        "source_refs": action["source_refs"],
+    }
+    for field in ("due_at", "next_review", "required_data"):
+        if action.get(field) or (field == "required_data" and field in action):
+            origin[field] = copy.deepcopy(action[field])
+    # Keep the reason in the existing ticket description for the normal
+    # owner list -> BFF Human Inbox path. Criterion/deliverable retain their
+    # structured origin fields; no separate human-task store is involved.
+    description = (
+        action["human_requirement"]
+        if action["assignee_kind"] == "human"
+        else action["acceptance_criterion"]
+    )
+    subject = action.get("subject")
+    title = (
+        subject.strip()
+        if isinstance(subject, str) and subject.strip() and len(subject) <= 120
+        else action["deliverable"][:256]
+    )
+    return {
+        "title": title,
+        "description": description,
+        "priority": "normal",
+        "owner": action["assignee"],
+        "meeting_action": origin,
+    }
+
+
+def action_assignment_size_bytes(
+    action: Mapping[str, Any],
+    meeting: Mapping[str, Any],
+) -> int:
+    """Return the exact JSON-encoded Research assignment size including tenant_id."""
+    body = build_meeting_action_ticket_body(action, meeting)
+    return len(json.dumps({**body, "tenant_id": str(meeting.get("tenant_id") or "")}).encode())
+
+
+def action_assignment_budget_error(
+    action: Mapping[str, Any],
+    meeting: Mapping[str, Any],
+) -> str | None:
+    """Reject assignments whose exact Research create payload exceeds 16 KiB."""
+    if action_assignment_size_bytes(action, meeting) > ACTION_ASSIGNMENT_MAX_BYTES:
+        return "assignment_exceeds_budget"
+    return None
+
+
 def dispatch_meeting_actions(meeting: dict[str, Any], *, store_path: str | Path | None = None,
                              transport: HttpTransport | None = None) -> list[dict[str, Any]]:
     """Reserve work at its existing owner, with an unchanged source on ambiguous retries."""
@@ -2366,7 +2451,7 @@ def dispatch_meeting_actions(meeting: dict[str, Any], *, store_path: str | Path 
                     if ticket.get("owner") != saved["request"].get("owner"):
                         raise MeetingOutputRoutingError("research_owner_assignment_mismatch", status_code=502)
                     receipt = {"action_id": tid, "ticket_id": tid, "state": ticket["action_state"],
-                               "downstream": action_snapshot(ticket)["downstream"], "dispatch_error": None}
+                               "downstream": _action_ticket_downstream(tid), "dispatch_error": None}
                     ledger.put(key, {"request": saved["request"], "receipt": receipt})
                     action.update(receipt)
                     results.append(action)
@@ -2402,26 +2487,16 @@ def dispatch_meeting_actions(meeting: dict[str, Any], *, store_path: str | Path 
             action.update(copy.deepcopy(saved["receipt"]))
             results.append(action)
             continue
-        origin = {"meeting_id": mid, "source_action_id": source, **meeting["meeting_series"],
-                  "assignee_kind": action["assignee_kind"], "deliverable": action["deliverable"],
-                  "acceptance_criterion": action["acceptance_criterion"], "reviewer_id": "consultation-svc",
-                  "source_refs": action["source_refs"]}
-        for field in ("due_at", "next_review", "required_data"):
-            if action.get(field) or (field == "required_data" and field in action):
-                origin[field] = copy.deepcopy(action[field])
-        # Keep the reason in the existing ticket description for the normal
-        # owner list -> BFF Human Inbox path. Criterion/deliverable retain their
-        # structured origin fields; no separate human-task store is involved.
-        description = (action["human_requirement"] if action["assignee_kind"] == "human"
-                       else action["acceptance_criterion"])
-        subject = action.get("subject")
-        title = (subject.strip() if isinstance(subject, str) and subject.strip() and len(subject) <= 120
-                 else action["deliverable"][:256])
-        body = {"title": title, "description": description,
-                "priority": "normal", "owner": action["assignee"], "meeting_action": origin}
+        body = build_meeting_action_ticket_body(action, meeting)
+        origin = body["meeting_action"]
+        description = body["description"]
         # Keep the original request even after a process restart; divergent replay must fail at the owner.
         if saved.get("request") is not None and saved["request"] != body:
             raise ValueError("adopted action changed after dispatch attempt")
+        if len(json.dumps({**body, "tenant_id": tenant}).encode()) > ACTION_ASSIGNMENT_MAX_BYTES:
+            action.update(state="rejected", rejection_reason="assignment_exceeds_budget", dispatch_error=None)
+            results.append(action)
+            continue
         ledger.put(key, {"request": body})
         try:
             ticket = _ticket_receipt(_action_request("POST", "/api/research/tickets", tenant, body,
@@ -2431,7 +2506,7 @@ def dispatch_meeting_actions(meeting: dict[str, Any], *, store_path: str | Path 
             if action["assignee_kind"] == "human" and ticket.get("description") != description:
                 raise MeetingOutputRoutingError("research_owner_human_requirement_mismatch", status_code=502)
             receipt = {"action_id": ticket["ticket_id"], "ticket_id": ticket["ticket_id"],
-                       "state": ticket["action_state"], "downstream": action_snapshot(ticket)["downstream"],
+                       "state": ticket["action_state"], "downstream": _action_ticket_downstream(ticket["ticket_id"]),
                        "dispatch_error": None}
             ledger.put(key, {"request": body, "receipt": receipt})
             action.update(receipt)

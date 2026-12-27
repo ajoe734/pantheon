@@ -2454,3 +2454,228 @@ def test_action_snapshot_omits_long_prose_before_dropping_evidence_refs() -> Non
     with pytest.raises(MeetingOutputRoutingError, match="research_ticket_projection_exceeds_budget") as exc_info:
         action_snapshot(t_fatal)
     assert exc_info.value.status_code == 502
+
+
+@pytest.mark.parametrize(
+    "criterion,refs_count,expect_ok",
+    [
+        ("short criterion", 1, True),
+        ("核" * 1280, 1, False),  # action_snapshot raises 502
+        ("條" * 1100, 8, False),  # evidence_omitted=True fallback
+    ],
+)
+def test_read_same_meeting_waited_ticket_projection_overflow_returns_unavailable(
+    monkeypatch, criterion, refs_count, expect_ok
+):
+    from services.consultation.meeting_outputs import read_same_meeting_waited_ticket
+
+    monkeypatch.setenv("PANTHEON_RESEARCH_JWT_SECRET", "test-waited-overflow-secret-12345")
+    tid = "rt-action-" + "c" * 32
+    series = {"meeting_type": "MT-1", "subject_ref": "pool:persona-alpha"}
+    refs = [
+        {
+            "kind": "research_note",
+            "artifact_id": f"note-{i}",
+            "checksum": f"{i:064x}",
+            "tenant_id": "tenant-a",
+        }
+        for i in range(refs_count)
+    ]
+    ticket = {
+        "ticket_id": tid,
+        "tenant_id": "tenant-a",
+        "owner": "persona-alpha",
+        "action_state": "submitted",
+        "revision": 5,
+        "required_actor": "consultation-svc",
+        "evidence_refs": refs,
+        "meeting_action": {
+            "meeting_id": "mtg-wait-ovf",
+            "source_action_id": "wait-src",
+            **series,
+            "assignee_kind": "persona",
+            "deliverable": "Compare alternatives",
+            "acceptance_criterion": criterion,
+            "reviewer_id": "consultation-svc",
+            "next_review": "next weekly review",
+            "source_refs": ["facts:source"],
+        },
+    }
+
+    def transport(method, url, headers, body):
+        assert method == "GET"
+        if url.endswith(f"/api/research/tickets/{tid}"):
+            return 200, ticket
+        idx = int(url.rsplit("note-", 1)[1])
+        return 200, {
+            "_meeting_binding": {"tenant_id": "tenant-a", "ticket_id": tid},
+            "_meeting_digest": f"{idx:064x}",
+            "title": f"Note {idx}",
+            "body": "Independent measurement",
+            "source_refs": [],
+        }
+
+    meeting = {"tenant_id": "tenant-a", "meeting_id": "mtg-wait-ovf", "meeting_series": series}
+    if refs_count == 8:
+        from services.consultation.meeting_outputs import action_snapshot
+
+        assert action_snapshot(ticket).get("evidence_omitted") is True
+    got = read_same_meeting_waited_ticket(meeting, tid, expected_revision=5, transport=transport)
+    assert got["ticket_id"] == tid and got["revision"] == 5
+    if expect_ok:
+        assert got["status"] == "ok"
+        assert got["snapshot"]["evidence_available"] is True
+        assert len(got["evidence_records"]) == 1
+    else:
+        assert got["status"] == "unavailable"
+        assert got["reason"] == "research_ticket_projection_exceeds_budget"
+        assert "snapshot" not in got
+        assert "evidence_records" not in got
+        assert "evidence_items" not in got
+
+
+@pytest.mark.parametrize("kind,owner,chars,human_req", [
+    ("persona", "persona-1", 1280, None),
+    ("human", "operator", 1600, "Please verify findings independently."),
+])
+@pytest.mark.parametrize("lost", [False, True])
+def test_dispatch_meeting_actions_bounded_downstream_for_large_valid_and_lost_receipt(
+    tmp_path, monkeypatch, kind, owner, chars, human_req, lost
+):
+    from services.consultation.meeting_outputs import dispatch_meeting_actions
+    import hashlib
+
+    monkeypatch.setenv("PANTHEON_RESEARCH_JWT_SECRET", "test-dispatch-large-secret-12345")
+    series = {"meeting_type": "MT-1", "subject_ref": "pool:persona-1"}
+    source = "baseline-large"
+    tid = "rt-action-" + hashlib.sha256(
+        json.dumps(["tenant-a", "mtg-large", source], sort_keys=True, separators=(",", ":"), ensure_ascii=True).encode()
+    ).hexdigest()[:32]
+    action = {
+        "source_action_id": source,
+        "assignee": owner,
+        "assignee_kind": kind,
+        "deliverable": "Complete baseline analysis",
+        "acceptance_criterion": "核" * chars,
+        "source_refs": ["facts:source"],
+        "next_review": "next weekly review",
+        "state": "dispatch_pending",
+    }
+    if human_req is not None:
+        action["human_requirement"] = human_req
+    meeting = {
+        "tenant_id": "tenant-a",
+        "meeting_id": "mtg-large",
+        "meeting_series": dict(series),
+        "synthesis": {"actions": [action]},
+    }
+    stored_ticket: dict[str, Any] = {}
+    calls: list[str] = []
+
+    def transport(method, url, headers, body):
+        calls.append(method)
+        if method == "POST":
+            stored_ticket.update({
+                "ticket_id": tid,
+                "tenant_id": "tenant-a",
+                "owner": body["owner"],
+                "description": body["description"],
+                "action_state": "open",
+                "revision": 0,
+                "meeting_action": copy.deepcopy(body["meeting_action"]),
+            })
+            if lost:
+                raise TimeoutError("simulated lost reply after commit")
+            return 200, copy.deepcopy(stored_ticket)
+        assert method == "GET" and url.endswith(f"/api/research/tickets/{tid}")
+        return 200, copy.deepcopy(stored_ticket)
+
+    ledger = tmp_path / "ledger.json"
+    first = dispatch_meeting_actions(copy.deepcopy(meeting), transport=transport, store_path=ledger)[0]
+    if lost:
+        assert first["state"] == "dispatch_pending"
+        # Simulate prior-ticket source collision on subsequent reconciliation.
+        meeting["prior_actions"] = [{"action_id": source}]
+    second = dispatch_meeting_actions(copy.deepcopy(meeting), transport=transport, store_path=ledger)[0]
+    third = dispatch_meeting_actions(copy.deepcopy(meeting), transport=transport, store_path=ledger)[0]
+    assert second["state"] == "open" and second.get("dispatch_error") is None
+    assert second["ticket_id"] == tid and second["downstream"] == {
+        "target": "research_tickets",
+        "id": tid,
+        "href": f"/api/v1/research/tickets/{tid}",
+    }
+    assert second == third
+    assert calls == (["POST", "GET"] if lost else ["POST"])
+
+
+def test_dispatch_meeting_actions_rejects_oversized_assignment_without_posting_and_preserves_receipt(
+    tmp_path, monkeypatch
+):
+    from services.consultation.meeting_outputs import _DispatchLedger, dispatch_meeting_actions
+
+    monkeypatch.setenv("PANTHEON_RESEARCH_JWT_SECRET", "test-dispatch-budget-secret-12345")
+    series = {"meeting_type": "MT-1", "subject_ref": "pool:persona-1"}
+    oversized = {
+        "source_action_id": "too-big",
+        "assignee": "persona-1",
+        "assignee_kind": "persona",
+        "deliverable": "D",
+        "acceptance_criterion": "核" * 1600,
+        "source_refs": ["facts:source"],
+        "next_review": "next weekly review",
+        "state": "dispatch_pending",
+    }
+    saved_oversized = {**oversized, "source_action_id": "already-saved"}
+    compliant = {
+        "source_action_id": "ok-short",
+        "assignee": "persona-1",
+        "assignee_kind": "persona",
+        "deliverable": "Short deliverable",
+        "acceptance_criterion": "Short criterion",
+        "source_refs": ["facts:source"],
+        "next_review": "next weekly review",
+        "state": "dispatch_pending",
+    }
+    ledger_path = tmp_path / "ledger.json"
+    saved_tid = "rt-action-" + "9" * 32
+    saved_receipt = {
+        "action_id": saved_tid,
+        "ticket_id": saved_tid,
+        "state": "open",
+        "downstream": {"target": "research_tickets", "id": saved_tid, "href": f"/api/v1/research/tickets/{saved_tid}"},
+        "dispatch_error": None,
+    }
+    _DispatchLedger(ledger_path).put(
+        "meeting-action:tenant-a:mtg-budget:already-saved",
+        {"receipt": saved_receipt},
+    )
+    posts: list[dict[str, Any]] = []
+
+    def transport(method, url, headers, body):
+        assert method == "POST"
+        posts.append(copy.deepcopy(body))
+        tid = "rt-action-" + "1" * 32
+        return 200, {
+            "ticket_id": tid,
+            "tenant_id": "tenant-a",
+            "owner": body["owner"],
+            "description": body["description"],
+            "action_state": "open",
+            "revision": 0,
+            "meeting_action": copy.deepcopy(body["meeting_action"]),
+        }
+
+    meeting = {
+        "tenant_id": "tenant-a",
+        "meeting_id": "mtg-budget",
+        "meeting_series": dict(series),
+        "synthesis": {"actions": [oversized, saved_oversized, compliant]},
+    }
+    out = dispatch_meeting_actions(meeting, transport=transport, store_path=ledger_path)
+    assert out[0]["state"] == "rejected"
+    assert out[0]["rejection_reason"] == "assignment_exceeds_budget"
+    assert out[0]["dispatch_error"] is None
+    assert "ticket_id" not in out[0]
+    assert out[1]["ticket_id"] == saved_tid and out[1]["state"] == "open"
+    assert out[2]["state"] == "open" and out[2]["dispatch_error"] is None
+    assert len(posts) == 1 and posts[0]["meeting_action"]["source_action_id"] == "ok-short"

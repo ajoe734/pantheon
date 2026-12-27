@@ -3470,3 +3470,129 @@ def test_projection_overflow_never_starves_following_ticket_real_owner(
     if chars == 8:
         assert first["ticket_id"] in seen[0] and first["ticket_id"] in seen[2]
     assert all(method == "GET" for method, _path in calls)
+
+
+@pytest.mark.parametrize("chars", [8, 1280, 1600, 2000])
+def test_waited_ticket_overflow_returns_unavailable_real_owner(world, monkeypatch, chars):
+    """AC2 PG16 regression: read_same_meeting_waited_ticket returns unavailable on >8192 B projection."""
+    monkeypatch.setenv("PANTHEON_RESEARCH_JWT_SECRET", "meeting-action-test-only-secret")
+    tr, _calls = _bridge(world[1])
+    p = assignment(index="wait-ovf")
+    p["meeting_action"]["acceptance_criterion"] = "核" * chars
+    t = create(world, p)
+    m = {"tenant_id": TENANT, "meeting_series": SERIES, "meeting_id": t["meeting_action"]["meeting_id"]}
+    tid = t["ticket_id"]
+    for r in range(1, 6):
+        if r % 2:
+            f = note(world, t, key=f"wn-{r}")
+            t = advance(command(world, t, "submit", key=f"ws-{r}", evidence_refs=[f]))
+        else:
+            t = advance(command(
+                world, t, "return", key=f"wr-{r}", actor="consultation-svc", roles=("service",),
+                review_source=f"mtg-old-{r}", reason="Compare independent data",
+            ))
+    assert mo.read_same_meeting_waited_ticket(m, tid, expected_revision=3, transport=tr)["reason"] == "waited_ticket_revision_mismatch"
+    got = mo.read_same_meeting_waited_ticket(m, tid, expected_revision=5, transport=tr)
+    assert got["ticket_id"] == tid and got["revision"] == 5
+    if chars == 8:
+        assert got["status"] == "ok"
+        assert got["snapshot"]["evidence_available"] is True and len(got["evidence_records"]) == 1
+    else:
+        assert got["status"] == "unavailable"
+        assert got["reason"] == "research_ticket_projection_exceeds_budget"
+        assert "snapshot" not in got and "evidence_records" not in got and "evidence_items" not in got
+
+
+@pytest.mark.parametrize("chars", [8, 1280])
+@pytest.mark.parametrize("owner,kind", [("persona-1", "persona"), ("operator", "human")])
+@pytest.mark.parametrize("lost", [False, True])
+def test_large_valid_receipts_and_lost_reply_reconstruct_real_owner(
+    world, tmp_path, monkeypatch, chars, owner, kind, lost
+):
+    """AC2 PG16 regression: verified receipts build bounded downstream without projecting the whole ticket."""
+    from services.consultation.meetings import _validate_adopted_actions
+
+    monkeypatch.setenv("PANTHEON_RESEARCH_JWT_SECRET", "meeting-action-test-only-secret")
+    meeting = {
+        "tenant_id": TENANT,
+        "meeting_id": "mtg-receipt-pg",
+        "meeting_series": dict(SERIES),
+        "participant_action_capabilities": [{
+            "persona_id": owner, "status": "allowed",
+            "can_receive_persona_action": True, "allowed_deliverables": ["research_note"],
+        }],
+    }
+    raw = _adopted("baseline-study", owner, kind, acceptance_criterion="核" * chars)
+    if kind == "human":
+        raw["human_requirement"] = "Please verify findings with the independent operator."
+    actions, _reviews, errors = _validate_adopted_actions({"actions": [raw]}, meeting, {"facts:source"})
+    assert len(actions) == 1 and not errors, errors
+    meeting.update(synthesis={"actions": actions}, action_decision_frozen=True)
+    db = tmp_path / "receipts.json"
+    real, requests = _bridge(world[1])
+    issued: list[str] = []
+
+    def transport(method, *args, **kwargs):
+        code, resp = real(method, *args, **kwargs)
+        if method == "POST":
+            assert code == 200
+            issued.append(resp["ticket_id"])
+            if lost:
+                raise TimeoutError("simulated lost reply after commit")
+        return code, resp
+
+    def send():
+        return mo.dispatch_meeting_actions(copy.deepcopy(meeting), transport=transport, store_path=db)[0]
+
+    first = send()
+    if lost:
+        assert first["state"] == "dispatch_pending" and len(issued) == 1
+        meeting["prior_actions"] = [{"action_id": raw["source_action_id"]}]
+    second = send()
+    third = send()
+    assert len(issued) == 1 and not second.get("dispatch_error") and second.get("ticket_id") == issued[0]
+    assert [m for m, _p in requests] == (["POST", "GET"] if lost else ["POST"])
+    assert second["downstream"] == third["downstream"]
+    assert second["downstream"]["id"] == issued[0] and second["downstream"]["target"] == "research_tickets"
+    persisted = advance(world[1].get(f"{URL}/{issued[0]}", headers=headers()))
+    assert persisted["meeting_action"]["acceptance_criterion"] == raw["acceptance_criterion"]
+    assert persisted["revision"] == 0 and persisted["owner"] == owner
+    if kind == "human":
+        assert persisted["description"] == raw["human_requirement"]
+    with world[2]._tickets_store._connect() as conn:
+        assert conn.execute(f"SELECT count(*) FROM {world[2]._tickets_store.table}").fetchone()[0] == 1
+
+
+@pytest.mark.parametrize("kind", ["persona", "human"])
+def test_excessive_16kib_assignment_rejected_before_adoption_real_owner(world, tmp_path, monkeypatch, kind):
+    """AC2 PG16 regression: >16 KiB assignment is rejected before adoption; compliant sibling dispatches once."""
+    from services.consultation.meetings import _validate_adopted_actions
+
+    monkeypatch.setenv("PANTHEON_RESEARCH_JWT_SECRET", "meeting-action-test-only-secret")
+    tr, _calls = _bridge(world[1])
+    cap = {"persona_id": "persona-1", "status": "allowed",
+           "can_receive_persona_action": True, "allowed_deliverables": ["research_note"]}
+    m = {"tenant_id": TENANT, "meeting_series": dict(SERIES), "meeting_id": "mtg-bulk-check",
+         "participant_action_capabilities": [cap]}
+    act = _adopted("followup", "operator" if kind == "human" else "persona-1", kind, acceptance_criterion="核" * 1600)
+    if kind == "human":
+        act["human_requirement"] = "需" * 1600
+    other = _adopted("next-ok", "persona-1", "persona")
+    actions, _reviews, rejections = _validate_adopted_actions({"actions": [act, other]}, m, {"facts:source"})
+    assert len(actions) == 1 and actions[0]["source_action_id"] == "next-ok"
+    assert rejections == [{"index": 0, "reason": "assignment_exceeds_budget", "source_action_id": "followup"}]
+    m["synthesis"] = {"actions": actions}
+    posted: list[tuple[int, int]] = []
+
+    def transport(method, url, hdrs, body, **kw):
+        status, res = tr(method, url, hdrs, body, **kw)
+        if method == "POST":
+            posted.append((len(json.dumps({**body, "tenant_id": TENANT}).encode()), status))
+        return status, res
+
+    for _ in range(2):
+        got = mo.dispatch_meeting_actions(copy.deepcopy(m), transport=transport, store_path=tmp_path / "transfer.json")
+        assert len(got) == 1 and got[0]["state"] == "open" and not got[0].get("dispatch_error")
+    assert len(posted) == 1 and posted[0][0] <= 16384 and posted[0][1] < 300
+    with world[2]._tickets_store._connect() as conn:
+        assert conn.execute(f"SELECT count(*) FROM {world[2]._tickets_store.table}").fetchone()[0] == 1

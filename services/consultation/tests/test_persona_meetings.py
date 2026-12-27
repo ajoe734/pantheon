@@ -7534,3 +7534,261 @@ def test_whole_page_failure_never_advances_cursor_or_emits_unread_tickets(
     sched = store.get_meeting_schedule(TENANT, 'persona-alpha', 'MT-1', meeting_series=series)
     assert sched['action_review_watermark'] == old_wm
     assert sched['action_review_scan']['page_tokens']['submitted'] == prev_tok
+
+
+@pytest.mark.parametrize('chars', [8, 1280])
+def test_waited_ticket_projection_overflow_stays_waiting_then_closes_once_at_deadline(
+        stack, monkeypatch, chars):
+    """Overflowing waited ticket stays waiting before deadline and closes once as timed_out after deadline."""
+    import time
+    from dataclasses import replace
+    from datetime import datetime, timedelta, timezone
+    from services.consultation import meeting_outputs
+
+    monkeypatch.setenv('PANTHEON_RESEARCH_JWT_SECRET', 'test-wait-overflow-secret-12345')
+    monkeypatch.setattr(meetings_mod, '_write_meeting_memory', lambda **kwargs: ([], None))
+    tid = 'rt-action-' + 'e' * 32
+    series = {'meeting_type': 'MT-1', 'subject_ref': 'pool:persona-alpha'}
+    chk = 'chk-wait-ovf'
+    aid = 'note-wait-ovf'
+    ticket_ready = {'value': False}
+    patched: list[str] = []
+
+    def fake_action_request(method, path, tenant, body=None, *, transport=None, key=None):
+        if method == 'PATCH':
+            patched.append(path)
+            return {
+                'ticket_id': tid, 'tenant_id': TENANT, 'owner': 'persona-alpha',
+                'action_state': 'accepted', 'revision': 6,
+                'meeting_action': {
+                    'meeting_id': 'mtg-earlier', 'source_action_id': 'src-wait',
+                    **series, 'assignee_kind': 'persona',
+                    'deliverable': 'Compare alternatives',
+                    'acceptance_criterion': '核' * chars,
+                    'reviewer_id': 'consultation-svc', 'next_review': 'next weekly review',
+                    'source_refs': ['facts:source'],
+                },
+                'review_decision': {
+                    'decision': 'accept', 'review_source': body['patch']['review_source'],
+                    'submission_revision': 5, 'reason': body['patch']['reason'],
+                },
+                'evidence_refs': [{'kind': 'research_note', 'artifact_id': aid, 'checksum': chk, 'tenant_id': TENANT}],
+            }
+        assert method == 'GET'
+        if path.startswith('/api/research/tickets?'):
+            return {'data': [], 'page_info': {'next_page_token': None}}
+        if path.endswith(f'/tickets/{tid}'):
+            return {
+                'ticket_id': tid, 'tenant_id': TENANT, 'owner': 'persona-alpha',
+                'action_state': 'submitted' if ticket_ready['value'] else 'open',
+                'revision': 5 if ticket_ready['value'] else 4,
+                'required_actor': 'consultation-svc',
+                'evidence_refs': ([{'kind': 'research_note', 'artifact_id': aid, 'checksum': chk, 'tenant_id': TENANT}]
+                                  if ticket_ready['value'] else []),
+                'meeting_action': {
+                    'meeting_id': 'mtg-earlier', 'source_action_id': 'src-wait',
+                    **series, 'assignee_kind': 'persona',
+                    'deliverable': 'Compare alternatives',
+                    'acceptance_criterion': '核' * chars,
+                    'reviewer_id': 'consultation-svc', 'next_review': 'next weekly review',
+                    'source_refs': ['facts:source'],
+                },
+            }
+        assert path.endswith(f'/notes/{aid}')
+        return {
+            '_meeting_binding': {'tenant_id': TENANT, 'ticket_id': tid},
+            '_meeting_digest': chk,
+            'title': 'Wait evidence',
+            'body': 'Independent comparison of both alternatives.',
+            'source_refs': [],
+        }
+
+    monkeypatch.setattr(meeting_outputs, '_action_request', fake_action_request)
+    monkeypatch.setattr(meeting_outputs, 'review_meeting_actions', lambda m, **k: [
+        {'action_id': r['action_id'], 'status': 'recorded', 'decision': r['decision']}
+        for r in (m.get('synthesis') or {}).get('action_reviews') or []
+    ])
+    mid = _open_chair_timing_meeting(stack, new_evidence=[])
+    called: list[tuple[Any, Any]] = []
+    real_obtain = HttpContributionProvider.obtain
+
+    def custom_obtain(self, *, tenant_id, request, participant_scope=''):
+        ctx = request.get('meeting') or {}
+        called.append((ctx.get('phase'), ctx.get('round')))
+        base = real_obtain(self, tenant_id=tenant_id, request=request, participant_scope=participant_scope)
+        ev = dict(base.event_content or {})
+        if ctx.get('round') == 2 and (request.get('participant') or {}).get('persona_id') == 'persona-alpha':
+            ev['chair_decision'] = {
+                'decision': 'wait_for_evidence',
+                'reason': 'Await submitted original ticket.',
+                'wait_for': {
+                    'ticket_id': tid,
+                    'question': 'Compare alternatives',
+                    'assignee': 'persona-alpha',
+                    'assignee_kind': 'persona',
+                    'acceptance_criterion': '核' * chars,
+                    'wait_seconds': 600,
+                },
+            }
+        if ctx.get('round') == 3:
+            ev['citations'] = list(dict.fromkeys([*(ev.get('citations') or []), f'research:{tid}:rev5:{aid}']))
+        if ctx.get('phase') == 'synthesis' and any(r == 3 for _, r in called):
+            synth = dict(ev.get('synthesis') or {})
+            synth['action_reviews'] = [{
+                'action_id': tid, 'submitted_revision': 5, 'decision': 'accept',
+                'reason': 'Verified comparison.', 'evidence_refs': [{'artifact_id': aid}],
+            }]
+            ev['synthesis'] = synth
+        return replace(base, event_content=ev)
+
+    monkeypatch.setattr(HttpContributionProvider, 'obtain', custom_obtain)
+    assert _tick(stack)['waiting'] == 1
+    calls_before = len(called)
+    ticket_ready['value'] = True
+    stored = consultation_main.store.get_meeting(mid)
+    if chars > 8:
+        report = meeting_outputs.read_same_meeting_waited_ticket(stored, tid, expected_revision=5)
+        assert report['status'] == 'unavailable'
+        assert report['reason'] == 'research_ticket_projection_exceeds_budget'
+        assert report['ticket_id'] == tid and report['revision'] == 5
+        # Before deadline: stay waiting, zero extra provider calls, zero blocks.
+        consultation_main.workflow_state.wake_waiting(tenant_id=TENANT, request_id=mid)
+        wait_res = _tick(stack)
+        assert wait_res['waiting'] == 1 and wait_res['blocked'] == 0 and wait_res['completed'] == 0
+        assert consultation_main.store.get_meeting(mid)['wait_state']['status'] == 'waiting'
+        assert len(called) == calls_before
+    # Advance deadline to just past now and wake once.
+    deadline = datetime.now(timezone.utc) + timedelta(milliseconds=80)
+    stored['wait_state']['deadline_at'] = deadline.isoformat()
+    consultation_main.store.put_meeting(stored)
+    time.sleep(0.12)
+    consultation_main.workflow_state.wake_waiting(tenant_id=TENANT, request_id=mid)
+    done_res = _tick(stack)
+    assert done_res['completed'] == 1 and done_res['blocked'] == 0
+    closed = consultation_main.store.get_meeting(mid)
+    wf = consultation_main.workflow_state.get(tenant_id=TENANT, request_id=mid)
+    assert wf['status'] == 'completed' and closed['status'] == 'closed'
+    assert closed['wait_state']['status'] == ('timed_out' if chars > 8 else 'resumed')
+    assert sum(r == 3 for _, r in called[calls_before:]) == (0 if chars > 8 else 3)
+    assert not patched
+    # Follow-up tick makes zero extra provider calls.
+    after_calls = len(called)
+    _tick(stack)
+    assert len(called) == after_calls
+
+
+@pytest.mark.parametrize('kind', ['persona', 'human'])
+def test_validate_adopted_actions_rejects_assignment_exceeding_16kib_preserves_short_and_human_text(kind):
+    series = {'meeting_type': 'MT-1', 'subject_ref': 'pool:persona-1'}
+    cap = {'persona_id': 'persona-1', 'status': 'allowed',
+           'can_receive_persona_action': True, 'allowed_deliverables': ['research_note']}
+    meeting = {'tenant_id': TENANT, 'meeting_id': 'mtg-16k', 'meeting_series': series,
+               'participant_action_capabilities': [cap]}
+    oversized = {
+        'source_action_id': 'too-big',
+        'assignee': 'operator' if kind == 'human' else 'persona-1',
+        'assignee_kind': kind,
+        'deliverable': 'Deliver analysis',
+        'acceptance_criterion': '核' * 1600,
+        'source_refs': ['facts:source'],
+        'next_review': 'next weekly review',
+    }
+    if kind == 'human':
+        oversized['human_requirement'] = '需' * 1600
+    short = {
+        'source_action_id': 'ok-short',
+        'assignee': 'persona-1',
+        'assignee_kind': 'persona',
+        'deliverable': 'Deliver short',
+        'acceptance_criterion': 'Verify metric',
+        'source_refs': ['facts:source'],
+        'next_review': 'next weekly review',
+    }
+    actions, _, rejected = meetings_mod._validate_adopted_actions(
+        {'actions': [oversized, short]}, meeting, {'facts:source'},
+    )
+    assert len(actions) == 1 and actions[0]['source_action_id'] == 'ok-short'
+    assert rejected == [{'index': 0, 'reason': 'assignment_exceeds_budget', 'source_action_id': 'too-big'}]
+
+    # Boundary-compliant actions remain accepted verbatim with zero truncation.
+    boundary = dict(oversized, source_action_id='ok-boundary')
+    if kind == 'persona':
+        boundary['acceptance_criterion'] = '核' * 1280
+    else:
+        boundary['human_requirement'] = 'Verify findings with independent operator.'
+    ok_actions, _, ok_rejected = meetings_mod._validate_adopted_actions(
+        {'actions': [boundary]}, meeting, {'facts:source'},
+    )
+    assert not ok_rejected and len(ok_actions) == 1
+    assert ok_actions[0]['acceptance_criterion'] == boundary['acceptance_criterion']
+    if kind == 'human':
+        assert ok_actions[0]['human_requirement'] == boundary['human_requirement']
+
+
+def test_close_persona_meeting_sole_oversized_action_closes_completed_no_proposal(
+        stack, monkeypatch, tmp_path):
+    """Formal execute_persona_meeting: sole >16 KiB action closes completed_no_proposal with rejection."""
+    from dataclasses import replace
+
+    monkeypatch.setenv('PANTHEON_RESEARCH_JWT_SECRET', 'test-action-secret-with-enough-length')
+    monkeypatch.setattr(meetings_mod, '_write_meeting_memory', lambda **kwargs: ([], None))
+    monkeypatch.setattr(meetings_mod, 'build_participant_pre_read', lambda **kwargs: [])
+    monkeypatch.setattr(meetings_mod, '_participant_action_capability',
+                        lambda tenant, pid, datasets=None: {
+                            'persona_id': pid, 'status': 'allowed',
+                            'can_receive_persona_action': True, 'allowed_deliverables': ['research_note'],
+                        })
+    owner = _ActionResearchBoundary()
+    created = open_persona_meeting(
+        base_url=stack['api_url'], token=SERVICE_TOKEN, tenant_id=TENANT,
+        meeting_type='MT-1', topic='Sole oversized action check',
+        convened_by={'kind': 'persona', 'id': 'persona-alpha'}, subject_ref='persona:persona-alpha',
+        participants=['persona-alpha', 'persona-risk-officer'],
+        idempotency_key='sole-oversized-16k', iso_week='2026-W52')
+    cfg = stack['cfg']
+    provider = HttpContributionProvider(endpoint=cfg.provider_url, bearer_token=cfg.provider_token,
+        service_actor=cfg.provider_service_actor, timeout_seconds=cfg.timeout_seconds)
+    real_obtain = HttpContributionProvider.obtain
+
+    def custom_obtain(self, *, tenant_id, request, participant_scope=''):
+        base = real_obtain(self, tenant_id=tenant_id, request=request, participant_scope=participant_scope)
+        ctx = request.get('meeting') or {}
+        if ctx.get('phase') == 'synthesis':
+            case = request.get('case_file') or {}
+            fact_id = next(
+                i['item_id'] for g in (case.get('groups') or {}).values()
+                for i in g.get('items') or []
+                if i.get('item_id') and not str(i['item_id']).startswith(('meeting_action:', 'facts:meeting_action_'))
+            )
+            ev = dict(base.event_content or {})
+            ev['synthesis'] = {
+                'summary': 'Attempted oversized action',
+                'outcome': 'actions_adopted',
+                'proposals': [],
+                'actions': [{
+                    'source_action_id': 'sole-big',
+                    'assignee': 'persona-alpha',
+                    'assignee_kind': 'persona',
+                    'deliverable': 'Deliver analysis',
+                    'acceptance_criterion': '核' * 1600,
+                    'source_refs': [fact_id],
+                    'next_review': 'next weekly review',
+                }],
+            }
+            return replace(base, event_content=ev)
+        return base
+
+    monkeypatch.setattr(HttpContributionProvider, 'obtain', custom_obtain)
+    with output_routing_context(transport=owner, store_path=tmp_path / 'sole-oversized.json'):
+        closed = meetings_mod.execute_persona_meeting(
+            store=consultation_main.store, meeting_id=created['meeting_id'],
+            tenant_id=TENANT, provider=provider)
+    assert closed['status'] == 'closed'
+    assert closed['outcome'] == 'completed_no_proposal'
+    assert closed['synthesis']['outcome'] == 'completed_no_proposal'
+    assert closed['synthesis']['actions'] == []
+    assert closed['actions'] == []
+    assert not [r for r in owner.requests if r[0] == 'POST']
+    assert closed['synthesis']['rejected_actions'] == [
+        {'index': 0, 'reason': 'assignment_exceeds_budget', 'source_action_id': 'sole-big'},
+    ]
