@@ -537,8 +537,16 @@ def test_status_rejects_out_of_order_before_preparing_delivery(strict_auth, monk
     "change", [{"root_cause": "edited concurrently"}, {"tenant_id": "tenant-b"}]
 )
 def test_status_refuses_record_changed_after_the_tenant_check(
-    strict_auth, monkeypatch, current, target, change
+    strict_auth, monkeypatch, tmp_path, current, target, change
 ):
+    from services.foundation.reliable_delivery import ReliableOutboxStore
+    from services.postmortems import main
+
+    # Event ids repeat within a second, so another case's intent would hide this one's.
+    monkeypatch.setattr(main, "outbox_store", ReliableOutboxStore(
+        backend="json", dsn=None, table_name="incident.postmortems_outbox",
+        json_path=tmp_path / "outbox.json", owner_service="postmortem-svc",
+    ))
     _create_tenant_pm()
     for step in ("review", "approved"):
         if current == "draft":
@@ -546,8 +554,6 @@ def test_status_refuses_record_changed_after_the_tenant_check(
         assert _set_status(step).status_code == 200
         if step == current:
             break
-    from services.postmortems import main
-
     lookup = store.get_incident
     concurrent: list = []
 
