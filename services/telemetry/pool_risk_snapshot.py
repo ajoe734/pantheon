@@ -3326,6 +3326,7 @@ def _note_close_without_account(current: dict[str, Any], day_iso: str, closed_at
 
 def _refuse_row(row: dict[str, Any], other_cash: float) -> bool:
     if row.get("measurement_unverified"):
+        row.pop(_PRECLOSE_REFUSAL, None)  # a second reason refuses it: never dropped with the first
         return False
     row["measurement_unverified"] = MEASUREMENT_UNVERIFIED
     row["_peak_equity_candidate"] = max(_finite(row.get("equity")) or other_cash, other_cash)
@@ -5782,6 +5783,7 @@ def _apply_account_journal(current: dict[str, Any], rows: list[dict[str, Any]], 
                 **amounts, "valuation_as_of": None, "measurement_unverified": MEASUREMENT_UNVERIFIED,
                 "_peak_equity_candidate": amounts["equity"], _NON_EQUITY_REFUSAL: True,
             }
+            row.pop(_PRECLOSE_REFUSAL, None)
             if any(row.get(k) != v for k, v in updates.items()):
                 row.update(updates)
                 changed.append(day_iso)

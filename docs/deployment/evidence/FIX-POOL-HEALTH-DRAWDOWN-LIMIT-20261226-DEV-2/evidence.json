@@ -1,382 +1,419 @@
 {
- "task": "FIX-POOL-HEALTH-DRAWDOWN-LIMIT-20261226-DEV-2",
- "development_for": "FIX-POOL-HEALTH-DRAWDOWN-LIMIT-20261226",
- "root_cause_class": "RC2",
- "base": "20384e23e70d90747afb9a7cb351c645cc1e733a",
- "branch_start_base": "8c9d1d71505ebd3d2b32a6928bc2d95b0627b8b7",
- "prerequisite_pr": {
-  "pr": 9448,
-  "merge_commit": "b9495a9d79554e32246543f343f666227137d889",
-  "note": "Reused merged binding_events.pool_risk_ladder_events without modifying services/telemetry/ingest_svc.py."
- },
- "parent_reference": {
-  "task": "FIX-POOL-HEALTH-DRAWDOWN-LIMIT-20261226",
-  "pr": 9365,
-  "reviewed_candidate": "1c7e59c1879eb6f78a734748439aa5f5ef8b44af",
-  "parent_run": 51912494104,
-  "observations": "Parent run reported pool_health_unknown (drawdown_or_drawdown_limit_missing) across 23/23/27 rows with first 6 rows missing ladder thresholds. Two reopen rounds found lost same-day pre-close facts (12/08 04Z vs 06Z) and unproved retired bindings on upgrade (12/07 -> 12/16 rollover)."
- },
- "scope": {
-  "changed_files": [
-   "services/telemetry/main.py",
-   "services/telemetry/pool_risk_snapshot.py",
-   "services/telemetry/runtime_summary.py",
-   "services/telemetry/test_main_routes.py",
-   "services/telemetry/test_pool_risk_snapshot.py",
-   "services/telemetry/test_runtime_summary_ledger_book.py",
-   "docs/deployment/evidence/FIX-POOL-HEALTH-DRAWDOWN-LIMIT-20261226-DEV-2/evidence.json"
-  ],
-  "not_modified": [
-   "services/telemetry/ingest_svc.py",
-   "acceptance/pool_risk_snapshot_day.py",
-   "acceptance/test_pool_risk_snapshot_day.py",
-   "services/control-plane/persona/test_pool_policy.py",
-   "docs/operations/storage-manifest.json"
-  ],
-  "hosted_actions": "none"
- },
- "review_reopen_history": {
-  "note": "Rounds 1-16 findings, fixes, summaries and measurement logs are kept verbatim in the referenced blob (git cat-file -p <blob>); it references the rounds 1-9 blob.",
-  "blob": "430f91efba7da8c3bd9540a540d899e0af8bafd3",
-  "rounds_1_9_blob": "f6a4c1d33dd03389c896737aa2d5e4ba9afc1beb"
- },
- "review_reopen_rounds_18_22": {
-  "note": "Kept verbatim in the referenced blob (git cat-file -p <blob>) under review_reopen_round_18..22.",
-  "blob": "3f3b69a9cffa3306ef0ef655483f48cc56eea153"
- },
- "parent_handback": {
-  "target_task": "FIX-POOL-HEALTH-DRAWDOWN-LIMIT-20261226",
-  "target_branch": "task/FIX-POOL-HEALTH-DRAWDOWN-LIMIT-20261226",
-  "integration_steps": [
-   "After this PR merges to dev, sync task/FIX-POOL-HEALTH-DRAWDOWN-LIMIT-20261226 with origin/dev.",
-   "Keep this PR's startup backfill, _load_pool_risk_ladder_event_inventory(), preserve_stored_policy_evidence(), _reconcile_rows_from_events(), POLICY_OBSERVED_AT_KEY, and LADDER_EVIDENCE_KEY implementation; reconcile overlapping hunks in pool_risk_snapshot.py and runtime_summary.py without dropping the never_filled skip-existing-rows guard or rollover POLICY_RESOLVED_DAY_KEY/POLICY_OBSERVED_AT_KEY clears.",
-   "Diff remaining undelivered parent changes (acceptance/pool_risk_snapshot_day.py, acceptance/test_pool_risk_snapshot_day.py, services/control-plane/persona/test_pool_policy.py, provenance/account-day additions).",
-   "Re-run full independent cross-family review and CI on the merged parent branch before any hosted acceptance."
-  ],
-  "note": "Parent card retains original delivery, acceptance/pool_risk_snapshot_day.py changes, and hosted acceptance."
- },
- "verification": [
-  {
-   "name": "rounds_19_25_offline",
-   "result": "Kept verbatim under verification in the referenced blob (git cat-file -p <blob>).",
-   "blob": "f123f5b3c5ee7220697fc9b6eea8fc9c1ca03ca0"
+  "task": "FIX-POOL-HEALTH-DRAWDOWN-LIMIT-20261226-DEV-2",
+  "development_for": "FIX-POOL-HEALTH-DRAWDOWN-LIMIT-20261226",
+  "root_cause_class": "RC2",
+  "base": "20384e23e70d90747afb9a7cb351c645cc1e733a",
+  "branch_start_base": "8c9d1d71505ebd3d2b32a6928bc2d95b0627b8b7",
+  "prerequisite_pr": {
+    "pr": 9448,
+    "merge_commit": "b9495a9d79554e32246543f343f666227137d889",
+    "note": "Reused merged binding_events.pool_risk_ladder_events without modifying services/telemetry/ingest_svc.py."
   },
-  {
-   "name": "round28_offline",
-   "command": "pytest -n 8 services/telemetry/test_pool_risk_snapshot.py; then test_main_routes.py test_runtime_summary*.py test_pool_risk_ladder_event_reader.py, persona test_pool_policy, pool_risk_snapshot_day and drawdown ladder acceptance, capital test_risk_policy, telemetry ingest contract tests",
-   "result": "exit 0: 783 passed, 4 skipped; then 622 passed, 2 skipped, 246 subtests passed (local, offline, temporary venv)"
+  "parent_reference": {
+    "task": "FIX-POOL-HEALTH-DRAWDOWN-LIMIT-20261226",
+    "pr": 9365,
+    "reviewed_candidate": "1c7e59c1879eb6f78a734748439aa5f5ef8b44af",
+    "parent_run": 51912494104,
+    "observations": "Parent run reported pool_health_unknown (drawdown_or_drawdown_limit_missing) across 23/23/27 rows with first 6 rows missing ladder thresholds. Two reopen rounds found lost same-day pre-close facts (12/08 04Z vs 06Z) and unproved retired bindings on upgrade (12/07 -> 12/16 rollover)."
+  },
+  "scope": {
+    "changed_files": [
+      "services/telemetry/main.py",
+      "services/telemetry/pool_risk_snapshot.py",
+      "services/telemetry/runtime_summary.py",
+      "services/telemetry/test_main_routes.py",
+      "services/telemetry/test_pool_risk_snapshot.py",
+      "services/telemetry/test_runtime_summary_ledger_book.py",
+      "docs/deployment/evidence/FIX-POOL-HEALTH-DRAWDOWN-LIMIT-20261226-DEV-2/evidence.json"
+    ],
+    "not_modified": [
+      "services/telemetry/ingest_svc.py",
+      "acceptance/pool_risk_snapshot_day.py",
+      "acceptance/test_pool_risk_snapshot_day.py",
+      "services/control-plane/persona/test_pool_policy.py",
+      "docs/operations/storage-manifest.json"
+    ],
+    "hosted_actions": "none"
+  },
+  "review_reopen_history": {
+    "note": "Rounds 1-16 findings, fixes, summaries and measurement logs are kept verbatim in the referenced blob (git cat-file -p <blob>); it references the rounds 1-9 blob.",
+    "blob": "430f91efba7da8c3bd9540a540d899e0af8bafd3",
+    "rounds_1_9_blob": "f6a4c1d33dd03389c896737aa2d5e4ba9afc1beb"
+  },
+  "review_reopen_rounds_18_22": {
+    "note": "Kept verbatim in the referenced blob (git cat-file -p <blob>) under review_reopen_round_18..22.",
+    "blob": "3f3b69a9cffa3306ef0ef655483f48cc56eea153"
+  },
+  "parent_handback": {
+    "target_task": "FIX-POOL-HEALTH-DRAWDOWN-LIMIT-20261226",
+    "target_branch": "task/FIX-POOL-HEALTH-DRAWDOWN-LIMIT-20261226",
+    "integration_steps": [
+      "After this PR merges to dev, sync task/FIX-POOL-HEALTH-DRAWDOWN-LIMIT-20261226 with origin/dev.",
+      "Keep this PR's startup backfill, _load_pool_risk_ladder_event_inventory(), preserve_stored_policy_evidence(), _reconcile_rows_from_events(), POLICY_OBSERVED_AT_KEY, and LADDER_EVIDENCE_KEY implementation; reconcile overlapping hunks in pool_risk_snapshot.py and runtime_summary.py without dropping the never_filled skip-existing-rows guard or rollover POLICY_RESOLVED_DAY_KEY/POLICY_OBSERVED_AT_KEY clears.",
+      "Diff remaining undelivered parent changes (acceptance/pool_risk_snapshot_day.py, acceptance/test_pool_risk_snapshot_day.py, services/control-plane/persona/test_pool_policy.py, provenance/account-day additions).",
+      "Re-run full independent cross-family review and CI on the merged parent branch before any hosted acceptance."
+    ],
+    "note": "Parent card retains original delivery, acceptance/pool_risk_snapshot_day.py changes, and hosted acceptance."
+  },
+  "verification": [
+    {
+      "name": "rounds_19_25_offline",
+      "result": "Kept verbatim under verification in the referenced blob (git cat-file -p <blob>).",
+      "blob": "f123f5b3c5ee7220697fc9b6eea8fc9c1ca03ca0"
+    },
+    {
+      "name": "round28_offline",
+      "command": "pytest -n 8 services/telemetry/test_pool_risk_snapshot.py; then test_main_routes.py test_runtime_summary*.py test_pool_risk_ladder_event_reader.py, persona test_pool_policy, pool_risk_snapshot_day and drawdown ladder acceptance, capital test_risk_policy, telemetry ingest contract tests",
+      "result": "exit 0: 783 passed, 4 skipped; then 622 passed, 2 skipped, 246 subtests passed (local, offline, temporary venv)"
+    }
+  ],
+  "runtime_budget": {
+    "new_writers": 0,
+    "new_jobs": 0,
+    "new_tables": 0,
+    "manifest_sync_required": true,
+    "cadence": "Startup backfill runs once per _build_service() boot, only for non-retired paper summaries whose ladder evidence is missing, pre_upgrade_unverified, malformed-lineage, or missing known bindings (0 DB calls on steady-state already-verified restart). In-event updates run only when an event carries risk_policy_facts, tracked bindings change, or retention truncation triggers.",
+    "hosted_scale": "3 trading paper pools (3 runtime summaries). _load_pool_risk_ladder_event_inventory() reads optional file once at startup (capped at 32 MiB, duplicate JSON keys rejected). Reader bounds inherited from #9448 (<=64 bindings, <=100 rows/page, <=5000 events, <=32 MiB JSON, 5s op / 30s total).",
+    "measured_sizes_bytes": {
+      "typical_1_pool_1_non_ladder_ref_4_bindings": 272,
+      "hosted_shape_1_pool_64_uuids_16_rp_paper_low_v2_refs": 5444,
+      "worst_case_1_pool_at_byte_caps": 8504,
+      "worst_case_8_pools_at_byte_caps": 68025,
+      "policy_resolved_day_max": 12,
+      "policy_observed_at_max": 42,
+      "policy_observed_at_typical_rfc3339_value_bytes": 34,
+      "policy_observed_at_cap_40_value_bytes": 42,
+      "policy_observed_at_cap_40_top_level_compact_bytes": 74,
+      "policy_observed_at_cap_40_top_level_with_comma_bytes": 75,
+      "policy_observed_at_note": "34 B is the JSON-quoted length of a typical 32-char microsecond+offset RFC3339 timestamp (e.g. \"2026-12-31T23:59:59.999999+08:00\"). The enforced _MAX_POLICY_OBSERVED_AT_BYTES=40 content cap allows up to 42 B as a JSON-quoted value (74 B compact top-level key+value, 75 B with trailing comma).",
+      "policy_history_steady_state": 0,
+      "policy_history_1_day_typical_compact": 332,
+      "policy_history_1_day_typical_indent2": 413,
+      "policy_history_1_day_typical_delta_line": 331,
+      "policy_history_64_days_typical_compact": 19295,
+      "policy_history_64_days_typical_indent2": 24101,
+      "policy_history_64_days_typical_delta_line": 19294,
+      "policy_history_64_days_worst_compact": 47071,
+      "policy_history_64_days_worst_indent2": 55141,
+      "policy_history_64_days_worst_delta_line": 47070,
+      "policy_history_truncated_through_compact": 58,
+      "row_runtime_binding_id_uuid_36_compact_1_row": 61,
+      "row_runtime_binding_id_uuid_36_top_indent2_1_row": 71,
+      "row_runtime_binding_id_uuid_36_compact_400_rows": 24400,
+      "row_runtime_binding_id_uuid_36_top_indent2_400_rows": 28400,
+      "row_runtime_binding_id_uuid_36_delta_line_extra_400_rows": 24400,
+      "row_runtime_binding_id_uuid_36_delta_line_total_400_rows": 669432,
+      "row_runtime_binding_id_cap_64_compact_1_row": 89,
+      "row_runtime_binding_id_cap_64_top_indent2_1_row": 99,
+      "row_runtime_binding_id_cap_64_compact_400_rows": 35600,
+      "row_runtime_binding_id_cap_64_top_indent2_400_rows": 39600,
+      "row_runtime_binding_id_cap_64_delta_line_extra_400_rows": 35600,
+      "row_runtime_binding_id_cap_64_delta_line_total_400_rows": 680744,
+      "row_policy_observed_at_20_compact_1_row": 45,
+      "row_policy_observed_at_20_compact_400_rows": 18000,
+      "row_policy_observed_at_20_top_indent2_400_rows": 21200,
+      "row_policy_observed_at_40_compact_1_row": 65,
+      "row_policy_observed_at_40_compact_400_rows": 26000,
+      "row_policy_observed_at_40_top_indent2_400_rows": 29200,
+      "delta_line_total_with_rbid_pobs20_400_rows": 681658,
+      "delta_line_total_with_rbid_pobs40_400_rows": 689658,
+      "account_observed_at_iso20_value_bytes": 22,
+      "account_observed_at_iso20_top_compact_bytes": 55,
+      "account_observed_at_iso20_top_with_comma_bytes": 56,
+      "account_observed_at_rfc32_value_bytes": 34,
+      "account_observed_at_rfc32_top_compact_bytes": 67,
+      "account_observed_at_rfc32_top_with_comma_bytes": 68,
+      "account_observed_at_cap_40_value_bytes": 42,
+      "account_observed_at_cap_40_top_compact_bytes": 75,
+      "account_observed_at_cap_40_top_with_comma_bytes": 76,
+      "row_measurement_observed_at_iso20_compact_1_row": 50,
+      "row_measurement_observed_at_iso20_top_indent2_1_row": 58,
+      "row_measurement_observed_at_iso20_compact_400_rows": 20000,
+      "row_measurement_observed_at_iso20_top_indent2_400_rows": 23200,
+      "row_measurement_observed_at_cap40_compact_1_row": 70,
+      "row_measurement_observed_at_cap40_top_indent2_1_row": 78,
+      "row_measurement_observed_at_cap40_compact_400_rows": 28000,
+      "row_measurement_observed_at_cap40_top_indent2_400_rows": 31200,
+      "delta_line_r11_base_no_mobs_400_rows": 582164,
+      "delta_line_r11_with_mobs_iso20_400_rows": 602144,
+      "delta_line_r11_with_mobs_cap40_400_rows": 610164,
+      "row_backfilled_field_removed": 0,
+      "account_order_top_typical_compact": 42,
+      "account_order_top_cap_compact": 68,
+      "account_order_top_cap_indent2": 86,
+      "row_measurement_order_typical_compact_1_row": 37,
+      "row_measurement_order_cap_compact_1_row": 63,
+      "row_measurement_order_cap_indent2_1_row": 96,
+      "row_measurement_order_cap_compact_400_rows": 25200,
+      "row_measurement_order_cap_indent2_400_rows": 38400,
+      "row_measurement_order_cap_compact_3_pools": 75600,
+      "row_measurement_order_cap_indent2_3_pools": 115200,
+      "preclose_ledger_revision_cap_compact_1_entry": 38,
+      "preclose_ledger_revision_cap_compact_64_days": 2432,
+      "unbounded_reads_64_days_cap_40_compact": 3615,
+      "unbounded_reads_64_days_cap_40_indent2": 4008,
+      "row_unbounded_refusal_marker_compact_400_rows": 25600,
+      "row_unbounded_refusal_marker_compact_1_row": 64,
+      "row_unbounded_refusal_marker_indented_400_rows": 28800,
+      "account_revision_floor_cap_compact": 188,
+      "account_revision_floor_cap_indent2": 217
+    },
+    "growth_per_day": "Pool-level ladder evidence: 0 B/day on unchanged policy and binding set (bounded by <=16 unique non-ladder refs and <=64 tracked bindings). ACCOUNT_OBSERVED_AT_KEY (_pool_risk_account_observed_at): 0 B/day (replaced in place; 55 B iso20 / 67 B rfc32 / 75 B cap40 top-level compact, 76 B with comma). POLICY_HISTORY_KEY: 0 B steady-state once rank>=1 rows cover the same-day policy and timestamp; +332 B/day compact (+413 B indent=2, +331 B delta line) for unclosed or rank=2-superseded days, capped at _MAX_POLICY_HISTORY_DAYS=64 (19,295 B typical / 47,071 B mathematical worst-case compact including outer key and braces; 24,101 B / 55,141 B indent=2; 19,294 B / 47,070 B delta line increment), plus 58 B compact for POLICY_HISTORY_TRUNCATED_KEY only when truncated/overflowed. Per-row _pool_risk_snapshot_rows[*]._runtime_binding_id (_backfilled removed): +61 B/day compact / +71 B/day indent=2 per pool for 36-char UUID (up to +89 B/day compact / +99 B/day indent=2 at 64-byte cap). Per-row _pool_risk_snapshot_rows[*]._policy_observed_at: +45 B/day compact for 20-char ISO timestamp (+18,000 B compact / +21,200 B indent=2 at 400 rows; +65 B/day / +26,000 B compact / +29,200 B indent=2 at 40-byte cap). Per-row _pool_risk_snapshot_rows[*]._measurement_observed_at: +50 B/day compact (+58 B/day indent=2) for 20-char ISO (+20,000 B compact / +23,200 B indent=2 at 400 rows; +70 B/day / +28,000 B compact / +31,200 B indent=2 at 40-byte cap). 0 B/day once capped at 400 rows/pool. Each row-writing event emits one .delta.jsonl record carrying _pool_risk_snapshot_rows (R11 minimal-summary measurement: 582,164 B without _measurement_observed_at -> 602,144 B with iso20 / 610,164 B with cap40 at 400 rows), compacted by existing flush()/full-persist. Ledger order: _pool_risk_account_order (one pair per summary, replaced in place, 0 B/day after first write; typical 42 B, cap 68 B compact / 86 B indent=2; three pools <=204 B / 258 B); _pool_risk_snapshot_rows[*]._measurement_order (+63 B/day compact, +96 B/day indent=2 per pool at most while rows accumulate; 400 rows: 25,200 B / 38,400 B per pool, 75,600 B / 115,200 B for three pools; 0 B/day once capped); pre-close entry ledger_revision (<=38 B per entry, <=2,432 B per summary at 64 days). Each value also travels in the existing .delta.jsonl records. Refused over-limit reads: _pool_risk_unbounded_reads +<=56 B/day per pool on over-limit input only, capped 3615 B at 64 days; row _unbounded_refusal +<=64 B/day per pool, capped 25600 B at 400 rows; _pool_risk_account_revision_floor 0 B/day after first write (<=188 B).",
+    "cap": "_MAX_LADDER_EVIDENCE_POOLS=8, _MAX_TRACKED_BINDINGS=64, _MAX_PRE_LADDER_POLICY_REFS=16, _MAX_POLICY_HISTORY_DAYS=64, _MAX_LADDER_POOL_ID_BYTES=64, _MAX_LADDER_BINDING_ID_BYTES=64 (also applied to row _runtime_binding_id), _MAX_LADDER_POLICY_ID_BYTES=64, _MAX_LADDER_POLICY_VERSION_BYTES=32, _MAX_LADDER_POLICY_DIGEST_BYTES=64, _MAX_POLICY_UNAVAILABLE_REASON_BYTES=64, _MAX_POLICY_OBSERVED_AT_BYTES=40 (also applied to ACCOUNT_OBSERVED_AT_KEY, row _policy_observed_at, and row _measurement_observed_at), _ALLOWED_POLICY_BASES={last_valuation_event, runtime_state_snapshot}, RETENTION_TRADING_DAYS=400 rows/pool (overflow rejects raw values and fails closed). _measurement_order and _pool_risk_account_order are two values each, one per retained row and one per summary. fill_count and ledger_revision are bounded by _MAX_LEDGER_COUNT=2**63-1 (<=19 digits; ledger_revision may be null) before any pool-risk field stores them (account order, row order, pre-close entry, account facts); a read with a longer counter is refused: nothing of it is stored and the account in hand is marked unverified.",
+    "cleanup": "Oldest unreferenced pools (lowest rebased _seq) evicted past _MAX_LADDER_EVIDENCE_POOLS; POLICY_HISTORY_KEY entries sanitized by _sanitize_policy_history_entry(), pruned by _prune_policy_history() once same-binding rank>=1 rows cover both policy content and timestamp, capped at newest 64 days (setting POLICY_HISTORY_TRUNCATED_KEY and history_truncated=True on eviction/overflow), and cleared on binding rollover; oldest snapshot rows evicted past RETENTION_TRADING_DAYS=400 by enforce_retention(); ACCOUNT_OBSERVED_AT_KEY is stripped from served_view() with or without snapshot rows, tracked in _pool_risk_backfill_state(), cleared on binding rollover, and leaves with the summary on retirement; POLICY_RESOLVED_DAY_KEY, POLICY_OBSERVED_AT_KEY, POLICY_HISTORY_KEY, POLICY_HISTORY_TRUNCATED_KEY, LADDER_EVIDENCE_KEY, and all underscore row fields including _runtime_binding_id, _policy_observed_at, and _measurement_observed_at are stripped from served_view(). Delta journal bytes in .delta.jsonl are compacted by the existing RuntimeSummaryProjectionStore flush/full-persist mechanism. _measurement_order leaves with its row (enforce_retention, 400 rows); _pool_risk_account_order is cleared on binding rollover and leaves with the summary; both are stripped from served_view().",
+    "manifest_suggested_entries": [
+      {
+        "owner": "telemetry (services/telemetry/pool_risk_snapshot.py, written from RuntimeSummaryProjectionStore.project_event and startup backfill_pool_risk_ladder_history)",
+        "kind": "json_summary_field",
+        "register_class": "RC2",
+        "name": "PoolRiskSnapshot ladder evidence",
+        "pattern": "runtime_summaries.json (and its .delta.jsonl journal) -> _pool_risk_ladder_evidence.<pool_id>, _pool_risk_policy_resolved_day, _pool_risk_policy_observed_at",
+        "cadence": "At startup only when unverified/missing/malformed lineage; during runtime only when an event carries risk_policy_facts, tracked bindings change, or POLICY_KEY is preserved on rollover/overwrite.",
+        "size": "272 B typical (1 pool, 1 non-ladder ref, 4 bindings); 5,444 B hosted-shape cap (64 UUIDs + 16 rp-paper-low-v2 refs); 8,504 B 1-pool / 68,025 B 8-pool measured worst-case at byte caps; plus <=12 B resolved_day and 34 B typical RFC3339 observed_at (up to 42 B JSON-quoted / 74 B top-level compact at _MAX_POLICY_OBSERVED_AT_BYTES=40 cap)",
+        "growth_per_day": "0 B on unchanged policy/binding; bounded by policy version/binding count and string byte caps",
+        "cap": "8 pools, 64 bindings (<=64 B), 16 non-ladder refs (pid<=64 B, ver<=32 B, dig<=64 B), observed_at<=40 B; overflow fails closed",
+        "cleanup": "oldest unreferenced pools (lowest rebased _seq) evicted past cap; leaves with summary on retirement; stripped from served_view",
+        "bound_proof": {
+          "file": "services/telemetry/pool_risk_snapshot.py",
+          "contains": "if len(store) > _MAX_LADDER_EVIDENCE_POOLS:"
+        }
+      },
+      {
+        "owner": "telemetry (services/telemetry/pool_risk_snapshot.py, written from RuntimeSummaryProjectionStore.project_event and startup backfill_pool_risk_ladder_history)",
+        "kind": "json_summary_field",
+        "register_class": "RC2",
+        "name": "PoolRiskSnapshot pre-row policy history",
+        "pattern": "runtime_summaries.json (and its .delta.jsonl journal) -> _pool_risk_policy_history, _pool_risk_policy_history_truncated_through",
+        "cadence": "Updated only on policy-bearing events for days lacking a covering same-binding rank>=1 row (pre-close reads or newer same-day policy changes superseding a rank=2 row); pruned when covered; cleared on binding rollover.",
+        "size": "0 B steady-state; 332 B compact (413 B indent=2, 331 B delta line) for 1 typical day; 19,295 B typical / 47,071 B mathematical worst-case compact (24,101 B / 55,141 B indent=2; 19,294 B / 47,070 B delta line increment) at 64-day cap; plus 58 B compact for _pool_risk_policy_history_truncated_through only when truncated/overflowed.",
+        "growth_per_day": "0 B steady-state; up to +332 B/day typical compact for unclosed/uncovered days, bounded by 64 days and per-field byte caps",
+        "cap": "_MAX_POLICY_HISTORY_DAYS=64 newest ISO days; pid<=64, ver<=32, dig<=64, unavailable_reason<=64, _observed_at<=40, _unavailable={reason<=64, observed_at<=40}, _basis enum, finite positive floats",
+        "cleanup": "sanitized by _sanitize_policy_history_entry(); pruned by _prune_policy_history() once rank>=1 same-binding rows cover policy & timestamp; cleared on binding rollover; stripped from served_view(); compacted by flush/full-persist",
+        "bound_proof": {
+          "file": "services/telemetry/pool_risk_snapshot.py",
+          "contains": "def _sanitize_policy_history_entry("
+        }
+      },
+      {
+        "owner": "telemetry (services/telemetry/pool_risk_snapshot.py, written from RuntimeSummaryProjectionStore.project_event)",
+        "kind": "json_summary_field",
+        "register_class": "RC2",
+        "name": "PoolRiskSnapshot per-row runtime binding id, policy observed_at, measurement observed_at, and summary account observed_at (and .delta.jsonl impact)",
+        "pattern": "runtime_summaries.json (and its .delta.jsonl journal) -> _pool_risk_account_observed_at, _pool_risk_snapshot_rows[*]._runtime_binding_id, _pool_risk_snapshot_rows[*]._policy_observed_at, _pool_risk_snapshot_rows[*]._measurement_observed_at",
+        "cadence": "ACCOUNT_OBSERVED_AT_KEY updated in place on account-bearing runtime_state_snapshot/heartbeat events and replay sync; row fields written on each rank>=1 snapshot row insert/replace (and emitted inside .delta.jsonl whenever _pool_risk_snapshot_rows changes); dead _backfilled field removed.",
+        "size": "_pool_risk_account_observed_at: 22 B/34 B/42 B JSON-quoted (55 B iso20 / 67 B rfc32 / 75 B cap40 top-level compact, 76 B with comma). _runtime_binding_id UUID(36): +61 B/row compact (+71 B/row indent=2), +24,400 B compact (+28,400 B indent=2) at 400 rows/pool; cap(64): +89 B/row (+35,600 B compact / +39,600 B indent=2). _policy_observed_at 20-char ISO: +45 B/row (+18,000 B compact / +21,200 B indent=2 at 400 rows); cap(40): +65 B/row (+26,000 B compact / +29,200 B indent=2). _measurement_observed_at 20-char ISO: +50 B/row (+58 B/row indent=2, +20,000 B compact / +23,200 B indent=2 at 400 rows); cap(40): +70 B/row (+78 B/row indent=2, +28,000 B compact / +31,200 B indent=2). Total .delta.jsonl line at 400 rows (R11 minimal summary): 582,164 B (no mobs) / 602,144 B (mobs iso20) / 610,164 B (mobs cap40).",
+        "growth_per_day": "ACCOUNT_OBSERVED_AT_KEY: 0 B/day. Per-row fields: up to +156 B/day compact (UUID+ISO20+ISO20) or +224 B/day compact (cap64+cap40+cap40) per pool during ramp-up; 0 B/day once capped at 400 rows/pool",
+        "cap": "RETENTION_TRADING_DAYS=400 rows/pool, _MAX_LADDER_BINDING_ID_BYTES=64, and _MAX_POLICY_OBSERVED_AT_BYTES=40 JSON-escaped bytes per timestamp field",
+        "cleanup": "oldest rows evicted past 400 by enforce_retention(); ACCOUNT_OBSERVED_AT_KEY stripped from served_view() with or without snapshot rows, cleared on binding rollover, leaves with summary on retirement; all underscore row fields including _runtime_binding_id, _policy_observed_at, and _measurement_observed_at are stripped from served_view(); .delta.jsonl compacted by RuntimeSummaryProjectionStore flush/full-persist",
+        "bound_proof": {
+          "file": "services/telemetry/pool_risk_snapshot.py",
+          "contains": "_bounded_ladder_text(runtime_binding_id, _MAX_LADDER_BINDING_ID_BYTES)"
+        }
+      },
+      {
+        "owner": "telemetry (services/telemetry/pool_risk_snapshot.py, existing projection and startup backfill writes)",
+        "kind": "json_summary_field",
+        "register_class": "RC2",
+        "name": "PoolRiskSnapshot unverified legacy measurement marks",
+        "pattern": "runtime_summaries.json (and .delta.jsonl) -> _pool_risk_account_unverified, _pool_risk_snapshot_rows[*].measurement_unverified, _pool_risk_snapshot_rows[*]._peak_equity_candidate",
+        "cadence": "Set at startup backfill on legacy flat-ledger rows; carried to rows derived from an unproven account until a newer live account read. Also set when an account read carries a ledger counter longer than _MAX_LEDGER_COUNT.",
+        "size": "about 101 B per marked row compact plus about 57 B per nulls reason (drawdown_pct, drawdown_utilisation); 38 B account flag",
+        "growth_per_day": "0 B after a newer account read; otherwise about 215 B per new row per pool",
+        "cap": "400 rows per pool (RETENTION_TRADING_DAYS), about 86 KB per pool worst case",
+        "cleanup": "account flag cleared by a newer account read or binding rollover; row marks leave with row retention or summary retirement",
+        "bound_proof": {
+          "file": "services/telemetry/pool_risk_snapshot.py",
+          "contains": "RETENTION_TRADING_DAYS"
+        }
+      },
+      {
+        "owner": "telemetry (services/telemetry/pool_risk_snapshot.py, written from project_event and startup backfill)",
+        "kind": "json_summary_field",
+        "register_class": "RC2",
+        "name": "PoolRiskSnapshot pre-close read history",
+        "pattern": "runtime_summaries.json (and .delta.jsonl) -> _pool_risk_preclose_reads, _pool_risk_preclose_confirmed_at",
+        "cadence": "A newer paper account read with fills before its day's close (a changed value rewrites the entry; an equal value replaces the confirmation time), or a close that arrives without an account (once per day).",
+        "size": "318 B compact for one entry with its confirmation time; 16,131 B compact (19,793 B indent=2) at 64 days per summary; three pools 48,393 B compact",
+        "growth_per_day": "at most 318 B per pool (954 B for three pools); 0 B once at 64 days",
+        "cap": "_MAX_PRECLOSE_READ_DAYS=64 days; timestamps <=40 B",
+        "cleanup": "oldest day evicted past 64; cleared on binding rollover; leaves with the summary; stripped from served_view",
+        "bound_proof": {
+          "file": "services/telemetry/pool_risk_snapshot.py",
+          "contains": "for d in sorted(reads)[-_MAX_PRECLOSE_READ_DAYS:]"
+        }
+      },
+      {
+        "owner": "telemetry (services/telemetry/pool_risk_snapshot.py, existing projection and startup backfill writes)",
+        "kind": "json_summary_field",
+        "register_class": "RC2",
+        "name": "PoolRiskSnapshot ledger order of measurements",
+        "pattern": "runtime_summaries.json (and .delta.jsonl) -> _pool_risk_account_order, _pool_risk_snapshot_rows[*]._measurement_order, _pool_risk_preclose_reads[*].ledger_revision",
+        "cadence": "Written with the account reading it orders: paper account-bearing runtime_state_snapshot/heartbeat events and startup backfill.",
+        "size": "account order 42 B typical / 68 B cap per summary; row order 63 B cap compact (96 B indent=2), 25,200 B / 38,400 B at 400 rows; three pools 75,600 B / 115,200 B rows plus 204 B / 258 B account order; pre-close revision <=2,432 B per summary",
+        "growth_per_day": "account order 0 B after first write; rows <=63 B/day compact (96 B indent=2) per pool until 400 rows, then 0 B",
+        "cap": "RETENTION_TRADING_DAYS=400 rows per pool; one account order per summary; _MAX_PRECLOSE_READ_DAYS=64; each counter <= _MAX_LEDGER_COUNT=2**63-1, longer reads refused",
+        "cleanup": "rows leave by enforce_retention(); account order cleared on binding rollover and leaves with the summary; stripped from served_view()",
+        "bound_proof": {
+          "file": "services/telemetry/pool_risk_snapshot.py",
+          "contains": "_MAX_LEDGER_COUNT = 2**63 - 1"
+        }
+      },
+      {
+        "owner": "telemetry (services/telemetry/pool_risk_snapshot.py, existing RuntimeSummaryProjectionStore.project_event and startup backfill_pool_risk_ladder_history writes)",
+        "kind": "json_summary_field",
+        "register_class": "RC2",
+        "name": "PoolRiskSnapshot refused over-limit reads",
+        "pattern": "runtime_summaries.json (and .delta.jsonl) -> _pool_risk_unbounded_reads",
+        "cadence": "Only when a paper account read carries fill_count or ledger_revision beyond _MAX_LEDGER_COUNT (live event or startup backfill); a later read of the same day replaces that day's time.",
+        "size": "3615 B compact (4008 B indent=2) at 64 days per summary; three pools 10845 B / 12024 B",
+        "growth_per_day": "0 B on normal reads; at most one day entry (about 56 B) per pool per day, 168 B/day for three pools; 0 B once at 64 days",
+        "cap": "_MAX_PRECLOSE_READ_DAYS=64 newest days; each time <=40 B",
+        "cleanup": "oldest day evicted past 64; cleared on binding rollover; leaves with the summary; stripped from served_view(); compacted by flush/full-persist",
+        "bound_proof": {
+          "file": "services/telemetry/pool_risk_snapshot.py",
+          "contains": "current[UNBOUNDED_READS_KEY] = {d: noted[d] for d in sorted(noted)[-_MAX_PRECLOSE_READ_DAYS:]}"
+        }
+      },
+      {
+        "owner": "telemetry (services/telemetry/pool_risk_snapshot.py, existing RuntimeSummaryProjectionStore.project_event and startup backfill_pool_risk_ladder_history writes)",
+        "kind": "json_summary_field",
+        "register_class": "RC2",
+        "name": "PoolRiskSnapshot per-row refused-read time",
+        "pattern": "runtime_summaries.json (and .delta.jsonl) -> _pool_risk_snapshot_rows[*]._unbounded_refusal",
+        "cadence": "Set on a flat-ledger row measured no later than a refused read; removed only by a reading later than the time it records.",
+        "size": "64 B per marked row compact (about 72 B indented); 25600 B / 28800 B at 400 rows per pool; three pools 76800 B / 86400 B (the measurement_unverified fields on the same rows are listed in the unverified-marks entry)",
+        "growth_per_day": "0 B on normal reads; at most one new marked row per pool per day (64 B, 192 B/day for three pools); 0 B/day once 400 rows are retained",
+        "cap": "RETENTION_TRADING_DAYS=400 rows per pool; one time <=40 B per row",
+        "cleanup": "removed by a later proven reading; leaves with its row (enforce_retention) or the summary; stripped from served_view()",
+        "bound_proof": {
+          "file": "services/telemetry/pool_risk_snapshot.py",
+          "contains": "row[_UNBOUNDED_REFUSAL] = bound"
+        }
+      },
+      {
+        "owner": "telemetry (services/telemetry/pool_risk_snapshot.py, existing RuntimeSummaryProjectionStore.project_event and startup backfill_pool_risk_ladder_history writes)",
+        "kind": "json_summary_field",
+        "register_class": "RC2",
+        "name": "PoolRiskSnapshot newest ledger revision seen",
+        "pattern": "runtime_summaries.json (and .delta.jsonl) -> _pool_risk_account_revision_floor",
+        "cadence": "Replaced in place when an account read carries a higher ledger revision or fill count, and at startup backfill account sync.",
+        "size": "at most 188 B compact (217 B indent=2) per summary; three pools 564 B / 651 B",
+        "growth_per_day": "0 B/day after the first write (replaced in place)",
+        "cap": "one [fill_count, revision, time<=40 B, binding<=64 B] per summary; counters <= 2**63-1",
+        "cleanup": "cleared on binding rollover; leaves with the summary; stripped from served_view()",
+        "bound_proof": {
+          "file": "services/telemetry/pool_risk_snapshot.py",
+          "contains": "def _raised_revision_floor("
+        }
+      }
+    ]
+  },
+  "review_independence": {
+    "owner": "Claude2",
+    "reviewer": "Codex",
+    "cross_family": true
+  },
+  "residuals": [
+    "Trade-off for review: if hosted close events carry no account_facts while earlier same-day reads do, those days are now refused (pool_health_unknown) live as well as after upgrade. Hosted event shape was not inspected.",
+    "Account-only reads are outside the event inventory. One that left no extra revision, or a higher value the legacy store already overwrote, cannot be recovered; the day is refused when detected but its lost peak is not restored after it leaves the window.",
+    "storage-manifest registration is pending (manifest_sync_required=true).",
+    "docs/operations/storage-manifest.json was intentionally left untouched per parallel-task rule; manifest_sync_required=true records the proposed entry (with updated byte caps and measured ceilings) for serialized registration.",
+    "Earlier full-suite run saw one unrelated 1-second wall-clock flake in services/telemetry/test_runtime_summary_projection.py::TestPaperAccountSummaryCarry::test_replacement_is_refused_unless_the_incoming_book_lineage_proves_the_previous_binding (case='foreign_tenant': staleness age_seconds 2216928 vs 2216927 between consecutive store.get calls). Passed cleanly in this run's Batch 2.",
+    "Acceptance-side warmup judgement (_drawdown_limit_warmup_days) remains on parent branch task/FIX-POOL-HEALTH-DRAWDOWN-LIMIT-20261226 (#9365); origin/dev's acceptance/pool_risk_snapshot_day.py still fails on any pool_health_unknown with >=20 rows.",
+    "Persisted rows carry no observation time and account-only heartbeats are outside the #9448 inventory. Unprovable days therefore differ from a fresh replay by being unknown, not by value parity.",
+    "On an own-day backfill shape (stored value equals an earlier day's read) the day's inventoried read is shown, still unverified.",
+    "Legacy delivery order was not retained. An order that rewrote a row more often than the bound is refused; where actual delivery rewrote it less often than event-time order would, one account-only write can fit inside the difference and is not detected by revision."
+  ],
+  "review_reopen_rounds_23_25": {
+    "note": "Kept verbatim in the referenced blob (git cat-file -p <blob>) under review_reopen_round_23..25, including their new_persisted_state entries.",
+    "blob": "93d23a1ca8ef08ab86894e583e7dfca44b2c64ec"
+  },
+  "review_reopen_round_27": {
+    "note": "Kept verbatim in the referenced blob (git cat-file -p <blob>) under review_reopen_round_27, including its order_sweep; journal_budget below stays in force.",
+    "blob": "f123f5b3c5ee7220697fc9b6eea8fc9c1ca03ca0",
+    "journal_budget": {
+      "key": "_pool_risk_account_journal",
+      "measured_compact_bytes": "32-char timestamps: 122/read, 63284/summary; 38-char: 130/read, 67380/summary, 202140/three pools, 97640/summary at indent=2",
+      "enforced_ceiling_compact_bytes": "132/read, 68404/summary, 205212/three pools; assumes ASCII timestamps (<=40) and binding ids (<=64)",
+      "growth_per_day_per_pool": "idle: about 1-2 reads (<=264 B); active: one read per changed reading, up to 128 per binding, then 0 (eviction). Three pools: <=792 B/day idle, never above the three-pool ceiling.",
+      "row_marker": "_non_equity_read: 23 B per refused row compact; <=9200 B per pool at 400 rows",
+      "proposed_manifest_entry": {
+        "name": "Telemetry pool risk account journal (inside runtime summaries)",
+        "kind": "json_field_in_existing_summary",
+        "owner": "telemetry (services/telemetry/pool_risk_snapshot.py)",
+        "pattern": "runtime_summaries.json[*]._pool_risk_account_journal",
+        "writer": "existing runtime summary projection writer",
+        "cadence": "account_facts events and the startup backfill",
+        "cap": "<=4 bindings x <=128 reads per summary; <=68404 B compact",
+        "cleanup": "oldest read evicted (highest ledger position kept), oldest binding dropped past 4, reset at binding rollover",
+        "bound_proof": {
+          "file": "services/telemetry/pool_risk_snapshot.py",
+          "contains": "_MAX_ACCOUNT_JOURNAL_READS = 128"
+        }
+      },
+      "manifest_sync_required": true
+    }
+  },
+  "review_reopen_round_26": {
+    "reopened_head": "fe6c904a85c830a11c688d826550306434203fda",
+    "rule": "The reading shown for a day is a pure function of the set of account reads up to that day, folded in observation order: a read behind the fill count or ledger revision of an earlier one is refused, otherwise the latest wins. Delivery order and redelivery cannot change it.",
+    "note": "Kept verbatim under review_reopen_round_26 in the referenced blob (git cat-file -p <blob>); its byte bounds are superseded by review_reopen_round_27.journal_budget.",
+    "blob": "01a86336ee9e4f66d9f9f9b36893e8cb8d917b67"
+  },
+  "review_reopen_round_28": {
+    "reopened_head": "a6253880abb4051635704bcf4e968e5d28546298",
+    "reviewer": "Codex",
+    "addressed": [
+      "1. A never-filled initial-cash row whose day the ledger had already filled is judged by the account journal.",
+      "2. Cash stands for equity only when positions is a list proving a flat book, with no unavailable_reason.",
+      "3. The equity shown on a refused day is the last one the ledger's full order accepted; a refused read cannot raise the peak.",
+      "4. Every day with a post-close account read has a row once the ledger has an equity, so no path or redelivery adds or drops a window day.",
+      "5. A day the ledger last read before its close shows that read's amounts; a legacy refused read kept since the adopted source no longer makes a carried day unproven."
+    ],
+    "new_persisted_state": "none; seeded rows use the existing row shape and the 400 rows/pool retention",
+    "order_sweep": {
+      "shape": "400 seeded sequences: d0 plus 2-3 reads on Dec 8-10 (hours 04/06/07/08; 93500, 96000, 100000, held 50000, flat 0; fill counts 1-2; revisions none/9/11/12), fresh vs upgrade vs single redelivery to each store; scratch probe, not committed",
+      "differing_sequences": "11 of 400 (reopened head with the same probe: 105); none of the 11 is new",
+      "served_non_equity_cash_with_utilisation": 0,
+      "not_closed": "Full parity is not reached: in the 11, upgrade refuses a day that fresh reports (fail-closed direction). No sequence differs in window days or is known where fresh is unknown."
+    },
+    "verification": "see verification round28_offline"
+  },
+  "review_reopen_round_29": {
+    "reopened_head": "7b26d13ab479097c3faf4b8238e70bedbadc3b2f",
+    "reviewer": "Codex",
+    "addressed": [
+      "1. A held pre-close read the journal's full order refuses is replaced by the last accepted pre-close read of its day, or dropped; pre-close refusals and their peaks are judged again while the evidence is held.",
+      "2. A legacy value equal to a refused read of the day, with an adopted read to replace it, may explain its revision by other days' reads arriving late; a day whose only reads are refused non-equity ones is not refused on restore.",
+      "3. The held reading is journaled only under its own identity: a non-equity entry of another day cannot stand for it.",
+      "4. Rows without an equity are pruned after the journal verdict, on live projection and startup replay alike.",
+      "5. The 400 rows/pool cap and history_truncated apply to rows the journal seeds."
+    ],
+    "new_persisted_state": {
+      "row_marker": "_preclose_refusal: 25 B per marked row compact, <=10000 B per pool at 400 rows; leaves with its row; stripped from served_view",
+      "manifest_sync_required": true,
+      "proposed_manifest_entry": {
+        "name": "PoolRiskSnapshot per-row pre-close refusal marker",
+        "kind": "json_summary_field",
+        "owner": "telemetry (services/telemetry/pool_risk_snapshot.py)",
+        "pattern": "runtime_summaries.json (and .delta.jsonl) -> _pool_risk_snapshot_rows[*]._preclose_refusal",
+        "writer": "existing runtime summary projection writer",
+        "cadence": "account reads and startup backfill",
+        "growth_per_day": "<=25 B per pool, 0 B once 400 rows are retained",
+        "cap": "400 rows per pool",
+        "cleanup": "lifted when the pre-close evidence is judged away; otherwise leaves with its row or summary",
+        "bound_proof": {
+          "file": "services/telemetry/pool_risk_snapshot.py",
+          "contains": "RETENTION_TRADING_DAYS = 400"
+        }
+      }
+    },
+    "order_sweep": {
+      "shape": "2640 seeded sequences: d0 plus 1-4 reads on Dec 8-10 (hours 04/06/07/08; 93500, 96000, 100000, 150000, 0; fill counts 1-2; revisions none/9/11/12), a 20-trading-day window, fresh vs upgrade vs single redelivery to each store; scratch probe, not committed",
+      "differing_sequences": "43 of 2640 (reopened head with the same probe: 117); none of the 43 is new",
+      "differences": "35 sequences: upgrade or redelivery refuses a day fresh reports; 8: both report a utilisation and the values differ; 13 differ in equity and 8 in peak (categories overlap). No window days differ and none is known where fresh is unknown.",
+      "not_closed": "Full parity is not reached."
+    },
+    "verification": "test_pool_risk_snapshot.py: 841 passed, 4 skipped. test_main_routes, test_runtime_summary*, ladder event reader, telemetry ingest, persona test_pool_policy, drawdown ladder and pool_risk_snapshot_day acceptance, capital test_risk_policy: 616 passed, 1 skipped, 300 subtests passed. Local, offline; no hosted action."
   }
- ],
- "runtime_budget": {
-  "new_writers": 0,
-  "new_jobs": 0,
-  "new_tables": 0,
-  "manifest_sync_required": true,
-  "cadence": "Startup backfill runs once per _build_service() boot, only for non-retired paper summaries whose ladder evidence is missing, pre_upgrade_unverified, malformed-lineage, or missing known bindings (0 DB calls on steady-state already-verified restart). In-event updates run only when an event carries risk_policy_facts, tracked bindings change, or retention truncation triggers.",
-  "hosted_scale": "3 trading paper pools (3 runtime summaries). _load_pool_risk_ladder_event_inventory() reads optional file once at startup (capped at 32 MiB, duplicate JSON keys rejected). Reader bounds inherited from #9448 (<=64 bindings, <=100 rows/page, <=5000 events, <=32 MiB JSON, 5s op / 30s total).",
-  "measured_sizes_bytes": {
-   "typical_1_pool_1_non_ladder_ref_4_bindings": 272,
-   "hosted_shape_1_pool_64_uuids_16_rp_paper_low_v2_refs": 5444,
-   "worst_case_1_pool_at_byte_caps": 8504,
-   "worst_case_8_pools_at_byte_caps": 68025,
-   "policy_resolved_day_max": 12,
-   "policy_observed_at_max": 42,
-   "policy_observed_at_typical_rfc3339_value_bytes": 34,
-   "policy_observed_at_cap_40_value_bytes": 42,
-   "policy_observed_at_cap_40_top_level_compact_bytes": 74,
-   "policy_observed_at_cap_40_top_level_with_comma_bytes": 75,
-   "policy_observed_at_note": "34 B is the JSON-quoted length of a typical 32-char microsecond+offset RFC3339 timestamp (e.g. \"2026-12-31T23:59:59.999999+08:00\"). The enforced _MAX_POLICY_OBSERVED_AT_BYTES=40 content cap allows up to 42 B as a JSON-quoted value (74 B compact top-level key+value, 75 B with trailing comma).",
-   "policy_history_steady_state": 0,
-   "policy_history_1_day_typical_compact": 332,
-   "policy_history_1_day_typical_indent2": 413,
-   "policy_history_1_day_typical_delta_line": 331,
-   "policy_history_64_days_typical_compact": 19295,
-   "policy_history_64_days_typical_indent2": 24101,
-   "policy_history_64_days_typical_delta_line": 19294,
-   "policy_history_64_days_worst_compact": 47071,
-   "policy_history_64_days_worst_indent2": 55141,
-   "policy_history_64_days_worst_delta_line": 47070,
-   "policy_history_truncated_through_compact": 58,
-   "row_runtime_binding_id_uuid_36_compact_1_row": 61,
-   "row_runtime_binding_id_uuid_36_top_indent2_1_row": 71,
-   "row_runtime_binding_id_uuid_36_compact_400_rows": 24400,
-   "row_runtime_binding_id_uuid_36_top_indent2_400_rows": 28400,
-   "row_runtime_binding_id_uuid_36_delta_line_extra_400_rows": 24400,
-   "row_runtime_binding_id_uuid_36_delta_line_total_400_rows": 669432,
-   "row_runtime_binding_id_cap_64_compact_1_row": 89,
-   "row_runtime_binding_id_cap_64_top_indent2_1_row": 99,
-   "row_runtime_binding_id_cap_64_compact_400_rows": 35600,
-   "row_runtime_binding_id_cap_64_top_indent2_400_rows": 39600,
-   "row_runtime_binding_id_cap_64_delta_line_extra_400_rows": 35600,
-   "row_runtime_binding_id_cap_64_delta_line_total_400_rows": 680744,
-   "row_policy_observed_at_20_compact_1_row": 45,
-   "row_policy_observed_at_20_compact_400_rows": 18000,
-   "row_policy_observed_at_20_top_indent2_400_rows": 21200,
-   "row_policy_observed_at_40_compact_1_row": 65,
-   "row_policy_observed_at_40_compact_400_rows": 26000,
-   "row_policy_observed_at_40_top_indent2_400_rows": 29200,
-   "delta_line_total_with_rbid_pobs20_400_rows": 681658,
-   "delta_line_total_with_rbid_pobs40_400_rows": 689658,
-   "account_observed_at_iso20_value_bytes": 22,
-   "account_observed_at_iso20_top_compact_bytes": 55,
-   "account_observed_at_iso20_top_with_comma_bytes": 56,
-   "account_observed_at_rfc32_value_bytes": 34,
-   "account_observed_at_rfc32_top_compact_bytes": 67,
-   "account_observed_at_rfc32_top_with_comma_bytes": 68,
-   "account_observed_at_cap_40_value_bytes": 42,
-   "account_observed_at_cap_40_top_compact_bytes": 75,
-   "account_observed_at_cap_40_top_with_comma_bytes": 76,
-   "row_measurement_observed_at_iso20_compact_1_row": 50,
-   "row_measurement_observed_at_iso20_top_indent2_1_row": 58,
-   "row_measurement_observed_at_iso20_compact_400_rows": 20000,
-   "row_measurement_observed_at_iso20_top_indent2_400_rows": 23200,
-   "row_measurement_observed_at_cap40_compact_1_row": 70,
-   "row_measurement_observed_at_cap40_top_indent2_1_row": 78,
-   "row_measurement_observed_at_cap40_compact_400_rows": 28000,
-   "row_measurement_observed_at_cap40_top_indent2_400_rows": 31200,
-   "delta_line_r11_base_no_mobs_400_rows": 582164,
-   "delta_line_r11_with_mobs_iso20_400_rows": 602144,
-   "delta_line_r11_with_mobs_cap40_400_rows": 610164,
-   "row_backfilled_field_removed": 0,
-   "account_order_top_typical_compact": 42,
-   "account_order_top_cap_compact": 68,
-   "account_order_top_cap_indent2": 86,
-   "row_measurement_order_typical_compact_1_row": 37,
-   "row_measurement_order_cap_compact_1_row": 63,
-   "row_measurement_order_cap_indent2_1_row": 96,
-   "row_measurement_order_cap_compact_400_rows": 25200,
-   "row_measurement_order_cap_indent2_400_rows": 38400,
-   "row_measurement_order_cap_compact_3_pools": 75600,
-   "row_measurement_order_cap_indent2_3_pools": 115200,
-   "preclose_ledger_revision_cap_compact_1_entry": 38,
-   "preclose_ledger_revision_cap_compact_64_days": 2432,
-   "unbounded_reads_64_days_cap_40_compact": 3615,
-   "unbounded_reads_64_days_cap_40_indent2": 4008,
-   "row_unbounded_refusal_marker_compact_400_rows": 25600,
-   "row_unbounded_refusal_marker_compact_1_row": 64,
-   "row_unbounded_refusal_marker_indented_400_rows": 28800,
-   "account_revision_floor_cap_compact": 188,
-   "account_revision_floor_cap_indent2": 217
-  },
-  "growth_per_day": "Pool-level ladder evidence: 0 B/day on unchanged policy and binding set (bounded by <=16 unique non-ladder refs and <=64 tracked bindings). ACCOUNT_OBSERVED_AT_KEY (_pool_risk_account_observed_at): 0 B/day (replaced in place; 55 B iso20 / 67 B rfc32 / 75 B cap40 top-level compact, 76 B with comma). POLICY_HISTORY_KEY: 0 B steady-state once rank>=1 rows cover the same-day policy and timestamp; +332 B/day compact (+413 B indent=2, +331 B delta line) for unclosed or rank=2-superseded days, capped at _MAX_POLICY_HISTORY_DAYS=64 (19,295 B typical / 47,071 B mathematical worst-case compact including outer key and braces; 24,101 B / 55,141 B indent=2; 19,294 B / 47,070 B delta line increment), plus 58 B compact for POLICY_HISTORY_TRUNCATED_KEY only when truncated/overflowed. Per-row _pool_risk_snapshot_rows[*]._runtime_binding_id (_backfilled removed): +61 B/day compact / +71 B/day indent=2 per pool for 36-char UUID (up to +89 B/day compact / +99 B/day indent=2 at 64-byte cap). Per-row _pool_risk_snapshot_rows[*]._policy_observed_at: +45 B/day compact for 20-char ISO timestamp (+18,000 B compact / +21,200 B indent=2 at 400 rows; +65 B/day / +26,000 B compact / +29,200 B indent=2 at 40-byte cap). Per-row _pool_risk_snapshot_rows[*]._measurement_observed_at: +50 B/day compact (+58 B/day indent=2) for 20-char ISO (+20,000 B compact / +23,200 B indent=2 at 400 rows; +70 B/day / +28,000 B compact / +31,200 B indent=2 at 40-byte cap). 0 B/day once capped at 400 rows/pool. Each row-writing event emits one .delta.jsonl record carrying _pool_risk_snapshot_rows (R11 minimal-summary measurement: 582,164 B without _measurement_observed_at -> 602,144 B with iso20 / 610,164 B with cap40 at 400 rows), compacted by existing flush()/full-persist. Ledger order: _pool_risk_account_order (one pair per summary, replaced in place, 0 B/day after first write; typical 42 B, cap 68 B compact / 86 B indent=2; three pools <=204 B / 258 B); _pool_risk_snapshot_rows[*]._measurement_order (+63 B/day compact, +96 B/day indent=2 per pool at most while rows accumulate; 400 rows: 25,200 B / 38,400 B per pool, 75,600 B / 115,200 B for three pools; 0 B/day once capped); pre-close entry ledger_revision (<=38 B per entry, <=2,432 B per summary at 64 days). Each value also travels in the existing .delta.jsonl records. Refused over-limit reads: _pool_risk_unbounded_reads +<=56 B/day per pool on over-limit input only, capped 3615 B at 64 days; row _unbounded_refusal +<=64 B/day per pool, capped 25600 B at 400 rows; _pool_risk_account_revision_floor 0 B/day after first write (<=188 B).",
-  "cap": "_MAX_LADDER_EVIDENCE_POOLS=8, _MAX_TRACKED_BINDINGS=64, _MAX_PRE_LADDER_POLICY_REFS=16, _MAX_POLICY_HISTORY_DAYS=64, _MAX_LADDER_POOL_ID_BYTES=64, _MAX_LADDER_BINDING_ID_BYTES=64 (also applied to row _runtime_binding_id), _MAX_LADDER_POLICY_ID_BYTES=64, _MAX_LADDER_POLICY_VERSION_BYTES=32, _MAX_LADDER_POLICY_DIGEST_BYTES=64, _MAX_POLICY_UNAVAILABLE_REASON_BYTES=64, _MAX_POLICY_OBSERVED_AT_BYTES=40 (also applied to ACCOUNT_OBSERVED_AT_KEY, row _policy_observed_at, and row _measurement_observed_at), _ALLOWED_POLICY_BASES={last_valuation_event, runtime_state_snapshot}, RETENTION_TRADING_DAYS=400 rows/pool (overflow rejects raw values and fails closed). _measurement_order and _pool_risk_account_order are two values each, one per retained row and one per summary. fill_count and ledger_revision are bounded by _MAX_LEDGER_COUNT=2**63-1 (<=19 digits; ledger_revision may be null) before any pool-risk field stores them (account order, row order, pre-close entry, account facts); a read with a longer counter is refused: nothing of it is stored and the account in hand is marked unverified.",
-  "cleanup": "Oldest unreferenced pools (lowest rebased _seq) evicted past _MAX_LADDER_EVIDENCE_POOLS; POLICY_HISTORY_KEY entries sanitized by _sanitize_policy_history_entry(), pruned by _prune_policy_history() once same-binding rank>=1 rows cover both policy content and timestamp, capped at newest 64 days (setting POLICY_HISTORY_TRUNCATED_KEY and history_truncated=True on eviction/overflow), and cleared on binding rollover; oldest snapshot rows evicted past RETENTION_TRADING_DAYS=400 by enforce_retention(); ACCOUNT_OBSERVED_AT_KEY is stripped from served_view() with or without snapshot rows, tracked in _pool_risk_backfill_state(), cleared on binding rollover, and leaves with the summary on retirement; POLICY_RESOLVED_DAY_KEY, POLICY_OBSERVED_AT_KEY, POLICY_HISTORY_KEY, POLICY_HISTORY_TRUNCATED_KEY, LADDER_EVIDENCE_KEY, and all underscore row fields including _runtime_binding_id, _policy_observed_at, and _measurement_observed_at are stripped from served_view(). Delta journal bytes in .delta.jsonl are compacted by the existing RuntimeSummaryProjectionStore flush/full-persist mechanism. _measurement_order leaves with its row (enforce_retention, 400 rows); _pool_risk_account_order is cleared on binding rollover and leaves with the summary; both are stripped from served_view().",
-  "manifest_suggested_entries": [
-   {
-    "owner": "telemetry (services/telemetry/pool_risk_snapshot.py, written from RuntimeSummaryProjectionStore.project_event and startup backfill_pool_risk_ladder_history)",
-    "kind": "json_summary_field",
-    "register_class": "RC2",
-    "name": "PoolRiskSnapshot ladder evidence",
-    "pattern": "runtime_summaries.json (and its .delta.jsonl journal) -> _pool_risk_ladder_evidence.<pool_id>, _pool_risk_policy_resolved_day, _pool_risk_policy_observed_at",
-    "cadence": "At startup only when unverified/missing/malformed lineage; during runtime only when an event carries risk_policy_facts, tracked bindings change, or POLICY_KEY is preserved on rollover/overwrite.",
-    "size": "272 B typical (1 pool, 1 non-ladder ref, 4 bindings); 5,444 B hosted-shape cap (64 UUIDs + 16 rp-paper-low-v2 refs); 8,504 B 1-pool / 68,025 B 8-pool measured worst-case at byte caps; plus <=12 B resolved_day and 34 B typical RFC3339 observed_at (up to 42 B JSON-quoted / 74 B top-level compact at _MAX_POLICY_OBSERVED_AT_BYTES=40 cap)",
-    "growth_per_day": "0 B on unchanged policy/binding; bounded by policy version/binding count and string byte caps",
-    "cap": "8 pools, 64 bindings (<=64 B), 16 non-ladder refs (pid<=64 B, ver<=32 B, dig<=64 B), observed_at<=40 B; overflow fails closed",
-    "cleanup": "oldest unreferenced pools (lowest rebased _seq) evicted past cap; leaves with summary on retirement; stripped from served_view",
-    "bound_proof": {
-     "file": "services/telemetry/pool_risk_snapshot.py",
-     "contains": "if len(store) > _MAX_LADDER_EVIDENCE_POOLS:"
-    }
-   },
-   {
-    "owner": "telemetry (services/telemetry/pool_risk_snapshot.py, written from RuntimeSummaryProjectionStore.project_event and startup backfill_pool_risk_ladder_history)",
-    "kind": "json_summary_field",
-    "register_class": "RC2",
-    "name": "PoolRiskSnapshot pre-row policy history",
-    "pattern": "runtime_summaries.json (and its .delta.jsonl journal) -> _pool_risk_policy_history, _pool_risk_policy_history_truncated_through",
-    "cadence": "Updated only on policy-bearing events for days lacking a covering same-binding rank>=1 row (pre-close reads or newer same-day policy changes superseding a rank=2 row); pruned when covered; cleared on binding rollover.",
-    "size": "0 B steady-state; 332 B compact (413 B indent=2, 331 B delta line) for 1 typical day; 19,295 B typical / 47,071 B mathematical worst-case compact (24,101 B / 55,141 B indent=2; 19,294 B / 47,070 B delta line increment) at 64-day cap; plus 58 B compact for _pool_risk_policy_history_truncated_through only when truncated/overflowed.",
-    "growth_per_day": "0 B steady-state; up to +332 B/day typical compact for unclosed/uncovered days, bounded by 64 days and per-field byte caps",
-    "cap": "_MAX_POLICY_HISTORY_DAYS=64 newest ISO days; pid<=64, ver<=32, dig<=64, unavailable_reason<=64, _observed_at<=40, _unavailable={reason<=64, observed_at<=40}, _basis enum, finite positive floats",
-    "cleanup": "sanitized by _sanitize_policy_history_entry(); pruned by _prune_policy_history() once rank>=1 same-binding rows cover policy & timestamp; cleared on binding rollover; stripped from served_view(); compacted by flush/full-persist",
-    "bound_proof": {
-     "file": "services/telemetry/pool_risk_snapshot.py",
-     "contains": "def _sanitize_policy_history_entry("
-    }
-   },
-   {
-    "owner": "telemetry (services/telemetry/pool_risk_snapshot.py, written from RuntimeSummaryProjectionStore.project_event)",
-    "kind": "json_summary_field",
-    "register_class": "RC2",
-    "name": "PoolRiskSnapshot per-row runtime binding id, policy observed_at, measurement observed_at, and summary account observed_at (and .delta.jsonl impact)",
-    "pattern": "runtime_summaries.json (and its .delta.jsonl journal) -> _pool_risk_account_observed_at, _pool_risk_snapshot_rows[*]._runtime_binding_id, _pool_risk_snapshot_rows[*]._policy_observed_at, _pool_risk_snapshot_rows[*]._measurement_observed_at",
-    "cadence": "ACCOUNT_OBSERVED_AT_KEY updated in place on account-bearing runtime_state_snapshot/heartbeat events and replay sync; row fields written on each rank>=1 snapshot row insert/replace (and emitted inside .delta.jsonl whenever _pool_risk_snapshot_rows changes); dead _backfilled field removed.",
-    "size": "_pool_risk_account_observed_at: 22 B/34 B/42 B JSON-quoted (55 B iso20 / 67 B rfc32 / 75 B cap40 top-level compact, 76 B with comma). _runtime_binding_id UUID(36): +61 B/row compact (+71 B/row indent=2), +24,400 B compact (+28,400 B indent=2) at 400 rows/pool; cap(64): +89 B/row (+35,600 B compact / +39,600 B indent=2). _policy_observed_at 20-char ISO: +45 B/row (+18,000 B compact / +21,200 B indent=2 at 400 rows); cap(40): +65 B/row (+26,000 B compact / +29,200 B indent=2). _measurement_observed_at 20-char ISO: +50 B/row (+58 B/row indent=2, +20,000 B compact / +23,200 B indent=2 at 400 rows); cap(40): +70 B/row (+78 B/row indent=2, +28,000 B compact / +31,200 B indent=2). Total .delta.jsonl line at 400 rows (R11 minimal summary): 582,164 B (no mobs) / 602,144 B (mobs iso20) / 610,164 B (mobs cap40).",
-    "growth_per_day": "ACCOUNT_OBSERVED_AT_KEY: 0 B/day. Per-row fields: up to +156 B/day compact (UUID+ISO20+ISO20) or +224 B/day compact (cap64+cap40+cap40) per pool during ramp-up; 0 B/day once capped at 400 rows/pool",
-    "cap": "RETENTION_TRADING_DAYS=400 rows/pool, _MAX_LADDER_BINDING_ID_BYTES=64, and _MAX_POLICY_OBSERVED_AT_BYTES=40 JSON-escaped bytes per timestamp field",
-    "cleanup": "oldest rows evicted past 400 by enforce_retention(); ACCOUNT_OBSERVED_AT_KEY stripped from served_view() with or without snapshot rows, cleared on binding rollover, leaves with summary on retirement; all underscore row fields including _runtime_binding_id, _policy_observed_at, and _measurement_observed_at are stripped from served_view(); .delta.jsonl compacted by RuntimeSummaryProjectionStore flush/full-persist",
-    "bound_proof": {
-     "file": "services/telemetry/pool_risk_snapshot.py",
-     "contains": "_bounded_ladder_text(runtime_binding_id, _MAX_LADDER_BINDING_ID_BYTES)"
-    }
-   },
-   {
-    "owner": "telemetry (services/telemetry/pool_risk_snapshot.py, existing projection and startup backfill writes)",
-    "kind": "json_summary_field",
-    "register_class": "RC2",
-    "name": "PoolRiskSnapshot unverified legacy measurement marks",
-    "pattern": "runtime_summaries.json (and .delta.jsonl) -> _pool_risk_account_unverified, _pool_risk_snapshot_rows[*].measurement_unverified, _pool_risk_snapshot_rows[*]._peak_equity_candidate",
-    "cadence": "Set at startup backfill on legacy flat-ledger rows; carried to rows derived from an unproven account until a newer live account read. Also set when an account read carries a ledger counter longer than _MAX_LEDGER_COUNT.",
-    "size": "about 101 B per marked row compact plus about 57 B per nulls reason (drawdown_pct, drawdown_utilisation); 38 B account flag",
-    "growth_per_day": "0 B after a newer account read; otherwise about 215 B per new row per pool",
-    "cap": "400 rows per pool (RETENTION_TRADING_DAYS), about 86 KB per pool worst case",
-    "cleanup": "account flag cleared by a newer account read or binding rollover; row marks leave with row retention or summary retirement",
-    "bound_proof": {
-     "file": "services/telemetry/pool_risk_snapshot.py",
-     "contains": "RETENTION_TRADING_DAYS"
-    }
-   },
-   {
-    "owner": "telemetry (services/telemetry/pool_risk_snapshot.py, written from project_event and startup backfill)",
-    "kind": "json_summary_field",
-    "register_class": "RC2",
-    "name": "PoolRiskSnapshot pre-close read history",
-    "pattern": "runtime_summaries.json (and .delta.jsonl) -> _pool_risk_preclose_reads, _pool_risk_preclose_confirmed_at",
-    "cadence": "A newer paper account read with fills before its day's close (a changed value rewrites the entry; an equal value replaces the confirmation time), or a close that arrives without an account (once per day).",
-    "size": "318 B compact for one entry with its confirmation time; 16,131 B compact (19,793 B indent=2) at 64 days per summary; three pools 48,393 B compact",
-    "growth_per_day": "at most 318 B per pool (954 B for three pools); 0 B once at 64 days",
-    "cap": "_MAX_PRECLOSE_READ_DAYS=64 days; timestamps <=40 B",
-    "cleanup": "oldest day evicted past 64; cleared on binding rollover; leaves with the summary; stripped from served_view",
-    "bound_proof": {
-     "file": "services/telemetry/pool_risk_snapshot.py",
-     "contains": "for d in sorted(reads)[-_MAX_PRECLOSE_READ_DAYS:]"
-    }
-   },
-   {
-    "owner": "telemetry (services/telemetry/pool_risk_snapshot.py, existing projection and startup backfill writes)",
-    "kind": "json_summary_field",
-    "register_class": "RC2",
-    "name": "PoolRiskSnapshot ledger order of measurements",
-    "pattern": "runtime_summaries.json (and .delta.jsonl) -> _pool_risk_account_order, _pool_risk_snapshot_rows[*]._measurement_order, _pool_risk_preclose_reads[*].ledger_revision",
-    "cadence": "Written with the account reading it orders: paper account-bearing runtime_state_snapshot/heartbeat events and startup backfill.",
-    "size": "account order 42 B typical / 68 B cap per summary; row order 63 B cap compact (96 B indent=2), 25,200 B / 38,400 B at 400 rows; three pools 75,600 B / 115,200 B rows plus 204 B / 258 B account order; pre-close revision <=2,432 B per summary",
-    "growth_per_day": "account order 0 B after first write; rows <=63 B/day compact (96 B indent=2) per pool until 400 rows, then 0 B",
-    "cap": "RETENTION_TRADING_DAYS=400 rows per pool; one account order per summary; _MAX_PRECLOSE_READ_DAYS=64; each counter <= _MAX_LEDGER_COUNT=2**63-1, longer reads refused",
-    "cleanup": "rows leave by enforce_retention(); account order cleared on binding rollover and leaves with the summary; stripped from served_view()",
-    "bound_proof": {
-     "file": "services/telemetry/pool_risk_snapshot.py",
-     "contains": "_MAX_LEDGER_COUNT = 2**63 - 1"
-    }
-   },
-   {
-    "owner": "telemetry (services/telemetry/pool_risk_snapshot.py, existing RuntimeSummaryProjectionStore.project_event and startup backfill_pool_risk_ladder_history writes)",
-    "kind": "json_summary_field",
-    "register_class": "RC2",
-    "name": "PoolRiskSnapshot refused over-limit reads",
-    "pattern": "runtime_summaries.json (and .delta.jsonl) -> _pool_risk_unbounded_reads",
-    "cadence": "Only when a paper account read carries fill_count or ledger_revision beyond _MAX_LEDGER_COUNT (live event or startup backfill); a later read of the same day replaces that day's time.",
-    "size": "3615 B compact (4008 B indent=2) at 64 days per summary; three pools 10845 B / 12024 B",
-    "growth_per_day": "0 B on normal reads; at most one day entry (about 56 B) per pool per day, 168 B/day for three pools; 0 B once at 64 days",
-    "cap": "_MAX_PRECLOSE_READ_DAYS=64 newest days; each time <=40 B",
-    "cleanup": "oldest day evicted past 64; cleared on binding rollover; leaves with the summary; stripped from served_view(); compacted by flush/full-persist",
-    "bound_proof": {
-     "file": "services/telemetry/pool_risk_snapshot.py",
-     "contains": "current[UNBOUNDED_READS_KEY] = {d: noted[d] for d in sorted(noted)[-_MAX_PRECLOSE_READ_DAYS:]}"
-    }
-   },
-   {
-    "owner": "telemetry (services/telemetry/pool_risk_snapshot.py, existing RuntimeSummaryProjectionStore.project_event and startup backfill_pool_risk_ladder_history writes)",
-    "kind": "json_summary_field",
-    "register_class": "RC2",
-    "name": "PoolRiskSnapshot per-row refused-read time",
-    "pattern": "runtime_summaries.json (and .delta.jsonl) -> _pool_risk_snapshot_rows[*]._unbounded_refusal",
-    "cadence": "Set on a flat-ledger row measured no later than a refused read; removed only by a reading later than the time it records.",
-    "size": "64 B per marked row compact (about 72 B indented); 25600 B / 28800 B at 400 rows per pool; three pools 76800 B / 86400 B (the measurement_unverified fields on the same rows are listed in the unverified-marks entry)",
-    "growth_per_day": "0 B on normal reads; at most one new marked row per pool per day (64 B, 192 B/day for three pools); 0 B/day once 400 rows are retained",
-    "cap": "RETENTION_TRADING_DAYS=400 rows per pool; one time <=40 B per row",
-    "cleanup": "removed by a later proven reading; leaves with its row (enforce_retention) or the summary; stripped from served_view()",
-    "bound_proof": {
-     "file": "services/telemetry/pool_risk_snapshot.py",
-     "contains": "row[_UNBOUNDED_REFUSAL] = bound"
-    }
-   },
-   {
-    "owner": "telemetry (services/telemetry/pool_risk_snapshot.py, existing RuntimeSummaryProjectionStore.project_event and startup backfill_pool_risk_ladder_history writes)",
-    "kind": "json_summary_field",
-    "register_class": "RC2",
-    "name": "PoolRiskSnapshot newest ledger revision seen",
-    "pattern": "runtime_summaries.json (and .delta.jsonl) -> _pool_risk_account_revision_floor",
-    "cadence": "Replaced in place when an account read carries a higher ledger revision or fill count, and at startup backfill account sync.",
-    "size": "at most 188 B compact (217 B indent=2) per summary; three pools 564 B / 651 B",
-    "growth_per_day": "0 B/day after the first write (replaced in place)",
-    "cap": "one [fill_count, revision, time<=40 B, binding<=64 B] per summary; counters <= 2**63-1",
-    "cleanup": "cleared on binding rollover; leaves with the summary; stripped from served_view()",
-    "bound_proof": {
-     "file": "services/telemetry/pool_risk_snapshot.py",
-     "contains": "def _raised_revision_floor("
-    }
-   }
-  ]
- },
- "review_independence": {
-  "owner": "Claude2",
-  "reviewer": "Codex",
-  "cross_family": true
- },
- "residuals": [
-  "Trade-off for review: if hosted close events carry no account_facts while earlier same-day reads do, those days are now refused (pool_health_unknown) live as well as after upgrade. Hosted event shape was not inspected.",
-  "Account-only reads are outside the event inventory. One that left no extra revision, or a higher value the legacy store already overwrote, cannot be recovered; the day is refused when detected but its lost peak is not restored after it leaves the window.",
-  "storage-manifest registration is pending (manifest_sync_required=true).",
-  "docs/operations/storage-manifest.json was intentionally left untouched per parallel-task rule; manifest_sync_required=true records the proposed entry (with updated byte caps and measured ceilings) for serialized registration.",
-  "Earlier full-suite run saw one unrelated 1-second wall-clock flake in services/telemetry/test_runtime_summary_projection.py::TestPaperAccountSummaryCarry::test_replacement_is_refused_unless_the_incoming_book_lineage_proves_the_previous_binding (case='foreign_tenant': staleness age_seconds 2216928 vs 2216927 between consecutive store.get calls). Passed cleanly in this run's Batch 2.",
-  "Acceptance-side warmup judgement (_drawdown_limit_warmup_days) remains on parent branch task/FIX-POOL-HEALTH-DRAWDOWN-LIMIT-20261226 (#9365); origin/dev's acceptance/pool_risk_snapshot_day.py still fails on any pool_health_unknown with >=20 rows.",
-  "Persisted rows carry no observation time and account-only heartbeats are outside the #9448 inventory. Unprovable days therefore differ from a fresh replay by being unknown, not by value parity.",
-  "On an own-day backfill shape (stored value equals an earlier day's read) the day's inventoried read is shown, still unverified.",
-  "Legacy delivery order was not retained. An order that rewrote a row more often than the bound is refused; where actual delivery rewrote it less often than event-time order would, one account-only write can fit inside the difference and is not detected by revision."
- ],
- "review_reopen_rounds_23_25": {
-  "note": "Kept verbatim in the referenced blob (git cat-file -p <blob>) under review_reopen_round_23..25, including their new_persisted_state entries.",
-  "blob": "93d23a1ca8ef08ab86894e583e7dfca44b2c64ec"
- },
- "review_reopen_round_27": {
-  "note": "Kept verbatim in the referenced blob (git cat-file -p <blob>) under review_reopen_round_27, including its order_sweep; journal_budget below stays in force.",
-  "blob": "f123f5b3c5ee7220697fc9b6eea8fc9c1ca03ca0",
-  "journal_budget": {
-   "key": "_pool_risk_account_journal",
-   "measured_compact_bytes": "32-char timestamps: 122/read, 63284/summary; 38-char: 130/read, 67380/summary, 202140/three pools, 97640/summary at indent=2",
-   "enforced_ceiling_compact_bytes": "132/read, 68404/summary, 205212/three pools; assumes ASCII timestamps (<=40) and binding ids (<=64)",
-   "growth_per_day_per_pool": "idle: about 1-2 reads (<=264 B); active: one read per changed reading, up to 128 per binding, then 0 (eviction). Three pools: <=792 B/day idle, never above the three-pool ceiling.",
-   "row_marker": "_non_equity_read: 23 B per refused row compact; <=9200 B per pool at 400 rows",
-   "proposed_manifest_entry": {
-    "name": "Telemetry pool risk account journal (inside runtime summaries)",
-    "kind": "json_field_in_existing_summary",
-    "owner": "telemetry (services/telemetry/pool_risk_snapshot.py)",
-    "pattern": "runtime_summaries.json[*]._pool_risk_account_journal",
-    "writer": "existing runtime summary projection writer",
-    "cadence": "account_facts events and the startup backfill",
-    "cap": "<=4 bindings x <=128 reads per summary; <=68404 B compact",
-    "cleanup": "oldest read evicted (highest ledger position kept), oldest binding dropped past 4, reset at binding rollover",
-    "bound_proof": {
-     "file": "services/telemetry/pool_risk_snapshot.py",
-     "contains": "_MAX_ACCOUNT_JOURNAL_READS = 128"
-    }
-   },
-   "manifest_sync_required": true
-  }
- },
- "review_reopen_round_26": {
-  "reopened_head": "fe6c904a85c830a11c688d826550306434203fda",
-  "rule": "The reading shown for a day is a pure function of the set of account reads up to that day, folded in observation order: a read behind the fill count or ledger revision of an earlier one is refused, otherwise the latest wins. Delivery order and redelivery cannot change it.",
-  "note": "Kept verbatim under review_reopen_round_26 in the referenced blob (git cat-file -p <blob>); its byte bounds are superseded by review_reopen_round_27.journal_budget.",
-  "blob": "01a86336ee9e4f66d9f9f9b36893e8cb8d917b67"
- },
- "review_reopen_round_28": {
-  "reopened_head": "a6253880abb4051635704bcf4e968e5d28546298",
-  "reviewer": "Codex",
-  "addressed": [
-   "1. A never-filled initial-cash row whose day the ledger had already filled is judged by the account journal.",
-   "2. Cash stands for equity only when positions is a list proving a flat book, with no unavailable_reason.",
-   "3. The equity shown on a refused day is the last one the ledger's full order accepted; a refused read cannot raise the peak.",
-   "4. Every day with a post-close account read has a row once the ledger has an equity, so no path or redelivery adds or drops a window day.",
-   "5. A day the ledger last read before its close shows that read's amounts; a legacy refused read kept since the adopted source no longer makes a carried day unproven."
-  ],
-  "new_persisted_state": "none; seeded rows use the existing row shape and the 400 rows/pool retention",
-  "order_sweep": {
-   "shape": "400 seeded sequences: d0 plus 2-3 reads on Dec 8-10 (hours 04/06/07/08; 93500, 96000, 100000, held 50000, flat 0; fill counts 1-2; revisions none/9/11/12), fresh vs upgrade vs single redelivery to each store; scratch probe, not committed",
-   "differing_sequences": "11 of 400 (reopened head with the same probe: 105); none of the 11 is new",
-   "served_non_equity_cash_with_utilisation": 0,
-   "not_closed": "Full parity is not reached: in the 11, upgrade refuses a day that fresh reports (fail-closed direction). No sequence differs in window days or is known where fresh is unknown."
-  },
-  "verification": "see verification round28_offline"
- }
 }
