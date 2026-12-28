@@ -8,6 +8,7 @@ import importlib
 import itertools
 import json
 import os
+import random
 import sys
 from datetime import date, timedelta
 from pathlib import Path
@@ -7279,3 +7280,142 @@ def test_round19_reverse_delivery_allowance_never_authorises_an_amount_change(tm
     _, upgraded = _r12_upgrade_twice(tmp_path, seq, rt)
     assert _r18_row(upgraded, days[1])["equity"] == 93500.0
     assert _r18_row(upgraded, days[1])["drawdown_utilisation"] is None
+
+
+@pytest.mark.parametrize("seventh", ["heartbeat", "snapshot"])
+@pytest.mark.parametrize("odd,base", [(93500.0, 100000.0), (100000.0, 93500.0), (110000.0, 100000.0)])
+def test_round20_failed_read_over_resolved_row_explains_no_rewrite(tmp_path, seventh, odd, base):
+    """R20 finding 1: the legacy writer keeps resolved policy over a failed read, so X stays unexplained."""
+    days = _trading_days_from(date(2026, 12, 8), 20)
+    rt = f"rt-r20f1-{seventh}-{int(odd)}"
+    reads = _r19_events(rt, days, [
+        ("06", odd, "3.0", True, "idle"), ("07", odd, "3.0", True, "hb" if seventh == "heartbeat" else "idle"),
+        ("08", base, "3.0", True, "idle"), ("09", odd, "3.0", True, "x"),
+    ])
+    reads[0]["metadata"].pop("risk_policy_facts")
+    reads[1]["metadata"]["risk_policy_facts"] = {"unavailable_reason": "CapitalPoolReadError"}
+    seq = [_r12_idle(rt, 0, days[0], cash=base), *reads, *_r16_days(rt, days, 2, base)]
+    fresh = _r12_fresh(tmp_path, seq, rt)
+    path, upgraded = _r12_upgrade_twice(tmp_path, seq, rt)
+    store = RuntimeSummaryProjectionStore(path=str(path))
+    for ev in _r8_reader_events(reads):
+        store.project_event(copy.deepcopy(ev))
+    redelivered = store.get(rt, tenant_id="tenant-dev")
+    store.close()
+    assert _r18_row(fresh, days[1])["equity"] == odd
+    for served in (upgraded, redelivered):
+        assert _r18_row(served, days[1])["equity"] == odd
+        assert _r18_row(served, days[1])["drawdown_utilisation"] is None
+        assert _r15_health(served)["status"] == "unknown"
+
+
+@pytest.mark.parametrize("odd,base", _R16_DIRECTIONS)
+@pytest.mark.parametrize("behind", ["revision", "fill_count"])
+def test_round20_read_behind_in_ledger_order_never_replaces_a_row(tmp_path, monkeypatch, behind, odd, base):
+    """R20 finding 2: a later-timed read the ledger has moved past neither replaces nor clears d1."""
+    days = _trading_days_from(date(2026, 12, 8), 20)
+    rt = f"rt-r20f2-{behind}-{int(odd)}"
+    first = _r12_idle(rt, 1, days[1], "06", odd, event_id=f"{rt}-a")
+    stale = _r12_idle(rt, 1, days[1], "07", base, event_id=f"{rt}-b")
+    rest = _r16_days(rt, days, 2, base)
+    if behind == "fill_count":
+        for ev in (first, *rest):
+            ev["metadata"]["account_facts"]["fill_count"] = 2
+    else:
+        revision = first["metadata"]["account_facts"]["ledger_revision"]
+        stale["metadata"]["account_facts"]["ledger_revision"] = revision - 1
+    seq = [_r12_idle(rt, 0, days[0], cash=base), first, stale, *rest]
+    fresh = _r12_fresh(tmp_path, seq, rt)
+    path, upgraded = _r12_upgrade_twice(tmp_path, seq, rt)
+    store = RuntimeSummaryProjectionStore(path=str(path))
+    for _ in range(2):
+        store.project_event(copy.deepcopy(stale))
+    redelivered = store.get(rt, tenant_id="tenant-dev")
+    store.close()
+    for served in (fresh, upgraded, redelivered):
+        _r16_assert_served(served, days, [base, odd, *[base] * 18])
+    _r19_probes(monkeypatch, fresh, upgraded, days[-1], "passed", 0)
+
+
+@pytest.mark.parametrize("odd,base", _R16_DIRECTIONS)
+def test_round20_read_behind_in_ledger_order_across_days(tmp_path, odd, base):
+    """R20 finding 2: the stale d1 read arrives after d2 has carried d1's reading forward."""
+    days = _trading_days_from(date(2026, 12, 8), 20)
+    rt = f"rt-r20f2-cross-{int(odd)}"
+    first = _r12_idle(rt, 1, days[1], "06", odd, event_id=f"{rt}-a")
+    stale = _r12_idle(rt, 1, days[1], "07", base, event_id=f"{rt}-b")
+    stale["metadata"]["account_facts"]["ledger_revision"] = (
+        first["metadata"]["account_facts"]["ledger_revision"] - 1
+    )
+    carry = _r11_plain_hb(rt, days[2], "06", f"{rt}-d2")
+    served = _r12_fresh(tmp_path, [_r12_idle(rt, 0, days[0], cash=base), first, carry, stale], rt)
+    for day in days[1:3]:
+        assert _r18_row(served, day)["equity"] == odd
+
+
+@pytest.mark.parametrize("order", list(itertools.permutations(range(4))), ids=lambda o: "".join(map(str, o)))
+def test_round20_interleaved_delivery_of_inventoried_reads(tmp_path, order):
+    """R20 finding 3: replay the four d1 reads in every delivery order.
+
+    When the legacy row ends on the latest reading, its rewrites are the inventory's own and it stays known.
+    When it ends on the earlier amount after three or more writes, an account-only read could have produced
+    the same row, so it is either replaced on in-order proof or kept and refused.
+    """
+    days = _trading_days_from(date(2026, 12, 8), 20)
+    rt = "rt-r20f3-" + "".join(map(str, order))
+    reads = _r19_events(rt, days, [(h, c, "3.0", True, "idle") for h, c in
+                                   (("06", 100000.0), ("07", 100000.0), ("08", 93500.0), ("09", 93500.0))])
+    seq = [_r12_idle(rt, 0, days[0]), *[reads[i] for i in order], *_r16_days(rt, days, 2, 100000.0)]
+    _, upgraded = _r12_upgrade_twice(tmp_path, seq, rt)
+    row = _r18_row(upgraded, days[1])
+    amounts = [100000.0 if i < 2 else 93500.0 for i in order]
+    writes = 1 + sum(a != b for a, b in zip(amounts, amounts[1:]))
+    if amounts[-1] == 93500.0 or writes <= 2:
+        assert (row["equity"], row["drawdown_utilisation"]) == (93500.0, 1.3)
+        assert _r15_health(upgraded)["status"] == "known"
+    else:
+        assert (row["equity"], row["drawdown_utilisation"]) == (100000.0, None)
+        assert _r15_health(upgraded)["status"] == "unknown"
+
+
+@pytest.mark.parametrize("seed", range(40))
+def test_round20_legacy_revision_model_matches_the_frozen_writer(tmp_path, seed):
+    """The modelled rewrite count equals what the real b9495a9d writer persisted."""
+    days = _trading_days_from(date(2026, 12, 8), 2)
+    rnd, rt = random.Random(seed), f"rt-r20m{seed}"
+    reads = []
+    for n, hour in enumerate(["03", "06", "07", "08", "09", "10"][: rnd.randint(2, 6)]):
+        ev = _r12_idle(rt, 1, days[1], hour, rnd.choice([100000.0, 93500.0]), event_id=f"{rt}-{n}")
+        meta = ev["metadata"]
+        kind = rnd.choice(["idle", "idle", "hb", "fail", "nopol", "failhb"])
+        version = rnd.choice(["3.0", "2.0"])
+        meta["risk_policy_facts"].update(risk_policy_version=version, risk_policy_digest=version[0] * 64)
+        if rnd.random() < 0.3:
+            meta["risk_policy_facts"].update(drawdown_risk_off=None, drawdown_warn=None)
+        if kind in ("fail", "failhb"):
+            meta["risk_policy_facts"] = {"unavailable_reason": "CapitalPoolReadError"}
+        if kind == "nopol":
+            meta.pop("risk_policy_facts")
+        if kind in ("hb", "failhb"):
+            policy = meta.get("risk_policy_facts")
+            ev = _r11_plain_hb(rt, days[1], hour, f"{rt}-{n}")
+            if policy:
+                ev["metadata"]["risk_policy_facts"] = policy
+        reads.append(ev)
+    rnd.shuffle(reads)
+    seq = [_r12_idle(rt, 0, days[0]), *reads]
+    path = tmp_path / "legacy.json"
+    _write_real_b9495a9d_summary(path, seq)
+    persisted: list[int] = []
+
+    def _walk(node):
+        if isinstance(node, dict):
+            if node.get("as_of") == days[1].isoformat() and "policy_ref" in node:
+                persisted.append(node["revision"])
+            node = list(node.values())
+        if isinstance(node, list):
+            for child in node:
+                _walk(child)
+
+    _walk(json.loads(path.read_text()))
+    assert prs._legacy_row_revisions(seq)[0].get(days[1].isoformat()) == (max(persisted) if persisted else None)

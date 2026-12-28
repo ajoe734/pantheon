@@ -22,7 +22,7 @@ import logging
 import math
 from datetime import date, datetime, time, timedelta, timezone
 from functools import lru_cache
-from typing import Any, Mapping, Optional, Sequence
+from typing import Any, Callable, Mapping, Optional, Sequence
 from zoneinfo import ZoneInfo
 
 from services.capital.risk_policy import drawdown_ladder_step
@@ -668,6 +668,8 @@ def upsert(rows: list[dict[str, Any]], base: dict[str, Any], *, rank: int,
             row_mobs = updated_row.get("_measurement_observed_at")
             if base_mobs is not None and (row_mobs is None or _ts_compare(base_mobs, row_mobs) == 1):
                 updated_row = {**updated_row, "_measurement_observed_at": base_mobs}
+                if base.get("_measurement_order"):
+                    updated_row["_measurement_order"] = base["_measurement_order"]
                 changed_meta = True
             if _policy_resolved(row):
                 cand_unavail = _newer_unavailable(kept, newer)
@@ -1065,6 +1067,7 @@ ACCOUNT_KEY = "_pool_risk_account_facts"       # last account facts (initial_cas
 ACCOUNT_OBSERVED_AT_KEY = "_pool_risk_account_observed_at"  # ISO timestamp of latest read in ACCOUNT_KEY (<=40 B)
 LAST_WRITE_KEY = "_pool_risk_snapshot_last_write"
 ACCOUNT_UNVERIFIED_KEY = "_pool_risk_account_unverified"  # ACCOUNT_KEY came from an unordered legacy write
+ACCOUNT_ORDER_KEY = "_pool_risk_account_order"  # [fill_count, ledger_revision] of the reading in ACCOUNT_KEY
 MEASUREMENT_UNVERIFIED = "pre_upgrade_measurement_order_unproven"
 PRECLOSE_READS_KEY = "_pool_risk_preclose_reads"  # latest account read per day that wrote no close row
 PRECLOSE_CONFIRMED_KEY = "_pool_risk_preclose_confirmed_at"
@@ -2084,71 +2087,119 @@ def _target_policy_from_row(row: Mapping[str, Any]) -> Optional[dict[str, Any]]:
     return None
 
 
-def _legacy_row_revisions(events: Sequence[Mapping[str, Any]]) -> tuple[dict[str, int], dict[str, int]]:
+_LEGACY_SEARCH_STATES = 20000  # per day; past it only the two orderings below count
+
+
+def _legacy_row_revisions(
+    events: Sequence[Mapping[str, Any]],
+) -> tuple[dict[str, int], Callable[[str, tuple[float, float]], int]]:
     """Highest revision the inventory's own events can give each day's pre-upgrade flat row.
 
-    Returns ``(in_order, any_order)``. Delivery order was not retained, so ``any_order`` also follows each
-    day in reverse; only a judgement that replaces no amount may rely on it.
+    Returns ``(in_order, any_order)``. Delivery order was not retained, so ``any_order(day, pair)`` tries every
+    order of that day's events and counts only those ending on ``pair``; only a judgement that replaces no
+    amount may rely on it.
     """
-    in_order = _simulate_legacy_revisions(events)
-    days_reversed = sorted(reversed(events), key=lambda ev: str(_taipei_date(ev.get("created_at")) or ""))
-    backward = _simulate_legacy_revisions(days_reversed)
-    return in_order, {day: max(count, backward.get(day, 1)) for day, count in in_order.items()}
-
-
-def _simulate_legacy_revisions(events: Sequence[Mapping[str, Any]]) -> dict[str, int]:
-    """Row revisions the b9495a9d writer reaches when ``events`` arrive in this order.
-
-    Only an event after the close writes its day's row, and the revision moves only when that write
-    changes the row, whichever fields change together.
-    """
-    account: Optional[tuple[float, float]] = None
-    fill_count = -1
-    policy: Optional[tuple[Any, ...]] = None  # resolved row fields
-    unresolved: Optional[str] = None
-    resolved_day = unavail_day = None
-    last: dict[str, Any] = {}
-    revisions: dict[str, int] = {}
+    by_day: dict[str, list[tuple[Any, ...]]] = {}
     for ev in events:
-        meta = ev.get("metadata") if isinstance(ev.get("metadata"), Mapping) else {}
-        ev_type = str(ev.get("event_type") or "")
-        day = _taipei_date(ev.get("created_at"))
-        if day is None:
-            continue
-        failed = None
-        raw = meta.get("risk_policy_facts")
-        if isinstance(raw, Mapping) and ev_type in ("runtime_state_snapshot", "heartbeat", "pnl_snapshot"):
-            if raw.get("unavailable_reason") and not raw.get("risk_policy_digest"):
-                failed = str(raw["unavailable_reason"])
-                unresolved, unavail_day = failed, day
-            elif raw.get("risk_policy_digest"):
-                limits = (_finite(raw.get(k)) for k in ("gross_limit", "drawdown_risk_off", "drawdown_warn"))
-                policy = (
-                    *(raw.get(k) for k in ("risk_policy_id", "risk_policy_version", "risk_policy_digest")),
-                    "runtime_state_snapshot" if ev_type == "runtime_state_snapshot" else "last_valuation_event",
-                    *(v if v is not None and v > 0 else None for v in limits),
-                )
-                resolved_day = max(day, resolved_day or day)
-        acc = meta.get("account_facts")
-        if ev_type in ("runtime_state_snapshot", "heartbeat") and _account_pair(acc) is not None:
-            fc = acc.get("fill_count")
-            if isinstance(fc, int) and not isinstance(fc, bool) and fc >= max(fill_count, 0):
-                account, fill_count = _account_pair(acc), fc
-        if account is None or _taipei_day_after_close(ev.get("created_at")) != day:
-            continue
+        step = _legacy_step(ev)
+        if step is not None:
+            by_day.setdefault(step[0].isoformat(), []).append(step)
+    start = (None, -1, None, None, None, None, None, 0)  # see _legacy_apply
+    before: dict[str, tuple[Any, ...]] = {}
+    state = start
+    in_order: dict[str, int] = {}
+    for day in sorted(by_day):
+        before[day] = state
+        state = (*state[:6], None, 0)  # a new day starts a new row
+        for step in by_day[day]:
+            state = _legacy_apply(state, step)
+        if state[7]:
+            in_order[day] = state[7]
+
+    def any_order(day: str, pair: tuple[float, float]) -> int:
+        steps = by_day.get(day)
+        if not steps:
+            return 1
+        kinds: dict[tuple[Any, ...], int] = {}
+        for step in steps:
+            kinds[step] = kinds.get(step, 0) + 1
+        order = list(kinds)
+        first = (*before[day][:6], None, 0)
+        seen = {(first, tuple(kinds[k] for k in order))}
+        stack = list(seen)
+        best = in_order.get(day, 1)
+        while stack:
+            state, left = stack.pop()
+            if not any(left):
+                if state[6] is not None and state[6][0] == pair:
+                    best = max(best, state[7])
+                continue
+            for i, step in enumerate(order):
+                if left[i]:
+                    node = (_legacy_apply(state, step), (*left[:i], left[i] - 1, *left[i + 1:]))
+                    if node not in seen:
+                        seen.add(node)
+                        stack.append(node)
+            if len(seen) > _LEGACY_SEARCH_STATES:
+                return in_order.get(day, 1)
+        return best
+
+    return in_order, any_order
+
+
+def _legacy_step(ev: Mapping[str, Any]) -> Optional[tuple[Any, ...]]:
+    """What one event does to the b9495a9d writer: ``(day, closes, resolved policy, failure, account)``."""
+    meta = ev.get("metadata") if isinstance(ev.get("metadata"), Mapping) else {}
+    ev_type = str(ev.get("event_type") or "")
+    day = _taipei_date(ev.get("created_at"))
+    if day is None:
+        return None
+    failed = policy = account = None
+    raw = meta.get("risk_policy_facts")
+    if isinstance(raw, Mapping) and ev_type in ("runtime_state_snapshot", "heartbeat", "pnl_snapshot"):
+        if raw.get("unavailable_reason") and not raw.get("risk_policy_digest"):
+            failed = str(raw["unavailable_reason"])
+        elif raw.get("risk_policy_digest"):
+            limits = (_finite(raw.get(k)) for k in ("gross_limit", "drawdown_risk_off", "drawdown_warn"))
+            policy = (
+                *(raw.get(k) for k in ("risk_policy_id", "risk_policy_version", "risk_policy_digest")),
+                "runtime_state_snapshot" if ev_type == "runtime_state_snapshot" else "last_valuation_event",
+                *(v if v is not None and v > 0 else None for v in limits),
+            )
+    acc = meta.get("account_facts")
+    if ev_type in ("runtime_state_snapshot", "heartbeat") and _account_pair(acc) is not None:
+        fc = acc.get("fill_count")
+        if isinstance(fc, int) and not isinstance(fc, bool) and fc >= 0:
+            account = (_account_pair(acc), fc)
+    return day, _taipei_day_after_close(ev.get("created_at")) == day, policy, failed, account
+
+
+def _legacy_apply(state: tuple[Any, ...], step: tuple[Any, ...]) -> tuple[Any, ...]:
+    """One b9495a9d write. State: account, fill count, stored policy, its day, failure reason and day, row, revision.
+
+    As that writer did, a failed read never replaces resolved policy, neither in the store nor on the row, and
+    the revision moves only when the row changes, whichever fields change together.
+    """
+    account, fill_count, policy, resolved_day, unresolved, unavail_day, row, revision = state
+    day, closes, new_policy, failed, new_account = step
+    if failed is not None:
+        unresolved, unavail_day = failed, day
+    if new_policy is not None:
+        policy, resolved_day = new_policy, max(day, resolved_day or day)
+    if new_account is not None and new_account[1] >= max(fill_count, 0):
+        account, fill_count = new_account
+    if account is not None and closes:
         if policy is None:
-            state = (account, unresolved)
+            fields: Any = unresolved
         elif resolved_day != day and (unavail_day == day or failed):
-            state = (account, unresolved)
+            fields = unresolved
         else:
-            state = (account, policy)
-        iso = day.isoformat()
-        if iso not in last:
-            revisions[iso] = 1
-        elif last[iso] != state:
-            revisions[iso] += 1
-        last[iso] = state
-    return revisions
+            fields = policy
+        if row is not None and isinstance(row[1], tuple) and not isinstance(fields, tuple):
+            fields = row[1]
+        if row != (account, fields):
+            row, revision = (account, fields), revision + 1
+    return account, fill_count, policy, resolved_day, unresolved, unavail_day, row, revision
 
 
 def _build_verified_replay_plan(
@@ -3022,6 +3073,15 @@ def _refuse_preclose_closes(
     return changed
 
 
+def _ledger_order_older(order: Sequence[Any], than: Any) -> bool:
+    """True when ``order`` ([fill_count, ledger_revision]) precedes ``than`` in the ledger's own order."""
+    if not isinstance(than, (list, tuple)) or len(than) != 2:
+        return False
+    if order[0] != than[0]:
+        return order[0] < than[0]
+    return order[1] is not None and than[1] is not None and order[1] < than[1]
+
+
 def _account_from_rows(
     rows: Sequence[Mapping[str, Any]], pool_str: str, day_iso: str, bid: Optional[str], fill_count: int
 ) -> tuple[Optional[dict[str, Any]], Any]:
@@ -3041,6 +3101,8 @@ def _account_from_rows(
     if row.get("measurement_unverified"):
         facts["measurement_unverified"] = row["measurement_unverified"]
         facts["_peak_equity_candidate"] = row.get("_peak_equity_candidate")
+    if row.get("_measurement_order"):
+        facts["_order"] = row["_measurement_order"]
     # A row stored before observation times were kept is dated by its own day.
     return facts, row.get("_measurement_observed_at") or f"{row['as_of']}T00:00:00+08:00"
 
@@ -3079,8 +3141,10 @@ def _judge_stored_measurement(
     # A legacy revision beyond what the inventory's events can produce is a write it does not hold.
     # Equal amounts cannot tell that write's reading from an inventoried one, so nothing replaces it.
     in_order, any_order = plan["legacy_revisions"]
-    bound = (any_order if stored == latest else in_order).get(day_iso, 1)
-    rewrites_explained = int(row.get("revision") or 1) <= bound
+    revision = int(row.get("revision") or 1)
+    rewrites_explained = revision <= in_order.get(day_iso, 1) or (
+        stored == latest and revision <= any_order(day_iso, stored)
+    )
     closing = plan["close_reads"].get((bid, day_iso)) or ()
     if account_probe:  # ACCOUNT_KEY is not a row: it has no close and no revision
         explained = (bid, source) not in doubted_days
@@ -3130,6 +3194,7 @@ def _apply_measurement(row: dict[str, Any], judged: tuple[tuple[float, float], b
     updates: dict[str, Any] = {"initial_cash": pair[0], "cash": pair[1], "equity": pair[1]}
     if _account_pair(row) != pair:
         updates["valuation_as_of"] = None
+        row.pop("_measurement_order", None)  # the order belonged to the replaced reading
     if not proven:
         updates["measurement_unverified"] = MEASUREMENT_UNVERIFIED
         updates["_peak_equity_candidate"] = high
@@ -3211,6 +3276,8 @@ def _reconcile_rank1_row_from_sim_row(
             if row.get("persona_capital_binding_id") != val:
                 row["persona_capital_binding_id"] = val
                 changed = True
+        if changed:
+            row.pop("_measurement_order", None)
         sim_mobs = _bounded_ladder_text(sim_row.get("_measurement_observed_at"), _MAX_POLICY_OBSERVED_AT_BYTES)
         if sim_mobs is not None and row.get("_measurement_observed_at") != sim_mobs:
             row["_measurement_observed_at"] = sim_mobs
@@ -5076,6 +5143,8 @@ def _apply_event(current, event, *, observation, metadata) -> None:
     event_type = str(event.get("event_type") or "")
     policy_accepted = True
 
+    out_of_order = account_is_event = False
+    event_order: list[Any] = []
     event_acc: Optional[dict[str, Any]] = None
     if event_type in ("runtime_state_snapshot", "heartbeat"):
         raw_account = metadata.get("account_facts")
@@ -5113,7 +5182,7 @@ def _apply_event(current, event, *, observation, metadata) -> None:
                             prev_rev = lb_rev
                         if prev_obs_at is None:
                             prev_obs_at = ledger_book.get("event_time")
-                new_acc, new_obs, _, accepted = _merge_account_facts_state(
+                new_acc, new_obs, new_rev, accepted = _merge_account_facts_state(
                     prev_acc,
                     prev_obs_at,
                     prev_rev,
@@ -5127,8 +5196,19 @@ def _apply_event(current, event, *, observation, metadata) -> None:
                 current[ACCOUNT_KEY] = new_acc
                 if new_obs is not None:
                     current[ACCOUNT_OBSERVED_AT_KEY] = new_obs
-                if accepted and new_obs == _bounded_ladder_text(event.get("created_at"), _MAX_POLICY_OBSERVED_AT_BYTES):
+                event_order = [fc, inc_rev]
+                event_text = _bounded_ladder_text(event.get("created_at"), _MAX_POLICY_OBSERVED_AT_BYTES)
+                account_is_event = accepted and new_obs == event_text
+                if accepted:
+                    current[ACCOUNT_ORDER_KEY] = [new_acc["fill_count"], new_rev]
+                if account_is_event:
                     current.pop(ACCOUNT_UNVERIFIED_KEY, None)
+                # Read after the kept reading yet behind it in the ledger's order: the ledger refuses it.
+                out_of_order = (
+                    not account_is_event
+                    and _ts_compare(event_text, prev_obs_at) == 1
+                    and _ledger_order_older(event_order, current.get(ACCOUNT_ORDER_KEY) or [prev_fc, prev_rev])
+                )
         raw_policy = metadata.get("risk_policy_facts")
         if isinstance(raw_policy, Mapping) and (
             raw_policy.get("risk_policy_digest") or raw_policy.get("unavailable_reason")
@@ -5136,7 +5216,7 @@ def _apply_event(current, event, *, observation, metadata) -> None:
             basis_name = "runtime_state_snapshot" if event_type == "runtime_state_snapshot" else "last_valuation_event"
             policy_accepted = _store_policy(current, raw_policy, basis_name, event.get("created_at"))
 
-    preclose_read = event_acc is not None and bool(pool_id) and event_acc["fill_count"] > 0 and _remember_preclose_read(
+    preclose_read = event_acc is not None and not out_of_order and bool(pool_id) and event_acc["fill_count"] > 0 and _remember_preclose_read(
         current, event.get("created_at"), event_acc, holidays
     )
 
@@ -5322,6 +5402,8 @@ def _apply_event(current, event, *, observation, metadata) -> None:
         idle_valuation: Optional[dict[str, Any]] = None
         idle_meas_obs_at: Any = None
         idle_unverified: Optional[Mapping[str, Any]] = None
+        idle_order: Optional[Sequence[Any]] = None
+        acc_order: Optional[Sequence[Any]] = None
         if flat:
             if never_filled:
                 init_cash = _finite((account or {}).get("initial_cash"))
@@ -5378,8 +5460,26 @@ def _apply_event(current, event, *, observation, metadata) -> None:
                 if usable_acc is None and event_acc is not None and event_acc.get("as_of") == day.isoformat():
                     usable_acc = event_acc
                     acc_meas_obs = event.get("created_at")
+                    acc_order = event_order
                 elif usable_acc is not None and acc_meas_obs is None:
                     acc_meas_obs = current.get(ACCOUNT_OBSERVED_AT_KEY) or event.get("created_at")
+                if usable_acc is not None and usable_acc is event_acc:
+                    # A late or redelivered read never regresses the day's row: the row keeps a reading that
+                    # is later in the ledger's order, or, unordered, one observed no earlier than this one.
+                    held_row, held_at = _account_from_rows(
+                        [r for r in rows if r.get("as_of") == day.isoformat()
+                         and r.get("equity_basis") == "flat_cash_ledger"],
+                        str(pool_id), day.isoformat(), bounded_binding_id, event_acc["fill_count"],
+                    )
+                    held_order = (held_row or {}).get("_order")
+                    if held_row is not None and not (
+                        held_order is not None and _ledger_order_older(held_order, event_order)
+                    ) and (
+                        (held_order is not None and _ledger_order_older(event_order, held_order))
+                        or _ts_compare(event.get("created_at"), held_at) != 1
+                    ):
+                        usable_acc, acc_meas_obs = held_row, held_at
+                        acc_order = held_order
                 held = current.get(PRECLOSE_READS_KEY) or {}
                 held_day = max((d for d in held if d <= day.isoformat() and "cash" in held[d]), default=None)
                 if held_day is not None:
@@ -5391,6 +5491,7 @@ def _apply_event(current, event, *, observation, metadata) -> None:
                         and _ts_compare(_preclose_read_at(current, held_day), acc_meas_obs) == 1
                     ):
                         usable_acc = {k: read[k] for k in ("initial_cash", "cash", "fill_count")}
+                        acc_order = None
                         acc_meas_obs = _preclose_read_at(current, held_day)
                 if usable_val is not None or usable_acc is not None:
                     cand: dict[str, Any] = dict(usable_val or {})
@@ -5402,6 +5503,10 @@ def _apply_event(current, event, *, observation, metadata) -> None:
                             cand["cash"] = usable_acc["cash"]
                             cand["equity"] = usable_acc["cash"]
                             idle_meas_obs_at = acc_meas_obs
+                            if usable_acc is account:
+                                idle_order = current.get(ACCOUNT_ORDER_KEY)
+                            else:
+                                idle_order = acc_order or usable_acc.get("_order")
                             if usable_acc.get("measurement_unverified"):
                                 idle_unverified = usable_acc
                             elif usable_acc is account and current.get(ACCOUNT_UNVERIFIED_KEY):
@@ -5513,6 +5618,8 @@ def _apply_event(current, event, *, observation, metadata) -> None:
                 idle_mobs_str = _bounded_ladder_text(idle_meas_obs_at, _MAX_POLICY_OBSERVED_AT_BYTES)
                 if idle_mobs_str is not None:
                     base["_measurement_observed_at"] = idle_mobs_str
+                if idle_order is not None:
+                    base["_measurement_order"] = list(idle_order)
                 if idle_unverified is not None and base.get("equity_basis") == "flat_cash_ledger":
                     base["measurement_unverified"] = MEASUREMENT_UNVERIFIED
                     high = idle_unverified.get("_peak_equity_candidate")
@@ -5535,6 +5642,7 @@ def _apply_event(current, event, *, observation, metadata) -> None:
         and event_acc is not None
         and event_acc.get("fill_count", 0) > 0
         and event_acc.get("as_of")
+        and not out_of_order
     ):
         ev_mobs = _bounded_ladder_text(event.get("created_at"), _MAX_POLICY_OBSERVED_AT_BYTES)
         if ev_mobs is not None:
@@ -5561,6 +5669,12 @@ def _apply_event(current, event, *, observation, metadata) -> None:
                     and (r_day > acc_as_of or ((preclose_read or own_close) and r_day == acc_as_of))
                     and r_mobs is not None
                     and _ts_compare(r_mobs, ev_mobs) == -1
+                    # A reading the ledger has moved past replaces only one it can be ordered after.
+                    and (
+                        account_is_event
+                        or (r.get("_measurement_order") is not None
+                            and not _ledger_order_older(event_order, r["_measurement_order"]))
+                    )
                 ):
                     row_acc_changed = False
                     for mk, mv in (
@@ -5569,6 +5683,7 @@ def _apply_event(current, event, *, observation, metadata) -> None:
                         ("equity", event_acc["cash"]),
                         ("valuation_as_of", None),
                         ("_measurement_observed_at", ev_mobs),
+                        ("_measurement_order", event_order),
                     ):
                         if r.get(mk) != mv:
                             r[mk] = mv
@@ -5982,6 +6097,7 @@ def served_view(summary: Mapping[str, Any]) -> dict[str, Any]:
         LADDER_EVIDENCE_KEY,
         ACCOUNT_UNVERIFIED_KEY,
         ACCOUNT_OBSERVED_AT_KEY,
+        ACCOUNT_ORDER_KEY,
         PRECLOSE_READS_KEY,
         PRECLOSE_CONFIRMED_KEY,
     )

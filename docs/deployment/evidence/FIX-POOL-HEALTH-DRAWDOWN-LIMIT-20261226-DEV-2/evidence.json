@@ -69,6 +69,11 @@
    "name": "telemetry_policy_acceptance",
    "command": "python -m pytest -q services/telemetry/test_main_routes.py services/telemetry/test_runtime_summary*.py services/telemetry/test_pool*.py services/control-plane/persona/test_pool_policy.py acceptance/test_pool_risk_snapshot_day.py",
    "result": "exit 0: 857 passed, 3 skipped, 246 subtests passed in 280.10s (local, offline, round 19 tree)"
+  },
+  {
+   "name": "round20_offline",
+   "command": "pytest test_pool_risk_snapshot.py test_main_routes.py test_runtime_summary_{ledger_book,projection,facts_without_recompute}.py; acceptance/test_pool_risk_snapshot_day.py acceptance/test_paper_pool_drawdown_ladder.py persona/test_pool_policy.py capital/test_risk_policy.py",
+   "result": "exit 0: 847 passed, 2 skipped, 238 subtests (telemetry); 123 passed (acceptance, pool_policy, risk_policy)"
   }
  ],
  "runtime_budget": {
@@ -256,5 +261,17 @@
    "3. APHEC, APHJEC and APHCEJ now match APEHC on fresh, upgraded and redelivered paths, including the carried day; a redelivered close read never lifts a later unproven bound."
   ],
   "regressions": "services/telemetry/test_pool_risk_snapshot.py -k round19"
+ },
+ "review_reopen_round_20": {
+  "pr": 9452,
+  "reopened_head": "42a0d1e35a",
+  "reviewer": "Codex",
+  "addressed": [
+   "1. The legacy revision model now keeps resolved policy over a failed read, as the b9495a9d writer did; it matched the frozen writer's persisted revision on 600 random day sequences (40 kept as tests).",
+   "2. A read behind the kept one in ledger order (fill_count, revision) no longer replaces or clears a same-day or carried row, on live projection and on redelivery after upgrade.",
+   "3. When the stored amount already equals the latest inventoried read, every delivery order of that day's events is searched for the stored revision."
+  ],
+  "residual": "A legacy row ending on an earlier amount after more writes than in-order delivery gives stays refused: inventory reads delivered out of order and an account-only read produce the same row, so the latest value cannot be proven.",
+  "added_state": "_pool_risk_account_order: one [fill_count, ledger_revision] per summary; _measurement_order: the same pair per retained row (<=400 rows per pool, about 40 bytes each). No new writer, table or job."
  }
 }

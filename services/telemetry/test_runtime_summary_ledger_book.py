@@ -289,7 +289,8 @@ class OnlyBookSourcedKeysDependOnTheBook(unittest.TestCase):
         sourced = ("positions", "position_count", "positions_by_underlying", "positions_status",
                    "positions_unavailable_reason", "positions_unavailable_error_class",
                    "paper_account_lineage_binding_ids", "positions_source",
-                   "ledger_cash", "ledger_cash_fill_count", "ledger_cash_as_of")
+                   "ledger_cash", "ledger_cash_fill_count", "ledger_cash_as_of",
+                   "_pool_risk_account_order")  # carries the publisher's ledger revision
         self.assertEqual((base["positions_source"], with_book["positions_source"]),
                          ("ledger_book_unavailable", "ledger_book"))
         self.assertEqual((base["positions_unavailable_reason"], base["positions"]), ("ledger_book_missing", []))
