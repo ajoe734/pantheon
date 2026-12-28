@@ -25,12 +25,15 @@ from collector_stack.runner import (
     VOLUME_COMPONENTS_STATE_KEY as KEY,
     VolumeComponentsBusyError,
     VolumeComponentsCapacityError,
+    CLOSE_CAPTURE_SOURCES,
+    capture_same_day_close,
     capture_volume_components,
     load_volume_component_symbols,
 )
 
 from test_intraday_volume_components import CATEGORIES, DAY, ROWS, SOURCE, component_url, report_payload
 from test_intraday_volume_components_run import SYMBOLS, bundle_dirs, make_runner, run, transport_with
+from test_spiders_and_pollers import _transport as price_transport
 
 RUN_ID = f"volume-components-{DAY}"
 OK = {"captured", "already_captured"}
@@ -2540,3 +2543,69 @@ def test_a_403_then_429_pause_without_a_deadline_refuses_until_one_is_set(tmp_pa
     assert capture(runner, "18:20") == "failed:SourcePausedError"
     assert transport.calls == []
     assert capture(runner, "18:00", "2026-12-23") == "captured"  # deadline passed and the policy changed
+
+
+@pytest.mark.parametrize("new_day_full", [False, True])
+def test_a_slow_first_attempt_record_cannot_carry_a_request_past_midnight_uncounted(
+        tmp_path, test_hasher, monkeypatch, new_day_full):
+    host, transport, runner = setup(tmp_path, test_hasher)
+    _, passed, sent = _clocked(monkeypatch, transport)
+    record = runner.state_store.record_close_capture
+    slowed: list[int] = []
+
+    def slow_record(source_id, snapshot):
+        stored = record(source_id, snapshot)
+        if snapshot.get("attempt_count") == 1 and not slowed:
+            slowed.append(snapshot["attempt_count"])
+            passed[0] += 3
+            if new_day_full:
+                assert runner.state_store.reserve_daily_units(KEY, "2026-12-23", 24, 24)
+        return stored
+
+    monkeypatch.setattr(runner.state_store, "record_close_capture", slow_record)
+    # The 23:00 tick reaches its first request at 23:59:58.
+    result = capture_volume_components(runner, now=at("23:00"), clock_start=-3598.0)
+
+    assert slowed == [1] and status(host)["attempt_count"] == 1
+    if new_day_full:
+        assert result.sources[KEY] == "failed:VolumeComponentsCapacityError" and sent == []
+    else:
+        assert result.sources[KEY] == "captured" and sent == ["2026-12-23"] * 4
+        assert runner.state_store.get_daily_quota_usage(KEY, "2026-12-23") == 4
+
+
+def test_the_first_attempt_is_recorded_in_the_transaction_that_checked_the_price_pause(
+        tmp_path, test_hasher, monkeypatch, frozen_clock):
+    host, transport, runner = setup(tmp_path, test_hasher)
+    record = runner.state_store.record_close_capture
+    held: list[int] = []
+
+    def watched_record(source_id, snapshot):
+        if snapshot.get("attempt_count") == 1 and not held and "state" not in snapshot:
+            held.append(runner.state_store._lock_depth)  # this call's own lock is not taken yet
+        return record(source_id, snapshot)
+
+    monkeypatch.setattr(runner.state_store, "record_close_capture", watched_record)
+
+    assert capture(runner, "18:00") == "captured"
+
+    assert held == [1]
+
+
+def test_a_replayed_tick_of_an_earlier_day_keeps_the_price_cooldown_and_host_status(tmp_path, test_hasher):
+    transport, calls = price_transport({"twse": False, "tpex": False})
+    runner = make_runner(tmp_path, transport, test_hasher)
+    source = CLOSE_CAPTURE_SOURCES[0]
+
+    def tick(day: str) -> str:
+        return capture_same_day_close(
+            runner, now=at("18:00", day), sources=(source,), sleep_fn=lambda _s: None).sources[source]
+
+    assert tick("2026-12-23") == "retry:no_data_for_date"
+    published = (tmp_path / "status.json").read_bytes()
+
+    assert [tick(DAY) for _ in range(3)] == ["gave_up"] * 3
+
+    assert len(calls) == 1 and (tmp_path / "status.json").read_bytes() == published
+    assert tick("2026-12-23") == "retry:late_cooldown"
+    assert len(calls) == 1

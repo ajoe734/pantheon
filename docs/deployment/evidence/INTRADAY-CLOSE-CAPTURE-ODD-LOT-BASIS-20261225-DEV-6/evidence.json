@@ -358,5 +358,38 @@
       "services code unchanged; reconciliation and hosted-probe suites not rerun locally"
     ],
     "hosted": "Not run."
+  },
+  "review_findings_05c576a1a2": [
+    {
+      "finding": "1 the first attempt was recorded after the reservation and its date check, so a write that crossed midnight sent a request counted on the earlier day",
+      "fix": "the first attempt is recorded in the reservation's transaction and the send day is confirmed after it; a full new day sends nothing and the attempt is counted once",
+      "proof": [
+        "a_slow_first_attempt_record_cannot_carry_a_request_past_midnight_uncounted"
+      ]
+    },
+    {
+      "finding": "2 a price pause could be recorded between the first reservation and the first attempt's record",
+      "fix": "price pause check, reservation and first attempt share one state transaction",
+      "proof": [
+        "the_first_attempt_is_recorded_in_the_transaction_that_checked_the_price_pause",
+        "a_price_pause_recorded_mid_run_stops_every_later_request"
+      ]
+    },
+    {
+      "finding": "3 a replayed price tick of an earlier day sent requests again and moved the host status back",
+      "fix": "the price close entry sends nothing for an uncaptured day older than the stored snapshot, like the components and post-close suspension entries",
+      "proof": [
+        "a_replayed_tick_of_an_earlier_day_keeps_the_price_cooldown_and_host_status"
+      ]
+    }
+  ],
+  "verification_05c576a1a2_fixes": {
+    "results": [
+      "deploy/collector/tests: 852 passed, 8 skipped",
+      "services intraday_volume* and acceptance/test_retention_dry_run.py: 589 passed",
+      "the 4 new cases fail with runner.py of 05c576a1a2",
+      "services code unchanged; reconciliation and hosted-probe suites not rerun locally"
+    ],
+    "hosted": "Not run."
   }
 }

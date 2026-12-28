@@ -732,7 +732,8 @@ class CollectorRunner:
     ) -> RunOutcome:
         """Admission, request, publish and refusal accounting; the caller holds the publish lock.
 
-        ``on_request`` runs once, right before the first request is sent and after its last checks.
+        ``on_request`` runs once, for the first request: in the transaction that checks the price pause and
+        reserves its unit. The send day is confirmed after it, so it must not release that transaction.
         ``clock_start`` is the monotonic reading at the moment ``finished_at`` names, so a refusal is
         dated when it arrived, after any earlier work of the same tick.
         """
@@ -841,18 +842,19 @@ class CollectorRunner:
             """Runs holding the host gate, right before each send."""
             nonlocal first_request
             while True:
-                with self.state_store.transaction():  # no price refusal can land between check and reservation
+                # No price refusal can land between the check, the reservation and the first attempt's record.
+                with self.state_store.transaction():
                     # A price run may have been refused since admission; its state is only read here.
                     self._admit_source(VOLUME_COMPONENTS_SOURCE, utc_iso(clock_now()), read_only=True)
                     day = today()
                     if not self.state_store.reserve_daily_units(
                             VOLUME_COMPONENTS_STATE_KEY, day, 1, VOLUME_COMPONENTS_MAX_REQUESTS_PER_DAY):
                         raise VolumeComponentsCapacityError(cap_reached)
+                    if first_request:
+                        first_request = False
+                        on_request()
                 if today() == day:  # waiting for the state lock or writing may have crossed midnight
                     break
-            if first_request:
-                first_request = False
-                on_request()
 
         # A run that cannot finish on today's allowance asks for nothing; the publish lock keeps it ours.
         if (self.state_store.get_daily_quota_usage(VOLUME_COMPONENTS_STATE_KEY, today()) + requests
@@ -1278,6 +1280,10 @@ def capture_same_day_close(
         if trade_date in _load(ledger):
             result.sources[source_id] = "already_captured"
             publish("captured", None)
+            continue
+        # A tick older than the stored day sends nothing: it would move the cooldown and host status back.
+        if str(runner.state_store.close_capture_status().get(source_id, {}).get("trade_date", "")) > trade_date:
+            result.sources[source_id] = "gave_up"
             continue
         late = clock > LATE_RETRY_START
         if late and previous.get("last_attempt_at"):
