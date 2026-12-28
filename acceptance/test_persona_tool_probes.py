@@ -480,6 +480,26 @@ def test_devb_503_only_reports_known_code_and_reason(code, reason, expected):
     assert report["failures"] == ["gateway_registration_read_failed:HTTPError:503" + expected]
 
 
+@pytest.mark.parametrize("reason,server_id,shape,suffix", [
+    ("invalid_governed_mcp_server", MARKET_SERVER, "args", f":{MARKET_SERVER}:args"),
+    ("invalid_governed_mcp_server", "private", "args", ""),
+    ("invalid_governed_mcp_server", MARKET_SERVER, "private", ""),
+    ("invalid_governed_mcp_server", [MARKET_SERVER], "args", ""),
+    ("invalid_governed_mcp_server", MARKET_SERVER, {"private": 1}, ""),
+    ("invalid_governed_mcp_server", MARKET_SERVER, None, ""),
+    ("readback_unavailable", MARKET_SERVER, "args", ""),
+])
+def test_devb_503_shape_labels_come_only_from_fixed_sets(reason, server_id, shape, suffix):
+    raw = json.dumps({"error_code": "GOVERNED_MCP_READBACK_FAILED", "reason": reason,
+                      "server_id": server_id, "shape": shape, "private": "private"}).encode()
+    error = HTTPError("http://private.invalid", 503, "private", {}, io.BytesIO(raw))
+    report = mcp_check.verify_mcp_registration(_routes({"/api/openclaw-adapter/agents/mcp/governed-servers": error}))
+    assert report["failures"] == [
+        f"gateway_registration_read_failed:HTTPError:503:GOVERNED_MCP_READBACK_FAILED:{reason}{suffix}"
+    ]
+    assert "private" not in json.dumps(report)
+
+
 def test_devb_untrusted_errors_and_oversized_diagnostics():
     for error, suffix in [
         (type("PrivateName", (Exception,), {})("private"), ""),

@@ -395,14 +395,16 @@ def _verify_git(api, task, receipt, root):
                  api.normalize_github_repo_slug(repo), "wrong Dev repository")
     api._merged_commit(root, head, merge, label="reviewed head")
     api._merged_commit(root, merge, "origin/dev", label="landed PR")
-    authors = api._task_commit_agents(task["id"], task["delivery_binding"], repository_root=root)
+    authors = api._task_commit_agents(
+        task["id"], task["delivery_binding"], repository_root=root, require_trailer=True)
     reviewer = api.agent_family(task["reviewer"])
     names = [name for _, name, _ in authors]
     if task["owner"] != "Human/Ops":
         names.append(task["owner"])
     # Human-authored changes have no model family. Unknown aliases are not humans.
     _require(reviewer and authors and all(
-        (name == task["owner"] == "Human/Ops") or api.agent_family(name) not in (None, reviewer)
+        (name == task["owner"] == "Human/Ops") or (api.agent_family(name) is not None
+            and not api.reviewer_conflicts_with_author(task["reviewer"], name))
         for name in names), "unverified independent reviewer family")
     _require(gate.review_proof_tag_exists(repository=repo, head_sha=head)
              and gate.inspect_proof_tag(repository=repo, expected_head_sha=head,

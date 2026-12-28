@@ -137,6 +137,8 @@ from integrations.openclaw.persona_agent_sync import (
     assert_persona_agent_tool_profile,
     assert_persona_research_readonly_tool_profile,
     GOVERNED_MCP_SERVERS,
+    GOVERNED_MCP_SHAPES,
+    GovernedMcpShapeError,
     MCP_CANONICAL_NAMES,
     MCP_TOOL_SERVERS,
     MCP_BROKER_REFS,
@@ -5047,13 +5049,17 @@ def readback_governed_mcp_servers_http() -> JSONResponse:
             raise RuntimeError("gateway_mcp_raw_config_unavailable")
     except Exception as exc:  # noqa: BLE001
         reason = "readback_unavailable"
-        if (type(exc) in (RuntimeError, ValueError) and len(exc.args) == 1
+        shape: Dict[str, str] = {}
+        if (type(exc) in (RuntimeError, ValueError, GovernedMcpShapeError) and len(exc.args) == 1
                 and isinstance(exc.args[0], str) and exc.args[0] in _SAFE_GOVERNED_MCP_READBACK_REASONS):
             reason = exc.args[0]
+        if (type(exc) is GovernedMcpShapeError and reason == "invalid_governed_mcp_server"
+                and exc.server_id in GOVERNED_MCP_SERVERS and exc.shape in GOVERNED_MCP_SHAPES):
+            shape = {"server_id": exc.server_id, "shape": exc.shape}
         return JSONResponse(
             status_code=503,
             content={"status": "upstream_unavailable", "error_code": "GOVERNED_MCP_READBACK_FAILED",
-                     "reason": reason, "message": "Governed MCP registration unavailable"},
+                     "reason": reason, **shape, "message": "Governed MCP registration unavailable"},
         )
     return JSONResponse(status_code=200, content={
         "status": "ok",
