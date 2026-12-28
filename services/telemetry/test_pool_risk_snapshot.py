@@ -6695,11 +6695,15 @@ def test_round14_late_older_read_gives_way_and_later_account_update_survives(tmp
     _r15_assert_parity_or_refused(upgraded, fresh, unproven_days=[days[0]] if trailing_account_only else [])
 
 
+_R14_REFUSED_D1 = frozenset({"0231", "0312", "0321", "1023", "1032", "1203", "2031", "2103"})
+
+
 @pytest.mark.parametrize("order", list(itertools.permutations(range(4))))
 def test_round14_account_read_later_never_backfills_an_earlier_day(tmp_path, order):
     """R14 finding 2: a plain heartbeat on d1 must not copy the account observed on d2 back to d1."""
     days = _trading_days_from(date(2026, 12, 8), 3)
-    rt = f"rt-r14f2-{''.join(map(str, order))}"
+    name = "".join(map(str, order))
+    rt = f"rt-r14f2-{name}"
     events = [
         _r12_idle(rt, 0, days[0]),
         _r12_idle(rt, 1, days[1], cash=93500.0),
@@ -6715,9 +6719,10 @@ def test_round14_account_read_later_never_backfills_an_earlier_day(tmp_path, ord
     fresh = _r12_fresh(tmp_path, seq, rt)
     path, upgraded = _r12_upgrade_twice(tmp_path, seq, rt)
     assert _r13_measurements(fresh) == expected
-    # Where the legacy d1 row was rewritten more often than the inventory explains, d1 is refused.
-    refused = [days[1]] if _r13_measurements(upgraded)[1][3] is None else []
-    _r15_assert_parity_or_refused(upgraded, fresh, unproven_days=refused)
+    # The legacy d1 row is refused exactly in the orders that persisted it from another day's read.
+    _r15_assert_parity_or_refused(
+        upgraded, fresh, unproven_days=[days[1]] if name in _R14_REFUSED_D1 else []
+    )
 
     store = RuntimeSummaryProjectionStore(path=str(path))  # restart, then replay the d1 heartbeat
     store.project_event(_r11_plain_hb(rt, days[1], "08", f"{rt}-d1-hb-again"))
@@ -6806,6 +6811,12 @@ def test_round15_unproven_account_is_refused_until_a_new_account_read(tmp_path):
     assert [r["equity"] for r in served] == [93500.0, 100000.0, 100000.0]
 
 
+# Upgrade outcome for d2 by arrival order. Absent: the legacy store never wrote the row and its
+# close H is outside the inventory. Refused: the persisted row came from another day's read.
+_R15_ABSENT_D2 = frozenset({"ABCH", "BCHA", "CHAB", "CHBA", "HABC", "HACB", "HBAC", "HBCA", "HCAB", "HCBA"})
+_R15_REFUSED_D2 = frozenset({"ACHB", "AHBC", "AHCB", "BACH", "BAHC", "BCAH", "CAHB", "CBAH"})
+
+
 @pytest.mark.parametrize("order", list(itertools.permutations("ABCH")))
 def test_round15_carried_day_uses_the_prior_close_in_every_order(tmp_path, order):
     days = _trading_days_from(date(2026, 12, 8), 4)
@@ -6833,16 +6844,14 @@ def test_round15_carried_day_uses_the_prior_close_in_every_order(tmp_path, order
 
     rows = {r["as_of"]: r for r in upgraded["pool_risk_snapshots"]}
     d2 = days[2].isoformat()
-    # A day-2 row the legacy projection never wrote stays absent: the inventory holds no plain heartbeat.
-    assert set(rows) - {d2} == set(fresh_rows) - {d2}
-    for day, row in rows.items():
-        if day not in fresh_rows:
-            assert row["drawdown_utilisation"] is None, day
-            continue
-        assert (row["equity"], row["cash"]) == (fresh_rows[day]["equity"], fresh_rows[day]["cash"]), day
-        assert row["drawdown_utilisation"] in (None, fresh_rows[day]["drawdown_utilisation"]), day
+    expected = [
+        (d.isoformat(), v, v, None if i == 2 and name in _R15_REFUSED_D2 else pytest.approx((100000.0 - v) / 5000.0))
+        for i, (d, v) in enumerate(zip([*days, *rest], [100000.0, 93500.0, 93500.0, *[100000.0] * 17]))
+        if not (i == 2 and name in _R15_ABSENT_D2)
+    ]
+    assert _r13_measurements(upgraded) == expected
     health = _r15_health(upgraded)
-    if len(rows) < 20 or any(r["drawdown_utilisation"] is None for r in rows.values()):
+    if name in _R15_ABSENT_D2 | _R15_REFUSED_D2:
         assert health["status"] == "unknown"
     else:
         assert health == _r15_health(fresh)
@@ -6851,7 +6860,160 @@ def test_round15_carried_day_uses_the_prior_close_in_every_order(tmp_path, order
     store.project_event(_r11_plain_hb(rt, days[2], "08", f"{rt}-d2-hb-again"))
     served = store.get(rt, tenant_id="tenant-dev")
     store.close()
-    after = {r["as_of"]: r["equity"] for r in served["pool_risk_snapshots"]}
-    assert {d: v for d, v in after.items() if d != days[2].isoformat()} == {
-        d: r["equity"] for d, r in rows.items() if d != days[2].isoformat()}
-    assert after.get(days[2].isoformat()) in (93500.0, None)
+    # The redelivered close is after d2's own close, so it writes the carried 93500 if absent.
+    assert {r["as_of"]: r["equity"] for r in served["pool_risk_snapshots"]} == {
+        **{r[0]: r[1] for r in expected}, days[2].isoformat(): 93500.0,
+    }
+
+
+def _r16_assert_served(served, days, values, refused=(), absent=()):
+    """Every date, value, utilisation and the health verdict, derived from the inputs alone."""
+    skipped, unproven = {days[i] for i in absent}, {days[i] for i in refused}
+    peak, utilisations, expected = 100000.0, [], []  # every account here starts with 100000
+    for day, value in zip(days, values):
+        if day in skipped:
+            continue
+        peak = max(peak, value)
+        drawdown = (peak - value) / peak
+        utilisations.append(drawdown / 0.05)
+        util = None if day in unproven else pytest.approx(drawdown / 0.05)
+        expected.append((day.isoformat(), value, value, util))
+    assert _r13_measurements(served) == expected
+    health = _r15_health(served)
+    if unproven or skipped:
+        assert health["status"] == "unknown"
+    else:
+        assert (health["status"], health["value"]) == ("known", pytest.approx(sum(utilisations) / len(utilisations)))
+
+
+# (value of the odd read, value of every other read): a dip and, reversed, a peak.
+_R16_DIRECTIONS = [(93500.0, 100000.0), (100000.0, 93500.0)]
+
+
+def _r16_days(rt, days, start, base):
+    return [_r12_idle(rt, i, d, cash=base) for i, d in enumerate(days[start:], start=start)]
+
+
+@pytest.mark.parametrize("odd,base", _R16_DIRECTIONS)
+def test_round16_preclose_read_and_event_count_never_authorise_overwrite(tmp_path, odd, base):
+    """R16 finding 1: d0 04Z cannot have written d0's row, so its value explains no revision."""
+    days = _trading_days_from(date(2026, 12, 8), 20)
+    rt = f"rt-r16f1-{int(odd)}"
+    seq = [
+        _r12_idle(rt, 0, days[0], "04", odd, event_id=f"{rt}-04"),
+        _r12_idle(rt, 0, days[0], "06", base),
+        _r12_account_only_heartbeat(rt, days[0], "07", odd),
+        *_r16_days(rt, days, 1, base),
+    ]
+    values = [odd, *[base] * 19]
+    _r16_assert_served(_r12_fresh(tmp_path, seq, rt), days, values)
+    _, upgraded = _r12_upgrade_twice(tmp_path, seq, rt)
+    _r16_assert_served(upgraded, days, values, refused=[0])
+
+
+@pytest.mark.parametrize("odd,base", _R16_DIRECTIONS)
+def test_round16_carried_day_keeps_a_value_only_a_preclose_read_matches(tmp_path, odd, base):
+    days = _trading_days_from(date(2026, 12, 8), 20)
+    rt = f"rt-r16f1b-{int(odd)}"
+    seq = [
+        _r12_idle(rt, 0, days[0], "04", odd, event_id=f"{rt}-04"),
+        _r12_idle(rt, 0, days[0], "06", base),
+        _r12_account_only_heartbeat(rt, days[1], "04", odd),
+        _r11_plain_hb(rt, days[1], "07", f"{rt}-d1-hb"),
+        *_r16_days(rt, days, 2, base),
+    ]
+    values = [base, odd, *[base] * 18]
+    _r16_assert_served(_r12_fresh(tmp_path, seq, rt), days, values)
+    _, upgraded = _r12_upgrade_twice(tmp_path, seq, rt)
+    _r16_assert_served(upgraded, days, values, refused=[1])
+
+
+@pytest.mark.parametrize("odd,base", _R16_DIRECTIONS)
+def test_round16_late_event_never_lifts_an_unproven_refusal(tmp_path, odd, base):
+    """R16 finding 2: the untimed 08Z read is not dated by the inventory's 06Z read."""
+    days = _trading_days_from(date(2026, 12, 8), 20)
+    rt = f"rt-r16f2-{int(odd)}"
+    seq = [
+        _r12_idle(rt, 0, days[0], "06", base),
+        _r12_account_only_heartbeat(rt, days[0], "08", odd),
+        _r11_plain_hb(rt, days[1], "07", f"{rt}-d1-hb"),
+        *_r16_days(rt, days, 2, base),
+    ]
+    late = _r12_idle(rt, 0, days[0], "07", base, event_id=f"{rt}-late")
+    values = [odd, odd, *[base] * 18]
+    _r16_assert_served(_r12_fresh(tmp_path, [*seq, late], rt), days, values)
+    path, upgraded = _r12_upgrade_twice(tmp_path, seq, rt)
+    _r16_assert_served(upgraded, days, values, refused=[0, 1])
+    for _ in range(2):  # the late event, then its redelivery after a restart
+        store = RuntimeSummaryProjectionStore(path=str(path))
+        store.project_event(copy.deepcopy(late))
+        _r16_assert_served(store.get(rt, tenant_id="tenant-dev"), days, values, refused=[0, 1])
+        store.close()
+
+
+@pytest.mark.parametrize("odd,base", _R16_DIRECTIONS)
+def test_round16_account_is_checked_on_its_own_date(tmp_path, odd, base):
+    """R16 finding 3: a 04Z account on a day without a row is proven by the ledger book."""
+    days = _trading_days_from(date(2026, 12, 8), 20)
+    rt = f"rt-r16f3-{int(odd)}"
+    seq = [
+        *[_r12_idle(rt, i, d, cash=base) for i, d in enumerate(days[:-1])],
+        _r12_idle(rt, 19, days[-1], "04", odd),
+    ]
+    late = _r11_plain_hb(rt, days[-1], "07", f"{rt}-hb")
+    values = [*[base] * 19, odd]
+    _r16_assert_served(_r12_fresh(tmp_path, [*seq, late], rt), days, values)
+    path, _ = _r12_upgrade_twice(tmp_path, seq, rt)
+    for _ in range(2):
+        store = RuntimeSummaryProjectionStore(path=str(path))
+        store.project_event(copy.deepcopy(late))
+        _r16_assert_served(store.get(rt, tenant_id="tenant-dev"), days, values)
+        store.close()
+
+
+# Arrival orders in which the legacy store persisted d1 with the other value: nothing dates that
+# row against read B, so the upgrade shows B's value and refuses the day.
+_R16_LEGACY_HELD_OTHER = frozenset({"ACHB", "AHBC", "AHCB", "BACH", "BAHC", "BCAH", "CAHB", "CBAH"})
+
+
+@pytest.mark.parametrize("odd,base", _R16_DIRECTIONS)
+@pytest.mark.parametrize("order", ["".join(p) for p in itertools.permutations("ABCH")])
+def test_round16_preclose_read_survives_every_arrival_order(tmp_path, order, odd, base):
+    """R16 findings 4 and 5: d1's close is the 04Z read B whether it beats C, or the close H."""
+    days = _trading_days_from(date(2026, 12, 8), 20)
+    rt = f"rt-r16f4-{order}-{int(odd)}"
+    read_b = _r12_idle(rt, 1, days[1], "04", odd)
+    close_h = _r11_plain_hb(rt, days[1], "07", f"{rt}-d1-hb")
+    close_h["metadata"]["risk_policy_facts"] = copy.deepcopy(read_b["metadata"]["risk_policy_facts"])
+    events = {
+        "A": _r12_idle(rt, 0, days[0], cash=base),
+        "B": read_b,
+        "C": _r12_idle(rt, 2, days[2], cash=base),
+        "H": close_h,
+    }
+    rest = _r16_days(rt, days, 3, base)
+    seq = [*[events[k] for k in order], *rest]
+    values = [base, odd, *[base] * 18]
+
+    # Live, H writes d1 only if an account at or before d1 had arrived, or nothing at all had later.
+    before_h = order[: order.index("H")]
+    live_absent = [] if ("A" in before_h or "B" in before_h) else [1]
+    # With H first nothing is known; with C then H only a later read is known.
+    legacy_path = tmp_path / "persisted.json"
+    _write_real_b9495a9d_summary(legacy_path, seq)
+    store = RuntimeSummaryProjectionStore(path=str(legacy_path))
+    held = {r["as_of"]: r["equity"] for r in store.get(rt, tenant_id="tenant-dev")["pool_risk_snapshots"]}
+    store.close()
+    assert (held.get(days[1].isoformat()) == base) == (order in _R16_LEGACY_HELD_OTHER)
+    fresh = _r12_fresh(tmp_path, seq, rt)
+    _r16_assert_served(fresh, days, values, absent=live_absent)
+    # The legacy store kept only the last arrival, so the upgrade restores d1 from the inventory.
+    path, upgraded = _r12_upgrade_twice(tmp_path, seq, rt)
+    refused = [1] if order in _R16_LEGACY_HELD_OTHER else []
+    _r16_assert_served(upgraded, days, values, refused=refused)
+
+    store = RuntimeSummaryProjectionStore(path=str(path))  # restart, redeliver H and B
+    for key in "HB":
+        store.project_event(copy.deepcopy(events[key]))
+    _r16_assert_served(store.get(rt, tenant_id="tenant-dev"), days, values, refused=refused)
+    store.close()

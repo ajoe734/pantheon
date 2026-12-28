@@ -1678,6 +1678,7 @@ class RuntimeSummaryProjectionStore:
                     _pool_risk_snapshot.ACCOUNT_KEY,
                     _pool_risk_snapshot.ACCOUNT_OBSERVED_AT_KEY,
                     _pool_risk_snapshot.ACCOUNT_UNVERIFIED_KEY,
+                    _pool_risk_snapshot.PRECLOSE_READS_KEY,
                     _pool_risk_snapshot.POLICY_KEY,
                     _pool_risk_snapshot.POLICY_RESOLVED_DAY_KEY,
                     _pool_risk_snapshot.POLICY_OBSERVED_AT_KEY,
@@ -2918,6 +2919,7 @@ class RuntimeSummaryProjectionStore:
             _pool_risk_snapshot.ACCOUNT_KEY,
             _pool_risk_snapshot.ACCOUNT_OBSERVED_AT_KEY,
             _pool_risk_snapshot.ACCOUNT_UNVERIFIED_KEY,
+            _pool_risk_snapshot.PRECLOSE_READS_KEY,
         )
         return {k: summary.get(k) for k in keys if k in summary}
 
