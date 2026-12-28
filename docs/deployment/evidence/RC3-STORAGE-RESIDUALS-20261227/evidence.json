@@ -1,0 +1,375 @@
+{
+  "task_id": "RC3-STORAGE-RESIDUALS-20261227",
+  "branch": "task/RC3-STORAGE-RESIDUALS-20261227",
+  "parent_pr": 9390,
+  "child_pr_merged": 9451,
+  "child_task_id": "RC3-STORAGE-RESIDUALS-20261227-DEV",
+  "child_merge_commit": "bb832c25950a0bd1ded8920109a5e99695ca3f06",
+  "preserved_parent_commit": "dad0ca264fd4cca638464c9e42b6a95569b2b112",
+  "sync_merge_commit": "e1677f6583",
+  "owner": "Antigravity",
+  "reviewer": "Claude",
+  "review_requirement": "Fresh full first-round cross-family independent review required on the new PR #9390 HEAD SHA; prior approval on dad0ca264fd4cca638464c9e42b6a95569b2b112 must not be reused.",
+  "register_classes": [
+    "RC3 WP3.1 L1795 / L1801 (STORAGE-STALE-TEMPS-SOURCE-INGEST-SCAN-20261222 / JSON-STORE-STALE-TEMP-SWEEP-20261125)",
+    "RC3 WP3.1 L1806 (distill_job_queue.jsonl / RC3-DISTILL-QUEUE-BOUNDED-COMPACT-20261221)"
+  ],
+  "delivery_state": "source_verified_ready_for_review",
+  "hosted_actions_performed": false,
+  "delivery_separation": {
+    "source": "Synced origin/dev (bb832c2595, including merged child PR #9451 / RC3-STORAGE-RESIDUALS-20261227-DEV) in merge commit e1677f6583, dropped superseded diffs in foundation, paper_fleet_reconciler, incidents, and dotted store.py, aligned the 6-file remaining delta to dotless fallback slots (fallback.tmp, fallbk02.tmp), added real-SQLite pinned-reader WAL deferral verification, and ran offline test batches and repo guards. Not yet merged.",
+    "deployed": "Not deployed by this task.",
+    "accepted": "Not hosted-accepted by this task. Subsequent scheduled Dev Storage Budget runs confirm the three hosted findings after merge and normal dev deployment; any remaining distill_job_queue.jsonl excess above 100 MB is diagnosed read-only with #9110's embedded probe and tracked by the source-ingest distillation owner."
+  },
+  "storage_reports_read_only": {
+    "baseline_run_51905079269": {
+      "run_id": 51905079269,
+      "run_url": "https://github.com/ajoe734/pantheon/actions/runs/51905079269",
+      "artifact_id": 17895417215,
+      "collected_at_iso": "2026-12-26T05:56:36+00:00",
+      "status": "red",
+      "red_count": 3,
+      "prior_run_id": 50606980900,
+      "prior_collected_at_iso": "2026-12-20T09:21:57+00:00",
+      "findings": [
+        {
+          "finding": "orphan_temp_files",
+          "directory": "/data/runtime/paper-performance",
+          "count": 1,
+          "bytes": 17416364,
+          "prior_bytes": 17416364,
+          "prior_count": 1,
+          "older_than_seconds": 86400
+        },
+        {
+          "finding": "orphan_temp_files",
+          "directory": "/data/reconciliation-drift",
+          "count": 1,
+          "bytes": 15491285,
+          "prior_bytes": 15901262,
+          "prior_count": 2,
+          "older_than_seconds": 86400,
+          "note": "#9163 cleared the smaller .consumer-worker-state.json.*.tmp; 15,491,285 B legacy .drift_evaluations.json.*.tmp remained."
+        },
+        {
+          "finding": "exceeded_size",
+          "entry_id": "compose_path:/data/source-ingest/distill_job_queue.jsonl",
+          "bytes": 459673600,
+          "files": 1,
+          "limit": 100000000,
+          "prior_bytes": 923766784,
+          "delta_bytes": -464093184,
+          "delta_percent": -50.24
+        }
+      ]
+    },
+    "latest_existing_run_52093452108": {
+      "run_id": 52093452108,
+      "run_url": "https://github.com/ajoe734/pantheon/actions/runs/52093452108",
+      "artifact_id": 17972450395,
+      "collected_at_iso": "2026-12-27T11:05:17+00:00",
+      "head_sha": "b9672a7477c6f9f4eabbe8cbcb8bbcc8c2ca300a",
+      "status": "red",
+      "red_count": 3,
+      "findings": [
+        {
+          "finding": "orphan_temp_files",
+          "directory": "/data/runtime/paper-performance",
+          "count": 1,
+          "bytes": 17416364,
+          "older_than_seconds": 86400,
+          "note": "Unchanged from run 51905079269."
+        },
+        {
+          "finding": "orphan_temp_files",
+          "directory": "/data/reconciliation-drift",
+          "count": 1,
+          "bytes": 15491285,
+          "older_than_seconds": 86400,
+          "note": "Unchanged from run 51905079269."
+        },
+        {
+          "finding": "exceeded_size",
+          "entry_id": "compose_path:/data/source-ingest/distill_job_queue.jsonl",
+          "bytes": 512286720,
+          "files": 1,
+          "limit": 100000000,
+          "delta_vs_51905079269_bytes": 52613120,
+          "delta_vs_50606980900_bytes": -411480064,
+          "note": "Main DB rebounded +52.6 MB (+11.45%) vs 51905079269 (files=1, no large WAL sidecar at snapshot time), still -411.5 MB (-44.54%) vs 50606980900. Existing #9110 read-only probe should be used by the source-ingest owner to separate reclaimable pages from protected work / dedup floor."
+        }
+      ]
+    }
+  },
+  "merge_back_summary": {
+    "already_merged_in_pr_9451": [
+      "services/foundation/reliable_delivery.py",
+      "services/foundation/tests/test_reliable_delivery.py",
+      "services/incidents/test_stale_temp_sweep.py",
+      "services/paper_fleet_reconciler/paper_fleet_reconciler.py (incl. zero-O_CREAT .member-books.json.lock fix 083fdef07f)",
+      "services/paper_fleet_reconciler/test_paper_fleet_reconciler.py (incl. 4 member-books lock subtests)",
+      "services/reconciliation-drift/store.py (dotless 4-slot writes: <name>.tmp, .<name>.tmp, <name>.fallback.tmp, <name>.fallbk02.tmp)"
+    ],
+    "remaining_six_file_delta": [
+      "scripts/measure_hosted_storage.py",
+      "scripts/test_measure_hosted_storage.py",
+      "services/reconciliation-drift/test_stale_temp_sweep.py",
+      "services/source_ingestion/distillation_controller.py",
+      "services/source_ingestion/tests/test_distillation_queue_lifetime.py",
+      "docs/deployment/evidence/RC3-STORAGE-RESIDUALS-20261227/evidence.json"
+    ],
+    "superseded_parent_diffs_dropped": true,
+    "delivery_files_modified_vs_origin_dev": 0,
+    "workflow_files_modified": 0,
+    "storage_manifest_touched": false
+  },
+  "root_causes_and_fixes": {
+    "measure_hosted_storage_and_drift_alignment": {
+      "files": [
+        "scripts/measure_hosted_storage.py",
+        "scripts/test_measure_hosted_storage.py",
+        "services/reconciliation-drift/test_stale_temp_sweep.py"
+      ],
+      "changes": [
+        "Kept _RECONCILIATION_DRIFT_STORES (6 stores), _stat_identity (ignores read-induced atime while checking dev/ino/mode/nlink/uid/gid/size/mtime/ctime), and _is_safe_drift_local_temp (requires classify_json_object_file == 'invalid' or ('valid' and files_byte_identical) on both dry-run and --apply).",
+        "Aligned sweep_local_temp's reconciliation-drift sibling regex strictly for _RECONCILIATION_DRIFT_STORES to recognize the dotless bounded fallback slots (<name>.fallback.tmp, <name>.fallbk02.tmp) delivered in #9451 while keeping legacy .<name>.<8-char>.tmp matching and rejecting non-store dotless fallbacks (e.g. consumer-worker-state.json.fallback.tmp) and arbitrary dotless 8-char suffixes (e.g. drift_evaluations.json.ab12_c34.tmp) as 'unknown_sibling'.",
+        "Expanded scripts/test_measure_hosted_storage.py::SweepLocalTempDriftSafeguards across all 6 stores x 4 aligned slots (diff_single, diff_concat, lone_surrogate, deep_nested, recent, newer-than-real, busy lock, CLI dry-run/apply, byte-identical, symlink, negative unknown_sibling) plus short-read/premature-EOF preservation on primary and both dotless fallback slots.",
+        "Updated services/reconciliation-drift/test_stale_temp_sweep.py from origin/dev (#9451 base): retained Codex repro, 4-slot reclaim/concurrency/non-regular/5th-write FileExistsError tests; renamed dotless matrix test to test_reconciliation_drift_dotless_fallback_names_aligned_across_store_and_measure covering all 6 stores x 2 dotless fallback slots plus negative unknown_sibling checks; restored test_sweep_local_temp_preserves_differing_and_unverifiable_drift_slots_across_all_four_names aligned to dotless names (subprocess timeout=15); extended short-read/EOF test to cover sweep_local_temp dry-run/apply on both primary and fallback.tmp."
+      ]
+    },
+    "distill_job_queue": {
+      "files": [
+        "services/source_ingestion/distillation_controller.py",
+        "services/source_ingestion/tests/test_distillation_queue_lifetime.py"
+      ],
+      "finding": "Audit of #9110 (prune, compaction_status, vacuum_due, compact, _maintain_queue) found no stall bug and no need for a second cleaner. Hosted reports show distill_job_queue.jsonl dropped from 923,766,784 B (50606980900) to 459,673,600 B (51905079269) and measured 512,286,720 B (files=1) in 52093452108.",
+      "minimal_fix": "Added one WAL sidecar checkpoint guard in _maintain_queue: also run checkpoint_only=True (PRAGMA wal_checkpoint(TRUNCATE)) when wal_bytes >= 8 MiB and file_bytes + wal_bytes > cap_bytes, matching measure_hosted_storage.py's SIDECAR_RE sum.",
+      "not_changing": "services/source_ingestion/distillation_worker.py is unchanged; no cap increase, no second cleaner, no retention shortening, no dropping protected work or permanent deduplication identities.",
+      "offline_convergence_replay": {
+        "benchmark_test": "services/source_ingestion/tests/test_distillation_queue_lifetime.py::test_queue_cap_460mb_wave_convergence_and_retention_aging (PANTHEON_RUN_COMPACTION_BENCHMARK=1)",
+        "before": {
+          "file_bytes": 468062208,
+          "wal_bytes": 0,
+          "page_bytes": 468062208,
+          "table_bytes": 467501056,
+          "index_bytes": 540672
+        },
+        "after_wave1_expired": {
+          "file_bytes": 190795776,
+          "wal_bytes": 0,
+          "page_bytes": 190795776,
+          "table_bytes": 190312448,
+          "index_bytes": 462848
+        },
+        "after_7d_aging": {
+          "file_bytes": 5988352,
+          "wal_bytes": 0,
+          "page_bytes": 5988352,
+          "table_bytes": 5525504,
+          "index_bytes": 442368
+        },
+        "final_33d_dlq_aging": {
+          "file_bytes": 5988352,
+          "wal_bytes": 0,
+          "page_bytes": 5988352,
+          "free_bytes": 5148672,
+          "freelist_count": 1257,
+          "pruned_bytes": 5120500,
+          "table_bytes": 376832,
+          "index_bytes": 442368
+        },
+        "dedup_ok": true,
+        "protected_work_and_idempotency": "Pending, leased, retry_wait, unresolved dead_letter, active lease completion, resolved dead-letter pruning after 30d, and permanent deduplication on pruned real version old_real (returns original job_id, status='done', unchanged count) verified intact."
+      },
+      "pinned_reader_wal_replay": {
+        "test": "services/source_ingestion/tests/test_distillation_queue_lifetime.py::test_queue_cap_wal_sidecar_over_cap_defers_under_pinned_reader_then_checkpoints",
+        "cap_bytes_override": 13000000,
+        "base": {
+          "file_bytes": 4550656,
+          "wal_bytes": 0,
+          "page_bytes": 4550656
+        },
+        "pinned": {
+          "file_bytes": 4550656,
+          "wal_bytes": 8841552,
+          "page_bytes": 4550656,
+          "combined_bytes": 13392208
+        },
+        "maintenance_deferred": true,
+        "deferred_error": "OperationalError: distillation queue WAL checkpoint busy",
+        "post_commit_wal_bytes_before_maintenance": 13002752,
+        "resolved": {
+          "file_bytes": 4550656,
+          "wal_bytes": 0,
+          "page_bytes": 4550656,
+          "free_bytes": 3276800,
+          "pruned_bytes": 4002741
+        },
+        "resolved_compacted": false,
+        "dedup_ok": true,
+        "note": "Real SQLite reader kept open (idle after COMMIT) across post-release _maintenance so checkpoint_only=True drained the WAL to 0 B directly rather than relying on last-connection close. PRAGMA integrity_check == 'ok', foreign_key_check == [], protected jobs and permanent dedup intact."
+      },
+      "hosted_observation_and_wait_conditions": [
+        "Subsequent scheduled Dev Storage Budget runs track all three hosted findings after merge and normal dev deployment.",
+        "Because distill_job_queue.jsonl measured 512,286,720 B (files=1, +52.6 MB vs 51905079269) in run 52093452108, the source-ingest owner should run the existing read-only probe embedded in docs/deployment/evidence/RC3-DISTILL-QUEUE-BOUNDED-COMPACT-20261221/evidence.json to separate reclaimable freelist/sparse pages from protected non-terminal work and permanent deduplication floor; do not raise the 100 MB cap or delete protected rows."
+      ]
+    }
+  },
+  "runtime_budget": {
+    "manifest_sync_required": true,
+    "storage_manifest_touched": false,
+    "new_recurring_jobs": 0,
+    "new_persistent_writers": 0,
+    "new_emitters": 0,
+    "cap_changes": 0,
+    "writers": [
+      {
+        "writer": "services/reconciliation-drift/store.py ReconciliationDriftStore._open_exclusive_temp (merged in #9451)",
+        "kind": "bounded_temp_slots",
+        "pattern": "{<name>.tmp,.<name>.tmp,<name>.fallback.tmp,<name>.fallbk02.tmp}",
+        "cadence": "Per atomic write under exclusive store lock; swept at store init and once before retry when all 4 slots are occupied. 0 new recurring jobs.",
+        "count_at_hosted_scale": "Enforced file-count cap: 4 fixed exclusive slots per target (<= 24 fixed temp files across 6 ReconciliationDriftStore targets). Successful os.replace consumes only the current write's slot. Legacy random-name leftovers are separate.",
+        "size": "Up to 1x serialized target JSON document per occupied slot with NO enforced byte limit per slot or across slots (WORK_CLAIM_MAX_BYTES = 50,000,000 B is a post-prune alarm threshold only, not a write cap; isolated #9451 replay measured 50,000,366 B single fallback.tmp and 200,001,464 B across 4 retained pre-replace files).",
+        "growth_per_day": "0 net files/day and 0 net bytes/day under normal operation; each interrupted write can leave up to 1 serialized document in its allocated slot, and valid differing recovery files persist indefinitely until reconciled.",
+        "cap": "File-count cap (enforced): 4 fixed slots per target (<= 24 across 6 targets), failing closed with FileExistsError when all 4 hold protected or non-regular entries. Byte cap: NONE enforced. Shared entry 'Interrupted JSON store replacements' preserves bound_status='unbounded'.",
+        "cleanup": "os.replace consumes only the current write's slot; pre-replace error unlinks only that slot; startup/4-slot-full sweep and aligned scripts/measure_hosted_storage.py::sweep_local_temp (dry-run & --apply for all 6 ReconciliationDriftStore files) reclaim only >24h corrupt/truncated (allowing concatenated maps for the 6 stores) or byte-identical regular temps while keeping fresh temps, valid differing recovery files, and non-regular entries."
+      },
+      {
+        "writer": "services/source_ingestion/distillation_controller.py::_maintain_queue (existing writer, WAL checkpoint guard only)",
+        "kind": "existing_sqlite_wal_checkpoint_guard",
+        "pattern": "/data/source-ingest/distill_job_queue.jsonl{,-wal,-shm}",
+        "cadence": "Existing controller tick every 60s (up to 1440 passes/day); 0 new recurring jobs.",
+        "count_at_hosted_scale": "1 SQLite main DB + transient -wal/-shm sidecars (files=1 in runs 51905079269 and 52093452108).",
+        "size": "Main DB cap QUEUE_CAP_BYTES = 100,000,000 B when reclaimable; baseline 459,673,600 B (51905079269), latest existing 512,286,720 B (52093452108).",
+        "growth_per_day": "Existing daily growth budget 50,000,000 B; no cap change.",
+        "cap": "QUEUE_CAP_BYTES = 100,000,000 B (unchanged); PRUNE_BATCH = 500/tick; COMPACT_AFTER_PRUNED_BYTES = 64 MiB; DEFAULT_TERMINAL_RETENTION_SECONDS = 7d; DEFAULT_DEAD_LETTER_RETENTION_SECONDS = 30d; COMPACT_MIN_REMAINING_SECONDS = 15s.",
+        "cleanup": "Existing prune + VACUUM + TRUNCATE checkpoint, plus new checkpoint_only=True guard when wal_bytes >= 8 MiB and file_bytes + wal_bytes > cap_bytes. Never unlinks WAL, never drops protected work or permanent deduplication identities."
+      }
+    ],
+    "proposed_manifest_entries": [
+      {
+        "target_existing_entry": "Interrupted JSON store replacements (docs/operations/storage-manifest.json:7930-7955, task RC3-WORK-CLAIMS-ORPHAN-MOUNTS-20261221)",
+        "bound_status": "unbounded",
+        "update_scope": "amend reconciliation-drift dotless 4-slot file-count cap and aligned sweep_local_temp cleanup text only; preserve shared 5-service scope, absence of byte caps, and bound_status='unbounded'",
+        "slot_count_proof": {
+          "file": "services/reconciliation-drift/store.py",
+          "contains": "_FALLBACK_TEMP_SLOTS: tuple[str, ...] = (\"fallback\", \"fallbk02\")"
+        }
+      },
+      {
+        "target_existing_entry": "/data/source-ingest/distill_job_queue.jsonl (docs/operations/storage-manifest.json:3119-3143, task RC3-DISTILL-QUEUE-BOUNDED-COMPACT-20261221)",
+        "bound_status": "bounded",
+        "update_scope": "append >=8 MiB WAL combined-over-cap checkpoint_only=True guard note; no cap/retention change"
+      }
+    ]
+  },
+  "ci_selector_and_baselines": {
+    "component_boundary_six_paths": {
+      "delivery_touched": false,
+      "development_tooling_touched": false,
+      "product_touched": true,
+      "tooling_only": false,
+      "domains": [
+        "product_runtime"
+      ],
+      "note": "Dropping superseded delivery files from #9451 sets delivery_touched=false so Smoke acceptance skips step 25 (Run delivery diagnostics and exit-status regressions, ~426-438s)."
+    },
+    "prior_pr_9390_dad0ca264f_run_52111476029": {
+      "smoke_total_seconds": 3314,
+      "smoke_conclusion": "cancelled (timeout-minutes: 55)",
+      "step16_source_ingest_seconds": 1243,
+      "step20_services_seconds": 283,
+      "step25_delivery_seconds": 426,
+      "step26_product_mixed_seconds": 959
+    },
+    "dev_baselines": {
+      "52204484007": {
+        "smoke_total_seconds": 1785,
+        "smoke_conclusion": "success",
+        "step16_source_ingest_seconds": 569,
+        "step20_services_seconds": 156,
+        "step25_delivery_conclusion": "skipped",
+        "step26_product_mixed_seconds": 760
+      },
+      "52201509073": {
+        "smoke_total_seconds": 1855,
+        "smoke_conclusion": "success",
+        "step16_source_ingest_seconds": 609,
+        "step20_services_seconds": 186,
+        "step25_delivery_conclusion": "skipped",
+        "step26_product_mixed_seconds": 787
+      }
+    }
+  },
+  "residual_findings": [
+    {
+      "id": "unknown-state-files-run-51905079269",
+      "register_class": "RC3 WP3.1 / WP3.3",
+      "owner": "paper-performance / reconciliation-drift owners",
+      "summary": "Runs 51905079269 and 52093452108 also reported non-red unknown_state_file warnings outside this task's scope: /data/runtime/paper-performance (33 files, 525,735,926 B), /data/reconciliation-drift (12 files, 73,545,658 B), and /data/runtime/paper-performance/member-books (5 lock files, 0 B). Preserved untouched for owner attribution and manifest registration."
+    },
+    {
+      "id": "paper-runtime-outbox-init-fresh-temp-sweep",
+      "register_class": "RC3 WP3.1",
+      "owner": "paper-runtime owner",
+      "summary": "services/execution/lean_runtime/paper_runtime.py:9552 unchanged LifecycleTelemetryOutbox constructor sweeps a fresh .tmp with 1 real admit pending after paper-fleet-reconciler preserved it, then loads 0 pending when target is absent. Out of scope for this task; tracked separately for paper runtime owner."
+    },
+    {
+      "id": "ci-shard1-test-dev-tw-market-refresh-600s-timeout",
+      "register_class": "Required check that fails under CI load (market-data owner) — docs/operations/problem-register.md:1205",
+      "owner": "market-data / CI owner",
+      "summary": "Branch CI Gate run 52059246678 (job 161006391498) failed solely on Test sweep (shard 1) with TIMEOUT after 600s on scripts/test_dev_tw_market_refresh.py (same timeout hit 3 unrelated PRs on 2026-12-27). Out of scope for RC3-STORAGE-RESIDUALS-20261227."
+    },
+    {
+      "id": "ci-smoke-acceptance-55m-timeout-mixed-delivery-product",
+      "register_class": "Required check that fails under CI load (CI / delivery pipeline owner) — docs/operations/problem-register.md:1205",
+      "owner": "CI / delivery pipeline owner",
+      "summary": "Prior mixed delivery+product PR #9390 runs (52084576982, 52111476029) hit timeout-minutes: 55 in Smoke acceptance when step 25 delivery (~426-438s) ran alongside slow source_ingestion (~1234-1243s). Dropping superseded delivery diffs from #9451 restores delivery_touched=false for the remaining 6-file PR #9390 delta."
+    }
+  ],
+  "validation": {
+    "commands": [
+      {
+        "name": "Batch 1 (measure_hosted_storage)",
+        "command": ".venv-pantheon/bin/python3 -m pytest -q scripts/test_measure_hosted_storage.py",
+        "exit_code": 0,
+        "result": "67 passed, 15 subtests passed in 74.11s"
+      },
+      {
+        "name": "Batch 2 (reconciliation-drift store & worker resilience + stale temp sweep rerun)",
+        "command": ".venv-pantheon/bin/python3 -m pytest -q services/reconciliation-drift/test_stale_temp_sweep.py && .venv-pantheon/bin/python3 -m pytest -q services/reconciliation-drift/tests/test_reconciliation_drift_store.py services/reconciliation-drift/tests/test_reconciliation_drift_worker_resilience.py",
+        "exit_code": 0,
+        "result": "test_stale_temp_sweep.py: 18 passed in 19.35s; store+worker_resilience inside Batch 2: 45 passed, 2 skipped (live Postgres TEST_DATABASE_URL not set)"
+      },
+      {
+        "name": "Batch 3 (distillation lifetime & controller)",
+        "command": ".venv-pantheon/bin/python3 -m pytest -q services/source_ingestion/tests/test_distillation_queue_lifetime.py && .venv-pantheon/bin/python3 -m pytest -q services/source_ingestion/tests/test_distillation_queue_lifetime.py services/source_ingestion/tests/test_distillation_controller.py",
+        "exit_code": 0,
+        "result": "test_distillation_queue_lifetime.py (post-final-edit): 33 passed in 86.20s; test_distillation_controller.py (unchanged, inside Batch 3): 65 passed"
+      },
+      {
+        "name": "Batch 4 (full-scale 460 MB + WAL sidecar + real-SQLite pinned-reader WAL)",
+        "command": "PANTHEON_RUN_COMPACTION_BENCHMARK=1 .venv-pantheon/bin/python3 -m pytest -q services/source_ingestion/tests/test_distillation_queue_lifetime.py -k '460mb or wal_sidecar'",
+        "exit_code": 0,
+        "result": "3 passed, 30 deselected in 26.51s (plus inline byte measurement exit 0)"
+      },
+      {
+        "name": "Batch 5 (unchanged #9451 regression suites)",
+        "command": ".venv-pantheon/bin/python3 -m pytest -q services/foundation/tests/test_reliable_delivery.py services/incidents/test_stale_temp_sweep.py services/paper_fleet_reconciler/test_paper_fleet_reconciler.py",
+        "exit_code": 0,
+        "result": "159 passed, 2 skipped (real Redis proof unavailable), 8 warnings, 17 subtests passed in 39.44s"
+      },
+      {
+        "name": "Repo guards & selector unit tests",
+        "command": "python3 scripts/check_storage_manifest.py && .venv-pantheon/bin/python3 scripts/ci_test_inventory.py check && .venv-pantheon/bin/python3 scripts/check_test_wall_clock.py check && .venv-pantheon/bin/python3 -m unittest scripts.test_branch_ci_gate_selection scripts.test_component_boundary && git diff --check",
+        "exit_code": 0,
+        "result": "check_storage_manifest (406 entries, 4 waivers, 0 failures); test inventory ok; test wall-clock check: ok; unittest 43 tests in 14.109s OK; diff --check clean"
+      },
+      {
+        "name": "Skipped env-gated items (not counted as passed)",
+        "status": "skipped_env_gated",
+        "result": "test_reconciliation_drift_store.py: 2 skipped (live Postgres TEST_DATABASE_URL not set); test_paper_fleet_reconciler.py: 2 skipped (real Redis proof unavailable)"
+      }
+    ]
+  }
+}

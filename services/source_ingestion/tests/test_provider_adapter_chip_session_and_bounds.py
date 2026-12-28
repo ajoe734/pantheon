@@ -1,0 +1,380 @@
+"""Offline schedule -> provider dispatch -> isolated market storage regressions."""
+
+import io
+import json
+from collections import Counter
+from datetime import datetime
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+
+from services.source_ingestion.active_universe import build_active_universe_job_fanout
+from services.source_ingestion.api_models import ActiveUniverseScheduleRequest
+from services.source_ingestion.connectors import SourceEvidenceError, taiwan_official
+from services.source_ingestion.connectors.taiwan_official import TaifexDerivativesChipAdapter
+from services.source_ingestion.daily_bars_store import keyed_dataset_store
+from services.source_ingestion.market_data_storage import MarketDataStorageWriter, _iter_normalized_rows
+from services.source_ingestion.persona_source_reconciler import chip_profile_provider
+from services.source_ingestion.provider_adapters import execute_provider_owned_adapter
+from services.source_ingestion.scheduler import JsonlIngestScheduleStore
+
+FLOW = "tw-official-tpex-institutional-flow"
+SSF = "taifex_ssf_contracts"
+TARGET = "2026-12-24"
+DELAYED = "2026-12-23"
+
+
+@pytest.fixture(autouse=True)
+def isolated(monkeypatch, tmp_path):
+    monkeypatch.setenv("SOURCE_INGEST_MARKET_DATA_STORAGE_ROOT", str(tmp_path))
+    monkeypatch.setenv("PANTHEON_KEYED_DATASETS_WRITE", "dual")
+    monkeypatch.delenv("SOURCE_INGEST_ACTIVE_PAPER_SYMBOLS", raising=False)
+    monkeypatch.delenv("SOURCE_INGEST_TW_HISTORY_SYMBOLS", raising=False)
+    monkeypatch.setattr(taiwan_official, "open_external_url", lambda *a, **kw: pytest.fail("unexpected fetch"))
+
+
+def pin_clock(monkeypatch, instant):
+    class Clock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return datetime.fromisoformat(instant).astimezone(tz)
+
+    monkeypatch.setattr(taiwan_official, "datetime", Clock)
+
+
+def scheduled(provider, dataset, payload, *, codes=(), venues=()):
+    symbols = [f"{code}.TWSE" for code in codes]
+    request = ActiveUniverseScheduleRequest(
+        run_date=TARGET,
+        members=[{"symbol": symbol, "tier": "core_universe"} for symbol in symbols],
+        rules=[{
+            "connector_id": provider.connector_id,
+            "dataset": dataset,
+            "eligible_tiers": ["core_universe"],
+            "cadence": "daily_after_taifex_publication" if dataset.startswith("taifex") else "daily",
+            "metadata": {
+                "symbol_scope": "active_tw_paper_persona_underlyings" if codes else "global_no_symbol_filter",
+            },
+        }],
+    )
+    job, = build_active_universe_job_fanout(
+        [member.to_domain() for member in request.members],
+        rules=[rule.to_domain() for rule in request.rules],
+        run_date=request.run_date,
+        default_max_symbols_per_job=request.default_max_symbols_per_job,
+        active_paper_symbols=symbols,
+    )["jobs"]
+    if codes:
+        assert job["contracts"] == list(codes)
+    fetch = provider.fetch_config()
+    fetch["request"]["payload"] = payload
+    if venues:
+        fetch["request"]["venues"] = list(venues)
+    return dict(connector=provider.connector(), fetch=fetch, trace_id="replay", job_parameters=job)
+
+
+def write_and_check(tmp_path, call, session, count):
+    records = execute_provider_owned_adapter(**call)
+    assert len(records) == count
+    writer = MarketDataStorageWriter(tmp_path)
+    manifest = writer.write_run(
+        result=SimpleNamespace(records=records, run=SimpleNamespace(ingest_run_id="replay")),
+        connector=call["connector"],
+    )
+    assert not writer.keyed_errors and not manifest.keyed_rejections
+    for refs in (manifest.raw_refs, manifest.normalized_refs):
+        ref, = refs
+        assert ref["date"] == session
+        path = Path(ref["uri"])
+        assert path.parent.name == f"date={session}"
+        rows = list(_iter_normalized_rows(path))
+        assert len(rows) == count
+        for row in rows:
+            meta = row["metadata"]
+            assert meta["ingest_job"]["run_date"] == TARGET
+            assert meta["normalized_row"]["date"] == meta["date"] == session
+            assert meta.get("as_of_date", session) == session
+    store = keyed_dataset_store(tmp_path, call["job_parameters"]["dataset"])
+    if store:
+        keyed = store.read_partition(store.read_manifest(session))
+        assert len(keyed) == count
+        assert {item["metadata"]["normalized_row"]["date"] for item in keyed.values()} == {session}
+        if session != TARGET:
+            assert store.read_manifest(TARGET) is None
+    return records
+
+
+@pytest.mark.parametrize("instant", ["2026-12-25T06:49:00+08:00", "2026-12-26T08:25:00+08:00"])
+@pytest.mark.parametrize("session", [DELAYED, TARGET])
+def test_institutional_session_survives_storage(tmp_path, monkeypatch, instant, session):
+    pin_clock(monkeypatch, instant)
+    payload = [{"Date": session.replace("-", ""), "SecuritiesCompanyCode": "6488"}]
+    call = scheduled(chip_profile_provider(FLOW), "tw_institutional_flow", payload, venues=["TPEx"])
+    write_and_check(tmp_path, call, session, 1)
+
+
+def ssf_call(count, cap):
+    codes = [str(2000 + i) for i in range(count)]
+    payload = {
+        "SingleStockFuturesMargining": [], "SingleStockFuturesETFMargining": [],
+        "DailyMarketReportFut": [], "FinalSettlementPriceSSF": [], "stockLists": {},
+    }
+    for i, code in enumerate(codes):
+        family = "A" + chr(ord("A") + i)
+        payload["stockLists"][family] = {"unit": 2000, "underlying_code": code}
+        payload["SingleStockFuturesMargining"].append({
+            "Contract": family + "F", "UnderlyingSecurityCode": code, "Date": DELAYED,
+        })
+        for month in range(1, 6):
+            payload["DailyMarketReportFut"].append({
+                "Date": DELAYED, "Contract": family + "F", "ContractMonth(Week)": f"20270{month}",
+                "TradingSession": "一般", "SettlementPrice": "123",
+            })
+    provider = TaifexDerivativesChipAdapter(dataset=SSF, max_records=5000)
+    call = scheduled(provider, SSF, payload, codes=codes)
+    call["fetch"]["max_records"] = cap
+    return call
+
+
+def test_ssf_rejects_partial_snapshot_before_storage():
+    with pytest.raises(SourceEvidenceError, match="max_records"):
+        execute_provider_owned_adapter(**ssf_call(21, 100))
+
+
+@pytest.mark.parametrize("count", [20, 21])
+def test_ssf_complete_snapshot(tmp_path, count):
+    size = count * 5
+    records = write_and_check(tmp_path, ssf_call(count, size), DELAYED, size)
+    ids = {r.metadata["normalized_row"]["contract_id"] for r in records}
+    assert len(ids) == size
+    assert all(set(r.metadata["normalized_row"]["snapshot_contract_ids"]) == ids for r in records)
+
+
+@pytest.mark.parametrize("layer", ["adapter_config", "request", "job"])
+def test_ssf_tightest_cap_wins_even_if_overridden(layer):
+    call = ssf_call(21, 5000)
+    job = call["job_parameters"]
+    job.update(max_records=5000, _effective_max_records=5000)
+    config = job if layer == "job" else call["fetch"][layer]
+    config["max_records"] = 100
+    with pytest.raises(SourceEvidenceError, match="refusing to truncate"):
+        execute_provider_owned_adapter(**call)
+
+
+@pytest.mark.parametrize("bad", [None, 0, False, True, -1, 100.5, "unknown", ""])
+@pytest.mark.parametrize("layer", ["fetch", "adapter_config", "request", "job"])
+def test_invalid_limit_rejected_before_fetch(layer, bad):
+    call = ssf_call(1, 5000)
+    fetch = call["fetch"]
+    del fetch["request"]["payload"]
+    layers = {"fetch": fetch, "job": call["job_parameters"], **fetch}
+    layers[layer]["max_records"] = bad
+    with pytest.raises(SourceEvidenceError, match="max_records"):
+        execute_provider_owned_adapter(**call)
+
+
+def test_ssf_honors_default_bound_and_retains_absences_after_exact_fit():
+    call = ssf_call(21, 5000)
+    fetch = call["fetch"]
+    del fetch["max_records"], fetch["adapter_config"]["max_records"]
+    with pytest.raises(SourceEvidenceError, match="max_records"):
+        execute_provider_owned_adapter(**call)
+    # The last family is absent in the margin table. Even when exactly 100
+    # records fit, scanning must continue to collect this absence.
+    absent = fetch["request"]["payload"]["SingleStockFuturesMargining"].pop()
+    records = execute_provider_owned_adapter(**call)
+    assert len(records) == 100
+    assert records[0].metadata["normalized_row"]["snapshot_absent_contracts"] == [absent["Contract"]]
+
+
+def test_ssf_empty_scope_snapshot_is_one_dated_tombstone():
+    call = ssf_call(2, 1)
+    call["fetch"]["request"]["payload"]["SingleStockFuturesMargining"].clear()
+    record, = execute_provider_owned_adapter(**call)
+    row = record.metadata["normalized_row"]
+    assert row["tombstone"] is True
+    assert row["snapshot_contract_ids"] == []
+    assert row["snapshot_scope"] == ["2000", "2001"]
+    assert row["date"] == record.metadata["date"] == DELAYED
+    assert "as_of_date" not in record.metadata
+
+
+@pytest.mark.parametrize("invalid", [None, "20261232", TARGET])
+def test_ssf_missing_invalid_or_mixed_market_dates_fail(invalid):
+    call = ssf_call(1, 5)
+    call["fetch"]["request"]["payload"]["DailyMarketReportFut"][-1]["Date"] = invalid
+    with pytest.raises(SourceEvidenceError):
+        execute_provider_owned_adapter(**call)
+
+
+@pytest.mark.parametrize("row", [
+    {}, {"Date": "20261232"}, {"Date": "bad20261223"}, {"Date": False},
+    {"Date": DELAYED, "trade_date": TARGET}, {"Date": "1151223", "日期": "1151224"},
+])
+def test_institutional_missing_or_conflicting_date_is_not_supplied_by_job(row):
+    payload = [{"Date": DELAYED, "Code": "1000"}, {"Code": "1001", **row}]
+    call = scheduled(chip_profile_provider(FLOW), "tw_institutional_flow", payload, venues=["TPEx"])
+    call["job_parameters"].update(date=TARGET, trade_date=TARGET)
+    with pytest.raises(SourceEvidenceError):
+        execute_provider_owned_adapter(**call)
+
+
+def test_full_market_header_date_and_effective_cap(tmp_path):
+    payload = {"date": "115/12/23", "data": [{"Code": "1000"}, {"Code": "1001"}]}
+    call = scheduled(chip_profile_provider(FLOW), "tw_institutional_flow", payload, venues=["TPEx"])
+    call["fetch"]["max_records"] = 1
+    with pytest.raises(SourceEvidenceError, match="max_records"):
+        execute_provider_owned_adapter(**call)
+    call["fetch"]["max_records"] = 2
+    write_and_check(tmp_path, call, DELAYED, 2)
+    payload["data"][0]["Date"] = TARGET
+    with pytest.raises(SourceEvidenceError):
+        execute_provider_owned_adapter(**call)
+
+
+@pytest.mark.parametrize("venue", ["TWSE", "TPEx"])
+def test_margin_chain_requires_comparable_previous_balances_and_overlap(tmp_path, monkeypatch, venue):
+    pin_clock(monkeypatch, "2026-12-26T08:25:00+08:00")
+    provider = chip_profile_provider(f"tw-official-{venue.lower()}-margin-balances")
+    payload = [{"Code": "2330", "Date": DELAYED, "融資今日餘額": "100", "融券今日餘額": "20"}]
+    call = scheduled(provider, "tw_margin_short_balance", payload, venues=[venue])
+    write_and_check(tmp_path, call, DELAYED, 1)
+    for row in ({"Code": "2330"}, {"Code": "2317", "融資前日餘額": "100", "融券前日餘額": "20"}):
+        payload[0] = row
+        with pytest.raises(SourceEvidenceError):
+            execute_provider_owned_adapter(**call)
+    payload[0] = {"Code": "2330", "融資前日餘額": "100", "融券前日餘額": "20"}
+    record, = write_and_check(tmp_path, call, TARGET, 1)
+    assert record.metadata["normalized_row"]["session_chain"]["status"] == "chain_verified"
+
+
+@pytest.mark.parametrize("dataset", [
+    "tw_margin_short_balance", "tw_securities_lending", "tw_day_trading", "tw_institutional_flow",
+])
+def test_unprofiled_official_chip_does_not_borrow_job_date(dataset):
+    provider = taiwan_official.TaiwanOfficialMarketDatasetAdapter()
+    payload = [{"Code": "2330"}]
+    call = scheduled(provider, dataset, payload, venues=["TPEx"])
+    with pytest.raises(SourceEvidenceError):
+        execute_provider_owned_adapter(**call)
+    payload[0]["Date"] = DELAYED
+    record, = execute_provider_owned_adapter(**call)
+    assert record.metadata["date"] == DELAYED
+    assert "as_of_date" not in record.metadata
+
+
+@pytest.mark.parametrize(("connector", "contract"), [
+    ("tw-taifex-institutional-positions", "TX"),
+    ("tw-taifex-put-call", "TXO"),
+    ("tw-taifex-tx-daily", "TX"),
+])
+def test_taifex_profile_dates_and_overflow(tmp_path, connector, contract):
+    provider = chip_profile_provider(connector)
+    row = {
+        "Date": DELAYED, "Contract": contract, "TradingSession": "一般",
+        "ContractMonth(Week)": "202701", "Volume": "20", "OpenInterest": "30",
+        "Open": "1", "High": "2", "Low": "1", "Last": "1", "SettlementPrice": "1",
+    }
+    payload = [row]
+    call = scheduled(provider, provider.dataset, payload)
+    call["fetch"]["max_records"] = 1
+    write_and_check(tmp_path, call, DELAYED, 1)
+    payload.append({**row, "ContractMonth(Week)": "202702"})
+    with pytest.raises(SourceEvidenceError, match="max_records"):
+        execute_provider_owned_adapter(**call)
+    payload.pop()
+    del row["Date"]
+    with pytest.raises(SourceEvidenceError):
+        execute_provider_owned_adapter(**call)
+
+
+def test_put_call_multiple_sessions_are_partitioned_individually(tmp_path):
+    provider = chip_profile_provider("tw-taifex-put-call")
+    payload = [{"Date": DELAYED}, {"Date": TARGET}]
+    call = scheduled(provider, provider.dataset, payload)
+    records = execute_provider_owned_adapter(**call)
+    manifest = MarketDataStorageWriter(tmp_path).write_run(
+        result=SimpleNamespace(records=records, run=SimpleNamespace(ingest_run_id="multi")),
+        connector=call["connector"],
+    )
+    for refs in (manifest.raw_refs, manifest.normalized_refs):
+        assert {(ref["date"], ref["row_count"]) for ref in refs} == {(DELAYED, 1), (TARGET, 1)}
+    payload[0]["event_time"] = f"{TARGET}T00:00:00Z"
+    with pytest.raises(SourceEvidenceError, match="event_time"):
+        execute_provider_owned_adapter(**call)
+
+
+def test_weekly_tdcc_keeps_its_bounded_sample_and_provider_date():
+    provider = taiwan_official.TdccShareholdingDistributionAdapter(max_records=1)
+    payload = [{"Code": "2330", "Date": DELAYED}, {"Code": "2317", "Date": TARGET}]
+    call = scheduled(provider, "tdcc_shareholding_distribution", payload)
+    record, = execute_provider_owned_adapter(**call)
+    assert record.metadata["date"] == DELAYED
+    assert "as_of_date" not in record.metadata
+
+
+@pytest.mark.parametrize("ssf", [False, True], ids=["PutCallRatio", "SSF"])
+def test_request_ceiling_with_frontier_retry(tmp_path, monkeypatch, ssf):
+    if ssf:
+        call = ssf_call(1, 5)
+    else:
+        provider = chip_profile_provider("tw-taifex-put-call")
+        call = scheduled(provider, provider.dataset, [])
+    payload = call["fetch"]["request"].pop("payload")
+    attempts = Counter()
+
+    def offline(request, **kwargs):
+        name = request.full_url.rsplit("/", 1)[-1]
+        attempts[name] += 1
+        # Each preceding endpoint succeeds only on its last attempt.
+        # The last endpoint exhausts all attempts in both frontier claims.
+        if name in {"stockLists", "PutCallRatio"} or attempts[name] % 3:
+            raise TimeoutError("offline transient read failure")
+        return io.BytesIO(json.dumps(payload[name]).encode())
+
+    monkeypatch.setattr(taiwan_official, "open_external_url", offline)
+    monkeypatch.setattr(taiwan_official.time, "sleep", lambda _: None)
+    store = JsonlIngestScheduleStore(tmp_path / "schedule.jsonl")
+    item = store.enqueue_frontier(connector_id=call["connector"].connector_id, job_parameters=call["job_parameters"])
+    for status in ("retry", "failed"):
+        claimed = store.claim_frontier(item.frontier_id)
+        call["job_parameters"] = claimed.job_parameters
+        with pytest.raises(SourceEvidenceError, match="failed after 3 attempts") as error:
+            execute_provider_owned_adapter(**call)
+        item = store.fail_frontier(item.frontier_id, error=str(error.value), backoff_seconds=0)
+        assert item.status == status
+    assert len(attempts) == (5 if ssf else 1)
+    assert set(attempts.values()) == {6}
+
+
+def test_dateless_margin_needs_calendar_and_cannot_verify_null_against_null(tmp_path, monkeypatch):
+    provider = chip_profile_provider("tw-official-twse-margin-balances")
+    payload = [{"Code": "2330"}]
+    call = scheduled(provider, "tw_margin_short_balance", payload, venues=["TWSE"])
+    pin_clock(monkeypatch, "2040-12-25T08:25:00+08:00")
+    with pytest.raises(SourceEvidenceError):
+        execute_provider_owned_adapter(**call)
+    pin_clock(monkeypatch, "2026-12-24T08:25:00+08:00")
+    write_and_check(tmp_path, call, DELAYED, 1)
+    pin_clock(monkeypatch, "2026-12-25T08:25:00+08:00")
+    with pytest.raises(SourceEvidenceError):
+        execute_provider_owned_adapter(**call)
+
+
+@pytest.mark.parametrize(("instant", "session"), [
+    ("2026-12-25T06:49:00+08:00", DELAYED),
+    ("2026-12-25T06:50:00+08:00", TARGET),
+    ("2026-12-26T08:25:00+08:00", TARGET),
+])
+def test_taifex_publication_boundary_and_source_partition(tmp_path, monkeypatch, instant, session):
+    from services.source_ingestion.chip_publication_schedule import governed_chip_session_day, latest_published_chip_session
+
+    pin_clock(monkeypatch, instant)
+    provider = chip_profile_provider("tw-taifex-put-call")
+    expected = latest_published_chip_session(
+        provider.connector_id, datetime.fromisoformat(instant), is_session_day=governed_chip_session_day,
+    )
+    assert expected.isoformat() == session
+    call = scheduled(provider, provider.dataset, [{"Date": session}])
+    write_and_check(tmp_path, call, session, 1)
