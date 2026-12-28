@@ -865,7 +865,7 @@ class CollectorRunner:
             fetcher.transport = _DailyQuotaTransport(fetcher.transport, reserve_request)
         try:
             items = collector.collect_volume_components(
-                dates=days, symbols_filter=symbols, fetched_at=finished_iso)
+                dates=days, symbols_filter=symbols, fetched_at=finished_iso, clock=clock_now)
         except FetchAccessBlockedError as blocked:
             # Not cut to whole seconds: the refusal keeps its own day and its full Retry-After.
             refused = clock_now().astimezone(timezone.utc).isoformat().replace("+00:00", "Z")
@@ -878,6 +878,8 @@ class CollectorRunner:
             raise
         if not items:
             raise VolumeComponentsEmptyError(f"no volume component rows for {symbols} on {days}")
+        # The run is finished once its last response is in, however late after the tick that is.
+        finished_iso = utc_iso(clock_now())
         raw_by_date, shared, loose_raw_sizes = measure_component_bundle_bytes(
             policy=policy,
             collector_version=self.config.collector_version,
@@ -1514,7 +1516,11 @@ def parse_volume_component_symbols(tokens: Iterable[str]) -> tuple[list[str], st
 
 
 def load_volume_component_symbols(root: Path) -> tuple[list[str], str | None]:
-    """(symbols, problem) from the host's list: comma or whitespace separated, first 200 TWSE kept."""
+    """(symbols, problem) from the host's list: comma or whitespace separated.
+
+    The first 200 distinct entries of any venue are the capture range, as the 1-minute capture and
+    the Pantheon filter count it; the TWSE symbols among them are returned.
+    """
     path = root / VOLUME_COMPONENTS_SYMBOLS_FILE
     try:
         with path.open("rb") as handle:
@@ -1526,10 +1532,10 @@ def load_volume_component_symbols(root: Path) -> tuple[list[str], str | None]:
         return [], "invalid_symbol_list"
     if len(data) > VOLUME_COMPONENTS_SYMBOLS_MAX_BYTES:
         return [], "invalid_symbol_list"
-    codes, problem = parse_volume_component_symbols(re.split(r"[\s,]+", text.strip()))
-    if problem is not None:
-        return [], problem
-    return codes[:VOLUME_COMPONENTS_MAX_SYMBOLS], None
+    tokens = list(dict.fromkeys(token for token in re.split(r"[\s,]+", text.strip()) if token))
+    if parse_volume_component_symbols(tokens)[1] == "invalid_symbol_list":
+        return [], "invalid_symbol_list"  # anywhere in the list, as the Pantheon filter judges it
+    return parse_volume_component_symbols(tokens[:VOLUME_COMPONENTS_MAX_SYMBOLS])
 
 
 def _verify_daily_component_bundle(

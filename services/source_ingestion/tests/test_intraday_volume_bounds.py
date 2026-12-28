@@ -554,6 +554,58 @@ def _publish_price_again(host: Path) -> None:
     _host_status(host, last_run_id=PRICE_RUN + "-later", last_run_at="2026-12-22T10:30:00Z")
 
 
+@pytest.mark.parametrize("field", ["volume", "symbol", "response_sha256", "fields", "source_rows"])
+def test_a_raw_record_lacking_a_field_is_refused_on_both_sides(tmp_path, monkeypatch, field):
+    root, host, adapter, cursor = _setup_after_price(tmp_path, monkeypatch)
+    items = _items()
+    (index,) = [i for i, item in enumerate(items) if item.item_id.endswith("-2330-block")]
+    record = json.loads(items[index].raw_bytes)
+    del record[field]
+    items[index] = replace(items[index], raw_bytes=json.dumps(record, ensure_ascii=False).encode("utf-8"))
+    _publish_components(host, items, run_id=LATER)
+    _publish_price_again(host)
+    (bad,) = [p for p in (host / "bundles").rglob(LATER) if p.is_dir()]
+    collector = _collector_modules()[0]
+
+    with pytest.raises(collector.BundleIntegrityError, match="required fields"):
+        collector.verify_component_bundle_directory(bad)
+    # The earlier sound bundle is left out so only the damaged one can deliver component rows.
+    index_path = host / "bundles" / "index.json"
+    listed = json.loads(index_path.read_text(encoding="utf-8"))
+    listed["bundles"] = [e for e in listed["bundles"]
+                         if not e["run_id"].startswith("volume-components-") or e["run_id"] == LATER]
+    index_path.write_text(json.dumps(listed), encoding="utf-8")
+
+    result = _deliver(adapter, root, cursor=cursor, run="components-1")
+
+    assert [r for r in result.records if r.metadata["dataset"] == "tw_price_daily"]  # the price goes on
+    assert not _stored(root) and not _cache_dirs(root)
+    assert bad.is_dir() and result.observed["health_state"] == "degraded"
+    assert any("collector_volume_components_unreadable" in r for r in result.observed["reasons"])
+
+
+@pytest.mark.parametrize("cadence", [0, 1800])
+@pytest.mark.parametrize("later_price", [False, True])
+def test_a_busy_components_store_does_not_hold_back_prices(tmp_path, monkeypatch, cadence, later_price):
+    root, host, adapter, cursor = _setup_after_price(tmp_path, monkeypatch)
+    adapter = replace(adapter, cadence_seconds=cadence)
+    if later_price:
+        _publish_price_again(host)
+
+    with collector_bundle.lock_volume_components(root):
+        first = _deliver(adapter, root, cursor=cursor, run="busy-1")
+        second = _deliver(adapter, root, cursor=first.next_cursor, run="busy-2")
+        assert not _stored(root) and not _cache_dirs(root)
+
+    assert bool(first.records) == later_price
+    assert not later_price or first.next_cursor.endswith("-later")
+    assert not second.records and second.no_new_data  # the scheduler's criterion for an empty pull
+    for result in (first, second):
+        assert "collector_volume_components_store_busy:1" in result.observed["reasons"]
+    caught_up = _deliver(adapter, root, cursor=second.next_cursor, run="free")
+    assert len(caught_up.records) == 8 and _stored(root) == _expected("0050", "2330")
+
+
 # ---- consumed bundles are read again within one bounded budget -------------------------------------
 
 

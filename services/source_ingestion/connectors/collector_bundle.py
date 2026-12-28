@@ -266,6 +266,11 @@ def collector_host() -> str:
 
 # Proof columns a volume-component raw record carries and its items.jsonl row does not.
 _COMPONENT_RAW_ONLY_KEYS = frozenset({"fields", "source_rows", "report_total_row"})
+# What every raw volume component record states, and its row repeats.
+_COMPONENT_CONSISTENCY_KEYS = (
+    "dataset", "symbol", "date", "trade_date", "exchange", "market", "category",
+    "volume", "unit", "upstream_endpoint", "api_endpoint", "response_sha256",
+)
 
 
 def compute_bundle_sha256(content_hashes: Sequence[str]) -> str:
@@ -825,6 +830,10 @@ def lock_volume_components(root: Path) -> Any:
         handle.close()
         return None
     return handle
+
+
+class _ComponentsStoreBusy(Exception):
+    """Another writer holds the components store; this pull goes on without the components bundles."""
 
 
 class _ComponentsHold:
@@ -1570,10 +1579,6 @@ def _component_run_id(name: str) -> str | None:
 _COMPONENT_RUN_CACHE_GRACE_NS = 50_000_000  # 50 ms guard against same-tick, same-size overwrites
 _COMPONENT_SHA256_RE = re.compile(r"[0-9a-f]{64}")
 _COMPONENT_SYMBOL_RE = re.compile(r"[0-9A-Z]{4,6}")
-_COMPONENT_CONSISTENCY_KEYS = (
-    "dataset", "symbol", "date", "trade_date", "exchange", "market", "category",
-    "volume", "unit", "upstream_endpoint", "api_endpoint", "response_sha256",
-)
 
 
 def _validated_component_meta(
@@ -2541,9 +2546,12 @@ def _verify_raw_window(transport: BundleTransport, bundle: VerifiedBundle, *,
         row = component_rows.get(item_id)
         if row is not None:
             record, absent = _loads(data, f"raw record of {item_id}"), object()
-            if (not isinstance(record, dict) or row.get("url") != item.get("url") or any(
-                    row.get(key, absent) != value
-                    for key, value in record.items() if key not in _COMPONENT_RAW_ONLY_KEYS)):
+            if (not isinstance(record, dict) or row.get("url") != item.get("url")
+                    or any(type(record.get(key)) is not (int if key == "volume" else str)
+                           for key in _COMPONENT_CONSISTENCY_KEYS)
+                    or not all(isinstance(record.get(key), list) for key in _COMPONENT_RAW_ONLY_KEYS)
+                    or any(type(row.get(key, absent)) is not type(value) or row.get(key, absent) != value
+                           for key, value in record.items() if key not in _COMPONENT_RAW_ONLY_KEYS)):
                 raise SourceEvidenceError(f"collector bundle row differs from its raw response: {item_id}")
         return actual, data
 
@@ -3499,26 +3507,43 @@ class CollectorBundleAdapter:
         if malformed_component_entries and not source_entries:
             raise malformed_component_entries[0][1]
         pending.sort(key=lambda t: t[1])
-        hold = _ComponentsHold()
+        def run(pending, source_entries, store_busy: int = 0) -> CollectorPullResult:
+            hold = _ComponentsHold()
+            try:
+                return self._pull_ordered_with_hold(
+                    transport=transport,
+                    priority_state=priority_state,
+                    entries=entries,
+                    cursor=cursor,
+                    base_cursor=base_cursor,
+                    partial_skip=partial_skip,
+                    partial_cursor=partial_cursor,
+                    pending=pending,
+                    source_entries=source_entries,
+                    trace_id=trace_id,
+                    max_records=max_records,
+                    hold=hold,
+                    malformed_component_entries=[e for e, _ in malformed_component_entries],
+                    store_busy=store_busy,
+                )
+            except BaseException:
+                hold.close()
+                raise
+
         try:
-            return self._pull_ordered_with_hold(
-                transport=transport,
-                priority_state=priority_state,
-                entries=entries,
-                cursor=cursor,
-                base_cursor=base_cursor,
-                partial_skip=partial_skip,
-                partial_cursor=partial_cursor,
-                pending=pending,
-                source_entries=source_entries,
-                trace_id=trace_id,
-                max_records=max_records,
-                hold=hold,
-                malformed_component_entries=[e for e, _ in malformed_component_entries],
-            )
-        except BaseException:
-            hold.close()
-            raise
+            return run(pending, source_entries)
+        except _ComponentsStoreBusy:
+            # Prices do not wait for the components store. Nothing of a components bundle is read into
+            # this pull, written or acknowledged: one the price cursor passes stays without a receipt,
+            # so a later pull that gets the lock stores it.
+            def is_component(entry: Mapping[str, Any]) -> bool:
+                return _is_component_run_id_candidate(_raw_run_id(entry))
+
+            waiting = {key for _, key, entry in pending if is_component(entry)}
+            waiting |= self._unstored_components(source_entries, base_cursor)
+            return run([p for p in pending if not is_component(p[2])],
+                       [p for p in source_entries if not is_component(p[1])],
+                       store_busy=max(len(waiting), 1))
 
     def _unstored_components(
         self, source_entries: Sequence[tuple[str, Mapping[str, Any]]], base_cursor: str | None,
@@ -4061,6 +4086,7 @@ class CollectorBundleAdapter:
         max_records: int | None,
         hold: _ComponentsHold,
         malformed_component_entries: Sequence[Mapping[str, Any]] = (),
+        store_busy: int = 0,
     ) -> CollectorPullResult:
         replay = False
         if not pending and source_entries and self._owns_components():
@@ -4527,12 +4553,17 @@ class CollectorBundleAdapter:
             b.cursor for b in stored_bundles
             if self._raw_bundle_path(b).is_dir() and not self._component_cache_intact(b, complete=True)
         }
+        if store_busy and not verified and not any(key <= (base_cursor or "") for key, _ in source_entries):
+            complete = False  # only components wait: nothing was proven
         if replay:
             next_cursor = cursor  # a replay never moves the cursor backwards
         latest_key, latest_entry = max(source_entries, key=lambda pair: pair[0]) if source_entries else (None, None)
         boundary = (verified[-1] if verified and verified[-1].cursor == latest_key
                     and latest_key not in rejected_keys else None)
-        if not records and not derived_records and not verified and cursor == latest_key and cursor and not partial_cursor:
+        # With the components left out, the cursor may already stand on one, past the newest price run.
+        at_latest = cursor == latest_key or bool(store_busy and latest_key and str(base_cursor or "") >= latest_key)
+        if not records and not derived_records and not verified and at_latest and cursor and (
+                not partial_cursor or store_busy):
             # The cache alone cannot acknowledge a configured delivery; the
             # persistence owner must also have committed this exact boundary.
             try:
@@ -4692,15 +4723,16 @@ class CollectorBundleAdapter:
                       else "collector_rejection_deadline_continuation" if unverified_pending
                       else "collector_rejection_output_cap_continuation")
             observed = {**observed, "continuation_pending": True, "reasons": (*observed["reasons"], reason)}
-        if not records and not derived_records and not verified and source_entries and cursor and not partial_cursor:
+        if not records and not derived_records and not verified and source_entries and cursor and (
+                not partial_cursor or store_busy):
             # Revalidate the exact consumed boundary over the guarded transport. No raw
             # rows are fetched here: the acknowledged cursor represents their previous
             # consumption; manifest hashes and item coverage are verified again.
-            if cursor == latest_key and boundary is not None:
+            if at_latest and boundary is not None:
                 if boundary.status == "paused":
                     paused.append(f"{boundary.run_id}:{boundary.manifest.get('paused_reason') or 'paused'}")
                 no_new_data = (
-                    boundary.status == "complete" and boundary.cursor == cursor and complete
+                    boundary.status == "complete" and (boundary.cursor == cursor or bool(store_busy)) and complete
                     and base_healthy and not unreadable and not stuck and not queue_damaged
                     and not symbol_list_degraded
                     and host_run is not None
@@ -4714,6 +4746,9 @@ class CollectorBundleAdapter:
         if paused:
             observed = {**observed, "health_state": "degraded",
                         "reasons": (*observed["reasons"], *(f"collector_bundle_paused:{r}" for r in paused))}
+        if store_busy:
+            observed = {**observed, "health_state": "degraded", "reasons": (
+                *observed["reasons"], f"collector_volume_components_store_busy:{store_busy}")}
         if symbol_list_degraded:
             reason_tag = f"intraday_symbol_list_{sym_status}:{VOLUME_COMPONENT_SYMBOLS_ENV}"
             if not any(reason_tag in r for r in observed["reasons"]):
@@ -6560,7 +6595,7 @@ class CollectorBundleAdapter:
         if hold.lock is None:
             hold.lock = lock_volume_components(self._raw_root())
             if hold.lock is None:
-                return self._paused_components(bundle, "volume_components_store_busy")
+                raise _ComponentsStoreBusy()
             restore_component_leftovers(self._raw_root())  # before any row is judged against what is stored
         cache = self._raw_bundle_path(bundle)
         if cache.with_name(VOLUME_COMPONENTS_PRUNING_PREFIX + cache.name).exists():

@@ -955,6 +955,11 @@ def pack_bundles(
 
 # Proof columns a volume-component raw record carries and its items.jsonl row does not.
 _RAW_ONLY_KEYS = frozenset({"fields", "source_rows", "report_total_row"})
+# What every raw volume component record states, and its row repeats.
+_COMPONENT_RECORD_KEYS = frozenset({
+    "dataset", "symbol", "date", "trade_date", "exchange", "market", "category",
+    "volume", "unit", "upstream_endpoint", "api_endpoint", "response_sha256",
+})
 
 
 @dataclass
@@ -1253,8 +1258,11 @@ def verify_component_bundle_directory(
                     or _COMPONENT_SHA256_RE.fullmatch(row["response_sha256"]) is None
                 ):
                     raise BundleIntegrityError(f"invalid volume component provenance for {item_id}")
+                if not (_COMPONENT_RECORD_KEYS <= record.keys()
+                        and all(isinstance(record.get(key), list) for key in _RAW_ONLY_KEYS)):
+                    raise BundleIntegrityError(f"raw record lacks required fields: {item_id}")
                 if any(
-                    key not in row or row[key] != value
+                    key not in row or type(row[key]) is not type(value) or row[key] != value
                     for key, value in record.items()
                     if key not in _RAW_ONLY_KEYS
                 ):

@@ -17,6 +17,7 @@ from pathlib import Path
 import pytest
 
 from collector_stack import cli, runner as runner_module
+from services.source_ingestion.connectors import collector_bundle
 from collector_stack.bundle import BundleWriter, pack_bundles, prune_bundles, verify_bundle_directory
 from collector_stack.config import CollectorConfigError
 from collector_stack.fetchers import FetchAccessBlockedError, FixtureTransport
@@ -123,7 +124,7 @@ def test_the_list_is_deduplicated_and_capped_at_200(tmp_path, test_hasher):
     codes = [str(1000 + n) for n in range(250)]
     list_symbols(tmp_path, ",".join(["2330.TWSE", "2330", *codes]))
     symbols, problem = load_volume_component_symbols(tmp_path)
-    assert problem is None and symbols == ["2330", *codes[:199]]
+    assert problem is None and symbols == ["2330", *codes[:198]]  # both spellings of 2330 take a place
 
     transport = transport_with()
     runner = make_runner(tmp_path / "host", transport, test_hasher)
@@ -1097,8 +1098,26 @@ def test_mixed_market_list_keeps_twse_only_and_caps_at_200_twse(tmp_path, test_h
     list_symbols(cap_host, ",".join([*tpex_codes, *twse_codes]))
     capped, problem = load_volume_component_symbols(cap_host)
     assert problem is None
-    assert len(capped) == 200
-    assert capped == [f"{3000 + n}" for n in range(200)]
+    assert capped == [f"{3000 + n}" for n in range(180)]  # the 20 TPEx entries are inside the first 200
+
+
+@pytest.mark.parametrize("listed", [
+    [*(f"{3000 + n}.TPEX" for n in range(200)), "2330.TWSE"],  # the only TWSE symbol is the 201st entry
+    [*(f"{3000 + n}.TPEX" for n in range(199)), "2330.TWSE", "0050.TWSE"],
+    ["2330", "2330.TWSE", "2330.TW", *(str(1000 + n) for n in range(196)), "2330", "0050.TWO", "0050"],
+])
+def test_the_collector_and_the_pantheon_filter_cut_the_list_at_the_same_entry(tmp_path, test_hasher,
+                                                                             monkeypatch, listed):
+    host, transport, runner = setup(tmp_path, test_hasher, symbols=",".join(listed))
+    monkeypatch.setenv("SOURCE_INGEST_ACTIVE_PAPER_SYMBOLS", ",".join(listed))
+    consumed, status = collector_bundle._parse_intraday_symbol_list()
+    symbols, problem = load_volume_component_symbols(host)
+
+    assert sorted(symbols) == list(consumed)
+    assert (problem is None) == (status == "ok")
+    if status == "no_twse":
+        assert capture(runner, "18:00") == "not_configured"
+        assert transport.calls == [] and bundle_dirs(host) == []
 
 
 @pytest.mark.usefixtures("frozen_clock")
@@ -2301,7 +2320,8 @@ def test_a_manual_run_without_times_stays_ordered_across_a_lock_wait(tmp_path, t
     monkeypatch.setattr(runner_module, "_volume_components_lock", slow_lock)
     outcome = runner.run_volume_components(run_id="volume-components-manual", dates=[DAY], symbols_filter=SYMBOLS)
     manifest = outcome.bundle.manifest
-    assert manifest["started_at"] == manifest["finished_at"] == "2026-12-22T15:59:59Z"
+    assert manifest["started_at"] == "2026-12-22T15:59:59Z"
+    assert manifest["finished_at"] == "2026-12-22T16:00:00Z"  # after the responses, which follow the wait
     runner_module.verify_component_bundle_directory(outcome.bundle.bundle_dir)
     assert index(host) == ["volume-components-manual"]
 
@@ -2609,3 +2629,30 @@ def test_a_replayed_tick_of_an_earlier_day_keeps_the_price_cooldown_and_host_sta
     assert len(calls) == 1 and (tmp_path / "status.json").read_bytes() == published
     assert tick("2026-12-23") == "retry:late_cooldown"
     assert len(calls) == 1
+
+
+@pytest.mark.parametrize("manual", [False, True])
+def test_rows_are_dated_when_their_response_arrived(tmp_path, test_hasher, monkeypatch, manual):
+    host, transport, runner = setup(tmp_path, test_hasher)
+    passed = [0.0]
+    monkeypatch.setattr(time, "monotonic", lambda: passed[0])
+    send = transport.request
+
+    def slow_send(*args, **kwargs):
+        passed[0] += 7.0
+        return send(*args, **kwargs)
+
+    monkeypatch.setattr(transport, "request", slow_send)
+    if manual:
+        runner.run_volume_components(run_id="volume-components-manual", dates=[DAY], symbols_filter=SYMBOLS,
+                                     started_at=at("18:00"), finished_at=at("18:00"))
+    else:
+        assert capture(runner, "18:00") == "captured"
+
+    (bundle,) = bundle_dirs(host)
+    rows = [json.loads(line) for line in (bundle / "items.jsonl").read_text(encoding="utf-8").splitlines()]
+    assert sorted({r["fetched_at"] for r in rows}) == [f"2026-12-22T10:00:{s:02d}Z" for s in (7, 14, 21, 28)]
+    manifest = json.loads((bundle / "manifest.json").read_text(encoding="utf-8"))
+    assert manifest["finished_at"] == "2026-12-22T10:00:28Z"
+    assert manifest["started_at"] == "2026-12-22T10:00:00Z"
+    runner_module.verify_component_bundle_directory(bundle)
