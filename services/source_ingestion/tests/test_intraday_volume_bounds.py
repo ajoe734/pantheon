@@ -3314,3 +3314,42 @@ def test_a_repaired_bundle_is_verified_afresh_and_replayed_once(tmp_path, monkey
     replayed = _deliver(adapter, root, cursor=cursor, run="repaired")
     assert len(replayed.records) == 8 and _stored(root) == _expected("0050", "2330")
     assert not _deliver(adapter, root, cursor=replayed.next_cursor, run="settled").records
+
+
+@pytest.mark.parametrize("prefix", ["", "."])
+def test_an_unlistable_root_admits_no_queue_write_and_keeps_the_queue(tmp_path, monkeypatch, prefix):
+    if os.geteuid() == 0:
+        pytest.skip("root lists every directory")
+    root, _, adapter = _setup(tmp_path, monkeypatch)
+    old, new = (f"2026-12-22T10:00:00Z#volume-components-{name}" for name in ("old", "new"))
+    assert adapter._defer_components(old) is True
+    queue = adapter._deferred_components_path()
+    if prefix:  # a stopped write leaves the temporary name; it is counted the same way
+        queue = queue.rename(queue.with_name(f".{queue.name}.tmp"))
+    kept = queue.read_bytes()
+    monkeypatch.setattr(collector_bundle, "VOLUME_COMPONENTS_MAX_BYTES", 2 * len(kept))
+    mode = root.stat().st_mode
+    root.chmod(0o311)
+    try:
+        with pytest.raises(OSError):
+            collector_bundle.volume_components_usage(root)
+        assert adapter._defer_components(new) is False
+        assert queue.read_bytes() == kept
+    finally:
+        root.chmod(mode)
+
+
+def test_price_rows_flow_while_the_market_data_root_cannot_be_listed(tmp_path, monkeypatch):
+    if os.geteuid() == 0:
+        pytest.skip("root lists every directory")
+    root, host, adapter, cursor = _setup_after_price(tmp_path, monkeypatch)
+    mode = root.stat().st_mode
+    root.chmod(0o311)
+    try:
+        result = _deliver(adapter, root, cursor=cursor, run="components-1")
+    finally:
+        root.chmod(mode)
+    assert not list(root.glob("volume-components-deferred-*"))
+    assert not _stored(root)
+    later = _deliver(adapter, root, cursor=result.next_cursor, run="components-2")
+    assert _stored(root) == _expected("0050", "2330")

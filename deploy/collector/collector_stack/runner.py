@@ -212,16 +212,23 @@ def _pack_archive_peak_bytes(loose_sizes: Sequence[tuple[str, int]]) -> int:
     return raw_total + index_bytes + deflate_overhead + zip_overhead
 
 
-def _volume_components_date_usage(root: Path) -> tuple[dict[str, int], dict[str, int]]:
+def _volume_components_date_usage(
+    root: Path, requested: Iterable[str] = ()
+) -> tuple[dict[str, int], dict[str, int]]:
     """(stored bytes, extra packing peak bytes) per trade date, leftovers of stopped runs included.
 
     A loose raw file named for one date counts for that date only. Every other byte of a bundle (rows,
     manifest, archive, interrupted copies) counts in full for each date the bundle holds. Because
     ``pack_bundles`` holds one lock and overwrites ``.raw.zip.partial`` in place, the extra peak on a
     date is the largest ``max(0, archive_upper_bound - existing_partial)`` among its unpacked bundles.
+
+    A bundle whose manifest cannot be read in full may hold any date: the bytes no file name assigns, and
+    its packing peak, count against every ``requested`` date and every other known date.
     """
     totals: dict[str, int] = {}
     pack_peaks: dict[str, int] = {}
+    unknown = unknown_peak = 0
+    unknown_days: set[str] = set()  # fetch dates of those bundles, listed even with no other bytes
     for bundle_dir in _volume_components_bundle_dirs(root):
         sizes: dict[Path, int] = {}
         for directory, _dirs, names in os.walk(bundle_dir, onerror=_raise_walk_error):
@@ -229,6 +236,7 @@ def _volume_components_date_usage(root: Path) -> tuple[dict[str, int], dict[str,
                 sizes[Path(directory, name)] = os.lstat(os.path.join(directory, name)).st_size
         owners = {path: {found.group(0)} for path in sizes if (found := _DATE_RE.search(path.name))}
         days: set[str] = set()
+        proven = False
         try:
             for item in json.loads((bundle_dir / "manifest.json").read_text(encoding="utf-8"))["items"]:
                 day = _DATE_RE.search(str(item["item_id"])).group(0)
@@ -236,8 +244,9 @@ def _volume_components_date_usage(root: Path) -> tuple[dict[str, int], dict[str,
                 raw = bundle_dir / str(item["raw_path"])
                 if raw in sizes:  # raw files are content addressed; the manifest says whose they are
                     owners.setdefault(raw, set()).add(day)
-        except (OSError, ValueError, KeyError, TypeError, AttributeError):
-            pass
+            proven = bool(days)
+        except (OSError, ValueError, KeyError, TypeError, AttributeError) as exc:
+            logger.error("dates of components bundle %s cannot be proven: %s", bundle_dir, exc)
         days = days.union(*owners.values())
         shared = sum(sizes.values()) - sum(sizes[path] for path in owners)
         raw_dir = bundle_dir / "raw"
@@ -246,10 +255,19 @@ def _volume_components_date_usage(root: Path) -> tuple[dict[str, int], dict[str,
         if loose and not bundle_dir.name.startswith("."):
             partial_size = sizes.get(bundle_dir / _RAW_ARCHIVE_PARTIAL, 0)
             extra_peak = max(0, _pack_archive_peak_bytes(loose) - partial_size)
-        for day in days or {bundle_dir.parent.name}:
-            totals[day] = totals.get(day, 0) + shared + sum(sizes[p] for p, held in owners.items() if day in held)
-            if extra_peak:
+        if not proven:
+            unknown += shared
+            unknown_peak = max(unknown_peak, extra_peak)
+            unknown_days.add(bundle_dir.parent.name)
+        for day in days:
+            totals[day] = (totals.get(day, 0) + (shared if proven else 0)
+                           + sum(sizes[p] for p, held in owners.items() if day in held))
+            if proven and extra_peak:
                 pack_peaks[day] = max(pack_peaks.get(day, 0), extra_peak)
+    if unknown or unknown_peak:
+        for day in unknown_days.union(totals, requested):
+            totals[day] = totals.get(day, 0) + unknown
+            pack_peaks[day] = max(pack_peaks.get(day, 0), unknown_peak)
     return totals, pack_peaks
 
 
@@ -754,7 +772,7 @@ class CollectorRunner:
         # One largest bundle stays free: packing holds the loose files and the archive at the same time.
         if count >= VOLUME_COMPONENTS_MAX_BUNDLES or used + largest >= VOLUME_COMPONENTS_MAX_BYTES:
             raise VolumeComponentsCapacityError(full)  # before any request
-        stored, pack_peaks = _volume_components_date_usage(self.root_dir)
+        stored, pack_peaks = _volume_components_date_usage(self.root_dir, days)
         for day in days:
             if stored.get(day, 0) + pack_peaks.get(day, 0) >= VOLUME_COMPONENTS_MAX_BYTES_PER_DATE:
                 raise VolumeComponentsCapacityError(

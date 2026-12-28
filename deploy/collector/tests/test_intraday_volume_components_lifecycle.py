@@ -18,6 +18,7 @@ from collector_stack import cli, runner as runner_module
 from collector_stack.bundle import BundleWriter, pack_bundles, prune_bundles, verify_bundle_directory
 from collector_stack.config import CollectorConfigError
 from collector_stack.fetchers import FetchAccessBlockedError, FixtureTransport
+from collector_stack.state import CollectorStateError
 from collector_stack.runner import (
     VOLUME_COMPONENTS_STATE_KEY as KEY,
     VolumeComponentsBusyError,
@@ -888,6 +889,9 @@ def test_multiday_per_date_cap_reserves_whole_bundle_packing_peak(tmp_path, test
     prior.mkdir(parents=True)
     prior_bytes = day2_only - day1_only + 4096
     (prior / "raw.zip").write_bytes(b"z" * prior_bytes)
+    # A readable manifest proves the filler holds DAY alone; without one it would count on day2 too.
+    (prior / "manifest.json").write_text(
+        json.dumps({"items": [{"item_id": DAY, "raw_path": "raw.zip"}]}), encoding="utf-8")
     assert prior_bytes + day1_only < cap
     assert day2_only + whole_peak < cap
     assert prior_bytes + day1_only + whole_peak > cap
@@ -1961,3 +1965,106 @@ def test_components_judge_the_price_pause_without_rewriting_it(tmp_path, test_ha
     else:
         assert capture(runner, "18:00", "2026-12-23") == "captured"
     assert runner.state_store.peek_source_state(SOURCE).to_dict() == before
+
+
+def _chmod_manifest(path):
+    path.chmod(0o000)
+
+
+def _truncate_manifest(path):
+    path.write_bytes(path.read_bytes()[:100])
+
+
+def _empty_manifest_items(path):
+    path.write_text('{"items": []}', encoding="utf-8")
+
+
+@pytest.mark.parametrize("packed", [False, True])
+@pytest.mark.parametrize("damage", [_chmod_manifest, _truncate_manifest, Path.unlink, _empty_manifest_items])
+def test_an_unprovable_bundle_date_never_opens_room_on_a_trade_date(tmp_path, test_hasher, damage, packed):
+    """Bundles fetched the day after their trade date: without the manifest their bytes stay on that date."""
+    from collector_stack import bundle as bundle_module
+
+    if damage is _chmod_manifest and os.geteuid() == 0:
+        pytest.skip("root reads every file")
+    codes = [str(n) for n in range(1200, 1400)]
+    transport = transport_with()
+    for category in CATEGORIES:
+        template = ROWS[category][0]
+        rows = [[code, *template[1:]] for code in codes]
+        transport.register(component_url(category), json.dumps(report_payload(category, rows=rows), ensure_ascii=False))
+    host, _, runner = setup(tmp_path, test_hasher, transport)
+
+    def manual(name: str) -> None:
+        runner.run_volume_components(
+            run_id=f"volume-components-{name}", dates=[DAY], symbols_filter=codes,
+            started_at=at("18:00", "2026-12-23"), finished_at=at("18:00", "2026-12-23"))
+
+    manual("b1")
+    manual("b2")
+    if packed:
+        for bundle in bundle_dirs(host):
+            bundle_module.pack_bundle(bundle)
+    with pytest.raises(VolumeComponentsCapacityError):
+        manual("b3")
+    before = runner_module._volume_components_date_bytes(host)[DAY]
+    calls = len(transport.calls)
+
+    manifest = sorted(bundle_dirs(host))[0] / "manifest.json"
+    manifest_bytes = manifest.stat().st_size
+    damage(manifest)
+    try:
+        stored, _ = runner_module._volume_components_date_usage(host, [DAY])
+        assert stored[DAY] >= before - manifest_bytes  # every other stored byte stays on the trade date
+        with pytest.raises(VolumeComponentsCapacityError):
+            manual("b3")
+    finally:
+        if manifest.exists():
+            manifest.chmod(0o644)
+    kept = sorted((host / "bundles" / SOURCE).glob("*/volume-components-*"))
+    assert [bundle.name for bundle in kept] == ["volume-components-b1", "volume-components-b2"]
+    assert all((bundle / "items.jsonl").is_file() for bundle in kept)
+    assert len(transport.calls) <= calls + len(CATEGORIES)  # at most the one refused run asked
+
+
+@pytest.mark.parametrize("manual", [True, False])
+def test_a_429_login_redirect_keeps_its_deadline_across_restart_and_policy_change(tmp_path, test_hasher, manual):
+    transport = _two_day_transport()
+    transport.register(component_url("intraday_odd"), "slow down", http_status=429,
+                       headers={"Location": "https://www.twse.com.tw/login", "Retry-After": "259200"})
+    host, _, runner = setup(tmp_path, test_hasher, transport)
+    if manual:
+        with pytest.raises(FetchAccessBlockedError):
+            runner.run_volume_components(
+                run_id="volume-components-manual", dates=[DAY], symbols_filter=SYMBOLS,
+                started_at=at("18:00"), finished_at=at("18:00"))
+    else:
+        assert capture(runner, "18:00") == "gave_up"
+    saved = runner.state_store.peek_source_state(KEY)
+    assert saved.rate_limited and saved.retry_at
+    changed = "another-policy"
+    assert runner.state_store.effective_source_state(
+        KEY, current_policy_hash=changed, now=at("18:00", "2026-12-23")).paused
+    assert not runner.state_store.effective_source_state(
+        KEY, current_policy_hash=changed, now=at("19:00", "2026-12-25")).paused
+
+    state_file = runner.state_store.state_file
+    good = json.loads(state_file.read_text(encoding="utf-8"))
+    for damage in ({"retry_at": None}, {"retry_at": "soon"}, {"retry_at": ...}, {"rate_limited": "yes"}):
+        data = json.loads(json.dumps(good))
+        entry = data["sources"][KEY]
+        for field, value in damage.items():
+            if value is ...:
+                del entry[field]
+            else:
+                entry[field] = value
+        state_file.write_text(json.dumps(data), encoding="utf-8")
+        restarted = make_runner(host, transport, test_hasher)
+        with pytest.raises(CollectorStateError):
+            restarted.state_store.get_source_state(KEY, current_policy_hash=changed, now=at("18:00", "2026-12-23"))
+        assert capture(restarted, "18:00", "2026-12-23") == "failed:CollectorStateError"
+        with pytest.raises(CollectorStateError):
+            restarted.run_volume_components(
+                run_id="volume-components-again", dates=["2026-12-23"], symbols_filter=SYMBOLS,
+                started_at=at("18:00", "2026-12-23"), finished_at=at("18:00", "2026-12-23"))
+    assert len(transport.calls) == 1

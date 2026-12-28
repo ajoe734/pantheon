@@ -110,6 +110,8 @@ class SourceRuntimeState:
     block_history: list[str] | None = None
     retry_at: str | None = None
     last_blocked_at: str | None = None
+    # A 429 deadline is pending, also when the block reason names something else (a login redirect).
+    rate_limited: bool = False
 
     def to_dict(self) -> dict[str, Any]:
         payload = {
@@ -126,6 +128,8 @@ class SourceRuntimeState:
         }
         if self.last_blocked_at is not None:
             payload["last_blocked_at"] = self.last_blocked_at
+        if self.rate_limited:
+            payload["rate_limited"] = True
         return payload
 
     @classmethod
@@ -177,6 +181,11 @@ class SourceRuntimeState:
         last_run_at = _opt_str("last_run_at")
         retry_at = _opt_str("retry_at")
         last_blocked_at = _opt_str("last_blocked_at")
+        rate_limited = data.get("rate_limited", False)
+        if not isinstance(rate_limited, bool):
+            raise ValueError(f"invalid rate_limited flag: {rate_limited!r}")
+        if rate_limited and (not paused or retry_at is None):
+            raise ValueError("rate limited state without its pause and retry_at")
         has_429 = any(reason.startswith("http_429:") for reason in block_history)
         if "last_blocked_at" in data and data["last_blocked_at"] is None and (consecutive_blocks > 0 or paused):
             raise ValueError("explicit null last_blocked_at on blocked state")
@@ -201,6 +210,7 @@ class SourceRuntimeState:
             block_history=block_history,
             retry_at=retry_at,
             last_blocked_at=last_blocked_at,
+            rate_limited=rate_limited,
         )
 
 
@@ -345,7 +355,7 @@ class CollectorStateStore:
             raise CollectorStateError(f"collector state entry for source {source_id!r} is corrupt: {exc}") from exc
         now = now or datetime.now(timezone.utc)
         history = state.block_history or []
-        has_429 = any(reason.startswith("http_429:") for reason in history)
+        has_429 = state.rate_limited or any(reason.startswith("http_429:") for reason in history)
         has_non_429 = any(not reason.startswith("http_429:") for reason in history)
         # Migrate existing 429 pauses (where retry_at key is absent) without granting an immediate retry.
         if state.paused and has_429 and "retry_at" not in raw and state.last_run_at:
@@ -379,6 +389,7 @@ class CollectorStateStore:
             state.block_history = []
             state.last_status = "idle"
             state.retry_at = None
+            state.rate_limited = False
             return state, True
         return state, False
 
@@ -413,6 +424,7 @@ class CollectorStateStore:
             state.last_status = "complete"
             state.retry_at = None
             state.last_blocked_at = None
+            state.rate_limited = False
         else:
             history = list(state.block_history or [])
             history.append(block_reason)
@@ -423,6 +435,7 @@ class CollectorStateStore:
             # A 429 that is also a login redirect carries both limits: its deadline and the policy change.
             rate_limited = block_reason.startswith("http_429:") or http_status == 429
             if rate_limited:
+                state.rate_limited = True
                 computed = rate_limit_retry_at(finished_at, retry_after)
                 if state.retry_at:
                     earlier = _utc(state.retry_at)

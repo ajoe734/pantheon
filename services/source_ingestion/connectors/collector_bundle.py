@@ -2197,8 +2197,8 @@ def volume_components_usage(root: str | Path) -> dict[str, Any]:
     bundles = volume_component_bundles(root)
     leftovers = volume_component_leftovers(root)
     total = sum(tree_size(p) for p in (*partitions, *bundles, *leftovers))
-    total += sum(p.stat().st_size for p in (*root.glob("volume-components-deferred-*"),
-                                            *root.glob(".volume-components-deferred-*")))
+    total += sum(p.stat().st_size for pattern in ("volume-components-deferred-*", ".volume-components-deferred-*")
+                 for p in _listed(root, pattern, strict=True))
     partitions += [p for p in leftovers if p.parent.name == VOLUME_COMPONENT_DATASET]
     bundles += [p for p in leftovers if p.parent.name.startswith("date=")]
     run_files = sum(1 for p in partitions for f in p.iterdir() if f.is_file())
