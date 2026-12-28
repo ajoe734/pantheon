@@ -13364,6 +13364,51 @@ def test_p2_mcp_readback_page_cap_canonical_ids_and_seed_readback_parity(tmp_pat
     assert r_xt.status_code == 403 and r_xt.body["reason"] == "tenant_mismatch"
 
 
+@pytest.mark.parametrize("stale,scope,refusal", [
+    (True, "governed_market_bars", "schema_digest_mismatch"),
+    (False, "governed_market_bars", "data_entitlement_denied"),
+    (True, "market_daily", "schema_digest_mismatch"),
+    (False, "market_daily", None),
+])
+def test_market_grant_governance_residual_9441(tmp_path, stale, scope, refusal):
+    """Replay fixture pins against the actual Broker without reading market data."""
+    import persona_tool_broker as ptb
+
+    market = ptb.PERSONA_MARKET_DATA_SNAPSHOT_TOOL
+    server, version, current = ptb.MCP_CONTRACTS[market]
+    old = "sha256:ec7ac0d1c62a1ee4374b44e051e85445139402d0f87e4e5c9096f4b3df6039d4"
+    pin = {"governance_decision_id": "d-market", "server_id": server, "tool_version": version,
+           "schema_digest": old if stale else current, "data_classes": [scope],
+           "read_write_behavior": "read_only", "expires_at": "2099-01-01T00:00:00Z"}
+    agent = {"tenant_id": "tenant-a", "pantheon_tool_grants": {market: pin}}
+    owner = {"tenant_id": "tenant-a", "tool_pins": {market: dict(pin)}}
+    broker = PersonaToolBroker(
+        BrokerConfig(enabled=True, token=TOKEN, state_path=str(tmp_path / "grant.db"),
+                     market_data_connector_enabled=True),
+        agent_lookup=lambda _: None, memory_get=Memory(), market_data_get=lambda **_: pytest.fail("unexpected read"))
+    contract = broker.mcp_profile_contracts(agent)[market]
+    assert contract["schema_digest"] == "sha256:da5479fc3d5b048dabca0817689b9c8b036fb8e1feb2bfcbe57f145d9f02438c"
+    assert set(contract["required_any_scope"]) == {"market_daily", "official_reference", "tw_price_daily"}
+
+    def verify():
+        return broker._verify_market_data_grant(
+            ALPHA, agent=agent, run={"tenant_id": "tenant-a"}, prefetched_owner_data=owner)
+
+    if refusal:
+        with pytest.raises(ptb.BrokerRefusal) as denied:
+            verify()
+        assert (denied.value.status_code, denied.value.reason) == (403, refusal)
+        return
+    verified = verify()
+    assert verified["owner_approved"] and verified["entitled_scopes"] == ["market_daily"]
+    for record in (agent, owner):
+        record["tenant_id"] = "tenant-b"
+        with pytest.raises(ptb.BrokerRefusal) as denied:
+            verify()
+        assert (denied.value.status_code, denied.value.reason) == (403, "tenant_mismatch")
+        record["tenant_id"] = "tenant-a"
+
+
 def test_mcp_snapshot_needs_session_registration_and_current_grant(tmp_path):
     import persona_tool_broker as ptb
     from integrations.openclaw.persona_agent_sync import MCP_PUBLISHED_NAMES

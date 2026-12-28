@@ -7,10 +7,13 @@ from __future__ import annotations
 
 import importlib.machinery
 import importlib.util
+import io
 import json
 import threading
+from copy import deepcopy
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
+from urllib.error import HTTPError
 
 import pytest
 
@@ -19,6 +22,13 @@ from acceptance import persona_research_authority_check as p2c_check
 from acceptance import persona_tool_probe_support as support
 from acceptance.persona_tool_gap_intake_check import verify_tool_gap_intake_http
 from acceptance.persona_tool_profile_revision_check import verify_profile_revision_readback
+
+from integrations.openclaw.persona_agent_sync import (
+    GOVERNED_MCP_SERVERS,
+    MCP_BROKER_REFS,
+    build_governed_mcp_server_entry,
+    governed_mcp_activation,
+)
 
 ROOT = Path(__file__).resolve().parents[1]
 T, P, D, R = "tenant-a", "persona-a", "toolcap-1", "tcr-1"
@@ -336,8 +346,20 @@ def test_deva_supervisor_probe_never_passes_without_receipt_reader():
 
 
 # ---------------------------------------------------------------- DEV-B
-GOOD = {"command": "node", "args": ["/app/dist/extensions/pantheon-persona-tools/dist/src/market_data_mcp.js", "--stdio"],
-        "env": {"PERSONA_MARKET_DATA_MCP_ENABLED": "true"}}
+MARKET_SERVER = "pantheon-market-data-mcp"
+WORKER_SERVER = "pantheon-research-worker-gateway-mcp"
+AUTHORITY_SERVER = "pantheon-research-authority-mcp"
+
+
+def _registration():
+    env = {"PANTHEON_PERSONA_MCP_REGISTRATION_ENABLED": "true"}
+    for spec in GOVERNED_MCP_SERVERS.values():
+        env.update(dict.fromkeys((*spec["activation_envs"], spec["owner_approval_env"]), "true"))
+    return {
+        "desired_active": governed_mcp_activation(env),
+        "registered": {sid: build_governed_mcp_server_entry(sid, env) for sid in GOVERNED_MCP_SERVERS},
+        "deny_all_violations": [],
+    }
 
 
 def _devb(body):
@@ -345,31 +367,131 @@ def _devb(body):
 
 
 def test_devb_requires_live_registration_to_match_owner_activation():
-    ok = _devb({"desired_active": {"pantheon-market-data-mcp": True, "pantheon-research-authority-mcp": False},
-                "registered": {"pantheon-market-data-mcp": GOOD}, "deny_all_violations": []})
-    assert ok["passed"] is True
-    base = {"desired_active": {"pantheon-market-data-mcp": True, "pantheon-research-authority-mcp": False},
-            "deny_all_violations": []}
-    miss = _devb({**base, "registered": {}})
-    assert miss["passed"] is False and "pantheon-market-data-mcp:active_but_not_registered_with_gateway" in miss["failures"]
-    stray = _devb({**base, "registered": {"pantheon-market-data-mcp": GOOD,
-                                          "pantheon-research-authority-mcp": {**GOOD, "args": ["/x/research_authority_mcp.js", "--stdio"]}}})
-    assert "pantheon-research-authority-mcp:registered_but_not_owner_active" in stray["failures"]
-    leaked = _devb({**base, "registered": {"pantheon-market-data-mcp": {**GOOD, "env": {"PERSONA_TOOL_BROKER_TOKEN": "s3"}}}})
-    assert any("env_key_not_activation_flag:PERSONA_TOOL_BROKER_TOKEN" in f for f in leaked["failures"])
-    bad_cmd = _devb({**base, "registered": {"pantheon-market-data-mcp": {**GOOD, "command": "bash"}}})
-    assert "pantheon-market-data-mcp:command_not_node" in bad_cmd["failures"]
-    consult = _devb({**base, "registered": {"pantheon-market-data-mcp": GOOD}, "deny_all_violations": ["consult-t1-p1"]})
-    assert consult["passed"] is False and any("deny_all_agent_policy_violation" in f for f in consult["failures"])
+    body = _registration()
+    servers = body["registered"]
+    assert {sid: entry["args"][1] for sid, entry in servers.items()} == {
+        MARKET_SERVER: "--stdio", WORKER_SERVER: "--worker-stdio", AUTHORITY_SERVER: "--stdio"}
+    ok = _devb(body)
+    assert ok["passed"] and ok["registered"] == sorted(servers)
+    assert "PERSONA_TOOL_BROKER" not in json.dumps(ok)
+    body["desired_active"][WORKER_SERVER] = False
+    assert f"{WORKER_SERVER}:registered_but_not_owner_active" in _devb(body)["failures"]
+    del servers[WORKER_SERVER]
+    del servers[AUTHORITY_SERVER]["env"]["PERSONA_QUANTLIB_PRICING_ENABLED"]
+    assert _devb(body)["passed"]  # backtest alone activates authority
+    del servers[MARKET_SERVER]
+    assert f"{MARKET_SERVER}:active_but_not_registered_with_gateway" in _devb(body)["failures"]
 
 
 def test_devb_nothing_activated_is_not_applicable_and_empty_env_skips():
-    report = _devb({"desired_active": {"pantheon-market-data-mcp": False, "pantheon-research-authority-mcp": False},
-                    "registered": {}, "deny_all_violations": []})
+    body = {"desired_active": governed_mcp_activation({}), "registered": {}, "deny_all_violations": []}
+    report = _devb(body)
     assert report.get("not_applicable") is True and report["passed"] is False
-    assert _devb({"desired_active": None})["passed"] is False  # malformed readback is a failure
-    probe = _load("persona-tool-mcp-registration-readback")
-    assert probe.main() == 77  # empty environment is a skip, never the old pass
+    body["deny_all_violations"] = ["private-agent"]
+    report = _devb(body)
+    assert report["failures"] == ["deny_all_agent_policy_violation"] and not report.get("not_applicable")
+    assert "private-agent" not in json.dumps(report)
+    assert _load("persona-tool-mcp-registration-readback").main() == 77
+
+
+@pytest.mark.parametrize("field", ["desired_active", "registered", "deny_all_violations"])
+def test_devb_missing_readback_field(field):
+    body = _registration()
+    del body[field]
+    assert not _devb(body)["passed"]
+
+
+def test_devb_rejects_unknown_or_incomplete_server_sets_and_non_boolean_activation():
+    body = _registration()
+    del body["desired_active"][WORKER_SERVER]
+    assert _devb(body)["failures"] == ["registration_readback_malformed"]
+    body["desired_active"][WORKER_SERVER] = "private-value"
+    assert "private-value" not in json.dumps(_devb(body))
+    assert not _devb(body)["passed"]
+    body["desired_active"][WORKER_SERVER] = True
+    body["registered"]["private-key"] = {}
+    assert not _devb(body)["passed"] and "private-key" not in json.dumps(_devb(body))
+    assert not _devb(None)["passed"]
+
+
+@pytest.mark.parametrize("sid", GOVERNED_MCP_SERVERS)
+def test_devb_rejects_wrong_mode_path_command_and_extra_fields(sid):
+    body = _registration()
+    entry = body["registered"][sid]
+    path, mode = entry["args"]
+    for args in ([path, "--stdio" if mode == "--worker-stdio" else "--worker-stdio"],
+                 ["/other/" + path.split("/")[-1], mode], [path, mode, "private-value"], None):
+        body["registered"][sid] = dict(entry, args=args)
+        assert _devb(body)["failures"] == [f"{sid}:args_not_governed_stdio_entrypoint"]
+    for patch in ({"command": "private-value"}, {"private-key": "true"}, {"env": None}, {"env": []}):
+        body["registered"][sid] = {**entry, **patch}
+        report = _devb(body)
+        assert not report["passed"] and "private" not in json.dumps(report)
+    for field in ("command", "args", "env"):
+        body["registered"][sid] = {k: v for k, v in entry.items() if k != field}
+        assert not _devb(body)["passed"]
+
+
+@pytest.mark.parametrize("key", MCP_BROKER_REFS)
+@pytest.mark.parametrize("bad", [None, "http://expanded.invalid", "__OPENCLAW_REDACTED__", "literal-secret",
+                                 "${OTHER_REFERENCE}", "true"])
+def test_devb_only_accepts_exact_broker_references(key, bad):
+    body = _registration()
+    env = body["registered"][MARKET_SERVER]["env"]
+    if bad is None:
+        del env[key]
+    else:
+        env[key] = bad
+    report = _devb(body)
+    assert report["failures"] == [f"{MARKET_SERVER}:invalid_broker_refs"]
+    assert "env" not in json.dumps(report) and key not in json.dumps(report)
+    assert bad in (None, "true") or bad not in json.dumps(report)
+
+
+def test_devb_requires_server_specific_activation_and_approval():
+    body = _registration()
+    entry = body["registered"][MARKET_SERVER]
+    valid = entry["env"]
+    for key in valid.keys() - MCP_BROKER_REFS.keys():
+        entry["env"] = {k: v for k, v in valid.items() if k != key}
+        assert not _devb(body)["passed"]
+        entry["env"] = {**valid, key: "false"}
+        assert not _devb(body)["passed"]
+    entry["env"] = {**valid, "PERSONA_PRIVATE": "true"}
+    report = _devb(body)
+    assert not report["passed"] and "PERSONA_PRIVATE" not in json.dumps(report)
+
+
+@pytest.mark.parametrize("code,reason,expected", [
+    ("GOVERNED_MCP_READBACK_FAILED", "invalid_governed_mcp_server",
+     ":GOVERNED_MCP_READBACK_FAILED:invalid_governed_mcp_server"),
+    ("GOVERNED_MCP_READBACK_FAILED", "private.token", ":GOVERNED_MCP_READBACK_FAILED"),
+    ("GOVERNED_MCP_READBACK_FAILED", "private text", ":GOVERNED_MCP_READBACK_FAILED"),
+    ("GOVERNED_MCP_READBACK_FAILED", ["private"], ":GOVERNED_MCP_READBACK_FAILED"),
+    ("AGENT_SERVICE_AUTH_MISCONFIGURED", "private", ":AGENT_SERVICE_AUTH_MISCONFIGURED"),
+    ("PRIVATE_CODE", "invalid_governed_mcp_server", ""),
+    ("PRIVATE_CODE", "private", ""),
+])
+def test_devb_503_only_reports_known_code_and_reason(code, reason, expected):
+    raw = json.dumps({"error_code": code, "reason": reason, "message": "private", "env": "private"}).encode()
+    error = HTTPError("http://private.invalid", 503, "private", {}, io.BytesIO(raw))
+    report = mcp_check.verify_mcp_registration(_routes({"/api/openclaw-adapter/agents/mcp/governed-servers": error}))
+    assert not report["passed"] and "private" not in json.dumps(report).lower()
+    assert report["failures"] == ["gateway_registration_read_failed:HTTPError:503" + expected]
+
+
+def test_devb_untrusted_errors_and_oversized_diagnostics():
+    for error, suffix in [
+        (type("PrivateName", (Exception,), {})("private"), ""),
+        (HTTPError("", 401, "private", {}, io.BytesIO()), ":HTTPError:401"),
+        (HTTPError("", 599, "private", {}, io.BytesIO()), ":HTTPError"),
+        (HTTPError("", 503, "private", {}, io.BytesIO(b"private")), ":HTTPError:503"),
+        (HTTPError("", 503, "private", {}, io.BytesIO(
+            b'{"error_code":"GOVERNED_MCP_READBACK_FAILED"}' + b" " * 4096)), ":HTTPError:503"),
+    ]:
+        def fail(_):
+            raise error
+        assert mcp_check.verify_mcp_registration(fail)["failures"] == ["gateway_registration_read_failed" + suffix]
 
 
 # ---------------------------------------------------------------- P2-C
@@ -493,6 +615,7 @@ def _market_contract_fixture(rev, daily, gov, digest=CURRENT, scope="market_dail
     gov["metadata"] = {"grant_scope": {**grant, "granted_tools": [MARKET]}}
     pin = {**grant, "governance_decision_id": D, "expires_at": "2099-01-01T00:00:00Z"}
     rev["active_grants"] = {MARKET: dict(pin)}
+    rev["approved_delta"]["tool_pins"] = {MARKET: dict(pin)}
     daily.update(executable=True, active_grants={MARKET: dict(pin)}, tool_pins={
         MARKET: {**identity, "governance_decision_id": D, "expires_at": pin["expires_at"]}})
     return {"pantheon_tool_grants": {MARKET: dict(pin)}, "mcp_contracts": {MARKET: {
@@ -500,25 +623,36 @@ def _market_contract_fixture(rev, daily, gov, digest=CURRENT, scope="market_dail
         "prohibited_scopes": ["revoked"], "connector_enabled": True}}}
 
 
+@pytest.mark.parametrize("inherited", [False, True])
 @pytest.mark.parametrize("digest,scope,expected", [
     (STALE, "governed_market_bars", ["schema_digest_mismatch", "data_entitlement_denied"]),
     (CURRENT, "governed_market_bars", ["data_entitlement_denied"]),
+    (STALE, "market_daily", ["schema_digest_mismatch"]),
     (CURRENT, "market_daily", []),
 ])
-def test_profile_success_does_not_certify_invocation(digest, scope, expected):
+def test_profile_success_does_not_certify_invocation(digest, scope, expected, inherited):
     rev = {"state": "effective", "revision_id": "r2", "allowed_tools": [MARKET],
            "grant_binding": {"decision_id": D}, "approved_delta": {"added_tools": [MARKET]}}
-    daily = {"active_profile_revision": "r2", "effective_tools": [MARKET]}
+    daily = {"tenant_id": T, "persona_id": P, "snapshot_id": "snap", "active_profile_revision": "r2",
+             "effective_tools": [MARKET]}
     gov = {"decision_id": D, "tenant_id": T, "persona_id": P, "target_type": "tool_capability_request",
            "decision_state": "decided", "decision": "approved"}
-    profile = {"profile_revision": "r2", "tools": {"allow": [MARKET]},
+    profile = {"tenant_id": T, "agent_id": P, "profile_revision": "r2", "tools": {"allow": [MARKET]},
                **_market_contract_fixture(rev, daily, gov, digest, scope)}
+    delta = rev["approved_delta"]
+    revisions = [rev]
+    if inherited:
+        # A later decision supersedes the revision but carries forward this grant.
+        revisions.insert(0, {**deepcopy(rev), "revision_id": "r1", "state": "superseded"})
+        delta = revisions[0]["approved_delta"]
+        rev.update(grant_binding={"decision_id": "later"}, approved_delta={"tool_pins": {}})
 
     def verify():
         return verify_profile_revision_readback(tenant_id=T, persona_id=P,
+            decision_id=D if inherited else None,
             persona_get=_routes({
                 f"/api/personas/{P}/tool-profile": {"tenant_id": T, "persona_id": P, "active_revision": "r2",
-                                                    "revisions": [rev]},
+                                                    "revisions": revisions},
                 f"/api/personas/{P}/action-capability": daily}),
             governance_get=lambda _: gov, gateway_get=lambda _: {"profile": profile})
 
@@ -526,16 +660,43 @@ def test_profile_success_does_not_certify_invocation(digest, scope, expected):
     assert report["profile_readback_passed"] and report["passed"] == (not expected)
     check = report["mcp_tools"][MARKET]
     assert check["invocable"] is (False if expected else None)
-    assert {r.split(":")[-1] for r in check["reasons"]} == set(expected)
-    if not expected:
-        assert check["invocation_status"] == "session_unverified"
-        for pin in (daily["active_grants"][MARKET], profile["pantheon_tool_grants"][MARKET],
-                    rev["active_grants"][MARKET], gov["metadata"]["grant_scope"]):
-            pin["schema_digest"] = STALE
-            assert not verify()["passed"]
-            pin["schema_digest"] = CURRENT
-        saved = daily.pop("tool_pins")
-        assert "snapshot:grant_missing" in verify()["mcp_tools"][MARKET]["reasons"]
-        daily["tool_pins"] = saved
-        del profile["mcp_contracts"]
-        assert "broker_contract_unavailable" in verify()["mcp_tools"][MARKET]["reasons"]
+    assert check["contract_matches"] == (not expected)
+    assert check["invocation_status"] == ("unavailable" if expected else "session_unverified")
+    pins = {
+        "governance": gov["metadata"]["grant_scope"],
+        "revision": rev["active_grants"][MARKET],
+        "daily": daily["active_grants"][MARKET],
+        "gateway": profile["pantheon_tool_grants"][MARKET],
+        "snapshot": daily["tool_pins"][MARKET],
+        "approved_delta": delta["tool_pins"][MARKET],
+    }
+    # The bound snapshot has identity and expiry only. Scope lives on the daily grant.
+    assert set(check["reasons"]) == {
+        f"{layer}:{reason}" for layer in pins for reason in expected
+        if layer != "snapshot" or reason != "data_entitlement_denied"
+    }
+    if expected:
+        return
+    for layer, pin in pins.items():
+        pin["schema_digest"] = STALE
+        assert verify()["failures"] == [f"{MARKET}:{layer}:schema_digest_mismatch"]
+        pin["schema_digest"] = CURRENT
+    for layer, source in (("snapshot", daily), ("approved_delta", delta)):
+        saved = source.pop("tool_pins")
+        assert verify()["failures"] == [f"{MARKET}:{layer}:grant_missing"]
+        source["tool_pins"] = saved
+    for source, failure in ((daily, "action_capability_scope_mismatch"), (profile, "gateway_profile_scope_mismatch"),
+                            (gov, "governance_tenant_mismatch")):
+        source["tenant_id"] = "other-tenant"
+        denied = verify()
+        assert not denied["passed"] and denied["failures"] == [failure] and not denied["mcp_tools"]
+        source["tenant_id"] = T
+    if inherited:
+        # A later grant for the same name no longer belongs to the selected decision.
+        for layer in ("revision", "daily", "gateway", "snapshot"):
+            pins[layer]["governance_decision_id"] = "later"
+        assert MARKET not in verify()["mcp_tools"]
+        for layer in ("revision", "daily", "gateway", "snapshot"):
+            pins[layer]["governance_decision_id"] = D
+    del profile["mcp_contracts"]
+    assert "broker_contract_unavailable" in verify()["mcp_tools"][MARKET]["reasons"]
