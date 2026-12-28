@@ -53,112 +53,20 @@
       "Finding 4 + Round 4 Finding 2: Added _reject_duplicate_json_keys() object_pairs_hook in _load_pool_risk_ladder_event_inventory(), caught RecursionError (e.g. 50000-layer nested JSON arrays) in both JSON parsing and structure validation, and separated inventory loading from backfill_pool_risk_ladder_history() in _build_service() so missing readers, parse failures, and exceptions still run fail-closed backfill instead of skipping it."
     ]
   },
-  "review_reopen_round": {
-    "pr": 9452,
-    "reopened_head": "458319d65eec3a18ab3f56d4b06f022aa6176e9d",
-    "reviewer": "Codex",
-    "addressed": [
-      "1. Reconciles pre-upgrade b9495a9d overwritten ROWS_KEY on replay (1A 12/08 04Z/06Z fill_count=0 and 1B 3-pool fill_count=0/1 hosted-shaped) and fails closed on unverified revision>=2 never_filled ladder rows; added real git-show b9495a9d regression tests.",
-      "2. Collects and verifies paper_account_lineage_binding_ids, ledger_book.account_facts.binding_lineage, _binding_switch, _retired_binding_ids, ROWS_KEY._runtime_binding_id, and current binding; fails closed on missing predecessor or malformed lineage.",
-      "3. Orders _store_policy() by POLICY_OBSERVED_AT_KEY + legacy same-day pre-close guard, prevents _idle_policy_facts() and gap days from backflowing future policy, and verifies forward/reverse/restart + next-day heartbeat convergence.",
-      "4. Rejects duplicate JSON keys and non-string/unhashable inventory values without raising so startup degrades to positive-evidence-only mode.",
-      "5. Enforces JSON-escaped string byte caps, fail-closed overflow flags, rebased _seq oldest-unreferenced eviction, and updates measured compact JSON budgets (5,444 B hosted-shape 64-UUID cap; 8,734 B 1-pool / 69,865 B 8-pool mathematical ceilings)."
-    ]
-  },
-  "review_reopen_round_2": {
-    "pr": 9452,
-    "reopened_head": "9e8e9cacb79cf2b92ae68ce2da6f2d8ff492a2ec",
-    "reviewer": "Codex",
-    "addressed": [
-      "1. When verified_complete=False, _reconcile_rows_from_events() never upgrades or fills rank-1/rank-2 rows from incomplete retained_events and unconditionally fails closed on unproven revision>=2 flat_never_filled_initial_cash ladder rows; added real b9495a9d regressions for idle fill_count=0 (04Z/06Z), idle fill_count=1 (06Z/07Z), and valuation (06Z/07Z).",
-      "2. Rank-2 verified replay simulates quarter_equity_observation() + build_base() + upsert() directly so late valuations (e.g. 12/09 08Z valued as-of 12/08) follow identical mark/valuation date derivation and (rank=2, valuation_as_of) precedence as live projection.",
-      "3. Added binding_effective_days across catalog, event metadata, and current summary; removed future-policy fallback in never_filled backfill_days loop so A(12/08 .05)->B(effective 12/09, first snapshot 12/11 missing) leaves 12/09-12/10 None and single-binding(effective 12/08, first snapshot 12/11 .05) leaves 12/08-12/10 None with first_ladder_day=2026-12-11 on both fresh and upgraded paths.",
-      "4. Unified _inspect_summary_lineage() so _retired_binding_ids (including string 'rtb-retired'), paper_account_lineage_binding_ids, ledger_book.account_facts.binding_lineage, _binding_switch, and ROWS_KEY._runtime_binding_id are validated identically; malformed lineage forces incomplete and failed/1.",
-      "5. Added _pool_risk_backfill_state() stale-snapshot check under self._lock in backfill_pool_risk_ladder_history() so re-entrant same-binding project_event updates during unlocked reads are never overwritten.",
-      "6. Removed dead _backfilled row field, bounded _runtime_binding_id to _MAX_LADDER_BINDING_ID_BYTES=64, measured exact 1-row/400-row compact, top-level indent=2, and .delta.jsonl increments for both 36-char UUID and 64-byte cap, updated growth_per_day/cap/cleanup, and added the per-row entry to manifest_suggested_entries with manifest_sync_required=true."
-    ]
-  },
-  "review_reopen_round_3": {
-    "pr": 9452,
-    "reopened_head": "1780c3e35bb4f8e869fe24adf892a9c7cbb90d9b",
-    "reviewer": "Codex",
-    "addressed": [
-      "1. _reconcile_rows_from_events(..., verified_complete=False) now rejects unlabelled (missing _runtime_binding_id) flat_never_filled_initial_cash ladder rows regardless of revision (catching b9495a9d revision=1 future-backfilled rows), plus pre-upgrade revision>=2 rows; added no-inventory, empty-inventory, reader-error, and restart regressions.",
-      "2. Added bounded POLICY_HISTORY_KEY (_MAX_POLICY_HISTORY_DAYS=64, cleared on rollover, tracked in _pool_risk_backfill_state, pruned on rank>=1 row write, stripped from served_view()) and snapshotting in _store_policy() so dated pre-close policy changes (both missing-threshold and resolved .05 counterexample) survive overwrite and apply across gap days identically on fresh and upgraded paths.",
-      "3. _reconcile_rows_from_events(..., verified_complete=True) now simulates both rank-1 and rank-2 rows together with build_base() + build_idle_base() + upsert() so same-binding mixed fc=1 rank-1 .05 + rank-2 _unavail(CapitalPoolReadError) preserves .05 + policy_unavailable on upgrade and fresh identically.",
-      "4. Added _different_bindings() cross-binding isolation in upsert() (with retire_unlabelled=bool(_retired_binding_ids) from _apply_event) and preserved POLICY_OBSERVED_AT_KEY on unavailable-only POLICY_KEY + preserve_stored_policy_evidence() so cross-binding same-day A(.05)->B(effective 07Z, 08Z _unavail) never merges across bindings and keeps identical pre_ladder_policy_errors/first_error_day across rank1->rank1, rank1->rank2, rank2->rank2, and rank2->rank1.",
-      "5. Strengthened legacy prev_obs=None same-day guard in _store_policy() with _would_restore_missing_policy_limit() and boolean return value (and skipped refused same-day same-valuation_as_of pnl_snapshot upsert in _apply_event) so real b9495a9d d0 07Z missing-threshold state resists older d0 06Z .05 across restart and d1 heartbeat for fc=0, fc=1, and valuation."
-    ]
-  },
-  "review_reopen_round_4": {
-    "pr": 9452,
-    "reopened_head": "94857c91673c9d209982912f0df6a068ae65e130",
-    "reviewer": "Codex",
-    "addressed": [
-      "1. _is_unverified_pre_upgrade_row() replaces the narrow rank==1/flat_never_filled filter when verified_complete=False so ALL unlabelled or pre-upgrade revision>=2 rank>=1 ladder rows fail closed (covering fc=1 idle/valuation d0 07Z->06Z and cross-binding A->B merges across idle->idle, valuation->valuation, and idle->valuation). served_view() also applies read-time masking to unlabelled rows on unverified summaries after computing drawdown_ladder_history() so first_ladder_day is preserved.",
-      "2. backfill_pool_risk_ladder_history() no longer returns early for missing ladder_reader or >64 bindings: it skips inventory/reader calls and commits fail-closed unverified replay. main.py catches RecursionError in _load_pool_risk_ladder_event_inventory() (50000-layer nested JSON array) and always calls backfill_pool_risk_ladder_history() even when the reader is absent or inventory loading fails.",
-      "3. _event_sort_key in _reconcile_rows_from_events() now sorts by (parsed_dt_or_fallback, reader_index) so equal-timestamp events preserve #9448's verified ingested_seq order instead of cross-aggregate sequence_no; added forward/reverse regressions through both unit replay and _run_startup().",
-      "4. Added per-row _policy_observed_at (<=40 JSON-escaped B, preserved in _merge_policy() and never overwritten by policy-less heartbeats) and same-key ordering in upsert() plus row-timestamp checks in _record_policy_history_entry() and _idle_policy_facts() so an existing later day (d1) never disables older-day (d0 07Z vs 06Z) policy chronology for idle or valuation.",
-      "5. Separated valuation row selection from end-of-day policy change via _row_covers_history_entry() and _pick_day_policy_candidate() so a rank=2 row does not drop a newer same-day policy change (both .05->missing and missing->.05, plus reverse arrival). Added POLICY_HISTORY_TRUNCATED_KEY and _mark_policy_history_truncated() so 64-day POLICY_HISTORY_KEY eviction never extrapolates across lost dates and marks history_complete=False.",
-      "6. Added _sanitize_policy_history_entry() (and OverflowError guard in _finite()) enforcing type and JSON-escaped byte caps across risk_policy_id (64), risk_policy_version (32), risk_policy_digest (64), unavailable_reason (64), _basis (allowed enum), _observed_at (40), _unavailable ({reason<=64, observed_at<=40}), and positive finite numbers on BOTH fresh and complete replay; overflows are rejected without storing raw values and set history_truncated=True. Re-measured 64-day mathematical worst-case POLICY_HISTORY_KEY compact JSON (47,071 B including outer key and braces) and per-row _policy_observed_at bytes; kept manifest_sync_required=true."
-    ]
-  },
-  "review_reopen_round_5": {
-    "pr": 9452,
-    "reopened_head": "4a395d99f8abac7374edcbe2909f127372a396b3",
-    "reviewer": "Codex",
-    "addressed": [
-      "1. _resolve_pool_risk_binding_lineage() now returns binding_effective_ats with conflict and monotonicity checks (dt_j <= dt_i fails closed). Added _prepare_verified_replay_events() and retired_bindings enforcement in upsert() so retired binding A cannot reclaim d0 after B takes over, rejected reclaim events never pollute LADDER_EVIDENCE_KEY, and binding-generation/catalog/ambiguity contradictions downgrade verified_complete to incomplete (history_complete=False, failed/1).",
-      "2. Added _is_policy_key_pre_upgrade_unverified() and _quarantine_pre_upgrade_policy_key() (preserving R3 Finding 5 because missing-threshold legacy POLICY_KEY is not quarantined), switched _is_unverified_pre_upgrade_row() from revision>=2 to missing _policy_observed_at on unverified pre-upgrade summaries, and quarantined unproven POLICY_KEY across _reconcile_rows_from_events(verified_complete=False), _idle_policy_facts(), _snapshot_outgoing_policy_to_history(), _apply_event(), and served_view() so plain heartbeats and restarts never resurrect unverified limits.",
-      "3. Added _row_has_own_day_proven_policy() and _recompute_affected_derived_rows() in _apply_event() to boundedly recompute same-binding rank=1 rows in [policy_day_iso, next_proven_day) on late policy arrival (excluding the row itself for r_day > policy_day_iso), protecting rank=2 valuations, placeholders, other bindings, quarantined rows, a day's own failed read, and refused legacy restores; matches chronological and real b9495a9d complete replay.",
-      "4. Added _policy_carried_from_prior_day() so upsert() only preserves resolved policy against a same-day failed read when resolved on that day (heartbeat carry-forward + failed read now fails closed matching #9448 replay). Cleared stale earlier _unavailable timestamps when a newer same-day resolved policy arrives in _reconcile_rows_from_events(), _effective_policy_for_day(), _record_policy_history_entry(), and upsert() while preserving reverse 07Z _unavail -> 06Z resolved convergence in _store_policy()."
-    ]
-  },
-  "review_reopen_round_6": {
-    "pr": 9452,
-    "reopened_head": "e3ae23783f1bea736fbc9b6a654b9abe3f69f050",
-    "reviewer": "Codex",
-    "addressed": [
-      "1. Tracked per-event chronological sim_active_bid / sim_retired_bids inside _reconcile_rows_from_events() instead of applying the final end-of-history retired_bindings set to every historical upsert(). In A(12/08 00Z, 06Z .05) -> B(12/08 07Z, 08Z missing) -> C(12/09 00Z), B legally replaces A on 12/08 (B / None, failed/1) while genuine retired-binding reclaims (e.g. A at 09Z) remain rejected.",
-      "2. Removed catalog effective_at fallback from cand_eff_at in _prepare_verified_replay_events() so catalog metadata only validates and never substitutes for missing per-event rollover proof. Aligned account_facts.binding_lineage verified_forward rollover with runtime_summary.py (_facts_kind == 'book': requires non-bool int ledger_revision). Unproven rollover events are rejected without entering LADDER_EVIDENCE_KEY or sim_rows, keeping history_complete=False (failed/1) when no binding event proves rollover.",
-      "3. Preserved POLICY_RESOLVED_DAY_KEY = q_day in _quarantine_pre_upgrade_policy_key() (using include_latest_event_at=False from _apply_event() so advancing _binding_latest_event_at never blocks later valid days). Refused ladder-bearing reads on quarantined days (obs_iso <= q_day or quarantined same_day_row) in _store_policy() while allowing strictly fail-closed missing-threshold reads to record POLICY_OBSERVED_AT_KEY. Guarded _snapshot_outgoing_policy_to_history(), _record_policy_history_entry(), upsert() (reject new_key <= old_key, keep quarantine on new_key > old_key), and _apply_event() so resent/delayed 06Z .05 never resurrects quarantined rows.",
-      "4. Defined _QUARANTINE_UNAVAILABLE_REASON = 'pre_upgrade_row_policy_unverified' and ignored it in preserve_stored_policy_evidence() and _record_ladder_evidence_fact() so transient quarantine never pollutes error_without_day / first_error_day. Rebuilt LADDER_EVIDENCE_KEY entry cleanly from replay_events on verified_complete=True (preserving only history_truncated), eliminating transient quarantine pollution on retained_only -> restart -> verified=1 while retaining genuine errors such as CapitalPoolReadError.",
-      "5. Separated resolved vs failed read timestamp ordering across _record_policy_history_entry(), _pick_day_policy_candidate(), _idle_policy_facts(), and _recompute_affected_derived_rows(..., event_is_unavail=...) so a later failure (12/09 07Z CapitalPoolReadError) never blocks a late-arriving earlier resolved read (12/09 04Z missing limits) from recomputing gap days (12/10 = None) while preserving 12/09 policy_unavailable.",
-      "6. Updated _newer_unavailable() to compare via _ts_compare(), rejected same-day failures <= prev_obs in _store_policy(), and unified same-digest, unavailable-on-resolved, resolved-on-unavailable (including new_key == old_key valuation 07Z fail -> 06Z .05), and resolved-on-resolved policy_unavailable side-car handling in upsert(). Verified 06Z .05 -> 07Z fail -> 08Z .05 clears stale failure, reverse 08Z .05 -> 07Z fail ignores stale failure, and reverse 07Z fail -> 06Z .05 preserves the newer 07Z failure."
-    ]
-  },
-  "review_reopen_round_7": {
-    "pr": 9452,
-    "reopened_head": "6975f749805035c75aed47bae1c87441e196b758",
-    "reviewer": "Codex",
-    "addressed": [
-      "1. Broadened _is_unverified_pre_upgrade_row() (removed the _row_has_ladder_evidence bypass; returns False when rank < 1 or already quarantined; returns True when _runtime_binding_id is missing or when is_pre_upgrade and _policy_observed_at is missing on a resolved/ladder row) and _is_policy_key_pre_upgrade_unverified() (covers pre-upgrade risk_policy_digest without _pool_risk_policy_observed_at). Preserved R6 Finding 3's _store_policy() incoming_has_ladder quarantine check so fail-closed missing-threshold reads still record POLICY_OBSERVED_AT_KEY while ladder-bearing reads stay refused. Guarded upsert() (preserving row's _runtime_binding_id on quarantined rank 1->2), _idle_policy_facts(), _recompute_affected_derived_rows(), and _apply_event() rank 1->2 snapshot so legacy missing-limit rows stay quarantined across ranks, duplicate resends, cross-day late arrivals, and restarts (history_complete=False, failed/1).",
-      "2. Removed day_after_close_binding from _reconcile_rows_from_events() and extracted _build_verified_replay_plan() with strict _prove_row_binding() ownership verification. Multi-binding unlabelled pre-upgrade rows require unique binding proof (excluding later bindings not yet effective and earlier bindings only when binding_last_day < day_iso and a later binding either already arrived before close or is never_filled with effective_at < close and no event on day_iso). Any unproven row downgrades verified_complete=False BEFORE LADDER_EVIDENCE_KEY or rows are mutated, refusing to borrow B's 0.05 across ambiguous A->B rollovers for unavailable_reason, missing account_facts, and non-empty positions (incomplete=1, verified=0, history_complete=False, failed/1).",
-      "3. Allowed post-close runtime_state_snapshot/heartbeat events to run idle merge onto existing rank=2 rows in both _apply_event() and _build_verified_replay_plan() (never creating a rank=0 placeholder when has_rank2 is True), reconciled persisted rank=2 rows with rank=1 sim_rows when policy-less pnl_snapshot is omitted by #9448's reader, added is_rank1_missing_cache guard in upsert() so policy-less rank=1 idle rows do not fabricate spurious policy_unavailable sidecars, and reconciled policy_unavailable sidecars by timestamp in upsert()'s new_key < old_key resolved-on-resolved branch. Verified all cross-permutations (pnl_fail_06+idle_05_07, idle_05_06+pnl_fail_07, pnl_05_06+idle_fail_07, idle_fail_06+pnl_05_07, pnl_no_pol_06+idle_05_07, idle_05_06+pnl_no_pol_07, pnl_05_06+idle_no_pol_07, and day-0 pnl_05_06+idle_no_pol_07) converge identically across fresh-fwd, fresh-rev, frozen b9495a9d fwd+replay, and frozen b9495a9d rev+replay.",
-      "4. Clarified policy_observed_at_max vs _MAX_POLICY_OBSERVED_AT_BYTES=40 in runtime_budget: 34 B is the JSON-quoted length of a typical 32-char microsecond+offset RFC3339 timestamp (\"2026-12-31T23:59:59.999999+08:00\", 66 B compact top-level field); the enforced 40-byte content cap allows up to 42 B JSON-quoted (74 B compact top-level field, 75 B with trailing comma). No new writers, tables, or schedules added; manifest_sync_required=true remains."
-    ]
-  },
-  "review_reopen_round_8": {
-    "pr": 9452,
-    "reopened_head": "474121948004aa4ea695c6c6857b42998b0de955",
-    "reviewer": "Codex",
-    "addressed": [
-      "1. Checked persisted _binding_first_event_at in _prepare_verified_replay_events() (adding cur_binding/cur_first_at check to _ambiguous_later_binding() and failing closed instead of unconditionally discarding unproven candidates; only discarding when bid==cur_binding and event_at < cur_first_at to preserve R6 Finding 2's genuine rejected rollover). In _build_verified_replay_plan(), added _binding_provably_inactive_on_day() and removed blind same-rank skips for both rank=1 and rank=2 rows so unlabelled rows require provable ownership across later bindings. In record_replayed_ladder_events(), reset replay_events=events when verified_plan is None so positive evidence (e.g. warmup variant B 04Z v3 .05) stays recorded in LADDER_EVIDENCE_KEY while history_complete remains False and both probes report failed/1 across restarts.",
-      "2. Reconciled later same-day policy changes (e.g. non-flat positions=[{symbol:2330,quantity:100}] or account_facts={unavailable_reason:LedgerError} with same-digest missing limits) onto rank=1 sim_rows at the end of _build_verified_replay_plan() via _effective_policy_for_day(), even when no second flat/idle row was produced. Verified fresh vs upgraded parity and failed/1 on both probes across restarts.",
-      "3. Added _reconcile_row_from_sim_row() (strictly for rank=2 valuation rows) and invoked it from _reconcile_rows_from_events() so winning measurement fields (equity, initial_cash, cash, notionals, basis, valuation_as_of, nulls_base) and policy fields/sidecars stay coupled and trigger finalize() series recomputation (drawdown_pct=0.13 on equity=87000/cash=86000 vs 100000/99000). Updated upsert()'s new_key == old_key branch for _policy_resolved(base) on _policy_unavailable(row) when row_fail_obs > base_pobs. Verified both orders (07Z->06Z, 06Z->07Z) and both policy directions with exact fresh vs upgraded parity and both probes across restarts.",
-      "4. Corrected test_pool_risk_snapshot.py:4649-50 #9448 reader filter/comment to include policy-less runtime_state_snapshot/pnl_snapshot/drawdown_snapshot and policy-bearing events while excluding plain heartbeats. No new writers, tables, or schedules added; manifest_sync_required=true remains."
-    ]
-  },
-  "review_reopen_round_9": {
-    "pr": 9452,
-    "reopened_head": "732b9334eb509069995c20aae35696d4262c7a84",
-    "reviewer": "Codex",
-    "addressed": [
-      "1. Persisted bounded _runtime_binding_id on all proven ownership branches in _reconcile_rows_from_events() (including sim_row=None for both rank=1 and rank=2 rows), required bounded proof in _build_verified_replay_plan() for unlabelled rows, and defaulted _same_binding_row_for_day(allow_unlabelled=False) so _idle_policy_facts() (row_map), _record_policy_history_entry(), _prune_policy_history(), and existing_rows_by_day never treat unlabelled rows as current-binding policy history (keeping allow_unlabelled=not bool(_retired_binding_ids) only for legacy fail-closed quarantine/refusal checks). Passed explicit effective-timestamp binding_start_iso in _apply_event(). Verified A(12/08 04Z .05, 06Z plain hb) -> B(12/09 04Z no pol, 12/10 06Z .05) -> double startup -> 12/09 07Z B plain hb + 17d (plus gap_day and rollover_to_c) leaves 12/09 None with exact parity and failed/1 on both probes.",
-      "2. Added _row_has_own_valuation_policy() and unified borrowed-policy vs own-valuation-policy updates across upsert() (new_key < old_key branch), _build_verified_replay_plan() (rank=2 sim_rows post-loop reconciliation), and new _reconcile_rank2_policy_for_day() wired into _apply_event() after pnl_snapshot upsert and after policy-event recomputation. Narrowed skip_refused_same_day to legacy rows with _policy_observed_at is None so a later 08Z idle cannot skip a newer 07Z same-valuation_as_of valuation. Verified 2A (all 6 permutations of 06Z idle .05, 07Z pnl CapitalPoolReadError, 08Z idle missing), 2B (all 6 permutations of 06Z idle .05, 07Z idle missing, 08Z pnl CapitalPoolReadError), 2C (non-flat 2330 qty=100 pos/miss across all 6 permutations), 2D (06Z val .05, 08Z idle, 07Z val missing), and 2E (06Z pnl fail -> 07Z non-flat .05 -> omitted 08Z flat policy-less heartbeat) converge identically across fresh, real b9495a9d double-startup, and both probes.",
-      "3. Added _is_rank1_missing_policy_row() and enforced explicit read-failure precedence over policy-less rank=1 rows in upsert() (new_key == old_key unavailable-on-unavailable and resolved-on-unavailable), _record_policy_history_entry(), _recompute_affected_derived_rows() (also syncing _observed_at on unavailable rows), and _reconcile_rows_from_events() (b_lat fallback for sim_row=None and _observed_at sync). Verified 12/08 07Z policy-less idle -> 04Z CapitalPoolReadError (plus 04->07 and 07->06) converge on CapitalPoolReadError with identical source_ref/digest, pool_observations, pool_drawdown_ladder_history, and failed/1 on both probes.",
-      "4. Tracked chronological sim_holidays and first_holiday_day in _build_verified_replay_plan(), persisted HOLIDAYS_KEY and upgraded rank=1 calendar_basis on/after first_holiday_day in both _reconcile_rows_from_events() (re-finalizing when holidays or rows change) and _apply_event() (upgrading existing rank=1 rows >= val_day_iso and persisting HOLIDAYS_KEY even when no other outcome fired). Verified 12/08 07Z policy-less idle -> 04Z valuation with calendar_evidence -> 12/09 06Z policy-less idle (and prior 12/07 idle staying weekday_default_no_evidence) match identically on HOLIDAYS_KEY, calendar_basis, source_ref/digest, pool_observations, pool_drawdown_ladder_history, and both probes. No new writers, tables, or schedules added; manifest_sync_required=true remains."
-    ]
+  "review_reopen_history": {
+    "note": "Rounds 1-9 findings and fixes are kept verbatim in the referenced blob (read with git cat-file -p).",
+    "blob": "f6a4c1d33dd03389c896737aa2d5e4ba9afc1beb",
+    "reviewed_heads": {
+      "review_reopen_round": "458319d65eec3a18ab3f56d4b06f022aa6176e9d",
+      "review_reopen_round_2": "9e8e9cacb79cf2b92ae68ce2da6f2d8ff492a2ec",
+      "review_reopen_round_3": "1780c3e35bb4f8e869fe24adf892a9c7cbb90d9b",
+      "review_reopen_round_4": "94857c91673c9d209982912f0df6a068ae65e130",
+      "review_reopen_round_5": "4a395d99f8abac7374edcbe2909f127372a396b3",
+      "review_reopen_round_6": "e3ae23783f1bea736fbc9b6a654b9abe3f69f050",
+      "review_reopen_round_7": "6975f749805035c75aed47bae1c87441e196b758",
+      "review_reopen_round_8": "474121948004aa4ea695c6c6857b42998b0de955",
+      "review_reopen_round_9": "732b9334eb509069995c20aae35696d4262c7a84"
+    }
   },
   "review_reopen_round_10": {
     "pr": 9452,
