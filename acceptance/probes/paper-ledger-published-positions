@@ -190,9 +190,23 @@ def read_inputs(args):
     if args.snapshot:
         data = read_json_file(args.snapshot)
         return data["bindings"], lambda runtime_id: data["summaries"].get(runtime_id)
-    tenant = os.getenv("PANTHEON_TENANT_ID", "default")
+
+    from services.runtime_auth import resolve_runtime_manager_auth
+
+    tenant = os.getenv("PANTHEON_TENANT_ID", "default").strip()
+    # The reconciler can have operator credentials. Mint only a tenant-scoped viewer JWT.
+    auth = resolve_runtime_manager_auth(env={
+        **os.environ,
+        "PANTHEON_RUNTIME_MANAGER_TOKEN": "",
+        "PANTHEON_RUNTIME_MANAGER_TOKEN_FILE": "",
+        "PANTHEON_RUNTIME_MANAGER_ROLES": "viewer",
+        "PANTHEON_RUNTIME_MANAGER_TENANT_ID": tenant,
+        "PANTHEON_RUNTIME_MANAGER_JWT_TTL_SECONDS": "120",
+    })
+    if auth.source != "jwt_mint" or auth.tenant_id != tenant or tenant == "*" or "," in tenant:
+        raise ValueError("Runtime JWT signing configuration and a single tenant are required")
     catalog = owner_json(args.runtime_manager_url.rstrip("/") + "/api/runtime-bindings",
-                         os.getenv("PANTHEON_RUNTIME_MANAGER_TOKEN", ""), tenant)["bindings"]
+                         auth.current_token(), tenant)["bindings"]
     token = os.getenv("PANTHEON_TELEMETRY_SERVICE_TOKEN", "")
     return catalog, lambda runtime_id: owner_json(
         args.telemetry_url.rstrip("/") + "/api/telemetry/runtime-summaries/" + quote(runtime_id, safe=""),

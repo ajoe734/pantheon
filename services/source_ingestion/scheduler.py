@@ -501,7 +501,25 @@ def compact_receipt_payload(payload: Mapping[str, Any]) -> tuple[Mapping[str, An
 
 
 _TAIL_ID_RE = re.compile(rb'"record_id":"((?:[^"\\]|\\.)*)","record_type":"([a-z_]+)"')
-_CREATED_AT_RE = re.compile(rb'"created_at":"([^"]+)"')
+# In sorted receipt payloads this field precedes evidence_refs. A nested
+# created_at must never stand in for a missing receipt timestamp.
+_CREATED_AT_RE = re.compile(rb'^\{"payload":\{(?:"connector_id":"(?:[^"\\]|\\.)*",)?"created_at":"([^"]+)"')
+# fromisoformat alone normalizes malformed offsets such as +00:60.
+_JOURNAL_TIME_RE = re.compile(r"\d{4}-\d\d-\d\d[T ]\d\d:\d\d:\d\d(?:\.\d{1,6})?(?:Z|[+-]\d\d(?::?[0-5]\d)?)")
+
+
+def _retention_instant(value: str | datetime) -> datetime | None:
+    """Require an explicit zone before using a journal time to authorize deletion."""
+    try:
+        if isinstance(value, str):
+            if not _JOURNAL_TIME_RE.fullmatch(value):
+                return None
+            value = datetime.fromisoformat(value.replace("Z", "+00:00"))
+        if value.utcoffset() is None:
+            return None
+        return value.astimezone(timezone.utc)
+    except (ValueError, OverflowError):
+        return None
 
 
 def receipt_retention_days(default: int = DEFAULT_RECEIPT_RETENTION_DAYS) -> int:
@@ -648,10 +666,17 @@ def scan_journal(
     (lineage). Only small non-receipt rows are parsed; memory is bounded by the id sets.
     """
     scan = JournalScan()
-    created: dict[str, str | None] = {}
+    cutoff = _retention_instant(now or datetime.now(timezone.utc)) if retention_days > 0 else None
+    if cutoff is not None:
+        try:
+            cutoff -= timedelta(days=retention_days)
+        except OverflowError:
+            # The window reaches before the earliest representable receipt.
+            cutoff = None
+    expired: set[str] = set()
     watermark_runs: dict[str, str | None] = {}
     frontier_runs: dict[str, str | None] = {}
-    run_state: dict[str, tuple[str, str, str]] = {}
+    run_state: dict[str, tuple[str, datetime | None, str]] = {}
     try:
         handle = path.open("rb")
     except OSError:
@@ -668,8 +693,14 @@ def scan_journal(
                 scan.receipts += 1
                 if len(line) > RECEIPT_LINE_BUDGET_BYTES:
                     scan.oversize_receipt_lines += 1
-                match = _CREATED_AT_RE.search(line, 0, 4096)
-                created[record_id] = match.group(1).decode() if match else None
+                if cutoff is not None:
+                    match = _CREATED_AT_RE.match(line, 0, 4096)
+                    stamp = _retention_instant(match.group(1).decode(errors="replace")) if match else None
+                    # As in replay, the last receipt for this run wins.
+                    if stamp is not None and stamp < cutoff:
+                        expired.add(record_id)
+                    else:
+                        expired.discard(record_id)
                 continue
             if len(line) > 256 * 1024:
                 continue
@@ -683,26 +714,22 @@ def scan_journal(
                 frontier_runs[record_id] = payload.get("ingest_run_id")
             elif record_type == "ingest_run":
                 run_state[record_id] = (
-                    str(payload.get("status") or ""), str(payload.get("started_at") or ""),
+                    str(payload.get("status") or ""), _retention_instant(str(payload.get("started_at") or "")),
                     str(payload.get("connector_id") or ""))
     pinned: set[str] = {str(v) for v in watermark_runs.values() if v}
     pinned.update(str(v) for v in frontier_runs.values() if v)
     pinned.update(str(v) for v in extra_pinned_run_ids if v)
-    newest: dict[str, tuple[str, str]] = {}
+    newest: dict[str, datetime] = {}
     for run_id, (status, started, connector) in run_state.items():
-        if status not in {"completed", "failed", "rejected"}:
+        if status not in {"completed", "failed", "rejected"} or started is None:
             pinned.add(run_id)
-        if connector and (connector not in newest or started >= newest[connector][0]):
-            newest[connector] = (started, run_id)
-    pinned.update(run_id for _, run_id in newest.values())
+        if connector and started is not None and (connector not in newest or started > newest[connector]):
+            newest[connector] = started
+    # Protect every tied latest run, independent of row order or offset spelling.
+    pinned.update(rid for rid, (_, started, connector) in run_state.items() if started == newest.get(connector))
     scan.pinned_ids = frozenset(pinned)
-    if retention_days > 0:
-        cutoff = (now or datetime.now(timezone.utc)) - timedelta(days=retention_days)
-        cutoff_text = cutoff.strftime("%Y-%m-%dT%H:%M:%S")
-        scan.drop_ids = frozenset(
-            rid for rid, stamp in created.items()
-            if stamp and stamp[:19] < cutoff_text and rid not in pinned
-        )
+    expired.difference_update(pinned)
+    scan.drop_ids = frozenset(expired)
     return scan
 
 
