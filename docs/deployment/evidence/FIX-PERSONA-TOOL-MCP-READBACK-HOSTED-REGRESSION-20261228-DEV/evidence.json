@@ -120,5 +120,21 @@
     "retained_grants": "An approved decision can still own an active grant after its original revision becomes superseded. Testing that lineage on the returned head gave four failures. Three invalid grants passed silently and the valid case had no MCP result. Check only retained tools bound to the selected decision against its original approved_delta and the current readbacks. A later regrant is excluded. All eight effective and inherited matrix cases passed after the fix.",
     "rerun": "Fresh archive of tested_commit, all seven task files compared before evidence update. Provisioned and built the plugin as in validation. The four-file pytest batch passed 363 tests and 35 subtests with four opt-in container skips. Agent sync and profile revisions passed 107 tests. Both batches exited 0. The base rejected the three-server fixture and worker mode. Loopback registration CLI replay passed the 200, known 503, unknown 503 and 401 controls with no raw diagnostic or configuration values in the reports.",
     "delivery": "Fresh CI and independent review required on the new PR head. No hosted access or grant mutation."
+  },
+  "checkout_timeout_return": {
+    "pr": 9459,
+    "returned_head": "5576e79faf4e9e68a534a8332587db8efa5fdc90",
+    "base": "6c76aada5e6ef41b256dc25e4cfbac75039dd896",
+    "ci": "Branch CI Gate 52271690352 attempt 1 ended cancelled. 13 of 15 jobs succeeded, including Smoke acceptance, runtime and all three sweep shards. Job 161650323720 passed 84 persona probe tests and all 297 Taiwan refresh tests in 518.3 seconds for the latter file.",
+    "residual_finding": {
+      "owner_area": "Branch CI checkout reliability",
+      "observation": "Job 161650323682 reached the 20 minute job limit during actions/checkout@v6. The last command before cancellation was git fetch. Database setup and the postgres test step were skipped. Aggregate job 161661163468 failed. This run provides no postgres test verdict.",
+      "disposition": "Report checkout timeout and earlier market refresh timing to the coordinator. Leave workflow, time limits and service runtime unchanged on this return."
+    },
+    "tested_commit": "a09be466c3e7db15681ddbe0d87a675322018b8b",
+    "validation": "Compared all seven task files in the isolated test tree with tested_commit before this evidence update. Built the plugin and reran both validation batches above. The four-file batch passed 363 tests and 35 subtests with 4 opt-in container skips. Agent sync and profile revisions passed 107 tests. Both exited 0.",
+    "adapter_probe": "The adapter test now replays the actual TestClient responses at the urllib boundary of verify_mcp_registration. All three active servers passed. Missing and incorrect credentials gave 401. An expanded reference gave the fixed invalid_governed_mcp_server reason. Unknown exceptions gave readback_unavailable.",
+    "replay": "On the same three-service fixture origin/dev rejected both the server set and worker mode. The candidate passed. Loopback CLI replay returned exit 0 for HTTP 200 and exit 1 for known 503, unknown 503 and 401. No private text, credential or configuration values appeared.",
+    "delivery": "New head requires fresh checks and independent review. Hosted verification remains with the parent task."
   }
 }
