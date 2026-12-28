@@ -8,10 +8,12 @@
   "manifest_sync_required": true,
   "behaviour": {
     "schedule": "capture-close runs capture_volume_components after price close and suspension capture; trading days only, 18:00-23:05 Asia/Taipei; no new timer or service.",
-    "symbols": "<collector data root>/state/volume-component-symbols.txt, comma/whitespace separated, <=16 KiB, first 200 unique kept. Missing/empty: not_configured; invalid: no request.",
+    "symbols": "<collector data root>/state/volume-component-symbols.txt, comma/whitespace separated, <=16 KiB, the TWSE symbols among the first 200 distinct entries of any venue are kept. Missing/empty: not_configured; invalid: no request.",
+    "timing": "A row's fetched_at is when its own report response arrived; manifest and index finished_at follow the last response, for scheduled and manual runs.",
+    "integrity": "Collector verification (publish, recovery, packing and pruning) and Pantheon ingest require every record field and the fields, source_rows and report_total_row lists in each raw record, equal to the row in type and value.",
     "once_per_day": "Reserved run_id volume-components-<date> plus day ledger. Decision, reservation, fetch, publish, refusal and accounting share one critical section (volume-components.lock). Recovery verifies manifest, items.jsonl, date, source, run_id, dataset, status and raw content; damaged bundles are kept as evidence.",
     "refusals": "Manual and scheduled entries share VOLUME_COMPONENTS_STATE_KEY. 403/login: no same-day retry, 2 consecutive pause until policy change. 429: paused until max(24h, Retry-After). Mixed auth+429 pause history enforces policy change and 429 retry_at independently without clearing or shortening active retry_at; explicit null retry_at on any 429 pause fails closed. Paused ticks consume 0 attempts. Price source state remains separate.",
-    "concurrency": "Collector: non-blocking flock volume-components.lock; index.json under state lock. Pantheon: non-blocking flock volume-components.lock shared by writer and RetentionSweeper; independent sweeper instances fail closed with store_busy.",
+    "concurrency": "Collector: non-blocking flock volume-components.lock; index.json under state lock. Pantheon: non-blocking flock volume-components.lock shared by writer and RetentionSweeper; independent sweeper instances fail closed with store_busy. A pull that finds the store lock held reads, writes and acknowledges no components bundle, delivers prices, reports collector_volume_components_store_busy and stores the components on a later pull.",
     "capacity": "Collector: 600 bundles, 1 GiB (packing peak reserved via max(largest, incoming, incoming_pack_peak)), 4 MiB per trade date as an upper bound (dates are taken from a manifest only when the whole bundle verifies and no loose raw file is unlisted, else all its bytes and pack peak count on every requested and known date; loose raw files of another date excluded, every other byte of a bundle counted for each of its dates, plus largest unpacked bundle's .raw.zip.partial archive upper bound per date minus any existing .raw.zip.partial), exact serialized items/manifest bytes via measure_component_bundle_bytes (incl. JSON escapes and manual request_scope), .pruning-* counted, no overwrite; run_id matches ^volume-components-[A-Za-z0-9._-]+$, no '..', <=44 chars. Pantheon: 4 GiB including queue file (compact JSON <=40 KiB, VOLUME_COMPONENTS_DEFERRED_MAX_BYTES=40960) and stopped temporaries; each admission reserves JSON-escaped manifest fields, per-component serialized metrics/title/core_row bytes, run files, paged cache manifest rewrite peak, max item raw temp, and 128 KiB for queue and receipt temporaries, and holds that byte reservation across later bundles in the same pull. Refused bundles are degraded, queued for replay and never block later price bundles; a full queue or store skips the queue write and the missing receipt finds the bundle again. Corrupt, unreadable or abnormal pre-existing queues and caches are preserved untouched, degrade as queue_damaged/cache_unverified, never block prices and keep replay via unstored scan. Receipts and queue writes are checked against the 4 GiB, settling never creates a cache, queue entries older than 730 days are ignored. A scheduled pull that only meets capacity refusals is acknowledged as verified-empty and stays degraded.",
     "late_and_interrupted": "On an idle pull, component bundles at or behind the cursor with no sealed cache (younger than 730 days) are read again; index time is never rewritten. A receipt is written once, never over an existing one, and only for a cache holding exactly its listed producer files with every cached row in a run file; a changed cache is left as found and reported degraded. Only an uncommitted, unreferenced, unpinned cut-off run (backing cache present without persisted_boundary.json and protection verified with readable PinSource and verdict stores; unset/unreadable pins fail closed) is renamed to <run>.<hash>.damaged under the lock (stripping only trailing .jsonl[.gz] so dotted run ids stay intact) and replayed once; committed, protected or unverifiable mismatched runs are preserved and remain visible as run_damaged across idle pulls, price pulls and restarts while prices continue to flow. Deferred queue entries accept only exact canonical component cursors (no |items= suffix, no non-component run ids); corrupt/invalid queues are preserved untouched, degrade as queue_damaged, and never replay prices. On the collector host, unreadable or corrupt collector-state.json raises CollectorStateError, preserves the file untouched, and refuses component requests without resetting price state, quotas or pauses."
   },
@@ -389,6 +391,45 @@
       "services intraday_volume* and acceptance/test_retention_dry_run.py: 589 passed",
       "the 4 new cases fail with runner.py of 05c576a1a2",
       "services code unchanged; reconciliation and hosted-probe suites not rerun locally"
+    ],
+    "hosted": "Not run."
+  },
+  "review_findings_82430530cd": [
+    {
+      "finding": "1 a raw record lacking volume, symbol or response_sha256 passed both verifiers and was stored",
+      "fix": "both sides require the record fields and compare types and values",
+      "proof": [
+        "a_raw_record_lacking_a_field_is_refused_on_both_sides"
+      ]
+    },
+    {
+      "finding": "2 rows and the manifest were dated at the tick, before the responses arrived",
+      "fix": "rows are dated per response and the run is finished after the last one",
+      "proof": [
+        "rows_are_dated_when_their_response_arrived"
+      ]
+    },
+    {
+      "finding": "3 a busy components store stopped price delivery",
+      "fix": "the pull leaves components out, delivers prices and stores the components later",
+      "proof": [
+        "a_busy_components_store_does_not_hold_back_prices"
+      ]
+    },
+    {
+      "finding": "4 the collector cut the symbol list after removing TPEx, the Pantheon filter before",
+      "fix": "both cut the first 200 distinct entries, then keep TWSE",
+      "proof": [
+        "the_collector_and_the_pantheon_filter_cut_the_list_at_the_same_entry"
+      ]
+    }
+  ],
+  "verification_82430530cd_fixes": {
+    "results": [
+      "deploy/collector/tests: 857 passed, 8 skipped",
+      "services intraday_volume_basis, intraday_volume_bounds and acceptance/test_retention_dry_run.py: 448 passed",
+      "services intraday_volume_retention, intraday_reconcil* and acceptance/test_intraday_hosted*: 789 passed",
+      "the 14 new cases fail with the code of 82430530cd"
     ],
     "hosted": "Not run."
   }
