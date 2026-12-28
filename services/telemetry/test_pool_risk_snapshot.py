@@ -8195,3 +8195,96 @@ def test_round28_upgrade_and_replay_reach_one_verdict(tmp_path, monkeypatch, nam
         row = _r18_row(fresh, date(2026, 12, checked))
         assert (row["equity"], row["drawdown_utilisation"], row["peak_equity"]) == expected
     assert max(r["peak_equity"] or 0.0 for r in fresh["pool_risk_snapshots"]) == 100000.0
+
+
+# R29 reproductions: reads after d0 as (December day, hour, cash, fill_count, revision), and the window length.
+_R29_D21 = ((10, "04", 93500.0, 2, 9), (10, "07", 93500.0, 1, 11), (8, "08", 93500.0, 2, 12))
+_R29_CASES = {
+    "refused_preclose": (_R29_D21, 21),
+    "refused_preclose_peak": (((10, "04", 150000.0, 2, 9), *_R29_D21[1:]), 23),
+    "late_day_rewrite": (((10, "07", 93500.0, 2, 9), (9, "04", 100000.0, 2, None), (10, "08", 100000.0, 1, 9)), 21),
+    "late_day_rewrite_after_zero": (
+        ((10, "07", 93500.0, 2, 9), (9, "04", 100000.0, 2, None), (10, "08", 100000.0, 1, 9),
+         (9, "07", 0.0, 1, 9)), 20),
+    "refused_zero_close": (((9, "07", 0.0, 1, 9),), 20),
+    "zero_of_another_day": (((10, "07", 0.0, 1, None), (9, "06", 93500.0, 1, None)), None),
+    "no_equity_yet": (((9, "06", 96000.0, 1, 9), (8, "04", 50000.0, 2, 9), (9, "04", 96000.0, 1, None)), None),
+}
+_R29_ORDERS = [
+    (name, order)
+    for name, (reads, _) in _R29_CASES.items()
+    for order in itertools.permutations(range(len(reads)))
+]
+
+
+@pytest.mark.parametrize("name,order", _R29_ORDERS)
+def test_round29_upgrade_replay_and_redelivery_agree(tmp_path, monkeypatch, name, order):
+    reads, count = _R29_CASES[name]
+    rt = f"rt-r29-{name}-{''.join(map(str, order))}"
+    middle = []
+    for i, (day, hour, cash, fills, revision) in enumerate(reads):
+        event = _r23_read(rt, date(2026, 12, day), hour, cash, f"m{i}", fills, revision)
+        if cash == 50000.0:
+            event["metadata"]["account_facts"].update(positions=_R27_HELD, realized_pnl=0.0)
+        middle.append(event)
+    seq = [_r23_read(rt, date(2026, 12, 8), "06", 100000.0, "d0", 1, 10), *[middle[i] for i in order]]
+    days = _trading_days_from(date(2026, 12, 8), count) if count else []
+    if days:
+        seq += _r23_tail(rt, days, max(r[0] for r in reads) - 7, 2)
+    fresh = _r12_fresh(tmp_path, seq, rt)
+    path, upgraded = _r12_upgrade_twice(tmp_path, seq, rt)
+    served = [upgraded]
+    for where in (tmp_path / "fresh.json", path):
+        served += [_r21_redeliver(where, rt, [event]) for event in middle]  # each one, after a restart
+    window = [r["as_of"] for r in fresh["pool_risk_snapshots"]]
+    if days:
+        assert window[-1] == days[-1].isoformat() and len(window) >= 19
+    for later in served:
+        assert [r["as_of"] for r in later["pool_risk_snapshots"]] == window
+        assert _r13_measurements(later) == _r13_measurements(fresh)
+        assert _r15_health(later) == _r15_health(fresh)
+    if days:
+        expected = ("failed", 1) if _r15_health(fresh)["status"] == "unknown" else ("passed", 0)
+        _r19_probes(monkeypatch, fresh, upgraded, days[-1], *expected)
+    # The verdicts themselves, so agreement on a wrong answer cannot pass.
+    assert max(r["peak_equity"] or 0.0 for r in fresh["pool_risk_snapshots"]) in (0.0, 100000.0)
+    if name == "refused_preclose":
+        row = _r18_row(fresh, date(2026, 12, 10))
+        assert (row["equity"], row["drawdown_utilisation"]) == (93500.0, 1.3)
+    elif name == "refused_preclose_peak":
+        assert fresh["pool_risk_snapshots"][-1]["drawdown_utilisation"] == 0.0
+    elif name == "late_day_rewrite" and order == (0, 1, 2):
+        row = _r18_row(fresh, date(2026, 12, 10))
+        assert (row["equity"], row["drawdown_utilisation"]) == (93500.0, 1.3)
+    elif name == "refused_zero_close":
+        assert _r18_row(fresh, date(2026, 12, 9))["drawdown_utilisation"] == 0.0
+    elif name == "zero_of_another_day" and order == (0, 1):
+        assert _r18_row(fresh, date(2026, 12, 9))["drawdown_utilisation"] == 1.3
+    elif name == "no_equity_yet":
+        assert all(r["equity"] is None for r in fresh["pool_risk_snapshots"])
+
+
+def test_round29_row_cap_holds_after_the_journal_seeds_rows(tmp_path):
+    days = _trading_days_from(date(2025, 1, 2), 401)
+    rt = "rt-r29-cap"
+    seq = _r23_tail(rt, days, 0, 1)
+    for event in seq:
+        event["metadata"]["account_facts"]["ledger_revision"] = 10
+    fresh = _r12_fresh(tmp_path, seq, rt)
+    path, upgraded = _r12_upgrade_twice(tmp_path, seq, rt)
+    stored = []
+    for where in (tmp_path / "fresh.json", path):
+        for _ in range(2):  # and again after a restart
+            _r21_redeliver(where, rt, [seq[-1]])
+            state = json.loads(where.read_text())
+            found = [state]
+            while found:
+                node = found.pop()
+                if isinstance(node, dict):
+                    if prs.ROWS_KEY in node:
+                        stored.append([r["as_of"] for r in node[prs.ROWS_KEY]])
+                    found += node.values()
+    assert len(stored) == 4
+    assert all(kept == [d.isoformat() for d in days[1:]] for kept in stored)
+    assert _r13_measurements(upgraded) == _r13_measurements(fresh)
+    assert _r15_health(upgraded) == _r15_health(fresh)

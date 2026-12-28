@@ -1125,6 +1125,7 @@ _MAX_PRECLOSE_READ_DAYS = 64
 UNBOUNDED_READS_KEY = "_pool_risk_unbounded_reads"  # per day, latest read refused for its counters (64 days)
 _UNBOUNDED_REFUSAL = "_unbounded_refusal"  # row marker: refused read time (<=40 B) a proven reading must pass
 _NON_EQUITY_REFUSAL = "_non_equity_read"  # row refused because its day's reading is not an equity
+_PRECLOSE_REFUSAL = "_preclose_refusal"  # row refused for a pre-close read; judged again on every pass
 ACCOUNT_JOURNAL_KEY = "_pool_risk_account_journal"  # {binding: [[at, fills, revision, initial_cash, cash]]}
 _MAX_ACCOUNT_JOURNAL_READS = 128
 _MAX_ACCOUNT_JOURNAL_BINDINGS = 4
@@ -2149,12 +2150,13 @@ _LEGACY_SEARCH_STATES = 20000  # per day; past it only the two orderings below c
 
 def _legacy_row_revisions(
     events: Sequence[Mapping[str, Any]],
-) -> tuple[dict[str, int], Callable[[str, tuple[float, float]], int]]:
+) -> tuple[dict[str, int], Callable[..., int]]:
     """Highest revision the inventory's own events can give each day's pre-upgrade flat row.
 
     Returns ``(in_order, any_order)``. Delivery order was not retained, so ``any_order(day, pair, needed)`` tries
-    orders of that day's events and counts only those ending on ``pair``; only a judgement that replaces no
-    amount may rely on it. The search stops at ``needed`` or at its bound, keeping what it has proven.
+    orders of that day's events and counts only those ending on ``pair``; ``late`` also lets other days' account
+    reads arrive between them. Without ``late`` only a judgement that replaces no amount may rely on it; with it,
+    only one replacing a value the ledger refused. The search stops at ``needed`` or at its bound, keeping what it has proven.
     """
     by_day: dict[str, list[tuple[Any, ...]]] = {}
     for ev in events:
@@ -2173,13 +2175,19 @@ def _legacy_row_revisions(
         if state[7]:
             in_order[day] = state[7]
 
-    def any_order(day: str, pair: tuple[float, float], needed: int) -> int:
+    def any_order(day: str, pair: tuple[float, float], needed: int, *, late: bool = False) -> int:
         steps = by_day.get(day)
         if not steps:
             return 1
         kinds: dict[tuple[Any, ...], int] = {}
         for step in steps:
             kinds[step] = kinds.get(step, 0) + 1
+        if late:  # another day's read only moves the account: it writes no row of this day
+            for other, other_steps in by_day.items():
+                for step in other_steps if other != day else ():
+                    if step[4] is not None:
+                        moved = (step[0], False, None, None, step[4])
+                        kinds[moved] = 1
         order = list(kinds)
         first = (*before[day][:6], None, 0)
         seen = {(first, tuple(kinds[k] for k in order))}
@@ -2528,6 +2536,16 @@ def _build_verified_replay_plan(
                         account_obs_by_day[(bid, obs_iso)] = created_at
                     if adopted:
                         account_order_by_day[(bid, obs_iso)] = [raw_fc, inc_rev]
+                elif _cash_is_not_equity(raw_acc) and _ledger_count(raw_fc) is not None:
+                    # It measures no day, but the ledger's order still accepts or refuses it.
+                    account_read_ids.setdefault((bid, obs_iso), set()).add(id(ev))
+                    held_order = [(b_account.get(bid) or {}).get("fill_count"), b_account_rev.get(bid)]
+                    rev = _ledger_count(raw_acc.get("ledger_revision"))
+                    if _below_revision_floor(b_revision_floor.get(bid), raw_fc, rev, created_at) or (
+                        _ts_compare(created_at, b_account_obs.get(bid)) == 1
+                        and _ledger_order_older([raw_fc, rev], held_order)
+                    ):
+                        refused_reads.add(id(ev))
             basis_name = "runtime_state_snapshot"
         elif ev_type == "heartbeat":
             raw_meta_lfc = meta.get("ledger_fill_count")
@@ -2610,6 +2628,16 @@ def _build_verified_replay_plan(
                         account_obs_by_day[(bid, obs_iso)] = created_at
                     if adopted:
                         account_order_by_day[(bid, obs_iso)] = [raw_fc, inc_rev]
+                elif _cash_is_not_equity(raw_acc) and _ledger_count(raw_fc) is not None:
+                    # It measures no day, but the ledger's order still accepts or refuses it.
+                    account_read_ids.setdefault((bid, obs_iso), set()).add(id(ev))
+                    held_order = [(b_account.get(bid) or {}).get("fill_count"), b_account_rev.get(bid)]
+                    rev = _ledger_count(raw_acc.get("ledger_revision"))
+                    if _below_revision_floor(b_revision_floor.get(bid), raw_fc, rev, created_at) or (
+                        _ts_compare(created_at, b_account_obs.get(bid)) == 1
+                        and _ledger_order_older([raw_fc, rev], held_order)
+                    ):
+                        refused_reads.add(id(ev))
             basis_name = "last_valuation_event"
         else:
             continue
@@ -3304,50 +3332,89 @@ def _refuse_row(row: dict[str, Any], other_cash: float) -> bool:
     return True
 
 
+def _preclose_cash(current: Mapping[str, Any], binding_id: Any, day_iso: str) -> Optional[float]:
+    """The amount the ledger read on ``day_iso`` before its close, judged against every journaled read.
+
+    A read held when it arrived may be behind a read delivered later; the ledger then never showed it,
+    and the latest pre-close read it did accept stands in its place.
+    """
+    read = (current.get(PRECLOSE_READS_KEY) or {}).get(day_iso) or {}
+    if "cash" not in read:
+        return None
+    bid = str(binding_id or _current_runtime_binding_id(current) or "")
+    journal = (current.get(ACCOUNT_JOURNAL_KEY) or {}).get(bid) or []
+    at = _preclose_read_at(current, day_iso)
+    if _parse(at) is None:
+        return read["cash"]
+    held = [at, read.get("fill_count"), read.get("ledger_revision"), read["initial_cash"], read["cash"]]
+    if _ledger_count(held[1]) is None:
+        return read["cash"]
+    earlier = [r for r in journal if _ts_compare(r[0], at) == -1]
+    if _journal_accepted([*earlier, held])[-1] is held:
+        return read["cash"]
+    for accepted in reversed(_journal_accepted([r for r in journal if _read_day(r) <= day_iso])):
+        closed = _taipei_day_after_close(accepted[0])
+        if (
+            _read_day(accepted) == day_iso and accepted[4] is not None
+            and (closed is None or closed.isoformat() != day_iso)
+        ):
+            return accepted[4]
+    return None
+
+
 def _refuse_preclose_closes(
     current: Mapping[str, Any], rows: Sequence[dict[str, Any]], pool_str: str, holidays: set[date]
 ) -> bool:
     """Refuse a day that was read before its close and by no read after it, and every row carrying it.
 
     Account-only heartbeats are outside the event inventory, so such a day's close value cannot be
-    proven. The verdict depends only on which reads the day had, never on their arrival order.
+    proven. The verdict depends only on which reads the day had, never on their arrival order: an
+    earlier verdict of this function is dropped and judged again.
     """
-    reads = current.get(PRECLOSE_READS_KEY) or {}
-    measured = sorted(
-        (
-            row for row in rows
-            if str(row.get("pool_id") or "").strip() == pool_str
-            and int(row.get("_rank", 0)) == 1
-            and row.get("equity_basis") == "flat_cash_ledger"
-        ),
+    pool_rows = sorted(
+        (row for row in rows if str(row.get("pool_id") or "").strip() == pool_str),
         key=lambda r: str(r.get("as_of") or ""),
     )
+    before = [dict(row) for row in pool_rows]
+    lifted: set[str] = set()
     by_day: dict[str, dict[str, Any]] = {}
-    changed = False
-    for row in measured:
+    for row in pool_rows:
+        if int(row.get("_rank", 0)) != 1 or row.get("equity_basis") != "flat_cash_ledger":
+            continue
         day_iso = str(row.get("as_of") or "")
         by_day[day_iso] = row
         observed = row.get("_measurement_observed_at")
+        source = _taipei_date(observed)
+        source_iso = None if source is None else source.isoformat()
+        # A row carrying a lifted day copied its refusal, so it is judged again too.
+        carried_refusal = source_iso != day_iso and source_iso in lifted and not row.get(_NON_EQUITY_REFUSAL)
+        # Only evidence still held can be judged again; a rollover or the bound drops it and the verdict stays.
+        judged_again = row.get(_PRECLOSE_REFUSAL) and any(
+            "cash" in (current.get(PRECLOSE_READS_KEY) or {}).get(d, {}) for d in (day_iso, source_iso)
+        )
+        if judged_again or (row.get("measurement_unverified") and carried_refusal):
+            row.pop(_PRECLOSE_REFUSAL, None)
+            row.pop("measurement_unverified", None)
+            row.pop("_peak_equity_candidate", None)
+            lifted.add(day_iso)
         read_day = _taipei_day_after_close(observed)
         if read_day is not None and read_day.isoformat() == day_iso:
             continue
-        read = reads.get(day_iso) or {}
-        source = _taipei_date(observed)
-        if "cash" in read:
-            changed = _refuse_row(row, read["cash"]) or changed
-        elif source is not None and source.isoformat() < day_iso:
-            source_row = by_day.get(source.isoformat())
+        bid = row.get("_runtime_binding_id")
+        cash = _preclose_cash(current, bid, day_iso)
+        refuse: Optional[float] = None
+        if cash is not None:
+            refuse = cash
+        elif source_iso is not None and source_iso < day_iso:
+            source_row = by_day.get(source_iso)
             if source_row is not None:
                 if source_row.get("measurement_unverified"):
-                    high = _finite(source_row.get("_peak_equity_candidate"))
-                    changed = _refuse_row(row, high or row["equity"]) or changed
-            elif (
-                "cash" in (reads.get(source.isoformat()) or {})
-                and read_day != source
-                and is_trading_day(source, holidays)
-            ):
-                changed = _refuse_row(row, reads[source.isoformat()]["cash"]) or changed
-    return changed
+                    refuse = _finite(source_row.get("_peak_equity_candidate")) or row["equity"]
+            elif read_day != source and is_trading_day(source, holidays):
+                refuse = _preclose_cash(current, bid, source_iso)
+        if refuse is not None and _refuse_row(row, refuse):
+            row[_PRECLOSE_REFUSAL] = True
+    return before != pool_rows
 
 
 def _account_from_rows(
@@ -3440,7 +3507,11 @@ def _judge_stored_measurement(
         # Replacing the stored value needs a read that could have written this row: one after its
         # close, with no more revisions than those reads and policy changes can account for.
         explained = rewrites_explained
-        superseded = stored in closing or stored in (plan["stale_closes"].get((bid, day_iso)) or ())
+        stale = plan["stale_closes"].get((bid, day_iso)) or ()
+        superseded = stored in closing or stored in stale
+        # The ledger refused the stored value and adopted another: a late delivery explains the rewrite.
+        if not explained and stored in stale and stored not in closing and latest in closing:
+            explained = revision <= any_order(day_iso, stored, revision, late=True)
         # With no adopted read of its own, a day's refused read is only what the legacy writer left.
         # A legacy writer may also have kept a refused read of an earlier day since the adopted one.
         if (bid, day_iso) in plan["carried_days"]:
@@ -3493,11 +3564,14 @@ def _apply_measurement(row: dict[str, Any], judged: tuple[tuple[float, float], b
     if obs is not None:
         updates["_measurement_observed_at"] = obs
     changed = False
+    if not proven:
+        row.pop(_PRECLOSE_REFUSAL, None)  # this refusal stands on its own
     for key, value in updates.items():
         if key not in row or row[key] != value:
             row[key] = value
             changed = True
     if proven:
+        row.pop(_PRECLOSE_REFUSAL, None)
         for key in ("measurement_unverified", "_peak_equity_candidate"):
             if row.pop(key, None) is not None:
                 changed = True
@@ -4278,6 +4352,7 @@ def _journal_replayed_reads(current: dict[str, Any], pool_str: str, events: Sequ
         return current.get(ACCOUNT_KEY) != account
     holidays = {date.fromisoformat(d) for d in current.get(HOLIDAYS_KEY) or []}
     _refuse_preclose_closes(current, rows, pool_str, holidays)
+    rows, _ = _prune_unvalued(rows, pool_str)
     pool_rows = [r for r in rows if str(r.get("pool_id") or "").strip() == pool_str]
     others = [r for r in rows if str(r.get("pool_id") or "").strip() != pool_str]
     finalize(pool_rows, holidays=holidays, budget_full=_budget_full())
@@ -5559,8 +5634,12 @@ def _journal_live_read(
         and _parse(seen) is not None and not current.get(ACCOUNT_UNVERIFIED_KEY)
     ):
         key = [order[0], _ledger_count(order[1]), pair[0]]
-        # The journal keeps no amount for a held reading that was not an equity.
-        journaled = [r for r in reads if r[1:4] == key and r[4] in (pair[1], None)]
+        # The journal keeps no amount for a reading that was not an equity: only one of the held
+        # reading's own day can be it, never another day's.
+        matches = [r for r in reads if r[1:4] == key and r[4] in (pair[1], None)]
+        journaled = [r for r in matches if _read_day(r) == _read_day([seen])] or [
+            r for r in matches if r[4] is not None
+        ]
         if journaled:
             held = journaled[-1][1:]
             if held == [fill_count, _ledger_count(revision), init_cash, cash] and any(
@@ -5592,7 +5671,7 @@ def _journal_verdict(
     return None if winner is None or _ts_compare(at, winner[0]) == 1 else winner
 
 
-def _seed_closed_days(current: Mapping[str, Any], rows: list[dict[str, Any]], pool_str: str) -> list[str]:
+def _seed_closed_days(current: dict[str, Any], rows: list[dict[str, Any]], pool_str: str) -> list[str]:
     """Give every day with a post-close account read its row, so no path leaves it out of the window.
 
     A redelivery would otherwise add the row for a read that measured nothing or that the ledger refused.
@@ -5613,6 +5692,9 @@ def _seed_closed_days(current: Mapping[str, Any], rows: list[dict[str, Any]], po
             accepted = _journal_accepted([r for r in reads if _read_day(r) <= day_iso])
             # Before the ledger's first equity there is no window yet for the day to be missing from.
             if day_iso in held or all(r[4] is None for r in accepted):
+                continue
+            if len(held) >= RETENTION_TRADING_DAYS and day_iso < min(held):
+                _mark_ladder_history_truncated(current, pool_str)  # beyond the cap, not missing
                 continue
             winner = accepted[-1]
             policy, _, observed = _idle_policy_facts(current, day, rows=rows, pool_id=pool_str)
@@ -5644,12 +5726,21 @@ def _seed_closed_days(current: Mapping[str, Any], rows: list[dict[str, Any]], po
     return seeded
 
 
-def _apply_account_journal(current: dict[str, Any], rows: Sequence[dict[str, Any]], pool_str: str) -> list[str]:
+def _apply_account_journal(current: dict[str, Any], rows: list[dict[str, Any]], pool_str: str) -> list[str]:
     """Show the journal's verdict on every proven ledger row and on ``ACCOUNT_KEY``; return changed days."""
     journal = current.get(ACCOUNT_JOURNAL_KEY) or {}
     cur_binding = str(_current_runtime_binding_id(current) or "")
     changed: list[str] = []
     changed.extend(_seed_closed_days(current, rows, pool_str))
+    days = sorted(str(r.get("as_of") or "") for r in rows if str(r.get("pool_id") or "").strip() == pool_str)
+    if len(days) > RETENTION_TRADING_DAYS:
+        dropped = set(days[:-RETENTION_TRADING_DAYS])
+        rows[:] = [
+            r for r in rows
+            if str(r.get("pool_id") or "").strip() != pool_str or str(r.get("as_of") or "") not in dropped
+        ]
+        changed = [day for day in changed if day not in dropped]
+        _mark_ladder_history_truncated(current, pool_str)
     for row in rows:
         basis = row.get("equity_basis")
         if (
@@ -5699,7 +5790,7 @@ def _apply_account_journal(current: dict[str, Any], rows: Sequence[dict[str, Any
             row.pop("measurement_unverified", None)
             row.pop("_peak_equity_candidate", None)
             changed.append(day_iso)
-        if row.get("measurement_unverified"):
+        if row.get("measurement_unverified") and not row.get(_PRECLOSE_REFUSAL):
             # A day the ledger last read before its close stays refused, and shows that read's amounts
             # in place of another journaled one. An amount the journal never saw stays shown.
             if not any((r[3], r[4]) == _account_pair(row) for r in reads):
@@ -5740,6 +5831,17 @@ def _apply_account_journal(current: dict[str, Any], rows: Sequence[dict[str, Any
             current[ACCOUNT_OBSERVED_AT_KEY] = read[0]
             current[ACCOUNT_ORDER_KEY] = [read[1], read[2]]
     return changed
+
+
+def _prune_unvalued(rows: list[dict[str, Any]], pool_str: str) -> tuple[list[dict[str, Any]], Optional[str]]:
+    """Drop rows without an equity up to the pool's last valued day; return that day if any was dropped."""
+    last_valued = max(
+        (r["as_of"] for r in rows if r["pool_id"] == pool_str and r.get("equity") is not None), default=None
+    )
+    if last_valued is None:
+        return rows, None
+    kept = [r for r in rows if r["pool_id"] != pool_str or r.get("equity") is not None or r["as_of"] > last_valued]
+    return kept, last_valued if len(kept) != len(rows) else None
 
 
 def apply_event(current: dict[str, Any], event: Mapping[str, Any], *, observation: Optional[Mapping[str, Any]],
@@ -6527,26 +6629,15 @@ def _apply_event(current, event, *, observation, metadata) -> None:
                 outcomes.extend(r2_reconciled)
 
     if pool_id:
-        last_valued = max(
-            (r["as_of"] for r in rows if r["pool_id"] == str(pool_id) and r.get("equity") is not None),
-            default=None,
-        )
-        if last_valued is not None:
-            filtered = [
-                r for r in rows
-                if r["pool_id"] != str(pool_id) or r.get("equity") is not None or r["as_of"] > last_valued
-            ]
-            if len(filtered) != len(rows):
-                rows = filtered
-                if not outcomes:
-                    outcomes.append((last_valued, "pruned_placeholder"))
-
-    if pool_id:
         outcomes.extend((day_iso, "replaced") for day_iso in _apply_account_journal(current, rows, str(pool_id).strip()))
     if pool_id and _refuse_preclose_closes(current, rows, str(pool_id), holidays):
         outcomes.append((max(r["as_of"] for r in rows), "replaced"))
     if pool_id and _refuse_unbounded_rows(current, rows, str(pool_id).strip()):
         outcomes.append((max(r["as_of"] for r in rows), "replaced"))
+    if pool_id:
+        rows, pruned_to = _prune_unvalued(rows, str(pool_id))
+        if pruned_to is not None and not outcomes:
+            outcomes.append((pruned_to, "pruned_placeholder"))
 
     if holidays != holidays_before:
         current[HOLIDAYS_KEY] = sorted(d.isoformat() for d in holidays)[-60:]
