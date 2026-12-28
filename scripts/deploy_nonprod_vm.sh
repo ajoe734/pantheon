@@ -1999,7 +1999,7 @@ if _slog and Path(_slog).is_file():
    if not _ef or not _ei:raise SystemExit(f"bad ran_frontier_runs {_e!r}")
    if _sel_fids and _ef not in _sel_fids:raise SystemExit(f"frontier_id {_ef!r} not in {sorted(_sel_fids)!r}")
    if _sel_rd and _er!=_sel_rd:raise SystemExit(f"run_date {_er!r}!={_sel_rd!r}")
-   if _bound.setdefault(_ei,(_ef,_er))!=(_ef,_er):raise SystemExit(f"ingest run {_ei!r} is claimed by two frontiers")
+   if _bound.setdefault(_ei,(_ef,_er))!=(_ef,_er):raise SystemExit(f"run {_ei!r} has two frontiers")
    _seen_fids.add(_ef);_sched_rids.add(_ei)
   if not(_sel_fids or _sel_rd):_sched_rids|={str(x).strip() for x in _td.get("ran_ingest_run_ids") or [] if str(x or "").strip()}
 if(_sel_fids or _sel_rd) and not _seen_fids:raise SystemExit("no ran_frontier_runs for selected frontier")
@@ -2009,8 +2009,8 @@ if _sched_rids:
  if run_id not in _sched_rids:raise SystemExit(f"run_id {run_id!r} not in scheduled {sorted(_sched_rids)!r}")
  if _sched_rids-_cids:raise SystemExit(f"missing receipts {sorted(_sched_rids-_cids)!r}")
  for _c in candidates:
-  _b,_cf=_bound.get(str(_c.get("ingest_run_id") or "").strip()),str(_c.get("frontier_id") or "").strip()
-  if _b and _cf and _cf!=_b[0]:raise SystemExit(f"receipt frontier_id {_cf!r} contradicts scheduled {_b[0]!r}")
+  _b,_cf=_bound.get(str(_c.get("ingest_run_id"))),_c.get("frontier_id")
+  if _b and _cf and _cf!=_b[0]:raise SystemExit(f"receipt frontier {_cf!r}!={_b[0]!r}")
 actual_dataset = str(provenance.get("dataset") or record_metadata.get("dataset") or "").strip()
 if expected_dataset and (profile is not None or connector_id == "tw-taifex-futures-options-chip" or actual_dataset):
  if actual_dataset != expected_dataset:
