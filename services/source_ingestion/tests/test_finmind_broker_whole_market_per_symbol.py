@@ -472,3 +472,34 @@ def test_whole_market_rejects_missing_or_stale_row_dates(tmp_path):
         f2 = MissingDateFetcher(bad_date)
         r2 = run(root, f2, {"1101", "2330"}, max_requests=2)
         assert r2["status"] != "already_complete" and len(f2.calls) == 2, (bad_date, r2)
+
+
+def test_whole_market_rejects_suffix_date_alias_conflict_and_wrong_symbol(tmp_path):
+    """Codex2 R2 Finding 4: reject trailing date garbage, date/mdate conflict, wrong symbol, and mixed batches."""
+    class BadBatchFetcher(fm.FinMindLiveFetcher):
+        def __init__(self, rows):
+            super().__init__()
+            self.rows = rows
+            self.calls = []
+
+        def resolve_token(self):
+            return TOKEN
+
+        def fetch_broker_report(self, symbol, day):
+            self.calls.append((symbol, day))
+            return {"status": 200, "data": self.rows}, {"http_status": 200}
+
+    cases = [
+        ("trailing_garbage", [{"stock_id": "2330", "date": f"{DAY}wrong", "securities_trader": "甲", "buy": 10, "sell": 0}]),
+        ("alias_conflict", [{"stock_id": "2330", "date": DAY, "mdate": "2026-11-27", "securities_trader": "甲", "buy": 10, "sell": 0}]),
+        ("wrong_symbol", [{"stock_id": "2317", "date": DAY, "securities_trader": "甲", "buy": 10, "sell": 0}]),
+        ("mixed_corrupt", [
+            {"stock_id": "2330", "date": DAY, "securities_trader": "甲", "buy": 10, "sell": 0},
+            {"stock_id": "2330", "date": f"{DAY}wrong", "securities_trader": "乙", "buy": 0, "sell": 10},
+        ]),
+    ]
+    for label, rows in cases:
+        root = tmp_path / label
+        f = BadBatchFetcher(rows)
+        res = run(root, f, {"2330", "1101"}, max_requests=1, active_symbols=["2330.TW"])
+        assert res["status"] == "partial" and res["symbols_done"] == 0, (label, res)

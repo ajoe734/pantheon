@@ -54,6 +54,7 @@ from .connectors.finmind_taiwan import (
     FinMindQuotaError,
     FinMindTransientError,
     sanitize_finmind_message,
+    validate_broker_row_identity,
     _quota_pause_until,
     FinMindTaiwanBrokerDailyReportAdapter,
 )
@@ -875,11 +876,11 @@ def _run_whole_market_storage_objects(
 
     by_symbol: dict[str, list[Mapping[str, Any]]] = defaultdict(list)
     for row in agg:
-        if str(row.get("date") or "")[:10] != trade_date:
+        ident = validate_broker_row_identity(row, expected_trade_date=trade_date)
+        if ident is None:
             continue
-        sym = str(row.get("stock_id") or "").strip().upper()
-        if sym:
-            by_symbol[sym].append(row)
+        _, sym = ident
+        by_symbol[sym].append(row)
     if not by_symbol:
         return finish("no_data", "whole-day file holds no rows for the session",
                       source_branch_rows=len(agg))
@@ -1137,14 +1138,24 @@ def run_whole_market_session(
             next_request = monotonic() + receipt["min_interval_seconds"]
             pause_until = _quota_pause_until(meta, stamp.timestamp())
             data_rows = payload.get("data") or []
-            raw_rows = [
-                r for r in data_rows
-                if isinstance(r, Mapping)
-                and str(r.get("date") or r.get("mdate") or "").strip()[:10] == trade_date
-                and str(r.get("stock_id") or r.get("data_id") or symbol).strip().upper() == symbol
-            ]
-            rows = report.top_rows_from_payload(raw_rows, symbol=symbol,
-                                                trade_date=trade_date, available_time=stamp.isoformat())
+            if data_rows:
+                valid_batch = all(
+                    isinstance(r, Mapping)
+                    and validate_broker_row_identity(r, expected_symbol=symbol, expected_trade_date=trade_date) is not None
+                    for r in data_rows
+                )
+                rows = (
+                    report.top_rows_from_payload(
+                        data_rows,
+                        symbol=symbol,
+                        trade_date=trade_date,
+                        available_time=stamp.isoformat(),
+                    )
+                    if valid_batch
+                    else ()
+                )
+            else:
+                rows = ()
             batch.extend(report.compact_keyed_records(rows, run_id=run_id))
             if not data_rows or rows:
                 attempted.add(symbol)

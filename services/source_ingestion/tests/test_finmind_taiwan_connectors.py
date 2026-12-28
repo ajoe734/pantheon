@@ -640,3 +640,19 @@ def test_latest_published_broker_session_boundaries_and_metadata() -> None:
         latest_published_broker_session(datetime(2026, 11, 12, 11, 0))
     meta = FinMindTaiwanBrokerDailyReportAdapter().connector().metadata
     assert meta["update_cadence"] == "daily_after_close_18_00_taipei"
+
+
+def test_finmind_broker_top_rows_reject_suffix_alias_conflict_and_wrong_symbol() -> None:
+    """Codex2 R2 Finding 4: trailing date text, date/mdate conflict, wrong symbol, and mixed batches."""
+    adapter = FinMindTaiwanBrokerDailyReportAdapter(max_rank=2)
+    cases = [
+        [{"date": "2026-12-24wrong", "stock_id": "2330", "securities_trader": "甲", "buy": 1000, "sell": 0}],
+        [{"date": "2026-12-24", "mdate": "2026-12-23", "stock_id": "2330", "securities_trader": "甲", "buy": 1000, "sell": 0}],
+        [{"date": "2026-12-24", "stock_id": "2317", "securities_trader": "甲", "buy": 1000, "sell": 0}],
+        [
+            {"date": "2026-12-24", "stock_id": "2330", "securities_trader": "甲", "buy": 1000, "sell": 0},
+            {"date": "2026-12-24wrong", "stock_id": "2330", "securities_trader": "乙", "buy": 0, "sell": 500},
+        ],
+    ]
+    for payload in cases:
+        assert adapter.top_rows_from_payload(payload, symbol="2330", trade_date="2026-12-24") == (), payload

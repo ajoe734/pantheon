@@ -3444,3 +3444,62 @@ def test_taifex_ssf_defaults_to_full_cap_and_refuses_silent_truncation() -> None
     assert tomb_rows[0]["underlying_code"] == ""
     assert tomb_rows[0]["snapshot_scope_mode"] == "scoped"
     assert tomb_rows[0]["snapshot_scope"] == ["2317", "2330"]
+
+
+def test_taifex_ssf_r2_missing_underlying_incomplete_contracts_and_error_bodies(monkeypatch) -> None:
+    """Codex2 R2 Finding 1: missing UnderlyingSecurityCode, partial multi-contract underlying, and HTML/JSON error objects."""
+    adapter = _tw_official.TaifexDerivativesChipAdapter(dataset="taifex_ssf_contracts", max_records=5000)
+    codes_21 = [f"{2000 + i}" for i in range(21)]
+    payload = _synthetic_ssf_payload(codes_21, ["202701", "202702", "202703", "202704", "202705"])
+    del payload["SingleStockFuturesMargining"][-1]["UnderlyingSecurityCode"]
+    with pytest.raises(SourceEvidenceError, match="UnderlyingSecurityCode"):
+        adapter.normalized_rows_from_payload(payload, dataset="taifex_ssf_contracts", contracts=codes_21)
+
+    two_ct = {
+        "SingleStockFuturesMargining": [
+            {"Contract": "CDF", "UnderlyingSecurityCode": "2330", "Date": "20261224"},
+            {"Contract": "QFF", "UnderlyingSecurityCode": "2330", "Date": "20261224"},
+        ],
+        "SingleStockFuturesETFMargining": [],
+        "FinalSettlementPriceSSF": [],
+        "DailyMarketReportFut": [
+            {"Date": "20261224", "Contract": "CDF", "ContractMonth(Week)": "202701", "TradingSession": "一般", "SettlementPrice": "1000"},
+        ],
+        "stockLists": {
+            "CD": {"unit": 2000, "underlying_code": "2330"},
+            "QF": {"unit": 100, "underlying_code": "2330"},
+        },
+    }
+    with pytest.raises(SourceEvidenceError, match="QFF"):
+        adapter.normalized_rows_from_payload(two_ct, dataset="taifex_ssf_contracts", contracts=["2330"])
+
+    # Real 5-endpoint reader rejects HTML error page or JSON error object on SingleStockFuturesMargining.
+    valid_tables = {
+        "SingleStockFuturesETFMargining": b"[]",
+        "FinalSettlementPriceSSF": b"[]",
+        "DailyMarketReportFut": (
+            '[{"Date":"20261224","Contract":"QFF","ContractMonth(Week)":"202701",'
+            '"Open":"1","High":"1","Low":"1","Last":"1","Volume":"1","SettlementPrice":"1","OpenInterest":"1","TradingSession":"一般"}]'
+        ).encode("utf-8"),
+        "stockLists": (_SSF_FIXTURES / "stockLists.html").read_bytes(),
+    }
+    for bad_margin in (b"<html><body>503 Service Unavailable</body></html>", b'{"error":"rate_limited"}'):
+        def _fake_fetch(request, *, caller, timeout_seconds, max_bytes, parse, _bad=bad_margin):
+            name = request.full_url.rsplit("/", 1)[-1]
+            return parse(_bad if name == "SingleStockFuturesMargining" else valid_tables[name])
+
+        monkeypatch.setattr(_tw_official, "_fetch_official", _fake_fetch)
+        with pytest.raises(_tw_official.OfficialBodyNotParseable):
+            adapter.fetch_payload("taifex_ssf_contracts")
+
+    # Valid empty JSON array and header-only CSV still parse cleanly for legitimate tombstones.
+    for empty_margin in (b"[]", b"Date,Contract,UnderlyingSecurityCode\n"):
+        def _fake_empty(request, *, caller, timeout_seconds, max_bytes, parse, _m=empty_margin):
+            name = request.full_url.rsplit("/", 1)[-1]
+            return parse(_m if name == "SingleStockFuturesMargining" else valid_tables[name])
+
+        monkeypatch.setattr(_tw_official, "_fetch_official", _fake_empty)
+        fetched = adapter.fetch_payload("taifex_ssf_contracts")
+        assert fetched["SingleStockFuturesMargining"] == ()
+        tomb, = adapter.normalized_rows_from_payload(fetched, dataset="taifex_ssf_contracts", contracts=["2330"])
+        assert tomb["tombstone"] is True and tomb["date"] == "2026-12-24"

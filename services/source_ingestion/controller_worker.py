@@ -995,6 +995,65 @@ def _agora_pull_completed(freshness: Mapping[str, Any]) -> bool:
     )
 
 
+def _validate_expected_frontier_queue_head(
+    *,
+    frontier_items: Sequence[Mapping[str, Any]],
+    exclusive_connector_ids: Sequence[str],
+    expected_frontier_ids: Sequence[str],
+    expected_run_date: str,
+    max_concurrency: int,
+    now_dt: datetime,
+) -> None:
+    """Fail closed before scheduling if the next claimed frontier job does not match the prepared job."""
+    scope = {str(cid).strip() for cid in exclusive_connector_ids if str(cid).strip()}
+    exp_fids = {str(fid).strip() for fid in expected_frontier_ids if str(fid).strip()}
+    exp_rd = str(expected_run_date or "").strip()[:10]
+    if not exp_fids and not exp_rd:
+        return
+
+    def _matches(item: Mapping[str, Any]) -> str | None:
+        fid = str(item.get("frontier_id") or "").strip()
+        jp = item.get("job_parameters") if isinstance(item.get("job_parameters"), Mapping) else {}
+        rd = str(jp.get("run_date") or "").strip()[:10]
+        if exp_fids and fid not in exp_fids:
+            return f"frontier {fid!r} not in expected {sorted(exp_fids)!r}"
+        if exp_rd and rd != exp_rd:
+            return f"frontier {fid!r} run_date {rd!r} != expected {exp_rd!r}"
+        return None
+
+    due: list[Mapping[str, Any]] = []
+    for item in frontier_items:
+        if not isinstance(item, Mapping):
+            continue
+        cid = str(item.get("connector_id") or "").strip()
+        if scope and cid not in scope:
+            continue
+        status = str(item.get("status") or "").strip()
+        if status == "running":
+            err = _matches(item)
+            if err:
+                raise ControllerTickError("pre_schedule_frontier", f"running {err}")
+        elif status in {"queued", "retry"}:
+            av_raw = str(item.get("available_at") or "").strip()
+            if av_raw:
+                av_dt = parse_utc(av_raw)
+                if av_dt is not None and av_dt > now_dt:
+                    continue
+            due.append(item)
+
+    due.sort(key=lambda item: (str(item.get("available_at") or item.get("created_at") or ""), str(item.get("frontier_id") or "")))
+    next_claim = due[: max(1, int(max_concurrency))]
+    if not next_claim:
+        raise ControllerTickError(
+            "pre_schedule_frontier",
+            f"no due frontier item available for expected_frontier_ids={sorted(exp_fids)!r} expected_run_date={exp_rd!r}",
+        )
+    for item in next_claim:
+        err = _matches(item)
+        if err:
+            raise ControllerTickError("pre_schedule_frontier", f"next claimable {err}")
+
+
 def _validate_terminal_readback(
     *,
     reconcile: Mapping[str, Any],
@@ -1008,6 +1067,8 @@ def _validate_terminal_readback(
     now: datetime | None = None,
     frontier_items: Sequence[Mapping[str, Any]] = (),
     session_selected_at: datetime | None = None,
+    expected_frontier_ids: Sequence[str] = (),
+    expected_run_date: str = "",
     pre_unresolved_dlq_by_connector: Mapping[str, int] | None = None,
 ) -> int:
     collector_ids = {str(item).strip() for item in collector_connector_ids if str(item).strip()}
@@ -1020,6 +1081,17 @@ def _validate_terminal_readback(
             actual_readback=actual,
         )
     now_dt = now or datetime.now(timezone.utc)
+    if session_selected_at is not None and (
+        session_selected_at.tzinfo is None or session_selected_at.utcoffset() is None
+    ):
+        raise ControllerTickError(
+            "actual_readback",
+            "session_selected_at must be timezone-aware",
+            reconcile=reconcile,
+            schedule=schedule,
+            actual_readback=actual,
+        )
+    chip_eval_now = min(now_dt, session_selected_at) if session_selected_at is not None else now_dt
     captured_at = parse_utc(str(actual.get("captured_at") or ""))
     if captured_at is None or (now_dt - captured_at).total_seconds() > 300:
         raise ControllerTickError(
@@ -1073,6 +1145,45 @@ def _validate_terminal_readback(
             schedule=schedule,
             actual_readback=actual,
         )
+    exp_fids_set = {str(fid).strip() for fid in expected_frontier_ids if str(fid).strip()}
+    exp_rd_str = str(expected_run_date or "").strip()[:10]
+    if exp_fids_set or exp_rd_str:
+        excl_filter = {str(cid).strip() for cid in expected_exclusive_connector_ids if str(cid).strip()}
+        ran_items = [
+            item
+            for item in (schedule.get("ran") or [])
+            if isinstance(item, Mapping)
+            and (not excl_filter or str(item.get("connector_id") or "").strip() in excl_filter)
+        ]
+        if not ran_items:
+            raise ControllerTickError(
+                "schedule_contract",
+                "scheduled tick ran no matching frontier item for expected selection",
+                reconcile=reconcile,
+                schedule=schedule,
+                actual_readback=actual,
+            )
+        for item in ran_items:
+            fr = item.get("frontier") if isinstance(item.get("frontier"), Mapping) else {}
+            fid = str(fr.get("frontier_id") or "").strip()
+            jp = fr.get("job_parameters") if isinstance(fr.get("job_parameters"), Mapping) else {}
+            rd = str(jp.get("run_date") or "").strip()[:10]
+            if exp_fids_set and fid not in exp_fids_set:
+                raise ControllerTickError(
+                    "schedule_contract",
+                    f"scheduled tick claimed frontier {fid!r} outside expected {sorted(exp_fids_set)!r}",
+                    reconcile=reconcile,
+                    schedule=schedule,
+                    actual_readback=actual,
+                )
+            if exp_rd_str and rd != exp_rd_str:
+                raise ControllerTickError(
+                    "schedule_contract",
+                    f"scheduled tick claimed frontier {fid!r} run_date {rd!r} != expected {exp_rd_str!r}",
+                    reconcile=reconcile,
+                    schedule=schedule,
+                    actual_readback=actual,
+                )
     pending_dlq_count = actual.get("pending_dlq_count")
     if type(pending_dlq_count) is not int or pending_dlq_count < 0:
         raise ControllerTickError(
@@ -1355,7 +1466,25 @@ def _validate_terminal_readback(
                 else:
                     accepted_freshness.add("stale")  # Run cadence is checked below, independent of event age.
                     empty_poll = freshness["latest_receipt"]["raw_count"] == 0
-            if freshness.get("status") not in accepted_freshness and not is_collector and not collector_cover_applies:
+            freshness_status = freshness.get("status")
+            if (
+                freshness_status not in accepted_freshness
+                and not is_collector
+                and not collector_cover_applies
+                and connector_id in CHIP_PUBLICATION_SCHEDULES
+                and session_selected_at is not None
+                and freshness_status == "stale"
+                and freshness.get("source_timestamp_status") == "valid"
+                and isinstance(freshness.get("chip_publication"), Mapping)
+                and freshness["chip_publication"].get("status") == "provider_publication_late"
+                and isinstance(record, Mapping)
+            ):
+                _prov_f = record.get("provenance") if isinstance(record.get("provenance"), Mapping) else {}
+                _meta_f = dict(record.get("metadata")) if isinstance(record.get("metadata"), Mapping) else {}
+                _meta_f.setdefault("trade_date", _prov_f.get("trade_date"))
+                if not evaluate_chip_record_session(connector_id, record_metadata=_meta_f, now=chip_eval_now).is_failure:
+                    freshness_status = "not_yet_published"
+            if freshness_status not in accepted_freshness and not is_collector and not collector_cover_applies:
                 invalid.append(f"{connector_id}:freshness_not_accepted")
             staleness_seconds = freshness.get("staleness_seconds")
             interval_seconds = int(schedule_readback.get("interval_seconds") or 0)
@@ -1577,7 +1706,7 @@ def _validate_terminal_readback(
                     record_meta = dict(record_meta) if isinstance(record_meta, Mapping) else {}
                     record_meta.setdefault("trade_date", provenance.get("trade_date"))
                     chip_verdict = evaluate_chip_record_session(
-                        connector_id, record_metadata=record_meta, now=now_dt,
+                        connector_id, record_metadata=record_meta, now=chip_eval_now,
                     )
                     if chip_verdict.is_failure:
                         invalid.append(f"{connector_id}:source_data_stale[{chip_verdict.reason}]")
@@ -1995,6 +2124,8 @@ class ControllerConfig:
     exclusive_connector_ids: tuple[str, ...] = ()
     frontier_recovery_connector_ids: tuple[str, ...] = ()
     session_selected_at: datetime | None = None
+    expected_frontier_ids: tuple[str, ...] = ()
+    expected_run_date: str = ""
 
 
 def _env_session_selected_at() -> datetime | None:
@@ -2072,6 +2203,8 @@ def config_from_env() -> ControllerConfig:
         exclusive_connector_ids=exclusive_connector_ids,
         frontier_recovery_connector_ids=frontier_recovery_connector_ids,
         session_selected_at=_env_session_selected_at(),
+        expected_frontier_ids=_env_csv("SOURCE_INGEST_BOUNDED_FRONTIER_IDS"),
+        expected_run_date=str(os.getenv("SOURCE_INGEST_BOUNDED_RUN_DATE") or "").strip()[:10],
     )
 
 
@@ -2533,6 +2666,18 @@ def run_controller_tick(
                 if exclusive_connector_ids
                 else sorted(set(_mutated_connector_ids(reconcile)) | set(config.force_connector_ids))
             )
+            if not steady and (config.expected_frontier_ids or config.expected_run_date):
+                pre_frontier_items = read_frontier_state(
+                    api_url=config.api_url, timeout_seconds=config.timeout_seconds
+                )
+                _validate_expected_frontier_queue_head(
+                    frontier_items=pre_frontier_items,
+                    exclusive_connector_ids=exclusive_connector_ids,
+                    expected_frontier_ids=config.expected_frontier_ids,
+                    expected_run_date=config.expected_run_date,
+                    max_concurrency=config.max_concurrency,
+                    now_dt=datetime.now(timezone.utc),
+                )
             schedule = run_schedule_tick(
                 api_url=config.api_url,
                 max_concurrency=STEADY_PULLS_PER_REQUEST if steady else config.max_concurrency,
@@ -2556,6 +2701,8 @@ def run_controller_tick(
                 expected_exclusive_connector_ids=exclusive_connector_ids,
                 collector_connector_ids=steady_pull_ids if steady else (),
                 session_selected_at=None if steady else config.session_selected_at,
+                expected_frontier_ids=() if steady else config.expected_frontier_ids,
+                expected_run_date="" if steady else config.expected_run_date,
                 pre_unresolved_dlq_by_connector=pre_steady_dlq if pre_steady_dlq_trusted else None,
                 frontier_items=(
                     read_frontier_state(api_url=config.api_url, timeout_seconds=config.timeout_seconds)

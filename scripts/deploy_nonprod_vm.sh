@@ -1848,6 +1848,8 @@ verify_bounded_source_refresh_readback() {
     BOUNDED_REFRESH_PENDING_OLDER_SESSION="${BOUNDED_REFRESH_PENDING_OLDER_SESSION:-false}" \
     BOUNDED_REFRESH_PENDING_RUN_DATE="${BOUNDED_REFRESH_PENDING_RUN_DATE:-}" \
     BOUNDED_REFRESH_PENDING_FRONTIER_ID="${BOUNDED_REFRESH_PENDING_FRONTIER_ID:-}" \
+    BOUNDED_REFRESH_SELECTED_FRONTIER_IDS="${BOUNDED_REFRESH_SELECTED_FRONTIER_IDS:-}" \
+    BOUNDED_REFRESH_SELECTED_RUN_DATE="${BOUNDED_REFRESH_SELECTED_RUN_DATE:-}" \
     BOUNDED_REFRESH_PREFLIGHT_REASON="${BOUNDED_REFRESH_PREFLIGHT_REASON:-}" \
     BOUNDED_REFRESH_PREFLIGHT_SESSION_DATE="${BOUNDED_REFRESH_PREFLIGHT_SESSION_DATE:-}" \
     BOUNDED_REFRESH_PREFLIGHT_SOURCE_ID="${BOUNDED_REFRESH_PREFLIGHT_SOURCE_ID:-}" \
@@ -1970,6 +1972,11 @@ if (provenance.get("source_ingest_run_id") != run_id and not is_company_profile)
  f"controller source record does not bind the new ingest run: "
  f"provenance.source_ingest_run_id={provenance.get('source_ingest_run_id')!r} expected_run_id={run_id!r} source_id={source_id!r}"
  )
+_sel_fids={x.strip() for x in os.environ.get("BOUNDED_REFRESH_SELECTED_FRONTIER_IDS","").split(",") if x.strip()}
+_rec_fid=str(receipt.get("frontier_id") or "").strip()
+if _sel_fids and _rec_fid and _rec_fid not in _sel_fids:raise SystemExit(f"frontier_id {_rec_fid!r} not in {sorted(_sel_fids)!r}")
+_sel_rd,_job_rd=os.environ.get("BOUNDED_REFRESH_SELECTED_RUN_DATE","").strip()[:10],str((record_metadata.get("ingest_job") or {}).get("run_date") or "").strip()[:10]
+if _sel_rd and _job_rd and _job_rd!=_sel_rd:raise SystemExit(f"ingest_job.run_date {_job_rd!r}!={_sel_rd!r}")
 actual_dataset = str(provenance.get("dataset") or record_metadata.get("dataset") or "").strip()
 if expected_dataset and (profile is not None or connector_id == "tw-taifex-futures-options-chip" or actual_dataset):
  if actual_dataset != expected_dataset:
@@ -2474,14 +2481,20 @@ def derive_chip_record_provider_session(connector_id, metadata, provenance, late
  rebuilding = lambda t: (et := t.astimezone(tz8)) and is_session_day(et.date() - _std(days=sc.publication_day_offset)) and sc.earliest_observed_publication_time_taipei <= et.time() < sc.publication_time_taipei
  rsd = None
  if sc is not None or is_fm_br:
-  try: pds = {_sd.fromisoformat(x[:10]) if _sre.match(r"^\d{4}-\d{2}-\d{2}", x) else (_ for _ in ()).throw(ValueError(x)) for x in dvals}
-  except ValueError as exc: return None, w + f"has invalid date {str(exc)!r}"
-  if len(pds) > 1: return None, w + "has conflicting explicit dates"
-  if pds: rsd = next(iter(pds))
+  try:pds={_sd.fromisoformat(x) if _sre.fullmatch(r"\d{4}-\d{2}-\d{2}",x) else(_ for _ in ()).throw(ValueError(x)) for x in dvals}
+  except ValueError as exc:return None,w+f"has invalid date {str(exc)!r}"
+  if len(pds)>1:return None,w+"has conflicting explicit dates"
+  if pds:rsd=next(iter(pds))
  elif dr:
-  try: rsd = _sd.fromisoformat(dr[:10])
-  except ValueError: return None, w + f"has invalid date {dr!r}"
- if rsd is not None and sc is not None and not is_session_day(rsd): return None, w + f"carries non-session date {rsd.isoformat()!r}"
+  try:rsd=_sd.fromisoformat(dr[:10])
+  except ValueError:return None,w+f"has invalid date {dr!r}"
+ if rsd is None and sc is not None and not dl:return None,w+f"missing trade date ({', '.join(CHIP_RECORD_DATE_FIELDS)})"
+ if rsd is not None and sc is not None and not is_session_day(rsd):return None,w+f"non-session date {rsd.isoformat()!r}"
+ if rsd is not None and sc is not None:
+  for ev in(s(x) for x in(p.get("event_time"),m.get("event_time"),row.get("event_time")) if s(x)):
+   try:ev_d=_sd.fromisoformat(ev) if("T" not in ev and _sre.fullmatch(r"\d{4}-\d{2}-\d{2}",ev)) else(_sdt.fromisoformat(ev.replace("Z","+00:00")).replace(tzinfo=_stz.utc) if "T" in ev and _sdt.fromisoformat(ev.replace("Z","+00:00")).tzinfo is None else _sdt.fromisoformat(ev.replace("Z","+00:00")) if "T" in ev else(_ for _ in ()).throw(ValueError(ev))).astimezone(tz8).date()
+   except ValueError:return None,ep+f"invalid event_time {ev!r}"
+   if ev_d!=rsd:return None,ep+f"event_time {ev!r} conflicts with {rsd.isoformat()!r}"
  if rsd is None and er:
   try:
    if "T" not in er and len(er) >= 10:
@@ -2569,6 +2582,8 @@ def chip_ssf_scope_error(metadata, active, latest_receipt=None, provenance=None,
  if not w:return None
  e=lambda msg:f"controller source record {msg} is outside active scope {sorted(w)}"
  rid,prid,st=str(lr.get("ingest_run_id") or "").strip(),str(pv.get("source_ingest_run_id") or "").strip(),lr.get("normalized_count")
+ lr_st=str(lr.get("status") or "").strip().lower()
+ if (lr_st and lr_st!="completed") or lr.get("typed_failure") is not None:return e(f"bad latest_receipt status={lr_st!r}")
  if not(rid and prid==rid and type(st) is int and st>=1):return e(f"bad normalized_count={st!r} run={rid!r}/{prid!r}")
  def gl(k,fn):
   vs=[fn(s[k]) for s in(m,row) if k in s]
@@ -2602,25 +2617,26 @@ def chip_ssf_scope_error(metadata, active, latest_receipt=None, provenance=None,
  tb,kd=(tv[0] if tv else None),next(iter(kv),"")
  if(tb is True and kd not in("","stock_future_tombstone")) or(tb is False and kd=="stock_future_tombstone"):return e(f"tombstone={tb!r} kind={kd!r}")
  if(obs&emp) or not((obs|emp)<=sc) or not(w<=(obs|emp)):return e(f"incomplete obs={sorted(obs)} emp={sorted(emp)} scope={sorted(sc)}")
- if tb is True or kd=="stock_future_tombstone":return None if(rcnt==1 and st==1 and not cids and not obs and w<=emp and(not c or(len(sc)==1 and c in sc))) else e("bad tombstone")
- if not(obs and len(cids)==rcnt and c and c in obs):return e(f"underlying {c!r} obs={sorted(obs)} cids={len(cids)} rcnt={rcnt}")
- parts=[x.split(":") for x in cids]
- if any(len(p)!=3 or p[0]!="ssf" or not p[1] or not p[2] for p in parts):return e("bad snapshot_contract_ids format")
- c_cts={p[1] for p in parts}
- if len(obs)>len(c_cts):return e(f"obs={len(obs)} > contracts={len(c_cts)}")
- id_evs={str(s["contract_id"]).strip() for s in(m,row) if str(s.get("contract_id") or "").strip()}
- id_evs|={f"ssf:{str(s['contract']).strip()}:{str(s['contract_month']).strip()}" for s in(m,row) if str(s.get("contract") or "").strip() and str(s.get("contract_month") or "").strip()}
  sp=str(source_id or "").strip().split(":")
+ hc=len(sp)>=5 and sp[0]=="tw-taifex" and sp[1]=="taifex_ssf_contracts" and bool(sp[2].strip() or sp[3].strip())
+ if tb is True or kd=="stock_future_tombstone":
+  if hc or any(str(s.get(k) or "").strip() for s in(m,row) for k in("contract","contract_family","contract_month","contract_id")):return e("tombstone has contract evidence")
+  for s in(m,row):
+   if("snapshot_contracts" in s and not(isinstance(s["snapshot_contracts"],(list,tuple)) and not s["snapshot_contracts"])) or("snapshot_contract_underlyings" in s and not(isinstance(s["snapshot_contract_underlyings"],dict) and not s["snapshot_contract_underlyings"])):return e("tombstone non-empty contracts")
+  return None if(rcnt==1 and st==1 and not cids and not obs and w<=emp and(not c or(len(sc)==1 and c in sc))) else e("bad tombstone")
+ if not(obs and len(cids)==rcnt and c and c in obs):return e(f"u={c!r} obs={sorted(obs)} cids={len(cids)} r={rcnt}")
+ parts=[x.split(":") for x in cids]
+ if any(len(p)!=3 or p[0]!="ssf" or not p[1] or not p[2] for p in parts):return e("bad cids")
+ c_cts={p[1] for p in parts}
+ if len(obs)>len(c_cts):return e(f"obs={len(obs)}>ct={len(c_cts)}")
+ id_evs={str(s["contract_id"]).strip() for s in(m,row) if str(s.get("contract_id") or "").strip()}|{f"ssf:{str(s['contract']).strip()}:{str(s['contract_month']).strip()}" for s in(m,row) if str(s.get("contract") or "").strip() and str(s.get("contract_month") or "").strip()}
  if len(sp)>=5 and sp[0]=="tw-taifex" and sp[1]=="taifex_ssf_contracts" and sp[2] and sp[3]:id_evs.add(f"ssf:{sp[2]}:{sp[3]}")
- if len(id_evs)!=1 or next(iter(id_evs)) not in cids:return e(f"row contract_id={sorted(id_evs)} not uniquely in snapshot_contract_ids")
- this_ct=next(iter(id_evs)).split(":")[1]
- for s in(m,row):
-  if "snapshot_contracts" in s:
-   sct=sl(s["snapshot_contracts"])
-   if sct is None or sct!=c_cts or this_ct not in sct:return e("snapshot_contracts mismatch")
-  if "snapshot_contract_underlyings" in s:
-   scu=s["snapshot_contract_underlyings"]
-   if not isinstance(scu,dict) or set(scu)!=c_cts or {b(v) for v in scu.values()}!=obs or b(scu.get(this_ct))!=c:return e("snapshot_contract_underlyings mismatch")
+ if len(id_evs)!=1 or next(iter(id_evs)) not in cids:return e(f"cid={sorted(id_evs)}")
+ tc=next(iter(id_evs)).split(":")[1]
+ sct,er=gl("snapshot_contracts",sl)
+ if er or sct!=c_cts or tc not in sct:return er or e("snapshot_contracts mismatch")
+ scu,er=gl("snapshot_contract_underlyings",lambda v:{str(k).strip():b(x) for k,x in v.items()} if isinstance(v,dict) and v and all(isinstance(k,str) and k.strip() and b(x) for k,x in v.items()) else None)
+ if er or set(scu)!=c_cts or set(scu.values())!=obs or scu.get(tc)!=c:return er or e("snapshot_contract_underlyings mismatch")
  return None
 def finmind_bare_symbol(value):
  text = str(value).strip().upper()
@@ -2649,16 +2665,16 @@ def finmind_coverage(records, expected, *, accept, expected_date=None):
   sp = str(record.get("source_id") or "").strip().split(":")
   sid_sym = sp[1] if len(sp) >= 4 and sp[0] == "finmind-broker-top" else ""
   sid_dt = sp[2] if len(sp) >= 4 and sp[0] == "finmind-broker-top" and _fre.fullmatch(r"\d{4}-\d{2}-\d{2}", sp[2]) else ""
-  d_raws = [meta.get("trade_date"), meta.get("date"), meta.get("as_of_date"), str(meta.get("event_time") or "")[:10], prov.get("trade_date"), row.get("trade_date"), row.get("date"), sid_dt]
-  dates = set()
-  bad = False
-  for v in d_raws:
-   t = str(v or "").strip()
-   if not t: continue
+  d_raws=[(meta.get("trade_date"),0),(meta.get("date"),0),(meta.get("as_of_date"),0),(meta.get("event_time"),1),(prov.get("trade_date"),0),(row.get("trade_date"),0),(row.get("date"),0),(sid_dt,0)]
+  dates,bad=set(),False
+  for v,ats in d_raws:
+   t=str(v or "").strip()
+   if not t:continue
    try:
-    if not _fre.match(r"^\d{4}-\d{2}-\d{2}", t): raise ValueError(t)
-    dates.add(_sd.fromisoformat(t[:10]).isoformat())
-   except ValueError: bad = True; break
+    if _fre.fullmatch(r"\d{4}-\d{2}-\d{2}",t):dates.add(_sd.fromisoformat(t).isoformat())
+    elif ats and _fre.fullmatch(r"\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})?",t):dates.add(_sdt.fromisoformat(t.replace("Z","+00:00")).date().isoformat())
+    else:raise ValueError(t)
+   except ValueError:bad=True;break
   if bad or len(dates) != 1: continue
   rec_date = next(iter(dates))
   if exp_d and rec_date != exp_d: continue
@@ -3329,6 +3345,8 @@ if connector_id in CHIP_CONNECTORS:
  metadata = latest_record.get("metadata") if isinstance(latest_record.get("metadata"), dict) else {}
  freshness = taifex_conn.get("freshness") if isinstance(taifex_conn.get("freshness"), dict) else {}
  latest_receipt = freshness.get("latest_receipt") if isinstance(freshness.get("latest_receipt"), dict) else {}
+ _lrs,_lrr=str(latest_receipt.get("status") or "").strip().lower(),str((freshness.get("latest_run") or {}).get("status") or "").strip().lower() if isinstance(freshness.get("latest_run"),dict) else ""
+ if (_lrs and _lrs!="completed") or latest_receipt.get("typed_failure") is not None or (_lrr and _lrr!="completed"):emit("proceed",reason="coverage_incomplete",**cd,session_date=str(session_date))
  source_id = str(latest_record.get("source_id") or "")
  record_dataset = str(provenance.get("dataset") or metadata.get("dataset") or "")
  schema_hash = str(provenance.get("schema_hash") or metadata.get("schema_hash") or "")
@@ -4171,6 +4189,8 @@ PREPARE_OFFICIAL_CASH_PENDING_PY
   BOUNDED_REFRESH_PENDING_OLDER_SESSION="false"
   BOUNDED_REFRESH_PENDING_RUN_DATE=""
   BOUNDED_REFRESH_PENDING_FRONTIER_ID=""
+  BOUNDED_REFRESH_SELECTED_FRONTIER_IDS=""
+  BOUNDED_REFRESH_SELECTED_RUN_DATE=""
   local schedule_meta_file="" prepare_rc=0 desired_state_json=""
   schedule_meta_file="$(mktemp)"
   desired_state_json="$(
@@ -4195,153 +4215,113 @@ controller_token = (os.environ.get("SOURCE_INGEST_CONTROLLER_TOKEN") or "").stri
 FINMIND_FUNDAMENTAL_BOUNDED = {"tw-finmind-monthly-revenue": "tw_monthly_revenue", "tw-finmind-quarterly-statements": "tw_financial_statement", "tw-finmind-valuation": "tw_valuation_bwibbu"}
 is_fund = FINMIND_FUNDAMENTAL_BOUNDED.get(connector_id) == dataset
 is_finmind = is_fund or (connector_id == "tw-finmind-broker-daily-report" and dataset == "tw_broker_top")
-if not is_finmind and (connector_id != "tw-taifex-futures-options-chip" or dataset != "taifex_ssf_contracts"): raise SystemExit(f"Unsupported bounded dataset profile: connector_id={connector_id!r} dataset={dataset!r}")
-if not controller_token: raise SystemExit("Missing SOURCE_INGEST_CONTROLLER_TOKEN for bounded source refresh dataset preparation")
-raw_symbols = [s.strip() for s in active_symbols_csv.split(",") if s.strip()]
-if not raw_symbols: raise SystemExit("No active Taiwan paper symbols available for the bounded refresh")
-_now, _selected_at = datetime.now(timezone.utc), os.environ.get("SOURCE_INGEST_BOUNDED_SESSION_SELECTED_AT", "").strip()
-_session_now = _now
-if _selected_at:
-    try: _parsed = datetime.fromisoformat(_selected_at.replace("Z", "+00:00"))
-    except ValueError: raise SystemExit(f"Invalid bounded session selection time: {_selected_at!r}")
-    if _parsed.tzinfo is None or _parsed > _now: raise SystemExit(f"Bounded session selection time must be aware and not in the future: {_selected_at!r}")
-    _session_now = _parsed
+if not is_finmind and (connector_id!="tw-taifex-futures-options-chip" or dataset!="taifex_ssf_contracts"):raise SystemExit(f"Unsupported profile: {connector_id}:{dataset}")
+if not controller_token:raise SystemExit("Missing SOURCE_INGEST_CONTROLLER_TOKEN")
+raw_symbols=[s.strip() for s in active_symbols_csv.split(",") if s.strip()]
+if not raw_symbols:raise SystemExit("No active symbols")
+_now,_sel=datetime.now(timezone.utc),os.environ.get("SOURCE_INGEST_BOUNDED_SESSION_SELECTED_AT","").strip()
+_session_now=_now
+if _sel:
+ try:_p=datetime.fromisoformat(_sel.replace("Z","+00:00"))
+ except ValueError:raise SystemExit(f"Invalid session_selected_at: {_sel!r}")
+ if _p.tzinfo is None or _p>_now:raise SystemExit(f"Bad session_selected_at: {_sel!r}")
+ _session_now=_p
 if is_finmind:
-    run_date = latest_published_broker_session(_session_now, is_session_day=_twse_session_day).isoformat()
-    _explicit = os.environ.get("SOURCE_INGEST_BOUNDED_TRADE_DATE", "").strip()
-    if _explicit:
-        if _explicit > run_date: raise SystemExit(f"Requested broker trade date {_explicit} is not yet published (latest published: {run_date})")
-        run_date = _explicit
-else:
-    run_date = latest_published_chip_session(connector_id, _session_now, is_session_day=_twse_session_day).isoformat()
-members = [{"symbol": sym, "tier": "core_universe", "market": "TW", "mode": "paper", "status": "active"} for sym in raw_symbols]
-# provider_owned_adapter caps fetch.max_records at 1000 (configured.py); FinMind emits at most
-# max_rank buy + max_rank sell rows per symbol, so bound each job to 25 symbols and let the
-# fanout produce as many batches as the universe needs instead of relaxing the generic guard.
-FINMIND_MAX_SYMBOLS_PER_JOB, FINMIND_FETCH_MAX_RECORDS_CAP = 25, 1000
-ssf_batch_size = max(len(members), 50)
-fanout_rules = [dataclass_replace(r, max_symbols_per_run=FINMIND_MAX_SYMBOLS_PER_JOB if is_finmind else ssf_batch_size) if not is_fund and r.connector_id == connector_id and r.dataset == dataset else r for r in DEFAULT_SOURCE_UPDATE_RULES]
-fanout = build_active_universe_job_fanout(members=members, rules=fanout_rules, run_date=run_date, **({} if is_finmind else {"active_paper_symbols": raw_symbols}))
-matching_jobs = [job for job in (fanout.get("jobs") or []) if isinstance(job, dict) and job.get("connector_id") == connector_id and job.get("dataset") == dataset]
-if not matching_jobs: raise SystemExit(f"Active-universe fanout did not produce a {dataset} job for {connector_id} from symbols {raw_symbols}")
-if not is_finmind and len(matching_jobs) != 1: raise SystemExit(f"Active-universe fanout split {connector_id}:{dataset} into {len(matching_jobs)} jobs; expected 1")
-selected_job = matching_jobs[0]
-selected_rule = next((r for r in fanout_rules if r.connector_id == connector_id and r.dataset == dataset), None)
-if selected_rule is None: raise SystemExit(f"Missing DEFAULT_SOURCE_UPDATE_RULES entry for {connector_id}:{dataset}")
-symbols = [str(s).strip() for s in (selected_job.get("symbols") or []) if str(s).strip()]
-contracts = list(dict.fromkeys(str(x).strip() for j in matching_jobs for x in (j.get("symbols") or [] if is_finmind else j.get("contracts") or j.get("symbols") or []) if str(x).strip()))
+ run_date=latest_published_broker_session(_session_now,is_session_day=_twse_session_day).isoformat()
+ _ex=os.environ.get("SOURCE_INGEST_BOUNDED_TRADE_DATE","").strip()
+ if _ex:
+  if _ex>run_date:raise SystemExit(f"Broker date {_ex} is not yet published (latest {run_date})")
+  run_date=_ex
+else:run_date=latest_published_chip_session(connector_id,_session_now,is_session_day=_twse_session_day).isoformat()
+members=[{"symbol":s,"tier":"core_universe","market":"TW","mode":"paper","status":"active"} for s in raw_symbols]
+FM_MAX,FM_CAP=25,1000
+ssf_bs=max(len(members),50)
+fr=[dataclass_replace(r,max_symbols_per_run=FM_MAX if is_finmind else ssf_bs) if not is_fund and r.connector_id==connector_id and r.dataset==dataset else r for r in DEFAULT_SOURCE_UPDATE_RULES]
+fanout=build_active_universe_job_fanout(members=members,rules=fr,run_date=run_date,**({} if is_finmind else {"active_paper_symbols":raw_symbols}))
+mj=[job for job in (fanout.get("jobs") or []) if isinstance(job,dict) and job.get("connector_id")==connector_id and job.get("dataset")==dataset]
+if not mj or(not is_finmind and len(mj)!=1):raise SystemExit(f"Bad fanout jobs ({len(mj)}) for {connector_id}:{dataset}")
+sr=next((r for r in fr if r.connector_id==connector_id and r.dataset==dataset),None)
+if sr is None:raise SystemExit(f"Missing rule {connector_id}:{dataset}")
+contracts=list(dict.fromkeys(str(x).strip() for j in mj for x in(j.get("symbols") or [] if is_finmind else j.get("contracts") or j.get("symbols") or []) if str(x).strip()))
 if not is_finmind:
-  _b = lambda s: s.strip().upper().removeprefix("EQ:").strip().split(".")[0]
-  miss = [c for c in dict.fromkeys(_b(s) for s in raw_symbols if s.strip()) if c and c not in {_b(x) for x in contracts}]
-  if miss: raise SystemExit(f"Active-universe {dataset} job omitted active symbols: {miss}")
-if not contracts: raise SystemExit(f"Active-universe {dataset} job has empty contracts list for symbols {raw_symbols}")
-
-interval_seconds = 86400
-priority = int(selected_rule.priority)
-
+ _b=lambda s:s.strip().upper().removeprefix("EQ:").strip().split(".")[0]
+ miss=[c for c in dict.fromkeys(_b(s) for s in raw_symbols if s.strip()) if c and c not in {_b(x) for x in contracts}]
+ if miss:raise SystemExit(f"Omitted active symbols: {miss}")
+if not contracts:raise SystemExit(f"Empty contracts for {raw_symbols}")
+iv=86400
 if is_fund:
-    from services.source_ingestion.connector_definitions import TW_CHIP_REFRESH_PROFILES
-    from services.source_ingestion.connectors.finmind_taiwan import FinMindTaiwanFundamentalsAdapter
-    adapter = FinMindTaiwanFundamentalsAdapter(
-        connector_id=connector_id, max_records=500,
-        connector_metadata={"definition_id": connector_id, "refresh_profile": TW_CHIP_REFRESH_PROFILES[connector_id]},
-    )
-elif is_finmind:
-    adapter = FinMindTaiwanBrokerDailyReportAdapter(connector_id=connector_id)
-else:
-    adapter = TaifexDerivativesChipAdapter(
-        connector_id=connector_id,
-        dataset=dataset,
-        contracts=tuple(contracts),
-        max_records=TAIFEX_SSF_MAX_RECORDS,
-    )
-conn_dict = adapter.connector().to_dict()
-conn_dict.pop("schema_version", None)
-fetch_cfg = adapter.fetch_config()
+ from services.source_ingestion.connector_definitions import TW_CHIP_REFRESH_PROFILES
+ from services.source_ingestion.connectors.finmind_taiwan import FinMindTaiwanFundamentalsAdapter
+ adapter=FinMindTaiwanFundamentalsAdapter(connector_id=connector_id,max_records=500,connector_metadata={"definition_id":connector_id,"refresh_profile":TW_CHIP_REFRESH_PROFILES[connector_id]})
+elif is_finmind:adapter=FinMindTaiwanBrokerDailyReportAdapter(connector_id=connector_id)
+else:adapter=TaifexDerivativesChipAdapter(connector_id=connector_id,dataset=dataset,contracts=tuple(contracts),max_records=TAIFEX_SSF_MAX_RECORDS)
+conn_dict=adapter.connector().to_dict();conn_dict.pop("schema_version",None);fetch_cfg=adapter.fetch_config()
 if is_finmind:
-    rows_per_symbol = 1 if is_fund else int(adapter.max_rank) * 2
-    per_job_budget = 500 if is_fund else rows_per_symbol * FINMIND_MAX_SYMBOLS_PER_JOB
-    if per_job_budget > FINMIND_FETCH_MAX_RECORDS_CAP:
-        raise SystemExit(f"FinMind per-job row budget {per_job_budget} exceeds provider_owned_adapter cap {FINMIND_FETCH_MAX_RECORDS_CAP}")
-    finmind_batches = [[str(s).strip() for s in (j.get("symbols") or []) if str(s).strip()] for j in matching_jobs]
-    if not is_fund and any(len(b) * rows_per_symbol > FINMIND_FETCH_MAX_RECORDS_CAP for b in finmind_batches):
-        raise SystemExit("FinMind fanout produced a batch exceeding the fetch.max_records guard")
-    fetch_cfg = {**{k: fetch_cfg[k] for k in ("mode", "adapter", "adapter_config", "next_watermark") if k in fetch_cfg}, "request": {"dataset": dataset, "symbols": list(finmind_batches[0])}, "max_records": per_job_budget}
-    conn_dict["secret_ref_id"] = "env://FINMIND_API_TOKEN"
+ rps=1 if is_fund else int(adapter.max_rank)*2
+ per_job_budget=500 if is_fund else rps*FM_MAX
+ if per_job_budget>FM_CAP:raise SystemExit(f"FinMind budget {per_job_budget}>{FM_CAP}")
+ finmind_batches=[[str(s).strip() for s in(j.get("symbols") or []) if str(s).strip()] for j in mj]
+ if not is_fund and any(len(b)*rps>FM_CAP for b in finmind_batches):raise SystemExit("FinMind batch exceeds max_records")
+ fetch_cfg={**{k:fetch_cfg[k] for k in("mode","adapter","adapter_config","next_watermark") if k in fetch_cfg},"request":{"dataset":dataset,"symbols": list(finmind_batches[0])},"max_records": per_job_budget}
+ conn_dict["secret_ref_id"]="env://FINMIND_API_TOKEN"
 else:
-    ac, rc = fetch_cfg.get("adapter_config") or {}, fetch_cfg.get("request") or {}
-    if ac.get("dataset") != dataset or rc.get("dataset") != dataset: raise SystemExit(f"Adapter fetch_config dataset mismatch: {ac!r} {rc!r}")
-    if list(ac.get("contracts") or []) != contracts: raise SystemExit(f"Adapter fetch_config contracts mismatch: {ac.get('contracts')!r} != {contracts!r}")
-    if fetch_cfg.get("max_records") != TAIFEX_SSF_MAX_RECORDS or ac.get("max_records") != TAIFEX_SSF_MAX_RECORDS: raise SystemExit(f"Adapter fetch_config max_records mismatch: {fetch_cfg.get('max_records')!r}/{ac.get('max_records')!r} != {TAIFEX_SSF_MAX_RECORDS}")
-
-
+ ac,rc=fetch_cfg.get("adapter_config") or {},fetch_cfg.get("request") or {}
+ if ac.get("dataset")!=dataset or rc.get("dataset")!=dataset or list(ac.get("contracts") or [])!=contracts or fetch_cfg.get("max_records")!=TAIFEX_SSF_MAX_RECORDS or ac.get("max_records")!=TAIFEX_SSF_MAX_RECORDS:raise SystemExit(f"Bad adapter fetch_config: {fetch_cfg!r}")
 def request_json(url: str, *, method: str = "GET", payload: dict | None = None, timeout: float = 30.0) -> dict:
-    headers = {"Accept": "application/json", **({"Authorization": f"Bearer {controller_token}"} if controller_token else {})}
-    body = None if payload is None else json.dumps(payload).encode("utf-8")
-    if body is not None: headers["Content-Type"] = "application/json"
-    req = urllib.request.Request(url, data=body, headers=headers, method=method)
-    try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
-            raw = resp.read().decode("utf-8")
-            return json.loads(raw) if raw else {}
-    except urllib.error.HTTPError as exc:
-        raise SystemExit(f"HTTP {exc.code} from {method} {url}: {exc.read().decode('utf-8', errors='replace')}") from exc
-    except Exception as exc:
-        raise SystemExit(f"Request {method} {url} failed: {exc}") from exc
-
-
-default_desired_path = Path(os.environ.get("PANTHEON_REMOTE_DIR") or os.getcwd()) / "services" / "source_ingestion" / "default_desired_state.json"
-desired_payload = json.loads(default_desired_path.read_text(encoding="utf-8")) if default_desired_path.is_file() else {
-  "authority": "deployment://source-ingest/default-public-market-requirement",
-  "personas": [{"created_at": "2026-07-14T00:00:00Z", "lifecycle_state": "research_only", "mandate": "Maintain a credential-free official Taiwan market reference feed for governed research.", "name": "Source Ingest Public Market Baseline", "persona_id": "persona-source-ingest-public-market", "required_data_sources": []}],
-  "schema_version": "source_ingest_desired_state.v1",
-}
-target_requirement = {"cadence": "daily", "connector_candidates": [connector_id], "dataset": dataset, "market": "TW", "policy_gates": ["require_connector_approved", "require_schedule_active", "require_source_health_ok", "no_live_capital"], "source_class": "live_pull"}
-personas, reconcile_persona = list(desired_payload.get("personas") or []), None
-if personas and isinstance(personas[0], dict):
-  personas[0]["required_data_sources"] = [r for r in (personas[0].get("required_data_sources") or []) if isinstance(r, dict) and connector_id not in (r.get("connector_candidates") or [])] + [target_requirement]
-  desired_payload["personas"] = personas
-  reconcile_persona = {**personas[0], "required_data_sources": [target_requirement]}
-if not is_fund and reconcile_persona is not None:
-  reconcile_resp = request_json(f"{api_url}/api/source-ingest/persona-source-provisioning/reconcile", method="POST", payload={"persona": reconcile_persona, "dry_run": False, "authoritative_snapshot": False})
-  rs = reconcile_resp.get("summary") if isinstance(reconcile_resp, dict) else None
-  if isinstance(rs, dict) and any(int(rs.get(k) or 0) > 0 for k in ("conflicts", "unsupported", "skipped")):
-    raise SystemExit(f"Persona source reconciliation did not converge for {connector_id}: {reconcile_resp}")
-request_json(f"{api_url}/api/source-ingest/connectors", method="POST", payload={"connector": conn_dict, "fetch": fetch_cfg})
-request_json(f"{api_url}/api/source-ingest/connectors/{connector_id}/schedule", method="PUT", payload={"interval_seconds": interval_seconds, "enabled": True})
-schedule_payload = {"members": [{"symbol": sym, "tier": "core_universe", "market": "TW", "reason": "paper_active", "metadata": {"mode": "paper", "status": "active"}} for sym in contracts], "rules": [selected_rule.to_dict()], "run_date": run_date, "enqueue": True, **({} if is_finmind else {"default_max_symbols_per_job": ssf_batch_size})}
-schedule_resp = request_json(f"{api_url}/api/source-ingest/active-universe/schedule", method="POST", payload=schedule_payload)
-sm_path = os.environ.get("BOUNDED_PREPARE_SCHEDULE_META_PATH", "").strip()
-enq_st = str(schedule_resp.get("enqueue_status") or "").strip()
-if enq_st == "pending_frontier_exists":
-    if not (is_fund and connector_id in ("tw-finmind-monthly-revenue", "tw-finmind-quarterly-statements")):
-        raise SystemExit(f"Unexpected pending_frontier_exists for {connector_id}:{dataset}: {schedule_resp}")
-    mp = next((it for it in (schedule_resp.get("pending_frontier") or []) if isinstance(it, dict) and it.get("connector_id") == connector_id and str((it.get("job_parameters") or {}).get("dataset") or "").strip() in ("", dataset) and it.get("status") in ("queued", "retry")), None)
-    if mp is None: raise SystemExit(f"pending_frontier_exists missing runnable item for {connector_id}:{dataset}: {schedule_resp}")
-    av_raw = str(mp.get("available_at") or "").strip()
-    if av_raw:
-        try: av_dt = datetime.fromisoformat(av_raw.replace("Z", "+00:00"))
-        except ValueError as exc: raise SystemExit(f"Invalid pending frontier available_at: {av_raw!r}") from exc
-        if (av_dt.replace(tzinfo=timezone.utc) if av_dt.tzinfo is None else av_dt).astimezone(timezone.utc) > _now:
-            raise SystemExit(f"Pending frontier {mp.get('frontier_id')} is not yet due: {av_raw!r}")
-    jp = mp.get("job_parameters") or {}
-    ex_rd = str(jp.get("run_date") or jp.get("date") or "").strip()[:10]
-    if not ex_rd: raise SystemExit(f"Pending frontier {mp.get('frontier_id')} is missing run_date")
-    try: date.fromisoformat(ex_rd)
-    except ValueError as exc: raise SystemExit(f"Pending frontier {mp.get('frontier_id')} has invalid run_date: {ex_rd!r}") from exc
-    if ex_rd > run_date: raise SystemExit(f"Pending frontier {mp.get('frontier_id')} targets future session {ex_rd!r} > {run_date!r}")
-    if sm_path: Path(sm_path).write_text(json.dumps({"enqueue_status": "pending_frontier_exists", "deferred_older_session": ex_rd < run_date, "existing_frontier_id": mp.get("frontier_id"), "existing_run_date": ex_rd, "requested_run_date": run_date}, sort_keys=True), encoding="utf-8")
+ h={"Accept":"application/json",**({"Authorization":f"Bearer {controller_token}"} if controller_token else {})}
+ b=None if payload is None else json.dumps(payload).encode("utf-8")
+ if b is not None:h["Content-Type"]="application/json"
+ try:
+  with urllib.request.urlopen(urllib.request.Request(url,data=b,headers=h,method=method),timeout=timeout) as r:
+   raw=r.read().decode("utf-8");return json.loads(raw) if raw else {}
+ except urllib.error.HTTPError as exc:raise SystemExit(f"HTTP {exc.code} {method} {url}: {exc.read().decode('utf-8',errors='replace')}") from exc
+ except Exception as exc:raise SystemExit(f"{method} {url} failed: {exc}") from exc
+dp=Path(os.environ.get("PANTHEON_REMOTE_DIR") or os.getcwd())/"services"/"source_ingestion"/"default_desired_state.json"
+desired_payload=json.loads(dp.read_text(encoding="utf-8")) if dp.is_file() else {"authority":"deployment://source-ingest/default-public-market-requirement","personas":[{"created_at":"2026-07-14T00:00:00Z","lifecycle_state":"research_only","mandate":"Maintain a credential-free official Taiwan market reference feed for governed research.","name":"Source Ingest Public Market Baseline","persona_id":"persona-source-ingest-public-market","required_data_sources":[]}],"schema_version":"source_ingest_desired_state.v1"}
+tr={"cadence":"daily","connector_candidates":[connector_id],"dataset":dataset,"market":"TW","policy_gates":["require_connector_approved","require_schedule_active","require_source_health_ok","no_live_capital"],"source_class":"live_pull"}
+ps,rp=list(desired_payload.get("personas") or []),None
+if ps and isinstance(ps[0],dict):
+ ps[0]["required_data_sources"]=[r for r in(ps[0].get("required_data_sources") or []) if isinstance(r,dict) and connector_id not in(r.get("connector_candidates") or [])]+[tr]
+ desired_payload["personas"]=ps;rp={**ps[0],"required_data_sources":[tr]}
+if not is_fund and rp is not None:
+ rr=request_json(f"{api_url}/api/source-ingest/persona-source-provisioning/reconcile",method="POST",payload={"persona":rp,"dry_run":False,"authoritative_snapshot":False})
+ rs=rr.get("summary") if isinstance(rr,dict) else None
+ if isinstance(rs,dict) and any(int(rs.get(k) or 0)>0 for k in("conflicts","unsupported","skipped")):raise SystemExit(f"Persona source reconciliation did not converge for {connector_id}: {rr}")
+request_json(f"{api_url}/api/source-ingest/connectors",method="POST",payload={"connector":conn_dict,"fetch":fetch_cfg})
+request_json(f"{api_url}/api/source-ingest/connectors/{connector_id}/schedule",method="PUT",payload={"interval_seconds":iv,"enabled":True})
+schedule_payload={"members":[{"symbol":s,"tier":"core_universe","market":"TW","reason":"paper_active","metadata":{"mode":"paper","status":"active"}} for s in contracts],"rules":[sr.to_dict()],"run_date":run_date,"enqueue":True,**({} if is_finmind else {"default_max_symbols_per_job":ssf_bs})}
+schedule_resp=request_json(f"{api_url}/api/source-ingest/active-universe/schedule",method="POST",payload=schedule_payload)
+sm_path=os.environ.get("BOUNDED_PREPARE_SCHEDULE_META_PATH","").strip()
+enq_st=str(schedule_resp.get("enqueue_status") or "").strip()
+if enq_st=="pending_frontier_exists":
+ if not(is_fund and connector_id in("tw-finmind-monthly-revenue","tw-finmind-quarterly-statements")):raise SystemExit(f"Unexpected pending_frontier_exists: {schedule_resp}")
+ mp=next((it for it in(schedule_resp.get("pending_frontier") or []) if isinstance(it,dict) and it.get("connector_id")==connector_id and str((it.get("job_parameters") or {}).get("dataset") or "").strip() in("",dataset) and it.get("status") in("queued","retry")),None)
+ if mp is None:raise SystemExit(f"Missing runnable pending frontier: {schedule_resp}")
+ av=str(mp.get("available_at") or "").strip()
+ if av:
+  try:ad=datetime.fromisoformat(av.replace("Z","+00:00"))
+  except ValueError as exc:raise SystemExit(f"Bad pending available_at: {av!r}") from exc
+  if(ad.replace(tzinfo=timezone.utc) if ad.tzinfo is None else ad).astimezone(timezone.utc)>_now:raise SystemExit(f"Pending frontier not due: {av!r}")
+ ex_rd=str((mp.get("job_parameters") or {}).get("run_date") or (mp.get("job_parameters") or {}).get("date") or "").strip()[:10]
+ if not ex_rd:raise SystemExit("Pending frontier missing run_date")
+ try:date.fromisoformat(ex_rd)
+ except ValueError as exc:raise SystemExit(f"Bad pending run_date: {ex_rd!r}") from exc
+ if ex_rd>run_date:raise SystemExit(f"Pending frontier future date {ex_rd!r}>{run_date!r}")
+ if sm_path:Path(sm_path).write_text(json.dumps({"enqueue_status":enq_st,"deferred_older_session":ex_rd<run_date,"existing_frontier_id":mp.get("frontier_id"),"existing_run_date":ex_rd,"requested_run_date":run_date},sort_keys=True),encoding="utf-8")
 else:
-    enq_items = schedule_resp.get("enqueued_items") or schedule_resp.get("enqueued") or []
-    if enq_items:
-      me = [it for it in enq_items if isinstance(it, dict) and it.get("connector_id") == connector_id and (it.get("job_parameters") or {}).get("dataset") == dataset]
-      if not is_finmind and len(me) != 1: raise SystemExit(f"Active-universe schedule enqueued {len(me)} {dataset} jobs for {connector_id}; expected 1: {schedule_resp}")
-      if any(str((it.get("job_parameters") or {}).get("run_date") or "").strip()[:10] != run_date for it in me): raise SystemExit(f"Active-universe schedule returned job run_date mismatch for {connector_id}:{dataset}; expected {run_date!r}: {schedule_resp}")
-      if not next((it for it in me if is_finmind or list((it.get("job_parameters") or {}).get("contracts") or []) == contracts), None): raise SystemExit(f"Active-universe schedule did not enqueue expected {dataset} job_parameters for {connector_id}: {schedule_resp}")
-      if is_finmind:
-        unc = [s for s in contracts if s not in {str(x).strip() for it in me for x in ((it.get("job_parameters") or {}).get("symbols") or (it.get("job_parameters") or {}).get("contracts") or [])}]
-        if unc: raise SystemExit(f"Active-universe schedule did not cover full FinMind universe; missing={unc}")
-    if sm_path: Path(sm_path).write_text(json.dumps({"enqueue_status": enq_st or "enqueued", "deferred_older_session": False, "requested_run_date": run_date}, sort_keys=True), encoding="utf-8")
+ sk=[it for it in(schedule_resp.get("skipped") or []) if isinstance(it,dict) and it.get("connector_id")==connector_id]
+ if sk:raise SystemExit(f"Schedule skipped {connector_id}:{dataset}: {sk}")
+ enq=schedule_resp.get("enqueued_items") or schedule_resp.get("enqueued") or []
+ if not enq:raise SystemExit(f"Schedule enqueued 0 items for {connector_id}:{dataset}: {schedule_resp}")
+ me=[it for it in enq if isinstance(it,dict) and it.get("connector_id")==connector_id and (it.get("job_parameters") or {}).get("dataset")==dataset]
+ if(not is_finmind and len(me)!=1) or(is_finmind and not me):raise SystemExit(f"Bad enqueued count ({len(me)}) for {connector_id}:{dataset}")
+ if any(str((it.get("job_parameters") or {}).get("run_date") or "").strip()[:10]!=run_date for it in me):raise SystemExit(f"Enqueued run_date!={run_date!r}: {schedule_resp}")
+ if not next((it for it in me if is_finmind or list((it.get("job_parameters") or {}).get("contracts") or [])==contracts),None):raise SystemExit(f"Enqueued contracts mismatch: {schedule_resp}")
+ if is_finmind:
+  unc=[s for s in contracts if s not in {str(x).strip() for it in me for x in((it.get("job_parameters") or {}).get("symbols") or (it.get("job_parameters") or {}).get("contracts") or [])}]
+  if unc:raise SystemExit(f"Active-universe schedule did not cover full FinMind universe; missing={unc}")
+ sel=[str(it.get("frontier_id") or "").strip() for it in me if str(it.get("frontier_id") or "").strip()]
+ if sm_path:Path(sm_path).write_text(json.dumps({"enqueue_status":enq_st or "enqueued","deferred_older_session":False,"requested_run_date":run_date,"selected_frontier_ids":sel},sort_keys=True),encoding="utf-8")
 print(json.dumps(desired_payload))
 PREPARE_DATASET_PY
   )" || prepare_rc=$?
@@ -4350,11 +4330,17 @@ PREPARE_DATASET_PY
     error "failed to prepare bounded source refresh dataset ${dataset} for ${connector_id}"
   fi
   if [[ -s "${schedule_meta_file}" ]]; then
-    local pending_meta="" p_def="" p_date="" p_fid=""
-    pending_meta="$(python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); print("true" if d.get("deferred_older_session") else "false"); print(str(d.get("existing_run_date") or "").strip()); print(str(d.get("existing_frontier_id") or "").strip())' "${schedule_meta_file}" 2>/dev/null || true)"
-    { IFS= read -r p_def; IFS= read -r p_date; IFS= read -r p_fid; } <<< "${pending_meta}" || true
+    local pending_meta="" p_def="" p_date="" p_fid="" p_sfids="" p_srd=""
+    pending_meta="$(python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); print("true" if d.get("deferred_older_session") else "false"); print(str(d.get("existing_run_date") or "").strip()); print(str(d.get("existing_frontier_id") or "").strip()); print(",".join(str(x).strip() for x in (d.get("selected_frontier_ids") or []) if str(x).strip())); print(str(d.get("requested_run_date") or "").strip())' "${schedule_meta_file}" 2>/dev/null || true)"
+    { IFS= read -r p_def; IFS= read -r p_date; IFS= read -r p_fid; IFS= read -r p_sfids; IFS= read -r p_srd; } <<< "${pending_meta}" || true
     if [[ -n "${p_fid}" ]]; then
       BOUNDED_REFRESH_PENDING_FRONTIER_ID="${p_fid}"
+    fi
+    if [[ -n "${p_sfids}" ]]; then
+      BOUNDED_REFRESH_SELECTED_FRONTIER_IDS="${p_sfids}"
+    fi
+    if [[ -n "${p_srd}" ]]; then
+      BOUNDED_REFRESH_SELECTED_RUN_DATE="${p_srd}"
     fi
     if [[ "${p_def}" == "true" ]]; then
       BOUNDED_REFRESH_PENDING_OLDER_SESSION="true"
@@ -6200,6 +6186,7 @@ print((env.get("SOURCE_INGEST_CONTROLLER_MODE") or "").strip())' "${steady_sched
     return 0
   fi
 
+  local BOUNDED_REFRESH_SELECTED_FRONTIER_IDS="" BOUNDED_REFRESH_SELECTED_RUN_DATE=""
   recover_bounded_source_refresh_dlq "${force}" "${SOURCE_INGEST_BOUNDED_CONNECTOR_ID}" "${SOURCE_INGEST_BOUNDED_RUN_TIMEOUT_SECONDS}"
   prepare_bounded_source_refresh_dataset "${SOURCE_INGEST_BOUNDED_CONNECTOR_ID}" "${SOURCE_INGEST_BOUNDED_DATASET:-}" "${SOURCE_INGEST_ACTIVE_PAPER_SYMBOLS:-}" "${cid}" "${preflight_pending_symbols_csv:-}" "${preflight_session_date:-}"
 
@@ -6257,6 +6244,8 @@ print((env.get("SOURCE_INGEST_CONTROLLER_MODE") or "").strip())' "${steady_sched
         -e SOURCE_INGEST_CONTROLLER_ALIVE_PATH=/data/source-ingest/bounded-refresh/controller_alive \
         -e SOURCE_INGEST_BOUNDED_DATASET="${SOURCE_INGEST_BOUNDED_DATASET:-}" \
         -e SOURCE_INGEST_BOUNDED_SESSION_SELECTED_AT="${bounded_session_selected_at}" \
+        -e SOURCE_INGEST_BOUNDED_FRONTIER_IDS="${BOUNDED_REFRESH_SELECTED_FRONTIER_IDS:-}" \
+        -e SOURCE_INGEST_BOUNDED_RUN_DATE="${BOUNDED_REFRESH_SELECTED_RUN_DATE:-}" \
         "${extra_bounded_env_args[@]}" \
         --name "${SOURCE_INGEST_BOUNDED_CONTAINER_PREFIX}-${bounded_service}" "${bounded_service}"
     wait_for_bounded_source_refresh_service "${bounded_service}"

@@ -1452,6 +1452,8 @@ def _preflight_readback(profile, session="2026-11-12", *, observed_at=None):
                 "snapshot_scope_mode": "scoped", "snapshot_scope": ["2317", "2330"],
                 "snapshot_observed_underlyings": ["2317", "2330"], "snapshot_empty_underlyings": [],
                 "snapshot_contract_ids": ["ssf:CDF:202611", "ssf:DHF:202611"],
+                "snapshot_contracts": ["CDF", "DHF"],
+                "snapshot_contract_underlyings": {"CDF": "2330", "DHF": "2317"},
                 "snapshot_record_count": 2, "snapshot_market_date": session,
             },
         }
@@ -3178,6 +3180,8 @@ def test_refresh_entrypoint_taifex_non_force_proceeds_when_twse_fresh_and_enforc
                         "snapshot_scope_mode": "scoped", "snapshot_scope": ["2330"],
                         "snapshot_observed_underlyings": ["2330"], "snapshot_empty_underlyings": [],
                         "snapshot_contract_ids": ["ssf:QFF:202611"],
+                        "snapshot_contracts": ["QFF"],
+                        "snapshot_contract_underlyings": {"QFF": "2330"},
                         "snapshot_record_count": 1, "snapshot_market_date": ssf_day,
                         "raw_market_row": {"Date": ssf_day.replace("-", "")},
                     },
@@ -3365,7 +3369,8 @@ def test_refresh_entrypoint_taifex_weekend_skip_records_outcome_without_containe
                             "date": "2026-11-06", "underlying_code": "2330",
                             "snapshot_scope_mode": "scoped", "snapshot_scope": ["2330"],
                             "snapshot_observed_underlyings": ["2330"], "snapshot_empty_underlyings": [],
-                            "snapshot_contract_ids": ["ssf:CDF:202611"], "snapshot_record_count": 1,
+                            "snapshot_contract_ids": ["ssf:CDF:202611"], "snapshot_contracts": ["CDF"],
+                            "snapshot_contract_underlyings": {"CDF": "2330"}, "snapshot_record_count": 1,
                             "snapshot_market_date": "2026-11-06",
                         },
                     },
@@ -3759,8 +3764,22 @@ def _run_taifex_prepare(now: str, selected_at: str | None, expected: str) -> Non
 
     class Handler(http.server.BaseHTTPRequestHandler):
         def do_POST(self) -> None:
-            posted.append({"path": self.path, **json.loads(self.rfile.read(int(self.headers["Content-Length"])))})
-            raw = b"{}"
+            body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+            posted.append({"path": self.path, **body})
+            if self.path.endswith("/active-universe/schedule"):
+                raw = json.dumps({
+                    "enqueued_items": [{
+                        "frontier_id": f"fr-{body.get('run_date', '')}",
+                        "connector_id": "tw-taifex-futures-options-chip",
+                        "job_parameters": {
+                            "dataset": "taifex_ssf_contracts",
+                            "contracts": [m["symbol"] for m in (body.get("members") or [])],
+                            "run_date": body.get("run_date"),
+                        },
+                    }]
+                }).encode("utf-8")
+            else:
+                raw = b"{}"
             self.send_response(200)
             self.send_header("Content-Length", str(len(raw)))
             self.end_headers()
@@ -3832,6 +3851,8 @@ def _run_embedded_readback_verifier(
             "snapshot_observed_underlyings": [u] if u else [],
             "snapshot_empty_underlyings": [],
             "snapshot_contract_ids": ["ssf:QFF:202611"] if u else [],
+            "snapshot_contracts": ["QFF"] if u else [],
+            "snapshot_contract_underlyings": {"QFF": u} if u else {},
             "snapshot_record_count": 1,
             "snapshot_market_date": d,
         }
@@ -7411,6 +7432,8 @@ def _chip_readback_record(
         meta["snapshot_observed_underlyings"] = [] if is_tomb else ["2317", "2330"]
         meta["snapshot_empty_underlyings"] = ["2317", "2330"] if is_tomb else []
         meta["snapshot_contract_ids"] = [] if is_tomb else ["ssf:CDF:202611", "ssf:DHF:202611"]
+        meta["snapshot_contracts"] = [] if is_tomb else ["CDF", "DHF"]
+        meta["snapshot_contract_underlyings"] = {} if is_tomb else {"CDF": "2330", "DHF": "2317"}
         meta["snapshot_record_count"] = 1 if is_tomb else 2
         meta["snapshot_market_date"] = session
     if meta_extra:
@@ -8215,7 +8238,13 @@ def test_ssf_roundtrip_full_scope_single_job_and_no_truncation(tmp_path: Path) -
             body = json.loads(req.data.decode("utf-8")) if req.data else {}
             posted.append({"path": urllib.parse.urlparse(req.full_url).path, "body": body})
             resp = MagicMock()
-            resp.__enter__.return_value.read.return_value = b"{}"
+            if req.full_url.endswith("/frontier"):
+                resp.__enter__.return_value.read.return_value = b'{"frontier":[]}'
+            elif req.full_url.endswith("/active-universe/schedule"):
+                cs = [str(m["symbol"]) for m in (body.get("members") or [])]
+                resp.__enter__.return_value.read.return_value = json.dumps({"enqueued_items": [{"frontier_id": "fr-ssf-1", "connector_id": cid, "job_parameters": {"dataset": ds, "contracts": cs, "run_date": body.get("run_date")}}]}).encode("utf-8")
+            else:
+                resp.__enter__.return_value.read.return_value = b"{}"
             return resp
 
         with patch("urllib.request.urlopen", side_effect=_urlopen):
@@ -8229,19 +8258,25 @@ def test_ssf_roundtrip_full_scope_single_job_and_no_truncation(tmp_path: Path) -
         sched_post = next(p["body"] for p in posted if p["path"].endswith("/active-universe/schedule"))
         return conn_post, sched_post
 
-    def _verify_and_preflight(label: str, symbols_csv: str, rec_meta: dict[str, Any], *, expect_ok: bool, normalized_count: int = 1) -> None:
+    def _verify_and_preflight(label: str, symbols_csv: str, rec_meta: dict[str, Any], *, expect_ok: bool, normalized_count: int = 1, source_id: str | None = None) -> None:
         case_dir = tmp_path / label
         case_dir.mkdir()
+        eff_sid = source_id or (
+            f"tw-taifex:{ds}:::tomb"
+            if (rec_meta.get("normalized_row") or {}).get("tombstone")
+            else f"tw-taifex:{ds}:AAF:202701:abc"
+        )
         proc = _run_embedded_readback_verifier(
             case_dir, started=started_iso, record_meta=rec_meta, symbols=symbols_csv,
             freshness_payload={"last_success_at": finished_iso},
             normalized_count=normalized_count,
+            source_id=eff_sid,
         )
         rb = {"connectors": [{
             "connector_id": cid,
             "freshness": {"last_success_at": finished_iso, "latest_receipt": {"ingest_run_id": "run-ssf-1", "finished_at": finished_iso, "normalized_count": normalized_count}, "source_timestamp_status": "valid", "status": "fresh"},
             "latest_source_record": {
-                "source_id": f"tw-taifex:{ds}:AAF:202701:abc", "status": "normalized",
+                "source_id": eff_sid, "status": "normalized",
                 "metadata": {"dataset": ds, "schema_hash": "tw_taifex_ssf_contracts.v1", **rec_meta},
                 "provenance": {"source_ingest_run_id": "run-ssf-1", "dataset": ds, "schema_hash": "tw_taifex_ssf_contracts.v1"},
             },
@@ -8351,7 +8386,13 @@ def test_ssf_full_job_1225_0649_delayed_and_catchup_replay(tmp_path: Path, monke
             body = json.loads(req.data.decode("utf-8")) if req.data else {}
             posted.append({"path": urllib.parse.urlparse(req.full_url).path, "body": body})
             resp = MagicMock()
-            resp.__enter__.return_value.read.return_value = b"{}"
+            if req.full_url.endswith("/frontier"):
+                resp.__enter__.return_value.read.return_value = b'{"frontier":[]}'
+            elif req.full_url.endswith("/active-universe/schedule"):
+                cs = [str(m["symbol"]) for m in (body.get("members") or [])]
+                resp.__enter__.return_value.read.return_value = json.dumps({"enqueued_items": [{"frontier_id": "fr-ssf-1", "connector_id": cid, "job_parameters": {"dataset": ds, "contracts": cs, "run_date": body.get("run_date")}}]}).encode("utf-8")
+            else:
+                resp.__enter__.return_value.read.return_value = b"{}"
             return resp
 
         with patch("urllib.request.urlopen", side_effect=_urlopen):
@@ -8452,11 +8493,13 @@ def test_ssf_completeness_truncation_tombstone_and_date_conflicts(tmp_path: Path
     finished_iso = (now_tpe + timedelta(minutes=2)).astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
     snap_1224 = _preflight_snapshot("2026-12-24", calendar_day="2026-12-26")
 
-    def _check(label: str, symbols_csv: str, nr: dict[str, Any], stored: int, *, expect_ok: bool, top_date: str = "2026-12-24") -> None:
+    def _check(label: str, symbols_csv: str, nr: dict[str, Any], stored: int, *, expect_ok: bool, top_date: str = "2026-12-24", sid_override: str | None = None) -> None:
         meta = {"date": top_date, "underlying_code": nr.get("underlying_code", ""), "normalized_row": nr}
         vdir = tmp_path / label
         vdir.mkdir()
-        sid = f"tw-taifex:{ds}:QFF:202701:abc"
+        sid = sid_override if sid_override is not None else (
+            f"tw-taifex:{ds}:::tomb" if nr.get("tombstone") else f"tw-taifex:{ds}:QFF:202701:abc"
+        )
         proc = _run_embedded_readback_verifier(
             vdir, started=started_iso, record_meta=meta, symbols=symbols_csv,
             freshness_payload={"last_success_at": finished_iso}, normalized_count=stored, source_id=sid,
@@ -8498,6 +8541,7 @@ def test_ssf_completeness_truncation_tombstone_and_date_conflicts(tmp_path: Path
         "snapshot_scope_mode": "scoped",
         "snapshot_scope": ["2317", "2330"], "snapshot_observed_underlyings": ["2330"],
         "snapshot_empty_underlyings": ["2317"], "snapshot_contract_ids": ["ssf:QFF:202701"],
+        "snapshot_contracts": ["QFF"], "snapshot_contract_underlyings": {"QFF": "2330"},
         "snapshot_record_count": 1, "snapshot_market_date": "2026-12-24",
     }, 1, expect_ok=True)
     # Valid 2-symbol tombstone.
@@ -8505,7 +8549,8 @@ def test_ssf_completeness_truncation_tombstone_and_date_conflicts(tmp_path: Path
         "date": "2026-12-24", "underlying_code": "", "tombstone": True, "kind": "stock_future_tombstone",
         "snapshot_scope_mode": "scoped", "snapshot_scope": ["2317", "2330"],
         "snapshot_observed_underlyings": [], "snapshot_empty_underlyings": ["2317", "2330"],
-        "snapshot_contract_ids": [], "snapshot_record_count": 1, "snapshot_market_date": "2026-12-24",
+        "snapshot_contract_ids": [], "snapshot_contracts": [], "snapshot_contract_underlyings": {},
+        "snapshot_record_count": 1, "snapshot_market_date": "2026-12-24",
     }
     _check("tomb_ok", "2330.TW,2317.TW", valid_tomb, 1, expect_ok=True)
     # Invalid tombstones & date conflict.
@@ -8699,8 +8744,10 @@ def test_r1_cross_boundary_session_selection_clock_propagation(tmp_path: Path) -
             body = json.loads(req.data.decode("utf-8")) if req.data else {}
             posted.append({"path": urllib.parse.urlparse(req.full_url).path, "body": body})
             resp = MagicMock()
-            if req.full_url.endswith("/active-universe/schedule"):
-                payload = {"enqueued_items": [{"connector_id": "tw-taifex-futures-options-chip", "job_parameters": {"dataset": "taifex_ssf_contracts", "contracts": ["2330"], "run_date": _rd}}]}
+            if req.full_url.endswith("/frontier"):
+                resp.__enter__.return_value.read.return_value = b'{"frontier":[]}'
+            elif req.full_url.endswith("/active-universe/schedule"):
+                payload = {"enqueued_items": [{"frontier_id": "fr-ssf-cross", "connector_id": "tw-taifex-futures-options-chip", "job_parameters": {"dataset": "taifex_ssf_contracts", "contracts": ["2330"], "run_date": _rd}}]}
                 resp.__enter__.return_value.read.return_value = json.dumps(payload).encode("utf-8")
             else:
                 resp.__enter__.return_value.read.return_value = b"{}"
@@ -8782,6 +8829,7 @@ execute_bounded_source_refresh_entrypoint "false" "" "false"
         "date": "2026-12-23", "price_date": "2026-12-23", "underlying_code": "2330", "contract_id": "ssf:QFF:202701",
         "snapshot_scope_mode": "scoped", "snapshot_scope": ["2330"], "snapshot_observed_underlyings": ["2330"],
         "snapshot_empty_underlyings": [], "snapshot_contract_ids": ["ssf:QFF:202701"],
+        "snapshot_contracts": ["QFF"], "snapshot_contract_underlyings": {"QFF": "2330"},
         "snapshot_record_count": 1, "snapshot_market_date": "2026-12-23", "raw_market_row": {"Date": "20261223"},
     }}
     ok = _run_embedded_readback_verifier(
@@ -8811,6 +8859,7 @@ def test_r1_ssf_and_taifex_readback_tampering_rejected(tmp_path: Path) -> None:
         "contract_id": "ssf:QFF:202701", "snapshot_scope_mode": "scoped",
         "snapshot_scope": ["2330"], "snapshot_observed_underlyings": ["2330"],
         "snapshot_empty_underlyings": [], "snapshot_contract_ids": ["ssf:QFF:202701"],
+        "snapshot_contracts": ["QFF"], "snapshot_contract_underlyings": {"QFF": "2330"},
         "snapshot_record_count": 1, "snapshot_market_date": "2026-12-24",
         "raw_market_row": {"Date": "20261224"},
     }
@@ -8965,3 +9014,331 @@ def test_r1_finmind_broker_per_record_symbol_and_date_validation(tmp_path: Path)
         label="r1-fm-verify",
     )
     assert proc.returncode != 0 and "2317" in proc.stderr, proc.stderr
+
+
+def test_r2_tombstone_contract_evidence_non_ssf_missing_date_event_conflict_and_failed_receipt(tmp_path: Path) -> None:
+    """Codex2 R2 Finding 2: reject tombstone contract evidence, available_time-only body-dated profiles, event_time conflicts, and failed latest_receipt."""
+    from services.source_ingestion.chip_publication_schedule import CHIP_PUBLICATION_SCHEDULES
+
+    script = _deploy_script_text()
+    body = script.split("verify_bounded_source_refresh_readback() {", 1)[1].split("<<'PY'\n", 1)[1].split("\nPY\n", 1)[0]
+    shared_helpers = _shared_tw_refresh_helpers_py(script)
+    now_tpe = datetime.fromisoformat("2026-12-26T08:25:00+08:00")
+    started_iso = "2026-12-26T00:25:00Z"
+    finished_iso = "2026-12-26T00:26:00Z"
+    snap = _preflight_snapshot("2026-12-24", calendar_day="2026-12-26")
+
+    # 1. Real tombstone mutated with AAF:202701 contract evidence must fail both verifier and preflight.
+    tomb_bad = {
+        "date": "2026-12-24", "underlying_code": "", "contract_id": "ssf:AAF:202701",
+        "normalized_row": {
+            "date": "2026-12-24", "underlying_code": "", "tombstone": True, "kind": "stock_future_tombstone",
+            "contract_id": "ssf:AAF:202701", "snapshot_scope_mode": "scoped", "snapshot_scope": ["2330"],
+            "snapshot_observed_underlyings": [], "snapshot_empty_underlyings": ["2330"],
+            "snapshot_contract_ids": [], "snapshot_contracts": ["AAF"],
+            "snapshot_contract_underlyings": {"AAF": "2330"},
+            "snapshot_record_count": 1, "snapshot_market_date": "2026-12-24",
+        },
+    }
+    v_tomb = tmp_path / "tomb_bad"
+    v_tomb.mkdir()
+    sid_bad = "tw-taifex:taifex_ssf_contracts:AAF:202701:abc"
+    p_tomb = _run_embedded_readback_verifier(
+        v_tomb, started=started_iso, record_meta=tomb_bad, symbols="2330.TW",
+        freshness_payload={"last_success_at": finished_iso}, normalized_count=1, source_id=sid_bad,
+    )
+    assert p_tomb.returncode != 0, p_tomb.stdout
+    rb_tomb = {"connectors": [{
+        "connector_id": "tw-taifex-futures-options-chip",
+        "freshness": {"last_success_at": finished_iso, "latest_receipt": {"ingest_run_id": "run-t", "finished_at": finished_iso, "normalized_count": 1}, "source_timestamp_status": "valid", "status": "fresh"},
+        "latest_source_record": {
+            "source_id": sid_bad, "status": "normalized",
+            "metadata": {"dataset": "taifex_ssf_contracts", "schema_hash": "tw_taifex_ssf_contracts.v1", **tomb_bad},
+            "provenance": {"source_ingest_run_id": "run-t", "dataset": "taifex_ssf_contracts", "schema_hash": "tw_taifex_ssf_contracts.v1"},
+        },
+    }]}
+    pf_tomb = _run_preflight_script(False, now_tpe, snap, profile=("tw-taifex-futures-options-chip", "taifex_ssf_contracts"), readback=rb_tomb, active_symbols="2330.TW")
+    assert pf_tomb["status"] == "proceed", pf_tomb
+
+    # 2. Body-dated non-SSF profiles (2 TPEx + 3 TAIFEX) with ONLY available_time=2026-12-26T00:26Z must fail both.
+    body_dated_non_ssf = [cid for cid, sch in CHIP_PUBLICATION_SCHEDULES.items() if sch.body_date_field is not None and cid != "tw-taifex-futures-options-chip"]
+    assert len(body_dated_non_ssf) == 5
+    for cid in body_dated_non_ssf:
+        sch = CHIP_PUBLICATION_SCHEDULES[cid]
+        ds = sch.dataset
+        prof = __import__("services.source_ingestion.connector_definitions", fromlist=["TW_CHIP_REFRESH_PROFILES"]).TW_CHIP_REFRESH_PROFILES[cid]
+        prefix = "tw-taifex" if prof["base"] == "tw-taifex-futures-options-chip" else "tw-official"
+        venue = (prof.get("venues") or ["TAIFEX"])[0]
+        rb_only_at = {"connectors": [{
+            "connector_id": cid,
+            "freshness": {"last_success_at": finished_iso, "latest_receipt": {"ingest_run_id": "run-at", "finished_at": finished_iso, "normalized_count": 10}, "source_timestamp_status": "valid", "status": "fresh"},
+            "latest_source_record": {
+                "source_id": f"{prefix}:{ds}:{venue}:2330:h1", "status": "normalized",
+                "metadata": {"dataset": ds, "schema_hash": prof["schema_hash"], "venue": venue, "available_time": finished_iso, "provider_listed_count": 10, "normalized_row": {}},
+                "provenance": {"dataset": ds, "schema_hash": prof["schema_hash"], "source_ingest_run_id": "run-at", "available_time": finished_iso},
+            },
+        }]}
+        pf_at = _run_preflight_script(False, now_tpe, snap, profile=(cid, ds), readback=rb_only_at, active_symbols="2330.TW")
+        assert pf_at["status"] == "proceed", (cid, pf_at)
+        vd = tmp_path / f"only_at_{cid}"
+        vd.mkdir()
+        (vd / "receipts.json").write_text(json.dumps({"receipts": [{"connector_id": cid, "status": "completed", "typed_failure": None, "source_timestamp": finished_iso, "source_timestamp_status": "valid", "finished_at": finished_iso, "ingest_run_id": "run-at", "normalized_count": 10}]}))
+        (vd / "readback.json").write_text(json.dumps(rb_only_at))
+        (vd / "projection.json").write_text("{}")
+        pr_at = _exec_embedded_python(body, [cid, started_iso, str(vd / "receipts.json"), str(vd / "readback.json"), str(vd / "projection.json"), "2330.TW", ds], env={"TW_REFRESH_SHARED_HELPERS_PY": shared_helpers}, label=f"r2-at-{cid}")
+        assert pr_at.returncode != 0, (cid, pr_at.stdout)
+
+    # 3. All 7 chip profiles with 2026-12-24 date + conflicting event_time=2026-12-23 must fail both.
+    profiles = __import__("services.source_ingestion.chip_publication_schedule", fromlist=["OFFICIAL_CHIP_REFRESH_PROFILES"]).OFFICIAL_CHIP_REFRESH_PROFILES
+    for cid, sch in CHIP_PUBLICATION_SCHEDULES.items():
+        ds = sch.dataset
+        prof = profiles[cid]
+        prefix = "tw-taifex" if prof["base"] == "tw-taifex-futures-options-chip" else "tw-official"
+        venue = (prof.get("venues") or ["TAIFEX"])[0]
+        extra_meta = (
+            {"underlying_code": "2330", "contract_id": "ssf:QFF:202701", "normalized_row": {
+                "date": "2026-12-24", "underlying_code": "2330", "contract_id": "ssf:QFF:202701",
+                "snapshot_scope_mode": "scoped", "snapshot_scope": ["2330"], "snapshot_observed_underlyings": ["2330"],
+                "snapshot_empty_underlyings": [], "snapshot_contract_ids": ["ssf:QFF:202701"],
+                "snapshot_contracts": ["QFF"], "snapshot_contract_underlyings": {"QFF": "2330"},
+                "snapshot_record_count": 1, "snapshot_market_date": "2026-12-24",
+            }}
+            if cid == "tw-taifex-futures-options-chip"
+            else {"normalized_row": {"date": "2026-12-24"}}
+        )
+        sid = f"{prefix}:{ds}:QFF:202701:h1" if cid == "tw-taifex-futures-options-chip" else f"{prefix}:{ds}:{venue}:2330:h1"
+        rb_ev = {"connectors": [{
+            "connector_id": cid,
+            "freshness": {"last_success_at": finished_iso, "latest_receipt": {"ingest_run_id": "run-ev", "finished_at": finished_iso, "normalized_count": 1}, "source_timestamp_status": "valid", "status": "fresh"},
+            "latest_source_record": {
+                "source_id": sid, "status": "normalized",
+                "metadata": {"dataset": ds, "schema_hash": prof["schema_hash"], "venue": venue, "date": "2026-12-24", "event_time": "2026-12-23T00:00:00Z", "provider_listed_count": 1, **extra_meta},
+                "provenance": {"dataset": ds, "schema_hash": prof["schema_hash"], "source_ingest_run_id": "run-ev", "trade_date": "2026-12-24", "event_time": "2026-12-23T00:00:00Z"},
+            },
+        }]}
+        pf_ev = _run_preflight_script(False, now_tpe, snap, profile=(cid, ds), readback=rb_ev, active_symbols="2330.TW")
+        assert pf_ev["status"] == "proceed", (cid, pf_ev)
+        vd = tmp_path / f"ev_conflict_{cid}"
+        vd.mkdir()
+        (vd / "receipts.json").write_text(json.dumps({"receipts": [{"connector_id": cid, "status": "completed", "typed_failure": None, "source_timestamp": finished_iso, "source_timestamp_status": "valid", "finished_at": finished_iso, "ingest_run_id": "run-ev", "normalized_count": 1}]}))
+        (vd / "readback.json").write_text(json.dumps(rb_ev))
+        (vd / "projection.json").write_text("{}")
+        pr_ev = _exec_embedded_python(body, [cid, started_iso, str(vd / "receipts.json"), str(vd / "readback.json"), str(vd / "projection.json"), "2330.TW", ds], env={"TW_REFRESH_SHARED_HELPERS_PY": shared_helpers}, label=f"r2-ev-{cid}")
+        assert pr_ev.returncode != 0, (cid, pr_ev.stdout)
+
+    # 4. latest_receipt.status="failed" with positive same-run normalized_count must proceed in preflight.
+    rb_failed = {"connectors": [{
+        "connector_id": "tw-taifex-put-call",
+        "freshness": {"last_success_at": finished_iso, "latest_receipt": {"ingest_run_id": "run-f", "status": "failed", "finished_at": finished_iso, "normalized_count": 5}, "source_timestamp_status": "valid", "status": "fresh"},
+        "latest_source_record": {
+            "source_id": "tw-taifex:taifex_options_chip:TXO:ALL:h1", "status": "normalized",
+            "metadata": {"dataset": "taifex_options_chip", "schema_hash": "tw_taifex_options_chip.v1", "date": "2026-12-24"},
+            "provenance": {"dataset": "taifex_options_chip", "schema_hash": "tw_taifex_options_chip.v1", "source_ingest_run_id": "run-f", "trade_date": "2026-12-24"},
+        },
+    }]}
+    pf_failed = _run_preflight_script(False, now_tpe, snap, profile=("tw-taifex-put-call", "taifex_options_chip"), readback=rb_failed, active_symbols="2330.TW")
+    assert (pf_failed["status"], pf_failed["reason"]) == ("proceed", "coverage_incomplete"), pf_failed
+
+
+def test_r2_prepare_rejects_empty_enqueued_and_real_queue_claim_order(tmp_path: Path) -> None:
+    """Codex2 R2 Finding 3: empty enqueued+skipped fails; real JsonlIngestScheduleStore 12/24-before-12/23 blocked."""
+    from services.source_ingestion.scheduler import JsonlIngestScheduleStore
+    from services.source_ingestion import controller_worker as cw
+
+    prepare_body = _deploy_script_text().split("<<'PREPARE_DATASET_PY'\n", 1)[1].split("\nPREPARE_DATASET_PY", 1)[0]
+    cid, ds = "tw-taifex-futures-options-chip", "taifex_ssf_contracts"
+
+    # Empty enqueued + skipped connector-disabled must fail closed.
+    def _urlopen_disabled(req, *, timeout=30.0):
+        resp = MagicMock()
+        if req.full_url.endswith("/active-universe/schedule"):
+            resp.__enter__.return_value.read.return_value = json.dumps({"enqueued": [], "skipped": [{"connector_id": cid, "reason": "connector-disabled"}]}).encode("utf-8")
+        else:
+            resp.__enter__.return_value.read.return_value = b"{}"
+        return resp
+
+    with patch("urllib.request.urlopen", side_effect=_urlopen_disabled):
+        proc = _exec_embedded_python(
+            prepare_body, [cid, ds, "2330.TW"],
+            env={"SOURCE_INGEST_API_URL": "http://prepare.test", "SOURCE_INGEST_CONTROLLER_TOKEN": "t", "SOURCE_INGEST_BOUNDED_SESSION_SELECTED_AT": "2026-12-24T22:49:30Z"},
+            label="r2-prepare-disabled", fixed_now="2026-12-24T22:49:30Z",
+        )
+    assert proc.returncode != 0 and "skipped" in proc.stderr, proc.stderr
+
+    # Real JsonlIngestScheduleStore: enqueue 12/24 (strictly earlier available_at) then 12/23 at 06:49:30 Taipei.
+    store = JsonlIngestScheduleStore(tmp_path / "sched.jsonl")
+    f24 = store.enqueue_frontier(connector_id=cid, available_at="2026-12-24T22:49:29Z", job_parameters={"dataset": ds, "contracts": ["2330"], "run_date": "2026-12-24"})
+    f23 = store.enqueue_frontier(connector_id=cid, available_at="2026-12-24T22:49:30Z", job_parameters={"dataset": ds, "contracts": ["2330"], "run_date": "2026-12-23"})
+    frontier_payload = {"frontier": [f.to_dict() for f in store.list_frontier()]}
+    assert [f.frontier_id for f in store.list_frontier()][0] == f24.frontier_id
+
+    # Pre-schedule frontier guard blocks wrong-day queue head before run_schedule_tick claims anything.
+    with pytest.raises(cw.ControllerTickError, match="next claimable"):
+        cw._validate_expected_frontier_queue_head(
+            frontier_items=frontier_payload["frontier"],
+            exclusive_connector_ids=[cid],
+            expected_frontier_ids=[f23.frontier_id],
+            expected_run_date="2026-12-23",
+            max_concurrency=1,
+            now_dt=datetime.fromisoformat("2026-12-24T22:49:35+00:00"),
+        )
+    assert f24.frontier_id != f23.frontier_id
+
+    # Clean real store with only 2026-12-23 claims the exact selected job.
+    clean_store = JsonlIngestScheduleStore(tmp_path / "clean_sched.jsonl")
+    sel = clean_store.enqueue_frontier(connector_id=cid, available_at="2026-12-24T22:49:30Z", job_parameters={"dataset": ds, "contracts": ["2330"], "run_date": "2026-12-23"})
+    cw._validate_expected_frontier_queue_head(
+        frontier_items=[f.to_dict() for f in clean_store.list_frontier()],
+        exclusive_connector_ids=[cid],
+        expected_frontier_ids=[sel.frontier_id],
+        expected_run_date="2026-12-23",
+        max_concurrency=1,
+        now_dt=datetime.fromisoformat("2026-12-24T22:49:35+00:00"),
+    )
+    claimed = clean_store.claim_due_frontier(limit=1, now="2026-12-24T22:49:35Z", connector_ids=[cid])
+    assert [c.frontier_id for c in claimed] == [sel.frontier_id]
+
+
+def test_r2_force_dlq_replay_exact_request_count_and_cap(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Codex2 R2 Finding 5: offline RECOVER_DLQ_PY + replay_source_event + real scheduler counts 6 replay + 6 scheduled = 12."""
+    import http.server
+    import threading
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+    from services.foundation import EnvironmentScope, EventEnvelope, TraceContext
+    from services.source_ingestion.connectors import taiwan_official
+    from services.source_ingestion.routers.ingest_operations import create_ingest_operations_router
+    from services.source_ingestion.runtime import SourceIngestionRuntime
+
+    script = _deploy_script_text()
+    recover_body = script.split("<<'RECOVER_DLQ_PY'\n", 1)[1].split("\nRECOVER_DLQ_PY", 1)[0]
+
+    monkeypatch.setenv("SOURCE_INGEST_DATA_DIR", str(tmp_path / "rt"))
+    monkeypatch.setattr(taiwan_official.time, "sleep", lambda _s: None)
+    runtime = SourceIngestionRuntime()
+    cid = "tw-taifex-put-call"
+    provider = taiwan_official.TaifexDerivativesChipAdapter(connector_id=cid, dataset="taifex_options_chip")
+    fetch_cfg = {**provider.fetch_config(), "request": {"dataset": "taifex_options_chip"}}
+    runtime.connector_store.upsert_config(provider.connector(), fetch_cfg)
+    runtime.schedule_config_store.upsert_schedule(cid, interval_seconds=86400, enabled=True)
+
+    attempts: list[str] = []
+
+    def _always_fail(req, *, caller="", timeout=20.0):
+        attempts.append(req.full_url)
+        raise TimeoutError("offline_test_error")
+
+    monkeypatch.setattr(taiwan_official, "open_external_url", _always_fail)
+    fr = runtime.store.enqueue_frontier(connector_id=cid, available_at="2026-12-24T22:00:00Z", max_attempts=2)
+    runtime.store.claim_frontier(fr.frontier_id)
+    runtime.store.fail_frontier(fr.frontier_id, error="external egress denied: host_not_allowlisted", backoff_seconds=0)
+    runtime.store.claim_frontier(fr.frontier_id)
+    runtime.store.fail_frontier(fr.frontier_id, error="external egress denied: host_not_allowlisted", backoff_seconds=0)
+    assert runtime.store.get_frontier(fr.frontier_id).status == "failed"
+
+    ev = EventEnvelope.new(
+        event_type="source_ingestion.scheduled_run_failed",
+        aggregate_type="source_ingest_run",
+        aggregate_id=f"run-{cid}-1",
+        sequence_no=1,
+        trace=TraceContext.new(environment=EnvironmentScope(name="dev")),
+        producer_service="source-ingestion",
+        payload={"connector_id": cid, "frontier_id": fr.frontier_id, "error": "external egress denied: host_not_allowlisted"},
+    )
+    runtime.dead_letter_queue.reject(
+        ev, reason="external egress denied: host_not_allowlisted",
+        tags=("source_ingestion", "scheduled_ingest", "retry_exhausted"),
+    )
+
+    app = FastAPI()
+    app.include_router(create_ingest_operations_router(runtime))
+    client = TestClient(app)
+
+    # First: 1 eligible DLQ replay -> 3 transport attempts x 2 scheduler attempts = 6 external requests.
+    attempts.clear()
+    class _BridgeHandler(http.server.BaseHTTPRequestHandler):
+        def _proxy(self, method: str) -> None:
+            length = int(self.headers.get("Content-Length") or 0)
+            body = self.rfile.read(length) if length else None
+            r = client.request(method, self.path, content=body, headers={"Content-Type": "application/json"})
+            raw = r.content
+            self.send_response(r.status_code)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+
+        def do_GET(self) -> None:
+            self._proxy("GET")
+
+        def do_POST(self) -> None:
+            self._proxy("POST")
+
+        def log_message(self, *args: Any) -> None:
+            pass
+
+    srv = http.server.HTTPServer(("127.0.0.1", 0), _BridgeHandler)
+    t = threading.Thread(target=srv.serve_forever, daemon=True)
+    t.start()
+    try:
+        # 1. Replay 1 eligible DLQ entry: 5 TimeoutErrors + 1 valid PutCallRatio response = 6 external requests, rc=0.
+        import io as _io
+        class _OkResp:
+            status = 200
+            headers = {"Content-Type": "application/json"}
+            def __init__(self, body: bytes): self._b = _io.BytesIO(body)
+            def read(self, n=-1): return self._b.read(n)
+            def __enter__(self): return self
+            def __exit__(self, *a): return False
+        ok_body = (ROOT / "services/source_ingestion/tests/fixtures/taifex_openapi_forms/put_call_ratio_json_recorded.json").read_bytes()
+        def _fail_5_then_ok_then_fail(req, *, caller="", timeout=20.0):
+            attempts.append(req.full_url)
+            if len(attempts) == 6:
+                return _OkResp(ok_body)
+            raise TimeoutError("offline_transient")
+
+        monkeypatch.setattr(taiwan_official, "open_external_url", _fail_5_then_ok_then_fail)
+        proc = subprocess.run(
+            [sys.executable, "-c", recover_body, f"http://127.0.0.1:{srv.server_port}", cid, "30"],
+            capture_output=True, text=True, timeout=30, check=False,
+        )
+        replay_count = len(attempts)
+        assert replay_count == 6 and proc.returncode == 0, (replay_count, proc.stdout, proc.stderr)
+
+        # Next ordinary scheduled run with force_connector_ids=[cid] makes 6 more attempts = 12 total.
+        runtime.pipeline.run_scheduled_connectors(
+            __import__("services.source_ingestion.api_models", fromlist=["RunScheduledRequest"]).RunScheduledRequest(
+                max_concurrency=1, force_connector_ids=[cid], exclusive_connector_ids=[cid],
+            )
+        )
+        assert len(attempts) == 12, len(attempts)
+
+        # 2. 21 eligible DLQ entries must be refused by MAX_REPLAY_COUNT=20 before any replay mutation.
+        for i in range(21):
+            fi = runtime.store.enqueue_frontier(connector_id=cid, available_at="2026-12-24T22:00:00Z", max_attempts=2, job_parameters={"k": i})
+            runtime.store.claim_frontier(fi.frontier_id)
+            runtime.store.fail_frontier(fi.frontier_id, error="external egress denied: host_not_allowlisted", backoff_seconds=0)
+            runtime.store.claim_frontier(fi.frontier_id)
+            runtime.store.fail_frontier(fi.frontier_id, error="external egress denied: host_not_allowlisted", backoff_seconds=0)
+            runtime.dead_letter_queue.reject(
+                EventEnvelope.new(
+                    event_type="source_ingestion.scheduled_run_failed",
+                    aggregate_type="source_ingest_run",
+                    aggregate_id=f"run-cap-{i}",
+                    sequence_no=1,
+                    trace=TraceContext.new(environment=EnvironmentScope(name="dev")),
+                    producer_service="source-ingestion",
+                    payload={"connector_id": cid, "frontier_id": fi.frontier_id, "error": "external egress denied: host_not_allowlisted"},
+                ),
+                reason="external egress denied: host_not_allowlisted",
+                tags=("source_ingestion", "scheduled_ingest", "retry_exhausted"),
+            )
+        before_cap = len(attempts)
+        proc_cap = subprocess.run(
+            [sys.executable, "-c", recover_body, f"http://127.0.0.1:{srv.server_port}", cid, "30"],
+            capture_output=True, text=True, timeout=30, check=False,
+        )
+        assert proc_cap.returncode != 0 and "exceeds maximum limit 20" in proc_cap.stderr, proc_cap.stderr
+        assert len(attempts) == before_cap
+    finally:
+        srv.shutdown()

@@ -211,6 +211,90 @@ def _number(value: Any) -> float | None:
         return None
 
 
+_STRICT_FINMIND_DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+_STRICT_FINMIND_DATETIME_RE = re.compile(
+    r"^\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})?$"
+)
+
+
+def parse_strict_finmind_broker_date(value: Any) -> str | None:
+    """Return canonical ``YYYY-MM-DD`` only for exact ISO dates or ISO datetimes."""
+    if value is None or isinstance(value, bool):
+        return None
+    if isinstance(value, datetime):
+        return value.date().isoformat()
+    if isinstance(value, date):
+        return value.isoformat()
+    if not isinstance(value, str):
+        return None
+    text = value.strip()
+    if not text:
+        return None
+    if _STRICT_FINMIND_DATE_RE.fullmatch(text):
+        try:
+            return date.fromisoformat(text).isoformat()
+        except ValueError:
+            return None
+    if _STRICT_FINMIND_DATETIME_RE.fullmatch(text):
+        try:
+            return datetime.fromisoformat(text.replace("Z", "+00:00")).date().isoformat()
+        except ValueError:
+            return None
+    return None
+
+
+def _bare_tw_symbol(value: Any) -> str:
+    text = _text(value).upper()
+    for suffix in (".TWSE", ".TPEX", ".TWO", ".TW"):
+        if text.endswith(suffix):
+            return text[: -len(suffix)]
+    return text
+
+
+def validate_broker_row_identity(
+    row: Mapping[str, Any],
+    *,
+    expected_symbol: str | None = None,
+    expected_trade_date: str | None = None,
+) -> tuple[str, str] | None:
+    """Validate strict date, date-alias consistency, and symbol match for one broker row."""
+    if not isinstance(row, Mapping):
+        return None
+    parsed_dates: set[str] = set()
+    for key in ("date", "mdate", "trade_date", "Date"):
+        if key not in row:
+            continue
+        raw = row.get(key)
+        if raw is None or (isinstance(raw, str) and not raw.strip()):
+            continue
+        parsed = parse_strict_finmind_broker_date(raw)
+        if parsed is None:
+            return None
+        parsed_dates.add(parsed)
+    if len(parsed_dates) != 1:
+        return None
+    row_date = next(iter(parsed_dates))
+    if expected_trade_date is not None and _text(expected_trade_date):
+        expected_day = parse_strict_finmind_broker_date(expected_trade_date)
+        if expected_day is None or row_date != expected_day:
+            return None
+    row_symbols: set[str] = set()
+    for key in ("stock_id", "data_id", "symbol", "stock_code"):
+        raw = row.get(key)
+        bare = _bare_tw_symbol(raw)
+        if bare:
+            row_symbols.add(bare)
+    if len(row_symbols) > 1:
+        return None
+    expected_bare = _bare_tw_symbol(expected_symbol) if expected_symbol else ""
+    row_symbol = next(iter(row_symbols), expected_bare)
+    if not row_symbol:
+        return None
+    if expected_bare and row_symbol != expected_bare:
+        return None
+    return row_date, row_symbol
+
+
 def _rows_from_payload(payload: Mapping[str, Any] | Sequence[Mapping[str, Any]]) -> tuple[dict[str, Any], ...]:
     if isinstance(payload, Mapping):
         data = payload.get("data")
@@ -511,21 +595,25 @@ class FinMindTaiwanBrokerDailyReportAdapter(SourceConnectorProvider):
         available_time: str | None = None,
     ) -> tuple[dict[str, Any], ...]:
         grouped: dict[tuple[str, str, str, str], dict[str, Any]] = {}
-        expected_day = _text(trade_date)[:10] if trade_date else ""
-        for row in _rows_from_payload(payload):
-            row_symbol = _text(_first(row, "stock_id", "data_id", "symbol", "stock_code"), symbol or "").upper()
-            raw_row_date = _text(_first(row, "date", "mdate"))
-            row_date = ""
-            if re.match(r"^\d{4}-\d{2}-\d{2}", raw_row_date):
-                try:
-                    row_date = date.fromisoformat(raw_row_date[:10]).isoformat()
-                except ValueError:
-                    row_date = ""
+        if trade_date is not None and _text(trade_date):
+            if parse_strict_finmind_broker_date(trade_date) is None:
+                return ()
+        raw_items = _rows_from_payload(payload)
+        validated_items: list[tuple[dict[str, Any], str, str]] = []
+        for row in raw_items:
+            ident = validate_broker_row_identity(
+                row,
+                expected_symbol=symbol,
+                expected_trade_date=trade_date,
+            )
+            if ident is None:
+                return ()
+            row_date, row_symbol = ident
+            validated_items.append((row, row_date, row_symbol))
+        for row, row_date, row_symbol in validated_items:
             broker = _text(_first(row, "securities_trader", "broker", "券商"))
             broker_id = _text(_first(row, "securities_trader_id", "broker_id", "券商代號"))
             if not row_symbol or not row_date or not broker:
-                continue
-            if expected_day and row_date != expected_day:
                 continue
             key = (row_date, row_symbol, broker_id, broker)
             bucket = grouped.setdefault(

@@ -2916,8 +2916,113 @@ def _parse_taifex_options_chip_body(raw_bytes: bytes) -> list[dict[str, Any]]:
     return _parse_taifex_dataset_body("PutCallRatio", raw_bytes, _TAIFEX_OPTIONS_CHIP_REQUIRED)
 
 
-def _parse_taifex_ssf_body(raw_bytes: bytes) -> tuple[dict[str, Any], ...]:
-    return _taifex_text_rows(_decode_taifex_bytes(raw_bytes))
+_TAIFEX_SSF_MARGIN_REQUIRED: tuple[tuple[str, ...], ...] = (
+    ("Contract", "契約代號"),
+    ("UnderlyingSecurityCode", "標的證券代號"),
+)
+_TAIFEX_SSF_FINAL_SETTLEMENT_REQUIRED: tuple[tuple[str, ...], ...] = (
+    ("Contract", "契約代號"),
+    ("TheFinalSettlementDay", "最後結算日"),
+)
+
+
+def _parse_taifex_ssf_table(
+    dataset_name: str,
+    raw_bytes: bytes,
+    required: Sequence[Sequence[str]],
+) -> tuple[dict[str, Any], ...]:
+    """Parse one TAIFEX SSF OpenAPI table strictly, distinguishing empty tables from errors."""
+    try:
+        text = _decode_taifex_bytes(raw_bytes)
+    except UnicodeDecodeError as exc:
+        raise OfficialBodyNotParseable(
+            f"{dataset_name}: not UTF-8 text ({exc.reason}); first bytes {_taifex_body_head(raw_bytes)}"
+        ) from exc
+    stripped = text.lstrip("\ufeff").strip()
+    if not stripped:
+        raise OfficialBodyNotParseable(
+            f"{dataset_name}: empty response body; first bytes {_taifex_body_head(raw_bytes)}"
+        )
+    try:
+        parsed = json.loads(stripped)
+    except json.JSONDecodeError:
+        if stripped.startswith("<"):
+            raise OfficialBodyNotParseable(
+                f"{dataset_name}: HTML/XML response instead of JSON/CSV; first bytes {_taifex_body_head(raw_bytes)}"
+            )
+        try:
+            reader = csv.DictReader(io.StringIO(stripped))
+            fieldnames = [str(f).lstrip("\ufeff") for f in (reader.fieldnames or ()) if f is not None]
+            present = set(fieldnames)
+            missing = [list(group) for group in required if not any(name in present for name in group)]
+            if not fieldnames or missing:
+                raise OfficialBodyNotParseable(
+                    f"{dataset_name}: neither a JSON array of rows nor a valid comma separated table; "
+                    f"missing required columns {[g[0] for g in missing]}; first bytes {_taifex_body_head(raw_bytes)}"
+                )
+            return tuple({str(k).lstrip("\ufeff"): v for k, v in row.items() if k is not None} for row in reader)
+        except csv.Error as exc:
+            raise OfficialBodyNotParseable(
+                f"{dataset_name}: invalid CSV body ({exc}); first bytes {_taifex_body_head(raw_bytes)}"
+            ) from exc
+    if not isinstance(parsed, list):
+        raise OfficialBodyNotParseable(
+            f"{dataset_name}: expected a JSON array of rows, got {type(parsed).__name__}; "
+            f"first bytes {_taifex_body_head(raw_bytes)}"
+        )
+    if not parsed:
+        return tuple()
+    if any(not isinstance(item, Mapping) for item in parsed):
+        raise OfficialBodyNotParseable(
+            f"{dataset_name}: JSON array contains non-object element; first bytes {_taifex_body_head(raw_bytes)}"
+        )
+    rows = tuple(dict(item) for item in parsed)
+    present = set().union(*(r.keys() for r in rows))
+    missing = [list(group) for group in required if not any(name in present for name in group)]
+    if missing:
+        raise SourceEvidenceError(
+            f"{dataset_name} format changed: missing required columns {[g[0] for g in missing]} "
+            f"(accepted spellings {missing}); columns found {sorted(map(str, present))}"
+        )
+    return rows
+
+
+def _parse_taifex_ssf_margin_body(raw_bytes: bytes) -> tuple[dict[str, Any], ...]:
+    return _parse_taifex_ssf_table("SingleStockFuturesMargining", raw_bytes, _TAIFEX_SSF_MARGIN_REQUIRED)
+
+
+def _parse_taifex_ssf_etf_margin_body(raw_bytes: bytes) -> tuple[dict[str, Any], ...]:
+    return _parse_taifex_ssf_table("SingleStockFuturesETFMargining", raw_bytes, _TAIFEX_SSF_MARGIN_REQUIRED)
+
+
+def _parse_taifex_ssf_final_settlement_body(raw_bytes: bytes) -> tuple[dict[str, Any], ...]:
+    return _parse_taifex_ssf_table("FinalSettlementPriceSSF", raw_bytes, _TAIFEX_SSF_FINAL_SETTLEMENT_REQUIRED)
+
+
+def _ssf_payload_rows(
+    dataset_name: str,
+    value: Any,
+    required: Sequence[Sequence[str]],
+) -> tuple[dict[str, Any], ...]:
+    if value is None:
+        return tuple()
+    if isinstance(value, (bytes, bytearray)):
+        return _parse_taifex_ssf_table(dataset_name, bytes(value), required)
+    if isinstance(value, str):
+        return _parse_taifex_ssf_table(dataset_name, value.encode("utf-8"), required)
+    if isinstance(value, Mapping):
+        raise OfficialBodyNotParseable(
+            f"{dataset_name}: expected row sequence, got mapping object"
+        )
+    if not isinstance(value, Sequence):
+        raise OfficialBodyNotParseable(
+            f"{dataset_name}: expected row sequence, got {type(value).__name__}"
+        )
+    if any(not isinstance(item, Mapping) for item in value):
+        raise OfficialBodyNotParseable(
+            f"{dataset_name}: row sequence contains non-object element"
+        )
+    return tuple(dict(item) for item in value)
 
 
 def parse_taifex_stock_lists_units(page: str) -> dict[str, dict[str, Any]]:
@@ -3010,7 +3115,7 @@ def taifex_ssf_normalized_rows(
     margins: dict[str, dict[str, Any]] = {}
     margin_contracts_by_underlying: dict[str, set[str]] = {}
     latest_margin_date = ""
-    for row in _taifex_text_rows(payload.get("SingleStockFuturesMargining")):
+    for row in _ssf_payload_rows("SingleStockFuturesMargining", payload.get("SingleStockFuturesMargining"), _TAIFEX_SSF_MARGIN_REQUIRED):
         raw_margin_date = _raw_date_text(row.get("Date"))
         parsed_margin_date = _parse_strict_tw_date(raw_margin_date) if raw_margin_date is not None else None
         if raw_margin_date is not None and parsed_margin_date is None:
@@ -3019,10 +3124,15 @@ def taifex_ssf_normalized_rows(
         if margin_date and margin_date > latest_margin_date:
             latest_margin_date = margin_date
         code = _text(row.get("Contract"))
+        if not code:
+            raise SourceEvidenceError("SingleStockFuturesMargining row missing Contract")
         if _SSF_CONTRACT_CODE.match(code):
             u_code = _normalize_ssf_underlying_code(row.get("UnderlyingSecurityCode"))
-            if u_code:
-                margin_contracts_by_underlying.setdefault(u_code, set()).add(code)
+            if not u_code:
+                raise SourceEvidenceError(
+                    f"SingleStockFuturesMargining missing/invalid UnderlyingSecurityCode for SSF {code}"
+                )
+            margin_contracts_by_underlying.setdefault(u_code, set()).add(code)
             margins[code] = {
                 "underlying_code": u_code,
                 "contract_name": _text(row.get("ContractName")),
@@ -3034,7 +3144,7 @@ def taifex_ssf_normalized_rows(
                 "margin_date": margin_date,
                 "raw_margin_row": dict(row),
             }
-    for row in _taifex_text_rows(payload.get("SingleStockFuturesETFMargining")):
+    for row in _ssf_payload_rows("SingleStockFuturesETFMargining", payload.get("SingleStockFuturesETFMargining"), _TAIFEX_SSF_MARGIN_REQUIRED):
         raw_margin_date = _raw_date_text(row.get("Date"))
         parsed_margin_date = _parse_strict_tw_date(raw_margin_date) if raw_margin_date is not None else None
         if raw_margin_date is not None and parsed_margin_date is None:
@@ -3043,10 +3153,15 @@ def taifex_ssf_normalized_rows(
         if margin_date and margin_date > latest_margin_date:
             latest_margin_date = margin_date
         code = _text(row.get("Contract"))
+        if not code:
+            raise SourceEvidenceError("SingleStockFuturesETFMargining row missing Contract")
         if _SSF_CONTRACT_CODE.match(code):
             u_code = _normalize_ssf_underlying_code(row.get("UnderlyingSecurityCode"))
-            if u_code:
-                margin_contracts_by_underlying.setdefault(u_code, set()).add(code)
+            if not u_code:
+                raise SourceEvidenceError(
+                    f"SingleStockFuturesETFMargining missing/invalid UnderlyingSecurityCode for SSF {code}"
+                )
+            margin_contracts_by_underlying.setdefault(u_code, set()).add(code)
             margins[code] = {
                 "underlying_code": u_code,
                 "contract_name": _text(row.get("ContractName")),
@@ -3079,7 +3194,7 @@ def taifex_ssf_normalized_rows(
                     f"taifex_ssf_contracts stockLists invalid entry for family {fam!r}: {u_entry!r}"
                 )
     last_final: dict[str, dict[str, Any]] = {}
-    for row in _taifex_text_rows(payload.get("FinalSettlementPriceSSF")):
+    for row in _ssf_payload_rows("FinalSettlementPriceSSF", payload.get("FinalSettlementPriceSSF"), _TAIFEX_SSF_FINAL_SETTLEMENT_REQUIRED):
         code = _text(row.get("Contract"))
         day = _roc_date_to_iso(row.get("TheFinalSettlementDay"))
         if code and day and (code not in last_final or day > last_final[code]["day"]):
@@ -3146,7 +3261,7 @@ def taifex_ssf_normalized_rows(
                     absent_underlyings.add(unit_underlying)
             continue
         margin = margins[code]
-        if unit_underlying and margin["underlying_code"] and unit_underlying != margin["underlying_code"]:
+        if not margin["underlying_code"] or (unit_underlying and unit_underlying != margin["underlying_code"]):
             raise SourceEvidenceError(
                 f"taifex_ssf_contracts join mismatch for {code}: "
                 f"stockLists underlying {unit_underlying!r} != margin underlying {margin['underlying_code']!r}"
@@ -3218,19 +3333,33 @@ def taifex_ssf_normalized_rows(
     snapshot_absent = sorted(absent_contracts)
     snapshot_observed_underlyings = sorted({r["underlying_code"] for r in results if r.get("underlying_code")})
     observed_set = set(snapshot_observed_underlyings)
+    observed_all_contracts = {r["contract"] for r in results if r.get("contract")}
+    observed_contracts_by_underlying: dict[str, set[str]] = {}
+    for r in results:
+        if r.get("underlying_code") and r.get("contract"):
+            observed_contracts_by_underlying.setdefault(r["underlying_code"], set()).add(r["contract"])
     if scope:
         empty_set: set[str] = set()
         for u in sorted(scope):
-            if u in observed_set:
-                continue
-            if margin_contracts_by_underlying.get(u):
-                raise SourceEvidenceError(
-                    f"taifex_ssf_contracts missing market/unit evidence for in-scope underlying {u}: "
-                    f"margin contracts {sorted(margin_contracts_by_underlying[u])}"
-                )
-            empty_set.add(u)
+            expected_contracts = margin_contracts_by_underlying.get(u, set())
+            observed_contracts = observed_contracts_by_underlying.get(u, set())
+            if expected_contracts:
+                missing_contracts = sorted(expected_contracts - observed_contracts)
+                if missing_contracts:
+                    raise SourceEvidenceError(
+                        f"taifex_ssf_contracts missing market/unit evidence for in-scope underlying {u}: "
+                        f"missing contracts {missing_contracts} (margin contracts {sorted(expected_contracts)})"
+                    )
+            elif u not in observed_set:
+                empty_set.add(u)
         snapshot_empty_underlyings = sorted(empty_set)
     else:
+        for code, m in margins.items():
+            if code[:2] in units and code not in observed_all_contracts:
+                raise SourceEvidenceError(
+                    f"taifex_ssf_contracts missing market evidence for margin contract {code} "
+                    f"(underlying {m['underlying_code']})"
+                )
         snapshot_empty_underlyings = []
     snapshot_record_count = len(results)
     if results:
@@ -3378,9 +3507,9 @@ TAIFEX_OPENAPI_BODY_READERS: Mapping[str, Callable[[bytes], Any]] = {
     "PutCallRatio": _parse_taifex_options_chip_body,
     "MarketDataOfMajorInstitutionalTradersDetailsOfFuturesContractsBytheDate": _parse_taifex_futures_chip_body,
     "DailyMarketReportFut": _parse_tx_daily_body,
-    "SingleStockFuturesMargining": _parse_taifex_ssf_body,
-    "SingleStockFuturesETFMargining": _parse_taifex_ssf_body,
-    "FinalSettlementPriceSSF": _parse_taifex_ssf_body,
+    "SingleStockFuturesMargining": _parse_taifex_ssf_margin_body,
+    "SingleStockFuturesETFMargining": _parse_taifex_ssf_etf_margin_body,
+    "FinalSettlementPriceSSF": _parse_taifex_ssf_final_settlement_body,
 }
 
 

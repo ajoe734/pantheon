@@ -6050,3 +6050,125 @@ def test_collector_cover_calendar_evidence_bound_to_twse_close() -> None:
         )
         is None
     )
+
+
+def test_r2_validate_terminal_readback_uses_pinned_session_clock_and_frontier_selection() -> None:
+    """Codex2 R2 Finding 3: 09:19:59 selected vs 09:20:01 readback stays not_yet_published; wrong frontier fails closed."""
+    reconcile = {
+        "desired_state_sha256": "sha-1",
+        "results": [{"actions": [{"connector_id": "tw-taifex-put-call", "dataset": "taifex_options_chip", "status": "ok"}]}],
+    }
+    deployment = {
+        "git_sha": "a" * 40,
+        "image_digest": "sha256:" + "b" * 64,
+        "build_time": "2026-12-25T00:00:00Z",
+        "deployment_id": "dep-1",
+        "runtime_instance_id": "rt-1",
+        "identity_complete": True,
+    }
+    selected_at = datetime.fromisoformat("2026-12-25T01:19:59+00:00")
+    now_dt = datetime.fromisoformat("2026-12-25T01:20:01+00:00")
+
+    def _actual(*, freshness_status: str = "stale", captured_at: str = "2026-12-25T01:20:00Z", staleness: int = 10) -> dict[str, Any]:
+        return {
+            "schema_version": "source_ingest_controller_readback.v1",
+            "captured_at": captured_at,
+            "controller_state": {"controller_id": "c-1", "sequence_no": 1, "deployment": deployment},
+            "requirement_snapshot": {"desired_state_sha256": "sha-1", "authoritative": True},
+            "pending_dlq_count": 0,
+            "dlq_count": 0,
+            "unresolved_dlq_count": 0,
+            "dlq_status_counts": {"pending": 0, "replayed": 0, "duplicate_skipped": 0, "replay_failed": 0, "schema_rejected": 0},
+            "dlq_status_counts_by_connector": {},
+            "frontier_backlog": 0,
+            "frontier_backlog_by_connector": {},
+            "connectors": [{
+                "connector_id": "tw-taifex-put-call",
+                "configured": True,
+                "connector": {"auth_type": "none", "secret_ref_id": None},
+                "schedule": {"enabled": True, "interval_seconds": 86400},
+                "desired_state": {"dataset": "taifex_options_chip", "source_class": "live_pull", "policy_gates": [], "policy_gate_results": {}},
+                "freshness": {
+                    "status": freshness_status,
+                    "staleness_seconds": staleness,
+                    "source_timestamp_status": "valid",
+                    "chip_publication": {"status": "provider_publication_late"},
+                    "latest_run": {"status": "completed", "ingest_run_id": "run-1"},
+                },
+                "source_health": {
+                    "status": "ok", "source_id": "tw-taifex-put-call",
+                    "last_success_at": "2026-12-25T01:19:50Z",
+                    "metadata": {"last_ingest_run_id": "run-1"},
+                },
+                "latest_source_record": {
+                    "connector_id": "tw-taifex-put-call",
+                    "source_id": "tw-taifex:taifex_options_chip:TXO:ALL:h1",
+                    "content_ref": "tw-taifex://taifex_options_chip/TXO/2026-12-23",
+                    "trace_id": "tr-1",
+                    "status": "normalized",
+                    "metadata": {"date": "2026-12-23", "dataset": "taifex_options_chip"},
+                    "provenance": {
+                        "provider": "TAIFEX", "dataset": "taifex_options_chip",
+                        "available_time": "2026-12-25T01:19:50Z",
+                        "api_endpoint": "https://openapi.taifex.com.tw/v1/PutCallRatio",
+                        "access_scope": ["public"], "license_scope": "official_reference",
+                        "schema_hash": "tw_taifex_options_chip.v1",
+                        "source_ingest_run_id": "run-1",
+                        "trade_date": "2026-12-23",
+                    },
+                },
+            }],
+        }
+
+    sched_ok = {
+        "summary": {"total_failed": 0, "exclusive_connector_count": 1},
+        "ran": [{"connector_id": "tw-taifex-put-call", "frontier": {"frontier_id": "fr-1223", "job_parameters": {"run_date": "2026-12-23"}}}],
+    }
+    assert controller_worker._validate_terminal_readback(
+        reconcile=reconcile, schedule=sched_ok, actual=_actual(),
+        expected_controller_id="c-1", expected_sequence_no=1, expected_deployment=deployment,
+        expected_exclusive_connector_ids=["tw-taifex-put-call"], now=now_dt,
+        session_selected_at=selected_at, expected_frontier_ids=["fr-1223"], expected_run_date="2026-12-23",
+    ) == 0
+
+    # Without pinned clock (at 09:20:01 Taipei), 2026-12-23 is provider_publication_late.
+    with pytest.raises(controller_worker.ControllerTickError, match="provider_publication_late|freshness_not_accepted"):
+        controller_worker._validate_terminal_readback(
+            reconcile=reconcile, schedule=sched_ok, actual=_actual(),
+            expected_controller_id="c-1", expected_sequence_no=1, expected_deployment=deployment,
+            expected_exclusive_connector_ids=["tw-taifex-put-call"], now=now_dt,
+        )
+
+    # Stale captured_at is still rejected against real now_dt even when session_selected_at is pinned.
+    with pytest.raises(controller_worker.ControllerTickError, match="stale"):
+        controller_worker._validate_terminal_readback(
+            reconcile=reconcile, schedule=sched_ok,
+            actual=_actual(captured_at="2026-12-25T01:10:00Z"),
+            expected_controller_id="c-1", expected_sequence_no=1, expected_deployment=deployment,
+            expected_exclusive_connector_ids=["tw-taifex-put-call"], now=now_dt,
+            session_selected_at=selected_at,
+        )
+
+    # Wrong frontier claimed / pre-schedule head mismatch both fail closed.
+    with pytest.raises(controller_worker.ControllerTickError, match="outside expected"):
+        controller_worker._validate_terminal_readback(
+            reconcile=reconcile,
+            schedule={"summary": {"total_failed": 0, "exclusive_connector_count": 1}, "ran": [{"connector_id": "tw-taifex-put-call", "frontier": {"frontier_id": "fr-1224", "job_parameters": {"run_date": "2026-12-24"}}}]},
+            actual=_actual(),
+            expected_controller_id="c-1", expected_sequence_no=1, expected_deployment=deployment,
+            expected_exclusive_connector_ids=["tw-taifex-put-call"], now=now_dt,
+            session_selected_at=selected_at, expected_frontier_ids=["fr-1223"], expected_run_date="2026-12-23",
+        )
+
+    with pytest.raises(controller_worker.ControllerTickError, match="next claimable"):
+        controller_worker._validate_expected_frontier_queue_head(
+            frontier_items=[
+                {"frontier_id": "fr-1224", "connector_id": "tw-taifex-put-call", "status": "queued", "available_at": "2026-12-24T22:49:00Z", "job_parameters": {"run_date": "2026-12-24"}},
+                {"frontier_id": "fr-1223", "connector_id": "tw-taifex-put-call", "status": "queued", "available_at": "2026-12-24T22:49:30Z", "job_parameters": {"run_date": "2026-12-23"}},
+            ],
+            exclusive_connector_ids=["tw-taifex-put-call"],
+            expected_frontier_ids=["fr-1223"],
+            expected_run_date="2026-12-23",
+            max_concurrency=1,
+            now_dt=now_dt,
+        )

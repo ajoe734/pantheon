@@ -2575,7 +2575,8 @@ def test_taiwan_preflight_taifex_ssf_does_not_skip_when_twse_is_fresh() -> None:
                     "date": "2026-11-05", "underlying_code": "2330",
                     "snapshot_scope_mode": "scoped", "snapshot_scope": ["2330"],
                     "snapshot_observed_underlyings": ["2330"], "snapshot_empty_underlyings": [],
-                    "snapshot_contract_ids": ["ssf:QFF:202611"], "snapshot_record_count": 1,
+                    "snapshot_contract_ids": ["ssf:QFF:202611"], "snapshot_contracts": ["QFF"],
+                    "snapshot_contract_underlyings": {"QFF": "2330"}, "snapshot_record_count": 1,
                     "snapshot_market_date": "2026-11-05",
                 },
             },
@@ -5506,6 +5507,8 @@ def _chip_readback_entry(
             "snapshot_observed_underlyings": [underlying_code],
             "snapshot_empty_underlyings": [],
             "snapshot_contract_ids": ["ssf:QFF:202611"],
+            "snapshot_contracts": ["QFF"],
+            "snapshot_contract_underlyings": {"QFF": underlying_code},
             "snapshot_record_count": 1,
             "snapshot_market_date": session_date,
         })

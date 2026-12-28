@@ -8,7 +8,7 @@
   "reviewer": "Codex2",
   "delivery_state": "in_review_not_merged_deployed_or_accepted",
   "branch": "task/TW-CHIP-REFRESH-NONTRADING-DAY-CATCHUP-20261227-DEV-2",
-  "base_dev_sha": "bb832c25950a0bd1ded8920109a5e99695ca3f06",
+  "base_dev_sha": "88068e44c0b008a0d7529c2b1f92ab56ff2c3e61",
   "parent_card_isolation": {
     "parent_task_id": "TW-CHIP-REFRESH-NONTRADING-DAY-CATCHUP-20261227",
     "parent_pr": 9427,
@@ -101,22 +101,42 @@
     "new_storage_growth_bytes_per_day": 0,
     "workflow_schedules": "4 crons, 1 job (unchanged)",
     "external_requests_when_complete_on_nontrading_day": 0,
-    "internal_readback_requests_per_profile": 1,
-    "official_and_taifex_retry_model": "OFFICIAL_FETCH_ATTEMPTS=3 per endpoint x IngestionScheduler.max_attempts=2 (runtime.py default)",
-    "single_endpoint_profile_per_run_cap": 6,
-    "single_endpoint_profile_two_claim_cap": 12,
-    "taifex_ssf_per_run_cap": 30,
-    "taifex_ssf_two_claim_cap": 60,
-    "combined_seven_official_and_taifex_per_round_cap": 66,
-    "finmind_broker_default_whole_market_path": {
-      "already_complete_session": 0,
-      "per_symbol_cursor": "<= min(2400, floor(wall/1.5)+1); <= 1600 (2400s broker window) or <= 320 (480s ordinary wall); shared hourly ledger cap 2400",
-      "storage_objects_opt_in": "1 per run when FINMIND_BROKER_STORAGE_OBJECTS_ENABLED=true (default false)"
+    "internal_readback_requests": {
+      "snapshots_latest": "N active symbols x up to 12 retries (PANTHEON_PREFLIGHT_API_ATTEMPTS)",
+      "controller_readback": "1 per preflight x up to 12 retries + 1 per terminal verifier",
+      "receipts": "1 per terminal verifier (+ 1 in fetch_finmind_source_records for broker)",
+      "finmind_source_records_readback": "1 receipts + B evidence bundles + S source-records/{id} (per-run bounded; 0 unbounded list calls)",
+      "frontier_reads": "1 per preflight status in {queued,retry,running} for fundamental backlog + 1 pre-schedule head check in controller_worker when expected_frontier_ids/expected_run_date are set + 1 in controller_worker terminal backlog check",
+      "dlq_recovery_reads_force_true_only": "1 /dlq + 1 /frontier pre-replay + 1 /dlq/replay + 1 /dlq post-replay",
+      "prepare_calls": "reconcile + connectors + schedule + active-universe/schedule (unchanged 4 calls)"
     },
-    "finmind_broker_general_preflight_path": {
-      "selection": "BROKER_WHOLE_MARKET_DISABLED=true",
-      "per_25_symbol_job_cap": "25 x 1 x 2 scheduler attempts = 50",
-      "per_round_cap": "<= 24 ticks x concurrency x 50 (<= 2400 at default concurrency=2), also capped by shared hourly ledger 2400"
+    "official_and_taifex_retry_model": "OFFICIAL_FETCH_ATTEMPTS=3 per endpoint x IngestionScheduler.max_attempts=2 (runtime.py default)",
+    "ordinary_round_force_false": {
+      "single_endpoint_profile_per_run_cap": 6,
+      "single_endpoint_profile_two_claim_cap": 12,
+      "taifex_ssf_per_run_cap": 30,
+      "taifex_ssf_two_claim_cap": 60,
+      "combined_seven_official_and_taifex_per_round_cap": 66,
+      "finmind_broker_default_whole_market_path": {
+        "already_complete_session": 0,
+        "per_symbol_cursor": "<= min(2400, floor(wall/1.5)+1); <= 1600 (2400s broker window) or <= 320 (480s ordinary wall); shared hourly ledger cap 2400",
+        "storage_objects_opt_in": "1 per run when FINMIND_BROKER_STORAGE_OBJECTS_ENABLED=true (default false)"
+      },
+      "finmind_broker_general_preflight_path": {
+        "selection": "BROKER_WHOLE_MARKET_DISABLED=true",
+        "per_25_symbol_job_cap": "25 x 1 x 2 scheduler attempts = 50",
+        "per_round_cap": "<= 24 ticks x concurrency x 50 (<= 2400 at default concurrency=2), also capped by shared hourly ledger 2400"
+      }
+    },
+    "forced_round_force_true_with_dlq_replay": {
+      "mechanism": "RECOVER_DLQ_PY replays up to MAX_REPLAY_COUNT=20 eligible egress-denied DLQ entries via replay_source_event before the ordinary scheduled run",
+      "single_endpoint_profile_formula": "(k + 1) * 6 where 0 <= k <= 20 (12 for k=1, max 126 for k=20)",
+      "taifex_ssf_formula": "(k + 1) * 30 where 0 <= k <= 20 (60 for k=1, max 630 for k=20)",
+      "combined_seven_official_and_taifex_cap_k0": 66,
+      "combined_seven_official_and_taifex_cap_k20_each": 1386,
+      "finmind_broker_default_whole_market_path": "unaffected (returns before recover_bounded_source_refresh_dlq)",
+      "finmind_broker_general_preflight_path": "replayed entries plus scheduled batches remain capped by shared hourly ledger 2400",
+      "over_cap_behavior": "k > 20 refused by RECOVER_DLQ_PY before any replay mutation (0 external replay requests)"
     }
   },
   "ci_runtime_budget": {
@@ -124,16 +144,16 @@
     "ci_timeout_seconds": 600,
     "ci_timeout_modified": false,
     "original_def_test_preserved": "126/126",
-    "total_def_test_functions": 148,
+    "total_def_test_functions": 151,
     "tests_skipped": 0,
-    "local_full_suite": "409 passed, 1 warning in 438.35s (0:07:18), exit 0, 0 skipped (161.65s headroom under 600s CI cap; ran alongside deploy/diagnostics verification)"
+    "local_full_suite": "412 passed, 1 warning in 388.39s (0:06:28), exit 0, 0 skipped (211.61s headroom under 600s CI cap; ran solo)"
   },
   "round_8_and_full_inventory_fixes": [
     "PREPARE_DATASET_PY (deploy_nonprod_vm.sh): replaced stale 13:30 close loop with latest_published_chip_session; PREPARE_OFFICIAL_CASH_PENDING_PY switched to governed_chip_session_day.",
     "controller_worker.py: included all CHIP_PUBLICATION_SCHEDULES in _TAIWAN_SESSION_CONNECTOR_IDS and routed them through latest_published_chip_session with governed_chip_session_day.",
     "taiwan_official.py: added snapshot_observed_underlyings, snapshot_empty_underlyings, snapshot_record_count, snapshot_market_date on SSF normal and tombstone rows; removed stale tombstone date fallbacks (trade_date/available_time/ingest_time).",
     "deploy_nonprod_vm.sh chip_ssf_scope_error: requires same-run normalized_count, snapshot_scope_mode=scoped, non-empty snapshot_scope, observed/empty disjoint coverage of active scope, distinct snapshot_contract_ids, snapshot_record_count==stored, strict snapshot_market_date matching session/date, and tombstone/kind consistency; updated both terminal verifier and PREFLIGHT_PY call sites.",
-    "scripts/deploy_nonprod_vm.sh transport compacted to 497584 / 524288 bytes (left=26704; restore memory_llm_bridge_env left=23311; restore with_dev_bff_runtime_env left=16391; restore run_dev_artifact_driver left=15231).",
+    "scripts/deploy_nonprod_vm.sh transport compacted to 498287 / 524288 bytes in R2 (left=26001; restore memory_llm_bridge_env left=23311; restore with_dev_bff_runtime_env left=16391; restore run_dev_artifact_driver left=15231).",
     "Merged e95ded2 increments for governed calendar makeup/emergency closures, dateless TWSE MI_MARGN numeric balance comparison and gap-bridge zero-overlap guard, strict raw-date validation, and broker_prelease_python governed_chip_session_day unification."
   ],
   "codex2_round1_rejection_fixes": [
@@ -146,20 +166,25 @@
     "CI and ordering fixes: restored 4-space multi-line urlopen block in PREPARE_OFFICIAL_CASH_PENDING_PY (acceptance/test_finmind_schedule.py); fixed _prepare_finmind_dataset clock helper to omit datetime.datetime monkeypatch when fixed_now is empty and return a cls instance when set (services/source_ingestion/tests/test_refresh_connector_reregistration.py); moved bounded_session_selected_at immediately above resolve_bounded_source_refresh_active_symbols to preserve the contiguous needle checked by test_finmind_prepare_and_missing_secret_paths_exist while keeping bounded_session_selected_at pinned before preflight."
   ],
   "verification": [
-    {"command": "bash -n scripts/deploy_nonprod_vm.sh && git diff --check origin/dev && .venv-pantheon/bin/python3 scripts/git/diff_budget.py --base origin/dev --head HEAD", "exit_code": 0, "result": "ok (production +1947/-1780 net +167, test +3624/-485 net +3139, docs/evidence +165/-2 net +163)"},
-    {"command": ".venv-pantheon/bin/python3 -m pytest -q -p no:cacheprovider scripts/test_deploy_script_size_bounds.py acceptance/test_finmind_schedule.py services/source_ingestion/tests/test_refresh_connector_reregistration.py", "exit_code": 0, "result": "183 passed, 1 warning in 80.08s (0:01:20); transport=497584/524288 left=26704; restore memory_llm_bridge_env left=23311; restore with_dev_bff_runtime_env left=16391; restore run_dev_artifact_driver left=15231"},
-    {"command": ".venv-pantheon/bin/python3 -m pytest -q -p no:cacheprovider services/source_ingestion/tests/test_provider_adapter_chip_session_and_bounds.py services/source_ingestion/tests/test_tw_official_chip_full_market.py", "exit_code": 0, "result": "106 passed in 10.41s (#9449 71/71 untouched + full-market chip suite green)"},
-    {"command": ".venv-pantheon/bin/python3 -m pytest -q -p no:cacheprovider services/source_ingestion/tests/{test_chip_publication_schedule,test_taiwan_official_connectors,test_finmind_taiwan_connectors,test_finmind_broker_whole_market_per_symbol}.py -k 'not live_read_only_smoke'", "exit_code": 0, "result": "post-merge #9449 + 5 source_ingestion suites: 384 passed + fixed test_tw_official_chip_full_market 3/3 passed (385/385 green; re-verified full test_tw_official_chip_full_market above)"},
-    {"command": ".venv-pantheon/bin/python3 -m pytest -q -p no:cacheprovider scripts/test_source_ingest_deploy_diagnostics_contract.py", "exit_code": 0, "result": "56 passed in 144.11s (0:02:24)"},
-    {"command": ".venv-pantheon/bin/python3 -m pytest -q -p no:cacheprovider scripts/test_deploy_nonprod_vm.py -k 'taifex or chip_preflight or chip_entrypoint or ssf or finmind'", "exit_code": 0, "result": "57 passed, 308 deselected in 193.98s (0:03:13)"},
-    {"command": ".venv-pantheon/bin/python3 -m pytest -q -p no:cacheprovider scripts/test_dev_tw_market_refresh_workflow.py -k 'mixed_nontrading or broker_prelease or prelease or broker'", "exit_code": 0, "result": "33 passed, 77 deselected in 81.34s"},
-    {"command": ".venv-pantheon/bin/python3 -m pytest -q -p no:cacheprovider scripts/test_dev_tw_market_refresh.py", "exit_code": 0, "result": "409 passed, 1 warning in 438.35s (0:07:18); 0 skipped; 126/126 original def test_ preserved (148 unique total)"},
-    {"command": ".venv-pantheon/bin/python3 -m pytest -q -p no:cacheprovider services/source_ingestion/tests/test_controller_worker.py", "exit_code": 0, "result": "273 passed, 1 warning in 69.14s"}
+    {"command": "bash -n scripts/deploy_nonprod_vm.sh && git diff --check origin/dev && git diff --name-status origin/dev | python3 scripts/check_staged_generated_files.py --diff-name-status && .venv-pantheon/bin/python3 scripts/git/diff_budget.py --base origin/dev --head HEAD", "exit_code": 0, "result": "ok (production +2406/-1874 net +532, test +4257/-495 net +3762, docs/evidence +200/-2 net +198; 19/19 scoped artifacts, 0 untracked)"},
+    {"command": ".venv-pantheon/bin/python3 -m pytest -q -p no:cacheprovider scripts/test_deploy_script_size_bounds.py acceptance/test_finmind_schedule.py services/source_ingestion/tests/test_refresh_connector_reregistration.py", "exit_code": 0, "result": "183 passed, 1 warning in 133.22s (0:02:13); transport=498287/524288 left=26001; restore memory_llm_bridge_env left=23311; restore with_dev_bff_runtime_env left=16391; restore run_dev_artifact_driver left=15231"},
+    {"command": ".venv-pantheon/bin/python3 -m pytest -q -p no:cacheprovider services/source_ingestion/tests/{test_provider_adapter_chip_session_and_bounds,test_tw_official_chip_full_market,test_chip_publication_schedule,test_taiwan_official_connectors,test_finmind_taiwan_connectors,test_finmind_broker_whole_market_per_symbol,test_controller_worker}.py -k 'not live_read_only_smoke'", "exit_code": 0, "result": "662 passed, 1 deselected, 1 warning in 166.33s (0:02:46) (all 7 source_ingestion suites incl. #9449)"},
+    {"command": ".venv-pantheon/bin/python3 -m pytest -q -p no:cacheprovider scripts/test_source_ingest_deploy_diagnostics_contract.py", "exit_code": 0, "result": "56 passed in 194.67s (0:03:14)"},
+    {"command": ".venv-pantheon/bin/python3 -m pytest -q -p no:cacheprovider scripts/test_deploy_nonprod_vm.py -k 'taifex or chip_preflight or chip_entrypoint or ssf or finmind'", "exit_code": 0, "result": "57 passed, 308 deselected in 250.34s (0:04:10)"},
+    {"command": ".venv-pantheon/bin/python3 -m pytest -q -p no:cacheprovider scripts/test_dev_tw_market_refresh_workflow.py -k 'mixed_nontrading or broker_prelease or prelease or broker'", "exit_code": 0, "result": "33 passed, 77 deselected in 79.06s (0:01:19)"},
+    {"command": ".venv-pantheon/bin/python3 -m pytest -q -p no:cacheprovider scripts/test_dev_tw_market_refresh.py", "exit_code": 0, "result": "412 passed, 1 warning in 388.39s (0:06:28); 0 skipped; 126/126 original def test_ preserved (151 unique total); ran solo"}
+  ],
+  "codex2_round2_rejection_fixes": [
+    "Finding 1 (SSF margining/parse/per-contract completeness): added strict _parse_taifex_ssf_table / _ssf_payload_rows distinguishing HTML/error objects from valid empty JSON arrays and header-only CSVs, required Contract and UnderlyingSecurityCode on margin rows, rejected empty margin underlying on join, and enforced per-contract completeness for both scoped and all modes (keeping #9449 genuine absence cases untouched).",
+    "Finding 2 (readback evidence, date vs acquisition time, event_time conflict, failed receipt): tightened derive_chip_record_provider_session to require fullmatch YYYY-MM-DD, fail closed without explicit trade date on all 6 body-dated chip profiles (preserving dateless TWSE legacy fallback), and reject conflicting event_time across all 7 chip profiles; tightened chip_ssf_scope_error to reject non-completed/typed_failure latest_receipt, exclude all contract evidence on tombstones, and require matching snapshot_contracts and snapshot_contract_underlyings on non-empty snapshots; tightened PREFLIGHT_PY to reject non-completed/typed_failure latest_receipt or latest_run for all CHIP_CONNECTORS; tightened finmind_coverage strict date/event_time parsing.",
+    "Finding 3 (pinned clock + prepare non-empty + queue head verification): updated controller_worker._validate_terminal_readback to validate aware session_selected_at, evaluate chip publication against chip_eval_now = min(now_dt, session_selected_at), and accept server-wall-clock stale/provider_publication_late freshness when valid under the pinned clock while keeping real receipt/cadence checks on now_dt; added expected_frontier_ids/expected_run_date pre-schedule queue-head guard (_validate_expected_frontier_queue_head) and post-schedule ran-item verification; updated PREPARE_DATASET_PY to reject skipped or empty enqueued_items and propagate selected frontier_ids/run_date through container launch and terminal readback verifier while keeping PREPARE_DATASET_PY's 4-call reregistration contract intact.",
+    "Finding 4 (FinMind broker strict date/alias/symbol): added parse_strict_finmind_broker_date and validate_broker_row_identity in finmind_taiwan.py and enforced strict exact ISO date, alias consistency (date/mdate/trade_date/Date), symbol match, and whole-batch rejection across top_rows_from_payload, run_whole_market_session, and whole-day parquet aggregation.",
+    "Finding 5 (force vs ordinary request budget & internal readback breakdown): split runtime_budget_and_external_request_caps into ordinary_round_force_false (66 combined 7-profile cap) and forced_round_force_true_with_dlq_replay (RECOVER_DLQ_PY MAX_REPLAY_COUNT=20 + replay_source_event + scheduled run: 12 for k=1 single-endpoint, max 126 single / 630 SSF / 1386 combined at k=20 each; offline replay verified 6+6=12 and k=21 refused pre-mutation); replaced internal_readback_requests_per_profile=1 with full per-endpoint breakdown."
   ],
   "handoff_for_parent_card": {
     "parent_task_id": "TW-CHIP-REFRESH-NONTRADING-DAY-CATCHUP-20261227",
     "integration_branch": "task/TW-CHIP-REFRESH-NONTRADING-DAY-CATCHUP-20261227-DEV-2",
-    "base_dev_sha": "bb832c25950a0bd1ded8920109a5e99695ca3f06",
+    "base_dev_sha": "88068e44c0b008a0d7529c2b1f92ab56ff2c3e61",
     "pr_9449_merge_sha": "8c9d1d71505ebd3d2b32a6928bc2d95b0627b8b7",
     "note": "Exact PR head SHA and merge SHA are recorded in the PR and governed handoff message upon merge. Parent card TW-CHIP-REFRESH-NONTRADING-DAY-CATCHUP-20261227 and PR #9427 remain untouched for separate handoff/acceptance."
   },
