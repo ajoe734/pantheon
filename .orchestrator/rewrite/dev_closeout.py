@@ -402,7 +402,8 @@ def _verify_git(api, task, receipt, root):
         names.append(task["owner"])
     # Human-authored changes have no model family. Unknown aliases are not humans.
     _require(reviewer and authors and all(
-        (name == task["owner"] == "Human/Ops") or api.agent_family(name) not in (None, reviewer)
+        (name == task["owner"] == "Human/Ops") or (api.agent_family(name) is not None
+            and not api.reviewer_conflicts_with_author(task["reviewer"], name))
         for name in names), "unverified independent reviewer family")
     _require(gate.review_proof_tag_exists(repository=repo, head_sha=head)
              and gate.inspect_proof_tag(repository=repo, expected_head_sha=head,
