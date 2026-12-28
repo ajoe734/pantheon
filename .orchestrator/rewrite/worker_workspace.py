@@ -743,70 +743,231 @@ def _restore_reusable_scratch(worktree_path: Path, paths: list[str]) -> None:
     )
 
 
-def _staged_index_split_paths_matching_head(worktree_path: Path) -> list[str]:
-    """Return staged paths whose worktree bytes already match HEAD.
-
-    Worker worktrees can be left with a split index after a merge/review loop:
-    the index stages a reverse patch while the working tree contains the branch
-    HEAD content. In that case `git restore --staged` is safe because it only
-    repairs the index. Real staged additions/renames or content changes must
-    continue to block dispatch.
-    """
+def _index_git(worktree: Path, *args: str, index: Path | None = None) -> str:
+    """Keep git failures distinct from a successful probe that found WIP."""
+    env = dict(os.environ, GIT_OPTIONAL_LOCKS="0", GIT_NO_REPLACE_OBJECTS="1")
+    if index is not None:
+        env["GIT_INDEX_FILE"] = str(index)
     proc = subprocess.run(
-        ["git", "diff", "--cached", "--name-status"],
-        cwd=worktree_path,
-        capture_output=True,
-        text=True,
-        check=False,
+        ["git", *args], cwd=worktree, env=env, capture_output=True, text=True, check=False,
     )
-    if proc.returncode != 0:
+    if proc.returncode:
+        detail = (proc.stderr.strip() or "no diagnostic").splitlines()[0][:240]
+        raise RuntimeError(f"index_git_{args[0]}_failed ({proc.returncode}): {detail}")
+    return proc.stdout
+
+
+def _staged_index_split_paths_matching_head(worktree_path: Path) -> list[str]:
+    """Only a complete, single-parent reverse patch can be an index split."""
+    changes = _index_git(
+        worktree_path, "diff", "--cached", "--name-status", "--no-renames", "-z",
+    ).split("\0")[:-1]
+    if not changes or len(changes) % 2 or any(code not in {"M", "D"} for code in changes[::2]):
         return []
-    paths: list[str] = []
-    for line in proc.stdout.splitlines():
-        if not line.strip():
-            continue
-        parts = line.split("\t")
-        if len(parts) < 2:
-            return []
-        status, path = parts[0], parts[-1]
-        if status not in {"M", "D"}:
-            return []
+    commits = _index_git(worktree_path, "rev-list", "--parents", "-1", "HEAD").split()
+    if len(commits) != 2:
+        return []
+    head, parent = commits
+    # Include modes, stage and flags. A clean-looking diff alone misses
+    # assume-unchanged, skip-worktree and intent-to-add entries.
+    expected = _index_git(
+        worktree_path, "ls-tree", "-rz", "--format=H %(objectmode) %(objectname) 0%x09%(path)", parent,
+    )
+    if _index_git(worktree_path, "ls-files", "-v", "--stage", "-z") != expected:
+        return []
+    paths = changes[1::2]
+    for path in paths:
         candidate = worktree_path / path
-        if not candidate.is_file():
+        if first_symlink_component(candidate) is not None or not candidate.is_file():
             return []
-        head_proc = subprocess.run(
-            ["git", "rev-parse", f"HEAD:{path}"],
-            cwd=worktree_path,
-            capture_output=True,
-            text=True,
-            check=False,
-        )
-        worktree_proc = subprocess.run(
-            ["git", "hash-object", path],
-            cwd=worktree_path,
-            capture_output=True,
-            text=True,
-            check=False,
-        )
-        if head_proc.returncode != 0 or worktree_proc.returncode != 0:
+        blob = _index_git(worktree_path, "rev-parse", f"{head}:{path}")
+        if blob != _index_git(worktree_path, "hash-object", "--no-filters", "--", path):
             return []
-        if head_proc.stdout.strip() != worktree_proc.stdout.strip():
-            return []
-        paths.append(path)
     return paths
 
 
-def _restore_reused_index_split(worktree_path: Path, paths: list[str]) -> bool:
-    if not paths:
-        return False
-    proc = subprocess.run(
-        ["git", "restore", "--staged", "--", *sorted(set(paths))],
-        cwd=worktree_path,
-        capture_output=True,
-        text=True,
-        check=False,
-    )
-    return proc.returncode == 0
+def _index_identity(path: Path) -> tuple[int, ...]:
+    info = path.lstat()
+    if (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1
+            or info.st_uid != os.geteuid() or first_symlink_component(path) is not None):
+        raise RuntimeError(f"index_unsafe_file: {path.name}")
+    return (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns, info.st_mode)
+
+
+def _check_index_users(worktree: Path, index: Path) -> None:
+    """Check live same-user processes, including holders outside the checkout."""
+    roots = (str(worktree), str(index.parent))
+
+    def refers(value: str) -> bool:
+        return any(value == root or value.startswith(root + "/") for root in roots)
+
+    proc = Path("/proc")
+    try:
+        if (proc / "self").resolve(strict=True).name != str(os.getpid()):
+            raise RuntimeError("index_lock_process_view_unknown")
+        for process in proc.iterdir():
+            if not process.name.isdigit():
+                continue
+            try:
+                if process.stat().st_uid != os.geteuid():
+                    continue
+                if process.name != str(os.getpid()):
+                    args = (process / "cmdline").read_bytes().split(b"\0")
+                    if any(refers(os.fsdecode(arg)) for arg in args) or refers(os.readlink(process / "cwd")):
+                        raise RuntimeError(f"index_lock_in_use: pid {process.name}")
+                for fd in (process / "fd").iterdir():
+                    try:
+                        if refers(os.readlink(fd)):
+                            raise RuntimeError(f"index_lock_in_use: pid {process.name}")
+                    except FileNotFoundError:
+                        continue  # descriptor closed
+            except (ProcessLookupError, FileNotFoundError):
+                continue  # exited
+    except OSError as exc:
+        raise RuntimeError(f"index_lock_process_view_unknown: {exc}") from exc
+
+
+def _review_index_authority(
+    config: dict[str, Any], state: dict[str, Any], request: DeliveryRequest, *,
+    task_id: str, repository_id: str, source_root: Path, branch: str, worktree: Path,
+    base_ref: str, queue_event_id: str | None, target_agent: str | None, head: str,
+) -> str:
+    """Re-read canonical review authority and the supervisor's guarded lease state."""
+    from rewrite.task_machine import delivery_binding_digest
+
+    supervisor = _supervisor_module()
+    task = supervisor.task_index_from_status(config, load_status(config)).get(task_id)
+    events = state["queue"]["events"]
+    event = events.get(queue_event_id) or {}
+    intent = event.get("intent") or {}
+    actor = supervisor.canonical_agent_name(config, str(target_agent or ""))
+    digest = delivery_binding_digest(task or {})
+    if (
+        not digest or request.reason != REASON_REVIEW_READY or request.task_id != task_id
+        or task.get("status") != "review" or task.get("waiting_for")
+        or task["delivery_binding"].get("head_sha") != head
+        or task["delivery_binding"].get("head_branch") != branch
+        or validate_task_repository_scope(config, task) != repository_id
+        or not actor or supervisor.canonical_agent_name(config, task["reviewer"]) != actor
+        or not queue_event_id or event.get("status") not in {"queued", "pending", "retry_backoff"}
+        or intent.get("task_id") != task_id or intent.get("reason") != request.reason
+        or supervisor.canonical_agent_name(config, intent.get("target_agent")) != actor
+        or not task_generation(task) or task_generation(task) != request.metadata.get("task_generation")
+        or task_generation(task) != intent.get("task_generation")
+        or digest != delivery_binding_digest(request.metadata.get("task") or {})
+        or digest != delivery_binding_digest((intent.get("metadata") or {}).get("task") or {})
+    ):
+        raise RuntimeError("index_lock_review_binding_mismatch")
+    validate_worker_workspace_binding(source_root, worktree, expected_branch=branch)
+    leases = state["worker_worktrees"]["leases"]
+    lease = leases.get(task_id) or {}
+    if (
+        lease.get("task_id") != task_id or lease.get("workspace_task_id") != task_id
+        or lease.get("repository_id") != repository_id or lease.get("branch") != branch
+        or lease.get("path") != str(worktree) or lease.get("source_root") != str(source_root)
+        or lease.get("base_ref") != base_ref or not lease.get("last_queue_event_id")
+        or lease["last_queue_event_id"] == queue_event_id
+        or supervisor.canonical_agent_name(config, lease.get("last_target_agent"))
+        != supervisor.canonical_agent_name(config, task["owner"])
+    ):
+        raise RuntimeError("index_lock_lease_mismatch")
+    if any(
+        key != task_id and other.get("path") and _paths_overlap(worktree, Path(other["path"]))
+        for key, other in leases.items()
+    ):
+        raise RuntimeError("index_lock_conflicting_lease")
+
+    def active(record: Mapping[str, Any]) -> bool:
+        expiry = record.get("lease_expires_at")
+        expires = _parse_iso_utc(expiry)
+        return bool(
+            record.get("status") in {"started", "running", "waiting_approval", "suspended_approval",
+                                     "retry_backoff", "stalled"}
+            or pid_is_alive(record.get("pid"))
+            or (expiry and (not expires or expires >= datetime.now(timezone.utc)))
+        )
+
+    if (
+        active(lease)
+        or any(_paths_overlap(worktree, path) for path in active_worker_workspace_roots(config, state))
+        or any(active(worker) for worker in state["workers"].values()
+               if worker.get("task_id") == task_id or worker.get("workspace_path") == str(worktree))
+        or any(active(record) for key, record in events.items() if key != queue_event_id
+               and (key == lease["last_queue_event_id"]
+                    or (record.get("intent") or {}).get("task_id") == task_id))
+    ):
+        raise RuntimeError("index_lock_active_lease")
+    return json.dumps([digest, lease], sort_keys=True)
+
+
+def _archive_review_index(
+    root: Path, worktree: Path, head: str, original: bytes, lock_id: tuple[int, ...],
+) -> Path:
+    """One byte-exact snapshot per incident under the existing disposal sweep."""
+    manifest = {
+        "reason": "review_index_lock", "worktree_path": str(worktree), "source_head": head,
+        "index_sha256": hashlib.sha256(original).hexdigest(), "lock_identity": lock_id,
+    }
+    payload = json.dumps(manifest, sort_keys=True).encode()
+    archive = root / ("review-index-" + hashlib.sha256(payload).hexdigest())
+    if first_symlink_component(archive) is not None or len(payload) > 16384:
+        raise RuntimeError("index_lock_unsafe_archive")
+    files = {"index": original, "index.lock": b"", "manifest.json": payload}
+    if not archive.exists():
+        archive.mkdir(mode=0o700, parents=True)
+        for name, data in files.items():
+            durable_write_bytes(archive / name, data, mode=0o600)
+        _fsync_directory(root)
+    for name, data in files.items():
+        if read_regular_file_bytes(archive / name, source="review index archive") != data:
+            raise RuntimeError("index_lock_archive_mismatch")
+    return archive
+
+
+def _restore_reused_index_split(
+    worktree_path: Path, paths: list[str], *, index: Path, head: str,
+    authorize: Callable[[str], str] | None, archive_root: Path | None,
+    lock_id: tuple[int, ...] | None, index_id: tuple[int, ...],
+) -> str:
+    """Build a candidate privately. Keep the existing Git lock through publication."""
+    lock = index.with_name("index.lock")
+    if not lock_id:
+        _index_git(worktree_path, "restore", "--staged", "--source=" + head, "--", *paths)
+        return "index_restored"
+    if not authorize or not archive_root:
+        raise RuntimeError("index_lock_missing_authority")
+    authority = authorize(head)
+    _check_index_users(worktree_path, index)
+    if index_id[2] > 20 * 1024 * 1024:
+        raise RuntimeError("index_lock_archive_too_large")
+    original = read_regular_file_bytes(index, source="review index")
+    with tempfile.TemporaryDirectory(prefix="review-", dir=index.parent) as directory:
+        private = Path(directory) / "index"
+        durable_write_bytes(private, original, mode=stat.S_IMODE(index_id[-1]))
+        _index_git(worktree_path, "restore", "--staged", "--source=" + head, "--", *paths, index=private)
+
+        def check_candidate() -> None:
+            if _index_git(worktree_path, "status", "--porcelain", "--untracked-files=all", index=private):
+                raise RuntimeError("index_lock_worktree_changed")
+            if (_index_git(worktree_path, "rev-parse", "HEAD").strip() != head
+                    or _staged_index_split_paths_matching_head(worktree_path) != paths):
+                raise RuntimeError("index_lock_candidate_changed")
+            if _index_identity(index) != index_id or _index_identity(lock) != lock_id:
+                raise RuntimeError("index_lock_identity_changed")
+
+        check_candidate()
+        archive = _archive_review_index(archive_root, worktree_path, head, original, lock_id)
+        if authorize(head) != authority:
+            raise RuntimeError("index_lock_authority_changed")
+        _check_index_users(worktree_path, index)
+        check_candidate()
+        os.replace(private, index)
+        _fsync_directory(index.parent)
+        if _index_identity(lock) != lock_id:
+            raise RuntimeError("index_lock_identity_changed")
+        lock.unlink()
+        _fsync_directory(index.parent)
+    return f"index_restored+index_lock_archived={archive}"
 
 
 def _lost_lease_replacement_may_recover_worktree(
@@ -971,6 +1132,8 @@ def _refresh_reused_worker_worktree(
     *,
     task_id: str | None = None,
     branch: str | None = None,
+    authorize_index_lock: Callable[[str], str] | None = None,
+    archive_root: Path | None = None,
 ) -> tuple[bool, str]:
     """Fast-forward a reused worker worktree to the cycle's pinned base SHA.
 
@@ -987,56 +1150,56 @@ def _refresh_reused_worker_worktree(
     tracked changes. A qualified lost-lease replacement quarantines its WIP
     through the single recovery path before reaching this ordinary refresh.
     """
-    status_proc = subprocess.run(
-        ["git", "status", "--porcelain", "--untracked-files=all"],
-        cwd=worktree_path,
-        capture_output=True,
-        text=True,
-        check=False,
-    )
     scratch_restored = False
-    index_restored = False
-    if status_proc.returncode != 0:
-        return False, "worktree_status_failed"
-    if status_proc.returncode == 0 and status_proc.stdout.strip():
-        classification, scratch_paths = _classify_worktree_dirt(status_proc.stdout)
+    index_restored = ""
+    try:
+        if any(os.environ.get(name) for name in ("GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE")):
+            raise RuntimeError("index_git_environment_override")
+        gitdir = Path(_index_git(worktree_path, "rev-parse", "--absolute-git-dir").strip())
+        index = gitdir / "index"
+        lock = gitdir / "index.lock"
+        try:
+            lock_id = _index_identity(lock)
+        except FileNotFoundError:
+            lock_id = None
+        if lock_id:
+            if lock_id[2]:
+                raise RuntimeError("index_lock_nonempty")
+            if any(os.path.lexists(gitdir / marker) for marker in (
+                "MERGE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD", "rebase-merge", "rebase-apply", "sequencer",
+            )):
+                raise RuntimeError("index_lock_git_operation_in_progress")
+
+        def status() -> tuple[str, list[str]]:
+            return _classify_worktree_dirt(_index_git(
+                worktree_path, "status", "--porcelain", "--untracked-files=all",
+            ))
+
+        classification, scratch_paths = status()
+        if lock_id and classification != "real":
+            return False, "index_lock_no_parent_split"
         if classification == "real":
-            index_split_paths = _staged_index_split_paths_matching_head(worktree_path)
-            if index_split_paths and _restore_reused_index_split(worktree_path, index_split_paths):
-                index_restored = True
-            # Repair only the index split; genuine source WIP still blocks an
-            # ordinary dispatch. The supervisor never invents an anchor commit.
-            status_proc = subprocess.run(
-                ["git", "status", "--porcelain", "--untracked-files=all"],
-                cwd=worktree_path,
-                capture_output=True,
-                text=True,
-                check=False,
+            index_id = _index_identity(index)
+            head = _index_git(worktree_path, "rev-parse", "HEAD").strip()
+            paths = _staged_index_split_paths_matching_head(worktree_path)
+            if not paths:
+                return False, "index_lock_not_parent_split" if lock_id else "skipped_dirty_worktree"
+            if _index_identity(index) != index_id or _index_git(worktree_path, "rev-parse", "HEAD").strip() != head:
+                return False, "index_split_changed"
+            index_restored = _restore_reused_index_split(
+                worktree_path, paths, index=index, head=head, authorize=authorize_index_lock,
+                archive_root=archive_root, lock_id=lock_id, index_id=index_id,
             )
-            if status_proc.returncode != 0:
+            classification, scratch_paths = status()
+            if classification == "real" or (lock_id and classification != "clean"):
                 return False, "skipped_dirty_worktree"
-            classification, scratch_paths = _classify_worktree_dirt(status_proc.stdout)
-            if classification == "real":
-                # The supervisor owns leases, not source authorship.  Preserve
-                # worker WIP and wait for the task's normal delivery path to
-                # reconcile it; never synthesize a commit or reviewer identity.
-                return False, "skipped_dirty_worktree"
-            if classification == "clean":
-                scratch_paths = []
-        # Only orchestrator-managed scratch is dirty: restore it and reuse the
-        # worktree instead of jamming dispatch on regenerable bookkeeping churn.
         if scratch_paths:
             _restore_reusable_scratch(worktree_path, scratch_paths)
-            verify_proc = subprocess.run(
-                ["git", "status", "--porcelain", "--untracked-files=all"],
-                cwd=worktree_path,
-                capture_output=True,
-                text=True,
-                check=False,
-            )
-            if verify_proc.returncode != 0 or verify_proc.stdout.strip():
+            if status()[0] != "clean":
                 return False, "skipped_dirty_worktree"
             scratch_restored = True
+    except (OSError, RuntimeError, ValueError, TypeError, KeyError, AttributeError) as exc:
+        return False, f"index_refresh_failed: {exc}"
 
     merge_proc = subprocess.run(
         ["git", "merge", "--ff-only", base_sha],
@@ -1058,7 +1221,7 @@ def _refresh_reused_worker_worktree(
         if scratch_restored:
             status_suffixes.append("scratch_restored")
         if index_restored:
-            status_suffixes.append("index_restored")
+            status_suffixes.append(index_restored)
         suffix = f"+{'+'.join(status_suffixes)}" if status_suffixes else ""
         return True, (f"ff_to_{head}{suffix}" if head else f"ff_ok{suffix}")
     details = (merge_proc.stderr or merge_proc.stdout or "").strip().splitlines()[0] if (merge_proc.stderr or merge_proc.stdout) else "unknown"
@@ -1974,8 +2137,17 @@ def prepare_worker_workspace(
             if refresh_ok:
                 request.metadata["owner_wip_resume_admitted"] = True
         else:
+            def authorize_index_lock(head: str) -> str:
+                return _review_index_authority(
+                    config, state, request, task_id=workspace_task_id, repository_id=repository_id,
+                    source_root=repo_root, branch=branch, worktree=worktree_path, base_ref=base_ref,
+                    queue_event_id=queue_event_id, target_agent=target_agent, head=head,
+                )
+
             refresh_ok, refresh_status = _refresh_reused_worker_worktree(
                 worktree_path, base_sha, task_id=workspace_task_id, branch=branch,
+                authorize_index_lock=authorize_index_lock if reused else None,
+                archive_root=_worktree_archive_root(config),
             )
         write_activity_log(config, {
             "type": "worker_worktree_refreshed",
