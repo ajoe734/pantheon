@@ -16,8 +16,9 @@ from urllib.error import HTTPError
 
 from integrations.openclaw.persona_agent_sync import (
     GOVERNED_MCP_SERVERS,
+    GOVERNED_MCP_SHAPES,
     MCP_BROKER_REFS,
-    build_governed_mcp_server_entry,
+    governed_mcp_shape_mismatches,
 )
 
 # Treat even the authenticated adapter response as untrusted diagnostic input.
@@ -52,6 +53,11 @@ def _http_error_detail(exc: HTTPError) -> str:
     reason = payload.get("reason")
     if isinstance(reason, str) and reason in _READBACK_REASONS:
         detail += ":" + reason
+    if reason == "invalid_governed_mcp_server":
+        server_id, shape = payload.get("server_id"), payload.get("shape")
+        if (isinstance(server_id, str) and server_id in GOVERNED_MCP_SERVERS
+                and isinstance(shape, str) and shape in GOVERNED_MCP_SHAPES):
+            detail += f":{server_id}:{shape}"
     return detail
 
 
@@ -60,26 +66,21 @@ def entry_failures(server_id: str, entry: Any) -> list[str]:
         return ["unknown_governed_server"]
     if not isinstance(entry, Mapping):
         return [f"{server_id}:registration_not_object"]
-    out: list[str] = []
-    spec = GOVERNED_MCP_SERVERS[server_id]
-    expected = build_governed_mcp_server_entry(server_id, {})
-    if entry.get("command") != expected["command"]:
-        out.append(f"{server_id}:command_not_node")
-    if entry.get("args") != expected["args"]:
-        out.append(f"{server_id}:args_not_governed_stdio_entrypoint")
-    if set(entry) - {"command", "args", "env"}:
-        out.append(f"{server_id}:unexpected_keys")
+    mismatches = set(governed_mcp_shape_mismatches(server_id, entry))
+    out = [f"{server_id}:{code}" for shape, code in (
+        ("command", "command_not_node"),
+        ("args", "args_not_governed_stdio_entrypoint"),
+        ("entry_keys", "unexpected_keys"),
+    ) if shape in mismatches]
     env = entry.get("env")
     if not isinstance(env, Mapping):
         return [*out, f"{server_id}:env_not_object"]
-    # Legacy flags-only entries are replaceable during reconcile, not proof of registration.
-    if any(env.get(key) != ref for key, ref in MCP_BROKER_REFS.items()):
+    # Registration proof is stricter than reconcile safety: references and activation are required.
+    if not MCP_BROKER_REFS.items() <= env.items():
         out.append(f"{server_id}:invalid_broker_refs")
-    flags = set(env) - MCP_BROKER_REFS.keys()
-    approval = spec["owner_approval_env"]
-    activation = set(spec["activation_envs"])
-    if (approval not in flags or not flags.intersection(activation)
-            or flags - activation - {approval} or any(env[key] != "true" for key in flags)):
+    spec = GOVERNED_MCP_SERVERS[server_id]
+    if (mismatches & {"env_keys", "env_flag_values"} or spec["owner_approval_env"] not in env
+            or not set(env).intersection(spec["activation_envs"])):
         out.append(f"{server_id}:invalid_activation_flags")
     return out
 

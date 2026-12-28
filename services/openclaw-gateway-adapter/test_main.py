@@ -4088,10 +4088,13 @@ def test_governed_mcp_servers_readback_reports_safe_reason_without_leaking_value
     assert expanded.status_code == 503
     assert expanded.json()["error_code"] == "GOVERNED_MCP_READBACK_FAILED"
     assert expanded.json()["reason"] == "invalid_governed_mcp_server"
+    assert expanded.json()["server_id"] == "pantheon-market-data-mcp"
+    assert expanded.json()["shape"] == "broker_refs"
     assert "RuntimeError" not in expanded.text
     assert "fixture-secret-value" not in expanded.text
     assert probe(expanded)["failures"] == [
         "gateway_registration_read_failed:HTTPError:503:GOVERNED_MCP_READBACK_FAILED:invalid_governed_mcp_server"
+        ":pantheon-market-data-mcp:broker_refs"
     ]
 
     # Foreign server colliding on 30-char prefix -> 503 with ambiguous_governed_mcp_prefix.
@@ -4145,3 +4148,66 @@ def test_governed_mcp_runner_failure_cannot_look_like_empty_registration(
     response = adapter_main.readback_governed_mcp_servers_http()
     assert response.status_code == 503 and json.loads(response.body)["reason"] == reason
     assert b"private" not in response.body and b"registered" not in response.body
+
+
+@_pytest_chain.mark.parametrize("name", [
+    "entry_not_object", "command", "args_extra", "entry_keys",
+    "env_list", "ref_expanded", "env_unknown_key", "flag_value",
+])
+def test_governed_mcp_shape_is_the_same_on_runner_ensure_and_get(tmp_path, monkeypatch, name):
+    from io import BytesIO
+    from urllib.error import HTTPError
+
+    from fastapi.testclient import TestClient
+    from acceptance.persona_mcp_registration_check import verify_mcp_registration
+    from integrations.openclaw import persona_agent_sync as sync
+    from integrations.openclaw.test_governed_mcp_registration import ON, UNSAFE_SHAPES
+
+    shape, mutate = UNSAFE_SHAPES[name]
+    sid = "pantheon-market-data-mcp"
+    servers = {sid: mutate(sync.build_governed_mcp_server_entry(sid, ON))}
+    path = tmp_path / "openclaw.json"
+    path.write_text(json.dumps({"agents": {"list": []}, "mcp": {"servers": servers}}))
+    before = path.read_bytes()
+    monkeypatch.setattr(adapter_main, "_OPENCLAW_AGENT_STATE_DIR", tmp_path)
+    monkeypatch.setattr(adapter_main, "_ASSISTANT_SERVICE_TOKEN", "svc-token")
+    monkeypatch.setattr(adapter_main, "_gateway_state_agent_runner", adapter_main._DEFAULT_GATEWAY_STATE_AGENT_RUNNER)
+    # Any CLI call would be a write or a redacted read; neither may happen.
+    monkeypatch.setattr(adapter_main.subprocess, "run", lambda *a, **k: _pytest_chain.fail("unexpected CLI call"))
+
+    with _pytest_chain.raises(sync.GovernedMcpShapeError) as caught:
+        sync.ensure_governed_mcp_servers(adapter_main._gateway_state_agent_runner, env=ON)
+    assert (caught.value.server_id, caught.value.shape) == (sid, shape)
+    client = TestClient(adapter_main.app)
+    url = "/api/openclaw-adapter/agents/mcp/governed-servers"
+    response = client.get(url, headers={"X-Pantheon-Service-Token": "svc-token"})
+    assert response.status_code == 503
+    assert response.json() == {
+        "status": "upstream_unavailable", "error_code": "GOVERNED_MCP_READBACK_FAILED",
+        "reason": "invalid_governed_mcp_server", "server_id": sid, "shape": shape,
+        "message": "Governed MCP registration unavailable",
+    }
+
+    def get(_):
+        raise HTTPError(url, 503, "private", {}, BytesIO(response.content))
+
+    assert verify_mcp_registration(get)["failures"] == [
+        "gateway_registration_read_failed:HTTPError:503:GOVERNED_MCP_READBACK_FAILED:"
+        f"invalid_governed_mcp_server:{sid}:{shape}"
+    ]
+    assert path.read_bytes() == before
+
+
+@_pytest_chain.mark.parametrize("server_id,shape", [
+    ("private", "command"), ("pantheon-market-data-mcp", "private"),
+])
+def test_governed_mcp_readback_drops_labels_outside_the_fixed_sets(monkeypatch, server_id, shape):
+    from integrations.openclaw.persona_agent_sync import GovernedMcpShapeError
+
+    def run(_):
+        raise GovernedMcpShapeError(server_id, shape)
+
+    monkeypatch.setattr(adapter_main, "_gateway_state_agent_runner", run)
+    body = json.loads(adapter_main.readback_governed_mcp_servers_http().body)
+    assert body["reason"] == "invalid_governed_mcp_server"
+    assert "server_id" not in body and "shape" not in body and "private" not in json.dumps(body)
