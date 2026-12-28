@@ -13,7 +13,7 @@ import stat
 import time
 from contextlib import contextmanager
 from dataclasses import dataclass, field
-from datetime import datetime, time as dtime, timedelta, timezone
+from datetime import date, datetime, time as dtime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Callable, Iterable, Iterator, Mapping, Sequence
 
@@ -49,6 +49,7 @@ from .pollers import (
 )
 from .privacy import AuthorHasher
 from .spiders import (
+    _normalize_iso_date,
     CmoneyForumSpider,
     DgbasMacroSpider,
     InstagramPopularTagSpider,
@@ -111,6 +112,22 @@ _VOLUME_COMPONENTS_RUN_ID_RE = re.compile(r"^volume-components-[A-Za-z0-9._-]+$"
 _DAILY_VOLUME_COMPONENTS_RUN_ID_RE = re.compile(
     rf"^{re.escape(VOLUME_COMPONENTS_RUN_PREFIX)}\d{{4}}-\d{{2}}-\d{{2}}$"
 )
+
+
+def _volume_component_date(value: Any) -> str:
+    """The ISO form of a requested trade date; anything that is not a calendar date is refused."""
+    day = _normalize_iso_date(value)
+    try:
+        return date.fromisoformat(day).isoformat()
+    except ValueError as exc:
+        raise CollectorConfigError(f"volume components date is not a calendar date: {value!r}") from exc
+
+
+def _run_instant(value: datetime | str, field_name: str) -> datetime:
+    """A run timestamp in UTC. A string must carry its offset; a naive datetime is UTC, as in ``utc_iso``."""
+    if isinstance(value, str):
+        return _parse_manifest_utc(value, field_name)
+    return (value if value.tzinfo else value.replace(tzinfo=timezone.utc)).astimezone(timezone.utc)
 
 
 def validate_volume_component_run_id(run_id: Any) -> str:
@@ -728,17 +745,28 @@ class CollectorRunner:
         if len(symbols) > VOLUME_COMPONENTS_MAX_SYMBOLS:
             raise CollectorConfigError(f"volume components accept at most {VOLUME_COMPONENTS_MAX_SYMBOLS} symbols")
         validate_volume_component_run_id(run_id)
-        started_iso = started_at if isinstance(started_at, str) else utc_iso(started_at)
-        finished_iso = finished_at if isinstance(finished_at, str) else utc_iso(finished_at)
+        # One spelling per trade date: dedup, request scope, per date caps and requests all key on it.
+        days = list(dict.fromkeys(_volume_component_date(day) for day in dates))
+        # One time base: the bundle directory, index and verification all date a publish in UTC.
+        # ``sent_base`` is unrounded: a dropped fraction can date an event a day early.
+        sent_base = _run_instant(finished_at, "finished_at")
+        started_iso = utc_iso(_run_instant(started_at, "started_at"))
+        finished_iso = utc_iso(sent_base)
         if _parse_manifest_utc(finished_iso, "finished_at") < _parse_manifest_utc(started_iso, "started_at"):
             raise CollectorConfigError("volume components finished_at is earlier than started_at")
+
+        def clock_now() -> datetime:
+            """The time now, on the clock that ``finished_at`` started."""
+            return sent_base + timedelta(seconds=time.monotonic() - clock_start)
+
+        def today() -> str:
+            return clock_now().astimezone(TAIPEI).date().isoformat()
+
         policy = self.config.get_source(VOLUME_COMPONENTS_SOURCE)
-        now = datetime.fromisoformat(started_iso.replace("Z", "+00:00"))
         # Read/validate state first (read-only) so corrupt collector-state.json fails closed before any disk or index write.
         _validate_volume_components_state(self)
         _volume_components_bundle_dirs(self.root_dir)  # before any request or write
         _remove_unpublished_component_bundles(self.root_dir)
-        days = list(dict.fromkeys(dates))
         is_manual = _DAILY_VOLUME_COMPONENTS_RUN_ID_RE.fullmatch(run_id) is None
         manual_scope = {"dates": sorted(days), "symbols": sorted(symbols)} if is_manual else None
         source_dir = self.bundle_writer.bundles_dir / VOLUME_COMPONENTS_SOURCE
@@ -775,7 +803,9 @@ class CollectorRunner:
                 )
             _recover_unfinished_manual_volume_bundles(self)
         # The price runs own the price state: it is judged here and left for them to update.
-        policy, state = self._admit_source(VOLUME_COMPONENTS_SOURCE, started_iso, read_only=True)
+        # Pauses and refusals are judged at the time a request would be sent, not when the run was started.
+        now = clock_now()
+        policy, state = self._admit_source(VOLUME_COMPONENTS_SOURCE, utc_iso(now), read_only=True)
         refusals = self.state_store.get_source_state(
             VOLUME_COMPONENTS_STATE_KEY, current_policy_hash=policy.policy_hash, now=now)
         if refusals.paused:
@@ -784,8 +814,9 @@ class CollectorRunner:
         refused_at = refusals.last_blocked_at or (
             refusals.last_run_at if refusals.consecutive_blocks else None
         )
+        # A refusal dated after this run's clock blocks too: a stale clock never reopens a refused day.
         if refused_at and datetime.fromisoformat(
-                refused_at.replace("Z", "+00:00")).astimezone(TAIPEI).date() == now.astimezone(TAIPEI).date():
+                refused_at.replace("Z", "+00:00")).astimezone(TAIPEI).date().isoformat() >= today():
             raise SourcePausedError("volume components were refused today; no further request until tomorrow")
         if any(source_dir.glob(f"*/{glob.escape(run_id)}")):
             raise CollectorConfigError(f"volume components run_id {run_id!r} is already stored; not overwritten")
@@ -802,19 +833,7 @@ class CollectorRunner:
                     f"volume components of {day} are at the per date cap: "
                     f"bytes={stored.get(day, 0)} pack_peak={pack_peaks.get(day, 0)}")
         requests = len(days) * len(TWSE_VOLUME_COMPONENT_REPORTS)
-        # Unrounded where the caller gave a datetime: a dropped fraction can date an event a day early.
-        sent_base = (finished_at if isinstance(finished_at, datetime)
-                     else datetime.fromisoformat(finished_iso.replace("Z", "+00:00")))
-        if sent_base.tzinfo is None:
-            sent_base = sent_base.replace(tzinfo=timezone.utc)
         cap_reached = f"volume components are at today's request cap of {VOLUME_COMPONENTS_MAX_REQUESTS_PER_DAY}"
-
-        def clock_now() -> datetime:
-            """The time now, on the clock that ``finished_at`` started."""
-            return sent_base + timedelta(seconds=time.monotonic() - clock_start)
-
-        def today() -> str:
-            return clock_now().astimezone(TAIPEI).date().isoformat()
 
         def reserve_request() -> None:
             while True:
@@ -847,7 +866,7 @@ class CollectorRunner:
                                   if k.lower() == "retry-after"), None))
             raise
         if not items:
-            raise VolumeComponentsEmptyError(f"no volume component rows for {symbols} on {list(dates)}")
+            raise VolumeComponentsEmptyError(f"no volume component rows for {symbols} on {days}")
         raw_by_date, shared, loose_raw_sizes = measure_component_bundle_bytes(
             policy=policy,
             collector_version=self.config.collector_version,

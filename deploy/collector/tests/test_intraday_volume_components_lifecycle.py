@@ -2339,3 +2339,92 @@ def test_a_refusal_just_after_midnight_keeps_its_day_and_full_deadline(
         with pytest.raises(runner_module.SourcePausedError):
             _manual(make_runner(host, transport, test_hasher), "volume-components-again", moment)
     assert len(transport.calls) == 1
+
+
+def _manual_scope(runner, name: str, *, dates, started, finished, symbols=SYMBOLS):
+    return runner.run_volume_components(
+        run_id=f"volume-components-{name}", dates=dates, symbols_filter=symbols,
+        started_at=started, finished_at=finished)
+
+
+@pytest.mark.parametrize("alias", ["20261222", "2026/12/22", "2026.12.22", "115/12/22"])
+def test_a_date_alias_shares_the_cap_of_its_trade_date(tmp_path, test_hasher, alias):
+    codes = [str(n) for n in range(1200, 1400)]
+    transport = transport_with()
+    for category in CATEGORIES:
+        template = ROWS[category][0]
+        rows = [[code, *template[1:]] for code in codes]
+        transport.register(component_url(category), json.dumps(report_payload(category, rows=rows), ensure_ascii=False))
+    host, _, runner = setup(tmp_path, test_hasher, transport)
+    later = at("18:00", "2026-12-23")
+    for name in ("b1", "b2"):
+        _manual_scope(runner, name, dates=[DAY], symbols=codes, started=later, finished=later)
+    for bundle in bundle_dirs(host):
+        (bundle / "manifest.json").write_text('{"items": []}', encoding="utf-8")
+    calls = len(transport.calls)
+
+    with pytest.raises(VolumeComponentsCapacityError):
+        _manual_scope(runner, "b3", dates=[alias], symbols=codes, started=later, finished=later)
+    assert len(transport.calls) <= calls + len(CATEGORIES)
+    assert [p.name for p in bundle_dirs(host)] == ["volume-components-b1", "volume-components-b2"]
+
+
+def test_date_aliases_are_one_request_and_one_scope_for_a_same_id_retry(tmp_path, test_hasher):
+    host, transport, runner = setup(tmp_path, test_hasher)
+    when = at("18:00")
+    first = _manual_scope(runner, "alias", dates=[DAY, "20261222"], started=when, finished=when)
+    assert len(transport.calls) == len(CATEGORIES)
+    assert first.bundle.manifest["request_scope"]["dates"] == [DAY]
+
+    (first.bundle.bundle_dir / ".publishing").touch()
+    again = _manual_scope(runner, "alias", dates=["2026/12/22"], started=when, finished=when)
+    assert again.status == "complete" and len(transport.calls) == len(CATEGORIES)
+
+
+@pytest.mark.parametrize("bad", ["", "2026-13-01", "20261232", "yesterday"])
+def test_a_date_that_is_not_a_calendar_date_is_refused_before_any_request(tmp_path, test_hasher, bad):
+    host, transport, runner = setup(tmp_path, test_hasher)
+    with pytest.raises(CollectorConfigError):
+        _manual_scope(runner, "bad", dates=[DAY, bad], started=at("18:00"), finished=at("18:00"))
+    assert transport.calls == [] and bundle_dirs(host) == []
+
+
+@pytest.mark.parametrize("stamp", [
+    "2026-12-23T00:05:00+08:00",
+    datetime.fromisoformat("2026-12-23T00:05:00+08:00"),
+])
+def test_an_offset_timestamp_publishes_on_its_utc_date_and_verifies(tmp_path, test_hasher, stamp):
+    host, transport, runner = setup(tmp_path, test_hasher)
+    written = _manual_scope(runner, "offset", dates=[DAY], started=stamp, finished=stamp).bundle
+
+    assert written.date == "2026-12-22" == written.bundle_dir.parent.name
+    assert written.manifest["finished_at"] == "2026-12-22T16:05:00Z"
+    runner_module.verify_component_bundle_directory(
+        written.bundle_dir, index_path=host / "bundles" / "index.json")
+    (written.bundle_dir / ".publishing").touch()
+    assert _manual_scope(runner, "offset", dates=[DAY], started=stamp, finished=stamp).status == "complete"
+    assert len(transport.calls) == len(CATEGORIES)
+    packed = pack_bundles(host, sources=(SOURCE,), min_age_days=30, max_bundles=5, max_seconds=60,
+                          now=at("18:00", "2027-01-30"))
+    assert packed.packed_count == 1 and packed.failed_count == 0
+
+
+@pytest.mark.parametrize("started, finished", [
+    (("23:59", DAY), ("00:06", "2026-12-23")),  # started before the refused day, sent on it
+    (("23:59", DAY), ("23:59", DAY)),  # a stale clock, from before the refusal
+    (("00:06", "2026-12-23"), ("00:06", "2026-12-23")),
+])
+def test_a_refusal_blocks_by_the_day_a_request_would_be_sent(tmp_path, test_hasher, frozen_clock, started, finished):
+    transport = transport_with()
+    transport.register(component_url(CATEGORIES[0]), "denied", http_status=403)
+    host, _, runner = setup(tmp_path, test_hasher, transport)
+    refused = at("00:05", "2026-12-23")
+    with pytest.raises(FetchAccessBlockedError):
+        _manual_scope(runner, "first", dates=[DAY], started=refused, finished=refused)
+    before = runner.state_store.peek_source_state(KEY).to_dict()
+
+    with pytest.raises(runner_module.SourcePausedError):
+        _manual_scope(make_runner(host, transport, test_hasher), "second", dates=[DAY],
+                started=at(*started), finished=at(*finished))
+    assert len(transport.calls) == 1
+    assert runner.state_store.peek_source_state(KEY).to_dict() == before
