@@ -298,6 +298,8 @@ class OnlyBookSourcedKeysDependOnTheBook(unittest.TestCase):
         self.assertEqual((base["total_trades"], with_book["total_trades"]), (2, 2))
         self.assertEqual((base["_counted_fill_ids"], with_book["_counted_fill_ids"]), (["fill-1", "fill-2"],) * 2)
         self.assertEqual((base["last_fill"]["quantity"], with_book["last_fill"]["quantity"]), (-4.0, -4.0))
+        for read in with_book["_pool_risk_preclose_reads"].values():
+            self.assertIsInstance(read.pop("ledger_revision"), int)  # likewise the publisher's revision
         self.assertEqual({k: v for k, v in base.items() if k not in sourced},
                          {k: v for k, v in with_book.items() if k not in sourced})
         self.assertEqual([r["quantity"] for r in with_book["positions"]], [10.0])

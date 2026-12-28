@@ -578,6 +578,24 @@ def _different_bindings(
     return False
 
 
+def _ledger_order_older(order: Any, than: Any) -> bool:
+    """True when ``order`` ([fill_count, ledger_revision]) precedes ``than`` in the ledger's own order."""
+    if not all(isinstance(v, (list, tuple)) and len(v) == 2 for v in (order, than)):
+        return False
+    if order[0] != than[0]:
+        return order[0] < than[0]
+    return order[1] is not None and than[1] is not None and order[1] < than[1]
+
+
+def _compare_readings(order: Any, at: Any, than_order: Any, than_at: Any) -> Optional[int]:
+    """1 newer, -1 older, 0 same: the ledger's own order first, observation time when it cannot tell."""
+    if _ledger_order_older(order, than_order):
+        return -1
+    if _ledger_order_older(than_order, order):
+        return 1
+    return _ts_compare(at, than_at)
+
+
 def upsert(rows: list[dict[str, Any]], base: dict[str, Any], *, rank: int,
            observed_at: Any = None, retire_unlabelled: bool = False,
            retired_bindings: Optional[Sequence[str] | set[str] | frozenset[str]] = None) -> tuple[list[dict[str, Any]], str]:
@@ -666,7 +684,9 @@ def upsert(rows: list[dict[str, Any]], base: dict[str, Any], *, rank: int,
                 changed_meta = True
             base_mobs = base.get("_measurement_observed_at")
             row_mobs = updated_row.get("_measurement_observed_at")
-            if base_mobs is not None and (row_mobs is None or _ts_compare(base_mobs, row_mobs) == 1):
+            if base_mobs is not None and (row_mobs is None or _compare_readings(
+                base.get("_measurement_order"), base_mobs, row.get("_measurement_order"), row_mobs
+            ) == 1):
                 updated_row = {**updated_row, "_measurement_observed_at": base_mobs}
                 if base.get("_measurement_order"):
                     updated_row["_measurement_order"] = base["_measurement_order"]
@@ -692,12 +712,12 @@ def upsert(rows: list[dict[str, Any]], base: dict[str, Any], *, rank: int,
             return rows, "unchanged"
         row_mobs = row.get("_measurement_observed_at")
         base_mobs = base.get("_measurement_observed_at")
-        base_older_meas = (
-            row_mobs is not None and base_mobs is not None and _ts_compare(base_mobs, row_mobs) == -1
+        meas_age = (
+            _compare_readings(base.get("_measurement_order"), base_mobs, row.get("_measurement_order"), row_mobs)
+            if row_mobs is not None and base_mobs is not None else None
         )
-        base_newer_meas = (
-            row_mobs is not None and base_mobs is not None and _ts_compare(base_mobs, row_mobs) == 1
-        )
+        base_older_meas = meas_age == -1
+        base_newer_meas = meas_age == 1
         if _policy_unavailable(base) and _policy_resolved(row) and not _policy_carried_from_prior_day(row):
             if _is_rank1_missing_policy_row(base):
                 row_pobs = row.get("_policy_observed_at")
@@ -714,8 +734,10 @@ def upsert(rows: list[dict[str, Any]], base: dict[str, Any], *, rank: int,
                     if new_key == old_key:
                         merged["_rank"] = row.get("_rank", 1)
                     if _digest(merged) == _digest(row) and row.get("policy_unavailable") == kept_u:
-                        if base_mobs is not None and (row_mobs is None or _ts_compare(base_mobs, row_mobs) == 1):
+                        if base_mobs is not None and (row_mobs is None or base_newer_meas):
                             rows[index] = {**row, "_measurement_observed_at": base_mobs}
+                            if base.get("_measurement_order"):
+                                rows[index]["_measurement_order"] = base["_measurement_order"]
                             return rows, "replaced"
                         return rows, "unchanged"
                     rows[index] = {**merged, "previous_digest": row.get("digest"),
@@ -2095,9 +2117,9 @@ def _legacy_row_revisions(
 ) -> tuple[dict[str, int], Callable[[str, tuple[float, float]], int]]:
     """Highest revision the inventory's own events can give each day's pre-upgrade flat row.
 
-    Returns ``(in_order, any_order)``. Delivery order was not retained, so ``any_order(day, pair)`` tries every
-    order of that day's events and counts only those ending on ``pair``; only a judgement that replaces no
-    amount may rely on it.
+    Returns ``(in_order, any_order)``. Delivery order was not retained, so ``any_order(day, pair, needed)`` tries
+    orders of that day's events and counts only those ending on ``pair``; only a judgement that replaces no
+    amount may rely on it. The search stops at ``needed`` or at its bound, keeping what it has proven.
     """
     by_day: dict[str, list[tuple[Any, ...]]] = {}
     for ev in events:
@@ -2116,7 +2138,7 @@ def _legacy_row_revisions(
         if state[7]:
             in_order[day] = state[7]
 
-    def any_order(day: str, pair: tuple[float, float]) -> int:
+    def any_order(day: str, pair: tuple[float, float], needed: int) -> int:
         steps = by_day.get(day)
         if not steps:
             return 1
@@ -2128,7 +2150,7 @@ def _legacy_row_revisions(
         seen = {(first, tuple(kinds[k] for k in order))}
         stack = list(seen)
         best = in_order.get(day, 1)
-        while stack:
+        while stack and best < needed:
             state, left = stack.pop()
             if not any(left):
                 if state[6] is not None and state[6][0] == pair:
@@ -2141,7 +2163,7 @@ def _legacy_row_revisions(
                         seen.add(node)
                         stack.append(node)
             if len(seen) > _LEGACY_SEARCH_STATES:
-                return in_order.get(day, 1)
+                break
         return best
 
     return in_order, any_order
@@ -2283,8 +2305,10 @@ def _build_verified_replay_plan(
     binding_account_by_day: dict[str, dict[str, dict[str, Any]]] = {}
     account_reads: dict[tuple[str, str], list[tuple[float, float]]] = {}
     account_obs_by_day: dict[tuple[str, str], Any] = {}
-    close_reads: dict[tuple[str, str], set[tuple[float, float]]] = {}
+    close_reads: dict[tuple[str, str], set[tuple[float, float]]] = {}  # adopted by the ledger's order
+    stale_closes: dict[tuple[str, str], set[tuple[float, float]]] = {}  # written by the legacy writer only
     close_event_days: set[tuple[str, str]] = set()
+    account_order_by_day: dict[tuple[str, str], list[Any]] = {}  # ledger order of the day's adopted reading
     b_lfc: dict[str, int] = {}
     sim_active_bid: Optional[str] = None
     sim_retired_bids: set[str] = set()
@@ -2411,7 +2435,7 @@ def _build_verified_replay_plan(
                     b_has_idle_val[bid] = True
                     raw_rev = raw_acc.get("ledger_revision")
                     inc_rev = raw_rev if isinstance(raw_rev, int) and not isinstance(raw_rev, bool) else None
-                    new_acc, new_obs, new_rev, _ = _merge_account_facts_state(
+                    new_acc, new_obs, new_rev, accepted = _merge_account_facts_state(
                         b_account.get(bid),
                         b_account_obs.get(bid),
                         b_account_rev.get(bid),
@@ -2429,11 +2453,18 @@ def _build_verified_replay_plan(
                         b_account_rev[bid] = new_rev
                     binding_account_by_day.setdefault(bid, {})[obs_iso] = dict(new_acc)
                     account_reads.setdefault((bid, obs_iso), []).append((init_cash, cash))
+                    # A read behind the ledger's order was still written by the legacy writer, but it
+                    # neither closes a day nor dates its reading.
+                    adopted = accepted and new_obs == _bounded_ladder_text(created_at, _MAX_POLICY_OBSERVED_AT_BYTES)
                     if closes_own_day:
-                        close_reads.setdefault((bid, obs_iso), set()).add((init_cash, cash))
+                        (close_reads if adopted else stale_closes).setdefault((bid, obs_iso), set()).add(
+                            (init_cash, cash)
+                        )
                     prior_at = account_obs_by_day.get((bid, obs_iso))
-                    if prior_at is None or _ts_compare(created_at, prior_at) == 1:
+                    if adopted and (prior_at is None or _ts_compare(created_at, prior_at) == 1):
                         account_obs_by_day[(bid, obs_iso)] = created_at
+                    if adopted:
+                        account_order_by_day[(bid, obs_iso)] = [raw_fc, inc_rev]
             basis_name = "runtime_state_snapshot"
         elif ev_type == "heartbeat":
             raw_meta_lfc = meta.get("ledger_fill_count")
@@ -2466,7 +2497,7 @@ def _build_verified_replay_plan(
                     b_has_idle_val[bid] = True
                     raw_rev = raw_acc.get("ledger_revision")
                     inc_rev = raw_rev if isinstance(raw_rev, int) and not isinstance(raw_rev, bool) else None
-                    new_acc, new_obs, new_rev, _ = _merge_account_facts_state(
+                    new_acc, new_obs, new_rev, accepted = _merge_account_facts_state(
                         b_account.get(bid),
                         b_account_obs.get(bid),
                         b_account_rev.get(bid),
@@ -2484,11 +2515,18 @@ def _build_verified_replay_plan(
                         b_account_rev[bid] = new_rev
                     binding_account_by_day.setdefault(bid, {})[obs_iso] = dict(new_acc)
                     account_reads.setdefault((bid, obs_iso), []).append((init_cash, cash))
+                    # A read behind the ledger's order was still written by the legacy writer, but it
+                    # neither closes a day nor dates its reading.
+                    adopted = accepted and new_obs == _bounded_ladder_text(created_at, _MAX_POLICY_OBSERVED_AT_BYTES)
                     if closes_own_day:
-                        close_reads.setdefault((bid, obs_iso), set()).add((init_cash, cash))
+                        (close_reads if adopted else stale_closes).setdefault((bid, obs_iso), set()).add(
+                            (init_cash, cash)
+                        )
                     prior_at = account_obs_by_day.get((bid, obs_iso))
-                    if prior_at is None or _ts_compare(created_at, prior_at) == 1:
+                    if adopted and (prior_at is None or _ts_compare(created_at, prior_at) == 1):
                         account_obs_by_day[(bid, obs_iso)] = created_at
+                    if adopted:
+                        account_order_by_day[(bid, obs_iso)] = [raw_fc, inc_rev]
             basis_name = "last_valuation_event"
         else:
             continue
@@ -2883,6 +2921,9 @@ def _build_verified_replay_plan(
         "account_reads": account_reads,
         "account_obs_by_day": account_obs_by_day,
         "close_reads": close_reads,
+        "stale_closes": stale_closes,
+        "account_order_by_day": account_order_by_day,
+        "b_account_rev": b_account_rev,
         "close_event_days": close_event_days,
         "legacy_revisions": _legacy_row_revisions(sorted_events),
     }
@@ -2973,6 +3014,10 @@ def _remember_preclose_read(
     day = _taipei_date(created_at)
     observed = _bounded_ladder_text(created_at, _MAX_POLICY_OBSERVED_AT_BYTES)
     fills = facts.get("fill_count") if pair is not None else None
+    revision = facts.get("ledger_revision") if pair is not None else None
+    if not isinstance(revision, int) or isinstance(revision, bool):
+        revision = None
+    order = [fills, revision]
     if (
         pair is None or pair[0] <= 0 or day is None or observed is None
         or not isinstance(fills, int) or isinstance(fills, bool) or fills <= 0
@@ -2983,20 +3028,28 @@ def _remember_preclose_read(
     held = reads.get(day.isoformat())
     confirmed = dict(current.get(PRECLOSE_CONFIRMED_KEY) or {})
     if held is not None and "cash" in held:
-        if _ts_compare(observed, _preclose_read_at(current, day.isoformat())) != 1:
+        held_order = [held.get("fill_count"), held.get("ledger_revision")]
+        if _compare_readings(order, observed, held_order, _preclose_read_at(current, day.isoformat())) != 1:
             return False
         if (held["initial_cash"], held["cash"]) == pair:
             # A newer read of the same value: only its time moves, so an older read cannot pass it.
             confirmed[day.isoformat()] = observed
+            if revision is not None and held.get("ledger_revision") != revision:
+                reads[day.isoformat()] = {**held, "ledger_revision": revision}
+                current[PRECLOSE_READS_KEY] = reads
             current[PRECLOSE_CONFIRMED_KEY] = {d: confirmed[d] for d in sorted(confirmed)[-_MAX_PRECLOSE_READ_DAYS:]}
             return True
     latest = current.get(ACCOUNT_OBSERVED_AT_KEY)
-    if _taipei_date(latest) == day and _ts_compare(observed, latest) == -1:
+    if _taipei_date(latest) == day and _compare_readings(order, observed, current.get(ACCOUNT_ORDER_KEY), latest) == -1:
         return False
     reads[day.isoformat()] = {
         **(held or {}),
         "initial_cash": pair[0], "cash": pair[1], "fill_count": fills, "observed_at": observed,
     }
+    if revision is None:
+        reads[day.isoformat()].pop("ledger_revision", None)
+    else:
+        reads[day.isoformat()]["ledger_revision"] = revision
     current[PRECLOSE_READS_KEY] = {d: reads[d] for d in sorted(reads)[-_MAX_PRECLOSE_READ_DAYS:]}
     if confirmed.pop(day.isoformat(), None) is not None:
         current[PRECLOSE_CONFIRMED_KEY] = confirmed
@@ -3073,15 +3126,6 @@ def _refuse_preclose_closes(
     return changed
 
 
-def _ledger_order_older(order: Sequence[Any], than: Any) -> bool:
-    """True when ``order`` ([fill_count, ledger_revision]) precedes ``than`` in the ledger's own order."""
-    if not isinstance(than, (list, tuple)) or len(than) != 2:
-        return False
-    if order[0] != than[0]:
-        return order[0] < than[0]
-    return order[1] is not None and than[1] is not None and order[1] < than[1]
-
-
 def _account_from_rows(
     rows: Sequence[Mapping[str, Any]], pool_str: str, day_iso: str, bid: Optional[str], fill_count: int
 ) -> tuple[Optional[dict[str, Any]], Any]:
@@ -3143,7 +3187,7 @@ def _judge_stored_measurement(
     in_order, any_order = plan["legacy_revisions"]
     revision = int(row.get("revision") or 1)
     rewrites_explained = revision <= in_order.get(day_iso, 1) or (
-        stored == latest and revision <= any_order(day_iso, stored)
+        stored == latest and revision <= any_order(day_iso, stored, revision)
     )
     closing = plan["close_reads"].get((bid, day_iso)) or ()
     if account_probe:  # ACCOUNT_KEY is not a row: it has no close and no revision
@@ -3156,10 +3200,10 @@ def _judge_stored_measurement(
         # Replacing the stored value needs a read that could have written this row: one after its
         # close, with no more revisions than those reads and policy changes can account for.
         explained = rewrites_explained
-        superseded = stored in closing
+        superseded = stored in closing or stored in (plan["stale_closes"].get((bid, day_iso)) or ())
     else:  # carried forward: only a read that could have closed the source day can have been kept
         explained = rewrites_explained and (bid, source) not in doubted_days
-        superseded = stored in (plan["close_reads"].get((bid, source)) or ())
+        superseded = any(stored in (plan[k].get((bid, source)) or ()) for k in ("close_reads", "stale_closes"))
     if explained and (stored == latest or superseded):
         return latest, True, latest_at, latest[1]
     doubted_days.add((bid, day_iso))
@@ -3603,6 +3647,8 @@ def _reconcile_rows_from_events(
         cur_acc_obs = current.get(ACCOUNT_OBSERVED_AT_KEY)
         cur_fc = cur_acc.get("fill_count") if cur_acc is not None else None
         rep_fc = replay_acc.get("fill_count")
+        rep_rev = plan["b_account_rev"].get(cur_binding)
+        rep_order = [rep_fc, rep_rev]
         skip_account_sync = (
             cur_acc is not None
             and isinstance(cur_fc, int)
@@ -3615,7 +3661,9 @@ def _reconcile_rows_from_events(
                     cur_fc == rep_fc
                     and cur_acc_obs is not None
                     and replay_acc_obs is not None
-                    and _ts_compare(cur_acc_obs, replay_acc_obs) == 1
+                    and _compare_readings(
+                        current.get(ACCOUNT_ORDER_KEY), cur_acc_obs, rep_order, replay_acc_obs
+                    ) == 1
                 )
             )
         )
@@ -3645,6 +3693,9 @@ def _reconcile_rows_from_events(
             if replay_acc_obs is not None and current.get(ACCOUNT_OBSERVED_AT_KEY) != replay_acc_obs:
                 current[ACCOUNT_OBSERVED_AT_KEY] = replay_acc_obs
                 changed = True
+            if rep_rev is not None and current.get(ACCOUNT_ORDER_KEY) != rep_order:
+                current[ACCOUNT_ORDER_KEY] = rep_order
+                changed = True
         if not proven and not current.get(ACCOUNT_UNVERIFIED_KEY):
             current[ACCOUNT_UNVERIFIED_KEY] = True
             bound = _bounded_ladder_text(
@@ -3657,11 +3708,31 @@ def _reconcile_rows_from_events(
             meta = ev.get("metadata") if isinstance(ev.get("metadata"), Mapping) else {}
             bid = str(ev.get("binding_id") or meta.get("runtime_binding_id") or "").strip()
             if bid == cur_binding and ev.get("event_type") in ("runtime_state_snapshot", "heartbeat"):
-                if _remember_preclose_read(current, ev.get("created_at"), meta.get("account_facts"), holidays):
+                facts = meta.get("account_facts")
+                if _remember_preclose_read(current, ev.get("created_at"), facts, holidays):
                     changed = True
 
     # The same verdict as live projection, for retired bindings too (their reads are not kept in state).
     judged_rows = [dict(r) for r in current.get(ROWS_KEY) or []]
+    # A row showing an adopted reading keeps that reading's ledger order, so a redelivered read
+    # behind it cannot pass as newer on time alone.
+    for row in judged_rows:
+        bid, day_iso = str(row.get("_runtime_binding_id") or ""), str(row.get("as_of") or "")
+        acc_days = binding_account_by_day.get(bid) or {}
+        source = max((d for d in acc_days if d <= day_iso), default=None)
+        order = plan["account_order_by_day"].get((bid, source))
+        if (
+            order is not None
+            and order[1] is not None
+            and row.get("_measurement_order") is None
+            and str(row.get("pool_id") or "").strip() == pool_str
+            and int(row.get("_rank", 0)) == 1
+            and row.get("equity_basis") == "flat_cash_ledger"
+            and _account_pair(row) == _account_pair(acc_days[source])
+        ):
+            row["_measurement_order"] = list(order)
+            current[ROWS_KEY] = judged_rows
+            changed = True
     refused = _refuse_preclose_closes(current, judged_rows, pool_str, holidays)
     for row in judged_rows:
         key = (str(row.get("_runtime_binding_id") or ""), str(row.get("as_of") or ""))
@@ -5173,12 +5244,17 @@ def _apply_event(current, event, *, observation, metadata) -> None:
                 prev_fc = prev_acc.get("fill_count") if prev_acc is not None else None
                 prev_obs_at = current.get(ACCOUNT_OBSERVED_AT_KEY)
                 prev_rev: Optional[int] = None
+                kept_order = current.get(ACCOUNT_ORDER_KEY)
+                if isinstance(kept_order, list) and len(kept_order) == 2 and kept_order[0] == prev_fc:
+                    prev_rev = kept_order[1]
                 ledger_book = current.get("ledger_book")
-                if isinstance(ledger_book, Mapping) and prev_fc is not None:
+                if prev_rev is None and isinstance(ledger_book, Mapping) and prev_fc is not None:
                     lb_facts = ledger_book.get("account_facts")
                     if isinstance(lb_facts, Mapping) and lb_facts.get("fill_count") == prev_fc:
                         lb_rev = ledger_book.get("revision")
-                        if isinstance(lb_rev, int) and not isinstance(lb_rev, bool):
+                        # The book may already hold this very event; that says nothing about the previous one.
+                        own_book = ledger_book.get("event_time") == event.get("created_at") and lb_rev == inc_rev
+                        if isinstance(lb_rev, int) and not isinstance(lb_rev, bool) and not own_book:
                             prev_rev = lb_rev
                         if prev_obs_at is None:
                             prev_obs_at = ledger_book.get("event_time")
@@ -5217,7 +5293,7 @@ def _apply_event(current, event, *, observation, metadata) -> None:
             policy_accepted = _store_policy(current, raw_policy, basis_name, event.get("created_at"))
 
     preclose_read = event_acc is not None and not out_of_order and bool(pool_id) and event_acc["fill_count"] > 0 and _remember_preclose_read(
-        current, event.get("created_at"), event_acc, holidays
+        current, event.get("created_at"), {**event_acc, "ledger_revision": event_order[1]}, holidays
     )
 
     retire_unlabelled = bool(current.get("_retired_binding_ids"))
@@ -5486,12 +5562,19 @@ def _apply_event(current, event, *, observation, metadata) -> None:
                     # A pre-close read newer than the chosen one is this close's reading, even when
                     # a later day's read has since replaced it in ACCOUNT_KEY.
                     read = held[held_day]
+                    read_order = [read["fill_count"], read.get("ledger_revision")]
+                    chosen_order = (
+                        current.get(ACCOUNT_ORDER_KEY) if usable_acc is account
+                        else acc_order or (usable_acc or {}).get("_order")
+                    )
                     if usable_acc is None or (
                         read["fill_count"] >= usable_acc.get("fill_count", 0)
-                        and _ts_compare(_preclose_read_at(current, held_day), acc_meas_obs) == 1
+                        and _compare_readings(
+                            read_order, _preclose_read_at(current, held_day), chosen_order, acc_meas_obs
+                        ) == 1
                     ):
                         usable_acc = {k: read[k] for k in ("initial_cash", "cash", "fill_count")}
-                        acc_order = None
+                        acc_order = read_order if read_order[1] is not None else None
                         acc_meas_obs = _preclose_read_at(current, held_day)
                 if usable_val is not None or usable_acc is not None:
                     cand: dict[str, Any] = dict(usable_val or {})
@@ -5668,7 +5751,7 @@ def _apply_event(current, event, *, observation, metadata) -> None:
                     isinstance(r_day, str)
                     and (r_day > acc_as_of or ((preclose_read or own_close) and r_day == acc_as_of))
                     and r_mobs is not None
-                    and _ts_compare(r_mobs, ev_mobs) == -1
+                    and _compare_readings(event_order, ev_mobs, r.get("_measurement_order"), r_mobs) == 1
                     # A reading the ledger has moved past replaces only one it can be ordered after.
                     and (
                         account_is_event

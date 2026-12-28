@@ -7419,3 +7419,101 @@ def test_round20_legacy_revision_model_matches_the_frozen_writer(tmp_path, seed)
 
     _walk(json.loads(path.read_text()))
     assert prs._legacy_row_revisions(seq)[0].get(days[1].isoformat()) == (max(persisted) if persisted else None)
+
+
+def _r21_read(rt, day, hour, cash, key, minute="00", rev_of=None, rev_shift=0, fills=1):
+    ev = _r12_idle(rt, 1, day, hour, cash, event_id=f"{rt}-{key}")
+    ev["created_at"] = f"{day}T{hour}:{minute}:00Z"
+    facts = ev["metadata"]["account_facts"]
+    if rev_of is not None:
+        facts["ledger_revision"] = rev_of["metadata"]["account_facts"]["ledger_revision"] + rev_shift
+    facts["fill_count"] = fills
+    return ev
+
+
+def _r21_redeliver(path, rt, events):
+    store = RuntimeSummaryProjectionStore(path=str(path))
+    for ev in _r8_reader_events(events):
+        store.project_event(copy.deepcopy(ev))
+    served = store.get(rt, tenant_id="tenant-dev")
+    store.close()
+    return served
+
+
+@pytest.mark.parametrize("carry", ["snapshots", "heartbeat"])
+@pytest.mark.parametrize("later,behind", [(100000.0, "revision"), (93500.0, "revision"), (100000.0, "fill_count")])
+def test_round21_read_behind_never_closes_a_preclose_day(tmp_path, monkeypatch, later, behind, carry):
+    """R21 finding 1: the legacy writer took the 06Z read, the ledger refuses it, so d1 stays refused."""
+    days = _trading_days_from(date(2026, 12, 8), 20)
+    rt = f"rt-r21f1-{int(later)}-{behind}-{carry}"
+    fills = 2 if behind == "fill_count" else 1
+    first = _r21_read(rt, days[1], "04", 93500.0, "a", fills=fills)
+    stale = _r21_read(rt, days[1], "06", later, "b", rev_of=first,
+                      rev_shift=-1 if behind == "revision" else 0)
+    rest = _r16_days(rt, days, 2, 100000.0)
+    for ev in rest:
+        ev["metadata"]["account_facts"]["fill_count"] = fills
+    if carry == "heartbeat":
+        rest = [_r11_plain_hb(rt, days[2], "06", f"{rt}-d2"), *rest[1:]]
+    seq = [_r12_idle(rt, 0, days[0]), first, stale, *rest]
+    fresh = _r12_fresh(tmp_path, seq, rt)
+    path, upgraded = _r12_upgrade_twice(tmp_path, seq, rt)
+    for served in (fresh, upgraded, _r21_redeliver(path, rt, [first, stale])):
+        assert _r18_row(served, days[1])["drawdown_utilisation"] is None
+        if carry == "heartbeat":
+            assert _r18_row(served, days[2])["drawdown_utilisation"] is None
+        assert _r15_health(served)["status"] == "unknown"
+    _r19_probes(monkeypatch, fresh, upgraded, days[-1], "failed", 1)
+
+
+@pytest.mark.parametrize("order", ["BC", "CB", "CBJ", "CJB"])
+@pytest.mark.parametrize("kind", ["earlier", "preclose", "same_time", "fill_count"])
+@pytest.mark.parametrize("odd,base", _R16_DIRECTIONS)
+def test_round21_ledger_order_outranks_time_in_every_delivery_order(tmp_path, odd, base, kind, order):
+    """R21 finding 2: B is newer in the ledger than C although C is not earlier in time."""
+    if kind == "preclose" and order == "CJB":
+        pytest.skip("covered by the same-day orders")
+    days = _trading_days_from(date(2026, 12, 8), 20)
+    rt = f"rt-r21f2-{int(odd)}-{kind}-{order}"
+    hours = {"earlier": ("06", "07"), "preclose": ("04", "06"),
+             "same_time": ("06", "06"), "fill_count": ("06", "07")}[kind]
+    fills = 2 if kind == "fill_count" else 1
+    b = _r21_read(rt, days[1], hours[0], odd, "b", fills=fills)
+    c = _r21_read(rt, days[1], hours[1], base, "c", rev_of=b, rev_shift=0 if kind == "fill_count" else -1)
+    j = _r11_plain_hb(rt, days[2], "06", f"{rt}-d2")
+    by_name = {"B": b, "C": c, "J": j}
+    seq = [_r12_idle(rt, 0, days[0], cash=base), *[by_name[k] for k in order]]
+    for i, day in enumerate(days[3 if "J" in order else 2:], start=3 if "J" in order else 2):
+        ev = _r12_idle(rt, i, day, cash=base)
+        ev["metadata"]["account_facts"]["fill_count"] = fills
+        seq.append(ev)
+    fresh = _r12_fresh(tmp_path, seq, rt)
+    path, upgraded = _r12_upgrade_twice(tmp_path, seq, rt)
+    for served in (fresh, upgraded, _r21_redeliver(path, rt, [c, b])):
+        row = _r18_row(served, days[1])
+        assert row["equity"] == odd
+        if kind == "preclose":
+            assert row["drawdown_utilisation"] is None
+        if "J" in order:
+            assert _r18_row(served, days[2])["equity"] == odd
+
+
+def test_round21_bounded_search_keeps_the_revision_it_proved(tmp_path, monkeypatch):
+    """R21 finding 3: exceeding the search bound must not discard the order already found."""
+    days = _trading_days_from(date(2026, 12, 8), 20)
+    rt = "rt-r21f3"
+    amounts = [100000.0, 100000.0, 93500.0, 93500.0, 94000.0, 94500.0,
+               95000.0, 95500.0, 96000.0, 96500.0, 97000.0, 97500.0]
+    reads = []
+    for n, cash in enumerate(amounts):
+        ev = _r21_read(rt, days[1], "06", cash, f"r{n}", minute=f"{n:02d}")
+        ev["metadata"]["account_facts"]["ledger_revision"] += n
+        reads.append(ev)
+    order = [0, 2, 1, *range(3, 12)]
+    seq = [_r12_idle(rt, 0, days[0]), *[reads[i] for i in order], *_r16_days(rt, days, 2, 100000.0)]
+    fresh = _r12_fresh(tmp_path, seq, rt)
+    path, upgraded = _r12_upgrade_twice(tmp_path, seq, rt)
+    for served in (upgraded, _r21_redeliver(path, rt, reads)):
+        assert _r13_measurements(served) == _r13_measurements(fresh)
+        assert _r15_health(served) == _r15_health(fresh)
+    _r19_probes(monkeypatch, fresh, upgraded, days[-1], "passed", 0)
