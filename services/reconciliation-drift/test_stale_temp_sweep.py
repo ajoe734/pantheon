@@ -1145,7 +1145,7 @@ def test_drift_short_reads_and_premature_eof_across_startup_and_pg(tmp_path):
 
         return _hook
 
-    def _build_pair(case_name: str, body_len: int):
+    def _build_pair(case_name: str, body_len: int, temp_name: str = "drift_evaluations.json.tmp"):
         case_dir = tmp_path / case_name / "reconciliation-drift"
         case_dir.mkdir(parents=True)
         seed = store_mod.ReconciliationDriftStore(case_dir, _sweep_on_init=False)
@@ -1154,30 +1154,43 @@ def test_drift_short_reads_and_premature_eof_across_startup_and_pg(tmp_path):
         seed.evaluations_path.unlink()
         seed.put_evaluation({"evaluation_id": "e1"})
         os.utime(seed.evaluations_path, ns=(real_ns, real_ns))
-        cand = case_dir / "drift_evaluations.json.tmp"
+        cand = case_dir / temp_name
         cand.write_bytes(temp_bytes)
         os.utime(cand, ns=(old_ns, old_ns))
         (case_dir / ".drift_evaluations.json.lock").touch()
         return case_dir, seed.evaluations_path, cand, temp_bytes
 
-    # 1. Exact ~276 B and >4096 B differing drift temps across JSON startup sweep.
-    for case_name, body_len, mode in (
-        ("small_first_128", 200, "first_128"),
-        ("small_repeat_128", 200, "repeat_128"),
-        ("small_eof", 200, "eof_first"),
-        ("large_tail_128", 5000, "tail_128"),
-        ("large_repeat_128", 5000, "repeat_128"),
-        ("large_eof", 5000, "eof_first"),
-    ):
-        case_dir, _target, cand, temp_bytes = _build_pair(case_name, body_len)
-        if body_len == 200:
-            assert len(temp_bytes) == 276
-        else:
-            assert len(temp_bytes) > 4096
-        hooks = {_id(cand): mode}
-        with patch("os.read", side_effect=_make_hook(hooks)):
-            store_mod.ReconciliationDriftStore(case_dir)
-        assert cand.exists() and cand.read_bytes() == temp_bytes
+    from scripts.measure_hosted_storage import sweep_local_temp
+
+    # 1. Exact ~276 B and >4096 B differing drift temps across sweep_local_temp dry-run/apply
+    #    (both primary and dotless fallback slots) and JSON startup sweep.
+    for temp_name in ("drift_evaluations.json.tmp", "drift_evaluations.json.fallback.tmp"):
+        prefix = "fb_" if "fallback" in temp_name else ""
+        for case_name, body_len, mode in (
+            ("small_first_128", 200, "first_128"),
+            ("small_repeat_128", 200, "repeat_128"),
+            ("small_eof", 200, "eof_first"),
+            ("large_tail_128", 5000, "tail_128"),
+            ("large_repeat_128", 5000, "repeat_128"),
+            ("large_eof", 5000, "eof_first"),
+        ):
+            case_dir, target, cand, temp_bytes = _build_pair(
+                f"{prefix}{case_name}", body_len, temp_name=temp_name
+            )
+            if body_len == 200:
+                assert len(temp_bytes) == 276
+            else:
+                assert len(temp_bytes) > 4096
+            hooks = {_id(cand): mode}
+            with patch("os.read", side_effect=_make_hook(hooks)):
+                assert sweep_local_temp(target, cand.name, apply=False) == "possible_recovery"
+                assert cand.read_bytes() == temp_bytes
+            with patch("os.read", side_effect=_make_hook(hooks)):
+                assert sweep_local_temp(target, cand.name, apply=True) == "possible_recovery"
+                assert cand.read_bytes() == temp_bytes
+            with patch("os.read", side_effect=_make_hook(hooks)):
+                store_mod.ReconciliationDriftStore(case_dir)
+            assert cand.exists() and cand.read_bytes() == temp_bytes
 
     # 2. Postgres startup sweep must also preserve differing temp under first-read 128 B cap
     #    and premature EOF (mock owner store with only e1).
@@ -1213,49 +1226,64 @@ def test_drift_short_reads_and_premature_eof_across_startup_and_pg(tmp_path):
         assert cand.exists() and cand.read_bytes() == temp_bytes
 
     # 3. Byte-identical 48h temp reclaimed under asymmetric short reads, kept on premature EOF.
-    ident_dir = tmp_path / "ident" / "reconciliation-drift"
-    ident_dir.mkdir(parents=True)
-    ident_target = ident_dir / "drift_evaluations.json"
-    ident_payload = json.dumps({"e1": {"evaluation_id": "e1", "body": "m" * 5000}}).encode("utf-8")
-    ident_target.write_bytes(ident_payload)
-    ident_cand = ident_dir / "drift_evaluations.json.tmp"
-    ident_cand.write_bytes(ident_payload)
-    (ident_dir / ".drift_evaluations.json.lock").touch()
-    os.utime(ident_target, ns=(real_ns, real_ns))
-    os.utime(ident_cand, ns=(old_ns, old_ns))
+    for idx, ident_name in enumerate(("drift_evaluations.json.tmp", "drift_evaluations.json.fallback.tmp")):
+        ident_dir = tmp_path / f"ident_{idx}" / "reconciliation-drift"
+        ident_dir.mkdir(parents=True)
+        ident_target = ident_dir / "drift_evaluations.json"
+        ident_payload = json.dumps({"e1": {"evaluation_id": "e1", "body": "m" * 5000}}).encode("utf-8")
+        ident_target.write_bytes(ident_payload)
+        ident_cand = ident_dir / ident_name
+        ident_cand.write_bytes(ident_payload)
+        (ident_dir / ".drift_evaluations.json.lock").touch()
+        os.utime(ident_target, ns=(real_ns, real_ns))
+        os.utime(ident_cand, ns=(old_ns, old_ns))
 
-    with patch(
-        "os.read",
-        side_effect=_make_hook({_id(ident_cand): "eof_first"}),
-    ):
-        store_mod.ReconciliationDriftStore(ident_dir)
-    assert ident_cand.exists()
+        with patch(
+            "os.read",
+            side_effect=_make_hook({_id(ident_cand): "eof_first"}),
+        ):
+            assert sweep_local_temp(ident_target, ident_cand.name, apply=True) == "possible_recovery"
+        assert ident_cand.exists()
+        with patch(
+            "os.read",
+            side_effect=_make_hook({_id(ident_cand): "eof_first"}),
+        ):
+            store_mod.ReconciliationDriftStore(ident_dir)
+        assert ident_cand.exists()
 
-    with patch(
-        "os.read",
-        side_effect=_make_hook(
-            {_id(ident_cand): "repeat_128", _id(ident_target): "repeat_77"}
-        ),
-    ):
-        store_mod.ReconciliationDriftStore(ident_dir)
-    assert not ident_cand.exists()
+        with patch(
+            "os.read",
+            side_effect=_make_hook(
+                {_id(ident_cand): "repeat_128", _id(ident_target): "repeat_77"}
+            ),
+        ):
+            assert sweep_local_temp(ident_target, ident_cand.name, apply=False) == "eligible"
+        with patch(
+            "os.read",
+            side_effect=_make_hook(
+                {_id(ident_cand): "repeat_128", _id(ident_target): "repeat_77"}
+            ),
+        ):
+            assert sweep_local_temp(ident_target, ident_cand.name, apply=True) == "removed"
+        assert not ident_cand.exists()
 
     # 4. Genuinely truncated 48h temp is still reclaimed even under repeated short reads.
-    trunc_dir = tmp_path / "trunc" / "reconciliation-drift"
-    trunc_dir.mkdir(parents=True)
-    trunc_target = trunc_dir / "drift_evaluations.json"
-    trunc_target.write_bytes(b'{"e1":{"evaluation_id":"e1"}}\n')
-    trunc_cand = trunc_dir / "drift_evaluations.json.tmp"
-    trunc_cand.write_bytes(b'{"e2":{"body":"' + b"q" * 200)
-    (trunc_dir / ".drift_evaluations.json.lock").touch()
-    os.utime(trunc_target, ns=(real_ns, real_ns))
-    os.utime(trunc_cand, ns=(old_ns, old_ns))
-    with patch("os.read", side_effect=_make_hook({_id(trunc_cand): "repeat_128"})):
-        store_mod.ReconciliationDriftStore(trunc_dir)
-    assert not trunc_cand.exists()
+    for idx, trunc_name in enumerate(("drift_evaluations.json.tmp", "drift_evaluations.json.fallback.tmp")):
+        trunc_dir = tmp_path / f"trunc_{idx}" / "reconciliation-drift"
+        trunc_dir.mkdir(parents=True)
+        trunc_target = trunc_dir / "drift_evaluations.json"
+        trunc_target.write_bytes(b'{"e1":{"evaluation_id":"e1"}}\n')
+        trunc_cand = trunc_dir / trunc_name
+        trunc_cand.write_bytes(b'{"e2":{"body":"' + b"q" * 200)
+        (trunc_dir / ".drift_evaluations.json.lock").touch()
+        os.utime(trunc_target, ns=(real_ns, real_ns))
+        os.utime(trunc_cand, ns=(old_ns, old_ns))
+        with patch("os.read", side_effect=_make_hook({_id(trunc_cand): "repeat_128"})):
+            assert sweep_local_temp(trunc_target, trunc_cand.name, apply=True) == "removed"
+        assert not trunc_cand.exists()
 
 
-def test_reconciliation_drift_dotless_fallback_names_recognized_by_store_and_rejected_by_legacy_measure(
+def test_reconciliation_drift_dotless_fallback_names_aligned_across_store_and_measure(
     tmp_path,
 ):
     import re
@@ -1315,14 +1343,33 @@ def test_reconciliation_drift_dotless_fallback_names_recognized_by_store_and_rej
             assert extract_stale_temp_target(slot_name, all_stores_re) == name
             assert TEMP_RE.search(f"/data/runtime/reconciliation-drift/{slot_name}") is not None
 
-            # Legacy sweep_local_temp must refuse both valid-differing and corrupt dotless fallbacks.
+            # Aligned sweep_local_temp enforces age and content checks on dotless fallback slots.
             cand = case_dir / slot_name
-            for payload in (diff_payload, corrupt_payload):
-                cand.write_text(payload, encoding="utf-8")
-                os.utime(cand, ns=(old_ns, old_ns))
-                assert sweep_local_temp(target, slot_name, apply=False) == "unknown_sibling"
-                assert sweep_local_temp(target, slot_name, apply=True) == "unknown_sibling"
-                assert cand.read_text(encoding="utf-8") == payload
+            cand.write_text(corrupt_payload, encoding="utf-8")
+            os.utime(cand, ns=(recent_ns, recent_ns))
+            assert sweep_local_temp(target, slot_name, apply=False) == "recent"
+            assert sweep_local_temp(target, slot_name, apply=True) == "recent"
+            assert cand.read_text(encoding="utf-8") == corrupt_payload
+
+            cand.write_text(diff_payload, encoding="utf-8")
+            os.utime(cand, ns=(old_ns, old_ns))
+            assert sweep_local_temp(target, slot_name, apply=False) == "possible_recovery"
+            assert sweep_local_temp(target, slot_name, apply=True) == "possible_recovery"
+            assert cand.read_text(encoding="utf-8") == diff_payload
+
+            cand.write_text(corrupt_payload, encoding="utf-8")
+            os.utime(cand, ns=(old_ns, old_ns))
+            assert sweep_local_temp(target, slot_name, apply=False) == "eligible"
+            assert cand.read_text(encoding="utf-8") == corrupt_payload
+            assert sweep_local_temp(target, slot_name, apply=True) == "removed"
+            assert not cand.exists()
+
+            cand.write_text(base_payload, encoding="utf-8")
+            os.utime(cand, ns=(old_ns, old_ns))
+            assert sweep_local_temp(target, slot_name, apply=False) == "eligible"
+            assert cand.read_text(encoding="utf-8") == base_payload
+            assert sweep_local_temp(target, slot_name, apply=True) == "removed"
+            assert not cand.exists()
 
             # JSON store sweep: keeps fresh and >24h valid-differing; reclaims >24h corrupt & identical.
             json_store = store_mod.ReconciliationDriftStore(case_dir, _sweep_on_init=False)
@@ -1381,6 +1428,295 @@ def test_reconciliation_drift_dotless_fallback_names_recognized_by_store_and_rej
             os.utime(cand, ns=(old_ns, old_ns))
             assert pg_store.sweep_stale_temps(now_ns=now_ns) == [cand]
             assert not cand.exists()
+
+    # Non-store dotless fallback and arbitrary dotless 8-char suffix remain rejected.
+    neg_dir = tmp_path / "negative_dotless" / "reconciliation-drift"
+    neg_dir.mkdir(parents=True)
+    for target_name, bad_sibling in (
+        ("consumer-worker-state.json", "consumer-worker-state.json.fallback.tmp"),
+        ("drift_evaluations.json", "drift_evaluations.json.ab12_c34.tmp"),
+    ):
+        neg_target = neg_dir / target_name
+        neg_target.write_text('{"k1":{"id":"k1"}}\n', encoding="utf-8")
+        (neg_dir / f".{target_name}.lock").touch()
+        neg_cand = neg_dir / bad_sibling
+        neg_cand.write_text('{"k1":{"id":', encoding="utf-8")
+        os.utime(neg_target, ns=(recent_ns, recent_ns))
+        os.utime(neg_cand, ns=(old_ns, old_ns))
+        assert sweep_local_temp(neg_target, bad_sibling, apply=False) == "unknown_sibling"
+        assert sweep_local_temp(neg_target, bad_sibling, apply=True) == "unknown_sibling"
+        assert neg_cand.read_text(encoding="utf-8") == '{"k1":{"id":'
+
+
+def test_sweep_local_temp_preserves_differing_and_unverifiable_drift_slots_across_all_four_names(
+    tmp_path,
+):
+    import fcntl
+    import subprocess
+    import time
+    from scripts.measure_hosted_storage import sweep_local_temp
+
+    now_ns = time.time_ns()
+    hour_ns = 3600 * 10**9
+    store_file = SERVICE_DIR / "store.py"
+    slot_names = (
+        "drift_evaluations.json.tmp",
+        ".drift_evaluations.json.tmp",
+        "drift_evaluations.json.fallback.tmp",
+        "drift_evaluations.json.fallbk02.tmp",
+    )
+
+    def _crash_before_replace(case_dir: Path, eval_id: str) -> None:
+        script = (
+            "import importlib.util, os, sys\n"
+            "for entry in (sys.argv[1], sys.argv[2]):\n"
+            "    if entry not in sys.path:\n"
+            "        sys.path.insert(0, entry)\n"
+            "spec = importlib.util.spec_from_file_location('rd_child_local', sys.argv[3])\n"
+            "mod = importlib.util.module_from_spec(spec)\n"
+            "sys.modules[spec.name] = mod\n"
+            "spec.loader.exec_module(mod)\n"
+            "mod.os.replace = lambda _src, _dst: os._exit(99)\n"
+            "s = mod.ReconciliationDriftStore(sys.argv[4])\n"
+            "s.put_evaluation({'evaluation_id': sys.argv[5]})\n"
+        )
+        proc = subprocess.run(
+            [
+                sys.executable,
+                "-c",
+                script,
+                str(SERVICE_DIR),
+                str(REPO_ROOT),
+                str(store_file),
+                str(case_dir),
+                eval_id,
+            ],
+            capture_output=True,
+            text=True,
+            timeout=15,
+            check=False,
+        )
+        assert proc.returncode == 99, (proc.returncode, proc.stdout, proc.stderr)
+
+    # 1. Exact repro across all 4 dotless-aligned slots:
+    #    put e0, crash before replace adding e1..eN, age selected slot 48h,
+    #    write e5 via a free slot (for slot 4, first make slot 1 an aged identical copy).
+    #    Store sweep keeps differing {e0, eN}; sweep_local_temp dry-run AND apply must also keep it.
+    for idx, selected_name in enumerate(slot_names, start=1):
+        case_dir = tmp_path / f"slot_{idx}" / "reconciliation-drift"
+        case_dir.mkdir(parents=True)
+        store = store_mod.ReconciliationDriftStore(case_dir)
+        target = store.evaluations_path
+        store.put_evaluation({"evaluation_id": "e0"})
+        for crash_i in range(1, idx + 1):
+            _crash_before_replace(case_dir, f"e{crash_i}")
+        selected = case_dir / selected_name
+        assert selected.is_file()
+        expected_ids = {"e0", f"e{idx}"}
+        raw_selected = selected.read_bytes()
+        assert set(json.loads(raw_selected.decode("utf-8"))) == expected_ids
+
+        # Age selected temp to 48h; for slot 4 make slot 1 an aged byte-identical copy so e5 has a free slot.
+        aged_mtime_ns = now_ns - 48 * hour_ns
+        if idx == 4:
+            slot1 = case_dir / slot_names[0]
+            slot1.write_bytes(target.read_bytes())
+            os.utime(slot1, ns=(aged_mtime_ns, aged_mtime_ns))
+        os.utime(selected, ns=(aged_mtime_ns, aged_mtime_ns))
+
+        store.put_evaluation({"evaluation_id": "e5"})
+        assert set(json.loads(target.read_text(encoding="utf-8"))) == {"e0", "e5"}
+        assert selected.lstat().st_mtime_ns < target.lstat().st_mtime_ns
+
+        assert selected not in store.sweep_stale_temps(now_ns=now_ns)
+        assert sweep_local_temp(target, selected_name, apply=False) == "possible_recovery"
+        assert selected.read_bytes() == raw_selected
+        assert sweep_local_temp(target, selected_name, apply=True) == "possible_recovery"
+        assert selected.read_bytes() == raw_selected
+        assert set(json.loads(target.read_text(encoding="utf-8"))) == {"e0", "e5"}
+
+    # 2. Concatenated maps, unverifiable data, safe removals, and preserved gates across all 4 slots
+    #    (plus legacy 8-char and 32-hex siblings).
+    check_names = (
+        *slot_names,
+        ".drift_evaluations.json.ab12_c34.tmp",
+        f".drift_evaluations.json.{HEX}.tmp",
+    )
+    deep_json = ("[" * 260) + ("]" * 260)
+    deep_payload = ('{"e0":' + deep_json + "}").encode("utf-8")
+    lone_surrogate = b'{"e0":{"v":"\\ud800"}}'
+    concat_diff = b'{"e0":{"evaluation_id":"e0"}}\n{"e9":{"evaluation_id":"e9"}}\n'
+    concat_same = b'{"e0":{"evaluation_id":"e0"}}\n{"e5":{"evaluation_id":"e5"}}\n'
+    trunc_single = b'{"e0":{"evaluation_id":"e0"'
+    trunc_second = b'{"e0":{"evaluation_id":"e0"}}\n{"e1":'
+
+    for name in check_names:
+        case_dir = tmp_path / ("gates_" + name.replace(".", "_")) / "reconciliation-drift"
+        case_dir.mkdir(parents=True)
+        store = store_mod.ReconciliationDriftStore(case_dir)
+        target = store.evaluations_path
+        target.write_bytes(concat_same)
+        lock_path = case_dir / ".drift_evaluations.json.lock"
+        lock_path.touch()
+        temp = case_dir / name
+
+        def _age_temp(hours_ago: int, real_hours_ago: int = 1) -> None:
+            os.utime(target, ns=(now_ns - real_hours_ago * hour_ns, now_ns - real_hours_ago * hour_ns))
+            os.utime(temp, ns=(now_ns - hours_ago * hour_ns, now_ns - hours_ago * hour_ns))
+
+        # Differing concatenated map & unverifiable content must be rejected in dry-run AND apply
+        for payload in (concat_diff, lone_surrogate, deep_payload):
+            temp.write_bytes(payload)
+            _age_temp(48)
+            assert sweep_local_temp(target, name, apply=False) == "possible_recovery"
+            assert temp.read_bytes() == payload
+            assert sweep_local_temp(target, name, apply=True) == "possible_recovery"
+            assert temp.read_bytes() == payload
+
+        # Unreadable candidate (non-root only) fails closed and stays intact
+        if os.geteuid() != 0:
+            temp.write_bytes(trunc_single)
+            _age_temp(48)
+            temp.chmod(0o000)
+            try:
+                assert sweep_local_temp(target, name, apply=False) == "possible_recovery"
+                assert sweep_local_temp(target, name, apply=True) == "busy_or_unavailable"
+                assert temp.exists()
+            finally:
+                temp.chmod(0o644)
+
+        # Preserved age, mtime, lock, and identity gates even for corrupt/identical payloads
+        temp.write_bytes(trunc_single)
+        _age_temp(1, real_hours_ago=0)
+        assert sweep_local_temp(target, name, apply=False) == "recent"
+        assert sweep_local_temp(target, name, apply=True) == "recent"
+
+        _age_temp(48, real_hours_ago=72)
+        assert sweep_local_temp(target, name, apply=False) == "possible_recovery"
+        assert sweep_local_temp(target, name, apply=True) == "possible_recovery"
+
+        _age_temp(48, real_hours_ago=1)
+        with lock_path.open("r+b") as lock_fh:
+            fcntl.flock(lock_fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            assert sweep_local_temp(target, name, apply=False) == "busy_or_unavailable"
+            assert sweep_local_temp(target, name, apply=True) == "busy_or_unavailable"
+
+        with temp.open("rb") as temp_fh:
+            fcntl.flock(temp_fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            assert sweep_local_temp(target, name, apply=True) == "busy_or_unavailable"
+
+        hardlink = case_dir / "hardlink.keep"
+        os.link(temp, hardlink)
+        try:
+            assert sweep_local_temp(target, name, apply=False) == "unsafe_identity"
+            assert sweep_local_temp(target, name, apply=True) == "unsafe_identity"
+        finally:
+            hardlink.unlink()
+
+        target.write_bytes(b"")
+        _age_temp(48, real_hours_ago=1)
+        assert sweep_local_temp(target, name, apply=False) == "unsafe_identity"
+        assert sweep_local_temp(target, name, apply=True) == "unsafe_identity"
+        target.write_bytes(concat_same)
+
+        temp.unlink()
+        temp.symlink_to(target)
+        assert sweep_local_temp(target, name, apply=False) == "unsafe_identity"
+        assert sweep_local_temp(target, name, apply=True) == "unsafe_identity"
+        temp.unlink()
+
+        # Safe removals: 48h truncated single/concat and 48h byte-identical single/concat
+        single_bytes = b'{"e0":{"evaluation_id":"e0"}}\n'
+        for target_bytes, temp_bytes in (
+            (single_bytes, trunc_single),
+            (single_bytes, trunc_second),
+            (single_bytes, single_bytes),
+            (concat_same, concat_same),
+        ):
+            target.write_bytes(target_bytes)
+            temp.write_bytes(temp_bytes)
+            _age_temp(48, real_hours_ago=1)
+            assert sweep_local_temp(target, name, apply=False) == "eligible"
+            assert temp.read_bytes() == temp_bytes
+            assert sweep_local_temp(target, name, apply=True) == "removed"
+            assert not temp.exists()
+            assert target.read_bytes() == target_bytes
+
+    # 3. Single-object drift state (consumer-worker-state.json): differing kept, corrupt/identical removed
+    cs_dir = tmp_path / "consumer_case" / "reconciliation-drift"
+    cs_dir.mkdir(parents=True)
+    cs_target = cs_dir / "consumer-worker-state.json"
+    cs_lock = cs_dir / ".consumer-worker-state.json.lock"
+    cs_target.write_bytes(b'{"cursor":10}\n')
+    cs_lock.touch()
+    cs_temp = cs_dir / ".consumer-worker-state.json.gdh71twj.tmp"
+    cs_temp.write_bytes(b'{"cursor":11}\n')
+    os.utime(cs_target, ns=(now_ns - 1 * hour_ns, now_ns - 1 * hour_ns))
+    os.utime(cs_temp, ns=(now_ns - 48 * hour_ns, now_ns - 48 * hour_ns))
+    assert sweep_local_temp(cs_target, cs_temp.name, apply=False) == "possible_recovery"
+    assert sweep_local_temp(cs_target, cs_temp.name, apply=True) == "possible_recovery"
+    assert cs_temp.read_bytes() == b'{"cursor":11}\n'
+
+    cs_temp.write_bytes(b'{"cursor":10}\n{"extra":1}\n')
+    os.utime(cs_temp, ns=(now_ns - 48 * hour_ns, now_ns - 48 * hour_ns))
+    assert sweep_local_temp(cs_target, cs_temp.name, apply=False) == "eligible"
+    assert sweep_local_temp(cs_target, cs_temp.name, apply=True) == "removed"
+
+    cs_temp.write_bytes(cs_target.read_bytes())
+    os.utime(cs_temp, ns=(now_ns - 48 * hour_ns, now_ns - 48 * hour_ns))
+    assert sweep_local_temp(cs_target, cs_temp.name, apply=False) == "eligible"
+    assert sweep_local_temp(cs_target, cs_temp.name, apply=True) == "removed"
+
+    # 4. Standalone CLI under /usr/bin/python3 with empty PYTHONPATH and foreign cwd (dotless fallback)
+    cli_dir = tmp_path / "cli_case" / "reconciliation-drift"
+    cli_dir.mkdir(parents=True)
+    cli_target = cli_dir / "drift_evaluations.json"
+    cli_lock = cli_dir / ".drift_evaluations.json.lock"
+    cli_fb = cli_dir / "drift_evaluations.json.fallback.tmp"
+    cli_target.write_bytes(b'{"e0":{"evaluation_id":"e0"},"e5":{"evaluation_id":"e5"}}\n')
+    cli_lock.touch()
+    cli_fb.write_bytes(b'{"e0":{"evaluation_id":"e0"},"e3":{"evaluation_id":"e3"}}\n')
+    os.utime(cli_target, ns=(now_ns - 1 * hour_ns, now_ns - 1 * hour_ns))
+    os.utime(cli_fb, ns=(now_ns - 48 * hour_ns, now_ns - 48 * hour_ns))
+    cli_env = {"PATH": os.environ.get("PATH", "")}
+    cli_script = str(REPO_ROOT / "scripts" / "measure_hosted_storage.py")
+
+    for extra_args in ([], ["--apply"]):
+        proc = subprocess.run(
+            ["/usr/bin/python3", cli_script, "sweep-local", str(cli_target), cli_fb.name, *extra_args],
+            cwd=str(tmp_path),
+            env=cli_env,
+            capture_output=True,
+            text=True,
+            timeout=15,
+            check=False,
+        )
+        assert proc.returncode == 1, (proc.returncode, proc.stdout, proc.stderr)
+        assert proc.stdout.strip() == "possible_recovery"
+        assert cli_fb.exists()
+
+    cli_fb.write_bytes(b'{"e0":{"evaluation_id":"e0"')
+    os.utime(cli_fb, ns=(now_ns - 48 * hour_ns, now_ns - 48 * hour_ns))
+    dry = subprocess.run(
+        ["/usr/bin/python3", cli_script, "sweep-local", str(cli_target), cli_fb.name],
+        cwd=str(tmp_path),
+        env=cli_env,
+        capture_output=True,
+        text=True,
+        timeout=15,
+        check=False,
+    )
+    assert dry.returncode == 0 and dry.stdout.strip() == "eligible" and cli_fb.exists()
+    rem = subprocess.run(
+        ["/usr/bin/python3", cli_script, "sweep-local", str(cli_target), cli_fb.name, "--apply"],
+        cwd=str(tmp_path),
+        env=cli_env,
+        capture_output=True,
+        text=True,
+        timeout=15,
+        check=False,
+    )
+    assert rem.returncode == 0 and rem.stdout.strip() == "removed" and not cli_fb.exists()
 
 
 def test_reconciliation_drift_codex_repro_two_recent_corrupt_siblings_preserved_and_write_succeeds(
