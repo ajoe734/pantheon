@@ -21,14 +21,12 @@ from .bundle import (
     _RAW_ARCHIVE_PARTIAL,
     PUBLISHING_MARKER,
     BundleIntegrityError,
-    BundleRawReader,
     BundleWriter,
     CollectedItem,
     WrittenBundle,
     _atomic_write_json,
     utc_iso,
-    verify_bundle_directory,
-    _verifies,
+    verify_component_bundle_directory,
 )
 from .config import CollectorConfig, CollectorConfigError, SourceFetchPolicy
 from .fetchers import FetchAccessBlockedError, FetchBackendUnavailableError, FetchTransport, LiveScraplingTransport
@@ -1348,29 +1346,12 @@ def load_volume_component_symbols(root: Path) -> tuple[list[str], str | None]:
 
 def _verify_daily_component_bundle(bundle_dir: Path, run_id: str, trade_date: str) -> dict[str, Any]:
     """The manifest, when the stored bundle is this day's complete run: every row present and equal to its raw."""
-    try:
-        manifest = verify_bundle_directory(bundle_dir)
-        if not _verifies(bundle_dir):  # items_sha256 and every source column against its raw response
-            raise BundleIntegrityError("items.jsonl differs from its digest or raw responses")
-        lines = (bundle_dir / "items.jsonl").read_text(encoding="utf-8").splitlines()
-        rows = {row["id"]: row for row in map(json.loads, lines)}
-        ids = [item["item_id"] for item in manifest["items"]]
-        if (manifest["source_id"], manifest["run_id"], manifest["status"], bundle_dir.parent.name) != (
-                VOLUME_COMPONENTS_SOURCE, run_id, "complete", trade_date):
-            raise BundleIntegrityError("not this day's complete components run")
-        if not ids or len(lines) != len(ids) or set(rows) != set(ids):
-            raise BundleIntegrityError("items.jsonl does not list exactly the manifest items")
-        with BundleRawReader(bundle_dir) as raw:
-            for item in manifest["items"]:
-                row, stored = rows[item["item_id"]], json.loads(raw.read(item["raw_path"]))
-                if (row["url"] != item["url"] or row["trade_date"] != trade_date
-                        or row["dataset"] != "tw_price_daily_volume_components" or any(
-                        row[k] != stored[k]
-                        for k in ("dataset", "symbol", "trade_date", "category", "volume", "unit", "response_sha256"))):
-                    raise BundleIntegrityError(f"row differs from its raw response: {item['item_id']}")
-    except (OSError, ValueError, KeyError, TypeError) as exc:
-        raise BundleIntegrityError(f"damaged volume components bundle {bundle_dir.name}: {exc}") from exc
-    return manifest
+    return verify_component_bundle_directory(
+        bundle_dir,
+        expected_source_id=VOLUME_COMPONENTS_SOURCE,
+        expected_run_id=run_id,
+        expected_trade_date=trade_date,
+    )
 
 
 def _recover_volume_bundle(runner: CollectorRunner, run_id: str, trade_date: str) -> bool:

@@ -1739,6 +1739,33 @@ def _component_run_cache_dirs(root: Path, files: Mapping[str, Path]) -> set[Path
         return None
 
 
+def _component_run_cited_caches(root: Path, files: Iterable[Path]) -> set[Path]:
+    """Resolved cache directories named by any valid complete line across raw/normalized files."""
+    caches: set[Path] = set()
+    for path in files:
+        try:
+            data = gzip.decompress(path.read_bytes()) if path.name.endswith(".gz") else path.read_bytes()
+        except (OSError, EOFError, ValueError, zlib.error):
+            continue
+        complete = data[:data.rfind(b"\n") + 1]
+        for line in complete.splitlines():
+            if not line.strip():
+                continue
+            try:
+                rec = json.loads(line)
+            except ValueError:
+                continue
+            if not isinstance(rec, Mapping):
+                continue
+            meta = rec.get("metadata")
+            if not isinstance(meta, Mapping):
+                continue
+            resolved = resolve_component_raw_uri(root, meta.get("raw_uri"))
+            if resolved is not None:
+                caches.add(resolved[0].parent)
+    return caches
+
+
 def _path_present(path: Path) -> bool:
     try:
         path.lstat()
@@ -3187,14 +3214,28 @@ class CollectorBundleAdapter:
         partial_cursor = _PARTIAL_CURSOR_MARK in str(cursor)
         pending: list[tuple[datetime, str, Mapping[str, Any]]] = []
         source_entries: list[tuple[str, Mapping[str, Any]]] = []
+        malformed_component_entries: list[tuple[Mapping[str, Any], SourceEvidenceError]] = []
         for entry in entries:
             if not isinstance(entry, dict) or str(entry.get("source_id") or "") != self.source_id:
                 continue
-            finished = _utc(entry.get("finished_at"), "index finished_at")
+            try:
+                finished = _utc(entry.get("finished_at"), "index finished_at")
+            except SourceEvidenceError as exc:
+                if self._owns_components() and _is_component_run_id_candidate(_raw_run_id(entry)):
+                    logger.error(
+                        "volume components %r has invalid index finished_at; isolating: %s",
+                        _raw_run_id(entry),
+                        exc,
+                    )
+                    malformed_component_entries.append((entry, exc))
+                    continue
+                raise
             key = _cursor_key(finished, str(entry.get("run_id") or ""))
             source_entries.append((key, entry))
             if base_cursor is None or key > base_cursor or (partial_cursor and key == base_cursor):
                 pending.append((finished, key, entry))
+        if malformed_component_entries and not source_entries:
+            raise malformed_component_entries[0][1]
         pending.sort(key=lambda t: t[1])
         hold = _ComponentsHold()
         try:
@@ -3211,6 +3252,7 @@ class CollectorBundleAdapter:
                 trace_id=trace_id,
                 max_records=max_records,
                 hold=hold,
+                malformed_component_entries=[e for e, _ in malformed_component_entries],
             )
         except BaseException:
             hold.close()
@@ -3747,6 +3789,7 @@ class CollectorBundleAdapter:
         trace_id: str,
         max_records: int | None,
         hold: _ComponentsHold,
+        malformed_component_entries: Sequence[Mapping[str, Any]] = (),
     ) -> CollectorPullResult:
         replay = False
         if not pending and source_entries and self._owns_components():
@@ -3790,6 +3833,11 @@ class CollectorBundleAdapter:
         closures: list[dict[str, Any]] = []
         unreadable: set[str] = set()
         isolated_component_keys: set[str] = set()
+        for idx, bad_entry in enumerate(malformed_component_entries):
+            bad_key = f"malformed-index#{idx}:{_raw_run_id(bad_entry)}"
+            unreadable.add(bad_key)
+            isolated_component_keys.add(bad_key)
+            self._send_back(self._component_key(transport, bad_entry), failed=True)
         deadline = _OP_DEADLINE.get()
         if deadline is None and self.read_budget_seconds is not None:
             deadline = time.monotonic() + max(self.read_budget_seconds, 0.0)
@@ -3815,7 +3863,7 @@ class CollectorBundleAdapter:
             claimed, admitted, reserved_bytes = set(hold.claimed), set(hold.admitted), hold.reserved_bytes  # returned if this bundle cannot be read
             replayed_component = replay and is_component_entry
             has_later_bundle = (not replay) and any(k > key for _, k, _ in pending)
-            isolate_component_errors = is_component_entry and (replay or has_later_bundle)
+            isolate_component_errors = is_component_entry and (replay or has_later_bundle or bool(verified))
             hold.rereads += replayed_component  # charged before the first read, so a failed one counts too
             try:
                 if self._priority_latest_enabled() and priority_state.get("items") and key < str(priority_state.get("key") or ""):
@@ -4029,12 +4077,23 @@ class CollectorBundleAdapter:
                     # Rows are built after this loop; a bad one there would abort every later pull.
                     for row in bundle.items:
                         self._record(bundle, row, trace_id=trace_id)
-            except TimeoutError:
+            except TimeoutError as exc:
                 if isolate_component_errors:  # a slow one must not stay in front of the others
                     self._send_back(self._component_key(transport, entry), failed=True)
-                if replay and deadline is not None and time.monotonic() >= deadline:
                     hold.claimed, hold.admitted, hold.reserved_bytes = claimed, admitted, reserved_bytes
-                    break
+                    if deadline is not None and time.monotonic() >= deadline:
+                        if replay:
+                            break
+                        if verified:
+                            unverified_pending = True
+                            break
+                        raise
+                    logger.error("volume components %s timed out: %s", raw_entry_run_id, exc)
+                    unreadable.add(key)
+                    isolated_component_keys.add(key)
+                    if not has_later_bundle and not replay:
+                        unverified_pending = True
+                    continue
                 # A later bundle cut by the shared deadline before any of its rows verified
                 # keeps the already verified prefix; that bundle stays pending (no skip, no
                 # forged completion). With nothing verified yet, the timeout is not progress.
@@ -4051,6 +4110,8 @@ class CollectorBundleAdapter:
                 hold.claimed, hold.admitted, hold.reserved_bytes = claimed, admitted, reserved_bytes  # another copy of these rows may be readable
                 unreadable.add(key)
                 isolated_component_keys.add(key)
+                if not has_later_bundle and not replay:
+                    unverified_pending = True
                 continue
             if replayed_component and bundle.raw_bytes:
                 self._read_again(self._component_key(transport, entry))
@@ -4332,7 +4393,8 @@ class CollectorBundleAdapter:
         no_new_data = bool(verified and boundary is not None
                            and all(b.cursor in acknowledged_only_keys | rejected_keys for b in verified) and complete
                            and not records and not derived_records and not feature_rejected
-                           and not unreadable and not queue_damaged and not symbol_list_degraded and base_healthy
+                           and not unreadable and not queue_damaged and not symbol_list_degraded
+                           and not hold.damaged_run_caches and base_healthy
                            and (next_cursor != cursor or not stuck))
         if owns_components and sym_status == "no_twse" and has_component_entries:
             observed = {**observed, "health_state": "degraded", "reasons": (
@@ -6198,25 +6260,28 @@ class CollectorBundleAdapter:
                     hold.damaged_runs.update(preserved)
                     # Do not seal, duplicate rows, or recreate a cache referenced by a preserved damaged run.
                     cache_resolved = cache.resolve()
-                    norm_base = self._raw_root() / "normalized" / VOLUME_COMPONENT_DATASET
+                    raw_root = self._raw_root()
+                    norm_base = raw_root / "normalized" / VOLUME_COMPONENT_DATASET
                     cites_this_cache = False
                     for key in preserved:
                         day_p, _, run_p = key.partition("/")
+                        run_files: list[Path] = [
+                            cand for cand in raw_root.glob(f"raw/*/{VOLUME_COMPONENT_DATASET}/date={day_p}/*")
+                            if _component_run_id(cand.name) == run_p
+                        ]
                         day_dir = norm_base / f"date={day_p}"
-                        if not day_dir.is_dir():
-                            continue
-                        for cand in day_dir.iterdir():
-                            if _component_run_id(cand.name) == run_p:
-                                dirs = _component_run_cache_dirs(self._raw_root(), {"normalized": cand})
-                                if dirs and cache_resolved in dirs:
-                                    cites_this_cache = True
-                                    break
-                        if cites_this_cache:
+                        if day_dir.is_dir():
+                            run_files.extend(
+                                cand for cand in day_dir.iterdir()
+                                if _component_run_id(cand.name) == run_p
+                            )
+                        dirs = _component_run_cited_caches(raw_root, run_files)
+                        if cache_resolved in dirs or (not dirs and run_files):
+                            cites_this_cache = True
                             break
                     if cites_this_cache:
                         hold.damaged_run_caches.add(bundle.cursor)
-                        if not cache.is_dir():
-                            return replace(bundle, items=())
+                        return replace(bundle, items=())
             view = self._components_view(bundle)
         finally:
             _UNSEALED_RECOVERY_INDEX.reset(token)

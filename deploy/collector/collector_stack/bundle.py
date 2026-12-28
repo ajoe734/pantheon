@@ -8,6 +8,7 @@ import hashlib
 import json
 import logging
 import os
+import re
 import shutil
 import tempfile
 import time
@@ -31,6 +32,9 @@ RAW_ARCHIVE_NAME = "raw.zip"
 _RAW_ARCHIVE_PARTIAL = ".raw.zip.partial"
 _PRUNING_PREFIX = ".pruning-"
 _COMPONENT_RUN_PREFIX = "volume-components-"
+_COMPONENT_SOURCE_ID = "collector-tw-twse-price-history"
+_COMPONENT_RUN_ID_RE = re.compile(r"\Avolume-components-[A-Za-z0-9._-]+\Z")
+_COMPONENT_RUN_ID_MAX_LEN = 44
 # Present from before the first file until the index lists the bundle.
 PUBLISHING_MARKER = ".publishing"
 _REPORT_LIMIT = 50
@@ -523,8 +527,26 @@ def _load_manifest(bdir: Path) -> dict[str, Any]:
     return json.loads(manifest_path.read_text(encoding="utf-8"))
 
 
+def _parse_manifest_utc(value: Any, field_name: str) -> datetime:
+    if not isinstance(value, str):
+        raise BundleIntegrityError(f"manifest {field_name} must be an ISO-8601 string, got {value!r}")
+    text = value.strip()
+    if not text or "T" not in text:
+        raise BundleIntegrityError(f"manifest {field_name} must be an ISO-8601 timestamp, got {value!r}")
+    try:
+        parsed = datetime.fromisoformat(text.replace("Z", "+00:00"))
+    except ValueError as exc:
+        raise BundleIntegrityError(f"manifest {field_name} is not valid ISO-8601: {value!r}") from exc
+    if parsed.tzinfo is None:
+        raise BundleIntegrityError(f"manifest {field_name} must include timezone offset: {value!r}")
+    return parsed.astimezone(timezone.utc)
+
+
 def _verify_manifest(manifest: Mapping[str, Any], read_raw: Callable[[str], bytes]) -> None:
-    """Check every manifest item (content_sha256, bytes) and bundle_sha256 against the bytes read_raw returns."""
+    """Check every manifest field, item (content_sha256, bytes) and bundle_sha256 against read_raw."""
+
+    if not isinstance(manifest, Mapping):
+        raise BundleIntegrityError("manifest must be a JSON object")
 
     required_fields = (
         "schema_version",
@@ -545,26 +567,51 @@ def _verify_manifest(manifest: Mapping[str, Any], read_raw: Callable[[str], byte
         if field_name not in manifest:
             raise BundleIntegrityError(f"manifest missing required §6.5 field: {field_name}")
 
+    if manifest.get("schema_version") != BUNDLE_SCHEMA_VERSION:
+        raise BundleIntegrityError(f"unsupported manifest schema_version: {manifest.get('schema_version')!r}")
+    if manifest.get("status") not in VALID_BUNDLE_STATUSES:
+        raise BundleIntegrityError(f"invalid manifest status: {manifest.get('status')!r}")
+    _parse_manifest_utc(manifest.get("started_at"), "started_at")
+    _parse_manifest_utc(manifest.get("finished_at"), "finished_at")
+    for field_name in ("source_id", "run_id", "collector_version", "fetch_policy_hash", "robots_decision", "terms_ref"):
+        val = manifest.get(field_name)
+        if not isinstance(val, str) or not val.strip():
+            raise BundleIntegrityError(f"manifest {field_name} must be a non-empty string")
+    if not isinstance(manifest.get("bundle_sha256"), str):
+        raise BundleIntegrityError("manifest bundle_sha256 must be a string")
+    items = manifest.get("items")
+    if not isinstance(items, list):
+        raise BundleIntegrityError("manifest items must be a list")
+
     recomputed_hashes: list[str] = []
-    for item in manifest["items"]:
+    for item in items:
+        if not isinstance(item, Mapping):
+            raise BundleIntegrityError("manifest item must be an object")
+        for field_name in ("item_id", "raw_path", "content_sha256"):
+            val = item.get(field_name)
+            if not isinstance(val, str) or not val.strip():
+                raise BundleIntegrityError(f"manifest item missing non-empty {field_name}")
+        size = item.get("bytes")
+        if type(size) is not int or size < 0:
+            raise BundleIntegrityError(f"manifest item bytes must be a non-negative integer for {item['item_id']}")
         try:
-            raw_bytes = read_raw(str(item["raw_path"]))
+            raw_bytes = read_raw(item["raw_path"])
         except FileNotFoundError as exc:
             raise BundleIntegrityError(f"missing raw file: {item['raw_path']}") from exc
         actual_hash = sha256_hex(raw_bytes)
-        declared_hash = str(item["content_sha256"]).lower()
+        declared_hash = item["content_sha256"].lower()
         if actual_hash != declared_hash:
             raise BundleIntegrityError(
                 f"content_sha256 mismatch for {item['item_id']}: declared={declared_hash} actual={actual_hash}"
             )
-        if int(item["bytes"]) != len(raw_bytes):
+        if size != len(raw_bytes):
             raise BundleIntegrityError(
-                f"byte length mismatch for {item['item_id']}: declared={item['bytes']} actual={len(raw_bytes)}"
+                f"byte length mismatch for {item['item_id']}: declared={size} actual={len(raw_bytes)}"
             )
         recomputed_hashes.append(actual_hash)
 
     actual_bundle_hash = compute_bundle_sha256(recomputed_hashes)
-    declared_bundle_hash = str(manifest["bundle_sha256"]).lower()
+    declared_bundle_hash = manifest["bundle_sha256"].lower()
     if actual_bundle_hash != declared_bundle_hash:
         raise BundleIntegrityError(
             f"bundle_sha256 mismatch: declared={declared_bundle_hash} actual={actual_bundle_hash}"
@@ -913,29 +960,109 @@ def _drop_pruned_component_entries(root: Path) -> list[Path]:
     return damaged
 
 
-def _verifies(bundle_dir: Path) -> bool:
-    """Whether a components bundle still is complete: manifest, raw and items.jsonl.
-
-    Every row must be there once and say what its own raw record says. Bundles written with
-    ``items_sha256`` must also match it byte for byte.
-    """
+def verify_component_bundle_directory(
+    bundle_dir: Path | str,
+    *,
+    expected_source_id: str | None = None,
+    expected_run_id: str | None = None,
+    expected_trade_date: str | None = None,
+) -> dict[str, Any]:
+    """Validate identity, status, schema, timestamps, items.jsonl and raw records for a component bundle."""
+    bdir = Path(bundle_dir)
     try:
-        manifest = verify_bundle_directory(bundle_dir)
-        data = (bundle_dir / "items.jsonl").read_bytes()
-        if "items_sha256" in manifest and manifest["items_sha256"] != sha256_hex(data):
-            return False
-        rows = [json.loads(line) for line in data.splitlines()]
-        items = {item["item_id"]: item for item in manifest["items"]}
-        if sorted(row["id"] for row in rows) != sorted(item["item_id"] for item in manifest["items"]):
-            return False
-        with BundleRawReader(bundle_dir) as raw:
-            for row in rows:
-                item = items[row["id"]]
+        manifest = verify_bundle_directory(bdir)
+        dir_source_id = bdir.parent.parent.name
+        dir_date = bdir.parent.name
+        dir_run_id = bdir.name
+        datetime.strptime(dir_date, "%Y-%m-%d")
+
+        target_source = expected_source_id or _COMPONENT_SOURCE_ID
+        if dir_source_id != target_source or manifest["source_id"] != target_source:
+            raise BundleIntegrityError(
+                f"component bundle source_id mismatch: dir={dir_source_id!r} manifest={manifest['source_id']!r}"
+            )
+        target_run_id = expected_run_id or dir_run_id
+        if dir_run_id != target_run_id or manifest["run_id"] != target_run_id:
+            raise BundleIntegrityError(
+                f"component bundle run_id mismatch: dir={dir_run_id!r} manifest={manifest['run_id']!r}"
+            )
+        if (
+            not _COMPONENT_RUN_ID_RE.fullmatch(target_run_id)
+            or ".." in target_run_id
+            or len(target_run_id) > _COMPONENT_RUN_ID_MAX_LEN
+        ):
+            raise BundleIntegrityError(f"invalid component bundle run_id: {target_run_id!r}")
+        if manifest["status"] != "complete":
+            raise BundleIntegrityError(f"component bundle is not complete: status={manifest['status']!r}")
+        if expected_trade_date is not None and dir_date != expected_trade_date:
+            raise BundleIntegrityError(
+                f"component bundle date mismatch: dir={dir_date!r} expected={expected_trade_date!r}"
+            )
+        if not manifest["items"]:
+            raise BundleIntegrityError("component bundle manifest.items is empty")
+
+        data = (bdir / "items.jsonl").read_bytes()
+        if "items_sha256" in manifest:
+            if not isinstance(manifest["items_sha256"], str) or manifest["items_sha256"] != sha256_hex(data):
+                raise BundleIntegrityError("items.jsonl differs from manifest items_sha256")
+        lines = data.decode("utf-8").splitlines()
+        rows: list[dict[str, Any]] = []
+        rows_by_id: dict[str, dict[str, Any]] = {}
+        for line in lines:
+            row = json.loads(line)
+            if not isinstance(row, dict) or not isinstance(row.get("id"), str):
+                raise BundleIntegrityError("items.jsonl row must be an object with a string id")
+            if row["id"] in rows_by_id:
+                raise BundleIntegrityError(f"duplicate item id in items.jsonl: {row['id']!r}")
+            rows.append(row)
+            rows_by_id[row["id"]] = row
+
+        items_by_id: dict[str, Mapping[str, Any]] = {}
+        for item in manifest["items"]:
+            item_id = item["item_id"]
+            if item_id in items_by_id:
+                raise BundleIntegrityError(f"duplicate item_id in manifest.items: {item_id!r}")
+            items_by_id[item_id] = item
+        if len(rows) != len(manifest["items"]) or set(rows_by_id) != set(items_by_id):
+            raise BundleIntegrityError("items.jsonl does not list exactly the manifest items")
+
+        with BundleRawReader(bdir) as raw:
+            for item in manifest["items"]:
+                item_id = item["item_id"]
+                row = rows_by_id[item_id]
                 record = json.loads(raw.read(item["raw_path"]))
-                if row["url"] != item["url"] or any(
-                        row[key] != value for key, value in record.items() if key not in _RAW_ONLY_KEYS):
-                    return False
-    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+                if not isinstance(record, dict):
+                    raise BundleIntegrityError(f"raw record must be an object: {item_id}")
+                if row.get("url") != item.get("url"):
+                    raise BundleIntegrityError(f"row url differs from manifest item: {item_id}")
+                if row.get("dataset") != "tw_price_daily_volume_components":
+                    raise BundleIntegrityError(f"unexpected dataset for {item_id}: {row.get('dataset')!r}")
+                trade_date = row.get("trade_date")
+                if not isinstance(trade_date, str):
+                    raise BundleIntegrityError(f"missing string trade_date for {item_id}")
+                datetime.strptime(trade_date, "%Y-%m-%d")
+                if expected_trade_date is not None and trade_date != expected_trade_date:
+                    raise BundleIntegrityError(
+                        f"row trade_date mismatch for {item_id}: got={trade_date!r} expected={expected_trade_date!r}"
+                    )
+                if any(
+                    key not in row or row[key] != value
+                    for key, value in record.items()
+                    if key not in _RAW_ONLY_KEYS
+                ):
+                    raise BundleIntegrityError(f"row differs from its raw response: {item_id}")
+    except BundleIntegrityError:
+        raise
+    except (OSError, ValueError, KeyError, TypeError, AttributeError) as exc:
+        raise BundleIntegrityError(f"damaged volume components bundle {bdir.name}: {exc}") from exc
+    return manifest
+
+
+def _verifies(bundle_dir: Path) -> bool:
+    """Whether a components bundle still is complete: manifest, raw and items.jsonl."""
+    try:
+        verify_component_bundle_directory(bundle_dir)
+    except BundleIntegrityError:
         return False
     return True
 

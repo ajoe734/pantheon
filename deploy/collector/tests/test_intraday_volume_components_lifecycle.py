@@ -1322,3 +1322,66 @@ def test_same_day_refusal_survives_policy_change_unpause_and_restart(tmp_path, t
     recovered_c = CollectorRunner(updated_cfg, root_dir=host_c, hasher=test_hasher, transport=good_c)
     assert capture(recovered_c, "18:00", "2026-12-28") == "captured"
     assert len(good_c.calls) == 4
+
+
+@pytest.mark.parametrize("field, value", [
+    ("finished_at", "bad"),
+    ("finished_at", None),
+    ("started_at", "bad"),
+    ("started_at", None),
+    ("schema_version", 99),
+    ("status", "partial"),
+    ("source_id", "other-source"),
+    ("run_id", "volume-components-other"),
+])
+def test_recovery_rejects_invalid_manifest_metadata_without_corrupting_index(tmp_path, test_hasher, field, value):
+    host, transport, runner = setup(tmp_path, test_hasher)
+    assert capture(runner, "18:00") == "captured"
+    (bundle,) = bundle_dirs(host)
+    index_path = host / "bundles" / "index.json"
+    index_before = index_path.read_bytes()
+    ledger_path = host / "state" / "same-day-close" / "volume-components.json"
+    ledger_path.unlink()
+    manifest_path = bundle / "manifest.json"
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    manifest[field] = value
+    manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+
+    assert capture(runner, "18:20") == "failed:BundleIntegrityError"
+    assert index_path.read_bytes() == index_before
+    assert not ledger_path.exists()
+    assert bundle.is_dir() and len(transport.calls) == 4
+
+
+@pytest.mark.parametrize("run_id", [None, "volume-components-manual"])
+@pytest.mark.parametrize("field, value", [
+    ("source_id", "other-source"),
+    ("run_id", "volume-components-other"),
+    ("status", "partial"),
+    ("finished_at", "bad"),
+    ("finished_at", None),
+    ("started_at", "bad"),
+    ("schema_version", 99),
+])
+def test_prune_keeps_and_reports_packed_component_with_tampered_manifest_metadata(
+    tmp_path, test_hasher, run_id, field, value
+):
+    host, _, runner = setup(tmp_path, test_hasher)
+    if run_id:
+        run(runner, run_id=run_id)
+    else:
+        assert capture(runner, "18:00") == "captured"
+    (bundle,) = bundle_dirs(host)
+    pack_bundles(host, sources=(SOURCE,), min_age_days=0, max_bundles=10, max_seconds=60,
+                 now=at("18:00", "2027-02-01"))
+    index_path = host / "bundles" / "index.json"
+    index_before = index_path.read_bytes()
+    manifest_path = bundle / "manifest.json"
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    manifest[field] = value
+    manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+
+    result = prune_bundles(host, archive_sources=(SOURCE,), now=at("18:00", "2029-01-02"))
+
+    assert result.removed == [] and result.damaged == [bundle]
+    assert bundle.is_dir() and index_path.read_bytes() == index_before
