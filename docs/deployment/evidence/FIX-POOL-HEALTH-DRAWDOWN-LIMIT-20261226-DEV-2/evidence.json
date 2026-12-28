@@ -160,6 +160,17 @@
       "4. Tracked chronological sim_holidays and first_holiday_day in _build_verified_replay_plan(), persisted HOLIDAYS_KEY and upgraded rank=1 calendar_basis on/after first_holiday_day in both _reconcile_rows_from_events() (re-finalizing when holidays or rows change) and _apply_event() (upgrading existing rank=1 rows >= val_day_iso and persisting HOLIDAYS_KEY even when no other outcome fired). Verified 12/08 07Z policy-less idle -> 04Z valuation with calendar_evidence -> 12/09 06Z policy-less idle (and prior 12/07 idle staying weekday_default_no_evidence) match identically on HOLIDAYS_KEY, calendar_basis, source_ref/digest, pool_observations, pool_drawdown_ladder_history, and both probes. No new writers, tables, or schedules added; manifest_sync_required=true remains."
     ]
   },
+  "review_reopen_round_10": {
+    "pr": 9452,
+    "reopened_head": "26934919823658ed0e15511707c262d1018df75c",
+    "reviewer": "Codex",
+    "addressed": [
+      "1. In upsert() new_key == old_key resolved-on-resolved branch, compared _row_has_own_valuation_policy() so a borrowed-policy row (e.g. 08Z idle) never blocks an equal-key valuation's own policy (e.g. 06Z val at the same 00Z valuation_as_of), only comparing _policy_observed_at when row_own == base_own and returning ignored_stale when row_own and not base_own. In _apply_event(), broadened pre-upsert newer-policy preservation to rank>=2 borrowed-policy rows using the row's policy_ref.basis. Verified all 6 permutations for both policy directions (06Z .05/08Z miss -> passed/0 and 06Z miss/08Z .05 -> failed/1) and both middle event types (CapitalPoolReadError and no_policy) across fresh, real b9495a9d double-startup, and both probes.",
+      "2. Added not _is_rank1_missing_policy_row(row_exact) in _record_policy_history_entry(), returned None for _is_rank1_missing_policy_row(r) in _pick_day_policy_candidate()._from_row(), triggered _record_policy_history_entry() on cross-day unavailable transitions in _store_policy() when not had_resolved, and extracted _collect_day_history_and_rows() so _idle_policy_facts() resolves explicit earlier read failures when not had_resolved without letting policy-less markers pollute sidecars or mask failures. Verified d0 07Z no-pol -> d1 06Z v3 miss -> d0 06Z v3 miss (idle and valuation) keeps pre_ladder_policy_errors=False (dev failed/1, parent pending/0), d0 04Z .05 true-loss control stays failed/1 on both probes, and d0 07Z no-pol -> d1 06Z CapitalPoolReadError -> d0 06Z CapitalPoolReadError retains CapitalPoolReadError (failed/1 on both probes).",
+      "3. Replaced the placeholder valuation={1.0,1.0,1.0}/never_filled=False in _build_verified_replay_plan() with per-binding b_known_val/b_account/b_lfc tracking matching _apply_event() rules, tagged in-memory _sim_measured=True only when provable ledger/valuation measurements exist, and added _reconcile_rank1_row_from_sim_row() (never persisting _sim_measured). Cleared stale cand.pop('as_of', None) when flat_cash_ledger values come from usable_acc in both _build_verified_replay_plan() and _apply_event() so valuation_as_of stays aligned regardless of arrival order. In upsert() new_key == old_key unavailable-on-unavailable, preserved a newer policy-less row's measurements while adopting an earlier explicit read failure. Verified 07Z (no_policy/read_error, cash=98500, realized_pnl=-1500) <-> 06Z (resolved/read_error, cash=100000) converge on equity=cash=98500.0 with no _sim_measured persisted and matching pool_observations/probes.",
+      "4. Added optional calendar_basis parameter to build_idle_base(), added _earliest_governed_calendar_day() in _apply_event() (used for idle, backfill, and rank=0 rows), and calibrated rank=1 calendar_basis bidirectionally in _reconcile_rank1_row_from_sim_row() and _reconcile_rows_from_events() (sim_row=None branch). Verified d0 07Z idle resolved -> d1 06Z valuation with calendar -> d0 06Z idle read_error (and d1_07_06, 06_07_d1) keep d0=weekday_default_no_evidence and d1..d19=governed_calendar_evidence with identical digest/source_ref/pool_observations/pool_drawdown_ladder_history and passed/0 on both probes. No new persisted fields, writers, tables, or schedules added; manifest_sync_required=true remains."
+    ]
+  },
   "parent_handback": {
     "target_task": "FIX-POOL-HEALTH-DRAWDOWN-LIMIT-20261226",
     "target_branch": "task/FIX-POOL-HEALTH-DRAWDOWN-LIMIT-20261226",
@@ -185,7 +196,12 @@
     {
       "name": "final_pytest_batch_1_telemetry_core_and_reader",
       "command": ".venv-pantheon/bin/python3 -m pytest -q services/telemetry/test_pool_risk_ladder_event_reader.py services/telemetry/test_pool_risk_snapshot.py services/telemetry/test_runtime_summary_ledger_book.py services/telemetry/test_main_routes.py",
-      "result": "PASSED (exit 0): 295 passed, 95 subtests passed in 325.36s (includes all Rounds 1-9 unit and real b9495a9d double-startup regressions plus #9448 reader contract and both dev and 1c7e59c1 probes)."
+      "result": "PASSED (exit 0): 334 passed, 2 skipped, 106 subtests passed in 473.47s (includes all Rounds 1-10 unit and real b9495a9d double-startup regressions plus #9448 reader contract and both dev and 1c7e59c1 probes; the 2 skipped are intentional read_error/read_error combinations in test_round10_finding3_rank1_replay_uses_real_ledger_measurements)."
+    },
+    {
+      "name": "focused_round10_regressions",
+      "command": ".venv-pantheon/bin/python3 -m pytest -q services/telemetry/test_main_routes.py -k round10 (plus all Round 10 unit/startup tests executed inside Batch 1)",
+      "result": "PASSED (exit 0): test_main_routes.py -k round10 passed 1 passed, 72 deselected, 11 subtests passed in 14.38s; all Round 10 unit tests (Findings 1-4, including 04Z true-loss control, no _sim_measured persisted, and double-startup exact stability) passed in final_pytest_batch_1_telemetry_core_and_reader (2 intentional skips in Finding 3 read_error/read_error)."
     },
     {
       "name": "focused_round9_regressions",
@@ -195,7 +211,7 @@
     {
       "name": "final_pytest_batch_2_projection_policy_and_acceptance",
       "command": ".venv-pantheon/bin/python3 -m pytest -q services/telemetry/test_runtime_summary_projection.py services/telemetry/test_runtime_summary_facts_without_recompute.py && .venv-pantheon/bin/python3 -m pytest -q services/control-plane/persona/test_pool_policy.py acceptance/test_pool_risk_snapshot_day.py",
-      "result": "PASSED (exit 0): 220 passed, 115 subtests passed in 58.25s + 39 passed, 3 warnings in 25.51s (total 259 passed, 115 subtests passed, 3 warnings)."
+      "result": "PASSED (exit 0): 220 passed, 115 subtests passed in 55.93s + 39 passed, 3 warnings in 25.21s (total 259 passed, 115 subtests passed, 3 warnings)."
     },
     {
       "name": "runtime_budget_row_binding_id_measurement",

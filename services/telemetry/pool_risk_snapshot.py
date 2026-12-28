@@ -220,7 +220,8 @@ def _base_row(day: date, valuation: Mapping[str, Any], metadata: Mapping[str, An
 
 
 def build_idle_base(*, day: date, valuation: Optional[Mapping[str, Any]], metadata: Mapping[str, Any],
-                    pool_id: Any, binding: Any, holidays: set[date], never_filled: bool) -> tuple[Optional[dict[str, Any]], Optional[str]]:
+                    pool_id: Any, binding: Any, holidays: set[date], never_filled: bool,
+                    calendar_basis: Optional[str] = None) -> tuple[Optional[dict[str, Any]], Optional[str]]:
     """A flat book after the close: nothing held, equity is the cash ledger's own value."""
     if not pool_id:
         return None, "pool_id_missing"
@@ -236,8 +237,13 @@ def build_idle_base(*, day: date, valuation: Optional[Mapping[str, Any]], metada
     elif base_valuation.get("equity") is None and base_valuation.get("cash") is not None:
         base_valuation["equity"] = base_valuation["cash"]
     base_valuation["mark_refs"] = []
+    cal_basis = (
+        calendar_basis
+        if calendar_basis is not None
+        else ("weekday_default_no_evidence" if not holidays else "governed_calendar_evidence")
+    )
     row = _base_row(day, base_valuation, {**(metadata or {}), "position_facts": []}, pool_id, binding,
-                    "weekday_default_no_evidence" if not holidays else "governed_calendar_evidence", basis)
+                    cal_basis, basis)
     return row, None
 
 
@@ -716,15 +722,28 @@ def upsert(rows: list[dict[str, Any]], base: dict[str, Any], *, rank: int,
             return rows, "ignored_stale"
         if new_key == old_key:
             if _policy_resolved(row) and _policy_resolved(base):
+                row_own = _row_has_own_valuation_policy(row)
+                base_own = _row_has_own_valuation_policy(base)
+                if row_own and not base_own:
+                    return rows, "ignored_stale"
                 row_pobs = row.get("_policy_observed_at")
                 base_pobs = base.get("_policy_observed_at")
-                if row_pobs is not None and base_pobs is not None and _ts_compare(base_pobs, row_pobs) == -1:
+                if row_own == base_own and row_pobs is not None and base_pobs is not None and _ts_compare(base_pobs, row_pobs) == -1:
                     return rows, "ignored_stale"
             elif _policy_unavailable(row) and _policy_unavailable(base):
                 row_missing = _is_rank1_missing_policy_row(row)
                 base_missing = _is_rank1_missing_policy_row(base)
                 if row_missing and not base_missing:
-                    pass
+                    row_obs = row.get("_observed_at") or row.get("_policy_observed_at")
+                    base_obs = base.get("_observed_at") or base.get("_policy_observed_at")
+                    if row_obs is not None and base_obs is not None and _ts_compare(row_obs, base_obs) == 1:
+                        merged = _merge_policy(row, base, None)
+                        merged["_rank"] = row.get("_rank", 1)
+                        if base.get("_observed_at") is not None:
+                            merged["_observed_at"] = base["_observed_at"]
+                        rows[index] = {**merged, "previous_digest": row.get("digest"),
+                                       "revision": int(row.get("revision") or 1) + 1}
+                        return rows, "replaced"
                 elif not row_missing and base_missing:
                     return rows, "ignored_stale"
                 else:
@@ -1901,6 +1920,9 @@ def _build_verified_replay_plan(
     b_has_idle_val: dict[str, bool] = {}
     b_saw_fc_zero: dict[str, bool] = {}
     b_saw_fc_pos: dict[str, bool] = {}
+    b_known_val: dict[str, dict[str, Any]] = {}
+    b_account: dict[str, dict[str, Any]] = {}
+    b_lfc: dict[str, int] = {}
     sim_active_bid: Optional[str] = None
     sim_retired_bids: set[str] = set()
 
@@ -1987,8 +2009,15 @@ def _build_verified_replay_plan(
                 if first_holiday_day is None or cand_hday < first_holiday_day:
                     first_holiday_day = cand_hday
             b_has_idle_val[bid] = True
+            b_known_val[bid] = dict(obs)
+            val_obs_fc = obs.get("fill_count")
+            if isinstance(val_obs_fc, int) and not isinstance(val_obs_fc, bool) and val_obs_fc >= 0:
+                b_lfc[bid] = max(b_lfc.get(bid, -1), val_obs_fc)
             basis_name = "last_valuation_event"
         elif ev_type == "runtime_state_snapshot":
+            raw_meta_lfc = meta.get("ledger_fill_count")
+            if isinstance(raw_meta_lfc, int) and not isinstance(raw_meta_lfc, bool) and raw_meta_lfc >= 0:
+                b_lfc[bid] = max(b_lfc.get(bid, -1), raw_meta_lfc)
             raw_acc = meta.get("account_facts")
             if isinstance(raw_acc, Mapping):
                 if raw_acc.get("unavailable_reason"):
@@ -2003,6 +2032,7 @@ def _build_verified_replay_plan(
                 cash = _finite(raw_acc.get("cash"))
                 raw_fc = raw_acc.get("fill_count")
                 if isinstance(raw_fc, int) and not isinstance(raw_fc, bool) and raw_fc >= 0:
+                    b_lfc[bid] = max(b_lfc.get(bid, -1), raw_fc)
                     if raw_fc == 0:
                         b_saw_fc_zero[bid] = True
                     else:
@@ -2013,8 +2043,33 @@ def _build_verified_replay_plan(
                     and isinstance(raw_fc, int) and not isinstance(raw_fc, bool) and raw_fc >= 0
                 ):
                     b_has_idle_val[bid] = True
+                    prev_acc = b_account.get(bid)
+                    prev_fc = prev_acc.get("fill_count") if isinstance(prev_acc, Mapping) else None
+                    if prev_fc is None or raw_fc >= prev_fc:
+                        if (
+                            isinstance(prev_acc, Mapping)
+                            and prev_fc == raw_fc
+                            and prev_acc.get("initial_cash") == init_cash
+                            and prev_acc.get("cash") == cash
+                        ):
+                            prev_as_of = prev_acc.get("as_of")
+                            cands = [d for d in (prev_as_of, obs_iso) if isinstance(d, str) and d]
+                            acc_as_of = min(cands) if cands else None
+                        else:
+                            acc_as_of = obs_iso
+                        new_acc: dict[str, Any] = {
+                            "initial_cash": init_cash,
+                            "cash": cash,
+                            "fill_count": raw_fc,
+                        }
+                        if acc_as_of:
+                            new_acc["as_of"] = acc_as_of
+                        b_account[bid] = new_acc
             basis_name = "runtime_state_snapshot"
         elif ev_type == "heartbeat":
+            raw_meta_lfc = meta.get("ledger_fill_count")
+            if isinstance(raw_meta_lfc, int) and not isinstance(raw_meta_lfc, bool) and raw_meta_lfc >= 0:
+                b_lfc[bid] = max(b_lfc.get(bid, -1), raw_meta_lfc)
             raw_acc = meta.get("account_facts")
             if isinstance(raw_acc, Mapping):
                 if raw_acc.get("unavailable_reason"):
@@ -2029,6 +2084,7 @@ def _build_verified_replay_plan(
                 cash = _finite(raw_acc.get("cash"))
                 raw_fc = raw_acc.get("fill_count")
                 if isinstance(raw_fc, int) and not isinstance(raw_fc, bool) and raw_fc >= 0:
+                    b_lfc[bid] = max(b_lfc.get(bid, -1), raw_fc)
                     if raw_fc == 0:
                         b_saw_fc_zero[bid] = True
                     else:
@@ -2039,6 +2095,28 @@ def _build_verified_replay_plan(
                     and isinstance(raw_fc, int) and not isinstance(raw_fc, bool) and raw_fc >= 0
                 ):
                     b_has_idle_val[bid] = True
+                    prev_acc = b_account.get(bid)
+                    prev_fc = prev_acc.get("fill_count") if isinstance(prev_acc, Mapping) else None
+                    if prev_fc is None or raw_fc >= prev_fc:
+                        if (
+                            isinstance(prev_acc, Mapping)
+                            and prev_fc == raw_fc
+                            and prev_acc.get("initial_cash") == init_cash
+                            and prev_acc.get("cash") == cash
+                        ):
+                            prev_as_of = prev_acc.get("as_of")
+                            cands = [d for d in (prev_as_of, obs_iso) if isinstance(d, str) and d]
+                            acc_as_of = min(cands) if cands else None
+                        else:
+                            acc_as_of = obs_iso
+                        new_acc = {
+                            "initial_cash": init_cash,
+                            "cash": cash,
+                            "fill_count": raw_fc,
+                        }
+                        if acc_as_of:
+                            new_acc["as_of"] = acc_as_of
+                        b_account[bid] = new_acc
             basis_name = "last_valuation_event"
         else:
             continue
@@ -2134,26 +2212,74 @@ def _build_verified_replay_plan(
                         idle_unavail_at = b_lat["unavail"].get("observed_at")
                         idle_pol_obs = _bounded_ladder_text(idle_unavail_at, _MAX_POLICY_OBSERVED_AT_BYTES)
                 idle_meta = {"risk_policy_facts": idle_pol} if idle_pol is not None else {}
-                idle_base, _ = build_idle_base(
-                    day=after_close_day,
-                    valuation={"initial_cash": 1.0, "cash": 1.0, "equity": 1.0},
-                    metadata=idle_meta,
-                    pool_id=pool_str,
-                    binding=ev.get("persona_capital_binding_id") or current.get("persona_capital_binding_id"),
-                    holidays=sim_holidays,
-                    never_filled=False,
+                sim_acc = b_account.get(bid)
+                sim_val = b_known_val.get(bid)
+                sim_eff_lfc = b_lfc.get(bid)
+                sim_never_filled = (
+                    sim_eff_lfc == 0 or (sim_eff_lfc is None and sim_val is not None)
                 )
-                if idle_base is not None:
-                    idle_base["_runtime_binding_id"] = bounded_bid
-                    if idle_pol_obs is not None:
-                        idle_base["_policy_observed_at"] = idle_pol_obs
-                    sim_rows, _ = upsert(
-                        sim_rows,
-                        idle_base,
-                        rank=1,
-                        observed_at=idle_unavail_at or created_at,
-                        retired_bindings=sim_retired_bids,
+                sim_idle_val: Optional[dict[str, Any]] = None
+                if sim_never_filled:
+                    init_cash = _finite((sim_acc or {}).get("initial_cash"))
+                    if init_cash is None or init_cash <= 0:
+                        init_cash = _finite((sim_val or {}).get("initial_cash"))
+                    if init_cash is not None and init_cash > 0:
+                        sim_idle_val = {
+                            **(sim_val or {}),
+                            "initial_cash": init_cash,
+                            "cash": init_cash,
+                            "equity": init_cash,
+                        }
+                else:
+                    val_as_of = _parse(sim_val.get("as_of")) if sim_val else None
+                    val_day = val_as_of.astimezone(ZoneInfo(_CLOSES[_DEFAULT_MARKET][0])).date() if val_as_of else None
+                    usable_val = sim_val if (sim_val is not None and (val_day is None or val_day <= after_close_day)) else None
+                    acc_day = (
+                        date.fromisoformat(sim_acc["as_of"])
+                        if (sim_acc and isinstance(sim_acc.get("as_of"), str) and sim_acc["as_of"])
+                        else None
                     )
+                    usable_acc = sim_acc if (sim_acc is not None and (acc_day is None or acc_day <= after_close_day)) else None
+                    if usable_val is not None or usable_acc is not None:
+                        cand: dict[str, Any] = dict(usable_val or {})
+                        if usable_acc is not None:
+                            val_fc = usable_val.get("fill_count") if isinstance(usable_val, Mapping) else None
+                            if usable_val is None or not isinstance(val_fc, int) or usable_acc["fill_count"] >= val_fc:
+                                cand.pop("as_of", None)
+                                cand["initial_cash"] = usable_acc["initial_cash"]
+                                cand["cash"] = usable_acc["cash"]
+                                cand["equity"] = usable_acc["cash"]
+                        cand_eq = _finite(cand.get("equity"))
+                        if cand_eq is not None and cand_eq > 0:
+                            sim_idle_val = cand
+                if sim_idle_val is not None:
+                    day_cal_basis = (
+                        "governed_calendar_evidence"
+                        if sim_holidays and (first_holiday_day is None or after_close_day.isoformat() >= first_holiday_day)
+                        else "weekday_default_no_evidence"
+                    )
+                    idle_base, _ = build_idle_base(
+                        day=after_close_day,
+                        valuation=sim_idle_val,
+                        metadata=idle_meta,
+                        pool_id=pool_str,
+                        binding=ev.get("persona_capital_binding_id") or current.get("persona_capital_binding_id"),
+                        holidays=sim_holidays,
+                        never_filled=sim_never_filled,
+                        calendar_basis=day_cal_basis,
+                    )
+                    if idle_base is not None:
+                        idle_base["_runtime_binding_id"] = bounded_bid
+                        idle_base["_sim_measured"] = True
+                        if idle_pol_obs is not None:
+                            idle_base["_policy_observed_at"] = idle_pol_obs
+                        sim_rows, _ = upsert(
+                            sim_rows,
+                            idle_base,
+                            rank=1,
+                            observed_at=idle_unavail_at or created_at,
+                            retired_bindings=sim_retired_bids,
+                        )
 
     # Reconcile later same-day policy changes (e.g. non-flat snapshot or failed read) onto
     # rank=1 simulated rows and borrowed-policy rank=2 rows even when no second flat/idle
@@ -2442,6 +2568,66 @@ def _reconcile_row_from_sim_row(row: dict[str, Any], sim_row: Mapping[str, Any])
     return changed
 
 
+def _reconcile_rank1_row_from_sim_row(row: dict[str, Any], sim_row: Mapping[str, Any]) -> bool:
+    """Sync winning rank=1 measurement, calendar_basis, and policy fields from ``sim_row``.
+
+    Measurement fields are only copied when ``sim_row`` carries provable ledger/valuation
+    measurements (in-memory ``_sim_measured=True`` with positive finite ``equity``). Never
+    persists ``_sim_measured``.
+    """
+    changed = False
+    if "_sim_measured" in row:
+        row.pop("_sim_measured", None)
+        changed = True
+    sim_measured = bool(sim_row.get("_sim_measured"))
+    sim_eq = _finite(sim_row.get("equity"))
+    if sim_measured and sim_eq is not None and sim_eq > 0:
+        for key in (
+            "equity",
+            "initial_cash",
+            "gross_notional",
+            "net_notional",
+            "cash",
+            "top_name_notional",
+            "equity_basis",
+            "valuation_as_of",
+        ):
+            val = sim_row.get(key)
+            if row.get(key) != val:
+                row[key] = val
+                changed = True
+        if sim_row.get("persona_capital_binding_id") is not None:
+            val = sim_row.get("persona_capital_binding_id")
+            if row.get("persona_capital_binding_id") != val:
+                row["persona_capital_binding_id"] = val
+                changed = True
+    sim_cal = sim_row.get("calendar_basis")
+    if sim_cal in ("weekday_default_no_evidence", "governed_calendar_evidence") and row.get("calendar_basis") != sim_cal:
+        row["calendar_basis"] = sim_cal
+        changed = True
+    if _apply_policy_to_row(row, _target_policy_from_row(sim_row)):
+        changed = True
+    sim_bid = _bounded_ladder_text(sim_row.get("_runtime_binding_id"), _MAX_LADDER_BINDING_ID_BYTES)
+    if sim_bid is not None and row.get("_runtime_binding_id") != sim_bid:
+        row["_runtime_binding_id"] = sim_bid
+        changed = True
+    sim_pobs = _bounded_ladder_text(sim_row.get("_policy_observed_at"), _MAX_POLICY_OBSERVED_AT_BYTES)
+    if sim_pobs is not None and row.get("_policy_observed_at") != sim_pobs:
+        row["_policy_observed_at"] = sim_pobs
+        changed = True
+    elif _policy_unavailable(sim_row) and sim_pobs is None and "_policy_observed_at" in row:
+        row.pop("_policy_observed_at", None)
+        changed = True
+    if _policy_unavailable(sim_row) and sim_row.get("_observed_at") is not None:
+        if row.get("_observed_at") != sim_row["_observed_at"]:
+            row["_observed_at"] = sim_row["_observed_at"]
+            changed = True
+    elif _policy_resolved(sim_row) and "_observed_at" in row:
+        row.pop("_observed_at", None)
+        changed = True
+    return changed
+
+
 def _reconcile_rows_from_events(
     current: dict[str, Any],
     pool_str: str,
@@ -2609,29 +2795,8 @@ def _reconcile_rows_from_events(
                 continue
 
             if sim_row is not None and int(sim_row.get("_rank", 0)) == 1:
-                if _apply_policy_to_row(row, _target_policy_from_row(sim_row)):
+                if _reconcile_rank1_row_from_sim_row(row, sim_row):
                     rows_changed = True
-                if (
-                    sim_row.get("calendar_basis") == "governed_calendar_evidence"
-                    and row.get("calendar_basis") != "governed_calendar_evidence"
-                ):
-                    row["calendar_basis"] = "governed_calendar_evidence"
-                    rows_changed = True
-                sim_bid = _bounded_ladder_text(sim_row.get("_runtime_binding_id"), _MAX_LADDER_BINDING_ID_BYTES)
-                if sim_bid is not None and row.get("_runtime_binding_id") != sim_bid:
-                    row["_runtime_binding_id"] = sim_bid
-                    rows_changed = True
-                sim_pobs = _bounded_ladder_text(sim_row.get("_policy_observed_at"), _MAX_POLICY_OBSERVED_AT_BYTES)
-                if sim_pobs is not None and row.get("_policy_observed_at") != sim_pobs:
-                    row["_policy_observed_at"] = sim_pobs
-                    rows_changed = True
-                elif _policy_unavailable(sim_row) and sim_pobs is None and "_policy_observed_at" in row:
-                    row.pop("_policy_observed_at", None)
-                    rows_changed = True
-                if _policy_unavailable(sim_row) and sim_row.get("_observed_at") is not None:
-                    if row.get("_observed_at") != sim_row.get("_observed_at"):
-                        row["_observed_at"] = sim_row["_observed_at"]
-                        rows_changed = True
                 continue
 
             row_binding = row_proven_bindings.get(day_iso) or ""
@@ -2659,12 +2824,14 @@ def _reconcile_rows_from_events(
 
             if _apply_policy_to_row(row, target_pol):
                 rows_changed = True
-            if (
-                first_holiday_day is not None
-                and day_iso >= first_holiday_day
-                and row.get("calendar_basis") != "governed_calendar_evidence"
-            ):
-                row["calendar_basis"] = "governed_calendar_evidence"
+            expected_cal = (
+                "governed_calendar_evidence"
+                if (first_holiday_day is not None and day_iso >= first_holiday_day)
+                or (first_holiday_day is None and bool(holidays))
+                else "weekday_default_no_evidence"
+            )
+            if row.get("calendar_basis") != expected_cal:
+                row["calendar_basis"] = expected_cal
                 rows_changed = True
             if target_pobs is not None and row.get("_policy_observed_at") != target_pobs:
                 row["_policy_observed_at"] = target_pobs
@@ -3108,6 +3275,7 @@ def _record_policy_history_entry(
             elif (
                 _policy_unavailable(row_exact)
                 and not _is_quarantined_pre_upgrade_row(row_exact)
+                and not _is_rank1_missing_policy_row(row_exact)
                 and int(row_exact.get("_rank", 1)) >= 1
             ):
                 _consider_unavail({
@@ -3277,7 +3445,11 @@ def _store_policy(current: dict[str, Any], raw: Mapping[str, Any], basis: str, o
                     not had_resolved and prev_u_iso is not None and obs_iso != prev_u_iso
                 ):
                     _snapshot_outgoing_policy_to_history(current)
-                if (had_resolved and obs_iso != prev_day) or in_hist:
+                if (
+                    (had_resolved and obs_iso != prev_day)
+                    or (not had_resolved and prev_u_iso is not None and obs_iso != prev_u_iso)
+                    or in_hist
+                ):
                     _record_policy_history_entry(current, obs_iso, raw, basis, observed_at)
         if had_resolved:
             if obs_iso is not None and prev_day is not None and obs_iso < prev_day:
@@ -3398,6 +3570,8 @@ def _pick_day_policy_candidate(
                 pol["_unavailable"] = dict(u_map)
             return pol, (u_map.get("observed_at") if u_map else None), r.get("_policy_observed_at")
         if _policy_unavailable(r):
+            if _is_rank1_missing_policy_row(r):
+                return None
             obs_u = r.get("_observed_at") or r.get("_policy_observed_at")
             return {"unavailable_reason": r["policy_ref"]["unavailable_reason"]}, obs_u, obs_u
         return None
@@ -3453,6 +3627,39 @@ def _pick_day_policy_candidate(
     if h_obs is not None and r_obs is not None and _ts_compare(h_obs, r_obs) == -1:
         return r_cand
     return h_cand
+
+
+def _collect_day_history_and_rows(
+    current: Mapping[str, Any],
+    source_rows: Sequence[Mapping[str, Any]],
+    pool_str: str,
+    cur_binding: Optional[str],
+    day_iso: str,
+    binding_start_iso: Optional[str],
+) -> tuple[dict[str, Mapping[str, Any]], dict[str, Mapping[str, Any]]]:
+    raw_hist = current.get(POLICY_HISTORY_KEY)
+    hist_map: dict[str, Mapping[str, Any]] = {}
+    if isinstance(raw_hist, Mapping):
+        for k, v in raw_hist.items():
+            bk = _iso_day_str(k)
+            if bk is None or bk > day_iso or (binding_start_iso is not None and bk < binding_start_iso):
+                continue
+            clean_v, bad = _sanitize_policy_history_entry(v)
+            if not bad and clean_v is not None:
+                hist_map[bk] = clean_v
+    row_map: dict[str, Mapping[str, Any]] = {}
+    for r in source_rows:
+        if (
+            isinstance(r, Mapping)
+            and (not pool_str or str(r.get("pool_id") or "").strip() == pool_str)
+            and int(r.get("_rank", 0)) >= 1
+            and isinstance(r.get("as_of"), str)
+            and r["as_of"] <= day_iso
+            and (binding_start_iso is None or r["as_of"] >= binding_start_iso)
+            and (not cur_binding or str(r.get("_runtime_binding_id") or "").strip() == cur_binding)
+        ):
+            row_map[r["as_of"]] = r
+    return hist_map, row_map
 
 
 def _idle_policy_facts(
@@ -3534,28 +3741,9 @@ def _idle_policy_facts(
         return {"unavailable_reason": event_policy.get("unavailable_reason")}, event_created_at, event_created_at
 
     if resolved_day is not None and day_iso < resolved_day:
-        raw_hist = current.get(POLICY_HISTORY_KEY)
-        hist_map: dict[str, Mapping[str, Any]] = {}
-        if isinstance(raw_hist, Mapping):
-            for k, v in raw_hist.items():
-                bk = _iso_day_str(k)
-                if bk is None or bk > day_iso or (binding_start_iso is not None and bk < binding_start_iso):
-                    continue
-                clean_v, bad = _sanitize_policy_history_entry(v)
-                if not bad and clean_v is not None:
-                    hist_map[bk] = clean_v
-        row_map: dict[str, Mapping[str, Any]] = {}
-        for r in source_rows:
-            if (
-                isinstance(r, Mapping)
-                and (not pool_str or str(r.get("pool_id") or "").strip() == pool_str)
-                and int(r.get("_rank", 0)) >= 1
-                and isinstance(r.get("as_of"), str)
-                and r["as_of"] <= day_iso
-                and (binding_start_iso is None or r["as_of"] >= binding_start_iso)
-                and (not cur_binding or str(r.get("_runtime_binding_id") or "").strip() == cur_binding)
-            ):
-                row_map[r["as_of"]] = r
+        hist_map, row_map = _collect_day_history_and_rows(
+            current, source_rows, pool_str, cur_binding, day_iso, binding_start_iso
+        )
 
         exact_cand = _pick_day_policy_candidate(hist_map.get(day_iso), row_map.get(day_iso))
         if exact_cand is not None:
@@ -3589,6 +3777,28 @@ def _idle_policy_facts(
     if not had_resolved:
         prev_obs_day = _taipei_date(prev_obs)
         if prev_obs_day is not None and day < prev_obs_day:
+            hist_map, row_map = _collect_day_history_and_rows(
+                current, source_rows, pool_str, cur_binding, day_iso, binding_start_iso
+            )
+            exact_cand = _pick_day_policy_candidate(hist_map.get(day_iso), row_map.get(day_iso))
+            if exact_cand is not None:
+                return exact_cand
+            if truncated_through is not None and day_iso <= truncated_through:
+                return None, None, None
+            explicit_fail_candidates: dict[str, tuple[dict[str, Any], Optional[Any], Optional[Any]]] = {}
+            for d_iso in set(hist_map) | set(row_map):
+                if d_iso >= day_iso:
+                    continue
+                cand = _pick_day_policy_candidate(hist_map.get(d_iso), row_map.get(d_iso))
+                if cand is not None:
+                    u_reason = cand[0].get("unavailable_reason")
+                    if u_reason and u_reason not in (_QUARANTINE_UNAVAILABLE_REASON, "risk_policy_facts_missing"):
+                        explicit_fail_candidates[d_iso] = (cand[0], None, cand[2])
+            if explicit_fail_candidates:
+                latest_day = max(explicit_fail_candidates)
+                if truncated_through is not None and latest_day < truncated_through:
+                    return None, None, None
+                return explicit_fail_candidates[latest_day]
             return None, None, None
         unavail_at = prev_obs if prev_obs_day == day else None
         return {**stored, "_basis": basis}, unavail_at, prev_obs
@@ -3932,6 +4142,34 @@ def _reconcile_rank2_policy_for_day(
     return [(day_iso, "replaced")] if row_changed else []
 
 
+def _earliest_governed_calendar_day(
+    current: Mapping[str, Any],
+    rows: Sequence[Mapping[str, Any]],
+    pool_str: str,
+) -> Optional[str]:
+    cands: list[str] = []
+    tz = ZoneInfo(_CLOSES[_DEFAULT_MARKET][0])
+    for obs in current.get("quarter_equity_observations") or ():
+        if not isinstance(obs, Mapping) or obs.get("status") != "known":
+            continue
+        obs_hols, _ = holidays_from_marks(obs.get("mark_refs") or [])
+        if obs_hols:
+            obs_dt = _parse(obs.get("as_of"))
+            if obs_dt is not None:
+                cands.append(obs_dt.astimezone(tz).date().isoformat())
+    for r in rows:
+        if (
+            isinstance(r, Mapping)
+            and str(r.get("pool_id") or "").strip() == pool_str
+            and int(r.get("_rank", 0)) >= 1
+            and r.get("calendar_basis") == "governed_calendar_evidence"
+        ):
+            r_day = _iso_day_str(r.get("as_of"))
+            if r_day is not None:
+                cands.append(r_day)
+    return min(cands) if cands else None
+
+
 def apply_event(current: dict[str, Any], event: Mapping[str, Any], *, observation: Optional[Mapping[str, Any]],
                 metadata: Mapping[str, Any]) -> None:
     """Fold one event into the summary's snapshot rows. Never raises into the projection path."""
@@ -4087,7 +4325,13 @@ def _apply_event(current, event, *, observation, metadata) -> None:
             )
             if (
                 existing_same_day is not None
-                and int(existing_same_day.get("_rank", 0)) == 1
+                and (
+                    int(existing_same_day.get("_rank", 0)) == 1
+                    or (
+                        int(existing_same_day.get("_rank", 0)) >= 2
+                        and not _row_has_own_valuation_policy(existing_same_day)
+                    )
+                )
                 and not _is_quarantined_pre_upgrade_row(existing_same_day)
                 and not _different_bindings(existing_same_day, base, retire_unlabelled=retire_unlabelled)
             ):
@@ -4098,8 +4342,9 @@ def _apply_event(current, event, *, observation, metadata) -> None:
                 ):
                     ex_pol = _target_policy_from_row(existing_same_day)
                     if ex_pol is not None:
+                        ex_basis = str((existing_same_day.get("policy_ref") or {}).get("basis") or "last_valuation_event")
                         _record_policy_history_entry(
-                            current, base["as_of"], ex_pol, "last_valuation_event", ex_pobs
+                            current, base["as_of"], ex_pol, ex_basis, ex_pobs
                         )
             skip_refused_same_day = False
             if (
@@ -4233,15 +4478,24 @@ def _apply_event(current, event, *, observation, metadata) -> None:
                     if usable_acc is not None:
                         val_fc = usable_val.get("fill_count") if isinstance(usable_val, Mapping) else None
                         if usable_val is None or not isinstance(val_fc, int) or usable_acc["fill_count"] >= val_fc:
+                            cand.pop("as_of", None)
                             cand["initial_cash"] = usable_acc["initial_cash"]
                             cand["cash"] = usable_acc["cash"]
                             cand["equity"] = usable_acc["cash"]
                     if _finite(cand.get("equity")) is not None and _finite(cand.get("equity")) > 0:
                         idle_valuation = cand
 
+        earliest_cal_day = _earliest_governed_calendar_day(current, rows, str(pool_id).strip())
+
+        def _day_cal_basis(d_iso: str) -> str:
+            if holidays and (earliest_cal_day is None or d_iso >= earliest_cal_day):
+                return "governed_calendar_evidence"
+            return "weekday_default_no_evidence"
+
         if flat and (idle_valuation is not None):
             base, _ = build_idle_base(day=day, valuation=idle_valuation, metadata=idle_meta, pool_id=pool_id,
-                                      binding=binding, holidays=holidays, never_filled=never_filled)
+                                      binding=binding, holidays=holidays, never_filled=never_filled,
+                                      calendar_basis=_day_cal_basis(day.isoformat()))
             rank = 1
             if base is not None and never_filled:
                 start = _parse(
@@ -4281,7 +4535,7 @@ def _apply_event(current, event, *, observation, metadata) -> None:
                     )
                     back, _ = build_idle_base(day=b_day, valuation=idle_valuation, metadata=back_meta,
                                               pool_id=pool_id, binding=binding, holidays=holidays,
-                                              never_filled=True)
+                                              never_filled=True, calendar_basis=_day_cal_basis(b_day.isoformat()))
                     if back is not None:
                         if back_unavail_at is None:
                             back.pop("policy_unavailable", None)  # today's failed read says nothing about a past day
@@ -4316,7 +4570,7 @@ def _apply_event(current, event, *, observation, metadata) -> None:
                 rank = 0
             else:
                 base = _base_row(day, {}, {}, pool_id, binding,
-                                 "weekday_default_no_evidence" if not holidays else "governed_calendar_evidence",
+                                 _day_cal_basis(day.isoformat()),
                                  "owner_valuation_missing")
                 rank = 0
         if base is not None:
