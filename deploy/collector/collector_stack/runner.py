@@ -25,6 +25,7 @@ from .bundle import (
     CollectedItem,
     WrittenBundle,
     _atomic_write_json,
+    _parse_manifest_utc,
     utc_iso,
     verify_component_bundle_directory,
 )
@@ -1344,13 +1345,16 @@ def load_volume_component_symbols(root: Path) -> tuple[list[str], str | None]:
     return codes[:VOLUME_COMPONENTS_MAX_SYMBOLS], None
 
 
-def _verify_daily_component_bundle(bundle_dir: Path, run_id: str, trade_date: str) -> dict[str, Any]:
+def _verify_daily_component_bundle(
+    bundle_dir: Path, run_id: str, trade_date: str, *, index_path: Path | None = None
+) -> dict[str, Any]:
     """The manifest, when the stored bundle is this day's complete run: every row present and equal to its raw."""
     return verify_component_bundle_directory(
         bundle_dir,
         expected_source_id=VOLUME_COMPONENTS_SOURCE,
         expected_run_id=run_id,
         expected_trade_date=trade_date,
+        index_path=index_path,
     )
 
 
@@ -1360,9 +1364,16 @@ def _recover_volume_bundle(runner: CollectorRunner, run_id: str, trade_date: str
     The caller holds the publish lock. A damaged published bundle raises and is left as evidence.
     """
     _remove_unpublished_component_bundles(runner.root_dir)
-    found = False
-    for bundle_dir in sorted((runner.bundle_writer.bundles_dir / VOLUME_COMPONENTS_SOURCE).glob(f"*/{run_id}")):
-        manifest = _verify_daily_component_bundle(bundle_dir, run_id, trade_date)
+    index_path = runner.bundle_writer.bundles_dir / "index.json"
+    candidates = sorted((runner.bundle_writer.bundles_dir / VOLUME_COMPONENTS_SOURCE).glob(f"*/{run_id}"))
+    if len(candidates) > 1:
+        raise BundleIntegrityError(f"multiple volume component bundle directories for {run_id}")
+    validated: list[tuple[Path, dict[str, Any], datetime]] = []
+    for bundle_dir in candidates:
+        manifest = _verify_daily_component_bundle(bundle_dir, run_id, trade_date, index_path=index_path)
+        finished_dt = _parse_manifest_utc(manifest["finished_at"], "finished_at")
+        validated.append((bundle_dir, manifest, finished_dt))
+    for bundle_dir, manifest, finished_dt in validated:
         runner.bundle_writer._update_index(
             source_id=VOLUME_COMPONENTS_SOURCE, date_str=bundle_dir.parent.name, run_id=run_id,
             finished_at=manifest["finished_at"], status=manifest["status"],
@@ -1371,15 +1382,14 @@ def _recover_volume_bundle(runner: CollectorRunner, run_id: str, trade_date: str
         (bundle_dir / PUBLISHING_MARKER).unlink(missing_ok=True)
         with runner.state_store.transaction():
             state = runner.state_store.get_source_state(
-                VOLUME_COMPONENTS_STATE_KEY, now=_utc(manifest["finished_at"]))
+                VOLUME_COMPONENTS_STATE_KEY, now=finished_dt)
             # A refusal or pause recorded after this publish stays: finishing old work is not a new success.
-            if (not state.last_run_at or _utc(state.last_run_at) <= _utc(manifest["finished_at"])) and (
-                    not state.last_blocked_at or _utc(state.last_blocked_at) <= _utc(manifest["finished_at"])):
+            if (not state.last_run_at or _utc(state.last_run_at) <= finished_dt) and (
+                    not state.last_blocked_at or _utc(state.last_blocked_at) <= finished_dt):
                 runner.state_store.record_run_outcome(
                     source_id=VOLUME_COMPONENTS_STATE_KEY, run_id=run_id, finished_at=manifest["finished_at"],
                     policy_hash=manifest["fetch_policy_hash"], block_reason=None)
-        found = True
-    return found
+    return bool(validated)
 
 
 def _recover_earlier_volume_bundles(runner: CollectorRunner, trade_date: str) -> None:

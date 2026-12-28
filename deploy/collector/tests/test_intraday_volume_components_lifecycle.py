@@ -1327,8 +1327,14 @@ def test_same_day_refusal_survives_policy_change_unpause_and_restart(tmp_path, t
 @pytest.mark.parametrize("field, value", [
     ("finished_at", "bad"),
     ("finished_at", None),
+    ("finished_at", "2027-12-22T10:00:00Z"),
+    ("finished_at", "2026-12-22T09:59:59Z"),
+    ("finished_at", " 2026-12-22T10:00:00Z "),
+    ("finished_at", "2026-12-22T10:05:00Z"),
+    ("finished_at", "0001-01-01T00:00:00+08:00"),
     ("started_at", "bad"),
     ("started_at", None),
+    ("started_at", " 2026-12-22T10:00:00Z "),
     ("schema_version", 99),
     ("status", "partial"),
     ("source_id", "other-source"),
@@ -1353,6 +1359,39 @@ def test_recovery_rejects_invalid_manifest_metadata_without_corrupting_index(tmp
     assert bundle.is_dir() and len(transport.calls) == 4
 
 
+def test_recovery_and_pack_reject_non_200_item_and_utc_overflow_without_side_effects(tmp_path, test_hasher):
+    host, transport, runner = setup(tmp_path, test_hasher)
+    assert capture(runner, "18:00") == "captured"
+    (bundle,) = bundle_dirs(host)
+    index_path = host / "bundles" / "index.json"
+    index_before = index_path.read_bytes()
+    ledger_path = host / "state" / "same-day-close" / "volume-components.json"
+    ledger_path.unlink()
+    manifest_path = bundle / "manifest.json"
+    orig_manifest = manifest_path.read_bytes()
+
+    bad_status = json.loads(orig_manifest)
+    bad_status["items"][0]["http_status"] = 403
+    manifest_path.write_text(json.dumps(bad_status), encoding="utf-8")
+    assert capture(runner, "18:20") == "failed:BundleIntegrityError"
+    assert index_path.read_bytes() == index_before
+    assert not ledger_path.exists()
+    pack_bad = pack_bundles(host, sources=(SOURCE,), min_age_days=0, max_bundles=10, max_seconds=60,
+                            now=at("18:00", "2027-02-01"))
+    assert pack_bad.packed_count == 0 and pack_bad.failed_count == 1
+    assert "BundleIntegrityError" in pack_bad.failures[0]["error"]
+
+    overflow = json.loads(orig_manifest)
+    overflow["finished_at"] = "0001-01-01T00:00:00+08:00"
+    manifest_path.write_text(json.dumps(overflow), encoding="utf-8")
+    pack_ovf = pack_bundles(host, sources=(SOURCE,), min_age_days=0, max_bundles=10, max_seconds=60,
+                            now=at("18:00", "2027-02-01"))
+    assert pack_ovf.packed_count == 0 and pack_ovf.failed_count == 1
+    assert "BundleIntegrityError" in pack_ovf.failures[0]["error"]
+    assert index_path.read_bytes() == index_before
+    assert bundle.is_dir() and len(transport.calls) == 4
+
+
 @pytest.mark.parametrize("run_id", [None, "volume-components-manual"])
 @pytest.mark.parametrize("field, value", [
     ("source_id", "other-source"),
@@ -1360,8 +1399,14 @@ def test_recovery_rejects_invalid_manifest_metadata_without_corrupting_index(tmp
     ("status", "partial"),
     ("finished_at", "bad"),
     ("finished_at", None),
+    ("finished_at", "2027-12-22T10:00:00Z"),
+    ("finished_at", "2026-12-22T09:59:59Z"),
+    ("finished_at", " 2026-12-22T10:00:00Z "),
+    ("finished_at", "2026-12-22T10:05:00Z"),
+    ("finished_at", "0001-01-01T00:00:00+08:00"),
     ("started_at", "bad"),
     ("schema_version", 99),
+    ("item_http_status", 403),
 ])
 def test_prune_keeps_and_reports_packed_component_with_tampered_manifest_metadata(
     tmp_path, test_hasher, run_id, field, value
@@ -1378,10 +1423,36 @@ def test_prune_keeps_and_reports_packed_component_with_tampered_manifest_metadat
     index_before = index_path.read_bytes()
     manifest_path = bundle / "manifest.json"
     manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
-    manifest[field] = value
+    if field == "item_http_status":
+        manifest["items"][0]["http_status"] = value
+    else:
+        manifest[field] = value
     manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
 
     result = prune_bundles(host, archive_sources=(SOURCE,), now=at("18:00", "2029-01-02"))
 
     assert result.removed == [] and result.damaged == [bundle]
     assert bundle.is_dir() and index_path.read_bytes() == index_before
+
+
+def test_manual_multiday_component_bundle_packs_verifies_and_prunes_cleanly(tmp_path, test_hasher):
+    day2 = "2026-12-23"
+    transport = transport_with()
+    for category in CATEGORIES:
+        transport.register(component_url(category, day2),
+                           json.dumps(report_payload(category, day=day2), ensure_ascii=False))
+    host, _, runner = setup(tmp_path, test_hasher, transport)
+    runner.run_volume_components(
+        run_id="volume-components-two-day",
+        dates=[DAY, day2],
+        symbols_filter=SYMBOLS,
+        started_at=at("18:00"),
+        finished_at=at("18:00"),
+    )
+    (bundle,) = bundle_dirs(host)
+    packed = pack_bundles(host, sources=(SOURCE,), min_age_days=0, max_bundles=10, max_seconds=60,
+                          now=at("18:00", "2027-02-01"))
+    assert packed.packed_count == 1 and packed.failed_count == 0
+    result = prune_bundles(host, archive_sources=(SOURCE,), now=at("18:00", "2029-01-02"))
+    assert result.removed == [bundle] and result.damaged == []
+    assert not bundle.exists()

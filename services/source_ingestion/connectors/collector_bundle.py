@@ -307,7 +307,10 @@ def _strict_rfc2822_utc(text: str) -> datetime | None:
         return None
     if m["dow"] and _RFC2822_DOWS[local.weekday()] != m["dow"]:
         return None
-    return (local - offset).replace(tzinfo=timezone.utc)
+    try:
+        return (local - offset).replace(tzinfo=timezone.utc)
+    except OverflowError:
+        return None
 
 
 def _utc(value: Any, field_name: str, *, allow_rfc2822: bool = False) -> datetime:
@@ -322,7 +325,10 @@ def _utc(value: Any, field_name: str, *, allow_rfc2822: bool = False) -> datetim
             raise SourceEvidenceError(f"collector bundle {field_name} must be ISO-8601: {text!r}") from exc
     if parsed.tzinfo is None:
         parsed = parsed.replace(tzinfo=timezone.utc)
-    return parsed.astimezone(timezone.utc)
+    try:
+        return parsed.astimezone(timezone.utc)
+    except (ValueError, OverflowError) as exc:
+        raise SourceEvidenceError(f"collector bundle {field_name} is out of UTC range: {text!r}") from exc
 
 
 def _iso(value: datetime) -> str:
@@ -1764,6 +1770,91 @@ def _component_run_cited_caches(root: Path, files: Iterable[Path]) -> set[Path]:
             if resolved is not None:
                 caches.add(resolved[0].parent)
     return caches
+
+
+def _preserved_component_run_scope(
+    root: Path, preserved: Sequence[str]
+) -> tuple[set[Path], set[str], set[tuple[str, str, str]], set[str]]:
+    """Cited caches, row SHAs, (date, symbol, category) keys, and indeterminate dates for preserved runs."""
+    cited_caches: set[Path] = set()
+    protected_shas: set[str] = set()
+    protected_keys: set[tuple[str, str, str]] = set()
+    indeterminate_days: set[str] = set()
+    norm_base = root / "normalized" / VOLUME_COMPONENT_DATASET
+    for key in preserved:
+        day_p, _, run_p = key.partition("/")
+        run_files: list[Path] = [
+            cand for cand in root.glob(f"raw/*/{VOLUME_COMPONENT_DATASET}/date={day_p}/*")
+            if _component_run_id(cand.name) == run_p
+        ]
+        day_dir = norm_base / f"date={day_p}"
+        if day_dir.is_dir():
+            run_files.extend(
+                cand for cand in day_dir.iterdir()
+                if _component_run_id(cand.name) == run_p
+            )
+        cited_caches.update(_component_run_cited_caches(root, run_files))
+        has_intact_file = False
+        for path in run_files:
+            try:
+                data = gzip.decompress(path.read_bytes()) if path.name.endswith(".gz") else path.read_bytes()
+            except (OSError, EOFError, ValueError, zlib.error):
+                continue
+            complete = data[:data.rfind(b"\n") + 1]
+            lines = [line for line in complete.splitlines() if line.strip()]
+            file_ok = bool(data) and data.endswith(b"\n") and bool(lines)
+            for line in lines:
+                try:
+                    rec = json.loads(line)
+                except ValueError:
+                    file_ok = False
+                    continue
+                if not isinstance(rec, Mapping):
+                    file_ok = False
+                    continue
+                meta = rec.get("metadata")
+                if not isinstance(meta, Mapping):
+                    file_ok = False
+                    continue
+                body_raw = meta.get("body")
+                body_obj: Mapping[str, Any] = {}
+                if isinstance(body_raw, Mapping):
+                    body_obj = body_raw
+                elif isinstance(body_raw, str):
+                    try:
+                        parsed_body = json.loads(body_raw)
+                        if isinstance(parsed_body, Mapping):
+                            body_obj = parsed_body
+                    except ValueError:
+                        pass
+                norm_raw = meta.get("normalized_row")
+                norm_obj: Mapping[str, Any] = norm_raw if isinstance(norm_raw, Mapping) else {}
+                found_id = False
+                content_hash = meta.get("content_hash")
+                candidates_sha = (
+                    content_hash.removeprefix("sha256:") if isinstance(content_hash, str) else None,
+                    body_obj.get("item_content_sha256"),
+                    norm_obj.get("item_content_sha256"),
+                )
+                for raw_sha in candidates_sha:
+                    if isinstance(raw_sha, str):
+                        sha_low = raw_sha.strip().lower()
+                        if _COMPONENT_SHA256_RE.fullmatch(sha_low):
+                            protected_shas.add(sha_low)
+                            found_id = True
+                td = body_obj.get("trade_date") or norm_obj.get("trade_date") or meta.get("trade_date") or day_p
+                sym = body_obj.get("symbol") or norm_obj.get("symbol") or meta.get("symbol")
+                cat = body_obj.get("category") or norm_obj.get("category") or meta.get("category")
+                if isinstance(td, str) and td and isinstance(sym, str) and sym and isinstance(cat, str) and cat:
+                    protected_keys.add((td, sym, cat))
+                    found_id = True
+                if not found_id:
+                    file_ok = False
+            if file_ok:
+                has_intact_file = True
+        if not has_intact_file:
+            indeterminate_days.add(day_p)
+    return cited_caches, protected_shas, protected_keys, indeterminate_days
 
 
 def _path_present(path: Path) -> bool:
@@ -3864,6 +3955,14 @@ class CollectorBundleAdapter:
             replayed_component = replay and is_component_entry
             has_later_bundle = (not replay) and any(k > key for _, k, _ in pending)
             isolate_component_errors = is_component_entry and (replay or has_later_bundle or bool(verified))
+            if not replay and is_component_entry and has_later_bundle and self._turn(transport, entry)[1]:
+                logger.error(
+                    "volume components %s previously failed; isolating to advance later bundles",
+                    raw_entry_run_id,
+                )
+                unreadable.add(key)
+                isolated_component_keys.add(key)
+                continue
             hold.rereads += replayed_component  # charged before the first read, so a failed one counts too
             try:
                 if self._priority_latest_enabled() and priority_state.get("items") and key < str(priority_state.get("key") or ""):
@@ -4081,16 +4180,13 @@ class CollectorBundleAdapter:
                 if isolate_component_errors:  # a slow one must not stay in front of the others
                     self._send_back(self._component_key(transport, entry), failed=True)
                     hold.claimed, hold.admitted, hold.reserved_bytes = claimed, admitted, reserved_bytes
-                    if deadline is not None and time.monotonic() >= deadline:
-                        if replay:
-                            break
-                        if verified:
-                            unverified_pending = True
-                            break
-                        raise
                     logger.error("volume components %s timed out: %s", raw_entry_run_id, exc)
                     unreadable.add(key)
                     isolated_component_keys.add(key)
+                    if deadline is not None and time.monotonic() >= deadline:
+                        if not replay:
+                            unverified_pending = True
+                        break
                     if not has_later_bundle and not replay:
                         unverified_pending = True
                     continue
@@ -4563,9 +4659,15 @@ class CollectorBundleAdapter:
             return None
         if bundle.status != "partial":
             return None
+        if _is_component_run_id_candidate(bundle.run_id):
+            return None
         trade_day = _run_trade_date(bundle.run_id)
         reason = bundle.manifest.get("reason")
-        ordered_entries = sorted(source_entries, key=lambda pair: pair[0])
+        price_source_entries = [
+            (k, e) for k, e in source_entries
+            if not _is_component_run_id_candidate(_raw_run_id(e))
+        ]
+        ordered_entries = sorted(price_source_entries, key=lambda pair: pair[0])
 
         # Nonempty partials stay barriers, except the existing price-history
         # same-trade-date late-data superseding rule (PR #7663).
@@ -4581,6 +4683,7 @@ class CollectorBundleAdapter:
                     raise TimeoutError("collector partial recovery exceeded the operation deadline")
                 later = self._verified_metadata(transport, entry)
                 if (later.status == "complete" and later.items
+                        and any(str(r.get("dataset") or "") != VOLUME_COMPONENT_DATASET for r in later.items)
                         and {str(r.get("trade_date") or "") for r in later.items} == {trade_day}):
                     return f"superseded:{later.run_id}", None
             return None
@@ -4599,7 +4702,8 @@ class CollectorBundleAdapter:
                 if deadline is not None and time.monotonic() >= deadline:
                     raise TimeoutError("collector partial recovery exceeded the operation deadline")
                 later = self._verified_metadata(transport, entry)
-                if later.status != "complete" or not later.items:
+                if (later.status != "complete" or not later.items
+                        or not any(str(r.get("dataset") or "") != VOLUME_COMPONENT_DATASET for r in later.items)):
                     continue
                 if trade_day is not None:
                     if trade_day in {str(r.get("trade_date") or "") for r in later.items}:
@@ -4619,11 +4723,12 @@ class CollectorBundleAdapter:
                 raise TimeoutError("collector partial recovery exceeded the operation deadline")
             later = self._verified_metadata(transport, entry)
             if (later.status == "complete" and later.items
+                    and any(str(r.get("dataset") or "") != VOLUME_COMPONENT_DATASET for r in later.items)
                     and trade_day in {str(r.get("trade_date") or "") for r in later.items}):
                 return f"superseded:{later.run_id}", None
         if self.source_id in _PRICE_HISTORY_PEERS:
             try:
-                closure = self._confirm_market_closure(transport, bundle, trade_day, source_entries, deadline)
+                closure = self._confirm_market_closure(transport, bundle, trade_day, price_source_entries, deadline)
             except TimeoutError:
                 raise
             except (SourceEvidenceError, ValueError, OSError):
@@ -4645,7 +4750,8 @@ class CollectorBundleAdapter:
                     if deadline is not None and time.monotonic() >= deadline:
                         raise TimeoutError("collector partial recovery exceeded the operation deadline")
                     later = self._verified_metadata(transport, entry)
-                    if later.status == "complete" and later.items:
+                    if (later.status == "complete" and later.items
+                            and any(str(r.get("dataset") or "") != VOLUME_COMPONENT_DATASET for r in later.items)):
                         return f"market_closure:{trade_day}", None
         for key, entry in ordered_entries:
             if key <= bundle.cursor or entry.get("status", "complete") != "complete":
@@ -4656,6 +4762,7 @@ class CollectorBundleAdapter:
                 raise TimeoutError("collector partial recovery exceeded the operation deadline")
             later = self._verified_metadata(transport, entry)
             if (later.status == "complete" and later.items
+                    and any(str(r.get("dataset") or "") != VOLUME_COMPONENT_DATASET for r in later.items)
                     and trade_day in {str(r.get("trade_date") or "") for r in later.items}):
                 return f"superseded:{later.run_id}", None
         return None
@@ -4684,6 +4791,8 @@ class CollectorBundleAdapter:
     ) -> tuple[str, dict[str, Any]] | None:
         # The sweep must not have any complete bundle of this date on this venue.
         for _, entry in source_entries:
+            if _is_component_run_id_candidate(_raw_run_id(entry)):
+                continue
             if _run_trade_date(str(entry.get("run_id") or "")) == trade_day and entry.get("run_id") != bundle.run_id:
                 other = self._verify_ordered_bundle(
                     transport, expected_source_id=self.source_id, entry=entry, item_window=(0, 0), deadline=deadline)
@@ -4694,6 +4803,7 @@ class CollectorBundleAdapter:
         peer_runs = []
         for entry in peer_index.get("bundles", []):
             if (isinstance(entry, dict) and str(entry.get("source_id") or "") == peer_id
+                    and not _is_component_run_id_candidate(_raw_run_id(entry))
                     and _run_trade_date(str(entry.get("run_id") or "")) == trade_day):
                 peer = self._verify_ordered_bundle(
                     transport, expected_source_id=peer_id, entry=entry, item_window=(0, 0), deadline=deadline)
@@ -6247,6 +6357,10 @@ class CollectorBundleAdapter:
         )
         unsealed_index = _unsealed_bundle_index(unsealed_bundle, cache)
         token = _UNSEALED_RECOVERY_INDEX.set(unsealed_index)
+        preserved: list[str] = []
+        protected_shas: set[str] = set()
+        protected_keys: set[tuple[str, str, str]] = set()
+        indeterminate_days: set[str] = set()
         try:
             if _DEFER_ACK.get():  # only a configured delivery writes its rows while it holds the lock
                 preserved = set_aside_torn_component_runs(
@@ -6259,32 +6373,32 @@ class CollectorBundleAdapter:
                 if preserved:
                     hold.damaged_runs.update(preserved)
                     # Do not seal, duplicate rows, or recreate a cache referenced by a preserved damaged run.
-                    cache_resolved = cache.resolve()
-                    raw_root = self._raw_root()
-                    norm_base = raw_root / "normalized" / VOLUME_COMPONENT_DATASET
-                    cites_this_cache = False
-                    for key in preserved:
-                        day_p, _, run_p = key.partition("/")
-                        run_files: list[Path] = [
-                            cand for cand in raw_root.glob(f"raw/*/{VOLUME_COMPONENT_DATASET}/date={day_p}/*")
-                            if _component_run_id(cand.name) == run_p
-                        ]
-                        day_dir = norm_base / f"date={day_p}"
-                        if day_dir.is_dir():
-                            run_files.extend(
-                                cand for cand in day_dir.iterdir()
-                                if _component_run_id(cand.name) == run_p
-                            )
-                        dirs = _component_run_cited_caches(raw_root, run_files)
-                        if cache_resolved in dirs or (not dirs and run_files):
-                            cites_this_cache = True
-                            break
-                    if cites_this_cache:
+                    cited_caches, protected_shas, protected_keys, indeterminate_days = (
+                        _preserved_component_run_scope(self._raw_root(), preserved)
+                    )
+                    if cache.resolve() in cited_caches:
                         hold.damaged_run_caches.add(bundle.cursor)
                         return replace(bundle, items=())
             view = self._components_view(bundle)
         finally:
             _UNSEALED_RECOVERY_INDEX.reset(token)
+        if preserved and view.status == "complete" and view.items:
+            allowed_rows: list[Mapping[str, Any]] = []
+            blocked_rows = False
+            for row in view.items:
+                row_day = str(row.get("trade_date") or "")
+                row_key = (row_day, str(row.get("symbol") or ""), str(row.get("category") or ""))
+                if (
+                    row_day in indeterminate_days
+                    or self._item_sha(view, row) in protected_shas
+                    or row_key in protected_keys
+                ):
+                    blocked_rows = True
+                else:
+                    allowed_rows.append(row)
+            if blocked_rows:
+                hold.damaged_run_caches.add(bundle.cursor)
+                view = replace(view, items=tuple(allowed_rows))
         rows = tuple(row for row in view.items if self._item_sha(view, row) not in hold.claimed)
         if not self._component_cache_intact(bundle):
             hold.damaged.add(bundle.cursor)  # nothing is written over it, and it is never sealed again

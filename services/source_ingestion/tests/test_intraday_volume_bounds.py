@@ -2520,7 +2520,12 @@ def test_fresh_store_latest_corrupt_component_delivers_earlier_price_and_recover
         original = target.read_bytes()
         target.write_text("{", encoding="utf-8")
     else:
-        target = next((comp_dir / "raw").iterdir())
+        manifest_data = json.loads((comp_dir / "manifest.json").read_text(encoding="utf-8"))
+        listed_item = next(
+            i for i in sorted(manifest_data["items"], key=lambda it: it["item_id"])
+            if "-2330-" in i["item_id"]
+        )
+        target = comp_dir / listed_item["raw_path"]
         original = target.read_bytes()
         target.write_bytes(original + b"x")
 
@@ -2557,4 +2562,308 @@ def test_fresh_store_latest_corrupt_component_delivers_earlier_price_and_recover
     assert len(replayed.records) == 8 and _stored(root) == _expected("0050", "2330")
     assert collector_bundle.sealed_component_cache(_cache_dirs(root)[0])
     settled = _deliver(adapter, root, cursor=after.next_cursor, run="settled-fresh-fixed")
+    assert settled.observed["health_state"] == "healthy", settled.observed["reasons"]
+
+
+# ---- 7ac0cf0a1c regressions: partial exclusion, UTC overflow, cross-run_id, slow timeout -----------
+
+
+@pytest.mark.parametrize("cadence", [0, 1800])
+@pytest.mark.parametrize("reason", ["fetch_failed", "parse_failed", "no_data_for_date"])
+def test_price_partial_is_never_superseded_by_components_and_recovers_with_real_price(
+    tmp_path, monkeypatch, cadence, reason
+):
+    monkeypatch.setenv(ENV, "2330.TWSE,0050.TWSE")
+    root, host = tmp_path / "root", tmp_path / "host"
+    adapter = replace(_adapter(host, root), cadence_seconds=cadence)
+    bundle_mod, config_mod, reports = _collector_modules()
+    source = reports.SOURCE
+    policy = config_mod.load_collector_config(config_mod.DEFAULT_POLICY_PATH, env={}).get_source(source)
+    writer = bundle_mod.BundleWriter(host, policies={source: policy})
+    writer.write_bundle(
+        policy=policy, run_id=PRICE_RUN, items=[], status="partial",
+        reason=reason, started_at=PRICE_AT, finished_at=PRICE_AT,
+    )
+    _host_status(host, status="partial", reason=reason)
+    _publish_components_after_price(host, status="partial", reason=reason)
+
+    before_price = _deliver(adapter, root, cursor=None, run="before-real-price")
+    resolved = before_price.observed.get("resolved_partial_bundles") or []
+    assert not any(str(r.get("resolution") or "").startswith("superseded:volume-components-") for r in resolved), resolved
+    assert before_price.next_cursor is None or before_price.next_cursor.endswith("|items=0"), before_price.next_cursor
+    assert not before_price.records and not _stored(root)
+
+    # Truncating the component manifest must not block a later real price from resolving the partial.
+    comp_dir = _component_bundle(host)
+    manifest_path = comp_dir / "manifest.json"
+    orig_manifest = manifest_path.read_bytes()
+    manifest_path.write_text("{", encoding="utf-8")
+    _publish_price_again(host)
+
+    after_price = _deliver(adapter, root, cursor=None, run="after-real-price")
+    resolved_after = after_price.observed.get("resolved_partial_bundles") or []
+    assert any(
+        r.get("run_id") == PRICE_RUN and r.get("resolution") == f"superseded:{PRICE_RUN}-later"
+        for r in resolved_after
+    ), resolved_after
+    assert after_price.records
+    assert after_price.next_cursor and after_price.next_cursor.endswith(f"{PRICE_RUN}-later")
+    assert after_price.observed["health_state"] == "degraded", after_price.observed
+    assert "collector_volume_components_unreadable:1" in after_price.observed["reasons"], after_price.observed
+
+    # Restoring the component manifest replays all 8 rows, seals the cache, and settles healthy.
+    manifest_path.write_bytes(orig_manifest)
+    replayed = _deliver(adapter, root, cursor=after_price.next_cursor, run="replay-after-partial")
+    assert len(replayed.records) == 8 and _stored(root) == _expected("0050", "2330")
+    assert collector_bundle.sealed_component_cache(_cache_dirs(root)[0])
+    settled = _deliver(adapter, root, cursor=after_price.next_cursor, run="settled-after-partial")
+    assert settled.observed["health_state"] == "healthy", settled.observed["reasons"]
+
+
+@pytest.mark.parametrize("truncate_component", [False, True])
+def test_legitimate_market_closure_resolves_with_component_bundle_present(
+    tmp_path, monkeypatch, truncate_component
+):
+    from services.source_ingestion.tests.test_collector_partial_bundle_resolution import write_calendar
+
+    monkeypatch.setenv(ENV, "2330.TWSE,0050.TWSE")
+    root, host = tmp_path / "root", tmp_path / "host"
+    write_calendar(root, ["2026-01-01", "2026-02-17"])
+    bundle_mod, config_mod, reports = _collector_modules()
+    cfg = config_mod.load_collector_config(config_mod.DEFAULT_POLICY_PATH, env={})
+    twse_policy = cfg.get_source(reports.SOURCE)
+    tpex_policy = cfg.get_source("collector-tw-tpex-price-history")
+    writer = bundle_mod.BundleWriter(host, policies={reports.SOURCE: twse_policy, tpex_policy.source_id: tpex_policy})
+    writer.write_bundle(
+        policy=twse_policy, run_id=PRICE_RUN, items=[], status="partial",
+        reason="no_data_for_date", started_at=PRICE_AT, finished_at=PRICE_AT,
+    )
+    writer.write_bundle(
+        policy=tpex_policy, run_id=PRICE_RUN, items=[], status="partial",
+        reason="no_data_for_date", started_at=PRICE_AT, finished_at=PRICE_AT,
+    )
+    _host_status(host, status="partial", reason="no_data_for_date")
+    _publish_components_after_price(host, status="partial", reason="no_data_for_date")
+    if truncate_component:
+        (_component_bundle(host) / "manifest.json").write_text("{", encoding="utf-8")
+    next_day = "2026-12-23"
+    spider, transport, _ = reports.make_spider({})
+    fields = ["證券代號", "證券名稱", "成交股數", "開盤價", "最高價", "最低價", "收盤價"]
+    table = {"fields": fields, "data": [["2330", "台積電", "26,016,548", "2,150", "2,180", "2,140", "2,155"]]}
+    transport.register(spider.build_date_url(next_day),
+                       json.dumps({"stat": "OK", "date": "20261223", "tables": [table]}))
+    writer.write_bundle(
+        policy=twse_policy, run_id=f"close-{next_day}-1440",
+        items=spider.collect(dates=(next_day,), fetched_at="2026-12-23T06:40:00Z"),
+        started_at="2026-12-23T06:40:00Z", finished_at="2026-12-23T06:40:00Z",
+    )
+    _host_status(host, last_run_id=f"close-{next_day}-1440", last_run_at="2026-12-23T06:40:00Z")
+    adapter = replace(_adapter(host, root), cadence_seconds=0)
+
+    res = _deliver(adapter, root, cursor=None, run="closure-with-component")
+    resolved = res.observed.get("resolved_partial_bundles") or []
+    assert any(
+        r.get("run_id") == PRICE_RUN and r.get("resolution") == f"market_closure:{DEC22}"
+        for r in resolved
+    ), resolved
+    assert res.next_cursor and res.next_cursor.endswith(f"close-{next_day}-1440")
+
+
+@pytest.mark.parametrize("cadence", [0, 1800])
+def test_component_index_utc_overflow_finished_at_isolates_advances_prices_and_recovers(
+    tmp_path, monkeypatch, cadence
+):
+    root, host, adapter, cursor = _setup_after_price(tmp_path, monkeypatch)
+    adapter = replace(adapter, cadence_seconds=cadence)
+    _publish_price_again(host)
+    index_path = host / "bundles" / "index.json"
+    orig_index = index_path.read_bytes()
+    index = json.loads(orig_index)
+    bad_entry = None
+    for entry in index["bundles"]:
+        if entry["run_id"].startswith("volume-components-"):
+            entry["finished_at"] = "0001-01-01T00:00:00+08:00"
+            bad_entry = dict(entry)
+    index_path.write_text(json.dumps(index), encoding="utf-8")
+    assert bad_entry is not None
+
+    with pytest.raises(SourceEvidenceError):
+        collector_bundle.verify_bundle(
+            LocalDirectoryBundleTransport(host),
+            expected_source_id=adapter.source_id,
+            entry=bad_entry,
+        )
+
+    res = _deliver(adapter, root, cursor=cursor, run="overflow-idx")
+    assert res.records
+    assert res.next_cursor and res.next_cursor.endswith(f"{PRICE_RUN}-later")
+    assert not _stored(root) and not _cache_dirs(root)
+    assert res.observed["health_state"] == "degraded", res.observed
+    assert "collector_volume_components_unreadable:1" in res.observed["reasons"], res.observed
+    assert not res.no_new_data
+
+    index_path.write_bytes(orig_index)
+    replayed = _deliver(adapter, root, cursor=res.next_cursor, run="replay-overflow-fixed")
+    assert len(replayed.records) == 8 and _stored(root) == _expected("0050", "2330")
+    assert collector_bundle.sealed_component_cache(_cache_dirs(root)[0])
+    settled = _deliver(adapter, root, cursor=res.next_cursor, run="settled-overflow-fixed")
+    assert settled.observed["health_state"] == "healthy", settled.observed["reasons"]
+
+
+@pytest.mark.parametrize("norm_damage", ["removed", "emptied", "truncated"])
+def test_protected_torn_run_blocks_cross_run_id_republish_keeps_unrelated_and_recovers(
+    tmp_path, monkeypatch, norm_damage
+):
+    root, host, adapter, cursor, cache = _stopped_before_ack(tmp_path, monkeypatch)
+    pin = tmp_path / "pin.json"
+    pin.write_text(json.dumps({"ingest_run_id": "components-1"}), encoding="utf-8")
+    monkeypatch.setenv("SOURCE_INGEST_PIN_EVIDENCE_PATHS", str(pin))
+    (root / "normalized" / "tw_price_1m").mkdir(parents=True, exist_ok=True)
+    monkeypatch.setenv("INTRADAY_STORE_ROOT", str(root))
+
+    (raw,) = root.glob("raw/*/tw_price_daily_volume_components/date=2026-12-22/components-1.jsonl")
+    norm = root / "normalized" / "tw_price_daily_volume_components" / "date=2026-12-22" / "components-1.jsonl"
+    raw_before = raw.read_bytes()
+    norm_before = norm.read_bytes()
+    assert len(raw_before.splitlines()) == 8
+
+    # Set up 1-minute store for 2330 so reconciliation can be checked directly.
+    _odd_lot_case(root, "2330")
+
+    if norm_damage == "removed":
+        norm.unlink()
+    elif norm_damage == "emptied":
+        norm.write_bytes(b"")
+    else:
+        norm.write_bytes(norm_before[:10])
+
+    # Republish the exact same rows under a different run_id (LATER) plus an unrelated price run.
+    _publish_components(host, _items(), run_id=LATER)
+    _publish_price_again(host)
+
+    repub = _deliver(_adapter(host, root), root, cursor=cursor, run="repub-later")
+    assert not any(r.metadata.get("dataset") == "tw_price_daily_volume_components" for r in repub.records)
+    assert any(r.metadata.get("dataset") == "tw_price_daily" for r in repub.records)
+    assert len(_lines(root, "raw")) == 8
+    assert raw.read_bytes() == raw_before
+    assert not list(root.rglob(f"bundle-{LATER}"))
+    assert not (cache / "persisted_boundary.json").exists()
+    assert not list(root.rglob("*.damaged"))
+    assert repub.observed["health_state"] == "degraded", repub.observed
+    assert "collector_volume_components_run_damaged:1" in repub.observed["reasons"], repub.observed
+    assert not repub.no_new_data
+
+    # Branch A: restoring the original normalized file keeps 8 distinct keys and 2330 pass.
+    norm.write_bytes(norm_before)
+    _restart()
+    collector_bundle._COMPONENT_SEALED.clear()
+    collector_bundle._COMPONENT_CITATIONS.clear()
+    collector_bundle._COMPONENT_RUN_DIGESTS.clear()
+    collector_bundle._COMPONENT_MANIFEST_ITEMS.clear()
+    collector_bundle._COMPONENT_UNVERIFIED_CACHES.clear()
+
+    restored_res = _deliver(_adapter(host, root), root, cursor=repub.next_cursor, run="after-restore")
+    assert not restored_res.records
+    assert len(_lines(root, "raw")) == 8
+    assert len(_lines(root, "normalized")) == 8
+    assert _stored(root) == _expected("0050", "2330")
+    assert _basis(root, "2330")[0] == "pass"
+    settled_a = _deliver(_adapter(host, root), root, cursor=repub.next_cursor, run="settled-restore")
+    assert settled_a.observed["health_state"] == "healthy", settled_a.observed["reasons"]
+
+    # Branch B: separate run unpinning recovers all 8 rows once with zero duplicates and 2330 pass.
+    tmp_b = tmp_path / "unpin"
+    root_b, host_b, adapter_b, cursor_b, cache_b = _stopped_before_ack(tmp_b, monkeypatch)
+    monkeypatch.setenv("SOURCE_INGEST_PIN_EVIDENCE_PATHS", str(pin))
+    (root_b / "normalized" / "tw_price_1m").mkdir(parents=True, exist_ok=True)
+    monkeypatch.setenv("INTRADAY_STORE_ROOT", str(root_b))
+    _odd_lot_case(root_b, "2330")
+    norm_b = root_b / "normalized" / "tw_price_daily_volume_components" / "date=2026-12-22" / "components-1.jsonl"
+    if norm_damage == "removed":
+        norm_b.unlink()
+    elif norm_damage == "emptied":
+        norm_b.write_bytes(b"")
+    else:
+        norm_b.write_bytes(norm_b.read_bytes()[:10])
+    _publish_components(host_b, _items(), run_id=LATER)
+    _host_status(host_b)
+    blocked_b = _deliver(_adapter(host_b, root_b), root_b, cursor=cursor_b, run="blocked-b")
+    assert not blocked_b.records and len(_lines(root_b, "raw")) == 8
+    assert not list(root_b.rglob(f"bundle-{LATER}"))
+
+    no_pin = tmp_b / "no-pins.json"
+    no_pin.write_text(json.dumps({"note": "unpinned"}), encoding="utf-8")
+    monkeypatch.setenv("SOURCE_INGEST_PIN_EVIDENCE_PATHS", str(no_pin))
+    _restart()
+    collector_bundle._COMPONENT_SEALED.clear()
+    collector_bundle._COMPONENT_CITATIONS.clear()
+    collector_bundle._COMPONENT_RUN_DIGESTS.clear()
+    collector_bundle._COMPONENT_MANIFEST_ITEMS.clear()
+    collector_bundle._COMPONENT_UNVERIFIED_CACHES.clear()
+
+    rec_b = _deliver(_adapter(host_b, root_b), root_b, cursor=blocked_b.next_cursor, run="recover-b")
+    assert len(rec_b.records) == 8
+    assert len(_stored(root_b)) == 8 and _stored(root_b) == _expected("0050", "2330")
+    assert _basis(root_b, "2330")[0] == "pass"
+    assert len(_cache_dirs(root_b)) == 1
+    assert collector_bundle.sealed_component_cache(_cache_dirs(root_b)[0])
+    settled_b = _deliver(_adapter(host_b, root_b), root_b, cursor=blocked_b.next_cursor, run="settled-b")
+    assert settled_b.observed["health_state"] == "healthy", settled_b.observed["reasons"]
+
+
+@pytest.mark.parametrize("cadence", [0, 1800])
+def test_component_manifest_timeout_over_budget_isolates_across_turns_advances_prices_and_recovers(
+    tmp_path, monkeypatch, cadence
+):
+    clock = [0.0]
+    monkeypatch.setattr(collector_bundle.time, "monotonic", lambda: clock[0])
+
+    class _SlowComponentManifestTransport(LocalDirectoryBundleTransport):
+        def __init__(self, root_dir: Path):
+            super().__init__(root_dir)
+            self.fail_component_manifest = True
+            self.component_manifest_calls = 0
+
+        def read(self, relative_path: str, *, max_bytes: int) -> bytes:
+            if (
+                self.fail_component_manifest
+                and "volume-components-" in relative_path
+                and relative_path.endswith("/manifest.json")
+            ):
+                self.component_manifest_calls += 1
+                clock[0] += 31.0
+                raise TimeoutError("simulated slow component manifest timeout")
+            return super().read(relative_path, max_bytes=max_bytes)
+
+    root, host, adapter, cursor = _setup_after_price(tmp_path, monkeypatch)
+    _publish_price_again(host)
+    transport = _SlowComponentManifestTransport(host)
+    adapter = replace(adapter, transport=transport, cadence_seconds=cadence, read_budget_seconds=30)
+
+    cur = cursor
+    results = []
+    calls_per_pull = []
+    for i in range(3):
+        clock[0] = i * 100.0
+        before_calls = transport.component_manifest_calls
+        res = _deliver(adapter, root, cursor=cur, run=f"slow-timeout-{i}")
+        calls_per_pull.append(transport.component_manifest_calls - before_calls)
+        results.append(res)
+        cur = res.next_cursor
+
+    assert cur and cur.endswith(f"{PRICE_RUN}-later"), [r.next_cursor for r in results]
+    assert any(r.records for r in results)
+    assert not _stored(root) and not _cache_dirs(root)
+    assert calls_per_pull == [1, 0, 1], calls_per_pull
+    for res in results:
+        assert res.observed["health_state"] == "degraded", res.observed
+        assert "collector_volume_components_unreadable:1" in res.observed["reasons"], res.observed
+        assert not res.no_new_data
+
+    transport.fail_component_manifest = False
+    clock[0] = 500.0
+    replayed = _deliver(adapter, root, cursor=cur, run="replay-slow-fixed")
+    assert len(replayed.records) == 8 and _stored(root) == _expected("0050", "2330")
+    assert collector_bundle.sealed_component_cache(_cache_dirs(root)[0])
+    settled = _deliver(adapter, root, cursor=cur, run="settled-slow-fixed")
     assert settled.observed["health_state"] == "healthy", settled.observed["reasons"]
