@@ -13,6 +13,7 @@ from .incident import (
     IncidentError,
     IncidentStore,
     Postmortem,
+    _postmortem_tenant_visible,
     _serialized_store_read,
     _serialized_store_write,
     build_incident_timeline,
@@ -168,6 +169,7 @@ class PostgresIncidentStore(IncidentStore):
         limit: Optional[int] = None,
         q_sql_needle: Optional[str] = None,
         tenant_id: Optional[str] = None,
+        legacy_default_tenant_id: Optional[str] = None,
     ) -> tuple:
         """Exact ``(page, total, hidden_infrastructure_count)`` without loading
         every payload and without HISTORY_READ_ROW_CAP.
@@ -183,15 +185,9 @@ class PostgresIncidentStore(IncidentStore):
             escaped = (
                 (q_sql_needle or "").replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
             )
-            candidates = owner.select_where(
+            index_rows = owner.select_where(
                 "payload::text ILIKE %s", ("%" + escaped + "%",)
             )
-            index_rows: list = []
-            for full in candidates:
-                if matcher(full):
-                    row = {f: full.get(f) for f in self._PM_INDEX_FIELDS}
-                    row["incident_evidence_summary"] = full.get("incident_evidence_summary")
-                    index_rows.append(row)
         else:
             index_rows = [
                 dict(zip(self._PM_INDEX_FIELDS, rec))
@@ -201,11 +197,15 @@ class PostgresIncidentStore(IncidentStore):
             index_rows, incident_id=incident_id, binding_id=binding_id,
             statuses=statuses, hide_infrastructure=hide_infrastructure,
             offset=offset, limit=limit, tenant_id=tenant_id,
+            legacy_default_tenant_id=legacy_default_tenant_id, matcher=matcher,
         )
         pms: list[Postmortem] = []
         for row in page:
             full = owner.get(row["postmortem_id"])
-            if full is not None:
+            # Ownership can change between the index query and this fetch.
+            if full is not None and _postmortem_tenant_visible(
+                full.get("tenant_id"), tenant_id, legacy_default_tenant_id,
+            ):
                 pms.append(Postmortem.from_dict(full))
         return pms, total, hidden
 

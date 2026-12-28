@@ -117,6 +117,32 @@ def read(client, **params):
     return response.json()
 
 
+def test_history_counts_scoped_drafts_from_owner_total_and_proposals_once():
+    class PagedOwner(Owner):
+        def list_postmortems(self, **kwargs):
+            pytest.fail("History must not load the draft inventory")
+
+        def list_postmortems_page(self, *, status, page_size):
+            self._count("page", (status, page_size))
+            if status != "draft":
+                return {"items": [], "total": 0}
+            return {
+                "items": [{"postmortem_id": "legacy", "tenant_id": None, "status": "draft"}],
+                "total": 3, "hidden_infrastructure_count": 5, "next_page_token": "1",
+            }
+
+    owner = PagedOwner()
+    proposed = dict(owner.decisions[2], tenant_id="tenant", subject_class="strategy")
+    owner.decisions = [owner.decisions[0], proposed, dict(proposed)]
+    with client_for(owner, projection=None) as client:
+        result = read(client, view="history", page_size=1)
+    counts = result["data"]["auto_proposal_counts"]
+    assert counts["postmortem_draft"] == 3
+    assert counts["threshold"] == counts["total"] == 1
+    assert owner.calls["page", ("draft", 1)] == 1
+    assert sum(n for (kind, _), n in owner.calls.items() if kind == "page") == 2
+
+
 @pytest.mark.parametrize("page_size", [1, 20, 200])
 def test_each_owner_record_once_per_request(page_size):
     owner = Owner()

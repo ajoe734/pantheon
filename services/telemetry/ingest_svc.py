@@ -1029,6 +1029,34 @@ def build_postgres_write_fn(
     return _postgres_write
 
 
+def _ladder_binding(
+    event: dict[str, Any], identity: dict[str, str], binding_ids: list[str],
+) -> str | None:
+    """Validate the authenticated paper envelope before trusting a policy read."""
+    meta = event.get("metadata", {})
+    envelope = event.get("correlation_envelope", {})
+    if not isinstance(meta, dict) or not isinstance(envelope, dict):
+        return None
+    if "risk_policy_facts" in meta and not isinstance(meta["risk_policy_facts"], dict):
+        return None
+    if event.get("deployment_stage") != "paper" or event.get("execution_mode", "paper") != "paper":
+        return None
+    if any(event.get(k) != v or meta.get(k, v) != v for k, v in identity.items()):
+        return None
+    if envelope.get("tenant_id", identity["tenant_id"]) != identity["tenant_id"]:
+        return None
+    account = meta.get("paper_account")
+    if account is not None and account != {**identity, "deployment_mode": "paper"}:
+        return None
+    bid = event.get("binding_id", event.get("runtime_binding_id"))
+    if bid not in binding_ids or any(
+        source.get(key, bid) != bid
+        for source in (event, meta) for key in ("binding_id", "runtime_binding_id")
+    ):
+        return None
+    return bid
+
+
 def build_postgres_event_reader(
     dsn: str,
     table: str = "telemetry_events",
@@ -1178,6 +1206,128 @@ def build_postgres_event_reader(
             future.cancel()
             raise TimeoutError('paper_account_history_deadline') from None
 
+    async def _ladder_snapshot(
+        binding_ids: list[str], identity: dict[str, str], expected: dict[str, str] | None,
+    ) -> dict[str, Any]:
+        # Include legacy snapshots without facts and both valuation legs. Plain
+        # heartbeats carry no policy and cannot witness a retired binding.
+        # Probe the binding expression index and payload GIN for aliases.
+        # An alias conflict must reach validation even if only one id matches.
+        sql = f"""
+            WITH history AS (
+                SELECT probe.* FROM unnest($1::text[]) AS ids(bid)
+                CROSS JOIN LATERAL (
+                    SELECT event_id, event_type, created_at, ingested_seq, payload
+                    FROM {table}
+                    WHERE (payload->>'tenant_id' = $2 OR payload->'metadata'->>'tenant_id' = $2
+                           OR payload->'correlation_envelope'->>'tenant_id' = $2)
+                      AND (payload->>'binding_id' = bid
+                           OR payload @> jsonb_build_object('runtime_binding_id', bid)
+                           OR payload @> jsonb_build_object('metadata', jsonb_build_object('binding_id', bid))
+                           OR payload @> jsonb_build_object('metadata', jsonb_build_object('runtime_binding_id', bid)))
+                      AND (event_type IN ('runtime_state_snapshot', 'pnl_snapshot', 'drawdown_snapshot')
+                           OR payload->'metadata' ? 'risk_policy_facts')
+                    LIMIT 5001
+                ) probe LIMIT 5001
+            )
+            SELECT event_id, event_type, created_at, ingested_seq,
+                   count(*) OVER () AS total, row_number() OVER ordered AS ordinal,
+                   CASE WHEN sum(octet_length(payload::text)) OVER ordered <= 33554432
+                        THEN payload END AS payload
+            FROM history
+            WINDOW ordered AS (ORDER BY created_at, ingested_seq, event_id)
+            ORDER BY created_at, ingested_seq, event_id
+        """
+        pool = await _get_pool(5.0)
+        events: list[dict[str, Any]] = []
+        seen: dict[str, str] = {}
+        total = None
+        previous = None
+        async with pool.acquire(timeout=5.0) as conn:
+            async with conn.transaction(isolation="repeatable_read", readonly=True):
+                cursor = await conn.cursor(sql, binding_ids, identity["tenant_id"], timeout=5.0)
+                while True:
+                    page = await cursor.fetch(100, timeout=5.0)
+                    if not page:
+                        break
+                    for row in page:
+                        if total is None:
+                            total = row["total"]
+                        if total > 5000 or len(events) >= 5000:
+                            return {"complete": False, "reason": "ladder_row_limit"}
+                        if row["total"] != total or row["ordinal"] != len(events) + 1:
+                            return {"complete": False, "reason": "ladder_page_gap"}
+                        if row["payload"] is None:
+                            return {"complete": False, "reason": "ladder_byte_limit"}
+                        event = _json.loads(row["payload"])
+                        eid = row["event_id"]
+                        if not isinstance(eid, str) or not eid.strip() or eid in seen:
+                            return {"complete": False, "reason": "ladder_duplicate_or_invalid_event_id"}
+                        if (not isinstance(event, dict) or event.get("event_id") != eid
+                                or event.get("event_type") != row["event_type"]):
+                            return {"complete": False, "reason": "ladder_event_conflict"}
+                        bid = _ladder_binding(event, identity, binding_ids)
+                        if bid is None:
+                            return {"complete": False, "reason": "ladder_identity_conflict"}
+                        created = datetime.fromisoformat(event["created_at"].replace("Z", "+00:00"))
+                        key = (row["created_at"], row["ingested_seq"], eid)
+                        if (created.tzinfo is None or created != row["created_at"]
+                                or not isinstance(row["ingested_seq"], int)
+                                or (previous is not None and key <= previous)):
+                            return {"complete": False, "reason": "ladder_order_conflict"}
+                        previous = key
+                        seen[eid] = bid
+                        events.append(event)
+        if total is None or len(events) != total:
+            return {"complete": False, "reason": "ladder_page_gap"}
+        if set(seen.values()) != set(binding_ids):
+            return {"complete": False, "reason": "ladder_binding_gap"}
+        if expected is None:
+            # A complete cursor cannot prove that retention never removed an
+            # earlier read, including another read on the same trading day.
+            return {"complete": False, "reason": "ladder_coverage_unverified", "retained_events": events}
+        if seen != expected:
+            return {"complete": False, "reason": "ladder_coverage_gap"}
+        return {"complete": True, "events": events}
+
+    def _fetch_ladder_events(
+        binding_ids: list[str], tenant_id: str, *, runtime_id: str, capital_pool_id: str,
+        expected_event_bindings: Mapping[str, str] | None = None,
+    ) -> dict[str, Any]:
+        """Read paper policy evidence for an independently verified binding lineage.
+
+        Pass the summary's full current and retired binding set and, for a
+        completeness claim, the independent pre-retention event_id -> binding_id
+        inventory of snapshots and policy-bearing events. Never derive that
+        inventory from this reader. Retained-only reads can supply positive
+        evidence but cannot establish absence or authorize warmup.
+        """
+        identity = {"tenant_id": tenant_id, "runtime_id": runtime_id, "capital_pool_id": capital_pool_id}
+        if (not isinstance(binding_ids, (list, tuple)) or not 1 <= len(binding_ids) <= 64
+                or not all(isinstance(s, str) and s and s.strip() == s for s in (*identity.values(), *binding_ids))
+                or len(set(binding_ids)) != len(binding_ids) or tenant_id == "tenant-capacity"):
+            return {"complete": False, "reason": "ladder_invalid_scope"}
+        expected = None
+        if expected_event_bindings is not None:
+            if not isinstance(expected_event_bindings, Mapping) or len(expected_event_bindings) > 5000:
+                return {"complete": False, "reason": "ladder_invalid_coverage"}
+            expected = dict(expected_event_bindings)
+            if (any(not isinstance(eid, str) or not eid.strip() or bid not in binding_ids
+                    for eid, bid in expected.items()) or set(expected.values()) != set(binding_ids)):
+                return {"complete": False, "reason": "ladder_invalid_coverage"}
+        try:
+            loop = _ensure_loop()
+            future = asyncio.run_coroutine_threadsafe(
+                asyncio.wait_for(_ladder_snapshot(list(binding_ids), identity, expected), 30.0), loop)
+            try:
+                return future.result(timeout=30.5)
+            except concurrent.futures.TimeoutError:
+                future.cancel()
+                return {"complete": False, "reason": "ladder_timeout"}
+        except Exception:
+            return {"complete": False, "reason": "ladder_read_failed"}
+
+    _fetch_binding_events.pool_risk_ladder_events = _fetch_ladder_events  # type: ignore[attr-defined]
     _fetch_binding_events.paper_account_snapshot = _fetch_account_snapshot  # type: ignore[attr-defined]
     return _fetch_event, _fetch_binding_events
 

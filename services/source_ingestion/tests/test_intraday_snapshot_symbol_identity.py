@@ -10,10 +10,12 @@ frequency invariance, to_public_dict checks, and protocol witness compatibility.
 from __future__ import annotations
 
 import fcntl
+import importlib
 from hashlib import sha256
 import json
 import os
 import sqlite3
+import sys
 import threading
 import time
 from datetime import timedelta
@@ -65,11 +67,25 @@ from services.source_ingestion.tests.test_intraday_reconcile import (
     _store,
 )
 from services.source_ingestion.snapshot_current_store import SqliteSnapshotBackend, SnapshotWriteBusy
-from services.source_ingestion.tests.test_latest_market_snapshot import _ingest_prices, _load_source_main
+from services.source_ingestion.tests.test_latest_market_snapshot import _ingest_prices
 from services.source_ingestion.tw_close_reconcile import taipei_date
 
 CFG = load_config()
 MODES = ("journal", "sqlite", "dual")
+
+
+def _load_source_main(monkeypatch: pytest.MonkeyPatch, tmp_path: Path):
+    """Each simulated instance needs a fresh runtime, including same-path reopens.
+
+    Importing main already constructs the store and mounts all routes. Reloading
+    immediately would seed and open the same store twice before the first read.
+    """
+    monkeypatch.setenv("SOURCE_INGEST_DATA_DIR", str(tmp_path))
+    monkeypatch.setenv("SOURCE_INGEST_MAX_RECORDS", "10")
+    monkeypatch.setenv("SEARCH_INGEST_NOTIFY_URL", "")
+    monkeypatch.setenv("PANTHEON_RUNTIME_JWT_SECRET", "source-test-secret")
+    sys.modules.pop("services.source_ingestion.main", None)
+    return importlib.import_module("services.source_ingestion.main")
 
 
 @pytest.fixture(autouse=True)
