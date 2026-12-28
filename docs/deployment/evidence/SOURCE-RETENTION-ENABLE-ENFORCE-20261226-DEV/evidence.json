@@ -1,0 +1,165 @@
+{
+  "task": "SOURCE-RETENTION-ENABLE-ENFORCE-20261226-DEV",
+  "development_for": "SOURCE-RETENTION-ENABLE-ENFORCE-20261226",
+  "base": "37923b429fa8917692eb05afd7869e53f85c70eb",
+  "scope": "Isolated development replay only. After independent review, required checks and integration, return the dev merge SHA to the parent before its prerequisites and official dry_run are evaluated. No hosted action, enablement or parent candidate change.",
+  "counterexample": {
+    "now": "2026-12-28T00:00:00Z",
+    "retention_days": 30,
+    "created_at": [
+      "2026-11-28T00:00:00Z",
+      "2026-11-27T19:00:00-05:00",
+      "2026-11-28T07:59:59+08:00",
+      "2026-11-27T23:59:59Z"
+    ],
+    "replay": "test_retention_compares_instants_at_thirty_days uses store upserts in both orders with receipts alone and with full run/receipt pairs plus a later same-connector completion. Compare scan_journal with enforce_retention and reopen at retention_days=0.",
+    "baseline": "At test anchor 19e08f0d1f, python -m pytest -q services/source_ingestion/tests/test_ingest_schedule_slim_backup.py -k retention_compares --tb=short -vv exited 1. All four cases kept 1 and 3 among the four target IDs.",
+    "candidate": "Both paths keep 1 and 2 in either order, and the added newer pair survives. Only strictly older instants expire."
+  },
+  "retention_safety": [
+    "Normalize explicit-zone created_at, started_at and reference clock to UTC before comparison. Keep microseconds and decline to infer a local zone. Unrecognized or absent receipt timestamps cannot expire a receipt. A nested evidence timestamp cannot supply a missing creation time.",
+    "Pin uncertain starts and all runs tied for maximum known start per connector. Keep nonterminal, watermark, frontier and external references. Preserve existing last-row replay semantics for each ID.",
+    "Zero days and unresolved configured pin evidence drop no receipts. Existing backup and rewrite code is unchanged."
+  ],
+  "validation": [
+    {
+      "command": "timeout 260 python -m pytest -q -rs --tb=short services/source_ingestion/tests/test_{ingest_schedule_slim_backup,pin_source,schedule_store_load_bound,retention_sessions}.py scripts/test_migrate_ingest_receipts.py acceptance/test_retention_dry_run.py -k 'not test_recorded_paper_job_evidence and not test_dates_of_a_pinned_runs_files'",
+      "exit": 0,
+      "passed": 91,
+      "deselected": [
+        "test_recorded_paper_job_evidence_references_ingest_run_ids_and_trade_days",
+        "test_dates_of_a_pinned_runs_files_are_pinned_dates"
+      ],
+      "reason": "These read historical S5 readbacks outside the isolated data set."
+    },
+    {
+      "command": "timeout 125 python -m pytest -q -rs --tb=short services/source_ingestion/tests/test_scheduler.py",
+      "exit": 0,
+      "passed": 24
+    },
+    {
+      "command": "TZ=<zone> timeout 60 python -m pytest -q services/source_ingestion/tests/test_ingest_schedule_slim_backup.py -k test_retention_ --tb=short -rs",
+      "zones": [
+        "Asia/Taipei",
+        "America/New_York"
+      ],
+      "exit_per_zone": 0,
+      "passed_per_zone": 13,
+      "deselected_per_zone": 9
+    },
+    {
+      "command": "timeout 65 python -m pytest -q --tb=short -rs services/source_ingestion/tests/test_retention.py -k 'configured_retention_loads or retention_days_zero'",
+      "exit": 0,
+      "passed": 4,
+      "deselected": 32
+    },
+    {
+      "command": "timeout 540 python -m pytest -q -rs --tb=short services/source_ingestion/tests/test_retention.py -k 'not test_compose_keeps_retention and not test_the_daily_run_on_hosted_row_shapes'",
+      "exit": 0,
+      "passed": 33,
+      "skipped": [
+        "test_hosted_shape_sweep_of_300_expired_warrants_is_bounded_and_never_blocks_snapshot_io requires opt-in RETENTION_SHAPED=1"
+      ],
+      "deselected": [
+        "test_compose_keeps_retention_report_only_and_mounts_the_evidence_read_only",
+        "test_the_daily_run_on_hosted_row_shapes_reports_would_delete_counts_per_store"
+      ],
+      "reason": "Both read Compose configuration."
+    }
+  ],
+  "interrupted_batch": "Stopped the initial combined pytest run (exit 2) during synthetic bar sweeps before the additional incremental replay suite could use a captured registry fixture. Only finished batches are counted.",
+  "streaming_probe": {
+    "method": "Generate an isolated journal using services.source_ingestion.tests.test_schedule_store_load_bound.write_journal(path, runs=6000, receipts=6000, detail=80, side_rows=0). Start tracemalloc only around scan_journal(path, retention_days=30, now=datetime(2026,12,28,tzinfo=timezone.utc)). Assert 24 pinned, 5976 expired, peak below 16 MiB.",
+    "rows": 12000,
+    "bytes": 71032120,
+    "python_peak_bytes": 3044006,
+    "pinned_ids": 24,
+    "drop_ids": 5976,
+    "exit": 0,
+    "bound": "One file pass. Keep candidate IDs and compact run/reference state. Inspect at most 4096 bytes for the receipt time without loading the JSON receipt body."
+  },
+  "manifest_sync_required": true,
+  "runtime_budget": {
+    "new_writers": 0,
+    "additional_files": 0,
+    "additional_scheduled_writes_per_day": 0,
+    "cadence": "Existing receipt upserts. Retention on load, explicit enforcement and at most daily on the enabled write path.",
+    "hosted_scale_reference": "Prior repository evidence only, no hosted measurement in this task. SOURCE-RECEIPT-REFS-ONLY-20261117-R2 records 5818 hosted receipts. SOURCE-RECEIPT-SLIM-KEEPS-BACKUP-20261117 describes a 2.2 GB legacy journal and 42 MB after rewrite.",
+    "growth": "No new append volume (0 added bytes/day). At the existing 5 MiB/hour alarm threshold, 120 MiB/day. Net retention depends on eligible rows, pins, ties and unreadable times.",
+    "cap": "Existing 16 KiB receipt line budget and 200 MB receipt target. Oversize lines trigger compaction and alarms. No hard byte cap on the whole journal or pinned rows.",
+    "cleanup": "Existing atomic rewrite removes eligible receipts strictly older than the configured window (default 30 days, 0 disables). Retain a single previous hard-linked journal for 7 days by default. Remove stale .slim.tmp on retry. Run rows remain.",
+    "proposed_manifest_entry": {
+      "owner": "source-ingest",
+      "kind": "jsonl",
+      "pattern": "ingest_schedule.jsonl",
+      "action": "Reconcile existing entry through the serialized manifest task. No additional store.",
+      "bound_proof": "services/source_ingestion/tests/test_ingest_schedule_slim_backup.py, test_schedule_store_load_bound.py and scripts/test_migrate_ingest_receipts.py"
+    }
+  },
+  "residual_findings": [
+    "PR #9454 job 161478350191 reached the 55-minute Smoke limit while running scripts/test_deploy_nonprod_vm.py. Checkout took 37m08s, including 36m47s between cloning lean and checking out its commit. Route checkout latency to the CI owner. The job was cancelled and supplies no passing Smoke result.",
+    "The same job's advisory build-input inventory guard reported five unmatched reads in scripts/measure_github_api_usage.py, services/paper_fleet_reconciler/paper_fleet_reconciler.py and services/reconciliation-drift/store.py. Route to delivery inventory owners. The workflow continued after this advisory.",
+    "PR #9454 at ca357e823515dd0c58c747566e80cf702f2fe382, Actions job 161466879813 reported 332 passed and only scripts/test_dev_tw_market_refresh.py timed out at 600s. Service suites failed downstream. Job 161473456963 on another PR with base bb832c2595 reported 297 passes in that file (459.8s). Cause unconfirmed. Route timeout variability to the market refresh and CI owners. No change to that suite or CI limits and no local Compose run. Only checks on the resubmitted head count for this delivery.",
+    "In an isolated two-pair replay, list_runs_page(limit=1) and list_receipts()[-1] selected 2026-10-01T07:59:59+08:00 ahead of 2026-09-30T19:00:00-05:00. These read-side orderings and runtime._ordered_run_receipts use strings outside the retention decision. The per-connector latest run and scan_journal correctly selected the latter. Route the listing issue separately to the market-data owner."
+  ],
+  "resubmission": {
+    "source_commit": "9ec3b5840211bb4057e1379bc31c0b342a0a7260",
+    "change": "If a positive retention window starts before the datetime range, no representable receipt can expire. Continue scanning for pins and compaction. This is independent of the market refresh timeout.",
+    "validation": [
+      {
+        "command": "timeout 45 python -m pytest -p no:cacheprovider -q --tb=short services/source_ingestion/tests/test_ingest_schedule_slim_backup.py -k cutoff_predates",
+        "before": "Exit 1, both cases raised OverflowError for datetime.min UTC minus 30 days and for 10**12 days.",
+        "exit": 0,
+        "passed": 2,
+        "deselected": 22
+      },
+      {
+        "command": "timeout 180 python -m pytest -q -rs --tb=short -p no:cacheprovider services/source_ingestion/tests/test_{ingest_schedule_slim_backup,pin_source,schedule_store_load_bound,retention_sessions,scheduler}.py scripts/test_migrate_ingest_receipts.py acceptance/test_retention_dry_run.py -k 'not test_recorded_paper_job_evidence and not test_dates_of_a_pinned_runs_files'",
+        "exit": 0,
+        "passed": 117,
+        "deselected": 2,
+        "reason": "Same historical evidence exclusions as the original replay."
+      },
+      {
+        "command": "TZ=<zone> timeout 60 python -m pytest -q -rs --tb=short -p no:cacheprovider services/source_ingestion/tests/test_ingest_schedule_slim_backup.py -k test_retention_",
+        "zones": ["Asia/Taipei", "America/New_York"],
+        "exit_per_zone": 0,
+        "passed_per_zone": 15,
+        "deselected_per_zone": 9
+      },
+      {
+        "command": "timeout 65 python -m pytest -q -rs --tb=short -p no:cacheprovider services/source_ingestion/tests/test_retention.py -k 'configured_retention_loads or retention_days_zero'",
+        "exit": 0,
+        "passed": 4,
+        "deselected": 32,
+        "scope": "Only the journal cases were repeated from test_retention.py."
+      }
+    ],
+    "streaming_probe": "Repeated the 12000-row probe above, exit 0. Same bytes and counts, peak 3044604 bytes."
+  },
+  "smoke_timeout_resubmission": {
+    "previous_head": "4469e383384d0458c198320aaeca43e3d5d5c47f",
+    "job": "https://github.com/ajoe734/pantheon/actions/runs/52218310100/job/161478350191",
+    "diagnosis": "Run source ingestion tests succeeded before cancellation. The lean clone began at 03:39:28 UTC and checkout finished at 04:16:15 UTC on 2026-12-28. The job stopped at 04:34:18 UTC. No retention failure was reported.",
+    "base": "88068e44c0b008a0d7529c2b1f92ab56ff2c3e61",
+    "candidate_before_evidence": "a1ea8359d7bb272d2ac9b5dc253e274b169d104c",
+    "scope": "Merged current dev into the published branch and refreshed evidence. git diff --exit-code 4469e38338 -- services/source_ingestion/scheduler.py services/source_ingestion/tests/test_ingest_schedule_slim_backup.py exited 0. No changes to CI limits, gates or hosted state. Fresh CI and independent review required.",
+    "replay": "Loaded scheduler.py from 88068e44c0 with test_schedule_store_load_bound._scheduler_at and compared with the candidate using the four counterexample rows and _write_receipt in temporary journals. For receipts and full pairs, both orders, scan_journal and enforce_retention followed by reopen all kept 1/3 on base and 1/2 on candidate. Both retained the extra newer pair. Exit 0.",
+    "validation": "Repeated the last three resubmission.validation commands with .venv-pantheon/bin/python3 on 2742dce3b0. All exited 0. 117 passed with the same two historical cases deselected, 15 passed and 9 deselected per zone, 4 passed and 32 deselected in test_retention.py. The subsequent dev sync changed only docs/operations/problem-register.md. No other suites repeated.",
+    "streaming_probe": "Repeated streaming_probe on 2742dce3b0, 12000 rows, 71032120 bytes, 3044176 peak traced bytes, 24 pins and 5976 expired IDs. Exit 0."
+  },
+  "rebase": {
+    "onto": "bb832c25950a0bd1ded8920109a5e99695ca3f06",
+    "unchanged_blobs": {
+      "scheduler": "4763707bd055116a04ea8e6a68c8d0494338e164",
+      "test": "72d8eac7f1562dfbd25137f71efb3b683aa9f7d5"
+    },
+    "replay_anchor_after_rebase": "fe5f9c9ae2",
+    "validation": {
+      "command": "timeout 150 python -m pytest -q -rs --tb=short services/source_ingestion/tests/test_{ingest_schedule_slim_backup,pin_source,schedule_store_load_bound}.py scripts/test_migrate_ingest_receipts.py -k 'not test_recorded_paper_job_evidence and not test_dates_of_a_pinned_runs_files'",
+      "exit": 0,
+      "passed": 69,
+      "deselected": 2
+    }
+  }
+}
