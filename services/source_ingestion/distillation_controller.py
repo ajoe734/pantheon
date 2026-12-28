@@ -779,8 +779,16 @@ def _maintain_queue(
         full = max(pruned["payloads"], pruned["dead_letters"]) >= PRUNE_BATCH
         vacuum = queue.vacuum_due(stats, full_batch=full)
         # A committed VACUUM may still be in the WAL behind a pinned reader.
-        checkpoint = (stats["file_bytes"] > stats["page_bytes"]
-                      or stats["wal_bytes"] >= stats["cap_bytes"])
+        # Daily storage reporting sums main DB + WAL sidecars, so also
+        # checkpoint when a >=8 MiB WAL pushes the combined size over cap.
+        checkpoint = (
+            stats["file_bytes"] > stats["page_bytes"]
+            or stats["wal_bytes"] >= stats["cap_bytes"]
+            or (
+                stats["wal_bytes"] >= 8 * 1024 * 1024
+                and stats["file_bytes"] + stats["wal_bytes"] > stats["cap_bytes"]
+            )
+        )
         if vacuum or checkpoint:
             if deadline - clock() < COMPACT_MIN_REMAINING_SECONDS:
                 reconcile["maintenance_deferred"] = True
