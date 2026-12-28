@@ -73,6 +73,16 @@
   },
   "manifest_sync_required": false,
   "return_to_parent": "After independent approval and integration, parent task verifies persona-tool-mcp-registration-readback and persona-tool-profile-revision-readback on the same exact hosted version and records only de-identified failure reasons. Hosted status remains unverified.",
+  "review_refresh": {
+    "pr": 9459,
+    "previous_head": "7c5e1ac0ebc0ba695180c7cfdb613963b12f7dcc",
+    "previous_ci": "Branch CI Gate 52231688012 attempt 1 passed all 15 jobs. Review 6526400896 reopened for author recusal without a code verdict. Canonical Review Gate 52233549801 attempt 1 job 161526610385 step 4 succeeded in publishing a failing review status for the reopened head. New approval and required checks must bind the refreshed head.",
+    "base": "6c76aada5e6ef41b256dc25e4cfbac75039dd896",
+    "tested_commit": "1232886c4bd55ae4006783a08def789e76ede8ce",
+    "scope": "Merged dev into the previous head and compared all seven blobs with the prior candidate and the test archive. All matched before this evidence update. Original draft author and import retained.",
+    "replay": "The base rejected the three-server payload with registration_readback_malformed. The refreshed probe accepted it. Loopback HTTP 200, known and unknown 503, and 401 returned the expected exit codes and bounded reports.",
+    "rerun": "Fresh archive and plugin build using the validation commands below. All batches exited 0. Probe and registration tests passed 90. Adapter and Broker passed 269 plus 35 subtests with 4 opt-in container skips. Agent sync and profile revisions passed 107."
+  },
   "validation": {
     "environment": "Worker provision_python_distribution.py --venv-dir under TMPDIR, Python 3.12, Node 22.23.2. Both final batches exited 0.",
     "batches": [
