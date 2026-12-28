@@ -16,14 +16,15 @@
     "Match canonical review delivery, dispatch generation, queue, expected reviewer and registered branch. Require the prior owner lease or a different, failed event for the same reviewer, generation and delivery. Recheck authority and liveness before publication.",
     "Only locked recovery requires an exact single-parent index, including modes and flags. Validate raw changed blobs and verify all tracked and untracked status against the privately restored index.",
     "Unlocked reverse patches can coexist with managed review scratch, lag multiple commits or come from either merge parent. Match working files to HEAD and staged paths to a parent or earlier committed versions of those paths. Reject index-only staged bytes and unrelated WIP.",
-    "Refuse active worker or lease, conflicting paths, live fd or cwd, failed process inspection, nonempty or linked locks, ongoing Git operations, unknown delivery, changed modes, staged WIP, unrelated edits, corrupt evidence and late changes to authority, branch, HEAD, worktree, index or lock. Keep Git exit status and diagnostics.",
+    "Refuse active workers or leases, conflicting paths, visible workspace users, open index or lock files, unresolved process inspection, nonempty or linked locks, ongoing Git operations, unknown delivery, changed modes, staged WIP, corrupt evidence and late changes to authority, branch, HEAD, worktree, index or lock. Preserve Git diagnostics.",
     "No age-based deletion, checkout, clean, reset or branch update in lock recovery. A successful repair publishes only the index while the original lock still excludes Git writers.",
-    "Archive retention, duplicate incident suppression and the per-incident byte budget are described below. Registration belongs to the serialized storage manifest sync."
+    "Archive retention, duplicate incident suppression and the per-incident byte budget are described below. Registration belongs to the serialized storage manifest sync.",
+    "For a same-uid process with protected cwd, require changed proc entry ownership, readable nonempty command identity, no Git identity or target arguments, and kernel proof that both files have no competing opens. Refuse unknowns and lease breaks. The two read-only descriptors are transient and introduce no new persistent storage."
   ],
   "validation": {
     "command": "timeout 240 python3 -m pytest -q .orchestrator/rewrite/test_worker_workspace.py .orchestrator/rewrite/test_host_storage.py .orchestrator/rewrite/test_worker_recovery.py .orchestrator/test_supervisor.py::LostLeaseWorkspaceRecoveryTests .orchestrator/test_supervisor.py::LostLeaseWorktreeRecoveryEligibilityTests .orchestrator/test_supervisor.py::CrossRepositoryWorkerWorkspaceTests --tb=short",
     "interpreter": "Checkout-scoped interpreter from scripts/dev/provision_python_distribution.py --venv-dir under the worker temporary directory",
-    "result": "176 passed, 178 subtests passed in 88.69s, exit 0 on 9865a394bf0c247a6fb6d47351aaf069d593f517 before this evidence-only update",
+    "result": "181 passed, 180 subtests passed in 66.41s, exit 0 on 9ae596bf38bea37978fe660397f7268e9d740cfd before the evidence-only update.",
     "review_return": {
       "previous_head": "f4a9891d7cb2bfba58a9cc9ad3324c5644a03b07",
       "command": "timeout 60 python3 -m pytest -q .orchestrator/rewrite/test_worker_workspace.py -k split_refresh --tb=short",
@@ -40,7 +41,21 @@
       "local_file_result": "104 passed, 32 subtests passed in 33.20s, exit 0"
     },
     "path_check": "Compared ls-tree -rz with ls-files -v --stage -z on the task checkout, all 19646 entries matched before adding this evidence.",
-    "scope_check": "git diff --check origin/dev"
+    "scope_check": "git diff --check origin/dev",
+    "previous_result": "176 passed, 178 subtests passed in 88.69s, exit 0 on 9865a394bf0c247a6fb6d47351aaf069d593f517 before this evidence-only update",
+    "non_dumpable_review_return": {
+      "previous_head": "65fbcb0f18f644e005c3ea55d4cdf5d66df9f3a5",
+      "before": "timeout 60 python3 -m pytest -q .orchestrator/rewrite/test_worker_workspace.py -k nondumpable --tb=short returned 1 with the new tests. An unrelated PR_SET_DUMPABLE=0 child in / caused index_lock_process_view_unknown on /proc/<pid>/cwd. Real hidden holders also produced only EACCES.",
+      "change": "Removed the fixture process list filter. A protected process cannot be excluded by name alone. With other checks satisfied, F_SETLEASE(F_WRLCK) on both index.lock and index must succeed before snapshot and again before publication. Open descriptors read-only, pin the inodes and retain the final leases through replacement and release. F_GETLEASE detects a competing opener before publication.",
+      "tests": "Real non-dumpable child during preparation, inherited lock or index fd with parent copy closed and two refusals per file, Git argv with hidden cwd, unavailable lease support, and a nonblocking open triggering a real lease break before replace. Unrelated child permits the lease. Unknowns preserve prior lease, index bytes and lock inode.",
+      "limits": "This proves absence of competing open files at the lease checks. It cannot expose a protected cwd or identify arbitrary non-Git software that has closed every descriptor. Recovery relies on cooperative Git locking and the independent canonical worker, queue and delivery checks."
+    },
+    "supervisor_proc_probe": {
+      "command": "timeout 30 python3 -B -m pytest -q -s -p no:cacheprovider .orchestrator/rewrite/test_worker_workspace.py::WorkerWorkspaceModuleTests::test_disposable_index_user_probe",
+      "worker_only": "euid 1802994780 pid1 bwrap namespace pid:[4026532454], kernel leases 0 on both scans. 1 passed in 0.63s, exit 0. Probe checks unchanged identities in a disposable directory.",
+      "host_result": null,
+      "blocker": "worker_runner.py uses bwrap --unshare-pid. The worker cannot see the Supervisor process namespace. Human/Ops must run the command as the Supervisor user in its host PID namespace on this candidate before review handoff. Record commit, euid, PID 1, namespace, both lease counts and terminal result. No live checkout repair or runtime promotion."
+    }
   },
   "manifest_sync_required": true,
   "runtime_budget": {
@@ -69,11 +84,11 @@
     "source_task": "SOURCE-RETENTION-ENABLE-ENFORCE-20261226",
     "source_owner": "DEV-6",
     "source_reviewer": "Codex2",
-    "next": "Claude2 to review this exact PR including all negative cases. After required checks and canonical integration, use the native Supervisor promotion procedure. Check process visibility under the actual Supervisor user and namespace with a disposable checkout. At the source task's existing review queue event, verify one reviewer lease on the unchanged candidate and record the actual Codex2 verdict there. Preserve its delivery and external acceptance.",
+    "next": "Obtain the host probe above before re-handoff to Claude2. After exact-head review, checks and canonical integration, use native Supervisor promotion. At the existing source review queue event, verify one reviewer lease on the unchanged candidate and record the actual Codex2 verdict there. Preserve source delivery and external acceptance.",
     "limits": "Local verification covers the Supervisor lease boundary. No claim of live promotion or original review outcome. Process checks rely on Linux /proc visibility for the Supervisor user and cooperative Git index locking."
   },
   "residual_findings": [
     "Interruption between index publication and lock release leaves a clean index and a preserved lock. The retry refuses index_lock_no_parent_split because the parent proof no longer holds. The test verifies the original archive survives for operator inspection. A caught unlink error reports its location.",
-    "A restricted Supervisor /proc view may prevent recovery with index_lock_process_view_unknown. Confirm visibility during native promotion without weakening the refusal."
+    "An unclassifiable process or missing kernel lease support can prevent recovery. The Supervisor namespace probe is outstanding before re-review. No host process identity or natural event is assumed."
   ]
 }
