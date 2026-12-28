@@ -1,0 +1,82 @@
+{
+  "task_id": "FIX-POSTMORTEMS-TENANT-READBACK-AND-EVOLUTION-RECOUNT-20261227-DEV",
+  "development_for": "FIX-POSTMORTEMS-TENANT-READBACK-AND-EVOLUTION-RECOUNT-20261227",
+  "owner": "Codex2",
+  "reviewer": "Antigravity",
+  "scope": "Read-only postmortem paging in IncidentStore and PostgresIncidentStore. No route, Evolution, write path or hosted changes.",
+  "integration": {
+    "parent_blocker": "1-2ae1c2fb6ea1",
+    "resume_after": "Use this task's reviewed PR and dev merge SHA to resume the parent branch.",
+    "call_site": "services/postmortems/main.py list_postmortems",
+    "usage": "Pass tenant_id from the verified caller and legacy_default_tenant_id from trusted configuration to list_postmortem_page. Omit the option for legacy unscoped reads. Do not pass a request-supplied default.",
+    "behavior": "Only a matching nonblank tenant includes unstamped rows. Counts and paging use that scope before slicing. The option without a caller tenant yields no rows. Legacy objects retain tenant_id=None.",
+    "remaining_parent_work": "Route integration, Evolution AC3/AC4/AC6 and external acceptance remain with the parent."
+  },
+  "runtime_budget": {
+    "new_recurring_jobs": 0,
+    "new_emitters": 0,
+    "new_persistent_writers": 0,
+    "changed_persistent_writers": 0,
+    "additional_bytes_per_day": 0,
+    "manifest_sync_required": false
+  },
+  "ci_return": {
+    "pr": 9446,
+    "previous_head": "ddcdf92ad206bdf876913e4a53b7d989b0e734c4",
+    "job": "https://github.com/ajoe734/pantheon/actions/runs/52169586976/job/161326739539",
+    "result": "Test sweep (shard 1) reported 332 passed and one timeout after 600s in scripts/test_dev_tw_market_refresh.py. Service suites failed as a consequence.",
+    "refreshed_base": "b5b6e118271b4b630adb221cf4a5e0af2438c268",
+    "revalidation": "Re-ran all three verification commands below at 373cce49a82daf083044a3fff1fa43bcb30c7005 with the recorded results. git diff --exit-code ddcdf92ad2 HEAD -- services/incident exited 0. A fresh CI run and independent review are required."
+  },
+  "residual_findings": [
+    "RC1 required-check timing, market-data owner: the same scripts/test_dev_tw_market_refresh.py timeout occurred on PR #9439 (run 52154777463). No market refresh scripts or CI limits changed here."
+  ],
+  "verification": {
+    "environment": "Checkout-scoped interpreter provisioned with scripts/dev/provision_python_distribution.py --venv-dir under mktemp -d. PYTHONDONTWRITEBYTECODE=1 and PYTEST_ADDOPTS='-p no:cacheprovider'.",
+    "tests": [
+      {
+        "command": "timeout 60 \"$PANTHEON_PY\" -m pytest -q services/incident/test_incident.py",
+        "exit_code": 0,
+        "passed": 93
+      },
+      {
+        "command": "timeout 90 \"$PANTHEON_PY\" -m pytest -q services/incident/test_postmortem_default_tenant_paging.py",
+        "exit_code": 0,
+        "passed": 12,
+        "coverage": "Both stores, strict and legacy visibility, hidden counts, offsets, search, write snapshot rejection, concurrent ownership change and two Postgres payload gets for a two-row page above the history cap."
+      },
+      {
+        "command": "\"$PANTHEON_PY\" -m pytest -q services/incident services/postmortems/test_main_routes.py",
+        "environment": "TEST_DATABASE_URL from scripts.disposable_container.postgres_container (isolated PostgreSQL 16), POSTMORTEMS_DATA_DIR from mktemp -d.",
+        "exit_code": 0,
+        "passed": 282,
+        "subtests_passed": 4,
+        "warnings": "Three Starlette/FastAPI deprecation warnings for TestClient and on_event.",
+        "additional_checks": "Real PostgreSQL strict, opt-in, offset, hidden count, search and other-tenant reads passed. The legacy row remained unstamped.",
+        "batch": [
+          "export POSTMORTEMS_DATA_DIR=\"$(mktemp -d)\"",
+          "timeout 240 \"$PANTHEON_PY\" - <<'PY'",
+          "import os, subprocess, sys",
+          "import psycopg",
+          "from scripts.disposable_container import postgres_container",
+          "from services.incident.test_postmortem_default_tenant_paging import _records, _page, OPT_IN, DEFAULT",
+          "from services.incident.pg_store import PostgresIncidentStore",
+          "with postgres_container(\"incident-tenant-paging\", lambda dsn: psycopg.connect(dsn).close()) as dsn:",
+          "    store = PostgresIncidentStore(dsn)",
+          "    for pm in _records():",
+          "        store._postmortem_records.put(pm.postmortem_id, pm.to_dict())",
+          "    assert _page(store, tenant_id=DEFAULT) == ([\"own\"], 1, 1)",
+          "    assert _page(store, **OPT_IN, limit=1) == ([\"legacy\"], 2, 2)",
+          "    assert _page(store, **OPT_IN, offset=1, limit=1) == ([\"own\"], 2, 2)",
+          "    assert _page(store, **OPT_IN, matcher=lambda row: \"legacy\" in row[\"title\"], q_sql_needle=\"legacy\") == ([\"legacy\"], 1, 1)",
+          "    assert _page(store, tenant_id=\"other\", legacy_default_tenant_id=DEFAULT) == ([\"foreign\"], 1, 1)",
+          "    assert store.require_postmortem(\"legacy\").tenant_id is None",
+          "    print(\"PostgreSQL 16 paging checks passed\", flush=True)",
+          "    subprocess.run([sys.executable, \"-m\", \"pytest\", \"-q\", \"services/incident\", \"services/postmortems/test_main_routes.py\"], env=dict(os.environ, TEST_DATABASE_URL=dsn), check=True, timeout=200)",
+          "PY"
+        ]
+      }
+    ],
+    "postgres_read_bounds": "The normal list uses a narrow projection and fetches only selected page IDs. Text search retains the existing ILIKE candidate query before tenant-scoped matching."
+  }
+}

@@ -11,11 +11,9 @@ import gc
 import json
 import os
 import re
-import shutil
 import threading
 import time
 from pathlib import Path
-from types import SimpleNamespace
 
 import pytest
 
@@ -32,20 +30,9 @@ MEASURED: dict[str, object] = {}
 def _hosted_journal(root: Path) -> Path:
     journal = root / "latest_market_snapshots.jsonl"
     with journal.open("w", encoding="utf-8") as handle:
-        for index in range(HOSTED_KEYS):
-            handle.write(LatestMarketSnapshotStore._envelope_line(base._snapshot(index).to_dict()) + "\n")
+        for state in base._hosted_states(HOSTED_KEYS):
+            handle.write(LatestMarketSnapshotStore._envelope_line(state) + "\n")
     return journal
-
-
-@pytest.fixture(scope="module")
-def hosted(tmp_path_factory):
-    root = tmp_path_factory.mktemp("lock-free-hosted")
-    started = time.monotonic()
-    journal = _hosted_journal(root)
-    MEASURED["build_seconds"] = round(time.monotonic() - started, 1)
-    MEASURED["keys"] = HOSTED_KEYS
-    MEASURED["journal_bytes"] = journal.stat().st_size
-    return SimpleNamespace(root=root, journal=journal)
 
 
 def _probe(call, stop: threading.Event, out: dict, *, interval: float = 0.01, min_calls: int = MIN_CALLS):
@@ -109,11 +96,20 @@ def _assert_bounded(results, label):
     MEASURED[label]["host_load_avg"] = os.getloadavg()
 
 
-def test_reader_does_not_wait_during_full_market_append(hosted, tmp_path):
-    path = tmp_path / hosted.journal.name
-    shutil.copyfile(hosted.journal, path)
+@pytest.fixture(scope="module")
+def full_market_append(tmp_path_factory):
+    """Measure one real append. Only compaction mutates the resulting store.
+
+    The append check uses captured measurements, so selecting either test
+    alone or running them in reverse order exercises the same operations.
+    """
+    started = time.monotonic()
+    path = _hosted_journal(tmp_path_factory.mktemp("lock-free-hosted"))
+    MEASURED["build_seconds"] = round(time.monotonic() - started, 1)
+    MEASURED["keys"] = HOSTED_KEYS
+    MEASURED["journal_bytes"] = path.stat().st_size
     store = LatestMarketSnapshotStore(path, store_mode="journal", compact_min_bytes=10**12)
-    store.reload()
+    assert store.journal_stats()["live_snapshot_count"] == HOSTED_KEYS
     before = path.stat().st_size
     batch = [base._record(i, base.CLOSES) for i in range(HOSTED_KEYS)]
 
@@ -122,20 +118,20 @@ def test_reader_does_not_wait_during_full_market_append(hosted, tmp_path):
 
     results, seconds = _run_with_readers(store, writer, _probes(store))
     MEASURED["append_writer_seconds"] = round(seconds, 2)
-    MEASURED["append_bytes_written"] = path.stat().st_size - before
-    assert path.stat().st_size > before
+    written = path.stat().st_size - before
+    MEASURED["append_bytes_written"] = written
+    return store, written, results
+
+
+def test_reader_does_not_wait_during_full_market_append(full_market_append):
+    _, written, results = full_market_append
+    assert written > 0
     _assert_bounded(results, "append")
 
 
-def test_reader_does_not_wait_during_in_place_compaction_of_300mb(hosted, tmp_path):
-    path = tmp_path / hosted.journal.name
-    shutil.copyfile(hosted.journal, path)
-    store = LatestMarketSnapshotStore(path, store_mode="journal", compact_min_bytes=10**12)
-    store.append_normalized_records(
-        [base._record(i, base.CLOSES) for i in range(HOSTED_KEYS)],
-        ingest_run_id="day-compact",
-        observed_at="2026-11-17T10:00:00Z",
-    )
+def test_reader_does_not_wait_during_in_place_compaction_of_300mb(full_market_append):
+    store, _, _ = full_market_append
+    path = store.path
     size_before = path.stat().st_size
     assert size_before >= 300 * 1024 * 1024 or HOSTED_KEYS < 17_500
     outcome = {}

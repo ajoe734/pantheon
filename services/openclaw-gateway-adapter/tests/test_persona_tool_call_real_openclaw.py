@@ -654,11 +654,15 @@ def _exercise_grant(plugin, tmp_path, monkeypatch, tool, keyword, server, versio
         measured = ptb._schema_digest(parameters)
     assert measured == digest
     if snapshot:
-        result = observed[4]["result"]["details"]["structuredContent"]
+        details = observed[4]["result"]["details"]
+        assert "structuredContent" not in details, "Gateway details must not duplicate structuredContent"
+        result = json.loads(observed[4]["result"]["content"][0]["text"])
         receipt = result["receipt"]
         assert receipt["persona_id"] == AGENT and receipt["tenant_id"] == "tenant-dev"
         assert receipt["run_ref"] == use["run_ref"] and receipt["read_only"]
         assert all(receipt[key] == pin[key] for key in ("server_id", "schema_digest", "tool_version", "governance_decision_id"))
+        assert "canonical_ids" not in result
+        assert receipt["snapshot_ref"] in receipt["canonical_ids"]
         assert len(result["rows"]) == 2 and gmd.verify_snapshot(receipt["snapshot_id"], root, policy=policy)
         calls = record["calls"]
         assert receipt["snapshot_ref"] in next(c["canonical_ids"] for c in calls if c["tool"] == tool)
@@ -675,3 +679,621 @@ def _exercise_grant(plugin, tmp_path, monkeypatch, tool, keyword, server, versio
         "research_worker_tools_list" if tool == ptb.PERSONA_QUANT_DIAGNOSTICS_TOOL else "gateway_mcp_registration")
     assert entry["name"] == tool and entry["invocable"] is available
     assert (entry["server_id"], entry["version"], entry["schema_digest"]) == (server, version, digest)
+
+
+def _parse_gateway_mcp_tool_message(messages):
+    """Extract and parse a tool_call result delivered to the model provider via OpenClaw 2026.7.1."""
+    raw = next(m["content"] for m in reversed(messages) if m["role"] == "tool")
+    if isinstance(raw, list):
+        raw = raw[0]["text"]
+    assert "truncat" not in raw.lower(), f"Gateway truncated tool message ({len(raw)} chars)"
+    outer = json.loads(raw)
+    result = outer.get("result") or {}
+    details = result.get("details") or {}
+    assert "structuredContent" not in details, "Gateway details must not duplicate structuredContent"
+    content = result.get("content") or []
+    assert isinstance(content, list) and content and content[0].get("type") == "text"
+    return raw, json.loads(content[0]["text"]), bool(result.get("isError") or details.get("status") == "error")
+
+
+def test_p2_mcp_result_readback_through_gateway_no_optional_deps(plugin, worker_owner, tmp_path, monkeypatch, capsys):
+    """Always-run pinned OpenClaw 2026.7.1 readback test (zero optional research deps, zero /tmp scripts)."""
+    from datetime import date, timedelta
+    from integrations.openclaw.test_governed_mcp_registration import ON
+    from services.persona import persona_cycle_controller as pcc
+
+    _local_memory(tmp_path, monkeypatch)
+    pins = {
+        ptb.PERSONA_MARKET_DATA_SNAPSHOT_TOOL: {
+            "governance_decision_id": "gov-rb-md", "read_write_behavior": "read_only",
+            "schema_digest": ptb.MARKET_DATA_SCHEMA_DIGEST, "tool_version": ptb.MARKET_DATA_TOOL_VERSION,
+            "server_id": ptb.MARKET_DATA_MCP_SERVER_ID,
+            "data_classes": ["market_daily", "tw_price_daily", "official_reference"],
+            "expires_at": "2099-01-01T00:00:00Z",
+        },
+        ptb.PERSONA_QUANT_DIAGNOSTICS_TOOL: {
+            "governance_decision_id": "gov-rb-qd", "read_write_behavior": "read_only",
+            "schema_digest": ptb.QUANT_DIAGNOSTICS_SCHEMA_DIGEST, "tool_version": ptb.QUANT_DIAGNOSTICS_TOOL_VERSION,
+            "server_id": ptb.QUANT_DIAGNOSTICS_MCP_SERVER_ID,
+            "data_classes": ["market_daily", "governed_research"],
+            "expires_at": "2099-01-01T00:00:00Z",
+        },
+        ptb.PERSONA_PRICING_ANALYTICS_TOOL: {
+            "governance_decision_id": "gov-rb-ql", "read_write_behavior": "read_only",
+            "schema_digest": ptb.PRICING_ANALYTICS_SCHEMA_DIGEST, "tool_version": ptb.PRICING_ANALYTICS_TOOL_VERSION,
+            "server_id": ptb.PRICING_ANALYTICS_MCP_SERVER_ID,
+            "data_classes": ["market_daily", "derivatives_pricing"],
+            "expires_at": "2099-01-01T00:00:00Z",
+        },
+        ptb.PERSONA_RESEARCH_BACKTEST_TOOL: {
+            "governance_decision_id": "gov-rb-bt", "read_write_behavior": "draft_write",
+            "schema_digest": ptb.RESEARCH_BACKTEST_SCHEMA_DIGEST, "tool_version": ptb.RESEARCH_BACKTEST_TOOL_VERSION,
+            "server_id": ptb.RESEARCH_BACKTEST_MCP_SERVER_ID,
+            "data_classes": ["market_daily", "governed_research", "backtest_research"],
+            "expires_at": "2099-01-01T00:00:00Z",
+        },
+    }
+    agents = _formal_sync_agents(tmp_path, monkeypatch, grants=pins)
+    env = {**ON, "PERSONA_QUANTLIB_PRICING_ENABLED": "true", "PERSONA_RESEARCH_WORKER_MCP_ENABLED": "true"}
+    servers = {sid: sync.build_governed_mcp_server_entry(sid, env)
+               for sid, enabled in sync.governed_mcp_activation(env).items() if enabled}
+    for key, value in env.items():
+        monkeypatch.setenv(key, value)
+    lookup = adapter._persona_agent_registry_lookup
+
+    days = []
+    cur = date(2026, 11, 24)
+    while len(days) < 70:
+        if cur.weekday() < 5:
+            days.append(cur.isoformat())
+        cur -= timedelta(days=1)
+    days.sort()
+    all_rows = [
+        {"instrument": sym, "date": d, "open": 900.0 + i, "high": 905.0 + i, "low": 895.0 + i,
+         "close": 902.0 + i, "volume": 2_500_000.0, "traded_value": 20_000_000.0, "available_time": f"{d}T11:00:00Z"}
+        for sym in ("2330.TW", "2317.TW")
+        for i, d in enumerate(days)
+    ]
+    as_of_iso = "2026-11-25T06:00:00Z"
+
+    def fake_md(**kw):
+        off = int(kw.get("offset") or 0)
+        lim = int(kw.get("limit") or 50)
+        chunk = all_rows[off:off + lim]
+        has_more = (off + len(chunk)) < len(all_rows)
+        return {
+            "snapshot_id": "gmd-2026-11-24-gwreadback01",
+            "snapshot_ref": "daily_bars:gmd-2026-11-24-gwreadback01",
+            "manifest_digest": "sha256:" + "a" * 64,
+            "as_of": as_of_iso,
+            "entitlement": {"tenant_id": kw["tenant_id"], "matched_licensed_scopes": ["market_daily"]},
+            "pagination": {"limit": lim, "returned_rows": len(chunk), "total_rows": len(all_rows),
+                           "has_more": has_more, "next_offset": off + len(chunk) if has_more else None},
+            "rows": chunk,
+        }
+
+    def fake_diag(**kw):
+        return {
+            "job_id": "rwg-job-gw-1", "artifact_id": "sm-art-gw-1", "result_digest": "sha256:" + "b" * 64,
+            "tenant_id": kw["tenant_id"], "real_backend": True, "stub": False, "workspace_cleaned": True,
+            "artifact_state": "draft", "deployment_stage": "none", "governance": {"direct_live_influence": False},
+            "results_summary": {"pad": "x" * 1800},
+        }
+
+    def fake_ql(**kw):
+        return {
+            "artifact_id": "ql-art-gw-1", "result_digest": "sha256:" + "c" * 64,
+            "real_backend": True, "stub": False, "artifact_state": "draft", "deployment_stage": "none",
+            "governance": {"direct_live_influence": False}, "owner_measurement": {"pad": "y" * 3500},
+        }
+
+    def fake_bt(**kw):
+        seed = {"seed_id": "seed-gw-1", "status": "draft", "metadata": {"pad": "z" * 3200}}
+        return {
+            "status": "completed", "research_path": "exploratory_seed_review", "research_mode": "exploratory",
+            "formal_experiment_created": False, "tenant_id": kw["tenant_id"], "persona_id": kw["persona_id"],
+            "trace_id": kw["trace_id"],
+            "backtest": {"backtest_run_id": "vbt-gw-1", "real_backend": True, "stub": False,
+                         "result_digest": "sha256:" + "d" * 64, "artifact_state": "draft",
+                         "deployment_stage": "none", "artifact_bundle": {"pad": "w" * 11000}},
+            "strategy_spec_seed": seed, "seed_readback": dict(seed),
+            "evidence_bundle": {"evidence_bundle_id": "evb-gw-1", "metadata": {"pad": "e" * 2000}},
+            "owner_measurement": {"pad": "m" * 3500},
+            "governance": {"artifact_state": "draft", "deployment_stage": "none", "direct_live_influence": False,
+                           "mutates_strategy_approval": False, "mutates_paper_pool": False,
+                           "mutates_runtime_binding": False, "mutates_orders": False},
+        }
+
+    def capability(persona_id, *, tenant_id, run_purpose, snapshot_id=None):
+        return {
+            "persona_id": persona_id, "status": "allowed", "executable": True, "run_purpose": run_purpose,
+            "snapshot_id": snapshot_id or "snap-gw", "profile_revision": "ptp-alpha-r3",
+            "effective_tools": sorted(set(lookup(AGENT)["tools"]["allow"])), "tool_pins": copy.deepcopy(pins),
+        }
+
+    import copy
+    offered, use, observed, cited_from_wire = [], {}, {}, []
+
+    def drive():
+        yield "tool_call", {"id": STEPS[0][0], "args": STEPS[0][1]}
+
+        def find_and_describe(tool):
+            hits_raw = next(m["content"] for m in reversed((yield "tool_search", {"query": tool})) if m["role"] == "tool")
+            hits = json.loads(hits_raw[0]["text"] if isinstance(hits_raw, list) else hits_raw)
+            target = next(h["id"] for h in hits if h["source"] == "mcp" and h["id"].endswith("__" + tool))
+            yield "tool_describe", {"id": target}
+            return target
+
+        # 1. Market data limit=140 -> explicitly capped to 50, paginate 50/50/40 = 140 unique rows.
+        md_target = yield from find_and_describe(ptb.PERSONA_MARKET_DATA_SNAPSHOT_TOOL)
+        rows, page_sizes, cursor, md = [], [], None, None
+        while True:
+            args = {"instruments": ["2330.TW", "2317.TW"], "as_of": as_of_iso, "window_days": 70, "limit": 140, "purpose": "gw_rb"}
+            if cursor:
+                args["cursor"] = cursor
+            raw, payload, is_err = _parse_gateway_mcp_tool_message((yield "tool_call", {"id": md_target, "args": args}))
+            assert not is_err
+            if md is None:
+                assert payload["pagination"]["requested_limit"] == 140
+                assert payload["pagination"]["limit"] == 50
+                assert payload["pagination"]["page_limit_capped"] is True
+                assert payload["pagination"]["page_limit_cap_reason"] == "gateway_tool_result_budget"
+                cited_from_wire.extend(payload["receipt"]["canonical_ids"])
+            else:
+                assert payload["snapshot_id"] == md["snapshot_id"]
+                assert payload["manifest_digest"] == md["manifest_digest"]
+            md = payload
+            rows.extend(payload["rows"])
+            page_sizes.append(len(payload["rows"]))
+            cursor = payload["pagination"]["next_cursor"]
+            if not cursor:
+                break
+        assert page_sizes == [50, 50, 40]
+        assert len({(r["instrument"], r["date"]) for r in rows}) == 140
+        observed["md_pages"] = page_sizes
+
+        # 2. Diagnostics: verify direct prefixed canonical_ids visible in provider message.
+        qd_target = yield from find_and_describe(ptb.PERSONA_QUANT_DIAGNOSTICS_TOOL)
+        raw_qd, diag, is_err = _parse_gateway_mcp_tool_message((yield "tool_call", {"id": qd_target, "args": {
+            "worker": "statsmodels", "analysis_paths": ["cointegration"], "source_dataset_ref": md["snapshot_ref"],
+            "snapshot_id": md["snapshot_id"], "dataset_manifest_digest": md["manifest_digest"], "as_of": as_of_iso,
+            "price_series": {"2330.TW": [float(i) for i in range(10)], "2317.TW": [float(i) for i in range(10)]},
+            "factor_series": {"ret": [0.01] * 10}, "purpose": "gw_rb_qd",
+        }}))
+        assert not is_err
+        assert "canonical_ids" not in diag
+        for cid in diag["receipt"]["canonical_ids"]:
+            assert cid in raw_qd
+        assert f"rwg_job:{diag['job_id']}" in diag["receipt"]["canonical_ids"]
+        assert f"statsmodels_artifact:{diag['artifact_id']}" in diag["receipt"]["canonical_ids"]
+        assert f"result_digest:{diag['result_digest']}" in diag["receipt"]["canonical_ids"]
+        cited_from_wire.extend(diag["receipt"]["canonical_ids"])
+        observed["qd_chars"] = len(raw_qd)
+
+        # 3. Pricing analytics.
+        ql_target = yield from find_and_describe(ptb.PERSONA_PRICING_ANALYTICS_TOOL)
+        raw_ql, ql, is_err = _parse_gateway_mcp_tool_message((yield "tool_call", {"id": ql_target, "args": {
+            "worker": "quantlib", "purpose": "gw_rb_ql", "dataset_id": "ds:gw", "source_dataset_refs": [md["snapshot_ref"]],
+            "valuation_date": "2026-11-24", "option_specs": [{"id": "o1"}], "bond_specs": [{"id": "b1"}],
+        }}))
+        assert not is_err
+        assert "canonical_ids" not in ql
+        for cid in ql["receipt"]["canonical_ids"]:
+            assert cid in raw_ql
+        cited_from_wire.extend(ql["receipt"]["canonical_ids"])
+        observed["ql_chars"] = len(raw_ql)
+
+        # 4a. Full diagnostics (with deployment_stage="none") must be refused by plugin mutation guard.
+        bt_target = yield from find_and_describe(ptb.PERSONA_RESEARCH_BACKTEST_TOOL)
+        ref_msgs = yield "tool_call", {"id": bt_target, "args": {
+            "worker": "vectorbt", "research_mode": "exploratory", "purpose": "gw_rb_mut",
+            "hypothesis": "h", "dataset": {"source_dataset_refs": [md["snapshot_ref"]], "records": []},
+            "diagnostics_evidence": diag,
+        }}
+        ref_text = next(m["content"] for m in reversed(ref_msgs) if m["role"] == "tool")
+        ref_text = ref_text[0]["text"] if isinstance(ref_text, list) else ref_text
+        assert "forbidden_capability" in ref_text
+
+        # 4b. Explicit diagnostics subset succeeds cleanly without truncation or seed_readback duplication.
+        diag_subset = {k: diag[k] for k in ("real_backend", "stub", "artifact_id", "result_digest")} | {"trace_id": diag["receipt"]["trace_id"]}
+        raw_bt, bt, is_err = _parse_gateway_mcp_tool_message((yield "tool_call", {"id": bt_target, "args": {
+            "worker": "vectorbt", "research_mode": "exploratory", "purpose": "gw_rb_bt",
+            "hypothesis": "h", "dataset": {"source_dataset_refs": [md["snapshot_ref"]], "records": []},
+            "diagnostics_evidence": diag_subset,
+        }}))
+        assert not is_err
+        assert "seed_readback" not in bt and bt["seed_readback_verified"] is True
+        assert "canonical_ids" not in bt
+        for cid in bt["receipt"]["canonical_ids"]:
+            assert cid in raw_bt
+        cited_from_wire.extend(bt["receipt"]["canonical_ids"])
+        observed["bt_chars"] = len(raw_bt)
+
+        # 5. Same-turn proposal citing ONLY directly returned canonical_ids from provider messages.
+        refs = sorted(set(cited_from_wire))
+        yield "tool_call", {"id": STEPS[1][0], "args": {
+            "kind": "no_action", "reason": "Cited verified direct canonical_ids from all four P2 tools.",
+            "case_file_item_ids": refs, "evidence_refs": refs,
+        }}
+
+    model = _scripted_model(offered, drive())
+    with _serve(memory.app) as memory_url, _serve(model) as model_url:
+        config = BrokerConfig(
+            enabled=True, token=uuid.uuid4().hex, state_path=str(tmp_path / "broker.db"),
+            memory_api_url=memory_url, memory_auth_token=_make_jwt(),
+            memory_actor_id="memory-operator-1", memory_actor_roles=("operator",),
+            market_data_connector_enabled=True,
+            **worker_owner[0],
+            quantlib_pricing_connector_enabled=True,
+            research_backtest_connector_enabled=True,
+        )
+        broker = PersonaToolBroker(
+            config, agent_lookup=lookup, memory_get=http_memory_get(config), capability_get=capability,
+            market_data_get=fake_md, research_worker_call=fake_diag, pricing_analytics_call=fake_ql,
+            research_backtest_call=fake_bt,
+        )
+        hooks = _observe_hooks(broker, monkeypatch)
+        with _serve(adapter.app) as broker_url, _gateway(
+                plugin, agents, model_url, broker_url, config.token, servers=servers) as runner:
+            controller = PersonaCycleController(None, None, store_path=tmp_path / "cycle.jsonl",
+                                                turn_runner=runner, tool_broker=broker)
+            controller.owners = SimpleNamespace(run_capability_binding=lambda persona, run_purpose: {"tenant_id": "tenant-dev"})
+            _, out, ids = controller._brokered_turn({"persona_id": AGENT}, "Check P2 readback.", use)
+    pcc.check_case_file_citations(out, {"groups": {"facts": {"items": []}}}, ids)
+    assert use["memory_recall_ok"] == use["proposals_recorded"] == 1
+    assert observed["md_pages"] == [50, 50, 40]
+    assert [reason for _, reason in hooks if reason] == ["forbidden_capability"]
+    with capsys.disabled():
+        print("NO_OPTIONAL_DEPS_READBACK", json.dumps(observed), flush=True)
+
+
+def test_p2_mcp_result_readback_real_owners_through_gateway(plugin, tmp_path, monkeypatch, capsys):
+    """Full pinned OpenClaw 2026.7.1 readback test against real Parquet, statsmodels, QuantLib, and vectorbt owners."""
+    pytest.importorskip("pyarrow")
+    pytest.importorskip("statsmodels")
+    pytest.importorskip("vectorbt")
+    pytest.importorskip("QuantLib")
+
+    import copy
+    import socket
+    import threading
+    import urllib.request
+    from datetime import date, datetime, timedelta
+    import uvicorn
+
+    from integrations.openclaw.test_governed_mcp_registration import ON
+    from services.persona import persona_cycle_controller as pcc
+    from services.source_ingestion import daily_bars_store as dbs
+    from services.source_ingestion.corporate_action_reader import persist_verified_actions
+    from services.source_ingestion.daily_bars_store import DailyBarsStore
+    from services.source_ingestion.strategy_seed_store import StrategySpecSeedStore
+
+    repo_root = Path(__file__).resolve().parents[3]
+    rwg_dir = repo_root / "services" / "research-worker-gateway"
+    sys.path.insert(0, str(rwg_dir))
+    from sandbox import probe_sandbox_isolation
+
+    if not probe_sandbox_isolation().available:
+        pytest.skip("OS userns/netns sandbox isolation unavailable on this host")
+
+    market_dir = tmp_path / "market_store"
+    monkeypatch.setenv("GOVERNED_MARKET_STORE_ROOT", str(market_dir))
+    monkeypatch.setenv("REGISTRY_STORE_BACKEND", "memory")
+    monkeypatch.setenv("PANTHEON_STATSMODELS_BACKEND", "real")
+    monkeypatch.setenv("PANTHEON_VECTORBT_BACKEND", "real")
+    monkeypatch.setenv("PANTHEON_QUANTLIB_BACKEND", "real")
+
+    bar_store = DailyBarsStore(market_dir)
+    days = []
+    cur = date(2026, 11, 24)
+    while len(days) < 70:
+        if cur.weekday() < 5:
+            days.append(cur.isoformat())
+        cur -= timedelta(days=1)
+    days.sort()
+    as_of_iso = "2026-11-25T06:00:00Z"
+
+    def make_bar(sym, d, close):
+        av = datetime.fromisoformat(d + "T11:00:00+00:00")
+        ohlcv = {"open": round(close * 0.998, 4), "high": round(close * 1.004, 4),
+                 "low": round(close * 0.995, 4), "close": round(close, 4),
+                 "volume": 2_500_000.0, "adjusted": False, "traded_value": 20_000_000.0,
+                 "available_time": av, "trading_status": "traded"}
+        return {"market": "TW", "symbol": sym, "trade_date": d, **ohlcv,
+                "source_id": "collector-tw-twse-price-history",
+                "ingest_run_id": f"ing-ro-{d}", "lineage_ref": f"lin-ro-{d}",
+                "content_hash": dbs._sha({k: (v.isoformat() if isinstance(v, datetime) else v) for k, v in ohlcv.items()})}
+
+    p2330, p2317 = 900.0, 175.0
+    for i, d in enumerate(days):
+        if i > 0:
+            p2330 *= 1.0 + (0.008 if (i % 7) in (1, 2, 3, 4) else -0.005)
+            p2317 *= 1.0 + (0.006 if (i % 7) in (1, 2, 3, 4) else -0.004)
+        bar_store.write_day(d, [make_bar("2330.TW", d, p2330), make_bar("2317.TW", d, p2317)],
+                            ingest_run_id=f"ing-ro-{d}", connector_id="collector-tw-twse-price-history")
+    persist_verified_actions(market_dir, [])
+
+    rwg_port = _free_port()
+    rwg_token = uuid.uuid4().hex
+    monkeypatch.setenv("RESEARCH_WORKER_GATEWAY_DATA_DIR", str(tmp_path / "rwg-data"))
+    monkeypatch.setenv("RESEARCH_WORKER_GATEWAY_STATSMODELS_MCP_ENABLED", "true")
+    monkeypatch.setenv("RESEARCH_WORKER_GATEWAY_AUTH_TOKEN", rwg_token)
+    monkeypatch.setenv("RESEARCH_WORKER_GATEWAY_SANDBOX_PYTHON", sys.executable)
+    rwg_spec = importlib.util.spec_from_file_location(f"rwg_gw_{rwg_port}", rwg_dir / "main.py")
+    rwg_mod = importlib.util.module_from_spec(rwg_spec)
+    rwg_spec.loader.exec_module(rwg_mod)
+    rwg_server = uvicorn.Server(uvicorn.Config(rwg_mod.app, host="127.0.0.1", port=rwg_port, log_level="error"))
+    rwg_thread = threading.Thread(target=rwg_server.run, daemon=True)
+    rwg_thread.start()
+    rwg_url = f"http://127.0.0.1:{rwg_port}"
+
+    orch_port = _free_port()
+    compute_token = uuid.uuid4().hex
+    seed_store_path = tmp_path / "seed_review_inbox.jsonl"
+    monkeypatch.setenv("RESEARCH_ORCHESTRATOR_DATA_DIR", str(tmp_path / "orch-data"))
+    monkeypatch.setenv("RESEARCH_ORCHESTRATOR_MAX_ACTIVE_RUNS", "8")
+    monkeypatch.setenv("RESEARCH_ORCHESTRATOR_ENABLE_PRODUCTION_ADAPTERS", "false")
+    monkeypatch.setenv("PANTHEON_OFFLINE_GATE_ENABLED", "false")
+    monkeypatch.setenv("PERSONA_RESEARCH_COMPUTE_SERVICE_TOKEN", compute_token)
+    monkeypatch.setenv("STRATEGY_SEED_STORE_PATH", str(seed_store_path))
+
+    research_dir = str(repo_root / "services" / "research")
+    sys.modules.pop("store", None)
+    sys.path.insert(0, research_dir)
+    try:
+        orch_spec = importlib.util.spec_from_file_location(f"orch_gw_{orch_port}", repo_root / "services/research/main.py")
+        orch_mod = importlib.util.module_from_spec(orch_spec)
+        sys.modules[f"orch_gw_{orch_port}"] = orch_mod
+        orch_spec.loader.exec_module(orch_mod)
+    finally:
+        sys.modules.pop("store", None)
+        try:
+            sys.path.remove(research_dir)
+        except ValueError:
+            pass
+    orch_server = uvicorn.Server(uvicorn.Config(orch_mod.app, host="127.0.0.1", port=orch_port, log_level="error"))
+    orch_thread = threading.Thread(target=orch_server.run, daemon=True)
+    orch_thread.start()
+    orch_url = f"http://127.0.0.1:{orch_port}"
+
+    try:
+        for hu in (f"{rwg_url}/health", f"{orch_url}/health"):
+            dl = time.monotonic() + 15.0
+            while time.monotonic() < dl:
+                try:
+                    with urllib.request.urlopen(hu, timeout=1.0) as r:
+                        if r.status == 200:
+                            break
+                except OSError:
+                    time.sleep(0.05)
+
+        pins = {
+            ptb.PERSONA_MARKET_DATA_SNAPSHOT_TOOL: {
+                "governance_decision_id": "gov-ro-md", "read_write_behavior": "read_only",
+                "schema_digest": ptb.MARKET_DATA_SCHEMA_DIGEST, "tool_version": ptb.MARKET_DATA_TOOL_VERSION,
+                "server_id": ptb.MARKET_DATA_MCP_SERVER_ID,
+                "data_classes": ["market_daily", "tw_price_daily", "official_reference"],
+                "expires_at": "2099-01-01T00:00:00Z",
+            },
+            ptb.PERSONA_QUANT_DIAGNOSTICS_TOOL: {
+                "governance_decision_id": "gov-ro-qd", "read_write_behavior": "read_only",
+                "schema_digest": ptb.QUANT_DIAGNOSTICS_SCHEMA_DIGEST, "tool_version": ptb.QUANT_DIAGNOSTICS_TOOL_VERSION,
+                "server_id": ptb.QUANT_DIAGNOSTICS_MCP_SERVER_ID,
+                "data_classes": ["market_daily", "governed_research"],
+                "expires_at": "2099-01-01T00:00:00Z",
+            },
+            ptb.PERSONA_PRICING_ANALYTICS_TOOL: {
+                "governance_decision_id": "gov-ro-ql", "read_write_behavior": "read_only",
+                "schema_digest": ptb.PRICING_ANALYTICS_SCHEMA_DIGEST, "tool_version": ptb.PRICING_ANALYTICS_TOOL_VERSION,
+                "server_id": ptb.PRICING_ANALYTICS_MCP_SERVER_ID,
+                "data_classes": ["market_daily", "derivatives_pricing"],
+                "expires_at": "2099-01-01T00:00:00Z",
+            },
+            ptb.PERSONA_RESEARCH_BACKTEST_TOOL: {
+                "governance_decision_id": "gov-ro-bt", "read_write_behavior": "draft_write",
+                "schema_digest": ptb.RESEARCH_BACKTEST_SCHEMA_DIGEST, "tool_version": ptb.RESEARCH_BACKTEST_TOOL_VERSION,
+                "server_id": ptb.RESEARCH_BACKTEST_MCP_SERVER_ID,
+                "data_classes": ["market_daily", "governed_research", "backtest_research"],
+                "expires_at": "2099-01-01T00:00:00Z",
+            },
+        }
+        _local_memory(tmp_path, monkeypatch)
+        agents = _formal_sync_agents(tmp_path, monkeypatch, grants=pins)
+        env = {**ON, "PERSONA_QUANTLIB_PRICING_ENABLED": "true", "PERSONA_RESEARCH_WORKER_MCP_ENABLED": "true"}
+        servers = {sid: sync.build_governed_mcp_server_entry(sid, env)
+                   for sid, enabled in sync.governed_mcp_activation(env).items() if enabled}
+        for key, value in env.items():
+            monkeypatch.setenv(key, value)
+        lookup = adapter._persona_agent_registry_lookup
+
+        def cap_get(persona_id, *, tenant_id, run_purpose, snapshot_id=None):
+            return {
+                "status": "allowed", "executable": True, "snapshot_id": snapshot_id or "snap-ro",
+                "persona_id": persona_id, "tenant_id": tenant_id, "run_purpose": run_purpose,
+                "profile_revision": "ptp-alpha-r3", "effective_tools": list(lookup(AGENT)["tools"]["allow"]),
+                "tool_pins": copy.deepcopy(pins),
+            }
+
+        broker_sizes, sizes_table, offered, use, cited_from_wire = [], [], [], {}, []
+
+        def record_size(label, tool, raw):
+            b_info = broker_sizes[-1]
+            sizes_table.append({
+                "label": label, "tool": tool,
+                "broker_result_bytes": b_info["bytes"],
+                "estimated_mcp_jsonrpc_bytes": b_info["estimated_mcp_bytes"],
+                "gateway_model_chars": len(raw),
+                "json_parse_ok": True,
+            })
+
+        def drive():
+            yield "tool_call", {"id": STEPS[0][0], "args": STEPS[0][1]}
+
+            def find_and_describe(tool):
+                hits_raw = next(m["content"] for m in reversed((yield "tool_search", {"query": tool})) if m["role"] == "tool")
+                hits = json.loads(hits_raw[0]["text"] if isinstance(hits_raw, list) else hits_raw)
+                target = next(h["id"] for h in hits if h["source"] == "mcp" and h["id"].endswith("__" + tool))
+                yield "tool_describe", {"id": target}
+                return target
+
+            # 1. Market data limit=140 -> explicitly capped to 50 -> 50/50/40 cursor pages.
+            md_target = yield from find_and_describe(ptb.PERSONA_MARKET_DATA_SNAPSHOT_TOOL)
+            rows, page_sizes, cursor, md, p_idx = [], [], None, None, 1
+            while True:
+                args = {"instruments": ["2330.TW", "2317.TW"], "as_of": as_of_iso, "window_days": 70, "limit": 140, "purpose": "ro_md"}
+                if cursor:
+                    args["cursor"] = cursor
+                raw, payload, is_err = _parse_gateway_mcp_tool_message((yield "tool_call", {"id": md_target, "args": args}))
+                assert not is_err
+                record_size(f"market_data_limit_140_p{p_idx}", ptb.PERSONA_MARKET_DATA_SNAPSHOT_TOOL, raw)
+                if md is None:
+                    assert payload["pagination"]["requested_limit"] == 140
+                    assert payload["pagination"]["limit"] == 50
+                    assert payload["pagination"]["page_limit_capped"] is True
+                    assert payload["pagination"]["page_limit_cap_reason"] == "gateway_tool_result_budget"
+                    cited_from_wire.extend(payload["receipt"]["canonical_ids"])
+                else:
+                    assert payload["snapshot_id"] == md["snapshot_id"]
+                    assert payload["manifest_digest"] == md["manifest_digest"]
+                md = payload
+                rows.extend(payload["rows"])
+                page_sizes.append(len(payload["rows"]))
+                cursor = payload["pagination"]["next_cursor"]
+                p_idx += 1
+                if not cursor:
+                    break
+            assert page_sizes == [50, 50, 40]
+            rows_2330 = sorted([r for r in rows if r["instrument"].startswith("2330")], key=lambda x: x["date"])
+            rows_2317 = sorted([r for r in rows if r["instrument"].startswith("2317")], key=lambda x: x["date"])
+            assert len(rows_2330) == 70 and len(rows_2317) == 70
+
+            # 2. Real isolated statsmodels diagnostics.
+            closes_2330 = [float(r["close"]) for r in rows_2330[-40:]]
+            closes_2317 = [float(r["close"]) for r in rows_2317[-40:]]
+            returns_2330 = [0.0] + [b / a - 1.0 for a, b in zip(closes_2330, closes_2330[1:])]
+            qd_target = yield from find_and_describe(ptb.PERSONA_QUANT_DIAGNOSTICS_TOOL)
+            raw_qd, diag, is_err = _parse_gateway_mcp_tool_message((yield "tool_call", {"id": qd_target, "args": {
+                "worker": "statsmodels", "analysis_paths": ["cointegration", "var_vecm"],
+                "source_dataset_ref": md["snapshot_ref"], "snapshot_id": md["snapshot_id"],
+                "dataset_manifest_digest": md["manifest_digest"], "as_of": as_of_iso,
+                "price_series": {"2330.TW": closes_2330, "2317.TW": closes_2317},
+                "factor_series": {"return_2330": returns_2330}, "seed": 42, "purpose": "ro_qd",
+            }}))
+            assert not is_err and diag["real_backend"] is True and diag["stub"] is False and diag["workspace_cleaned"] is True
+            record_size("quant_research_run_diagnostics", ptb.PERSONA_QUANT_DIAGNOSTICS_TOOL, raw_qd)
+            assert "canonical_ids" not in diag
+            for cid in diag["receipt"]["canonical_ids"]:
+                assert cid in raw_qd
+            cited_from_wire.extend(diag["receipt"]["canonical_ids"])
+
+            # 3. Real QuantLib pricing analytics.
+            ql_target = yield from find_and_describe(ptb.PERSONA_PRICING_ANALYTICS_TOOL)
+            raw_ql, ql, is_err = _parse_gateway_mcp_tool_message((yield "tool_call", {"id": ql_target, "args": {
+                "worker": "quantlib", "purpose": "ro_ql", "dataset_id": f"dataset:txo-{md['snapshot_id']}",
+                "source_dataset_refs": [md["snapshot_ref"]], "valuation_date": "2026-01-15",
+                "snapshot_id": md["snapshot_id"], "dataset_manifest_digest": md["manifest_digest"],
+                "option_specs": [{"option_id": "TXO-1", "style": "european", "option_type": "call",
+                                  "spot": 22100.0, "strike": 22000.0, "volatility": 0.22,
+                                  "risk_free_rate": 0.015, "dividend_yield": 0.02, "maturity_days": 150, "quantity": 2}],
+                "bond_specs": [{"instrument_id": "TWGB-10Y", "face_value": 100.0, "coupon_rate": 0.016,
+                                "market_rate": 0.0175, "maturity_years": 10, "payment_frequency": 2}],
+            }}))
+            assert not is_err and ql["real_backend"] is True and ql["stub"] is False
+            record_size("pricing_run_analytics", ptb.PERSONA_PRICING_ANALYTICS_TOOL, raw_ql)
+            assert "canonical_ids" not in ql
+            for cid in ql["receipt"]["canonical_ids"]:
+                assert cid in raw_ql
+            cited_from_wire.extend(ql["receipt"]["canonical_ids"])
+
+            # 4. Real vectorbt exploratory backtests (2x70 and minimum legal 2x30) + SeedStore readback.
+            bt_target = yield from find_and_describe(ptb.PERSONA_RESEARCH_BACKTEST_TOOL)
+            diag_subset = {k: diag[k] for k in ("real_backend", "stub", "artifact_id", "result_digest")} | {"trace_id": diag["receipt"]["trace_id"]}
+
+            def make_ds(r_list):
+                return {
+                    "dataset_id": f"dataset:twse-{md['snapshot_id']}", "strategy_id": "strat-tw-momentum-ro",
+                    "source_dataset_refs": [md["snapshot_ref"]], "data_frequency": "daily",
+                    "records": [{"instrument": f"{r['instrument'].split('.')[0]}.TWSE", "date": r["date"],
+                                 "open": float(r["open"]), "high": float(r["high"]), "low": float(r["low"]),
+                                 "close": float(r["close"]), "volume": float(r["volume"])} for r in r_list],
+                }
+
+            seed_store = StrategySpecSeedStore(path=seed_store_path)
+            for label, r_list in [("research_run_backtest_2x70", rows_2330 + rows_2317),
+                                  ("research_run_backtest_2x30", rows_2330[-30:] + rows_2317[-30:])]:
+                raw_bt, bt, is_err = _parse_gateway_mcp_tool_message((yield "tool_call", {"id": bt_target, "args": {
+                    "worker": "vectorbt", "research_mode": "exploratory", "purpose": label,
+                    "hypothesis": f"TWSE 2330/2317 momentum ({label}).",
+                    "dataset": make_ds(r_list), "strategy_params": {"short_window": 5, "long_window": 18},
+                    "snapshot_id": md["snapshot_id"], "dataset_manifest_digest": md["manifest_digest"],
+                    "as_of": as_of_iso, "asset_class": "equity", "market": "TW", "seed": 42,
+                    "diagnostics_evidence": diag_subset,
+                    "market_snapshot": {"snapshot_id": md["snapshot_id"], "manifest_digest": md["manifest_digest"]},
+                }}))
+                assert not is_err and bt["research_path"] == "exploratory_seed_review"
+                assert bt["formal_experiment_created"] is False
+                assert "seed_readback" not in bt and bt["seed_readback_verified"] is True
+                saved = seed_store.get(bt["strategy_spec_seed"]["seed_id"])
+                assert saved is not None and diag["artifact_id"] in str(saved)
+                record_size(label, ptb.PERSONA_RESEARCH_BACKTEST_TOOL, raw_bt)
+                assert "canonical_ids" not in bt
+                for cid in bt["receipt"]["canonical_ids"]:
+                    assert cid in raw_bt
+                cited_from_wire.extend(bt["receipt"]["canonical_ids"])
+
+            # 5. Same-turn proposal citing ONLY directly returned canonical_ids.
+            refs = sorted(set(cited_from_wire))
+            yield "tool_call", {"id": STEPS[1][0], "args": {
+                "kind": "no_action", "reason": "Cited verified real-owner canonical_ids in same turn.",
+                "case_file_item_ids": refs, "evidence_refs": refs,
+            }}
+
+        model = _scripted_model(offered, drive())
+        with _serve(memory.app) as memory_url, _serve(model) as model_url:
+            cfg = BrokerConfig(
+                enabled=True, token=uuid.uuid4().hex, state_path=str(tmp_path / "broker.db"),
+                memory_api_url=memory_url, memory_auth_token=_make_jwt(),
+                memory_actor_id="memory-operator-1", memory_actor_roles=("operator",),
+                limits={**ptb.DEFAULT_RUN_LIMITS, ptb.PERSONA_RESEARCH_BACKTEST_TOOL: 6},
+                market_data_connector_enabled=True, market_data_store_root=str(market_dir),
+                research_worker_mcp_enabled=True, research_worker_gateway_url=rwg_url,
+                research_worker_gateway_token=rwg_token,
+                research_backtest_connector_enabled=True, research_orchestrator_url=orch_url,
+                research_compute_service_url=orch_url, research_compute_service_token=compute_token,
+                strategy_seed_store_path=str(seed_store_path), quantlib_pricing_connector_enabled=True,
+            )
+            broker = PersonaToolBroker(cfg, agent_lookup=lookup, memory_get=http_memory_get(cfg), capability_get=cap_get)
+            orig_handle = broker.handle
+
+            def tap(**kw):
+                res = orig_handle(**kw)
+                if not kw.get("authorize_only") and isinstance(res.body.get("result"), dict):
+                    payload = res.body["result"]
+                    b_sz = len(json.dumps(payload, separators=(",", ":")).encode("utf-8"))
+                    # broker_result_bytes and gateway_model_chars are directly measured.
+                    # estimated_mcp_bytes is a Python fixed id=1 reconstruction of the compact post-fix
+                    # MCP tools/call JSON-RPC envelope (without structuredContent), not a raw stdio capture.
+                    mcp_res = {"content": [{"type": "text", "text": json.dumps(payload, separators=(",", ":"))}], "isError": False}
+                    est_m_sz = len(json.dumps({"jsonrpc": "2.0", "id": 1, "result": mcp_res}, separators=(",", ":")).encode("utf-8"))
+                    broker_sizes.append({"bytes": b_sz, "estimated_mcp_bytes": est_m_sz})
+                return res
+
+            monkeypatch.setattr(broker, "handle", tap)
+            hooks = _observe_hooks(broker, monkeypatch)
+            with _serve(adapter.app) as broker_url, _gateway(
+                    plugin, agents, model_url, broker_url, cfg.token, servers=servers) as runner:
+                controller = PersonaCycleController(None, None, store_path=tmp_path / "cycle.jsonl",
+                                                    turn_runner=runner, tool_broker=broker)
+                controller.owners = SimpleNamespace(run_capability_binding=lambda persona, run_purpose: {"tenant_id": "tenant-dev"})
+                _, out, ids = controller._brokered_turn({"persona_id": AGENT}, "Real owner P2 readback.", use)
+        pcc.check_case_file_citations(out, {"groups": {"facts": {"items": []}}}, ids)
+        assert not [reason for _, reason in hooks if reason]
+        assert use["memory_recall_ok"] == use["proposals_recorded"] == 1
+        assert orch_mod.store.list_tasks() == []
+        with capsys.disabled():
+            print("REAL_OWNERS_AFTER_SIZES", json.dumps(sizes_table), flush=True)
+    finally:
+        rwg_server.should_exit = True
+        rwg_thread.join(timeout=5.0)
+        orch_server.should_exit = True
+        orch_thread.join(timeout=5.0)

@@ -72,3 +72,85 @@ def test_cli_exit_codes_and_reason(tmp_path):
     assert bad.returncode == 76 and "steady_service_restart_loop: a" in bad.stderr
     assert _cli(tmp_path, [row("a", 1)], [row("a", 1)], 91).returncode == 0
     assert _cli(tmp_path, [row("a", 0)], [row("a", 0)], 30).returncode != 0  # gap below 90 s refused
+
+
+def test_run_52098489825_child_oom_while_running_fails_cli_with_exit_76(tmp_path):
+    nominal = [
+        row("operator-bff", 0),
+        row("postgres", 0),
+        row("minio-init", 0, state="exited"),
+        row("openclaw-data-init", 0, state="exited"),
+        row("source-ingest-controller-migrate", 0, state="exited"),
+    ]
+    sample1 = nominal + [row("openclaw-gateway", 0, oom=True, state="running")]
+    sample2 = nominal + [row("openclaw-gateway", 0, oom=True, state="running")]
+    proc = _cli(tmp_path, sample1, sample2, 94)
+    assert proc.returncode == 76
+    assert "steady_service_restart_loop: openclaw-gateway" in proc.stderr
+    assert json.loads(proc.stdout) == {
+        "sample_gap_seconds": 94,
+        "steady_service_restart_loop": {"openclaw-gateway": "oom-killed"},
+    }
+
+
+def test_repeated_restarts_detected_end_to_end_via_rows_parser_and_cli(tmp_path):
+    img = "sha256:" + "b" * 64
+    sample1 = rows_mod.rows([
+        f"openclaw-gateway|False|running|{img}|1|false\n",
+        f"operator-bff|False|running|{img}|0|false\n",
+        f"openclaw-data-init|False|exited|{img}|0|false\n",
+        f"oneoff-helper|True|running|{img}|9|true\n",
+    ])
+    sample2 = rows_mod.rows([
+        f"openclaw-gateway|False|running|{img}|4|false\n",
+        f"operator-bff|False|running|{img}|0|false\n",
+        f"openclaw-data-init|False|exited|{img}|0|false\n",
+        f"oneoff-helper|True|running|{img}|12|true\n",
+    ])
+    proc = _cli(tmp_path, sample1, sample2, 94)
+    assert proc.returncode == 76
+    assert "steady_service_restart_loop: openclaw-gateway" in proc.stderr
+    assert json.loads(proc.stdout)["steady_service_restart_loop"] == {
+        "openclaw-gateway": "restart-count-grew-1-to-4",
+    }
+
+
+def test_restarting_state_detected_end_to_end_via_rows_parser_and_cli(tmp_path):
+    img = "sha256:" + "c" * 64
+    sample1 = rows_mod.rows([
+        f"openclaw-gateway|False|running|{img}|1|false\n",
+        f"operator-bff|False|running|{img}|0|false\n",
+    ])
+    sample2 = rows_mod.rows([
+        f"openclaw-gateway|False|restarting|{img}|5|false\n",
+        f"operator-bff|False|running|{img}|0|false\n",
+    ])
+    proc = _cli(tmp_path, sample1, sample2, 94)
+    assert proc.returncode == 76
+    assert "steady_service_restart_loop: openclaw-gateway" in proc.stderr
+    assert json.loads(proc.stdout)["steady_service_restart_loop"] == {
+        "openclaw-gateway": "restarting",
+    }
+
+
+def test_multiple_looping_services_all_reported(tmp_path):
+    sample1 = [
+        row("svc-nominal", 0, state="running"),
+        row("svc-oneshot", 0, state="exited"),
+        row("svc-oom", 0, oom=True, state="running"),
+        row("svc-grow", 0, state="running"),
+        row("svc-restarting", 1, state="running"),
+    ]
+    sample2 = [
+        row("svc-nominal", 0, state="running"),
+        row("svc-oneshot", 0, state="exited"),
+        row("svc-oom", 0, oom=False, state="running"),
+        row("svc-grow", 2, state="running"),
+        row("svc-restarting", 3, state="restarting"),
+    ]
+    loops = evidence.steady_service_restart_loop(sample1, sample2)
+    assert loops == {
+        "svc-grow": "restart-count-grew-0-to-2",
+        "svc-oom": "oom-killed",
+        "svc-restarting": "restarting",
+    }

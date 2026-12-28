@@ -1,0 +1,346 @@
+{
+  "task_id": "PERSONA-TOOL-R1-P2-MCP-RESULT-READBACK-20261227",
+  "register_class": "R1",
+  "owner": "Antigravity",
+  "reviewer": "Codex2",
+  "delivery_state": "review_pending",
+  "environment": "Isolated local fixtures and pinned OpenClaw 2026.7.1 Gateway only. No hosted run, real grants, credential access, formal experiments, deployment, or acceptance.",
+  "gateway": {
+    "version": "2026.7.1",
+    "image": "ghcr.io/openclaw/openclaw@sha256:6a31d44b2944e7adcd2b582bf6fb463111264ebca97a0201795b799135bd102c",
+    "unchanged_limits_and_boundaries": [
+      "Gateway live tool result truncation caps unchanged (XL_CONTEXT_MAX_LIVE_TOOL_RESULT_CHARS=64000; 32k/16k lower context tiers).",
+      "Prompt budget limits unchanged.",
+      "Pinned tool JSON Schemas and SHA-256 digests unchanged (MARKET_DATA_SCHEMA_DIGEST maximum=200 unchanged).",
+      "Authorization, HMAC host binding, tenant/session/pin isolation, formal-experiment approval, scoring, and hosted configuration unchanged."
+    ]
+  },
+  "schema_digests_unchanged": {
+    "market_data_get_snapshot": "sha256:da5479fc3d5b048dabca0817689b9c8b036fb8e1feb2bfcbe57f145d9f02438c",
+    "quant_research_run_diagnostics": "sha256:4e4189fbfc032707209cf9c4b883642798c6c7ed84eb15fd987b3e901a8c05bb",
+    "research_run_backtest": "sha256:2dad54a67622289ae9e0e0578e11a962ea48030b9ae372ffa793309841bd8c0c",
+    "pricing_run_analytics": "sha256:677c377ee175b5a4dd8373512002f0c13d78aee6a5ff1a82e082bf46322ef48c"
+  },
+  "manifest_sync_required": false,
+  "runtime_budget": {
+    "new_persistent_writers": 0,
+    "new_recurring_jobs": 0,
+    "new_services": 0,
+    "storage_growth_per_day_bytes": 0,
+    "notes": "Pure response-shaping and MCP envelope cleanup. No new files, tables, caches, queues, daemons, or hosted configuration changes."
+  },
+  "reproduction": {
+    "baseline_commit": "5315764898",
+    "method": "Reproduced on unmodified origin/dev (5315764898) through pinned OpenClaw 2026.7.1 Gateway with compiled pantheon-persona-tools plugin, stdio MCP transports, and real local Parquet/statsmodels/QuantLib/vectorbt owners.",
+    "baseline_measurements": [
+      {
+        "label": "market_data_limit_140",
+        "tool": "market_data_get_snapshot",
+        "broker_status": 200,
+        "broker_result_bytes": 30547,
+        "estimated_mcp_jsonrpc_bytes": 64900,
+        "gateway_model_chars": 63974,
+        "json_parse_ok": false,
+        "parse_error": "JSONDecodeError@63901",
+        "truncation_notice": true,
+        "has_structured_content_in_wire": true
+      },
+      {
+        "label": "market_data_limit_50_p1",
+        "tool": "market_data_get_snapshot",
+        "broker_status": 200,
+        "broker_result_bytes": 13247,
+        "estimated_mcp_jsonrpc_bytes": 28142,
+        "gateway_model_chars": 43539,
+        "json_parse_ok": true,
+        "parse_error": null,
+        "truncation_notice": false,
+        "has_structured_content_in_wire": true
+      },
+      {
+        "label": "market_data_limit_50_p2",
+        "tool": "market_data_get_snapshot",
+        "broker_status": 200,
+        "broker_result_bytes": 13313,
+        "estimated_mcp_jsonrpc_bytes": 28274,
+        "gateway_model_chars": 43679,
+        "json_parse_ok": true,
+        "parse_error": null,
+        "truncation_notice": false,
+        "has_structured_content_in_wire": true
+      },
+      {
+        "label": "market_data_limit_50_p3",
+        "tool": "market_data_get_snapshot",
+        "broker_status": 200,
+        "broker_result_bytes": 11169,
+        "estimated_mcp_jsonrpc_bytes": 23744,
+        "gateway_model_chars": 36819,
+        "json_parse_ok": true,
+        "parse_error": null,
+        "truncation_notice": false,
+        "has_structured_content_in_wire": true
+      },
+      {
+        "label": "quant_research_run_diagnostics",
+        "tool": "quant_research_run_diagnostics",
+        "broker_status": 200,
+        "broker_result_bytes": 3008,
+        "estimated_mcp_jsonrpc_bytes": 6390,
+        "gateway_model_chars": 9252,
+        "json_parse_ok": true,
+        "parse_error": null,
+        "truncation_notice": false,
+        "has_structured_content_in_wire": true,
+        "diag_visibility": {
+          "rwg_job_prefixed": false,
+          "statsmodels_artifact_prefixed": false,
+          "result_digest_prefixed": false,
+          "raw_job_id": true,
+          "raw_artifact_id": true,
+          "raw_result_digest": true
+        }
+      },
+      {
+        "label": "pricing_run_analytics",
+        "tool": "pricing_run_analytics",
+        "broker_status": 200,
+        "broker_result_bytes": 5832,
+        "estimated_mcp_jsonrpc_bytes": 12232,
+        "gateway_model_chars": 17359,
+        "json_parse_ok": true,
+        "parse_error": null,
+        "truncation_notice": false,
+        "has_structured_content_in_wire": true
+      },
+      {
+        "label": "research_run_backtest_2x70",
+        "tool": "research_run_backtest",
+        "broker_status": 200,
+        "broker_result_bytes": 25415,
+        "estimated_mcp_jsonrpc_bytes": 52997,
+        "gateway_model_chars": 63975,
+        "json_parse_ok": false,
+        "parse_error": "JSONDecodeError@59859",
+        "truncation_notice": true,
+        "has_structured_content_in_wire": true,
+        "seed_equals_readback": true,
+        "seed_readback_bytes": 3325
+      },
+      {
+        "label": "research_run_backtest_2x30",
+        "tool": "research_run_backtest",
+        "broker_status": 200,
+        "broker_result_bytes": 25408,
+        "estimated_mcp_jsonrpc_bytes": 52983,
+        "gateway_model_chars": 63963,
+        "json_parse_ok": false,
+        "parse_error": "JSONDecodeError@59847",
+        "truncation_notice": true,
+        "has_structured_content_in_wire": true,
+        "seed_equals_readback": true,
+        "seed_readback_bytes": 3325
+      }
+    ],
+    "raw_citation_check": "REJECTED proposal cites an id that is neither in its case file nor returned by a memory tool"
+  },
+  "root_causes_fixed": [
+    "OpenClaw 2026.7.1 toAgentToolResult + tool_call jsonResult duplicated and pretty-printed MCP structuredContent (~3.3x wire amplification). Omitted structuredContent from both success and error MCP tool results in market_data_mcp.ts and research_authority_mcp.ts, preserving single-copy JSON in content[0].text.",
+    "market_data_get_snapshot allowed single-page limit=140 (up to 200), overflowing the 64,000-char Gateway budget. Added MAX_MARKET_DATA_MODEL_PAGE_LIMIT = DEFAULT_MARKET_DATA_PAGE_LIMIT (50) in PersonaToolBroker while keeping MAX_MARKET_DATA_PAGE_LIMIT = 200 and the pinned JSON Schema unchanged; broker reports requested_limit, limit, page_limit_capped, and (when capped) page_limit_cap_reason='gateway_tool_result_budget' with existing cursor pagination.",
+    "research_run_backtest duplicated seed_readback (~3,325 B) alongside strategy_spec_seed. PersonaToolBroker now verifies seed_readback and strategy_spec_seed are both mappings with non-empty string seed_id and status and match under strict canonical JSON equality (failing closed with 502 result_unverified on missing/non-mapping counterpart, empty {}, blank/non-string seed_id or status, non-JSON values, or any nested difference such as metadata.backtest_result_digest). Duplicate seed_readback is omitted only after full parity verification with seed_readback_verified=true; prepared_draft runs (seed_readback=None) keep HTTP 200 and owner fields intact with seed_readback_verified=false.",
+    "All four P2 tools now expose prefixed citable IDs in projected.receipt.canonical_ids directly inside the provider-visible tool message (no top-level canonical_ids key added, preserving persona_cycle_controller contract). Exact prefixes: market_data_get_snapshot -> [snapshot_ref, market_manifest:<manifest_digest>]; quant_research_run_diagnostics -> [rwg_job:<job_id>, statsmodels_artifact:<artifact_id>, result_digest:<result_digest>, source_dataset_ref]; pricing_run_analytics -> [quantlib_artifact:<artifact_id>, result_digest:<result_digest>]; research_run_backtest -> [vectorbt_run:<backtest_run_id>, result_digest:<result_digest>, plus authority_task:/authority_run:/authority_artifact: for formal experiments or strategy_spec_seed:/evidence_bundle: for exploratory runs]."
+  ],
+  "measurement_scope": {
+    "broker_result_bytes": "Directly measured UTF-8 byte length of compact JSON serialized from PersonaToolBroker response result.",
+    "estimated_mcp_jsonrpc_bytes": "Python-reconstructed estimate (not a raw stdio wire capture): UTF-8 byte length of the compact JSON-RPC tools/call response envelope built from the measured Broker result using fixed id=1. Before-baseline reconstruction includes duplicated structuredContent matching pre-fix TS MCP servers; after-fix reconstruction omits structuredContent and includes content[0].text only. Actual stdio wire bytes may vary slightly with Gateway request id length.",
+    "gateway_model_chars": "Directly measured character length of the provider-received role='tool' message content delivered by pinned OpenClaw 2026.7.1 Gateway.",
+    "citation_verification": "Same-turn proposal citing only prefixed canonical_ids returned directly in provider tool messages passed persona_cycle_controller.check_case_file_citations."
+  },
+  "size_comparison": [
+    {
+      "scenario": "market_data_limit_140",
+      "before": {
+        "pages": [140],
+        "broker_result_bytes": 30547,
+        "estimated_mcp_jsonrpc_bytes": 64900,
+        "gateway_model_chars": 63974,
+        "json_parse_ok": false,
+        "truncation_notice": true,
+        "has_structured_content_in_wire": true
+      },
+      "after": {
+        "pages": [50, 50, 40],
+        "unique_rows": 140,
+        "page_limit_capped": true,
+        "page_limit_cap_reason": "gateway_tool_result_budget",
+        "broker_result_bytes": [13495, 13561, 11417],
+        "estimated_mcp_jsonrpc_bytes": [15136, 15202, 12816],
+        "gateway_model_chars": [15919, 15989, 13643],
+        "json_parse_ok": [true, true, true],
+        "truncation_notice": [false, false, false],
+        "has_structured_content_in_wire": [false, false, false]
+      },
+      "note": "Compare before 50/50/40 gateway_model_chars: 43,539 / 43,679 / 36,819."
+    },
+    {
+      "scenario": "quant_research_run_diagnostics",
+      "before": {
+        "broker_result_bytes": 3008,
+        "estimated_mcp_jsonrpc_bytes": 6390,
+        "gateway_model_chars": 9252,
+        "json_parse_ok": true,
+        "prefixed_ids_in_wire": false,
+        "has_structured_content_in_wire": true
+      },
+      "after": {
+        "broker_result_bytes": 3268,
+        "estimated_mcp_jsonrpc_bytes": 3631,
+        "gateway_model_chars": 4634,
+        "json_parse_ok": true,
+        "prefixed_ids_in_wire": true,
+        "has_structured_content_in_wire": false
+      }
+    },
+    {
+      "scenario": "pricing_run_analytics",
+      "before": {
+        "broker_result_bytes": 5832,
+        "estimated_mcp_jsonrpc_bytes": 12232,
+        "gateway_model_chars": 17359,
+        "json_parse_ok": true,
+        "has_structured_content_in_wire": true
+      },
+      "after": {
+        "broker_result_bytes": 5987,
+        "estimated_mcp_jsonrpc_bytes": 6540,
+        "gateway_model_chars": 7411,
+        "json_parse_ok": true,
+        "has_structured_content_in_wire": false
+      }
+    },
+    {
+      "scenario": "research_run_backtest_2x70",
+      "before": {
+        "broker_result_bytes": 25415,
+        "estimated_mcp_jsonrpc_bytes": 52997,
+        "gateway_model_chars": 63975,
+        "json_parse_ok": false,
+        "truncation_notice": true,
+        "seed_readback_duplicated": true,
+        "has_structured_content_in_wire": true
+      },
+      "after": {
+        "broker_result_bytes": 23048,
+        "estimated_mcp_jsonrpc_bytes": 24982,
+        "gateway_model_chars": 25884,
+        "json_parse_ok": true,
+        "truncation_notice": false,
+        "seed_readback_duplicated": false,
+        "seed_readback_verified": true,
+        "has_structured_content_in_wire": false
+      }
+    },
+    {
+      "scenario": "research_run_backtest_2x30",
+      "before": {
+        "broker_result_bytes": 25408,
+        "estimated_mcp_jsonrpc_bytes": 52983,
+        "gateway_model_chars": 63963,
+        "json_parse_ok": false,
+        "truncation_notice": true,
+        "seed_readback_duplicated": true,
+        "has_structured_content_in_wire": true
+      },
+      "after": {
+        "broker_result_bytes": 23039,
+        "estimated_mcp_jsonrpc_bytes": 24973,
+        "gateway_model_chars": 25875,
+        "json_parse_ok": true,
+        "truncation_notice": false,
+        "seed_readback_duplicated": false,
+        "seed_readback_verified": true,
+        "has_structured_content_in_wire": false
+      }
+    }
+  ],
+  "no_optional_deps_gateway_readback": {
+    "md_pages": [50, 50, 40],
+    "qd_chars": 4905,
+    "ql_chars": 5512,
+    "bt_chars": 23079,
+    "mutation_guard_reason": "forbidden_capability"
+  },
+  "denials_and_regressions": [
+    "market_data_get_snapshot limit=50 remains uncapped (page_limit_capped=false, page_limit_cap_reason omitted).",
+    "research_run_backtest full canonical JSON parity guard rejects seed_id mismatch, status mismatch, nested metadata.backtest_result_digest mismatch, missing/non-mapping strategy_spec_seed=None, both empty {}, blank/non-string seed_id/status, and non-mapping seed_readback with HTTP 502 result_unverified; prepared_draft (seed_readback=None) remains HTTP 200 with seed_readback=None and seed_readback_verified=false.",
+    "Passing full diagnostics object containing deployment_stage='none' into research_run_backtest is refused by before_tool_call with forbidden_capability; explicit subset {real_backend, stub, artifact_id, result_digest, trace_id} succeeds.",
+    "Expired capability pin fails closed with HTTP 403 capability_expired; cross-tenant mismatch fails closed with HTTP 403 tenant_mismatch; mutation param deployment_stage='paper' fails closed with HTTP 403 forbidden_capability.",
+    "Missing host identity, forged identity params, schema_digest_mismatch, tool_version_mismatch, server_identity_mismatch, missing_owner_receipt, and invalid HMAC signatures remain rejected in TS plugin tests with structuredContent omitted from error envelopes too.",
+    "Raw unprefixed IDs remain rejected by check_case_file_citations; only prefixed receipt.canonical_ids returned directly in provider messages are accepted."
+  ],
+  "rollback": "Single git revert of the PR merge commit. Zero database migrations, zero schema/digest changes, zero hosted config changes.",
+  "validation": {
+    "merged_origin_dev": "f0e1576d4e (includes PR #9441 PERSONA-TOOL-R1-MCP-CAPABILITY-READBACK-20261227; merge commit 9a24464724)",
+    "suites": [
+      {
+        "suite": "pantheon-persona-tools TS plugin (scratch copy)",
+        "command": "npm ci --no-audit --no-fund && npm run build && npm test",
+        "passed": 45,
+        "failed": 0,
+        "skipped": 0,
+        "duration": "299.0ms"
+      },
+      {
+        "suite": "persona_tool_broker, adapter main, and shard-1 persona/openclaw suites",
+        "command": ".venv-pantheon/bin/python3 -m pytest -q -rs services/openclaw-gateway-adapter/test_persona_tool_broker.py services/openclaw-gateway-adapter/test_main.py acceptance/test_persona_tool_probes.py integrations/openclaw/test_persona_agent_sync.py integrations/openclaw/test_governed_mcp_registration.py",
+        "passed": 396,
+        "failed": 0,
+        "skipped": 4,
+        "subtests_passed": 35,
+        "skip_reason": "Optional Hindsight and Postgres container probes disabled (PANTHEON_RUN_HINDSIGHT_CONTAINER_PROBE unset).",
+        "duration": "244.43s"
+      },
+      {
+        "suite": "persona_cycle_controller citation/owner_measurement/tool_record",
+        "command": ".venv-pantheon/bin/python3 -m pytest -q services/persona/test_persona_cycle_controller.py -k 'citation or owner_measurement or tool_record'",
+        "passed": 20,
+        "failed": 0,
+        "skipped": 0,
+        "deselected": 212,
+        "duration": "28.60s"
+      },
+      {
+        "suite": "persona tool usage measurements and research p2c backtest experiment workflow",
+        "command": ".venv-pantheon/bin/python3 -m pytest -q services/persona/test_tool_usage_measurements.py services/research/tests/test_p2c_backtest_experiment_workflow.py",
+        "passed": 25,
+        "failed": 0,
+        "skipped": 0,
+        "duration": "51.09s"
+      },
+      {
+        "suite": "real OpenClaw 2026.7.1 P2 readback and PR #9441 parquet grant (full deps)",
+        "command": ".venv-pantheon/bin/python3 -m pytest -q -rs services/openclaw-gateway-adapter/tests/test_persona_tool_call_real_openclaw.py -k 'p2_mcp_result_readback or granted_market_snapshot_parquet or granted_quant_diagnostics'",
+        "passed": 3,
+        "failed": 0,
+        "skipped": 0,
+        "deselected": 10,
+        "duration": "125.19s"
+      },
+      {
+        "suite": "real OpenClaw 2026.7.1 CI simulation without optional research deps",
+        "command": ".venv-pantheon/bin/python3 -c 'import sys,pytest; [sys.modules.__setitem__(m, None) for m in (\"pyarrow\",\"statsmodels\",\"vectorbt\",\"QuantLib\")]; raise SystemExit(pytest.main(sys.argv[1:]))' -q -rs services/openclaw-gateway-adapter/tests/test_persona_tool_call_real_openclaw.py -k 'granted or worker_catalog or p2_mcp_result_readback'",
+        "passed": 8,
+        "failed": 0,
+        "skipped": 2,
+        "deselected": 3,
+        "skip_reason": "test_granted_market_snapshot_parquet and test_p2_mcp_result_readback_real_owners_through_gateway require pyarrow/optional research deps (both passed in full-deps run above).",
+        "duration": "192.17s"
+      }
+    ],
+    "prior_full_gateway_run_note": "Full test_persona_tool_call_real_openclaw.py (task-283, prior to merging origin/dev f0e1576d4e and adding the 2-line worker_owner fixture wiring in test_p2_mcp_result_readback_through_gateway_no_optional_deps) passed 12/13 including discovery, research-child, worker-catalog, Parquet, and real_owners tests. Post-merge runs above covered all 10 granted/worker_catalog/p2_mcp_result_readback tests (including PR #9441 capability_snapshot checks) with 0 failures and identical REAL_OWNERS_AFTER_SIZES."
+  },
+  "residual_findings": [
+    "Unrelated CI flake/timeout observed on PR #9440 run 52151027691 (head 9c6c586b55): Branch CI Gate/Test sweep (shard 1) job 161261943016 timed out after 600s in scripts/test_dev_tw_market_refresh.py (332 passed, 1 failed); outside this task's persona-tool scope.",
+    "PR #9440 run 52154139503 (head b30ddc8e4b) failed Branch CI Gate/Test sweep (shard 1) job 161274981770 (failing the Service suites aggregator) concurrently with unrelated PR #9439 (DEV-FIX-0C8804CE2FFDCE85, docker-compose.yml mem_limit). GitHub REST API returned HTTP 403 rate limit (reset 2026-12-27T20:29:35Z), preventing job log download. All shard-1 persona/openclaw tests (acceptance/test_persona_tool_probes.py, integrations/openclaw/test_persona_agent_sync.py) and all runtime/misc/research/OpenClaw 2026.7.1 suites passed locally after merging origin/dev (f0e1576d4e)."
+  ]
+}
