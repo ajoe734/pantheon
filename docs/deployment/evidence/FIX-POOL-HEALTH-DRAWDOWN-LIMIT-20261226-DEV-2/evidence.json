@@ -348,34 +348,6 @@
   "note": "Kept verbatim in the referenced blob (git cat-file -p <blob>) under review_reopen_round_23..25, including their new_persisted_state entries.",
   "blob": "93d23a1ca8ef08ab86894e583e7dfca44b2c64ec"
  },
- "review_reopen_round_26": {
-  "pr": 9452,
-  "reopened_head": "fe6c904a85c830a11c688d826550306434203fda",
-  "reviewer": "Codex",
-  "rule": "The reading shown for a day is a pure function of the set of account reads up to that day, folded in observation order: a read behind the fill count or ledger revision of an earlier one is refused, otherwise the latest wins. Delivery order and redelivery cannot change it.",
-  "addressed": [
-   "1. A late high-revision read no longer displaces a later unrevisioned one (04Z, 06Z and split-day variants).",
-   "2. Redelivering a refused read after restart changes nothing: the journal keeps the ledger position that refuses it.",
-   "3. A day whose row is missing when its read arrives late takes the accepted source (r11 and r9).",
-   "4. A lower fill count never overwrites a higher one on time alone, live and on backfill (17-day and 4-day shapes)."
-  ],
-  "tests": "test_round26_every_delivery_order_matches_replay: 7 shapes x 6 orders, live = upgraded, then each of the three reads redelivered alone after restart; test_round26_account_journal_is_bounded_and_idempotent. With the journal verdict disabled 20 of the 42 order cases fail.",
-  "new_persisted_state": {
-   "key": "_pool_risk_account_journal",
-   "writer": "existing runtime summary projection writer (no new writer, job or table)",
-   "served": false,
-   "bound": "<= 4 bindings x <= 128 reads per runtime summary; identical same-day readings keep first and last only; repeats of the held reading are not appended",
-   "bytes_per_read_max": 132,
-   "bytes_typical_1_binding_40_reads": 2001,
-   "bytes_worst_case_per_summary": 68404,
-   "cleanup": "oldest reads evicted past the bound, keeping the highest evicted ledger position; oldest binding dropped past 4; reset with the other account keys at binding rollover",
-   "manifest_suggestion": "add the account journal to the runtime summary entry of storage-manifest.json",
-   "manifest_sync_required": true,
-   "note": "Bounds corrected in R27; see review_reopen_round_27.journal_budget."
-  },
-  "verification": "telemetry, persona pool_policy, pool_risk_snapshot_day and drawdown ladder acceptance, capital risk_policy: 1686 passed, 7 skipped, 320 subtests passed (local, offline); rerun on 1c93d35a45 before merging dev 20384e23e7 (two unrelated test/evidence files) gave the same counts. CI on 1c93d35a45 passed every job except the canonical review gate (no approval proof yet).",
-  "residual": "An account-only read outside the event inventory still cannot be ordered on backfill. A read older than the journal's eviction horizon is judged against the kept floor only. ledger_book, ledger_fill_count and total_trades over-limit retention is unchanged (parent card)."
- },
  "review_reopen_round_27": {
   "pr": 9452,
   "reopened_head": "e49a31c356e6a9582a213b56863a12107c9f731d",
@@ -435,5 +407,11 @@
    "health_status": "399 of 400 agree; the other is unknown on upgrade and known on fresh",
    "not_closed": "Full parity is not reached for these mixed sequences: 47 previously failing now pass, 46 previously passing now differ. The differing set is mostly non-equity mixes where one path keeps a refused row the other never wrote. Two sequences without any non-equity read differ at both heads: (8,06,96000,f2,r11)(9,04,100000,f2,r9)(10,08,93500,f1,r12), upgrade refuses d10 while fresh does not; (8,06,93500,f1,r9)(8,04,96000,f2,r9), both refuse d08 with different amounts."
   }
+ },
+ "review_reopen_round_26": {
+  "reopened_head": "fe6c904a85c830a11c688d826550306434203fda",
+  "rule": "The reading shown for a day is a pure function of the set of account reads up to that day, folded in observation order: a read behind the fill count or ledger revision of an earlier one is refused, otherwise the latest wins. Delivery order and redelivery cannot change it.",
+  "note": "Kept verbatim under review_reopen_round_26 in the referenced blob (git cat-file -p <blob>); its byte bounds are superseded by review_reopen_round_27.journal_budget.",
+  "blob": "01a86336ee9e4f66d9f9f9b36893e8cb8d917b67"
  }
 }
