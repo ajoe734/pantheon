@@ -44,15 +44,18 @@ from .connectors.social import AdmittedSocialMediaAdapter
 from .connectors.taiwan_market import MopsSourceIngestAdapter, TejSourceIngestAdapter
 from .connectors.taiwan_official import (
     TAIFEX_SSF_DATASET,
+    TAIFEX_SSF_MAX_RECORDS,
     TAIFEX_TX_DAILY_DATASET,
     TaifexDerivativesChipAdapter,
-    _roc_date_to_iso,
-    _rows_from_payload,
-    _squash_key,
     TaiwanOfficialMarketDatasetAdapter,
     TdccShareholdingDistributionAdapter,
     TW_OFFICIAL_MIN_CLOSES_PER_ACTIVE_SYMBOL,
+    _roc_date_to_iso,
+    _rows_from_payload,
+    _squash_key,
+    _taifex_text_rows,
     canonical_taiwan_equity_symbol,
+    governed_taiwan_calendar_evidence,
     resolve_tw_history_trading_days,
 )
 from .connectors.us_public import (
@@ -159,12 +162,12 @@ def execute_provider_owned_adapter(
         and request.get("dataset") in _OFFICIAL_CHIP_DATASETS
     )
     if chip:
-        max_records = _chip_limit(fetch, adapter_config, fetch_request, job)
-        if "max_records" in adapter_config:
-            adapter_config["max_records"] = max_records
+        adapter_config["max_records"] = _chip_limit(fetch, adapter_config, fetch_request, job)
     adapter = spec.build(connector, adapter_config)
     if chip:
-        max_records = min(max_records, adapter.max_records) if "max_records" in adapter_config else max_records
+        max_records = adapter_config["max_records"]
+        if request.get("dataset") == TAIFEX_SSF_DATASET:
+            max_records = min(max_records, TAIFEX_SSF_MAX_RECORDS)
     elif isinstance(adapter, (FinMindTaiwanKBarAdapter, FinMindTaiwanFundamentalsAdapter)):
         # Honor both configured and caller caps without inheriting the generic
         # 100-row default or hiding an explicit zero behind a truthy fallback.
@@ -184,7 +187,10 @@ def execute_provider_owned_adapter(
             )
     else:
         records = records[:max_records]
-    records = tuple(_attach_run_metadata(record, token=token, request=request) for record in records)
+    source_dated = chip or isinstance(adapter, TdccShareholdingDistributionAdapter)
+    records = tuple(
+        _attach_run_metadata(record, token=token, request=request, source_dated=source_dated) for record in records
+    )
     if preserve_collector_outcome and isinstance(result, CollectorPullResult):
         return replace(result, records=records)
     return records
@@ -295,14 +301,21 @@ def _check_chip_session(metadata: Mapping[str, Any]) -> None:
         raise SourceEvidenceError("missing or invalid normalized chip date") from exc
     if metadata.get("date") != session:
         raise SourceEvidenceError("conflicting metadata and normalized chip dates")
+    raw = row.get("raw_market_row") or row.get("raw_row") or {}
+    if _provider_date(raw) not in (None, session):
+        raise SourceEvidenceError("conflicting raw and normalized chip dates")
     for source in (metadata, row):
         for key in ("trade_date", "as_of_date", "price_date", "event_time"):
             if source.get(key) not in (None, "") and str(source[key])[:10] != session:
                 raise SourceEvidenceError(f"conflicting chip date in {key}")
 
 
-def _attach_run_metadata(record: SourceRecord, *, token: str, request: Mapping[str, Any]) -> SourceRecord:
+def _attach_run_metadata(
+    record: SourceRecord, *, token: str, request: Mapping[str, Any], source_dated: bool,
+) -> SourceRecord:
     metadata = dict(record.metadata)
+    if source_dated:
+        _check_chip_session(metadata)
     metadata.setdefault("provider_owned_adapter", token)
     if request:
         job = {
@@ -325,20 +338,12 @@ def _attach_run_metadata(record: SourceRecord, *, token: str, request: Mapping[s
             metadata.setdefault("ingest_job", job)
             if "dataset" in job:
                 metadata.setdefault("dataset", job["dataset"])
-            # Daily cash bars carry their own authoritative row date (priority history
-            # spans multiple sessions and an older official row must never be stamped
-            # with the job's run_date, which storage date-keying prefers over ``date``).
-            if token in {
-                "TaifexDerivativesChipAdapter.records_from_payload",
-                "TdccShareholdingDistributionAdapter.records_from_payload",
-            } or (
-                token == "TaiwanOfficialMarketDatasetAdapter.records_from_payload"
-                and metadata.get("dataset") in _OFFICIAL_CHIP_DATASETS
-            ):
-                _check_chip_session(metadata)
-            elif metadata.get("dataset") != "tw_price_daily" or not (
+            # Storage prefers as_of_date to date. Keep the requested session
+            # only in ingest_job for chip snapshots and dated cash history.
+            dated_bar = metadata.get("dataset") == "tw_price_daily" and (
                 metadata.get("date") or metadata.get("event_time") or metadata.get("trade_date")
-            ):
+            )
+            if not source_dated and not dated_bar:
                 if "run_date" in job:
                     metadata.setdefault("as_of_date", job["run_date"])
                 if "date" in job:
@@ -871,9 +876,12 @@ def _taiwan_official_records(
         )
         if payload in (None, ""):
             payload = adapter.fetch_payload(dataset, venue, timeout_seconds=timeout_seconds)
-        chip = dataset in _OFFICIAL_CHIP_DATASETS
-        if chip:
+        record_limit = None
+        if dataset in _OFFICIAL_CHIP_DATASETS:
             full_market = adapter._is_full_market_chip(dataset)
+            # Whole-market connectors already reject overflow. Other connectors
+            # need one extra row to distinguish an exact fit from truncation.
+            record_limit = max_records if full_market else max_records + 1
             trade_date = _chip_payload_date(
                 payload, allow_inferred=full_market and dataset == "tw_margin_short_balance",
                 single_session=full_market,
@@ -888,13 +896,29 @@ def _taiwan_official_records(
                 source_dataset=request.get("source_dataset"),
                 api_endpoint=request.get("api_endpoint"),
                 trade_date=trade_date,
-                max_records=(max_records if full_market else max_records + 1) if chip else None,
+                max_records=record_limit,
                 available_time=request.get("available_time"),
                 universe_tier=str(request.get("universe_tier") or "core_universe"),
                 priority_symbols=(*priority_symbols, *desired_symbols),
                 trace_id=trace_id,
             )
         )
+    if adapter._is_full_market_chip(dataset) and records:
+        sessions = {record.metadata.get("date") for record in records}
+        if len(sessions) != 1:
+            raise SourceEvidenceError("mixed sessions in a full-market chip batch")
+        # The connector only adds session_chain to inferred margin rows.
+        # An unchecked weekday outside the governed calendar is not proof.
+        inferred = [r.metadata["normalized_row"] for r in records if "session_chain" in r.metadata["normalized_row"]]
+        if inferred:
+            session = inferred[0]["date"]
+            if not governed_taiwan_calendar_evidence(venue="TWSE", trade_date=session):
+                raise SourceEvidenceError("no governed calendar for inferred margin session")
+            if inferred[0]["session_chain"]["status"] == "chain_verified" and not any(
+                row.get("margin_previous_balance") is not None or row.get("short_previous_balance") is not None
+                for row in inferred
+            ):
+                raise SourceEvidenceError("no comparable previous balances for inferred margin session")
     reserved_daily: list[SourceRecord] = []
     per_symbol_depth = history_trading_days
     if dataset == "tw_price_daily":
@@ -1422,7 +1446,9 @@ def _taifex(
         contracts = [c.strip() for c in contracts.split(",") if c.strip()]
     source_dataset = str(request.get("source_dataset") or dataset)
     payload = _request_value(request, "payload", "rows", "data")
-    max_records = request[EFFECTIVE_MAX_RECORDS_KEY]
+    max_records = request.get(EFFECTIVE_MAX_RECORDS_KEY)
+    if type(max_records) is not int or max_records < 1:
+        raise SourceEvidenceError("TAIFEX requires a positive effective max_records")
     # Futures/options fetch slices before the contract filter. SSF joins
     # locally and older normalizers stop as soon as the limit is reached.
     sliced_fetch = dataset in {"taifex_futures_chip", "taifex_options_chip"}
@@ -1435,6 +1461,12 @@ def _taifex(
         )
         if sliced_fetch and len(payload) > max_records:
             raise SourceEvidenceError(f"{dataset} response exceeds max_records {max_records}; refusing to truncate")
+    if dataset == TAIFEX_SSF_DATASET and isinstance(payload, Mapping):
+        # A bad date would otherwise drop a contract before the join and
+        # could turn a partial snapshot into a tombstone.
+        for raw in _taifex_text_rows(payload.get("DailyMarketReportFut")):
+            if not _provider_date(raw):
+                raise SourceEvidenceError("missing TAIFEX market date")
     trade_date = _chip_payload_date(payload) if sliced_fetch else None
     records = adapter.records_from_payload(
         payload,
@@ -1448,9 +1480,8 @@ def _taifex(
         max_records=max_records if dataset == TAIFEX_TX_DAILY_DATASET else max_records + 1,
         trace_id=trace_id,
     )
-    if dataset == TAIFEX_SSF_DATASET:
-        if not records or len({r.metadata["date"] for r in records}) != 1:
-            raise SourceEvidenceError("missing or mixed TAIFEX SSF snapshot dates")
+    if dataset == TAIFEX_SSF_DATASET and len({r.metadata.get("date") for r in records}) != 1:
+        raise SourceEvidenceError("missing or mixed TAIFEX SSF snapshot dates")
     return records
 
 
