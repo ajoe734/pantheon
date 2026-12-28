@@ -70,8 +70,11 @@
       "ci_scope": "A new GitHub Actions result qualifies only the non-sandbox CI runner. Check both sweep jobs and all required checks on the frozen PR head. No runner result is Supervisor evidence.",
       "diff_budget": "python3 scripts/git/diff_budget.py --base origin/dev --head HEAD",
       "after": "On 9bc2ea94ad with EACCES injected for the parent cwd, pytest -k 'nondumpable or process_outside or unknown_process_visibility or review_recovers_once' passed 7 tests and 5 subtests in 7.22s, exit 0.",
-      "market_replay": "timeout 600 python3 -m pytest -vv -p no:cacheprovider -x --tb=short --durations=5 scripts/test_dev_tw_market_refresh.py (terminal outcome recorded separately in the owner handoff)."
-    }
+      "market_replay": "timeout 600 python3 -m pytest -vv -p no:cacheprovider -x --tb=short --durations=5 scripts/test_dev_tw_market_refresh.py. Exit 124 after 248 passes while running test_non_cash_profile_does_not_read_monitored_cash_snapshots_or_bind_cash_symbols. No assertion failure. This is a local timeout position only.",
+      "remaining_cases": "Same pytest command with -k 'non_cash_profile or ordinary_official_refresh_caller or kbar_1m or calendar_coverage_notice or finmind_gate_preflight or finmind_prepare_handles_pending or execute_bounded_refresh_drains_pending'. The 120s batch timed out (124). With timeout 300, 49 passed, 248 deselected, one warning in 242.11s (exit 0). The two logs contain 297 distinct passing node IDs with no overlap. The whole-file 600s run remains a timeout.",
+      "intermediate_ci": "Before syncing dev, GitHub Actions job 161693676303 at ac0d2cd233 passed shard 1 with 297 market refresh tests in 442.5s wall time. This is not final-head CI."
+    },
+    "dev_sync": "Merged dev c72c30fb32b57e3773be4d7823d2e16f54e4f9ba without overlapping paths. On e1cf0c2760eadecdad426afcc10bf508d36ba94b before the evidence-only update the same suite passed 180 tests and 181 subtests in 63.27s, the worker-only probe passed and the diff budget passed, each exit 0."
   },
   "manifest_sync_required": true,
   "runtime_budget": {
