@@ -1869,3 +1869,197 @@ def test_200_symbol_800_row_scan_dedup_and_set_aside_manifest_reads(tmp_path, mo
     manifest_reads = 0
     assert collector_bundle.set_aside_torn_component_runs(root, ["2026-12-21", "2026-12-22"]) == []
     assert manifest_reads <= 2, manifest_reads
+
+
+# ---- da2a473c regressions: legacy run_id, invalid/empty symbol list, fair scan & budget ------------
+
+
+@pytest.mark.parametrize("cadence", [0, 1800])
+def test_legacy_45_char_component_run_id_is_isolated_and_prices_advance(tmp_path, monkeypatch, cadence):
+    monkeypatch.setenv(ENV, "2330.TWSE,0050.TWSE")
+    root, host = tmp_path / "root", tmp_path / "host"
+    adapter = replace(_adapter(host, root), cadence_seconds=cadence)
+    _publish_price(host)
+    cursor = _deliver(adapter, root, run="price-0").next_cursor
+
+    legacy_run_id = "volume-components-" + "m" * 27
+    assert len(legacy_run_id) == 45
+    _publish_components(host, _items(), run_id=legacy_run_id)
+    _host_status(host)
+    _publish_price_again(host)
+
+    # Direct verify_bundle still rejects the oversized run_id.
+    index = json.loads((host / "bundles" / "index.json").read_text(encoding="utf-8"))
+    legacy_entry = next(e for e in index["bundles"] if e["run_id"] == legacy_run_id)
+    with pytest.raises(SourceEvidenceError, match="run_id is invalid"):
+        collector_bundle.verify_bundle(
+            LocalDirectoryBundleTransport(host),
+            expected_source_id=adapter.source_id,
+            entry=legacy_entry,
+        )
+
+    cur = cursor
+    results = []
+    for i in range(3):
+        res = _deliver(adapter, root, cursor=cur, run=f"pull-{i}")
+        results.append(res)
+        cur = res.next_cursor
+
+    assert cur and cur.endswith("close-2026-12-22-1440-later"), [r.next_cursor for r in results]
+    assert any(r.records for r in results)
+    assert not _stored(root) and not _cache_dirs(root)
+    for res in results:
+        assert res.observed["health_state"] == "degraded", res.observed
+        assert "collector_volume_components_unreadable:1" in res.observed["reasons"], res.observed
+        assert not res.no_new_data
+
+
+@pytest.mark.parametrize("cadence", [0, 1800])
+@pytest.mark.parametrize("bad_symbols", ["2330.", ""])
+def test_invalid_or_empty_symbol_list_with_later_price_advances_and_replays(
+        tmp_path, monkeypatch, cadence, bad_symbols):
+    root, host, adapter, cursor = _setup_after_price(tmp_path, monkeypatch, bad_symbols)
+    adapter = replace(adapter, cadence_seconds=cadence)
+    _publish_price_again(host)
+
+    expected_tag = "intraday_symbol_list_invalid" if bad_symbols == "2330." else "intraday_symbol_list_unavailable"
+    cur = cursor
+    results = []
+    for i in range(2):
+        res = _deliver(adapter, root, cursor=cur, run=f"pull-{i}")
+        results.append(res)
+        cur = res.next_cursor
+
+    assert cur and cur.endswith("close-2026-12-22-1440-later"), [r.next_cursor for r in results]
+    assert any(r.records for r in results)
+    assert not _stored(root) and not _cache_dirs(root)
+    for res in results:
+        assert res.observed["health_state"] == "degraded", res.observed
+        assert any(expected_tag in r for r in res.observed["reasons"]), res.observed
+        assert not any("capacity_full" in r for r in res.observed["reasons"]), res.observed
+        assert not res.no_new_data
+
+    # Restoring a valid symbol list replays all 8 component rows and seals the cache.
+    monkeypatch.setenv(ENV, "2330.TWSE,0050.TWSE")
+    replayed = _deliver(adapter, root, cursor=cur, run="replay-ok")
+    assert len(replayed.records) == 8 and _stored(root) == _expected("0050", "2330")
+    assert collector_bundle.sealed_component_cache(_cache_dirs(root)[0])
+    settled = _deliver(adapter, root, cursor=cur, run="settled")
+    assert settled.observed["health_state"] == "healthy", settled.observed["reasons"]
+
+
+def test_corrupt_receipt_and_unsealed_dir_do_not_starve_cold_run_under_budget_1(tmp_path, monkeypatch):
+    default_budget = collector_bundle.VOLUME_COMPONENTS_REFERENCE_SCAN_BYTES
+
+    def clear_all_scan_caches() -> None:
+        _restart()
+        collector_bundle._COMPONENT_SEALED.clear()
+        collector_bundle._COMPONENT_CITATIONS.clear()
+        collector_bundle._COMPONENT_RUN_DIGESTS.clear()
+        collector_bundle._COMPONENT_MANIFEST_ITEMS.clear()
+        collector_bundle._COMPONENT_UNVERIFIED_CACHES.clear()
+        collector_bundle._COMPONENT_DAMAGED_RUNS.clear()
+        collector_bundle._COMPONENT_UNSEALED_SCANS.clear()
+
+    # Case A: broken JSON receipt + truncated normalized run file under budget=1.
+    root, host, adapter, cursor = _setup_after_price(tmp_path / "corrupt", monkeypatch)
+    cursor = _deliver(adapter, root, cursor=cursor, run="comp-1").next_cursor
+    _publish_price_again(host)
+    price_cur = _deliver(adapter, root, cursor=cursor, run="price-later").next_cursor
+    (cache,) = _cache_dirs(root)
+    receipt = cache / "persisted_boundary.json"
+    norm = root / "normalized" / "tw_price_daily_volume_components" / "date=2026-12-22" / "comp-1.jsonl"
+    orig_receipt, orig_norm = receipt.read_bytes(), norm.read_bytes()
+    receipt.write_bytes(b"{bad")
+    norm.write_bytes(orig_norm[:-10])
+
+    clear_all_scan_caches()
+    monkeypatch.setattr(collector_bundle, "VOLUME_COMPONENTS_REFERENCE_SCAN_BYTES", 1)
+    pulls = [_deliver(_adapter(host, root), root, cursor=price_cur, run=f"scan-{i}") for i in range(3)]
+    assert "collector_volume_components_cache_unverified:1" in pulls[0].observed["reasons"]
+    assert "collector_volume_components_run_damaged:1" in pulls[1].observed["reasons"], pulls[1].observed["reasons"]
+    assert "collector_volume_components_cache_unverified:1" in pulls[1].observed["reasons"], pulls[1].observed["reasons"]
+
+    # Repairing both heals on subsequent pulls.
+    receipt.write_bytes(orig_receipt)
+    norm.write_bytes(orig_norm)
+    healed = [_deliver(_adapter(host, root), root, cursor=price_cur, run=f"heal-{i}") for i in range(3)]
+    assert healed[-1].observed["health_state"] == "healthy", healed[-1].observed["reasons"]
+
+    # Case B: persistent unsealed dir (no receipt) + truncated normalized run file under budget=1.
+    def drop_component_index_entries(host_dir: Path) -> None:
+        idx_path = host_dir / "bundles" / "index.json"
+        doc = json.loads(idx_path.read_text(encoding="utf-8"))
+        doc["bundles"] = [
+            b for b in doc["bundles"]
+            if not str(b.get("run_id") or "").startswith(collector_bundle.VOLUME_COMPONENT_RUN_PREFIX)
+        ]
+        idx_path.write_text(json.dumps(doc), encoding="utf-8")
+
+    root2, host2, adapter2, cursor2 = _setup_after_price(tmp_path / "unsealed", monkeypatch)
+    cursor2 = _deliver(adapter2, root2, cursor=cursor2, run="comp-2").next_cursor
+    _publish_price_again(host2)
+    price_cur2 = _deliver(adapter2, root2, cursor=cursor2, run="price-later-2").next_cursor
+    (cache2,) = _cache_dirs(root2)
+    (cache2 / "persisted_boundary.json").unlink()
+    drop_component_index_entries(host2)
+    norm2 = root2 / "normalized" / "tw_price_daily_volume_components" / "date=2026-12-22" / "comp-2.jsonl"
+    norm2.write_bytes(norm2.read_bytes()[:-10])
+
+    clear_all_scan_caches()
+    pulls2 = [_deliver(_adapter(host2, root2), root2, cursor=price_cur2, run=f"uscan-{i}") for i in range(3)]
+    assert "collector_volume_components_run_damaged:1" not in pulls2[0].observed["reasons"], pulls2[0].observed["reasons"]
+    assert "collector_volume_components_references_unchecked:1" in pulls2[0].observed["reasons"], pulls2[0].observed["reasons"]
+    assert "collector_volume_components_run_damaged:1" in pulls2[1].observed["reasons"], pulls2[1].observed["reasons"]
+    assert "collector_volume_components_rows_unstored:1" in pulls2[1].observed["reasons"], pulls2[1].observed["reasons"]
+
+    # Case C: _stored_component_metadata charges read bytes to scan budget.
+    root3, host3, adapter3, cursor3 = _setup_after_price(tmp_path / "budget", monkeypatch)
+    for page in range(2):
+        with deferred_collector_acknowledgement():
+            result = adapter3.pull(cursor=cursor3, max_records=4)
+        assert len(result.records) == 4
+        MarketDataStorageWriter(root3).write_run(
+            result=SimpleNamespace(records=result.records, run=SimpleNamespace(ingest_run_id=f"bpage-{page}")),
+            connector=adapter3.connector())
+        result.delivery.acknowledge()
+        cursor3 = result.next_cursor
+    _publish_price_again(host3)
+    price_cur3 = _deliver(adapter3, root3, cursor=cursor3, run="price-later-3").next_cursor
+    (cache3,) = _cache_dirs(root3)
+    (cache3 / "persisted_boundary.json").unlink()
+    drop_component_index_entries(host3)
+    manifest_len = (cache3 / "manifest.json").stat().st_size
+    norm_total = sum(
+        p.stat().st_size for p in (root3 / "normalized" / "tw_price_daily_volume_components").rglob("*.jsonl")
+    )
+    assert norm_total > 100
+    clear_all_scan_caches()
+    rc = [0]
+    _adapter(host3, root3)._scan_component_caches_and_runs(
+        set(), set(), read_counter=rc, budget=manifest_len + 100
+    )
+    assert rc[0] >= manifest_len + norm_total, (rc[0], manifest_len, norm_total)
+
+    clear_all_scan_caches()
+    with monkeypatch.context() as patch:
+        patch.setattr(collector_bundle, "VOLUME_COMPONENTS_REFERENCE_SCAN_BYTES", manifest_len + 100)
+        first_b = _deliver(_adapter(host3, root3), root3, cursor=price_cur3, run="b-1")
+        assert len(collector_bundle._COMPONENT_RUN_DIGESTS) == 0
+        assert "collector_volume_components_references_unchecked:2" in first_b.observed["reasons"], (
+            first_b.observed["reasons"]
+        )
+        second_b = _deliver(_adapter(host3, root3), root3, cursor=price_cur3, run="b-2")
+        assert len(collector_bundle._COMPONENT_RUN_DIGESTS) == 2
+        assert "collector_volume_components_references_unchecked:1" in second_b.observed["reasons"], (
+            second_b.observed["reasons"]
+        )
+        third_b = _deliver(_adapter(host3, root3), root3, cursor=price_cur3, run="b-3")
+        assert len(collector_bundle._COMPONENT_RUN_DIGESTS) == 4
+        assert "collector_volume_components_cache_unverified:1" in third_b.observed["reasons"], (
+            third_b.observed["reasons"]
+        )
+    monkeypatch.setattr(collector_bundle, "VOLUME_COMPONENTS_REFERENCE_SCAN_BYTES", default_budget)
+    fourth_b = _deliver(_adapter(host3, root3), root3, cursor=price_cur3, run="b-4")
+    assert not any("references_unchecked" in r for r in fourth_b.observed["reasons"]), fourth_b.observed["reasons"]
+    assert "collector_volume_components_cache_unverified:1" in fourth_b.observed["reasons"], fourth_b.observed["reasons"]

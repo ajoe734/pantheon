@@ -36,6 +36,7 @@ import json
 import os
 import re
 import shutil
+import stat
 import threading
 import time
 import zlib
@@ -104,6 +105,8 @@ def _is_expired_warrant_candidate(symbol: str, registry: Mapping[str, Any]) -> b
 
 
 class RetentionSweeper:
+    _MINUTE_STORE_SUBDIRS = ("tw_price_1m", "tw_price_1m_quarantine", "tw_price_1m_reconciled")
+
     def __init__(
         self,
         *,
@@ -534,13 +537,92 @@ class RetentionSweeper:
             if "pins_lost" in out:
                 raise _PinsLost(out.pop("pins_lost"))
 
+    def _minute_store_roots(self) -> tuple[Path, ...] | None:
+        if self.intraday_root is None:
+            return None
+        try:
+            root_st = self.intraday_root.stat()
+            bars_st = (self.intraday_root / "normalized" / "tw_price_1m").stat()
+            if not stat.S_ISDIR(root_st.st_mode) or not stat.S_ISDIR(bars_st.st_mode):
+                return None
+            if self.intraday_root.resolve() == self.keyed_root.resolve():
+                return (self.intraday_root,)
+            return (self.intraday_root, self.keyed_root)
+        except OSError:
+            return None
+
+    def _minute_store_problem(self) -> str | None:
+        roots = self._minute_store_roots()
+        if roots is None:
+            return "the 1-minute store (INTRADAY_STORE_ROOT) cannot be read"
+        for base_root in roots:
+            base = base_root / "normalized"
+            try:
+                base_st = base.stat()
+            except FileNotFoundError:
+                if base.is_symlink():
+                    return f"minute store path {base} is a broken symlink"
+                continue
+            except OSError as exc:
+                return f"minute store path {base} cannot be read: {exc}"
+            if not stat.S_ISDIR(base_st.st_mode):
+                return f"minute store path {base} is not a directory"
+            for name in self._MINUTE_STORE_SUBDIRS:
+                store_dir = base / name
+                try:
+                    st = store_dir.stat()
+                except FileNotFoundError:
+                    if store_dir.is_symlink():
+                        return f"minute store path {store_dir} is a broken symlink"
+                    continue
+                except OSError as exc:
+                    return f"minute store path {store_dir} cannot be read: {exc}"
+                if not stat.S_ISDIR(st.st_mode):
+                    return f"minute store path {store_dir} is not a directory"
+                try:
+                    with os.scandir(store_dir):
+                        pass
+                except OSError as exc:
+                    return f"minute store path {store_dir} cannot be read: {exc}"
+        return None
+
     def _held_by_minute_store(self, day: str) -> bool:
         """A session whose 1-minute bars, quarantine or verdict still exist may still cite its components."""
-        if self.intraday_root is None or not (self.intraday_root / "normalized" / "tw_price_1m").is_dir():
+        roots = self._minute_store_roots()
+        if roots is None:
             return True
-        base = self.intraday_root / "normalized"
-        return any((base / name / day).exists()
-                   for name in ("tw_price_1m", "tw_price_1m_quarantine", "tw_price_1m_reconciled"))
+        for base_root in roots:
+            base = base_root / "normalized"
+            try:
+                base_st = base.stat()
+            except FileNotFoundError:
+                if base.is_symlink():
+                    return True
+                continue
+            except OSError:
+                return True
+            if not stat.S_ISDIR(base_st.st_mode):
+                return True
+            for name in self._MINUTE_STORE_SUBDIRS:
+                store_dir = base / name
+                try:
+                    st = store_dir.stat()
+                except FileNotFoundError:
+                    if store_dir.is_symlink():
+                        return True
+                    continue
+                except OSError:
+                    return True
+                if not stat.S_ISDIR(st.st_mode):
+                    return True
+                try:
+                    os.lstat(store_dir / day)
+                    return True
+                except FileNotFoundError:
+                    continue
+                except OSError:
+                    return True
+        return False
 
     def _cited_caches(self, ignore: Sequence[Path] = ()) -> frozenset[str] | None:
         """Cache directories (relative to the store) that the ``raw_uri`` of a stored row names.
@@ -656,6 +738,8 @@ class RetentionSweeper:
             if self._cache_cited(copy, cited[0]):
                 return True
             days = _bundle_days(copy)
+            if days is not None and not days:
+                days = {copy.parent.name.removeprefix("date=")}
             # Bars, quarantine or a verdict of one of its sessions; unknown sessions are kept too.
             if days is None or any(self._held_by_minute_store(d) for d in days):
                 return True
@@ -679,8 +763,9 @@ class RetentionSweeper:
         bundles = components_store.volume_component_bundles(root)
         if not (partitions or bundles or components_store.volume_component_leftovers(root)):
             return []  # nothing stored, so nothing needs protection information
-        if self.intraday_root is None or not (self.intraday_root / "normalized" / "tw_price_1m").is_dir():
-            out["blocked"] = "protection_unavailable: the 1-minute store (INTRADAY_STORE_ROOT) cannot be read"
+        problem = self._minute_store_problem()
+        if problem is not None:
+            out["blocked"] = f"protection_unavailable: {problem}"
             return []
         newest = components_store.newest_sealed_component_cache(root, bundles)  # proves the consumer's cursor
         old = [p for p in partitions if _COMPONENT_DAY_RE.fullmatch(p.name.removeprefix("date="))

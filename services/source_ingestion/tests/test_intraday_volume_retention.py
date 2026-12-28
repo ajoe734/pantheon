@@ -33,6 +33,8 @@ from services.source_ingestion.tests.test_intraday_volume_basis import (
     _adapter,
     _collector_modules,
     _ingest,
+    _judge,
+    _odd_lot_case,
     _publish_components,
 )
 from services.source_ingestion.tests.test_intraday_volume_bounds import (  # noqa: F401 - autouse clock
@@ -1507,3 +1509,166 @@ def test_preexisting_abnormal_component_cache_is_conservatively_kept(env, bad_ru
     out = env.run(override=True)
     assert out["deleted_partitions"] == 0
     assert cache.is_dir()
+
+
+# ---- da2a473c regressions: two-root minute store, abnormal subdirs, queue bounds -------------------
+
+
+def test_two_root_verdict_on_market_root_keeps_components_across_plan_delete_and_restore(
+        tmp_path, monkeypatch):
+    root, _host, adapter, cursor = _setup_after_price(tmp_path, monkeypatch)
+    _deliver(adapter, root, cursor=cursor, run="actual-1")
+    store = _odd_lot_case(root, "2330")
+    verdict = _judge(root, store, "2330")
+    assert verdict.outcome == "pass"
+    verdict_file = root / "normalized" / "tw_price_1m_reconciled" / "2026-12-22" / "2330.json"
+    assert verdict_file.is_file()
+    refs = [c["ref"] for c in verdict.source_refs["volume_basis"]["components"]]
+    assert refs and all(r["path"] == "date=2026-12-22/actual-1.jsonl" for r in refs)
+
+    # Separate valid but empty intraday root (only normalized/tw_price_1m dir).
+    (cache,) = _cache_dirs(root)
+    empty_intraday = tmp_path / "empty_intraday"
+    (empty_intraday / "normalized" / "tw_price_1m").mkdir(parents=True)
+    for i in range(14):
+        _bundle(root, f"2028-06-{i + 1:02d}")
+    evidence = tmp_path / "evidence"
+    evidence.mkdir()
+    (evidence / "pin.json").write_text(json.dumps({"note": "nothing pinned"}), encoding="utf-8")
+
+    raw_file = root / "raw" / CONNECTOR / DATASET / "date=2026-12-22" / "actual-1.jsonl"
+    norm_file = root / "normalized" / DATASET / "date=2026-12-22" / "actual-1.jsonl"
+    assert raw_file.is_file() and norm_file.is_file() and cache.is_dir()
+
+    def make_sweeper(mode: str):
+        return RetentionSweeper(
+            daily_bars_store=DailyBarsStore(root),
+            report_path=tmp_path / "retention.jsonl",
+            keyed_root=root,
+            pin_source=PinSource([evidence]),
+            environ={
+                ret.MODE_ENV: mode,
+                ret.ALLOW_LARGE_ENV: "",
+                "INTRADAY_STORE_ROOT": str(empty_intraday),
+            },
+            today=lambda: "2029-01-02",
+        )
+
+    dry = make_sweeper("dry_run").run()["stores"]["volume_components"]
+    assert dry["would_delete_partitions"] == 0 and dry["would_delete_bytes"] == 0
+    assert raw_file.is_file() and norm_file.is_file() and cache.is_dir()
+
+    real = make_sweeper("delete").run()["stores"]["volume_components"]
+    assert real.get("deleted_partitions", 0) == 0 and real.get("deleted_bytes", 0) == 0
+    assert raw_file.is_file() and norm_file.is_file() and cache.is_dir()
+    lines = norm_file.read_text(encoding="utf-8").splitlines()
+    for ref in refs:
+        assert hashlib.sha256(lines[ref["line"] - 1].encode("utf-8")).hexdigest() == ref["line_sha256"]
+
+    # Interrupted .pruning-* recovery also respects the verdict on market root.
+    renamed = cache.with_name(cb.VOLUME_COMPONENTS_PRUNING_PREFIX + cache.name)
+    cache.rename(renamed)
+    make_sweeper("delete").run()
+    assert cache.is_dir() and not renamed.exists()
+
+    # Verdict added on market root between plan and delete still keeps the copy.
+    new_day = "2026-12-23"
+    new_paths = _run_files(root, new_day, run="race-1")
+    new_cache = _bundle(root, new_day, run="race-1")
+    orig_rename = Path.rename
+    added = []
+
+    def add_verdict_before_rename(self, target):
+        if not added and self == new_paths[0]:
+            added.append(True)
+            vdir = root / "normalized" / "tw_price_1m_reconciled" / new_day
+            vdir.mkdir(parents=True, exist_ok=True)
+            (vdir / "2330.json").write_text("{}", encoding="utf-8")
+        return orig_rename(self, target)
+
+    monkeypatch.setattr(Path, "rename", add_verdict_before_rename)
+    make_sweeper("delete").run()
+    assert all(p.exists() for p in (*new_paths, new_cache))
+
+
+@pytest.mark.parametrize("which_root", ["intraday", "market"])
+@pytest.mark.parametrize("subdir", ["tw_price_1m_reconciled", "tw_price_1m_quarantine"])
+def test_regular_file_minute_store_subdir_blocks_plan_delete_and_restores(
+        env, monkeypatch, which_root, subdir):
+    old_paths = _run_files(env.root, OLD)
+    old_cache = _bundle(env.root, OLD)
+    _bundle(env.root, CUTOFF)
+    target_root = env.intraday if which_root == "intraday" else env.root
+    bad_path = target_root / "normalized" / subdir
+    bad_path.parent.mkdir(parents=True, exist_ok=True)
+    bad_path.write_text("not a directory", encoding="utf-8")
+
+    dry = env.run(mode="dry_run")
+    assert dry["blocked"].startswith("protection_unavailable")
+    assert dry.get("would_delete_partitions", 0) == 0
+    assert all(p.exists() for p in (*old_paths, old_cache))
+
+    real = env.run(mode="delete")
+    assert real["blocked"].startswith("protection_unavailable")
+    assert real.get("deleted_partitions", 0) == 0
+    assert all(p.exists() for p in (*old_paths, old_cache))
+
+    # Turning the subdir into a regular file between plan and delete keeps the copy.
+    bad_path.unlink()
+    orig_rename = Path.rename
+    corrupted = []
+
+    def corrupt_before_rename(self, target):
+        if not corrupted and self == old_paths[0]:
+            corrupted.append(True)
+            bad_path.write_text("turned into file", encoding="utf-8")
+        return orig_rename(self, target)
+
+    monkeypatch.setattr(Path, "rename", corrupt_before_rename)
+    env.run(mode="delete")
+    assert all(p.exists() for p in (*old_paths, old_cache))
+
+    # Interrupted .pruning-* leftover is restored when the subdir is a regular file.
+    bad_path.write_text("still a file", encoding="utf-8")
+    renamed = old_cache.with_name(cb.VOLUME_COMPONENTS_PRUNING_PREFIX + old_cache.name)
+    old_cache.rename(renamed)
+    env.run(mode="delete")
+    assert old_cache.is_dir() and not renamed.exists()
+
+
+@pytest.mark.parametrize("case", ["601_entries", "oversized_whitespace"])
+def test_deferred_queue_bounds_reject_over_count_and_over_bytes_preserving_file(
+        tmp_path, monkeypatch, case):
+    root, host, adapter, cursor = _setup_after_price(tmp_path, monkeypatch)
+    queue_file = adapter._deferred_components_path()
+    queue_file.parent.mkdir(parents=True, exist_ok=True)
+    if case == "601_entries":
+        short_cursors = {
+            f"2026-12-22T10:00:00Z#{cb.VOLUME_COMPONENT_RUN_PREFIX}{i:04d}"
+            for i in range(cb.VOLUME_COMPONENTS_MAX_DEFERRED + 1)
+        }
+        current_cursor = f"2026-12-22T10:01:00Z#{cb.VOLUME_COMPONENT_RUN_PREFIX}20261222T100000Z"
+        raw_payload = json.dumps({"cursors": sorted(short_cursors | {current_cursor})}, separators=(",", ":")).encode("utf-8")
+        assert len(raw_payload) <= cb.VOLUME_COMPONENTS_DEFERRED_MAX_BYTES
+        assert len(short_cursors) == 601
+        queue_file.write_bytes(raw_payload)
+        assert adapter._save_deferred_components(short_cursors) is False
+        assert queue_file.read_bytes() == raw_payload
+    else:
+        one_cursor = f"2026-12-22T10:00:00Z#{cb.VOLUME_COMPONENT_RUN_PREFIX}20261222T100000Z"
+        base = json.dumps({"cursors": [one_cursor]}, separators=(",", ":")).encode("utf-8")
+        raw_payload = base + b" " * (41072 - len(base))
+        assert len(raw_payload) == 41072
+        queue_file.write_bytes(raw_payload)
+
+    res = _deliver(adapter, root, cursor=cursor, run="components-with-bad-queue")
+    assert res.observed["health_state"] == "degraded"
+    assert "collector_volume_components_queue_damaged:1" in res.observed["reasons"]
+    assert queue_file.read_bytes() == raw_payload
+
+    later_price_run = _publish_later_price(host)
+    flowed = _deliver(adapter, root, cursor=res.next_cursor, run="price-after-bad-queue")
+    assert flowed.records and flowed.next_cursor.endswith(later_price_run)
+    assert flowed.observed["health_state"] == "degraded"
+    assert "collector_volume_components_queue_damaged:1" in flowed.observed["reasons"]
+    assert queue_file.read_bytes() == raw_payload
