@@ -137,6 +137,49 @@ def test_invalid_store_count_fails_readback(sweep, snapshots, serve, capsys, nam
     assert f"stores.{name}.{field}" in capsys.readouterr().out
 
 
+@pytest.mark.parametrize("day, expected", [
+    ("2024-02-29", 77), ("2026-12-23", 77), ("2026-12-25", 0), ("2028-02-29", 0),
+])
+def test_valid_dates_and_nonzero_counts(sweep, snapshots, serve, capsys, day, expected):
+    report = sweep(day=day)
+    for store in report["stores"].values():
+        store.update(would_delete_rows=3, would_delete_partitions=1, would_delete_bytes=512)
+    requests = serve(report, _health(snapshots))
+    assert probe.main() == expected
+    if expected == 77:
+        assert requests == [("GET", "/api/source-ingest/retention")]
+    else:
+        out = capsys.readouterr().out
+        assert f"passed: run_date {day}" in out
+        assert all(f"{name}: would delete rows 3, partitions 1, bytes 512" in out for name in ret.STORES)
+
+
+@pytest.mark.parametrize("alarm", ["retention_report_unreadable", "retention_never_ran"])
+@pytest.mark.parametrize("day", ["2026-12-24", DAY])
+def test_error_or_contradictory_alarm_cannot_hide_a_report(sweep, snapshots, serve, alarm, day):
+    report = sweep(day=day)
+    report["alarm"] = alarm
+    serve(report, _health(snapshots))
+    assert probe.main() == 1
+
+
+@pytest.mark.parametrize("marker", ["blocked", "refused", "note"])
+def test_store_objections_fail_readback(sweep, snapshots, serve, capsys, marker):
+    report = sweep()
+    report["stores"]["keyed"][marker] = "unavailable"
+    serve(report, _health(snapshots))
+    assert probe.main() == 1
+    assert f"stores.keyed {marker}" in capsys.readouterr().out
+
+
+def test_snapshot_shadow_error_fails_readback(sweep, snapshots, serve, capsys):
+    health = _health(snapshots)
+    health["latest_market_snapshot_journal"]["snapshot_current"]["shadow_error"] = "unavailable"
+    serve(sweep(), health)
+    assert probe.main() == 1
+    assert "snapshot_current.shadow_error" in capsys.readouterr().out
+
+
 @pytest.mark.parametrize("kwargs, expected", [
     ({"pins": False}, "last_run_status is 'blocked'"),
     ({"mode": "delete"}, "mode is 'delete'"),
