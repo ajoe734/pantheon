@@ -1785,3 +1785,87 @@ def test_200_symbol_800_row_scan_dedup_and_set_aside_manifest_reads(tmp_path, mo
     manifest_reads = 0
     assert collector_bundle.set_aside_torn_component_runs(root, ["2026-12-22"]) == []
     assert manifest_reads <= 1, manifest_reads
+
+    # Multi-day (2 days, 200 symbols, 1,600 rows, 4 run files, 2 sealed caches) + warm price pull.
+    bundle_mod, config_mod, _ = _collector_modules()
+    policy = config_mod.load_collector_config(config_mod.DEFAULT_POLICY_PATH, env={}).get_source(reports.SOURCE)
+    spider_d2, transport_d2, _ = reports.make_spider({})
+    for category in COMPONENT_CATEGORIES:
+        template = next(r for r in reports.ROWS[category] if r[0] == "2330")
+        payload_d2 = reports.report_payload(
+            category, rows=[[c, *template[1:]] for c in codes], day="2026-12-21")
+        transport_d2.register(
+            reports.component_url(category, "2026-12-21"),
+            json.dumps(payload_d2, ensure_ascii=False))
+    items_d2 = spider_d2.collect_volume_components(dates=("2026-12-21",), fetched_at="2026-12-22T10:40:00Z")
+    bundle_mod.BundleWriter(host, policies={reports.SOURCE: policy}).write_bundle(
+        policy=policy, run_id="volume-components-20261221T100000Z", items=items_d2,
+        started_at="2026-12-22T10:40:00Z", finished_at="2026-12-22T10:41:00Z")
+    # BundleWriter.write_bundle updates status.json; restore it to the latest price run like the runner does.
+    _host_status(host, last_run_id=PRICE_RUN + "-later", last_run_at="2026-12-22T10:30:00Z")
+
+    cursor = price_cur
+    for page, cap in enumerate((500, 300)):
+        with deferred_collector_acknowledgement():
+            result = adapter.pull(cursor=cursor, max_records=cap)
+        assert len(result.records) == cap
+        MarketDataStorageWriter(root).write_run(
+            result=SimpleNamespace(records=result.records, run=SimpleNamespace(ingest_run_id=f"bulk-d2-{page}")),
+            connector=adapter.connector())
+        result.delivery.acknowledge()
+        cursor = result.next_cursor
+
+    caches = _cache_dirs(root)
+    assert len(caches) == 2 and all(collector_bundle.sealed_component_cache(c) for c in caches)
+    primed_d2 = _deliver(adapter, root, cursor=cursor, run="prime-d2")
+    assert primed_d2.observed["health_state"] == "healthy", primed_d2.observed["reasons"]
+
+    scandir_count = manifest_reads = 0
+    warm_d2 = _deliver(adapter, root, cursor=cursor, run="warm-d2")
+    assert warm_d2.observed["health_state"] == "healthy", warm_d2.observed["reasons"]
+    assert scandir_count <= 8, scandir_count
+    assert manifest_reads == 0, manifest_reads
+
+    # Warm price pull across 2 sealed component days.
+    p_spider, p_transport, _ = reports.make_spider({})
+    p_fields = ["證券代號", "證券名稱", "成交股數", "開盤價", "最高價", "最低價", "收盤價"]
+    p_table = {"fields": p_fields, "data": [["2330", "台積電", "23,081,444", "2,145", "2,180", "2,135", "2,150"]]}
+    p_transport.register(p_spider.build_date_url("2026-12-22"),
+                         json.dumps({"stat": "OK", "date": "20261222", "tables": [p_table]}))
+    bundle_mod.BundleWriter(host, policies={reports.SOURCE: policy}).write_bundle(
+        policy=policy, run_id=PRICE_RUN + "-d2-later",
+        items=p_spider.collect(dates=("2026-12-22",), fetched_at="2026-12-22T10:50:00Z"),
+        started_at="2026-12-22T10:50:00Z", finished_at="2026-12-22T10:50:00Z")
+    _host_status(host, last_run_id=PRICE_RUN + "-d2-later", last_run_at="2026-12-22T10:50:00Z")
+
+    scandir_count = manifest_reads = 0
+    warm_price = _deliver(adapter, root, cursor=cursor, run="warm-price-d2")
+    assert warm_price.records and warm_price.next_cursor.endswith(PRICE_RUN + "-d2-later")
+    assert warm_price.observed["health_state"] == "healthy", warm_price.observed["reasons"]
+    assert scandir_count <= 8, scandir_count
+    assert manifest_reads == 0, manifest_reads
+
+    # Cold pull across 2 days with budget=0 reads 0 manifests and degrades, then converges.
+    collector_bundle._COMPONENT_SEALED.clear()
+    collector_bundle._COMPONENT_CITATIONS.clear()
+    collector_bundle._COMPONENT_RUN_DIGESTS.clear()
+    collector_bundle._COMPONENT_MANIFEST_ITEMS.clear()
+    collector_bundle._COMPONENT_UNVERIFIED_CACHES.clear()
+    manifest_reads = 0
+    with monkeypatch.context() as patch:
+        patch.setattr(collector_bundle, "VOLUME_COMPONENTS_REFERENCE_SCAN_BYTES", 0)
+        cold_d2_zero = _deliver(adapter, root, cursor=warm_price.next_cursor, run="cold-d2-zero")
+    assert cold_d2_zero.observed["health_state"] == "degraded"
+    assert any("collector_volume_components_references_unchecked:" in r for r in cold_d2_zero.observed["reasons"])
+    assert manifest_reads == 0, manifest_reads
+    converged_d2 = _deliver(adapter, root, cursor=warm_price.next_cursor, run="cold-d2-converged")
+    assert converged_d2.observed["health_state"] == "healthy", converged_d2.observed["reasons"]
+
+    # Cold set_aside_torn_component_runs across 2 days reads each cache manifest at most once.
+    _restart()
+    collector_bundle._COMPONENT_CITATIONS.clear()
+    collector_bundle._COMPONENT_MANIFEST_ITEMS.clear()
+    collector_bundle._COMPONENT_SEALED.clear()
+    manifest_reads = 0
+    assert collector_bundle.set_aside_torn_component_runs(root, ["2026-12-21", "2026-12-22"]) == []
+    assert manifest_reads <= 2, manifest_reads
