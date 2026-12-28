@@ -566,7 +566,7 @@ def _load_pool_risk_ladder_event_inventory():
         return None
     try:
         payload = json.loads(raw.decode("utf-8"), object_pairs_hook=_reject_duplicate_json_keys)
-    except (UnicodeDecodeError, json.JSONDecodeError, ValueError) as exc:
+    except (UnicodeDecodeError, json.JSONDecodeError, ValueError, RecursionError) as exc:
         log.warning("pool risk ladder event inventory invalid JSON: %s", exc)
         return None
     try:
@@ -607,7 +607,7 @@ def _load_pool_risk_ladder_event_inventory():
             if scope in indexed:
                 return None
             indexed[scope] = (binding_set, dict(expected))
-    except (TypeError, ValueError) as exc:
+    except (TypeError, ValueError, RecursionError) as exc:
         log.warning("pool risk ladder event inventory invalid structure: %s", exc)
         return None
 
@@ -743,15 +743,21 @@ def _build_service(lineage_write_store: LineageReadService | None = None) -> Tel
             )
         except Exception as exc:  # noqa: BLE001
             log.warning("trade episode startup backfill failed: %s", exc)
-        if callable(getattr(binding_events, "pool_risk_ladder_events", None)):
-            try:
-                runtime_summary_store.backfill_pool_risk_ladder_history(
-                    binding_events,
-                    binding_store=binding_store,
-                    expected_event_inventory=_load_pool_risk_ladder_event_inventory(),
-                )
-            except Exception as exc:  # noqa: BLE001
-                log.warning("pool risk ladder startup backfill failed: %s", exc)
+    inventory_lookup = None
+    if binding_events is not None and callable(getattr(binding_events, "pool_risk_ladder_events", None)):
+        try:
+            inventory_lookup = _load_pool_risk_ladder_event_inventory()
+        except Exception as exc:  # noqa: BLE001
+            log.warning("pool risk ladder event inventory load failed: %s", exc)
+            inventory_lookup = None
+    try:
+        runtime_summary_store.backfill_pool_risk_ladder_history(
+            binding_events,
+            binding_store=binding_store,
+            expected_event_inventory=inventory_lookup,
+        )
+    except Exception as exc:  # noqa: BLE001
+        log.warning("pool risk ladder startup backfill failed: %s", exc)
 
     ingest_svc = TelemetryIngestService(
         schema_path=schema_path,

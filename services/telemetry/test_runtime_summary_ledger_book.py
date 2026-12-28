@@ -640,6 +640,94 @@ class ServedRowsEqualThePublishedBook(unittest.TestCase):
         self.assertFalse(served["pool_drawdown_ladder_history"]["history_complete"])
         self.assertEqual(served["pool_drawdown_ladder_history"]["first_ladder_day"], "2026-12-08")
 
+    def test_backfill_missing_reader_and_over_cap_fail_closed_and_rollover_clears_truncation_key(self):
+        """Codex R4 Finding 2 & 5B: missing reader/over-cap fail closed; truncation key tracked and cleared."""
+        from datetime import date
+        from services.telemetry import pool_risk_snapshot as prs
+        from services.telemetry import test_pool_risk_snapshot as tprs
+
+        days = tprs._trading_days_from(date(2026, 12, 8), 20)
+        pool_id = "pool-r4-lb"
+        tenant_id = "tenant-dev"
+        rt_id = "rt-3252fa75"
+        bid = "rtb-paper-001"
+        ev_d19 = tprs._ladder_event(
+            "idle", rt_id, 19, days[19], effective_at="2026-12-08T01:00:00Z",
+            created=f"{days[19].isoformat()}T06:00:00Z", event_id="r4lb-d19",
+            pool=pool_id, tenant=tenant_id, binding=bid, version="3.0", digest="3" * 64,
+            risk_off=0.05, warn=0.025, fill_count=0,
+        )
+
+        # Missing reader (None) still fails closed on unverified pre-upgrade b9495a9d rows.
+        p1 = Path(self._tmp.name) / "r4lb-noreader.json"
+        tprs._write_real_b9495a9d_summary(p1, [ev_d19])
+        s1 = RuntimeSummaryProjectionStore(str(p1))
+        stats1 = s1.backfill_pool_risk_ladder_history(None)
+        self.assertEqual(stats1["incomplete"], 1)
+        self.assertEqual(stats1["updated"], 1)
+        served1 = s1.get(rt_id, tenant_id=tenant_id)
+        self.assertFalse(served1["pool_drawdown_ladder_history"]["history_complete"])
+        self.assertTrue(all(r["drawdown_limit"] is None for r in served1["pool_risk_snapshots"]))
+
+        # Over-cap (65 retired bindings) skips inventory/reader and still fails closed.
+        p2 = Path(self._tmp.name) / "r4lb-overcap.json"
+        tprs._write_real_b9495a9d_summary(p2, [ev_d19])
+        raw2 = json.loads(p2.read_text(encoding="utf-8"))
+        for item in raw2.values():
+            item["_retired_binding_ids"] = [f"ret-{i}" for i in range(65)]
+        p2.write_text(json.dumps(raw2), encoding="utf-8")
+        s2 = RuntimeSummaryProjectionStore(str(p2))
+        called = []
+
+        class _BoomReader:
+            def pool_risk_ladder_events(self, *a, **k):
+                called.append("reader")
+                return {"complete": True, "events": []}
+
+        stats2 = s2.backfill_pool_risk_ladder_history(
+            _BoomReader(),
+            expected_event_inventory=lambda **_k: called.append("inventory") or {},
+        )
+        self.assertEqual(called, [])
+        self.assertEqual(stats2["incomplete"], 1)
+        self.assertEqual(stats2["updated"], 1)
+        served2 = s2.get(rt_id, tenant_id=tenant_id)
+        self.assertFalse(served2["pool_drawdown_ladder_history"]["history_complete"])
+        self.assertTrue(all(r["drawdown_limit"] is None for r in served2["pool_risk_snapshots"]))
+
+        # POLICY_HISTORY_TRUNCATED_KEY is tracked in _pool_risk_backfill_state and cleared on rollover.
+        p3 = Path(self._tmp.name) / "r4lb-trunc.json"
+        s3 = RuntimeSummaryProjectionStore(str(p3))
+        ev_d0 = tprs._ladder_event(
+            "idle", rt_id, 0, days[0], effective_at="2026-12-08T01:00:00Z",
+            created=f"{days[0].isoformat()}T06:00:00Z", event_id="r4lb-d0",
+            pool=pool_id, tenant=tenant_id, binding=bid, version="3.0", digest="3" * 64,
+            risk_off=0.05, warn=0.025, fill_count=0,
+        )
+        s3.project_event(ev_d0)
+        skey = next(iter(s3._summaries))
+        s3._summaries[skey][prs.POLICY_HISTORY_TRUNCATED_KEY] = days[0].isoformat()
+        state = s3._pool_risk_backfill_state(s3._summaries[skey])
+        self.assertEqual(state[prs.POLICY_HISTORY_TRUNCATED_KEY], days[0].isoformat())
+        roll_hb = {
+            "event_id": "r4lb-roll",
+            "event_type": "heartbeat",
+            "created_at": f"{days[1].isoformat()}T01:00:00Z",
+            "tenant_id": tenant_id,
+            "runtime_id": rt_id,
+            "binding_id": "rtb-paper-002",
+            "capital_pool_id": pool_id,
+            "deployment_stage": "paper",
+            "execution_mode": "paper",
+            "metrics": {},
+            "metadata": {
+                "runtime_binding_id": "rtb-paper-002",
+                "runtime_binding_effective_at": f"{days[1].isoformat()}T01:00:00Z",
+            },
+        }
+        rolled = s3.project_event(roll_hb)
+        self.assertNotIn(prs.POLICY_HISTORY_TRUNCATED_KEY, rolled)
+
 
 if __name__ == "__main__":
     unittest.main()

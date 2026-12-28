@@ -4186,6 +4186,193 @@ class TestPoolRiskLadderStartupBackfill(unittest.TestCase):
                     self.assertFalse(served5["pool_drawdown_ladder_history"]["history_complete"])
                     self.assertNotIn(prs.POLICY_HISTORY_KEY, served5)
 
+    def test_build_service_round4_findings_1_2_3(self):
+        from datetime import date
+        from services.control_plane.persona import pool_policy
+        from services.telemetry import test_pool_risk_snapshot as tprs
+
+        policy = pool_policy.load_policy()
+        dev_check = tprs._load_daily_check()
+        parent_check = tprs._load_parent_acceptance_check()
+
+        def _assert_probes(served, session_day, *, verdict, exit_code):
+            import io
+            from contextlib import redirect_stdout
+            import pytest
+            health = pool_policy.pool_health([], {}, served["pool_observations"], policy)
+            for check in (dev_check, parent_check):
+                if check is None:
+                    continue
+                mp = pytest.MonkeyPatch()
+                try:
+                    with redirect_stdout(io.StringIO()):
+                        report, code = tprs._run_daily_main(mp, check, served, health, session_day)
+                finally:
+                    mp.undo()
+                self.assertEqual((report["verdict"], code), (verdict, exit_code))
+
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            days = tprs._trading_days_from(date(2026, 12, 8), 20)
+
+            # Finding 2: d19-only idle fc=0 (b9495a9d wrote 20 rows all .05).
+            rt2, pool2 = "rt-3252fa75", "pool-r4f2"
+            ev_d19 = tprs._ladder_event(
+                "idle", rt2, 19, days[19], effective_at="2026-12-08T01:00:00Z",
+                created=f"{days[19].isoformat()}T06:00:00Z", event_id="r4f2-d19",
+                pool=pool2, tenant="tenant-dev", version="3.0", digest="3" * 64,
+                risk_off=0.05, warn=0.025, fill_count=0,
+            )
+            by2, cat2 = self._catalog_for([ev_d19])
+
+            # 2a: 65 _retired_binding_ids — must NOT call inventory or reader, must fail closed.
+            sf2a = Path(tmp_dir) / "r4f2-65.json"
+            self._write_real_b9495a9d_summary(sf2a, [ev_d19])
+            raw2a = json.loads(sf2a.read_text(encoding="utf-8"))
+            for item in raw2a.values():
+                item["_retired_binding_ids"] = [f"ret-{i}" for i in range(65)]
+            sf2a.write_text(json.dumps(raw2a), encoding="utf-8")
+            inv_calls_2a, reader_calls_2a = [], []
+
+            def r2a(*_a, **_k):
+                return []
+
+            r2a.pool_risk_ladder_events = lambda *a, **k: reader_calls_2a.append(1) or {"complete": True, "events": []}
+            with patch(
+                "services.telemetry.main._load_pool_risk_ladder_event_inventory",
+                return_value=lambda **_k: inv_calls_2a.append(1) or {},
+            ):
+                svc2a = self._run_startup(tmp_dir, sf2a, r2a, self._fake_binding_store(by2, cat2), inventory_path=None)
+            self.assertEqual(inv_calls_2a, [])
+            self.assertEqual(reader_calls_2a, [])
+            served2a = svc2a.get_runtime_summary(rt2, tenant_id="tenant-dev")
+            self.assertFalse(served2a["pool_drawdown_ladder_history"]["history_complete"])
+            self.assertTrue(all(r["drawdown_limit"] is None for r in served2a["pool_risk_snapshots"]))
+            _assert_probes(served2a, days[-1], verdict="failed", exit_code=1)
+
+            # 2b: missing ladder reader (no pool_risk_ladder_events attribute and None).
+            for mode_name, reader_obj in (("no_attr", lambda *_a, **_k: []), ("none", None)):
+                with self.subTest(finding="2b", reader=mode_name):
+                    sf2b = Path(tmp_dir) / f"r4f2-{mode_name}.json"
+                    self._write_real_b9495a9d_summary(sf2b, [ev_d19])
+                    svc2b = self._run_startup(tmp_dir, sf2b, reader_obj, self._fake_binding_store(by2, cat2), inventory_path=None)
+                    served2b = svc2b.get_runtime_summary(rt2, tenant_id="tenant-dev")
+                    self.assertFalse(served2b["pool_drawdown_ladder_history"]["history_complete"])
+                    self.assertTrue(all(r["drawdown_limit"] is None for r in served2b["pool_risk_snapshots"]))
+                    _assert_probes(served2b, days[-1], verdict="failed", exit_code=1)
+
+            # 2c: 50000-layer nested JSON array inventory (100000 B, JSON RecursionError).
+            sf2c = Path(tmp_dir) / "r4f2-deep.json"
+            self._write_real_b9495a9d_summary(sf2c, [ev_d19])
+            deep_inv = Path(tmp_dir) / "inv-deep.json"
+            deep_inv.write_text("[" * 50000 + "]" * 50000, encoding="utf-8")
+            with patch.dict(os.environ, {"TELEMETRY_POOL_RISK_LADDER_EVENT_INVENTORY_PATH": str(deep_inv)}):
+                self.assertIsNone(_main._load_pool_risk_ladder_event_inventory())
+
+            def r2c(*_a, **_k):
+                return []
+
+            r2c.pool_risk_ladder_events = lambda *a, **k: {"complete": False, "reason": "ladder_coverage_unverified", "retained_events": [ev_d19]}
+            svc2c = self._run_startup(tmp_dir, sf2c, r2c, self._fake_binding_store(by2, cat2), inventory_path=deep_inv)
+            served2c = svc2c.get_runtime_summary(rt2, tenant_id="tenant-dev")
+            self.assertFalse(served2c["pool_drawdown_ladder_history"]["history_complete"])
+            self.assertTrue(all(r["drawdown_limit"] is None for r in served2c["pool_risk_snapshots"]))
+            _assert_probes(served2c, days[-1], verdict="failed", exit_code=1)
+
+            # Finding 1 via _run_startup without inventory (fc=1 idle/valuation d0 07Z missing -> 06Z .05).
+            for mode in ("idle", "valuation"):
+                with self.subTest(finding="1", mode=mode):
+                    rt1, pool1 = "rt-3252fa75" if mode == "idle" else "rt-paper-001", f"pool-r4f1-{mode}"
+                    ev07 = tprs._ladder_event(
+                        mode, rt1, 0, days[0], created=f"{days[0].isoformat()}T07:00:00Z",
+                        event_id=f"r4f1m-{mode}-07", pool=pool1, tenant="tenant-dev",
+                        version="3.0", digest="3" * 64, risk_off=None, warn=None, fill_count=1,
+                    )
+                    ev06 = tprs._ladder_event(
+                        mode, rt1, 0, days[0], created=f"{days[0].isoformat()}T06:00:00Z",
+                        event_id=f"r4f1m-{mode}-06", pool=pool1, tenant="tenant-dev",
+                        version="3.0", digest="3" * 64, risk_off=0.05, warn=0.025, fill_count=1,
+                    )
+                    rest1 = [
+                        tprs._ladder_event(
+                            mode, rt1, i, d, created=f"{d.isoformat()}T06:00:00Z",
+                            event_id=f"r4f1m-{mode}-d{i}", pool=pool1, tenant="tenant-dev",
+                            version="3.0", digest="3" * 64, risk_off=0.05, warn=0.025, fill_count=1,
+                        )
+                        for i, d in enumerate(days[1:], start=1)
+                    ]
+                    all1 = [ev07, ev06, *rest1]
+                    sf1 = Path(tmp_dir) / f"r4f1-{mode}.json"
+                    self._write_real_b9495a9d_summary(sf1, all1)
+                    by1, cat1 = self._catalog_for(all1)
+
+                    def r1(*_a, **_k):
+                        return []
+
+                    r1.pool_risk_ladder_events = lambda *a, **k: {"complete": False, "reason": "ladder_coverage_unverified", "retained_events": []}
+                    svc1 = self._run_startup(tmp_dir, sf1, r1, self._fake_binding_store(by1, cat1), inventory_path=None)
+                    served1 = svc1.get_runtime_summary(rt1, tenant_id="tenant-dev")
+                    self.assertFalse(served1["pool_drawdown_ladder_history"]["history_complete"])
+                    self.assertIsNone(served1["pool_risk_snapshots"][0]["drawdown_limit"])
+                    _assert_probes(served1, days[-1], verdict="failed", exit_code=1)
+
+            # Finding 3 via _run_startup with complete inventory (forward & reverse reader order).
+            for order in ("resolved_then_missing", "missing_then_resolved"):
+                with self.subTest(finding="3", order=order):
+                    rt3, pool3 = "rt-3252fa75", f"pool-r4f3-{order}"
+                    ev_05 = tprs._ladder_event(
+                        "idle", rt3, 0, days[0], created=f"{days[0].isoformat()}T06:00:00Z",
+                        event_id=f"r4f3m-{order}-05", pool=pool3, tenant="tenant-dev",
+                        version="3.0", digest="3" * 64, risk_off=0.05, warn=0.025, fill_count=1,
+                    )
+                    ev_05["aggregate_id"] = "one"
+                    ev_05["sequence_no"] = 5
+                    ev_miss = tprs._ladder_event(
+                        "idle", rt3, 0, days[0], created=f"{days[0].isoformat()}T06:00:00Z",
+                        event_id=f"r4f3m-{order}-miss", pool=pool3, tenant="tenant-dev",
+                        version="3.0", digest="3" * 64, risk_off=None, warn=None, fill_count=1,
+                    )
+                    ev_miss["aggregate_id"] = "two"
+                    ev_miss["sequence_no"] = 1
+                    rest3 = [
+                        tprs._ladder_event(
+                            "idle", rt3, i, d, created=f"{d.isoformat()}T06:00:00Z",
+                            event_id=f"r4f3m-{order}-d{i}", pool=pool3, tenant="tenant-dev",
+                            version="3.0", digest="3" * 64, risk_off=0.05, warn=0.025, fill_count=1,
+                        )
+                        for i, d in enumerate(days[1:], start=1)
+                    ]
+                    ev3 = ([ev_05, ev_miss] if order == "resolved_then_missing" else [ev_miss, ev_05]) + rest3
+                    sf3 = Path(tmp_dir) / f"r4f3-{order}.json"
+                    self._write_real_b9495a9d_summary(sf3, ev3)
+                    by3, cat3 = self._catalog_for(ev3)
+                    inv3 = Path(tmp_dir) / f"inv-r4f3-{order}.json"
+                    inv3.write_text(
+                        json.dumps({
+                            "inventories": [{
+                                "tenant_id": "tenant-dev",
+                                "runtime_id": rt3,
+                                "capital_pool_id": pool3,
+                                "binding_ids": ["rtb-paper-001"],
+                                "expected_event_bindings": {e["event_id"]: e["binding_id"] for e in ev3},
+                            }]
+                        }),
+                        encoding="utf-8",
+                    )
+
+                    def r3(*_a, **_k):
+                        return []
+
+                    r3.pool_risk_ladder_events = lambda *a, _ev=ev3, **k: {"complete": True, "events": _ev}
+                    svc3 = self._run_startup(tmp_dir, sf3, r3, self._fake_binding_store(by3, cat3), inventory_path=inv3)
+                    served3 = svc3.get_runtime_summary(rt3, tenant_id="tenant-dev")
+                    self.assertTrue(served3["pool_drawdown_ladder_history"]["history_complete"])
+                    if order == "resolved_then_missing":
+                        self.assertIsNone(served3["pool_risk_snapshots"][0]["drawdown_limit"])
+                        _assert_probes(served3, days[-1], verdict="failed", exit_code=1)
+                    else:
+                        self.assertEqual(served3["pool_risk_snapshots"][0]["drawdown_limit"], 0.05)
+                        _assert_probes(served3, days[-1], verdict="passed", exit_code=0)
+
     def test_build_service_handles_multi_page_and_65_bindings_safely(self):
         with tempfile.TemporaryDirectory() as tmp_dir:
             # Multi-page (>100 events) through real replay validator succeeds when complete.

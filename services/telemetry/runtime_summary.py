@@ -1680,6 +1680,7 @@ class RuntimeSummaryProjectionStore:
                     _pool_risk_snapshot.POLICY_RESOLVED_DAY_KEY,
                     _pool_risk_snapshot.POLICY_OBSERVED_AT_KEY,
                     _pool_risk_snapshot.POLICY_HISTORY_KEY,
+                    _pool_risk_snapshot.POLICY_HISTORY_TRUNCATED_KEY,
                     "_currency_by_symbol", "_broker_by_symbol", "_instrument_by_key",
                     "_decision_by_key", "_pending_decision_by_instrument",
                     "last_heartbeat_at", "last_heartbeat_event_id",
@@ -2910,6 +2911,7 @@ class RuntimeSummaryProjectionStore:
             _pool_risk_snapshot.POLICY_RESOLVED_DAY_KEY,
             _pool_risk_snapshot.POLICY_OBSERVED_AT_KEY,
             _pool_risk_snapshot.POLICY_HISTORY_KEY,
+            _pool_risk_snapshot.POLICY_HISTORY_TRUNCATED_KEY,
             _pool_risk_snapshot.LADDER_EVIDENCE_KEY,
             _pool_risk_snapshot.ACCOUNT_KEY,
         )
@@ -3027,8 +3029,7 @@ class RuntimeSummaryProjectionStore:
         """
         stats = {"verified": 0, "retained_only": 0, "incomplete": 0, "skipped": 0, "updated": 0}
         ladder_reader = getattr(binding_events_reader, "pool_risk_ladder_events", None)
-        if not callable(ladder_reader):
-            return stats
+        has_reader = callable(ladder_reader)
         with self._lock:
             candidates = [
                 (key, _clone_json_value(current))
@@ -3057,7 +3058,8 @@ class RuntimeSummaryProjectionStore:
             ):
                 stats["skipped"] += 1
                 continue
-            if _pool_risk_snapshot._has_malformed_summary_lineage(snapshot, pool_id):
+            over_cap = len(ordered_bindings) > _pool_risk_snapshot._MAX_TRACKED_BINDINGS
+            if not has_reader or over_cap or _pool_risk_snapshot._has_malformed_summary_lineage(snapshot, pool_id):
                 binding_ids, lineage_verified, binding_effective_days = list(ordered_bindings), False, {}
             else:
                 binding_ids, lineage_verified, binding_effective_days = self._resolve_pool_risk_binding_lineage(
@@ -3068,49 +3070,49 @@ class RuntimeSummaryProjectionStore:
                     summary_bindings=ordered_bindings,
                     binding_store=binding_store,
                 )
-            if not (1 <= len(binding_ids) <= _pool_risk_snapshot._MAX_TRACKED_BINDINGS):
-                stats["incomplete"] += 1
-                continue
+            in_bounds = 1 <= len(binding_ids) <= _pool_risk_snapshot._MAX_TRACKED_BINDINGS
             expected_event_bindings: Optional[dict[str, str]] = None
-            if lineage_verified and callable(expected_event_inventory):
+            result = None
+            if has_reader and in_bounds:
+                if lineage_verified and callable(expected_event_inventory):
+                    try:
+                        raw_expected = expected_event_inventory(
+                            tenant_id=tenant_id,
+                            runtime_id=runtime_id,
+                            capital_pool_id=pool_id,
+                            binding_ids=list(binding_ids),
+                        )
+                    except Exception as exc:  # noqa: BLE001
+                        log.warning("pool risk ladder inventory lookup failed for %s: %s", runtime_id, exc)
+                        raw_expected = None
+                    if (
+                        isinstance(raw_expected, dict)
+                        and 1 <= len(raw_expected) <= 5000
+                        and all(
+                            isinstance(eid, str)
+                            and eid.strip()
+                            and isinstance(bid, str)
+                            and bid in binding_ids
+                            for eid, bid in raw_expected.items()
+                        )
+                        and set(raw_expected.values()) == set(binding_ids)
+                    ):
+                        expected_event_bindings = dict(raw_expected)
                 try:
-                    raw_expected = expected_event_inventory(
-                        tenant_id=tenant_id,
+                    result = ladder_reader(
+                        list(binding_ids),
+                        tenant_id,
                         runtime_id=runtime_id,
                         capital_pool_id=pool_id,
-                        binding_ids=list(binding_ids),
+                        expected_event_bindings=expected_event_bindings,
                     )
                 except Exception as exc:  # noqa: BLE001
-                    log.warning("pool risk ladder inventory lookup failed for %s: %s", runtime_id, exc)
-                    raw_expected = None
-                if (
-                    isinstance(raw_expected, dict)
-                    and 1 <= len(raw_expected) <= 5000
-                    and all(
-                        isinstance(eid, str)
-                        and eid.strip()
-                        and isinstance(bid, str)
-                        and bid in binding_ids
-                        for eid, bid in raw_expected.items()
-                    )
-                    and set(raw_expected.values()) == set(binding_ids)
-                ):
-                    expected_event_bindings = dict(raw_expected)
-            try:
-                result = ladder_reader(
-                    list(binding_ids),
-                    tenant_id,
-                    runtime_id=runtime_id,
-                    capital_pool_id=pool_id,
-                    expected_event_bindings=expected_event_bindings,
-                )
-            except Exception as exc:  # noqa: BLE001
-                log.warning("pool risk ladder history read failed for %s: %s", runtime_id, exc)
-                result = None
+                    log.warning("pool risk ladder history read failed for %s: %s", runtime_id, exc)
+                    result = None
             verified_complete = False
             replay_events: list[dict[str, Any]] = []
             mode = "incomplete"
-            if isinstance(result, dict) and isinstance(result.get("complete"), bool):
+            if has_reader and in_bounds and isinstance(result, dict) and isinstance(result.get("complete"), bool):
                 if (
                     lineage_verified
                     and expected_event_bindings is not None
