@@ -566,6 +566,7 @@ def _qualified_owner_stores(tmp_path: Path):
 def test_scoped_owner_and_legacy_bff_draft_recount(tmp_path, monkeypatch):
     """Exercise the actual GET handlers with independent owner and BFF credentials."""
     from io import BytesIO
+    from runpy import run_path
 
     for name in ("EVOLUTION_DATA_DIR", "INCIDENT_DATA_DIR", "POSTMORTEMS_DATA_DIR"):
         monkeypatch.setenv(name, str(tmp_path / name))
@@ -653,6 +654,18 @@ def test_scoped_owner_and_legacy_bff_draft_recount(tmp_path, monkeypatch):
             postmortems_url="http://pm.local", tenant_id=TENANT, page_size=1, requester=request,
         )
 
+    # Run the state probe's own failure attribution, without login or network I/O.
+    probe = run_path(str(Path(__file__).parent / "acceptance" / "evolution-research-owner-readback"))
+
+    def probe_items():
+        reader = probe["Reader"]()
+        reader.get = lambda base, path, token, tenant: request(base, path)
+        return probe["evolution"](
+            reader,
+            {"EVOLUTION_RECOUNT_OWNER_URL": "evolution", "EVOLUTION_RECOUNT_POSTMORTEMS_URL": "postmortems"},
+            ("bff", "viewer", TENANT),
+        )
+
     # No configured default: the signed owner read and the anonymous BFF disagree.
     denied = recount()
     assert pages["/api/postmortems"][0]["items"] == []
@@ -661,17 +674,43 @@ def test_scoped_owner_and_legacy_bff_draft_recount(tmp_path, monkeypatch):
         "owner_bff_mismatch:postmortem_draft:0!=2",
         "journal_recount_mismatch:postmortem_draft:bff=2!=recounted=0",
     ]
+    failed = probe_items()
+    assert failed["AC3"]["codes"] == ["owner_bff_mismatch", "journal_recount_mismatch"]
+    assert failed["AC4"]["codes"] == failed["AC6"]["codes"] == ["owner_bff_mismatch"]
 
     monkeypatch.setenv("POSTMORTEMS_DEFAULT_TENANT_ID", TENANT)
     report = recount()
     assert report["passed"], report["failures"]
+    assert report["tenant_id"] == TENANT
+    assert report["observation_window"]["snapshot_skew_seconds"] <= verifier.DEFAULT_MAX_WINDOW_SKEW_SECONDS
+    assert report["decisions"]["unique_count"] == len(decisions)
     assert report["journal_recount"]["recounted"]["postmortem_draft"] == 2
     for path, key in (("/api/postmortems", "items"), ("/api/v1/postmortems", "data")):
         assert [page[key][0]["postmortem_id"] for page in pages[path]] == ["legacy", "older"]
+    assert all(page["tenant_id"] == TENANT for page in pages["/api/postmortems"])
+    assert [p["items"] for p in pages["/api/evolution/program-qualification"]] == [
+        p["data"]["items"] for p in pages["/bff/management/evolution-qualification"]
+    ]
+    assert [p["items"][0]["program_id"] for p in pages["/bff/evolution-programs"]] == [
+        p["program_id"] for p in programs
+    ]
     assert report["qualification_recount"]["evaluated"] == 2
     assert report["qualification_recount"]["qualified"] == report["qualification_recount"]["drafted"] == 1
     assert report["forbidden_program_links"]["programs_checked"] == len(programs) == 1
     assert report["forbidden_program_links"]["zero_forbidden_links_verified"] is True
+    assert {key: item["status"] for key, item in probe_items().items()} == {
+        "AC3": "passed", "AC4": "passed", "AC6": "passed",
+    }
+
+    # An anonymous BFF can still see a foreign row. The verifier must reject
+    # the discrepancy until both read paths use the same verified scope.
+    pm.store._postmortems["foreign"] = _record("foreign", "other", 4)
+    assert "owner_bff_mismatch:postmortem_draft:2!=3" in recount()["failures"]
+    monkeypatch.setenv("POSTMORTEMS_AUTH_TOKEN", headers["Authorization"].split()[1])
+    monkeypatch.setenv("PANTHEON_BFF_TENANT_ID", TENANT)
+    scoped = recount()
+    assert scoped["passed"], scoped["failures"]
+    assert scoped["journal_recount"] == report["journal_recount"]
 
 
 def test_integration_with_real_bff_and_evolution_routers(tmp_path: Path) -> None:
