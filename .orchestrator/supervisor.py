@@ -12144,6 +12144,7 @@ def _source_owner_pair(
 
 def _task_source_authors(
     config: dict[str, Any], task: dict[str, Any], binding: Mapping[str, Any] | None,
+    *, allow_unattributed_wip: bool = False,
 ) -> set[str] | None:
     """Identify task authors at a bound head or on an unfinished owner branch."""
     task_id = task["id"]
@@ -12199,6 +12200,12 @@ def _task_source_authors(
                        "--no-textconv", "--ignore-submodules=none", entry.sha, "--"):
                     return None
                 continue
+            # Ordinary recovery may have to preserve an unfinished workspace
+            # before the first task trailer exists. Never relax a bound range
+            # or the proof required to defer an unavailable reviewer.
+            if allow_unattributed_wip and binding is None and not trailers:
+                authors.update(entry.agents())
+                continue
             agents = entry.values("LLM-Agent")
             if entry.values("Task-ID") != [task_id] or len(agents) != 1:
                 return None
@@ -12238,7 +12245,7 @@ def _assignment_source_authors(config: dict[str, Any], task: dict[str, Any]) -> 
             task["id"], binding, repository_root=root)}
     if not (root / ".git").exists():
         return set()
-    return _task_source_authors(config, task, None)
+    return _task_source_authors(config, task, None, allow_unattributed_wip=True)
 
 
 def _source_reviewer_allowed(reviewer: str, authors: set[str] | None) -> bool:
