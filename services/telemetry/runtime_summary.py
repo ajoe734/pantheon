@@ -2883,6 +2883,37 @@ class RuntimeSummaryProjectionStore:
         return validated
 
     @staticmethod
+    def _pool_risk_backfill_state(summary: dict[str, Any]) -> dict[str, Any]:
+        keys = (
+            "tenant_id",
+            "runtime_id",
+            "capital_pool_id",
+            "deployment_stage",
+            "binding_id",
+            "runtime_binding_id",
+            "retired",
+            "state",
+            "last_event_at",
+            "last_event_id",
+            "_binding_effective_at",
+            "_binding_first_event_at",
+            "_binding_latest_event_at",
+            "paper_account_lineage_binding_ids",
+            "_retired_binding_ids",
+            "_binding_switch",
+            "ledger_book",
+            "quarter_equity_observations",
+            _pool_risk_snapshot.ROWS_KEY,
+            _pool_risk_snapshot.HOLIDAYS_KEY,
+            _pool_risk_snapshot.POLICY_KEY,
+            _pool_risk_snapshot.POLICY_RESOLVED_DAY_KEY,
+            _pool_risk_snapshot.POLICY_OBSERVED_AT_KEY,
+            _pool_risk_snapshot.LADDER_EVIDENCE_KEY,
+            _pool_risk_snapshot.ACCOUNT_KEY,
+        )
+        return {k: summary.get(k) for k in keys if k in summary}
+
+    @staticmethod
     def _resolve_pool_risk_binding_lineage(
         *,
         tenant_id: str,
@@ -2891,14 +2922,14 @@ class RuntimeSummaryProjectionStore:
         current_binding_id: str,
         summary_bindings: list[str],
         binding_store: Any,
-    ) -> tuple[list[str], bool]:
+    ) -> tuple[list[str], bool, dict[str, str]]:
         """Resolve and verify the complete forward binding lineage for one paper pool."""
         if (
             binding_store is None
             or not callable(getattr(binding_store, "get_binding", None))
             or not callable(getattr(binding_store, "list_by_pool", None))
         ):
-            return list(summary_bindings), False
+            return list(summary_bindings), False, {}
         try:
             from services.execution.lean_runtime.paper_runtime import (
                 paper_account_identity,
@@ -2912,7 +2943,7 @@ class RuntimeSummaryProjectionStore:
                 else (dict(vars(raw_cur)) if raw_cur is not None else None)
             )
             if not isinstance(cur_binding, dict):
-                return list(summary_bindings), False
+                return list(summary_bindings), False, {}
             identity = paper_account_identity(cur_binding)
             if (
                 identity.get("tenant_id") != tenant_id
@@ -2920,12 +2951,12 @@ class RuntimeSummaryProjectionStore:
                 or identity.get("capital_pool_id") != capital_pool_id
                 or identity.get("deployment_mode") != "paper"
             ):
-                return list(summary_bindings), False
+                return list(summary_bindings), False, {}
             raw_catalog = binding_store.list_by_pool(capital_pool_id)
             if not isinstance(raw_catalog, list) or not all(
                 isinstance(item, dict) for item in raw_catalog
             ):
-                return list(summary_bindings), False
+                return list(summary_bindings), False, {}
             for item in raw_catalog:
                 try:
                     item_id = paper_account_identity(item)
@@ -2937,23 +2968,45 @@ class RuntimeSummaryProjectionStore:
                     and item_id.get("deployment_mode") == "paper"
                     and item_id.get("runtime_id") != runtime_id
                 ):
-                    return list(summary_bindings), False
+                    return list(summary_bindings), False, {}
             lineage = verified_paper_account_lineage(cur_binding, raw_catalog)
-            lineage_ids = [str(item["binding_id"]).strip() for item in lineage if str(item.get("binding_id") or "").strip()]
+            lineage_ids = [
+                str(item["binding_id"]).strip()
+                for item in lineage
+                if str(item.get("binding_id") or "").strip()
+            ]
             if (
                 not lineage_ids
                 or len(lineage_ids) > _pool_risk_snapshot._MAX_TRACKED_BINDINGS
                 or not set(summary_bindings).issubset(set(lineage_ids))
             ):
-                return list(summary_bindings), False
-            return lineage_ids, True
+                return list(summary_bindings), False, {}
+            binding_effective_days: dict[str, str] = {}
+            for item in lineage:
+                bid = str(item.get("binding_id") or "").strip()
+                if not bid:
+                    continue
+                meta = item.get("metadata") if isinstance(item.get("metadata"), dict) else {}
+                for raw_eff in (
+                    item.get("effective_at"),
+                    meta.get("runtime_binding_effective_at"),
+                    meta.get("binding_effective_at"),
+                    meta.get("effective_at"),
+                ):
+                    eff_text, eff_dt = _strict_rfc3339(raw_eff)
+                    if eff_dt is not None and eff_text is not None:
+                        eff_day = _pool_risk_snapshot._taipei_date(eff_text)
+                        if eff_day is not None:
+                            binding_effective_days[bid] = eff_day.isoformat()
+                            break
+            return lineage_ids, True, binding_effective_days
         except Exception as exc:  # noqa: BLE001 - fail closed on catalog/lineage error
             log.warning(
                 "pool risk ladder binding lineage verification failed for %s: %s",
                 runtime_id,
                 exc,
             )
-            return list(summary_bindings), False
+            return list(summary_bindings), False, {}
 
     def backfill_pool_risk_ladder_history(
         self,
@@ -3002,10 +3055,10 @@ class RuntimeSummaryProjectionStore:
             ):
                 stats["skipped"] += 1
                 continue
-            if _pool_risk_snapshot._has_malformed_summary_lineage(snapshot):
-                binding_ids, lineage_verified = list(ordered_bindings), False
+            if _pool_risk_snapshot._has_malformed_summary_lineage(snapshot, pool_id):
+                binding_ids, lineage_verified, binding_effective_days = list(ordered_bindings), False, {}
             else:
-                binding_ids, lineage_verified = self._resolve_pool_risk_binding_lineage(
+                binding_ids, lineage_verified, binding_effective_days = self._resolve_pool_risk_binding_lineage(
                     tenant_id=tenant_id,
                     runtime_id=runtime_id,
                     capital_pool_id=pool_id,
@@ -3100,6 +3153,12 @@ class RuntimeSummaryProjectionStore:
                 if live_identity != identity or live_pool != pool_id:
                     stats["skipped"] += 1
                     continue
+                if not _json_value_equal(
+                    self._pool_risk_backfill_state(live),
+                    self._pool_risk_backfill_state(snapshot),
+                ):
+                    stats["incomplete"] += 1
+                    continue
                 live_binding = str(
                     live.get("binding_id") or live.get("runtime_binding_id") or ""
                 ).strip()
@@ -3107,7 +3166,7 @@ class RuntimeSummaryProjectionStore:
                 effective_verified = (
                     verified_complete
                     and (live_binding in binding_ids)
-                    and not _pool_risk_snapshot._has_malformed_summary_lineage(live)
+                    and not _pool_risk_snapshot._has_malformed_summary_lineage(live, live_pool)
                     and live_known.issubset(set(binding_ids))
                 )
                 if verified_complete and not effective_verified:
@@ -3119,6 +3178,7 @@ class RuntimeSummaryProjectionStore:
                     verified_complete=effective_verified,
                     verified_binding_ids=binding_ids if effective_verified else (),
                     binding_order=binding_ids,
+                    binding_effective_days=binding_effective_days,
                 )
                 if not _json_value_equal(live, updated):
                     self._summaries[summary_key] = updated

@@ -3765,6 +3765,193 @@ class TestPoolRiskLadderStartupBackfill(unittest.TestCase):
                 svc_full_lin.get_runtime_summary(rt, tenant_id="tenant-dev")["pool_drawdown_ladder_history"]["history_complete"]
             )
 
+    def test_build_service_round2_findings_1_to_4(self):
+        from datetime import date
+        from services.telemetry import test_pool_risk_snapshot as tprs
+
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            days = tprs._trading_days_from(date(2026, 12, 8), 20)
+
+            # Finding 1: real b9495a9d + no inventory (retained_events missing 06Z / 07Z).
+            for label, mode, fc, c1, c2, v_rest in (
+                ("fc0", "idle", 0, "2026-12-08T04:00:00Z", "2026-12-08T06:00:00Z", "4.0"),
+                ("fc1", "idle", 1, "2026-12-08T06:00:00Z", "2026-12-08T07:00:00Z", "3.0"),
+                ("val", "valuation", 1, "2026-12-08T06:00:00Z", "2026-12-08T07:00:00Z", "3.0"),
+            ):
+                with self.subTest(finding="1", case=label):
+                    rt = "rt-3252fa75" if mode == "idle" else "rt-paper-001"
+                    pool_id = "pool-0"
+                    ev1 = tprs._ladder_event(
+                        mode, rt, 0, days[0], created=c1, event_id=f"r2f1-{label}-1",
+                        pool=pool_id, tenant="tenant-dev", version="3.0", digest="3" * 64,
+                        risk_off=0.05, warn=0.025, fill_count=fc,
+                    )
+                    ev2 = tprs._ladder_event(
+                        mode, rt, 0, days[0], created=c2, event_id=f"r2f1-{label}-2",
+                        pool=pool_id, tenant="tenant-dev", version="3.0", digest="3" * 64,
+                        risk_off=None, warn=None, fill_count=fc,
+                    )
+                    rest = [
+                        tprs._ladder_event(
+                            mode, rt, i, d, pool=pool_id, tenant="tenant-dev",
+                            version=v_rest, digest=("4" if v_rest == "4.0" else "3") * 64,
+                            risk_off=0.05, warn=0.025, fill_count=fc,
+                        )
+                        for i, d in enumerate(days[1:], start=1)
+                    ]
+                    all_ev = [ev1, ev2, *rest]
+                    ret_ev = [ev1, *rest]
+                    sf = Path(tmp_dir) / f"r2f1-{label}.json"
+                    self._write_real_b9495a9d_summary(sf, all_ev)
+                    by_id, catalog = self._catalog_for(all_ev)
+
+                    def r1(*_a, **_k):
+                        return []
+
+                    r1.pool_risk_ladder_events = lambda *a, _ret=ret_ev, **k: {
+                        "complete": False,
+                        "reason": "ladder_coverage_unverified",
+                        "retained_events": _ret,
+                    }
+                    svc = self._run_startup(tmp_dir, sf, r1, self._fake_binding_store(by_id, catalog), inventory_path=None)
+                    served = svc.get_runtime_summary(rt, tenant_id="tenant-dev")
+                    self.assertFalse(served["pool_drawdown_ladder_history"]["history_complete"])
+                    self.assertIsNone(served["pool_risk_snapshots"][0]["drawdown_limit"])
+
+            # Finding 2: complete inventory, 12/09 08Z late valuation as-of 12/08 must not fill 12/09.
+            rt2, pool2 = "rt-paper-001", "pool-2"
+            ev_1208 = tprs._ladder_event(
+                "valuation", rt2, 0, days[0], created="2026-12-08T06:00:00Z", event_id="r2f2-1208",
+                pool=pool2, tenant="tenant-dev", version="3.0", digest="3" * 64, risk_off=0.05, warn=0.025,
+            )
+            ev_1209_miss = tprs._ladder_event(
+                "valuation", rt2, 1, days[1], created="2026-12-09T06:00:00Z", event_id="r2f2-1209-miss",
+                pool=pool2, tenant="tenant-dev", version="3.0", digest="3" * 64, risk_off=None, warn=None,
+            )
+            ev_1209_late = tprs._ladder_event(
+                "valuation", rt2, 2, days[0], created="2026-12-09T08:00:00Z", event_id="r2f2-1209-late",
+                pool=pool2, tenant="tenant-dev", version="3.0", digest="3" * 64, risk_off=0.05, warn=0.025,
+            )
+            ev_1209_late["metadata"]["valuation_as_of"] = f"{days[0].isoformat()}T05:30:00Z"
+            ev_1209_late["metadata"]["mark_refs"][0]["as_of"] = f"{days[0].isoformat()}T05:30:00Z"
+            ev_1209_late["metrics"]["pnl_as_of"] = f"{days[0].isoformat()}T05:30:00Z"
+            ev_1209_late["pnl_as_of"] = f"{days[0].isoformat()}T05:30:00Z"
+            rest2 = [
+                tprs._ladder_event(
+                    "valuation", rt2, i, d, created=f"{d.isoformat()}T06:00:00Z", event_id=f"r2f2-{d}",
+                    pool=pool2, tenant="tenant-dev", version="3.0", digest="3" * 64, risk_off=0.05, warn=0.025,
+                )
+                for i, d in enumerate(days[2:], start=2)
+            ]
+            ev2_all = [ev_1208, ev_1209_miss, ev_1209_late, *rest2]
+            sf2 = Path(tmp_dir) / "r2f2.json"
+            self._write_real_b9495a9d_summary(sf2, ev2_all)
+            by2, cat2 = self._catalog_for(ev2_all)
+            inv2 = Path(tmp_dir) / "inv2.json"
+            inv2.write_text(
+                json.dumps({
+                    "inventories": [{
+                        "tenant_id": "tenant-dev",
+                        "runtime_id": rt2,
+                        "capital_pool_id": pool2,
+                        "binding_ids": ["rtb-paper-001"],
+                        "expected_event_bindings": {e["event_id"]: e["binding_id"] for e in ev2_all},
+                    }]
+                }),
+                encoding="utf-8",
+            )
+
+            def r2(*_a, **_k):
+                return []
+
+            r2.pool_risk_ladder_events = lambda *a, **k: {"complete": True, "events": ev2_all}
+            svc2 = self._run_startup(tmp_dir, sf2, r2, self._fake_binding_store(by2, cat2), inventory_path=inv2)
+            rows2 = {r["as_of"]: r for r in svc2.get_runtime_summary(rt2, tenant_id="tenant-dev")["pool_risk_snapshots"]}
+            self.assertEqual(rows2["2026-12-08"]["drawdown_limit"], 0.05)
+            self.assertIsNone(rows2["2026-12-09"]["drawdown_limit"])
+
+            # Finding 3: A 12/08 .05, B effective 12/09 01Z first snapshot 12/11 missing thresholds.
+            rt3, pool3 = "rt-3252fa75", "pool-3"
+            ev3_a = tprs._ladder_event(
+                "idle", rt3, 0, date(2026, 12, 8), binding="rtb-a", created="2026-12-08T06:00:00Z",
+                event_id="r2f3-a", pool=pool3, tenant="tenant-dev", version="3.0", digest="3" * 64,
+                risk_off=0.05, warn=0.025, fill_count=0,
+            )
+            ev3_b = tprs._ladder_event(
+                "idle", rt3, 1, date(2026, 12, 11), binding="rtb-b", created="2026-12-11T06:00:00Z",
+                effective_at="2026-12-09T01:00:00Z", event_id="r2f3-b", pool=pool3, tenant="tenant-dev",
+                version="3.0", digest="3" * 64, risk_off=None, warn=None, fill_count=0,
+            )
+            ev3_all = [ev3_a, ev3_b]
+            sf3 = Path(tmp_dir) / "r2f3.json"
+            self._write_real_b9495a9d_summary(sf3, ev3_all)
+            by3, cat3 = self._catalog_for(ev3_all)
+            by3["rtb-b"]["metadata"]["runtime_binding_effective_at"] = "2026-12-09T01:00:00Z"
+            inv3 = Path(tmp_dir) / "inv3.json"
+            inv3.write_text(
+                json.dumps({
+                    "inventories": [{
+                        "tenant_id": "tenant-dev",
+                        "runtime_id": rt3,
+                        "capital_pool_id": pool3,
+                        "binding_ids": ["rtb-a", "rtb-b"],
+                        "expected_event_bindings": {e["event_id"]: e["binding_id"] for e in ev3_all},
+                    }]
+                }),
+                encoding="utf-8",
+            )
+
+            def r3(*_a, **_k):
+                return []
+
+            r3.pool_risk_ladder_events = lambda *a, **k: {"complete": True, "events": ev3_all}
+            svc3 = self._run_startup(tmp_dir, sf3, r3, self._fake_binding_store(by3, cat3), inventory_path=inv3)
+            rows3 = {r["as_of"]: r for r in svc3.get_runtime_summary(rt3, tenant_id="tenant-dev")["pool_risk_snapshots"]}
+            self.assertEqual(rows3["2026-12-08"]["drawdown_limit"], 0.05)
+            self.assertIsNone(rows3["2026-12-09"]["drawdown_limit"])
+            self.assertIsNone(rows3["2026-12-10"]["drawdown_limit"])
+
+            # Finding 4: malformed _retired_binding_ids="rtb-retired" with current-only catalog stays incomplete.
+            f4_days = tprs._trading_days_from(date(2026, 11, 27), 20)
+            rt4, pool4 = "rt-3252fa75", "pool-4"
+            ev4_all = [
+                tprs._ladder_event(
+                    "idle", rt4, i, d, binding="rtb-current", pool=pool4, tenant="tenant-dev",
+                    version="3.0" if i >= 6 else "2.0", digest=("3" if i >= 6 else "2") * 64,
+                    risk_off=0.05 if i >= 6 else None, warn=0.025 if i >= 6 else None,
+                )
+                for i, d in enumerate(f4_days)
+            ]
+            sf4 = Path(tmp_dir) / "r2f4.json"
+            self._write_real_b9495a9d_summary(sf4, ev4_all)
+            raw4 = json.loads(sf4.read_text(encoding="utf-8"))
+            for item in raw4.values():
+                item["_retired_binding_ids"] = "rtb-retired"
+            sf4.write_text(json.dumps(raw4, indent=2, sort_keys=True), encoding="utf-8")
+            by4, cat4 = self._catalog_for(ev4_all)
+            inv4 = Path(tmp_dir) / "inv4.json"
+            inv4.write_text(
+                json.dumps({
+                    "inventories": [{
+                        "tenant_id": "tenant-dev",
+                        "runtime_id": rt4,
+                        "capital_pool_id": pool4,
+                        "binding_ids": ["rtb-current"],
+                        "expected_event_bindings": {e["event_id"]: e["binding_id"] for e in ev4_all},
+                    }]
+                }),
+                encoding="utf-8",
+            )
+
+            def r4(*_a, **_k):
+                return []
+
+            r4.pool_risk_ladder_events = lambda *a, **k: {"complete": True, "events": ev4_all}
+            svc4 = self._run_startup(tmp_dir, sf4, r4, self._fake_binding_store(by4, cat4), inventory_path=inv4)
+            self.assertFalse(
+                svc4.get_runtime_summary(rt4, tenant_id="tenant-dev")["pool_drawdown_ladder_history"]["history_complete"]
+            )
+
     def test_build_service_handles_multi_page_and_65_bindings_safely(self):
         with tempfile.TemporaryDirectory() as tmp_dir:
             # Multi-page (>100 events) through real replay validator succeeds when complete.

@@ -575,6 +575,71 @@ class ServedRowsEqualThePublishedBook(unittest.TestCase):
             {**raw_after, "paper_account_lineage_binding_ids": ["untracked-predecessor", "old", "new"]}
         ))
 
+    def test_backfill_discards_stale_snapshot_when_same_binding_updates_during_read(self):
+        """Codex R2 Finding 5: re-entrant same-binding project_event during read must not be overwritten."""
+        from datetime import date
+        from services.telemetry import pool_risk_snapshot as prs
+        from services.telemetry import test_pool_risk_snapshot as tprs
+
+        pool_id = "pool-reent"
+        tenant_id = "tenant-dev"
+        rt_id = "rt-reent"
+        bid = "rtb-reent"
+        ev_06z = tprs._ladder_event(
+            "idle", rt_id, 0, date(2026, 12, 8), binding=bid, pool=pool_id, tenant=tenant_id,
+            created="2026-12-08T06:00:00Z", event_id="reent-06z",
+            version="3.0", digest="3" * 64, risk_off=0.05, warn=0.025,
+        )
+        ev_07z = tprs._ladder_event(
+            "idle", rt_id, 1, date(2026, 12, 8), binding=bid, pool=pool_id, tenant=tenant_id,
+            created="2026-12-08T07:00:00Z", event_id="reent-07z",
+            version="3.0", digest="3" * 64, risk_off=None, warn=None,
+        )
+        store_path = Path(self._tmp.name) / "reent-b9495a9d.json"
+        tprs._write_real_b9495a9d_summary(store_path, [ev_06z])
+
+        store = RuntimeSummaryProjectionStore(str(store_path))
+        binding_item = {
+            "binding_id": bid,
+            "tenant_id": tenant_id,
+            "runtime_id": rt_id,
+            "capital_pool_id": pool_id,
+            "persona_id": "persona-reent",
+            "deployment_mode": "paper",
+            "deployment_stage": "paper",
+            "status": "active",
+            "metadata": {"tenant_id": tenant_id, "persona_id": "persona-reent"},
+        }
+
+        class _Store:
+            def get_binding(self, binding_id: str):
+                return binding_item if binding_id == bid else None
+
+            def list_by_pool(self, requested_pool: str):
+                return [binding_item] if requested_pool == pool_id else []
+
+        class _ReentrantReader:
+            def pool_risk_ladder_events(self, binding_ids, req_tenant, *, runtime_id, capital_pool_id, expected_event_bindings=None):
+                store.project_event(dict(ev_07z))
+                return {"complete": True, "events": [ev_06z]}
+
+        stats = store.backfill_pool_risk_ladder_history(
+            _ReentrantReader(),
+            binding_store=_Store(),
+            expected_event_inventory=lambda **_k: {"reent-06z": bid},
+        )
+        self.assertEqual(stats["verified"], 0)
+        self.assertEqual(stats["updated"], 0)
+        self.assertEqual(stats["incomplete"], 1)
+
+        raw = next(iter(store._summaries.values()))
+        self.assertEqual(raw[prs.POLICY_OBSERVED_AT_KEY], "2026-12-08T07:00:00Z")
+        served = store.get(rt_id, tenant_id=tenant_id)
+        rows = {r["as_of"]: r for r in served["pool_risk_snapshots"]}
+        self.assertIsNone(rows["2026-12-08"]["drawdown_limit"])
+        self.assertFalse(served["pool_drawdown_ladder_history"]["history_complete"])
+        self.assertEqual(served["pool_drawdown_ladder_history"]["first_ladder_day"], "2026-12-08")
+
 
 if __name__ == "__main__":
     unittest.main()
