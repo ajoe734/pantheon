@@ -368,6 +368,21 @@
   "residuals": [
     "docs/operations/storage-manifest.json was intentionally left untouched per parallel-task rule; manifest_sync_required=true records the proposed entry (with updated byte caps and measured ceilings) for serialized registration.",
     "Earlier full-suite run saw one unrelated 1-second wall-clock flake in services/telemetry/test_runtime_summary_projection.py::TestPaperAccountSummaryCarry::test_replacement_is_refused_unless_the_incoming_book_lineage_proves_the_previous_binding (case='foreign_tenant': staleness age_seconds 2216928 vs 2216927 between consecutive store.get calls). Passed cleanly in this run's Batch 2.",
-    "Acceptance-side warmup judgement (_drawdown_limit_warmup_days) remains on parent branch task/FIX-POOL-HEALTH-DRAWDOWN-LIMIT-20261226 (#9365); origin/dev's acceptance/pool_risk_snapshot_day.py still fails on any pool_health_unknown with >=20 rows."
-  ]
+    "Acceptance-side warmup judgement (_drawdown_limit_warmup_days) remains on parent branch task/FIX-POOL-HEALTH-DRAWDOWN-LIMIT-20261226 (#9365); origin/dev's acceptance/pool_risk_snapshot_day.py still fails on any pool_health_unknown with >=20 rows.",
+    "Account-only heartbeats are outside the #9448 inventory. If one republished a value equal to an older inventoried value and later snapshots then replaced the ledger book, the upgrade cannot tell that row from an out-of-order arrival and applies the inventoried value."
+  ],
+  "review_reopen_round_12": {
+    "reviewed_head": "d74637333b1654ae64c097f44a4dce3ea8bb3e28",
+    "findings": {
+      "1_account_coverage": "The event inventory proves policy history only. Replay now keeps a persisted account measurement (rank-1 rows, flat carried rows, ACCOUNT_KEY) when no replayed event carries that value, or when the retained ledger book published it outside the replayed events and later than the replayed measurement.",
+      "2_source_label": "A valuation policy carried across days in _idle_policy_facts is labelled last_valuation_event, as the live POLICY_KEY carry-forward does.",
+      "3_ci_timeout": "Cached the constant TWSE calendar lookup in pool_risk_snapshot.is_trading_day; in test_pool_risk_snapshot.py cached acceptance script loaders and disabled fsync for scratch stores. No case removed."
+    },
+    "local_results": {
+      "services/telemetry (same pytest command as CI)": "1115 passed, 5 skipped, 320 subtests, 521s on the worker host",
+      "test_pool_risk_snapshot.py": "275 passed, 2 skipped; 318s before, 56s after",
+      "pool_policy + acceptance/test_pool_risk_snapshot_day.py": "39 passed",
+      "ci": "not yet run on the new head"
+    }
+  }
 }
