@@ -18,7 +18,7 @@ import subprocess
 import tempfile
 import time
 import unittest
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from pathlib import Path
 from unittest import mock
 
@@ -30,6 +30,27 @@ import worker_workspace
 
 
 class WorkerWorkspaceModuleTests(unittest.TestCase):
+    def test_disposable_index_user_probe(self):
+        """Run alone with -s under the Supervisor account to qualify its proc view."""
+        with tempfile.TemporaryDirectory() as directory:
+            checkout = Path(directory) / "checkout"
+            checkout.mkdir()
+            index = Path(directory) / "metadata" / "index"
+            index.parent.mkdir()
+            files = (index, index.with_name("index.lock"))
+            for path in files:
+                path.touch()
+            before = [worker_workspace._index_identity(path) for path in files]
+            print("euid", os.geteuid(), "pid1", Path("/proc/1/comm").read_text().strip(),
+                  "namespace", os.readlink("/proc/self/ns/pid"))
+            for _ in range(2):
+                with ExitStack() as guards:
+                    leases = worker_workspace._check_index_users(checkout, index, guards)
+                    print("kernel leases", len(leases))
+                    for fd in leases:
+                        self.assertEqual(fcntl.fcntl(fd, fcntl.F_GETLEASE), fcntl.F_WRLCK)
+                self.assertEqual([worker_workspace._index_identity(path) for path in files], before)
+
     def test_module_imports_with_no_circular_dependency(self) -> None:
         # supervisor.py imports this module at its own top level; importing
         # supervisor here (a second, independent path into the same
@@ -1008,6 +1029,20 @@ class ReviewIndexLockTests(unittest.TestCase):
 
         with self.nondumpable(), mock.patch.object(fcntl, "fcntl", unsupported):
             self.refused("index_lock_process_view_unknown: leases unavailable")
+
+    def test_nondumpable_bystander_lease_break_before_publication(self):
+        check = self.module._check_index_users
+
+        def contend(*args):
+            leases = check(*args)
+            if (self.root / "archive").exists():
+                with self.assertRaises(BlockingIOError):
+                    os.close(os.open(self.lock, os.O_RDONLY | os.O_NONBLOCK))
+            return leases
+
+        with self.nondumpable(), mock.patch.object(self.module, "_check_index_users", contend):
+            self.refused("index_lock_in_use: lease break requested")
+        self.assertEqual(self.lock.read_bytes(), b"")
 
     def test_unknown_process_visibility_is_not_absence(self):
         real = Path.iterdir
