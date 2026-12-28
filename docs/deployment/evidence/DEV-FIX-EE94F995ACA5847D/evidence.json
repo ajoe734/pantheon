@@ -21,7 +21,15 @@
   "validation": {
     "command": "timeout 240 python3 -m pytest -q .orchestrator/rewrite/test_worker_workspace.py .orchestrator/rewrite/test_host_storage.py .orchestrator/rewrite/test_worker_recovery.py .orchestrator/test_supervisor.py::LostLeaseWorkspaceRecoveryTests .orchestrator/test_supervisor.py::LostLeaseWorktreeRecoveryEligibilityTests .orchestrator/test_supervisor.py::CrossRepositoryWorkerWorkspaceTests --tb=short",
     "interpreter": "Checkout-scoped interpreter from scripts/dev/provision_python_distribution.py --venv-dir under the worker temporary directory",
-    "result": "171 passed, 171 subtests passed in 55.21s, exit 0",
+    "result": "171 passed, 171 subtests passed in 58.37s, exit 0 after the shard 2 fixture correction",
+    "ci_return": {
+      "previous_head": "968d60f897c490e72281de2ef51ea09e9c8e5c31",
+      "job": "https://github.com/ajoe734/pantheon/actions/runs/52256383173/job/161599716144",
+      "failure": "Shard 2 reported 11 failures in test_worker_workspace.py. Permission denied on /proc/1227/cwd caused early refusal before the intended review lock checks and race injections.",
+      "correction": "Only the fixture's /proc listing is restricted to the test PID and its live child. Child cwd and open descriptors are inspected for real. A relative lock argument avoids an absolute command-line match. Injecting EACCES on the child's cwd must preserve the lock, index and lease. Production inspection is unchanged.",
+      "local_file_command": "timeout 120 python3 -m pytest -q -p no:cacheprovider -rfE --tb=short .orchestrator/rewrite/test_worker_workspace.py",
+      "local_file_result": "104 passed, 32 subtests passed in 33.20s, exit 0"
+    },
     "path_check": "Compared ls-tree -rz with ls-files -v --stage -z on the task checkout, all 19646 entries matched before adding this evidence.",
     "scope_check": "git diff --check origin/dev"
   },
