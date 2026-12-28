@@ -1,0 +1,87 @@
+{
+  "task_id": "DEV-FIX-852A3F4DA5439869-DEV",
+  "development_for": "DEV-FIX-852A3F4DA5439869",
+  "work_package": "RC4 WP4.3",
+  "base_sha": "1d015e4907d7fcc39df72d5f3ec9d07fca4fb5ef",
+  "requested_artifact": "pantheon:.orchestrator/test_shared_quota_config.py",
+  "test_blob": "7f41ccbf6f67666230c3a5ce11645e6ee544be24",
+  "scope": "Isolated test histories, fallback candidates, health and capacity only. Author detection and cross-entry conflict negatives remain with the parent.",
+  "baseline": "The baseline passed while permitting Claude to review Claude2's work after Codex takeover. The ready-reviewer case selected Antigravity after Antigravity2 and Claude2 authored the head. Distinct identities alone did not make those examples independent.",
+  "replays": [
+    {
+      "entry": "reopened owner after dev refresh, requeue and missing owner lease",
+      "authors": ["Claude2"],
+      "replacement_owner": "Codex",
+      "reviewer": "Antigravity",
+      "review_family": "antigravity",
+      "checks": "The rejecting or incumbent reviewer becomes owner. Both changed heads contain Claude2 and Codex trailers. Require the audited reassignment, a fresh probe and one review launch bound to the new head. Reopen uses generation 4 and lease recovery uses generation 3."
+    },
+    {
+      "entry": "ready independent reviewer after rejection",
+      "authors": ["Claude", "Claude2"],
+      "replacement_owner": "Codex",
+      "reviewer": "Antigravity",
+      "review_family": "antigravity",
+      "checks": "Ready author Claude is excluded. Ready Antigravity beats deferred Antigravity2. With only prior authors, recovery holds without mutation."
+    },
+    {
+      "entry": "lost owner with pushed history ahead of the local branch",
+      "authors": ["Claude", "Claude2"],
+      "replacement_owner": "Codex",
+      "reviewer": "Antigravity",
+      "review_family": "antigravity",
+      "checks": "Both authors remain excluded even after the local ref moves back. The independent fallback breaks the hold."
+    },
+    {
+      "entry": "ready owner pair ahead of deferred review",
+      "authors_on_reopen": ["Claude2"],
+      "authors_before_first_lease_commit": [],
+      "replacement_owner": "Antigravity",
+      "reviewer": "Codex",
+      "review_family": "codex",
+      "checks": "Before a first source commit, the isolated deferred pair is Codex and Antigravity2. Zero capacity, disabled lanes and absent providers cannot qualify."
+    },
+    {
+      "entry": "reviewer replacement after a new implementation head",
+      "authors": ["Claude2", "Codex"],
+      "owner": "Codex",
+      "reviewer": "Antigravity2",
+      "review_family": "antigravity",
+      "checks": "Restoring prior author Claude2 and then owner sibling Codex2 cannot reassign the review. Antigravity2 replaces unavailable Antigravity."
+    },
+    {
+      "entry": "reviewer replacement after clean refresh or attributed conflict resolution",
+      "authors_clean": ["Codex"],
+      "authors_conflict": ["Claude2", "Codex"],
+      "owner": "Codex",
+      "reviewer": "Antigravity",
+      "review_family": "antigravity",
+      "checks": "Antigravity2 is the unavailable reviewer. Preserve exact binding, resolution attribution and rejection of mismatched task trailers."
+    },
+    {
+      "entry": "pending and reassigned reviewer receipts",
+      "authors": ["Claude2"],
+      "owner": "Claude2",
+      "reviewer": "Antigravity",
+      "review_family": "antigravity",
+      "checks": "Preserve binding and supersede stale reservations. In the candidate matrix, Claude2 uses Antigravity or Antigravity2 and Antigravity uses Claude or Claude2. When that family is exhausted, only the other Codex account is restored for independent review. Saturated or disabled candidates stay excluded."
+    }
+  ],
+  "validation": {
+    "environment": "Python 3.12.3, pytest 9.2.0, disposable provisioned venv",
+    "focused_command": "python -m pytest -q -p no:cacheprovider .orchestrator/test_shared_quota_config.py -k 'reopened_owner or lost_owner or reviewer_only or conflict_resolution or codex_reviewer'",
+    "baseline_result": "21 passed, 10 deselected, 42 subtests passed, exit 0",
+    "focused_result": "21 passed, 10 deselected, 42 subtests passed, exit 0",
+    "full_command": "python -m pytest -q -p no:cacheprovider .orchestrator/test_shared_quota_config.py",
+    "full_result": "31 passed, 55 subtests passed, exit 0"
+  },
+  "review": {
+    "owner": "Codex2",
+    "requested_reviewer": "Claude",
+    "required_checks": ["Commit trailers", "Runtime mirror guard", "Smoke acceptance", "Service suites", "Pantheon canonical review gate"],
+    "receipt_source": "Use the frozen PR head, GitHub checks, canonical review binding and integration receipt after independent review. This manifest records local verification only."
+  },
+  "parent_rejoin": "After merge and archive, _delivered_scope verifies request 1-ee6b94ea49a7 with the child generation, requested file, PR, full head and merge SHAs, independent review and archive snapshot digest.",
+  "runtime_changes": "No hosted writers, emitters, schedules or configuration changes.",
+  "manifest_sync_required": false
+}
