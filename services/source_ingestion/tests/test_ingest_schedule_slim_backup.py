@@ -223,3 +223,50 @@ def test_no_backup_is_made_when_nothing_needs_rewriting(tmp_path):
     path.with_name(path.name + BACKUP).unlink()
     _open(path)
     assert _files(path) == {path.name}
+
+
+RETENTION_NOW = datetime(2026, 12, 28, tzinfo=timezone.utc)
+OLD = "2026-10-01T00:00:00Z"
+
+
+def _write_receipt(store, run_id, created, *, paired=True, started=None, status="completed", connector="market"):
+    started = started or created
+    finished = created if status == "completed" else None
+    if paired:
+        store.upsert_run(sched.IngestRun(
+            ingest_run_id=run_id, connector_id=connector, source_type="market", trigger_type="scheduled",
+            trace_id=run_id, status=status, started_at=started, finished_at=finished,
+        ))
+    store.upsert_receipt(sched.IngestReceipt(
+        ingest_run_id=run_id, connector_id=connector, trigger_type="scheduled", trace_id=run_id,
+        status=status, started_at=started, finished_at=finished, created_at=created,
+        raw_count=0, normalized_count=0, rejected_count=0, watermark=None, source_timestamp=None,
+    ))
+
+
+def _check_retention(store, expected, *, now=RETENTION_NOW, pins=()):
+    before = {r.ingest_run_id for r in store.list_receipts()}
+    scan = sched.scan_journal(store.path, retention_days=30, now=now, extra_pinned_run_ids=pins)
+    store.retention_days = 30
+    stats = store.enforce_retention(now=now)
+    reopened = JsonlIngestScheduleStore(store.path, retention_days=0)
+    kept = {r.ingest_run_id for r in reopened.list_receipts()}
+    assert (before - scan.drop_ids, kept) == (expected, expected)
+    assert stats["expired_rows"] == len(before - expected)
+
+
+@pytest.mark.parametrize("paired", [False, True])
+@pytest.mark.parametrize("reverse", [False, True])
+def test_retention_compares_instants_at_thirty_days(tmp_path, paired, reverse):
+    store = JsonlIngestScheduleStore(tmp_path / "schedule.jsonl", retention_days=0)
+    rows = [
+        ("one", "2026-11-28T00:00:00Z"),
+        ("two", "2026-11-27T19:00:00-05:00"),
+        ("three", "2026-11-28T07:59:59+08:00"),
+        ("four", "2026-11-27T23:59:59Z"),
+    ]
+    for run_id, stamp in reversed(rows) if reverse else rows:
+        _write_receipt(store, run_id, stamp, paired=paired)
+    if paired:
+        _write_receipt(store, "new", "2026-12-27T00:00:00Z")
+    _check_retention(store, {"one", "two", "new"} if paired else {"one", "two"})
