@@ -7845,3 +7845,89 @@ def test_round24_order_variants(tmp_path, monkeypatch, name, field, value):
     fresh = _r23_assert_parity(tmp_path, monkeypatch, seq, rt, redeliver, last_day)
     if name == "newer_same_day_recovers":
         assert _r18_row(fresh, days[1])["drawdown_utilisation"] == 0.0
+
+
+def _r25_case(rt, days, name):
+    """R25 reproductions: ``(sequence, events to redeliver one restart at a time)``."""
+    def read(i, hour, cash, key, revision, fills=1):
+        return _r23_read(rt, days[i], hour, cash, key, fills, revision)
+
+    d0 = read(0, "06", 100000.0, "d0", 10)
+    if name.startswith("f1"):
+        a, z = read(1, "04", 93500.0, "a", 11), read(1, "08", 100000.0, "z", 14)
+        if name == "f1_heartbeat":
+            mid = _r11_plain_hb(rt, days[1], "07", f"{rt}-m")
+            mid["metadata"]["risk_policy_facts"] = copy.deepcopy(a["metadata"]["risk_policy_facts"])
+        elif name == "f1_fills":
+            mid = read(1, "07", 93500.0, "m", 12, fills=2**63)
+        else:
+            mid = read(1, "07", 93500.0, "m", 2**63)
+        redeliver = [mid]
+        if name == "f1_behind":
+            z = read(1, "08", 100000.0, "z", 9)
+            redeliver = [a, z, mid]
+        return [d0, a, mid, z, *_r23_tail(rt, days, 2, 1)], redeliver
+    if name.startswith("f2"):
+        fills, revision = (2**63, 12) if name.startswith("f2_fills") else (1, 2**63)
+        huge = read(2, "06", 93500.0, "h", revision, fills=fills)
+        earlier = read(1, "06", 93500.0, "b", 11)
+        pair = [earlier, huge] if name.endswith("_swapped") else [huge, earlier]
+        return [d0, *pair, read(2, "08", 100000.0, "c", 15), *_r23_tail(rt, days, 3, 1)], [huge]
+    if name.startswith("f3_cross_day"):
+        mid = [read(2, "06", 93500.0, "p", 9), read(1, "06", 93500.0, "q", None), read(1, "08", 100000.0, "r", 9)]
+        start = 3
+    else:
+        mid = [read(1, "08", 100000.0, "r", 9), read(1, "06", 93500.0, "q", None)]
+        start = 2
+    if name.endswith("_swapped"):
+        mid = mid[::-1]
+    return [d0, *mid, *_r23_tail(rt, days, start, 1)], mid
+
+
+@pytest.mark.parametrize("name", [
+    "f1_heartbeat", "f1_fills", "f1_revision", "f1_behind",
+    "f2_fills", "f2_fills_swapped", "f2_revision", "f2_revision_swapped",
+    "f3", "f3_swapped", "f3_cross_day", "f3_cross_day_swapped",
+])
+def test_round25_order_and_redelivery_keep_known_amounts(tmp_path, monkeypatch, name):
+    days = _trading_days_from(date(2026, 12, 8), 20)
+    rt = f"rt-r25-{name}"
+    seq, redeliver = _r25_case(rt, days, name)
+    fresh = _r23_assert_parity(tmp_path, monkeypatch, seq, rt, redeliver, days[-1])
+    path = tmp_path / "legacy.json"
+    for event in redeliver:  # each one alone, after the restarts above
+        served = _r21_redeliver(path, rt, [event])
+        assert _r13_measurements(served) == _r13_measurements(fresh)
+        assert _r15_health(served) == _r15_health(fresh)
+    row = _r18_row(fresh, days[1])
+    if name.startswith("f1"):
+        expected = {"f1_heartbeat": (100000.0, 0.0), "f1_behind": (93500.0, None)}.get(name, (100000.0, 0.0))
+        assert (row["equity"], row["drawdown_utilisation"]) == expected
+    else:
+        assert (row["equity"], row["drawdown_utilisation"]) == (93500.0, 1.3)
+
+
+@pytest.mark.parametrize("refused_days", [64, 65])
+def test_round25_evicting_a_noted_read_lifts_no_refusal(tmp_path, refused_days):
+    """R25 finding 4: the 64-day bound on noted reads never clears a row's refusal."""
+    days = _trading_days_from(date(2026, 12, 8), refused_days + 1)
+    rt = f"rt-r25f4-{refused_days}"
+    seq = [_r23_read(rt, days[0], "06", 100000.0, "d0", 1, 10)]
+    for i, day in enumerate(days[1:], start=1):
+        seq += [
+            _r23_read(rt, day, "06", 100000.0, f"g{i}", 1, 10 + i),
+            _r23_read(rt, day, "07", 93500.0, f"h{i}", 1, 2**63),
+        ]
+
+    def refused(path):
+        store = RuntimeSummaryProjectionStore(path=str(path))
+        rows = {r["as_of"]: r for r in next(iter(store._summaries.values()))["_pool_risk_snapshot_rows"]}
+        store.close()
+        return [rows[d.isoformat()]["drawdown_utilisation"] for d in days[1:]]
+
+    _r12_fresh(tmp_path, seq, rt)
+    assert refused(tmp_path / "fresh.json") == [None] * refused_days
+    path, _ = _r12_upgrade_twice(tmp_path, seq, rt)
+    assert refused(path) == [None] * refused_days
+    _r21_redeliver(path, rt, seq[1:3])
+    assert refused(path) == [None] * refused_days

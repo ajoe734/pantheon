@@ -444,6 +444,7 @@ def _merge_account_facts_state(
     event_day_iso: Optional[str],
     event_created_at: Any,
     incoming_rev: Optional[int],
+    below_floor: bool = False,
 ) -> tuple[dict[str, Any], Optional[str], Optional[int], bool]:
     """Chronologically merge account facts without adding keys inside ``ACCOUNT_KEY``.
 
@@ -475,7 +476,9 @@ def _merge_account_facts_state(
             new_acc["as_of"] = event_day_iso
         return new_acc, incoming_obs, inc_rev, True
 
-    if inc_rev is not None and p_rev is not None and inc_rev != p_rev:
+    if below_floor:  # an adopted read without a revision does not forget the newest one seen
+        incoming_is_older = True
+    elif inc_rev is not None and p_rev is not None and inc_rev != p_rev:
         incoming_is_older = inc_rev < p_rev
     elif prev_obs_str is not None and incoming_obs is not None:
         incoming_is_older = _ts_compare(incoming_obs, prev_obs_str) == -1
@@ -505,6 +508,27 @@ def _merge_account_facts_state(
     if event_day_iso:
         new_acc["as_of"] = event_day_iso
     return new_acc, incoming_obs, inc_rev, True
+
+
+def _below_revision_floor(floor: Any, fill_count: Any, revision: Any, at: Any) -> bool:
+    """True for a read taken after a newer revision at the same fill count was already seen."""
+    return (
+        bool(floor) and type(revision) is int and floor[0] == fill_count
+        and type(floor[1]) is int and revision < floor[1]
+        and _ts_compare(at, floor[2]) == 1
+    )
+
+
+def _raised_revision_floor(floor: Any, fill_count: Any, revision: Any, at: Any) -> Any:
+    """``[fill_count, newest revision, when it was first seen]`` after this read."""
+    seen = _bounded_ladder_text(at, _MAX_POLICY_OBSERVED_AT_BYTES)
+    if _ledger_count(revision) is None or _ledger_count(fill_count) is None or seen is None:
+        return floor
+    if floor:
+        held, new = [floor[0], floor[1]], [fill_count, revision]
+        if held > new or (held == new and _ts_compare(seen, floor[2]) != -1):
+            return floor
+    return [fill_count, revision, seen]
 
 
 def _newer_unavailable(existing: Any, incoming: Any) -> Optional[dict[str, Any]]:
@@ -1096,7 +1120,8 @@ PRECLOSE_READS_KEY = "_pool_risk_preclose_reads"  # latest account read per day 
 PRECLOSE_CONFIRMED_KEY = "_pool_risk_preclose_confirmed_at"
 _MAX_PRECLOSE_READ_DAYS = 64
 UNBOUNDED_READS_KEY = "_pool_risk_unbounded_reads"  # per day, latest read refused for its counters (64 days)
-_UNBOUNDED_REFUSAL = "_unbounded_refusal"  # row marker: a later proven reading lifts this refusal
+_UNBOUNDED_REFUSAL = "_unbounded_refusal"  # row marker: refused read time (<=40 B) a proven reading must pass
+ACCOUNT_REVISION_FLOOR_KEY = "_pool_risk_account_revision_floor"  # [fill_count, newest revision, seen at, binding]
 _POLICY_FACT_KEYS = (
     "risk_policy_id", "risk_policy_version", "risk_policy_digest",
     "gross_limit", "max_leverage", "drawdown_risk_off", "drawdown_warn",
@@ -2305,6 +2330,7 @@ def _build_verified_replay_plan(
     b_account: dict[str, dict[str, Any]] = {}
     b_account_obs: dict[str, str] = {}
     b_account_rev: dict[str, int] = {}
+    b_revision_floor: dict[str, Any] = {}
     binding_account_by_day: dict[str, dict[str, dict[str, Any]]] = {}
     account_reads: dict[tuple[str, str], list[tuple[float, float]]] = {}
     account_obs_by_day: dict[tuple[str, str], Any] = {}
@@ -2453,6 +2479,10 @@ def _build_verified_replay_plan(
                     inc_rev = raw_rev if isinstance(raw_rev, int) and not isinstance(raw_rev, bool) else None
                     prev_obs = b_account_obs.get(bid)
                     prev_order = [(b_account.get(bid) or {}).get("fill_count"), b_account_rev.get(bid)]
+                    below_floor = _below_revision_floor(b_revision_floor.get(bid), raw_fc, inc_rev, created_at)
+                    b_revision_floor[bid] = _raised_revision_floor(
+                        b_revision_floor.get(bid), raw_fc, inc_rev, created_at
+                    )
                     new_acc, new_obs, new_rev, accepted = _merge_account_facts_state(
                         b_account.get(bid),
                         b_account_obs.get(bid),
@@ -2463,6 +2493,7 @@ def _build_verified_replay_plan(
                         event_day_iso=obs_iso,
                         event_created_at=created_at,
                         incoming_rev=inc_rev,
+                        below_floor=below_floor,
                     )
                     b_account[bid] = new_acc
                     if new_obs is not None:
@@ -2475,7 +2506,9 @@ def _build_verified_replay_plan(
                     adopted = accepted and new_obs == _bounded_ladder_text(created_at, _MAX_POLICY_OBSERVED_AT_BYTES)
                     if adopted:
                         b_unbounded[bid] = False
-                    elif _ts_compare(created_at, prev_obs) == 1 and _ledger_order_older([raw_fc, inc_rev], prev_order):
+                    elif below_floor or (
+                        _ts_compare(created_at, prev_obs) == 1 and _ledger_order_older([raw_fc, inc_rev], prev_order)
+                    ):
                         refused_reads.add(id(ev))
                     if closes_own_day:
                         (close_reads if adopted else stale_closes).setdefault((bid, obs_iso), set()).add(
@@ -2527,6 +2560,10 @@ def _build_verified_replay_plan(
                     inc_rev = raw_rev if isinstance(raw_rev, int) and not isinstance(raw_rev, bool) else None
                     prev_obs = b_account_obs.get(bid)
                     prev_order = [(b_account.get(bid) or {}).get("fill_count"), b_account_rev.get(bid)]
+                    below_floor = _below_revision_floor(b_revision_floor.get(bid), raw_fc, inc_rev, created_at)
+                    b_revision_floor[bid] = _raised_revision_floor(
+                        b_revision_floor.get(bid), raw_fc, inc_rev, created_at
+                    )
                     new_acc, new_obs, new_rev, accepted = _merge_account_facts_state(
                         b_account.get(bid),
                         b_account_obs.get(bid),
@@ -2537,6 +2574,7 @@ def _build_verified_replay_plan(
                         event_day_iso=obs_iso,
                         event_created_at=created_at,
                         incoming_rev=inc_rev,
+                        below_floor=below_floor,
                     )
                     b_account[bid] = new_acc
                     if new_obs is not None:
@@ -2549,7 +2587,9 @@ def _build_verified_replay_plan(
                     adopted = accepted and new_obs == _bounded_ladder_text(created_at, _MAX_POLICY_OBSERVED_AT_BYTES)
                     if adopted:
                         b_unbounded[bid] = False
-                    elif _ts_compare(created_at, prev_obs) == 1 and _ledger_order_older([raw_fc, inc_rev], prev_order):
+                    elif below_floor or (
+                        _ts_compare(created_at, prev_obs) == 1 and _ledger_order_older([raw_fc, inc_rev], prev_order)
+                    ):
                         refused_reads.add(id(ev))
                     if closes_own_day:
                         (close_reads if adopted else stale_closes).setdefault((bid, obs_iso), set()).add(
@@ -2972,6 +3012,7 @@ def _build_verified_replay_plan(
         "account_order_by_day": account_order_by_day,
         "carried_days": carried_days,
         "b_account_rev": b_account_rev,
+        "b_revision_floor": b_revision_floor,
         "unbounded_by_day": unbounded_by_day,
         "unbounded_pairs": unbounded_pairs,
         "first_unbounded_day": first_unbounded_day,
@@ -3136,9 +3177,14 @@ def _refuse_unbounded_rows(current: Mapping[str, Any], rows: Sequence[dict[str, 
             continue
         bound = _unbounded_read_bound(current, str(row.get("as_of") or ""))
         observed = row.get("_measurement_observed_at")
-        if bound is not None and observed is not None and _ts_compare(observed, bound) != 1:
-            if _refuse_row(row, _finite(row.get("equity")) or 0.0):
-                row[_UNBOUNDED_REFUSAL] = True
+        held = row.get(_UNBOUNDED_REFUSAL)
+        if held and (bound is None or _ts_compare(held, bound) == 1):
+            bound = held  # the noted reads are bounded; the row remembers its own
+        if bound is None or observed is None:
+            continue
+        if _ts_compare(observed, bound) != 1:
+            if _refuse_row(row, _finite(row.get("equity")) or 0.0) or (held and held != bound):
+                row[_UNBOUNDED_REFUSAL] = bound
                 changed = True
         elif row.pop(_UNBOUNDED_REFUSAL, None):
             row.pop("measurement_unverified", None)
@@ -3295,6 +3341,8 @@ def _account_from_rows(
     if row.get("measurement_unverified"):
         facts["measurement_unverified"] = row["measurement_unverified"]
         facts["_peak_equity_candidate"] = row.get("_peak_equity_candidate")
+        if row.get(_UNBOUNDED_REFUSAL):
+            facts[_UNBOUNDED_REFUSAL] = row[_UNBOUNDED_REFUSAL]
     if row.get("_measurement_order"):
         facts["_order"] = row["_measurement_order"]
     # A row stored before observation times were kept is dated by its own day.
@@ -3855,11 +3903,15 @@ def _reconcile_rows_from_events(
         elif not take and not skip_account_sync:
             take = _measurement_superseded(cur_acc, replay_acc, cur_binding, ledger_book)
         if _unbounded_at(plan, cur_binding, "9999-12-31"):
-            take, proven = True, False
+            take, proven = True, True  # the noted read refuses the rows it covers, by their own time
         refused_at = _unbounded_read_bound(current)
         if take and proven and refused_at is not None and _ts_compare(replay_acc_obs, refused_at) == 1:
             if current.pop(ACCOUNT_UNVERIFIED_KEY, None):
                 changed = True
+        floor = plan["b_revision_floor"].get(cur_binding)
+        if take and floor and current.get(ACCOUNT_REVISION_FLOOR_KEY) != [*floor, cur_binding]:
+            current[ACCOUNT_REVISION_FLOOR_KEY] = [*floor, cur_binding]
+            changed = True
         if take:
             if cur_acc != replay_acc:
                 current[ACCOUNT_KEY] = replay_acc
@@ -5415,10 +5467,9 @@ def _apply_event(current, event, *, observation, metadata) -> None:
             if _unbounded_counters(raw_account):
                 # Refused, not stored: the account in hand can no longer be shown to be the newest.
                 fc = None
+                # Rows are refused one by one against its time; an undatable read doubts the account.
                 _note_unbounded_read(current, event.get("created_at"))
-                held_at = current.get(ACCOUNT_OBSERVED_AT_KEY)
-                # A redelivery older than the reading in hand says nothing about that reading.
-                if current.get(ACCOUNT_KEY) is None or _ts_compare(event.get("created_at"), held_at) != -1:
+                if _taipei_date(event.get("created_at")) is None:
                     current[ACCOUNT_UNVERIFIED_KEY] = True
             if init_cash is not None and init_cash > 0 and cash is not None and fc is not None:
                 event_day = _taipei_date(event.get("created_at"))
@@ -5452,6 +5503,23 @@ def _apply_event(current, event, *, observation, metadata) -> None:
                             prev_rev = lb_rev
                         if prev_obs_at is None:
                             prev_obs_at = ledger_book.get("event_time")
+                floor = current.get(ACCOUNT_REVISION_FLOOR_KEY)
+                if floor and floor[3] != bounded_binding_id:
+                    floor = None  # another binding numbers its own ledger
+                # The floor keeps one reading; earlier days' rows still date a redelivery it cannot.
+                below_floor = _below_revision_floor(floor, fc, inc_rev, event.get("created_at")) or any(
+                    r.get("equity_basis") == "flat_cash_ledger"
+                    and r.get("_runtime_binding_id") in (None, bounded_binding_id)
+                    and isinstance(r.get("_measurement_order"), list)
+                    and _below_revision_floor(
+                        [*r["_measurement_order"], r.get("_measurement_observed_at")],
+                        fc, inc_rev, event.get("created_at"),
+                    )
+                    for r in current.get(ROWS_KEY) or []
+                )
+                raised = _raised_revision_floor(floor, fc, inc_rev, event.get("created_at"))
+                if raised:
+                    current[ACCOUNT_REVISION_FLOOR_KEY] = [*raised[:3], bounded_binding_id]
                 new_acc, new_obs, new_rev, accepted = _merge_account_facts_state(
                     prev_acc,
                     prev_obs_at,
@@ -5462,6 +5530,7 @@ def _apply_event(current, event, *, observation, metadata) -> None:
                     event_day_iso=event_day_iso,
                     event_created_at=event.get("created_at"),
                     incoming_rev=inc_rev,
+                    below_floor=below_floor,
                 )
                 current[ACCOUNT_KEY] = new_acc
                 if new_obs is not None:
@@ -5477,8 +5546,15 @@ def _apply_event(current, event, *, observation, metadata) -> None:
                 # Read after the kept reading yet behind it in the ledger's order: the ledger refuses it.
                 out_of_order = (
                     not account_is_event
-                    and _ts_compare(event_text, prev_obs_at) == 1
-                    and _ledger_order_older(event_order, current.get(ACCOUNT_ORDER_KEY) or [prev_fc, prev_rev])
+                    and (
+                        below_floor
+                        or (
+                            _ts_compare(event_text, prev_obs_at) == 1
+                            and _ledger_order_older(
+                                event_order, current.get(ACCOUNT_ORDER_KEY) or [prev_fc, prev_rev]
+                            )
+                        )
+                    )
                 )
         raw_policy = metadata.get("risk_policy_facts")
         if isinstance(raw_policy, Mapping) and (
@@ -5762,6 +5838,22 @@ def _apply_event(current, event, *, observation, metadata) -> None:
                     ):
                         usable_acc, acc_meas_obs = held_row, held_at
                         acc_order = held_order
+                if usable_acc is not event_acc or event_acc is None or refused_read:
+                    # An event that brings no reading (none, or one the ledger refuses) never
+                    # re-measures a day, least of all from reads taken after it.
+                    held_row, held_at = _account_from_rows(
+                        [r for r in rows if r.get("as_of") == day.isoformat()
+                         and r.get("equity_basis") == "flat_cash_ledger"],
+                        str(pool_id), day.isoformat(), bounded_binding_id,
+                        (usable_acc or account or {}).get("fill_count", 0),
+                    )
+                    if held_row is not None and (
+                        refused_read
+                        or _ts_compare(current.get(ACCOUNT_OBSERVED_AT_KEY), event.get("created_at")) == 1
+                        or _ts_compare(held_at, event.get("created_at")) == 1
+                    ):
+                        usable_val, usable_acc, acc_meas_obs = None, held_row, held_at
+                        acc_order = held_row.get("_order")
                 held = current.get(PRECLOSE_READS_KEY) or {}
                 held_day = max((d for d in held if d <= day.isoformat() and "cash" in held[d]), default=None)
                 if held_day is not None:
@@ -5914,6 +6006,8 @@ def _apply_event(current, event, *, observation, metadata) -> None:
                     high = idle_unverified.get("_peak_equity_candidate")
                     if high is not None:
                         base["_peak_equity_candidate"] = high
+                    if idle_unverified.get(_UNBOUNDED_REFUSAL):
+                        base[_UNBOUNDED_REFUSAL] = idle_unverified[_UNBOUNDED_REFUSAL]
             idle_obs_at = idle_unavail_at if rank == 1 and idle_unavail_at is not None else event.get("created_at")
             rows, outcome = upsert(
                 rows,
@@ -5962,7 +6056,12 @@ def _apply_event(current, event, *, observation, metadata) -> None:
                     and (
                         account_is_event
                         or (r.get("_measurement_order") is not None
-                            and not _ledger_order_older(event_order, r["_measurement_order"]))
+                            and (
+                                _ledger_order_older(r["_measurement_order"], event_order)
+                                # Without both revisions nothing shows it came after the row's reading.
+                                or (r["_measurement_order"][1] is not None
+                                    and not _ledger_order_older(event_order, r["_measurement_order"]))
+                            ))
                     )
                 ):
                     row_acc_changed = False
@@ -6389,6 +6488,7 @@ def served_view(summary: Mapping[str, Any]) -> dict[str, Any]:
         ACCOUNT_UNVERIFIED_KEY,
         ACCOUNT_OBSERVED_AT_KEY,
         ACCOUNT_ORDER_KEY,
+        ACCOUNT_REVISION_FLOOR_KEY,
         PRECLOSE_READS_KEY,
         PRECLOSE_CONFIRMED_KEY,
         UNBOUNDED_READS_KEY,
