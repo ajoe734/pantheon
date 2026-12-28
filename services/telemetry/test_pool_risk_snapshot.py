@@ -8111,3 +8111,87 @@ def test_round27_account_journal_byte_bound():
     assert len(reads) == 4 * 128
     assert max(len(json.dumps(r, separators=(",", ":"))) for r in reads) <= 132
     assert len(json.dumps({prs.ACCOUNT_JOURNAL_KEY: journal}, separators=(",", ":"))) <= 68404
+
+
+def _r28_case(rt, name):
+    """R28 reproductions: ``(reads after d0, trading days, checked December day, expected row)``."""
+    def read(day, hour, cash, key, fills, revision, **facts):
+        ev = _r23_read(rt, date(2026, 12, day), hour, cash, key, fills, revision)
+        ev["metadata"]["account_facts"].update(facts)
+        return ev
+
+    def held(day, hour, cash, key, fills, revision):
+        return read(day, hour, cash, key, fills, revision, positions=_R27_HELD, realized_pnl=0.0)
+
+    d0 = read(8, "06", 100000.0, "d0", 1, 10)
+    refused = (100000.0, None, 100000.0)
+    kind, _, variant = name.partition("-")
+    if kind == "first_fill":
+        d0 = read(8, "06", 100000.0, "d0", 0, 10)
+        if variant == "synced":
+            d0["metadata"]["performance_telemetry"]["fill_count"] = 0
+        return d0, [held(8, "07", 50000.0, "a", 1, 11)], 20, 8, refused
+    if kind == "unlisted":
+        later = read(9, "07", 52000.0, "b", 2, 12)
+        facts = later["metadata"]["account_facts"]
+        if variant == "absent":
+            facts.pop("positions")
+        elif variant == "empty_unavailable":
+            facts.update(positions=[], unavailable_reason="paper_ledger_load_error")
+        else:
+            facts["positions"] = None if variant == "null" else {}
+        return d0, [read(9, "06", 100000.0, "a", 1, 11), later], 20, 9, refused
+    if kind == "stale_peak":
+        fills, revision = {"fill": (1, 12), "revision": (2, 10)}[variant]
+        stale = read(9, "07", 150000.0, "b", fills, revision)
+        return d0, [held(9, "06", 50000.0, "a", 2, 11), stale], 22, 9, refused
+    if kind == "refused_row":
+        cash, days = variant.split("_")
+        cash = float(cash)
+        event = read(9, "06", cash, "a", 2, 11) if cash <= 0 else held(9, "06", cash, "a", 2, 11)
+        return d0, [event], int(days), 9, refused
+    if kind == "refused_reads":
+        reads = [read(8, "07", 96000.0, "a", 2, 11), read(9, "04", 100000.0, "b", 2, 9),
+                 read(10, "08", 93500.0, "c", 1, 12)]
+        return d0, reads, 21, 10, (96000.0, 0.8, 100000.0)
+    reads = [read(8, "07", 93500.0, "a", 1, 9), read(8, "04", 96000.0, "b", 2, 9)]
+    return d0, reads, 20, 8, (96000.0, None, 100000.0)
+
+
+_R28_CASES = {
+    "first_fill-default": 1, "first_fill-synced": 1,
+    "unlisted-absent": 2, "unlisted-null": 2, "unlisted-mapping": 2, "unlisted-empty_unavailable": 2,
+    "stale_peak-fill": 2, "stale_peak-revision": 2,
+    **{f"refused_row-{cash}_{days}": 1 for cash in (0, -3000, 50000) for days in (20, 21)},
+    "refused_reads": 3, "preclose_source": 2,
+}
+
+
+@pytest.mark.parametrize("name,order", [
+    (name, order) for name, count in _R28_CASES.items() for order in itertools.permutations(range(count))
+])
+def test_round28_upgrade_and_replay_reach_one_verdict(tmp_path, monkeypatch, name, order):
+    rt = f"rt-r28-{name}-{''.join(map(str, order))}"
+    d0, reads, count, checked, expected = _r28_case(rt, name)
+    days = _trading_days_from(date(2026, 12, 8), count)
+    last_read = max(ev["created_at"][:10] for ev in reads)
+    start = next(i for i, day in enumerate(days) if day.isoformat() > last_read)
+    seq = [d0, *[reads[i] for i in order], *_r23_tail(rt, days, start, 2)]
+    fresh = _r23_assert_parity(tmp_path, monkeypatch, seq, rt, reads, days[-1])
+    path = tmp_path / "legacy.json"
+    served = [fresh]
+    for where in (tmp_path / "fresh.json", path):
+        for event in reads:  # each one alone, after a restart
+            served.append(_r21_redeliver(where, rt, [event]))
+    window = [r["as_of"] for r in fresh["pool_risk_snapshots"]]
+    # Day 9 of refused_reads was only read before its close, so it has no row on any path.
+    closed = [day.isoformat() for day in days if not (name == "refused_reads" and day.day == 9)]
+    assert window == closed[-20:]
+    for later in served[1:]:
+        assert [r["as_of"] for r in later["pool_risk_snapshots"]] == window
+        assert _r13_measurements(later) == _r13_measurements(fresh)
+        assert _r15_health(later) == _r15_health(fresh)
+    if date(2026, 12, checked).isoformat() in window:
+        row = _r18_row(fresh, date(2026, 12, checked))
+        assert (row["equity"], row["drawdown_utilisation"], row["peak_equity"]) == expected
+    assert max(r["peak_equity"] or 0.0 for r in fresh["pool_risk_snapshots"]) == 100000.0

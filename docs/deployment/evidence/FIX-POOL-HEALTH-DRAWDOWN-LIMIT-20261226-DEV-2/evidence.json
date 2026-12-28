@@ -85,6 +85,11 @@
    "name": "round25_offline",
    "command": "pytest -n 8 services/telemetry/test_main_routes.py services/telemetry/test_runtime_summary*.py services/telemetry/test_pool*.py services/control-plane/persona/test_pool_policy.py acceptance/test_pool_risk_snapshot_day.py; then services/telemetry/test_{heartbeat_retention,infrastructure_health_ingest,l12_tel_001_durable_ingest,paper_runtime_ingest_contract,replay_authorization_boundary}.py",
    "result": "exit 0: 1086 passed, 5 skipped, 246 subtests passed; then 132 passed, 1 skipped (local, offline, temporary venv, round 25 tree)"
+  },
+  {
+   "name": "round28_offline",
+   "command": "pytest -n 8 services/telemetry/test_pool_risk_snapshot.py; then test_main_routes.py test_runtime_summary*.py test_pool_risk_ladder_event_reader.py, persona test_pool_policy, pool_risk_snapshot_day and drawdown ladder acceptance, capital test_risk_policy, telemetry ingest contract tests",
+   "result": "exit 0: 783 passed, 4 skipped; then 622 passed, 2 skipped, 246 subtests passed (local, offline, temporary venv)"
   }
  ],
  "runtime_budget": {
@@ -395,5 +400,24 @@
   "rule": "The reading shown for a day is a pure function of the set of account reads up to that day, folded in observation order: a read behind the fill count or ledger revision of an earlier one is refused, otherwise the latest wins. Delivery order and redelivery cannot change it.",
   "note": "Kept verbatim under review_reopen_round_26 in the referenced blob (git cat-file -p <blob>); its byte bounds are superseded by review_reopen_round_27.journal_budget.",
   "blob": "01a86336ee9e4f66d9f9f9b36893e8cb8d917b67"
+ },
+ "review_reopen_round_28": {
+  "reopened_head": "a6253880abb4051635704bcf4e968e5d28546298",
+  "reviewer": "Codex",
+  "addressed": [
+   "1. A never-filled initial-cash row whose day the ledger had already filled is judged by the account journal.",
+   "2. Cash stands for equity only when positions is a list proving a flat book, with no unavailable_reason.",
+   "3. The equity shown on a refused day is the last one the ledger's full order accepted; a refused read cannot raise the peak.",
+   "4. Every day with a post-close account read has a row once the ledger has an equity, so no path or redelivery adds or drops a window day.",
+   "5. A day the ledger last read before its close shows that read's amounts; a legacy refused read kept since the adopted source no longer makes a carried day unproven."
+  ],
+  "new_persisted_state": "none; seeded rows use the existing row shape and the 400 rows/pool retention",
+  "order_sweep": {
+   "shape": "400 seeded sequences: d0 plus 2-3 reads on Dec 8-10 (hours 04/06/07/08; 93500, 96000, 100000, held 50000, flat 0; fill counts 1-2; revisions none/9/11/12), fresh vs upgrade vs single redelivery to each store; scratch probe, not committed",
+   "differing_sequences": "11 of 400 (reopened head with the same probe: 105); none of the 11 is new",
+   "served_non_equity_cash_with_utilisation": 0,
+   "not_closed": "Full parity is not reached: in the 11, upgrade refuses a day that fresh reports (fail-closed direction). No sequence differs in window days or is known where fresh is unknown."
+  },
+  "verification": "see verification round28_offline"
  }
 }

@@ -5592,26 +5592,35 @@ def _journal_verdict(
     return None if winner is None or _ts_compare(at, winner[0]) == 1 else winner
 
 
-def _seed_refused_days(current: Mapping[str, Any], rows: list[dict[str, Any]], pool_str: str) -> None:
-    """Give every closed day whose reading is not an equity its row, so no path leaves it out of the window.
+def _seed_closed_days(current: Mapping[str, Any], rows: list[dict[str, Any]], pool_str: str) -> list[str]:
+    """Give every day with a post-close account read its row, so no path leaves it out of the window.
 
-    The row is seeded without amounts; the journal verdict fills and refuses it.
+    A redelivery would otherwise add the row for a read that measured nothing or that the ledger refused.
     """
     holidays = {date.fromisoformat(d) for d in current.get(HOLIDAYS_KEY) or []}
     held = {
         str(r.get("as_of") or "") for r in rows
         if str(r.get("pool_id") or "").strip() == pool_str and int(r.get("_rank", 0)) >= 1
     }
+    seeded: list[str] = []
     for bid, reads in sorted((current.get(ACCOUNT_JOURNAL_KEY) or {}).items()):
-        closed = {_taipei_day_after_close(r[0]) for r in reads}
-        for day in sorted(d for d in closed if d is not None and is_trading_day(d, holidays)):
+        closed = {
+            day for day, read in ((_taipei_day_after_close(r[0]), r) for r in reads)
+            if day is not None and day.isoformat() == _read_day(read) and is_trading_day(day, holidays)
+        }
+        for day in sorted(closed):
             day_iso = day.isoformat()
-            winner = _journal_winner([r for r in reads if _read_day(r) <= day_iso])
-            if day_iso in held or winner is None or winner[4] is not None:
+            accepted = _journal_accepted([r for r in reads if _read_day(r) <= day_iso])
+            # Before the ledger's first equity there is no window yet for the day to be missing from.
+            if day_iso in held or all(r[4] is None for r in accepted):
                 continue
+            winner = accepted[-1]
             policy, _, observed = _idle_policy_facts(current, day, rows=rows, pool_id=pool_str)
             row, _ = build_idle_base(
-                day=day, valuation={},
+                day=day,
+                # A day that measured nothing is seeded with a placeholder the journal verdict replaces.
+                valuation=dict.fromkeys(("initial_cash", "cash", "equity"), 1.0) if winner[4] is None
+                else {"initial_cash": winner[3], "cash": winner[4], "equity": winner[4]},
                 metadata={} if policy is None else {"risk_policy_facts": policy},
                 pool_id=pool_str, binding=current.get("persona_capital_binding_id"), holidays=holidays,
                 never_filled=False,
@@ -5619,7 +5628,11 @@ def _seed_refused_days(current: Mapping[str, Any], rows: list[dict[str, Any]], p
             )
             if row is None:
                 continue
-            row.update({"_rank": 1, "revision": 1, "_runtime_binding_id": bid, _NON_EQUITY_REFUSAL: True})
+            row.update({"_rank": 1, "revision": 1, "_runtime_binding_id": bid})
+            if winner[4] is None:
+                row[_NON_EQUITY_REFUSAL] = True
+            else:
+                row.update({"_measurement_observed_at": winner[0], "_measurement_order": [winner[1], winner[2]]})
             if observed is not None:
                 row["_policy_observed_at"] = observed
             rows[:] = [
@@ -5627,6 +5640,8 @@ def _seed_refused_days(current: Mapping[str, Any], rows: list[dict[str, Any]], p
                 if str(r.get("pool_id") or "").strip() != pool_str or r.get("as_of") != day_iso
             ] + [row]
             held.add(day_iso)
+            seeded.append(day_iso)
+    return seeded
 
 
 def _apply_account_journal(current: dict[str, Any], rows: Sequence[dict[str, Any]], pool_str: str) -> list[str]:
@@ -5634,7 +5649,7 @@ def _apply_account_journal(current: dict[str, Any], rows: Sequence[dict[str, Any
     journal = current.get(ACCOUNT_JOURNAL_KEY) or {}
     cur_binding = str(_current_runtime_binding_id(current) or "")
     changed: list[str] = []
-    _seed_refused_days(current, rows, pool_str)
+    changed.extend(_seed_closed_days(current, rows, pool_str))
     for row in rows:
         basis = row.get("equity_basis")
         if (
