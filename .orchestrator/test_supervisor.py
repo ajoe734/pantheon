@@ -8367,7 +8367,7 @@ class DurableWorkerRecoveryTests(unittest.TestCase):
         state["queue"]["events"][event_id]["status"] = "started"
         state["workers"][str(worker["run_id"])] = worker
 
-    def _agora_review(self, *, authors=None, generation=54):
+    def _agora_review(self, *, authors=None, generation=54, imported=None):
         """Rebuild the #8850 author distribution in a separate local Git database."""
         self._add_agent("claude2", "Claude2")
         self._add_agent("antigravity", "Antigravity")
@@ -8383,7 +8383,8 @@ class DurableWorkerRecoveryTests(unittest.TestCase):
             ).stdout.strip()
 
         def commit(agent, task=task_id):
-            git("commit", "--allow-empty", "-qm",
+            attribution = ["--author", imported] if imported and agent == "Codex2" else []
+            git("commit", "--allow-empty", *attribution, "-qm",
                 f"{task}: edit\n\nLLM-Agent: {agent}\nTask-ID: {task}\nReviewer: Claude2")
             return git("rev-parse", "HEAD")
 
@@ -8415,6 +8416,44 @@ class DurableWorkerRecoveryTests(unittest.TestCase):
             self.config, state, supervisor.load_status(self.config),
             supervisor.queue_events(state), live_total=0,
         )
+
+    def _imported_review(self, generation=1):
+        # #9459 retained the author of 90060b4cac on import e7c40b8975.
+        task, _ = self._agora_review(
+            authors=["Codex2"], generation=generation,
+            imported="Antigravity <antigravity-agent@pantheon.local>")
+        task["owner"] = "Codex2"
+        self.status["handoffs"][0]["from"] = "Codex2"
+        self.config["coordination"]["repositories"]["pantheon"]["default_branch"] = "dev"
+        self._add_agent("antigravity2", "Antigravity2")
+        self._add_agent("copilot", "Copilot")
+        self.config["worker_reassignment"]["reviewer_fallbacks"] = {
+            "Claude2": ["Antigravity", "Antigravity2", "Copilot"]}
+        supervisor.write_status(self.config, self.status, source="imported-source")
+        state = self._state()
+        account = supervisor.agent_account_id(self.config, "claude2")
+        state["delivery_health"]["accounts"][account] = dict(
+            state="retry_after", reason_kind="quota_terminal", retry_at="2999-01-01T00:00:00Z")
+        return task, state
+
+    def test_imported_source_authors(self):
+        task, _ = self._imported_review()
+        self.assertEqual(supervisor._task_source_authors(self.config, task, task["delivery_binding"]),
+                         {"Antigravity", "Codex2"})
+
+    def test_imported_source_reassignment_and_restart(self):
+        task, state = self._imported_review()
+        with mock.patch.object(supervisor, "sync_status_pipeline", side_effect=self._drain_status_outbox):
+            self.assertTrue(supervisor.reconcile_unavailable_assignments(self.config, state))
+            self.assertFalse(supervisor.reconcile_unavailable_assignments(self.config, state))
+        current = supervisor.load_status(self.config)["tasks"][0]
+        self.assertEqual(current["reviewer"], "Copilot")
+        self.assertEqual(current["delivery_binding"], task["delivery_binding"])
+        plan = self._review_plan(state)
+        self.assertEqual([e["target_agent"] for e in plan["events"]], ["Copilot"])
+        self.assertTrue(supervisor.reserve_dispatch_plan(self.config, state, plan))
+        self.assertFalse(supervisor.reserve_dispatch_plan(self.config, state, plan))
+        self.assertEqual(self._review_plan(json.loads(json.dumps(state)))["events"], [])
 
     def test_reviewer_authored_head_holds_then_only_operator_replacement_dispatches(self):
         task, commits = self._agora_review()
