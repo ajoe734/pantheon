@@ -7993,3 +7993,105 @@ def test_round26_account_journal_is_bounded_and_idempotent():
     for n in range(50):
         prs._journal_account_read(same, "b", f"2026-12-08T06:{n:02d}:00Z", 1, 7, 100000.0, 93500.0)
     assert len(same[prs.ACCOUNT_JOURNAL_KEY]["b"]) == 2
+
+
+_R27_HELD = [{"symbol": "2330", "quantity": 100, "average_price": 500.0}]
+_R27_NOT_EQUITY = {
+    "held": (50000.0, _R27_HELD),
+    "held_all_cash_spent": (0.0, _R27_HELD),
+    "flat_zero": (0.0, []),
+    "flat_negative": (-3000.0, []),
+}
+
+
+@pytest.mark.parametrize("order", [(0, 1), (1, 0)])
+@pytest.mark.parametrize("carrier", ["snapshot", "heartbeat"])
+@pytest.mark.parametrize("name", sorted(_R27_NOT_EQUITY))
+def test_round27_cash_that_is_not_equity_refuses_the_day(tmp_path, monkeypatch, name, carrier, order):
+    """R27 findings 1 and 2: held positions or non-positive cash measure nothing, in every order."""
+    cash, positions = _R27_NOT_EQUITY[name]
+    days = _trading_days_from(date(2026, 12, 8), 20)
+    rt = f"rt-r27f12-{name}-{carrier}-{order[0]}"
+    other = _r23_read(rt, days[0], "07", cash, "b", 2, 11)
+    other["metadata"]["account_facts"].update(positions=positions, realized_pnl=0.0)
+    if carrier == "heartbeat":
+        heartbeat = _r22_heartbeat(other)
+        heartbeat["metadata"]["risk_policy_facts"] = other["metadata"]["risk_policy_facts"]
+        other = heartbeat
+    pair = [_r23_read(rt, days[0], "06", 100000.0, "a", 1, 10), other]
+    seq = [*[pair[i] for i in order], *_r23_tail(rt, days, 1, 3)]
+    fresh = _r23_assert_parity(tmp_path, monkeypatch, seq, rt, pair, days[-1])
+    assert fresh.get("pool_risk_snapshot_error") is None
+    row = _r18_row(fresh, days[0])
+    assert (row["equity"], row["drawdown_utilisation"]) == (100000.0, None)
+    assert row["drawdown_limit"] == 0.05  # the policy evidence is independent of the measurement
+    assert _r18_row(fresh, days[1])["drawdown_utilisation"] == 0.0
+
+
+_R27_SOURCES = {
+    # (day of December, hour, cash, fill_count, revision) after d0, then where the tail starts
+    "equal_amount_source": ([(10, "06", 100000.0, 1, None), (10, "08", 93500.0, 1, 11),
+                             (9, "04", 100000.0, 1, 12)], 3),
+    "preclose_source_carried": ([(9, "04", 93500.0, 2, 9), (10, "06", 96000.0, 1, 11),
+                                 (11, "08", 93500.0, 1, 11)], None),
+    "refused_close_keeps_prior": ([(10, "08", 100000.0, 2, 12), (9, "06", 93500.0, 1, 9)], 3),
+}
+
+
+@pytest.mark.parametrize("name,order", [
+    (name, order)
+    for name, (reads, _) in sorted(_R27_SOURCES.items())
+    for order in itertools.permutations(range(len(reads)))
+])
+def test_round27_source_and_refusal_match_in_every_order(tmp_path, monkeypatch, name, order):
+    """R27 findings 3 and 4: the source of a reading and a refused close do not depend on the path."""
+    reads, tail = _R27_SOURCES[name]
+    days = _trading_days_from(date(2026, 12, 8), 21 if name == "equal_amount_source" else 20)
+    rt = f"rt-r27f34-{name}-{''.join(map(str, order))}"
+    middle = [
+        _r23_read(rt, date(2026, 12, day), hour, cash, f"m{i}", fills, revision)
+        for i, (day, hour, cash, fills, revision) in enumerate(reads)
+    ]
+    seq = [_r23_read(rt, days[0], "06", 100000.0, "d0", 1, 10), *[middle[i] for i in order]]
+    if tail is not None:
+        seq += _r23_tail(rt, days, tail, max(r[3] for r in reads))
+    if tail is not None:
+        fresh = _r23_assert_parity(tmp_path, monkeypatch, seq, rt, middle, days[-1])
+        assert _r15_health(fresh)["status"] != "unknown"
+        return
+    # Under 20 rows the day probe is still warming up, so compare what is served.
+    fresh = _r12_fresh(tmp_path, seq, rt)
+    path, upgraded = _r12_upgrade_twice(tmp_path, seq, rt)
+    for served in (upgraded, _r21_redeliver(path, rt, middle)):
+        assert _r13_measurements(served) == _r13_measurements(fresh)
+        assert _r15_health(served) == _r15_health(fresh)
+    assert _r18_row(fresh, date(2026, 12, 11))["drawdown_utilisation"] is None
+
+
+def test_round27_one_failing_pool_does_not_stop_the_others(tmp_path, monkeypatch):
+    """R27 finding 2: a replay that raises for one pool leaves the next pool backfilled."""
+    days = _trading_days_from(date(2026, 12, 8), 2)
+    runtimes = ["rt-r27iso-a", "rt-r27iso-b"]
+    events = {rt: [_r12_idle(rt, i, d) for i, d in enumerate(days)] for rt in runtimes}
+    path = tmp_path / "iso.json"
+    _write_real_b9495a9d_summary(path, [*events[runtimes[0]], *events[runtimes[1]]])
+    real = prs.record_replayed_ladder_events
+    seen = []
+
+    def flaky(current, replayed, **kwargs):
+        seen.append(current["runtime_id"])
+        if len(seen) == 1:
+            raise ZeroDivisionError
+        return real(current, replayed, **kwargs)
+
+    monkeypatch.setattr(prs, "record_replayed_ladder_events", flaky)
+    store = RuntimeSummaryProjectionStore(path=str(path))
+    reader_events = {rt: _r8_reader_events(evs) for rt, evs in events.items()}
+    for rt in runtimes:
+        store.backfill_pool_risk_ladder_history(
+            _r8_reader(reader_events[rt]), binding_store=_r8_catalog(rt, reader_events[rt]),
+            expected_event_inventory=lambda rt=rt, **_k: {
+                e["event_id"]: e["binding_id"] for e in reader_events[rt]},
+        )
+    store.close()
+    assert len(set(seen)) == 2

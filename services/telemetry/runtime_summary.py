@@ -3225,15 +3225,21 @@ class RuntimeSummaryProjectionStore:
                 if verified_complete and not effective_verified:
                     mode = "retained_only"
                 updated = _clone_json_value(live)
-                _pool_risk_snapshot.record_replayed_ladder_events(
-                    updated,
-                    replay_events,
-                    verified_complete=effective_verified,
-                    verified_binding_ids=binding_ids if effective_verified else (),
-                    binding_order=binding_ids,
-                    binding_effective_days=binding_effective_days,
-                    binding_effective_ats=binding_effective_ats,
-                )
+                try:
+                    _pool_risk_snapshot.record_replayed_ladder_events(
+                        updated,
+                        replay_events,
+                        verified_complete=effective_verified,
+                        verified_binding_ids=binding_ids if effective_verified else (),
+                        binding_order=binding_ids,
+                        binding_effective_days=binding_effective_days,
+                        binding_effective_ats=binding_effective_ats,
+                    )
+                except Exception as exc:  # noqa: BLE001 - one pool never stops the others' backfill
+                    log.warning("pool risk ladder replay failed for %s: %s", runtime_id, exc)
+                    updated = _clone_json_value(live)
+                    updated["pool_risk_snapshot_error"] = type(exc).__name__
+                    mode = "incomplete"
                 if effective_verified and _pool_risk_snapshot._is_summary_pre_upgrade_unverified(
                     updated, live_pool
                 ):
