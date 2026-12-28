@@ -3121,17 +3121,16 @@ def _unbounded_counters(facts: Any) -> bool:
 
 
 def _cash_is_not_equity(facts: Any) -> bool:
-    """True for a read whose cash is not the account's equity: positions held or unlisted, or cash not positive."""
+    """True unless the read proves a flat book with positive cash: its cash is not the account's equity."""
     if not isinstance(facts, Mapping):
         return False
     cash, positions = _finite(facts.get("cash")), facts.get("positions")
     if cash is None:
         return False
-    if isinstance(positions, list):
-        return cash <= 0 or any(
-            not isinstance(p, Mapping) or _finite(p.get("quantity")) != 0.0 for p in positions
-        )
-    return cash <= 0 or bool(facts.get("unavailable_reason"))
+    return (
+        cash <= 0 or bool(facts.get("unavailable_reason")) or not isinstance(positions, list)
+        or any(not isinstance(p, Mapping) or _finite(p.get("quantity")) != 0.0 for p in positions)
+    )
 
 
 def _bounded_book(book: Any) -> Optional[Mapping[str, Any]]:
@@ -3443,7 +3442,12 @@ def _judge_stored_measurement(
         explained = rewrites_explained
         superseded = stored in closing or stored in (plan["stale_closes"].get((bid, day_iso)) or ())
         # With no adopted read of its own, a day's refused read is only what the legacy writer left.
-        superseded = superseded or ((bid, day_iso) in plan["carried_days"] and stored in (reads.get((bid, day_iso)) or ()))
+        # A legacy writer may also have kept a refused read of an earlier day since the adopted one.
+        if (bid, day_iso) in plan["carried_days"]:
+            since = max((d for d in acc_days if d < day_iso and (bid, d) not in plan["carried_days"]), default=day_iso)
+            superseded = superseded or any(
+                stored in pairs for (b, d), pairs in reads.items() if b == bid and since <= d <= day_iso
+            )
     else:  # carried forward: only a read that could have closed the source day can have been kept
         explained = rewrites_explained and (bid, source) not in doubted_days
         superseded = any(stored in (plan[k].get((bid, source)) or ()) for k in ("close_reads", "stale_closes"))
@@ -5483,7 +5487,13 @@ def _journal_winner(reads: Sequence[Sequence[Any]]) -> Optional[Sequence[Any]]:
     A pure function of the set of reads, so delivery order and redelivery cannot change it: a read
     behind the fill count or revision of an earlier one is refused, otherwise the latest one wins.
     """
-    winner, top = None, None
+    accepted = _journal_accepted(reads)
+    return accepted[-1] if accepted else None
+
+
+def _journal_accepted(reads: Sequence[Sequence[Any]]) -> list[Sequence[Any]]:
+    """The reads the ledger's order accepts, in observation order."""
+    accepted, top = [], None
     for read in sorted(reads, key=lambda r: (_parse(r[0]), r[1], -1 if r[2] is None else r[2])):
         fills, revision = read[1], read[2]
         if top is not None and (
@@ -5495,8 +5505,8 @@ def _journal_winner(reads: Sequence[Sequence[Any]]) -> Optional[Sequence[Any]]:
             top = [fills, revision]
         elif revision is not None:
             top[1] = revision
-        winner = read
-    return winner
+        accepted.append(read)
+    return accepted
 
 
 def _journal_account_read(
@@ -5582,20 +5592,66 @@ def _journal_verdict(
     return None if winner is None or _ts_compare(at, winner[0]) == 1 else winner
 
 
+def _seed_refused_days(current: Mapping[str, Any], rows: list[dict[str, Any]], pool_str: str) -> None:
+    """Give every closed day whose reading is not an equity its row, so no path leaves it out of the window.
+
+    The row is seeded without amounts; the journal verdict fills and refuses it.
+    """
+    holidays = {date.fromisoformat(d) for d in current.get(HOLIDAYS_KEY) or []}
+    held = {
+        str(r.get("as_of") or "") for r in rows
+        if str(r.get("pool_id") or "").strip() == pool_str and int(r.get("_rank", 0)) >= 1
+    }
+    for bid, reads in sorted((current.get(ACCOUNT_JOURNAL_KEY) or {}).items()):
+        closed = {_taipei_day_after_close(r[0]) for r in reads}
+        for day in sorted(d for d in closed if d is not None and is_trading_day(d, holidays)):
+            day_iso = day.isoformat()
+            winner = _journal_winner([r for r in reads if _read_day(r) <= day_iso])
+            if day_iso in held or winner is None or winner[4] is not None:
+                continue
+            policy, _, observed = _idle_policy_facts(current, day, rows=rows, pool_id=pool_str)
+            row, _ = build_idle_base(
+                day=day, valuation={},
+                metadata={} if policy is None else {"risk_policy_facts": policy},
+                pool_id=pool_str, binding=current.get("persona_capital_binding_id"), holidays=holidays,
+                never_filled=False,
+                calendar_basis="governed_calendar_evidence" if holidays else "weekday_default_no_evidence",
+            )
+            if row is None:
+                continue
+            row.update({"_rank": 1, "revision": 1, "_runtime_binding_id": bid, _NON_EQUITY_REFUSAL: True})
+            if observed is not None:
+                row["_policy_observed_at"] = observed
+            rows[:] = [
+                r for r in rows
+                if str(r.get("pool_id") or "").strip() != pool_str or r.get("as_of") != day_iso
+            ] + [row]
+            held.add(day_iso)
+
+
 def _apply_account_journal(current: dict[str, Any], rows: Sequence[dict[str, Any]], pool_str: str) -> list[str]:
     """Show the journal's verdict on every proven ledger row and on ``ACCOUNT_KEY``; return changed days."""
     journal = current.get(ACCOUNT_JOURNAL_KEY) or {}
     cur_binding = str(_current_runtime_binding_id(current) or "")
     changed: list[str] = []
+    _seed_refused_days(current, rows, pool_str)
     for row in rows:
+        basis = row.get("equity_basis")
         if (
             str(row.get("pool_id") or "").strip() != pool_str
             or int(row.get("_rank", 0)) != 1
-            or row.get("equity_basis") != "flat_cash_ledger"
+            or basis not in ("flat_cash_ledger", "flat_never_filled_initial_cash")
         ):
             continue
         day_iso = str(row.get("as_of") or "")
         reads = journal.get(str(row.get("_runtime_binding_id") or cur_binding)) or []
+        if basis == "flat_never_filled_initial_cash":
+            winner = _journal_winner([r for r in reads if _read_day(r) <= day_iso])
+            if winner is None or winner[1] <= 0:
+                continue
+            # The ledger had filled by this day, so the initial cash is not evidence of it.
+            row["equity_basis"] = "flat_cash_ledger"
+            changed.append(day_iso)
         if row.get(_NON_EQUITY_REFUSAL):
             # The amounts shown were never this day's equity, so they do not compete with the journal.
             read = _journal_winner([r for r in reads if _read_day(r) <= day_iso])
@@ -5609,9 +5665,10 @@ def _apply_account_journal(current: dict[str, Any], rows: Sequence[dict[str, Any
         if read is not None and read[4] is None:
             # The ledger's reading of this day is not an equity: nothing measures the day.
             # Show the last equity the ledger had, never the cash of the reading that is not one.
-            last = _journal_winner([
-                r for r in reads if r[4] is not None and _read_day(r) <= day_iso
-            ])
+            last = next((
+                r for r in reversed(_journal_accepted([r for r in reads if _read_day(r) <= day_iso]))
+                if r[4] is not None
+            ), None)
             amounts = dict.fromkeys(("initial_cash", "cash", "equity"))
             if last is not None:
                 amounts = {"initial_cash": last[3], "cash": last[4], "equity": last[4]}
@@ -5627,7 +5684,24 @@ def _apply_account_journal(current: dict[str, Any], rows: Sequence[dict[str, Any
             row.pop("measurement_unverified", None)
             row.pop("_peak_equity_candidate", None)
             changed.append(day_iso)
-        if read is None or row.get("measurement_unverified"):
+        if row.get("measurement_unverified"):
+            # A day the ledger last read before its close stays refused, and shows that read's amounts
+            # in place of another journaled one. An amount the journal never saw stays shown.
+            if not any((r[3], r[4]) == _account_pair(row) for r in reads):
+                continue
+            read = _journal_winner([r for r in reads if _read_day(r) <= day_iso])
+            closed = None if read is None else _taipei_day_after_close(read[0])
+            if (
+                read is None or read[4] is None or _read_day(read) != day_iso
+                or (closed is not None and closed.isoformat() == day_iso)
+            ):
+                continue
+            high = max(
+                value for value in (_finite(row.get("_peak_equity_candidate")), _finite(row.get("equity")), read[4])
+                if value is not None
+            )
+            row["_peak_equity_candidate"] = high
+        if read is None:
             continue
         source = {"_measurement_observed_at": read[0], "_measurement_order": [read[1], read[2]]}
         if _account_pair(row) != (read[3], read[4]):
