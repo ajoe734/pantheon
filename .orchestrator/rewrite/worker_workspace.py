@@ -758,11 +758,7 @@ def _index_git(worktree: Path, *args: str, index: Path | None = None) -> str:
     return proc.stdout
 
 
-def _index_matches_single_parent(worktree_path: Path) -> bool:
-    commits = _index_git(worktree_path, "rev-list", "--parents", "-1", "HEAD").split()
-    if len(commits) != 2:
-        return False
-    _, parent = commits
+def _index_matches_parent(worktree_path: Path, parent: str) -> bool:
     # Include modes, stage and flags. A clean-looking diff alone misses
     # assume-unchanged, skip-worktree and intent-to-add entries.
     # --format quotes non-ASCII paths even with -z. Parse Git's raw records.
@@ -783,30 +779,35 @@ def _staged_index_split_paths_matching_head(worktree_path: Path, *, locked: bool
         return []
     paths = changes[1::2]
     staged = set()
+    blobs = {}
     for fields, path in zip(changes[::2], paths):
-        _, mode, _, oid, code = fields.split()
+        _, mode, blob, oid, code = fields.split()
         if code not in {"M", "D"}:
             return []
+        blobs[path] = blob
         staged.add((path, mode, oid))
 
     changed = _index_git(worktree_path, "ls-files", "-mz", "--others", "--exclude-standard")
     unrelated = set(changed.split("\0")[:-1]) - set(paths)
     if any(locked or not path.startswith(_REUSABLE_DIRTY_PREFIXES) for path in unrelated):
         raise RuntimeError("index_split_unrelated_wip")
-    head = _index_git(worktree_path, "rev-parse", "HEAD").strip()
-    for path in paths:
+    head, *parents = _index_git(worktree_path, "rev-list", "--parents", "-1", "HEAD").split()
+    if locked and (len(parents) != 1 or not _index_matches_parent(worktree_path, parents[0])):
+        return []
+    for path, blob in blobs.items():
         candidate = worktree_path / path
         if first_symlink_component(candidate) is not None or not candidate.is_file():
             return []
-        blob = _index_git(worktree_path, "rev-parse", f"{head}:{path}")
-        if blob != _index_git(worktree_path, "hash-object", "--no-filters", "--", path):
+        if blob != _index_git(worktree_path, "hash-object", "--no-filters", "--", path).strip():
             return []
     if locked:
-        return paths if _index_matches_single_parent(worktree_path) else []
+        return paths
 
-    # An unlocked index can lag several commits or come from either merge
-    # parent. Never discard staged bytes seen only in the index, even when
-    # the working file has already been changed back to HEAD.
+    # Check either merge parent before walking older history. Never discard
+    # staged bytes seen only in the index, even if the working file matches HEAD.
+    for parent in parents:
+        if not _index_git(worktree_path, "diff", "--cached", "--name-only", parent, "--", *paths):
+            return paths
     history = _index_git(
         worktree_path, "log", "--format=", "--full-history", "-m", *raw, head, "--", *paths,
     ).split("\0")[:-1]

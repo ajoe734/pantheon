@@ -802,9 +802,9 @@ class ReviewIndexLockTests(unittest.TestCase):
             reason=self.module.REASON_REVIEW_READY, queue_event_id=self.event,
         )
 
-    def refused(self, reason):
+    def refused(self, reason, *, locked=True):
         before = self.index.read_bytes()
-        lock_stat = self.lock.lstat()
+        lock_stat = self.lock.lstat() if locked else None
         previous = dict(self.leases[self.task["id"]])
         ok, error, request = self.prepare()
         self.assertFalse(ok, error)
@@ -812,7 +812,10 @@ class ReviewIndexLockTests(unittest.TestCase):
         self.assertNotIn("workspace_path", request.metadata)
         self.assertEqual(self.leases[self.task["id"]], previous)
         self.assertEqual(self.index.read_bytes(), before)
-        self.assertEqual(self.lock.lstat().st_ino, lock_stat.st_ino)
+        if lock_stat:
+            self.assertEqual(self.lock.lstat().st_ino, lock_stat.st_ino)
+        else:
+            self.assertFalse(self.lock.exists())
 
     def test_review_recovers_once_after_repeated_refusals(self):
         with self.lock.open("rb"):
@@ -1038,14 +1041,18 @@ class ReviewIndexLockTests(unittest.TestCase):
 
     def test_git_probe_or_restore_failure_preserves_original_diagnostics(self):
         real = subprocess.run
-        for command in ("diff", "ls-files", "hash-object", "restore"):
-            def fail(args, **kwargs):
-                if args[:2] == ["git", command]:
-                    return subprocess.CompletedProcess(args, 128, "", "injected git error")
-                return real(args, **kwargs)
+        for locked in (True, False):
+            if not locked:
+                self.lock.unlink()
+            for command in ("diff", "ls-files", "hash-object", "restore"):
+                def fail(args, **kwargs):
+                    if args[:2] == ["git", command]:
+                        return subprocess.CompletedProcess(args, 128, "", "injected git error")
+                    return real(args, **kwargs)
 
-            with self.subTest(command=command), mock.patch.object(self.module.subprocess, "run", side_effect=fail):
-                self.refused(f"index_git_{command}_failed (128): injected git error")
+                reason = f"index_git_{command}_failed (128): injected git error"
+                with self.subTest(locked=locked, command=command), mock.patch.object(subprocess, "run", fail):
+                    self.refused(reason, locked=locked)
 
     def test_late_changes_after_archive_do_not_publish(self):
         original = self.module._archive_review_index
