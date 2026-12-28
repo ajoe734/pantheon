@@ -145,16 +145,12 @@
   {
    "finding": "3 a damaged receipted cache turned healthy after a price pull",
    "fix": "a receipted cache that no longer matches is cache_unverified until repaired; local reads only, rehashed only after file stats change",
-   "proof": [
-    "a_damaged_sealed_cache_stays_degraded_while_prices_flow"
-   ]
+   "proof": ["a_damaged_sealed_cache_stays_degraded_while_prices_flow"]
   },
   {
    "finding": "4 a dry run over rows stored before the lock existed created the lock file",
    "fix": "a dry run without a lock file plans without one; real deletes still lock",
-   "proof": [
-    "a_dry_run_over_rows_stored_before_the_lock_existed_writes_nothing"
-   ]
+   "proof": ["a_dry_run_over_rows_stored_before_the_lock_existed_writes_nothing"]
   }
  ],
  "verification_cb426ccbfc_fixes": {
@@ -245,9 +241,7 @@
     {
       "finding": "1 an unreadable, truncated or missing manifest moved a bundle's bytes to its fetch date, so a trade date passed its cap",
       "fix": "bytes and packing peak of a bundle whose dates cannot be proven count against every requested and known date; the bundle is kept",
-      "proof": [
-        "an_unprovable_bundle_date_never_opens_room_on_a_trade_date"
-      ]
+      "proof": ["an_unprovable_bundle_date_never_opens_room_on_a_trade_date"]
     },
     {
       "finding": "2 deferred queue files were listed with glob, so an unlistable root counted them as zero",
@@ -260,9 +254,7 @@
     {
       "finding": "3 a 429 with a login redirect persisted only the redirect, so a null retry_at plus a policy change unlocked early",
       "fix": "rate_limited is persisted with the pause; without pause or retry_at the state entry is corrupt and refuses requests",
-      "proof": [
-        "a_429_login_redirect_keeps_its_deadline_across_restart_and_policy_change"
-      ]
+      "proof": ["a_429_login_redirect_keeps_its_deadline_across_restart_and_policy_change"]
     }
   ],
   "verification_c3a49f864b_fixes": {
@@ -297,16 +289,12 @@
     {
       "finding": "2 a +08:00 string timestamp chose the Taipei date as bundle directory while verification uses the UTC date",
       "fix": "string and datetime run times are converted to UTC before the manifest, directory and index are written",
-      "proof": [
-        "an_offset_timestamp_publishes_on_its_utc_date_and_verifies"
-      ]
+      "proof": ["an_offset_timestamp_publishes_on_its_utc_date_and_verifies"]
     },
     {
       "finding": "3 same-day refusal was judged by started_at, so an earlier started_at sent requests again and cleared the refusal",
       "fix": "pauses and refusals are judged at the send time; a refusal dated on or after the send day blocks",
-      "proof": [
-        "a_refusal_blocks_by_the_day_a_request_would_be_sent"
-      ]
+      "proof": ["a_refusal_blocks_by_the_day_a_request_would_be_sent"]
     }
   ],
   "verification_03b1b7cf92_fixes": {
@@ -322,9 +310,7 @@
     {
       "finding": "1 a tick replayed for an earlier day replaced the later day's request quota, so the later day could send past 24",
       "fix": "a day earlier than the counted day cannot reserve a request; a turn of midnight still moves forward",
-      "proof": [
-        "a_tick_replayed_for_an_earlier_day_cannot_reset_a_later_days_quota"
-      ]
+      "proof": ["a_tick_replayed_for_an_earlier_day_cannot_reset_a_later_days_quota"]
     },
     {
       "finding": "2 an earlier day's tick replaced the later day's close-capture snapshot and reset its attempts",
@@ -338,9 +324,7 @@
     {
       "finding": "3 a price pause recorded after admission did not stop component requests",
       "fix": "under the host gate, before every send, the price pause is read without writing, in one state transaction with the quota reservation; the attempt is counted only when a first request is about to be sent",
-      "proof": [
-        "a_price_pause_recorded_mid_run_stops_every_later_request"
-      ]
+      "proof": ["a_price_pause_recorded_mid_run_stops_every_later_request"]
     }
   ],
   "deployment_risk_403_then_429_state": {
@@ -348,9 +332,7 @@
     "cause": "the collector on the frozen base writes paused with retry_at null for a 403 followed by a 429; this candidate refuses that entry (CollectorStateError), also after a policy change",
     "identify": "in collector-state.json, sources.<id> with paused true, a block_history entry starting http_429: and retry_at null",
     "handle": "with the source's timers stopped and the file backed up, set only that entry's retry_at to a UTC deadline no earlier than the provider's Retry-After if the logs hold it, else one chosen by the operator no earlier than the collector's default 429 wait from last_run_at; keep paused, paused_policy_hash and block_history. The 403 still needs a policy change. Do not delete the state file or the entry. This needs the parent card's install authority; nothing was changed on hosted",
-    "proof": [
-      "a_403_then_429_pause_without_a_deadline_refuses_until_one_is_set"
-    ]
+    "proof": ["a_403_then_429_pause_without_a_deadline_refuses_until_one_is_set"]
   },
   "verification_671ae8c9bf_fixes": {
     "results": [
@@ -365,9 +347,7 @@
     {
       "finding": "1 the first attempt was recorded after the reservation and its date check, so a write that crossed midnight sent a request counted on the earlier day",
       "fix": "the first attempt is recorded in the reservation's transaction and the send day is confirmed after it; a full new day sends nothing and the attempt is counted once",
-      "proof": [
-        "a_slow_first_attempt_record_cannot_carry_a_request_past_midnight_uncounted"
-      ]
+      "proof": ["a_slow_first_attempt_record_cannot_carry_a_request_past_midnight_uncounted"]
     },
     {
       "finding": "2 a price pause could be recorded between the first reservation and the first attempt's record",
@@ -380,9 +360,7 @@
     {
       "finding": "3 a replayed price tick of an earlier day sent requests again and moved the host status back",
       "fix": "the price close entry sends nothing for an uncaptured day older than the stored snapshot, like the components and post-close suspension entries",
-      "proof": [
-        "a_replayed_tick_of_an_earlier_day_keeps_the_price_cooldown_and_host_status"
-      ]
+      "proof": ["a_replayed_tick_of_an_earlier_day_keeps_the_price_cooldown_and_host_status"]
     }
   ],
   "verification_05c576a1a2_fixes": {
@@ -395,42 +373,10 @@
     "hosted": "Not run."
   },
   "review_findings_82430530cd": [
-    {
-      "finding": "1 a raw record lacking volume, symbol or response_sha256 passed both verifiers and was stored",
-      "fix": "both sides require the record fields and compare types and values",
-      "proof": [
-        "a_raw_record_lacking_a_field_is_refused_on_both_sides"
-      ]
-    },
-    {
-      "finding": "2 rows and the manifest were dated at the tick, before the responses arrived",
-      "fix": "rows are dated per response and the run is finished after the last one",
-      "proof": [
-        "rows_are_dated_when_their_response_arrived"
-      ]
-    },
-    {
-      "finding": "3 a busy components store stopped price delivery",
-      "fix": "the pull leaves components out, delivers prices and stores the components later",
-      "proof": [
-        "a_busy_components_store_does_not_hold_back_prices"
-      ]
-    },
-    {
-      "finding": "4 the collector cut the symbol list after removing TPEx, the Pantheon filter before",
-      "fix": "both cut the first 200 distinct entries, then keep TWSE",
-      "proof": [
-        "the_collector_and_the_pantheon_filter_cut_the_list_at_the_same_entry"
-      ]
-    }
+    {"finding": "1 a raw record lacking volume, symbol or response_sha256 passed both verifiers and was stored", "fix": "both sides require the record fields and compare types and values", "proof": ["a_raw_record_lacking_a_field_is_refused_on_both_sides"]},
+    {"finding": "2 rows and the manifest were dated at the tick, before the responses arrived", "fix": "rows are dated per response and the run is finished after the last one", "proof": ["rows_are_dated_when_their_response_arrived"]},
+    {"finding": "3 a busy components store stopped price delivery", "fix": "the pull leaves components out, delivers prices and stores the components later", "proof": ["a_busy_components_store_does_not_hold_back_prices"]},
+    {"finding": "4 the collector cut the symbol list after removing TPEx, the Pantheon filter before", "fix": "both cut the first 200 distinct entries, then keep TWSE", "proof": ["the_collector_and_the_pantheon_filter_cut_the_list_at_the_same_entry"]}
   ],
-  "verification_82430530cd_fixes": {
-    "results": [
-      "deploy/collector/tests: 857 passed, 8 skipped",
-      "services intraday_volume_basis, intraday_volume_bounds and acceptance/test_retention_dry_run.py: 448 passed",
-      "services intraday_volume_retention, intraday_reconcil* and acceptance/test_intraday_hosted*: 789 passed",
-      "the 14 new cases fail with the code of 82430530cd"
-    ],
-    "hosted": "Not run."
-  }
+  "verification_82430530cd_fixes": {"results": ["deploy/collector/tests: 857 passed, 8 skipped", "services intraday_volume_basis, intraday_volume_bounds and acceptance/test_retention_dry_run.py: 448 passed", "services intraday_volume_retention, intraday_reconcil* and acceptance/test_intraday_hosted*: 789 passed", "the 14 new cases fail with the code of 82430530cd"], "hosted": "Not run."}
 }
