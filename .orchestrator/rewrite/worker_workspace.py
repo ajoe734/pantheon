@@ -770,10 +770,14 @@ def _staged_index_split_paths_matching_head(worktree_path: Path) -> list[str]:
     head, parent = commits
     # Include modes, stage and flags. A clean-looking diff alone misses
     # assume-unchanged, skip-worktree and intent-to-add entries.
-    expected = _index_git(
-        worktree_path, "ls-tree", "-rz", "--format=H %(objectmode) %(objectname) 0%x09%(path)", parent,
-    )
-    if _index_git(worktree_path, "ls-files", "-v", "--stage", "-z") != expected:
+    # --format quotes non-ASCII paths even with -z. Parse Git's raw records.
+    tree = _index_git(worktree_path, "ls-tree", "-rz", parent)
+    expected = []
+    for entry in tree.split("\0")[:-1]:
+        fields, path = entry.split("\t", 1)
+        mode, _, oid = fields.split()
+        expected.append(f"H {mode} {oid} 0\t{path}\0")
+    if _index_git(worktree_path, "ls-files", "-v", "--stage", "-z") != "".join(expected):
         return []
     paths = changes[1::2]
     for path in paths:

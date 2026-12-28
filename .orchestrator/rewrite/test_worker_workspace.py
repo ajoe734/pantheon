@@ -710,6 +710,9 @@ class ReviewIndexLockTests(unittest.TestCase):
         self.root = Path(directory.name)
         self.repo, self.task, self.state, self.workspace = self.fixture._started_workspace(self.root)
         self.config = self.fixture.config
+        (self.workspace / "中文路徑").write_bytes(b"unchanged")
+        self.git("add", ".")
+        self.git("commit", "-m", "parent with Unicode path")
         self.source = self.workspace / "AI_COLLABORATION_GUIDE.md"
         self.source.write_bytes(b"candidate\n")
         (self.workspace / "new file").write_bytes(b"new\n")
@@ -783,6 +786,148 @@ class ReviewIndexLockTests(unittest.TestCase):
             self.assertTrue(ok, error)
             self.assertEqual(self.git("status", "--porcelain"), "")
         self.assertFalse((self.root / "archive").exists())
+
+
+    def test_process_outside_worktree_holding_lock_or_inside_checkout(self):
+        for cwd, code in (
+            (self.root, "held = open(sys.argv[1], 'ab')"),
+            (self.workspace, "held = None"),
+        ):
+            with self.subTest(cwd=cwd), subprocess.Popen(
+                [sys.executable, "-c", f"import sys; {code}; print('ready', flush=True); sys.stdin.read()",
+                 *([str(self.lock)] if cwd == self.root else [])],
+                cwd=cwd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True,
+            ) as child:
+                try:
+                    self.assertEqual(child.stdout.readline().strip(), "ready")
+                    self.refused("index_lock_in_use")
+                finally:
+                    child.communicate(timeout=5)
+
+    def test_unknown_process_visibility_is_not_absence(self):
+        real = Path.iterdir
+
+        def fail(path):
+            if path == Path("/proc"):
+                raise PermissionError("injected process scan failure")
+            return real(path)
+
+        with mock.patch.object(Path, "iterdir", fail):
+            self.refused("index_lock_process_view_unknown")
+
+    def test_nonempty_symlink_hardlink_and_in_progress_git(self):
+        self.lock.write_bytes(b"live index")
+        self.refused("index_lock_nonempty")
+        self.assertEqual(self.lock.read_bytes(), b"live index")
+        self.lock.unlink()
+        self.lock.symlink_to(self.source)
+        self.refused("index_unsafe_file")
+        self.lock.unlink()
+        self.lock.touch()
+        extra = self.root / "extra"
+        os.link(self.lock, extra)
+        self.refused("index_unsafe_file")
+        extra.unlink()
+        (self.index.parent / "MERGE_HEAD").write_text(self.head)
+        self.refused("index_lock_git_operation_in_progress")
+
+    def test_worker_or_unexpired_lease_excludes_review(self):
+        for record in (
+            {"status": "running"}, {"status": "completed", "pid": os.getpid()},
+            {"lease_expires_at": "2999-01-01T00:00:00Z"}, {"lease_expires_at": "unknown"},
+        ):
+            with self.subTest(record=record):
+                self.state["workers"]["busy"] = {"task_id": self.task["id"], **record}
+                self.refused("index_lock_active_lease")
+        self.state["workers"].clear()
+        self.leases["elsewhere"] = {"path": str(self.workspace)}
+        self.refused("index_lock_conflicting_lease")
+        self.leases.pop("elsewhere")
+        self.leases[self.task["id"]]["source_root"] = str(self.root)
+        self.refused("index_lock_lease_mismatch")
+
+    def test_unknown_or_wrong_delivery_never_unlocks(self):
+        for binding in (None, dict(self.task["delivery_binding"], head_sha=self.git("rev-parse", "HEAD^"))):
+            self.fixture._seed_status(self.config, dict(self.task, delivery_binding=binding))
+            self.refused("index_lock_review_binding_mismatch")
+
+    def test_real_staged_content_even_with_matching_worktree_is_preserved(self):
+        self.lock.unlink()
+        self.source.write_bytes(b"actual staged WIP\n")
+        self.git("add", self.source.name)
+        self.source.write_bytes(b"candidate\n")
+        self.lock.touch()
+        self.refused("index_lock_not_parent_split")
+        self.lock.unlink()
+        ok, error, _ = self.prepare()
+        self.assertFalse(ok)
+        self.assertIn("skipped_dirty_worktree", error)
+        self.assertEqual(self.git("show", ":" + self.source.name), "actual staged WIP")
+
+    def test_unrelated_tracked_and_untracked_wip_blocks_before_publication(self):
+        for path in (self.workspace / ".gitignore", self.workspace / "draft"):
+            before = path.read_bytes() if path.exists() else None
+            path.write_bytes(b"real WIP\n")
+            self.refused("index_lock_worktree_changed")
+            self.assertEqual(path.read_bytes(), b"real WIP\n")
+            if before is None:
+                path.unlink()
+            else:
+                path.write_bytes(before)
+        self.assertFalse((self.root / "archive").exists())
+
+    def test_git_probe_or_restore_failure_preserves_original_diagnostics(self):
+        real = subprocess.run
+        for command in ("diff", "ls-files", "hash-object", "restore"):
+            def fail(args, **kwargs):
+                if args[:2] == ["git", command]:
+                    return subprocess.CompletedProcess(args, 128, "", "injected git error")
+                return real(args, **kwargs)
+
+            with self.subTest(command=command), mock.patch.object(self.module.subprocess, "run", side_effect=fail):
+                self.refused(f"index_git_{command}_failed (128): injected git error")
+
+    def test_late_changes_after_archive_do_not_publish(self):
+        original = self.module._archive_review_index
+        for change in ("worker", "lease", "worktree", "authority", "lock", "index", "head"):
+            def race(*args):
+                archive = original(*args)
+                if change == "worker":
+                    self.state["workers"]["late"] = {"task_id": self.task["id"], "status": "running"}
+                elif change == "lease":
+                    self.leases[self.task["id"]]["last_queue_event_id"] = "late"
+                elif change == "worktree":
+                    self.source.write_bytes(b"late edit")
+                elif change == "authority":
+                    self.fixture._seed_status(self.config, dict(self.task, status="in_progress"))
+                elif change == "head":
+                    self.git("update-ref", "HEAD", "HEAD^")
+                else:
+                    path = self.lock if change == "lock" else self.index
+                    replacement = self.root / "replacement"
+                    replacement.write_bytes(path.read_bytes())
+                    replacement.replace(path)
+                    self.replaced = path.lstat().st_ino
+                return archive
+
+            with self.subTest(change=change), mock.patch.object(self.module, "_archive_review_index", race):
+                ok, error, request = self.prepare()
+                self.assertFalse(ok, error)
+                self.assertIn("index_lock_", error)
+                self.assertNotIn("workspace_path", request.metadata)
+                self.assertEqual(self.index.read_bytes(), self.original)
+                self.assertEqual(self.lock.read_bytes(), b"")
+                if change in {"lock", "index"}:
+                    path = self.lock if change == "lock" else self.index
+                    self.assertEqual(path.lstat().st_ino, self.replaced)
+                if change == "head":
+                    self.assertNotEqual(self.git("rev-parse", "HEAD"), self.head)
+                if change == "worktree":
+                    self.assertEqual(self.source.read_bytes(), b"late edit")
+                self.state["workers"].clear()
+                self.leases[self.task["id"]]["last_queue_event_id"] = "evt-lost-1"
+                self.source.write_bytes(b"candidate\n")
+                self.fixture._seed_status(self.config, self.task)
 
 
 class RecoveryWorktreeCleanRetryTests(unittest.TestCase):
