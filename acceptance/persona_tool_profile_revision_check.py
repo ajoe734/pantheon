@@ -37,7 +37,7 @@ def _mapping(value: Any) -> Mapping[str, Any]:
     return value if isinstance(value, Mapping) else {}
 
 
-def _mcp_readback(tool, decision_id, scope, revision, daily, gateway):
+def _mcp_readback(tool, decision_id, scope, revision, daily, gateway, delta):
     """Compare four independent reads with the running Broker's requirements.
 
     A GET can disprove callability. A match still needs a session snapshot.
@@ -79,8 +79,8 @@ def _mcp_readback(tool, decision_id, scope, revision, daily, gateway):
     }
     # Bound pins have an identity and expiry, scopes live in the current grant.
     layers["snapshot"] = _mapping(_mapping(daily.get("tool_pins")).get(tool))
-    if tool in _mapping(_mapping(revision.get("approved_delta")).get("tool_pins")):
-        layers["approved_delta"] = _mapping(revision["approved_delta"]["tool_pins"][tool])
+    # Check the selected decision's delta even when a later revision is active.
+    layers["approved_delta"] = _mapping(_mapping(delta.get("tool_pins")).get(tool))
     for source, pin in layers.items():
         if not pin:
             reasons.append(f"{source}:grant_missing")
@@ -142,6 +142,7 @@ def verify_profile_revision_readback(
         return report
     if profile_state.get("tenant_id") != tenant_id or profile_state.get("persona_id") != persona_id:
         failures.append("tool_profile_scope_mismatch")
+        return report
     active_rev_id = str(profile_state.get("active_revision") or "").strip()
     report["active_revision"] = active_rev_id or None
     report["pending_revision"] = profile_state.get("pending_revision")
@@ -178,6 +179,9 @@ def verify_profile_revision_readback(
     except Exception as exc:
         failures.append(f"action_capability_read_failed:{type(exc).__name__}")
         return report
+    if action_cap.get("tenant_id", tenant_id) != tenant_id or action_cap.get("persona_id", persona_id) != persona_id:
+        failures.append("action_capability_scope_mismatch")
+        return report
     report["snapshot_id"] = action_cap.get("snapshot_id")
     if str(action_cap.get("active_profile_revision") or "") != active_rev_id:
         failures.append("action_capability_revision_mismatch")
@@ -203,6 +207,9 @@ def verify_profile_revision_readback(
                 failures.append("gateway_profile_missing")
     gw_allow: set[str] = set()
     if gateway_profile is not None:
+        if gateway_profile.get("tenant_id", tenant_id) != tenant_id or gateway_profile.get("agent_id", persona_id) != persona_id:
+            failures.append("gateway_profile_scope_mismatch")
+            return report
         tools = gateway_profile.get("tools") if isinstance(gateway_profile.get("tools"), Mapping) else {}
         gw_allow = {str(t) for t in (tools.get("allow") or [])}
         if str(gateway_profile.get("profile_revision") or "") != active_rev_id:
@@ -248,6 +255,8 @@ def verify_profile_revision_readback(
                              ("target_type", "tool_capability_request", "governance_target_type_mismatch")):
         if gov.get(key) != want:
             failures.append(label)
+    if gov.get("tenant_id") != tenant_id or gov.get("persona_id") != persona_id:
+        return report
     if request_id and gov.get("target_id") != request_id:
         failures.append("governance_target_id_mismatch")
     if binding.get("content_digest") and gov.get("proposal_content_digest") != binding.get("content_digest"):
@@ -288,7 +297,7 @@ def verify_profile_revision_readback(
         candidates.update(name for name, pin in _mapping(active_rev.get("active_grants")).items()
                           if _mapping(pin).get("governance_decision_id") == decision_id)
         for tool in sorted(candidates.intersection(MCP_TOOL_SERVERS)):
-            check = _mcp_readback(tool, decision_id, scope, active_rev, action_cap, gateway_profile or {})
+            check = _mcp_readback(tool, decision_id, scope, active_rev, action_cap, gateway_profile or {}, delta)
             report["mcp_tools"][tool] = check
             failures.extend(f"{tool}:{reason}" for reason in check["reasons"])
     report["passed"] = not failures

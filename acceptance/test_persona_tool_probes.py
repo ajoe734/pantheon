@@ -614,6 +614,7 @@ def _market_contract_fixture(rev, daily, gov, digest=CURRENT, scope="market_dail
     gov["metadata"] = {"grant_scope": {**grant, "granted_tools": [MARKET]}}
     pin = {**grant, "governance_decision_id": D, "expires_at": "2099-01-01T00:00:00Z"}
     rev["active_grants"] = {MARKET: dict(pin)}
+    rev["approved_delta"]["tool_pins"] = {MARKET: dict(pin)}
     daily.update(executable=True, active_grants={MARKET: dict(pin)}, tool_pins={
         MARKET: {**identity, "governance_decision_id": D, "expires_at": pin["expires_at"]}})
     return {"pantheon_tool_grants": {MARKET: dict(pin)}, "mcp_contracts": {MARKET: {
@@ -624,15 +625,17 @@ def _market_contract_fixture(rev, daily, gov, digest=CURRENT, scope="market_dail
 @pytest.mark.parametrize("digest,scope,expected", [
     (STALE, "governed_market_bars", ["schema_digest_mismatch", "data_entitlement_denied"]),
     (CURRENT, "governed_market_bars", ["data_entitlement_denied"]),
+    (STALE, "market_daily", ["schema_digest_mismatch"]),
     (CURRENT, "market_daily", []),
 ])
 def test_profile_success_does_not_certify_invocation(digest, scope, expected):
     rev = {"state": "effective", "revision_id": "r2", "allowed_tools": [MARKET],
            "grant_binding": {"decision_id": D}, "approved_delta": {"added_tools": [MARKET]}}
-    daily = {"active_profile_revision": "r2", "effective_tools": [MARKET]}
+    daily = {"tenant_id": T, "persona_id": P, "snapshot_id": "snap", "active_profile_revision": "r2",
+             "effective_tools": [MARKET]}
     gov = {"decision_id": D, "tenant_id": T, "persona_id": P, "target_type": "tool_capability_request",
            "decision_state": "decided", "decision": "approved"}
-    profile = {"profile_revision": "r2", "tools": {"allow": [MARKET]},
+    profile = {"tenant_id": T, "agent_id": P, "profile_revision": "r2", "tools": {"allow": [MARKET]},
                **_market_contract_fixture(rev, daily, gov, digest, scope)}
 
     def verify():
@@ -647,16 +650,36 @@ def test_profile_success_does_not_certify_invocation(digest, scope, expected):
     assert report["profile_readback_passed"] and report["passed"] == (not expected)
     check = report["mcp_tools"][MARKET]
     assert check["invocable"] is (False if expected else None)
-    assert {r.split(":")[-1] for r in check["reasons"]} == set(expected)
-    if not expected:
-        assert check["invocation_status"] == "session_unverified"
-        for pin in (daily["active_grants"][MARKET], profile["pantheon_tool_grants"][MARKET],
-                    rev["active_grants"][MARKET], gov["metadata"]["grant_scope"]):
-            pin["schema_digest"] = STALE
-            assert not verify()["passed"]
-            pin["schema_digest"] = CURRENT
-        saved = daily.pop("tool_pins")
-        assert "snapshot:grant_missing" in verify()["mcp_tools"][MARKET]["reasons"]
-        daily["tool_pins"] = saved
-        del profile["mcp_contracts"]
-        assert "broker_contract_unavailable" in verify()["mcp_tools"][MARKET]["reasons"]
+    assert check["contract_matches"] == (not expected)
+    assert check["invocation_status"] == ("unavailable" if expected else "session_unverified")
+    pins = {
+        "governance": gov["metadata"]["grant_scope"],
+        "revision": rev["active_grants"][MARKET],
+        "daily": daily["active_grants"][MARKET],
+        "gateway": profile["pantheon_tool_grants"][MARKET],
+        "snapshot": daily["tool_pins"][MARKET],
+        "approved_delta": rev["approved_delta"]["tool_pins"][MARKET],
+    }
+    # The bound snapshot has identity and expiry only. Scope lives on the daily grant.
+    assert set(check["reasons"]) == {
+        f"{layer}:{reason}" for layer in pins for reason in expected
+        if layer != "snapshot" or reason != "data_entitlement_denied"
+    }
+    if expected:
+        return
+    for layer, pin in pins.items():
+        pin["schema_digest"] = STALE
+        assert verify()["failures"] == [f"{MARKET}:{layer}:schema_digest_mismatch"]
+        pin["schema_digest"] = CURRENT
+    for layer, source in (("snapshot", daily), ("approved_delta", rev["approved_delta"])):
+        saved = source.pop("tool_pins")
+        assert verify()["failures"] == [f"{MARKET}:{layer}:grant_missing"]
+        source["tool_pins"] = saved
+    for source, failure in ((daily, "action_capability_scope_mismatch"), (profile, "gateway_profile_scope_mismatch"),
+                            (gov, "governance_tenant_mismatch")):
+        source["tenant_id"] = "other-tenant"
+        denied = verify()
+        assert not denied["passed"] and denied["failures"] == [failure] and not denied["mcp_tools"]
+        source["tenant_id"] = T
+    del profile["mcp_contracts"]
+    assert "broker_contract_unavailable" in verify()["mcp_tools"][MARKET]["reasons"]
