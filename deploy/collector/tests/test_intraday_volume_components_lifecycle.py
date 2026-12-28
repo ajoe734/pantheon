@@ -41,6 +41,12 @@ def _no_sleep(monkeypatch):
     monkeypatch.setattr(time, "sleep", lambda _seconds: None)
 
 
+@pytest.fixture
+def frozen_clock(monkeypatch):
+    """No time passes inside a run, so a refusal is dated exactly at its tick."""
+    monkeypatch.setattr(time, "monotonic", lambda: 0.0)
+
+
 def at(clock: str, day: str = DAY) -> datetime:
     """A Taipei wall clock time."""
     return datetime.fromisoformat(f"{day}T{clock}:00+08:00").astimezone(timezone.utc)
@@ -389,6 +395,7 @@ def test_a_manual_run_cannot_take_the_daily_run_id(tmp_path, test_hasher):
     assert transport.calls == [] and bundle_dirs(host) == []
 
 
+@pytest.mark.usefixtures("frozen_clock")
 def test_ticks_while_paused_use_no_attempt_and_the_day_still_publishes(tmp_path, test_hasher):
     transport = transport_with()
     ok = transport._routes[component_url("intraday_odd", "2026-12-23")] if component_url(
@@ -483,6 +490,7 @@ def test_multiday_per_date_byte_cap_and_pack_peak_are_enforced(tmp_path, test_ha
     assert [p.name for p in bundle_dirs(host)] == ["volume-components-first"]
 
 
+@pytest.mark.usefixtures("frozen_clock")
 def test_manual_429_retry_after_pauses_scheduled_ticks_until_expiry(tmp_path, test_hasher):
     transport = transport_with()
     day2 = "2026-12-23"
@@ -1090,6 +1098,7 @@ def test_mixed_market_list_keeps_twse_only_and_caps_at_200_twse(tmp_path, test_h
     assert capped == [f"{3000 + n}" for n in range(200)]
 
 
+@pytest.mark.usefixtures("frozen_clock")
 def test_pure_429_pause_ignores_policy_hash_change_and_rejects_explicit_null_retry_at(
         tmp_path, test_hasher):
     from collector_stack.config import DEFAULT_POLICY_PATH, validate_collector_config
@@ -1158,6 +1167,7 @@ def test_pure_429_pause_ignores_policy_hash_change_and_rejects_explicit_null_ret
     assert len(good_transport.calls) == 4
 
 
+@pytest.mark.usefixtures("frozen_clock")
 def test_mixed_403_and_429_pause_requires_both_policy_change_and_retry_at(tmp_path, test_hasher):
     from collector_stack.config import DEFAULT_POLICY_PATH, validate_collector_config
     from collector_stack.runner import CollectorRunner
@@ -1516,6 +1526,7 @@ def test_collector_rejects_taipei_overflow_and_inverted_item_timestamps(tmp_path
     assert prune_res.removed == [] and bundle.is_dir()
 
 
+@pytest.mark.usefixtures("frozen_clock")
 def test_unfinished_manual_publish_recovers_on_same_id_and_scheduled_ticks_without_refetch_or_clearing_refusal(
     tmp_path, test_hasher, monkeypatch
 ):
@@ -2218,4 +2229,113 @@ def test_a_429_login_redirect_keeps_its_deadline_across_restart_and_policy_chang
             restarted.run_volume_components(
                 run_id="volume-components-again", dates=["2026-12-23"], symbols_filter=SYMBOLS,
                 started_at=at("18:00", "2026-12-23"), finished_at=at("18:00", "2026-12-23"))
+    assert len(transport.calls) == 1
+
+
+def _manual(runner, run_id: str, moment: datetime):
+    return runner.run_volume_components(run_id=run_id, dates=[DAY], symbols_filter=SYMBOLS,
+                                        started_at=moment, finished_at=moment)
+
+
+def test_a_day_that_turns_while_the_unit_is_persisted_is_charged_before_sending(tmp_path, test_hasher, monkeypatch):
+    host, transport, runner = setup(tmp_path, test_hasher)
+    origin, passed, sent = _clocked(monkeypatch, transport)
+    save = runner.state_store._save_all
+    delays = [3.0]
+
+    def slow_save(data):
+        save(data)
+        passed[0] += delays.pop() if delays else 0.0
+
+    monkeypatch.setattr(runner.state_store, "_save_all", slow_save)
+
+    def quota() -> dict:
+        return json.loads((host / "state" / "collector-state.json").read_text())["quotas"][KEY]
+
+    def manual(n: int) -> None:
+        _manual(make_runner(host, transport, test_hasher) if n else runner,
+                f"volume-components-manual-{n}", origin + timedelta(seconds=passed[0]))
+
+    manual(0)
+    assert sent == ["2026-12-23"] * 4 and quota() == {"2026-12-23": 4}
+
+    good = json.dumps(report_payload(CATEGORIES[0]), ensure_ascii=False)
+    transport.register(component_url(CATEGORIES[0]), "broken", http_status=500)
+    time.sleep(120)
+    with pytest.raises(ValueError, match="HTTP 200"):
+        manual(1)
+    transport.register(component_url(CATEGORIES[0]), good)
+    for n in range(2, 6):
+        time.sleep(120)
+        manual(n)
+    time.sleep(120)
+    with pytest.raises(VolumeComponentsCapacityError, match="request cap"):
+        manual(6)
+    assert sent.count("2026-12-23") == 21 and quota() == {"2026-12-23": 21}
+
+
+def _fake_wall_clock(monkeypatch, origin: datetime, passed: list[float]) -> None:
+    class Clock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return cls.fromisoformat((origin + timedelta(seconds=passed[0])).isoformat())
+
+    monkeypatch.setattr(runner_module, "datetime", Clock)
+    monkeypatch.setattr("collector_stack.bundle.datetime", Clock)
+
+
+def test_a_manual_run_without_times_stays_ordered_across_a_lock_wait(tmp_path, test_hasher, monkeypatch):
+    host, transport, runner = setup(tmp_path, test_hasher)
+    passed = [0.0]
+    monkeypatch.setattr(time, "monotonic", lambda: passed[0])
+    _fake_wall_clock(monkeypatch, at("23:59") + timedelta(seconds=59), passed)
+    lock = runner_module._volume_components_lock
+
+    def slow_lock(root):
+        passed[0] += 1.05
+        return lock(root)
+
+    monkeypatch.setattr(runner_module, "_volume_components_lock", slow_lock)
+    outcome = runner.run_volume_components(run_id="volume-components-manual", dates=[DAY], symbols_filter=SYMBOLS)
+    manifest = outcome.bundle.manifest
+    assert manifest["started_at"] == manifest["finished_at"] == "2026-12-22T15:59:59Z"
+    runner_module.verify_component_bundle_directory(outcome.bundle.bundle_dir)
+    assert index(host) == ["volume-components-manual"]
+
+
+def test_inverted_manual_times_are_refused_before_any_request(tmp_path, test_hasher):
+    host, transport, runner = setup(tmp_path, test_hasher)
+    with pytest.raises(CollectorConfigError, match="earlier than started_at"):
+        runner.run_volume_components(run_id="volume-components-manual", dates=[DAY], symbols_filter=SYMBOLS,
+                                     started_at=at("18:01"), finished_at=at("18:00"))
+    assert transport.calls == [] and bundle_dirs(host) == []
+
+
+@pytest.mark.parametrize("http_status, headers", [(403, {}), (429, {"Retry-After": "172800"})])
+def test_a_refusal_just_after_midnight_keeps_its_day_and_full_deadline(
+        tmp_path, test_hasher, monkeypatch, http_status, headers):
+    transport = transport_with()
+    transport.register(component_url(CATEGORIES[0]), "denied", http_status=http_status, headers=headers)
+    host, _, runner = setup(tmp_path, test_hasher, transport)
+    passed = [0.0]
+    monkeypatch.setattr(time, "monotonic", lambda: passed[0])
+    request = transport.request
+
+    def slow_request(url, **kwargs):
+        passed[0] += 0.4
+        return request(url, **kwargs)
+
+    monkeypatch.setattr(transport, "request", slow_request)
+    with pytest.raises(FetchAccessBlockedError):
+        _manual(runner, "volume-components-manual", at("23:59") + timedelta(seconds=59.8))
+    saved = runner.state_store.peek_source_state(KEY)
+    assert saved.last_blocked_at == "2026-12-22T16:00:00.200000Z"
+
+    later = [at("18:00", "2026-12-23")]
+    if http_status == 429:
+        assert saved.retry_at == "2026-12-24T16:00:00.200000Z"
+        later.append(at("00:00", "2026-12-25"))
+    for moment in later:
+        with pytest.raises(runner_module.SourcePausedError):
+            _manual(make_runner(host, transport, test_hasher), "volume-components-again", moment)
     assert len(transport.calls) == 1

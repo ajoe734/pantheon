@@ -696,6 +696,7 @@ class CollectorRunner:
             raise CollectorConfigError(f"run_id {run_id!r} is reserved for the scheduled daily run")
         entered = time.monotonic()  # ``finished_at`` is stamped now; scans and requests come after it
         finished_at = finished_at or datetime.now(timezone.utc)  # unrounded: requests are dated from it
+        started_at = started_at or finished_at  # one time base: waiting for the lock cannot invert the two
         with _volume_components_lock(self.root_dir):
             return self._run_volume_components_locked(
                 run_id=run_id, dates=dates, symbols_filter=symbols_filter,
@@ -729,6 +730,8 @@ class CollectorRunner:
         validate_volume_component_run_id(run_id)
         started_iso = started_at if isinstance(started_at, str) else utc_iso(started_at)
         finished_iso = finished_at if isinstance(finished_at, str) else utc_iso(finished_at)
+        if _parse_manifest_utc(finished_iso, "finished_at") < _parse_manifest_utc(started_iso, "started_at"):
+            raise CollectorConfigError("volume components finished_at is earlier than started_at")
         policy = self.config.get_source(VOLUME_COMPONENTS_SOURCE)
         now = datetime.fromisoformat(started_iso.replace("Z", "+00:00"))
         # Read/validate state first (read-only) so corrupt collector-state.json fails closed before any disk or index write.
@@ -799,19 +802,28 @@ class CollectorRunner:
                     f"volume components of {day} are at the per date cap: "
                     f"bytes={stored.get(day, 0)} pack_peak={pack_peaks.get(day, 0)}")
         requests = len(days) * len(TWSE_VOLUME_COMPONENT_REPORTS)
-        sent_base = (finished_at if isinstance(finished_at, datetime) and finished_at.tzinfo
+        # Unrounded where the caller gave a datetime: a dropped fraction can date an event a day early.
+        sent_base = (finished_at if isinstance(finished_at, datetime)
                      else datetime.fromisoformat(finished_iso.replace("Z", "+00:00")))
+        if sent_base.tzinfo is None:
+            sent_base = sent_base.replace(tzinfo=timezone.utc)
         cap_reached = f"volume components are at today's request cap of {VOLUME_COMPONENTS_MAX_REQUESTS_PER_DAY}"
 
+        def clock_now() -> datetime:
+            """The time now, on the clock that ``finished_at`` started."""
+            return sent_base + timedelta(seconds=time.monotonic() - clock_start)
+
         def today() -> str:
-            """The Taipei calendar day now, on the clock that ``finished_at`` started."""
-            elapsed = timedelta(seconds=time.monotonic() - clock_start)
-            return (sent_base + elapsed).astimezone(TAIPEI).date().isoformat()
+            return clock_now().astimezone(TAIPEI).date().isoformat()
 
         def reserve_request() -> None:
-            if not self.state_store.reserve_daily_units(
-                    VOLUME_COMPONENTS_STATE_KEY, today(), 1, VOLUME_COMPONENTS_MAX_REQUESTS_PER_DAY):
-                raise VolumeComponentsCapacityError(cap_reached)
+            while True:
+                day = today()
+                if not self.state_store.reserve_daily_units(
+                        VOLUME_COMPONENTS_STATE_KEY, day, 1, VOLUME_COMPONENTS_MAX_REQUESTS_PER_DAY):
+                    raise VolumeComponentsCapacityError(cap_reached)
+                if today() == day:  # waiting for the state lock or writing may have crossed midnight
+                    return
 
         # A run that cannot finish on today's allowance asks for nothing; the publish lock keeps it ours.
         if (self.state_store.get_daily_quota_usage(VOLUME_COMPONENTS_STATE_KEY, today()) + requests
@@ -825,10 +837,10 @@ class CollectorRunner:
             items = collector.collect_volume_components(
                 dates=days, symbols_filter=symbols, fetched_at=finished_iso)
         except FetchAccessBlockedError as blocked:
-            refused = datetime.fromisoformat(finished_iso.replace("Z", "+00:00")) + timedelta(
-                seconds=time.monotonic() - clock_start)
+            # Not cut to whole seconds: the refusal keeps its own day and its full Retry-After.
+            refused = clock_now().astimezone(timezone.utc).isoformat().replace("+00:00", "Z")
             self.state_store.record_run_outcome(
-                source_id=VOLUME_COMPONENTS_STATE_KEY, run_id=run_id, finished_at=utc_iso(refused),
+                source_id=VOLUME_COMPONENTS_STATE_KEY, run_id=run_id, finished_at=refused,
                 policy_hash=policy.policy_hash, block_reason=blocked.block_reason,
                 http_status=blocked.response.http_status,
                 retry_after=next((str(v) for k, v in (blocked.response.headers or {}).items()
