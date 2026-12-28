@@ -1013,6 +1013,8 @@ class _FakePmOwner:
 
     def select_where(self, where, params=(), *, tail_sql=""):
         self.stats["payload_loads"] = self.stats.get("payload_loads", 0) + len(self.rows)
+        if where == "payload ->> 'incident_id' = %s":
+            return [dict(p) for p in self.rows.values() if p["incident_id"] == params[0]]
         needle = params[0].strip("%").lower()
         return [dict(p) for p in self.rows.values() if needle in str(p).lower()]
 
@@ -1187,6 +1189,83 @@ def _seed_tenant_postmortems():
     assert client.post("/api/postmortems", json={**_PM_PAYLOAD, "postmortem_id": "pm-legacy",
                                                  "incident_id": "inc-legacy"}).status_code == 201
     return ids
+
+
+@pytest.mark.parametrize("backend", ["memory", "postgres_projection"])
+@pytest.mark.parametrize("default", [None, "  ", "  configured-tenant  "])
+def test_default_tenant_legacy_reads(strict_auth, monkeypatch, backend, default):
+    from services.incident.test_postmortem_default_tenant_paging import DEFAULT, _records
+    from services.postmortems import main
+
+    monkeypatch.delenv("POSTMORTEMS_READ_AUTH")
+    monkeypatch.setenv("PANTHEON_TENANT_ID", DEFAULT)  # No fallback to an unrelated default.
+    if default is None:
+        monkeypatch.delenv("POSTMORTEMS_DEFAULT_TENANT_ID", raising=False)
+    else:
+        monkeypatch.setenv("POSTMORTEMS_DEFAULT_TENANT_ID", default)
+    enabled = bool(default and default.strip())
+    rows = _records()
+    stats = {}
+    if backend == "postgres_projection":
+        reader = _pg_page_store([row.to_dict() for row in rows], stats)
+    else:
+        reader = IncidentStore()
+        reader._postmortems = {row.postmortem_id: row for row in rows}
+    reader._incidents = {row.incident_id: _si_drift(row.incident_id) for row in rows}
+    monkeypatch.setattr(main, "store", reader)
+
+    for tenant, keys in ((DEFAULT, ["legacy", "own"] if enabled else ["own"]), ("other", ["foreign"])):
+        headers = _tenant_headers(tenant)
+        for offset in range(len(keys) + 1):
+            before = stats.get("payload_loads", 0)
+            page = client.get("/api/postmortems", headers=headers, params={
+                "status": "draft", "page_size": 1, "page_token": f"offset:{offset}",
+            })
+            assert page.status_code == 200, page.text
+            body = page.json()
+            assert body["tenant_id"] == page.headers["X-Tenant-Id"] == tenant
+            assert body["total"] == body["page_info"]["total"] == len(keys)
+            assert body["hidden_infrastructure_count"] == len(keys)
+            assert page.headers["X-Total-Count"] == page.headers["X-Hidden-Infrastructure-Count"] == str(len(keys))
+            assert [p["postmortem_id"] for p in body["items"]] == keys[offset:offset + 1]
+            token = str(offset + 1) if offset + 1 < len(keys) else None
+            assert body["next_page_token"] == body["page_info"]["next_page_token"] == token
+            assert page.headers.get("X-Next-Page-Token") == token
+            if backend == "postgres_projection":
+                assert stats["payload_loads"] - before == len(body["items"])
+
+        for query, expected in (
+            ("binding_id=binding", keys),
+            ("status=published", []),
+            ("q=LEGACY", ["legacy"] if "legacy" in keys else []),
+            ("incident_id=inc-legacy-hidden", ["legacy-hidden"] if "legacy" in keys else []),
+            ("include_infrastructure=true", [k + "-hidden" for k in keys] + keys),
+        ):
+            result = client.get("/api/postmortems?" + query, headers=headers)
+            assert result.headers["X-Total-Count"] == str(len(expected))
+            assert [p["postmortem_id"] for p in result.json()] == expected
+
+        for key in ("legacy", "own", "foreign", "blank"):
+            for route in (f"/api/postmortems/{key}", f"/api/postmortems/{key}/operator-payload",
+                          f"/api/incidents/inc-{key}/postmortem"):
+                response = client.get(route, headers=headers)
+                if key in keys:
+                    assert response.status_code == 200
+                    assert response.headers["X-Tenant-Id"] == tenant
+                    assert response.json()["postmortem_id"] == key
+                    assert response.json()["tenant_id"] == (None if key == "legacy" else tenant)
+                elif route.startswith("/api/incidents/"):
+                    assert response.status_code == 200 and response.json() is None
+                else:
+                    assert response.status_code == 404
+
+    assert client.get("/api/postmortems/legacy", headers={"X-Tenant-Id": DEFAULT}).status_code == 401
+    forged = {**_tenant_headers("other"), "X-Tenant-Id": DEFAULT}
+    assert client.get("/api/postmortems/legacy", headers=forged).status_code == 403
+    assert client.post("/api/postmortems/legacy/status", json={"status": "review"},
+                       headers=_tenant_headers(DEFAULT, ("operator",))).status_code == 404
+    assert reader.require_postmortem("legacy").tenant_id is None
+    assert reader.require_postmortem("legacy").status == "draft"
 
 
 def test_tenant_reads_are_isolated_and_marked(strict_auth):
