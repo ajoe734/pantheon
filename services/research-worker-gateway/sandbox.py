@@ -18,6 +18,7 @@ import os
 import selectors
 import shutil
 import signal
+import stat
 import subprocess
 import sys
 import tempfile
@@ -55,6 +56,12 @@ DEFAULT_REL_TOL = 1e-7
 # Secrets, DB URLs, service tokens, cloud credentials, and HTTP proxies are NEVER inherited.
 _SAFE_HOST_ENV_KEYS = ("PATH", "LANG", "LC_ALL")
 
+# When the gateway itself runs as uid=0 (e.g. research container image), drop the worker child
+# to nobody:nogroup before unshare so the new user namespace never grants CAP_DAC_OVERRIDE
+# over staged read-only inputs.
+_UNPRIVILEGED_SANDBOX_UID = 65534
+_UNPRIVILEGED_SANDBOX_GID = 65534
+
 
 class SandboxUnavailableError(RuntimeError):
     """Raised when required OS sandbox isolation primitives are unavailable."""
@@ -86,8 +93,13 @@ class SandboxLimits:
             max_open_files=max(64, min(int(self.max_open_files), MAX_OPEN_FILES_CAP)),
         )
 
-    def to_dict(self) -> Dict[str, Any]:
+    def to_dict(self, *, input_mount_mode: Optional[str] = None) -> Dict[str, Any]:
         b = self.bounded()
+        resolved_mode = (
+            input_mount_mode
+            if input_mount_mode is not None
+            else _input_mount_mode_for_drop(_drop_to_unprivileged_if_root())
+        )
         return {
             "cpu_seconds": b.cpu_seconds,
             "wall_timeout_seconds": b.wall_timeout_seconds,
@@ -97,7 +109,7 @@ class SandboxLimits:
             "max_child_processes": b.max_child_processes,
             "max_open_files": b.max_open_files,
             "outbound_network": "default_denied_netns",
-            "input_mount_mode": "read_only_0400_dir_0500",
+            "input_mount_mode": resolved_mode,
             "workspace_policy": "ephemeral_removed_in_finally",
         }
 
@@ -143,8 +155,27 @@ def _has_rlimits() -> bool:
     return all(hasattr(_resource, name) for name in required)
 
 
-def _count_uid_processes() -> int:
-    uid = os.getuid()
+def _drop_to_unprivileged_if_root() -> Optional[tuple[int, int]]:
+    if hasattr(os, "geteuid") and os.geteuid() == 0:
+        return (_UNPRIVILEGED_SANDBOX_UID, _UNPRIVILEGED_SANDBOX_GID)
+    return None
+
+
+def _input_mount_mode_for_drop(drop_ids: Optional[tuple[int, int]]) -> str:
+    return "read_only_0440_dir_0550" if drop_ids is not None else "read_only_0400_dir_0500"
+
+
+def _apply_privilege_drop(drop_ids: Optional[tuple[int, int]]) -> None:
+    if drop_ids is None:
+        return
+    drop_uid, drop_gid = drop_ids
+    os.setgroups([])
+    os.setgid(drop_gid)
+    os.setuid(drop_uid)
+
+
+def _count_uid_processes(uid: Optional[int] = None) -> int:
+    target_uid = os.getuid() if uid is None else int(uid)
     proc_root = Path("/proc")
     if not proc_root.is_dir():
         return 32
@@ -153,7 +184,7 @@ def _count_uid_processes() -> int:
         if not entry.name.isdigit():
             continue
         try:
-            if entry.stat().st_uid == uid:
+            if entry.stat().st_uid == target_uid:
                 count += 1
         except OSError:
             continue
@@ -195,12 +226,14 @@ def probe_sandbox_isolation() -> IsolationProbeResult:
             reason="unshare_binary_not_found",
         )
 
+    drop_ids = _drop_to_unprivileged_if_root()
     try:
         probe = subprocess.run(
             [unshare_path, "--user", "--map-current-user", "--net", "true"],
             capture_output=True,
             text=True,
             timeout=5,
+            preexec_fn=(lambda: _apply_privilege_drop(drop_ids)) if drop_ids is not None else None,
         )
     except Exception as exc:  # noqa: BLE001
         return IsolationProbeResult(
@@ -334,6 +367,7 @@ def execute_isolated_worker(
     workspace_cleaned = False
     started = time.monotonic()
 
+    drop_ids = _drop_to_unprivileged_if_root()
     try:
         os.chmod(workspace, 0o700)
         inputs_dir = workspace / "inputs"
@@ -349,8 +383,23 @@ def execute_isolated_worker(
                 f"Input payload ({len(input_bytes)} bytes) exceeds max_file_bytes ({bounded_limits.max_file_bytes})",
             )
         input_file.write_bytes(input_bytes)
-        os.chmod(input_file, 0o400)
-        os.chmod(inputs_dir, 0o500)
+        if drop_ids is not None:
+            drop_uid, drop_gid = drop_ids
+            os.chown(workspace, 0, drop_gid)
+            os.chmod(workspace, 0o750)
+            os.chown(inputs_dir, 0, drop_gid)
+            os.chown(input_file, 0, drop_gid)
+            os.chmod(input_file, 0o440)
+            os.chmod(inputs_dir, 0o550)
+            os.chown(tmp_dir, drop_uid, drop_gid)
+            os.chmod(tmp_dir, 0o700)
+        else:
+            os.chmod(input_file, 0o400)
+            os.chmod(inputs_dir, 0o500)
+
+        actual_file_mode = stat.S_IMODE(input_file.stat().st_mode)
+        actual_dir_mode = stat.S_IMODE(inputs_dir.stat().st_mode)
+        actual_input_mount_mode = f"read_only_{actual_file_mode:04o}_dir_{actual_dir_mode:04o}"
 
         # Secret-free allowlist environment only.
         env: Dict[str, str] = {}
@@ -390,9 +439,10 @@ def execute_isolated_worker(
             str(entrypoint_path),
             *[str(a) for a in extra_args],
         ]
-        uid_procs = _count_uid_processes()
+        uid_procs = _count_uid_processes(drop_ids[0] if drop_ids is not None else None)
 
         def _preexec() -> None:
+            _apply_privilege_drop(drop_ids)
             _apply_rlimits(bounded_limits, uid_proc_baseline=uid_procs)
 
         proc = subprocess.Popen(
@@ -509,7 +559,7 @@ def execute_isolated_worker(
         duration_ms=duration_ms,
         workspace_cleaned=workspace_cleaned,
         isolation=probe.to_dict(),
-        limits=bounded_limits.to_dict(),
+        limits=bounded_limits.to_dict(input_mount_mode=actual_input_mount_mode),
         error_code=error_code,
         error_detail=error_detail,
     )

@@ -383,9 +383,10 @@ function makeError(id: string | number | null, code: number, message: string, da
 }
 
 function makeToolErrorResult(payload: Json) {
+  // Omit structuredContent so OpenClaw 2026.7.1 toAgentToolResult + tool_call jsonResult
+  // do not duplicate and pretty-print the payload (~3.3x wire amplification).
   return {
     content: [{ type: "text", text: JSON.stringify(payload) }],
-    structuredContent: payload,
     isError: true,
   };
 }
@@ -404,7 +405,7 @@ export function createMarketDataMcpServer(
   config: MarketDataMcpConfig,
   deps: MarketDataMcpDeps = {},
 ) {
-  const doFetch: MarketFetchLike = deps.fetchImpl ?? ((url, init) => fetch(url, init) as ReturnType<MarketFetchLike>);
+  const doFetch: MarketFetchLike = deps.fetchImpl ?? ((url, init) => fetch(url, { ...init, redirect: "error" }) as ReturnType<MarketFetchLike>);
   const brokerUrl = (config.brokerUrl ?? "").trim().replace(/\/+$/, "");
   const brokerToken = (config.brokerToken ?? "").trim();
   const authorizeTimeoutMs = config.authorizeTimeoutMs ?? DEFAULT_AUTHORIZE_TIMEOUT_MS;
@@ -670,12 +671,12 @@ export function createMarketDataMcpServer(
           return { jsonrpc: "2.0", id, result: makeToolErrorResult(errOut) };
         }
         const toolResult = (callRes.body["result"] ?? {}) as Json;
+        // Omit structuredContent so OpenClaw 2026.7.1 forwards compact single-copy JSON.
         return {
           jsonrpc: "2.0",
           id,
           result: {
             content: [{ type: "text", text: JSON.stringify(toolResult) }],
-            structuredContent: toolResult,
             isError: false,
           },
         };
@@ -726,6 +727,18 @@ export async function serveMarketDataMcpStdio(
   }
 }
 
+// Only the Gateway may resolve the two references. Unresolved placeholders and
+// redaction sentinels must never be mistaken for an active broker.
+export function stdioBrokerConfig(env: NodeJS.ProcessEnv) {
+  const brokerUrl = (env["PERSONA_TOOL_BROKER_URL_SECRET"] ?? "").trim();
+  const brokerToken = (env["PERSONA_TOOL_BROKER_TOKEN"] ?? "").trim();
+  if (!brokerToken || brokerToken.includes("${") || brokerToken === "__OPENCLAW_REDACTED__" ||
+      !/^http:\/\/(?:openclaw-gateway-adapter:8104|127\.0\.0\.1:[1-9][0-9]{0,4})\/internal\/persona-tools\/v1$/.test(brokerUrl)) {
+    return { brokerUrl: "", brokerToken: "" };
+  }
+  return { brokerUrl, brokerToken };
+}
+
 // Gateway-registered stdio entrypoint: `node dist/src/market_data_mcp.js --stdio` (PERSONA-TOOL-R1-MCP-RUNTIME-AND-PROBES-20261208).
 // The Gateway spawns this per `mcp.servers.pantheon-market-data-mcp`; the broker URL/token come from the
 // process env (never from the registered config), and the tool stays disabled unless the owner flag is on.
@@ -738,8 +751,7 @@ const isMarketDataStdioCli =
 if (isMarketDataStdioCli && process.argv.includes("--stdio")) {
   const flag = (name: string): boolean => (process.env[name] ?? "").trim().toLowerCase() === "true";
   const server = createMarketDataMcpServer({
-    brokerUrl: (process.env["PERSONA_TOOL_BROKER_URL"] ?? "").trim(),
-    brokerToken: (process.env["PERSONA_TOOL_BROKER_TOKEN"] ?? "").trim(),
+    ...stdioBrokerConfig(process.env),
     enabled: flag(ENV_MARKET_DATA_MCP_ENABLED),
     ownerApproved: flag("PERSONA_MARKET_DATA_OWNER_APPROVED"),
   });

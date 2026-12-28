@@ -1630,33 +1630,71 @@ class PaperFleetReconciler:
             return ([], unverifiable_entries + candidates)
 
         lock_fd: Optional[int] = None
-        if target.name.endswith(".member-books.json"):
-            lock_path = target.with_name(f"{target.name}.lock")
-            open_flags = (
-                os.O_CREAT
-                | os.O_RDWR
-                | getattr(os, "O_NOFOLLOW", 0)
-                | getattr(os, "O_NONBLOCK", 0)
+        member_books_lock_path: Optional[Path] = (
+            target.with_name(f"{target.name}.lock")
+            if target.name.endswith(".member-books.json")
+            else None
+        )
+        pre_member_books_lock_state: Optional[
+            tuple[str, Optional[tuple[int, int, int, int, int, int]]]
+        ] = None
+        if member_books_lock_path is not None:
+            pre_member_books_lock_state = self._lstat_file_state(
+                member_books_lock_path
             )
-            try:
-                lock_fd = os.open(lock_path, open_flags, 0o600)
-                if not stat.S_ISREG(os.fstat(lock_fd).st_mode):
-                    os.close(lock_fd)
+            if pre_member_books_lock_state[0] == "unverifiable":
+                return ([], unverifiable_entries + candidates)
+            if pre_member_books_lock_state[0] == "regular":
+                # Open only an existing regular lock file without O_CREAT so
+                # sweeping orphan member-books temps never creates permanent
+                # .lock inodes.
+                open_flags = (
+                    os.O_RDONLY
+                    | getattr(os, "O_NOFOLLOW", 0)
+                    | getattr(os, "O_NONBLOCK", 0)
+                )
+                try:
+                    lock_fd = os.open(member_books_lock_path, open_flags)
+                    lock_stat = os.fstat(lock_fd)
+                    if (
+                        not stat.S_ISREG(lock_stat.st_mode)
+                        or self._stat_identity_sig(lock_stat)
+                        != pre_member_books_lock_state[1]
+                    ):
+                        os.close(lock_fd)
+                        lock_fd = None
+                        if deferred is not None:
+                            deferred.extend(candidates)
+                        return ([], unverifiable_entries + candidates)
+                except OSError as exc:
+                    if lock_fd is not None:
+                        os.close(lock_fd)
+                        lock_fd = None
+                    if isinstance(exc, FileNotFoundError) and deferred is not None:
+                        deferred.extend(candidates)
                     return ([], unverifiable_entries + candidates)
-            except OSError:
-                if lock_fd is not None:
+                try:
+                    fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                except OSError as exc:
                     os.close(lock_fd)
-                return ([], unverifiable_entries + candidates)
-            try:
-                fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            except OSError as exc:
-                os.close(lock_fd)
-                if deferred is not None and (
-                    isinstance(exc, BlockingIOError)
-                    or exc.errno in (errno.EAGAIN, errno.EWOULDBLOCK)
+                    lock_fd = None
+                    if deferred is not None and (
+                        isinstance(exc, BlockingIOError)
+                        or exc.errno in (errno.EAGAIN, errno.EWOULDBLOCK)
+                    ):
+                        deferred.extend(candidates)
+                    return ([], unverifiable_entries + candidates)
+                if (
+                    self._lstat_file_state(member_books_lock_path)
+                    != pre_member_books_lock_state
                 ):
-                    deferred.extend(candidates)
-                return ([], unverifiable_entries + candidates)
+                    with contextlib.suppress(OSError):
+                        fcntl.flock(lock_fd, fcntl.LOCK_UN)
+                    os.close(lock_fd)
+                    lock_fd = None
+                    if deferred is not None:
+                        deferred.extend(candidates)
+                    return ([], unverifiable_entries + candidates)
 
         effective_now_ns = time.time_ns() if now_ns is None else int(now_ns)
         min_age_ns = int(float(min_age_seconds) * 1_000_000_000)
@@ -1769,6 +1807,16 @@ class PaperFleetReconciler:
                         kept.extend(sorted_candidates[idx:])
                         break
                     if self._lstat_file_state(target) != pre_target_state:
+                        kept_cache.pop(temp_key, None)
+                        kept.extend(sorted_candidates[idx:])
+                        if deferred is not None:
+                            deferred.extend(sorted_candidates[idx:])
+                        break
+                    if (
+                        member_books_lock_path is not None
+                        and self._lstat_file_state(member_books_lock_path)
+                        != pre_member_books_lock_state
+                    ):
                         kept_cache.pop(temp_key, None)
                         kept.extend(sorted_candidates[idx:])
                         if deferred is not None:

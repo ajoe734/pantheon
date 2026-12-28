@@ -1,0 +1,147 @@
+{
+  "task_id": "FIX-POSTMORTEMS-TENANT-READBACK-AND-EVOLUTION-RECOUNT-20261227-DEV-2",
+  "development_for": "FIX-POSTMORTEMS-TENANT-READBACK-AND-EVOLUTION-RECOUNT-20261227",
+  "owner": "Codex2",
+  "reviewer": "Antigravity",
+  "phase": "RC4-Security-And-Auth",
+  "base": "683b8e61733abd977bc06fa86efe31bb0d5cbf5c",
+  "store_pr": 9446,
+  "store_merge": "6989c0a2b856315558d7362b1add9707853fb5c7",
+  "scope": "Verified GETs in services/postmortems/main.py and local regressions. No changes to either store, Evolution production code, the acceptance probe, hosted services or parent task.",
+  "historical_input": {
+    "run": "https://github.com/ajoe734/pantheon/actions/runs/52125219649",
+    "artifact": "acceptance-state-verdict-52125219649-1",
+    "probe": "evolution-research-owner-readback",
+    "probe_and_backend": "b9672a7477c6f9f4eabbe8cbcb8bbcc8c2ca300a",
+    "frontend": "91e071b93186dc932bc6e6c7d22c42aea69dd845",
+    "comparison": "git diff between the probe revision and the development base was empty for Postmortems main.py, BFF Evolution service/router, lifecycle_telemetry_governance.py, verify_evolution_owner_recount.py and the state probe.",
+    "observations": {
+      "AC3": {
+        "auto_total": 61,
+        "decisions": 515,
+        "drafts": 0,
+        "proposed": 61,
+        "diffs": 2,
+        "codes": [
+          "owner_bff_mismatch",
+          "journal_recount_mismatch"
+        ]
+      },
+      "AC4": {
+        "evaluated": 15,
+        "qualified": 0,
+        "drafted": 0,
+        "diffs": 1,
+        "codes": [
+          "owner_bff_mismatch"
+        ]
+      },
+      "AC6": {
+        "programs": 2,
+        "followup": 0,
+        "severity1": 0,
+        "unqualified": 0,
+        "diffs": 1,
+        "codes": [
+          "owner_bff_mismatch"
+        ]
+      }
+    },
+    "limit": "Only aggregate verdicts are in the artifact. The exact hosted source keys, mismatching fields, and runtime configuration cannot be inferred from these totals."
+  },
+  "local_reproduction": {
+    "test": "scripts/test_verify_evolution_owner_recount.py::test_scoped_owner_and_legacy_bff_draft_recount",
+    "before": "893aa24ddb with POSTMORTEMS_DEFAULT_TENANT_ID set failed the positive assertion. With page_size=1 the authenticated GET /api/postmortems?status=draft returned zero rows, while anonymous upstream reads for /api/v1/postmortems returned legacy first and older second. A third infrastructure draft was hidden.",
+    "first_differences": [
+      "owner_bff_mismatch:postmortem_draft:0!=2",
+      "journal_recount_mismatch:postmortem_draft:bff=2!=recounted=0"
+    ],
+    "attribution": "The state probe's _own_group assigns journal_recount_mismatch to AC3 and shares owner_bff_mismatch across all three items. The local probe evolution() function reproduced both codes for AC3 and the single shared code for AC4 and AC6 with the default unset. This explains the observed pattern without assuming other sources match on hosted dev.",
+    "after": "Matching verified default restores both draft IDs in order on successive pages. verify_http and the isolated evolution() subroutine agree on AC3, AC4 and AC6. Three decision IDs, two qualification rows, one qualified and drafted program, zero forbidden links. Qualification items match page by page, program IDs and source links agree, and capture skew stays inside the verifier window. No independent Evolution counting discrepancy reproduced.",
+    "negatives": "No default still fails with the original two differences. Adding a foreign draft makes the anonymous BFF differ from the signed owner (2 vs 3). Matching signed BFF scope restores parity. The Journal test checks one bounded draft sample, the owner total excluding hidden rows, and duplicate proposal counting once. Existing rejection tests still cover cycles, gaps, incomplete sources, conflicting duplicates, foreign tenants, time drift and untraceable links."
+  },
+  "read_contract": {
+    "selection": "Pass the verified tenant plus the stripped nonempty POSTMORTEMS_DEFAULT_TENANT_ID into #9446's visibility predicate and list_postmortem_page. The caller cannot select the default. Null alone is legacy. Blank stamps stay excluded. Explicit legacy anonymous mode retains its original unscoped shape.",
+    "bounds": "Scope precedes search, filters, hidden counts, totals and offset slicing. Ordinary Postgres pages use the existing narrow projection and one payload read per selected item. Search keeps the existing ILIKE candidate path. Operator payload reuses the checked report.",
+    "writes": "Status uses _get_or_404 with the verified tenant and no read exception. The existing link-evolution-decision handler calls _get_or_404 without a tenant and does not opt in either. A default operator still gets 404 for an unstamped status transition. Neither the report nor its response row gains a tenant stamp."
+  },
+  "runtime_budget": {
+    "new_recurring_jobs": 0,
+    "new_emitters": 0,
+    "new_persistent_writers": 0,
+    "changed_persistent_writers": 0,
+    "additional_bytes_per_day": 0,
+    "manifest_sync_required": false
+  },
+  "verification": {
+    "code_commit": "3e4987d6780e029c6a698c9b9c0671fabfa94ae8",
+    "environment": "scripts/dev/provision_python_distribution.py --venv-dir under mktemp -d. PYTHONDONTWRITEBYTECODE=1 and PYTEST_ADDOPTS='-p no:cacheprovider'. Batches used isolated temporary data and local TestClients.",
+    "batches": [
+      {
+        "command": "timeout 60 \"$PANTHEON_PY\" -m pytest -q services/incident/test_incident.py services/incident/test_postmortem_default_tenant_paging.py --tb=short",
+        "exit_code": 0,
+        "passed": 105
+      },
+      {
+        "command": [
+          "export POSTMORTEMS_DATA_DIR=\"$(mktemp -d)\" INCIDENT_DATA_DIR=\"$(mktemp -d)\"",
+          "timeout 260 \"$PANTHEON_PY\" - <<'PY'",
+          "import os, subprocess, sys",
+          "import psycopg",
+          "from scripts.disposable_container import postgres_container",
+          "from services.incident.test_postmortem_default_tenant_paging import _records, DEFAULT",
+          "from services.incident.pg_store import PostgresIncidentStore",
+          "os.environ[\"PANTHEON_RUNTIME_MANAGER_URL\"] = \"http://runtime.invalid\"",
+          "from services.postmortems import main",
+          "from services.postmortems.test_main_routes import _tenant_headers, _TENANT_SECRET, _si_drift, client",
+          "os.environ.update(PANTHEON_POSTMORTEMS_AUTH_MODE=\"strict\", PANTHEON_POSTMORTEMS_JWT_SECRET=_TENANT_SECRET,",
+          "                  PANTHEON_POSTMORTEMS_JWT_ISSUER=\"pm-test\", PANTHEON_POSTMORTEMS_JWT_AUDIENCE=\"pm-test\",",
+          "                  POSTMORTEMS_DEFAULT_TENANT_ID=DEFAULT)",
+          "with postgres_container(\"postmortems-readback\", lambda dsn: psycopg.connect(dsn).close()) as dsn:",
+          "    store = main.store = PostgresIncidentStore(dsn)",
+          "    for row in _records():",
+          "        store._postmortem_records.put(row.postmortem_id, row.to_dict())",
+          "        store._incident_records.put(row.incident_id, _si_drift(row.incident_id).to_dict())",
+          "    for tenant, keys in ((DEFAULT, [\"legacy\", \"own\"]), (\"other\", [\"foreign\"])):",
+          "        headers = _tenant_headers(tenant)",
+          "        for n, key in enumerate(keys):",
+          "            page = client.get(f\"/api/postmortems?status=draft&page_size=1&page_token={n}\", headers=headers).json()",
+          "            assert page[\"items\"][0][\"postmortem_id\"] == key",
+          "            assert page[\"total\"] == page[\"hidden_infrastructure_count\"] == len(keys)",
+          "        for route in (\"/api/postmortems/legacy\", \"/api/postmortems/legacy/operator-payload\", \"/api/incidents/inc-legacy/postmortem\"):",
+          "            result = client.get(route, headers=headers)",
+          "            if tenant == DEFAULT:",
+          "                assert result.json()[\"postmortem_id\"] == \"legacy\"",
+          "            else:",
+          "                assert result.status_code == 404 or result.json() is None",
+          "        assert len(client.get(\"/api/postmortems?q=legacy\", headers=headers).json()) == int(tenant == DEFAULT)",
+          "    assert client.post(\"/api/postmortems/legacy/status\", json={\"status\":\"review\"}, headers=_tenant_headers(DEFAULT, (\"operator\",))).status_code == 404",
+          "    assert store.require_postmortem(\"legacy\").tenant_id is None",
+          "    print(\"PostgreSQL route checks passed\", flush=True)",
+          "    del os.environ[\"PANTHEON_RUNTIME_MANAGER_URL\"]",
+          "    subprocess.run([sys.executable, \"-m\", \"pytest\", \"-q\", \"services/incident\", \"--tb=short\"],",
+          "                   env=dict(os.environ, TEST_DATABASE_URL=dsn), check=True, timeout=210)",
+          "PY"
+        ],
+        "exit_code": 0,
+        "passed": 166,
+        "subtests_passed": 4,
+        "includes": "Disposable PostgreSQL 16 GET, search, hidden counts, page, detail, operator payload, reverse lookup and refused lifecycle write. Incident suite includes the 105 focused tests."
+      },
+      {
+        "command": [
+          "export POSTMORTEMS_DATA_DIR=\"$(mktemp -d)\" INCIDENT_DATA_DIR=\"$(mktemp -d)\" EVOLUTION_DATA_DIR=\"$(mktemp -d)\"",
+          "timeout 540 \"$PANTHEON_PY\" -m pytest -q services/postmortems/test_main_routes.py services/control-plane/bff/evolution/test_journal_owner_reads.py scripts/test_verify_evolution_owner_recount.py scripts/test_evolution_research_owner_readback.py --tb=short"
+        ],
+        "exit_code": 0,
+        "passed": 386,
+        "warnings": "Five FastAPI/Starlette deprecation warnings for on_event and TestClient."
+      }
+    ]
+  },
+  "residual_findings": [
+    "RC4. The pre-existing link-evolution-decision write does not select a tenant in this handler. Its service authorization boundary warrants separate review. No write policy changed.",
+    "RC4. Legacy anonymous BFF reads are unscoped. If explicit foreign rows are present, recount must still fail until the upstream read uses matching verified credentials."
+  ],
+  "return_to_parent": "After independent review, required CI and integration into dev, attach this PR, merged version and same-version evidence to the original card. Retain the original blocker and hosted obligations. Check the trusted default and BFF/owner scopes, run the original read-only state probe on the exact served pair, collect AC3/AC4/AC6 and inspect any remaining mismatched keys within that observation window. No hosted acceptance is claimed."
+}

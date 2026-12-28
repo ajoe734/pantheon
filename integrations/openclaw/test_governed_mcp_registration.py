@@ -51,11 +51,13 @@ def test_registers_only_activated_servers_without_credentials():
     market = servers["pantheon-market-data-mcp"]
     assert market["command"] == "node" and market["args"][-1] == "--stdio"
     assert market["args"][0].endswith("/market_data_mcp.js")
-    assert market["env"] == {"PERSONA_MARKET_DATA_MCP_ENABLED": "true", "PERSONA_MARKET_DATA_OWNER_APPROVED": "true"}
-    assert "TOKEN" not in json.dumps(servers).upper()
+    refs = {"PERSONA_TOOL_BROKER_URL_SECRET": "${PERSONA_TOOL_BROKER_URL}",
+            "PERSONA_TOOL_BROKER_TOKEN": "${PERSONA_TOOL_BROKER_TOKEN}"}
+    assert market["env"] == {**refs, "PERSONA_MARKET_DATA_MCP_ENABLED": "true",
+                            "PERSONA_MARKET_DATA_OWNER_APPROVED": "true"}
     # Pricing flag is off, so only the backtest activation flag is carried.
     assert servers["pantheon-research-authority-mcp"]["env"] == {
-        "PERSONA_RESEARCH_AUTHORITY_OWNER_APPROVED": "true", "PERSONA_RESEARCH_BACKTEST_ENABLED": "true"}
+        **refs, "PERSONA_RESEARCH_AUTHORITY_OWNER_APPROVED": "true", "PERSONA_RESEARCH_BACKTEST_ENABLED": "true"}
 
 
 @pytest.mark.parametrize("missing", ["PANTHEON_PERSONA_MCP_REGISTRATION_ENABLED", "PERSONA_MARKET_DATA_OWNER_APPROVED"])
@@ -155,3 +157,24 @@ def test_governed_mcp_reconcile_has_a_production_startup_caller(monkeypatch):
     monkeypatch.setattr(adapter_main, "ensure_governed_mcp_servers",
                         lambda *a, **k: (_ for _ in ()).throw(RuntimeError("gateway down")))
     assert adapter_main.reconcile_governed_mcp_servers_once()["status"] == "failed"
+
+
+def test_registration_refuses_untrusted_commands_and_expanded_readback():
+    sid = "pantheon-market-data-mcp"
+    with pytest.raises(ValueError, match="untrusted"):
+        sync.ensure_governed_mcp_servers(FakeGateway(), env={**ON, sync.PERSONA_MCP_PLUGIN_DIST_ENV: "/other"})
+    for key in sync.MCP_BROKER_REFS:
+        server = sync.build_governed_mcp_server_entry(sid, ON)
+        server["env"][key] = "fixture-value"
+        gw = FakeGateway(servers={sid: server})
+        with pytest.raises(RuntimeError, match="^invalid_governed_mcp_server$"):
+            sync.ensure_governed_mcp_servers(gw, env=ON)
+        assert not gw.sets
+
+
+def test_reconcile_rejects_a_foreign_owner_with_the_same_published_prefix():
+    foreign = {"pantheon-research-authority-mc-other": {"command": "other"}}
+    gw = FakeGateway(servers=foreign)
+    with pytest.raises(RuntimeError, match="ambiguous_governed_mcp_prefix"):
+        sync.ensure_governed_mcp_servers(gw, env=ON)
+    assert not gw.sets and gw.cfg["mcp.servers"] == foreign

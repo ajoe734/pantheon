@@ -2507,3 +2507,159 @@ def test_reverted_cockpit_keeps_hosted_roster_under_six_concurrent_reads(hosted_
                              "today_items": len(cockpit["data"]["today"]["items"]),
                              "cockpit_bytes": len(responses[routes[0]].content)})
     print(json.dumps({"local_six_read_rounds": observations}, sort_keys=True))
+
+
+def test_persona_fleet_resolves_persona_league_surface_cleanly_when_ranking_available(
+    hosted_scale_client, monkeypatch
+):
+    """BFF-MGMT-PROBE-LATENCY-AND-FLEET-LEAGUE-20261227 AC1:
+    persona-fleet resolves meta.surfaces.persona_league as ok/bff_composed when PM-12
+    ranking data is available even if list_persona_league() is empty and dataset_source is missing;
+    explicitly unavailable persona_league or personas owners remain fail-closed.
+    """
+    client, server = hosted_scale_client
+    auth = {"Authorization": source._make_auth_header()}
+    fleet_path = "/bff/management/persona-fleet?purpose=trading&archived=exclude&page_size=200"
+
+    _clear_all_caches(server)
+    resp = client.get(fleet_path, headers=auth)
+    assert resp.status_code == 200, resp.text
+    body = resp.json()
+    league_surface = body["meta"]["surfaces"]["persona_league"]
+    assert league_surface["status"] == "ok", league_surface
+    assert league_surface["source"] == "bff_composed", league_surface
+    items = body["data"]["items"]
+    assert len(items) == 3
+    assert all(isinstance(row.get("rank"), dict) and row["rank"].get("basis") == "quarterly_ranking" for row in items)
+
+    # Explicit persona_league owner unavailability must stay unavailable (fail closed).
+    from services.control_plane.bff.ports.read_surface_ports import ReadSurfacePorts
+
+    orig_ds = ReadSurfacePorts.dataset_source
+
+    def _league_unavailable(self, dataset: str) -> str:
+        if dataset == "persona_league":
+            return "unavailable"
+        return orig_ds(self, dataset)
+
+    _clear_all_caches(server)
+    monkeypatch.setattr(ReadSurfacePorts, "dataset_source", _league_unavailable)
+    resp_unavail = client.get(fleet_path, headers=auth)
+    assert resp_unavail.status_code == 200, resp_unavail.text
+    assert resp_unavail.json()["meta"]["surfaces"]["persona_league"]["status"] == "unavailable"
+
+    # Unavailable personas owner must not report persona_league as ok.
+    def _personas_unavailable(self, dataset: str) -> str:
+        if dataset == "personas":
+            return "unavailable"
+        return orig_ds(self, dataset)
+
+    _clear_all_caches(server)
+    monkeypatch.setattr(ReadSurfacePorts, "dataset_source", _personas_unavailable)
+    resp_p_unavail = client.get(fleet_path, headers=auth)
+    assert resp_p_unavail.status_code == 200, resp_p_unavail.text
+    assert resp_p_unavail.json()["meta"]["surfaces"]["persona_league"]["status"] != "ok"
+
+
+def test_concurrent_probe_burst_coalesces_fleet_ranking_and_cockpit_fanout(
+    hosted_scale_client, monkeypatch
+):
+    """BFF-MGMT-PROBE-LATENCY-AND-FLEET-LEAGUE-20261227 AC2:
+    Verify concurrent probe burst eliminates redundant 172-persona projections,
+    skips unfiltered retired cohort projections, coalesces trading-pulse sources
+    and OODA cycle health across cockpit/fleet/trading-pulse, and overlaps
+    quarterly-ranking evidence reads with league row reads.
+    """
+    from services.control_plane.bff.personas import cycle_views
+
+    client, server = hosted_scale_client
+    auth = {"Authorization": source._make_auth_header()}
+    burst = {
+        "cockpit": "/bff/management/cockpit?view=overview",
+        "fleet": "/bff/management/persona-fleet?purpose=trading&archived=exclude&page_size=200",
+        "ranking": "/bff/management/quarterly-ranking?page_size=200",
+        "pulse": "/bff/management/trading-pulse",
+    }
+
+    counts = Counter()
+    orig_proj_league = ps._project_persona_league_row
+    orig_proj_cohort = ps._project_persona_fleet_cohort_row
+    orig_cycle = cycle_views.read_fleet_cycle_health
+
+    def counted_proj_league(*a, **kw):
+        counts["proj_league"] += 1
+        return orig_proj_league(*a, **kw)
+
+    def counted_proj_cohort(*a, **kw):
+        counts["proj_cohort"] += 1
+        return orig_proj_cohort(*a, **kw)
+
+    def counted_cycle(*a, **kw):
+        counts["cycle_health"] += 1
+        return orig_cycle(*a, **kw)
+
+    monkeypatch.setattr(ps, "_project_persona_league_row", counted_proj_league)
+    monkeypatch.setattr(ps, "_project_persona_fleet_cohort_row", counted_proj_cohort)
+    monkeypatch.setattr(cycle_views, "read_fleet_cycle_health", counted_cycle)
+
+    _clear_all_caches(server)
+    with ThreadPoolExecutor(max_workers=len(burst)) as pool:
+        responses = dict(zip(burst, pool.map(lambda p: client.get(p, headers=auth), burst.values())))
+
+    for name, resp in responses.items():
+        assert resp.status_code == 200, (name, resp.text)
+
+    fleet_body = responses["fleet"].json()
+    ranking_body = responses["ranking"].json()
+    cockpit_body = responses["cockpit"].json()
+
+    assert fleet_body["meta"]["surfaces"]["persona_league"]["status"] == "ok"
+    assert len(fleet_body["data"]["items"]) == 3
+    assert len(ranking_body["data"]["items"]) == 3
+    assert len(cockpit_body["data"]["today"]["items"]) == 3
+    assert fleet_body["data"]["summary"]["filtered_archived_total"] == 169
+    assert counts["proj_league"] == 3, counts
+    assert counts["proj_cohort"] == 3, counts
+    assert counts["cycle_health"] == 1, counts
+
+    owner_calls = server.snapshot_counts()
+    assert owner_calls.get("other:/api/governance/rollbacks", 0) == 1, owner_calls
+    for trader in TRADERS:
+        key = f"other:/api/registry/strategies/{trader['strategy_id']}/strategy-specs"
+        assert owner_calls.get(key, 0) == 1, (key, owner_calls)
+
+    # Risk radar also returns cleanly under the hosted-scale fixture.
+    resp_risk = client.get("/bff/management/risk-radar?page_size=200", headers=auth)
+    assert resp_risk.status_code == 200, resp_risk.text
+    assert resp_risk.json()["data"]["summary"]["indicator_count"] >= 1
+
+    # Filtered archived=exclude search must still filter retired cohort rows accurately.
+    resp_filtered = client.get(
+        "/bff/management/persona-fleet?purpose=trading&archived=exclude&q=Retired%20Probe%20000&page_size=200",
+        headers=auth,
+    )
+    assert resp_filtered.status_code == 200, resp_filtered.text
+    assert resp_filtered.json()["data"]["summary"]["filtered_archived_total"] == 1
+
+    # Quarterly ranking overlaps evidence fetch with league rows read.
+    overlap_barrier = threading.Barrier(2, timeout=5.0)
+    overlap_passed: List[bool] = []
+    orig_ev = ps._pm12_public_quarter_evidence_refs
+    orig_league = ps._pm12_borrowed_league_rows
+
+    def _barrier_ev(*a, **kw):
+        if overlap_barrier.wait() == 0:
+            overlap_passed.append(True)
+        return orig_ev(*a, **kw)
+
+    def _barrier_league(*a, **kw):
+        if overlap_barrier.wait() == 0:
+            overlap_passed.append(True)
+        return orig_league(*a, **kw)
+
+    _clear_all_caches(server)
+    monkeypatch.setattr(ps, "_pm12_public_quarter_evidence_refs", _barrier_ev)
+    monkeypatch.setattr(ps, "_pm12_borrowed_league_rows", _barrier_league)
+    resp_qr = client.get("/bff/management/quarterly-ranking?page_size=200", headers=auth)
+    assert resp_qr.status_code == 200, resp_qr.text
+    assert overlap_passed == [True]

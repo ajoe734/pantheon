@@ -300,7 +300,7 @@ class ReconciliationDriftStore:
             atomic_temp_path(path),
             path.with_name(f".{path.name}.tmp"),
             *(
-                path.with_name(f".{path.name}.{slot}.tmp")
+                path.with_name(f"{path.name}.{slot}.tmp")
                 for slot in cls._FALLBACK_TEMP_SLOTS
             ),
         )
@@ -320,15 +320,17 @@ class ReconciliationDriftStore:
         """Open a free exclusive temp slot without deleting protected recovery files.
 
         Tries ``O_CREAT | O_EXCL`` across the bounded 4-slot set (``<name>.tmp``,
-        ``.<name>.tmp``, ``.<name>.fallback.tmp``, ``.<name>.fallbk02.tmp``, all
-        matching ``_is_stale_temp_candidate`` and ``sweep_local_temp``) under the
-        caller-held exclusive store lock. When all 4 slots are occupied, runs the
-        same age-and-content-gated ``sweep_stale_temp_siblings`` check (reclaiming
-        only >24h corrupt/truncated or byte-identical regular temps while keeping
-        fresh temps, valid differing recovery files, and non-regular entries) and
-        retries ``O_EXCL`` once. If every bounded slot still holds protected data
-        or a non-regular entry, fails closed with ``FileExistsError`` instead of
-        deleting recovery data.
+        ``.<name>.tmp``, ``<name>.fallback.tmp``, ``<name>.fallbk02.tmp``) under the
+        caller-held exclusive store lock. All four names are recognized by
+        ``_is_stale_temp_candidate`` while legacy ``sweep_local_temp`` rejects the
+        two dotless fallback names as ``unknown_sibling`` instead of reclaiming them
+        without content verification. When all 4 slots are occupied, runs the same
+        age-and-content-gated ``sweep_stale_temp_siblings`` check (reclaiming only
+        >24h corrupt/truncated or byte-identical regular temps while keeping fresh
+        temps, valid differing recovery files, and non-regular entries) and retries
+        ``O_EXCL`` once. If every bounded slot still holds protected data or a
+        non-regular entry, fails closed with ``FileExistsError`` instead of deleting
+        recovery data.
         """
         opened = cls._try_open_empty_temp_slot(path)
         if opened is not None:
@@ -1756,6 +1758,7 @@ class PostgresReconciliationDriftStore(ReconciliationDriftStore):
                 exc,
             )
             return ("error", 0)
+
 
     def _get_owner_record(
         self,

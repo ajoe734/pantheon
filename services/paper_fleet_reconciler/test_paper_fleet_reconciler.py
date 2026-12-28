@@ -2493,6 +2493,152 @@ class TestPaperFleetReconcilerEnvBuilder(unittest.TestCase):
             self.assertIsNone(recon_a._inactive_temp_sweep_fence)
             self.assertEqual(recon_a._inactive_temp_sweep_deferred_targets, set())
 
+    def test_inactive_member_books_temp_sweep_creates_zero_lock_files_and_respects_existing_locks(
+        self,
+    ) -> None:
+        import fcntl
+
+        import services.paper_fleet_reconciler.paper_fleet_reconciler as pfr_mod
+        from services.paper_fleet_reconciler.paper_fleet_reconciler import (
+            PaperFleetReconciler,
+            _binding_state_filename,
+        )
+
+        now_ns = time.time_ns()
+        old_ns = now_ns - 48 * 3600 * 10**9
+        recent_ns = now_ns - 60 * 10**9
+
+        def _member_books_tmp(root: Path, binding_id: str, mtime_ns: int) -> tuple[str, Path]:
+            target_name = f"{_binding_state_filename(binding_id)}.lifecycle-outbox.json.member-books.json"
+            tmp = root / f"{target_name}.tmp"
+            tmp.write_text("{", encoding="utf-8")
+            os.utime(tmp, ns=(mtime_ns, mtime_ns))
+            return target_name, tmp
+
+        # 1. Exact Codex 4-binding repro: absent target & absent lock -> 0 new .lock files across 2 scans.
+        with self.subTest("four_bindings_absent_target_and_lock_creates_zero_lock_files"):
+            with tempfile.TemporaryDirectory() as d:
+                root = Path(d)
+                recon = PaperFleetReconciler(performance_state_root=d, poll_interval_seconds=999)
+                _, fresh_a = _member_books_tmp(root, "mb-fresh-a", recent_ns)
+                _, fresh_b = _member_books_tmp(root, "mb-fresh-b", recent_ns)
+                _, old_a = _member_books_tmp(root, "mb-old-a", old_ns)
+                _, old_b = _member_books_tmp(root, "mb-old-b", old_ns)
+
+                removed_1 = recon._sweep_inactive_binding_stale_temps(
+                    desired_bindings={},
+                    active_ids=set(),
+                    now_ns=now_ns,
+                )
+                self.assertEqual(sorted(removed_1), sorted([old_a, old_b]))
+                self.assertTrue(fresh_a.exists())
+                self.assertTrue(fresh_b.exists())
+                self.assertEqual(list(root.glob("*.lock")), [])
+
+                removed_2 = recon._sweep_inactive_binding_stale_temps(
+                    desired_bindings={},
+                    active_ids=set(),
+                    now_ns=now_ns,
+                )
+                self.assertEqual(removed_2, [])
+                self.assertTrue(fresh_a.exists())
+                self.assertTrue(fresh_b.exists())
+                self.assertEqual(list(root.glob("*.lock")), [])
+
+        # 2. Existing .lock file: defer while locked, reclaim after release, never unlink or create new locks.
+        with self.subTest("existing_lock_contention_defers_and_preserves_lock"):
+            with tempfile.TemporaryDirectory() as d:
+                root = Path(d)
+                recon = PaperFleetReconciler(performance_state_root=d, poll_interval_seconds=999)
+                target_name, old_tmp = _member_books_tmp(root, "mb-locked", old_ns)
+                lock_path = root / f"{target_name}.lock"
+                lock_path.write_text("", encoding="utf-8")
+
+                with lock_path.open("r+") as holder:
+                    fcntl.flock(holder.fileno(), fcntl.LOCK_EX)
+                    try:
+                        deferred: Set[str] = set()
+                        removed_1 = recon._sweep_inactive_binding_stale_temps(
+                            desired_bindings={},
+                            active_ids=set(),
+                            now_ns=now_ns,
+                            deferred_targets=deferred,
+                        )
+                    finally:
+                        fcntl.flock(holder.fileno(), fcntl.LOCK_UN)
+
+                self.assertEqual(removed_1, [])
+                self.assertIn(target_name, deferred)
+                self.assertTrue(old_tmp.exists())
+                self.assertEqual(list(root.glob("*.lock")), [lock_path])
+
+                deferred_2: Set[str] = set()
+                removed_2 = recon._sweep_inactive_binding_stale_temps(
+                    desired_bindings={},
+                    active_ids=set(),
+                    now_ns=now_ns,
+                    deferred_targets=deferred_2,
+                )
+                self.assertEqual(removed_2, [old_tmp])
+                self.assertEqual(deferred_2, set())
+                self.assertFalse(old_tmp.exists())
+                self.assertEqual(list(root.glob("*.lock")), [lock_path])
+
+        # 3. Concurrent lock creation mid-sweep when initially absent -> defer and preserve temp & lock.
+        with self.subTest("concurrent_lock_creation_mid_sweep_defers_and_preserves"):
+            with tempfile.TemporaryDirectory() as d:
+                root = Path(d)
+                recon = PaperFleetReconciler(performance_state_root=d, poll_interval_seconds=999)
+                target_name, old_tmp = _member_books_tmp(root, "mb-race", old_ns)
+                lock_path = root / f"{target_name}.lock"
+                created = {"done": False}
+
+                def _create_lock_then_invalid(path: Path) -> str:
+                    if not created["done"]:
+                        created["done"] = True
+                        lock_path.write_text("", encoding="utf-8")
+                    return "invalid"
+
+                deferred: Set[str] = set()
+                with patch.object(
+                    pfr_mod,
+                    "classify_json_object_file",
+                    side_effect=_create_lock_then_invalid,
+                ):
+                    removed = recon._sweep_inactive_binding_stale_temps(
+                        desired_bindings={},
+                        active_ids=set(),
+                        now_ns=now_ns,
+                        deferred_targets=deferred,
+                    )
+
+                self.assertTrue(created["done"])
+                self.assertEqual(removed, [])
+                self.assertIn(target_name, deferred)
+                self.assertTrue(old_tmp.exists())
+                self.assertTrue(lock_path.exists())
+
+        # 4. Symlink at .member-books.json.lock -> fail closed, keep both temp and symlink.
+        with self.subTest("symlink_lock_fails_closed"):
+            with tempfile.TemporaryDirectory() as d:
+                root = Path(d)
+                recon = PaperFleetReconciler(performance_state_root=d, poll_interval_seconds=999)
+                target_name, old_tmp = _member_books_tmp(root, "mb-symlink", old_ns)
+                other = root / "real-target"
+                other.write_text("keep", encoding="utf-8")
+                lock_path = root / f"{target_name}.lock"
+                os.symlink(other, lock_path)
+
+                removed = recon._sweep_inactive_binding_stale_temps(
+                    desired_bindings={},
+                    active_ids=set(),
+                    now_ns=now_ns,
+                )
+                self.assertEqual(removed, [])
+                self.assertTrue(old_tmp.exists())
+                self.assertTrue(lock_path.is_symlink())
+                self.assertEqual(other.read_text(encoding="utf-8"), "keep")
+
     def test_retirement_keeps_legacy_ledger_until_successor_adopts(self) -> None:
         from paper_fleet_reconciler import PaperFleetReconciler, _binding_state_filename
 
