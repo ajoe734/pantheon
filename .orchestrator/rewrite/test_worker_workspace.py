@@ -695,6 +695,96 @@ class RecoveryWorktreeQuarantineTests(unittest.TestCase):
                     self._assert_changed_head_retry_rejected(binding)
 
 
+class ReviewIndexLockTests(unittest.TestCase):
+    """Real linked index, canonical delivery, and the supervisor lease entry."""
+
+    def setUp(self):
+        import test_supervisor as integration
+
+        self.module = integration.worker_workspace
+        self.fixture = integration.LostLeaseWorkspaceRecoveryTests()
+        self.fixture.setUp()
+        self.addCleanup(self.fixture.doCleanups)
+        directory = tempfile.TemporaryDirectory(prefix="review lock ")
+        self.addCleanup(directory.cleanup)
+        self.root = Path(directory.name)
+        self.repo, self.task, self.state, self.workspace = self.fixture._started_workspace(self.root)
+        self.config = self.fixture.config
+        self.source = self.workspace / "AI_COLLABORATION_GUIDE.md"
+        self.source.write_bytes(b"candidate\n")
+        (self.workspace / "new file").write_bytes(b"new\n")
+        self.git("add", ".")
+        self.git("commit", "-m", "candidate")
+        self.head = self.git("rev-parse", "HEAD")
+        self.git("read-tree", "HEAD^")
+        self.index = Path(self.git("rev-parse", "--absolute-git-dir")) / "index"
+        self.original = self.index.read_bytes()
+        self.lock = self.index.with_name("index.lock")
+        self.lock.touch()
+        self.task.update(status="review", delivery_binding=integration.review_admission_binding(
+            head_sha=self.head,
+        ))
+        self.task["delivery_binding"]["base_sha"] = self.git("rev-parse", "HEAD^")
+        self.fixture._seed_status(self.config, self.task)
+        self.event = "evt-review"
+        self.state["queue"]["events"][self.event] = {
+            "status": "pending",
+            "intent": {
+                "task_id": self.task["id"], "task_generation": self.task["generation"],
+                "reason": self.module.REASON_REVIEW_READY, "target_agent": "codex2",
+                "metadata": {"task": self.task},
+            },
+        }
+        self.leases = self.state["worker_worktrees"]["leases"]
+
+    def git(self, *args):
+        return self.fixture._git(self.workspace, *args)
+
+    def prepare(self):
+        return self.fixture._prepare(
+            self.config, self.state, self.task, agent_id="codex2",
+            reason=self.module.REASON_REVIEW_READY, queue_event_id=self.event,
+        )
+
+    def refused(self, reason):
+        before = self.index.read_bytes()
+        lock_stat = self.lock.lstat()
+        previous = dict(self.leases[self.task["id"]])
+        ok, error, request = self.prepare()
+        self.assertFalse(ok, error)
+        self.assertIn(reason, error)
+        self.assertNotIn("workspace_path", request.metadata)
+        self.assertEqual(self.leases[self.task["id"]], previous)
+        self.assertEqual(self.index.read_bytes(), before)
+        self.assertEqual(self.lock.lstat().st_ino, lock_stat.st_ino)
+
+    def test_review_recovers_once_after_repeated_refusals(self):
+        with self.lock.open("rb"):
+            for _ in range(2):
+                self.refused("index_lock_in_use")
+        self.assertFalse((self.root / "archive").exists())
+        ok, error, request = self.prepare()
+        self.assertTrue(ok, error)
+        self.assertEqual(request.metadata["workspace_path"], str(self.workspace))
+        self.assertEqual(self.leases[self.task["id"]]["last_queue_event_id"], self.event)
+        self.assertEqual(self.git("status", "--porcelain"), "")
+        self.assertEqual(self.git("rev-parse", "HEAD"), self.head)
+        self.assertEqual(self.source.read_bytes(), b"candidate\n")
+        self.assertFalse(self.lock.exists())
+        archive, = (self.root / "archive").iterdir()
+        self.assertEqual((archive / "index").read_bytes(), self.original)
+        self.assertEqual((archive / "index.lock").read_bytes(), b"")
+        self.assertEqual(json.loads((archive / "manifest.json").read_text())["source_head"], self.head)
+
+    def test_lock_free_split_and_clean_reuse(self):
+        self.lock.unlink()
+        for _ in range(2):
+            ok, error, _request = self.prepare()
+            self.assertTrue(ok, error)
+            self.assertEqual(self.git("status", "--porcelain"), "")
+        self.assertFalse((self.root / "archive").exists())
+
+
 class RecoveryWorktreeCleanRetryTests(unittest.TestCase):
     """Exercise archive revalidation through the real canonical handoff."""
 
