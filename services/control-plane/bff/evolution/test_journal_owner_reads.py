@@ -117,10 +117,11 @@ def read(client, **params):
     return response.json()
 
 
-def test_history_counts_scoped_drafts_from_owner_total_and_proposals_once():
+@pytest.mark.parametrize("view", ["history", "auto_proposals", "all"])
+def test_journal_counts_scoped_drafts_from_owner_total_and_proposals_once(view):
     class PagedOwner(Owner):
         def list_postmortems(self, **kwargs):
-            pytest.fail("History must not load the draft inventory")
+            pytest.fail("Journal must not load the draft inventory")
 
         def list_postmortems_page(self, *, status, page_size):
             self._count("page", (status, page_size))
@@ -135,12 +136,13 @@ def test_history_counts_scoped_drafts_from_owner_total_and_proposals_once():
     proposed = dict(owner.decisions[2], tenant_id="tenant", subject_class="strategy")
     owner.decisions = [owner.decisions[0], proposed, dict(proposed)]
     with client_for(owner, projection=None) as client:
-        result = read(client, view="history", page_size=1)
+        result = read(client, view=view, page_size=1)
     counts = result["data"]["auto_proposal_counts"]
     assert counts["postmortem_draft"] == 3
     assert counts["threshold"] == counts["total"] == 1
     assert owner.calls["page", ("draft", 1)] == 1
-    assert sum(n for (kind, _), n in owner.calls.items() if kind == "page") == 2
+    expected_pages = 1 if view == "auto_proposals" else 2
+    assert sum(n for (kind, _), n in owner.calls.items() if kind == "page") == expected_pages
 
 
 @pytest.mark.parametrize("page_size", [1, 20, 200])
