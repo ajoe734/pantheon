@@ -728,6 +728,58 @@ class ServedRowsEqualThePublishedBook(unittest.TestCase):
         rolled = s3.project_event(roll_hb)
         self.assertNotIn(prs.POLICY_HISTORY_TRUNCATED_KEY, rolled)
 
+    def test_account_observed_at_key_persisted_tracked_and_cleared_on_rollover(self):
+        """Codex R11 Finding 1: ACCOUNT_OBSERVED_AT_KEY matches ACCOUNT_KEY lifecycle; row _measurement_observed_at is stripped."""
+        from datetime import date
+        from services.telemetry import pool_risk_snapshot as prs
+        from services.telemetry import test_pool_risk_snapshot as tprs
+
+        days = [date(2026, 12, 8), date(2026, 12, 9)]
+        pool_id = "pool-r11-accobs"
+        tenant_id = "tenant-dev"
+        rt_id = "rt-r11-accobs"
+        bid = "rtb-paper-001"
+        store_path = Path(self._tmp.name) / "r11-accobs.json"
+        store = RuntimeSummaryProjectionStore(str(store_path))
+        ev_07 = tprs._ladder_event(
+            "idle", rt_id, 0, days[0], effective_at="2026-12-08T01:00:00Z",
+            created=f"{days[0].isoformat()}T07:00:00Z", event_id="r11-acc-07",
+            pool=pool_id, tenant=tenant_id, binding=bid, version="3.0", digest="3" * 64,
+            risk_off=0.05, warn=0.025, fill_count=1,
+        )
+        ev_07["metadata"]["account_facts"]["cash"] = 98500.0
+        ev_07["metadata"]["account_facts"]["realized_pnl"] = -1500.0
+        raw = store.project_event(ev_07)
+        self.assertEqual(raw[prs.ACCOUNT_OBSERVED_AT_KEY], f"{days[0].isoformat()}T07:00:00Z")
+        self.assertEqual(set(raw[prs.ACCOUNT_KEY].keys()), {"initial_cash", "cash", "fill_count", "as_of"})
+        skey = next(iter(store._summaries))
+        state = store._pool_risk_backfill_state(store._summaries[skey])
+        self.assertEqual(state[prs.ACCOUNT_OBSERVED_AT_KEY], f"{days[0].isoformat()}T07:00:00Z")
+        served = store.get(rt_id, tenant_id=tenant_id)
+        self.assertNotIn(prs.ACCOUNT_OBSERVED_AT_KEY, served)
+        self.assertTrue(all("_measurement_observed_at" not in r for r in served["pool_risk_snapshots"]))
+
+        roll_hb = {
+            "event_id": "r11-acc-roll",
+            "event_type": "heartbeat",
+            "created_at": f"{days[1].isoformat()}T01:00:00Z",
+            "tenant_id": tenant_id,
+            "runtime_id": rt_id,
+            "binding_id": "rtb-paper-002",
+            "capital_pool_id": pool_id,
+            "deployment_stage": "paper",
+            "execution_mode": "paper",
+            "metrics": {},
+            "metadata": {
+                "runtime_binding_id": "rtb-paper-002",
+                "runtime_binding_effective_at": f"{days[1].isoformat()}T01:00:00Z",
+            },
+        }
+        rolled = store.project_event(roll_hb)
+        self.assertNotIn(prs.ACCOUNT_OBSERVED_AT_KEY, rolled)
+        self.assertNotIn(prs.ACCOUNT_KEY, rolled)
+        store.close()
+
 
 if __name__ == "__main__":
     unittest.main()

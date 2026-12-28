@@ -6119,3 +6119,366 @@ def test_round10_finding4_bidirectional_calendar_basis_calibration(tmp_path, mon
         monkeypatch, pool_policy, policy, dev_check, parent_check, fresh_served, up_served, days[-1],
         expected_verdict="passed", expected_code=0,
     )
+
+
+def _r11_make_policy_event(
+    rt: str,
+    idx: int,
+    day: date,
+    hour: str,
+    kind: str,
+    *,
+    cash: float = 100000.0,
+    realized_pnl: float = 0.0,
+    event_id: str,
+    pool: str = POOL,
+    mode: str = "idle",
+):
+    if kind == "resolved_05":
+        ev = _ladder_event(
+            mode, rt, idx, day, pool=pool, tenant="tenant-dev", created=f"{day}T{hour}:00:00Z",
+            event_id=event_id, version="3.0", digest="3" * 64,
+            risk_off=0.05, warn=0.025, fill_count=1,
+        )
+    elif kind == "missing_limits":
+        ev = _ladder_event(
+            mode, rt, idx, day, pool=pool, tenant="tenant-dev", created=f"{day}T{hour}:00:00Z",
+            event_id=event_id, version="3.0", digest="3" * 64,
+            risk_off=None, warn=None, fill_count=1,
+        )
+    elif kind == "no_policy":
+        ev = _r9_strip_pol(_ladder_event(
+            mode, rt, idx, day, pool=pool, tenant="tenant-dev", created=f"{day}T{hour}:00:00Z",
+            event_id=event_id, version="3.0", digest="3" * 64,
+            risk_off=0.05, warn=0.025, fill_count=1,
+        ))
+    elif kind == "read_error":
+        ev = _unavail(
+            _ladder_event(
+                mode, rt, idx, day, pool=pool, tenant="tenant-dev", created=f"{day}T{hour}:00:00Z",
+                event_id=event_id, version="3.0", digest="3" * 64,
+                risk_off=0.05, warn=0.025, fill_count=1,
+            ),
+            reason="CapitalPoolReadError", created=f"{day}T{hour}:00:00Z", event_id=event_id,
+        )
+    else:
+        raise ValueError(f"unknown kind: {kind}")
+    if mode == "idle":
+        ev["metadata"]["account_facts"]["cash"] = cash
+        ev["metadata"]["account_facts"]["realized_pnl"] = realized_pnl
+    return ev
+
+
+def _r11_plain_hb(rt: str, day: date, hour: str, event_id: str, *, pool: str = POOL) -> dict:
+    hb = {
+        **_event("heartbeat", created_at=f"{day}T{hour}:00:00Z"),
+        "tenant_id": "tenant-dev",
+        "runtime_id": rt,
+        "binding_id": "rtb-paper-001",
+        "capital_pool_id": pool,
+        "event_id": event_id,
+    }
+    meta = dict(hb.get("metadata") or {})
+    meta.pop("account_facts", None)
+    meta.pop("risk_policy_facts", None)
+    meta["runtime_binding_id"] = "rtb-paper-001"
+    hb["metadata"] = meta
+    return hb
+
+
+@pytest.mark.parametrize(
+    "e07_kind,e06_kind",
+    [
+        ("resolved_05", "resolved_05"),
+        ("resolved_05", "missing_limits"),
+        ("missing_limits", "resolved_05"),
+        ("no_policy", "resolved_05"),
+        ("resolved_05", "no_policy"),
+        ("read_error", "resolved_05"),
+        ("resolved_05", "read_error"),
+        ("no_policy", "missing_limits"),
+        ("missing_limits", "no_policy"),
+        ("read_error", "missing_limits"),
+        ("missing_limits", "read_error"),
+        ("no_policy", "read_error"),
+        ("read_error", "no_policy"),
+        ("read_error", "read_error"),
+    ],
+)
+@pytest.mark.parametrize("order", ["07_then_06", "06_then_07"])
+def test_round11_finding1_measurement_vs_policy_chronology_and_next_day_heartbeat(
+    tmp_path, monkeypatch, e07_kind, e06_kind, order
+):
+    """Codex R11 Finding 1: measurement & policy precedence are independent and ACCOUNT_KEY reconciles."""
+    pool_policy = _pool_health_module()
+    policy = pool_policy.load_policy()
+    dev_check = _load_daily_check()
+    parent_check = _load_parent_acceptance_check()
+
+    days = _trading_days_from(date(2026, 12, 8), 20)
+    d0, d1 = days[0], days[1]
+    rt = f"rt-r11f1-{e07_kind}-{e06_kind}-{order}"
+    e07 = _r11_make_policy_event(
+        rt, 0, d0, "07", e07_kind, cash=98500.0, realized_pnl=-1500.0, event_id=f"{rt}-07"
+    )
+    e06 = _r11_make_policy_event(
+        rt, 0, d0, "06", e06_kind, cash=100000.0, realized_pnl=0.0, event_id=f"{rt}-06"
+    )
+    pair = [e07, e06] if order == "07_then_06" else [e06, e07]
+    hb_d1 = _r11_plain_hb(rt, d1, "06", f"{rt}-d1-hb")
+    rest = [
+        _ladder_event(
+            "idle", rt, i, d, tenant="tenant-dev", created=f"{d}T06:00:00Z",
+            event_id=f"{rt}-d{i}", version="3.0", digest="3" * 64,
+            risk_off=0.05, warn=0.025, fill_count=1,
+        )
+        for i, d in enumerate(days[2:], start=2)
+    ]
+    seq = [*pair, hb_d1, *rest]
+    reader_ev = _r8_reader_events(seq)
+
+    fresh = RuntimeSummaryProjectionStore(path=str(tmp_path / "fresh.json"))
+    for ev in seq:
+        fresh.project_event(copy.deepcopy(ev))
+    fresh_raw = copy.deepcopy(next(iter(fresh._summaries.values())))
+    fresh_served = fresh.get(rt, tenant_id="tenant-dev")
+    fresh.close()
+
+    legacy_path = tmp_path / "legacy.json"
+    _write_real_b9495a9d_summary(legacy_path, seq)
+    catalog = _r8_catalog(rt, reader_ev)
+    up = RuntimeSummaryProjectionStore(path=str(legacy_path))
+    stats = up.backfill_pool_risk_ladder_history(
+        _r8_reader(reader_ev),
+        binding_store=catalog,
+        expected_event_inventory=lambda **_k: {e["event_id"]: e["binding_id"] for e in reader_ev},
+    )
+    assert stats["verified"] == 1
+    up_raw = copy.deepcopy(next(iter(up._summaries.values())))
+    up_served = up.get(rt, tenant_id="tenant-dev")
+    up.close()
+
+    assert fresh_raw[prs.ACCOUNT_KEY] == up_raw[prs.ACCOUNT_KEY]
+    assert set(up_raw[prs.ACCOUNT_KEY].keys()) <= {"initial_cash", "cash", "fill_count", "as_of"}
+    assert all("_sim_measured" not in r for r in up_raw[prs.ROWS_KEY])
+    assert fresh_served["pool_risk_snapshots"][0]["equity"] == 98500.0
+    assert up_served["pool_risk_snapshots"][0]["equity"] == 98500.0
+    assert fresh_served["pool_risk_snapshots"][0]["cash"] == 98500.0
+    assert up_served["pool_risk_snapshots"][0]["cash"] == 98500.0
+    assert fresh_served["pool_risk_snapshots"][0]["drawdown_pct"] == 0.015
+    assert up_served["pool_risk_snapshots"][0]["drawdown_pct"] == 0.015
+    assert fresh_served["pool_risk_snapshots"][1]["equity"] == 98500.0
+    assert up_served["pool_risk_snapshots"][1]["equity"] == 98500.0
+    assert fresh_served["pool_risk_snapshots"][1]["drawdown_pct"] == 0.015
+    assert up_served["pool_risk_snapshots"][1]["drawdown_pct"] == 0.015
+    if e07_kind == "resolved_05" and e06_kind == "resolved_05":
+        assert up_served["pool_risk_snapshots"][0]["drawdown_utilisation"] == 0.3
+        assert up_served["pool_risk_snapshots"][1]["drawdown_utilisation"] == 0.3
+    assert _r10_strip_history_meta(up_served["pool_risk_snapshots"]) == _r10_strip_history_meta(
+        fresh_served["pool_risk_snapshots"]
+    )
+    assert up_served["pool_observations"] == fresh_served["pool_observations"]
+    assert up_served["pool_drawdown_ladder_history"] == fresh_served["pool_drawdown_ladder_history"]
+    if (e07_kind, e06_kind) in (
+        ("resolved_05", "resolved_05"),
+        ("resolved_05", "missing_limits"),
+        ("no_policy", "resolved_05"),
+        ("resolved_05", "no_policy"),
+        ("resolved_05", "read_error"),
+    ):
+        exp_verdict, exp_code = "passed", 0
+    elif e07_kind == "read_error" and e06_kind == "resolved_05":
+        exp_verdict, exp_code = None, None
+    else:
+        exp_verdict, exp_code = "failed", 1
+    _r9_assert_parity(
+        monkeypatch, pool_policy, policy, dev_check, parent_check, fresh_served, up_served, days[-1],
+        expected_verdict=exp_verdict, expected_code=exp_code,
+    )
+
+    # Post-upgrade next-day plain heartbeat must stay at 98500.0 (never revert to 100000.0).
+    if (e07_kind, e06_kind) == ("resolved_05", "resolved_05") and order == "07_then_06":
+        post_path = tmp_path / "post_hb.json"
+        _write_real_b9495a9d_summary(post_path, pair)
+        pair_ev = _r8_reader_events(pair)
+        post = RuntimeSummaryProjectionStore(path=str(post_path))
+        st_post = post.backfill_pool_risk_ladder_history(
+            _r8_reader(pair_ev),
+            binding_store=_r8_catalog(rt, pair_ev),
+            expected_event_inventory=lambda **_k: {e["event_id"]: e["binding_id"] for e in pair_ev},
+        )
+        assert st_post["verified"] == 1
+        post_raw = copy.deepcopy(next(iter(post._summaries.values())))
+        assert post_raw[prs.ACCOUNT_KEY]["cash"] == 98500.0
+        post.project_event(copy.deepcopy(hb_d1))
+        post_served = post.get(rt, tenant_id="tenant-dev")
+        post.close()
+        assert post_served["pool_risk_snapshots"][0]["equity"] == 98500.0
+        assert post_served["pool_risk_snapshots"][1]["equity"] == 98500.0
+        assert post_served["pool_risk_snapshots"][1]["drawdown_utilisation"] == 0.3
+
+    # Out-of-order d0 06Z -> d1 plain heartbeat -> d0 07Z must propagate 98500.0 to d1.
+    if (e07_kind, e06_kind) == ("resolved_05", "resolved_05") and order == "06_then_07":
+        ooo_seq = [e06, hb_d1, e07, *rest]
+        ooo_reader_ev = _r8_reader_events(ooo_seq)
+        ooo_fresh = RuntimeSummaryProjectionStore(path=str(tmp_path / "ooo_fresh.json"))
+        for ev in ooo_seq:
+            ooo_fresh.project_event(copy.deepcopy(ev))
+        ooo_fresh_served = ooo_fresh.get(rt, tenant_id="tenant-dev")
+        ooo_fresh.close()
+
+        ooo_legacy = tmp_path / "ooo_legacy.json"
+        _write_real_b9495a9d_summary(ooo_legacy, ooo_seq)
+        ooo_up = RuntimeSummaryProjectionStore(path=str(ooo_legacy))
+        st_ooo = ooo_up.backfill_pool_risk_ladder_history(
+            _r8_reader(ooo_reader_ev),
+            binding_store=_r8_catalog(rt, ooo_reader_ev),
+            expected_event_inventory=lambda **_k: {e["event_id"]: e["binding_id"] for e in ooo_reader_ev},
+        )
+        assert st_ooo["verified"] == 1
+        ooo_up_served = ooo_up.get(rt, tenant_id="tenant-dev")
+        ooo_up.close()
+
+        assert ooo_fresh_served["pool_risk_snapshots"][0]["equity"] == 98500.0
+        assert ooo_fresh_served["pool_risk_snapshots"][1]["equity"] == 98500.0
+        assert ooo_up_served["pool_risk_snapshots"][0]["equity"] == 98500.0
+        assert ooo_up_served["pool_risk_snapshots"][1]["equity"] == 98500.0
+        assert _r10_strip_history_meta(ooo_up_served["pool_risk_snapshots"]) == _r10_strip_history_meta(
+            ooo_fresh_served["pool_risk_snapshots"]
+        )
+
+
+@pytest.mark.parametrize(
+    "perm",
+    [
+        (0, 1, 2),
+        (0, 2, 1),
+        (1, 0, 2),
+        (1, 2, 0),
+        (2, 0, 1),
+        (2, 1, 0),
+    ],
+)
+def test_round11_finding2_per_day_failure_not_masked_by_later_day_failure(tmp_path, monkeypatch, perm):
+    """Codex R11 Finding 2: d1's failure never masks d0's later same-day failure."""
+    pool_policy = _pool_health_module()
+    policy = pool_policy.load_policy()
+    dev_check = _load_daily_check()
+    parent_check = _load_parent_acceptance_check()
+
+    days = _trading_days_from(date(2026, 12, 8), 20)
+    d0, d1 = days[0], days[1]
+    rt = f"rt-r11f2-{''.join(map(str, perm))}"
+    e_d0_06 = _r11_make_policy_event(rt, 0, d0, "06", "resolved_05", event_id=f"{rt}-d0-06")
+    e_d1_06 = _r11_make_policy_event(rt, 1, d1, "06", "read_error", event_id=f"{rt}-d1-06")
+    e_d0_07 = _r11_make_policy_event(rt, 0, d0, "07", "read_error", event_id=f"{rt}-d0-07")
+    tri = (e_d0_06, e_d1_06, e_d0_07)
+    rest = [
+        _ladder_event(
+            "idle", rt, i, d, tenant="tenant-dev", created=f"{d}T06:00:00Z",
+            event_id=f"{rt}-d{i}", version="3.0", digest="3" * 64,
+            risk_off=0.05, warn=0.025, fill_count=1,
+        )
+        for i, d in enumerate(days[2:], start=2)
+    ]
+    seq = [tri[perm[0]], tri[perm[1]], tri[perm[2]], *rest]
+    reader_ev = _r8_reader_events(seq)
+
+    fresh = RuntimeSummaryProjectionStore(path=str(tmp_path / "fresh.json"))
+    for ev in seq:
+        fresh.project_event(copy.deepcopy(ev))
+    fresh_served = fresh.get(rt, tenant_id="tenant-dev")
+    fresh.close()
+
+    legacy_path = tmp_path / "legacy.json"
+    _write_real_b9495a9d_summary(legacy_path, seq)
+    catalog = _r8_catalog(rt, reader_ev)
+    up = RuntimeSummaryProjectionStore(path=str(legacy_path))
+    stats = up.backfill_pool_risk_ladder_history(
+        _r8_reader(reader_ev),
+        binding_store=catalog,
+        expected_event_inventory=lambda **_k: {e["event_id"]: e["binding_id"] for e in reader_ev},
+    )
+    assert stats["verified"] == 1
+    up_served = up.get(rt, tenant_id="tenant-dev")
+    up.close()
+
+    expected_u = {"reason": "CapitalPoolReadError", "observed_at": f"{d0}T07:00:00Z"}
+    assert fresh_served["pool_risk_snapshots"][0]["drawdown_limit"] == 0.05
+    assert up_served["pool_risk_snapshots"][0]["drawdown_limit"] == 0.05
+    assert fresh_served["pool_risk_snapshots"][0]["policy_unavailable"] == expected_u
+    assert up_served["pool_risk_snapshots"][0]["policy_unavailable"] == expected_u
+    assert fresh_served["pool_risk_snapshots"][1]["policy_ref"]["unavailable_reason"] == "CapitalPoolReadError"
+    assert up_served["pool_risk_snapshots"][1]["policy_ref"]["unavailable_reason"] == "CapitalPoolReadError"
+    assert _r10_strip_history_meta(up_served["pool_risk_snapshots"]) == _r10_strip_history_meta(
+        fresh_served["pool_risk_snapshots"]
+    )
+    _r9_assert_parity(
+        monkeypatch, pool_policy, policy, dev_check, parent_check, fresh_served, up_served, days[-1],
+        expected_verdict="failed", expected_code=1,
+    )
+
+
+@pytest.mark.parametrize("early_hour", ["06", "04"])
+@pytest.mark.parametrize("order", ["d1_val07_err", "val07_d1_err", "err_val07_d1", "d1_err_val07"])
+def test_round11_finding3_policyless_rank2_does_not_block_derived_recompute(
+    tmp_path, monkeypatch, early_hour, order
+):
+    """Codex R11 Finding 3: policy-less rank=2 row never blocks explicit read-error recompute."""
+    pool_policy = _pool_health_module()
+    policy = pool_policy.load_policy()
+    dev_check = _load_daily_check()
+    parent_check = _load_parent_acceptance_check()
+
+    days = _trading_days_from(date(2026, 12, 8), 20)
+    d0, d1 = days[0], days[1]
+    rt = f"rt-r11f3-{early_hour}-{order}"
+    e_d1 = _r11_make_policy_event(rt, 1, d1, "06", "no_policy", event_id=f"{rt}-d1")
+    e_val07 = _r11_make_policy_event(
+        rt, 0, d0, "07", "no_policy", mode="valuation", event_id=f"{rt}-val07"
+    )
+    e_err = _r11_make_policy_event(
+        rt, 0, d0, early_hour, "read_error", mode="idle", event_id=f"{rt}-err{early_hour}"
+    )
+    by_name = {"d1": e_d1, "val07": e_val07, "err": e_err}
+    rest = [
+        _ladder_event(
+            "idle", rt, i, d, tenant="tenant-dev", created=f"{d}T06:00:00Z",
+            event_id=f"{rt}-d{i}", version="3.0", digest="3" * 64,
+            risk_off=0.05, warn=0.025, fill_count=1,
+        )
+        for i, d in enumerate(days[2:], start=2)
+    ]
+    seq = [*[by_name[k] for k in order.split("_")], *rest]
+    reader_ev = _r8_reader_events(seq)
+
+    fresh = RuntimeSummaryProjectionStore(path=str(tmp_path / "fresh.json"))
+    for ev in seq:
+        fresh.project_event(copy.deepcopy(ev))
+    fresh_served = fresh.get(rt, tenant_id="tenant-dev")
+    fresh.close()
+
+    legacy_path = tmp_path / "legacy.json"
+    _write_real_b9495a9d_summary(legacy_path, seq)
+    catalog = _r8_catalog(rt, reader_ev)
+    up = RuntimeSummaryProjectionStore(path=str(legacy_path))
+    stats = up.backfill_pool_risk_ladder_history(
+        _r8_reader(reader_ev),
+        binding_store=catalog,
+        expected_event_inventory=lambda **_k: {e["event_id"]: e["binding_id"] for e in reader_ev},
+    )
+    assert stats["verified"] == 1
+    up_served = up.get(rt, tenant_id="tenant-dev")
+    up.close()
+
+    assert fresh_served["pool_risk_snapshots"][0]["policy_ref"]["unavailable_reason"] == "risk_policy_facts_missing"
+    assert up_served["pool_risk_snapshots"][0]["policy_ref"]["unavailable_reason"] == "risk_policy_facts_missing"
+    assert fresh_served["pool_risk_snapshots"][1]["policy_ref"]["unavailable_reason"] == "CapitalPoolReadError"
+    assert up_served["pool_risk_snapshots"][1]["policy_ref"]["unavailable_reason"] == "CapitalPoolReadError"
+    assert _r10_strip_history_meta(up_served["pool_risk_snapshots"]) == _r10_strip_history_meta(
+        fresh_served["pool_risk_snapshots"]
+    )
+    _r9_assert_parity(
+        monkeypatch, pool_policy, policy, dev_check, parent_check, fresh_served, up_served, days[-1],
+        expected_verdict="failed", expected_code=1,
+    )
