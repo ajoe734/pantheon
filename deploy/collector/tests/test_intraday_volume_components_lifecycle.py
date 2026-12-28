@@ -2428,3 +2428,115 @@ def test_a_refusal_blocks_by_the_day_a_request_would_be_sent(tmp_path, test_hash
                 started=at(*started), finished=at(*finished))
     assert len(transport.calls) == 1
     assert runner.state_store.peek_source_state(KEY).to_dict() == before
+
+
+def test_a_tick_replayed_for_an_earlier_day_cannot_reset_a_later_days_quota(tmp_path, test_hasher, frozen_clock):
+    transport = _two_day_transport()
+    host, _, runner = setup(tmp_path, test_hasher, transport)
+    for n in range(6):
+        when = at(f"18:{n}0", "2026-12-23")
+        _manual_scope(runner, f"m{n}", dates=[DAY], started=when, finished=when)
+
+    assert capture(make_runner(host, transport, test_hasher), "18:00") == "failed:VolumeComponentsCapacityError"
+    assert capture(runner, "19:20", "2026-12-23") == "failed:VolumeComponentsCapacityError"
+
+    assert len(transport.calls) == 24
+    assert runner.state_store.get_daily_quota_usage(KEY, "2026-12-23") == 24
+
+
+def test_a_tick_replayed_for_an_earlier_day_cannot_overwrite_a_later_days_snapshot(tmp_path, test_hasher):
+    transport = _two_day_transport()
+    transport.register(component_url(CATEGORIES[0], "2026-12-23"), "error", http_status=500)
+    host, _, runner = setup(tmp_path, test_hasher, transport)
+    assert capture(runner, "18:00") == "captured"
+    for clock in ("18:00", "18:20", "18:40", "19:00", "19:20", "19:40", "20:00"):
+        capture(runner, clock, "2026-12-23")
+    newer, published = status(host), (host / "status.json").read_bytes()
+    assert (newer["state"], newer["attempt_count"]) == ("gave_up", 6)
+
+    assert capture(make_runner(host, transport, test_hasher), "18:00") == "already_captured"
+
+    assert (host / "status.json").read_bytes() == published
+    assert runner.state_store.close_capture_status()[KEY] == newer
+    assert capture(runner, "20:20", "2026-12-23") == "gave_up"
+    assert len(transport.calls) == 4 + 6
+
+
+def test_a_stale_tick_for_an_uncaptured_day_sends_nothing_once_a_later_day_is_stored(tmp_path, test_hasher):
+    host, transport, runner = setup(tmp_path, test_hasher, symbols=None)
+    assert capture(runner, "18:00", "2026-12-23") == "not_configured"
+    list_symbols(host)
+
+    assert capture(runner, "18:00") == "gave_up"
+
+    assert transport.calls == []
+    assert status(host)["trade_date"] == "2026-12-23"
+
+
+def test_the_state_store_never_replaces_a_later_days_snapshot(tmp_path):
+    store = runner_module.CollectorStateStore(tmp_path / "state.json")
+    assert store.record_close_capture(SOURCE, {"trade_date": "2026-12-23", "attempt_count": 2})
+
+    assert not store.record_close_capture(SOURCE, {"trade_date": DAY, "attempt_count": 0})
+
+    assert store.close_capture_status()[SOURCE] == {"trade_date": "2026-12-23", "attempt_count": 2}
+
+
+def _price_429(runner) -> None:
+    """Another process's price run is told to back off for three days."""
+    runner.state_store.record_run_outcome(
+        source_id=SOURCE, run_id="price", finished_at="2026-12-22T10:00:00Z",
+        policy_hash=runner.config.get_source(SOURCE).policy_hash,
+        block_reason="http_429: rate limited", retry_after="259200", http_status=429)
+
+
+@pytest.mark.parametrize("sent_before_the_refusal", [0, 1])
+def test_a_price_pause_recorded_mid_run_stops_every_later_request(
+        tmp_path, test_hasher, monkeypatch, frozen_clock, sent_before_the_refusal):
+    host, transport, runner = setup(tmp_path, test_hasher)
+    other = make_runner(host, transport, test_hasher)
+    if sent_before_the_refusal:
+        send = transport.request
+
+        def send_then_refuse(url, **kwargs):
+            response = send(url, **kwargs)
+            _price_429(other)
+            return response
+
+        monkeypatch.setattr(transport, "request", send_then_refuse)
+    else:
+        scan = runner_module._volume_components_date_usage
+
+        def refuse_during_scan(*args):
+            _price_429(other)
+            return scan(*args)
+
+        monkeypatch.setattr(runner_module, "_volume_components_date_usage", refuse_during_scan)
+
+    assert capture(runner, "18:00") == "failed:SourcePausedError"
+
+    assert len(transport.calls) == sent_before_the_refusal and bundle_dirs(host) == []
+    assert status(host)["attempt_count"] == sent_before_the_refusal
+    assert runner.state_store.get_daily_quota_usage(KEY, DAY) == sent_before_the_refusal
+    price = runner.state_store.peek_source_state(SOURCE)
+    assert price.paused and price.retry_at.startswith("2026-12-25T10:00")
+
+
+def test_a_403_then_429_pause_without_a_deadline_refuses_until_one_is_set(tmp_path, test_hasher, frozen_clock):
+    """The state the earlier collector wrote; the recovery is recorded in the task evidence."""
+    host, transport, runner = setup(tmp_path, test_hasher, _two_day_transport())
+    state_file = runner.state_store.state_file
+    entry = {
+        "source_id": SOURCE, "consecutive_blocks": 2, "paused": True, "paused_reason": "blocked",
+        "paused_policy_hash": "earlier-policy", "last_run_id": "old", "last_run_at": "2026-12-20T10:00:00Z",
+        "last_status": "paused", "block_history": ["http_403: denied", "http_429: slow down"], "retry_at": None,
+    }
+    state_file.parent.mkdir(parents=True, exist_ok=True)
+    state_file.write_text(json.dumps({"sources": {SOURCE: entry}, "quotas": {}}), encoding="utf-8")
+    assert capture(runner, "18:00") == "failed:CollectorStateError"
+
+    entry["retry_at"] = "2026-12-23T10:00:00Z"
+    state_file.write_text(json.dumps({"sources": {SOURCE: entry}, "quotas": {}}), encoding="utf-8")
+    assert capture(runner, "18:20") == "failed:SourcePausedError"
+    assert transport.calls == []
+    assert capture(runner, "18:00", "2026-12-23") == "captured"  # deadline passed and the policy changed

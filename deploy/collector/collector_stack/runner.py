@@ -732,7 +732,7 @@ class CollectorRunner:
     ) -> RunOutcome:
         """Admission, request, publish and refusal accounting; the caller holds the publish lock.
 
-        ``on_request`` runs once every check has passed, right before the first request.
+        ``on_request`` runs once, right before the first request is sent and after its last checks.
         ``clock_start`` is the monotonic reading at the moment ``finished_at`` names, so a refusal is
         dated when it arrived, after any earlier work of the same tick.
         """
@@ -835,20 +835,29 @@ class CollectorRunner:
         requests = len(days) * len(TWSE_VOLUME_COMPONENT_REPORTS)
         cap_reached = f"volume components are at today's request cap of {VOLUME_COMPONENTS_MAX_REQUESTS_PER_DAY}"
 
+        first_request = True
+
         def reserve_request() -> None:
+            """Runs holding the host gate, right before each send."""
+            nonlocal first_request
             while True:
-                day = today()
-                if not self.state_store.reserve_daily_units(
-                        VOLUME_COMPONENTS_STATE_KEY, day, 1, VOLUME_COMPONENTS_MAX_REQUESTS_PER_DAY):
-                    raise VolumeComponentsCapacityError(cap_reached)
+                with self.state_store.transaction():  # no price refusal can land between check and reservation
+                    # A price run may have been refused since admission; its state is only read here.
+                    self._admit_source(VOLUME_COMPONENTS_SOURCE, utc_iso(clock_now()), read_only=True)
+                    day = today()
+                    if not self.state_store.reserve_daily_units(
+                            VOLUME_COMPONENTS_STATE_KEY, day, 1, VOLUME_COMPONENTS_MAX_REQUESTS_PER_DAY):
+                        raise VolumeComponentsCapacityError(cap_reached)
                 if today() == day:  # waiting for the state lock or writing may have crossed midnight
-                    return
+                    break
+            if first_request:
+                first_request = False
+                on_request()
 
         # A run that cannot finish on today's allowance asks for nothing; the publish lock keeps it ours.
         if (self.state_store.get_daily_quota_usage(VOLUME_COMPONENTS_STATE_KEY, today()) + requests
                 > VOLUME_COMPONENTS_MAX_REQUESTS_PER_DAY):
             raise VolumeComponentsCapacityError(cap_reached)
-        on_request()
         collector = self.build_collector(policy)
         for fetcher in _fetchers(collector):
             fetcher.transport = _DailyQuotaTransport(fetcher.transport, reserve_request)
@@ -1262,9 +1271,9 @@ def capture_same_day_close(
                 snapshot["last_attempt_at"] = utc_iso(now)
                 if state != "captured" and not snapshot["first_failure_at"]:
                     snapshot["first_failure_at"] = utc_iso(now)
-            runner.state_store.record_close_capture(source_id, snapshot)
-            # Reuse existing status publication, retaining ordinary source outcome fields.
-            runner.bundle_writer.publish_close_capture(now=utc_iso(now))
+            if runner.state_store.record_close_capture(source_id, snapshot):
+                # Reuse existing status publication, retaining ordinary source outcome fields.
+                runner.bundle_writer.publish_close_capture(now=utc_iso(now))
 
         if trade_date in _load(ledger):
             result.sources[source_id] = "already_captured"
@@ -1375,6 +1384,10 @@ def capture_post_close_suspension(
         return CloseCaptureResult(trade_date, "outside_window")
 
     result = CloseCaptureResult(trade_date, "attempted")
+    newest = runner.state_store.close_capture_status().get(POST_CLOSE_SUSPENSION_SOURCE, {}).get("trade_date", "")
+    if str(newest) > trade_date:  # a stale tick could not count its requests against the day's cap
+        result.sources = {f"{POST_CLOSE_SUSPENSION_SOURCE}:{v}": "gave_up" for v in POST_CLOSE_SUSPENSION_VENUES}
+        return result
     snapshot = runner.state_store.close_capture_state(POST_CLOSE_SUSPENSION_SOURCE, trade_date)
     snapshot.update(trade_date=trade_date)
     snapshot.setdefault("attempt_count", 0)
@@ -1745,8 +1758,8 @@ def _capture_volume_components_locked(
         snapshot.update(state=state, last_reason=reason)
         if state != "captured" and not snapshot["first_failure_at"]:
             snapshot["first_failure_at"] = utc_iso(now)
-        runner.state_store.record_close_capture(key, snapshot)
-        runner.bundle_writer.publish_close_capture(now=utc_iso(now))
+        if runner.state_store.record_close_capture(key, snapshot):
+            runner.bundle_writer.publish_close_capture(now=utc_iso(now))
 
     def done(outcome: str, state: str, reason: str | None) -> None:
         result.sources[key] = outcome
@@ -1779,7 +1792,9 @@ def _capture_volume_components_locked(
         if _recover_volume_bundle(runner, run_id, trade_date):
             _mark(ledger, trade_date, run_id)
             return done("captured", "captured", None)
-        if snapshot.get("state") == "gave_up":
+        # A tick older than the stored day sends nothing: its attempts could no longer be counted.
+        newest = runner.state_store.close_capture_status().get(key, {}).get("trade_date", "")
+        if snapshot.get("state") == "gave_up" or str(newest) > trade_date:
             result.sources[key] = "gave_up"
             return
         symbols, problem = load_volume_component_symbols(runner.root_dir)

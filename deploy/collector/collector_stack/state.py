@@ -474,10 +474,16 @@ class CollectorStateStore:
         return dict(snapshot) if snapshot.get("trade_date") == trade_date else {}
 
     @_transaction
-    def record_close_capture(self, source_id: str, snapshot: Mapping[str, Any]) -> None:
+    def record_close_capture(self, source_id: str, snapshot: Mapping[str, Any]) -> bool:
+        """Store one trade date's snapshot, unless a later trade date's is already stored."""
         data = self._load_all()
-        data.setdefault("close_capture", {})[source_id] = dict(snapshot)
+        entries = data.setdefault("close_capture", {})
+        stored = entries.get(source_id)
+        if isinstance(stored, Mapping) and str(stored.get("trade_date", "")) > str(snapshot.get("trade_date", "")):
+            return False
+        entries[source_id] = dict(snapshot)
         self._save_all(data)
+        return True
 
     @_transaction
     def close_capture_status(self) -> dict[str, Any]:
@@ -504,11 +510,12 @@ class CollectorStateStore:
 
     @_transaction
     def reserve_daily_units(self, quota_key: str, date_str: str, units: int, cap: int) -> bool:
-        """Reserve ``units`` of one day's ``cap``. Only that day's count is kept, so the entry stays one line."""
+        """Reserve ``units`` of one day's ``cap``. Only the latest day's count is kept, so the entry stays one
+        line; a day before it is refused, as its count is gone and reserving would reset the later one."""
         data = self._load_all()
         quotas = data["quotas"]
         used = self._quota_count(quotas, quota_key, date_str)
-        if used + units > cap:
+        if used + units > cap or any(day > date_str for day in quotas.get(quota_key, {})):
             return False
         quotas[quota_key] = {date_str: used + units}
         self._save_all(data)
