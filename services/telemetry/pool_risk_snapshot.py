@@ -389,6 +389,24 @@ def _is_quarantined_pre_upgrade_row(row: Mapping[str, Any]) -> bool:
     return isinstance(ref, Mapping) and ref.get("unavailable_reason") == _QUARANTINE_UNAVAILABLE_REASON
 
 
+def _row_has_own_valuation_policy(row: Mapping[str, Any]) -> bool:
+    """True when a rank>=2 valuation row carries its own resolved policy (no borrowed basis)."""
+    if int(row.get("_rank", 1)) < 2 or not _policy_resolved(row):
+        return False
+    ref = row.get("policy_ref")
+    return isinstance(ref, Mapping) and not ref.get("basis")
+
+
+def _is_rank1_missing_policy_row(row: Mapping[str, Any]) -> bool:
+    """True when a rank=1 row only holds the policy-less missing-facts marker."""
+    return (
+        int(row.get("_rank", 1)) == 1
+        and _policy_unavailable(row)
+        and row["policy_ref"].get("unavailable_reason") == "risk_policy_facts_missing"
+        and not row.get("_policy_observed_at")
+    )
+
+
 def _newer_unavailable(existing: Any, incoming: Any) -> Optional[dict[str, Any]]:
     ex_ok = isinstance(existing, Mapping)
     in_ok = isinstance(incoming, Mapping)
@@ -607,14 +625,9 @@ def upsert(rows: list[dict[str, Any]], base: dict[str, Any], *, rank: int,
         ):
             base_pobs = base.get("_policy_observed_at")
             row_fail_obs = row.get("_observed_at") or row.get("_policy_observed_at") or row.get("valuation_as_of")
-            is_rank1_missing_cache = (
-                int(row.get("_rank", 1)) == 1
-                and row["policy_ref"].get("unavailable_reason") == "risk_policy_facts_missing"
-                and not row.get("_policy_observed_at")
-            )
             row_fail_obj = (
                 {"reason": row["policy_ref"]["unavailable_reason"], "observed_at": row_fail_obs}
-                if not is_rank1_missing_cache
+                if not _is_rank1_missing_policy_row(row)
                 and int(row.get("_rank", 1)) >= 1
                 and (base_pobs is None or row_fail_obs is None or _ts_compare(row_fail_obs, base_pobs) == 1)
                 else None
@@ -666,6 +679,32 @@ def upsert(rows: list[dict[str, Any]], base: dict[str, Any], *, rank: int,
                     and _ts_compare(cand_u.get("observed_at"), eff_pobs) != 1
                 ):
                     cand_u = None
+                if (
+                    not _row_has_own_valuation_policy(row)
+                    and base_pobs is not None
+                    and (row_pobs is None or _ts_compare(base_pobs, row_pobs) == 1)
+                ):
+                    merged = _merge_policy(row, base, cand_u)
+                    merged["_rank"] = row.get("_rank", 1)
+                    if _digest(merged) == _digest(row):
+                        updated_row = dict(row)
+                        changed_meta = False
+                        if updated_row.get("_policy_observed_at") != base_pobs:
+                            updated_row["_policy_observed_at"] = base_pobs
+                            changed_meta = True
+                        if cand_u != kept_u:
+                            if cand_u is not None:
+                                updated_row["policy_unavailable"] = dict(cand_u)
+                            else:
+                                updated_row.pop("policy_unavailable", None)
+                            changed_meta = True
+                        if not changed_meta:
+                            return rows, "unchanged"
+                        rows[index] = updated_row
+                        return rows, "replaced"
+                    rows[index] = {**merged, "previous_digest": row.get("digest"),
+                                   "revision": int(row.get("revision") or 1) + 1}
+                    return rows, "replaced"
                 if cand_u != kept_u:
                     updated_row = dict(row)
                     if cand_u is not None:
@@ -682,10 +721,17 @@ def upsert(rows: list[dict[str, Any]], base: dict[str, Any], *, rank: int,
                 if row_pobs is not None and base_pobs is not None and _ts_compare(base_pobs, row_pobs) == -1:
                     return rows, "ignored_stale"
             elif _policy_unavailable(row) and _policy_unavailable(base):
-                row_pobs = row.get("_observed_at") or row.get("_policy_observed_at")
-                base_pobs = base.get("_observed_at") or base.get("_policy_observed_at")
-                if row_pobs is not None and base_pobs is not None and _ts_compare(base_pobs, row_pobs) == -1:
+                row_missing = _is_rank1_missing_policy_row(row)
+                base_missing = _is_rank1_missing_policy_row(base)
+                if row_missing and not base_missing:
+                    pass
+                elif not row_missing and base_missing:
                     return rows, "ignored_stale"
+                else:
+                    row_pobs = row.get("_observed_at") or row.get("_policy_observed_at")
+                    base_pobs = base.get("_observed_at") or base.get("_policy_observed_at")
+                    if row_pobs is not None and base_pobs is not None and _ts_compare(base_pobs, row_pobs) == -1:
+                        return rows, "ignored_stale"
         if _policy_resolved(base) and isinstance(base.get("policy_unavailable"), Mapping):
             base_pobs = base.get("_policy_observed_at")
             b_u_obs = base["policy_unavailable"].get("observed_at")
@@ -1837,7 +1883,9 @@ def _build_verified_replay_plan(
     # Simulate rank-1 and rank-2 rows together using the exact same observation/build_base/
     # build_idle_base/upsert rules as live projection, with strict per-binding isolation.
     sim_rows: list[dict[str, Any]] = []
-    holidays = {date.fromisoformat(d) for d in current.get(HOLIDAYS_KEY) or []}
+    existing_holidays = {date.fromisoformat(d) for d in current.get(HOLIDAYS_KEY) or []}
+    sim_holidays: set[date] = set()
+    first_holiday_day: Optional[str] = None
     # Per-binding chronological timeline (strictly per binding — zero cross-binding carryover).
     binding_first_day: dict[str, str] = {}
     binding_first_dt: dict[str, datetime] = {}
@@ -1929,7 +1977,15 @@ def _build_verified_replay_plan(
             if obs is None:
                 continue
             new_holidays, _ = holidays_from_marks(obs.get("mark_refs") or [])
-            holidays |= new_holidays
+            if new_holidays:
+                sim_holidays |= new_holidays
+                hol_days = [obs_iso]
+                val_dt = _parse(obs.get("as_of"))
+                if val_dt is not None:
+                    hol_days.append(val_dt.astimezone(ZoneInfo(_CLOSES[_DEFAULT_MARKET][0])).date().isoformat())
+                cand_hday = min(hol_days)
+                if first_holiday_day is None or cand_hday < first_holiday_day:
+                    first_holiday_day = cand_hday
             b_has_idle_val[bid] = True
             basis_name = "last_valuation_event"
         elif ev_type == "runtime_state_snapshot":
@@ -2055,7 +2111,7 @@ def _build_verified_replay_plan(
                 )
 
         after_close_day = _taipei_day_after_close(created_at)
-        if after_close_day is not None and is_trading_day(after_close_day, holidays):
+        if after_close_day is not None and is_trading_day(after_close_day, sim_holidays):
             has_rank2 = any(
                 r.get("as_of") == after_close_day.isoformat()
                 and r.get("pool_id") == pool_str
@@ -2084,7 +2140,7 @@ def _build_verified_replay_plan(
                     metadata=idle_meta,
                     pool_id=pool_str,
                     binding=ev.get("persona_capital_binding_id") or current.get("persona_capital_binding_id"),
-                    holidays=holidays,
+                    holidays=sim_holidays,
                     never_filled=False,
                 )
                 if idle_base is not None:
@@ -2100,21 +2156,72 @@ def _build_verified_replay_plan(
                     )
 
     # Reconcile later same-day policy changes (e.g. non-flat snapshot or failed read) onto
-    # rank=1 simulated rows even when no second flat/idle row was produced.
+    # rank=1 simulated rows and borrowed-policy rank=2 rows even when no second flat/idle
+    # row was produced. Independent rank=2 valuation policies only reconcile sidecars.
     for sr in sim_rows:
-        if int(sr.get("_rank", 0)) != 1:
-            continue
+        sr_rank = int(sr.get("_rank", 0))
         sr_bid = str(sr.get("_runtime_binding_id") or "").strip()
         sr_day = _iso_day_str(sr.get("as_of"))
         if not sr_bid or sr_day is None:
             continue
-        eff_pol, eff_pobs = _effective_policy_for_day(sr_bid, sr_day)
-        if eff_pol is not None:
-            _apply_policy_to_row(sr, eff_pol)
-            if eff_pobs is not None:
-                sr["_policy_observed_at"] = eff_pobs
-            elif _policy_unavailable(sr):
-                sr.pop("_policy_observed_at", None)
+        if sr_rank == 1:
+            eff_pol, eff_pobs = _effective_policy_for_day(sr_bid, sr_day)
+            if eff_pol is not None:
+                _apply_policy_to_row(sr, eff_pol)
+                if eff_pobs is not None:
+                    sr["_policy_observed_at"] = eff_pobs
+                elif _policy_unavailable(sr):
+                    sr.pop("_policy_observed_at", None)
+        elif sr_rank == 2:
+            st = day_state.get((sr_bid, sr_day))
+            if not _row_has_own_valuation_policy(sr):
+                if st is not None and st["resolved"] is not None:
+                    eff_pol = dict(st["resolved"])
+                    res_at = st["resolved_at"]
+                    cand_u: Optional[dict[str, Any]] = None
+                    fail_cands: list[Any] = [
+                        st["unavail"],
+                        sr.get("policy_unavailable") if isinstance(sr.get("policy_unavailable"), Mapping) else None,
+                    ]
+                    if _policy_unavailable(sr):
+                        fail_cands.append({
+                            "reason": sr["policy_ref"]["unavailable_reason"],
+                            "observed_at": sr.get("_observed_at") or sr.get("_policy_observed_at") or sr.get("valuation_as_of"),
+                        })
+                    for fc in fail_cands:
+                        if not isinstance(fc, Mapping) or not fc.get("reason"):
+                            continue
+                        f_obs = fc.get("observed_at")
+                        if res_at is not None and f_obs is not None and _ts_compare(f_obs, res_at) != 1:
+                            continue
+                        cand_u = _newer_unavailable(cand_u, fc)
+                    if cand_u is not None:
+                        eff_pol["_unavailable"] = cand_u
+                    _apply_policy_to_row(sr, eff_pol)
+                    bounded_pobs = _bounded_ladder_text(res_at, _MAX_POLICY_OBSERVED_AT_BYTES)
+                    if bounded_pobs is not None:
+                        sr["_policy_observed_at"] = bounded_pobs
+                    sr.pop("_observed_at", None)
+            else:
+                kept_u = sr.get("policy_unavailable") if isinstance(sr.get("policy_unavailable"), Mapping) else None
+                day_u = st["unavail"] if st is not None and isinstance(st.get("unavail"), Mapping) else None
+                sr_pobs = sr.get("_policy_observed_at")
+                st_res_at = st["resolved_at"] if st is not None and st["resolved"] is not None else None
+                eff_pobs = sr_pobs
+                if st_res_at is not None and (eff_pobs is None or _ts_compare(st_res_at, eff_pobs) == 1):
+                    eff_pobs = st_res_at
+                cand_u = _newer_unavailable(kept_u, day_u)
+                if (
+                    isinstance(cand_u, Mapping)
+                    and eff_pobs is not None
+                    and cand_u.get("observed_at") is not None
+                    and _ts_compare(cand_u.get("observed_at"), eff_pobs) != 1
+                ):
+                    cand_u = None
+                if cand_u is not None:
+                    sr["policy_unavailable"] = dict(cand_u)
+                else:
+                    sr.pop("policy_unavailable", None)
 
     effective_order = [b.strip() for b in binding_order if isinstance(b, str) and b.strip()]
     for b in binding_order_seen:
@@ -2203,6 +2310,8 @@ def _build_verified_replay_plan(
                 if sim_row is not None and int(sim_row.get("_rank", 0)) == 2:
                     if explicit and (explicit not in effective_order_set or (sim_bid and explicit != sim_bid)):
                         return None
+                    if not explicit and sim_bid and _bounded_ladder_text(sim_bid, _MAX_LADDER_BINDING_ID_BYTES) is None:
+                        return None
                     if (
                         row.get("valuation_as_of")
                         and sim_row.get("valuation_as_of")
@@ -2216,9 +2325,16 @@ def _build_verified_replay_plan(
                     proven = _prove_row_binding(row, day_iso)
                     if proven is None or (sim_bid and proven != sim_bid):
                         return None
+                    if not explicit and _bounded_ladder_text(proven, _MAX_LADDER_BINDING_ID_BYTES) is None:
+                        return None
                     row_proven_bindings[day_iso] = proven
-                elif sim_row is None and _row_has_ladder_evidence(row) and not explicit:
-                    return None
+                elif sim_row is None:
+                    proven = _prove_row_binding(row, day_iso)
+                    if proven is None:
+                        return None
+                    if not explicit and _bounded_ladder_text(proven, _MAX_LADDER_BINDING_ID_BYTES) is None:
+                        return None
+                    row_proven_bindings[day_iso] = proven
                 continue
             if row_rank != 1:
                 continue
@@ -2232,16 +2348,21 @@ def _build_verified_replay_plan(
                     for b_j in effective_order[effective_order.index(sim_bid) + 1:]:
                         if not _binding_provably_inactive_on_day(b_j, day_iso, day_end_dt):
                             return None
+                if not explicit and sim_bid and _bounded_ladder_text(sim_bid, _MAX_LADDER_BINDING_ID_BYTES) is None:
+                    return None
                 if sim_bid:
                     row_proven_bindings[day_iso] = sim_bid
                 continue
             proven = _prove_row_binding(row, day_iso)
             if proven is None:
                 return None
+            if not explicit and _bounded_ladder_text(proven, _MAX_LADDER_BINDING_ID_BYTES) is None:
+                return None
             row_proven_bindings[day_iso] = proven
 
     return {
-        "holidays": holidays,
+        "holidays": existing_holidays | sim_holidays,
+        "first_holiday_day": first_holiday_day,
         "sim_by_day": sim_by_day,
         "day_state": day_state,
         "binding_resolved_days": binding_resolved_days,
@@ -2406,6 +2527,7 @@ def _reconcile_rows_from_events(
         )
 
     holidays = plan["holidays"]
+    first_holiday_day = plan.get("first_holiday_day")
     sim_by_day = plan["sim_by_day"]
     day_state = plan["day_state"]
     binding_resolved_days = plan["binding_resolved_days"]
@@ -2474,6 +2596,13 @@ def _reconcile_rows_from_events(
                     if sim_bid is not None and row.get("_runtime_binding_id") != sim_bid:
                         row["_runtime_binding_id"] = sim_bid
                         rows_changed = True
+                elif sim_row is None:
+                    proven_bid = _bounded_ladder_text(
+                        row_proven_bindings.get(day_iso), _MAX_LADDER_BINDING_ID_BYTES
+                    )
+                    if proven_bid is not None and row.get("_runtime_binding_id") != proven_bid:
+                        row["_runtime_binding_id"] = proven_bid
+                        rows_changed = True
                 continue
 
             if row_rank != 1:
@@ -2481,6 +2610,12 @@ def _reconcile_rows_from_events(
 
             if sim_row is not None and int(sim_row.get("_rank", 0)) == 1:
                 if _apply_policy_to_row(row, _target_policy_from_row(sim_row)):
+                    rows_changed = True
+                if (
+                    sim_row.get("calendar_basis") == "governed_calendar_evidence"
+                    and row.get("calendar_basis") != "governed_calendar_evidence"
+                ):
+                    row["calendar_basis"] = "governed_calendar_evidence"
                     rows_changed = True
                 sim_bid = _bounded_ladder_text(sim_row.get("_runtime_binding_id"), _MAX_LADDER_BINDING_ID_BYTES)
                 if sim_bid is not None and row.get("_runtime_binding_id") != sim_bid:
@@ -2490,9 +2625,20 @@ def _reconcile_rows_from_events(
                 if sim_pobs is not None and row.get("_policy_observed_at") != sim_pobs:
                     row["_policy_observed_at"] = sim_pobs
                     rows_changed = True
+                elif _policy_unavailable(sim_row) and sim_pobs is None and "_policy_observed_at" in row:
+                    row.pop("_policy_observed_at", None)
+                    rows_changed = True
+                if _policy_unavailable(sim_row) and sim_row.get("_observed_at") is not None:
+                    if row.get("_observed_at") != sim_row.get("_observed_at"):
+                        row["_observed_at"] = sim_row["_observed_at"]
+                        rows_changed = True
                 continue
 
             row_binding = row_proven_bindings.get(day_iso) or ""
+            bounded_bid = _bounded_ladder_text(row_binding, _MAX_LADDER_BINDING_ID_BYTES)
+            if bounded_bid is not None and row.get("_runtime_binding_id") != bounded_bid:
+                row["_runtime_binding_id"] = bounded_bid
+                rows_changed = True
             target_pobs: Optional[str] = None
             if not row_binding:
                 target_pol: Optional[dict[str, Any]] = None
@@ -2502,18 +2648,43 @@ def _reconcile_rows_from_events(
                     target_pol, target_pobs = _effective_policy_for_day(row_binding, day_iso)
                 else:
                     target_pol, target_pobs = _latest_resolved_before(row_binding, day_iso)
+                    if target_pol is None:
+                        b_lat = binding_latest_policy.get(row_binding)
+                        if b_lat and b_lat["resolved"] is None and b_lat["unavail"] is not None:
+                            u_at = b_lat["unavail"].get("observed_at")
+                            u_day = _taipei_date(u_at)
+                            if u_day is None or u_day.isoformat() <= day_iso:
+                                target_pol = {"unavailable_reason": b_lat["unavail"]["reason"]}
+                                target_pobs = _bounded_ladder_text(u_at, _MAX_POLICY_OBSERVED_AT_BYTES)
 
             if _apply_policy_to_row(row, target_pol):
+                rows_changed = True
+            if (
+                first_holiday_day is not None
+                and day_iso >= first_holiday_day
+                and row.get("calendar_basis") != "governed_calendar_evidence"
+            ):
+                row["calendar_basis"] = "governed_calendar_evidence"
                 rows_changed = True
             if target_pobs is not None and row.get("_policy_observed_at") != target_pobs:
                 row["_policy_observed_at"] = target_pobs
                 rows_changed = True
 
-        if rows_changed:
+        new_hol_list = sorted(d.isoformat() for d in holidays)[-60:]
+        holidays_changed = bool(new_hol_list) and new_hol_list != (current.get(HOLIDAYS_KEY) or [])
+        if holidays_changed:
+            current[HOLIDAYS_KEY] = new_hol_list
+            changed = True
+        if rows_changed or holidays_changed:
             pool_rows = [r for r in rows if str(r.get("pool_id") or "").strip() == pool_str]
             others = [r for r in rows if str(r.get("pool_id") or "").strip() != pool_str]
             finalize(pool_rows, holidays=holidays, budget_full=_budget_full())
             current[ROWS_KEY] = others + pool_rows
+            changed = True
+    else:
+        new_hol_list = sorted(d.isoformat() for d in holidays)[-60:]
+        if new_hol_list and new_hol_list != (current.get(HOLIDAYS_KEY) or []):
+            current[HOLIDAYS_KEY] = new_hol_list
             changed = True
 
     if cur_binding and cur_binding in binding_latest_policy:
@@ -2552,7 +2723,7 @@ def _reconcile_rows_from_events(
             if isinstance(r, Mapping)
             and str(r.get("pool_id") or "").strip() == pool_str
             and int(r.get("_rank", 0)) >= 1
-            and (not r.get("_runtime_binding_id") or r.get("_runtime_binding_id") == cur_binding)
+            and str(r.get("_runtime_binding_id") or "").strip() == cur_binding
         }
         live_pol = current.get(POLICY_KEY)
         live_pol_day = _iso_day_str(current.get(POLICY_RESOLVED_DAY_KEY))
@@ -2765,6 +2936,8 @@ def _same_binding_row_for_day(
     current: Mapping[str, Any],
     day_iso: str,
     rows: Optional[Sequence[Mapping[str, Any]]] = None,
+    *,
+    allow_unlabelled: bool = False,
 ) -> Optional[Mapping[str, Any]]:
     pool_str = str(current.get("capital_pool_id") or "").strip()
     cur_binding = _current_runtime_binding_id(current)
@@ -2775,14 +2948,25 @@ def _same_binding_row_for_day(
             and (not pool_str or str(r.get("pool_id") or "").strip() == pool_str)
             and r.get("as_of") == day_iso
             and int(r.get("_rank", 0)) >= 1
-            and (not cur_binding or not r.get("_runtime_binding_id") or r.get("_runtime_binding_id") == cur_binding)
+            and (
+                not cur_binding
+                or str(r.get("_runtime_binding_id") or "").strip() == cur_binding
+                or (allow_unlabelled and not r.get("_runtime_binding_id"))
+            )
         ):
             return r
     return None
 
 
 def _has_same_binding_row(current: Mapping[str, Any], day_iso: str) -> bool:
-    return _same_binding_row_for_day(current, day_iso) is not None
+    return (
+        _same_binding_row_for_day(
+            current,
+            day_iso,
+            allow_unlabelled=not bool(current.get("_retired_binding_ids")),
+        )
+        is not None
+    )
 
 
 def _would_restore_missing_policy_limit(stored: Mapping[str, Any], raw: Mapping[str, Any]) -> bool:
@@ -2821,9 +3005,14 @@ def _record_policy_history_entry(
                 continue
             hist[bk] = clean_v
 
-    row_exact = _same_binding_row_for_day(current, d_iso)
-    if row_exact is not None and _is_quarantined_pre_upgrade_row(row_exact):
+    q_row = _same_binding_row_for_day(
+        current,
+        d_iso,
+        allow_unlabelled=not bool(current.get("_retired_binding_ids")),
+    )
+    if q_row is not None and _is_quarantined_pre_upgrade_row(q_row):
         return
+    row_exact = _same_binding_row_for_day(current, d_iso)
     is_unavail = isinstance(raw, Mapping) and bool(raw.get("unavailable_reason")) and not raw.get("risk_policy_digest")
     row_own_resolved = (
         row_exact is not None
@@ -2869,7 +3058,7 @@ def _record_policy_history_entry(
                 ex_obs = existing.get("_observed_at")
                 if ex_obs is not None and observed_at is not None and _ts_compare(observed_at, ex_obs) == -1:
                     return
-            if row_exact is not None and _policy_unavailable(row_exact):
+            if row_exact is not None and _policy_unavailable(row_exact) and not _is_rank1_missing_policy_row(row_exact):
                 row_fail_obs = row_exact.get("_observed_at") or row_exact.get("_policy_observed_at")
                 if row_fail_obs is not None and observed_at is not None and _ts_compare(observed_at, row_fail_obs) == -1:
                     return
@@ -2966,7 +3155,7 @@ def _prune_policy_history(current: dict[str, Any], pool_rows: Sequence[Mapping[s
         for r in pool_rows
         if isinstance(r, Mapping)
         and int(r.get("_rank", 0)) >= 1
-        and (not cur_binding or not r.get("_runtime_binding_id") or r.get("_runtime_binding_id") == cur_binding)
+        and (not cur_binding or str(r.get("_runtime_binding_id") or "").strip() == cur_binding)
     }
     kept: dict[str, dict[str, Any]] = {}
     for d, v in sorted(raw_hist.items()):
@@ -3067,7 +3256,11 @@ def _store_policy(current: dict[str, Any], raw: Mapping[str, Any], basis: str, o
         if obs_iso is not None and q_day is not None and obs_iso <= q_day:
             return False
     if obs_iso is not None and incoming_has_ladder:
-        same_day_row = _same_binding_row_for_day(current, obs_iso)
+        same_day_row = _same_binding_row_for_day(
+            current,
+            obs_iso,
+            allow_unlabelled=not bool(current.get("_retired_binding_ids")),
+        )
         if same_day_row is not None and _is_quarantined_pre_upgrade_row(same_day_row):
             return False
     if raw.get("unavailable_reason") and not raw.get("risk_policy_digest"):
@@ -3302,9 +3495,15 @@ def _idle_policy_facts(
         )
         if bad_h:
             hist_exact = None
-        row_exact = _same_binding_row_for_day(current, day_iso, rows=source_rows)
-        if row_exact is not None and _is_quarantined_pre_upgrade_row(row_exact):
+        q_row = _same_binding_row_for_day(
+            current,
+            day_iso,
+            rows=source_rows,
+            allow_unlabelled=not bool(current.get("_retired_binding_ids")),
+        )
+        if q_row is not None and _is_quarantined_pre_upgrade_row(q_row):
             return {"unavailable_reason": _QUARANTINE_UNAVAILABLE_REASON}, None, None
+        row_exact = _same_binding_row_for_day(current, day_iso, rows=source_rows)
         if (
             row_exact is not None
             and _policy_resolved(row_exact)
@@ -3354,7 +3553,7 @@ def _idle_policy_facts(
                 and isinstance(r.get("as_of"), str)
                 and r["as_of"] <= day_iso
                 and (binding_start_iso is None or r["as_of"] >= binding_start_iso)
-                and (not cur_binding or not r.get("_runtime_binding_id") or r.get("_runtime_binding_id") == cur_binding)
+                and (not cur_binding or str(r.get("_runtime_binding_id") or "").strip() == cur_binding)
             ):
                 row_map[r["as_of"]] = r
 
@@ -3492,7 +3691,7 @@ def _recompute_affected_derived_rows(
                     else:
                         if r_own_resolved and _ts_compare(policy_obs_at, r_pobs) != 1:
                             return []
-                        if _policy_unavailable(r) and _ts_compare(policy_obs_at, r_pobs) == -1:
+                        if _policy_unavailable(r) and not _is_rank1_missing_policy_row(r) and _ts_compare(policy_obs_at, r_pobs) == -1:
                             return []
 
     # Earliest day strictly after policy_day_iso with its own proven resolved policy.
@@ -3560,7 +3759,7 @@ def _recompute_affected_derived_rows(
             eval_rows = rows
         else:
             eval_rows = [x for j, x in enumerate(rows) if j != idx]
-        target_pol, _target_unavail_at, target_pobs = _idle_policy_facts(
+        target_pol, target_unavail_at, target_pobs = _idle_policy_facts(
             current,
             date.fromisoformat(r_day),
             rows=eval_rows,
@@ -3579,9 +3778,158 @@ def _recompute_affected_derived_rows(
         ):
             row.pop("_policy_observed_at", None)
             row_changed = True
+        if _policy_unavailable(row) and target_unavail_at is not None:
+            if row.get("_observed_at") != target_unavail_at:
+                row["_observed_at"] = target_unavail_at
+                row_changed = True
         if row_changed:
             recomputed_outcomes.append((r_day, "replaced"))
     return recomputed_outcomes
+
+
+def _reconcile_rank2_policy_for_day(
+    current: dict[str, Any],
+    rows: list[dict[str, Any]],
+    *,
+    pool_id: Any,
+    day_iso: str,
+    retire_unlabelled: bool,
+) -> list[tuple[str, str]]:
+    """Reconcile a same-binding rank>=2 valuation row against same-day policy state only.
+
+    Independent valuation policies keep their own policy_ref/limits/_policy_observed_at and
+    only reconcile ``policy_unavailable``. Borrowed-policy valuations adopt newer same-day
+    resolved policy changes (including missing thresholds) without ever borrowing prior days.
+    """
+    pool_str = str(pool_id).strip()
+    if not pool_str or not _iso_day_str(day_iso):
+        return []
+    cur_binding = _current_runtime_binding_id(current)
+    cur_binding_marker = {"_runtime_binding_id": cur_binding} if cur_binding else {}
+    target_idx: Optional[int] = None
+    for idx, r in enumerate(rows):
+        if (
+            str(r.get("pool_id") or "").strip() == pool_str
+            and r.get("as_of") == day_iso
+            and int(r.get("_rank", 0)) >= 2
+            and not _is_quarantined_pre_upgrade_row(r)
+            and not _different_bindings(r, cur_binding_marker, retire_unlabelled=retire_unlabelled)
+        ):
+            target_idx = idx
+            break
+    if target_idx is None:
+        return []
+
+    same_day_pol: Optional[dict[str, Any]] = None
+    same_day_pobs: Optional[str] = None
+    same_day_u: Optional[dict[str, Any]] = None
+
+    def _consider_resolved(pol_map: Mapping[str, Any], obs_at: Any) -> None:
+        nonlocal same_day_pol, same_day_pobs
+        obs_str = _bounded_ladder_text(obs_at, _MAX_POLICY_OBSERVED_AT_BYTES)
+        if same_day_pol is None or (
+            obs_str is not None and (same_day_pobs is None or _ts_compare(obs_str, same_day_pobs) == 1)
+        ):
+            same_day_pol = dict(pol_map)
+            same_day_pobs = obs_str
+
+    def _consider_unavail(u_obj: Any) -> None:
+        nonlocal same_day_u
+        if not isinstance(u_obj, Mapping):
+            return
+        reason = u_obj.get("reason")
+        if not reason or reason == _QUARANTINE_UNAVAILABLE_REASON:
+            return
+        u_obs = u_obj.get("observed_at")
+        u_day = _taipei_date(u_obs)
+        if u_day is None or u_day.isoformat() != day_iso:
+            return
+        same_day_u = _newer_unavailable(same_day_u, {"reason": reason, "observed_at": u_obs})
+
+    if not _is_policy_key_pre_upgrade_unverified(current, pool_str):
+        stored = current.get(POLICY_KEY)
+        if isinstance(stored, Mapping):
+            if stored.get("risk_policy_digest"):
+                if _iso_day_str(current.get(POLICY_RESOLVED_DAY_KEY)) == day_iso:
+                    _consider_resolved(
+                        {k: v for k, v in stored.items() if k != "_unavailable"},
+                        current.get(POLICY_OBSERVED_AT_KEY),
+                    )
+                _consider_unavail(stored.get("_unavailable"))
+            else:
+                reason = stored.get("unavailable_reason")
+                if reason and reason != _QUARANTINE_UNAVAILABLE_REASON:
+                    p_obs = current.get(POLICY_OBSERVED_AT_KEY)
+                    _consider_unavail({"reason": reason, "observed_at": p_obs})
+
+    raw_hist = current.get(POLICY_HISTORY_KEY)
+    if isinstance(raw_hist, Mapping) and day_iso in raw_hist:
+        clean_h, bad_h = _sanitize_policy_history_entry(raw_hist[day_iso])
+        if not bad_h and clean_h is not None:
+            if clean_h.get("risk_policy_digest"):
+                _consider_resolved(_clean_history_policy(clean_h), clean_h.get("_observed_at"))
+                _consider_unavail(clean_h.get("_unavailable"))
+            elif clean_h.get("unavailable_reason"):
+                _consider_unavail({"reason": clean_h["unavailable_reason"], "observed_at": clean_h.get("_observed_at")})
+
+    row = rows[target_idx]
+    if _row_has_own_valuation_policy(row):
+        row_pobs = row.get("_policy_observed_at")
+        eff_pobs = row_pobs
+        if same_day_pobs is not None and (eff_pobs is None or _ts_compare(same_day_pobs, eff_pobs) == 1):
+            eff_pobs = same_day_pobs
+        kept_u = row.get("policy_unavailable") if isinstance(row.get("policy_unavailable"), Mapping) else None
+        cand_u = _newer_unavailable(kept_u, same_day_u)
+        if (
+            isinstance(cand_u, Mapping)
+            and eff_pobs is not None
+            and cand_u.get("observed_at") is not None
+            and _ts_compare(cand_u.get("observed_at"), eff_pobs) != 1
+        ):
+            cand_u = None
+        if cand_u == kept_u:
+            return []
+        if cand_u is not None:
+            row["policy_unavailable"] = dict(cand_u)
+        else:
+            row.pop("policy_unavailable", None)
+        return [(day_iso, "replaced")]
+
+    if same_day_pol is None:
+        return []
+
+    final_u: Optional[dict[str, Any]] = None
+    fail_cands: list[Any] = [
+        same_day_u,
+        row.get("policy_unavailable") if isinstance(row.get("policy_unavailable"), Mapping) else None,
+    ]
+    if _policy_unavailable(row):
+        fail_cands.append({
+            "reason": row["policy_ref"]["unavailable_reason"],
+            "observed_at": row.get("_observed_at") or row.get("_policy_observed_at") or row.get("valuation_as_of"),
+        })
+    for fc in fail_cands:
+        if not isinstance(fc, Mapping) or not fc.get("reason"):
+            continue
+        f_obs = fc.get("observed_at")
+        if same_day_pobs is not None and f_obs is not None and _ts_compare(f_obs, same_day_pobs) != 1:
+            continue
+        final_u = _newer_unavailable(final_u, fc)
+
+    target_pol = dict(same_day_pol)
+    if final_u is not None:
+        target_pol["_unavailable"] = final_u
+    else:
+        target_pol.pop("_unavailable", None)
+
+    row_changed = _apply_policy_to_row(row, target_pol)
+    if same_day_pobs is not None and row.get("_policy_observed_at") != same_day_pobs:
+        row["_policy_observed_at"] = same_day_pobs
+        row_changed = True
+    if _policy_resolved(row) and "_observed_at" in row:
+        row.pop("_observed_at", None)
+        row_changed = True
+    return [(day_iso, "replaced")] if row_changed else []
 
 
 def apply_event(current: dict[str, Any], event: Mapping[str, Any], *, observation: Optional[Mapping[str, Any]],
@@ -3629,6 +3977,7 @@ def _apply_event(current, event, *, observation, metadata) -> None:
     binding = current.get("persona_capital_binding_id")
     rows: list[dict[str, Any]] = [dict(r) for r in current.get(ROWS_KEY) or []]
     holidays = {date.fromisoformat(d) for d in current.get(HOLIDAYS_KEY) or []}
+    holidays_before = set(holidays)
     outcomes: list[tuple[str, str]] = []
     if pool_id and _is_summary_pre_upgrade_unverified(current, pool_str):
         for r in rows:
@@ -3692,6 +4041,26 @@ def _apply_event(current, event, *, observation, metadata) -> None:
     }
     if (event_type == "pnl_snapshot" and observation and observation.get("status") == "known"):
         new_holidays, _ = holidays_from_marks(observation.get("mark_refs") or [])
+        if new_holidays and pool_id:
+            hol_day_cands: list[str] = []
+            ev_day_h = _taipei_date(event.get("created_at"))
+            if ev_day_h is not None:
+                hol_day_cands.append(ev_day_h.isoformat())
+            val_dt_h = _parse(observation.get("as_of"))
+            if val_dt_h is not None:
+                hol_day_cands.append(val_dt_h.astimezone(ZoneInfo(_CLOSES[_DEFAULT_MARKET][0])).date().isoformat())
+            if hol_day_cands:
+                val_day_iso = min(hol_day_cands)
+                for r in rows:
+                    if (
+                        str(r.get("pool_id") or "").strip() == str(pool_id).strip()
+                        and int(r.get("_rank", 0)) == 1
+                        and isinstance(r.get("as_of"), str)
+                        and r["as_of"] >= val_day_iso
+                        and r.get("calendar_basis") == "weekday_default_no_evidence"
+                    ):
+                        r["calendar_basis"] = "governed_calendar_evidence"
+                        outcomes.append((r["as_of"], "replaced"))
         holidays |= new_holidays
         facts = metadata.get("risk_policy_facts")
         if isinstance(facts, Mapping) and (facts.get("risk_policy_digest") or facts.get("unavailable_reason")):
@@ -3710,7 +4079,12 @@ def _apply_event(current, event, *, observation, metadata) -> None:
             # If a same-binding rank=1 row on this day carries a strictly newer policy change
             # (e.g. reverse arrival: d0 07Z idle missing, then d0 06Z valuation .05), preserve
             # that later policy change in POLICY_HISTORY_KEY before rank=2 replaces the row.
-            existing_same_day = _same_binding_row_for_day(current, base["as_of"], rows=rows)
+            existing_same_day = _same_binding_row_for_day(
+                current,
+                base["as_of"],
+                rows=rows,
+                allow_unlabelled=not retire_unlabelled,
+            )
             if (
                 existing_same_day is not None
                 and int(existing_same_day.get("_rank", 0)) == 1
@@ -3737,6 +4111,7 @@ def _apply_event(current, event, *, observation, metadata) -> None:
                     and int(r.get("_rank", 0)) >= 2
                     and not _different_bindings(r, base, retire_unlabelled=retire_unlabelled)
                     and r.get("valuation_as_of") == base.get("valuation_as_of")
+                    and r.get("_policy_observed_at") is None
                     for r in rows
                 )
             ):
@@ -3752,6 +4127,15 @@ def _apply_event(current, event, *, observation, metadata) -> None:
                 )
                 if outcome in ("inserted", "replaced"):
                     outcomes.append((base["as_of"], outcome))
+                r2_reconciled = _reconcile_rank2_policy_for_day(
+                    current,
+                    rows,
+                    pool_id=pool_id,
+                    day_iso=base["as_of"],
+                    retire_unlabelled=retire_unlabelled,
+                )
+                if r2_reconciled:
+                    outcomes.extend(r2_reconciled)
         else:
             current["pool_risk_snapshot_last_skip"] = reason
 
@@ -3772,6 +4156,16 @@ def _apply_event(current, event, *, observation, metadata) -> None:
         valuation = known[-1] if known else None
         account = current.get(ACCOUNT_KEY) if isinstance(current.get(ACCOUNT_KEY), Mapping) else None
         raw_event_policy = (metadata or {}).get("risk_policy_facts")
+        explicit_start_dt = _parse(
+            current.get("_binding_effective_at")
+            or (metadata or {}).get("runtime_binding_effective_at")
+            or (metadata or {}).get("binding_effective_at")
+        )
+        explicit_start_iso = (
+            explicit_start_dt.astimezone(ZoneInfo(_CLOSES[_DEFAULT_MARKET][0])).date().isoformat()
+            if explicit_start_dt is not None
+            else None
+        )
         idle_policy, idle_unavail_at, idle_policy_obs_at = _idle_policy_facts(
             current,
             day,
@@ -3780,6 +4174,7 @@ def _apply_event(current, event, *, observation, metadata) -> None:
             event_created_at=event.get("created_at"),
             rows=rows,
             pool_id=pool_id,
+            binding_start_iso=explicit_start_iso,
         )
         idle_meta = dict(metadata or {})
         if idle_policy is not None:
@@ -3979,6 +4374,15 @@ def _apply_event(current, event, *, observation, metadata) -> None:
             )
             if recomputed:
                 outcomes.extend(recomputed)
+            r2_reconciled = _reconcile_rank2_policy_for_day(
+                current,
+                rows,
+                pool_id=pool_id,
+                day_iso=pol_day.isoformat(),
+                retire_unlabelled=retire_unlabelled,
+            )
+            if r2_reconciled:
+                outcomes.extend(r2_reconciled)
 
     if pool_id:
         last_valued = max(
@@ -3994,6 +4398,9 @@ def _apply_event(current, event, *, observation, metadata) -> None:
                 rows = filtered
                 if not outcomes:
                     outcomes.append((last_valued, "pruned_placeholder"))
+
+    if holidays != holidays_before:
+        current[HOLIDAYS_KEY] = sorted(d.isoformat() for d in holidays)[-60:]
 
     if not outcomes:
         return

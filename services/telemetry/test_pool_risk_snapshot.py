@@ -5080,3 +5080,608 @@ def test_round8_finding3_same_valuation_as_of_reconciles_winning_measurement_and
         if direction == "07z_missing_06z_resolved":
             assert (rep_u["verdict"], code_u) == ("failed", 1)
     up2.close()
+
+
+def _r9_strip_pol(ev):
+    ev = copy.deepcopy(ev)
+    ev["metadata"].pop("risk_policy_facts", None)
+    return ev
+
+
+def _r9_plain_hb(rt, bid, created_at, event_id, *, pool=POOL, tenant="tenant-dev", effective_at=None):
+    hb = {
+        **_event("heartbeat", created_at=created_at),
+        "tenant_id": tenant,
+        "runtime_id": rt,
+        "binding_id": bid,
+        "capital_pool_id": pool,
+        "event_id": event_id,
+    }
+    meta = dict(hb.get("metadata") or {})
+    meta.pop("account_facts", None)
+    meta.pop("risk_policy_facts", None)
+    meta["runtime_binding_id"] = bid
+    if effective_at is not None:
+        meta["runtime_binding_effective_at"] = effective_at
+    hb["metadata"] = meta
+    return hb
+
+
+def _r9_assert_parity(monkeypatch, pool_policy, policy, dev_check, parent_check, fresh_served, up_served, as_of,
+                      *, expected_verdict=None, expected_code=None):
+    assert up_served["pool_observations"] == fresh_served["pool_observations"]
+    assert up_served["pool_drawdown_ladder_history"] == fresh_served["pool_drawdown_ladder_history"]
+    fresh_health = pool_policy.pool_health([], {}, fresh_served["pool_observations"], policy)
+    up_health = pool_policy.pool_health([], {}, up_served["pool_observations"], policy)
+    for mod in (dev_check, parent_check):
+        if mod is None:
+            continue
+        rep_f, code_f = _run_daily_main(monkeypatch, mod, fresh_served, fresh_health, as_of)
+        rep_u, code_u = _run_daily_main(monkeypatch, mod, up_served, up_health, as_of)
+        assert (rep_u["verdict"], code_u) == (rep_f["verdict"], code_f)
+        if expected_verdict is not None:
+            assert (rep_u["verdict"], code_u) == (expected_verdict, expected_code)
+
+
+def test_round9_finding1_idle_policy_facts_ignores_unlabelled_rows():
+    """Codex R9 Finding 1: _idle_policy_facts never uses unlabelled rows as current-binding policy."""
+    summary = {
+        "capital_pool_id": POOL,
+        "runtime_binding_id": "rtb-b",
+        prs.POLICY_KEY: {"risk_policy_id": "pol-b", "risk_policy_version": "3.0", "risk_policy_digest": "b" * 64, "drawdown_risk_off": 0.05},
+        prs.POLICY_RESOLVED_DAY_KEY: "2026-12-10",
+        prs.POLICY_OBSERVED_AT_KEY: "2026-12-10T06:00:00Z",
+        prs.ROWS_KEY: [
+            {
+                "pool_id": POOL,
+                "as_of": "2026-12-08",
+                "_rank": 1,
+                "policy_ref": {"risk_policy_id": "pol-a", "risk_policy_version": "3.0", "risk_policy_digest": "a" * 64},
+                "drawdown_limit": 0.05,
+                "drawdown_warn_limit": 0.025,
+                "gross_limit": 2.0,
+                "_policy_observed_at": "2026-12-08T04:00:00Z",
+                # intentionally no _runtime_binding_id
+            }
+        ],
+    }
+    pol, unavail_at, pobs = prs._idle_policy_facts(summary, date(2026, 12, 9))
+    assert pol is None
+    assert unavail_at is None
+    assert pobs is None
+
+
+@pytest.mark.parametrize("variant", ["direct_b", "gap_day", "rollover_to_c"])
+def test_round9_finding1_persists_proven_binding_and_isolates_rollover_history(tmp_path, monkeypatch, variant):
+    """Codex R9 Finding 1: proven sim_row=None rows persist bounded _runtime_binding_id across rollover."""
+    pool_policy = _pool_health_module()
+    policy = pool_policy.load_policy()
+    dev_check = _load_daily_check()
+    parent_check = _load_parent_acceptance_check()
+
+    days = _trading_days_from(date(2026, 12, 8), 20 if variant == "direct_b" else 21)
+    rt = f"rt-r9f1-{variant}"
+    eff_a = f"{days[0].isoformat()}T00:00:00Z"
+    eff_b = f"{days[1].isoformat()}T00:00:00Z"
+    ev_a04 = _ladder_event(
+        "idle", rt, 0, days[0], binding="rtb-a", tenant="tenant-dev", effective_at=eff_a,
+        created=f"{days[0].isoformat()}T04:00:00Z", event_id=f"r9f1-{variant}-a04",
+        version="3.0", digest="3" * 64, risk_off=0.05, warn=0.025, fill_count=1,
+    )
+    hb_a06 = _r9_plain_hb(rt, "rtb-a", f"{days[0].isoformat()}T06:00:00Z", f"r9f1-{variant}-a06", effective_at=eff_a)
+    ev_b04 = _r9_strip_pol(_ladder_event(
+        "idle", rt, 1, days[1], binding="rtb-b", tenant="tenant-dev", effective_at=eff_b,
+        created=f"{days[1].isoformat()}T04:00:00Z", event_id=f"r9f1-{variant}-b04",
+        version="3.0", digest="3" * 64, risk_off=0.05, warn=0.025, fill_count=1,
+    ))
+    if variant == "direct_b":
+        pre_ev = [
+            ev_a04, hb_a06, ev_b04,
+            _ladder_event(
+                "idle", rt, 2, days[2], binding="rtb-b", tenant="tenant-dev", effective_at=eff_b,
+                created=f"{days[2].isoformat()}T06:00:00Z", event_id=f"r9f1-{variant}-b2",
+                version="3.0", digest="3" * 64, risk_off=0.05, warn=0.025, fill_count=1,
+            ),
+        ]
+        late_hb = _r9_plain_hb(rt, "rtb-b", f"{days[1].isoformat()}T07:00:00Z", f"r9f1-{variant}-late", effective_at=eff_b)
+        post_rest = [
+            _ladder_event(
+                "idle", rt, i, d, binding="rtb-b", tenant="tenant-dev", effective_at=eff_b,
+                created=f"{d.isoformat()}T06:00:00Z", event_id=f"r9f1-{variant}-d{i}",
+                version="3.0", digest="3" * 64, risk_off=0.05, warn=0.025, fill_count=1,
+            )
+            for i, d in enumerate(days[3:], start=3)
+        ]
+        check_idx = 1
+    elif variant == "gap_day":
+        pre_ev = [
+            ev_a04, hb_a06, ev_b04,
+            _ladder_event(
+                "idle", rt, 3, days[3], binding="rtb-b", tenant="tenant-dev", effective_at=eff_b,
+                created=f"{days[3].isoformat()}T06:00:00Z", event_id=f"r9f1-{variant}-b3",
+                version="3.0", digest="3" * 64, risk_off=0.05, warn=0.025, fill_count=1,
+            ),
+        ]
+        late_hb = _r9_plain_hb(rt, "rtb-b", f"{days[2].isoformat()}T07:00:00Z", f"r9f1-{variant}-late", effective_at=eff_b)
+        post_rest = [
+            _ladder_event(
+                "idle", rt, i, d, binding="rtb-b", tenant="tenant-dev", effective_at=eff_b,
+                created=f"{d.isoformat()}T06:00:00Z", event_id=f"r9f1-{variant}-d{i}",
+                version="3.0", digest="3" * 64, risk_off=0.05, warn=0.025, fill_count=1,
+            )
+            for i, d in enumerate(days[4:], start=4)
+        ]
+        check_idx = 1
+    else:
+        eff_c = f"{days[3].isoformat()}T00:00:00Z"
+        ev_c04 = _r9_strip_pol(_ladder_event(
+            "idle", rt, 3, days[3], binding="rtb-c", tenant="tenant-dev", effective_at=eff_c,
+            created=f"{days[3].isoformat()}T04:00:00Z", event_id=f"r9f1-{variant}-c04",
+            version="3.0", digest="3" * 64, risk_off=0.05, warn=0.025, fill_count=1,
+        ))
+        pre_ev = [
+            ev_a04, hb_a06, ev_b04,
+            _ladder_event(
+                "idle", rt, 2, days[2], binding="rtb-b", tenant="tenant-dev", effective_at=eff_b,
+                created=f"{days[2].isoformat()}T06:00:00Z", event_id=f"r9f1-{variant}-b2",
+                version="3.0", digest="3" * 64, risk_off=0.05, warn=0.025, fill_count=1,
+            ),
+            ev_c04,
+            _ladder_event(
+                "idle", rt, 4, days[4], binding="rtb-c", tenant="tenant-dev", effective_at=eff_c,
+                created=f"{days[4].isoformat()}T06:00:00Z", event_id=f"r9f1-{variant}-c4",
+                version="3.0", digest="3" * 64, risk_off=0.05, warn=0.025, fill_count=1,
+            ),
+        ]
+        late_hb = _r9_plain_hb(rt, "rtb-c", f"{days[3].isoformat()}T07:00:00Z", f"r9f1-{variant}-late", effective_at=eff_c)
+        post_rest = [
+            _ladder_event(
+                "idle", rt, i, d, binding="rtb-c", tenant="tenant-dev", effective_at=eff_c,
+                created=f"{d.isoformat()}T06:00:00Z", event_id=f"r9f1-{variant}-d{i}",
+                version="3.0", digest="3" * 64, risk_off=0.05, warn=0.025, fill_count=1,
+            )
+            for i, d in enumerate(days[5:], start=5)
+        ]
+        check_idx = 2
+
+    all_ev = [*pre_ev, late_hb, *post_rest]
+    fresh = RuntimeSummaryProjectionStore(path=str(tmp_path / f"fresh-r9f1-{variant}.json"))
+    for ev in all_ev:
+        fresh.project_event(copy.deepcopy(ev))
+    fresh_served = fresh.get(rt, tenant_id="tenant-dev")
+    fresh.close()
+
+    legacy_path = tmp_path / f"legacy-r9f1-{variant}.json"
+    _write_real_b9495a9d_summary(legacy_path, pre_ev)
+    reader_ev = _r8_reader_events(pre_ev)
+    eff_map = {"rtb-a": eff_a, "rtb-b": eff_b}
+    if variant == "rollover_to_c":
+        eff_map["rtb-c"] = f"{days[3].isoformat()}T00:00:00Z"
+    catalog = _r8_catalog(rt, reader_ev, eff_by_bid=eff_map)
+    up = RuntimeSummaryProjectionStore(path=str(legacy_path))
+    stats = up.backfill_pool_risk_ladder_history(
+        _r8_reader(reader_ev),
+        binding_store=catalog,
+        expected_event_inventory=lambda **_k: {e["event_id"]: e["binding_id"] for e in reader_ev},
+    )
+    assert stats["verified"] == 1
+    raw_after_upgrade = next(iter(up._summaries.values()))
+    d0_raw = [r for r in raw_after_upgrade[prs.ROWS_KEY] if r["as_of"] == days[0].isoformat()][0]
+    assert d0_raw.get("_runtime_binding_id") == "rtb-a"
+    up.close()
+
+    up2 = RuntimeSummaryProjectionStore(path=str(legacy_path))
+    up2.backfill_pool_risk_ladder_history(
+        _r8_reader(reader_ev),
+        binding_store=catalog,
+        expected_event_inventory=lambda **_k: {e["event_id"]: e["binding_id"] for e in reader_ev},
+    )
+    up2.project_event(copy.deepcopy(late_hb))
+    for ev in post_rest:
+        up2.project_event(copy.deepcopy(ev))
+    up_served = up2.get(rt, tenant_id="tenant-dev")
+    up2.close()
+
+    assert fresh_served["pool_risk_snapshots"][check_idx]["drawdown_limit"] is None
+    assert up_served["pool_risk_snapshots"][check_idx]["drawdown_limit"] is None
+    _r9_assert_parity(
+        monkeypatch, pool_policy, policy, dev_check, parent_check, fresh_served, up_served, days[-1],
+        expected_verdict="failed", expected_code=1,
+    )
+
+
+@pytest.mark.parametrize(
+    "perm",
+    [
+        (0, 1, 2),
+        (0, 2, 1),
+        (1, 0, 2),
+        (1, 2, 0),
+        (2, 0, 1),
+        (2, 1, 0),
+    ],
+)
+@pytest.mark.parametrize("case_kind", ["2a_pnl07_idle08_miss", "2b_idle07_miss_pnl08", "2c_pnl07_nonflat08_pos", "2c_pnl07_nonflat08_miss"])
+def test_round9_finding2_three_event_borrowed_policy_permutations(tmp_path, monkeypatch, case_kind, perm):
+    """Codex R9 Finding 2A/2B/2C: borrowed-policy rank=2 updates unify across all arrival orders."""
+    pool_policy = _pool_health_module()
+    policy = pool_policy.load_policy()
+    dev_check = _load_daily_check()
+    parent_check = _load_parent_acceptance_check()
+
+    days = _trading_days_from(date(2026, 12, 8), 20)
+    rt = f"rt-r9f2-{case_kind}-{''.join(map(str, perm))}"
+    d0 = days[0]
+    e0 = _ladder_event(
+        "idle", rt, 0, d0, tenant="tenant-dev", created=f"{d0}T06:00:00Z",
+        event_id=f"r9f2-{case_kind}-e0", version="3.0", digest="3" * 64,
+        risk_off=0.05, warn=0.025, fill_count=1,
+    )
+    if case_kind == "2a_pnl07_idle08_miss":
+        e1 = _unavail(
+            _ladder_event("valuation", rt, 0, d0, tenant="tenant-dev", created=f"{d0}T07:00:00Z",
+                          event_id=f"r9f2-{case_kind}-e1", version="3.0", digest="3" * 64,
+                          risk_off=0.05, warn=0.025, fill_count=1),
+            reason="CapitalPoolReadError", created=f"{d0}T07:00:00Z", event_id=f"r9f2-{case_kind}-e1",
+        )
+        e2 = _ladder_event(
+            "idle", rt, 0, d0, tenant="tenant-dev", created=f"{d0}T08:00:00Z",
+            event_id=f"r9f2-{case_kind}-e2", version="3.0", digest="3" * 64,
+            risk_off=None, warn=None, fill_count=1,
+        )
+        expected_limit, expected_verdict, expected_code, expected_unavail = None, "failed", 1, None
+    elif case_kind == "2b_idle07_miss_pnl08":
+        e1 = _ladder_event(
+            "idle", rt, 0, d0, tenant="tenant-dev", created=f"{d0}T07:00:00Z",
+            event_id=f"r9f2-{case_kind}-e1", version="3.0", digest="3" * 64,
+            risk_off=None, warn=None, fill_count=1,
+        )
+        e2 = _unavail(
+            _ladder_event("valuation", rt, 0, d0, tenant="tenant-dev", created=f"{d0}T08:00:00Z",
+                          event_id=f"r9f2-{case_kind}-e2", version="3.0", digest="3" * 64,
+                          risk_off=0.05, warn=0.025, fill_count=1),
+            reason="CapitalPoolReadError", created=f"{d0}T08:00:00Z", event_id=f"r9f2-{case_kind}-e2",
+        )
+        expected_limit, expected_verdict, expected_code = None, "failed", 1
+        expected_unavail = {"reason": "CapitalPoolReadError", "observed_at": f"{d0}T08:00:00Z"}
+    else:
+        has_pos = case_kind.endswith("_pos")
+        e1 = _unavail(
+            _ladder_event("valuation", rt, 0, d0, tenant="tenant-dev", created=f"{d0}T07:00:00Z",
+                          event_id=f"r9f2-{case_kind}-e1", version="3.0", digest="3" * 64,
+                          risk_off=0.05, warn=0.025, fill_count=1),
+            reason="CapitalPoolReadError", created=f"{d0}T07:00:00Z", event_id=f"r9f2-{case_kind}-e1",
+        )
+        e2 = _ladder_event(
+            "idle", rt, 0, d0, tenant="tenant-dev", created=f"{d0}T08:00:00Z",
+            event_id=f"r9f2-{case_kind}-e2", version="3.0", digest="3" * 64,
+            risk_off=0.05 if has_pos else None, warn=0.025 if has_pos else None, fill_count=1,
+        )
+        e2["metadata"]["account_facts"]["positions"] = [{"symbol": "2330", "quantity": 100}]
+        expected_limit = 0.05 if has_pos else None
+        expected_verdict = "passed" if has_pos else "failed"
+        expected_code = 0 if has_pos else 1
+        expected_unavail = None
+
+    tri = (e0, e1, e2)
+    rest = [
+        _ladder_event(
+            "idle", rt, i, d, tenant="tenant-dev", created=f"{d}T06:00:00Z",
+            event_id=f"r9f2-{case_kind}-d{i}", version="3.0", digest="3" * 64,
+            risk_off=0.05, warn=0.025, fill_count=1,
+        )
+        for i, d in enumerate(days[1:], start=1)
+    ]
+    seq = [tri[perm[0]], tri[perm[1]], tri[perm[2]], *rest]
+    reader_ev = _r8_reader_events(seq)
+
+    fresh = RuntimeSummaryProjectionStore(path=str(tmp_path / "fresh.json"))
+    for ev in seq:
+        fresh.project_event(copy.deepcopy(ev))
+    fresh_served = fresh.get(rt, tenant_id="tenant-dev")
+    fresh.close()
+
+    legacy_path = tmp_path / "legacy.json"
+    _write_real_b9495a9d_summary(legacy_path, seq)
+    catalog = _r8_catalog(rt, reader_ev)
+    up = RuntimeSummaryProjectionStore(path=str(legacy_path))
+    stats = up.backfill_pool_risk_ladder_history(
+        _r8_reader(reader_ev),
+        binding_store=catalog,
+        expected_event_inventory=lambda **_k: {e["event_id"]: e["binding_id"] for e in reader_ev},
+    )
+    assert stats["verified"] == 1
+    up_served = up.get(rt, tenant_id="tenant-dev")
+    up.close()
+
+    assert fresh_served["pool_risk_snapshots"][0]["drawdown_limit"] == expected_limit
+    assert up_served["pool_risk_snapshots"][0]["drawdown_limit"] == expected_limit
+    assert fresh_served["pool_risk_snapshots"][0].get("policy_unavailable") == expected_unavail
+    assert up_served["pool_risk_snapshots"][0].get("policy_unavailable") == expected_unavail
+    _r9_assert_parity(
+        monkeypatch, pool_policy, policy, dev_check, parent_check, fresh_served, up_served, days[-1],
+        expected_verdict=expected_verdict, expected_code=expected_code,
+    )
+
+
+@pytest.mark.parametrize("idle_has_limit", [True, False])
+@pytest.mark.parametrize("order", ["06_08_07", "06_07_08", "08_07_06", "07_08_06"])
+def test_round9_finding2d_skip_refused_same_day_does_not_block_newer_valuation(
+    tmp_path, monkeypatch, idle_has_limit, order
+):
+    """Codex R9 Finding 2D: later idle must not cause newer 07Z valuation to be skipped."""
+    pool_policy = _pool_health_module()
+    policy = pool_policy.load_policy()
+    dev_check = _load_daily_check()
+    parent_check = _load_parent_acceptance_check()
+
+    days = _trading_days_from(date(2026, 12, 8), 20)
+    rt = f"rt-r9f2d-{idle_has_limit}-{order}"
+    d0 = days[0]
+    val_as_of = f"{d0}T00:00:00Z"
+    e06 = _ladder_event(
+        "valuation", rt, 0, d0, tenant="tenant-dev", created=f"{d0}T06:00:00Z",
+        event_id=f"r9f2d-06", version="3.0", digest="3" * 64,
+        risk_off=0.05, warn=0.025, fill_count=1,
+    )
+    e06["pnl_as_of"] = val_as_of
+    e06["metadata"]["valuation_as_of"] = val_as_of
+    e07 = _ladder_event(
+        "valuation", rt, 0, d0, tenant="tenant-dev", created=f"{d0}T07:00:00Z",
+        event_id=f"r9f2d-07", version="3.0", digest="3" * 64,
+        risk_off=None, warn=None, fill_count=1,
+    )
+    e07["pnl_as_of"] = val_as_of
+    e07["metadata"]["valuation_as_of"] = val_as_of
+    e08 = _ladder_event(
+        "idle", rt, 0, d0, tenant="tenant-dev", created=f"{d0}T08:00:00Z",
+        event_id=f"r9f2d-08", version="3.0", digest="3" * 64,
+        risk_off=0.05 if idle_has_limit else None, warn=0.025 if idle_has_limit else None, fill_count=1,
+    )
+    by_tag = {"06": e06, "07": e07, "08": e08}
+    rest = [
+        _ladder_event(
+            "idle", rt, i, d, tenant="tenant-dev", created=f"{d}T06:00:00Z",
+            event_id=f"r9f2d-d{i}", version="3.0", digest="3" * 64,
+            risk_off=0.05, warn=0.025, fill_count=1,
+        )
+        for i, d in enumerate(days[1:], start=1)
+    ]
+    seq = [*[by_tag[t] for t in order.split("_")], *rest]
+    reader_ev = _r8_reader_events(seq)
+
+    fresh = RuntimeSummaryProjectionStore(path=str(tmp_path / "fresh.json"))
+    for ev in seq:
+        fresh.project_event(copy.deepcopy(ev))
+    fresh_served = fresh.get(rt, tenant_id="tenant-dev")
+    fresh.close()
+
+    legacy_path = tmp_path / "legacy.json"
+    _write_real_b9495a9d_summary(legacy_path, seq)
+    catalog = _r8_catalog(rt, reader_ev)
+    up = RuntimeSummaryProjectionStore(path=str(legacy_path))
+    stats = up.backfill_pool_risk_ladder_history(
+        _r8_reader(reader_ev),
+        binding_store=catalog,
+        expected_event_inventory=lambda **_k: {e["event_id"]: e["binding_id"] for e in reader_ev},
+    )
+    assert stats["verified"] == 1
+    up_served = up.get(rt, tenant_id="tenant-dev")
+    up.close()
+
+    assert fresh_served["pool_risk_snapshots"][0]["drawdown_limit"] is None
+    assert up_served["pool_risk_snapshots"][0]["drawdown_limit"] is None
+    _r9_assert_parity(
+        monkeypatch, pool_policy, policy, dev_check, parent_check, fresh_served, up_served, days[-1],
+        expected_verdict="failed", expected_code=1,
+    )
+
+
+def test_round9_finding2e_flat_heartbeat_without_policy_after_nonflat_resolved(tmp_path, monkeypatch):
+    """Codex R9 Finding 2E: omitted 08Z flat policy-less heartbeat converges with fresh."""
+    pool_policy = _pool_health_module()
+    policy = pool_policy.load_policy()
+    dev_check = _load_daily_check()
+    parent_check = _load_parent_acceptance_check()
+
+    days = _trading_days_from(date(2026, 12, 8), 20)
+    rt = "rt-r9f2e"
+    d0 = days[0]
+    e06 = _unavail(
+        _ladder_event("valuation", rt, 0, d0, tenant="tenant-dev", created=f"{d0}T06:00:00Z",
+                      event_id="r9f2e-06", version="3.0", digest="3" * 64,
+                      risk_off=0.05, warn=0.025, fill_count=1),
+        reason="CapitalPoolReadError", created=f"{d0}T06:00:00Z", event_id="r9f2e-06",
+    )
+    e07 = _ladder_event(
+        "idle", rt, 0, d0, tenant="tenant-dev", created=f"{d0}T07:00:00Z",
+        event_id="r9f2e-07", version="3.0", digest="3" * 64,
+        risk_off=0.05, warn=0.025, fill_count=1,
+    )
+    e07["metadata"]["account_facts"]["positions"] = [{"symbol": "2330", "quantity": 100}]
+    e08_hb = {
+        **_event("heartbeat", created_at=f"{d0}T08:00:00Z"),
+        "tenant_id": "tenant-dev",
+        "runtime_id": rt,
+        "binding_id": "rtb-paper-001",
+        "capital_pool_id": POOL,
+        "event_id": "r9f2e-08-hb",
+    }
+    e08_hb["metadata"] = {
+        **(e08_hb.get("metadata") or {}),
+        "account_facts": {"initial_cash": 100000.0, "cash": 100000.0, "fill_count": 1, "positions": []},
+    }
+    e08_hb["metadata"].pop("risk_policy_facts", None)
+    rest = [
+        _ladder_event(
+            "idle", rt, i, d, tenant="tenant-dev", created=f"{d}T06:00:00Z",
+            event_id=f"r9f2e-d{i}", version="3.0", digest="3" * 64,
+            risk_off=0.05, warn=0.025, fill_count=1,
+        )
+        for i, d in enumerate(days[1:], start=1)
+    ]
+    seq = [e06, e07, e08_hb, *rest]
+    reader_ev = _r8_reader_events(seq)
+    assert e08_hb not in reader_ev
+
+    fresh = RuntimeSummaryProjectionStore(path=str(tmp_path / "fresh.json"))
+    for ev in seq:
+        fresh.project_event(copy.deepcopy(ev))
+    fresh_served = fresh.get(rt, tenant_id="tenant-dev")
+    fresh.close()
+
+    legacy_path = tmp_path / "legacy.json"
+    _write_real_b9495a9d_summary(legacy_path, seq)
+    catalog = _r8_catalog(rt, reader_ev)
+    up = RuntimeSummaryProjectionStore(path=str(legacy_path))
+    stats = up.backfill_pool_risk_ladder_history(
+        _r8_reader(reader_ev),
+        binding_store=catalog,
+        expected_event_inventory=lambda **_k: {e["event_id"]: e["binding_id"] for e in reader_ev},
+    )
+    assert stats["verified"] == 1
+    up_served = up.get(rt, tenant_id="tenant-dev")
+    up.close()
+
+    assert fresh_served["pool_risk_snapshots"][0]["drawdown_limit"] == 0.05
+    assert up_served["pool_risk_snapshots"][0]["drawdown_limit"] == 0.05
+    assert fresh_served["pool_risk_snapshots"][0].get("policy_unavailable") is None
+    assert up_served["pool_risk_snapshots"][0].get("policy_unavailable") is None
+    _r9_assert_parity(
+        monkeypatch, pool_policy, policy, dev_check, parent_check, fresh_served, up_served, days[-1],
+        expected_verdict="passed", expected_code=0,
+    )
+
+
+@pytest.mark.parametrize("order", ["07_then_04", "04_then_07", "07_then_06"])
+def test_round9_finding3_explicit_read_failure_beats_policyless_row(tmp_path, monkeypatch, order):
+    """Codex R9 Finding 3: earlier explicit CapitalPoolReadError beats later policy-less row."""
+    pool_policy = _pool_health_module()
+    policy = pool_policy.load_policy()
+    dev_check = _load_daily_check()
+    parent_check = _load_parent_acceptance_check()
+
+    days = _trading_days_from(date(2026, 12, 8), 20)
+    rt = f"rt-r9f3-{order}"
+    d0 = days[0]
+    e07 = _r9_strip_pol(_ladder_event(
+        "idle", rt, 0, d0, tenant="tenant-dev", created=f"{d0}T07:00:00Z",
+        event_id=f"r9f3-{order}-07", version="3.0", digest="3" * 64,
+        risk_off=0.05, warn=0.025, fill_count=1,
+    ))
+    early_hour = "06" if order == "07_then_06" else "04"
+    e_err = _unavail(
+        _ladder_event("idle", rt, 0, d0, tenant="tenant-dev", created=f"{d0}T{early_hour}:00:00Z",
+                      event_id=f"r9f3-{order}-err", version="3.0", digest="3" * 64,
+                      risk_off=0.05, warn=0.025, fill_count=1),
+        reason="CapitalPoolReadError", created=f"{d0}T{early_hour}:00:00Z", event_id=f"r9f3-{order}-err",
+    )
+    pair = [e_err, e07] if order == "04_then_07" else [e07, e_err]
+    rest = [
+        _ladder_event(
+            "idle", rt, i, d, tenant="tenant-dev", created=f"{d}T06:00:00Z",
+            event_id=f"r9f3-{order}-d{i}", version="3.0", digest="3" * 64,
+            risk_off=0.05, warn=0.025, fill_count=1,
+        )
+        for i, d in enumerate(days[1:], start=1)
+    ]
+    seq = [*pair, *rest]
+    reader_ev = _r8_reader_events(seq)
+
+    fresh = RuntimeSummaryProjectionStore(path=str(tmp_path / "fresh.json"))
+    for ev in seq:
+        fresh.project_event(copy.deepcopy(ev))
+    fresh_served = fresh.get(rt, tenant_id="tenant-dev")
+    fresh.close()
+
+    legacy_path = tmp_path / "legacy.json"
+    _write_real_b9495a9d_summary(legacy_path, seq)
+    catalog = _r8_catalog(rt, reader_ev)
+    up = RuntimeSummaryProjectionStore(path=str(legacy_path))
+    stats = up.backfill_pool_risk_ladder_history(
+        _r8_reader(reader_ev),
+        binding_store=catalog,
+        expected_event_inventory=lambda **_k: {e["event_id"]: e["binding_id"] for e in reader_ev},
+    )
+    assert stats["verified"] == 1
+    up_served = up.get(rt, tenant_id="tenant-dev")
+    up.close()
+
+    assert fresh_served["pool_risk_snapshots"][0]["policy_ref"]["unavailable_reason"] == "CapitalPoolReadError"
+    assert up_served["pool_risk_snapshots"][0]["policy_ref"]["unavailable_reason"] == "CapitalPoolReadError"
+    _r9_assert_parity(
+        monkeypatch, pool_policy, policy, dev_check, parent_check, fresh_served, up_served, days[-1],
+        expected_verdict="failed", expected_code=1,
+    )
+
+
+@pytest.mark.parametrize("order", ["07_then_04", "04_then_07"])
+def test_round9_finding4_holidays_and_calendar_basis_parity(tmp_path, monkeypatch, order):
+    """Codex R9 Finding 4: holidays, calendar_basis, and source_ref digests match fresh and upgrade."""
+    pool_policy = _pool_health_module()
+    policy = pool_policy.load_policy()
+    dev_check = _load_daily_check()
+    parent_check = _load_parent_acceptance_check()
+
+    days = _trading_days_from(date(2026, 12, 7), 20)
+    rt = f"rt-r9f4-{order}"
+    d_prev, d0, d1 = days[0], days[1], days[2]
+    e_prev = _r9_strip_pol(_ladder_event(
+        "idle", rt, 0, d_prev, tenant="tenant-dev", created=f"{d_prev}T06:00:00Z",
+        event_id=f"r9f4-{order}-prev", version="3.0", digest="3" * 64,
+        risk_off=0.05, warn=0.025, fill_count=1,
+    ))
+    e07 = _r9_strip_pol(_ladder_event(
+        "idle", rt, 1, d0, tenant="tenant-dev", created=f"{d0}T07:00:00Z",
+        event_id=f"r9f4-{order}-07", version="3.0", digest="3" * 64,
+        risk_off=0.05, warn=0.025, fill_count=1,
+    ))
+    e04 = _ladder_event(
+        "valuation", rt, 1, d0, tenant="tenant-dev", created=f"{d0}T04:00:00Z",
+        event_id=f"r9f4-{order}-04", version="3.0", digest="3" * 64,
+        risk_off=0.05, warn=0.025, fill_count=1,
+    )
+    e1 = _r9_strip_pol(_ladder_event(
+        "idle", rt, 2, d1, tenant="tenant-dev", created=f"{d1}T06:00:00Z",
+        event_id=f"r9f4-{order}-d1", version="3.0", digest="3" * 64,
+        risk_off=0.05, warn=0.025, fill_count=1,
+    ))
+    pair = [e07, e04] if order == "07_then_04" else [e04, e07]
+    rest = [
+        _ladder_event(
+            "idle", rt, i, d, tenant="tenant-dev", created=f"{d}T06:00:00Z",
+            event_id=f"r9f4-{order}-d{i}", version="3.0", digest="3" * 64,
+            risk_off=0.05, warn=0.025, fill_count=1,
+        )
+        for i, d in enumerate(days[3:], start=3)
+    ]
+    seq = [e_prev, *pair, e1, *rest]
+    reader_ev = _r8_reader_events(seq)
+
+    fresh = RuntimeSummaryProjectionStore(path=str(tmp_path / "fresh.json"))
+    for ev in seq:
+        fresh.project_event(copy.deepcopy(ev))
+    fresh_raw = copy.deepcopy(next(iter(fresh._summaries.values())))
+    fresh_served = fresh.get(rt, tenant_id="tenant-dev")
+    fresh.close()
+
+    legacy_path = tmp_path / "legacy.json"
+    _write_real_b9495a9d_summary(legacy_path, seq)
+    catalog = _r8_catalog(rt, reader_ev)
+    up = RuntimeSummaryProjectionStore(path=str(legacy_path))
+    stats = up.backfill_pool_risk_ladder_history(
+        _r8_reader(reader_ev),
+        binding_store=catalog,
+        expected_event_inventory=lambda **_k: {e["event_id"]: e["binding_id"] for e in reader_ev},
+    )
+    assert stats["verified"] == 1
+    up_raw = copy.deepcopy(next(iter(up._summaries.values())))
+    up_served = up.get(rt, tenant_id="tenant-dev")
+    up.close()
+
+    assert fresh_raw.get(prs.HOLIDAYS_KEY) == up_raw.get(prs.HOLIDAYS_KEY)
+    assert fresh_served["pool_risk_snapshots"][0]["calendar_basis"] == "weekday_default_no_evidence"
+    assert up_served["pool_risk_snapshots"][0]["calendar_basis"] == "weekday_default_no_evidence"
+    assert fresh_served["pool_risk_snapshots"][2]["calendar_basis"] == "governed_calendar_evidence"
+    assert up_served["pool_risk_snapshots"][2]["calendar_basis"] == "governed_calendar_evidence"
+    _r9_assert_parity(monkeypatch, pool_policy, policy, dev_check, parent_check, fresh_served, up_served, days[-1])

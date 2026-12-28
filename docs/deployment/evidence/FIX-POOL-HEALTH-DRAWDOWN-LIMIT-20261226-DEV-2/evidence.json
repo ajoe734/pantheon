@@ -149,6 +149,17 @@
       "4. Corrected test_pool_risk_snapshot.py:4649-50 #9448 reader filter/comment to include policy-less runtime_state_snapshot/pnl_snapshot/drawdown_snapshot and policy-bearing events while excluding plain heartbeats. No new writers, tables, or schedules added; manifest_sync_required=true remains."
     ]
   },
+  "review_reopen_round_9": {
+    "pr": 9452,
+    "reopened_head": "732b9334eb509069995c20aae35696d4262c7a84",
+    "reviewer": "Codex",
+    "addressed": [
+      "1. Persisted bounded _runtime_binding_id on all proven ownership branches in _reconcile_rows_from_events() (including sim_row=None for both rank=1 and rank=2 rows), required bounded proof in _build_verified_replay_plan() for unlabelled rows, and defaulted _same_binding_row_for_day(allow_unlabelled=False) so _idle_policy_facts() (row_map), _record_policy_history_entry(), _prune_policy_history(), and existing_rows_by_day never treat unlabelled rows as current-binding policy history (keeping allow_unlabelled=not bool(_retired_binding_ids) only for legacy fail-closed quarantine/refusal checks). Passed explicit effective-timestamp binding_start_iso in _apply_event(). Verified A(12/08 04Z .05, 06Z plain hb) -> B(12/09 04Z no pol, 12/10 06Z .05) -> double startup -> 12/09 07Z B plain hb + 17d (plus gap_day and rollover_to_c) leaves 12/09 None with exact parity and failed/1 on both probes.",
+      "2. Added _row_has_own_valuation_policy() and unified borrowed-policy vs own-valuation-policy updates across upsert() (new_key < old_key branch), _build_verified_replay_plan() (rank=2 sim_rows post-loop reconciliation), and new _reconcile_rank2_policy_for_day() wired into _apply_event() after pnl_snapshot upsert and after policy-event recomputation. Narrowed skip_refused_same_day to legacy rows with _policy_observed_at is None so a later 08Z idle cannot skip a newer 07Z same-valuation_as_of valuation. Verified 2A (all 6 permutations of 06Z idle .05, 07Z pnl CapitalPoolReadError, 08Z idle missing), 2B (all 6 permutations of 06Z idle .05, 07Z idle missing, 08Z pnl CapitalPoolReadError), 2C (non-flat 2330 qty=100 pos/miss across all 6 permutations), 2D (06Z val .05, 08Z idle, 07Z val missing), and 2E (06Z pnl fail -> 07Z non-flat .05 -> omitted 08Z flat policy-less heartbeat) converge identically across fresh, real b9495a9d double-startup, and both probes.",
+      "3. Added _is_rank1_missing_policy_row() and enforced explicit read-failure precedence over policy-less rank=1 rows in upsert() (new_key == old_key unavailable-on-unavailable and resolved-on-unavailable), _record_policy_history_entry(), _recompute_affected_derived_rows() (also syncing _observed_at on unavailable rows), and _reconcile_rows_from_events() (b_lat fallback for sim_row=None and _observed_at sync). Verified 12/08 07Z policy-less idle -> 04Z CapitalPoolReadError (plus 04->07 and 07->06) converge on CapitalPoolReadError with identical source_ref/digest, pool_observations, pool_drawdown_ladder_history, and failed/1 on both probes.",
+      "4. Tracked chronological sim_holidays and first_holiday_day in _build_verified_replay_plan(), persisted HOLIDAYS_KEY and upgraded rank=1 calendar_basis on/after first_holiday_day in both _reconcile_rows_from_events() (re-finalizing when holidays or rows change) and _apply_event() (upgrading existing rank=1 rows >= val_day_iso and persisting HOLIDAYS_KEY even when no other outcome fired). Verified 12/08 07Z policy-less idle -> 04Z valuation with calendar_evidence -> 12/09 06Z policy-less idle (and prior 12/07 idle staying weekday_default_no_evidence) match identically on HOLIDAYS_KEY, calendar_basis, source_ref/digest, pool_observations, pool_drawdown_ladder_history, and both probes. No new writers, tables, or schedules added; manifest_sync_required=true remains."
+    ]
+  },
   "parent_handback": {
     "target_task": "FIX-POOL-HEALTH-DRAWDOWN-LIMIT-20261226",
     "target_branch": "task/FIX-POOL-HEALTH-DRAWDOWN-LIMIT-20261226",
@@ -174,17 +185,17 @@
     {
       "name": "final_pytest_batch_1_telemetry_core_and_reader",
       "command": ".venv-pantheon/bin/python3 -m pytest -q services/telemetry/test_pool_risk_ladder_event_reader.py services/telemetry/test_pool_risk_snapshot.py services/telemetry/test_runtime_summary_ledger_book.py services/telemetry/test_main_routes.py",
-      "result": "PASSED for all 242 pre-existing + 5 R8 snapshot tests + 4 R8 main-route Finding 3 subtests (248 passed, 82 subtests passed in 262.22s; the 9 failures were test-only calls to nonexistent mod.check() instead of _run_daily_main(), fixed and re-verified below with unchanged production code)."
+      "result": "PASSED (exit 0): 295 passed, 95 subtests passed in 325.36s (includes all Rounds 1-9 unit and real b9495a9d double-startup regressions plus #9448 reader contract and both dev and 1c7e59c1 probes)."
     },
     {
-      "name": "focused_round8_regressions_rerun",
-      "command": ".venv-pantheon/bin/python3 -m pytest -q services/telemetry/test_pool_risk_snapshot.py services/telemetry/test_main_routes.py -k round8 && .venv-pantheon/bin/python3 -m pytest -q services/telemetry/test_main_routes.py -k test_startup_backfill_round8_regressions",
-      "result": "PASSED (exit 0): 9/9 R8 tests in test_pool_risk_snapshot.py (plus 6/9 subtests in test_main_routes.py before fixing _event -> tprs._event), followed by 1 passed, 9 subtests passed in 10.36s for test_startup_backfill_round8_regressions (total 10 R8 tests + 9 startup subtests passed, including real b9495a9d, _run_startup() twice, #9448 reader contract, and both dev and 1c7e59c1 probes)."
+      "name": "focused_round9_regressions",
+      "command": ".venv-pantheon/bin/python3 -m pytest -q services/telemetry/test_pool_risk_snapshot.py -k round9 && .venv-pantheon/bin/python3 -m pytest -q services/telemetry/test_main_routes.py -k round9",
+      "result": "PASSED (exit 0): 42/42 R9 tests in test_pool_risk_snapshot.py (after fixing gap_day/rollover_to_c fixture from 20 to 21 trading days to fill 20 rows; rerun -k round9_finding1_persists_proven_binding passed 3/3 in 6.98s) + 1 passed, 8 subtests passed in 12.12s in test_main_routes.py."
     },
     {
       "name": "final_pytest_batch_2_projection_policy_and_acceptance",
       "command": ".venv-pantheon/bin/python3 -m pytest -q services/telemetry/test_runtime_summary_projection.py services/telemetry/test_runtime_summary_facts_without_recompute.py && .venv-pantheon/bin/python3 -m pytest -q services/control-plane/persona/test_pool_policy.py acceptance/test_pool_risk_snapshot_day.py",
-      "result": "PASSED (exit 0): 220 passed, 115 subtests passed in 57.52s + 39 passed, 3 warnings in 24.49s (total 259 passed, 115 subtests passed, 3 warnings)."
+      "result": "PASSED (exit 0): 220 passed, 115 subtests passed in 58.25s + 39 passed, 3 warnings in 25.51s (total 259 passed, 115 subtests passed, 3 warnings)."
     },
     {
       "name": "runtime_budget_row_binding_id_measurement",
