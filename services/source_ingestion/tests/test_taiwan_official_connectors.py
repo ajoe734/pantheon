@@ -3562,3 +3562,22 @@ def test_taifex_ssf_r3_row_identity_missing_table_and_tombstone_guards() -> None
     ])
     tomb, = adapter.normalized_rows_from_payload(p_valid_tomb, dataset="taifex_ssf_contracts", contracts=["2330"])
     assert tomb["tombstone"] is True and tomb["date"] == "2026-12-24"
+
+
+@pytest.mark.parametrize("table", ["SingleStockFuturesMargining", "SingleStockFuturesETFMargining"])
+@pytest.mark.parametrize("margin_date", ["20261223", "20261228"])
+def test_ssf_margin_date_must_match_the_market_date(table: str, margin_date: str) -> None:
+    from services.source_ingestion.connectors.taiwan_official import taifex_ssf_normalized_rows
+
+    payload = {
+        "SingleStockFuturesMargining": [{"Contract": "CAF", "UnderlyingSecurityCode": "1303", "Date": "20261224"}],
+        "SingleStockFuturesETFMargining": [{"Contract": "NYF", "UnderlyingSecurityCode": "0050", "Date": "20261224"}],
+        "DailyMarketReportFut": [{"Date": "20261224", "Contract": code, "ContractMonth(Week)": "202701",
+                                  "TradingSession": "一般", "SettlementPrice": "10"} for code in ("CAF", "NYF")],
+        "stockLists": {"CA": {"unit": 2000, "underlying_code": "1303"},
+                       "NY": {"unit": 10000, "underlying_code": "0050", "is_etf": True}},
+    }
+    assert len(taifex_ssf_normalized_rows(payload)) == 2
+    payload[table] = [{**payload[table][0], "Date": margin_date}]
+    with pytest.raises(SourceEvidenceError, match="margin table dates"):
+        taifex_ssf_normalized_rows(payload)

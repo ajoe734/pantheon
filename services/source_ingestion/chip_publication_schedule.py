@@ -1106,6 +1106,16 @@ def _margin_store_root() -> Path:
     return Path(os.environ.get("SOURCE_INGEST_DATA_DIR", "/data/source-ingest")) / "market_data_store"
 
 
+def _stored_row_is_of_session(connector_id: str, meta: Mapping[str, Any], nrow: Mapping[str, Any], session: date) -> bool:
+    """True for a row dated ``session``, False for an undated legacy row; a contradicting date fails closed."""
+    days = {str(v)[:10] for v in (meta.get("date"), nrow.get("date")) if str(v or "").strip()}
+    if days - {session.isoformat()}:
+        raise ChipSessionUndecidable(
+            f"{connector_id}: stored margin partition {session.isoformat()} holds a row dated {sorted(days)} (conflict)"
+        )
+    return bool(days)
+
+
 def stored_margin_session_lookup(root: str | Path | None = None) -> Callable[[str, date], dict[str, dict[str, Any]] | None]:
     """Bounded read of one connector's stored margin rows for one session.
 
@@ -1137,11 +1147,14 @@ def stored_margin_session_lookup(root: str | Path | None = None) -> Callable[[st
                 saw_connector = True
                 meta = row.get("metadata") if isinstance(row.get("metadata"), Mapping) else {}
                 nrow = meta.get("normalized_row") if isinstance(meta.get("normalized_row"), Mapping) else {}
-                if str(meta.get("date") or nrow.get("date") or "")[:10] != session.isoformat():
+                if not _stored_row_is_of_session(connector_id, meta, nrow, session):
                     continue
                 symbol = str(nrow.get("symbol") or meta.get("symbol") or "").strip().upper()
                 if symbol:
-                    out[symbol] = {"margin_balance": nrow.get("margin_balance"), "short_balance": nrow.get("short_balance")}
+                    out[symbol] = {key: nrow.get(key) for key in ("margin_balance", "short_balance")}
+                    out[symbol].update(
+                        {key: nrow[key] for key in ("margin_previous_balance", "short_previous_balance") if key in nrow}
+                    )
         if out:
             return out
         if saw_connector:
@@ -1181,7 +1194,7 @@ def stored_margin_earlier_session_lookup(
                         continue
                     meta = row.get("metadata") if isinstance(row.get("metadata"), Mapping) else {}
                     nrow = meta.get("normalized_row") if isinstance(meta.get("normalized_row"), Mapping) else {}
-                    if str(meta.get("date") or nrow.get("date") or "")[:10] != session.isoformat():
+                    if not _stored_row_is_of_session(connector_id, meta, nrow, session):
                         continue
                     symbol = str(nrow.get("symbol") or meta.get("symbol") or "").strip().upper()
                     if symbol:
@@ -1218,7 +1231,7 @@ def stored_margin_earlier_sessions_lookup(
                         continue
                     meta = row.get("metadata") if isinstance(row.get("metadata"), Mapping) else {}
                     nrow = meta.get("normalized_row") if isinstance(meta.get("normalized_row"), Mapping) else {}
-                    if str(meta.get("date") or nrow.get("date") or "")[:10] != session.isoformat():
+                    if not _stored_row_is_of_session(connector_id, meta, nrow, session):
                         continue
                     symbol = str(nrow.get("symbol") or meta.get("symbol") or "").strip().upper()
                     if symbol:
@@ -1335,9 +1348,32 @@ def verify_margin_session_chain(
             f"(matched {matched}, mismatched {mismatched}{uncomparable_note}; need at least {MARGIN_CHAIN_MIN_MATCH_RATIO:.0%}); "
             "refusing to store"
         )
+    _refuse_replayed_batch(connector_id, inferred_session, rows, stored_previous)
     return {"connector_id": connector_id, "session": inferred_session.isoformat(), "status": "chain_verified",
             "matched_count": matched, "mismatched_count": mismatched, "first_load_accepted": False,
             "mismatched_symbols": mismatched_symbols}
+
+
+def _refuse_replayed_batch(
+    connector_id: str,
+    inferred_session: date,
+    rows: Sequence[Mapping[str, Any]],
+    stored: Mapping[str, Mapping[str, Any]],
+) -> None:
+    """Refuse a batch whose own and previous balances both repeat the stored session."""
+    keys = ("margin_balance", "short_balance", "margin_previous_balance", "short_previous_balance")
+    compared = repeated = 0
+    for row in rows:
+        prev = stored.get(str(row.get("symbol") or "").strip().upper())
+        if prev is None or all(_numeric_balance(prev.get(k)) is None for k in keys[2:]):
+            continue
+        compared += 1
+        repeated += all(_numeric_balance(row.get(k)) == _numeric_balance(prev.get(k)) for k in keys)
+    if compared and repeated >= MARGIN_CHAIN_MIN_MATCH_RATIO * compared:
+        raise ChipSessionUndecidable(
+            f"{connector_id}: inferred session {inferred_session.isoformat()} replays the stored previous batch "
+            f"({repeated} of {compared} symbols identical); refusing to store"
+        )
 
 
 def _balance_match(rows: Sequence[Mapping[str, Any]], stored: Mapping[str, Mapping[str, Any]],

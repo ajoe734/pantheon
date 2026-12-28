@@ -772,3 +772,65 @@ def test_margin_multiday_gap_rejects_1221_replay_and_writes_no_1224(tmp_path: Pa
     )
     assert {r.metadata["date"] for r in r4} == {"2026-12-24"}
     assert r4[0].metadata["normalized_row"]["session_chain"]["status"] == "gap_bridged"
+
+
+def _balances(n: int, unchanged: int) -> list[dict]:
+    """``unchanged`` leading symbols carry previous == own balances."""
+    return [{"股票代號": f"{1000 + i}", "股票名稱": f"S{i}",
+             "融資前日餘額": str((100 if i < unchanged else 90) + i), "融資今日餘額": str(100 + i),
+             "融券前日餘額": str(50 + i), "融券今日餘額": str(50 + i)} for i in range(n)]
+
+
+def _stored_1223(root, payload):
+    import json
+    from services.source_ingestion.chip_publication_schedule import margin_chain_wiring
+
+    adapter = TaiwanOfficialMarketDatasetAdapter(connector_id=TWSE_MARGIN, **margin_chain_wiring(TWSE_MARGIN, root=root))
+    records = adapter.records_from_payload("tw_margin_short_balance", "TWSE", payload,
+                                           fetch_time=datetime(2026, 12, 24, 8, 25, tzinfo=TAIPEI_TZ), trace_id="a")
+
+    def write(session: str, metadata: list[dict]) -> None:
+        part = root / "normalized" / "tw_margin_short_balance" / f"date={session}"
+        part.mkdir(parents=True, exist_ok=True)
+        (part / "run.jsonl").write_text(
+            "".join(json.dumps({"connector_id": TWSE_MARGIN, "metadata": m}) + "\n" for m in metadata))
+
+    def fetch(body):
+        return adapter.records_from_payload("tw_margin_short_balance", "TWSE", body,
+                                            fetch_time=datetime(2026, 12, 25, 8, 25, tzinfo=TAIPEI_TZ), trace_id="b")
+
+    return records, write, fetch
+
+
+def test_replayed_batch_with_unchanged_balances_is_not_relabelled(tmp_path) -> None:
+    payload = _balances(20, unchanged=18)
+    records, write, fetch = _stored_1223(tmp_path, payload)
+    write("2026-12-23", [r.metadata for r in records])
+    with pytest.raises(SourceEvidenceError, match="replays the stored previous batch"):
+        fetch(payload)
+    following = [{**row, "融資前日餘額": row["融資今日餘額"], "融資今日餘額": str(200 + i)}
+                 for i, row in enumerate(payload)]
+    assert {r.metadata["date"] for r in fetch(following)} == {"2026-12-24"}
+
+
+def test_stored_anchor_dated_another_session_is_not_a_first_load(tmp_path) -> None:
+    payload = _balances(20, unchanged=0)
+    records, write, fetch = _stored_1223(tmp_path, payload)
+    write("2026-12-23", [{**r.metadata, "date": "2026-12-22",
+                          "normalized_row": {**r.metadata["normalized_row"], "date": "2026-12-22"}}
+                         for r in records])
+    with pytest.raises(SourceEvidenceError, match="conflict"):
+        fetch(payload)
+
+
+@pytest.mark.parametrize("field", ["margin_date", "raw_margin_row", "raw_row"])
+def test_ssf_readback_refuses_margin_date_of_another_day(field: str) -> None:
+    from services.source_ingestion.chip_publication_schedule import governed_chip_session_day
+
+    derive = _load_shared_derive_helper()
+    other = {"margin_date": "2026-12-23", "raw_margin_row": {"Date": "20261223"},
+             "raw_row": {"margin": {"Date": "20261223"}}}[field]
+    for value, ok in (({}, True), ({field: other}, False)):
+        session, error = derive("tw-taifex-futures-options-chip", {"date": "2026-12-24", **value}, {},
+                                is_session_day=governed_chip_session_day)
+        assert (error is None) is ok, (value, session, error)

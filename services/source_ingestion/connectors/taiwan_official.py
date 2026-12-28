@@ -2848,15 +2848,28 @@ def _taifex_text_rows(value: Any) -> tuple[dict[str, Any], ...]:
             return _taifex_text_rows(json.loads(text))
         except json.JSONDecodeError:
             try:
-                reader = csv.DictReader(io.StringIO(text))
-                return tuple({str(k).lstrip("﻿"): v for k, v in row.items() if k is not None} for row in reader)
+                return _taifex_csv_rows(csv.DictReader(io.StringIO(text)))
             except csv.Error:
                 return tuple()
     if isinstance(value, Mapping):
         return (dict(value),)
     if not hasattr(value, "__iter__"):
         return tuple()
-    return tuple(dict(item) for item in value if isinstance(item, Mapping))
+    items = tuple(value)
+    if any(not isinstance(item, Mapping) for item in items):
+        raise OfficialBodyNotParseable("TAIFEX response contains a non-object row; refusing to drop it")
+    return tuple(dict(item) for item in items)
+
+
+def _taifex_csv_rows(reader: csv.DictReader) -> tuple[dict[str, Any], ...]:
+    """CSV rows; a short row or a row with extra values is malformed, never a partial record."""
+    rows: list[dict[str, Any]] = []
+    for row in reader:
+        extra = row.pop(None, None)
+        if any(str(v).strip() for v in extra or ()) or any(v is None for v in row.values()):
+            raise OfficialBodyNotParseable(f"TAIFEX text response has a malformed row at line {reader.line_num}")
+        rows.append({str(k).lstrip("\ufeff"): v for k, v in row.items()})
+    return tuple(rows)
 
 
 # Required columns per TAIFEX OpenAPI dataset the normalizers read. Each entry is a group
@@ -2978,7 +2991,7 @@ def _parse_taifex_ssf_table(
                     f"{dataset_name}: neither a JSON array of rows nor a valid comma separated table; "
                     f"missing required columns {[g[0] for g in missing]}; first bytes {_taifex_body_head(raw_bytes)}"
                 )
-            return tuple({str(k).lstrip("\ufeff"): v for k, v in row.items() if k is not None} for row in reader)
+            return _taifex_csv_rows(reader)
         except csv.Error as exc:
             raise OfficialBodyNotParseable(
                 f"{dataset_name}: invalid CSV body ({exc}); first bytes {_taifex_body_head(raw_bytes)}"
@@ -3361,6 +3374,12 @@ def taifex_ssf_normalized_rows(
             f"DailyMarketReportFut mixed regular-session SSF dates: {sorted(ssf_regular_dates)!r}"
         )
     ssf_market_date = next(iter(ssf_regular_dates))
+    margin_dates = {m["margin_date"] for m in margins.values()}
+    if margin_dates - {""} and margin_dates != {ssf_market_date}:
+        raise SourceEvidenceError(
+            f"taifex_ssf_contracts margin table dates {sorted(margin_dates)!r} "
+            f"do not all match the market date {ssf_market_date}"
+        )
     if len(results) > limit:
         raise SourceEvidenceError(
             f"taifex_ssf_contracts rows ({len(results)}) exceed max_records {limit}; refusing to truncate"

@@ -9734,3 +9734,23 @@ def test_r3_pending_frontier_prepare_ssf_guards_and_raw_market_row_and_finmind_c
     (mb_dir / "receipts_stale.json").write_text(json.dumps(mb_rcpts_stale))
     p_mb_stale = _exec_embedded_python(verify_body, [fm_cid, started_iso, str(mb_dir / "receipts_stale.json"), str(mb_dir / "readback.json"), str(mb_dir / "projection.json"), "2330.TW,2317.TW", fm_ds], env={**mb_env, "FINMIND_SOURCE_RECORDS_PATH": str(mb_dir / "records_stale.json"), "BOUNDED_REFRESH_SCHEDULER_LOG_PATH": str(mb_log_ok)}, label="r3-mb-stale")
     assert p_mb_stale.returncode != 0 and "2317" in p_mb_stale.stderr, p_mb_stale.stderr
+
+    # R4: a selected frontier needs run evidence; a blank, corrupt or startup-only log is refused.
+    stale_args = [fm_cid, started_iso, str(mb_dir / "receipts_stale.json"), str(mb_dir / "readback.json"), str(mb_dir / "projection.json"), "2330.TW,2317.TW", fm_ds]
+    for label, text in (("empty", ""), ("corrupt", "{not json}\n"), ("startup", '{"status": "starting"}\n')):
+        log = mb_dir / f"sched_{label}.log"; log.write_text(text)
+        proc = _exec_embedded_python(verify_body, stale_args, env={**mb_env, "FINMIND_SOURCE_RECORDS_PATH": str(mb_dir / "records_stale.json"), "BOUNDED_REFRESH_SCHEDULER_LOG_PATH": str(log)}, label=f"r4-log-{label}")
+        assert proc.returncode != 0 and "ran_frontier_runs" in proc.stderr, (label, proc.stderr)
+
+    # R4: conflicting symbol, date or run aliases are refused by preflight and verifier alike.
+    for label, meta_extra, extra in (
+        ("stock_id", {"stock_id": "9999"}, {}),
+        ("mdate", {"mdate": "2026-12-23"}, {}),
+        ("run_id", {"source_ingest_run_id": "stale"}, {"provenance": {"source_ingest_run_id": "ran-b1"}}),
+    ):
+        recs = [{**mb_recs[0], **extra, "metadata": {**mb_recs[0]["metadata"], **meta_extra}}, mb_recs[1]]
+        path = mb_dir / f"records_{label}.json"; path.write_text(json.dumps({"source_records": recs}))
+        proc = _exec_embedded_python(verify_body, [fm_cid, started_iso, str(mb_dir / "receipts.json"), *stale_args[3:]], env={**mb_env, "FINMIND_SOURCE_RECORDS_PATH": str(path), "BOUNDED_REFRESH_SCHEDULER_LOG_PATH": str(mb_log_ok)}, label=f"r4-alias-{label}")
+        assert proc.returncode != 0 and "2330" in proc.stderr, (label, proc.stderr)
+        pf = _run_preflight_script(False, now_tpe, snap, profile=(fm_cid, fm_ds), readback=fm_rb, source_records=recs, active_symbols="2330.TW,2317.TW")
+        assert (pf["status"], pf["missing_symbols"]) == ("proceed", ["2330"]), (label, pf)

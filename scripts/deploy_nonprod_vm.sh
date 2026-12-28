@@ -2004,7 +2004,8 @@ if _slog and Path(_slog).is_file():
    if _sel_rd and _er!=_sel_rd:raise SystemExit(f"run_date {_er!r}!={_sel_rd!r}")
    _seen_fids.add(_ef);_sched_rids.add(_ei)
   _sched_rids|={str(x).strip() for x in _td.get("ran_ingest_run_ids") or [] if str(x or "").strip()}
-if _saw_tick and _sel_fids and not(_sel_fids<=_seen_fids):raise SystemExit(f"missed frontiers {sorted(_sel_fids-_seen_fids)!r}")
+if(_sel_fids or _sel_rd) and not _seen_fids:raise SystemExit("no ran_frontier_runs for selected frontier")
+if not(_sel_fids<=_seen_fids):raise SystemExit(f"missed frontiers {sorted(_sel_fids-_seen_fids)!r}")
 if _sched_rids:
  _cids={str(c.get("ingest_run_id") or "").strip() for c in candidates}
  if run_id not in _sched_rids:raise SystemExit(f"run_id {run_id!r} not in scheduled {sorted(_sched_rids)!r}")
@@ -2550,8 +2551,9 @@ def derive_chip_record_provider_session(connector_id, metadata, provenance, late
  if connector_id in _SCHEDS or connector_id in FULL_MARKET_CHIP_CONNECTOR_IDS or dl:
   dk, sq = {"date", "日期", "資料日期", "tradedate", "tradingdate", "publicationdate"}, lambda k: _sre.sub(r"[\s_-]+", "", str(k)).lower()
   mraw, rraw = m.get("raw_row"), row.get("raw_row")
-  rsrcs = [x for x in (rraw, mraw, row.get("raw_market_row"), m.get("raw_market_row"), mraw.get("market") if isinstance(mraw, dict) else None, rraw.get("market") if isinstance(rraw, dict) else None) if isinstance(x, dict)]
+  rsrcs = [x for x in (rraw, mraw, row.get("raw_market_row"), m.get("raw_market_row"), row.get("raw_margin_row"), m.get("raw_margin_row"), *(y.get(k) for y in (mraw, rraw) if isinstance(y, dict) for k in ("market", "margin"))) if isinstance(x, dict)]
   raw_vals = [s(v) for src in rsrcs for k, v in src.items() if sq(k) in dk and not isinstance(v, (dict, list)) and s(v)]
+  raw_vals += [s(x.get("margin_date")) for x in (m, row) if s(x.get("margin_date"))]
   for src in (row.get("payload_raw_dates"), m.get("payload_raw_dates")):
    if src is None: continue
    if not isinstance(src, dict): return None, ep + f"invalid payload_raw_dates {src!r}"
@@ -2590,7 +2592,6 @@ FULL_MARKET_CHIP_CONNECTOR_IDS = frozenset({
 "tw-official-tpex-institutional-flow",
 })
 def chip_row_coverage_outcome(connector_id, record_metadata, stored_count, record_session, expected_session):
- """Coverage of one full-market chip run against the provider listed count; never raises."""
  if connector_id not in FULL_MARKET_CHIP_CONNECTOR_IDS:
   return None
  listed = (record_metadata or {}).get("provider_listed_count")
@@ -2688,7 +2689,9 @@ def finmind_record_run_id(record):
   return ""
  prov = record.get("provenance") if isinstance(record.get("provenance"), dict) else {}
  meta = record.get("metadata") if isinstance(record.get("metadata"), dict) else {}
- return str(prov.get("source_ingest_run_id") or meta.get("source_ingest_run_id") or "").strip()
+ row = meta.get("normalized_row") if isinstance(meta.get("normalized_row"), dict) else {}
+ ids = {str(x.get("source_ingest_run_id") or "").strip() for x in (prov, meta, row)} - {""}
+ return ids.pop() if len(ids) == 1 else ""
 def finmind_coverage(records, expected, *, accept, expected_date=None):
  import re as _fre
  covd,pm,seen=set(),set(),False
@@ -2710,7 +2713,7 @@ def finmind_coverage(records, expected, *, accept, expected_date=None):
   sp=str(rec.get("source_id") or "").strip().split(":")
   ok_s=len(sp)>=4 and sp[0]=="finmind-broker-top"
   ss,sd=(sp[1].strip(),sp[2].strip()) if ok_s else("","")
-  dr=[(x.get(k),k=="event_time") for x in(m,p,rw) for k in("trade_date","date","as_of_date","event_time")]+[(sd,0)]
+  dr=[(x.get(k),k=="event_time") for x in(m,p,rw) for k in("trade_date","date","mdate","Date","as_of_date","event_time")]+[(sd,0)]
   if isinstance(cv,dict) and cv.get("trade_date") not in(None,""):dr.append((cv.get("trade_date"),0))
   ds,bad=set(),False
   for v,a in dr:
@@ -2726,7 +2729,8 @@ def finmind_coverage(records, expected, *, accept, expected_date=None):
   if bad or len(ds)!=1:continue
   rd=next(iter(ds))
   if exp_d and rd!=exp_d:continue
-  sy={finmind_bare_symbol(v) for v in(m.get("symbol"),rw.get("symbol"),p.get("symbol"),ss) if str(v or "").strip()}
+  if len({str(x.get("source_ingest_run_id") or "").strip() for x in(p,m,rw)}-{""})>1:continue
+  sy={finmind_bare_symbol(v) for v in[x.get(k) for x in(m,p,rw) for k in("symbol","stock_id","data_id","stock_code")]+[ss] if str(v or "").strip()}
   if len(sy)!=1:continue
   rs=next(iter(sy))
   if isinstance(cv,dict):
@@ -2736,11 +2740,7 @@ def finmind_coverage(records, expected, *, accept, expected_date=None):
   seen=True;covd.add(rs)
  return seen,[x for x in dict.fromkeys(wanted) if x not in covd],sorted(covd),sorted(pm)
 def load_monitored_close_snapshots(snap_path_raw=None):
- """Read-only collector_close lineage strictly for governed SnapshotUniverse members.
-
-    Never instantiates LatestMarketSnapshotStore (avoids compaction/seeding), never touches
-    universe recency, and never scans snapshots outside SnapshotUniverse membership.
-    """
+ # Read-only: SnapshotUniverse members only; no LatestMarketSnapshotStore, no recency writes.
  import fcntl
  import json as _json
  import os as _os

@@ -31,25 +31,30 @@ ROWS = [
 ]
 
 
-_CACHED_PARQUET_BYTES: bytes | None = None
+_CACHED_PARQUET_BYTES: dict[str, bytes] = {}
 
 
-def _parquet_bytes() -> bytes:
-    global _CACHED_PARQUET_BYTES
-    if _CACHED_PARQUET_BYTES is None:
-        import io
-        import pyarrow as pa
-        import pyarrow.parquet as pq
+def _day_body(rows: list[dict], day: str) -> bytes:
+    import io
+    import pyarrow as pa
+    import pyarrow.parquet as pq
 
-        buf = io.BytesIO()
-        pq.write_table(pa.Table.from_pylist(ROWS), buf)
-        _CACHED_PARQUET_BYTES = buf.getvalue()
-    return _CACHED_PARQUET_BYTES
+    buf = io.BytesIO()
+    pq.write_table(pa.Table.from_pylist([{**row, "date": day} for row in rows]), buf)
+    return buf.getvalue()
+
+
+def _parquet_bytes(day: str = "2026-06-08") -> bytes:
+    if day not in _CACHED_PARQUET_BYTES:
+        _CACHED_PARQUET_BYTES[day] = _day_body(ROWS, day)
+    return _CACHED_PARQUET_BYTES[day]
 
 
 class FakeFetcher(FinMindLiveFetcher):
-    def __init__(self, *, token: bool = True, quota_after: int | None = None, body: bytes | None = None) -> None:
+    def __init__(self, *, token: bool = True, quota_after: int | None = None, body: bytes | None = None,
+                 rows: list[dict] | None = None) -> None:
         super().__init__()
+        self.rows = rows
         self.has_token = token
         self.calls: list[str] = []
         self.quota_after = quota_after
@@ -64,7 +69,9 @@ class FakeFetcher(FinMindLiveFetcher):
         if self.quota_after is not None and len(self.calls) >= self.quota_after:
             raise FinMindQuotaError("quota")
         self.calls.append(date)
-        return (self.body if self.body is not None else _parquet_bytes()), {}
+        if self.body is not None:
+            return self.body, {}
+        return (_day_body(self.rows, date) if self.rows is not None else _parquet_bytes(date)), {}
 
 
 def test_no_token_records_reason_and_fetches_nothing(tmp_path) -> None:
@@ -435,7 +442,7 @@ def test_backfill_skips_session_already_completed_by_whole_market_daily(tmp_path
     )
     assert receipt["status"] == "complete"
 
-    backfill_fetcher = FakeFetcher(body=body)
+    backfill_fetcher = FakeFetcher(rows=two_sided_rows)
     result = run_backfill(
         output_dir=tmp_path,
         start=date(2026, 6, 8),
@@ -474,7 +481,7 @@ def test_verify_two_year_backfill_coverage_is_read_only_and_checks_480_sessions(
         output_dir=store_root,
         start=date(2026, 6, 8),
         end=date(2026, 6, 9),
-        fetcher=FakeFetcher(body=body),
+        fetcher=FakeFetcher(rows=two_sided_rows),
         sleep=lambda s: None,
     )
     assert res.status == "ok"
@@ -688,3 +695,15 @@ def test_failing_session_prints_redacted_traceback_to_stderr_without_token(
     assert "session 2026-06-08 failed:" in captured.err
     assert "FinMindFetchError: upstream storage_objects 502 with token=***" in captured.err
     assert secret not in captured.err and secret not in captured.out
+
+
+def test_backfill_refuses_a_body_dated_another_day(tmp_path) -> None:
+    """An old batch is never relabelled as the requested day."""
+    from services.source_ingestion.daily_bars_store import keyed_dataset_store
+
+    fetcher = FakeFetcher(body=_parquet_bytes("2026-06-08"))
+    result = run_backfill(output_dir=tmp_path, start=date(2026, 6, 8), end=date(2026, 6, 9),
+                          fetcher=fetcher, sleep=lambda s: None)
+    assert result.completed == ["2026-06-08"] and list(result.failed) == ["2026-06-09"]
+    assert result.status == "partial"
+    assert keyed_dataset_store(tmp_path, "tw_broker_top").records("2026-06-09") == []

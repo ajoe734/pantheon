@@ -22,6 +22,14 @@ INST = "MarketDataOfMajorInstitutionalTradersDetailsOfFuturesContractsBytheDate"
 KW = dict(source_dataset="x", api_endpoint="https://openapi.taifex.com.tw/v1/x", available_time="2026-11-17T16:30:00Z")
 
 
+_MARGIN_ROW = {"Contract": "CAF", "UnderlyingSecurityCode": "1303"}
+SSF_ROWS = {
+    "SingleStockFuturesMargining": _MARGIN_ROW,
+    "SingleStockFuturesETFMargining": {"Contract": "NYF", "UnderlyingSecurityCode": "0050"},
+    "FinalSettlementPriceSSF": {"Contract": "CAF", "TheFinalSettlementDay": "1151118"},
+}
+
+
 def _norm(dataset: str, rows) -> list[dict]:
     adapter = tw.TaifexDerivativesChipAdapter(dataset=dataset)
     out = adapter.normalized_rows_from_payload(rows, dataset=dataset, **KW)
@@ -144,8 +152,35 @@ def test_every_reader_reads_the_json_array_and_the_text_form(name: str) -> None:
         w.writerow([tw._TX_DAILY_ENGLISH_TO_TEXT[k] for k in eng])
         w.writerow([row[k] for k in eng])
         text_body = b"\xef\xbb\xbf" + out.getvalue().encode("utf-8")
-    else:  # SSF tables: any rows, both forms
-        json_body = json.dumps([{"Contract": "CAF", "Value": "1"}]).encode()
-        text_body = b"\xef\xbb\xbfContract,Value\nCAF,1\n"
+    else:  # SSF tables: the required columns of each table, both forms
+        row = SSF_ROWS[name]
+        json_body = json.dumps([row]).encode()
+        text_body = b"\xef\xbb\xbf" + (",".join(row) + "\n" + ",".join(row.values()) + "\n").encode()
     a, b = reader(json_body), reader(text_body)
     assert len(a) == len(b) >= 1
+
+
+@pytest.mark.parametrize("name", sorted(SSF_ROWS))
+@pytest.mark.parametrize("dropped", [0, 1])
+def test_ssf_table_without_a_required_column_fails_closed(name: str, dropped: int) -> None:
+    row = {k: v for i, (k, v) in enumerate(SSF_ROWS[name].items()) if i != dropped}
+    reader = tw.TAIFEX_OPENAPI_BODY_READERS[name]
+    with pytest.raises(tw.SourceEvidenceError):
+        reader(json.dumps([row]).encode())
+    with pytest.raises(tw.SourceEvidenceError):
+        reader((",".join(row) + "\n" + ",".join(row.values()) + "\n").encode())
+
+
+@pytest.mark.parametrize("name", sorted(tw.TAIFEX_OPENAPI_BODY_READERS))
+def test_every_reader_refuses_non_object_and_short_rows(name: str) -> None:
+    reader = tw.TAIFEX_OPENAPI_BODY_READERS[name]
+    good = SSF_ROWS.get(name) or json.loads(PCR_BYTES)[0]
+    for body in (json.dumps([good, None]).encode(), json.dumps([good, "x"]).encode(),
+                 (",".join(good) + "\n" + next(iter(good.values())) + "\n").encode()):
+        with pytest.raises(tw.SourceEvidenceError):
+            reader(body)
+
+
+def test_injected_daily_market_rows_refuse_non_objects() -> None:
+    with pytest.raises(tw.SourceEvidenceError):
+        tw._taifex_text_rows([{"Contract": "CAF"}, None])

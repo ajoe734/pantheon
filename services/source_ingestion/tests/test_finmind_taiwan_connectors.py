@@ -656,3 +656,14 @@ def test_finmind_broker_top_rows_reject_suffix_alias_conflict_and_wrong_symbol()
     ]
     for payload in cases:
         assert adapter.top_rows_from_payload(payload, symbol="2330", trade_date="2026-12-24") == (), payload
+
+
+@pytest.mark.parametrize("wrap", [lambda rows: rows, lambda rows: {"data": rows}, lambda rows: {"results": rows}])
+def test_non_object_row_refuses_the_whole_finmind_batch(wrap) -> None:
+    from services.source_ingestion.connectors import SourceEvidenceError
+    from services.source_ingestion.connectors.finmind_taiwan import _rows_from_payload
+
+    row = {"date": "2026-12-24", "stock_id": "2330"}
+    assert _rows_from_payload(wrap([row])) == (row,)
+    with pytest.raises(SourceEvidenceError, match="non-object"):
+        _rows_from_payload(wrap([row, None]))

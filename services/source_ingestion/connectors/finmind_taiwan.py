@@ -295,22 +295,28 @@ def validate_broker_row_identity(
     return row_date, row_symbol
 
 
+def _object_rows(rows: Sequence[Any]) -> tuple[dict[str, Any], ...]:
+    if any(not isinstance(row, Mapping) for row in rows):
+        raise SourceEvidenceError("FinMind payload contains a non-object row; refusing to drop it")
+    return tuple(dict(row) for row in rows)
+
+
 def _rows_from_payload(payload: Mapping[str, Any] | Sequence[Mapping[str, Any]]) -> tuple[dict[str, Any], ...]:
     if isinstance(payload, Mapping):
         data = payload.get("data")
         if isinstance(data, list):
-            return tuple(dict(row) for row in data if isinstance(row, Mapping))
+            return _object_rows(data)
         if isinstance(data, Mapping):
             nested = data.get("data") or data.get("results") or data.get("items")
             if isinstance(nested, list):
-                return tuple(dict(row) for row in nested if isinstance(row, Mapping))
+                return _object_rows(nested)
             return (dict(data),)
         for key in ("results", "items"):
             value = payload.get(key)
             if isinstance(value, list):
-                return tuple(dict(row) for row in value if isinstance(row, Mapping))
+                return _object_rows(value)
     if isinstance(payload, Sequence) and not isinstance(payload, (str, bytes, bytearray)):
-        return tuple(dict(row) for row in payload if isinstance(row, Mapping))
+        return _object_rows(payload)
     return tuple()
 
 

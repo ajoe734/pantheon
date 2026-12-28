@@ -469,7 +469,7 @@ def run_backfill(
             result.requests_made += 1
             if raw[:4] == PARQUET_MAGIC:
                 try:
-                    agg = aggregate_branch_rows(raw, expected_trade_date=trade_date)
+                    agg = aggregate_branch_rows(raw, expected_trade_date=day_s)
                 except Exception as exc:  # corrupt/truncated body: fail this day only
                     raise FinMindFetchError(
                         f"parquet decode failed: {type(exc).__name__}"
@@ -501,15 +501,19 @@ def run_backfill(
             _save_state(state_path, completed, empty_set, sessions_state)
             continue
 
-        has_exact_day = any(str(r.get("date") or "")[:10] == day_s for r in agg)
         by_symbol: dict[str, list[Mapping[str, Any]]] = defaultdict(list)
+        invalid_row = False
         for row in agg:
-            row_day = str(row.get("date") or "")[:10]
-            if has_exact_day and row_day != day_s:
-                continue
-            sym = str(row.get("stock_id") or row.get("data_id") or "").strip().upper()
-            if sym:
-                by_symbol[sym].append({**row, "date": day_s})
+            # Every row must itself prove the requested day; nothing is relabelled.
+            ident = validate_broker_row_identity(row, expected_trade_date=day_s)
+            if ident is None:
+                invalid_row = True
+                break
+            by_symbol[ident[1]].append(row)
+        if invalid_row:
+            result.failed[day_s] = "whole-day body row failed identity validation"
+            result.status = "partial"
+            continue
 
         if not by_symbol:
             result.empty_dates.append(day_s)
