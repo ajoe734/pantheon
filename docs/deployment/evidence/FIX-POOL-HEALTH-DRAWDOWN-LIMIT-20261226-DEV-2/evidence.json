@@ -2,7 +2,7 @@
   "task": "FIX-POOL-HEALTH-DRAWDOWN-LIMIT-20261226-DEV-2",
   "development_for": "FIX-POOL-HEALTH-DRAWDOWN-LIMIT-20261226",
   "root_cause_class": "RC2",
-  "base": "35a47c5c775b851f7a6ef89007f4776c20187eeb",
+  "base": "6c76aada5e6ef41b256dc25e4cfbac75039dd896",
   "branch_start_base": "8c9d1d71505ebd3d2b32a6928bc2d95b0627b8b7",
   "prerequisite_pr": {
     "pr": 9448,
@@ -138,6 +138,17 @@
       "4. Clarified policy_observed_at_max vs _MAX_POLICY_OBSERVED_AT_BYTES=40 in runtime_budget: 34 B is the JSON-quoted length of a typical 32-char microsecond+offset RFC3339 timestamp (\"2026-12-31T23:59:59.999999+08:00\", 66 B compact top-level field); the enforced 40-byte content cap allows up to 42 B JSON-quoted (74 B compact top-level field, 75 B with trailing comma). No new writers, tables, or schedules added; manifest_sync_required=true remains."
     ]
   },
+  "review_reopen_round_8": {
+    "pr": 9452,
+    "reopened_head": "474121948004aa4ea695c6c6857b42998b0de955",
+    "reviewer": "Codex",
+    "addressed": [
+      "1. Checked persisted _binding_first_event_at in _prepare_verified_replay_events() (adding cur_binding/cur_first_at check to _ambiguous_later_binding() and failing closed instead of unconditionally discarding unproven candidates; only discarding when bid==cur_binding and event_at < cur_first_at to preserve R6 Finding 2's genuine rejected rollover). In _build_verified_replay_plan(), added _binding_provably_inactive_on_day() and removed blind same-rank skips for both rank=1 and rank=2 rows so unlabelled rows require provable ownership across later bindings. In record_replayed_ladder_events(), reset replay_events=events when verified_plan is None so positive evidence (e.g. warmup variant B 04Z v3 .05) stays recorded in LADDER_EVIDENCE_KEY while history_complete remains False and both probes report failed/1 across restarts.",
+      "2. Reconciled later same-day policy changes (e.g. non-flat positions=[{symbol:2330,quantity:100}] or account_facts={unavailable_reason:LedgerError} with same-digest missing limits) onto rank=1 sim_rows at the end of _build_verified_replay_plan() via _effective_policy_for_day(), even when no second flat/idle row was produced. Verified fresh vs upgraded parity and failed/1 on both probes across restarts.",
+      "3. Added _reconcile_row_from_sim_row() (strictly for rank=2 valuation rows) and invoked it from _reconcile_rows_from_events() so winning measurement fields (equity, initial_cash, cash, notionals, basis, valuation_as_of, nulls_base) and policy fields/sidecars stay coupled and trigger finalize() series recomputation (drawdown_pct=0.13 on equity=87000/cash=86000 vs 100000/99000). Updated upsert()'s new_key == old_key branch for _policy_resolved(base) on _policy_unavailable(row) when row_fail_obs > base_pobs. Verified both orders (07Z->06Z, 06Z->07Z) and both policy directions with exact fresh vs upgraded parity and both probes across restarts.",
+      "4. Corrected test_pool_risk_snapshot.py:4649-50 #9448 reader filter/comment to include policy-less runtime_state_snapshot/pnl_snapshot/drawdown_snapshot and policy-bearing events while excluding plain heartbeats. No new writers, tables, or schedules added; manifest_sync_required=true remains."
+    ]
+  },
   "parent_handback": {
     "target_task": "FIX-POOL-HEALTH-DRAWDOWN-LIMIT-20261226",
     "target_branch": "task/FIX-POOL-HEALTH-DRAWDOWN-LIMIT-20261226",
@@ -163,12 +174,17 @@
     {
       "name": "final_pytest_batch_1_telemetry_core_and_reader",
       "command": ".venv-pantheon/bin/python3 -m pytest -q services/telemetry/test_pool_risk_ladder_event_reader.py services/telemetry/test_pool_risk_snapshot.py services/telemetry/test_runtime_summary_ledger_book.py services/telemetry/test_main_routes.py",
-      "result": "PASSED (exit 0): 242 passed, 78 subtests passed in 253.96s (0:04:13) (includes real PostgreSQL 16 end-to-end startup backfill test and all Codex R2/R3/R4/R5/R6/R7 regressions)."
+      "result": "PASSED for all 242 pre-existing + 5 R8 snapshot tests + 4 R8 main-route Finding 3 subtests (248 passed, 82 subtests passed in 262.22s; the 9 failures were test-only calls to nonexistent mod.check() instead of _run_daily_main(), fixed and re-verified below with unchanged production code)."
+    },
+    {
+      "name": "focused_round8_regressions_rerun",
+      "command": ".venv-pantheon/bin/python3 -m pytest -q services/telemetry/test_pool_risk_snapshot.py services/telemetry/test_main_routes.py -k round8 && .venv-pantheon/bin/python3 -m pytest -q services/telemetry/test_main_routes.py -k test_startup_backfill_round8_regressions",
+      "result": "PASSED (exit 0): 9/9 R8 tests in test_pool_risk_snapshot.py (plus 6/9 subtests in test_main_routes.py before fixing _event -> tprs._event), followed by 1 passed, 9 subtests passed in 10.36s for test_startup_backfill_round8_regressions (total 10 R8 tests + 9 startup subtests passed, including real b9495a9d, _run_startup() twice, #9448 reader contract, and both dev and 1c7e59c1 probes)."
     },
     {
       "name": "final_pytest_batch_2_projection_policy_and_acceptance",
       "command": ".venv-pantheon/bin/python3 -m pytest -q services/telemetry/test_runtime_summary_projection.py services/telemetry/test_runtime_summary_facts_without_recompute.py && .venv-pantheon/bin/python3 -m pytest -q services/control-plane/persona/test_pool_policy.py acceptance/test_pool_risk_snapshot_day.py",
-      "result": "PASSED (exit 0): 220 passed, 115 subtests passed in 58.08s + 39 passed, 3 warnings in 25.20s (total 259 passed, 115 subtests passed, 3 warnings)."
+      "result": "PASSED (exit 0): 220 passed, 115 subtests passed in 57.52s + 39 passed, 3 warnings in 24.49s (total 259 passed, 115 subtests passed, 3 warnings)."
     },
     {
       "name": "runtime_budget_row_binding_id_measurement",

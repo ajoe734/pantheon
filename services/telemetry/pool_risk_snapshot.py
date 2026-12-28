@@ -628,7 +628,12 @@ def upsert(rows: list[dict[str, Any]], base: dict[str, Any], *, rank: int,
             ):
                 base_u = None
             seen = _newer_unavailable(row_fail_obj, base_u)
-            if new_key < old_key:
+            if new_key < old_key or (
+                new_key == old_key
+                and row_fail_obs is not None
+                and base_pobs is not None
+                and _ts_compare(row_fail_obs, base_pobs) == 1
+            ):
                 merged = _merge_policy(row, base, seen)
                 merged["_rank"] = row.get("_rank", 1)
                 rows[index] = {**merged, "previous_digest": row.get("digest"),
@@ -1625,6 +1630,7 @@ def _prepare_verified_replay_events(
                 return False, [], {}, set()
 
     cur_binding = _current_runtime_binding_id(current)
+    cur_first_at = _parse(current.get("_binding_first_event_at"))
     if cur_binding and cur_binding in order_index:
         for raw_rb in current.get("_retired_binding_ids") or ():
             if isinstance(raw_rb, str) and raw_rb.strip() in order_index:
@@ -1649,6 +1655,8 @@ def _prepare_verified_replay_events(
         for later_b in effective_order[idx + 1:]:
             later_eff = catalog_eff_at.get(later_b)
             if later_eff is not None and event_at >= later_eff:
+                return True
+            if later_b == cur_binding and cur_first_at is not None and event_at >= cur_first_at:
                 return True
         return False
 
@@ -1743,9 +1751,17 @@ def _prepare_verified_replay_events(
             accepted_events.append(ev)
             continue
 
-        # Rejected reclaim by an older/unproven binding; if a required forward binding failed
-        # rollover rules, the end-of-loop active_bid != cur_binding check fails closed.
-        continue
+        # Discard only when persisted _binding_first_event_at proves live projection
+        # rejected this candidate before cur_binding became active; otherwise fail closed
+        # because an omitted plain heartbeat may have switched generations earlier.
+        if (
+            cur_binding
+            and bid == cur_binding
+            and cur_first_at is not None
+            and event_at < cur_first_at
+        ):
+            continue
+        return False, [], {}, set()
 
     if cur_binding and active_bid != cur_binding:
         return False, [], {}, set()
@@ -1809,6 +1825,7 @@ def _build_verified_replay_plan(
                     bs, eff_dt.astimezone(ZoneInfo(_CLOSES[_DEFAULT_MARKET][0])).date().isoformat()
                 )
     cur_binding = _current_runtime_binding_id(current)
+    cur_first_at = _parse(current.get("_binding_first_event_at"))
     cur_eff_dt = _parse(current.get("_binding_effective_at"))
     if cur_binding and cur_eff_dt is not None:
         if cur_binding not in parsed_eff_ats or cur_eff_dt < parsed_eff_ats[cur_binding]:
@@ -2082,6 +2099,23 @@ def _build_verified_replay_plan(
                         retired_bindings=sim_retired_bids,
                     )
 
+    # Reconcile later same-day policy changes (e.g. non-flat snapshot or failed read) onto
+    # rank=1 simulated rows even when no second flat/idle row was produced.
+    for sr in sim_rows:
+        if int(sr.get("_rank", 0)) != 1:
+            continue
+        sr_bid = str(sr.get("_runtime_binding_id") or "").strip()
+        sr_day = _iso_day_str(sr.get("as_of"))
+        if not sr_bid or sr_day is None:
+            continue
+        eff_pol, eff_pobs = _effective_policy_for_day(sr_bid, sr_day)
+        if eff_pol is not None:
+            _apply_policy_to_row(sr, eff_pol)
+            if eff_pobs is not None:
+                sr["_policy_observed_at"] = eff_pobs
+            elif _policy_unavailable(sr):
+                sr.pop("_policy_observed_at", None)
+
     effective_order = [b.strip() for b in binding_order if isinstance(b, str) and b.strip()]
     for b in binding_order_seen:
         if b not in effective_order:
@@ -2092,6 +2126,22 @@ def _build_verified_replay_plan(
         b: (b_saw_fc_zero.get(b, False) and not b_saw_fc_pos.get(b, False) and b_flat.get(b, False))
         for b in effective_order_set
     }
+
+    def _binding_provably_inactive_on_day(b_id: str, day_iso: str, day_end_dt: datetime) -> bool:
+        eff_dt_b = parsed_eff_ats.get(b_id)
+        eff_day_b = binding_effective_day.get(b_id)
+        if eff_dt_b is not None and eff_dt_b >= day_end_dt:
+            return True
+        if eff_day_b is not None and eff_day_b > day_iso:
+            return True
+        if (
+            b_id == cur_binding
+            and cur_first_at is not None
+            and cur_first_at >= day_end_dt
+            and not b_never_filled.get(b_id, False)
+        ):
+            return True
+        return False
 
     def _prove_row_binding(row: Mapping[str, Any], day_iso: str) -> Optional[str]:
         explicit = str(row.get("_runtime_binding_id") or "").strip()
@@ -2107,11 +2157,7 @@ def _build_verified_replay_plan(
         day_end_dt = datetime(d_obj.year, d_obj.month, d_obj.day, tzinfo=tz) + timedelta(days=1)
         candidates: list[str] = []
         for idx, b_i in enumerate(effective_order):
-            eff_dt_i = parsed_eff_ats.get(b_i)
-            eff_day_i = binding_effective_day.get(b_i)
-            if (eff_dt_i is not None and eff_dt_i >= day_end_dt) or (
-                eff_day_i is not None and eff_day_i > day_iso
-            ):
+            if _binding_provably_inactive_on_day(b_i, day_iso, day_end_dt):
                 continue
             last_i = binding_last_day.get(b_i)
             already_retired = False
@@ -2140,6 +2186,7 @@ def _build_verified_replay_plan(
     raw_rows = current.get(ROWS_KEY)
     row_proven_bindings: dict[str, str] = {}
     if isinstance(raw_rows, list) and raw_rows:
+        tz = ZoneInfo(_CLOSES[_DEFAULT_MARKET][0])
         for row in raw_rows:
             if not isinstance(row, Mapping) or str(row.get("pool_id") or "").strip() != pool_str:
                 continue
@@ -2148,21 +2195,45 @@ def _build_verified_replay_plan(
                 continue
             row_rank = int(row.get("_rank", 1))
             sim_row = sim_by_day.get(day_iso)
+            explicit = str(row.get("_runtime_binding_id") or "").strip()
+            sim_bid = str(sim_row.get("_runtime_binding_id") or "").strip() if sim_row is not None else ""
+            d_obj = date.fromisoformat(day_iso)
+            day_end_dt = datetime(d_obj.year, d_obj.month, d_obj.day, tzinfo=tz) + timedelta(days=1)
             if row_rank == 2:
                 if sim_row is not None and int(sim_row.get("_rank", 0)) == 2:
+                    if explicit and (explicit not in effective_order_set or (sim_bid and explicit != sim_bid)):
+                        return None
+                    if (
+                        row.get("valuation_as_of")
+                        and sim_row.get("valuation_as_of")
+                        and _ts_compare(row.get("valuation_as_of"), sim_row.get("valuation_as_of")) == 1
+                    ):
+                        return None
+                    if sim_bid:
+                        row_proven_bindings[day_iso] = sim_bid
                     continue
                 if sim_row is not None and int(sim_row.get("_rank", 0)) == 1:
                     proven = _prove_row_binding(row, day_iso)
-                    sim_bid = str(sim_row.get("_runtime_binding_id") or "").strip()
                     if proven is None or (sim_bid and proven != sim_bid):
                         return None
                     row_proven_bindings[day_iso] = proven
-                elif sim_row is None and _row_has_ladder_evidence(row) and not str(row.get("_runtime_binding_id") or "").strip():
+                elif sim_row is None and _row_has_ladder_evidence(row) and not explicit:
                     return None
                 continue
             if row_rank != 1:
                 continue
             if sim_row is not None and int(sim_row.get("_rank", 0)) == 1:
+                if explicit:
+                    if explicit not in effective_order_set or (sim_bid and explicit != sim_bid):
+                        return None
+                elif len(effective_order) > 1:
+                    if sim_bid not in effective_order:
+                        return None
+                    for b_j in effective_order[effective_order.index(sim_bid) + 1:]:
+                        if not _binding_provably_inactive_on_day(b_j, day_iso, day_end_dt):
+                            return None
+                if sim_bid:
+                    row_proven_bindings[day_iso] = sim_bid
                 continue
             proven = _prove_row_binding(row, day_iso)
             if proven is None:
@@ -2178,6 +2249,76 @@ def _build_verified_replay_plan(
         "row_proven_bindings": row_proven_bindings,
         "cur_binding": cur_binding,
     }
+
+
+def _reconcile_row_from_sim_row(row: dict[str, Any], sim_row: Mapping[str, Any]) -> bool:
+    """Sync winning rank=2 measurement and policy fields from ``sim_row``.
+
+    Strictly for rank=2 valuation rows (rank=1 ``sim_rows`` carry placeholder equity=1.0).
+    Never mutates ``revision`` or ``previous_digest``.
+    """
+    changed = False
+    for key in (
+        "equity",
+        "initial_cash",
+        "gross_notional",
+        "net_notional",
+        "cash",
+        "top_name_notional",
+        "equity_basis",
+        "calendar_basis",
+        "valuation_as_of",
+        "gross_limit",
+        "drawdown_limit",
+        "drawdown_warn_limit",
+    ):
+        val = sim_row.get(key)
+        if row.get(key) != val:
+            row[key] = val
+            changed = True
+    if sim_row.get("persona_capital_binding_id") is not None:
+        val = sim_row.get("persona_capital_binding_id")
+        if row.get("persona_capital_binding_id") != val:
+            row["persona_capital_binding_id"] = val
+            changed = True
+    new_nulls = dict(sim_row.get("nulls_base") or {})
+    if row.get("nulls_base") != new_nulls:
+        row["nulls_base"] = new_nulls
+        changed = True
+    new_ref = dict(sim_row.get("policy_ref") or {})
+    if row.get("policy_ref") != new_ref:
+        row["policy_ref"] = new_ref
+        changed = True
+    sim_unavail = sim_row.get("policy_unavailable")
+    if isinstance(sim_unavail, Mapping):
+        new_unavail = dict(sim_unavail)
+        if row.get("policy_unavailable") != new_unavail:
+            row["policy_unavailable"] = new_unavail
+            changed = True
+    elif "policy_unavailable" in row:
+        row.pop("policy_unavailable", None)
+        changed = True
+    sim_bid = _bounded_ladder_text(sim_row.get("_runtime_binding_id"), _MAX_LADDER_BINDING_ID_BYTES)
+    if sim_bid is not None and row.get("_runtime_binding_id") != sim_bid:
+        row["_runtime_binding_id"] = sim_bid
+        changed = True
+    sim_pobs = _bounded_ladder_text(sim_row.get("_policy_observed_at"), _MAX_POLICY_OBSERVED_AT_BYTES)
+    if sim_pobs is not None:
+        if row.get("_policy_observed_at") != sim_pobs:
+            row["_policy_observed_at"] = sim_pobs
+            changed = True
+    elif _policy_unavailable(sim_row) and "_policy_observed_at" in row:
+        row.pop("_policy_observed_at", None)
+        changed = True
+    if "_observed_at" in sim_row:
+        sim_obs_at = sim_row.get("_observed_at")
+        if row.get("_observed_at") != sim_obs_at:
+            row["_observed_at"] = sim_obs_at
+            changed = True
+    elif _policy_resolved(sim_row) and "_observed_at" in row:
+        row.pop("_observed_at", None)
+        changed = True
+    return changed
 
 
 def _reconcile_rows_from_events(
@@ -2314,15 +2455,7 @@ def _reconcile_rows_from_events(
 
             if row_rank == 2:
                 if sim_row is not None and int(sim_row.get("_rank", 0)) == 2:
-                    if _apply_policy_to_row(row, _target_policy_from_row(sim_row)):
-                        rows_changed = True
-                    sim_bid = _bounded_ladder_text(sim_row.get("_runtime_binding_id"), _MAX_LADDER_BINDING_ID_BYTES)
-                    if sim_bid is not None and row.get("_runtime_binding_id") != sim_bid:
-                        row["_runtime_binding_id"] = sim_bid
-                        rows_changed = True
-                    sim_pobs = _bounded_ladder_text(sim_row.get("_policy_observed_at"), _MAX_POLICY_OBSERVED_AT_BYTES)
-                    if sim_pobs is not None and row.get("_policy_observed_at") != sim_pobs:
-                        row["_policy_observed_at"] = sim_pobs
+                    if _reconcile_row_from_sim_row(row, sim_row):
                         rows_changed = True
                 elif sim_row is not None and int(sim_row.get("_rank", 0)) == 1:
                     sim_obs = sim_row.get("_policy_observed_at") or sim_row.get("_observed_at")
@@ -2539,6 +2672,7 @@ def record_replayed_ladder_events(
             )
             if verified_plan is None:
                 verified_complete = False
+                replay_events = events
     before = json.dumps(entry, sort_keys=True, default=str)
     if verified_complete:
         rebuilt: dict[str, Any] = {}
