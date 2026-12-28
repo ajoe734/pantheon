@@ -24,7 +24,7 @@
   "validation": {
     "command": "timeout 240 python3 -m pytest -q .orchestrator/rewrite/test_worker_workspace.py .orchestrator/rewrite/test_host_storage.py .orchestrator/rewrite/test_worker_recovery.py .orchestrator/test_supervisor.py::LostLeaseWorkspaceRecoveryTests .orchestrator/test_supervisor.py::LostLeaseWorktreeRecoveryEligibilityTests .orchestrator/test_supervisor.py::CrossRepositoryWorkerWorkspaceTests --tb=short",
     "interpreter": "Checkout-scoped interpreter from scripts/dev/provision_python_distribution.py --venv-dir under the worker temporary directory",
-    "result": "181 passed, 180 subtests passed in 66.41s, exit 0 on 9ae596bf38bea37978fe660397f7268e9d740cfd before the evidence-only update.",
+    "result": "180 passed, 181 subtests passed in 83.08s, exit 0 on 9bc2ea94adc02a5124c115abb9db5c07e54f9fdb before the evidence-only update. The unfiltered probe runs separately.",
     "review_return": {
       "previous_head": "f4a9891d7cb2bfba58a9cc9ad3324c5644a03b07",
       "command": "timeout 60 python3 -m pytest -q .orchestrator/rewrite/test_worker_workspace.py -k split_refresh --tb=short",
@@ -51,10 +51,26 @@
       "limits": "This proves absence of competing open files at the lease checks. It cannot expose a protected cwd or identify arbitrary non-Git software that has closed every descriptor. Recovery relies on cooperative Git locking and the independent canonical worker, queue and delivery checks."
     },
     "supervisor_proc_probe": {
-      "command": "timeout 30 python3 -B -m pytest -q -s -p no:cacheprovider .orchestrator/rewrite/test_worker_workspace.py::WorkerWorkspaceModuleTests::test_disposable_index_user_probe",
-      "worker_only": "euid 1802994780 pid1 bwrap namespace pid:[4026532454], kernel leases 0 on both scans. 1 passed in 0.63s, exit 0. Probe checks unchanged identities in a disposable directory.",
+      "command": "timeout 30 python3 -B .orchestrator/rewrite/test_worker_workspace.py WorkerWorkspaceModuleTests.probe_disposable_index_users -v",
+      "worker_only": "euid 1802994780, PID 1 bwrap, pid:[4026532610], 0 kernel leases on each scan, 1 passed, exit 0. This is an isolated worker PID namespace.",
       "host_result": null,
-      "blocker": "worker_runner.py uses bwrap --unshare-pid. The worker cannot see the Supervisor process namespace. Human/Ops must run the command as the Supervisor user in its host PID namespace on this candidate before review handoff. Record commit, euid, PID 1, namespace, both lease counts and terminal result. No live checkout repair or runtime promotion."
+      "phase": "Deterministic verification after native Supervisor promotion. The host PID view has not been tested.",
+      "reason": "An unknown process view refuses publication and preserves the lock and original index. A persistent unknown can therefore keep the existing refusal to dispatch in place. This availability risk must be checked after promotion.",
+      "procedure": "Run the command in a disposable checkout of the promoted SHA as the Supervisor user in its host PID namespace. Record SHA, euid, PID 1, namespace, both lease counts and exit status. Require two successful unfiltered scans with unchanged file identities. Record the exact diagnostic on failure and return for repair."
+    },
+    "previous_suite_result": "181 passed, 180 subtests passed in 66.41s, exit 0 on 9ae596bf38bea37978fe660397f7268e9d740cfd before the evidence-only update.",
+    "runner_return": {
+      "previous_head": "eba0aee99ea98d171f91b5bb90d6307c0288e62e",
+      "run": "https://github.com/ajoe734/pantheon/actions/runs/52264584619/attempts/1",
+      "shard_1": "Job 161626880173 reported only scripts/test_dev_tw_market_refresh.py TIMEOUT after 600s (600.1s). The inventory runner drops pytest output on timeout. No individual failing assertion or node was reported. This unchanged file and test_worker_workspace.py run in separate solo pytest processes on different shards. Baseline dev 6c76aada5e job 161538133141 passed all 297 in 516.5s wall time. Treat as an independent timing risk, not a reproducible baseline assertion.",
+      "shard_2": "Job 161626880213 reported 19 failures in test_worker_workspace.py. The first complete node retained in the truncated output was ReviewIndexLockTests.test_nondumpable_bystander_does_not_prevent_review. EACCES on /proc/969/cwd caused index_lock_process_view_unknown before the intended checks. The runner log cannot classify PID 969.",
+      "reproduction": "In the worker, injecting EACCES on readlink of the same-uid parent cwd reproduced that failure and the disposable probe failure on eba0aee99e (2 failed, exit 1). With normal visibility the four non-dumpable tests and probe passed. These tests were introduced by this PR.",
+      "correction": "Limit only the test process list to the current PID and its actual children from /proc/thread-self/children. Assert the non-dumpable child is present and both kernel write leases are requested on both scans. Keep real inherited lock and index holders, unknown Git, unsupported leases and a real lease break. Even an unrelated ordinary child with unexplained EACCES must refuse and preserve state. Production scanning remains unfiltered. The unfiltered qualification probe now has its own explicit unittest command.",
+      "child_startup": "The same job also reported EOF before ready for the Git identity child. Bare argv[0]=git resolved sys.executable to /usr/bin/git locally. CI used a separate toolcache Python. Its stderr was truncated, so the startup cause is unconfirmed. Launch the interpreter through an absolute temporary git symlink and assert its proc argv identity.",
+      "ci_scope": "A new GitHub Actions result qualifies only the non-sandbox CI runner. Check both sweep jobs and all required checks on the frozen PR head. No runner result is Supervisor evidence.",
+      "diff_budget": "python3 scripts/git/diff_budget.py --base origin/dev --head HEAD",
+      "after": "On 9bc2ea94ad with EACCES injected for the parent cwd, pytest -k 'nondumpable or process_outside or unknown_process_visibility or review_recovers_once' passed 7 tests and 5 subtests in 7.22s, exit 0.",
+      "market_replay": "timeout 600 python3 -m pytest -vv -p no:cacheprovider -x --tb=short --durations=5 scripts/test_dev_tw_market_refresh.py (terminal outcome recorded separately in the owner handoff)."
     }
   },
   "manifest_sync_required": true,
@@ -84,11 +100,12 @@
     "source_task": "SOURCE-RETENTION-ENABLE-ENFORCE-20261226",
     "source_owner": "DEV-6",
     "source_reviewer": "Codex2",
-    "next": "Obtain the host probe above before re-handoff to Claude2. After exact-head review, checks and canonical integration, use native Supervisor promotion. At the existing source review queue event, verify one reviewer lease on the unchanged candidate and record the actual Codex2 verdict there. Preserve source delivery and external acceptance.",
+    "next": "Claude2 reviews the same PR head and all counterexamples together, including whether post-promotion verification replaces pre-merge host testing. If rejected, identify a concrete data-loss or wrong-lock removal scenario. After required CI, canonical integration and native promotion, run the host probe and verify the existing DEV-6 review queue receipt on the unchanged candidate. Require exactly one lease, a Codex2 review and its actual verdict. If index_lock_process_view_unknown recurs, record the reason and return as ineffective. Do not claim acceptance or create a replacement event.",
     "limits": "Local verification covers the Supervisor lease boundary. No claim of live promotion or original review outcome. Process checks rely on Linux /proc visibility for the Supervisor user and cooperative Git index locking."
   },
   "residual_findings": [
     "Interruption between index publication and lock release leaves a clean index and a preserved lock. The retry refuses index_lock_no_parent_split because the parent proof no longer holds. The test verifies the original archive survives for operator inspection. A caught unlink error reports its location.",
-    "An unclassifiable process or missing kernel lease support can prevent recovery. The Supervisor namespace probe is outstanding before re-review. No host process identity or natural event is assumed."
+    "The untested Supervisor PID view or missing kernel lease support may still prevent recovery. Host qualification and the original queue receipt belong to post-promotion verification.",
+    "Market-data CI timing risk in the unchanged scripts/test_dev_tw_market_refresh.py (job 161626880173). Route to the existing required-check-under-CI-load class. No market refresh or timeout changes in this task."
   ]
 }
