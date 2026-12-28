@@ -3143,6 +3143,9 @@ def test_refresh_entrypoint_taifex_non_force_proceeds_when_twse_fresh_and_enforc
         "snapshots": {"2330.TW": fresh_twse_snapshot},
         "receipts": [],
         "readback_connectors": [],
+        "container_logs": json.dumps({"tick": 1, "ran_frontier_runs": [{
+            "connector_id": "tw-taifex-futures-options-chip", "frontier_id": "fr-1",
+            "run_date": "2026-11-05", "ingest_run_id": "run-taifex-ssf-1"}]}),
         "post_run_receipts": [{
             "connector_id": "tw-taifex-futures-options-chip",
             "status": "completed",
@@ -7182,6 +7185,10 @@ def test_execute_bounded_refresh_drains_pending_page_within_single_tick_cap(
             }
         ],
         "post_run_frontier_backlog_by_connector": post_backlog_map,
+        # The scheduler's own tick line: the run evidence for the selected frontier.
+        "container_logs": json.dumps({"tick": 1, "ran_frontier_runs": [{
+            "connector_id": cid, "frontier_id": "fr-pending-1", "run_date": existing_run_date,
+            "ingest_run_id": run_id}], "ran_ingest_run_ids": [run_id]}),
     }
     bin_dir, state_file, events_file, output_file, _old_port = _setup_refresh_stub_docker(
         tmp_path, initial_state, start_server=False
