@@ -6048,8 +6048,8 @@ class TestPoolRiskLadderStartupBackfill(unittest.TestCase):
                 sf = Path(tmp_dir) / "runtime_summaries.json"
                 self._write_real_b9495a9d_summary(sf, seq)
                 s2 = _run_twice_and_check_stable(tmp_dir, sf, rt, reader_ev, by_id, catalog, _inv_file(tmp_dir, rt, pool_id, by_id, reader_ev))
-                # Arrival order cannot date the stored 100000 against the 07Z read: retained.
-                tprs._r13_assert_unproven_measurement_retained(fresh_served, s2, 1)
+                self.assertEqual(s2["pool_risk_snapshots"][0]["equity"], 98500.0)
+                _assert_parity(fresh_served, s2, days[-1], dev_expected=("passed", 0), parent_expected=("passed", 0))
 
         # Finding 4: d0 07Z idle resolved -> d1 06Z valuation with calendar -> d0 06Z idle read_error.
         with self.subTest(finding=4), tempfile.TemporaryDirectory() as tmp_dir:
@@ -6228,9 +6228,6 @@ class TestPoolRiskLadderStartupBackfill(unittest.TestCase):
                     raw2 = next(iter(svc2._runtime_summary_store._summaries.values()))
                     self.assertEqual(raw2[prs.ACCOUNT_KEY]["cash"], 100000.0)
                     svc2._runtime_summary_store.close()
-                    if order == "07_then_06":
-                        tprs._r13_assert_unproven_measurement_retained(fresh_served, s2, 2)
-                        continue
                     self.assertEqual(s2["pool_risk_snapshots"][0]["equity"], 98500.0)
                     self.assertEqual(s2["pool_risk_snapshots"][1]["equity"], 98500.0)
                     self.assertEqual(s2["pool_risk_snapshots"][0]["drawdown_pct"], 0.015)

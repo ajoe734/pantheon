@@ -2150,6 +2150,7 @@ def _build_verified_replay_plan(
     b_account_obs: dict[str, str] = {}
     b_account_rev: dict[str, int] = {}
     binding_account_by_day: dict[str, dict[str, dict[str, Any]]] = {}
+    account_reads: dict[tuple[str, str], list[tuple[float, float]]] = {}
     b_lfc: dict[str, int] = {}
     sim_active_bid: Optional[str] = None
     sim_retired_bids: set[str] = set()
@@ -2290,6 +2291,7 @@ def _build_verified_replay_plan(
                     if new_rev is not None:
                         b_account_rev[bid] = new_rev
                     binding_account_by_day.setdefault(bid, {})[obs_iso] = dict(new_acc)
+                    account_reads.setdefault((bid, obs_iso), []).append((init_cash, cash))
             basis_name = "runtime_state_snapshot"
         elif ev_type == "heartbeat":
             raw_meta_lfc = meta.get("ledger_fill_count")
@@ -2339,6 +2341,7 @@ def _build_verified_replay_plan(
                     if new_rev is not None:
                         b_account_rev[bid] = new_rev
                     binding_account_by_day.setdefault(bid, {})[obs_iso] = dict(new_acc)
+                    account_reads.setdefault((bid, obs_iso), []).append((init_cash, cash))
             basis_name = "last_valuation_event"
         else:
             continue
@@ -2730,6 +2733,7 @@ def _build_verified_replay_plan(
         "b_account": b_account,
         "b_account_obs": b_account_obs,
         "binding_account_by_day": binding_account_by_day,
+        "account_reads": account_reads,
     }
 
 
@@ -2808,6 +2812,47 @@ def _account_pair(facts: Any) -> Optional[tuple[float, float]]:
         return None
     init_cash, cash = _finite(facts.get("initial_cash")), _finite(facts.get("cash"))
     return None if init_cash is None or cash is None else (init_cash, cash)
+
+
+def _account_from_rows(
+    rows: Sequence[Mapping[str, Any]], pool_str: str, day_iso: str, bid: Optional[str], fill_count: int
+) -> tuple[Optional[dict[str, Any]], Any]:
+    """Account facts of the newest closing row at or before ``day_iso``, with their observation time."""
+    prior = [
+        r for r in rows
+        if r.get("pool_id") == pool_str
+        and r.get("as_of", "") <= day_iso
+        and int(r.get("_rank", 0)) >= 1
+        and (not bid or r.get("_runtime_binding_id") in (None, bid))
+        and _account_pair(r) is not None
+    ]
+    if not prior:
+        return None, None
+    row = max(prior, key=lambda r: r["as_of"])
+    facts = {"initial_cash": row["initial_cash"], "cash": row["cash"], "fill_count": fill_count}
+    # A row stored before observation times were kept is dated by its own day.
+    return facts, row.get("_measurement_observed_at") or f"{row['as_of']}T00:00:00+08:00"
+
+
+def _stored_measurement_is_stale(
+    row: Mapping[str, Any], replayed: Any, day_reads: Sequence[tuple[float, float]],
+    later_reads: Sequence[tuple[float, float]],
+) -> bool:
+    """True when a stored reading that looks healthier than the replayed one cannot be trusted.
+
+    Legacy persistence kept whichever read arrived last, and could copy a later day's account back.
+    A stored value survives only when the row's lineage shows an account-only write the inventory
+    cannot account for: a value the day itself read, rewritten more often than the day has reads, or
+    a rewrite to a value neither this day nor a later one carries. Anything else is unprovable and
+    takes the lower inventoried reading rather than passing as known normal.
+    """
+    old, new = _account_pair(row), _account_pair(replayed)
+    if old is None or new is None or old[0] != new[0] or new[1] >= old[1] or not day_reads:
+        return False
+    revision = int(row.get("revision") or 1)
+    if old in day_reads:
+        return revision <= len(day_reads)
+    return revision < 2 or old in later_reads
 
 
 def _measurement_superseded(
@@ -3000,6 +3045,39 @@ def _reconcile_rows_from_events(
     b_account_obs = plan.get("b_account_obs") or {}
     ledger_book = current.get("ledger_book")
     binding_account_by_day = plan.get("binding_account_by_day") or {}
+    account_reads = plan.get("account_reads") or {}
+    # (binding, source day) -> (stale pair, replayed pair) proven while walking rows in day order.
+    stale_reads: dict[tuple[str, str], tuple[Any, Any]] = {}
+
+    stored_pairs = {
+        _iso_day_str(r.get("as_of")): _account_pair(r)
+        for r in current.get(ROWS_KEY) or []
+        if str(r.get("pool_id") or "").strip() == pool_str
+    }
+
+    def _take_replayed(row: Mapping[str, Any], bid: str, day_iso: str) -> bool:
+        """Whether a stored rank=1 reading that contradicts the inventory must give way to it."""
+        acc_days = binding_account_by_day.get(bid) or {}
+        source = max((d for d in acc_days if d <= day_iso), default=None)
+        if source is None:
+            return False
+        if source < day_iso:  # carried forward: stale only if it repeats its source day's stale value
+            old, final = _account_pair(row), _account_pair(acc_days[source])
+            proven = stale_reads.get((bid, source))
+            if proven is not None and old == proven[0]:
+                return True
+            # Or it repeats a read its source day has since superseded, which that day's row no longer holds.
+            return (
+                old is not None and final is not None and old[0] == final[0] and final[1] < old[1]
+                and int(row.get("revision") or 1) == 1
+                and old in (account_reads.get((bid, source)) or ())
+                and stored_pairs.get(source) not in (None, old)
+            )
+        later = [pair for (b, d), pairs in account_reads.items() if b == bid and d > source for pair in pairs]
+        if not _stored_measurement_is_stale(row, acc_days[source], account_reads.get((bid, source)) or (), later):
+            return False
+        stale_reads[(bid, source)] = (_account_pair(row), _account_pair(acc_days[source]))
+        return True
 
     def _latest_resolved_before(bid: str, day_iso: str) -> tuple[Optional[dict[str, Any]], Optional[str]]:
         days_map = binding_resolved_days.get(bid)
@@ -3032,7 +3110,7 @@ def _reconcile_rows_from_events(
     if isinstance(raw_rows, list) and raw_rows:
         rows = [dict(r) for r in raw_rows]
         rows_changed = False
-        for row in rows:
+        for row in sorted(rows, key=lambda r: str(r.get("as_of") or "")):
             if str(row.get("pool_id") or "").strip() != pool_str:
                 continue
             day_iso = _iso_day_str(row.get("as_of"))
@@ -3075,13 +3153,9 @@ def _reconcile_rows_from_events(
                 continue
 
             if sim_row is not None and int(sim_row.get("_rank", 0)) == 1:
-                keep = not _measurement_superseded(
-                    row,
-                    sim_row,
-                    str(sim_row.get("_runtime_binding_id") or row_proven_bindings.get(day_iso) or ""),
-                    ledger_book,
-                    day_iso,
-                )
+                sim_bid = str(sim_row.get("_runtime_binding_id") or row_proven_bindings.get(day_iso) or "")
+                take = row.get("equity_basis") == "flat_cash_ledger" and _take_replayed(row, sim_bid, day_iso)
+                keep = not take and not _measurement_superseded(row, sim_row, sim_bid, ledger_book, day_iso)
                 if _reconcile_rank1_row_from_sim_row(row, sim_row, keep_measurement=keep):
                     rows_changed = True
                 continue
@@ -3148,8 +3222,9 @@ def _reconcile_rows_from_events(
                         )
                     )
                     day_acc = acc_days_map[max(prior_acc_days)]
-                    if not cur_is_newer and _measurement_superseded(
-                        row, day_acc, row_binding, ledger_book, day_iso
+                    if _take_replayed(row, row_binding, day_iso) or (
+                        not cur_is_newer
+                        and _measurement_superseded(row, day_acc, row_binding, ledger_book, day_iso)
                     ):
                         for mk, mv in (
                             ("initial_cash", day_acc.get("initial_cash")),
@@ -3217,7 +3292,11 @@ def _reconcile_rows_from_events(
             )
         )
         more_fills = isinstance(cur_fc, int) and isinstance(rep_fc, int) and rep_fc > cur_fc
-        if not skip_account_sync and (
+        # ACCOUNT_KEY holding the stale value of the newest inventoried day gives way with its row.
+        last_read_day = max(binding_account_by_day.get(cur_binding) or {}, default="")
+        stale_account = cur_fc == rep_fc and stale_reads.get((cur_binding, last_read_day)) == (
+            _account_pair(cur_acc), _account_pair(replay_acc))
+        if stale_account or not skip_account_sync and (
             more_fills or _measurement_superseded(cur_acc, replay_acc, cur_binding, ledger_book)
         ):
             if cur_acc != replay_acc:
@@ -4962,10 +5041,21 @@ def _apply_event(current, event, *, observation, metadata) -> None:
                     and event_acc["fill_count"] >= account.get("fill_count", 0)
                 ):
                     usable_acc = None
+                if usable_acc is not None and event_acc is None and observed_day is not None and observed_day > day:
+                    # Observed after this day: date the value by when it was first seen, and prefer what an
+                    # earlier closing row measured over a value only seen before this day.
+                    first_seen = usable_acc.get("as_of") or day.isoformat()
+                    acc_meas_obs = f"{first_seen}T00:00:00+08:00"
+                    if first_seen < day.isoformat():
+                        prior_acc, prior_obs = _account_from_rows(
+                            rows, str(pool_id), day.isoformat(), bounded_binding_id, usable_acc["fill_count"]
+                        )
+                        if prior_acc is not None:
+                            usable_acc, acc_meas_obs = prior_acc, prior_obs
                 if usable_acc is None and event_acc is not None and event_acc.get("as_of") == day.isoformat():
                     usable_acc = event_acc
                     acc_meas_obs = event.get("created_at")
-                elif usable_acc is not None:
+                elif usable_acc is not None and acc_meas_obs is None:
                     acc_meas_obs = current.get(ACCOUNT_OBSERVED_AT_KEY) or event.get("created_at")
                 if usable_val is not None or usable_acc is not None:
                     cand: dict[str, Any] = dict(usable_val or {})
