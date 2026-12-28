@@ -222,8 +222,9 @@ def _volume_components_date_usage(
     ``pack_bundles`` holds one lock and overwrites ``.raw.zip.partial`` in place, the extra peak on a
     date is the largest ``max(0, archive_upper_bound - existing_partial)`` among its unpacked bundles.
 
-    A bundle whose manifest cannot be read in full may hold any date: the bytes no file name assigns, and
-    its packing peak, count against every ``requested`` date and every other known date.
+    The manifest assigns dates only when the whole bundle verifies (manifest, items.jsonl rows and raw
+    records agree) and no loose raw file is left unlisted. Any other bundle may hold any date: the bytes
+    no file name assigns, and its packing peak, count against every ``requested`` and every other known date.
     """
     totals: dict[str, int] = {}
     pack_peaks: dict[str, int] = {}
@@ -238,14 +239,20 @@ def _volume_components_date_usage(
         days: set[str] = set()
         proven = False
         try:
-            for item in json.loads((bundle_dir / "manifest.json").read_text(encoding="utf-8"))["items"]:
-                day = _DATE_RE.search(str(item["item_id"])).group(0)
-                days.add(day)
-                raw = bundle_dir / str(item["raw_path"])
+            manifest = verify_component_bundle_directory(bundle_dir, allow_publishing=True)
+            listed: dict[Path, set[str]] = {}
+            for item in manifest["items"]:  # verified: the id carries the row's and the raw record's date
+                day = _DATE_RE.search(item["item_id"]).group(0)
+                listed.setdefault(bundle_dir / item["raw_path"], set()).add(day)
+            unlisted = [path for path in sizes if path.parent == bundle_dir / "raw" and path not in listed]
+            if unlisted:
+                raise BundleIntegrityError(f"{len(unlisted)} raw files are not in the manifest")
+            days = set().union(*listed.values())
+            for raw, held in listed.items():
                 if raw in sizes:  # raw files are content addressed; the manifest says whose they are
-                    owners.setdefault(raw, set()).add(day)
-            proven = bool(days)
-        except (OSError, ValueError, KeyError, TypeError, AttributeError) as exc:
+                    owners.setdefault(raw, set()).update(held)
+            proven = True
+        except Exception as exc:  # noqa: BLE001 - whatever stops the proof (a bad zip too), no date is assigned
             logger.error("dates of components bundle %s cannot be proven: %s", bundle_dir, exc)
         days = days.union(*owners.values())
         shared = sum(sizes.values()) - sum(sizes[path] for path in owners)
@@ -306,6 +313,18 @@ def _remove_unpublished_component_bundles(root: Path) -> None:
             shutil.rmtree(bundle_dir)
         else:
             logger.error("components bundle without manifest is kept as evidence: %s", bundle_dir)
+
+
+class _DailyQuotaTransport(FetchTransport):
+    """Charges each components request to the day it is sent: after any pause or wait for the host gate."""
+
+    def __init__(self, inner: FetchTransport, reserve: Callable[[], None]) -> None:
+        self._inner = inner
+        self._reserve = reserve
+
+    def request(self, url: str, **kwargs: Any) -> Any:
+        self._reserve()  # persisted before sending, so a restart never gets the unit back
+        return self._inner.request(url, **kwargs)
 
 
 class _ComponentsBundleWriter(BundleWriter):
@@ -676,6 +695,7 @@ class CollectorRunner:
         if _DAILY_VOLUME_COMPONENTS_RUN_ID_RE.fullmatch(run_id):
             raise CollectorConfigError(f"run_id {run_id!r} is reserved for the scheduled daily run")
         entered = time.monotonic()  # ``finished_at`` is stamped now; scans and requests come after it
+        finished_at = finished_at or datetime.now(timezone.utc)  # unrounded: requests are dated from it
         with _volume_components_lock(self.root_dir):
             return self._run_volume_components_locked(
                 run_id=run_id, dates=dates, symbols_filter=symbols_filter,
@@ -779,14 +799,30 @@ class CollectorRunner:
                     f"volume components of {day} are at the per date cap: "
                     f"bytes={stored.get(day, 0)} pack_peak={pack_peaks.get(day, 0)}")
         requests = len(days) * len(TWSE_VOLUME_COMPONENT_REPORTS)
-        if not self.state_store.reserve_daily_units(
-                VOLUME_COMPONENTS_STATE_KEY, now.astimezone(TAIPEI).date().isoformat(), requests,
-                VOLUME_COMPONENTS_MAX_REQUESTS_PER_DAY):
-            raise VolumeComponentsCapacityError(
-                f"volume components are at today's request cap of {VOLUME_COMPONENTS_MAX_REQUESTS_PER_DAY}")
+        sent_base = (finished_at if isinstance(finished_at, datetime) and finished_at.tzinfo
+                     else datetime.fromisoformat(finished_iso.replace("Z", "+00:00")))
+        cap_reached = f"volume components are at today's request cap of {VOLUME_COMPONENTS_MAX_REQUESTS_PER_DAY}"
+
+        def today() -> str:
+            """The Taipei calendar day now, on the clock that ``finished_at`` started."""
+            elapsed = timedelta(seconds=time.monotonic() - clock_start)
+            return (sent_base + elapsed).astimezone(TAIPEI).date().isoformat()
+
+        def reserve_request() -> None:
+            if not self.state_store.reserve_daily_units(
+                    VOLUME_COMPONENTS_STATE_KEY, today(), 1, VOLUME_COMPONENTS_MAX_REQUESTS_PER_DAY):
+                raise VolumeComponentsCapacityError(cap_reached)
+
+        # A run that cannot finish on today's allowance asks for nothing; the publish lock keeps it ours.
+        if (self.state_store.get_daily_quota_usage(VOLUME_COMPONENTS_STATE_KEY, today()) + requests
+                > VOLUME_COMPONENTS_MAX_REQUESTS_PER_DAY):
+            raise VolumeComponentsCapacityError(cap_reached)
         on_request()
+        collector = self.build_collector(policy)
+        for fetcher in _fetchers(collector):
+            fetcher.transport = _DailyQuotaTransport(fetcher.transport, reserve_request)
         try:
-            items = self.build_collector(policy).collect_volume_components(
+            items = collector.collect_volume_components(
                 dates=days, symbols_filter=symbols, fetched_at=finished_iso)
         except FetchAccessBlockedError as blocked:
             refused = datetime.fromisoformat(finished_iso.replace("Z", "+00:00")) + timedelta(

@@ -4,12 +4,14 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import shutil
 import threading
 import time
 from datetime import datetime, timedelta, timezone
+from itertools import chain, repeat
 from pathlib import Path
 
 import pytest
@@ -522,7 +524,7 @@ def test_recovery_does_not_clear_a_newer_refusal_and_counts_from_its_arrival(tmp
     transport.register(component_url("intraday_odd"), "slow down", http_status=429,
                        headers={"Retry-After": "259200"})
     with monkeypatch.context() as patch:
-        patch.setattr(runner_module.time, "monotonic", iter([100.0, 130.0]).__next__)
+        patch.setattr(runner_module.time, "monotonic", chain([100.0], repeat(130.0)).__next__)
         with pytest.raises(FetchAccessBlockedError):
             runner.run_volume_components(run_id="volume-components-manual", dates=[DAY], symbols_filter=SYMBOLS,
                                          started_at=at("18:05"), finished_at=at("18:05"))
@@ -643,17 +645,21 @@ def test_prune_removes_only_expired_packed_and_verifiable_components(tmp_path, t
     assert torn in result.damaged
 
 
+def _stored_bytes(*bundles: Path) -> int:
+    return sum(p.stat().st_size for bundle in bundles for p in bundle.rglob("*") if p.is_file())
+
+
 def test_a_two_date_bundle_is_charged_to_each_date_at_least_its_real_bytes(tmp_path, test_hasher):
-    host = tmp_path / "host"
-    bundle = host / "bundles" / SOURCE / "2026-12-23" / "volume-components-two"
-    (bundle / "raw").mkdir(parents=True)
-    items = []
-    for name, day, size in (("a", DAY, 5000), ("b", "2026-12-23", 10)):
-        (bundle / "raw" / f"{name}.json").write_bytes(b"x" * size)
-        items.append({"item_id": f"row-{day}-{name}", "raw_path": f"raw/{name}.json"})
-    (bundle / "manifest.json").write_text(json.dumps({"items": items}))
-    manifest = (bundle / "manifest.json").stat().st_size
-    assert runner_module._volume_components_date_bytes(host) == {DAY: 5000 + manifest, "2026-12-23": 10 + manifest}
+    host, _, runner = setup(tmp_path, test_hasher, _two_day_transport())
+    runner.run_volume_components(
+        run_id="volume-components-two", dates=[DAY, "2026-12-23"], symbols_filter=SYMBOLS,
+        started_at=at("18:00", "2026-12-23"), finished_at=at("18:00", "2026-12-23"))
+    (bundle,) = bundle_dirs(host)
+    items = json.loads((bundle / "manifest.json").read_text())["items"]
+    raw = {day: sum((bundle / i["raw_path"]).stat().st_size for i in items if day in i["item_id"])
+           for day in (DAY, "2026-12-23")}
+    shared = _stored_bytes(bundle) - sum(raw.values())
+    assert runner_module._volume_components_date_bytes(host) == {day: size + shared for day, size in raw.items()}
 
 
 def test_a_refusal_late_in_a_tick_waits_the_full_retry_after_from_its_arrival(tmp_path, test_hasher, monkeypatch):
@@ -885,13 +891,18 @@ def test_multiday_per_date_cap_reserves_whole_bundle_packing_peak(tmp_path, test
     # Cap comfortably holds day2 + whole_peak, and holds prior + day1_only without whole_peak,
     # so only DAY's whole-bundle packing peak can refuse the run.
     cap = day2_only + whole_peak + 1024
-    prior = host / "bundles" / SOURCE / DAY / "volume-components-prior"
-    prior.mkdir(parents=True)
     prior_bytes = day2_only - day1_only + 4096
-    (prior / "raw.zip").write_bytes(b"z" * prior_bytes)
-    # A readable manifest proves the filler holds DAY alone; without one it would count on day2 too.
-    (prior / "manifest.json").write_text(
-        json.dumps({"items": [{"item_id": DAY, "raw_path": "raw.zip"}]}), encoding="utf-8")
+    # A verified bundle holds DAY alone (an unverified one would count on day2 too); padded to size.
+    runner.run_volume_components(run_id="volume-components-prior", dates=[DAY], symbols_filter=["2330"],
+                                 started_at=at("18:00"), finished_at=at("18:00"))
+    prior = host / "bundles" / SOURCE / DAY / "volume-components-prior"
+    bundle_module.pack_bundle(prior)
+    real_bytes = _stored_bytes(prior)
+
+    def pad(total: int) -> None:
+        (prior / "pad.bin").write_bytes(b"z" * (total - real_bytes))
+
+    pad(prior_bytes)
     assert prior_bytes + day1_only < cap
     assert day2_only + whole_peak < cap
     assert prior_bytes + day1_only + whole_peak > cap
@@ -905,7 +916,7 @@ def test_multiday_per_date_cap_reserves_whole_bundle_packing_peak(tmp_path, test
     assert prior.is_dir() and not bdir.exists()
 
     # When admitted with the peak reserved, packing never pushes DAY past the cap.
-    (prior / "raw.zip").write_bytes(b"z" * (day2_only - day1_only))
+    pad(day2_only - day1_only)
     runner.run_volume_components(
         run_id="volume-components-multiday", dates=[DAY, day2],
         symbols_filter=[str(n) for n in range(1200, 1280)] + ["2330"],
@@ -2025,6 +2036,146 @@ def test_an_unprovable_bundle_date_never_opens_room_on_a_trade_date(tmp_path, te
     assert [bundle.name for bundle in kept] == ["volume-components-b1", "volume-components-b2"]
     assert all((bundle / "items.jsonl").is_file() for bundle in kept)
     assert len(transport.calls) <= calls + len(CATEGORIES)  # at most the one refused run asked
+
+
+def _drop_one_date(bundle):
+    path = bundle / "manifest.json"
+    manifest = json.loads(path.read_text(encoding="utf-8"))
+    manifest["items"] = [item for item in manifest["items"] if DAY not in item["item_id"]]
+    path.write_text(json.dumps(manifest), encoding="utf-8")
+
+
+def _move_ids_to_the_next_date(bundle):
+    path = bundle / "manifest.json"
+    path.write_text(path.read_text(encoding="utf-8").replace(f"component-{DAY}", "component-2026-12-23"),
+                    encoding="utf-8")
+
+
+def _move_every_listing_to_the_next_date(bundle):
+    """Manifest, rows and digest rewritten together; the raw records still name the real date."""
+    rows = bundle / "items.jsonl"
+    text = rows.read_text(encoding="utf-8").replace(DAY, "2026-12-23").replace("20261222", "20261223")
+    rows.write_text(text, encoding="utf-8")
+    path = bundle / "manifest.json"
+    manifest = json.loads(path.read_text(encoding="utf-8").replace(DAY, "2026-12-23").replace("20261222", "20261223"))
+    manifest.update(items_sha256=hashlib.sha256(rows.read_bytes()).hexdigest(),
+                    started_at="2026-12-23T10:00:00Z", finished_at="2026-12-23T10:00:00Z")
+    path.write_text(json.dumps(manifest), encoding="utf-8")
+
+
+@pytest.mark.parametrize("packed", [False, True])
+@pytest.mark.parametrize("first_dates, damage", [
+    ([DAY, "2026-12-23"], _drop_one_date),
+    ([DAY], _move_ids_to_the_next_date),
+    ([DAY], _move_every_listing_to_the_next_date),
+])
+def test_a_readable_manifest_that_disagrees_with_its_bundle_assigns_no_date(
+        tmp_path, test_hasher, first_dates, damage, packed):
+    from collector_stack import bundle as bundle_module
+
+    codes = [str(n) for n in range(1200, 1400 if len(first_dates) == 1 else 1310)]
+    transport = transport_with()
+    for day in (DAY, "2026-12-23"):
+        for category in CATEGORIES:
+            rows = [[str(n), *ROWS[category][0][1:]] for n in range(1200, 1400)]
+            payload = report_payload(category, rows=rows, day=day)
+            transport.register(component_url(category, day), json.dumps(payload, ensure_ascii=False))
+    host, _, runner = setup(tmp_path, test_hasher, transport)
+
+    def manual(name: str, dates: list[str], symbols: list[str]) -> None:
+        runner.run_volume_components(
+            run_id=f"volume-components-{name}", dates=dates, symbols_filter=symbols,
+            started_at=at("18:00", "2026-12-23"), finished_at=at("18:00", "2026-12-23"))
+
+    every = [str(n) for n in range(1200, 1400)]
+    manual("b1", first_dates, codes)
+    manual("b2", [DAY], every)
+    bundles = sorted(bundle_dirs(host))
+    if packed:
+        for bundle in bundles:
+            bundle_module.pack_bundle(bundle)
+    with pytest.raises(VolumeComponentsCapacityError):
+        manual("b3", [DAY], every)
+    damage(bundles[0])
+    stored, _ = runner_module._volume_components_date_usage(host, [DAY])
+    assert stored[DAY] == _stored_bytes(*bundles)  # nothing of the damaged bundle left the trade date
+    with pytest.raises(VolumeComponentsCapacityError):
+        manual("b3", [DAY], every)
+    assert sorted(bundle_dirs(host)) == bundles and all((b / "items.jsonl").is_file() for b in bundles)
+
+
+def test_a_broken_archive_assigns_no_date_and_does_not_stop_the_count(tmp_path, test_hasher):
+    from collector_stack import bundle as bundle_module
+
+    host, _, runner = setup(tmp_path, test_hasher)
+    assert capture(runner, "18:00") == "captured"
+    (bundle,) = bundle_dirs(host)
+    bundle_module.pack_bundle(bundle)
+    (bundle / "raw.zip").write_bytes(b"not a zip")
+    stored, _ = runner_module._volume_components_date_usage(host, ["2026-12-23"])
+    assert stored == {DAY: _stored_bytes(bundle), "2026-12-23": _stored_bytes(bundle)}
+
+
+def _clocked(monkeypatch, transport):
+    """``time.sleep`` moves one shared clock; returns (seconds passed, Taipei day of every request)."""
+    passed = [0.0]
+    sent: list[str] = []
+    origin = at("23:59") + timedelta(seconds=58)
+    real_time, real_request = time.time(), transport.request
+    monkeypatch.setattr(time, "monotonic", lambda: passed[0])
+    monkeypatch.setattr(time, "time", lambda: real_time + passed[0])
+    monkeypatch.setattr(time, "sleep", lambda seconds: passed.__setitem__(0, passed[0] + seconds))
+
+    def request(url, **kwargs):
+        moment = origin + timedelta(seconds=passed[0])
+        sent.append(moment.astimezone(timezone(timedelta(hours=8))).date().isoformat())
+        return real_request(url, **kwargs)
+
+    monkeypatch.setattr(transport, "request", request)
+    return origin, passed, sent
+
+
+def test_requests_are_capped_on_the_day_they_are_sent_across_midnight_and_restarts(
+        tmp_path, test_hasher, monkeypatch):
+    host, transport, runner = setup(tmp_path, test_hasher)
+    origin, passed, sent = _clocked(monkeypatch, transport)
+
+    def manual(active, n: int) -> None:
+        moment = origin + timedelta(seconds=passed[0])
+        active.run_volume_components(run_id=f"volume-components-manual-{n}", dates=[DAY], symbols_filter=SYMBOLS,
+                                     started_at=moment, finished_at=moment)
+
+    manual(runner, 0)  # one request before midnight, three after their pauses
+    assert sent == [DAY, *["2026-12-23"] * 3]
+    for n in range(1, 6):
+        time.sleep(120)
+        manual(make_runner(host, transport, test_hasher), n)
+    time.sleep(120)
+    with pytest.raises(VolumeComponentsCapacityError, match="request cap"):
+        manual(make_runner(host, transport, test_hasher), 6)
+    assert sent.count("2026-12-23") == 23 <= runner_module.VOLUME_COMPONENTS_MAX_REQUESTS_PER_DAY
+    quota = json.loads((host / "state" / "collector-state.json").read_text())["quotas"][KEY]
+    assert quota == {"2026-12-23": 23}
+
+
+def test_a_request_past_the_cap_of_its_own_day_is_not_sent_and_nothing_is_published(
+        tmp_path, test_hasher, monkeypatch):
+    host, transport, runner = setup(tmp_path, test_hasher)
+    origin, _, sent = _clocked(monkeypatch, transport)
+    monkeypatch.setattr(runner_module, "VOLUME_COMPONENTS_MAX_REQUESTS_PER_DAY", 4)
+    real_reserve = runner.state_store.reserve_daily_units
+
+    def reserve(key, day, units, cap):  # the new day's allowance is nearly used up
+        if day == "2026-12-23" and not sent[1:]:
+            assert real_reserve(key, day, 3, cap)
+        return real_reserve(key, day, units, cap)
+
+    monkeypatch.setattr(runner.state_store, "reserve_daily_units", reserve)
+    with pytest.raises(VolumeComponentsCapacityError, match="request cap"):
+        runner.run_volume_components(run_id="volume-components-manual", dates=[DAY], symbols_filter=SYMBOLS,
+                                     started_at=origin, finished_at=origin)
+    assert sent == [DAY, "2026-12-23"]
+    assert bundle_dirs(host) == [] and not (host / "bundles" / "index.json").exists()
 
 
 @pytest.mark.parametrize("manual", [True, False])
