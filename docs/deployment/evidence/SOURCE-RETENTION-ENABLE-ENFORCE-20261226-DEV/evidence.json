@@ -97,8 +97,44 @@
     }
   },
   "residual_findings": [
+    "PR #9454 at ca357e823515dd0c58c747566e80cf702f2fe382, Actions job 161466879813 reported 332 passed and only scripts/test_dev_tw_market_refresh.py timed out at 600s. Service suites failed downstream. Job 161473456963 on another PR with base bb832c2595 reported 297 passes in that file (459.8s). Cause unconfirmed. Route timeout variability to the market refresh and CI owners. No change to that suite or CI limits and no local Compose run. Only checks on the resubmitted head count for this delivery.",
     "In an isolated two-pair replay, list_runs_page(limit=1) and list_receipts()[-1] selected 2026-10-01T07:59:59+08:00 ahead of 2026-09-30T19:00:00-05:00. These read-side orderings and runtime._ordered_run_receipts use strings outside the retention decision. The per-connector latest run and scan_journal correctly selected the latter. Route the listing issue separately to the market-data owner."
   ],
+  "resubmission": {
+    "source_commit": "9ec3b5840211bb4057e1379bc31c0b342a0a7260",
+    "change": "If a positive retention window starts before the datetime range, no representable receipt can expire. Continue scanning for pins and compaction. This is independent of the market refresh timeout.",
+    "validation": [
+      {
+        "command": "timeout 45 python -m pytest -p no:cacheprovider -q --tb=short services/source_ingestion/tests/test_ingest_schedule_slim_backup.py -k cutoff_predates",
+        "before": "Exit 1, both cases raised OverflowError for datetime.min UTC minus 30 days and for 10**12 days.",
+        "exit": 0,
+        "passed": 2,
+        "deselected": 22
+      },
+      {
+        "command": "timeout 180 python -m pytest -q -rs --tb=short -p no:cacheprovider services/source_ingestion/tests/test_{ingest_schedule_slim_backup,pin_source,schedule_store_load_bound,retention_sessions,scheduler}.py scripts/test_migrate_ingest_receipts.py acceptance/test_retention_dry_run.py -k 'not test_recorded_paper_job_evidence and not test_dates_of_a_pinned_runs_files'",
+        "exit": 0,
+        "passed": 117,
+        "deselected": 2,
+        "reason": "Same historical evidence exclusions as the original replay."
+      },
+      {
+        "command": "TZ=<zone> timeout 60 python -m pytest -q -rs --tb=short -p no:cacheprovider services/source_ingestion/tests/test_ingest_schedule_slim_backup.py -k test_retention_",
+        "zones": ["Asia/Taipei", "America/New_York"],
+        "exit_per_zone": 0,
+        "passed_per_zone": 15,
+        "deselected_per_zone": 9
+      },
+      {
+        "command": "timeout 65 python -m pytest -q -rs --tb=short -p no:cacheprovider services/source_ingestion/tests/test_retention.py -k 'configured_retention_loads or retention_days_zero'",
+        "exit": 0,
+        "passed": 4,
+        "deselected": 32,
+        "scope": "Only the journal cases were repeated from test_retention.py."
+      }
+    ],
+    "streaming_probe": "Repeated the 12000-row probe above, exit 0. Same bytes and counts, peak 3044604 bytes."
+  },
   "rebase": {
     "onto": "bb832c25950a0bd1ded8920109a5e99695ca3f06",
     "unchanged_blobs": {
