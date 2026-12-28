@@ -4040,6 +4040,11 @@ def test_governed_mcp_servers_readback_reports_safe_reason_without_leaking_value
     url = "/api/openclaw-adapter/agents/mcp/governed-servers"
     headers = {"X-Pantheon-Service-Token": "svc-token"}
 
+    for invalid in ({}, {"X-Pantheon-Service-Token": "wrong"}):
+        denied = client.get(url, headers=invalid)
+        assert denied.status_code == 401 and denied.json()["error_code"] == "AGENT_SERVICE_AUTH_DENIED"
+        assert "registered" not in denied.json()
+
     # Missing openclaw.json -> safe reason gateway_mcp_raw_config_unavailable.
     missing = client.get(url, headers=headers)
     assert missing.status_code == 503
@@ -4064,7 +4069,7 @@ def test_governed_mcp_servers_readback_reports_safe_reason_without_leaking_value
     assert expanded.status_code == 503
     assert expanded.json()["error_code"] == "GOVERNED_MCP_READBACK_FAILED"
     assert expanded.json()["reason"] == "invalid_governed_mcp_server"
-    assert expanded.json()["message"] == "RuntimeError"
+    assert "RuntimeError" not in expanded.text
     assert "fixture-secret-value" not in expanded.text
 
     # Foreign server colliding on 30-char prefix -> 503 with ambiguous_governed_mcp_prefix.
@@ -4074,11 +4079,22 @@ def test_governed_mcp_servers_readback_reports_safe_reason_without_leaking_value
     assert collision.status_code == 503
     assert collision.json()["reason"] == "ambiguous_governed_mcp_prefix"
 
-    # Unexpected exception message containing a secret -> falls back to exception class name.
-    cfg_path.write_text(json.dumps({"agents": {"list": [{"id": "main"}]}, "mcp": {"servers": servers}}))
-    monkeypatch.setattr(adapter_main, "checked_mcp_servers",
-                        lambda _s: (_ for _ in ()).throw(RuntimeError("boom-secret-xyz")))
-    unexpected = client.get(url, headers=headers)
-    assert unexpected.status_code == 503
-    assert unexpected.json()["reason"] == "RuntimeError"
-    assert "boom-secret-xyz" not in unexpected.text
+    for malformed, reason in [
+        (None, "gateway_mcp_servers_not_object"),
+        ([], "gateway_mcp_servers_not_object"),
+        ({"$include": "fixture-private"}, "gateway_mcp_raw_config_unavailable"),
+    ]:
+        cfg_path.write_text(json.dumps({"agents": {"list": []}, "mcp": {"servers": malformed}}))
+        failed = client.get(url, headers=headers)
+        assert failed.status_code == 503 and failed.json()["reason"] == reason
+        assert "fixture-private" not in failed.text
+
+    # Unknown text and exception types must never become diagnostics.
+    cfg_path.write_text(json.dumps({"agents": {"list": []}, "mcp": {"servers": servers}}))
+    for error in (RuntimeError("private.token"), RuntimeError("invalid_governed_mcp_server:private"),
+                  type("PrivateName", (RuntimeError,), {})("private")):
+        with patch.object(adapter_main, "checked_mcp_servers", side_effect=error):
+            unexpected = client.get(url, headers=headers)
+        assert unexpected.status_code == 503
+        assert unexpected.json()["reason"] == "readback_unavailable"
+        assert "private" not in unexpected.text.lower()
