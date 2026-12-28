@@ -1768,6 +1768,48 @@ def build_governed_mcp_server_entry(server_id: str, env: Optional[Mapping[str, s
     return {"command": "node", "args": [f"{dist}/{spec['entry']}", spec.get("mode", "--stdio")], "env": {**flags, **MCP_BROKER_REFS}}
 
 
+# Fixed mismatch categories: safe to report because they never carry registered content.
+GOVERNED_MCP_SHAPES = (
+    "entry_not_object", "command", "args", "entry_keys",
+    "env_not_object", "broker_refs", "env_keys", "env_flag_values",
+)
+
+
+class GovernedMcpShapeError(RuntimeError):
+    """A governed entry the reconciler must not overwrite, identified by fixed labels only."""
+
+    def __init__(self, server_id: str, shape: str) -> None:
+        super().__init__("invalid_governed_mcp_server")
+        self.server_id = server_id
+        self.shape = shape
+
+
+def governed_mcp_shape_mismatches(server_id: str, entry: Any) -> List[str]:
+    """Categories in which ``entry`` departs from the trusted spec; empty means safe to reconcile.
+
+    Both broker references or neither (the flags-only form) and any subset of the server's own
+    flags set to ``"true"`` are accepted.
+    """
+    if not isinstance(entry, Mapping):
+        return ["entry_not_object"]
+    spec = GOVERNED_MCP_SERVERS[server_id]
+    expected = build_governed_mcp_server_entry(server_id, {})
+    out = [key for key in ("command", "args") if entry.get(key) != expected[key]]
+    if set(entry) - set(expected):
+        out.append("entry_keys")
+    env = entry.get("env")
+    if not isinstance(env, Mapping):
+        return [*out, "env_not_object"]
+    if set(env) & MCP_BROKER_REFS.keys() and not MCP_BROKER_REFS.items() <= env.items():
+        out.append("broker_refs")
+    flags = set(env) - MCP_BROKER_REFS.keys()
+    if flags - {*spec["activation_envs"], spec["owner_approval_env"]}:
+        out.append("env_keys")
+    if any(env[key] != "true" for key in flags):
+        out.append("env_flag_values")
+    return out
+
+
 def checked_mcp_servers(servers: Any) -> Dict[str, Any]:
     """Only round-trip raw references. Never replay redacted, expanded or foreign launch settings."""
     if not isinstance(servers, dict):
@@ -1778,14 +1820,9 @@ def checked_mcp_servers(servers: Any) -> Dict[str, Any]:
             if re.sub(r"[^A-Za-z0-9_-]", "-", sid.strip())[:30].lower() in reserved:
                 raise RuntimeError("ambiguous_governed_mcp_prefix")
             continue
-        flags = entry.get("env") if isinstance(entry, dict) else None
-        if not isinstance(flags, dict):
-            raise RuntimeError("invalid_governed_mcp_server")
-        expected = build_governed_mcp_server_entry(sid, flags)
-        # The old flags-only form is safe to replace during the first reconcile.
-        legacy = {**expected, "env": {k: v for k, v in expected["env"].items() if k not in MCP_BROKER_REFS}}
-        if entry != expected and entry != legacy:
-            raise RuntimeError("invalid_governed_mcp_server")
+        mismatches = governed_mcp_shape_mismatches(sid, entry)
+        if mismatches:
+            raise GovernedMcpShapeError(sid, mismatches[0])
     return servers
 
 

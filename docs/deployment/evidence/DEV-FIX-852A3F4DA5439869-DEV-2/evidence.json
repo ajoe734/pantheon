@@ -1,0 +1,82 @@
+{
+  "task_id": "DEV-FIX-852A3F4DA5439869-DEV-2",
+  "development_for": "DEV-FIX-852A3F4DA5439869",
+  "work_package": "RC4 WP4.3",
+  "base_sha": "20384e23e70d90747afb9a7cb351c645cc1e733a",
+  "parent_branch": {
+    "head": "6c76aada5e6ef41b256dc25e4cfbac75039dd896",
+    "commits_ahead_of_base": 0,
+    "changed_paths_since_merge_base": [],
+    "shared_fixture_pr": 9465,
+    "unchanged_shared_fixture_blob": "7f41ccbf6f67666230c3a5ce11645e6ee544be24"
+  },
+  "reproduction": {
+    "draft": "90060b4cacbd7c418ec10d4819f9f4185c2e899e",
+    "import": "e7c40b89750cd645e77d23a5e7a3e9ffb9597399",
+    "test_only_commit": "4e8468b5e2707737fd532c29caf056a61b21ea26",
+    "command": "python -m pytest -q --tb=short .orchestrator/test_supervisor.py -k imported_source",
+    "before": "Exit 1. Both cases failed. Only Codex2 was identified and reconcile_unavailable_assignments selected Antigravity, the retained Git author.",
+    "after": "Local head-only read of the original draft identifies Antigravity. The import identifies Antigravity and Codex2. Isolated replay excludes both families, selects Copilot and records one worker launch after queue serialization and restart."
+  },
+  "review_boundaries": [
+    "task_source_history reads raw Git author name and email, parent IDs, committer time and task trailers. A matching registered worker name and worker_commit.py address add exclusion evidence. Display names alone, shared addresses and committer identity do not confer a role.",
+    "The owner check at handoff uses only LLM-Agent and the audited prior-owner chain. Branch role hints use declared roles. Neither ownership nor review permission follows from Git authorship.",
+    "The assignment planner and locked reassignment guard apply family exclusions to ordinary replacement, failure loops and lost leases. Rejected source and deferred review retain strict branch, trailer and automatic base merge checks. Unfinished work can resume before trailers exist.",
+    "Manual reassignment, handoff, dispatch_ready_tasks, process_queue, recover_lost_worker_lease and reconcile_pending_worker_recoveries check the frozen review range. The existing ordinary dispatch behavior for unavailable Git objects is preserved.",
+    "Approval and terminal preflights check review conflicts. Dev closeout verifies the landed delivery, authors, owner, review proof and absence of reopen. Operator acceptance and frozen approval identities are unchanged."
+  ],
+  "rereview": {
+    "reopened_head": "62d53c2cd7ebe01056645b89bf3fb9c0a562aa54",
+    "regression_commit": "25dad4f6cea2e6cef21b97a98d27ae96b67c7a28",
+    "before": "Focused pytest exited 1. Four cases and six subtests failed on ordinary planning, reassignment, the ownership audit and Git-only closeout.",
+    "after": "Focused pytest exited 0. 11 tests and 6 subtests passed. The blocked cases check planning separately from the existing dispatch hold.",
+    "command": "python -m pytest -q --tb=short .orchestrator/test_supervisor.py scripts/test_ai_status.py .orchestrator/rewrite/test_dev_closeout_owner_family.py -k 'unfinished_resolution or unfinished_foreign or owner_audit_uses or real_recovery_and_trailers or imported_source'",
+    "P1": "A manual merge resolution without trailers and a commit for another task both preserve Codex2 and Claude2 in planning and lost-owner recovery, including after reopen. Reassignment refuses Antigravity2 and permits Copilot. Strict takeover and deferred review still refuse incomplete history.",
+    "P2": "The ownership audit skips merges in a base-to-head range, keeps the last Task-ID and LLM-Agent, and checks the exact head when no base exists. Reviewer exclusions still include attributed merges and all matching contributors.",
+    "closeout": "A recognized Git author without any qualifying ownership trailer cannot satisfy dev closeout. Both checks use the same Git read.",
+    "historical_check": "The original 90060b4cac excludes Antigravity. Import e7c40b8975 excludes Antigravity and Codex2 while retaining only Codex2 for the ownership audit."
+  },
+  "validation": {
+    "source_and_test_commit": "093b18cdb58d3574317562bfc1a3c0fe8e5f39ee",
+    "environment": "Python 3.12.3, pytest 9.2.0. Provisioned venv under worker TMPDIR. Each final suite uses its own mktemp -d directory mounted as /var/tmp in a private bwrap namespace with TMPDIR=/var/tmp.",
+    "sandbox": "timeout 540 bwrap --bind / / --dev /dev --proc /proc --bind \"$(mktemp -d)\" /var/tmp --setenv TMPDIR /var/tmp \"$PANTHEON_PY\" -m pytest -q --tb=short <suite arguments>",
+    "fixture_notes": "An invalid ancestor .git affected archive probes and the nested sandbox mounted its outer scratch root read-only. The private test mount avoids both without changing host files. The sanitized_tool_gap_receipt case passed in this environment.",
+    "batches": [
+      {
+        "command": "python -m pytest -q --tb=short .orchestrator/test_shared_quota_config.py .orchestrator/test_supervisor.py",
+        "exit_code": 0,
+        "result": "549 passed, 273 subtests passed in 340.56s (0:05:40)"
+      },
+      {
+        "command": "python -m pytest -q --tb=short scripts/test_ai_status.py .orchestrator/rewrite/test_dev_closeout_owner_family.py",
+        "exit_code": 0,
+        "result": "615 passed, 565 subtests passed in 269.42s (0:04:29)"
+      }
+    ],
+    "supplemental": "python -m pytest -q --tb=short .orchestrator/rewrite/test_dev_plan.py -k 'closeout or unavailable_owner' exited 0. 72 passed, 3 installed-adapter cases skipped, 728 deselected."
+  },
+  "runtime_changes": "Only local Git reads and existing decisions changed. No new or changed persistent writer, emitter or recurring job.",
+  "manifest_sync_required": false,
+  "review": {
+    "owner": "Codex2",
+    "requested_reviewer": "Claude",
+    "required_checks": [
+      "Commit trailers",
+      "Runtime mirror guard",
+      "Smoke acceptance",
+      "Service suites",
+      "Pantheon canonical review gate"
+    ],
+    "receipt_source": "The canonical handoff binds this manifest to the PR and exact candidate. Review, CI and merge evidence must be taken from that delivery."
+  },
+  "parent_rejoin": "After independent review, successful required checks and integration, return the PR, reviewed head, merge SHA and test receipts to DEV-FIX-852A3F4DA5439869. The parent retains its existing hold and owns verification of the loaded runtime and actual reviewer eligibility. No service, parent, MCP candidate or prior sign-off was changed.",
+  "unlabelled_merge_review": {
+    "reopened_head": "118d8641ec36dfb6645df45324eaf049b3c1b339",
+    "regression_commit": "f8e37ae8db525469cfe9809bb09dd839a7fd5a72",
+    "command": "python -m pytest -q --tb=short .orchestrator/test_supervisor.py scripts/test_ai_status.py .orchestrator/rewrite/test_dev_closeout_owner_family.py -k 'unfinished_resolution or unfinished_foreign or unlabelled_resolution or owner_audit_uses or real_recovery_and_trailers or imported_source or imported_worker or non_author_and_missing_objects'",
+    "before": "Exit 1 with 3 failures and 14 passes before fixture refinements. Review dropped the only Antigravity contribution, handoff allowed Antigravity2 and dev closeout accepted the manual merge.",
+    "after": "Exit 0 at 093b18cdb5 with 17 passes and 6 passing subtests. The same frozen head excludes Antigravity and Codex2 during development and review, including a conflict resolved to the first parent's content. The planner selects Copilot and the locked reassignment rejects Antigravity2.",
+    "admission": "Handoff, approval, done, merged reconciliation and dev closeout reject the conflicting family. A proven clean base refresh adds no author. A manual merge alone cannot satisfy require_trailer. The handoff owner audit still ignores range merges.",
+    "git_availability": "The existing test_reviewer_authored_head_non_author_and_missing_objects_dispatch permits ordinary review dispatch when the log is unavailable. Unfinished branch inspection errors still withhold automatic reassignment. A failed remerge probe after a successful log preserves the author. Strict takeover and dev closeout still require their own positive evidence."
+  }
+}

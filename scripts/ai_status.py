@@ -7020,42 +7020,120 @@ def reject_stale_reviewer_trailer_at_handoff(
     )
 
 
+@dataclass(frozen=True)
+class TaskSourceCommit:
+    sha: str
+    parents: tuple[str, ...]
+    timestamp: str
+    trailers: tuple[tuple[str, str], ...]
+    git_agent: str
+
+    def values(self, key: str) -> list[str]:
+        return [value for field, value in self.trailers if field == key]
+
+    def agents(self, task_id: str) -> set[str]:
+        # An unlabelled edit or resolution can still identify a worker.
+        # An explicitly foreign task is not evidence about this one.
+        ids = self.values("Task-ID")
+        if ids and task_id not in ids:
+            return set()
+        names = {canonical_agent_name(value) for value in self.values("LLM-Agent")}
+        if self.git_agent:
+            names.add(self.git_agent)
+        return names - {""}
+
+    def is_automatic_base_merge(self, root: Path, base: str) -> bool:
+        """Exempt only a proven, unlabelled two-parent base refresh."""
+        if self.trailers or len(self.parents) != 2 or not base:
+            return False
+
+        def git(*args: str) -> bytes:
+            return subprocess.run(
+                ["git", "--no-replace-objects", *args], cwd=root, capture_output=True,
+                check=True, timeout=10, env={**os.environ, "GIT_NO_LAZY_FETCH": "1"},
+            ).stdout
+
+        # A combined diff hides resolutions matching either parent's version.
+        # On probe failure retain the author and require strict takeover proof.
+        try:
+            return not git("rev-list", "-1", self.parents[1], f"^{base}", "--") and not git(
+                "show", "--remerge-diff", "--format=", "--no-ext-diff", "--no-textconv",
+                "--ignore-submodules=none", self.sha, "--")
+        except (OSError, subprocess.SubprocessError):
+            return False
+
+
+def _worker_git_author(name: str, email: str) -> str:
+    """Recognize worker_commit.py identities only as evidence against review.
+
+    A display name, a shared checkout address or a committer is not enough.
+    Never use Git attribution to grant ownership or explain an old trailer.
+    """
+    agent = canonical_agent_name(name)
+    if (agent in KNOWN_AGENTS and agent_family(agent)
+            and name.casefold() == agent.casefold() and email == f"{agent.lower()}-agent@pantheon.local"):
+        return agent
+    return ""
+
+
+def task_source_history(root: Path, heads: list[str], base: str) -> list[TaskSourceCommit]:
+    """One local read of the exact range, including attributed merge resolutions."""
+    revisions = [*heads, f"^{base}"] if base else ["-1", *heads]
+    history = subprocess.run(
+        ["git", "--no-replace-objects", "log", "--no-notes", "-z",
+         "--format=%H%n%P%n%cI%n%an%n%ae%n%b", *revisions, "--"],
+        cwd=root, capture_output=True, text=True, check=True, timeout=10,
+        env={**os.environ, "GIT_NO_LAZY_FETCH": "1"},
+    ).stdout
+    checker = _commit_trailer_checker()
+    result = []
+    for record in history.split("\0"):
+        if not record:
+            continue
+        sha, parents, timestamp, name, email, body = record.split("\n", 5)
+        trailers = tuple((k, v) for k, v in checker.extract_trailer_lines(body.strip())
+                         if k in {"Task-ID", "LLM-Agent", "Reviewer"})
+        result.append(TaskSourceCommit(sha, tuple(parents.split()), timestamp, trailers,
+                                       _worker_git_author(name, email)))
+    return result
+
+
 def _task_commit_agents(
     task_id: str, binding: Mapping[str, Any], *, repository_root: Path | None = None,
+    trailers_only: bool = False, require_trailer: bool = False,
 ) -> list[tuple[str, str, str]]:
-    """Read (commit, LLM-Agent, committer time) for this exact task delivery."""
+    """Read exclusions or raw ownership trailers. Closeout needs both forms of evidence."""
     head = str(binding.get("head_sha") or "").strip().lower()
     if not APPROVAL_HEAD_SHA_RE.fullmatch(head) or not task_id:
         return []
     base = str(binding.get("base_sha") or "").strip().lower()
-    revisions = (
-        ["--no-merges", f"{base}..{head}"]
-        if APPROVAL_HEAD_SHA_RE.fullmatch(base) else ["-1", head]
-    )
-    # One local read per binding, including the timestamps needed by the
-    # handoff audit. Git separates records with NUL, never a message newline.
+    if not APPROVAL_HEAD_SHA_RE.fullmatch(base):
+        base = ""
     try:
-        history = subprocess.run(
-            ["git", "log", "--no-notes", "-z", "--format=%H%n%cI%n%b", *revisions, "--"],
-            cwd=repository_root or Path.cwd(), capture_output=True, text=True,
-            check=True, timeout=10 if repository_root else None,
-            env={**os.environ, "GIT_NO_LAZY_FETCH": "1"},
-        ).stdout
-    except (OSError, UnicodeError, subprocess.SubprocessError):
+        root = repository_root or Path.cwd()
+        history = task_source_history(root, [head], base)
+    except (OSError, ValueError, subprocess.SubprocessError):
         return []
-    checker = _commit_trailer_checker()
-    result: list[tuple[str, str, str]] = []
-    for record in history.split("\0"):
-        if not record:
-            continue
-        sha, commit_ts, body = record.split("\n", 2)
-        trailers = checker.parse_trailers(body.strip())
-        if str(trailers.get("Task-ID") or "").strip() != task_id:
-            continue
-        found = str(trailers.get("LLM-Agent") or "").strip()
-        if found:
-            result.append((sha, found, commit_ts))
-    return result
+    result = []
+    has_trailer = False
+    for commit in history:
+        # Ownership historically uses the final value per key and excludes
+        # merges only for base..head. A head-only audit inspects HEAD itself.
+        trailers = dict(commit.trailers)
+        owner = trailers.get("LLM-Agent")
+        if (owner and trailers.get("Task-ID") == task_id
+                and (not base or len(commit.parents) < 2)):
+            has_trailer = True
+            if trailers_only:
+                result.append((commit.sha, owner, commit.timestamp))
+        if not trailers_only and not commit.is_automatic_base_merge(root, base):
+            result.extend((commit.sha, name, commit.timestamp) for name in sorted(commit.agents(task_id)))
+    return result if has_trailer or not require_trailer else []
+
+
+def reviewer_conflicts_with_author(reviewer: str, author: str) -> bool:
+    family = agent_family(canonical_agent_name(reviewer))
+    return family is not None and family == agent_family(canonical_agent_name(author))
 
 
 REVIEWER_AUTHORED_HEAD = "reviewer_authored_head"
@@ -7073,7 +7151,8 @@ def reviewer_authored_head_message(
     task: Mapping[str, Any], reviewer: str, *, config: dict[str, Any] | None = None,
 ) -> str:
     """Use the registered source checkout, independent of the command runtime."""
-    if task.get("status") != "review" or not task_machine.delivery_binding_is_current(task):
+    if (task.get("status") not in {"review", "review_approved"}
+            or not task_machine.delivery_binding_is_current(task)):
         return ""
     binding = task[DELIVERY_BINDING_KEY]
     if binding["kind"] != "pull_request":
@@ -7096,12 +7175,12 @@ def reviewer_authored_head_message(
     family = agent_family(reviewer)
     if family is None:
         return ""
-    commits = [
+    commits = dict.fromkeys(
         sha for sha, agent, _ in _task_commit_agents(
             str(task["id"]), binding, repository_root=source
         )
-        if agent_family(canonical_agent_name(agent)) == family
-    ]
+        if reviewer_conflicts_with_author(reviewer, agent)
+    )
     if not commits:
         return ""
     return (
@@ -7130,7 +7209,7 @@ def reject_owner_trailer_mismatch_at_handoff(
         return
     # The handoff holds the task lock. Reuse this task's audit for each commit.
     audit_cache: dict[str, list[tuple[datetime, dict[str, Any]]]] = {}
-    for sha, found, commit_ts in _task_commit_agents(task_id, binding):
+    for sha, found, commit_ts in _task_commit_agents(task_id, binding, trailers_only=True):
         if canonical_agent_name(found) == owner:
             continue
         try:
@@ -9749,6 +9828,11 @@ def prepare_external_mutation_preflight(
     actor = current_actor()
     if not (command == "reconcile_merged_done" and actor == "Orchestrator"):
         ensure_agent(actor)
+    if (command in {"approve", "done", "reconcile_merged_done"}
+            and not operator_acceptance_evidence_matches(task)):
+        conflict = reviewer_authored_head_message(task, str(task.get("reviewer") or ""))
+        if conflict:
+            raise SystemExit(f"Cannot {command} {task_id}: {conflict}")
     existing_intent = pending_review_decision_intent(task)
     if existing_intent is not None:
         if command in {"approve", "operator_accept", "reopen"} and _review_intent_request_matches(
