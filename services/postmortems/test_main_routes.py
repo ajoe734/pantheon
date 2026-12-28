@@ -1268,6 +1268,31 @@ def test_default_tenant_legacy_reads(strict_auth, monkeypatch, backend, default)
     assert reader.require_postmortem("legacy").status == "draft"
 
 
+def test_legacy_anonymous_mode_never_downgrades_a_bearer(strict_auth, monkeypatch):
+    from services.incident.test_postmortem_default_tenant_paging import DEFAULT, _records
+    from services.postmortems import main
+
+    monkeypatch.setenv("POSTMORTEMS_READ_AUTH", "legacy_anonymous")
+    monkeypatch.setenv("POSTMORTEMS_DEFAULT_TENANT_ID", DEFAULT)
+    payloads = {row.postmortem_id: row.to_dict() for row in _records()}
+    # Both historical encodings occur in JSON projections.
+    assert "tenant_id" not in payloads["legacy"]
+    payloads["legacy-hidden"]["tenant_id"] = None
+    monkeypatch.setattr(main, "store", _pg_page_store(payloads.values(), {}))
+    url = "/api/postmortems?status=draft&page_size=20"
+    for tenant, expected in ((DEFAULT, ["legacy", "own"]), ("other", ["foreign"])):
+        response = client.get(url, headers=_tenant_headers(tenant))
+        assert response.status_code == 200
+        page = response.json()
+        assert page["tenant_id"] == tenant
+        assert [row["postmortem_id"] for row in page["items"]] == expected
+        assert page["total"] == page["hidden_infrastructure_count"] == len(expected)
+
+    forged = {**_tenant_headers("other"), "X-Tenant-Id": DEFAULT}
+    assert client.get(url, headers=forged).status_code == 403
+    assert client.get(url, headers={"Authorization": "Bearer invalid"}).status_code == 401
+
+
 def test_tenant_reads_are_isolated_and_marked(strict_auth):
     ids = _seed_tenant_postmortems()
 
