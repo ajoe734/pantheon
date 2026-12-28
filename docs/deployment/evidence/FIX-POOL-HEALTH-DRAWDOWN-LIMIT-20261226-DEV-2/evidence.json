@@ -2,7 +2,7 @@
  "task": "FIX-POOL-HEALTH-DRAWDOWN-LIMIT-20261226-DEV-2",
  "development_for": "FIX-POOL-HEALTH-DRAWDOWN-LIMIT-20261226",
  "root_cause_class": "RC2",
- "base": "1d015e4907d7fcc39df72d5f3ec9d07fca4fb5ef",
+ "base": "20384e23e70d90747afb9a7cb351c645cc1e733a",
  "branch_start_base": "8c9d1d71505ebd3d2b32a6928bc2d95b0627b8b7",
  "prerequisite_pr": {
   "pr": 9448,
@@ -372,7 +372,7 @@
    "manifest_suggestion": "add the account journal to the runtime summary entry of storage-manifest.json",
    "manifest_sync_required": true
   },
-  "verification": "telemetry, persona pool_policy, pool_risk_snapshot_day and drawdown ladder acceptance, capital risk_policy: 1686 passed, 7 skipped, 320 subtests passed (local, offline)",
+  "verification": "telemetry, persona pool_policy, pool_risk_snapshot_day and drawdown ladder acceptance, capital risk_policy: 1686 passed, 7 skipped, 320 subtests passed (local, offline); rerun on 1c93d35a45 before merging dev 20384e23e7 (two unrelated test/evidence files) gave the same counts. CI on 1c93d35a45 passed every job except the canonical review gate (no approval proof yet).",
   "residual": "An account-only read outside the event inventory still cannot be ordered on backfill. A read older than the journal's eviction horizon is judged against the kept floor only. ledger_book, ledger_fill_count and total_trades over-limit retention is unchanged (parent card)."
  }
 }
