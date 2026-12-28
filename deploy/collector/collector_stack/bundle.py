@@ -1205,6 +1205,8 @@ def verify_component_bundle_directory(
                 record = json.loads(raw.read(item["raw_path"]))
                 if not isinstance(record, dict):
                     raise BundleIntegrityError(f"raw record must be an object: {item_id}")
+                if row.get("metrics") and not isinstance(row["metrics"], dict):  # the consumer refuses it too
+                    raise BundleIntegrityError(f"component metrics must be an object: {item_id}")
                 if row.get("dataset") != "tw_price_daily_volume_components":
                     raise BundleIntegrityError(f"unexpected dataset for {item_id}: {row.get('dataset')!r}")
                 trade_date = row.get("trade_date")

@@ -310,6 +310,22 @@ class CollectorStateStore:
         self, source_id: str, *, current_policy_hash: str | None = None,
         now: datetime | None = None,
     ) -> SourceRuntimeState:
+        state, unpaused = self._judge_source_state(source_id, current_policy_hash, now)
+        if unpaused:
+            self.save_source_state(state)
+        return state
+
+    @_transaction
+    def effective_source_state(
+        self, source_id: str, *, current_policy_hash: str | None = None,
+        now: datetime | None = None,
+    ) -> SourceRuntimeState:
+        """The state ``get_source_state`` would return, without writing an unpause or a migration."""
+        return self._judge_source_state(source_id, current_policy_hash, now)[0]
+
+    def _judge_source_state(
+        self, source_id: str, current_policy_hash: str | None, now: datetime | None,
+    ) -> tuple[SourceRuntimeState, bool]:
         data = self._load_all()
         if source_id not in data["sources"]:
             raw: Mapping[str, Any] = {}
@@ -363,8 +379,8 @@ class CollectorStateStore:
             state.block_history = []
             state.last_status = "idle"
             state.retry_at = None
-            self.save_source_state(state)
-        return state
+            return state, True
+        return state, False
 
     @_transaction
     def save_source_state(self, state: SourceRuntimeState) -> None:
@@ -382,6 +398,7 @@ class CollectorStateStore:
         policy_hash: str,
         block_reason: str | None,
         retry_after: str | None = None,
+        http_status: int | None = None,
     ) -> SourceRuntimeState:
         state = self.get_source_state(source_id, current_policy_hash=policy_hash, now=_utc(finished_at))
         state.last_run_id = run_id
@@ -403,7 +420,9 @@ class CollectorStateStore:
             state.consecutive_blocks += 1
             if state.last_blocked_at is None or _utc(finished_at) >= _utc(state.last_blocked_at):
                 state.last_blocked_at = finished_at
-            if block_reason.startswith("http_429:"):
+            # A 429 that is also a login redirect carries both limits: its deadline and the policy change.
+            rate_limited = block_reason.startswith("http_429:") or http_status == 429
+            if rate_limited:
                 computed = rate_limit_retry_at(finished_at, retry_after)
                 if state.retry_at:
                     earlier = _utc(state.retry_at)
@@ -411,7 +430,7 @@ class CollectorStateStore:
                     state.retry_at = state.retry_at if earlier >= later else computed
                 else:
                     state.retry_at = computed
-            if block_reason.startswith("http_429:") or state.consecutive_blocks >= self.auto_pause_threshold:
+            if rate_limited or state.consecutive_blocks >= self.auto_pause_threshold:
                 state.paused = True
                 state.paused_reason = (
                     f"auto_paused_after_{state.consecutive_blocks}_consecutive_blocks:"

@@ -9,6 +9,7 @@ import logging
 import os
 import re
 import shutil
+import stat
 import time
 from contextlib import contextmanager
 from dataclasses import dataclass, field
@@ -150,15 +151,52 @@ def _volume_components_lock(root: Path) -> Iterator[None]:
         yield
 
 
+def _raise_walk_error(exc: OSError) -> None:
+    raise exc
+
+
+def _volume_components_bundle_dirs(root: Path) -> list[Path]:
+    """Every stored component bundle directory, prune leftovers included, with everything under it listable.
+
+    ``glob`` and ``os.walk`` skip what they cannot read, so an incomplete count would pass for room left.
+    """
+    def entries(path: Path) -> list[os.DirEntry]:
+        try:
+            with os.scandir(path) as it:
+                return list(it)
+        except FileNotFoundError:
+            if os.path.islink(path):
+                raise
+            return []
+
+    found: list[Path] = []
+    try:
+        for day in entries(root / "bundles" / VOLUME_COMPONENTS_SOURCE):
+            if day.is_symlink():
+                os.stat(day.path)  # a broken link hides whatever it named
+            if not day.is_dir():
+                continue
+            for entry in entries(Path(day.path)):
+                if VOLUME_COMPONENTS_RUN_PREFIX not in entry.name:
+                    continue
+                if stat.S_ISDIR(os.stat(entry.path).st_mode):
+                    for _ in os.walk(entry.path, onerror=_raise_walk_error):
+                        pass
+                found.append(Path(entry.path))
+    except OSError as exc:
+        raise VolumeComponentsCapacityError(f"volume components store cannot be listed completely: {exc}") from exc
+    return sorted(found)
+
+
 def _volume_components_usage(root: Path) -> tuple[int, int, int]:
     """(bundle count, file bytes, largest bundle) of everything stored, prune leftovers and pack archives included."""
     count = total = largest = 0
-    source_dir = root / "bundles" / VOLUME_COMPONENTS_SOURCE
-    for pattern in (f"*/{VOLUME_COMPONENTS_RUN_PREFIX}*", f"*/{_PRUNING_PREFIX}{VOLUME_COMPONENTS_RUN_PREFIX}*"):
-        for bundle_dir in source_dir.glob(pattern):
-            size = sum(os.lstat(os.path.join(directory, name)).st_size
-                       for directory, _dirs, names in os.walk(bundle_dir) for name in names)
-            count, total, largest = count + 1, total + size, max(largest, size)
+    for bundle_dir in _volume_components_bundle_dirs(root):
+        if not bundle_dir.name.startswith((VOLUME_COMPONENTS_RUN_PREFIX, _PRUNING_PREFIX + VOLUME_COMPONENTS_RUN_PREFIX)):
+            continue
+        size = sum(os.lstat(os.path.join(directory, name)).st_size
+                   for directory, _dirs, names in os.walk(bundle_dir, onerror=_raise_walk_error) for name in names)
+        count, total, largest = count + 1, total + size, max(largest, size)
     return count, total, largest
 
 
@@ -184,9 +222,9 @@ def _volume_components_date_usage(root: Path) -> tuple[dict[str, int], dict[str,
     """
     totals: dict[str, int] = {}
     pack_peaks: dict[str, int] = {}
-    for bundle_dir in (root / "bundles" / VOLUME_COMPONENTS_SOURCE).glob(f"*/*{VOLUME_COMPONENTS_RUN_PREFIX}*"):
+    for bundle_dir in _volume_components_bundle_dirs(root):
         sizes: dict[Path, int] = {}
-        for directory, _dirs, names in os.walk(bundle_dir):
+        for directory, _dirs, names in os.walk(bundle_dir, onerror=_raise_walk_error):
             for name in names:
                 sizes[Path(directory, name)] = os.lstat(os.path.join(directory, name)).st_size
         owners = {path: {found.group(0)} for path in sizes if (found := _DATE_RE.search(path.name))}
@@ -581,7 +619,7 @@ class CollectorRunner:
         raise CollectorConfigError(f"no spider or poller registered for source_id: {sid!r}")
 
     def _admit_source(
-        self, source_id: str, started_iso: str, *, allow_disabled: bool = False
+        self, source_id: str, started_iso: str, *, allow_disabled: bool = False, read_only: bool = False
     ) -> tuple[SourceFetchPolicy, SourceRuntimeState]:
         """Policy and auto-pause checks every run passes before building its collector."""
         policy = self.config.get_source(source_id)
@@ -589,7 +627,8 @@ class CollectorRunner:
             raise SourceDisabledError(
                 f"source {source_id!r} is disabled by default in fetch-policy.json"
             )
-        current_state = self.state_store.get_source_state(
+        judge = self.state_store.effective_source_state if read_only else self.state_store.get_source_state
+        current_state = judge(
             source_id, current_policy_hash=policy.policy_hash,
             now=datetime.fromisoformat(started_iso.replace("Z", "+00:00")),
         )
@@ -656,6 +695,7 @@ class CollectorRunner:
         now = datetime.fromisoformat(started_iso.replace("Z", "+00:00"))
         # Read/validate state first (read-only) so corrupt collector-state.json fails closed before any disk or index write.
         _validate_volume_components_state(self)
+        _volume_components_bundle_dirs(self.root_dir)  # before any request or write
         _remove_unpublished_component_bundles(self.root_dir)
         days = list(dict.fromkeys(dates))
         is_manual = _DAILY_VOLUME_COMPONENTS_RUN_ID_RE.fullmatch(run_id) is None
@@ -693,7 +733,8 @@ class CollectorRunner:
                     source_id=policy.source_id, run_id=run_id, status="complete", bundle=written, state=state,
                 )
             _recover_unfinished_manual_volume_bundles(self)
-        policy, state = self._admit_source(VOLUME_COMPONENTS_SOURCE, started_iso)
+        # The price runs own the price state: it is judged here and left for them to update.
+        policy, state = self._admit_source(VOLUME_COMPONENTS_SOURCE, started_iso, read_only=True)
         refusals = self.state_store.get_source_state(
             VOLUME_COMPONENTS_STATE_KEY, current_policy_hash=policy.policy_hash, now=now)
         if refusals.paused:
@@ -735,6 +776,7 @@ class CollectorRunner:
             self.state_store.record_run_outcome(
                 source_id=VOLUME_COMPONENTS_STATE_KEY, run_id=run_id, finished_at=utc_iso(refused),
                 policy_hash=policy.policy_hash, block_reason=blocked.block_reason,
+                http_status=blocked.response.http_status,
                 retry_after=next((str(v) for k, v in (blocked.response.headers or {}).items()
                                   if k.lower() == "retry-after"), None))
             raise
@@ -827,6 +869,7 @@ class CollectorRunner:
                 finished_at=finished_iso,
                 policy_hash=policy.policy_hash,
                 block_reason=blocked.block_reason,
+                http_status=blocked.response.http_status,
                 retry_after=next((str(v) for k, v in (blocked.response.headers or {}).items()
                                   if k.lower() == "retry-after"), None),
             )
@@ -1631,6 +1674,14 @@ def _capture_volume_components_locked(
         runner.state_store.record_close_capture(key, snapshot)
 
     _validate_volume_components_state(runner)
+    try:
+        _volume_components_bundle_dirs(runner.root_dir)  # recovery writes, so it needs a complete listing too
+    except VolumeComponentsCapacityError as exc:
+        if trade_date in _load(ledger):
+            return done("already_captured", "captured", None)
+        logger.warning("volume components for %s failed: %s", trade_date, exc)
+        reason = f"failed:{type(exc).__name__}"
+        return done(reason, "gave_up" if clock >= WINDOW_END else "retrying", reason)
     _recover_unfinished_manual_volume_bundles(runner)
     _recover_earlier_volume_bundles(runner, trade_date)
     if trade_date in _load(ledger):

@@ -506,9 +506,14 @@ class RetentionSweeper:
         """Plan and delete under the lock the writer holds, so no rows are added in between."""
         out = report["stores"]["volume_components"]
         root = self.keyed_root
-        if not ((root / components_store.VOLUME_COMPONENTS_LOCK).exists()
-                or components_store.volume_component_partitions(root) or components_store.volume_component_bundles(root)
-                or components_store.volume_component_leftovers(root)):
+        try:
+            stored = ((root / components_store.VOLUME_COMPONENTS_LOCK).exists()
+                      or components_store.volume_component_partitions(root)
+                      or components_store.volume_component_bundles(root)
+                      or components_store.volume_component_leftovers(root))
+        except OSError:
+            stored = True  # the plan below reports why it cannot be listed
+        if not stored:
             self._plan_components(out, today, pin_dates, pin_runs)  # nothing stored: not even a lock file is written
             return
         if not real and not (root / components_store.VOLUME_COMPONENTS_LOCK).exists():
@@ -631,11 +636,11 @@ class RetentionSweeper:
         cannot be read: then no cache is proven unreferenced.
         """
         root = self.keyed_root
-        partitions = components_store.volume_component_partitions(root)
-        partitions += [p for p in components_store.volume_component_leftovers(root)
-                       if p.parent.name == components_store.VOLUME_COMPONENT_DATASET]
         cited: set[str] = set()
         try:
+            partitions = components_store.volume_component_partitions(root)
+            partitions += [p for p in components_store.volume_component_leftovers(root)
+                           if p.parent.name == components_store.VOLUME_COMPONENT_DATASET]
             for partition in set(partitions) - set(ignore):
                 for file in partition.iterdir():
                     name = file.name
@@ -754,6 +759,18 @@ class RetentionSweeper:
 
     def _plan_components(self, out: dict[str, Any], today: str, pin_dates: frozenset[str],
                          pin_runs: frozenset[str]) -> list[Path]:
+        """What may be deleted; nothing, and no totals, while any part of the store cannot be listed."""
+        try:
+            return self._plan_listed_components(out, today, pin_dates, pin_runs)
+        except FileNotFoundError:
+            raise  # rows moved while being listed
+        except OSError as exc:
+            out.update(blocked=f"protection_unavailable: the store cannot be listed completely: {exc}"[:300],
+                       capacity_full=True, would_delete_partitions=0, would_delete_bytes=0, delete_share=0.0)
+            return []
+
+    def _plan_listed_components(self, out: dict[str, Any], today: str, pin_dates: frozenset[str],
+                                pin_runs: frozenset[str]) -> list[Path]:
         root = self.keyed_root
         out.update(components_store.volume_components_usage(root),
                    max_bytes=components_store.VOLUME_COMPONENTS_MAX_BYTES)
@@ -802,6 +819,12 @@ class RetentionSweeper:
             target = path if interrupted else path.with_name(prefix + path.name)
 
             def still_free(copy: Path = target, started: bool = True) -> bool:
+                try:  # a part of the store that can no longer be listed may hold the row that names this copy
+                    components_store.volume_component_partitions(root)
+                    components_store.volume_component_bundles(root)
+                    components_store.volume_component_leftovers(root)
+                except OSError:
+                    return False
                 if _is_cache(copy):
                     if not cited:
                         cited.append(self._cited_caches())
@@ -811,7 +834,11 @@ class RetentionSweeper:
                 return not self._component_protected(
                     copy, pins.trade_dates, pins.run_ids, cutoff=cutoff, interrupted=started)
 
-            size = components_store.tree_size(path)
+            try:
+                size = components_store.tree_size(path)
+            except OSError:
+                out["kept_at_delete"] = out.get("kept_at_delete", 0) + 1
+                continue
             try:  # judged again right before each delete; anything that cannot be confirmed stays
                 removed = still_free(path, interrupted)
                 if removed:
@@ -822,9 +849,11 @@ class RetentionSweeper:
                 out["pins_lost"] = str(exc)[:300]
                 break
             finally:
-                left = components_store.tree_size(target) if target.exists() else size
-                if target.exists() and left != size:
-                    out["deleted_bytes"] += size - left
+                try:
+                    if target.exists():
+                        out["deleted_bytes"] += max(0, size - components_store.tree_size(target))
+                except OSError:
+                    pass  # what is left cannot be counted, so no bytes are claimed as freed
             if not removed:
                 out["kept_at_delete"] = out.get("kept_at_delete", 0) + 1
                 continue
@@ -832,7 +861,10 @@ class RetentionSweeper:
             out["deleted_bytes"] += size
             if "bundle-" in target.name and not any(target.parent.iterdir()):
                 target.parent.rmdir()
-        out.update(components_store.volume_components_usage(root))
+        try:
+            out.update(components_store.volume_components_usage(root))
+        except OSError as exc:
+            out["blocked"] = f"protection_unavailable: the store cannot be listed completely: {exc}"[:300]
 
     # ----- report ------------------------------------------------------------------------------------
     def _fill_plan_report(self, stores: dict[str, Any], bars: dict[str, Any] | None, snap: dict[str, Any] | None,

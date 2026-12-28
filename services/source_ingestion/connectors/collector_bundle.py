@@ -27,6 +27,7 @@ Fail-closed rules:
 from __future__ import annotations
 
 import fcntl
+import fnmatch
 import gzip
 import hashlib
 import json
@@ -692,6 +693,16 @@ def _intraday_symbol_codes() -> tuple[str, ...]:
 _COMPONENT_DATE_DIR_RE = re.compile(r"^date=\d{4}-\d{2}-\d{2}$")
 
 
+def _component_metrics(row: Mapping[str, Any]) -> dict[str, Any]:
+    """A component row's metrics: an object or nothing, so what is measured is what gets written."""
+    metrics = row.get("metrics")
+    if not metrics:
+        return {}
+    if not isinstance(metrics, Mapping):
+        raise SourceEvidenceError(f"collector item {row.get('id')} metrics must be an object")
+    return dict(metrics)
+
+
 def resolve_component_raw_uri(root: Path, raw_uri: Any) -> tuple[Path, PurePosixPath] | None:
     """Resolve a relative ``raw_uri`` strictly inside a component cache dir under ``root``."""
     if not isinstance(raw_uri, str) or not raw_uri.strip() or "\x00" in raw_uri:
@@ -726,28 +737,82 @@ def resolve_component_raw_uri(root: Path, raw_uri: Any) -> tuple[Path, PurePosix
     return target, rel
 
 
-def volume_component_partitions(root: Path) -> list[Path]:
+def _listed(root: Path, pattern: str, *, strict: bool) -> list[Path]:
+    """``root.glob(pattern)`` that never takes a directory it cannot list for an empty one.
+
+    ``strict``: raise OSError on an unreadable directory or a broken link; otherwise skip it.
+    """
+    found = [root]
+    for part in pattern.split("/"):
+        matched: list[Path] = []
+        for parent in found:
+            try:
+                if not stat.S_ISDIR(os.stat(parent).st_mode):
+                    if parent.is_symlink():
+                        raise OSError(f"{parent} is a link to something else than a directory")
+                    continue  # a stray file holds no directories
+                if any(c in part for c in "*?["):
+                    with os.scandir(parent) as it:
+                        matched += [parent / e.name for e in it if fnmatch.fnmatchcase(e.name, part)]
+                    continue
+                child = parent / part
+                try:
+                    os.lstat(child)
+                except FileNotFoundError:
+                    continue
+                matched.append(child)
+            except OSError as exc:
+                if not strict:
+                    continue
+                if isinstance(exc, FileNotFoundError):
+                    if not parent.is_symlink():
+                        if parent == root:
+                            continue  # no store yet
+                        raise  # it vanished while being listed
+                    raise OSError(f"{parent} is a broken link") from exc
+                raise
+        found = matched
+    if strict:
+        for path in found:  # a matched directory has to be listable too
+            try:
+                if stat.S_ISDIR(os.stat(path).st_mode):
+                    with os.scandir(path):
+                        pass
+            except FileNotFoundError as exc:
+                if path.is_symlink():
+                    raise OSError(f"{path} is a broken link") from exc
+                raise
+    return found
+
+
+def volume_component_partitions(root: Path, *, strict: bool = True) -> list[Path]:
     """Raw and normalized ``date=`` directories of the stored components."""
-    return sorted([*root.glob(f"raw/*/{VOLUME_COMPONENT_DATASET}/date=*"),
-                   *root.glob(f"normalized/{VOLUME_COMPONENT_DATASET}/date=*")])
+    return sorted([*_listed(root, f"raw/*/{VOLUME_COMPONENT_DATASET}/date=*", strict=strict),
+                   *_listed(root, f"normalized/{VOLUME_COMPONENT_DATASET}/date=*", strict=strict)])
 
 
-def volume_component_bundles(root: Path) -> list[Path]:
+def volume_component_bundles(root: Path, *, strict: bool = True) -> list[Path]:
     """Cached component bundles ordered by directory name (not verified cursor order)."""
-    return sorted(root.glob(f"raw/*/tw_price_daily/date=*/bundle-{VOLUME_COMPONENT_RUN_PREFIX}*"),
+    return sorted(_listed(root, f"raw/*/tw_price_daily/date=*/bundle-{VOLUME_COMPONENT_RUN_PREFIX}*", strict=strict),
                   key=lambda p: (p.parent.name, p.name))
 
 
-def volume_component_leftovers(root: Path) -> list[Path]:
+def volume_component_leftovers(root: Path, *, strict: bool = True) -> list[Path]:
     """Directories a stopped retention run renamed and did not finish removing."""
     prefix = VOLUME_COMPONENTS_PRUNING_PREFIX
-    return [*root.glob(f"raw/*/{VOLUME_COMPONENT_DATASET}/{prefix}*"),
-            *root.glob(f"normalized/{VOLUME_COMPONENT_DATASET}/{prefix}*"),
-            *root.glob(f"raw/*/tw_price_daily/date=*/{prefix}bundle-{VOLUME_COMPONENT_RUN_PREFIX}*")]
+    return [*_listed(root, f"raw/*/{VOLUME_COMPONENT_DATASET}/{prefix}*", strict=strict),
+            *_listed(root, f"normalized/{VOLUME_COMPONENT_DATASET}/{prefix}*", strict=strict),
+            *_listed(root, f"raw/*/tw_price_daily/date=*/{prefix}bundle-{VOLUME_COMPONENT_RUN_PREFIX}*", strict=strict)]
+
+
+def _raise_walk_error(exc: OSError) -> None:
+    raise exc
 
 
 def tree_size(path: Path) -> int:
-    return sum(os.lstat(os.path.join(d, n)).st_size for d, _, names in os.walk(path) for n in names)
+    """Bytes under ``path``; OSError when a part of it cannot be listed."""
+    return sum(os.lstat(os.path.join(d, n)).st_size
+               for d, _, names in os.walk(path, onerror=_raise_walk_error) for n in names)
 
 
 def lock_volume_components(root: Path) -> Any:
@@ -1482,7 +1547,7 @@ def restore_component_leftovers(root: Path, referenced: Callable[[Path], bool] =
     cache only when it is still sealed, or when ``referenced`` says a pin or a stored row needs the
     files it has left (it is marked partly pruned, so a later sweep can still remove it).
     """
-    for copy in volume_component_leftovers(root):
+    for copy in volume_component_leftovers(root, strict=False):  # naming back destroys nothing
         path = copy.with_name(copy.name.removeprefix(VOLUME_COMPONENTS_PRUNING_PREFIX))
         if path.exists():
             continue
@@ -2055,7 +2120,7 @@ def set_aside_torn_component_runs(
         runs: dict[str, dict[str, Path]] = {}
         for layer, pattern in (("raw", f"raw/*/{VOLUME_COMPONENT_DATASET}/date={day}/*"),
                                ("normalized", f"normalized/{VOLUME_COMPONENT_DATASET}/date={day}/*")):
-            for path in root.glob(pattern):
+            for path in _listed(root, pattern, strict=True):
                 run = _component_run_id(path.name)
                 if run is not None:
                     runs.setdefault(run, {})[layer] = path
@@ -2123,7 +2188,10 @@ def set_aside_torn_component_runs(
 
 
 def volume_components_usage(root: str | Path) -> dict[str, Any]:
-    """Every stored copy under the market data root: run files and cached bundles."""
+    """Every stored copy under the market data root: run files and cached bundles.
+
+    OSError when the listing is incomplete: a partial count must not pass for room left.
+    """
     root = Path(root)
     partitions = volume_component_partitions(root)
     bundles = volume_component_bundles(root)
@@ -3495,6 +3563,15 @@ class CollectorBundleAdapter:
             while len(_COMPONENT_BLOCKED) > _COMPONENT_KEYS:
                 _COMPONENT_BLOCKED.popitem(last=False)
 
+    def _forget_component(self, transport: BundleTransport, entry: Mapping[str, Any]) -> None:
+        """Drop what was read from a component bundle that failed, so a repaired one is verified afresh."""
+        key = self._component_key(transport, entry)  # also the key of the cached metadata
+        with _METADATA_CACHE_LOCK:
+            _METADATA_CACHE.pop(key, None)
+        with _COMPONENT_LOCK:
+            _COMPONENT_ROWS.pop(key, None)
+            _COMPONENT_VERDICTS.pop(key, None)
+
     @staticmethod
     def _read_again(key: tuple) -> None:
         """Forget a failed read once the bundle was read or refused for another reason."""
@@ -4277,7 +4354,7 @@ class CollectorBundleAdapter:
                         deadline=deadline,
                         raw_read_concurrency=self.history_raw_read_concurrency if self.source_type == "market" else 1,
                     )
-                if isolate_component_errors:
+                if is_component_entry:
                     # Rows are built after this loop; a bad one there would abort every later pull.
                     for row in bundle.items:
                         self._record(bundle, row, trace_id=trace_id)
@@ -4304,6 +4381,8 @@ class CollectorBundleAdapter:
                     break
                 raise
             except (SourceEvidenceError, OSError) as exc:
+                if is_component_entry:
+                    self._forget_component(transport, entry)
                 if not isolate_component_errors:
                     raise
                 self._send_back(self._component_key(transport, entry), failed=True)
@@ -5107,7 +5186,8 @@ class CollectorBundleAdapter:
                 "bundle_status": bundle.status,
                 "http_status": manifest_item.get("http_status"),
             },
-            "metrics": dict(row.get("metrics") or {}),
+            "metrics": (_component_metrics(row) if bundle.run_id.startswith(VOLUME_COMPONENT_RUN_PREFIX)
+                        else dict(row.get("metrics") or {})),
             "trace_id": trace_id,
         }
         if attribution:
@@ -6549,7 +6629,13 @@ class CollectorBundleAdapter:
             return replace(view, items=())
         if hold.claimed:
             return None  # one bundle's rows per pull, so the next one is judged against what is stored
-        usage = volume_components_usage(self._raw_root())
+        try:
+            usage = volume_components_usage(self._raw_root())
+        except OSError as exc:  # consumed without rows, so price bundles behind it flow; replayed later
+            logger.error("volume components not stored for %s: the store cannot be listed: %s", bundle.run_id, exc)
+            self._defer_components(bundle.cursor, reserved=hold.reserved_bytes)
+            hold.refused.add(bundle.cursor)
+            return replace(view, items=())
         manifest_fields_escaped = sum(
             len(json.dumps(str(view.manifest.get(k) or ""), ensure_ascii=False).encode("utf-8"))
             for k in ("attribution", "terms_ref", "robots_decision", "collector_version", "fetch_policy_hash")
@@ -6559,12 +6645,8 @@ class CollectorBundleAdapter:
         for row in rows:
             item_raw_bytes = int((view.manifest_items.get(str(row["id"]).strip()) or {}).get("bytes") or 0)
             max_item_raw_bytes = max(max_item_raw_bytes, item_raw_bytes)
-            metrics_raw = row.get("metrics")
-            metrics_json_bytes = (
-                len(json.dumps(dict(metrics_raw), ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8"))
-                if isinstance(metrics_raw, Mapping)
-                else 0
-            )
+            metrics_json_bytes = len(json.dumps(
+                _component_metrics(row), ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8"))
             title_json_bytes = len(json.dumps(str(row.get("title") or ""), ensure_ascii=False).encode("utf-8"))
             core_row_json_bytes = len(
                 json.dumps(
@@ -6756,8 +6838,12 @@ class CollectorBundleAdapter:
                 and self._save_deferred_components(deferred | {cursor}, reserved=reserved))
 
     def _components_fit(self, added_bytes: int, *, reserved: int = 0) -> bool:
-        return (volume_components_usage(self._raw_root())["total_bytes"] + reserved + added_bytes
-                <= VOLUME_COMPONENTS_MAX_BYTES)
+        try:
+            total = volume_components_usage(self._raw_root())["total_bytes"]
+        except OSError as exc:
+            logger.error("volume components usage cannot be counted: %s", exc)
+            return False
+        return total + reserved + added_bytes <= VOLUME_COMPONENTS_MAX_BYTES
 
     def _save_deferred_components(self, cursors: set[str], *, reserved: int = 0) -> bool:
         if len(cursors) > VOLUME_COMPONENTS_MAX_DEFERRED:
