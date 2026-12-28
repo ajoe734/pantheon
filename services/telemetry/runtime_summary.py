@@ -1678,6 +1678,7 @@ class RuntimeSummaryProjectionStore:
                     _pool_risk_snapshot.ACCOUNT_KEY,
                     _pool_risk_snapshot.POLICY_KEY,
                     _pool_risk_snapshot.POLICY_RESOLVED_DAY_KEY,
+                    _pool_risk_snapshot.POLICY_OBSERVED_AT_KEY,
                     "_currency_by_symbol", "_broker_by_symbol", "_instrument_by_key",
                     "_decision_by_key", "_pending_decision_by_instrument",
                     "last_heartbeat_at", "last_heartbeat_event_id",
@@ -2995,33 +2996,23 @@ class RuntimeSummaryProjectionStore:
             if tenant_id == "tenant-capacity":
                 stats["skipped"] += 1
                 continue
-            ordered_bindings: list[str] = []
-            for raw_bid in (
-                *(snapshot.get("_retired_binding_ids") or []),
-                *(
-                    r.get("_runtime_binding_id")
-                    for r in (snapshot.get(_pool_risk_snapshot.ROWS_KEY) or [])
-                    if isinstance(r, dict)
-                ),
-                current_binding_id,
-            ):
-                if isinstance(raw_bid, str):
-                    bid = raw_bid.strip()
-                    if bid and bid not in ordered_bindings:
-                        ordered_bindings.append(bid)
+            ordered_bindings = _pool_risk_snapshot.known_summary_bindings_ordered(snapshot, pool_id)
             if not _pool_risk_snapshot.needs_ladder_history_backfill(
                 snapshot, required_bindings=ordered_bindings
             ):
                 stats["skipped"] += 1
                 continue
-            binding_ids, lineage_verified = self._resolve_pool_risk_binding_lineage(
-                tenant_id=tenant_id,
-                runtime_id=runtime_id,
-                capital_pool_id=pool_id,
-                current_binding_id=current_binding_id,
-                summary_bindings=ordered_bindings,
-                binding_store=binding_store,
-            )
+            if _pool_risk_snapshot._has_malformed_summary_lineage(snapshot):
+                binding_ids, lineage_verified = list(ordered_bindings), False
+            else:
+                binding_ids, lineage_verified = self._resolve_pool_risk_binding_lineage(
+                    tenant_id=tenant_id,
+                    runtime_id=runtime_id,
+                    capital_pool_id=pool_id,
+                    current_binding_id=current_binding_id,
+                    summary_bindings=ordered_bindings,
+                    binding_store=binding_store,
+                )
             if not (1 <= len(binding_ids) <= _pool_risk_snapshot._MAX_TRACKED_BINDINGS):
                 stats["incomplete"] += 1
                 continue
@@ -3112,7 +3103,13 @@ class RuntimeSummaryProjectionStore:
                 live_binding = str(
                     live.get("binding_id") or live.get("runtime_binding_id") or ""
                 ).strip()
-                effective_verified = verified_complete and (live_binding in binding_ids)
+                live_known = _pool_risk_snapshot._known_summary_bindings(live, live_pool)
+                effective_verified = (
+                    verified_complete
+                    and (live_binding in binding_ids)
+                    and not _pool_risk_snapshot._has_malformed_summary_lineage(live)
+                    and live_known.issubset(set(binding_ids))
+                )
                 if verified_complete and not effective_verified:
                     mode = "retained_only"
                 updated = _clone_json_value(live)
@@ -3121,6 +3118,7 @@ class RuntimeSummaryProjectionStore:
                     replay_events,
                     verified_complete=effective_verified,
                     verified_binding_ids=binding_ids if effective_verified else (),
+                    binding_order=binding_ids,
                 )
                 if not _json_value_equal(live, updated):
                     self._summaries[summary_key] = updated

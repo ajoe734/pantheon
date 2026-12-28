@@ -537,6 +537,15 @@ def _canonical_telemetry_table_dependency() -> dict[str, Any]:
 _MAX_LADDER_INVENTORY_BYTES = 32 * 1024 * 1024
 
 
+def _reject_duplicate_json_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    obj: dict[str, Any] = {}
+    for key, value in pairs:
+        if key in obj:
+            raise ValueError(f"duplicate JSON key: {key!r}")
+        obj[key] = value
+    return obj
+
+
 def _load_pool_risk_ladder_event_inventory():
     """Load an optional read-only independent pre-retention event inventory.
 
@@ -556,45 +565,51 @@ def _load_pool_risk_ladder_event_inventory():
         log.warning("pool risk ladder event inventory exceeds %d bytes", _MAX_LADDER_INVENTORY_BYTES)
         return None
     try:
-        payload = json.loads(raw.decode("utf-8"))
-    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        payload = json.loads(raw.decode("utf-8"), object_pairs_hook=_reject_duplicate_json_keys)
+    except (UnicodeDecodeError, json.JSONDecodeError, ValueError) as exc:
         log.warning("pool risk ladder event inventory invalid JSON: %s", exc)
         return None
-    if not isinstance(payload, dict):
+    try:
+        if not isinstance(payload, dict):
+            return None
+        entries = payload.get("inventories")
+        if not isinstance(entries, list):
+            return None
+        indexed: dict[tuple[str, str, str], tuple[set[str], dict[str, str]]] = {}
+        for entry in entries:
+            if not isinstance(entry, dict):
+                return None
+            tenant_id = entry.get("tenant_id")
+            runtime_id = entry.get("runtime_id")
+            capital_pool_id = entry.get("capital_pool_id")
+            binding_ids = entry.get("binding_ids")
+            expected = entry.get("expected_event_bindings")
+            if (
+                not all(isinstance(v, str) and v and v.strip() == v for v in (tenant_id, runtime_id, capital_pool_id))
+                or tenant_id == "tenant-capacity"
+                or not isinstance(binding_ids, list)
+                or not (1 <= len(binding_ids) <= 64)
+                or not all(isinstance(b, str) and b and b.strip() == b for b in binding_ids)
+                or len(set(binding_ids)) != len(binding_ids)
+                or not isinstance(expected, dict)
+                or not (1 <= len(expected) <= 5000)
+            ):
+                return None
+            binding_set = set(binding_ids)
+            if not all(
+                isinstance(eid, str) and eid and eid.strip() == eid and isinstance(bid, str) and bid in binding_set
+                for eid, bid in expected.items()
+            ):
+                return None
+            if set(expected.values()) != binding_set:
+                return None
+            scope = (tenant_id, runtime_id, capital_pool_id)
+            if scope in indexed:
+                return None
+            indexed[scope] = (binding_set, dict(expected))
+    except (TypeError, ValueError) as exc:
+        log.warning("pool risk ladder event inventory invalid structure: %s", exc)
         return None
-    entries = payload.get("inventories")
-    if not isinstance(entries, list):
-        return None
-    indexed: dict[tuple[str, str, str], tuple[set[str], dict[str, str]]] = {}
-    for entry in entries:
-        if not isinstance(entry, dict):
-            return None
-        tenant_id = entry.get("tenant_id")
-        runtime_id = entry.get("runtime_id")
-        capital_pool_id = entry.get("capital_pool_id")
-        binding_ids = entry.get("binding_ids")
-        expected = entry.get("expected_event_bindings")
-        if (
-            not all(isinstance(v, str) and v and v.strip() == v for v in (tenant_id, runtime_id, capital_pool_id))
-            or tenant_id == "tenant-capacity"
-            or not isinstance(binding_ids, list)
-            or not (1 <= len(binding_ids) <= 64)
-            or not all(isinstance(b, str) and b and b.strip() == b for b in binding_ids)
-            or len(set(binding_ids)) != len(binding_ids)
-            or not isinstance(expected, dict)
-            or not (1 <= len(expected) <= 5000)
-        ):
-            return None
-        binding_set = set(binding_ids)
-        if (
-            any(not isinstance(eid, str) or not eid.strip() or bid not in binding_set for eid, bid in expected.items())
-            or set(expected.values()) != binding_set
-        ):
-            return None
-        scope = (tenant_id, runtime_id, capital_pool_id)
-        if scope in indexed:
-            return None
-        indexed[scope] = (binding_set, dict(expected))
 
     def _lookup(
         *,

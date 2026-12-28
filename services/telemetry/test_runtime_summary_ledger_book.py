@@ -524,10 +524,12 @@ class ServedRowsEqualThePublishedBook(unittest.TestCase):
         }
         raw_first = store.project_event(first_ev)
         self.assertEqual(raw_first[prs.POLICY_RESOLVED_DAY_KEY], "2026-12-08")
+        self.assertEqual(raw_first[prs.POLICY_OBSERVED_AT_KEY], "2026-12-08T04:00:00Z")
         self.assertEqual(raw_first[prs.LADDER_EVIDENCE_KEY][pool_id]["first_ladder_day"], "2026-12-08")
         served_first = store.get(self.base["runtime_id"], tenant_id=self.base["tenant_id"])
         self.assertNotIn(prs.LADDER_EVIDENCE_KEY, served_first)
         self.assertNotIn(prs.POLICY_RESOLVED_DAY_KEY, served_first)
+        self.assertNotIn(prs.POLICY_OBSERVED_AT_KEY, served_first)
 
         # Second event writes a delta record; verify delta replay before full compaction.
         second_ev = {
@@ -547,11 +549,13 @@ class ServedRowsEqualThePublishedBook(unittest.TestCase):
         raw_delta = delta_reloaded._summaries[key_of(delta_reloaded)]
         self.assertEqual(raw_delta[prs.LADDER_EVIDENCE_KEY][pool_id]["first_ladder_day"], "2026-12-08")
         self.assertEqual(raw_delta[prs.POLICY_RESOLVED_DAY_KEY], "2026-12-08")
+        self.assertEqual(raw_delta[prs.POLICY_OBSERVED_AT_KEY], "2026-12-08T06:00:00Z")
 
         store.close()
         reloaded = RuntimeSummaryProjectionStore(str(store_path))
 
-        # Forward rollover clears POLICY_KEY and POLICY_RESOLVED_DAY_KEY but preserves LADDER_EVIDENCE_KEY.
+        # Forward rollover clears POLICY_KEY, POLICY_RESOLVED_DAY_KEY, and POLICY_OBSERVED_AT_KEY
+        # while preserving LADDER_EVIDENCE_KEY.
         roll_ev = {
             **heartbeat(
                 facts(3, binding_lineage=("old", "new")),
@@ -564,8 +568,12 @@ class ServedRowsEqualThePublishedBook(unittest.TestCase):
         raw_after = reloaded.project_event(roll_ev)
         self.assertNotIn(prs.POLICY_KEY, raw_after)
         self.assertNotIn(prs.POLICY_RESOLVED_DAY_KEY, raw_after)
+        self.assertNotIn(prs.POLICY_OBSERVED_AT_KEY, raw_after)
         self.assertEqual(raw_after[prs.LADDER_EVIDENCE_KEY][pool_id]["first_ladder_day"], "2026-12-08")
         self.assertEqual(raw_after[prs.LADDER_EVIDENCE_KEY][pool_id]["tracked_bindings"], ["new", "old"])
+        self.assertTrue(prs.needs_ladder_history_backfill(
+            {**raw_after, "paper_account_lineage_binding_ids": ["untracked-predecessor", "old", "new"]}
+        ))
 
 
 if __name__ == "__main__":
