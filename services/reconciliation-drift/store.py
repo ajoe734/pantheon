@@ -4,8 +4,10 @@ import contextlib
 import fcntl
 import hashlib
 import json
+import logging
 import math
 import os
+import stat
 import tempfile
 import time
 import uuid
@@ -15,10 +17,17 @@ from typing import Any, Dict, Iterable, List, Mapping, Optional
 
 from services.foundation.postgres_json_store import PostgresJsonOwnerStore
 from services.foundation.reliable_delivery import (
+    ORPHAN_STALE_TEMP_MIN_AGE_SECONDS,
+    _is_stale_temp_candidate,
     atomic_temp_path,
+    inspect_json_object_file,
+    json_values_equal,
     sweep_locked_stale_temp_siblings,
     sweep_stale_temp_siblings,
+    verify_json_object_entries,
 )
+
+_LOG = logging.getLogger(__name__)
 
 
 _JSON_WHITESPACE = " \t\r\n"
@@ -94,7 +103,7 @@ def evaluation_in_window(
 class ReconciliationDriftStore:
     backend: str = "json"
 
-    def __init__(self, data_dir: str | Path) -> None:
+    def __init__(self, data_dir: str | Path, *, _sweep_on_init: bool = True) -> None:
         self.data_dir = Path(data_dir)
         self.data_dir.mkdir(parents=True, exist_ok=True)
         self.evaluations_path = self.data_dir / "drift_evaluations.json"
@@ -103,12 +112,18 @@ class ReconciliationDriftStore:
         self.drift_reports_path = self.data_dir / "drift_reports.json"
         self.work_claims_path = self.data_dir / "work_claims.json"
         self.worker_states_path = self.data_dir / "worker_states.json"
-        try:
-            self.sweep_stale_temps()
-        except OSError:
-            pass
+        if _sweep_on_init:
+            try:
+                self.sweep_stale_temps()
+            except OSError:
+                pass
 
-    def sweep_stale_temps(self) -> List[Path]:
+    def sweep_stale_temps(
+        self,
+        *,
+        min_age_seconds: float = ORPHAN_STALE_TEMP_MIN_AGE_SECONDS,
+        now_ns: Optional[int] = None,
+    ) -> List[Path]:
         """Remove stale temp siblings for all reconciliation JSON stores under lock."""
         removed: List[Path] = []
         for path in (
@@ -124,6 +139,9 @@ class ReconciliationDriftStore:
                     path,
                     lock_path=path.parent / f".{path.name}.lock",
                     keep_newer=True,
+                    reclaim_corrupt_older_than_seconds=min_age_seconds,
+                    allow_concatenated_objects=True,
+                    now_ns=now_ns,
                 )
             )
         return removed
@@ -281,7 +299,12 @@ class ReconciliationDriftStore:
         swept = self.__dict__.setdefault("_swept_temp_paths", set())
         if path not in swept:
             swept.add(path)
-            sweep_stale_temp_siblings(path, keep_newer=True)
+            sweep_stale_temp_siblings(
+                path,
+                keep_newer=True,
+                reclaim_corrupt_older_than_seconds=ORPHAN_STALE_TEMP_MIN_AGE_SECONDS,
+                allow_concatenated_objects=True,
+            )
         tmp_name = ""
         try:
             # A retained newer sibling may hold recovery data. Do not truncate
@@ -293,7 +316,12 @@ class ReconciliationDriftStore:
                 candidate = path.with_name(f".{path.name}.tmp")
                 fd = os.open(candidate, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o666)
             tmp_name = str(candidate)
-            with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            try:
+                handle = os.fdopen(fd, "w", encoding="utf-8")
+            except BaseException:
+                os.close(fd)
+                raise
+            with handle:
                 if path == self.work_claims_path:
                     json.dump(payload, handle, separators=(",", ":"), allow_nan=False)
                 else:
@@ -1412,7 +1440,7 @@ class PostgresReconciliationDriftStore(ReconciliationDriftStore):
         worker_states_table: str = "reconciliation_drift.worker_states",
         bootstrap: bool = True,
     ) -> None:
-        super().__init__(data_dir)
+        super().__init__(data_dir, _sweep_on_init=False)
         self._evaluation_records = PostgresJsonOwnerStore(
             dsn=dsn,
             table=evaluations_table,
@@ -1450,6 +1478,235 @@ class PostgresReconciliationDriftStore(ReconciliationDriftStore):
             owner_service="reconciliation-drift-svc",
             bootstrap=bootstrap,
         )
+        try:
+            self.sweep_stale_temps()
+        except OSError:
+            pass
+
+    def sweep_stale_temps(
+        self,
+        *,
+        min_age_seconds: float = ORPHAN_STALE_TEMP_MIN_AGE_SECONDS,
+        now_ns: Optional[int] = None,
+    ) -> List[Path]:
+        """Reclaim >min_age legacy JSON temp files only when corrupt or content-verified in Postgres."""
+        if not hasattr(self, "_worker_state_records"):
+            return []
+        return self._sweep_legacy_temps_verified_in_postgres(
+            min_age_seconds=min_age_seconds,
+            now_ns=now_ns,
+        )
+
+    def _sweep_legacy_temps_verified_in_postgres(
+        self,
+        *,
+        min_age_seconds: float = ORPHAN_STALE_TEMP_MIN_AGE_SECONDS,
+        now_ns: Optional[int] = None,
+    ) -> List[Path]:
+        """Reclaim >min_age legacy JSON temp files proven corrupt or 100% present in Postgres."""
+        pairs = (
+            (self.evaluations_path, self._evaluation_records),
+            (self.alerts_path, self._alert_records),
+            (self.reconciliation_records_path, self._reconciliation_records),
+            (self.drift_reports_path, self._drift_reports),
+            (self.work_claims_path, self._work_claim_records),
+            (self.worker_states_path, self._worker_state_records),
+        )
+        try:
+            entries = list(os.scandir(self.data_dir))
+        except OSError:
+            return []
+        effective_now_ns = time.time_ns() if now_ns is None else int(now_ns)
+        min_age_ns = int(float(min_age_seconds) * 1_000_000_000)
+        removed: List[Path] = []
+        open_flags = (
+            os.O_CREAT
+            | os.O_RDWR
+            | getattr(os, "O_NOFOLLOW", 0)
+            | getattr(os, "O_NONBLOCK", 0)
+        )
+
+        for path, owner_store in pairs:
+            candidates = []
+            for entry in entries:
+                if not _is_stale_temp_candidate(path.name, entry.name):
+                    continue
+                try:
+                    if not entry.is_file(follow_symlinks=False):
+                        continue
+                    info = entry.stat(follow_symlinks=False)
+                except OSError:
+                    continue
+                if not stat.S_ISREG(info.st_mode):
+                    continue
+                if (effective_now_ns - info.st_mtime_ns) <= min_age_ns:
+                    continue
+                candidates.append(Path(entry.path))
+            if not candidates:
+                continue
+
+            lock_path = path.parent / f".{path.name}.lock"
+            try:
+                lock_fd = os.open(lock_path, open_flags, 0o600)
+            except OSError:
+                continue
+            try:
+                try:
+                    if not stat.S_ISREG(os.fstat(lock_fd).st_mode):
+                        continue
+                    fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                except OSError:
+                    continue
+                try:
+                    for candidate in candidates:
+                        try:
+                            info = os.lstat(candidate)
+                        except OSError:
+                            continue
+                        if not stat.S_ISREG(info.st_mode):
+                            continue
+                        if (effective_now_ns - info.st_mtime_ns) <= min_age_ns:
+                            continue
+                        inspection = inspect_json_object_file(
+                            candidate,
+                            collect_top_level_keys=False,
+                            require_object_values=True,
+                            allow_concatenated_objects=True,
+                        )
+                        status = inspection["status"]
+                        if status == "invalid":
+                            reason = "corrupt"
+                            verified_count = 0
+                        elif status == "valid" and inspection["all_values_objects"]:
+                            verify_status, verified_count = (
+                                self._verify_legacy_temp_in_owner_store(
+                                    candidate,
+                                    info,
+                                    owner_store,
+                                    allow_concatenated_objects=(
+                                        inspection["document_count"] > 1
+                                    ),
+                                )
+                            )
+                            if verify_status != "verified":
+                                _LOG.warning(
+                                    "kept legacy temp file %s (%d bytes): Postgres content verification %s (%d verified before stop)",
+                                    candidate,
+                                    info.st_size,
+                                    verify_status,
+                                    verified_count,
+                                )
+                                continue
+                            reason = "verified_in_postgres"
+                        else:
+                            continue
+                        try:
+                            current = os.lstat(candidate)
+                            if (
+                                stat.S_ISREG(current.st_mode)
+                                and current.st_dev == info.st_dev
+                                and current.st_ino == info.st_ino
+                                and current.st_mtime_ns == info.st_mtime_ns
+                                and current.st_size == info.st_size
+                            ):
+                                os.unlink(candidate)
+                                removed.append(candidate)
+                                _LOG.warning(
+                                    "removed legacy temp file (%s, %d verified keys) for %s: %s (%d bytes)",
+                                    reason,
+                                    verified_count,
+                                    path,
+                                    candidate,
+                                    info.st_size,
+                                )
+                        except OSError:
+                            continue
+                finally:
+                    with contextlib.suppress(OSError):
+                        fcntl.flock(lock_fd, fcntl.LOCK_UN)
+            finally:
+                os.close(lock_fd)
+        return removed
+
+    @staticmethod
+    def _verify_legacy_temp_in_owner_store(
+        candidate: Path,
+        info: os.stat_result,
+        owner_store: Any,
+        *,
+        allow_concatenated_objects: bool = False,
+    ) -> tuple[str, int]:
+        """Verify every record in ``candidate`` is content-equal in ``owner_store``."""
+
+        def _decode_row_payload(raw_payload: Any) -> Optional[Dict[str, Any]]:
+            decoder = getattr(owner_store, "_decode_payload", None)
+            if callable(decoder):
+                decoded = decoder(raw_payload)
+                return decoded if isinstance(decoded, dict) else None
+            if isinstance(raw_payload, str):
+                parsed = json.loads(raw_payload)
+                return parsed if isinstance(parsed, dict) else None
+            return raw_payload if isinstance(raw_payload, dict) else None
+
+        def _verify_batch(batch: list[tuple[str, dict[str, Any]]]) -> bool:
+            if not batch:
+                return True
+            if hasattr(owner_store, "_use_conn"):
+                batch_keys = [key for key, _ in batch]
+                found: Dict[str, Dict[str, Any]] = {}
+                with owner_store._use_conn(None) as conn:
+                    rows = conn.execute(
+                        f"SELECT record_id, payload FROM {owner_store.table} WHERE record_id = ANY(%s)",
+                        (batch_keys,),
+                    ).fetchall()
+                for row in rows:
+                    if isinstance(row, tuple):
+                        if len(row) < 2:
+                            return False
+                        record_id, raw_payload = row[0], row[1]
+                    elif isinstance(row, dict):
+                        record_id, raw_payload = row.get("record_id"), row.get("payload")
+                    else:
+                        return False
+                    if record_id is None:
+                        return False
+                    decoded = _decode_row_payload(raw_payload)
+                    if not isinstance(decoded, dict):
+                        return False
+                    found[str(record_id)] = decoded
+                for key, expected_payload in batch:
+                    actual_payload = found.get(key)
+                    if actual_payload is None or not json_values_equal(
+                        expected_payload, actual_payload
+                    ):
+                        return False
+                return True
+            if hasattr(owner_store, "get"):
+                for key, expected_payload in batch:
+                    actual_payload = owner_store.get(key)
+                    if not isinstance(actual_payload, dict) or not json_values_equal(
+                        expected_payload, actual_payload
+                    ):
+                        return False
+                return True
+            return False
+
+        try:
+            return verify_json_object_entries(
+                candidate,
+                _verify_batch,
+                expected_stat=info,
+                allow_concatenated_objects=allow_concatenated_objects,
+            )
+        except Exception as exc:
+            _LOG.warning(
+                "Postgres legacy temp content verification error for %s: %s: %s",
+                candidate,
+                type(exc).__name__,
+                exc,
+            )
+            return ("error", 0)
+
 
     def _get_owner_record(
         self,

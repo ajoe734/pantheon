@@ -489,6 +489,8 @@ class TestPaperFleetReconcilerEnvBuilder(unittest.TestCase):
                 books.write_text("{}")
                 tmp = state.with_name(f"{state.name}.{uuid.uuid4().hex}.tmp")
                 tmp.write_text("orphan")
+                old_ns = time.time_ns() - 48 * 3600 * 10**9
+                os.utime(tmp, ns=(old_ns, old_ns))
                 return [state, outbox, books, tmp]
 
             retired = files("retired-clean")
@@ -525,6 +527,1971 @@ class TestPaperFleetReconcilerEnvBuilder(unittest.TestCase):
                 [],
             )
             self.assertTrue(all(p.exists() for p in again))
+
+    def test_retired_cleanup_preserves_recent_pending_and_unverifiable_temps(self) -> None:
+        from paper_fleet_reconciler import PaperFleetReconciler, _binding_state_filename
+
+        now_ns = time.time_ns()
+        recent_ns = now_ns - 3600 * 10**9
+        old_ns = now_ns - 48 * 3600 * 10**9
+
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            recon = PaperFleetReconciler(
+                performance_state_root=str(root), poll_interval_seconds=999
+            )
+
+            # 1. Retired binding with 1h recent corrupt temp -> temp AND real files kept
+            s1 = root / _binding_state_filename("retired-recent")
+            o1 = s1.with_name(s1.name + ".lifecycle-outbox.json")
+            s1.write_text(json.dumps({"pending_fill_publications": []}))
+            o1.write_text(json.dumps({"pending": []}))
+            t1 = s1.with_name(f"{o1.name}.{uuid.uuid4().hex}.tmp")
+            t1.write_text("{partial")
+            os.utime(t1, ns=(recent_ns, recent_ns))
+
+            # 2. Retired binding with 48h valid state temp containing unsent data -> kept
+            s2 = root / _binding_state_filename("retired-state-pending")
+            o2 = s2.with_name(s2.name + ".lifecycle-outbox.json")
+            s2.write_text(json.dumps({"pending_fill_publications": []}))
+            o2.write_text(json.dumps({"pending": []}))
+            t2 = s2.with_name(f"{s2.name}.{uuid.uuid4().hex}.tmp")
+            t2.write_text(json.dumps({"pending_fill_publications": [{"fill_id": "f1"}]}))
+            os.utime(t2, ns=(old_ns, old_ns))
+
+            # 3. Retired binding with 48h unknown-schema outbox temp -> kept
+            s3 = root / _binding_state_filename("retired-unknown")
+            o3 = s3.with_name(s3.name + ".lifecycle-outbox.json")
+            s3.write_text(json.dumps({"pending_fill_publications": []}))
+            o3.write_text(json.dumps({"pending": []}))
+            t3 = s3.with_name(f"{o3.name}.{uuid.uuid4().hex}.tmp")
+            t3.write_text(json.dumps({"unknown": 1}))
+            os.utime(t3, ns=(old_ns, old_ns))
+
+            excluded = [
+                _make_binding("retired-recent", status="retired"),
+                _make_binding("retired-state-pending", status="retired"),
+                _make_binding("retired-unknown", status="retired"),
+            ]
+            # Adopt retired-state-pending so state is included in cleanup targets.
+            from paper_fleet_reconciler import paper_account_identity, paper_account_state_filename
+
+            account_path = root / paper_account_state_filename(excluded[1])
+            account_path.write_text(json.dumps({
+                "schema_version": "paper_performance_ledger.v1",
+                "paper_account": paper_account_identity(excluded[1]),
+                "binding_lineage": ["retired-state-pending"],
+            }))
+
+            removed = recon._cleanup_retired_state_files(
+                excluded, desired_ids=set(), active_ids=set()
+            )
+            self.assertEqual(removed, [])
+            for p in (s1, o1, t1, s2, o2, t2, s3, o3, t3):
+                self.assertTrue(p.exists(), p)
+
+    def test_reconcile_once_preserves_admitted_pending_outbox_temps_and_reclaims_safe_old_temps(self) -> None:
+        from paper_fleet_reconciler import PaperFleetReconciler, _binding_state_filename
+        from services.execution.lean_runtime.paper_runtime import LifecycleTelemetryOutbox
+        from services.trade_journey.correlation_envelope import mint_trade_envelope
+
+        now_ns = time.time_ns()
+        recent_ns = now_ns - 3600 * 10**9
+        old_ns = now_ns - 48 * 3600 * 10**9
+
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            seed_outbox_path = root / "seed-lifecycle-outbox.json"
+            outbox = LifecycleTelemetryOutbox(seed_outbox_path)
+            env = mint_trade_envelope(
+                {"tenant_id": "default", "environment": "paper"},
+                producer="paper_runtime",
+                now="2026-12-25T00:00:00Z",
+            )
+            payload = {
+                "event_id": env["event_id"],
+                "aggregate_type": "trade_journey",
+                "aggregate_id": env["journey_id"],
+                "sequence_no": 1,
+                "causal_parent_id": env["causation_event_id"],
+                "correlation_envelope": env,
+            }
+            checkpoint = {
+                "sequence_no": 1,
+                "event_id": env["event_id"],
+                "correlation_envelope": env,
+            }
+            outbox.admit(payload=payload, journey_id=env["journey_id"], checkpoint=checkpoint)
+            pending_bytes = seed_outbox_path.read_bytes()
+            seed_outbox_path.unlink()
+
+            # Scenario A: retired binding with ABSENT real outbox, 1h & 48h pending=1 temps
+            retired_id = "retired-admitted-pending"
+            retired_base = _binding_state_filename(retired_id)
+            retired_outbox_name = f"{retired_base}.lifecycle-outbox.json"
+            ret_recent_pending = root / f"{retired_outbox_name}.{uuid.uuid4().hex}.tmp"
+            ret_recent_pending.write_bytes(pending_bytes)
+            os.utime(ret_recent_pending, ns=(recent_ns, recent_ns))
+            ret_old_pending = root / f"{retired_outbox_name}.{uuid.uuid4().hex}.tmp"
+            ret_old_pending.write_bytes(pending_bytes)
+            os.utime(ret_old_pending, ns=(old_ns, old_ns))
+
+            # Scenario B: inactive binding with NEWER empty real outbox, 1h & 48h pending=1 temps
+            inactive_id = "inactive-newer-real"
+            inactive_base = _binding_state_filename(inactive_id)
+            inactive_outbox = root / f"{inactive_base}.lifecycle-outbox.json"
+            inactive_outbox.write_text(
+                json.dumps({"schema_version": "paper_lifecycle_telemetry_outbox.v1", "pending": []})
+            )
+            os.utime(inactive_outbox, ns=(now_ns, now_ns))
+            ina_recent_pending = root / f"{inactive_outbox.name}.{uuid.uuid4().hex}.tmp"
+            ina_recent_pending.write_bytes(pending_bytes)
+            os.utime(ina_recent_pending, ns=(recent_ns, recent_ns))
+            ina_old_pending = root / f"{inactive_outbox.name}.{uuid.uuid4().hex}.tmp"
+            ina_old_pending.write_bytes(pending_bytes)
+            os.utime(ina_old_pending, ns=(old_ns, old_ns))
+
+            # Extra safety checks in same reconcile_once:
+            # 1h corrupt temp (older than newer real file) -> KEPT
+            ina_recent_corrupt = root / f"{inactive_outbox.name}.{uuid.uuid4().hex}.tmp"
+            ina_recent_corrupt.write_text("{corrupt")
+            os.utime(ina_recent_corrupt, ns=(recent_ns, recent_ns))
+            # 48h valid unknown-schema temp -> KEPT
+            ina_old_unknown = root / f"{inactive_outbox.name}.{uuid.uuid4().hex}.tmp"
+            ina_old_unknown.write_text(json.dumps({"unverifiable": True}))
+            os.utime(ina_old_unknown, ns=(old_ns, old_ns))
+            # 48h corrupt temp & 48h valid empty-pending temp -> BOTH REMOVED
+            ina_old_corrupt = root / f"{inactive_outbox.name}.{uuid.uuid4().hex}.tmp"
+            ina_old_corrupt.write_text("{truncated")
+            os.utime(ina_old_corrupt, ns=(old_ns, old_ns))
+            ina_old_empty = root / f"{inactive_outbox.name}.{uuid.uuid4().hex}.tmp"
+            ina_old_empty.write_text(
+                json.dumps({"schema_version": "paper_lifecycle_telemetry_outbox.v1", "pending": []})
+            )
+            os.utime(ina_old_empty, ns=(old_ns, old_ns))
+
+            retired_binding = _make_binding(retired_id, status="retired")
+
+            class _FullFleetReconciler(PaperFleetReconciler):
+                def _fetch_fleet_state(inner_self):
+                    return ([], {retired_id}, [retired_binding])
+
+                def _fetch_runtime_summaries(inner_self):
+                    return []
+
+            recon = _FullFleetReconciler(
+                performance_state_root=str(root),
+                poll_interval_seconds=999,
+                leader_store=_unit_leader_store(),
+            )
+            recon.reconcile_once()
+
+            for keep in (
+                ret_recent_pending,
+                ret_old_pending,
+                inactive_outbox,
+                ina_recent_pending,
+                ina_old_pending,
+                ina_recent_corrupt,
+                ina_old_unknown,
+            ):
+                self.assertTrue(keep.exists(), keep)
+            self.assertFalse(ina_old_corrupt.exists())
+            self.assertFalse(ina_old_empty.exists())
+
+    def test_reconcile_once_caches_unchanged_kept_retired_outbox_temp_and_detects_mutations(self) -> None:
+        import paper_fleet_reconciler as pfr_mod
+        from paper_fleet_reconciler import (
+            PaperFleetReconciler,
+            _binding_state_filename,
+            paper_account_identity,
+            paper_account_state_filename,
+        )
+        from services.execution.lean_runtime.paper_runtime import LifecycleTelemetryOutbox
+        from services.trade_journey.correlation_envelope import mint_trade_envelope
+
+        now_ns = time.time_ns()
+        old_ns = now_ns - 48 * 3600 * 10**9
+
+        def _make_pending_bytes(note: str) -> bytes:
+            with tempfile.TemporaryDirectory() as sd:
+                seed_path = Path(sd) / "seed-lifecycle-outbox.json"
+                outbox = LifecycleTelemetryOutbox(seed_path)
+                env = mint_trade_envelope(
+                    {"tenant_id": "default", "environment": "paper"},
+                    producer="paper_runtime",
+                    now="2026-12-25T00:00:00Z",
+                )
+                payload = {
+                    "event_id": env["event_id"],
+                    "aggregate_type": "trade_journey",
+                    "aggregate_id": env["journey_id"],
+                    "sequence_no": 1,
+                    "causal_parent_id": env["causation_event_id"],
+                    "correlation_envelope": env,
+                    "note": note,
+                }
+                checkpoint = {
+                    "sequence_no": 1,
+                    "event_id": env["event_id"],
+                    "correlation_envelope": env,
+                }
+                outbox.admit(payload=payload, journey_id=env["journey_id"], checkpoint=checkpoint)
+                return seed_path.read_bytes()
+
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            retired_id = "retired-cache-check"
+            retired_base = _binding_state_filename(retired_id)
+            real_state = root / retired_base
+            real_state.write_text(json.dumps({"pending_fill_publications": []}))
+            real_outbox = root / f"{retired_base}.lifecycle-outbox.json"
+            real_outbox.write_text(
+                json.dumps({"schema_version": "paper_lifecycle_telemetry_outbox.v1", "pending": []})
+            )
+            ret_tmp = root / f"{real_outbox.name}.{uuid.uuid4().hex}.tmp"
+            ret_tmp.write_bytes(_make_pending_bytes("v1"))
+            os.utime(ret_tmp, ns=(old_ns, old_ns))
+
+            # Non-outbox retired state temp differing from adopted real state
+            state_tmp = root / f"{real_state.name}.{uuid.uuid4().hex}.tmp"
+            state_tmp.write_text(json.dumps({"pending_fill_publications": [], "rev": 2}))
+            os.utime(state_tmp, ns=(old_ns, old_ns))
+
+            retired_binding = _make_binding(retired_id, status="retired")
+            account_path = root / paper_account_state_filename(retired_binding)
+            account_path.write_text(json.dumps({
+                "schema_version": "paper_performance_ledger.v1",
+                "paper_account": paper_account_identity(retired_binding),
+                "binding_lineage": [retired_id],
+            }))
+            leader_store = _unit_leader_store()
+
+            class _FullFleetReconciler(PaperFleetReconciler):
+                def _fetch_fleet_state(inner_self):
+                    return ([], {retired_id}, [retired_binding])
+
+                def _fetch_runtime_summaries(inner_self):
+                    return []
+
+            recon = _FullFleetReconciler(
+                performance_state_root=str(root),
+                poll_interval_seconds=999,
+                leader_store=leader_store,
+            )
+
+            real_inspect = pfr_mod.inspect_json_object_file
+            real_classify = pfr_mod.classify_json_object_file
+            inspect_calls: List[str] = []
+            classify_calls: List[str] = []
+
+            def _counting_inspect(path, *args, **kwargs):
+                inspect_calls.append(str(path))
+                return real_inspect(path, *args, **kwargs)
+
+            def _counting_classify(path, *args, **kwargs):
+                classify_calls.append(str(path))
+                return real_classify(path, *args, **kwargs)
+
+            with patch.object(pfr_mod, "inspect_json_object_file", side_effect=_counting_inspect), \
+                 patch.object(pfr_mod, "classify_json_object_file", side_effect=_counting_classify):
+                # Rounds 1-3 at fixed fence=1: inspect once, classify once, keep files
+                cumulative_inspect: List[int] = []
+                cumulative_classify: List[int] = []
+                for _ in range(3):
+                    recon.reconcile_once()
+                    cumulative_inspect.append(len(inspect_calls))
+                    cumulative_classify.append(len(classify_calls))
+                    self.assertTrue(ret_tmp.exists())
+                    self.assertTrue(real_outbox.exists())
+                    self.assertTrue(state_tmp.exists())
+                    self.assertTrue(real_state.exists())
+                self.assertEqual(recon._fence_token, 1)
+                self.assertEqual(cumulative_inspect, [1, 1, 1])
+                self.assertEqual(cumulative_classify, [1, 1, 1])
+
+                # Rounds 4-5: mutate outbox temp to a different pending payload -> re-inspect once, still kept
+                ret_tmp.write_bytes(_make_pending_bytes("v2-longer-payload"))
+                os.utime(ret_tmp, ns=(old_ns, old_ns))
+                recon.reconcile_once()
+                self.assertEqual(len(inspect_calls), 2)
+                self.assertTrue(ret_tmp.exists())
+                recon.reconcile_once()
+                self.assertEqual(len(inspect_calls), 2)
+                self.assertEqual(len(classify_calls), 1)
+                self.assertTrue(ret_tmp.exists())
+
+                # Leadership epoch advance (fence 1 -> 2) triggers one fresh inspection
+                self.assertTrue(leader_store.release(recon._reconciler_id, recon._fence_token))
+                recon.reconcile_once()
+                self.assertEqual(recon._fence_token, 2)
+                self.assertEqual(len(inspect_calls), 3)
+                self.assertEqual(len(classify_calls), 2)
+                recon.reconcile_once()
+                self.assertEqual(len(inspect_calls), 3)
+                self.assertEqual(len(classify_calls), 2)
+
+                # Non-outbox target changes to match state_tmp -> re-evaluated and removed
+                real_state.write_text(json.dumps({"pending_fill_publications": [], "rev": 2}))
+                recon.reconcile_once()
+                self.assertEqual(len(classify_calls), 3)
+                self.assertFalse(state_tmp.exists())
+                self.assertTrue(ret_tmp.exists())
+                self.assertTrue(real_state.exists())
+
+                # Mutate outbox temp to valid empty-pending -> re-inspected, removed, cache cleared
+                ret_tmp.write_text(
+                    json.dumps({"schema_version": "paper_lifecycle_telemetry_outbox.v1", "pending": []})
+                )
+                os.utime(ret_tmp, ns=(old_ns, old_ns))
+                recon.reconcile_once()
+                self.assertEqual(len(inspect_calls), 4)
+                self.assertFalse(ret_tmp.exists())
+                self.assertNotIn(str(ret_tmp), recon._kept_retired_temp_cache)
+
+    def test_inactive_sweep_preserves_orphan_outbox_with_duplicate_top_level_chains_or_excess_keys(
+        self,
+    ) -> None:
+        from paper_fleet_reconciler import PaperFleetReconciler, _binding_state_filename
+
+        now_ns = time.time_ns()
+        old_ns = now_ns - 48 * 3600 * 10**9
+
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            recon = PaperFleetReconciler(
+                performance_state_root=str(root),
+                poll_interval_seconds=999,
+            )
+
+            dup_before = root / f"{_binding_state_filename('dup-before')}.lifecycle-outbox.json.{uuid.uuid4().hex}.tmp"
+            dup_before.write_text(
+                '{"schema_version":"paper_lifecycle_telemetry_outbox.v1",'
+                '"chains":{"j1":{"event_id":"e1"}},"chains":{},"pending":[]}',
+                encoding="utf-8",
+            )
+            os.utime(dup_before, ns=(old_ns, old_ns))
+
+            dup_after = root / f"{_binding_state_filename('dup-after')}.lifecycle-outbox.json.{uuid.uuid4().hex}.tmp"
+            dup_after.write_text(
+                '{"schema_version":"paper_lifecycle_telemetry_outbox.v1",'
+                '"pending":[],"chains":{"j1":{"event_id":"e1"}},"chains":{}}',
+                encoding="utf-8",
+            )
+            os.utime(dup_after, ns=(old_ns, old_ns))
+
+            excess_keys = root / f"{_binding_state_filename('excess-keys')}.lifecycle-outbox.json.{uuid.uuid4().hex}.tmp"
+            extra = ",".join(f'"k{i}":0' for i in range(1030))
+            excess_keys.write_text(
+                f'{{"schema_version":"paper_lifecycle_telemetry_outbox.v1","pending":[],{extra}}}',
+                encoding="utf-8",
+            )
+            os.utime(excess_keys, ns=(old_ns, old_ns))
+
+            clean_empty = root / f"{_binding_state_filename('clean-empty')}.lifecycle-outbox.json.{uuid.uuid4().hex}.tmp"
+            clean_empty.write_text(
+                json.dumps(
+                    {
+                        "schema_version": "paper_lifecycle_telemetry_outbox.v1",
+                        "next_admission_no": 1,
+                        "chains": {},
+                        "pending": [],
+                    }
+                ),
+                encoding="utf-8",
+            )
+            os.utime(clean_empty, ns=(old_ns, old_ns))
+
+            removed = recon._sweep_inactive_binding_stale_temps(
+                desired_bindings={},
+                active_ids=set(),
+                now_ns=now_ns,
+            )
+            self.assertEqual(removed, [clean_empty])
+            self.assertFalse(clean_empty.exists())
+            self.assertTrue(dup_before.exists())
+            self.assertTrue(dup_after.exists())
+            self.assertTrue(excess_keys.exists())
+
+    def test_reconcile_once_handles_surrogate_pair_and_lone_surrogate_retired_outbox_temps(
+        self,
+    ) -> None:
+        from paper_fleet_reconciler import PaperFleetReconciler, _binding_state_filename
+
+        now_ns = time.time_ns()
+        old_ns = now_ns - 48 * 3600 * 10**9
+
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            store = _unit_leader_store()
+
+            # Exact Codex P2 repro: json.dumps emits \ud83d\ude80 for rocket emoji key.
+            unknown_pair = root / f"{_binding_state_filename('aaa-unknown-pair')}.lifecycle-outbox.json.{uuid.uuid4().hex}.tmp"
+            unknown_pair.write_text(
+                json.dumps(
+                    {
+                        "schema_version": "unknown",
+                        "pending": [{"id": "p1"}],
+                        "🚀": 1,
+                    },
+                    ensure_ascii=True,
+                ),
+                encoding="utf-8",
+            )
+            os.utime(unknown_pair, ns=(old_ns, old_ns))
+
+            dup_pair = root / f"{_binding_state_filename('bbb-dup-pair')}.lifecycle-outbox.json.{uuid.uuid4().hex}.tmp"
+            dup_pair.write_text(
+                '{"schema_version":"paper_lifecycle_telemetry_outbox.v1",'
+                '"pending":[],"🚀":1,"\\ud83d\\ude80":2}',
+                encoding="utf-8",
+            )
+            os.utime(dup_pair, ns=(old_ns, old_ns))
+
+            lone_surr = root / f"{_binding_state_filename('ccc-lone-surr')}.lifecycle-outbox.json.{uuid.uuid4().hex}.tmp"
+            lone_surr.write_text(
+                '{"schema_version":"paper_lifecycle_telemetry_outbox.v1",'
+                '"pending":[],"\\ud83d":1}',
+                encoding="utf-8",
+            )
+            os.utime(lone_surr, ns=(old_ns, old_ns))
+
+            normal_r1 = root / f"{_binding_state_filename('zzz-normal-1')}.lifecycle-outbox.json.{uuid.uuid4().hex}.tmp"
+            normal_r1.write_text(
+                json.dumps(
+                    {
+                        "schema_version": "paper_lifecycle_telemetry_outbox.v1",
+                        "pending": [],
+                    }
+                ),
+                encoding="utf-8",
+            )
+            os.utime(normal_r1, ns=(old_ns, old_ns))
+
+            recon = PaperFleetReconciler(
+                runtime_manager_url="http://rm:8081",
+                performance_state_root=str(root),
+                poll_interval_seconds=999,
+                leader_store=store,
+                reconciler_id="surrogate-repro",
+            )
+            with patch.object(recon, "_fetch_fleet_state", return_value=([], [], [])):
+                # Round 1: must not raise UnicodeEncodeError; cleans zzz-normal-1
+                recon.reconcile_once()
+                self.assertTrue(unknown_pair.exists())
+                self.assertTrue(dup_pair.exists())
+                self.assertTrue(lone_surr.exists())
+                self.assertFalse(normal_r1.exists())
+
+                # Round 2: new normal retired candidate added (via retired binding cleanup)
+                retired_b2 = _make_binding("zzz-normal-2", status="retired")
+                b2_outbox = root / f"{_binding_state_filename('zzz-normal-2')}.lifecycle-outbox.json"
+                b2_outbox.write_text(
+                    json.dumps(
+                        {
+                            "schema_version": "paper_lifecycle_telemetry_outbox.v1",
+                            "pending": [],
+                        }
+                    ),
+                    encoding="utf-8",
+                )
+                os.utime(b2_outbox, ns=(old_ns, old_ns))
+                b2_tmp = b2_outbox.with_name(f"{b2_outbox.name}.{uuid.uuid4().hex}.tmp")
+                b2_tmp.write_text(
+                    json.dumps(
+                        {
+                            "schema_version": "paper_lifecycle_telemetry_outbox.v1",
+                            "pending": [],
+                        }
+                    ),
+                    encoding="utf-8",
+                )
+                os.utime(b2_tmp, ns=(old_ns, old_ns))
+                with patch.object(
+                    recon, "_fetch_fleet_state", return_value=([], ["zzz-normal-2"], [retired_b2])
+                ):
+                    recon.reconcile_once()
+                self.assertTrue(unknown_pair.exists())
+                self.assertTrue(dup_pair.exists())
+                self.assertTrue(lone_surr.exists())
+                self.assertFalse(b2_tmp.exists())
+                self.assertFalse(b2_outbox.exists())
+
+    def test_retired_outbox_short_reads_and_premature_eof_preserve_pending_and_reclaim_truncated(
+        self,
+    ) -> None:
+        from paper_fleet_reconciler import PaperFleetReconciler, _binding_state_filename
+        from services.execution.lean_runtime.paper_runtime import LifecycleTelemetryOutbox
+        from services.trade_journey.correlation_envelope import mint_trade_envelope
+
+        now_ns = time.time_ns()
+        old_ns = now_ns - 48 * 3600 * 10**9
+        real_read = os.read
+
+        def _make_hook(mode_by_id: dict[tuple[int, int], str]):
+            counts: dict[tuple[int, int], int] = {}
+
+            def _hook(fd: int, n: int) -> bytes:
+                try:
+                    st = os.fstat(fd)
+                    key = (st.st_dev, st.st_ino)
+                except OSError:
+                    key = None
+                mode = mode_by_id.get(key) if key is not None else None
+                if mode is None:
+                    return real_read(fd, n)
+                cnt = counts.get(key, 0) + 1
+                counts[key] = cnt
+                if mode == "first_128" and cnt == 1:
+                    return real_read(fd, min(n, 128))
+                if mode == "tail_128" and cnt == 2:
+                    return real_read(fd, min(n, 128))
+                if mode == "eof_first" and cnt == 1:
+                    return b""
+                if mode == "repeat_128":
+                    return real_read(fd, min(n, 128))
+                return real_read(fd, n)
+
+            return _hook
+
+        def _id(path: Path) -> tuple[int, int]:
+            st = path.lstat()
+            return (st.st_dev, st.st_ino)
+
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            seed_path = root / "seed-outbox.json"
+            ob = LifecycleTelemetryOutbox(seed_path)
+            env = mint_trade_envelope(
+                {"tenant_id": "default", "environment": "paper"},
+                producer="paper_runtime",
+                now="2026-12-25T00:00:00Z",
+            )
+            ob.admit(
+                payload={
+                    "event_id": env["event_id"],
+                    "aggregate_type": "trade_journey",
+                    "aggregate_id": env["journey_id"],
+                    "sequence_no": 1,
+                    "causal_parent_id": env["causation_event_id"],
+                    "correlation_envelope": env,
+                },
+                journey_id=env["journey_id"],
+                checkpoint={
+                    "sequence_no": 1,
+                    "event_id": env["event_id"],
+                    "correlation_envelope": env,
+                },
+            )
+            small_pending_bytes = seed_path.read_bytes()
+            seed_path.unlink()
+            small_payload = json.loads(small_pending_bytes.decode("utf-8"))
+            large_payload = dict(small_payload)
+            large_payload["pad"] = "p" * 5000
+            large_pending_bytes = json.dumps(large_payload).encode("utf-8")
+            self.assertGreater(len(large_pending_bytes), 4096)
+
+            bid_small = "retired-short-small"
+            bid_large = "retired-short-large"
+            bid_eof = "retired-short-eof"
+            bid_trunc = "retired-short-trunc"
+
+            tmp_small = root / f"{_binding_state_filename(bid_small)}.lifecycle-outbox.json.{uuid.uuid4().hex}.tmp"
+            tmp_small.write_bytes(small_pending_bytes)
+            os.utime(tmp_small, ns=(old_ns, old_ns))
+
+            tmp_large = root / f"{_binding_state_filename(bid_large)}.lifecycle-outbox.json.{uuid.uuid4().hex}.tmp"
+            tmp_large.write_bytes(large_pending_bytes)
+            os.utime(tmp_large, ns=(old_ns, old_ns))
+
+            tmp_eof = root / f"{_binding_state_filename(bid_eof)}.lifecycle-outbox.json.{uuid.uuid4().hex}.tmp"
+            tmp_eof.write_bytes(small_pending_bytes)
+            os.utime(tmp_eof, ns=(old_ns, old_ns))
+
+            tmp_trunc = root / f"{_binding_state_filename(bid_trunc)}.lifecycle-outbox.json.{uuid.uuid4().hex}.tmp"
+            tmp_trunc.write_bytes(small_pending_bytes[:120])
+            os.utime(tmp_trunc, ns=(old_ns, old_ns))
+
+            hooks = {
+                _id(tmp_small): "first_128",
+                _id(tmp_large): "tail_128",
+                _id(tmp_eof): "eof_first",
+                _id(tmp_trunc): "repeat_128",
+            }
+            recon = PaperFleetReconciler(
+                runtime_manager_url="http://rm:8081",
+                performance_state_root=str(root),
+                poll_interval_seconds=999,
+            )
+            with patch("os.read", side_effect=_make_hook(hooks)):
+                recon._cleanup_retired_state_files(
+                    [
+                        _make_binding(bid_small, status="retired"),
+                        _make_binding(bid_large, status="retired"),
+                        _make_binding(bid_eof, status="retired"),
+                        _make_binding(bid_trunc, status="retired"),
+                    ],
+                    desired_ids=set(),
+                    active_ids=set(),
+                )
+
+            self.assertTrue(tmp_small.exists())
+            self.assertEqual(tmp_small.read_bytes(), small_pending_bytes)
+            self.assertTrue(tmp_large.exists())
+            self.assertEqual(tmp_large.read_bytes(), large_pending_bytes)
+            self.assertTrue(tmp_eof.exists())
+            self.assertEqual(tmp_eof.read_bytes(), small_pending_bytes)
+            self.assertFalse(tmp_trunc.exists())
+
+            # Also verify reconcile_once inactive sweep preserves the small first-128 pending outbox
+            store = _unit_leader_store()
+            recon2 = PaperFleetReconciler(
+                runtime_manager_url="http://rm:8081",
+                performance_state_root=str(root),
+                poll_interval_seconds=999,
+                leader_store=store,
+                reconciler_id="short-read-reconcile",
+            )
+            with patch("os.read", side_effect=_make_hook({_id(tmp_small): "first_128"})), patch.object(
+                recon2, "_fetch_fleet_state", return_value=([], [], [])
+            ):
+                recon2.reconcile_once()
+            self.assertTrue(tmp_small.exists())
+
+    def test_retired_cleanup_guards_mid_sweep_admit_mutations_and_fence_loss(self) -> None:
+        import paper_fleet_reconciler as pfr_mod
+        from paper_fleet_reconciler import (
+            InMemoryFencedLeaderStore,
+            PaperFleetReconciler,
+            _binding_state_filename,
+            paper_account_identity,
+            paper_account_state_filename,
+        )
+        from services.execution.lean_runtime.paper_runtime import LifecycleTelemetryOutbox
+        from services.trade_journey.correlation_envelope import mint_trade_envelope
+
+        now_ns = time.time_ns()
+        old_ns = now_ns - 48 * 3600 * 10**9
+        real_inspect = pfr_mod.inspect_json_object_file
+        empty_v1 = {
+            "schema_version": "paper_lifecycle_telemetry_outbox.v1",
+            "next_admission_no": 1,
+            "chains": {},
+            "pending": [],
+        }
+
+        def _admit_one(ob: LifecycleTelemetryOutbox, note: str) -> dict:
+            env = mint_trade_envelope(
+                {"tenant_id": "default", "environment": "paper"},
+                producer="paper_runtime",
+                now="2026-12-27T00:00:00Z",
+            )
+            ob.admit(
+                payload={
+                    "event_id": env["event_id"],
+                    "aggregate_type": "trade_journey",
+                    "aggregate_id": env["journey_id"],
+                    "sequence_no": 1,
+                    "causal_parent_id": env["causation_event_id"],
+                    "correlation_envelope": env,
+                    "note": note,
+                },
+                journey_id=env["journey_id"],
+                checkpoint={
+                    "sequence_no": 1,
+                    "event_id": env["event_id"],
+                    "correlation_envelope": env,
+                },
+            )
+            return env
+
+        def _write_old_empty_tmp(outbox: Path, suffix: str = "12345678") -> Path:
+            tmp = outbox.with_name(f"{outbox.name}.{suffix}.tmp")
+            tmp.write_text(json.dumps(empty_v1), encoding="utf-8")
+            os.utime(tmp, ns=(old_ns, old_ns))
+            return tmp
+
+        # 1. Mid-sweep real LifecycleTelemetryOutbox.admit() when real outbox starts ABSENT
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            bid = "retired-mid-admit-absent"
+            outbox = root / f"{_binding_state_filename(bid)}.lifecycle-outbox.json"
+            ob = LifecycleTelemetryOutbox(outbox)
+            self.assertFalse(outbox.exists())
+            tmp = _write_old_empty_tmp(outbox)
+            recon = PaperFleetReconciler(
+                performance_state_root=str(root),
+                poll_interval_seconds=999,
+                leader_store=InMemoryFencedLeaderStore(),
+                reconciler_id="reconciler-absent-admit",
+            )
+            state_seen: dict = {"done": False, "env": None, "pending_before_return": None}
+
+            def _wrap_absent(path, *args, **kwargs):
+                res = real_inspect(path, *args, **kwargs)
+                if not state_seen["done"] and Path(path) == tmp:
+                    state_seen["done"] = True
+                    state_seen["env"] = _admit_one(ob, "mid-sweep-absent")
+                    state_seen["pending_before_return"] = len(
+                        json.loads(outbox.read_text(encoding="utf-8"))["pending"]
+                    )
+                return res
+
+            with patch.object(pfr_mod, "inspect_json_object_file", side_effect=_wrap_absent), \
+                 patch.object(
+                     recon,
+                     "_fetch_fleet_state",
+                     return_value=([], {bid}, [_make_binding(bid, status="retired")]),
+                 ):
+                recon.reconcile_once()
+
+            self.assertTrue(state_seen["done"])
+            self.assertEqual(state_seen["pending_before_return"], 1)
+            self.assertTrue(outbox.exists())
+            self.assertTrue(tmp.exists())
+            reloaded = json.loads(outbox.read_text(encoding="utf-8"))
+            self.assertEqual(len(reloaded["pending"]), 1)
+            self.assertEqual(reloaded["pending"][0]["event_id"], state_seen["env"]["event_id"])
+            self.assertEqual(reloaded["pending"][0]["journey_id"], state_seen["env"]["journey_id"])
+
+        # 2. Mid-sweep real LifecycleTelemetryOutbox.admit() when real outbox starts EMPTY (+ .lock)
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            bid = "retired-mid-admit-empty"
+            outbox = root / f"{_binding_state_filename(bid)}.lifecycle-outbox.json"
+            outbox.write_text(json.dumps(empty_v1), encoding="utf-8")
+            lock_file = outbox.with_name(f".{outbox.name}.lock")
+            lock_file.write_text("", encoding="utf-8")
+            ob = LifecycleTelemetryOutbox(outbox)
+            tmp = _write_old_empty_tmp(outbox)
+            recon = PaperFleetReconciler(
+                performance_state_root=str(root),
+                poll_interval_seconds=999,
+                leader_store=InMemoryFencedLeaderStore(),
+                reconciler_id="reconciler-empty-admit",
+            )
+            state_seen = {"done": False, "env": None, "pending_before_return": None}
+
+            def _wrap_empty(path, *args, **kwargs):
+                res = real_inspect(path, *args, **kwargs)
+                if not state_seen["done"] and Path(path) == tmp:
+                    state_seen["done"] = True
+                    state_seen["env"] = _admit_one(ob, "mid-sweep-empty")
+                    state_seen["pending_before_return"] = len(
+                        json.loads(outbox.read_text(encoding="utf-8"))["pending"]
+                    )
+                return res
+
+            with patch.object(pfr_mod, "inspect_json_object_file", side_effect=_wrap_empty), \
+                 patch.object(
+                     recon,
+                     "_fetch_fleet_state",
+                     return_value=([], {bid}, [_make_binding(bid, status="retired")]),
+                 ):
+                recon.reconcile_once()
+
+            self.assertTrue(state_seen["done"])
+            self.assertEqual(state_seen["pending_before_return"], 1)
+            self.assertTrue(outbox.exists())
+            self.assertTrue(lock_file.exists())
+            self.assertTrue(tmp.exists())
+            reloaded = json.loads(outbox.read_text(encoding="utf-8"))
+            self.assertEqual(len(reloaded["pending"]), 1)
+            self.assertEqual(reloaded["pending"][0]["event_id"], state_seen["env"]["event_id"])
+            self.assertEqual(reloaded["pending"][0]["journey_id"], state_seen["env"]["journey_id"])
+
+        # 3a. Mid-sweep lease expiry + reconciler B takeover (simulated clock +60s)
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            bid = "retired-fence-lost"
+            retired_binding = _make_binding(bid, status="retired")
+            state = root / _binding_state_filename(bid)
+            state.write_text(json.dumps({"pending_fill_publications": []}), encoding="utf-8")
+            account_path = root / paper_account_state_filename(retired_binding)
+            account_path.write_text(
+                json.dumps(
+                    {
+                        "schema_version": "paper_performance_ledger.v1",
+                        "paper_account": paper_account_identity(retired_binding),
+                        "binding_lineage": [bid],
+                    }
+                ),
+                encoding="utf-8",
+            )
+            outbox = state.with_name(f"{state.name}.lifecycle-outbox.json")
+            outbox.write_text(json.dumps(empty_v1), encoding="utf-8")
+            lock_file = outbox.with_name(f".{outbox.name}.lock")
+            lock_file.write_text("", encoding="utf-8")
+            tmp = _write_old_empty_tmp(outbox)
+            inactive_outbox = root / f"{_binding_state_filename('inactive-orphan')}.lifecycle-outbox.json"
+            inactive_tmp = _write_old_empty_tmp(inactive_outbox, suffix="87654321")
+
+            store = InMemoryFencedLeaderStore()
+            clock = {"now": 1_800_000_000.0}
+            recon_a = PaperFleetReconciler(
+                performance_state_root=str(root),
+                poll_interval_seconds=999,
+                leader_store=store,
+                reconciler_id="reconciler-a",
+                leader_lease_ttl_seconds=30.0,
+            )
+            recon_b = PaperFleetReconciler(
+                performance_state_root=str(root),
+                poll_interval_seconds=999,
+                leader_store=store,
+                reconciler_id="reconciler-b",
+                leader_lease_ttl_seconds=30.0,
+            )
+            fence_seen: dict = {"done": False, "b_acquired": None, "b_token": None, "a_fence": None}
+
+            def _wrap_fence(path, *args, **kwargs):
+                res = real_inspect(path, *args, **kwargs)
+                if not fence_seen["done"] and Path(path) == tmp:
+                    fence_seen["done"] = True
+                    clock["now"] += 60.0
+                    fence_seen["b_acquired"] = recon_b.try_acquire_lease()
+                    fence_seen["b_token"] = recon_b._fence_token
+                    fence_seen["a_fence"] = recon_a._has_current_fence()
+                return res
+
+            with patch.object(pfr_mod.time, "time", side_effect=lambda: clock["now"]), \
+                 patch.object(pfr_mod, "inspect_json_object_file", side_effect=_wrap_fence), \
+                 patch.object(
+                     recon_a,
+                     "_fetch_fleet_state",
+                     return_value=([], {bid}, [retired_binding]),
+                 ):
+                recon_a.reconcile_once()
+
+            self.assertTrue(fence_seen["done"])
+            self.assertTrue(fence_seen["b_acquired"])
+            self.assertEqual(fence_seen["b_token"], 2)
+            self.assertFalse(fence_seen["a_fence"])
+            self.assertFalse(recon_a.is_leader)
+            self.assertIsNone(recon_a._inactive_temp_sweep_fence)
+            for keep in (tmp, outbox, state, lock_file, inactive_tmp):
+                self.assertTrue(keep.exists(), keep)
+
+        # 3b. Leader store validate() raising mid-sweep fails closed and preserves all files
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            bid = "retired-fence-error"
+            retired_binding = _make_binding(bid, status="retired")
+            state = root / _binding_state_filename(bid)
+            state.write_text(json.dumps({"pending_fill_publications": []}), encoding="utf-8")
+            account_path = root / paper_account_state_filename(retired_binding)
+            account_path.write_text(
+                json.dumps(
+                    {
+                        "schema_version": "paper_performance_ledger.v1",
+                        "paper_account": paper_account_identity(retired_binding),
+                        "binding_lineage": [bid],
+                    }
+                ),
+                encoding="utf-8",
+            )
+            outbox = state.with_name(f"{state.name}.lifecycle-outbox.json")
+            outbox.write_text(json.dumps(empty_v1), encoding="utf-8")
+            lock_file = outbox.with_name(f".{outbox.name}.lock")
+            lock_file.write_text("", encoding="utf-8")
+            tmp = _write_old_empty_tmp(outbox)
+            store = InMemoryFencedLeaderStore()
+            real_validate = store.validate
+            trip = {"raised": False}
+
+            def _flaky_validate(holder: str, token: int) -> bool:
+                if trip["raised"]:
+                    raise RuntimeError("lease backend unavailable")
+                return real_validate(holder, token)
+
+            recon = PaperFleetReconciler(
+                performance_state_root=str(root),
+                poll_interval_seconds=999,
+                leader_store=store,
+                reconciler_id="reconciler-err",
+            )
+
+            def _wrap_err(path, *args, **kwargs):
+                res = real_inspect(path, *args, **kwargs)
+                if not trip["raised"] and Path(path) == tmp:
+                    trip["raised"] = True
+                return res
+
+            with patch.object(store, "validate", side_effect=_flaky_validate), \
+                 patch.object(pfr_mod, "inspect_json_object_file", side_effect=_wrap_err), \
+                 patch.object(
+                     recon,
+                     "_fetch_fleet_state",
+                     return_value=([], {bid}, [retired_binding]),
+                 ):
+                recon.reconcile_once()
+
+            self.assertTrue(trip["raised"])
+            self.assertFalse(recon.is_leader)
+            self.assertIsNone(recon._inactive_temp_sweep_fence)
+            for keep in (tmp, outbox, state, lock_file):
+                self.assertTrue(keep.exists(), keep)
+
+        # 4a. New fresh temp sibling appearing mid-sweep aborts cleanup
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            bid = "retired-new-temp"
+            outbox = root / f"{_binding_state_filename(bid)}.lifecycle-outbox.json"
+            outbox.write_text(json.dumps(empty_v1), encoding="utf-8")
+            lock_file = outbox.with_name(f".{outbox.name}.lock")
+            lock_file.write_text("", encoding="utf-8")
+            tmp = _write_old_empty_tmp(outbox)
+            new_tmp = outbox.with_name(f"{outbox.name}.abcdef01.tmp")
+            recon = PaperFleetReconciler(
+                performance_state_root=str(root),
+                poll_interval_seconds=999,
+                leader_store=InMemoryFencedLeaderStore(),
+                reconciler_id="reconciler-new-temp",
+            )
+            created = {"done": False}
+
+            def _wrap_new_temp(path, *args, **kwargs):
+                res = real_inspect(path, *args, **kwargs)
+                if not created["done"] and Path(path) == tmp:
+                    created["done"] = True
+                    new_tmp.write_text(json.dumps(empty_v1), encoding="utf-8")
+                return res
+
+            with patch.object(pfr_mod, "inspect_json_object_file", side_effect=_wrap_new_temp), \
+                 patch.object(
+                     recon,
+                     "_fetch_fleet_state",
+                     return_value=([], {bid}, [_make_binding(bid, status="retired")]),
+                 ):
+                recon.reconcile_once()
+
+            self.assertTrue(created["done"])
+            for keep in (outbox, lock_file, new_tmp):
+                self.assertTrue(keep.exists(), keep)
+
+        # 4b. Absent outbox created mid-sweep as empty file aborts cleanup
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            bid = "retired-absent-created"
+            outbox = root / f"{_binding_state_filename(bid)}.lifecycle-outbox.json"
+            tmp = _write_old_empty_tmp(outbox)
+            recon = PaperFleetReconciler(
+                performance_state_root=str(root),
+                poll_interval_seconds=999,
+                leader_store=InMemoryFencedLeaderStore(),
+                reconciler_id="reconciler-absent-created",
+            )
+            created = {"done": False}
+
+            def _wrap_absent_create(path, *args, **kwargs):
+                res = real_inspect(path, *args, **kwargs)
+                if not created["done"] and Path(path) == tmp:
+                    created["done"] = True
+                    outbox.write_text(json.dumps(empty_v1), encoding="utf-8")
+                return res
+
+            with patch.object(pfr_mod, "inspect_json_object_file", side_effect=_wrap_absent_create), \
+                 patch.object(
+                     recon,
+                     "_fetch_fleet_state",
+                     return_value=([], {bid}, [_make_binding(bid, status="retired")]),
+                 ):
+                recon.reconcile_once()
+
+            self.assertTrue(created["done"])
+            self.assertTrue(outbox.exists())
+            self.assertTrue(tmp.exists())
+
+        # 4c. Adopted state gaining pending_fill_publications mid-sweep aborts cleanup
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            bid = "retired-state-mutated"
+            retired_binding = _make_binding(bid, status="retired")
+            state = root / _binding_state_filename(bid)
+            state.write_text(json.dumps({"pending_fill_publications": []}), encoding="utf-8")
+            account_path = root / paper_account_state_filename(retired_binding)
+            account_path.write_text(
+                json.dumps(
+                    {
+                        "schema_version": "paper_performance_ledger.v1",
+                        "paper_account": paper_account_identity(retired_binding),
+                        "binding_lineage": [bid],
+                    }
+                ),
+                encoding="utf-8",
+            )
+            outbox = state.with_name(f"{state.name}.lifecycle-outbox.json")
+            outbox.write_text(json.dumps(empty_v1), encoding="utf-8")
+            tmp = _write_old_empty_tmp(outbox)
+            recon = PaperFleetReconciler(
+                performance_state_root=str(root),
+                poll_interval_seconds=999,
+                leader_store=InMemoryFencedLeaderStore(),
+                reconciler_id="reconciler-state-mut",
+            )
+            mutated = {"done": False}
+
+            def _wrap_state_mut(path, *args, **kwargs):
+                res = real_inspect(path, *args, **kwargs)
+                if not mutated["done"] and Path(path) == tmp:
+                    mutated["done"] = True
+                    state.write_text(
+                        json.dumps({"pending_fill_publications": [{"fill_id": "f-1"}]}),
+                        encoding="utf-8",
+                    )
+                return res
+
+            with patch.object(pfr_mod, "inspect_json_object_file", side_effect=_wrap_state_mut), \
+                 patch.object(
+                     recon,
+                     "_fetch_fleet_state",
+                     return_value=([], {bid}, [retired_binding]),
+                 ):
+                recon.reconcile_once()
+
+            self.assertTrue(mutated["done"])
+            self.assertTrue(outbox.exists())
+            self.assertTrue(state.exists())
+            self.assertEqual(
+                json.loads(state.read_text(encoding="utf-8"))["pending_fill_publications"],
+                [{"fill_id": "f-1"}],
+            )
+
+        # 5a. Unchanged normal cleanup control (outbox initially absent)
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            bid = "retired-control-absent"
+            outbox = root / f"{_binding_state_filename(bid)}.lifecycle-outbox.json"
+            tmp = _write_old_empty_tmp(outbox)
+            recon = PaperFleetReconciler(
+                performance_state_root=str(root),
+                poll_interval_seconds=999,
+                leader_store=InMemoryFencedLeaderStore(),
+                reconciler_id="reconciler-control-absent",
+            )
+            with patch.object(
+                recon,
+                "_fetch_fleet_state",
+                return_value=([], {bid}, [_make_binding(bid, status="retired")]),
+            ):
+                recon.reconcile_once()
+            self.assertFalse(tmp.exists())
+            self.assertFalse(outbox.exists())
+            self.assertTrue(recon.is_leader)
+
+        # 5b. Unchanged normal cleanup control (adopted clean state + empty outbox + .lock)
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            bid = "retired-control-full"
+            retired_binding = _make_binding(bid, status="retired")
+            state = root / _binding_state_filename(bid)
+            state.write_text(json.dumps({"pending_fill_publications": []}), encoding="utf-8")
+            outbox = state.with_name(f"{state.name}.lifecycle-outbox.json")
+            outbox.write_text(json.dumps(empty_v1), encoding="utf-8")
+            lock_file = outbox.with_name(f".{outbox.name}.lock")
+            lock_file.write_text("", encoding="utf-8")
+            books = outbox.with_name(f"{outbox.name}.member-books.json")
+            books.write_text("{}", encoding="utf-8")
+            account_path = root / paper_account_state_filename(retired_binding)
+            account_path.write_text(
+                json.dumps(
+                    {
+                        "schema_version": "paper_performance_ledger.v1",
+                        "paper_account": paper_account_identity(retired_binding),
+                        "binding_lineage": [bid],
+                    }
+                ),
+                encoding="utf-8",
+            )
+            tmp = _write_old_empty_tmp(outbox)
+            recon = PaperFleetReconciler(
+                performance_state_root=str(root),
+                poll_interval_seconds=999,
+                leader_store=InMemoryFencedLeaderStore(),
+                reconciler_id="reconciler-control-full",
+            )
+            with patch.object(
+                recon,
+                "_fetch_fleet_state",
+                return_value=([], {bid}, [retired_binding]),
+            ):
+                recon.reconcile_once()
+            for gone in (tmp, outbox, state, lock_file):
+                self.assertFalse(gone.exists(), gone)
+            self.assertTrue(books.exists())
+            self.assertTrue(account_path.exists())
+            self.assertTrue(recon.is_leader)
+
+    def test_retired_cleanup_and_atomic_write_text_mutual_exclusion_interleavings(self) -> None:
+        import inspect
+        import shutil
+        import sys
+        import threading
+        import paper_fleet_reconciler as pfr_mod
+        from paper_fleet_reconciler import (
+            FileFencedLeaderStore,
+            InMemoryFencedLeaderStore,
+            PaperFleetReconciler,
+            _binding_state_filename,
+        )
+        from services.execution.lean_runtime.paper_runtime import LifecycleTelemetryOutbox
+        from services.foundation import reliable_delivery as rd_mod
+        from services.trade_journey.correlation_envelope import mint_trade_envelope
+
+        pfr_file = os.path.abspath(pfr_mod.__file__)
+        rd_file = os.path.abspath(rd_mod.__file__)
+
+        def _func_line(fn: Any, needle: str) -> int:
+            lines, start = inspect.getsourcelines(fn)
+            for offset, text in enumerate(lines):
+                if needle in text:
+                    return start + offset
+            raise AssertionError(f"line {needle!r} not found in {fn.__name__}")
+
+        l_cleanup_guard = _func_line(
+            PaperFleetReconciler._cleanup_retired_state_files,
+            "with atomic_write_guard(outbox, blocking=False) as acquired:",
+        )
+        l_cleanup_unlink = _func_line(
+            PaperFleetReconciler._cleanup_retired_state_files,
+            "os.unlink(target)",
+        )
+        l_sweep_guard = _func_line(
+            PaperFleetReconciler._sweep_safe_retired_temp_siblings,
+            "with atomic_write_guard(target, blocking=False) as acquired:",
+        )
+        l_sweep_unlink = _func_line(
+            PaperFleetReconciler._sweep_safe_retired_temp_siblings,
+            "os.unlink(temp_path)",
+        )
+        l_rd_replace = _func_line(
+            rd_mod.atomic_write_text,
+            "os.replace(temporary, target)",
+        )
+        # `_atomic_write_dir_guard` is wrapped by @contextmanager.
+        l_rd_flock = _func_line(
+            rd_mod._atomic_write_dir_guard.__wrapped__,
+            "fcntl.flock(directory_fd, mode)",
+        )
+
+        old_ns = time.time_ns() - 48 * 3600 * 10**9
+
+        def _setup_outbox(root: Path, bid: str) -> tuple[Path, Path, LifecycleTelemetryOutbox]:
+            outbox = root / f"{_binding_state_filename(bid)}.lifecycle-outbox.json"
+            ob = LifecycleTelemetryOutbox(outbox)
+            ob.verify_writable()
+            tmp = outbox.with_name(f"{outbox.name}.tmp")
+            shutil.copyfile(outbox, tmp)
+            os.utime(tmp, ns=(old_ns, old_ns))
+            return (outbox, tmp, ob)
+
+        def _admit_one(ob: LifecycleTelemetryOutbox, note: str) -> dict:
+            env = mint_trade_envelope(
+                {"tenant_id": "default", "environment": "paper"},
+                producer="paper_runtime",
+                now="2026-12-27T00:00:00Z",
+            )
+            ob.admit(
+                payload={
+                    "event_id": env["event_id"],
+                    "aggregate_type": "trade_journey",
+                    "aggregate_id": env["journey_id"],
+                    "sequence_no": 1,
+                    "causal_parent_id": env["causation_event_id"],
+                    "correlation_envelope": env,
+                    "note": note,
+                },
+                journey_id=env["journey_id"],
+                checkpoint={
+                    "sequence_no": 1,
+                    "event_id": env["event_id"],
+                    "correlation_envelope": env,
+                },
+            )
+            return env
+
+        def _assert_reloaded_event(outbox: Path, env: dict) -> None:
+            reloaded = LifecycleTelemetryOutbox(outbox)
+            pending = reloaded.pending()
+            self.assertEqual(len(pending), 1)
+            self.assertEqual(pending[0]["event_id"], env["event_id"])
+            self.assertEqual(pending[0]["journey_id"], env["journey_id"])
+
+        def _make_recon(root: Path, rid: str, leader_store: Any = None) -> PaperFleetReconciler:
+            return PaperFleetReconciler(
+                performance_state_root=str(root),
+                poll_interval_seconds=999,
+                leader_store=leader_store if leader_store is not None else InMemoryFencedLeaderStore(),
+                reconciler_id=rid,
+            )
+
+        # A1: cleaner paused inside atomic_write_guard right before os.unlink(target);
+        # writer must block on directory flock until cleaner finishes, then commit cleanly.
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            bid = "mutex-a1"
+            outbox, tmp, ob = _setup_outbox(root, bid)
+            recon = _make_recon(root, "mutex-a1")
+            c_paused = threading.Event()
+            c_resume = threading.Event()
+            w_at_flock = threading.Event()
+            w_done = threading.Event()
+            c_hit = {"done": False}
+            w_hit = {"done": False}
+            c_errs: list[BaseException] = []
+            w_errs: list[BaseException] = []
+            w_env: dict = {}
+
+            def _c_trace(frame, event, _arg):
+                if (
+                    event == "line"
+                    and not c_hit["done"]
+                    and os.path.abspath(frame.f_code.co_filename) == pfr_file
+                    and frame.f_lineno == l_cleanup_unlink
+                ):
+                    c_hit["done"] = True
+                    c_paused.set()
+                    c_resume.wait(timeout=10.0)
+                return _c_trace
+
+            def _w_trace(frame, event, _arg):
+                if (
+                    event == "line"
+                    and not w_hit["done"]
+                    and os.path.abspath(frame.f_code.co_filename) == rd_file
+                    and frame.f_lineno == l_rd_flock
+                ):
+                    w_hit["done"] = True
+                    w_at_flock.set()
+                return _w_trace
+
+            def _cleaner() -> None:
+                sys.settrace(_c_trace)
+                try:
+                    with patch.object(
+                        recon,
+                        "_fetch_fleet_state",
+                        return_value=([], {bid}, [_make_binding(bid, status="retired")]),
+                    ):
+                        recon.reconcile_once()
+                except BaseException as exc:  # noqa: BLE001
+                    c_errs.append(exc)
+                finally:
+                    sys.settrace(None)
+
+            def _writer() -> None:
+                sys.settrace(_w_trace)
+                try:
+                    w_env["env"] = _admit_one(ob, "a1")
+                except BaseException as exc:  # noqa: BLE001
+                    w_errs.append(exc)
+                finally:
+                    w_done.set()
+                    sys.settrace(None)
+
+            ct = threading.Thread(target=_cleaner)
+            wt = threading.Thread(target=_writer)
+            ct.start()
+            try:
+                self.assertTrue(c_paused.wait(timeout=10.0))
+                wt.start()
+                self.assertTrue(w_at_flock.wait(timeout=10.0))
+                self.assertFalse(w_done.wait(timeout=0.1))
+            finally:
+                c_resume.set()
+                ct.join(timeout=15.0)
+                if wt.ident is not None:
+                    wt.join(timeout=15.0)
+            self.assertFalse(ct.is_alive())
+            self.assertFalse(wt.is_alive())
+            self.assertEqual(c_errs, [])
+            self.assertEqual(w_errs, [])
+            self.assertTrue(c_hit["done"] and w_hit["done"])
+            self.assertTrue(outbox.exists())
+            self.assertFalse(tmp.exists())
+            _assert_reloaded_event(outbox, w_env["env"])
+
+        # A2: cleaner paused right before acquiring atomic_write_guard in _cleanup_retired_state_files;
+        # writer completes full admit() first -> cleaner sees mutation under guard and keeps outbox.
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            bid = "mutex-a2"
+            outbox, tmp, ob = _setup_outbox(root, bid)
+            recon = _make_recon(root, "mutex-a2")
+            c_paused = threading.Event()
+            c_resume = threading.Event()
+            c_hit = {"done": False}
+            c_errs: list[BaseException] = []
+
+            def _c_trace(frame, event, _arg):
+                if (
+                    event == "line"
+                    and not c_hit["done"]
+                    and os.path.abspath(frame.f_code.co_filename) == pfr_file
+                    and frame.f_lineno == l_cleanup_guard
+                ):
+                    c_hit["done"] = True
+                    c_paused.set()
+                    c_resume.wait(timeout=10.0)
+                return _c_trace
+
+            def _cleaner() -> None:
+                sys.settrace(_c_trace)
+                try:
+                    with patch.object(
+                        recon,
+                        "_fetch_fleet_state",
+                        return_value=([], {bid}, [_make_binding(bid, status="retired")]),
+                    ):
+                        recon.reconcile_once()
+                except BaseException as exc:  # noqa: BLE001
+                    c_errs.append(exc)
+                finally:
+                    sys.settrace(None)
+
+            ct = threading.Thread(target=_cleaner)
+            ct.start()
+            try:
+                self.assertTrue(c_paused.wait(timeout=10.0))
+                old_ino = outbox.stat().st_ino
+                env = _admit_one(ob, "a2")
+                new_ino = outbox.stat().st_ino
+                self.assertNotEqual(old_ino, new_ino)
+                self.assertEqual(len(json.loads(outbox.read_text(encoding="utf-8"))["pending"]), 1)
+            finally:
+                c_resume.set()
+                ct.join(timeout=15.0)
+            self.assertFalse(ct.is_alive())
+            self.assertEqual(c_errs, [])
+            self.assertTrue(c_hit["done"])
+            self.assertTrue(outbox.exists())
+            self.assertEqual(outbox.stat().st_ino, new_ino)
+            self.assertFalse(tmp.exists())
+            _assert_reloaded_event(outbox, env)
+
+        # B1: cleaner paused right before acquiring atomic_write_guard in _sweep_safe_retired_temp_siblings;
+        # writer writes & fsyncs pending=1 into same tmp and pauses before os.replace -> cleaner must
+        # fail to acquire guard and leave tmp intact so writer's os.replace succeeds cleanly.
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            bid = "mutex-b1"
+            outbox, tmp, ob = _setup_outbox(root, bid)
+            recon = _make_recon(root, "mutex-b1")
+            c_paused = threading.Event()
+            c_resume = threading.Event()
+            w_paused = threading.Event()
+            w_resume = threading.Event()
+            c_hit = {"done": False}
+            w_hit = {"done": False}
+            c_errs: list[BaseException] = []
+            w_errs: list[BaseException] = []
+            w_env: dict = {}
+
+            def _c_trace(frame, event, _arg):
+                if (
+                    event == "line"
+                    and not c_hit["done"]
+                    and os.path.abspath(frame.f_code.co_filename) == pfr_file
+                    and frame.f_lineno == l_sweep_guard
+                ):
+                    c_hit["done"] = True
+                    c_paused.set()
+                    c_resume.wait(timeout=10.0)
+                return _c_trace
+
+            def _w_trace(frame, event, _arg):
+                if (
+                    event == "line"
+                    and not w_hit["done"]
+                    and os.path.abspath(frame.f_code.co_filename) == rd_file
+                    and frame.f_lineno == l_rd_replace
+                ):
+                    w_hit["done"] = True
+                    w_paused.set()
+                    w_resume.wait(timeout=10.0)
+                return _w_trace
+
+            def _cleaner() -> None:
+                sys.settrace(_c_trace)
+                try:
+                    with patch.object(
+                        recon,
+                        "_fetch_fleet_state",
+                        return_value=([], {bid}, [_make_binding(bid, status="retired")]),
+                    ):
+                        recon.reconcile_once()
+                except BaseException as exc:  # noqa: BLE001
+                    c_errs.append(exc)
+                finally:
+                    sys.settrace(None)
+
+            def _writer() -> None:
+                sys.settrace(_w_trace)
+                try:
+                    w_env["env"] = _admit_one(ob, "b1")
+                except BaseException as exc:  # noqa: BLE001
+                    w_errs.append(exc)
+                finally:
+                    sys.settrace(None)
+
+            ct = threading.Thread(target=_cleaner)
+            wt = threading.Thread(target=_writer)
+            ct.start()
+            try:
+                self.assertTrue(c_paused.wait(timeout=10.0))
+                wt.start()
+                self.assertTrue(w_paused.wait(timeout=10.0))
+                self.assertEqual(len(json.loads(tmp.read_text(encoding="utf-8"))["pending"]), 1)
+                c_resume.set()
+                ct.join(timeout=15.0)
+                self.assertFalse(ct.is_alive())
+                self.assertTrue(tmp.exists())
+                self.assertEqual(len(json.loads(tmp.read_text(encoding="utf-8"))["pending"]), 1)
+                self.assertTrue(outbox.exists())
+            finally:
+                c_resume.set()
+                w_resume.set()
+                if ct.is_alive():
+                    ct.join(timeout=15.0)
+                if wt.ident is not None:
+                    wt.join(timeout=15.0)
+            self.assertFalse(wt.is_alive())
+            self.assertEqual(c_errs, [])
+            self.assertEqual(w_errs, [])
+            self.assertTrue(c_hit["done"] and w_hit["done"])
+            self.assertTrue(outbox.exists())
+            self.assertFalse(tmp.exists())
+            _assert_reloaded_event(outbox, w_env["env"])
+
+        # B2: cleaner paused inside atomic_write_guard right before os.unlink(temp_path);
+        # writer blocks on directory flock until cleaner finishes temp unlink, then commits cleanly.
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            bid = "mutex-b2"
+            outbox, tmp, ob = _setup_outbox(root, bid)
+            recon = _make_recon(root, "mutex-b2")
+            c_paused = threading.Event()
+            c_resume = threading.Event()
+            w_at_flock = threading.Event()
+            w_done = threading.Event()
+            c_hit = {"done": False}
+            w_hit = {"done": False}
+            c_errs: list[BaseException] = []
+            w_errs: list[BaseException] = []
+            w_env: dict = {}
+
+            def _c_trace(frame, event, _arg):
+                if (
+                    event == "line"
+                    and not c_hit["done"]
+                    and os.path.abspath(frame.f_code.co_filename) == pfr_file
+                    and frame.f_lineno == l_sweep_unlink
+                ):
+                    c_hit["done"] = True
+                    c_paused.set()
+                    c_resume.wait(timeout=10.0)
+                return _c_trace
+
+            def _w_trace(frame, event, _arg):
+                if (
+                    event == "line"
+                    and not w_hit["done"]
+                    and os.path.abspath(frame.f_code.co_filename) == rd_file
+                    and frame.f_lineno == l_rd_flock
+                ):
+                    w_hit["done"] = True
+                    w_at_flock.set()
+                return _w_trace
+
+            def _cleaner() -> None:
+                sys.settrace(_c_trace)
+                try:
+                    with patch.object(
+                        recon,
+                        "_fetch_fleet_state",
+                        return_value=([], {bid}, [_make_binding(bid, status="retired")]),
+                    ):
+                        recon.reconcile_once()
+                except BaseException as exc:  # noqa: BLE001
+                    c_errs.append(exc)
+                finally:
+                    sys.settrace(None)
+
+            def _writer() -> None:
+                sys.settrace(_w_trace)
+                try:
+                    w_env["env"] = _admit_one(ob, "b2")
+                except BaseException as exc:  # noqa: BLE001
+                    w_errs.append(exc)
+                finally:
+                    w_done.set()
+                    sys.settrace(None)
+
+            ct = threading.Thread(target=_cleaner)
+            wt = threading.Thread(target=_writer)
+            ct.start()
+            try:
+                self.assertTrue(c_paused.wait(timeout=10.0))
+                wt.start()
+                self.assertTrue(w_at_flock.wait(timeout=10.0))
+                self.assertFalse(w_done.wait(timeout=0.1))
+            finally:
+                c_resume.set()
+                ct.join(timeout=15.0)
+                if wt.ident is not None:
+                    wt.join(timeout=15.0)
+            self.assertFalse(ct.is_alive())
+            self.assertFalse(wt.is_alive())
+            self.assertEqual(c_errs, [])
+            self.assertEqual(w_errs, [])
+            self.assertTrue(c_hit["done"] and w_hit["done"])
+            self.assertTrue(outbox.exists())
+            self.assertFalse(tmp.exists())
+            _assert_reloaded_event(outbox, w_env["env"])
+
+        # Control: no contention removes both stale tmp and empty outbox.
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            bid = "mutex-control"
+            outbox, tmp, _ob = _setup_outbox(root, bid)
+            recon = _make_recon(root, "mutex-control")
+            with patch.object(
+                recon,
+                "_fetch_fleet_state",
+                return_value=([], {bid}, [_make_binding(bid, status="retired")]),
+            ):
+                recon.reconcile_once()
+            self.assertFalse(tmp.exists())
+            self.assertFalse(outbox.exists())
+            self.assertTrue(recon.is_leader)
+
+        # Control: FileFencedLeaderStore in the same directory as performance_state_root
+        # completes retired cleanup without deadlock.
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            bid = "mutex-same-dir-leader"
+            outbox, tmp, _ob = _setup_outbox(root, bid)
+            leader_store = FileFencedLeaderStore(root / "leader.json")
+            recon = _make_recon(root, "mutex-same-dir-leader", leader_store=leader_store)
+            with patch.object(
+                recon,
+                "_fetch_fleet_state",
+                return_value=([], {bid}, [_make_binding(bid, status="retired")]),
+            ):
+                recon.reconcile_once()
+            self.assertFalse(tmp.exists())
+            self.assertFalse(outbox.exists())
+            self.assertTrue(recon.is_leader)
+
+    def test_inactive_temp_sweep_retries_bounded_after_contention_without_rescanning_kept_files(
+        self,
+    ) -> None:
+        import fcntl
+        import inspect
+
+        import services.foundation.reliable_delivery as rd_mod
+        import services.paper_fleet_reconciler.paper_fleet_reconciler as pfr_mod
+        from services.paper_fleet_reconciler.paper_fleet_reconciler import (
+            InMemoryFencedLeaderStore,
+            PaperFleetReconciler,
+            _INACTIVE_TEMP_SWEEP_MAX_RETRIES,
+            _binding_state_filename,
+        )
+
+        self.assertEqual(_INACTIVE_TEMP_SWEEP_MAX_RETRIES, 5)
+        old_ns = time.time_ns() - 48 * 3600 * 10**9
+        recent_ns = time.time_ns() - 3600 * 10**9
+
+        def _find_line(func, needle: str) -> int:
+            src, start = inspect.getsourcelines(func)
+            for offset, line in enumerate(src):
+                if needle in line:
+                    return start + offset
+            raise AssertionError(f"needle not found: {needle}")
+
+        def _write_temp(root: Path, bid: str, suffix: str, body: str, mtime_ns: int) -> tuple[str, Path]:
+            outbox_name = f"{_binding_state_filename(bid)}.lifecycle-outbox.json"
+            tmp = root / f".{outbox_name}.{suffix}.tmp"
+            tmp.write_text(body, encoding="utf-8")
+            os.utime(tmp, ns=(mtime_ns, mtime_ns))
+            return outbox_name, tmp
+
+        truncated_body = '{"schema_version":"paper_lifecycle_telemetry_outbox.v1","pending":'
+        perm_pending_body = json.dumps(
+            {
+                "schema_version": "paper_lifecycle_telemetry_outbox.v1",
+                "pending": [{"event_id": "keep-1"}],
+            }
+        )
+        rd_file = os.path.abspath(rd_mod.__file__)
+        l_rd_replace = _find_line(rd_mod.atomic_write_text, "os.replace(")
+
+        # 1. Exact Codex contention-then-release repro (same token == 1) without re-inspecting perm keep.
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            orphan_name, orphan_tmp = _write_temp(root, "orphan-r1", "12345678", truncated_body, old_ns)
+            _perm_name, perm_tmp = _write_temp(root, "perm-r1", "abcdef01", perm_pending_body, old_ns)
+            other = root / "paper-account-other.json"
+            recon = PaperFleetReconciler(
+                performance_state_root=str(root),
+                poll_interval_seconds=999,
+                leader_store=InMemoryFencedLeaderStore(),
+                reconciler_id="r12-contention-repro",
+            )
+            real_sweep = recon._sweep_inactive_binding_stale_temps
+            real_inspect = pfr_mod.inspect_json_object_file
+            sweep_calls: List[Optional[set[str]]] = []
+            inspect_counts: Dict[Path, int] = {}
+
+            def _counting_sweep(*args, **kwargs):
+                sweep_calls.append(kwargs.get("only_targets"))
+                return real_sweep(*args, **kwargs)
+
+            def _counting_inspect(path, *args, **kwargs):
+                p = Path(path)
+                inspect_counts[p] = inspect_counts.get(p, 0) + 1
+                return real_inspect(path, *args, **kwargs)
+
+            w_paused = threading.Event()
+            w_resume = threading.Event()
+            w_hit = {"done": False}
+            w_errs: List[BaseException] = []
+
+            def _w_trace(frame, event, _arg):
+                if (
+                    event == "line"
+                    and not w_hit["done"]
+                    and os.path.abspath(frame.f_code.co_filename) == rd_file
+                    and frame.f_lineno == l_rd_replace
+                ):
+                    w_hit["done"] = True
+                    w_paused.set()
+                    w_resume.wait(timeout=10.0)
+                return _w_trace
+
+            def _writer() -> None:
+                sys.settrace(_w_trace)
+                try:
+                    rd_mod.atomic_write_text(other, json.dumps({"ok": True}))
+                except BaseException as exc:  # noqa: BLE001
+                    w_errs.append(exc)
+                finally:
+                    sys.settrace(None)
+
+            wt = threading.Thread(target=_writer)
+            wt.start()
+            self.assertTrue(w_paused.wait(timeout=10.0))
+            try:
+                with patch.object(recon, "_fetch_fleet_state", return_value=([], set(), [])), \
+                     patch.object(recon, "_sweep_inactive_binding_stale_temps", side_effect=_counting_sweep), \
+                     patch.object(pfr_mod, "inspect_json_object_file", side_effect=_counting_inspect):
+                    recon.reconcile_once()
+                    self.assertEqual(recon._fence_token, 1)
+                    self.assertIsNone(recon._inactive_temp_sweep_fence)
+                    self.assertEqual(recon._inactive_temp_sweep_deferred_targets, {orphan_name})
+                    self.assertEqual(len(sweep_calls), 1)
+                    self.assertIsNone(sweep_calls[0])
+                    self.assertEqual(inspect_counts.get(perm_tmp), 1)
+                    self.assertTrue(orphan_tmp.exists())
+                    self.assertTrue(perm_tmp.exists())
+
+                    w_resume.set()
+                    wt.join(timeout=10.0)
+                    self.assertFalse(wt.is_alive())
+                    self.assertEqual(w_errs, [])
+                    self.assertEqual(json.loads(other.read_text(encoding="utf-8")), {"ok": True})
+
+                    # Round 2 (same token == 1): targeted retry removes orphan without re-inspecting perm_tmp.
+                    recon.reconcile_once()
+                    self.assertEqual(recon._fence_token, 1)
+                    self.assertFalse(orphan_tmp.exists())
+                    self.assertTrue(perm_tmp.exists())
+                    self.assertEqual(recon._inactive_temp_sweep_fence, 1)
+                    self.assertEqual(recon._inactive_temp_sweep_deferred_targets, set())
+                    self.assertEqual(len(sweep_calls), 2)
+                    self.assertEqual(sweep_calls[1], {orphan_name})
+                    self.assertEqual(inspect_counts.get(perm_tmp), 1)
+
+                    # Rounds 3-4: no further sweeps.
+                    recon.reconcile_once()
+                    recon.reconcile_once()
+                    self.assertEqual(len(sweep_calls), 2)
+                    self.assertEqual(inspect_counts.get(perm_tmp), 1)
+            finally:
+                w_resume.set()
+                if wt.is_alive():
+                    wt.join(timeout=10.0)
+
+        # 2. No-contention control: removes orphan on round 1, zero further sweeps.
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            _orphan_name, orphan_tmp = _write_temp(root, "orphan-ctrl", "12345678", truncated_body, old_ns)
+            _perm_name, perm_tmp = _write_temp(root, "perm-ctrl", "abcdef01", perm_pending_body, old_ns)
+            recon = PaperFleetReconciler(
+                performance_state_root=str(root),
+                poll_interval_seconds=999,
+                leader_store=InMemoryFencedLeaderStore(),
+                reconciler_id="r12-no-contention",
+            )
+            real_sweep = recon._sweep_inactive_binding_stale_temps
+            real_inspect = pfr_mod.inspect_json_object_file
+            sweep_count = 0
+            inspect_counts: Dict[Path, int] = {}
+
+            def _counting_sweep(*args, **kwargs):
+                nonlocal sweep_count
+                sweep_count += 1
+                return real_sweep(*args, **kwargs)
+
+            def _counting_inspect(path, *args, **kwargs):
+                p = Path(path)
+                inspect_counts[p] = inspect_counts.get(p, 0) + 1
+                return real_inspect(path, *args, **kwargs)
+
+            with patch.object(recon, "_fetch_fleet_state", return_value=([], set(), [])), \
+                 patch.object(recon, "_sweep_inactive_binding_stale_temps", side_effect=_counting_sweep), \
+                 patch.object(pfr_mod, "inspect_json_object_file", side_effect=_counting_inspect):
+                recon.reconcile_once()
+                self.assertFalse(orphan_tmp.exists())
+                self.assertTrue(perm_tmp.exists())
+                self.assertEqual(recon._inactive_temp_sweep_fence, 1)
+                self.assertEqual(sweep_count, 1)
+                self.assertEqual(inspect_counts.get(perm_tmp), 1)
+                recon.reconcile_once()
+                recon.reconcile_once()
+                self.assertEqual(sweep_count, 1)
+                self.assertEqual(inspect_counts.get(perm_tmp), 1)
+
+        # 3. Definite-keep-only directory: pending, recent, and symlink temps finish on round 1.
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            _p_name, perm_tmp = _write_temp(root, "keep-pending", "11111111", perm_pending_body, old_ns)
+            _r_name, recent_tmp = _write_temp(root, "keep-recent", "22222222", truncated_body, recent_ns)
+            sym_name = f"{_binding_state_filename('keep-symlink')}.lifecycle-outbox.json"
+            sym_target = root / "outside-target.json"
+            sym_target.write_text("{}", encoding="utf-8")
+            sym_tmp = root / f".{sym_name}.33333333.tmp"
+            os.symlink(sym_target, sym_tmp)
+            recon = PaperFleetReconciler(
+                performance_state_root=str(root),
+                poll_interval_seconds=999,
+                leader_store=InMemoryFencedLeaderStore(),
+                reconciler_id="r12-definite-keeps",
+            )
+            real_sweep = recon._sweep_inactive_binding_stale_temps
+            real_inspect = pfr_mod.inspect_json_object_file
+            sweep_count = 0
+            inspect_counts: Dict[Path, int] = {}
+
+            def _counting_sweep(*args, **kwargs):
+                nonlocal sweep_count
+                sweep_count += 1
+                return real_sweep(*args, **kwargs)
+
+            def _counting_inspect(path, *args, **kwargs):
+                p = Path(path)
+                inspect_counts[p] = inspect_counts.get(p, 0) + 1
+                return real_inspect(path, *args, **kwargs)
+
+            with patch.object(recon, "_fetch_fleet_state", return_value=([], set(), [])), \
+                 patch.object(recon, "_sweep_inactive_binding_stale_temps", side_effect=_counting_sweep), \
+                 patch.object(pfr_mod, "inspect_json_object_file", side_effect=_counting_inspect):
+                recon.reconcile_once()
+                self.assertEqual(recon._inactive_temp_sweep_fence, 1)
+                self.assertEqual(recon._inactive_temp_sweep_deferred_targets, set())
+                self.assertEqual(sweep_count, 1)
+                self.assertEqual(inspect_counts.get(perm_tmp), 1)
+                for _ in range(3):
+                    recon.reconcile_once()
+                self.assertEqual(sweep_count, 1)
+                self.assertEqual(inspect_counts.get(perm_tmp), 1)
+                self.assertTrue(perm_tmp.exists())
+                self.assertTrue(recent_tmp.exists())
+                self.assertTrue(sym_tmp.is_symlink())
+
+        # 4. Bounded retry cap under persistent dir flock + fresh epoch recovery.
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            _orphan_name, orphan_tmp = _write_temp(root, "orphan-cap", "44444444", truncated_body, old_ns)
+            store = InMemoryFencedLeaderStore()
+            recon = PaperFleetReconciler(
+                performance_state_root=str(root),
+                poll_interval_seconds=999,
+                leader_store=store,
+                reconciler_id="r12-retry-cap",
+            )
+            real_sweep = recon._sweep_inactive_binding_stale_temps
+            sweep_count = 0
+
+            def _counting_sweep(*args, **kwargs):
+                nonlocal sweep_count
+                sweep_count += 1
+                return real_sweep(*args, **kwargs)
+
+            dir_fd = os.open(root, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
+            try:
+                fcntl.flock(dir_fd, fcntl.LOCK_EX)
+                with patch.object(recon, "_fetch_fleet_state", return_value=([], set(), [])), \
+                     patch.object(recon, "_sweep_inactive_binding_stale_temps", side_effect=_counting_sweep):
+                    for cycle in range(1, 9):
+                        recon.reconcile_once()
+                        self.assertTrue(orphan_tmp.exists())
+                        if cycle < 6:
+                            self.assertIsNone(recon._inactive_temp_sweep_fence)
+                            self.assertEqual(sweep_count, cycle)
+                        else:
+                            self.assertEqual(recon._inactive_temp_sweep_fence, 1)
+                            self.assertEqual(recon._inactive_temp_sweep_deferred_targets, set())
+                            self.assertEqual(sweep_count, 6)
+            finally:
+                fcntl.flock(dir_fd, fcntl.LOCK_UN)
+                os.close(dir_fd)
+
+            self.assertTrue(store.release(recon._reconciler_id, recon._fence_token))
+            with patch.object(recon, "_fetch_fleet_state", return_value=([], set(), [])), \
+                 patch.object(recon, "_sweep_inactive_binding_stale_temps", side_effect=_counting_sweep):
+                recon.reconcile_once()
+            self.assertEqual(recon._fence_token, 2)
+            self.assertEqual(recon._inactive_temp_sweep_fence, 2)
+            self.assertFalse(orphan_tmp.exists())
+            self.assertEqual(sweep_count, 7)
+
+        # 5a. Retry re-verifies protection list (desired and excluded paused bindings).
+        for mode in ("desired", "paused"):
+            with tempfile.TemporaryDirectory() as d:
+                root = Path(d)
+                bid = f"reprotected-{mode}"
+                name, tmp = _write_temp(root, bid, "55555555", truncated_body, old_ns)
+                recon = PaperFleetReconciler(
+                    performance_state_root=str(root),
+                    poll_interval_seconds=999,
+                    leader_store=InMemoryFencedLeaderStore(),
+                    reconciler_id=f"r12-{mode}",
+                )
+                dir_fd = os.open(root, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
+                try:
+                    fcntl.flock(dir_fd, fcntl.LOCK_EX)
+                    with patch.object(recon, "_fetch_fleet_state", return_value=([], set(), [])):
+                        recon.reconcile_once()
+                    self.assertIsNone(recon._inactive_temp_sweep_fence)
+                    self.assertEqual(recon._inactive_temp_sweep_deferred_targets, {name})
+                finally:
+                    fcntl.flock(dir_fd, fcntl.LOCK_UN)
+                    os.close(dir_fd)
+
+                if mode == "desired":
+                    fleet = ([_make_binding(bid, status="active")], set(), [])
+                else:
+                    fleet = ([], {bid}, [_make_binding(bid, status="paused")])
+                with patch.object(recon, "_fetch_fleet_state", return_value=fleet), \
+                     patch.object(recon, "_start_worker", return_value=True):
+                    recon.reconcile_once()
+                self.assertTrue(tmp.exists())
+                self.assertEqual(recon._inactive_temp_sweep_fence, 1)
+                self.assertEqual(recon._inactive_temp_sweep_deferred_targets, set())
+
+        # 5b. Retry re-verifies content/identity mutation and converts to definite keep.
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            name, tmp = _write_temp(root, "mutated-retry", "66666666", truncated_body, old_ns)
+            recon = PaperFleetReconciler(
+                performance_state_root=str(root),
+                poll_interval_seconds=999,
+                leader_store=InMemoryFencedLeaderStore(),
+                reconciler_id="r12-mutated",
+            )
+            real_sweep = recon._sweep_inactive_binding_stale_temps
+            sweep_count = 0
+
+            def _counting_sweep(*args, **kwargs):
+                nonlocal sweep_count
+                sweep_count += 1
+                return real_sweep(*args, **kwargs)
+
+            dir_fd = os.open(root, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
+            try:
+                fcntl.flock(dir_fd, fcntl.LOCK_EX)
+                with patch.object(recon, "_fetch_fleet_state", return_value=([], set(), [])), \
+                     patch.object(recon, "_sweep_inactive_binding_stale_temps", side_effect=_counting_sweep):
+                    recon.reconcile_once()
+                self.assertIsNone(recon._inactive_temp_sweep_fence)
+                self.assertEqual(recon._inactive_temp_sweep_deferred_targets, {name})
+            finally:
+                fcntl.flock(dir_fd, fcntl.LOCK_UN)
+                os.close(dir_fd)
+
+            mutated_body = json.dumps(
+                {
+                    "schema_version": "paper_lifecycle_telemetry_outbox.v1",
+                    "pending": [{"event_id": "mutated"}],
+                }
+            )
+            tmp.write_text(mutated_body, encoding="utf-8")
+            os.utime(tmp, ns=(old_ns, old_ns))
+            with patch.object(recon, "_fetch_fleet_state", return_value=([], set(), [])), \
+                 patch.object(recon, "_sweep_inactive_binding_stale_temps", side_effect=_counting_sweep):
+                recon.reconcile_once()
+                self.assertTrue(tmp.exists())
+                self.assertEqual(recon._inactive_temp_sweep_fence, 1)
+                self.assertEqual(recon._inactive_temp_sweep_deferred_targets, set())
+                self.assertEqual(sweep_count, 2)
+                recon.reconcile_once()
+                self.assertEqual(sweep_count, 2)
+
+        # 5c. Leadership fence loss during retry aborts, demotes, and clears retry state.
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            name, tmp = _write_temp(root, "fence-retry", "77777777", truncated_body, old_ns)
+            clock = {"now": 1000.0}
+            store = InMemoryFencedLeaderStore()
+            recon_a = PaperFleetReconciler(
+                performance_state_root=str(root),
+                poll_interval_seconds=999,
+                leader_store=store,
+                reconciler_id="r12-fence-a",
+            )
+            recon_b = PaperFleetReconciler(
+                performance_state_root=str(root),
+                poll_interval_seconds=999,
+                leader_store=store,
+                reconciler_id="r12-fence-b",
+            )
+            real_inspect = pfr_mod.inspect_json_object_file
+            takeover = {"done": False, "b_acquired": False, "b_token": 0}
+
+            def _wrap_inspect(path, *args, **kwargs):
+                res = real_inspect(path, *args, **kwargs)
+                if not takeover["done"] and Path(path) == tmp:
+                    takeover["done"] = True
+                    clock["now"] += 60.0
+                    takeover["b_acquired"] = recon_b.try_acquire_lease()
+                    takeover["b_token"] = recon_b._fence_token
+                return res
+
+            with patch.object(pfr_mod.time, "time", side_effect=lambda: clock["now"]):
+                dir_fd = os.open(root, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
+                try:
+                    fcntl.flock(dir_fd, fcntl.LOCK_EX)
+                    with patch.object(recon_a, "_fetch_fleet_state", return_value=([], set(), [])):
+                        recon_a.reconcile_once()
+                    self.assertEqual(recon_a._fence_token, 1)
+                    self.assertIsNone(recon_a._inactive_temp_sweep_fence)
+                    self.assertEqual(recon_a._inactive_temp_sweep_deferred_targets, {name})
+                finally:
+                    fcntl.flock(dir_fd, fcntl.LOCK_UN)
+                    os.close(dir_fd)
+
+                with patch.object(pfr_mod, "inspect_json_object_file", side_effect=_wrap_inspect), \
+                     patch.object(recon_a, "_fetch_fleet_state", return_value=([], set(), [])):
+                    recon_a.reconcile_once()
+
+            self.assertTrue(takeover["done"])
+            self.assertTrue(takeover["b_acquired"])
+            self.assertEqual(takeover["b_token"], 2)
+            self.assertTrue(tmp.exists())
+            self.assertFalse(recon_a.is_leader)
+            self.assertIsNone(recon_a._inactive_temp_sweep_fence)
+            self.assertEqual(recon_a._inactive_temp_sweep_deferred_targets, set())
 
     def test_retirement_keeps_legacy_ledger_until_successor_adopts(self) -> None:
         from paper_fleet_reconciler import PaperFleetReconciler, _binding_state_filename

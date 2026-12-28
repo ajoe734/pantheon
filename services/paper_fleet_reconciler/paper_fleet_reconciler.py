@@ -46,7 +46,9 @@ Environment variables consumed by the reconciler:
 from __future__ import annotations
 
 import asyncio
+import contextlib
 from copy import deepcopy
+import errno
 import hashlib
 import importlib
 import json
@@ -54,6 +56,7 @@ import logging
 import os
 import re
 import socket
+import stat
 import subprocess
 import sys
 import threading
@@ -74,8 +77,17 @@ from services.execution.lean_runtime.paper_runtime import (
     _extract_verified_bridge, paper_account_identity, paper_account_state_filename,
 )
 from services.foundation.reliable_delivery import (
+    ORPHAN_STALE_TEMP_MIN_AGE_SECONDS,
+    _fd_stat_unchanged,
+    _is_stale_temp_candidate,
+    _open_regular_readonly,
+    _read_exact,
+    atomic_write_guard,
     atomic_write_text,
-    sweep_locked_stale_temp_siblings,
+    classify_json_object_file,
+    extract_stale_temp_target,
+    files_byte_identical,
+    inspect_json_object_file,
     sweep_stale_temp_siblings,
 )
 from services.runtime_auth import RuntimeManagerAuthConfig, resolve_runtime_manager_auth
@@ -103,6 +115,9 @@ _RESUME_ALLOWED_SAFE_MODES = frozenset({"normal", "normal_restored"})
 _RETIRED_BINDING_STORE_RE = re.compile(
     r"^[A-Za-z0-9._-]+-[0-9a-f]{12}\.json(?:\.lifecycle-outbox\.json(?:\.member-books\.json)?)?$"
 )
+_KEPT_RETIRED_TEMP_CACHE_MAX_ENTRIES = 1024
+_INACTIVE_TEMP_SWEEP_MAX_RETRIES = 5
+_INACTIVE_TEMP_SWEEP_MAX_DEFERRED_TARGETS = 1024
 
 _LOOP_CONTROLLER_NAME = "paper-fleet-reconciler"
 _LOOP_DEFAULT_ID = "capital_pool_execution"
@@ -537,8 +552,18 @@ class FileFencedLeaderStore:
             lock_handle.close()
 
     def validate(self, holder: str, token: int) -> bool:
-        lock_handle = self._locked()
+        self._lock_path.parent.mkdir(parents=True, exist_ok=True)
+        lock_handle = self._lock_path.open("a+", encoding="utf-8")
+        locked = False
         try:
+            try:
+                fcntl.flock(lock_handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                locked = True
+            except BlockingIOError:
+                # Avoid AB-BA deadlock when the leader file shares a directory
+                # with a cleaner holding atomic_write_guard; _write() uses
+                # atomic_write_text rename so direct read is atomic.
+                pass
             data = self._read()
             return (
                 str(data.get("holder") or "") == holder
@@ -546,7 +571,8 @@ class FileFencedLeaderStore:
                 and int(data.get("expires_at_ms") or 0) > int(time.time() * 1000)
             )
         finally:
-            fcntl.flock(lock_handle.fileno(), fcntl.LOCK_UN)
+            if locked:
+                fcntl.flock(lock_handle.fileno(), fcntl.LOCK_UN)
             lock_handle.close()
 
     def release(self, holder: str, token: int) -> bool:
@@ -794,6 +820,10 @@ class PaperFleetReconciler:
         if self._monitoring_session_store_path is not None:
             sweep_stale_temp_siblings(self._monitoring_session_store_path)
         self._inactive_temp_sweep_fence: Optional[int] = None
+        self._inactive_temp_sweep_retry_fence: Optional[int] = None
+        self._inactive_temp_sweep_retries: int = 0
+        self._inactive_temp_sweep_deferred_targets: Set[str] = set()
+        self._kept_retired_temp_cache: Dict[str, tuple[Any, ...]] = {}
         stale_after = (
             monitoring_heartbeat_stale_after_seconds
             if monitoring_heartbeat_stale_after_seconds is not None
@@ -902,6 +932,9 @@ class PaperFleetReconciler:
     def _demote_and_stop_workers(self) -> None:
         with self._lock:
             self._is_leader = False
+            self._inactive_temp_sweep_retry_fence = None
+            self._inactive_temp_sweep_retries = 0
+            self._inactive_temp_sweep_deferred_targets.clear()
             for binding_id in list(self._workers):
                 self._terminate_worker(
                     binding_id,
@@ -1044,6 +1077,7 @@ class PaperFleetReconciler:
             log.info("reconciler %s is follower; skipping worker spawn cycle", self._reconciler_id)
             self._demote_and_stop_workers()
             return self.snapshot()
+        original_fence = self._fence_token
 
         fleet = self._fetch_fleet_state()
         if fleet is None:
@@ -1059,7 +1093,10 @@ class PaperFleetReconciler:
             if bindings is not None
             else None
         )
-        if not self._has_current_fence():
+        if not self._cleanup_fence_valid(
+            require_fence=True,
+            expected_fence=original_fence,
+        ):
             self._demote_and_stop_workers()
             return self.snapshot()
 
@@ -1303,16 +1340,103 @@ class PaperFleetReconciler:
                     if w.status != "stopped"
                     and (w.process is None or w.process.poll() is None)
                 }
-                self._cleanup_retired_state_files(
-                    raw_excluded, desired_ids=set(desired), active_ids=active_worker_ids,
+                if not self._cleanup_fence_valid(
+                    require_fence=True,
+                    expected_fence=original_fence,
+                ):
+                    self._demote_and_stop_workers()
+                    self._cycle_count += 1
+                    self._last_reconcile_at = _iso_now()
+                    return self._snapshot()
+                removed_retired_ids = set(
+                    self._cleanup_retired_state_files(
+                        raw_excluded,
+                        desired_ids=set(desired),
+                        active_ids=active_worker_ids,
+                        require_fence=True,
+                        expected_fence=original_fence,
+                    )
                 )
-                fence_key = self._fence_token if self._leader_store is not None else 0
+                if not self._cleanup_fence_valid(
+                    require_fence=True,
+                    expected_fence=original_fence,
+                ):
+                    self._demote_and_stop_workers()
+                    self._cycle_count += 1
+                    self._last_reconcile_at = _iso_now()
+                    return self._snapshot()
+                fence_key = original_fence if self._leader_store is not None else 0
                 if self._inactive_temp_sweep_fence != fence_key:
-                    self._inactive_temp_sweep_fence = fence_key
+                    excluded_protected_ids = {
+                        str(b.get("binding_id") or "")
+                        for b in (raw_excluded or [])
+                        if isinstance(b, dict)
+                        and str(b.get("binding_id") or "")
+                        and (
+                            b.get("status") != "retired"
+                            or str(b.get("binding_id") or "") not in removed_retired_ids
+                        )
+                    }
+                    if self._inactive_temp_sweep_retry_fence != fence_key:
+                        self._inactive_temp_sweep_retry_fence = fence_key
+                        self._inactive_temp_sweep_retries = 0
+                        self._inactive_temp_sweep_deferred_targets.clear()
+                    is_retry = bool(self._inactive_temp_sweep_deferred_targets)
+                    retry_targets = (
+                        set(self._inactive_temp_sweep_deferred_targets)
+                        if is_retry
+                        else None
+                    )
+                    next_deferred_targets: Set[str] = set()
                     self._sweep_inactive_binding_stale_temps(
                         desired_bindings=desired,
                         active_ids=active_worker_ids,
+                        protected_ids=excluded_protected_ids,
+                        require_fence=True,
+                        expected_fence=original_fence,
+                        only_targets=retry_targets,
+                        deferred_targets=next_deferred_targets,
                     )
+                    if not self._cleanup_fence_valid(
+                        require_fence=True,
+                        expected_fence=original_fence,
+                    ):
+                        self._demote_and_stop_workers()
+                        self._cycle_count += 1
+                        self._last_reconcile_at = _iso_now()
+                        return self._snapshot()
+                    if next_deferred_targets:
+                        if is_retry:
+                            self._inactive_temp_sweep_retries += 1
+                        max_retries = max(
+                            int(
+                                getattr(
+                                    self,
+                                    "_inactive_temp_sweep_max_retries",
+                                    _INACTIVE_TEMP_SWEEP_MAX_RETRIES,
+                                )
+                            ),
+                            0,
+                        )
+                        if self._inactive_temp_sweep_retries < max_retries:
+                            self._inactive_temp_sweep_deferred_targets = set(
+                                sorted(next_deferred_targets)[
+                                    :_INACTIVE_TEMP_SWEEP_MAX_DEFERRED_TARGETS
+                                ]
+                            )
+                        else:
+                            log.warning(
+                                "inactive temp sweep retry cap reached (%d) for fence %d; %d target(s) deferred",
+                                max_retries,
+                                fence_key,
+                                len(next_deferred_targets),
+                            )
+                            self._inactive_temp_sweep_deferred_targets.clear()
+                            self._inactive_temp_sweep_fence = fence_key
+                    else:
+                        self._inactive_temp_sweep_deferred_targets.clear()
+                        self._inactive_temp_sweep_retries = 0
+                        self._inactive_temp_sweep_fence = fence_key
                 self._last_error = None
                 self._publish_snapshot()
                 self._publish_loop_truth(desired)
@@ -1321,19 +1445,366 @@ class PaperFleetReconciler:
             self._last_reconcile_at = _iso_now()
             return self._snapshot()
 
-    @staticmethod
-    def _json_file_has_pending(path: Path, keys: tuple[str, ...]) -> bool:
-        """True when the file is absent-of-pending proof is impossible (unreadable)
-        or any of ``keys`` holds work; a missing file has nothing pending."""
-        try:
-            payload = json.loads(path.read_text(encoding="utf-8"))
-        except FileNotFoundError:
+    def _cleanup_fence_valid(
+        self,
+        *,
+        require_fence: bool = False,
+        expected_fence: Optional[int] = None,
+    ) -> bool:
+        if not require_fence and getattr(self, "_leader_store", None) is None:
+            return True
+        if expected_fence is not None and (
+            expected_fence <= 0 or self._fence_token != expected_fence
+        ):
             return False
-        except (OSError, ValueError):
-            return True
+        return self._has_current_fence()
+
+    @staticmethod
+    def _stat_identity_sig(info: os.stat_result) -> tuple[int, int, int, int, int, int]:
+        return (
+            info.st_dev,
+            info.st_ino,
+            info.st_mode,
+            info.st_mtime_ns,
+            info.st_ctime_ns,
+            info.st_size,
+        )
+
+    @classmethod
+    def _lstat_file_state(
+        cls,
+        path: Path,
+    ) -> tuple[str, Optional[tuple[int, int, int, int, int, int]]]:
+        try:
+            info = os.lstat(path)
+        except FileNotFoundError:
+            return ("absent", None)
+        except OSError:
+            return ("unverifiable", None)
+        if not stat.S_ISREG(info.st_mode):
+            return ("unverifiable", None)
+        return ("regular", cls._stat_identity_sig(info))
+
+    @classmethod
+    def _snapshot_retired_file_state(
+        cls,
+        path: Path,
+        keys: tuple[str, ...],
+    ) -> tuple[str, Optional[tuple[int, int, int, int, int, int]]]:
+        kind, lsig = cls._lstat_file_state(path)
+        if kind == "absent":
+            return ("absent", None)
+        if kind != "regular" or lsig is None:
+            return ("unverifiable", None)
+        opened = _open_regular_readonly(path)
+        if opened is None:
+            return ("unverifiable", None)
+        fd, finfo = opened
+        try:
+            if cls._stat_identity_sig(finfo) != lsig:
+                return ("unverifiable", None)
+            read_status, raw = _read_exact(fd, finfo.st_size)
+            if read_status != "ok":
+                return ("unverifiable", None)
+            try:
+                extra = os.read(fd, 1)
+            except OSError:
+                return ("unverifiable", None)
+            if extra != b"":
+                return ("unverifiable", None)
+            if not _fd_stat_unchanged(fd, finfo):
+                return ("unverifiable", None)
+        finally:
+            os.close(fd)
+
+        def _reject_duplicate_pairs(pairs: List[tuple[str, Any]]) -> Dict[str, Any]:
+            obj: Dict[str, Any] = {}
+            for key, value in pairs:
+                if key in obj:
+                    raise ValueError(f"duplicate JSON key: {key!r}")
+                obj[key] = value
+            return obj
+
+        def _reject_constant(value: str) -> Any:
+            raise ValueError(f"invalid JSON constant: {value}")
+
+        try:
+            payload = json.loads(
+                raw.decode("utf-8"),
+                object_pairs_hook=_reject_duplicate_pairs,
+                parse_constant=_reject_constant,
+            )
+        except (UnicodeDecodeError, ValueError, TypeError):
+            return ("unverifiable", None)
         if not isinstance(payload, dict):
-            return True
-        return any(payload.get(key) for key in keys)
+            return ("unverifiable", None)
+        if any(payload.get(key) for key in keys):
+            return ("pending", lsig)
+        return ("clean", lsig)
+
+    @classmethod
+    def _json_file_has_pending(cls, path: Path, keys: tuple[str, ...]) -> bool:
+        """True when absent-of-pending proof is impossible (unreadable/non-regular)
+        or any of ``keys`` holds work; a missing file has nothing pending."""
+        return cls._snapshot_retired_file_state(path, keys)[0] not in ("absent", "clean")
+
+    @classmethod
+    def _list_temp_sibling_entries(
+        cls,
+        target: Path,
+    ) -> Optional[Dict[str, Optional[tuple[int, int, int, int, int, int]]]]:
+        try:
+            entries = list(os.scandir(target.parent))
+        except OSError:
+            return None
+        found: Dict[str, Optional[tuple[int, int, int, int, int, int]]] = {}
+        for entry in entries:
+            if not _is_stale_temp_candidate(target.name, entry.name):
+                continue
+            try:
+                info = os.lstat(entry.path)
+            except OSError:
+                found[entry.name] = None
+                continue
+            found[entry.name] = (
+                cls._stat_identity_sig(info)
+                if stat.S_ISREG(info.st_mode)
+                else None
+            )
+        return found
+
+    def _sweep_safe_retired_temp_siblings(
+        self,
+        target: Path,
+        *,
+        min_age_seconds: float = ORPHAN_STALE_TEMP_MIN_AGE_SECONDS,
+        now_ns: Optional[int] = None,
+        require_fence: bool = False,
+        expected_fence: Optional[int] = None,
+        deferred: Optional[List[Path]] = None,
+    ) -> tuple[List[Path], List[Path]]:
+        """Sweep temp siblings of a retired/inactive target without mtime bypass.
+
+        Enforces an unconditional age gate (strictly older than ``min_age_seconds``)
+        regardless of whether ``target`` exists or is newer. Outbox temps are removed
+        only when corrupt/truncated or valid ``paper_lifecycle_telemetry_outbox.v1``
+        with empty ``pending`` and no duplicate top-level keys; other store temps are
+        removed only when corrupt/truncated or byte-identical to ``target``.
+        Recent, pending, unknown-schema, unreadable, and symlink entries are kept.
+        """
+        effective_expected_fence = expected_fence
+        if effective_expected_fence is None and (
+            require_fence or getattr(self, "_leader_store", None) is not None
+        ):
+            effective_expected_fence = getattr(self, "_fence_token", 0)
+
+        try:
+            entries = list(os.scandir(target.parent))
+        except OSError:
+            return ([], [target])
+        candidates: List[Path] = []
+        unverifiable_entries: List[Path] = []
+        for entry in entries:
+            if not _is_stale_temp_candidate(target.name, entry.name):
+                continue
+            try:
+                info = os.lstat(entry.path)
+            except OSError:
+                unverifiable_entries.append(Path(entry.path))
+                continue
+            if stat.S_ISREG(info.st_mode):
+                candidates.append(Path(entry.path))
+            else:
+                unverifiable_entries.append(Path(entry.path))
+        if not candidates:
+            return ([], unverifiable_entries)
+
+        pre_target_state = self._lstat_file_state(target)
+        if pre_target_state[0] == "unverifiable":
+            return ([], unverifiable_entries + candidates)
+
+        if not self._cleanup_fence_valid(
+            require_fence=require_fence,
+            expected_fence=effective_expected_fence,
+        ):
+            return ([], unverifiable_entries + candidates)
+
+        lock_fd: Optional[int] = None
+        if target.name.endswith(".member-books.json"):
+            lock_path = target.with_name(f"{target.name}.lock")
+            open_flags = (
+                os.O_CREAT
+                | os.O_RDWR
+                | getattr(os, "O_NOFOLLOW", 0)
+                | getattr(os, "O_NONBLOCK", 0)
+            )
+            try:
+                lock_fd = os.open(lock_path, open_flags, 0o600)
+                if not stat.S_ISREG(os.fstat(lock_fd).st_mode):
+                    os.close(lock_fd)
+                    return ([], unverifiable_entries + candidates)
+            except OSError:
+                if lock_fd is not None:
+                    os.close(lock_fd)
+                return ([], unverifiable_entries + candidates)
+            try:
+                fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except OSError as exc:
+                os.close(lock_fd)
+                if deferred is not None and (
+                    isinstance(exc, BlockingIOError)
+                    or exc.errno in (errno.EAGAIN, errno.EWOULDBLOCK)
+                ):
+                    deferred.extend(candidates)
+                return ([], unverifiable_entries + candidates)
+
+        effective_now_ns = time.time_ns() if now_ns is None else int(now_ns)
+        min_age_ns = int(float(min_age_seconds) * 1_000_000_000)
+        is_outbox = target.name.endswith(".lifecycle-outbox.json")
+        fence_key = (
+            getattr(self, "_fence_token", 0)
+            if getattr(self, "_leader_store", None) is not None
+            else 0
+        )
+        kept_cache = self.__dict__.setdefault("_kept_retired_temp_cache", {})
+        reported = self.__dict__.setdefault("_kept_temp_reported", set())
+        target_sig: Optional[tuple[int, int, int, int, int, int]] = (
+            pre_target_state[1] if pre_target_state[0] == "regular" else None
+        )
+        cache_target_sig = None if is_outbox else target_sig
+        removed: List[Path] = []
+        kept: List[Path] = list(unverifiable_entries)
+        sorted_candidates = sorted(candidates)
+        try:
+            for idx, temp_path in enumerate(sorted_candidates):
+                if not self._cleanup_fence_valid(
+                    require_fence=require_fence,
+                    expected_fence=effective_expected_fence,
+                ):
+                    kept.extend(sorted_candidates[idx:])
+                    break
+                try:
+                    info = os.lstat(temp_path)
+                except OSError:
+                    kept.append(temp_path)
+                    continue
+                if not stat.S_ISREG(info.st_mode):
+                    kept.append(temp_path)
+                    continue
+                temp_key = str(temp_path)
+                if (effective_now_ns - info.st_mtime_ns) <= min_age_ns:
+                    kept_cache.pop(temp_key, None)
+                    kept.append(temp_path)
+                    key = (temp_key, info.st_mtime_ns, info.st_size)
+                    if key not in reported:
+                        if len(reported) >= _KEPT_RETIRED_TEMP_CACHE_MAX_ENTRIES:
+                            reported.pop()
+                        reported.add(key)
+                        log.warning(
+                            "kept recent retired temp file for %s: %s (%d bytes)",
+                            target,
+                            temp_path,
+                            info.st_size,
+                        )
+                    continue
+                temp_sig = self._stat_identity_sig(info)
+                cache_sig = (fence_key, temp_sig, cache_target_sig)
+                if kept_cache.get(temp_key) == cache_sig:
+                    kept.append(temp_path)
+                    continue
+                reason: Optional[str] = None
+                if is_outbox:
+                    inspection = inspect_json_object_file(
+                        temp_path,
+                        inspect_outbox_pending=True,
+                    )
+                    if inspection["status"] == "invalid":
+                        reason = "corrupt"
+                    elif (
+                        inspection["status"] == "valid"
+                        and inspection["schema_version"]
+                        == "paper_lifecycle_telemetry_outbox.v1"
+                        and inspection["pending_empty"] is True
+                        and not inspection["has_duplicate_keys"]
+                    ):
+                        reason = "empty_pending"
+                else:
+                    status = classify_json_object_file(temp_path)
+                    if status == "invalid":
+                        reason = "corrupt"
+                    elif status == "valid" and files_byte_identical(temp_path, target):
+                        reason = "identical"
+                if reason is None:
+                    if (
+                        temp_key not in kept_cache
+                        and len(kept_cache) >= _KEPT_RETIRED_TEMP_CACHE_MAX_ENTRIES
+                    ):
+                        kept_cache.pop(next(iter(kept_cache)), None)
+                    kept_cache[temp_key] = cache_sig
+                    kept.append(temp_path)
+                    key = (temp_key, info.st_mtime_ns, info.st_size)
+                    if key not in reported:
+                        if len(reported) >= _KEPT_RETIRED_TEMP_CACHE_MAX_ENTRIES:
+                            reported.pop()
+                        reported.add(key)
+                        log.warning(
+                            "kept unverifiable/pending retired temp file for %s: %s (%d bytes)",
+                            target,
+                            temp_path,
+                            info.st_size,
+                        )
+                    continue
+                with atomic_write_guard(target, blocking=False) as acquired:
+                    if not acquired:
+                        kept_cache.pop(temp_key, None)
+                        kept.extend(sorted_candidates[idx:])
+                        if deferred is not None:
+                            deferred.extend(sorted_candidates[idx:])
+                        break
+                    if not self._cleanup_fence_valid(
+                        require_fence=require_fence,
+                        expected_fence=effective_expected_fence,
+                    ):
+                        kept_cache.pop(temp_key, None)
+                        kept.extend(sorted_candidates[idx:])
+                        break
+                    if self._lstat_file_state(target) != pre_target_state:
+                        kept_cache.pop(temp_key, None)
+                        kept.extend(sorted_candidates[idx:])
+                        if deferred is not None:
+                            deferred.extend(sorted_candidates[idx:])
+                        break
+                    try:
+                        current = os.lstat(temp_path)
+                        if (
+                            stat.S_ISREG(current.st_mode)
+                            and self._stat_identity_sig(current) == temp_sig
+                        ):
+                            os.unlink(temp_path)
+                            kept_cache.pop(temp_key, None)
+                            removed.append(temp_path)
+                            log.warning(
+                                "removed %s retired temp file for %s: %s (%d bytes)",
+                                reason,
+                                target,
+                                temp_path,
+                                info.st_size,
+                            )
+                        else:
+                            kept_cache.pop(temp_key, None)
+                            kept.append(temp_path)
+                            if deferred is not None and stat.S_ISREG(current.st_mode):
+                                deferred.append(temp_path)
+                    except OSError:
+                        kept_cache.pop(temp_key, None)
+                        kept.append(temp_path)
+                        continue
+        finally:
+            if lock_fd is not None:
+                with contextlib.suppress(OSError):
+                    fcntl.flock(lock_fd, fcntl.LOCK_UN)
+                os.close(lock_fd)
+        return (removed, kept)
 
     def _cleanup_retired_state_files(
         self,
@@ -1341,17 +1812,32 @@ class PaperFleetReconciler:
         *,
         desired_ids: Set[str],
         active_ids: Set[str],
+        require_fence: bool = False,
+        expected_fence: Optional[int] = None,
     ) -> List[str]:
         """Remove state/outbox/temp files of retired bindings with nothing pending.
 
         Only bindings the runtime-manager reports as ``retired`` (the retirement
         acknowledgement) whose worker is gone are touched; a binding that is
         desired or still has a worker keeps every file, and unreadable or
-        non-empty pending state keeps the files for diagnosis.
+        non-empty pending state (or any recent, pending, or unverifiable temp
+        sibling), any concurrent identity/pending/temp mutation, or loss of
+        leader fence stops cleanup and keeps all target files for diagnosis.
         """
+        effective_expected_fence = expected_fence
+        if effective_expected_fence is None and (
+            require_fence or getattr(self, "_leader_store", None) is not None
+        ):
+            effective_expected_fence = getattr(self, "_fence_token", 0)
+
         removed_for: List[str] = []
         root = self._performance_state_root
         for binding in excluded or []:
+            if not self._cleanup_fence_valid(
+                require_fence=require_fence,
+                expected_fence=effective_expected_fence,
+            ):
+                return removed_for
             if not isinstance(binding, dict) or binding.get("status") != "retired":
                 continue
             binding_id = str(binding.get("binding_id") or "")
@@ -1359,9 +1845,20 @@ class PaperFleetReconciler:
                 continue
             state = root / _binding_state_filename(binding_id)
             outbox = state.with_name(f"{state.name}.lifecycle-outbox.json")
-            if self._json_file_has_pending(
+            pre_state_status, pre_state_sig = self._snapshot_retired_file_state(
                 state, ("pending_fill_publications", "pending_performance_pair")
-            ) or self._json_file_has_pending(outbox, ("pending",)):
+            )
+            pre_outbox_status, pre_outbox_sig = self._snapshot_retired_file_state(
+                outbox, ("pending",)
+            )
+            if pre_state_status not in ("absent", "clean") or pre_outbox_status not in (
+                "absent",
+                "clean",
+            ):
+                continue
+            pre_state_temps = self._list_temp_sibling_entries(state)
+            pre_outbox_temps = self._list_temp_sibling_entries(outbox)
+            if pre_state_temps is None or pre_outbox_temps is None:
                 continue
             # Legacy per-binding *.lifecycle-outbox.json.member-books.json files
             # are intentionally kept so MemberVirtualBooks can lazily carry in
@@ -1386,18 +1883,128 @@ class PaperFleetReconciler:
             targets = [outbox]
             if adopted:
                 targets.append(state)
+            pre_locks: Dict[
+                Path, tuple[str, Optional[tuple[int, int, int, int, int, int]]]
+            ] = {}
+            lock_unverifiable = False
             for target in targets:
-                sweep_stale_temp_siblings(target)
-                for extra in (
-                    target,
+                for lp in (
                     target.with_name(f".{target.name}.lock"),
                     target.with_name(f"{target.name}.lock"),
                 ):
-                    try:
-                        extra.unlink(missing_ok=True)
-                    except OSError:
-                        log.warning("retired state cleanup failed for %s", extra)
-            removed_for.append(binding_id)
+                    lp_state = self._lstat_file_state(lp)
+                    pre_locks[lp] = lp_state
+                    if lp_state[0] == "unverifiable":
+                        lock_unverifiable = True
+            if lock_unverifiable:
+                continue
+            any_kept = False
+            for target in targets:
+                if not self._cleanup_fence_valid(
+                    require_fence=require_fence,
+                    expected_fence=effective_expected_fence,
+                ):
+                    return removed_for
+                _removed, kept = self._sweep_safe_retired_temp_siblings(
+                    target,
+                    require_fence=require_fence,
+                    expected_fence=effective_expected_fence,
+                )
+                if not self._cleanup_fence_valid(
+                    require_fence=require_fence,
+                    expected_fence=effective_expected_fence,
+                ):
+                    return removed_for
+                if kept:
+                    any_kept = True
+            if any_kept:
+                continue
+            with atomic_write_guard(outbox, blocking=False) as acquired:
+                if not acquired:
+                    continue
+                if not self._cleanup_fence_valid(
+                    require_fence=require_fence,
+                    expected_fence=effective_expected_fence,
+                ):
+                    return removed_for
+                post_state_status, post_state_sig = self._snapshot_retired_file_state(
+                    state, ("pending_fill_publications", "pending_performance_pair")
+                )
+                post_outbox_status, post_outbox_sig = self._snapshot_retired_file_state(
+                    outbox, ("pending",)
+                )
+                if (post_state_status, post_state_sig) != (
+                    pre_state_status,
+                    pre_state_sig,
+                ) or (post_outbox_status, post_outbox_sig) != (
+                    pre_outbox_status,
+                    pre_outbox_sig,
+                ):
+                    continue
+                post_outbox_temps = self._list_temp_sibling_entries(outbox)
+                post_state_temps = self._list_temp_sibling_entries(state)
+                if post_outbox_temps is None or post_state_temps is None:
+                    continue
+                if post_outbox_temps:
+                    continue
+                if state in targets:
+                    if post_state_temps:
+                        continue
+                elif any(
+                    name not in pre_state_temps or pre_state_temps[name] != sig
+                    for name, sig in post_state_temps.items()
+                ):
+                    continue
+                if any(
+                    self._lstat_file_state(lp) != pre_lock_state
+                    for lp, pre_lock_state in pre_locks.items()
+                ):
+                    continue
+                target_pre = {
+                    outbox: (pre_outbox_status, pre_outbox_sig),
+                    state: (pre_state_status, pre_state_sig),
+                }
+                binding_aborted = False
+                for target in targets:
+                    pre_status, pre_sig = target_pre[target]
+                    if pre_status == "clean":
+                        if not self._cleanup_fence_valid(
+                            require_fence=require_fence,
+                            expected_fence=effective_expected_fence,
+                        ):
+                            return removed_for
+                        if self._lstat_file_state(target) != ("regular", pre_sig):
+                            binding_aborted = True
+                            break
+                        try:
+                            os.unlink(target)
+                        except OSError:
+                            log.warning("retired state cleanup failed for %s", target)
+                            binding_aborted = True
+                            break
+                    for lp in (
+                        target.with_name(f".{target.name}.lock"),
+                        target.with_name(f"{target.name}.lock"),
+                    ):
+                        lk_kind, lk_sig = pre_locks[lp]
+                        if lk_kind != "regular":
+                            continue
+                        if not self._cleanup_fence_valid(
+                            require_fence=require_fence,
+                            expected_fence=effective_expected_fence,
+                        ):
+                            return removed_for
+                        if self._lstat_file_state(lp) != ("regular", lk_sig):
+                            binding_aborted = True
+                            break
+                        try:
+                            os.unlink(lp)
+                        except OSError:
+                            log.warning("retired state cleanup failed for %s", lp)
+                    if binding_aborted:
+                        break
+                if not binding_aborted:
+                    removed_for.append(binding_id)
         return removed_for
 
     def _sweep_inactive_binding_stale_temps(
@@ -1405,31 +2012,40 @@ class PaperFleetReconciler:
         *,
         desired_bindings: Dict[str, Dict[str, Any]],
         active_ids: Set[str],
+        protected_ids: Optional[Set[str]] = None,
+        min_age_seconds: float = ORPHAN_STALE_TEMP_MIN_AGE_SECONDS,
+        now_ns: Optional[int] = None,
+        require_fence: bool = False,
+        expected_fence: Optional[int] = None,
+        only_targets: Optional[Set[str]] = None,
+        deferred_targets: Optional[Set[str]] = None,
     ) -> List[Path]:
         """Sweep stale temp siblings for retired/inactive per-binding JSON files.
 
         Runs once per leadership epoch over a single non-recursive scandir of
-        ``_performance_state_root``. Active/desired bindings and shared
-        ``paper-account-*`` ledgers are never touched; temps newer than the real
-        file are kept and reported by ``sweep_stale_temp_siblings``.
+        ``_performance_state_root``; when ``only_targets`` is provided (bounded
+        same-epoch retry after transient contention), re-checks only those
+        targets against the live protection list without re-scanning unrelated
+        permanently kept files. Active, desired, and non-retired excluded
+        (e.g. paused) bindings plus shared ``paper-account-*`` ledgers are never
+        touched. Also discovers orphan ``.tmp`` siblings whose real file is
+        already absent. Delegates every target to
+        ``_sweep_safe_retired_temp_siblings`` so age, pending, and schema gates
+        are never bypassed by a newer real file.
         """
+        effective_expected_fence = expected_fence
+        if effective_expected_fence is None and (
+            require_fence or getattr(self, "_leader_store", None) is not None
+        ):
+            effective_expected_fence = getattr(self, "_fence_token", 0)
+        if not self._cleanup_fence_valid(
+            require_fence=require_fence,
+            expected_fence=effective_expected_fence,
+        ):
+            return []
         root = self._performance_state_root
-        try:
-            entries = list(os.scandir(root))
-        except OSError:
-            return []
-        regular_entries = []
-        for entry in entries:
-            try:
-                if entry.is_file(follow_symlinks=False):
-                    regular_entries.append(entry)
-            except OSError:
-                continue
-        tmp_names = [e.name for e in regular_entries if e.name.endswith(".tmp")]
-        if not tmp_names:
-            return []
         active_targets: Set[str] = set()
-        for bid in set(desired_bindings) | set(active_ids):
+        for bid in set(desired_bindings) | set(active_ids) | set(protected_ids or ()):
             base = _binding_state_filename(bid)
             active_targets.add(base)
             active_targets.add(f"{base}.lifecycle-outbox.json")
@@ -1440,29 +2056,76 @@ class PaperFleetReconciler:
                     active_targets.add(paper_account_state_filename(binding))
                 except (KeyError, ValueError, TypeError):
                     continue
+        candidate_targets: Set[str] = set()
+        if only_targets is not None:
+            for name in only_targets:
+                if (
+                    name
+                    and name not in active_targets
+                    and not name.startswith(".")
+                    and not name.startswith("paper-account-")
+                    and _RETIRED_BINDING_STORE_RE.fullmatch(name) is not None
+                ):
+                    candidate_targets.add(name)
+            if not candidate_targets:
+                return []
+        else:
+            try:
+                entries = list(os.scandir(root))
+            except OSError:
+                return []
+            regular_entries = []
+            for entry in entries:
+                try:
+                    if entry.is_file(follow_symlinks=False):
+                        regular_entries.append(entry)
+                except OSError:
+                    continue
+            tmp_names = [e.name for e in regular_entries if e.name.endswith(".tmp")]
+            if not tmp_names:
+                return []
+            for entry in regular_entries:
+                name = entry.name
+                if (
+                    name in active_targets
+                    or name.startswith(".")
+                    or name.startswith("paper-account-")
+                    or not _RETIRED_BINDING_STORE_RE.fullmatch(name)
+                    or not any(name in t for t in tmp_names)
+                ):
+                    continue
+                candidate_targets.add(name)
+            for tmp_name in tmp_names:
+                extracted = extract_stale_temp_target(tmp_name, _RETIRED_BINDING_STORE_RE)
+                if (
+                    extracted is None
+                    or extracted in active_targets
+                    or extracted.startswith("paper-account-")
+                ):
+                    continue
+                candidate_targets.add(extracted)
+
+        effective_now_ns = time.time_ns() if now_ns is None else int(now_ns)
         removed: List[Path] = []
-        for entry in regular_entries:
-            name = entry.name
-            if (
-                name in active_targets
-                or name.startswith(".")
-                or name.startswith("paper-account-")
-                or not _RETIRED_BINDING_STORE_RE.fullmatch(name)
-                or not any(name in t for t in tmp_names)
+        for name in sorted(candidate_targets):
+            if not self._cleanup_fence_valid(
+                require_fence=require_fence,
+                expected_fence=effective_expected_fence,
             ):
-                continue
-            target = Path(entry.path)
-            if name.endswith(".member-books.json"):
-                removed.extend(
-                    sweep_locked_stale_temp_siblings(
-                        target,
-                        lock_path=target.with_name(f"{target.name}.lock"),
-                        keep_newer=True,
-                        nonblocking=True,
-                    )
-                )
-            else:
-                removed.extend(sweep_stale_temp_siblings(target, keep_newer=True))
+                break
+            target = root / name
+            target_deferred: List[Path] = []
+            target_removed, _ = self._sweep_safe_retired_temp_siblings(
+                target,
+                min_age_seconds=min_age_seconds,
+                now_ns=effective_now_ns,
+                require_fence=require_fence,
+                expected_fence=effective_expected_fence,
+                deferred=target_deferred,
+            )
+            if target_deferred and deferred_targets is not None:
+                deferred_targets.add(name)
+            removed.extend(target_removed)
         return removed
 
     def _run_loop(self) -> None:
