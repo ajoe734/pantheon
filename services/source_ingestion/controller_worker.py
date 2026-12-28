@@ -863,13 +863,19 @@ def _iso_date_after(run_date: str, session_date: Any) -> bool:
         return False
 
 
+from .chip_publication_schedule import (
+    CHIP_PUBLICATION_SCHEDULES,
+    governed_chip_session_day as _governed_chip_session_day,
+    latest_published_chip_session,
+)
+
 _TAIWAN_SESSION_CONNECTOR_IDS = frozenset(
-    {"tw-finmind-broker-daily-report", "tw-taifex-futures-options-chip", "tw-twse-tpex-official-market"}
+    {"tw-finmind-broker-daily-report", "tw-twse-tpex-official-market", *CHIP_PUBLICATION_SCHEDULES}
 )
 
 
 def _latest_eligible_session(connector_id: str, now: datetime | None) -> Any:
-    """Latest closed (TWSE/TAIFEX 13:30) or published (FinMind 18:00) Taipei session.
+    """Latest published chip/broker session or closed (TWSE official 13:30) Taipei session.
 
     None for connectors without governed Taiwan session eligibility: nothing is deferred."""
     if connector_id not in _TAIWAN_SESSION_CONNECTOR_IDS:
@@ -877,19 +883,16 @@ def _latest_eligible_session(connector_id: str, now: datetime | None) -> Any:
     from datetime import time as _time, timedelta
 
     from .connectors.finmind_taiwan import latest_published_broker_session
-    from .connectors.taiwan_official import governed_taiwan_calendar_evidence
-
-    def is_session_day(day: Any) -> bool:
-        evidence = governed_taiwan_calendar_evidence(venue="TWSE", trade_date=day.isoformat())
-        return day.weekday() < 5 and (not evidence or day.isoformat() not in (evidence.get("holidays") or {}))
 
     current = now or datetime.now(timezone.utc)
     if connector_id == "tw-finmind-broker-daily-report":
-        return latest_published_broker_session(current, is_session_day=is_session_day)
+        return latest_published_broker_session(current, is_session_day=_governed_chip_session_day)
+    if connector_id in CHIP_PUBLICATION_SCHEDULES:
+        return latest_published_chip_session(connector_id, current, is_session_day=_governed_chip_session_day)
     taipei = current.astimezone(timezone(timedelta(hours=8)))
     cursor = taipei.date() if taipei.time() >= _time(13, 30) else taipei.date() - timedelta(days=1)
     for _ in range(20):
-        if is_session_day(cursor):
+        if _governed_chip_session_day(cursor):
             break
         cursor -= timedelta(days=1)
     return cursor

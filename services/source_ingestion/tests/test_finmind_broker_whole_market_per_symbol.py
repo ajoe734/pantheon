@@ -386,3 +386,60 @@ def test_refusal_http_codes_are_not_transient(monkeypatch, code, cls):
     with pytest.raises(cls) as caught:
         fetcher._get_raw("https://api.finmindtrade.com/api/v4/data", token=TOKEN)
     assert not isinstance(caught.value, fm.FinMindTransientError)
+
+
+@pytest.mark.parametrize(
+    ("case", "expected_rc", "expected_day", "expected_passed"),
+    [
+        ("sat_missing", 1, "2026-10-03", False),
+        ("sat_complete", 0, "2026-10-03", True),
+        ("older_partial", 1, "2026-10-02", False),
+    ],
+)
+def test_prelease_probe_uses_governed_saturday_session_and_oldest_pending(
+    tmp_path, monkeypatch, capsys, case, expected_rc, expected_day, expected_passed
+):
+    from scripts.tw_refresh_outcome_summary import broker_prelease_python
+    from services.source_ingestion.connectors import taiwan_official
+
+    test_cal = {
+        "coverage_start": "2026-10-01",
+        "coverage_end": "2026-10-06",
+        "holidays": {"2026-10-05": "test_holiday"},
+        "trading_days": ["2026-10-01", "2026-10-02", "2026-10-03", "2026-10-06"],
+    }
+    expected = {"1101", "2330"}
+    pinned_now = datetime(2026, 10, 5, 11, 30, tzinfo=timezone.utc)
+    fri_reqs = 1 if case == "older_partial" else 2
+    fbb.run_whole_market_session(
+        market_data_root=tmp_path, trade_date="2026-10-02", fetcher=Fetcher(),
+        expected_symbols=expected, now=lambda: datetime(2026, 10, 2, 12, 0, tzinfo=timezone.utc),
+        monotonic=Clock().monotonic, sleep=Clock().sleep, max_requests=fri_reqs,
+    )
+    if case in ("sat_complete", "older_partial"):
+        fbb.run_whole_market_session(
+            market_data_root=tmp_path, trade_date="2026-10-03", fetcher=Fetcher(),
+            expected_symbols=expected, now=lambda: datetime(2026, 10, 3, 12, 0, tzinfo=timezone.utc),
+            monotonic=Clock().monotonic, sleep=Clock().sleep, max_requests=2,
+        )
+
+    real_latest = fm.latest_published_broker_session
+
+    def _pinned_latest(_now, *, is_session_day=None, max_lookback_days=20):
+        return real_latest(pinned_now, is_session_day=is_session_day, max_lookback_days=max_lookback_days)
+
+    monkeypatch.setattr(taiwan_official, "governed_taiwan_calendar_evidence", lambda venue="TWSE", trade_date="": test_cal)
+    monkeypatch.setattr(fm, "latest_published_broker_session", _pinned_latest)
+    monkeypatch.setattr(fbb, "traded_share_symbols", lambda *a: expected)
+    monkeypatch.setenv("SOURCE_INGEST_MARKET_DATA_STORAGE_ROOT", str(tmp_path))
+    monkeypatch.setattr(fm.FinMindLiveFetcher, "fetch_broker_report", lambda *a: pytest.fail("provider request in prelease check"))
+
+    before = {str(p): (p.stat().st_size, p.stat().st_mtime_ns) for p in tmp_path.rglob("*") if p.is_file()}
+    capsys.readouterr()
+    with pytest.raises(SystemExit) as result:
+        exec(compile(broker_prelease_python(), "<broker-prelease>", "exec"), {})
+    out = json.loads(capsys.readouterr().out.strip())
+    assert result.value.code == expected_rc, out
+    assert out["trade_date"] == expected_day and out["passed"] is expected_passed, out
+    after = {str(p): (p.stat().st_size, p.stat().st_mtime_ns) for p in tmp_path.rglob("*") if p.is_file()}
+    assert before == after

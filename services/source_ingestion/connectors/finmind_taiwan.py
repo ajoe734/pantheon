@@ -162,7 +162,9 @@ def latest_published_broker_session(
     now_t = now.astimezone(_TAIPEI_TZ)
     cursor = now_t.date() if now_t.timetz().replace(tzinfo=None) >= FINMIND_BROKER_PUBLICATION_TIME_TAIPEI else now_t.date() - timedelta(days=1)
     for _ in range(max_lookback_days):
-        if cursor.weekday() < 5 and (is_session_day is None or is_session_day(cursor)):
+        # A governed-calendar predicate decides weekends itself (calendar-declared Saturday sessions).
+        weekend_decided = getattr(is_session_day, "authoritative_weekends", False)
+        if (weekend_decided or cursor.weekday() < 5) and (is_session_day is None or is_session_day(cursor)):
             return cursor
         cursor -= timedelta(days=1)
     raise ValueError("no published broker session found within lookback window")

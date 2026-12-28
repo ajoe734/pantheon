@@ -2565,7 +2565,7 @@ def test_taiwan_preflight_taifex_ssf_does_not_skip_when_twse_is_fresh() -> None:
         "latest_source_record": {
             "source_id": "tw-taifex:taifex_ssf_contracts:QFF:202611:abc",
             "status": "normalized",
-            "metadata": {"date": "2026-11-05", "dataset": "taifex_ssf_contracts", "schema_hash": "tw_taifex_ssf_contracts.v1"},
+            "metadata": {"underlying_code": "2330", "date": "2026-11-05", "dataset": "taifex_ssf_contracts", "schema_hash": "tw_taifex_ssf_contracts.v1"},
             "provenance": {"dataset": "taifex_ssf_contracts", "schema_hash": "tw_taifex_ssf_contracts.v1"},
         },
     }
@@ -5484,6 +5484,7 @@ def _chip_readback_entry(
         "date": session_date,
         "underlying_code": underlying_code,
         "available_time": event_time or last_success_at,
+        "provider_listed_count": 1,
         "normalized_row": {"date": session_date, "venue": venue, "underlying_code": underlying_code},
     }
     provenance: dict[str, Any] = {
@@ -5497,7 +5498,7 @@ def _chip_readback_entry(
         "connector_id": connector_id,
         "freshness": {
             "last_success_at": last_success_at,
-            "latest_receipt": {"ingest_run_id": run_id, "source_timestamp": event_time or last_success_at},
+            "latest_receipt": {"ingest_run_id": run_id, "source_timestamp": event_time or last_success_at, "normalized_count": 1},
             "source_timestamp": event_time or last_success_at,
             "source_timestamp_status": "valid",
             "status": "fresh",
@@ -6238,6 +6239,7 @@ def test_twse_margin_stored_empty_date_shape_shared_helper_and_missing_fields_er
             "source_timestamp_status": "valid",
             "status": "fresh",
             "latest_receipt": {
+                "normalized_count": 1310,
                 "ingest_run_id": "ingest-2f56b4efe47f",
                 "connector_id": "tw-official-twse-margin-balances",
                 "status": "completed",
@@ -6706,6 +6708,7 @@ def test_preflight_and_readback_take_shared_helpers_from_running_script_not_host
             "source_timestamp_status": "valid",
             "status": "fresh",
             "latest_receipt": {
+                "normalized_count": 1310,
                 "ingest_run_id": twse_margin_run_id,
                 "connector_id": "tw-official-twse-margin-balances",
                 "status": "completed",

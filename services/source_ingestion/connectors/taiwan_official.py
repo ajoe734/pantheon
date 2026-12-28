@@ -773,19 +773,88 @@ def _float(value: Any) -> float | None:
         return None
 
 
-def _roc_date_to_iso(value: Any) -> str:
-    text = _text(value)
-    if not text:
+_STRICT_TW_DATE_RE = re.compile(r"(\d{3,4})(?:([-/])(\d{2})\2(\d{2})|(\d{2})(\d{2}))")
+_CHIP_RAW_DATE_SQUASHED_KEYS = frozenset({"date", "日期", "資料日期", "tradedate"})
+
+
+def _raw_date_text(value: Any) -> str | None:
+    if value is None:
+        return None
+    if isinstance(value, str):
+        text = value.strip()
+        return text if text else None
+    return str(value).strip()
+
+
+def _extract_payload_raw_dates(payload: Mapping[str, Any]) -> dict[str, Any]:
+    return {
+        str(key): val
+        for key, val in payload.items()
+        if _squash_key(str(key)) in _CHIP_RAW_DATE_SQUASHED_KEYS and _raw_date_text(val) is not None
+    }
+
+
+def _parse_strict_tw_date(value: Any) -> date | None:
+    if isinstance(value, bool):
+        return None
+    text = _raw_date_text(value)
+    match = _STRICT_TW_DATE_RE.fullmatch(text) if text else None
+    if not match:
+        return None
+    year = int(match.group(1)) + (1911 if len(match.group(1)) == 3 else 0)
+    month = int(match.group(3) or match.group(5))
+    day = int(match.group(4) or match.group(6))
+    try:
+        return date(year, month, day)
+    except ValueError:
+        return None
+
+
+def _extract_strict_chip_raw_date(
+    row: Mapping[str, Any],
+    *,
+    connector_id: str,
+    dataset: str,
+    extra_date: str | None = None,
+) -> str:
+    found: list[tuple[str, Any, str]] = []
+    for key, val in row.items():
+        if _squash_key(str(key)) not in _CHIP_RAW_DATE_SQUASHED_KEYS:
+            continue
+        raw_text = _raw_date_text(val)
+        if raw_text is None:
+            continue
+        parsed = _parse_strict_tw_date(val)
+        if parsed is None:
+            raise SourceEvidenceError(
+                f"{connector_id} {dataset}: invalid raw date {val!r} in field {str(key)!r}"
+            )
+        found.append((str(key), val, parsed.isoformat()))
+    extra_text = _raw_date_text(extra_date)
+    if extra_text is not None:
+        parsed_extra = _parse_strict_tw_date(extra_date)
+        if parsed_extra is None:
+            raise SourceEvidenceError(
+                f"{connector_id} {dataset}: invalid raw date {extra_date!r} in field 'payload.date'"
+            )
+        found.append(("payload.date", extra_date, parsed_extra.isoformat()))
+    if not found:
         return ""
-    if re.match(r"^\d{4}-\d{2}-\d{2}$", text):
-        return text
-    digits = re.sub(r"\D", "", text)
-    if len(digits) == 7:
-        year = int(digits[:3]) + 1911
-        return f"{year:04d}-{int(digits[3:5]):02d}-{int(digits[5:7]):02d}"
-    if len(digits) == 8:
-        return f"{int(digits[:4]):04d}-{int(digits[4:6]):02d}-{int(digits[6:8]):02d}"
-    return text
+    distinct = {iso for _, _, iso in found}
+    if len(distinct) > 1:
+        detail = ", ".join(f"{k}={raw!r} ({iso})" for k, raw, iso in found)
+        raise SourceEvidenceError(
+            f"{connector_id} {dataset}: conflicting raw date fields: {detail}"
+        )
+    return found[0][2]
+
+
+def _roc_date_to_iso(value: Any) -> str:
+    text = _raw_date_text(value)
+    if text is None:
+        return ""
+    parsed = _parse_strict_tw_date(value)
+    return parsed.isoformat() if parsed is not None else text
 
 
 def _tw_price_available_time(val: Any, date: str) -> str:
@@ -1667,13 +1736,24 @@ class TaiwanOfficialMarketDatasetAdapter(SourceConnectorProvider):
         endpoint = dict(_endpoint_for(dataset, venue))
         source_dataset = source_dataset or str(endpoint.get("source_dataset") or dataset)
         api_endpoint = api_endpoint or str(endpoint.get("endpoint") or "")
-        if self._is_full_market_chip(dataset):
+        full_market = self._is_full_market_chip(dataset)
+        payload_date: str | None = None
+        payload_raw_dates: dict[str, Any] = {}
+        if full_market:
             # The caller's trade_date/run_date is the fetch date for scheduled jobs; it must never become a row
             # session. Only a date the provider response itself carries (payload or row) is trusted; otherwise
             # the published-session helper decides (see _stamp_full_market_sessions).
             trade_date = None
-        if trade_date is None and isinstance(payload, Mapping):
-            trade_date = _roc_date_to_iso(payload.get("date") or payload.get("Date") or payload.get("資料日期"))
+            if isinstance(payload, Mapping):
+                payload_date = (
+                    _extract_strict_chip_raw_date(payload, connector_id=self.connector_id, dataset=dataset) or None
+                )
+                payload_raw_dates = _extract_payload_raw_dates(payload) if payload_date else {}
+            trade_date = payload_date
+        elif trade_date is None and isinstance(payload, Mapping):
+            trade_date = _roc_date_to_iso(
+                payload.get("date") or payload.get("Date") or payload.get("日期") or payload.get("資料日期")
+            )
         normalized_rows = self.normalized_rows_from_payload(
             dataset,
             venue,
@@ -1683,11 +1763,16 @@ class TaiwanOfficialMarketDatasetAdapter(SourceConnectorProvider):
             trade_date=trade_date,
             available_time=available_time,
         )
-        full_market = self._is_full_market_chip(dataset)
         whole_market_profile = self._is_company_profile(dataset)
         provider_listed_count = 0
         if full_market:
-            normalized_rows = self._stamp_full_market_sessions(dataset, normalized_rows, fetch_time)
+            normalized_rows = self._stamp_full_market_sessions(
+                dataset,
+                normalized_rows,
+                fetch_time,
+                payload_date=payload_date,
+                payload_raw_dates=payload_raw_dates,
+            )
             provider_listed_count = len(normalized_rows)
         normalized_rows = _prioritize_normalized_rows(
             normalized_rows,
@@ -1744,6 +1829,9 @@ class TaiwanOfficialMarketDatasetAdapter(SourceConnectorProvider):
         dataset: str,
         normalized_rows: Sequence[Mapping[str, Any]],
         fetch_time: datetime | None,
+        *,
+        payload_date: str | None = None,
+        payload_raw_dates: Mapping[str, Any] | None = None,
     ) -> tuple[dict[str, Any], ...]:
         """Every stored row carries its session date; rows are only kept when they are listed shares/ETFs.
 
@@ -1751,7 +1839,10 @@ class TaiwanOfficialMarketDatasetAdapter(SourceConnectorProvider):
         published-session helper applied to the fetch time. A row whose session cannot be decided fails the
         run naming the profile; the fetch date is never used as a fallback.
         """
-        from ..chip_publication_schedule import ChipSessionUndecidable, resolve_chip_row_session
+        from ..chip_publication_schedule import (
+            ChipSessionUndecidable, governed_chip_session_day, is_governed_calendar_session_day,
+            resolve_chip_row_session,
+        )
 
         listing_filter = self.listing_filter
         if listing_filter is not None and getattr(listing_filter, "enabled", True):
@@ -1760,34 +1851,82 @@ class TaiwanOfficialMarketDatasetAdapter(SourceConnectorProvider):
             ]
 
         def _is_session_day(day: Any) -> bool:
+            # A session inferred for a dateless row needs governed calendar proof for every day it walks.
             calendar = governed_taiwan_calendar_evidence(venue="TWSE", trade_date=day.isoformat())
-            return day.weekday() < 5 and not (calendar and day.isoformat() in (calendar.get("holidays") or {}))
+            if calendar is None:
+                raise ChipSessionUndecidable(
+                    f"{self.connector_id}: no governed calendar covers {day.isoformat()}; refusing to date a row"
+                )
+            return is_governed_calendar_session_day(day, calendar)
 
-        when = fetch_time or datetime.now(timezone.utc)
-        if when.tzinfo is None:
-            when = when.replace(tzinfo=timezone.utc)
+        _is_session_day.authoritative_weekends = True  # type: ignore[attr-defined]
+
+        when = fetch_time if fetch_time is not None else datetime.now(timezone.utc)
+        if when.tzinfo is None or when.utcoffset() is None:
+            raise SourceEvidenceError(
+                f"{self.connector_id} {dataset}: fetch_time must be timezone-aware (got naive {when.isoformat()!r})"
+            )
+        ingest_iso = when.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        row_dates: list[tuple[Mapping[str, Any], str]] = []
+        for row in normalized_rows:
+            raw_row = row.get("raw_row") if isinstance(row.get("raw_row"), Mapping) else row
+            provided = _extract_strict_chip_raw_date(
+                raw_row,
+                connector_id=self.connector_id,
+                dataset=dataset,
+                extra_date=payload_date,
+            )
+            if not provided and dataset == "tw_institutional_flow":
+                raise SourceEvidenceError(
+                    f"{self.connector_id} {dataset}: row missing required provider date"
+                )
+            row_dates.append((row, provided))
+        if row_dates:
+            has_dated = any(p for _, p in row_dates)
+            has_dateless = any(not p for _, p in row_dates)
+            if has_dated and has_dateless:
+                raise SourceEvidenceError(
+                    f"{self.connector_id} {dataset}: mixed provider-dated and dateless rows in one full-market batch"
+                )
+            distinct_provided = sorted({p for _, p in row_dates if p})
+            if len(distinct_provided) > 1:
+                raise SourceEvidenceError(
+                    f"{self.connector_id} {dataset}: mixed session dates in one full-market batch: {distinct_provided!r}"
+                )
         out: list[dict[str, Any]] = []
         session_cache: dict[str, str] = {}
         inferred_rows: list[Mapping[str, Any]] = []
-        for row in normalized_rows:
-            provided = str(row.get("date") or "").strip()
-            if not provided:
+        inferred_flags: list[bool] = []
+        for row, provided in row_dates:
+            is_inferred = not provided
+            inferred_flags.append(is_inferred)
+            if is_inferred:
                 inferred_rows.append(row)
             if provided in session_cache:
                 session = session_cache[provided]
             else:
                 try:
                     session = resolve_chip_row_session(
-                        self.connector_id, provided, when, is_session_day=_is_session_day
+                        self.connector_id, provided, when,
+                        is_session_day=governed_chip_session_day if provided else _is_session_day,
                     ).isoformat()
                 except ChipSessionUndecidable as exc:
                     raise SourceEvidenceError(f"{self.connector_id} {dataset}: {exc}") from exc
                 session_cache[provided] = session
             stamped = dict(row)
             stamped["date"] = session
-            if not str(stamped.get("available_time") or "").strip() or stamped.get("available_time") == provided:
+            stamped["ingest_time"] = _text(stamped.get("ingest_time")) or ingest_iso
+            if payload_raw_dates:
+                stamped["payload_raw_dates"] = dict(payload_raw_dates)
+            avail = str(stamped.get("available_time") or "").strip()
+            if not avail or avail == provided or avail == str(row.get("date") or "").strip():
                 stamped["available_time"] = ""
             out.append(stamped)
+        if len({r["date"] for r in out}) > 1:
+            raise SourceEvidenceError(
+                f"{self.connector_id} {dataset}: mixed resolved session dates in one full-market batch: "
+                f"{sorted({r['date'] for r in out})!r}"
+            )
         if inferred_rows and dataset == "tw_margin_short_balance" and self.previous_session_lookup is not None:
             from ..chip_publication_schedule import previous_chip_session, verify_margin_session_chain
 
@@ -1822,8 +1961,8 @@ class TaiwanOfficialMarketDatasetAdapter(SourceConnectorProvider):
                 )
             except ChipSessionUndecidable as exc:
                 raise SourceEvidenceError(f"{self.connector_id} {dataset}: {exc}") from exc
-            out = [{**r, "session_chain": evidence} if not str(orig.get("date") or "").strip() else r
-                   for r, orig in zip(out, normalized_rows)]
+            out = [{**r, "session_chain": evidence} if is_inf else r
+                   for r, is_inf in zip(out, inferred_flags)]
         return tuple(out)
 
     def _records_from_normalized_rows(
@@ -1927,6 +2066,12 @@ class TaiwanOfficialMarketDatasetAdapter(SourceConnectorProvider):
                             else {}
                         ),
                         "raw_row": dict(normalized_row.get("raw_row") or {}),
+                        **(
+                            {"payload_raw_dates": dict(normalized_row["payload_raw_dates"])}
+                            if isinstance(normalized_row.get("payload_raw_dates"), Mapping)
+                            and normalized_row["payload_raw_dates"]
+                            else {}
+                        ),
                         **(
                             {"history_window": row["history_window"]}
                             if row.get("history_window")
@@ -2116,8 +2261,12 @@ class TaiwanOfficialMarketDatasetAdapter(SourceConnectorProvider):
         available_time: str | None,
     ) -> dict[str, Any] | None:
         symbol = _text(_first(row, "證券代號", "SecuritiesCompanyCode", "Code", "股票代號", "symbol")).upper()
-        date = _roc_date_to_iso(_first(row, "Date", "資料日期", "date", "trade_date") or trade_date)
-        if not symbol or not date:
+        raw_date = _first(row, "Date", "資料日期", "日期", "date", "trade_date")
+        raw_date_text = _raw_date_text(raw_date)
+        date = _roc_date_to_iso(raw_date_text if raw_date_text is not None else trade_date)
+        if not symbol:
+            return None
+        if not date and not self._is_full_market_chip("tw_institutional_flow"):
             return None
         foreign_buy = _int(_first(row, "外陸資買進股數(不含外資自營商)", "ForeignInvestorsIncludeMainlandAreaInvestors-TotalBuy", "Foreign Investors include Mainland Area Investors (Foreign Dealers excluded)-Total Buy", "foreign_buy"))
         foreign_sell = _int(_first(row, "外陸資賣出股數(不含外資自營商)", "ForeignInvestorsIncludeMainlandAreaInvestors-TotalSell", "Foreign Investors include Mainland Area Investors (Foreign Dealers excluded)-Total Sell", "foreign_sell"))
@@ -2192,7 +2341,9 @@ class TaiwanOfficialMarketDatasetAdapter(SourceConnectorProvider):
         available_time: str | None,
     ) -> dict[str, Any] | None:
         symbol = _text(_first(row, "股票代號", "SecuritiesCompanyCode", "Code", "證券代號")).upper()
-        date = _roc_date_to_iso(_first(row, "Date", "資料日期", "date") or trade_date)
+        raw_date = _first(row, "Date", "資料日期", "日期", "date", "trade_date")
+        raw_date_text = _raw_date_text(raw_date)
+        date = _roc_date_to_iso(raw_date_text if raw_date_text is not None else trade_date)
         if not symbol:
             return None
         return {
@@ -2908,7 +3059,9 @@ def taifex_ssf_normalized_rows(
     absent_contracts: set[str] = set()
     absent_underlyings: set[str] = set()
     latest_market_date = ""
-    limit = max_records or TAIFEX_SSF_MAX_RECORDS
+    if max_records is not None and (isinstance(max_records, bool) or int(max_records) < 1):
+        raise SourceEvidenceError(f"taifex_ssf_contracts max_records must be >= 1, got {max_records!r}")
+    limit = TAIFEX_SSF_MAX_RECORDS if max_records is None else int(max_records)
     market_rows = _taifex_text_rows(payload.get("DailyMarketReportFut"))
     parsed_ssf_regular_rows = 0
     for row in market_rows:
@@ -2974,11 +3127,13 @@ def taifex_ssf_normalized_rows(
         }
         normalized.update({k: v for k, v in margin.items() if k != "underlying_code" and k != "contract_name"})
         results.append(normalized)
-        if len(results) >= limit:
-            break
     if not market_rows or parsed_ssf_regular_rows == 0:
         raise SourceEvidenceError(
             "DailyMarketReportFut parse failure: no single-stock futures regular-session row could be read"
+        )
+    if len(results) > limit:
+        raise SourceEvidenceError(
+            f"taifex_ssf_contracts rows ({len(results)}) exceed max_records {limit}; refusing to truncate"
         )
     snapshot_contracts = sorted({r["contract"] for r in results if r.get("contract")})
     snapshot_contract_ids = sorted({r["contract_id"] for r in results if r.get("contract_id")})
@@ -2997,23 +3152,28 @@ def taifex_ssf_normalized_rows(
         )
     )
     snapshot_absent = sorted(absent_contracts)
+    snapshot_observed_underlyings = sorted({r["underlying_code"] for r in results if r.get("underlying_code")})
+    snapshot_empty_underlyings = sorted(scope - set(snapshot_observed_underlyings)) if scope else []
+    snapshot_record_count = len(results)
     if results:
         for item in results:
             item["snapshot_scope_mode"] = scope_mode
             item["snapshot_scope"] = scope_list
             item["snapshot_underlyings"] = snapshot_underlyings
+            item["snapshot_observed_underlyings"] = snapshot_observed_underlyings
+            item["snapshot_empty_underlyings"] = snapshot_empty_underlyings
+            item["snapshot_record_count"] = snapshot_record_count
+            item["snapshot_market_date"] = latest_market_date
             item["snapshot_contracts"] = snapshot_contracts
             item["snapshot_contract_ids"] = snapshot_contract_ids
             item["snapshot_absent_contracts"] = snapshot_absent
     elif scope or absent_contracts or units:
+        if not latest_market_date:
+            raise SourceEvidenceError(
+                "DailyMarketReportFut missing authoritative market date for SSF tombstone"
+            )
         stamp_rfc3339 = _validate_or_convert_rfc3339(stamp, name="available_time") if stamp else ""
-        tombstone_date = (
-            latest_market_date
-            or latest_margin_date
-            or (_roc_date_to_iso(trade_date) if trade_date else "")
-            or (stamp_rfc3339[:10] if stamp_rfc3339 else "")
-            or ingest_time[:10]
-        )
+        tombstone_date = latest_market_date
         tombstone_avail = stamp_rfc3339 or _validate_or_convert_rfc3339(
             f"{tombstone_date}T16:30:00Z",
             name="available_time",
@@ -3041,6 +3201,10 @@ def taifex_ssf_normalized_rows(
                 "snapshot_scope_mode": scope_mode,
                 "snapshot_scope": scope_list,
                 "snapshot_underlyings": snapshot_underlyings,
+                "snapshot_observed_underlyings": [],
+                "snapshot_empty_underlyings": list(scope_list),
+                "snapshot_record_count": 1,
+                "snapshot_market_date": latest_market_date,
                 "snapshot_contracts": [],
                 "snapshot_contract_ids": [],
                 "snapshot_absent_contracts": snapshot_absent,
@@ -3256,9 +3420,17 @@ class TaifexDerivativesChipAdapter(SourceConnectorProvider):
     connector_id: str = TAIFEX_DERIVATIVES_CONNECTOR_ID
     dataset: str = "taifex_futures_chip"
     contracts: Sequence[str] | None = None
-    max_records: int = 100
+    max_records: int | None = None
     source_metadata: SourceMetadata | Mapping[str, Any] | None = None
     connector_metadata: Mapping[str, Any] = field(default_factory=dict)
+
+    def __post_init__(self) -> None:
+        if self.max_records is None:
+            object.__setattr__(
+                self,
+                "max_records",
+                TAIFEX_SSF_MAX_RECORDS if self.dataset == TAIFEX_SSF_DATASET else 100,
+            )
 
     def connector(self) -> SourceConnector:
         return SourceConnector(
@@ -3687,13 +3859,18 @@ class TaifexDerivativesChipAdapter(SourceConnectorProvider):
                 raise SourceEvidenceError("taifex_ssf_contracts payload must map source names to responses")
             # ``contracts`` carries underlying security codes for this dataset (symbol scope).
             resolved_codes = contracts if contracts is not None else self.contracts
+            resolved_limit = (
+                max_records
+                if max_records is not None
+                else (self.max_records if self.dataset == TAIFEX_SSF_DATASET else None)
+            )
             return taifex_ssf_normalized_rows(
                 payload,
                 underlying_codes=resolved_codes,
                 api_endpoint=api_endpoint,
                 trade_date=trade_date,
                 available_time=available_time,
-                max_records=max_records,
+                max_records=resolved_limit,
             )
         if resolved_ds == TAIFEX_TX_DAILY_DATASET:
             return taifex_tx_daily_normalized_rows(
