@@ -2,7 +2,7 @@
  "task": "FIX-POOL-HEALTH-DRAWDOWN-LIMIT-20261226-DEV-2",
  "development_for": "FIX-POOL-HEALTH-DRAWDOWN-LIMIT-20261226",
  "root_cause_class": "RC2",
- "base": "6c76aada5e6ef41b256dc25e4cfbac75039dd896",
+ "base": "1d015e4907d7fcc39df72d5f3ec9d07fca4fb5ef",
  "branch_start_base": "8c9d1d71505ebd3d2b32a6928bc2d95b0627b8b7",
  "prerequisite_pr": {
   "pr": 9448,
@@ -40,19 +40,18 @@
   "blob": "430f91efba7da8c3bd9540a540d899e0af8bafd3",
   "rounds_1_9_blob": "f6a4c1d33dd03389c896737aa2d5e4ba9afc1beb"
  },
- "review_reopen_round_17": {
+ "review_reopen_round_18": {
   "pr": 9452,
-  "reopened_head": "4c10d02d1f7cb1aa066163c61f4ee52d9ed33849",
+  "reopened_head": "f1e09475b6",
   "reviewer": "Codex",
-  "rule": "A flat_cash_ledger day that was read before its close and by no read after it is measurement_unverified on live and upgrade paths (_refuse_preclose_closes). A row the upgrade restores without a post-close read of its own day is refused too. Refusal depends on which reads the day had, not their arrival order.",
+  "rule": "A legacy rewrite is explained only by the day's distinct closing values and policy changes (not event totals or equal amounts). A newer read of an equal value advances the read time; the same event redelivered writes nothing. The pre-close refusal follows the read to every row that carries it, live and upgraded.",
   "addressed": [
-   "1. ABXCH / ABCHX / AXCH in both directions never certify d1: fresh, upgraded and restarted+redelivered all report pool health unknown.",
-   "2. All 24 ABCH orders x 2 directions share one expectation (d1 shows B, refused; daily verdict failed/1 on both probes; identical rows, observations and health). A close that arrives with no account is remembered (closed_at) so a late read of that day still writes its row.",
-   "3. served_view() strips the pre-close read history and account observation time on the row-less branch too.",
-   "4. Evidence compacted under the 400 added-line cap."
+   "1. AEXFDC / AEXFPC in both directions: upgraded d1 is refused.",
+   "2. APQCHB / APBCQH / APHQCB over 22 days: fresh and upgraded rows and health agree; redelivery changes nothing.",
+   "3. AHJB / AJHB / ABHJ, both directions, 20/22/23 days: d2 is refused like d1 and leaves the window at day 23."
   ],
-  "behaviour_change": "Expectations changed in three R16 cases from known to refused: the carried-day case, the account-checked-on-its-own-date case (ledger book no longer certifies a pre-close-only day) and the arrival-order case.",
-  "other": "A resend of an unchanged account value no longer rewrites the pre-close read (this had failed test_sixty_resends_of_the_same_revision_change_nothing_but_the_heartbeat_keys at the reopened head)."
+  "behaviour_change": "Fresh projections now report pool health unknown while a row carried from a pre-close-only read is inside the window.",
+  "round_17": "Rule and findings are in git blob of this file at f1e09475b6."
  },
  "parent_handback": {
   "target_task": "FIX-POOL-HEALTH-DRAWDOWN-LIMIT-20261226",
@@ -69,7 +68,7 @@
   {
    "name": "telemetry_policy_acceptance",
    "command": "python -m pytest -q services/telemetry/test_main_routes.py services/telemetry/test_runtime_summary*.py services/telemetry/test_pool*.py services/control-plane/persona/test_pool_policy.py acceptance/test_pool_risk_snapshot_day.py",
-   "result": "exit 0: 807 passed, 3 skipped, 246 subtests passed in 244.52s (local, offline)"
+   "result": "exit 0: 835 passed, 3 skipped, 246 subtests passed in 254.47s (local, offline, after merging origin/dev)"
   }
  ],
  "runtime_budget": {
@@ -146,7 +145,7 @@
   },
   "growth_per_day": "Pool-level ladder evidence: 0 B/day on unchanged policy and binding set (bounded by <=16 unique non-ladder refs and <=64 tracked bindings). ACCOUNT_OBSERVED_AT_KEY (_pool_risk_account_observed_at): 0 B/day (replaced in place; 55 B iso20 / 67 B rfc32 / 75 B cap40 top-level compact, 76 B with comma). POLICY_HISTORY_KEY: 0 B steady-state once rank>=1 rows cover the same-day policy and timestamp; +332 B/day compact (+413 B indent=2, +331 B delta line) for unclosed or rank=2-superseded days, capped at _MAX_POLICY_HISTORY_DAYS=64 (19,295 B typical / 47,071 B mathematical worst-case compact including outer key and braces; 24,101 B / 55,141 B indent=2; 19,294 B / 47,070 B delta line increment), plus 58 B compact for POLICY_HISTORY_TRUNCATED_KEY only when truncated/overflowed. Per-row _pool_risk_snapshot_rows[*]._runtime_binding_id (_backfilled removed): +61 B/day compact / +71 B/day indent=2 per pool for 36-char UUID (up to +89 B/day compact / +99 B/day indent=2 at 64-byte cap). Per-row _pool_risk_snapshot_rows[*]._policy_observed_at: +45 B/day compact for 20-char ISO timestamp (+18,000 B compact / +21,200 B indent=2 at 400 rows; +65 B/day / +26,000 B compact / +29,200 B indent=2 at 40-byte cap). Per-row _pool_risk_snapshot_rows[*]._measurement_observed_at: +50 B/day compact (+58 B/day indent=2) for 20-char ISO (+20,000 B compact / +23,200 B indent=2 at 400 rows; +70 B/day / +28,000 B compact / +31,200 B indent=2 at 40-byte cap). 0 B/day once capped at 400 rows/pool. Each row-writing event emits one .delta.jsonl record carrying _pool_risk_snapshot_rows (R11 minimal-summary measurement: 582,164 B without _measurement_observed_at -> 602,144 B with iso20 / 610,164 B with cap40 at 400 rows), compacted by existing flush()/full-persist.",
   "cap": "_MAX_LADDER_EVIDENCE_POOLS=8, _MAX_TRACKED_BINDINGS=64, _MAX_PRE_LADDER_POLICY_REFS=16, _MAX_POLICY_HISTORY_DAYS=64, _MAX_LADDER_POOL_ID_BYTES=64, _MAX_LADDER_BINDING_ID_BYTES=64 (also applied to row _runtime_binding_id), _MAX_LADDER_POLICY_ID_BYTES=64, _MAX_LADDER_POLICY_VERSION_BYTES=32, _MAX_LADDER_POLICY_DIGEST_BYTES=64, _MAX_POLICY_UNAVAILABLE_REASON_BYTES=64, _MAX_POLICY_OBSERVED_AT_BYTES=40 (also applied to ACCOUNT_OBSERVED_AT_KEY, row _policy_observed_at, and row _measurement_observed_at), _ALLOWED_POLICY_BASES={last_valuation_event, runtime_state_snapshot}, RETENTION_TRADING_DAYS=400 rows/pool (overflow rejects raw values and fails closed).",
-  "cleanup": "Oldest unreferenced pools (lowest rebased _seq) evicted past _MAX_LADDER_EVIDENCE_POOLS; POLICY_HISTORY_KEY entries sanitized by _sanitize_policy_history_entry(), pruned by _prune_policy_history() once same-binding rank>=1 rows cover both policy content and timestamp, capped at newest 64 days (setting POLICY_HISTORY_TRUNCATED_KEY and history_truncated=True on eviction/overflow), and cleared on binding rollover; oldest snapshot rows evicted past RETENTION_TRADING_DAYS=400 by enforce_retention(); ACCOUNT_OBSERVED_AT_KEY is stripped from served_view() whenever snapshot rows exist (preserved only on row-less summaries like sibling ACCOUNT_KEY), tracked in _pool_risk_backfill_state(), cleared on binding rollover, and leaves with the summary on retirement; POLICY_RESOLVED_DAY_KEY, POLICY_OBSERVED_AT_KEY, POLICY_HISTORY_KEY, POLICY_HISTORY_TRUNCATED_KEY, LADDER_EVIDENCE_KEY, and all underscore row fields including _runtime_binding_id, _policy_observed_at, and _measurement_observed_at are stripped from served_view(). Delta journal bytes in .delta.jsonl are compacted by the existing RuntimeSummaryProjectionStore flush/full-persist mechanism.",
+  "cleanup": "Oldest unreferenced pools (lowest rebased _seq) evicted past _MAX_LADDER_EVIDENCE_POOLS; POLICY_HISTORY_KEY entries sanitized by _sanitize_policy_history_entry(), pruned by _prune_policy_history() once same-binding rank>=1 rows cover both policy content and timestamp, capped at newest 64 days (setting POLICY_HISTORY_TRUNCATED_KEY and history_truncated=True on eviction/overflow), and cleared on binding rollover; oldest snapshot rows evicted past RETENTION_TRADING_DAYS=400 by enforce_retention(); ACCOUNT_OBSERVED_AT_KEY is stripped from served_view() with or without snapshot rows, tracked in _pool_risk_backfill_state(), cleared on binding rollover, and leaves with the summary on retirement; POLICY_RESOLVED_DAY_KEY, POLICY_OBSERVED_AT_KEY, POLICY_HISTORY_KEY, POLICY_HISTORY_TRUNCATED_KEY, LADDER_EVIDENCE_KEY, and all underscore row fields including _runtime_binding_id, _policy_observed_at, and _measurement_observed_at are stripped from served_view(). Delta journal bytes in .delta.jsonl are compacted by the existing RuntimeSummaryProjectionStore flush/full-persist mechanism.",
   "manifest_suggested_entries": [
    {
     "owner": "telemetry (services/telemetry/pool_risk_snapshot.py, written from RuntimeSummaryProjectionStore.project_event and startup backfill_pool_risk_ladder_history)",
@@ -190,7 +189,7 @@
     "size": "_pool_risk_account_observed_at: 22 B/34 B/42 B JSON-quoted (55 B iso20 / 67 B rfc32 / 75 B cap40 top-level compact, 76 B with comma). _runtime_binding_id UUID(36): +61 B/row compact (+71 B/row indent=2), +24,400 B compact (+28,400 B indent=2) at 400 rows/pool; cap(64): +89 B/row (+35,600 B compact / +39,600 B indent=2). _policy_observed_at 20-char ISO: +45 B/row (+18,000 B compact / +21,200 B indent=2 at 400 rows); cap(40): +65 B/row (+26,000 B compact / +29,200 B indent=2). _measurement_observed_at 20-char ISO: +50 B/row (+58 B/row indent=2, +20,000 B compact / +23,200 B indent=2 at 400 rows); cap(40): +70 B/row (+78 B/row indent=2, +28,000 B compact / +31,200 B indent=2). Total .delta.jsonl line at 400 rows (R11 minimal summary): 582,164 B (no mobs) / 602,144 B (mobs iso20) / 610,164 B (mobs cap40).",
     "growth_per_day": "ACCOUNT_OBSERVED_AT_KEY: 0 B/day. Per-row fields: up to +156 B/day compact (UUID+ISO20+ISO20) or +224 B/day compact (cap64+cap40+cap40) per pool during ramp-up; 0 B/day once capped at 400 rows/pool",
     "cap": "RETENTION_TRADING_DAYS=400 rows/pool, _MAX_LADDER_BINDING_ID_BYTES=64, and _MAX_POLICY_OBSERVED_AT_BYTES=40 JSON-escaped bytes per timestamp field",
-    "cleanup": "oldest rows evicted past 400 by enforce_retention(); ACCOUNT_OBSERVED_AT_KEY stripped from served_view() when snapshot rows exist (preserved only on row-less summaries like sibling ACCOUNT_KEY), cleared on binding rollover, leaves with summary on retirement; all underscore row fields including _runtime_binding_id, _policy_observed_at, and _measurement_observed_at are stripped from served_view(); .delta.jsonl compacted by RuntimeSummaryProjectionStore flush/full-persist",
+    "cleanup": "oldest rows evicted past 400 by enforce_retention(); ACCOUNT_OBSERVED_AT_KEY stripped from served_view() with or without snapshot rows, cleared on binding rollover, leaves with summary on retirement; all underscore row fields including _runtime_binding_id, _policy_observed_at, and _measurement_observed_at are stripped from served_view(); .delta.jsonl compacted by RuntimeSummaryProjectionStore flush/full-persist",
     "bound_proof": {
      "file": "services/telemetry/pool_risk_snapshot.py",
      "contains": "_bounded_ladder_text(runtime_binding_id, _MAX_LADDER_BINDING_ID_BYTES)"
@@ -217,10 +216,10 @@
     "kind": "json_summary_field",
     "register_class": "RC2",
     "name": "PoolRiskSnapshot pre-close read history",
-    "pattern": "runtime_summaries.json (and .delta.jsonl) -> _pool_risk_preclose_reads",
-    "cadence": "A paper account read with fills before its day's close whose value differs from the held one, or a close that arrives without an account (once per day).",
-    "size": "234 B compact for one entry; 13,023 B compact (16,295 B indent=2) at 64 days per summary; three pools 39,069 B compact",
-    "growth_per_day": "at most 234 B per pool (702 B for three pools); 0 B once at 64 days",
+    "pattern": "runtime_summaries.json (and .delta.jsonl) -> _pool_risk_preclose_reads, _pool_risk_preclose_confirmed_at",
+    "cadence": "A newer paper account read with fills before its day's close (a changed value rewrites the entry; an equal value replaces the confirmation time), or a close that arrives without an account (once per day).",
+    "size": "318 B compact for one entry with its confirmation time; 16,131 B compact (19,793 B indent=2) at 64 days per summary; three pools 48,393 B compact",
+    "growth_per_day": "at most 318 B per pool (954 B for three pools); 0 B once at 64 days",
     "cap": "_MAX_PRECLOSE_READ_DAYS=64 days; timestamps <=40 B",
     "cleanup": "oldest day evicted past 64; cleared on binding rollover; leaves with the summary; stripped from served_view",
     "bound_proof": {
@@ -237,13 +236,12 @@
  },
  "residuals": [
   "Trade-off for review: if hosted close events carry no account_facts while earlier same-day reads do, those days are now refused (pool_health_unknown) live as well as after upgrade. Hosted event shape was not inspected.",
-  "Account-only reads are outside the event inventory. A read taken after a post-close read, or on a carried day with no read at all, cannot be excluded by this rule on the live-written legacy rows.",
+  "Account-only reads are outside the event inventory. One that left no extra revision, or a higher value the legacy store already overwrote, cannot be recovered; the day is refused when detected but its lost peak is not restored after it leaves the window.",
   "storage-manifest registration is pending (manifest_sync_required=true).",
   "docs/operations/storage-manifest.json was intentionally left untouched per parallel-task rule; manifest_sync_required=true records the proposed entry (with updated byte caps and measured ceilings) for serialized registration.",
   "Earlier full-suite run saw one unrelated 1-second wall-clock flake in services/telemetry/test_runtime_summary_projection.py::TestPaperAccountSummaryCarry::test_replacement_is_refused_unless_the_incoming_book_lineage_proves_the_previous_binding (case='foreign_tenant': staleness age_seconds 2216928 vs 2216927 between consecutive store.get calls). Passed cleanly in this run's Batch 2.",
   "Acceptance-side warmup judgement (_drawdown_limit_warmup_days) remains on parent branch task/FIX-POOL-HEALTH-DRAWDOWN-LIMIT-20261226 (#9365); origin/dev's acceptance/pool_risk_snapshot_day.py still fails on any pool_health_unknown with >=20 rows.",
   "Persisted rows carry no observation time and account-only heartbeats are outside the #9448 inventory. Unprovable days therefore differ from a fresh replay by being unknown, not by value parity.",
-  "A later account-only read followed by two or more late inventoried reads equal to the stored value leaves revision within the day's event count and cannot be detected.",
   "On an own-day backfill shape (stored value equals an earlier day's read) the day's inventoried read is shown, still unverified."
  ]
 }
