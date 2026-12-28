@@ -281,5 +281,39 @@
   ],
   "verification_f0cdc76080_fixes": {"results": ["deploy/collector/tests: 822 passed, 8 skipped", "test_intraday_volume*.py: 442 passed", "services code unchanged; its other suites not rerun locally"], "hosted": "Not run."},
  "review_findings_bb72cdb464": [{"finding": "1 the request day was read before the state lock and write, so requests sent after midnight were charged to the previous day", "fix": "the day is checked again after the unit is persisted; a turned day needs its own unit or nothing is sent", "proof": ["a_day_that_turns_while_the_unit_is_persisted_is_charged_before_sending"]}, {"finding": "2 a manual run without times took finished_at before started_at across the lock wait and indexed a bundle that fails verification", "fix": "started_at defaults to finished_at; inverted times are refused before any request", "proof": ["a_manual_run_without_times_stays_ordered_across_a_lock_wait", "inverted_manual_times_are_refused_before_any_request"]}, {"finding": "3 a refusal was dated from a time cut to whole seconds, losing its day and part of Retry-After", "fix": "the refusal time is the unrounded time base plus elapsed time and is stored with its fraction", "proof": ["a_refusal_just_after_midnight_keeps_its_day_and_full_deadline"]}],
- "verification_bb72cdb464_fixes": {"results": ["deploy/collector/tests: 827 passed, 8 skipped", "the 5 new cases fail with runner.py of bb72cdb464", "5 older cases now freeze time.monotonic; their expected values are unchanged", "services code unchanged; its suites not rerun"], "hosted": "Not run."}
+ "verification_bb72cdb464_fixes": {"results": ["deploy/collector/tests: 827 passed, 8 skipped", "the 5 new cases fail with runner.py of bb72cdb464", "5 older cases now freeze time.monotonic; their expected values are unchanged", "services code unchanged; its suites not rerun"], "hosted": "Not run."},
+  "review_findings_03b1b7cf92": [
+    {
+      "finding": "1 a date alias (20261222) missed the unknown-date bytes charged to 2026-12-22 and pushed that date past 4 MiB",
+      "fix": "manual run dates are normalised to ISO calendar dates, or refused, before dedup, request scope, caps and requests",
+      "proof": [
+        "a_date_alias_shares_the_cap_of_its_trade_date",
+        "date_aliases_are_one_request_and_one_scope_for_a_same_id_retry",
+        "a_date_that_is_not_a_calendar_date_is_refused_before_any_request"
+      ]
+    },
+    {
+      "finding": "2 a +08:00 string timestamp chose the Taipei date as bundle directory while verification uses the UTC date",
+      "fix": "string and datetime run times are converted to UTC before the manifest, directory and index are written",
+      "proof": [
+        "an_offset_timestamp_publishes_on_its_utc_date_and_verifies"
+      ]
+    },
+    {
+      "finding": "3 same-day refusal was judged by started_at, so an earlier started_at sent requests again and cleared the refusal",
+      "fix": "pauses and refusals are judged at the send time; a refusal dated on or after the send day blocks",
+      "proof": [
+        "a_refusal_blocks_by_the_day_a_request_would_be_sent"
+      ]
+    }
+  ],
+  "verification_03b1b7cf92_fixes": {
+    "results": [
+      "deploy/collector/tests: 841 passed, 8 skipped",
+      "12 of the 14 new cases fail with runner.py of 03b1b7cf92; the other 2 are controls",
+      "services intraday_volume* and acceptance/test_retention_dry_run.py: 589 passed",
+      "acceptance intraday_hosted* and services intraday_reconcil*: 639 passed"
+    ],
+    "hosted": "Not run."
+  }
 }
