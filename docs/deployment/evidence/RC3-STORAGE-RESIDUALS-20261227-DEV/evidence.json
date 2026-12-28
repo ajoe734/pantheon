@@ -1,0 +1,229 @@
+{
+  "task_id": "RC3-STORAGE-RESIDUALS-20261227-DEV",
+  "development_for": "RC3-STORAGE-RESIDUALS-20261227",
+  "parent_pr": 9390,
+  "parent_approved_commit": "dad0ca264fd4cca638464c9e42b6a95569b2b112",
+  "branch": "task/RC3-STORAGE-RESIDUALS-20261227-DEV",
+  "base_commit": "b9495a9d79554e32246543f343f666227137d889",
+  "anchor_commit": "c5f612650d",
+  "owner": "Antigravity",
+  "reviewer": "Claude",
+  "delivery_state": "source_verified_ready_for_review",
+  "hosted_actions_performed": false,
+  "merge_back_plan": "After this PR merges to dev, parent RC3-STORAGE-RESIDUALS-20261227 (#9390) syncs origin/dev once and retains only the 6-file remaining delta (4-slot drift writes, 4 remaining drift tests, measure_hosted_storage.py + tests, source_ingestion distillation + tests), its own evidence manifest, and the three hosted storage report acceptances. #9390 and task/RC3-STORAGE-RESIDUALS-20261227 were not modified by this task.",
+  "split_inventory": {
+    "included_in_this_pr": [
+      {
+        "path": "services/foundation/reliable_delivery.py",
+        "scope": "verbatim from dad0ca264fd4 (+1485/-x): ORPHAN_STALE_TEMP_MIN_AGE_SECONDS, extract_stale_temp_target, _open_regular_readonly, _StreamUnreadable/_stat_matches/_fd_stat_unchanged/_read_exact, files_byte_identical, inspect_json_object_file, classify_json_object_file, json_values_equal, verify_json_object_entries, age+content-gated sweep_stale_temp_siblings/sweep_locked_stale_temp_siblings, _atomic_write_dir_guard/atomic_write_guard, dir-flock atomic_write_text"
+      },
+      {
+        "path": "services/foundation/tests/test_reliable_delivery.py",
+        "scope": "verbatim from dad0ca264fd4 (+1568): full shared helper, dir-flock, surrogate, FIFO, and short-read/premature-EOF tests"
+      },
+      {
+        "path": "services/paper_fleet_reconciler/paper_fleet_reconciler.py",
+        "scope": "verbatim from dad0ca264fd4 (+797/-x): non-blocking FileFencedLeaderStore.validate fallback, safe retired temp cleanup using atomic_write_guard & content verification, _kept_retired_temp_cache (max 1024), bounded retry (max 5 / 1024 targets)"
+      },
+      {
+        "path": "services/paper_fleet_reconciler/test_paper_fleet_reconciler.py",
+        "scope": "verbatim from dad0ca264fd4 (+1967): full paper fleet retired temp cleanup, fence-loss, contention retry, surrogate, FIFO, and short-read tests"
+      },
+      {
+        "path": "services/incidents/test_stale_temp_sweep.py",
+        "scope": "verbatim from dad0ca264fd4 (+66/-x): updated 48h aging for drift test and retired-outbox preservation tests"
+      },
+      {
+        "path": "services/reconciliation-drift/store.py",
+        "scope": "surgical (+275/-x): _sweep_on_init, age+content-gated startup/one-time sweep, os.fdopen leak guard, PostgresReconciliationDriftStore content-verified sweep. Preserves existing 2-slot writes (<name>.tmp, .<name>.tmp) untouched."
+      },
+      {
+        "path": "services/reconciliation-drift/test_stale_temp_sweep.py",
+        "scope": "surgical (+1067/-x): updated _leftover/test_killed_write_then_restart, 8 verbatim tests from dad0ca264fd4, and test_drift_short_reads_and_premature_eof_across_startup_and_pg (no sweep_local_temp import)."
+      }
+    ],
+    "remaining_in_parent_pr_9390": [
+      {
+        "path": "scripts/measure_hosted_storage.py",
+        "diff_stat_vs_parent": "+83/-x",
+        "scope": "_RECONCILIATION_DRIFT_STORES, _stat_identity, _is_safe_drift_local_temp, fallback slot regex, dry-run and --apply drift content checks in sweep_local_temp"
+      },
+      {
+        "path": "scripts/test_measure_hosted_storage.py",
+        "diff_stat_vs_parent": "+167",
+        "scope": "SweepLocalTempDriftSafeguards and short-read/premature-EOF tests for sweep_local_temp"
+      },
+      {
+        "path": "services/reconciliation-drift/store.py",
+        "diff_stat_vs_parent": "+67/-x",
+        "scope": "_FALLBACK_TEMP_SLOTS=('fallback','fallbk02'), _temp_slot_candidates, _try_open_empty_temp_slot, _open_exclusive_temp, and the _write_map_locked call site"
+      },
+      {
+        "path": "services/reconciliation-drift/test_stale_temp_sweep.py",
+        "diff_stat_vs_parent": "+682/-x",
+        "scope": "4 tests retained unweakened in #9390: test_reconciliation_drift_repeated_interruption_and_restart_preserves_both_siblings, test_reconciliation_drift_fallback_temp_count_is_bounded_across_consecutive_crashes, test_sweep_local_temp_preserves_differing_and_unverifiable_drift_slots_across_all_four_names, test_drift_short_reads_and_premature_eof_across_startup_pg_and_sweep_local"
+      },
+      {
+        "path": "services/source_ingestion/distillation_controller.py",
+        "diff_stat_vs_parent": "+12/-x",
+        "scope": "distillation queue WAL sidecar guard"
+      },
+      {
+        "path": "services/source_ingestion/tests/test_distillation_queue_lifetime.py",
+        "diff_stat_vs_parent": "+179",
+        "scope": "460 MB + WAL sidecar guard tests"
+      },
+      {
+        "path": "docs/deployment/evidence/RC3-STORAGE-RESIDUALS-20261227/evidence.json",
+        "scope": "parent evidence manifest and 3 hosted storage report readbacks"
+      }
+    ],
+    "banned_references_in_child_diff": "none (_FALLBACK_TEMP_SLOTS, _temp_slot_candidates, _open_exclusive_temp, fallbk02, sweep_local_temp, measure_hosted_storage all absent)"
+  },
+  "caller_audit": {
+    "new_temp_slots_introduced": 0,
+    "new_recovery_filenames_introduced": 0,
+    "new_misdeletion_paths_under_origin_dev_measure_script": false,
+    "reclaim_corrupt_older_than_seconds_callers": [
+      "services/reconciliation-drift/store.py:142 (startup sweep_stale_temps)",
+      "services/reconciliation-drift/store.py:305 (one-time _write_map_locked sweep)"
+    ],
+    "atomic_write_guard_callers": [
+      "services/paper_fleet_reconciler/paper_fleet_reconciler.py:1757 (blocking=False)",
+      "services/paper_fleet_reconciler/paper_fleet_reconciler.py:1922 (blocking=False)"
+    ],
+    "unchanged_default_callers_verified": [
+      "services/deployment/service.py:2390",
+      "services/evolution/main.py:412,773",
+      "services/execution/lean_runtime/member_virtual_book.py:888,1007,1327,1427",
+      "services/execution/lean_runtime/paper_runtime.py:1190,8868,9552,9744 (9552 recorded as residual finding)",
+      "services/governance/record_store.py:238,239",
+      "services/incident/incident.py:1034",
+      "services/incidents/consumer.py:105,110",
+      "services/incidents/main.py:1203",
+      "services/reconciliation-drift/consumer.py:616,736,737",
+      "services/reconciliation-drift/incident_listener.py:191,192"
+    ],
+    "origin_dev_measure_script_pattern_check": "All 6 reconciliation-drift store 2-slot names (<name>.tmp, .<name>.tmp) match origin/dev scripts/measure_hosted_storage.py pattern and _is_stale_temp_candidate."
+  },
+  "ci_selection_and_budget": {
+    "part_a_child_pr": {
+      "paths_count": 8,
+      "source_ingestion_files_modified": 0,
+      "component_boundary": {
+        "delivery_touched": true,
+        "development_tooling_touched": false,
+        "product_touched": false,
+        "tooling_only": false,
+        "domains": ["delivery"],
+        "delivery_trigger_path": "services/paper_fleet_reconciler/test_paper_fleet_reconciler.py"
+      },
+      "smoke_steps_run": [
+        "Fixed pre-boundary gates (~5.0-6.1m)",
+        "Run source ingestion tests (unconditional in branch-ci.yml; ~11.8-20.7m, recent dev 707-892s, PR #9390 1048-1243s)",
+        "Run compose contract tests + service suites (~3.6-7.1m)",
+        "Run delivery diagnostics and exit-status regressions (~6.8-7.1m, delivery_touched=true)",
+        "Run product or mixed smoke gate (fallback when development_tooling_touched=false && product_touched=false; ~11.9-16.1m)"
+      ],
+      "estimated_smoke_minutes": "41.6-49.7 (median ~44.9; < 55m timeout). Note: PR #9390 passing run 52059246678 finished in 49.7m; cancelled run 52111476029 hit 55.2m due to a 1243s source_ingestion outlier."
+    },
+    "part_b_remaining_parent_pr_9390": {
+      "paths_count": 7,
+      "component_boundary": {
+        "delivery_touched": false,
+        "development_tooling_touched": false,
+        "product_touched": true,
+        "tooling_only": false,
+        "domains": ["product_runtime"]
+      },
+      "smoke_steps_skipped": [
+        "Run delivery diagnostics and exit-status regressions (saves ~6.8-7.1m)"
+      ],
+      "estimated_smoke_minutes": "34.7-42.7 (median ~38.0; < 55m timeout)"
+    },
+    "cross_split_import_blocker": "none (Part B imports reliable_delivery helpers delivered by Part A; zero reverse imports)"
+  },
+  "runtime_budget": {
+    "manifest_sync_required": true,
+    "storage_manifest_touched": false,
+    "new_recurring_jobs": 0,
+    "new_persistent_writers": 0,
+    "changed_persistent_writers": 0,
+    "new_emitters": 0,
+    "new_temp_slots": 0,
+    "dir_flock_extra_files": 0,
+    "dir_flock_extra_bytes": 0,
+    "dir_flock_extra_inodes": 0,
+    "notes": "Child PR adds 0 temp slots, 0 files, 0 bytes, and 0 inodes (atomic_write_guard uses fcntl.flock on the parent directory fd). Reconciliation-drift runs once at startup (PostgresReconciliationDriftStore.__init__, nonblocking flock, no new lock files when clean). Paper-fleet-reconciler runs _sweep_inactive_binding_stale_temps once per leadership epoch (plus up to 5 targeted retries / 1024 deferred targets) with in-memory _kept_retired_temp_cache capped at 1024 entries. The 4-slot fallback writer and its proposed storage-manifest.json entry remain owned by parent PR #9390 for the single serialized manifest sync task."
+  },
+  "validation": {
+    "pure_child_batches": [
+      {
+        "name": "Batch A (reliable_delivery, drift stale sweep, incidents stale sweep)",
+        "command": ".venv-pantheon/bin/python3 -m pytest -q services/foundation/tests/test_reliable_delivery.py services/reconciliation-drift/test_stale_temp_sweep.py services/incidents/test_stale_temp_sweep.py",
+        "exit_code": 0,
+        "result": "49 passed, 8 warnings in 21.28s"
+      },
+      {
+        "name": "Batch B (paper_fleet_reconciler)",
+        "command": ".venv-pantheon/bin/python3 -m pytest -q services/paper_fleet_reconciler/test_paper_fleet_reconciler.py",
+        "exit_code": 0,
+        "result": "123 passed, 2 skipped, 13 subtests passed in 16.17s",
+        "skipped_env_gated": "2 skipped (real Redis proof unavailable)"
+      },
+      {
+        "name": "Batch C (drift HTTP service, paper ledger published book, member virtual book)",
+        "command": ".venv-pantheon/bin/python3 -m pytest -q services/reconciliation-drift/test_reconciliation_drift_http_service.py services/execution/lean_runtime/test_paper_ledger_published_book.py services/execution/lean_runtime/test_member_virtual_book.py",
+        "exit_code": 0,
+        "result": "95 passed, 6 subtests passed in 30.59s"
+      },
+      {
+        "name": "Batch C2 (drift store and worker resilience)",
+        "command": ".venv-pantheon/bin/python3 -m pytest -q services/reconciliation-drift/tests/test_reconciliation_drift_store.py services/reconciliation-drift/tests/test_reconciliation_drift_worker_resilience.py",
+        "exit_code": 0,
+        "result": "45 passed, 2 skipped, 1 warning in 12.09s",
+        "skipped_env_gated": "2 skipped (live Postgres TEST_DATABASE_URL not set)"
+      }
+    ],
+    "overlay_verification": {
+      "byte_identity_vs_parent_dad0ca264fd4": "11/11 code/test files byte-identical (0 conflicts, 0 dropped assertions)",
+      "scenario_1_four_crashes_48h_cli": "SCENARIO_1_OK: 4 interrupted writes produced 4 distinct valid recovery files; after 48h normal write raised FileExistsError (fail-closed) and official measure_hosted_storage.py sweep-local dry-run and --apply both returned possible_recovery (exit 1) for all 4 slots, keeping all 4 byte-identical.",
+      "scenario_2_three_crashes_48h_cli": "SCENARIO_2_OK: 3 interrupted writes aged 48h; normal write succeeded via 4th slot (fallbk02) and consumed it; sweep-local dry-run and --apply returned possible_recovery (exit 1) for all 3 retained files.",
+      "overlay_pytest": "84 passed, 15 subtests passed in 88.13s (services/reconciliation-drift/test_stale_temp_sweep.py + scripts/test_measure_hosted_storage.py, exit 0)"
+    },
+    "repo_guards": {
+      "check_storage_manifest": "passed (406 entries, 4 waivers, 0 failures, exit 0)",
+      "ci_test_inventory": "test inventory ok (exit 0)",
+      "check_test_wall_clock": "test wall-clock check: ok (exit 0)",
+      "test_branch_ci_gate_selection": "Ran 31 tests in 12.801s — OK (exit 0, provisioned venv)",
+      "git_diff_check": "clean (exit 0)",
+      "diff_budget_pre_evidence": "production +2472/-85, test +4658/-10, docs/evidence +0/-0"
+    }
+  },
+  "residual_findings": [
+    {
+      "id": "paper-runtime-outbox-init-fresh-temp-sweep",
+      "owner": "paper-runtime owner",
+      "register_class": "RC3 WP3.1",
+      "summary": "services/execution/lean_runtime/paper_runtime.py:9552 LifecycleTelemetryOutbox constructor sweeps a fresh .tmp with 1 real admit pending after paper-fleet-reconciler preserved it, then loads 0 pending when target is absent."
+    },
+    {
+      "id": "ci-smoke-acceptance-55m-timeout-mixed-delivery-product",
+      "owner": "CI / delivery pipeline owner",
+      "register_class": "Required check that fails under CI load — docs/operations/problem-register.md:1205",
+      "summary": "Mixed delivery+product PRs hit timeout-minutes: 55 in Smoke acceptance during source_ingestion outliers (e.g., PR #9390 run 52111476029 cancelled at 55.2m vs passing 52059246678 at 49.7m); delivery-only child PRs also hit the product/mixed fallback gate in branch-ci.yml."
+    },
+    {
+      "id": "unknown-state-files-run-51905079269",
+      "owner": "paper-performance / reconciliation-drift owners",
+      "register_class": "RC3 WP3.1 / WP3.3",
+      "summary": "Non-red unknown_state_file warnings from Run 51905079269 preserved untouched for owner attribution and manifest registration."
+    },
+    {
+      "id": "parent-pr-9390-remaining-scope",
+      "owner": "Antigravity (RC3-STORAGE-RESIDUALS-20261227)",
+      "register_class": "RC3 WP3.1",
+      "summary": "4-slot drift fallback writes, 4 remaining drift tests, scripts/measure_hosted_storage.py + tests, source_ingestion distillation WAL guard + tests, serialized storage-manifest registration, and 3 hosted storage report acceptances remain owned by parent #9390."
+    }
+  ]
+}
