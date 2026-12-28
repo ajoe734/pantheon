@@ -1,7 +1,10 @@
 """SOURCE-RETENTION-PINS-WIRED-20261224: retention dry run state probe, on reports a real RetentionSweeper wrote."""
 import json
+import subprocess
+import sys
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
 
 import pytest
 
@@ -110,6 +113,15 @@ def test_unknown_mode_falls_back_but_must_fail_readback(sweep, snapshots, serve,
     assert requests == [("GET", "/api/source-ingest/retention"), ("GET", "/health")]
 
 
+def test_probe_entrypoint_only_reads_the_two_endpoints(sweep, snapshots, serve):
+    requests = serve(sweep(mode="mistyped"), _health(snapshots))
+    script = Path(__file__).parent / "probes" / "source-retention-dry-run"
+    result = subprocess.run([sys.executable, str(script)], capture_output=True, text=True, timeout=10)
+    assert result.returncode == 1
+    assert "mode_problem" in result.stdout and "mistyped" not in result.stdout
+    assert requests == [("GET", "/api/source-ingest/retention"), ("GET", "/health")]
+
+
 @pytest.mark.parametrize("day", [
     "2026-12-32", "2026-02-29", "", "not-a-date", "20261228", "2026-W52-5",
     "2026-12-25T00:00:00Z", "2026-12-25 ", "2026-1-2", None, 20261228,
@@ -119,7 +131,8 @@ def test_invalid_date_neither_passes_nor_skips(sweep, snapshots, serve, capsys, 
     report["last_run_date"] = day
     serve(report, _health(snapshots))
     assert probe.main() == 1
-    assert "last_run_date" in capsys.readouterr().out
+    out = capsys.readouterr().out
+    assert "last_run_date" in out and "failed: run_date invalid" in out
 
 
 @pytest.mark.parametrize("name", ret.STORES)
@@ -134,7 +147,9 @@ def test_invalid_store_count_fails_readback(sweep, snapshots, serve, capsys, nam
         store[field] = value
     serve(report, _health(snapshots))
     assert probe.main() == 1
-    assert f"stores.{name}.{field}" in capsys.readouterr().out
+    out = capsys.readouterr().out
+    assert f"stores.{name}.{field}" in out
+    assert f"{field.removeprefix('would_delete_')} invalid" in out
 
 
 @pytest.mark.parametrize("day, expected", [
