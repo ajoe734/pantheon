@@ -1664,14 +1664,37 @@ def test_reconciliation_drift_four_slot_bounds_reclaim_concurrency_and_nonregula
     n4_s3.mkdir()
     os.mkfifo(n4_s4)
 
-    t0 = time.monotonic()
-    try:
-        store_mod.ReconciliationDriftStore(nr_four).put_evaluation({"evaluation_id": "blocked"})
-    except FileExistsError:
-        pass
-    else:  # pragma: no cover
-        raise AssertionError("expected FileExistsError when all 4 slots are non-regular entries")
-    assert time.monotonic() - t0 < 2.0
+    nr_script = (
+        "import importlib.util, sys\n"
+        "for entry in (sys.argv[1], sys.argv[2]):\n"
+        "    if entry not in sys.path:\n"
+        "        sys.path.insert(0, entry)\n"
+        "spec = importlib.util.spec_from_file_location('rd_nr_four', sys.argv[3])\n"
+        "mod = importlib.util.module_from_spec(spec)\n"
+        "sys.modules[spec.name] = mod\n"
+        "spec.loader.exec_module(mod)\n"
+        "try:\n"
+        "    mod.ReconciliationDriftStore(sys.argv[4]).put_evaluation({'evaluation_id': 'blocked'})\n"
+        "except FileExistsError:\n"
+        "    raise SystemExit(42)\n"
+        "raise SystemExit(1)\n"
+    )
+    nr_proc = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            nr_script,
+            str(SERVICE_DIR),
+            str(REPO_ROOT),
+            str(store_file),
+            str(nr_four),
+        ],
+        capture_output=True,
+        text=True,
+        timeout=5,
+        check=False,
+    )
+    assert nr_proc.returncode == 42, (nr_proc.returncode, nr_proc.stdout, nr_proc.stderr)
     assert set(json.loads(n4_target.read_text(encoding="utf-8"))) == {"seed"}
     assert keep_four.read_text(encoding="utf-8") == "keep-four"
     assert n4_s1.is_symlink()
