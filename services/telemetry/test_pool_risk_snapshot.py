@@ -7766,3 +7766,82 @@ def test_round23_unbounded_source_across_days(tmp_path, monkeypatch, field, valu
         huge, *rest,
     ]
     _r23_assert_parity(tmp_path, monkeypatch, seq, rt, [huge], days[-1])
+
+
+def _r24_case(rt, days, name):
+    """R24 reproductions: ``(sequence, events to redeliver)``."""
+    def read(i, hour, cash, key, fills, revision, day=None):
+        return _r23_read(rt, days[i] if day is None else day, hour, cash, key, fills, revision)
+
+    d0 = read(0, "06", 100000.0, "d0", 1, 10)
+    if name.startswith("f1"):
+        good = read(1, "06", 100000.0, "g", 1, 11)
+        fills, revision = (2**63, 12) if name.startswith("f1_fills") else (1, 2**63)
+        huge = read(1, "07", 93500.0, "h", fills, revision)
+        pair = [huge, good] if name.endswith("_reversed") else [good, huge]
+        return [d0, *pair, *_r23_tail(rt, days[:20], 2, 1)], pair
+    if name.startswith("f2"):
+        fills, revision = (2**63, 12) if name == "f2_fills" else (1, 2**63)
+        huge = read(1, "07", 93500.0, "h", fills, revision)
+        hb = _r11_plain_hb(rt, days[21], "06", f"{rt}-hb")
+        return [d0, huge, *_r23_tail(rt, days[:21], 2, 1), hb], [huge]
+    if name.startswith("f3"):
+        first, second = (93500.0, 100000.0) if name.endswith("_reversed") else (100000.0, 93500.0)
+        pair = [read(1, "06", first, "b", 1, None), read(1, "07", second, "c", 1, 9)]
+        return [d0, *pair, *_r23_tail(rt, days[:20], 2, 1)], pair
+    later_revision = None if name == "f4_no_revision" else 12
+    pre = [read(1, "03", 93500.0, "p", 1, 11), read(1, "04", 93500.0, "q", 2, later_revision)]
+    ahead = read(2, "06", 100000.0, "a", 2, 15)
+    late = read(1, "06", 100000.0, "l", 1, 12)
+    return [d0, *pre, ahead, late, *_r23_tail(rt, days[:20], 3, 2)], [late]
+
+
+_R24_CASES = [
+    "f1_fills", "f1_fills_reversed", "f1_revision", "f1_revision_reversed",
+    "f2_fills", "f2_revision", "f3", "f3_reversed", "f4", "f4_no_revision",
+]
+
+
+@pytest.mark.parametrize("name", _R24_CASES)
+def test_round24_upgrade_and_redelivery_match_fresh_replay(tmp_path, monkeypatch, name):
+    days = _trading_days_from(date(2026, 12, 8), 22)
+    rt = f"rt-r24-{name}"
+    seq, redeliver = _r24_case(rt, days, name)
+    last_day = days[21] if name.startswith("f2") else days[19]
+    fresh = _r23_assert_parity(tmp_path, monkeypatch, seq, rt, redeliver, last_day)
+    if name.startswith("f2"):  # d1 has left the served window; the recovered account must not be doubted
+        assert _r15_health(fresh)["status"] != "unknown"
+        return
+    row = _r18_row(fresh, days[1])
+    if name.startswith("f1"):
+        assert (row["equity"], row["drawdown_utilisation"]) == (100000.0, None)
+    elif name.startswith("f4"):  # no read after d1's close was accepted by the ledger's order
+        assert (row["equity"], row["drawdown_utilisation"]) == (93500.0, None)
+
+
+@pytest.mark.parametrize("name", ["redelivered_before_heartbeat", "newer_same_day_recovers", "preclose_reversed"])
+@pytest.mark.parametrize("field,value", [("fill_count", 2**63), ("ledger_revision", 2**63)])
+def test_round24_order_variants(tmp_path, monkeypatch, name, field, value):
+    days = _trading_days_from(date(2026, 12, 8), 22)
+    rt = f"rt-r24v-{name}-{field}"
+    d0 = _r23_read(rt, days[0], "06", 100000.0, "d0", 1, 10)
+    huge = _r23_read(rt, days[1], "07", 93500.0, "h", 1, 12)
+    huge["metadata"]["account_facts"][field] = value
+    if name == "redelivered_before_heartbeat":
+        hb = _r11_plain_hb(rt, days[21], "06", f"{rt}-hb")
+        seq = [d0, huge, *_r23_tail(rt, days[:21], 2, 1), hb]
+        redeliver, last_day = [huge, hb], days[21]
+    elif name == "newer_same_day_recovers":
+        newer = _r23_read(rt, days[1], "08", 100000.0, "n", 1, 13)
+        seq = [d0, huge, newer, *_r23_tail(rt, days[:20], 2, 1)]
+        redeliver, last_day = [huge], days[19]
+    else:
+        later = _r23_read(rt, days[1], "04", 93500.0, "q", 2, 12)
+        earlier = _r23_read(rt, days[1], "03", 93500.0, "p", 1, 11)
+        ahead = _r23_read(rt, days[2], "06", 100000.0, "a", 2, 15)
+        late = _r23_read(rt, days[1], "06", 100000.0, "l", 1, 12)
+        seq = [d0, later, earlier, ahead, late, *_r23_tail(rt, days[:20], 3, 2)]
+        redeliver, last_day = [late], days[19]
+    fresh = _r23_assert_parity(tmp_path, monkeypatch, seq, rt, redeliver, last_day)
+    if name == "newer_same_day_recovers":
+        assert _r18_row(fresh, days[1])["drawdown_utilisation"] == 0.0

@@ -495,7 +495,7 @@ def _merge_account_facts_state(
         return (
             merged_acc,
             incoming_obs if incoming_obs is not None else prev_obs_str,
-            inc_rev if inc_rev is not None else p_rev,
+            inc_rev,
             True,
         )
 
@@ -1095,6 +1095,8 @@ _MAX_LEDGER_COUNT = 2**63 - 1
 PRECLOSE_READS_KEY = "_pool_risk_preclose_reads"  # latest account read per day that wrote no close row
 PRECLOSE_CONFIRMED_KEY = "_pool_risk_preclose_confirmed_at"
 _MAX_PRECLOSE_READ_DAYS = 64
+UNBOUNDED_READS_KEY = "_pool_risk_unbounded_reads"  # per day, latest read refused for its counters (64 days)
+_UNBOUNDED_REFUSAL = "_unbounded_refusal"  # row marker: a later proven reading lifts this refusal
 _POLICY_FACT_KEYS = (
     "risk_policy_id", "risk_policy_version", "risk_policy_digest",
     "gross_limit", "max_leverage", "drawdown_risk_off", "drawdown_warn",
@@ -3089,6 +3091,62 @@ def _unbounded_at(plan: Mapping[str, Any], bid: str, day_iso: str) -> bool:
     return last is not None and days[last]
 
 
+def _note_unbounded_read(current: dict[str, Any], created_at: Any) -> None:
+    day = _taipei_date(created_at)
+    observed = _bounded_ladder_text(created_at, _MAX_POLICY_OBSERVED_AT_BYTES)
+    if day is None or observed is None:
+        return
+    noted = dict(current.get(UNBOUNDED_READS_KEY) or {})
+    held = noted.get(day.isoformat())
+    if held is None or _ts_compare(observed, held) == 1:
+        noted[day.isoformat()] = observed
+        current[UNBOUNDED_READS_KEY] = {d: noted[d] for d in sorted(noted)[-_MAX_PRECLOSE_READ_DAYS:]}
+
+
+def _note_unbounded_events(current: dict[str, Any], events: Sequence[Mapping[str, Any]], binding_id: Any) -> None:
+    for ev in events:
+        if not isinstance(ev, Mapping) or ev.get("event_type") not in ("runtime_state_snapshot", "heartbeat"):
+            continue
+        meta = ev.get("metadata") if isinstance(ev.get("metadata"), Mapping) else {}
+        bid = str(ev.get("binding_id") or meta.get("runtime_binding_id") or "").strip()
+        if bid == binding_id and _unbounded_counters(meta.get("account_facts")):
+            _note_unbounded_read(current, ev.get("created_at"))
+
+
+def _unbounded_read_bound(current: Mapping[str, Any], day_iso: str = "9999-12-31") -> Optional[str]:
+    """Latest refused read at or before ``day_iso``; only a later reading proves an amount again."""
+    bound = None
+    for day, observed in (current.get(UNBOUNDED_READS_KEY) or {}).items():
+        if day <= day_iso and (bound is None or _ts_compare(observed, bound) == 1):
+            bound = observed
+    return bound
+
+
+def _refuse_unbounded_rows(current: Mapping[str, Any], rows: Sequence[dict[str, Any]], pool_str: str) -> bool:
+    """Refuse ledger rows measured no later than a refused read; lift it once a later reading replaces them."""
+    cur_binding = _current_runtime_binding_id(current)
+    changed = False
+    for row in rows:
+        if (
+            str(row.get("pool_id") or "").strip() != pool_str
+            or int(row.get("_rank", 0)) != 1
+            or row.get("equity_basis") != "flat_cash_ledger"
+            or row.get("_runtime_binding_id") not in (None, cur_binding)
+        ):
+            continue
+        bound = _unbounded_read_bound(current, str(row.get("as_of") or ""))
+        observed = row.get("_measurement_observed_at")
+        if bound is not None and observed is not None and _ts_compare(observed, bound) != 1:
+            if _refuse_row(row, _finite(row.get("equity")) or 0.0):
+                row[_UNBOUNDED_REFUSAL] = True
+                changed = True
+        elif row.pop(_UNBOUNDED_REFUSAL, None):
+            row.pop("measurement_unverified", None)
+            row.pop("_peak_equity_candidate", None)
+            changed = True
+    return changed
+
+
 def _account_pair(facts: Any) -> Optional[tuple[float, float]]:
     if not isinstance(facts, Mapping):
         return None
@@ -3124,9 +3182,11 @@ def _remember_preclose_read(
         if (held["initial_cash"], held["cash"]) == pair:
             # A newer read of the same value: only its time moves, so an older read cannot pass it.
             confirmed[day.isoformat()] = observed
-            if revision is not None and held.get("ledger_revision") != revision:
-                reads[day.isoformat()] = {**held, "ledger_revision": revision}
-                current[PRECLOSE_READS_KEY] = reads
+            entry = {**held, "fill_count": fills, "ledger_revision": revision}
+            if revision is None:
+                entry.pop("ledger_revision")
+            reads[day.isoformat()] = entry
+            current[PRECLOSE_READS_KEY] = reads
             current[PRECLOSE_CONFIRMED_KEY] = {d: confirmed[d] for d in sorted(confirmed)[-_MAX_PRECLOSE_READ_DAYS:]}
             return True
     latest = current.get(ACCOUNT_OBSERVED_AT_KEY)
@@ -3747,6 +3807,7 @@ def _reconcile_rows_from_events(
             current[HOLIDAYS_KEY] = new_hol_list
             changed = True
 
+    _note_unbounded_events(current, events, cur_binding)
     if cur_binding and cur_binding in b_account:
         replay_acc = dict(b_account[cur_binding])
         replay_acc_obs = _bounded_ladder_text(b_account_obs.get(cur_binding), _MAX_POLICY_OBSERVED_AT_BYTES)
@@ -3795,6 +3856,10 @@ def _reconcile_rows_from_events(
             take = _measurement_superseded(cur_acc, replay_acc, cur_binding, ledger_book)
         if _unbounded_at(plan, cur_binding, "9999-12-31"):
             take, proven = True, False
+        refused_at = _unbounded_read_bound(current)
+        if take and proven and refused_at is not None and _ts_compare(replay_acc_obs, refused_at) == 1:
+            if current.pop(ACCOUNT_UNVERIFIED_KEY, None):
+                changed = True
         if take:
             if cur_acc != replay_acc:
                 current[ACCOUNT_KEY] = replay_acc
@@ -3859,6 +3924,7 @@ def _reconcile_rows_from_events(
         ):
             refused = _refuse_row(row, max(cash for _, cash in pairs)) or refused
     refused = _refuse_preclose_closes(current, judged_rows, pool_str, holidays) or refused
+    refused = _refuse_unbounded_rows(current, judged_rows, pool_str) or refused
     for row in judged_rows:
         if (
             str(row.get("pool_id") or "").strip() == pool_str
@@ -5349,7 +5415,11 @@ def _apply_event(current, event, *, observation, metadata) -> None:
             if _unbounded_counters(raw_account):
                 # Refused, not stored: the account in hand can no longer be shown to be the newest.
                 fc = None
-                current[ACCOUNT_UNVERIFIED_KEY] = True
+                _note_unbounded_read(current, event.get("created_at"))
+                held_at = current.get(ACCOUNT_OBSERVED_AT_KEY)
+                # A redelivery older than the reading in hand says nothing about that reading.
+                if current.get(ACCOUNT_KEY) is None or _ts_compare(event.get("created_at"), held_at) != -1:
+                    current[ACCOUNT_UNVERIFIED_KEY] = True
             if init_cash is not None and init_cash > 0 and cash is not None and fc is not None:
                 event_day = _taipei_date(event.get("created_at"))
                 event_day_iso = event_day.isoformat() if event_day else None
@@ -5367,7 +5437,8 @@ def _apply_event(current, event, *, observation, metadata) -> None:
                 prev_obs_at = current.get(ACCOUNT_OBSERVED_AT_KEY)
                 prev_rev: Optional[int] = None
                 kept_order = current.get(ACCOUNT_ORDER_KEY)
-                if isinstance(kept_order, list) and len(kept_order) == 2 and kept_order[0] == prev_fc:
+                kept = isinstance(kept_order, list) and len(kept_order) == 2 and kept_order[0] == prev_fc
+                if kept:
                     prev_rev = kept_order[1]
                 ledger_book = current.get("ledger_book")
                 if prev_rev is None and isinstance(ledger_book, Mapping) and prev_fc is not None:
@@ -5376,7 +5447,8 @@ def _apply_event(current, event, *, observation, metadata) -> None:
                         lb_rev = ledger_book.get("revision")
                         # The book may already hold this very event; that says nothing about the previous one.
                         own_book = ledger_book.get("event_time") == event.get("created_at") and lb_rev == inc_rev
-                        if _ledger_count(lb_rev) is not None and not own_book:
+                        # A kept order without a revision is the reading's own; the book's is not.
+                        if not kept and _ledger_count(lb_rev) is not None and not own_book:
                             prev_rev = lb_rev
                         if prev_obs_at is None:
                             prev_obs_at = ledger_book.get("event_time")
@@ -5399,7 +5471,8 @@ def _apply_event(current, event, *, observation, metadata) -> None:
                 account_is_event = accepted and new_obs == event_text
                 if accepted:
                     current[ACCOUNT_ORDER_KEY] = [new_acc["fill_count"], new_rev]
-                if account_is_event:
+                refused_at = _unbounded_read_bound(current)
+                if account_is_event and (refused_at is None or _ts_compare(event_text, refused_at) == 1):
                     current.pop(ACCOUNT_UNVERIFIED_KEY, None)
                 # Read after the kept reading yet behind it in the ledger's order: the ledger refuses it.
                 out_of_order = (
@@ -6009,6 +6082,8 @@ def _apply_event(current, event, *, observation, metadata) -> None:
 
     if pool_id and _refuse_preclose_closes(current, rows, str(pool_id), holidays):
         outcomes.append((max(r["as_of"] for r in rows), "replaced"))
+    if pool_id and _refuse_unbounded_rows(current, rows, str(pool_id).strip()):
+        outcomes.append((max(r["as_of"] for r in rows), "replaced"))
 
     if holidays != holidays_before:
         current[HOLIDAYS_KEY] = sorted(d.isoformat() for d in holidays)[-60:]
@@ -6316,6 +6391,7 @@ def served_view(summary: Mapping[str, Any]) -> dict[str, Any]:
         ACCOUNT_ORDER_KEY,
         PRECLOSE_READS_KEY,
         PRECLOSE_CONFIRMED_KEY,
+        UNBOUNDED_READS_KEY,
     )
     rows = served_rows(summary)
     if rows is None:
