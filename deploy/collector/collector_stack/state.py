@@ -109,9 +109,10 @@ class SourceRuntimeState:
     last_status: str = "idle"
     block_history: list[str] | None = None
     retry_at: str | None = None
+    last_blocked_at: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        payload = {
             "source_id": self.source_id,
             "consecutive_blocks": self.consecutive_blocks,
             "paused": self.paused,
@@ -123,6 +124,9 @@ class SourceRuntimeState:
             "block_history": list(self.block_history or []),
             "retry_at": self.retry_at,
         }
+        if self.last_blocked_at is not None:
+            payload["last_blocked_at"] = self.last_blocked_at
+        return payload
 
     @classmethod
     def from_dict(cls, source_id: str, data: Mapping[str, Any]) -> "SourceRuntimeState":
@@ -172,7 +176,10 @@ class SourceRuntimeState:
         last_run_id = _opt_str("last_run_id")
         last_run_at = _opt_str("last_run_at")
         retry_at = _opt_str("retry_at")
+        last_blocked_at = _opt_str("last_blocked_at")
         has_429 = any(reason.startswith("http_429:") for reason in block_history)
+        if "last_blocked_at" in data and data["last_blocked_at"] is None and (consecutive_blocks > 0 or paused):
+            raise ValueError("explicit null last_blocked_at on blocked state")
         if paused and has_429 and "retry_at" in data and data["retry_at"] is None:
             raise ValueError("explicit null retry_at on paused 429 state")
         if not paused and (
@@ -193,6 +200,7 @@ class SourceRuntimeState:
             last_status=last_status,
             block_history=block_history,
             retry_at=retry_at,
+            last_blocked_at=last_blocked_at,
         )
 
 
@@ -280,6 +288,8 @@ class CollectorStateStore:
                 _utc(state.retry_at)
             if state.last_run_at:
                 _utc(state.last_run_at)
+            if state.last_blocked_at:
+                _utc(state.last_blocked_at)
         except (ValueError, TypeError) as exc:
             raise CollectorStateError(f"collector state entry for source {source_id!r} is corrupt: {exc}") from exc
         now = now or datetime.now(timezone.utc)
@@ -309,6 +319,8 @@ class CollectorStateStore:
             or (not history and policy_changed and retry_ready)
         )
         if state.paused and can_unpause:
+            if state.last_blocked_at is None and (state.consecutive_blocks > 0 or state.block_history) and state.last_run_at:
+                state.last_blocked_at = state.last_run_at
             state.paused = False
             state.paused_reason = None
             state.paused_policy_hash = None
@@ -348,11 +360,14 @@ class CollectorStateStore:
             state.paused_policy_hash = None
             state.last_status = "complete"
             state.retry_at = None
+            state.last_blocked_at = None
         else:
             history = list(state.block_history or [])
             history.append(block_reason)
             state.block_history = history[-self.auto_pause_threshold :]
             state.consecutive_blocks += 1
+            if state.last_blocked_at is None or _utc(finished_at) >= _utc(state.last_blocked_at):
+                state.last_blocked_at = finished_at
             if block_reason.startswith("http_429:"):
                 computed = rate_limit_retry_at(finished_at, retry_after)
                 if state.retry_at:

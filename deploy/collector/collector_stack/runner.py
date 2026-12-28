@@ -656,8 +656,11 @@ class CollectorRunner:
         if refusals.paused:
             raise SourcePausedError(
                 f"volume components are auto-paused ({refusals.paused_reason}); retry_at={refusals.retry_at}")
-        if refusals.consecutive_blocks and refusals.last_run_at and datetime.fromisoformat(
-                refusals.last_run_at.replace("Z", "+00:00")).astimezone(TAIPEI).date() == now.astimezone(TAIPEI).date():
+        refused_at = refusals.last_blocked_at or (
+            refusals.last_run_at if refusals.consecutive_blocks else None
+        )
+        if refused_at and datetime.fromisoformat(
+                refused_at.replace("Z", "+00:00")).astimezone(TAIPEI).date() == now.astimezone(TAIPEI).date():
             raise SourcePausedError("volume components were refused today; no further request until tomorrow")
         _remove_unpublished_component_bundles(self.root_dir)
         source_dir = self.bundle_writer.bundles_dir / VOLUME_COMPONENTS_SOURCE
@@ -1389,7 +1392,8 @@ def _recover_volume_bundle(runner: CollectorRunner, run_id: str, trade_date: str
             state = runner.state_store.get_source_state(
                 VOLUME_COMPONENTS_STATE_KEY, now=_utc(manifest["finished_at"]))
             # A refusal or pause recorded after this publish stays: finishing old work is not a new success.
-            if not state.last_run_at or _utc(state.last_run_at) <= _utc(manifest["finished_at"]):
+            if (not state.last_run_at or _utc(state.last_run_at) <= _utc(manifest["finished_at"])) and (
+                    not state.last_blocked_at or _utc(state.last_blocked_at) <= _utc(manifest["finished_at"])):
                 runner.state_store.record_run_outcome(
                     source_id=VOLUME_COMPONENTS_STATE_KEY, run_id=run_id, finished_at=manifest["finished_at"],
                     policy_hash=manifest["fetch_policy_hash"], block_reason=None)

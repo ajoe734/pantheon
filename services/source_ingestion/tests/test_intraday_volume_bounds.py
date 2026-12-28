@@ -2063,3 +2063,255 @@ def test_corrupt_receipt_and_unsealed_dir_do_not_starve_cold_run_under_budget_1(
     fourth_b = _deliver(_adapter(host3, root3), root3, cursor=price_cur3, run="b-4")
     assert not any("references_unchecked" in r for r in fourth_b.observed["reasons"]), fourth_b.observed["reasons"]
     assert "collector_volume_components_cache_unverified:1" in fourth_b.observed["reasons"], fourth_b.observed["reasons"]
+
+
+# ---- 84515564d4 regressions: broken symlink protection, raw run_id isolation, corrupt manifest -----
+
+
+@pytest.mark.parametrize(
+    "mode, target_root",
+    [("same_root", "same"), ("separate_root", "intraday"), ("separate_root", "market")],
+)
+@pytest.mark.parametrize("subdir", ["tw_price_1m_reconciled", "tw_price_1m_quarantine"])
+@pytest.mark.parametrize("level", ["subdir", "day"])
+@pytest.mark.parametrize("has_verdict", [True, False])
+def test_uncommitted_torn_run_broken_symlink_verdict_paths_preserve_and_recover(
+    tmp_path, monkeypatch, mode, target_root, subdir, level, has_verdict
+):
+    root, host, adapter, cursor = _setup_after_price(tmp_path, monkeypatch)
+    no_pin = tmp_path / "no-pins.json"
+    no_pin.write_text(json.dumps({"note": "nothing pinned"}), encoding="utf-8")
+    monkeypatch.setenv("SOURCE_INGEST_PIN_EVIDENCE_PATHS", str(no_pin))
+    with deferred_collector_acknowledgement():
+        _ingest(adapter, root, cursor=cursor, run="unacked")
+    gc.collect()
+    (raw,) = root.glob("raw/*/tw_price_daily_volume_components/date=2026-12-22/unacked.jsonl")
+    norm = root / "normalized" / "tw_price_daily_volume_components" / "date=2026-12-22" / "unacked.jsonl"
+    norm_before = norm.read_bytes()
+    raw.write_bytes(raw.read_bytes()[:-10])
+    raw_before = raw.read_bytes()
+
+    if mode == "same_root":
+        verdict_root = root
+        broken_root = root
+    else:
+        verdict_root = tmp_path / "intraday_separate"
+        broken_root = verdict_root if target_root == "intraday" else root
+    (verdict_root / "normalized" / "tw_price_1m").mkdir(parents=True, exist_ok=True)
+    monkeypatch.setenv("INTRADAY_STORE_ROOT", str(verdict_root))
+
+    refs = []
+    if has_verdict:
+        if mode == "same_root":
+            store = _odd_lot_case(verdict_root, "2330")
+        else:
+            case = ODD_LOT_CASES["2330"]
+            _write_jsonl(root, DEC22, [
+                _official_line("2330", DEC22, volume=case["total"]),
+                _closing_report_line("2330", DEC22, volume_shares=case["close"]),
+            ])
+            store = _store(verdict_root, DEC22_NOW)
+            store.put_symbol_day("2330", DEC22, _bars_total_shares("2330", DEC22, case["minute"]))
+        verdict = _judge(root, store, "2330")
+        assert verdict.outcome == "pass"
+        refs = [c["ref"] for c in verdict.source_refs["volume_basis"]["components"]]
+        assert len(refs) == 4 and all(r["path"] == "date=2026-12-22/unacked.jsonl" for r in refs)
+
+    target_subdir = broken_root / "normalized" / subdir
+    target_path = target_subdir if level == "subdir" else target_subdir / DEC22
+    backup_path = None
+    if level == "day":
+        target_subdir.mkdir(parents=True, exist_ok=True)
+    if target_path.exists():
+        backup_path = tmp_path / f"backup-{subdir}-{level}"
+        target_path.rename(backup_path)
+    target_path.symlink_to(tmp_path / "does-not-exist-target")
+
+    # While symlink is broken, both roots/subdirs/day levels fail closed and preserve files.
+    blocked = _deliver(_adapter(host, root), root, cursor=cursor, run="retry-broken")
+    assert not list(root.rglob("*.damaged"))
+    assert raw.read_bytes() == raw_before and norm.read_bytes() == norm_before
+    assert not blocked.records
+    assert blocked.observed["health_state"] == "degraded"
+    assert "collector_volume_components_run_damaged:1" in blocked.observed["reasons"]
+    if refs and not (target_root in {"same", "intraday"} and subdir == "tw_price_1m_reconciled"):
+        lines = norm.read_text(encoding="utf-8").splitlines()
+        for ref in refs:
+            assert hashlib.sha256(lines[ref["line"] - 1].encode("utf-8")).hexdigest() == ref["line_sha256"]
+
+    # Restore directory, restart, and clear scan caches.
+    target_path.unlink()
+    if backup_path is not None:
+        backup_path.rename(target_path)
+    _restart()
+    collector_bundle._COMPONENT_SEALED.clear()
+    collector_bundle._COMPONENT_CITATIONS.clear()
+    collector_bundle._COMPONENT_RUN_DIGESTS.clear()
+    collector_bundle._COMPONENT_MANIFEST_ITEMS.clear()
+    collector_bundle._COMPONENT_UNVERIFIED_CACHES.clear()
+
+    after = _deliver(_adapter(host, root), root, cursor=cursor, run="retry-restored")
+    if has_verdict:
+        assert not list(root.rglob("*.damaged"))
+        assert raw.read_bytes() == raw_before and norm.read_bytes() == norm_before
+        assert not after.records
+        assert after.observed["health_state"] == "degraded"
+        assert "collector_volume_components_run_damaged:1" in after.observed["reasons"]
+        lines = norm.read_text(encoding="utf-8").splitlines()
+        for ref in refs:
+            assert hashlib.sha256(lines[ref["line"] - 1].encode("utf-8")).hexdigest() == ref["line_sha256"]
+    else:
+        assert len(list(root.rglob("*.damaged"))) == 2
+        assert len(after.records) == 8
+        assert collector_bundle.sealed_component_cache(_cache_dirs(root)[0])
+        settled = _deliver(_adapter(host, root), root, cursor=cursor, run="settled-after-restore")
+        assert settled.observed["health_state"] == "healthy", settled.observed["reasons"]
+
+
+@pytest.mark.parametrize("cadence", [0, 1800])
+def test_trailing_space_component_run_id_is_isolated_and_prices_advance(tmp_path, monkeypatch, cadence):
+    monkeypatch.setenv(ENV, "2330.TWSE,0050.TWSE")
+    root, host = tmp_path / "root", tmp_path / "host"
+    adapter = replace(_adapter(host, root), cadence_seconds=cadence)
+    _publish_price(host)
+    cursor = _deliver(adapter, root, run="price-0").next_cursor
+
+    _publish_components(host, _items(), run_id="volume-components-manual")
+    _host_status(host)
+    _publish_price_again(host)
+    index_path = host / "bundles" / "index.json"
+    index = json.loads(index_path.read_text(encoding="utf-8"))
+    for entry in index["bundles"]:
+        if entry["run_id"] == "volume-components-manual":
+            entry["run_id"] = "volume-components-manual "
+    index_path.write_text(json.dumps(index), encoding="utf-8")
+
+    index_after = json.loads(index_path.read_text(encoding="utf-8"))
+    bad_entry = next(e for e in index_after["bundles"] if e["run_id"] == "volume-components-manual ")
+    with pytest.raises(SourceEvidenceError, match="run_id is invalid"):
+        collector_bundle.verify_bundle(
+            LocalDirectoryBundleTransport(host),
+            expected_source_id=adapter.source_id,
+            entry=bad_entry,
+        )
+
+    cur = cursor
+    results = []
+    for i in range(3):
+        res = _deliver(adapter, root, cursor=cur, run=f"pull-{i}")
+        results.append(res)
+        cur = res.next_cursor
+
+    assert cur and cur.endswith("close-2026-12-22-1440-later"), [r.next_cursor for r in results]
+    assert any(r.records for r in results)
+    assert not _stored(root) and not _cache_dirs(root)
+    for res in results:
+        assert res.observed["health_state"] == "degraded", res.observed
+        assert "collector_volume_components_unreadable:1" in res.observed["reasons"], res.observed
+        assert not res.no_new_data
+
+
+@pytest.mark.parametrize("cadence", [0, 1800])
+def test_corrupt_manifest_valid_component_run_id_isolates_advances_prices_and_recovers(
+    tmp_path, monkeypatch, cadence
+):
+    monkeypatch.setenv(ENV, "2330.TWSE,0050.TWSE")
+    root, host = tmp_path / "root", tmp_path / "host"
+    adapter = replace(_adapter(host, root), cadence_seconds=cadence)
+    _publish_price(host)
+    cursor = _deliver(adapter, root, run="price-0").next_cursor
+
+    _publish_components(host, _items(), run_id="volume-components-20261222T100000Z")
+    manifest_path = _component_bundle(host) / "manifest.json"
+    orig_manifest = manifest_path.read_bytes()
+    manifest_path.write_text("{", encoding="utf-8")
+    _host_status(host)
+    _publish_price_again(host)
+
+    index = json.loads((host / "bundles" / "index.json").read_text(encoding="utf-8"))
+    bad_entry = next(e for e in index["bundles"] if e["run_id"] == "volume-components-20261222T100000Z")
+    with pytest.raises(SourceEvidenceError):
+        collector_bundle.verify_bundle(
+            LocalDirectoryBundleTransport(host),
+            expected_source_id=adapter.source_id,
+            entry=bad_entry,
+        )
+
+    cur = cursor
+    results = []
+    for i in range(2):
+        res = _deliver(adapter, root, cursor=cur, run=f"pull-{i}")
+        results.append(res)
+        cur = res.next_cursor
+
+    assert cur and cur.endswith("close-2026-12-22-1440-later"), [r.next_cursor for r in results]
+    assert any(r.records for r in results)
+    assert not _stored(root) and not _cache_dirs(root)
+    for res in results:
+        assert res.observed["health_state"] == "degraded", res.observed
+        assert "collector_volume_components_unreadable:1" in res.observed["reasons"], res.observed
+        assert not res.no_new_data
+
+    # Restore valid manifest.json -> replay succeeds, seals cache, and settles healthy.
+    manifest_path.write_bytes(orig_manifest)
+    replayed = _deliver(adapter, root, cursor=cur, run="replay-restored")
+    assert len(replayed.records) == 8 and _stored(root) == _expected("0050", "2330")
+    assert collector_bundle.sealed_component_cache(_cache_dirs(root)[0])
+    settled = _deliver(adapter, root, cursor=cur, run="settled")
+    assert settled.observed["health_state"] == "healthy", settled.observed["reasons"]
+
+
+@pytest.mark.parametrize("cadence", [0, 1800])
+def test_pipe_items_component_run_id_as_latest_does_not_fail_split_cursor(tmp_path, monkeypatch, cadence):
+    monkeypatch.setenv(ENV, "2330.TWSE,0050.TWSE")
+    root, host = tmp_path / "root", tmp_path / "host"
+    adapter = replace(_adapter(host, root), cadence_seconds=cadence)
+    _publish_price(host)
+    cursor = _deliver(adapter, root, run="price-0").next_cursor
+
+    _publish_components(host, _items(), run_id="volume-components-manual")
+    index_path = host / "bundles" / "index.json"
+    index = json.loads(index_path.read_text(encoding="utf-8"))
+    for entry in index["bundles"]:
+        if entry["run_id"] == "volume-components-manual":
+            entry["run_id"] = "volume-components-manual|items=oops"
+    index_path.write_text(json.dumps(index), encoding="utf-8")
+    _host_status(host)
+
+    index_after = json.loads(index_path.read_text(encoding="utf-8"))
+    bad_entry = next(e for e in index_after["bundles"] if e["run_id"] == "volume-components-manual|items=oops")
+    with pytest.raises(SourceEvidenceError, match="run_id is invalid"):
+        collector_bundle.verify_bundle(
+            LocalDirectoryBundleTransport(host),
+            expected_source_id=adapter.source_id,
+            entry=bad_entry,
+        )
+
+    for i in range(2):
+        res = _deliver(adapter, root, cursor=cursor, run=f"latest-bad-{i}")
+        assert res.next_cursor == cursor, res.next_cursor
+        assert not res.records
+        assert not _stored(root) and not _cache_dirs(root)
+        assert res.observed["health_state"] == "degraded", res.observed
+        assert "collector_volume_components_unreadable:1" in res.observed["reasons"], res.observed
+        assert not res.no_new_data
+
+    # Later valid price bundle advances past the isolated invalid component entry.
+    # Re-attach bad_entry since BundleWriter._update_index prunes component entries whose dir name differs.
+    _publish_price_again(host)
+    index_with_later = json.loads(index_path.read_text(encoding="utf-8"))
+    if not any(e["run_id"] == bad_entry["run_id"] for e in index_with_later["bundles"]):
+        index_with_later["bundles"].append(bad_entry)
+        index_path.write_text(json.dumps(index_with_later), encoding="utf-8")
+    after = _deliver(adapter, root, cursor=cursor, run="after-bad-latest")
+    assert after.records and after.next_cursor.endswith("close-2026-12-22-1440-later")
+    assert after.observed["health_state"] == "degraded", after.observed
+    assert "collector_volume_components_unreadable:1" in after.observed["reasons"], after.observed
+    assert not after.no_new_data
+
+    idle = _deliver(adapter, root, cursor=after.next_cursor, run="idle-after-bad-latest")
+    assert idle.next_cursor == after.next_cursor
+    assert not idle.records
+    assert idle.observed["health_state"] == "degraded", idle.observed
+    assert "collector_volume_components_unreadable:1" in idle.observed["reasons"], idle.observed
+    assert not idle.no_new_data

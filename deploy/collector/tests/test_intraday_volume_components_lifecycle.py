@@ -1203,3 +1203,122 @@ def test_mixed_403_and_429_pause_requires_both_policy_change_and_retry_at(tmp_pa
         corrupt_runner.run_volume_components(
             run_id="volume-components-manual-null", dates=["2026-12-29"], symbols_filter=SYMBOLS,
             started_at=at("18:20", "2026-12-29"), finished_at=at("18:20", "2026-12-29"))
+
+
+def test_same_day_refusal_survives_policy_change_unpause_and_restart(tmp_path, test_hasher):
+    from collector_stack.config import DEFAULT_POLICY_PATH, validate_collector_config
+    from collector_stack.runner import CollectorRunner
+
+    raw_policy = json.loads(DEFAULT_POLICY_PATH.read_text(encoding="utf-8"))
+    raw_policy["sources"][SOURCE]["description"] = "updated description only"
+    updated_cfg = validate_collector_config(raw_policy, env={})
+
+    # Case A: scheduled 403 on 12/22 and 12/23, then policy description change and restart.
+    transport_a = transport_with()
+    transport_a.register(component_url("intraday_odd", "2026-12-22"), "denied", http_status=403)
+    transport_a.register(component_url("intraday_odd", "2026-12-23"), "denied", http_status=403)
+    host_a, _, runner_a = setup(tmp_path / "case_a", test_hasher, transport_a)
+    assert updated_cfg.get_source(SOURCE).policy_hash != runner_a.config.get_source(SOURCE).policy_hash
+
+    assert capture(runner_a, "18:00", "2026-12-22") == "gave_up"
+    assert capture(runner_a, "18:00", "2026-12-23") == "gave_up"
+    assert len(transport_a.calls) == 2
+
+    restarted_a = CollectorRunner(updated_cfg, root_dir=host_a, hasher=test_hasher, transport=transport_a)
+    with pytest.raises(runner_module.SourcePausedError, match="refused today"):
+        restarted_a.run_volume_components(
+            run_id="volume-components-manual-a1", dates=["2026-12-23"], symbols_filter=SYMBOLS,
+            started_at=at("18:01", "2026-12-23"), finished_at=at("18:01", "2026-12-23"))
+    assert capture(restarted_a, "18:20", "2026-12-23") == "gave_up"
+    restarted_a2 = CollectorRunner(updated_cfg, root_dir=host_a, hasher=test_hasher, transport=transport_a)
+    with pytest.raises(runner_module.SourcePausedError, match="refused today"):
+        restarted_a2.run_volume_components(
+            run_id="volume-components-manual-a2", dates=["2026-12-23"], symbols_filter=SYMBOLS,
+            started_at=at("18:40", "2026-12-23"), finished_at=at("18:40", "2026-12-23"))
+    assert len(transport_a.calls) == 2
+
+    good_a = transport_with()
+    for category in CATEGORIES:
+        payload = report_payload(category, day="2026-12-24")
+        good_a.register(component_url(category, "2026-12-24"), json.dumps(payload, ensure_ascii=False))
+    next_day_a = CollectorRunner(updated_cfg, root_dir=host_a, hasher=test_hasher, transport=good_a)
+    assert capture(next_day_a, "18:00", "2026-12-24") == "captured"
+    assert len(good_a.calls) == 4
+    state_a = json.loads((host_a / "state" / "collector-state.json").read_text(encoding="utf-8"))
+    assert "last_blocked_at" not in state_a["sources"][KEY]
+
+    # Case B: manual 403 on 12/22 and 12/23 (close_capture is NOT gave_up).
+    transport_b = transport_with()
+    transport_b.register(component_url("intraday_odd", "2026-12-22"), "denied", http_status=403)
+    transport_b.register(component_url("intraday_odd", "2026-12-23"), "denied", http_status=403)
+    host_b, _, runner_b = setup(tmp_path / "case_b", test_hasher, transport_b)
+    with pytest.raises(FetchAccessBlockedError):
+        runner_b.run_volume_components(
+            run_id="volume-components-manual-b1", dates=["2026-12-22"], symbols_filter=SYMBOLS,
+            started_at=at("18:00", "2026-12-22"), finished_at=at("18:00", "2026-12-22"))
+    with pytest.raises(FetchAccessBlockedError):
+        runner_b.run_volume_components(
+            run_id="volume-components-manual-b2", dates=["2026-12-23"], symbols_filter=SYMBOLS,
+            started_at=at("18:00", "2026-12-23"), finished_at=at("18:00", "2026-12-23"))
+    assert len(transport_b.calls) == 2
+
+    restarted_b = CollectorRunner(updated_cfg, root_dir=host_b, hasher=test_hasher, transport=transport_b)
+    with pytest.raises(runner_module.SourcePausedError, match="refused today"):
+        restarted_b.run_volume_components(
+            run_id="volume-components-manual-b3", dates=["2026-12-23"], symbols_filter=SYMBOLS,
+            started_at=at("18:01", "2026-12-23"), finished_at=at("18:01", "2026-12-23"))
+    assert capture(restarted_b, "18:20", "2026-12-23") == "failed:SourcePausedError"
+    assert len(transport_b.calls) == 2
+    snap_b = restarted_b.state_store.close_capture_state(KEY, "2026-12-23")
+    assert snap_b["attempt_count"] == 0
+
+    good_b = transport_with()
+    for category in CATEGORIES:
+        payload = report_payload(category, day="2026-12-24")
+        good_b.register(component_url(category, "2026-12-24"), json.dumps(payload, ensure_ascii=False))
+    next_day_b = CollectorRunner(updated_cfg, root_dir=host_b, hasher=test_hasher, transport=good_b)
+    assert capture(next_day_b, "18:00", "2026-12-24") == "captured"
+    assert len(good_b.calls) == 4
+
+    # Case B2: separate host with original policy still stays paused on 12/24.
+    transport_b2 = transport_with()
+    transport_b2.register(component_url("intraday_odd", "2026-12-22"), "denied", http_status=403)
+    transport_b2.register(component_url("intraday_odd", "2026-12-23"), "denied", http_status=403)
+    host_b2, _, runner_b2 = setup(tmp_path / "case_b2", test_hasher, transport_b2)
+    with pytest.raises(FetchAccessBlockedError):
+        runner_b2.run_volume_components(
+            run_id="volume-components-manual-b21", dates=["2026-12-22"], symbols_filter=SYMBOLS,
+            started_at=at("18:00", "2026-12-22"), finished_at=at("18:00", "2026-12-22"))
+    with pytest.raises(FetchAccessBlockedError):
+        runner_b2.run_volume_components(
+            run_id="volume-components-manual-b22", dates=["2026-12-23"], symbols_filter=SYMBOLS,
+            started_at=at("18:00", "2026-12-23"), finished_at=at("18:00", "2026-12-23"))
+    assert capture(runner_b2, "18:00", "2026-12-24") == "failed:SourcePausedError"
+    assert len(transport_b2.calls) == 2
+
+    # Case C: 403 on 12/22 + 429 (Retry-After: 172800) on 12/23 + policy change + restart.
+    transport_c = transport_with()
+    transport_c.register(component_url("intraday_odd", "2026-12-22"), "denied", http_status=403)
+    transport_c.register(component_url("intraday_odd", "2026-12-23"), "slow down", http_status=429,
+                         headers={"Retry-After": "172800"})
+    host_c, _, runner_c = setup(tmp_path / "case_c", test_hasher, transport_c)
+    assert capture(runner_c, "18:00", "2026-12-22") == "gave_up"
+    assert capture(runner_c, "18:00", "2026-12-23") == "gave_up"
+    assert len(transport_c.calls) == 2
+
+    restarted_c = CollectorRunner(updated_cfg, root_dir=host_c, hasher=test_hasher, transport=transport_c)
+    with pytest.raises(runner_module.SourcePausedError):
+        restarted_c.run_volume_components(
+            run_id="volume-components-manual-c1", dates=["2026-12-23"], symbols_filter=SYMBOLS,
+            started_at=at("18:01", "2026-12-23"), finished_at=at("18:01", "2026-12-23"))
+    assert capture(restarted_c, "18:20", "2026-12-23") == "gave_up"
+    assert capture(restarted_c, "18:00", "2026-12-24") == "failed:SourcePausedError"
+    assert len(transport_c.calls) == 2
+
+    good_c = transport_with()
+    for category in CATEGORIES:
+        payload = report_payload(category, day="2026-12-28")
+        good_c.register(component_url(category, "2026-12-28"), json.dumps(payload, ensure_ascii=False))
+    recovered_c = CollectorRunner(updated_cfg, root_dir=host_c, hasher=test_hasher, transport=good_c)
+    assert capture(recovered_c, "18:00", "2026-12-28") == "captured"
+    assert len(good_c.calls) == 4
