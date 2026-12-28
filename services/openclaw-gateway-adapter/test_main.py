@@ -4098,3 +4098,25 @@ def test_governed_mcp_servers_readback_reports_safe_reason_without_leaking_value
         assert unexpected.status_code == 503
         assert unexpected.json()["reason"] == "readback_unavailable"
         assert "private" not in unexpected.text.lower()
+
+
+@_pytest_chain.mark.parametrize("server_exit,server_body,agent_exit,agent_body,reason", [
+    (1, "{}", 0, "[]", "gateway_mcp_raw_config_unavailable"),
+    (0, "", 0, "[]", "readback_unavailable"),
+    (0, "{}", 1, "[]", "agents_list_unreadable"),
+    (0, "{}", 0, "{}", "agents_list_unreadable"),
+    (0, "{}", 0, "private-text", "readback_unavailable"),
+])
+def test_governed_mcp_runner_failure_cannot_look_like_empty_registration(
+    monkeypatch, server_exit, server_body, agent_exit, agent_body, reason,
+):
+    from subprocess import CompletedProcess
+
+    def run(args):
+        code, raw = {"mcp.servers": (server_exit, server_body), "agents.list": (agent_exit, agent_body)}[args[3]]
+        return CompletedProcess(args, code, raw, "private-stderr")
+
+    monkeypatch.setattr(adapter_main, "_gateway_state_agent_runner", run)
+    response = adapter_main.readback_governed_mcp_servers_http()
+    assert response.status_code == 503 and json.loads(response.body)["reason"] == reason
+    assert b"private" not in response.body and b"registered" not in response.body
