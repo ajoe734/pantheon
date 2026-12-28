@@ -388,20 +388,9 @@
   "review_reopen_round_13": {
     "reviewed_head": "a4a7c55ce25b98c90c71ab3fee9550b15014f213",
     "owner": "Claude2",
-    "fixes": [
-      "Removed binding-wide equal-value coverage; rows, carried rows and ACCOUNT_KEY are overwritten only with ledger-book proof (ACCOUNT_KEY also on a higher fill_count).",
-      "Live projection prefers the event's own same-day account over an ACCOUNT_KEY observed on a later day, so an equal value on both sides no longer covers the middle day.",
-      "review_independence.owner corrected to Claude2."
-    ],
+    "fixes": ["Removed binding-wide equal-value coverage; rows, carried rows and ACCOUNT_KEY are overwritten only with ledger-book proof (ACCOUNT_KEY also on a higher fill_count).", "Live projection prefers the event's own same-day account over an ACCOUNT_KEY observed on a later day, so an equal value on both sides no longer covers the middle day.", "review_independence.owner corrected to Claude2."],
     "changed_expectations": "R10 finding 3 and R11 finding 1 07_then_06 cases now assert the stored measurement is retained and only non-measurement policy fields match a fresh replay.",
-    "verification": {
-      "test_pool_risk_snapshot.py": "283 passed, 2 skipped",
-      "test_main_routes.py": "74 passed, 119 subtests passed",
-      "other services/telemetry tests": "729 passed, 3 skipped, 201 subtests passed",
-      "acceptance/test_pool_risk_snapshot_day.py": "19 passed",
-      "control-plane/persona/test_pool_policy.py": "20 passed",
-      "round13 tests against a4a7c55ce2 source": "4 failed, 4 passed"
-    },
+    "verification": {"test_pool_risk_snapshot.py": "283 passed, 2 skipped", "test_main_routes.py": "74 passed, 119 subtests passed", "other services/telemetry tests": "729 passed, 3 skipped, 201 subtests passed", "acceptance/test_pool_risk_snapshot_day.py": "19 passed", "control-plane/persona/test_pool_policy.py": "20 passed", "round13 tests against a4a7c55ce2 source": "4 failed, 4 passed"},
     "runtime_budget_change": "none; no new writer, table, schedule or persisted key; manifest_sync_required stays true"
   }
 }
