@@ -103,5 +103,22 @@
     "earlier_run": "Two Node CLI tests failed with a symlinked dist directory. The entrypoint compares import.meta.url with argv[1]. Reproduced zero output through the symlink and a valid response via the real path. Reran the whole affected suite in the scratch archive without symlinks.",
     "transport": "Isolated loopback HTTP replay of the registration probe main() with real urllib and fixture credentials. Valid 200 exited 0. Known 503, unknown 503 and 401 each exited 1. No fixture credential, raw message, args or environment in stdout.",
     "ci": "Exact-head GitHub checks are recorded on the task PR and in handoff after this manifest is committed. Canonical review and supervisor integration are required."
+  },
+  "ci_return": {
+    "pr": 9459,
+    "returned_head": "38eca6d42c7fb089e9c684cf9ce3620ce3106d03",
+    "base": "6c76aada5e6ef41b256dc25e4cfbac75039dd896",
+    "ci": "Branch CI Gate 52265582733 attempt 1 passed 13 of 15 jobs including Smoke acceptance. Shard 1 job 161630100661 reported 332 files passed and one timeout. It passed all 80 persona probe tests. The Service suites aggregate job 161640411003 failed on that one leg. Approval for this returned head cannot transfer.",
+    "residual_finding": {
+      "owner_area": "Taiwan market refresh test runtime and CI test inventory",
+      "path": "scripts/test_dev_tw_market_refresh.py",
+      "observation": "CI runs this file alone under a 600 second limit. Job 161521000525 on the previous candidate passed 297 tests in 506.1 seconds. Job 161630100661 timed out after 600 seconds without an assertion failure. The file, refresh workflow, deploy script, test inventory and Branch CI workflow were unchanged between those candidates.",
+      "local_replay": "On a fresh archive of the returned head, timeout 600 python -m pytest -q -rs --disable-warnings --tb=short --durations=10 scripts/test_dev_tw_market_refresh.py exited 124 with 248 progress dots. This is a timeout, with no full-suite verdict. Separate diagnostic run of collected cases 249 through 297 also exited 124 at 180 seconds. Neither run counts as passing.",
+      "disposition": "Report to coordinator for owner routing. No change to refresh tests or CI limits in this task."
+    },
+    "tested_commit": "982746129763a2b1343b96039e2e13c2705175f9",
+    "retained_grants": "An approved decision can still own an active grant after its original revision becomes superseded. Testing that lineage on the returned head gave four failures. Three invalid grants passed silently and the valid case had no MCP result. Check only retained tools bound to the selected decision against its original approved_delta and the current readbacks. A later regrant is excluded. All eight effective and inherited matrix cases passed after the fix.",
+    "rerun": "Fresh archive of tested_commit, all seven task files compared before evidence update. Provisioned and built the plugin as in validation. The four-file pytest batch passed 363 tests and 35 subtests with four opt-in container skips. Agent sync and profile revisions passed 107 tests. Both batches exited 0. The base rejected the three-server fixture and worker mode. Loopback registration CLI replay passed the 200, known 503, unknown 503 and 401 controls with no raw diagnostic or configuration values in the reports.",
+    "delivery": "Fresh CI and independent review required on the new PR head. No hosted access or grant mutation."
   }
 }
