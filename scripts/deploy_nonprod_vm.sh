@@ -4151,8 +4151,9 @@ payload = {"members": [{"symbol": sym, "tier": "core_universe", "market": "TW", 
 headers = {"Accept": "application/json", "Content-Type": "application/json", "Authorization": f"Bearer {controller_token}"}
 req = urllib.request.Request(f"{api_url}/api/source-ingest/active-universe/schedule", data=json.dumps(payload).encode("utf-8"), headers=headers, method="POST")
 try:
-  with urllib.request.urlopen(req, timeout=30.0) as resp: raw = resp.read().decode("utf-8")
-  schedule_resp = json.loads(raw) if raw else {}
+    with urllib.request.urlopen(req, timeout=30.0) as resp:
+        raw = resp.read().decode("utf-8")
+        schedule_resp = json.loads(raw) if raw else {}
 except urllib.error.HTTPError as exc: raise SystemExit(f"HTTP {exc.code} from POST {api_url}/api/source-ingest/active-universe/schedule: {exc.read().decode('utf-8', errors='replace')}") from exc
 except Exception as exc: raise SystemExit(f"Request POST {api_url}/api/source-ingest/active-universe/schedule failed: {exc}") from exc
 enqueued_items = schedule_resp.get("enqueued_items") or schedule_resp.get("enqueued") or []
@@ -5838,8 +5839,8 @@ OUTCOME_PY
     curl_with_retry "${SOURCE_INGEST_API_URL:-http://127.0.0.1:18097}/readyz" 36 5 --max-time 5 --connect-timeout 5 \
       || error "source-ingest /readyz did not become ready before bounded refresh preflight"
   fi
-  resolve_bounded_source_refresh_active_symbols
   local bounded_session_selected_at="${SOURCE_INGEST_BOUNDED_SESSION_SELECTED_AT:-${PANTHEON_REFRESH_PREFLIGHT_NOW:-$(date -u +%Y-%m-%dT%H:%M:%SZ)}}"
+  resolve_bounded_source_refresh_active_symbols
   local broker_whole_market=false
   if [[ "${SOURCE_INGEST_BOUNDED_CONNECTOR_ID:-}" == "tw-finmind-broker-daily-report" && "${BROKER_WHOLE_MARKET_DISABLED:-false}" != "true" ]]; then
     broker_whole_market=true

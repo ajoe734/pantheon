@@ -2723,14 +2723,19 @@ def _prepare_finmind_dataset(
     fixed_now = env_in.pop("_FIXED_NOW", "")
     # Isolated-test clock: patch datetime.now inside the child process only; production has no override.
     clock = (
-        "import datetime as _dt\n"
-        "_REAL = _dt.datetime\n"
-        f"_FIX = _dt.datetime.fromisoformat({fixed_now!r}.replace('Z', '+00:00')) if {fixed_now!r} else None\n"
-        "class _D(_dt.datetime):\n"
-        "    @classmethod\n"
-        "    def now(cls, tz=None):\n"
-        "        return (_FIX.astimezone(tz) if tz else _FIX.replace(tzinfo=None)) if _FIX else _REAL.now(tz)\n"
-        "_dt.datetime = _D\n"
+        ""
+        if not fixed_now
+        else (
+            "import datetime as _dt\n"
+            "_REAL = _dt.datetime\n"
+            f"_FIX = _REAL.fromisoformat({fixed_now!r}.replace('Z', '+00:00'))\n"
+            "class _D(_REAL):\n"
+            "    @classmethod\n"
+            "    def now(cls, tz=None):\n"
+            "        v = _FIX.astimezone(tz) if tz else _FIX.replace(tzinfo=None)\n"
+            "        return cls(v.year, v.month, v.day, v.hour, v.minute, v.second, v.microsecond, v.tzinfo)\n"
+            "_dt.datetime = _D\n"
+        )
     )
 
     class Handler(http.server.BaseHTTPRequestHandler):

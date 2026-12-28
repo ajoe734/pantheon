@@ -718,9 +718,10 @@ def test_twse_margin_first_load_preserves_top_level_date_aliases(tmp_path: Path,
     )
     assert rsd_bad is None and "conflicts" in err_bad
     # Conflicting alias fails closed in adapter.
+    other_alias = "TradingDate" if alias == "Date" else "Date"
     with pytest.raises(SourceEvidenceError, match="conflicting"):
         adapter.records_from_payload(
             "tw_margin_short_balance", "TWSE",
-            {alias: "2026-12-23", "Date": "2026-12-24", "data": [{"Code": "2330", "融資今日餘額": "234"}]},
+            {alias: "2026-12-23", other_alias: "2026-12-24", "data": [{"Code": "2330", "融資今日餘額": "234"}]},
             fetch_time=fetch_1226, trace_id="alias-bad",
         )

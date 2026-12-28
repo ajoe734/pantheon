@@ -1534,6 +1534,7 @@ def test_prepare_bounded_source_refresh_dataset_re_resolves_cid_and_fails_closed
                                         "dataset": "taifex_ssf_contracts",
                                         "contracts": ["2330"],
                                         "symbols": ["2330"],
+                                        "run_date": body.get("run_date"),
                                     },
                                 }
                             ],
