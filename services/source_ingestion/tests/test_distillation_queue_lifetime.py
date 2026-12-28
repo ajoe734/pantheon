@@ -1169,3 +1169,118 @@ def test_queue_cap_wal_sidecar_over_cap_triggers_checkpoint_only(tmp_path, monke
     assert calls == [True]
     assert result["compacted"] is False
     assert result["queue_storage"]["wal_bytes"] == 0
+
+
+def test_queue_cap_wal_sidecar_over_cap_defers_under_pinned_reader_then_checkpoints(
+    tmp_path, monkeypatch
+):
+    """Real SQLite pinned reader defers >=8 MiB WAL combined-over-cap checkpoint, then converges."""
+    import time
+
+    monkeypatch.setattr(storage, "QUEUE_CAP_BYTES", 13_000_000)
+    queue = storage.DistillationJobQueue(tmp_path / "queue.jsonl")
+    # Seed ~4 MB base DB (<= 13 MB cap) and checkpoint cleanly so file_bytes == page_bytes.
+    _seed_queue_pages(queue, 200, 20_000)
+    with queue._connect() as conn:
+        conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+        file_b = queue.path.stat().st_size
+        conn.execute("UPDATE distillation_compaction SET packed_bytes = ?", (file_b,))
+
+    # Protected live jobs + one real done record for permanent deduplication verification.
+    pruned_real = _tenant_src("old_real_wal", "archive")
+    old_real_job = queue.enqueue_source_record(pruned_real)
+    with queue._connect() as conn:
+        conn.execute(
+            "UPDATE distillation_outbox SET status='done', processed_at=? WHERE job_id=?",
+            (time.time() - 10 * 86400, old_real_job.job_id),
+        )
+    for name in ("retry", "leased", "dead", "pending"):
+        queue.enqueue_source_record(_tenant_src(name, "live"))
+        if name != "pending":
+            job = queue.claim_due(worker_id="owner", lease_seconds=3600, limit=1)[0]
+            job = queue.begin_job(job, lease_seconds=3600)
+            if name != "leased":
+                queue.mark_retry_or_dead_letter(
+                    job,
+                    error=storage.DEFERRAL_ATTEMPTS_DEFERRED,
+                    base_delay_seconds=3600,
+                    permanent=(name == "dead"),
+                )
+    live = {name: queue.get(name) for name in ("pending", "leased", "retry", "dead")}
+    # Pre-allocate the wal_pad row before opening the pinned reader so subsequent
+    # in-place updates keep page_bytes == file_bytes while growing only the WAL.
+    blob_a = json.dumps({"pad": "a" * 300_000})
+    blob_b = json.dumps({"pad": "b" * 300_000})
+    with queue._connect() as conn:
+        conn.execute(
+            "INSERT INTO distillation_source_versions VALUES ('wal_pad', 'd0', 'v', ?, 1)",
+            (blob_a,),
+        )
+        conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+        base_file = queue.path.stat().st_size
+        conn.execute("UPDATE distillation_compaction SET packed_bytes = ?", (base_file,))
+    count_before = queue.count()
+
+    # Open a real SQLite reader transaction to pin the WAL.
+    reader = sqlite3.connect(queue.path, timeout=5.0, isolation_level=None)
+    try:
+        reader.execute("BEGIN")
+        assert reader.execute("SELECT COUNT(*) FROM distillation_outbox").fetchone()[0] == count_before
+
+        # Generate >= 8 MiB (and < 13 MB cap) of WAL frames by rewriting the existing
+        # row's payload in-place across transactions while the reader pins the snapshot.
+        with queue._connect() as conn:
+            for idx in range(30):
+                conn.execute(
+                    "UPDATE distillation_source_versions SET payload_json = ? WHERE source_id = 'wal_pad'",
+                    (blob_b if idx % 2 else blob_a,),
+                )
+                conn.commit()
+        stats = queue.compaction_status()
+        assert stats["file_bytes"] <= stats["cap_bytes"], stats
+        assert stats["file_bytes"] == stats["page_bytes"], stats
+        assert stats["wal_bytes"] >= 8 * 1024 * 1024, stats
+        assert stats["wal_bytes"] < stats["cap_bytes"], stats
+        assert stats["file_bytes"] + stats["wal_bytes"] > stats["cap_bytes"], stats
+        assert not queue.vacuum_due(stats, full_batch=False), stats
+
+        # Pinned reader blocks TRUNCATE checkpoint -> deferred safely without data loss.
+        deferred = _maintenance(queue, remaining=30)
+        assert deferred.get("maintenance_deferred") is True, deferred
+        assert "checkpoint busy" in deferred.get("prune_error", ""), deferred
+        assert queue.compaction_status()["wal_bytes"] >= 8 * 1024 * 1024
+        for name, job in live.items():
+            assert queue.get(name) == job
+
+        # Commit reader without closing it yet so SQLite's last-connection-close
+        # checkpoint does not run before _maintain_queue executes checkpoint_only.
+        reader.execute("COMMIT")
+        assert queue.compaction_status()["wal_bytes"] >= 8 * 1024 * 1024
+
+        # Once reader releases, checkpoint_only drains the WAL to 0 B cleanly.
+        resolved = _maintenance(queue, remaining=30)
+        assert not resolved.get("maintenance_deferred"), resolved
+        assert resolved["compacted"] is False
+        assert resolved["queue_storage"]["wal_bytes"] == 0
+    finally:
+        if reader.in_transaction:
+            reader.execute("ROLLBACK")
+        reader.close()
+
+    with queue._connect() as conn:
+        assert conn.execute("PRAGMA integrity_check").fetchone()[0] == "ok"
+        assert not conn.execute("PRAGMA foreign_key_check").fetchall()
+
+    # Protected jobs and permanent dedup survive intact.
+    for name, job in live.items():
+        assert queue.get(name) == job
+        assert queue.source_for_job(job).source_id == name
+    assert [d["job_id"] for d in queue.list_dead_letters()] == [live["dead"].job_id]
+    lease = live["leased"]
+    queue.mark_done(lease.job_id, seed_id="saved", claim_token=lease.lease_token)
+    assert queue.get("leased").status == "done"
+
+    re_enqueued = queue.enqueue_source_record(pruned_real)
+    assert re_enqueued.job_id == old_real_job.job_id
+    assert re_enqueued.status == storage.DistillationJobStatus.DONE
+    assert queue.count() == count_before

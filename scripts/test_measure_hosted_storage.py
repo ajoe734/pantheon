@@ -1772,12 +1772,6 @@ class SweepLocalTempDriftSafeguards(unittest.TestCase):
 
         now_ns = time.time_ns()
         hour_ns = 3600 * 10**9
-        slots = (
-            "drift_evaluations.json.tmp",
-            ".drift_evaluations.json.tmp",
-            ".drift_evaluations.json.fallback.tmp",
-            ".drift_evaluations.json.fallbk02.tmp",
-        )
         real_bytes = b'{"e0":{"evaluation_id":"e0"},"e5":{"evaluation_id":"e5"}}\n'
         diff_single = b'{"e0":{"evaluation_id":"e0"},"e3":{"evaluation_id":"e3"}}\n'
         diff_concat = b'{"e0":{"evaluation_id":"e0"}}\n{"e4":{"evaluation_id":"e4"}}\n'
@@ -1787,49 +1781,74 @@ class SweepLocalTempDriftSafeguards(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
-            for idx, name in enumerate(slots):
-                drift_dir = root / f"case_{idx}" / "reconciliation-drift"
-                drift_dir.mkdir(parents=True)
-                target = drift_dir / "drift_evaluations.json"
-                lock_path = drift_dir / ".drift_evaluations.json.lock"
-                temp = drift_dir / name
-                target.write_bytes(real_bytes)
-                lock_path.touch()
+            for store_name in sorted(mhs._RECONCILIATION_DRIFT_STORES):
+                slots = (
+                    f"{store_name}.tmp",
+                    f".{store_name}.tmp",
+                    f"{store_name}.fallback.tmp",
+                    f"{store_name}.fallbk02.tmp",
+                )
+                for idx, name in enumerate(slots):
+                    drift_dir = root / store_name.replace(".", "_") / f"case_{idx}" / "reconciliation-drift"
+                    drift_dir.mkdir(parents=True)
+                    target = drift_dir / store_name
+                    lock_path = drift_dir / f".{store_name}.lock"
+                    temp = drift_dir / name
+                    target.write_bytes(real_bytes)
+                    lock_path.touch()
 
-                def age(temp_h: int, real_h: int = 1) -> None:
-                    os.utime(target, ns=(now_ns - real_h * hour_ns, now_ns - real_h * hour_ns))
-                    os.utime(temp, ns=(now_ns - temp_h * hour_ns, now_ns - temp_h * hour_ns))
+                    def age(temp_h: int, real_h: int = 1) -> None:
+                        os.utime(target, ns=(now_ns - real_h * hour_ns, now_ns - real_h * hour_ns))
+                        os.utime(temp, ns=(now_ns - temp_h * hour_ns, now_ns - temp_h * hour_ns))
 
-                for protected in (diff_single, diff_concat, lone_surrogate, deep_nested):
-                    temp.write_bytes(protected)
-                    age(48)
+                    for protected in (diff_single, diff_concat, lone_surrogate, deep_nested):
+                        temp.write_bytes(protected)
+                        age(48)
+                        self.assertEqual(mhs.sweep_local_temp(target, name, apply=False), "possible_recovery")
+                        self.assertEqual(mhs.sweep_local_temp(target, name, apply=True), "possible_recovery")
+                        self.assertEqual(temp.read_bytes(), protected)
+
+                    temp.write_bytes(corrupt)
+                    age(1, real_h=0)
+                    self.assertEqual(mhs.sweep_local_temp(target, name, apply=False), "recent")
+                    age(48, real_h=72)
                     self.assertEqual(mhs.sweep_local_temp(target, name, apply=False), "possible_recovery")
-                    self.assertEqual(mhs.sweep_local_temp(target, name, apply=True), "possible_recovery")
-                    self.assertEqual(temp.read_bytes(), protected)
+                    age(48, real_h=1)
+                    with lock_path.open("r+b") as lock_fh:
+                        fcntl.flock(lock_fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                        self.assertEqual(mhs.sweep_local_temp(target, name, apply=False), "busy_or_unavailable")
+                    self.assertEqual(mhs.main(["sweep-local", str(target), name]), 0)
+                    self.assertTrue(temp.exists())
+                    self.assertEqual(mhs.main(["sweep-local", str(target), name, "--apply"]), 0)
+                    self.assertFalse(temp.exists())
 
-                temp.write_bytes(corrupt)
-                age(1, real_h=0)
-                self.assertEqual(mhs.sweep_local_temp(target, name, apply=False), "recent")
-                age(48, real_h=72)
-                self.assertEqual(mhs.sweep_local_temp(target, name, apply=False), "possible_recovery")
-                age(48, real_h=1)
-                with lock_path.open("r+b") as lock_fh:
-                    fcntl.flock(lock_fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                    self.assertEqual(mhs.sweep_local_temp(target, name, apply=False), "busy_or_unavailable")
-                self.assertEqual(mhs.main(["sweep-local", str(target), name]), 0)
-                self.assertTrue(temp.exists())
-                self.assertEqual(mhs.main(["sweep-local", str(target), name, "--apply"]), 0)
-                self.assertFalse(temp.exists())
+                    temp.write_bytes(real_bytes)
+                    age(48, real_h=1)
+                    self.assertEqual(mhs.sweep_local_temp(target, name, apply=False), "eligible")
+                    self.assertEqual(mhs.sweep_local_temp(target, name, apply=True), "removed")
+                    self.assertFalse(temp.exists())
 
-                temp.write_bytes(real_bytes)
-                age(48, real_h=1)
-                self.assertEqual(mhs.sweep_local_temp(target, name, apply=False), "eligible")
-                self.assertEqual(mhs.sweep_local_temp(target, name, apply=True), "removed")
-                self.assertFalse(temp.exists())
+                    temp.symlink_to(target)
+                    self.assertEqual(mhs.sweep_local_temp(target, name, apply=False), "unsafe_identity")
+                    self.assertTrue(temp.is_symlink())
 
-                temp.symlink_to(target)
-                self.assertEqual(mhs.sweep_local_temp(target, name, apply=False), "unsafe_identity")
-                self.assertTrue(temp.is_symlink())
+            # Non-store dotless fallback and arbitrary dotless 8-char suffix remain rejected.
+            neg_dir = root / "negative" / "reconciliation-drift"
+            neg_dir.mkdir(parents=True)
+            for target_name, bad_sibling in (
+                ("consumer-worker-state.json", "consumer-worker-state.json.fallback.tmp"),
+                ("drift_evaluations.json", "drift_evaluations.json.ab12_c34.tmp"),
+            ):
+                neg_target = neg_dir / target_name
+                neg_target.write_bytes(real_bytes)
+                (neg_dir / f".{target_name}.lock").touch()
+                neg_temp = neg_dir / bad_sibling
+                neg_temp.write_bytes(corrupt)
+                os.utime(neg_target, ns=(now_ns - hour_ns, now_ns - hour_ns))
+                os.utime(neg_temp, ns=(now_ns - 48 * hour_ns, now_ns - 48 * hour_ns))
+                self.assertEqual(mhs.sweep_local_temp(neg_target, bad_sibling, apply=False), "unknown_sibling")
+                self.assertEqual(mhs.sweep_local_temp(neg_target, bad_sibling, apply=True), "unknown_sibling")
+                self.assertEqual(neg_temp.read_bytes(), corrupt)
 
     def test_drift_short_reads_and_premature_eof_preserve_temp(self):
         import time
@@ -1872,7 +1891,6 @@ class SweepLocalTempDriftSafeguards(unittest.TestCase):
             drift_dir.mkdir(parents=True)
             target = drift_dir / "drift_evaluations.json"
             lock_path = drift_dir / ".drift_evaluations.json.lock"
-            temp = drift_dir / "drift_evaluations.json.tmp"
             real_bytes = b'{"e1":{"evaluation_id":"e1"}}\n'
             small_diff = json.dumps({"e2": {"body": "x" * 200}}).encode("utf-8")
             large_diff = json.dumps({"e2": {"body": "x" * 5000}}).encode("utf-8")
@@ -1882,54 +1900,60 @@ class SweepLocalTempDriftSafeguards(unittest.TestCase):
             lock_path.touch()
             os.utime(target, ns=(now_ns - hour_ns, now_ns - hour_ns))
 
-            for payload, mode in (
-                (small_diff, "first_128"),
-                (large_diff, "tail_128"),
-                (small_diff, "eof_first"),
+            for temp_name in (
+                "drift_evaluations.json.tmp",
+                "drift_evaluations.json.fallback.tmp",
+                "drift_evaluations.json.fallbk02.tmp",
             ):
-                temp.write_bytes(payload)
+                temp = drift_dir / temp_name
+                for payload, mode in (
+                    (small_diff, "first_128"),
+                    (large_diff, "tail_128"),
+                    (small_diff, "eof_first"),
+                ):
+                    temp.write_bytes(payload)
+                    os.utime(temp, ns=(now_ns - 48 * hour_ns, now_ns - 48 * hour_ns))
+                    with patch("os.read", side_effect=_make_hook({_id(temp): mode})):
+                        self.assertEqual(
+                            mhs.sweep_local_temp(target, temp.name, apply=False),
+                            "possible_recovery",
+                        )
+                    with patch("os.read", side_effect=_make_hook({_id(temp): mode})):
+                        self.assertEqual(
+                            mhs.sweep_local_temp(target, temp.name, apply=True),
+                            "possible_recovery",
+                        )
+                    self.assertEqual(temp.read_bytes(), payload)
+
+                # Premature EOF on byte-identical pair must not remove
+                temp.write_bytes(real_bytes)
                 os.utime(temp, ns=(now_ns - 48 * hour_ns, now_ns - 48 * hour_ns))
-                with patch("os.read", side_effect=_make_hook({_id(temp): mode})):
+                with patch("os.read", side_effect=_make_hook({_id(temp): "eof_first"})):
                     self.assertEqual(
                         mhs.sweep_local_temp(target, temp.name, apply=False),
                         "possible_recovery",
                     )
-                with patch("os.read", side_effect=_make_hook({_id(temp): mode})):
+                with patch("os.read", side_effect=_make_hook({_id(temp): "eof_first"})):
                     self.assertEqual(
                         mhs.sweep_local_temp(target, temp.name, apply=True),
                         "possible_recovery",
                     )
-                self.assertEqual(temp.read_bytes(), payload)
+                self.assertTrue(temp.exists())
 
-            # Premature EOF on byte-identical pair must not remove
-            temp.write_bytes(real_bytes)
-            os.utime(temp, ns=(now_ns - 48 * hour_ns, now_ns - 48 * hour_ns))
-            with patch("os.read", side_effect=_make_hook({_id(temp): "eof_first"})):
-                self.assertEqual(
-                    mhs.sweep_local_temp(target, temp.name, apply=False),
-                    "possible_recovery",
-                )
-            with patch("os.read", side_effect=_make_hook({_id(temp): "eof_first"})):
-                self.assertEqual(
-                    mhs.sweep_local_temp(target, temp.name, apply=True),
-                    "possible_recovery",
-                )
-            self.assertTrue(temp.exists())
-
-            # Genuinely truncated temp remains eligible/removed even with first-read 128 B cap
-            temp.write_bytes(corrupt)
-            os.utime(temp, ns=(now_ns - 48 * hour_ns, now_ns - 48 * hour_ns))
-            with patch("os.read", side_effect=_make_hook({_id(temp): "first_128"})):
-                self.assertEqual(
-                    mhs.sweep_local_temp(target, temp.name, apply=False),
-                    "eligible",
-                )
-            with patch("os.read", side_effect=_make_hook({_id(temp): "first_128"})):
-                self.assertEqual(
-                    mhs.sweep_local_temp(target, temp.name, apply=True),
-                    "removed",
-                )
-            self.assertFalse(temp.exists())
+                # Genuinely truncated temp remains eligible/removed even with first-read 128 B cap
+                temp.write_bytes(corrupt)
+                os.utime(temp, ns=(now_ns - 48 * hour_ns, now_ns - 48 * hour_ns))
+                with patch("os.read", side_effect=_make_hook({_id(temp): "first_128"})):
+                    self.assertEqual(
+                        mhs.sweep_local_temp(target, temp.name, apply=False),
+                        "eligible",
+                    )
+                with patch("os.read", side_effect=_make_hook({_id(temp): "first_128"})):
+                    self.assertEqual(
+                        mhs.sweep_local_temp(target, temp.name, apply=True),
+                        "removed",
+                    )
+                self.assertFalse(temp.exists())
 
 
 if __name__ == "__main__":

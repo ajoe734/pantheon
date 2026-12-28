@@ -1,136 +1,217 @@
 {
   "task_id": "RC3-STORAGE-RESIDUALS-20261227",
   "branch": "task/RC3-STORAGE-RESIDUALS-20261227",
+  "parent_pr": 9390,
+  "child_pr_merged": 9451,
+  "child_task_id": "RC3-STORAGE-RESIDUALS-20261227-DEV",
+  "child_merge_commit": "bb832c25950a0bd1ded8920109a5e99695ca3f06",
+  "preserved_parent_commit": "dad0ca264fd4cca638464c9e42b6a95569b2b112",
+  "sync_merge_commit": "e1677f6583",
   "owner": "Antigravity",
   "reviewer": "Claude",
+  "review_requirement": "Fresh full first-round cross-family independent review required on the new PR #9390 HEAD SHA; prior approval on dad0ca264fd4cca638464c9e42b6a95569b2b112 must not be reused.",
   "register_classes": [
-    "RC3 WP3.1 L1795 (STORAGE-STALE-TEMPS-SOURCE-INGEST-SCAN-20261222 / JSON-STORE-STALE-TEMP-SWEEP-20261125)",
+    "RC3 WP3.1 L1795 / L1801 (STORAGE-STALE-TEMPS-SOURCE-INGEST-SCAN-20261222 / JSON-STORE-STALE-TEMP-SWEEP-20261125)",
     "RC3 WP3.1 L1806 (distill_job_queue.jsonl / RC3-DISTILL-QUEUE-BOUNDED-COMPACT-20261221)"
   ],
   "delivery_state": "source_verified_ready_for_review",
   "hosted_actions_performed": false,
   "delivery_separation": {
-    "source": "Modified source code, added isolated unit and convergence tests, ran offline verification suites. Not yet merged.",
+    "source": "Synced origin/dev (bb832c2595, including merged child PR #9451 / RC3-STORAGE-RESIDUALS-20261227-DEV) in merge commit e1677f6583, dropped superseded diffs in foundation, paper_fleet_reconciler, incidents, and dotted store.py, aligned the 6-file remaining delta to dotless fallback slots (fallback.tmp, fallbk02.tmp), added real-SQLite pinned-reader WAL deferral verification, and ran offline test batches and repo guards. Not yet merged.",
     "deployed": "Not deployed by this task.",
-    "accepted": "Not hosted-accepted by this task. Subsequent scheduled Dev Storage Budget runs confirm the three hosted red findings after merge and normal dev deployment; any remaining distill_job_queue.jsonl excess above 100 MB is diagnosed read-only with #9110's embedded probe and tracked by the source-ingest distillation owner."
+    "accepted": "Not hosted-accepted by this task. Subsequent scheduled Dev Storage Budget runs confirm the three hosted findings after merge and normal dev deployment; any remaining distill_job_queue.jsonl excess above 100 MB is diagnosed read-only with #9110's embedded probe and tracked by the source-ingest distillation owner."
   },
-  "baseline_report": {
-    "run_id": 51905079269,
-    "run_url": "https://github.com/ajoe734/pantheon/actions/runs/51905079269",
-    "artifact_id": 17895417215,
-    "collected_at_iso": "2026-12-26T05:56:36+00:00",
-    "status": "red",
-    "red_count": 3,
-    "prior_run_id": 50606980900,
-    "prior_collected_at_iso": "2026-12-20T09:21:57+00:00",
-    "findings": [
-      {
-        "finding": "orphan_temp_files",
-        "directory": "/data/runtime/paper-performance",
-        "count": 1,
-        "bytes": 17416364,
-        "prior_bytes": 17416364,
-        "prior_count": 1,
-        "older_than_seconds": 86400
-      },
-      {
-        "finding": "orphan_temp_files",
-        "directory": "/data/reconciliation-drift",
-        "count": 1,
-        "bytes": 15491285,
-        "prior_bytes": 15901262,
-        "prior_count": 2,
-        "older_than_seconds": 86400,
-        "note": "#9163 cleared the smaller .consumer-worker-state.json.*.tmp; 15,491,285 B legacy .drift_evaluations.json.*.tmp remained."
-      },
-      {
-        "finding": "exceeded_size",
-        "entry_id": "compose_path:/data/source-ingest/distill_job_queue.jsonl",
-        "bytes": 459673600,
-        "files": 1,
-        "limit": 100000000,
-        "prior_bytes": 923766784,
-        "delta_bytes": -464093184,
-        "delta_percent": -50.24,
-        "note": "#9110 incremental compaction already shrank the main DB by 464.1 MB (-50.24%) with files=1 (no large WAL sidecar at snapshot time)."
-      }
-    ]
-  },
-  "root_causes_and_fixes": {
-    "shared_foundation": {
-      "file": "services/foundation/reliable_delivery.py",
-      "changes": [
-        "Added _atomic_write_dir_guard() and public atomic_write_guard(target, *, blocking=False) in services/foundation/reliable_delivery.py using an advisory fcntl.flock on the containing directory fd (os.open(directory, O_RDONLY | O_DIRECTORY | O_CLOEXEC)). Separate open calls produce distinct open file descriptions so flock serializes both separate processes and separate threads in the same process with 0 extra files, 0 bytes, and 0 inodes on disk and no unlink race. Updated atomic_write_text() to hold LOCK_EX from before opening atomic_temp_path(target) through write, fsync, os.replace(temporary, target), os.fsync(directory_fd), and finally temporary.unlink(missing_ok=True); non-blocking callers (atomic_write_guard(..., blocking=False)) fail closed (yield False) when contended, missing, or when fcntl is unavailable.",
-        "Added _StreamUnreadable, _stat_matches(), _fd_stat_unchanged(), and _read_exact() helpers in services/foundation/reliable_delivery.py. Updated files_byte_identical(), inspect_json_object_file(), and verify_json_object_entries() to loop across short reads until exact expected byte count is satisfied, verify eof and bytes_read == expected_size before calling decoder.decode(b'', final=True) and before returning valid/verified/identical (preventing mid-UTF-8 premature EOF from becoming UnicodeDecodeError -> 'invalid'), check _fd_stat_unchanged() (S_ISREG + dev/ino/mode/mtime_ns/ctime_ns/size, ignoring atime) across all 'invalid' returns and UnicodeDecodeError, and fail closed as 'unreadable'/'changed'/False on premature EOF, OSError, over-read, or concurrent file mutation. Also updated sweep_stale_temp_siblings() and scripts/measure_hosted_storage.py::_is_safe_drift_local_temp() to require json_status == 'valid' before calling files_byte_identical(), matching paper_fleet_reconciler.py so any 'unreadable' classification fails closed without attempting identity fallback.",
-        "Added _open_regular_readonly() using O_RDONLY | O_NOFOLLOW | O_NONBLOCK followed by fstat(S_ISREG) so FIFOs and non-regular files never block before rejection; routed files_byte_identical(), inspect_json_object_file(), classify_json_object_file(), and verify_json_object_entries() through it. Also added O_NONBLOCK and fstat(S_ISREG) lock-file checks to sweep_locked_stale_temp_siblings(), PostgresReconciliationDriftStore._sweep_legacy_temps_verified_in_postgres(), and PaperFleetReconciler._sweep_safe_retired_temp_siblings().",
-        "Added O(1)-RAM RFC 8259 streaming JSON helpers: inspect_json_object_file() (returns document_count and accepts keyword-only allow_concatenated_objects=False to stream-validate consecutive root {...} maps while keeping single-object default strict; decodes UTF-16 surrogate pairs to scalar Unicode code points before deduplication/byte-accounting, uses errors='surrogatepass' during UTF-8 byte counting, and fails closed as 'unreadable' with pending_empty=False on any complete JSON containing lone surrogates while keeping truncated/invalid \\uZZZZ as 'invalid'; in inspect_outbox_pending mode tracks all top-level keys in document 1 with bounded memory — up to min(max_keys, 1024) distinct keys, 4096-char per-key limit, and 64 KiB total distinct key bytes, failing closed as 'unreadable' if exceeded — setting has_duplicate_keys=True and pending_empty=False on any duplicate top-level key), classify_json_object_file(allow_concatenated_objects=False), files_byte_identical(), and extract_stale_temp_target(). Refuses symlinks (O_NOFOLLOW), non-regular files (O_NONBLOCK + fstat), unescaped control chars, invalid escapes/UTF-8, NaN/Infinity, trailing commas/tokens, and fails closed as 'unreadable' beyond max_depth=256 or max_keys=100000 or on OSError.",
-        "Added json_values_equal() (rejects bool/int conflation while preserving 1 == 1.0) and verify_json_object_entries() (bounded batch streaming with max_record_bytes=2 MiB, max_batch_bytes=2 MiB, batch_size=100, max_keys=100000, max_key_index_bytes=4 MiB, max_depth=256, strict duplicate-key/NaN/Infinity rejection at every depth within a document, UTF-16 surrogate-pair merging with lone-surrogate 'unreadable' and invalid \\uZZZZ 'invalid' handling in read_key() plus surrogatepass byte counting, expected_stat + end-of-stream _stat_unchanged() identity check, and O_NOFOLLOW). When allow_concatenated_objects=True, runs a bounded two-pass last-wins check validating every document (including overridden earlier entries) in Pass 1 and verifying only final per-key records in Pass 2.",
-        "Extended sweep_stale_temp_siblings() and sweep_locked_stale_temp_siblings() with opt-in keyword-only reclaim_corrupt_older_than_seconds, allow_concatenated_objects=False, and now_ns (defaults preserve existing keep_newer=True single-object behavior for all other callers). When reclaim_corrupt_older_than_seconds is set, every matching temp sibling is gated unconditionally on that age threshold and content check regardless of target mtime ordering: recent temps are kept without parsing, and temps older than the threshold are removed only if streaming validation proves invalid/truncated JSON or byte-identical to target, with pre-unlink lstat identity verification and WARNING log reporting path and bytes."
-      ],
-      "memory_and_latency_measurements": {
-        "drift_truncated": {
-          "file_bytes": 15492116,
-          "status": "invalid",
-          "elapsed_s": 0.0002,
-          "peak_bytes": 9638
+  "storage_reports_read_only": {
+    "baseline_run_51905079269": {
+      "run_id": 51905079269,
+      "run_url": "https://github.com/ajoe734/pantheon/actions/runs/51905079269",
+      "artifact_id": 17895417215,
+      "collected_at_iso": "2026-12-26T05:56:36+00:00",
+      "status": "red",
+      "red_count": 3,
+      "prior_run_id": 50606980900,
+      "prior_collected_at_iso": "2026-12-20T09:21:57+00:00",
+      "findings": [
+        {
+          "finding": "orphan_temp_files",
+          "directory": "/data/runtime/paper-performance",
+          "count": 1,
+          "bytes": 17416364,
+          "prior_bytes": 17416364,
+          "prior_count": 1,
+          "older_than_seconds": 86400
         },
-        "drift_valid_16302_keys": {
-          "file_bytes": 15492093,
-          "status": "valid",
-          "all_values_objects": true,
-          "elapsed_s": 3.1951,
-          "peak_bytes": 1619264
+        {
+          "finding": "orphan_temp_files",
+          "directory": "/data/reconciliation-drift",
+          "count": 1,
+          "bytes": 15491285,
+          "prior_bytes": 15901262,
+          "prior_count": 2,
+          "older_than_seconds": 86400,
+          "note": "#9163 cleared the smaller .consumer-worker-state.json.*.tmp; 15,491,285 B legacy .drift_evaluations.json.*.tmp remained."
         },
-        "outbox_empty_pending": {
-          "file_bytes": 17417002,
-          "status": "valid",
-          "schema_version": "paper_lifecycle_telemetry_outbox.v1",
-          "pending_empty": true,
-          "elapsed_s": 3.9575,
-          "peak_bytes": 207712
-        },
-        "note": "Well under the 256 MiB reconciliation-drift-svc container memory limit. reconciliation-drift runs once at startup (PostgresReconciliationDriftStore.__init__ via overridden sweep_stale_temps()). paper-fleet-reconciler runs _sweep_inactive_binding_stale_temps() once per leadership epoch and _cleanup_retired_state_files() on each reconcile_once() cycle (default 15s) for retired bindings; _kept_retired_temp_cache (max 1024 entries, keyed by path -> (fence_key, temp_stat_sig, target_stat_sig)) avoids re-parsing unchanged kept >24h retired temps, yielding O(1) lstat per cycle and at most one full-file streaming parse per leadership epoch or file/target stat change."
-      }
-    },
-    "reconciliation_drift": {
-      "file": "services/reconciliation-drift/store.py",
-      "root_cause": "reconciliation-drift-svc runs on PostgreSQL (mem_limit: 256m). A crashed/OOM'd legacy JSON dump of drift_evaluations.json left a temp file newer than (or without) the real JSON file; because writes moved to Postgres, drift_evaluations.json is never rewritten, so #7807/#9163 keep_newer=True retains it forever.",
-      "fix": [
-        "ReconciliationDriftStore.__init__ accepts keyword-only _sweep_on_init (default True, preserving JSON-mode startup behavior). _open_exclusive_temp() tries O_CREAT|O_EXCL|O_WRONLY|O_NOFOLLOW across the bounded 4-slot set (<name>.tmp, .<name>.tmp, .<name>.fallback.tmp, .<name>.fallbk02.tmp, both fallback names matching _STALE_TEMP_NAMED and sweep_local_temp) under the caller-held exclusive store lock. It never unlinks fresh (<=24h) or valid differing recovery files in any slot; when all 4 slots are occupied, it runs age-and-content-gated sweep_stale_temp_siblings() (reclaiming only >24h corrupt/truncated or byte-identical regular temps) and retries O_EXCL once, failing closed with FileExistsError if all 4 bounded slots still hold protected data or non-regular entries. Bounded upper limits: <=2 fallback temp files per store target (<=4 total temp siblings including the 2 fixed slots; <=12 fallback / <=24 total across 6 stores in JSON-backend mode); os.replace consumes the opened slot on success, and finally unlinks only the newly opened slot on write error. Both JSON-backend entry points — ReconciliationDriftStore.sweep_stale_temps() (accepting optional min_age_seconds and now_ns) and the first-write sweep inside ReconciliationDriftStore._write_map_locked() — pass reclaim_corrupt_older_than_seconds=86400.0 (or min_age_seconds) and allow_concatenated_objects=True under the exclusive store lock. Regardless of real-vs-temp mtime ordering (absent, older, equal-mtime, or newer real file), recent (<=24h) temps are always kept without parsing, and >24h temps are reclaimed only if streaming validation proves truly truncated/corrupt JSON or byte-identical to the real file; valid differing single-doc and concatenated maps matching _read_concatenated_maps() are preserved.",
-        "scripts/measure_hosted_storage.py::sweep_local_temp now enforces the same drift content safeguards on both dry-run and --apply across all 4 slots (plus legacy 8-char and 32-hex siblings): after existing owner-lock, identity, >24h age, and temp.mtime < real.mtime gates, reconciliation-drift candidates require proven corrupt/truncated JSON (with allow_concatenated_objects=True for the 6 ReconciliationDriftStore files) or byte-identical content via files_byte_identical(). Differing or unverifiable recovery data (including concatenated maps, lone surrogates, deep nesting, or unreadable files) returns 'possible_recovery' without unlinking, and post-inspection _stat_identity checks ignore read-induced atime updates while catching inode/dev/mode/nlink/uid/gid/size/mtime/ctime changes.",
-        "PostgresReconciliationDriftStore.__init__ passes _sweep_on_init=False so the parent JSON-mode keep_newer mtime-bypass sweep never runs before Postgres verification. PostgresReconciliationDriftStore overrides sweep_stale_temps() to delegate exclusively to _sweep_legacy_temps_verified_in_postgres() after all six PostgresJsonOwnerStore backends exist. Under a nonblocking exclusive flock (fast-path scandir avoids creating lock files or querying Postgres when clean), inspect_json_object_file() runs with allow_concatenated_objects=True; >24h legacy temps are removed only if streaming validation proves truly corrupt/truncated JSON OR verify_json_object_entries() (passing allow_concatenated_objects=(document_count > 1) for bounded two-pass last-wins verification) proves every effective record is strictly content-equal (via json_values_equal()) to the corresponding Postgres row fetched with SELECT record_id, payload, regardless of whether the real JSON file is absent, older, same-mtime, or newer (fails closed on missing keys, same-ID value mismatch, bool/int mismatch, intra-doc duplicate keys, non-object values, oversized records/key index, changed stat, held lock, or DB error)."
+        {
+          "finding": "exceeded_size",
+          "entry_id": "compose_path:/data/source-ingest/distill_job_queue.jsonl",
+          "bytes": 459673600,
+          "files": 1,
+          "limit": 100000000,
+          "prior_bytes": 923766784,
+          "delta_bytes": -464093184,
+          "delta_percent": -50.24
+        }
       ]
     },
-    "paper_performance": {
-      "file": "services/paper_fleet_reconciler/paper_fleet_reconciler.py",
-      "root_cause": "_sweep_inactive_binding_stale_temps() only iterated over existing real store files matching _RETIRED_BINDING_STORE_RE, so orphan .tmp files whose real retired .lifecycle-outbox.json was already removed (or never committed) were completely invisible. When the real file existed, a final-write crash left temp.mtime > real.mtime so keep_newer=True retained it forever. Non-retired excluded bindings (e.g. paused) were also not explicitly passed into active_targets.",
-      "fix": [
-        "Added unified _sweep_safe_retired_temp_siblings() enforcing an unconditional >24h age gate regardless of whether the real target file exists or is newer (eliminating the keep_newer=True mtime bypass in reliable_delivery.py). Takes nonblocking exclusive flock on .member-books.json. Outbox temps are removed only when corrupt/truncated or valid paper_lifecycle_telemetry_outbox.v1 with pending==[] and no duplicate top-level keys; non-outbox temps are removed only when corrupt/truncated or byte-identical to target. Recent, pending, unknown-schema, unreadable, and symlink entries are preserved, with pre-unlink lstat identity re-check and WARNING log. Added bounded in-memory _kept_retired_temp_cache (max 1024 entries, keyed by path -> (fence_key, temp_stat_sig, target_stat_sig)) and bounded _kept_temp_reported set (max 1024 entries) so unchanged kept >24h retired temps require only O(1) lstat per reconcile_once() cycle (default 15s) and at most one full-file streaming parse per leadership epoch or file/target stat change; recent (<=24h) files are never cached so they are inspected once they age past 24h.",
-        "Updated _cleanup_retired_state_files() to remove the unconditional sweep_stale_temp_siblings(target) call and run _sweep_safe_retired_temp_siblings() across all target files first; if any temp sibling is kept, all target files and locks for that binding are preserved. Added leadership fence verification (_cleanup_fence_valid bound to original_fence from _reconcile_once, failing closed when lost or validate() raises) before every sweep, post-scan check, and unlink in _sweep_safe_retired_temp_siblings(), _cleanup_retired_state_files(), and _sweep_inactive_binding_stale_temps() (updating _inactive_temp_sweep_fence only after confirming fence remained valid). Added strict pre/post _snapshot_retired_file_state() (O_NOFOLLOW/O_NONBLOCK regular read + _read_exact + _fd_stat_unchanged + duplicate-key/NaN/Infinity rejection, preserving 'absent' vs 'clean' identity without requiring schema_version on real files), _list_temp_sibling_entries(), and lock-file _lstat_file_state() checks before unlinking any real file or lock (never unlinking absent targets/locks), plus _lstat_file_state(target) == pre_target_state before temp unlink. Also passed excluded_protected_ids in _reconcile_once() so any retired binding skipped/aborted by _cleanup_retired_state_files() is not re-entered by _sweep_inactive_binding_stale_temps() in the same cycle.",
-        "Wrapped the final verification-through-unlink critical sections in both PaperFleetReconciler._sweep_safe_retired_temp_siblings() and PaperFleetReconciler._cleanup_retired_state_files() with atomic_write_guard(target/outbox, blocking=False), failing closed (preserving files and skipping _kept_retired_temp_cache insertion on contention) whenever the directory-fd flock cannot be acquired. Updated _cleanup_retired_state_files() so a contended binding is left unremoved and protected from _sweep_inactive_binding_stale_temps() in the same cycle via excluded_protected_ids. Also hardened FileFencedLeaderStore.validate() to use LOCK_EX | LOCK_NB with an atomic self._read() fallback on BlockingIOError so a leader file sharing performance_state_root cannot deadlock with a cleaner holding atomic_write_guard.",
-        "Expanded candidate target discovery in _sweep_inactive_binding_stale_temps() using extract_stale_temp_target(tmp_name, _RETIRED_BINDING_STORE_RE) so orphan retired .tmp files are swept even when the real file is absent, protected non-retired excluded bindings (e.g. paused) via protected_ids, and delegated every target exclusively to _sweep_safe_retired_temp_siblings().",
-        "Distinguished transient contention skips from definite keeps via optional deferred tracking in _sweep_safe_retired_temp_siblings() (EAGAIN/EWOULDBLOCK on .member-books.json flock, unacquired atomic_write_guard, target lstat change, or regular temp identity change) and optional only_targets/deferred_targets in _sweep_inactive_binding_stale_temps(). In _reconcile_once(), bounded same-epoch targeted retries (_INACTIVE_TEMP_SWEEP_MAX_RETRIES=5, _INACTIVE_TEMP_SWEEP_MAX_DEFERRED_TARGETS=1024; cleared on demotion, epoch completion, or epoch advance) re-verify only deferred targets against the live protection list, file identity, content, and leadership fence without re-scanning unrelated permanently kept files."
+    "latest_existing_run_52093452108": {
+      "run_id": 52093452108,
+      "run_url": "https://github.com/ajoe734/pantheon/actions/runs/52093452108",
+      "artifact_id": 17972450395,
+      "collected_at_iso": "2026-12-27T11:05:17+00:00",
+      "head_sha": "b9672a7477c6f9f4eabbe8cbcb8bbcc8c2ca300a",
+      "status": "red",
+      "red_count": 3,
+      "findings": [
+        {
+          "finding": "orphan_temp_files",
+          "directory": "/data/runtime/paper-performance",
+          "count": 1,
+          "bytes": 17416364,
+          "older_than_seconds": 86400,
+          "note": "Unchanged from run 51905079269."
+        },
+        {
+          "finding": "orphan_temp_files",
+          "directory": "/data/reconciliation-drift",
+          "count": 1,
+          "bytes": 15491285,
+          "older_than_seconds": 86400,
+          "note": "Unchanged from run 51905079269."
+        },
+        {
+          "finding": "exceeded_size",
+          "entry_id": "compose_path:/data/source-ingest/distill_job_queue.jsonl",
+          "bytes": 512286720,
+          "files": 1,
+          "limit": 100000000,
+          "delta_vs_51905079269_bytes": 52613120,
+          "delta_vs_50606980900_bytes": -411480064,
+          "note": "Main DB rebounded +52.6 MB (+11.45%) vs 51905079269 (files=1, no large WAL sidecar at snapshot time), still -411.5 MB (-44.54%) vs 50606980900. Existing #9110 read-only probe should be used by the source-ingest owner to separate reclaimable pages from protected work / dedup floor."
+        }
+      ]
+    }
+  },
+  "merge_back_summary": {
+    "already_merged_in_pr_9451": [
+      "services/foundation/reliable_delivery.py",
+      "services/foundation/tests/test_reliable_delivery.py",
+      "services/incidents/test_stale_temp_sweep.py",
+      "services/paper_fleet_reconciler/paper_fleet_reconciler.py (incl. zero-O_CREAT .member-books.json.lock fix 083fdef07f)",
+      "services/paper_fleet_reconciler/test_paper_fleet_reconciler.py (incl. 4 member-books lock subtests)",
+      "services/reconciliation-drift/store.py (dotless 4-slot writes: <name>.tmp, .<name>.tmp, <name>.fallback.tmp, <name>.fallbk02.tmp)"
+    ],
+    "remaining_six_file_delta": [
+      "scripts/measure_hosted_storage.py",
+      "scripts/test_measure_hosted_storage.py",
+      "services/reconciliation-drift/test_stale_temp_sweep.py",
+      "services/source_ingestion/distillation_controller.py",
+      "services/source_ingestion/tests/test_distillation_queue_lifetime.py",
+      "docs/deployment/evidence/RC3-STORAGE-RESIDUALS-20261227/evidence.json"
+    ],
+    "superseded_parent_diffs_dropped": true,
+    "delivery_files_modified_vs_origin_dev": 0,
+    "workflow_files_modified": 0,
+    "storage_manifest_touched": false
+  },
+  "root_causes_and_fixes": {
+    "measure_hosted_storage_and_drift_alignment": {
+      "files": [
+        "scripts/measure_hosted_storage.py",
+        "scripts/test_measure_hosted_storage.py",
+        "services/reconciliation-drift/test_stale_temp_sweep.py"
+      ],
+      "changes": [
+        "Kept _RECONCILIATION_DRIFT_STORES (6 stores), _stat_identity (ignores read-induced atime while checking dev/ino/mode/nlink/uid/gid/size/mtime/ctime), and _is_safe_drift_local_temp (requires classify_json_object_file == 'invalid' or ('valid' and files_byte_identical) on both dry-run and --apply).",
+        "Aligned sweep_local_temp's reconciliation-drift sibling regex strictly for _RECONCILIATION_DRIFT_STORES to recognize the dotless bounded fallback slots (<name>.fallback.tmp, <name>.fallbk02.tmp) delivered in #9451 while keeping legacy .<name>.<8-char>.tmp matching and rejecting non-store dotless fallbacks (e.g. consumer-worker-state.json.fallback.tmp) and arbitrary dotless 8-char suffixes (e.g. drift_evaluations.json.ab12_c34.tmp) as 'unknown_sibling'.",
+        "Expanded scripts/test_measure_hosted_storage.py::SweepLocalTempDriftSafeguards across all 6 stores x 4 aligned slots (diff_single, diff_concat, lone_surrogate, deep_nested, recent, newer-than-real, busy lock, CLI dry-run/apply, byte-identical, symlink, negative unknown_sibling) plus short-read/premature-EOF preservation on primary and both dotless fallback slots.",
+        "Updated services/reconciliation-drift/test_stale_temp_sweep.py from origin/dev (#9451 base): retained Codex repro, 4-slot reclaim/concurrency/non-regular/5th-write FileExistsError tests; renamed dotless matrix test to test_reconciliation_drift_dotless_fallback_names_aligned_across_store_and_measure covering all 6 stores x 2 dotless fallback slots plus negative unknown_sibling checks; restored test_sweep_local_temp_preserves_differing_and_unverifiable_drift_slots_across_all_four_names aligned to dotless names (subprocess timeout=15); extended short-read/EOF test to cover sweep_local_temp dry-run/apply on both primary and fallback.tmp."
       ]
     },
     "distill_job_queue": {
-      "file": "services/source_ingestion/distillation_controller.py",
-      "finding": "Audit of #9110 (prune, compaction_status, vacuum_due, compact, _maintain_queue) found no stall bug and no need for a second cleaner. Hosted Run 51905079269 confirms distill_job_queue.jsonl dropped from 923,766,784 B (2026-12-20) to 459,673,600 B (2026-12-26, files=1, -50.24%).",
+      "files": [
+        "services/source_ingestion/distillation_controller.py",
+        "services/source_ingestion/tests/test_distillation_queue_lifetime.py"
+      ],
+      "finding": "Audit of #9110 (prune, compaction_status, vacuum_due, compact, _maintain_queue) found no stall bug and no need for a second cleaner. Hosted reports show distill_job_queue.jsonl dropped from 923,766,784 B (50606980900) to 459,673,600 B (51905079269) and measured 512,286,720 B (files=1) in 52093452108.",
       "minimal_fix": "Added one WAL sidecar checkpoint guard in _maintain_queue: also run checkpoint_only=True (PRAGMA wal_checkpoint(TRUNCATE)) when wal_bytes >= 8 MiB and file_bytes + wal_bytes > cap_bytes, matching measure_hosted_storage.py's SIDECAR_RE sum.",
-      "not_changing": "services/source_ingestion/distillation_worker.py is unchanged; scripts/measure_hosted_storage.py collect/report/budget logic is unchanged (only manual sweep_local_temp drift safeguard updated). No cap increase, no second cleaner, no retention shortening, no dropping protected work or permanent deduplication identities.",
+      "not_changing": "services/source_ingestion/distillation_worker.py is unchanged; no cap increase, no second cleaner, no retention shortening, no dropping protected work or permanent deduplication identities.",
       "offline_convergence_replay": {
-        "benchmark_test": "services/source_ingestion/tests/test_distillation_queue_lifetime.py::test_queue_cap_460mb_wave_convergence_and_retention_aging",
-        "before_file_bytes": 468062208,
-        "after_wave1_expired_file_bytes": 190795776,
-        "after_7d_aging_file_bytes": 5988352,
-        "after_33d_dlq_aging_file_bytes": 5988352,
-        "final_wal_bytes": 0,
-        "final_free_bytes": 5148672,
-        "final_pruned_bytes": 5120500,
-        "protected_work_and_idempotency": "Pending, leased, retry_wait, unresolved dead_letter, active lease completion, resolved dead-letter pruning after 30d, and permanent deduplication on pruned real version old_real (enqueue_source_record returns original job_id, status='done', unchanged count) verified intact."
+        "benchmark_test": "services/source_ingestion/tests/test_distillation_queue_lifetime.py::test_queue_cap_460mb_wave_convergence_and_retention_aging (PANTHEON_RUN_COMPACTION_BENCHMARK=1)",
+        "before": {
+          "file_bytes": 468062208,
+          "wal_bytes": 0,
+          "page_bytes": 468062208,
+          "table_bytes": 467501056,
+          "index_bytes": 540672
+        },
+        "after_wave1_expired": {
+          "file_bytes": 190795776,
+          "wal_bytes": 0,
+          "page_bytes": 190795776,
+          "table_bytes": 190312448,
+          "index_bytes": 462848
+        },
+        "after_7d_aging": {
+          "file_bytes": 5988352,
+          "wal_bytes": 0,
+          "page_bytes": 5988352,
+          "table_bytes": 5525504,
+          "index_bytes": 442368
+        },
+        "final_33d_dlq_aging": {
+          "file_bytes": 5988352,
+          "wal_bytes": 0,
+          "page_bytes": 5988352,
+          "free_bytes": 5148672,
+          "freelist_count": 1257,
+          "pruned_bytes": 5120500,
+          "table_bytes": 376832,
+          "index_bytes": 442368
+        },
+        "dedup_ok": true,
+        "protected_work_and_idempotency": "Pending, leased, retry_wait, unresolved dead_letter, active lease completion, resolved dead-letter pruning after 30d, and permanent deduplication on pruned real version old_real (returns original job_id, status='done', unchanged count) verified intact."
+      },
+      "pinned_reader_wal_replay": {
+        "test": "services/source_ingestion/tests/test_distillation_queue_lifetime.py::test_queue_cap_wal_sidecar_over_cap_defers_under_pinned_reader_then_checkpoints",
+        "cap_bytes_override": 13000000,
+        "base": {
+          "file_bytes": 4550656,
+          "wal_bytes": 0,
+          "page_bytes": 4550656
+        },
+        "pinned": {
+          "file_bytes": 4550656,
+          "wal_bytes": 8841552,
+          "page_bytes": 4550656,
+          "combined_bytes": 13392208
+        },
+        "maintenance_deferred": true,
+        "deferred_error": "OperationalError: distillation queue WAL checkpoint busy",
+        "post_commit_wal_bytes_before_maintenance": 13002752,
+        "resolved": {
+          "file_bytes": 4550656,
+          "wal_bytes": 0,
+          "page_bytes": 4550656,
+          "free_bytes": 3276800,
+          "pruned_bytes": 4002741
+        },
+        "resolved_compacted": false,
+        "dedup_ok": true,
+        "note": "Real SQLite reader kept open (idle after COMMIT) across post-release _maintenance so checkpoint_only=True drained the WAL to 0 B directly rather than relying on last-connection close. PRAGMA integrity_check == 'ok', foreign_key_check == [], protected jobs and permanent dedup intact."
       },
       "hosted_observation_and_wait_conditions": [
-        "Wait for subsequent scheduled Dev Storage Budget runs after #9110 (and this task's WAL sidecar checkpoint guard) continue draining expired 7d terminal payloads and 30d resolved dead letters.",
-        "If distill_job_queue.jsonl plateaus above 100,000,000 B across consecutive scheduled runs, run the existing read-only probe embedded in docs/deployment/evidence/RC3-DISTILL-QUEUE-BOUNDED-COMPACT-20261221/evidence.json to separate reclaimable freelist/sparse pages from protected non-terminal work and permanent deduplication floor; do not raise the 100 MB cap or delete protected rows."
+        "Subsequent scheduled Dev Storage Budget runs track all three hosted findings after merge and normal dev deployment.",
+        "Because distill_job_queue.jsonl measured 512,286,720 B (files=1, +52.6 MB vs 51905079269) in run 52093452108, the source-ingest owner should run the existing read-only probe embedded in docs/deployment/evidence/RC3-DISTILL-QUEUE-BOUNDED-COMPACT-20261221/evidence.json to separate reclaimable freelist/sparse pages from protected non-terminal work and permanent deduplication floor; do not raise the 100 MB cap or delete protected rows."
       ]
     }
   },
@@ -139,52 +220,93 @@
     "storage_manifest_touched": false,
     "new_recurring_jobs": 0,
     "new_persistent_writers": 0,
-    "changed_persistent_writers": 1,
     "new_emitters": 0,
     "cap_changes": 0,
     "writers": [
       {
-        "writer": "services/reconciliation-drift/store.py::ReconciliationDriftStore._open_exclusive_temp / _write_map_locked",
-        "cadence_or_trigger": "0/day steady-state in hosted Postgres mode (reconciliation-drift-svc uses PostgresReconciliationDriftStore); JSON-backend mode triggers only when both fixed temp slots (<name>.tmp and .<name>.tmp) are occupied (up to 288 scheduled writes/day plus event writes).",
-        "hosted_count_and_bytes": "0 fallback files / 0 B steady-state on hosted Postgres; JSON-backend mode: 0 after normal writes, <=2 fallback files per store target (<=12 fallback / <=24 total temp siblings across 6 store files) under repeated hard crashes, ~15.5 MB drift_evaluations scale, work_claims.json capped at 50,000,000 B.",
-        "growth_per_day": "0 net files/day and 0 net bytes/day under normal operation; capped at <=2 fallback files (<=4 total temp siblings) per store target under repeated hard crashes because _open_exclusive_temp never unlinks protected recovery data and fails closed with FileExistsError when all 4 slots are occupied.",
-        "enforced_cap": "<=2 fallback temp files per store target via _FALLBACK_TEMP_SLOTS = ('fallback', 'fallbk02') (<=4 total temp siblings including the 2 fixed slots; <=12 fallback / <=24 total across 6 stores); fails closed with FileExistsError if all 4 bounded slots hold protected recovery data or non-regular entries.",
-        "retention_and_cleanup": "os.replace consumes the opened slot on successful write; finally unlinks only the newly opened slot on write error before replace; never unlinks fresh (<=24h) or valid differing recovery files in any slot; sweep_stale_temps(), _open_exclusive_temp()'s full-slot retry sweep, and scripts/measure_hosted_storage.py::sweep_local_temp (dry-run and --apply, requiring exclusive lock, identity, >24h age, temp.mtime < real.mtime, and _stat_identity stability) reclaim only >24h corrupt/truncated (respecting concatenated maps for the 6 ReconciliationDriftStore files) or byte-identical regular temps, rejecting differing or unverifiable recovery data as 'possible_recovery'.",
-        "proposed_manifest_entry": {
-          "name": "Reconciliation-drift bounded fallback temp slot",
-          "kind": "runtime_budget",
-          "owner": "reconciliation-drift",
-          "pattern": "\\.(?:drift_evaluations|alert_handoffs|reconciliation_records|drift_reports|work_claims|worker_states)\\.json\\.(?:fallback|fallbk02)\\.tmp",
-          "task": "RC3-STORAGE-RESIDUALS-20261227",
-          "register_class": "RC3",
-          "bound_status": "bounded",
-          "writer": "services/reconciliation-drift/store.py::ReconciliationDriftStore._open_exclusive_temp / _write_map_locked",
-          "cadence": "0/day in hosted Postgres mode; JSON backend only when both fixed slots (<name>.tmp and .<name>.tmp) are occupied",
-          "count_at_hosted_scale": "0 steady-state on hosted Postgres; <=2 fallback files per store target (<=12 fallback / <=24 total temp siblings across 6 stores) under repeated interruptions",
-          "size": "0 B steady-state; up to one target document per retained slot (~15.5 MB drift_evaluations scale; work_claims.json <= 50,000,000 B)",
-          "growth_driver": "interrupted JSON-backend write while both deterministic temp slots hold retained recovery files or symlinks",
-          "growth_per_day": "0 net files/day and 0 net bytes/day under normal operation (strictly capped at <=2 fallback / <=4 total slots per target)",
-          "cap": "<=2 fallback temp files per store target via _FALLBACK_TEMP_SLOTS = ('fallback', 'fallbk02'); <=4 total temp siblings including the 2 fixed slots; fails closed with FileExistsError when all 4 slots hold protected data or non-regular entries",
-          "cleanup": "Consumed by os.replace on successful write, unlinked in finally on write error before replace, never deletes fresh or valid differing recovery files, and swept after >24h by sweep_stale_temp_siblings() or sweep_local_temp (dry-run and --apply, requiring exclusive lock, identity, >24h age, temp.mtime < real.mtime, and _stat_identity stability) only when corrupt/truncated (respecting concatenated maps for the 6 ReconciliationDriftStore files) or byte-identical to target; differing or unverifiable recovery data is rejected as 'possible_recovery'.",
-          "bound_proof": {
-            "file": "services/reconciliation-drift/store.py",
-            "contains": "_FALLBACK_TEMP_SLOTS: tuple[str, ...] = (\"fallback\", \"fallbk02\")"
-          },
-          "readers": [
-            "scripts/measure_hosted_storage.py",
-            "services/foundation/reliable_delivery.py"
-          ]
-        }
+        "writer": "services/reconciliation-drift/store.py ReconciliationDriftStore._open_exclusive_temp (merged in #9451)",
+        "kind": "bounded_temp_slots",
+        "pattern": "{<name>.tmp,.<name>.tmp,<name>.fallback.tmp,<name>.fallbk02.tmp}",
+        "cadence": "Per atomic write under exclusive store lock; swept at store init and once before retry when all 4 slots are occupied. 0 new recurring jobs.",
+        "count_at_hosted_scale": "Enforced file-count cap: 4 fixed exclusive slots per target (<= 24 fixed temp files across 6 ReconciliationDriftStore targets). Successful os.replace consumes only the current write's slot. Legacy random-name leftovers are separate.",
+        "size": "Up to 1x serialized target JSON document per occupied slot with NO enforced byte limit per slot or across slots (WORK_CLAIM_MAX_BYTES = 50,000,000 B is a post-prune alarm threshold only, not a write cap; isolated #9451 replay measured 50,000,366 B single fallback.tmp and 200,001,464 B across 4 retained pre-replace files).",
+        "growth_per_day": "0 net files/day and 0 net bytes/day under normal operation; each interrupted write can leave up to 1 serialized document in its allocated slot, and valid differing recovery files persist indefinitely until reconciled.",
+        "cap": "File-count cap (enforced): 4 fixed slots per target (<= 24 across 6 targets), failing closed with FileExistsError when all 4 hold protected or non-regular entries. Byte cap: NONE enforced. Shared entry 'Interrupted JSON store replacements' preserves bound_status='unbounded'.",
+        "cleanup": "os.replace consumes only the current write's slot; pre-replace error unlinks only that slot; startup/4-slot-full sweep and aligned scripts/measure_hosted_storage.py::sweep_local_temp (dry-run & --apply for all 6 ReconciliationDriftStore files) reclaim only >24h corrupt/truncated (allowing concatenated maps for the 6 stores) or byte-identical regular temps while keeping fresh temps, valid differing recovery files, and non-regular entries."
+      },
+      {
+        "writer": "services/source_ingestion/distillation_controller.py::_maintain_queue (existing writer, WAL checkpoint guard only)",
+        "kind": "existing_sqlite_wal_checkpoint_guard",
+        "pattern": "/data/source-ingest/distill_job_queue.jsonl{,-wal,-shm}",
+        "cadence": "Existing controller tick every 60s (up to 1440 passes/day); 0 new recurring jobs.",
+        "count_at_hosted_scale": "1 SQLite main DB + transient -wal/-shm sidecars (files=1 in runs 51905079269 and 52093452108).",
+        "size": "Main DB cap QUEUE_CAP_BYTES = 100,000,000 B when reclaimable; baseline 459,673,600 B (51905079269), latest existing 512,286,720 B (52093452108).",
+        "growth_per_day": "Existing daily growth budget 50,000,000 B; no cap change.",
+        "cap": "QUEUE_CAP_BYTES = 100,000,000 B (unchanged); PRUNE_BATCH = 500/tick; COMPACT_AFTER_PRUNED_BYTES = 64 MiB; DEFAULT_TERMINAL_RETENTION_SECONDS = 7d; DEFAULT_DEAD_LETTER_RETENTION_SECONDS = 30d; COMPACT_MIN_REMAINING_SECONDS = 15s.",
+        "cleanup": "Existing prune + VACUUM + TRUNCATE checkpoint, plus new checkpoint_only=True guard when wal_bytes >= 8 MiB and file_bytes + wal_bytes > cap_bytes. Never unlinks WAL, never drops protected work or permanent deduplication identities."
       }
     ],
-    "note": "No new recurring jobs, emitters, or cap changes. The Round 11 cross-process directory-fd flock protocol (_atomic_write_dir_guard / atomic_write_guard) creates 0 files, 0 bytes, 0 inodes, and 0 new persistent writers on disk. Round 12 adds only bounded in-memory deferred retry state (_INACTIVE_TEMP_SWEEP_MAX_RETRIES=5, _INACTIVE_TEMP_SWEEP_MAX_DEFERRED_TARGETS=1024; 0 extra files/bytes/inodes). Modified ReconciliationDriftStore._open_exclusive_temp fallback staging to a bounded 2-slot mechanism; docs/operations/storage-manifest.json was NOT edited because this parallel task's initial contract omitted it (manifest_sync_required=true pending serialized manifest registration). reconciliation-drift runs once at startup (PostgresReconciliationDriftStore.__init__ via overridden sweep_stale_temps(), nonblocking flock, no new lock files when clean). paper-fleet-reconciler runs _sweep_inactive_binding_stale_temps() once per leadership epoch (plus up to 5 targeted retries on transient lock contention without re-scanning permanently kept files) and _cleanup_retired_state_files() on each reconcile_once() cycle (default 15s) for retired bindings; _kept_retired_temp_cache (in-memory, max 1024 entries) bounds repeated parsing of unchanged kept >24h retired temps to O(1) lstat per cycle and at most one full-file streaming parse per leadership epoch or file/target stat change."
+    "proposed_manifest_entries": [
+      {
+        "target_existing_entry": "Interrupted JSON store replacements (docs/operations/storage-manifest.json:7930-7955, task RC3-WORK-CLAIMS-ORPHAN-MOUNTS-20261221)",
+        "bound_status": "unbounded",
+        "update_scope": "amend reconciliation-drift dotless 4-slot file-count cap and aligned sweep_local_temp cleanup text only; preserve shared 5-service scope, absence of byte caps, and bound_status='unbounded'",
+        "slot_count_proof": {
+          "file": "services/reconciliation-drift/store.py",
+          "contains": "_FALLBACK_TEMP_SLOTS: tuple[str, ...] = (\"fallback\", \"fallbk02\")"
+        }
+      },
+      {
+        "target_existing_entry": "/data/source-ingest/distill_job_queue.jsonl (docs/operations/storage-manifest.json:3119-3143, task RC3-DISTILL-QUEUE-BOUNDED-COMPACT-20261221)",
+        "bound_status": "bounded",
+        "update_scope": "append >=8 MiB WAL combined-over-cap checkpoint_only=True guard note; no cap/retention change"
+      }
+    ]
+  },
+  "ci_selector_and_baselines": {
+    "component_boundary_six_paths": {
+      "delivery_touched": false,
+      "development_tooling_touched": false,
+      "product_touched": true,
+      "tooling_only": false,
+      "domains": [
+        "product_runtime"
+      ],
+      "note": "Dropping superseded delivery files from #9451 sets delivery_touched=false so Smoke acceptance skips step 25 (Run delivery diagnostics and exit-status regressions, ~426-438s)."
+    },
+    "prior_pr_9390_dad0ca264f_run_52111476029": {
+      "smoke_total_seconds": 3314,
+      "smoke_conclusion": "cancelled (timeout-minutes: 55)",
+      "step16_source_ingest_seconds": 1243,
+      "step20_services_seconds": 283,
+      "step25_delivery_seconds": 426,
+      "step26_product_mixed_seconds": 959
+    },
+    "dev_baselines": {
+      "52204484007": {
+        "smoke_total_seconds": 1785,
+        "smoke_conclusion": "success",
+        "step16_source_ingest_seconds": 569,
+        "step20_services_seconds": 156,
+        "step25_delivery_conclusion": "skipped",
+        "step26_product_mixed_seconds": 760
+      },
+      "52201509073": {
+        "smoke_total_seconds": 1855,
+        "smoke_conclusion": "success",
+        "step16_source_ingest_seconds": 609,
+        "step20_services_seconds": 186,
+        "step25_delivery_conclusion": "skipped",
+        "step26_product_mixed_seconds": 787
+      }
+    }
   },
   "residual_findings": [
     {
       "id": "unknown-state-files-run-51905079269",
       "register_class": "RC3 WP3.1 / WP3.3",
       "owner": "paper-performance / reconciliation-drift owners",
-      "summary": "Run 51905079269 also reported non-red unknown_state_file warnings outside this task's scope: /data/runtime/paper-performance (33 files, 525,735,926 B, example rb-f1a24f4787b54d8285ebd7426e6c2f71-b3128d498c84.json.lifecycle-outbox.json), /data/reconciliation-drift (12 files, 73,545,658 B, example .work_claims.json.lock), and /data/runtime/paper-performance/member-books (5 lock files, 0 B). Preserved untouched for owner attribution and manifest registration."
+      "summary": "Runs 51905079269 and 52093452108 also reported non-red unknown_state_file warnings outside this task's scope: /data/runtime/paper-performance (33 files, 525,735,926 B), /data/reconciliation-drift (12 files, 73,545,658 B), and /data/runtime/paper-performance/member-books (5 lock files, 0 B). Preserved untouched for owner attribution and manifest registration."
     },
     {
       "id": "paper-runtime-outbox-init-fresh-temp-sweep",
@@ -196,145 +318,57 @@
       "id": "ci-shard1-test-dev-tw-market-refresh-600s-timeout",
       "register_class": "Required check that fails under CI load (market-data owner) — docs/operations/problem-register.md:1205",
       "owner": "market-data / CI owner",
-      "summary": "Branch CI Gate run 52059246678 (job 161006391498) on approved head dc0cba7e43b8133d97add055a7c9adc6c4914c63 failed solely on Test sweep (shard 1) with 'FAIL  600.0s scripts/test_dev_tw_market_refresh.py  TIMEOUT after 600s' (shard 1/3: 331 passed, 1 failed, wall 870s; scripts/test_measure_hosted_storage.py passed 67 tests inside the same shard; all other CI checks on PR #9390 were green). Transitive import probe of scripts/test_dev_tw_market_refresh.py and its services.source_ingestion.* imports loads zero PR-modified modules ([]). Three unrelated PRs on 2026-12-27 hit the exact same 600s timeout on scripts/test_dev_tw_market_refresh.py in Test sweep (shard 1): runs 52058828540 (job 160984241955), 52056749908 (job 160974548689), and 52056373585 (job 160988316818); passing baseline runs took 448.9s (52057267256) and 460.8s (52057402819). Out of scope for RC3-STORAGE-RESIDUALS-20261227; recorded for coordinator attachment."
+      "summary": "Branch CI Gate run 52059246678 (job 161006391498) failed solely on Test sweep (shard 1) with TIMEOUT after 600s on scripts/test_dev_tw_market_refresh.py (same timeout hit 3 unrelated PRs on 2026-12-27). Out of scope for RC3-STORAGE-RESIDUALS-20261227."
     },
     {
       "id": "ci-smoke-acceptance-55m-timeout-mixed-delivery-product",
       "register_class": "Required check that fails under CI load (CI / delivery pipeline owner) — docs/operations/problem-register.md:1205",
       "owner": "CI / delivery pipeline owner",
-      "summary": "Branch CI Gate run 52084576982 (job 161088642314) on Claude-approved head c5fa77fe8cae06ac163fc00e974377124af1e679 concluded Smoke acceptance CANCELLED after 55m15s (11:38:54Z-12:34:09Z), hitting timeout-minutes: 55 at 12:34:07.594Z — 7s after './scripts/run-acceptance.sh smoke' logged '✓ acceptance mode=smoke complete' (12:34:00.436Z) — during the final post-smoke pytest (services/trade_journey/test_hosted_lifecycle_probe.py scripts/test_backfill_hosted_chain_persona_scope.py). Zero test failures occurred across Smoke acceptance (serial breakdown: setup/gates 6m34s, Run source ingestion tests 20m34s 6047/6047 passed, Run lean runtime/reconciliation drift/service tests 4m46s passed, Run delivery diagnostics 7m27s 1444/1444 passed triggered by services/paper_fleet_reconciler/test_paper_fleet_reconciler.py mapping to domain=delivery, Run product or mixed smoke gate 15m54s cancelled after smoke complete). Identical product/test code on dc0cba7e43 (run 52059246678, job 161004424783) passed Smoke acceptance in 49m40s (source ingestion 17m28s, services 4m06s, delivery diagnostics 6m50s, product smoke 15m26s). All other completed jobs in run 52084576982 passed (Commit trailers, Runtime mirror guard, Python packaging provision, Test inventory guard, Service suites heavy/runtime/postgres/misc, Test sweep shard 0/1/2, Research suite; Service suites aggregator 161119683969 was still queued at inspection). Out of scope for RC3-STORAGE-RESIDUALS-20261227; recorded for coordinator attachment."
+      "summary": "Prior mixed delivery+product PR #9390 runs (52084576982, 52111476029) hit timeout-minutes: 55 in Smoke acceptance when step 25 delivery (~426-438s) ran alongside slow source_ingestion (~1234-1243s). Dropping superseded delivery diffs from #9451 restores delivery_touched=false for the remaining 6-file PR #9390 delta."
     }
   ],
-  "review_remediation": {
-    "reopened_pr": 9390,
-    "reopened_head_sha": "c5fa77fe8cae06ac163fc00e974377124af1e679",
-    "prior_reopened_head_shas": [
-      "dc0cba7e43b8133d97add055a7c9adc6c4914c63",
-      "703f99a67c4d87f659dc5b084bead6eee39971fb",
-      "b1084e8dd8971262614ff5d97b005569e6b6b163",
-      "d01f07cc1cf0a383bcda3c4696704da4b751faa3",
-      "7e799d912bab026dcb7270c9bdbb92cbae3d9e0c",
-      "e25e57eedba604185b16c5c922f9c7ca4d668007",
-      "e6e5f245ae08c68aa348b904d8ea3c06cc769ba3",
-      "8b391c0423e25afb985feb0deb1e724fa6b31e73",
-      "41d0a1a17f2bd3209f2af6db06a784da3544dde2",
-      "186e749fc3200bbd282c5fc18cf7760731f441ef",
-      "a7e15e7a7fe20dfbc0a832d4646f813f5f951ae6",
-      "f9fae914b38995bc3cc2a895da88a41ac29a77d7",
-      "c430704df036a325d2d4fd457d9844b6f635dce2"
-    ],
-    "reviewer": "Claude",
-    "addressed": [
-      "Auto-integrator ci-red return on Claude-approved head c5fa77fe8cae06ac163fc00e974377124af1e679 (Branch CI Gate run 52084576982 / job 161088642314): Smoke acceptance concluded CANCELLED after 55m15s (11:38:54Z-12:34:09Z), hitting timeout-minutes: 55 at 12:34:07.594Z — 7s after '✓ acceptance mode=smoke complete' (12:34:00.436Z) — with zero test failures across all steps (Run source ingestion tests 6047/6047 in 20m34s, lean_runtime/service tests in 4m46s, Run delivery diagnostics 1444/1444 in 7m27s, run-acceptance.sh smoke passed). All other completed jobs in run 52084576982 passed (including every Service suites leg, Test sweep shard 0/1/2, Research suite, Commit trailers, Runtime mirror guard; Service suites aggregator 161119683969 was still queued at inspection). Identical product/test code on dc0cba7e43 (run 52059246678 / job 161004424783) passed Smoke acceptance in 49m40s. Synced PR #9390 cleanly with origin/dev f4272c0db8172c3a1569a8ea9e08d1e9d7375c94 (merge commit 407ed0d1327bc292c802025b2cac0c7fc9d227ad, zero file overlap), logged residual finding ci-smoke-acceptance-55m-timeout-mixed-delivery-product under docs/operations/problem-register.md:1205, preserved manifest_sync_required=true (storage_manifest_touched=false) and Claude's non-blocking post-deploy observation notes (hosted temp content check via scheduled reports, drift fallback slot manifest registration, and atomic_write_text directory-flock observation), and re-ran post-merge verification suites and repo guards.",
-      "Auto-integrator ci-red return on approved head dc0cba7e43b8133d97add055a7c9adc6c4914c63 (Branch CI Gate run 52059246678 / job 161006391498): failed only Test sweep (shard 1) with 'FAIL  600.0s scripts/test_dev_tw_market_refresh.py  TIMEOUT after 600s' (331/332 passed including scripts/test_measure_hosted_storage.py 67 passed; all other checks green). Confirmed unrelated to all 12 PR-modified files (transitive import probe loads [] matching modules; identical 600s timeout hit 3 unrelated PRs on 2026-12-27: 52058828540/job 160984241955, 52056749908/job 160974548689, 52056373585/job 160988316818; passing baselines 448.9s-460.8s in 52057267256/52057402819). Synced PR #9390 cleanly with origin/dev b9672a7477c6f9f4eabbe8cbcb8bbcc8c2ca300a (merge commit 80a331741110ef2af1b600a3b0d9e3f29ee5deab, zero file overlap), logged residual finding ci-shard1-test-dev-tw-market-refresh-600s-timeout under docs/operations/problem-register.md:1205, kept docs/operations/storage-manifest.json untouched (manifest_sync_required=true), and re-ran post-merge verification suites and repo guards.",
-      "Round 12 P1 AC1 (703f99a67c paper_fleet_reconciler.py:1694-1698,2030,1386 directory-lock contention safely skipped the orphan temp, but _sweep_inactive_binding_stale_temps discarded the skip status and _reconcile_once still set _inactive_temp_sweep_fence, preventing retry within the same leader epoch): reproduced on 703f99a67c with InMemoryFencedLeaderStore, empty fleet, no real outbox, 48h truncated .<binding>.json.lifecycle-outbox.json.12345678.tmp, and a concurrent thread pausing atomic_write_text(paper-account-other.json) at os.replace — PRE_FIX_R1 token=1 sweep_fence=1 sweep_calls=1 orphan_exists=True; PRE_FIX_R4 (after writer commit + 3 cycles) token=1 sweep_fence=1 sweep_calls=1 orphan_exists=True w_errs=[] other_exists=True; DIRECT_SWEEP removed=1 orphan_exists=False. Fixed by distinguishing transient skips (deferred list: .member-books.json flock EAGAIN/EWOULDBLOCK, unacquired atomic_write_guard, target lstat change, regular temp identity change) from definite keeps (non-regular/unverifiable/recent/pending/unknown-schema/unreadable/differing/unlink-OSError), adding only_targets/deferred_targets to _sweep_inactive_binding_stale_temps(), adding bounded in-memory same-epoch retry state (_INACTIVE_TEMP_SWEEP_MAX_RETRIES=5, _INACTIVE_TEMP_SWEEP_MAX_DEFERRED_TARGETS=1024; cleared on demotion, completion, or epoch advance) in _reconcile_once() so retries re-verify only deferred targets against the live protection list, file identity, content, and leadership fence without re-scanning unrelated permanently kept files. Added test_inactive_temp_sweep_retries_bounded_after_contention_without_rescanning_kept_files covering exact Codex contention-then-release repro (same token==1), no-contention control, definite-keep-only directory, bounded 5-retry cap under persistent dir flock + fresh token==2 recovery, retry re-verification of desired/paused protection list, content/identity mutation to definite keep, and mid-retry leadership fence loss.",
-      "Round 11 P1 AC1 (b1084e8dd8 paper_fleet_reconciler.py:1887-1891,1694-1699 final lstat and path-based os.unlink lacked a common cross-process write-exclusion lock with reliable_delivery.py:1659 atomic_write_text): reproduced both Codex interleavings on b1084e8dd8 with InMemoryFencedLeaderStore + reconcile_once() + LifecycleTelemetryOutbox.verify_writable() + 48h empty v1 <outbox>.tmp using real sys.settrace + Event pauses and no filesystem mocks — Scenario A (paused before os.unlink(target), full mint_trade_envelope + admit completed with new inode pending=1): hit=True old_ino_ne_new=True mid_pending=1 outbox_exists_after=False tmp_exists_after=False errs=[]; Scenario B (paused before os.unlink(temp_path), writer paused before os.replace with fsync'd tmp pending=1): c_hit=True w_hit=True mid_tmp_pending=1 tmp_exists_after_clean=False c_errs=[] w_errs=['LifecycleTelemetryOutboxError(... FileNotFoundError ...)']. Fixed by adding _atomic_write_dir_guard() and atomic_write_guard(target, *, blocking=False) using advisory fcntl.flock on the containing directory fd (O_RDONLY | O_DIRECTORY | O_CLOEXEC; 0 extra files/bytes/inodes, serializes both threads and processes), wrapping atomic_write_text() from before temp open through os.replace, os.fsync(directory_fd), and finally temporary.unlink(missing_ok=True), wrapping final verification-through-unlink in both _sweep_safe_retired_temp_siblings() and _cleanup_retired_state_files() with non-blocking atomic_write_guard (failing closed when contended/unavailable without caching transient skips), and updating FileFencedLeaderStore.validate() to use LOCK_EX|LOCK_NB with atomic self._read() fallback on BlockingIOError to avoid same-directory AB-BA deadlock. Added test_atomic_write_guard_excludes_threads_and_processes_without_extra_files (cross-thread os.replace + finally unlink, real subprocess cross-process exclusion, missing parent fail-closed) and test_retired_cleanup_and_atomic_write_text_mutual_exclusion_interleavings (A1, A2, B1, B2, no-contention control, same-dir FileFencedLeaderStore control; all reloaded events preserve pending=1 with exact event_id/journey_id and zero FileNotFoundError).",
-      "Round 10 P1 AC1 (d01f07cc1c paper_fleet_reconciler.py retired cleanup lacked mid-sweep leadership fence checks and post-scan state/outbox/temp/lock identity & pending verification): reproduced all three pre-fix failures on d01f07cc1c with InMemoryFencedLeaderStore + reconcile_once() + 48h empty v1 <outbox>.12345678.tmp — (1) absent real outbox with real LifecycleTelemetryOutbox.admit() inside inspect_json_object_file wrapper (pending_before_return=1, outbox_exists_after=False, tmp_exists_after=False); (2) empty real outbox with real admit inside wrapper (pending_before_return=1, outbox_exists_after=False, tmp_exists_after=False); (3) simulated clock +60s letting reconciler B acquire token=2 with A._has_current_fence()=False (b_acquired=True, b_token=2, a_has_fence_before_unlink=False, outbox_exists_after=False, tmp_exists_after=False). Fixed by adding _cleanup_fence_valid() (enforcing require_fence=True and expected_fence=original_fence from _reconcile_once, preserving leaderless direct unit tests only when require_fence=False and _leader_store is None), _stat_identity_sig(), _lstat_file_state(), _snapshot_retired_file_state() (strict O_NOFOLLOW/O_NONBLOCK read + _read_exact + _fd_stat_unchanged + duplicate-key/NaN/Infinity rejection, preserving 'absent' vs 'clean' identity without requiring schema_version on real files), and _list_temp_sibling_entries(). Guarded every destructive step in _sweep_safe_retired_temp_siblings(), _cleanup_retired_state_files(), and _sweep_inactive_binding_stale_temps() so any fence loss, validate() exception, target/state/outbox/lock identity or pending change, or newly appeared temp sibling aborts cleanup and keeps data (never unlinking absent targets/locks; updating _inactive_temp_sweep_fence only after confirming fence stayed valid; keeping cache_target_sig=None for outbox temps). Also passed excluded_protected_ids in _reconcile_once() so a retired binding kept/aborted by _cleanup_retired_state_files() is not re-entered by _sweep_inactive_binding_stale_temps() in the same cycle. Added test_retired_cleanup_guards_mid_sweep_admit_mutations_and_fence_loss covering mid-sweep real admit (absent & empty outbox + .lock), simulated clock +60s takeover by B + inactive orphan preservation, validate() error fail-closed, newly appeared fresh temp sibling, absent->empty outbox creation, adopted state gaining pending_fill_publications, and both unchanged normal cleanup controls (absent outbox & full adopted clean state + empty outbox + .lock preserving member-books.json and shared paper-account ledger).",
-      "Round 9 P1 AC1 (7e799d912b short-read misclassification in inspect_json_object_file boundary reads, streaming EOF/mutation checks, and files_byte_identical): reproduced all three pre-fix failures on 7e799d912b with first os.read(fd, n) capped at min(n, 128) on the target inode only — (1) 48h 1668 B LifecycleTelemetryOutbox.admit pending=1 temp with absent real deleted by PaperFleetReconciler._cleanup_retired_state_files as corrupt (exists_after=False); (2) 48h 276 B differing drift temp (e2 body=200 'x', real e1) returned possible_recovery in normal dry-run sweep_local_temp(apply=False) but returned removed under 128 B first-read cap (exists_after=False); (3) same 276 B temp deleted by ReconciliationDriftStore JSON startup sweep (exists_after=False). Fixed by adding _StreamUnreadable, _stat_matches(), _fd_stat_unchanged(), and _read_exact() in services/foundation/reliable_delivery.py; looping to satisfy expected read length across head/tail/chunk reads in inspect_json_object_file() and files_byte_identical(); enforcing eof + bytes_read == expected_size before decoder.decode(b'', final=True) and before returning valid/verified/identical in inspect_json_object_file() and verify_json_object_entries(); checking _fd_stat_unchanged() (S_ISREG + dev/ino/mode/mtime_ns/ctime_ns/size, ignoring atime) on every 'invalid' and UnicodeDecodeError exit; and requiring json_status == 'valid' before calling files_byte_identical() in both sweep_stale_temp_siblings() and scripts/measure_hosted_storage.py::_is_safe_drift_local_temp() (matching paper_fleet_reconciler.py). Added focused wall-clock-safe regression tests covering small/large (>4096 B) short reads, repeated short reads (128 B, 77 B, 7 B splitting 4-byte UTF-8), premature EOF (head, tail, mid-UTF-8 body, verify Pass 1/2, identical pair), OSError/BlockingIOError, concurrent mutation/growth, and genuinely truncated file reclamation across test_reliable_delivery.py, test_paper_fleet_reconciler.py, services/reconciliation-drift/test_stale_temp_sweep.py, and scripts/test_measure_hosted_storage.py.",
-      "Round 8 P1 AC1 (scripts/measure_hosted_storage.py::sweep_local_temp accepted all 4 drift slots and unlinked >24h valid differing recovery files without content checks): added _RECONCILIATION_DRIFT_STORES, _stat_identity (ignores read-induced relatime atime changes while verifying dev/ino/mode/nlink/uid/gid/size/mtime/ctime), and _is_safe_drift_local_temp (lazy-imports reliable_delivery with REPO_ROOT on sys.path for standalone CLI use). Both dry-run and --apply now reject differing or unverifiable reconciliation-drift temps (including concatenated maps, lone surrogates, deep nesting, unreadable files) as 'possible_recovery', removing only >24h proven corrupt/truncated or byte-identical regular files while preserving all existing owner/candidate lock, identity, age, and mtime gates. Added regression coverage for all 4 slot names (exact Codex os._exit(99) + e5 repro, concatenated maps, unverifiable data, safe removals, gates, consumer-worker-state.json, and standalone /usr/bin/python3 CLI) in services/reconciliation-drift/test_stale_temp_sweep.py and scripts/test_measure_hosted_storage.py. Aligned evidence.json (including out-of-scope residual paper_runtime.py:9552) without editing docs/operations/storage-manifest.json (manifest_sync_required=true).",
-      "Round 7 P1 AC1 (ReconciliationDriftStore._open_exclusive_temp unlinked valid fallback recovery files without 24h/content checks): replaced direct fallback unlink with pure O_CREAT|O_EXCL|O_WRONLY|O_NOFOLLOW allocation across the 4 bounded slots (<name>.tmp, .<name>.tmp, .<name>.fallback.tmp, .<name>.fallbk02.tmp). When all 4 slots are occupied, runs age-and-content-gated sweep_stale_temp_siblings() (reclaiming only >24h corrupt/truncated or byte-identical regular temps) and retries O_EXCL once; if all 4 bounded slots still hold protected recovery data or non-regular entries, fails closed with FileExistsError leaving every file intact. On os.replace failure, finally unlinks only the newly opened slot. Updated test_reconciliation_drift_fallback_temp_count_is_bounded_across_consecutive_crashes with exact per-file byte/JSON assertions for Codex's e0/e1/e2/e3 + failing/succeeding e4 repro (both fresh and 48h), full 4-slot crash/fail-closed/restart (both fresh and 48h), same-instance safe reclaim of 48h corrupt fallback1 and byte-identical fallback2, two-fixed-slot write success, sweep_local_temp eligibility for both fallback names, and 3-/4-symlink safety. Synced runtime_budget and proposed_manifest_entry to the true upper bound (<=2 fallback files, <=4 total temp siblings per store target; <=12 fallback / <=24 total across 6 stores; 0 steady-state on hosted Postgres) without touching docs/operations/storage-manifest.json (manifest_sync_required=true).",
-      "Round 7 P2 (blocking os.open before fstat on FIFO/non-regular files in reliable_delivery.py:143-150,1373 and sibling lock opens): added _open_regular_readonly() using O_RDONLY|O_NOFOLLOW|O_NONBLOCK plus fstat(S_ISREG) and routed files_byte_identical(), inspect_json_object_file(), classify_json_object_file(), and verify_json_object_entries() through it; also added O_NONBLOCK and fstat(S_ISREG) lock-file guards to sweep_locked_stale_temp_siblings(), PostgresReconciliationDriftStore._sweep_legacy_temps_verified_in_postgres(), and PaperFleetReconciler._sweep_safe_retired_temp_siblings(). Added test_reconciliation_drift_fifo_target_and_lock_do_not_block_and_preserve_candidate (bounded subprocess timeout=5 for Codex's alert_handoffs.json FIFO + 48h temp repro, FIFO lock, and subsequent normal reconciliation_records.json / drift_reports.json sweep verification) and test_streaming_helpers_and_sweep_do_not_block_on_fifo in services/foundation/tests/test_reliable_delivery.py.",
-      "Round 6 P1 AC1 & storage budget (unbounded UUID fallback temp accumulation in ReconciliationDriftStore._open_exclusive_temp and missing writer budget): replaced the UUID loop with bounded _FALLBACK_TEMP_SLOTS = ('fallback', 'fallbk02') (matching _STALE_TEMP_NAMED and sweep_local_temp), unlinking/recreating only regular non-symlink fallback files under the exclusive store lock while preserving fixed recovery slots and symlinks untouched (<=1 regular fallback file, <=3 total temp siblings across repeated crashes; FileExistsError if all 4 slots are non-regular/symlinks). Added test_reconciliation_drift_fallback_temp_count_is_bounded_across_consecutive_crashes (e0 + 6 os._exit(99) crashes verifying 1/2/3/3/3/3, 48h restart e7 + sweep consuming fallback, sweep_local_temp eligibility, and 3-/4-symlink safety). Recorded full runtime budget, proposed_manifest_entry, and manifest_sync_required=true without modifying docs/operations/storage-manifest.json.",
-      "Round 6 P2 (UTF-16 surrogate-pair splitting causing UnicodeEncodeError in inspect_json_object_file and verify_json_object_entries): merged valid high+low surrogate pairs into scalar Unicode code points before deduplication and UTF-8 byte counting (with errors='surrogatepass' as defense-in-depth), returned 'unreadable' (pending_empty=False) for complete JSON containing lone surrogates, and preserved 'invalid' for truncated/malformed \\uZZZZ sequences. Added test_surrogate_pairs_and_lone_surrogates_in_json_helpers (valid pair, 4096-byte chunk boundary, literal+escaped dup in both orders, lone surrogates, invalid \\uZZZZ, and verify_json_object_entries single-doc/concat/dup/lone cases) and test_reconcile_once_handles_surrogate_pair_and_lone_surrogate_retired_outbox_temps (2-round reconcile_once with unknown-schema surrogate-pair, dup literal+escaped, lone-surrogate, and subsequent normal retired candidates).",
-      "Round 5 P1 AC1 (ReconciliationDriftStore._write_map_locked raised FileExistsError when both drift_evaluations.json.tmp and .drift_evaluations.json.tmp were retained across repeated interruptions/restarts, and inspect_json_object_file(inspect_outbox_pending=True) only detected duplicate schema_version/pending rather than all top-level keys): added ReconciliationDriftStore._open_exclusive_temp() with collision-safe O_CREAT|O_EXCL|O_WRONLY .<name>.<32-hex>.tmp fallback (matching _is_stale_temp_candidate and sweep_local_temp) plus clean fd/temp-unlink error handling in _write_map_locked so retained siblings and symlinks remain untouched byte-for-byte across restarts and aging; updated inspect_json_object_file(inspect_outbox_pending=True) to track all top-level keys in document 1 with bounded caps (min(max_keys, 1024) distinct keys, 4096-char key limit, 64 KiB total distinct key bytes, failing closed as 'unreadable' on overflow) and always return pending_empty=False whenever has_duplicate_keys is True. Added regressions: test_reconciliation_drift_repeated_interruption_and_restart_preserves_both_siblings (real child os._exit(99) before os.replace for e2/e4, restart e5, 48h-aged siblings restart e6, OSError cleanup e7, and dual-symlink write), foundation duplicate-chains (before/after/escaped/next_admission_no) + cap-overflow + combined-mode tests, and test_inactive_sweep_preserves_orphan_outbox_with_duplicate_top_level_chains_or_excess_keys.",
-      "Round 4 P1 AC1 (JSON backend still deleted valid recent or differing temps when real file had equal or newer mtime): updated sweep_stale_temp_siblings() in services/foundation/reliable_delivery.py so when reclaim_corrupt_older_than_seconds is set, every matching temp sibling is gated unconditionally on (now - mtime) > threshold and content validation (invalid/truncated JSON or files_byte_identical) regardless of target mtime ordering, never falling through to unconditional unlink; default callers with reclaim_corrupt_older_than_seconds=None retain exact existing keep_newer/target_mtime_ns behavior. Wired both ReconciliationDriftStore JSON entry points (sweep_stale_temps() with optional min_age_seconds/now_ns, and _write_map_locked() under the caller-held exclusive store lock) to pass reclaim_corrupt_older_than_seconds and allow_concatenated_objects=True. Added regression tests in services/foundation/tests/test_reliable_delivery.py (equal-mtime/newer target opt-in vs default-mode contrast), services/reconciliation-drift/test_stale_temp_sweep.py (exact Codex put_evaluation restart repro, equal-mtime 1h startup/first-write repro, 48h concatenated/identical/truncated across same-mtime and newer real on both entries, and exclusive lock wait check), and aged drift-only corrupt fixtures to 48h in services/reconciliation-drift/test_stale_temp_sweep.py and services/incidents/test_stale_temp_sweep.py (adding recent older-than-real preservation check while keeping ConsumerWorkerState, IncidentListenerState, and deployment fixtures at older=True).",
-      "Round 3 P1 AC1 (concatenated JSON map temps deleted as corrupt on both JSON and Postgres drift cleanup paths): added opt-in allow_concatenated_objects=False and document_count to inspect_json_object_file(), forwarded through classify_json_object_file(), sweep_stale_temp_siblings(), and sweep_locked_stale_temp_siblings(); added max_key_index_bytes=4 MiB, end-of-stream _stat_unchanged(), and bounded two-pass last-wins verification to verify_json_object_entries(). ReconciliationDriftStore.sweep_stale_temps() and PostgresReconciliationDriftStore._sweep_legacy_temps_verified_in_postgres() both pass allow_concatenated_objects=True, and Postgres delegates multi-doc temps (document_count > 1) to bounded two-pass last-wins equivalence verification against SELECT record_id, payload. Added unit tests in services/foundation/tests/test_reliable_delivery.py (inspect/classify concatenated & malformed variants, last-wins/reverse/intra-doc-dup/NaN/key-index-cap verify cases, sweep preservation), test_reconciliation_drift_concatenated_map_temps_both_backends in services/reconciliation-drift/test_stale_temp_sweep.py (exact Codex repro on both backends with absent and 72h {} real files, cross-doc dup, missing e2, stale e1, reverse dup, intra-doc dup, non-object second doc, DB error, exact PG match, 48h truncated single/second doc, and 1h recent temps), and a ~15.5 MiB 2-doc concatenated constant-memory (<5 MiB peak tracemalloc) check.",
-      "Round 2 P1 (PostgresReconciliationDriftStore parent init sweep bypassing age/content check when real file is newer or same-mtime): added keyword-only _sweep_on_init=True to ReconciliationDriftStore.__init__, passed _sweep_on_init=False from PostgresReconciliationDriftStore.__init__, and overrode PostgresReconciliationDriftStore.sweep_stale_temps() to delegate exclusively to _sweep_legacy_temps_verified_in_postgres(). Aged pg_old_eval fixture to 48h in services/incidents/test_stale_temp_sweep.py::test_reconciliation_drift_store_and_consumer_sweep_on_init. Added test_postgres_store_never_bypasses_age_or_content_check_when_real_file_is_newer_or_same_mtime covering 1h/0h, 48h/2h mismatch, direct sweep_stale_temps(), 48h/48h mismatch, DB failure on newer/same-mtime, exact PG match removal, corrupt removal, and held flock preservation.",
-      "Round 2 P2 (paper-fleet-reconciler retired cleanup re-parsing unchanged kept >24h temps every 15s cycle and inaccurate cadence claims in evidence.json): added bounded in-memory _kept_retired_temp_cache (max 1024 entries, keyed by path -> (fence_key, temp_stat_sig, target_stat_sig)) and bounded _kept_temp_reported (max 1024 entries) in _sweep_safe_retired_temp_siblings() without caching recent (<=24h) files. Added test_reconcile_once_caches_unchanged_kept_retired_outbox_temp_and_detects_mutations covering 3-round fixed-fence [1,1,1] inspect/classify counts, payload mutation detection, fence 1->2 re-inspection, non-outbox target match removal, and empty-pending removal/cache eviction. Updated runtime_budget.note and memory_and_latency_measurements.note to reflect exact startup/epoch/15s-lstat cadence.",
-      "Round 1 Finding 1 (reconciliation-drift Postgres same-ID value mismatch): replaced key-only verification with bounded streaming per-record content equivalence verification via verify_json_object_entries() and json_values_equal() querying SELECT record_id, payload. Added regression tests for Codex's cursor 11 vs 10 repro, bool-vs-int mismatch, 150-record multi-batch mismatch, JSON-string exact-match removal, and oversized record fail-closed.",
-      "Round 1 Finding 2 (paper-fleet-reconciler unconditional sweep and keep_newer mtime bypass): introduced unified _sweep_safe_retired_temp_siblings() enforcing an unconditional >24h age gate regardless of real-file mtime or absence, removed unconditional sweep_stale_temp_siblings(target) from _cleanup_retired_state_files(), and delegated _sweep_inactive_binding_stale_temps() exclusively to _sweep_safe_retired_temp_siblings(). Added full reconcile_once() regression using LifecycleTelemetryOutbox.admit covering both retired/absent-real and inactive/newer-empty-real scenarios with 1h and 48h pending=1 temps.",
-      "CI Test inventory guard / wall-clock rule: removed real elapsed-time assertions from test_streaming_json_validation_constant_memory_on_large_temp while keeping tracemalloc < 5 MiB assertions and adding bounded batch streaming verification; verified scripts/check_test_wall_clock.py check and scripts/ci_test_inventory.py check both pass.",
-      "Approved test fixtures: aged relevant temp fixtures to 48h in services/paper_fleet_reconciler/test_paper_fleet_reconciler.py and services/incidents/test_stale_temp_sweep.py without relaxing existing assertions, and added preservation cases for recent (<=24h), pending/unsent, and unverifiable-safety temp files."
-    ]
-  },
   "validation": {
-    "checklist_replay": [
-      {
-        "item": "連續中斷與後備槽上界（e6e5f245ae UUID 累積已改為四槽）",
-        "status": "passed",
-        "evidence": "test_reconciliation_drift_fallback_temp_count_is_bounded_across_consecutive_crashes in services/reconciliation-drift/test_stale_temp_sweep.py passed inside 31-test batch (task-148)."
-      },
-      {
-        "item": "後備槽復原內容保全（c430704df0 e3 遺失反例：新鮮/48h/空槽/成功/replace 失敗/重啟）",
-        "status": "passed",
-        "evidence": "Per-file byte/JSON checks in test_reconciliation_drift_fallback_temp_count_is_bounded_across_consecutive_crashes and test_reconciliation_drift_repeated_interruption_and_restart_preserves_both_siblings passed inside 31-test batch (task-148)."
-      },
-      {
-        "item": "Unicode 與非一般檔案（合法代理對、孤立代理碼、等價鍵、未知 schema、FIFO 無寫端及後續候選）",
-        "status": "passed",
-        "evidence": "test_surrogate_pairs_and_lone_surrogates_in_json_helpers and test_streaming_helpers_and_sweep_do_not_block_on_fifo (20 passed, task-128); test_reconcile_once_handles_surrogate_pair_and_lone_surrogate_retired_outbox_temps (120 passed, task-150); test_reconciliation_drift_fifo_target_and_lock_do_not_block_and_preserve_candidate (31 passed, task-148)."
-      },
-      {
-        "item": "四槽及手動清理一致性（sweep_local_temp 乾跑/套用、串接 map、差異與不可讀檔）",
-        "status": "passed",
-        "evidence": "test_sweep_local_temp_preserves_differing_and_unverifiable_drift_slots_across_all_four_names (31 passed, task-148); SweepLocalTempDriftSafeguards (72 passed, 15 subtests passed, task-149)."
-      },
-      {
-        "item": "短讀與串流提前結束（小檔、>4096 B 尾端短讀、重複短讀、提前 EOF、相等比較、真正截斷檔）",
-        "status": "passed",
-        "evidence": "Pre-fix repro confirmed on 7e799d912b (1668 B outbox deleted, 276 B drift sweep_local_temp(apply=True) removed & startup deleted). Fixed and replayed across test_short_reads_premature_eof_oserror_and_mutation_fail_closed (task-128), test_retired_outbox_short_reads_and_premature_eof_preserve_pending_and_reclaim_truncated (task-150), test_drift_short_reads_and_premature_eof_across_startup_pg_and_sweep_local (task-148), and test_drift_short_reads_and_premature_eof_preserve_temp (task-149)."
-      },
-      {
-        "item": "退役清理領導權與掃描前後競態防護（d01f07cc1c 正式檔 admit 與 B 接手反例）",
-        "status": "passed",
-        "evidence": "Pre-fix repro confirmed on d01f07cc1c (CASE1_ABSENT/CASE2_EMPTY pending_before_return=1 outbox_exists_after=False tmp_exists_after=False; CASE3_FENCE b_acquired=True b_token=2 a_has_fence_before_unlink=False outbox_exists_after=False tmp_exists_after=False). Fixed and verified via test_retired_cleanup_guards_mid_sweep_admit_mutations_and_fence_loss inside services/paper_fleet_reconciler/test_paper_fleet_reconciler.py (121 passed, 2 skipped, 13 subtests passed; task-88)."
-      },
-      {
-        "item": "目錄鎖競爭暫時跳過與同任期有界重試（703f99a67c 空 fleet 孤兒檔競爭後不再重試反例）",
-        "status": "passed",
-        "evidence": "Pre-fix repro confirmed on 703f99a67c (PRE_FIX_R1 token=1 sweep_fence=1 sweep_calls=1 orphan_exists=True; PRE_FIX_R4 token=1 sweep_fence=1 sweep_calls=1 orphan_exists=True w_errs=[] other_exists=True; DIRECT_SWEEP removed=1 orphan_exists=False). Fixed via transient-skip deferred tracking and bounded same-epoch targeted retry (_INACTIVE_TEMP_SWEEP_MAX_RETRIES=5, _INACTIVE_TEMP_SWEEP_MAX_DEFERRED_TARGETS=1024; 0 extra files/bytes/inodes). Verified by test_inactive_temp_sweep_retries_bounded_after_contention_without_rescanning_kept_files inside services/paper_fleet_reconciler/test_paper_fleet_reconciler.py (123 passed, 2 skipped, 13 subtests passed; task-59)."
-      },
-      {
-        "item": "退役清理與 atomic_write_text 跨程序互斥（b1084e8dd8 情境 A/B 交錯反例）",
-        "status": "passed",
-        "evidence": "Pre-fix repro confirmed on b1084e8dd8 (SCENARIO_A hit=True old_ino_ne_new=True mid_pending=1 outbox_exists_after=False tmp_exists_after=False errs=[]; SCENARIO_B c_hit=True w_hit=True mid_tmp_pending=1 tmp_exists_after_clean=False c_errs=[] w_errs=['LifecycleTelemetryOutboxError(... FileNotFoundError ...)']). Fixed via directory-fd fcntl.flock (_atomic_write_dir_guard / atomic_write_guard, 0 new files/inodes) and FileFencedLeaderStore.validate non-blocking fallback. Verified by test_atomic_write_guard_excludes_threads_and_processes_without_extra_files (21 passed in task-101) and test_retired_cleanup_and_atomic_write_text_mutual_exclusion_interleavings (122 passed, 2 skipped, 13 subtests passed in task-82) plus paper_ledger_published_book & member_virtual_book (70 passed, 6 subtests passed in task-82)."
-      },
-      {
-        "item": "蒸餾佇列收斂、保留作業與冪等性（460 MB + WAL sidecar guard）",
-        "status": "passed",
-        "evidence": "services/source_ingestion/tests/test_distillation_queue_lifetime.py -k '460mb or wal_sidecar' passed (2 passed, 30 deselected, task-82). Prior-head unchanged distillation baseline (f9fae914b3): test_distillation_controller.py 65 passed, benchmark 8 passed, non-benchmark 24 passed (not re-run because distillation_controller.py and distillation_worker.py are unchanged since f9fae914b3)."
-      },
-      {
-        "item": "儲存預算及獨立殘項（manifest_sync_required=true、不改現役清冊、保留 paper_runtime.py:9552）",
-        "status": "passed",
-        "evidence": "runtime_budget.manifest_sync_required=true, storage_manifest_touched=false, check_storage_manifest.py passed (406 entries, 4 waivers, 0 failures), residual_findings retains paper-runtime-outbox-init-fresh-temp-sweep and Run 51905079269 unknown_state_file warnings. Directory-fd flock creates 0 extra files/bytes/inodes."
-      },
-      {
-        "item": "環境限制略過項目（明確標註，不計通過）",
-        "status": "skipped_env_gated",
-        "evidence": "test_reconciliation_drift_store.py: 2 skipped (live Postgres TEST_DATABASE_URL not set); test_paper_fleet_reconciler.py: 2 skipped (real Redis proof unavailable); distillation_queue_lifetime.py: 30 deselected (only '460mb or wal_sidecar' re-run); scripts/test_measure_hosted_storage.py: 65 deselected (only SweepLocalTempDriftSafeguards re-run)."
-      }
-    ],
     "commands": [
       {
-        "command": ".venv-pantheon/bin/python3 -m pytest -q services/paper_fleet_reconciler/test_paper_fleet_reconciler.py",
-        "exit_code": 0,
-        "result": "123 passed, 2 skipped, 13 subtests passed in 32.58s (skips: real Redis proof; post-merge sync with origin/dev f4272c0db8)"
-      },
-      {
-        "command": ".venv-pantheon/bin/python3 -m pytest -q services/foundation/tests/test_reliable_delivery.py services/reconciliation-drift/test_stale_temp_sweep.py services/incidents/test_stale_temp_sweep.py",
-        "exit_code": 0,
-        "result": "52 passed, 8 warnings in 54.08s (post-merge sync with origin/dev f4272c0db8)"
-      },
-      {
+        "name": "Batch 1 (measure_hosted_storage)",
         "command": ".venv-pantheon/bin/python3 -m pytest -q scripts/test_measure_hosted_storage.py",
         "exit_code": 0,
-        "result": "67 passed, 15 subtests passed in 78.84s (0:01:18) (post-merge sync with origin/dev f4272c0db8)"
+        "result": "67 passed, 15 subtests passed in 74.11s"
       },
       {
-        "command": ".venv-pantheon/bin/python3 -m pytest -q services/source_ingestion/tests/test_distillation_queue_lifetime.py -k '460mb or wal_sidecar'",
+        "name": "Batch 2 (reconciliation-drift store & worker resilience + stale temp sweep rerun)",
+        "command": ".venv-pantheon/bin/python3 -m pytest -q services/reconciliation-drift/test_stale_temp_sweep.py && .venv-pantheon/bin/python3 -m pytest -q services/reconciliation-drift/tests/test_reconciliation_drift_store.py services/reconciliation-drift/tests/test_reconciliation_drift_worker_resilience.py",
         "exit_code": 0,
-        "result": "2 passed, 30 deselected in 6.98s (post-merge sync with origin/dev f4272c0db8)"
+        "result": "test_stale_temp_sweep.py: 18 passed in 19.35s; store+worker_resilience inside Batch 2: 45 passed, 2 skipped (live Postgres TEST_DATABASE_URL not set)"
       },
       {
-        "command": "prior-head unchanged baselines (703f99a67c/d01f07cc1c/f9fae914b3): paper_ledger_published_book + member_virtual_book (70 passed, 6 subtests); test_reconciliation_drift_store.py + worker_resilience (45 passed, 2 skipped: live Postgres TEST_DATABASE_URL); test_dev_storage_budget_workflow.py (5 passed); test_distillation_controller.py (65 passed)",
+        "name": "Batch 3 (distillation lifetime & controller)",
+        "command": ".venv-pantheon/bin/python3 -m pytest -q services/source_ingestion/tests/test_distillation_queue_lifetime.py && .venv-pantheon/bin/python3 -m pytest -q services/source_ingestion/tests/test_distillation_queue_lifetime.py services/source_ingestion/tests/test_distillation_controller.py",
         "exit_code": 0,
-        "result": "unchanged files not re-run in post-merge CI-timeout sync"
+        "result": "test_distillation_queue_lifetime.py (post-final-edit): 33 passed in 86.20s; test_distillation_controller.py (unchanged, inside Batch 3): 65 passed"
       },
       {
-        "command": "python3 scripts/check_storage_manifest.py && .venv-pantheon/bin/python3 scripts/ci_test_inventory.py check && .venv-pantheon/bin/python3 scripts/check_test_wall_clock.py check && git diff --check",
+        "name": "Batch 4 (full-scale 460 MB + WAL sidecar + real-SQLite pinned-reader WAL)",
+        "command": "PANTHEON_RUN_COMPACTION_BENCHMARK=1 .venv-pantheon/bin/python3 -m pytest -q services/source_ingestion/tests/test_distillation_queue_lifetime.py -k '460mb or wal_sidecar'",
         "exit_code": 0,
-        "result": "check_storage_manifest.py passed (406 entries, 4 waivers, 0 failures); test inventory ok; test wall-clock check: ok; clean whitespace"
+        "result": "3 passed, 30 deselected in 26.51s (plus inline byte measurement exit 0)"
+      },
+      {
+        "name": "Batch 5 (unchanged #9451 regression suites)",
+        "command": ".venv-pantheon/bin/python3 -m pytest -q services/foundation/tests/test_reliable_delivery.py services/incidents/test_stale_temp_sweep.py services/paper_fleet_reconciler/test_paper_fleet_reconciler.py",
+        "exit_code": 0,
+        "result": "159 passed, 2 skipped (real Redis proof unavailable), 8 warnings, 17 subtests passed in 39.44s"
+      },
+      {
+        "name": "Repo guards & selector unit tests",
+        "command": "python3 scripts/check_storage_manifest.py && .venv-pantheon/bin/python3 scripts/ci_test_inventory.py check && .venv-pantheon/bin/python3 scripts/check_test_wall_clock.py check && .venv-pantheon/bin/python3 -m unittest scripts.test_branch_ci_gate_selection scripts.test_component_boundary && git diff --check",
+        "exit_code": 0,
+        "result": "check_storage_manifest (406 entries, 4 waivers, 0 failures); test inventory ok; test wall-clock check: ok; unittest 43 tests in 14.109s OK; diff --check clean"
+      },
+      {
+        "name": "Skipped env-gated items (not counted as passed)",
+        "status": "skipped_env_gated",
+        "result": "test_reconciliation_drift_store.py: 2 skipped (live Postgres TEST_DATABASE_URL not set); test_paper_fleet_reconciler.py: 2 skipped (real Redis proof unavailable)"
       }
     ]
   }

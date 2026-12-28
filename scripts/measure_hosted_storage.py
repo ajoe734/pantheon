@@ -1816,8 +1816,11 @@ def sweep_local_temp(target: Path, sibling: str, *, apply: bool = False) -> str:
     else:
         pattern = rf"\.?{name}(?:\.[0-9a-f]{{32}})?\.tmp"
     if target.parent.name == "reconciliation-drift":
-        # Covers legacy 8-character suffixes and bounded fallback slots (fallback, fallbk02).
+        # Releases before the deterministic name used Python's 8-character suffix.
         pattern += rf"|\.{name}\.[a-z0-9_]{{8}}\.tmp"
+        if target.name in _RECONCILIATION_DRIFT_STORES:
+            # Bounded dotless fallback slots from ReconciliationDriftStore._FALLBACK_TEMP_SLOTS.
+            pattern += rf"|{name}\.(?:fallback|fallbk02)\.tmp"
     if not re.fullmatch(pattern, sibling):
         return "unknown_sibling"
     candidate = target.with_name(sibling)
