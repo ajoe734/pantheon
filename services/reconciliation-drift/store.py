@@ -292,6 +292,63 @@ class ReconciliationDriftStore:
         finally:
             os.close(fd)
 
+    _FALLBACK_TEMP_SLOTS: tuple[str, ...] = ("fallback", "fallbk02")
+
+    @classmethod
+    def _temp_slot_candidates(cls, path: Path) -> tuple[Path, ...]:
+        return (
+            atomic_temp_path(path),
+            path.with_name(f".{path.name}.tmp"),
+            *(
+                path.with_name(f"{path.name}.{slot}.tmp")
+                for slot in cls._FALLBACK_TEMP_SLOTS
+            ),
+        )
+
+    @classmethod
+    def _try_open_empty_temp_slot(cls, path: Path) -> tuple[int, Path] | None:
+        flags = os.O_CREAT | os.O_EXCL | os.O_WRONLY | getattr(os, "O_NOFOLLOW", 0)
+        for candidate in cls._temp_slot_candidates(path):
+            try:
+                return os.open(candidate, flags, 0o666), candidate
+            except FileExistsError:
+                continue
+        return None
+
+    @classmethod
+    def _open_exclusive_temp(cls, path: Path) -> tuple[int, Path]:
+        """Open a free exclusive temp slot without deleting protected recovery files.
+
+        Tries ``O_CREAT | O_EXCL`` across the bounded 4-slot set (``<name>.tmp``,
+        ``.<name>.tmp``, ``<name>.fallback.tmp``, ``<name>.fallbk02.tmp``) under the
+        caller-held exclusive store lock. All four names are recognized by
+        ``_is_stale_temp_candidate`` while legacy ``sweep_local_temp`` rejects the
+        two dotless fallback names as ``unknown_sibling`` instead of reclaiming them
+        without content verification. When all 4 slots are occupied, runs the same
+        age-and-content-gated ``sweep_stale_temp_siblings`` check (reclaiming only
+        >24h corrupt/truncated or byte-identical regular temps while keeping fresh
+        temps, valid differing recovery files, and non-regular entries) and retries
+        ``O_EXCL`` once. If every bounded slot still holds protected data or a
+        non-regular entry, fails closed with ``FileExistsError`` instead of deleting
+        recovery data.
+        """
+        opened = cls._try_open_empty_temp_slot(path)
+        if opened is not None:
+            return opened
+        sweep_stale_temp_siblings(
+            path,
+            keep_newer=True,
+            reclaim_corrupt_older_than_seconds=ORPHAN_STALE_TEMP_MIN_AGE_SECONDS,
+            allow_concatenated_objects=True,
+        )
+        opened = cls._try_open_empty_temp_slot(path)
+        if opened is not None:
+            return opened
+        raise FileExistsError(
+            f"unable to allocate exclusive temp file for {path}: "
+            "all bounded temp slots hold retained or non-regular files"
+        )
+
     def _write_map_locked(self, path: Path, payload: Dict[str, Dict[str, Any]]) -> None:
         path.parent.mkdir(parents=True, exist_ok=True)
         # Caller holds the exclusive store lock: one deterministic temp name per
@@ -307,14 +364,9 @@ class ReconciliationDriftStore:
             )
         tmp_name = ""
         try:
-            # A retained newer sibling may hold recovery data. Do not truncate
-            # it or follow a symlink through the deterministic name.
-            candidate = atomic_temp_path(path)
-            try:
-                fd = os.open(candidate, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o666)
-            except FileExistsError:
-                candidate = path.with_name(f".{path.name}.tmp")
-                fd = os.open(candidate, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o666)
+            # A retained newer/differing sibling may hold recovery data. Do not
+            # truncate it or follow a symlink through any deterministic name.
+            fd, candidate = self._open_exclusive_temp(path)
             tmp_name = str(candidate)
             try:
                 handle = os.fdopen(fd, "w", encoding="utf-8")
