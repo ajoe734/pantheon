@@ -2872,13 +2872,62 @@ def _remember_preclose_read(
         return False
     reads = dict(current.get(PRECLOSE_READS_KEY) or {})
     held = reads.get(day.isoformat())
-    if held is not None and _ts_compare(observed, held.get("observed_at")) != 1:
+    if held is not None and "cash" in held and (
+        (held["initial_cash"], held["cash"]) == pair  # a resend of the same value writes nothing
+        or _ts_compare(observed, held.get("observed_at")) != 1
+    ):
+        return False
+    latest = current.get(ACCOUNT_OBSERVED_AT_KEY)
+    if _taipei_date(latest) == day and _ts_compare(observed, latest) == -1:
         return False
     reads[day.isoformat()] = {
+        **(held or {}),
         "initial_cash": pair[0], "cash": pair[1], "fill_count": fills, "observed_at": observed,
     }
     current[PRECLOSE_READS_KEY] = {d: reads[d] for d in sorted(reads)[-_MAX_PRECLOSE_READ_DAYS:]}
     return True
+
+
+def _note_close_without_account(current: dict[str, Any], day_iso: str, closed_at: Any) -> None:
+    """Remember that a day closed, so a read of that day delivered later still writes its row."""
+    observed = _bounded_ladder_text(closed_at, _MAX_POLICY_OBSERVED_AT_BYTES)
+    reads = dict(current.get(PRECLOSE_READS_KEY) or {})
+    if observed is None or "closed_at" in (reads.get(day_iso) or {}):
+        return
+    reads[day_iso] = {**(reads.get(day_iso) or {}), "closed_at": observed}
+    current[PRECLOSE_READS_KEY] = {d: reads[d] for d in sorted(reads)[-_MAX_PRECLOSE_READ_DAYS:]}
+
+
+def _refuse_row(row: dict[str, Any], other_cash: float) -> bool:
+    if row.get("measurement_unverified"):
+        return False
+    row["measurement_unverified"] = MEASUREMENT_UNVERIFIED
+    row["_peak_equity_candidate"] = max(_finite(row.get("equity")) or other_cash, other_cash)
+    return True
+
+
+def _refuse_preclose_closes(current: Mapping[str, Any], rows: Sequence[dict[str, Any]], pool_str: str) -> bool:
+    """Refuse a day that was read before its close and by no read after it.
+
+    Account-only heartbeats are outside the event inventory, so such a day's close value cannot be
+    proven. The verdict depends only on which reads the day had, never on their arrival order.
+    """
+    reads = current.get(PRECLOSE_READS_KEY) or {}
+    changed = False
+    for row in rows:
+        read = reads.get(row.get("as_of")) or {}
+        if (
+            "cash" not in read
+            or str(row.get("pool_id") or "").strip() != pool_str
+            or int(row.get("_rank", 0)) != 1
+            or row.get("equity_basis") != "flat_cash_ledger"
+        ):
+            continue
+        read_day = _taipei_day_after_close(row.get("_measurement_observed_at"))
+        if read_day is not None and read_day.isoformat() == row.get("as_of"):
+            continue
+        changed = _refuse_row(row, read["cash"]) or changed
+    return changed
 
 
 def _account_from_rows(
@@ -3360,6 +3409,9 @@ def _reconcile_rows_from_events(
                 continue
             restored = {k: v for k, v in sim_row.items() if k not in ("_sim_measured", "previous_digest")}
             restored["revision"] = 1
+            read_day = _taipei_day_after_close(restored.get("_measurement_observed_at"))
+            if read_day is None or read_day.isoformat() != day_iso:
+                _refuse_row(restored, _finite(restored.get("equity")) or 0.0)
             rows.append(restored)
             rows_changed = True
         rows = enforce_retention(rows)
@@ -3444,6 +3496,27 @@ def _reconcile_rows_from_events(
             if bid == cur_binding and ev.get("event_type") in ("runtime_state_snapshot", "heartbeat"):
                 if _remember_preclose_read(current, ev.get("created_at"), meta.get("account_facts"), holidays):
                     changed = True
+
+    # The same verdict as live projection, for retired bindings too (their reads are not kept in state).
+    judged_rows = [dict(r) for r in current.get(ROWS_KEY) or []]
+    refused = _refuse_preclose_closes(current, judged_rows, pool_str)
+    for row in judged_rows:
+        key = (str(row.get("_runtime_binding_id") or ""), str(row.get("as_of") or ""))
+        pairs = plan["account_reads"].get(key)
+        if (
+            pairs
+            and not plan["close_reads"].get(key)
+            and str(row.get("pool_id") or "").strip() == pool_str
+            and int(row.get("_rank", 0)) == 1
+            and row.get("equity_basis") == "flat_cash_ledger"
+        ):
+            refused = _refuse_row(row, max(cash for _, cash in pairs)) or refused
+    if refused:
+        pool_rows = [r for r in judged_rows if str(r.get("pool_id") or "").strip() == pool_str]
+        others = [r for r in judged_rows if str(r.get("pool_id") or "").strip() != pool_str]
+        finalize(pool_rows, holidays=holidays, budget_full=_budget_full())
+        current[ROWS_KEY] = others + pool_rows
+        changed = True
 
     if cur_binding and cur_binding in binding_latest_policy:
         lat = binding_latest_policy[cur_binding]
@@ -5210,7 +5283,7 @@ def _apply_event(current, event, *, observation, metadata) -> None:
                 elif usable_acc is not None and acc_meas_obs is None:
                     acc_meas_obs = current.get(ACCOUNT_OBSERVED_AT_KEY) or event.get("created_at")
                 held = current.get(PRECLOSE_READS_KEY) or {}
-                held_day = max((d for d in held if d <= day.isoformat()), default=None)
+                held_day = max((d for d in held if d <= day.isoformat() and "cash" in held[d]), default=None)
                 if held_day is not None:
                     # A pre-close read newer than the chosen one is this close's reading, even when
                     # a later day's read has since replaced it in ACCOUNT_KEY.
@@ -5330,6 +5403,8 @@ def _apply_event(current, event, *, observation, metadata) -> None:
                                  _day_cal_basis(day.isoformat()),
                                  "owner_valuation_missing")
                 rank = 0
+        if event_acc is None and (base is None or rank == 0):
+            _note_close_without_account(current, day.isoformat(), event.get("created_at"))
         if base is not None:
             if bounded_binding_id is not None and rank >= 1:
                 base["_runtime_binding_id"] = bounded_binding_id
@@ -5401,6 +5476,42 @@ def _apply_event(current, event, *, observation, metadata) -> None:
                     if row_acc_changed:
                         outcomes.append((r_day, "replaced"))
 
+    read_day = _taipei_date(event.get("created_at")) if preclose_read else None
+    if (
+        read_day is not None
+        and "closed_at" in (current.get(PRECLOSE_READS_KEY) or {}).get(read_day.isoformat(), {})
+        and current.get("positions_status") != "unavailable"
+        and current.get("positions") == []
+        and current.get("position_count") == 0
+        and not any(
+            r["pool_id"] == str(pool_id) and r["as_of"] == read_day.isoformat() and int(r.get("_rank", 0)) >= 1
+            for r in rows
+        )
+    ):
+        # This day's close arrived first and had no account to write: this read is that close's.
+        policy, unavail_at, pol_obs = _idle_policy_facts(current, read_day, rows=rows, pool_id=pool_id)
+        late_meta = {k: v for k, v in metadata.items() if k != "risk_policy_facts"}
+        if policy is not None:
+            late_meta["risk_policy_facts"] = policy
+        late, _ = build_idle_base(
+            day=read_day,
+            valuation={"initial_cash": event_acc["initial_cash"], "cash": event_acc["cash"],
+                       "equity": event_acc["cash"]},
+            metadata=late_meta, pool_id=pool_id, binding=binding, holidays=holidays, never_filled=False,
+            calendar_basis="governed_calendar_evidence" if holidays else "weekday_default_no_evidence",
+        )
+        if late is not None:
+            if bounded_binding_id is not None:
+                late["_runtime_binding_id"] = bounded_binding_id
+            for key, value in (("_policy_observed_at", pol_obs), ("_measurement_observed_at", event.get("created_at"))):
+                text = _bounded_ladder_text(value, _MAX_POLICY_OBSERVED_AT_BYTES)
+                if text is not None:
+                    late[key] = text
+            rows, outcome = upsert(rows, late, rank=1, observed_at=unavail_at or event.get("created_at"),
+                                   retire_unlabelled=retire_unlabelled, retired_bindings=retired_bindings)
+            if outcome in ("inserted", "replaced"):
+                outcomes.append((late["as_of"], outcome))
+
     raw_event_pol_any = (metadata or {}).get("risk_policy_facts")
     has_event_pol_any = isinstance(raw_event_pol_any, Mapping) and (
         bool(raw_event_pol_any.get("risk_policy_digest")) or bool(raw_event_pol_any.get("unavailable_reason"))
@@ -5461,6 +5572,9 @@ def _apply_event(current, event, *, observation, metadata) -> None:
                 rows = filtered
                 if not outcomes:
                     outcomes.append((last_valued, "pruned_placeholder"))
+
+    if pool_id and _refuse_preclose_closes(current, rows, str(pool_id)):
+        outcomes.append((max(r["as_of"] for r in rows), "replaced"))
 
     if holidays != holidays_before:
         current[HOLIDAYS_KEY] = sorted(d.isoformat() for d in holidays)[-60:]
@@ -5764,6 +5878,8 @@ def served_view(summary: Mapping[str, Any]) -> dict[str, Any]:
         POLICY_HISTORY_TRUNCATED_KEY,
         LADDER_EVIDENCE_KEY,
         ACCOUNT_UNVERIFIED_KEY,
+        ACCOUNT_OBSERVED_AT_KEY,
+        PRECLOSE_READS_KEY,
     )
     rows = served_rows(summary)
     if rows is None:
@@ -5773,7 +5889,7 @@ def served_view(summary: Mapping[str, Any]) -> dict[str, Any]:
     out = {
         k: v
         for k, v in summary.items()
-        if k != ROWS_KEY and k not in internal and k not in (ACCOUNT_OBSERVED_AT_KEY, PRECLOSE_READS_KEY)
+        if k != ROWS_KEY and k not in internal
     }
     out.pop("pool_drawdown_ladder_history", None)
     # Compute ladder history before read-time masking so first_ladder_day stays preserved.

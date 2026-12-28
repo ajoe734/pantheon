@@ -116,10 +116,10 @@ class StoreRules(unittest.TestCase):
                 self.assertTrue(self.store._delta_path.exists())
                 self.store._close_delta_fd()
                 self.store = RuntimeSummaryProjectionStore(self.path)
-                self.assertEqual(self.store.get("rt"), summary)
+                self.assertEqual(self.store.get("rt"), rs._pool_risk_snapshot.served_view(summary))
             self.store.close()
             self.store = RuntimeSummaryProjectionStore(self.path)
-            self.assertEqual(self.store.get("rt"), summary)
+            self.assertEqual(self.store.get("rt"), rs._pool_risk_snapshot.served_view(summary))
 
         send(facts(10), 10, 10, 10)
         send(REFUSED, 20, 10, 10, True)
