@@ -1357,6 +1357,7 @@ def _run_preflight_script(
     readback_error=None,
     script_text=None,
     seen_paths=None,
+    active_symbols="2330.TW,2317.TW",
 ) -> dict[str, Any]:
     """Execute the maintained shell heredoc; only I/O and the test clock are injected.
 
@@ -1409,7 +1410,7 @@ def _run_preflight_script(
         records_file.flush()
         env = {
             "SOURCE_INGEST_API_URL": "http://preflight.test",
-            "SOURCE_INGEST_ACTIVE_PAPER_SYMBOLS": "2330.TW,2317.TW",
+            "SOURCE_INGEST_ACTIVE_PAPER_SYMBOLS": active_symbols,
             "SOURCE_INGEST_BOUNDED_CONNECTOR_ID": connector,
             "SOURCE_INGEST_BOUNDED_DATASET": dataset,
             "PANTHEON_REFRESH_PREFLIGHT_NOW": now_dt.isoformat(),
@@ -1447,7 +1448,7 @@ def _preflight_readback(profile, session="2026-11-12", *, observed_at=None):
             "source_id": f"tw-taifex:{dataset}:test" if profile == CHIP_PROFILES[0] else "finmind:test",
             "status": "normalized",
             "provenance": {"dataset": dataset, "trade_date": session},
-            "metadata": {"date": session, **({"underlying_code": "2330"} if profile == CHIP_PROFILES[0] else {})},
+            "metadata": {"date": session, **({"underlying_code": "2330", "snapshot_scope_mode": "scoped", "snapshot_scope": ["2317", "2330"]} if profile == CHIP_PROFILES[0] else {})},
         },
         "freshness": {"last_success_at": observed_at or f"{session}T11:00:00Z"},
     }]}
@@ -7312,6 +7313,8 @@ def _chip_readback_record(
     }
     if cid == "tw-taifex-futures-options-chip":
         meta["underlying_code"] = "2330"
+        meta["snapshot_scope_mode"] = "scoped"
+        meta["snapshot_scope"] = ["2317", "2330"]
     if meta_extra:
         meta.update(meta_extra)
     prov: dict[str, Any] = {
@@ -7558,20 +7561,29 @@ def test_emergency_closure_is_not_shadowed_by_older_snapshot_calendar(
 
 
 @pytest.mark.parametrize(
-    ("meta", "complete"),
+    ("meta", "remove_keys", "complete"),
     [
-        ({"snapshot_scope": ["2317", "2330"]}, True),
-        ({"snapshot_scope": ["9999"]}, False),
-        ({"snapshot_scope": ["2330"]}, False),
-        ({"underlying_code": "9999"}, False),
-        ({"normalized_row": {"date": "2026-12-23"}}, False),
+        ({"snapshot_scope": ["2317", "2330"]}, (), True),
+        ({"tombstone": True, "underlying_code": "", "snapshot_scope_mode": "scoped", "snapshot_scope": ["2317", "2330"]}, (), True),
+        ({"underlying_code": "2330"}, ("snapshot_scope", "snapshot_scope_mode"), False),
+        ({"snapshot_scope_mode": "scoped"}, ("snapshot_scope",), False),
+        ({"snapshot_scope_mode": "scoped", "snapshot_scope": []}, (), False),
+        ({"snapshot_scope": []}, ("snapshot_scope_mode",), False),
+        ({"snapshot_scope": ["9999"]}, (), False),
+        ({"snapshot_scope": ["2330"]}, (), False),
+        ({"underlying_code": "9999"}, (), False),
+        ({"normalized_row": {"date": "2026-12-23"}}, (), False),
     ],
 )
-def test_ssf_skip_requires_active_scope_and_consistent_dates(meta: dict[str, Any], complete: bool) -> None:
+def test_ssf_skip_requires_active_scope_and_consistent_dates(
+    meta: dict[str, Any], remove_keys: tuple[str, ...], complete: bool
+) -> None:
     cid, ds, prefix, schema_hash, venue = next(p for p in _ALL_CATCHUP_CHIP_PROFILES if p[0] == "tw-taifex-futures-options-chip")
     rb = _chip_readback_record(
         cid, ds, prefix, schema_hash, venue, "2026-12-24", observed_at="2026-12-25T00:25:00Z", meta_extra=meta
     )
+    for key in remove_keys:
+        rb["connectors"][0]["latest_source_record"]["metadata"].pop(key, None)
     res = _run_preflight_script(
         False, datetime.fromisoformat("2026-12-25T08:25:00+08:00"),
         _preflight_snapshot("2026-12-24", calendar_day="2026-12-25"), profile=(cid, ds), readback=rb,
@@ -8049,3 +8061,151 @@ def test_margin_chain_none_replay_keeps_weekend_preflight_proceeding(tmp_path: P
     )
     pf_ok = _run_preflight_script(False, dt_1226, snap_1224, profile=(cid, ds), readback=rb_1224)
     assert (pf_ok["status"], pf_ok["reason"], pf_ok["session_date"]) == ("skipped", "weekend", "2026-12-24"), pf_ok
+
+
+def test_ssf_roundtrip_full_scope_single_job_and_no_truncation(tmp_path: Path) -> None:
+    """Offline 2026-12-26 08:25 Taipei (trading day 12/24): PREPARE -> adapter -> verifier -> PREFLIGHT."""
+    from services.source_ingestion.active_universe import (
+        ActiveUniverseMember,
+        SourceUpdateRule,
+        build_active_universe_job_fanout,
+    )
+    from services.source_ingestion.connectors.base import SourceConnector, SourceEvidenceError
+    from services.source_ingestion.provider_adapters import execute_provider_owned_adapter
+
+    cid, ds = "tw-taifex-futures-options-chip", "taifex_ssf_contracts"
+    now_tpe = datetime.fromisoformat("2026-12-26T08:25:00+08:00")
+    started_iso = now_tpe.astimezone(timezone.utc).isoformat().replace("+00:00", "Z")
+    finished_iso = (now_tpe + timedelta(minutes=2)).astimezone(timezone.utc).isoformat().replace("+00:00", "Z")
+    snap_1224 = _preflight_snapshot("2026-12-24", calendar_day="2026-12-26")
+    prepare_body = _deploy_script_text().split("<<'PREPARE_DATASET_PY'\n", 1)[1].split("\nPREPARE_DATASET_PY", 1)[0]
+
+    def _ssf_payload(underlyings: list[str], months: list[str], *, include_contracts: bool = True) -> dict[str, Any]:
+        margins, market, units = [], [], {}
+        for idx, u in enumerate(underlyings):
+            code = f"{chr(65 + idx // 26)}{chr(65 + idx % 26)}F"
+            units[code[:2]] = {"underlying_code": u, "unit": 2000, "is_etf": False}
+            if not include_contracts:
+                continue
+            margins.append({
+                "Date": "20261224", "Contract": code, "ContractName": f"S-{u}",
+                "UnderlyingSecurityCode": u, "GroupLevel": "級距1",
+                "ClearingMarginRate": "10.00%", "MaintenanceMarginRate": "10.35%", "InitialMarginRate": "13.50%",
+            })
+            for month in months:
+                market.append({
+                    "Date": "20261224", "Contract": code, "ContractMonth(Week)": month,
+                    "TradingSession": "一般", "SettlementPrice": str(100 + idx), "Volume": "10", "OpenInterest": "5",
+                })
+        return {
+            "SingleStockFuturesMargining": margins,
+            "SingleStockFuturesETFMargining": [],
+            "DailyMarketReportFut": market or [{"Date": "20261224", "Contract": "ZZF", "ContractMonth(Week)": months[0], "TradingSession": "一般", "SettlementPrice": "100", "Volume": "1", "OpenInterest": "1"}],
+            "FinalSettlementPriceSSF": [],
+            "stockLists": units,
+        }
+
+    def _prepare(symbols_csv: str) -> tuple[dict[str, Any], dict[str, Any]]:
+        posted: list[dict[str, Any]] = []
+
+        def _urlopen(req, *, timeout=30.0):
+            body = json.loads(req.data.decode("utf-8")) if req.data else {}
+            posted.append({"path": urllib.parse.urlparse(req.full_url).path, "body": body})
+            resp = MagicMock()
+            resp.__enter__.return_value.read.return_value = b"{}"
+            return resp
+
+        with patch("urllib.request.urlopen", side_effect=_urlopen):
+            proc = _exec_embedded_python(
+                prepare_body, [cid, ds, symbols_csv],
+                env={"SOURCE_INGEST_API_URL": "http://prepare.test", "SOURCE_INGEST_CONTROLLER_TOKEN": "t"},
+                label="ssf-prepare", fixed_now=started_iso,
+            )
+        assert proc.returncode == 0, proc.stderr
+        conn_post = next(p["body"] for p in posted if p["path"].endswith("/connectors"))
+        sched_post = next(p["body"] for p in posted if p["path"].endswith("/active-universe/schedule"))
+        return conn_post, sched_post
+
+    def _verify_and_preflight(label: str, symbols_csv: str, rec_meta: dict[str, Any], *, expect_ok: bool) -> None:
+        case_dir = tmp_path / label
+        case_dir.mkdir()
+        proc = _run_embedded_readback_verifier(
+            case_dir, started=started_iso, record_meta=rec_meta, symbols=symbols_csv,
+            freshness_payload={"last_success_at": finished_iso},
+        )
+        rb = {"connectors": [{
+            "connector_id": cid,
+            "freshness": {"last_success_at": finished_iso, "latest_receipt": {"ingest_run_id": "run-ssf-1", "finished_at": finished_iso, "normalized_count": 1}, "source_timestamp_status": "valid", "status": "fresh"},
+            "latest_source_record": {
+                "source_id": f"tw-taifex:{ds}:AAF:202701:abc", "status": "normalized",
+                "metadata": {"dataset": ds, "schema_hash": "tw_taifex_ssf_contracts.v1", **rec_meta},
+                "provenance": {"source_ingest_run_id": "run-ssf-1", "dataset": ds, "schema_hash": "tw_taifex_ssf_contracts.v1"},
+            },
+        }]}
+        pf = _run_preflight_script(False, now_tpe, snap_1224, profile=(cid, ds), readback=rb, active_symbols=symbols_csv)
+        if expect_ok:
+            assert proc.returncode == 0, proc.stderr
+            assert (pf["status"], pf["reason"], pf["session_date"]) == ("skipped", "weekend", "2026-12-24"), pf
+        else:
+            assert proc.returncode != 0 and "outside active scope" in proc.stderr, proc.stderr
+            assert (pf["status"], pf["reason"], pf["session_date"]) == ("proceed", "coverage_incomplete", "2026-12-24"), pf
+
+    def _check_case(label: str, count: int, months: list[str], *, include_contracts: bool = True) -> list[Any]:
+        syms = [f"{2300 + i}.TW" for i in range(count)]
+        bare = [f"{2300 + i}" for i in range(count)]
+        symbols_csv = ",".join(syms)
+        conn_post, sched_post = _prepare(symbols_csv)
+        assert conn_post["fetch"]["max_records"] == 5000
+        assert conn_post["fetch"]["adapter_config"]["contracts"] == bare
+        assert [m["symbol"] for m in sched_post["members"]] == bare
+        fanout = build_active_universe_job_fanout(
+            [ActiveUniverseMember(**{k: v for k, v in m.items() if k != "venue"}) for m in sched_post["members"]],
+            rules=[SourceUpdateRule(**r) for r in sched_post["rules"]],
+            run_date=sched_post["run_date"],
+            default_max_symbols_per_job=sched_post["default_max_symbols_per_job"],
+        )
+        assert len(fanout["jobs"]) == 1 and fanout["jobs"][0]["batch_count"] == 1
+        assert fanout["jobs"][0]["contracts"] == bare
+        payload = _ssf_payload(bare, months, include_contracts=include_contracts)
+        fetch = {**conn_post["fetch"], "request": {**conn_post["fetch"]["request"], "payload": payload}}
+        recs = execute_provider_owned_adapter(
+            connector=SourceConnector.from_dict(conn_post["connector"]),
+            fetch=fetch, trace_id=f"ssf-{label}",
+            job_parameters={"dataset": ds, "contracts": fanout["jobs"][0]["contracts"]},
+        )
+        _verify_and_preflight(label, symbols_csv, dict(recs[0].metadata), expect_ok=True)
+        return list(recs)
+
+    # Case 1: 21 underlyings x 5 months = 105 rows (plus 20x5=100 control & capped refusal).
+    recs_105 = _check_case("ssf_21x5", 21, ["202701", "202702", "202703", "202704", "202705"])
+    assert len(recs_105) == 105 and {r.metadata["underlying_code"] for r in recs_105} == {f"{2300 + i}" for i in range(21)}
+    recs_100 = _check_case("ssf_20x5", 20, ["202701", "202702", "202703", "202704", "202705"])
+    assert len(recs_100) == 100
+    conn_21, _ = _prepare(",".join(f"{2300 + i}.TW" for i in range(21)))
+    with pytest.raises(SourceEvidenceError, match="refusing to truncate"):
+        execute_provider_owned_adapter(
+            connector=SourceConnector.from_dict(conn_21["connector"]),
+            fetch={
+                **conn_21["fetch"],
+                "max_records": 100,
+                "adapter_config": {**conn_21["fetch"]["adapter_config"], "max_records": 100},
+                "request": {**conn_21["fetch"]["request"], "payload": _ssf_payload([f"{2300 + i}" for i in range(21)], ["202701", "202702", "202703", "202704", "202705"])},
+            },
+            trace_id="ssf-21x5-capped",
+        )
+
+    # Case 2: 51 underlyings x 1 month = 51 rows in 1 single job (never split 50+1).
+    recs_51 = _check_case("ssf_51x1", 51, ["202701"])
+    assert len(recs_51) == 51 and {r.metadata["underlying_code"] for r in recs_51} == {f"{2300 + i}" for i in range(51)}
+
+    # Case 3: Legitimate 2-underlying no-contract tombstone.
+    recs_tomb = _check_case("ssf_tombstone", 2, ["202701"], include_contracts=False)
+    assert len(recs_tomb) == 1 and recs_tomb[0].metadata["normalized_row"]["tombstone"] is True
+
+    # Case 4: Multi-symbol negative proofs (no snapshot_scope, missing/empty scoped snapshot_scope).
+    for neg_label, neg_meta in (
+        ("neg_single_no_scope", {"date": "2026-12-24", "underlying_code": "2330"}),
+        ("neg_scoped_missing", {"date": "2026-12-24", "underlying_code": "2330", "snapshot_scope_mode": "scoped"}),
+        ("neg_scoped_empty", {"date": "2026-12-24", "underlying_code": "2330", "snapshot_scope_mode": "scoped", "snapshot_scope": []}),
+    ):
+        _verify_and_preflight(neg_label, "2330.TW,2317.TW", neg_meta, expect_ok=False)

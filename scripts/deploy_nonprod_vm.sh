@@ -2560,15 +2560,27 @@ def chip_row_coverage_outcome(connector_id, record_metadata, stored_count, recor
 
 
 def chip_ssf_scope_error(metadata, active):
-    """Why one SSF record does not prove the active underlyings (None when it does)."""
-    m = metadata if isinstance(metadata, dict) else {}
-    row = m.get("normalized_row") or {}
-    bare = lambda v: str(v or "").strip().upper().removeprefix("EQ:").strip().split(".")[0]
-    want = {bare(x) for x in active} - {""}
-    scope = {bare(x) for x in m.get("snapshot_scope") or row.get("snapshot_scope") or ()}
-    code = bare(m.get("underlying_code") or row.get("underlying_code"))
-    if want and (code not in want | ({""} if scope else set()) or (scope and not want <= scope)):
-        return f"controller source record underlying {code!r} (snapshot_scope={sorted(scope)}) is outside active scope {sorted(want)}"
+  m = metadata if isinstance(metadata, dict) else {}
+  row = m.get("normalized_row") if isinstance(m.get("normalized_row"), dict) else {}
+  b = lambda v: str(v or "").strip().upper().removeprefix("EQ:").strip().split(".")[0]
+  w = {b(x) for x in active} - {""}
+  if not w: return None
+  e = lambda msg: f"controller source record {msg} is outside active scope {sorted(w)}"
+  cs = {b(s["underlying_code"]) for s in (m, row) if "underlying_code" in s and b(s["underlying_code"])}
+  ms = {str(s["snapshot_scope_mode"] or "").strip().lower() for s in (m, row) if "snapshot_scope_mode" in s and str(s["snapshot_scope_mode"] or "").strip()}
+  if len(cs) > 1 or len(ms) > 1: return e(f"conflicting underlying={sorted(cs)} mode={sorted(ms)}")
+  c, md, scs = next(iter(cs), ""), next(iter(ms), ""), []
+  for s in (m, row):
+    if "snapshot_scope" in s:
+      r = s["snapshot_scope"]
+      if not isinstance(r, (list, tuple)): return e(f"invalid snapshot_scope {r!r}")
+      scs.append({b(x) for x in r} - {""})
+  if len(scs) > 1 and scs[0] != scs[1]: return e(f"conflicting snapshot_scope {[sorted(x) for x in scs]}")
+  if scs or md:
+    sc = scs[0] if scs else set()
+    if md not in ("", "scoped") or not sc or not w <= sc or (c and c not in w): return e(f"underlying {c!r} (mode={md!r}, snapshot_scope={sorted(sc)})")
+    return None
+  if ({c} - {""}) != w: return e(f"underlying {c!r} (snapshot_scope=[])")
 
 
 def finmind_bare_symbol(value):
@@ -4269,7 +4281,7 @@ from services.source_ingestion.connectors.finmind_taiwan import (
     latest_published_broker_session,
 )
 from services.source_ingestion.connectors.taiwan_official import governed_taiwan_calendar_evidence
-from services.source_ingestion.connectors.taiwan_official import TaifexDerivativesChipAdapter
+from services.source_ingestion.connectors.taiwan_official import TAIFEX_SSF_MAX_RECORDS, TaifexDerivativesChipAdapter
 
 api_url = (os.environ.get("SOURCE_INGEST_API_URL") or "http://127.0.0.1:18097").rstrip("/")
 connector_id = (sys.argv[1] if len(sys.argv) > 1 else "").strip()
@@ -4342,54 +4354,23 @@ members = [
 # provider_owned_adapter caps fetch.max_records at 1000 (configured.py); FinMind emits at most
 # max_rank buy + max_rank sell rows per symbol, so bound each job to 25 symbols and let the
 # fanout produce as many batches as the universe needs instead of relaxing the generic guard.
-FINMIND_MAX_SYMBOLS_PER_JOB = 25
-FINMIND_FETCH_MAX_RECORDS_CAP = 1000
-fanout_rules = [
-    dataclass_replace(rule, max_symbols_per_run=FINMIND_MAX_SYMBOLS_PER_JOB)
-    if is_finmind and not is_fund and rule.connector_id == connector_id and rule.dataset == dataset
-    else rule
-    for rule in DEFAULT_SOURCE_UPDATE_RULES
-]
-fanout = build_active_universe_job_fanout(members=members, rules=fanout_rules, run_date=run_date)
-selected_job = next(
-    (
-        job
-        for job in (fanout.get("jobs") or [])
-        if isinstance(job, dict)
-        and job.get("connector_id") == connector_id
-        and job.get("dataset") == dataset
-    ),
-    None,
-)
-if not selected_job:
-    raise SystemExit(
-        f"Active-universe fanout did not produce a {dataset} job for {connector_id} from symbols {raw_symbols}"
-    )
-
-selected_rule = next(
-    (r for r in fanout_rules if r.connector_id == connector_id and r.dataset == dataset),
-    None,
-)
-if selected_rule is None:
-    raise SystemExit(f"Missing DEFAULT_SOURCE_UPDATE_RULES entry for {connector_id}:{dataset}")
-
+FINMIND_MAX_SYMBOLS_PER_JOB, FINMIND_FETCH_MAX_RECORDS_CAP = 25, 1000
+ssf_batch_size = max(len(members), 50)
+fanout_rules = [dataclass_replace(r, max_symbols_per_run=FINMIND_MAX_SYMBOLS_PER_JOB if is_finmind else ssf_batch_size) if not is_fund and r.connector_id == connector_id and r.dataset == dataset else r for r in DEFAULT_SOURCE_UPDATE_RULES]
+fanout = build_active_universe_job_fanout(members=members, rules=fanout_rules, run_date=run_date, **({} if is_finmind else {"active_paper_symbols": raw_symbols}))
+matching_jobs = [j for j in (fanout.get("jobs") or []) if isinstance(j, dict) and j.get("connector_id") == connector_id and j.get("dataset") == dataset]
+if not matching_jobs: raise SystemExit(f"Active-universe fanout did not produce a {dataset} job for {connector_id} from symbols {raw_symbols}")
+if not is_finmind and len(matching_jobs) != 1: raise SystemExit(f"Active-universe fanout split {connector_id}:{dataset} into {len(matching_jobs)} jobs; expected 1")
+selected_job = matching_jobs[0]
+selected_rule = next((r for r in fanout_rules if r.connector_id == connector_id and r.dataset == dataset), None)
+if selected_rule is None: raise SystemExit(f"Missing DEFAULT_SOURCE_UPDATE_RULES entry for {connector_id}:{dataset}")
 symbols = [str(s).strip() for s in (selected_job.get("symbols") or []) if str(s).strip()]
-if is_finmind:
-    # FinMind is keyed by the exact resolved active symbols across EVERY bounded batch
-    # (fanout splits >50 symbols into several jobs), not only the first one.
-    contracts = list(dict.fromkeys(
-        str(sym).strip()
-        for job in (fanout.get("jobs") or [])
-        if isinstance(job, dict)
-        and job.get("connector_id") == connector_id
-        and job.get("dataset") == dataset
-        for sym in (job.get("symbols") or [])
-        if str(sym).strip()
-    ))
-else:
-    contracts = [str(c).strip() for c in (selected_job.get("contracts") or []) if str(c).strip()]
-if not contracts:
-    raise SystemExit(f"Active-universe {dataset} job has empty contracts list for symbols {raw_symbols}")
+contracts = list(dict.fromkeys(str(x).strip() for j in matching_jobs for x in (j.get("symbols") or [] if is_finmind else j.get("contracts") or j.get("symbols") or []) if str(x).strip()))
+if not is_finmind:
+  _b = lambda s: s.strip().upper().removeprefix("EQ:").strip().split(".")[0]
+  miss = [c for c in dict.fromkeys(_b(s) for s in raw_symbols if s.strip()) if c and c not in {_b(x) for x in contracts}]
+  if miss: raise SystemExit(f"Active-universe {dataset} job omitted active symbols: {miss}")
+if not contracts: raise SystemExit(f"Active-universe {dataset} job has empty contracts list for symbols {raw_symbols}")
 
 interval_seconds = 86400
 priority = int(selected_rule.priority)
@@ -4408,165 +4389,64 @@ else:
         connector_id=connector_id,
         dataset=dataset,
         contracts=tuple(contracts),
+        max_records=TAIFEX_SSF_MAX_RECORDS,
     )
 conn_dict = adapter.connector().to_dict()
 conn_dict.pop("schema_version", None)
 fetch_cfg = adapter.fetch_config()
 if is_finmind:
-    # Bind the first batch; scheduled job_parameters symbols override request.symbols.
-    # max_records is the per-job top-N budget, within the adapter guard. Fundamentals
-    # are bounded by max_symbols_per_run and the adapter's 500-record cap (raises).
     rows_per_symbol = 1 if is_fund else int(adapter.max_rank) * 2
     per_job_budget = 500 if is_fund else rows_per_symbol * FINMIND_MAX_SYMBOLS_PER_JOB
     if per_job_budget > FINMIND_FETCH_MAX_RECORDS_CAP:
-        raise SystemExit(
-            f"FinMind per-job row budget {per_job_budget} exceeds provider_owned_adapter cap {FINMIND_FETCH_MAX_RECORDS_CAP}"
-        )
-    finmind_batches = [
-        [str(sym).strip() for sym in (job.get("symbols") or []) if str(sym).strip()]
-        for job in (fanout.get("jobs") or [])
-        if isinstance(job, dict) and job.get("connector_id") == connector_id and job.get("dataset") == dataset
-    ]
-    if not is_fund and any(len(batch) * rows_per_symbol > FINMIND_FETCH_MAX_RECORDS_CAP for batch in finmind_batches):
+        raise SystemExit(f"FinMind per-job row budget {per_job_budget} exceeds provider_owned_adapter cap {FINMIND_FETCH_MAX_RECORDS_CAP}")
+    finmind_batches = [[str(s).strip() for s in (j.get("symbols") or []) if str(s).strip()] for j in matching_jobs]
+    if not is_fund and any(len(b) * rows_per_symbol > FINMIND_FETCH_MAX_RECORDS_CAP for b in finmind_batches):
         raise SystemExit("FinMind fanout produced a batch exceeding the fetch.max_records guard")
-    # Keep only typed fetch-body keys; the strict ConfiguredFetchBody DTO forbids the
-    # provider-descriptive fetch_config() keys (their intent is in adapter_config).
-    typed_fetch_keys = ("mode", "adapter", "adapter_config", "next_watermark")
-    fetch_cfg = {
-        **{key: fetch_cfg[key] for key in typed_fetch_keys if key in fetch_cfg},
-        "request": {"dataset": dataset, "symbols": list(finmind_batches[0])},
-        "max_records": per_job_budget,
-    }
+    fetch_cfg = {**{k: fetch_cfg[k] for k in ("mode", "adapter", "adapter_config", "next_watermark") if k in fetch_cfg}, "request": {"dataset": dataset, "symbols": list(finmind_batches[0])}, "max_records": per_job_budget}
     conn_dict["secret_ref_id"] = "env://FINMIND_API_TOKEN"
 else:
-    adapter_cfg = fetch_cfg.get("adapter_config") or {}
-    req_cfg = fetch_cfg.get("request") or {}
-    if adapter_cfg.get("dataset") != dataset or req_cfg.get("dataset") != dataset:
-        raise SystemExit(f"Adapter fetch_config dataset mismatch: adapter_config={adapter_cfg!r} request={req_cfg!r}")
-    if list(adapter_cfg.get("contracts") or []) != contracts:
-        raise SystemExit(f"Adapter fetch_config contracts mismatch: {adapter_cfg.get('contracts')!r} != {contracts!r}")
-
-# The persona source reconciler alone writes approval, by exact connector id;
-# register the bare adapter contract so repeated runs match its persisted one.
+    ac, rc = fetch_cfg.get("adapter_config") or {}, fetch_cfg.get("request") or {}
+    if ac.get("dataset") != dataset or rc.get("dataset") != dataset: raise SystemExit(f"Adapter fetch_config dataset mismatch: {ac!r} {rc!r}")
+    if list(ac.get("contracts") or []) != contracts: raise SystemExit(f"Adapter fetch_config contracts mismatch: {ac.get('contracts')!r} != {contracts!r}")
+    if fetch_cfg.get("max_records") != TAIFEX_SSF_MAX_RECORDS or ac.get("max_records") != TAIFEX_SSF_MAX_RECORDS: raise SystemExit(f"Adapter fetch_config max_records mismatch: {fetch_cfg.get('max_records')!r}/{ac.get('max_records')!r} != {TAIFEX_SSF_MAX_RECORDS}")
 
 
 def request_json(url: str, *, method: str = "GET", payload: dict | None = None, timeout: float = 30.0) -> dict:
-    headers = {"Accept": "application/json"}
-    if controller_token:
-        headers["Authorization"] = f"Bearer {controller_token}"
-    body = None
-    if payload is not None:
-        body = json.dumps(payload).encode("utf-8")
-        headers["Content-Type"] = "application/json"
+    headers = {"Accept": "application/json", **({"Authorization": f"Bearer {controller_token}"} if controller_token else {})}
+    body = None if payload is None else json.dumps(payload).encode("utf-8")
+    if body is not None: headers["Content-Type"] = "application/json"
     req = urllib.request.Request(url, data=body, headers=headers, method=method)
     try:
         with urllib.request.urlopen(req, timeout=timeout) as resp:
             raw = resp.read().decode("utf-8")
             return json.loads(raw) if raw else {}
     except urllib.error.HTTPError as exc:
-        err_body = exc.read().decode("utf-8", errors="replace")
-        raise SystemExit(f"HTTP {exc.code} from {method} {url}: {err_body}") from exc
+        raise SystemExit(f"HTTP {exc.code} from {method} {url}: {exc.read().decode('utf-8', errors='replace')}") from exc
     except Exception as exc:
         raise SystemExit(f"Request {method} {url} failed: {exc}") from exc
 
 
-default_desired_path = (
-    Path(os.environ.get("PANTHEON_REMOTE_DIR") or os.getcwd())
-    / "services"
-    / "source_ingestion"
-    / "default_desired_state.json"
-)
-if default_desired_path.is_file():
-    desired_payload = json.loads(default_desired_path.read_text(encoding="utf-8"))
-else:
-    desired_payload = {
-        "authority": "deployment://source-ingest/default-public-market-requirement",
-        "personas": [
-            {
-                "created_at": "2026-07-14T00:00:00Z",
-                "lifecycle_state": "research_only",
-                "mandate": "Maintain a credential-free official Taiwan market reference feed for governed research.",
-                "name": "Source Ingest Public Market Baseline",
-                "persona_id": "persona-source-ingest-public-market",
-                "required_data_sources": [],
-            }
-        ],
-        "schema_version": "source_ingest_desired_state.v1",
-    }
-target_requirement = {
-    "cadence": "daily",
-    "connector_candidates": [connector_id],
-    "dataset": dataset,
-    "market": "TW",
-    "policy_gates": [
-        "require_connector_approved",
-        "require_schedule_active",
-        "require_source_health_ok",
-        "no_live_capital",
-    ],
-    "source_class": "live_pull",
+default_desired_path = Path(os.environ.get("PANTHEON_REMOTE_DIR") or os.getcwd()) / "services" / "source_ingestion" / "default_desired_state.json"
+desired_payload = json.loads(default_desired_path.read_text(encoding="utf-8")) if default_desired_path.is_file() else {
+  "authority": "deployment://source-ingest/default-public-market-requirement",
+  "personas": [{"created_at": "2026-07-14T00:00:00Z", "lifecycle_state": "research_only", "mandate": "Maintain a credential-free official Taiwan market reference feed for governed research.", "name": "Source Ingest Public Market Baseline", "persona_id": "persona-source-ingest-public-market", "required_data_sources": []}],
+  "schema_version": "source_ingest_desired_state.v1",
 }
-personas = list(desired_payload.get("personas") or [])
-reconcile_persona = None
+target_requirement = {"cadence": "daily", "connector_candidates": [connector_id], "dataset": dataset, "market": "TW", "policy_gates": ["require_connector_approved", "require_schedule_active", "require_source_health_ok", "no_live_capital"], "source_class": "live_pull"}
+personas, reconcile_persona = list(desired_payload.get("personas") or []), None
 if personas and isinstance(personas[0], dict):
-    req_sources = [
-        r
-        for r in (personas[0].get("required_data_sources") or [])
-        if isinstance(r, dict) and connector_id not in (r.get("connector_candidates") or [])
-    ]
-    req_sources.append(target_requirement)
-    personas[0]["required_data_sources"] = req_sources
-    desired_payload["personas"] = personas
-    reconcile_persona = {
-        **personas[0],
-        "required_data_sources": [target_requirement],
-    }
-
+  personas[0]["required_data_sources"] = [r for r in (personas[0].get("required_data_sources") or []) if isinstance(r, dict) and connector_id not in (r.get("connector_candidates") or [])] + [target_requirement]
+  desired_payload["personas"] = personas
+  reconcile_persona = {**personas[0], "required_data_sources": [target_requirement]}
 if not is_fund and reconcile_persona is not None:
-    # TAIFEX SSF and FinMind broker are not in default_desired_state.json: reconcile the
-    # target first (restores marker and enabled status), then register the contract.
-    reconcile_resp = request_json(
-        f"{api_url}/api/source-ingest/persona-source-provisioning/reconcile",
-        method="POST",
-        payload={"persona": reconcile_persona, "dry_run": False, "authoritative_snapshot": False},
-    )
-    reconcile_summary = reconcile_resp.get("summary") if isinstance(reconcile_resp, dict) else None
-    if isinstance(reconcile_summary, dict) and (
-        int(reconcile_summary.get("conflicts") or 0) > 0
-        or int(reconcile_summary.get("unsupported") or 0) > 0
-        or int(reconcile_summary.get("skipped") or 0) > 0
-    ):
-        raise SystemExit(f"Persona source reconciliation did not converge for {connector_id}: {reconcile_resp}")
-
-request_json(
-    f"{api_url}/api/source-ingest/connectors",
-    method="POST",
-    payload={"connector": conn_dict, "fetch": fetch_cfg},
-)
-request_json(
-    f"{api_url}/api/source-ingest/connectors/{connector_id}/schedule",
-    method="PUT",
-    payload={"interval_seconds": interval_seconds, "enabled": True},
-)
-schedule_resp = request_json(
-    f"{api_url}/api/source-ingest/active-universe/schedule",
-    method="POST",
-    payload={
-        "members": [
-            {
-                "symbol": sym,
-                "tier": "core_universe",
-                "market": "TW",
-                "reason": "paper_active",
-                "metadata": {"mode": "paper", "status": "active"},
-            }
-            for sym in contracts
-        ],
-        "rules": [selected_rule.to_dict()],
-        "run_date": run_date,
-        "enqueue": True,
-    },
-)
+  reconcile_resp = request_json(f"{api_url}/api/source-ingest/persona-source-provisioning/reconcile", method="POST", payload={"persona": reconcile_persona, "dry_run": False, "authoritative_snapshot": False})
+  rs = reconcile_resp.get("summary") if isinstance(reconcile_resp, dict) else None
+  if isinstance(rs, dict) and any(int(rs.get(k) or 0) > 0 for k in ("conflicts", "unsupported", "skipped")):
+    raise SystemExit(f"Persona source reconciliation did not converge for {connector_id}: {reconcile_resp}")
+request_json(f"{api_url}/api/source-ingest/connectors", method="POST", payload={"connector": conn_dict, "fetch": fetch_cfg})
+request_json(f"{api_url}/api/source-ingest/connectors/{connector_id}/schedule", method="PUT", payload={"interval_seconds": interval_seconds, "enabled": True})
+schedule_payload = {"members": [{"symbol": sym, "tier": "core_universe", "market": "TW", "reason": "paper_active", "metadata": {"mode": "paper", "status": "active"}} for sym in contracts], "rules": [selected_rule.to_dict()], "run_date": run_date, "enqueue": True, **({} if is_finmind else {"default_max_symbols_per_job": ssf_batch_size})}
+schedule_resp = request_json(f"{api_url}/api/source-ingest/active-universe/schedule", method="POST", payload=schedule_payload)
 sm_path = os.environ.get("BOUNDED_PREPARE_SCHEDULE_META_PATH", "").strip()
 enq_st = str(schedule_resp.get("enqueue_status") or "").strip()
 if enq_st == "pending_frontier_exists":
@@ -4590,12 +4470,12 @@ if enq_st == "pending_frontier_exists":
 else:
     enq_items = schedule_resp.get("enqueued_items") or schedule_resp.get("enqueued") or []
     if enq_items:
-        mi = next((it for it in enq_items if isinstance(it, dict) and it.get("connector_id") == connector_id and (it.get("job_parameters") or {}).get("dataset") == dataset and (is_finmind or list((it.get("job_parameters") or {}).get("contracts") or []) == contracts)), None)
-        if not mi: raise SystemExit(f"Active-universe schedule did not enqueue expected {dataset} job_parameters for {connector_id}: {schedule_resp}")
-        if is_finmind:
-            es = {str(s).strip() for it in enq_items if isinstance(it, dict) and it.get("connector_id") == connector_id and (it.get("job_parameters") or {}).get("dataset") == dataset for s in ((it.get("job_parameters") or {}).get("symbols") or (it.get("job_parameters") or {}).get("contracts") or [])}
-            unc = [s for s in contracts if s not in es]
-            if unc: raise SystemExit(f"Active-universe schedule did not cover full FinMind universe; missing={unc}")
+      me = [it for it in enq_items if isinstance(it, dict) and it.get("connector_id") == connector_id and (it.get("job_parameters") or {}).get("dataset") == dataset]
+      if not is_finmind and len(me) != 1: raise SystemExit(f"Active-universe schedule enqueued {len(me)} {dataset} jobs for {connector_id}; expected 1: {schedule_resp}")
+      if not next((it for it in me if is_finmind or list((it.get("job_parameters") or {}).get("contracts") or []) == contracts), None): raise SystemExit(f"Active-universe schedule did not enqueue expected {dataset} job_parameters for {connector_id}: {schedule_resp}")
+      if is_finmind:
+        unc = [s for s in contracts if s not in {str(x).strip() for it in me for x in ((it.get("job_parameters") or {}).get("symbols") or (it.get("job_parameters") or {}).get("contracts") or [])}]
+        if unc: raise SystemExit(f"Active-universe schedule did not cover full FinMind universe; missing={unc}")
     if sm_path: Path(sm_path).write_text(json.dumps({"enqueue_status": enq_st or "enqueued", "deferred_older_session": False, "requested_run_date": run_date}, sort_keys=True), encoding="utf-8")
 print(json.dumps(desired_payload))
 PREPARE_DATASET_PY

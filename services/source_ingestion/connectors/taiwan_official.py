@@ -3059,7 +3059,9 @@ def taifex_ssf_normalized_rows(
     absent_contracts: set[str] = set()
     absent_underlyings: set[str] = set()
     latest_market_date = ""
-    limit = max_records or TAIFEX_SSF_MAX_RECORDS
+    if max_records is not None and (isinstance(max_records, bool) or int(max_records) < 1):
+        raise SourceEvidenceError(f"taifex_ssf_contracts max_records must be >= 1, got {max_records!r}")
+    limit = TAIFEX_SSF_MAX_RECORDS if max_records is None else int(max_records)
     market_rows = _taifex_text_rows(payload.get("DailyMarketReportFut"))
     parsed_ssf_regular_rows = 0
     for row in market_rows:
@@ -3125,11 +3127,13 @@ def taifex_ssf_normalized_rows(
         }
         normalized.update({k: v for k, v in margin.items() if k != "underlying_code" and k != "contract_name"})
         results.append(normalized)
-        if len(results) >= limit:
-            break
     if not market_rows or parsed_ssf_regular_rows == 0:
         raise SourceEvidenceError(
             "DailyMarketReportFut parse failure: no single-stock futures regular-session row could be read"
+        )
+    if len(results) > limit:
+        raise SourceEvidenceError(
+            f"taifex_ssf_contracts rows ({len(results)}) exceed max_records {limit}; refusing to truncate"
         )
     snapshot_contracts = sorted({r["contract"] for r in results if r.get("contract")})
     snapshot_contract_ids = sorted({r["contract_id"] for r in results if r.get("contract_id")})
@@ -3407,9 +3411,17 @@ class TaifexDerivativesChipAdapter(SourceConnectorProvider):
     connector_id: str = TAIFEX_DERIVATIVES_CONNECTOR_ID
     dataset: str = "taifex_futures_chip"
     contracts: Sequence[str] | None = None
-    max_records: int = 100
+    max_records: int | None = None
     source_metadata: SourceMetadata | Mapping[str, Any] | None = None
     connector_metadata: Mapping[str, Any] = field(default_factory=dict)
+
+    def __post_init__(self) -> None:
+        if self.max_records is None:
+            object.__setattr__(
+                self,
+                "max_records",
+                TAIFEX_SSF_MAX_RECORDS if self.dataset == TAIFEX_SSF_DATASET else 100,
+            )
 
     def connector(self) -> SourceConnector:
         return SourceConnector(
@@ -3838,13 +3850,18 @@ class TaifexDerivativesChipAdapter(SourceConnectorProvider):
                 raise SourceEvidenceError("taifex_ssf_contracts payload must map source names to responses")
             # ``contracts`` carries underlying security codes for this dataset (symbol scope).
             resolved_codes = contracts if contracts is not None else self.contracts
+            resolved_limit = (
+                max_records
+                if max_records is not None
+                else (self.max_records if self.dataset == TAIFEX_SSF_DATASET else None)
+            )
             return taifex_ssf_normalized_rows(
                 payload,
                 underlying_codes=resolved_codes,
                 api_endpoint=api_endpoint,
                 trade_date=trade_date,
                 available_time=available_time,
-                max_records=max_records,
+                max_records=resolved_limit,
             )
         if resolved_ds == TAIFEX_TX_DAILY_DATASET:
             return taifex_tx_daily_normalized_rows(

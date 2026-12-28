@@ -3253,3 +3253,104 @@ def test_the_stored_two_digit_text_is_returned_and_the_newest_list_is_the_only_f
     codes = read_industry_classifications(tmp_path, as_of_trading_day="2026-12-20")
     assert codes[first] == "02" and codes["2330"] == "24"
     assert all(len(v) == 2 and v.isdigit() for v in codes.values())
+
+
+def _synthetic_ssf_payload(underlyings: Sequence[str], months: Sequence[str], *, trade_date: str = "20261224", include_contracts: bool = True) -> dict:
+    # Deterministic two-letter contract codes (AAF, ABF, ...) unique across >= 600 symbols.
+    def _code(idx: int) -> str:
+        return f"{chr(65 + idx // 26)}{chr(65 + idx % 26)}F"
+
+    margins, market, units = [], [], {}
+    for idx, underlying in enumerate(underlyings):
+        code = _code(idx)
+        units[code[:2]] = {"underlying_code": underlying, "unit": 2000, "is_etf": False}
+        if not include_contracts:
+            continue
+        margins.append({
+            "Date": trade_date,
+            "Contract": code,
+            "ContractName": f"SYN-{underlying}",
+            "UnderlyingSecurityCode": underlying,
+            "GroupLevel": "級距1",
+            "ClearingMarginRate": "10.00%",
+            "MaintenanceMarginRate": "10.35%",
+            "InitialMarginRate": "13.50%",
+        })
+        for month in months:
+            market.append({
+                "Date": trade_date,
+                "Contract": code,
+                "ContractMonth(Week)": month,
+                "TradingSession": "一般",
+                "SettlementPrice": str(100 + idx),
+                "Volume": "10",
+                "OpenInterest": "5",
+            })
+    return {
+        "SingleStockFuturesMargining": margins,
+        "SingleStockFuturesETFMargining": [],
+        "DailyMarketReportFut": market if market else [{
+            "Date": trade_date,
+            "Contract": "ZZF",
+            "ContractMonth(Week)": months[0],
+            "TradingSession": "一般",
+            "SettlementPrice": "100",
+            "Volume": "1",
+            "OpenInterest": "1",
+        }],
+        "FinalSettlementPriceSSF": [],
+        "stockLists": units,
+    }
+
+
+def test_taifex_ssf_defaults_to_full_cap_and_refuses_silent_truncation() -> None:
+    from services.source_ingestion.provider_adapters import execute_provider_owned_adapter
+
+    underlyings_21 = [f"{2300 + i}" for i in range(21)]
+    months_5 = ["202701", "202702", "202703", "202704", "202705"]
+    payload_105 = _synthetic_ssf_payload(underlyings_21, months_5)
+
+    default_adapter = _tw_official.TaifexDerivativesChipAdapter(
+        dataset="taifex_ssf_contracts",
+        contracts=tuple(underlyings_21),
+    )
+    assert default_adapter.max_records == _tw_official.TAIFEX_SSF_MAX_RECORDS == 5000
+    assert default_adapter.fetch_config()["max_records"] == 5000
+    assert default_adapter.fetch_config()["adapter_config"]["max_records"] == 5000
+    # Non-SSF default remains 100.
+    assert _tw_official.TaifexDerivativesChipAdapter(dataset="taifex_futures_chip").max_records == 100
+
+    # 21 * 5 = 105 qualifying rows succeed through provider-owned adapter with full 21-symbol scope.
+    fetch_cfg = {**default_adapter.fetch_config(), "request": {"dataset": "taifex_ssf_contracts", "contracts": underlyings_21, "payload": payload_105}}
+    records = execute_provider_owned_adapter(connector=default_adapter.connector(), fetch=fetch_cfg, trace_id="ssf-105")
+    assert len(records) == 105
+    assert {r.metadata["underlying_code"] for r in records} == set(underlyings_21)
+    assert records[0].metadata["normalized_row"]["snapshot_scope_mode"] == "scoped"
+    assert records[0].metadata["normalized_row"]["snapshot_scope"] == sorted(underlyings_21)
+
+    # Explicit max_records=100 on 105 rows must fail closed instead of silently truncating to 20 symbols.
+    with pytest.raises(SourceEvidenceError, match="refusing to truncate"):
+        _tw_official.taifex_ssf_normalized_rows(payload_105, underlying_codes=underlyings_21, max_records=100)
+    capped_adapter = _tw_official.TaifexDerivativesChipAdapter(
+        dataset="taifex_ssf_contracts",
+        contracts=tuple(underlyings_21),
+        max_records=100,
+    )
+    with pytest.raises(SourceEvidenceError, match="refusing to truncate"):
+        capped_adapter.records_from_payload(payload_105, dataset="taifex_ssf_contracts", contracts=underlyings_21)
+
+    # Control: 20 * 5 = 100 rows succeed with max_records=100.
+    underlyings_20 = [f"{2300 + i}" for i in range(20)]
+    payload_100 = _synthetic_ssf_payload(underlyings_20, months_5)
+    rows_100 = _tw_official.taifex_ssf_normalized_rows(payload_100, underlying_codes=underlyings_20, max_records=100)
+    assert len(rows_100) == 100
+    assert {r["underlying_code"] for r in rows_100} == set(underlyings_20)
+
+    # Legitimate no-contract tombstone across 2 underlyings preserves full scoped list.
+    tomb_payload = _synthetic_ssf_payload(["2330", "2317"], ["202701"], include_contracts=False)
+    tomb_rows = default_adapter.normalized_rows_from_payload(tomb_payload, dataset="taifex_ssf_contracts", contracts=["2330", "2317"])
+    assert len(tomb_rows) == 1
+    assert tomb_rows[0]["tombstone"] is True
+    assert tomb_rows[0]["underlying_code"] == ""
+    assert tomb_rows[0]["snapshot_scope_mode"] == "scoped"
+    assert tomb_rows[0]["snapshot_scope"] == ["2317", "2330"]
