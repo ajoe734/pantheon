@@ -1096,6 +1096,25 @@ def _verify_component_report_proof(item_id: str, record: Mapping[str, Any]) -> N
         raise BundleIntegrityError(f"raw record unit differs from its source rows: {item_id}")
 
 
+def _add_component_report_row(reports: dict[tuple[str, str], list[Any]], record: Mapping[str, Any]) -> None:
+    """Rows of one session's report must come from one response and fit inside its total.
+
+    ``record`` already passed the single-row proof. A subset of a report is legitimate.
+    """
+    from .spiders import TWSE_VOLUME_COMPONENT_REPORTS, _component_amount  # spiders imports this module
+
+    day, category = record["trade_date"], record["category"]
+    _report, _url, fields, volume_field, _unit = TWSE_VOLUME_COMPONENT_REPORTS[category]
+    proof = [record["response_sha256"], record["report_total_row"]]
+    held = reports.setdefault((day, category), [proof, 0])
+    if held[0] != proof:
+        raise BundleIntegrityError(f"rows of the {day} {category} report state different responses or totals")
+    held[1] += record["volume"]
+    total = _component_amount(proof[1][fields.index(volume_field)], f"{day} {category} total")
+    if held[1] > total:
+        raise BundleIntegrityError(f"rows of the {day} {category} report add up to more than its total")
+
+
 def _verify_component_item(
     item: Mapping[str, Any],
     row: Mapping[str, Any],
@@ -1104,8 +1123,8 @@ def _verify_component_item(
     started_dt: datetime,
     finished_dt: datetime,
     expected_date: str | None,
-) -> None:
-    """One row, its manifest entry and its raw record."""
+) -> dict[str, Any]:
+    """One row, its manifest entry and its raw record, which is returned."""
     item_id = item["item_id"]
     if type(item.get("bytes")) is not int or item["bytes"] <= 0:
         raise BundleIntegrityError(f"component manifest item bytes must be positive: {item_id}")
@@ -1184,6 +1203,7 @@ def _verify_component_item(
     ):
         raise BundleIntegrityError(f"row differs from its raw response: {item_id}")
     _verify_component_report_proof(item_id, record)
+    return record
 
 
 def verify_component_items(
@@ -1199,12 +1219,14 @@ def verify_component_items(
             raise BundleIntegrityError(f"component run finished_at is not on {expected_date}")
         if not items or len({item.item_id for item in items}) != len(items):
             raise BundleIntegrityError("component items are empty or repeat an item id")
+        reports: dict[tuple[str, str], list[Any]] = {}
         for item in items:
             row = json.loads(json.dumps(item.to_jsonl_dict()))  # as items.jsonl would hold it
             entry = {"item_id": item.item_id, "url": item.url, "http_status": item.http_status,
                      "bytes": len(item.raw_bytes)}
-            _verify_component_item(entry, row, lambda item=item: item.raw_bytes,
-                                   started_dt=started_dt, finished_dt=finished_dt, expected_date=expected_date)
+            _add_component_report_row(reports, _verify_component_item(
+                entry, row, lambda item=item: item.raw_bytes,
+                started_dt=started_dt, finished_dt=finished_dt, expected_date=expected_date))
     except BundleIntegrityError:
         raise
     except (ValueError, KeyError, TypeError, AttributeError) as exc:
@@ -1331,11 +1353,12 @@ def verify_component_bundle_directory(
         if len(rows) != len(manifest["items"]) or set(rows_by_id) != set(items_by_id):
             raise BundleIntegrityError("items.jsonl does not list exactly the manifest items")
 
+        reports: dict[tuple[str, str], list[Any]] = {}
         with BundleRawReader(bdir) as raw:
             for item in manifest["items"]:
-                _verify_component_item(
+                _add_component_report_row(reports, _verify_component_item(
                     item, rows_by_id[item["item_id"]], lambda item=item: raw.read(item["raw_path"]),
-                    started_dt=started_dt, finished_dt=finished_dt, expected_date=effective_expected_date)
+                    started_dt=started_dt, finished_dt=finished_dt, expected_date=effective_expected_date))
     except BundleIntegrityError:
         raise
     except (OSError, ValueError, KeyError, TypeError, AttributeError) as exc:

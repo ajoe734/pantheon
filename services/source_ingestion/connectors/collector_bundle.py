@@ -600,6 +600,9 @@ _COMPONENT_BLOCKED: OrderedDict[tuple, tuple[int, bool]] = OrderedDict()  # (tur
 _COMPONENT_SEALED: OrderedDict[str, tuple] = OrderedDict()  # file stats of caches last hashed as intact
 _COMPONENT_KEYS = 1500
 _COMPONENT_LOCK = threading.Lock()
+# Bundle digest -> (rows proven so far, {(trade_date, category): [report proof, known volume]}).
+_COMPONENT_REPORT_PROGRESS: OrderedDict[str, tuple[int, dict]] = OrderedDict()
+_COMPONENT_REPORT_PROGRESS_ENTRIES = 16
 # (run file, ino, size, mtime_ns, ctime_ns) -> ((rel_file_posix, expected_sha), ...).
 _COMPONENT_CITATIONS: "OrderedDict[tuple, frozenset[tuple[str, str]]]" = OrderedDict()
 # (run file, ino, size, mtime_ns, ctime_ns) -> sha256 of sorted canonical row digests.
@@ -891,6 +894,7 @@ class _ComponentsHold:
         self.claimed: set[str] = set()  # item hashes admitted from the one bundle this pull stores rows of
         self.admitted: set[str] = set()  # cursor keys of bundles delivering rows
         self.refused: set[str] = set()  # cursor keys refused for capacity
+        self.unproven: set[str] = set()  # of those, held because their rows are not all judged together yet
         self.unmatched: set[str] = set()  # deferred bundles with no listed row right now: still waiting
         self.damaged: set[str] = set()  # bundles whose cached copy no longer matches: left as found
         self.damaged_runs: set[str] = set()  # mismatched runs preserved because committed, protected or unverifiable
@@ -2376,6 +2380,52 @@ def _reports_malformed(function: Callable[..., Any]) -> Callable[..., Any]:
 
 
 @_reports_malformed
+def _add_component_report_row(reports: dict, record: Mapping[str, Any]) -> None:
+    """Rows of one session's report must come from one response and fit inside its total.
+
+    ``record`` already passed ``_component_report_proven``. A subset of a report is legitimate.
+    """
+    day, category = record["trade_date"], record["category"]
+    fields, volume_field = _COMPONENT_REPORT_COLUMNS[category]
+    proof = [record["response_sha256"], record["report_total_row"]]
+    held = reports.setdefault((day, category), [proof, 0])
+    if held[0] != proof:
+        raise SourceEvidenceError(
+            f"collector bundle rows of the {day} {category} report state different responses or totals")
+    held[1] += record["volume"]
+    if held[1] > Decimal(str(proof[1][fields.index(volume_field)]).strip().replace(",", "")):
+        raise SourceEvidenceError(
+            f"collector bundle rows of the {day} {category} report add up to more than its total")
+
+
+def _component_reports_proven(transport: BundleTransport, bundle: VerifiedBundle, *,
+                              deadline: float | None, raw_read_concurrency: int) -> bool:
+    """Judge every row of a components bundle together before any of them is stored.
+
+    A symbol filter or a page cap never hides a row that contradicts an admitted one. False when the
+    read budget ran out first; a later pull goes on from the rows proven so far (in this process).
+    """
+    key = _sha256(json.dumps([dict(bundle.manifest), list(bundle.items)], sort_keys=True).encode())
+    with _COMPONENT_LOCK:
+        done, held = _COMPONENT_REPORT_PROGRESS.get(key, (0, {}))
+    reports = {report: list(value) for report, value in held.items()}
+    rest = bundle.items[done:]
+    if rest:
+        window = _verify_raw_window(transport, replace(bundle, items=rest), item_window=None,
+                                    deadline=deadline, raw_read_concurrency=raw_read_concurrency)
+        rest = rest[:window.verified_through]
+        for row in rest:
+            sha = str(bundle.manifest_items[str(row["id"])]["content_sha256"]).strip().lower()
+            _add_component_report_row(reports, _loads(window.raw_bytes[sha], f"raw record of {row['id']}"))
+    done += len(rest)
+    with _COMPONENT_LOCK:
+        _COMPONENT_REPORT_PROGRESS[key] = (done, reports)
+        _COMPONENT_REPORT_PROGRESS.move_to_end(key)
+        while len(_COMPONENT_REPORT_PROGRESS) > _COMPONENT_REPORT_PROGRESS_ENTRIES:
+            _COMPONENT_REPORT_PROGRESS.popitem(last=False)
+    return done == len(bundle.items)
+
+
 def verify_bundle(
     transport: BundleTransport,
     *,
@@ -4352,6 +4402,7 @@ class CollectorBundleAdapter:
                         page_cap=total_cap,
                         deadline=deadline,
                         defer_unavailable=(replay or has_later_non_component),
+                        report_bundle=lambda entry=entry: self._verified_metadata(transport, entry),
                     )
                     if key in hold.refused:
                         self._read_again(component_key)
@@ -4695,7 +4746,7 @@ class CollectorBundleAdapter:
                 hold, deadline)
         waiting |= unqueued
         symbol_list_waiting = set(hold.symbol_list_blocked)
-        unjudged: set[str] = set()
+        unjudged: set[str] = set(hold.unproven)
         if waiting:
             # A bundle whose last read failed, or one not read yet, is not a capacity refusal.
             for key, entry in source_entries:
@@ -6642,6 +6693,7 @@ class CollectorBundleAdapter:
         page_cap: int | None = None,
         deadline: float | None = None,
         defer_unavailable: bool = False,
+        report_bundle: Callable[[], VerifiedBundle] | None = None,
     ) -> VerifiedBundle | None:
         """The rows of ``bundle`` this pull may store; None leaves the bundle for the next pull.
 
@@ -6654,6 +6706,12 @@ class CollectorBundleAdapter:
             raise SourceEvidenceError(
                 f"collector bundle volume components must have status 'complete', got {bundle.status!r}"
             )
+        # Every outcome below can lead to a cache, receipt or queue write here or at acknowledgement.
+        if hold.lock is None:
+            hold.lock = lock_volume_components(self._raw_root())
+            if hold.lock is None:
+                raise _ComponentsStoreBusy()
+            restore_component_leftovers(self._raw_root())  # before any row is judged against what is stored
         _, sym_status = _parse_intraday_symbol_list()
         if sym_status == "invalid" or (sym_status == "unavailable" and defer_unavailable):
             deferred_now = self._deferred_components()
@@ -6668,11 +6726,6 @@ class CollectorBundleAdapter:
             if bundle.cursor in deferred_now or self._cache_unfinished(bundle):
                 hold.unmatched.add(bundle.cursor)
             return replace(bundle, items=())
-        if hold.lock is None:
-            hold.lock = lock_volume_components(self._raw_root())
-            if hold.lock is None:
-                raise _ComponentsStoreBusy()
-            restore_component_leftovers(self._raw_root())  # before any row is judged against what is stored
         cache = self._raw_bundle_path(bundle)
         if cache.with_name(VOLUME_COMPONENTS_PRUNING_PREFIX + cache.name).exists():
             # A half-removed copy of this cache is the sweep's to finish: nothing is written beside it.
@@ -6740,6 +6793,15 @@ class CollectorBundleAdapter:
             return replace(view, items=())
         if hold.claimed:
             return None  # one bundle's rows per pull, so the next one is judged against what is stored
+        if not _component_reports_proven(
+                transport, report_bundle() if report_bundle else bundle, deadline=deadline,
+                raw_read_concurrency=self.history_raw_read_concurrency):
+            if not defer_unavailable:
+                return None
+            self._defer_components(bundle.cursor, reserved=hold.reserved_bytes)  # prices behind it go on
+            hold.refused.add(bundle.cursor)
+            hold.unproven.add(bundle.cursor)
+            return replace(view, items=())
         try:
             usage = volume_components_usage(self._raw_root())
         except OSError as exc:  # consumed without rows, so price bundles behind it flow; replayed later

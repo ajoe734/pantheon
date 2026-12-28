@@ -3504,3 +3504,109 @@ def test_a_busy_store_passes_a_cursor_that_stands_on_components(
     for n in range(4):
         cursor = _deliver(adapter, world.raw_root, cursor=cursor, run=f"caught-up-{n}").next_cursor
     assert _stored(world.raw_root) == _expected("0050", "2330")
+
+
+# ---- rows of one report are judged together --------------------------------------------------------
+
+
+def _contradicting_items(fault: str) -> list:
+    """Every row stays sound on its own; 2330's intraday odd-lot row disagrees with 0050's."""
+    items = _items()
+    (index,) = [i for i, item in enumerate(items) if item.item_id.endswith("-2330-intraday_odd")]
+    record = json.loads(items[index].raw_bytes)
+    if fault == "sum":  # 2,209,251 + 5,535,737 > the report total 6,647,988
+        record["source_rows"][0][2], record["volume"] = "2,209,251", 2209251
+    elif fault == "total_row":
+        record["report_total_row"][2] = "9,999,999"
+    else:
+        record["response_sha256"] = "0" * 64
+    items[index] = replace(
+        items[index], raw_bytes=json.dumps(record, ensure_ascii=False).encode("utf-8"),
+        extra_fields={**items[index].extra_fields, "volume": record["volume"],
+                      "response_sha256": record["response_sha256"]})
+    return items
+
+
+@pytest.mark.parametrize("fault, reason", [
+    ("sum", "add up to more than its total"),
+    ("total_row", "different responses or totals"),
+    ("response_sha256", "different responses or totals"),
+])
+@pytest.mark.parametrize("symbols, page", [("2330.TWSE,0050.TWSE", None), ("2330.TWSE", None), ("2330.TWSE", 1)])
+def test_contradicting_rows_of_one_report_are_refused_everywhere(tmp_path, monkeypatch, fault, reason,
+                                                                 symbols, page):
+    monkeypatch.setenv(ENV, symbols)
+    root, host = tmp_path / "root", tmp_path / "host"
+    adapter = _adapter(host, root)
+    _publish_price(host)
+    cursor = _deliver(adapter, root, run="price-1").next_cursor
+    if page:
+        adapter = replace(adapter, max_records=page)
+    items = _contradicting_items(fault)
+    _publish_components(host, items)
+    _host_status(host)
+    collector = _collector_modules()[0]
+
+    with pytest.raises(collector.BundleIntegrityError, match=reason):  # before publishing
+        collector.verify_component_items(items, run_id=LATER, started_at="2026-12-22T10:00:00Z",
+                                         finished_at="2026-12-22T10:00:00Z")
+    with pytest.raises(collector.BundleIntegrityError, match=reason):  # recovery and re-entry
+        collector.verify_component_bundle_directory(_component_bundle(host))
+    with pytest.raises(SourceEvidenceError, match=reason):
+        _deliver(adapter, root, cursor=cursor, run="components-1")
+
+    assert not _stored(root) and not _cache_dirs(root)
+
+
+def test_a_report_judged_over_several_read_budgets_stores_nothing_until_it_is_whole(tmp_path, monkeypatch):
+    root, host, adapter, cursor = _setup_after_price(tmp_path, monkeypatch, "2330.TWSE")
+    adapter, transport = _clocked(adapter, host, monkeypatch, 3)
+    collector_bundle._COMPONENT_REPORT_PROGRESS.clear()
+
+    pulls = []
+    for i in range(12):
+        collector_bundle._METADATA_CACHE.clear()
+        result = _deliver(adapter, root, cursor=cursor, run=f"slow-{i}")
+        cursor = result.next_cursor
+        pulls.append(result)
+        if result.records:
+            break
+        assert not _stored(root) and not _cache_dirs(root)
+
+    assert len(pulls) > 1 and len(pulls[-1].records) == 4, [len(p.records) for p in pulls]
+    assert _stored(root) == _expected("2330")
+
+
+def _component_writes(root: Path) -> dict[str, bytes]:
+    return {str(p.relative_to(root)): p.read_bytes() for p in root.rglob("*")
+            if p.is_file() and ("volume-components" in str(p.relative_to(root)))
+            and p.name != "volume-components.lock"}
+
+
+@pytest.mark.parametrize("cadence, later_price", [(0, False), (1800, True)])
+@pytest.mark.parametrize("stopped", ["cached_only", "persisted"])
+def test_a_list_without_twse_symbols_writes_nothing_while_the_store_is_busy(tmp_path, monkeypatch, stopped,
+                                                                          cadence, later_price):
+    root, host, adapter, cursor = _setup_after_price(tmp_path, monkeypatch)
+    with deferred_collector_acknowledgement():
+        pull = adapter.pull(cursor=cursor) if stopped == "cached_only" else _ingest(
+            adapter, root, cursor=cursor, run="components-1")
+        assert len(pull.records) == 8
+    del pull
+    gc.collect()  # stopped before the acknowledgement, which releases the store lock
+    adapter = replace(_adapter(host, root), cadence_seconds=cadence)
+    if later_price:
+        _publish_price_again(host)
+    monkeypatch.setenv(ENV, "2330.TPEX")
+    before = _component_writes(root)
+
+    with collector_bundle.lock_volume_components(root):
+        busy = _deliver(adapter, root, cursor=cursor, run="busy")
+        assert _component_writes(root) == before
+
+    assert bool(busy.records) == later_price
+    assert "collector_volume_components_store_busy:1" in busy.observed["reasons"]
+    monkeypatch.setenv(ENV, "2330.TWSE,0050.TWSE")
+    _deliver(adapter, root, cursor=busy.next_cursor, run="free")
+    (cache,) = _cache_dirs(root)
+    assert collector_bundle.sealed_component_cache(cache) and _stored(root) == _expected("0050", "2330")
