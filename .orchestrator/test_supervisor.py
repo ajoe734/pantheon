@@ -8417,11 +8417,11 @@ class DurableWorkerRecoveryTests(unittest.TestCase):
             supervisor.queue_events(state), live_total=0,
         )
 
-    def _imported_review(self, generation=1):
+    def _imported_review(self, generation=1, *, imported=True):
         # #9459 retained the author of 90060b4cac on import e7c40b8975.
         task, _ = self._agora_review(
             authors=["Codex2"], generation=generation,
-            imported="Antigravity <antigravity-agent@pantheon.local>")
+            imported="Antigravity <antigravity-agent@pantheon.local>" if imported else None)
         task["owner"] = "Codex2"
         self.status["handoffs"][0]["from"] = "Codex2"
         self.config["coordination"]["repositories"]["pantheon"]["default_branch"] = "dev"
@@ -8527,7 +8527,9 @@ class DurableWorkerRecoveryTests(unittest.TestCase):
         self._assert_unfinished_pair(conflict=False)
 
     def _assert_unfinished_pair(self, *, conflict):
-        task, _ = self._imported_review()
+        # In the conflict case the only Antigravity contribution is the
+        # unlabelled resolution. No earlier import can mask a lost author.
+        task, review_state = self._imported_review(imported=not conflict)
         source = self.root.parent / "source"
         binding = task["delivery_binding"]
 
@@ -8549,11 +8551,20 @@ class DurableWorkerRecoveryTests(unittest.TestCase):
             git("commit", "-m", f"edit\n\nTask-ID: {task['id']}\nLLM-Agent: Codex2\nReviewer: Claude2")
             with self.assertRaises(subprocess.CalledProcessError):
                 git("merge", "--no-edit", "dev")
-            path.write_text("resolved")
-            git("commit", "-a", "--no-edit")
+            path.write_text("work")  # A resolution can match the first parent.
+            git("commit", "-a", "--no-edit", "--author", "Antigravity <antigravity-agent@pantheon.local>")
         else:
             git("commit", "--allow-empty", "-m", "other\n\nTask-ID: OTHER\nLLM-Agent: Claude")
         binding["head_sha"] = git("rev-parse", "HEAD")
+        git("update-ref", "refs/remotes/origin/dev", binding["base_sha"])
+        for status in ("in_progress", "review"):
+            candidate = dict(task, status=status)
+            self.assertEqual(supervisor._assignment_source_authors(self.config, candidate),
+                             {"Codex2", "Antigravity"})
+            self.assertEqual(supervisor.plan_task_assignment_pair(
+                self.config, candidate, state=review_state, fixed_owner="Codex2",
+                allowed_reviewers=["Antigravity2", "Copilot"],
+                preferred_reviewers=["Antigravity2", "Copilot"]), ("Codex2", "Copilot"))
         bridge = self._reopen_import(task)
         self.assertIsNone(supervisor._task_source_authors(self.config, task, bridge))
         self.assertIsNone(supervisor._task_source_authors(self.config, task, None))

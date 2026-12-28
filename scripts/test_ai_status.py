@@ -13774,6 +13774,12 @@ class DeliveryMetadataValidationTests(unittest.TestCase):
         self.assertEqual(authors(trailers_only=True), [(head, "Antigravity")])
 
     def test_imported_worker_excludes_family_without_granting_owner_authority(self):
+        self._assert_worker_family_excluded(merge=False)
+
+    def test_unlabelled_resolution_excludes_family_at_handoff_and_approval(self):
+        self._assert_worker_family_excluded(merge=True)
+
+    def _assert_worker_family_excluded(self, *, merge):
         task_id = "REG-002"
         repo, base, _ = self._owner_trailer_repo(str(self._test_root), [])
         config = ai_status.load_config()
@@ -13800,7 +13806,22 @@ class DeliveryMetadataValidationTests(unittest.TestCase):
                         "CodexCustom <codexcustom-agent@pantheon.local>"):
             self.assertEqual(commit(unknown), {"Codex2"})
         worker = "Antigravity <antigravity-agent@pantheon.local>"
-        self.assertEqual(commit(worker), {"Codex2", "Antigravity"})
+        if merge:
+            def git(*args):
+                return ai_status.run_git_command(
+                    ["-c", "user.name=test", "-c", "user.email=test@example.org", *args], cwd=repo)
+
+            git("checkout", "-b", "dev", base)
+            git("commit", "--allow-empty", "-m", "advance base")
+            binding["base_sha"] = git("rev-parse", "HEAD")
+            git("checkout", "--detach", binding["head_sha"])
+            git("merge", "--no-commit", "dev")
+            (repo / "resolution").write_text("manual change")
+            git("add", "resolution")
+            git("commit", "--author", worker, "-m", "merge dev")
+            binding["head_sha"] = git("rev-parse", "HEAD")
+        else:
+            self.assertEqual(commit(worker), {"Codex2", "Antigravity"})
         head = binding["head_sha"]
         with (mock.patch.object(ai_status, "load_config", return_value=config),
               mock.patch.object(ai_status.Path, "cwd", return_value=repo),

@@ -243,6 +243,9 @@ CLAUDE_AUTHORS = ("Claude2", "Claude", "Claude", "Claude")
     (CLAUDE_AUTHORS, []),
     (CLAUDE_AUTHORS + ("Antigravity",), ["unverified independent reviewer family"]),
     (CLAUDE_AUTHORS + ("import",), ["unverified independent reviewer family"]),
+    (CLAUDE_AUTHORS + ("automatic",), []),
+    (CLAUDE_AUTHORS + ("resolution",), ["unverified independent reviewer family"]),
+    (("resolution",), ["unverified independent reviewer family"]),
     (("git-only",), ["unverified independent reviewer family"]),
 ])
 def test_real_recovery_and_trailers_decide_the_replacement(
@@ -263,6 +266,20 @@ def test_real_recovery_and_trailers_decide_the_replacement(
 
     base = git("rev-parse", "HEAD")
     for agent in authors:
+        if agent in {"automatic", "resolution"}:
+            head = git("rev-parse", "HEAD")
+            git("checkout", "--detach", base)
+            git("commit", "--allow-empty", "-m", "base refresh")
+            base = git("rev-parse", "HEAD")
+            git("checkout", "--detach", head)
+            git("merge", "--no-ff", "--no-commit", base)
+            if agent == "resolution":
+                (api.STATUS_ROOT / "resolution").write_text("manual change")
+                git("add", "resolution")
+            # The merge-only case has an independent author but no owner trailer.
+            worker = "Claude" if len(authors) == 1 else "Antigravity"
+            git("commit", "--author", f"{worker} <{worker.lower()}-agent@pantheon.local>", "-m", "merge")
+            continue
         if agent == "git-only":
             git("commit", "-q", "--allow-empty", "--author", "Claude <claude-agent@pantheon.local>",
                 "-m", "prior: work\n\nTask-ID: prior\nReviewer: Antigravity2")
