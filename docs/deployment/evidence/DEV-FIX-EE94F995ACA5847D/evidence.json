@@ -2,7 +2,7 @@
   "task_id": "DEV-FIX-EE94F995ACA5847D",
   "problem_class": "worker-worktree-index-lock-recovery",
   "owner": "Codex",
-  "reviewer": "Antigravity",
+  "reviewer": "Claude2",
   "baseline": "6c76aada5e6ef41b256dc25e4cfbac75039dd896",
   "scope": "Development tooling only. Isolated linked Git worktrees and a temporary TaskStore. No live workspace, source task, service or queue manipulation.",
   "reproduction": {
@@ -13,7 +13,9 @@
   },
   "acceptance": [
     "ReviewIndexLockTests runs the real preparation entry, checks clean reuse and lock-free repair, and exercises a linked Git directory, a Unicode parent path and a new path with a space.",
-    "Match canonical review delivery, dispatch generation, queue, expected reviewer, prior owner lease and registered branch. Compare the entire stage-zero index including modes and flags to the single parent. Validate raw changed blobs and verify all tracked and untracked status against the privately restored index.",
+    "Match canonical review delivery, dispatch generation, queue, expected reviewer and registered branch. Require the prior owner lease or a different, failed event for the same reviewer, generation and delivery. Recheck authority and liveness before publication.",
+    "Only locked recovery requires an exact single-parent index, including modes and flags. Validate raw changed blobs and verify all tracked and untracked status against the privately restored index.",
+    "Unlocked reverse patches can coexist with managed review scratch, lag multiple commits or come from either merge parent. Match working files to HEAD and staged paths to a parent or earlier committed versions of those paths. Reject index-only staged bytes and unrelated WIP.",
     "Refuse active worker or lease, conflicting paths, live fd or cwd, failed process inspection, nonempty or linked locks, ongoing Git operations, unknown delivery, changed modes, staged WIP, unrelated edits, corrupt evidence and late changes to authority, branch, HEAD, worktree, index or lock. Keep Git exit status and diagnostics.",
     "No age-based deletion, checkout, clean, reset or branch update in lock recovery. A successful repair publishes only the index while the original lock still excludes Git writers.",
     "Archive retention, duplicate incident suppression and the per-incident byte budget are described below. Registration belongs to the serialized storage manifest sync."
@@ -21,7 +23,14 @@
   "validation": {
     "command": "timeout 240 python3 -m pytest -q .orchestrator/rewrite/test_worker_workspace.py .orchestrator/rewrite/test_host_storage.py .orchestrator/rewrite/test_worker_recovery.py .orchestrator/test_supervisor.py::LostLeaseWorkspaceRecoveryTests .orchestrator/test_supervisor.py::LostLeaseWorktreeRecoveryEligibilityTests .orchestrator/test_supervisor.py::CrossRepositoryWorkerWorkspaceTests --tb=short",
     "interpreter": "Checkout-scoped interpreter from scripts/dev/provision_python_distribution.py --venv-dir under the worker temporary directory",
-    "result": "171 passed, 171 subtests passed in 58.37s, exit 0 after the shard 2 fixture correction",
+    "result": "176 passed, 178 subtests passed in 88.69s, exit 0 on 9865a394bf0c247a6fb6d47351aaf069d593f517 before this evidence-only update",
+    "review_return": {
+      "previous_head": "f4a9891d7cb2bfba58a9cc9ad3324c5644a03b07",
+      "command": "timeout 60 python3 -m pytest -q .orchestrator/rewrite/test_worker_workspace.py -k split_refresh --tb=short",
+      "before": "All three new tests failed, exit 1. Managed scratch returned index_split_unrelated_wip. Two commits behind and the second merge parent returned skipped_dirty_worktree.",
+      "after": "All three pass in the combined suite. Each checks refusal and preservation while locked, then verifies unlocked repair, unchanged HEAD and a clean checkout. Both paths preserve injected Git failures. A failed prior reviewer event needs an identical binding and no live PID.",
+      "process_visibility": "A separate invocation of _check_index_users using an isolated temporary checkout and empty metadata/index.lock passed with real local /proc enumeration, exit 0. This only covers the worker namespace."
+    },
     "ci_return": {
       "previous_head": "968d60f897c490e72281de2ef51ea09e9c8e5c31",
       "job": "https://github.com/ajoe734/pantheon/actions/runs/52256383173/job/161599716144",
@@ -60,8 +69,11 @@
     "source_task": "SOURCE-RETENTION-ENABLE-ENFORCE-20261226",
     "source_owner": "DEV-6",
     "source_reviewer": "Codex2",
-    "next": "Antigravity to review this exact PR including all negative cases. After required checks and canonical integration, use the native Supervisor promotion procedure. At the source task's existing review queue event, verify one reviewer lease on the unchanged candidate and record the actual Codex2 verdict there. Preserve its delivery and external acceptance.",
+    "next": "Claude2 to review this exact PR including all negative cases. After required checks and canonical integration, use the native Supervisor promotion procedure. Check process visibility under the actual Supervisor user and namespace with a disposable checkout. At the source task's existing review queue event, verify one reviewer lease on the unchanged candidate and record the actual Codex2 verdict there. Preserve its delivery and external acceptance.",
     "limits": "Local verification covers the Supervisor lease boundary. No claim of live promotion or original review outcome. Process checks rely on Linux /proc visibility for the Supervisor user and cooperative Git index locking."
   },
-  "residual_findings": []
+  "residual_findings": [
+    "Interruption between index publication and lock release leaves a clean index and a preserved lock. The retry refuses index_lock_no_parent_split because the parent proof no longer holds. The test verifies the original archive survives for operator inspection. A caught unlink error reports its location.",
+    "A restricted Supervisor /proc view may prevent recovery with index_lock_process_view_unknown. Confirm visibility during native promotion without weakening the refusal."
+  ]
 }
